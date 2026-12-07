@@ -134,6 +134,7 @@ Future<T?> showGalleryModalSheet<T>({
   GallerySheetPresentation presentation = GallerySheetPresentation.auto,
   Listenable? themeListenable,
   AdaptivePhotoTheme Function()? themeResolver,
+  bool showFloatingClose = true,
 }) {
   final AppWindowSpec spec = AppWindowSpec.of(context);
   final bool reduceMotion = AppMotion.reduceMotionOf(context);
@@ -235,6 +236,7 @@ Future<T?> showGalleryModalSheet<T>({
             subtitle: subtitle,
             trailing: trailing,
             isDismissible: isDismissible,
+            showFloatingClose: showFloatingClose,
             contentPadding: contentPadding,
             child: builder(dialogCtx),
           ),
@@ -249,6 +251,7 @@ Future<T?> showGalleryModalSheet<T>({
           subtitle: subtitle,
           trailing: trailing,
           isDismissible: isDismissible,
+          showFloatingClose: showFloatingClose,
           contentPadding: contentPadding,
           maxHeightFactor: maxHeightFactor,
           child: builder(dialogCtx),
@@ -357,6 +360,7 @@ class _GalleryCenteredDialogContainer extends StatelessWidget {
     this.subtitle,
     this.trailing,
     required this.isDismissible,
+    this.showFloatingClose = true,
     this.contentPadding,
     this.maxHeightFactor,
   });
@@ -367,6 +371,7 @@ class _GalleryCenteredDialogContainer extends StatelessWidget {
   final String? subtitle;
   final Widget? trailing;
   final bool isDismissible;
+  final bool showFloatingClose;
   final EdgeInsetsGeometry? contentPadding;
   final double? maxHeightFactor;
 
@@ -390,8 +395,11 @@ class _GalleryCenteredDialogContainer extends StatelessWidget {
     final double radius = GalleryModalSheet.topCornerRadius;
     final bool hasHeader =
         title != null || subtitle != null || trailing != null;
-    final bool showFloatingClose =
-        !hasHeader && isDismissible && contentPadding != EdgeInsets.zero;
+    final bool effectiveFloatingClose =
+        showFloatingClose &&
+        !hasHeader &&
+        isDismissible &&
+        contentPadding != EdgeInsets.zero;
 
     final Widget bodyColumn = Column(
       mainAxisSize: MainAxisSize.min,
@@ -452,7 +460,7 @@ class _GalleryCenteredDialogContainer extends StatelessWidget {
                       strokeWidth: 0.65,
                       child: Material(
                         type: MaterialType.transparency,
-                        child: showFloatingClose
+                        child: effectiveFloatingClose
                             ? Stack(
                                 children: <Widget>[
                                   bodyColumn,
@@ -492,6 +500,7 @@ class _GallerySideDrawerContainer extends StatefulWidget {
     this.subtitle,
     this.trailing,
     required this.isDismissible,
+    this.showFloatingClose = true,
     this.contentPadding,
   });
 
@@ -501,6 +510,7 @@ class _GallerySideDrawerContainer extends StatefulWidget {
   final String? subtitle;
   final Widget? trailing;
   final bool isDismissible;
+  final bool showFloatingClose;
   final EdgeInsetsGeometry? contentPadding;
 
   @override
@@ -609,7 +619,8 @@ class _GallerySideDrawerContainerState
         widget.title != null ||
         widget.subtitle != null ||
         widget.trailing != null;
-    final bool showFloatingClose =
+    final bool effectiveFloatingClose =
+        widget.showFloatingClose &&
         !hasHeader &&
         widget.isDismissible &&
         widget.contentPadding != EdgeInsets.zero;
@@ -673,7 +684,7 @@ class _GallerySideDrawerContainerState
                 removeBottom: true,
                 child: Material(
                   type: MaterialType.transparency,
-                  child: showFloatingClose
+                  child: effectiveFloatingClose
                       ? Stack(
                           children: <Widget>[
                             drawerBody,

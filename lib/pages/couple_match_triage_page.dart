@@ -1663,6 +1663,38 @@ class _CoupleMatchTriagePageState extends State<CoupleMatchTriagePage>
     final reduceMotion = AppMotion.reduceMotionOf(context);
     final compact = spec.isCompactHeight;
     final bool canInteract = !_submittingVote && !_closingSession;
+    final exiting = _exitingCard;
+    final Widget? staticSecondCard = secondPhotoId == null
+        ? null
+        : RepaintBoundary(
+            child: _buildPhotoCardSurface(
+              photoId: secondPhotoId,
+              orderIndex: secondIdx,
+              totalCount: total,
+              compact: compact,
+              stamp: null,
+            ),
+          );
+    final Widget staticCurrentCard = RepaintBoundary(
+      child: _buildPhotoCardSurface(
+        photoId: currentPhotoId,
+        orderIndex: idx,
+        totalCount: total,
+        compact: compact,
+        stamp: null,
+      ),
+    );
+    final Widget? staticExitingCard = (!reduceMotion && exiting != null)
+        ? RepaintBoundary(
+            child: _buildPhotoCardSurface(
+              photoId: exiting.photoId,
+              orderIndex: exiting.orderIndex,
+              totalCount: exiting.totalCount,
+              compact: compact,
+              stamp: _stampForVote(exiting.vote),
+            ),
+          )
+        : null;
 
     return Column(
       key: const Key('triage_photo_stage'),
@@ -1682,13 +1714,14 @@ class _CoupleMatchTriagePageState extends State<CoupleMatchTriagePage>
                 child: RepaintBoundary(
                   child: AnimatedBuilder(
                     animation: _flyOutCtrl,
-                    builder: (context, _) {
-                      final exiting = _exitingCard;
+                    child: staticExitingCard,
+                    builder: (context, cachedExitingChild) {
+                      final activeExiting = _exitingCard;
                       final flyT = Curves.easeInCubic.transform(
                         _flyOutCtrl.value.clamp(0.0, 1.0),
                       );
                       final double activeScale =
-                          (!reduceMotion && exiting != null)
+                          (!reduceMotion && activeExiting != null)
                           ? (0.94 + 0.06 * flyT)
                           : 1.0;
 
@@ -1704,25 +1737,30 @@ class _CoupleMatchTriagePageState extends State<CoupleMatchTriagePage>
                           final double underScale = reduceMotion
                               ? 0.96
                               : (0.94 + 0.06 * dragProgress);
+                          final double underOpacity =
+                              (0.72 + 0.28 * dragProgress).clamp(0.72, 1.0);
+                          final Offset? exitOffset =
+                              (!reduceMotion && activeExiting != null)
+                              ? Offset.lerp(
+                                  activeExiting.startOffset,
+                                  activeExiting.targetOffset,
+                                  flyT,
+                                )
+                              : null;
 
                           return Stack(
                             clipBehavior: Clip.none,
                             fit: StackFit.expand,
                             children: <Widget>[
-                              if (secondPhotoId != null)
+                              if (staticSecondCard != null)
                                 IgnorePointer(
                                   child: Transform.scale(
                                     scale: underScale,
-                                    child: Opacity(
-                                      opacity: (0.72 + 0.28 * dragProgress)
-                                          .clamp(0.72, 1.0),
-                                      child: _buildPhotoCardSurface(
-                                        photoId: secondPhotoId,
-                                        orderIndex: secondIdx,
-                                        totalCount: total,
-                                        compact: compact,
-                                        stamp: null,
+                                    child: FadeTransition(
+                                      opacity: AlwaysStoppedAnimation<double>(
+                                        underOpacity,
                                       ),
+                                      child: staticSecondCard,
                                     ),
                                   ),
                                 ),
@@ -1744,43 +1782,72 @@ class _CoupleMatchTriagePageState extends State<CoupleMatchTriagePage>
                                         : dragOffset,
                                     child: Transform.rotate(
                                       angle: rotation,
-                                      child: _buildPhotoCardSurface(
-                                        photoId: currentPhotoId,
-                                        orderIndex: idx,
-                                        totalCount: total,
-                                        compact: compact,
-                                        stamp: stamp,
+                                      child: Stack(
+                                        fit: StackFit.expand,
+                                        children: <Widget>[
+                                          staticCurrentCard,
+                                          if (stamp != null)
+                                            Positioned(
+                                              top: (compact ? 10.0 : 14.0) + 12,
+                                              left: stamp.isLeft
+                                                  ? (compact ? 10.0 : 14.0) + 12
+                                                  : null,
+                                              right: stamp.isLeft
+                                                  ? null
+                                                  : (compact ? 10.0 : 14.0) +
+                                                        12,
+                                              child: IgnorePointer(
+                                                child: Container(
+                                                  padding:
+                                                      const EdgeInsets.symmetric(
+                                                        horizontal: 12,
+                                                        vertical: 6,
+                                                      ),
+                                                  decoration: BoxDecoration(
+                                                    color: stamp.bg.withValues(
+                                                      alpha: 0.94,
+                                                    ),
+                                                    borderRadius:
+                                                        BorderRadius.circular(
+                                                          999,
+                                                        ),
+                                                  ),
+                                                  child: Text(
+                                                    stamp.label,
+                                                    style:
+                                                        ThemeTypography.bodyStyle(
+                                                          color: stamp.fg,
+                                                          fontSize: 13,
+                                                          fontWeight:
+                                                              FontWeight.w600,
+                                                        ),
+                                                  ),
+                                                ),
+                                              ),
+                                            ),
+                                        ],
                                       ),
                                     ),
                                   ),
                                 ),
                               ),
-                              if (!reduceMotion && exiting != null)
+                              if (!reduceMotion &&
+                                  activeExiting != null &&
+                                  exitOffset != null &&
+                                  cachedExitingChild != null)
                                 IgnorePointer(
-                                  child: Opacity(
-                                    opacity: (1.0 - flyT).clamp(0.0, 1.0),
+                                  child: FadeTransition(
+                                    opacity: AlwaysStoppedAnimation<double>(
+                                      (1.0 - flyT).clamp(0.0, 1.0),
+                                    ),
                                     child: Transform.translate(
-                                      offset: Offset.lerp(
-                                        exiting.startOffset,
-                                        exiting.targetOffset,
-                                        flyT,
-                                      )!,
+                                      offset: exitOffset,
                                       child: Transform.rotate(
-                                        angle:
-                                            (Offset.lerp(
-                                                      exiting.startOffset,
-                                                      exiting.targetOffset,
-                                                      flyT,
-                                                    )!.dx /
-                                                    380.0)
-                                                .clamp(-0.26, 0.26),
-                                        child: _buildPhotoCardSurface(
-                                          photoId: exiting.photoId,
-                                          orderIndex: exiting.orderIndex,
-                                          totalCount: exiting.totalCount,
-                                          compact: compact,
-                                          stamp: _stampForVote(exiting.vote),
+                                        angle: (exitOffset.dx / 380.0).clamp(
+                                          -0.26,
+                                          0.26,
                                         ),
+                                        child: cachedExitingChild,
                                       ),
                                     ),
                                   ),

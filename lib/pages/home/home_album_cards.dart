@@ -37,12 +37,20 @@ class HomeEmptyCategoryState extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     final AppWindowSpec windowSpec = AppWindowSpec.of(context);
+    final EdgeInsets mediaPad = MediaQuery.paddingOf(context);
+    final double safeLeft = windowSpec.useLeftNavRail ? 0.0 : mediaPad.left;
+    final double safeRight = mediaPad.right;
     final double bottomPad = windowSpec.useLeftNavRail
         ? safeBottom + 24.0
-        : (windowSpec.isCompactHeight ? safeBottom + 16.0 : safeBottom + 104.0);
+        : (windowSpec.isCompactHeight ? safeBottom + 84.0 : safeBottom + 104.0);
     final Widget content = customBody ??
         Padding(
-          padding: EdgeInsets.fromLTRB(24, 8, 24, bottomPad),
+          padding: EdgeInsets.fromLTRB(
+            24 + safeLeft,
+            8,
+            24 + safeRight,
+            bottomPad,
+          ),
           child: Center(
             child: HomeEmptyGalleryCard(
               category: category,

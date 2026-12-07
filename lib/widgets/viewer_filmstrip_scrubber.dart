@@ -77,6 +77,7 @@ class _ViewerFilmstripScrubberState extends State<ViewerFilmstripScrubber> {
 
   bool _isScrubbing = false;
   bool _isSyncingFromPage = false;
+  int _syncAnimGen = 0;
   int _activeTouchPointers = 0;
   int _lastReportedIndex = -1;
   int _lastHapticMs = 0;
@@ -102,6 +103,12 @@ class _ViewerFilmstripScrubberState extends State<ViewerFilmstripScrubber> {
       oldWidget.pageListenable?.removeListener(_onPageListenableTick);
       widget.pageListenable?.addListener(_onPageListenableTick);
     }
+    final bool nowHiddenByCount =
+        widget.entries.isEmpty ||
+        (!widget.showForSinglePhoto && widget.entries.length <= 1);
+    if (nowHiddenByCount || (!widget.visible && oldWidget.visible)) {
+      _resetInteractionState(notifyParent: true);
+    }
     if (!_isScrubbing &&
         (oldWidget.currentIndex != widget.currentIndex ||
             oldWidget.entries.length != widget.entries.length)) {
@@ -115,12 +122,26 @@ class _ViewerFilmstripScrubberState extends State<ViewerFilmstripScrubber> {
     }
   }
 
-  @override
-  void dispose() {
+  void _resetInteractionState({required bool notifyParent}) {
+    _syncAnimGen++;
+    _isSyncingFromPage = false;
+    if (_isScrubbing) {
+      _isScrubbing = false;
+      if (notifyParent) {
+        widget.onScrubStateChanged?.call(false);
+      }
+    }
     if (_activeTouchPointers > 0) {
       _activeTouchPointers = 0;
-      widget.onPointerTouchChanged?.call(false);
+      if (notifyParent) {
+        widget.onPointerTouchChanged?.call(false);
+      }
     }
+  }
+
+  @override
+  void dispose() {
+    _resetInteractionState(notifyParent: true);
     widget.pageListenable?.removeListener(_onPageListenableTick);
     _scrollController.dispose();
     _focusCoordinator.dispose();
@@ -169,12 +190,33 @@ class _ViewerFilmstripScrubberState extends State<ViewerFilmstripScrubber> {
     if ((_scrollController.offset - targetOffset).abs() < 0.35) {
       return;
     }
+    _syncAnimGen++;
     _isSyncingFromPage = true;
     try {
       _scrollController.jumpTo(targetOffset);
     } finally {
       _isSyncingFromPage = false;
     }
+  }
+
+  void _animateStripToOffset(double targetOffset, {required Duration duration}) {
+    if (!_scrollController.hasClients ||
+        !_scrollController.position.haveDimensions) {
+      return;
+    }
+    final int animGen = ++_syncAnimGen;
+    _isSyncingFromPage = true;
+    _scrollController
+        .animateTo(
+          targetOffset,
+          duration: duration,
+          curve: AppMotion.switchCurve,
+        )
+        .whenComplete(() {
+          if (animGen == _syncAnimGen) {
+            _isSyncingFromPage = false;
+          }
+        });
   }
 
   void _emitCrownTick(int targetIndex) {
@@ -189,15 +231,23 @@ class _ViewerFilmstripScrubberState extends State<ViewerFilmstripScrubber> {
   }
 
   bool _handleScrollNotification(ScrollNotification notification) {
-    if (_isSyncingFromPage || widget.entries.isEmpty) return false;
+    if (widget.entries.isEmpty) return false;
 
     if (notification is ScrollStartNotification &&
         notification.dragDetails != null) {
+      // 用户主动拖拽时立即取消任何程序驱动动画令牌，防止 _isSyncingFromPage 吞掉滑扫。
+      _syncAnimGen++;
+      _isSyncingFromPage = false;
       if (!_isScrubbing) {
         _isScrubbing = true;
         widget.onScrubStateChanged?.call(true);
       }
-    } else if (notification is ScrollUpdateNotification && _isScrubbing) {
+      return false;
+    }
+
+    if (_isSyncingFromPage) return false;
+
+    if (notification is ScrollUpdateNotification && _isScrubbing) {
       final double exactPage =
           (notification.metrics.pixels / ViewerFilmstripScrubber.itemExtent)
               .clamp(0.0, (widget.entries.length - 1).toDouble());
@@ -238,18 +288,12 @@ class _ViewerFilmstripScrubberState extends State<ViewerFilmstripScrubber> {
                 _scrollController.position.maxScrollExtent,
               );
           if ((_scrollController.offset - snapOffset).abs() > 0.5) {
-            _isSyncingFromPage = true;
-            _scrollController
-                .animateTo(
-                  snapOffset,
-                  duration: AppMotion.reduceMotionOf(context)
-                      ? Duration.zero
-                      : const Duration(milliseconds: 140),
-                  curve: AppMotion.switchCurve,
-                )
-                .whenComplete(() {
-                  _isSyncingFromPage = false;
-                });
+            _animateStripToOffset(
+              snapOffset,
+              duration: AppMotion.reduceMotionOf(context)
+                  ? Duration.zero
+                  : const Duration(milliseconds: 140),
+            );
           }
         }
       });
@@ -273,16 +317,7 @@ class _ViewerFilmstripScrubberState extends State<ViewerFilmstripScrubber> {
       if (AppMotion.reduceMotionOf(context)) {
         _jumpStripToPage(index.toDouble());
       } else {
-        _isSyncingFromPage = true;
-        _scrollController
-            .animateTo(
-              target,
-              duration: AppMotion.quickSwitch,
-              curve: AppMotion.switchCurve,
-            )
-            .whenComplete(() {
-              _isSyncingFromPage = false;
-            });
+        _animateStripToOffset(target, duration: AppMotion.quickSwitch);
       }
     }
   }
@@ -371,6 +406,8 @@ class _ViewerFilmstripScrubberState extends State<ViewerFilmstripScrubber> {
                                 'filmstrip_frame_${photo.id}',
                               ),
                               index: index,
+                              totalCount: widget.entries.length,
+                              isSelected: index == widget.currentIndex,
                               photo: photo,
                               theme: theme,
                               dpr: dpr,
@@ -494,6 +531,8 @@ class _FilmstripFrameCell extends StatelessWidget {
   const _FilmstripFrameCell({
     super.key,
     required this.index,
+    required this.totalCount,
+    required this.isSelected,
     required this.photo,
     required this.theme,
     required this.dpr,
@@ -505,6 +544,8 @@ class _FilmstripFrameCell extends StatelessWidget {
   static const double _fixedFrameHeight = 36.0;
 
   final int index;
+  final int totalCount;
+  final bool isSelected;
   final PhotoItem photo;
   final AdaptivePhotoTheme theme;
   final double dpr;
@@ -547,10 +588,20 @@ class _FilmstripFrameCell extends StatelessWidget {
         ? theme.canvasBase
         : Colors.black;
 
-    return GestureDetector(
-      behavior: HitTestBehavior.opaque,
-      onTap: onTap,
-      child: Center(
+    final String trimmedCaption = photo.caption.trim();
+    final String frameSemanticLabel = trimmedCaption.isNotEmpty
+        ? '第 ${index + 1} 张，共 $totalCount 张，$trimmedCaption'
+        : '第 ${index + 1} 张，共 $totalCount 张';
+
+    return Semantics(
+      button: true,
+      selected: isSelected,
+      excludeSemantics: true,
+      label: frameSemanticLabel,
+      child: GestureDetector(
+        behavior: HitTestBehavior.opaque,
+        onTap: onTap,
+        child: Center(
         child: ValueListenableBuilder<double>(
           valueListenable: proximityListenable,
           child: thumbImage,
@@ -610,6 +661,7 @@ class _FilmstripFrameCell extends StatelessWidget {
           },
         ),
       ),
+      ),
     );
   }
 }
@@ -633,8 +685,11 @@ class _SafeFirstFrameThumb extends StatefulWidget {
 class _SafeFirstFrameThumbState extends State<_SafeFirstFrameThumb> {
   ImageStream? _stream;
   ImageStreamListener? _listener;
+  ImageStreamCompleterHandle? _keepAliveHandle;
   ImageInfo? _imageInfo;
   bool _failed = false;
+  bool _resolvingStream = false;
+  int _resolveGen = 0;
 
   @override
   void initState() {
@@ -652,25 +707,31 @@ class _SafeFirstFrameThumbState extends State<_SafeFirstFrameThumb> {
     }
   }
 
+  void _releaseKeepAlive() {
+    _keepAliveHandle?.dispose();
+    _keepAliveHandle = null;
+  }
+
   void _resolve() {
+    final int gen = ++_resolveGen;
     final stream = widget.provider.resolve(ImageConfiguration.empty);
     _stream = stream;
-    ImageStreamCompleterHandle? keepAliveHandle;
     bool settled = false;
 
-    void releaseKeepAlive() {
+    void finishKeepAlive() {
       if (settled) return;
       settled = true;
-      keepAliveHandle?.dispose();
-      keepAliveHandle = null;
+      if (gen == _resolveGen) {
+        _releaseKeepAlive();
+      }
     }
 
     final listener = ImageStreamListener(
       (ImageInfo info, bool synchronousCall) {
-        releaseKeepAlive();
-        if (!mounted) return;
+        finishKeepAlive();
+        if (!mounted || gen != _resolveGen) return;
         final cloned = info.clone();
-        if (synchronousCall) {
+        if (synchronousCall || _resolvingStream) {
           _imageInfo?.dispose();
           _imageInfo = cloned;
           _failed = false;
@@ -683,28 +744,38 @@ class _SafeFirstFrameThumbState extends State<_SafeFirstFrameThumb> {
         }
       },
       onError: (_, _) {
-        releaseKeepAlive();
-        if (!mounted) return;
-        setState(() {
+        finishKeepAlive();
+        if (!mounted || gen != _resolveGen) return;
+        if (_resolvingStream) {
           _failed = true;
-        });
+        } else {
+          setState(() {
+            _failed = true;
+          });
+        }
       },
     );
     _listener = listener;
-    keepAliveHandle = stream.completer?.keepAlive();
-    stream.addListener(listener);
+    _resolvingStream = true;
+    try {
+      _keepAliveHandle = stream.completer?.keepAlive();
+      stream.addListener(listener);
+    } finally {
+      _resolvingStream = false;
+    }
     if (settled) {
-      keepAliveHandle?.dispose();
-      keepAliveHandle = null;
+      _releaseKeepAlive();
     }
   }
 
   void _detach() {
+    _resolveGen++;
     if (_stream != null && _listener != null) {
       _stream!.removeListener(_listener!);
     }
     _stream = null;
     _listener = null;
+    _releaseKeepAlive();
   }
 
   @override

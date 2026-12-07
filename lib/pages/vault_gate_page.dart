@@ -59,7 +59,7 @@ class VaultGatePage extends StatefulWidget {
 }
 
 class _VaultGatePageState extends State<VaultGatePage>
-    with SingleTickerProviderStateMixin {
+    with SingleTickerProviderStateMixin, WidgetsBindingObserver {
   static const int _minPinLength = 4;
   static const int _maxPinLength = 8;
 
@@ -68,6 +68,7 @@ class _VaultGatePageState extends State<VaultGatePage>
   FaceDownLockMonitor? _faceDownMonitor;
   bool _initialSyncRequested = false;
   bool _navigatedToHome = false;
+  bool _setupSheetOpen = false;
   bool _autoBiometricTriggered = false;
   Timer? _autoBiometricTimer;
 
@@ -87,6 +88,7 @@ class _VaultGatePageState extends State<VaultGatePage>
   @override
   void initState() {
     super.initState();
+    WidgetsBinding.instance.addObserver(this);
     _shakeController = AnimationController(
       vsync: this,
       duration: const Duration(milliseconds: 380),
@@ -114,6 +116,7 @@ class _VaultGatePageState extends State<VaultGatePage>
 
   void _handleFaceDownExitGate() {
     if (!mounted || _navigatedToHome) return;
+    if (ModalRoute.of(context)?.isCurrent != true) return;
     setState(() {
       _enteredPin = '';
       _errorMessage = null;
@@ -126,6 +129,48 @@ class _VaultGatePageState extends State<VaultGatePage>
     final nav = Navigator.of(context);
     if (nav.canPop()) {
       nav.pop();
+    }
+  }
+
+  @override
+  void didChangeAppLifecycleState(AppLifecycleState state) {
+    if (state == AppLifecycleState.inactive ||
+        state == AppLifecycleState.paused ||
+        state == AppLifecycleState.hidden ||
+        state == AppLifecycleState.detached) {
+      _autoBiometricTimer?.cancel();
+      _autoBiometricTimer = null;
+      if (_enteredPin.isNotEmpty || _showErrorFlash) {
+        if (mounted) {
+          setState(() {
+            _enteredPin = '';
+            _showErrorFlash = false;
+          });
+        } else {
+          _enteredPin = '';
+          _showErrorFlash = false;
+        }
+      }
+    } else if (state == AppLifecycleState.resumed) {
+      final store = _boundVaultStore;
+      if (store == null || _navigatedToHome) return;
+      unawaited(
+        store
+            .refreshStatus()
+            .then<void>((status) {
+              if (!mounted) return;
+              if (status.unlocked) {
+                if (ModalRoute.of(context)?.isCurrent == true) {
+                  _navigateToVaultHome(store);
+                }
+              } else if (status.lockoutRemainingMs > 0) {
+                _startCooldown(status.lockoutRemainingMs);
+              } else if (_isLockedOut) {
+                _stopCooldown();
+              }
+            })
+            .catchError((Object _) {}),
+      );
     }
   }
 
@@ -207,6 +252,7 @@ class _VaultGatePageState extends State<VaultGatePage>
 
   @override
   void dispose() {
+    WidgetsBinding.instance.removeObserver(this);
     _faceDownMonitor?.stop();
     _faceDownMonitor = null;
     widget.libraryStore.removeListener(_onStoreChanged);
@@ -353,15 +399,21 @@ class _VaultGatePageState extends State<VaultGatePage>
   }
 
   Future<void> _openSetupSheet(VaultStore store, AdaptivePhotoTheme theme) async {
-    final created = await VaultSetupSheet.show(
-      context,
-      vaultStore: store,
-      theme: theme,
-      isChangeMode: false,
-    );
-    if (!mounted) return;
-    if ((created == true || store.isUnlocked) && store.isUnlocked) {
-      _navigateToVaultHome(store);
+    if (_setupSheetOpen || _navigatedToHome) return;
+    _setupSheetOpen = true;
+    try {
+      final created = await VaultSetupSheet.show(
+        context,
+        vaultStore: store,
+        theme: theme,
+        isChangeMode: false,
+      );
+      if (!mounted) return;
+      if ((created == true || store.isUnlocked) && store.isUnlocked) {
+        _navigateToVaultHome(store);
+      }
+    } finally {
+      _setupSheetOpen = false;
     }
   }
 
@@ -509,31 +561,38 @@ class _VaultGatePageState extends State<VaultGatePage>
 
   Widget _buildTopBar(AdaptivePhotoTheme theme, {required bool compact}) {
     final pack = theme.pack;
-    return SizedBox(
-      height: compact ? 48 : 52,
-      child: Row(
-        children: <Widget>[
-          GalleryBackButton(
-            key: const Key('vault_gate_back_btn'),
-            theme: theme,
-            onTap: () => Navigator.of(context).maybePop(),
-          ),
-          const SizedBox(width: 4),
-          Expanded(
-            child: Text(
-              '隐私暗室',
-              textAlign: TextAlign.center,
-              maxLines: 1,
-              overflow: TextOverflow.ellipsis,
-              style: ThemeTypography.sectionHeadingStyle(
-                color: theme.textPrimary,
-                fontSize: compact ? 16.5 : 18,
-                letterSpacing: pack.titleLetterSpacing,
+    return MediaQuery.withClampedTextScaling(
+      maxScaleFactor: 1.15,
+      child: ConstrainedBox(
+        constraints: BoxConstraints(minHeight: compact ? 48 : 52),
+        child: Row(
+          children: <Widget>[
+            GalleryBackButton(
+              key: const Key('vault_gate_back_btn'),
+              theme: theme,
+              onTap: () {
+                if (ModalRoute.of(context)?.isCurrent == true) {
+                  Navigator.of(context).maybePop();
+                }
+              },
+            ),
+            const SizedBox(width: 4),
+            Expanded(
+              child: Text(
+                '隐私暗室',
+                textAlign: TextAlign.center,
+                maxLines: 1,
+                overflow: TextOverflow.ellipsis,
+                style: ThemeTypography.sectionHeadingStyle(
+                  color: theme.textPrimary,
+                  fontSize: compact ? 16.5 : 18,
+                  letterSpacing: pack.titleLetterSpacing,
+                ),
               ),
             ),
-          ),
-          const SizedBox(width: 52),
-        ],
+            const SizedBox(width: 52),
+          ],
+        ),
       ),
     );
   }
@@ -562,7 +621,11 @@ class _VaultGatePageState extends State<VaultGatePage>
             ),
             const SizedBox(height: 16),
             SpringPressable(
-              onTap: () => Navigator.of(context).maybePop(),
+              onTap: () {
+                if (ModalRoute.of(context)?.isCurrent == true) {
+                  Navigator.of(context).maybePop();
+                }
+              },
               borderRadius: theme.photoRadius,
               rippleColor: theme.accent,
               child: Container(
@@ -926,15 +989,20 @@ class _VaultGatePageState extends State<VaultGatePage>
             ),
           ),
           child: Center(
-            child: Text(
-              digit,
-              style: ThemeTypography.numeralStyle(
-                color: disabled
-                    ? theme.textSecondary.withValues(alpha: 0.45)
-                    : theme.textPrimary,
-                fontSize: height < 50 ? 20 : 24,
-                fontWeight: FontWeight.w400,
-                height: 1.0,
+            child: FittedBox(
+              fit: BoxFit.scaleDown,
+              child: Text(
+                digit,
+                maxLines: 1,
+                softWrap: false,
+                style: ThemeTypography.numeralStyle(
+                  color: disabled
+                      ? theme.textSecondary.withValues(alpha: 0.45)
+                      : theme.textPrimary,
+                  fontSize: height < 50 ? 20 : 24,
+                  fontWeight: FontWeight.w400,
+                  height: 1.0,
+                ),
               ),
             ),
           ),
@@ -1069,10 +1137,12 @@ class _VaultGatePageState extends State<VaultGatePage>
     }
 
     Widget buildKeypadRowsAndSubmit() {
-      return Column(
-        mainAxisSize: MainAxisSize.min,
-        crossAxisAlignment: CrossAxisAlignment.stretch,
-        children: <Widget>[
+      return MediaQuery.withClampedTextScaling(
+        maxScaleFactor: 1.15,
+        child: Column(
+          mainAxisSize: MainAxisSize.min,
+          crossAxisAlignment: CrossAxisAlignment.stretch,
+          children: <Widget>[
           // 第 1 行：1 2 3
           Row(
             children: <Widget>[
@@ -1281,6 +1351,7 @@ class _VaultGatePageState extends State<VaultGatePage>
             ),
           ),
         ],
+        ),
       );
     }
 
@@ -1289,155 +1360,159 @@ class _VaultGatePageState extends State<VaultGatePage>
       final double vTop = compactSplit ? 4.0 : 12.0;
       final double vBottom = compactSplit ? 8.0 : 20.0;
       final double splitGap = compactSplit ? 16.0 : 28.0;
-      return SingleChildScrollView(
-        physics: const BouncingScrollPhysics(),
-        padding: EdgeInsets.fromLTRB(hPad, vTop, hPad, vBottom),
-        child: ConstrainedBox(
-          constraints: BoxConstraints(
-            minHeight: math.max(0.0, constraints.maxHeight - vTop - vBottom),
-          ),
-          child: Center(
-            child: ConstrainedBox(
-              constraints: const BoxConstraints(maxWidth: 840.0),
-              child: Row(
-                key: const Key('vault_gate_tablet_landscape_split'),
-                crossAxisAlignment: CrossAxisAlignment.center,
-                children: <Widget>[
-                  Expanded(
-                    flex: compactSplit ? 46 : 44,
-                    child: OpticalSurfaceCard(
-                      theme: theme,
-                      color: theme.cardSurfaceBg,
-                      borderRadius: compactSplit ? 20 : 24,
-                      elevation: 0.8,
-                      padding: compactSplit
-                          ? const EdgeInsets.fromLTRB(16, 14, 16, 14)
-                          : const EdgeInsets.fromLTRB(24, 28, 24, 28),
-                      child: Column(
-                        mainAxisSize: MainAxisSize.min,
-                        crossAxisAlignment: CrossAxisAlignment.center,
-                        children: <Widget>[
-                          Container(
-                            width: compactSplit ? 42 : 62,
-                            height: compactSplit ? 42 : 62,
-                            decoration: BoxDecoration(
-                              shape: BoxShape.circle,
-                              color: theme.accentSoft,
-                              border: Border.all(
-                                color: theme.accent.withValues(alpha: 0.32),
-                                width: theme.cardBorderWidth,
-                              ),
-                            ),
-                            child: Icon(
-                              _isLockedOut
-                                  ? Icons.timer_outlined
-                                  : Icons.lock_outline_rounded,
-                              size: compactSplit ? 20 : 26,
-                              color: _isLockedOut
-                                  ? theme.dangerColor
-                                  : theme.accent,
-                            ),
-                          ),
-                          SizedBox(height: compactSplit ? 8 : 16),
-                          Text(
-                            '私密暗室解锁',
-                            textAlign: TextAlign.center,
-                            maxLines: 1,
-                            overflow: TextOverflow.ellipsis,
-                            style: ThemeTypography.titleStyle(
-                              color: theme.textPrimary,
-                              fontSize: compactSplit ? 17.5 : 22,
-                              letterSpacing: pack.titleLetterSpacing * 0.7,
-                            ),
-                          ),
-                          SizedBox(height: compactSplit ? 4 : 8),
-                          Text(
-                            statusText,
-                            key: Key(
-                              _isLockedOut
-                                  ? 'vault_gate_cooldown_text'
-                                  : 'vault_gate_status_text',
-                            ),
-                            textAlign: TextAlign.center,
-                            maxLines: 2,
-                            overflow: TextOverflow.ellipsis,
-                            style: ThemeTypography.metaStyle(
-                              color: statusColor,
-                              fontSize: compactSplit ? 12.0 : 13,
-                              fontWeight: _isLockedOut || _errorMessage != null
-                                  ? FontWeight.w500
-                                  : FontWeight.w400,
-                            ),
-                          ),
-                          SizedBox(height: compactSplit ? 12 : 20),
-                          _buildPinDots(theme, compact: compactSplit),
-                          SizedBox(height: compactSplit ? 12 : 22),
-                          Container(
-                            padding: EdgeInsets.symmetric(
-                              horizontal: compactSplit ? 10 : 12,
-                              vertical: compactSplit ? 6 : 8,
-                            ),
-                            decoration: BoxDecoration(
-                              borderRadius: BorderRadius.circular(12),
-                              color: theme.surfaceSecondary,
-                              border: Border.all(
-                                color: theme.cardBorderColor,
-                                width: theme.cardBorderWidth,
-                              ),
-                            ),
-                            child: Row(
-                              mainAxisSize: MainAxisSize.min,
-                              children: <Widget>[
-                                Icon(
-                                  Icons.verified_user_outlined,
-                                  size: compactSplit ? 13 : 14,
-                                  color: theme.accent,
+      return MediaQuery.withClampedTextScaling(
+        maxScaleFactor: 1.15,
+        child: SingleChildScrollView(
+          physics: const BouncingScrollPhysics(),
+          padding: EdgeInsets.fromLTRB(hPad, vTop, hPad, vBottom),
+          child: ConstrainedBox(
+            constraints: BoxConstraints(
+              minHeight: math.max(0.0, constraints.maxHeight - vTop - vBottom),
+            ),
+            child: Center(
+              child: ConstrainedBox(
+                constraints: const BoxConstraints(maxWidth: 840.0),
+                child: Row(
+                  key: const Key('vault_gate_tablet_landscape_split'),
+                  crossAxisAlignment: CrossAxisAlignment.center,
+                  children: <Widget>[
+                    Expanded(
+                      flex: compactSplit ? 46 : 44,
+                      child: OpticalSurfaceCard(
+                        theme: theme,
+                        color: theme.cardSurfaceBg,
+                        borderRadius: compactSplit ? 20 : 24,
+                        elevation: 0.8,
+                        padding: compactSplit
+                            ? const EdgeInsets.fromLTRB(16, 14, 16, 14)
+                            : const EdgeInsets.fromLTRB(24, 28, 24, 28),
+                        child: Column(
+                          mainAxisSize: MainAxisSize.min,
+                          crossAxisAlignment: CrossAxisAlignment.center,
+                          children: <Widget>[
+                            Container(
+                              width: compactSplit ? 42 : 62,
+                              height: compactSplit ? 42 : 62,
+                              decoration: BoxDecoration(
+                                shape: BoxShape.circle,
+                                color: theme.accentSoft,
+                                border: Border.all(
+                                  color: theme.accent.withValues(alpha: 0.32),
+                                  width: theme.cardBorderWidth,
                                 ),
-                                const SizedBox(width: 6),
-                                Flexible(
-                                  child: Text(
-                                    '本机加密隔离 · 离开应用自动清零重锁',
-                                    maxLines: compactSplit ? 1 : 2,
-                                    overflow: TextOverflow.ellipsis,
-                                    style: ThemeTypography.metaStyle(
-                                      color: theme.textSecondary,
-                                      fontSize: compactSplit ? 10.8 : 11.4,
+                              ),
+                              child: Icon(
+                                _isLockedOut
+                                    ? Icons.timer_outlined
+                                    : Icons.lock_outline_rounded,
+                                size: compactSplit ? 20 : 26,
+                                color: _isLockedOut
+                                    ? theme.dangerColor
+                                    : theme.accent,
+                              ),
+                            ),
+                            SizedBox(height: compactSplit ? 8 : 16),
+                            Text(
+                              '私密暗室解锁',
+                              textAlign: TextAlign.center,
+                              maxLines: 1,
+                              overflow: TextOverflow.ellipsis,
+                              style: ThemeTypography.titleStyle(
+                                color: theme.textPrimary,
+                                fontSize: compactSplit ? 17.5 : 22,
+                                letterSpacing: pack.titleLetterSpacing * 0.7,
+                              ),
+                            ),
+                            SizedBox(height: compactSplit ? 4 : 8),
+                            Text(
+                              statusText,
+                              key: Key(
+                                _isLockedOut
+                                    ? 'vault_gate_cooldown_text'
+                                    : 'vault_gate_status_text',
+                              ),
+                              textAlign: TextAlign.center,
+                              maxLines: 2,
+                              overflow: TextOverflow.ellipsis,
+                              style: ThemeTypography.metaStyle(
+                                color: statusColor,
+                                fontSize: compactSplit ? 12.0 : 13,
+                                fontWeight:
+                                    _isLockedOut || _errorMessage != null
+                                    ? FontWeight.w500
+                                    : FontWeight.w400,
+                              ),
+                            ),
+                            SizedBox(height: compactSplit ? 12 : 20),
+                            _buildPinDots(theme, compact: compactSplit),
+                            SizedBox(height: compactSplit ? 12 : 22),
+                            Container(
+                              padding: EdgeInsets.symmetric(
+                                horizontal: compactSplit ? 10 : 12,
+                                vertical: compactSplit ? 6 : 8,
+                              ),
+                              decoration: BoxDecoration(
+                                borderRadius: BorderRadius.circular(12),
+                                color: theme.surfaceSecondary,
+                                border: Border.all(
+                                  color: theme.cardBorderColor,
+                                  width: theme.cardBorderWidth,
+                                ),
+                              ),
+                              child: Row(
+                                mainAxisSize: MainAxisSize.min,
+                                children: <Widget>[
+                                  Icon(
+                                    Icons.verified_user_outlined,
+                                    size: compactSplit ? 13 : 14,
+                                    color: theme.accent,
+                                  ),
+                                  const SizedBox(width: 6),
+                                  Flexible(
+                                    child: Text(
+                                      '本机加密隔离 · 离开应用自动清零重锁',
+                                      maxLines: compactSplit ? 1 : 2,
+                                      overflow: TextOverflow.ellipsis,
+                                      style: ThemeTypography.metaStyle(
+                                        color: theme.textSecondary,
+                                        fontSize: compactSplit ? 10.8 : 11.4,
+                                      ),
                                     ),
                                   ),
-                                ),
-                              ],
+                                ],
+                              ),
                             ),
+                          ],
+                        ),
+                      ),
+                    ),
+                    SizedBox(width: splitGap),
+                    Expanded(
+                      flex: compactSplit ? 54 : 56,
+                      child: Center(
+                        child: ConstrainedBox(
+                          constraints: BoxConstraints(
+                            maxWidth: compactSplit ? 340.0 : 360.0,
                           ),
-                        ],
-                      ),
-                    ),
-                  ),
-                  SizedBox(width: splitGap),
-                  Expanded(
-                    flex: compactSplit ? 54 : 56,
-                    child: Center(
-                      child: ConstrainedBox(
-                        constraints: BoxConstraints(
-                          maxWidth: compactSplit ? 340.0 : 360.0,
-                        ),
-                        child: OpticalSurfaceCard(
-                          key: const Key('vault_keypad_stage'),
-                          theme: theme,
-                          color: theme.cardSurfaceBg,
-                          borderRadius: compactSplit ? 20 : 24,
-                          elevation: 0.85,
-                          padding: compactSplit
-                              ? const EdgeInsets.symmetric(
-                                  horizontal: 14,
-                                  vertical: 10,
-                                )
-                              : const EdgeInsets.fromLTRB(20, 20, 20, 20),
-                          child: buildKeypadRowsAndSubmit(),
+                          child: OpticalSurfaceCard(
+                            key: const Key('vault_keypad_stage'),
+                            theme: theme,
+                            color: theme.cardSurfaceBg,
+                            borderRadius: compactSplit ? 20 : 24,
+                            elevation: 0.85,
+                            padding: compactSplit
+                                ? const EdgeInsets.symmetric(
+                                    horizontal: 14,
+                                    vertical: 10,
+                                  )
+                                : const EdgeInsets.fromLTRB(20, 20, 20, 20),
+                            child: buildKeypadRowsAndSubmit(),
+                          ),
                         ),
                       ),
                     ),
-                  ),
-                ],
+                  ],
+                ),
               ),
             ),
           ),
@@ -1528,6 +1603,7 @@ class _VaultGatePageState extends State<VaultGatePage>
       value: SystemUiOverlayStyle(
         statusBarColor: Colors.transparent,
         statusBarIconBrightness: theme.statusBarIconBrightness,
+        statusBarBrightness: theme.isLight ? Brightness.light : Brightness.dark,
         systemNavigationBarColor: theme.canvasBase,
         systemNavigationBarIconBrightness: theme.statusBarIconBrightness,
       ),

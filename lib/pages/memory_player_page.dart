@@ -30,6 +30,18 @@ import '../widgets/spring_pressable.dart';
 import '../widgets/theater_bgm_sheet.dart';
 import 'viewer/viewer_display_controller.dart';
 
+/// 沉浸暗房高对比暖金（与暗底对比度 >= 9.2:1，高于 WCAG AAA 7:1）。
+const Color _kTheaterWarmGold = Color(0xFFD9B684);
+
+/// 精装画框诗签柔和暗影（静态常量，不影响字形缓存）。
+const List<Shadow> _kEditorialTextShadows = <Shadow>[
+  Shadow(
+    color: Color(0x8A000000),
+    blurRadius: 6,
+    offset: Offset(0, 1),
+  ),
+];
+
 /// V10.0 双人剧场电影级人脸感知 Ken Burns 运镜模式。
 enum KenBurnsCameraMode {
   classicCenterPush,
@@ -319,6 +331,9 @@ class _MemoryPlayerPageState extends State<MemoryPlayerPage>
   bool _backgroundPaused = false;
   bool _hudVisible = true;
   bool _pendingBgmSwitch = false;
+  bool _bgmSheetOpen = false;
+  bool _sessionAcquired = false;
+  bool _wakelockHeld = false;
   ViewerOrientationLockMode _orientationLock =
       ViewerOrientationLockMode.unlocked;
 
@@ -346,10 +361,10 @@ class _MemoryPlayerPageState extends State<MemoryPlayerPage>
     return '默认 · 海浪轻语';
   }
 
-  late final int _ambientSessionToken;
-  late final int _wakelockToken;
-  late final int _motionOwnerToken;
-  late final bool _wasMutedBeforeTheater;
+  int? _ambientSessionToken;
+  int? _wakelockToken;
+  int? _motionOwnerToken;
+  bool _wasMutedBeforeTheater = false;
   late final Animation<double> _fadeOutOpacity = _ListenableOpacityAnimation(
     _fadeElapsedMs,
     (fadeMs) => 1.0 - Curves.easeInOut.transform((fadeMs / _crossFadeMs).clamp(0.0, 1.0)),
@@ -359,56 +374,100 @@ class _MemoryPlayerPageState extends State<MemoryPlayerPage>
     (fadeMs) => Curves.easeInOut.transform((fadeMs / _crossFadeMs).clamp(0.0, 1.0)),
   );
 
+  void _syncMainTicker() {
+    final bool shouldRun =
+        _sessionAcquired &&
+        widget.album.photos.isNotEmpty &&
+        !_isPaused &&
+        _stage != _PlaybackStage.ending &&
+        !_backgroundPaused;
+    if (shouldRun) {
+      if (!_ticker.isActive) {
+        _lastTickElapsed = null;
+        _ticker.start();
+      }
+    } else {
+      if (_ticker.isActive) {
+        _ticker.stop();
+      }
+      _lastTickElapsed = null;
+    }
+  }
+
+  void _syncWakelock({required bool active}) {
+    if (!_sessionAcquired || _wakelockToken == null) return;
+    if (active) {
+      if (!_wakelockHeld) {
+        _wakelockHeld = true;
+        unawaited(WakelockService.enable(sessionToken: _wakelockToken));
+      }
+    } else {
+      if (_wakelockHeld) {
+        _wakelockHeld = false;
+        unawaited(WakelockService.disable(sessionToken: _wakelockToken));
+      }
+    }
+  }
+
   @override
   void initState() {
     super.initState();
-    _ambientSessionToken = SoundService.instance.acquireAmbientSession();
-    _wakelockToken = WakelockService.acquireSession();
-    _motionOwnerToken = MotionPlayerService.instance.acquireOwnerToken();
+    final bool isEmptyAlbum = widget.album.photos.isEmpty;
+    _sessionAcquired = !isEmptyAlbum;
     _wasMutedBeforeTheater = SoundService.instance.isMuted.value;
     WidgetsBinding.instance.addObserver(this);
-    SoundService.instance.audioFocusLostNotifier.addListener(
-      _onAudioFocusLostChanged,
-    );
-    _lastHandledBgmFallbackTick =
-        SoundService.instance.customBgmFallbackTickNotifier.value;
-    SoundService.instance.customBgmFallbackTickNotifier.addListener(
-      _onCustomBgmFallback,
-    );
-    _motionEventSub = MotionPlayerService.instance.events.listen(
-      _onMotionPlayerEvent,
-      onError: (_) {},
-    );
-    TiltSensorService.instance.attach();
-    unawaited(WakelockService.enable(sessionToken: _wakelockToken));
-    unawaited(ViewerDisplayController.acquireHdrColorMode());
-    unawaited(ViewerDisplayController.acquireLandscapeSupport());
     _orientationLock = ViewerDisplayController.orientationLockMode;
-    unawaited(
-      SoundService.instance.startAmbient(
-        customAudioPath: _effectiveBgmPath,
-        sessionToken: _ambientSessionToken,
-      ),
-    );
     _enterImmersiveMode();
 
     _revealController = AnimationController(
       vsync: this,
       duration: const Duration(milliseconds: 420),
     );
-    _ticker = createTicker(_onTick)..start();
+    _ticker = createTicker(_onTick);
 
-    WidgetsBinding.instance.addPostFrameCallback((_) {
-      if (!mounted) {
-        return;
-      }
-      if (AppMotion.reduceMotionOf(context)) {
-        _revealController.value = 1.0;
-      } else {
-        _revealController.forward();
-      }
-      _warmupPhotos();
-    });
+    if (_sessionAcquired) {
+      _ambientSessionToken = SoundService.instance.acquireAmbientSession();
+      _wakelockToken = WakelockService.acquireSession();
+      _motionOwnerToken = MotionPlayerService.instance.acquireOwnerToken();
+      SoundService.instance.audioFocusLostNotifier.addListener(
+        _onAudioFocusLostChanged,
+      );
+      _lastHandledBgmFallbackTick =
+          SoundService.instance.customBgmFallbackTickNotifier.value;
+      SoundService.instance.customBgmFallbackTickNotifier.addListener(
+        _onCustomBgmFallback,
+      );
+      _motionEventSub = MotionPlayerService.instance.events.listen(
+        _onMotionPlayerEvent,
+        onError: (_) {},
+      );
+      TiltSensorService.instance.attach();
+      _wakelockHeld = true;
+      unawaited(WakelockService.enable(sessionToken: _wakelockToken));
+      unawaited(ViewerDisplayController.acquireHdrColorMode());
+      unawaited(ViewerDisplayController.acquireLandscapeSupport());
+      unawaited(
+        SoundService.instance.startAmbient(
+          customAudioPath: _effectiveBgmPath,
+          sessionToken: _ambientSessionToken,
+        ),
+      );
+      _syncMainTicker();
+
+      WidgetsBinding.instance.addPostFrameCallback((_) {
+        if (!mounted) {
+          return;
+        }
+        if (AppMotion.reduceMotionOf(context)) {
+          _revealController.value = 1.0;
+        } else {
+          _revealController.forward();
+        }
+        _warmupPhotos();
+      });
+    } else {
+      _revealController.value = 1.0;
+    }
   }
 
   @override
@@ -426,39 +485,45 @@ class _MemoryPlayerPageState extends State<MemoryPlayerPage>
     _motionSessionGen += 1;
     unawaited(_motionEventSub?.cancel());
     _motionEventSub = null;
-    SoundService.instance.audioFocusLostNotifier.removeListener(
-      _onAudioFocusLostChanged,
-    );
-    SoundService.instance.customBgmFallbackTickNotifier.removeListener(
-      _onCustomBgmFallback,
-    );
     WidgetsBinding.instance.removeObserver(this);
-    final isAmbientOwner =
-        SoundService.instance.isAmbientSessionActive(_ambientSessionToken);
-    unawaited(
-      MotionPlayerService.instance.disposeTexture(
-        _motionState.value.textureId,
-        _motionOwnerToken,
-      ),
-    );
-    TiltSensorService.instance.detach();
     _ticker.dispose();
     _revealController.dispose();
     _stageElapsedMs.dispose();
     _fadeElapsedMs.dispose();
     _motionState.dispose();
     GlassToast.dismiss();
-    if (isAmbientOwner &&
-        !_wasMutedBeforeTheater &&
-        SoundService.instance.isMuted.value) {
-      unawaited(SoundService.instance.setMuted(false));
+    if (_sessionAcquired) {
+      SoundService.instance.audioFocusLostNotifier.removeListener(
+        _onAudioFocusLostChanged,
+      );
+      SoundService.instance.customBgmFallbackTickNotifier.removeListener(
+        _onCustomBgmFallback,
+      );
+      final isAmbientOwner =
+          _ambientSessionToken != null &&
+          SoundService.instance.isAmbientSessionActive(_ambientSessionToken!);
+      unawaited(
+        MotionPlayerService.instance.disposeTexture(
+          _motionState.value.textureId,
+          _motionOwnerToken,
+        ),
+      );
+      TiltSensorService.instance.detach();
+      if (isAmbientOwner &&
+          !_wasMutedBeforeTheater &&
+          SoundService.instance.isMuted.value) {
+        unawaited(SoundService.instance.setMuted(false));
+      }
+      unawaited(
+        SoundService.instance.stopAmbient(sessionToken: _ambientSessionToken),
+      );
+      if (_wakelockHeld) {
+        _wakelockHeld = false;
+        unawaited(WakelockService.disable(sessionToken: _wakelockToken));
+      }
+      unawaited(ViewerDisplayController.releaseLandscapeSupport());
+      unawaited(ViewerDisplayController.releaseHdrColorMode());
     }
-    unawaited(
-      SoundService.instance.stopAmbient(sessionToken: _ambientSessionToken),
-    );
-    unawaited(WakelockService.disable(sessionToken: _wakelockToken));
-    unawaited(ViewerDisplayController.releaseLandscapeSupport());
-    unawaited(ViewerDisplayController.releaseHdrColorMode());
     _restoreSystemUi();
     super.dispose();
   }
@@ -475,11 +540,15 @@ class _MemoryPlayerPageState extends State<MemoryPlayerPage>
 
   @override
   void didChangeAppLifecycleState(AppLifecycleState state) {
+    if (!_sessionAcquired) {
+      return;
+    }
     if (state == AppLifecycleState.paused ||
         state == AppLifecycleState.inactive ||
         state == AppLifecycleState.hidden ||
         state == AppLifecycleState.detached) {
       unawaited(SoundService.instance.pauseAmbient());
+      _syncWakelock(active: false);
       _stopLivePhotoPlayback(pauseBeforeDispose: true);
       if (_stage != _PlaybackStage.ending &&
           (!_backgroundPaused || !_userPaused || _holdPaused)) {
@@ -492,11 +561,15 @@ class _MemoryPlayerPageState extends State<MemoryPlayerPage>
           _lastTickElapsed = null;
         });
       }
+      _syncMainTicker();
     } else if (state == AppLifecycleState.resumed) {
       // 回到前台时若由后台暂停，保持暂停态并展示舞台中央「轻触继续」胶囊，等待用户轻触恢复
       if (_backgroundPaused && _stage != _PlaybackStage.ending) {
         _lastTickElapsed = null;
+      } else if (!_isPaused && _stage != _PlaybackStage.ending) {
+        _syncWakelock(active: true);
       }
+      _syncMainTicker();
     }
   }
 
@@ -548,7 +621,11 @@ class _MemoryPlayerPageState extends State<MemoryPlayerPage>
 
   Future<void> _openBgmSheet(AdaptivePhotoTheme theme) async {
     final store = widget.libraryStore;
-    if (store == null || !_canManageBgm) return;
+    if (_bgmSheetOpen || store == null || !_canManageBgm) return;
+    _bgmSheetOpen = true;
+    final bool wasPlayingBeforeSheet =
+        !_isPaused && _stage != _PlaybackStage.ending;
+    bool bgmChangedInSheet = false;
     V3HapticsBridge.trigger('light_tap');
     _hudHideTimer?.cancel();
 
@@ -556,119 +633,166 @@ class _MemoryPlayerPageState extends State<MemoryPlayerPage>
       themeId: GalleryThemeId.eveningCinema,
     );
 
-    await showTheaterBgmSheet(
-      context: context,
-      theme: cinemaSheetTheme,
-      libraryStore: store,
-      albumId: widget.album.albumId,
-      fallbackAlbum: widget.album,
-      sheetKey: const Key('theater_bgm_sheet'),
-      pickButtonKey: const Key('theater_bgm_pick_btn'),
-      resetButtonKey: const Key('theater_bgm_reset_btn'),
-      showResetWhenDefault: false,
-      onPickAudio: () async {
-        final bool wasManualPausedBeforePick =
-            _userPaused && !_backgroundPaused;
-        final res = await MediaImportService.instance.pickAudio();
-        final String? newPath = res.path?.trim();
-        if (!mounted) {
-          if (res.status == AudioPickStatus.success &&
-              newPath != null &&
-              newPath.isNotEmpty &&
-              !store.containsMediaPath(newPath)) {
-            unawaited(MediaImportService.instance.deleteLocalFile(newPath));
+    try {
+      await showTheaterBgmSheet(
+        context: context,
+        theme: cinemaSheetTheme,
+        libraryStore: store,
+        albumId: widget.album.albumId,
+        fallbackAlbum: widget.album,
+        sheetKey: const Key('theater_bgm_sheet'),
+        pickButtonKey: const Key('theater_bgm_pick_btn'),
+        resetButtonKey: const Key('theater_bgm_reset_btn'),
+        showResetWhenDefault: false,
+        onPickAudio: () async {
+          final bool wasManualPausedBeforePick =
+              _userPaused && !_backgroundPaused;
+          final res = await MediaImportService.instance.pickAudio();
+          final String? newPath = res.path?.trim();
+          if (!mounted) {
+            if (res.status == AudioPickStatus.success &&
+                newPath != null &&
+                newPath.isNotEmpty &&
+                !store.containsMediaPath(newPath)) {
+              unawaited(MediaImportService.instance.deleteLocalFile(newPath));
+            }
+            return false;
           }
-          return false;
-        }
-        if (res.status == AudioPickStatus.cancelled) {
-          return false;
-        }
-        if (res.status != AudioPickStatus.success ||
-            newPath == null ||
-            newPath.isEmpty) {
-          GlassToast.show(
-            context,
-            DiagnosticLogService.describeStructuredError(res.errorCode),
-            theme: theme,
-            icon: Icons.music_off_rounded,
+          if (res.status == AudioPickStatus.cancelled) {
+            return false;
+          }
+          if (res.status != AudioPickStatus.success ||
+              newPath == null ||
+              newPath.isEmpty) {
+            GlassToast.show(
+              context,
+              DiagnosticLogService.describeStructuredError(res.errorCode),
+              theme: theme,
+              icon: Icons.music_off_rounded,
+            );
+            return false;
+          }
+          if (store.albumById(widget.album.albumId) == null) {
+            if (!store.containsMediaPath(newPath)) {
+              unawaited(MediaImportService.instance.deleteLocalFile(newPath));
+            }
+            return true;
+          }
+          final String newTitle =
+              (res.title != null && res.title!.trim().isNotEmpty)
+              ? res.title!.trim()
+              : '自定义配乐';
+          store.updateAlbum(
+            albumId: widget.album.albumId,
+            bgmPath: newPath,
+            bgmTitle: newTitle,
           );
-          return false;
-        }
-        if (store.albumById(widget.album.albumId) == null) {
-          if (!store.containsMediaPath(newPath)) {
-            unawaited(MediaImportService.instance.deleteLocalFile(newPath));
+          bgmChangedInSheet = true;
+          if (!wasManualPausedBeforePick &&
+              _backgroundPaused &&
+              _stage != _PlaybackStage.ending) {
+            setState(() {
+              _backgroundPaused = false;
+              _userPaused = false;
+              _holdPaused = false;
+              _lastTickElapsed = null;
+            });
+            _syncWakelock(active: true);
+            _syncMainTicker();
+            _syncActiveMotionForCurrentPhoto(allowRestartSamePhoto: true);
+          }
+          if (!_isPaused && _stage != _PlaybackStage.ending) {
+            _pendingBgmSwitch = false;
+            unawaited(
+              SoundService.instance.switchAmbient(customAudioPath: newPath),
+            );
+          } else {
+            _pendingBgmSwitch = true;
+          }
+          V3HapticsBridge.trigger('glass_switch');
+          if (mounted) {
+            GlassToast.show(
+              context,
+              '已切换剧场配乐：$newTitle',
+              theme: theme,
+              icon: Icons.music_note_rounded,
+            );
           }
           return true;
-        }
-        final String newTitle =
-            (res.title != null && res.title!.trim().isNotEmpty)
-            ? res.title!.trim()
-            : '自定义配乐';
-        store.updateAlbum(
-          albumId: widget.album.albumId,
-          bgmPath: newPath,
-          bgmTitle: newTitle,
-        );
-        if (!wasManualPausedBeforePick &&
-            _backgroundPaused &&
-            _stage != _PlaybackStage.ending) {
-          setState(() {
-            _backgroundPaused = false;
-            _userPaused = false;
-            _holdPaused = false;
-            _lastTickElapsed = null;
-          });
-          _syncActiveMotionForCurrentPhoto(allowRestartSamePhoto: true);
-        }
-        if (!_isPaused && _stage != _PlaybackStage.ending) {
-          _pendingBgmSwitch = false;
-          unawaited(
-            SoundService.instance.switchAmbient(customAudioPath: newPath),
+        },
+        onResetToDefault: () async {
+          if (store.albumById(widget.album.albumId) == null) {
+            return true;
+          }
+          store.updateAlbum(
+            albumId: widget.album.albumId,
+            clearBgm: true,
           );
-        } else {
-          _pendingBgmSwitch = true;
-        }
-        V3HapticsBridge.trigger('glass_switch');
-        if (mounted) {
-          GlassToast.show(
-            context,
-            '已切换剧场配乐：$newTitle',
-            theme: theme,
-            icon: Icons.music_note_rounded,
-          );
-        }
-        return true;
-      },
-      onResetToDefault: () async {
-        if (store.albumById(widget.album.albumId) == null) {
+          bgmChangedInSheet = true;
+          if (wasPlayingBeforeSheet &&
+              _backgroundPaused &&
+              _stage != _PlaybackStage.ending) {
+            setState(() {
+              _backgroundPaused = false;
+              _userPaused = false;
+              _holdPaused = false;
+              _lastTickElapsed = null;
+            });
+            _syncWakelock(active: true);
+            _syncMainTicker();
+            _syncActiveMotionForCurrentPhoto(allowRestartSamePhoto: true);
+          }
+          if (!_isPaused && _stage != _PlaybackStage.ending) {
+            _pendingBgmSwitch = false;
+            unawaited(
+              SoundService.instance.switchAmbient(customAudioPath: null),
+            );
+          } else {
+            _pendingBgmSwitch = true;
+          }
+          V3HapticsBridge.trigger('light_tap');
+          if (mounted) {
+            GlassToast.show(
+              context,
+              '已恢复默认海浪氛围音',
+              theme: theme,
+              icon: Icons.waves_rounded,
+            );
+          }
           return true;
-        }
-        store.updateAlbum(
-          albumId: widget.album.albumId,
-          clearBgm: true,
-        );
-        if (!_isPaused && _stage != _PlaybackStage.ending) {
-          _pendingBgmSwitch = false;
-          unawaited(
-            SoundService.instance.switchAmbient(customAudioPath: null),
-          );
-        } else {
-          _pendingBgmSwitch = true;
-        }
-        V3HapticsBridge.trigger('light_tap');
-        if (mounted) {
-          GlassToast.show(
-            context,
-            '已恢复默认海浪氛围音',
-            theme: theme,
-            icon: Icons.waves_rounded,
-          );
-        }
-        return true;
-      },
-    );
+        },
+      );
+    } finally {
+      _bgmSheetOpen = false;
+    }
 
     if (mounted) {
+      if (wasPlayingBeforeSheet &&
+          !bgmChangedInSheet &&
+          _isPaused &&
+          _stage != _PlaybackStage.ending) {
+        setState(() {
+          _userPaused = false;
+          _backgroundPaused = false;
+          _holdPaused = false;
+          _lastTickElapsed = null;
+        });
+        _syncWakelock(active: true);
+        _syncMainTicker();
+        if (!SoundService.instance.isMuted.value) {
+          if (_pendingBgmSwitch) {
+            _pendingBgmSwitch = false;
+            unawaited(
+              SoundService.instance.switchAmbient(
+                customAudioPath: _effectiveBgmPath,
+              ),
+            );
+          } else {
+            unawaited(SoundService.instance.resumeAmbient());
+          }
+        }
+        _syncActiveMotionForCurrentPhoto(allowRestartSamePhoto: true);
+      }
       _scheduleHudAutoHide(delayMs: 2500);
     }
   }
@@ -690,6 +814,9 @@ class _MemoryPlayerPageState extends State<MemoryPlayerPage>
   }
 
   void _warmupPhotos() {
+    if (widget.album.photos.isEmpty) {
+      return;
+    }
     final epoch = ++_warmupEpoch;
     unawaited(
       PhotoWarmupService.warmupPolaroidTheater(
@@ -699,6 +826,7 @@ class _MemoryPlayerPageState extends State<MemoryPlayerPage>
         tier: _stylePreset == MemoryStylePreset.polaroid
             ? PhotoDecodeTier.polaroidStage
             : PhotoDecodeTier.fullHero,
+        stillForAnimated: true,
         isCurrent: () => mounted && epoch == _warmupEpoch,
       ),
     );
@@ -901,8 +1029,11 @@ class _MemoryPlayerPageState extends State<MemoryPlayerPage>
     if (!mounted) {
       return;
     }
-    if (_isPaused || _stage == _PlaybackStage.ending) {
-      _lastTickElapsed = elapsed;
+    if (widget.album.photos.isEmpty ||
+        _isPaused ||
+        _stage == _PlaybackStage.ending ||
+        _backgroundPaused) {
+      _syncMainTicker();
       return;
     }
 
@@ -960,6 +1091,7 @@ class _MemoryPlayerPageState extends State<MemoryPlayerPage>
           _stage = _PlaybackStage.ending;
           _hudVisible = true;
         });
+        _syncMainTicker();
       }
       return;
     }
@@ -997,6 +1129,8 @@ class _MemoryPlayerPageState extends State<MemoryPlayerPage>
       _holdPaused = false;
       _lastTickElapsed = null;
     });
+    _syncWakelock(active: true);
+    _syncMainTicker();
     _scheduleHudAutoHide(delayMs: 2200);
     if (!SoundService.instance.isMuted.value) {
       if (_pendingBgmSwitch) {
@@ -1026,6 +1160,7 @@ class _MemoryPlayerPageState extends State<MemoryPlayerPage>
       _hudVisible = true;
       _lastTickElapsed = null;
     });
+    _syncMainTicker();
     unawaited(SoundService.instance.pauseAmbient());
   }
 
@@ -1094,6 +1229,8 @@ class _MemoryPlayerPageState extends State<MemoryPlayerPage>
       _replayEpoch += 1;
       _lastTickElapsed = null;
     });
+    _syncWakelock(active: true);
+    _syncMainTicker();
     _warmupPhotos();
     if (!SoundService.instance.isMuted.value) {
       if (_pendingBgmSwitch) {
@@ -1110,13 +1247,18 @@ class _MemoryPlayerPageState extends State<MemoryPlayerPage>
   }
 
   void _closePlayer() {
+    if (!mounted || ModalRoute.of(context)?.isCurrent != true) {
+      return;
+    }
     _stopLivePhotoPlayback();
     Navigator.of(context).pop();
   }
 
   @override
   Widget build(BuildContext context) {
-    final media = MediaQuery.of(context);
+    final mediaSize = MediaQuery.sizeOf(context);
+    final mediaPadding = MediaQuery.paddingOf(context);
+    final devicePixelRatio = MediaQuery.devicePixelRatioOf(context);
     final reduceMotion = AppMotion.reduceMotionOf(context);
     final photos = widget.album.photos;
     const theaterOverlayStyle = SystemUiOverlayStyle(
@@ -1162,9 +1304,9 @@ class _MemoryPlayerPageState extends State<MemoryPlayerPage>
                           height: 54,
                           decoration: BoxDecoration(
                             shape: BoxShape.circle,
-                            color: AppTheme.accentGold.withValues(alpha: 0.16),
+                            color: _kTheaterWarmGold.withValues(alpha: 0.16),
                             border: Border.all(
-                              color: AppTheme.accentGold.withValues(
+                              color: _kTheaterWarmGold.withValues(
                                 alpha: 0.28,
                               ),
                               width: 0.7,
@@ -1173,7 +1315,7 @@ class _MemoryPlayerPageState extends State<MemoryPlayerPage>
                           child: const Icon(
                             Icons.movie_filter_outlined,
                             size: 24,
-                            color: AppTheme.accentGold,
+                            color: _kTheaterWarmGold,
                           ),
                         ),
                         const SizedBox(height: 16),
@@ -1197,26 +1339,34 @@ class _MemoryPlayerPageState extends State<MemoryPlayerPage>
                           ),
                         ),
                         const SizedBox(height: 20),
-                        SpringPressable(
-                          onTap: _closePlayer,
-                          borderRadius: 999,
-                          rippleColor: AppTheme.accentGold,
-                          hapticCue: 'light_tap',
-                          child: Container(
-                            height: 42,
-                            padding: const EdgeInsets.symmetric(horizontal: 24),
-                            decoration: BoxDecoration(
-                              borderRadius: BorderRadius.circular(999),
-                              color: const Color(0xFFF2EEE8),
-                            ),
-                            alignment: Alignment.center,
-                            child: const Text(
-                              '返回画册',
-                              style: TextStyle(
-                                fontSize: 13.8,
-                                fontWeight: FontWeight.w600,
-                                color: Color(0xFF181614),
-                                letterSpacing: 0.6,
+                        Semantics(
+                          button: true,
+                          excludeSemantics: true,
+                          label: '返回画册',
+                          child: SpringPressable(
+                            onTap: _closePlayer,
+                            borderRadius: 999,
+                            rippleColor: _kTheaterWarmGold,
+                            hapticCue: 'light_tap',
+                            child: Container(
+                              constraints: const BoxConstraints(minHeight: 44.0),
+                              padding: const EdgeInsets.symmetric(
+                                horizontal: 24,
+                                vertical: 10,
+                              ),
+                              decoration: BoxDecoration(
+                                borderRadius: BorderRadius.circular(999),
+                                color: const Color(0xFFF2EEE8),
+                              ),
+                              alignment: Alignment.center,
+                              child: const Text(
+                                '返回画册',
+                                style: TextStyle(
+                                  fontSize: 13.8,
+                                  fontWeight: FontWeight.w600,
+                                  color: Color(0xFF181614),
+                                  letterSpacing: 0.6,
+                                ),
                               ),
                             ),
                           ),
@@ -1247,6 +1397,7 @@ class _MemoryPlayerPageState extends State<MemoryPlayerPage>
       atmosphere: ThemeAtmosphere.velvetDark,
     );
     final spec = AppWindowSpec.of(context);
+    final bool isCompactH = spec.isCompactHeight;
     final bool showHud =
         _stage == _PlaybackStage.intro ||
         _stage == _PlaybackStage.ending ||
@@ -1256,8 +1407,10 @@ class _MemoryPlayerPageState extends State<MemoryPlayerPage>
         _backgroundPaused && _isPaused && _stage != _PlaybackStage.ending;
     final bool currentUsesFramedStage = _usesEditorialFramedStage(
       currentPhoto,
-      media.size,
+      mediaSize,
     );
+    final bool freezeBackdropMotion =
+        reduceMotion || _isPaused || _stage == _PlaybackStage.ending;
     final double hudHPad = spec.isTabletDevice ? 24.0 : 16.0;
 
     return AnnotatedRegion<SystemUiOverlayStyle>(
@@ -1275,7 +1428,7 @@ class _MemoryPlayerPageState extends State<MemoryPlayerPage>
             }
             final origin =
                 widget.originOffset ??
-                Offset(media.size.width * 0.85, media.size.height * 0.55);
+                Offset(mediaSize.width * 0.85, mediaSize.height * 0.55);
             return ClipPath(
               clipper: _CircularRevealClipper(
                 center: origin,
@@ -1298,6 +1451,7 @@ class _MemoryPlayerPageState extends State<MemoryPlayerPage>
                     _hudVisible = true;
                     _lastTickElapsed = null;
                   });
+                  _syncMainTicker();
                 }
               },
               onLongPressEnd: (_) {
@@ -1306,6 +1460,7 @@ class _MemoryPlayerPageState extends State<MemoryPlayerPage>
                     _holdPaused = false;
                     _lastTickElapsed = null;
                   });
+                  _syncMainTicker();
                   _scheduleHudAutoHide(delayMs: 2000);
                   _syncActiveMotionForCurrentPhoto(allowRestartSamePhoto: true);
                 }
@@ -1316,6 +1471,7 @@ class _MemoryPlayerPageState extends State<MemoryPlayerPage>
                     _holdPaused = false;
                     _lastTickElapsed = null;
                   });
+                  _syncMainTicker();
                   _scheduleHudAutoHide(delayMs: 2000);
                   _syncActiveMotionForCurrentPhoto(allowRestartSamePhoto: true);
                 }
@@ -1326,8 +1482,8 @@ class _MemoryPlayerPageState extends State<MemoryPlayerPage>
                   // 1. 随图自适应暗夜 GPU 流光丝绸底布（三风格流光强度鲜明区隔）
                   SilkShaderCanvas(
                     theme: theme,
-                    animate: !reduceMotion,
-                    tiltListenable: reduceMotion
+                    animate: !freezeBackdropMotion,
+                    tiltListenable: freezeBackdropMotion
                         ? null
                         : TiltSensorService.instance.tilt,
                     tyndallIntensity: switch (_stylePreset) {
@@ -1357,7 +1513,7 @@ class _MemoryPlayerPageState extends State<MemoryPlayerPage>
                           paused: _isPaused || _stage == _PlaybackStage.ending,
                           tintColor: _stylePreset == MemoryStylePreset.liquidDream
                               ? theme.accent
-                              : AppTheme.accentGold,
+                              : theme.warmGoldInk,
                           richMode:
                               _stylePreset == MemoryStylePreset.liquidDream,
                         ),
@@ -1382,16 +1538,21 @@ class _MemoryPlayerPageState extends State<MemoryPlayerPage>
                         isEnding: _stage == _PlaybackStage.ending,
                         paused: _isPaused,
                         reduceMotion: reduceMotion,
-                        logicalWidth: media.size.width,
-                        devicePixelRatio: media.devicePixelRatio,
-                        safeTop: media.padding.top + 58.0,
-                        safeBottom: media.padding.bottom + 62.0,
+                        logicalWidth: mediaSize.width,
+                        devicePixelRatio: devicePixelRatio,
+                        safeTop: mediaPadding.top + (isCompactH ? 68.0 : 76.0),
+                        safeBottom:
+                            mediaPadding.bottom + (isCompactH ? 58.0 : 66.0),
+                        safeLeft: mediaPadding.left,
+                        safeRight: mediaPadding.right,
                         replayEpoch: _replayEpoch,
                       ),
                     )
                   else
                     ..._buildWidescreenLayers(
-                      media: media,
+                      viewportSize: mediaSize,
+                      safePadding: mediaPadding,
+                      devicePixelRatio: devicePixelRatio,
                       spec: spec,
                       theme: theme,
                       currentPhoto: currentPhoto,
@@ -1429,23 +1590,31 @@ class _MemoryPlayerPageState extends State<MemoryPlayerPage>
                   // 左右边缘轻点切换上一张/下一张
                   if (_stage == _PlaybackStage.playing) ...<Widget>[
                     Positioned(
-                      left: 0,
-                      top: 96,
-                      bottom: 100,
+                      left: mediaPadding.left,
+                      top: mediaPadding.top + 88,
+                      bottom: mediaPadding.bottom + 88,
                       width: 60,
-                      child: GestureDetector(
-                        behavior: HitTestBehavior.translucent,
-                        onTap: () => _jumpRelative(-1),
+                      child: Semantics(
+                        button: true,
+                        label: '上一张',
+                        child: GestureDetector(
+                          behavior: HitTestBehavior.translucent,
+                          onTap: () => _jumpRelative(-1),
+                        ),
                       ),
                     ),
                     Positioned(
-                      right: 0,
-                      top: 96,
-                      bottom: 100,
+                      right: mediaPadding.right,
+                      top: mediaPadding.top + 88,
+                      bottom: mediaPadding.bottom + 88,
                       width: 60,
-                      child: GestureDetector(
-                        behavior: HitTestBehavior.translucent,
-                        onTap: () => _jumpRelative(1),
+                      child: Semantics(
+                        button: true,
+                        label: '下一张',
+                        child: GestureDetector(
+                          behavior: HitTestBehavior.translucent,
+                          onTap: () => _jumpRelative(1),
+                        ),
                       ),
                     ),
                   ],
@@ -1455,13 +1624,15 @@ class _MemoryPlayerPageState extends State<MemoryPlayerPage>
                       _stylePreset == MemoryStylePreset.warmFilm &&
                       !currentUsesFramedStage)
                     AnimatedPositioned(
-                      duration: Duration(milliseconds: reduceMotion ? 0 : 280),
+                      duration: reduceMotion
+                          ? Duration.zero
+                          : const Duration(milliseconds: 280),
                       curve: Curves.easeOutCubic,
-                      left: 20,
-                      right: 20,
+                      left: 20.0 + mediaPadding.left,
+                      right: 20.0 + mediaPadding.right,
                       bottom: showHud
-                          ? media.padding.bottom + 72.0
-                          : media.padding.bottom + 26.0,
+                          ? mediaPadding.bottom + (isCompactH ? 62.0 : 70.0)
+                          : mediaPadding.bottom + 26.0,
                       child: IgnorePointer(
                         child: Center(
                           child: ConstrainedBox(
@@ -1471,7 +1642,7 @@ class _MemoryPlayerPageState extends State<MemoryPlayerPage>
                                 'sub_${currentPhoto.id}_$_replayEpoch',
                               ),
                               photo: currentPhoto,
-                              accentColor: theme.accent,
+                              accentColor: theme.warmGoldInk,
                               elapsedMsListenable: _stageElapsedMs,
                               reduceMotion: reduceMotion,
                             ),
@@ -1544,13 +1715,13 @@ class _MemoryPlayerPageState extends State<MemoryPlayerPage>
                     top: 0,
                     left: 0,
                     right: 0,
-                    height: media.padding.top + 84.0,
+                    height: mediaPadding.top + (isCompactH ? 76.0 : 90.0),
                     child: IgnorePointer(
                       child: AnimatedOpacity(
                         opacity: showHud ? 1.0 : 0.0,
-                        duration: Duration(
-                          milliseconds: reduceMotion ? 80 : 280,
-                        ),
+                        duration: reduceMotion
+                            ? Duration.zero
+                            : const Duration(milliseconds: 280),
                         child: const DecoratedBox(
                           decoration: BoxDecoration(
                             gradient: LinearGradient(
@@ -1576,9 +1747,9 @@ class _MemoryPlayerPageState extends State<MemoryPlayerPage>
                       ignoring: !showHud,
                       child: AnimatedOpacity(
                         opacity: showHud ? 1.0 : 0.0,
-                        duration: Duration(
-                          milliseconds: reduceMotion ? 80 : 280,
-                        ),
+                        duration: reduceMotion
+                            ? Duration.zero
+                            : const Duration(milliseconds: 280),
                         child: SafeArea(
                           bottom: false,
                           child: Center(
@@ -1591,9 +1762,9 @@ class _MemoryPlayerPageState extends State<MemoryPlayerPage>
                               child: Padding(
                                 padding: EdgeInsets.fromLTRB(
                                   hudHPad,
-                                  12,
+                                  isCompactH ? 8 : 12,
                                   hudHPad,
-                                  10,
+                                  isCompactH ? 6 : 10,
                                 ),
                                 child: Column(
                                   mainAxisSize: MainAxisSize.min,
@@ -1601,8 +1772,8 @@ class _MemoryPlayerPageState extends State<MemoryPlayerPage>
                                     if (_stage == _PlaybackStage.playing &&
                                         photos.isNotEmpty)
                                       Padding(
-                                        padding: const EdgeInsets.only(
-                                          bottom: 10,
+                                        padding: EdgeInsets.only(
+                                          bottom: isCompactH ? 6 : 10,
                                         ),
                                         child: _CinemaProgressBar(
                                           totalCount: photos.length,
@@ -1833,77 +2004,122 @@ class _MemoryPlayerPageState extends State<MemoryPlayerPage>
                     ),
                   ),
 
-                  // 8. 底部安全区剧场风格切换悬浮胶囊（暖白实心高对比选中态）
+                  // 8. 底部安全区剧场风格切换悬浮胶囊（暖白实心高对比选中态 + >= 44dp 触控槽）
                   if (_stage != _PlaybackStage.ending)
                     Positioned(
-                      left: 16,
-                      right: 16,
-                      bottom: media.padding.bottom + 14,
+                      left: 16.0 + mediaPadding.left,
+                      right: 16.0 + mediaPadding.right,
+                      bottom: mediaPadding.bottom + (isCompactH ? 8.0 : 12.0),
                       child: IgnorePointer(
                         ignoring: !showHud,
                         child: AnimatedOpacity(
                           opacity: showHud ? 1.0 : 0.0,
-                          duration: Duration(
-                            milliseconds: reduceMotion ? 80 : 280,
-                          ),
+                          duration: reduceMotion
+                              ? Duration.zero
+                              : const Duration(milliseconds: 280),
                           child: Center(
                             child: FittedBox(
                               fit: BoxFit.scaleDown,
-                              child: Container(
-                                padding: const EdgeInsets.all(4),
-                                decoration: BoxDecoration(
-                                  borderRadius: BorderRadius.circular(999),
-                                  color: const Color(0xA6181513),
-                                  border: Border.all(
-                                    color: const Color(0x1FFFFFFF),
-                                    width: 0.6,
-                                  ),
-                                ),
-                                child: Row(
-                                  mainAxisSize: MainAxisSize.min,
-                                  children: MemoryStylePreset.values.map((
-                                    preset,
-                                  ) {
-                                    final selected = _stylePreset == preset;
-                                    return GestureDetector(
-                                      behavior: HitTestBehavior.opaque,
-                                      onTap: () => _switchStyle(preset),
-                                      child: AnimatedContainer(
-                                        duration: reduceMotion
-                                            ? Duration.zero
-                                            : AppMotion.quickSwitch,
-                                        curve: AppMotion.switchCurve,
-                                        padding: const EdgeInsets.symmetric(
-                                          horizontal: 13,
-                                          vertical: 6.5,
-                                        ),
+                              child: Stack(
+                                alignment: Alignment.center,
+                                children: <Widget>[
+                                  Positioned(
+                                    left: 0,
+                                    right: 0,
+                                    height: 38,
+                                    child: IgnorePointer(
+                                      child: DecoratedBox(
                                         decoration: BoxDecoration(
-                                          borderRadius: BorderRadius.circular(
-                                            999,
-                                          ),
-                                          color: selected
-                                              ? const Color(0xFFF2EEE8)
-                                              : Colors.transparent,
-                                        ),
-                                        child: Text(
-                                          preset.label,
-                                          textScaler: MediaQuery.textScalerOf(
-                                            context,
-                                          ).clamp(maxScaleFactor: 1.2),
-                                          style: ThemeTypography.metaStyle(
-                                            fontSize: 11.8,
-                                            fontWeight: selected
-                                                ? FontWeight.w600
-                                                : FontWeight.w400,
-                                            color: selected
-                                                ? const Color(0xFF181614)
-                                                : const Color(0xC2F5EFE8),
+                                          borderRadius:
+                                              BorderRadius.circular(999),
+                                          color: const Color(0xA6181513),
+                                          border: Border.all(
+                                            color: const Color(0x1FFFFFFF),
+                                            width: 0.6,
                                           ),
                                         ),
                                       ),
-                                    );
-                                  }).toList(growable: false),
-                                ),
+                                    ),
+                                  ),
+                                  Padding(
+                                    padding: const EdgeInsets.symmetric(
+                                      horizontal: 4,
+                                    ),
+                                    child: Row(
+                                      mainAxisSize: MainAxisSize.min,
+                                      children: MemoryStylePreset.values.map((
+                                        preset,
+                                      ) {
+                                        final selected =
+                                            _stylePreset == preset;
+                                        return Semantics(
+                                          button: true,
+                                          selected: selected,
+                                          excludeSemantics: true,
+                                          label: preset.label,
+                                          child: GestureDetector(
+                                            behavior: HitTestBehavior.opaque,
+                                            onTap: () => _switchStyle(preset),
+                                            child: ConstrainedBox(
+                                              constraints:
+                                                  const BoxConstraints(
+                                                    minHeight: 44.0,
+                                                  ),
+                                              child: Center(
+                                                widthFactor: 1.0,
+                                                child: AnimatedContainer(
+                                                  duration: reduceMotion
+                                                      ? Duration.zero
+                                                      : AppMotion.quickSwitch,
+                                                  curve: AppMotion.switchCurve,
+                                                  padding:
+                                                      const EdgeInsets.symmetric(
+                                                        horizontal: 13,
+                                                        vertical: 6.5,
+                                                      ),
+                                                  decoration: BoxDecoration(
+                                                    borderRadius:
+                                                        BorderRadius.circular(
+                                                          999,
+                                                        ),
+                                                    color: selected
+                                                        ? const Color(
+                                                            0xFFF2EEE8,
+                                                          )
+                                                        : Colors.transparent,
+                                                  ),
+                                                  child: Text(
+                                                    preset.label,
+                                                    textScaler:
+                                                        MediaQuery.textScalerOf(
+                                                          context,
+                                                        ).clamp(
+                                                          maxScaleFactor: 1.2,
+                                                        ),
+                                                    style:
+                                                        ThemeTypography.metaStyle(
+                                                          fontSize: 11.8,
+                                                          fontWeight: selected
+                                                              ? FontWeight.w600
+                                                              : FontWeight.w400,
+                                                          color: selected
+                                                              ? const Color(
+                                                                  0xFF181614,
+                                                                )
+                                                              : const Color(
+                                                                  0xC2F5EFE8,
+                                                                ),
+                                                        ),
+                                                  ),
+                                                ),
+                                              ),
+                                            ),
+                                          ),
+                                        );
+                                      }).toList(growable: false),
+                                    ),
+                                  ),
+                                ],
                               ),
                             ),
                           ),
@@ -1915,9 +2131,9 @@ class _MemoryPlayerPageState extends State<MemoryPlayerPage>
                       !showResumePrompt &&
                       _stage == _PlaybackStage.playing)
                     Positioned(
-                      top: media.padding.top + 68,
-                      left: 0,
-                      right: 0,
+                      top: mediaPadding.top + (isCompactH ? 70.0 : 78.0),
+                      left: mediaPadding.left,
+                      right: mediaPadding.right,
                       child: IgnorePointer(
                         child: Center(
                           child: Container(
@@ -1968,7 +2184,9 @@ class _MemoryPlayerPageState extends State<MemoryPlayerPage>
   }
 
   List<Widget> _buildWidescreenLayers({
-    required MediaQueryData media,
+    required Size viewportSize,
+    required EdgeInsets safePadding,
+    required double devicePixelRatio,
     required AppWindowSpec spec,
     required AdaptivePhotoTheme theme,
     required PhotoItem currentPhoto,
@@ -1985,16 +2203,16 @@ class _MemoryPlayerPageState extends State<MemoryPlayerPage>
         stylePreset: _stylePreset,
         useEditorialFramedStage: _usesEditorialFramedStage(
           outgoingPhoto,
-          media.size,
+          viewportSize,
         ),
         theme: theme,
         spec: spec,
-        safePadding: media.padding,
+        safePadding: safePadding,
         isCurrentActive: false,
         paused: _isPaused,
         reduceMotion: reduceMotion,
-        logicalWidth: media.size.width,
-        devicePixelRatio: media.devicePixelRatio,
+        logicalWidth: viewportSize.width,
+        devicePixelRatio: devicePixelRatio,
         motionStateListenable: _motionState,
         elapsedMsListenable: _stageElapsedMs,
       );
@@ -2016,16 +2234,16 @@ class _MemoryPlayerPageState extends State<MemoryPlayerPage>
       stylePreset: _stylePreset,
       useEditorialFramedStage: _usesEditorialFramedStage(
         currentPhoto,
-        media.size,
+        viewportSize,
       ),
       theme: theme,
       spec: spec,
-      safePadding: media.padding,
+      safePadding: safePadding,
       isCurrentActive: _stage == _PlaybackStage.playing,
       paused: _isPaused,
       reduceMotion: reduceMotion,
-      logicalWidth: media.size.width,
-      devicePixelRatio: media.devicePixelRatio,
+      logicalWidth: viewportSize.width,
+      devicePixelRatio: devicePixelRatio,
       motionStateListenable: _motionState,
       elapsedMsListenable: _stageElapsedMs,
     );
@@ -2094,14 +2312,19 @@ class _AmbientDiffusionBackdrop extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
-    final ImageProvider<Object> provider = ResizeImage(
-      PhotoImageProviders.resolveBase(photo.assetPath),
-      width: 28,
-      allowUpscaling: false,
-    );
+    final ImageProvider<Object> provider = photo.isAnimatedImage
+        ? FirstFrameImageProvider(
+            photo.assetPath,
+            targetWidth: 28,
+          )
+        : ResizeImage(
+            PhotoImageProviders.resolveBase(photo.assetPath),
+            width: 28,
+            allowUpscaling: false,
+          );
     final Color scrimTint = stylePreset == MemoryStylePreset.liquidDream
-        ? const Color(0x8E12100E)
-        : const Color(0xA812100E);
+        ? const Color(0xBE12100E)
+        : const Color(0xCC12100E);
 
     return RepaintBoundary(
       child: Stack(
@@ -2162,112 +2385,116 @@ class _CinemaProgressBar extends StatelessWidget {
     if (totalCount <= 0) return const SizedBox.shrink();
 
     if (totalCount > 16) {
-      return ValueListenableBuilder<int>(
-        valueListenable: elapsedMsListenable,
-        builder: (context, elapsedMs, _) {
-          final double segProgress = (elapsedMs / photoDurationMs).clamp(
-            0.0,
-            1.0,
-          );
-          final double totalProgress = ((currentIndex + segProgress) / totalCount)
-              .clamp(0.0, 1.0);
-          return SizedBox(
-            height: 6,
-            child: LayoutBuilder(
-              builder: (context, constraints) {
-                final double trackW = constraints.maxWidth;
-                final double dotX = (trackW * totalProgress - 3.0).clamp(
-                  0.0,
-                  math.max(0.0, trackW - 6.0),
-                );
-                return Stack(
-                  alignment: Alignment.centerLeft,
-                  children: <Widget>[
-                    Container(
-                      height: 2.5,
-                      decoration: BoxDecoration(
-                        borderRadius: BorderRadius.circular(99),
-                        color: Colors.white.withValues(alpha: 0.18),
-                      ),
-                    ),
-                    FractionallySizedBox(
-                      widthFactor: totalProgress,
-                      child: Container(
+      return RepaintBoundary(
+        child: ValueListenableBuilder<int>(
+          valueListenable: elapsedMsListenable,
+          builder: (context, elapsedMs, _) {
+            final double segProgress = (elapsedMs / photoDurationMs).clamp(
+              0.0,
+              1.0,
+            );
+            final double totalProgress =
+                ((currentIndex + segProgress) / totalCount).clamp(0.0, 1.0);
+            return SizedBox(
+              height: 6,
+              child: LayoutBuilder(
+                builder: (context, constraints) {
+                  final double trackW = constraints.maxWidth;
+                  final double dotX = (trackW * totalProgress - 3.0).clamp(
+                    0.0,
+                    math.max(0.0, trackW - 6.0),
+                  );
+                  return Stack(
+                    alignment: Alignment.centerLeft,
+                    children: <Widget>[
+                      Container(
                         height: 2.5,
                         decoration: BoxDecoration(
                           borderRadius: BorderRadius.circular(99),
-                          color: AppTheme.viewerFg.withValues(alpha: 0.90),
+                          color: Colors.white.withValues(alpha: 0.18),
                         ),
                       ),
-                    ),
-                    Positioned(
-                      left: dotX,
-                      child: Container(
-                        width: 6,
-                        height: 6,
-                        decoration: BoxDecoration(
-                          shape: BoxShape.circle,
-                          color: AppTheme.viewerFg,
-                          boxShadow: <BoxShadow>[
-                            BoxShadow(
-                              color: AppTheme.accentGold.withValues(
-                                alpha: 0.65,
+                      FractionallySizedBox(
+                        widthFactor: totalProgress,
+                        child: Container(
+                          height: 2.5,
+                          decoration: BoxDecoration(
+                            borderRadius: BorderRadius.circular(99),
+                            color: AppTheme.viewerFg.withValues(alpha: 0.90),
+                          ),
+                        ),
+                      ),
+                      Positioned(
+                        left: dotX,
+                        child: Container(
+                          width: 6,
+                          height: 6,
+                          decoration: BoxDecoration(
+                            shape: BoxShape.circle,
+                            color: AppTheme.viewerFg,
+                            boxShadow: <BoxShadow>[
+                              BoxShadow(
+                                color: _kTheaterWarmGold.withValues(
+                                  alpha: 0.65,
+                                ),
+                                blurRadius: 6,
                               ),
-                              blurRadius: 6,
-                            ),
-                          ],
+                            ],
+                          ),
                         ),
                       ),
-                    ),
-                  ],
-                );
-              },
-            ),
-          );
-        },
+                    ],
+                  );
+                },
+              ),
+            );
+          },
+        ),
       );
     }
 
-    return Row(
-      children: <Widget>[
-        for (int i = 0; i < totalCount; i++)
-          Expanded(
-            child: Container(
-              height: 2.5,
-              margin: EdgeInsets.only(right: i == totalCount - 1 ? 0 : 4),
-              clipBehavior: Clip.antiAlias,
-              decoration: BoxDecoration(
-                borderRadius: BorderRadius.circular(99),
-                color: Colors.white.withValues(alpha: 0.18),
+    return RepaintBoundary(
+      child: Row(
+        children: <Widget>[
+          for (int i = 0; i < totalCount; i++)
+            Expanded(
+              child: Container(
+                height: 2.5,
+                margin: EdgeInsets.only(right: i == totalCount - 1 ? 0 : 4),
+                clipBehavior: Clip.antiAlias,
+                decoration: BoxDecoration(
+                  borderRadius: BorderRadius.circular(99),
+                  color: Colors.white.withValues(alpha: 0.18),
+                ),
+                child: i < currentIndex
+                    ? ColoredBox(
+                        color: AppTheme.viewerFg.withValues(alpha: 0.62),
+                      )
+                    : i == currentIndex
+                    ? ValueListenableBuilder<int>(
+                        valueListenable: elapsedMsListenable,
+                        builder: (context, elapsedMs, _) {
+                          final double progress = (elapsedMs / photoDurationMs)
+                              .clamp(0.0, 1.0);
+                          return FractionallySizedBox(
+                            alignment: Alignment.centerLeft,
+                            widthFactor: progress,
+                            child: ColoredBox(
+                              color: AppTheme.viewerFg.withValues(alpha: 0.94),
+                            ),
+                          );
+                        },
+                      )
+                    : const SizedBox.shrink(),
               ),
-              child: i < currentIndex
-                  ? ColoredBox(
-                      color: AppTheme.viewerFg.withValues(alpha: 0.62),
-                    )
-                  : i == currentIndex
-                  ? ValueListenableBuilder<int>(
-                      valueListenable: elapsedMsListenable,
-                      builder: (context, elapsedMs, _) {
-                        final double progress = (elapsedMs / photoDurationMs)
-                            .clamp(0.0, 1.0);
-                        return FractionallySizedBox(
-                          alignment: Alignment.centerLeft,
-                          widthFactor: progress,
-                          child: ColoredBox(
-                            color: AppTheme.viewerFg.withValues(alpha: 0.94),
-                          ),
-                        );
-                      },
-                    )
-                  : const SizedBox.shrink(),
             ),
-          ),
-      ],
+        ],
+      ),
     );
   }
 }
 
-/// 顶栏右侧 `36dp` 暖炭描边连体药丸工具岛（内部 0.6px 淡竖隔线）。
+/// 顶栏右侧暖炭描边连体药丸工具岛（视觉高 38dp 精致紧凑，外层触控槽 44dp 兼容全尺寸热区）。
 class _TheaterToolIsland extends StatelessWidget {
   const _TheaterToolIsland({required this.children});
 
@@ -2275,28 +2502,41 @@ class _TheaterToolIsland extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
-    return Container(
-      height: 36,
-      padding: const EdgeInsets.symmetric(horizontal: 3),
-      decoration: BoxDecoration(
-        borderRadius: BorderRadius.circular(999),
-        color: const Color(0x8C181513),
-        border: Border.all(color: const Color(0x1FFFFFFF), width: 0.6),
-      ),
-      child: Row(
-        mainAxisSize: MainAxisSize.min,
-        children: <Widget>[
-          for (int i = 0; i < children.length; i++) ...<Widget>[
-            if (i > 0)
-              Container(
-                width: 0.6,
-                height: 14,
-                color: Colors.white.withValues(alpha: 0.14),
+    return Stack(
+      alignment: Alignment.center,
+      children: <Widget>[
+        Positioned(
+          left: 0,
+          right: 0,
+          height: 38,
+          child: IgnorePointer(
+            child: DecoratedBox(
+              decoration: BoxDecoration(
+                borderRadius: BorderRadius.circular(999),
+                color: const Color(0x8C181513),
+                border: Border.all(color: const Color(0x1FFFFFFF), width: 0.6),
               ),
-            children[i],
-          ],
-        ],
-      ),
+            ),
+          ),
+        ),
+        Padding(
+          padding: const EdgeInsets.symmetric(horizontal: 2),
+          child: Row(
+            mainAxisSize: MainAxisSize.min,
+            children: <Widget>[
+              for (int i = 0; i < children.length; i++) ...<Widget>[
+                if (i > 0)
+                  Container(
+                    width: 0.6,
+                    height: 14,
+                    color: Colors.white.withValues(alpha: 0.14),
+                  ),
+                children[i],
+              ],
+            ],
+          ),
+        ),
+      ],
     );
   }
 }
@@ -2317,22 +2557,23 @@ class _IslandIconButton extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
-    return Tooltip(
-      message: tooltip,
-      child: Semantics(
-        button: true,
-        label: tooltip,
+    return Semantics(
+      button: true,
+      excludeSemantics: true,
+      label: tooltip,
+      child: Tooltip(
+        message: tooltip,
         child: SpringPressable(
           onTap: onPressed,
           borderRadius: 999,
-          rippleColor: highlightColor ?? AppTheme.accentGold,
+          rippleColor: highlightColor ?? _kTheaterWarmGold,
           child: SizedBox(
-            width: 34,
-            height: 34,
+            width: 44,
+            height: 44,
             child: Center(
               child: Icon(
                 icon,
-                size: 17.5,
+                size: 18,
                 color: highlightColor ?? AppTheme.viewerFg,
               ),
             ),
@@ -2354,27 +2595,37 @@ class _HudCloseCircleButton extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
-    return Tooltip(
-      message: tooltip,
-      child: Semantics(
-        button: true,
-        label: tooltip,
+    return Semantics(
+      button: true,
+      excludeSemantics: true,
+      label: tooltip,
+      child: Tooltip(
+        message: tooltip,
         child: SpringPressable(
           onTap: onPressed,
           borderRadius: 999,
-          rippleColor: AppTheme.accentGold,
-          child: Container(
-            width: 36,
-            height: 36,
-            decoration: BoxDecoration(
-              shape: BoxShape.circle,
-              color: const Color(0x8C181513),
-              border: Border.all(color: const Color(0x1FFFFFFF), width: 0.6),
-            ),
-            child: const Icon(
-              Icons.close_rounded,
-              size: 18,
-              color: AppTheme.viewerFg,
+          rippleColor: _kTheaterWarmGold,
+          child: SizedBox(
+            width: 44,
+            height: 44,
+            child: Center(
+              child: Container(
+                width: 36,
+                height: 36,
+                decoration: BoxDecoration(
+                  shape: BoxShape.circle,
+                  color: const Color(0x8C181513),
+                  border: Border.all(
+                    color: const Color(0x1FFFFFFF),
+                    width: 0.6,
+                  ),
+                ),
+                child: const Icon(
+                  Icons.close_rounded,
+                  size: 18,
+                  color: AppTheme.viewerFg,
+                ),
+              ),
             ),
           ),
         ),
@@ -2535,6 +2786,7 @@ class _CinemaMotionLayerState extends State<_CinemaMotionLayer>
 
   late final AnimationController _motionController;
   late final Listenable _transformListenable;
+  Offset _frozenTilt = Offset.zero;
 
   @override
   void initState() {
@@ -2548,6 +2800,7 @@ class _CinemaMotionLayerState extends State<_CinemaMotionLayer>
       TiltSensorService.instance.tilt,
     ]);
     if (!widget.reduceMotion && !widget.paused) {
+      _frozenTilt = TiltSensorService.instance.tilt.value;
       _motionController.forward();
     } else if (widget.reduceMotion) {
       _motionController.value = 1.0;
@@ -2563,6 +2816,7 @@ class _CinemaMotionLayerState extends State<_CinemaMotionLayer>
     }
     if (widget.paused != oldWidget.paused) {
       if (widget.paused) {
+        _frozenTilt = TiltSensorService.instance.tilt.value;
         _motionController.stop();
       } else if (_motionController.value < 1.0) {
         _motionController.forward();
@@ -2687,7 +2941,7 @@ class _CinemaMotionLayerState extends State<_CinemaMotionLayer>
                 fit: StackFit.expand,
                 children: <Widget>[
                   AnimatedBuilder(
-                    animation: widget.reduceMotion
+                    animation: (widget.reduceMotion || widget.paused)
                         ? _motionController
                         : _transformListenable,
                     child: mediaContent,
@@ -2699,7 +2953,10 @@ class _CinemaMotionLayerState extends State<_CinemaMotionLayer>
                         final double eased = Curves.easeInOutSine.transform(
                           _motionController.value.clamp(0.0, 1.0),
                         );
-                        final Offset tilt = TiltSensorService.instance.tilt.value;
+                        final Offset tilt = widget.paused
+                            ? _frozenTilt
+                            : (_frozenTilt =
+                                  TiltSensorService.instance.tilt.value);
                         // 精装画框内克制 1.00 -> 1.07 慢推，严格在 ClipRRect 内零斩首、零溢画
                         scale = 1.0 + 0.07 * eased;
                         driftX = tilt.dx * 3.0;
@@ -2784,7 +3041,9 @@ class _CinemaMotionLayerState extends State<_CinemaMotionLayer>
         ? photo.caption.trim()
         : '此刻的光影碎片';
     final String exifTag = FilmExifHelper.tagFor(photo).trim();
-    final Color ruleColor = isDream ? widget.theme.accent : AppTheme.accentGold;
+    final Color ruleColor = isDream
+        ? widget.theme.accent
+        : widget.theme.warmGoldInk;
     final TextAlign align = horizontalLayout
         ? TextAlign.left
         : TextAlign.center;
@@ -2792,83 +3051,113 @@ class _CinemaMotionLayerState extends State<_CinemaMotionLayer>
         ? CrossAxisAlignment.start
         : CrossAxisAlignment.center;
 
-    final TextStyle captionStyle = AppTheme.chapterQuoteStyle.copyWith(
-      fontSize: horizontalLayout
-          ? (isCompactH ? 15.8 : 19.0)
-          : (isCompactH ? 14.2 : 16.5),
-      height: 1.62,
-      letterSpacing: 0.7,
-      color: AppTheme.viewerFg,
-    );
+    return LayoutBuilder(
+      builder: (context, noteConstraints) {
+        final double availH = noteConstraints.maxHeight.isFinite
+            ? noteConstraints.maxHeight
+            : 220.0;
+        final bool tightPortraitNote = !horizontalLayout && availH < 168.0;
+        final int captionMaxLines;
+        if (!horizontalLayout) {
+          if (availH < 126.0) {
+            captionMaxLines = 2;
+          } else if (availH < 176.0) {
+            captionMaxLines = 3;
+          } else {
+            captionMaxLines = 4;
+          }
+        } else {
+          captionMaxLines = isCompactH ? 3 : 4;
+        }
+        final double verticalGap = (isCompactH || tightPortraitNote)
+            ? 6.0
+            : 12.0;
+        final TextStyle captionStyle = AppTheme.chapterQuoteStyle.copyWith(
+          fontSize: horizontalLayout
+              ? (isCompactH ? 15.8 : 19.0)
+              : ((isCompactH || tightPortraitNote) ? 14.2 : 16.5),
+          height: tightPortraitNote ? 1.48 : 1.62,
+          letterSpacing: 0.7,
+          color: AppTheme.viewerFg,
+          shadows: _kEditorialTextShadows,
+        );
 
-    return Align(
-      alignment: horizontalLayout ? Alignment.centerLeft : Alignment.topCenter,
-      child: SingleChildScrollView(
-        physics: const NeverScrollableScrollPhysics(),
-        child: MediaQuery.withClampedTextScaling(
-          maxScaleFactor: 1.18,
-          child: Column(
-            mainAxisSize: MainAxisSize.min,
-            crossAxisAlignment: crossAlign,
-            children: <Widget>[
-              Container(
-                width: 22,
-                height: 1.2,
-                decoration: BoxDecoration(
-                  borderRadius: BorderRadius.circular(99),
-                  color: ruleColor.withValues(alpha: 0.88),
-                ),
-              ),
-              if (eyebrow.isNotEmpty) ...<Widget>[
-                SizedBox(height: isCompactH ? 8 : 12),
-                Text(
-                  eyebrow,
-                  maxLines: 1,
-                  overflow: TextOverflow.ellipsis,
-                  textAlign: align,
-                  style: ThemeTypography.monoMetaStyle(
-                    fontSize: isCompactH ? 11.0 : 12.0,
-                    letterSpacing: 1.4,
-                    color: ruleColor.withValues(alpha: 0.90),
-                    fontWeight: FontWeight.w500,
-                  ),
-                ),
-              ],
-              SizedBox(height: isCompactH ? 8 : 12),
-              widget.isCurrentActive
-                  ? _FocusRevealSubtitle(
-                      text: captionText,
-                      elapsedMsListenable: widget.elapsedMsListenable,
-                      reduceMotion: widget.reduceMotion,
-                      textAlign: align,
-                      style: captionStyle,
-                      maxLines: isCompactH ? 3 : 4,
-                    )
-                  : Text(
-                      captionText,
-                      textAlign: align,
-                      maxLines: isCompactH ? 3 : 4,
-                      overflow: TextOverflow.ellipsis,
-                      style: captionStyle,
+        return Align(
+          alignment: horizontalLayout
+              ? Alignment.centerLeft
+              : Alignment.topCenter,
+          child: SingleChildScrollView(
+            physics: const BouncingScrollPhysics(),
+            child: MediaQuery.withClampedTextScaling(
+              maxScaleFactor: 1.18,
+              child: Column(
+                mainAxisSize: MainAxisSize.min,
+                crossAxisAlignment: crossAlign,
+                children: <Widget>[
+                  Container(
+                    width: 22,
+                    height: 1.2,
+                    decoration: BoxDecoration(
+                      borderRadius: BorderRadius.circular(99),
+                      color: ruleColor.withValues(alpha: 0.88),
                     ),
-              if (exifTag.isNotEmpty) ...<Widget>[
-                SizedBox(height: isCompactH ? 8 : 14),
-                Text(
-                  exifTag,
-                  maxLines: 1,
-                  overflow: TextOverflow.ellipsis,
-                  textAlign: align,
-                  style: ThemeTypography.monoMetaStyle(
-                    fontSize: 10.6,
-                    letterSpacing: 1.1,
-                    color: AppTheme.viewerFg.withValues(alpha: 0.44),
                   ),
-                ),
-              ],
-            ],
+                  if (eyebrow.isNotEmpty) ...<Widget>[
+                    SizedBox(height: verticalGap),
+                    Text(
+                      eyebrow,
+                      maxLines: 1,
+                      overflow: TextOverflow.ellipsis,
+                      textAlign: align,
+                      style: ThemeTypography.monoMetaStyle(
+                        fontSize: (isCompactH || tightPortraitNote)
+                            ? 11.0
+                            : 12.0,
+                        letterSpacing: 1.4,
+                        color: ruleColor.withValues(alpha: 0.94),
+                        fontWeight: FontWeight.w500,
+                      ).copyWith(shadows: _kEditorialTextShadows),
+                    ),
+                  ],
+                  SizedBox(height: verticalGap),
+                  widget.isCurrentActive
+                      ? _FocusRevealSubtitle(
+                          text: captionText,
+                          elapsedMsListenable: widget.elapsedMsListenable,
+                          reduceMotion: widget.reduceMotion,
+                          textAlign: align,
+                          style: captionStyle,
+                          maxLines: captionMaxLines,
+                        )
+                      : Text(
+                          captionText,
+                          textAlign: align,
+                          maxLines: captionMaxLines,
+                          overflow: TextOverflow.ellipsis,
+                          style: captionStyle,
+                        ),
+                  if (exifTag.isNotEmpty) ...<Widget>[
+                    SizedBox(
+                      height: (isCompactH || tightPortraitNote) ? 6.0 : 14.0,
+                    ),
+                    Text(
+                      exifTag,
+                      maxLines: 1,
+                      overflow: TextOverflow.ellipsis,
+                      textAlign: align,
+                      style: ThemeTypography.monoMetaStyle(
+                        fontSize: 10.6,
+                        letterSpacing: 1.1,
+                        color: AppTheme.viewerFgMuted,
+                      ).copyWith(shadows: _kEditorialTextShadows),
+                    ),
+                  ],
+                ],
+              ),
+            ),
           ),
-        ),
-      ),
+        );
+      },
     );
   }
 
@@ -2893,6 +3182,7 @@ class _CinemaMotionLayerState extends State<_CinemaMotionLayer>
             logicalScreenWidth: widget.logicalWidth,
             devicePixelRatio: widget.devicePixelRatio,
             isAnimated: widget.photo.isAnimatedImage,
+            sha256: widget.photo.sha256,
           );
 
     if (widget.useEditorialFramedStage) {
@@ -2907,9 +3197,9 @@ class _CinemaMotionLayerState extends State<_CinemaMotionLayer>
       );
 
       final double topSafe =
-          widget.safePadding.top + (isCompactH ? 54.0 : 70.0);
+          widget.safePadding.top + (isCompactH ? 68.0 : 76.0);
       final double bottomSafe =
-          widget.safePadding.bottom + (isCompactH ? 54.0 : 68.0);
+          widget.safePadding.bottom + (isCompactH ? 58.0 : 68.0);
       final double hPad = widget.spec.isTabletDevice
           ? 36.0
           : (isCompactH ? 20.0 : 24.0);
@@ -3002,7 +3292,7 @@ class _CinemaMotionLayerState extends State<_CinemaMotionLayer>
       children: <Widget>[
         Positioned.fill(
           child: AnimatedBuilder(
-            animation: widget.reduceMotion
+            animation: (widget.reduceMotion || widget.paused)
                 ? _motionController
                 : _transformListenable,
             child: mediaContent,
@@ -3012,7 +3302,9 @@ class _CinemaMotionLayerState extends State<_CinemaMotionLayer>
               double driftY = 0.0;
               if (!widget.reduceMotion) {
                 final double t = _motionController.value.clamp(0.0, 1.0);
-                final Offset tilt = TiltSensorService.instance.tilt.value;
+                final Offset tilt = widget.paused
+                    ? _frozenTilt
+                    : (_frozenTilt = TiltSensorService.instance.tilt.value);
                 final frame = kenBurnsPlan.evaluate(t);
                 scale = frame.scale;
                 driftX = frame.offset.dx + tilt.dx * 6.0;
@@ -3072,7 +3364,7 @@ class _CinemaMotionLayerState extends State<_CinemaMotionLayer>
                   center: const Alignment(0.0, -0.08),
                   radius: 1.12,
                   colors: <Color>[
-                    AppTheme.accentGold.withValues(alpha: 0.05),
+                    widget.theme.warmGoldInk.withValues(alpha: 0.05),
                     Colors.transparent,
                     Colors.black.withValues(alpha: 0.28),
                   ],
@@ -3137,7 +3429,7 @@ class _CinemaSubtitleCapsule extends StatelessWidget {
       padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 9),
       decoration: BoxDecoration(
         borderRadius: BorderRadius.circular(16),
-        color: const Color(0x62161412),
+        color: const Color(0x94161412),
         border: Border.all(color: const Color(0x1AFFFFFF), width: 0.6),
       ),
       child: MediaQuery.withClampedTextScaling(
@@ -3154,9 +3446,9 @@ class _CinemaSubtitleCapsule extends StatelessWidget {
                 style: ThemeTypography.monoMetaStyle(
                   fontSize: 11.2,
                   letterSpacing: 1.3,
-                  color: accentColor.withValues(alpha: 0.92),
+                  color: accentColor.withValues(alpha: 0.94),
                   fontWeight: FontWeight.w500,
-                ),
+                ).copyWith(shadows: _kEditorialTextShadows),
               ),
             if (eyebrow.isNotEmpty && caption.isNotEmpty)
               const SizedBox(height: 3),
@@ -3229,51 +3521,53 @@ class _FocusRevealSubtitle extends StatelessWidget {
       style: baseStyle,
     );
 
-    return ValueListenableBuilder<int>(
-      valueListenable: elapsedMsListenable,
-      child: settledText,
-      builder: (context, elapsedMs, child) {
-        if (elapsedMs >= 1100) {
-          return child!;
-        }
-        final progress = (elapsedMs / 1100.0).clamp(0.0, 1.0);
-        return Text.rich(
-          TextSpan(
-            children: <InlineSpan>[
-              for (int i = 0; i < chars.length; i++)
-                () {
-                  final start = (i / totalChars) * 0.72;
-                  final localT = ((progress - start) / 0.28).clamp(0.0, 1.0);
-                  final ease = Curves.easeOutCubic.transform(localT);
-                  final blurGlow = (1.0 - ease) * 6.0;
-                  final List<Shadow>? settledShadows = baseStyle.shadows;
-                  return TextSpan(
-                    text: chars[i],
-                    style: baseStyle.copyWith(
-                      color: (baseStyle.color ?? AppTheme.viewerFg).withValues(
-                        alpha: ease,
-                      ),
-                      shadows: ease > 0.05 && ease < 0.98
-                          ? <Shadow>[
-                              ...?settledShadows,
-                              Shadow(
-                                color: AppTheme.accentGold.withValues(
-                                  alpha: (1.0 - ease) * 0.72,
-                                ),
-                                blurRadius: blurGlow,
-                              ),
-                            ]
-                          : settledShadows,
-                    ),
-                  );
-                }(),
-            ],
-          ),
-          textAlign: textAlign,
-          maxLines: maxLines,
-          overflow: TextOverflow.ellipsis,
-        );
-      },
+    final List<Shadow>? settledShadows = baseStyle.shadows;
+
+    return RepaintBoundary(
+      child: ValueListenableBuilder<int>(
+        valueListenable: elapsedMsListenable,
+        child: settledText,
+        builder: (context, elapsedMs, child) {
+          if (elapsedMs >= 1100) {
+            return child!;
+          }
+          final progress = (elapsedMs / 1100.0).clamp(0.0, 1.0);
+          final overallEase = Curves.easeOutCubic.transform(
+            (progress / 0.65).clamp(0.0, 1.0),
+          );
+          final Color baseColor = baseStyle.color ?? AppTheme.viewerFg;
+          return Transform.translate(
+            offset: Offset(0.0, (1.0 - overallEase) * 3.0),
+            child: Text.rich(
+              TextSpan(
+                children: <InlineSpan>[
+                  for (int i = 0; i < chars.length; i++)
+                    () {
+                      final start = (i / totalChars) * 0.72;
+                      final localT = ((progress - start) / 0.28).clamp(
+                        0.0,
+                        1.0,
+                      );
+                      final ease = Curves.easeOutCubic.transform(localT);
+                      return TextSpan(
+                        text: chars[i],
+                        style: baseStyle.copyWith(
+                          color: baseColor.withValues(alpha: ease),
+                          shadows: ease >= 0.45
+                              ? settledShadows
+                              : const <Shadow>[],
+                        ),
+                      );
+                    }(),
+                ],
+              ),
+              textAlign: textAlign,
+              maxLines: maxLines,
+              overflow: TextOverflow.ellipsis,
+            ),
+          );
+        },
+      ),
     );
   }
 }
@@ -3295,6 +3589,8 @@ class _PolaroidTheaterStage extends StatelessWidget {
     required this.devicePixelRatio,
     required this.safeTop,
     required this.safeBottom,
+    this.safeLeft = 0.0,
+    this.safeRight = 0.0,
     required this.replayEpoch,
   });
 
@@ -3309,6 +3605,8 @@ class _PolaroidTheaterStage extends StatelessWidget {
   final double devicePixelRatio;
   final double safeTop;
   final double safeBottom;
+  final double safeLeft;
+  final double safeRight;
   final int replayEpoch;
 
   static const List<double> _angles = <double>[
@@ -3362,6 +3660,8 @@ class _PolaroidTheaterStage extends StatelessWidget {
         final bool isTablet = spec.isTabletDevice && !spec.isPhoneLayout;
         final bool isTabletLandscape = spec.useLeftNavRail;
         final bool isCompactH = spec.isCompactHeight;
+        final double safeHWidth = math.max(120.0, w - safeLeft - safeRight);
+        final double stageCenterX = safeLeft + safeHWidth * 0.5;
         final double availH = math.max(120.0, h - safeTop - safeBottom);
         final double stageCenterY = safeTop + availH * 0.5;
         final double playCardHUpper = isTablet ? 470.0 : 410.0;
@@ -3373,9 +3673,9 @@ class _PolaroidTheaterStage extends StatelessWidget {
         final double playCardWUpper = isTablet ? 500.0 : 360.0;
         final double playCardWLower = math.min(
           160.0,
-          math.max(84.0, w - (isTablet ? 96.0 : 40.0)),
+          math.max(84.0, safeHWidth - (isTablet ? 96.0 : 40.0)),
         );
-        final double maxPlayCardW = (w - (isTablet ? 96.0 : 40.0)).clamp(
+        final double maxPlayCardW = (safeHWidth - (isTablet ? 96.0 : 40.0)).clamp(
           playCardWLower,
           math.max(playCardWLower, playCardWUpper),
         );
@@ -3383,7 +3683,7 @@ class _PolaroidTheaterStage extends StatelessWidget {
             ? 0.65
             : (isTabletLandscape ? 1.45 : (isTablet ? 1.20 : 0.92));
 
-        // 播放态最多保留当前帧 + 5 张历史散落卡，告别黑坨
+        // 播放态最多保留当前帧 + 3 张历史散落卡，保持层次且降低 GPU 离屏带宽
         final int startIndex;
         final int endExclusive;
         final bool singleRowEndingReel = isEnding && isCompactH;
@@ -3395,13 +3695,13 @@ class _PolaroidTheaterStage extends StatelessWidget {
               : (isTabletLandscape ? 12 : 9);
           endExclusive = math.min(photos.length, maxWallPhotos);
         } else {
-          startIndex = math.max(0, currentIndex - 5);
+          startIndex = math.max(0, currentIndex - 3);
           endExclusive = (currentIndex + 1).clamp(0, photos.length);
         }
 
         final int visibleCount = math.max(0, endExclusive - startIndex);
 
-        // 收尾拼墙几何参数（按剩余高严格反推格宽，绝不溢屏）
+        // 收尾拼墙几何参数（按剩余高与左右安全区严格反推格宽，绝不溢屏或撞挖孔）
         final double gridGap = isCompactH
             ? 10.0
             : (isTabletLandscape ? 14.0 : (isTablet ? 12.0 : 10.0));
@@ -3423,9 +3723,11 @@ class _PolaroidTheaterStage extends StatelessWidget {
                 ),
               );
         final double wallAvailH = math.max(96.0, availH - 12.0);
-        final double wallSidePad = isTablet ? 48.0 : 20.0;
+        final double wallLeftPad = (isTablet ? 48.0 : 20.0) + safeLeft;
+        final double wallRightPad = (isTablet ? 48.0 : 20.0) + safeRight;
+        final double wallAvailW = math.max(80.0, w - wallLeftPad - wallRightPad);
         final double maxCellWByW =
-            (w - wallSidePad * 2 - gridGap * (effectiveCols - 1)) /
+            (wallAvailW - gridGap * (effectiveCols - 1)) /
             math.max(1, effectiveCols);
         final double maxCellHByH =
             (wallAvailH - gridGap * (effectiveRows - 1)) /
@@ -3449,7 +3751,7 @@ class _PolaroidTheaterStage extends StatelessWidget {
             gridCellW * effectiveCols + gridGap * (effectiveCols - 1);
         final double totalGridH =
             gridCellH * effectiveRows + gridGap * (effectiveRows - 1);
-        final double gridStartX = (w - totalGridW) * 0.5;
+        final double gridStartX = wallLeftPad + (wallAvailW - totalGridW) * 0.5;
         final double minGridY = safeTop;
         final double maxGridY = math.max(minGridY, h - safeBottom - totalGridH);
         final double gridStartY = (safeTop + (wallAvailH - totalGridH) * 0.5)
@@ -3481,7 +3783,8 @@ class _PolaroidTheaterStage extends StatelessWidget {
                   targetLeft = gridStartX + col * (gridCellW + gridGap);
                   targetTop = gridStartY + row * (gridCellH + gridGap);
                   targetScale = 1.0;
-                  targetOpacity = 0.92;
+                  // 收尾拼墙用 1.0 满不透明度释放离屏透明层（GPU 零 saveLayer）
+                  targetOpacity = 1.0;
                   targetAngle = baseAngle * (singleRowEndingReel ? 0.55 : 0.72);
                 } else {
                   final double hToW = _paperHeightToWidthRatio(photo);
@@ -3494,25 +3797,31 @@ class _PolaroidTheaterStage extends StatelessWidget {
                   if (isCurrent) {
                     targetW = cardW;
                     targetH = cardH;
-                    targetLeft = (w - cardW) * 0.5;
+                    targetLeft = stageCenterX - cardW * 0.5;
                     targetTop = stageCenterY - cardH * 0.5;
                     targetScale = 1.0;
                     targetOpacity = 1.0;
                   } else {
-                    final int depth = (currentIndex - i).clamp(1, 5);
+                    final int depth = (currentIndex - i).clamp(1, 3);
                     final scatter = _scatterOffsets[i % _scatterOffsets.length];
                     targetW = cardW;
                     targetH = cardH;
+                    final double minScatterLeft = safeLeft + 8.0;
+                    final double maxScatterLeft = math.max(
+                      minScatterLeft,
+                      w - safeRight - cardW - 8.0,
+                    );
                     targetLeft =
-                        (w - cardW) * 0.5 + scatter.dx * scatterFactor;
+                        (stageCenterX - cardW * 0.5 + scatter.dx * scatterFactor)
+                            .clamp(minScatterLeft, maxScatterLeft);
                     targetTop =
                         stageCenterY -
                         cardH * 0.5 +
                         scatter.dy * scatterFactor;
-                    targetScale = (0.86 - (depth - 1) * 0.03).clamp(0.72, 0.86);
-                    // 阶梯透明衰减 0.50 -> 0.14，告别黑坨
-                    targetOpacity = (0.50 - (depth - 1) * 0.09).clamp(
-                      0.14,
+                    targetScale = (0.86 - (depth - 1) * 0.04).clamp(0.74, 0.86);
+                    // 阶梯透明衰减 0.50 -> 0.22（最多 3 张历史卡），保持层次且降低 GPU 离屏带宽
+                    targetOpacity = (0.50 - (depth - 1) * 0.14).clamp(
+                      0.22,
                       0.50,
                     );
                   }
@@ -3523,38 +3832,38 @@ class _PolaroidTheaterStage extends StatelessWidget {
                     !paused &&
                     !reduceMotion &&
                     photo.isAnimatedImage;
-                final double decodeLogicalW = isTablet
-                    ? math.max(targetW, 200.0)
-                    : logicalWidth;
 
                 final ImageProvider provider = allowAnimatedImage
                     ? PhotoImageProviders.forTier(
                         photo.assetPath,
                         tier: PhotoDecodeTier.polaroidStage,
-                        logicalScreenWidth: decodeLogicalW,
+                        logicalScreenWidth: logicalWidth,
                         devicePixelRatio: devicePixelRatio,
                       )
                     : PhotoImageProviders.stillForTier(
                         photo.assetPath,
                         tier: PhotoDecodeTier.polaroidStage,
-                        logicalScreenWidth: decodeLogicalW,
+                        logicalScreenWidth: logicalWidth,
                         devicePixelRatio: devicePixelRatio,
                         isAnimated: photo.isAnimatedImage,
+                        sha256: photo.sha256,
                       );
 
-                final Widget paperCard = _PolaroidPaperCard(
-                  photo: photo,
-                  photoIndex: i,
-                  compact: isEnding || targetH < 185.0,
-                  provider: provider,
-                  motionStateListenable:
-                      (isCurrent &&
-                          photo.isLivePhoto &&
-                          photo.hasLocalMotionVideo &&
-                          !reduceMotion)
-                      ? motionStateListenable
-                      : null,
-                  reduceMotion: reduceMotion,
+                final Widget paperCard = RepaintBoundary(
+                  child: _PolaroidPaperCard(
+                    photo: photo,
+                    photoIndex: i,
+                    compact: isEnding || targetH < 185.0,
+                    provider: provider,
+                    motionStateListenable:
+                        (isCurrent &&
+                            photo.isLivePhoto &&
+                            photo.hasLocalMotionVideo &&
+                            !reduceMotion)
+                        ? motionStateListenable
+                        : null,
+                    reduceMotion: reduceMotion,
+                  ),
                 );
 
                 Widget cardVisual = Transform.rotate(
@@ -3590,19 +3899,21 @@ class _PolaroidTheaterStage extends StatelessWidget {
 
                 return AnimatedPositioned(
                   key: ValueKey<String>('polaroid_${photo.id}_$replayEpoch'),
-                  duration: Duration(
-                    milliseconds: reduceMotion
-                        ? 80
-                        : (isEnding ? 720 : (isCurrent ? 90 : 480)),
-                  ),
+                  duration: reduceMotion
+                      ? Duration.zero
+                      : Duration(
+                          milliseconds: isEnding ? 720 : (isCurrent ? 90 : 480),
+                        ),
                   curve: isEnding ? Curves.easeOutCubic : Curves.easeOut,
                   left: targetLeft,
                   top: targetTop,
                   width: targetW,
                   height: targetH,
-                  child: AnimatedOpacity(
-                    duration: Duration(milliseconds: reduceMotion ? 60 : 380),
+                  child: _PolaroidFadeLayer(
                     opacity: targetOpacity,
+                    duration: reduceMotion
+                        ? Duration.zero
+                        : const Duration(milliseconds: 380),
                     child: cardVisual,
                   ),
                 );
@@ -3610,6 +3921,75 @@ class _PolaroidTheaterStage extends StatelessWidget {
           ],
         );
       },
+    );
+  }
+}
+
+/// 纯 GPU `FadeTransition` 透明度过渡层：
+/// 满不透明且静止时直出 `child` 零 `OpacityLayer`，历史卡配合内部 `RepaintBoundary`
+/// 走硬件合成器 alpha 混叠，避免 `AnimatedOpacity` 引发高频离屏重绘 `saveLayer`。
+class _PolaroidFadeLayer extends StatefulWidget {
+  const _PolaroidFadeLayer({
+    required this.opacity,
+    required this.duration,
+    required this.child,
+  });
+
+  final double opacity;
+  final Duration duration;
+  final Widget child;
+
+  @override
+  State<_PolaroidFadeLayer> createState() => _PolaroidFadeLayerState();
+}
+
+class _PolaroidFadeLayerState extends State<_PolaroidFadeLayer>
+    with SingleTickerProviderStateMixin {
+  late final AnimationController _controller;
+
+  @override
+  void initState() {
+    super.initState();
+    _controller = AnimationController(
+      vsync: this,
+      value: widget.opacity.clamp(0.0, 1.0),
+      duration: widget.duration,
+    );
+  }
+
+  @override
+  void didUpdateWidget(covariant _PolaroidFadeLayer oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    final double target = widget.opacity.clamp(0.0, 1.0);
+    if (widget.duration != oldWidget.duration) {
+      _controller.duration = widget.duration;
+    }
+    if ((target - _controller.value).abs() > 0.001) {
+      if (widget.duration == Duration.zero) {
+        _controller.value = target;
+      } else {
+        unawaited(
+          _controller.animateTo(
+            target,
+            duration: widget.duration,
+            curve: Curves.easeOut,
+          ),
+        );
+      }
+    }
+  }
+
+  @override
+  void dispose() {
+    _controller.dispose();
+    super.dispose();
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    return FadeTransition(
+      opacity: _controller,
+      child: widget.child,
     );
   }
 }
@@ -3780,6 +4160,7 @@ class _IntroOverlay extends StatelessWidget {
                   style: AppTheme.eyebrowStyle.copyWith(
                     fontSize: 13,
                     letterSpacing: 3.0,
+                    color: _kTheaterWarmGold,
                   ),
                 ),
                 const SizedBox(height: 14),
@@ -3853,7 +4234,9 @@ class _EndingOverlayState extends State<_EndingOverlay>
     super.initState();
     _fadeCtrl = AnimationController(
       vsync: this,
-      duration: Duration(milliseconds: widget.reduceMotion ? 60 : 620),
+      duration: widget.reduceMotion
+          ? Duration.zero
+          : const Duration(milliseconds: 620),
       value: widget.reduceMotion ? 1.0 : 0.0,
     );
     _opacity = _fadeCtrl.drive(CurveTween(curve: Curves.easeOutCubic));
@@ -3896,6 +4279,7 @@ class _EndingOverlayState extends State<_EndingOverlay>
                       style: AppTheme.eyebrowStyle.copyWith(
                         fontSize: 11.5,
                         letterSpacing: 2.0,
+                        color: _kTheaterWarmGold,
                       ),
                     ),
                     const SizedBox(height: 16),
@@ -3917,17 +4301,21 @@ class _EndingOverlayState extends State<_EndingOverlay>
                       children: <Widget>[
                         Semantics(
                           button: true,
+                          excludeSemantics: true,
                           label: '重播回忆',
                           child: SpringPressable(
                             onTap: onReplay,
                             borderRadius: 999,
-                            rippleColor: AppTheme.accentGold,
+                            rippleColor: _kTheaterWarmGold,
                             hapticCue: 'glass_switch',
                             playGlassSound: true,
                             child: Container(
-                              height: 44,
+                              constraints: const BoxConstraints(
+                                minHeight: 44.0,
+                              ),
                               padding: const EdgeInsets.symmetric(
                                 horizontal: 26,
+                                vertical: 10,
                               ),
                               decoration: BoxDecoration(
                                 borderRadius: BorderRadius.circular(999),
@@ -3964,30 +4352,40 @@ class _EndingOverlayState extends State<_EndingOverlay>
                             ),
                           ),
                         ),
-                        SpringPressable(
-                          onTap: onClose,
-                          borderRadius: 999,
-                          rippleColor: AppTheme.accentGold,
-                          hapticCue: 'light_tap',
-                          child: Container(
-                            height: 44,
-                            padding: const EdgeInsets.symmetric(horizontal: 22),
-                            decoration: BoxDecoration(
-                              borderRadius: BorderRadius.circular(999),
-                              color: Colors.white.withValues(alpha: 0.08),
-                              border: Border.all(
-                                color: Colors.white.withValues(alpha: 0.22),
-                                width: 0.75,
+                        Semantics(
+                          button: true,
+                          excludeSemantics: true,
+                          label: '返回画册',
+                          child: SpringPressable(
+                            onTap: onClose,
+                            borderRadius: 999,
+                            rippleColor: _kTheaterWarmGold,
+                            hapticCue: 'light_tap',
+                            child: Container(
+                              constraints: const BoxConstraints(
+                                minHeight: 44.0,
                               ),
-                            ),
-                            alignment: Alignment.center,
-                            child: const Text(
-                              '返回画册',
-                              style: TextStyle(
-                                fontSize: 14,
-                                fontWeight: FontWeight.w500,
-                                color: AppTheme.viewerFg,
-                                letterSpacing: 1.0,
+                              padding: const EdgeInsets.symmetric(
+                                horizontal: 22,
+                                vertical: 10,
+                              ),
+                              decoration: BoxDecoration(
+                                borderRadius: BorderRadius.circular(999),
+                                color: Colors.white.withValues(alpha: 0.08),
+                                border: Border.all(
+                                  color: Colors.white.withValues(alpha: 0.22),
+                                  width: 0.75,
+                                ),
+                              ),
+                              alignment: Alignment.center,
+                              child: const Text(
+                                '返回画册',
+                                style: TextStyle(
+                                  fontSize: 14,
+                                  fontWeight: FontWeight.w500,
+                                  color: AppTheme.viewerFg,
+                                  letterSpacing: 1.0,
+                                ),
                               ),
                             ),
                           ),
@@ -4020,7 +4418,7 @@ class _WarmLightLeakTransition extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     final Color tint = stylePreset == MemoryStylePreset.warmFilm
-        ? AppTheme.accentGold
+        ? _kTheaterWarmGold
         : AppTheme.accentRoseGlow;
 
     return ValueListenableBuilder<int>(
@@ -4100,17 +4498,12 @@ class _BokehParticlesLayerState extends State<_BokehParticlesLayer>
   @override
   Widget build(BuildContext context) {
     return RepaintBoundary(
-      child: AnimatedBuilder(
-        animation: _controller,
-        builder: (context, _) {
-          return CustomPaint(
-            painter: _BokehPainter(
-              progress: _controller.value,
-              tint: widget.tintColor,
-              richMode: widget.richMode,
-            ),
-          );
-        },
+      child: CustomPaint(
+        painter: _BokehPainter(
+          animation: _controller,
+          tint: widget.tintColor,
+          richMode: widget.richMode,
+        ),
       ),
     );
   }
@@ -4145,12 +4538,12 @@ class _ListenableOpacityAnimation extends Animation<double> {
 
 class _BokehPainter extends CustomPainter {
   _BokehPainter({
-    required this.progress,
+    required this.animation,
     required this.tint,
     required this.richMode,
-  });
+  }) : super(repaint: animation);
 
-  final double progress;
+  final Animation<double> animation;
   final Color tint;
   final bool richMode;
 
@@ -4159,6 +4552,7 @@ class _BokehPainter extends CustomPainter {
     if (size.isEmpty) {
       return;
     }
+    final double progress = animation.value;
     final paint = Paint()..blendMode = BlendMode.plus;
     final int count = richMode ? 12 : 7;
     for (int i = 0; i < count; i++) {
@@ -4178,7 +4572,7 @@ class _BokehPainter extends CustomPainter {
 
   @override
   bool shouldRepaint(covariant _BokehPainter oldDelegate) {
-    return oldDelegate.progress != progress ||
+    return oldDelegate.animation != animation ||
         oldDelegate.tint != tint ||
         oldDelegate.richMode != richMode;
   }

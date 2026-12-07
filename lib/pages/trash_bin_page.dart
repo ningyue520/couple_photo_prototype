@@ -41,6 +41,7 @@ class TrashBinPage extends StatefulWidget {
 class _TrashBinPageState extends State<TrashBinPage> {
   bool _isSelecting = false;
   bool _busy = false;
+  bool _dialogOpen = false;
   final Set<String> _selectedIds = <String>{};
 
   GalleryThemeId _effectiveThemeId(AlbumLibraryStore store) {
@@ -208,7 +209,7 @@ class _TrashBinPageState extends State<TrashBinPage> {
     List<String> itemIds,
     AdaptivePhotoTheme theme,
   ) async {
-    if (_busy || itemIds.isEmpty) return;
+    if (_busy || _dialogOpen || itemIds.isEmpty) return;
     final items = widget.libraryStore.trashItems
         .where((item) => itemIds.contains(item.id))
         .toList(growable: false);
@@ -221,57 +222,69 @@ class _TrashBinPageState extends State<TrashBinPage> {
       (sum, item) => sum + item.totalPhotoCount,
     );
 
-    final confirmed = await showDialog<bool>(
-      context: context,
-      builder: (dCtx) => AlertDialog(
-        key: const Key('trash_purge_confirm_dialog'),
-        backgroundColor: theme.paperFrameBg,
-        shape: RoundedRectangleBorder(
-          borderRadius: BorderRadius.circular(22),
-          side: BorderSide(
-            color: theme.cardBorderColor,
-            width: theme.cardBorderWidth,
-          ),
-        ),
-        title: Text(
-          '永久删除所选 ${items.length} 项？',
-          style: ThemeTypography.titleStyle(
-            color: theme.textPrimary,
-            fontSize: 17,
-            letterSpacing: theme.pack.titleLetterSpacing * 0.6,
-          ),
-        ),
-        content: SingleChildScrollView(
-          child: Text(
-            '将彻底清理其中的 $totalPhotos 张照片及本地私有媒体副本，操作完成后无法找回。',
-            style: ThemeTypography.bodyStyle(
-              color: theme.textSecondary,
-              fontSize: 13.5,
+    _dialogOpen = true;
+    final bool? confirmed;
+    try {
+      confirmed = await showDialog<bool>(
+        context: context,
+        builder: (dCtx) => AlertDialog(
+          key: const Key('trash_purge_confirm_dialog'),
+          backgroundColor: theme.paperFrameBg,
+          shape: RoundedRectangleBorder(
+            borderRadius: BorderRadius.circular(22),
+            side: BorderSide(
+              color: theme.cardBorderColor,
+              width: theme.cardBorderWidth,
             ),
           ),
-        ),
-        actions: <Widget>[
-          TextButton(
-            onPressed: () => Navigator.of(dCtx).pop(false),
-            child: Text(
-              '取消',
-              style: TextStyle(color: theme.textSecondary),
+          title: Text(
+            '永久删除所选 ${items.length} 项？',
+            style: ThemeTypography.titleStyle(
+              color: theme.textPrimary,
+              fontSize: 17,
+              letterSpacing: theme.pack.titleLetterSpacing * 0.6,
             ),
           ),
-          TextButton(
-            key: const Key('trash_purge_confirm_btn'),
-            onPressed: () => Navigator.of(dCtx).pop(true),
+          content: SingleChildScrollView(
             child: Text(
-              '永久删除',
-              style: TextStyle(
-                color: theme.dangerColor,
-                fontWeight: FontWeight.w600,
+              '将彻底清理其中的 $totalPhotos 张照片及本地私有媒体副本，操作完成后无法找回。',
+              style: ThemeTypography.bodyStyle(
+                color: theme.textSecondary,
+                fontSize: 13.5,
               ),
             ),
           ),
-        ],
-      ),
-    );
+          actions: <Widget>[
+            TextButton(
+              onPressed: () {
+                if (ModalRoute.of(dCtx)?.isCurrent != true) return;
+                Navigator.of(dCtx).pop(false);
+              },
+              child: Text(
+                '取消',
+                style: TextStyle(color: theme.textSecondary),
+              ),
+            ),
+            TextButton(
+              key: const Key('trash_purge_confirm_btn'),
+              onPressed: () {
+                if (ModalRoute.of(dCtx)?.isCurrent != true) return;
+                Navigator.of(dCtx).pop(true);
+              },
+              child: Text(
+                '永久删除',
+                style: TextStyle(
+                  color: theme.dangerColor,
+                  fontWeight: FontWeight.w600,
+                ),
+              ),
+            ),
+          ],
+        ),
+      );
+    } finally {
+      _dialogOpen = false;
+    }
     if (confirmed != true || !mounted || _busy) return;
 
     setState(() => _busy = true);
@@ -368,7 +381,7 @@ class _TrashBinPageState extends State<TrashBinPage> {
   }
 
   Future<void> _confirmAndEmptyTrash(AdaptivePhotoTheme theme) async {
-    if (_busy || !widget.libraryStore.hasTrash) return;
+    if (_busy || _dialogOpen || !widget.libraryStore.hasTrash) return;
     final snapshotItems = List<TrashItemModel>.from(
       widget.libraryStore.trashItems,
     );
@@ -378,57 +391,69 @@ class _TrashBinPageState extends State<TrashBinPage> {
         .length;
     final photoCount = widget.libraryStore.trashCount;
 
-    final confirmed = await showDialog<bool>(
-      context: context,
-      builder: (dCtx) => AlertDialog(
-        key: const Key('trash_empty_confirm_dialog'),
-        backgroundColor: theme.paperFrameBg,
-        shape: RoundedRectangleBorder(
-          borderRadius: BorderRadius.circular(22),
-          side: BorderSide(
-            color: theme.cardBorderColor,
-            width: theme.cardBorderWidth,
-          ),
-        ),
-        title: Text(
-          '一键清空最近删除？',
-          style: ThemeTypography.titleStyle(
-            color: theme.textPrimary,
-            fontSize: 17,
-            letterSpacing: theme.pack.titleLetterSpacing * 0.6,
-          ),
-        ),
-        content: SingleChildScrollView(
-          child: Text(
-            '将永久销毁回收站中全部 $entryCount 项（共 $photoCount 张照片）及本地媒体文件，清空后无法恢复。',
-            style: ThemeTypography.bodyStyle(
-              color: theme.textSecondary,
-              fontSize: 13.5,
+    _dialogOpen = true;
+    final bool? confirmed;
+    try {
+      confirmed = await showDialog<bool>(
+        context: context,
+        builder: (dCtx) => AlertDialog(
+          key: const Key('trash_empty_confirm_dialog'),
+          backgroundColor: theme.paperFrameBg,
+          shape: RoundedRectangleBorder(
+            borderRadius: BorderRadius.circular(22),
+            side: BorderSide(
+              color: theme.cardBorderColor,
+              width: theme.cardBorderWidth,
             ),
           ),
-        ),
-        actions: <Widget>[
-          TextButton(
-            onPressed: () => Navigator.of(dCtx).pop(false),
-            child: Text(
-              '再想想',
-              style: TextStyle(color: theme.textSecondary),
+          title: Text(
+            '一键清空最近删除？',
+            style: ThemeTypography.titleStyle(
+              color: theme.textPrimary,
+              fontSize: 17,
+              letterSpacing: theme.pack.titleLetterSpacing * 0.6,
             ),
           ),
-          TextButton(
-            key: const Key('trash_empty_confirm_btn'),
-            onPressed: () => Navigator.of(dCtx).pop(true),
+          content: SingleChildScrollView(
             child: Text(
-              '确认清空',
-              style: TextStyle(
-                color: theme.dangerColor,
-                fontWeight: FontWeight.w600,
+              '将永久销毁回收站中全部 $entryCount 项（共 $photoCount 张照片）及本地媒体文件，清空后无法恢复。',
+              style: ThemeTypography.bodyStyle(
+                color: theme.textSecondary,
+                fontSize: 13.5,
               ),
             ),
           ),
-        ],
-      ),
-    );
+          actions: <Widget>[
+            TextButton(
+              onPressed: () {
+                if (ModalRoute.of(dCtx)?.isCurrent != true) return;
+                Navigator.of(dCtx).pop(false);
+              },
+              child: Text(
+                '再想想',
+                style: TextStyle(color: theme.textSecondary),
+              ),
+            ),
+            TextButton(
+              key: const Key('trash_empty_confirm_btn'),
+              onPressed: () {
+                if (ModalRoute.of(dCtx)?.isCurrent != true) return;
+                Navigator.of(dCtx).pop(true);
+              },
+              child: Text(
+                '确认清空',
+                style: TextStyle(
+                  color: theme.dangerColor,
+                  fontWeight: FontWeight.w600,
+                ),
+              ),
+            ),
+          ],
+        ),
+      );
+    } finally {
+      _dialogOpen = false;
+    }
     if (confirmed != true || !mounted || _busy) return;
 
     setState(() => _busy = true);
@@ -517,65 +542,80 @@ class _TrashBinPageState extends State<TrashBinPage> {
     TrashItemModel item,
     AdaptivePhotoTheme theme,
   ) async {
-    if (_busy) return;
+    if (_busy || _dialogOpen) return;
     V3HapticsBridge.trigger('light_tap');
     final title = _itemTitle(item);
-    final action = await showGalleryModalSheet<String>(
-      context: context,
-      theme: theme,
-      title: title,
-      subtitle: '原属「${item.originalAlbumTitle}」 · 剩余 ${item.remainingDays} 天',
-      maxHeightFactor: 0.72,
-      contentPadding: EdgeInsets.zero,
-      builder: (sheetCtx) {
-        return SingleChildScrollView(
-          child: Column(
-            mainAxisSize: MainAxisSize.min,
-            children: <Widget>[
-              Divider(height: 1, color: theme.dividerColor),
-              ListTile(
-                key: const Key('trash_item_restore_btn'),
-                leading: Icon(Icons.restore_rounded, color: theme.accent),
-                title: Text(
-                  item.kind == TrashItemKind.album
-                      ? '恢复整本相册（${item.totalPhotoCount} 张）'
-                      : '恢复到原相册',
-                  style: ThemeTypography.bodyStyle(
-                    color: theme.textPrimary,
-                    fontSize: 14.5,
+    _dialogOpen = true;
+    final String? action;
+    try {
+      action = await showGalleryModalSheet<String>(
+        context: context,
+        theme: theme,
+        title: title,
+        subtitle: '原属「${item.originalAlbumTitle}」 · 剩余 ${item.remainingDays} 天',
+        maxHeightFactor: 0.72,
+        contentPadding: EdgeInsets.zero,
+        themeListenable: widget.libraryStore,
+        themeResolver: () => _resolveTheme(widget.libraryStore),
+        builder: (sheetCtx) {
+          final sheetTheme = GalleryModalSheetScope.themeOf(sheetCtx) ?? theme;
+          return SingleChildScrollView(
+            child: Column(
+              mainAxisSize: MainAxisSize.min,
+              children: <Widget>[
+                Divider(height: 1, color: sheetTheme.dividerColor),
+                ListTile(
+                  key: const Key('trash_item_restore_btn'),
+                  leading: Icon(Icons.restore_rounded, color: sheetTheme.accent),
+                  title: Text(
+                    item.kind == TrashItemKind.album
+                        ? '恢复整本相册（${item.totalPhotoCount} 张）'
+                        : '恢复到原相册',
+                    style: ThemeTypography.bodyStyle(
+                      color: sheetTheme.textPrimary,
+                      fontSize: 14.5,
+                    ),
                   ),
+                  onTap: () {
+                    if (ModalRoute.of(sheetCtx)?.isCurrent != true) return;
+                    Navigator.of(sheetCtx).pop('restore');
+                  },
                 ),
-                onTap: () => Navigator.of(sheetCtx).pop('restore'),
-              ),
-              Divider(height: 1, color: theme.dividerColor),
-              ListTile(
-                key: const Key('trash_item_purge_btn'),
-                leading: Icon(
-                  Icons.delete_forever_outlined,
-                  color: theme.dangerColor,
-                ),
-                title: Text(
-                  '立即永久删除',
-                  style: ThemeTypography.bodyStyle(
-                    color: theme.dangerColor,
-                    fontSize: 14.5,
+                Divider(height: 1, color: sheetTheme.dividerColor),
+                ListTile(
+                  key: const Key('trash_item_purge_btn'),
+                  leading: Icon(
+                    Icons.delete_forever_outlined,
+                    color: sheetTheme.dangerColor,
                   ),
-                ),
-                subtitle: Text(
-                  '彻底销毁本地文件，不可恢复',
-                  style: ThemeTypography.metaStyle(
-                    fontSize: 11.5,
-                    color: theme.textSecondary,
+                  title: Text(
+                    '立即永久删除',
+                    style: ThemeTypography.bodyStyle(
+                      color: sheetTheme.dangerColor,
+                      fontSize: 14.5,
+                    ),
                   ),
+                  subtitle: Text(
+                    '彻底销毁本地文件，不可恢复',
+                    style: ThemeTypography.metaStyle(
+                      fontSize: 11.5,
+                      color: sheetTheme.textSecondary,
+                    ),
+                  ),
+                  onTap: () {
+                    if (ModalRoute.of(sheetCtx)?.isCurrent != true) return;
+                    Navigator.of(sheetCtx).pop('purge');
+                  },
                 ),
-                onTap: () => Navigator.of(sheetCtx).pop('purge'),
-              ),
-              const SizedBox(height: 8),
-            ],
-          ),
-        );
-      },
-    );
+                const SizedBox(height: 8),
+              ],
+            ),
+          );
+        },
+      );
+    } finally {
+      _dialogOpen = false;
+    }
 
     if (!mounted || action == null) return;
     if (action == 'restore') {
@@ -613,9 +653,29 @@ class _TrashBinPageState extends State<TrashBinPage> {
         final theme = _resolveTheme(store);
         final items = store.trashItems;
         final validIds = items.map((e) => e.id).toSet();
-        _selectedIds.removeWhere((id) => !validIds.contains(id));
-        if (items.isEmpty && _isSelecting) {
-          _isSelecting = false;
+        final validSelectedIds = _selectedIds.intersection(validIds);
+        final bool effectiveSelecting = _isSelecting && items.isNotEmpty;
+        if (validSelectedIds.length != _selectedIds.length ||
+            (items.isEmpty && _isSelecting)) {
+          WidgetsBinding.instance.addPostFrameCallback((_) {
+            if (!mounted) return;
+            final currentValid = widget.libraryStore.trashItems
+                .map((e) => e.id)
+                .toSet();
+            final pruned = _selectedIds.intersection(currentValid);
+            final shouldExitSelect =
+                widget.libraryStore.trashItems.isEmpty && _isSelecting;
+            if (pruned.length != _selectedIds.length || shouldExitSelect) {
+              setState(() {
+                _selectedIds
+                  ..clear()
+                  ..addAll(pruned);
+                if (shouldExitSelect) {
+                  _isSelecting = false;
+                }
+              });
+            }
+          });
         }
 
         final spec = AppWindowSpec.of(context);
@@ -635,62 +695,80 @@ class _TrashBinPageState extends State<TrashBinPage> {
             systemNavigationBarColor: theme.canvasBase,
             systemNavigationBarIconBrightness: theme.statusBarIconBrightness,
           ),
-          child: Scaffold(
-            backgroundColor: theme.canvasBase,
-            body: Stack(
-              fit: StackFit.expand,
-              children: <Widget>[
-                Positioned.fill(
-                  child: SurfaceTextureLayer(theme: theme),
-                ),
-                Column(
-                  crossAxisAlignment: CrossAxisAlignment.stretch,
-                  children: <Widget>[
-                    _buildHeaderBar(
-                      theme: theme,
-                      spec: spec,
-                      items: items,
-                      totalPhotos: store.trashCount,
-                      sizeLabel: sizeLabel,
-                    ),
-                    Expanded(
-                      child: items.isEmpty
-                          ? _buildEmptyState(
-                              theme,
-                              spec,
-                              safeBottom,
-                              isTablet: isTablet,
-                            )
-                          : _buildTrashGrid(
+          child: PopScope(
+            canPop: !_busy && !effectiveSelecting,
+            onPopInvokedWithResult: (didPop, _) {
+              if (!didPop && !_busy && _isSelecting) {
+                setState(() {
+                  _isSelecting = false;
+                  _selectedIds.clear();
+                });
+              }
+            },
+            child: Scaffold(
+              backgroundColor: theme.canvasBase,
+              body: Stack(
+                fit: StackFit.expand,
+                children: <Widget>[
+                  Positioned.fill(
+                    child: SurfaceTextureLayer(theme: theme),
+                  ),
+                  Column(
+                    crossAxisAlignment: CrossAxisAlignment.stretch,
+                    children: <Widget>[
+                      _buildHeaderBar(
+                        theme: theme,
+                        spec: spec,
+                        items: items,
+                        totalPhotos: store.trashCount,
+                        sizeLabel: sizeLabel,
+                        effectiveSelecting: effectiveSelecting,
+                      ),
+                      Expanded(
+                        child: items.isEmpty
+                            ? _buildEmptyState(
+                                theme,
+                                spec,
+                                safeBottom,
+                                isTablet: isTablet,
+                              )
+                            : _buildTrashGrid(
+                                theme: theme,
+                                spec: spec,
+                                items: items,
+                                selectedIds: validSelectedIds,
+                                effectiveSelecting: effectiveSelecting,
+                                screenWidth: screenWidth,
+                                dpr: dpr,
+                                safePadding: mediaPadding,
+                              ),
+                      ),
+                    ],
+                  ),
+                  if (effectiveSelecting)
+                    Positioned(
+                      left: mediaPadding.left + 16,
+                      right: mediaPadding.right + 16,
+                      bottom: safeBottom + 14,
+                      child: Center(
+                        child: ConstrainedBox(
+                          constraints: BoxConstraints(
+                            maxWidth: (isTablet || spec.isPhoneLandscape)
+                                ? 560.0
+                                : double.infinity,
+                          ),
+                          child: RepaintBoundary(
+                            child: _buildSelectionBar(
                               theme: theme,
-                              spec: spec,
                               items: items,
-                              screenWidth: screenWidth,
-                              dpr: dpr,
-                              safePadding: mediaPadding,
+                              selectedIds: validSelectedIds,
                             ),
-                    ),
-                  ],
-                ),
-                if (_isSelecting && items.isNotEmpty)
-                  Positioned(
-                    left: mediaPadding.left + 16,
-                    right: mediaPadding.right + 16,
-                    bottom: safeBottom + 14,
-                    child: Center(
-                      child: ConstrainedBox(
-                        constraints: BoxConstraints(
-                          maxWidth: (isTablet || spec.isPhoneLandscape)
-                              ? 560.0
-                              : double.infinity,
-                        ),
-                        child: RepaintBoundary(
-                          child: _buildSelectionBar(theme: theme, items: items),
+                          ),
                         ),
                       ),
                     ),
-                  ),
-              ],
+                ],
+              ),
             ),
           ),
         );
@@ -704,6 +782,7 @@ class _TrashBinPageState extends State<TrashBinPage> {
     required List<TrashItemModel> items,
     required int totalPhotos,
     required String sizeLabel,
+    required bool effectiveSelecting,
   }) {
     final subtitleParts = <String>[
       '最多保留 30 天',
@@ -725,7 +804,21 @@ class _TrashBinPageState extends State<TrashBinPage> {
           children: <Widget>[
             GalleryBackButton(
               theme: theme,
-              onTap: () => Navigator.of(context).pop(),
+              enabled: !_busy,
+              tooltip: effectiveSelecting ? '退出多选' : '返回',
+              onTap: () {
+                if (_busy) return;
+                if (effectiveSelecting) {
+                  setState(() {
+                    _isSelecting = false;
+                    _selectedIds.clear();
+                  });
+                  return;
+                }
+                if (ModalRoute.of(context)?.isCurrent == true) {
+                  Navigator.of(context).pop();
+                }
+              },
             ),
             const SizedBox(width: 6),
             Expanded(
@@ -768,73 +861,95 @@ class _TrashBinPageState extends State<TrashBinPage> {
                   child: Row(
                     mainAxisSize: MainAxisSize.min,
                     children: <Widget>[
-                      SpringPressable(
-                        key: const Key('trash_select_toggle_btn'),
-                        onTap: _busy ? () {} : _toggleSelectMode,
-                        borderRadius: 999,
-                        rippleColor: theme.accent,
-                        child: Container(
-                          padding: const EdgeInsets.symmetric(
-                            horizontal: 11,
-                            vertical: 7,
-                          ),
-                          decoration: BoxDecoration(
-                            borderRadius: BorderRadius.circular(999),
-                            color: _isSelecting
-                                ? theme.accent.withValues(alpha: 0.18)
-                                : theme.glassFill,
-                            border: Border.all(
-                              color: _isSelecting
-                                  ? theme.accent.withValues(alpha: 0.45)
-                                  : theme.cardBorderColor,
-                              width: 0.7,
-                            ),
-                          ),
-                          child: Text(
-                            _isSelecting ? '完成' : '选择',
-                            maxLines: 1,
-                            softWrap: false,
-                            overflow: TextOverflow.ellipsis,
-                            style: AppTheme.bodyStyle.copyWith(
-                              fontSize: 12,
-                              fontWeight: FontWeight.w500,
-                              color: _isSelecting
-                                  ? theme.accent
-                                  : theme.textPrimary,
+                      Semantics(
+                        button: true,
+                        enabled: !_busy,
+                        excludeSemantics: true,
+                        label: effectiveSelecting ? '完成选择' : '选择回收站项目',
+                        child: Opacity(
+                          opacity: _busy ? 0.45 : 1.0,
+                          child: SpringPressable(
+                            key: const Key('trash_select_toggle_btn'),
+                            onTap: _busy ? null : _toggleSelectMode,
+                            borderRadius: 999,
+                            rippleColor: theme.accent,
+                            child: Container(
+                              padding: const EdgeInsets.symmetric(
+                                horizontal: 11,
+                                vertical: 7,
+                              ),
+                              decoration: BoxDecoration(
+                                borderRadius: BorderRadius.circular(999),
+                                color: effectiveSelecting
+                                    ? theme.accent.withValues(alpha: 0.18)
+                                    : theme.glassFill,
+                                border: Border.all(
+                                  color: effectiveSelecting
+                                      ? theme.accent.withValues(alpha: 0.45)
+                                      : theme.cardBorderColor,
+                                  width: 0.7,
+                                ),
+                              ),
+                              child: Text(
+                                effectiveSelecting ? '完成' : '选择',
+                                maxLines: 1,
+                                softWrap: false,
+                                overflow: TextOverflow.ellipsis,
+                                style: AppTheme.bodyStyle.copyWith(
+                                  fontSize: 12,
+                                  fontWeight: FontWeight.w500,
+                                  color: effectiveSelecting
+                                      ? theme.accent
+                                      : theme.textPrimary,
+                                ),
+                              ),
                             ),
                           ),
                         ),
                       ),
                       const SizedBox(width: 6),
-                      SpringPressable(
-                        key: const Key('trash_empty_btn'),
-                        onTap: _busy
-                            ? () {}
-                            : () => _confirmAndEmptyTrash(theme),
-                        borderRadius: 999,
-                        rippleColor: theme.dangerColor,
-                        child: Container(
-                          padding: const EdgeInsets.symmetric(
-                            horizontal: 11,
-                            vertical: 7,
-                          ),
-                          decoration: BoxDecoration(
-                            borderRadius: BorderRadius.circular(999),
-                            color: theme.dangerColor.withValues(alpha: 0.12),
-                            border: Border.all(
-                              color: theme.dangerColor.withValues(alpha: 0.35),
-                              width: 0.7,
-                            ),
-                          ),
-                          child: Text(
-                            '清空',
-                            maxLines: 1,
-                            softWrap: false,
-                            overflow: TextOverflow.ellipsis,
-                            style: AppTheme.bodyStyle.copyWith(
-                              fontSize: 12,
-                              fontWeight: FontWeight.w500,
-                              color: theme.dangerColor,
+                      Semantics(
+                        button: true,
+                        enabled: !_busy,
+                        excludeSemantics: true,
+                        label: '清空最近删除',
+                        child: Opacity(
+                          opacity: _busy ? 0.45 : 1.0,
+                          child: SpringPressable(
+                            key: const Key('trash_empty_btn'),
+                            onTap: _busy
+                                ? null
+                                : () => _confirmAndEmptyTrash(theme),
+                            borderRadius: 999,
+                            rippleColor: theme.dangerColor,
+                            child: Container(
+                              padding: const EdgeInsets.symmetric(
+                                horizontal: 11,
+                                vertical: 7,
+                              ),
+                              decoration: BoxDecoration(
+                                borderRadius: BorderRadius.circular(999),
+                                color: theme.dangerColor.withValues(
+                                  alpha: 0.12,
+                                ),
+                                border: Border.all(
+                                  color: theme.dangerColor.withValues(
+                                    alpha: 0.35,
+                                  ),
+                                  width: 0.7,
+                                ),
+                              ),
+                              child: Text(
+                                '清空',
+                                maxLines: 1,
+                                softWrap: false,
+                                overflow: TextOverflow.ellipsis,
+                                style: AppTheme.bodyStyle.copyWith(
+                                  fontSize: 12,
+                                  fontWeight: FontWeight.w500,
+                                  color: theme.dangerColor,
+                                ),
+                              ),
                             ),
                           ),
                         ),
@@ -948,6 +1063,8 @@ class _TrashBinPageState extends State<TrashBinPage> {
     required AdaptivePhotoTheme theme,
     required AppWindowSpec spec,
     required List<TrashItemModel> items,
+    required Set<String> selectedIds,
+    required bool effectiveSelecting,
     required double screenWidth,
     required double dpr,
     required EdgeInsets safePadding,
@@ -971,6 +1088,7 @@ class _TrashBinPageState extends State<TrashBinPage> {
     final double safeBottom = safePadding.bottom;
 
     return CustomScrollView(
+      key: const PageStorageKey<String>('trash_bin_grid_scroll'),
       physics: const BouncingScrollPhysics(
         parent: AlwaysScrollableScrollPhysics(),
       ),
@@ -1036,6 +1154,8 @@ class _TrashBinPageState extends State<TrashBinPage> {
                 return _buildTrashCard(
                   item: item,
                   theme: theme,
+                  selected: selectedIds.contains(item.id),
+                  effectiveSelecting: effectiveSelecting,
                   cellWidth: cellWidth,
                   dpr: dpr,
                 );
@@ -1045,7 +1165,7 @@ class _TrashBinPageState extends State<TrashBinPage> {
           ),
         ),
         SliverToBoxAdapter(
-          child: SizedBox(height: safeBottom + (_isSelecting ? 98 : 28)),
+          child: SizedBox(height: safeBottom + (effectiveSelecting ? 98 : 28)),
         ),
       ],
     );
@@ -1054,10 +1174,11 @@ class _TrashBinPageState extends State<TrashBinPage> {
   Widget _buildTrashCard({
     required TrashItemModel item,
     required AdaptivePhotoTheme theme,
+    required bool selected,
+    required bool effectiveSelecting,
     required double cellWidth,
     required double dpr,
   }) {
-    final selected = _selectedIds.contains(item.id);
     final coverPhoto = item.kind == TrashItemKind.album
         ? item.album?.coverPhotoOrNull
         : item.photo;
@@ -1075,7 +1196,7 @@ class _TrashBinPageState extends State<TrashBinPage> {
         onTap: _busy
             ? null
             : () {
-                if (_isSelecting) {
+                if (effectiveSelecting) {
                   _toggleSelectItem(item.id);
                 } else {
                   _openItemActionSheet(item, theme);
@@ -1232,7 +1353,7 @@ class _TrashBinPageState extends State<TrashBinPage> {
                       ),
                     ),
                   ),
-                  if (_isSelecting)
+                  if (effectiveSelecting)
                     Positioned(
                       top: 6,
                       right: 6,
@@ -1312,8 +1433,9 @@ class _TrashBinPageState extends State<TrashBinPage> {
   Widget _buildSelectionBar({
     required AdaptivePhotoTheme theme,
     required List<TrashItemModel> items,
+    required Set<String> selectedIds,
   }) {
-    final selectedCount = _selectedIds.length;
+    final selectedCount = selectedIds.length;
     final allSelected = selectedCount == items.length && items.isNotEmpty;
     final hasSelection = selectedCount > 0 && !_busy;
 
@@ -1339,141 +1461,171 @@ class _TrashBinPageState extends State<TrashBinPage> {
         child: Material(
           type: MaterialType.transparency,
           child: Row(
-          children: <Widget>[
-            SpringPressable(
-              key: const Key('trash_select_all_btn'),
-              onTap: _busy ? () {} : () => _toggleSelectAll(items),
-              borderRadius: 999,
-              rippleColor: theme.accent,
-              child: Padding(
-                padding: const EdgeInsets.symmetric(horizontal: 4, vertical: 4),
-                child: Text(
-                  allSelected ? '全不选' : '全选 $selectedCount',
-                  maxLines: 1,
-                  overflow: TextOverflow.ellipsis,
-                  style: AppTheme.bodyStyle.copyWith(
-                    fontSize: 12.5,
-                    fontWeight: FontWeight.w500,
-                    color: theme.textPrimary,
-                    fontFeatures: ThemeTypography.tabularFigures,
+            children: <Widget>[
+              Semantics(
+                button: true,
+                enabled: !_busy,
+                excludeSemantics: true,
+                label: allSelected ? '全不选' : '全选回收站项目，已选 $selectedCount 项',
+                child: Opacity(
+                  opacity: _busy ? 0.45 : 1.0,
+                  child: SpringPressable(
+                    key: const Key('trash_select_all_btn'),
+                    onTap: _busy ? null : () => _toggleSelectAll(items),
+                    borderRadius: 999,
+                    rippleColor: theme.accent,
+                    child: Padding(
+                      padding: const EdgeInsets.symmetric(
+                        horizontal: 4,
+                        vertical: 4,
+                      ),
+                      child: Text(
+                        allSelected ? '全不选' : '全选 $selectedCount',
+                        maxLines: 1,
+                        overflow: TextOverflow.ellipsis,
+                        style: AppTheme.bodyStyle.copyWith(
+                          fontSize: 12.5,
+                          fontWeight: FontWeight.w500,
+                          color: theme.textPrimary,
+                          fontFeatures: ThemeTypography.tabularFigures,
+                        ),
+                      ),
+                    ),
                   ),
                 ),
               ),
-            ),
-            const SizedBox(width: 8),
-            Expanded(
-              child: Align(
-                alignment: Alignment.centerRight,
-                child: FittedBox(
-                  fit: BoxFit.scaleDown,
+              const SizedBox(width: 8),
+              Expanded(
+                child: Align(
                   alignment: Alignment.centerRight,
-                  child: Row(
-                    mainAxisSize: MainAxisSize.min,
-                    children: <Widget>[
-                      SpringPressable(
-                        key: const Key('trash_restore_btn'),
-                        onTap: hasSelection
-                            ? () => _restoreItems(
-                                  _selectedIds.toList(growable: false),
-                                  theme,
-                                )
-                            : () {},
-                        borderRadius: 999,
-                        rippleColor: theme.accent,
-                        child: Container(
-                          padding: const EdgeInsets.symmetric(
-                            horizontal: 12,
-                            vertical: 7,
-                          ),
-                          decoration: BoxDecoration(
-                            borderRadius: BorderRadius.circular(999),
-                            color: hasSelection
-                                ? theme.accent
-                                : theme.accent.withValues(alpha: 0.25),
-                          ),
-                          child: Row(
-                            mainAxisSize: MainAxisSize.min,
-                            children: <Widget>[
-                              Icon(
-                                Icons.restore_rounded,
-                                size: 15,
-                                color: theme.onAccent,
+                  child: FittedBox(
+                    fit: BoxFit.scaleDown,
+                    alignment: Alignment.centerRight,
+                    child: Row(
+                      mainAxisSize: MainAxisSize.min,
+                      children: <Widget>[
+                        Semantics(
+                          button: true,
+                          enabled: hasSelection,
+                          excludeSemantics: true,
+                          label: '恢复所选项目',
+                          child: SpringPressable(
+                            key: const Key('trash_restore_btn'),
+                            onTap: hasSelection
+                                ? () => _restoreItems(
+                                    selectedIds.toList(growable: false),
+                                    theme,
+                                  )
+                                : null,
+                            borderRadius: 999,
+                            rippleColor: theme.accent,
+                            child: Container(
+                              padding: const EdgeInsets.symmetric(
+                                horizontal: 12,
+                                vertical: 7,
                               ),
-                              const SizedBox(width: 4),
-                              Text(
-                                '恢复',
-                                style: AppTheme.bodyStyle.copyWith(
-                                  fontSize: 12.5,
-                                  fontWeight: FontWeight.w500,
-                                  color: theme.onAccent,
-                                ),
+                              decoration: BoxDecoration(
+                                borderRadius: BorderRadius.circular(999),
+                                color: hasSelection
+                                    ? theme.accent
+                                    : theme.accent.withValues(alpha: 0.25),
                               ),
-                            ],
-                          ),
-                        ),
-                      ),
-                      const SizedBox(width: 8),
-                      SpringPressable(
-                        key: const Key('trash_purge_btn'),
-                        onTap: hasSelection
-                            ? () => _confirmAndPurgeItems(
-                                  _selectedIds.toList(growable: false),
-                                  theme,
-                                )
-                            : () {},
-                        borderRadius: 999,
-                        rippleColor: theme.dangerColor,
-                        child: Container(
-                          padding: const EdgeInsets.symmetric(
-                            horizontal: 12,
-                            vertical: 7,
-                          ),
-                          decoration: BoxDecoration(
-                            borderRadius: BorderRadius.circular(999),
-                            color: hasSelection
-                                ? theme.dangerColor.withValues(alpha: 0.16)
-                                : theme.dangerColor.withValues(alpha: 0.08),
-                            border: Border.all(
-                              color: hasSelection
-                                  ? theme.dangerColor.withValues(alpha: 0.45)
-                                  : theme.dangerColor.withValues(alpha: 0.20),
-                              width: 0.7,
+                              child: Row(
+                                mainAxisSize: MainAxisSize.min,
+                                children: <Widget>[
+                                  Icon(
+                                    Icons.restore_rounded,
+                                    size: 15,
+                                    color: theme.onAccent,
+                                  ),
+                                  const SizedBox(width: 4),
+                                  Text(
+                                    '恢复',
+                                    style: AppTheme.bodyStyle.copyWith(
+                                      fontSize: 12.5,
+                                      fontWeight: FontWeight.w500,
+                                      color: theme.onAccent,
+                                    ),
+                                  ),
+                                ],
+                              ),
                             ),
                           ),
-                          child: Row(
-                            mainAxisSize: MainAxisSize.min,
-                            children: <Widget>[
-                              Icon(
-                                Icons.delete_forever_outlined,
-                                size: 15,
-                                color: hasSelection
-                                    ? theme.dangerColor
-                                    : theme.dangerColor.withValues(alpha: 0.45),
+                        ),
+                        const SizedBox(width: 8),
+                        Semantics(
+                          button: true,
+                          enabled: hasSelection,
+                          excludeSemantics: true,
+                          label: '永久删除所选项目',
+                          child: SpringPressable(
+                            key: const Key('trash_purge_btn'),
+                            onTap: hasSelection
+                                ? () => _confirmAndPurgeItems(
+                                    selectedIds.toList(growable: false),
+                                    theme,
+                                  )
+                                : null,
+                            borderRadius: 999,
+                            rippleColor: theme.dangerColor,
+                            child: Container(
+                              padding: const EdgeInsets.symmetric(
+                                horizontal: 12,
+                                vertical: 7,
                               ),
-                              const SizedBox(width: 4),
-                              Text(
-                                '永久删除',
-                                style: AppTheme.bodyStyle.copyWith(
-                                  fontSize: 12.5,
-                                  fontWeight: FontWeight.w500,
+                              decoration: BoxDecoration(
+                                borderRadius: BorderRadius.circular(999),
+                                color: hasSelection
+                                    ? theme.dangerColor.withValues(alpha: 0.16)
+                                    : theme.dangerColor.withValues(alpha: 0.08),
+                                border: Border.all(
                                   color: hasSelection
-                                      ? theme.dangerColor
-                                      : theme.dangerColor.withValues(
+                                      ? theme.dangerColor.withValues(
                                           alpha: 0.45,
+                                        )
+                                      : theme.dangerColor.withValues(
+                                          alpha: 0.20,
                                         ),
+                                  width: 0.7,
                                 ),
                               ),
-                            ],
+                              child: Row(
+                                mainAxisSize: MainAxisSize.min,
+                                children: <Widget>[
+                                  Icon(
+                                    Icons.delete_forever_outlined,
+                                    size: 15,
+                                    color: hasSelection
+                                        ? theme.dangerColor
+                                        : theme.dangerColor.withValues(
+                                            alpha: 0.45,
+                                          ),
+                                  ),
+                                  const SizedBox(width: 4),
+                                  Text(
+                                    '永久删除',
+                                    style: AppTheme.bodyStyle.copyWith(
+                                      fontSize: 12.5,
+                                      fontWeight: FontWeight.w500,
+                                      color: hasSelection
+                                          ? theme.dangerColor
+                                          : theme.dangerColor.withValues(
+                                              alpha: 0.45,
+                                            ),
+                                    ),
+                                  ),
+                                ],
+                              ),
+                            ),
                           ),
                         ),
-                      ),
-                    ],
+                      ],
+                    ),
                   ),
                 ),
               ),
-            ),
-          ],
-        ),
+            ],
+          ),
         ),
       ),
     );

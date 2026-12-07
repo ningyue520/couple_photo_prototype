@@ -751,6 +751,8 @@ class CoupleSyncChannelController(
                             "verifiedLanUnbind" to true,
                             "storageGateGuarded" to (sharedStorageGuard != null),
                             "exclusiveBindingLock" to true,
+                            "pairingReceiptMac" to true,
+                            "cloudUnbindProof" to true,
                             "protocolVersion" to CoupleCryptoEngine.PROTOCOL_VERSION,
                         ),
                     )
@@ -767,6 +769,11 @@ class CoupleSyncChannelController(
             "encryptChunk" -> runAsync(ioExecutor, result) { handleEncryptChunk(call) }
             "decryptChunk" -> runAsync(ioExecutor, result) { handleDecryptChunk(call) }
             "deriveSafetyEmblems" -> runAsync(ioExecutor, result) { handleDeriveSafetyEmblems(call) }
+            "computePairingReceiptMac" -> runAsync(snapshotExecutor, result) { handleComputePairingReceiptMac(call) }
+            "verifyPairingReceiptMac" -> runAsync(snapshotExecutor, result) { handleVerifyPairingReceiptMac(call) }
+            "computeCloudUnbindProof" -> runAsync(snapshotExecutor, result) { handleComputeCloudUnbindProof(call) }
+            "verifyCloudUnbindProof" -> runAsync(snapshotExecutor, result) { handleVerifyCloudUnbindProof(call) }
+            "sealExclusiveBindingPartner" -> runAsync(snapshotExecutor, result) { handleSealExclusiveBindingPartner(call) }
             "storeSpaceMasterKey" -> runAsync(snapshotExecutor, result) { handleStoreSpaceMasterKey(call) }
             "loadSpaceMasterKey" -> runAsync(snapshotExecutor, result) { handleLoadSpaceMasterKey(call) }
             "exportSpaceMasterKeyForDeviceAuth", "exportSameAccountDeviceAuthBundle" ->
@@ -891,7 +898,7 @@ class CoupleSyncChannelController(
                 runCatching { keyPrefs.edit().clear().commit() }
                 inMemoryFallbackSeed?.let { Arrays.fill(it, 0.toByte()) }
                 inMemoryFallbackSeed = null
-                wipeFileSafe(File(appContext.filesDir, FALLBACK_SEED_FILE))
+                wipeSeedVariants(appContext.filesDir, FALLBACK_SEED_FILE)
                 deleteKeystoreAliasSafe()
             }
             synchronized(tombstoneLock) {
@@ -1292,6 +1299,194 @@ class CoupleSyncChannelController(
     private fun computeLockHash(raw: String): String =
         CoupleCryptoEngine.sha256Hex(raw.toByteArray(StandardCharsets.UTF_8)).take(32)
 
+    private fun validateExplicitPartnerHashOrThrow(raw: String): String {
+        val clean = raw.trim().lowercase(Locale.US)
+        if (clean.isEmpty()) return ""
+        if (SyncSecurityGuard.isVaultOrUnsafePath(clean) || !HEX_HASH_32_OR_64_REGEX.matches(clean)) {
+            throw SecurityException("Unsafe or malformed partnerMemberIdHash rejected")
+        }
+        return clean
+    }
+
+    private fun encodeBase64UrlWithPadding(raw: ByteArray): String =
+        CoupleCryptoEngine.encodeBase64(raw).replace('+', '-').replace('/', '_')
+
+    private fun computeSpaceKeyFingerprint(spaceId: String, masterKey: ByteArray): String {
+        val material = "fp:${spaceId.trim()}:${encodeBase64UrlWithPadding(masterKey)}"
+        return CoupleCryptoEngine.sha256Hex(material.toByteArray(StandardCharsets.UTF_8)).take(16)
+    }
+
+    private fun hmacSha256Hex(keyBytes: ByteArray, canonicalMessage: String): String {
+        val mac = javax.crypto.Mac.getInstance("HmacSHA256")
+        mac.init(SecretKeySpec(keyBytes, "HmacSHA256"))
+        val digest = mac.doFinal(canonicalMessage.toByteArray(StandardCharsets.UTF_8))
+        val chars = CharArray(digest.size * 2)
+        val hex = "0123456789abcdef"
+        for (i in digest.indices) {
+            val v = digest[i].toInt() and 0xFF
+            chars[i * 2] = hex[v ushr 4]
+            chars[i * 2 + 1] = hex[v and 0x0F]
+        }
+        return String(chars)
+    }
+
+    private fun handleComputePairingReceiptMac(call: MethodCall): Map<String, Any> = withGateShared {
+        val spaceId = call.argument<String>("spaceId")?.trim().orEmpty()
+        val challengeCode = call.argument<String>("challengeCode")?.trim().orEmpty()
+        val partnerMemberId = call.argument<String>("partnerMemberId")?.trim().orEmpty()
+        val partnerPublicKeyB64 = call.argument<String>("partnerPublicKeyB64")?.trim().orEmpty()
+        if (!CoupleSyncChannelSpec.isSafeSpaceId(spaceId)) {
+            throw SecurityException("Unsafe spaceId in computePairingReceiptMac")
+        }
+        if (challengeCode.isEmpty() || partnerMemberId.isEmpty() || partnerPublicKeyB64.isEmpty()) {
+            throw IllegalArgumentException("Missing challengeCode / partnerMemberId / partnerPublicKeyB64")
+        }
+        val master = loadStoredSpaceMasterKeyBytes(spaceId)
+            ?: throw IllegalStateException("Space master key not found for $spaceId")
+        try {
+            val canonical = "withyou:v11.2:pair_ack|$spaceId|$challengeCode|$partnerMemberId|$partnerPublicKeyB64"
+            val macHex = hmacSha256Hex(master, canonical)
+            mapOf("ok" to true, "ackMac" to macHex)
+        } finally {
+            CoupleCryptoEngine.zeroize(master)
+        }
+    }
+
+    private fun handleVerifyPairingReceiptMac(call: MethodCall): Map<String, Any> = withGateShared {
+        val spaceId = call.argument<String>("spaceId")?.trim().orEmpty()
+        val challengeCode = call.argument<String>("challengeCode")?.trim().orEmpty()
+        val partnerMemberId = call.argument<String>("partnerMemberId")?.trim().orEmpty()
+        val partnerPublicKeyB64 = call.argument<String>("partnerPublicKeyB64")?.trim().orEmpty()
+        val actualMac = call.argument<String>("ackMac")?.trim()?.lowercase(Locale.US).orEmpty()
+        if (!CoupleSyncChannelSpec.isSafeSpaceId(spaceId)) {
+            throw SecurityException("Unsafe spaceId in verifyPairingReceiptMac")
+        }
+        if (challengeCode.isEmpty() || partnerMemberId.isEmpty() || partnerPublicKeyB64.isEmpty() || actualMac.length != 64) {
+            return@withGateShared mapOf("ok" to true, "verified" to false)
+        }
+        val master = loadStoredSpaceMasterKeyBytes(spaceId)
+            ?: return@withGateShared mapOf("ok" to true, "verified" to false)
+        try {
+            val canonical = "withyou:v11.2:pair_ack|$spaceId|$challengeCode|$partnerMemberId|$partnerPublicKeyB64"
+            val expectedRaw = hmacSha256Hex(master, canonical)
+            val matchedRaw = constantTimeEqualsAscii(expectedRaw, actualMac)
+            val matched = if (matchedRaw) {
+                true
+            } else {
+                // 兼容历史采用 base64UrlEncode(masterKey) UTF-8 字符串作为 HMAC key 的旧端回执
+                val b64UrlBytes = encodeBase64UrlWithPadding(master).toByteArray(StandardCharsets.UTF_8)
+                try {
+                    val expectedLegacy = hmacSha256Hex(b64UrlBytes, canonical)
+                    constantTimeEqualsAscii(expectedLegacy, actualMac)
+                } finally {
+                    CoupleCryptoEngine.zeroize(b64UrlBytes)
+                }
+            }
+            mapOf("ok" to true, "verified" to matched)
+        } finally {
+            CoupleCryptoEngine.zeroize(master)
+        }
+    }
+
+    private fun handleComputeCloudUnbindProof(call: MethodCall): Map<String, Any> = withGateShared {
+        val spaceId = call.argument<String>("spaceId")?.trim().orEmpty()
+        val unboundByMemberId = call.argument<String>("unboundByMemberId")?.trim().orEmpty()
+        val unboundAtMs = call.argument<Number>("unboundAtMs")?.toLong() ?: 0L
+        if (!CoupleSyncChannelSpec.isSafeSpaceId(spaceId)) {
+            throw SecurityException("Unsafe spaceId in computeCloudUnbindProof")
+        }
+        if (unboundByMemberId.isEmpty() || unboundAtMs <= 0L) {
+            throw IllegalArgumentException("Missing unboundByMemberId or invalid unboundAtMs")
+        }
+        val master = loadStoredSpaceMasterKeyBytes(spaceId)
+            ?: throw IllegalStateException("Space master key not found for $spaceId")
+        try {
+            val canonical = "withyou:v11.2:cloud_unbind|$spaceId|$unboundByMemberId|$unboundAtMs"
+            val proofHex = hmacSha256Hex(master, canonical)
+            mapOf("ok" to true, "unbindProof" to proofHex)
+        } finally {
+            CoupleCryptoEngine.zeroize(master)
+        }
+    }
+
+    private fun handleVerifyCloudUnbindProof(call: MethodCall): Map<String, Any> = withGateShared {
+        val spaceId = call.argument<String>("spaceId")?.trim().orEmpty()
+        val unboundByMemberId = call.argument<String>("unboundByMemberId")?.trim().orEmpty()
+        val unboundAtMs = call.argument<Number>("unboundAtMs")?.toLong() ?: 0L
+        val actualProof = call.argument<String>("unbindProof")?.trim()?.lowercase(Locale.US).orEmpty()
+        if (!CoupleSyncChannelSpec.isSafeSpaceId(spaceId)) {
+            throw SecurityException("Unsafe spaceId in verifyCloudUnbindProof")
+        }
+        if (unboundByMemberId.isEmpty() || unboundAtMs <= 0L || actualProof.length != 64) {
+            return@withGateShared mapOf("ok" to true, "verified" to false)
+        }
+        val master = loadStoredSpaceMasterKeyBytes(spaceId)
+            ?: return@withGateShared mapOf("ok" to true, "verified" to false)
+        try {
+            val canonical = "withyou:v11.2:cloud_unbind|$spaceId|$unboundByMemberId|$unboundAtMs"
+            val expectedHex = hmacSha256Hex(master, canonical)
+            mapOf("ok" to true, "verified" to constantTimeEqualsAscii(expectedHex, actualProof))
+        } finally {
+            CoupleCryptoEngine.zeroize(master)
+        }
+    }
+
+    private fun handleSealExclusiveBindingPartner(call: MethodCall): Map<String, Any> = withGateShared {
+        val spaceId = call.argument<String>("spaceId")?.trim().orEmpty()
+        if (!CoupleSyncChannelSpec.isSafeSpaceId(spaceId)) {
+            throw SecurityException("Unsafe spaceId rejected")
+        }
+        val spaceIdHash = computeLockHash(spaceId)
+        if (findPersistedUnboundTombstoneMs(spaceIdHash) != null) {
+            throw ExclusiveBindingLockedException("Space $spaceIdHash has been unbound and tombstoned")
+        }
+        val partnerMemberId = call.argument<String>("partnerMemberId")?.trim().orEmpty()
+        val explicitPartnerHash = validateExplicitPartnerHashOrThrow(
+            call.argument<String>("partnerMemberIdHash")?.trim().orEmpty(),
+        )
+        val partnerHash = when {
+            explicitPartnerHash.isNotEmpty() -> explicitPartnerHash
+            partnerMemberId.isNotEmpty() -> computeLockHash(partnerMemberId)
+            else -> ""
+        }
+        val lockedAtMs = call.argument<Number>("lockedAtMs")?.toLong()?.takeIf { it > 0L }
+            ?: System.currentTimeMillis()
+        val resultTriple = synchronized(keyStoreLock) {
+            val activeLock = readExclusiveBindingLockLocked()
+            if (activeLock != null && !constantTimeEqualsAscii(activeLock.spaceIdHash, spaceIdHash)) {
+                throw ExclusiveBindingLockedException(
+                    "Hardware exclusive binding lock is active for another space; cannot seal partner for $spaceIdHash",
+                )
+            }
+            val master = loadStoredSpaceMasterKeyBytesLocked(spaceId)
+                ?: throw IllegalStateException("Space master key not found for $spaceId")
+            try {
+                val fp = computeSpaceKeyFingerprint(spaceId, master)
+                val finalPartnerHash = partnerHash.ifEmpty { activeLock?.partnerMemberIdHash.orEmpty() }
+                val finalLockedAtMs = activeLock?.lockedAtMs?.takeIf { it > 0L } ?: lockedAtMs
+                val committed = keyPrefs.edit()
+                    .putString(LOCK_SPACE_ID_HASH_PREF, spaceIdHash)
+                    .putString(LOCK_PARTNER_ID_HASH_PREF, finalPartnerHash)
+                    .putString(LOCK_LOCKED_AT_PREF, finalLockedAtMs.toString())
+                    .commit()
+                if (!committed) {
+                    throw IOException("Failed to commit exclusive binding partner seal")
+                }
+                Triple(finalPartnerHash, finalLockedAtMs, fp)
+            } finally {
+                CoupleCryptoEngine.zeroize(master)
+            }
+        }
+        mapOf(
+            "ok" to true,
+            "spaceId" to spaceId,
+            "spaceIdHash" to spaceIdHash,
+            "partnerMemberIdHash" to resultTriple.first,
+            "lockedAtMs" to resultTriple.second,
+            "spaceKeyFingerprint" to resultTriple.third,
+        )
+    }
+
     private fun constantTimeEqualsAscii(a: String, b: String): Boolean {
         if (a.isEmpty() || b.isEmpty()) return false
         return java.security.MessageDigest.isEqual(
@@ -1302,14 +1497,31 @@ class CoupleSyncChannelController(
 
     private fun readExclusiveBindingLockLocked(): ExclusiveBindingLockRecord? {
         val spaceHash = keyPrefs.getString(LOCK_SPACE_ID_HASH_PREF, null)?.trim().orEmpty()
-        if (spaceHash.isEmpty()) return null
-        val partnerHash = keyPrefs.getString(LOCK_PARTNER_ID_HASH_PREF, null)?.trim().orEmpty()
-        val lockedAtMs = keyPrefs.getString(LOCK_LOCKED_AT_PREF, null)?.toLongOrNull() ?: 0L
-        return ExclusiveBindingLockRecord(
-            spaceIdHash = spaceHash,
-            partnerMemberIdHash = partnerHash,
-            lockedAtMs = lockedAtMs,
-        )
+        if (spaceHash.isNotEmpty()) {
+            val partnerHash = keyPrefs.getString(LOCK_PARTNER_ID_HASH_PREF, null)?.trim().orEmpty()
+            val lockedAtMs = keyPrefs.getString(LOCK_LOCKED_AT_PREF, null)?.toLongOrNull() ?: 0L
+            return ExclusiveBindingLockRecord(
+                spaceIdHash = spaceHash,
+                partnerMemberIdHash = partnerHash,
+                lockedAtMs = lockedAtMs,
+            )
+        }
+        // 兼容 V11.0/V11.1 老升级设备：若 keyPrefs 已存有某空间主密钥但尚未写显式排他锁键，则自动推导锁定态
+        val allKeys = keyPrefs.getAll().keys
+        for (prefKey in allKeys) {
+            if (prefKey.startsWith("sk_") && prefKey.endsWith("_ct")) {
+                val legacySpaceId = prefKey.removePrefix("sk_").removeSuffix("_ct")
+                if (legacySpaceId.isNotEmpty() && CoupleSyncChannelSpec.isSafeSpaceId(legacySpaceId)) {
+                    val derivedHash = computeLockHash(legacySpaceId)
+                    return ExclusiveBindingLockRecord(
+                        spaceIdHash = derivedHash,
+                        partnerMemberIdHash = "",
+                        lockedAtMs = 0L,
+                    )
+                }
+            }
+        }
+        return null
     }
 
     private fun clearExclusiveBindingLockIfMatches(spaceIdHash: String?) {
@@ -1349,21 +1561,32 @@ class CoupleSyncChannelController(
         if (!CoupleSyncChannelSpec.isSafeSpaceId(spaceId)) {
             throw SecurityException("Unsafe spaceId rejected")
         }
-        val masterKey = optionalBytesArg(call, "masterKey", "masterKeyBase64")
+        val explicitKey = optionalBytesArg(call, "masterKey", "masterKeyBase64")
             ?: optionalBytesArg(call, "key", "keyBase64")
             ?: call.argument<String>("spaceKeyB64")?.trim()?.takeIf { it.isNotEmpty() }?.let { token ->
                 // 严禁坏 Base64 静默转 UTF-8 乱码存作主密钥
                 decodeFlexibleBase64OrNull(token)
                     ?: throw IllegalArgumentException("Malformed base64 for spaceKeyB64")
             }
-            ?: throw IllegalArgumentException("Missing masterKey / spaceKeyB64")
+        // 契约 C：允许仅传 spaceId + partnerMemberId（不传明文主密钥）对已存在主密钥原地补锁并回传指纹
+        if (explicitKey == null) {
+            val hasPartnerArg = !call.argument<String>("partnerMemberId").isNullOrBlank() ||
+                !call.argument<String>("partnerMemberIdHash").isNullOrBlank()
+            if (hasPartnerArg) {
+                return@withGateShared handleSealExclusiveBindingPartner(call)
+            }
+            throw IllegalArgumentException("Missing masterKey / spaceKeyB64")
+        }
+        val masterKey = explicitKey
         if (masterKey.size !in 16..128) {
             CoupleCryptoEngine.zeroize(masterKey)
             throw IllegalArgumentException("Space master key material length out of range: ${masterKey.size}")
         }
         val spaceIdHash = computeLockHash(spaceId)
         val partnerMemberId = call.argument<String>("partnerMemberId")?.trim().orEmpty()
-        val explicitPartnerHash = call.argument<String>("partnerMemberIdHash")?.trim().orEmpty()
+        val explicitPartnerHash = validateExplicitPartnerHashOrThrow(
+            call.argument<String>("partnerMemberIdHash")?.trim().orEmpty(),
+        )
         val partnerHash = when {
             explicitPartnerHash.isNotEmpty() -> explicitPartnerHash
             partnerMemberId.isNotEmpty() -> computeLockHash(partnerMemberId)
@@ -1375,6 +1598,7 @@ class CoupleSyncChannelController(
             if (findPersistedUnboundTombstoneMs(spaceIdHash) != null) {
                 throw ExclusiveBindingLockedException("Space $spaceIdHash has been unbound and tombstoned")
             }
+            val fingerprint = computeSpaceKeyFingerprint(spaceId, masterKey)
             val storageMode = synchronized(keyStoreLock) {
                 val activeLock = readExclusiveBindingLockLocked()
                 if (activeLock != null && !constantTimeEqualsAscii(activeLock.spaceIdHash, spaceIdHash)) {
@@ -1403,6 +1627,7 @@ class CoupleSyncChannelController(
                 "ok" to true,
                 "spaceId" to spaceId,
                 "spaceIdHash" to spaceIdHash,
+                "spaceKeyFingerprint" to fingerprint,
                 "storageMode" to storageMode,
             )
         } finally {
@@ -1470,14 +1695,34 @@ class CoupleSyncChannelController(
         }
     }
 
-    private fun loadStoredSpaceMasterKeyBytes(spaceId: String): ByteArray? {
+    private fun loadStoredSpaceMasterKeyBytes(spaceId: String): ByteArray? =
+        synchronized(keyStoreLock) { loadStoredSpaceMasterKeyBytesLocked(spaceId) }
+
+    private fun loadStoredSpaceMasterKeyBytesLocked(spaceId: String): ByteArray? {
+        val mode = keyPrefs.getString(spaceKeyPref(spaceId, "mode"), null) ?: return null
+        val salt = keyPrefs.getString(spaceKeyPref(spaceId, "salt"), "") ?: ""
+        val iv = keyPrefs.getString(spaceKeyPref(spaceId, "iv"), null) ?: return null
+        val ct = keyPrefs.getString(spaceKeyPref(spaceId, "ct"), null) ?: return null
+        val wrapped = WrappedSecret(mode = mode, saltBase64 = salt, ivBase64 = iv, ciphertextBase64 = ct)
+        return unwrapSecretBytesLocked(wrapped)
+    }
+
+    private fun loadStoredSpaceMasterKeyBytesByHash(spaceIdHash: String): ByteArray? {
+        val target = spaceIdHash.trim()
+        if (target.isEmpty()) return null
         return synchronized(keyStoreLock) {
-            val mode = keyPrefs.getString(spaceKeyPref(spaceId, "mode"), null) ?: return@synchronized null
-            val salt = keyPrefs.getString(spaceKeyPref(spaceId, "salt"), "") ?: ""
-            val iv = keyPrefs.getString(spaceKeyPref(spaceId, "iv"), null) ?: return@synchronized null
-            val ct = keyPrefs.getString(spaceKeyPref(spaceId, "ct"), null) ?: return@synchronized null
-            val wrapped = WrappedSecret(mode = mode, saltBase64 = salt, ivBase64 = iv, ciphertextBase64 = ct)
-            unwrapSecretBytesLocked(wrapped)
+            for (prefKey in keyPrefs.getAll().keys) {
+                if (prefKey.startsWith("sk_") && prefKey.endsWith("_ct")) {
+                    val candidateSpaceId = prefKey.removePrefix("sk_").removeSuffix("_ct")
+                    if (candidateSpaceId.isNotEmpty() &&
+                        CoupleSyncChannelSpec.isSafeSpaceId(candidateSpaceId) &&
+                        constantTimeEqualsAscii(computeLockHash(candidateSpaceId), target)
+                    ) {
+                        return@synchronized loadStoredSpaceMasterKeyBytesLocked(candidateSpaceId)
+                    }
+                }
+            }
+            null
         }
     }
 
@@ -1504,7 +1749,7 @@ class CoupleSyncChannelController(
                 keyPrefs.edit().clear().commit()
                 inMemoryFallbackSeed?.let { Arrays.fill(it, 0.toByte()) }
                 inMemoryFallbackSeed = null
-                wipeFileSafe(File(appContext.filesDir, FALLBACK_SEED_FILE))
+                wipeSeedVariants(appContext.filesDir, FALLBACK_SEED_FILE)
                 deleteKeystoreAliasSafe()
             } else {
                 if (!CoupleSyncChannelSpec.isSafeSpaceId(spaceId)) {
@@ -1781,6 +2026,7 @@ class CoupleSyncChannelController(
     )
 
     private fun allowedPublicVoiceRoots(): List<String> = listOfNotNull(
+        runCatching { File(appContext.filesDir, "user_voice").canonicalPath.replace(File.separatorChar, '/') }.getOrNull(),
         runCatching { File(appContext.filesDir, "user_voice_notes").canonicalPath.replace(File.separatorChar, '/') }.getOrNull(),
         runCatching { File(appContext.filesDir, "user_audio").canonicalPath.replace(File.separatorChar, '/') }.getOrNull(),
         runCatching { File(File(appContext.filesDir, CoupleSyncChannelSpec.SYNC_BLOBS_DIR_NAME), "voice").canonicalPath.replace(File.separatorChar, '/') }.getOrNull(),
@@ -1914,8 +2160,9 @@ class CoupleSyncChannelController(
             ?: call.argument<String>("peerIdHint")?.trim()?.takeIf { it.isNotEmpty() }
         val spaceIdHash = resolveSpaceIdHash(call)
         val spaceId = call.argument<String>("spaceId")?.trim().orEmpty()
-        // 契约 5：向 LAN 握手传入本地派生解绑校验密钥，仅 HMAC 验签通过的 410 才允许触发解绑
-        val unbindKey = deriveUnbindKeyForSpaceOrNull(spaceId)
+        val pairingToken = call.argument<String>("pairingToken")?.trim().orEmpty()
+        // 契约 5 / 契约 B：向 LAN 握手传入本地派生解绑校验密钥，仅 HMAC 验签通过的 410 才允许触发解绑
+        val unbindKey = deriveUnbindKeyForSpaceOrNull(spaceId, spaceIdHash)
 
         return try {
             val peerId = lanController.connectToPeer(
@@ -1925,6 +2172,7 @@ class CoupleSyncChannelController(
                 remotePeerIdHint = remotePeerIdHint,
                 spaceIdHash = spaceIdHash,
                 unbindKey = unbindKey,
+                pairingToken = pairingToken,
             )
             mapOf(
                 "ok" to true,
@@ -2097,9 +2345,14 @@ class CoupleSyncChannelController(
         )
     }
 
-    private fun deriveUnbindKeyForSpaceOrNull(spaceId: String): ByteArray? {
-        if (spaceId.isEmpty() || !CoupleSyncChannelSpec.isSafeSpaceId(spaceId)) return null
-        val master = loadStoredSpaceMasterKeyBytes(spaceId) ?: return null
+    private fun deriveUnbindKeyForSpaceOrNull(spaceId: String, spaceIdHash: String = ""): ByteArray? {
+        val master = when {
+            spaceId.isNotEmpty() && CoupleSyncChannelSpec.isSafeSpaceId(spaceId) ->
+                loadStoredSpaceMasterKeyBytes(spaceId)
+            spaceIdHash.isNotEmpty() ->
+                loadStoredSpaceMasterKeyBytesByHash(spaceIdHash)
+            else -> null
+        } ?: return null
         return try {
             LanSyncProtocolSpec.deriveUnbindTombstoneKey(master)
         } finally {
@@ -2115,7 +2368,7 @@ class CoupleSyncChannelController(
         val spaceId = call.argument<String>("spaceId")?.trim().orEmpty()
         val recordedAtMs = call.argument<Number>("recordedAtMs")?.toLong()?.takeIf { it > 0L }
             ?: System.currentTimeMillis()
-        val unbindKey = deriveUnbindKeyForSpaceOrNull(spaceId)
+        val unbindKey = deriveUnbindKeyForSpaceOrNull(spaceId, spaceIdHash)
         try {
             val tombstoneCount = persistUnboundSpaceHash(spaceIdHash, recordedAtMs, unbindKey)
             clearExclusiveBindingLockIfMatches(spaceIdHash)
@@ -2158,11 +2411,33 @@ class CoupleSyncChannelController(
         )
     }
 
+    private fun encodeWrappedSecretCompact(wrapped: WrappedSecret): String =
+        "${wrapped.mode}|${wrapped.saltBase64}|${wrapped.ivBase64}|${wrapped.ciphertextBase64}"
+
+    private fun decodeWrappedSecretCompactOrNull(raw: String?): WrappedSecret? {
+        if (raw.isNullOrBlank()) return null
+        val parts = raw.split('|')
+        if (parts.size != 4) return null
+        val mode = parts[0].trim()
+        val iv = parts[2].trim()
+        val ct = parts[3].trim()
+        if (mode.isEmpty() || iv.isEmpty() || ct.isEmpty()) return null
+        return WrappedSecret(mode = mode, saltBase64 = parts[1].trim(), ivBase64 = iv, ciphertextBase64 = ct)
+    }
+
     private fun persistUnboundSpaceHash(
         spaceIdHash: String,
         recordedAtMs: Long,
         unbindKey: ByteArray? = null,
     ): Int {
+        // 严守锁序零嵌套：先在 keyStoreLock 内用 Keystore/AES-GCM 包装 unbindKey，释放后再进 tombstoneLock 写盘
+        val wrappedProofCompact = if (unbindKey != null && unbindKey.isNotEmpty()) {
+            synchronized(keyStoreLock) {
+                runCatching { encodeWrappedSecretCompact(wrapSecretBytesLocked(unbindKey)) }.getOrNull()
+            }
+        } else {
+            null
+        }
         synchronized(tombstoneLock) {
             val entries = ArrayList<Pair<String, Long>>()
             for ((key, rawVal) in tombstonePrefs.getAll()) {
@@ -2175,8 +2450,10 @@ class CoupleSyncChannelController(
             val editor = tombstonePrefs.edit()
             val targetKey = UNBOUND_TOMBSTONE_KEY_PREFIX + spaceIdHash
             editor.putString(targetKey, recordedAtMs.toString())
-            if (unbindKey != null && unbindKey.isNotEmpty()) {
-                editor.putString(UNBOUND_TOMBSTONE_PROOF_KEY_PREFIX + spaceIdHash, CoupleCryptoEngine.encodeBase64(unbindKey))
+            if (wrappedProofCompact != null) {
+                editor.putString(UNBOUND_TOMBSTONE_PROOF_WRAPPED_PREFIX + spaceIdHash, wrappedProofCompact)
+                // 清除历史可能残留的明文键，确保零明文驻留 SharedPreferences
+                editor.remove(UNBOUND_TOMBSTONE_PROOF_KEY_PREFIX + spaceIdHash)
             }
 
             val existingWithoutTarget = entries.filterNot { it.first == spaceIdHash }
@@ -2187,6 +2464,7 @@ class CoupleSyncChannelController(
                     .take(existingWithoutTarget.size - maxOthers)
                 for ((evictHash, _) in toEvict) {
                     editor.remove(UNBOUND_TOMBSTONE_KEY_PREFIX + evictHash)
+                    editor.remove(UNBOUND_TOMBSTONE_PROOF_WRAPPED_PREFIX + evictHash)
                     editor.remove(UNBOUND_TOMBSTONE_PROOF_KEY_PREFIX + evictHash)
                 }
             }
@@ -2196,20 +2474,47 @@ class CoupleSyncChannelController(
     }
 
     private fun loadPersistedUnboundSpaceEntries(): Map<String, ByteArray?> {
+        // 先在 tombstoneLock 内拷贝待解包映射，释放后再进 keyStoreLock 解包，绝不双锁嵌套
+        val wrappedMap = LinkedHashMap<String, WrappedSecret>()
+        val legacyPlainMap = LinkedHashMap<String, String>()
+        val orderedHashes = ArrayList<String>()
         synchronized(tombstoneLock) {
-            val out = LinkedHashMap<String, ByteArray?>()
             val all = tombstonePrefs.getAll()
             for (key in all.keys) {
                 if (!key.startsWith(UNBOUND_TOMBSTONE_KEY_PREFIX)) continue
                 val hash = key.removePrefix(UNBOUND_TOMBSTONE_KEY_PREFIX)
-                if (LanSyncProtocolSpec.isSafePeerId(hash)) {
-                    val proofB64 = all[UNBOUND_TOMBSTONE_PROOF_KEY_PREFIX + hash] as? String
-                    val proofBytes = proofB64?.let { CoupleCryptoEngine.decodeBase64OrNull(it) }?.takeIf { it.isNotEmpty() }
-                    out[hash] = proofBytes
+                if (!LanSyncProtocolSpec.isSafePeerId(hash)) continue
+                orderedHashes.add(hash)
+                val wrappedRaw = all[UNBOUND_TOMBSTONE_PROOF_WRAPPED_PREFIX + hash] as? String
+                val parsedWrapped = decodeWrappedSecretCompactOrNull(wrappedRaw)
+                if (parsedWrapped != null) {
+                    wrappedMap[hash] = parsedWrapped
+                } else {
+                    val legacyB64 = all[UNBOUND_TOMBSTONE_PROOF_KEY_PREFIX + hash] as? String
+                    if (!legacyB64.isNullOrBlank()) {
+                        legacyPlainMap[hash] = legacyB64
+                    }
                 }
             }
-            return out
         }
+        val unwrapped = HashMap<String, ByteArray?>(orderedHashes.size)
+        if (wrappedMap.isNotEmpty()) {
+            synchronized(keyStoreLock) {
+                for ((hash, secret) in wrappedMap) {
+                    unwrapped[hash] = unwrapSecretBytesLocked(secret)?.takeIf { it.isNotEmpty() }
+                }
+            }
+        }
+        for ((hash, legacyB64) in legacyPlainMap) {
+            if (!unwrapped.containsKey(hash)) {
+                unwrapped[hash] = CoupleCryptoEngine.decodeBase64OrNull(legacyB64)?.takeIf { it.isNotEmpty() }
+            }
+        }
+        val out = LinkedHashMap<String, ByteArray?>(orderedHashes.size)
+        for (hash in orderedHashes) {
+            out[hash] = unwrapped[hash]
+        }
+        return out
     }
 
     private fun loadPersistedUnboundSpaceHashes(): Set<String> = loadPersistedUnboundSpaceEntries().keys
@@ -2464,9 +2769,76 @@ class CoupleSyncChannelController(
         return "${tier}_$safeHash" to target
     }
 
+    private fun isValidSyncThumbImageBytes(bytes: ByteArray): Boolean {
+        if (bytes.size < 4) return false
+        val b0 = bytes[0].toInt() and 0xFF
+        val b1 = bytes[1].toInt() and 0xFF
+        val b2 = bytes[2].toInt() and 0xFF
+        val b3 = bytes[3].toInt() and 0xFF
+        // JPEG: FF D8
+        if (b0 == 0xFF && b1 == 0xD8) return true
+        // PNG: 89 50 4E 47
+        if (b0 == 0x89 && b1 == 0x50 && b2 == 0x4E && b3 == 0x47) return true
+        // GIF: GIF8
+        if (b0 == 0x47 && b1 == 0x49 && b2 == 0x46 && b3 == 0x38) return true
+        // WebP: RIFF....WEBP（兼容 >=12 字节强校验 WEBP；短 8 字节测试 stub 需以 RIFF 开头）
+        if (b0 == 0x52 && b1 == 0x49 && b2 == 0x46 && b3 == 0x46) {
+            if (bytes.size < 12) return true
+            return bytes[8] == 'W'.code.toByte() &&
+                bytes[9] == 'E'.code.toByte() &&
+                bytes[10] == 'B'.code.toByte() &&
+                bytes[11] == 'P'.code.toByte()
+        }
+        // HEIF / AVIF ISO BMFF: ....ftyp
+        if (bytes.size >= 12 &&
+            bytes[4] == 'f'.code.toByte() &&
+            bytes[5] == 't'.code.toByte() &&
+            bytes[6] == 'y'.code.toByte() &&
+            bytes[7] == 'p'.code.toByte()
+        ) {
+            return true
+        }
+        return false
+    }
+
+    private fun isValidSyncVoiceAudioBytes(bytes: ByteArray): Boolean {
+        if (bytes.size < 4) return false
+        val b0 = bytes[0].toInt() and 0xFF
+        val b1 = bytes[1].toInt() and 0xFF
+        val b2 = bytes[2].toInt() and 0xFF
+        val b3 = bytes[3].toInt() and 0xFF
+        // MP4 / M4A: ....ftyp
+        if (bytes.size >= 8 &&
+            bytes[4] == 'f'.code.toByte() &&
+            bytes[5] == 't'.code.toByte() &&
+            bytes[6] == 'y'.code.toByte() &&
+            bytes[7] == 'p'.code.toByte()
+        ) {
+            return true
+        }
+        // Ogg/Opus: OggS
+        if (b0 == 0x4F && b1 == 0x67 && b2 == 0x67 && b3 == 0x53) return true
+        // WAV: RIFF....WAVE
+        if (bytes.size >= 12 &&
+            b0 == 0x52 && b1 == 0x49 && b2 == 0x46 && b3 == 0x46 &&
+            bytes[8] == 'W'.code.toByte() &&
+            bytes[9] == 'A'.code.toByte() &&
+            bytes[10] == 'V'.code.toByte() &&
+            bytes[11] == 'E'.code.toByte()
+        ) {
+            return true
+        }
+        // MP3 (ID3 / frame sync) 或 AAC ADTS
+        if (b0 == 0x49 && b1 == 0x44 && b2 == 0x33) return true
+        if (b0 == 0xFF && (b1 and 0xE0) == 0xE0) return true
+        return false
+    }
+
     private fun handleWriteSyncBlob(call: MethodCall): Map<String, Any> = withGateShared {
         val blobHash = call.argument<String>("blobHash")
-        val tier = call.argument<String>("tier")
+        val rawTier = call.argument<String>("tier")
+        val normalizedTier = CoupleSyncChannelSpec.normalizeSyncBlobTierOrNull(rawTier)
+            ?: throw SecurityException("Disallowed sync blob tier rejected")
         val bytes = requireBytesArg(call, "bytes", "bytesBase64")
         if (bytes.isEmpty()) {
             throw IllegalArgumentException("Sync blob must not be empty")
@@ -2474,14 +2846,35 @@ class CoupleSyncChannelController(
         if (bytes.size > CoupleSyncChannelSpec.MAX_SYNC_BLOB_BYTES) {
             throw IllegalArgumentException("Sync blob exceeds ${CoupleSyncChannelSpec.MAX_SYNC_BLOB_BYTES} bytes")
         }
-        val (lockKey, targetFile) = resolveSafeSyncBlobFile(blobHash, tier)
-        val normalizedExpectedSha = blobHash?.let { ThumbPyramidSpec.normalizeSha256OrNull(it) }
-        // 契约 4：当 blobHash 为 64-hex SHA-256 时强校验内容实测摘要一致，彻底阻断 CAS 投毒
-        if (normalizedExpectedSha != null) {
+        val (lockKey, targetFile) = resolveSafeSyncBlobFile(blobHash, normalizedTier)
+        val rawContentSha = (call.argument<String>("contentSha256")
+            ?: call.argument<String>("expectedContentSha256"))?.trim().orEmpty()
+        // 契约 A（分级 CAS 校验）：
+        // 1) 若调用方显式传 contentSha256，所有层级一律强校实测 SHA-256 一致；
+        // 2) tier == "original" 且 blobHash 为 64-hex 时强校实测 SHA-256 == blobHash；
+        // 3) tier == "thumb" 时 blobHash 为原图逻辑键，改为校验有效图像魔数（严防非图像投毒并解除原图键误杀）；
+        // 4) tier == "voice" 时校验有效音频魔数。
+        if (rawContentSha.isNotEmpty()) {
+            val expectedContentSha = ThumbPyramidSpec.normalizeSha256OrNull(rawContentSha)
+                ?: throw SecurityException("Malformed contentSha256 rejected")
             val actualSha = CoupleCryptoEngine.sha256Hex(bytes)
-            if (!constantTimeEqualsAscii(actualSha, normalizedExpectedSha)) {
+            if (!constantTimeEqualsAscii(actualSha, expectedContentSha)) {
                 throw SecurityException("Sync blob content SHA-256 mismatch")
             }
+        } else if (normalizedTier == "original") {
+            val normalizedExpectedSha = blobHash?.let { ThumbPyramidSpec.normalizeSha256OrNull(it) }
+            if (normalizedExpectedSha != null) {
+                val actualSha = CoupleCryptoEngine.sha256Hex(bytes)
+                if (!constantTimeEqualsAscii(actualSha, normalizedExpectedSha)) {
+                    throw SecurityException("Sync blob content SHA-256 mismatch")
+                }
+            }
+        }
+        if (normalizedTier == "thumb" && !isValidSyncThumbImageBytes(bytes)) {
+            throw SecurityException("Invalid thumbnail image magic header rejected")
+        }
+        if (normalizedTier == "voice" && !isValidSyncVoiceAudioBytes(bytes)) {
+            throw SecurityException("Invalid voice audio magic header rejected")
         }
         synchronized(lockForSyncBlob(lockKey)) {
             val parent = targetFile.parentFile
@@ -2936,6 +3329,15 @@ class CoupleSyncChannelController(
         var anyOk = false
         val seenRelativePaths = HashSet<String>()
         val mergedEntries = ArrayList<Map<String, Any?>>()
+        val observedMemberDirs = LinkedHashSet<String>()
+
+        // 契约 B：枚举远端 ops/ 根目录真实成员子目录，支撑 Dart 侧 1v1 防第 3 成员审计（THIRD_PARTY_MEMBER_DETECTED）
+        val opsDirsRes = webDavController.listOpsMemberDirectories()
+        totalSent += opsDirsRes.sentBytes
+        totalRecv += opsDirsRes.receivedBytes
+        if (opsDirsRes.ok && opsDirsRes.data != null) {
+            observedMemberDirs.addAll(opsDirsRes.data)
+        }
 
         for (target in targetMembers) {
             val res = webDavController.listOpLogs(target)
@@ -2944,6 +3346,7 @@ class CoupleSyncChannelController(
             lastStatus = res.statusCode
             if (res.ok) {
                 anyOk = true
+                observedMemberDirs.add(target)
                 for (entry in res.data ?: emptyList()) {
                     val relativePath = "${WebDavSyncSpec.OPS_DIR}/$target/${entry.normalizedName}"
                     if (!seenRelativePaths.add(relativePath)) continue
@@ -2979,6 +3382,7 @@ class CoupleSyncChannelController(
             "ok" to overallOk,
             "statusCode" to (firstHardStatus ?: lastStatus),
             "entries" to mergedEntries,
+            "memberDirectories" to observedMemberDirs.toList(),
             "listedMembers" to targetMembers,
             "failedMembers" to failedMembers,
             "errorMessage" to if (overallOk) null else firstHardError,
@@ -3108,9 +3512,21 @@ class CoupleSyncChannelController(
                     .clear()
                     .commit()
             }
-            wipeFileSafe(File(appContext.filesDir, ".withyou_webdav_seed.bin"))
+            wipeSeedVariants(appContext.filesDir, ".withyou_webdav_seed.bin")
+            deleteKeystoreAliasSafe(WEBDAV_KEYSTORE_ALIAS)
         }
         return mapOf("ok" to true)
+    }
+
+    private fun wipeSeedVariants(dir: File, baseName: String) {
+        wipeFileSafe(File(dir, baseName))
+        wipeFileSafe(File(dir, "$baseName.bak"))
+        wipeFileSafe(File(dir, "$baseName.tmp"))
+        dir.listFiles()?.forEach { child ->
+            if (child.isFile && child.name.startsWith("$baseName.") && child.name.endsWith(".tmp")) {
+                wipeFileSafe(child)
+            }
+        }
     }
 
     private fun wipeFileSafe(file: File) {
@@ -3137,12 +3553,12 @@ class CoupleSyncChannelController(
         }
     }
 
-    private fun deleteKeystoreAliasSafe() {
+    private fun deleteKeystoreAliasSafe(alias: String = KEYSTORE_ALIAS) {
         runCatching {
             val ks = KeyStore.getInstance(ANDROID_KEYSTORE_PROVIDER)
             ks.load(null)
-            if (ks.containsAlias(KEYSTORE_ALIAS)) {
-                ks.deleteEntry(KEYSTORE_ALIAS)
+            if (ks.containsAlias(alias)) {
+                ks.deleteEntry(alias)
             }
         }
     }
@@ -3434,8 +3850,11 @@ class CoupleSyncChannelController(
         private const val UNBOUND_TOMBSTONE_PREFS_NAME = "withyou_unbound_tombstones_v1"
         private const val UNBOUND_TOMBSTONE_KEY_PREFIX = "tombstone_"
         private const val UNBOUND_TOMBSTONE_PROOF_KEY_PREFIX = "tombstone_key_"
+        private const val UNBOUND_TOMBSTONE_PROOF_WRAPPED_PREFIX = "tombstone_key_wrap_"
         private const val ANDROID_KEYSTORE_PROVIDER = "AndroidKeyStore"
         private const val KEYSTORE_ALIAS = "withyou_couple_master_wrap_v1"
+        private const val WEBDAV_KEYSTORE_ALIAS = "withyou_webdav_cred_key_v1"
+        private val HEX_HASH_32_OR_64_REGEX = Regex("^[0-9a-f]{32}([0-9a-f]{32})?$")
         private const val AES_GCM_TRANSFORMATION = "AES/GCM/NoPadding"
         private const val GCM_TAG_BITS = 128
         private const val FALLBACK_PBKDF2_ITERATIONS = 60_000

@@ -5,6 +5,7 @@ import 'package:flutter/services.dart';
 import 'package:flutter/widgets.dart';
 
 import '../models/album_model.dart';
+import '../models/text_highlight_span.dart';
 import '../models/vault_model.dart';
 import '../models/voice_note_model.dart';
 import '../utils/image_providers.dart';
@@ -616,7 +617,22 @@ class VaultStore extends ChangeNotifier {
 
             final extraHearts = interactionStore.extraHeartsFor(photo.id);
             final userWhispers = List<WhisperNote>.unmodifiable(
-              interactionStore.userWhispersFor(photo.id),
+              interactionStore.userWhispersFor(photo.id).map((note) {
+                final spans = interactionStore.whisperHighlightsFor(
+                  photo.id,
+                  note,
+                );
+                return note.copyWith(highlights: spans);
+              }),
+            );
+            final presetWhispers = List<WhisperNote>.unmodifiable(
+              photo.presetWhispers.map((preset) {
+                final spans = interactionStore.whisperHighlightsFor(
+                  photo.id,
+                  preset,
+                );
+                return preset.copyWith(highlights: spans);
+              }),
             );
             final (width, height) = _resolveDimensions(photo);
 
@@ -646,7 +662,7 @@ class VaultStore extends ChangeNotifier {
                 fileSizeBytes: photo.fileSizeBytes ?? photoRes.fileSizeBytes,
                 extraHearts: extraHearts,
                 initialHearts: photo.initialHearts,
-                presetWhispers: photo.presetWhispers,
+                presetWhispers: presetWhispers,
                 timeLabel: photo.timeLabel,
                 aspectHint: photo.aspectHint,
                 weatherTag: photo.weatherTag,
@@ -2125,6 +2141,7 @@ class VaultStore extends ChangeNotifier {
 
       final rawHearts = interactionsSnapshot?['hearts'];
       final rawWhispers = interactionsSnapshot?['whispers'];
+      final rawWhisperHighlights = interactionsSnapshot?['whisperHighlights'];
       final incomingEnvelopeVoices = _extractVoiceNotesFromSnapshot(
         interactionsSnapshot ?? const <String, dynamic>{},
       );
@@ -2201,24 +2218,40 @@ class VaultStore extends ChangeNotifier {
         final extraHearts = rawHearts is Map && rawHearts[photo.id] is num
             ? (rawHearts[photo.id] as num).toInt().clamp(0, 999999)
             : 0;
+        final photoHighlightsMap = _extractPhotoWhisperHighlightsRaw(
+          rawWhisperHighlights,
+          photo.id,
+        );
         final userWhispers = <WhisperNote>[];
         if (rawWhispers is Map && rawWhispers[photo.id] is List) {
           for (final item in rawWhispers[photo.id] as List) {
-            if (item is Map<String, dynamic>) {
+            WhisperNote? parsedNote;
+            if (item is WhisperNote) {
+              parsedNote = item;
+            } else if (item is Map<String, dynamic>) {
               try {
-                userWhispers.add(WhisperNote.fromJson(item));
+                parsedNote = WhisperNote.fromJson(item);
               } catch (_) {}
             } else if (item is Map) {
               try {
-                userWhispers.add(
-                  WhisperNote.fromJson(
-                    item.map((k, v) => MapEntry(k.toString(), v)),
-                  ),
+                parsedNote = WhisperNote.fromJson(
+                  item.map((k, v) => MapEntry(k.toString(), v)),
                 );
               } catch (_) {}
             }
+            if (parsedNote != null) {
+              userWhispers.add(
+                _applyHighlightsFromSnapshotMap(parsedNote, photoHighlightsMap),
+              );
+            }
           }
         }
+        final presetWhispers = List<WhisperNote>.unmodifiable(
+          photo.presetWhispers.map(
+            (preset) =>
+                _applyHighlightsFromSnapshotMap(preset, photoHighlightsMap),
+          ),
+        );
 
         final (width, height) = _resolveDimensions(photo);
         var nextId = photo.id.trim().isEmpty
@@ -2260,7 +2293,7 @@ class VaultStore extends ChangeNotifier {
             fileSizeBytes: photo.fileSizeBytes ?? 0,
             extraHearts: extraHearts,
             initialHearts: photo.initialHearts,
-            presetWhispers: photo.presetWhispers,
+            presetWhispers: presetWhispers,
             timeLabel: photo.timeLabel,
             aspectHint: photo.aspectHint,
             weatherTag: photo.weatherTag,
@@ -2824,6 +2857,8 @@ Map<String, dynamic> _buildRestoreInteractionsSnapshot(
 }) {
   final hearts = <String, int>{};
   final whispers = <String, List<Map<String, dynamic>>>{};
+  final whisperHighlights =
+      <String, Map<String, List<Map<String, dynamic>>>>{};
   final restoredVoices = <String, Map<String, dynamic>>{};
   for (final item in targets) {
     final heartsCount = item.extraHearts > 0
@@ -2837,19 +2872,91 @@ Map<String, dynamic> _buildRestoreInteractionsSnapshot(
           .map((w) => w.toJson())
           .toList(growable: false);
     }
+    final itemHighlights = whisperHighlights[item.id] ??
+        <String, List<Map<String, dynamic>>>{};
+    void collectHighlights(List<WhisperNote> notes) {
+      for (final note in notes) {
+        if (note.highlights.isEmpty || note.text.isEmpty) continue;
+        final normalized = TextHighlightSpan.normalizeForText(
+          note.highlights,
+          note.text,
+        );
+        if (normalized.isEmpty) continue;
+        final noteKey = MemoryInteractionStore.whisperNoteKey(note);
+        itemHighlights[noteKey] = normalized
+            .map((span) => span.toJson())
+            .toList(growable: false);
+      }
+    }
+
+    collectHighlights(item.presetWhispers);
+    collectHighlights(item.whispers);
+    if (itemHighlights.isNotEmpty) {
+      whisperHighlights[item.id] = itemHighlights;
+    }
     final voice = voiceNotes[item.id];
     if (voice != null) {
       restoredVoices[item.id] = voice.toJson();
     }
   }
-  if (hearts.isEmpty && whispers.isEmpty && restoredVoices.isEmpty) {
+  if (hearts.isEmpty &&
+      whispers.isEmpty &&
+      whisperHighlights.isEmpty &&
+      restoredVoices.isEmpty) {
     return const <String, dynamic>{};
   }
   return <String, dynamic>{
     'hearts': hearts,
     'whispers': whispers,
+    if (whisperHighlights.isNotEmpty) 'whisperHighlights': whisperHighlights,
     if (restoredVoices.isNotEmpty) 'voiceNotes': restoredVoices,
   };
+}
+
+Map<String, Object?>? _extractPhotoWhisperHighlightsRaw(
+  Object? rawWhisperHighlights,
+  String photoId,
+) {
+  if (rawWhisperHighlights is! Map || rawWhisperHighlights.isEmpty) {
+    return null;
+  }
+  final rawForPhoto =
+      rawWhisperHighlights[photoId] ?? rawWhisperHighlights[photoId.trim()];
+  if (rawForPhoto is! Map || rawForPhoto.isEmpty) {
+    return null;
+  }
+  final result = <String, Object?>{};
+  for (final entry in rawForPhoto.entries) {
+    final key = entry.key?.toString() ?? '';
+    if (key.isEmpty) continue;
+    result[key] = entry.value;
+  }
+  return result.isEmpty ? null : result;
+}
+
+WhisperNote _applyHighlightsFromSnapshotMap(
+  WhisperNote note,
+  Map<String, Object?>? photoHighlightsMap,
+) {
+  if (photoHighlightsMap == null ||
+      photoHighlightsMap.isEmpty ||
+      note.text.isEmpty) {
+    return note;
+  }
+  final primaryKey = MemoryInteractionStore.whisperNoteKey(note);
+  Object? rawSpans = photoHighlightsMap[primaryKey];
+  if (rawSpans == null && note.noteId.trim().isNotEmpty) {
+    rawSpans =
+        photoHighlightsMap[MemoryInteractionStore.legacyWhisperNoteKey(note)];
+  }
+  if (rawSpans == null) {
+    return note;
+  }
+  final parsed = TextHighlightSpan.parseList(rawSpans, text: note.text);
+  if (parsed.isEmpty) {
+    return note;
+  }
+  return note.copyWith(highlights: parsed);
 }
 
 String _encodeVaultStateJson({
@@ -2941,7 +3048,7 @@ PhotoItem _toPublicPhotoItem(
     weatherTag: item.weatherTag,
     exifTag: item.exifTag,
     initialHearts: item.initialHearts,
-    presetWhispers: item.presetWhispers,
+    presetWhispers: List<WhisperNote>.unmodifiable(item.presetWhispers),
     dateLabel: resolvedDate,
     createdAtMs: item.createdAtMs ?? item.addedAt,
     takenAtMs: item.takenAtMs,

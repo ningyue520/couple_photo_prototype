@@ -42,7 +42,7 @@ Future<void> openVisionClusterPage(
   );
 }
 
-class VisionClusterPage extends StatelessWidget {
+class VisionClusterPage extends StatefulWidget {
   const VisionClusterPage({
     super.key,
     required this.theme,
@@ -57,6 +57,20 @@ class VisionClusterPage extends StatelessWidget {
   final MemoryInteractionStore interactionStore;
   final VisionCategory category;
   final RitualsStore? ritualsStore;
+
+  @override
+  State<VisionClusterPage> createState() => _VisionClusterPageState();
+}
+
+class _VisionClusterPageState extends State<VisionClusterPage> {
+  bool _muteSheetOpen = false;
+
+  AdaptivePhotoTheme _resolveLiveTheme() {
+    return AdaptivePhotoTheme.fromGalleryTheme(
+      themeId: widget.libraryStore.effectiveGalleryTheme(),
+      ambientTintEnabled: widget.libraryStore.ambientTintEnabled,
+    );
+  }
 
   void _openViewer(
     BuildContext context,
@@ -81,10 +95,10 @@ class VisionClusterPage extends StatelessWidget {
         builder: (_) => PhotoViewerPage(
           entries: entries,
           initialIndex: index,
-          interactionStore: interactionStore,
-          libraryStore: libraryStore,
+          interactionStore: widget.interactionStore,
+          libraryStore: widget.libraryStore,
           thumbnailProviders: thumbProviders,
-          ritualsStore: ritualsStore,
+          ritualsStore: widget.ritualsStore,
         ),
       ),
     );
@@ -94,97 +108,119 @@ class VisionClusterPage extends StatelessWidget {
     BuildContext context,
     LibraryPhotoEntry entry,
   ) async {
+    if (_muteSheetOpen) return;
+    _muteSheetOpen = true;
     V3HapticsBridge.trigger('light_tap');
-    final confirmed = await showGalleryModalSheet<bool>(
-      context: context,
-      theme: theme,
-      sheetKey: const Key('vision_cluster_mute_sheet'),
-      title: '移出「${category.label}」？',
-      builder: (sheetCtx) {
-        final pack = theme.pack;
-        return Column(
-          mainAxisSize: MainAxisSize.min,
-          crossAxisAlignment: CrossAxisAlignment.stretch,
-          children: <Widget>[
-            Text(
-              '仅从该智能聚落中移除，不会删除原照片，且后续重新识图不会再次误归入此分类。',
-              style: ThemeTypography.metaStyle(
-                color: pack.textSecondary,
-                fontSize: 12.5,
-                height: 1.45,
+    final AdaptivePhotoTheme initialTheme = _resolveLiveTheme();
+    try {
+      final confirmed = await showGalleryModalSheet<bool>(
+        context: context,
+        theme: initialTheme,
+        themeListenable: widget.libraryStore,
+        themeResolver: _resolveLiveTheme,
+        sheetKey: const Key('vision_cluster_mute_sheet'),
+        title: '移出「${widget.category.label}」？',
+        builder: (sheetCtx) {
+          final activeTheme =
+              GalleryModalSheetScope.themeOf(sheetCtx) ?? initialTheme;
+          final pack = activeTheme.pack;
+          return Column(
+            mainAxisSize: MainAxisSize.min,
+            crossAxisAlignment: CrossAxisAlignment.stretch,
+            children: <Widget>[
+              Text(
+                '仅从该智能聚落中移除，不会删除原照片，且后续重新识图不会再次误归入此分类。',
+                style: ThemeTypography.metaStyle(
+                  color: pack.textSecondary,
+                  fontSize: 12.5,
+                  height: 1.45,
+                ),
               ),
-            ),
-            const SizedBox(height: 16),
-            Row(
-              mainAxisAlignment: MainAxisAlignment.end,
-              children: <Widget>[
-                TextButton(
-                  onPressed: () => Navigator.of(sheetCtx).pop(false),
-                  child: Text(
-                    '取消',
-                    style: ThemeTypography.bodyStyle(
-                      color: pack.textSecondary,
-                      fontSize: 13.5,
+              const SizedBox(height: 16),
+              Row(
+                mainAxisAlignment: MainAxisAlignment.end,
+                children: <Widget>[
+                  TextButton(
+                    onPressed: () {
+                      if (ModalRoute.of(sheetCtx)?.isCurrent != true) return;
+                      Navigator.of(sheetCtx).pop(false);
+                    },
+                    child: Text(
+                      '取消',
+                      style: ThemeTypography.bodyStyle(
+                        color: pack.textSecondary,
+                        fontSize: 13.5,
+                      ),
                     ),
                   ),
-                ),
-                const SizedBox(width: 8),
-                Semantics(
-                  button: true,
-                  label: '移出此分类',
-                  child: SpringPressable(
-                    key: const Key('vision_cluster_mute_confirm_btn'),
-                    onTap: () => Navigator.of(sheetCtx).pop(true),
-                    borderRadius: 999,
-                    rippleColor: pack.accent,
-                    child: Container(
-                      padding: const EdgeInsets.symmetric(
-                        horizontal: 18,
-                        vertical: 11,
-                      ),
-                      decoration: BoxDecoration(
-                        color: pack.controlActiveBg,
-                        borderRadius: BorderRadius.circular(999),
-                      ),
-                      child: Text(
-                        '移出此分类',
-                        style: ThemeTypography.bodyStyle(
-                          color: pack.controlActiveFg,
-                          fontSize: 13.5,
-                          fontWeight: FontWeight.w600,
+                  const SizedBox(width: 8),
+                  Semantics(
+                    button: true,
+                    excludeSemantics: true,
+                    label: '移出此分类',
+                    child: SpringPressable(
+                      key: const Key('vision_cluster_mute_confirm_btn'),
+                      onTap: () {
+                        if (ModalRoute.of(sheetCtx)?.isCurrent != true) return;
+                        Navigator.of(sheetCtx).pop(true);
+                      },
+                      borderRadius: 999,
+                      rippleColor: pack.accent,
+                      child: ConstrainedBox(
+                        constraints: const BoxConstraints(minHeight: 44),
+                        child: Container(
+                          alignment: Alignment.center,
+                          padding: const EdgeInsets.symmetric(
+                            horizontal: 18,
+                            vertical: 11,
+                          ),
+                          decoration: BoxDecoration(
+                            color: pack.controlActiveBg,
+                            borderRadius: BorderRadius.circular(999),
+                          ),
+                          child: Text(
+                            '移出此分类',
+                            style: ThemeTypography.bodyStyle(
+                              color: pack.controlActiveFg,
+                              fontSize: 13.5,
+                              fontWeight: FontWeight.w600,
+                            ),
+                          ),
                         ),
                       ),
                     ),
                   ),
-                ),
-              ],
-            ),
-          ],
-        );
-      },
-    );
-
-    if (confirmed != true || !context.mounted) return;
-    final muted = libraryStore.mutePhotoAutoTag(
-      entry.album.albumId,
-      entry.photo.id,
-      category.storageKey,
-    );
-    if (muted) {
-      unawaited(
-        OfflineVisionService.instance.syncSearchIndex(
-          libraryStore,
-          interactionStore,
-        ),
+                ],
+              ),
+            ],
+          );
+        },
       );
-      if (context.mounted) {
-        GlassToast.show(
-          context,
-          '已永久移出「${category.label}」',
-          theme: theme,
-          icon: Icons.check_circle_outline_rounded,
+
+      if (confirmed != true || !mounted) return;
+      final muted = widget.libraryStore.mutePhotoAutoTag(
+        entry.album.albumId,
+        entry.photo.id,
+        widget.category.storageKey,
+      );
+      if (muted) {
+        unawaited(
+          OfflineVisionService.instance.syncSearchIndex(
+            widget.libraryStore,
+            widget.interactionStore,
+          ),
         );
+        if (mounted) {
+          GlassToast.show(
+            this.context,
+            '已永久移出「${widget.category.label}」',
+            theme: _resolveLiveTheme(),
+            icon: Icons.check_circle_outline_rounded,
+          );
+        }
       }
+    } finally {
+      _muteSheetOpen = false;
     }
   }
 
@@ -213,14 +249,13 @@ class VisionClusterPage extends StatelessWidget {
     );
 
     return AnimatedBuilder(
-      animation: libraryStore,
+      animation: widget.libraryStore,
       builder: (context, _) {
-        final liveTheme = AdaptivePhotoTheme.fromGalleryTheme(
-          themeId: libraryStore.effectiveGalleryTheme(),
-          ambientTintEnabled: libraryStore.ambientTintEnabled,
-        );
+        final liveTheme = _resolveLiveTheme();
         final pack = liveTheme.pack;
-        final entries = libraryStore.publicPhotosForVisionCategory(category);
+        final entries = widget.libraryStore.publicPhotosForVisionCategory(
+          widget.category,
+        );
         return AnnotatedRegion<SystemUiOverlayStyle>(
           value: SystemUiOverlayStyle(
             statusBarColor: Colors.transparent,
@@ -251,7 +286,10 @@ class VisionClusterPage extends StatelessWidget {
                       GalleryBackButton(
                         key: const Key('vision_cluster_back_btn'),
                         theme: liveTheme,
-                        onTap: () => Navigator.of(context).pop(),
+                        onTap: () {
+                          if (ModalRoute.of(context)?.isCurrent != true) return;
+                          Navigator.of(context).pop();
+                        },
                       ),
                       const SizedBox(width: 4),
                       Expanded(
@@ -262,14 +300,14 @@ class VisionClusterPage extends StatelessWidget {
                             Row(
                               children: <Widget>[
                                 Icon(
-                                  category.icon,
+                                  widget.category.icon,
                                   size: 17,
                                   color: pack.accent,
                                 ),
                                 const SizedBox(width: 6),
                                 Flexible(
                                   child: Text(
-                                    category.label,
+                                    widget.category.label,
                                     maxLines: 1,
                                     overflow: TextOverflow.ellipsis,
                                     style: ThemeTypography.sectionHeadingStyle(
@@ -301,8 +339,8 @@ class VisionClusterPage extends StatelessWidget {
                   child: entries.isEmpty
                       ? GalleryEmptyState(
                           theme: liveTheme,
-                          icon: category.icon,
-                          title: '「${category.label}」暂无公开照片',
+                          icon: widget.category.icon,
+                          title: '「${widget.category.label}」暂无公开照片',
                           padding: spec.isCompactHeight
                               ? const EdgeInsets.symmetric(
                                   horizontal: 24,
@@ -313,8 +351,12 @@ class VisionClusterPage extends StatelessWidget {
                                   vertical: 24,
                                 ),
                         )
-                      : GridView.builder(
+                      : KeyedSubtree(
                           key: const Key('vision_cluster_grid'),
+                          child: GridView.builder(
+                            key: PageStorageKey<String>(
+                              'vision_cluster_grid_${widget.category.storageKey}',
+                            ),
                           padding: EdgeInsets.fromLTRB(
                             gridHPad,
                             isTablet ? 10 : 8,
@@ -412,6 +454,7 @@ class VisionClusterPage extends StatelessWidget {
                               ),
                             );
                           },
+                        ),
                         ),
                 ),
               ],

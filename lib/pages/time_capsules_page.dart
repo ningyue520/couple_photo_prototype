@@ -433,6 +433,7 @@ class _TimeCapsulesPageState extends State<TimeCapsulesPage> {
         theme: _activeTheme,
         capsule: openedEntry,
         libraryStore: widget.libraryStore,
+        ritualsStore: widget.ritualsStore,
         isReplay: false,
         skipEnvelopeToLetter: !isJustOpened,
         openedAtOverride: now,
@@ -528,6 +529,7 @@ class _TimeCapsulesPageState extends State<TimeCapsulesPage> {
     TimeCapsuleEntry capsule, {
     required bool early,
     required DateTime now,
+    String? preDecodedBody,
   }) async {
     final bridge = widget.coupleLibraryBridge;
     if (bridge != null && capsule.hasSealedCiphertext) {
@@ -541,8 +543,11 @@ class _TimeCapsulesPageState extends State<TimeCapsulesPage> {
       } catch (_) {}
     }
 
-    String? resolvedBody;
-    if (capsule.hasSealedCiphertext) {
+    String? resolvedBody =
+        (preDecodedBody != null && preDecodedBody.trim().isNotEmpty)
+        ? preDecodedBody.trim()
+        : null;
+    if (resolvedBody == null && capsule.hasSealedCiphertext) {
       final parsed = await _decodeSealedPayloadMap(
         capsuleId: capsule.id,
         rawSealed: capsule.sealedCiphertextB64!,
@@ -575,6 +580,7 @@ class _TimeCapsulesPageState extends State<TimeCapsulesPage> {
     try {
       final now = _now;
       TimeCapsuleEntry displayCapsule = capsule;
+      String? preDecodedBody;
       if (capsule.hasSealedCiphertext) {
         final parsed = await _decodeSealedPayloadMap(
           capsuleId: capsule.id,
@@ -582,33 +588,37 @@ class _TimeCapsulesPageState extends State<TimeCapsulesPage> {
         );
         final decodedBody = (parsed?['body'] as String?)?.trim();
         if (decodedBody != null && decodedBody.isNotEmpty) {
+          preDecodedBody = decodedBody;
           displayCapsule = capsule.copyWith(body: decodedBody);
         }
       }
       if (!mounted) return;
-      var markedOpened = false;
+      Future<void>? openPersistenceFuture;
+      Future<void> ensureOpenedPersisted() {
+        return openPersistenceFuture ??= _openLocalCapsuleAndSync(
+          capsule,
+          early: false,
+          now: now,
+          preDecodedBody: preDecodedBody,
+        ).then((_) {});
+      }
+
       final opened = await showTimeCapsuleRevealExperience(
         context,
         theme: _activeTheme,
         capsule: displayCapsule,
         libraryStore: widget.libraryStore,
+        ritualsStore: widget.ritualsStore,
         isReplay: false,
         openedAtOverride: now,
         isPaired: _isCouplePaired,
         pairedSelfName: _pairedSelfName,
         pairedPartnerName: _pairedPartnerName,
-        onOpened: () {
-          if (!markedOpened) {
-            markedOpened = true;
-            unawaited(
-              _openLocalCapsuleAndSync(capsule, early: false, now: now),
-            );
-          }
-        },
+        onOpenedAsync: ensureOpenedPersisted,
       );
       if (!mounted) return;
-      if (opened && !markedOpened) {
-        await _openLocalCapsuleAndSync(capsule, early: false, now: now);
+      if (opened) {
+        await ensureOpenedPersisted();
       }
       if (opened && mounted) {
         setState(() => _tabIndex = 1);
@@ -712,6 +722,7 @@ class _TimeCapsulesPageState extends State<TimeCapsulesPage> {
         theme: _activeTheme,
         capsule: updated,
         libraryStore: widget.libraryStore,
+        ritualsStore: widget.ritualsStore,
         isReplay: false,
         isPaired: _isCouplePaired,
         pairedSelfName: _pairedSelfName,
@@ -743,6 +754,7 @@ class _TimeCapsulesPageState extends State<TimeCapsulesPage> {
       theme: _activeTheme,
       capsule: capsule,
       libraryStore: widget.libraryStore,
+      ritualsStore: widget.ritualsStore,
       isReplay: isReplay,
       skipEnvelopeToLetter: !isReplay,
       isPaired: _isCouplePaired,
@@ -1772,17 +1784,26 @@ class _TimeCapsulesPageState extends State<TimeCapsulesPage> {
                       ),
                     ),
                   ),
-                  GestureDetector(
-                    onTap: () => _confirmDeleteCapsule(c),
-                    child: Padding(
-                      padding: const EdgeInsets.symmetric(
-                        horizontal: 4,
-                        vertical: 6,
-                      ),
-                      child: Icon(
-                        Icons.delete_outline_rounded,
-                        size: 17,
-                        color: theme.textSecondary.withValues(alpha: 0.7),
+                  Semantics(
+                    button: true,
+                    excludeSemantics: true,
+                    label: '删除时间胶囊',
+                    child: SpringPressable(
+                      onTap: () => _confirmDeleteCapsule(c),
+                      borderRadius: 999,
+                      rippleColor: theme.dangerColor,
+                      child: ConstrainedBox(
+                        constraints: const BoxConstraints(
+                          minWidth: 44,
+                          minHeight: 44,
+                        ),
+                        child: Center(
+                          child: Icon(
+                            Icons.delete_outline_rounded,
+                            size: 18,
+                            color: theme.textSecondary.withValues(alpha: 0.7),
+                          ),
+                        ),
                       ),
                     ),
                   ),

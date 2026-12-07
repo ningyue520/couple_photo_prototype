@@ -553,14 +553,16 @@ class _LocalMediaPickerPageState extends State<LocalMediaPickerPage>
         },
       );
       if (!mounted) return;
-      Navigator.of(context).pop(
-        LocalMediaPickerResult(
-          records: const <ImportedPhotoRecord>[],
-          targetAlbumId: albumId,
-          queuedInBackground: true,
-          queuedTaskId: taskId,
-        ),
-      );
+      if (ModalRoute.of(context)?.isCurrent == true) {
+        Navigator.of(context).pop(
+          LocalMediaPickerResult(
+            records: const <ImportedPhotoRecord>[],
+            targetAlbumId: albumId,
+            queuedInBackground: true,
+            queuedTaskId: taskId,
+          ),
+        );
+      }
       return;
     }
 
@@ -593,12 +595,14 @@ class _LocalMediaPickerPageState extends State<LocalMediaPickerPage>
     if (draft == null || draft.photos.isEmpty || _importing) return;
     V3HapticsBridge.trigger('glass_switch');
     final albumId = _ensureTargetAlbumId();
-    Navigator.of(context).pop(
-      LocalMediaPickerResult(
-        records: draft.photos,
-        targetAlbumId: albumId,
-      ),
-    );
+    if (ModalRoute.of(context)?.isCurrent == true) {
+      Navigator.of(context).pop(
+        LocalMediaPickerResult(
+          records: draft.photos,
+          targetAlbumId: albumId,
+        ),
+      );
+    }
   }
 
   void _handleImportResult(MediaImportResult result) {
@@ -615,12 +619,14 @@ class _LocalMediaPickerPageState extends State<LocalMediaPickerPage>
     }
     if (result.photos.isEmpty) return;
     final albumId = _ensureTargetAlbumId();
-    Navigator.of(context).pop(
-      LocalMediaPickerResult(
-        records: result.photos,
-        targetAlbumId: albumId,
-      ),
-    );
+    if (ModalRoute.of(context)?.isCurrent == true) {
+      Navigator.of(context).pop(
+        LocalMediaPickerResult(
+          records: result.photos,
+          targetAlbumId: albumId,
+        ),
+      );
+    }
   }
 
   void _attachProgressStream() {
@@ -807,7 +813,10 @@ class _LocalMediaPickerPageState extends State<LocalMediaPickerPage>
                                 SpringPressable(
                                   onTap: () {
                                     _toggleSelect(asset);
-                                    Navigator.of(dialogCtx).pop();
+                                    if (ModalRoute.of(dialogCtx)?.isCurrent ==
+                                        true) {
+                                      Navigator.of(dialogCtx).pop();
+                                    }
                                   },
                                   borderRadius: 999,
                                   rippleColor: theme.accent,
@@ -855,10 +864,27 @@ class _LocalMediaPickerPageState extends State<LocalMediaPickerPage>
     final theme = widget.theme;
     final spec = AppWindowSpec.of(context);
     final bool isTabletLandscape = spec.useLeftNavRail;
+    final bool compactScrollChrome = spec.isCompactHeight;
     final canRead = _permissionStatus?.canReadMedia == true;
     final isLimited = _permissionStatus == LocalGalleryPermissionStatus.limited;
     final bool showPersistentBucketRail =
         isTabletLandscape && canRead && _buckets.isNotEmpty;
+    final List<Widget> scrollHeaderSlivers = compactScrollChrome
+        ? <Widget>[
+            if (_pendingDraftImport != null)
+              SliverToBoxAdapter(
+                child: _buildDraftRecoveryBar(theme, spec: spec),
+              ),
+            if (isLimited)
+              SliverToBoxAdapter(
+                child: _buildLimitedAccessBanner(theme, spec: spec),
+              ),
+            if (canRead)
+              SliverToBoxAdapter(
+                child: _buildFilterRow(theme, spec: spec),
+              ),
+          ]
+        : const <Widget>[];
 
     return AnnotatedRegion<SystemUiOverlayStyle>(
       value: SystemUiOverlayStyle(
@@ -868,52 +894,59 @@ class _LocalMediaPickerPageState extends State<LocalMediaPickerPage>
         systemNavigationBarColor: theme.canvasBase,
         systemNavigationBarIconBrightness: theme.statusBarIconBrightness,
       ),
-      child: Scaffold(
-        key: const Key('local_media_picker_page'),
-        backgroundColor: theme.canvasBase,
-        body: SafeArea(
-          child: Stack(
-            children: <Widget>[
-              Column(
-                crossAxisAlignment: CrossAxisAlignment.stretch,
-                children: <Widget>[
-                  _buildTopBar(
-                    theme,
-                    spec: spec,
-                    canRead: canRead,
-                    hideBucketDropdown: showPersistentBucketRail,
-                  ),
-                  if (_pendingDraftImport != null)
-                    _buildDraftRecoveryBar(theme, spec: spec),
-                  if (isLimited) _buildLimitedAccessBanner(theme, spec: spec),
-                  if (canRead) _buildFilterRow(theme, spec: spec),
-                  Expanded(
-                    child: Row(
-                      crossAxisAlignment: CrossAxisAlignment.stretch,
-                      children: <Widget>[
-                        if (showPersistentBucketRail)
-                          KeyedSubtree(
-                            key: const Key(
-                              'local_picker_tablet_landscape_split',
-                            ),
-                            child: _buildTabletBucketRail(theme, spec: spec),
-                          ),
-                        Expanded(
-                          child: _buildBodyContent(
-                            theme,
-                            spec: spec,
-                            canRead: canRead,
-                            hasSideBucketRail: showPersistentBucketRail,
-                          ),
-                        ),
-                      ],
+      child: PopScope(
+        canPop: !_importing,
+        child: Scaffold(
+          key: const Key('local_media_picker_page'),
+          backgroundColor: theme.canvasBase,
+          body: SafeArea(
+            child: Stack(
+              children: <Widget>[
+                Column(
+                  crossAxisAlignment: CrossAxisAlignment.stretch,
+                  children: <Widget>[
+                    _buildTopBar(
+                      theme,
+                      spec: spec,
+                      canRead: canRead,
+                      hideBucketDropdown: showPersistentBucketRail,
                     ),
-                  ),
-                  if (canRead) _buildBottomBar(theme, spec: spec),
-                ],
-              ),
-              if (_importing) _buildImportingOverlay(theme),
-            ],
+                    if (!compactScrollChrome) ...<Widget>[
+                      if (_pendingDraftImport != null)
+                        _buildDraftRecoveryBar(theme, spec: spec),
+                      if (isLimited)
+                        _buildLimitedAccessBanner(theme, spec: spec),
+                      if (canRead) _buildFilterRow(theme, spec: spec),
+                    ],
+                    Expanded(
+                      child: Row(
+                        crossAxisAlignment: CrossAxisAlignment.stretch,
+                        children: <Widget>[
+                          if (showPersistentBucketRail)
+                            KeyedSubtree(
+                              key: const Key(
+                                'local_picker_tablet_landscape_split',
+                              ),
+                              child: _buildTabletBucketRail(theme, spec: spec),
+                            ),
+                          Expanded(
+                            child: _buildBodyContent(
+                              theme,
+                              spec: spec,
+                              canRead: canRead,
+                              hasSideBucketRail: showPersistentBucketRail,
+                              headerSlivers: scrollHeaderSlivers,
+                            ),
+                          ),
+                        ],
+                      ),
+                    ),
+                    if (canRead) _buildBottomBar(theme, spec: spec),
+                  ],
+                ),
+                if (_importing) _buildImportingOverlay(theme),
+              ],
+            ),
           ),
         ),
       ),
@@ -953,6 +986,9 @@ class _LocalMediaPickerPageState extends State<LocalMediaPickerPage>
               ),
               Expanded(
                 child: ListView.builder(
+                  key: const PageStorageKey<String>(
+                    'local_picker_tablet_bucket_rail_scroll',
+                  ),
                   physics: const BouncingScrollPhysics(
                     parent: AlwaysScrollableScrollPhysics(),
                   ),
@@ -965,13 +1001,16 @@ class _LocalMediaPickerPageState extends State<LocalMediaPickerPage>
                       padding: const EdgeInsets.only(bottom: 4),
                       child: Semantics(
                         button: true,
+                        enabled: !_importing,
                         selected: selected,
                         label: '${bucket.name}，共 ${bucket.count} 张',
                         child: SpringPressable(
                           key: ValueKey<String>(
                             'local_picker_rail_bucket_${bucket.id}',
                           ),
-                          onTap: () => unawaited(_switchBucket(bucket)),
+                          onTap: _importing
+                              ? null
+                              : () => unawaited(_switchBucket(bucket)),
                           borderRadius: 12,
                           rippleColor: theme.accent,
                           child: Container(
@@ -1088,10 +1127,13 @@ class _LocalMediaPickerPageState extends State<LocalMediaPickerPage>
           GalleryBackButton(
             key: const Key('local_picker_close_btn'),
             theme: theme,
+            enabled: !_importing,
             tooltip: '返回',
             onTap: () {
               if (_importing) return;
-              Navigator.of(context).pop();
+              if (ModalRoute.of(context)?.isCurrent == true) {
+                Navigator.of(context).pop();
+              }
             },
           ),
           const SizedBox(width: 4),
@@ -1129,7 +1171,7 @@ class _LocalMediaPickerPageState extends State<LocalMediaPickerPage>
                           alignment: Alignment.centerLeft,
                           child: SpringPressable(
                             key: const Key('local_picker_bucket_dropdown'),
-                            onTap: _loadingBuckets
+                            onTap: (_loadingBuckets || _importing)
                                 ? null
                                 : _openBucketDropdownSheet,
                             borderRadius: 999,
@@ -1261,7 +1303,7 @@ class _LocalMediaPickerPageState extends State<LocalMediaPickerPage>
           const SizedBox(width: 8),
           SpringPressable(
             key: const Key('local_picker_recover_draft_btn'),
-            onTap: _recoverDraftImport,
+            onTap: _importing ? null : _recoverDraftImport,
             borderRadius: 999,
             rippleColor: theme.accent,
             child: Container(
@@ -1330,7 +1372,7 @@ class _LocalMediaPickerPageState extends State<LocalMediaPickerPage>
           const SizedBox(width: 8),
           TextButton(
             key: const Key('local_picker_expand_limited_btn'),
-            onPressed: _requestGalleryPermission,
+            onPressed: _importing ? null : _requestGalleryPermission,
             style: TextButton.styleFrom(
               foregroundColor: theme.accent,
               padding: EdgeInsets.symmetric(
@@ -1383,11 +1425,13 @@ class _LocalMediaPickerPageState extends State<LocalMediaPickerPage>
                     label: '全部',
                     selected: _filter == _PickerMediaFilter.all,
                     theme: theme,
-                    onTap: () {
-                      if (_filter == _PickerMediaFilter.all) return;
-                      V3HapticsBridge.trigger('light_tap');
-                      setState(() => _filter = _PickerMediaFilter.all);
-                    },
+                    onTap: _importing
+                        ? null
+                        : () {
+                            if (_filter == _PickerMediaFilter.all) return;
+                            V3HapticsBridge.trigger('light_tap');
+                            setState(() => _filter = _PickerMediaFilter.all);
+                          },
                   ),
                   const SizedBox(width: 8),
                   _FilterCapsule(
@@ -1397,13 +1441,17 @@ class _LocalMediaPickerPageState extends State<LocalMediaPickerPage>
                         : '实况与动图',
                     selected: _filter == _PickerMediaFilter.animatedOnly,
                     theme: theme,
-                    onTap: () {
-                      if (_filter == _PickerMediaFilter.animatedOnly) return;
-                      V3HapticsBridge.trigger('light_tap');
-                      setState(
-                        () => _filter = _PickerMediaFilter.animatedOnly,
-                      );
-                    },
+                    onTap: _importing
+                        ? null
+                        : () {
+                            if (_filter == _PickerMediaFilter.animatedOnly) {
+                              return;
+                            }
+                            V3HapticsBridge.trigger('light_tap');
+                            setState(
+                              () => _filter = _PickerMediaFilter.animatedOnly,
+                            );
+                          },
                   ),
                   if (importedCount > 0 || _hideImported) ...<Widget>[
                     const SizedBox(width: 8),
@@ -1414,10 +1462,12 @@ class _LocalMediaPickerPageState extends State<LocalMediaPickerPage>
                           : '隐藏已收录 $importedCount',
                       selected: _hideImported,
                       theme: theme,
-                      onTap: () {
-                        V3HapticsBridge.trigger('light_tap');
-                        setState(() => _hideImported = !_hideImported);
-                      },
+                      onTap: _importing
+                          ? null
+                          : () {
+                              V3HapticsBridge.trigger('light_tap');
+                              setState(() => _hideImported = !_hideImported);
+                            },
                     ),
                   ],
                 ],
@@ -1428,13 +1478,15 @@ class _LocalMediaPickerPageState extends State<LocalMediaPickerPage>
             const SizedBox(width: 6),
             TextButton(
               key: const Key('local_picker_clear_selection_btn'),
-              onPressed: () {
-                V3HapticsBridge.trigger('light_tap');
-                setState(() {
-                  _selectedIds.clear();
-                  _selectedAssetsById.clear();
-                });
-              },
+              onPressed: _importing
+                  ? null
+                  : () {
+                      V3HapticsBridge.trigger('light_tap');
+                      setState(() {
+                        _selectedIds.clear();
+                        _selectedAssetsById.clear();
+                      });
+                    },
               style: TextButton.styleFrom(
                 foregroundColor: theme.textSecondary,
                 padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 4),
@@ -1460,33 +1512,51 @@ class _LocalMediaPickerPageState extends State<LocalMediaPickerPage>
     required AppWindowSpec spec,
     required bool canRead,
     required bool hasSideBucketRail,
+    List<Widget> headerSlivers = const <Widget>[],
   }) {
+    Widget wrapWithHeaderSlivers(Widget body) {
+      if (headerSlivers.isEmpty) return body;
+      return CustomScrollView(
+        physics: const BouncingScrollPhysics(
+          parent: AlwaysScrollableScrollPhysics(),
+        ),
+        slivers: <Widget>[
+          ...headerSlivers,
+          SliverFillRemaining(hasScrollBody: false, child: body),
+        ],
+      );
+    }
+
     if (_checkingPermission) {
-      return Center(
-        child: SizedBox(
-          width: 24,
-          height: 24,
-          child: CircularProgressIndicator(
-            strokeWidth: 2,
-            color: theme.accent,
+      return wrapWithHeaderSlivers(
+        Center(
+          child: SizedBox(
+            width: 24,
+            height: 24,
+            child: CircularProgressIndicator(
+              strokeWidth: 2,
+              color: theme.accent,
+            ),
           ),
         ),
       );
     }
 
     if (!canRead) {
-      return _buildPermissionGuide(theme);
+      return wrapWithHeaderSlivers(_buildPermissionGuide(theme));
     }
 
     final visible = _visibleAssets;
     if (visible.isEmpty && _loadingPage) {
-      return Center(
-        child: SizedBox(
-          width: 24,
-          height: 24,
-          child: CircularProgressIndicator(
-            strokeWidth: 2,
-            color: theme.accent,
+      return wrapWithHeaderSlivers(
+        Center(
+          child: SizedBox(
+            width: 24,
+            height: 24,
+            child: CircularProgressIndicator(
+              strokeWidth: 2,
+              color: theme.accent,
+            ),
           ),
         ),
       );
@@ -1494,33 +1564,37 @@ class _LocalMediaPickerPageState extends State<LocalMediaPickerPage>
 
     if (visible.isEmpty) {
       if (_hideImported && _assets.isNotEmpty) {
-        return GalleryEmptyState(
-          theme: theme,
-          illustration: GalleryEmptyIllustration.albumFrame,
-          title: '当前目录照片已全部收录',
-          subtitle: '已自动隐藏重复项，可随时显示已收录照片。',
-          actionLabel: '显示已收录照片',
-          actionKey: const Key('picker_show_imported_empty_btn'),
-          onAction: () {
-            V3HapticsBridge.trigger('light_tap');
-            setState(() => _hideImported = false);
-          },
+        return wrapWithHeaderSlivers(
+          GalleryEmptyState(
+            theme: theme,
+            illustration: GalleryEmptyIllustration.albumFrame,
+            title: '当前目录照片已全部收录',
+            subtitle: '已自动隐藏重复项，可随时显示已收录照片。',
+            actionLabel: '显示已收录照片',
+            actionKey: const Key('picker_show_imported_empty_btn'),
+            onAction: () {
+              V3HapticsBridge.trigger('light_tap');
+              setState(() => _hideImported = false);
+            },
+          ),
         );
       }
-      return GalleryEmptyState(
-        theme: theme,
-        illustration: _filter == _PickerMediaFilter.animatedOnly
-            ? GalleryEmptyIllustration.timelineSpark
-            : GalleryEmptyIllustration.albumFrame,
-        title: _filter == _PickerMediaFilter.animatedOnly
-            ? '当前分类暂未发现实况或动图'
-            : '这个相册目录里还没有照片',
-        actionLabel: (_filter == _PickerMediaFilter.animatedOnly && _hasMore)
-            ? '继续扫描更多照片'
-            : null,
-        onAction: (_filter == _PickerMediaFilter.animatedOnly && _hasMore)
-            ? () => unawaited(_loadNextPage())
-            : null,
+      return wrapWithHeaderSlivers(
+        GalleryEmptyState(
+          theme: theme,
+          illustration: _filter == _PickerMediaFilter.animatedOnly
+              ? GalleryEmptyIllustration.timelineSpark
+              : GalleryEmptyIllustration.albumFrame,
+          title: _filter == _PickerMediaFilter.animatedOnly
+              ? '当前分类暂未发现实况或动图'
+              : '这个相册目录里还没有照片',
+          actionLabel: (_filter == _PickerMediaFilter.animatedOnly && _hasMore)
+              ? '继续扫描更多照片'
+              : null,
+          onAction: (_filter == _PickerMediaFilter.animatedOnly && _hasMore)
+              ? () => unawaited(_loadNextPage())
+              : null,
+        ),
       );
     }
 
@@ -1533,6 +1607,54 @@ class _LocalMediaPickerPageState extends State<LocalMediaPickerPage>
     final orderedVisibleIds = visible
         .map((asset) => asset.id)
         .toList(growable: false);
+
+    Widget buildGridItem(BuildContext context, int index) {
+      if (index >= visible.length) {
+        if (!_loadingPage && !_nextPageScheduled) {
+          _nextPageScheduled = true;
+          WidgetsBinding.instance.addPostFrameCallback((_) {
+            _nextPageScheduled = false;
+            if (mounted && _hasMore && !_loadingPage) {
+              unawaited(_loadNextPage());
+            }
+          });
+        }
+        return Center(
+          child: SizedBox(
+            width: 18,
+            height: 18,
+            child: CircularProgressIndicator(
+              strokeWidth: 1.8,
+              color: theme.accent,
+            ),
+          ),
+        );
+      }
+      final asset = visible[index];
+      final selectedOrder = _selectedIds.indexOf(asset.id);
+      final kind = _effectiveKindFor(asset);
+      final badge = LocalMediaAsset.badgeLabelForKind(kind);
+      final alreadyImported = _isAlreadyImported(asset);
+
+      return GridDragSelectItem(
+        controller: _dragSelectController,
+        itemKey: asset.id,
+        index: index,
+        child: _MediaGridTile(
+          key: ValueKey<String>('local_picker_tile_${asset.id}'),
+          asset: asset,
+          galleryService: _gallery,
+          theme: theme,
+          selectedOrder: selectedOrder >= 0 ? selectedOrder + 1 : null,
+          badgeLabel: badge,
+          isAlreadyImported: alreadyImported,
+          onTap: _importing ? null : () => _toggleSelect(asset),
+          onLongPress: _importing
+              ? null
+              : () => unawaited(_openQuickPreview(asset)),
+        ),
+      );
+    }
 
     return LayoutBuilder(
       builder: (context, constraints) {
@@ -1551,6 +1673,7 @@ class _LocalMediaPickerPageState extends State<LocalMediaPickerPage>
             ? math.max(3, (availW / 116.0).floor())
             : (isTablet ? 7 : 6);
         final int crossAxisCount = math.min(computedCols, maxSafeCols);
+        final int totalItemCount = visible.length + (_hasMore ? 1 : 0);
 
         return GridDragSelectRegion(
           controller: _dragSelectController,
@@ -1561,71 +1684,65 @@ class _LocalMediaPickerPageState extends State<LocalMediaPickerPage>
           scrollController: _scrollController,
           child: KeyedSubtree(
             key: const Key('local_picker_media_grid'),
-            child: GridView.builder(
-              key: const PageStorageKey<String>('local_picker_media_grid_scroll'),
-              controller: _scrollController,
-            physics: LockableBouncingScrollPhysics(
-              lockedListenable: _dragSelectController.isDraggingListenable,
-            ),
-            scrollCacheExtent: const ScrollCacheExtent.viewport(1.0),
-            padding: EdgeInsets.fromLTRB(
-              padLeft,
-              isTablet ? 4 : 2,
-              padRight,
-              16,
-            ),
-            gridDelegate: SliverGridDelegateWithFixedCrossAxisCount(
-              crossAxisCount: crossAxisCount,
-              mainAxisSpacing: gridSpacing,
-              crossAxisSpacing: gridSpacing,
-            ),
-            itemCount: visible.length + (_hasMore ? 1 : 0),
-            itemBuilder: (context, index) {
-              if (index >= visible.length) {
-                if (!_loadingPage && !_nextPageScheduled) {
-                  _nextPageScheduled = true;
-                  WidgetsBinding.instance.addPostFrameCallback((_) {
-                    _nextPageScheduled = false;
-                    if (mounted && _hasMore && !_loadingPage) {
-                      unawaited(_loadNextPage());
-                    }
-                  });
-                }
-                return Center(
-                  child: SizedBox(
-                    width: 18,
-                    height: 18,
-                    child: CircularProgressIndicator(
-                      strokeWidth: 1.8,
-                      color: theme.accent,
+            child: headerSlivers.isNotEmpty
+                ? CustomScrollView(
+                    key: const PageStorageKey<String>(
+                      'local_picker_media_grid_scroll',
                     ),
+                    controller: _scrollController,
+                    physics: LockableBouncingScrollPhysics(
+                      lockedListenable:
+                          _dragSelectController.isDraggingListenable,
+                    ),
+                    scrollCacheExtent: const ScrollCacheExtent.viewport(1.0),
+                    slivers: <Widget>[
+                      ...headerSlivers,
+                      SliverPadding(
+                        padding: EdgeInsets.fromLTRB(
+                          padLeft,
+                          isTablet ? 4 : 2,
+                          padRight,
+                          16,
+                        ),
+                        sliver: SliverGrid(
+                          gridDelegate:
+                              SliverGridDelegateWithFixedCrossAxisCount(
+                                crossAxisCount: crossAxisCount,
+                                mainAxisSpacing: gridSpacing,
+                                crossAxisSpacing: gridSpacing,
+                              ),
+                          delegate: SliverChildBuilderDelegate(
+                            buildGridItem,
+                            childCount: totalItemCount,
+                          ),
+                        ),
+                      ),
+                    ],
+                  )
+                : GridView.builder(
+                    key: const PageStorageKey<String>(
+                      'local_picker_media_grid_scroll',
+                    ),
+                    controller: _scrollController,
+                    physics: LockableBouncingScrollPhysics(
+                      lockedListenable:
+                          _dragSelectController.isDraggingListenable,
+                    ),
+                    scrollCacheExtent: const ScrollCacheExtent.viewport(1.0),
+                    padding: EdgeInsets.fromLTRB(
+                      padLeft,
+                      isTablet ? 4 : 2,
+                      padRight,
+                      16,
+                    ),
+                    gridDelegate: SliverGridDelegateWithFixedCrossAxisCount(
+                      crossAxisCount: crossAxisCount,
+                      mainAxisSpacing: gridSpacing,
+                      crossAxisSpacing: gridSpacing,
+                    ),
+                    itemCount: totalItemCount,
+                    itemBuilder: buildGridItem,
                   ),
-                );
-              }
-              final asset = visible[index];
-              final selectedOrder = _selectedIds.indexOf(asset.id);
-              final kind = _effectiveKindFor(asset);
-              final badge = LocalMediaAsset.badgeLabelForKind(kind);
-              final alreadyImported = _isAlreadyImported(asset);
-
-              return GridDragSelectItem(
-                controller: _dragSelectController,
-                itemKey: asset.id,
-                index: index,
-                child: _MediaGridTile(
-                  key: ValueKey<String>('local_picker_tile_${asset.id}'),
-                  asset: asset,
-                  galleryService: _gallery,
-                  theme: theme,
-                  selectedOrder: selectedOrder >= 0 ? selectedOrder + 1 : null,
-                  badgeLabel: badge,
-                  isAlreadyImported: alreadyImported,
-                  onTap: () => _toggleSelect(asset),
-                  onLongPress: () => unawaited(_openQuickPreview(asset)),
-                ),
-              );
-            },
-            ),
           ),
         );
       },
@@ -1777,88 +1894,107 @@ class _LocalMediaPickerPageState extends State<LocalMediaPickerPage>
       child: Row(
         children: <Widget>[
           Expanded(
-            child: SpringPressable(
-              key: const Key('local_picker_target_album_pill'),
-              onTap: widget.lockTargetAlbum ? null : _openTargetAlbumSheet,
-              borderRadius: 999,
-              rippleColor: theme.accent,
-              child: Container(
-                padding: EdgeInsets.symmetric(
-                  horizontal: 12,
-                  vertical: compactBar ? 6.5 : 9,
-                ),
-                decoration: BoxDecoration(
-                  color: theme.surfaceSecondary,
-                  borderRadius: BorderRadius.circular(999),
-                  border: Border.all(
-                    color: theme.cardBorderColor,
-                    width: 0.6,
-                  ),
-                ),
-                child: Row(
-                  mainAxisSize: MainAxisSize.min,
-                  children: <Widget>[
-                    Icon(
-                      widget.lockTargetAlbum
-                          ? Icons.photo_album_outlined
-                          : Icons.folder_open_rounded,
-                      size: 15.5,
-                      color: theme.accent,
+            child: Semantics(
+              button: true,
+              enabled: !widget.lockTargetAlbum && !_importing,
+              excludeSemantics: true,
+              label: targetAlbum != null
+                  ? '选择目标相册，当前 ${targetAlbum.title}'
+                  : '选择目标相册，新建相册',
+              child: Opacity(
+                opacity: _importing ? 0.5 : 1.0,
+                child: SpringPressable(
+                  key: const Key('local_picker_target_album_pill'),
+                  onTap: (widget.lockTargetAlbum || _importing)
+                      ? null
+                      : _openTargetAlbumSheet,
+                  borderRadius: 999,
+                  rippleColor: theme.accent,
+                  child: Container(
+                    padding: EdgeInsets.symmetric(
+                      horizontal: 12,
+                      vertical: compactBar ? 6.5 : 9,
                     ),
-                    const SizedBox(width: 6),
-                    Flexible(
-                      child: Text(
-                        targetAlbum != null
-                            ? '收录至：${targetAlbum.title}'
-                            : '收录至：新建相册',
-                        maxLines: 1,
-                        overflow: TextOverflow.ellipsis,
-                        style: ThemeTypography.metaStyle(
-                          color: theme.textPrimary,
-                          fontSize: 12.5,
-                          fontWeight: FontWeight.w500,
+                    decoration: BoxDecoration(
+                      color: theme.surfaceSecondary,
+                      borderRadius: BorderRadius.circular(999),
+                      border: Border.all(
+                        color: theme.cardBorderColor,
+                        width: 0.6,
+                      ),
+                    ),
+                    child: Row(
+                      mainAxisSize: MainAxisSize.min,
+                      children: <Widget>[
+                        Icon(
+                          widget.lockTargetAlbum
+                              ? Icons.photo_album_outlined
+                              : Icons.folder_open_rounded,
+                          size: 15.5,
+                          color: theme.accent,
                         ),
-                      ),
+                        const SizedBox(width: 6),
+                        Flexible(
+                          child: Text(
+                            targetAlbum != null
+                                ? '收录至：${targetAlbum.title}'
+                                : '收录至：新建相册',
+                            maxLines: 1,
+                            overflow: TextOverflow.ellipsis,
+                            style: ThemeTypography.metaStyle(
+                              color: theme.textPrimary,
+                              fontSize: 12.5,
+                              fontWeight: FontWeight.w500,
+                            ),
+                          ),
+                        ),
+                        if (!widget.lockTargetAlbum) ...<Widget>[
+                          const SizedBox(width: 2),
+                          Icon(
+                            Icons.unfold_more_rounded,
+                            size: 15,
+                            color: theme.textSecondary,
+                          ),
+                        ],
+                      ],
                     ),
-                    if (!widget.lockTargetAlbum) ...<Widget>[
-                      const SizedBox(width: 2),
-                      Icon(
-                        Icons.unfold_more_rounded,
-                        size: 15,
-                        color: theme.textSecondary,
-                      ),
-                    ],
-                  ],
+                  ),
                 ),
               ),
             ),
           ),
           const SizedBox(width: 10),
-          SpringPressable(
-            key: const Key('local_picker_import_btn'),
-            onTap: canImport ? _confirmImportSelected : null,
-            borderRadius: 999,
-            rippleColor: theme.accent,
-            child: AnimatedContainer(
-              duration: theme.pack.effectiveSwitchDuration(context),
-              padding: EdgeInsets.symmetric(
-                horizontal: 18,
-                vertical: compactBar ? 7.5 : 10,
-              ),
-              decoration: BoxDecoration(
-                color: canImport ? theme.accent : theme.surfaceSecondary,
-                borderRadius: BorderRadius.circular(999),
-              ),
-              child: Text(
-                selectedCount > 0 ? '导入 $selectedCount' : '导入 0',
-                maxLines: 1,
-                softWrap: false,
-                style: ThemeTypography.numeralStyle(
-                  color: canImport
-                      ? theme.onAccent
-                      : theme.textSecondary.withValues(alpha: 0.65),
-                  fontSize: 13.5,
-                  fontWeight: FontWeight.w600,
+          Semantics(
+            button: true,
+            enabled: canImport,
+            excludeSemantics: true,
+            label: '导入已选 $selectedCount 张照片',
+            child: SpringPressable(
+              key: const Key('local_picker_import_btn'),
+              onTap: canImport ? _confirmImportSelected : null,
+              borderRadius: 999,
+              rippleColor: theme.accent,
+              child: AnimatedContainer(
+                duration: theme.pack.effectiveSwitchDuration(context),
+                padding: EdgeInsets.symmetric(
+                  horizontal: 18,
+                  vertical: compactBar ? 7.5 : 10,
+                ),
+                decoration: BoxDecoration(
+                  color: canImport ? theme.accent : theme.surfaceSecondary,
+                  borderRadius: BorderRadius.circular(999),
+                ),
+                child: Text(
+                  selectedCount > 0 ? '导入 $selectedCount' : '导入 0',
+                  maxLines: 1,
+                  softWrap: false,
+                  style: ThemeTypography.numeralStyle(
+                    color: canImport
+                        ? theme.onAccent
+                        : theme.textSecondary.withValues(alpha: 0.65),
+                    fontSize: 13.5,
+                    fontWeight: FontWeight.w600,
+                  ),
                 ),
               ),
             ),
@@ -1877,34 +2013,47 @@ class _LocalMediaPickerPageState extends State<LocalMediaPickerPage>
       child: ColoredBox(
         color: const Color(0x66171615),
         child: Center(
-          child: Container(
-            padding: const EdgeInsets.symmetric(horizontal: 22, vertical: 16),
-            decoration: BoxDecoration(
-              color: theme.paperFrameBg,
-              borderRadius: BorderRadius.circular(18),
-              border: Border.all(color: theme.cardBorderColor, width: 0.6),
-            ),
-            child: Row(
-              mainAxisSize: MainAxisSize.min,
-              children: <Widget>[
-                SizedBox(
-                  width: 18,
-                  height: 18,
-                  child: CircularProgressIndicator(
-                    strokeWidth: 2,
-                    color: theme.accent,
-                  ),
+          child: Padding(
+            padding: const EdgeInsets.symmetric(horizontal: 24),
+            child: ConstrainedBox(
+              constraints: const BoxConstraints(maxWidth: 340),
+              child: Container(
+                padding: const EdgeInsets.symmetric(
+                  horizontal: 22,
+                  vertical: 16,
                 ),
-                const SizedBox(width: 12),
-                Text(
-                  label,
-                  style: ThemeTypography.bodyStyle(
-                    color: theme.textPrimary,
-                    fontSize: 13.5,
-                    fontWeight: FontWeight.w500,
-                  ),
+                decoration: BoxDecoration(
+                  color: theme.paperFrameBg,
+                  borderRadius: BorderRadius.circular(18),
+                  border: Border.all(color: theme.cardBorderColor, width: 0.6),
                 ),
-              ],
+                child: Row(
+                  mainAxisSize: MainAxisSize.min,
+                  children: <Widget>[
+                    SizedBox(
+                      width: 18,
+                      height: 18,
+                      child: CircularProgressIndicator(
+                        strokeWidth: 2,
+                        color: theme.accent,
+                      ),
+                    ),
+                    const SizedBox(width: 12),
+                    Flexible(
+                      child: Text(
+                        label,
+                        maxLines: 2,
+                        overflow: TextOverflow.ellipsis,
+                        style: ThemeTypography.bodyStyle(
+                          color: theme.textPrimary,
+                          fontSize: 13.5,
+                          fontWeight: FontWeight.w500,
+                        ),
+                      ),
+                    ),
+                  ],
+                ),
+              ),
             ),
           ),
         ),
@@ -1926,34 +2075,45 @@ class _FilterCapsule extends StatelessWidget {
   final String label;
   final bool selected;
   final AdaptivePhotoTheme theme;
-  final VoidCallback onTap;
+  final VoidCallback? onTap;
 
   @override
   Widget build(BuildContext context) {
-    return SpringPressable(
-      key: chipKey,
-      onTap: onTap,
-      borderRadius: 999,
-      rippleColor: theme.accent,
-      child: AnimatedContainer(
-        duration: theme.pack.effectiveSwitchDuration(context),
-        padding: const EdgeInsets.symmetric(horizontal: 13, vertical: 6.5),
-        decoration: BoxDecoration(
-          color: selected ? theme.controlActiveBg : theme.paperFrameBg,
-          borderRadius: BorderRadius.circular(999),
-          border: Border.all(
-            color: selected ? theme.controlActiveBg : theme.cardBorderColor,
-            width: 0.6,
-          ),
-        ),
-        child: Text(
-          label,
-          maxLines: 1,
-          softWrap: false,
-          style: ThemeTypography.metaStyle(
-            color: selected ? theme.controlActiveFg : theme.textPrimary,
-            fontSize: 12.5,
-            fontWeight: selected ? FontWeight.w600 : FontWeight.w400,
+    final bool enabled = onTap != null;
+    return Semantics(
+      button: true,
+      enabled: enabled,
+      selected: selected,
+      excludeSemantics: true,
+      label: label,
+      child: Opacity(
+        opacity: enabled ? 1.0 : 0.48,
+        child: SpringPressable(
+          key: chipKey,
+          onTap: onTap,
+          borderRadius: 999,
+          rippleColor: theme.accent,
+          child: AnimatedContainer(
+            duration: theme.pack.effectiveSwitchDuration(context),
+            padding: const EdgeInsets.symmetric(horizontal: 13, vertical: 6.5),
+            decoration: BoxDecoration(
+              color: selected ? theme.controlActiveBg : theme.paperFrameBg,
+              borderRadius: BorderRadius.circular(999),
+              border: Border.all(
+                color: selected ? theme.controlActiveBg : theme.cardBorderColor,
+                width: 0.6,
+              ),
+            ),
+            child: Text(
+              label,
+              maxLines: 1,
+              softWrap: false,
+              style: ThemeTypography.metaStyle(
+                color: selected ? theme.controlActiveFg : theme.textPrimary,
+                fontSize: 12.5,
+                fontWeight: selected ? FontWeight.w600 : FontWeight.w400,
+              ),
+            ),
           ),
         ),
       ),
@@ -1980,8 +2140,8 @@ class _MediaGridTile extends StatelessWidget {
   final int? selectedOrder;
   final String? badgeLabel;
   final bool isAlreadyImported;
-  final VoidCallback onTap;
-  final VoidCallback onLongPress;
+  final VoidCallback? onTap;
+  final VoidCallback? onLongPress;
 
   @override
   Widget build(BuildContext context) {
@@ -2447,7 +2607,11 @@ class _TargetAlbumPickerSheet extends StatelessWidget {
                   ),
                   SpringPressable(
                     key: const Key('local_picker_create_album_btn'),
-                    onTap: () => Navigator.of(context).pop('__create_new__'),
+                    onTap: () {
+                      if (ModalRoute.of(context)?.isCurrent == true) {
+                        Navigator.of(context).pop('__create_new__');
+                      }
+                    },
                     borderRadius: 999,
                     rippleColor: theme.accent,
                     child: Container(
@@ -2505,7 +2669,11 @@ class _TargetAlbumPickerSheet extends StatelessWidget {
                           key: ValueKey<String>(
                             'local_picker_album_opt_${album.albumId}',
                           ),
-                          onTap: () => Navigator.of(context).pop(album.albumId),
+                          onTap: () {
+                            if (ModalRoute.of(context)?.isCurrent == true) {
+                              Navigator.of(context).pop(album.albumId);
+                            }
+                          },
                           borderRadius: BorderRadius.circular(12),
                           child: Padding(
                             padding: const EdgeInsets.symmetric(vertical: 12),

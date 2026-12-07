@@ -289,6 +289,7 @@ class GalleryPhotoCard extends StatelessWidget {
       child: Semantics(
         button: true,
         selected: selectionMode ? isSelected : null,
+        excludeSemantics: true,
         label: semanticDesc,
         child: AnimatedScale(
           scale: selectionMode && isSelected ? 0.94 : 1.0,

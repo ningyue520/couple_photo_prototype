@@ -270,10 +270,13 @@ class DeskAlbumSpreadSliver extends StatelessWidget {
     final dpr = MediaQuery.devicePixelRatioOf(context);
     final reduceMotion = AppMotion.reduceMotionOf(context);
     final AppWindowSpec windowSpec = AppWindowSpec.of(context);
-    // V11.2 仅平板设备（shortestSide >= 600）启用精装跨页排版，手机横屏 844×390 走限宽单栏防切半。
+    // V11.2 仅平板设备（shortestSide >= 600）启用精装跨页排版，手机横屏 844×390 走限宽限高单栏防切半。
     final bool isTabletSpread = windowSpec.isTabletDevice;
+    final bool isPhoneLandscape = windowSpec.isPhoneLandscape;
     final bool isWide = screenWidth >= 520;
-    final double maxContentWidth = isWide ? 560.0 : double.infinity;
+    final double maxContentWidth = isPhoneLandscape
+        ? (screenHeight * 1.04).clamp(320.0, 420.0)
+        : (isWide ? 560.0 : double.infinity);
 
     final bool useDayChapters =
         dayChapters != null && dayChapters!.isNotEmpty;
@@ -662,8 +665,8 @@ class DeskAlbumSpreadSliver extends StatelessWidget {
         );
       }
 
-      final double leftEdgePad = isTabletLandscapeSplit ? 12.0 : 28.0;
-      final double rightEdgePad = isTabletLandscapeSplit ? 16.0 : 28.0;
+      final double leftEdgePad = isLandscapeSplit ? 12.0 : 28.0;
+      final double rightEdgePad = isLandscapeSplit ? 16.0 : 28.0;
 
       return SliverList.builder(
         itemCount: rows.length,
@@ -671,7 +674,7 @@ class DeskAlbumSpreadSliver extends StatelessWidget {
           final row = rows[rowIdx];
           final int? legacyIdx = row.legacyHeaderIdx;
           final bool isFirstRow = rowIdx == 0;
-          final bool alignSplitTop = isTabletLandscapeSplit && isFirstRow;
+          final bool alignSplitTop = isLandscapeSplit && isFirstRow;
           final String rowStableKey =
               'album_wide_spread_row_${photos[row.leftIdx].id}_${row.rightIdx != null ? photos[row.rightIdx!].id : 'single'}';
           return Center(
@@ -689,9 +692,9 @@ class DeskAlbumSpreadSliver extends StatelessWidget {
                       theme: theme,
                       anchorKey: keyForChapter?.call(row.dayHeader!.dateKey),
                       onEditTitle: onEditChapterTitle,
-                      horizontalPadding: isTabletLandscapeSplit ? 12 : 28,
+                      horizontalPadding: isLandscapeSplit ? 12 : 28,
                       topPadding: isFirstRow
-                          ? (isTabletLandscapeSplit ? 2.0 : 18.0)
+                          ? (isLandscapeSplit ? 2.0 : 18.0)
                           : 26.0,
                       bottomPadding: 12,
                     )
@@ -700,7 +703,7 @@ class DeskAlbumSpreadSliver extends StatelessWidget {
                       padding: EdgeInsets.fromLTRB(
                         leftEdgePad,
                         isFirstRow
-                            ? (isTabletLandscapeSplit ? 2.0 : 18.0)
+                            ? (isLandscapeSplit ? 2.0 : 18.0)
                             : 28.0,
                         rightEdgePad,
                         12,
@@ -713,12 +716,12 @@ class DeskAlbumSpreadSliver extends StatelessWidget {
                         theme: theme,
                       ),
                     )
-                  else if (isFirstRow && !isTabletLandscapeSplit)
+                  else if (isFirstRow && !isLandscapeSplit)
                     const SizedBox(height: 18),
                   Padding(
                     padding: EdgeInsets.fromLTRB(
                       leftEdgePad,
-                      (isFirstRow && isTabletLandscapeSplit) ? 0.0 : 4.0,
+                      (isFirstRow && isLandscapeSplit) ? 0.0 : 4.0,
                       rightEdgePad,
                       22.0,
                     ),
@@ -741,13 +744,24 @@ class DeskAlbumSpreadSliver extends StatelessWidget {
       );
     }
 
+    final double singleColEffectiveW = isPhoneLandscape
+        ? math.max(240.0, maxContentWidth - 40.0)
+        : (isWide ? 520.0 : math.max(240.0, screenWidth - 40.0));
+    final double singleColMaxPhotoH = isPhoneLandscape
+        ? (screenHeight * 0.54).clamp(170.0, 260.0)
+        : double.infinity;
+    final double minSafeSingleRatio = isPhoneLandscape
+        ? (singleColEffectiveW / singleColMaxPhotoH).clamp(1.05, 1.52)
+        : 0.65;
+
     return SliverList.builder(
       itemCount: photos.length,
       findChildIndexCallback: (key) =>
           key is ValueKey<String> ? photoIndices[key.value] : null,
       itemBuilder: (context, i) {
         final photo = photos[i];
-        final ratio = _aspectRatioForHint(photo.aspectHint).clamp(0.65, 1.65);
+        final rawRatio = _aspectRatioForHint(photo.aspectHint).clamp(0.65, 1.65);
+        final ratio = math.max(rawRatio, minSafeSingleRatio);
         final isCover = photo.id == album.coverPhotoId;
         final isRecentlyAdded = libraryStore.isRecentlyAddedPhoto(photo.id);
         final String frameIndexStr = (i + 1).toString().padLeft(2, '0');

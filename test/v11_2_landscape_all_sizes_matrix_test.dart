@@ -1430,6 +1430,139 @@ void main() {
       );
       expect(emptyErrors, isEmpty);
 
+      // 4) 真实 pump MemoryPlayerPage 空相册态（844×390）：零溢出且空态不启 120Hz Ticker / 常亮 / 音频
+      final emptyAlbum = AlbumModel(
+        albumId: 'alb_empty_theater_v112',
+        title: '空相册影院测试',
+        date: '2026.12.07',
+        subtitle: '等待第一张照片',
+        coupleLabel: '林晚 & 陈屿',
+        coverPhotoId: '',
+        closingLine: '光影长存',
+        photos: const <PhotoItem>[],
+      );
+      final playerEmptyErrors = await _pumpViewport(
+        tester,
+        vp: _kSevenLandscapeViewports.first,
+        child: MemoryPlayerPage(
+          album: emptyAlbum,
+          store: f.interactionStore,
+          libraryStore: f.libraryStore,
+        ),
+      );
+      expect(playerEmptyErrors, isEmpty);
+      expect(find.text('返回画册'), findsOneWidget);
+      // 若空态仍在 120Hz 永转 Ticker，pumpAndSettle 会直接抛出 timed out 异常
+      await tester.pumpAndSettle(const Duration(milliseconds: 50));
+
+      // 5) 非空 MemoryPlayerPage 切入后台暂停态后不空转且安全释放
+      final pausedErrors = await _pumpViewport(
+        tester,
+        vp: const _ViewportCase(
+          label: '图6 横屏暂停校验',
+          size: Size(844, 390),
+          padding: EdgeInsets.fromLTRB(44, 0, 44, 16),
+        ),
+        child: MemoryPlayerPage(
+          album: portraitOnlyAlbum,
+          store: f.interactionStore,
+          libraryStore: f.libraryStore,
+        ),
+      );
+      expect(pausedErrors, isEmpty);
+      tester.binding.handleAppLifecycleStateChanged(AppLifecycleState.paused);
+      await tester.pump(const Duration(milliseconds: 200));
+      tester.binding.handleAppLifecycleStateChanged(AppLifecycleState.resumed);
+      await tester.pump(const Duration(milliseconds: 120));
+
+      await _cleanupTree(tester);
+    });
+
+    testWidgets('折叠屏展开横持 800×700 与 1.5x 大字回归：窗口语义准确且放映室/主题浮岛/空态零溢出', (
+      tester,
+    ) async {
+      final f = await _buildFixture();
+      addTearDown(() {
+        tester.view.resetPhysicalSize();
+        tester.view.resetDevicePixelRatio();
+        _disposeFixture(f);
+      });
+
+      const foldLandscapeSpec = Size(800, 700);
+      final spec = AppWindowSpec.fromSize(foldLandscapeSpec);
+      expect(spec.isTabletDevice, isTrue);
+      expect(spec.isPhoneLayout, isFalse);
+
+      const foldLargeTextVp = _ViewportCase(
+        label: '折叠屏展开横持 800×700 @1.5x',
+        size: foldLandscapeSpec,
+        padding: EdgeInsets.fromLTRB(0, 24, 0, 16),
+        textScale: 1.5,
+      );
+
+      // 1) 放映室（有照态）在 800×700 @1.5x 零溢出
+      final playerErrors = await _pumpViewport(
+        tester,
+        vp: foldLargeTextVp,
+        child: MemoryPlayerPage(
+          album: f.album,
+          store: f.interactionStore,
+          libraryStore: f.libraryStore,
+        ),
+      );
+      expect(playerErrors, isEmpty);
+
+      // 2) 放映室空态在 800×700 @1.5x 零溢出且不空转
+      final emptyAlbum = AlbumModel(
+        albumId: 'alb_empty_fold_800',
+        title: '折叠屏空态测试',
+        date: '2026.12.07',
+        subtitle: '等待第一张照片',
+        coupleLabel: '林晚 & 陈屿',
+        coverPhotoId: '',
+        closingLine: '光影长存',
+        photos: const <PhotoItem>[],
+      );
+      final emptyPlayerErrors = await _pumpViewport(
+        tester,
+        vp: foldLargeTextVp,
+        child: MemoryPlayerPage(
+          album: emptyAlbum,
+          store: f.interactionStore,
+          libraryStore: f.libraryStore,
+        ),
+      );
+      expect(emptyPlayerErrors, isEmpty);
+      await tester.pumpAndSettle(const Duration(milliseconds: 50));
+
+      // 3) 主题调色浮岛在 800×700 @1.5x 大字下自动回退横滑防截断且零溢出
+      final paletteErrors = await _pumpViewport(
+        tester,
+        vp: foldLargeTextVp,
+        child: Builder(
+          builder: (context) => Scaffold(
+            body: Center(
+              child: GestureDetector(
+                key: const Key('open_palette_fold_btn'),
+                onTap: () => showThemePaletteSheet(
+                  context,
+                  libraryStore: f.libraryStore,
+                  theme: f.theme,
+                ),
+                child: const Text('打开主题'),
+              ),
+            ),
+          ),
+        ),
+      );
+      expect(paletteErrors, isEmpty);
+      await tester.tap(find.byKey(const Key('open_palette_fold_btn')));
+      await _pumpFrames(tester, 350);
+      expect(
+        find.byKey(const Key('gallery_modal_dialog_surface')),
+        findsOneWidget,
+      );
+
       await _cleanupTree(tester);
     });
   });

@@ -1257,7 +1257,13 @@ object V11CoreNativeTest {
                 val srvMap = startSrvRes as? Map<*, *>
                 val srvHost = srvMap?.get("host") as? String
                 val srvPort = (srvMap?.get("port") as? Number)?.toInt() ?: 0
-                if (startSrvErr == null && !srvHost.isNullOrBlank() && srvPort in 1024..65535) {
+                assertTrue(
+                    "Host LAN server starts cleanly with RFC1918 IP for connectLanPeer 410 regression (no silent skip)",
+                    startSrvErr == null && !srvHost.isNullOrBlank() && srvPort in 1024..65535,
+                    "startSrvErr=$startSrvErr, srvHost=$srvHost, srvPort=$srvPort",
+                )
+                run {
+                    val safeSrvHost = srvHost!!
                     val clientSandbox = File(sandboxDir, "ctrl_client_410").apply { mkdirs() }
                     val clientCtrl = CoupleSyncChannelController(Context(clientSandbox))
                     val events = java.util.Collections.synchronizedList(ArrayList<Map<*, *>>())
@@ -1289,7 +1295,7 @@ object V11CoreNativeTest {
                         MethodCall(
                             "connectLanPeer",
                             mapOf(
-                                "host" to srvHost,
+                                "host" to safeSrvHost,
                                 "port" to srvPort,
                                 "localPeerId" to "peer_tomb_cli",
                                 "spaceId" to verifiedSpaceId,
@@ -1312,7 +1318,7 @@ object V11CoreNativeTest {
                         MethodCall(
                             "connectLanPeer",
                             mapOf(
-                                "host" to srvHost,
+                                "host" to safeSrvHost,
                                 "port" to srvPort,
                                 "localPeerId" to "peer_tomb_cli64",
                                 "spaceIdHash" to explicitHash64,
@@ -1621,9 +1627,9 @@ object V11CoreNativeTest {
                 "path=$resolvedPath, badTier=$badTierErr, travHash=$travHashErr, vaultHash=$vaultHashBlobErr",
             )
 
-            // buildSyncMediaBytes：放行沙盒内 original/voice，硬拒 private_vault / .wyv / 路径穿越 / 沙盒外文件
+            // buildSyncMediaBytes：放行真实业务语音目录 user_voice（V112-P0-12）与照片目录 user_photos，硬拒 private_vault / .wyv / 路径穿越 / 反斜杠
             val photosDir = File(v111Ctx.filesDir, "user_photos").apply { mkdirs() }
-            val voiceDir = File(v111Ctx.filesDir, "user_audio").apply { mkdirs() }
+            val voiceDir = File(v111Ctx.filesDir, "user_voice").apply { mkdirs() }
             val privateVaultDir = File(v111Ctx.filesDir, "private_vault").apply { mkdirs() }
             val sampleJpgBytes = byteArrayOf(0xFF.toByte(), 0xD8.toByte(), 0xFF.toByte(), 0xE0.toByte(), 0x11, 0x22)
             val sampleJpg = File(photosDir, "sample.photo").apply { writeBytes(sampleJpgBytes) }
@@ -1720,7 +1726,475 @@ object V11CoreNativeTest {
             ctrl.dispose()
         }
 
-        println("ALL $passed V11.1 CORE NATIVE TESTS PASSED")
+        // =====================================================================
+        // 9. V11.2 分级 CAS、配对回执 MAC、云端解绑证明、硬件排他锁与加密墓碑全量回归
+        // =====================================================================
+        run {
+            val v112Sandbox = File(sandboxDir, "v112_channel_security").apply { mkdirs() }
+            val v112Ctx = Context(v112Sandbox)
+            val v112Ctrl = CoupleSyncChannelController(v112Ctx)
+
+            fun callV112(ctrlInstance: CoupleSyncChannelController, method: String, args: Map<String, Any?>? = null): Pair<Any?, String?> {
+                val latch = CountDownLatch(1)
+                val outVal = AtomicReference<Any?>(null)
+                val outErr = AtomicReference<String?>(null)
+                ctrlInstance.onMethodCall(
+                    MethodCall(method, args),
+                    object : MethodChannel.Result {
+                        override fun success(result: Any?) { outVal.set(result); latch.countDown() }
+                        override fun error(errorCode: String, errorMessage: String?, errorDetails: Any?) {
+                            outErr.set("$errorCode:$errorMessage"); latch.countDown()
+                        }
+                        override fun notImplemented() { outErr.set("NOT_IMPLEMENTED"); latch.countDown() }
+                    },
+                )
+                if (!latch.await(10, TimeUnit.SECONDS)) throw AssertionError("Timeout calling $method")
+                return outVal.get() to outErr.get()
+            }
+
+            fun independentHmacHex(keyBytes: ByteArray, message: String): String {
+                val mac = javax.crypto.Mac.getInstance("HmacSHA256")
+                mac.init(javax.crypto.spec.SecretKeySpec(keyBytes, "HmacSHA256"))
+                val digest = mac.doFinal(message.toByteArray(StandardCharsets.UTF_8))
+                val hex = "0123456789abcdef"
+                val chars = CharArray(digest.size * 2)
+                for (i in digest.indices) {
+                    val v = digest[i].toInt() and 0xFF
+                    chars[i * 2] = hex[v ushr 4]
+                    chars[i * 2 + 1] = hex[v and 0x0F]
+                }
+                return String(chars)
+            }
+
+            // 9.1 getCapabilities 暴露 V11.2 新增能力位
+            val (caps112Res, caps112Err) = callV112(v112Ctrl, "getCapabilities")
+            val caps112Map = caps112Res as? Map<*, *>
+            assertTrue(
+                "getCapabilities advertises V11.2 pairingReceiptMac, cloudUnbindProof, exclusiveBindingLock & verifiedLanUnbind",
+                caps112Err == null &&
+                    caps112Map?.get("pairingReceiptMac") == true &&
+                    caps112Map["cloudUnbindProof"] == true &&
+                    caps112Map["exclusiveBindingLock"] == true &&
+                    caps112Map["verifiedLanUnbind"] == true,
+                "caps112=$caps112Map",
+            )
+
+            // 9.2 writeSyncBlob 分级 CAS（V112-P0-02 / 契约 A）：
+            // - thumb 接受以原图逻辑键写入的合法图像魔数（JPEG/PNG/WebP），拒收非图像魔数与篡改 contentSha256；
+            // - original 强校 64-hex 内容哈希，篡改 1 字节必拒收；
+            // - voice 校验音频魔数与可选 contentSha256
+            val origJpgBytes = byteArrayOf(0xFF.toByte(), 0xD8.toByte(), 0xFF.toByte(), 0xE0.toByte(), 0x10, 0x20, 0x30, 0x40)
+            val origJpgSha = CoupleCryptoEngine.sha256Hex(origJpgBytes)
+            val tamperedJpgBytes = origJpgBytes.copyOf().apply { this[lastIndex] = 0x99.toByte() }
+            val thumbWebpBytes = byteArrayOf(
+                0x52, 0x49, 0x46, 0x46, 0x10, 0x00, 0x00, 0x00,
+                0x57, 0x45, 0x42, 0x50, 0x56, 0x50, 0x38, 0x20,
+            )
+            val thumbWebpSha = CoupleCryptoEngine.sha256Hex(thumbWebpBytes)
+            val thumbPngBytes = byteArrayOf(0x89.toByte(), 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A)
+            val nonImagePoisonBytes = "<html>malicious payload</html>".toByteArray(StandardCharsets.UTF_8)
+            val fakeRiffNotWebp = byteArrayOf(
+                0x52, 0x49, 0x46, 0x46, 0x10, 0x00, 0x00, 0x00,
+                0x41, 0x56, 0x49, 0x20, 0x00, 0x00,
+            )
+            val voiceOggBytes = byteArrayOf(0x4F, 0x67, 0x67, 0x53, 0x00, 0x02, 0x00, 0x00)
+            val voiceOggSha = CoupleCryptoEngine.sha256Hex(voiceOggBytes)
+            val badVoiceBytes = "plain-text-not-audio".toByteArray(StandardCharsets.UTF_8)
+
+            val (_, thumbLogicalKeyErr) = callV112(
+                v112Ctrl,
+                "writeSyncBlob",
+                mapOf("blobHash" to origJpgSha, "tier" to "thumb", "bytes" to thumbWebpBytes),
+            )
+            val origPngLogicalSha = CoupleCryptoEngine.sha256Hex("logical-orig-png-photo".toByteArray(StandardCharsets.UTF_8))
+            val (_, thumbPngWithShaErr) = callV112(
+                v112Ctrl,
+                "writeSyncBlob",
+                mapOf(
+                    "blobHash" to origPngLogicalSha,
+                    "tier" to "thumb",
+                    "bytes" to thumbPngBytes,
+                    "contentSha256" to CoupleCryptoEngine.sha256Hex(thumbPngBytes),
+                ),
+            )
+            val (_, thumbBadContentShaErr) = callV112(
+                v112Ctrl,
+                "writeSyncBlob",
+                mapOf(
+                    "blobHash" to origJpgSha,
+                    "tier" to "thumb",
+                    "bytes" to thumbWebpBytes,
+                    "contentSha256" to "0".repeat(64),
+                ),
+            )
+            val (_, thumbNonImageErr) = callV112(
+                v112Ctrl,
+                "writeSyncBlob",
+                mapOf("blobHash" to origJpgSha, "tier" to "thumb", "bytes" to nonImagePoisonBytes),
+            )
+            val (_, thumbFakeRiffErr) = callV112(
+                v112Ctrl,
+                "writeSyncBlob",
+                mapOf("blobHash" to origJpgSha, "tier" to "thumb", "bytes" to fakeRiffNotWebp),
+            )
+            val (_, origOkErr) = callV112(
+                v112Ctrl,
+                "writeSyncBlob",
+                mapOf("blobHash" to origJpgSha, "tier" to "original", "bytes" to origJpgBytes),
+            )
+            val (_, origTamperedErr) = callV112(
+                v112Ctrl,
+                "writeSyncBlob",
+                mapOf("blobHash" to origJpgSha, "tier" to "original", "bytes" to tamperedJpgBytes),
+            )
+            val (_, malformedContentShaErr) = callV112(
+                v112Ctrl,
+                "writeSyncBlob",
+                mapOf(
+                    "blobHash" to origJpgSha,
+                    "tier" to "thumb",
+                    "bytes" to thumbWebpBytes,
+                    "contentSha256" to "not_a_sha256",
+                ),
+            )
+            val (_, voiceOkErr) = callV112(
+                v112Ctrl,
+                "writeSyncBlob",
+                mapOf("blobHash" to voiceOggSha, "tier" to "voice", "bytes" to voiceOggBytes, "contentSha256" to voiceOggSha),
+            )
+            val (_, voiceBadMagicErr) = callV112(
+                v112Ctrl,
+                "writeSyncBlob",
+                mapOf("blobHash" to voiceOggSha, "tier" to "voice", "bytes" to badVoiceBytes),
+            )
+            val (_, voiceTamperedShaErr) = callV112(
+                v112Ctrl,
+                "writeSyncBlob",
+                mapOf("blobHash" to voiceOggSha, "tier" to "voice", "bytes" to voiceOggBytes, "contentSha256" to thumbWebpSha),
+            )
+            assertTrue(
+                "writeSyncBlob tiered CAS allows thumb under original logical key with valid image magic, blocks non-image/tampered contentSha256/tampered original/bad voice",
+                thumbLogicalKeyErr == null &&
+                    thumbPngWithShaErr == null &&
+                    thumbBadContentShaErr?.startsWith("SECURITY_BLOCKED:") == true &&
+                    thumbNonImageErr?.startsWith("SECURITY_BLOCKED:") == true &&
+                    thumbFakeRiffErr?.startsWith("SECURITY_BLOCKED:") == true &&
+                    origOkErr == null &&
+                    origTamperedErr?.startsWith("SECURITY_BLOCKED:") == true &&
+                    malformedContentShaErr?.startsWith("SECURITY_BLOCKED:") == true &&
+                    voiceOkErr == null &&
+                    voiceBadMagicErr?.startsWith("SECURITY_BLOCKED:") == true &&
+                    voiceTamperedShaErr?.startsWith("SECURITY_BLOCKED:") == true,
+                "thumbKey=$thumbLogicalKeyErr, thumbPng=$thumbPngWithShaErr, badSha=$thumbBadContentShaErr, nonImg=$thumbNonImageErr, fakeRiff=$thumbFakeRiffErr, origOk=$origOkErr, origTamper=$origTamperedErr, badFmt=$malformedContentShaErr, voiceOk=$voiceOkErr, voiceBad=$voiceBadMagicErr, voiceTamper=$voiceTamperedShaErr",
+            )
+
+            // 9.3 compute/verifyPairingReceiptMac + compute/verifyCloudUnbindProof + sealExclusiveBindingPartner（契约 B & C）
+            val lockSpaceId = "sp_v112_exclusive_01"
+            val lockSpaceHash = CoupleCryptoEngine.sha256Hex(lockSpaceId.toByteArray(StandardCharsets.UTF_8)).take(32)
+            val masterBytes = ByteArray(32) { (it * 7 + 3).toByte() }
+            val masterB64 = CoupleCryptoEngine.encodeBase64(masterBytes)
+            val masterB64UrlPad = masterB64.replace('+', '-').replace('/', '_')
+            val expectedFingerprint = CoupleCryptoEngine.sha256Hex("fp:$lockSpaceId:$masterB64UrlPad".toByteArray(StandardCharsets.UTF_8)).take(16)
+
+            val (storeLockRes, storeLockErr) = callV112(
+                v112Ctrl,
+                "storeSpaceMasterKey",
+                mapOf("spaceId" to lockSpaceId, "spaceKeyB64" to masterB64),
+            )
+            val storeLockMap = storeLockRes as? Map<*, *>
+
+            val challengeCode = "chal_2026_v112"
+            val partnerId = "member_bob_01"
+            val partnerPubB64 = CoupleCryptoEngine.encodeBase64(ByteArray(32) { (it + 41).toByte() })
+            val expectedAckMac = independentHmacHex(
+                masterBytes,
+                "withyou:v11.2:pair_ack|$lockSpaceId|$challengeCode|$partnerId|$partnerPubB64",
+            )
+            val legacyAckMac = independentHmacHex(
+                masterB64UrlPad.toByteArray(StandardCharsets.UTF_8),
+                "withyou:v11.2:pair_ack|$lockSpaceId|$challengeCode|$partnerId|$partnerPubB64",
+            )
+            val tamperedAckMac = (if (expectedAckMac[0] == 'a') 'b' else 'a') + expectedAckMac.substring(1)
+            val (ackCompRes, ackCompErr) = callV112(
+                v112Ctrl,
+                "computePairingReceiptMac",
+                mapOf(
+                    "spaceId" to lockSpaceId,
+                    "challengeCode" to challengeCode,
+                    "partnerMemberId" to partnerId,
+                    "partnerPublicKeyB64" to partnerPubB64,
+                ),
+            )
+            val (ackVerOkRes, ackVerOkErr) = callV112(
+                v112Ctrl,
+                "verifyPairingReceiptMac",
+                mapOf(
+                    "spaceId" to lockSpaceId,
+                    "challengeCode" to challengeCode,
+                    "partnerMemberId" to partnerId,
+                    "partnerPublicKeyB64" to partnerPubB64,
+                    "ackMac" to expectedAckMac,
+                ),
+            )
+            val (ackVerLegacyRes, ackVerLegacyErr) = callV112(
+                v112Ctrl,
+                "verifyPairingReceiptMac",
+                mapOf(
+                    "spaceId" to lockSpaceId,
+                    "challengeCode" to challengeCode,
+                    "partnerMemberId" to partnerId,
+                    "partnerPublicKeyB64" to partnerPubB64,
+                    "ackMac" to legacyAckMac,
+                ),
+            )
+            val (ackVerTamperedRes, _) = callV112(
+                v112Ctrl,
+                "verifyPairingReceiptMac",
+                mapOf(
+                    "spaceId" to lockSpaceId,
+                    "challengeCode" to challengeCode,
+                    "partnerMemberId" to partnerId,
+                    "partnerPublicKeyB64" to partnerPubB64,
+                    "ackMac" to tamperedAckMac,
+                ),
+            )
+            val (ackVerWrongChalRes, _) = callV112(
+                v112Ctrl,
+                "verifyPairingReceiptMac",
+                mapOf(
+                    "spaceId" to lockSpaceId,
+                    "challengeCode" to "chal_tampered",
+                    "partnerMemberId" to partnerId,
+                    "partnerPublicKeyB64" to partnerPubB64,
+                    "ackMac" to expectedAckMac,
+                ),
+            )
+            val (_, ackVaultSpaceErr) = callV112(
+                v112Ctrl,
+                "computePairingReceiptMac",
+                mapOf(
+                    "spaceId" to "private_vault_sp",
+                    "challengeCode" to challengeCode,
+                    "partnerMemberId" to partnerId,
+                    "partnerPublicKeyB64" to partnerPubB64,
+                ),
+            )
+            assertTrue(
+                "compute/verifyPairingReceiptMac matches canonical HMAC-SHA256, supports legacy b64Url key fallback, and rejects tampered/vault calls",
+                storeLockErr == null &&
+                    storeLockMap?.get("spaceKeyFingerprint") == expectedFingerprint &&
+                    ackCompErr == null &&
+                    (ackCompRes as? Map<*, *>)?.get("ackMac") == expectedAckMac &&
+                    ackVerOkErr == null &&
+                    (ackVerOkRes as? Map<*, *>)?.get("verified") == true &&
+                    ackVerLegacyErr == null &&
+                    (ackVerLegacyRes as? Map<*, *>)?.get("verified") == true &&
+                    (ackVerTamperedRes as? Map<*, *>)?.get("verified") == false &&
+                    (ackVerWrongChalRes as? Map<*, *>)?.get("verified") == false &&
+                    ackVaultSpaceErr?.startsWith("SECURITY_BLOCKED:") == true,
+                "fp=${storeLockMap?.get("spaceKeyFingerprint")}, ackComp=$ackCompRes, ok=$ackVerOkRes, legacy=$ackVerLegacyRes, tamper=$ackVerTamperedRes",
+            )
+
+            // 9.4 compute/verifyCloudUnbindProof（契约 B）
+            val unbindAtMs = 1770008888000L
+            val expectedCloudProof = independentHmacHex(
+                masterBytes,
+                "withyou:v11.2:cloud_unbind|$lockSpaceId|$partnerId|$unbindAtMs",
+            )
+            val tamperedCloudProof = (if (expectedCloudProof[0] == '0') '1' else '0') + expectedCloudProof.substring(1)
+            val (cloudCompRes, cloudCompErr) = callV112(
+                v112Ctrl,
+                "computeCloudUnbindProof",
+                mapOf("spaceId" to lockSpaceId, "unboundByMemberId" to partnerId, "unboundAtMs" to unbindAtMs),
+            )
+            val (cloudVerOkRes, cloudVerOkErr) = callV112(
+                v112Ctrl,
+                "verifyCloudUnbindProof",
+                mapOf(
+                    "spaceId" to lockSpaceId,
+                    "unboundByMemberId" to partnerId,
+                    "unboundAtMs" to unbindAtMs,
+                    "unbindProof" to expectedCloudProof,
+                ),
+            )
+            val (cloudVerTamperRes, _) = callV112(
+                v112Ctrl,
+                "verifyCloudUnbindProof",
+                mapOf(
+                    "spaceId" to lockSpaceId,
+                    "unboundByMemberId" to partnerId,
+                    "unboundAtMs" to unbindAtMs,
+                    "unbindProof" to tamperedCloudProof,
+                ),
+            )
+            val (cloudVerTimeSkewRes, _) = callV112(
+                v112Ctrl,
+                "verifyCloudUnbindProof",
+                mapOf(
+                    "spaceId" to lockSpaceId,
+                    "unboundByMemberId" to partnerId,
+                    "unboundAtMs" to (unbindAtMs + 1L),
+                    "unbindProof" to expectedCloudProof,
+                ),
+            )
+            val (_, cloudVaultErr) = callV112(
+                v112Ctrl,
+                "verifyCloudUnbindProof",
+                mapOf(
+                    "spaceId" to "vault_space",
+                    "unboundByMemberId" to partnerId,
+                    "unboundAtMs" to unbindAtMs,
+                    "unbindProof" to expectedCloudProof,
+                ),
+            )
+            assertTrue(
+                "compute/verifyCloudUnbindProof matches canonical HMAC-SHA256 and blocks tampered proofs, mismatched timestamps & vault spaceId",
+                cloudCompErr == null &&
+                    (cloudCompRes as? Map<*, *>)?.get("unbindProof") == expectedCloudProof &&
+                    cloudVerOkErr == null &&
+                    (cloudVerOkRes as? Map<*, *>)?.get("verified") == true &&
+                    (cloudVerTamperRes as? Map<*, *>)?.get("verified") == false &&
+                    (cloudVerTimeSkewRes as? Map<*, *>)?.get("verified") == false &&
+                    cloudVaultErr?.startsWith("SECURITY_BLOCKED:") == true,
+                "cloudComp=$cloudCompRes, ok=$cloudVerOkRes, tamper=$cloudVerTamperRes, skew=$cloudVerTimeSkewRes",
+            )
+
+            // 9.5 sealExclusiveBindingPartner + 无明文原地补锁 + 防双绑 + 非法 partnerMemberIdHash 拒收
+            val expectedPartnerHash = CoupleCryptoEngine.sha256Hex(partnerId.toByteArray(StandardCharsets.UTF_8)).take(32)
+            val (sealRes, sealErr) = callV112(
+                v112Ctrl,
+                "sealExclusiveBindingPartner",
+                mapOf("spaceId" to lockSpaceId, "partnerMemberId" to partnerId, "lockedAtMs" to 1770002222000L),
+            )
+            val (inPlaceRes, inPlaceErr) = callV112(
+                v112Ctrl,
+                "storeSpaceMasterKey",
+                mapOf("spaceId" to lockSpaceId, "partnerMemberId" to partnerId),
+            )
+            val (lockStateRes, lockStateErr) = callV112(v112Ctrl, "getExclusiveBindingLock")
+            val lockStateMap = lockStateRes as? Map<*, *>
+            val (_, doubleBindStoreErr) = callV112(
+                v112Ctrl,
+                "storeSpaceMasterKey",
+                mapOf("spaceId" to "sp_second_intruder", "spaceKeyB64" to CoupleCryptoEngine.encodeBase64(ByteArray(32) { 9 })),
+            )
+            val (_, doubleBindSealErr) = callV112(
+                v112Ctrl,
+                "sealExclusiveBindingPartner",
+                mapOf("spaceId" to "sp_second_intruder", "partnerMemberId" to "member_other"),
+            )
+            val (_, badPartnerHashErr) = callV112(
+                v112Ctrl,
+                "sealExclusiveBindingPartner",
+                mapOf("spaceId" to lockSpaceId, "partnerMemberIdHash" to "not-valid-hex-hash"),
+            )
+            val (_, vaultPartnerHashErr) = callV112(
+                v112Ctrl,
+                "sealExclusiveBindingPartner",
+                mapOf("spaceId" to lockSpaceId, "partnerMemberIdHash" to "vault_0123456789abcdef0123456789"),
+            )
+            assertTrue(
+                "sealExclusiveBindingPartner & in-place storeSpaceMasterKey seal partner hash + fingerprint, block 2nd space double-binding & malformed/vault hashes",
+                sealErr == null &&
+                    (sealRes as? Map<*, *>)?.get("partnerMemberIdHash") == expectedPartnerHash &&
+                    sealRes["spaceKeyFingerprint"] == expectedFingerprint &&
+                    inPlaceErr == null &&
+                    (inPlaceRes as? Map<*, *>)?.get("spaceKeyFingerprint") == expectedFingerprint &&
+                    lockStateErr == null &&
+                    lockStateMap?.get("locked") == true &&
+                    lockStateMap["spaceIdHash"] == lockSpaceHash &&
+                    lockStateMap["partnerMemberIdHash"] == expectedPartnerHash &&
+                    doubleBindStoreErr?.startsWith("EXCLUSIVE_BINDING_LOCKED:") == true &&
+                    doubleBindSealErr?.startsWith("EXCLUSIVE_BINDING_LOCKED:") == true &&
+                    badPartnerHashErr?.startsWith("SECURITY_BLOCKED:") == true &&
+                    vaultPartnerHashErr?.startsWith("SECURITY_BLOCKED:") == true,
+                "seal=$sealRes, lock=$lockStateMap, dblStore=$doubleBindStoreErr, dblSeal=$doubleBindSealErr, badHash=$badPartnerHashErr",
+            )
+
+            // 9.6 墓碑 Keystore 加密包装（tombstone_key_wrap_<hash> 零明文）& 仅传 spaceIdHash 反查主密钥（V112-P0-04 / P1-N2-03）
+            val (tombByHashRes, tombByHashErr) = callV112(
+                v112Ctrl,
+                "markSpaceUnboundTombstone",
+                mapOf("spaceIdHash" to lockSpaceHash, "recordedAtMs" to 1770009999000L),
+            )
+            val tombByHashMap = tombByHashRes as? Map<*, *>
+            val tombPrefsAll = v112Ctx.getSharedPreferences("withyou_unbound_tombstones_v1", 0).getAll()
+            val expectedRawUnbindKeyB64 = CoupleCryptoEngine.encodeBase64(
+                com.withyou.couple_photo_prototype.LanSyncProtocolSpec.deriveUnbindTombstoneKey(masterBytes),
+            )
+            val tombPrefsDump = tombPrefsAll.values.joinToString("|") { it?.toString().orEmpty() }
+            // 完整解绑两步闭环：先打加密墓碑，再清旧空间主密钥释放硬件排他锁（清密不得删除墓碑）
+            val (_, clearUnboundKeyErr) = callV112(
+                v112Ctrl,
+                "clearSpaceMasterKey",
+                mapOf("spaceId" to lockSpaceId),
+            )
+            val (lockAfterUnbindRes, _) = callV112(v112Ctrl, "getExclusiveBindingLock")
+            // 持久化重开新控制器验证已解绑墓碑永久阻断同一空间回写，且允许新空间重新配对
+            v112Ctrl.dispose()
+            val reloadedCtrl = CoupleSyncChannelController(v112Ctx)
+            val (_, rebindTombstonedErr) = callV112(
+                reloadedCtrl,
+                "storeSpaceMasterKey",
+                mapOf("spaceId" to lockSpaceId, "spaceKeyB64" to masterB64),
+            )
+            val (bindFreshRes, bindFreshErr) = callV112(
+                reloadedCtrl,
+                "storeSpaceMasterKey",
+                mapOf("spaceId" to "sp_v112_fresh_after_unbind", "spaceKeyB64" to CoupleCryptoEngine.encodeBase64(ByteArray(32) { 13 })),
+            )
+            reloadedCtrl.dispose()
+            assertTrue(
+                "markSpaceUnboundTombstone resolves master key by spaceIdHash, persists wrapped tombstone_key_wrap_<hash> with zero plaintext, releases lock after key clear & blocks old space rebind while allowing fresh space",
+                tombByHashErr == null &&
+                    tombByHashMap?.get("hasUnbindProofKey") == true &&
+                    tombPrefsAll.containsKey("tombstone_key_wrap_$lockSpaceHash") &&
+                    !tombPrefsAll.containsKey("tombstone_key_$lockSpaceHash") &&
+                    !tombPrefsDump.contains(expectedRawUnbindKeyB64) &&
+                    clearUnboundKeyErr == null &&
+                    (lockAfterUnbindRes as? Map<*, *>)?.get("locked") == false &&
+                    rebindTombstonedErr?.startsWith("EXCLUSIVE_BINDING_LOCKED:") == true &&
+                    bindFreshErr == null &&
+                    (bindFreshRes as? Map<*, *>)?.get("ok") == true,
+                "tomb=$tombByHashMap, keys=${tombPrefsAll.keys}, clearErr=$clearUnboundKeyErr, lockAfter=$lockAfterUnbindRes, rebind=$rebindTombstonedErr, fresh=$bindFreshErr",
+            )
+
+            // 9.7 V11.0/V11.1 老升级设备硬件排他锁自动推导（仅有 sk_<spaceId>_ct 无显式锁键时自动进入锁定态并阻止第二空间写入）
+            val legacySandbox = File(sandboxDir, "v112_legacy_lock_upgrade").apply { mkdirs() }
+            val legacyCtx = Context(legacySandbox)
+            val legacyCtrl = CoupleSyncChannelController(legacyCtx)
+            val legacySpaceId = "sp_legacy_v110_couple"
+            val legacySpaceHash = CoupleCryptoEngine.sha256Hex(legacySpaceId.toByteArray(StandardCharsets.UTF_8)).take(32)
+            callV112(
+                legacyCtrl,
+                "storeSpaceMasterKey",
+                mapOf("spaceId" to legacySpaceId, "spaceKeyB64" to CoupleCryptoEngine.encodeBase64(ByteArray(32) { 5 })),
+            )
+            // 模拟 V11.0/V11.1 老版本升级现场：擦除显式排他锁键，仅保留历史 sk_<spaceId>_ct 主密钥条目
+            legacyCtx.getSharedPreferences("withyou_couple_space_keys_v1", 0).edit()
+                .remove("exclusive_binding_lock_space_id_hash")
+                .remove("exclusive_binding_lock_partner_member_id_hash")
+                .remove("exclusive_binding_lock_locked_at_ms")
+                .commit()
+            val (legacyLockRes, legacyLockErr) = callV112(legacyCtrl, "getExclusiveBindingLock")
+            val legacyLockMap = legacyLockRes as? Map<*, *>
+            val (_, legacySecondSpaceErr) = callV112(
+                legacyCtrl,
+                "storeSpaceMasterKey",
+                mapOf("spaceId" to "sp_new_second_space", "spaceKeyB64" to CoupleCryptoEngine.encodeBase64(ByteArray(32) { 8 })),
+            )
+            legacyCtrl.dispose()
+            assertTrue(
+                "Legacy V11.0/V11.1 devices without explicit lock prefs auto-derive exclusive lock from sk_*_ct and block 2nd space binding",
+                legacyLockErr == null &&
+                    legacyLockMap?.get("locked") == true &&
+                    legacyLockMap["spaceIdHash"] == legacySpaceHash &&
+                    legacySecondSpaceErr?.startsWith("EXCLUSIVE_BINDING_LOCKED:") == true,
+                "legacyLock=$legacyLockMap, secondSpaceErr=$legacySecondSpaceErr",
+            )
+        }
+
+        println("ALL $passed V11.2 CORE NATIVE TESTS PASSED")
     }
 }
 '@

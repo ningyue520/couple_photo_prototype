@@ -1,5 +1,7 @@
 import 'package:flutter/foundation.dart';
 
+import 'text_highlight_span.dart';
+
 /// 空间成员角色：一个双人空间最多包含 2 位成员（「我」与「Ta」）。
 enum CoupleMemberRole {
   me('me', '我'),
@@ -838,10 +840,9 @@ class ExclusiveBindingLock {
 
   factory ExclusiveBindingLock.fromJson(Map<String, dynamic> json) {
     return ExclusiveBindingLock(
-      lockedSpaceId: (json['lockedSpaceId'] as String?)?.trim() ?? '',
-      lockedPartnerMemberId:
-          (json['lockedPartnerMemberId'] as String?)?.trim() ?? '',
-      lockedPartnerName: (json['lockedPartnerName'] as String?)?.trim() ?? '',
+      lockedSpaceId: _parseString(json['lockedSpaceId']).trim(),
+      lockedPartnerMemberId: _parseString(json['lockedPartnerMemberId']).trim(),
+      lockedPartnerName: _parseString(json['lockedPartnerName']).trim(),
       lockedAtMs: _parseInt(json['lockedAtMs']),
       lockVersion: _parseInt(json['lockVersion'], fallback: 1),
     );
@@ -937,16 +938,17 @@ class PendingPairingInviteMeta {
 
   factory PendingPairingInviteMeta.fromJson(Map<String, dynamic> json) {
     return PendingPairingInviteMeta(
-      spaceId: (json['spaceId'] as String?)?.trim() ?? '',
-      spaceName: (json['spaceName'] as String?)?.trim() ?? '',
-      challengeHash: (json['challengeHash'] as String?)?.trim() ?? '',
-      challengeCode: (json['challengeCode'] as String?)?.trim() ?? '',
+      spaceId: _parseString(json['spaceId']).trim(),
+      spaceName: _parseString(json['spaceName']).trim(),
+      challengeHash: _parseString(json['challengeHash']).trim(),
+      challengeCode: _parseString(json['challengeCode']).trim(),
       createdAtMs: _parseInt(json['createdAtMs']),
       expiresAtMs: _parseInt(json['expiresAtMs']),
-      lanHost: (json['lanHost'] as String?)?.trim() ?? '',
+      lanHost: _parseString(json['lanHost']).trim(),
       lanPort: _parseInt(json['lanPort']),
-      sealedPayloadForResume:
-          (json['sealedPayloadForResume'] as String?)?.trim() ?? '',
+      sealedPayloadForResume: _parseString(
+        json['sealedPayloadForResume'],
+      ).trim(),
     );
   }
 
@@ -1575,7 +1577,7 @@ class SyncPhotoRecord {
   }
 }
 
-/// 不可变 Append-Only 双人明信片交换日记与语音留声连播条目（带温柔已阅/已听回执）。
+/// 不可变 Append-Only 双人明信片交换日记与语音留声连播条目（带温柔已阅/已听回执与莫兰迪选字高亮）。
 @immutable
 class ExchangeDiaryEntry {
   const ExchangeDiaryEntry({
@@ -1590,6 +1592,9 @@ class ExchangeDiaryEntry {
     this.waveformBars = const <double>[],
     this.readReceipts = const <String, int>{},
     this.listenedReceipts = const <String, int>{},
+    this.highlights = const <TextHighlightSpan>[],
+    this.highlightsUpdatedAtMs = 0,
+    this.highlightsHlcRaw = '',
   });
 
   final String entryId;
@@ -1608,6 +1613,15 @@ class ExchangeDiaryEntry {
   /// `memberId -> listenedAtMs`（语音留声已听微印）。
   final Map<String, int> listenedReceipts;
 
+  /// V11.3 莫兰迪选字高亮区间（兼容老数据默认空列表）。
+  final List<TextHighlightSpan> highlights;
+
+  /// 高亮最后一次更新毫秒时间戳（默认 0）。
+  final int highlightsUpdatedAtMs;
+
+  /// 高亮最新获胜 HLC 序列化串（供缺时钟恢复场景严格保持全序交换律，兼容老数据默认空串）。
+  final String highlightsHlcRaw;
+
   bool get hasVoiceNote => voiceBlobHash.isNotEmpty && voiceDurationMs > 0;
 
   bool isReadBy(String memberId) => readReceipts.containsKey(memberId);
@@ -1616,6 +1630,9 @@ class ExchangeDiaryEntry {
   ExchangeDiaryEntry copyWith({
     Map<String, int>? readReceipts,
     Map<String, int>? listenedReceipts,
+    List<TextHighlightSpan>? highlights,
+    int? highlightsUpdatedAtMs,
+    String? highlightsHlcRaw,
   }) {
     return ExchangeDiaryEntry(
       entryId: entryId,
@@ -1633,6 +1650,12 @@ class ExchangeDiaryEntry {
       listenedReceipts: listenedReceipts == null
           ? this.listenedReceipts
           : Map<String, int>.unmodifiable(listenedReceipts),
+      highlights: highlights == null
+          ? this.highlights
+          : TextHighlightSpan.normalizeForText(highlights, text),
+      highlightsUpdatedAtMs:
+          highlightsUpdatedAtMs ?? this.highlightsUpdatedAtMs,
+      highlightsHlcRaw: highlightsHlcRaw ?? this.highlightsHlcRaw,
     );
   }
 
@@ -1656,6 +1679,14 @@ class ExchangeDiaryEntry {
       'waveformBars': List<double>.from(waveformBars),
       'readReceipts': sortedReads,
       'listenedReceipts': sortedListened,
+      if (highlights.isNotEmpty)
+        'highlights': highlights
+            .map((h) => h.toJson())
+            .toList(growable: false),
+      if (highlightsUpdatedAtMs > 0)
+        'highlightsUpdatedAtMs': highlightsUpdatedAtMs,
+      if (highlightsHlcRaw.trim().isNotEmpty)
+        'highlightsHlcRaw': highlightsHlcRaw.trim(),
     };
   }
 
@@ -1669,20 +1700,71 @@ class ExchangeDiaryEntry {
         }
       }
     }
+    final parsedText = _parseString(json['text']);
     return ExchangeDiaryEntry(
       entryId: _parseString(json['entryId']).trim(),
       photoId: _parseString(json['photoId']).trim(),
       authorMemberId: _parseString(json['authorMemberId']).trim(),
       authorDeviceId: _parseString(json['authorDeviceId']).trim(),
       createdAtMs: _parseNonNegativeInt(json['createdAtMs']),
-      text: _parseString(json['text']),
+      text: parsedText,
       voiceBlobHash: _parseString(json['voiceBlobHash']).trim(),
       voiceDurationMs: _parseNonNegativeInt(json['voiceDurationMs']),
       waveformBars: List<double>.unmodifiable(bars),
       readReceipts: _parseStringIntMap(json['readReceipts']),
       listenedReceipts: _parseStringIntMap(json['listenedReceipts']),
+      highlights: TextHighlightSpan.parseList(
+        json['highlights'],
+        text: parsedText,
+      ),
+      highlightsUpdatedAtMs: _parseNonNegativeInt(
+        json['highlightsUpdatedAtMs'],
+      ),
+      highlightsHlcRaw: _parseString(json['highlightsHlcRaw']).trim(),
     );
   }
+
+  @override
+  bool operator ==(Object other) {
+    return identical(this, other) ||
+        (other is ExchangeDiaryEntry &&
+            other.entryId == entryId &&
+            other.photoId == photoId &&
+            other.authorMemberId == authorMemberId &&
+            other.authorDeviceId == authorDeviceId &&
+            other.createdAtMs == createdAtMs &&
+            other.text == text &&
+            other.voiceBlobHash == voiceBlobHash &&
+            other.voiceDurationMs == voiceDurationMs &&
+            listEquals(other.waveformBars, waveformBars) &&
+            mapEquals(other.readReceipts, readReceipts) &&
+            mapEquals(other.listenedReceipts, listenedReceipts) &&
+            listEquals(other.highlights, highlights) &&
+            other.highlightsUpdatedAtMs == highlightsUpdatedAtMs &&
+            other.highlightsHlcRaw == highlightsHlcRaw);
+  }
+
+  @override
+  int get hashCode => Object.hash(
+    entryId,
+    photoId,
+    authorMemberId,
+    authorDeviceId,
+    createdAtMs,
+    text,
+    voiceBlobHash,
+    voiceDurationMs,
+    Object.hashAll(waveformBars),
+    Object.hashAllUnordered(
+      readReceipts.entries.map((e) => Object.hash(e.key, e.value)),
+    ),
+    Object.hashAllUnordered(
+      listenedReceipts.entries.map((e) => Object.hash(e.key, e.value)),
+    ),
+    Object.hashAll(highlights),
+    highlightsUpdatedAtMs,
+    highlightsHlcRaw,
+  );
 }
 
 /// 照片角落归一化微光批注（Pin Note），坐标归一化至 `[0.0, 1.0]` 以适配手机与平板不同屏幕比例。

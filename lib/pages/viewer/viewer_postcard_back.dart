@@ -1,14 +1,18 @@
 import 'dart:async';
 import 'dart:math' as math;
 
+import 'package:flutter/foundation.dart';
 import 'package:material_ui/material_ui.dart';
 
 import '../../models/album_model.dart';
+import '../../models/text_highlight_span.dart';
 import '../../models/voice_note_model.dart';
 import '../../services/voice_note_service.dart';
 import '../../theme/app_motion.dart';
 import '../../theme/app_theme.dart';
+import '../../theme/app_window_spec.dart';
 import '../../theme/theme_typography.dart';
+import '../../widgets/morandi_highlight_text.dart';
 import '../../widgets/spring_pressable.dart';
 import '../../widgets/voice_note_bar.dart';
 
@@ -47,6 +51,13 @@ class FloatingCrystalPostcard extends StatefulWidget {
     this.voiceBarZoneKey,
     this.inputBarZoneKey,
     this.embeddedSpreadMode = false,
+    this.isPanelVisible = true,
+    this.highlightScopeController,
+    this.resolveHighlights,
+    this.onUpdateHighlights,
+    this.extraHeartListenable,
+    this.onHeartTap,
+    this.heartButtonKey,
   });
 
   final PhotoItem photo;
@@ -74,6 +85,14 @@ class FloatingCrystalPostcard extends StatefulWidget {
   final GlobalKey? voiceBarZoneKey;
   final GlobalKey? inputBarZoneKey;
   final bool embeddedSpreadMode;
+  final bool isPanelVisible;
+  final MorandiHighlightScopeController? highlightScopeController;
+  final List<TextHighlightSpan> Function(WhisperNote note)? resolveHighlights;
+  final void Function(WhisperNote note, List<TextHighlightSpan> highlights)?
+  onUpdateHighlights;
+  final ValueListenable<int>? extraHeartListenable;
+  final VoidCallback? onHeartTap;
+  final GlobalKey? heartButtonKey;
 
   @override
   State<FloatingCrystalPostcard> createState() =>
@@ -83,6 +102,7 @@ class FloatingCrystalPostcard extends StatefulWidget {
 class _FloatingCrystalPostcardState extends State<FloatingCrystalPostcard>
     with SingleTickerProviderStateMixin {
   late final AnimationController _pulseCtrl;
+  MorandiHighlightScopeController? _ownedHighlightScope;
   StreamSubscription<({String? targetKey, VoiceNoteAttachment note})>?
   _autoStoppedSub;
   Timer? _noticeDismissTimer;
@@ -91,6 +111,10 @@ class _FloatingCrystalPostcardState extends State<FloatingCrystalPostcard>
   _PostcardVoiceNoticeKind? _noticeKind;
   String? _noticeText;
   String? _lastHandledAutoFileName;
+
+  MorandiHighlightScopeController get _highlightScope =>
+      widget.highlightScopeController ??
+      (_ownedHighlightScope ??= MorandiHighlightScopeController());
 
   VoiceNoteService get _service =>
       widget.voiceNoteService ?? VoiceNoteService.instance;
@@ -107,6 +131,7 @@ class _FloatingCrystalPostcardState extends State<FloatingCrystalPostcard>
       vsync: this,
       duration: const Duration(milliseconds: 960),
     );
+    _highlightScope.bindFocusNode(widget.focusNode);
     _attachService(_service);
   }
 
@@ -141,6 +166,29 @@ class _FloatingCrystalPostcardState extends State<FloatingCrystalPostcard>
         oldWidget.voiceTargetKey ?? 'photo_${oldWidget.photo.id}';
     final nextTargetKey = _resolvedTargetKey;
 
+    final oldHighlightScope =
+        oldWidget.highlightScopeController ?? _ownedHighlightScope;
+    if (!identical(
+      oldWidget.highlightScopeController,
+      widget.highlightScopeController,
+    )) {
+      oldHighlightScope?.unbindFocusNode(oldWidget.focusNode);
+      if (widget.highlightScopeController != null &&
+          _ownedHighlightScope != null) {
+        _ownedHighlightScope!.dispose();
+        _ownedHighlightScope = null;
+      }
+      _highlightScope.bindFocusNode(widget.focusNode);
+    } else if (!identical(oldWidget.focusNode, widget.focusNode)) {
+      _highlightScope.unbindFocusNode(oldWidget.focusNode);
+      _highlightScope.bindFocusNode(widget.focusNode);
+    }
+    if (oldWidget.photo.id != widget.photo.id) {
+      _highlightScope.resetForScope();
+    } else if ((!oldWidget.disableListScroll && widget.disableListScroll) ||
+        (oldWidget.isPanelVisible && !widget.isPanelVisible)) {
+      _highlightScope.clearFocus();
+    }
     if (!identical(oldService, nextService)) {
       _detachService(oldService);
       _attachService(nextService);
@@ -168,6 +216,9 @@ class _FloatingCrystalPostcardState extends State<FloatingCrystalPostcard>
   void dispose() {
     _noticeDismissTimer?.cancel();
     _noticeDismissTimer = null;
+    _highlightScope.unbindFocusNode(widget.focusNode);
+    _ownedHighlightScope?.dispose();
+    _ownedHighlightScope = null;
     _detachService(_service);
     final rec = _service.recordStateNotifier.value;
     if (rec.isRecording && rec.activeTargetKey == _resolvedTargetKey) {
@@ -280,6 +331,7 @@ class _FloatingCrystalPostcardState extends State<FloatingCrystalPostcard>
 
   Future<void> _handleRequestRerecord() async {
     if (_busy || !_canRecordVoice) return;
+    _highlightScope.clearFocus();
     final state = _service.recordStateNotifier.value;
     if (state.isRecording && state.activeTargetKey == _resolvedTargetKey) {
       return;
@@ -289,6 +341,7 @@ class _FloatingCrystalPostcardState extends State<FloatingCrystalPostcard>
 
   Future<void> _startRecording() async {
     if (_busy || !_canRecordVoice) return;
+    _highlightScope.clearFocus();
     _clearNotice();
     _lastHandledAutoFileName = null;
     FocusManager.instance.primaryFocus?.unfocus();
@@ -405,12 +458,14 @@ class _FloatingCrystalPostcardState extends State<FloatingCrystalPostcard>
 
   @override
   Widget build(BuildContext context) {
-    final media = MediaQuery.of(context);
+    final Size screenSize = MediaQuery.sizeOf(context);
+    final double keyboardBottom = MediaQuery.viewInsetsOf(context).bottom;
     final theme = widget.theme;
     final bool shortLandscape =
-        media.size.height < 520.0 && media.size.width > media.size.height;
+        screenSize.height < 520.0 && screenSize.width > screenSize.height;
+    final bool tightKeyboardLandscape = shortLandscape && keyboardBottom > 0;
     final bool compactViewport =
-        media.size.height < 640 || media.size.width <= 340;
+        screenSize.height < 640 || screenSize.width <= 340;
     final bool hasRecordedVoice = widget.voiceNote != null;
     final String nextAuthor = widget.authorOptions.length >= 2
         ? (widget.activeAuthor == widget.authorOptions[0]
@@ -439,21 +494,27 @@ class _FloatingCrystalPostcardState extends State<FloatingCrystalPostcard>
                 : const BoxConstraints(maxWidth: 560.0),
             child: Padding(
               padding: widget.embeddedSpreadMode
-                  ? EdgeInsets.only(
-                      bottom: media.viewInsets.bottom > 0 ? 6 : 0,
-                    )
+                  ? EdgeInsets.only(bottom: keyboardBottom > 0 ? 6 : 0)
                   : EdgeInsets.fromLTRB(
                       compactViewport ? 14 : 20,
-                      shortLandscape ? 46 : (compactViewport ? 54 : 58),
+                      tightKeyboardLandscape
+                          ? 6
+                          : (shortLandscape
+                                ? 46
+                                : (compactViewport ? 54 : 58)),
                       compactViewport ? 14 : 20,
-                      math.max(
-                        shortLandscape ? 8 : (compactViewport ? 10 : 14),
-                        media.viewInsets.bottom > 0
-                            ? 6
-                            : (shortLandscape
+                      tightKeyboardLandscape
+                          ? 4
+                          : math.max(
+                              shortLandscape
                                   ? 8
-                                  : (compactViewport ? 14 : 24)),
-                      ),
+                                  : (compactViewport ? 10 : 14),
+                              keyboardBottom > 0
+                                  ? 6
+                                  : (shortLandscape
+                                        ? 8
+                                        : (compactViewport ? 14 : 24)),
+                            ),
                     ),
               child: Container(
               key: widget.cardContainerKey,
@@ -478,20 +539,34 @@ class _FloatingCrystalPostcardState extends State<FloatingCrystalPostcard>
                   ? const EdgeInsets.fromLTRB(18, 12, 18, 14)
                   : EdgeInsets.fromLTRB(
                       compactViewport ? 16 : 22,
-                      compactViewport ? 10 : 12,
+                      tightKeyboardLandscape
+                          ? 6
+                          : (compactViewport ? 10 : 12),
                       compactViewport ? 16 : 22,
-                      compactViewport ? 12 : 16,
+                      tightKeyboardLandscape
+                          ? 6
+                          : (compactViewport ? 12 : 16),
                     ),
               child: Column(
                 crossAxisAlignment: CrossAxisAlignment.stretch,
                 children: <Widget>[
                   Expanded(
-                    child: CustomScrollView(
-                      controller: widget.scrollController,
-                      physics: widget.disableListScroll
-                          ? const NeverScrollableScrollPhysics()
-                          : const BouncingScrollPhysics(),
-                      slivers: <Widget>[
+                    child: GestureDetector(
+                      behavior: HitTestBehavior.translucent,
+                      onTap: () {
+                        if (_highlightScope.isFocusing) {
+                          _highlightScope.clearFocus();
+                        }
+                      },
+                      child: CustomScrollView(
+                        controller: widget.scrollController,
+                        scrollCacheExtent: AppWindowSpec.of(
+                          context,
+                        ).scrollCacheExtentSpec,
+                        physics: widget.disableListScroll
+                            ? const NeverScrollableScrollPhysics()
+                            : const BouncingScrollPhysics(),
+                        slivers: <Widget>[
                         SliverToBoxAdapter(
                           child: Column(
                             key: widget.topHandleZoneKey,
@@ -520,6 +595,10 @@ class _FloatingCrystalPostcardState extends State<FloatingCrystalPostcard>
                                           ),
                                         ),
                                       ),
+                                      MorandiHighlightDoneButton(
+                                        controller: _highlightScope,
+                                        theme: theme,
+                                      ),
                                     ],
                                   ),
                                 )
@@ -531,7 +610,10 @@ class _FloatingCrystalPostcardState extends State<FloatingCrystalPostcard>
                                     label: '下拉翻回正面',
                                     child: GestureDetector(
                                       behavior: HitTestBehavior.opaque,
-                                      onTap: widget.onFlipBack,
+                                      onTap: () {
+                                        _highlightScope.clearFocus();
+                                        widget.onFlipBack();
+                                      },
                                       child: Padding(
                                         padding: EdgeInsets.only(
                                           bottom: compactViewport ? 6 : 10,
@@ -624,6 +706,16 @@ class _FloatingCrystalPostcardState extends State<FloatingCrystalPostcard>
                                     ),
                                   ),
                                   const SizedBox(width: 8),
+                                  if (!widget.embeddedSpreadMode)
+                                    MorandiHighlightDoneButton(
+                                      controller: _highlightScope,
+                                      theme: theme,
+                                    ),
+                                  if (widget.embeddedSpreadMode &&
+                                      widget.onHeartTap != null) ...<Widget>[
+                                    _buildSpreadHeartActionButton(theme),
+                                    const SizedBox(width: 2),
+                                  ],
                                   if (widget.onDarkroomInfoTap != null) ...<Widget>[
                                     Semantics(
                                       button: true,
@@ -635,7 +727,10 @@ class _FloatingCrystalPostcardState extends State<FloatingCrystalPostcard>
                                           key: const Key(
                                             'viewer_back_darkroom_info_btn',
                                           ),
-                                          onTap: widget.onDarkroomInfoTap,
+                                          onTap: () {
+                                            _highlightScope.clearFocus();
+                                            widget.onDarkroomInfoTap?.call();
+                                          },
                                           borderRadius: 999,
                                           rippleColor: theme.accent,
                                           child: SizedBox(
@@ -680,7 +775,10 @@ class _FloatingCrystalPostcardState extends State<FloatingCrystalPostcard>
                                     excludeSemantics: true,
                                     label: '导出明信片',
                                     child: SpringPressable(
-                                      onTap: widget.onExportPostcard,
+                                      onTap: () {
+                                        _highlightScope.clearFocus();
+                                        widget.onExportPostcard();
+                                      },
                                       borderRadius: 999,
                                       rippleColor: theme.accent,
                                       child: ConstrainedBox(
@@ -798,6 +896,14 @@ class _FloatingCrystalPostcardState extends State<FloatingCrystalPostcard>
                                   const SizedBox(height: 18),
                               itemBuilder: (context, index) {
                                 final note = widget.whispers[index];
+                                final spans =
+                                    widget.resolveHighlights?.call(note) ??
+                                    note.highlights;
+                                final String trimmedNoteId = note.noteId.trim();
+                                final String stableNoteId =
+                                    trimmedNoteId.isNotEmpty
+                                    ? trimmedNoteId
+                                    : '${index}_${note.isUserCreated}_${note.timeLabel}_${note.text.hashCode}';
                                 return Container(
                                   padding: const EdgeInsets.only(left: 14),
                                   decoration: BoxDecoration(
@@ -818,14 +924,37 @@ class _FloatingCrystalPostcardState extends State<FloatingCrystalPostcard>
                                     crossAxisAlignment:
                                         CrossAxisAlignment.start,
                                     children: <Widget>[
-                                      Text(
-                                        note.text,
-                                        style: AppTheme.chapterQuoteStyle
-                                            .copyWith(
-                                              fontSize: 15,
-                                              height: 1.6,
-                                              color: theme.textPrimary,
-                                            ),
+                                      KeyedSubtree(
+                                        key: ValueKey<String>(
+                                          'whisper_highlight_text_$index',
+                                        ),
+                                        child: MorandiHighlightText(
+                                          key: ValueKey<String>(
+                                            'whisper_highlight_text_${widget.photo.id}_$index',
+                                          ),
+                                          text: note.text,
+                                          style: AppTheme.chapterQuoteStyle
+                                              .copyWith(
+                                                fontSize: 15,
+                                                height: 1.6,
+                                                color: theme.textPrimary,
+                                              ),
+                                          theme: theme,
+                                          highlights: spans,
+                                          scopeController: _highlightScope,
+                                          itemId:
+                                              'whisper_${widget.photo.id}_$stableNoteId',
+                                          interactive:
+                                              widget.onUpdateHighlights != null,
+                                          onHighlightsChanged:
+                                              widget.onUpdateHighlights == null
+                                              ? null
+                                              : (next) => widget
+                                                    .onUpdateHighlights!(
+                                                  note,
+                                                  next,
+                                                ),
+                                        ),
                                       ),
                                       const SizedBox(height: 6),
                                       Align(
@@ -873,7 +1002,8 @@ class _FloatingCrystalPostcardState extends State<FloatingCrystalPostcard>
                               ),
                             ),
                           ),
-                      ],
+                        ],
+                      ),
                     ),
                   ),
                   // 固定底部操作区拓扑（录音实时声波紧凑条/提示条 + 输入栏），保障软键盘焦点稳定
@@ -884,13 +1014,24 @@ class _FloatingCrystalPostcardState extends State<FloatingCrystalPostcard>
                     children: <Widget>[
                       _buildBottomVoiceOverlaySlot(
                         context,
-                        compactViewport: compactViewport,
+                        compactViewport:
+                            compactViewport || tightKeyboardLandscape,
+                        ultraCompact: tightKeyboardLandscape,
                       ),
-                      SizedBox(height: compactViewport ? 6 : 10),
+                      SizedBox(
+                        height: tightKeyboardLandscape
+                            ? 4
+                            : (compactViewport ? 6 : 10),
+                      ),
                       Container(
-                        padding: const EdgeInsets.fromLTRB(6, 4, 6, 4),
+                        padding: EdgeInsets.fromLTRB(
+                          6,
+                          tightKeyboardLandscape ? 2 : 3,
+                          6,
+                          tightKeyboardLandscape ? 2 : 3,
+                        ),
                         decoration: BoxDecoration(
-                          borderRadius: BorderRadius.circular(22),
+                          borderRadius: BorderRadius.circular(24),
                           color: theme.surfaceSecondary.withValues(
                             alpha: theme.isLight ? 0.65 : 0.72,
                           ),
@@ -902,32 +1043,51 @@ class _FloatingCrystalPostcardState extends State<FloatingCrystalPostcard>
                         child: Row(
                           crossAxisAlignment: CrossAxisAlignment.center,
                           children: <Widget>[
-                            GestureDetector(
-                              behavior: HitTestBehavior.opaque,
-                              onTap: () => widget.onAuthorChanged(nextAuthor),
-                              child: ConstrainedBox(
-                                constraints: BoxConstraints(
-                                  maxWidth: compactViewport ? 60 : 72,
-                                ),
-                                child: Container(
-                                  padding: EdgeInsets.symmetric(
-                                    horizontal: compactViewport ? 8 : 9,
-                                    vertical: 5,
+                            Semantics(
+                              button: true,
+                              excludeSemantics: true,
+                              label:
+                                  '切换悄悄话作者，当前 ${widget.activeAuthor}，轻点切换为 $nextAuthor',
+                              child: GestureDetector(
+                                behavior: HitTestBehavior.opaque,
+                                onTap: () {
+                                  _highlightScope.clearFocus();
+                                  widget.onAuthorChanged(nextAuthor);
+                                },
+                                child: ConstrainedBox(
+                                  constraints: const BoxConstraints(
+                                    minWidth: 44,
+                                    minHeight: 44,
                                   ),
-                                  decoration: BoxDecoration(
-                                    borderRadius: BorderRadius.circular(999),
-                                    color: theme.accent.withValues(
-                                      alpha: theme.isLight ? 0.10 : 0.18,
-                                    ),
-                                  ),
-                                  child: Text(
-                                    widget.activeAuthor,
-                                    maxLines: 1,
-                                    overflow: TextOverflow.ellipsis,
-                                    style: AppTheme.eyebrowStyle.copyWith(
-                                      fontSize: 11.5,
-                                      letterSpacing: 1.0,
-                                      color: theme.accent,
+                                  child: Center(
+                                    widthFactor: 1.0,
+                                    child: ConstrainedBox(
+                                      constraints: BoxConstraints(
+                                        maxWidth: compactViewport ? 60 : 72,
+                                      ),
+                                      child: Container(
+                                        padding: EdgeInsets.symmetric(
+                                          horizontal: compactViewport ? 8 : 9,
+                                          vertical: 5,
+                                        ),
+                                        decoration: BoxDecoration(
+                                          borderRadius:
+                                              BorderRadius.circular(999),
+                                          color: theme.accent.withValues(
+                                            alpha: theme.isLight ? 0.10 : 0.18,
+                                          ),
+                                        ),
+                                        child: Text(
+                                          widget.activeAuthor,
+                                          maxLines: 1,
+                                          overflow: TextOverflow.ellipsis,
+                                          style: AppTheme.eyebrowStyle.copyWith(
+                                            fontSize: 11.5,
+                                            letterSpacing: 1.0,
+                                            color: theme.accent,
+                                          ),
+                                        ),
+                                      ),
                                     ),
                                   ),
                                 ),
@@ -945,7 +1105,10 @@ class _FloatingCrystalPostcardState extends State<FloatingCrystalPostcard>
                                 ),
                                 cursorColor: theme.accent,
                                 textInputAction: TextInputAction.send,
-                                onSubmitted: (_) => widget.onSubmit(),
+                                onSubmitted: (_) {
+                                  _highlightScope.clearFocus();
+                                  widget.onSubmit();
+                                },
                                 decoration: InputDecoration(
                                   isDense: true,
                                   border: InputBorder.none,
@@ -964,29 +1127,47 @@ class _FloatingCrystalPostcardState extends State<FloatingCrystalPostcard>
                               _buildVoiceToggleButton(context),
                               SizedBox(width: compactViewport ? 2 : 4),
                             ],
-                            SpringPressable(
-                              key: const Key('viewer_whisper_submit_btn'),
-                              onTap: widget.onSubmit,
-                              borderRadius: 999,
-                              rippleColor: theme.accent,
-                              hapticCue: 'light_tap',
-                              child: Container(
-                                padding: EdgeInsets.symmetric(
-                                  horizontal: compactViewport ? 10 : 12,
-                                  vertical: 6,
-                                ),
-                                decoration: BoxDecoration(
-                                  borderRadius: BorderRadius.circular(999),
-                                  color: theme.accent,
-                                ),
-                                child: Text(
-                                  '记下',
-                                  maxLines: 1,
-                                  style: TextStyle(
-                                    fontSize: 12.5,
-                                    fontWeight: FontWeight.w500,
-                                    color: theme.onAccent,
-                                    letterSpacing: 1.0,
+                            Semantics(
+                              button: true,
+                              excludeSemantics: true,
+                              label: '记下悄悄话',
+                              child: SpringPressable(
+                                key: const Key('viewer_whisper_submit_btn'),
+                                onTap: () {
+                                  _highlightScope.clearFocus();
+                                  widget.onSubmit();
+                                },
+                                borderRadius: 999,
+                                rippleColor: theme.accent,
+                                hapticCue: 'light_tap',
+                                child: ConstrainedBox(
+                                  constraints: const BoxConstraints(
+                                    minWidth: 44,
+                                    minHeight: 44,
+                                  ),
+                                  child: Center(
+                                    widthFactor: 1.0,
+                                    child: Container(
+                                      padding: EdgeInsets.symmetric(
+                                        horizontal: compactViewport ? 10 : 12,
+                                        vertical: 6,
+                                      ),
+                                      decoration: BoxDecoration(
+                                        borderRadius:
+                                            BorderRadius.circular(999),
+                                        color: theme.accent,
+                                      ),
+                                      child: Text(
+                                        '记下',
+                                        maxLines: 1,
+                                        style: TextStyle(
+                                          fontSize: 12.5,
+                                          fontWeight: FontWeight.w500,
+                                          color: theme.onAccent,
+                                          letterSpacing: 1.0,
+                                        ),
+                                      ),
+                                    ),
                                   ),
                                 ),
                               ),
@@ -1030,8 +1211,8 @@ class _FloatingCrystalPostcardState extends State<FloatingCrystalPostcard>
             borderRadius: 999,
             rippleColor: isRecordingSelf ? theme.dangerColor : theme.accent,
             child: SizedBox(
-              width: 40,
-              height: 40,
+              width: 44,
+              height: 44,
               child: Center(
                 child: isRecordingSelf
                     ? RepaintBoundary(
@@ -1098,9 +1279,89 @@ class _FloatingCrystalPostcardState extends State<FloatingCrystalPostcard>
     );
   }
 
+  Widget _buildSpreadHeartActionButton(AdaptivePhotoTheme theme) {
+    final ValueListenable<int>? listenable = widget.extraHeartListenable;
+    Widget buildChip(int extraHearts) {
+      final int total = widget.photo.initialHearts + extraHearts;
+      final bool liked = extraHearts > 0;
+      return Semantics(
+        button: true,
+        excludeSemantics: true,
+        label: '给这张照片心动点赞，当前 $total 次心动',
+        child: Tooltip(
+          message: '心动',
+          child: SpringPressable(
+            key: const Key('viewer_spread_heart_btn'),
+            onTap: widget.onHeartTap,
+            borderRadius: 999,
+            rippleColor: theme.roseInk,
+            hapticCue: 'light_tap',
+            child: ConstrainedBox(
+              constraints: const BoxConstraints(minWidth: 44, minHeight: 44),
+              child: Center(
+                child: Container(
+                  key: widget.heartButtonKey,
+                  padding: const EdgeInsets.symmetric(
+                    horizontal: 9,
+                    vertical: 6,
+                  ),
+                  decoration: BoxDecoration(
+                    borderRadius: BorderRadius.circular(999),
+                    color: (liked ? theme.roseInk : theme.accent).withValues(
+                      alpha: theme.isLight ? 0.10 : 0.18,
+                    ),
+                    border: Border.all(
+                      color: (liked ? theme.roseInk : theme.accent).withValues(
+                        alpha: 0.28,
+                      ),
+                      width: 0.7,
+                    ),
+                  ),
+                  child: Row(
+                    mainAxisSize: MainAxisSize.min,
+                    children: <Widget>[
+                      Icon(
+                        liked
+                            ? Icons.favorite_rounded
+                            : Icons.favorite_border_rounded,
+                        size: 14,
+                        color: liked ? theme.roseInk : theme.accent,
+                      ),
+                      if (total > 0) ...<Widget>[
+                        const SizedBox(width: 4),
+                        Text(
+                          '$total',
+                          maxLines: 1,
+                          style: ThemeTypography.monoMetaStyle(
+                            color: theme.textPrimary,
+                            fontSize: 11,
+                            fontWeight: FontWeight.w600,
+                          ),
+                        ),
+                      ],
+                    ],
+                  ),
+                ),
+              ),
+            ),
+          ),
+        ),
+      );
+    }
+
+    if (listenable == null) {
+      return buildChip(0);
+    }
+    return ValueListenableBuilder<int>(
+      valueListenable: listenable,
+      builder: (context, extra, _) => buildChip(extra),
+    );
+  }
+
   Widget _buildBottomVoiceOverlaySlot(
     BuildContext context, {
     required bool compactViewport,
+    bool ultraCompact = false,
   }) {
     if (!_canRecordVoice) {
       return const SizedBox.shrink();
@@ -1114,18 +1375,23 @@ class _FloatingCrystalPostcardState extends State<FloatingCrystalPostcard>
 
         if (isRecordingSelf) {
           return Padding(
-            padding: EdgeInsets.only(top: compactViewport ? 6 : 8),
+            padding: EdgeInsets.only(
+              top: ultraCompact ? 2 : (compactViewport ? 6 : 8),
+            ),
             child: _buildCompactRecordingStrip(
               context,
               recordState,
               compactViewport: compactViewport,
+              ultraCompact: ultraCompact,
             ),
           );
         }
 
         if (_noticeText != null && _noticeKind != null) {
           return Padding(
-            padding: EdgeInsets.only(top: compactViewport ? 6 : 8),
+            padding: EdgeInsets.only(
+              top: ultraCompact ? 2 : (compactViewport ? 6 : 8),
+            ),
             child: _buildCompactNoticeBanner(
               context,
               _noticeKind!,
@@ -1144,6 +1410,7 @@ class _FloatingCrystalPostcardState extends State<FloatingCrystalPostcard>
     BuildContext context,
     VoiceRecordState state, {
     required bool compactViewport,
+    bool ultraCompact = false,
   }) {
     final theme = widget.theme;
     final elapsedText = _formatClockMs(state.elapsedMs);
@@ -1162,9 +1429,9 @@ class _FloatingCrystalPostcardState extends State<FloatingCrystalPostcard>
       key: const Key('viewer_postcard_recording_strip'),
       padding: EdgeInsets.fromLTRB(
         compactViewport ? 10 : 12,
-        compactViewport ? 7 : 8,
+        ultraCompact ? 4 : (compactViewport ? 7 : 8),
         compactViewport ? 10 : 12,
-        compactViewport ? 6 : 7,
+        ultraCompact ? 4 : (compactViewport ? 6 : 7),
       ),
       decoration: BoxDecoration(
         borderRadius: BorderRadius.circular(14),
@@ -1199,7 +1466,7 @@ class _FloatingCrystalPostcardState extends State<FloatingCrystalPostcard>
               const SizedBox(width: 7),
               Expanded(
                 child: SizedBox(
-                  height: compactViewport ? 18 : 22,
+                  height: ultraCompact ? 14 : (compactViewport ? 18 : 22),
                   child: RepaintBoundary(
                     child: CustomPaint(
                       painter: VoiceWaveformPainter(
@@ -1253,29 +1520,32 @@ class _FloatingCrystalPostcardState extends State<FloatingCrystalPostcard>
                   child: ConstrainedBox(
                     constraints: const BoxConstraints(
                       minWidth: 44,
-                      minHeight: 28,
+                      minHeight: 44,
                     ),
-                    child: Container(
-                      alignment: Alignment.center,
-                      padding: EdgeInsets.symmetric(
-                        horizontal: compactViewport ? 10 : 12,
-                        vertical: 4.5,
-                      ),
-                      decoration: BoxDecoration(
-                        borderRadius: BorderRadius.circular(999),
-                        color: theme.surfaceSecondary,
-                        border: Border.all(
-                          color: theme.cardBorderColor,
-                          width: 0.6,
+                    child: Center(
+                      widthFactor: 1.0,
+                      child: Container(
+                        alignment: Alignment.center,
+                        padding: EdgeInsets.symmetric(
+                          horizontal: compactViewport ? 10 : 12,
+                          vertical: 4.5,
                         ),
-                      ),
-                      child: Text(
-                        '取消',
-                        maxLines: 1,
-                        style: ThemeTypography.metaStyle(
-                          color: theme.textSecondary,
-                          fontSize: compactViewport ? 10.6 : 11.2,
-                          fontWeight: FontWeight.w500,
+                        decoration: BoxDecoration(
+                          borderRadius: BorderRadius.circular(999),
+                          color: theme.surfaceSecondary,
+                          border: Border.all(
+                            color: theme.cardBorderColor,
+                            width: 0.6,
+                          ),
+                        ),
+                        child: Text(
+                          '取消',
+                          maxLines: 1,
+                          style: ThemeTypography.metaStyle(
+                            color: theme.textSecondary,
+                            fontSize: compactViewport ? 10.6 : 11.2,
+                            fontWeight: FontWeight.w500,
+                          ),
                         ),
                       ),
                     ),
@@ -1341,12 +1611,15 @@ class _FloatingCrystalPostcardState extends State<FloatingCrystalPostcard>
             child: GestureDetector(
               behavior: HitTestBehavior.opaque,
               onTap: _clearNotice,
-              child: Padding(
-                padding: const EdgeInsets.all(4),
-                child: Icon(
-                  Icons.close_rounded,
-                  size: 14,
-                  color: theme.textSecondary,
+              child: SizedBox(
+                width: 44,
+                height: 44,
+                child: Center(
+                  child: Icon(
+                    Icons.close_rounded,
+                    size: 15,
+                    color: theme.textSecondary,
+                  ),
                 ),
               ),
             ),

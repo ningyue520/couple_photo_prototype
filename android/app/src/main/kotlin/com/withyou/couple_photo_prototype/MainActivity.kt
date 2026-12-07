@@ -31,7 +31,9 @@ import io.flutter.plugin.common.MethodChannel
 import io.flutter.view.TextureRegistry
 import org.json.JSONObject
 import java.io.File
+import java.io.IOException
 import java.io.RandomAccessFile
+import java.security.KeyStore
 import java.util.Collections
 import java.util.UUID
 import java.util.concurrent.Executors
@@ -68,11 +70,16 @@ class MainActivity : FlutterFragmentActivity() {
     private val localGallery by lazy { LocalMediaGalleryController(this) }
     private val ritualsWidget by lazy { RitualsWidgetController(this, storageGate) }
     private val overlayCamera by lazy { OverlayCameraController(this, storageGate) }
-    private val offlineVision by lazy { OfflineVisionIndexController(this) }
+    private val offlineVision by lazy { OfflineVisionIndexController(this, storageGate) }
     private val audioImport by lazy {
         AudioImportController(this) { block -> storageGate.withSharedAccess(block) }
     }
-    private val postcardExport by lazy { PostcardExportController(this) }
+    @Volatile
+    private var postcardExportInitialized = false
+    private val postcardExport by lazy {
+        postcardExportInitialized = true
+        PostcardExportController(this)
+    }
     private val backupArchive by lazy {
         BackupArchiveController(
             activity = this,
@@ -84,10 +91,8 @@ class MainActivity : FlutterFragmentActivity() {
                 try { ThumbPyramidCache.clearAllInDir(cacheDir) } catch (_: Throwable) {}
                 ritualsWidget.onBackupRestored()
                 offlineVision.clearSearchIndex()
-                try { libraryStateDb.clearAll() } catch (_: Throwable) {}
                 voiceNote.onVaultLocked()
                 VaultCryptoEngine.purgeVaultVoiceTemp(cacheDir)
-                clearV11SyncArtifactsForRestore(applicationContext, filesDir, cacheDir)
             },
             onVaultReplaced = {
                 runOnUiThread {
@@ -96,7 +101,9 @@ class MainActivity : FlutterFragmentActivity() {
                 }
             },
             onInvalidateStateWal = {
-                try { libraryStateDb.clearAll() } catch (_: Throwable) {}
+                // P1-N2-07: 运行在排他事务锁内、删 txFile 之前，同步清净 WAL 与 V11 同步态（保持幂等、零 UI 线程操作）
+                try { LibraryStateDb.clearAllForContext(applicationContext) } catch (_: Throwable) {}
+                try { clearV11SyncArtifactsForRestore(applicationContext, filesDir, cacheDir) } catch (_: Throwable) {}
             },
         )
     }
@@ -106,6 +113,8 @@ class MainActivity : FlutterFragmentActivity() {
     private val libraryStateDb by lazy { LibraryStateDb(applicationContext) }
     private val hapticEngine by lazy { HapticCompositionEngine(this) }
     private val activityInstanceId = "act_${UUID.randomUUID().toString().replace("-", "")}"
+    @Volatile
+    private var activityDestroyed = false
     private val coupleSyncStreamTokenSeq = AtomicLong(0L)
     private val qrScannerStreamTokenSeq = AtomicLong(0L)
     @Volatile
@@ -188,15 +197,38 @@ class MainActivity : FlutterFragmentActivity() {
                 VaultCryptoEngine.purgeVaultVoiceTemp(appCacheDir)
                 if (File(appFilesDir, BackupArchiveEngine.RESTORE_TX_FILE_NAME).isFile) {
                     val outcome = storageGate.withExclusiveAccess {
-                        BackupArchiveController.recoverIncompleteRestoreDetailed(appFilesDir)
+                        var invalidatedInTx = false
+                        val recovery = BackupArchiveController.recoverIncompleteRestoreDetailed(
+                            filesDir = appFilesDir,
+                            onInvalidateStateWal = {
+                                // P1-N2-06: 排他锁内、删 txFile 前经 LibraryStateDb.processLock 同步清理 WAL 与 V11 同步态
+                                try { LibraryStateDb.clearAllForContext(appContext) } catch (_: Throwable) {}
+                                try { clearV11SyncArtifactsForRestore(appContext, appFilesDir, appCacheDir) } catch (_: Throwable) {}
+                                invalidatedInTx = true
+                            },
+                        )
+                        if (recovery.status == BackupArchiveEngine.TxRecoveryStatus.CLEANED_COMMITTED && recovery.replacedVault) {
+                            try {
+                                VaultSecurityController.markCrossDeviceMigrationPending(appContext)
+                            } catch (_: Throwable) {
+                            }
+                        }
+                        if (recovery.handled && recovery.status != BackupArchiveEngine.TxRecoveryStatus.ROLLBACK_INCOMPLETE) {
+                            if (!invalidatedInTx) {
+                                try { LibraryStateDb.clearAllForContext(appContext) } catch (_: Throwable) {}
+                                try { clearV11SyncArtifactsForRestore(appContext, appFilesDir, appCacheDir) } catch (_: Throwable) {}
+                            }
+                            try { appContext.deleteDatabase(LibrarySearchIndexDb.DB_NAME) } catch (_: Exception) {}
+                        } else if (recovery.status == BackupArchiveEngine.TxRecoveryStatus.ROLLBACK_INCOMPLETE) {
+                            // 回滚未完成时不误清 V11 凭据，仅经 processLock 失效 WAL 镜像防读到脏缓存
+                            try { LibraryStateDb.clearAllForContext(appContext) } catch (_: Throwable) {}
+                        }
+                        recovery
                     }
-                    if (outcome.handled) {
+                    if (outcome.handled && outcome.status != BackupArchiveEngine.TxRecoveryStatus.ROLLBACK_INCOMPLETE) {
                         MediaFingerprintAndThumbEngine.clearThumbCache(appContext)
                         try { ThumbPyramidCache.clearAllInDir(appCacheDir) } catch (_: Throwable) {}
                         WithYouWidgetRenderer.clearWidgetThumbs(appContext)
-                        try { appContext.deleteDatabase(LibrarySearchIndexDb.DB_NAME) } catch (_: Exception) {}
-                        try { appContext.deleteDatabase(LibraryStateWalSpec.DB_NAME) } catch (_: Exception) {}
-                        clearV11SyncArtifactsForRestore(appContext, appFilesDir, appCacheDir)
                     }
                     if (outcome.status == BackupArchiveEngine.TxRecoveryStatus.ROLLBACK_INCOMPLETE) {
                         ErrorClassifier.DiagnosticRing.record(
@@ -630,8 +662,30 @@ class MainActivity : FlutterFragmentActivity() {
                 "getPendingImportFiles" -> mediaImport.getPendingImportFiles(result)
                 "clearPendingImportFiles" -> mediaImport.clearPendingImportFiles(result)
                 "getExportCacheDir" -> {
-                    val dir = File(cacheDir, "shared_postcards").apply { mkdirs() }
-                    result.success(dir.absolutePath)
+                    val appContext = applicationContext
+                    storageExecutor.execute {
+                        try {
+                            val dir = File(appContext.cacheDir, "shared_postcards")
+                            if (!dir.isDirectory && !dir.mkdirs() && !dir.isDirectory) {
+                                throw IOException("Failed to create export cache directory")
+                            }
+                            runOnUiThread {
+                                try {
+                                    result.success(dir.absolutePath)
+                                } catch (_: Throwable) {
+                                }
+                            }
+                        } catch (error: Throwable) {
+                            val code = ErrorClassifier.classify(error, ErrorClassifier.CODE_IO_ERROR)
+                            ErrorClassifier.DiagnosticRing.record("media", "get_export_cache_dir", code)
+                            runOnUiThread {
+                                try {
+                                    result.error(code, "Could not prepare export cache directory.", null)
+                                } catch (_: Throwable) {
+                                }
+                            }
+                        }
+                    }
                 }
                 "getDeviceMemoryTier" -> result.success(MediaFingerprintAndThumbEngine.getDeviceMemoryTier(this).toMap())
                 "enterStorageFreeze" -> dispatchEnterStorageFreeze(call, result, returnMap = false)
@@ -821,6 +875,31 @@ class MainActivity : FlutterFragmentActivity() {
         })
     }
 
+    private fun wipeAndDeleteFileInPlace(file: File) {
+        try {
+            if (!file.isFile) return
+            val len = file.length()
+            if (len > 0L) {
+                try {
+                    RandomAccessFile(file, "rw").use { raf ->
+                        val zeros = ByteArray(4096)
+                        var remaining = len
+                        raf.seek(0L)
+                        while (remaining > 0L) {
+                            val chunk = minOf(remaining, zeros.size.toLong()).toInt()
+                            raf.write(zeros, 0, chunk)
+                            remaining -= chunk.toLong()
+                        }
+                        try { raf.fd.sync() } catch (_: Throwable) {}
+                    }
+                } catch (_: Throwable) {
+                }
+            }
+            file.delete()
+        } catch (_: Throwable) {
+        }
+    }
+
     private fun clearV11SyncArtifactsForRestore(appContext: Context, appFilesDir: File, appCacheDir: File) {
         if (coupleSyncInitialized) {
             try { coupleSync.clearAllForRestore(clearCredentials = true) } catch (_: Throwable) {}
@@ -828,33 +907,107 @@ class MainActivity : FlutterFragmentActivity() {
         }
         try { appContext.deleteDatabase(LibraryRelationalSpec.DB_NAME) } catch (_: Throwable) {}
         try { ThumbPyramidCache.clearAllInDir(appCacheDir) } catch (_: Throwable) {}
-        try { File(appFilesDir, CoupleSyncChannelSpec.COUPLE_SPACE_SNAPSHOT_FILE_NAME).delete() } catch (_: Throwable) {}
-        try { File(appFilesDir, "${CoupleSyncChannelSpec.COUPLE_SPACE_SNAPSHOT_FILE_NAME}.bak").delete() } catch (_: Throwable) {}
+        val snapshotName = CoupleSyncChannelSpec.COUPLE_SPACE_SNAPSHOT_FILE_NAME
+        try { File(appFilesDir, snapshotName).delete() } catch (_: Throwable) {}
+        try { File(appFilesDir, "$snapshotName.bak").delete() } catch (_: Throwable) {}
+        try { File(appFilesDir, "$snapshotName.tmp").delete() } catch (_: Throwable) {}
+        try {
+            appFilesDir.listFiles()?.forEach { candidate ->
+                if (candidate.isFile &&
+                    candidate.name.startsWith("$snapshotName.") &&
+                    candidate.name.endsWith(".tmp")
+                ) {
+                    try { candidate.delete() } catch (_: Throwable) {}
+                }
+            }
+        } catch (_: Throwable) {
+        }
         try { File(appFilesDir, CoupleSyncChannelSpec.SYNC_BLOBS_DIR_NAME).deleteRecursively() } catch (_: Throwable) {}
         try { appContext.getSharedPreferences("withyou_couple_space_keys_v1", Context.MODE_PRIVATE).edit().clear().commit() } catch (_: Throwable) {}
         try { appContext.getSharedPreferences("withyou_unbound_tombstones_v1", Context.MODE_PRIVATE).edit().clear().commit() } catch (_: Throwable) {}
         try { appContext.getSharedPreferences("withyou_webdav_secure_prefs", Context.MODE_PRIVATE).edit().clear().commit() } catch (_: Throwable) {}
-        try { File(appFilesDir, ".withyou_space_key_seed.bin").delete() } catch (_: Throwable) {}
-        try { File(appFilesDir, ".withyou_webdav_seed.bin").delete() } catch (_: Throwable) {}
+        try {
+            val ks = KeyStore.getInstance("AndroidKeyStore")
+            ks.load(null)
+            for (alias in listOf("withyou_couple_master_wrap_v1", "withyou_webdav_cred_key_v1")) {
+                try {
+                    if (ks.containsAlias(alias)) {
+                        ks.deleteEntry(alias)
+                    }
+                } catch (_: Throwable) {
+                }
+            }
+        } catch (_: Throwable) {
+        }
+        val seedBaseNames = listOf(".withyou_space_key_seed.bin", ".withyou_webdav_seed.bin")
+        for (seedBase in seedBaseNames) {
+            wipeAndDeleteFileInPlace(File(appFilesDir, seedBase))
+            wipeAndDeleteFileInPlace(File(appFilesDir, "$seedBase.bak"))
+            wipeAndDeleteFileInPlace(File(appFilesDir, "$seedBase.tmp"))
+        }
+        try {
+            appFilesDir.listFiles()?.forEach { candidate ->
+                if (!candidate.isFile) return@forEach
+                val matchesSeedTmpOrBak = seedBaseNames.any { seedBase ->
+                    candidate.name.startsWith("$seedBase.") &&
+                        (candidate.name.endsWith(".bak") || candidate.name.endsWith(".tmp"))
+                }
+                if (matchesSeedTmpOrBak) {
+                    wipeAndDeleteFileInPlace(candidate)
+                }
+            }
+        } catch (_: Throwable) {
+        }
     }
 
     private fun dispatchEnterStorageFreeze(call: MethodCall, result: MethodChannel.Result, returnMap: Boolean) {
         val wantMap = returnMap || (call.argument<Boolean>("returnLease") == true)
+        if (activityDestroyed) {
+            try {
+                result.success(if (wantMap) mapOf("ok" to false) else false)
+            } catch (_: Throwable) {
+            }
+            return
+        }
         freezeExecutor.execute {
-            val leaseId = try {
-                storageGate.enterExclusiveFreezeLease(ownerId = activityInstanceId)
-            } catch (_: Exception) {
-                null
+            var leaseId: String? = null
+            if (!activityDestroyed) {
+                leaseId = try {
+                    storageGate.enterExclusiveFreezeLease(ownerId = activityInstanceId)
+                } catch (_: Exception) {
+                    null
+                }
+                if (leaseId != null && activityDestroyed) {
+                    try {
+                        storageGate.exitExclusiveFreeze(leaseId)
+                    } catch (_: Throwable) {
+                    }
+                    leaseId = null
+                }
             }
             runOnUiThread {
-                if (wantMap) {
+                val finalLeaseId = if (activityDestroyed) {
                     if (leaseId != null) {
-                        result.success(mapOf("ok" to true, "leaseId" to leaseId))
-                    } else {
-                        result.success(mapOf("ok" to false))
+                        try {
+                            storageGate.exitExclusiveFreeze(leaseId)
+                        } catch (_: Throwable) {
+                        }
                     }
+                    null
                 } else {
-                    result.success(leaseId != null)
+                    leaseId
+                }
+                try {
+                    if (wantMap) {
+                        if (finalLeaseId != null) {
+                            result.success(mapOf("ok" to true, "leaseId" to finalLeaseId))
+                        } else {
+                            result.success(mapOf("ok" to false))
+                        }
+                    } else {
+                        result.success(finalLeaseId != null)
+                    }
+                } catch (_: Throwable) {
                 }
             }
         }
@@ -1023,9 +1176,10 @@ class MainActivity : FlutterFragmentActivity() {
         val fileExists = file.isFile
         if (walDoc != null && fileExists) {
             val fileLastMod = file.lastModified()
-            val jsonLooksNewerExternally =
-                fileLastMod > walDoc.updatedAtMs + LibraryStateWalSpec.EXTERNAL_JSON_NEWER_TOLERANCE_MS
-            if (!jsonLooksNewerExternally) {
+            if (fileLastMod > 0L &&
+                fileLastMod < walDoc.updatedAtMs &&
+                file.length() == walDoc.byteLength.toLong()
+            ) {
                 libraryStateDb.recordWalHit()
                 return ReadOutcome(
                     content = walDoc.content,
@@ -1203,7 +1357,9 @@ class MainActivity : FlutterFragmentActivity() {
         if (overlayCamera.onRequestPermissionsResult(requestCode, permissions, grantResults)) return
         if (qrScannerInitialized && qrScanner.onRequestPermissionsResult(requestCode, permissions, grantResults)) return
         if (voiceNote.onRequestPermissionsResult(requestCode, permissions, grantResults)) return
-        postcardExport.onRequestPermissionsResult(requestCode, grantResults)
+        if (postcardExportInitialized) {
+            postcardExport.onRequestPermissionsResult(requestCode, grantResults)
+        }
     }
 
     override fun onSaveInstanceState(outState: Bundle) {
@@ -1535,7 +1691,9 @@ class MainActivity : FlutterFragmentActivity() {
         mediaImport.onHostResumed()
         audioImport.onHostResumed()
         backupArchive.onHostResumed()
-        postcardExport.onHostResumed()
+        if (postcardExportInitialized) {
+            postcardExport.onHostResumed()
+        }
         vaultController.onAppResumed()
         offlineVision.onHostResumed()
     }
@@ -1546,10 +1704,16 @@ class MainActivity : FlutterFragmentActivity() {
             mediaImport.onHostWindowFocusGained()
             audioImport.onHostWindowFocusGained()
             backupArchive.onHostWindowFocusGained()
+            if (postcardExportInitialized) {
+                postcardExport.onHostWindowFocusGained()
+            }
         } else if (!hasFocus) {
             mediaImport.onHostPaused()
             audioImport.onHostPaused()
             backupArchive.onHostPaused()
+            if (postcardExportInitialized) {
+                postcardExport.onHostPaused()
+            }
         }
     }
 
@@ -1568,7 +1732,9 @@ class MainActivity : FlutterFragmentActivity() {
         mediaImport.onHostPaused()
         audioImport.onHostPaused()
         backupArchive.onHostPaused()
-        postcardExport.onHostPaused()
+        if (postcardExportInitialized) {
+            postcardExport.onHostPaused()
+        }
         super.onPause()
     }
     override fun onStop() {
@@ -1588,6 +1754,7 @@ class MainActivity : FlutterFragmentActivity() {
         super.onStop()
     }
     override fun onDestroy() {
+        activityDestroyed = true
         try { storageGate.releaseAllForOwner(activityInstanceId) } catch (_: Throwable) {}
         mediaImport.dispose()
         localGallery.dispose()
@@ -1595,7 +1762,9 @@ class MainActivity : FlutterFragmentActivity() {
         overlayCamera.dispose()
         offlineVision.dispose()
         audioImport.dispose()
-        postcardExport.dispose()
+        if (postcardExportInitialized) {
+            postcardExport.dispose()
+        }
         backupArchive.dispose()
         waxEnvelope.dispose()
         voiceNote.dispose()

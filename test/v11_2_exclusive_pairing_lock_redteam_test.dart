@@ -1,3 +1,4 @@
+import 'dart:async';
 import 'dart:convert';
 import 'dart:io';
 
@@ -1218,14 +1219,24 @@ void main() {
       await tester.pump(const Duration(seconds: 2));
     });
 
-    test('RT-15 Worker 蓝图合规校验：/register-device 顶部 410 墓碑拦截、2 人上限、先验后核销与全局锁类', () {
+    test('RT-15 Worker 蓝图合规校验：MemberBindingRegistryDO 绑定迁移全接线、410 墓碑拦截、2 人上限与单设备吊销', () {
       final workerFile = File(
         'server_blueprint${Platform.pathSeparator}cloudflare_worker${Platform.pathSeparator}src${Platform.pathSeparator}index.ts',
       );
+      final wranglerFile = File(
+        'server_blueprint${Platform.pathSeparator}cloudflare_worker${Platform.pathSeparator}wrangler.toml',
+      );
       expect(workerFile.existsSync(), isTrue);
+      expect(wranglerFile.existsSync(), isTrue);
       final src = workerFile.readAsStringSync();
+      final wrangler = wranglerFile.readAsStringSync();
 
-      // 1) /register-device 顶部强制检查解绑墓碑返回 410 SPACE_UNBOUND
+      // 1) wrangler.toml 生产与 dev 均已绑定并迁移 MemberBindingRegistryDO
+      expect(wrangler, contains('name = "MEMBER_BINDINGS"'));
+      expect(wrangler, contains('class_name = "MemberBindingRegistryDO"'));
+      expect(wrangler, contains('new_sqlite_classes = ["MemberBindingRegistryDO"]'));
+
+      // 2) /register-device 顶部强制检查解绑墓碑返回 410 SPACE_UNBOUND
       final regStart = src.indexOf("if (path === '/register-device'");
       expect(regStart, greaterThan(-1));
       final regSnippet = src.substring(regStart, regStart + 2200);
@@ -1233,10 +1244,12 @@ void main() {
       expect(src, contains("error: 'SPACE_UNBOUND'"));
       expect(src, contains("type: 'device_registered'"));
 
-      // 2) 严格成员上限 <= 2（单偶制）
+      // 3) 严格成员上限 <= 2（单偶制）+ 单设备吊销路由
       expect(src, contains('MAX_MEMBERS_PER_SPACE'));
+      expect(src, contains('ALLOWED_DEVICE_REVOKE_KEYS'));
+      expect(src, contains('DEVICE_REVOKED'));
 
-      // 3) 配对房间 join 原子抢占 + 校验注册 + 失败补偿 rollback-join
+      // 4) 配对房间 join 原子抢占 + MemberBindingRegistryDO 全链路接线 + 失败补偿 rollback-join
       final pairingIdx = src.indexOf('async function handlePairingRooms');
       expect(pairingIdx, greaterThan(-1));
       final joinIdx = src.indexOf("if (action === 'join')", pairingIdx);
@@ -1247,9 +1260,462 @@ void main() {
       expect(joinBlock, contains('https://internal/join'));
       expect(joinBlock, contains('https://internal/rollback-join'));
       expect(joinBlock, contains('https://internal/register-device'));
-
-      // 4) 预留全局账号级排他锁 Durable Object 蓝图
+      expect(src, contains('env.MEMBER_BINDINGS'));
       expect(src, contains('export class MemberBindingRegistryDO'));
+      expect(src, contains('x-wy-internal-auth'));
+    });
+
+    test('RT-16 空 ackMac 拒绝 + 冷启零明文态调原生 compute/verifyPairingReceiptMac 与 sealExclusiveBindingPartner', () async {
+      final clock = _ManualClock();
+      final alice = CoupleSpaceStore(
+        initialMemberId: 'mem_alice_rt16',
+        initialDeviceId: 'dev_alice_rt16',
+        initialDisplayName: '林晚',
+        nowMsProvider: clock.call,
+      );
+      final bob = CoupleSpaceStore(
+        initialMemberId: 'mem_bob_rt16',
+        initialDeviceId: 'dev_bob_rt16',
+        initialDisplayName: '陈屿',
+        nowMsProvider: clock.call,
+      );
+      addTearDown(() {
+        alice.dispose();
+        bob.dispose();
+      });
+
+      final invite = await alice.createWaxPairingInvite(spaceName: '空MAC与冷启测试');
+      await bob.acceptWaxPairingInvite(invite);
+      final validReceipt = bob.buildPartnerPairingReceipt()!;
+
+      // 1) 空 ackMac 必须被拒绝（彻底堵死 ackMac="" 跳过验签洞）
+      final emptyMacReceipt = PartnerPairingReceipt(
+        spaceId: validReceipt.spaceId,
+        partnerMemberId: validReceipt.partnerMemberId,
+        partnerDisplayName: validReceipt.partnerDisplayName,
+        partnerDeviceId: validReceipt.partnerDeviceId,
+        partnerDeviceName: validReceipt.partnerDeviceName,
+        partnerFormFactor: validReceipt.partnerFormFactor,
+        partnerPublicKeyB64: validReceipt.partnerPublicKeyB64,
+        createdAtMs: validReceipt.createdAtMs,
+        challengeCode: validReceipt.challengeCode,
+        ackMac: '',
+      );
+      expect(
+        () => alice.completePairingWithReceipt(emptyMacReceipt),
+        _throwsLockCode(PairingExclusiveLockCode.challengeMismatch),
+      );
+
+      // 2) 模拟冷启动恢复（loadSpaceMasterKey 遵循零明文契约仅返 found/hasKey，不返 keyBase64）
+      final pendingSnapshotJson = jsonEncode(alice.exportPersistenceSnapshot());
+      final keyBySpace = <String, String>{
+        invite.spaceId: invite.sharedSpaceKeyMaterial,
+      };
+      var verifyNativeCalls = 0;
+      var computeNativeCalls = 0;
+      var sealPartnerCalls = 0;
+
+      const coldCh = MethodChannel('test/rt16_cold_zero_plain_ch');
+      TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger
+          .setMockMethodCallHandler(coldCh, (MethodCall call) async {
+            final args = call.arguments is Map
+                ? Map<String, Object?>.from(call.arguments as Map)
+                : const <String, Object?>{};
+            switch (call.method) {
+              case 'loadCoupleSpaceSnapshot':
+                return <String, Object?>{
+                  'exists': true,
+                  'json': pendingSnapshotJson,
+                };
+              case 'loadSpaceMasterKey':
+                final sid = args['spaceId'] as String? ?? '';
+                final exists = keyBySpace.containsKey(sid);
+                return <String, Object?>{
+                  'found': exists,
+                  'hasKey': exists,
+                  'spaceId': sid,
+                };
+              case 'getExclusiveBindingLock':
+                return <String, Object?>{'locked': false};
+              case 'computePairingReceiptMac':
+                computeNativeCalls += 1;
+                final sid = args['spaceId'] as String? ?? '';
+                final key = keyBySpace[sid] ?? '';
+                final mac = SyncCryptoHelper.computePairingReceiptMac(
+                  spaceKeyMaterial: key,
+                  spaceId: sid,
+                  challengeCode: args['challengeCode'] as String? ?? '',
+                  partnerMemberId: args['partnerMemberId'] as String? ?? '',
+                  partnerPublicKeyB64:
+                      args['partnerPublicKeyB64'] as String? ?? '',
+                );
+                return <String, Object?>{'ok': true, 'ackMac': mac};
+              case 'verifyPairingReceiptMac':
+                verifyNativeCalls += 1;
+                final sid = args['spaceId'] as String? ?? '';
+                final key = keyBySpace[sid] ?? '';
+                final ok = SyncCryptoHelper.verifyPairingReceiptMac(
+                  spaceKeyMaterial: key,
+                  spaceId: sid,
+                  challengeCode: args['challengeCode'] as String? ?? '',
+                  partnerMemberId: args['partnerMemberId'] as String? ?? '',
+                  partnerPublicKeyB64:
+                      args['partnerPublicKeyB64'] as String? ?? '',
+                  actualMac: args['ackMac'] as String? ?? '',
+                );
+                return <String, Object?>{'ok': true, 'verified': ok};
+              case 'sealExclusiveBindingPartner':
+                sealPartnerCalls += 1;
+                final sid = args['spaceId'] as String? ?? '';
+                final key = keyBySpace[sid] ?? '';
+                final fp = SyncCryptoHelper.digestHex(
+                  'fp:$sid:$key',
+                ).substring(0, 16);
+                return <String, Object?>{
+                  'ok': true,
+                  'spaceKeyFingerprint': fp,
+                };
+              default:
+                return null;
+            }
+          });
+      addTearDown(() {
+        TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger
+            .setMockMethodCallHandler(coldCh, null);
+      });
+
+      final coldAlice = CoupleSpaceStore(
+        initialMemberId: 'mem_alice_rt16',
+        initialDeviceId: 'dev_alice_rt16',
+        syncChannel: coldCh,
+        nowMsProvider: clock.call,
+      );
+      addTearDown(coldAlice.dispose);
+      expect(await coldAlice.load(), isTrue);
+      expect(coldAlice.hasActiveSpaceKey, isTrue);
+
+      // 冷启零明文态下同步 completePairingWithReceipt 严格 Fail-Closed，绝不放行篡改 MAC
+      expect(
+        () => coldAlice.completePairingWithReceipt(validReceipt),
+        _throwsLockCode(PairingExclusiveLockCode.challengeMismatch),
+      );
+
+      // 冷启零明文态下异步 completePairingWithReceiptAsync 走原生验签并封存硬件排他锁
+      final emblems = await coldAlice.completePairingWithReceiptAsync(
+        validReceipt,
+      );
+      expect(emblems.length, 4);
+      expect(verifyNativeCalls, 1);
+      expect(sealPartnerCalls, 1);
+      expect(coldAlice.isPaired, isTrue);
+      expect(
+        coldAlice.space.spaceKeyFingerprint,
+        equals(bob.space.spaceKeyFingerprint),
+      );
+
+      // 冷启零明文态下异步 buildPartnerPairingReceiptAsync 亦走原生 computePairingReceiptMac
+      final coldBobSnap = jsonEncode(bob.exportPersistenceSnapshot());
+      TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger
+          .setMockMethodCallHandler(coldCh, (MethodCall call) async {
+            final args = call.arguments is Map
+                ? Map<String, Object?>.from(call.arguments as Map)
+                : const <String, Object?>{};
+            if (call.method == 'loadCoupleSpaceSnapshot') {
+              return <String, Object?>{'exists': true, 'json': coldBobSnap};
+            }
+            if (call.method == 'loadSpaceMasterKey') {
+              return <String, Object?>{'found': true, 'hasKey': true};
+            }
+            if (call.method == 'getExclusiveBindingLock') {
+              return <String, Object?>{'locked': false};
+            }
+            if (call.method == 'computePairingReceiptMac') {
+              computeNativeCalls += 1;
+              final sid = args['spaceId'] as String? ?? '';
+              return <String, Object?>{
+                'ok': true,
+                'ackMac': SyncCryptoHelper.computePairingReceiptMac(
+                  spaceKeyMaterial: keyBySpace[sid] ?? '',
+                  spaceId: sid,
+                  challengeCode: args['challengeCode'] as String? ?? '',
+                  partnerMemberId: args['partnerMemberId'] as String? ?? '',
+                  partnerPublicKeyB64:
+                      args['partnerPublicKeyB64'] as String? ?? '',
+                ),
+              };
+            }
+            return null;
+          });
+      final coldBob = CoupleSpaceStore(
+        initialMemberId: 'mem_bob_rt16',
+        initialDeviceId: 'dev_bob_rt16',
+        syncChannel: coldCh,
+        nowMsProvider: clock.call,
+      );
+      addTearDown(coldBob.dispose);
+      await coldBob.load();
+      final asyncReceipt = await coldBob.buildPartnerPairingReceiptAsync();
+      expect(asyncReceipt, isNotNull);
+      expect(asyncReceipt!.ackMac, equals(validReceipt.ackMac));
+      expect(computeNativeCalls, 1);
+    });
+
+    test('RT-17 并发配对互斥锁不击穿 1v1 排他锁：在途建邀挂起期并发双开/双扫一律被拒', () async {
+      final clock = _ManualClock();
+      final gate = Completer<String>();
+      const raceCh = MethodChannel('test/rt17_pairing_mutex_ch');
+      TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger
+          .setMockMethodCallHandler(raceCh, (MethodCall call) async {
+            if (call.method == 'generateKeyPair') {
+              final pk = await gate.future;
+              return <String, Object?>{'publicKeyB64': pk};
+            }
+            if (call.method == 'storeSpaceMasterKey') {
+              return <String, Object?>{'ok': true};
+            }
+            if (call.method == 'queryLocalLanAddress') {
+              return <String, Object?>{'ok': true, 'host': '192.168.1.20', 'port': 41300};
+            }
+            return null;
+          });
+      addTearDown(() {
+        TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger
+            .setMockMethodCallHandler(raceCh, null);
+      });
+
+      final alice = CoupleSpaceStore(
+        initialMemberId: 'mem_alice_rt17',
+        initialDeviceId: 'dev_alice_rt17',
+        syncChannel: raceCh,
+        nowMsProvider: clock.call,
+      );
+      addTearDown(alice.dispose);
+
+      // 发起第一次建邀并在原生公钥获取处挂起
+      final firstFuture = alice.createWaxPairingInvite(spaceName: '首邀');
+      await Future<void>.delayed(Duration.zero);
+
+      // 并发二次建邀必须被互斥锁拦截
+      await expectLater(
+        () => alice.createWaxPairingInvite(spaceName: '并发抢占'),
+        _throwsLockCode(PairingExclusiveLockCode.pairingPendingLocked),
+      );
+
+      gate.complete('pk_alice_rt17_valid');
+      final firstInvite = await firstFuture;
+      expect(alice.space.spaceId, firstInvite.spaceId);
+      expect(alice.space.pairingState, CouplePairingState.pairingPending);
+    });
+
+    test('RT-18 多设备吊销全链路防穿透：被吊销设备自断清密、禁高 HLC 复活、强拦业务 SyncOp、且 revokeMyDevice 释放 5 设备槽位', () async {
+      final clock = _ManualClock();
+      final pair = await _createPairedCouple(clock);
+      addTearDown(() {
+        pair.alice.dispose();
+        pair.bob.dispose();
+      });
+
+      // 1) 林晚授权第 2 台设备（平板）加入
+      final devAuth = await pair.alice.createSameAccountDeviceAuthPayload();
+      expect(devAuth, isNotNull);
+      final tablet = CoupleSpaceStore(
+        initialMemberId: 'mem_temp_tablet',
+        initialDeviceId: 'dev_alice_tablet_rt18',
+        nowMsProvider: clock.call,
+      );
+      addTearDown(tablet.dispose);
+      await tablet.joinAsMyAdditionalDevice(
+        devAuth!,
+        deviceName: '林晚的平板',
+        formFactor: DeviceFormFactor.tablet,
+      );
+      final tTablet = pair.hub.attachDevice(deviceId: tablet.myDeviceId);
+      await tablet.connectTransport(tTablet);
+      await tablet.syncNow();
+      await pair.alice.syncNow();
+      await pair.bob.syncNow();
+      expect(
+        pair.alice.space.me!.devices.any((d) => d.deviceId == 'dev_alice_tablet_rt18'),
+        isTrue,
+      );
+
+      // 2) 满 5 设备后无法继续签发，调 revokeMyDevice 立即释放槽位
+      for (var i = 3; i <= CoupleMember.maxDevicesPerMember; i++) {
+        pair.alice.addMyAdditionalDevice(
+          deviceId: 'dev_alice_pad_$i',
+          deviceName: '备用机 $i',
+          formFactor: DeviceFormFactor.phone,
+        );
+      }
+      await expectLater(
+        () => pair.alice.createSameAccountDeviceAuthPayload(),
+        _throwsLockCode(PairingExclusiveLockCode.deviceLimitReached),
+      );
+
+      final revoked = await pair.alice.revokeMyDevice(
+        'dev_alice_tablet_rt18',
+        reason: 'lost_device',
+      );
+      expect(revoked, isTrue);
+      expect(pair.alice.space.me!.devices.length, 4);
+      final nextAuth = await pair.alice.createSameAccountDeviceAuthPayload();
+      expect(nextAuth, isNotNull);
+
+      // 3) 同步吊销指令到伴侣端与失窃平板：失窃平板必须立即自断、清密并回落 solo！
+      await pair.alice.syncNow();
+      await pair.bob.syncNow();
+      await tablet.syncNow();
+      expect(tablet.isPaired, isFalse);
+      expect(tablet.pairingState, CouplePairingState.solo);
+      expect(tablet.hasActiveSpaceKey, isFalse);
+      expect(
+        pair.bob.space.partner!.devices.any(
+          (d) => d.deviceId == 'dev_alice_tablet_rt18',
+        ),
+        isFalse,
+      );
+
+      // 4) 失窃平板尝试拨快本地时钟发送更高 HLC 的 deviceAnnounce 企图复活 + 发送恶意 photoUpsert 篡改图库
+      clock.advance(const Duration(minutes: 10));
+      final futureMs = clock.nowMs;
+      final evilAnnounce = SyncOp(
+        opId: 'op_evil_resurrect_01',
+        spaceId: pair.alice.space.spaceId,
+        authorMemberId: pair.alice.myMemberId,
+        deviceId: 'dev_alice_tablet_rt18',
+        hlc: HlcTimestamp(
+          physicalMs: futureMs,
+          logicalCounter: 99,
+          deviceId: 'dev_alice_tablet_rt18',
+        ),
+        type: SyncOpType.deviceAnnounce,
+        entityId: 'dev_alice_tablet_rt18',
+        payload: <String, Object?>{
+          'memberId': pair.alice.myMemberId,
+          'deviceId': 'dev_alice_tablet_rt18',
+          'deviceName': '复活的失窃平板',
+          'formFactor': 'tablet',
+          'authNonce': 'forged_resurrect_nonce',
+        },
+      );
+      final evilPhotoOp = SyncOp(
+        opId: 'op_evil_photo_tamper_01',
+        spaceId: pair.alice.space.spaceId,
+        authorMemberId: pair.alice.myMemberId,
+        deviceId: 'dev_alice_tablet_rt18',
+        hlc: HlcTimestamp(
+          physicalMs: futureMs + 10,
+          logicalCounter: 1,
+          deviceId: 'dev_alice_tablet_rt18',
+        ),
+        type: SyncOpType.photoUpsert,
+        entityId: 'photo_stolen_tamper',
+        payload: const <String, Object?>{
+          'albumId': 'alb_1',
+          'caption': '恶意注入照片',
+        },
+      );
+      final evilEnv = SyncCryptoHelper.sealOps(
+        envelopeId: 'env_stolen_tablet_attack',
+        spaceId: pair.alice.space.spaceId,
+        senderMemberId: pair.alice.myMemberId,
+        senderDeviceId: 'dev_alice_tablet_rt18',
+        keyVersion: 1,
+        spaceKeyMaterial: pair.invite.sharedSpaceKeyMaterial,
+        ops: <SyncOp>[evilAnnounce, evilPhotoOp],
+        sentAtMs: futureMs,
+      );
+      final rogueTransport = pair.hub.attachDevice(
+        deviceId: 'dev_alice_tablet_rt18',
+      );
+      await rogueTransport.connect(
+        SyncTransportConfig(
+          spaceId: pair.alice.space.spaceId,
+          memberId: pair.alice.myMemberId,
+          deviceId: 'dev_alice_tablet_rt18',
+        ),
+      );
+      await rogueTransport.pushEnvelopes(<SyncEnvelopeV1>[evilEnv]);
+      await pair.alice.syncNow();
+      await pair.bob.syncNow();
+
+      // 主设备与伴侣端均拦截复活且图库零篡改
+      expect(
+        pair.alice.space.me!.devices.any(
+          (d) => d.deviceId == 'dev_alice_tablet_rt18',
+        ),
+        isFalse,
+      );
+      expect(
+        pair.bob.space.partner!.devices.any(
+          (d) => d.deviceId == 'dev_alice_tablet_rt18',
+        ),
+        isFalse,
+      );
+      expect(
+        pair.alice.mergeEngine.photos.containsKey('photo_stolen_tamper'),
+        isFalse,
+      );
+      expect(
+        pair.bob.mergeEngine.photos.containsKey('photo_stolen_tamper'),
+        isFalse,
+      );
+    });
+
+    test('RT-19 快照同 spaceId 顶包/降级拦截 + 未验签 410 不拆散且保留主密钥', () async {
+      final clock = _ManualClock();
+      final pair = await _createPairedCouple(clock);
+      addTearDown(() {
+        pair.alice.dispose();
+        pair.bob.dispose();
+      });
+
+      // 1) 同 spaceId 替换 partner 或降级为 solo 的快照必须抛 alreadyPaired
+      final snap = pair.alice.exportPersistenceSnapshot();
+      final spaceMap = Map<String, dynamic>.from(snap['space'] as Map);
+      final soloDowngradeSnap = Map<String, dynamic>.from(snap)
+        ..['space'] = (Map<String, dynamic>.from(spaceMap)
+          ..['pairingState'] = CouplePairingState.solo.storageValue);
+      expect(
+        () => pair.alice.importPersistenceSnapshot(soloDowngradeSnap),
+        _throwsLockCode(PairingExclusiveLockCode.alreadyPaired),
+      );
+
+      final swappedPartnerSnap = Map<String, dynamic>.from(snap)
+        ..['space'] = (Map<String, dynamic>.from(spaceMap)
+          ..['members'] = <Object?>[
+            (spaceMap['members'] as List).first,
+            <String, Object?>{
+              'memberId': 'mem_imposter_swap',
+              'role': 'partner',
+              'displayName': '顶包伴侣',
+              'identityPublicKeyB64': 'pk_imposter',
+            },
+          ]);
+      expect(
+        () => pair.alice.importPersistenceSnapshot(swappedPartnerSnap),
+        _throwsLockCode(PairingExclusiveLockCode.alreadyPaired),
+      );
+
+      // 2) 未验签 410 信号绝不拆散空间也不销毁主密钥，直到人工确认 confirmPendingUnverifiedUnbind
+      pair.hub.markSpaceUnbound(
+        spaceId: pair.alice.space.spaceId,
+        initiatorMemberId: pair.bob.myMemberId,
+        unboundAtMs: clock.nowMs,
+        broadcastToOnlinePeers: true,
+        verifiedCryptographically: false,
+      );
+      await pair.alice.syncNow();
+      await Future<void>.delayed(const Duration(milliseconds: 20));
+      expect(pair.alice.isPaired, isTrue);
+      expect(pair.alice.hasActiveSpaceKey, isTrue);
+      expect(pair.alice.unverifiedRemoteUnbindSignal, isNotNull);
+      expect(pair.alice.syncStatus, CoupleSyncStatus.attentionNeeded);
+
+      final confirmed = await pair.alice.confirmPendingUnverifiedUnbind();
+      expect(confirmed, isTrue);
+      expect(pair.alice.isPaired, isFalse);
+      expect(pair.alice.pairingState, CouplePairingState.unboundLocalCopy);
     });
   });
 }

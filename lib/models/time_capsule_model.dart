@@ -2,6 +2,7 @@ import 'package:flutter/foundation.dart';
 import 'package:material_ui/material_ui.dart';
 
 import 'bucket_list_model.dart';
+import 'text_highlight_span.dart';
 import 'voice_note_model.dart';
 
 /// 火漆蜡色与印章纹样（4 套高定实体材质风格）。
@@ -122,6 +123,7 @@ class TimeCapsuleEntry {
     this.linkedAnniversaryTitle,
     this.voiceNote,
     this.sealedCiphertextB64,
+    this.highlights = const <TextHighlightSpan>[],
   });
 
   final String id;
@@ -140,6 +142,9 @@ class TimeCapsuleEntry {
 
   /// V11.2 未启封远程伴侣胶囊的密文封装（启封前绝不将明文 `body` 落盘，启封瞬间才解密还原）。
   final String? sealedCiphertextB64;
+
+  /// V11.3 正文莫兰迪选字高亮区间（兼容老数据默认空列表）。
+  final List<TextHighlightSpan> highlights;
 
   bool get isSealed => status == TimeCapsuleStatus.sealed;
   bool get isOpened => status != TimeCapsuleStatus.sealed;
@@ -266,6 +271,7 @@ class TimeCapsuleEntry {
     bool clearVoiceNote = false,
     String? sealedCiphertextB64,
     bool clearSealedCiphertext = false,
+    List<TextHighlightSpan>? highlights,
   }) {
     final nextLinked = clearLinkedAnniversary
         ? null
@@ -273,10 +279,30 @@ class TimeCapsuleEntry {
     final nextSealed = clearSealedCiphertext
         ? null
         : (sealedCiphertextB64 ?? this.sealedCiphertextB64);
+    final trimmedSealed = nextSealed?.trim().isEmpty == true
+        ? null
+        : nextSealed?.trim();
+    final nextBody = body ?? this.body;
+    final nextStatus = status ?? this.status;
+    final isSealedEncrypted =
+        nextStatus == TimeCapsuleStatus.sealed && trimmedSealed != null;
+    final List<TextHighlightSpan> nextHighlights;
+    if (isSealedEncrypted) {
+      nextHighlights = const <TextHighlightSpan>[];
+    } else if (highlights != null) {
+      nextHighlights = TextHighlightSpan.normalizeForText(highlights, nextBody);
+    } else if (body != null && body != this.body) {
+      nextHighlights = TextHighlightSpan.normalizeForText(
+        this.highlights,
+        nextBody,
+      );
+    } else {
+      nextHighlights = this.highlights;
+    }
     return TimeCapsuleEntry(
       id: id ?? this.id,
       title: title ?? this.title,
-      body: body ?? this.body,
+      body: nextBody,
       senderLabel: senderLabel ?? this.senderLabel,
       sealStyle: sealStyle ?? this.sealStyle,
       createdAtMs: createdAtMs ?? this.createdAtMs,
@@ -284,23 +310,22 @@ class TimeCapsuleEntry {
       attachedPhotoPaths: attachedPhotoPaths == null
           ? this.attachedPhotoPaths
           : List<String>.unmodifiable(attachedPhotoPaths),
-      status: status ?? this.status,
+      status: nextStatus,
       openedAtMs: clearOpenedAt ? null : (openedAtMs ?? this.openedAtMs),
       isFromPartner: isFromPartner ?? this.isFromPartner,
       linkedAnniversaryTitle: nextLinked?.trim().isEmpty == true
           ? null
           : nextLinked?.trim(),
       voiceNote: clearVoiceNote ? null : (voiceNote ?? this.voiceNote),
-      sealedCiphertextB64: nextSealed?.trim().isEmpty == true
-          ? null
-          : nextSealed?.trim(),
+      sealedCiphertextB64: trimmedSealed,
+      highlights: nextHighlights,
     );
   }
 
   Map<String, dynamic> toJson() => <String, dynamic>{
     'id': id,
     'title': title,
-    'body': body,
+    'body': (isSealed && hasSealedCiphertext) ? '' : body,
     if (senderLabel.trim().isNotEmpty) 'senderLabel': senderLabel.trim(),
     'sealStyle': sealStyle.storageKey,
     'createdAtMs': createdAtMs,
@@ -315,6 +340,8 @@ class TimeCapsuleEntry {
     if (voiceNote != null) 'voiceNote': voiceNote!.toJson(),
     if (sealedCiphertextB64 != null && sealedCiphertextB64!.trim().isNotEmpty)
       'sealedCiphertextB64': sealedCiphertextB64!.trim(),
+    if (highlights.isNotEmpty && !(isSealed && hasSealedCiphertext))
+      'highlights': highlights.map((h) => h.toJson()).toList(growable: false),
   };
 
   static TimeCapsuleEntry? fromJson(Object? raw) {
@@ -347,16 +374,23 @@ class TimeCapsuleEntry {
     if (rawPaths is List) {
       for (final item in rawPaths) {
         final p = item?.toString().trim() ?? '';
-        if (p.isNotEmpty && !_isForbiddenVaultPath(p)) {
+        if (p.isNotEmpty && !isForbiddenVaultPath(p)) {
           paths.add(p);
         }
       }
     }
 
+    final sealedCipher = () {
+      final s = raw['sealedCiphertextB64']?.toString().trim();
+      return (s != null && s.isNotEmpty) ? s : null;
+    }();
+    final isSealedEncrypted =
+        status == TimeCapsuleStatus.sealed && sealedCipher != null;
+
     return TimeCapsuleEntry(
       id: id,
       title: title,
-      body: body,
+      body: isSealedEncrypted ? '' : body,
       senderLabel: senderLabel,
       sealStyle: sealStyle,
       createdAtMs: createdAtMs,
@@ -369,22 +403,41 @@ class TimeCapsuleEntry {
           ? linked
           : null,
       voiceNote: VoiceNoteAttachment.fromJson(raw['voiceNote']),
-      sealedCiphertextB64: () {
-        final s = raw['sealedCiphertextB64']?.toString().trim();
-        return (s != null && s.isNotEmpty) ? s : null;
-      }(),
+      sealedCiphertextB64: sealedCipher,
+      highlights: isSealedEncrypted
+          ? const <TextHighlightSpan>[]
+          : TextHighlightSpan.parseList(raw['highlights'], text: body),
     );
   }
 
-  static bool _isForbiddenVaultPath(String path) {
-    final lower = path.replaceAll('\\', '/').toLowerCase();
-    return lower.contains('/private_vault/') ||
-        lower.contains('/vault_media/') ||
-        lower.contains('/vault_thumbs/') ||
-        lower.contains('/vault_staging/') ||
-        lower.contains('/restore_tx/') ||
-        lower.endsWith('.wyv') ||
-        lower.endsWith('.wyvm');
+  /// 统一暗室与路径穿越守卫（覆盖段首/段中相对路径、`.wyv`/`.wyvm`/`.withyou` 及 `..` 穿越）。
+  static bool isForbiddenVaultPath(String path) {
+    final trimmed = path.trim();
+    if (trimmed.isEmpty) return false;
+    final lower = trimmed.replaceAll('\\', '/').toLowerCase();
+    if (lower.contains('\u0000')) return true;
+    if (lower == '..' ||
+        lower.startsWith('../') ||
+        lower.endsWith('/..') ||
+        lower.contains('/../')) {
+      return true;
+    }
+    const forbiddenSegments = <String>[
+      'private_vault/',
+      'vault_media/',
+      'vault_thumbs/',
+      'vault_staging/',
+      'restore_tx/',
+      'decoy_vault/',
+    ];
+    for (final seg in forbiddenSegments) {
+      if (lower.startsWith(seg) || lower.contains('/$seg')) {
+        return true;
+      }
+    }
+    return lower.endsWith('.wyv') ||
+        lower.endsWith('.wyvm') ||
+        lower.endsWith('.withyou');
   }
 
   @override
@@ -404,7 +457,8 @@ class TimeCapsuleEntry {
             other.isFromPartner == isFromPartner &&
             other.linkedAnniversaryTitle == linkedAnniversaryTitle &&
             other.voiceNote == voiceNote &&
-            other.sealedCiphertextB64 == sealedCiphertextB64;
+            other.sealedCiphertextB64 == sealedCiphertextB64 &&
+            listEquals(other.highlights, highlights);
   }
 
   @override
@@ -423,5 +477,6 @@ class TimeCapsuleEntry {
     linkedAnniversaryTitle,
     voiceNote,
     sealedCiphertextB64,
+    Object.hashAll(highlights),
   );
 }

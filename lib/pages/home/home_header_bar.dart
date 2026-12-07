@@ -26,6 +26,7 @@ class HomeMagazineHeader extends StatelessWidget {
     this.onHeaderTap,
     this.compactLandscape,
     this.isCouplePaired = false,
+    this.couplePresenceSlot,
   });
 
   final AdaptivePhotoTheme theme;
@@ -49,6 +50,9 @@ class HomeMagazineHeader extends StatelessWidget {
 
   /// 是否已配对双人空间（单人态展示极简画册图标，双人态点亮爱心徽标）。
   final bool isCouplePaired;
+
+  /// 平板横屏轻顶栏右侧可选的双人灵动在线胶囊槽位（视觉胶囊 <= 32dp，透明热区 36~40dp，绝不撑高 40dp 顶栏）。
+  final Widget? couplePresenceSlot;
 
   @override
   Widget build(BuildContext context) {
@@ -370,6 +374,8 @@ class HomeMagazineHeader extends StatelessWidget {
                 ),
                 const SizedBox(width: 14),
                 Flexible(
+                  flex: 3,
+                  fit: FlexFit.loose,
                   child: Semantics(
                     button: true,
                     label: togetherDays != null
@@ -440,17 +446,40 @@ class HomeMagazineHeader extends StatelessWidget {
                   ),
                 ),
                 const SizedBox(width: 12),
-                Text(
-                  '$albumCount 本 · $totalPhotoCount 帧',
-                  maxLines: 1,
-                  softWrap: false,
-                  style: ThemeTypography.monoMetaStyle(
-                    fontSize: 11.8,
-                    letterSpacing: 0.22,
-                    fontWeight: FontWeight.w500,
-                    color: theme.textSecondary,
+                Flexible(
+                  flex: 2,
+                  fit: FlexFit.loose,
+                  child: Text(
+                    '$albumCount 本 · $totalPhotoCount 帧',
+                    maxLines: 1,
+                    softWrap: false,
+                    overflow: TextOverflow.ellipsis,
+                    style: ThemeTypography.monoMetaStyle(
+                      fontSize: 11.8,
+                      letterSpacing: 0.22,
+                      fontWeight: FontWeight.w500,
+                      color: theme.textSecondary,
+                    ),
                   ),
                 ),
+                if (couplePresenceSlot != null) ...<Widget>[
+                  const SizedBox(width: 10),
+                  Flexible(
+                    flex: 3,
+                    fit: FlexFit.loose,
+                    child: ConstrainedBox(
+                      constraints: const BoxConstraints(
+                        minHeight: 36.0,
+                        maxHeight: 40.0,
+                      ),
+                      child: Align(
+                        alignment: Alignment.centerRight,
+                        widthFactor: 1.0,
+                        child: couplePresenceSlot!,
+                      ),
+                    ),
+                  ),
+                ],
               ],
             ),
           ),
@@ -580,6 +609,9 @@ class _HomeCategoryTabBarState extends State<HomeCategoryTabBar> {
     final double hPad = windowSpec.isTabletDevice
         ? windowSpec.horizontalPadding
         : 20.0;
+    final EdgeInsets mediaPad = MediaQuery.paddingOf(context);
+    final double safeLeft = windowSpec.useLeftNavRail ? 0.0 : mediaPad.left;
+    final double safeRight = mediaPad.right;
 
     final Widget tabList = SizedBox(
       height: barHeight,
@@ -587,7 +619,10 @@ class _HomeCategoryTabBarState extends State<HomeCategoryTabBar> {
         key: const PageStorageKey<String>('home_category_tab_bar_scroll'),
         scrollDirection: Axis.horizontal,
         physics: const BouncingScrollPhysics(),
-        padding: EdgeInsets.symmetric(horizontal: hPad),
+        padding: EdgeInsets.only(
+          left: hPad + safeLeft,
+          right: hPad + safeRight,
+        ),
         children: <Widget>[
           for (int i = 0; i < widget.tabs.length; i++)
             _CategoryTabItem(

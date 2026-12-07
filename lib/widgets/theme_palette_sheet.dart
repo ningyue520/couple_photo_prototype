@@ -37,13 +37,10 @@ Future<void> showThemePaletteSheet(
           ? Duration.zero
           : const Duration(milliseconds: 220),
       pageBuilder: (dialogCtx, _, _) {
-        return GalleryModalSheetScope(
-          presentation: GallerySheetPresentation.dialog,
-          child: _TabletBottomThemeIslandHost(
-            libraryStore: libraryStore,
-            fallbackTheme: theme,
-            onThemeSelected: onThemeSelected,
-          ),
+        return _TabletBottomThemeIslandHost(
+          libraryStore: libraryStore,
+          fallbackTheme: theme,
+          onThemeSelected: onThemeSelected,
         );
       },
       transitionBuilder: (ctx, animation, _, child) {
@@ -158,9 +155,13 @@ class _TabletBottomThemeIslandHost extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     final Size screenSize = MediaQuery.sizeOf(context);
+    final double keyboardInset = MediaQuery.viewInsetsOf(context).bottom;
     final double maxH = math.max(
       200.0,
-      math.min(screenSize.height * 0.68, screenSize.height - 48.0),
+      math.min(
+        screenSize.height * 0.68,
+        screenSize.height - keyboardInset - 48.0,
+      ),
     );
     final double maxW = math.min(
       780.0,
@@ -176,14 +177,18 @@ class _TabletBottomThemeIslandHost extends StatelessWidget {
         child: SafeArea(
           top: false,
           child: Padding(
-            padding: const EdgeInsets.fromLTRB(18, 12, 18, 18),
-            child: ConstrainedBox(
-              constraints: BoxConstraints(maxWidth: maxW, maxHeight: maxH),
-              child: _ThemePaletteSheetBody(
-                libraryStore: libraryStore,
-                fallbackTheme: fallbackTheme,
-                onThemeSelected: onThemeSelected,
-                isTabletIsland: true,
+            padding: EdgeInsets.fromLTRB(18, 12, 18, 18 + keyboardInset),
+            child: MediaQuery.removeViewInsets(
+              context: context,
+              removeBottom: true,
+              child: ConstrainedBox(
+                constraints: BoxConstraints(maxWidth: maxW, maxHeight: maxH),
+                child: _ThemePaletteSheetBody(
+                  libraryStore: libraryStore,
+                  fallbackTheme: fallbackTheme,
+                  onThemeSelected: onThemeSelected,
+                  isTabletIsland: true,
+                ),
               ),
             ),
           ),
@@ -291,12 +296,14 @@ class _ThemePaletteSheetBody extends StatelessWidget {
             libraryStore.setThemeScheduleMinutes(
               dayStartMinutes: _stepHour(dayStartMinutes, delta),
             );
+            onThemeSelected?.call(libraryStore.effectiveGalleryTheme());
           },
           onStepNightHour: (delta) {
             V3HapticsBridge.trigger('light_tap');
             libraryStore.setThemeScheduleMinutes(
               nightStartMinutes: _stepHour(nightStartMinutes, delta),
             );
+            onThemeSelected?.call(libraryStore.effectiveGalleryTheme());
           },
         );
 
@@ -341,14 +348,20 @@ class _ThemePaletteSheetBody extends StatelessWidget {
                 ),
               ),
               const SizedBox(width: 8),
-              PureSwitch(
-                switchKey: const Key('theme_ambient_tint_switch'),
-                value: ambientEnabled,
-                theme: currentTheme,
-                onChanged: (val) {
-                  V3HapticsBridge.trigger('light_tap');
-                  libraryStore.setAmbientTintEnabled(val);
-                },
+              ConstrainedBox(
+                constraints: const BoxConstraints(minWidth: 44, minHeight: 44),
+                child: Center(
+                  child: PureSwitch(
+                    switchKey: const Key('theme_ambient_tint_switch'),
+                    semanticLabel: '封面微光呼应',
+                    value: ambientEnabled,
+                    theme: currentTheme,
+                    onChanged: (val) {
+                      V3HapticsBridge.trigger('light_tap');
+                      libraryStore.setAmbientTintEnabled(val);
+                    },
+                  ),
+                ),
               ),
             ],
           ),
@@ -363,8 +376,14 @@ class _ThemePaletteSheetBody extends StatelessWidget {
             type: MaterialType.transparency,
             child: LayoutBuilder(
               builder: (context, constraints) {
+                final double textScale = MediaQuery.textScalerOf(
+                  context,
+                ).scale(1.0);
+                // 正常至轻度放大（<=1.35x）平板 6 卡一屏全展；大字自动切横滑防标题全线截断。
                 final bool expandSixCards =
-                    isTabletIsland && constraints.maxWidth >= 640.0;
+                    isTabletIsland &&
+                    constraints.maxWidth >= 640.0 &&
+                    textScale <= 1.35;
                 final bool sideBySideControls =
                     isTabletIsland && constraints.maxWidth >= 600.0;
                 return SingleChildScrollView(
@@ -376,12 +395,13 @@ class _ThemePaletteSheetBody extends StatelessWidget {
                       if (!isDesktopModal) ...<Widget>[
                         Center(
                           child: Container(
+                            key: const Key('gallery_modal_sheet_handle'),
                             width: 36,
                             height: 3.5,
                             decoration: BoxDecoration(
                               borderRadius: BorderRadius.circular(99),
                               color: currentTheme.textSecondary.withValues(
-                                alpha: 0.38,
+                                alpha: 0.46,
                               ),
                             ),
                           ),
@@ -515,24 +535,30 @@ class _ThemePaletteSheetBody extends StatelessWidget {
         );
 
         if (isTabletIsland) {
-          return Container(
-            key: const Key('gallery_modal_dialog_surface'),
-            decoration: BoxDecoration(
-              borderRadius: BorderRadius.circular(sheetRadius),
-              color: currentTheme.glassFillElevated,
-              border: Border.all(
-                color: currentTheme.cardBorderColor,
-                width: pack.cardBorderWidth,
-              ),
-              boxShadow: currentTheme.opticalCardShadows(elevation: 1.25),
-            ),
-            child: ClipRRect(
-              borderRadius: BorderRadius.circular(sheetRadius),
-              child: OpticalRimOverlay(
-                theme: currentTheme,
-                borderRadius: sheetRadius,
-                inset: pack.cardBorderWidth,
-                child: sheetInner,
+          return GalleryModalSheetScope(
+            presentation: GallerySheetPresentation.dialog,
+            theme: currentTheme,
+            child: RepaintBoundary(
+              child: Container(
+                key: const Key('gallery_modal_dialog_surface'),
+                decoration: BoxDecoration(
+                  borderRadius: BorderRadius.circular(sheetRadius),
+                  color: currentTheme.glassFillElevated,
+                  border: Border.all(
+                    color: currentTheme.cardBorderColor,
+                    width: pack.cardBorderWidth,
+                  ),
+                  boxShadow: currentTheme.opticalCardShadows(elevation: 1.25),
+                ),
+                child: ClipRRect(
+                  borderRadius: BorderRadius.circular(sheetRadius),
+                  child: OpticalRimOverlay(
+                    theme: currentTheme,
+                    borderRadius: sheetRadius,
+                    inset: pack.cardBorderWidth,
+                    child: sheetInner,
+                  ),
+                ),
               ),
             ),
           );
@@ -661,41 +687,50 @@ class _ThemeScheduleControlCard extends StatelessWidget {
                     child: Semantics(
                       button: true,
                       selected: scheduleMode == option.mode,
+                      excludeSemantics: true,
                       label: option.label,
                       child: SpringPressable(
                         key: option.key,
                         onTap: () => onModeChanged(option.mode),
+                        enableHaptics: false,
                         borderRadius: 999,
                         pressedScale: 0.97,
                         rippleColor: theme.accent,
-                        child: AnimatedContainer(
-                          duration: switchDuration,
-                          curve: pack.switchCurve,
-                          padding: const EdgeInsets.symmetric(
-                            horizontal: 6,
-                            vertical: 6,
-                          ),
-                          decoration: BoxDecoration(
-                            borderRadius: BorderRadius.circular(999),
-                            color: scheduleMode == option.mode
-                                ? theme.controlActiveBg
-                                : Colors.transparent,
-                          ),
-                          alignment: Alignment.center,
-                          child: FittedBox(
-                            fit: BoxFit.scaleDown,
-                            child: Text(
-                              option.label,
-                              maxLines: 1,
-                              softWrap: false,
-                              style: ThemeTypography.metaStyle(
+                        child: ConstrainedBox(
+                          constraints: const BoxConstraints(minHeight: 44),
+                          child: Center(
+                            child: AnimatedContainer(
+                              duration: switchDuration,
+                              curve: pack.switchCurve,
+                              width: double.infinity,
+                              constraints: const BoxConstraints(minHeight: 36),
+                              padding: const EdgeInsets.symmetric(
+                                horizontal: 6,
+                                vertical: 7,
+                              ),
+                              decoration: BoxDecoration(
+                                borderRadius: BorderRadius.circular(999),
                                 color: scheduleMode == option.mode
-                                    ? theme.controlActiveFg
-                                    : theme.textSecondary,
-                                fontSize: 11.6,
-                                fontWeight: scheduleMode == option.mode
-                                    ? FontWeight.w600
-                                    : FontWeight.w500,
+                                    ? theme.controlActiveBg
+                                    : Colors.transparent,
+                              ),
+                              alignment: Alignment.center,
+                              child: FittedBox(
+                                fit: BoxFit.scaleDown,
+                                child: Text(
+                                  option.label,
+                                  maxLines: 1,
+                                  softWrap: false,
+                                  style: ThemeTypography.metaStyle(
+                                    color: scheduleMode == option.mode
+                                        ? theme.controlActiveFg
+                                        : theme.textSecondary,
+                                    fontSize: 11.6,
+                                    fontWeight: scheduleMode == option.mode
+                                        ? FontWeight.w600
+                                        : FontWeight.w500,
+                                  ),
+                                ),
                               ),
                             ),
                           ),
@@ -943,8 +978,12 @@ class _ThemeSwatchCard extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
-    final textScale = MediaQuery.textScalerOf(context).scale(1.0);
-    final double cardWidth = textScale > 1.25 ? 124.0 : 114.0;
+    final TextScaler rawScaler = MediaQuery.textScalerOf(context);
+    final double textScale = rawScaler.scale(1.0);
+    final double cardWidth = (114.0 * textScale.clamp(1.0, 1.65)).clamp(
+      114.0,
+      178.0,
+    );
     final double previewHeight = compactHeight ? 66.0 : 84.0;
     final double outerRadius = _outerRadius;
     final Color shadowInk = pack.opticalShadowInk;
@@ -952,11 +991,13 @@ class _ThemeSwatchCard extends StatelessWidget {
     return Semantics(
       button: true,
       selected: selected,
+      excludeSemantics: true,
       label:
           '${pack.label}，${pack.subtitle}${roleBadge != null ? '，当前$roleBadge间主题' : ''}',
       child: SpringPressable(
         key: Key('theme_option_${pack.id.storageValue}'),
         onTap: onTap,
+        enableHaptics: false,
         borderRadius: outerRadius,
         pressedScale: 0.96,
         rippleColor: pack.accent,
@@ -1027,7 +1068,7 @@ class _ThemeSwatchCard extends StatelessWidget {
                           ),
                           child: Text(
                             roleBadge!,
-                            textScaler: TextScaler.noScaling,
+                            textScaler: rawScaler.clamp(maxScaleFactor: 1.2),
                             style: ThemeTypography.metaStyle(
                               color: pack.onAccent,
                               fontSize: 9.5,

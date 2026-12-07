@@ -10,6 +10,7 @@ import 'package:material_ui/material_ui.dart';
 import '../data/offline_geo_catalog.dart';
 import '../models/album_model.dart';
 import '../services/album_library_store.dart';
+import '../services/diagnostic_log_service.dart';
 import '../services/media_import_service.dart';
 import '../services/memory_interaction_store.dart';
 import '../services/rituals_store.dart';
@@ -116,6 +117,7 @@ class _FootprintAndAnnualPageState extends State<FootprintAndAnnualPage> {
   int? _selectedYear;
   bool _backfillingGps = false;
   bool _exportingPoster = false;
+  bool _assignCitySheetOpen = false;
   bool _tabletAnnualMode = false;
 
   // 按 libraryRevision / interactionRevision 记忆化足迹索引与年度汇总，避免点选交互全库重扫。
@@ -399,39 +401,65 @@ class _FootprintAndAnnualPageState extends State<FootprintAndAnnualPage> {
             ? Icons.travel_explore_rounded
             : Icons.info_outline_rounded,
       );
+    } catch (error) {
+      DiagnosticLogService.instance.record(
+        module: 'footprint_annual',
+        action: 'backfill_gps',
+        code: error is PlatformException ? error.code : 'io_error',
+      );
+      if (mounted) {
+        GlassToast.show(
+          context,
+          error is PlatformException
+              ? DiagnosticLogService.describeStructuredError(error.code)
+              : '补读旧照 GPS 足迹未能完成，请稍后重试',
+          theme: _liveTheme,
+          icon: Icons.error_outline_rounded,
+        );
+      }
     } finally {
       if (mounted) setState(() => _backfillingGps = false);
     }
   }
 
   Future<void> _openAssignCitySheet(_PublicPhotoFootprint entry) async {
+    if (_assignCitySheetOpen || _exportingPoster) return;
+    _assignCitySheetOpen = true;
     V3HapticsBridge.trigger('light_tap');
-    final picked = await showGalleryModalSheet<OfflineGeoCity>(
-      context: context,
-      theme: _liveTheme,
-      sheetKey: const Key('footprint_city_picker_sheet'),
-      title: '为这张回忆补选城市',
-      maxHeightFactor: 0.72,
-      contentPadding: EdgeInsets.zero,
-      builder: (sheetCtx) => _CityPickerBottomSheet(theme: _liveTheme),
-    );
-    if (picked == null || !mounted) return;
-    final ok = widget.libraryStore.updatePhotoResolvedCity(
-      albumId: entry.album.albumId,
-      photoId: entry.photo.id,
-      city: picked.name,
-      province: picked.province,
-      latitude: picked.latitude,
-      longitude: picked.longitude,
-    );
-    if (!mounted) return;
-    if (ok) {
-      GlassToast.show(
-        context,
-        '已点亮「${picked.displayLabel}」',
+    try {
+      final picked = await showGalleryModalSheet<OfflineGeoCity>(
+        context: context,
         theme: _liveTheme,
-        icon: Icons.location_on_rounded,
+        sheetKey: const Key('footprint_city_picker_sheet'),
+        title: '为这张回忆补选城市',
+        maxHeightFactor: 0.72,
+        contentPadding: EdgeInsets.zero,
+        themeListenable: widget.libraryStore,
+        themeResolver: () => _liveTheme,
+        builder: (sheetCtx) => _CityPickerBottomSheet(
+          theme: GalleryModalSheetScope.themeOf(sheetCtx) ?? _liveTheme,
+        ),
       );
+      if (picked == null || !mounted) return;
+      final ok = widget.libraryStore.updatePhotoResolvedCity(
+        albumId: entry.album.albumId,
+        photoId: entry.photo.id,
+        city: picked.name,
+        province: picked.province,
+        latitude: picked.latitude,
+        longitude: picked.longitude,
+      );
+      if (!mounted) return;
+      if (ok) {
+        GlassToast.show(
+          context,
+          '已点亮「${picked.displayLabel}」',
+          theme: _liveTheme,
+          icon: Icons.location_on_rounded,
+        );
+      }
+    } finally {
+      _assignCitySheetOpen = false;
     }
   }
 
@@ -448,7 +476,10 @@ class _FootprintAndAnnualPageState extends State<FootprintAndAnnualPage> {
       final boundary =
           _posterBoundaryKey.currentContext?.findRenderObject()
               as RenderRepaintBoundary?;
-      if (boundary == null) {
+      if (boundary == null ||
+          !boundary.attached ||
+          !boundary.hasSize ||
+          boundary.size.isEmpty) {
         if (mounted) {
           GlassToast.show(
             context,
@@ -510,12 +541,29 @@ class _FootprintAndAnnualPageState extends State<FootprintAndAnnualPage> {
         context,
         result.ok
             ? (share ? '已调起系统分享年度画报' : '年度画报已保存至系统相册')
-            : '导出未完成（${result.errorCode ?? '请重试'}）',
+            : DiagnosticLogService.describeStructuredError(result.errorCode),
         theme: _liveTheme,
         icon: result.ok
             ? Icons.check_circle_outline_rounded
             : Icons.error_outline_rounded,
       );
+    } catch (error) {
+      handedToShare = false;
+      DiagnosticLogService.instance.record(
+        module: 'footprint_annual',
+        action: share ? 'share_poster' : 'save_poster',
+        code: error is PlatformException ? error.code : 'io_error',
+      );
+      if (mounted) {
+        GlassToast.show(
+          context,
+          error is PlatformException
+              ? DiagnosticLogService.describeStructuredError(error.code)
+              : '年度画报导出未能完成，请稍后重试',
+          theme: _liveTheme,
+          icon: Icons.error_outline_rounded,
+        );
+      }
     } finally {
       if (!handedToShare && tempPath != null) {
         try {
@@ -901,23 +949,26 @@ class _FootprintAndAnnualPageState extends State<FootprintAndAnnualPage> {
         systemNavigationBarColor: pack.canvasBase,
         systemNavigationBarIconBrightness: theme.statusBarIconBrightness,
       ),
-      child: Scaffold(
-        key: const Key('footprint_and_annual_page'),
-        backgroundColor: pack.canvasBase,
-        body: SafeArea(
-        child: Column(
-          children: <Widget>[
-            _buildTopBar(
-              context,
-              pack,
-              theme,
-              windowSpec: windowSpec,
-              showTabletModeSwitcher: isSplitLandscape,
+      child: PopScope(
+        canPop: !_exportingPoster,
+        child: Scaffold(
+          key: const Key('footprint_and_annual_page'),
+          backgroundColor: pack.canvasBase,
+          body: SafeArea(
+            child: Column(
+              children: <Widget>[
+                _buildTopBar(
+                  context,
+                  pack,
+                  theme,
+                  windowSpec: windowSpec,
+                  showTabletModeSwitcher: isSplitLandscape,
+                ),
+                Expanded(child: buildBodyContent()),
+              ],
             ),
-            Expanded(child: buildBodyContent()),
-          ],
+          ),
         ),
-      ),
       ),
     );
   }
@@ -965,7 +1016,9 @@ class _FootprintAndAnnualPageState extends State<FootprintAndAnnualPage> {
           GalleryBackButton(
             key: const Key('footprint_back_btn'),
             theme: theme,
+            enabled: !_exportingPoster,
             onTap: () {
+              if (_exportingPoster) return;
               if (ModalRoute.of(context)?.isCurrent == true) {
                 Navigator.of(context).pop();
               }
@@ -1002,81 +1055,99 @@ class _FootprintAndAnnualPageState extends State<FootprintAndAnnualPage> {
           ),
           if (showTabletModeSwitcher) ...<Widget>[
             const SizedBox(width: 8),
-            Container(
-              padding: const EdgeInsets.all(2.5),
-              decoration: BoxDecoration(
-                color: pack.cardSurface,
-                borderRadius: BorderRadius.circular(999),
-                border: Border.all(color: pack.cardBorder, width: 0.6),
-              ),
-              child: Row(
-                mainAxisSize: MainAxisSize.min,
-                children: <Widget>[
-                  _buildTabletModeChip(
-                    key: const Key('footprint_tablet_mode_map'),
-                    label: '足迹地图',
-                    active: !_tabletAnnualMode,
-                    pack: pack,
-                    onTap: _exportingPoster
-                        ? null
-                        : () {
-                            if (!_tabletAnnualMode) return;
-                            V3HapticsBridge.trigger('light_tap');
-                            setState(() => _tabletAnnualMode = false);
-                          },
-                  ),
-                  _buildTabletModeChip(
-                    key: const Key('footprint_tablet_mode_annual'),
-                    label: '年度画报',
-                    active: _tabletAnnualMode,
-                    pack: pack,
-                    onTap: _exportingPoster
-                        ? null
-                        : () {
-                            if (_tabletAnnualMode) return;
-                            V3HapticsBridge.trigger('light_tap');
-                            setState(() => _tabletAnnualMode = true);
-                          },
-                  ),
-                ],
+            MediaQuery.withClampedTextScaling(
+              maxScaleFactor: 1.15,
+              child: Container(
+                padding: const EdgeInsets.all(2.5),
+                decoration: BoxDecoration(
+                  color: pack.cardSurface,
+                  borderRadius: BorderRadius.circular(999),
+                  border: Border.all(color: pack.cardBorder, width: 0.6),
+                ),
+                child: Row(
+                  mainAxisSize: MainAxisSize.min,
+                  children: <Widget>[
+                    _buildTabletModeChip(
+                      key: const Key('footprint_tablet_mode_map'),
+                      label: '足迹地图',
+                      active: !_tabletAnnualMode,
+                      pack: pack,
+                      onTap: _exportingPoster
+                          ? null
+                          : () {
+                              if (!_tabletAnnualMode) return;
+                              V3HapticsBridge.trigger('light_tap');
+                              setState(() => _tabletAnnualMode = false);
+                            },
+                    ),
+                    _buildTabletModeChip(
+                      key: const Key('footprint_tablet_mode_annual'),
+                      label: '年度画报',
+                      active: _tabletAnnualMode,
+                      pack: pack,
+                      onTap: _exportingPoster
+                          ? null
+                          : () {
+                              if (_tabletAnnualMode) return;
+                              V3HapticsBridge.trigger('light_tap');
+                              setState(() => _tabletAnnualMode = true);
+                            },
+                    ),
+                  ],
+                ),
               ),
             ),
           ],
           const SizedBox(width: 8),
-          SpringPressable(
-            key: const Key('footprint_backfill_gps_btn'),
-            onTap: _backfillingGps ? null : _triggerGpsBackfill,
-            borderRadius: 999,
-            rippleColor: pack.accent,
-            child: Container(
-              padding: const EdgeInsets.symmetric(horizontal: 11, vertical: 7),
-              decoration: BoxDecoration(
-                color: pack.cardSurface,
-                borderRadius: BorderRadius.circular(999),
-                border: Border.all(color: pack.cardBorder, width: 0.6),
-              ),
-              child: Row(
-                mainAxisSize: MainAxisSize.min,
-                children: <Widget>[
-                  Icon(
-                    _backfillingGps
-                        ? Icons.sync_rounded
-                        : Icons.my_location_rounded,
-                    size: 13,
-                    color: pack.accent,
-                  ),
-                  const SizedBox(width: 4),
-                  Text(
-                    _backfillingGps ? '补读中…' : '补读GPS',
-                    maxLines: 1,
-                    softWrap: false,
-                    style: ThemeTypography.metaStyle(
-                      color: pack.textPrimary,
-                      fontSize: 11,
-                      fontWeight: FontWeight.w600,
+          MediaQuery.withClampedTextScaling(
+            maxScaleFactor: 1.15,
+            child: Semantics(
+              button: true,
+              enabled: !_backfillingGps,
+              excludeSemantics: true,
+              label: _backfillingGps ? '补读 GPS 中' : '补读 GPS',
+              child: Opacity(
+                opacity: _backfillingGps ? 0.52 : 1.0,
+                child: SpringPressable(
+                  key: const Key('footprint_backfill_gps_btn'),
+                  onTap: _backfillingGps ? null : _triggerGpsBackfill,
+                  borderRadius: 999,
+                  rippleColor: pack.accent,
+                  child: Container(
+                    padding: const EdgeInsets.symmetric(
+                      horizontal: 11,
+                      vertical: 7,
+                    ),
+                    decoration: BoxDecoration(
+                      color: pack.cardSurface,
+                      borderRadius: BorderRadius.circular(999),
+                      border: Border.all(color: pack.cardBorder, width: 0.6),
+                    ),
+                    child: Row(
+                      mainAxisSize: MainAxisSize.min,
+                      children: <Widget>[
+                        Icon(
+                          _backfillingGps
+                              ? Icons.sync_rounded
+                              : Icons.my_location_rounded,
+                          size: 13,
+                          color: pack.accent,
+                        ),
+                        const SizedBox(width: 4),
+                        Text(
+                          _backfillingGps ? '补读中…' : '补读GPS',
+                          maxLines: 1,
+                          softWrap: false,
+                          style: ThemeTypography.metaStyle(
+                            color: pack.textPrimary,
+                            fontSize: 11,
+                            fontWeight: FontWeight.w600,
+                          ),
+                        ),
+                      ],
                     ),
                   ),
-                ],
+                ),
               ),
             ),
           ),
@@ -1700,47 +1771,53 @@ class _FootprintAndAnnualPageState extends State<FootprintAndAnnualPage> {
                           ),
                         ),
                       ),
-                      Container(
-                        height: 30,
-                        padding: const EdgeInsets.symmetric(horizontal: 8),
-                        decoration: BoxDecoration(
-                          color: pack.cardSurface,
-                          border: Border(
-                            top: BorderSide(
-                              color: pack.cardBorder.withValues(alpha: 0.55),
-                              width: 0.5,
-                            ),
+                      MediaQuery.withClampedTextScaling(
+                        maxScaleFactor: 1.15,
+                        child: Container(
+                          constraints: const BoxConstraints(minHeight: 30),
+                          padding: const EdgeInsets.symmetric(
+                            horizontal: 8,
+                            vertical: 4,
                           ),
-                        ),
-                        child: Row(
-                          children: <Widget>[
-                            Icon(
-                              isSecretMode
-                                  ? Icons.add_location_alt_outlined
-                                  : (hasCity
-                                        ? Icons.place_outlined
-                                        : Icons.explore_outlined),
-                              size: 11.5,
-                              color: isSecretMode || hasCity
-                                  ? pack.accent
-                                  : pack.textSecondary,
-                            ),
-                            const SizedBox(width: 4),
-                            Expanded(
-                              child: Text(
-                                labelText,
-                                maxLines: 1,
-                                overflow: TextOverflow.ellipsis,
-                                style: ThemeTypography.metaStyle(
-                                  color: isSecretMode
-                                      ? pack.accent
-                                      : pack.textPrimary,
-                                  fontSize: 10.8,
-                                  fontWeight: FontWeight.w500,
-                                ),
+                          decoration: BoxDecoration(
+                            color: pack.cardSurface,
+                            border: Border(
+                              top: BorderSide(
+                                color: pack.cardBorder.withValues(alpha: 0.55),
+                                width: 0.5,
                               ),
                             ),
-                          ],
+                          ),
+                          child: Row(
+                            children: <Widget>[
+                              Icon(
+                                isSecretMode
+                                    ? Icons.add_location_alt_outlined
+                                    : (hasCity
+                                          ? Icons.place_outlined
+                                          : Icons.explore_outlined),
+                                size: 11.5,
+                                color: isSecretMode || hasCity
+                                    ? pack.accent
+                                    : pack.textSecondary,
+                              ),
+                              const SizedBox(width: 4),
+                              Expanded(
+                                child: Text(
+                                  labelText,
+                                  maxLines: 1,
+                                  overflow: TextOverflow.ellipsis,
+                                  style: ThemeTypography.metaStyle(
+                                    color: isSecretMode
+                                        ? pack.accent
+                                        : pack.textPrimary,
+                                    fontSize: 10.8,
+                                    fontWeight: FontWeight.w500,
+                                  ),
+                                ),
+                              ),
+                            ],
+                          ),
                         ),
                       ),
                     ],
@@ -2478,7 +2555,9 @@ class _CityPickerBottomSheetState extends State<_CityPickerBottomSheet> {
 
   @override
   Widget build(BuildContext context) {
-    final pack = widget.theme.pack;
+    final AdaptivePhotoTheme activeTheme =
+        GalleryModalSheetScope.themeOf(context) ?? widget.theme;
+    final pack = activeTheme.pack;
     final matches = OfflineGeoCatalog.searchCities(_query, limit: 30);
     final bool isDesktopModal = GalleryModalSheetScope.isDesktopModalOf(
       context,
@@ -2490,7 +2569,7 @@ class _CityPickerBottomSheetState extends State<_CityPickerBottomSheet> {
         Padding(
           padding: const EdgeInsets.fromLTRB(16, 2, 16, 10),
           child: OpticalSurfaceCard(
-            theme: widget.theme,
+            theme: activeTheme,
             borderRadius: 12,
             elevation: 0.15,
             color: pack.canvasBase,
@@ -2585,7 +2664,7 @@ class _CityPickerBottomSheetState extends State<_CityPickerBottomSheet> {
       return content;
     }
     return KeyboardAwareSheetWrapper(
-      theme: widget.theme,
+      theme: activeTheme,
       child: content,
     );
   }

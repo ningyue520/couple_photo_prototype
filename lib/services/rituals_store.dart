@@ -6,6 +6,7 @@ import 'package:flutter/services.dart';
 import '../data/love_bucket_list_catalog.dart';
 import '../models/bucket_list_model.dart';
 import '../models/rituals_model.dart';
+import '../models/text_highlight_span.dart';
 import '../models/time_capsule_model.dart';
 import '../models/voice_note_model.dart';
 import '../utils/background_json_codec.dart';
@@ -42,6 +43,7 @@ class RitualsStore extends ChangeNotifier {
   RitualsState _state = const RitualsState();
   bool _loaded = false;
   bool _disposed = false;
+  bool _loadCorrupted = false;
   bool _storageFrozen = false;
   bool _pendingWriteWhileFrozen = false;
   int _version = 0;
@@ -52,6 +54,7 @@ class RitualsStore extends ChangeNotifier {
   Timer? _debounce;
 
   bool get isLoaded => _loaded;
+  bool get isLoadCorrupted => _loadCorrupted;
   bool get isStorageFrozen => _storageFrozen;
   RitualsState get state => _state;
   WidgetPreference get widgetPreference => _state.widgetPreference;
@@ -629,6 +632,10 @@ class RitualsStore extends ChangeNotifier {
     if (idx < 0) return null;
     final target = list[idx];
     if (target.isOpened) return target;
+    if (target.hasSealedCiphertext &&
+        (resolvedBody == null || resolvedBody.trim().isEmpty)) {
+      return null;
+    }
     final openedAtMs = (now ?? DateTime.now()).millisecondsSinceEpoch;
     final updated = target.copyWith(
       body: resolvedBody ?? target.body,
@@ -639,6 +646,46 @@ class RitualsStore extends ChangeNotifier {
     list[idx] = updated;
     await _updateTimeCapsules(list, libraryStore: libraryStore);
     return updated;
+  }
+
+  /// 更新指定时光胶囊信正文的莫兰迪选字高亮区间并原子落盘（重启完整恢复）。
+  ///
+  /// 严禁对未启封或仍处于密文封装态的胶囊写入高亮，防止正文长度侧信道或空壳正文清零；
+  /// 仅在确认磁盘持久化成功后返回 `true`，失败、冻结或读取损坏态绝不谎报成功。
+  Future<bool> updateCapsuleHighlights(
+    String capsuleId,
+    List<TextHighlightSpan> highlights,
+  ) async {
+    if (_disposed || _loadCorrupted || _storageFrozen) return false;
+    final cleanId = capsuleId.trim();
+    if (cleanId.isEmpty) return false;
+    final list = List<TimeCapsuleEntry>.of(_state.parsedTimeCapsules);
+    final idx = list.indexWhere((c) => c.id == cleanId);
+    if (idx < 0) return false;
+    final target = list[idx];
+    if (target.isSealed || target.hasSealedCiphertext) return false;
+    final normalized = TextHighlightSpan.normalizeForText(
+      highlights,
+      target.body,
+    );
+    if (listEquals(target.highlights, normalized)) {
+      if (_persistedVersion >= _version) {
+        return true;
+      }
+      final targetVersion = _version;
+      await flushChanges();
+      return !_disposed &&
+          !_loadCorrupted &&
+          !_storageFrozen &&
+          _persistedVersion >= targetVersion;
+    }
+    final targetVersion = _version + 1;
+    list[idx] = target.copyWith(highlights: normalized);
+    await _updateTimeCapsules(list);
+    return !_disposed &&
+        !_loadCorrupted &&
+        !_storageFrozen &&
+        _persistedVersion >= targetVersion;
   }
 
   /// 删除指定时光胶囊信，并在对应语音文件不再被其他胶囊或外部引用时安全清理。
@@ -698,6 +745,7 @@ class RitualsStore extends ChangeNotifier {
       isFromPartner: true,
       status: TimeCapsuleStatus.sealed,
       clearOpenedAt: true,
+      highlights: const <TextHighlightSpan>[],
     );
     final dupIdx = existing.indexWhere((c) => c.id == sanitized.id);
     if (dupIdx >= 0) {
@@ -874,7 +922,7 @@ class RitualsStore extends ChangeNotifier {
   void exitStorageFreeze() {
     if (!_storageFrozen) return;
     _storageFrozen = false;
-    if (_disposed) return;
+    if (_disposed || _loadCorrupted) return;
     if (_pendingWriteWhileFrozen || _persistedVersion < _version) {
       _pendingWriteWhileFrozen = false;
       _scheduleWrite();
@@ -899,6 +947,7 @@ class RitualsStore extends ChangeNotifier {
     }
     _storageFrozen = false;
     _pendingWriteWhileFrozen = false;
+    _loadCorrupted = false;
     _version = 0;
     _persistedVersion = 0;
     _state = const RitualsState();
@@ -931,11 +980,23 @@ class RitualsStore extends ChangeNotifier {
     if (raw != null && raw.trim().isNotEmpty) {
       try {
         final decoded = await BackgroundJsonCodec.decode(raw);
+        if (decoded is! Map) {
+          throw const FormatException('Invalid rituals state root');
+        }
         _state = RitualsState.fromJson(decoded);
+        _loadCorrupted = false;
       } catch (_) {
-        // 损坏或旧残片时安全回落默认态，不阻断启动
+        // 损坏或旧残片时安全回落默认态不阻断启动，同时标记损坏态阻断自动覆盖写盘
+        DiagnosticLogService.instance.record(
+          module: 'rituals_store',
+          action: 'read',
+          code: 'corrupted_json',
+        );
+        _loadCorrupted = true;
         _state = const RitualsState();
       }
+    } else {
+      _loadCorrupted = false;
     }
     _loaded = true;
     if (!_disposed) {
@@ -988,7 +1049,7 @@ class RitualsStore extends ChangeNotifier {
   }
 
   void _scheduleWrite() {
-    if (_disposed) return;
+    if (_disposed || _loadCorrupted) return;
     _debounce?.cancel();
     _debounce = null;
     if (_storageFrozen) {
@@ -1001,10 +1062,11 @@ class RitualsStore extends ChangeNotifier {
     });
   }
 
-  /// 立即冲刷全部未落盘的仪式感配置到 `rituals_state.json`。
+  /// 立即冲刷全部未落盘的仪式感配置到 `rituals_state.json`（全链路单飞保护，杜绝并发双写）。
   Future<void> flushChanges() async {
     _debounce?.cancel();
     _debounce = null;
+    if (_disposed || _loadCorrupted) return;
     if (_storageFrozen) {
       if (_persistedVersion < _version) {
         _pendingWriteWhileFrozen = true;
@@ -1012,6 +1074,7 @@ class RitualsStore extends ChangeNotifier {
       return;
     }
     while (_persistedVersion < _version) {
+      if (_disposed || _loadCorrupted) break;
       if (_storageFrozen) {
         _pendingWriteWhileFrozen = true;
         break;
@@ -1026,35 +1089,48 @@ class RitualsStore extends ChangeNotifier {
         continue;
       }
       final targetVersion = _version;
-      final String payload;
-      try {
-        final snapshotJson = _state.toJson();
-        final complexity =
-            _state.timeCapsules.length * 4 +
-            ((_state.bucketList?['completions'] is Map)
-                ? (_state.bucketList!['completions'] as Map).length * 2
-                : 0);
-        payload = await BackgroundJsonCodec.encode(
-          snapshotJson,
-          complexityHint: complexity,
-        );
-      } catch (_) {
-        break;
-      }
-      if (_disposed || _storageFrozen) break;
-      if (_version != targetVersion) {
-        continue;
-      }
-      final writeTask = _writeRaw(payload, targetVersion);
+      final writeTask = _encodeAndWrite(targetVersion);
       _writeFuture = writeTask;
-      final ok = await writeTask;
-      if (identical(_writeFuture, writeTask)) {
-        _writeFuture = null;
+      final bool ok;
+      try {
+        ok = await writeTask;
+      } finally {
+        if (identical(_writeFuture, writeTask)) {
+          _writeFuture = null;
+        }
       }
       if (!ok) {
         break;
       }
     }
+  }
+
+  Future<bool> _encodeAndWrite(int targetVersion) async {
+    final String payload;
+    try {
+      final snapshotJson = _state.toJson();
+      final complexity =
+          _state.timeCapsules.length * 4 +
+          ((_state.bucketList?['completions'] is Map)
+              ? (_state.bucketList!['completions'] as Map).length * 2
+              : 0);
+      payload = await BackgroundJsonCodec.encode(
+        snapshotJson,
+        complexityHint: complexity,
+      );
+    } catch (_) {
+      return false;
+    }
+    if (_disposed || _loadCorrupted) return false;
+    if (_storageFrozen) {
+      _pendingWriteWhileFrozen = true;
+      return false;
+    }
+    if (_version != targetVersion) {
+      // 编码期间产生新版本，跳过陈旧载荷令外层循环继续冲刷最新版本
+      return true;
+    }
+    return _writeRaw(payload, targetVersion);
   }
 
   Future<bool> _writeRaw(String content, int version) async {
@@ -1074,13 +1150,15 @@ class RitualsStore extends ChangeNotifier {
       }
       if (result is Map) {
         final ok = result['ok'] == true;
-        if (ok) {
+        if (ok && version <= _version && version > _persistedVersion) {
           _persistedVersion = version;
         }
         return ok;
       }
       if (result == true) {
-        _persistedVersion = version;
+        if (version <= _version && version > _persistedVersion) {
+          _persistedVersion = version;
+        }
         return true;
       }
       return false;
@@ -1245,15 +1323,8 @@ class RitualsStore extends ChangeNotifier {
   static bool _isPublicSafePhotoPath(String path) {
     final trimmed = path.trim();
     if (trimmed.isEmpty) return false;
-    final normalized = trimmed.replaceAll('\\', '/').toLowerCase();
-    // 严禁任何私密暗室加密路径进入小组件快照或公开胶囊
-    if (normalized.contains('/private_vault/') ||
-        normalized.contains('/vault_media/') ||
-        normalized.contains('/vault_thumbs/') ||
-        normalized.endsWith('.wyv')) {
-      return false;
-    }
-    return true;
+    // 统一复用暗室与路径穿越守卫，严格拦截 .wyv/.wyvm/.withyou、暗室/暂存/恢复相对及绝对路径与 .. 穿越
+    return !TimeCapsuleEntry.isForbiddenVaultPath(trimmed);
   }
 
   /// 从 [libraryStore] 同步脱敏小组件快照并刷新离线纪念日与时光胶囊到期提醒调度。

@@ -1137,9 +1137,10 @@ internal object VaultCryptoEngine {
     }
 
     /**
-     * 伪装模式下修改当前密码（P1-1 无破绽双轨）：
+     * 伪装模式下修改当前密码（P1-1 无破绽双轨 + P0-N15 无预言机信息隔离）：
      * 仅验证当前伪装密码并重封同一个原 `decoyDek`，绝不触碰主密码/主 DEK/生物识别，
-     * 且新密码若碰撞主密码则返回泛化错误码不泄露双轨存在。
+     * 也绝不探测 `header.primary` 是否与新密码碰撞（彻底消除无冷却主密码探测预言机）；
+     * 伪装空间与主空间严格信息隔离，且 [verifyPinAndUnlock] 始终优先校验主密码，绝不暴露双轨存在。
      */
     fun changeDecoyPinInDecoyMode(
         header: VaultHeaderData,

@@ -16,6 +16,7 @@
 -keep class com.withyou.couple_photo_prototype.VaultTransferJournalEngine { *; }
 -keep class com.withyou.couple_photo_prototype.VaultTransferJournalEngine$** { *; }
 -keep class com.withyou.couple_photo_prototype.VaultSecurityController { *; }
+-keep class com.withyou.couple_photo_prototype.VaultSecurityController$** { *; }
 -keep class com.withyou.couple_photo_prototype.Wye1CryptoStream { *; }
 -keep class com.withyou.couple_photo_prototype.Wye1CryptoStream$** { *; }
 -keep class com.withyou.couple_photo_prototype.BackupArchiveEngine { *; }
@@ -52,6 +53,7 @@
 -keep class com.withyou.couple_photo_prototype.WithYouWidgetRenderer { *; }
 -keep class com.withyou.couple_photo_prototype.StorageMaintenanceGate { *; }
 -keep class com.withyou.couple_photo_prototype.LibraryStateDb { *; }
+-keep class com.withyou.couple_photo_prototype.LibraryStateDb$** { *; }
 -keep class com.withyou.couple_photo_prototype.LibraryStateWalSpec { *; }
 -keep class com.withyou.couple_photo_prototype.HapticCompositionEngine { *; }
 -keep class com.withyou.couple_photo_prototype.HapticCueCatalog { *; }

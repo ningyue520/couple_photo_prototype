@@ -1724,6 +1724,7 @@ class LanSyncServerController(
 
     fun setUnboundSpaceHashes(hashes: Collection<String>) {
         val preservedKeys = HashMap<String, ByteArray>()
+        val activeTombstones = HashSet<String>()
         synchronized(unboundLock) {
             for ((k, v) in unboundTombstones) {
                 if (v != null && v.isNotEmpty()) {
@@ -1736,21 +1737,57 @@ class LanSyncServerController(
                 if (!LanSyncProtocolSpec.isSafePeerId(clean)) continue
                 val existingKey = preservedKeys.remove(clean)
                 unboundTombstones[clean] = existingKey
+                activeTombstones.add(clean)
             }
         }
         for (leftover in preservedKeys.values) {
             Arrays.fill(leftover, 0.toByte())
         }
+        if (activeTombstones.isNotEmpty()) {
+            evictSessionsMatchingTombstones(activeTombstones)
+        }
     }
 
     fun setUnboundSpaceTombstones(tombstones: Map<String, ByteArray?>) {
+        val activeTombstones = HashSet<String>()
         synchronized(unboundLock) {
             clearUnboundTombstonesLocked()
             for ((rawHash, rawKey) in tombstones) {
                 val clean = rawHash.trim()
                 if (!LanSyncProtocolSpec.isSafePeerId(clean)) continue
                 unboundTombstones[clean] = rawKey?.takeIf { it.isNotEmpty() }?.copyOf()
+                activeTombstones.add(clean)
             }
+        }
+        if (activeTombstones.isNotEmpty()) {
+            evictSessionsMatchingTombstones(activeTombstones)
+        }
+    }
+
+    private fun evictSessionsMatchingTombstones(tombstoneHashes: Set<String>) {
+        if (tombstoneHashes.isEmpty()) return
+        val evictExpected = synchronized(lifecycleLock) {
+            val currentExpected = expectedSpaceIdHash
+            if (currentExpected.isNotEmpty() &&
+                tombstoneHashes.any { constantTimeAsciiEquals(currentExpected, it) }
+            ) {
+                expectedSpaceIdHash = ""
+                true
+            } else {
+                false
+            }
+        }
+        val toClose = ArrayList<PeerSession>()
+        for (session in sessions.values) {
+            if (evictExpected ||
+                (session.spaceIdHash.isNotEmpty() &&
+                    tombstoneHashes.any { constantTimeAsciiEquals(session.spaceIdHash, it) })
+            ) {
+                toClose.add(session)
+            }
+        }
+        for (session in toClose) {
+            removeAndNotifyDisconnect(session)
         }
     }
 
@@ -1982,6 +2019,7 @@ class LanSyncServerController(
         remotePeerIdHint: String? = null,
         spaceIdHash: String = "",
         unbindKey: ByteArray? = null,
+        pairingToken: String = "",
     ): String {
         if (closed.get()) {
             throw IOException("LanSyncServerController has been closed")
@@ -1993,6 +2031,10 @@ class LanSyncServerController(
         require(LanSyncProtocolSpec.isSafePeerId(localPeerId)) { "Unsafe localPeerId" }
         if (remotePeerIdHint != null) {
             require(LanSyncProtocolSpec.isSafePeerId(remotePeerIdHint)) { "Unsafe remotePeerIdHint" }
+        }
+        val cleanPairingToken = pairingToken.trim()
+        if (cleanPairingToken.isNotEmpty()) {
+            require(LanSyncProtocolSpec.isSafePeerId(cleanPairingToken)) { "Unsafe pairingToken" }
         }
 
         val cleanHost = host.trim().removePrefix("[").removeSuffix("]")
@@ -2012,7 +2054,7 @@ class LanSyncServerController(
                 clientKey = clientKey,
                 peerId = localPeerId,
                 spaceIdHash = spaceIdHash,
-                pairingToken = expectedPairingToken,
+                pairingToken = cleanPairingToken,
             )
             val requestBytes = requestText.toByteArray(StandardCharsets.US_ASCII)
             val output = socket.getOutputStream()
@@ -2254,6 +2296,7 @@ class LanSyncServerController(
             serverSocket = null
             boundHost = null
             boundPort = 0
+            expectedPairingToken = ""
             active = ArrayList(sessions.values)
             sessions.clear()
             pendingNsdResolves.clear()
@@ -2417,17 +2460,60 @@ class LanSyncServerController(
                 return
             }
 
+            // 在 lifecycleLock 内原子完成空间/墓碑复检 + 409 防顶替冲突检查 + 会话占位，杜绝无锁 TOCTOU 竞态
+            val output = socket.getOutputStream()
+            val candidateSession = PeerSession(
+                sessionKey = buildSessionKey(handshake.peerId, isClientRole = false),
+                peerId = handshake.peerId,
+                remoteHost = remoteHost!!,
+                spaceIdHash = handshake.spaceIdHash,
+                socket = socket,
+                output = output,
+                isClientRole = false,
+            )
             val tombstoneHashesSnapshot = getUnboundSpaceHashesSnapshot()
-            when (
-                LanSyncProtocolSpec.evaluateInboundSpaceAuthorization(
-                    expectedSpaceIdHash = expectedSpaceIdHash,
-                    actualSpaceIdHash = handshake.spaceIdHash,
-                    unboundSpaceHashes = tombstoneHashesSnapshot,
-                    requireExpectedSpaceHash = true,
-                    expectedPairingToken = expectedPairingToken,
-                    actualPairingToken = handshake.pairingToken,
-                )
-            ) {
+            var authOutcome: LanSyncProtocolSpec.HandshakeAuthDecision =
+                LanSyncProtocolSpec.HandshakeAuthDecision.AUTHORIZED
+            var conflictDetected = false
+            var serverStopped = false
+            var registered = false
+
+            synchronized(lifecycleLock) {
+                if (!running.get() || closed.get()) {
+                    serverStopped = true
+                } else {
+                    authOutcome = LanSyncProtocolSpec.evaluateInboundSpaceAuthorization(
+                        expectedSpaceIdHash = expectedSpaceIdHash,
+                        actualSpaceIdHash = handshake.spaceIdHash,
+                        unboundSpaceHashes = tombstoneHashesSnapshot,
+                        requireExpectedSpaceHash = true,
+                        expectedPairingToken = expectedPairingToken,
+                        actualPairingToken = handshake.pairingToken,
+                    )
+                    if (authOutcome == LanSyncProtocolSpec.HandshakeAuthDecision.AUTHORIZED) {
+                        val existingSamePeerInbound = sessions.values.filter {
+                            it.peerId == handshake.peerId && !it.isClientRole && it.isAlive()
+                        }
+                        val hasDifferentHostConflict = existingSamePeerInbound.any { it.remoteHost != remoteHost }
+                        if (hasDifferentHostConflict || existingSamePeerInbound.size >= MAX_INBOUND_PER_PEER) {
+                            conflictDetected = true
+                        } else {
+                            val previous = sessions.put(candidateSession.sessionKey, candidateSession)
+                            if (previous != null && previous !== candidateSession) {
+                                previous.closeQuietly()
+                            }
+                            registered = true
+                        }
+                    }
+                }
+            }
+
+            if (serverStopped) {
+                runCatching { socket.close() }
+                return
+            }
+
+            when (authOutcome) {
                 LanSyncProtocolSpec.HandshakeAuthDecision.SPACE_UNBOUND_410 -> {
                     val unbindKey = findUnboundTombstoneKeyCopy(handshake.spaceIdHash)
                     val proofHex = try {
@@ -2446,8 +2532,8 @@ class LanSyncServerController(
                     val gone = LanSyncProtocolSpec.buildSpaceUnboundHandshakeResponse(proofHex)
                         .toByteArray(StandardCharsets.US_ASCII)
                     runCatching {
-                        socket.getOutputStream().write(gone)
-                        socket.getOutputStream().flush()
+                        output.write(gone)
+                        output.flush()
                         recordTraffic(sent = gone.size.toLong(), received = 0L)
                     }
                     runCatching { socket.close() }
@@ -2457,8 +2543,8 @@ class LanSyncServerController(
                     val forbidden = LanSyncProtocolSpec.buildForbiddenHandshakeResponse()
                         .toByteArray(StandardCharsets.US_ASCII)
                     runCatching {
-                        socket.getOutputStream().write(forbidden)
-                        socket.getOutputStream().flush()
+                        output.write(forbidden)
+                        output.flush()
                         recordTraffic(sent = forbidden.size.toLong(), received = 0L)
                     }
                     runCatching { socket.close() }
@@ -2467,48 +2553,36 @@ class LanSyncServerController(
                 LanSyncProtocolSpec.HandshakeAuthDecision.AUTHORIZED -> Unit
             }
 
-            // 防重复 X-WithYou-Peer 顶替已有活跃伴侣会话：跨源冲突或同源过多入站一律返回 409 Conflict
-            val existingSamePeerInbound = sessions.values.filter {
-                it.peerId == handshake.peerId && !it.isClientRole && it.isAlive()
-            }
-            val hasDifferentHostConflict = existingSamePeerInbound.any { it.remoteHost != remoteHost }
-            if (hasDifferentHostConflict || existingSamePeerInbound.size >= MAX_INBOUND_PER_PEER) {
+            if (conflictDetected || !registered) {
                 val conflict = LanSyncProtocolSpec.buildConflictHandshakeResponse()
                     .toByteArray(StandardCharsets.US_ASCII)
                 runCatching {
-                    socket.getOutputStream().write(conflict)
-                    socket.getOutputStream().flush()
+                    output.write(conflict)
+                    output.flush()
                     recordTraffic(sent = conflict.size.toLong(), received = 0L)
                 }
                 runCatching { socket.close() }
                 return
             }
 
-            val responseBytes = LanSyncProtocolSpec.buildServerHandshakeResponse(
-                secWebSocketKey = handshake.clientKey,
-                serverPeerId = localPeerId,
-            ).toByteArray(StandardCharsets.US_ASCII)
-            val output = socket.getOutputStream()
-            output.write(responseBytes)
-            output.flush()
-            recordTraffic(sent = responseBytes.size.toLong(), received = 0L)
-
-            socket.soTimeout = IDLE_READ_TIMEOUT_MS
-            val session = PeerSession(
-                sessionKey = buildSessionKey(handshake.peerId, isClientRole = false),
-                peerId = handshake.peerId,
-                remoteHost = remoteHost!!,
-                spaceIdHash = handshake.spaceIdHash,
-                socket = socket,
-                output = output,
-                isClientRole = false,
-            )
-            if (!registerSession(session)) {
-                return
+            try {
+                val responseBytes = LanSyncProtocolSpec.buildServerHandshakeResponse(
+                    secWebSocketKey = handshake.clientKey,
+                    serverPeerId = localPeerId,
+                ).toByteArray(StandardCharsets.US_ASCII)
+                output.write(responseBytes)
+                output.flush()
+                recordTraffic(sent = responseBytes.size.toLong(), received = 0L)
+                socket.soTimeout = IDLE_READ_TIMEOUT_MS
+            } catch (writeErr: Throwable) {
+                sessions.remove(candidateSession.sessionKey, candidateSession)
+                candidateSession.closeQuietly()
+                throw writeErr
             }
+
             releasePreAuthSlot()
-            runCatching { onPeerConnectedListener?.invoke(session.peerId, session.remoteHost, true) }
-            readFrameLoop(session, bufferedInput)
+            runCatching { onPeerConnectedListener?.invoke(candidateSession.peerId, candidateSession.remoteHost, true) }
+            readFrameLoop(candidateSession, bufferedInput)
         } catch (_: Throwable) {
             runCatching { socket.close() }
         } finally {
@@ -2714,10 +2788,8 @@ class LanSyncServerController(
                     exact.add(session)
                 }
             }
-            if (exact.isNotEmpty()) {
-                exact.sortWith(byRecent)
-                return exact
-            }
+            exact.sortWith(byRecent)
+            return exact
         }
         val inboundFallbacks = ArrayList<PeerSession>(4)
         val outboundFallbacks = ArrayList<PeerSession>(4)
@@ -3037,12 +3109,12 @@ class LanSyncServerController(
         private const val IO_BUFFER_BYTES = 16 * 1024
         private const val INITIAL_FRAGMENT_BUFFER_BYTES = 4 * 1024
         private const val FRAGMENT_BUFFER_SHRINK_THRESHOLD_BYTES = 256 * 1024
-        // 与 allowCoreThreadTimeOut(true) 配合，使 acceptLoop / readFrameLoop 等长驻阻塞任务
-        // 不会占满 core 线程而把新入站 handleInboundClient 饿死在有界队列中，同时严守 12 线程上限。
-        private const val IO_MAX_POOL_SIZE = 12
+        // 对齐并发长驻阻塞任务上限（1 accept + 16 会话读循环 + 8 预认证 + 4 NSD 解析 + 3 关帧缓冲 = 32），
+        // 配合 allowCoreThreadTimeOut(true) 空闲自动零线程回收，彻底消除队列饿死风险。
+        private const val IO_MAX_POOL_SIZE = 32
         private const val IO_CORE_POOL_SIZE = IO_MAX_POOL_SIZE
         private const val IO_KEEP_ALIVE_SECONDS = 30L
-        private const val IO_QUEUE_CAPACITY = 64
+        private const val IO_QUEUE_CAPACITY = 32
         private const val MAX_CONCURRENT_PEERS = 8
         private const val MAX_PRE_AUTH_CONNECTIONS = 8
         private const val MAX_INBOUND_PER_PEER = 2

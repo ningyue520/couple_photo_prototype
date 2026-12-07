@@ -91,6 +91,7 @@ class _CoupleSyncCenterPageState extends State<CoupleSyncCenterPage> {
   String _localLanHost = '';
   int _localLanPort = 0;
   bool _localLanServerRunning = false;
+  late bool _wasPaired;
   String? _lastConsistencyReport;
 
   bool get _isChannelBusy => _connecting || _syncingNow || _disconnecting;
@@ -107,8 +108,26 @@ class _CoupleSyncCenterPageState extends State<CoupleSyncCenterPage> {
     _cloudUrlCtrl = TextEditingController();
     _cloudTokenCtrl = TextEditingController();
 
+    _wasPaired = widget.store.isPaired;
     _hydratingFormFromStore();
+    widget.store.addListener(_onStoreChanged);
     unawaited(_refreshLocalLanAddress());
+  }
+
+  void _onStoreChanged() {
+    if (!mounted) return;
+    final bool nowPaired = widget.store.isPaired;
+    if (_wasPaired && !nowPaired) {
+      _wasPaired = false;
+      setState(() {
+        _localLanServerRunning = false;
+        _localLanPort = 0;
+      });
+      unawaited(_refreshLocalLanAddress());
+    } else if (!_wasPaired && nowPaired) {
+      _wasPaired = true;
+      unawaited(_refreshLocalLanAddress());
+    }
   }
 
   void _hydratingFormFromStore() {
@@ -174,6 +193,9 @@ class _CoupleSyncCenterPageState extends State<CoupleSyncCenterPage> {
         oldWidget.localLanHostHint != widget.localLanHostHint ||
         oldWidget.localLanPortHint != widget.localLanPortHint;
     if (storeChanged) {
+      oldWidget.store.removeListener(_onStoreChanged);
+      widget.store.addListener(_onStoreChanged);
+      _wasPaired = widget.store.isPaired;
       _lanError = null;
       _webdavError = null;
       _cloudError = null;
@@ -198,11 +220,12 @@ class _CoupleSyncCenterPageState extends State<CoupleSyncCenterPage> {
     _loadingLocalLan = true;
     try {
       final info = await widget.store.queryLocalLanAddress();
+      final bool isPaired = widget.store.isPaired;
       final active = widget.store.activeTransport;
       String resolvedHost = info.host.trim();
-      int resolvedPort = info.port;
-      bool running = info.serverRunning;
-      if (active is LanRealtimeTransport) {
+      int resolvedPort = isPaired ? info.port : 0;
+      bool running = isPaired && info.serverRunning;
+      if (isPaired && active is LanRealtimeTransport) {
         if (resolvedHost.isEmpty &&
             (active.boundHost?.trim().isNotEmpty ?? false)) {
           resolvedHost = active.boundHost!.trim();
@@ -210,12 +233,14 @@ class _CoupleSyncCenterPageState extends State<CoupleSyncCenterPage> {
         if (resolvedPort <= 0 && active.boundPort > 0) {
           resolvedPort = active.boundPort;
         }
-        running = running || active.isServerRunning;
+        running = active.isServerRunning;
+      } else if (isPaired && active != null) {
+        running = false;
       }
       if (resolvedHost.isEmpty && widget.localLanHostHint.trim().isNotEmpty) {
         resolvedHost = widget.localLanHostHint.trim();
       }
-      if (resolvedPort <= 0 && widget.localLanPortHint >= 1024) {
+      if (isPaired && resolvedPort <= 0 && widget.localLanPortHint >= 1024) {
         resolvedPort = widget.localLanPortHint;
       }
       if (!mounted) return;
@@ -316,16 +341,23 @@ class _CoupleSyncCenterPageState extends State<CoupleSyncCenterPage> {
         final qrSpaceId = uri.pathSegments.isNotEmpty
             ? uri.pathSegments.first.trim()
             : '';
-        if (isPaired &&
-            qrSpaceId.isNotEmpty &&
-            currentSpaceId.isNotEmpty &&
-            qrSpaceId != currentSpaceId) {
-          return (
-            host: '',
-            port: 0,
-            blockedByExclusiveLock: true,
-            blockedReason: '该局域网连接码属于其他双人空间，已触发 1v1 排他绑定保护拦截',
-          );
+        if (isPaired) {
+          if (qrSpaceId.isEmpty) {
+            return (
+              host: '',
+              port: 0,
+              blockedByExclusiveLock: true,
+              blockedReason: '该局域网连接码缺少空间标识，为守护当前 1v1 绑定安全已拒绝连接',
+            );
+          }
+          if (currentSpaceId.isNotEmpty && qrSpaceId != currentSpaceId) {
+            return (
+              host: '',
+              port: 0,
+              blockedByExclusiveLock: true,
+              blockedReason: '该局域网连接码属于其他双人空间，已触发 1v1 排他绑定保护拦截',
+            );
+          }
         }
         return (
           host: host,
@@ -402,6 +434,7 @@ class _CoupleSyncCenterPageState extends State<CoupleSyncCenterPage> {
       if (host.isNotEmpty &&
           receipt.lanPort >= 1024 &&
           receipt.lanPort <= 65535 &&
+          isPaired &&
           LanAddressGuard.isAllowedLanAddress(host)) {
         return (
           host: host,
@@ -413,7 +446,7 @@ class _CoupleSyncCenterPageState extends State<CoupleSyncCenterPage> {
       return null;
     }
 
-    // 3. 兼容直接 host:port 格式
+    // 3. 兼容直接 host:port 格式（已配对态缺少 spaceId 校验，严禁覆盖当前伴侣通道）
     final colonIdx = trimmed.lastIndexOf(':');
     if (colonIdx > 0 && colonIdx < trimmed.length - 1) {
       final candidateHost = trimmed.substring(0, colonIdx).trim();
@@ -422,6 +455,14 @@ class _CoupleSyncCenterPageState extends State<CoupleSyncCenterPage> {
           candidatePort >= 1024 &&
           candidatePort <= 65535 &&
           LanAddressGuard.isAllowedLanAddress(candidateHost)) {
+        if (isPaired) {
+          return (
+            host: '',
+            port: 0,
+            blockedByExclusiveLock: true,
+            blockedReason: '已配对状态下请扫描携带当前空间标识的伴侣局域网二维码，拒绝未验证空间的裸地址覆盖',
+          );
+        }
         return (
           host: candidateHost,
           port: candidatePort,
@@ -502,6 +543,7 @@ class _CoupleSyncCenterPageState extends State<CoupleSyncCenterPage> {
 
   @override
   void dispose() {
+    widget.store.removeListener(_onStoreChanged);
     _lanHostCtrl.dispose();
     _lanPortCtrl.dispose();
     _webdavUrlCtrl.dispose();
@@ -932,6 +974,13 @@ class _CoupleSyncCenterPageState extends State<CoupleSyncCenterPage> {
     unawaited(HapticsService.instance.trigger(HapticCue.magneticSnap));
     try {
       final bool unbound = await widget.store.confirmPendingUnverifiedUnbind();
+      if (unbound && mounted) {
+        setState(() {
+          _localLanServerRunning = false;
+          _localLanPort = 0;
+        });
+      }
+      await _refreshLocalLanAddress();
       if (!mounted) return;
       GlassToast.show(
         context,
@@ -957,6 +1006,7 @@ class _CoupleSyncCenterPageState extends State<CoupleSyncCenterPage> {
       'solo_offline_zero_network' => '单人 0 外联休眠中',
       'no_transport_attached' => '尚未挂载同步通道',
       'partner_unbound' => '对方已解除双人绑定',
+      'unverified_unbind_signal' => '收到未验签远端解绑信号，同步已暂停待人工核实',
       'sync_in_progress' => '上一轮同步仍在进行',
       _ => '未挂载可用通道',
     };
@@ -983,6 +1033,9 @@ class _CoupleSyncCenterPageState extends State<CoupleSyncCenterPage> {
       if (summary.skippedReason == 'partner_unbound') {
         text = '检测到伴侣已解除双人绑定，全部本地回忆已完整保留';
         icon = Icons.favorite_border_rounded;
+      } else if (summary.skippedReason == 'unverified_unbind_signal') {
+        text = '收到未验签的远端解绑信号，同步已暂停，请先在上方提示卡人工核实';
+        icon = Icons.gpp_maybe_outlined;
       } else if (summary.errorMessage != null &&
           summary.errorMessage!.trim().isNotEmpty) {
         text = '同步暂未成功：通道或网络不可达，待发记录已安全缓存';
@@ -1106,64 +1159,64 @@ class _CoupleSyncCenterPageState extends State<CoupleSyncCenterPage> {
     );
   }
 
-  Widget _buildSyncNowPill({required double fontSize}) {
+  Widget _buildSyncNowPill({
+    required double fontSize,
+    double maxWidth = 148,
+  }) {
     final space = widget.store.space;
     final bool busy = _isChannelBusy;
     final String label = space.isPaired
         ? (_syncingNow ? '同步中' : (_connecting ? '连接中' : '立即同步'))
         : '0 外联休眠';
-    return Flexible(
-      flex: 0,
-      child: ConstrainedBox(
-        constraints: const BoxConstraints(minHeight: 44, maxWidth: 148),
-        child: Semantics(
-          button: true,
-          enabled: !busy,
-          label: space.isPaired ? '立即执行双向同步' : '单人 0 外联休眠状态',
-          child: SpringPressable(
-            key: const Key('sync_center_sync_now_btn'),
-            onTap: busy ? null : _handleSyncNow,
-            borderRadius: 999,
-            child: Container(
-              constraints: const BoxConstraints(minHeight: 44),
-              padding: const EdgeInsets.symmetric(horizontal: 13, vertical: 9),
-              decoration: BoxDecoration(
-                color: space.isPaired
-                    ? widget.theme.controlActiveBg.withValues(
-                        alpha: busy ? 0.55 : 1.0,
-                      )
-                    : widget.theme.surfaceSecondary,
-                borderRadius: BorderRadius.circular(999),
-              ),
-              child: Row(
-                mainAxisSize: MainAxisSize.min,
-                children: <Widget>[
-                  Icon(
-                    space.isPaired
-                        ? Icons.sync_rounded
-                        : Icons.wifi_off_rounded,
-                    size: 14.5,
-                    color: space.isPaired
-                        ? widget.theme.controlActiveFg
-                        : widget.theme.textSecondary,
-                  ),
-                  const SizedBox(width: 5),
-                  Flexible(
-                    child: Text(
-                      label,
-                      maxLines: 1,
-                      overflow: TextOverflow.ellipsis,
-                      style: ThemeTypography.editorialCaptionStyle(
-                        color: space.isPaired
-                            ? widget.theme.controlActiveFg
-                            : widget.theme.textSecondary,
-                        fontSize: fontSize,
-                        fontWeight: FontWeight.w600,
-                      ),
+    return ConstrainedBox(
+      constraints: BoxConstraints(minHeight: 44, maxWidth: maxWidth),
+      child: Semantics(
+        button: true,
+        enabled: !busy,
+        label: space.isPaired ? '立即执行双向同步' : '单人 0 外联休眠状态',
+        child: SpringPressable(
+          key: const Key('sync_center_sync_now_btn'),
+          onTap: busy ? null : _handleSyncNow,
+          borderRadius: 999,
+          child: Container(
+            constraints: const BoxConstraints(minHeight: 44),
+            padding: const EdgeInsets.symmetric(horizontal: 13, vertical: 9),
+            decoration: BoxDecoration(
+              color: space.isPaired
+                  ? widget.theme.controlActiveBg.withValues(
+                      alpha: busy ? 0.55 : 1.0,
+                    )
+                  : widget.theme.surfaceSecondary,
+              borderRadius: BorderRadius.circular(999),
+            ),
+            child: Row(
+              mainAxisSize: MainAxisSize.min,
+              children: <Widget>[
+                Icon(
+                  space.isPaired
+                      ? Icons.sync_rounded
+                      : Icons.wifi_off_rounded,
+                  size: 14.5,
+                  color: space.isPaired
+                      ? widget.theme.controlActiveFg
+                      : widget.theme.textSecondary,
+                ),
+                const SizedBox(width: 5),
+                Flexible(
+                  child: Text(
+                    label,
+                    maxLines: 1,
+                    overflow: TextOverflow.ellipsis,
+                    style: ThemeTypography.editorialCaptionStyle(
+                      color: space.isPaired
+                          ? widget.theme.controlActiveFg
+                          : widget.theme.textSecondary,
+                      fontSize: fontSize,
+                      fontWeight: FontWeight.w600,
                     ),
                   ),
-                ],
-              ),
+                ),
+              ],
             ),
           ),
         ),
@@ -1174,54 +1227,40 @@ class _CoupleSyncCenterPageState extends State<CoupleSyncCenterPage> {
   Widget _buildEmbeddedActionHeader() {
     return Padding(
       padding: const EdgeInsets.fromLTRB(0, 0, 0, 8),
-      child: Row(
-        children: <Widget>[
-          Expanded(
-            child: Text(
-              '全链路 E2EE 零知识加密 · 暗室物理硬隔离',
-              maxLines: 1,
-              overflow: TextOverflow.ellipsis,
-              style: ThemeTypography.editorialCaptionStyle(
-                color: widget.theme.textSecondary,
-                fontSize: 12,
-              ),
-            ),
-          ),
-          const SizedBox(width: 8),
-          _buildSyncNowPill(fontSize: 11.8),
-        ],
-      ),
-    );
-  }
-
-  Widget _buildTopBar(BuildContext context, AppWindowSpec spec) {
-    return Padding(
-      padding: EdgeInsets.fromLTRB(
-        spec.horizontalPadding,
-        10,
-        spec.horizontalPadding,
-        8,
-      ),
-      child: Row(
-        children: <Widget>[
-          if (Navigator.of(context).canPop()) ...<Widget>[
-            GalleryBackButton(theme: widget.theme),
-            const SizedBox(width: 8),
-          ],
-          Expanded(
-            child: Column(
-              crossAxisAlignment: CrossAxisAlignment.start,
+      child: LayoutBuilder(
+        builder: (hdrCtx, hdrConstraints) {
+          final double textScale = MediaQuery.textScalerOf(hdrCtx).scale(1.0);
+          final bool stackPill =
+              hdrConstraints.maxWidth < 310.0 ||
+              (hdrConstraints.maxWidth < 360.0 && textScale >= 1.35);
+          if (stackPill) {
+            return Column(
+              crossAxisAlignment: CrossAxisAlignment.stretch,
               children: <Widget>[
                 Text(
-                  '同步与流量审计',
-                  maxLines: 1,
+                  '全链路 E2EE 零知识加密 · 暗室物理硬隔离',
+                  maxLines: 2,
                   overflow: TextOverflow.ellipsis,
-                  style: ThemeTypography.titleStyle(
-                    color: widget.theme.textPrimary,
-                    fontSize: 21,
+                  style: ThemeTypography.editorialCaptionStyle(
+                    color: widget.theme.textSecondary,
+                    fontSize: 12,
                   ),
                 ),
-                Text(
+                const SizedBox(height: 6),
+                Align(
+                  alignment: Alignment.centerRight,
+                  child: _buildSyncNowPill(
+                    fontSize: 11.8,
+                    maxWidth: double.infinity,
+                  ),
+                ),
+              ],
+            );
+          }
+          return Row(
+            children: <Widget>[
+              Expanded(
+                child: Text(
                   '全链路 E2EE 零知识加密 · 暗室物理硬隔离',
                   maxLines: 1,
                   overflow: TextOverflow.ellipsis,
@@ -1230,11 +1269,78 @@ class _CoupleSyncCenterPageState extends State<CoupleSyncCenterPage> {
                     fontSize: 12,
                   ),
                 ),
+              ),
+              const SizedBox(width: 8),
+              Flexible(flex: 0, child: _buildSyncNowPill(fontSize: 11.8)),
+            ],
+          );
+        },
+      ),
+    );
+  }
+
+  Widget _buildTopBar(BuildContext context, AppWindowSpec spec) {
+    final double textScale = MediaQuery.textScalerOf(context).scale(1.0);
+    final bool stackActionBelow =
+        spec.width <= 360.0 && textScale >= 1.35;
+    return Padding(
+      padding: EdgeInsets.fromLTRB(
+        spec.horizontalPadding,
+        10,
+        spec.horizontalPadding,
+        8,
+      ),
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.stretch,
+        mainAxisSize: MainAxisSize.min,
+        children: <Widget>[
+          Row(
+            children: <Widget>[
+              if (Navigator.of(context).canPop()) ...<Widget>[
+                GalleryBackButton(theme: widget.theme),
+                const SizedBox(width: 8),
               ],
-            ),
+              Expanded(
+                child: Column(
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  children: <Widget>[
+                    Text(
+                      '同步与流量审计',
+                      maxLines: textScale >= 1.35 ? 2 : 1,
+                      overflow: TextOverflow.ellipsis,
+                      style: ThemeTypography.titleStyle(
+                        color: widget.theme.textPrimary,
+                        fontSize: 21,
+                      ),
+                    ),
+                    Text(
+                      '全链路 E2EE 零知识加密 · 暗室物理硬隔离',
+                      maxLines: textScale >= 1.35 ? 2 : 1,
+                      overflow: TextOverflow.ellipsis,
+                      style: ThemeTypography.editorialCaptionStyle(
+                        color: widget.theme.textSecondary,
+                        fontSize: 12,
+                      ),
+                    ),
+                  ],
+                ),
+              ),
+              if (!stackActionBelow) ...<Widget>[
+                const SizedBox(width: 8),
+                Flexible(flex: 0, child: _buildSyncNowPill(fontSize: 12)),
+              ],
+            ],
           ),
-          const SizedBox(width: 8),
-          _buildSyncNowPill(fontSize: 12),
+          if (stackActionBelow) ...<Widget>[
+            const SizedBox(height: 8),
+            Align(
+              alignment: Alignment.centerRight,
+              child: _buildSyncNowPill(
+                fontSize: 12,
+                maxWidth: double.infinity,
+              ),
+            ),
+          ],
         ],
       ),
     );
@@ -1538,27 +1644,38 @@ class _CoupleSyncCenterPageState extends State<CoupleSyncCenterPage> {
             ),
           ),
           const SizedBox(height: 14),
-          Row(
-            children: <Widget>[
-              Icon(
-                Icons.verified_user_outlined,
-                size: 14,
-                color: widget.theme.textSecondary,
-              ),
-              const SizedBox(width: 6),
-              Expanded(
-                child: Text(
-                  '旧通道已断开 · 已恢复单人 0 字节外联',
-                  maxLines: 1,
-                  overflow: TextOverflow.ellipsis,
-                  style: ThemeTypography.editorialCaptionStyle(
+          LayoutBuilder(
+            builder: (footCtx, footConstraints) {
+              final double textScale = MediaQuery.textScalerOf(
+                footCtx,
+              ).scale(1.0);
+              final bool stackFooter =
+                  footConstraints.maxWidth < 300.0 ||
+                  (footConstraints.maxWidth < 360.0 && textScale >= 1.35);
+
+              final Widget statusRow = Row(
+                children: <Widget>[
+                  Icon(
+                    Icons.verified_user_outlined,
+                    size: 14,
                     color: widget.theme.textSecondary,
-                    fontSize: 11.4,
                   ),
-                ),
-              ),
-              const SizedBox(width: 10),
-              Semantics(
+                  const SizedBox(width: 6),
+                  Expanded(
+                    child: Text(
+                      '旧通道已断开 · 已恢复单人 0 字节外联',
+                      maxLines: stackFooter ? 2 : 1,
+                      overflow: TextOverflow.ellipsis,
+                      style: ThemeTypography.editorialCaptionStyle(
+                        color: widget.theme.textSecondary,
+                        fontSize: 11.4,
+                      ),
+                    ),
+                  ),
+                ],
+              );
+
+              final Widget ackBtn = Semantics(
                 button: true,
                 label: '确认已知晓对方解除双人绑定',
                 child: SpringPressable(
@@ -1586,6 +1703,8 @@ class _CoupleSyncCenterPageState extends State<CoupleSyncCenterPage> {
                     ),
                     child: Text(
                       '知道了',
+                      maxLines: 1,
+                      overflow: TextOverflow.ellipsis,
                       style: ThemeTypography.editorialCaptionStyle(
                         color: widget.theme.controlActiveFg,
                         fontSize: 12,
@@ -1594,8 +1713,26 @@ class _CoupleSyncCenterPageState extends State<CoupleSyncCenterPage> {
                     ),
                   ),
                 ),
-              ),
-            ],
+              );
+
+              if (stackFooter) {
+                return Column(
+                  crossAxisAlignment: CrossAxisAlignment.stretch,
+                  children: <Widget>[
+                    statusRow,
+                    const SizedBox(height: 10),
+                    Align(alignment: Alignment.centerRight, child: ackBtn),
+                  ],
+                );
+              }
+              return Row(
+                children: <Widget>[
+                  Expanded(child: statusRow),
+                  const SizedBox(width: 10),
+                  ackBtn,
+                ],
+              );
+            },
           ),
         ],
       ),
@@ -2077,11 +2214,18 @@ class _CoupleSyncCenterPageState extends State<CoupleSyncCenterPage> {
     final bool hasLocalHost =
         _localLanHost.isNotEmpty &&
         LanAddressGuard.isAllowedLanAddress(_localLanHost);
-    // 未真实监听时绝不强拼假端口 48720；仅当监听运行且拿到有效端口（或显式注入端口提示）才展示直连码
+    final activeTransport = widget.store.activeTransport;
+    final bool liveLanServerActive =
+        (activeTransport is LanRealtimeTransport
+            ? activeTransport.isServerRunning
+            : (activeTransport == null && _localLanServerRunning)) ||
+        widget.localLanPortHint >= 1024;
+    // 未配对或未真实监听时绝不强拼假端口或残留旧端口；仅已配对且监听活跃（或显式注入端口提示）才展示直连码
     final bool hasLiveLocalLanEndpoint =
+        widget.store.isPaired &&
         hasLocalHost &&
         _localLanPort >= 1024 &&
-        (_localLanServerRunning || widget.localLanPortHint >= 1024);
+        liveLanServerActive;
     final String localLanEndpoint = hasLiveLocalLanEndpoint
         ? '$_localLanHost:$_localLanPort'
         : '';
@@ -2523,80 +2667,98 @@ class _CoupleSyncCenterPageState extends State<CoupleSyncCenterPage> {
           child: Column(
             crossAxisAlignment: CrossAxisAlignment.stretch,
             children: <Widget>[
-              Row(
-                children: <Widget>[
-                  Expanded(
-                    child: Text(
-                      '连接伴侣目标地址',
-                      maxLines: 1,
-                      overflow: TextOverflow.ellipsis,
-                      style: ThemeTypography.sectionHeadingStyle(
-                        color: widget.theme.textPrimary,
-                        fontSize: 14.2,
-                      ),
+              LayoutBuilder(
+                builder: (lanHdrCtx, lanHdrConstraints) {
+                  final double textScale = MediaQuery.textScalerOf(
+                    lanHdrCtx,
+                  ).scale(1.0);
+                  final bool stackScanBtn =
+                      lanHdrConstraints.maxWidth < 300.0 ||
+                      (lanHdrConstraints.maxWidth < 370.0 && textScale >= 1.35);
+
+                  final Widget heading = Text(
+                    '连接伴侣目标地址',
+                    maxLines: stackScanBtn ? 2 : 1,
+                    overflow: TextOverflow.ellipsis,
+                    style: ThemeTypography.sectionHeadingStyle(
+                      color: widget.theme.textPrimary,
+                      fontSize: 14.2,
                     ),
-                  ),
-                  const SizedBox(width: 8),
-                  Flexible(
-                    flex: 0,
-                    child: Semantics(
-                      button: true,
-                      enabled: !_scanningLanQr && !_isChannelBusy,
-                      label: '扫描伴侣局域网连接二维码',
-                      child: SpringPressable(
-                        key: const Key('scan_lan_qr_btn'),
-                        onTap: (_scanningLanQr || _isChannelBusy)
-                            ? null
-                            : _handleScanPartnerLanQr,
-                        borderRadius: 999,
-                        child: Container(
-                          constraints: const BoxConstraints(minHeight: 44),
-                          padding: const EdgeInsets.symmetric(
-                            horizontal: 11,
-                            vertical: 9,
+                  );
+
+                  final Widget scanBtn = Semantics(
+                    button: true,
+                    enabled: !_scanningLanQr && !_isChannelBusy,
+                    label: '扫描伴侣局域网连接二维码',
+                    child: SpringPressable(
+                      key: const Key('scan_lan_qr_btn'),
+                      onTap: (_scanningLanQr || _isChannelBusy)
+                          ? null
+                          : _handleScanPartnerLanQr,
+                      borderRadius: 999,
+                      child: Container(
+                        constraints: const BoxConstraints(minHeight: 44),
+                        padding: const EdgeInsets.symmetric(
+                          horizontal: 11,
+                          vertical: 9,
+                        ),
+                        decoration: BoxDecoration(
+                          color: widget.theme.accentSoft.withValues(
+                            alpha: (_scanningLanQr || _isChannelBusy)
+                                ? 0.55
+                                : 1.0,
                           ),
-                          decoration: BoxDecoration(
-                            color: widget.theme.accentSoft.withValues(
-                              alpha: (_scanningLanQr || _isChannelBusy)
-                                  ? 0.55
-                                  : 1.0,
-                            ),
-                            borderRadius: BorderRadius.circular(999),
-                            border: Border.all(
-                              color: widget.theme.accent.withValues(
-                                alpha: 0.35,
-                              ),
-                              width: 0.6,
-                            ),
+                          borderRadius: BorderRadius.circular(999),
+                          border: Border.all(
+                            color: widget.theme.accent.withValues(alpha: 0.35),
+                            width: 0.6,
                           ),
-                          child: Row(
-                            mainAxisSize: MainAxisSize.min,
-                            children: <Widget>[
-                              Icon(
-                                Icons.qr_code_scanner_rounded,
-                                size: 14,
-                                color: widget.theme.accent,
-                              ),
-                              const SizedBox(width: 5),
-                              Flexible(
-                                child: Text(
-                                  '扫伴侣局域网码',
-                                  maxLines: 1,
-                                  overflow: TextOverflow.ellipsis,
-                                  style: ThemeTypography.editorialCaptionStyle(
-                                    color: widget.theme.accent,
-                                    fontSize: 11.6,
-                                    fontWeight: FontWeight.w600,
-                                  ),
+                        ),
+                        child: Row(
+                          mainAxisSize: MainAxisSize.min,
+                          children: <Widget>[
+                            Icon(
+                              Icons.qr_code_scanner_rounded,
+                              size: 14,
+                              color: widget.theme.accent,
+                            ),
+                            const SizedBox(width: 5),
+                            Flexible(
+                              child: Text(
+                                '扫伴侣局域网码',
+                                maxLines: 1,
+                                overflow: TextOverflow.ellipsis,
+                                style: ThemeTypography.editorialCaptionStyle(
+                                  color: widget.theme.accent,
+                                  fontSize: 11.6,
+                                  fontWeight: FontWeight.w600,
                                 ),
                               ),
-                            ],
-                          ),
+                            ),
+                          ],
                         ),
                       ),
                     ),
-                  ),
-                ],
+                  );
+
+                  if (stackScanBtn) {
+                    return Column(
+                      crossAxisAlignment: CrossAxisAlignment.stretch,
+                      children: <Widget>[
+                        heading,
+                        const SizedBox(height: 8),
+                        Align(alignment: Alignment.centerLeft, child: scanBtn),
+                      ],
+                    );
+                  }
+                  return Row(
+                    children: <Widget>[
+                      Expanded(child: heading),
+                      const SizedBox(width: 8),
+                      Flexible(flex: 0, child: scanBtn),
+                    ],
+                  );
+                },
               ),
               const SizedBox(height: 10),
               Row(
@@ -3054,21 +3216,21 @@ class _CoupleSyncCenterPageState extends State<CoupleSyncCenterPage> {
                 child: Column(
                   crossAxisAlignment: CrossAxisAlignment.start,
                   children: <Widget>[
-                    Row(
+                    Wrap(
+                      spacing: 6,
+                      runSpacing: 4,
+                      crossAxisAlignment: WrapCrossAlignment.center,
                       children: <Widget>[
-                        Flexible(
-                          child: Text(
-                            item.title,
-                            maxLines: 1,
-                            overflow: TextOverflow.ellipsis,
-                            style: ThemeTypography.bodyStyle(
-                              color: widget.theme.textPrimary,
-                              fontSize: 13.8,
-                              fontWeight: FontWeight.w600,
-                            ),
+                        Text(
+                          item.title,
+                          maxLines: 2,
+                          overflow: TextOverflow.ellipsis,
+                          style: ThemeTypography.bodyStyle(
+                            color: widget.theme.textPrimary,
+                            fontSize: 13.8,
+                            fontWeight: FontWeight.w600,
                           ),
                         ),
-                        const SizedBox(width: 6),
                         Container(
                           padding: const EdgeInsets.symmetric(
                             horizontal: 7,
@@ -3080,6 +3242,8 @@ class _CoupleSyncCenterPageState extends State<CoupleSyncCenterPage> {
                           ),
                           child: Text(
                             item.badge,
+                            maxLines: 1,
+                            overflow: TextOverflow.ellipsis,
                             style: ThemeTypography.editorialCaptionStyle(
                               color: widget.theme.textSecondary,
                               fontSize: 10.5,
@@ -3369,15 +3533,42 @@ class _CoupleSyncCenterPageState extends State<CoupleSyncCenterPage> {
                   value: '${engine.compactedOpCount}',
                 ),
               ),
-              const SizedBox(width: 8),
-              Expanded(
-                child: _TrafficStatPill(
-                  theme: widget.theme,
-                  label: '确定性指纹',
-                  value: shortDigest,
-                ),
-              ),
             ],
+          ),
+          const SizedBox(height: 8),
+          Container(
+            key: const Key('checkpoint_deterministic_fingerprint_box'),
+            padding: const EdgeInsets.symmetric(horizontal: 11, vertical: 9),
+            decoration: BoxDecoration(
+              color: widget.theme.surfaceSecondary.withValues(alpha: 0.45),
+              borderRadius: BorderRadius.circular(12),
+            ),
+            child: Column(
+              crossAxisAlignment: CrossAxisAlignment.start,
+              children: <Widget>[
+                Text(
+                  '确定性指纹（12 位全量核验）',
+                  maxLines: 2,
+                  overflow: TextOverflow.ellipsis,
+                  style: ThemeTypography.editorialCaptionStyle(
+                    color: widget.theme.textSecondary,
+                    fontSize: 11,
+                  ),
+                ),
+                const SizedBox(height: 3),
+                Text(
+                  shortDigest,
+                  maxLines: 2,
+                  softWrap: true,
+                  style: ThemeTypography.monoMetaStyle(
+                    color: widget.theme.textPrimary,
+                    fontSize: 13.2,
+                    fontWeight: FontWeight.w600,
+                    letterSpacing: 0.6,
+                  ),
+                ),
+              ],
+            ),
           ),
           if (_lastConsistencyReport != null) ...<Widget>[
             const SizedBox(height: 10),
@@ -3398,29 +3589,47 @@ class _CoupleSyncCenterPageState extends State<CoupleSyncCenterPage> {
             ),
           ],
           const SizedBox(height: 12),
-          Row(
-            children: <Widget>[
-              Expanded(
-                child: _SyncSubmitButton(
-                  key: const Key('compact_checkpoint_btn'),
-                  theme: widget.theme,
-                  label: '检查点压缩',
-                  icon: Icons.compress_rounded,
-                  secondary: true,
-                  onTap: _handleCompactCheckpoint,
-                ),
-              ),
-              const SizedBox(width: 10),
-              Expanded(
-                child: _SyncSubmitButton(
-                  key: const Key('consistency_self_check_btn'),
-                  theme: widget.theme,
-                  label: '一致性自检',
-                  icon: Icons.fact_check_outlined,
-                  onTap: _handleConsistencyCheck,
-                ),
-              ),
-            ],
+          LayoutBuilder(
+            builder: (btnCtx, btnConstraints) {
+              final double textScale = MediaQuery.textScalerOf(
+                btnCtx,
+              ).scale(1.0);
+              final bool stackBtns =
+                  btnConstraints.maxWidth < 290.0 ||
+                  (btnConstraints.maxWidth < 360.0 && textScale >= 1.35);
+              final Widget compactBtn = _SyncSubmitButton(
+                key: const Key('compact_checkpoint_btn'),
+                theme: widget.theme,
+                label: '检查点压缩',
+                icon: Icons.compress_rounded,
+                secondary: true,
+                onTap: _handleCompactCheckpoint,
+              );
+              final Widget selfCheckBtn = _SyncSubmitButton(
+                key: const Key('consistency_self_check_btn'),
+                theme: widget.theme,
+                label: '一致性自检',
+                icon: Icons.fact_check_outlined,
+                onTap: _handleConsistencyCheck,
+              );
+              if (stackBtns) {
+                return Column(
+                  crossAxisAlignment: CrossAxisAlignment.stretch,
+                  children: <Widget>[
+                    compactBtn,
+                    const SizedBox(height: 8),
+                    selfCheckBtn,
+                  ],
+                );
+              }
+              return Row(
+                children: <Widget>[
+                  Expanded(child: compactBtn),
+                  const SizedBox(width: 10),
+                  Expanded(child: selfCheckBtn),
+                ],
+              );
+            },
           ),
         ],
       ),

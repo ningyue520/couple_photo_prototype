@@ -24,8 +24,7 @@ export interface Env {
   COUPLE_ROOMS: DurableObjectNamespace;
   PAIRING_ROOMS: DurableObjectNamespace;
   /**
-   * V11.2 预留：全局账号级 1v1 单偶制排他绑定锁 Durable Object。
-   * 未来开启 CloudSync 实名/账号体系后在 wrangler.toml 绑定即可实现跨设备、跨卸载重装的全局排他校验。
+   * 全局成员级 1v1 单偶制排他绑定锁 Durable Object（已在 wrangler.toml 顶层与 [env.dev] 绑定并迁移）。
    */
   MEMBER_BINDINGS?: DurableObjectNamespace;
   BLOB_BUCKET: R2Bucket;
@@ -123,6 +122,13 @@ const HKDF_SALT = 'withyou-v11-hkdf-domain-salt-v1';
 const HKDF_INFO_JWT = 'withyou:v1:jwt-token-signing';
 const HKDF_INFO_BLOB_RELAY = 'withyou:v1:blob-relay-url-signing';
 const HKDF_INFO_IP_RL_SALT = 'withyou:v1:ip-rate-limit-salt';
+const HKDF_INFO_INTERNAL_DO_AUTH = 'withyou:v11.2:internal-do-auth';
+const HKDF_INFO_UNBIND_RELEASE = 'withyou:v11.2:unbind-release-token';
+const INTERNAL_DO_AUTH_HEADER = 'x-wy-internal-auth';
+const INTERNAL_DO_AUTH_TS_HEADER = 'x-wy-internal-ts';
+const INTERNAL_DO_AUTH_SHARD_HEADER = 'x-wy-internal-shard';
+const INTERNAL_DO_AUTH_MAX_SKEW_MS = 60_000;
+const DEFAULT_MEMBER_CLAIM_LEASE_TTL_MS = 60_000;
 
 const FORBIDDEN_PLAINTEXT_KEYS = new Set<string>([
   'plaintext',
@@ -252,7 +258,14 @@ const ALLOWED_BLOB_PRESIGN_KEYS = new Set<string>([
 
 const ALLOWED_BLOB_COMMIT_KEYS = new Set<string>(['sha256', 'tier']);
 
-const ALLOWED_UNBIND_KEYS = new Set<string>(['keepCompleteLocalCopy', 'reason']);
+const ALLOWED_UNBIND_KEYS = new Set<string>([
+  'keepCompleteLocalCopy',
+  'reason',
+  'unbindProof',
+  'unboundAtMs',
+]);
+
+const ALLOWED_DEVICE_REVOKE_KEYS = new Set<string>(['reason']);
 
 const ALLOWED_WS_PING_KEYS = new Set<string>(['type', 'clientTimeMs']);
 const ALLOWED_WS_OP_PUSH_KEYS = new Set<string>(['type', 'requestId', 'envelopes']);
@@ -267,6 +280,7 @@ const ALLOWED_WS_CO_VIEW_KEYS = new Set<string>([
   'authTagB64',
   'aadB64',
   'ttlMs',
+  'sentAtMs',
 ]);
 
 // ============================================================================
@@ -1307,6 +1321,264 @@ function buildBlobObjectKey(spaceId: string, sha256: string): string {
   return `spaces/${spaceId}/blobs/${sha256}.enc`;
 }
 
+/**
+ * 为 Worker / CoupleRoomDO 内部调用 MemberBindingRegistryDO 签发 HKDF 领域隔离鉴权头，
+ * 彻底拒绝无鉴权外部直访与跨分片伪造。
+ */
+async function signInternalDoHeaders(
+  env: Env,
+  method: string,
+  path: string,
+  shard: string,
+): Promise<Record<string, string>> {
+  const ts = Date.now();
+  const authKey = await deriveDomainSubkey(env, HKDF_INFO_INTERNAL_DO_AUTH);
+  const sig = bytesToBase64Url(
+    await hmacSha256(authKey, `${method.toUpperCase()}|${path}|${shard}|${ts}`),
+  );
+  return {
+    [INTERNAL_DO_AUTH_HEADER]: sig,
+    [INTERNAL_DO_AUTH_TS_HEADER]: String(ts),
+    [INTERNAL_DO_AUTH_SHARD_HEADER]: shard,
+  };
+}
+
+async function verifyInternalDoRequest(
+  request: Request,
+  env: Env,
+  expectedPath: string,
+  expectedShard?: string,
+): Promise<{ ok: true; shard: string } | { ok: false; response: Response }> {
+  const sigB64 = request.headers.get(INTERNAL_DO_AUTH_HEADER)?.trim() ?? '';
+  const tsRaw = request.headers.get(INTERNAL_DO_AUTH_TS_HEADER)?.trim() ?? '';
+  const shard = request.headers.get(INTERNAL_DO_AUTH_SHARD_HEADER)?.trim() ?? '';
+
+  if (!sigB64 || !tsRaw || !shard) {
+    return {
+      ok: false,
+      response: errorResponse(401, 'UNAUTHORIZED', 'Missing internal DO authentication headers.'),
+    };
+  }
+  if (expectedShard && shard !== expectedShard) {
+    return {
+      ok: false,
+      response: errorResponse(401, 'UNAUTHORIZED', 'Internal DO shard mismatch.'),
+    };
+  }
+  const ts = parseStrictNonNegativeInt(tsRaw);
+  if (ts === null || Math.abs(Date.now() - ts) > INTERNAL_DO_AUTH_MAX_SKEW_MS) {
+    return {
+      ok: false,
+      response: errorResponse(401, 'UNAUTHORIZED', 'Internal DO authentication timestamp expired.'),
+    };
+  }
+  const providedSig = decodeStrictBase64(sigB64);
+  if (!providedSig || providedSig.byteLength !== 32) {
+    return {
+      ok: false,
+      response: errorResponse(401, 'UNAUTHORIZED', 'Invalid internal DO authentication signature.'),
+    };
+  }
+  const authKey = await deriveDomainSubkey(env, HKDF_INFO_INTERNAL_DO_AUTH);
+  const expectedSig = await hmacSha256(
+    authKey,
+    `${request.method.toUpperCase()}|${expectedPath}|${shard}|${ts}`,
+  );
+  if (!timingSafeEqual(providedSig, expectedSig)) {
+    return {
+      ok: false,
+      response: errorResponse(401, 'UNAUTHORIZED', 'Internal DO authentication signature mismatch.'),
+    };
+  }
+  return { ok: true, shard };
+}
+
+async function signUnbindReleaseToken(
+  env: Env,
+  spaceId: string,
+  memberId: string,
+  unboundAtMs: number,
+): Promise<string> {
+  const key = await deriveDomainSubkey(env, HKDF_INFO_UNBIND_RELEASE);
+  const sig = await hmacSha256(key, `unbind-release|${spaceId}|${memberId}|${unboundAtMs}`);
+  return bytesToBase64Url(sig);
+}
+
+async function verifyUnbindReleaseToken(
+  env: Env,
+  spaceId: string,
+  memberId: string,
+  unboundAtMs: number,
+  token: string,
+): Promise<boolean> {
+  if (!token || token.length > 128) return false;
+  const provided = decodeStrictBase64(token);
+  if (!provided || provided.byteLength !== 32) return false;
+  const key = await deriveDomainSubkey(env, HKDF_INFO_UNBIND_RELEASE);
+  const expected = await hmacSha256(key, `unbind-release|${spaceId}|${memberId}|${unboundAtMs}`);
+  return timingSafeEqual(provided, expected);
+}
+
+async function claimMemberBinding(
+  env: Env,
+  params: {
+    memberId: string;
+    spaceId: string;
+    partnerMemberId?: string;
+    claimToken: string;
+    confirm?: boolean;
+    leaseTtlMs?: number;
+  },
+): Promise<
+  | { ok: true; alreadyLocked: boolean; binding: StoredMemberExclusiveBinding }
+  | { ok: false; response: Response }
+> {
+  if (!env.MEMBER_BINDINGS) {
+    return {
+      ok: false,
+      response: errorResponse(
+        503,
+        'INTERNAL_ERROR',
+        'Global member binding registry binding is not configured.',
+      ),
+    };
+  }
+  const shard = `member:${params.memberId}`;
+  const stub = env.MEMBER_BINDINGS.get(env.MEMBER_BINDINGS.idFromName(shard));
+  const authHeaders = await signInternalDoHeaders(env, 'POST', '/claim', shard);
+  const resp = await stub.fetch('https://internal/claim', {
+    method: 'POST',
+    headers: {
+      'content-type': 'application/json',
+      ...authHeaders,
+    },
+    body: JSON.stringify({
+      memberId: params.memberId,
+      spaceId: params.spaceId,
+      ...(params.partnerMemberId ? { partnerMemberId: params.partnerMemberId } : {}),
+      claimToken: params.claimToken,
+      confirm: Boolean(params.confirm),
+      leaseTtlMs: params.leaseTtlMs ?? DEFAULT_MEMBER_CLAIM_LEASE_TTL_MS,
+    }),
+  });
+  if (!resp.ok) {
+    return { ok: false, response: resp };
+  }
+  const data = (await resp.json()) as {
+    ok: true;
+    alreadyLocked?: boolean;
+    binding: StoredMemberExclusiveBinding;
+  };
+  return {
+    ok: true,
+    alreadyLocked: Boolean(data.alreadyLocked),
+    binding: data.binding,
+  };
+}
+
+async function confirmMemberBinding(
+  env: Env,
+  params: {
+    memberId: string;
+    spaceId: string;
+    claimToken: string;
+    partnerMemberId?: string;
+  },
+): Promise<{ ok: true } | { ok: false; response: Response }> {
+  if (!env.MEMBER_BINDINGS) {
+    return {
+      ok: false,
+      response: errorResponse(
+        503,
+        'INTERNAL_ERROR',
+        'Global member binding registry binding is not configured.',
+      ),
+    };
+  }
+  const shard = `member:${params.memberId}`;
+  const stub = env.MEMBER_BINDINGS.get(env.MEMBER_BINDINGS.idFromName(shard));
+  const authHeaders = await signInternalDoHeaders(env, 'POST', '/confirm', shard);
+  const resp = await stub.fetch('https://internal/confirm', {
+    method: 'POST',
+    headers: {
+      'content-type': 'application/json',
+      ...authHeaders,
+    },
+    body: JSON.stringify({
+      memberId: params.memberId,
+      spaceId: params.spaceId,
+      claimToken: params.claimToken,
+      ...(params.partnerMemberId ? { partnerMemberId: params.partnerMemberId } : {}),
+    }),
+  });
+  if (!resp.ok) {
+    return { ok: false, response: resp };
+  }
+  return { ok: true };
+}
+
+async function releaseMemberBindingByClaim(
+  env: Env,
+  params: {
+    memberId: string;
+    spaceId: string;
+    claimToken: string;
+  },
+): Promise<boolean> {
+  if (!env.MEMBER_BINDINGS) return false;
+  const shard = `member:${params.memberId}`;
+  const stub = env.MEMBER_BINDINGS.get(env.MEMBER_BINDINGS.idFromName(shard));
+  const authHeaders = await signInternalDoHeaders(env, 'POST', '/release', shard);
+  const resp = await stub.fetch('https://internal/release', {
+    method: 'POST',
+    headers: {
+      'content-type': 'application/json',
+      ...authHeaders,
+    },
+    body: JSON.stringify({
+      memberId: params.memberId,
+      spaceId: params.spaceId,
+      claimToken: params.claimToken,
+    }),
+  });
+  return resp.ok;
+}
+
+async function releaseMemberBindingByUnbind(
+  env: Env,
+  params: {
+    memberId: string;
+    spaceId: string;
+    unboundAtMs: number;
+  },
+): Promise<boolean> {
+  if (!env.MEMBER_BINDINGS) return false;
+  const shard = `member:${params.memberId}`;
+  const stub = env.MEMBER_BINDINGS.get(env.MEMBER_BINDINGS.idFromName(shard));
+  const authHeaders = await signInternalDoHeaders(env, 'POST', '/release', shard);
+  const unbindToken = await signUnbindReleaseToken(
+    env,
+    params.spaceId,
+    params.memberId,
+    params.unboundAtMs,
+  );
+  const resp = await stub.fetch('https://internal/release', {
+    method: 'POST',
+    headers: {
+      'content-type': 'application/json',
+      ...authHeaders,
+    },
+    body: JSON.stringify({
+      memberId: params.memberId,
+      spaceId: params.spaceId,
+      unboundAtMs: params.unboundAtMs,
+      unbindToken,
+    }),
+  });
+  // 200 表示已释放或原本已空；409 SPACE_MISMATCH 表示该成员已不属于本空间，无需对本空间继续重试
+  return resp.ok || resp.status === 409;
+}
+
 // ============================================================================
 // Worker 主入口：严格路由分发与边缘安全门禁
 // ============================================================================
@@ -1352,7 +1624,7 @@ export default {
 
       // 空间级路由：/v1/spaces/:spaceId/...
       const spaceMatch = path.match(
-        /^\/v1\/spaces\/([^/]+)\/(ops|ws|quota|unbind|blobs\/presign|blobs\/commit|blobs\/([a-f0-9]{64}))$/,
+        /^\/v1\/spaces\/([^/]+)\/(ops|ws|quota|unbind|blobs\/presign|blobs\/commit|blobs\/([a-f0-9]{64})|devices\/([^/]+)\/revoke)$/,
       );
       if (!spaceMatch) {
         return errorResponse(404, 'NOT_FOUND', 'Endpoint not found.');
@@ -1361,6 +1633,7 @@ export default {
       const spaceId = spaceMatch[1] ?? '';
       const subroute = spaceMatch[2] ?? '';
       const blobSha256 = spaceMatch[3];
+      const revokeTargetDeviceId = spaceMatch[4];
 
       const spaceIdErr = assertValidSpaceId(spaceId);
       if (spaceIdErr === 'VAULT_ISOLATION_VIOLATION') {
@@ -1393,10 +1666,26 @@ export default {
         return methodNotAllowedResponse(['GET']);
       }
       if (
-        (subroute === 'unbind' || subroute === 'blobs/presign' || subroute === 'blobs/commit') &&
+        (subroute === 'unbind' ||
+          subroute === 'blobs/presign' ||
+          subroute === 'blobs/commit' ||
+          revokeTargetDeviceId !== undefined) &&
         request.method !== 'POST'
       ) {
         return methodNotAllowedResponse(['POST']);
+      }
+
+      if (revokeTargetDeviceId !== undefined) {
+        if (containsVaultOrTraversal(revokeTargetDeviceId)) {
+          return errorResponse(
+            400,
+            'VAULT_ISOLATION_VIOLATION',
+            'Vault identifiers are forbidden in device revoke routes.',
+          );
+        }
+        if (!assertValidMemberOrDeviceId(revokeTargetDeviceId)) {
+          return errorResponse(400, 'BAD_REQUEST', 'Invalid target deviceId format.');
+        }
       }
 
       // 以下空间端点均要求 Bearer Access Token 鉴权且严格绑定路径 spaceId
@@ -1475,7 +1764,49 @@ export default {
         return await roomStub.fetch(forwarded);
       }
 
-      // 接口 8：空间体面解绑（流式限长读取 + 严白名单 + 持久化墓碑 + 延迟清理）
+      // 接口 7b：云端单设备吊销（仅允许同 memberId 的其他活跃设备调用，立刻吊销会话并踢断目标设备 WS）
+      if (revokeTargetDeviceId !== undefined) {
+        const parsed = await readJsonBody(request, {
+          maxBytes: MAX_UNBIND_BODY_BYTES,
+          allowEmpty: true,
+        });
+        if (!parsed.ok) return parsed.response;
+        const body = parsed.data;
+        if (!hasOnlyAllowedKeys(body, ALLOWED_DEVICE_REVOKE_KEYS)) {
+          return errorResponse(
+            400,
+            'BAD_REQUEST',
+            'Device revoke request contains unsupported fields.',
+          );
+        }
+        if (body.reason !== undefined) {
+          if (typeof body.reason !== 'string' || body.reason.length > 120) {
+            return errorResponse(
+              400,
+              'BAD_REQUEST',
+              'reason must be a string with at most 120 characters.',
+            );
+          }
+        }
+        const forwarded = new Request('https://internal/revoke-device', {
+          method: 'POST',
+          headers: {
+            'content-type': 'application/json',
+            'x-wy-space-id': verified.payload.sid,
+            'x-wy-member-id': verified.payload.mid,
+            'x-wy-device-id': verified.payload.did,
+          },
+          body: JSON.stringify({
+            targetDeviceId: revokeTargetDeviceId,
+            ...(typeof body.reason === 'string' && body.reason.length > 0
+              ? { reason: body.reason }
+              : {}),
+          }),
+        });
+        return await roomStub.fetch(forwarded);
+      }
+
+      // 接口 8：空间体面解绑（流式限长读取 + 严白名单 + 可选 64-hex unbindProof + 持久化墓碑 + 双人锁释放 + 延迟清理）
       if (subroute === 'unbind') {
         const parsed = await readJsonBody(request, {
           maxBytes: MAX_UNBIND_BODY_BYTES,
@@ -1501,6 +1832,40 @@ export default {
             );
           }
         }
+        let normalizedUnbindProof: string | undefined;
+        if (body.unbindProof !== undefined) {
+          if (typeof body.unbindProof !== 'string') {
+            return errorResponse(
+              400,
+              'BAD_REQUEST',
+              'unbindProof must be a 64-char lowercase hex HMAC-SHA256 digest.',
+            );
+          }
+          const candidateProof = body.unbindProof.trim().toLowerCase();
+          if (!SHA256_HEX_RE.test(candidateProof)) {
+            return errorResponse(
+              400,
+              'BAD_REQUEST',
+              'unbindProof must be a 64-char lowercase hex HMAC-SHA256 digest.',
+            );
+          }
+          normalizedUnbindProof = candidateProof;
+        }
+        let validatedUnboundAtMs: number | undefined;
+        if (body.unboundAtMs !== undefined) {
+          if (
+            typeof body.unboundAtMs !== 'number' ||
+            !Number.isSafeInteger(body.unboundAtMs) ||
+            body.unboundAtMs <= 0
+          ) {
+            return errorResponse(
+              400,
+              'BAD_REQUEST',
+              'unboundAtMs must be a positive safe integer.',
+            );
+          }
+          validatedUnboundAtMs = body.unboundAtMs;
+        }
         const forwarded = new Request('https://internal/unbind', {
           method: 'POST',
           headers: {
@@ -1514,6 +1879,8 @@ export default {
             ...(typeof body.reason === 'string' && body.reason.length > 0
               ? { reason: body.reason }
               : {}),
+            ...(normalizedUnbindProof ? { unbindProof: normalizedUnbindProof } : {}),
+            ...(validatedUnboundAtMs !== undefined ? { unboundAtMs: validatedUnboundAtMs } : {}),
           }),
         });
         return await roomStub.fetch(forwarded);
@@ -1638,28 +2005,55 @@ async function handlePairingRooms(request: Request, env: Env): Promise<Response>
       authenticatedDeviceId = verified.payload.did;
     }
 
+    const hostClaimToken = randomHex(16);
+    const hostClaim = await claimMemberBinding(env, {
+      memberId,
+      spaceId,
+      claimToken: hostClaimToken,
+      confirm: false,
+    });
+    if (!hostClaim.ok) {
+      return hostClaim.response;
+    }
+    const acquiredNewHostLock = !hostClaim.alreadyLocked;
+    const rollbackHostLock = async (): Promise<void> => {
+      if (!acquiredNewHostLock) return;
+      await releaseMemberBindingByClaim(env, {
+        memberId,
+        spaceId,
+        claimToken: hostClaimToken,
+      }).catch(() => undefined);
+    };
+
     const tokens = await issueTokenPair(spaceId, memberId, deviceId, env);
 
     // 在空间 DO 注册/验证发起方成员与 Refresh Token（匿名针对已存在空间将被 409 SPACE_ALREADY_EXISTS 拦截）
     const spaceStub = env.COUPLE_ROOMS.get(env.COUPLE_ROOMS.idFromName(`space:${spaceId}`));
-    const registerResp = await spaceStub.fetch('https://internal/register-device', {
-      method: 'POST',
-      headers: { 'content-type': 'application/json' },
-      body: JSON.stringify({
-        mode: registerMode,
-        authenticatedDeviceId,
-        spaceId,
-        memberId,
-        deviceId,
-        refreshJti: tokens.refreshJti,
-        refreshExpiresAtMs: tokens.refreshTokenExpiresAtMs,
-      }),
-    });
+    let registerResp: Response;
+    try {
+      registerResp = await spaceStub.fetch('https://internal/register-device', {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({
+          mode: registerMode,
+          authenticatedDeviceId,
+          spaceId,
+          memberId,
+          deviceId,
+          refreshJti: tokens.refreshJti,
+          refreshExpiresAtMs: tokens.refreshTokenExpiresAtMs,
+        }),
+      });
+    } catch (err) {
+      await rollbackHostLock();
+      throw err;
+    }
     if (!registerResp.ok) {
+      await rollbackHostLock();
       return registerResp;
     }
 
-    // 创建一次性 PairingRoomDO，带碰撞检测重试与失败补偿回滚（防止产生孤儿空间死锁）
+    // 创建一次性 PairingRoomDO，带碰撞检测重试与失败补偿回滚（防止产生孤儿空间与全局锁死锁）
     let createdRoomCode = '';
     let createdExpiresAtMs = 0;
     let lastCreateError: Response | null = null;
@@ -1703,16 +2097,47 @@ async function handlePairingRooms(request: Request, env: Env): Promise<Response>
             headers: { 'content-type': 'application/json' },
             body: JSON.stringify({
               spaceId,
+              memberId,
               deviceId,
               refreshJti: tokens.refreshJti,
+              ...(acquiredNewHostLock ? { claimToken: hostClaimToken } : {}),
             }),
           })
           .catch(() => undefined);
       }
+      await rollbackHostLock();
       return (
         lastCreateError ??
         errorResponse(503, 'INTERNAL_ERROR', 'Failed to allocate unique pairing room code.')
       );
+    }
+
+    // 将新申请的房主全局排他锁从临时租约转正为永久绑定
+    if (acquiredNewHostLock) {
+      const confirmRes = await confirmMemberBinding(env, {
+        memberId,
+        spaceId,
+        claimToken: hostClaimToken,
+      });
+      if (!confirmRes.ok) {
+        if (registerMode === 'create_new_space') {
+          await spaceStub
+            .fetch('https://internal/rollback-create', {
+              method: 'POST',
+              headers: { 'content-type': 'application/json' },
+              body: JSON.stringify({
+                spaceId,
+                memberId,
+                deviceId,
+                refreshJti: tokens.refreshJti,
+                claimToken: hostClaimToken,
+              }),
+            })
+            .catch(() => undefined);
+        }
+        await rollbackHostLock();
+        return confirmRes.response;
+      }
     }
 
     return jsonResponse(
@@ -1846,7 +2271,39 @@ async function handlePairingRooms(request: Request, env: Env): Promise<Response>
       );
     }
 
-    // 2. 在 CoupleRoomDO 注册新设备（任何失败立即补偿回滚 PairingRoomDO，避免污染房主公钥与永久废房）
+    // 2. 先原子抢房后立即 claim 加入者的全局 1v1 排他锁（partner 与 same_member_device 均受保护）
+    const guestClaimToken = randomHex(16);
+    let guestClaim: Awaited<ReturnType<typeof claimMemberBinding>>;
+    try {
+      guestClaim = await claimMemberBinding(env, {
+        memberId,
+        spaceId: roomData.spaceId,
+        ...(joinMode === 'partner' ? { partnerMemberId: roomData.hostMemberId } : {}),
+        claimToken: guestClaimToken,
+        confirm: false,
+      });
+    } catch (err) {
+      await rollbackJoin();
+      throw err;
+    }
+    if (!guestClaim.ok) {
+      await rollbackJoin();
+      return guestClaim.response;
+    }
+    const acquiredNewGuestLock = !guestClaim.alreadyLocked;
+    const rollbackGuestLockThenRoom = async (): Promise<void> => {
+      // 严格按 claimToken 逆序回滚：先释放加入者全局锁，再回滚配对房
+      if (acquiredNewGuestLock) {
+        await releaseMemberBindingByClaim(env, {
+          memberId,
+          spaceId: roomData.spaceId,
+          claimToken: guestClaimToken,
+        }).catch(() => undefined);
+      }
+      await rollbackJoin();
+    };
+
+    // 3. 在 CoupleRoomDO 注册新设备（任何失败立即按 claimToken 逆序回滚全局锁与 PairingRoomDO）
     let tokens: Awaited<ReturnType<typeof issueTokenPair>>;
     let registerResp: Response;
     try {
@@ -1876,13 +2333,37 @@ async function handlePairingRooms(request: Request, env: Env): Promise<Response>
         }),
       });
     } catch (err) {
-      await rollbackJoin();
+      await rollbackGuestLockThenRoom();
       throw err;
     }
 
     if (!registerResp.ok) {
-      await rollbackJoin();
+      await rollbackGuestLockThenRoom();
       return registerResp;
+    }
+
+    // 4. 注册设备成功后将加入者锁转正，并向房主锁不可变回填 partnerMemberId
+    if (acquiredNewGuestLock) {
+      const confirmGuest = await confirmMemberBinding(env, {
+        memberId,
+        spaceId: roomData.spaceId,
+        claimToken: guestClaimToken,
+        ...(joinMode === 'partner' ? { partnerMemberId: roomData.hostMemberId } : {}),
+      });
+      if (!confirmGuest.ok) {
+        await rollbackGuestLockThenRoom();
+        return confirmGuest.response;
+      }
+    }
+    if (joinMode === 'partner') {
+      // 房主建房时尚未知晓伴侣 ID，伴侣加入成功后为房主补齐不可变 partnerMemberId
+      await claimMemberBinding(env, {
+        memberId: roomData.hostMemberId,
+        spaceId: roomData.spaceId,
+        partnerMemberId: memberId,
+        claimToken: randomHex(16),
+        confirm: true,
+      }).catch(() => undefined);
     }
 
     return jsonResponse({
@@ -2464,11 +2945,81 @@ export class CoupleRoomDO implements DurableObject {
     return Boolean(row && row.revoked === 0 && row.member_id === memberId);
   }
 
+  /**
+   * 区分「单设备已被吊销（403 DEVICE_REVOKED）」与「非本空间活跃设备（403 FORBIDDEN）」，
+   * 确保单设备吊销后一切 /ops、/blobs、/unbind、/ws、/quota 请求均精准拦截返回 403 DEVICE_REVOKED。
+   */
+  private checkDeviceAccessError(memberId: string, deviceId: string): Response | null {
+    const row = this.sql
+      .exec<{ member_id: string; revoked: number }>(
+        'SELECT member_id, revoked FROM devices WHERE device_id = ?',
+        deviceId,
+      )
+      .toArray()[0];
+    if (!row || row.member_id !== memberId) {
+      return errorResponse(403, 'FORBIDDEN', 'Device session is not active.');
+    }
+    if (row.revoked !== 0) {
+      return errorResponse(
+        403,
+        'DEVICE_REVOKED',
+        'Device session has been revoked from this couple space.',
+      );
+    }
+    return null;
+  }
+
   private getMetaValue(key: string): string | null {
     const row = this.sql
       .exec<{ value: string }>('SELECT value FROM meta WHERE key = ?', key)
       .toArray()[0];
     return row?.value ?? null;
+  }
+
+  private getPendingBindingReleaseMembers(): string[] {
+    const raw = this.getMetaValue('pending_binding_releases');
+    if (!raw) return [];
+    try {
+      const parsed: unknown = JSON.parse(raw);
+      if (!Array.isArray(parsed)) return [];
+      return parsed.filter((item): item is string => typeof item === 'string' && assertValidMemberOrDeviceId(item));
+    } catch {
+      return [];
+    }
+  }
+
+  private savePendingBindingReleaseMembers(memberIds: string[]): void {
+    const unique = Array.from(new Set(memberIds.filter((id) => assertValidMemberOrDeviceId(id))));
+    this.sql.exec(
+      "INSERT OR REPLACE INTO meta (key, value) VALUES ('pending_binding_releases', ?)",
+      JSON.stringify(unique),
+    );
+  }
+
+  private async retryPendingBindingReleases(
+    spaceId: string,
+    unboundAtMs: number,
+  ): Promise<boolean> {
+    const pending = this.getPendingBindingReleaseMembers();
+    if (pending.length === 0) return false;
+    const remaining: string[] = [];
+    for (const targetMemberId of pending) {
+      let released = false;
+      try {
+        released = await releaseMemberBindingByUnbind(this.env, {
+          memberId: targetMemberId,
+          spaceId,
+          unboundAtMs,
+        });
+      } catch {
+        released = false;
+      }
+      if (!released) {
+        remaining.push(targetMemberId);
+      }
+    }
+    this.savePendingBindingReleaseMembers(remaining);
+    return remaining.length > 0;
   }
 
   private getLatestCursor(): number {
@@ -2494,18 +3045,22 @@ export class CoupleRoomDO implements DurableObject {
     unboundByMemberId: string;
     unboundByDeviceId: string;
     unboundAtMs: number;
+    unbindProof?: string;
   } | null {
     if (this.getMetaValue('unbound') !== '1') return null;
+    const rawProof = this.getMetaValue('unbind_proof')?.trim().toLowerCase() ?? '';
     return {
       unboundByMemberId: this.getMetaValue('unbound_by_member_id') ?? '',
       unboundByDeviceId: this.getMetaValue('unbound_by_device_id') ?? '',
       unboundAtMs: Number.parseInt(this.getMetaValue('unbound_at_ms') ?? '0', 10) || 0,
+      ...(SHA256_HEX_RE.test(rawProof) ? { unbindProof: rawProof } : {}),
     };
   }
 
   private buildSpaceUnboundResponse(spaceId: string): Response | null {
     const unbound = this.getUnboundState();
     if (!unbound) return null;
+    // 严格遵守零知识红线：仅原样回传发起方计算的 unbindProof，服务端绝不输出密码学验签布尔声称
     return jsonResponse(
       {
         error: 'SPACE_UNBOUND',
@@ -2513,14 +3068,28 @@ export class CoupleRoomDO implements DurableObject {
         spaceId,
         unboundByMemberId: unbound.unboundByMemberId,
         unboundAtMs: unbound.unboundAtMs,
+        ...(unbound.unbindProof ? { unbindProof: unbound.unbindProof } : {}),
       },
       410,
       { 'X-WithYou-Status': 'SPACE_UNBOUND' },
     );
   }
 
-  private closeDeviceWebSockets(deviceId: string, code: number, reason: string): void {
+  private closeDeviceWebSockets(
+    deviceId: string,
+    code: number,
+    reason: string,
+    finalFrame?: Record<string, unknown>,
+  ): void {
+    const serializedFrame = finalFrame ? JSON.stringify(finalFrame) : null;
     for (const ws of this.state.getWebSockets(`device:${deviceId}`)) {
+      if (serializedFrame) {
+        try {
+          ws.send(serializedFrame);
+        } catch {
+          // 忽略发送失败
+        }
+      }
       try {
         ws.close(code, reason);
       } catch {
@@ -2620,6 +3189,11 @@ export class CoupleRoomDO implements DurableObject {
       candidates.push(nextReserved + 5_000);
     }
 
+    const pendingBindingReleases = this.getPendingBindingReleaseMembers();
+    if (pendingBindingReleases.length > 0) {
+      candidates.push(now + 10_000);
+    }
+
     if (candidates.length === 0) return;
     const earliest = Math.max(now + 1_000, Math.min(...candidates));
     await this.state.storage.setAlarm(earliest);
@@ -2632,11 +3206,21 @@ export class CoupleRoomDO implements DurableObject {
 
     const now = Date.now();
     const unbound = this.getUnboundState();
+
+    // 场景 0：已解绑空间若有尚未释放完成的 MemberBindingRegistryDO 锁，优先幂等重试直至全部释放
+    let hasPendingBindingReleases = false;
+    if (unbound) {
+      hasPendingBindingReleases = await this.retryPendingBindingReleases(
+        spaceId,
+        unbound.unboundAtMs || now,
+      );
+    }
+
     const cleanupDone = this.getMetaValue('cleanup_done');
     const cleanupAtRaw = this.getMetaValue('cleanup_at_ms');
     const cleanupAtMs = cleanupAtRaw ? Number.parseInt(cleanupAtRaw, 10) : 0;
 
-    // 场景 1：已解绑空间到期物理清理 R2 密文对象与 ops 表（仅保留极简 410 墓碑）
+    // 场景 1：已解绑空间到期物理清理 R2 密文对象与 ops 表（仅保留极简 410 墓碑与 unbindProof）
     if (unbound && cleanupDone !== '1' && cleanupAtMs > 0 && now >= cleanupAtMs) {
       const prefix = `spaces/${spaceId}/blobs/`;
       const listed = await this.env.BLOB_BUCKET.list({ prefix, limit: 100 });
@@ -2659,6 +3243,14 @@ export class CoupleRoomDO implements DurableObject {
           String(Date.now()),
         );
       });
+      if (hasPendingBindingReleases) {
+        await this.state.storage.setAlarm(Date.now() + 30_000);
+      }
+      return;
+    }
+
+    if (hasPendingBindingReleases) {
+      await this.state.storage.setAlarm(Date.now() + 30_000);
       return;
     }
 
@@ -2719,9 +3311,8 @@ export class CoupleRoomDO implements DurableObject {
         ) {
           return errorResponse(403, 'FORBIDDEN', 'Existing space authorization required.');
         }
-        if (!this.isDeviceActive(body.memberId, body.authenticatedDeviceId)) {
-          return errorResponse(403, 'FORBIDDEN', 'Authenticated device is not active in this space.');
-        }
+        const authErr = this.checkDeviceAccessError(body.memberId, body.authenticatedDeviceId);
+        if (authErr) return authErr;
       }
 
       if (body.mode === 'pairing_join' || body.mode === 'pairing_join_same_member') {
@@ -2748,8 +3339,7 @@ export class CoupleRoomDO implements DurableObject {
           if (
             body.memberId !== body.hostMemberId ||
             !body.authenticatedDeviceId ||
-            body.authenticatedDeviceId === body.deviceId ||
-            !this.isDeviceActive(body.memberId, body.authenticatedDeviceId)
+            body.authenticatedDeviceId === body.deviceId
           ) {
             return errorResponse(
               403,
@@ -2757,6 +3347,8 @@ export class CoupleRoomDO implements DurableObject {
               'same_member_device join requires an active authenticated device of the same member.',
             );
           }
+          const authErr = this.checkDeviceAccessError(body.memberId, body.authenticatedDeviceId);
+          if (authErr) return authErr;
         }
       }
 
@@ -2885,10 +3477,15 @@ export class CoupleRoomDO implements DurableObject {
     if (path === '/rollback-create' && request.method === 'POST') {
       const body = (await request.json()) as {
         spaceId: string;
+        memberId?: string;
         deviceId: string;
         refreshJti: string;
+        claimToken?: string;
       };
-      const rolledBack = this.state.storage.transactionSync(() => {
+      const rollbackResult = this.state.storage.transactionSync((): {
+        rolledBack: boolean;
+        memberId: string;
+      } => {
         const deviceCount =
           this.sql.exec<{ cnt: number }>('SELECT COUNT(*) AS cnt FROM devices').toArray()[0]
             ?.cnt ?? 0;
@@ -2898,21 +3495,131 @@ export class CoupleRoomDO implements DurableObject {
           this.sql.exec<{ cnt: number }>('SELECT COUNT(*) AS cnt FROM blobs').toArray()[0]?.cnt ??
           0;
         if (deviceCount !== 1 || opsCount !== 0 || blobsCount !== 0 || this.getUnboundState()) {
-          return false;
+          return { rolledBack: false, memberId: '' };
         }
         const matched = this.sql
-          .exec<{ device_id: string }>(
-            'SELECT device_id FROM devices WHERE device_id = ? AND current_refresh_jti = ?',
+          .exec<{ device_id: string; member_id: string }>(
+            'SELECT device_id, member_id FROM devices WHERE device_id = ? AND current_refresh_jti = ?',
             body.deviceId,
             body.refreshJti,
           )
           .toArray()[0];
-        if (!matched) return false;
+        if (!matched) return { rolledBack: false, memberId: '' };
         this.sql.exec('DELETE FROM devices WHERE device_id = ?', body.deviceId);
         this.sql.exec("DELETE FROM meta WHERE key = 'space_id'");
-        return true;
+        return { rolledBack: true, memberId: matched.member_id };
       });
-      return jsonResponse({ ok: true, rolledBack });
+      const releaseMemberId = rollbackResult.memberId || body.memberId || '';
+      if (rollbackResult.rolledBack && releaseMemberId && body.claimToken) {
+        await releaseMemberBindingByClaim(this.env, {
+          memberId: releaseMemberId,
+          spaceId: body.spaceId,
+          claimToken: body.claimToken,
+        }).catch(() => undefined);
+      }
+      return jsonResponse({ ok: true, rolledBack: rollbackResult.rolledBack });
+    }
+
+    if (path === '/revoke-device' && request.method === 'POST') {
+      const spaceId = request.headers.get('x-wy-space-id') ?? '';
+      const callerMemberId = request.headers.get('x-wy-member-id') ?? '';
+      const callerDeviceId = request.headers.get('x-wy-device-id') ?? '';
+      const body = (await request.json()) as { targetDeviceId?: string };
+      const targetDeviceId = typeof body.targetDeviceId === 'string' ? body.targetDeviceId : '';
+
+      const unboundResp = this.buildSpaceUnboundResponse(spaceId);
+      if (unboundResp) return unboundResp;
+
+      const accessErr = this.checkDeviceAccessError(callerMemberId, callerDeviceId);
+      if (accessErr) return accessErr;
+
+      const retry = this.checkRateLimit(`revoke:${callerDeviceId}`, 20, 60_000);
+      if (retry !== null) {
+        return errorResponse(429, 'RATE_LIMITED', 'Device revoke rate limit exceeded.', retry);
+      }
+
+      if (!assertValidMemberOrDeviceId(targetDeviceId)) {
+        return errorResponse(400, 'BAD_REQUEST', 'Invalid target deviceId.');
+      }
+      if (targetDeviceId === callerDeviceId) {
+        return errorResponse(
+          400,
+          'BAD_REQUEST',
+          'Cannot revoke the current active device; invoke from another active device or unbind the space.',
+        );
+      }
+
+      const target = this.sql
+        .exec<{ member_id: string; current_refresh_jti: string; revoked: number }>(
+          'SELECT member_id, current_refresh_jti, revoked FROM devices WHERE device_id = ?',
+          targetDeviceId,
+        )
+        .toArray()[0];
+
+      if (!target) {
+        return errorResponse(404, 'NOT_FOUND', 'Target device not found in this space.');
+      }
+      if (target.member_id !== callerMemberId) {
+        return errorResponse(
+          403,
+          'FORBIDDEN',
+          'Only another active device of the same member can revoke this device.',
+        );
+      }
+
+      const now = Date.now();
+      const alreadyRevoked = target.revoked !== 0;
+
+      this.state.storage.transactionSync(() => {
+        if (target.current_refresh_jti) {
+          this.sql.exec(
+            'INSERT OR IGNORE INTO used_refresh_jtis (jti, device_id, used_at_ms) VALUES (?, ?, ?)',
+            target.current_refresh_jti,
+            targetDeviceId,
+            now,
+          );
+        }
+        this.sql.exec(
+          `UPDATE devices
+           SET revoked = 1, current_refresh_jti = '', updated_at_ms = ?
+           WHERE device_id = ? AND member_id = ?`,
+          now,
+          targetDeviceId,
+          callerMemberId,
+        );
+      });
+
+      // 立刻推送 DEVICE_REVOKED 并踢断目标设备全部 WebSocket
+      this.closeDeviceWebSockets(targetDeviceId, 4401, 'DEVICE_REVOKED', {
+        type: 'error',
+        code: 'DEVICE_REVOKED',
+        statusCode: 403,
+        message: 'This device has been revoked by another active device of the same member.',
+      });
+
+      this.broadcastToSpace(
+        {
+          type: 'device_revoked',
+          spaceId,
+          memberId: callerMemberId,
+          revokedDeviceId: targetDeviceId,
+          revokedByDeviceId: callerDeviceId,
+          revokedAtMs: now,
+          serverTimeMs: now,
+        },
+        targetDeviceId,
+      );
+
+      return jsonResponse({
+        ok: true,
+        spaceId,
+        memberId: callerMemberId,
+        revokedDeviceId: targetDeviceId,
+        revokedByDeviceId: callerDeviceId,
+        alreadyRevoked,
+        revokedAtMs: now,
+        serverTimeMs: now,
+      });
     }
 
     if (path === '/verify-poll' && request.method === 'POST') {
@@ -2924,9 +3631,8 @@ export class CoupleRoomDO implements DurableObject {
       };
       const unboundResp = this.buildSpaceUnboundResponse(body.spaceId);
       if (unboundResp) return unboundResp;
-      if (!this.isDeviceActive(body.memberId, body.deviceId)) {
-        return errorResponse(403, 'FORBIDDEN', 'Device session is not active.');
-      }
+      const accessErr = this.checkDeviceAccessError(body.memberId, body.deviceId);
+      if (accessErr) return accessErr;
       const retry = this.checkRateLimit(`pairing-poll:${body.roomCode}`, 30, 60_000);
       if (retry !== null) {
         return errorResponse(429, 'RATE_LIMITED', 'Pairing poll rate limit exceeded.', retry);
@@ -2942,9 +3648,8 @@ export class CoupleRoomDO implements DurableObject {
       };
       const unboundResp = this.buildSpaceUnboundResponse(body.spaceId);
       if (unboundResp) return unboundResp;
-      if (!this.isDeviceActive(body.memberId, body.deviceId)) {
-        return errorResponse(403, 'FORBIDDEN', 'Device session is not active or has been revoked.');
-      }
+      const accessErr = this.checkDeviceAccessError(body.memberId, body.deviceId);
+      if (accessErr) return accessErr;
       return jsonResponse({ ok: true });
     }
 
@@ -2996,9 +3701,11 @@ export class CoupleRoomDO implements DurableObject {
         )
         .toArray()[0];
 
+      if (device && device.member_id === body.memberId && device.revoked !== 0) {
+        return errorResponse(401, 'DEVICE_REVOKED', 'Device session has been revoked.');
+      }
       if (
         !device ||
-        device.revoked !== 0 ||
         device.member_id !== body.memberId ||
         device.current_refresh_jti !== body.previousJti
       ) {
@@ -3041,12 +3748,11 @@ export class CoupleRoomDO implements DurableObject {
       const memberId = body.memberId || request.headers.get('x-wy-member-id') || '';
       const deviceId = body.deviceId || request.headers.get('x-wy-device-id') || '';
 
-      // 1. 优先校验解绑墓碑（410）与设备激活状态（403）
+      // 1. 优先校验解绑墓碑（410）与设备激活状态（已吊销返 403 DEVICE_REVOKED）
       const unboundResp = this.buildSpaceUnboundResponse(spaceId);
       if (unboundResp) return unboundResp;
-      if (!this.isDeviceActive(memberId, deviceId)) {
-        return errorResponse(403, 'FORBIDDEN', 'Device session is not active or has been revoked.');
-      }
+      const accessErr = this.checkDeviceAccessError(memberId, deviceId);
+      if (accessErr) return accessErr;
 
       // 2. 按 deviceId 隔离预签名限流桶
       const limit = parsePositiveInt(this.env.RATE_LIMIT_PRESIGN_PER_MINUTE, 120);
@@ -3063,9 +3769,8 @@ export class CoupleRoomDO implements DurableObject {
       // R2 I/O 后复核解绑与设备状态防竞态
       const unboundAfterHead = this.buildSpaceUnboundResponse(spaceId);
       if (unboundAfterHead) return unboundAfterHead;
-      if (!this.isDeviceActive(memberId, deviceId)) {
-        return errorResponse(403, 'FORBIDDEN', 'Device session is not active or has been revoked.');
-      }
+      const accessErrAfterHead = this.checkDeviceAccessError(memberId, deviceId);
+      if (accessErrAfterHead) return accessErrAfterHead;
 
       if (body.operation === 'get') {
         if (!head) {
@@ -3110,9 +3815,8 @@ export class CoupleRoomDO implements DurableObject {
 
       const unboundAfterReconcile = this.buildSpaceUnboundResponse(spaceId);
       if (unboundAfterReconcile) return unboundAfterReconcile;
-      if (!this.isDeviceActive(memberId, deviceId)) {
-        return errorResponse(403, 'FORBIDDEN', 'Device session is not active or has been revoked.');
-      }
+      const accessErrAfterReconcile = this.checkDeviceAccessError(memberId, deviceId);
+      if (accessErrAfterReconcile) return accessErrAfterReconcile;
 
       const now = Date.now();
       const quotaBytes = parsePositiveInt(this.env.DEFAULT_SPACE_QUOTA_BYTES, 5_368_709_120);
@@ -3175,9 +3879,8 @@ export class CoupleRoomDO implements DurableObject {
       };
       const unboundResp = this.buildSpaceUnboundResponse(body.spaceId);
       if (unboundResp) return unboundResp;
-      if (!this.isDeviceActive(body.memberId, body.deviceId)) {
-        return errorResponse(403, 'FORBIDDEN', 'Device session is not active or has been revoked.');
-      }
+      const accessErr = this.checkDeviceAccessError(body.memberId, body.deviceId);
+      if (accessErr) return accessErr;
       const limit = parsePositiveInt(this.env.RATE_LIMIT_PRESIGN_PER_MINUTE, 120);
       const retry = this.checkRateLimit(`presign:${body.deviceId}`, limit, 60_000);
       if (retry !== null) {
@@ -3188,9 +3891,8 @@ export class CoupleRoomDO implements DurableObject {
       const head = await this.env.BLOB_BUCKET.head(objectKey);
       const unboundAfter = this.buildSpaceUnboundResponse(body.spaceId);
       if (unboundAfter) return unboundAfter;
-      if (!this.isDeviceActive(body.memberId, body.deviceId)) {
-        return errorResponse(403, 'FORBIDDEN', 'Device session is not active or has been revoked.');
-      }
+      const accessErrAfter = this.checkDeviceAccessError(body.memberId, body.deviceId);
+      if (accessErrAfter) return accessErrAfter;
       if (!head) {
         return errorResponse(404, 'NOT_FOUND', 'Encrypted blob not found in R2 storage.');
       }
@@ -3232,8 +3934,9 @@ export class CoupleRoomDO implements DurableObject {
       const spaceId = body.spaceId ?? this.getMetaValue('space_id') ?? '';
       const unboundResp = this.buildSpaceUnboundResponse(spaceId);
       if (unboundResp) return unboundResp;
-      if (body.memberId && body.deviceId && !this.isDeviceActive(body.memberId, body.deviceId)) {
-        return errorResponse(403, 'FORBIDDEN', 'Device session is not active or has been revoked.');
+      if (body.memberId && body.deviceId) {
+        const accessErr = this.checkDeviceAccessError(body.memberId, body.deviceId);
+        if (accessErr) return accessErr;
       }
       const status = body.status ?? 'committed';
       this.sql.exec(
@@ -3264,18 +3967,30 @@ export class CoupleRoomDO implements DurableObject {
         return errorResponse(429, 'RATE_LIMITED', 'Unbind rate limit exceeded.', retry);
       }
 
+      const body = (await request.json().catch(() => ({}))) as {
+        keepCompleteLocalCopy?: boolean;
+        reason?: string;
+        unbindProof?: string;
+        unboundAtMs?: number;
+      };
+
       const existingUnbound = this.getUnboundState();
       if (existingUnbound) {
-        const isSpaceMember = Boolean(
-          this.sql
-            .exec<{ member_id: string }>(
-              'SELECT member_id FROM devices WHERE member_id = ? LIMIT 1',
-              memberId,
-            )
-            .toArray()[0],
-        );
-        if (!isSpaceMember) {
+        const deviceRow = this.sql
+          .exec<{ member_id: string; revoked: number }>(
+            'SELECT member_id, revoked FROM devices WHERE device_id = ?',
+            deviceId,
+          )
+          .toArray()[0];
+        if (!deviceRow || deviceRow.member_id !== memberId) {
           return errorResponse(403, 'FORBIDDEN', 'Only members of this space can query unbind state.');
+        }
+        if (deviceRow.revoked === 1) {
+          return errorResponse(
+            403,
+            'DEVICE_REVOKED',
+            'Device session has been revoked from this couple space.',
+          );
         }
         return jsonResponse({
           spaceId,
@@ -3283,19 +3998,45 @@ export class CoupleRoomDO implements DurableObject {
           unboundByMemberId: existingUnbound.unboundByMemberId,
           unboundByDeviceId: existingUnbound.unboundByDeviceId,
           unboundAtMs: existingUnbound.unboundAtMs,
+          ...(existingUnbound.unbindProof ? { unbindProof: existingUnbound.unbindProof } : {}),
           serverTimeMs: Date.now(),
         });
       }
-      if (!this.isDeviceActive(memberId, deviceId)) {
-        return errorResponse(403, 'FORBIDDEN', 'Device session is not active.');
-      }
+      const accessErr = this.checkDeviceAccessError(memberId, deviceId);
+      if (accessErr) return accessErr;
 
+      const rawProof =
+        typeof body.unbindProof === 'string' ? body.unbindProof.trim().toLowerCase() : '';
+      if (rawProof.length > 0 && !SHA256_HEX_RE.test(rawProof)) {
+        return errorResponse(
+          400,
+          'BAD_REQUEST',
+          'unbindProof must be a 64-char lowercase hex HMAC-SHA256 digest.',
+        );
+      }
       const now = Date.now();
+      const effectiveUnboundAtMs =
+        typeof body.unboundAtMs === 'number' &&
+        Number.isSafeInteger(body.unboundAtMs) &&
+        body.unboundAtMs > 0
+          ? body.unboundAtMs
+          : now;
       const graceSeconds = parsePositiveInt(
         this.env.UNBIND_CLEANUP_GRACE_SECONDS,
         DEFAULT_UNBIND_CLEANUP_GRACE_SECONDS,
       );
       const cleanupAtMs = now + graceSeconds * 1000;
+
+      // 查询本空间所有成员（包括发起方与伴侣），持久化待释放列表供即时释放 + alarm 幂等重试
+      const allMemberIds = Array.from(
+        new Set<string>([
+          memberId,
+          ...this.sql
+            .exec<{ member_id: string }>('SELECT DISTINCT member_id FROM devices')
+            .toArray()
+            .map((r) => r.member_id),
+        ]),
+      ).filter((id) => assertValidMemberOrDeviceId(id));
 
       this.state.storage.transactionSync(() => {
         this.sql.exec("INSERT OR REPLACE INTO meta (key, value) VALUES ('space_id', ?)", spaceId);
@@ -3310,14 +4051,26 @@ export class CoupleRoomDO implements DurableObject {
         );
         this.sql.exec(
           "INSERT OR REPLACE INTO meta (key, value) VALUES ('unbound_at_ms', ?)",
-          String(now),
+          String(effectiveUnboundAtMs),
+        );
+        if (rawProof.length > 0) {
+          this.sql.exec(
+            "INSERT OR REPLACE INTO meta (key, value) VALUES ('unbind_proof', ?)",
+            rawProof,
+          );
+        }
+        this.sql.exec(
+          "INSERT OR REPLACE INTO meta (key, value) VALUES ('pending_binding_releases', ?)",
+          JSON.stringify(allMemberIds),
         );
         this.sql.exec(
           "INSERT OR REPLACE INTO meta (key, value) VALUES ('cleanup_at_ms', ?)",
           String(cleanupAtMs),
         );
         this.sql.exec("INSERT OR REPLACE INTO meta (key, value) VALUES ('cleanup_done', '0')");
-        this.sql.exec('UPDATE devices SET revoked = 1, updated_at_ms = ?', now);
+        // revoked = 2 表示因空间解绑停用（7 天宽限期内可只读拉取最终加密 spaceUnbind OpLog），
+        // 保持此前已被单设备吊销的设备为 revoked = 1（持续被 403 DEVICE_REVOKED 硬拦截）。
+        this.sql.exec('UPDATE devices SET revoked = 2, updated_at_ms = ? WHERE revoked = 0', now);
       });
 
       this.broadcastToSpace(
@@ -3326,7 +4079,8 @@ export class CoupleRoomDO implements DurableObject {
           spaceId,
           unboundByMemberId: memberId,
           unboundByDeviceId: deviceId,
-          unboundAtMs: now,
+          unboundAtMs: effectiveUnboundAtMs,
+          ...(rawProof.length > 0 ? { unbindProof: rawProof } : {}),
           serverTimeMs: now,
         },
         deviceId,
@@ -3340,7 +4094,10 @@ export class CoupleRoomDO implements DurableObject {
       }
       this.wsFrameBuckets.clear();
 
-      // 调度 DO Alarm 延迟物理清理 R2 密文对象与 ops 表（仅保留极简 410 墓碑）
+      // 即时释放双方全局 1v1 排他锁；若任一成员释放失败，保留在 pending_binding_releases 中由 alarm 幂等重试
+      await this.retryPendingBindingReleases(spaceId, effectiveUnboundAtMs);
+
+      // 调度 DO Alarm 延迟物理清理 R2 密文对象与 ops 表（以及失败项的全局锁释放重试）
       await this.scheduleNextAlarm();
 
       return jsonResponse({
@@ -3348,7 +4105,8 @@ export class CoupleRoomDO implements DurableObject {
         unbound: true,
         unboundByMemberId: memberId,
         unboundByDeviceId: deviceId,
-        unboundAtMs: now,
+        unboundAtMs: effectiveUnboundAtMs,
+        ...(rawProof.length > 0 ? { unbindProof: rawProof } : {}),
         serverTimeMs: now,
       });
     }
@@ -3359,9 +4117,8 @@ export class CoupleRoomDO implements DurableObject {
       const deviceId = request.headers.get('x-wy-device-id') ?? '';
       const unboundResp = this.buildSpaceUnboundResponse(spaceId);
       if (unboundResp) return unboundResp;
-      if (!this.isDeviceActive(memberId, deviceId)) {
-        return errorResponse(403, 'FORBIDDEN', 'Device session is not active.');
-      }
+      const accessErr = this.checkDeviceAccessError(memberId, deviceId);
+      if (accessErr) return accessErr;
 
       const retry = this.checkRateLimit(`quota:${deviceId}`, 60, 60_000);
       if (retry !== null) {
@@ -3402,17 +4159,40 @@ export class CoupleRoomDO implements DurableObject {
       });
     }
 
-    // 空间业务路由（ops / ws）：先检查空间解绑墓碑与设备激活状态
+    // 空间业务路由（ops / ws）
     const spaceId = request.headers.get('x-wy-space-id') ?? '';
     const memberId = request.headers.get('x-wy-member-id') ?? '';
     const deviceId = request.headers.get('x-wy-device-id') ?? '';
-    const unboundResp = this.buildSpaceUnboundResponse(spaceId);
-    if (unboundResp) return unboundResp;
-    if (!this.isDeviceActive(memberId, deviceId)) {
-      return errorResponse(403, 'FORBIDDEN', 'Device session is not active or has been revoked.');
-    }
 
     if (path.endsWith('/ops') && request.method === 'GET') {
+      const unbound = this.getUnboundState();
+      if (unbound) {
+        // 已过 7 天宽限期并完成物理清理：直接返回 410 SPACE_UNBOUND + unbindProof
+        if (this.getMetaValue('cleanup_done') === '1') {
+          return this.buildSpaceUnboundResponse(spaceId)!;
+        }
+        // 宽限期内仅放行解绑时仍为合法成员的设备（解绑前已被单设备吊销的设备仍拦截 403 DEVICE_REVOKED）
+        const deviceRow = this.sql
+          .exec<{ member_id: string; revoked: number }>(
+            'SELECT member_id, revoked FROM devices WHERE device_id = ?',
+            deviceId,
+          )
+          .toArray()[0];
+        if (!deviceRow || deviceRow.member_id !== memberId) {
+          return errorResponse(403, 'FORBIDDEN', 'Device session is not active.');
+        }
+        if (deviceRow.revoked === 1) {
+          return errorResponse(
+            403,
+            'DEVICE_REVOKED',
+            'Device session has been revoked from this couple space.',
+          );
+        }
+      } else {
+        const accessErr = this.checkDeviceAccessError(memberId, deviceId);
+        if (accessErr) return accessErr;
+      }
+
       const limitPerMin = parsePositiveInt(this.env.RATE_LIMIT_OPS_PER_MINUTE, 60);
       const retry = this.checkRateLimit(`ops:${deviceId}`, limitPerMin, 60_000);
       if (retry !== null) {
@@ -3421,6 +4201,10 @@ export class CoupleRoomDO implements DurableObject {
 
       const rawSince = url.searchParams.get('sinceCursor');
       const rawLimit = url.searchParams.get('limit');
+      const rawIncludeUnbound = (url.searchParams.get('includeUnboundFinalOps') ?? '')
+        .trim()
+        .toLowerCase();
+      const includeUnboundFinalOps = rawIncludeUnbound === '1' || rawIncludeUnbound === 'true';
       const sinceCursor = rawSince === null ? 0 : parseStrictNonNegativeInt(rawSince);
       const parsedLimit = rawLimit === null ? 100 : parseStrictNonNegativeInt(rawLimit);
       if (sinceCursor === null || parsedLimit === null || parsedLimit < 1 || parsedLimit > 200) {
@@ -3429,6 +4213,13 @@ export class CoupleRoomDO implements DurableObject {
           'BAD_REQUEST',
           'sinceCursor must be a non-negative integer and limit must be an integer in 1..200.',
         );
+      }
+
+      const latestCursor = this.getLatestCursor();
+      // 空间已解绑且客户端已追平至最后一条 OpLog（无未读加密 spaceUnbind OpLog）且未显式请求 includeUnboundFinalOps=1 时，
+      // 返回标准 410 SPACE_UNBOUND 并原样附带 unbindProof 供离线验签
+      if (unbound && sinceCursor >= latestCursor && !includeUnboundFinalOps) {
+        return this.buildSpaceUnboundResponse(spaceId)!;
       }
 
       const rows = this.sql
@@ -3457,12 +4248,26 @@ export class CoupleRoomDO implements DurableObject {
         spaceId,
         sinceCursor,
         nextCursor,
-        latestCursor: this.getLatestCursor(),
+        latestCursor,
         hasMore,
         items,
+        ...(unbound
+          ? {
+              spaceUnbound: true,
+              unboundByMemberId: unbound.unboundByMemberId,
+              unboundAtMs: unbound.unboundAtMs,
+              ...(unbound.unbindProof ? { unbindProof: unbound.unbindProof } : {}),
+            }
+          : {}),
         serverTimeMs: Date.now(),
       });
     }
+
+    // 其余空间路由（POST /ops、GET /ws）：严格先检查解绑墓碑（410 + unbindProof）与设备激活状态（403 DEVICE_REVOKED / FORBIDDEN）
+    const unboundResp = this.buildSpaceUnboundResponse(spaceId);
+    if (unboundResp) return unboundResp;
+    const accessErr = this.checkDeviceAccessError(memberId, deviceId);
+    if (accessErr) return accessErr;
 
     if (path.endsWith('/ops') && request.method === 'POST') {
       const limitPerMin = parsePositiveInt(this.env.RATE_LIMIT_OPS_PER_MINUTE, 60);
@@ -3791,6 +4596,7 @@ export class CoupleRoomDO implements DurableObject {
             unboundByMemberId: unbound.unboundByMemberId,
             unboundByDeviceId: unbound.unboundByDeviceId,
             unboundAtMs: unbound.unboundAtMs,
+            ...(unbound.unbindProof ? { unbindProof: unbound.unbindProof } : {}),
             serverTimeMs: now,
           }),
         );
@@ -4032,6 +4838,21 @@ export class CoupleRoomDO implements DurableObject {
         return;
       }
       const ttlMs = typeof rawTtlMs === 'number' ? rawTtlMs : 2400;
+      const rawSentAtMs = frame.sentAtMs;
+      if (
+        rawSentAtMs !== undefined &&
+        (typeof rawSentAtMs !== 'number' || !Number.isSafeInteger(rawSentAtMs) || rawSentAtMs <= 0)
+      ) {
+        ws.send(
+          JSON.stringify({
+            type: 'error',
+            code: 'BAD_REQUEST',
+            message: 'co_view_signal sentAtMs must be a positive safe integer.',
+          }),
+        );
+        return;
+      }
+      const sentAtMs = typeof rawSentAtMs === 'number' ? rawSentAtMs : now;
 
       const nonceBytes = decodeStrictBase64(nonceB64);
       const ciphertextBytes = decodeStrictBase64(ciphertextB64);
@@ -4079,6 +4900,7 @@ export class CoupleRoomDO implements DurableObject {
           authTagB64,
           ...(aadB64.length > 0 ? { aadB64 } : {}),
           ttlMs,
+          sentAtMs,
           serverTimeMs: now,
         },
         attachment.deviceId,
@@ -4349,30 +5171,46 @@ export class PairingRoomDO implements DurableObject {
 }
 
 // ============================================================================
-// Durable Object 3（V11.2 预留蓝图）：MemberBindingRegistryDO（全局账号级 1v1 排他绑定锁）
+// Durable Object 3：MemberBindingRegistryDO（全局成员级 1v1 单偶制排他绑定锁）
 // ============================================================================
 // 架构说明：
-// - 当前版本保持零中心账号、单人纯离线 0 外联红线；
-// - 当未来上线 CloudSync 账号体系（手机号 / Apple / 微信登录）时，以 `account:<accountUid>` 或
-//   `member:<memberId>` 作为本 Durable Object 的分片键：
-//   1) 任意发起创建空间或加入空间的请求必须先向 `/claim` 原子抢占全局排他锁；
-//      若已存在不同的 `activeSpaceId`，直接返回 `409 ACCOUNT_ALREADY_PAIRED`，即使卸载重装或换新机亦无法脚踏两只船；
-//   2) 仅当原空间在 `CoupleRoomDO` 完成 `/unbind` 写入 `410 SPACE_UNBOUND` 墓碑后，方可向 `/release` 释放全局账号锁；
-//   3) 所有校验仅保存脱敏 ID 哈希与绑定时间戳，严格遵守零知识加密架构，不接触任何照片/日记明文。
+// - 以 `member:<memberId>` 作为本 Durable Object 的分片键，在 wrangler.toml 顶层与 [env.dev] 正式绑定迁移；
+// - 全部接口强制校验基于 TOKEN_SIGNING_SECRET 的 HKDF 内部服务签名头与分片一致性，拒绝无鉴权外部直访；
+// - 通过 claimToken 临时租约 + /confirm 转正 + alarm 孤儿租约自清理消除并发死锁与误回滚；
+// - 强校验 partnerMemberId 不可变性与 existing.memberId === body.memberId；
+// - /release 强制校验合法 memberId/spaceId 与 claimToken（回滚路径）或 HKDF 签名 unbindToken（CoupleRoomDO 410 解绑路径）。
 
 interface StoredMemberExclusiveBinding {
   memberId: string;
   activeSpaceId: string;
   partnerMemberId: string;
+  claimToken: string;
+  confirmed: boolean;
+  claimLeaseExpiresAtMs?: number;
   lockedAtMs: number;
   releasedAtMs?: number;
 }
 
 export class MemberBindingRegistryDO implements DurableObject {
   private readonly state: DurableObjectState;
+  private readonly env: Env;
 
-  constructor(state: DurableObjectState) {
+  constructor(state: DurableObjectState, env: Env) {
     this.state = state;
+    this.env = env;
+  }
+
+  private isExpiredUnconfirmedLease(
+    binding: StoredMemberExclusiveBinding | undefined,
+    now: number,
+  ): boolean {
+    if (!binding) return false;
+    return (
+      !binding.confirmed &&
+      typeof binding.claimLeaseExpiresAtMs === 'number' &&
+      binding.claimLeaseExpiresAtMs > 0 &&
+      now >= binding.claimLeaseExpiresAtMs
+    );
   }
 
   async fetch(request: Request): Promise<Response> {
@@ -4380,8 +5218,15 @@ export class MemberBindingRegistryDO implements DurableObject {
     const path = normalizePath(url.pathname);
     const now = Date.now();
 
+    // 严守内部 HKDF 鉴权红线：拒绝一切无内部签名头的直访请求
+    const internalAuth = await verifyInternalDoRequest(request, this.env, path);
+    if (!internalAuth.ok) {
+      return internalAuth.response;
+    }
+
     if (path === '/status' && request.method === 'GET') {
-      const binding = await this.state.storage.get<StoredMemberExclusiveBinding>('binding');
+      const existing = await this.state.storage.get<StoredMemberExclusiveBinding>('binding');
+      const binding = this.isExpiredUnconfirmedLease(existing, now) ? undefined : existing;
       return jsonResponse({
         locked: Boolean(binding && binding.activeSpaceId),
         binding: binding ?? null,
@@ -4389,52 +5234,284 @@ export class MemberBindingRegistryDO implements DurableObject {
     }
 
     if (path === '/claim' && request.method === 'POST') {
-      const body = (await request.json()) as {
-        memberId: string;
-        spaceId: string;
+      // 严守 DO Input Gate 规则：先解析请求体与验参，storage.get 与 storage.put 之间零非 storage await
+      const body = (await request.json().catch(() => ({}))) as {
+        memberId?: string;
+        spaceId?: string;
+        partnerMemberId?: string;
+        claimToken?: string;
+        confirm?: boolean;
+        leaseTtlMs?: number;
+      };
+      const memberId = typeof body.memberId === 'string' ? body.memberId : '';
+      const spaceId = typeof body.spaceId === 'string' ? body.spaceId : '';
+      const partnerMemberId = typeof body.partnerMemberId === 'string' ? body.partnerMemberId : '';
+      const claimToken = typeof body.claimToken === 'string' ? body.claimToken : '';
+      const confirm = body.confirm === true;
+      const leaseTtlMs =
+        typeof body.leaseTtlMs === 'number' &&
+        Number.isSafeInteger(body.leaseTtlMs) &&
+        body.leaseTtlMs >= 5_000 &&
+        body.leaseTtlMs <= 300_000
+          ? body.leaseTtlMs
+          : DEFAULT_MEMBER_CLAIM_LEASE_TTL_MS;
+
+      if (
+        !assertValidMemberOrDeviceId(memberId) ||
+        assertValidSpaceId(spaceId) !== null ||
+        claimToken.length < 16 ||
+        claimToken.length > 128
+      ) {
+        return errorResponse(
+          400,
+          'BAD_REQUEST',
+          'Invalid memberId, spaceId, or claimToken for global binding claim.',
+        );
+      }
+      if (internalAuth.shard !== `member:${memberId}`) {
+        return errorResponse(403, 'FORBIDDEN', 'Internal shard does not match target memberId.');
+      }
+      if (
+        partnerMemberId.length > 0 &&
+        (!assertValidMemberOrDeviceId(partnerMemberId) || partnerMemberId === memberId)
+      ) {
+        return errorResponse(400, 'BAD_REQUEST', 'Invalid partnerMemberId for global binding claim.');
+      }
+
+      const rawExisting = await this.state.storage.get<StoredMemberExclusiveBinding>('binding');
+      const existing = this.isExpiredUnconfirmedLease(rawExisting, now) ? undefined : rawExisting;
+
+      if (existing && existing.activeSpaceId) {
+        if (existing.memberId !== memberId) {
+          return errorResponse(
+            409,
+            'SPACE_MISMATCH',
+            'Global binding lock belongs to a different memberId.',
+          );
+        }
+        if (existing.activeSpaceId !== spaceId) {
+          return errorResponse(
+            409,
+            'ACCOUNT_ALREADY_PAIRED',
+            'This account is already exclusively bound to another couple space. Unbind before pairing with someone else.',
+          );
+        }
+        // 不可变 partnerMemberId 校验：严禁覆盖已绑定的伴侣 ID
+        if (
+          existing.partnerMemberId &&
+          partnerMemberId &&
+          existing.partnerMemberId !== partnerMemberId
+        ) {
+          return errorResponse(
+            409,
+            'ACCOUNT_ALREADY_PAIRED',
+            'Cannot overwrite an immutable partnerMemberId on an active global binding.',
+          );
+        }
+        // 未确认临时租约仅允许持有同一 claimToken 的调用方重入，防并发同 spaceId 互踩
+        if (!existing.confirmed && existing.claimToken !== claimToken) {
+          return errorResponse(
+            409,
+            'ACCOUNT_ALREADY_PAIRED',
+            'A concurrent pairing claim is already in progress for this member.',
+          );
+        }
+
+        const nextConfirmed = existing.confirmed || confirm;
+        const nextPartner = existing.partnerMemberId || partnerMemberId;
+        const next: StoredMemberExclusiveBinding = {
+          memberId: existing.memberId,
+          activeSpaceId: existing.activeSpaceId,
+          partnerMemberId: nextPartner,
+          claimToken: existing.claimToken,
+          confirmed: nextConfirmed,
+          ...(nextConfirmed
+            ? {}
+            : { claimLeaseExpiresAtMs: existing.claimLeaseExpiresAtMs ?? now + leaseTtlMs }),
+          lockedAtMs: existing.lockedAtMs,
+        };
+        await this.state.storage.put('binding', next);
+        return jsonResponse({ ok: true, alreadyLocked: true, binding: next });
+      }
+
+      const next: StoredMemberExclusiveBinding = {
+        memberId,
+        activeSpaceId: spaceId,
+        partnerMemberId,
+        claimToken,
+        confirmed: confirm,
+        ...(confirm ? {} : { claimLeaseExpiresAtMs: now + leaseTtlMs }),
+        lockedAtMs: now,
+      };
+      await this.state.storage.put('binding', next);
+      if (!confirm && next.claimLeaseExpiresAtMs) {
+        await this.state.storage.setAlarm(next.claimLeaseExpiresAtMs);
+      }
+      return jsonResponse({ ok: true, alreadyLocked: false, binding: next });
+    }
+
+    if (path === '/confirm' && request.method === 'POST') {
+      const body = (await request.json().catch(() => ({}))) as {
+        memberId?: string;
+        spaceId?: string;
+        claimToken?: string;
         partnerMemberId?: string;
       };
-      if (!assertValidMemberOrDeviceId(body.memberId) || assertValidSpaceId(body.spaceId) !== null) {
-        return errorResponse(400, 'BAD_REQUEST', 'Invalid memberId or spaceId for global binding claim.');
+      const memberId = typeof body.memberId === 'string' ? body.memberId : '';
+      const spaceId = typeof body.spaceId === 'string' ? body.spaceId : '';
+      const claimToken = typeof body.claimToken === 'string' ? body.claimToken : '';
+      const partnerMemberId = typeof body.partnerMemberId === 'string' ? body.partnerMemberId : '';
+
+      if (
+        !assertValidMemberOrDeviceId(memberId) ||
+        assertValidSpaceId(spaceId) !== null ||
+        claimToken.length < 16 ||
+        claimToken.length > 128
+      ) {
+        return errorResponse(400, 'BAD_REQUEST', 'Invalid parameters for binding confirmation.');
       }
+      if (internalAuth.shard !== `member:${memberId}`) {
+        return errorResponse(403, 'FORBIDDEN', 'Internal shard does not match target memberId.');
+      }
+      if (
+        partnerMemberId.length > 0 &&
+        (!assertValidMemberOrDeviceId(partnerMemberId) || partnerMemberId === memberId)
+      ) {
+        return errorResponse(400, 'BAD_REQUEST', 'Invalid partnerMemberId for binding confirmation.');
+      }
+
       const existing = await this.state.storage.get<StoredMemberExclusiveBinding>('binding');
-      if (existing && existing.activeSpaceId && existing.activeSpaceId !== body.spaceId) {
+      if (
+        !existing ||
+        !existing.activeSpaceId ||
+        this.isExpiredUnconfirmedLease(existing, now) ||
+        existing.memberId !== memberId ||
+        existing.activeSpaceId !== spaceId
+      ) {
+        return errorResponse(
+          409,
+          'SPACE_MISMATCH',
+          'No matching active binding lease found to confirm.',
+        );
+      }
+      if (!existing.confirmed && existing.claimToken !== claimToken) {
+        return errorResponse(409, 'SPACE_MISMATCH', 'Binding claimToken mismatch.');
+      }
+      if (
+        existing.partnerMemberId &&
+        partnerMemberId &&
+        existing.partnerMemberId !== partnerMemberId
+      ) {
         return errorResponse(
           409,
           'ACCOUNT_ALREADY_PAIRED',
-          'This account is already exclusively bound to another couple space. Unbind before pairing with someone else.',
+          'Cannot overwrite an immutable partnerMemberId during confirmation.',
         );
       }
-      const next: StoredMemberExclusiveBinding = {
-        memberId: body.memberId,
-        activeSpaceId: body.spaceId,
-        partnerMemberId: body.partnerMemberId ?? existing?.partnerMemberId ?? '',
-        lockedAtMs: existing?.lockedAtMs ?? now,
+
+      const confirmedBinding: StoredMemberExclusiveBinding = {
+        memberId: existing.memberId,
+        activeSpaceId: existing.activeSpaceId,
+        partnerMemberId: existing.partnerMemberId || partnerMemberId,
+        claimToken: existing.claimToken,
+        confirmed: true,
+        lockedAtMs: existing.lockedAtMs,
       };
-      await this.state.storage.put('binding', next);
-      return jsonResponse({ ok: true, binding: next });
+      await this.state.storage.put('binding', confirmedBinding);
+      return jsonResponse({ ok: true, binding: confirmedBinding });
     }
 
     if (path === '/release' && request.method === 'POST') {
-      const body = (await request.json()) as {
-        memberId: string;
-        spaceId: string;
+      const body = (await request.json().catch(() => ({}))) as {
+        memberId?: string;
+        spaceId?: string;
+        claimToken?: string;
+        unbindToken?: string;
+        unboundAtMs?: number;
       };
+      const memberId = typeof body.memberId === 'string' ? body.memberId : '';
+      const spaceId = typeof body.spaceId === 'string' ? body.spaceId : '';
+      const claimToken = typeof body.claimToken === 'string' ? body.claimToken : '';
+      const unbindToken = typeof body.unbindToken === 'string' ? body.unbindToken : '';
+      const unboundAtMs =
+        typeof body.unboundAtMs === 'number' &&
+        Number.isSafeInteger(body.unboundAtMs) &&
+        body.unboundAtMs > 0
+          ? body.unboundAtMs
+          : 0;
+
+      if (!assertValidMemberOrDeviceId(memberId) || assertValidSpaceId(spaceId) !== null) {
+        return errorResponse(
+          400,
+          'BAD_REQUEST',
+          'Invalid memberId or spaceId for global binding release.',
+        );
+      }
+      if (internalAuth.shard !== `member:${memberId}`) {
+        return errorResponse(403, 'FORBIDDEN', 'Internal shard does not match target memberId.');
+      }
+
+      // 必须在 storage.get 之前完成非 storage 异步加密验签，严格守住 DO Input Gate 串行语义
+      let verifiedByUnbindToken = false;
+      if (unbindToken.length > 0) {
+        if (unboundAtMs <= 0) {
+          return errorResponse(400, 'BAD_REQUEST', 'unboundAtMs is required with unbindToken.');
+        }
+        verifiedByUnbindToken = await verifyUnbindReleaseToken(
+          this.env,
+          spaceId,
+          memberId,
+          unboundAtMs,
+          unbindToken,
+        );
+        if (!verifiedByUnbindToken) {
+          return errorResponse(403, 'FORBIDDEN', 'Invalid unbind release token.');
+        }
+      } else if (claimToken.length < 16 || claimToken.length > 128) {
+        return errorResponse(
+          403,
+          'FORBIDDEN',
+          'Release requires a valid claimToken or signed unbindToken.',
+        );
+      }
+
       const existing = await this.state.storage.get<StoredMemberExclusiveBinding>('binding');
       if (!existing || !existing.activeSpaceId) {
         return jsonResponse({ ok: true, released: false });
       }
-      if (existing.activeSpaceId !== body.spaceId) {
+      if (existing.memberId !== memberId) {
+        return errorResponse(
+          409,
+          'SPACE_MISMATCH',
+          'Cannot release global binding lock using a different memberId.',
+        );
+      }
+      if (existing.activeSpaceId !== spaceId) {
         return errorResponse(
           409,
           'SPACE_MISMATCH',
           'Cannot release global binding lock using a different spaceId.',
         );
       }
+      if (!verifiedByUnbindToken && existing.claimToken !== claimToken) {
+        return errorResponse(
+          409,
+          'SPACE_MISMATCH',
+          'Cannot release global binding lock with a mismatched claimToken.',
+        );
+      }
+
       await this.state.storage.delete('binding');
       return jsonResponse({ ok: true, released: true, releasedAtMs: now });
     }
 
     return errorResponse(404, 'NOT_FOUND', 'Unsupported MemberBindingRegistryDO route.');
+  }
+
+  async alarm(): Promise<void> {
+    const existing = await this.state.storage.get<StoredMemberExclusiveBinding>('binding');
+    if (this.isExpiredUnconfirmedLease(existing, Date.now())) {
+      await this.state.storage.delete('binding');
+    }
   }
 }

@@ -59,10 +59,33 @@ class _MotionMomentsPageState extends State<MotionMomentsPage> {
       ValueNotifier<String?>(null);
   final Map<String, GlobalKey> _itemKeys = <String, GlobalKey>{};
 
+  late Listenable _mergedListenable;
+
   MotionMomentsFilter _filter = MotionMomentsFilter.all;
   int _columnTierIndex = 1;
   bool _isSelecting = false;
+  bool _batchBusy = false;
   final Set<String> _selectedCompositeKeys = <String>{};
+
+  @override
+  void initState() {
+    super.initState();
+    _mergedListenable = _createMergedListenable();
+  }
+
+  @override
+  void didUpdateWidget(covariant MotionMomentsPage oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    if (oldWidget.libraryStore != widget.libraryStore ||
+        oldWidget.interactionStore != widget.interactionStore) {
+      _mergedListenable = _createMergedListenable();
+    }
+  }
+
+  Listenable _createMergedListenable() => Listenable.merge(<Listenable>[
+    widget.libraryStore,
+    widget.interactionStore.totalExtraHeartsNotifier,
+  ]);
 
   List<int> _columnOptionsForSpec(AppWindowSpec spec, double availW) {
     if (spec.isPhoneLayout && spec.isPortrait) {
@@ -155,22 +178,14 @@ class _MotionMomentsPageState extends State<MotionMomentsPage> {
     List<LibraryPhotoEntry> filteredEntries,
     List<LibraryPhotoEntry> allMotion,
   ) {
-    final atmosphere = widget.libraryStore.themeAtmosphere;
-    if (filteredEntries.isNotEmpty) {
-      return AdaptivePhotoTheme.fromPhoto(
-        filteredEntries.first.photo,
-        atmosphere: atmosphere,
-      );
-    }
-    if (allMotion.isNotEmpty) {
-      return AdaptivePhotoTheme.fromPhoto(
-        allMotion.first.photo,
-        atmosphere: atmosphere,
-      );
-    }
-    return atmosphere == ThemeAtmosphere.morningLight
-        ? AdaptivePhotoTheme.fallbackLight
-        : AdaptivePhotoTheme.fallbackDark;
+    final PhotoItem? photo = filteredEntries.isNotEmpty
+        ? filteredEntries.first.photo
+        : (allMotion.isNotEmpty ? allMotion.first.photo : null);
+    return AdaptivePhotoTheme.fromGalleryTheme(
+      themeId: widget.libraryStore.effectiveGalleryTheme(),
+      photo: photo,
+      ambientTintEnabled: widget.libraryStore.ambientTintEnabled,
+    );
   }
 
   Future<void> _openViewer(
@@ -235,9 +250,10 @@ class _MotionMomentsPageState extends State<MotionMomentsPage> {
                 ctx,
                 libraryStore: widget.libraryStore,
                 entry: entry,
-                theme: AdaptivePhotoTheme.fromPhoto(
-                  entry.photo,
-                  atmosphere: widget.libraryStore.themeAtmosphere,
+                theme: AdaptivePhotoTheme.fromGalleryTheme(
+                  themeId: widget.libraryStore.effectiveGalleryTheme(),
+                  photo: entry.photo,
+                  ambientTintEnabled: widget.libraryStore.ambientTintEnabled,
                 ),
               );
             },
@@ -245,9 +261,10 @@ class _MotionMomentsPageState extends State<MotionMomentsPage> {
               final targetId = await showMovePhotosSheet(
                 ctx,
                 libraryStore: widget.libraryStore,
-                theme: AdaptivePhotoTheme.fromPhoto(
-                  entry.photo,
-                  atmosphere: widget.libraryStore.themeAtmosphere,
+                theme: AdaptivePhotoTheme.fromGalleryTheme(
+                  themeId: widget.libraryStore.effectiveGalleryTheme(),
+                  photo: entry.photo,
+                  ambientTintEnabled: widget.libraryStore.ambientTintEnabled,
                 ),
                 excludeAlbumId: entry.album.albumId,
               );
@@ -312,60 +329,78 @@ class _MotionMomentsPageState extends State<MotionMomentsPage> {
     Set<String> validKeys,
     AdaptivePhotoTheme theme,
   ) async {
-    if (validKeys.isEmpty) return;
+    if (_batchBusy || validKeys.isEmpty) return;
     final selectedEntries = currentEntries
         .where((e) => validKeys.contains(_compositeKey(e)))
         .toList(growable: false);
     if (selectedEntries.isEmpty) return;
 
-    final result = await showBatchEditPhotosMetaDialog(
-      context,
-      theme: theme,
-      selectedCount: selectedEntries.length,
-      initialDateLabel: selectedEntries.first.photo.dateLabel,
-    );
-    if (result == null || !mounted) return;
-    if (result.location == null && result.dateLabel == null) {
-      GlassToast.show(
+    setState(() => _batchBusy = true);
+    try {
+      final result = await showBatchEditPhotosMetaDialog(
         context,
-        '未填写地点或日期，已保留当前选区',
         theme: theme,
-        icon: Icons.info_outline_rounded,
+        selectedCount: selectedEntries.length,
+        initialDateLabel: selectedEntries.first.photo.dateLabel,
       );
-      return;
-    }
+      if (result == null || !mounted) return;
+      if (result.location == null && result.dateLabel == null) {
+        GlassToast.show(
+          context,
+          '未填写地点或日期，已保留当前选区',
+          theme: theme,
+          icon: Icons.info_outline_rounded,
+        );
+        return;
+      }
 
-    final groupedByAlbum = <String, List<String>>{};
-    for (final entry in selectedEntries) {
-      groupedByAlbum
-          .putIfAbsent(entry.album.albumId, () => <String>[])
-          .add(entry.photo.id);
-    }
-    final updated = widget.libraryStore.batchUpdatePhotosMeta(
-      albumPhotoIds: groupedByAlbum,
-      location: result.location,
-      dateLabel: result.dateLabel,
-    );
-    if (updated <= 0) {
+      final groupedByAlbum = <String, List<String>>{};
+      for (final entry in selectedEntries) {
+        groupedByAlbum
+            .putIfAbsent(entry.album.albumId, () => <String>[])
+            .add(entry.photo.id);
+      }
+      final updated = widget.libraryStore.batchUpdatePhotosMeta(
+        albumPhotoIds: groupedByAlbum,
+        location: result.location,
+        dateLabel: result.dateLabel,
+      );
+      if (updated <= 0) {
+        GlassToast.show(
+          context,
+          '未修改任何字段，已保留当前选区',
+          theme: theme,
+          icon: Icons.info_outline_rounded,
+        );
+        return;
+      }
+      setState(() {
+        _selectedCompositeKeys.clear();
+        _isSelecting = false;
+      });
+      V3HapticsBridge.trigger('glass_switch');
       GlassToast.show(
         context,
-        '未修改任何字段，已保留当前选区',
+        '已更新 $updated 张动态照片信息',
         theme: theme,
-        icon: Icons.info_outline_rounded,
+        icon: Icons.check_circle_outline_rounded,
       );
-      return;
+    } catch (_) {
+      if (mounted) {
+        GlassToast.show(
+          context,
+          '批量更新动态照片信息失败，请重试',
+          theme: theme,
+          icon: Icons.error_outline_rounded,
+        );
+      }
+    } finally {
+      if (mounted) {
+        setState(() => _batchBusy = false);
+      } else {
+        _batchBusy = false;
+      }
     }
-    setState(() {
-      _selectedCompositeKeys.clear();
-      _isSelecting = false;
-    });
-    V3HapticsBridge.trigger('glass_switch');
-    GlassToast.show(
-      context,
-      '已更新 $updated 张动态照片信息',
-      theme: theme,
-      icon: Icons.check_circle_outline_rounded,
-    );
   }
 
   Future<void> _moveSelected(
@@ -373,36 +408,54 @@ class _MotionMomentsPageState extends State<MotionMomentsPage> {
     Set<String> validKeys,
     AdaptivePhotoTheme theme,
   ) async {
-    if (validKeys.isEmpty) return;
-    final targetAlbumId = await showMovePhotosSheet(
-      context,
-      libraryStore: widget.libraryStore,
-      theme: theme,
-    );
-    if (targetAlbumId == null || !mounted) return;
-
-    final groupedByFrom = <String, List<String>>{};
-    for (final entry in currentEntries) {
-      if (validKeys.contains(_compositeKey(entry)) &&
-          entry.album.albumId != targetAlbumId) {
-        groupedByFrom
-            .putIfAbsent(entry.album.albumId, () => <String>[])
-            .add(entry.photo.id);
-      }
-    }
-    for (final kv in groupedByFrom.entries) {
-      widget.libraryStore.movePhotos(
-        fromAlbumId: kv.key,
-        toAlbumId: targetAlbumId,
-        photoIds: kv.value,
+    if (_batchBusy || validKeys.isEmpty) return;
+    setState(() => _batchBusy = true);
+    try {
+      final targetAlbumId = await showMovePhotosSheet(
+        context,
+        libraryStore: widget.libraryStore,
+        theme: theme,
       );
-    }
-    setState(() {
-      _selectedCompositeKeys.clear();
-      _isSelecting = false;
-    });
-    if (groupedByFrom.isNotEmpty) {
-      V3HapticsBridge.trigger('heart_bloom');
+      if (targetAlbumId == null || !mounted) return;
+
+      final groupedByFrom = <String, List<String>>{};
+      for (final entry in currentEntries) {
+        if (validKeys.contains(_compositeKey(entry)) &&
+            entry.album.albumId != targetAlbumId) {
+          groupedByFrom
+              .putIfAbsent(entry.album.albumId, () => <String>[])
+              .add(entry.photo.id);
+        }
+      }
+      for (final kv in groupedByFrom.entries) {
+        widget.libraryStore.movePhotos(
+          fromAlbumId: kv.key,
+          toAlbumId: targetAlbumId,
+          photoIds: kv.value,
+        );
+      }
+      setState(() {
+        _selectedCompositeKeys.clear();
+        _isSelecting = false;
+      });
+      if (groupedByFrom.isNotEmpty) {
+        V3HapticsBridge.trigger('heart_bloom');
+      }
+    } catch (_) {
+      if (mounted) {
+        GlassToast.show(
+          context,
+          '移动动态照片未能完成，请重试',
+          theme: theme,
+          icon: Icons.error_outline_rounded,
+        );
+      }
+    } finally {
+      if (mounted) {
+        setState(() => _batchBusy = false);
+      } else {
+        _batchBusy = false;
+      }
     }
   }
 
@@ -411,71 +464,86 @@ class _MotionMomentsPageState extends State<MotionMomentsPage> {
     Set<String> validKeys,
     AdaptivePhotoTheme theme,
   ) async {
-    if (validKeys.isEmpty) return;
+    if (_batchBusy || validKeys.isEmpty) return;
     final count = validKeys.length;
-    final confirmed = await showDialog<bool>(
-      context: context,
-      builder: (dCtx) => AlertDialog(
-        backgroundColor: theme.surfaceSecondary,
-        title: Text(
-          '删除选中的 $count 张动态照片？',
-          style: TextStyle(color: theme.textPrimary, fontSize: 17),
-        ),
-        content: Text(
-          '删除后照片及伴生动态视频将从对应相册移除，无法撤销。',
-          style: TextStyle(color: theme.textSecondary, fontSize: 13.5),
-        ),
-        actions: <Widget>[
-          TextButton(
-            onPressed: () {
-              if (ModalRoute.of(dCtx)?.isCurrent != true) return;
-              Navigator.of(dCtx).pop(false);
-            },
-            child: Text('取消', style: TextStyle(color: theme.textSecondary)),
+    setState(() => _batchBusy = true);
+    try {
+      final confirmed = await showDialog<bool>(
+        context: context,
+        builder: (dCtx) => AlertDialog(
+          backgroundColor: theme.surfaceSecondary,
+          title: Text(
+            '删除选中的 $count 张动态照片？',
+            style: TextStyle(color: theme.textPrimary, fontSize: 17),
           ),
-          TextButton(
-            onPressed: () {
-              if (ModalRoute.of(dCtx)?.isCurrent != true) return;
-              Navigator.of(dCtx).pop(true);
-            },
-            child: Text(
-              '确认删除',
-              style: TextStyle(color: theme.dangerColor),
+          content: Text(
+            '删除后照片及伴生动态视频将从对应相册移除，无法撤销。',
+            style: TextStyle(color: theme.textSecondary, fontSize: 13.5),
+          ),
+          actions: <Widget>[
+            TextButton(
+              onPressed: () {
+                if (ModalRoute.of(dCtx)?.isCurrent != true) return;
+                Navigator.of(dCtx).pop(false);
+              },
+              child: Text('取消', style: TextStyle(color: theme.textSecondary)),
             ),
-          ),
-        ],
-      ),
-    );
-    if (confirmed != true || !mounted) return;
+            TextButton(
+              onPressed: () {
+                if (ModalRoute.of(dCtx)?.isCurrent != true) return;
+                Navigator.of(dCtx).pop(true);
+              },
+              child: Text(
+                '确认删除',
+                style: TextStyle(color: theme.dangerColor),
+              ),
+            ),
+          ],
+        ),
+      );
+      if (confirmed != true || !mounted) return;
 
-    final groupedByFrom = <String, List<String>>{};
-    for (final entry in currentEntries) {
-      if (validKeys.contains(_compositeKey(entry))) {
-        groupedByFrom
-            .putIfAbsent(entry.album.albumId, () => <String>[])
-            .add(entry.photo.id);
+      final groupedByFrom = <String, List<String>>{};
+      for (final entry in currentEntries) {
+        if (validKeys.contains(_compositeKey(entry))) {
+          groupedByFrom
+              .putIfAbsent(entry.album.albumId, () => <String>[])
+              .add(entry.photo.id);
+        }
       }
-    }
-    final removed = await performAlbumDeletion(
-      context,
-      widget.libraryStore,
-      () => widget.libraryStore.deletePhotoBatch(groupedByFrom),
-    );
-    if (removed && mounted) {
-      setState(() {
-        _selectedCompositeKeys.clear();
-        _isSelecting = false;
-      });
+      final removed = await performAlbumDeletion(
+        context,
+        widget.libraryStore,
+        () => widget.libraryStore.deletePhotoBatch(groupedByFrom),
+      );
+      if (removed && mounted) {
+        setState(() {
+          _selectedCompositeKeys.clear();
+          _isSelecting = false;
+        });
+      }
+    } catch (_) {
+      if (mounted) {
+        GlassToast.show(
+          context,
+          '删除动态照片未能完成，请重试',
+          theme: theme,
+          icon: Icons.error_outline_rounded,
+        );
+      }
+    } finally {
+      if (mounted) {
+        setState(() => _batchBusy = false);
+      } else {
+        _batchBusy = false;
+      }
     }
   }
 
   @override
   Widget build(BuildContext context) {
     return AnimatedBuilder(
-      animation: Listenable.merge(<Listenable>[
-        widget.libraryStore,
-        widget.interactionStore.totalExtraHeartsNotifier,
-      ]),
+      animation: _mergedListenable,
       builder: (context, _) {
         final allMotion = widget.libraryStore.allMotionPhotoEntries();
         final liveCount = allMotion.where((e) => e.photo.isLivePhoto).length;
@@ -532,9 +600,9 @@ class _MotionMomentsPageState extends State<MotionMomentsPage> {
         }
 
         return PopScope(
-          canPop: !effectiveSelecting,
+          canPop: !effectiveSelecting && !_batchBusy,
           onPopInvokedWithResult: (didPop, _) {
-            if (!didPop && _isSelecting) {
+            if (!didPop && !_batchBusy && _isSelecting) {
               setState(() {
                 _isSelecting = false;
                 _selectedCompositeKeys.clear();
@@ -565,7 +633,7 @@ class _MotionMomentsPageState extends State<MotionMomentsPage> {
                   ),
                 ),
                 CustomScrollView(
-                  key: const ValueKey<String>('motion_moments_scroll'),
+                  key: const PageStorageKey<String>('motion_moments_scroll'),
                   controller: _scrollController,
                   physics: const BouncingScrollPhysics(
                     parent: AlwaysScrollableScrollPhysics(),
@@ -589,10 +657,24 @@ class _MotionMomentsPageState extends State<MotionMomentsPage> {
                                 children: <Widget>[
                                   GalleryBackButton(
                                     theme: theme,
-                                    tooltip: '返回上一页',
+                                    enabled: !_batchBusy,
+                                    tooltip: effectiveSelecting
+                                        ? '退出多选'
+                                        : '返回上一页',
                                     onTap: () {
+                                      if (_batchBusy) return;
                                       V3HapticsBridge.trigger('light_tap');
-                                      Navigator.of(context).pop();
+                                      if (_isSelecting) {
+                                        setState(() {
+                                          _isSelecting = false;
+                                          _selectedCompositeKeys.clear();
+                                        });
+                                        return;
+                                      }
+                                      if (ModalRoute.of(context)?.isCurrent ==
+                                          true) {
+                                        Navigator.of(context).pop();
+                                      }
                                     },
                                   ),
                                   const SizedBox(width: 6),
@@ -632,6 +714,7 @@ class _MotionMomentsPageState extends State<MotionMomentsPage> {
                                       flex: 0,
                                       child: Semantics(
                                         button: true,
+                                        excludeSemantics: true,
                                         label: '播放动态剧场',
                                         child: SpringPressable(
                                           key: const Key(
@@ -645,40 +728,53 @@ class _MotionMomentsPageState extends State<MotionMomentsPage> {
                                           rippleColor: theme.accent,
                                           feedbackStyle:
                                               SpringFeedbackStyle.ritual,
-                                          child: Container(
-                                            padding: const EdgeInsets.symmetric(
-                                              horizontal: 11,
-                                              vertical: 7,
+                                          child: ConstrainedBox(
+                                            constraints: const BoxConstraints(
+                                              minHeight: 44.0,
                                             ),
-                                            decoration: BoxDecoration(
-                                              borderRadius:
-                                                  BorderRadius.circular(999),
-                                              color: theme.controlActiveBg,
-                                            ),
-                                            child: Row(
-                                              mainAxisSize: MainAxisSize.min,
-                                              children: <Widget>[
-                                                Icon(
-                                                  Icons.play_arrow_rounded,
-                                                  size: 15,
-                                                  color: theme.controlActiveFg,
+                                            child: Center(
+                                              child: Container(
+                                                padding:
+                                                    const EdgeInsets.symmetric(
+                                                      horizontal: 11,
+                                                      vertical: 7,
+                                                    ),
+                                                decoration: BoxDecoration(
+                                                  borderRadius:
+                                                      BorderRadius.circular(
+                                                        999,
+                                                      ),
+                                                  color: theme.controlActiveBg,
                                                 ),
-                                                const SizedBox(width: 3),
-                                                Flexible(
-                                                  child: Text(
-                                                    '播放动态剧场',
-                                                    maxLines: 1,
-                                                    overflow:
-                                                        TextOverflow.ellipsis,
-                                                    style: TextStyle(
-                                                      fontSize: 12,
-                                                      fontWeight: FontWeight.w600,
+                                                child: Row(
+                                                  mainAxisSize:
+                                                      MainAxisSize.min,
+                                                  children: <Widget>[
+                                                    Icon(
+                                                      Icons.play_arrow_rounded,
+                                                      size: 15,
                                                       color:
                                                           theme.controlActiveFg,
                                                     ),
-                                                  ),
+                                                    const SizedBox(width: 3),
+                                                    Flexible(
+                                                      child: Text(
+                                                        '播放动态剧场',
+                                                        maxLines: 1,
+                                                        overflow: TextOverflow
+                                                            .ellipsis,
+                                                        style: TextStyle(
+                                                          fontSize: 12,
+                                                          fontWeight:
+                                                              FontWeight.w600,
+                                                          color: theme
+                                                              .controlActiveFg,
+                                                        ),
+                                                      ),
+                                                    ),
+                                                  ],
                                                 ),
-                                              ],
+                                              ),
                                             ),
                                           ),
                                         ),
@@ -688,200 +784,315 @@ class _MotionMomentsPageState extends State<MotionMomentsPage> {
                                 ],
                               ),
                               const SizedBox(height: 12),
-                              Row(
-                                children: <Widget>[
-                                  Expanded(
-                                    child: SingleChildScrollView(
-                                      scrollDirection: Axis.horizontal,
-                                      physics: const BouncingScrollPhysics(),
-                                      child: Row(
-                                        children: MotionMomentsFilter.values
-                                            .map((filter) {
-                                          final active = _filter == filter;
-                                          final count = switch (filter) {
-                                            MotionMomentsFilter.all =>
-                                              allMotion.length,
-                                            MotionMomentsFilter.live =>
-                                              liveCount,
-                                            MotionMomentsFilter.animated =>
-                                              animatedCount,
-                                          };
-                                          return Padding(
-                                            padding: const EdgeInsets.only(
-                                              right: 7,
-                                            ),
-                                            child: SpringPressable(
-                                              key: Key(
-                                                'motion_filter_${filter.name}',
-                                              ),
-                                              onTap: () {
-                                                if (_filter != filter) {
-                                                  V3HapticsBridge.trigger(
-                                                    'light_tap',
-                                                  );
-                                                  setState(() {
-                                                    _filter = filter;
-                                                    _selectedCompositeKeys
-                                                        .clear();
-                                                  });
-                                                }
-                                              },
-                                              borderRadius: 999,
-                                              rippleColor: theme.accent,
-                                              child: AnimatedContainer(
-                                                duration: AppMotion.quickSwitch,
-                                                curve: AppMotion.switchCurve,
-                                                padding:
-                                                    const EdgeInsets.symmetric(
-                                                  horizontal: 11,
-                                                  vertical: 6,
-                                                ),
-                                                decoration: BoxDecoration(
-                                                  borderRadius:
-                                                      BorderRadius.circular(
-                                                    999,
+                              MediaQuery.withClampedTextScaling(
+                                maxScaleFactor: 1.15,
+                                child: Row(
+                                  children: <Widget>[
+                                    Expanded(
+                                      child: SingleChildScrollView(
+                                        scrollDirection: Axis.horizontal,
+                                        physics: const BouncingScrollPhysics(),
+                                        child: Row(
+                                          children: MotionMomentsFilter.values
+                                              .map((filter) {
+                                                final active = _filter == filter;
+                                                final count = switch (filter) {
+                                                  MotionMomentsFilter.all =>
+                                                    allMotion.length,
+                                                  MotionMomentsFilter.live =>
+                                                    liveCount,
+                                                  MotionMomentsFilter.animated =>
+                                                    animatedCount,
+                                                };
+                                                return Padding(
+                                                  padding:
+                                                      const EdgeInsets.only(
+                                                        right: 7,
+                                                      ),
+                                                  child: Semantics(
+                                                    button: true,
+                                                    selected: active,
+                                                    excludeSemantics: true,
+                                                    label:
+                                                        '${filter.label}，$count 张',
+                                                    child: SpringPressable(
+                                                      key: Key(
+                                                        'motion_filter_${filter.name}',
+                                                      ),
+                                                      onTap: _batchBusy
+                                                          ? null
+                                                          : () {
+                                                              if (_filter !=
+                                                                  filter) {
+                                                                V3HapticsBridge
+                                                                    .trigger(
+                                                                      'light_tap',
+                                                                    );
+                                                                setState(() {
+                                                                  _filter =
+                                                                      filter;
+                                                                  _selectedCompositeKeys
+                                                                      .clear();
+                                                                });
+                                                              }
+                                                            },
+                                                      borderRadius: 999,
+                                                      rippleColor: theme.accent,
+                                                      child: ConstrainedBox(
+                                                        constraints:
+                                                            const BoxConstraints(
+                                                              minHeight: 44.0,
+                                                            ),
+                                                        child: Center(
+                                                          child: AnimatedContainer(
+                                                            duration: AppMotion
+                                                                .reduceMotionOf(
+                                                                  context,
+                                                                )
+                                                                ? Duration.zero
+                                                                : AppMotion
+                                                                      .quickSwitch,
+                                                            curve: AppMotion
+                                                                .switchCurve,
+                                                            padding:
+                                                                const EdgeInsets.symmetric(
+                                                                  horizontal: 11,
+                                                                  vertical: 6,
+                                                                ),
+                                                            decoration:
+                                                                BoxDecoration(
+                                                                  borderRadius:
+                                                                      BorderRadius.circular(
+                                                                        999,
+                                                                      ),
+                                                                  color: active
+                                                                      ? theme
+                                                                            .controlActiveBg
+                                                                      : theme
+                                                                            .cardSurfaceBg,
+                                                                  border: Border.all(
+                                                                    color: active
+                                                                        ? theme
+                                                                              .controlActiveBg
+                                                                        : theme
+                                                                              .cardBorderColor,
+                                                                  ),
+                                                                ),
+                                                            child: Text(
+                                                              '${filter.label} ($count)',
+                                                              maxLines: 1,
+                                                              softWrap: false,
+                                                              style: TextStyle(
+                                                                fontSize: 11.8,
+                                                                fontWeight:
+                                                                    active
+                                                                    ? FontWeight
+                                                                          .w600
+                                                                    : FontWeight
+                                                                          .w400,
+                                                                color: active
+                                                                    ? theme
+                                                                          .controlActiveFg
+                                                                    : theme
+                                                                          .textPrimary,
+                                                              ),
+                                                            ),
+                                                          ),
+                                                        ),
+                                                      ),
+                                                    ),
                                                   ),
-                                                  color: active
-                                                      ? theme.controlActiveBg
-                                                      : theme.cardSurfaceBg,
-                                                  border: Border.all(
-                                                    color: active
-                                                        ? theme.controlActiveBg
-                                                        : theme.cardBorderColor,
-                                                  ),
-                                                ),
-                                                child: Text(
-                                                  '${filter.label} ($count)',
-                                                  style: TextStyle(
-                                                    fontSize: 11.8,
-                                                    fontWeight: active
-                                                        ? FontWeight.w600
-                                                        : FontWeight.w400,
-                                                    color: active
-                                                        ? theme.controlActiveFg
-                                                        : theme.textPrimary,
-                                                  ),
-                                                ),
-                                              ),
-                                            ),
-                                          );
-                                        }).toList(growable: false),
+                                                );
+                                              })
+                                              .toList(growable: false),
+                                        ),
                                       ),
                                     ),
-                                  ),
-                                  const SizedBox(width: 6),
-                                  LiquidGlassContainer(
-                                    theme: theme,
-                                    borderRadius: 999,
-                                    blurSigma: 0,
-                                    enableBlur: false,
-                                    fillColor: theme.glassFillElevated,
-                                    padding: const EdgeInsets.all(3),
-                                    child: Row(
-                                      mainAxisSize: MainAxisSize.min,
-                                      children: <Widget>[
-                                        for (var idx = 0;
-                                            idx < columnOptions.length;
-                                            idx++)
-                                          () {
-                                            final int cols = columnOptions[idx];
-                                            final bool active =
-                                                effectiveColumns == cols;
-                                            return GestureDetector(
-                                              key: Key('motion_grid_$cols'),
-                                              onTap: () {
-                                                if (effectiveColumns != cols) {
-                                                  V3HapticsBridge.trigger(
-                                                    'light_tap',
-                                                  );
-                                                  setState(
-                                                    () =>
-                                                        _columnTierIndex = idx,
-                                                  );
-                                                }
-                                              },
-                                              child: AnimatedContainer(
-                                                duration: AppMotion.quickSwitch,
-                                                curve: AppMotion.switchCurve,
-                                                padding:
-                                                    const EdgeInsets.symmetric(
-                                                  horizontal: 8,
-                                                  vertical: 4.5,
-                                                ),
-                                                decoration: BoxDecoration(
-                                                  borderRadius:
-                                                      BorderRadius.circular(
-                                                    999,
-                                                  ),
-                                                  color: active
-                                                      ? theme.controlActiveBg
-                                                      : Colors.transparent,
-                                                ),
-                                                child: Text(
-                                                  '$cols列',
-                                                  style: TextStyle(
-                                                    fontSize: 11.2,
-                                                    fontWeight: active
-                                                        ? FontWeight.w600
-                                                        : FontWeight.w400,
-                                                    color: active
-                                                        ? theme.controlActiveFg
-                                                        : theme.textSecondary,
-                                                  ),
-                                                ),
-                                              ),
-                                            );
-                                          }(),
-                                      ],
-                                    ),
-                                  ),
-                                  const SizedBox(width: 6),
-                                  Semantics(
-                                    button: true,
-                                    label: _isSelecting ? '完成选择' : '选择动态照片',
-                                    child: SpringPressable(
-                                      key: const Key('motion_select_toggle'),
-                                    onTap: () {
-                                      if (!_isSelecting &&
-                                          filteredEntries.isEmpty) {
-                                        return;
-                                      }
-                                      V3HapticsBridge.trigger('light_tap');
-                                      setState(() {
-                                        _isSelecting = !_isSelecting;
-                                        if (!_isSelecting) {
-                                          _selectedCompositeKeys.clear();
-                                        }
-                                      });
-                                    },
-                                    borderRadius: 999,
-                                    rippleColor: theme.accent,
-                                    child: LiquidGlassContainer(
+                                    const SizedBox(width: 6),
+                                    LiquidGlassContainer(
                                       theme: theme,
                                       borderRadius: 999,
                                       blurSigma: 0,
                                       enableBlur: false,
-                                      fillColor: _isSelecting
-                                          ? theme.controlActiveBg
-                                          : theme.glassFillElevated,
-                                      padding: const EdgeInsets.symmetric(
-                                        horizontal: 11,
-                                        vertical: 6.5,
+                                      fillColor: theme.glassFillElevated,
+                                      padding: const EdgeInsets.all(3),
+                                      child: Row(
+                                        mainAxisSize: MainAxisSize.min,
+                                        children: <Widget>[
+                                          for (
+                                            var idx = 0;
+                                            idx < columnOptions.length;
+                                            idx++
+                                          )
+                                            () {
+                                              final int cols =
+                                                  columnOptions[idx];
+                                              final bool active =
+                                                  effectiveColumns == cols;
+                                              return Semantics(
+                                                button: true,
+                                                selected: active,
+                                                excludeSemantics: true,
+                                                label: '切换为 $cols 列网格',
+                                                child: GestureDetector(
+                                                  key: Key('motion_grid_$cols'),
+                                                  behavior:
+                                                      HitTestBehavior.opaque,
+                                                  onTap: () {
+                                                    if (effectiveColumns !=
+                                                        cols) {
+                                                      V3HapticsBridge.trigger(
+                                                        'light_tap',
+                                                      );
+                                                      setState(
+                                                        () => _columnTierIndex =
+                                                            idx,
+                                                      );
+                                                    }
+                                                  },
+                                                  child: ConstrainedBox(
+                                                    constraints:
+                                                        const BoxConstraints(
+                                                          minWidth: 38.0,
+                                                          minHeight: 38.0,
+                                                        ),
+                                                    child: Center(
+                                                      child: AnimatedContainer(
+                                                        duration:
+                                                            AppMotion
+                                                                .reduceMotionOf(
+                                                                  context,
+                                                                )
+                                                            ? Duration.zero
+                                                            : AppMotion
+                                                                  .quickSwitch,
+                                                        curve: AppMotion
+                                                            .switchCurve,
+                                                        padding:
+                                                            const EdgeInsets.symmetric(
+                                                              horizontal: 8,
+                                                              vertical: 4.5,
+                                                            ),
+                                                        decoration: BoxDecoration(
+                                                          borderRadius:
+                                                              BorderRadius.circular(
+                                                                999,
+                                                              ),
+                                                          color: active
+                                                              ? theme
+                                                                    .controlActiveBg
+                                                              : Colors
+                                                                    .transparent,
+                                                        ),
+                                                        child: Text(
+                                                          '$cols列',
+                                                          maxLines: 1,
+                                                          softWrap: false,
+                                                          style: TextStyle(
+                                                            fontSize: 11.2,
+                                                            fontWeight: active
+                                                                ? FontWeight
+                                                                      .w600
+                                                                : FontWeight
+                                                                      .w400,
+                                                            color: active
+                                                                ? theme
+                                                                      .controlActiveFg
+                                                                : theme
+                                                                      .textSecondary,
+                                                          ),
+                                                        ),
+                                                      ),
+                                                    ),
+                                                  ),
+                                                ),
+                                              );
+                                            }(),
+                                        ],
                                       ),
-                                      child: Text(
-                                        _isSelecting ? '完成' : '选择',
-                                        style: ThemeTypography.metaStyle(
-                                          fontSize: 12,
-                                          fontWeight: FontWeight.w500,
-                                          color: _isSelecting
-                                              ? theme.controlActiveFg
-                                              : theme.textPrimary,
+                                    ),
+                                    const SizedBox(width: 6),
+                                    Semantics(
+                                      button: true,
+                                      enabled:
+                                          !_batchBusy &&
+                                          (_isSelecting ||
+                                              filteredEntries.isNotEmpty),
+                                      excludeSemantics: true,
+                                      label: _isSelecting ? '完成选择' : '选择动态照片',
+                                      child: Opacity(
+                                        opacity:
+                                            (_batchBusy ||
+                                                (!_isSelecting &&
+                                                    filteredEntries.isEmpty))
+                                            ? 0.48
+                                            : 1.0,
+                                        child: SpringPressable(
+                                          key: const Key(
+                                            'motion_select_toggle',
+                                          ),
+                                          onTap:
+                                              (_batchBusy ||
+                                                  (!_isSelecting &&
+                                                      filteredEntries.isEmpty))
+                                              ? null
+                                              : () {
+                                                  V3HapticsBridge.trigger(
+                                                    'light_tap',
+                                                  );
+                                                  setState(() {
+                                                    _isSelecting =
+                                                        !_isSelecting;
+                                                    if (!_isSelecting) {
+                                                      _selectedCompositeKeys
+                                                          .clear();
+                                                    }
+                                                  });
+                                                },
+                                          borderRadius: 999,
+                                          rippleColor: theme.accent,
+                                          child: ConstrainedBox(
+                                            constraints: const BoxConstraints(
+                                              minWidth: 44.0,
+                                              minHeight: 44.0,
+                                            ),
+                                            child: Center(
+                                              child: LiquidGlassContainer(
+                                                theme: theme,
+                                                borderRadius: 999,
+                                                blurSigma: 0,
+                                                enableBlur: false,
+                                                fillColor: _isSelecting
+                                                    ? theme.controlActiveBg
+                                                    : theme.glassFillElevated,
+                                                padding:
+                                                    const EdgeInsets.symmetric(
+                                                      horizontal: 11,
+                                                      vertical: 6.5,
+                                                    ),
+                                                child: Text(
+                                                  _isSelecting ? '完成' : '选择',
+                                                  maxLines: 1,
+                                                  softWrap: false,
+                                                  style:
+                                                      ThemeTypography.metaStyle(
+                                                        fontSize: 12,
+                                                        fontWeight:
+                                                            FontWeight.w500,
+                                                        color: _isSelecting
+                                                            ? theme
+                                                                  .controlActiveFg
+                                                            : theme.textPrimary,
+                                                      ),
+                                                ),
+                                              ),
+                                            ),
+                                          ),
                                         ),
                                       ),
                                     ),
-                                  ),
-                                  ),
-                                ],
+                                  ],
+                                ),
                               ),
                             ],
                           ),
@@ -912,16 +1123,22 @@ class _MotionMomentsPageState extends State<MotionMomentsPage> {
                             ),
                             child: Row(
                               children: <Widget>[
-                                Text(
-                                  group.dateLabel,
-                                  style: ThemeTypography.sectionHeadingStyle(
-                                    fontSize: 15,
-                                    color: theme.textPrimary,
+                                Flexible(
+                                  child: Text(
+                                    group.dateLabel,
+                                    maxLines: 1,
+                                    overflow: TextOverflow.ellipsis,
+                                    style: ThemeTypography.sectionHeadingStyle(
+                                      fontSize: 15,
+                                      color: theme.textPrimary,
+                                    ),
                                   ),
                                 ),
                                 const SizedBox(width: 8),
                                 Text(
                                   '${group.entries.length}张',
+                                  maxLines: 1,
+                                  softWrap: false,
                                   style: ThemeTypography.monoMetaStyle(
                                     fontSize: 11.5,
                                     color: theme.textSecondary,
@@ -1064,8 +1281,8 @@ class _MotionMomentsPageState extends State<MotionMomentsPage> {
                 ),
                 if (effectiveSelecting)
                   Positioned(
-                    left: 18,
-                    right: 18,
+                    left: safeLeft + 18,
+                    right: safeRight + 18,
                     bottom: safeBottom + 14,
                     child: Center(
                       child: ConstrainedBox(
@@ -1162,7 +1379,9 @@ class _MotionMomentsPageState extends State<MotionMomentsPage> {
                 onTap: () {
                   V3HapticsBridge.trigger('light_tap');
                   if (allMotionEmpty) {
-                    Navigator.of(context).pop();
+                    if (ModalRoute.of(context)?.isCurrent == true) {
+                      Navigator.of(context).pop();
+                    }
                   } else {
                     setState(() {
                       _filter = MotionMomentsFilter.all;

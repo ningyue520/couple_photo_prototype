@@ -136,6 +136,7 @@ class _EditorialCollageStudioPageState
   final Map<String, CollageSlotTransform> _slotTransforms =
       <String, CollageSlotTransform>{};
   bool _exporting = false;
+  bool _sheetOpen = false;
   bool _remoteDraggingLeft = false;
   bool _remoteDraggingRight = false;
   bool _remoteSnapX = false;
@@ -239,7 +240,7 @@ class _EditorialCollageStudioPageState
       _selectedEntries.length >= _config.template.minPhotos;
 
   Future<void> _openPublicPhotoPicker() async {
-    if (_exporting) return;
+    if (_exporting || _sheetOpen) return;
     V3HapticsBridge.trigger('light_tap');
     final allPublic = widget.libraryStore.allPhotoEntries();
     if (allPublic.isEmpty) {
@@ -252,23 +253,29 @@ class _EditorialCollageStudioPageState
       return;
     }
 
-    final picked = await showGalleryModalSheet<List<LibraryPhotoEntry>>(
-      context: context,
-      theme: _canvasTheme,
-      sheetKey: const Key('collage_public_photo_picker'),
-      maxHeightFactor: 0.84,
-      contentPadding: const EdgeInsets.fromLTRB(14, 0, 14, 12),
-      builder: (sheetCtx) => _PublicLibraryPhotoPickerSheet(
+    _sheetOpen = true;
+    final List<LibraryPhotoEntry>? picked;
+    try {
+      picked = await showGalleryModalSheet<List<LibraryPhotoEntry>>(
+        context: context,
         theme: _canvasTheme,
-        libraryStore: widget.libraryStore,
-        initialSelected: _selectedEntries,
-        minCount: 2,
-        maxCount: 6,
-      ),
-    );
+        sheetKey: const Key('collage_public_photo_picker'),
+        maxHeightFactor: 0.84,
+        contentPadding: const EdgeInsets.fromLTRB(14, 0, 14, 12),
+        builder: (sheetCtx) => _PublicLibraryPhotoPickerSheet(
+          theme: _canvasTheme,
+          libraryStore: widget.libraryStore,
+          initialSelected: _selectedEntries,
+          minCount: 2,
+          maxCount: 6,
+        ),
+      );
+    } finally {
+      _sheetOpen = false;
+    }
     if (!mounted || picked == null || picked.isEmpty) return;
     setState(() {
-      _selectedEntries = picked.take(6).toList();
+      _selectedEntries = picked!.take(6).toList();
       if (!_config.template.supportsCount(_selectedEntries.length)) {
         _config = _config.copyWith(
           template: CollageTemplateKind.recommendedForCount(
@@ -288,30 +295,36 @@ class _EditorialCollageStudioPageState
   }
 
   Future<void> _openTextWatermarkEditor() async {
-    if (_exporting) return;
+    if (_exporting || _sheetOpen) return;
     V3HapticsBridge.trigger('light_tap');
-    final updated = await showGalleryModalSheet<CollageStudioConfig>(
-      context: context,
-      theme: _canvasTheme,
-      sheetKey: const Key('collage_text_editor_sheet'),
-      maxHeightFactor: 0.86,
-      contentPadding: const EdgeInsets.fromLTRB(18, 2, 18, 14),
-      builder: (sheetCtx) {
-        final editor = _CollageTextEditorSheet(
-          theme: _canvasTheme,
-          initialConfig: _config,
-        );
-        if (GalleryModalSheetScope.isDesktopModalOf(sheetCtx)) {
-          return editor;
-        }
-        return KeyboardAwareSheetWrapper(
-          theme: _canvasTheme,
-          child: editor,
-        );
-      },
-    );
+    _sheetOpen = true;
+    final CollageStudioConfig? updated;
+    try {
+      updated = await showGalleryModalSheet<CollageStudioConfig>(
+        context: context,
+        theme: _canvasTheme,
+        sheetKey: const Key('collage_text_editor_sheet'),
+        maxHeightFactor: 0.86,
+        contentPadding: const EdgeInsets.fromLTRB(18, 2, 18, 14),
+        builder: (sheetCtx) {
+          final editor = _CollageTextEditorSheet(
+            theme: _canvasTheme,
+            initialConfig: _config,
+          );
+          if (GalleryModalSheetScope.isDesktopModalOf(sheetCtx)) {
+            return editor;
+          }
+          return KeyboardAwareSheetWrapper(
+            theme: _canvasTheme,
+            child: editor,
+          );
+        },
+      );
+    } finally {
+      _sheetOpen = false;
+    }
     if (!mounted || updated == null) return;
-    setState(() => _config = updated);
+    setState(() => _config = updated!);
   }
 
   void _swapRemotePairOrder() {
@@ -340,17 +353,24 @@ class _EditorialCollageStudioPageState
     final boundary =
         _canvasBoundaryKey.currentContext?.findRenderObject()
             as RenderRepaintBoundary?;
-    if (boundary == null) return null;
+    if (boundary == null ||
+        !boundary.attached ||
+        !boundary.hasSize ||
+        boundary.size.isEmpty) {
+      return null;
+    }
     if (boundary.debugNeedsPaint) {
       WidgetsBinding.instance.scheduleFrame();
       await WidgetsBinding.instance.endOfFrame;
-      if (!mounted) return null;
+      if (!mounted || !boundary.attached || !boundary.hasSize || boundary.size.isEmpty) {
+        return null;
+      }
     }
 
     // 按画布实际尺寸动态限幅像素比（长边 <= 2400px），防止超长胶片卷导出 OOM
     final size = boundary.size;
     final maxSide = math.max(size.width, size.height).clamp(1.0, 4000.0);
-    final double pixelRatio = (2400.0 / maxSide).clamp(1.5, 2.8);
+    final double pixelRatio = (2400.0 / maxSide).clamp(1.0, 2.8);
 
     final ui.Image image = await boundary.toImage(pixelRatio: pixelRatio);
     Uint8List? bytes;
@@ -853,6 +873,9 @@ class _EditorialCollageStudioPageState
                       const SizedBox(width: 4),
                       Text(
                         '标题与水印',
+                        maxLines: 1,
+                        softWrap: false,
+                        overflow: TextOverflow.ellipsis,
                         style: ThemeTypography.metaStyle(
                           color: theme.textPrimary,
                           fontSize: 11.5,
@@ -973,24 +996,15 @@ class _EditorialCollageStudioPageState
     final double splitBottomPad = safeBottom > 0 ? safeBottom + 10 : 14;
 
     Widget buildSplitControlScrollContent({required bool includeExportsInside}) {
-      return Column(
-        crossAxisAlignment: CrossAxisAlignment.stretch,
-        children: <Widget>[
-          Text(
-            '版式与模板',
-            style: ThemeTypography.metaStyle(
-              color: theme.textSecondary,
-              fontSize: 11.5,
-              fontWeight: FontWeight.w600,
-            ),
-          ),
-          const SizedBox(height: 8),
-          buildTemplateSelector(wrapLayout: true),
-          if (_config.template ==
-              CollageTemplateKind.remoteOldPhotoComposite) ...<Widget>[
-            const SizedBox(height: 12),
+      return MediaQuery.withClampedTextScaling(
+        maxScaleFactor: 1.25,
+        child: Column(
+          crossAxisAlignment: CrossAxisAlignment.stretch,
+          children: <Widget>[
             Text(
-              '画面融合参数',
+              '版式与模板',
+              maxLines: 1,
+              overflow: TextOverflow.ellipsis,
               style: ThemeTypography.metaStyle(
                 color: theme.textSecondary,
                 fontSize: 11.5,
@@ -998,46 +1012,75 @@ class _EditorialCollageStudioPageState
               ),
             ),
             const SizedBox(height: 8),
-            _buildRemoteCompositeControls(theme, compact || isCompactHeight),
-          ],
-          const SizedBox(height: 14),
-          Row(
-            children: <Widget>[
+            buildTemplateSelector(wrapLayout: true),
+            if (_config.template ==
+                CollageTemplateKind.remoteOldPhotoComposite) ...<Widget>[
+              const SizedBox(height: 12),
               Text(
-                '相纸底色与文字',
+                '画面融合参数',
+                maxLines: 1,
+                overflow: TextOverflow.ellipsis,
                 style: ThemeTypography.metaStyle(
                   color: theme.textSecondary,
                   fontSize: 11.5,
                   fontWeight: FontWeight.w600,
                 ),
               ),
-              const Spacer(),
-              Container(
-                padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 2),
-                decoration: BoxDecoration(
-                  color: theme.surfaceSecondary,
-                  borderRadius: BorderRadius.circular(999),
-                ),
-                child: Text(
-                  _config.themeId.label,
-                  style: ThemeTypography.metaStyle(
-                    color: theme.accent,
-                    fontSize: 10.5,
-                    fontWeight: FontWeight.w600,
+              const SizedBox(height: 8),
+              _buildRemoteCompositeControls(theme, compact || isCompactHeight),
+            ],
+            const SizedBox(height: 14),
+            Row(
+              children: <Widget>[
+                Expanded(
+                  child: Text(
+                    '相纸底色与文字',
+                    maxLines: 1,
+                    overflow: TextOverflow.ellipsis,
+                    style: ThemeTypography.metaStyle(
+                      color: theme.textSecondary,
+                      fontSize: 11.5,
+                      fontWeight: FontWeight.w600,
+                    ),
                   ),
                 ),
-              ),
+                const SizedBox(width: 8),
+                Flexible(
+                  flex: 0,
+                  child: Container(
+                    padding: const EdgeInsets.symmetric(
+                      horizontal: 8,
+                      vertical: 2,
+                    ),
+                    decoration: BoxDecoration(
+                      color: theme.surfaceSecondary,
+                      borderRadius: BorderRadius.circular(999),
+                    ),
+                    child: Text(
+                      _config.themeId.label,
+                      maxLines: 1,
+                      softWrap: false,
+                      overflow: TextOverflow.ellipsis,
+                      style: ThemeTypography.metaStyle(
+                        color: theme.accent,
+                        fontSize: 10.5,
+                        fontWeight: FontWeight.w600,
+                      ),
+                    ),
+                  ),
+                ),
+              ],
+            ),
+            const SizedBox(height: 6),
+            buildThemeAndTextBar(showInlineNameTag: false),
+            if (includeExportsInside) ...<Widget>[
+              const SizedBox(height: 14),
+              Divider(height: 0.6, thickness: 0.6, color: theme.dividerColor),
+              const SizedBox(height: 12),
+              buildExportActionsBar(stackedForRail: true),
             ],
-          ),
-          const SizedBox(height: 6),
-          buildThemeAndTextBar(showInlineNameTag: false),
-          if (includeExportsInside) ...<Widget>[
-            const SizedBox(height: 14),
-            Divider(height: 0.6, thickness: 0.6, color: theme.dividerColor),
-            const SizedBox(height: 12),
-            buildExportActionsBar(stackedForRail: true),
           ],
-        ],
+        ),
       );
     }
 
@@ -1050,33 +1093,37 @@ class _EditorialCollageStudioPageState
         systemNavigationBarColor: theme.canvasBase,
         systemNavigationBarIconBrightness: theme.statusBarIconBrightness,
       ),
-      child: Scaffold(
-        key: const Key('editorial_collage_studio_page'),
-        backgroundColor: theme.canvasBase,
-        body: SafeArea(
-          bottom: false,
-          child: Column(
-            crossAxisAlignment: CrossAxisAlignment.stretch,
-            children: <Widget>[
-              // 顶部极净导航栏（外边距对齐 spec.horizontalPadding）
-              Padding(
-                padding: EdgeInsets.fromLTRB(
-                  hPad,
-                  isCompactHeight ? 2 : 8,
-                  hPad,
-                  isCompactHeight ? 2 : 6,
-                ),
-                child: Row(
-                  children: <Widget>[
-                    GalleryBackButton(
-                      key: const Key('collage_back_btn'),
-                      theme: theme,
-                      onTap: () {
-                        if (ModalRoute.of(context)?.isCurrent == true) {
-                          Navigator.of(context).pop();
-                        }
-                      },
-                    ),
+      child: PopScope(
+        canPop: !_exporting,
+        child: Scaffold(
+          key: const Key('editorial_collage_studio_page'),
+          backgroundColor: theme.canvasBase,
+          body: SafeArea(
+            bottom: false,
+            child: Column(
+              crossAxisAlignment: CrossAxisAlignment.stretch,
+              children: <Widget>[
+                // 顶部极净导航栏（外边距对齐 spec.horizontalPadding）
+                Padding(
+                  padding: EdgeInsets.fromLTRB(
+                    hPad,
+                    isCompactHeight ? 2 : 8,
+                    hPad,
+                    isCompactHeight ? 2 : 6,
+                  ),
+                  child: Row(
+                    children: <Widget>[
+                      GalleryBackButton(
+                        key: const Key('collage_back_btn'),
+                        theme: theme,
+                        enabled: !_exporting,
+                        onTap: () {
+                          if (_exporting) return;
+                          if (ModalRoute.of(context)?.isCurrent == true) {
+                            Navigator.of(context).pop();
+                          }
+                        },
+                      ),
                     const SizedBox(width: 6),
                     Expanded(
                       child: Column(
@@ -1387,6 +1434,7 @@ class _EditorialCollageStudioPageState
               ],
             ],
           ),
+        ),
         ),
       ),
     );

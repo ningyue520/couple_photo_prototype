@@ -418,6 +418,7 @@ class AlbumLibraryStore extends ChangeNotifier {
   bool _loadFailed = false;
   bool _storageFrozen = false;
   bool _nativeFreezeHeld = false;
+  String? _nativeFreezeLeaseId;
   bool _pendingWriteWhileFrozen = false;
   bool _disposed = false;
 
@@ -742,9 +743,18 @@ class AlbumLibraryStore extends ChangeNotifier {
 
   Future<void> _releaseNativeFreezeIfHeld() async {
     if (!_nativeFreezeHeld) return;
+    final leaseId = _nativeFreezeLeaseId;
     _nativeFreezeHeld = false;
+    _nativeFreezeLeaseId = null;
     try {
-      await _channel.invokeMethod<Object?>('exitStorageFreeze');
+      if (leaseId != null && leaseId.isNotEmpty) {
+        await _channel.invokeMethod<Object?>(
+          'exitStorageFreeze',
+          <String, Object?>{'leaseId': leaseId},
+        );
+      } else {
+        await _channel.invokeMethod<Object?>('exitStorageFreeze');
+      }
     } on MissingPluginException {
       // Safe no-op in pure Dart / test environments.
     } on PlatformException {
@@ -755,6 +765,7 @@ class AlbumLibraryStore extends ChangeNotifier {
   /// 同步恢复本地冻结标记、后台取色及待写快照调度（严禁在进入冻结 Future 内 await 自身造成死锁）。
   void _restoreLocalFreezeStateSync() {
     _nativeFreezeHeld = false;
+    _nativeFreezeLeaseId = null;
     if (!_storageFrozen) return;
     _storageFrozen = false;
     PhotoPaletteExtractor.setPaused(false);
@@ -811,8 +822,31 @@ class AlbumLibraryStore extends ChangeNotifier {
     }
     if (_nativeFreezeHeld) return;
     try {
-      final result = await _channel.invokeMethod<Object?>('enterStorageFreeze');
-      if (result == true) {
+      Object? result;
+      var fellBackToLegacy = false;
+      try {
+        result = await _channel.invokeMethod<Object?>(
+          'enterStorageFreezeLease',
+          const <String, Object?>{'reason': 'library_store_exclusive_freeze'},
+        );
+      } on MissingPluginException {
+        fellBackToLegacy = true;
+      }
+      if (fellBackToLegacy || result == null) {
+        result = await _channel.invokeMethod<Object?>('enterStorageFreeze');
+      }
+      if (result is Map) {
+        if (result['ok'] == true) {
+          final rawLease = result['leaseId'];
+          _nativeFreezeLeaseId =
+              rawLease is String && rawLease.trim().isNotEmpty
+                  ? rawLease.trim()
+                  : null;
+          _nativeFreezeHeld = true;
+          return;
+        }
+      } else if (result == true) {
+        _nativeFreezeLeaseId = null;
         _nativeFreezeHeld = true;
         return;
       }

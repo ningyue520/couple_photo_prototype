@@ -201,22 +201,31 @@ class TabletAlbumPortraitHeroCard extends StatelessWidget {
                             const SizedBox(width: 6),
                             Semantics(
                               button: true,
+                              excludeSemantics: true,
                               label: '更多相册操作',
                               child: SpringPressable(
                                 onTap: onMoreTap,
                                 borderRadius: 999,
                                 rippleColor: theme.accent,
-                                child: Container(
-                                  width: 34,
-                                  height: 34,
-                                  decoration: BoxDecoration(
-                                    shape: BoxShape.circle,
-                                    color: theme.surfaceSecondary,
+                                child: ConstrainedBox(
+                                  constraints: const BoxConstraints(
+                                    minWidth: 44,
+                                    minHeight: 44,
                                   ),
-                                  child: Icon(
-                                    Icons.more_horiz_rounded,
-                                    size: 17,
-                                    color: theme.textPrimary,
+                                  child: Center(
+                                    child: Container(
+                                      width: 34,
+                                      height: 34,
+                                      decoration: BoxDecoration(
+                                        shape: BoxShape.circle,
+                                        color: theme.surfaceSecondary,
+                                      ),
+                                      child: Icon(
+                                        Icons.more_horiz_rounded,
+                                        size: 17,
+                                        color: theme.textPrimary,
+                                      ),
+                                    ),
                                   ),
                                 ),
                               ),

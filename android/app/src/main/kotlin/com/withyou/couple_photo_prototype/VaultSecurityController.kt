@@ -400,6 +400,7 @@ class VaultSecurityController(
          * 同步落盘一次性异机迁移标志（供冷启崩溃恢复阶段在控制器实例化前调用）：
          * 避免进程被杀或冷启恢复替换暗室文件后因 `apply()` 异步丢失导致异机重签被拒。
          */
+        @JvmStatic
         fun markCrossDeviceMigrationPending(context: Context) {
             val editor = context.applicationContext
                 .getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)

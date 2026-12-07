@@ -35,18 +35,21 @@ class ViewerTopOverlayBar extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
+    final bool reduceMotion = AppMotion.reduceMotionOf(context);
     return IgnorePointer(
       ignoring: !visible,
       child: AnimatedOpacity(
         key: const Key('viewer_top_overlay_bar'),
         opacity: visible ? 1.0 : 0.0,
-        duration: const Duration(milliseconds: 180),
+        duration: reduceMotion
+            ? Duration.zero
+            : const Duration(milliseconds: 180),
         child: SafeArea(
           bottom: false,
           child: Padding(
-            padding: const EdgeInsets.fromLTRB(14, 9, 14, 9),
-            child: SizedBox(
-              height: 36,
+            padding: const EdgeInsets.fromLTRB(10, 5, 10, 5),
+            child: ConstrainedBox(
+              constraints: const BoxConstraints(minHeight: 44),
               child: Row(
                 crossAxisAlignment: CrossAxisAlignment.center,
                 children: <Widget>[
@@ -60,20 +63,28 @@ class ViewerTopOverlayBar extends StatelessWidget {
                         onTap: onBackTap,
                         borderRadius: 999,
                         rippleColor: theme.accent,
-                        child: LiquidGlassContainer(
-                          borderRadius: 999,
-                          blurSigma: 0,
-                          enableBlur: false,
-                          fillColor: theme.glassFillElevated,
-                          theme: theme,
-                          child: SizedBox(
-                            width: 36,
-                            height: 36,
-                            child: Center(
-                              child: Icon(
-                                Icons.arrow_back_ios_new_rounded,
-                                size: 17,
-                                color: theme.textPrimary,
+                        child: ConstrainedBox(
+                          constraints: const BoxConstraints(
+                            minWidth: 44,
+                            minHeight: 44,
+                          ),
+                          child: Center(
+                            child: LiquidGlassContainer(
+                              borderRadius: 999,
+                              blurSigma: 0,
+                              enableBlur: false,
+                              fillColor: theme.glassFillElevated,
+                              theme: theme,
+                              child: SizedBox(
+                                width: 36,
+                                height: 36,
+                                child: Center(
+                                  child: Icon(
+                                    Icons.arrow_back_ios_new_rounded,
+                                    size: 17,
+                                    color: theme.textPrimary,
+                                  ),
+                                ),
                               ),
                             ),
                           ),
@@ -82,7 +93,7 @@ class ViewerTopOverlayBar extends StatelessWidget {
                     ),
                   ),
                   if (!isFlipped) ...<Widget>[
-                    const SizedBox(width: 8),
+                    const SizedBox(width: 6),
                     Expanded(
                       child: Align(
                         alignment: Alignment.centerRight,
@@ -116,32 +127,40 @@ class ViewerTopOverlayBar extends StatelessWidget {
                                 ),
                               ),
                               if (onDarkroomInfoTap != null) ...<Widget>[
-                                const SizedBox(width: 6),
-                                SpringPressable(
-                                  key: const Key('viewer_darkroom_info_btn'),
-                                  onTap: onDarkroomInfoTap,
-                                  borderRadius: 999,
-                                  rippleColor: theme.accent,
-                                  child: Semantics(
-                                    button: true,
-                                    excludeSemantics: true,
-                                    label: '查看照片暗房参数与色票',
-                                    child: Tooltip(
-                                      message: '暗房参数',
-                                      child: LiquidGlassContainer(
-                                        borderRadius: 999,
-                                        blurSigma: 0,
-                                        enableBlur: false,
-                                        fillColor: theme.glassFillElevated,
-                                        theme: theme,
-                                        child: SizedBox(
-                                          width: 36,
-                                          height: 36,
-                                          child: Center(
-                                            child: Icon(
-                                              Icons.info_outline_rounded,
-                                              size: 17.5,
-                                              color: theme.textPrimary,
+                                const SizedBox(width: 4),
+                                Semantics(
+                                  button: true,
+                                  excludeSemantics: true,
+                                  label: '查看照片暗房参数与色票',
+                                  child: Tooltip(
+                                    message: '暗房参数',
+                                    child: SpringPressable(
+                                      key: const Key('viewer_darkroom_info_btn'),
+                                      onTap: onDarkroomInfoTap,
+                                      borderRadius: 999,
+                                      rippleColor: theme.accent,
+                                      child: ConstrainedBox(
+                                        constraints: const BoxConstraints(
+                                          minWidth: 44,
+                                          minHeight: 44,
+                                        ),
+                                        child: Center(
+                                          child: LiquidGlassContainer(
+                                            borderRadius: 999,
+                                            blurSigma: 0,
+                                            enableBlur: false,
+                                            fillColor: theme.glassFillElevated,
+                                            theme: theme,
+                                            child: SizedBox(
+                                              width: 36,
+                                              height: 36,
+                                              child: Center(
+                                                child: Icon(
+                                                  Icons.info_outline_rounded,
+                                                  size: 17.5,
+                                                  color: theme.textPrimary,
+                                                ),
+                                              ),
                                             ),
                                           ),
                                         ),
@@ -151,34 +170,42 @@ class ViewerTopOverlayBar extends StatelessWidget {
                                 ),
                               ],
                               for (final action in extraTrailingActions) ...<Widget>[
-                                const SizedBox(width: 6),
+                                const SizedBox(width: 4),
                                 action,
                               ],
-                              const SizedBox(width: 6),
-                              SpringPressable(
-                                onTap: onMoreTap,
-                                borderRadius: 999,
-                                rippleColor: theme.accent,
-                                child: Semantics(
-                                  button: true,
-                                  excludeSemantics: true,
-                                  label: '更多操作',
-                                  child: Tooltip(
-                                    message: '更多操作',
-                                    child: LiquidGlassContainer(
-                                      borderRadius: 999,
-                                      blurSigma: 0,
-                                      enableBlur: false,
-                                      fillColor: theme.glassFillElevated,
-                                      theme: theme,
-                                      child: SizedBox(
-                                        width: 36,
-                                        height: 36,
-                                        child: Center(
-                                          child: Icon(
-                                            Icons.more_horiz_rounded,
-                                            size: 18.5,
-                                            color: theme.textPrimary,
+                              const SizedBox(width: 4),
+                              Semantics(
+                                button: true,
+                                excludeSemantics: true,
+                                label: '更多操作',
+                                child: Tooltip(
+                                  message: '更多操作',
+                                  child: SpringPressable(
+                                    onTap: onMoreTap,
+                                    borderRadius: 999,
+                                    rippleColor: theme.accent,
+                                    child: ConstrainedBox(
+                                      constraints: const BoxConstraints(
+                                        minWidth: 44,
+                                        minHeight: 44,
+                                      ),
+                                      child: Center(
+                                        child: LiquidGlassContainer(
+                                          borderRadius: 999,
+                                          blurSigma: 0,
+                                          enableBlur: false,
+                                          fillColor: theme.glassFillElevated,
+                                          theme: theme,
+                                          child: SizedBox(
+                                            width: 36,
+                                            height: 36,
+                                            child: Center(
+                                              child: Icon(
+                                                Icons.more_horiz_rounded,
+                                                size: 18.5,
+                                                color: theme.textPrimary,
+                                              ),
+                                            ),
                                           ),
                                         ),
                                       ),
@@ -248,12 +275,15 @@ class ViewerBottomOverlayBar extends StatelessWidget {
       if (photo.weatherTag.trim().isNotEmpty) photo.weatherTag.trim(),
     ].join(' · ');
 
+    final bool reduceMotion = AppMotion.reduceMotionOf(context);
     return IgnorePointer(
       ignoring: !visible,
       child: AnimatedOpacity(
         key: const Key('viewer_bottom_overlay_bar'),
         opacity: visible ? 1.0 : 0.0,
-        duration: const Duration(milliseconds: 180),
+        duration: reduceMotion
+            ? Duration.zero
+            : const Duration(milliseconds: 180),
         child: SafeArea(
           top: false,
           child: Padding(

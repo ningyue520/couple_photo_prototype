@@ -1,4 +1,5 @@
 import 'dart:async';
+import 'dart:math' as math;
 
 import 'package:material_ui/material_ui.dart';
 
@@ -406,19 +407,22 @@ class _BucketPhotoPickerSheetBodyState
   @override
   Widget build(BuildContext context) {
     final theme = widget.theme;
-    final media = MediaQuery.of(context);
-    final screenWidth = media.size.width;
-    final dpr = media.devicePixelRatio;
-    final maxH = (media.size.height - media.viewInsets.bottom - 24).clamp(
-      320.0,
-      media.size.height * 0.90,
+    final Size screenSize = MediaQuery.sizeOf(context);
+    final double screenWidth = screenSize.width;
+    final double dpr = MediaQuery.devicePixelRatioOf(context);
+    final double viewInsetsBottom = MediaQuery.viewInsetsOf(context).bottom;
+    final double upperH = math.max(180.0, screenSize.height * 0.90);
+    final double lowerH = math.min(320.0, upperH);
+    final double maxH = (screenSize.height - viewInsetsBottom - 24).clamp(
+      lowerH,
+      upperH,
     );
 
     final Color shadowInk =
         theme.isLight ? const Color(0xFF2F2A26) : const Color(0xFF0E0D0C);
 
     return Padding(
-      padding: EdgeInsets.fromLTRB(10, 0, 10, media.viewInsets.bottom + 10),
+      padding: EdgeInsets.fromLTRB(10, 0, 10, viewInsetsBottom + 10),
       child: ConstrainedBox(
         constraints: BoxConstraints(maxHeight: maxH),
         child: Container(

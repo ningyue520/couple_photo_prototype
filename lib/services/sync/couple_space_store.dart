@@ -5,8 +5,14 @@ import 'package:flutter/foundation.dart';
 import 'package:flutter/services.dart';
 
 import '../../models/couple_space_model.dart';
+import '../../models/text_highlight_span.dart';
 import 'couple_sync_merge_engine.dart';
 import 'couple_sync_protocol.dart';
+
+/// 本地照片隔离层解析回调（由 [CoupleLibraryBridge] 注入，确保出站日记/高亮严格按本地真实隔离层 Fail-Closed）。
+typedef PhotoLayerResolver =
+    ({String albumId, SpaceIsolationLayer layer, bool isDeliverable})?
+    Function(String photoId);
 
 /// 火漆扫码配对一次性邀请载荷（默认 10 分钟过期，仅线下扫码或私密渠道交换）。
 @immutable
@@ -575,6 +581,8 @@ class CoupleSpaceStore extends ChangeNotifier {
 
   /// 真机冷启动后原生 Keystore 不回传明文主密钥，由本标记驱动原生加解密与解绑发包。
   bool _hasActiveSpaceKey = false;
+  /// 按传输通道隔离的拉取游标（彻底杜绝 Cloud 整型游标污染 WebDAV 时间戳游标）。
+  final Map<String, String> _lastPullCursorsByTransport = <String, String>{};
   String? _lastPullCursor;
   String? _attentionReason;
   bool _nativeChannelAvailable = false;
@@ -589,6 +597,10 @@ class CoupleSpaceStore extends ChangeNotifier {
 
   /// 活动信箱聚合缓存版本号与最大保留条数，避免 UI 每次 build 重复全量排序折叠。
   static const int _maxRawActivities = 500;
+  static const int _maxPersonalLayerOps = 500;
+  static const int _maxPairingInviteTtlMs = 30 * 60 * 1000;
+  static const int _maxDeviceAuthTtlMs = 15 * 60 * 1000;
+  static const int _maxFutureClockSkewMs = 2 * 60 * 1000;
   int _activitiesRevision = 0;
   int _cachedActivitiesRevision = -1;
   List<CoupleActivityEvent> _cachedAggregatedActivities =
@@ -598,11 +610,13 @@ class CoupleSpaceStore extends ChangeNotifier {
   Map<String, dynamic> Function()? _bridgeStateExporter;
   void Function(Map<String, dynamic> state)? _bridgeStateImporter;
   Map<String, dynamic>? _pendingImportedBridgeState;
+  PhotoLayerResolver? _photoLayerResolver;
 
   /// 未经端到端验签的远端解绑信号（仅暂停同步并提示核实，绝不静默销毁主密钥）。
   RemoteUnbindSignal? _unverifiedRemoteUnbindSignal;
 
-  /// 防重入互斥锁：串行化通道切换与体面解绑。
+  /// 防重入互斥锁：串行化配对/入房、通道切换与体面解绑，严防并发击穿 1v1 排他锁。
+  bool _pairingOpInFlight = false;
   Future<bool>? _connectTransportInFlight;
   Future<void>? _unbindInFlight;
 
@@ -614,6 +628,12 @@ class CoupleSpaceStore extends ChangeNotifier {
 
   /// 多设备授权 nonce 对应的首次设备 ID，防同一授权码被第二台陌生设备抢注。
   final Map<String, String> _consumedDeviceAuthNonceOwners = <String, String>{};
+
+  /// 主设备签发的多设备一次性授权 nonce 白名单（`authNonce -> expiresAtMs`）。
+  final Map<String, int> _issuedDeviceAuthNonces = <String, int>{};
+
+  /// 因重放授权码或越权接入被拉黑的设备 ID，拦截其后续全部业务 SyncOp。
+  final Set<String> _blockedReplayDeviceIds = <String>{};
 
   /// 记录刚因 TTL 超时自动清理的待配对空间 ID，便于超时回执返回精确 `inviteExpired`。
   final Set<String> _expiredPendingSpaceIds = <String>{};
@@ -657,12 +677,116 @@ class CoupleSpaceStore extends ChangeNotifier {
     Map<String, dynamic> Function()? exporter,
     void Function(Map<String, dynamic> state)? importer,
   }) {
-    if (exporter == null || identical(_bridgeStateExporter, exporter)) {
+    if (exporter == null || _bridgeStateExporter == exporter) {
       _bridgeStateExporter = null;
     }
-    if (importer == null || identical(_bridgeStateImporter, importer)) {
+    if (importer == null || _bridgeStateImporter == importer) {
       _bridgeStateImporter = null;
     }
+  }
+
+  /// 注册本地照片隔离层解析器（由 `CoupleLibraryBridge` 绑定，杜绝 `photo == null` 时误回落 `shared` 越权外发）。
+  void registerPhotoLayerResolver(PhotoLayerResolver? resolver) {
+    _photoLayerResolver = resolver;
+  }
+
+  /// 解除本地照片隔离层解析器（使用值相等比对，避免 Dart 实例方法 tear-off `identical` 恒假陷阱）。
+  void unregisterPhotoLayerResolver(PhotoLayerResolver? resolver) {
+    if (resolver == null || _photoLayerResolver == resolver) {
+      _photoLayerResolver = null;
+    }
+  }
+
+  /// 供前端（如看图页背面）判断指定照片当前是否处于可向伴侣同步的公开 `shared` 层。
+  ///
+  /// - 若所属相册为 `personal` 私享或未揭晓 `surpriseDraft` 惊喜盲盒，严格返回 `false`；
+  /// - 若已挂载 `CoupleLibraryBridge` 但无法在本地图库或同步引擎定位到该公开照片，按 Fail-Closed 返回 `false`。
+  bool isPhotoDeliverableToPartner({
+    required String photoId,
+    String? albumId,
+  }) {
+    final resolved = _resolveDiaryOutboundContext(
+      photoId: photoId,
+      explicitAlbumId: albumId,
+      requireExistingOrKnownWhenUnbound: false,
+    );
+    if (resolved.layer != SpaceIsolationLayer.shared) return false;
+    if (resolved.albumId.isNotEmpty) {
+      final albumMeta = _mergeEngine.albums[resolved.albumId];
+      if (albumMeta != null &&
+          (albumMeta.layer == SpaceIsolationLayer.personal ||
+              albumMeta.isSealedSurprise)) {
+        return false;
+      }
+    }
+    return true;
+  }
+
+  ({String albumId, SpaceIsolationLayer layer}) _resolveDiaryOutboundContext({
+    required String photoId,
+    String? explicitAlbumId,
+    SpaceIsolationLayer? layerOverride,
+    String? entryId,
+    required bool requireExistingOrKnownWhenUnbound,
+  }) {
+    final canonical = _mergeEngine.resolveCanonicalPhotoId(photoId);
+    final photo = _mergeEngine.photos[canonical];
+    final localMeta =
+        _photoLayerResolver?.call(canonical) ??
+        (photoId.trim() != canonical
+            ? _photoLayerResolver?.call(photoId.trim())
+            : null);
+
+    final cleanExplicitAlbum = explicitAlbumId?.trim() ?? '';
+    final resolvedAlbumId = cleanExplicitAlbum.isNotEmpty
+        ? cleanExplicitAlbum
+        : (localMeta != null && localMeta.albumId.isNotEmpty
+              ? localMeta.albumId
+              : (photo?.albumId ?? ''));
+    final albumMeta = resolvedAlbumId.isNotEmpty
+        ? _mergeEngine.albums[resolvedAlbumId]
+        : null;
+    final cleanEntryId = entryId?.trim() ?? '';
+    final existingDiary = cleanEntryId.isNotEmpty
+        ? _mergeEngine.diaryEntryById(cleanEntryId)
+        : null;
+    final recordedDiaryLayer = cleanEntryId.isNotEmpty
+        ? _mergeEngine.diaryLayerById(cleanEntryId)
+        : null;
+
+    if (layerOverride == SpaceIsolationLayer.personal ||
+        localMeta?.layer == SpaceIsolationLayer.personal ||
+        photo?.layer == SpaceIsolationLayer.personal ||
+        albumMeta?.layer == SpaceIsolationLayer.personal ||
+        recordedDiaryLayer == SpaceIsolationLayer.personal) {
+      return (albumId: resolvedAlbumId, layer: SpaceIsolationLayer.personal);
+    }
+    if (layerOverride == SpaceIsolationLayer.surpriseDraft ||
+        localMeta?.layer == SpaceIsolationLayer.surpriseDraft ||
+        photo?.layer == SpaceIsolationLayer.surpriseDraft ||
+        (albumMeta != null && albumMeta.isSealedSurprise) ||
+        recordedDiaryLayer == SpaceIsolationLayer.surpriseDraft) {
+      return (
+        albumId: resolvedAlbumId,
+        layer: SpaceIsolationLayer.surpriseDraft,
+      );
+    }
+    if (localMeta != null && !localMeta.isDeliverable) {
+      return (albumId: resolvedAlbumId, layer: SpaceIsolationLayer.personal);
+    }
+
+    if (photo == null && localMeta == null) {
+      // 真机已绑定桥接层却无法定位该公开照片时，严格 Fail-Closed 为 personal，绝不默认回落 shared 外发！
+      if (_photoLayerResolver != null) {
+        return (albumId: resolvedAlbumId, layer: SpaceIsolationLayer.personal);
+      }
+      // 纯 Store 无桥接环境：高亮更新若目标日记与照片均不存在，同样 Fail-Closed 防盲发
+      if (requireExistingOrKnownWhenUnbound && existingDiary == null) {
+        return (albumId: resolvedAlbumId, layer: SpaceIsolationLayer.personal);
+      }
+    }
+
+    return (albumId: resolvedAlbumId, layer: SpaceIsolationLayer.shared);
   }
 
   /// 主动请求触发一次防抖持久化（供桥接层更新隔离层/隐藏集合后使用）。
@@ -705,12 +829,15 @@ class CoupleSpaceStore extends ChangeNotifier {
     _consumedInviteHashes.clear();
     _consumedDeviceAuthNonces.clear();
     _consumedDeviceAuthNonceOwners.clear();
+    _issuedDeviceAuthNonces.clear();
+    _blockedReplayDeviceIds.clear();
     _expiredPendingSpaceIds.clear();
     _savedTransportMeta = const <String, dynamic>{};
     _pendingImportedBridgeState = null;
     _unverifiedRemoteUnbindSignal = null;
     _activePendingInvite = null;
     _lastAcceptedChallengeCode = '';
+    _lastPullCursorsByTransport.clear();
     _lastPullCursor = null;
     _latestCheckpoint = null;
     _coViewState = null;
@@ -902,6 +1029,9 @@ class CoupleSpaceStore extends ChangeNotifier {
       'myPublicKeyB64': _myPublicKeyB64,
       'localSeq': _localSeq,
       'lastPullCursor': _lastPullCursor,
+      'lastPullCursorsByTransport': Map<String, String>.from(
+        _lastPullCursorsByTransport,
+      ),
       'lastAcceptedChallengeCode': _lastAcceptedChallengeCode,
       'space': _space.toJson(),
       'activities': _rawActivities.map((e) => e.toJson()).toList(growable: false),
@@ -929,6 +1059,8 @@ class CoupleSpaceStore extends ChangeNotifier {
       'consumedDeviceAuthNonceOwners': Map<String, String>.from(
         _consumedDeviceAuthNonceOwners,
       ),
+      'issuedDeviceAuthNonces': Map<String, int>.from(_issuedDeviceAuthNonces),
+      'blockedReplayDeviceIds': _blockedReplayDeviceIds.toList(growable: false),
       'checkpoint': checkpoint.toJson(),
       'transportMeta': _savedTransportMeta,
     };
@@ -939,28 +1071,65 @@ class CoupleSpaceStore extends ChangeNotifier {
   /// V11.2 排他锁红线：当前处于 `paired` 态时严禁导入其他 `spaceId` 的快照覆盖现役绑定；
   /// 亦严禁通过旧快照复活已记入本地墓碑的解绑空间。
   void importPersistenceSnapshot(Map<String, dynamic> data) {
+    final now = _nowMsProvider();
+    _expireStalePendingPairingIfNeeded(notify: false);
     final rawSpacePreview = data['space'];
     final incomingSpace = rawSpacePreview is Map
         ? CoupleSpace.fromJson(Map<String, dynamic>.from(rawSpacePreview))
         : null;
 
-    if (_space.isPaired &&
+    // 先聚合快照自带墓碑，防止自相矛盾的快照将已解绑空间重新复活。
+    final incomingUnboundHashes = <String>{..._localUnboundSpaceHashes};
+    final previewHashes = data['localUnboundSpaceHashes'];
+    if (previewHashes is List) {
+      incomingUnboundHashes.addAll(
+        previewHashes.whereType<String>().map((s) => s.trim()).where((s) => s.isNotEmpty),
+      );
+    }
+
+    if (_space.isPaired && incomingSpace != null) {
+      final incomingSpaceId = incomingSpace.spaceId.trim();
+      final currentPartner = _space.partner;
+      final incomingPartner = incomingSpace.partner;
+      final spaceChanged =
+          incomingSpaceId.isNotEmpty && incomingSpaceId != _space.spaceId;
+      final downgradedFromPaired = !incomingSpace.isPaired;
+      final partnerTampered =
+          currentPartner != null &&
+          (incomingPartner == null ||
+              incomingPartner.memberId != currentPartner.memberId ||
+              (currentPartner.identityPublicKeyB64.isNotEmpty &&
+                  incomingPartner.identityPublicKeyB64.isNotEmpty &&
+                  incomingPartner.identityPublicKeyB64 !=
+                      currentPartner.identityPublicKeyB64));
+      if (spaceChanged || downgradedFromPaired || partnerTampered) {
+        throw PairingExclusiveLockException(
+          code: PairingExclusiveLockCode.alreadyPaired,
+          message:
+              '当前已与「${_space.partner?.displayName ?? 'Ta'}」绑定在《${_space.spaceName}》，解除当前绑定前不可通过快照覆写、替换伴侣或降级状态',
+          currentSpaceId: _space.spaceId,
+          currentPartnerName: _space.partner?.displayName ?? 'Ta',
+        );
+      }
+    }
+
+    if (_space.pairingState == CouplePairingState.pairingPending &&
         incomingSpace != null &&
-        incomingSpace.spaceId.isNotEmpty &&
-        incomingSpace.spaceId != _space.spaceId) {
+        incomingSpace.spaceId.trim().isNotEmpty &&
+        incomingSpace.spaceId.trim() != _space.spaceId) {
       throw PairingExclusiveLockException(
-        code: PairingExclusiveLockCode.alreadyPaired,
-        message:
-            '当前已与「${_space.partner?.displayName ?? 'Ta'}」绑定在《${_space.spaceName}》，解除当前绑定前不可通过快照覆写其他空间',
+        code: PairingExclusiveLockCode.pairingPendingLocked,
+        message: '当前存在未过期的火漆待配对邀请，取消待配对前不可通过快照覆写其他空间',
         currentSpaceId: _space.spaceId,
-        currentPartnerName: _space.partner?.displayName ?? 'Ta',
       );
     }
 
     if (incomingSpace != null &&
         incomingSpace.isPaired &&
         incomingSpace.spaceId.isNotEmpty &&
-        _isSpaceUnboundLocally(incomingSpace.spaceId)) {
+        incomingUnboundHashes.contains(
+          SyncCryptoHelper.lanSpaceIdHash(incomingSpace.spaceId),
+        )) {
       throw PairingExclusiveLockException(
         code: PairingExclusiveLockCode.spaceUnboundTombstone,
         message: '该空间已解除绑定并记入解绑墓碑，禁止通过历史快照复活',
@@ -987,6 +1156,28 @@ class CoupleSpaceStore extends ChangeNotifier {
     }
     _localSeq = (data['localSeq'] as num?)?.toInt() ?? _localSeq;
     _lastPullCursor = data['lastPullCursor'] as String?;
+    _lastPullCursorsByTransport.clear();
+    final rawCursorsByTransport = data['lastPullCursorsByTransport'];
+    if (rawCursorsByTransport is Map) {
+      for (final entry in rawCursorsByTransport.entries) {
+        final k = entry.key.toString().trim();
+        final v = entry.value?.toString().trim() ?? '';
+        if (k.isNotEmpty && v.isNotEmpty) {
+          _lastPullCursorsByTransport[k] = v;
+        }
+      }
+    } else if (_lastPullCursor != null &&
+        _lastPullCursor!.trim().isNotEmpty &&
+        incomingSpace != null &&
+        incomingSpace.transportKind != SyncTransportKind.none) {
+      final kindKey = incomingSpace.transportKind.storageValue;
+      final legacyVal = _lastPullCursor!.trim();
+      final isShortDigits = RegExp(r'^\d{1,12}$').hasMatch(legacyVal);
+      if (!(incomingSpace.transportKind == SyncTransportKind.webdav &&
+          isShortDigits)) {
+        _lastPullCursorsByTransport[kindKey] = legacyVal;
+      }
+    }
     _lastAcceptedChallengeCode =
         (data['lastAcceptedChallengeCode'] as String?)?.trim() ?? '';
 
@@ -1041,6 +1232,7 @@ class CoupleSpaceStore extends ChangeNotifier {
             (e) => SyncOp.fromJson(Map<String, dynamic>.from(e)),
           ),
         );
+      _trimPersonalLayerOps();
     }
     final rawBridgeState = data['bridgeState'];
     if (rawBridgeState is Map) {
@@ -1053,9 +1245,27 @@ class CoupleSpaceStore extends ChangeNotifier {
         _pendingImportedBridgeState = normalizedBridge;
       }
     }
-    final rawHashes = data['localUnboundSpaceHashes'];
-    if (rawHashes is List) {
-      _localUnboundSpaceHashes.addAll(rawHashes.whereType<String>());
+    _localUnboundSpaceHashes.addAll(incomingUnboundHashes);
+    final rawIssuedNonces = data['issuedDeviceAuthNonces'];
+    if (rawIssuedNonces is Map) {
+      _issuedDeviceAuthNonces.clear();
+      for (final entry in rawIssuedNonces.entries) {
+        final exp = entry.value is num ? (entry.value as num).toInt() : 0;
+        if (entry.key.toString().trim().isNotEmpty && exp > now) {
+          _issuedDeviceAuthNonces[entry.key.toString().trim()] = exp;
+        }
+      }
+    }
+    final rawBlockedDevices = data['blockedReplayDeviceIds'];
+    if (rawBlockedDevices is List) {
+      _blockedReplayDeviceIds
+        ..clear()
+        ..addAll(
+          rawBlockedDevices
+              .whereType<String>()
+              .map((s) => s.trim())
+              .where((s) => s.isNotEmpty),
+        );
     }
     final rawConsumedInvites = data['consumedInviteHashes'];
     if (rawConsumedInvites is Map) {
@@ -1099,6 +1309,8 @@ class CoupleSpaceStore extends ChangeNotifier {
     }
     _gcConsumedMaps(_nowMsProvider());
     _expireStalePendingPairingIfNeeded(notify: false);
+    _seedKnownMemberDevicesToEngine();
+    _syncMemberDevicesFromEngine(const <SyncOp>[]);
   }
 
   /// 冷启动从原生私有磁盘恢复双人空间状态与 Keystore 主密钥（单人态零网络唤醒）。
@@ -1134,9 +1346,16 @@ class CoupleSpaceStore extends ChangeNotifier {
               _spaceKeyMaterial = keyB64;
               _hasActiveSpaceKey = true;
             }
+            if (_space.isPaired && !hasKey && keyB64.isEmpty) {
+              _attentionReason = '空间主密钥未在安全存储中就绪，当前无法完成端到端同步，请核验或解绑后重配';
+              _space = _space.copyWith(
+                syncStatus: CoupleSyncStatus.attentionNeeded,
+              );
+            }
           }
         }
       }
+      await _reconcileNativeExclusiveBindingLockOnLoad();
       _loadFailed = false;
       _isLoaded = true;
       if (!_disposed) {
@@ -1403,6 +1622,31 @@ class CoupleSpaceStore extends ChangeNotifier {
     if (factory == null) return false;
     final meta = _savedTransportMeta;
     final currentDev = _space.me?.findDevice(_myDeviceId);
+    final webdavUrl = ((meta['webdavUrl'] as String?) ??
+            (meta['webdavBaseUrl'] as String?) ??
+            (kind == SyncTransportKind.webdav
+                ? meta['endpointUrl'] as String?
+                : null))
+        ?.trim();
+    final cloudUrl = ((meta['cloudUrl'] as String?) ??
+            (meta['cloudBaseUrl'] as String?) ??
+            (kind == SyncTransportKind.cloud
+                ? meta['endpointUrl'] as String?
+                : null))
+        ?.trim();
+    final endpointUrl = switch (kind) {
+      SyncTransportKind.webdav => webdavUrl,
+      SyncTransportKind.cloud => cloudUrl,
+      _ => (meta['endpointUrl'] as String?)?.trim(),
+    };
+    final webdavRootPath = ((meta['webdavRootPath'] as String?) ??
+            (meta['webdavRoot'] as String?) ??
+            '/withyou_sync')
+        .trim();
+    final webdavUser = ((meta['webdavUsername'] as String?) ??
+            (meta['webdavUser'] as String?))
+        ?.trim();
+    final partnerMemberId = _space.partner?.memberId.trim() ?? '';
     final config = SyncTransportConfig(
       spaceId: _space.spaceId,
       memberId: _myMemberId,
@@ -1410,11 +1654,20 @@ class CoupleSpaceStore extends ChangeNotifier {
       deviceName: currentDev?.deviceName ?? '我的设备',
       lanHost: (meta['lanHost'] as String?)?.trim(),
       lanPort: (meta['lanPort'] as num?)?.toInt(),
-      endpointUrl: (meta['endpointUrl'] as String?)?.trim(),
+      endpointUrl: endpointUrl?.isNotEmpty == true ? endpointUrl : null,
+      webdavBaseUrl: webdavUrl?.isNotEmpty == true ? webdavUrl : null,
+      webdavUsername: webdavUser?.isNotEmpty == true ? webdavUser : null,
+      webdavRootPath: webdavRootPath.isNotEmpty
+          ? webdavRootPath
+          : '/withyou_sync',
+      cloudBaseUrl: cloudUrl?.isNotEmpty == true ? cloudUrl : null,
       bandwidthPolicy: _space.bandwidthPolicy,
       extra: <String, Object?>{
-        if (meta['webdavRoot'] is String) 'webdavRoot': meta['webdavRoot'],
-        if (meta['webdavUser'] is String) 'webdavUser': meta['webdavUser'],
+        if (webdavRootPath.isNotEmpty) 'webdavRootPath': webdavRootPath,
+        if (webdavRootPath.isNotEmpty) 'webdavRoot': webdavRootPath,
+        if (webdavUser != null && webdavUser.isNotEmpty)
+          'webdavUser': webdavUser,
+        if (partnerMemberId.isNotEmpty) 'partnerMemberId': partnerMemberId,
         if (meta['allowPrivateLanHttps'] is bool)
           'allowPrivateLanHttps': meta['allowPrivateLanHttps'],
       },
@@ -1676,9 +1929,179 @@ class CoupleSpaceStore extends ChangeNotifier {
     }
   }
 
-  /// 通知原生局域网通道记录已解绑空间哈希墓碑（标准 FIPS 180-4 SHA-256 截断 32 位 hex，
-  /// 与 Android 原生 `CoupleCryptoEngine.sha256Hex(spaceId).take(32)` 逐比特一致，零明文泄露；
-  /// 若原伴侣日后局域网重连携带旧 `X-WithYou-Space`，原生端将精准命中并回 `410 SPACE_UNBOUND`）。
+  /// 冷启加载后对账原生硬件排他锁，防止磁盘快照被替换后与原生 Keystore 排他锁撕裂。
+  Future<void> _reconcileNativeExclusiveBindingLockOnLoad() async {
+    try {
+      final lockRaw = await _syncChannel.invokeMapMethod<Object?, Object?>(
+        'getExclusiveBindingLock',
+      );
+      if (lockRaw == null) return;
+      _nativeChannelAvailable = true;
+      final locked = lockRaw['locked'] == true;
+      final lockedHash = (lockRaw['spaceIdHash'] as String?)?.trim() ?? '';
+      if (!locked || lockedHash.isEmpty) return;
+      if (_space.spaceId.isNotEmpty && !_space.spaceId.startsWith('solo_')) {
+        final localHash = SyncCryptoHelper.lanSpaceIdHash(_space.spaceId);
+        if (localHash != lockedHash) {
+          _attentionReason = '检测到原生硬件排他锁与本地空间记录不一致，已暂停自动同步保护数据';
+          if (_space.isPaired) {
+            _space = _space.copyWith(
+              syncStatus: CoupleSyncStatus.attentionNeeded,
+            );
+          }
+        }
+      }
+    } on MissingPluginException {
+      // 无原生宿主测试环境下平滑跳过。
+    } on PlatformException {
+      // 探测异常不阻断启动加载。
+    }
+  }
+
+  /// 冷启零明文态通过原生 Keystore 补封伴侣排他锁并获取确定性 16-hex 密钥指纹。
+  Future<({bool ok, String spaceKeyFingerprint})>
+  _tryNativeSealExclusiveBindingPartner(
+    String spaceId,
+    String partnerMemberId,
+  ) async {
+    try {
+      final raw = await _syncChannel.invokeMapMethod<Object?, Object?>(
+        'sealExclusiveBindingPartner',
+        <String, Object?>{
+          'spaceId': spaceId,
+          'partnerMemberId': partnerMemberId,
+        },
+      );
+      if (raw == null) {
+        return (ok: false, spaceKeyFingerprint: '');
+      }
+      _nativeChannelAvailable = true;
+      final ok = raw['ok'] != false;
+      final fp = (raw['spaceKeyFingerprint'] as String?)?.trim() ?? '';
+      return (ok: ok, spaceKeyFingerprint: fp);
+    } on MissingPluginException {
+      return (ok: true, spaceKeyFingerprint: '');
+    } on PlatformException catch (e) {
+      if (e.code == 'EXCLUSIVE_BINDING_LOCKED') {
+        throw PairingExclusiveLockException(
+          code: PairingExclusiveLockCode.alreadyPaired,
+          message: '硬件排他锁已锁定其他双人空间，解除当前绑定前拒绝覆写',
+          currentSpaceId: _space.spaceId,
+          currentPartnerName: _space.partner?.displayName ?? 'Ta',
+        );
+      }
+      return (ok: false, spaceKeyFingerprint: '');
+    }
+  }
+
+  /// 计算配对回执 MAC（有内存密钥走纯 Dart，冷启零明文态调原生 Keystore HMAC 通道）。
+  Future<String> _computePairingReceiptMacSafe({
+    required String spaceId,
+    required String challengeCode,
+    required String partnerMemberId,
+    required String partnerPublicKeyB64,
+  }) async {
+    if (_spaceKeyMaterial.isNotEmpty) {
+      return SyncCryptoHelper.computePairingReceiptMac(
+        spaceKeyMaterial: _spaceKeyMaterial,
+        spaceId: spaceId,
+        challengeCode: challengeCode,
+        partnerMemberId: partnerMemberId,
+        partnerPublicKeyB64: partnerPublicKeyB64,
+      );
+    }
+    if (!_hasActiveSpaceKey) return '';
+    try {
+      final raw = await _syncChannel.invokeMapMethod<Object?, Object?>(
+        'computePairingReceiptMac',
+        <String, Object?>{
+          'spaceId': spaceId.trim(),
+          'challengeCode': challengeCode.trim(),
+          'partnerMemberId': partnerMemberId.trim(),
+          'partnerPublicKeyB64': partnerPublicKeyB64.trim(),
+        },
+      );
+      return (raw?['ackMac'] as String?)?.trim() ?? '';
+    } on MissingPluginException {
+      return '';
+    } on PlatformException {
+      return '';
+    }
+  }
+
+  /// 验签配对回执 MAC（强制非空；冷启零明文态调原生 Keystore HMAC 通道，严禁静默放行）。
+  Future<bool> _verifyPairingReceiptMacSafe({
+    required String spaceId,
+    required String challengeCode,
+    required String partnerMemberId,
+    required String partnerPublicKeyB64,
+    required String actualMac,
+  }) async {
+    final cleanMac = actualMac.trim();
+    if (cleanMac.isEmpty) return false;
+    if (_spaceKeyMaterial.isNotEmpty) {
+      return SyncCryptoHelper.verifyPairingReceiptMac(
+        spaceKeyMaterial: _spaceKeyMaterial,
+        spaceId: spaceId,
+        challengeCode: challengeCode,
+        partnerMemberId: partnerMemberId,
+        partnerPublicKeyB64: partnerPublicKeyB64,
+        actualMac: cleanMac,
+      );
+    }
+    if (!_hasActiveSpaceKey) return false;
+    try {
+      final raw = await _syncChannel.invokeMapMethod<Object?, Object?>(
+        'verifyPairingReceiptMac',
+        <String, Object?>{
+          'spaceId': spaceId.trim(),
+          'challengeCode': challengeCode.trim(),
+          'partnerMemberId': partnerMemberId.trim(),
+          'partnerPublicKeyB64': partnerPublicKeyB64.trim(),
+          'ackMac': cleanMac,
+        },
+      );
+      return raw?['verified'] == true;
+    } on MissingPluginException {
+      return false;
+    } on PlatformException {
+      return false;
+    }
+  }
+
+  /// 计算云端 410 / WS `space_unbound` 的端到端 HMAC 解绑证明（有内存密钥走纯 Dart，冷启调原生）。
+  Future<String> _computeCloudUnbindProofSafe({
+    required String spaceId,
+    required String unboundByMemberId,
+    required int unboundAtMs,
+  }) async {
+    if (_spaceKeyMaterial.isNotEmpty) {
+      return SyncCryptoHelper.computeCloudUnbindProof(
+        spaceKeyMaterial: _spaceKeyMaterial,
+        spaceId: spaceId,
+        unboundByMemberId: unboundByMemberId,
+        unboundAtMs: unboundAtMs,
+      );
+    }
+    if (!_hasActiveSpaceKey) return '';
+    try {
+      final raw = await _syncChannel.invokeMapMethod<Object?, Object?>(
+        'computeCloudUnbindProof',
+        <String, Object?>{
+          'spaceId': spaceId.trim(),
+          'unboundByMemberId': unboundByMemberId.trim(),
+          'unboundAtMs': unboundAtMs,
+        },
+      );
+      return (raw?['unbindProof'] as String?)?.trim() ?? '';
+    } on MissingPluginException {
+      return '';
+    } on PlatformException {
+      return '';
+    }
+  }
+
+  /// 通知原生局域网通道记录已解绑空间哈希墓碑（必须同步传 `spaceId` 以便原生派生 `unbindKey` 签发 `X-WithYou-Unbind-Proof`）。
   Future<void> _tryNativeMarkSpaceUnboundTombstone(String spaceId) async {
     final cleanId = spaceId.trim();
     if (cleanId.isEmpty) return;
@@ -1687,7 +2110,7 @@ class CoupleSpaceStore extends ChangeNotifier {
     try {
       await _syncChannel.invokeMethod<Object?>(
         'markSpaceUnboundTombstone',
-        <String, Object?>{'spaceIdHash': hash},
+        <String, Object?>{'spaceId': cleanId, 'spaceIdHash': hash},
       );
     } on MissingPluginException {
       // 无原生宿主测试环境下平滑跳过。
@@ -1808,6 +2231,54 @@ class CoupleSpaceStore extends ChangeNotifier {
       _consumedDeviceAuthNonces.remove(n);
       _consumedDeviceAuthNonceOwners.remove(n);
     }
+    _issuedDeviceAuthNonces.removeWhere((_, exp) => exp < nowMs);
+  }
+
+  /// 将当前 `_space.members` 全部已知非吊销设备种子化进合并引擎，防止引擎按 5 台上限计算时漏算主设备。
+  void _seedKnownMemberDevicesToEngine() {
+    for (final member in _space.members) {
+      for (final dev in member.devices) {
+        _mergeEngine.seedMemberDevice(dev);
+      }
+    }
+  }
+
+  /// 串行互斥执行配对/入房状态跃迁，严防并发双开或双扫击穿 1v1 单偶制排他锁。
+  Future<T> _runExclusivePairingOp<T>(Future<T> Function() action) async {
+    if (_pairingOpInFlight) {
+      throw PairingExclusiveLockException(
+        code: PairingExclusiveLockCode.pairingPendingLocked,
+        message: '已有正在进行中的配对或设备加入操作，请稍候完成后重试',
+        currentSpaceId: _space.spaceId,
+        currentPartnerName: _space.partner?.displayName ?? '',
+      );
+    }
+    _pairingOpInFlight = true;
+    try {
+      return await action();
+    } finally {
+      _pairingOpInFlight = false;
+    }
+  }
+
+  /// 异步等待过期待配对空间清理原生密钥，消除过期清密与紧随新建配对之间的硬件锁竞态。
+  Future<bool> _expireStalePendingPairingIfNeededAsync({
+    bool notify = true,
+  }) async {
+    if (_space.pairingState != CouplePairingState.pairingPending) {
+      return false;
+    }
+    final now = _nowMsProvider();
+    final meta = _space.pendingInviteMeta;
+    final expired = meta == null || meta.isExpiredAt(now);
+    if (!expired) {
+      return false;
+    }
+    final staleSpaceId = _space.spaceId;
+    if (staleSpaceId.isNotEmpty) {
+      await _tryNativeClearSpaceKey(staleSpaceId);
+    }
+    return _expireStalePendingPairingIfNeeded(notify: notify);
   }
 
   bool _isSpaceUnboundLocally(String spaceId) {
@@ -1940,7 +2411,10 @@ class CoupleSpaceStore extends ChangeNotifier {
     _heldSurpriseDraftOps.clear();
     _personalLayerOps.clear();
     _pendingOutboundOps.clear();
+    _lastPullCursorsByTransport.clear();
     _lastPullCursor = null;
+    _issuedDeviceAuthNonces.clear();
+    _blockedReplayDeviceIds.clear();
     _latestCheckpoint = null;
     _coViewState = null;
     _discoveredPeers = const <SyncPeerPresence>[];
@@ -1958,112 +2432,125 @@ class CoupleSpaceStore extends ChangeNotifier {
     int ttlMs = WaxPairingInvite.defaultTtlMs,
     String? customSpaceId,
   }) async {
-    _assertNotPairedForNewBinding('发起新的火漆配对邀请');
-    final now = _nowMsProvider();
-    _gcConsumedMaps(now);
+    return _runExclusivePairingOp(() async {
+      await _expireStalePendingPairingIfNeededAsync(notify: false);
+      _assertNotPairedForNewBinding('发起新的火漆配对邀请');
+      final now = _nowMsProvider();
+      _gcConsumedMaps(now);
+      final clampedTtlMs = ttlMs <= 0
+          ? WaxPairingInvite.defaultTtlMs
+          : ttlMs.clamp(1, _maxPairingInviteTtlMs);
 
-    final spaceId = (customSpaceId != null && customSpaceId.trim().isNotEmpty)
-        ? customSpaceId.trim()
-        : 'spc_${SyncCryptoHelper.randomTokenB64(12)}';
-    SyncSecurityGuard.assertSafeText(spaceId, fieldPath: 'customSpaceId');
-    SyncSecurityGuard.assertSafeText(spaceName, fieldPath: 'spaceName');
-    if (_isSpaceUnboundLocally(spaceId)) {
-      throw PairingExclusiveLockException(
-        code: PairingExclusiveLockCode.spaceUnboundTombstone,
-        message: '该空间已解除绑定并记入墓碑，请使用全新空间标识发起配对',
-        currentSpaceId: spaceId,
-      );
-    }
-
-    // 若之前处于未过期的待配对态，先作废旧邀请并释放旧原生临时锁。
-    if (_space.pairingState == CouplePairingState.pairingPending) {
-      final oldMeta = _space.pendingInviteMeta;
-      if (oldMeta != null && oldMeta.challengeCode.isNotEmpty) {
-        final oldDigest = SyncCryptoHelper.computeInviteDigest(
-          spaceId: oldMeta.spaceId,
-          challengeCode: oldMeta.challengeCode,
+      final spaceId = (customSpaceId != null && customSpaceId.trim().isNotEmpty)
+          ? customSpaceId.trim()
+          : 'spc_${SyncCryptoHelper.randomTokenB64(12)}';
+      SyncSecurityGuard.assertSafeText(spaceId, fieldPath: 'customSpaceId');
+      SyncSecurityGuard.assertSafeText(spaceName, fieldPath: 'spaceName');
+      if (_isSpaceUnboundLocally(spaceId)) {
+        throw PairingExclusiveLockException(
+          code: PairingExclusiveLockCode.spaceUnboundTombstone,
+          message: '该空间已解除绑定并记入墓碑，请使用全新空间标识发起配对',
+          currentSpaceId: spaceId,
         );
-        _consumedInviteHashes[oldDigest] = now;
       }
-      await _tryNativeClearSpaceKey(_space.spaceId);
-    }
 
-    final pubKey = await _tryNativeIdentityPublicKey();
-    _myPublicKeyB64 = pubKey;
-    final sharedKey = SyncCryptoHelper.randomTokenB64(32);
-    final challenge = SyncCryptoHelper.randomTokenB64(12);
+      // 先异步查询局域网信息与本机公钥，再执行清旧密与写新密，消除挂起期密钥与内存状态撕裂。
+      final pubKey = await _tryNativeIdentityPublicKey();
+      final lanInfo = await queryLocalLanAddress();
 
-    await _tryNativeStoreSpaceKey(spaceId, sharedKey);
-    _resetEngineAndEphemeralForNewSpaceIfNeeded(spaceId);
-    _spaceKeyMaterial = sharedKey;
-    _hasActiveSpaceKey = true;
+      // await 后二次校验排他锁，防止外部同步回调在等待期跃迁至 paired 态。
+      _assertNotPairedForNewBinding('发起新的火漆配对邀请');
 
-    final me = _space.me!;
-    final updatedMe = me.copyWith(
-      identityPublicKeyB64: pubKey,
-      devices: me.devices
-          .map(
-            (d) => d.deviceId == _myDeviceId
-                ? d.copyWith(publicKeyB64: pubKey)
-                : d,
-          )
-          .toList(growable: false),
-    );
+      // 若之前处于未过期的待配对态，先作废旧邀请并释放旧原生临时锁。
+      if (_space.pairingState == CouplePairingState.pairingPending) {
+        final oldMeta = _space.pendingInviteMeta;
+        if (oldMeta != null && oldMeta.challengeCode.isNotEmpty) {
+          final oldDigest = SyncCryptoHelper.computeInviteDigest(
+            spaceId: oldMeta.spaceId,
+            challengeCode: oldMeta.challengeCode,
+          );
+          _consumedInviteHashes[oldDigest] = now;
+        }
+        await _tryNativeClearSpaceKey(_space.spaceId);
+      }
 
-    final lanInfo = await queryLocalLanAddress();
-    final expiresAtMs = now + ttlMs;
-    final challengeHash = SyncCryptoHelper.sha256Hex('$spaceId|$challenge');
-    // 恢复句柄绝不含明文 sharedKey（严守 CoupleSpace.toJson() 零明文密钥红线）。
-    final resumeHandle =
-        'resume_v1:${SyncCryptoHelper.lanSpaceIdHash('$spaceId:$challenge')}';
-    final pendingMeta = PendingPairingInviteMeta(
-      spaceId: spaceId,
-      spaceName: spaceName,
-      challengeHash: challengeHash,
-      challengeCode: challenge,
-      createdAtMs: now,
-      expiresAtMs: expiresAtMs,
-      lanHost: lanInfo.host,
-      lanPort: lanInfo.port,
-      sealedPayloadForResume: resumeHandle,
-    );
+      _myPublicKeyB64 = pubKey;
+      final sharedKey = SyncCryptoHelper.randomTokenB64(32);
+      final challenge = SyncCryptoHelper.randomTokenB64(12);
 
-    _expiredPendingSpaceIds.remove(spaceId);
-    _space = _space.copyWith(
-      spaceId: spaceId,
-      spaceName: spaceName,
-      members: <CoupleMember>[updatedMe],
-      pairingState: CouplePairingState.pairingPending,
-      spaceKeyId: 'sk_${SyncCryptoHelper.digestHex(sharedKey).substring(0, 12)}',
-      spaceKeyVersion: 1,
-      spaceKeyFingerprint: SyncCryptoHelper.digestHex(
-        'fp:$spaceId:$sharedKey',
-      ).substring(0, 16),
-      syncStatus: CoupleSyncStatus.soloOffline,
-      clearExclusiveBindingLock: true,
-      pendingInviteMeta: pendingMeta,
-    );
+      await _tryNativeStoreSpaceKey(spaceId, sharedKey);
+      _resetEngineAndEphemeralForNewSpaceIfNeeded(spaceId);
+      _spaceKeyMaterial = sharedKey;
+      _hasActiveSpaceKey = true;
 
-    final currentDev = updatedMe.findDevice(_myDeviceId)!;
-    final invite = WaxPairingInvite(
-      spaceId: spaceId,
-      spaceName: spaceName,
-      inviterMemberId: updatedMe.memberId,
-      inviterDisplayName: updatedMe.displayName,
-      inviterDeviceId: currentDev.deviceId,
-      inviterDeviceName: currentDev.deviceName,
-      inviterFormFactor: currentDev.formFactor,
-      inviterPublicKeyB64: pubKey,
-      sharedSpaceKeyMaterial: sharedKey,
-      createdAtMs: now,
-      expiresAtMs: expiresAtMs,
-      challengeCode: challenge,
-      lanHost: lanInfo.host,
-      lanPort: lanInfo.port,
-    );
-    _activePendingInvite = invite;
-    _notify();
-    return invite;
+      final me = _space.me!;
+      final updatedMe = me.copyWith(
+        identityPublicKeyB64: pubKey,
+        devices: me.devices
+            .map(
+              (d) => d.deviceId == _myDeviceId
+                  ? d.copyWith(publicKeyB64: pubKey)
+                  : d,
+            )
+            .toList(growable: false),
+      );
+
+      final expiresAtMs = now + clampedTtlMs;
+      final challengeHash = SyncCryptoHelper.sha256Hex('$spaceId|$challenge');
+      // 恢复句柄绝不含明文 sharedKey（严守 CoupleSpace.toJson() 零明文密钥红线）。
+      final resumeHandle =
+          'resume_v1:${SyncCryptoHelper.lanSpaceIdHash('$spaceId:$challenge')}';
+      final pendingMeta = PendingPairingInviteMeta(
+        spaceId: spaceId,
+        spaceName: spaceName,
+        challengeHash: challengeHash,
+        challengeCode: challenge,
+        createdAtMs: now,
+        expiresAtMs: expiresAtMs,
+        lanHost: lanInfo.host,
+        lanPort: lanInfo.port,
+        sealedPayloadForResume: resumeHandle,
+      );
+
+      _expiredPendingSpaceIds.remove(spaceId);
+      _space = _space.copyWith(
+        spaceId: spaceId,
+        spaceName: spaceName,
+        members: <CoupleMember>[updatedMe],
+        pairingState: CouplePairingState.pairingPending,
+        spaceKeyId:
+            'sk_${SyncCryptoHelper.digestHex(sharedKey).substring(0, 12)}',
+        spaceKeyVersion: 1,
+        spaceKeyFingerprint: SyncCryptoHelper.digestHex(
+          'fp:$spaceId:$sharedKey',
+        ).substring(0, 16),
+        syncStatus: CoupleSyncStatus.soloOffline,
+        clearExclusiveBindingLock: true,
+        pendingInviteMeta: pendingMeta,
+      );
+      _seedKnownMemberDevicesToEngine();
+
+      final currentDev = updatedMe.findDevice(_myDeviceId)!;
+      final invite = WaxPairingInvite(
+        spaceId: spaceId,
+        spaceName: spaceName,
+        inviterMemberId: updatedMe.memberId,
+        inviterDisplayName: updatedMe.displayName,
+        inviterDeviceId: currentDev.deviceId,
+        inviterDeviceName: currentDev.deviceName,
+        inviterFormFactor: currentDev.formFactor,
+        inviterPublicKeyB64: pubKey,
+        sharedSpaceKeyMaterial: sharedKey,
+        createdAtMs: now,
+        expiresAtMs: expiresAtMs,
+        challengeCode: challenge,
+        lanHost: lanInfo.host,
+        lanPort: lanInfo.port,
+      );
+      _activePendingInvite = invite;
+      _notify();
+      return invite;
+    });
   }
 
   /// V11.2 加入方扫码接受邀请后，生成携带本机真实成员 ID、公钥、challengeCode 与防伪造 MAC 的双向握手回执码。
@@ -2104,15 +2591,122 @@ class CoupleSpaceStore extends ChangeNotifier {
     );
   }
 
-  /// V11.2 发起方通过伴侣真实回执码（LAN 自动回传或扫码/粘贴回执）完成配对，
-  /// 强验 `pairingPending`、`spaceId`、10 分钟 TTL、`challengeCode` 与 `ackMac`，保证双机 4 枚安全纹章 100% 一致。
-  List<SafetySealEmblem> completePairingWithReceipt(
-    PartnerPairingReceipt receipt,
-  ) {
-    final now = _nowMsProvider();
-    _gcConsumedMaps(now);
-    _expireStalePendingPairingIfNeeded(notify: true);
+  /// V11.2 异步版双向握手回执生成：支持冷启动内存零明文密钥时通过原生 Keystore HMAC 通道产出真 `ackMac`。
+  Future<PartnerPairingReceipt?> buildPartnerPairingReceiptAsync({
+    String challengeCode = '',
+    String lanHost = '',
+    int lanPort = 0,
+  }) async {
+    if (!_space.isPaired) return null;
+    final me = _space.me;
+    if (me == null) return null;
+    final dev = me.findDevice(_myDeviceId);
+    final effectiveChallenge = challengeCode.trim().isNotEmpty
+        ? challengeCode.trim()
+        : _lastAcceptedChallengeCode;
+    final mac = effectiveChallenge.isEmpty
+        ? ''
+        : await _computePairingReceiptMacSafe(
+            spaceId: _space.spaceId,
+            challengeCode: effectiveChallenge,
+            partnerMemberId: me.memberId,
+            partnerPublicKeyB64: me.identityPublicKeyB64,
+          );
+    return PartnerPairingReceipt(
+      spaceId: _space.spaceId,
+      partnerMemberId: me.memberId,
+      partnerDisplayName: me.displayName,
+      partnerDeviceId: dev?.deviceId ?? _myDeviceId,
+      partnerDeviceName: dev?.deviceName ?? '我的设备',
+      partnerFormFactor: dev?.formFactor ?? DeviceFormFactor.phone,
+      partnerPublicKeyB64: me.identityPublicKeyB64,
+      createdAtMs: _nowMsProvider(),
+      challengeCode: effectiveChallenge,
+      ackMac: mac,
+      lanHost: lanHost,
+      lanPort: lanPort,
+    );
+  }
 
+  /// V11.2 异步版回执验签与配对收口：支持真机冷启动零明文态调原生 Keystore `verifyPairingReceiptMac`
+  /// 与 `sealExclusiveBindingPartner`，严防冷启恢复后跳过 MAC 验签或漏写硬件排他锁。
+  Future<List<SafetySealEmblem>> completePairingWithReceiptAsync(
+    PartnerPairingReceipt receipt,
+  ) async {
+    return _runExclusivePairingOp(() async {
+      await _expireStalePendingPairingIfNeededAsync(notify: true);
+      final now = _nowMsProvider();
+      _gcConsumedMaps(now);
+      _validatePendingReceiptPreconditions(receipt, now);
+
+      final pendingMeta = _space.pendingInviteMeta;
+      final challengeForMac = receipt.challengeCode.trim().isNotEmpty
+          ? receipt.challengeCode.trim()
+          : (pendingMeta?.challengeCode ?? '');
+      if (challengeForMac.isNotEmpty) {
+        if (receipt.ackMac.trim().isEmpty) {
+          throw PairingExclusiveLockException(
+            code: PairingExclusiveLockCode.challengeMismatch,
+            message: '配对回执缺少完整性 MAC 签名，已拒绝疑似伪造回执',
+            currentSpaceId: _space.spaceId,
+          );
+        }
+        final macOk = await _verifyPairingReceiptMacSafe(
+          spaceId: receipt.spaceId,
+          challengeCode: challengeForMac,
+          partnerMemberId: receipt.partnerMemberId,
+          partnerPublicKeyB64: receipt.partnerPublicKeyB64,
+          actualMac: receipt.ackMac,
+        );
+        if (!macOk) {
+          throw PairingExclusiveLockException(
+            code: PairingExclusiveLockCode.challengeMismatch,
+            message: '配对回执完整性验签失败，已拦截疑似抢注或篡改回执',
+            currentSpaceId: _space.spaceId,
+          );
+        }
+      }
+
+      // 先落盘原生硬件排他锁再提交内存状态，确保失败零撕裂。
+      String nativeFp = '';
+      if (_spaceKeyMaterial.isNotEmpty) {
+        await _tryNativeStoreSpaceKey(
+          _space.spaceId,
+          _spaceKeyMaterial,
+          partnerMemberId: receipt.partnerMemberId,
+        );
+      } else if (_hasActiveSpaceKey) {
+        final sealed = await _tryNativeSealExclusiveBindingPartner(
+          _space.spaceId,
+          receipt.partnerMemberId,
+        );
+        if (!sealed.ok) {
+          throw PairingExclusiveLockException(
+            code: PairingExclusiveLockCode.alreadyPaired,
+            message: '原生硬件排他锁更新失败，已阻断本次配对写入',
+            currentSpaceId: _space.spaceId,
+          );
+        }
+        nativeFp = sealed.spaceKeyFingerprint;
+      }
+
+      return _commitPairingWithPartnerInternal(
+        partnerMemberId: receipt.partnerMemberId,
+        partnerDisplayName: receipt.partnerDisplayName,
+        partnerDeviceId: receipt.partnerDeviceId,
+        partnerPublicKeyB64: receipt.partnerPublicKeyB64,
+        partnerDeviceName: receipt.partnerDeviceName,
+        partnerFormFactor: receipt.partnerFormFactor,
+        nativeHardwareAlreadySealed: true,
+        nativeFingerprintOverride: nativeFp,
+      );
+    });
+  }
+
+  void _validatePendingReceiptPreconditions(
+    PartnerPairingReceipt receipt,
+    int now,
+  ) {
     if (_space.isPaired) {
       final partnerName = _space.partner?.displayName ?? 'Ta';
       throw PairingExclusiveLockException(
@@ -2177,17 +2771,46 @@ class CoupleSpaceStore extends ChangeNotifier {
         }
       }
     }
-    if (receipt.ackMac.trim().isNotEmpty && _spaceKeyMaterial.isNotEmpty) {
-      final challengeForMac = receipt.challengeCode.trim().isNotEmpty
-          ? receipt.challengeCode.trim()
-          : (pendingMeta?.challengeCode ?? '');
+  }
+
+  /// V11.2 发起方通过伴侣真实回执码（LAN 自动回传或扫码/粘贴回执）完成配对，
+  /// 强验 `pairingPending`、`spaceId`、10 分钟 TTL、`challengeCode` 与非空 `ackMac`（Fail-Closed）。
+  List<SafetySealEmblem> completePairingWithReceipt(
+    PartnerPairingReceipt receipt,
+  ) {
+    final now = _nowMsProvider();
+    _gcConsumedMaps(now);
+    _expireStalePendingPairingIfNeeded(notify: true);
+    _validatePendingReceiptPreconditions(receipt, now);
+
+    final pendingMeta = _space.pendingInviteMeta;
+    final challengeForMac = receipt.challengeCode.trim().isNotEmpty
+        ? receipt.challengeCode.trim()
+        : (pendingMeta?.challengeCode ?? '');
+    if (challengeForMac.isNotEmpty) {
+      final cleanMac = receipt.ackMac.trim();
+      if (cleanMac.isEmpty) {
+        throw PairingExclusiveLockException(
+          code: PairingExclusiveLockCode.challengeMismatch,
+          message: '配对回执缺少完整性 MAC 签名，已拒绝疑似抢注或伪造回执',
+          currentSpaceId: _space.spaceId,
+        );
+      }
+      if (_spaceKeyMaterial.isEmpty) {
+        // 冷启动零明文态下同步接口无法调用异步原生 Keystore HMAC 校验，必须 Fail-Closed 拒绝放行。
+        throw PairingExclusiveLockException(
+          code: PairingExclusiveLockCode.challengeMismatch,
+          message: '当前处于冷启密钥保护态，请通过异步安全回执通道完成 MAC 验签',
+          currentSpaceId: _space.spaceId,
+        );
+      }
       final validMac = SyncCryptoHelper.verifyPairingReceiptMac(
         spaceKeyMaterial: _spaceKeyMaterial,
         spaceId: receipt.spaceId,
         challengeCode: challengeForMac,
         partnerMemberId: receipt.partnerMemberId,
         partnerPublicKeyB64: receipt.partnerPublicKeyB64,
-        actualMac: receipt.ackMac,
+        actualMac: cleanMac,
       );
       if (!validMac) {
         throw PairingExclusiveLockException(
@@ -2235,9 +2858,16 @@ class CoupleSpaceStore extends ChangeNotifier {
     if (keyForExport.isEmpty) return null;
 
     final partner = _space.partner;
+    if (partner == null || partner.memberId.trim().isEmpty) return null;
     final now = _nowMsProvider();
+    final clampedTtlMs = ttlMs <= 0
+        ? SameAccountDeviceAuthPayload.defaultTtlMs
+        : ttlMs.clamp(1, _maxDeviceAuthTtlMs);
     final lanInfo = await queryLocalLanAddress();
     final authNonce = SyncCryptoHelper.randomTokenB64(16);
+    final expiresAtMs = now + clampedTtlMs;
+    _issuedDeviceAuthNonces[authNonce] = expiresAtMs;
+    _schedulePersist();
     return SameAccountDeviceAuthPayload(
       spaceId: _space.spaceId,
       spaceName: _space.spaceName,
@@ -2245,13 +2875,13 @@ class CoupleSpaceStore extends ChangeNotifier {
       displayName: me.displayName,
       sharedSpaceKeyMaterial: keyForExport,
       createdAtMs: now,
-      expiresAtMs: now + ttlMs,
+      expiresAtMs: expiresAtMs,
       authNonce: authNonce,
       maxUses: 1,
       memberPrimaryPublicKeyB64: me.identityPublicKeyB64,
-      partnerMemberId: partner?.memberId ?? '',
-      partnerDisplayName: partner?.displayName ?? '',
-      partnerPublicKeyB64: partner?.identityPublicKeyB64 ?? '',
+      partnerMemberId: partner.memberId,
+      partnerDisplayName: partner.displayName,
+      partnerPublicKeyB64: partner.identityPublicKeyB64,
       lanHost: lanInfo.host,
       lanPort: lanInfo.port,
     );
@@ -2267,124 +2897,141 @@ class CoupleSpaceStore extends ChangeNotifier {
     required String deviceName,
     required DeviceFormFactor formFactor,
   }) async {
-    _assertNotPairedForNewBinding('加入其他空间的多设备授权');
-    if (_space.pairingState == CouplePairingState.pairingPending) {
-      throw PairingExclusiveLockException(
-        code: PairingExclusiveLockCode.pairingPendingLocked,
-        message: '你有一份待完成的火漆配对邀请，请先取消当前待配对后再接入本人第二台设备',
-        currentSpaceId: _space.spaceId,
-      );
-    }
+    return _runExclusivePairingOp(() async {
+      await _expireStalePendingPairingIfNeededAsync(notify: false);
+      _assertNotPairedForNewBinding('加入其他空间的多设备授权');
+      if (_space.pairingState == CouplePairingState.pairingPending) {
+        throw PairingExclusiveLockException(
+          code: PairingExclusiveLockCode.pairingPendingLocked,
+          message: '你有一份待完成的火漆配对邀请，请先取消当前待配对后再接入本人第二台设备',
+          currentSpaceId: _space.spaceId,
+        );
+      }
 
-    final now = _nowMsProvider();
-    _gcConsumedMaps(now);
-    if (payload.isExpiredAt(now)) {
-      throw PairingExclusiveLockException(
-        code: PairingExclusiveLockCode.inviteExpired,
-        message: '设备授权二维码已过期，请在主设备重新生成',
-        currentSpaceId: payload.spaceId,
-      );
-    }
-    if (_isSpaceUnboundLocally(payload.spaceId)) {
-      throw PairingExclusiveLockException(
-        code: PairingExclusiveLockCode.spaceUnboundTombstone,
-        message: '该空间已解除绑定并记入解绑墓碑，授权码已永久失效',
-        currentSpaceId: payload.spaceId,
-      );
-    }
-    final cleanNonce = payload.authNonce.trim();
-    if (cleanNonce.isNotEmpty &&
-        _consumedDeviceAuthNonces.containsKey(cleanNonce)) {
-      throw PairingExclusiveLockException(
-        code: PairingExclusiveLockCode.deviceAuthAlreadyUsed,
-        message: '该设备授权码已使用并作废，请在主设备重新生成',
-        currentSpaceId: payload.spaceId,
-      );
-    }
+      final now = _nowMsProvider();
+      _gcConsumedMaps(now);
+      if (payload.isExpiredAt(now) ||
+          payload.createdAtMs <= 0 ||
+          payload.createdAtMs > now + _maxFutureClockSkewMs ||
+          payload.expiresAtMs - payload.createdAtMs > _maxDeviceAuthTtlMs) {
+        throw PairingExclusiveLockException(
+          code: PairingExclusiveLockCode.inviteExpired,
+          message: '设备授权二维码已过期或时间戳异常，请在主设备重新生成',
+          currentSpaceId: payload.spaceId,
+        );
+      }
+      if (_isSpaceUnboundLocally(payload.spaceId)) {
+        throw PairingExclusiveLockException(
+          code: PairingExclusiveLockCode.spaceUnboundTombstone,
+          message: '该空间已解除绑定并记入解绑墓碑，授权码已永久失效',
+          currentSpaceId: payload.spaceId,
+        );
+      }
+      final cleanNonce = payload.authNonce.trim();
+      if (cleanNonce.isEmpty) {
+        throw PairingExclusiveLockException(
+          code: PairingExclusiveLockCode.deviceAuthAlreadyUsed,
+          message: '设备授权码缺少一次性防重放凭证，已拒绝接入',
+          currentSpaceId: payload.spaceId,
+        );
+      }
+      if (_consumedDeviceAuthNonces.containsKey(cleanNonce)) {
+        throw PairingExclusiveLockException(
+          code: PairingExclusiveLockCode.deviceAuthAlreadyUsed,
+          message: '该设备授权码已使用并作废，请在主设备重新生成',
+          currentSpaceId: payload.spaceId,
+        );
+      }
 
-    if (payload.spaceId.trim().isEmpty ||
-        payload.memberId.trim().isEmpty ||
-        payload.sharedSpaceKeyMaterial.trim().isEmpty) {
-      throw ArgumentError('多设备授权载荷缺少空间标识、成员标识或密钥材料');
-    }
-    if (payload.partnerMemberId.trim().isNotEmpty &&
-        payload.partnerMemberId.trim() == payload.memberId.trim()) {
-      throw StateError('伴侣成员 ID 不能与本人相同');
-    }
+      if (payload.spaceId.trim().isEmpty ||
+          payload.memberId.trim().isEmpty ||
+          payload.sharedSpaceKeyMaterial.trim().isEmpty ||
+          payload.partnerMemberId.trim().isEmpty) {
+        throw ArgumentError('多设备授权载荷缺少空间标识、成员标识、伴侣标识或密钥材料');
+      }
+      if (payload.partnerMemberId.trim() == payload.memberId.trim()) {
+        throw StateError('伴侣成员 ID 不能与本人相同');
+      }
 
-    SyncSecurityGuard.assertSafeText(payload.spaceId, fieldPath: 'spaceId');
-    SyncSecurityGuard.assertSafeText(payload.spaceName, fieldPath: 'spaceName');
-    SyncSecurityGuard.assertSafeText(payload.memberId, fieldPath: 'memberId');
-    SyncSecurityGuard.assertSafeText(
-      payload.displayName,
-      fieldPath: 'displayName',
-    );
-    if (payload.partnerMemberId.trim().isNotEmpty) {
+      SyncSecurityGuard.assertSafeText(payload.spaceId, fieldPath: 'spaceId');
+      SyncSecurityGuard.assertSafeText(
+        payload.spaceName,
+        fieldPath: 'spaceName',
+      );
+      SyncSecurityGuard.assertSafeText(payload.memberId, fieldPath: 'memberId');
+      SyncSecurityGuard.assertSafeText(
+        payload.displayName,
+        fieldPath: 'displayName',
+      );
       SyncSecurityGuard.assertSafeText(
         payload.partnerMemberId,
         fieldPath: 'partnerMemberId',
       );
-    }
-    if (payload.partnerDisplayName.trim().isNotEmpty) {
-      SyncSecurityGuard.assertSafeText(
-        payload.partnerDisplayName,
-        fieldPath: 'partnerDisplayName',
+      if (payload.partnerDisplayName.trim().isNotEmpty) {
+        SyncSecurityGuard.assertSafeText(
+          payload.partnerDisplayName,
+          fieldPath: 'partnerDisplayName',
+        );
+      }
+      SyncSecurityGuard.assertSafeText(deviceName, fieldPath: 'deviceName');
+
+      final devicePubKey = await _tryNativeIdentityPublicKey();
+      final primaryMemberPubKey =
+          payload.memberPrimaryPublicKeyB64.trim().isNotEmpty
+          ? payload.memberPrimaryPublicKeyB64.trim()
+          : devicePubKey;
+
+      // await 后二次校验排他锁
+      _assertNotPairedForNewBinding('加入其他空间的多设备授权');
+      if (_space.pairingState == CouplePairingState.pairingPending) {
+        throw PairingExclusiveLockException(
+          code: PairingExclusiveLockCode.pairingPendingLocked,
+          message: '你有一份待完成的火漆配对邀请，请先取消当前待配对后再接入本人第二台设备',
+          currentSpaceId: _space.spaceId,
+        );
+      }
+
+      await _tryNativeStoreSpaceKey(
+        payload.spaceId,
+        payload.sharedSpaceKeyMaterial,
+        partnerMemberId: payload.partnerMemberId,
       );
-    }
-    SyncSecurityGuard.assertSafeText(deviceName, fieldPath: 'deviceName');
 
-    final devicePubKey = await _tryNativeIdentityPublicKey();
-    final primaryMemberPubKey =
-        payload.memberPrimaryPublicKeyB64.trim().isNotEmpty
-        ? payload.memberPrimaryPublicKeyB64.trim()
-        : devicePubKey;
+      _resetEngineAndEphemeralForNewSpaceIfNeeded(payload.spaceId);
+      _myMemberId = payload.memberId;
+      _myPublicKeyB64 = primaryMemberPubKey;
+      _spaceKeyMaterial = payload.sharedSpaceKeyMaterial;
+      _hasActiveSpaceKey = true;
 
-    await _tryNativeStoreSpaceKey(
-      payload.spaceId,
-      payload.sharedSpaceKeyMaterial,
-      partnerMemberId: payload.partnerMemberId,
-    );
-
-    _resetEngineAndEphemeralForNewSpaceIfNeeded(payload.spaceId);
-    _myMemberId = payload.memberId;
-    _myPublicKeyB64 = primaryMemberPubKey;
-    _spaceKeyMaterial = payload.sharedSpaceKeyMaterial;
-    _hasActiveSpaceKey = true;
-
-    if (cleanNonce.isNotEmpty) {
       _consumedDeviceAuthNonces[cleanNonce] = now;
       _consumedDeviceAuthNonceOwners[cleanNonce] = _myDeviceId;
-    }
 
-    final resolvedDeviceName = deviceName.trim().isEmpty
-        ? '我的${formFactor.label}'
-        : deviceName.trim();
-    final thisDevice = SyncDevice(
-      deviceId: _myDeviceId,
-      memberId: _myMemberId,
-      deviceName: resolvedDeviceName,
-      formFactor: formFactor,
-      publicKeyB64: devicePubKey,
-      addedAtMs: now,
-      lastSeenAtMs: now,
-      isCurrentDevice: true,
-      isOnline: true,
-      appVersion: '11.2.0',
-    );
-    final me = CoupleMember(
-      memberId: _myMemberId,
-      role: CoupleMemberRole.me,
-      displayName: payload.displayName,
-      identityPublicKeyB64: primaryMemberPubKey,
-      joinedAtMs: now,
-      safetyVerified: true,
-      devices: <SyncDevice>[thisDevice],
-    );
-    final members = <CoupleMember>[me];
-    var emblems = const <SafetySealEmblem>[];
-    if (payload.partnerMemberId.isNotEmpty) {
+      final resolvedDeviceName = deviceName.trim().isEmpty
+          ? '我的${formFactor.label}'
+          : deviceName.trim();
+      final thisDevice = SyncDevice(
+        deviceId: _myDeviceId,
+        memberId: _myMemberId,
+        deviceName: resolvedDeviceName,
+        formFactor: formFactor,
+        publicKeyB64: devicePubKey,
+        addedAtMs: now,
+        lastSeenAtMs: now,
+        isCurrentDevice: true,
+        isOnline: true,
+        appVersion: '11.2.0',
+      );
+      final me = CoupleMember(
+        memberId: _myMemberId,
+        role: CoupleMemberRole.me,
+        displayName: payload.displayName,
+        identityPublicKeyB64: primaryMemberPubKey,
+        joinedAtMs: now,
+        safetyVerified: true,
+        devices: <SyncDevice>[thisDevice],
+      );
       final partner = CoupleMember(
-        memberId: payload.partnerMemberId,
+        memberId: payload.partnerMemberId.trim(),
         role: CoupleMemberRole.partner,
         displayName: payload.partnerDisplayName.isEmpty
             ? 'Ta'
@@ -2393,7 +3040,8 @@ class CoupleSpaceStore extends ChangeNotifier {
         joinedAtMs: now,
         safetyVerified: true,
       );
-      members.add(partner);
+      final members = <CoupleMember>[me, partner];
+      var emblems = const <SafetySealEmblem>[];
       if (payload.partnerPublicKeyB64.isNotEmpty) {
         emblems = SyncCryptoHelper.deriveSafetyEmblems(
           spaceId: payload.spaceId,
@@ -2401,61 +3049,62 @@ class CoupleSpaceStore extends ChangeNotifier {
           publicKeyB: payload.partnerPublicKeyB64,
         );
       }
-    }
 
-    final bindingLock = ExclusiveBindingLock(
-      lockedSpaceId: payload.spaceId,
-      lockedPartnerMemberId: payload.partnerMemberId,
-      lockedPartnerName: payload.partnerDisplayName,
-      lockedAtMs: now,
-    );
+      final bindingLock = ExclusiveBindingLock(
+        lockedSpaceId: payload.spaceId,
+        lockedPartnerMemberId: partner.memberId,
+        lockedPartnerName: partner.displayName,
+        lockedAtMs: now,
+      );
 
-    _space = _space.copyWith(
-      spaceId: payload.spaceId,
-      spaceName: payload.spaceName,
-      members: members,
-      pairingState: CouplePairingState.paired,
-      spaceKeyId:
-          'sk_${SyncCryptoHelper.digestHex(_spaceKeyMaterial).substring(0, 12)}',
-      spaceKeyVersion: 1,
-      spaceKeyFingerprint: SyncCryptoHelper.digestHex(
-        'fp:${payload.spaceId}:$_spaceKeyMaterial',
-      ).substring(0, 16),
-      safetyEmblems: emblems,
-      safetyVerified: true,
-      syncStatus: CoupleSyncStatus.pairedIdle,
-      clearUnboundAtMs: true,
-      clearPartnerUnboundNotice: true,
-      exclusiveBindingLock: bindingLock,
-      clearPendingInviteMeta: true,
-    );
-    _attentionReason = null;
+      _space = _space.copyWith(
+        spaceId: payload.spaceId,
+        spaceName: payload.spaceName,
+        members: members,
+        pairingState: CouplePairingState.paired,
+        spaceKeyId:
+            'sk_${SyncCryptoHelper.digestHex(_spaceKeyMaterial).substring(0, 12)}',
+        spaceKeyVersion: 1,
+        spaceKeyFingerprint: SyncCryptoHelper.digestHex(
+          'fp:${payload.spaceId}:$_spaceKeyMaterial',
+        ).substring(0, 16),
+        safetyEmblems: emblems,
+        safetyVerified: true,
+        syncStatus: CoupleSyncStatus.pairedIdle,
+        clearUnboundAtMs: true,
+        clearPartnerUnboundNotice: true,
+        exclusiveBindingLock: bindingLock,
+        clearPendingInviteMeta: true,
+      );
+      _seedKnownMemberDevicesToEngine();
+      _attentionReason = null;
 
-    // 透明同步公示给伴侣与主设备：广播 deviceAnnounce 操作并写入动态审计流。
-    final announceOp = _buildLocalOp(
-      type: SyncOpType.deviceAnnounce,
-      entityId: thisDevice.deviceId,
-      layer: SpaceIsolationLayer.shared,
-      payload: <String, Object?>{
-        'memberId': _myMemberId,
-        'memberDisplayName': me.displayName,
-        'deviceId': thisDevice.deviceId,
-        'deviceName': thisDevice.deviceName,
-        'formFactor': thisDevice.formFactor.storageValue,
-        'publicKeyB64': thisDevice.publicKeyB64,
-        'addedAtMs': now,
-        'appVersion': thisDevice.appVersion,
-        if (cleanNonce.isNotEmpty) 'authNonce': cleanNonce,
-      },
-    );
-    _recordActivity(
-      kind: CoupleActivityKind.deviceJoined,
-      actorMemberId: _myMemberId,
-      summaryText: '接入了本人设备「${thisDevice.deviceName}（${formFactor.label}）」',
-      atMs: now,
-      opId: announceOp.opId,
-    );
-    await _commitLocalOp(announceOp);
+      // 透明同步公示给伴侣与主设备：广播 deviceAnnounce 操作并写入动态审计流。
+      final announceOp = _buildLocalOp(
+        type: SyncOpType.deviceAnnounce,
+        entityId: thisDevice.deviceId,
+        layer: SpaceIsolationLayer.shared,
+        payload: <String, Object?>{
+          'memberId': _myMemberId,
+          'memberDisplayName': me.displayName,
+          'deviceId': thisDevice.deviceId,
+          'deviceName': thisDevice.deviceName,
+          'formFactor': thisDevice.formFactor.storageValue,
+          'publicKeyB64': thisDevice.publicKeyB64,
+          'addedAtMs': now,
+          'appVersion': thisDevice.appVersion,
+          'authNonce': cleanNonce,
+        },
+      );
+      _recordActivity(
+        kind: CoupleActivityKind.deviceJoined,
+        actorMemberId: _myMemberId,
+        summaryText: '接入了本人设备「${thisDevice.deviceName}（${formFactor.label}）」',
+        atMs: now,
+        opId: announceOp.opId,
+      );
+      await _commitLocalOp(announceOp);
+    });
   }
 
   /// 伴侣侧扫码接受火漆邀请，完成双人配对并派生 4 枚确定性安全纹章。
@@ -2465,160 +3114,183 @@ class CoupleSpaceStore extends ChangeNotifier {
     WaxPairingInvite invite, {
     String? myDisplayName,
   }) async {
-    _assertNotPairedForNewBinding('接受新的火漆配对邀请');
-    if (_space.pairingState == CouplePairingState.pairingPending) {
-      throw PairingExclusiveLockException(
-        code: PairingExclusiveLockCode.pairingPendingLocked,
-        message: '你有一份待完成的火漆配对邀请，若要改为接受他人邀请，请先取消当前待配对',
-        currentSpaceId: _space.spaceId,
-      );
-    }
+    return _runExclusivePairingOp(() async {
+      await _expireStalePendingPairingIfNeededAsync(notify: false);
+      _assertNotPairedForNewBinding('接受新的火漆配对邀请');
+      if (_space.pairingState == CouplePairingState.pairingPending) {
+        throw PairingExclusiveLockException(
+          code: PairingExclusiveLockCode.pairingPendingLocked,
+          message: '你有一份待完成的火漆配对邀请，若要改为接受他人邀请，请先取消当前待配对',
+          currentSpaceId: _space.spaceId,
+        );
+      }
 
-    final now = _nowMsProvider();
-    _gcConsumedMaps(now);
-    if (invite.isExpiredAt(now)) {
-      throw PairingExclusiveLockException(
-        code: PairingExclusiveLockCode.inviteExpired,
-        message: '火漆配对邀请已超过有效期，请伴侣重新生成',
-        currentSpaceId: invite.spaceId,
+      final now = _nowMsProvider();
+      _gcConsumedMaps(now);
+      if (invite.isExpiredAt(now) ||
+          invite.createdAtMs <= 0 ||
+          invite.createdAtMs > now + _maxFutureClockSkewMs ||
+          invite.expiresAtMs - invite.createdAtMs > _maxPairingInviteTtlMs) {
+        throw PairingExclusiveLockException(
+          code: PairingExclusiveLockCode.inviteExpired,
+          message: '火漆配对邀请已超过有效期或时间戳异常，请伴侣重新生成',
+          currentSpaceId: invite.spaceId,
+        );
+      }
+      if (_isSpaceUnboundLocally(invite.spaceId)) {
+        throw PairingExclusiveLockException(
+          code: PairingExclusiveLockCode.spaceUnboundTombstone,
+          message: '该空间已解除绑定并记入墓碑，旧火漆邀请码不可复活重连',
+          currentSpaceId: invite.spaceId,
+        );
+      }
+      if (invite.inviterMemberId == _myMemberId) {
+        throw StateError('不能与自己建立伴侣配对；如需添加第二台设备，请使用「添加我的设备」');
+      }
+      if (invite.spaceId.trim().isEmpty ||
+          invite.sharedSpaceKeyMaterial.trim().isEmpty ||
+          invite.inviterPublicKeyB64.trim().isEmpty ||
+          invite.challengeCode.trim().isEmpty) {
+        throw ArgumentError('火漆配对载荷缺少空间标识、挑战码、邀请方公钥或密钥材料');
+      }
+      final inviteDigest = SyncCryptoHelper.computeInviteDigest(
+        spaceId: invite.spaceId,
+        challengeCode: invite.challengeCode,
       );
-    }
-    if (_isSpaceUnboundLocally(invite.spaceId)) {
-      throw PairingExclusiveLockException(
-        code: PairingExclusiveLockCode.spaceUnboundTombstone,
-        message: '该空间已解除绑定并记入墓碑，旧火漆邀请码不可复活重连',
-        currentSpaceId: invite.spaceId,
-      );
-    }
-    if (invite.inviterMemberId == _myMemberId) {
-      throw StateError('不能与自己建立伴侣配对；如需添加第二台设备，请使用「添加我的设备」');
-    }
-    if (invite.spaceId.isEmpty || invite.sharedSpaceKeyMaterial.isEmpty) {
-      throw ArgumentError('火漆配对载荷缺少空间标识或密钥材料');
-    }
-    final inviteDigest = SyncCryptoHelper.computeInviteDigest(
-      spaceId: invite.spaceId,
-      challengeCode: invite.challengeCode,
-    );
-    if (_consumedInviteHashes.containsKey(inviteDigest)) {
-      throw PairingExclusiveLockException(
-        code: PairingExclusiveLockCode.inviteAlreadyConsumed,
-        message: '该火漆配对邀请码已被消费作废，不可重复扫码使用',
-        currentSpaceId: invite.spaceId,
-      );
-    }
+      if (_consumedInviteHashes.containsKey(inviteDigest)) {
+        throw PairingExclusiveLockException(
+          code: PairingExclusiveLockCode.inviteAlreadyConsumed,
+          message: '该火漆配对邀请码已被消费作废，不可重复扫码使用',
+          currentSpaceId: invite.spaceId,
+        );
+      }
 
-    SyncSecurityGuard.assertSafeText(invite.spaceId, fieldPath: 'invite.spaceId');
-    SyncSecurityGuard.assertSafeText(
-      invite.spaceName,
-      fieldPath: 'invite.spaceName',
-    );
-    SyncSecurityGuard.assertSafeText(
-      invite.inviterMemberId,
-      fieldPath: 'invite.inviterMemberId',
-    );
-    SyncSecurityGuard.assertSafeText(
-      invite.inviterDeviceId,
-      fieldPath: 'invite.inviterDeviceId',
-    );
-    SyncSecurityGuard.assertSafeText(
-      invite.inviterDisplayName,
-      fieldPath: 'invite.inviterDisplayName',
-    );
-    SyncSecurityGuard.assertSafeText(
-      invite.inviterDeviceName,
-      fieldPath: 'invite.inviterDeviceName',
-    );
-    if (myDisplayName != null) {
       SyncSecurityGuard.assertSafeText(
-        myDisplayName,
-        fieldPath: 'myDisplayName',
+        invite.spaceId,
+        fieldPath: 'invite.spaceId',
       );
-    }
+      SyncSecurityGuard.assertSafeText(
+        invite.spaceName,
+        fieldPath: 'invite.spaceName',
+      );
+      SyncSecurityGuard.assertSafeText(
+        invite.inviterMemberId,
+        fieldPath: 'invite.inviterMemberId',
+      );
+      SyncSecurityGuard.assertSafeText(
+        invite.inviterDeviceId,
+        fieldPath: 'invite.inviterDeviceId',
+      );
+      SyncSecurityGuard.assertSafeText(
+        invite.inviterDisplayName,
+        fieldPath: 'invite.inviterDisplayName',
+      );
+      SyncSecurityGuard.assertSafeText(
+        invite.inviterDeviceName,
+        fieldPath: 'invite.inviterDeviceName',
+      );
+      if (myDisplayName != null) {
+        SyncSecurityGuard.assertSafeText(
+          myDisplayName,
+          fieldPath: 'myDisplayName',
+        );
+      }
 
-    final pubKey = await _tryNativeIdentityPublicKey();
-    await _tryNativeStoreSpaceKey(
-      invite.spaceId,
-      invite.sharedSpaceKeyMaterial,
-      partnerMemberId: invite.inviterMemberId,
-    );
-    _resetEngineAndEphemeralForNewSpaceIfNeeded(invite.spaceId);
-    _myPublicKeyB64 = pubKey;
-    _spaceKeyMaterial = invite.sharedSpaceKeyMaterial;
-    _hasActiveSpaceKey = true;
-    _consumedInviteHashes[inviteDigest] = now;
-    _lastAcceptedChallengeCode = invite.challengeCode.trim();
-    _activePendingInvite = null;
+      final pubKey = await _tryNativeIdentityPublicKey();
+      // await 后二次校验排他锁
+      _assertNotPairedForNewBinding('接受新的火漆配对邀请');
+      if (_space.pairingState == CouplePairingState.pairingPending) {
+        throw PairingExclusiveLockException(
+          code: PairingExclusiveLockCode.pairingPendingLocked,
+          message: '你有一份待完成的火漆配对邀请，若要改为接受他人邀请，请先取消当前待配对',
+          currentSpaceId: _space.spaceId,
+        );
+      }
 
-    final me = _space.me!.copyWith(
-      displayName: myDisplayName?.trim().isNotEmpty == true
-          ? myDisplayName!.trim()
-          : _space.me!.displayName,
-      identityPublicKeyB64: pubKey,
-      devices: _space.me!.devices
-          .map(
-            (d) => d.deviceId == _myDeviceId
-                ? d.copyWith(publicKeyB64: pubKey)
-                : d,
-          )
-          .toList(growable: false),
-    );
+      await _tryNativeStoreSpaceKey(
+        invite.spaceId,
+        invite.sharedSpaceKeyMaterial,
+        partnerMemberId: invite.inviterMemberId,
+      );
+      _resetEngineAndEphemeralForNewSpaceIfNeeded(invite.spaceId);
+      _myPublicKeyB64 = pubKey;
+      _spaceKeyMaterial = invite.sharedSpaceKeyMaterial;
+      _hasActiveSpaceKey = true;
+      _consumedInviteHashes[inviteDigest] = now;
+      _lastAcceptedChallengeCode = invite.challengeCode.trim();
+      _activePendingInvite = null;
 
-    final partnerDevice = SyncDevice(
-      deviceId: invite.inviterDeviceId,
-      memberId: invite.inviterMemberId,
-      deviceName: invite.inviterDeviceName,
-      formFactor: invite.inviterFormFactor,
-      publicKeyB64: invite.inviterPublicKeyB64,
-      addedAtMs: now,
-      lastSeenAtMs: now,
-      isCurrentDevice: false,
-      isOnline: true,
-    );
-    final partner = CoupleMember(
-      memberId: invite.inviterMemberId,
-      role: CoupleMemberRole.partner,
-      displayName: invite.inviterDisplayName,
-      identityPublicKeyB64: invite.inviterPublicKeyB64,
-      joinedAtMs: now,
-      devices: <SyncDevice>[partnerDevice],
-    );
+      final me = _space.me!.copyWith(
+        displayName: myDisplayName?.trim().isNotEmpty == true
+            ? myDisplayName!.trim()
+            : _space.me!.displayName,
+        identityPublicKeyB64: pubKey,
+        devices: _space.me!.devices
+            .map(
+              (d) => d.deviceId == _myDeviceId
+                  ? d.copyWith(publicKeyB64: pubKey)
+                  : d,
+            )
+            .toList(growable: false),
+      );
 
-    final emblems = SyncCryptoHelper.deriveSafetyEmblems(
-      spaceId: invite.spaceId,
-      publicKeyA: me.identityPublicKeyB64,
-      publicKeyB: partner.identityPublicKeyB64,
-    );
+      final partnerDevice = SyncDevice(
+        deviceId: invite.inviterDeviceId,
+        memberId: invite.inviterMemberId,
+        deviceName: invite.inviterDeviceName,
+        formFactor: invite.inviterFormFactor,
+        publicKeyB64: invite.inviterPublicKeyB64,
+        addedAtMs: now,
+        lastSeenAtMs: now,
+        isCurrentDevice: false,
+        isOnline: true,
+      );
+      final partner = CoupleMember(
+        memberId: invite.inviterMemberId,
+        role: CoupleMemberRole.partner,
+        displayName: invite.inviterDisplayName,
+        identityPublicKeyB64: invite.inviterPublicKeyB64,
+        joinedAtMs: now,
+        devices: <SyncDevice>[partnerDevice],
+      );
 
-    final bindingLock = ExclusiveBindingLock(
-      lockedSpaceId: invite.spaceId,
-      lockedPartnerMemberId: partner.memberId,
-      lockedPartnerName: partner.displayName,
-      lockedAtMs: now,
-    );
+      final emblems = SyncCryptoHelper.deriveSafetyEmblems(
+        spaceId: invite.spaceId,
+        publicKeyA: me.identityPublicKeyB64,
+        publicKeyB: partner.identityPublicKeyB64,
+      );
 
-    _space = _space.copyWith(
-      spaceId: invite.spaceId,
-      spaceName: invite.spaceName,
-      members: <CoupleMember>[me, partner],
-      pairingState: CouplePairingState.paired,
-      spaceKeyId:
-          'sk_${SyncCryptoHelper.digestHex(_spaceKeyMaterial).substring(0, 12)}',
-      spaceKeyVersion: 1,
-      spaceKeyFingerprint: SyncCryptoHelper.digestHex(
-        'fp:${invite.spaceId}:$_spaceKeyMaterial',
-      ).substring(0, 16),
-      safetyEmblems: emblems,
-      safetyVerified: false,
-      syncStatus: CoupleSyncStatus.pairedIdle,
-      clearUnboundAtMs: true,
-      clearPartnerUnboundNotice: true,
-      exclusiveBindingLock: bindingLock,
-      clearPendingInviteMeta: true,
-    );
-    _attentionReason = null;
-    _notify();
-    return emblems;
+      final bindingLock = ExclusiveBindingLock(
+        lockedSpaceId: invite.spaceId,
+        lockedPartnerMemberId: partner.memberId,
+        lockedPartnerName: partner.displayName,
+        lockedAtMs: now,
+      );
+
+      _space = _space.copyWith(
+        spaceId: invite.spaceId,
+        spaceName: invite.spaceName,
+        members: <CoupleMember>[me, partner],
+        pairingState: CouplePairingState.paired,
+        spaceKeyId:
+            'sk_${SyncCryptoHelper.digestHex(_spaceKeyMaterial).substring(0, 12)}',
+        spaceKeyVersion: 1,
+        spaceKeyFingerprint: SyncCryptoHelper.digestHex(
+          'fp:${invite.spaceId}:$_spaceKeyMaterial',
+        ).substring(0, 16),
+        safetyEmblems: emblems,
+        safetyVerified: false,
+        syncStatus: CoupleSyncStatus.pairedIdle,
+        clearUnboundAtMs: true,
+        clearPartnerUnboundNotice: true,
+        exclusiveBindingLock: bindingLock,
+        clearPendingInviteMeta: true,
+      );
+      _seedKnownMemberDevicesToEngine();
+      _attentionReason = null;
+      _notify();
+      return emblems;
+    });
   }
 
   /// 发起方确认伴侣加入，完成双人配对闭环并强制校验单偶制排他锁与最多 2 位成员上限。
@@ -2633,6 +3305,30 @@ class CoupleSpaceStore extends ChangeNotifier {
     String partnerDeviceName = 'Ta 的设备',
     DeviceFormFactor partnerFormFactor = DeviceFormFactor.phone,
     String? sharedSpaceKeyMaterial,
+  }) {
+    return _commitPairingWithPartnerInternal(
+      partnerMemberId: partnerMemberId,
+      partnerDisplayName: partnerDisplayName,
+      partnerDeviceId: partnerDeviceId,
+      partnerPublicKeyB64: partnerPublicKeyB64,
+      partnerDeviceName: partnerDeviceName,
+      partnerFormFactor: partnerFormFactor,
+      sharedSpaceKeyMaterial: sharedSpaceKeyMaterial,
+      nativeHardwareAlreadySealed: false,
+      nativeFingerprintOverride: '',
+    );
+  }
+
+  List<SafetySealEmblem> _commitPairingWithPartnerInternal({
+    required String partnerMemberId,
+    required String partnerDisplayName,
+    required String partnerDeviceId,
+    required String partnerPublicKeyB64,
+    String partnerDeviceName = 'Ta 的设备',
+    DeviceFormFactor partnerFormFactor = DeviceFormFactor.phone,
+    String? sharedSpaceKeyMaterial,
+    required bool nativeHardwareAlreadySealed,
+    required String nativeFingerprintOverride,
   }) {
     final now = _nowMsProvider();
     _gcConsumedMaps(now);
@@ -2706,6 +3402,9 @@ class CoupleSpaceStore extends ChangeNotifier {
       fieldPath: 'partnerDeviceName',
     );
 
+    final prevSpaceSnapshot = _space;
+    final prevPendingInvite = _activePendingInvite;
+
     if (sharedSpaceKeyMaterial != null && sharedSpaceKeyMaterial.isNotEmpty) {
       _spaceKeyMaterial = sharedSpaceKeyMaterial;
       _hasActiveSpaceKey = true;
@@ -2720,14 +3419,51 @@ class CoupleSpaceStore extends ChangeNotifier {
     }
     _activePendingInvite = null;
 
-    if (_spaceKeyMaterial.isNotEmpty) {
-      unawaited(
-        _tryNativeStoreSpaceKey(
-          _space.spaceId,
-          _spaceKeyMaterial,
-          partnerMemberId: partnerMemberId,
-        ).catchError((Object _) {}),
-      );
+    final spaceIdForSeal = _space.spaceId;
+    if (!nativeHardwareAlreadySealed) {
+      if (_spaceKeyMaterial.isNotEmpty) {
+        unawaited(
+          _tryNativeStoreSpaceKey(
+            spaceIdForSeal,
+            _spaceKeyMaterial,
+            partnerMemberId: partnerMemberId,
+          ).catchError((Object err) {
+            if (_disposed) return;
+            if (_space.spaceId == spaceIdForSeal && _space.isPaired) {
+              _space = prevSpaceSnapshot;
+              _activePendingInvite = prevPendingInvite;
+              _setAttention('原生硬件排他锁写入失败，已自动回滚本次配对：$err');
+            }
+          }),
+        );
+      } else if (_hasActiveSpaceKey) {
+        unawaited(
+          _tryNativeSealExclusiveBindingPartner(
+            spaceIdForSeal,
+            partnerMemberId,
+          ).then((sealed) {
+            if (_disposed || _space.spaceId != spaceIdForSeal) return;
+            if (!sealed.ok) {
+              _space = prevSpaceSnapshot;
+              _activePendingInvite = prevPendingInvite;
+              _setAttention('原生硬件排他锁封存伴侣失败，已自动回滚本次配对');
+              return;
+            }
+            if (sealed.spaceKeyFingerprint.isNotEmpty &&
+                _space.spaceKeyFingerprint != sealed.spaceKeyFingerprint) {
+              _space = _space.copyWith(
+                spaceKeyFingerprint: sealed.spaceKeyFingerprint,
+              );
+              _notify();
+            }
+          }).catchError((Object err) {
+            if (_disposed || _space.spaceId != spaceIdForSeal) return;
+            _space = prevSpaceSnapshot;
+            _activePendingInvite = prevPendingInvite;
+            _setAttention('原生硬件排他锁封存伴侣异常，已自动回滚本次配对：$err');
+          }),
+        );
+      }
     }
 
     final partnerDevice = SyncDevice(
@@ -2764,12 +3500,19 @@ class CoupleSpaceStore extends ChangeNotifier {
       lockedAtMs: now,
     );
 
+    // 冷启零明文态绝不以空 _spaceKeyMaterial 覆写已持久化的真实 16-hex 指纹。
+    final resolvedFingerprint = nativeFingerprintOverride.isNotEmpty
+        ? nativeFingerprintOverride
+        : (_spaceKeyMaterial.isNotEmpty
+              ? SyncCryptoHelper.digestHex(
+                  'fp:${_space.spaceId}:$_spaceKeyMaterial',
+                ).substring(0, 16)
+              : _space.spaceKeyFingerprint);
+
     _space = _space.copyWith(
       members: <CoupleMember>[me, partner],
       pairingState: CouplePairingState.paired,
-      spaceKeyFingerprint: SyncCryptoHelper.digestHex(
-        'fp:${_space.spaceId}:$_spaceKeyMaterial',
-      ).substring(0, 16),
+      spaceKeyFingerprint: resolvedFingerprint,
       safetyEmblems: emblems,
       safetyVerified: false,
       syncStatus: CoupleSyncStatus.pairedIdle,
@@ -2778,6 +3521,7 @@ class CoupleSpaceStore extends ChangeNotifier {
       exclusiveBindingLock: bindingLock,
       clearPendingInviteMeta: true,
     );
+    _seedKnownMemberDevicesToEngine();
     _attentionReason = null;
     _notify();
     return emblems;
@@ -2899,8 +3643,15 @@ class CoupleSpaceStore extends ChangeNotifier {
     return newDevice;
   }
 
-  /// 移除本成员名下一台非当前设备，并在已配对态向伴侣同步 `deviceRevoke` 审计通知。
-  Future<bool> revokeMyAdditionalDevice(String deviceId) async {
+  /// 契约 E：单成员设备管理公开入口（供 Hub / 协作中心提供满 5 设备时的移除入口）。
+  Future<bool> revokeMyDevice(String deviceId, {String reason = ''}) =>
+      revokeMyAdditionalDevice(deviceId, reason: reason);
+
+  /// 移除本成员名下一台非当前设备，并在已配对态向伴侣同步 `deviceRevoke` 审计通知与云端即刻踢断。
+  Future<bool> revokeMyAdditionalDevice(
+    String deviceId, {
+    String reason = '',
+  }) async {
     final cleanId = deviceId.trim();
     if (cleanId.isEmpty || cleanId == _myDeviceId) return false;
     final me = _space.me;
@@ -2932,9 +3683,22 @@ class CoupleSpaceStore extends ChangeNotifier {
           'deviceId': cleanId,
           'deviceName': target.deviceName,
           'revokedAtMs': now,
+          if (reason.trim().isNotEmpty) 'reason': reason.trim(),
         },
       );
       await _commitLocalOp(revokeOp);
+      final activeTransport = _transport;
+      if (activeTransport != null) {
+        unawaited(
+          activeTransport
+              .revokeRemoteDevice(
+                spaceId: _space.spaceId,
+                targetDeviceId: cleanId,
+                reason: reason,
+              )
+              .catchError((Object _) => false),
+        );
+      }
     } else {
       _notify();
     }
@@ -3009,9 +3773,45 @@ class CoupleSpaceStore extends ChangeNotifier {
         }
       }
 
-      // 第 1.5 步（断连与清密钥前）：调用传输层上行 notifySpaceUnbound 钩子
-      // （触发 Cloud `POST /v1/spaces/{spaceId}/unbind` 广播 WS 并持久化 410 墓碑，或沙箱落墓碑）。
+      // 第 1.5 步（断连与清密钥前）：计算 E2EE 解绑证明与 WebDAV 密文墓碑，调用上行 notifySpaceUnbound 钩子
+      // （触发 Cloud `POST /v1/spaces/{spaceId}/unbind` 持久化解绑证明并广播 WS，或 WebDAV 写加密墓碑）。
       if (activeTransportSnapshot != null) {
+        String unbindProof = '';
+        Uint8List? encryptedTombstoneBytes;
+        if (hasActiveSpaceKey) {
+          try {
+            unbindProof = await _computeCloudUnbindProofSafe(
+              spaceId: oldSpaceId,
+              unboundByMemberId: _myMemberId,
+              unboundAtMs: now,
+            );
+          } catch (_) {}
+          if (activeTransportSnapshot.kind == SyncTransportKind.webdav) {
+            try {
+              final plainTombstone = Uint8List.fromList(
+                utf8.encode(
+                  jsonEncode(<String, Object?>{
+                    'protocolVersion': kCoupleSyncProtocolVersion,
+                    'status': RemoteUnbindSignal.errorCodeSpaceUnbound,
+                    'spaceId': oldSpaceId,
+                    'spaceIdHash': SyncCryptoHelper.lanSpaceIdHash(oldSpaceId),
+                    'initiatorMemberId': _myMemberId,
+                    'initiatorDisplayName': meOnly.displayName,
+                    'unboundAtMs': now,
+                    'reason': reason,
+                    if (unbindProof.isNotEmpty) 'unbindProof': unbindProof,
+                  }),
+                ),
+              );
+              encryptedTombstoneBytes = await encryptMediaBlob(
+                blobHash: SyncCryptoHelper.sha256Hex(
+                  'withyou:v11.2:webdav_unbind_tombstone|${oldSpaceId.trim()}',
+                ),
+                plainBytes: plainTombstone,
+              );
+            } catch (_) {}
+          }
+        }
         try {
           await activeTransportSnapshot
               .notifySpaceUnbound(
@@ -3020,6 +3820,8 @@ class CoupleSpaceStore extends ChangeNotifier {
                 initiatorDisplayName: meOnly.displayName,
                 unboundAtMs: now,
                 reason: reason,
+                unbindProof: unbindProof,
+                encryptedTombstoneBytes: encryptedTombstoneBytes,
               )
               .timeout(notifyTimeout);
         } catch (_) {
@@ -3027,7 +3829,7 @@ class CoupleSpaceStore extends ChangeNotifier {
         }
       }
 
-      // 第 2 步：通知原生局域网通道登记已解绑空间哈希墓碑（32 位标准 SHA-256 截断 hex，零明文）。
+      // 第 2 步：通知原生局域网通道登记已解绑空间哈希墓碑（必含 spaceId 派生 unbindKey 签发 410 HMAC 证明）。
       await _tryNativeMarkSpaceUnboundTombstone(oldSpaceId);
     }
 
@@ -3042,7 +3844,10 @@ class CoupleSpaceStore extends ChangeNotifier {
     _hasActiveSpaceKey = false;
     _activePendingInvite = null;
     _lastAcceptedChallengeCode = '';
+    _lastPullCursorsByTransport.clear();
     _lastPullCursor = null;
+    _issuedDeviceAuthNonces.clear();
+    _blockedReplayDeviceIds.clear();
     _coViewState = null;
     _discoveredPeers = const <SyncPeerPresence>[];
     _attentionReason = null;
@@ -3159,7 +3964,8 @@ class CoupleSpaceStore extends ChangeNotifier {
     });
 
     final currentDev = _space.me!.findDevice(_myDeviceId);
-    final config =
+    final partnerMemberId = _space.partner?.memberId.trim() ?? '';
+    final baseConfig =
         configOverride ??
         SyncTransportConfig(
           spaceId: _space.spaceId,
@@ -3168,6 +3974,35 @@ class CoupleSpaceStore extends ChangeNotifier {
           deviceName: currentDev?.deviceName ?? '我的设备',
           bandwidthPolicy: _space.bandwidthPolicy,
         );
+    final mergedExtra = <String, Object?>{
+      ...baseConfig.extra,
+      if (partnerMemberId.isNotEmpty &&
+          (baseConfig.extra['partnerMemberId'] as String?)?.trim().isNotEmpty !=
+              true)
+        'partnerMemberId': partnerMemberId,
+      if (transport.kind == SyncTransportKind.webdav &&
+          _canFallbackToPureMemoryCrypto &&
+          _spaceKeyMaterial.isNotEmpty &&
+          (baseConfig.extra['spaceKeyMaterial'] as String?)?.isNotEmpty != true)
+        'spaceKeyMaterial': _spaceKeyMaterial,
+    };
+    final config = SyncTransportConfig(
+      spaceId: baseConfig.spaceId,
+      memberId: baseConfig.memberId,
+      deviceId: baseConfig.deviceId,
+      deviceName: baseConfig.deviceName,
+      endpointUrl: baseConfig.endpointUrl,
+      lanHost: baseConfig.lanHost,
+      lanPort: baseConfig.lanPort,
+      webdavBaseUrl: baseConfig.webdavBaseUrl,
+      webdavUsername: baseConfig.webdavUsername,
+      webdavRootPath: baseConfig.webdavRootPath,
+      cloudBaseUrl: baseConfig.cloudBaseUrl,
+      sessionToken: baseConfig.sessionToken,
+      bandwidthPolicy: baseConfig.bandwidthPolicy,
+      onWifi: baseConfig.onWifi,
+      extra: mergedExtra,
+    );
 
     bool ok;
     try {
@@ -3197,6 +4032,26 @@ class CoupleSpaceStore extends ChangeNotifier {
       return false;
     }
 
+    final savedWebdavUrl =
+        (config.webdavBaseUrl ??
+                (transport.kind == SyncTransportKind.webdav
+                    ? config.endpointUrl
+                    : null))
+            ?.trim();
+    final savedCloudUrl =
+        (config.cloudBaseUrl ??
+                (transport.kind == SyncTransportKind.cloud
+                    ? config.endpointUrl
+                    : null))
+            ?.trim();
+    final savedWebdavRoot =
+        ((config.extra['webdavRootPath'] as String?) ??
+                (config.extra['webdavRoot'] as String?) ??
+                config.webdavRootPath)
+            .trim();
+    final savedWebdavUser =
+        (config.webdavUsername ?? (config.extra['webdavUser'] as String?))
+            ?.trim();
     rememberTransportMeta(<String, dynamic>{
       if (config.lanHost != null && config.lanHost!.trim().isNotEmpty)
         'lanHost': config.lanHost!.trim(),
@@ -3204,10 +4059,14 @@ class CoupleSpaceStore extends ChangeNotifier {
         'lanPort': config.lanPort!,
       if (config.endpointUrl != null && config.endpointUrl!.trim().isNotEmpty)
         'endpointUrl': config.endpointUrl!.trim(),
-      if (config.extra['webdavRoot'] is String)
-        'webdavRoot': config.extra['webdavRoot'],
-      if (config.extra['webdavUser'] is String)
-        'webdavUser': config.extra['webdavUser'],
+      if (savedWebdavUrl != null && savedWebdavUrl.isNotEmpty)
+        'webdavUrl': savedWebdavUrl,
+      if (savedCloudUrl != null && savedCloudUrl.isNotEmpty)
+        'cloudUrl': savedCloudUrl,
+      if (savedWebdavRoot.isNotEmpty) 'webdavRoot': savedWebdavRoot,
+      if (savedWebdavRoot.isNotEmpty) 'webdavRootPath': savedWebdavRoot,
+      if (savedWebdavUser != null && savedWebdavUser.isNotEmpty)
+        'webdavUser': savedWebdavUser,
       if (config.extra['allowPrivateLanHttps'] is bool)
         'allowPrivateLanHttps': config.extra['allowPrivateLanHttps'],
     });
@@ -3325,14 +4184,15 @@ class CoupleSpaceStore extends ChangeNotifier {
       );
     }
 
-    // 2. 按游标循环拉取远端密文信封并解密合并。
+    // 2. 按各传输通道独立游标循环拉取远端密文信封并解密合并（杜绝跨通道游标互相污染）。
+    final cursorBucketKey = transport.kind.storageValue;
     var hasMore = true;
     var safetyRounds = 0;
     var truncatedByRoundCap = false;
     while (hasMore && safetyRounds < 32 && isPaired) {
       safetyRounds += 1;
       final pullRes = await transport.pullEnvelopes(
-        sinceCursor: _lastPullCursor,
+        sinceCursor: _lastPullCursorsByTransport[cursorBucketKey],
         limit: 100,
       );
       if (!pullRes.isOk) {
@@ -3407,6 +4267,7 @@ class CoupleSpaceStore extends ChangeNotifier {
       }
 
       if (pullRes.nextCursor != null && pullRes.nextCursor!.isNotEmpty) {
+        _lastPullCursorsByTransport[cursorBucketKey] = pullRes.nextCursor!;
         _lastPullCursor = pullRes.nextCursor;
       }
       hasMore = isPaired && pullRes.hasMore && pullRes.envelopes.isNotEmpty;
@@ -3810,13 +4671,21 @@ class CoupleSpaceStore extends ChangeNotifier {
   Future<MergeApplyResult> appendExchangeDiary({
     required String photoId,
     String? entryId,
+    String? albumId,
+    SpaceIsolationLayer? layerOverride,
     String text = '',
     String voiceBlobHash = '',
+    String voiceCipherSha256 = '',
     int voiceDurationMs = 0,
     List<double> waveformBars = const <double>[],
   }) async {
     final canonical = _mergeEngine.resolveCanonicalPhotoId(photoId);
-    final photo = _mergeEngine.photos[canonical];
+    final resolvedCtx = _resolveDiaryOutboundContext(
+      photoId: canonical,
+      explicitAlbumId: albumId,
+      layerOverride: layerOverride,
+      requireExistingOrKnownWhenUnbound: false,
+    );
     final now = _nowMsProvider();
     final resolvedEntryId =
         (entryId != null && entryId.trim().isNotEmpty)
@@ -3826,13 +4695,15 @@ class CoupleSpaceStore extends ChangeNotifier {
     final op = _buildLocalOp(
       type: SyncOpType.diaryAppend,
       entityId: resolvedEntryId,
-      layer: photo?.layer ?? SpaceIsolationLayer.shared,
+      layer: resolvedCtx.layer,
       payload: <String, Object?>{
-        'albumId': photo?.albumId ?? '',
+        'albumId': resolvedCtx.albumId,
         'photoId': canonical,
         'createdAtMs': now,
         'text': text,
         'voiceBlobHash': voiceBlobHash,
+        if (voiceCipherSha256.trim().isNotEmpty)
+          'voiceCipherSha256': voiceCipherSha256.trim().toLowerCase(),
         'voiceDurationMs': voiceDurationMs,
         'waveformBars': waveformBars,
       },
@@ -3845,7 +4716,7 @@ class CoupleSpaceStore extends ChangeNotifier {
             ? CoupleActivityKind.voiceNoteAdded
             : CoupleActivityKind.diaryEntryAdded,
         actorMemberId: _myMemberId,
-        albumId: photo?.albumId ?? '',
+        albumId: resolvedCtx.albumId,
         photoIds: <String>[canonical],
         summaryText: hasVoice ? '留下了一段语音留声' : '写下了一条交换日记',
         atMs: now,
@@ -3871,6 +4742,58 @@ class CoupleSpaceStore extends ChangeNotifier {
       },
     );
     return _commitLocalOp(op);
+  }
+
+  /// 更新双人交换日记的莫兰迪选字高亮：
+  /// - 严格执行 Fail-Closed 隔离层校验：私享层、未揭晓惊喜盲盒或未知归属照片绝不默认回落 `shared` 外发；
+  /// - 本地立即可见更新，已配对公开共享态经 E2EE 加密信封与离线队列同步伴侣（单人未配对严守物理 0 字节外联）。
+  Future<CoupleSyncOp?> updateExchangeDiaryHighlights({
+    required String photoId,
+    required String entryId,
+    required List<TextHighlightSpan> highlights,
+    String? albumId,
+    SpaceIsolationLayer? layerOverride,
+  }) async {
+    final cleanEntryId = entryId.trim();
+    if (cleanEntryId.isEmpty) return null;
+    final canonicalPhotoId = _mergeEngine.resolveCanonicalPhotoId(photoId);
+    final existing = _mergeEngine.diaryEntryById(cleanEntryId);
+    final resolvedCtx = _resolveDiaryOutboundContext(
+      photoId: canonicalPhotoId,
+      explicitAlbumId: albumId,
+      layerOverride: layerOverride,
+      entryId: cleanEntryId,
+      requireExistingOrKnownWhenUnbound: true,
+    );
+    final now = _nowMsProvider();
+    final normalized = existing != null
+        ? TextHighlightSpan.normalizeForText(
+            highlights,
+            existing.text,
+            maxCount: TextHighlightSpan.maxSpansPerEntry,
+          )
+        : TextHighlightSpan.parseList(
+            highlights,
+            maxCount: TextHighlightSpan.maxSpansPerEntry,
+          );
+    final baseHlc = _mergeEngine.latestDiaryHighlightClock(cleanEntryId);
+
+    final op = _buildLocalOp(
+      type: SyncOpType.diaryHighlightUpdate,
+      entityId: cleanEntryId,
+      layer: resolvedCtx.layer,
+      payload: <String, Object?>{
+        'albumId': resolvedCtx.albumId,
+        'photoId': canonicalPhotoId,
+        'highlights': normalized
+            .map((s) => s.toJson())
+            .toList(growable: false),
+        if (baseHlc != null) 'baseHlc': baseHlc.serialize(),
+        'updatedAtMs': now,
+      },
+    );
+    final res = await _commitLocalOp(op);
+    return res.didMutateState ? op : null;
   }
 
   /// 贴上或编辑照片角落归一化微光批注（Pin Note）。
@@ -4288,6 +5211,7 @@ class CoupleSpaceStore extends ChangeNotifier {
 
     if (op.layer == SpaceIsolationLayer.personal) {
       _personalLayerOps.add(op);
+      _trimPersonalLayerOps();
       return;
     }
 
@@ -4388,6 +5312,7 @@ class CoupleSpaceStore extends ChangeNotifier {
                 .add(op);
           } else {
             _personalLayerOps.add(op);
+            _trimPersonalLayerOps();
           }
         }
       }
@@ -4476,6 +5401,26 @@ class CoupleSpaceStore extends ChangeNotifier {
       return (applied: 0, blocked: 1, authFailed: false);
     }
 
+    // V11.2 吊销与重放拉黑设备拦截：已被永久吊销或重放拉黑的设备发送的任何业务 SyncOp 一律硬拒！
+    if (_mergeEngine.isDeviceRevoked(envelope.senderDeviceId) ||
+        _blockedReplayDeviceIds.contains(envelope.senderDeviceId)) {
+      _setAttention(
+        '已拦截来自已吊销或重放拉黑设备(${envelope.senderDeviceId})的同步信封',
+      );
+      return (applied: 0, blocked: 1, authFailed: false);
+    }
+
+    // 防止跨成员 deviceId 假冒：若该设备已明确归属另一成员，直接拒收。
+    final otherMemberId = envelope.senderMemberId == _myMemberId
+        ? partner.memberId
+        : _myMemberId;
+    final otherMember = _space.findMember(otherMemberId);
+    if (otherMember != null &&
+        otherMember.devices.any((d) => d.deviceId == envelope.senderDeviceId)) {
+      _setAttention('拦截到跨成员冒充设备(${envelope.senderDeviceId})的异常同步信封');
+      return (applied: 0, blocked: 1, authFailed: false);
+    }
+
     List<SyncOp> ops;
     try {
       ops = await _openEnvelope(envelope);
@@ -4487,16 +5432,27 @@ class CoupleSpaceStore extends ChangeNotifier {
     var applied = 0;
     var blocked = 0;
     var memberDevicesChanged = false;
+    var selfDeviceRevoked = false;
+    String selfRevokeInitiatorDeviceId = '';
     final appliedOps = <SyncOp>[];
     SyncOp? verifiedPartnerUnbindOp;
+    final batchAddedDevicesByMember = <String, Set<String>>{};
 
     for (final op in ops) {
-      // 逐条强检：op 空间匹配、作者必须在白名单内且与信封已验签的 senderMemberId 严格一致。
+      // 逐条强检：op 空间匹配、作者必须在白名单内且与信封已验签的 senderMemberId 及 senderDeviceId 一致。
       if (op.spaceId != _space.spaceId ||
           !allowedMembers.contains(op.authorMemberId) ||
-          op.authorMemberId != envelope.senderMemberId) {
+          op.authorMemberId != envelope.senderMemberId ||
+          (op.deviceId.trim().isNotEmpty &&
+              op.deviceId.trim() != envelope.senderDeviceId)) {
         blocked += 1;
-        _setAttention('拦截到身份不匹配的异常同步操作，已拒绝合入');
+        _setAttention('拦截到身份或设备不匹配的异常同步操作，已拒绝合入');
+        continue;
+      }
+
+      if (_mergeEngine.isDeviceRevoked(envelope.senderDeviceId) ||
+          _blockedReplayDeviceIds.contains(envelope.senderDeviceId)) {
+        blocked += 1;
         continue;
       }
 
@@ -4522,26 +5478,69 @@ class CoupleSpaceStore extends ChangeNotifier {
         continue;
       }
 
-      // V11.2 伴侣/本人多设备透明审计与一次性 authNonce 防抢注 + 单成员 <= 5 台校验。
+      // V11.2 伴侣/本人多设备透明审计与一次性 authNonce 防抢注 + 单成员 <= 5 台防单批穿透校验。
       if (op.type == SyncOpType.deviceAnnounce) {
         final devId = op.entityId.trim().isNotEmpty
             ? op.entityId.trim()
             : ((op.payload['deviceId'] as String?)?.trim() ?? '');
         final authNonce = (op.payload['authNonce'] as String?)?.trim() ?? '';
+        final targetMember = _space.findMember(op.authorMemberId);
+        final alreadyHas =
+            targetMember?.devices.any((d) => d.deviceId == devId) ?? false;
+        final isSelfNewDeviceAnnounce =
+            !alreadyHas && devId.isNotEmpty && devId == envelope.senderDeviceId;
+
+        if (_mergeEngine.isDeviceRevoked(devId)) {
+          blocked += 1;
+          _blockedReplayDeviceIds.add(envelope.senderDeviceId);
+          _setAttention('拦截到已吊销设备($devId)企图重新公告复活');
+          continue;
+        }
+
+        if (isSelfNewDeviceAnnounce && authNonce.isEmpty) {
+          blocked += 1;
+          _blockedReplayDeviceIds.add(envelope.senderDeviceId);
+          _setAttention('拦截到缺少一次性授权码(authNonce)的新设备接入请求');
+          continue;
+        }
+
         if (authNonce.isNotEmpty) {
           final existingOwner = _consumedDeviceAuthNonceOwners[authNonce];
           if (existingOwner != null && existingOwner != devId) {
             blocked += 1;
+            _blockedReplayDeviceIds.add(envelope.senderDeviceId);
             _setAttention('拦截到重复使用同一多设备授权码的异常设备接入请求');
             continue;
           }
+          if (op.authorMemberId == _myMemberId &&
+              _issuedDeviceAuthNonces.isNotEmpty &&
+              existingOwner == null) {
+            final issuedExp = _issuedDeviceAuthNonces[authNonce];
+            if (issuedExp != null && _nowMsProvider() >= issuedExp) {
+              blocked += 1;
+              _blockedReplayDeviceIds.add(envelope.senderDeviceId);
+              _setAttention('拦截到使用已过期多设备授权码的新设备接入请求');
+              continue;
+            }
+          }
         }
-        final targetMember = _space.findMember(op.authorMemberId);
-        final alreadyHas =
-            targetMember?.devices.any((d) => d.deviceId == devId) ?? false;
+
+        final batchAdded = batchAddedDevicesByMember.putIfAbsent(
+          op.authorMemberId,
+          () => <String>{},
+        );
+        final effectiveKnownCount =
+            (targetMember?.devices.length ?? 0) +
+            batchAdded
+                .where(
+                  (id) =>
+                      !(targetMember?.devices.any((d) => d.deviceId == id) ??
+                          false),
+                )
+                .length;
         if (!alreadyHas &&
-            targetMember != null &&
-            targetMember.devices.length >= CoupleMember.maxDevicesPerMember) {
+            !batchAdded.contains(devId) &&
+            effectiveKnownCount >= CoupleMember.maxDevicesPerMember) {
           blocked += 1;
           _setAttention('已拦截超出单成员 5 台设备上限的设备公告');
           continue;
@@ -4549,9 +5548,13 @@ class CoupleSpaceStore extends ChangeNotifier {
         _hlcClock.receiveRemote(op.hlc);
         final res = _mergeEngine.applyOp(op, throwOnSecurityViolation: false);
         if (res.didMutateState) {
+          if (devId.isNotEmpty) {
+            batchAdded.add(devId);
+          }
           if (authNonce.isNotEmpty && devId.isNotEmpty) {
             _consumedDeviceAuthNonces[authNonce] = _nowMsProvider();
             _consumedDeviceAuthNonceOwners[authNonce] = devId;
+            _issuedDeviceAuthNonces.remove(authNonce);
           }
           applied += 1;
           memberDevicesChanged = true;
@@ -4562,6 +5565,9 @@ class CoupleSpaceStore extends ChangeNotifier {
       }
 
       if (op.type == SyncOpType.deviceRevoke) {
+        final targetDevId = op.entityId.trim().isNotEmpty
+            ? op.entityId.trim()
+            : ((op.payload['deviceId'] as String?)?.trim() ?? '');
         _hlcClock.receiveRemote(op.hlc);
         final res = _mergeEngine.applyOp(op, throwOnSecurityViolation: false);
         if (res.didMutateState) {
@@ -4569,6 +5575,12 @@ class CoupleSpaceStore extends ChangeNotifier {
           memberDevicesChanged = true;
           appliedOps.add(op);
           _recordRemoteActivityFromOp(op, res.canonicalEntityId);
+          if (op.authorMemberId == _myMemberId &&
+              targetDevId == _myDeviceId &&
+              envelope.senderDeviceId != _myDeviceId) {
+            selfDeviceRevoked = true;
+            selfRevokeInitiatorDeviceId = envelope.senderDeviceId;
+          }
         }
         continue;
       }
@@ -4606,6 +5618,13 @@ class CoupleSpaceStore extends ChangeNotifier {
         }
       }
       _notify();
+    }
+
+    if (selfDeviceRevoked && isPaired) {
+      await _handleSelfDeviceRevoked(
+        initiatorDeviceId: selfRevokeInitiatorDeviceId,
+      );
+      return (applied: applied, blocked: blocked, authFailed: false);
     }
 
     if (verifiedPartnerUnbindOp != null && isPaired) {
@@ -4810,7 +5829,10 @@ class CoupleSpaceStore extends ChangeNotifier {
     _hasActiveSpaceKey = false;
     _activePendingInvite = null;
     _lastAcceptedChallengeCode = '';
+    _lastPullCursorsByTransport.clear();
     _lastPullCursor = null;
+    _issuedDeviceAuthNonces.clear();
+    _blockedReplayDeviceIds.clear();
     _coViewState = null;
     _discoveredPeers = const <SyncPeerPresence>[];
     _attentionReason = null;
@@ -4864,23 +5886,135 @@ class CoupleSpaceStore extends ChangeNotifier {
     }
     _notify();
 
-    // 异步顺序落盘原生墓碑、回收旧传输订阅与句柄、销毁 Keystore 主密钥与硬件排他锁。
+    // 异步顺序落盘原生墓碑、销毁 Keystore 主密钥与硬件排他锁，最后非阻塞回收旧传输句柄，
+    // 严防在入站流回调链路内同步 await prevTransport.dispose() 挂起导致跳过清密与硬件锁残死！
     await _tryNativeMarkSpaceUnboundTombstone(oldSpaceId);
-    await envSub?.cancel();
-    await coViewSub?.cancel();
-    await trafficSub?.cancel();
-    await connSub?.cancel();
-    await peersSub?.cancel();
-    await remoteUnbindSub?.cancel();
-    if (prevTransport != null) {
-      try {
-        await prevTransport.disconnect();
-      } catch (_) {}
-      try {
-        await prevTransport.dispose();
-      } catch (_) {}
-    }
     await _tryNativeClearSpaceKey(oldSpaceId);
+    unawaited(
+      envSub?.cancel().catchError((Object _) {}) ?? Future<void>.value(),
+    );
+    unawaited(
+      coViewSub?.cancel().catchError((Object _) {}) ?? Future<void>.value(),
+    );
+    unawaited(
+      trafficSub?.cancel().catchError((Object _) {}) ?? Future<void>.value(),
+    );
+    unawaited(
+      connSub?.cancel().catchError((Object _) {}) ?? Future<void>.value(),
+    );
+    unawaited(
+      peersSub?.cancel().catchError((Object _) {}) ?? Future<void>.value(),
+    );
+    unawaited(
+      remoteUnbindSub?.cancel().catchError((Object _) {}) ??
+          Future<void>.value(),
+    );
+    if (prevTransport != null) {
+      unawaited(
+        prevTransport
+            .disconnect()
+            .catchError((Object _) {})
+            .then((_) => prevTransport.dispose())
+            .catchError((Object _) {}),
+      );
+    }
+  }
+
+  /// V11.2 当前设备收到同账号主设备发出的针对自身的 `deviceRevoke` 后，
+  /// 立即断开同步通道、销毁本机空间主密钥与排他锁并安全回落单人离线态。
+  Future<void> _handleSelfDeviceRevoked({
+    required String initiatorDeviceId,
+  }) async {
+    final oldSpaceId = _space.spaceId;
+    final now = _nowMsProvider();
+    final envSub = _envelopeSub;
+    final coViewSub = _coViewSub;
+    final trafficSub = _trafficSub;
+    final connSub = _connStateSub;
+    final peersSub = _peersSub;
+    final remoteUnbindSub = _remoteUnbindSub;
+    _envelopeSub = null;
+    _coViewSub = null;
+    _trafficSub = null;
+    _connStateSub = null;
+    _peersSub = null;
+    _remoteUnbindSub = null;
+    final prevTransport = _transport;
+    _transport = null;
+
+    _pendingOutboundOps.clear();
+    _heldSurpriseDraftOps.clear();
+    _personalLayerOps.clear();
+    _unverifiedRemoteUnbindSignal = null;
+    _spaceKeyMaterial = '';
+    _hasActiveSpaceKey = false;
+    _activePendingInvite = null;
+    _lastAcceptedChallengeCode = '';
+    _lastPullCursorsByTransport.clear();
+    _lastPullCursor = null;
+    _issuedDeviceAuthNonces.clear();
+    _blockedReplayDeviceIds.clear();
+    _coViewState = null;
+    _discoveredPeers = const <SyncPeerPresence>[];
+    _attentionReason = '此设备已被你的主设备移除授权，已自动断开同步并清除空间密钥';
+
+    final meOnly = _space.me!;
+    final myDev = meOnly.findDevice(_myDeviceId);
+    _space = _space.copyWith(
+      spaceId: 'solo_$_myMemberId',
+      members: <CoupleMember>[
+        meOnly.copyWith(
+          safetyVerified: false,
+          devices: myDev != null ? <SyncDevice>[myDev] : meOnly.devices,
+        ),
+      ],
+      pairingState: CouplePairingState.solo,
+      spaceKeyId: '',
+      spaceKeyFingerprint: '',
+      safetyEmblems: const <SafetySealEmblem>[],
+      safetyVerified: false,
+      syncStatus: CoupleSyncStatus.soloOffline,
+      transportKind: SyncTransportKind.none,
+      clearExclusiveBindingLock: true,
+      clearPendingInviteMeta: true,
+    );
+    _recordActivity(
+      kind: CoupleActivityKind.deviceJoined,
+      actorMemberId: _myMemberId,
+      summaryText: '此设备已被主设备($initiatorDeviceId)移除授权，已退出双人空间同步',
+      atMs: now,
+    );
+    _notify();
+
+    await _tryNativeClearSpaceKey(oldSpaceId);
+    unawaited(
+      envSub?.cancel().catchError((Object _) {}) ?? Future<void>.value(),
+    );
+    unawaited(
+      coViewSub?.cancel().catchError((Object _) {}) ?? Future<void>.value(),
+    );
+    unawaited(
+      trafficSub?.cancel().catchError((Object _) {}) ?? Future<void>.value(),
+    );
+    unawaited(
+      connSub?.cancel().catchError((Object _) {}) ?? Future<void>.value(),
+    );
+    unawaited(
+      peersSub?.cancel().catchError((Object _) {}) ?? Future<void>.value(),
+    );
+    unawaited(
+      remoteUnbindSub?.cancel().catchError((Object _) {}) ??
+          Future<void>.value(),
+    );
+    if (prevTransport != null) {
+      unawaited(
+        prevTransport
+            .disconnect()
+            .catchError((Object _) {})
+            .then((_) => prevTransport.dispose())
+            .catchError((Object _) {}),
+      );
+    }
   }
 
   static bool _isSpaceUnboundErrorCode(String? code) {
@@ -4927,6 +6061,10 @@ class CoupleSpaceStore extends ChangeNotifier {
       case SyncTransportConnectionState.disconnected:
       case SyncTransportConnectionState.connecting:
       case SyncTransportConnectionState.unconfigured:
+        if (_unverifiedRemoteUnbindSignal != null) {
+          _setSyncStatus(CoupleSyncStatus.attentionNeeded);
+          return;
+        }
         _setSyncStatus(
           _pendingOutboundOps.isNotEmpty
               ? CoupleSyncStatus.pendingOfflineQueue
@@ -4974,9 +6112,19 @@ class CoupleSpaceStore extends ChangeNotifier {
     _space = _space.copyWith(albumMetas: _mergeEngine.albums);
   }
 
-  /// 将合并引擎中的 `deviceAnnounce` / `deviceRevoke` 变更同步回 `_space.members` 列表（单成员 <= 5 台）。
+  /// 将合并引擎中的 `deviceAnnounce` / `deviceRevoke`（含冷启持久化历史吊销集）同步回 `_space.members`（单成员 <= 5 台）。
   void _syncMemberDevicesFromEngine(List<SyncOp> appliedOps) {
     final revokedByMember = <String, Set<String>>{};
+    for (final member in _space.members) {
+      final persistedRevoked = _mergeEngine.revokedDeviceIdsForMember(
+        member.memberId,
+      );
+      if (persistedRevoked.isNotEmpty) {
+        revokedByMember
+            .putIfAbsent(member.memberId, () => <String>{})
+            .addAll(persistedRevoked);
+      }
+    }
     for (final op in appliedOps) {
       if (op.type == SyncOpType.deviceRevoke) {
         final devId = op.entityId.trim().isNotEmpty
@@ -4998,11 +6146,10 @@ class CoupleSpaceStore extends ChangeNotifier {
 
           final byId = <String, SyncDevice>{
             for (final d in member.devices)
-              if (!revoked.contains(d.deviceId) || d.deviceId == _myDeviceId)
-                d.deviceId: d,
+              if (!revoked.contains(d.deviceId)) d.deviceId: d,
           };
           for (final dev in engineDevices) {
-            if (revoked.contains(dev.deviceId) && dev.deviceId != _myDeviceId) {
+            if (revoked.contains(dev.deviceId)) {
               continue;
             }
             if (byId.containsKey(dev.deviceId)) {
@@ -5027,6 +6174,15 @@ class CoupleSpaceStore extends ChangeNotifier {
         .toList(growable: false);
 
     _space = _space.copyWith(members: updatedMembers);
+  }
+
+  void _trimPersonalLayerOps() {
+    if (_personalLayerOps.length > _maxPersonalLayerOps) {
+      _personalLayerOps.removeRange(
+        0,
+        _personalLayerOps.length - _maxPersonalLayerOps,
+      );
+    }
   }
 
   void _trimRawActivities() {
@@ -5105,6 +6261,21 @@ class CoupleSpaceStore extends ChangeNotifier {
           atMs: atMs,
           opId: op.opId,
         );
+      case SyncOpType.diaryHighlightUpdate:
+        final rawHighlights = op.payload['highlights'];
+        if (rawHighlights is List && rawHighlights.isNotEmpty) {
+          _recordActivity(
+            kind: CoupleActivityKind.diaryEntryAdded,
+            actorMemberId: op.authorMemberId,
+            albumId: albumId,
+            photoIds: <String>[
+              (op.payload['photoId'] as String?) ?? canonicalId,
+            ],
+            summaryText: 'Ta 标亮了交换日记里的重点句子',
+            atMs: atMs,
+            opId: op.opId,
+          );
+        }
       case SyncOpType.pinNoteUpsert:
         _recordActivity(
           kind: CoupleActivityKind.pinNoteAdded,
@@ -5220,6 +6391,7 @@ class CoupleSpaceStore extends ChangeNotifier {
     }
     _bridgeStateExporter = null;
     _bridgeStateImporter = null;
+    _photoLayerResolver = null;
     _remoteOpsAppliedListeners.clear();
     _partnerUnboundListeners.clear();
     super.dispose();

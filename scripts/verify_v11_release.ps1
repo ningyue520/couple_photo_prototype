@@ -1,25 +1,29 @@
 ﻿<#
 .SYNOPSIS
-    《与你同框》V11.0「同框十一代 · 双人共生」全栈发布与安全红队 7 关自动化门禁脚本。
+    《与你同框》V11.2「同框十一代 · 双人共生」全栈发布与安全红队 7 关自动化门禁脚本。
 .DESCRIPTION
     依次执行 7 关全栈发布门禁：
-    关口 1：静态红线扫描（零 package:flutter/material.dart、零新增裸 MaterialPageRoute / showSnackBar / shrinkWrap: true、
-            锁定原 applicationId、校验 server_blueprint/ 全部 6 文件完整）+ flutter analyze --no-pub
+    关口 1：静态红线扫描（零 package:flutter/material.dart import/export、零新增裸 MaterialPageRoute / showSnackBar /
+            shrinkWrap: true / Directory.systemTemp / 业务裸 showModalBottomSheet、锁定原 applicationId、
+            解析完整 pubspec.yaml version: <name>+<code>、校验 server_blueprint/ 全部 6 文件完整）+ flutter analyze --no-pub
     关口 2：全量 flutter test（支持 -SkipTests 与 -TestConcurrency）
     关口 3：Android Kotlin 编译 (:app:compileDebugKotlin，Windows 无增量缓存稳定参数)
     关口 4：自动发现并串跑全部 test\native_*.ps1 原生 JVM 测试脚本（校验含 V11 新增原生测试）
-    关口 5：Debug & Release Merged AndroidManifest.xml V11 新一代零信任隐私门禁
-            （严格权限白名单：允许 V11 拍板的 INTERNET/ACCESS_NETWORK_STATE/ACCESS_WIFI_STATE/CHANGE_WIFI_MULTICAST_STATE，
-            硬拒 FOREGROUND_SERVICE 及未授权敏感权限，硬验证 allowBackup=false / usesCleartextTraffic=false /
-            enableOnBackInvokedCallback=true / 零遥测广告组件）
+    关口 5：同步/校验 android/local.properties 版本号与 pubspec.yaml 一致（-CheckOnly 仅校验不写回，防降级）
+            + Debug & Release Merged AndroidManifest.xml V11.2 新一代零信任隐私与版本防降级门禁
+            （严格权限白名单覆盖 uses-permission 与 uses-permission-sdk-23：允许 V11 拍板的
+            INTERNET/ACCESS_NETWORK_STATE/ACCESS_WIFI_STATE/CHANGE_WIFI_MULTICAST_STATE，
+            硬拒 FOREGROUND_SERVICE 及未授权敏感权限，硬验证 versionName/versionCode、allowBackup=false /
+            usesCleartextTraffic=false / enableOnBackInvokedCallback=true / 零遥测广告组件）
     关口 6：单架构 arm64-v8a Release APK 构建 + 包体净增量校验（基线 51,683,624 bytes / 49.29 MB，净增量 <= +1.5 MB）
-            + Android SDK dexdump.exe 实检 R8 Full Mode 防裁删（含 Room/WorkManager/Manifest 声明类与 V11 新增原生类）
-    关口 7：复制归档至 C:\Users\momo\Desktop\11.0\与你同框_V11.0_<StageSummary>_<YYYYMMDD_HHmm>.apk（不覆盖旧包）
+            + Android SDK dexdump.exe 实检 R8 Full Mode 防裁删（含 Room/WorkManager/<init>()V、CameraX/MLKit/Startup
+            Manifest <meta-data> 声明类、Companion 反射入口与 V11 新增原生类）
+    关口 7：复制归档至 C:\Users\momo\Desktop\11.0\与你同框_V11.2_<StageSummary>_<YYYYMMDD_HHmm>.apk（不覆盖旧包）
             并打印 SHA-256 与体积报告。
 .EXAMPLE
-    powershell -ExecutionPolicy Bypass -File scripts\verify_v11_release.ps1 -StageSummary "M4全栈终审版"
+    powershell -ExecutionPolicy Bypass -File scripts\verify_v11_release.ps1 -StageSummary "V11.2全栈终审版"
 .EXAMPLE
-    powershell -ExecutionPolicy Bypass -File scripts\verify_v11_release.ps1 -SkipBuild -SkipTests
+    powershell -ExecutionPolicy Bypass -File scripts\verify_v11_release.ps1 -SkipBuild -SkipTests -CheckOnly
 #>
 [CmdletBinding()]
 param(
@@ -29,6 +33,7 @@ param(
     [int]$TestConcurrency = 4,
     [long]$V10BaselineBytes = 51683624,
     [long]$MaxNetIncreaseBytes = 1572864,
+    [switch]$CheckOnly,
     [switch]$SkipAnalyze,
     [switch]$SkipTests,
     [switch]$SkipNativeTests,
@@ -39,6 +44,7 @@ param(
 $ErrorActionPreference = 'Stop'
 $repoRoot = Split-Path -Parent $PSScriptRoot
 $androidDir = Join-Path $repoRoot 'android'
+$script:GateVersionLabel = 'V11.2'
 
 $kotlinStableGradleArgs = @(
     '--no-daemon',
@@ -50,7 +56,7 @@ function Write-GateHeader {
     param([string]$Title)
     Write-Host ''
     Write-Host '========================================================================' -ForegroundColor Cyan
-    Write-Host "  [V11 GATE] $Title" -ForegroundColor Cyan
+    Write-Host "  [$($script:GateVersionLabel) GATE] $Title" -ForegroundColor Cyan
     Write-Host '========================================================================' -ForegroundColor Cyan
 }
 
@@ -112,9 +118,90 @@ function Resolve-DexDumpExe {
     return $null
 }
 
+function Sync-AndroidLocalPropertiesVersion {
+    param(
+        [string]$LocalPropertiesPath,
+        [string]$ExpectedVersionName,
+        [int]$ExpectedVersionCode,
+        [switch]$CheckOnly,
+        [switch]$QuietIfSynced
+    )
+    if (-not (Test-Path -LiteralPath $LocalPropertiesPath)) {
+        throw "未找到 $LocalPropertiesPath，无法校验或同步 flutter.versionName / flutter.versionCode"
+    }
+
+    $rawText = [System.IO.File]::ReadAllText($LocalPropertiesPath, [System.Text.Encoding]::UTF8)
+    $eol = if ($rawText.Contains("`r`n")) { "`r`n" } else { "`n" }
+    $endsWithNewline = $rawText.EndsWith("`n")
+    $normalized = $rawText -replace "`r`n", "`n"
+    if ($endsWithNewline -and $normalized.Length -gt 0) {
+        $normalized = $normalized.Substring(0, $normalized.Length - 1)
+    }
+    $lines = if ($normalized.Length -eq 0) { @() } else { $normalized.Split("`n") }
+
+    $currentVersionName = $null
+    $currentVersionCode = $null
+    $updatedLines = New-Object System.Collections.Generic.List[string]
+    $seenVersionName = $false
+    $seenVersionCode = $false
+
+    foreach ($line in $lines) {
+        if ($line -match '^\s*flutter\.versionName\s*=\s*(.*)$') {
+            $currentVersionName = $Matches[1].Trim()
+            if (-not $seenVersionName) {
+                $updatedLines.Add("flutter.versionName=$ExpectedVersionName")
+                $seenVersionName = $true
+            }
+            continue
+        }
+        if ($line -match '^\s*flutter\.versionCode\s*=\s*(.*)$') {
+            $currentVersionCode = $Matches[1].Trim()
+            if (-not $seenVersionCode) {
+                $updatedLines.Add("flutter.versionCode=$ExpectedVersionCode")
+                $seenVersionCode = $true
+            }
+            continue
+        }
+        $updatedLines.Add($line)
+    }
+
+    if (-not $seenVersionName) {
+        $updatedLines.Add("flutter.versionName=$ExpectedVersionName")
+    }
+    if (-not $seenVersionCode) {
+        $updatedLines.Add("flutter.versionCode=$ExpectedVersionCode")
+    }
+
+    $expectedCodeText = "$ExpectedVersionCode"
+    $isSynced = ($currentVersionName -eq $ExpectedVersionName) -and ($currentVersionCode -eq $expectedCodeText)
+    if ($isSynced) {
+        if (-not $QuietIfSynced) {
+            Write-GatePass "android/local.properties 版本号与 pubspec.yaml 一致 (versionName=$ExpectedVersionName, versionCode=$ExpectedVersionCode)"
+        }
+        return
+    }
+
+    $actualDesc = "flutter.versionName='$currentVersionName', flutter.versionCode='$currentVersionCode'"
+    $expectedDesc = "flutter.versionName='$ExpectedVersionName', flutter.versionCode='$ExpectedVersionCode'"
+    if ($CheckOnly) {
+        throw "android/local.properties 版本号与 pubspec.yaml 不一致（实测: $actualDesc；期望: $expectedDesc）！已触发 -CheckOnly 防降级阻断（严防实机 INSTALL_FAILED_VERSION_DOWNGRADE）。修复命令：powershell -ExecutionPolicy Bypass -File scripts\verify_v11_release.ps1 -SkipAnalyze -SkipTests -SkipNativeTests -SkipBuild"
+    }
+
+    $newContent = [string]::Join($eol, $updatedLines)
+    if ($endsWithNewline) {
+        $newContent += $eol
+    }
+    $utf8NoBom = New-Object System.Text.UTF8Encoding($false)
+    [System.IO.File]::WriteAllText($LocalPropertiesPath, $newContent, $utf8NoBom)
+    Write-Host "  [SYNC] 已自动同步 android/local.properties：$actualDesc -> $expectedDesc" -ForegroundColor Yellow
+    Write-GatePass "android/local.properties 已与 pubspec.yaml 同步完成 (versionName=$ExpectedVersionName, versionCode=$ExpectedVersionCode)"
+}
+
 function Remove-DartComments {
     param([string]$SourceText)
-    # 状态机安全剥离 Dart 单行/多行注释，绝不误切单双引号/三引号字符串内的 `//` 或 `/*`
+    # 状态机安全剥离 Dart 单行注释与嵌套多行块注释（/* /* ... */ */），
+    # 完整保护普通字符串（'...' / "..." / '''...''' / """..."""）及 Raw String（r'...' / r"..." / r'''...''' / r"""..."""），
+    # 同时保留所有换行符以确保行号精确，并在退出顶层块注释时补空格以防相邻 token 粘连绕过。
     $sb = New-Object System.Text.StringBuilder($SourceText.Length)
     $len = $SourceText.Length
     $i = 0
@@ -122,12 +209,17 @@ function Remove-DartComments {
     $inDouble = $false
     $inTripleSingle = $false
     $inTripleDouble = $false
+    $inRawSingle = $false
+    $inRawDouble = $false
+    $inRawTripleSingle = $false
+    $inRawTripleDouble = $false
     $inLineComment = $false
-    $inBlockComment = $false
+    $blockCommentDepth = 0
     while ($i -lt $len) {
         $ch = $SourceText[$i]
         $next = if ($i + 1 -lt $len) { $SourceText[$i + 1] } else { [char]0 }
         $next2 = if ($i + 2 -lt $len) { $SourceText[$i + 2] } else { [char]0 }
+        $next3 = if ($i + 3 -lt $len) { $SourceText[$i + 3] } else { [char]0 }
 
         if ($inLineComment) {
             if ($ch -eq "`n") {
@@ -137,14 +229,54 @@ function Remove-DartComments {
             $i++
             continue
         }
-        if ($inBlockComment) {
-            if ($ch -eq '*' -and $next -eq '/') {
-                $inBlockComment = $false
+        if ($blockCommentDepth -gt 0) {
+            if ($ch -eq '/' -and $next -eq '*') {
+                $blockCommentDepth++
+                $i += 2
+            } elseif ($ch -eq '*' -and $next -eq '/') {
+                $blockCommentDepth--
+                if ($blockCommentDepth -eq 0) {
+                    [void]$sb.Append(' ')
+                }
                 $i += 2
             } else {
                 if ($ch -eq "`n") { [void]$sb.Append($ch) }
                 $i++
             }
+            continue
+        }
+        if ($inRawTripleSingle) {
+            if ($ch -eq "'" -and $next -eq "'" -and $next2 -eq "'") {
+                [void]$sb.Append("'''")
+                $inRawTripleSingle = $false
+                $i += 3
+                continue
+            }
+            [void]$sb.Append($ch)
+            $i++
+            continue
+        }
+        if ($inRawTripleDouble) {
+            if ($ch -eq '"' -and $next -eq '"' -and $next2 -eq '"') {
+                [void]$sb.Append('"""')
+                $inRawTripleDouble = $false
+                $i += 3
+                continue
+            }
+            [void]$sb.Append($ch)
+            $i++
+            continue
+        }
+        if ($inRawSingle) {
+            [void]$sb.Append($ch)
+            if ($ch -eq "'" -or $ch -eq "`n") { $inRawSingle = $false }
+            $i++
+            continue
+        }
+        if ($inRawDouble) {
+            [void]$sb.Append($ch)
+            if ($ch -eq '"' -or $ch -eq "`n") { $inRawDouble = $false }
+            $i++
             continue
         }
         if ($inTripleSingle) {
@@ -208,9 +340,42 @@ function Remove-DartComments {
             continue
         }
         if ($ch -eq '/' -and $next -eq '*') {
-            $inBlockComment = $true
+            $blockCommentDepth = 1
             $i += 2
             continue
+        }
+        if ($ch -eq 'r' -and ($next -eq "'" -or $next -eq '"')) {
+            $prevIsIdent = $false
+            if ($i -gt 0) {
+                $prev = $SourceText[$i - 1]
+                $prevIsIdent = [char]::IsLetterOrDigit($prev) -or $prev -eq '_' -or $prev -eq '$'
+            }
+            if (-not $prevIsIdent) {
+                if ($next -eq "'" -and $next2 -eq "'" -and $next3 -eq "'") {
+                    $inRawTripleSingle = $true
+                    [void]$sb.Append("r'''")
+                    $i += 4
+                    continue
+                }
+                if ($next -eq '"' -and $next2 -eq '"' -and $next3 -eq '"') {
+                    $inRawTripleDouble = $true
+                    [void]$sb.Append('r"""')
+                    $i += 4
+                    continue
+                }
+                if ($next -eq "'") {
+                    $inRawSingle = $true
+                    [void]$sb.Append("r'")
+                    $i += 2
+                    continue
+                }
+                if ($next -eq '"') {
+                    $inRawDouble = $true
+                    [void]$sb.Append('r"')
+                    $i += 2
+                    continue
+                }
+            }
         }
         if ($ch -eq "'" -and $next -eq "'" -and $next2 -eq "'") {
             $inTripleSingle = $true
@@ -269,7 +434,9 @@ function Find-MergedManifest {
 function Assert-V11ZeroTrustManifest {
     param(
         [string]$ManifestPath,
-        [string]$Label
+        [string]$Label,
+        [string]$ExpectedVersionName,
+        [int]$ExpectedVersionCode = 0
     )
     if (-not $ManifestPath -or -not (Test-Path -LiteralPath $ManifestPath)) {
         throw "[$Label] 未找到合并后的 AndroidManifest.xml: $ManifestPath"
@@ -280,10 +447,30 @@ function Assert-V11ZeroTrustManifest {
     $nsMgr = New-Object System.Xml.XmlNamespaceManager($doc.NameTable)
     $nsMgr.AddNamespace('android', 'http://schemas.android.com/apk/res/android')
 
-    # 1. 硬验证包名与安全属性
+    # 1. 硬验证包名、版本号（防降级）与安全属性
     $pkgAttr = $doc.manifest.GetAttribute('package')
     if ($pkgAttr -ne 'com.withyou.couple_photo_prototype') {
         throw "[$Label] 违反老机兼容红线！package 不为 com.withyou.couple_photo_prototype (实测: $pkgAttr)"
+    }
+    $manifestVersionName = $doc.manifest.GetAttribute('versionName', 'http://schemas.android.com/apk/res/android')
+    $manifestVersionCodeRaw = $doc.manifest.GetAttribute('versionCode', 'http://schemas.android.com/apk/res/android')
+    if (-not [string]::IsNullOrWhiteSpace($ExpectedVersionName)) {
+        if ($manifestVersionName -ne $ExpectedVersionName) {
+            throw "[$Label] 版本号门禁拦截！Merged Manifest android:versionName='$manifestVersionName'，与 pubspec.yaml 期望值 '$ExpectedVersionName' 不一致 ($ManifestPath)"
+        }
+    }
+    if ($ExpectedVersionCode -gt 0) {
+        $manifestVersionCode = 0
+        if (-not [int]::TryParse($manifestVersionCodeRaw, [ref]$manifestVersionCode)) {
+            throw "[$Label] 版本号门禁拦截！Merged Manifest 缺少有效整数 android:versionCode (实测: '$manifestVersionCodeRaw') ($ManifestPath)"
+        }
+        # Flutter Gradle Plugin (FlutterPlugin.kt: splitApkVersionCode) 在 -Psplit-per-abi=true 时：
+        # versionCode = ABI_VERSION[abi] * 1000 + baseVersionCode (arm32:+1000, arm64:+2000, x86:+3000, x86_64:+4000)
+        $validAbiOffsets = @(0, 1000, 2000, 3000, 4000)
+        $versionCodeDelta = $manifestVersionCode - $ExpectedVersionCode
+        if ($manifestVersionCode -lt $ExpectedVersionCode -or ($validAbiOffsets -notcontains $versionCodeDelta)) {
+            throw "[$Label] 防降级门禁拦截！Merged Manifest android:versionCode=$manifestVersionCode，与 pubspec.yaml 基线 $ExpectedVersionCode 不匹配（允许 ABI 偏移 +0/+1000/+2000/+3000/+4000，严防 INSTALL_FAILED_VERSION_DOWNGRADE）($ManifestPath)"
+        }
     }
     $appNode = $doc.SelectSingleNode('//application')
     if (-not $appNode) {
@@ -340,7 +527,7 @@ function Assert-V11ZeroTrustManifest {
     )
 
     $declaredPermissions = New-Object System.Collections.Generic.HashSet[string]
-    $permNodes = $doc.SelectNodes('//uses-permission')
+    $permNodes = $doc.SelectNodes('//uses-permission | //uses-permission-sdk-23')
     foreach ($node in $permNodes) {
         $permName = $node.GetAttribute('name', 'http://schemas.android.com/apk/res/android')
         if ([string]::IsNullOrWhiteSpace($permName)) { continue }
@@ -378,7 +565,7 @@ function Assert-V11ZeroTrustManifest {
         }
     }
 
-    Write-GatePass "$Label Merged Manifest V11 零信任隐私审计通过（共 $($declaredPermissions.Count) 项白名单权限，零 FOREGROUND_SERVICE/遥测/广告）: $ManifestPath"
+    Write-GatePass "$Label Merged Manifest $($script:GateVersionLabel) 零信任隐私与版本防降级审计通过（versionName=$manifestVersionName, versionCode=$manifestVersionCodeRaw，共 $($declaredPermissions.Count) 项白名单权限，零 FOREGROUND_SERVICE/遥测/广告）: $ManifestPath"
 }
 
 $flutterBat = Resolve-FlutterBat
@@ -389,24 +576,37 @@ $stopwatch = [Diagnostics.Stopwatch]::StartNew()
 # =========================================================================
 Write-GateHeader '关口 1/7：静态红线扫描、server_blueprint 校验与 flutter analyze'
 
-# 1.1 严禁引入 package:flutter/material.dart（检查 lib/** 与 test/** 真实 import）
-$materialImportPattern = '^\s*import\s+[''"]package:flutter/material\.dart[''"]'
+# 1.1 严禁引入或重导出 package:flutter/material.dart（先剥离 Dart 注释，再检查 lib/** 与 test/** 真实 import/export）
+$materialImportPattern = '\b(?:import|export)\s+[''"]package:flutter/material\.dart[''"]'
 $dartScanDirs = @((Join-Path $repoRoot 'lib'), (Join-Path $repoRoot 'test'))
-$materialViolations = @()
+$materialViolations = New-Object System.Collections.Generic.List[string]
 foreach ($scanDir in $dartScanDirs) {
     if (Test-Path -LiteralPath $scanDir) {
-        $hits = Get-ChildItem -Path $scanDir -Filter '*.dart' -Recurse |
-            Select-String -Pattern $materialImportPattern
-        if ($hits) { $materialViolations += $hits }
+        $dartFiles = Get-ChildItem -Path $scanDir -Filter '*.dart' -Recurse
+        foreach ($dartFile in $dartFiles) {
+            $rawContent = Get-Content -Raw -Encoding UTF8 -LiteralPath $dartFile.FullName
+            if ([string]::IsNullOrEmpty($rawContent)) { continue }
+            if ($rawContent.IndexOf('package:flutter/material.dart', [System.StringComparison]::Ordinal) -lt 0) { continue }
+            $cleanContent = Remove-DartComments -SourceText $rawContent
+            $regexHits = [regex]::Matches($cleanContent, $materialImportPattern)
+            if ($regexHits.Count -gt 0) {
+                $rawLines = $rawContent -split '\r?\n'
+                foreach ($m in $regexHits) {
+                    $lineNo = ($cleanContent.Substring(0, $m.Index) -split "`n").Count
+                    $linePreview = if ($lineNo -ge 1 -and $lineNo -le $rawLines.Count) { $rawLines[$lineNo - 1].Trim() } else { $m.Value }
+                    $materialViolations.Add("$($dartFile.FullName):$lineNo -> $linePreview")
+                }
+            }
+        }
     }
 }
 if ($materialViolations.Count -gt 0) {
     foreach ($v in $materialViolations) {
-        Write-Host "  [FAIL] $($v.Path):$($v.LineNumber) -> $($v.Line.Trim())" -ForegroundColor Red
+        Write-Host "  [FAIL] $v" -ForegroundColor Red
     }
-    throw '检测到违规引入 package:flutter/material.dart，必须统一使用 package:material_ui/material_ui.dart'
+    throw '检测到违规 import/export package:flutter/material.dart，必须统一使用 package:material_ui/material_ui.dart'
 }
-Write-GatePass 'lib/** 与 test/** 零 package:flutter/material.dart 引入'
+Write-GatePass 'lib/** 与 test/** 零 package:flutter/material.dart 引入/重导出（已去注释防逃逸扫描）'
 
 # 1.2 严禁在 lib/** 业务代码（去除注释后）使用裸 MaterialPageRoute / showSnackBar / shrinkWrap: true / Directory.systemTemp / 业务裸 showModalBottomSheet
 $bannedCodePatterns = @(
@@ -414,7 +614,7 @@ $bannedCodePatterns = @(
     @{ Name = '裸 showSnackBar'; Pattern = '\bshowSnackBar\s*\('; ExcludeFiles = @() },
     @{ Name = 'shrinkWrap: true'; Pattern = '\bshrinkWrap\s*:\s*true\b'; ExcludeFiles = @() },
     @{ Name = 'Directory.systemTemp'; Pattern = '\bDirectory\.systemTemp\b'; ExcludeFiles = @() },
-    @{ Name = '业务裸 showModalBottomSheet'; Pattern = '\bshowModalBottomSheet\s*(<[^>]*>)?\s*\('; ExcludeFiles = @('lib\widgets\gallery_modal_sheet.dart') }
+    @{ Name = '业务裸 showModalBottomSheet'; Pattern = '\bshowModalBottomSheet\s*(?:<(?:[^<>]|<[^<>]*>)*>)?\s*\('; ExcludeFiles = @('lib\widgets\gallery_modal_sheet.dart') }
 )
 $codeRuleViolations = New-Object System.Collections.Generic.List[string]
 $libDartFiles = Get-ChildItem -Path (Join-Path $repoRoot 'lib') -Filter '*.dart' -Recurse
@@ -438,18 +638,21 @@ if ($codeRuleViolations.Count -gt 0) {
 }
 Write-GatePass 'lib/** 零裸 MaterialPageRoute / showSnackBar / shrinkWrap: true / Directory.systemTemp / 业务裸 showModalBottomSheet'
 
-# 1.3 校验 applicationId 锁定与 V11 版本号
+# 1.3 校验 applicationId 锁定与 V11.x 完整版本号 (versionName+versionCode)
 $gradleFile = Join-Path $androidDir 'app\build.gradle.kts'
 $gradleText = Get-Content -Raw -Encoding UTF8 -LiteralPath $gradleFile
 if ($gradleText -notmatch 'applicationId\s*=\s*"com\.withyou\.couple_photo_prototype"') {
     throw 'build.gradle.kts 中 applicationId 遭到篡改，必须锁定 com.withyou.couple_photo_prototype'
 }
 $pubspecText = Get-Content -Raw -Encoding UTF8 -LiteralPath (Join-Path $repoRoot 'pubspec.yaml')
-if ($pubspecText -notmatch '(?m)^version:\s*(11\.\d+)\.\d+\+\d+') {
-    throw 'pubspec.yaml 版本号不符合 V11.x 规范（期望 11.x.y+build）'
+if ($pubspecText -notmatch '(?m)^[ \t]*version:[ \t]*((11\.\d+)\.\d+(?:-[0-9A-Za-z.-]+)?)\+(\d+)[ \t]*(?:#[^\r\n]*)?\r?$') {
+    throw 'pubspec.yaml 版本号不符合 V11.x 规范（期望 version: 11.x.y+build）'
 }
-$appMajorMinor = $Matches[1]
-Write-GatePass "applicationId = com.withyou.couple_photo_prototype 与 pubspec V${appMajorMinor} 版本号校验通过"
+$expectedVersionName = $Matches[1]
+$appMajorMinor = $Matches[2]
+$expectedVersionCode = [int]$Matches[3]
+$script:GateVersionLabel = "V$appMajorMinor"
+Write-GatePass "applicationId = com.withyou.couple_photo_prototype 与 pubspec 版本 $expectedVersionName+$expectedVersionCode (V${appMajorMinor}) 校验通过"
 
 # 1.4 校验 server_blueprint/ 全部 6 个文件完整存在且非空
 $requiredBlueprintFiles = @(
@@ -547,9 +750,17 @@ if (-not $SkipNativeTests) {
 }
 
 # =========================================================================
-# 关口 5：Debug & Release Merged AndroidManifest V11 零信任隐私门禁
+# 关口 5：版本号同步 + Debug & Release Merged AndroidManifest 零信任隐私与防降级门禁
 # =========================================================================
-Write-GateHeader '关口 5/7：Debug & Release Merged AndroidManifest V11 零信任隐私门禁'
+Write-GateHeader "关口 5/7：版本号同步与 Debug & Release Merged AndroidManifest $($script:GateVersionLabel) 零信任门禁"
+
+$localPropsPath = Join-Path $androidDir 'local.properties'
+Sync-AndroidLocalPropertiesVersion `
+    -LocalPropertiesPath $localPropsPath `
+    -ExpectedVersionName $expectedVersionName `
+    -ExpectedVersionCode $expectedVersionCode `
+    -CheckOnly:$CheckOnly
+
 Push-Location $androidDir
 try {
     & .\gradlew.bat :app:processDebugMainManifest :app:processReleaseMainManifest @kotlinStableGradleArgs
@@ -560,13 +771,13 @@ try {
 
 $debugManifest = Find-MergedManifest -Variant 'debug'
 $releaseManifest = Find-MergedManifest -Variant 'release'
-Assert-V11ZeroTrustManifest -ManifestPath $debugManifest -Label 'Debug'
-Assert-V11ZeroTrustManifest -ManifestPath $releaseManifest -Label 'Release'
+Assert-V11ZeroTrustManifest -ManifestPath $debugManifest -Label 'Debug' -ExpectedVersionName $expectedVersionName -ExpectedVersionCode $expectedVersionCode
+Assert-V11ZeroTrustManifest -ManifestPath $releaseManifest -Label 'Release' -ExpectedVersionName $expectedVersionName -ExpectedVersionCode $expectedVersionCode
 
 if ($SkipBuild) {
     Write-Host ''
     Write-Host '========================================================================' -ForegroundColor Green
-    Write-Host "  [V11 GATE 1-5 PASSED (SkipBuild)] 总耗时: $([math]::Round($stopwatch.Elapsed.TotalSeconds, 1))s" -ForegroundColor Green
+    Write-Host "  [$($script:GateVersionLabel) GATE 1-5 PASSED (SkipBuild)] 总耗时: $([math]::Round($stopwatch.Elapsed.TotalSeconds, 1))s" -ForegroundColor Green
     Write-Host '========================================================================' -ForegroundColor Green
     exit 0
 }
@@ -575,6 +786,13 @@ if ($SkipBuild) {
 # 关口 6：单架构 arm64-v8a Release APK 构建 + 包体净增量校验 + dexdump 实检
 # =========================================================================
 Write-GateHeader '关口 6/7：arm64-v8a Release APK 构建、包体净增量校验与 dexdump 实检'
+
+Sync-AndroidLocalPropertiesVersion `
+    -LocalPropertiesPath $localPropsPath `
+    -ExpectedVersionName $expectedVersionName `
+    -ExpectedVersionCode $expectedVersionCode `
+    -CheckOnly:$CheckOnly `
+    -QuietIfSynced
 
 $symbolsDir = Join-Path $repoRoot 'build\app\outputs\symbols'
 New-Item -ItemType Directory -Force -Path $symbolsDir | Out-Null
@@ -613,18 +831,18 @@ $deltaSign = if ($deltaBytes -ge 0) { '+' } else { '' }
 
 Write-Host "  APK 路径  : $releaseApk" -ForegroundColor Gray
 Write-Host "  V10 基线  : $baselineMb MB ($V10BaselineBytes bytes)" -ForegroundColor Gray
-Write-Host "  V11 实测  : $apkMb MB ($apkBytes bytes)" -ForegroundColor Gray
+Write-Host "  $($script:GateVersionLabel) 实测 : $apkMb MB ($apkBytes bytes)" -ForegroundColor Gray
 Write-Host "  净增量    : ${deltaSign}${deltaMb} MB (${deltaSign}${deltaBytes} bytes，红线上限 +${maxDeltaMb} MB)" -ForegroundColor Gray
 
 if ($deltaBytes -gt $MaxNetIncreaseBytes) {
-    throw "违反包体红线！V11 arm64-v8a Release APK 净增量 ${deltaSign}${deltaMb} MB (${deltaBytes} bytes) 超过上限 +${maxDeltaMb} MB ($MaxNetIncreaseBytes bytes)"
+    throw "违反包体红线！$($script:GateVersionLabel) arm64-v8a Release APK 净增量 ${deltaSign}${deltaMb} MB (${deltaBytes} bytes) 超过上限 +${maxDeltaMb} MB ($MaxNetIncreaseBytes bytes)"
 }
 Write-GatePass "单架构 arm64-v8a Release APK 构建与包体红线校验通过 ($apkMb MB / ${deltaSign}${deltaMb} MB)"
 
-# 构建后再次复检 Release Merged Manifest
+# 构建后再次复检 Release Merged Manifest（含 versionName/versionCode 防降级校验）
 $releaseManifestPost = Find-MergedManifest -Variant 'release'
 if ($releaseManifestPost) {
-    Assert-V11ZeroTrustManifest -ManifestPath $releaseManifestPost -Label 'Release(PostBuild)'
+    Assert-V11ZeroTrustManifest -ManifestPath $releaseManifestPost -Label 'Release(PostBuild)' -ExpectedVersionName $expectedVersionName -ExpectedVersionCode $expectedVersionCode
     $releaseManifest = $releaseManifestPost
 }
 
@@ -658,6 +876,30 @@ foreach ($tag in @('activity', 'receiver', 'service', 'provider')) {
                 }
             }
         }
+        # 采集 androidx.camera.core.impl.MetadataHolderService 下声明的 CameraX 配置 Provider 类
+        if ($tag -eq 'service' -and $clsName -eq 'androidx.camera.core.impl.MetadataHolderService') {
+            $metaNodes = $node.SelectNodes('meta-data')
+            foreach ($mn in $metaNodes) {
+                $val = $mn.GetAttribute('value', 'http://schemas.android.com/apk/res/android')
+                if (-not [string]::IsNullOrWhiteSpace($val) -and $val -match '^[A-Za-z_][A-Za-z0-9_]*(\.[A-Za-z_][A-Za-z0-9_$]*)+$') {
+                    [void]$manifestClasses.Add($val)
+                }
+            }
+        }
+        # 采集 com.google.mlkit.common.internal.MlKitComponentDiscoveryService 下声明的 MLKit Registrar 类
+        if ($tag -eq 'service' -and $clsName -eq 'com.google.mlkit.common.internal.MlKitComponentDiscoveryService') {
+            $metaNodes = $node.SelectNodes('meta-data')
+            foreach ($mn in $metaNodes) {
+                $val = $mn.GetAttribute('value', 'http://schemas.android.com/apk/res/android')
+                $metaName = $mn.GetAttribute('name', 'http://schemas.android.com/apk/res/android')
+                if ($val -eq 'com.google.firebase.components.ComponentRegistrar' -and -not [string]::IsNullOrWhiteSpace($metaName)) {
+                    $registrarName = $metaName -replace '^com\.google\.firebase\.components:', ''
+                    if (-not [string]::IsNullOrWhiteSpace($registrarName)) {
+                        [void]$manifestClasses.Add($registrarName)
+                    }
+                }
+            }
+        }
     }
 }
 
@@ -688,13 +930,24 @@ try {
         $dumpOut = & $dexdump $dex 2>$null
         if ($LASTEXITCODE -ne 0) { throw "dexdump 解析失败: $dex" }
         $inWorkDbImpl = $false
+        $expectWorkDbInitType = $false
         foreach ($line in $dumpOut) {
             if ($line -match "Class descriptor\s*:\s*'([^']+)'") {
                 $desc = $Matches[1]
                 [void]$classDescriptors.Add($desc)
                 $inWorkDbImpl = ($desc -eq 'Landroidx/work/impl/WorkDatabase_Impl;')
-            } elseif ($inWorkDbImpl -and $line -match "name\s*:\s*'<init>'") {
-                $hasWorkDbInit = $true
+                $expectWorkDbInitType = $false
+            } elseif ($inWorkDbImpl) {
+                if ($line -match "^\s*name\s*:\s*'([^']+)'") {
+                    $expectWorkDbInitType = ($Matches[1] -eq '<init>')
+                } elseif ($expectWorkDbInitType -and $line -match "^\s*type\s*:\s*'([^']+)'") {
+                    if ($Matches[1] -eq '()V') {
+                        $hasWorkDbInit = $true
+                    }
+                    $expectWorkDbInitType = $false
+                } elseif ($line -match '^\s*#\d+\s*:' -or $line -match '^\s*(Static|Instance) fields\b' -or $line -match '^\s*(Direct|Virtual) methods\b') {
+                    $expectWorkDbInitType = $false
+                }
             }
         }
     }
@@ -707,8 +960,11 @@ try {
         'Landroidx/work/ListenableWorker;',
         'Landroidx/work/InputMerger;',
         'Landroidx/startup/Initializer;',
+        'Landroidx/camera/camera2/Camera2Config$DefaultProvider;',
         'Lcom/withyou/couple_photo_prototype/MainActivity;',
+        'Lcom/withyou/couple_photo_prototype/VaultSecurityController$Companion;',
         'Lcom/withyou/couple_photo_prototype/LibraryStateDb;',
+        'Lcom/withyou/couple_photo_prototype/LibraryStateDb$Companion;',
         'Lcom/withyou/couple_photo_prototype/HapticCompositionEngine;',
         'Lcom/withyou/couple_photo_prototype/RitualReminderWorker;',
         'Lcom/withyou/couple_photo_prototype/WithYouWidget2x2Provider;',
@@ -749,9 +1005,9 @@ try {
         throw "R8 Full Mode 实检失败！以下关键/V11原生/Manifest 声明类缺失: $($missing -join ', ')"
     }
     if (-not $hasWorkDbInit) {
-        throw 'R8 Full Mode 实检失败！WorkDatabase_Impl.<init>() 构造器被裁删！'
+        throw 'R8 Full Mode 实检失败！WorkDatabase_Impl.<init>()V 无参构造器被裁删！'
     }
-    Write-GatePass "dexdump R8 Full Mode 实检通过：共扫描 $($dexFiles.Count) 个 dex、$($classDescriptors.Count) 个类，全部 $($requiredDescriptors.Count) 个关键/V11原生/Manifest 类及 WorkDatabase_Impl.<init>() 完整存活"
+    Write-GatePass "dexdump R8 Full Mode 实检通过：共扫描 $($dexFiles.Count) 个 dex、$($classDescriptors.Count) 个类，全部 $($requiredDescriptors.Count) 个关键/V11原生/Manifest 类及 WorkDatabase_Impl.<init>()V 完整存活"
 } finally {
     if (Test-Path -LiteralPath $dexTemp) {
         Remove-Item -LiteralPath $dexTemp -Recurse -Force -ErrorAction SilentlyContinue

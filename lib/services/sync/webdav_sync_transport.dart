@@ -78,6 +78,12 @@ abstract final class WebDavPathSpec {
   static const String unbindTombstoneFileName = 'unbind_tombstone.enc';
   static const String spaceRosterFileName = 'space_roster.enc';
 
+  /// 为指定空间生成 64-hex 标准 SHA-256 墓碑分块绑定摘要（对齐原生 `CoupleCryptoEngine.buildChunkAad`）。
+  static String unbindTombstoneBlobHash(String spaceId) =>
+      SyncCryptoHelper.sha256Hex(
+        'withyou:v11.2:webdav_unbind_tombstone|${spaceId.trim()}',
+      );
+
   static const List<WebDavProviderPreset> presets = <WebDavProviderPreset>[
     WebDavProviderPreset(
       id: 'jianguoyun',
@@ -511,12 +517,14 @@ class WebDavSyncTransport
   WebDavSyncTransport({
     MethodChannel? channel,
     int Function()? nowMsProvider,
+    this.verifyBlobHashAsCipherSha256 = false,
   }) : _channel =
            channel ?? const MethodChannel(kCoupleSyncMethodChannelName),
        _nowMsProvider = nowMsProvider ?? _defaultNowMs;
 
   final MethodChannel _channel;
   final int Function() _nowMsProvider;
+  final bool verifyBlobHashAsCipherSha256;
 
   final StreamController<SyncTransportConnectionState> _stateController =
       StreamController<SyncTransportConnectionState>.broadcast();
@@ -539,10 +547,14 @@ class WebDavSyncTransport
   bool _connected = false;
   bool _disposed = false;
   int _pushSequence = 0;
+  int _lastPushedTimestampMs = 0;
 
   static const int _maxKnownRemoteBlobs = 4096;
   static const int _maxPulledOpPaths = 4096;
   static const String _compositeCursorPrefix = 'v2:';
+  static final RegExp _legacyOpCursorRegex = RegExp(
+    r'^\d{15}_[A-Za-z0-9._-]{1,80}$',
+  );
   static final RegExp _opCursorDeviceRegex = RegExp(
     r'^(\d{15})_(\d{6})_(.+?)(?:_r[0-9a-f]{6})?$',
   );
@@ -575,6 +587,7 @@ class WebDavSyncTransport
   void _resetSpaceCaches() {
     _knownRemoteBlobs.clear();
     _pulledOpPaths.clear();
+    _lastPushedTimestampMs = 0;
   }
 
   static SyncTransportConfig _stripSensitiveConfigSecrets(
@@ -613,6 +626,12 @@ class WebDavSyncTransport
     return m?.group(3);
   }
 
+  static int? _extractOpTimestampMs(String cursor) {
+    final m = _opCursorDeviceRegex.firstMatch(cursor);
+    if (m == null) return null;
+    return int.tryParse(m.group(1)!);
+  }
+
   static ({Map<String, String> groupCursors, String? legacyCursor})
   _decodeSinceCursor(String? raw) {
     final trimmed = raw?.trim() ?? '';
@@ -628,7 +647,10 @@ class WebDavSyncTransport
           for (final entry in decoded.entries) {
             final k = entry.key.toString().trim();
             final v = _davNullableTrimmedString(entry.value);
-            if (k.isNotEmpty && v != null) {
+            if (k.isNotEmpty &&
+                v != null &&
+                WebDavPathSpec.isValidCursor(v) &&
+                _legacyOpCursorRegex.hasMatch(v)) {
               map[k] = v;
             }
           }
@@ -638,6 +660,11 @@ class WebDavSyncTransport
         // 损坏的复合游标退回全量安全重拉（由上层 appliedOpIds 幂等去重）
         return (groupCursors: <String, String>{}, legacyCursor: null);
       }
+    }
+    // BE-P2-04 / V112-P0-11 防御：仅接受 15 位零填充时间戳前缀的 WebDAV 旧游标，
+    // 拒绝来自 Cloud 的短纯数字游标（如 "12"）或 LAN 游标造成字典序误跳过！
+    if (!_legacyOpCursorRegex.hasMatch(trimmed)) {
+      return (groupCursors: <String, String>{}, legacyCursor: null);
     }
     return (groupCursors: <String, String>{}, legacyCursor: trimmed);
   }
@@ -708,7 +735,7 @@ class WebDavSyncTransport
   Stream<RemoteUnbindSignal> get remoteUnbindSignals =>
       _remoteUnbindController.stream;
 
-  /// V11.2 主动向 WebDAV 远端写入加密解绑墓碑 `unbind_tombstone.enc`，供离线伴侣上线即刻感知。
+  /// V11.2 主动向 WebDAV 远端写入端到端认证加密的解绑墓碑 `unbind_tombstone.enc`（严禁明文 PII 写盘）。
   @override
   Future<bool> notifySpaceUnbound({
     required String spaceId,
@@ -716,29 +743,34 @@ class WebDavSyncTransport
     String initiatorDisplayName = '',
     required int unboundAtMs,
     String reason = '',
+    String unbindProof = '',
+    Uint8List? encryptedTombstoneBytes,
   }) async {
     if (_disposed || !isConfigured || !_connected || _config == null) {
       return false;
     }
-    if (spaceId.trim().isEmpty || spaceId.trim() != _config!.spaceId) {
+    final cleanSpaceId = spaceId.trim();
+    if (cleanSpaceId.isEmpty || cleanSpaceId != _config!.spaceId) {
       return false;
     }
     if (!WebDavPathSpec.isValidMemberId(initiatorMemberId)) {
       return false;
     }
-    final tombstonePayload = Uint8List.fromList(
-      utf8.encode(
-        jsonEncode(<String, Object?>{
-          'protocolVersion': kCoupleSyncProtocolVersion,
-          'status': RemoteUnbindSignal.errorCodeSpaceUnbound,
-          'spaceIdHash': SyncCryptoHelper.lanSpaceIdHash(spaceId),
-          'initiatorMemberId': initiatorMemberId.trim(),
-          'initiatorDisplayName': initiatorDisplayName.trim(),
-          'unboundAtMs': unboundAtMs,
-          'reason': reason,
-        }),
-      ),
+    final effectiveUnboundAtMs = unboundAtMs > 0
+        ? unboundAtMs
+        : _nowMsProvider();
+    final tombstonePayload = await _resolveEncryptedTombstoneBytes(
+      spaceId: cleanSpaceId,
+      initiatorMemberId: initiatorMemberId.trim(),
+      initiatorDisplayName: initiatorDisplayName.trim(),
+      unboundAtMs: effectiveUnboundAtMs,
+      reason: reason.trim(),
+      providedEncryptedBytes: encryptedTombstoneBytes,
     );
+    // V112-P0-06 Fail-Closed：无法保证端到端加密时严禁明文写盘！
+    if (tombstonePayload == null || tombstonePayload.length < 28) {
+      return false;
+    }
     try {
       final raw = await _channel.invokeMapMethod<Object?, Object?>(
         'webDavPutEncrypted',
@@ -768,7 +800,269 @@ class WebDavSyncTransport
     }
   }
 
-  bool _checkAndEmitSpaceUnbound(Map<Object?, Object?>? raw) {
+  Future<Uint8List?> _resolveEncryptedTombstoneBytes({
+    required String spaceId,
+    required String initiatorMemberId,
+    required String initiatorDisplayName,
+    required int unboundAtMs,
+    required String reason,
+    Uint8List? providedEncryptedBytes,
+  }) async {
+    if (providedEncryptedBytes != null && providedEncryptedBytes.length >= 28) {
+      return providedEncryptedBytes;
+    }
+    final plainBytes = Uint8List.fromList(
+      utf8.encode(
+        jsonEncode(<String, Object?>{
+          'protocolVersion': kCoupleSyncProtocolVersion,
+          'status': RemoteUnbindSignal.errorCodeSpaceUnbound,
+          'spaceId': spaceId,
+          'spaceIdHash': SyncCryptoHelper.lanSpaceIdHash(spaceId),
+          'initiatorMemberId': initiatorMemberId,
+          'initiatorDisplayName': initiatorDisplayName,
+          'unboundAtMs': unboundAtMs,
+          'reason': reason,
+        }),
+      ),
+    );
+    final tombstoneBlobHash = WebDavPathSpec.unbindTombstoneBlobHash(spaceId);
+    try {
+      final raw = await _channel.invokeMapMethod<Object?, Object?>(
+        'encryptChunk',
+        <String, Object?>{
+          'spaceId': spaceId,
+          'blobHash': tombstoneBlobHash,
+          'blobSha256': tombstoneBlobHash,
+          'chunkIndex': 0,
+          'plainBytes': plainBytes,
+        },
+      );
+      final encrypted = _extractChunkBytes(
+        raw,
+        primaryKey: 'encryptedBytes',
+        fallbackKey: 'chunk',
+        base64Key: 'chunkBase64',
+      );
+      if (encrypted != null && encrypted.length >= 28) {
+        return encrypted;
+      }
+    } on MissingPluginException {
+      // 无原生加密通道时继续尝试纯 Dart 空间密钥加密
+    } on PlatformException {
+      // 原生加密失败时继续尝试纯 Dart 空间密钥加密
+    } catch (_) {
+      // 忽略异常
+    }
+    final keyMaterial = _davNullableTrimmedString(
+      _config?.extra['spaceKeyMaterial'],
+    );
+    if (keyMaterial != null && keyMaterial.isNotEmpty) {
+      return SyncCryptoHelper.sealBlob(
+        plaintext: plainBytes,
+        spaceKeyMaterial: keyMaterial,
+        blobHash: tombstoneBlobHash,
+      );
+    }
+    return null;
+  }
+
+  static Uint8List? _extractChunkBytes(
+    Map<Object?, Object?>? raw, {
+    required String primaryKey,
+    required String fallbackKey,
+    required String base64Key,
+  }) {
+    if (raw == null) return null;
+    final direct =
+        _davUint8List(raw[primaryKey]) ?? _davUint8List(raw[fallbackKey]);
+    if (direct != null && direct.isNotEmpty) return direct;
+    final b64 = _davNullableTrimmedString(raw[base64Key]);
+    if (b64 != null) {
+      try {
+        return Uint8List.fromList(base64Decode(b64));
+      } catch (_) {
+        return null;
+      }
+    }
+    return null;
+  }
+
+  Future<
+    ({
+      bool verified,
+      String initiatorMemberId,
+      String initiatorDisplayName,
+      int unboundAtMs,
+      String reason,
+      int bytesSent,
+      int bytesReceived,
+    })
+  >
+  _fetchAndVerifyWebDavTombstone(String relativePath) async {
+    final fallbackNow = _nowMsProvider();
+    if (_disposed ||
+        _config == null ||
+        relativePath.trim().isEmpty ||
+        LanAddressGuard.containsVaultOrTraversal(relativePath)) {
+      return (
+        verified: false,
+        initiatorMemberId: '',
+        initiatorDisplayName: '',
+        unboundAtMs: fallbackNow,
+        reason: RemoteUnbindSignal.errorCodeSpaceUnbound,
+        bytesSent: 0,
+        bytesReceived: 0,
+      );
+    }
+    var sent = 0;
+    var recv = 0;
+    Uint8List? encryptedBytes;
+    try {
+      final getRaw = await _channel.invokeMapMethod<Object?, Object?>(
+        'webDavGetEncrypted',
+        <String, Object?>{
+          'spaceId': _config!.spaceId,
+          'kind': 'unbind_tombstone',
+          'relativePath': relativePath,
+        },
+      );
+      sent += _asInt(getRaw?['bytesSent']);
+      recv += _asInt(getRaw?['bytesReceived']);
+      if (_davBool(getRaw?['ok'])) {
+        encryptedBytes = _davUint8List(getRaw?['encryptedBytes']);
+        if (encryptedBytes != null && recv == 0) {
+          recv += encryptedBytes.length;
+        }
+      }
+    } catch (_) {
+      encryptedBytes = null;
+    }
+    if (encryptedBytes == null || encryptedBytes.length < 28) {
+      return (
+        verified: false,
+        initiatorMemberId: '',
+        initiatorDisplayName: '',
+        unboundAtMs: fallbackNow,
+        reason: RemoteUnbindSignal.errorCodeSpaceUnbound,
+        bytesSent: sent,
+        bytesReceived: recv,
+      );
+    }
+
+    final spaceId = _config!.spaceId;
+    final tombstoneBlobHash = WebDavPathSpec.unbindTombstoneBlobHash(spaceId);
+    Uint8List? decryptedBytes;
+    try {
+      final decRaw = await _channel.invokeMapMethod<Object?, Object?>(
+        'decryptChunk',
+        <String, Object?>{
+          'spaceId': spaceId,
+          'blobHash': tombstoneBlobHash,
+          'blobSha256': tombstoneBlobHash,
+          'chunkIndex': 0,
+          'encryptedBytes': encryptedBytes,
+        },
+      );
+      decryptedBytes = _extractChunkBytes(
+        decRaw,
+        primaryKey: 'plainBytes',
+        fallbackKey: 'plaintext',
+        base64Key: 'plaintextBase64',
+      );
+    } on MissingPluginException {
+      decryptedBytes = null;
+    } on PlatformException {
+      decryptedBytes = null;
+    } catch (_) {
+      decryptedBytes = null;
+    }
+    if (decryptedBytes == null) {
+      final keyMaterial = _davNullableTrimmedString(
+        _config?.extra['spaceKeyMaterial'],
+      );
+      if (keyMaterial != null && keyMaterial.isNotEmpty) {
+        try {
+          decryptedBytes = SyncCryptoHelper.openBlob(
+            sealedBytes: encryptedBytes,
+            spaceKeyMaterial: keyMaterial,
+            blobHash: tombstoneBlobHash,
+          );
+        } catch (_) {
+          decryptedBytes = null;
+        }
+      }
+    }
+    if (decryptedBytes == null || decryptedBytes.isEmpty) {
+      return (
+        verified: false,
+        initiatorMemberId: '',
+        initiatorDisplayName: '',
+        unboundAtMs: fallbackNow,
+        reason: RemoteUnbindSignal.errorCodeSpaceUnbound,
+        bytesSent: sent,
+        bytesReceived: recv,
+      );
+    }
+
+    try {
+      final decoded = jsonDecode(utf8.decode(decryptedBytes));
+      if (decoded is! Map) {
+        throw const FormatException('Tombstone payload is not a JSON object');
+      }
+      final status = _davTrimmedString(decoded['status']).toUpperCase();
+      final decodedHash = _davTrimmedString(
+        decoded['spaceIdHash'],
+      ).toLowerCase();
+      final expectedHash = SyncCryptoHelper.lanSpaceIdHash(spaceId);
+      final decodedSpaceId = _davNullableTrimmedString(decoded['spaceId']);
+      if (status != RemoteUnbindSignal.errorCodeSpaceUnbound ||
+          decodedHash != expectedHash ||
+          (decodedSpaceId != null && decodedSpaceId != spaceId)) {
+        return (
+          verified: false,
+          initiatorMemberId: '',
+          initiatorDisplayName: '',
+          unboundAtMs: fallbackNow,
+          reason: RemoteUnbindSignal.errorCodeSpaceUnbound,
+          bytesSent: sent,
+          bytesReceived: recv,
+        );
+      }
+      return (
+        verified: true,
+        initiatorMemberId: _davTrimmedString(decoded['initiatorMemberId']),
+        initiatorDisplayName: _davTrimmedString(
+          decoded['initiatorDisplayName'],
+        ),
+        unboundAtMs: _asInt(decoded['unboundAtMs'], fallback: fallbackNow),
+        reason: _davTrimmedString(
+          decoded['reason'],
+          fallback: RemoteUnbindSignal.errorCodeSpaceUnbound,
+        ),
+        bytesSent: sent,
+        bytesReceived: recv,
+      );
+    } catch (_) {
+      return (
+        verified: false,
+        initiatorMemberId: '',
+        initiatorDisplayName: '',
+        unboundAtMs: fallbackNow,
+        reason: RemoteUnbindSignal.errorCodeSpaceUnbound,
+        bytesSent: sent,
+        bytesReceived: recv,
+      );
+    }
+  }
+
+  bool _checkAndEmitSpaceUnbound(
+    Map<Object?, Object?>? raw, {
+    bool verifiedCryptographically = false,
+    String? initiatorMemberIdOverride,
+    String? initiatorDisplayNameOverride,
+    int? unboundAtMsOverride,
+    String? reasonOverride,
+  }) {
     if (raw == null || _config == null) return false;
     final isGone =
         _davBool(raw['spaceUnbound']) ||
@@ -776,20 +1070,24 @@ class WebDavSyncTransport
         _davNullableTrimmedString(raw['errorCode'])?.toUpperCase() ==
             RemoteUnbindSignal.errorCodeSpaceUnbound;
     if (!isGone) return false;
-    final verified =
-        _davBool(raw['verifiedCryptographically']) ||
-        _davBool(raw['unbindProofVerified']);
+    // V112-P0-06：绝不盲信服务端/目录项返回的 verifiedCryptographically 布尔值，
+    // 仅接受客户端本地/原生解密验签后显式传入的 verifiedCryptographically。
     if (!_disposed) {
       _remoteUnbindController.add(
         RemoteUnbindSignal(
           spaceId: _config!.spaceId,
-          initiatorMemberId: _davTrimmedString(raw['unboundByMemberId']),
-          unboundAtMs: _asInt(raw['unboundAtMs'], fallback: _nowMsProvider()),
+          initiatorMemberId:
+              initiatorMemberIdOverride ??
+              _davTrimmedString(raw['unboundByMemberId']),
+          initiatorDisplayName: initiatorDisplayNameOverride ?? '',
+          unboundAtMs:
+              unboundAtMsOverride ??
+              _asInt(raw['unboundAtMs'], fallback: _nowMsProvider()),
           viaOfflineTombstone: true,
           statusCode: RemoteUnbindSignal.httpStatusGone,
           sourceTransport: SyncTransportKind.webdav,
-          reason: RemoteUnbindSignal.errorCodeSpaceUnbound,
-          verifiedCryptographically: verified,
+          reason: reasonOverride ?? RemoteUnbindSignal.errorCodeSpaceUnbound,
+          verifiedCryptographically: verifiedCryptographically,
         ),
       );
     }
@@ -1035,11 +1333,16 @@ class WebDavSyncTransport
     }
 
     _pushSequence += 1;
-    final nowMs = _nowMsProvider();
+    // BE-P2-04：维护单调递增时间戳下界，防止设备系统时钟回调生成小于对端基线的文件名导致漏拉。
+    final wallNowMs = _nowMsProvider();
+    final monotonicNowMs = wallNowMs > _lastPushedTimestampMs
+        ? wallNowMs
+        : _lastPushedTimestampMs;
+    _lastPushedTimestampMs = monotonicNowMs;
     final safeDevice = _safeDeviceSegment(_config!.deviceId);
     final rand6 = SyncCryptoHelper.randomHex(6);
     final cursor =
-        '${nowMs.toString().padLeft(15, '0')}_${_pushSequence.toString().padLeft(6, '0')}_${safeDevice}_r$rand6';
+        '${monotonicNowMs.toString().padLeft(15, '0')}_${_pushSequence.toString().padLeft(6, '0')}_${safeDevice}_r$rand6';
     final relativePath = WebDavPathSpec.buildOpLogRelativePath(
       _config!.memberId,
       cursor,
@@ -1220,6 +1523,45 @@ class WebDavSyncTransport
         ?partnerMemberId,
       };
       final observedMembers = <String>{};
+
+      // BE-P2-04：优先审计原生 PROPFIND ops/ Depth:1 返回的真实全部成员目录列表，堵住第 3 成员盲区！
+      final rawMemberDirs = listRaw?['memberDirectories'];
+      if (rawMemberDirs is List) {
+        for (final rawDir in rawMemberDirs) {
+          final dirName = _davTrimmedString(rawDir);
+          if (dirName.isEmpty) continue;
+          if (!WebDavPathSpec.isValidMemberId(dirName)) {
+            _setState(SyncTransportConnectionState.error);
+            return SyncPullResult.failure(
+              errorCode: 'THIRD_PARTY_MEMBER_DETECTED',
+              errorMessage:
+                  '检测到 WebDAV 网盘存在非法成员目录（$dirName），已阻断同步以保护 1v1 双人空间安全',
+            );
+          }
+          observedMembers.add(dirName);
+          if (allowedMembers.length >= CoupleSpace.maxMembers &&
+              !allowedMembers.contains(dirName)) {
+            _setState(SyncTransportConnectionState.error);
+            return SyncPullResult.failure(
+              errorCode: 'THIRD_PARTY_MEMBER_DETECTED',
+              errorMessage:
+                  '检测到 WebDAV 网盘存在异常第 3 位成员目录（$dirName），已阻断同步以保护 1v1 双人空间安全',
+            );
+          }
+        }
+        if (observedMembers.length > CoupleSpace.maxMembers) {
+          _setState(SyncTransportConnectionState.error);
+          return SyncPullResult.failure(
+            errorCode: 'THIRD_PARTY_MEMBER_DETECTED',
+            errorMessage: '检测到 WebDAV 网盘成员目录超出 2 人上限，已阻断同步',
+          );
+        }
+      }
+
+      final legacyDevSeg = legacyCursor != null
+          ? _extractOpDeviceSegment(legacyCursor)
+          : null;
+      String? tombstoneRelativePath;
       final candidates = <_WebDavOpRef>[];
       if (rawEntries is List) {
         for (final entry in rawEntries) {
@@ -1231,20 +1573,12 @@ class WebDavSyncTransport
               rawRelPath.endsWith(
                 '/${WebDavPathSpec.unbindTombstoneFileName}',
               )) {
-            _checkAndEmitSpaceUnbound(<String, Object?>{
-              'spaceUnbound': true,
-              'statusCode': RemoteUnbindSignal.httpStatusGone,
-              'errorCode': RemoteUnbindSignal.errorCodeSpaceUnbound,
-              'unboundAtMs': _nowMsProvider(),
-              'verifiedCryptographically': _davBool(
-                entry['verifiedCryptographically'],
-              ),
-            });
-            _setState(SyncTransportConnectionState.disconnected);
-            return SyncPullResult.failure(
-              errorCode: RemoteUnbindSignal.errorCodeSpaceUnbound,
-              errorMessage: '检测到远端解绑墓碑（unbind_tombstone.enc），对方已解除双人绑定',
-            );
+            // V112-P0-06：绝不在此处直接短路跳过同批其他加密 OpLog（其中可能含加密签名的 spaceUnbind OpLog），
+            // 记录墓碑路径，待常规 OpLog 完整拉回后再按需下载并本地解密验签。
+            tombstoneRelativePath ??= rawRelPath.isNotEmpty
+                ? rawRelPath
+                : WebDavPathSpec.unbindTombstoneFileName;
+            continue;
           }
 
           final memberId = _davTrimmedString(entry['memberId']);
@@ -1282,16 +1616,29 @@ class WebDavSyncTransport
               !WebDavPathSpec.isValidCursor(cursor)) {
             continue;
           }
-          // 跳过本机自己推送的 OpLog 文件（同账号另一台设备不同 deviceId 保留拉取）。
+          // 跳过本机自己推送的 OpLog 文件（同账号另一台设备不同 deviceId 保留拉取），
+          // 并顺便吸收历史最大时间戳作为时钟回调单调下界。
           final devSeg = _extractOpDeviceSegment(cursor);
           if (memberId == _config!.memberId &&
               devSeg != null &&
               devSeg == selfDeviceSeg) {
+            final selfTs = _extractOpTimestampMs(cursor);
+            if (selfTs != null && selfTs > _lastPushedTimestampMs) {
+              _lastPushedTimestampMs = selfTs;
+            }
             continue;
           }
 
           final groupKey = _extractOpGroupKey(memberId, cursor);
-          final groupBaseline = updatedGroupCursors[groupKey] ?? legacyCursor;
+          // BE-P2-04：对未出现在 groupCursors 中的新设备组不套用 legacyCursor，避免慢时钟新设备漏拉。
+          final String? groupBaseline;
+          if (updatedGroupCursors.containsKey(groupKey)) {
+            groupBaseline = updatedGroupCursors[groupKey];
+          } else if (legacyCursor != null && devSeg == legacyDevSeg) {
+            groupBaseline = legacyCursor;
+          } else {
+            groupBaseline = null;
+          }
           if (groupBaseline != null &&
               groupBaseline.isNotEmpty &&
               cursor.compareTo(groupBaseline) <= 0) {
@@ -1381,6 +1728,49 @@ class WebDavSyncTransport
         }
       }
 
+      if (tombstoneRelativePath != null && envelopes.isEmpty) {
+        final tombstoneCheck = await _fetchAndVerifyWebDavTombstone(
+          tombstoneRelativePath,
+        );
+        totalSent += tombstoneCheck.bytesSent;
+        totalRecv += tombstoneCheck.bytesReceived;
+        if (totalSent > 0) {
+          _emitTraffic(
+            direction: TrafficDirection.upload,
+            category: TrafficCategory.opLog,
+            bytes: totalSent,
+          );
+        }
+        if (totalRecv > 0) {
+          _emitTraffic(
+            direction: TrafficDirection.download,
+            category: TrafficCategory.opLog,
+            bytes: totalRecv,
+          );
+        }
+        _checkAndEmitSpaceUnbound(
+          const <String, Object?>{
+            'spaceUnbound': true,
+            'statusCode': RemoteUnbindSignal.httpStatusGone,
+            'errorCode': RemoteUnbindSignal.errorCodeSpaceUnbound,
+          },
+          verifiedCryptographically: tombstoneCheck.verified,
+          initiatorMemberIdOverride: tombstoneCheck.initiatorMemberId,
+          initiatorDisplayNameOverride: tombstoneCheck.initiatorDisplayName,
+          unboundAtMsOverride: tombstoneCheck.unboundAtMs,
+          reasonOverride: tombstoneCheck.reason,
+        );
+        _setState(
+          tombstoneCheck.verified
+              ? SyncTransportConnectionState.disconnected
+              : SyncTransportConnectionState.connected,
+        );
+        return SyncPullResult.failure(
+          errorCode: RemoteUnbindSignal.errorCodeSpaceUnbound,
+          errorMessage: '检测到远端解绑墓碑（unbind_tombstone.enc），对方已解除双人绑定',
+        );
+      }
+
       if (totalSent > 0) {
         _emitTraffic(
           direction: TrafficDirection.upload,
@@ -1405,7 +1795,7 @@ class WebDavSyncTransport
       return SyncPullResult(
         envelopes: List<SyncEnvelopeV1>.unmodifiable(envelopes),
         nextCursor: nextCursor,
-        hasMore: hasMore,
+        hasMore: hasMore || tombstoneRelativePath != null,
         bytesSent: totalSent,
         bytesReceived: totalRecv,
       );
@@ -1497,12 +1887,14 @@ class WebDavSyncTransport
     }
 
     try {
+      final cipherSha256 = SyncCryptoHelper.sha256BytesHex(encryptedBytes);
       final raw = await _channel.invokeMapMethod<Object?, Object?>(
         'webDavPutEncrypted',
         <String, Object?>{
           'spaceId': _config!.spaceId,
           'kind': 'blob',
           'sha256': normalizedHash,
+          'cipherSha256': cipherSha256,
           'relativePath': relativePath,
           'tier': tier.storageValue,
           'encryptedBytes': encryptedBytes,
@@ -1572,6 +1964,7 @@ class WebDavSyncTransport
   Future<SyncBlobTransferResult> downloadBlob({
     required String blobHash,
     required SyncBlobTier tier,
+    bool? verifyBlobHashAsCipherSha256,
   }) async {
     if (_disposed || !isConfigured) {
       return SyncBlobTransferResult.failure(
@@ -1601,6 +1994,8 @@ class WebDavSyncTransport
       );
     }
 
+    final strictCipherHash =
+        verifyBlobHashAsCipherSha256 ?? this.verifyBlobHashAsCipherSha256;
     try {
       final raw = await _channel.invokeMapMethod<Object?, Object?>(
         'webDavGetEncrypted',
@@ -1632,6 +2027,45 @@ class WebDavSyncTransport
             _davTrimmedString(raw?['errorMessage'], fallback: '远端密文块不存在'),
           ),
         );
+      }
+      if (data.length < 28) {
+        return SyncBlobTransferResult.failure(
+          blobHash: normalizedHash,
+          tier: tier,
+          errorCode: 'e2ee_ciphertext_too_short',
+          errorMessage: 'WebDAV 下载密文块长度不足（至少需含 12B Nonce + 16B 认证标签）',
+        );
+      }
+      final expectedCipherSha =
+          (_davNullableTrimmedString(raw?['cipherSha256']) ??
+                  _davNullableTrimmedString(raw?['contentSha256']))
+              ?.toLowerCase();
+      if (expectedCipherSha != null) {
+        if (!LanAddressGuard.isValidBlobHash(expectedCipherSha) ||
+            !SyncCryptoHelper.constantTimeEquals(
+              utf8.encode(SyncCryptoHelper.sha256BytesHex(data)),
+              utf8.encode(expectedCipherSha),
+            )) {
+          return SyncBlobTransferResult.failure(
+            blobHash: normalizedHash,
+            tier: tier,
+            errorCode: 'blob_hash_mismatch',
+            errorMessage: 'WebDAV 下载密文块 SHA-256 校验失败，已拦截损坏或篡改数据',
+          );
+        }
+      } else if (strictCipherHash) {
+        final actualCipherSha = SyncCryptoHelper.sha256BytesHex(data);
+        if (!SyncCryptoHelper.constantTimeEquals(
+          utf8.encode(actualCipherSha),
+          utf8.encode(normalizedHash),
+        )) {
+          return SyncBlobTransferResult.failure(
+            blobHash: normalizedHash,
+            tier: tier,
+            errorCode: 'blob_hash_mismatch',
+            errorMessage: 'WebDAV 下载密文块 CAS SHA-256 校验失败',
+          );
+        }
       }
 
       _recordKnownRemoteBlob('${tier.storageValue}:$normalizedHash');

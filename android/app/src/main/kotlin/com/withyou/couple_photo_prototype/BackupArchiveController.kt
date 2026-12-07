@@ -738,12 +738,15 @@ internal class BackupArchiveController(
                             onVaultReplaced()
                         },
                         onInvalidateStateWal = {
-                            // P0-N14: 在 exclusiveStorageGuard 排他写锁内同步清空 LibraryStateDb WAL 并 truncate checkpoint，绝不异步逃逸
-                            onInvalidateStateWal()
-                            invokeContextHookReflectively(
-                                className = "com.withyou.couple_photo_prototype.LibraryStateDb",
-                                methodName = "clearAllForContext",
-                            )
+                            // P0-N14 / V112-P0-03: 在 exclusiveStorageGuard 排他写锁内、删 txFile 之前同步清空 LibraryStateDb WAL 并触发宿主清理
+                            try {
+                                invokeContextHookReflectively(
+                                    className = "com.withyou.couple_photo_prototype.LibraryStateDb",
+                                    methodName = "clearAllForContext",
+                                )
+                            } finally {
+                                onInvalidateStateWal()
+                            }
                         },
                     )
                     staged.delete()
@@ -1182,7 +1185,7 @@ internal class BackupArchiveController(
             if (!contextCls.isInstance(ctxObj)) return
             val targetCls = Class.forName(className)
             val direct = runCatching { targetCls.getMethod(methodName, contextCls) }.getOrNull()
-            if (direct != null) {
+            if (direct != null && java.lang.reflect.Modifier.isStatic(direct.modifiers)) {
                 direct.invoke(null, ctxObj)
                 return
             }

@@ -5,6 +5,7 @@ import 'package:flutter/foundation.dart';
 
 import '../../models/album_model.dart';
 import '../../models/couple_space_model.dart';
+import '../../models/text_highlight_span.dart';
 import '../../models/time_capsule_model.dart';
 import '../../models/trash_item_model.dart';
 import '../../models/voice_note_model.dart';
@@ -68,6 +69,7 @@ class CoupleLibraryBridge {
       exporter: _exportBridgeState,
       importer: _importBridgeState,
     );
+    coupleSpaceStore.registerPhotoLayerResolver(_resolveLocalPhotoLayer);
     PhotoImageProviders.onMissingSyncBlobRequestedWithTier =
         _handleMissingSyncBlobWithTier;
     _onCoupleSpaceChanged();
@@ -85,12 +87,20 @@ class CoupleLibraryBridge {
   final Set<String> _hiddenForMePhotoIds = <String>{};
   final Set<String> _inFlightBlobDownloads = <String>{};
   final Set<String> _pendingConfirmedTrashIds = <String>{};
+  final Map<String, String> _voiceCipherShaByFileName = <String, String>{};
+  final Map<String, String> _voiceFileNameByBlobHash = <String, String>{};
   StreamSubscription<InboundLanBlobPacket>? _lanBlobSub;
   CoupleSyncTransport? _attachedTransportRef;
   String _lastSyncedCoupleNamesKey = '';
 
   static const String _sealedCapsuleV2Prefix = 'v2_enc:';
   static const int _maxInboundBlobBytes = 64 * 1024 * 1024;
+
+  /// 将合法语音留声文件名确定性映射为符合三传输层 64-hex 规范的逻辑 Blob 哈希。
+  static String voiceRemoteBlobHashForFileName(String voiceFileName) =>
+      SyncCryptoHelper.sha256Hex(
+        'withyou:v11.2:voice_blob:${voiceFileName.trim()}',
+      );
 
   /// 将 Dart [SyncBlobTier] 映射到 Android 原生通道契约 1 约定的 wire 值（`thumb`/`original`/`voice`）。
   static String _nativeWireTier(SyncBlobTier tier) => tier.nativeWireTier;
@@ -149,6 +159,8 @@ class CoupleLibraryBridge {
     _hiddenForMePhotoIds.clear();
     _inFlightBlobDownloads.clear();
     _pendingConfirmedTrashIds.clear();
+    _voiceCipherShaByFileName.clear();
+    _voiceFileNameByBlobHash.clear();
     _lastSyncedCoupleNamesKey = '';
   }
 
@@ -218,35 +230,68 @@ class CoupleLibraryBridge {
       return;
     }
     final bool validHash = packet.tier == SyncBlobTier.voiceNote
-        ? VoiceNoteAttachment.isValidFileName(cleanHash)
+        ? (VoiceNoteAttachment.isValidFileName(cleanHash) ||
+            LanAddressGuard.isValidBlobHash(cleanHash.toLowerCase()))
         : LanAddressGuard.isValidBlobHash(cleanHash);
     if (!validHash) return;
 
-    final plain = await coupleSpaceStore.decryptMediaBlob(
-      blobHash: cleanHash,
+    final String effectiveDecryptHash = packet.tier == SyncBlobTier.voiceNote &&
+            LanAddressGuard.isValidBlobHash(cleanHash.toLowerCase())
+        ? cleanHash.toLowerCase()
+        : cleanHash;
+    var plain = await coupleSpaceStore.decryptMediaBlob(
+      blobHash: effectiveDecryptHash,
       encryptedBytes: packet.encryptedBytes,
     );
+    String? mappedVoiceFileName;
+    if (packet.tier == SyncBlobTier.voiceNote) {
+      if (VoiceNoteAttachment.isValidFileName(cleanHash)) {
+        mappedVoiceFileName = cleanHash;
+      } else {
+        mappedVoiceFileName = _voiceFileNameByBlobHash[cleanHash.toLowerCase()];
+        if (mappedVoiceFileName != null && (plain == null || plain.isEmpty)) {
+          plain = await coupleSpaceStore.decryptMediaBlob(
+            blobHash: mappedVoiceFileName,
+            encryptedBytes: packet.encryptedBytes,
+          );
+        }
+      }
+    }
     if (plain == null || plain.isEmpty) return;
 
     if (packet.tier == SyncBlobTier.voiceNote) {
-      await VoiceNoteService.instance.writeVoiceFileBytes(cleanHash, plain);
+      if (mappedVoiceFileName != null &&
+          VoiceNoteAttachment.isValidFileName(mappedVoiceFileName)) {
+        await VoiceNoteService.instance.writeVoiceFileBytes(
+          mappedVoiceFileName,
+          plain,
+        );
+      }
       return;
     }
 
+    final normalizedBlobHash = cleanHash.toLowerCase();
+    final contentSha256 = SyncCryptoHelper.sha256BytesHex(plain);
+    if (packet.tier == SyncBlobTier.original &&
+        contentSha256 != normalizedBlobHash) {
+      return;
+    }
     try {
       final raw = await coupleSpaceStore.syncChannel
           .invokeMapMethod<Object?, Object?>(
         'writeSyncBlob',
         <String, Object?>{
-          'blobHash': cleanHash.toLowerCase(),
+          'spaceId': coupleSpaceStore.space.spaceId,
+          'blobHash': normalizedBlobHash,
           'tier': _nativeWireTier(packet.tier),
+          'contentSha256': contentSha256,
           'bytes': plain,
         },
       );
       final localPath = (raw?['path'] as String?)?.trim() ?? '';
       if (localPath.isNotEmpty) {
         PhotoImageProviders.registerSyncBlobFile(
-          cleanHash.toLowerCase(),
+          normalizedBlobHash,
           localPath,
           isOriginal: packet.tier == SyncBlobTier.original,
         );
@@ -290,6 +335,33 @@ class CoupleLibraryBridge {
     return false;
   }
 
+  String? _findSharedVoiceFileNameForPeer(String rawHash) {
+    final trimmed = rawHash.trim();
+    if (trimmed.isEmpty) return null;
+    if (VoiceNoteAttachment.isValidFileName(trimmed)) {
+      return _isVoiceNoteAllowedForPeer(trimmed) ? trimmed : null;
+    }
+    final lower = trimmed.toLowerCase();
+    if (!LanAddressGuard.isValidBlobHash(lower)) return null;
+    final store = interactionStore;
+    if (store == null) return null;
+    for (final entry in libraryStore.allPhotoEntries()) {
+      if (layerForAlbum(entry.album.albumId) != SpaceIsolationLayer.shared) {
+        continue;
+      }
+      final note = store.voiceNoteFor(entry.photo.id);
+      if (note == null ||
+          !VoiceNoteAttachment.isValidFileName(note.voiceFileName)) {
+        continue;
+      }
+      if (voiceRemoteBlobHashForFileName(note.voiceFileName) == lower ||
+          _voiceCipherShaByFileName[note.voiceFileName] == lower) {
+        return note.voiceFileName;
+      }
+    }
+    return null;
+  }
+
   Future<Uint8List?> _resolveLocalEncryptedBlobForPeer(
     String blobHash,
     SyncBlobTier tier,
@@ -299,13 +371,19 @@ class CoupleLibraryBridge {
     if (rawHash.isEmpty || _isUnsafeText(rawHash)) return null;
 
     if (tier == SyncBlobTier.voiceNote) {
-      if (!_isVoiceNoteAllowedForPeer(rawHash)) return null;
+      final voiceFileName = _findSharedVoiceFileNameForPeer(rawHash);
+      if (voiceFileName == null) return null;
       final voiceBytes = await VoiceNoteService.instance.readVoiceFileBytes(
-        rawHash,
+        voiceFileName,
       );
       if (voiceBytes != null && voiceBytes.isNotEmpty) {
+        final effectiveKey = LanAddressGuard.isValidBlobHash(
+          rawHash.toLowerCase(),
+        )
+            ? voiceRemoteBlobHashForFileName(voiceFileName)
+            : voiceFileName;
         return coupleSpaceStore.encryptMediaBlob(
-          blobHash: rawHash,
+          blobHash: effectiveKey,
           plainBytes: voiceBytes,
         );
       }
@@ -602,13 +680,19 @@ class CoupleLibraryBridge {
       encryptedBytes: res.encryptedBytes!,
     );
     if (plain == null || plain.isEmpty) return null;
+    final contentSha256 = SyncCryptoHelper.sha256BytesHex(plain);
+    if (tier == SyncBlobTier.original && contentSha256 != cleanKey) {
+      return null;
+    }
     try {
       final written = await coupleSpaceStore.syncChannel
           .invokeMapMethod<Object?, Object?>(
         'writeSyncBlob',
         <String, Object?>{
+          'spaceId': coupleSpaceStore.space.spaceId,
           'blobHash': cleanKey,
           'tier': _nativeWireTier(tier),
+          'contentSha256': contentSha256,
           'bytes': plain,
         },
       );
@@ -628,6 +712,7 @@ class CoupleLibraryBridge {
   /// V11.2 确保伴侣同步来的语音留声真实音频文件已通过活跃通道下载、解密并写入 `user_voice/`。
   Future<bool> ensureSyncedVoiceNoteLocal({
     required String voiceFileName,
+    String? voiceCipherSha256,
   }) async {
     final cleanName = voiceFileName.trim();
     if (_disposed ||
@@ -636,22 +721,51 @@ class CoupleLibraryBridge {
         !VoiceNoteAttachment.isValidFileName(cleanName)) {
       return false;
     }
+    final cleanCipherSha = voiceCipherSha256?.trim().toLowerCase() ?? '';
+    final logicalHash = voiceRemoteBlobHashForFileName(cleanName);
+    _voiceFileNameByBlobHash[logicalHash] = cleanName;
+    if (LanAddressGuard.isValidBlobHash(cleanCipherSha)) {
+      _voiceCipherShaByFileName[cleanName] = cleanCipherSha;
+      _voiceFileNameByBlobHash[cleanCipherSha] = cleanName;
+    }
     final dedupKey = 'voice:$cleanName';
     if (!_inFlightBlobDownloads.add(dedupKey)) return false;
     try {
-      final res = await coupleSpaceStore.downloadEncryptedBlob(
-        blobHash: cleanName,
+      final transportKind = coupleSpaceStore.activeTransport!.kind;
+      final preferredRemoteHash =
+          transportKind == SyncTransportKind.cloud &&
+              LanAddressGuard.isValidBlobHash(
+                _voiceCipherShaByFileName[cleanName] ?? '',
+              )
+          ? _voiceCipherShaByFileName[cleanName]!
+          : logicalHash;
+      var res = await coupleSpaceStore.downloadEncryptedBlob(
+        blobHash: preferredRemoteHash,
         tier: SyncBlobTier.voiceNote,
       );
+      // 向后兼容旧测试或非 64-hex 模拟通道以文件名作为键的回退读取
+      if ((!res.ok || res.encryptedBytes == null) &&
+          transportKind == SyncTransportKind.none) {
+        res = await coupleSpaceStore.downloadEncryptedBlob(
+          blobHash: cleanName,
+          tier: SyncBlobTier.voiceNote,
+        );
+      }
       if (!res.ok ||
           res.encryptedBytes == null ||
           res.encryptedBytes!.length < 28) {
         return false;
       }
-      final plain = await coupleSpaceStore.decryptMediaBlob(
-        blobHash: cleanName,
+      var plain = await coupleSpaceStore.decryptMediaBlob(
+        blobHash: logicalHash,
         encryptedBytes: res.encryptedBytes!,
       );
+      if (plain == null || plain.isEmpty) {
+        plain = await coupleSpaceStore.decryptMediaBlob(
+          blobHash: cleanName,
+          encryptedBytes: res.encryptedBytes!,
+        );
+      }
       if (plain == null || plain.isEmpty) return false;
       return await VoiceNoteService.instance.writeVoiceFileBytes(
         cleanName,
@@ -1014,7 +1128,78 @@ class CoupleLibraryBridge {
     });
   }
 
-  /// 照片背面写悄悄话并同步为双人不可变交换日记。
+  int _localWhisperSyncSeq = 0;
+
+  /// 解析本地图库中指定照片的所属相册与隔离层（供 `CoupleSpaceStore` 出站日记/高亮 Fail-Closed 校验）。
+  ({String albumId, SpaceIsolationLayer layer, bool isDeliverable})?
+  _resolveLocalPhotoLayer(String photoId) {
+    final cleanId = photoId.trim();
+    if (cleanId.isEmpty || _isUnsafeText(cleanId)) return null;
+    final canonical = coupleSpaceStore.mergeEngine.resolveCanonicalPhotoId(
+      cleanId,
+    );
+    for (final album in libraryStore.albums) {
+      for (final photo in album.photos) {
+        if (photo.id == cleanId || photo.id == canonical) {
+          if (!_isSafePhotoForSync(photo)) {
+            return (
+              albumId: album.albumId,
+              layer: SpaceIsolationLayer.personal,
+              isDeliverable: false,
+            );
+          }
+          final layer = layerForAlbum(album.albumId);
+          return (
+            albumId: album.albumId,
+            layer: layer,
+            isDeliverable: _isAlbumDeliverable(album.albumId),
+          );
+        }
+      }
+    }
+    final synced = coupleSpaceStore.mergeEngine.photos[canonical];
+    if (synced != null) {
+      final layer = synced.albumId.isNotEmpty
+          ? layerForAlbum(synced.albumId)
+          : synced.layer;
+      final deliverable =
+          synced.layer == SpaceIsolationLayer.shared &&
+          (synced.albumId.isEmpty || _isAlbumDeliverable(synced.albumId));
+      return (
+        albumId: synced.albumId,
+        layer: layer,
+        isDeliverable: deliverable,
+      );
+    }
+    return null;
+  }
+
+  /// 供前端页面判断目标照片是否允许向伴侣同步（非私享、非未揭晓惊喜盲盒、非暗室路径）。
+  bool canSyncPhotoToPartner({required String photoId, String? albumId}) {
+    if (!isSyncActive) return false;
+    final cleanPhotoId = photoId.trim();
+    if (cleanPhotoId.isEmpty || _isUnsafeText(cleanPhotoId)) return false;
+    final cleanAlbumId = albumId?.trim() ?? '';
+    if (cleanAlbumId.isNotEmpty) {
+      if (_isUnsafeText(cleanAlbumId)) return false;
+      if (!_isAlbumDeliverable(cleanAlbumId)) return false;
+      final album = libraryStore.albumById(cleanAlbumId);
+      if (album != null) {
+        for (final p in album.photos) {
+          if (p.id == cleanPhotoId && !_isSafePhotoForSync(p)) {
+            return false;
+          }
+        }
+      }
+      return true;
+    }
+    final resolved = _resolveLocalPhotoLayer(cleanPhotoId);
+    return resolved != null &&
+        resolved.isDeliverable &&
+        resolved.layer == SpaceIsolationLayer.shared;
+  }
+
+  /// 照片背面写悄悄话并同步为双人不可变交换日记（共享 `entryId == noteId` 支撑后续双向高亮精准映射）。
   Future<void> addWhisperAndSync({
     required String albumId,
     required String photoId,
@@ -1029,12 +1214,17 @@ class CoupleLibraryBridge {
       _blockedVaultMutationCount += 1;
       return;
     }
+    final canSync = isSyncActive && _isAlbumDeliverable(albumId);
+    final sharedEntryId = canSync
+        ? 'dia_${coupleSpaceStore.myDeviceId}_${coupleSpaceStore.currentNowMs()}_${++_localWhisperSyncSeq}'
+        : null;
     interactionStore?.addWhisper(
       photoId: photoId,
       author: author,
       text: trimmed,
+      noteId: sharedEntryId,
     );
-    if (!isSyncActive || !_isAlbumDeliverable(albumId)) {
+    if (!canSync) {
       if (layerForAlbum(albumId) == SpaceIsolationLayer.personal) {
         _skippedPrivateMutationCount += 1;
       }
@@ -1044,7 +1234,47 @@ class CoupleLibraryBridge {
       _outboundMutationCount += 1;
       await coupleSpaceStore.appendExchangeDiary(
         photoId: photoId,
+        entryId: sharedEntryId,
+        albumId: albumId,
         text: trimmed,
+      );
+    });
+  }
+
+  /// 照片背面更新悄悄话高亮，并在公开共享层且关联交换日记时同步下发 `diaryHighlightUpdate`。
+  Future<void> updateWhisperHighlightsAndSync({
+    required String albumId,
+    required String photoId,
+    required WhisperNote note,
+    required List<TextHighlightSpan> highlights,
+  }) async {
+    if (_isUnsafeText(albumId) || _isUnsafeText(photoId)) {
+      _blockedVaultMutationCount += 1;
+      return;
+    }
+    interactionStore?.updateWhisperHighlights(
+      photoId: photoId,
+      note: note,
+      highlights: highlights,
+    );
+    if (!isSyncActive || !_isAlbumDeliverable(albumId)) {
+      if (layerForAlbum(albumId) == SpaceIsolationLayer.personal) {
+        _skippedPrivateMutationCount += 1;
+      }
+      return;
+    }
+    final cleanEntryId = note.noteId.trim();
+    if (cleanEntryId.isEmpty ||
+        coupleSpaceStore.mergeEngine.diaryEntryById(cleanEntryId) == null) {
+      return;
+    }
+    await _enqueueOutbound(() async {
+      _outboundMutationCount += 1;
+      await coupleSpaceStore.updateExchangeDiaryHighlights(
+        photoId: photoId,
+        entryId: cleanEntryId,
+        albumId: albumId,
+        highlights: highlights,
       );
     });
   }
@@ -1071,31 +1301,51 @@ class CoupleLibraryBridge {
     }
     await _enqueueOutbound(() async {
       _outboundMutationCount += 1;
-      await coupleSpaceStore.appendExchangeDiary(
-        photoId: photoId,
-        voiceBlobHash: voiceNote.voiceFileName,
-        voiceDurationMs: voiceNote.durationMs,
-        waveformBars: voiceNote.waveformBars,
+      String voiceCipherSha256 = '';
+      Uint8List? encryptedVoice;
+      final logicalHash = voiceRemoteBlobHashForFileName(
+        voiceNote.voiceFileName,
       );
-      // 仅对共管层（shared）同步上传端到端加密语音音频二进制，确保伴侣端可真实回放。
+      _voiceFileNameByBlobHash[logicalHash] = voiceNote.voiceFileName;
+      // 仅对共管层（shared）加密并同步上传语音音频二进制，统一采用 64-hex 哈希兼容 LAN/WebDAV/Cloud 三端校验。
       if (layerForAlbum(albumId) == SpaceIsolationLayer.shared &&
           coupleSpaceStore.activeTransport != null) {
         final voiceBytes = await VoiceNoteService.instance.readVoiceFileBytes(
           voiceNote.voiceFileName,
         );
         if (voiceBytes != null && voiceBytes.isNotEmpty) {
-          final encrypted = await coupleSpaceStore.encryptMediaBlob(
-            blobHash: voiceNote.voiceFileName,
+          encryptedVoice = await coupleSpaceStore.encryptMediaBlob(
+            blobHash: logicalHash,
             plainBytes: voiceBytes,
           );
-          if (encrypted != null && encrypted.length >= 28) {
-            await coupleSpaceStore.uploadEncryptedBlob(
-              blobHash: voiceNote.voiceFileName,
-              tier: SyncBlobTier.voiceNote,
-              encryptedBytes: encrypted,
-            );
+          if (encryptedVoice != null && encryptedVoice.length >= 28) {
+            voiceCipherSha256 = SyncCryptoHelper.sha256BytesHex(encryptedVoice);
+            _voiceCipherShaByFileName[voiceNote.voiceFileName] =
+                voiceCipherSha256;
+            _voiceFileNameByBlobHash[voiceCipherSha256] =
+                voiceNote.voiceFileName;
           }
         }
+      }
+      await coupleSpaceStore.appendExchangeDiary(
+        photoId: photoId,
+        voiceBlobHash: voiceNote.voiceFileName,
+        voiceCipherSha256: voiceCipherSha256,
+        voiceDurationMs: voiceNote.durationMs,
+        waveformBars: voiceNote.waveformBars,
+      );
+      if (encryptedVoice != null && encryptedVoice.length >= 28) {
+        final transportKind = coupleSpaceStore.activeTransport?.kind;
+        final uploadBlobHash =
+            transportKind == SyncTransportKind.cloud &&
+                LanAddressGuard.isValidBlobHash(voiceCipherSha256)
+            ? voiceCipherSha256
+            : logicalHash;
+        await coupleSpaceStore.uploadEncryptedBlob(
+          blobHash: uploadBlobHash,
+          tier: SyncBlobTier.voiceNote,
+          encryptedBytes: encryptedVoice,
+        );
       }
     });
   }
@@ -1908,11 +2158,17 @@ class CoupleLibraryBridge {
             coupleSpaceStore.space.findMember(op.authorMemberId)?.displayName ??
             'Ta';
 
+        final mergedDiaryEntry = coupleSpaceStore.mergeEngine.diaryEntryById(
+          entryId,
+        );
         if (text.isNotEmpty && interactionStore != null) {
           interactionStore!.addWhisper(
             photoId: canonicalPhotoId,
             author: partnerName,
             text: text,
+            noteId: entryId,
+            highlights:
+                mergedDiaryEntry?.highlights ?? const <TextHighlightSpan>[],
           );
         }
         if (voiceHash.isNotEmpty &&
@@ -1936,7 +2192,54 @@ class CoupleLibraryBridge {
               authorLabel: partnerName,
             ),
           );
-          unawaited(ensureSyncedVoiceNoteLocal(voiceFileName: voiceHash));
+          final voiceCipherSha =
+              (op.payload['voiceCipherSha256'] as String?)?.trim() ?? '';
+          unawaited(
+            ensureSyncedVoiceNoteLocal(
+              voiceFileName: voiceHash,
+              voiceCipherSha256: voiceCipherSha.isNotEmpty
+                  ? voiceCipherSha
+                  : null,
+            ),
+          );
+        }
+
+      case SyncOpType.diaryHighlightUpdate:
+        coupleSpaceStore.requestPersist();
+        if (interactionStore == null) return;
+        final entryId = op.entityId.trim();
+        if (entryId.isEmpty) return;
+        final entry = coupleSpaceStore.mergeEngine.diaryEntryById(entryId);
+        if (entry == null || entry.text.trim().isEmpty) return;
+        final canonicalPhotoId = coupleSpaceStore.mergeEngine
+            .resolveCanonicalPhotoId(entry.photoId);
+        if (canonicalPhotoId.isEmpty) return;
+        // 优先通过稳定 noteId == entryId 精准镜像回写，老数据按正文+作者兜底回写。
+        final updatedById = interactionStore!.updateWhisperHighlightsByNoteId(
+          photoId: canonicalPhotoId,
+          noteId: entryId,
+          highlights: entry.highlights,
+        );
+        if (!updatedById) {
+          final trimmedText = entry.text.trim();
+          final authorName =
+              coupleSpaceStore.space
+                  .findMember(entry.authorMemberId)
+                  ?.displayName ??
+              '';
+          for (final note in interactionStore!.userWhispersFor(
+            canonicalPhotoId,
+          )) {
+            if (note.text.trim() == trimmedText &&
+                (authorName.isEmpty || note.author == authorName)) {
+              interactionStore!.updateWhisperHighlights(
+                photoId: canonicalPhotoId,
+                note: note,
+                highlights: entry.highlights,
+              );
+              break;
+            }
+          }
         }
 
       case SyncOpType.bucketPerspectiveUpsert:
@@ -2155,6 +2458,7 @@ class CoupleLibraryBridge {
       exporter: _exportBridgeState,
       importer: _importBridgeState,
     );
+    coupleSpaceStore.unregisterPhotoLayerResolver(_resolveLocalPhotoLayer);
     libraryStore.removeLocalMutationListener(_onLocalLibraryMutation);
     libraryStore.removePhotosTransferredToVaultListener(
       _onPhotosTransferredToVault,

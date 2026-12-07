@@ -1211,9 +1211,15 @@ object V11TransportNativeTest {
                 "boundedSize=$boundedSize, sent=${silentSent.get()}, recv=${silentRecv.get()}",
             )
 
-            // 若宿主机存在私网 LAN IP，进一步验证真实 Socket 410 Gone 握手回告闭环（含防伪造证明校验）
+            // 强制校验宿主机存在可用私网 LAN IP，严禁无网卡环境静默跳过造成假绿
             val localLanIp = tombstoneLan.findLocalLanIpAddress()
-            if (localLanIp != null && LanSyncProtocolSpec.isAllowedLanAddress(localLanIp)) {
+            assertTrue(
+                "Host exposes an RFC1918/Link-Local LAN IP for real 410 socket regression (no silent skip)",
+                localLanIp != null && LanSyncProtocolSpec.isAllowedLanAddress(localLanIp),
+                "localLanIp=$localLanIp",
+            )
+            val activeLanIp = localLanIp!!
+            run {
                 val port = tombstoneLan.startServer(
                     localPeerId = "peer_unbound_srv",
                     preferredPort = 0,
@@ -1234,7 +1240,7 @@ object V11TransportNativeTest {
                 var rejectedUnverified = false
                 try {
                     clientLan.connectToPeer(
-                        host = localLanIp,
+                        host = activeLanIp,
                         port = port,
                         localPeerId = "peer_old_client_no_key",
                         spaceIdHash = unboundHash,
@@ -1245,7 +1251,7 @@ object V11TransportNativeTest {
                 var caughtUnbound: LanSyncProtocolSpec.SpaceUnboundException? = null
                 try {
                     clientLan.connectToPeer(
-                        host = localLanIp,
+                        host = activeLanIp,
                         port = port,
                         localPeerId = "peer_old_client",
                         spaceIdHash = unboundHash,
@@ -1266,13 +1272,6 @@ object V11TransportNativeTest {
                         callbackStatus.get() == 410 &&
                         callbackHash.get() == unboundHash,
                     "rejectedUnverified=$rejectedUnverified, caught=$caughtUnbound, cbStatus=${callbackStatus.get()}, cbHash=${callbackHash.get()}",
-                )
-            } else {
-                tombstoneLan.close()
-                val ex = LanSyncProtocolSpec.SpaceUnboundException("192.168.1.20", 45678, unboundHash)
-                assertTrue(
-                    "SpaceUnboundException carries host, port, spaceIdHash and HTTP 410 statusCode",
-                    ex.host == "192.168.1.20" && ex.port == 45678 && ex.spaceIdHash == unboundHash && ex.statusCode == 410,
                 )
             }
         }
@@ -1312,8 +1311,14 @@ object V11TransportNativeTest {
                     partnerEntries.map { it.normalizedName } == listOf("0001_phone_b.enc"),
             )
 
-            // 真实 LAN 双向复用入站连接回发帧 + 双端互连防死锁实测
-            if (staticLanIp != null && LanSyncProtocolSpec.isAllowedLanAddress(staticLanIp)) {
+            // 真实 LAN 双向复用入站连接回发帧 + V112-P0-01 严禁非空 peerId 跨设备回退 + 双端互连防死锁实测（禁止无网卡静默跳过）
+            assertTrue(
+                "Host exposes an RFC1918/Link-Local LAN IP for real duplex LAN regression (no silent skip)",
+                staticLanIp != null && LanSyncProtocolSpec.isAllowedLanAddress(staticLanIp),
+                "staticLanIp=$staticLanIp",
+            )
+            val realLanIp = staticLanIp!!
+            run {
                 val lanCtx = Context(sandboxDir)
                 val spaceHash = "11223344556677889900aabbccddeeff"
                 val serverInboundFrames = java.util.Collections.synchronizedList(ArrayList<Pair<String, String>>())
@@ -1354,7 +1359,7 @@ object V11TransportNativeTest {
                         expectedSpaceIdHash = spaceHash,
                     )
                     val connectedSrvPeerId = clientLan.connectToPeer(
-                        host = staticLanIp,
+                        host = realLanIp,
                         port = srvPort,
                         localPeerId = "peer_client_b",
                         spaceIdHash = spaceHash,
@@ -1365,9 +1370,10 @@ object V11TransportNativeTest {
                     val c2sSent = clientLan.sendFrame(connectedSrvPeerId, "hello-from-client".toByteArray(StandardCharsets.UTF_8))
                     val c2sArrived = serverInboundLatch.await(5, java.util.concurrent.TimeUnit.SECONDS)
 
-                    // Server 从未主动出连，直接通过入站连接向精确 peerId 与别名 peerId 回发两帧
+                    // V112-P0-01 强约束：精确 peerId 经入站复用送达，未知别名 peerId 必须直接拒绝返回 false 绝不跨设备回退
                     val s2cDirect = serverLan.sendFrame("peer_client_b", "reply-direct".toByteArray(StandardCharsets.UTF_8))
-                    val s2cFallback = serverLan.sendFrame("unmatched_alias_id", "reply-fallback-inbound".toByteArray(StandardCharsets.UTF_8))
+                    val s2cRejectedUnknown = serverLan.sendFrame("unmatched_alias_id", "reply-must-not-fallback".toByteArray(StandardCharsets.UTF_8))
+                    val s2cBarrier = serverLan.sendFrame("peer_client_b", "reply-barrier".toByteArray(StandardCharsets.UTF_8))
                     val repliesArrived = clientReplyLatch.await(5, java.util.concurrent.TimeUnit.SECONDS)
 
                     // 双端互连防死锁：Client 也开启 ServerSocket，Server 反向出连 Client 后互发且 broadcast 不重复
@@ -1378,7 +1384,7 @@ object V11TransportNativeTest {
                         expectedSpaceIdHash = spaceHash,
                     )
                     val reversePeerId = serverLan.connectToPeer(
-                        host = staticLanIp,
+                        host = realLanIp,
                         port = cliPort,
                         localPeerId = "peer_server_a",
                         spaceIdHash = spaceHash,
@@ -1387,7 +1393,7 @@ object V11TransportNativeTest {
                     val connPeersAfterDual = serverLan.getStatus().connectedPeers
 
                     assertTrue(
-                        "LAN server dispatches inbound peer_connected & frames, reuses inbound socket for sendFrame replies, and avoids dual-connect deadlock",
+                        "LAN server routes exact peerId over inbound socket, strictly rejects unmatched peerId without cross-device fallback, and avoids dual-connect deadlock",
                         connectedSrvPeerId == "peer_server_a" &&
                             peerEventArrived &&
                             serverConnectedMeta.get()?.first == "peer_client_b" &&
@@ -1396,14 +1402,16 @@ object V11TransportNativeTest {
                             c2sArrived &&
                             serverInboundFrames.any { it.first == "peer_client_b" && it.second == "hello-from-client" } &&
                             s2cDirect &&
-                            s2cFallback &&
+                            !s2cRejectedUnknown &&
+                            s2cBarrier &&
                             repliesArrived &&
                             clientInboundFrames.any { it.second == "reply-direct" } &&
-                            clientInboundFrames.any { it.second == "reply-fallback-inbound" } &&
+                            clientInboundFrames.any { it.second == "reply-barrier" } &&
+                            clientInboundFrames.none { it.second == "reply-must-not-fallback" } &&
                             reversePeerId == "peer_client_b" &&
                             broadcastDelivered == 1 &&
                             connPeersAfterDual == listOf("peer_client_b"),
-                        "meta=${serverConnectedMeta.get()}, srvIn=$serverInboundFrames, cliIn=$clientInboundFrames, broadcast=$broadcastDelivered, peers=$connPeersAfterDual",
+                        "meta=${serverConnectedMeta.get()}, s2cDirect=$s2cDirect, s2cRejectedUnknown=$s2cRejectedUnknown, srvIn=$serverInboundFrames, cliIn=$clientInboundFrames, broadcast=$broadcastDelivered, peers=$connPeersAfterDual",
                     )
                 } finally {
                     clientLan.close()
@@ -1412,7 +1420,414 @@ object V11TransportNativeTest {
             }
         }
 
-        println("ALL $passed V11.1 NATIVE TRANSPORT TESTS PASSED")
+        // =====================================================================
+        // 12. V11.2 传输安全加固全量回归（410 篡改证明拦截 / pairingToken / 409 / WYL1 Long 溢出 / WebDAV ops 成员目录审计）
+        // =====================================================================
+        run {
+            val v112LanIp = LanSyncServerController.findLocalLanIpAddress()
+            assertTrue(
+                "Host exposes an RFC1918/Link-Local LAN IP for V11.2 transport security socket tests",
+                v112LanIp != null && LanSyncProtocolSpec.isAllowedLanAddress(v112LanIp),
+                "v112LanIp=$v112LanIp",
+            )
+            val lanHost = v112LanIp!!
+
+            // 12.1 410 篡改证明与 Fail-Closed（协议层 + 真实伪造服务端 Socket 层）
+            val unbindSpaceHash = "b1c2d3e4f5061728394a5b6c7d8e9f01"
+            val unbindKey = LanSyncProtocolSpec.deriveUnbindTombstoneKey(ByteArray(32) { (it + 19).toByte() })
+            val sampleClientKey = "dGhlIHNhbXBsZSBub25jZQ=="
+            val validProof = LanSyncProtocolSpec.computeUnbindProofHex(unbindKey, unbindSpaceHash, sampleClientKey)
+            val tamperedFirstChar = if (validProof[0] == 'a') 'b' else 'a'
+            val tamperedProof = tamperedFirstChar + validProof.substring(1)
+            val wrongKeyProof = LanSyncProtocolSpec.computeUnbindProofHex(ByteArray(32) { 0x55 }, unbindSpaceHash, sampleClientKey)
+            assertTrue(
+                "verifyUnbindProof accepts exact HMAC proof and rejects tampered, replayed, malformed or null-key proofs (Fail-Closed)",
+                LanSyncProtocolSpec.verifyUnbindProof(unbindKey, unbindSpaceHash, sampleClientKey, validProof) &&
+                    !LanSyncProtocolSpec.verifyUnbindProof(unbindKey, unbindSpaceHash, sampleClientKey, tamperedProof) &&
+                    !LanSyncProtocolSpec.verifyUnbindProof(unbindKey, unbindSpaceHash, sampleClientKey, wrongKeyProof) &&
+                    !LanSyncProtocolSpec.verifyUnbindProof(unbindKey, unbindSpaceHash, "AAAAAAAAAAAAAAAAAAAAAA==", validProof) &&
+                    !LanSyncProtocolSpec.verifyUnbindProof(unbindKey, "00000000000000000000000000000000", sampleClientKey, validProof) &&
+                    !LanSyncProtocolSpec.verifyUnbindProof(null, unbindSpaceHash, sampleClientKey, validProof) &&
+                    !LanSyncProtocolSpec.verifyUnbindProof(ByteArray(0), unbindSpaceHash, sampleClientKey, validProof) &&
+                    !LanSyncProtocolSpec.verifyUnbindProof(unbindKey, unbindSpaceHash, sampleClientKey, null) &&
+                    !LanSyncProtocolSpec.verifyUnbindProof(unbindKey, unbindSpaceHash, sampleClientKey, "not-64-hex"),
+                "validProofLen=${validProof.length}",
+            )
+
+            // 真实 MITM Socket：返回 410 + 篡改 proof 以及 410 无 proof，客户端必须全部拒绝且 0 次触发解绑回调
+            val mitmServer = java.net.ServerSocket().apply {
+                reuseAddress = true
+                soTimeout = 5000
+                bind(java.net.InetSocketAddress(java.net.InetAddress.getByName(lanHost), 0))
+            }
+            val mitmPort = mitmServer.localPort
+            val mitmDone = java.util.concurrent.CountDownLatch(1)
+            val mitmThread = Thread({
+                try {
+                    mitmServer.use { srv ->
+                        for (attempt in 0 until 2) {
+                            srv.accept().use { sock ->
+                                sock.soTimeout = 3000
+                                val reqBytes = ByteArray(4096)
+                                val readLen = sock.getInputStream().read(reqBytes).coerceAtLeast(0)
+                                val reqStr = String(reqBytes, 0, readLen, StandardCharsets.US_ASCII)
+                                val parsed = LanSyncProtocolSpec.parseClientHandshakeRequest(reqStr)
+                                val responseStr = if (attempt == 0 && parsed != null) {
+                                    val realProof = LanSyncProtocolSpec.computeUnbindProofHex(unbindKey, unbindSpaceHash, parsed.clientKey)
+                                    val flipped = (if (realProof[0] == '0') '1' else '0') + realProof.substring(1)
+                                    LanSyncProtocolSpec.buildSpaceUnboundHandshakeResponse(flipped)
+                                } else {
+                                    LanSyncProtocolSpec.buildSpaceUnboundHandshakeResponse(null)
+                                }
+                                sock.getOutputStream().write(responseStr.toByteArray(StandardCharsets.US_ASCII))
+                                sock.getOutputStream().flush()
+                            }
+                        }
+                    }
+                } catch (_: Throwable) {
+                } finally {
+                    mitmDone.countDown()
+                }
+            }, "v112-mitm-410").apply { isDaemon = true; start() }
+
+            val mitmClient = LanSyncServerController(
+                context = Context(sandboxDir),
+                onTraffic = { _, _ -> },
+                onInboundFrame = { _, _ -> },
+            )
+            val mitmCallbackCount = java.util.concurrent.atomic.AtomicInteger(0)
+            mitmClient.setOnSpaceUnboundListener { _, _, _, _ -> mitmCallbackCount.incrementAndGet() }
+            var tamperedRejected = false
+            var unsignedRejected = false
+            try {
+                try {
+                    mitmClient.connectToPeer(
+                        host = lanHost,
+                        port = mitmPort,
+                        localPeerId = "peer_mitm_victim_1",
+                        spaceIdHash = unbindSpaceHash,
+                        unbindKey = unbindKey,
+                    )
+                } catch (_: LanSyncServerController.UnverifiedSpaceUnboundException) {
+                    tamperedRejected = true
+                }
+                try {
+                    mitmClient.connectToPeer(
+                        host = lanHost,
+                        port = mitmPort,
+                        localPeerId = "peer_mitm_victim_2",
+                        spaceIdHash = unbindSpaceHash,
+                        unbindKey = unbindKey,
+                    )
+                } catch (_: LanSyncServerController.UnverifiedSpaceUnboundException) {
+                    unsignedRejected = true
+                }
+            } finally {
+                mitmClient.close()
+                runCatching { mitmServer.close() }
+                mitmDone.await(3, java.util.concurrent.TimeUnit.SECONDS)
+                mitmThread.join(1000)
+            }
+            assertTrue(
+                "Real socket client rejects both tampered-proof 410 and unsigned 410 with UnverifiedSpaceUnboundException and 0 callbacks",
+                tamperedRejected && unsignedRejected && mitmCallbackCount.get() == 0,
+                "tamperedRejected=$tamperedRejected, unsignedRejected=$unsignedRejected, callbacks=${mitmCallbackCount.get()}",
+            )
+
+            // 12.2 pairingToken 协议矩阵 + 真实 Socket 鉴权 + 服务端自身 token 绝不外泄 + stop() 清零
+            val pairToken = "tok_v112_secret_9876"
+            val pairSpaceHash = "22334455667788990011aabbccddeeff"
+            val reqWithToken = LanSyncProtocolSpec.buildClientHandshakeRequest(
+                hostHeader = "$lanHost:45678",
+                clientKey = sampleClientKey,
+                peerId = "peer_pair_cli",
+                spaceIdHash = "",
+                pairingToken = pairToken,
+            )
+            val parsedTokenReq = LanSyncProtocolSpec.parseClientHandshakeRequest(reqWithToken)
+            assertTrue(
+                "pairingToken round-trips in RFC 6455 handshake and enforces strict authorization matrix",
+                parsedTokenReq != null &&
+                    parsedTokenReq.pairingToken == pairToken &&
+                    LanSyncProtocolSpec.evaluateInboundSpaceAuthorization(
+                        expectedSpaceIdHash = "",
+                        actualSpaceIdHash = "",
+                        unboundSpaceHashes = emptySet(),
+                        requireExpectedSpaceHash = true,
+                        expectedPairingToken = pairToken,
+                        actualPairingToken = pairToken,
+                    ) == LanSyncProtocolSpec.HandshakeAuthDecision.AUTHORIZED &&
+                    LanSyncProtocolSpec.evaluateInboundSpaceAuthorization(
+                        expectedSpaceIdHash = "",
+                        actualSpaceIdHash = "",
+                        unboundSpaceHashes = emptySet(),
+                        requireExpectedSpaceHash = true,
+                        expectedPairingToken = pairToken,
+                        actualPairingToken = "",
+                    ) == LanSyncProtocolSpec.HandshakeAuthDecision.FORBIDDEN_403 &&
+                    LanSyncProtocolSpec.evaluateInboundSpaceAuthorization(
+                        expectedSpaceIdHash = "",
+                        actualSpaceIdHash = "",
+                        unboundSpaceHashes = emptySet(),
+                        requireExpectedSpaceHash = true,
+                        expectedPairingToken = pairToken,
+                        actualPairingToken = "wrong_token",
+                    ) == LanSyncProtocolSpec.HandshakeAuthDecision.FORBIDDEN_403 &&
+                    LanSyncProtocolSpec.evaluateInboundSpaceAuthorization(
+                        expectedSpaceIdHash = pairSpaceHash,
+                        actualSpaceIdHash = pairSpaceHash,
+                        unboundSpaceHashes = emptySet(),
+                        requireExpectedSpaceHash = true,
+                        expectedPairingToken = pairToken,
+                        actualPairingToken = pairToken,
+                    ) == LanSyncProtocolSpec.HandshakeAuthDecision.AUTHORIZED &&
+                    LanSyncProtocolSpec.evaluateInboundSpaceAuthorization(
+                        expectedSpaceIdHash = pairSpaceHash,
+                        actualSpaceIdHash = unbindSpaceHash,
+                        unboundSpaceHashes = setOf(unbindSpaceHash),
+                        requireExpectedSpaceHash = true,
+                        expectedPairingToken = pairToken,
+                        actualPairingToken = pairToken,
+                    ) == LanSyncProtocolSpec.HandshakeAuthDecision.SPACE_UNBOUND_410,
+                "parsedTokenReq=$parsedTokenReq",
+            )
+            assertThrows("buildClientHandshakeRequest rejects vault keyword in pairingToken") {
+                LanSyncProtocolSpec.buildClientHandshakeRequest(
+                    hostHeader = "$lanHost:45678",
+                    clientKey = sampleClientKey,
+                    peerId = "peer_pair_cli",
+                    pairingToken = "vault_token_evil",
+                )
+            }
+
+            val pairSrv = LanSyncServerController(Context(sandboxDir), { _, _ -> }, { _, _ -> })
+            val pairCli = LanSyncServerController(Context(sandboxDir), { _, _ -> }, { _, _ -> })
+            val captureServer = java.net.ServerSocket().apply {
+                reuseAddress = true
+                soTimeout = 5000
+                bind(java.net.InetSocketAddress(java.net.InetAddress.getByName(lanHost), 0))
+            }
+            val capturedOutboundHeaders = java.util.concurrent.atomic.AtomicReference("")
+            val captureLatch = java.util.concurrent.CountDownLatch(1)
+            val captureThread = Thread({
+                try {
+                    captureServer.use { srv ->
+                        srv.accept().use { sock ->
+                            sock.soTimeout = 3000
+                            val buf = ByteArray(4096)
+                            val n = sock.getInputStream().read(buf).coerceAtLeast(0)
+                            capturedOutboundHeaders.set(String(buf, 0, n, StandardCharsets.US_ASCII))
+                            sock.getOutputStream().write(LanSyncProtocolSpec.buildForbiddenHandshakeResponse().toByteArray(StandardCharsets.US_ASCII))
+                            sock.getOutputStream().flush()
+                        }
+                    }
+                } catch (_: Throwable) {
+                } finally {
+                    captureLatch.countDown()
+                }
+            }, "v112-capture-outbound").apply { isDaemon = true; start() }
+
+            var missingTokenRejected403 = false
+            var wrongTokenRejected403 = false
+            var validTokenPeerId = ""
+            var leakedServerToken = true
+            var afterStopNoTokenPeerId = ""
+            try {
+                val pPort = pairSrv.startServer(
+                    localPeerId = "peer_pair_srv",
+                    preferredPort = 0,
+                    advertiseNsd = false,
+                    expectedSpaceIdHash = "",
+                    expectedPairingToken = pairToken,
+                )
+                try {
+                    pairCli.connectToPeer(host = lanHost, port = pPort, localPeerId = "peer_c1")
+                } catch (ex: SecurityException) {
+                    missingTokenRejected403 = ex.message?.contains("403") == true
+                }
+                try {
+                    pairCli.connectToPeer(host = lanHost, port = pPort, localPeerId = "peer_c2", pairingToken = "wrong_tok")
+                } catch (ex: SecurityException) {
+                    wrongTokenRejected403 = ex.message?.contains("403") == true
+                }
+                validTokenPeerId = pairCli.connectToPeer(
+                    host = lanHost,
+                    port = pPort,
+                    localPeerId = "peer_c3",
+                    pairingToken = pairToken,
+                )
+
+                // 验证开启服务端 pairingToken 的实例在主动出连且未显式传入 pairingToken 时绝不外泄自身 expectedPairingToken
+                try {
+                    pairSrv.connectToPeer(
+                        host = lanHost,
+                        port = captureServer.localPort,
+                        localPeerId = "peer_pair_srv",
+                        spaceIdHash = pairSpaceHash,
+                    )
+                } catch (_: Throwable) {
+                }
+                captureLatch.await(3, java.util.concurrent.TimeUnit.SECONDS)
+                val outReq = capturedOutboundHeaders.get()
+                leakedServerToken = outReq.isEmpty() ||
+                    outReq.contains(pairToken) ||
+                    outReq.contains(LanSyncProtocolSpec.HEADER_PAIRING_TOKEN, ignoreCase = true)
+
+                // stop() 后锁内清零 expectedPairingToken，重启为普通空间服务后不带 token 可正常连入
+                pairCli.stop()
+                pairSrv.stop()
+                val pPort2 = pairSrv.startServer(
+                    localPeerId = "peer_pair_srv",
+                    preferredPort = 0,
+                    advertiseNsd = false,
+                    expectedSpaceIdHash = pairSpaceHash,
+                )
+                afterStopNoTokenPeerId = pairCli.connectToPeer(
+                    host = lanHost,
+                    port = pPort2,
+                    localPeerId = "peer_c4",
+                    spaceIdHash = pairSpaceHash,
+                )
+            } finally {
+                pairCli.close()
+                pairSrv.close()
+                runCatching { captureServer.close() }
+                captureThread.join(1000)
+            }
+            assertTrue(
+                "Real LAN socket enforces pairingToken (403 on missing/wrong, 101 on match), never leaks server token outbound, and clears token on stop()",
+                missingTokenRejected403 &&
+                    wrongTokenRejected403 &&
+                    validTokenPeerId == "peer_pair_srv" &&
+                    !leakedServerToken &&
+                    afterStopNoTokenPeerId == "peer_pair_srv",
+                "missing403=$missingTokenRejected403, wrong403=$wrongTokenRejected403, valid=$validTokenPeerId, leaked=$leakedServerToken, afterStop=$afterStopNoTokenPeerId",
+            )
+
+            // 12.3 409 Conflict 防顶替冲突（协议层 + 真实 Socket 层超出单 peerId 并发入站上限返回 HTTP 409）
+            val conflictResp = LanSyncProtocolSpec.buildConflictHandshakeResponse()
+            val parsed409 = LanSyncProtocolSpec.parseServerHandshakeResponse(conflictResp, sampleClientKey)
+            val conflictSrv = LanSyncServerController(Context(sandboxDir), { _, _ -> }, { _, _ -> })
+            val conflictCli1 = LanSyncServerController(Context(sandboxDir), { _, _ -> }, { _, _ -> })
+            val conflictCli2 = LanSyncServerController(Context(sandboxDir), { _, _ -> }, { _, _ -> })
+            val conflictCli3 = LanSyncServerController(Context(sandboxDir), { _, _ -> }, { _, _ -> })
+            var thirdRejectedWith409 = false
+            try {
+                val cPort = conflictSrv.startServer(
+                    localPeerId = "peer_conflict_srv",
+                    preferredPort = 0,
+                    advertiseNsd = false,
+                    expectedSpaceIdHash = pairSpaceHash,
+                )
+                conflictCli1.connectToPeer(host = lanHost, port = cPort, localPeerId = "peer_dup_409", spaceIdHash = pairSpaceHash)
+                conflictCli2.connectToPeer(host = lanHost, port = cPort, localPeerId = "peer_dup_409", spaceIdHash = pairSpaceHash)
+                try {
+                    conflictCli3.connectToPeer(host = lanHost, port = cPort, localPeerId = "peer_dup_409", spaceIdHash = pairSpaceHash)
+                } catch (ex: SecurityException) {
+                    thirdRejectedWith409 = ex.message?.contains("HTTP 409") == true
+                }
+            } finally {
+                conflictCli3.close()
+                conflictCli2.close()
+                conflictCli1.close()
+                conflictSrv.close()
+            }
+            assertTrue(
+                "LAN server enforces 409 Conflict against peer session hijacking / inbound limit overflow",
+                conflictResp.contains("HTTP/1.1 409 Conflict") &&
+                    !parsed409.accepted &&
+                    parsed409.statusCode == 409 &&
+                    !parsed409.spaceUnbound &&
+                    thirdRejectedWith409,
+                "parsed409=$parsed409, thirdRejectedWith409=$thirdRejectedWith409",
+            )
+
+            // 12.4 WYL1 Long 溢出与边界防护（防止 offset + dataLen 64 位有符号回绕绕过校验）
+            fun buildRawWyl1Chunk(transferId: String, offset: Long, totalBytes: Long, data: ByteArray): ByteArray {
+                val idBytes = transferId.toByteArray(StandardCharsets.UTF_8)
+                val buf = java.nio.ByteBuffer.allocate(4 + 1 + 2 + idBytes.size + 8 + 8 + 4 + data.size)
+                    .order(java.nio.ByteOrder.BIG_ENDIAN)
+                buf.put("WYL1".toByteArray(StandardCharsets.US_ASCII))
+                buf.put(LanSyncProtocolSpec.PACKET_TYPE_BLOB_CHUNK)
+                buf.putShort(idBytes.size.toShort())
+                buf.put(idBytes)
+                buf.putLong(offset)
+                buf.putLong(totalBytes)
+                buf.putInt(data.size)
+                buf.put(data)
+                return buf.array()
+            }
+            val overflowRaw = buildRawWyl1Chunk("tx_overflow_1", Long.MAX_VALUE - 2L, Long.MAX_VALUE, ByteArray(10) { 0x42 })
+            val negativeOffsetRaw = buildRawWyl1Chunk("tx_neg_1", -1L, 100L, ByteArray(4))
+            val offsetExceedsTotalRaw = buildRawWyl1Chunk("tx_gt_1", 101L, 100L, ByteArray(0))
+            val boundaryOkData = byteArrayOf(1, 2, 3, 4, 5, 6, 7, 8, 9, 10)
+            val boundaryOkEncoded = LanSyncProtocolSpec.encodeBlobChunk(
+                transferId = "tx_max_ok",
+                offset = Long.MAX_VALUE - 10L,
+                totalBytes = Long.MAX_VALUE,
+                data = boundaryOkData,
+            )
+            val boundaryOkDecoded = LanSyncProtocolSpec.decodeBlobChunk(boundaryOkEncoded)
+            assertThrows("encodeBlobChunk blocks Long overflow when offset=Long.MAX_VALUE-2 and dataLen=10") {
+                LanSyncProtocolSpec.encodeBlobChunk("tx_overflow_1", Long.MAX_VALUE - 2L, Long.MAX_VALUE, ByteArray(10))
+            }
+            assertTrue(
+                "decodeBlobChunk blocks WYL1 Long overflow, negative offset & out-of-range packets while preserving valid Long.MAX_VALUE boundary",
+                LanSyncProtocolSpec.decodeBlobChunk(overflowRaw) == null &&
+                    LanSyncProtocolSpec.decodeBlobChunk(negativeOffsetRaw) == null &&
+                    LanSyncProtocolSpec.decodeBlobChunk(offsetExceedsTotalRaw) == null &&
+                    boundaryOkDecoded != null &&
+                    boundaryOkDecoded.offset == Long.MAX_VALUE - 10L &&
+                    boundaryOkDecoded.totalBytes == Long.MAX_VALUE &&
+                    boundaryOkDecoded.data.contentEquals(boundaryOkData),
+                "boundaryOkDecoded=$boundaryOkDecoded",
+            )
+
+            // 12.5 WebDavSyncController.listOpsMemberDirectories 运行时静默与 ops/ 1v1 成员名册审计（检出第 3 方成员并过滤非法/暗室项）
+            val auditDavSent = AtomicLong(0L)
+            val auditDavRecv = AtomicLong(0L)
+            val auditDavCtrl = WebDavSyncController(
+                context = Context(File(sandboxDir, "dav_audit_members").apply { mkdirs() }),
+                onTraffic = { s, r -> auditDavSent.addAndGet(s); auditDavRecv.addAndGet(r) },
+            )
+            val unconfiguredMembersRes = auditDavCtrl.listOpsMemberDirectories()
+            val opsRootAuditXml = """<?xml version="1.0" encoding="utf-8"?>
+<d:multistatus xmlns:d="DAV:">
+  <d:response><d:href>/dav/WithYouSync/ops/</d:href><d:propstat><d:prop><d:resourcetype><d:collection/></d:resourcetype></d:prop></d:propstat></d:response>
+  <d:response><d:href>/dav/WithYouSync/ops/member_alice/</d:href><d:propstat><d:prop><d:resourcetype><d:collection/></d:resourcetype></d:prop></d:propstat></d:response>
+  <d:response><d:href>/dav/WithYouSync/ops/member_bob/</d:href><d:propstat><d:prop><d:resourcetype><d:collection/></d:resourcetype></d:prop></d:propstat></d:response>
+  <d:response><d:href>/dav/WithYouSync/ops/member_intruder_3/</d:href><d:propstat><d:prop><d:resourcetype><d:collection/></d:resourcetype></d:prop></d:propstat></d:response>
+  <d:response><d:href>/dav/WithYouSync/ops/private_vault/</d:href><d:propstat><d:prop><d:resourcetype><d:collection/></d:resourcetype></d:prop></d:propstat></d:response>
+  <d:response><d:href>/dav/WithYouSync/ops/stray_note.enc</d:href><d:propstat><d:prop><d:resourcetype/></d:prop></d:propstat></d:response>
+  <d:response><d:href>/dav/WithYouSync/ops/../escape/</d:href><d:propstat><d:prop><d:resourcetype><d:collection/></d:resourcetype></d:prop></d:propstat></d:response>
+</d:multistatus>"""
+            val opsRootEntries = WebDavSyncSpec.parsePropfindResponse(
+                xmlText = opsRootAuditXml,
+                baseCollectionPath = "/dav/WithYouSync/ops/",
+                expectedHost = "dav.jianguoyun.com",
+            )
+            val extractedMembers = opsRootEntries
+                .filter { it.isCollection }
+                .map { it.normalizedName.trim().trimEnd('/') }
+                .filter { WebDavSyncSpec.isValidMemberId(it) }
+                .distinct()
+            val davSrcText = File(repoRoot, "android/app/src/main/kotlin/com/withyou/couple_photo_prototype/WebDavSyncController.kt")
+                .readText(StandardCharsets.UTF_8)
+            assertTrue(
+                "WebDavSyncController.listOpsMemberDirectories stays Fail-Closed when unconfigured, extracts valid ops/ member dirs for 3rd-party audit, and uses UA WithYouSync/11.2",
+                !unconfiguredMembersRes.ok &&
+                    unconfiguredMembersRes.statusCode == 0 &&
+                    unconfiguredMembersRes.data == null &&
+                    auditDavSent.get() == 0L &&
+                    auditDavRecv.get() == 0L &&
+                    extractedMembers == listOf("member_alice", "member_bob", "member_intruder_3") &&
+                    davSrcText.contains("WithYouSync/11.2") &&
+                    davSrcText.contains("fun listOpsMemberDirectories()"),
+                "unconf=$unconfiguredMembersRes, extractedMembers=$extractedMembers",
+            )
+        }
+
+        println("ALL $passed V11.2 NATIVE TRANSPORT TESTS PASSED")
     }
 }
 '@

@@ -382,7 +382,10 @@ class _DeskHomeCategoryPageState extends State<DeskHomeCategoryPage> {
                         size: 18,
                         color: theme.textSecondary,
                       ),
-                      onTap: () => Navigator.of(sheetCtx).pop(album),
+                      onTap: () {
+                        if (ModalRoute.of(sheetCtx)?.isCurrent != true) return;
+                        Navigator.of(sheetCtx).pop(album);
+                      },
                     );
                   },
                 ),
@@ -2152,7 +2155,6 @@ class _DeskSubcategoryAlbumsGridSliver extends StatelessWidget {
     // 总格数 = 所有分册 + 1 枚末尾虚线新建卡位，宽屏（>=600dp）舒适扩展为 3 列，窄屏 2 列。
     final int columns = columnsOverride ?? (screenWidth >= 600.0 ? 3 : 2);
     final int totalSlots = albums.length + 1;
-    final int rowCount = (totalSlots + columns - 1) ~/ columns;
 
     Widget buildSlot(int slotIdx) {
       if (slotIdx >= totalSlots) {
@@ -2216,32 +2218,57 @@ class _DeskSubcategoryAlbumsGridSliver extends StatelessWidget {
             ),
           ),
         ),
-        SliverPadding(
-          padding: EdgeInsets.symmetric(horizontal: hPad),
-          sliver: SliverList(
-            delegate: SliverChildBuilderDelegate(
-              (context, rowIdx) {
-                final int startIdx = rowIdx * columns;
-                return _constrainStage(
-                  Padding(
-                    padding: const EdgeInsets.only(bottom: 12),
-                    child: IntrinsicHeight(
-                      child: Row(
-                        crossAxisAlignment: CrossAxisAlignment.stretch,
-                        children: <Widget>[
-                          for (int col = 0; col < columns; col++) ...<Widget>[
-                            if (col > 0) const SizedBox(width: 12),
-                            Expanded(child: buildSlot(startIdx + col)),
-                          ],
-                        ],
-                      ),
-                    ),
-                  ),
-                );
-              },
-              childCount: rowCount,
-            ),
-          ),
+        SliverLayoutBuilder(
+          builder: (context, constraints) {
+            const double spacing = 12.0;
+            final double availW = constraints.crossAxisExtent;
+            final double innerMax = math.max(0.0, availW - hPad * 2);
+            final double contentWidth =
+                isWide && maxStageWidth.isFinite
+                    ? math.min(innerMax, maxStageWidth)
+                    : innerMax;
+            final double sidePad = math.max(
+              hPad,
+              (availW - contentWidth) * 0.5,
+            );
+            final double cellWidth = math.max(
+              80.0,
+              (contentWidth - spacing * (columns - 1)) / columns,
+            );
+            final double textScale = MediaQuery.textScalerOf(
+              context,
+            ).scale(1.0).clamp(1.0, 2.0);
+            // 封面宽 = 卡片宽 - 水平内边距(7.5*2) - 边框(2.2)，按 1.48 比例确定封面高；
+            // 叠加垂直内边距(7.5+11=18.5)、边框(2.2)、间距(10+3=13)与标题/元信息两行放缩字高及余量，
+            // 保证窄屏大字与横竖屏零溢出，同时彻底消除 IntrinsicHeight 二次固有测量。
+            final double coverWidth = math.max(40.0, cellWidth - 17.2);
+            final double coverHeight = coverWidth / 1.48;
+            final double textBlockHeight =
+                (15.0 * 1.42 + 11.6 * 1.50) * textScale;
+            final double createCardMinHeight = math.max(
+              156.0,
+              92.0 + 40.0 * textScale,
+            );
+            final double fixedRowHeight = math.max(
+              createCardMinHeight,
+              (coverHeight + 2.2 + 18.5 + 10.0 + 3.0 + textBlockHeight + 8.0)
+                  .ceilToDouble(),
+            );
+
+            return SliverPadding(
+              padding: EdgeInsets.fromLTRB(sidePad, 0, sidePad, 12),
+              sliver: SliverGrid.builder(
+                gridDelegate: SliverGridDelegateWithFixedCrossAxisCount(
+                  crossAxisCount: columns,
+                  mainAxisSpacing: spacing,
+                  crossAxisSpacing: spacing,
+                  mainAxisExtent: fixedRowHeight,
+                ),
+                itemCount: totalSlots,
+                itemBuilder: (context, slotIdx) => buildSlot(slotIdx),
+              ),
+            );
+          },
         ),
       ],
     );
