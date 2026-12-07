@@ -85,9 +85,48 @@ class _WaxEnvelopeUnsealPageState extends State<WaxEnvelopeUnsealPage> {
   bool _busy = false;
   bool _committed = false;
   String? _errorText;
+  Timer? _cooldownTimer;
+  int _cooldownRemainingSeconds = 0;
 
   _AlbumImportTargetMode _targetMode = _AlbumImportTargetMode.newAlbum;
   String? _mergeAlbumId;
+
+  AdaptivePhotoTheme get _activeTheme => AdaptivePhotoTheme.fromGalleryTheme(
+    themeId: widget.libraryStore.effectiveGalleryTheme(),
+    ambientTintEnabled: widget.libraryStore.ambientTintEnabled,
+  );
+
+  void _clearCooldown() {
+    _cooldownTimer?.cancel();
+    _cooldownTimer = null;
+    _cooldownRemainingSeconds = 0;
+  }
+
+  void _startCooldownCountdown(int remainingMs) {
+    _clearCooldown();
+    final seconds = (remainingMs / 1000).ceil().clamp(1, 3600);
+    _cooldownRemainingSeconds = seconds;
+    _errorText = '口令连续输错次数较多，请 $_cooldownRemainingSeconds 秒后再试';
+    _cooldownTimer = Timer.periodic(const Duration(seconds: 1), (timer) {
+      if (!mounted) {
+        timer.cancel();
+        return;
+      }
+      if (_cooldownRemainingSeconds <= 1) {
+        timer.cancel();
+        _cooldownTimer = null;
+        setState(() {
+          _cooldownRemainingSeconds = 0;
+          _errorText = null;
+        });
+      } else {
+        setState(() {
+          _cooldownRemainingSeconds -= 1;
+          _errorText = '口令连续输错次数较多，请 $_cooldownRemainingSeconds 秒后再试';
+        });
+      }
+    });
+  }
 
   @override
   void initState() {
@@ -105,6 +144,7 @@ class _WaxEnvelopeUnsealPageState extends State<WaxEnvelopeUnsealPage> {
 
   @override
   void dispose() {
+    _clearCooldown();
     final sessionId = _activeSessionId;
     if (sessionId != null && !_committed) {
       unawaited(WaxEnvelopeService.instance.cancelEnvelopeSession(sessionId));
@@ -116,6 +156,7 @@ class _WaxEnvelopeUnsealPageState extends State<WaxEnvelopeUnsealPage> {
   Future<void> _inspectEnvelope({String? uri}) async {
     if (_busy) return;
     V3HapticsBridge.trigger('light_tap');
+    _clearCooldown();
     final previousSession = _activeSessionId;
     if (previousSession != null && !_committed) {
       unawaited(
@@ -138,6 +179,7 @@ class _WaxEnvelopeUnsealPageState extends State<WaxEnvelopeUnsealPage> {
       _busy = false;
       _inspect = res;
       _activeSessionId = res.sessionId;
+      _passphraseController.clear();
       _errorText = res.isFailure
           ? _friendlyError(res.errorCode, fallback: '无法识别该火漆信封文件')
           : null;
@@ -147,7 +189,7 @@ class _WaxEnvelopeUnsealPageState extends State<WaxEnvelopeUnsealPage> {
   Future<void> _unlockWithPassphrase() async {
     final sessionId = _activeSessionId;
     final pass = _passphraseController.text.trim();
-    if (_busy || sessionId == null) return;
+    if (_busy || sessionId == null || _cooldownRemainingSeconds > 0) return;
     if (pass.isEmpty) {
       setState(() => _errorText = '请输入对方告知的封缄口令');
       return;
@@ -162,6 +204,14 @@ class _WaxEnvelopeUnsealPageState extends State<WaxEnvelopeUnsealPage> {
       passphrase: pass,
     );
     if (!mounted) return;
+    if (res.isInCooldown) {
+      setState(() {
+        _busy = false;
+        if (res.sessionId != null) _activeSessionId = res.sessionId;
+        _startCooldownCountdown(res.cooldownRemainingMs);
+      });
+      return;
+    }
     if (res.isWrongPassphrase) {
       setState(() {
         _busy = false;
@@ -169,6 +219,7 @@ class _WaxEnvelopeUnsealPageState extends State<WaxEnvelopeUnsealPage> {
       });
       return;
     }
+    _clearCooldown();
     setState(() {
       _busy = false;
       if (res.isReady || res.needsPassphrase) {
@@ -255,7 +306,7 @@ class _WaxEnvelopeUnsealPageState extends State<WaxEnvelopeUnsealPage> {
       GlassToast.show(
         context,
         '时光胶囊信已收进「拾光 · 时光胶囊信」，静候启封日',
-        theme: widget.theme,
+        theme: _activeTheme,
         icon: Icons.mark_email_unread_rounded,
       );
       if (ModalRoute.of(context)?.isCurrent == true) {
@@ -280,7 +331,7 @@ class _WaxEnvelopeUnsealPageState extends State<WaxEnvelopeUnsealPage> {
     GlassToast.show(
       context,
       summary,
-      theme: widget.theme,
+      theme: _activeTheme,
       icon: Icons.check_circle_outline_rounded,
     );
     if (ModalRoute.of(context)?.isCurrent == true) {
@@ -299,16 +350,31 @@ class _WaxEnvelopeUnsealPageState extends State<WaxEnvelopeUnsealPage> {
       if (decoded is! Map<String, dynamic>) return false;
       final parsed = TimeCapsuleEntry.fromJson(decoded);
       if (parsed == null) return false;
-      final mappedPhotos = parsed.attachedPhotoPaths
-          .map((oldPath) {
-            final direct = commit.importedPhotoFiles[oldPath];
-            if (direct != null && direct.isNotEmpty) return direct;
-            final base = oldPath.replaceAll('\\', '/').split('/').last;
-            return commit.importedPhotoFiles[base] ?? oldPath;
-          })
-          .where((p) => p.trim().isNotEmpty)
-          .toSet()
-          .toList(growable: false);
+      final mappedPhotos = <String>[];
+      final seenMapped = <String>{};
+      for (final oldPath in parsed.attachedPhotoPaths) {
+        final cleanOld = oldPath.trim();
+        if (cleanOld.isEmpty) continue;
+        String? resolved;
+        if (cleanOld.startsWith('assets/')) {
+          resolved = cleanOld;
+        } else {
+          final direct = commit.importedPhotoFiles[cleanOld];
+          if (direct != null && direct.trim().isNotEmpty) {
+            resolved = direct.trim();
+          } else {
+            final base = cleanOld.replaceAll('\\', '/').split('/').last;
+            final byBase = commit.importedPhotoFiles[base];
+            if (byBase != null && byBase.trim().isNotEmpty) {
+              resolved = byBase.trim();
+            }
+          }
+        }
+        // 严禁回退写入发件方旧路径，仅保留成功落盘到本地或内置资源路径
+        if (resolved != null && seenMapped.add(resolved)) {
+          mappedPhotos.add(resolved);
+        }
+      }
       VoiceNoteAttachment? resolvedVoiceNote = parsed.voiceNote;
       if (resolvedVoiceNote != null) {
         final mappedVoiceName = _resolveImportedVoiceFileName(
@@ -391,6 +457,7 @@ class _WaxEnvelopeUnsealPageState extends State<WaxEnvelopeUnsealPage> {
             ? _mergeAlbumId
             : null,
         importedPhotoFiles: commit.importedPhotoFiles,
+        importedPhotoSha256s: commit.importedPhotoSha256s,
         importedMotionFiles: commit.importedMotionFiles,
         importedAudioPath: commit.importedAudioPath,
       );
@@ -591,70 +658,87 @@ class _WaxEnvelopeUnsealPageState extends State<WaxEnvelopeUnsealPage> {
           ],
         );
 
-        return AnnotatedRegion<SystemUiOverlayStyle>(
-          value: SystemUiOverlayStyle(
-            statusBarColor: Colors.transparent,
-            statusBarIconBrightness: iconBrightness,
-            statusBarBrightness: pack.isDark ? Brightness.dark : Brightness.light,
-            systemNavigationBarColor: pack.canvasBase,
-            systemNavigationBarIconBrightness: iconBrightness,
-            systemNavigationBarContrastEnforced: false,
-          ),
-          child: Scaffold(
-            key: const Key('wax_envelope_unseal_page'),
-            backgroundColor: pack.canvasBase,
-            body: SafeArea(
-              child: Column(
-                children: <Widget>[
-                  _buildTopBar(context, pack, theme, spec: spec),
-                  Expanded(
-                    child: LayoutBuilder(
-                      builder: (context, constraints) {
-                        final double vPad = compactHeight ? 12.0 : 48.0;
-                        final double minStageH = useCenteredStage
-                            ? math.max(0.0, constraints.maxHeight - vPad)
-                            : 0.0;
-                        return SingleChildScrollView(
-                          key: const PageStorageKey<String>(
-                            'wax_unseal_scroll',
-                          ),
-                          padding: EdgeInsets.fromLTRB(
-                            spec.horizontalPadding,
-                            compactHeight ? 6 : (useCenteredStage ? 16 : 12),
-                            spec.horizontalPadding,
-                            compactHeight ? 16 : (useCenteredStage ? 32 : 28),
-                          ),
-                          child: ConstrainedBox(
-                            constraints: BoxConstraints(
-                              minHeight: minStageH,
+        return PopScope(
+          canPop: !_busy,
+          onPopInvokedWithResult: (didPop, _) {
+            if (!didPop && _busy) {
+              GlassToast.show(
+                context,
+                '正在破蜡收录，请稍候片刻再离开',
+                theme: theme,
+                icon: Icons.hourglass_top_rounded,
+              );
+            }
+          },
+          child: AnnotatedRegion<SystemUiOverlayStyle>(
+            value: SystemUiOverlayStyle(
+              statusBarColor: Colors.transparent,
+              statusBarIconBrightness: iconBrightness,
+              statusBarBrightness: pack.isDark
+                  ? Brightness.dark
+                  : Brightness.light,
+              systemNavigationBarColor: pack.canvasBase,
+              systemNavigationBarIconBrightness: iconBrightness,
+              systemNavigationBarContrastEnforced: false,
+            ),
+            child: Scaffold(
+              key: const Key('wax_envelope_unseal_page'),
+              backgroundColor: pack.canvasBase,
+              body: SafeArea(
+                child: Column(
+                  children: <Widget>[
+                    _buildTopBar(context, pack, theme, spec: spec),
+                    Expanded(
+                      child: LayoutBuilder(
+                        builder: (context, constraints) {
+                          final double vPad = compactHeight ? 12.0 : 48.0;
+                          final double minStageH = useCenteredStage
+                              ? math.max(0.0, constraints.maxHeight - vPad)
+                              : 0.0;
+                          return SingleChildScrollView(
+                            key: const PageStorageKey<String>(
+                              'wax_unseal_scroll',
                             ),
-                            child: Align(
-                              alignment: useCenteredStage
-                                  ? Alignment.center
-                                  : Alignment.topCenter,
-                              child: ConstrainedBox(
-                                constraints: BoxConstraints(
-                                  maxWidth: useCenteredStage
-                                      ? 560.0
-                                      : double.infinity,
-                                ),
-                                child: Stack(
-                                  children: <Widget>[
-                                    if (isTablet)
-                                      const SizedBox.shrink(
-                                        key: Key('wax_unseal_tablet_stage'),
-                                      ),
-                                    bodyContentColumn,
-                                  ],
+                            padding: EdgeInsets.fromLTRB(
+                              spec.horizontalPadding,
+                              compactHeight ? 6 : (useCenteredStage ? 16 : 12),
+                              spec.horizontalPadding,
+                              compactHeight
+                                  ? 16
+                                  : (useCenteredStage ? 32 : 28),
+                            ),
+                            child: ConstrainedBox(
+                              constraints: BoxConstraints(
+                                minHeight: minStageH,
+                              ),
+                              child: Align(
+                                alignment: useCenteredStage
+                                    ? Alignment.center
+                                    : Alignment.topCenter,
+                                child: ConstrainedBox(
+                                  constraints: BoxConstraints(
+                                    maxWidth: useCenteredStage
+                                        ? 560.0
+                                        : double.infinity,
+                                  ),
+                                  child: Stack(
+                                    children: <Widget>[
+                                      if (isTablet)
+                                        const SizedBox.shrink(
+                                          key: Key('wax_unseal_tablet_stage'),
+                                        ),
+                                      bodyContentColumn,
+                                    ],
+                                  ),
                                 ),
                               ),
                             ),
-                          ),
-                        );
-                      },
+                          );
+                        },
+                      ),
                     ),
-                  ),
-                ],
+                  ],
+                ),
               ),
             ),
           ),
@@ -692,6 +776,15 @@ class _WaxEnvelopeUnsealPageState extends State<WaxEnvelopeUnsealPage> {
             theme: theme,
             tooltip: '返回上一页',
             onTap: () {
+              if (_busy) {
+                GlassToast.show(
+                  context,
+                  '正在破蜡收录，请稍候片刻再离开',
+                  theme: theme,
+                  icon: Icons.hourglass_top_rounded,
+                );
+                return;
+              }
               if (ModalRoute.of(context)?.isCurrent == true) {
                 Navigator.of(context).pop(false);
               }
@@ -724,6 +817,48 @@ class _WaxEnvelopeUnsealPageState extends State<WaxEnvelopeUnsealPage> {
               ],
             ),
           ),
+          if (_inspect != null && !_inspect!.isFailure) ...<Widget>[
+            const SizedBox(width: 6),
+            Semantics(
+              button: true,
+              enabled: !_busy,
+              label: '重新选择火漆信封文件',
+              child: SpringPressable(
+                key: const Key('wax_unseal_repick_file_btn'),
+                onTap: _busy ? null : () => _inspectEnvelope(),
+                borderRadius: 999,
+                rippleColor: pack.accent,
+                child: ConstrainedBox(
+                  constraints: const BoxConstraints(minHeight: 40),
+                  child: Center(
+                    widthFactor: 1.0,
+                    child: Container(
+                      padding: const EdgeInsets.symmetric(
+                        horizontal: 10,
+                        vertical: 6,
+                      ),
+                      decoration: BoxDecoration(
+                        color: pack.cardSurface,
+                        borderRadius: BorderRadius.circular(999),
+                        border: Border.all(
+                          color: pack.cardBorder,
+                          width: 0.6,
+                        ),
+                      ),
+                      child: Text(
+                        '重选文件',
+                        style: ThemeTypography.metaStyle(
+                          color: _busy ? pack.textSecondary : pack.textPrimary,
+                          fontSize: 11.5,
+                          fontWeight: FontWeight.w600,
+                        ),
+                      ),
+                    ),
+                  ),
+                ),
+              ),
+            ),
+          ],
         ],
       ),
     );
@@ -867,6 +1002,9 @@ class _WaxEnvelopeUnsealPageState extends State<WaxEnvelopeUnsealPage> {
               ).copyWith(letterSpacing: 2.0),
               decoration: InputDecoration(
                 border: InputBorder.none,
+                enabledBorder: InputBorder.none,
+                focusedBorder: InputBorder.none,
+                disabledBorder: InputBorder.none,
                 counterText: '',
                 hintText: '输入 TA 告诉你的封缄口令',
                 hintStyle: ThemeTypography.metaStyle(
@@ -879,18 +1017,26 @@ class _WaxEnvelopeUnsealPageState extends State<WaxEnvelopeUnsealPage> {
           const SizedBox(height: 14),
           SpringPressable(
             key: const Key('wax_unseal_unlock_btn'),
-            onTap: _busy ? null : _unlockWithPassphrase,
+            onTap: (_busy || _cooldownRemainingSeconds > 0)
+                ? null
+                : _unlockWithPassphrase,
             borderRadius: 999,
             rippleColor: pack.accent,
             child: Container(
               padding: const EdgeInsets.symmetric(vertical: 13),
               decoration: BoxDecoration(
-                color: theme.controlActiveBg,
+                color: _cooldownRemainingSeconds > 0
+                    ? theme.controlActiveBg.withValues(alpha: 0.48)
+                    : theme.controlActiveBg,
                 borderRadius: BorderRadius.circular(999),
               ),
               alignment: Alignment.center,
               child: Text(
-                _busy ? '校验口令中…' : '校验口令并拆封',
+                _busy
+                    ? '校验口令中…'
+                    : (_cooldownRemainingSeconds > 0
+                          ? '请等待 ${_cooldownRemainingSeconds}s 后重试'
+                          : '校验口令并拆封'),
                 style: ThemeTypography.bodyStyle(
                   color: theme.controlActiveFg,
                   fontSize: 14,
@@ -1074,45 +1220,54 @@ class _WaxEnvelopeUnsealPageState extends State<WaxEnvelopeUnsealPage> {
             ),
             if (_targetMode == _AlbumImportTargetMode.mergeExisting) ...<Widget>[
               const SizedBox(height: 8),
-              Wrap(
-                spacing: 6,
-                runSpacing: 6,
-                children: albums.take(8).map((album) {
-                  final active = _mergeAlbumId == album.albumId;
-                  return SpringPressable(
-                    key: Key('wax_unseal_merge_target_${album.albumId}'),
-                    onTap: () => setState(() => _mergeAlbumId = album.albumId),
-                    borderRadius: 999,
-                    rippleColor: pack.accent,
-                    child: Container(
-                      padding: const EdgeInsets.symmetric(
-                        horizontal: 10,
-                        vertical: 6,
-                      ),
-                      decoration: BoxDecoration(
-                        color: active ? theme.controlActiveBg : pack.canvasBase,
-                        borderRadius: BorderRadius.circular(999),
-                        border: Border.all(
-                          color: active
-                              ? theme.controlActiveBg
-                              : pack.cardBorder,
-                          width: 0.6,
+              ConstrainedBox(
+                constraints: const BoxConstraints(maxHeight: 168),
+                child: SingleChildScrollView(
+                  physics: const BouncingScrollPhysics(),
+                  child: Wrap(
+                    spacing: 6,
+                    runSpacing: 6,
+                    children: albums.map((album) {
+                      final active = _mergeAlbumId == album.albumId;
+                      return SpringPressable(
+                        key: Key('wax_unseal_merge_target_${album.albumId}'),
+                        onTap: () =>
+                            setState(() => _mergeAlbumId = album.albumId),
+                        borderRadius: 999,
+                        rippleColor: pack.accent,
+                        child: Container(
+                          padding: const EdgeInsets.symmetric(
+                            horizontal: 10,
+                            vertical: 6,
+                          ),
+                          decoration: BoxDecoration(
+                            color: active
+                                ? theme.controlActiveBg
+                                : pack.canvasBase,
+                            borderRadius: BorderRadius.circular(999),
+                            border: Border.all(
+                              color: active
+                                  ? theme.controlActiveBg
+                                  : pack.cardBorder,
+                              width: 0.6,
+                            ),
+                          ),
+                          child: Text(
+                            album.title,
+                            maxLines: 1,
+                            overflow: TextOverflow.ellipsis,
+                            style: ThemeTypography.metaStyle(
+                              color: active
+                                  ? theme.controlActiveFg
+                                  : pack.textPrimary,
+                              fontSize: 11.5,
+                            ),
+                          ),
                         ),
-                      ),
-                      child: Text(
-                        album.title,
-                        maxLines: 1,
-                        overflow: TextOverflow.ellipsis,
-                        style: ThemeTypography.metaStyle(
-                          color: active
-                              ? theme.controlActiveFg
-                              : pack.textPrimary,
-                          fontSize: 11.5,
-                        ),
-                      ),
-                    ),
-                  );
-                }).toList(),
+                      );
+                    }).toList(),
+                  ),
+                ),
               ),
             ],
           ],

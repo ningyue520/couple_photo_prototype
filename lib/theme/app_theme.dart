@@ -187,11 +187,10 @@ class AppTheme {
       inputDecorationTheme: InputDecorationTheme(
         hintStyle: TextStyle(color: effectiveSecondaryText),
         labelStyle: TextStyle(color: effectiveSecondaryText),
-        enabledBorder: UnderlineInputBorder(
+        // 仅保留轻量默认 border，绝不在主题层覆写 enabledBorder/focusedBorder，
+        // 确保局部声明的 InputBorder.none 或 OutlineInputBorder 在全站 100% 生效不被下划线顶出。
+        border: UnderlineInputBorder(
           borderSide: BorderSide(color: effectiveBorder, width: 0.8),
-        ),
-        focusedBorder: UnderlineInputBorder(
-          borderSide: BorderSide(color: effectiveAccent, width: 1.2),
         ),
       ),
       dialogTheme: DialogThemeData(

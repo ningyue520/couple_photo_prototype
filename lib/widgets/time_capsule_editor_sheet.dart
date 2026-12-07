@@ -10,10 +10,13 @@ import '../config/test_lab_flags.dart';
 import '../models/time_capsule_model.dart';
 import '../models/voice_note_model.dart';
 import '../models/wax_envelope_model.dart';
+import '../pages/time_capsules_page.dart'
+    show CoupleCapsuleDeliveryStatus, deliverTimeCapsuleToCoupleSpace;
 import '../services/album_library_store.dart';
 import '../services/haptics_service.dart';
 import '../services/rituals_store.dart';
 import '../services/sound_service.dart';
+import '../services/sync/couple_space_store.dart';
 import '../services/voice_note_service.dart';
 import '../services/wax_envelope_service.dart';
 import '../theme/app_motion.dart';
@@ -28,29 +31,55 @@ import 'lazy_layout_helpers.dart';
 import 'pure_switch.dart';
 import 'spring_pressable.dart';
 import 'voice_note_bar.dart';
+import 'wax_delivery_glow_dialog.dart';
 import 'wax_envelope_reveal_dialog.dart';
 
-/// 弹出「写一封火漆时光胶囊信」阳光桌面纯色面板（V11.5 零门槛重构）：
+/// 月末日期安全进位钳制：如 8/31 + 6 月 -> 次年 2/28（闰年 2/29），闰年 2/29 + 1 年 -> 2/28，
+/// 杜绝 `DateTime(y, m + 6, 31)` 静默溢出到 3 月初。
+DateTime addMonthsClamped(DateTime base, int monthsToAdd) {
+  final int totalMonths = (base.year * 12 + (base.month - 1)) + monthsToAdd;
+  final int targetYear = totalMonths ~/ 12;
+  final int targetMonth = (totalMonths % 12) + 1;
+  final int maxDay = DateTime(targetYear, targetMonth + 1, 0).day;
+  final int clampedDay = math.min(base.day, maxDay);
+  return DateTime(
+    targetYear,
+    targetMonth,
+    clampedDay,
+    base.hour,
+    base.minute,
+    base.second,
+    base.millisecond,
+    base.microsecond,
+  );
+}
+
+/// 弹出「写一封火漆时光胶囊信」阳光桌面纯色面板（V11.7 全链路加固）：
 /// - 首屏聚焦「正文 + 启封时间」两大核心，标题 / 附照片 / 留声 / 火漆样式收进底部轻图标按需展开；
 /// - 附照片支持浏览图库全部公开照片（解除 24 张硬限，严格隔离回收站与暗室）；
-/// - 轻点「封存时光信」即可直接封存并自动播放 0.8s 压蜡丝滑动效，同时保留长按蓄力兼容；
-/// - 已配对双人默认自动加密投递，彻底隐藏 `.withyou-capsule` 技术后缀。
+/// - 轻点「封存时光信」播放 0.8s 压蜡丝滑动效并进入「确认封蜡投递」前置核对卡，支持「再检查一下」返回修改；
+/// - 已配对双人在确认卡内原子完成本地封存与加密投递，离线态同时保留火漆包导出选项。
 Future<TimeCapsuleEntry?> showTimeCapsuleEditorSheet(
   BuildContext context, {
   required AdaptivePhotoTheme theme,
   required AlbumLibraryStore libraryStore,
   required RitualsStore ritualsStore,
   WaxEnvelopeService? envelopeService,
+  CoupleSpaceStore? coupleSpaceStore,
   bool isPaired = false,
   String? partnerName,
+  bool confirmBeforeSeal = true,
+  ValueChanged<CoupleCapsuleDeliveryStatus>? onCoupleDeliveryStatus,
 }) {
   V3HapticsBridge.trigger('light_tap');
+  final ValueNotifier<bool> dismissibleNotifier = ValueNotifier<bool>(true);
   return showGalleryModalSheet<TimeCapsuleEntry>(
     context: context,
     theme: theme,
     showDragHandle: false,
     contentPadding: EdgeInsets.zero,
     maxHeightFactor: 0.90,
+    dismissibleListenable: dismissibleNotifier,
     presentation: GallerySheetPresentation.dialog,
     themeListenable: libraryStore,
     themeResolver: () => AdaptivePhotoTheme.fromGalleryTheme(
@@ -63,10 +92,14 @@ Future<TimeCapsuleEntry?> showTimeCapsuleEditorSheet(
       libraryStore: libraryStore,
       ritualsStore: ritualsStore,
       envelopeService: envelopeService ?? WaxEnvelopeService.instance,
-      isPaired: isPaired,
-      partnerName: partnerName,
+      coupleSpaceStore: coupleSpaceStore,
+      isPaired: isPaired || (coupleSpaceStore?.isPaired == true),
+      partnerName: partnerName ?? coupleSpaceStore?.space.partner?.displayName,
+      confirmBeforeSeal: confirmBeforeSeal,
+      dismissibleNotifier: dismissibleNotifier,
+      onCoupleDeliveryStatus: onCoupleDeliveryStatus,
     ),
-  );
+  ).whenComplete(dismissibleNotifier.dispose);
 }
 
 class _UnlockPresetOption {
@@ -89,19 +122,21 @@ class _UnlockPresetOption {
       return now.add(relativeDuration!);
     }
     if (monthsOffset != null) {
+      final target = addMonthsClamped(now, monthsOffset!);
       return DateTime(
-        now.year,
-        now.month + monthsOffset!,
-        now.day,
+        target.year,
+        target.month,
+        target.day,
         now.hour,
         now.minute,
       );
     }
     if (yearsOffset != null) {
+      final target = addMonthsClamped(now, yearsOffset! * 12);
       return DateTime(
-        now.year + yearsOffset!,
-        now.month,
-        now.day,
+        target.year,
+        target.month,
+        target.day,
         now.hour,
         now.minute,
       );
@@ -120,7 +155,11 @@ class _TimeCapsuleEditorSheetBody extends StatefulWidget {
     required this.ritualsStore,
     required this.envelopeService,
     required this.isPaired,
+    this.coupleSpaceStore,
     this.partnerName,
+    this.confirmBeforeSeal = true,
+    this.dismissibleNotifier,
+    this.onCoupleDeliveryStatus,
   });
 
   final BuildContext hostContext;
@@ -128,8 +167,12 @@ class _TimeCapsuleEditorSheetBody extends StatefulWidget {
   final AlbumLibraryStore libraryStore;
   final RitualsStore ritualsStore;
   final WaxEnvelopeService envelopeService;
+  final CoupleSpaceStore? coupleSpaceStore;
   final bool isPaired;
   final String? partnerName;
+  final bool confirmBeforeSeal;
+  final ValueNotifier<bool>? dismissibleNotifier;
+  final ValueChanged<CoupleCapsuleDeliveryStatus>? onCoupleDeliveryStatus;
 
   @override
   State<_TimeCapsuleEditorSheetBody> createState() =>
@@ -232,6 +275,8 @@ class _TimeCapsuleEditorSheetBodyState
   final List<String> _selectedPhotoPaths = <String>[];
   VoiceNoteAttachment? _voiceNote;
   _CapsuleExtraPanel? _activePanel;
+  bool _voicePanelEverOpened = false;
+  bool _hasTitleText = false;
   bool _exportForPartner = false;
   bool _autoSealing = false;
   bool _submitting = false;
@@ -240,25 +285,74 @@ class _TimeCapsuleEditorSheetBodyState
   Timer? _chargeHapticTimer;
   Timer? _commitDelayTimer;
 
+  AdaptivePhotoTheme get _activeTheme =>
+      GalleryModalSheetScope.themeOf(context) ?? widget.theme;
+
+  bool get _isPairedOffline =>
+      widget.isPaired &&
+      widget.coupleSpaceStore != null &&
+      !widget.coupleSpaceStore!.hasLiveConnectedPeer;
+
+  /// 单人模式以及「已配对但伴侣当前离线」时，均保留火漆包导出选项。
+  bool get _showOfflineShareOption => !widget.isPaired || _isPairedOffline;
+
+  bool get _isRecordingForThisEditor {
+    final rec = VoiceNoteService.instance.recordStateNotifier.value;
+    return rec.isRecording && rec.activeTargetKey == _voiceTargetKey;
+  }
+
+  bool get _isSheetLocked =>
+      _submitting ||
+      _sealedDone ||
+      _autoSealing ||
+      _sealCtrl.isAnimating ||
+      _sealCtrl.value > 0.0 ||
+      _isRecordingForThisEditor;
+
+  void _syncDismissible() {
+    final notifier = widget.dismissibleNotifier;
+    if (notifier == null) return;
+    final canDismiss = !_isSheetLocked;
+    if (notifier.value != canDismiss) {
+      notifier.value = canDismiss;
+    }
+  }
+
+  void _onTitleChanged() {
+    final nextHasTitle = _titleCtrl.text.trim().isNotEmpty;
+    if (nextHasTitle != _hasTitleText && mounted) {
+      setState(() => _hasTitleText = nextHasTitle);
+    }
+  }
+
+  void _onRecordStateChanged() {
+    _syncDismissible();
+    if (mounted) {
+      setState(() {});
+    }
+  }
+
   @override
   void initState() {
     super.initState();
     final now = DateTime.now();
     _voiceTargetKey = 'capsule_draft_${now.microsecondsSinceEpoch}';
+    final oneYearLater = addMonthsClamped(now, 12);
     _unlockDateTime = DateTime(
-      now.year + 1,
-      now.month,
-      now.day,
+      oneYearLater.year,
+      oneYearLater.month,
+      oneYearLater.day,
       now.hour,
       now.minute,
     );
-    _titleCtrl = TextEditingController();
+    _titleCtrl = TextEditingController()..addListener(_onTitleChanged);
     _bodyCtrl = TextEditingController();
     _senderCtrl = TextEditingController(
       text: CoupleLabelParser.primarySender(widget.libraryStore.coupleLabel),
     );
     _passphraseCtrl = TextEditingController();
     _sealCtrl = AnimationController(vsync: this, duration: _sealHoldDuration)
+      ..addListener(_syncDismissible)
       ..addStatusListener(_onSealStatus);
     _sealBloomCtrl = AnimationController(
       vsync: this,
@@ -268,6 +362,9 @@ class _TimeCapsuleEditorSheetBodyState
       _sealCtrl,
       _sealBloomCtrl,
     ]);
+    VoiceNoteService.instance.recordStateNotifier.addListener(
+      _onRecordStateChanged,
+    );
 
     final rng = math.Random(1314520);
     _pressDust = List<_PressDustParticle>.generate(16, (i) {
@@ -282,6 +379,9 @@ class _TimeCapsuleEditorSheetBodyState
 
   @override
   void dispose() {
+    VoiceNoteService.instance.recordStateNotifier.removeListener(
+      _onRecordStateChanged,
+    );
     final voiceService = VoiceNoteService.instance;
     if (voiceService.recordStateNotifier.value.isRecording &&
         voiceService.recordStateNotifier.value.activeTargetKey ==
@@ -297,9 +397,11 @@ class _TimeCapsuleEditorSheetBodyState
     }
     _chargeHapticTimer?.cancel();
     _commitDelayTimer?.cancel();
+    _sealCtrl.removeListener(_syncDismissible);
     _sealCtrl.removeStatusListener(_onSealStatus);
     _sealCtrl.dispose();
     _sealBloomCtrl.dispose();
+    _titleCtrl.removeListener(_onTitleChanged);
     _titleCtrl.dispose();
     _bodyCtrl.dispose();
     _senderCtrl.dispose();
@@ -423,19 +525,81 @@ class _TimeCapsuleEditorSheetBodyState
     }
   }
 
+  List<WaxDeliveryDetailRow> _buildCapsuleDeliveryDetails({
+    required int photoCount,
+    required bool hasVoiceNote,
+    required bool exportedWithPassphrase,
+  }) {
+    final String partnerDisplay =
+        (widget.partnerName != null && widget.partnerName!.trim().isNotEmpty)
+        ? widget.partnerName!.trim()
+        : CoupleLabelParser.parse(widget.libraryStore.coupleLabel).partnerName;
+    final List<String> contentParts = <String>['1 封长信'];
+    if (photoCount > 0) {
+      contentParts.add('$photoCount 张合影');
+    }
+    if (hasVoiceNote) {
+      contentParts.add('1 段留声');
+    }
+    final String encryption = widget.isPaired
+        ? '双人端到端私密加密'
+        : (exportedWithPassphrase ? '封缄口令私密加密' : '本地私密火漆封存');
+    return <WaxDeliveryDetailRow>[
+      WaxDeliveryDetailRow(
+        label: '收件人',
+        value: widget.isPaired ? '$partnerDisplay · 双人空间' : '时光胶囊珍藏馆',
+      ),
+      WaxDeliveryDetailRow(
+        label: '胶囊内容',
+        value: contentParts.join(' · '),
+      ),
+      WaxDeliveryDetailRow(
+        label: '保护方式',
+        value: encryption,
+      ),
+      WaxDeliveryDetailRow(
+        label: '启封前状态',
+        value: widget.isPaired ? '双方不可提前窥看' : '到期前不可提前窥看',
+      ),
+    ];
+  }
+
+  List<String> _resolvePackableSelectedPhotos() {
+    final resolved = <String>[];
+    for (final raw in _selectedPhotoPaths) {
+      final trimmed = raw.trim();
+      if (!_isPublicSafePath(trimmed)) continue;
+      final blobKey = PhotoImageProviders.extractSyncBlobKey(trimmed);
+      if (blobKey != null) {
+        final cached = PhotoImageProviders.cachedSyncBlobPath(
+          blobKey,
+          preferOriginal: true,
+        );
+        resolved.add(
+          (cached != null && cached.trim().isNotEmpty) ? cached.trim() : trimmed,
+        );
+      } else {
+        resolved.add(trimmed);
+      }
+    }
+    return List<String>.unmodifiable(resolved);
+  }
+
   Future<void> _commitCapsule() async {
     if (_submitting) return;
     final now = DateTime.now();
     final targetUnlock = _resolveEffectiveUnlockDateTime(now);
     if (!targetUnlock.isAfter(now)) {
       _sealedDone = false;
+      _autoSealing = false;
       _sealCtrl.reset();
       _sealBloomCtrl.reset();
+      _syncDismissible();
       if (mounted) {
         GlassToast.show(
           context,
           '请选择一个未来的解封时刻',
-          theme: widget.theme,
+          theme: _activeTheme,
           icon: Icons.schedule_rounded,
         );
       }
@@ -443,8 +607,10 @@ class _TimeCapsuleEditorSheetBodyState
     }
 
     setState(() => _submitting = true);
+    _syncDismissible();
     try {
       unawaited(VoiceNoteService.instance.stopPlayback());
+      final AdaptivePhotoTheme activeTheme = _activeTheme;
       final rawTitle = _titleCtrl.text.trim();
       final body = _bodyCtrl.text.trim();
       final title = rawTitle.isNotEmpty ? rawTitle : _deriveAutoTitle(body);
@@ -452,91 +618,197 @@ class _TimeCapsuleEditorSheetBodyState
       final sender = rawSender.isEmpty
           ? CoupleLabelParser.primarySender(widget.libraryStore.coupleLabel)
           : rawSender;
-      final VoiceNoteAttachment? resolvedVoiceNote =
-          _voiceNote == null
+      final VoiceNoteAttachment? resolvedVoiceNote = _voiceNote == null
           ? null
           : (_voiceNote!.authorLabel.trim().isEmpty
                 ? _voiceNote!.copyWith(authorLabel: sender)
                 : _voiceNote);
-      final entry = await widget.ritualsStore.addTimeCapsule(
-        title: title,
-        body: body,
-        unlockAt: targetUnlock,
-        sealStyle: _sealStyle,
-        senderLabel: sender,
-        attachedPhotoPaths: _selectedPhotoPaths,
-        linkedAnniversaryTitle: _linkedAnniversaryTitle,
-        voiceNote: resolvedVoiceNote,
-        createdAt: now,
-        libraryStore: widget.libraryStore,
-      );
-      _committed = true;
-
-      if (!widget.isPaired && _exportForPartner) {
-        try {
-          final pass = _passphraseCtrl.text.trim();
-          final exportRes = await widget.envelopeService.exportTimeCapsule(
-            capsulePayloadJson: jsonEncode(entry.toJson()),
-            photoPaths: entry.attachedPhotoPaths,
-            voiceNote: entry.voiceNote,
-            greeting:
-                '一封封存至 ${TimeCapsuleEntry.formatDotDateTime(entry.unlockAtMs)} 的时光胶囊信',
-            senderLabel: sender,
-            themeId: widget.libraryStore.effectiveGalleryTheme().storageValue,
-            unlockAtMs: entry.unlockAtMs,
-            sealStyle: entry.sealStyle.storageKey,
-            passphrase: pass.isEmpty ? null : pass,
-            deliveryMode: WaxEnvelopeDeliveryMode.share,
+      final String pass = _passphraseCtrl.text.trim();
+      final bool wantOfflineExport =
+          _showOfflineShareOption && _exportForPartner;
+      final bool exportedWithPassphrase = wantOfflineExport && pass.isNotEmpty;
+      final List<WaxDeliveryDetailRow> deliveryDetails =
+          _buildCapsuleDeliveryDetails(
+            photoCount: _selectedPhotoPaths.length,
+            hasVoiceNote: resolvedVoiceNote != null,
+            exportedWithPassphrase: exportedWithPassphrase,
           );
-          if (!exportRes.isOk && !exportRes.isCancelled && mounted) {
-            GlassToast.show(
-              widget.hostContext.mounted ? widget.hostContext : context,
-              '已本地封存，可在列表点「寄给 TA」重新分享',
-              theme: widget.theme,
-              icon: Icons.info_outline_rounded,
+      final String subtitle = widget.isPaired
+          ? (_isPairedOffline
+                ? '伴侣暂未连线，封存后连线即自动加密送达'
+                : '加密封存后将送达伴侣的同框信箱')
+          : '火漆封存后将安放于时光胶囊珍藏馆';
+      final String deliveredHint = widget.isPaired
+          ? (_isPairedOffline ? '已安全封存，连线后自动送达' : '已安全封存送达')
+          : '已安全封存珍藏';
+      final String heroDate = TimeCapsuleEntry.formatDotDate(
+        targetUnlock.millisecondsSinceEpoch,
+      );
+      final String heroTime = TimeCapsuleEntry.formatHourMinute(targetUnlock);
+
+      TimeCapsuleEntry? createdEntry;
+      CoupleCapsuleDeliveryStatus? deliveryStatus;
+
+      Future<bool> persistAndDeliver() async {
+        createdEntry ??= await widget.ritualsStore.addTimeCapsule(
+          title: title,
+          body: body,
+          unlockAt: targetUnlock,
+          sealStyle: _sealStyle,
+          senderLabel: sender,
+          attachedPhotoPaths: _selectedPhotoPaths,
+          linkedAnniversaryTitle: _linkedAnniversaryTitle,
+          voiceNote: resolvedVoiceNote,
+          createdAt: now,
+          libraryStore: widget.libraryStore,
+        );
+        _committed = true;
+        final entry = createdEntry!;
+
+        if (widget.coupleSpaceStore != null &&
+            widget.coupleSpaceStore!.isPaired) {
+          deliveryStatus = await deliverTimeCapsuleToCoupleSpace(
+            capsule: entry,
+            coupleSpaceStore: widget.coupleSpaceStore,
+            libraryStore: widget.libraryStore,
+          );
+          widget.onCoupleDeliveryStatus?.call(deliveryStatus!);
+        } else {
+          deliveryStatus = CoupleCapsuleDeliveryStatus.localOnly;
+          widget.onCoupleDeliveryStatus?.call(deliveryStatus!);
+        }
+
+        if (wantOfflineExport) {
+          try {
+            final packablePhotos = _resolvePackableSelectedPhotos();
+            final exportEntry = packablePhotos.isEmpty
+                ? entry
+                : entry.copyWith(attachedPhotoPaths: packablePhotos);
+            final exportRes = await widget.envelopeService.exportTimeCapsule(
+              capsulePayloadJson: jsonEncode(exportEntry.toJson()),
+              photoPaths: packablePhotos,
+              voiceNote: entry.voiceNote,
+              greeting:
+                  '一封封存至 ${TimeCapsuleEntry.formatDotDateTime(entry.unlockAtMs)} 的时光胶囊信',
+              senderLabel: sender,
+              themeId: widget.libraryStore.effectiveGalleryTheme().storageValue,
+              unlockAtMs: entry.unlockAtMs,
+              sealStyle: entry.sealStyle.storageKey,
+              passphrase: pass.isEmpty ? null : pass,
+              deliveryMode: WaxEnvelopeDeliveryMode.share,
             );
+            if (!exportRes.isOk && !exportRes.isCancelled && mounted) {
+              GlassToast.show(
+                widget.hostContext.mounted ? widget.hostContext : context,
+                '已本地封存，可在列表点「寄给 TA」重新分享',
+                theme: activeTheme,
+                icon: Icons.info_outline_rounded,
+              );
+            }
+          } catch (_) {
+            if (mounted) {
+              GlassToast.show(
+                widget.hostContext.mounted ? widget.hostContext : context,
+                '已本地封存，可在列表点「寄给 TA」重新分享',
+                theme: activeTheme,
+                icon: Icons.info_outline_rounded,
+              );
+            }
           }
-        } catch (_) {
-          if (mounted) {
-            GlassToast.show(
-              widget.hostContext.mounted ? widget.hostContext : context,
-              '已本地封存，可在列表点「寄给 TA」重新分享',
-              theme: widget.theme,
-              icon: Icons.info_outline_rounded,
-            );
+        }
+
+        // 若双人远端加密投递失败，不显示假绿勾，返回 false 交由宿主给出明确提示。
+        return deliveryStatus != CoupleCapsuleDeliveryStatus.failed;
+      }
+
+      if (widget.confirmBeforeSeal) {
+        final bool confirmed = await showWaxDeliveryGlowDialog(
+          context,
+          theme: activeTheme,
+          title: '确认封蜡投递',
+          subtitle: subtitle,
+          heroLabel: '时光胶囊启封日',
+          heroValue: heroDate,
+          heroSubValue: heroTime,
+          sealStyle: _sealStyle,
+          details: deliveryDetails,
+          deliveredHint: deliveredHint,
+          deliveryDuration: const Duration(milliseconds: 780),
+          autoConfirm: false,
+          onConfirm: persistAndDeliver,
+        );
+        if (!mounted) return;
+        // 若本地胶囊已安全落盘但远端投递失败，直接退出并由宿主弹明确提醒，不滞留编辑页导致重复建信。
+        if (!confirmed &&
+            createdEntry != null &&
+            deliveryStatus == CoupleCapsuleDeliveryStatus.failed) {
+          if (ModalRoute.of(context)?.isCurrent == true) {
+            Navigator.of(context).pop(createdEntry);
           }
+          return;
+        }
+        if (!confirmed || createdEntry == null) {
+          _sealedDone = false;
+          _autoSealing = false;
+          _sealCtrl.reset();
+          _sealBloomCtrl.reset();
+          _syncDismissible();
+          return;
+        }
+      } else {
+        final ok = await persistAndDeliver();
+        if (!mounted) return;
+        if (ok) {
+          await showWaxDeliveryGlowDialog(
+            context,
+            theme: activeTheme,
+            title: '确认封蜡投递',
+            subtitle: subtitle,
+            heroLabel: '时光胶囊启封日',
+            heroValue: heroDate,
+            heroSubValue: heroTime,
+            sealStyle: _sealStyle,
+            details: deliveryDetails,
+            deliveredHint: deliveredHint,
+            deliveryDuration: const Duration(milliseconds: 780),
+            autoConfirm: true,
+          );
         }
       }
 
       if (!mounted) return;
       if (ModalRoute.of(context)?.isCurrent == true) {
-        Navigator.of(context).pop(entry);
+        Navigator.of(context).pop(createdEntry);
       }
     } catch (_) {
       _sealedDone = false;
+      _autoSealing = false;
       _sealCtrl.reset();
       _sealBloomCtrl.reset();
+      _syncDismissible();
       if (mounted) {
         GlassToast.show(
           context,
           '封存时光胶囊失败，请稍后重试',
-          theme: widget.theme,
+          theme: _activeTheme,
           icon: Icons.error_outline_rounded,
         );
       }
     } finally {
-      if (mounted) setState(() => _submitting = false);
+      if (mounted) {
+        setState(() => _submitting = false);
+        _syncDismissible();
+      }
     }
   }
 
   bool _validateBeforeSeal() {
-    final recState = VoiceNoteService.instance.recordStateNotifier.value;
-    if (recState.isRecording && recState.activeTargetKey == _voiceTargetKey) {
+    if (_isRecordingForThisEditor) {
       V3HapticsBridge.trigger('light_tap');
       GlassToast.show(
         context,
         '请先完成或取消伴信留声录制',
-        theme: widget.theme,
+        theme: _activeTheme,
         icon: Icons.mic_none_rounded,
       );
       return false;
@@ -546,8 +818,22 @@ class _TimeCapsuleEditorSheetBodyState
       GlassToast.show(
         context,
         '写下几句想对未来的我们说的话吧',
-        theme: widget.theme,
+        theme: _activeTheme,
         icon: Icons.edit_note_rounded,
+      );
+      return false;
+    }
+    final pass = _passphraseCtrl.text.trim();
+    if (_showOfflineShareOption &&
+        _exportForPartner &&
+        pass.isNotEmpty &&
+        (pass.length < 4 || pass.length > 12)) {
+      V3HapticsBridge.trigger('light_tap');
+      GlassToast.show(
+        context,
+        '拆信口令需为 4–12 位，或留空直接封存',
+        theme: _activeTheme,
+        icon: Icons.lock_outline_rounded,
       );
       return false;
     }
@@ -558,12 +844,46 @@ class _TimeCapsuleEditorSheetBodyState
       GlassToast.show(
         context,
         '请选择一个未来的解封时刻',
-        theme: widget.theme,
+        theme: _activeTheme,
         icon: Icons.schedule_rounded,
       );
       return false;
     }
     return true;
+  }
+
+  void _toggleExtraPanel(_CapsuleExtraPanel panel) {
+    if (_isRecordingForThisEditor && panel != _CapsuleExtraPanel.voice) {
+      V3HapticsBridge.trigger('light_tap');
+      GlassToast.show(
+        context,
+        '正在录制伴信留声，请先完成或取消录音',
+        theme: _activeTheme,
+        icon: Icons.mic_none_rounded,
+      );
+      return;
+    }
+    if (_isRecordingForThisEditor && _activePanel == _CapsuleExtraPanel.voice) {
+      V3HapticsBridge.trigger('light_tap');
+      GlassToast.show(
+        context,
+        '正在录制伴信留声，请先完成或取消录音',
+        theme: _activeTheme,
+        icon: Icons.mic_none_rounded,
+      );
+      return;
+    }
+    V3HapticsBridge.trigger('light_tap');
+    setState(() {
+      if (_activePanel == panel) {
+        _activePanel = null;
+      } else {
+        _activePanel = panel;
+        if (panel == _CapsuleExtraPanel.voice) {
+          _voicePanelEverOpened = true;
+        }
+      }
+    });
   }
 
   void _startSealAnimation() {
@@ -623,15 +943,21 @@ class _TimeCapsuleEditorSheetBodyState
   /// 弹出一体化阳光桌面极净纯色「日期 + 时:分」精密机械滚轮面板。
   Future<void> _openUnifiedWheelDateTimePicker() async {
     V3HapticsBridge.trigger('light_tap');
+    final activeTheme = _activeTheme;
     final picked = await showGalleryModalSheet<DateTime>(
       context: context,
-      theme: widget.theme,
+      theme: activeTheme,
       showDragHandle: false,
       contentPadding: EdgeInsets.zero,
       maxHeightFactor: 0.88,
       presentation: GallerySheetPresentation.dialog,
+      themeListenable: widget.libraryStore,
+      themeResolver: () => AdaptivePhotoTheme.fromGalleryTheme(
+        themeId: widget.libraryStore.effectiveGalleryTheme(),
+        ambientTintEnabled: widget.libraryStore.ambientTintEnabled,
+      ),
       builder: (sheetCtx) => _UnifiedMechanicalDateTimeWheelSheet(
-        theme: widget.theme,
+        theme: activeTheme,
         initialDateTime: _unlockDateTime,
       ),
     );
@@ -640,7 +966,7 @@ class _TimeCapsuleEditorSheetBodyState
       GlassToast.show(
         context,
         '该时刻已经过去啦，请挑选一个未来时刻',
-        theme: widget.theme,
+        theme: _activeTheme,
         icon: Icons.schedule_rounded,
       );
       return;
@@ -818,11 +1144,11 @@ class _TimeCapsuleEditorSheetBodyState
                 ),
                 Semantics(
                   button: true,
-                  enabled: !_submitting,
+                  enabled: !_isSheetLocked,
                   excludeSemantics: true,
                   label: '关闭时光胶囊编辑器',
                   child: SpringPressable(
-                    onTap: _submitting
+                    onTap: _isSheetLocked
                         ? null
                         : () {
                             if (ModalRoute.of(context)?.isCurrent != true) {
@@ -886,6 +1212,9 @@ class _TimeCapsuleEditorSheetBodyState
                               isDense: true,
                               counterText: '',
                               border: InputBorder.none,
+                              enabledBorder: InputBorder.none,
+                              focusedBorder: InputBorder.none,
+                              disabledBorder: InputBorder.none,
                               hintText: '写下此刻想对未来的你们说的话、心事或小约定…',
                               hintStyle: ThemeTypography.metaStyle(
                                 color: theme.textSecondary.withValues(
@@ -947,16 +1276,61 @@ class _TimeCapsuleEditorSheetBodyState
                                       9,
                                       0,
                                     );
+                                    String? adjustedHint;
                                     if (!target.isAfter(freshNow)) {
-                                      target = freshNow.add(
-                                        const Duration(minutes: 10),
+                                      final tonight = DateTime(
+                                        freshNow.year,
+                                        freshNow.month,
+                                        freshNow.day,
+                                        20,
+                                        0,
                                       );
+                                      if (tonight.isAfter(freshNow)) {
+                                        target = tonight;
+                                        adjustedHint =
+                                            '今日 09:00 已过，已为你定在今晚 20:00 解封';
+                                      } else if (res.item.repeatYearly) {
+                                        final nextYear = addMonthsClamped(
+                                          target,
+                                          12,
+                                        );
+                                        target = DateTime(
+                                          nextYear.year,
+                                          nextYear.month,
+                                          nextYear.day,
+                                          9,
+                                          0,
+                                        );
+                                        adjustedHint =
+                                            '今日纪念日即将结束，已为你定在明年今日 09:00 解封';
+                                      } else {
+                                        final tomorrow = freshNow.add(
+                                          const Duration(days: 1),
+                                        );
+                                        target = DateTime(
+                                          tomorrow.year,
+                                          tomorrow.month,
+                                          tomorrow.day,
+                                          9,
+                                          0,
+                                        );
+                                        adjustedHint =
+                                            '今日 09:00 已过，已为你顺延至明日 09:00 解封';
+                                      }
                                     }
                                     setState(() {
                                       _unlockDateTime = target;
                                       _selectedPresetId = null;
                                       _linkedAnniversaryTitle = res.item.title;
                                     });
+                                    if (adjustedHint != null) {
+                                      GlassToast.show(
+                                        context,
+                                        adjustedHint,
+                                        theme: theme,
+                                        icon: Icons.event_available_rounded,
+                                      );
+                                    }
                                   },
                                   child: Container(
                                     padding: const EdgeInsets.symmetric(
@@ -998,71 +1372,193 @@ class _TimeCapsuleEditorSheetBodyState
                           ),
                         ],
 
-                        // 已附照片轻预览条（未展开照片面板时也清晰可见所夹拍立得）
+                        // 已附照片轻预览条（未展开照片面板时也清晰可见所夹拍立得，删除热区达 44×44dp）
                         if (_selectedPhotoPaths.isNotEmpty &&
                             _activePanel != _CapsuleExtraPanel.photos) ...<Widget>[
                           const SizedBox(height: 10),
                           SizedBox(
-                            height: 54,
+                            height: 62,
                             child: ListView.separated(
                               scrollDirection: Axis.horizontal,
                               physics: const BouncingScrollPhysics(),
                               itemCount: _selectedPhotoPaths.length,
                               separatorBuilder: (_, _) =>
-                                  const SizedBox(width: 8),
+                                  const SizedBox(width: 6),
                               itemBuilder: (context, idx) {
                                 final path = _selectedPhotoPaths[idx];
                                 final entry = publicPhotoByPath[path];
-                                return Stack(
-                                  children: <Widget>[
-                                    ClipRRect(
-                                      borderRadius: BorderRadius.circular(10),
-                                      child: SizedBox(
-                                        width: 54,
-                                        height: 54,
-                                        child: Image(
-                                          image: PhotoImageProviders.stillForTier(
-                                            path,
-                                            tier: PhotoDecodeTier.microGrid,
-                                            logicalScreenWidth: 80,
-                                            devicePixelRatio: dpr,
-                                            isAnimated:
-                                                entry?.photo.isAnimatedImage ??
-                                                false,
-                                            sha256: entry?.photo.sha256,
+                                return SizedBox(
+                                  width: 62,
+                                  height: 62,
+                                  child: Stack(
+                                    clipBehavior: Clip.none,
+                                    children: <Widget>[
+                                      Positioned(
+                                        left: 0,
+                                        bottom: 0,
+                                        child: ClipRRect(
+                                          borderRadius: BorderRadius.circular(
+                                            10,
                                           ),
-                                          fit: BoxFit.cover,
-                                          errorBuilder: (_, _, _) => ColoredBox(
-                                            color: theme.surfaceSecondary,
-                                          ),
-                                        ),
-                                      ),
-                                    ),
-                                    Positioned(
-                                      top: 2,
-                                      right: 2,
-                                      child: GestureDetector(
-                                        onTap: () => setState(
-                                          () => _selectedPhotoPaths.remove(path),
-                                        ),
-                                        child: Container(
-                                          width: 18,
-                                          height: 18,
-                                          decoration: const BoxDecoration(
-                                            shape: BoxShape.circle,
-                                            color: Color(0x991E1B18),
-                                          ),
-                                          child: const Icon(
-                                            Icons.close_rounded,
-                                            size: 11,
-                                            color: Colors.white,
+                                          child: SizedBox(
+                                            width: 54,
+                                            height: 54,
+                                            child: Image(
+                                              image: PhotoImageProviders
+                                                  .stillForTier(
+                                                path,
+                                                tier: PhotoDecodeTier.microGrid,
+                                                logicalScreenWidth: 80,
+                                                devicePixelRatio: dpr,
+                                                isAnimated:
+                                                    entry?.photo
+                                                        .isAnimatedImage ??
+                                                    false,
+                                                sha256: entry?.photo.sha256,
+                                              ),
+                                              fit: BoxFit.cover,
+                                              errorBuilder: (_, _, _) =>
+                                                  ColoredBox(
+                                                color: theme.surfaceSecondary,
+                                              ),
+                                            ),
                                           ),
                                         ),
                                       ),
-                                    ),
-                                  ],
+                                      Positioned(
+                                        top: -6,
+                                        right: -6,
+                                        child: Semantics(
+                                          button: true,
+                                          label: '移除已选附图',
+                                          child: GestureDetector(
+                                            key: ValueKey<String>(
+                                              'capsule_preview_remove_photo_$idx',
+                                            ),
+                                            behavior: HitTestBehavior.opaque,
+                                            onTap: () => setState(
+                                              () => _selectedPhotoPaths.remove(
+                                                path,
+                                              ),
+                                            ),
+                                            child: SizedBox(
+                                              width: 44,
+                                              height: 44,
+                                              child: Align(
+                                                alignment: Alignment.topRight,
+                                                child: Padding(
+                                                  padding: const EdgeInsets.all(
+                                                    6,
+                                                  ),
+                                                  child: Container(
+                                                    width: 18,
+                                                    height: 18,
+                                                    decoration:
+                                                        const BoxDecoration(
+                                                      shape: BoxShape.circle,
+                                                      color: Color(0xB31E1B18),
+                                                    ),
+                                                    child: const Icon(
+                                                      Icons.close_rounded,
+                                                      size: 11,
+                                                      color: Colors.white,
+                                                    ),
+                                                  ),
+                                                ),
+                                              ),
+                                            ),
+                                          ),
+                                        ),
+                                      ),
+                                    ],
+                                  ),
                                 );
                               },
+                            ),
+                          ),
+                        ],
+
+                        // 已录伴信留声紧凑预览条（收起留声面板后仍清晰可见）
+                        if (_voiceNote != null &&
+                            _activePanel != _CapsuleExtraPanel.voice) ...<Widget>[
+                          const SizedBox(height: 8),
+                          Container(
+                            key: const Key('capsule_editor_voice_preview_chip'),
+                            padding: const EdgeInsets.only(left: 11, right: 2),
+                            decoration: BoxDecoration(
+                              borderRadius: BorderRadius.circular(12),
+                              color: theme.cardSurfaceBg,
+                              border: Border.all(
+                                color: theme.cardBorderColor,
+                                width: theme.cardBorderWidth,
+                              ),
+                            ),
+                            child: Row(
+                              children: <Widget>[
+                                Expanded(
+                                  child: GestureDetector(
+                                    behavior: HitTestBehavior.opaque,
+                                    onTap: () => _toggleExtraPanel(
+                                      _CapsuleExtraPanel.voice,
+                                    ),
+                                    child: Padding(
+                                      padding: const EdgeInsets.symmetric(
+                                        vertical: 10,
+                                      ),
+                                      child: Row(
+                                        children: <Widget>[
+                                          Icon(
+                                            Icons.graphic_eq_rounded,
+                                            size: 15,
+                                            color: theme.accent,
+                                          ),
+                                          const SizedBox(width: 6),
+                                          Expanded(
+                                            child: Text(
+                                              '已录伴信留声 · ${_voiceNote!.formattedDuration}（点此展开试听）',
+                                              maxLines: 1,
+                                              overflow: TextOverflow.ellipsis,
+                                              style: ThemeTypography.metaStyle(
+                                                color: theme.textPrimary,
+                                                fontSize: 11.8,
+                                                fontWeight: FontWeight.w500,
+                                              ),
+                                            ),
+                                          ),
+                                        ],
+                                      ),
+                                    ),
+                                  ),
+                                ),
+                                Semantics(
+                                  button: true,
+                                  label: '删除已录伴信留声',
+                                  child: GestureDetector(
+                                    behavior: HitTestBehavior.opaque,
+                                    onTap: () {
+                                      final prev = _voiceNote;
+                                      setState(() => _voiceNote = null);
+                                      if (prev != null) {
+                                        unawaited(
+                                          VoiceNoteService.instance
+                                              .deleteVoiceFile(
+                                            prev.voiceFileName,
+                                          ),
+                                        );
+                                      }
+                                    },
+                                    child: SizedBox(
+                                      width: 44,
+                                      height: 44,
+                                      child: Icon(
+                                        Icons.close_rounded,
+                                        size: 16,
+                                        color: theme.textSecondary,
+                                      ),
+                                    ),
+                                  ),
+                                ),
+                              ],
                             ),
                           ),
                         ],
@@ -1086,6 +1582,9 @@ class _TimeCapsuleEditorSheetBodyState
                                 isDense: true,
                                 counterText: '',
                                 border: InputBorder.none,
+                                enabledBorder: InputBorder.none,
+                                focusedBorder: InputBorder.none,
+                                disabledBorder: InputBorder.none,
                                 hintText: '可选标题（留空将自动从正文摘取）',
                                 hintStyle: ThemeTypography.metaStyle(
                                   color: theme.textSecondary.withValues(
@@ -1111,6 +1610,9 @@ class _TimeCapsuleEditorSheetBodyState
                                 isDense: true,
                                 counterText: '',
                                 border: InputBorder.none,
+                                enabledBorder: InputBorder.none,
+                                focusedBorder: InputBorder.none,
+                                disabledBorder: InputBorder.none,
                                 prefixText: '署名：',
                                 prefixStyle: ThemeTypography.metaStyle(
                                   color: theme.textSecondary,
@@ -1280,53 +1782,65 @@ class _TimeCapsuleEditorSheetBodyState
                             ),
                         ],
 
-                        // 按需展开面板 3：伴信留声
-                        if (_activePanel == _CapsuleExtraPanel.voice) ...<Widget>[
-                          const SizedBox(height: 12),
-                          Text(
-                            '伴信留声（启封展信后可听）',
-                            maxLines: 1,
-                            overflow: TextOverflow.ellipsis,
-                            style: ThemeTypography.metaStyle(
-                              color: theme.textSecondary,
-                              fontSize: 11.4,
-                              fontWeight: FontWeight.w600,
+                        // 按需展开面板 3：伴信留声（首次展开后用 Offstage 保活，严防切面板掐断销毁录音）
+                        if (_voicePanelEverOpened ||
+                            _activePanel == _CapsuleExtraPanel.voice)
+                          Offstage(
+                            offstage: _activePanel != _CapsuleExtraPanel.voice,
+                            child: Column(
+                              crossAxisAlignment: CrossAxisAlignment.stretch,
+                              mainAxisSize: MainAxisSize.min,
+                              children: <Widget>[
+                                const SizedBox(height: 12),
+                                Text(
+                                  '伴信留声（启封展信后可听）',
+                                  maxLines: 1,
+                                  overflow: TextOverflow.ellipsis,
+                                  style: ThemeTypography.metaStyle(
+                                    color: theme.textSecondary,
+                                    fontSize: 11.4,
+                                    fontWeight: FontWeight.w600,
+                                  ),
+                                ),
+                                const SizedBox(height: 7),
+                                VoiceNoteRecorderPlayerBar(
+                                  key: const Key('capsule_editor_voice_bar'),
+                                  theme: theme,
+                                  targetKey: _voiceTargetKey,
+                                  note: _voiceNote,
+                                  compact: compact,
+                                  authorLabel: _senderCtrl.text.trim(),
+                                  emptyHint: '录一段留声（最长 60 秒）',
+                                  onSaved: (saved) {
+                                    final prev = _voiceNote;
+                                    setState(() => _voiceNote = saved);
+                                    if (prev != null &&
+                                        prev.voiceFileName !=
+                                            saved.voiceFileName) {
+                                      unawaited(
+                                        VoiceNoteService.instance
+                                            .deleteVoiceFile(
+                                          prev.voiceFileName,
+                                        ),
+                                      );
+                                    }
+                                  },
+                                  onDeleted: () {
+                                    final prev = _voiceNote;
+                                    setState(() => _voiceNote = null);
+                                    if (prev != null) {
+                                      unawaited(
+                                        VoiceNoteService.instance
+                                            .deleteVoiceFile(
+                                          prev.voiceFileName,
+                                        ),
+                                      );
+                                    }
+                                  },
+                                ),
+                              ],
                             ),
                           ),
-                          const SizedBox(height: 7),
-                          VoiceNoteRecorderPlayerBar(
-                            key: const Key('capsule_editor_voice_bar'),
-                            theme: theme,
-                            targetKey: _voiceTargetKey,
-                            note: _voiceNote,
-                            compact: compact,
-                            authorLabel: _senderCtrl.text.trim(),
-                            emptyHint: '录一段留声（最长 60 秒）',
-                            onSaved: (saved) {
-                              final prev = _voiceNote;
-                              setState(() => _voiceNote = saved);
-                              if (prev != null &&
-                                  prev.voiceFileName != saved.voiceFileName) {
-                                unawaited(
-                                  VoiceNoteService.instance.deleteVoiceFile(
-                                    prev.voiceFileName,
-                                  ),
-                                );
-                              }
-                            },
-                            onDeleted: () {
-                              final prev = _voiceNote;
-                              setState(() => _voiceNote = null);
-                              if (prev != null) {
-                                unawaited(
-                                  VoiceNoteService.instance.deleteVoiceFile(
-                                    prev.voiceFileName,
-                                  ),
-                                );
-                              }
-                            },
-                          ),
-                        ],
 
                         // 按需展开面板 4：火漆蜡色与印章纹样
                         if (_activePanel == _CapsuleExtraPanel.seal) ...<Widget>[
@@ -1435,8 +1949,8 @@ class _TimeCapsuleEditorSheetBodyState
                           ),
                         ],
 
-                        // 按需展开面板 5（仅未配对单人态可见，彻底隐藏 .withyou-capsule 技术后缀）
-                        if (!widget.isPaired &&
+                        // 按需展开面板 5（单人态及已配对离线态均保留火漆包导出选项，绝不暴露技术后缀）
+                        if (_showOfflineShareOption &&
                             _activePanel == _CapsuleExtraPanel.share) ...<Widget>[
                           const SizedBox(height: 12),
                           Container(
@@ -1462,7 +1976,9 @@ class _TimeCapsuleEditorSheetBodyState
                                             CrossAxisAlignment.start,
                                         children: <Widget>[
                                           Text(
-                                            '封存后顺便打包发给 Ta',
+                                            _isPairedOffline
+                                                ? '伴侣离线 · 同步打包火漆信发给 Ta'
+                                                : '封存后顺便打包发给 Ta',
                                             style: ThemeTypography.bodyStyle(
                                               color: theme.textPrimary,
                                               fontSize: 12.6,
@@ -1494,22 +2010,32 @@ class _TimeCapsuleEditorSheetBodyState
                                 ),
                                 if (_exportForPartner) ...<Widget>[
                                   const SizedBox(height: 8),
-                                  TextField(
-                                    controller: _passphraseCtrl,
-                                    maxLength: 16,
-                                    style: TextStyle(
-                                      color: theme.textPrimary,
-                                      fontSize: 13,
-                                    ),
-                                    decoration: InputDecoration(
-                                      isDense: true,
-                                      counterText: '',
-                                      hintText: '可选 6 位拆信口令（留空则直接封存）',
-                                      hintStyle: ThemeTypography.metaStyle(
-                                        color: theme.textSecondary.withValues(
-                                          alpha: 0.72,
+                                  _buildInputBox(
+                                    theme,
+                                    child: TextField(
+                                      key: const Key(
+                                        'capsule_editor_passphrase_input',
+                                      ),
+                                      controller: _passphraseCtrl,
+                                      maxLength: 12,
+                                      style: TextStyle(
+                                        color: theme.textPrimary,
+                                        fontSize: 13,
+                                      ),
+                                      decoration: InputDecoration(
+                                        isDense: true,
+                                        counterText: '',
+                                        border: InputBorder.none,
+                                        enabledBorder: InputBorder.none,
+                                        focusedBorder: InputBorder.none,
+                                        disabledBorder: InputBorder.none,
+                                        hintText: '可选 4–12 位拆信口令（留空则直接封存）',
+                                        hintStyle: ThemeTypography.metaStyle(
+                                          color: theme.textSecondary.withValues(
+                                            alpha: 0.72,
+                                          ),
+                                          fontSize: 12,
                                         ),
-                                        fontSize: 12,
                                       ),
                                     ),
                                   ),
@@ -1551,110 +2077,88 @@ class _TimeCapsuleEditorSheetBodyState
             ),
             const SizedBox(height: 10),
 
-            // 底部轻图标扩展条：标题 / 附照片 / 留声 / 火漆样式（按需展开，首屏零负担）
+            // 底部轻图标扩展条：标题 / 附照片 / 留声 / 火漆样式（右侧柔雾渐隐暗示可横滑）
             clampResponsiveTextScale(
               context: context,
               maxScale: 1.2,
-              child: SingleChildScrollView(
-                scrollDirection: Axis.horizontal,
-                physics: const BouncingScrollPhysics(),
-                child: Row(
-                  children: <Widget>[
-                    buildToolIconChip(
-                      key: const Key('capsule_tool_title_btn'),
-                      icon: Icons.title_rounded,
-                      label: _titleCtrl.text.trim().isNotEmpty ? '标题 ✓' : '标题',
-                      active: _activePanel == _CapsuleExtraPanel.title,
-                      hasContent: _titleCtrl.text.trim().isNotEmpty,
-                      onTap: () {
-                        V3HapticsBridge.trigger('light_tap');
-                        setState(() {
-                          _activePanel =
-                              _activePanel == _CapsuleExtraPanel.title
-                              ? null
-                              : _CapsuleExtraPanel.title;
-                        });
-                      },
-                    ),
-                    const SizedBox(width: 6),
-                    buildToolIconChip(
-                      key: const Key('capsule_tool_photo_btn'),
-                      icon: Icons.photo_outlined,
-                      label: _selectedPhotoPaths.isNotEmpty
-                          ? '照片 · ${_selectedPhotoPaths.length}'
-                          : '照片',
-                      active: _activePanel == _CapsuleExtraPanel.photos,
-                      hasContent: _selectedPhotoPaths.isNotEmpty,
-                      onTap: () {
-                        V3HapticsBridge.trigger('light_tap');
-                        setState(() {
-                          _activePanel =
-                              _activePanel == _CapsuleExtraPanel.photos
-                              ? null
-                              : _CapsuleExtraPanel.photos;
-                        });
-                      },
-                    ),
-                    const SizedBox(width: 6),
-                    buildToolIconChip(
-                      key: const Key('capsule_tool_voice_btn'),
-                      icon: Icons.mic_none_rounded,
-                      label: _voiceNote != null
-                          ? '留声 · ${_voiceNote!.formattedDuration}'
-                          : '留声',
-                      active: _activePanel == _CapsuleExtraPanel.voice,
-                      hasContent: _voiceNote != null,
-                      onTap: () {
-                        V3HapticsBridge.trigger('light_tap');
-                        setState(() {
-                          _activePanel =
-                              _activePanel == _CapsuleExtraPanel.voice
-                              ? null
-                              : _CapsuleExtraPanel.voice;
-                        });
-                      },
-                    ),
-                    const SizedBox(width: 6),
-                    buildToolIconChip(
-                      key: const Key('capsule_tool_seal_btn'),
-                      icon: Icons.verified_outlined,
-                      label: '火漆',
-                      active: _activePanel == _CapsuleExtraPanel.seal,
-                      hasContent: _sealStyle != WaxSealStyle.amberHearts,
-                      customLeading: WaxSealMedallionWidget(
-                        style: _sealStyle,
-                        size: 16,
+              child: ShaderMask(
+                shaderCallback: (rect) => const LinearGradient(
+                  begin: Alignment.centerLeft,
+                  end: Alignment.centerRight,
+                  colors: <Color>[
+                    Color(0xFF000000),
+                    Color(0xFF000000),
+                    Color(0x00000000),
+                  ],
+                  stops: <double>[0.0, 0.90, 1.0],
+                ).createShader(rect),
+                blendMode: BlendMode.dstIn,
+                child: SingleChildScrollView(
+                  scrollDirection: Axis.horizontal,
+                  physics: const BouncingScrollPhysics(),
+                  padding: const EdgeInsets.only(right: 16),
+                  child: Row(
+                    children: <Widget>[
+                      buildToolIconChip(
+                        key: const Key('capsule_tool_title_btn'),
+                        icon: Icons.title_rounded,
+                        label: _hasTitleText ? '标题 ✓' : '标题',
+                        active: _activePanel == _CapsuleExtraPanel.title,
+                        hasContent: _hasTitleText,
+                        onTap: () =>
+                            _toggleExtraPanel(_CapsuleExtraPanel.title),
                       ),
-                      onTap: () {
-                        V3HapticsBridge.trigger('light_tap');
-                        setState(() {
-                          _activePanel =
-                              _activePanel == _CapsuleExtraPanel.seal
-                              ? null
-                              : _CapsuleExtraPanel.seal;
-                        });
-                      },
-                    ),
-                    if (!widget.isPaired) ...<Widget>[
                       const SizedBox(width: 6),
                       buildToolIconChip(
-                        key: const Key('capsule_tool_share_btn'),
-                        icon: Icons.send_outlined,
-                        label: _exportForPartner ? '打包发 Ta ✓' : '发给 Ta',
-                        active: _activePanel == _CapsuleExtraPanel.share,
-                        hasContent: _exportForPartner,
-                        onTap: () {
-                          V3HapticsBridge.trigger('light_tap');
-                          setState(() {
-                            _activePanel =
-                                _activePanel == _CapsuleExtraPanel.share
-                                ? null
-                                : _CapsuleExtraPanel.share;
-                          });
-                        },
+                        key: const Key('capsule_tool_photo_btn'),
+                        icon: Icons.photo_outlined,
+                        label: _selectedPhotoPaths.isNotEmpty
+                            ? '照片 · ${_selectedPhotoPaths.length}'
+                            : '照片',
+                        active: _activePanel == _CapsuleExtraPanel.photos,
+                        hasContent: _selectedPhotoPaths.isNotEmpty,
+                        onTap: () =>
+                            _toggleExtraPanel(_CapsuleExtraPanel.photos),
                       ),
+                      const SizedBox(width: 6),
+                      buildToolIconChip(
+                        key: const Key('capsule_tool_voice_btn'),
+                        icon: Icons.mic_none_rounded,
+                        label: _voiceNote != null
+                            ? '留声 · ${_voiceNote!.formattedDuration}'
+                            : '留声',
+                        active: _activePanel == _CapsuleExtraPanel.voice,
+                        hasContent: _voiceNote != null,
+                        onTap: () =>
+                            _toggleExtraPanel(_CapsuleExtraPanel.voice),
+                      ),
+                      const SizedBox(width: 6),
+                      buildToolIconChip(
+                        key: const Key('capsule_tool_seal_btn'),
+                        icon: Icons.verified_outlined,
+                        label: '火漆',
+                        active: _activePanel == _CapsuleExtraPanel.seal,
+                        hasContent: _sealStyle != WaxSealStyle.amberHearts,
+                        customLeading: WaxSealMedallionWidget(
+                          style: _sealStyle,
+                          size: 16,
+                        ),
+                        onTap: () => _toggleExtraPanel(_CapsuleExtraPanel.seal),
+                      ),
+                      if (_showOfflineShareOption) ...<Widget>[
+                        const SizedBox(width: 6),
+                        buildToolIconChip(
+                          key: const Key('capsule_tool_share_btn'),
+                          icon: Icons.send_outlined,
+                          label: _exportForPartner ? '打包发 Ta ✓' : '发给 Ta',
+                          active: _activePanel == _CapsuleExtraPanel.share,
+                          hasContent: _exportForPartner,
+                          onTap: () =>
+                              _toggleExtraPanel(_CapsuleExtraPanel.share),
+                        ),
+                      ],
                     ],
-                  ],
+                  ),
                 ),
               ),
             ),
@@ -1783,17 +2287,19 @@ class _TimeCapsuleEditorSheetBodyState
       ),
     );
 
-    if (isDesktopModal) {
-      return editorContainer;
-    }
-
-    return Padding(
-      padding: EdgeInsets.only(bottom: bottomInset),
-      child: ConstrainedBox(
-        constraints: BoxConstraints(maxHeight: maxH),
-        child: editorContainer,
-      ),
+    final Widget guarded = PopScope(
+      canPop: !_isSheetLocked,
+      child: isDesktopModal
+          ? editorContainer
+          : Padding(
+              padding: EdgeInsets.only(bottom: bottomInset),
+              child: ConstrainedBox(
+                constraints: BoxConstraints(maxHeight: maxH),
+                child: editorContainer,
+              ),
+            ),
     );
+    return guarded;
   }
 
   Widget _buildPresetChip(_UnlockPresetOption preset, AdaptivePhotoTheme theme) {
@@ -2007,7 +2513,7 @@ class _UnifiedMechanicalDateTimeWheelSheetState
       GlassToast.show(
         context,
         '请选择一个未来的解封时刻',
-        theme: widget.theme,
+        theme: GalleryModalSheetScope.themeOf(context) ?? widget.theme,
         icon: Icons.schedule_rounded,
       );
       return;
@@ -2023,13 +2529,17 @@ class _UnifiedMechanicalDateTimeWheelSheetState
     final bool isDesktopModal = GalleryModalSheetScope.isDesktopModalOf(
       context,
     );
-    final compact = !isDesktopModal && MediaQuery.sizeOf(context).width <= 345;
+    final Size screenSize = MediaQuery.sizeOf(context);
+    final compact = !isDesktopModal && screenSize.width <= 345;
+    final bool shortLandscape = screenSize.height <= 420;
+    final double wheelHeight = shortLandscape ? 148.0 : 184.0;
     final daysCount = _daysInMonth(_year, _month);
     final preview =
         '${_year.toString().padLeft(4, '0')}.${_month.toString().padLeft(2, '0')}.${_day.toString().padLeft(2, '0')} · '
         '${_hour.toString().padLeft(2, '0')}:${_minute.toString().padLeft(2, '0')}';
 
-    // 宿主 GalleryModalSheet 已提供外框、圆角、描边与 SafeArea，严禁手机端二次套娃。
+    // 宿主 GalleryModalSheet 已提供外框、圆角、描边与 SafeArea，严禁手机端二次套娃；
+    // 外包 SingleChildScrollView 杜绝手机横屏 + 1.5x 大字号下的 RenderFlex 溢出。
     final Widget wheelContainer = Container(
       key: const Key('capsule_wheel_datetime_sheet'),
       padding: isDesktopModal
@@ -2037,240 +2547,246 @@ class _UnifiedMechanicalDateTimeWheelSheetState
           : const EdgeInsets.fromLTRB(16, 10, 16, 14),
       child: Material(
         type: MaterialType.transparency,
-        child: Column(
-          mainAxisSize: MainAxisSize.min,
-          crossAxisAlignment: CrossAxisAlignment.stretch,
-          children: <Widget>[
-            if (!isDesktopModal) ...<Widget>[
-              Center(
-                child: Container(
-                  width: 34,
-                  height: 3.2,
-                  decoration: BoxDecoration(
-                    borderRadius: BorderRadius.circular(99),
-                    color: theme.textSecondary.withValues(alpha: 0.28),
-                  ),
-                ),
-              ),
-              const SizedBox(height: 10),
-            ],
-            Row(
-              children: <Widget>[
-                TextButton(
-                  onPressed: () {
-                    if (ModalRoute.of(context)?.isCurrent != true) return;
-                    Navigator.of(context).pop();
-                  },
-                  style: TextButton.styleFrom(
-                    minimumSize: const Size(44, 44),
-                    padding: const EdgeInsets.symmetric(horizontal: 6),
-                  ),
-                  child: Text(
-                    '取消',
-                    style: ThemeTypography.metaStyle(
-                      color: theme.textSecondary,
-                      fontSize: 13,
+        child: SingleChildScrollView(
+          physics: const BouncingScrollPhysics(),
+          child: Column(
+            mainAxisSize: MainAxisSize.min,
+            crossAxisAlignment: CrossAxisAlignment.stretch,
+            children: <Widget>[
+              if (!isDesktopModal) ...<Widget>[
+                Center(
+                  child: Container(
+                    width: 34,
+                    height: 3.2,
+                    decoration: BoxDecoration(
+                      borderRadius: BorderRadius.circular(99),
+                      color: theme.textSecondary.withValues(alpha: 0.28),
                     ),
                   ),
                 ),
-                Expanded(
-                  child: Column(
-                    mainAxisSize: MainAxisSize.min,
-                    children: <Widget>[
-                      Text(
-                        '选择解封时间',
-                        maxLines: 1,
-                        overflow: TextOverflow.ellipsis,
-                        style: ThemeTypography.sectionHeadingStyle(
-                          color: theme.textPrimary,
-                          fontSize: 14.5,
-                          fontWeight: FontWeight.w600,
-                        ),
-                      ),
-                      const SizedBox(height: 1),
-                      Text(
-                        preview,
-                        key: const Key('capsule_wheel_preview_label'),
-                        maxLines: 1,
-                        overflow: TextOverflow.ellipsis,
-                        style: ThemeTypography.monoMetaStyle(
-                          color: theme.accent,
-                          fontSize: 11.4,
-                          fontWeight: FontWeight.w600,
-                        ),
-                      ),
-                    ],
-                  ),
-                ),
-                TextButton(
-                  key: const Key('capsule_wheel_confirm_btn'),
-                  onPressed: _confirm,
-                  style: TextButton.styleFrom(
-                    minimumSize: const Size(44, 44),
-                    padding: const EdgeInsets.symmetric(horizontal: 6),
-                  ),
-                  child: Text(
-                    '确定',
-                    style: ThemeTypography.metaStyle(
-                      color: theme.accent,
-                      fontSize: 13.2,
-                      fontWeight: FontWeight.w600,
-                    ),
-                  ),
-                ),
+                const SizedBox(height: 10),
               ],
-            ),
-                const SizedBox(height: 8),
+              Row(
+                children: <Widget>[
+                  TextButton(
+                    onPressed: () {
+                      if (ModalRoute.of(context)?.isCurrent != true) return;
+                      Navigator.of(context).pop();
+                    },
+                    style: TextButton.styleFrom(
+                      minimumSize: const Size(44, 44),
+                      padding: const EdgeInsets.symmetric(horizontal: 6),
+                    ),
+                    child: Text(
+                      '取消',
+                      style: ThemeTypography.metaStyle(
+                        color: theme.textSecondary,
+                        fontSize: 13,
+                      ),
+                    ),
+                  ),
+                  Expanded(
+                    child: Column(
+                      mainAxisSize: MainAxisSize.min,
+                      children: <Widget>[
+                        Text(
+                          '选择解封时间',
+                          maxLines: 1,
+                          overflow: TextOverflow.ellipsis,
+                          style: ThemeTypography.sectionHeadingStyle(
+                            color: theme.textPrimary,
+                            fontSize: 14.5,
+                            fontWeight: FontWeight.w600,
+                          ),
+                        ),
+                        const SizedBox(height: 1),
+                        Text(
+                          preview,
+                          key: const Key('capsule_wheel_preview_label'),
+                          maxLines: 1,
+                          overflow: TextOverflow.ellipsis,
+                          style: ThemeTypography.monoMetaStyle(
+                            color: theme.accent,
+                            fontSize: 11.4,
+                            fontWeight: FontWeight.w600,
+                          ),
+                        ),
+                      ],
+                    ),
+                  ),
+                  TextButton(
+                    key: const Key('capsule_wheel_confirm_btn'),
+                    onPressed: _confirm,
+                    style: TextButton.styleFrom(
+                      minimumSize: const Size(44, 44),
+                      padding: const EdgeInsets.symmetric(horizontal: 6),
+                    ),
+                    child: Text(
+                      '确定',
+                      style: ThemeTypography.metaStyle(
+                        color: theme.accent,
+                        fontSize: 13.2,
+                        fontWeight: FontWeight.w600,
+                      ),
+                    ),
+                  ),
+                ],
+              ),
+              const SizedBox(height: 8),
 
-                // 列头单位标
-                Row(
+              // 列头单位标
+              Row(
+                children: <Widget>[
+                  _buildColHeader('年', flex: 26, theme: theme),
+                  _buildColHeader('月', flex: 18, theme: theme),
+                  _buildColHeader('日', flex: 18, theme: theme),
+                  const SizedBox(width: 8),
+                  _buildColHeader('时', flex: 18, theme: theme),
+                  _buildColHeader('分', flex: 18, theme: theme),
+                ],
+              ),
+              const SizedBox(height: 4),
+
+              // 5 列腕表精密机械刻度滚轮（纯哑光中轴选中槽 + 上下 0.6px 细线 + 自然柔淡渐隐）
+              SizedBox(
+                height: wheelHeight,
+                child: Stack(
+                  alignment: Alignment.center,
                   children: <Widget>[
-                    _buildColHeader('年', flex: 26, theme: theme),
-                    _buildColHeader('月', flex: 18, theme: theme),
-                    _buildColHeader('日', flex: 18, theme: theme),
-                    const SizedBox(width: 8),
-                    _buildColHeader('时', flex: 18, theme: theme),
-                    _buildColHeader('分', flex: 18, theme: theme),
-                  ],
-                ),
-                const SizedBox(height: 4),
-
-                // 5 列腕表精密机械刻度滚轮（纯哑光中轴选中槽 + 上下 0.6px 细线 + 自然柔淡渐隐）
-                SizedBox(
-                  height: 184,
-                  child: Stack(
-                    alignment: Alignment.center,
-                    children: <Widget>[
-                      // 中轴哑光选中槽（上下 0.6px 细线，严禁花里胡哨光效）
-                      Container(
-                        height: 38,
-                        decoration: BoxDecoration(
-                          color: theme.surfaceSecondary.withValues(alpha: 0.65),
-                          border: Border.symmetric(
-                            horizontal: BorderSide(
-                              color: theme.cardBorderColor,
-                              width: 0.6,
+                    // 中轴哑光选中槽（上下 0.6px 细线，严禁花里胡哨光效）
+                    Container(
+                      height: 38,
+                      decoration: BoxDecoration(
+                        color: theme.surfaceSecondary.withValues(alpha: 0.65),
+                        border: Border.symmetric(
+                          horizontal: BorderSide(
+                            color: theme.cardBorderColor,
+                            width: 0.6,
+                          ),
+                        ),
+                        borderRadius: BorderRadius.circular(10),
+                      ),
+                    ),
+                    ShaderMask(
+                      shaderCallback: (rect) => const LinearGradient(
+                        begin: Alignment.topCenter,
+                        end: Alignment.bottomCenter,
+                        colors: <Color>[
+                          Color(0x00000000),
+                          Color(0xFF000000),
+                          Color(0xFF000000),
+                          Color(0x00000000),
+                        ],
+                        stops: <double>[0.0, 0.24, 0.76, 1.0],
+                      ).createShader(rect),
+                      blendMode: BlendMode.dstIn,
+                      child: Row(
+                        children: <Widget>[
+                          Expanded(
+                            flex: 26,
+                            child: _buildWheelColumn(
+                              key: const Key('capsule_wheel_year'),
+                              theme: theme,
+                              controller: _yearCtrl,
+                              count: _yearSpan,
+                              selectedIndex: _year - _baseYear,
+                              compact: compact,
+                              labelBuilder: (i) => '${_baseYear + i}',
+                              onChanged: (i) {
+                                HapticFeedback.selectionClick();
+                                setState(() {
+                                  _year = _baseYear + i;
+                                  _clampDayIfNeeded();
+                                });
+                              },
                             ),
                           ),
-                          borderRadius: BorderRadius.circular(10),
-                        ),
+                          Expanded(
+                            flex: 18,
+                            child: _buildWheelColumn(
+                              key: const Key('capsule_wheel_month'),
+                              theme: theme,
+                              controller: _monthCtrl,
+                              count: 12,
+                              selectedIndex: _month - 1,
+                              compact: compact,
+                              labelBuilder: (i) =>
+                                  (i + 1).toString().padLeft(2, '0'),
+                              onChanged: (i) {
+                                HapticFeedback.selectionClick();
+                                setState(() {
+                                  _month = i + 1;
+                                  _clampDayIfNeeded();
+                                });
+                              },
+                            ),
+                          ),
+                          Expanded(
+                            flex: 18,
+                            child: _buildWheelColumn(
+                              key: const Key('capsule_wheel_day'),
+                              theme: theme,
+                              controller: _dayCtrl,
+                              count: daysCount,
+                              selectedIndex: _day - 1,
+                              compact: compact,
+                              labelBuilder: (i) =>
+                                  (i + 1).toString().padLeft(2, '0'),
+                              onChanged: (i) {
+                                HapticFeedback.selectionClick();
+                                setState(() => _day = i + 1);
+                              },
+                            ),
+                          ),
+                          Container(
+                            width: 0.6,
+                            height: 92,
+                            margin: const EdgeInsets.symmetric(horizontal: 3),
+                            color: theme.dividerColor,
+                          ),
+                          Expanded(
+                            flex: 18,
+                            child: _buildWheelColumn(
+                              key: const Key('capsule_wheel_hour'),
+                              theme: theme,
+                              controller: _hourCtrl,
+                              count: 24,
+                              selectedIndex: _hour,
+                              compact: compact,
+                              labelBuilder: (i) => i.toString().padLeft(2, '0'),
+                              onChanged: (i) {
+                                HapticFeedback.selectionClick();
+                                setState(() => _hour = i);
+                              },
+                            ),
+                          ),
+                          Expanded(
+                            flex: 18,
+                            child: _buildWheelColumn(
+                              key: const Key('capsule_wheel_minute'),
+                              theme: theme,
+                              controller: _minuteCtrl,
+                              count: 60,
+                              selectedIndex: _minute,
+                              compact: compact,
+                              labelBuilder: (i) => i.toString().padLeft(2, '0'),
+                              onChanged: (i) {
+                                HapticFeedback.selectionClick();
+                                setState(() => _minute = i);
+                              },
+                            ),
+                          ),
+                        ],
                       ),
-                      ShaderMask(
-                        shaderCallback: (rect) => const LinearGradient(
-                          begin: Alignment.topCenter,
-                          end: Alignment.bottomCenter,
-                          colors: <Color>[
-                            Color(0x00000000),
-                            Color(0xFF000000),
-                            Color(0xFF000000),
-                            Color(0x00000000),
-                          ],
-                          stops: <double>[0.0, 0.24, 0.76, 1.0],
-                        ).createShader(rect),
-                        blendMode: BlendMode.dstIn,
-                        child: Row(
-                          children: <Widget>[
-                            Expanded(
-                              flex: 26,
-                              child: _buildWheelColumn(
-                                key: const Key('capsule_wheel_year'),
-                                controller: _yearCtrl,
-                                count: _yearSpan,
-                                selectedIndex: _year - _baseYear,
-                                compact: compact,
-                                labelBuilder: (i) => '${_baseYear + i}',
-                                onChanged: (i) {
-                                  HapticFeedback.selectionClick();
-                                  setState(() {
-                                    _year = _baseYear + i;
-                                    _clampDayIfNeeded();
-                                  });
-                                },
-                              ),
-                            ),
-                            Expanded(
-                              flex: 18,
-                              child: _buildWheelColumn(
-                                key: const Key('capsule_wheel_month'),
-                                controller: _monthCtrl,
-                                count: 12,
-                                selectedIndex: _month - 1,
-                                compact: compact,
-                                labelBuilder: (i) =>
-                                    (i + 1).toString().padLeft(2, '0'),
-                                onChanged: (i) {
-                                  HapticFeedback.selectionClick();
-                                  setState(() {
-                                    _month = i + 1;
-                                    _clampDayIfNeeded();
-                                  });
-                                },
-                              ),
-                            ),
-                            Expanded(
-                              flex: 18,
-                              child: _buildWheelColumn(
-                                key: const Key('capsule_wheel_day'),
-                                controller: _dayCtrl,
-                                count: daysCount,
-                                selectedIndex: _day - 1,
-                                compact: compact,
-                                labelBuilder: (i) =>
-                                    (i + 1).toString().padLeft(2, '0'),
-                                onChanged: (i) {
-                                  HapticFeedback.selectionClick();
-                                  setState(() => _day = i + 1);
-                                },
-                              ),
-                            ),
-                            Container(
-                              width: 0.6,
-                              height: 92,
-                              margin: const EdgeInsets.symmetric(horizontal: 3),
-                              color: theme.dividerColor,
-                            ),
-                            Expanded(
-                              flex: 18,
-                              child: _buildWheelColumn(
-                                key: const Key('capsule_wheel_hour'),
-                                controller: _hourCtrl,
-                                count: 24,
-                                selectedIndex: _hour,
-                                compact: compact,
-                                labelBuilder: (i) =>
-                                    i.toString().padLeft(2, '0'),
-                                onChanged: (i) {
-                                  HapticFeedback.selectionClick();
-                                  setState(() => _hour = i);
-                                },
-                              ),
-                            ),
-                            Expanded(
-                              flex: 18,
-                              child: _buildWheelColumn(
-                                key: const Key('capsule_wheel_minute'),
-                                controller: _minuteCtrl,
-                                count: 60,
-                                selectedIndex: _minute,
-                                compact: compact,
-                                labelBuilder: (i) =>
-                                    i.toString().padLeft(2, '0'),
-                                onChanged: (i) {
-                                  HapticFeedback.selectionClick();
-                                  setState(() => _minute = i);
-                                },
-                              ),
-                            ),
-                          ],
-                        ),
-                      ),
-                    ],
-                  ),
+                    ),
+                  ],
                 ),
-              ],
-            ),
+              ),
+            ],
           ),
-        );
+        ),
+      ),
+    );
 
     return wheelContainer;
   }
@@ -2297,6 +2813,7 @@ class _UnifiedMechanicalDateTimeWheelSheetState
 
   Widget _buildWheelColumn({
     required Key key,
+    required AdaptivePhotoTheme theme,
     required FixedExtentScrollController controller,
     required int count,
     required int selectedIndex,
@@ -2304,7 +2821,6 @@ class _UnifiedMechanicalDateTimeWheelSheetState
     required String Function(int) labelBuilder,
     required ValueChanged<int> onChanged,
   }) {
-    final theme = widget.theme;
     return ListWheelScrollView.useDelegate(
       key: key,
       controller: controller,
@@ -2624,13 +3140,17 @@ class _BrassStampHeadPainter extends CustomPainter {
         ..style = PaintingStyle.stroke
         ..strokeWidth = 1.2,
     );
-    // 中央胡桃木/黄铜立柱手柄俯视投影
+    // 中央胡桃木/黄铜立柱手柄俯视投影（径向柔和梯度，0 MaskFilter.blur）
     canvas.drawCircle(
       center + const Offset(2, 3),
-      r * 0.44,
+      r * 0.48,
       Paint()
-        ..color = const Color(0x452A1B0B)
-        ..maskFilter = const MaskFilter.blur(BlurStyle.normal, 4),
+        ..shader = const RadialGradient(
+          colors: <Color>[Color(0x452A1B0B), Color(0x002A1B0B)],
+          stops: <double>[0.55, 1.0],
+        ).createShader(
+          Rect.fromCircle(center: center + const Offset(2, 3), radius: r * 0.48),
+        ),
     );
     canvas.drawCircle(
       center,

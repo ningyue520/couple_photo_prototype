@@ -38,8 +38,9 @@ Future<bool> showTimeCapsuleRevealExperience(
   BuildContext context, {
   required AdaptivePhotoTheme theme,
   required TimeCapsuleEntry capsule,
-  required AlbumLibraryStore libraryStore,
+  AlbumLibraryStore? libraryStore,
   bool isReplay = false,
+  bool isEarlyOpen = false,
   bool skipEnvelopeToLetter = false,
   DateTime? openedAtOverride,
   VoidCallback? onOpened,
@@ -64,6 +65,7 @@ Future<bool> showTimeCapsuleRevealExperience(
         libraryStore: libraryStore,
         ritualsStore: ritualsStore,
         isReplay: isReplay,
+        isEarlyOpen: isEarlyOpen,
         skipEnvelopeToLetter: skipEnvelopeToLetter,
         openedAtOverride: openedAtOverride,
         onOpened: onOpened,
@@ -384,8 +386,9 @@ class _WaxEnvelopeRevealOverlay extends StatefulWidget {
   const _WaxEnvelopeRevealOverlay({
     required this.theme,
     required this.capsule,
-    required this.libraryStore,
+    this.libraryStore,
     required this.isReplay,
+    required this.isEarlyOpen,
     required this.skipEnvelopeToLetter,
     required this.mediaService,
     this.ritualsStore,
@@ -399,9 +402,10 @@ class _WaxEnvelopeRevealOverlay extends StatefulWidget {
 
   final AdaptivePhotoTheme theme;
   final TimeCapsuleEntry capsule;
-  final AlbumLibraryStore libraryStore;
+  final AlbumLibraryStore? libraryStore;
   final RitualsStore? ritualsStore;
   final bool isReplay;
+  final bool isEarlyOpen;
   final bool skipEnvelopeToLetter;
   final DateTime? openedAtOverride;
   final VoidCallback? onOpened;
@@ -590,23 +594,35 @@ class _WaxEnvelopeRevealOverlayState extends State<_WaxEnvelopeRevealOverlay>
 
   String _resolveSignatureLabel(TimeCapsuleEntry capsule) {
     final rawSender = capsule.senderLabel.trim();
+    final coupleLabel = widget.libraryStore?.coupleLabel ?? '';
     if (rawSender.isNotEmpty) {
       if (!widget.isPaired &&
           (rawSender ==
                   '${CoupleLabelParser.defaultSelfName} ${CoupleLabelParser.defaultConnector} ${CoupleLabelParser.defaultPartnerName}' ||
               rawSender == '小满 & 阿泽')) {
-        return CoupleLabelParser.soloNameOf(widget.libraryStore.coupleLabel);
+        return coupleLabel.isNotEmpty
+            ? CoupleLabelParser.soloNameOf(coupleLabel)
+            : '我';
       }
       return rawSender;
     }
+    if (coupleLabel.isEmpty) {
+      if (widget.isPaired) {
+        final self = widget.pairedSelfName?.trim() ?? '';
+        final partner = widget.pairedPartnerName?.trim() ?? '';
+        if (self.isNotEmpty && partner.isNotEmpty) {
+          return '$self & $partner';
+        }
+        if (self.isNotEmpty) return self;
+      }
+      return '我';
+    }
     return CoupleLabelParser.displayLabelForMode(
-      widget.libraryStore.coupleLabel,
+      coupleLabel,
       isPaired: widget.isPaired,
       selfNameOverride: widget.pairedSelfName,
       partnerNameOverride: widget.pairedPartnerName,
-      soloFallback: CoupleLabelParser.soloNameOf(
-        widget.libraryStore.coupleLabel,
-      ),
+      soloFallback: CoupleLabelParser.soloNameOf(coupleLabel),
     );
   }
 
@@ -625,28 +641,22 @@ class _WaxEnvelopeRevealOverlayState extends State<_WaxEnvelopeRevealOverlay>
   }
 
   Future<void> _saveAttachedPhotosToPublicAlbum() async {
-    if (_importingPhotos) return;
+    final store = widget.libraryStore;
+    if (_importingPhotos || store == null) return;
     final paths = _safePhotoPaths;
     if (paths.isEmpty) return;
     setState(() => _importingPhotos = true);
     try {
       V3HapticsBridge.trigger('light_tap');
-      final store = widget.libraryStore;
-      AlbumModel targetAlbum;
       final existingCapsuleAlbum = store.albums
           .where((a) => a.title == '时光胶囊珍藏')
           .firstOrNull;
-      if (existingCapsuleAlbum != null) {
-        targetAlbum = existingCapsuleAlbum;
-      } else if (store.albums.isNotEmpty) {
-        targetAlbum = store.albums.first;
-      } else {
-        targetAlbum = store.createAlbum(
-          title: '时光胶囊珍藏',
-          subtitle: '来自跨越时光的信笺附图',
-          category: '纪念日',
-        );
-      }
+      final AlbumModel targetAlbum = existingCapsuleAlbum ??
+          store.createAlbum(
+            title: '时光胶囊珍藏',
+            subtitle: '来自跨越时光的信笺附图',
+            category: '纪念日',
+          );
 
       final existingPaths = store
           .allPhotoEntries()
@@ -1141,64 +1151,77 @@ class _WaxEnvelopeRevealOverlayState extends State<_WaxEnvelopeRevealOverlay>
         child: Column(
           mainAxisSize: MainAxisSize.min,
           children: <Widget>[
-            // 顶部胶囊信提示头（点击破蜡后柔和退场）
-            AnimatedOpacity(
-              duration: reduceMotion
-                  ? Duration.zero
-                  : const Duration(milliseconds: 240),
-              opacity: _startedReveal ? 0.0 : 1.0,
-              child: Column(
-                mainAxisSize: MainAxisSize.min,
-                children: <Widget>[
-                  Container(
-                    padding: const EdgeInsets.symmetric(
-                      horizontal: 11,
-                      vertical: 4.5,
-                    ),
-                    decoration: BoxDecoration(
-                      borderRadius: BorderRadius.circular(999),
-                      color: Colors.white.withValues(alpha: 0.14),
-                      border: Border.all(
-                        color: Colors.white.withValues(alpha: 0.24),
-                        width: 0.6,
+            // 顶部胶囊信提示头（点击破蜡后柔和退场，且阻止透明态点击/无障碍焦点）
+            IgnorePointer(
+              ignoring: _startedReveal,
+              child: ExcludeSemantics(
+                excluding: _startedReveal,
+                child: AnimatedOpacity(
+                  duration: reduceMotion
+                      ? Duration.zero
+                      : const Duration(milliseconds: 240),
+                  opacity: _startedReveal ? 0.0 : 1.0,
+                  child: Column(
+                    mainAxisSize: MainAxisSize.min,
+                    children: <Widget>[
+                      Container(
+                        padding: const EdgeInsets.symmetric(
+                          horizontal: 11,
+                          vertical: 4.5,
+                        ),
+                        decoration: BoxDecoration(
+                          borderRadius: BorderRadius.circular(999),
+                          color: Colors.white.withValues(alpha: 0.14),
+                          border: Border.all(
+                            color: Colors.white.withValues(alpha: 0.24),
+                            width: 0.6,
+                          ),
+                        ),
+                        child: Text(
+                          widget.isReplay
+                              ? '重播火漆开封仪式'
+                              : ((widget.isEarlyOpen ||
+                                        widget.capsule.isOpenedEarly)
+                                    ? '提前启封时光胶囊信 · 跨越 $daysSpanned 天'
+                                    : (widget.capsule.isFromPartner
+                                          ? '来自 TA 的时光胶囊信 · 跨越 $daysSpanned 天'
+                                          : '时光胶囊信已到期 · 跨越 $daysSpanned 天')),
+                          style: ThemeTypography.metaStyle(
+                            color: Colors.white.withValues(alpha: 0.94),
+                            fontSize: 11.4,
+                            fontWeight: FontWeight.w500,
+                          ).copyWith(
+                            fontFeatures: ThemeTypography.tabularFigures,
+                          ),
+                        ),
                       ),
-                    ),
-                    child: Text(
-                      widget.isReplay
-                          ? '重播火漆开封仪式'
-                          : (widget.capsule.isFromPartner
-                                ? '来自 TA 的时光胶囊信 · 跨越 $daysSpanned 天'
-                                : '时光胶囊信已到期 · 跨越 $daysSpanned 天'),
-                      style: ThemeTypography.metaStyle(
-                        color: Colors.white.withValues(alpha: 0.94),
-                        fontSize: 11.4,
-                        fontWeight: FontWeight.w500,
-                      ).copyWith(fontFeatures: ThemeTypography.tabularFigures),
-                    ),
+                      const SizedBox(height: 10),
+                      Text(
+                        widget.capsule.title,
+                        maxLines: 2,
+                        textAlign: TextAlign.center,
+                        overflow: TextOverflow.ellipsis,
+                        style: AppTheme.albumTitleStyle.copyWith(
+                          fontSize: compact ? 20 : 23,
+                          color: Colors.white,
+                        ),
+                      ),
+                      const SizedBox(height: 4),
+                      Text(
+                        '封存于 ${TimeCapsuleEntry.formatDotDate(widget.capsule.createdAtMs)}'
+                        '${widget.capsule.linkedAnniversaryTitle != null ? ' · ${widget.capsule.linkedAnniversaryTitle}' : ''}',
+                        maxLines: 1,
+                        overflow: TextOverflow.ellipsis,
+                        style: ThemeTypography.metaStyle(
+                          color: Colors.white.withValues(alpha: 0.72),
+                          fontSize: 11.6,
+                        ).copyWith(
+                          fontFeatures: ThemeTypography.tabularFigures,
+                        ),
+                      ),
+                    ],
                   ),
-                  const SizedBox(height: 10),
-                  Text(
-                    widget.capsule.title,
-                    maxLines: 2,
-                    textAlign: TextAlign.center,
-                    overflow: TextOverflow.ellipsis,
-                    style: AppTheme.albumTitleStyle.copyWith(
-                      fontSize: compact ? 20 : 23,
-                      color: Colors.white,
-                    ),
-                  ),
-                  const SizedBox(height: 4),
-                  Text(
-                    '封存于 ${TimeCapsuleEntry.formatDotDate(widget.capsule.createdAtMs)}'
-                    '${widget.capsule.linkedAnniversaryTitle != null ? ' · ${widget.capsule.linkedAnniversaryTitle}' : ''}',
-                    maxLines: 1,
-                    overflow: TextOverflow.ellipsis,
-                    style: ThemeTypography.metaStyle(
-                      color: Colors.white.withValues(alpha: 0.72),
-                      fontSize: 11.6,
-                    ).copyWith(fontFeatures: ThemeTypography.tabularFigures),
-                  ),
-                ],
+                ),
               ),
             ),
             SizedBox(height: isShortLandscape ? 12 : 22),
@@ -1402,48 +1425,54 @@ class _WaxEnvelopeRevealOverlayState extends State<_WaxEnvelopeRevealOverlay>
             ),
             const SizedBox(height: 12),
 
-            // 底部破蜡行动按钮
-            AnimatedOpacity(
-              duration: reduceMotion
-                  ? Duration.zero
-                  : const Duration(milliseconds: 220),
-              opacity: _startedReveal ? 0.0 : 1.0,
-              child: SpringPressable(
-                key: const Key('wax_envelope_break_btn'),
-                onTap: _triggerUnseal,
-                borderRadius: 999,
-                rippleColor: style.waxHighlight,
-                child: Container(
-                  padding: const EdgeInsets.symmetric(
-                    horizontal: 20,
-                    vertical: 10,
-                  ),
-                  decoration: BoxDecoration(
-                    borderRadius: BorderRadius.circular(999),
-                    color: style.waxColor,
-                    border: Border.all(
-                      color: style.waxHighlight.withValues(alpha: 0.65),
-                      width: 0.8,
-                    ),
-                  ),
-                  child: Row(
-                    mainAxisSize: MainAxisSize.min,
-                    children: <Widget>[
-                      Icon(
-                        Icons.auto_awesome_rounded,
-                        size: 15,
-                        color: style.emblemColor,
+            // 底部破蜡行动按钮（破蜡启动后立刻禁用点击与无障碍节点，防止透明态误触）
+            IgnorePointer(
+              ignoring: _startedReveal,
+              child: ExcludeSemantics(
+                excluding: _startedReveal,
+                child: AnimatedOpacity(
+                  duration: reduceMotion
+                      ? Duration.zero
+                      : const Duration(milliseconds: 220),
+                  opacity: _startedReveal ? 0.0 : 1.0,
+                  child: SpringPressable(
+                    key: const Key('wax_envelope_break_btn'),
+                    onTap: _triggerUnseal,
+                    borderRadius: 999,
+                    rippleColor: style.waxHighlight,
+                    child: Container(
+                      padding: const EdgeInsets.symmetric(
+                        horizontal: 20,
+                        vertical: 10,
                       ),
-                      const SizedBox(width: 6),
-                      Text(
-                        '轻触火漆 · 破蜡启封',
-                        style: ThemeTypography.bodyStyle(
-                          color: style.emblemColor,
-                          fontSize: 13.4,
-                          fontWeight: FontWeight.w600,
+                      decoration: BoxDecoration(
+                        borderRadius: BorderRadius.circular(999),
+                        color: style.waxColor,
+                        border: Border.all(
+                          color: style.waxHighlight.withValues(alpha: 0.65),
+                          width: 0.8,
                         ),
                       ),
-                    ],
+                      child: Row(
+                        mainAxisSize: MainAxisSize.min,
+                        children: <Widget>[
+                          Icon(
+                            Icons.auto_awesome_rounded,
+                            size: 15,
+                            color: style.emblemColor,
+                          ),
+                          const SizedBox(width: 6),
+                          Text(
+                            '轻触火漆 · 破蜡启封',
+                            style: ThemeTypography.bodyStyle(
+                              color: style.emblemColor,
+                              fontSize: 13.4,
+                              fontWeight: FontWeight.w600,
+                            ),
+                          ),
+                        ],
+                      ),
+                    ),
                   ),
                 ),
               ),
@@ -2051,7 +2080,8 @@ class _WaxEnvelopeRevealOverlayState extends State<_WaxEnvelopeRevealOverlay>
                                             ),
                                           if (capsule.isFromPartner)
                                             _buildMetaBadge(theme, '来自 TA 的火漆信'),
-                                          if (capsule.isOpenedEarly)
+                                          if (capsule.isOpenedEarly ||
+                                              widget.isEarlyOpen)
                                             _buildMetaBadge(
                                               theme,
                                               '已刻录 · 提前启封印记',
@@ -2316,7 +2346,7 @@ class _WaxEnvelopeRevealOverlayState extends State<_WaxEnvelopeRevealOverlay>
             runSpacing: 8,
             alignment: WrapAlignment.center,
             children: <Widget>[
-              if (safePhotos.isNotEmpty)
+              if (safePhotos.isNotEmpty && widget.libraryStore != null)
                 SpringPressable(
                   key: const Key('capsule_save_photos_to_album_btn'),
                   onTap: _importingPhotos
@@ -2815,24 +2845,25 @@ class _EnvelopeFrontPocketPainter extends CustomPainter {
         ).createShader(Rect.fromLTWH(0, h * 0.45, w, h * 0.55)),
     );
 
-    // 实时角度驱动的顶部封口投射软阴影（随掀开抬升、扩散并渐淡）
+    // 实时角度驱动的顶部封口投射软阴影（三层无模糊渐变叠加，0 MaskFilter.blur，120Hz 满帧）
     final shadowAlpha = (1.0 - flapOpenProgress * 1.45).clamp(0.0, 1.0);
     if (shadowAlpha > 0.01) {
-      final dropOffset = 5.0 + flapOpenProgress * 18.0;
-      final shadowPath = Path()
-        ..moveTo(0, 0)
-        ..lineTo(w, 0)
-        ..lineTo(w * 0.5, h * 0.56 + dropOffset)
-        ..close();
-      canvas.drawPath(
-        shadowPath,
-        Paint()
-          ..color = Colors.black.withValues(alpha: 0.14 * shadowAlpha)
-          ..maskFilter = MaskFilter.blur(
-            BlurStyle.normal,
-            6.0 + flapOpenProgress * 10.0,
-          ),
-      );
+      final dropOffset = 4.0 + flapOpenProgress * 14.0;
+      for (final (double expand, double factor) in const <(double, double)>[
+        (0.0, 0.085),
+        (4.5, 0.045),
+        (9.5, 0.02),
+      ]) {
+        final shadowPath = Path()
+          ..moveTo(0, 0)
+          ..lineTo(w, 0)
+          ..lineTo(w * 0.5, h * 0.56 + dropOffset + expand)
+          ..close();
+        canvas.drawPath(
+          shadowPath,
+          Paint()..color = Colors.black.withValues(alpha: factor * shadowAlpha),
+        );
+      }
     }
 
     // 细腻折痕线
@@ -3252,10 +3283,9 @@ class _WaxSealPainter extends CustomPainter {
     final effectiveCrack = brokenRemnant ? 0.88 : crackProgress;
     if (effectiveCrack > 0.02) {
       final glowPaint = Paint()
-        ..color = _tint(style.emblemColor, 0.80 * effectiveCrack)
+        ..color = _tint(style.emblemColor, 0.42 * effectiveCrack)
         ..style = PaintingStyle.stroke
-        ..strokeWidth = 2.6
-        ..maskFilter = const MaskFilter.blur(BlurStyle.normal, 2.2)
+        ..strokeWidth = 3.6
         ..strokeCap = StrokeCap.round;
       final crackPaint = Paint()
         ..color = _tint(style.waxShadow, 0.94)

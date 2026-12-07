@@ -10,9 +10,13 @@ import java.io.ByteArrayInputStream
 import java.io.ByteArrayOutputStream
 import java.io.Closeable
 import java.io.EOFException
+import java.io.File
 import java.io.IOException
 import java.io.InputStream
 import java.io.OutputStream
+import java.lang.reflect.Proxy
+import java.net.DatagramPacket
+import java.net.DatagramSocket
 import java.net.Inet4Address
 import java.net.InetAddress
 import java.net.InetSocketAddress
@@ -55,6 +59,13 @@ object LanSyncProtocolSpec {
     const val SERVICE_TYPE = "_withyousync._tcp."
     const val SERVICE_NAME_PREFIX = "WithYouSync-"
     const val WS_GUID = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11"
+
+    /** V11.7 局域网默认优先监听端口与受控 UDP 互发现端口。 */
+    const val DEFAULT_LAN_PORT = 48720
+    const val UDP_DISCOVERY_PORT = 48721
+    const val UDP_BEACON_TYPE_PROBE: Byte = 0x50 // 'P'
+    const val UDP_BEACON_TYPE_PONG: Byte = 0x41 // 'A'
+    const val MAX_UDP_DISCOVERY_PACKET_BYTES = 256
 
     const val HTTP_STATUS_SWITCHING_PROTOCOLS = 101
     const val HTTP_STATUS_FORBIDDEN = 403
@@ -1476,6 +1487,84 @@ object LanSyncProtocolSpec {
         }
         return out
     }
+
+    // =========================================================================
+    // V11.7 受控 UDP 局域网广播 + 热点默认网关单播互发现协议（零明文、零暗室）
+    // 报文格式：[WYL1 (4B)] [type: 'P'|'A' (1B)] [wsPort (2B BE)]
+    //          [hashLen (1B)] [spaceIdHash (ASCII)] [peerLen (1B)] [peerId (ASCII)]
+    // =========================================================================
+
+    data class UdpDiscoveryPacket(
+        val isProbe: Boolean,
+        val spaceIdHash: String,
+        val peerId: String,
+        val wsPort: Int,
+    )
+
+    fun encodeUdpDiscoveryPacket(
+        isProbe: Boolean,
+        spaceIdHash: String,
+        peerId: String,
+        wsPort: Int,
+    ): ByteArray {
+        val cleanHash = spaceIdHash.trim()
+        val cleanPeer = peerId.trim()
+        require(wsPort in 1024..65535) { "UDP discovery wsPort out of range: $wsPort" }
+        require(cleanHash.isNotEmpty() && isSafePeerId(cleanHash)) { "Unsafe spaceIdHash for UDP discovery" }
+        require(cleanPeer.isNotEmpty() && isSafePeerId(cleanPeer)) { "Unsafe peerId for UDP discovery" }
+        val hashBytes = cleanHash.toByteArray(StandardCharsets.US_ASCII)
+        val peerBytes = cleanPeer.toByteArray(StandardCharsets.US_ASCII)
+        require(hashBytes.size <= 64 && peerBytes.size <= 64) { "UDP discovery identifier too long" }
+        val totalSize = 4 + 1 + 2 + 1 + hashBytes.size + 1 + peerBytes.size
+        require(totalSize <= MAX_UDP_DISCOVERY_PACKET_BYTES) { "UDP discovery packet too large" }
+        val buf = ByteBuffer.allocate(totalSize).order(ByteOrder.BIG_ENDIAN)
+        buf.put(PACKET_MAGIC)
+        buf.put(if (isProbe) UDP_BEACON_TYPE_PROBE else UDP_BEACON_TYPE_PONG)
+        buf.putShort(wsPort.toShort())
+        buf.put(hashBytes.size.toByte())
+        buf.put(hashBytes)
+        buf.put(peerBytes.size.toByte())
+        buf.put(peerBytes)
+        return buf.array()
+    }
+
+    fun decodeUdpDiscoveryPacket(bytes: ByteArray, length: Int = bytes.size): UdpDiscoveryPacket? {
+        if (length < 11 || length > MAX_UDP_DISCOVERY_PACKET_BYTES || length > bytes.size) return null
+        if (!hasPacketMagic(bytes)) return null
+        val typeByte = bytes[4]
+        val isProbe = when (typeByte) {
+            UDP_BEACON_TYPE_PROBE -> true
+            UDP_BEACON_TYPE_PONG -> false
+            else -> return null
+        }
+        val wsPort = ((bytes[5].toInt() and 0xFF) shl 8) or (bytes[6].toInt() and 0xFF)
+        if (wsPort !in 1024..65535) return null
+        val hashLen = bytes[7].toInt() and 0xFF
+        if (hashLen <= 0 || hashLen > 64 || 8 + hashLen + 1 > length) return null
+        val hashStr = String(bytes, 8, hashLen, StandardCharsets.US_ASCII)
+        val peerLenOffset = 8 + hashLen
+        val peerLen = bytes[peerLenOffset].toInt() and 0xFF
+        if (peerLen <= 0 || peerLen > 64 || peerLenOffset + 1 + peerLen != length) return null
+        val peerStr = String(bytes, peerLenOffset + 1, peerLen, StandardCharsets.US_ASCII)
+        if (!isSafePeerId(hashStr) || !isSafePeerId(peerStr)) return null
+        return UdpDiscoveryPacket(
+            isProbe = isProbe,
+            spaceIdHash = hashStr,
+            peerId = peerStr,
+            wsPort = wsPort,
+        )
+    }
+
+    fun isLikelyEmulatorNat(localIps: List<String>, gateway: String?): Boolean {
+        val cleanGw = gateway?.trim().orEmpty()
+        val hasEmulatorIp = localIps.any { ip ->
+            ip == "10.0.2.15" || ip == "10.0.2.16"
+        }
+        if (hasEmulatorIp && (cleanGw == "10.0.2.2" || cleanGw.isEmpty())) {
+            return true
+        }
+        return cleanGw == "10.0.2.2" && localIps.isNotEmpty() && localIps.all { it.startsWith("10.0.2.") }
+    }
 }
 
 /**
@@ -1517,6 +1606,15 @@ class LanSyncServerController(
         val discoveredPeers: List<DiscoveredPeer>,
         val totalSentBytes: Long,
         val totalReceivedBytes: Long,
+    )
+
+    data class LocalLanDiagnostics(
+        val host: String?,
+        val port: Int,
+        val serverRunning: Boolean,
+        val gateway: String?,
+        val allLanIps: List<String>,
+        val isLikelyEmulatorNat: Boolean,
     )
 
     private class PeerSession(
@@ -1589,6 +1687,20 @@ class LanSyncServerController(
 
     @Volatile
     private var multicastLock: WifiManager.MulticastLock? = null
+
+    @Volatile
+    private var udpSocket: DatagramSocket? = null
+
+    @Volatile
+    private var networkActiveListenerProxy: Any? = null
+
+    @Volatile
+    private var gatewayFallbackUnbindKey: ByteArray? = null
+
+    private val udpDiscoveryRunning = AtomicBoolean(false)
+    private val rescanNonce = AtomicInteger(0)
+    private val lastGatewayDirectProbeMs = AtomicLong(0L)
+    private val discoveryStartedAtMs = AtomicLong(0L)
 
     @Volatile
     private var onPeerDiscoveredListener: ((DiscoveredPeer) -> Unit)? = null
@@ -1780,6 +1892,7 @@ class LanSyncServerController(
         advertiseNsd: Boolean = true,
         expectedSpaceIdHash: String = "",
         expectedPairingToken: String = "",
+        gatewayUnbindKey: ByteArray? = null,
     ): Int {
         require(LanSyncProtocolSpec.isSafePeerId(localPeerId)) { "Unsafe localPeerId: $localPeerId" }
         require(preferredPort == 0 || preferredPort in 1024..65535) {
@@ -1799,6 +1912,7 @@ class LanSyncServerController(
             if (closed.get()) {
                 throw IOException("LanSyncServerController has been closed")
             }
+            replaceGatewayFallbackUnbindKeyLocked(gatewayUnbindKey)
             if (running.get()) {
                 val prevSpaceHash = this.expectedSpaceIdHash
                 this.localPeerId = localPeerId
@@ -1810,6 +1924,9 @@ class LanSyncServerController(
                             staleSessionsToKick.add(session)
                         }
                     }
+                }
+                if (discovering.get() && cleanSpaceHash.isNotEmpty()) {
+                    startUdpDiscoveryLocked()
                 }
                 boundPort
             } else {
@@ -1824,19 +1941,19 @@ class LanSyncServerController(
                         soTimeout = ACCEPT_POLL_TIMEOUT_MS
                     }
                     createdSocket = socket
-                    var actualBoundHost: String? = null
-                    if (detectedLanIp != null && LanSyncProtocolSpec.isAllowedLanAddress(detectedLanIp)) {
+                    // 永远绑定通配 0.0.0.0（覆盖 Wi-Fi + 手机热点 AP + 桥接网卡，入站仍有私网白名单与空间哈希强鉴权）
+                    // preferredPort == 0 时优先尝试固定默认端口 48720，冲突时平滑回退随机端口 0。
+                    if (preferredPort == 0) {
                         try {
-                            socket.bind(InetSocketAddress(InetAddress.getByName(detectedLanIp), preferredPort))
-                            actualBoundHost = detectedLanIp
+                            socket.bind(InetSocketAddress(LanSyncProtocolSpec.DEFAULT_LAN_PORT))
                         } catch (_: IOException) {
-                            socket.bind(InetSocketAddress(preferredPort))
+                            socket.bind(InetSocketAddress(0))
                         }
                     } else {
                         socket.bind(InetSocketAddress(preferredPort))
                     }
                     serverSocket = socket
-                    boundHost = actualBoundHost
+                    boundHost = detectedLanIp
                     boundPort = socket.localPort
                     running.set(true)
 
@@ -1865,89 +1982,126 @@ class LanSyncServerController(
         return resultPort
     }
 
-    /** 开启同局域网 `_withyousync._tcp.` 设备发现（仅收录通过私网白名单的伴侣设备）。 */
+    /** 开启同局域网 `_withyousync._tcp.` NSD + 受控 UDP 48721 广播/默认网关单播双引擎设备发现。 */
     fun startDiscovery(onDiscovered: ((DiscoveredPeer) -> Unit)? = null): Boolean {
         if (onDiscovered != null) {
             onPeerDiscoveredListener = onDiscovered
         }
         synchronized(lifecycleLock) {
             if (closed.get()) return false
-            if (discovering.get()) return true
-            val nsd = getNsdManagerOrNull() ?: return false
+            val alreadyDiscovering = discovering.get()
+            discovering.set(true)
+            discoveryStartedAtMs.set(System.currentTimeMillis())
             acquireMulticastLockSafe()
-            val listener = object : NsdManager.DiscoveryListener {
-                override fun onDiscoveryStarted(regType: String) {
-                    synchronized(lifecycleLock) {
-                        if (nsdDiscoveryListener === this && !closed.get()) {
-                            discovering.set(true)
-                        }
-                    }
-                }
+            registerNetworkChangeMonitorSafe()
 
-                override fun onServiceFound(serviceInfo: NsdServiceInfo) {
-                    if (!discovering.get() || closed.get()) return
-                    val type = serviceInfo.serviceType ?: return
-                    if (!type.contains("_withyousync._tcp")) return
-                    val name = serviceInfo.serviceName ?: return
-                    if (name == registeredServiceName) return
-                    resolveDiscoveredServiceAsync(nsd, serviceInfo)
-                }
-
-                override fun onServiceLost(serviceInfo: NsdServiceInfo) {
-                    val name = serviceInfo.serviceName ?: return
-                    pendingNsdResolves.remove(name)
-                    synchronized(discoveredPeersLock) {
-                        discoveredPeers.remove(name)
-                    }
-                }
-
-                override fun onDiscoveryStopped(serviceType: String) {
-                    synchronized(lifecycleLock) {
-                        if (nsdDiscoveryListener === this) {
-                            discovering.set(false)
-                            nsdDiscoveryListener = null
-                            releaseMulticastLockSafe()
-                        }
-                    }
-                }
-
-                override fun onStartDiscoveryFailed(serviceType: String, errorCode: Int) {
-                    synchronized(lifecycleLock) {
-                        if (nsdDiscoveryListener === this) {
-                            discovering.set(false)
-                            nsdDiscoveryListener = null
-                            releaseMulticastLockSafe()
-                        }
-                    }
-                    runCatching { nsd.stopServiceDiscovery(this) }
-                }
-
-                override fun onStopDiscoveryFailed(serviceType: String, errorCode: Int) {
-                    synchronized(lifecycleLock) {
-                        if (nsdDiscoveryListener === this) {
-                            discovering.set(false)
-                            nsdDiscoveryListener = null
-                            releaseMulticastLockSafe()
-                        }
-                    }
-                }
-            }
-            return try {
-                nsdDiscoveryListener = listener
-                discovering.set(true)
-                nsd.discoverServices(
-                    LanSyncProtocolSpec.SERVICE_TYPE,
-                    NsdManager.PROTOCOL_DNS_SD,
-                    listener,
-                )
+            val udpActive = startUdpDiscoveryLocked()
+            val nsdActive = if (nsdDiscoveryListener != null) {
                 true
-            } catch (t: Throwable) {
-                Log.w(TAG, "NSD startDiscovery failed: ${t.javaClass.simpleName}")
-                nsdDiscoveryListener = null
-                discovering.set(false)
-                releaseMulticastLockSafe()
-                false
+            } else {
+                startNsdDiscoveryLocked()
             }
+
+            if (alreadyDiscovering) {
+                triggerRescanLocked()
+                return nsdActive || udpActive
+            }
+            if (!nsdActive && !udpActive) {
+                discovering.set(false)
+                unregisterNetworkChangeMonitorSafe()
+                releaseMulticastLockSafe()
+                return false
+            }
+            return true
+        }
+    }
+
+    /** 主动触发一次切网/手动立即重扫：立刻广播 UDP Probe + 向热点默认网关发单播 Probe，并按需拉起 NSD。 */
+    fun triggerRescan(): Boolean {
+        synchronized(lifecycleLock) {
+            if (closed.get() || !running.get()) return false
+            if (!discovering.get()) {
+                return startDiscovery()
+            }
+            return triggerRescanLocked()
+        }
+    }
+
+    private fun triggerRescanLocked(): Boolean {
+        discoveryStartedAtMs.set(System.currentTimeMillis())
+        rescanNonce.incrementAndGet()
+        boundHost = findLocalLanIpAddress()
+        if (nsdDiscoveryListener == null) {
+            startNsdDiscoveryLocked()
+        }
+        val udpOk = startUdpDiscoveryLocked()
+        if (udpOk) {
+            executeIoSafely { sendUdpProbeBurstOnce() }
+        }
+        return udpOk || nsdDiscoveryListener != null
+    }
+
+    private fun startNsdDiscoveryLocked(): Boolean {
+        val nsd = getNsdManagerOrNull() ?: return false
+        val listener = object : NsdManager.DiscoveryListener {
+            override fun onDiscoveryStarted(regType: String) {
+                // NSD 发现已就绪；实际发现总开关由 discovering 维护（与 UDP 双引擎解耦）
+            }
+
+            override fun onServiceFound(serviceInfo: NsdServiceInfo) {
+                if (!discovering.get() || closed.get()) return
+                val type = serviceInfo.serviceType ?: return
+                if (!type.contains("_withyousync._tcp")) return
+                val name = serviceInfo.serviceName ?: return
+                if (name == registeredServiceName) return
+                resolveDiscoveredServiceAsync(nsd, serviceInfo)
+            }
+
+            override fun onServiceLost(serviceInfo: NsdServiceInfo) {
+                val name = serviceInfo.serviceName ?: return
+                pendingNsdResolves.remove(name)
+                synchronized(discoveredPeersLock) {
+                    discoveredPeers.remove(name)
+                }
+            }
+
+            override fun onDiscoveryStopped(serviceType: String) {
+                synchronized(lifecycleLock) {
+                    if (nsdDiscoveryListener === this) {
+                        nsdDiscoveryListener = null
+                    }
+                }
+            }
+
+            override fun onStartDiscoveryFailed(serviceType: String, errorCode: Int) {
+                synchronized(lifecycleLock) {
+                    if (nsdDiscoveryListener === this) {
+                        nsdDiscoveryListener = null
+                    }
+                }
+                runCatching { nsd.stopServiceDiscovery(this) }
+            }
+
+            override fun onStopDiscoveryFailed(serviceType: String, errorCode: Int) {
+                synchronized(lifecycleLock) {
+                    if (nsdDiscoveryListener === this) {
+                        nsdDiscoveryListener = null
+                    }
+                }
+            }
+        }
+        return try {
+            nsdDiscoveryListener = listener
+            nsd.discoverServices(
+                LanSyncProtocolSpec.SERVICE_TYPE,
+                NsdManager.PROTOCOL_DNS_SD,
+                listener,
+            )
+            true
+        } catch (t: Throwable) {
+            Log.w(TAG, "NSD startDiscovery failed (falling back to UDP discovery): ${t.javaClass.simpleName}")
+            nsdDiscoveryListener = null
+            false
         }
     }
 
@@ -1959,6 +2113,8 @@ class LanSyncServerController(
 
     private fun stopDiscoveryLocked() {
         discovering.set(false)
+        stopUdpDiscoveryLocked()
+        unregisterNetworkChangeMonitorSafe()
         val listener = nsdDiscoveryListener
         nsdDiscoveryListener = null
         if (listener != null) {
@@ -2226,6 +2382,28 @@ class LanSyncServerController(
     /** 查询本机首选局域网私网 IPv4（仅返回通过 [LanSyncProtocolSpec.isAllowedLanAddress] 的非 VPN/非蜂窝活动网卡地址）。 */
     fun findLocalLanIpAddress(): String? = Companion.findLocalLanIpAddress()
 
+    /** 查询本机全部活跃局域网私网 IPv4（热点 AP 优先，其次 Wi-Fi/桥接/有线）。 */
+    fun findLocalLanIpAddresses(): List<String> = Companion.findLocalLanIpAddresses()
+
+    /** 只读查询本机默认网关 IPv4（供热点客户端定位热点主机与模拟器识别 NAT 网关）。 */
+    fun findDefaultGatewayIpv4(): String? = Companion.findDefaultGatewayIpv4(appContext)
+
+    /** 获取完整本机局域网诊断信息（绝不建 socket 或触发外联）。 */
+    fun getLocalLanDiagnostics(): LocalLanDiagnostics {
+        val isRunning = running.get()
+        val allIps = findLocalLanIpAddresses()
+        val preferredHost = allIps.firstOrNull() ?: boundHost
+        val gateway = findDefaultGatewayIpv4()
+        return LocalLanDiagnostics(
+            host = preferredHost,
+            port = if (isRunning) boundPort else 0,
+            serverRunning = isRunning,
+            gateway = gateway,
+            allLanIps = allIps,
+            isLikelyEmulatorNat = LanSyncProtocolSpec.isLikelyEmulatorNat(allIps, gateway),
+        )
+    }
+
     /**
      * 干净停止服务端、设备发现与全部活动连接（幂等、异常不崩溃）。
      * 绝不在调用线程阻塞执行网络 `output.write/flush`，确保主线程 `onStop`/`onDestroy` 零 ANR 与零 `NetworkOnMainThreadException`。
@@ -2250,6 +2428,7 @@ class LanSyncServerController(
             running.set(false)
             stopDiscoveryLocked()
             unregisterNsdServiceSafe()
+            replaceGatewayFallbackUnbindKeyLocked(null)
             srv = serverSocket
             serverSocket = null
             boundHost = null
@@ -2467,21 +2646,27 @@ class LanSyncServerController(
                 LanSyncProtocolSpec.HandshakeAuthDecision.AUTHORIZED -> Unit
             }
 
-            // 防重复 X-WithYou-Peer 顶替已有活跃伴侣会话：跨源冲突或同源过多入站一律返回 409 Conflict
+            // V11.7 切网热替换：当前入站已通过 expectedSpaceIdHash（及可选 pairingToken）强鉴权，
+            // 若同 peerId 来自新 remoteHost（如伴侣从 Wi-Fi 切至手机热点换了 IP），
+            // 主动踢掉旧半开入站会话并放行新会话，彻底解除 90s 409 Conflict 误杀；
+            // 同源超额入站亦仅清理最旧会话后放行最新有效连接。
             val existingSamePeerInbound = sessions.values.filter {
                 it.peerId == handshake.peerId && !it.isClientRole && it.isAlive()
             }
-            val hasDifferentHostConflict = existingSamePeerInbound.any { it.remoteHost != remoteHost }
-            if (hasDifferentHostConflict || existingSamePeerInbound.size >= MAX_INBOUND_PER_PEER) {
-                val conflict = LanSyncProtocolSpec.buildConflictHandshakeResponse()
-                    .toByteArray(StandardCharsets.US_ASCII)
-                runCatching {
-                    socket.getOutputStream().write(conflict)
-                    socket.getOutputStream().flush()
-                    recordTraffic(sent = conflict.size.toLong(), received = 0L)
+            val staleDifferentHost = existingSamePeerInbound.filter { it.remoteHost != remoteHost }
+            if (staleDifferentHost.isNotEmpty()) {
+                for (stale in staleDifferentHost) {
+                    removeAndNotifyDisconnect(stale)
                 }
-                runCatching { socket.close() }
-                return
+            }
+            val remainingSameHost = existingSamePeerInbound
+                .filter { it.remoteHost == remoteHost && it.isAlive() }
+                .sortedBy { it.lastActiveAtMs.get() }
+            if (remainingSameHost.size >= MAX_INBOUND_PER_PEER) {
+                val excessCount = remainingSameHost.size - MAX_INBOUND_PER_PEER + 1
+                for (idx in 0 until excessCount) {
+                    removeAndNotifyDisconnect(remainingSameHost[idx])
+                }
             }
 
             val responseBytes = LanSyncProtocolSpec.buildServerHandshakeResponse(
@@ -3025,6 +3210,319 @@ class LanSyncServerController(
         }
     }
 
+    // =========================================================================
+    // V11.7 受控 UDP 48721 局域网广播 + 热点默认网关单播 Probe + 切网监听
+    // 严格仅在 running && discovering && expectedSpaceIdHash 非空期间运行，单人 0 发包
+    // =========================================================================
+
+    private fun replaceGatewayFallbackUnbindKeyLocked(newKey: ByteArray?) {
+        val old = gatewayFallbackUnbindKey
+        gatewayFallbackUnbindKey = newKey?.takeIf { it.isNotEmpty() }?.copyOf()
+        if (old != null) {
+            Arrays.fill(old, 0.toByte())
+        }
+    }
+
+    private fun copyGatewayFallbackUnbindKey(): ByteArray? = synchronized(lifecycleLock) {
+        gatewayFallbackUnbindKey?.copyOf()
+    }
+
+    private fun startUdpDiscoveryLocked(): Boolean {
+        if (!running.get() || closed.get()) return false
+        if (expectedSpaceIdHash.isEmpty() || boundPort !in 1024..65535) return false
+        if (udpDiscoveryRunning.get() && udpSocket?.isClosed == false) return true
+
+        val sock = try {
+            DatagramSocket(null).apply {
+                reuseAddress = true
+                broadcast = true
+                soTimeout = UDP_RECV_POLL_TIMEOUT_MS
+                try {
+                    bind(InetSocketAddress(LanSyncProtocolSpec.UDP_DISCOVERY_PORT))
+                } catch (_: IOException) {
+                    bind(InetSocketAddress(0))
+                }
+            }
+        } catch (t: Throwable) {
+            Log.w(TAG, "UDP discovery socket bind failed: ${t.javaClass.simpleName}")
+            return false
+        }
+
+        udpSocket = sock
+        udpDiscoveryRunning.set(true)
+        val recvScheduled = executeIoSafely { udpReceiveLoop(sock) }
+        val beaconScheduled = executeIoSafely { udpBeaconLoop(sock) }
+        if (!recvScheduled || !beaconScheduled) {
+            udpDiscoveryRunning.set(false)
+            udpSocket = null
+            runCatching { sock.close() }
+            return false
+        }
+        return true
+    }
+
+    private fun stopUdpDiscoveryLocked() {
+        udpDiscoveryRunning.set(false)
+        val sock = udpSocket
+        udpSocket = null
+        if (sock != null) {
+            runCatching { sock.close() }
+        }
+    }
+
+    private fun udpReceiveLoop(sock: DatagramSocket) {
+        val buf = ByteArray(LanSyncProtocolSpec.MAX_UDP_DISCOVERY_PACKET_BYTES)
+        while (udpDiscoveryRunning.get() && running.get() && discovering.get() && !closed.get() && !sock.isClosed) {
+            try {
+                val datagram = DatagramPacket(buf, buf.size)
+                sock.receive(datagram)
+                if (!udpDiscoveryRunning.get() || !running.get() || !discovering.get() || closed.get()) {
+                    break
+                }
+                val senderIp = datagram.address?.hostAddress?.substringBefore('%') ?: continue
+                if (!LanSyncProtocolSpec.isAllowedLanAddress(senderIp)) continue
+                val packet = LanSyncProtocolSpec.decodeUdpDiscoveryPacket(datagram.data, datagram.length) ?: continue
+                val expectedHash = expectedSpaceIdHash
+                if (expectedHash.isEmpty() || !constantTimeAsciiEquals(packet.spaceIdHash, expectedHash)) {
+                    continue
+                }
+                if (packet.peerId == localPeerId) continue
+                if (packet.wsPort == boundPort && isSelfLocalAddress(senderIp)) continue
+
+                val svcKey = "udp:${packet.peerId}"
+                val peer = DiscoveredPeer(
+                    serviceName = "${LanSyncProtocolSpec.SERVICE_NAME_PREFIX}${packet.peerId}",
+                    host = senderIp,
+                    port = packet.wsPort,
+                    peerId = packet.peerId,
+                    discoveredAtMs = System.currentTimeMillis(),
+                )
+                synchronized(discoveredPeersLock) {
+                    discoveredPeers[svcKey] = peer
+                }
+                runCatching { onPeerDiscoveredListener?.invoke(peer) }
+
+                // 收到 PROBE 立即向来源 IP:Port 单播 PONG（热点主机收到客户端 Probe 后 200ms 内完成双向互发现）
+                if (packet.isProbe && boundPort in 1024..65535) {
+                    val pongBytes = runCatching {
+                        LanSyncProtocolSpec.encodeUdpDiscoveryPacket(
+                            isProbe = false,
+                            spaceIdHash = expectedHash,
+                            peerId = localPeerId,
+                            wsPort = boundPort,
+                        )
+                    }.getOrNull()
+                    if (pongBytes != null) {
+                        val replyPort = if (datagram.port in 1..65535) {
+                            datagram.port
+                        } else {
+                            LanSyncProtocolSpec.UDP_DISCOVERY_PORT
+                        }
+                        runCatching {
+                            sock.send(DatagramPacket(pongBytes, pongBytes.size, datagram.address, replyPort))
+                        }
+                    }
+                }
+            } catch (_: SocketTimeoutException) {
+                // 正常超时轮询退出条件
+            } catch (_: IOException) {
+                if (!udpDiscoveryRunning.get() || closed.get() || sock.isClosed) break
+            } catch (_: Throwable) {
+                if (!udpDiscoveryRunning.get() || closed.get() || sock.isClosed) break
+            }
+        }
+    }
+
+    private fun udpBeaconLoop(sock: DatagramSocket) {
+        var lastNetworkFingerprint = currentNetworkFingerprint()
+        var lastObservedNonce = rescanNonce.get()
+        while (udpDiscoveryRunning.get() && running.get() && discovering.get() && !closed.get() && !sock.isClosed) {
+            try {
+                sendUdpProbeBurstWithSocket(sock)
+
+                // 检测网卡或默认网关变化（刚连上热点 / 切换 Wi-Fi / 打开热点），自动刷新 NSD 与重扫计时
+                val nextFingerprint = currentNetworkFingerprint()
+                if (nextFingerprint != lastNetworkFingerprint) {
+                    lastNetworkFingerprint = nextFingerprint
+                    discoveryStartedAtMs.set(System.currentTimeMillis())
+                    boundHost = findLocalLanIpAddress()
+                    synchronized(lifecycleLock) {
+                        if (running.get() && discovering.get() && !closed.get()) {
+                            unregisterNsdServiceSafe()
+                            registerNsdServiceSafe(localPeerId, boundPort)
+                            val prevNsd = nsdDiscoveryListener
+                            nsdDiscoveryListener = null
+                            if (prevNsd != null) {
+                                runCatching { getNsdManagerOrNull()?.stopServiceDiscovery(prevNsd) }
+                            }
+                            startNsdDiscoveryLocked()
+                        }
+                    }
+                }
+
+                // 3 秒无任何发现与活跃连接时，若存在私网默认网关（热点主机或模拟器 10.0.2.2），
+                // 后台静默执行一次带空间哈希强鉴权的 gateway:48720 直连兜底。
+                maybeAttemptGatewayDirectFallback()
+
+                val deadlineMs = System.currentTimeMillis() + UDP_BEACON_INTERVAL_MS
+                while (System.currentTimeMillis() < deadlineMs) {
+                    if (!udpDiscoveryRunning.get() || !running.get() || !discovering.get() || closed.get() || sock.isClosed) {
+                        return
+                    }
+                    val currentNonce = rescanNonce.get()
+                    if (currentNonce != lastObservedNonce) {
+                        lastObservedNonce = currentNonce
+                        break
+                    }
+                    try {
+                        Thread.sleep(UDP_BEACON_SLEEP_SLICE_MS)
+                    } catch (_: InterruptedException) {
+                        return
+                    }
+                }
+            } catch (_: Throwable) {
+                if (!udpDiscoveryRunning.get() || closed.get() || sock.isClosed) break
+            }
+        }
+    }
+
+    private fun sendUdpProbeBurstOnce() {
+        val sock = udpSocket ?: return
+        if (!udpDiscoveryRunning.get() || !running.get() || !discovering.get() || closed.get() || sock.isClosed) {
+            return
+        }
+        sendUdpProbeBurstWithSocket(sock)
+    }
+
+    private fun sendUdpProbeBurstWithSocket(sock: DatagramSocket) {
+        val spaceHash = expectedSpaceIdHash
+        val peerId = localPeerId
+        val wsPort = boundPort
+        if (spaceHash.isEmpty() || wsPort !in 1024..65535) return
+        val probeBytes = runCatching {
+            LanSyncProtocolSpec.encodeUdpDiscoveryPacket(
+                isProbe = true,
+                spaceIdHash = spaceHash,
+                peerId = peerId,
+                wsPort = wsPort,
+            )
+        }.getOrNull() ?: return
+
+        val targets = LinkedHashSet<InetAddress>()
+        for (bcast in findLocalBroadcastAddresses()) {
+            targets.add(bcast)
+        }
+        val gw = findDefaultGatewayIpv4()
+        if (!gw.isNullOrEmpty() &&
+            LanSyncProtocolSpec.isAllowedLanAddress(gw) &&
+            !isSelfLocalAddress(gw)
+        ) {
+            runCatching { InetAddress.getByName(gw) }.getOrNull()?.let { targets.add(it) }
+        }
+
+        for (target in targets) {
+            if (!udpDiscoveryRunning.get() || closed.get() || sock.isClosed) break
+            runCatching {
+                sock.send(
+                    DatagramPacket(
+                        probeBytes,
+                        probeBytes.size,
+                        target,
+                        LanSyncProtocolSpec.UDP_DISCOVERY_PORT,
+                    ),
+                )
+            }
+        }
+    }
+
+    private fun maybeAttemptGatewayDirectFallback() {
+        if (!running.get() || !discovering.get() || closed.get()) return
+        if (sessions.values.any { it.isAlive() }) return
+        val hasDiscovered = synchronized(discoveredPeersLock) { discoveredPeers.isNotEmpty() }
+        if (hasDiscovered) return
+        val now = System.currentTimeMillis()
+        if (now - discoveryStartedAtMs.get() < GATEWAY_DIRECT_FALLBACK_DELAY_MS) return
+        val prevAttempt = lastGatewayDirectProbeMs.get()
+        if (now - prevAttempt < GATEWAY_DIRECT_RETRY_COOLDOWN_MS) return
+        val gw = findDefaultGatewayIpv4() ?: return
+        if (!LanSyncProtocolSpec.isAllowedLanAddress(gw) || isSelfLocalAddress(gw)) return
+        val spaceHash = expectedSpaceIdHash
+        if (spaceHash.isEmpty()) return
+        if (!lastGatewayDirectProbeMs.compareAndSet(prevAttempt, now)) return
+
+        executeIoSafely {
+            val unbindKey = copyGatewayFallbackUnbindKey()
+            try {
+                if (!running.get() || closed.get() || sessions.values.any { it.isAlive() }) return@executeIoSafely
+                val connectedPeer = connectToPeer(
+                    host = gw,
+                    port = LanSyncProtocolSpec.DEFAULT_LAN_PORT,
+                    localPeerId = localPeerId,
+                    spaceIdHash = spaceHash,
+                    unbindKey = unbindKey,
+                )
+                val peer = DiscoveredPeer(
+                    serviceName = "${LanSyncProtocolSpec.SERVICE_NAME_PREFIX}$connectedPeer",
+                    host = gw,
+                    port = LanSyncProtocolSpec.DEFAULT_LAN_PORT,
+                    peerId = connectedPeer,
+                    discoveredAtMs = System.currentTimeMillis(),
+                )
+                synchronized(discoveredPeersLock) {
+                    discoveredPeers["gw:$connectedPeer"] = peer
+                }
+                runCatching { onPeerDiscoveredListener?.invoke(peer) }
+            } catch (_: Throwable) {
+                // 网关未运行服务或拒连时静默忽略，绝不影响本地监听与继续发现
+            } finally {
+                if (unbindKey != null) {
+                    Arrays.fill(unbindKey, 0.toByte())
+                }
+            }
+        }
+    }
+
+    private fun currentNetworkFingerprint(): String {
+        val ips = findLocalLanIpAddresses().joinToString(",")
+        val gw = findDefaultGatewayIpv4().orEmpty()
+        return "$ips|$gw"
+    }
+
+    /**
+     * 通过运行时反射注册 `ConnectivityManager.OnNetworkActiveListener`（零编译期依赖，兼容纯 JVM 单测），
+     * 切网/连上热点时立即触发重扫；[stopDiscoveryLocked] 与 [stopInternal] 必注销防泄漏。
+     */
+    private fun registerNetworkChangeMonitorSafe() {
+        if (networkActiveListenerProxy != null) return
+        runCatching {
+            val cm = appContext.getSystemService("connectivity") ?: return
+            val listenerClass = Class.forName("android.net.ConnectivityManager\$OnNetworkActiveListener")
+            val addMethod = cm.javaClass.getMethod("addDefaultNetworkActiveListener", listenerClass)
+            val proxy = Proxy.newProxyInstance(
+                listenerClass.classLoader,
+                arrayOf(listenerClass),
+            ) { _, method, _ ->
+                if (method.name == "onNetworkActive" && running.get() && discovering.get() && !closed.get()) {
+                    executeIoSafely { triggerRescan() }
+                }
+                null
+            }
+            addMethod.invoke(cm, proxy)
+            networkActiveListenerProxy = proxy
+        }
+    }
+
+    private fun unregisterNetworkChangeMonitorSafe() {
+        val proxy = networkActiveListenerProxy ?: return
+        networkActiveListenerProxy = null
+        runCatching {
+            val cm = appContext.getSystemService("connectivity") ?: return
+            val listenerClass = Class.forName("android.net.ConnectivityManager\$OnNetworkActiveListener")
+            val removeMethod = cm.javaClass.getMethod("removeDefaultNetworkActiveListener", listenerClass)
+            removeMethod.invoke(cm, proxy)
+        }
+    }
+
     companion object {
         private const val TAG = "LanSyncServerController"
         private const val ACCEPT_POLL_TIMEOUT_MS = 1_500
@@ -3039,10 +3537,15 @@ class LanSyncServerController(
         private const val FRAGMENT_BUFFER_SHRINK_THRESHOLD_BYTES = 256 * 1024
         // 与 allowCoreThreadTimeOut(true) 配合，使 acceptLoop / readFrameLoop 等长驻阻塞任务
         // 不会占满 core 线程而把新入站 handleInboundClient 饿死在有界队列中，同时严守 12 线程上限。
-        private const val IO_MAX_POOL_SIZE = 12
+        private const val IO_MAX_POOL_SIZE = 16
         private const val IO_CORE_POOL_SIZE = IO_MAX_POOL_SIZE
         private const val IO_KEEP_ALIVE_SECONDS = 30L
         private const val IO_QUEUE_CAPACITY = 64
+        private const val UDP_RECV_POLL_TIMEOUT_MS = 1_000
+        private const val UDP_BEACON_INTERVAL_MS = 2_500L
+        private const val UDP_BEACON_SLEEP_SLICE_MS = 250L
+        private const val GATEWAY_DIRECT_FALLBACK_DELAY_MS = 3_000L
+        private const val GATEWAY_DIRECT_RETRY_COOLDOWN_MS = 12_000L
         private const val MAX_CONCURRENT_PEERS = 8
         private const val MAX_PRE_AUTH_CONNECTIONS = 8
         private const val MAX_INBOUND_PER_PEER = 2
@@ -3074,26 +3577,52 @@ class LanSyncServerController(
             "lo",
         )
 
+        private val HOTSPOT_IFACE_PREFIXES = listOf(
+            "softap",
+            "ap",
+            "swlan",
+            "tether",
+            "rndis",
+        )
+
+        private val PREFERRED_LAN_IFACE_PREFIXES = listOf(
+            "softap",
+            "ap",
+            "swlan",
+            "wlan",
+            "br",
+            "bridge",
+            "tether",
+            "rndis",
+            "eth",
+            "en",
+        )
+
         /**
          * 纯只读查询本机首选局域网私网 IPv4（绝不建 socket、绝不发包、绝不唤醒 NSD/ServerSocket）。
          * 严格排除蜂窝与 VPN 虚拟网卡且绝不兜底返回蜂窝/VPN 地址；
-         * 优先返回 Wi-Fi (`wlan*`/`swlan*`/`ap*`) / 有线网卡 (`eth*`/`en*`) 上的 RFC 1918 地址，其次其他非 VPN 私网 IP，最后 169.254.*。
+         * 优先返回热点 AP 网卡 (`softap*`/`ap*`/`swlan*`/`tether*`/`rndis*`)，其次 Wi-Fi/桥接/有线 (`wlan*`/`br*`/`bridge*`/`eth*`/`en*`)，
+         * 再其次其他非 VPN 私网 IP，最后 169.254.*。
          */
-        fun findLocalLanIpAddress(): String? {
+        fun findLocalLanIpAddress(): String? = findLocalLanIpAddresses().firstOrNull()
+
+        /**
+         * 纯只读返回本机全部活跃局域网私网 IPv4 列表（按热点 AP > Wi-Fi/桥接/有线 > 其他私网 > 169.254.* 排序，已去重）。
+         */
+        fun findLocalLanIpAddresses(): List<String> {
             return try {
-                var bestWifiOrEth: String? = null
-                var fallbackPrivate: String? = null
-                var fallbackLinkLocal: String? = null
-                val interfaces = NetworkInterface.getNetworkInterfaces() ?: return null
+                val hotspotPrivate = LinkedHashSet<String>()
+                val wifiOrEthPrivate = LinkedHashSet<String>()
+                val fallbackPrivate = LinkedHashSet<String>()
+                val fallbackLinkLocal = LinkedHashSet<String>()
+                val interfaces = NetworkInterface.getNetworkInterfaces() ?: return emptyList()
                 while (interfaces.hasMoreElements()) {
                     val iface = interfaces.nextElement()
                     if (!iface.isUp || iface.isLoopback || iface.isVirtual) continue
                     val ifaceName = iface.name?.lowercase(Locale.ROOT).orEmpty()
-                    val isPreferredLanIface = ifaceName.startsWith("wlan") ||
-                        ifaceName.startsWith("swlan") ||
-                        ifaceName.startsWith("eth") ||
-                        ifaceName.startsWith("en") ||
-                        ifaceName.startsWith("ap")
+                    val isHotspotIface = HOTSPOT_IFACE_PREFIXES.any { ifaceName.startsWith(it) }
+                    val isPreferredLanIface = isHotspotIface ||
+                        PREFERRED_LAN_IFACE_PREFIXES.any { ifaceName.startsWith(it) }
                     val isLikelyVpnOrCellular = !isPreferredLanIface &&
                         VPN_OR_CELLULAR_IFACE_PREFIXES.any { ifaceName.startsWith(it) }
                     if (isLikelyVpnOrCellular) continue
@@ -3105,23 +3634,156 @@ class LanSyncServerController(
                             val ip = addr.hostAddress ?: continue
                             if (!LanSyncProtocolSpec.isAllowedLanAddress(ip)) continue
                             when {
-                                ip.startsWith("169.254.") -> {
-                                    if (fallbackLinkLocal == null) fallbackLinkLocal = ip
-                                }
-                                isPreferredLanIface -> {
-                                    if (bestWifiOrEth == null) bestWifiOrEth = ip
-                                }
-                                else -> {
-                                    if (fallbackPrivate == null) fallbackPrivate = ip
-                                }
+                                ip.startsWith("169.254.") -> fallbackLinkLocal.add(ip)
+                                isHotspotIface -> hotspotPrivate.add(ip)
+                                isPreferredLanIface -> wifiOrEthPrivate.add(ip)
+                                else -> fallbackPrivate.add(ip)
                             }
                         }
                     }
                 }
-                bestWifiOrEth ?: fallbackPrivate ?: fallbackLinkLocal
+                val ordered = ArrayList<String>(
+                    hotspotPrivate.size + wifiOrEthPrivate.size + fallbackPrivate.size + fallbackLinkLocal.size,
+                )
+                ordered.addAll(hotspotPrivate)
+                for (ip in wifiOrEthPrivate) {
+                    if (!ordered.contains(ip)) ordered.add(ip)
+                }
+                for (ip in fallbackPrivate) {
+                    if (!ordered.contains(ip)) ordered.add(ip)
+                }
+                for (ip in fallbackLinkLocal) {
+                    if (!ordered.contains(ip)) ordered.add(ip)
+                }
+                ordered
             } catch (_: Throwable) {
-                null
+                emptyList()
             }
+        }
+
+        /**
+         * 收集本机全部活跃局域网网卡的 IPv4 定向广播地址 + 255.255.255.255（严格排除 VPN/蜂窝/回环）。
+         */
+        fun findLocalBroadcastAddresses(): List<InetAddress> {
+            val out = LinkedHashSet<InetAddress>()
+            runCatching {
+                val interfaces = NetworkInterface.getNetworkInterfaces() ?: return@runCatching
+                while (interfaces.hasMoreElements()) {
+                    val iface = interfaces.nextElement()
+                    if (!iface.isUp || iface.isLoopback || iface.isVirtual) continue
+                    val ifaceName = iface.name?.lowercase(Locale.ROOT).orEmpty()
+                    val isPreferred = PREFERRED_LAN_IFACE_PREFIXES.any { ifaceName.startsWith(it) }
+                    val isVpnOrCell = !isPreferred &&
+                        VPN_OR_CELLULAR_IFACE_PREFIXES.any { ifaceName.startsWith(it) }
+                    if (isVpnOrCell) continue
+                    for (ifAddr in iface.interfaceAddresses) {
+                        val addr = ifAddr.address
+                        if (addr !is Inet4Address || addr.isLoopbackAddress) continue
+                        val ip = addr.hostAddress ?: continue
+                        if (!LanSyncProtocolSpec.isAllowedLanAddress(ip)) continue
+                        val bcast = ifAddr.broadcast
+                        if (bcast is Inet4Address && !bcast.isLoopbackAddress) {
+                            out.add(bcast)
+                        }
+                    }
+                }
+            }
+            runCatching { InetAddress.getByName("255.255.255.255") }.getOrNull()?.let { out.add(it) }
+            return ArrayList(out)
+        }
+
+        /**
+         * 纯只读探测默认网关 IPv4（三重兼容：ConnectivityManager LinkProperties -> WifiManager dhcpInfo -> /proc/net/route）。
+         * 仅返回通过 [LanSyncProtocolSpec.isAllowedLanAddress] 的私网网关地址，零网络发包。
+         */
+        fun findDefaultGatewayIpv4(context: Context?): String? {
+            // 1. ConnectivityManager.getLinkProperties(activeNetwork).routes（API 23+，零编译期依赖）
+            if (context != null) {
+                val linkPropsGateway = runCatching {
+                    val cm = context.applicationContext.getSystemService("connectivity") ?: return@runCatching null
+                    val activeNet = cm.javaClass.getMethod("getActiveNetwork").invoke(cm) ?: return@runCatching null
+                    val netClass = Class.forName("android.net.Network")
+                    val lp = cm.javaClass.getMethod("getLinkProperties", netClass).invoke(cm, activeNet)
+                        ?: return@runCatching null
+                    val routes = lp.javaClass.getMethod("getRoutes").invoke(lp) as? Iterable<*>
+                        ?: return@runCatching null
+                    for (route in routes) {
+                        if (route == null) continue
+                        val isDefault = (route.javaClass.getMethod("isDefaultRoute").invoke(route) as? Boolean) == true
+                        if (!isDefault) continue
+                        val gwAddr = route.javaClass.getMethod("getGateway").invoke(route) as? Inet4Address
+                            ?: continue
+                        val host = gwAddr.hostAddress?.trim().orEmpty()
+                        if (LanSyncProtocolSpec.isAllowedLanAddress(host)) {
+                            return@runCatching host
+                        }
+                    }
+                    null
+                }.getOrNull()
+                if (!linkPropsGateway.isNullOrEmpty()) return linkPropsGateway
+
+                // 2. WifiManager.dhcpInfo.gateway（热点客户端在旧 ROM 上最稳定）
+                val dhcpGateway = runCatching {
+                    val wifi = context.applicationContext.getSystemService(Context.WIFI_SERVICE) ?: return@runCatching null
+                    val dhcpInfo = wifi.javaClass.getMethod("getDhcpInfo").invoke(wifi) ?: return@runCatching null
+                    val gwInt = (dhcpInfo.javaClass.getField("gateway").get(dhcpInfo) as? Int) ?: 0
+                    if (gwInt == 0) return@runCatching null
+                    val ip = intToIpv4LittleEndian(gwInt)
+                    if (LanSyncProtocolSpec.isAllowedLanAddress(ip)) ip else null
+                }.getOrNull()
+                if (!dhcpGateway.isNullOrEmpty()) return dhcpGateway
+            }
+
+            // 3. 只读 Linux /proc/net/route 兜底
+            return readDefaultGatewayFromProcRoute()
+        }
+
+        /** 纯只读收集本机局域网诊断快照（不初始化 Controller、不建 socket、单人 0 字节外联）。 */
+        fun collectLocalLanDiagnostics(context: Context?): LocalLanDiagnostics {
+            val allIps = findLocalLanIpAddresses()
+            val gw = findDefaultGatewayIpv4(context)
+            return LocalLanDiagnostics(
+                host = allIps.firstOrNull(),
+                port = 0,
+                serverRunning = false,
+                gateway = gw,
+                allLanIps = allIps,
+                isLikelyEmulatorNat = LanSyncProtocolSpec.isLikelyEmulatorNat(allIps, gw),
+            )
+        }
+
+        private fun intToIpv4LittleEndian(value: Int): String {
+            val b0 = value and 0xFF
+            val b1 = (value ushr 8) and 0xFF
+            val b2 = (value ushr 16) and 0xFF
+            val b3 = (value ushr 24) and 0xFF
+            return "$b0.$b1.$b2.$b3"
+        }
+
+        private fun readDefaultGatewayFromProcRoute(): String? {
+            return runCatching {
+                val file = File("/proc/net/route")
+                if (!file.isFile || !file.canRead()) return@runCatching null
+                val lines = file.readLines(StandardCharsets.US_ASCII)
+                for (i in 1 until lines.size) {
+                    val cols = lines[i].trim().split(Regex("""\s+"""))
+                    if (cols.size < 4) continue
+                    val ifaceName = cols[0].lowercase(Locale.ROOT)
+                    val isPreferred = PREFERRED_LAN_IFACE_PREFIXES.any { ifaceName.startsWith(it) }
+                    val isVpnOrCell = !isPreferred &&
+                        VPN_OR_CELLULAR_IFACE_PREFIXES.any { ifaceName.startsWith(it) }
+                    if (isVpnOrCell) continue
+                    val destHex = cols[1]
+                    val gwHex = cols[2]
+                    if (destHex != "00000000" || gwHex == "00000000" || gwHex.length != 8) continue
+                    val gwLong = gwHex.toLongOrNull(16) ?: continue
+                    val ip = intToIpv4LittleEndian(gwLong.toInt())
+                    if (LanSyncProtocolSpec.isAllowedLanAddress(ip)) {
+                        return@runCatching ip
+                    }
+                }
+                null
+            }.getOrNull()
         }
     }
 }

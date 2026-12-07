@@ -976,7 +976,7 @@ void main() {
         find.byKey(const Key('settings_couple_activity_feed_tile')),
         findsNothing,
       );
-      expect(find.text('与你同框 · V11.5'), findsOneWidget);
+      expect(find.text('与你同框 · V11.7'), findsOneWidget);
 
       await tester.ensureVisible(
         find.byKey(const Key('settings_couple_space_hub_tile')),

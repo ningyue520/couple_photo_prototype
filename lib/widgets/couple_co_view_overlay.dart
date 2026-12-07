@@ -1,5 +1,6 @@
 import 'dart:async';
 import 'dart:math' as math;
+import 'dart:ui' as ui;
 
 import 'package:flutter/scheduler.dart';
 import 'package:material_ui/material_ui.dart';
@@ -10,12 +11,14 @@ import '../services/sync/couple_space_store.dart';
 import '../theme/app_motion.dart';
 import '../theme/app_theme.dart';
 import '../theme/theme_typography.dart';
+import 'co_view_danmaku_stage.dart';
 import 'glass_toast.dart';
 import 'spring_pressable.dart';
 
-/// V11.5 紧凑版指尖涟漪微意象选择器（去冗余文字、高 34dp、显式消费点击防透传）：
-/// - 手机竖屏态直接嵌入看图页底部流式 `Column` 首项（物理 0 重叠）；
-/// - 平板横屏对开态通过 `embeddedInTopBar: true` 并入顶部同屏细条右侧同行，释放照片底部净空。
+/// V11.7 极净液态玻璃版指尖涟漪与快捷轻词条（高 <= 34dp、显式消费点击防透传）：
+/// - 彻底采用温柔轻词 `['看这里', '超喜欢', '♥']`（第三枚矢量玫瑰红心形）；
+/// - 独立态采用半透液态玻璃材质 + 柔光选中态，告别厚黑膏药；
+/// - 平板横屏对开态通过 `embeddedInTopBar: true` 并入顶部同屏细条右侧同行。
 class CoViewMicroReactionDock extends StatelessWidget {
   const CoViewMicroReactionDock({
     super.key,
@@ -32,6 +35,7 @@ class CoViewMicroReactionDock extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
+    final bool reduceMotion = AppMotion.reduceMotionOf(context);
     final Widget chipsRow = Row(
       mainAxisSize: MainAxisSize.min,
       children: <Widget>[
@@ -57,28 +61,56 @@ class CoViewMicroReactionDock extends StatelessWidget {
       );
     }
 
-    final Color bg = theme.cardSurfaceBg.withValues(
-      alpha: theme.isLight ? 0.92 : 0.86,
+    final bool isLight = theme.isLight;
+    final Color bg = isLight
+        ? theme.paperFrameBg.withValues(alpha: 0.86)
+        : theme.glassFill.withValues(alpha: 0.72);
+    final Color borderColor = isLight
+        ? theme.cardBorderColor
+        : Colors.white.withValues(alpha: 0.13);
+
+    final Widget pillContainer = Container(
+      key: const Key('co_view_micro_reaction_bar'),
+      height: 34,
+      padding: const EdgeInsets.symmetric(horizontal: 4, vertical: 3),
+      decoration: BoxDecoration(
+        color: bg,
+        borderRadius: BorderRadius.circular(999),
+        border: Border.all(
+          color: borderColor,
+          width: 0.65,
+        ),
+      ),
+      child: SingleChildScrollView(
+        scrollDirection: Axis.horizontal,
+        child: chipsRow,
+      ),
     );
+
     return GestureDetector(
       behavior: HitTestBehavior.opaque,
       onTap: () {},
-      child: Container(
-        key: const Key('co_view_micro_reaction_bar'),
-        height: 34,
-        padding: const EdgeInsets.symmetric(horizontal: 4, vertical: 3),
+      child: DecoratedBox(
         decoration: BoxDecoration(
-          color: bg,
           borderRadius: BorderRadius.circular(999),
-          border: Border.all(
-            color: theme.cardBorderColor,
-            width: 0.6,
-          ),
-          boxShadow: theme.opticalCardShadows(compact: true),
+          boxShadow: <BoxShadow>[
+            BoxShadow(
+              color: theme.pack.opticalShadowInk.withValues(
+                alpha: isLight ? 0.06 : 0.18,
+              ),
+              blurRadius: 12,
+              offset: const Offset(0, 3),
+            ),
+          ],
         ),
-        child: SingleChildScrollView(
-          scrollDirection: Axis.horizontal,
-          child: chipsRow,
+        child: ClipRRect(
+          borderRadius: BorderRadius.circular(999),
+          child: !reduceMotion
+              ? BackdropFilter(
+                  filter: ui.ImageFilter.blur(sigmaX: 12.0, sigmaY: 12.0),
+                  child: pillContainer,
+                )
+              : pillContainer,
         ),
       ),
     );
@@ -86,10 +118,14 @@ class CoViewMicroReactionDock extends StatelessWidget {
 
   Widget _buildChip({required int index, required String label}) {
     final bool selected = selectedBubble == label;
+    final bool isHeart = label == CoViewDanmakuStage.heartToken;
+    final bool isLight = theme.isLight;
+    final Color activeTint = isHeart ? theme.roseInk : theme.accent;
+
     return Semantics(
       button: true,
       selected: selected,
-      label: '指尖涟漪微意象：$label',
+      label: isHeart ? '心动' : '指尖涟漪微意象：$label',
       child: SpringPressable(
         key: Key('co_view_micro_bubble_$index'),
         onTap: () {
@@ -97,29 +133,44 @@ class CoViewMicroReactionDock extends StatelessWidget {
           onSelectBubble(selected ? '' : label);
         },
         borderRadius: 999,
+        rippleColor: activeTint,
         child: Container(
           height: embeddedInTopBar ? 26 : 28,
-          constraints: const BoxConstraints(minWidth: 38),
+          constraints: BoxConstraints(minWidth: isHeart ? 34 : 40),
           padding: EdgeInsets.symmetric(
-            horizontal: embeddedInTopBar ? 8 : 10,
+            horizontal: isHeart ? 8 : (embeddedInTopBar ? 8 : 10),
           ),
           alignment: Alignment.center,
           decoration: BoxDecoration(
             color: selected
-                ? theme.controlActiveBg
-                : theme.surfaceSecondary.withValues(alpha: 0.65),
+                ? activeTint.withValues(alpha: isLight ? 0.16 : 0.24)
+                : theme.surfaceSecondary.withValues(
+                    alpha: isLight ? 0.45 : 0.34,
+                  ),
             borderRadius: BorderRadius.circular(999),
-          ),
-          child: Text(
-            label,
-            maxLines: 1,
-            overflow: TextOverflow.ellipsis,
-            style: ThemeTypography.editorialCaptionStyle(
-              color: selected ? theme.controlActiveFg : theme.textPrimary,
-              fontSize: 11.4,
-              fontWeight: selected ? FontWeight.w600 : FontWeight.w500,
+            border: Border.all(
+              color: selected
+                  ? activeTint.withValues(alpha: 0.48)
+                  : Colors.transparent,
+              width: 0.65,
             ),
           ),
+          child: isHeart
+              ? Icon(
+                  Icons.favorite_rounded,
+                  size: 13.5,
+                  color: theme.roseInk,
+                )
+              : Text(
+                  label,
+                  maxLines: 1,
+                  overflow: TextOverflow.ellipsis,
+                  style: ThemeTypography.editorialCaptionStyle(
+                    color: selected ? activeTint : theme.textPrimary,
+                    fontSize: 11.4,
+                    fontWeight: selected ? FontWeight.w600 : FontWeight.w500,
+                  ),
+                ),
         ),
       ),
     );
@@ -148,6 +199,10 @@ class CoupleCoViewOverlay extends StatefulWidget {
     this.showTopBar = true,
     this.showBottomMicroDock = true,
     this.inlineMicroDockInTopBar = false,
+    this.avoidTopPinBanner = false,
+    this.showDanmakuStage = true,
+    this.onBeforeTapRipple,
+    this.onInlineMicroBubbleEmit,
     this.selectedMicroBubble,
     this.onSelectedMicroBubbleChanged,
     this.child,
@@ -155,8 +210,8 @@ class CoupleCoViewOverlay extends StatefulWidget {
 
   static const List<String> microReactionBubbles = <String>[
     '看这里',
-    '❤️',
-    '笑死',
+    '超喜欢',
+    CoViewDanmakuStage.heartToken,
   ];
 
   final CoupleSpaceStore store;
@@ -178,6 +233,18 @@ class CoupleCoViewOverlay extends StatefulWidget {
 
   /// 宽屏/平板横屏对开态可将 3 枚涟漪微意象胶囊直接并入顶部同屏细条右侧同行。
   final bool inlineMicroDockInTopBar;
+
+  /// 激活贴角落批注模式时，上半屏弹幕自动下移避让顶部批注提示条。
+  final bool avoidTopPinBanner;
+
+  /// 是否挂载上半屏实时飘屏弹幕层（默认 `true`）。
+  final bool showDanmakuStage;
+
+  /// 轻点照片前钩子：返回 `true` 表示事件已消费（如收起弹幕输入键盘），本次不发射涟漪。
+  final bool Function()? onBeforeTapRipple;
+
+  /// 平板顶条快捷词点击时可选同步发射一条温柔飘屏弹幕。
+  final ValueChanged<String>? onInlineMicroBubbleEmit;
 
   /// 外部受控当前选中微意象（为 null 时使用内部状态）。
   final String? selectedMicroBubble;
@@ -407,6 +474,9 @@ class _CoupleCoViewOverlayState extends State<CoupleCoViewOverlay>
   }
 
   Future<void> _handleTapRipple(Offset localPosition, Rect contentRect) async {
+    if (widget.onBeforeTapRipple?.call() == true) {
+      return;
+    }
     unawaited(HapticsService.instance.trigger(HapticCue.lightTap));
     try {
       await widget.store.emitCoViewRippleFromScreenPoint(
@@ -472,6 +542,22 @@ class _CoupleCoViewOverlayState extends State<CoupleCoViewOverlay>
                 // 温柔指尖涟漪与微意象气泡渲染层
                 for (final ripple in ripples)
                   _buildProjectedRipple(ripple, contentRect, fullSize),
+                // 同屏上半屏（10%~38%）温柔飘屏弹幕层（整层 IgnorePointer，永不挡人脸与手势）
+                if (widget.showDanmakuStage)
+                  Positioned.fill(
+                    child: CoViewDanmakuStage(
+                      store: widget.store,
+                      theme: widget.theme,
+                      activePhotoId: widget.activePhotoId,
+                      topSafeInset: widget.showTopBar
+                          ? (widget.topInset > 0
+                                ? widget.topInset + 38.0
+                                : MediaQuery.paddingOf(context).top + 46.0)
+                          : widget.topInset,
+                      avoidTopPinBanner: widget.avoidTopPinBanner,
+                      nowMsProvider: widget.nowMsProvider,
+                    ),
+                  ),
                 // 顶部极细呼吸条（平板对开态可直接同行内嵌 3 枚涟漪轻胶囊）
                 if (widget.showTopBar)
                   Positioned(
@@ -539,9 +625,9 @@ class _CoupleCoViewOverlayState extends State<CoupleCoViewOverlay>
     required CoViewState? state,
     required bool isLeader,
   }) {
-    final bg = widget.theme.cardSurfaceBg.withValues(
-      alpha: widget.theme.isLight ? 0.92 : 0.88,
-    );
+    final bg = widget.theme.isLight
+        ? widget.theme.paperFrameBg.withValues(alpha: 0.88)
+        : widget.theme.glassFillElevated.withValues(alpha: 0.82);
     final bool peerConnected = widget.store.hasLiveConnectedPeer;
     final int realParticipants = widget.store.activeCoViewParticipantCount;
     final bool liveTogether = peerConnected || realParticipants >= 2;
@@ -655,7 +741,12 @@ class _CoupleCoViewOverlayState extends State<CoupleCoViewOverlay>
               CoViewMicroReactionDock(
                 theme: widget.theme,
                 selectedBubble: _effectiveSelectedMicroBubble,
-                onSelectBubble: _updateSelectedMicroBubble,
+                onSelectBubble: (next) {
+                  _updateSelectedMicroBubble(next);
+                  if (next.isNotEmpty) {
+                    widget.onInlineMicroBubbleEmit?.call(next);
+                  }
+                },
                 embeddedInTopBar: true,
               ),
             ],
@@ -816,25 +907,35 @@ class _AnimatedFingertipRippleState extends State<_AnimatedFingertipRipple>
                         vertical: 4,
                       ),
                       decoration: BoxDecoration(
-                        color: widget.theme.controlActiveBg.withValues(
-                          alpha: alpha,
-                        ),
+                        color: (widget.theme.isLight
+                                ? widget.theme.paperFrameBg
+                                : widget.theme.glassFillElevated)
+                            .withValues(alpha: 0.92 * alpha),
                         borderRadius: BorderRadius.circular(999),
                         border: Border.all(
-                          color: widget.color.withValues(alpha: 0.6 * alpha),
-                          width: 0.6,
+                          color: widget.color.withValues(alpha: 0.55 * alpha),
+                          width: 0.65,
                         ),
                       ),
-                      child: Text(
-                        widget.label,
-                        style: ThemeTypography.editorialCaptionStyle(
-                          color: widget.theme.controlActiveFg.withValues(
-                            alpha: alpha,
-                          ),
-                          fontSize: 11.4,
-                          fontWeight: FontWeight.w600,
-                        ),
-                      ),
+                      child: widget.label.trim() ==
+                              CoViewDanmakuStage.heartToken
+                          ? Icon(
+                              Icons.favorite_rounded,
+                              size: 13.0,
+                              color: widget.theme.roseInk.withValues(
+                                alpha: alpha,
+                              ),
+                            )
+                          : Text(
+                              widget.label,
+                              style: ThemeTypography.editorialCaptionStyle(
+                                color: widget.theme.textPrimary.withValues(
+                                  alpha: alpha,
+                                ),
+                                fontSize: 11.4,
+                                fontWeight: FontWeight.w600,
+                              ),
+                            ),
                     ),
                   ),
               ],

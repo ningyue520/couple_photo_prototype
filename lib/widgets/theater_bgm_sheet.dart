@@ -49,24 +49,16 @@ Future<void> showTheaterBgmSheet({
                   : '默认 · 海浪轻语';
 
               final bool isLight = theme.isLight;
-              final Color cardFill = isLight
-                  ? theme.surfaceSecondary.withValues(alpha: 0.76)
-                  : Colors.white.withValues(alpha: 0.06);
-              final Color cardBorder = isLight
-                  ? theme.cardBorderColor
-                  : Colors.white.withValues(alpha: 0.10);
-              final Color primaryBg = isLight
-                  ? theme.controlActiveBg
-                  : const Color(0xFFF5EFE8);
-              final Color primaryFg = isLight
-                  ? theme.controlActiveFg
-                  : const Color(0xFF161412);
-              final Color secondaryBg = isLight
-                  ? theme.surfaceSecondary.withValues(alpha: 0.72)
-                  : Colors.white.withValues(alpha: 0.08);
-              final Color secondaryBorder = isLight
-                  ? theme.cardBorderColor
-                  : Colors.white.withValues(alpha: 0.14);
+              final Color cardFill = theme.surfaceSecondary.withValues(
+                alpha: isLight ? 0.76 : 0.86,
+              );
+              final Color cardBorder = theme.cardBorderColor;
+              final Color primaryBg = theme.controlActiveBg;
+              final Color primaryFg = theme.controlActiveFg;
+              final Color secondaryBg = theme.surfaceSecondary.withValues(
+                alpha: isLight ? 0.72 : 0.78,
+              );
+              final Color secondaryBorder = theme.cardBorderColor;
 
               return SingleChildScrollView(
                 child: Column(

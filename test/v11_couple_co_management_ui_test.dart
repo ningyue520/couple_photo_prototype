@@ -788,8 +788,9 @@ void main() {
 
       expect(find.byKey(const Key('co_view_top_breath_bar')), findsOneWidget);
       expect(find.text('看这里'), findsOneWidget);
-      expect(find.text('❤️'), findsOneWidget);
-      expect(find.text('笑死'), findsOneWidget);
+      expect(find.text('超喜欢'), findsOneWidget);
+      expect(find.bySemanticsLabel('心动'), findsOneWidget);
+      expect(find.byIcon(Icons.favorite_rounded), findsOneWidget);
 
       // 点击「换我来翻」接管主控权
       await tester.tap(find.byKey(const Key('co_view_take_control_btn')));
@@ -797,7 +798,7 @@ void main() {
       expect(takeControlTapped, isTrue);
       expect(pair.me.coViewState?.leaderMemberId, pair.me.myMemberId);
 
-      // 切换微意象气泡为 ❤️ 并轻触画面中心发射归一化指尖涟漪
+      // 切换微意象气泡为「超喜欢」并轻触画面中心发射归一化指尖涟漪
       await tester.tap(find.byKey(const Key('co_view_micro_bubble_1')));
       await tester.pump(const Duration(milliseconds: 80));
       await tester.tapAt(const Offset(195, 422));
@@ -807,7 +808,7 @@ void main() {
       expect(ripples, isNotEmpty);
       expect(ripples.last.clampedX, closeTo(0.5, 0.05));
       expect(ripples.last.clampedY, closeTo(0.5, 0.05));
-      expect(ripples.last.label, '❤️');
+      expect(ripples.last.label, '超喜欢');
 
       // 平板横屏同样精准投影且零溢出
       await _pumpAndCheckZeroOverflow(

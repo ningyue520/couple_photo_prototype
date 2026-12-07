@@ -615,8 +615,10 @@ class _CoupleActivityFeedPageState extends State<CoupleActivityFeedPage> {
     required int unreadCount,
   }) {
     final bool isNarrow = spec.width < 360.0;
+    final double topMaxW = spec.isPhoneLandscape ? 560.0 : spec.contentMaxWidth;
     return AppResponsiveStage(
       spec: spec,
+      maxWidth: topMaxW,
       topPadding: spec.isCompactHeight ? 6 : 10,
       bottomPadding: spec.isCompactHeight ? 4 : 8,
       child: Row(

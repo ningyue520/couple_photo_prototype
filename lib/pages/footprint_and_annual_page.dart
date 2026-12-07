@@ -393,8 +393,8 @@ class _FootprintAndAnnualPageState extends State<FootprintAndAnnualPage> {
       GlassToast.show(
         context,
         updated > 0
-            ? '已从旧照 EXIF 补全 $updated 张照片足迹'
-            : '旧照未包含新 GPS 信息，可在「秘密角落」手动补选城市',
+            ? '已从旧照拍摄信息补全 $updated 张照片足迹'
+            : '旧照未包含位置信息，可在「秘密角落」手动补选城市',
         theme: _liveTheme,
         icon: updated > 0
             ? Icons.travel_explore_rounded
@@ -1123,7 +1123,7 @@ class _FootprintAndAnnualPageState extends State<FootprintAndAnnualPage> {
                   ),
                   const SizedBox(width: 4),
                   Text(
-                    _backfillingGps ? '补读中…' : '补读GPS',
+                    _backfillingGps ? '补读中…' : '补全足迹',
                     maxLines: 1,
                     softWrap: false,
                     style: ThemeTypography.metaStyle(
@@ -1701,7 +1701,7 @@ class _FootprintAndAnnualPageState extends State<FootprintAndAnnualPage> {
           Padding(
             padding: const EdgeInsets.only(bottom: 8),
             child: Text(
-              '以下照片缺少 GPS 或明确地名，点击照片右下角「补选城市」即可点亮地图',
+              '以下照片缺少位置信息或明确地名，点击照片右下角「补选城市」即可点亮地图',
               style: ThemeTypography.metaStyle(
                 color: pack.textSecondary,
                 fontSize: 11,
@@ -2136,7 +2136,8 @@ class _FootprintAndAnnualPageState extends State<FootprintAndAnnualPage> {
                   ),
                 ),
                 const SizedBox(width: 8),
-                Flexible(
+                ConstrainedBox(
+                  constraints: const BoxConstraints(maxWidth: 120),
                   child: Text(
                     '${data.year} ARCHIVE',
                     maxLines: 1,

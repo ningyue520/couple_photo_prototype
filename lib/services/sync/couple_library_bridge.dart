@@ -339,12 +339,23 @@ class CoupleLibraryBridge {
 
     final totalCount = workItems.length;
     var syncedCount = 0;
+    final hasLiveTransport =
+        coupleSpaceStore.activeTransport != null &&
+        (coupleSpaceStore.hasLiveConnectedPeer ||
+            coupleSpaceStore.activeTransport!.kind ==
+                SyncTransportKind.webdav ||
+            coupleSpaceStore.activeTransport!.kind == SyncTransportKind.cloud ||
+            coupleSpaceStore.activeTransport!.kind == SyncTransportKind.mock);
     _emitSyncProgress(
       CoupleSyncProgress(
         syncedCount: 0,
         totalCount: totalCount,
         isSyncing: true,
-        statusText: totalCount > 0 ? '正在同步 0 / $totalCount 张' : '正在同步相册…',
+        statusText: totalCount > 0
+            ? (hasLiveTransport
+                  ? '正在同步 0 / $totalCount 张'
+                  : '正在整理 0 / $totalCount 张')
+            : (hasLiveTransport ? '正在同步相册…' : '正在整理待同步记录…'),
       ),
     );
 
@@ -357,18 +368,27 @@ class CoupleLibraryBridge {
         }
         final layer = layerForAlbum(album.albumId);
         final existingMeta = coupleSpaceStore.mergeEngine.albums[album.albumId];
-        if (force || existingMeta == null) {
+        final expectedMode =
+            existingMeta?.collabMode ??
+            (layer == SpaceIsolationLayer.surpriseDraft
+                ? AlbumCollabMode.surpriseBox
+                : AlbumCollabMode.equal);
+        final expectedCurator = existingMeta?.curatorMemberId.isNotEmpty == true
+            ? existingMeta!.curatorMemberId
+            : coupleSpaceStore.myMemberId;
+        final needsAlbumMetaUpdate =
+            existingMeta == null ||
+            existingMeta.title != album.title ||
+            existingMeta.layer != layer ||
+            existingMeta.collabMode != expectedMode ||
+            existingMeta.curatorMemberId != expectedCurator;
+        if (needsAlbumMetaUpdate) {
           await coupleSpaceStore.configureAlbumCollab(
             albumId: album.albumId,
             title: album.title,
-            mode: existingMeta?.collabMode ??
-                (layer == SpaceIsolationLayer.surpriseDraft
-                    ? AlbumCollabMode.surpriseBox
-                    : AlbumCollabMode.equal),
+            mode: expectedMode,
             layer: layer,
-            curatorMemberId: existingMeta?.curatorMemberId.isNotEmpty == true
-                ? existingMeta!.curatorMemberId
-                : coupleSpaceStore.myMemberId,
+            curatorMemberId: expectedCurator,
           );
         }
       }
@@ -395,11 +415,19 @@ class CoupleLibraryBridge {
           effectivePhoto.id,
         );
         final existingRecord = coupleSpaceStore.mergeEngine.photos[canonicalId];
+        final effectiveSha = resolvedSha.isNotEmpty
+            ? resolvedSha
+            : (effectivePhoto.sha256?.trim().toLowerCase() ?? '');
+        final existingSha = existingRecord?.sha256.trim().toLowerCase() ?? '';
         final needsUpsert =
-            force ||
             existingRecord == null ||
-            (resolvedSha.isNotEmpty &&
-                existingRecord.sha256.trim().toLowerCase() != resolvedSha);
+            existingRecord.albumId != item.album.albumId ||
+            existingRecord.layer != item.layer ||
+            (effectiveSha.isNotEmpty && existingSha != effectiveSha) ||
+            existingRecord.caption != effectivePhoto.caption ||
+            existingRecord.location != effectivePhoto.location ||
+            existingRecord.dateLabel != effectivePhoto.dateLabel ||
+            existingRecord.weatherTag != effectivePhoto.weatherTag;
 
         final blobKey = resolvedSha.isNotEmpty
             ? resolvedSha
@@ -422,6 +450,7 @@ class CoupleLibraryBridge {
             location: effectivePhoto.location,
             dateLabel: effectivePhoto.dateLabel,
             weatherTag: effectivePhoto.weatherTag,
+            orderKey: existingRecord?.orderKey,
             takenAtMs: effectivePhoto.effectiveTakenAtMs,
             thumbBlobHash: cloudHashes.thumbBlobHash,
             originalBlobHash: cloudHashes.originalBlobHash,
@@ -455,14 +484,30 @@ class CoupleLibraryBridge {
         }
 
         syncedCount += 1;
+        final liveNow =
+            coupleSpaceStore.activeTransport != null &&
+            (coupleSpaceStore.hasLiveConnectedPeer ||
+                coupleSpaceStore.activeTransport!.kind ==
+                    SyncTransportKind.webdav ||
+                coupleSpaceStore.activeTransport!.kind ==
+                    SyncTransportKind.cloud ||
+                coupleSpaceStore.activeTransport!.kind ==
+                    SyncTransportKind.mock);
+        final pendingNow = coupleSpaceStore.pendingOfflineOpCount;
         _emitSyncProgress(
           CoupleSyncProgress(
             syncedCount: syncedCount,
             totalCount: totalCount,
             isSyncing: syncedCount < totalCount,
             statusText: syncedCount < totalCount
-                ? '正在同步 $syncedCount / $totalCount 张'
-                : '已同步 $totalCount 张照片',
+                ? (liveNow
+                      ? '正在同步 $syncedCount / $totalCount 张'
+                      : '正在整理 $syncedCount / $totalCount 张')
+                : (liveNow
+                      ? '已同步 $totalCount 张照片'
+                      : (pendingNow > 0
+                            ? '已整理 $pendingNow 项待同步'
+                            : '已整理 $totalCount 项待同步')),
           ),
         );
       }
@@ -479,12 +524,25 @@ class CoupleLibraryBridge {
           return const CoupleSyncRunSummary(executed: false);
         }));
       }
+      final liveAtEnd =
+          coupleSpaceStore.activeTransport != null &&
+          (coupleSpaceStore.hasLiveConnectedPeer ||
+              coupleSpaceStore.activeTransport!.kind ==
+                  SyncTransportKind.webdav ||
+              coupleSpaceStore.activeTransport!.kind ==
+                  SyncTransportKind.cloud ||
+              coupleSpaceStore.activeTransport!.kind == SyncTransportKind.mock);
+      final pendingAtEnd = coupleSpaceStore.pendingOfflineOpCount;
       _emitSyncProgress(
         CoupleSyncProgress(
           syncedCount: totalCount,
           totalCount: totalCount,
           isSyncing: false,
-          statusText: totalCount > 0 ? '已同步 $totalCount 张照片' : '已同步',
+          statusText: liveAtEnd
+              ? (totalCount > 0 ? '已同步 $totalCount 张照片' : '已同步')
+              : (pendingAtEnd > 0
+                    ? '已整理 $pendingAtEnd 项待同步'
+                    : (totalCount > 0 ? '已整理 $totalCount 项待同步' : '等待连线同步')),
         ),
       );
     } catch (_) {
@@ -493,7 +551,7 @@ class CoupleLibraryBridge {
           syncedCount: syncedCount,
           totalCount: totalCount,
           isSyncing: false,
-          statusText: syncedCount > 0 ? '已同步 $syncedCount / $totalCount 张' : '',
+          statusText: syncedCount > 0 ? '已整理 $syncedCount / $totalCount 张' : '',
         ),
       );
     }
@@ -1713,33 +1771,69 @@ class CoupleLibraryBridge {
     });
   }
 
-  /// 创建并远程投递未拆封火漆时间胶囊（正文经空间主密钥端到端加密密封，严禁明文 Base64 传输）。
+  /// 创建并远程投递未拆封火漆时间胶囊（正文、印章样式、纪念日、附图引用与留声均经空间主密钥端到端加密密封，严禁明文 Base64 传输）。
   Future<void> deliverTimeCapsuleAndSync({
     required String title,
     required String body,
     required DateTime unlockAt,
     String senderLabel = '',
+    WaxSealStyle sealStyle = WaxSealStyle.amberHearts,
+    String? linkedAnniversaryTitle,
+    List<String> attachedPhotoPaths = const <String>[],
+    VoiceNoteAttachment? voiceNote,
   }) async {
-    if (_isUnsafeText(title) || _isUnsafeText(body)) {
+    final cleanAnniv = linkedAnniversaryTitle?.trim() ?? '';
+    if (_isUnsafeText(title) ||
+        _isUnsafeText(body) ||
+        (cleanAnniv.isNotEmpty && _isUnsafeText(cleanAnniv))) {
       _blockedVaultMutationCount += 1;
       return;
     }
+    final safePhotos = <String>[];
+    for (final raw in attachedPhotoPaths) {
+      final p = raw.trim();
+      if (p.isEmpty || _isVaultPath(p) || _isUnsafeText(p)) {
+        if (p.isNotEmpty) _blockedVaultMutationCount += 1;
+        continue;
+      }
+      if (!safePhotos.contains(p)) safePhotos.add(p);
+    }
+    VoiceNoteAttachment? safeVoice = voiceNote;
+    if (safeVoice != null &&
+        (!VoiceNoteAttachment.isValidFileName(safeVoice.voiceFileName) ||
+            _isVaultPath(safeVoice.voiceFileName) ||
+            _isUnsafeText(safeVoice.voiceFileName))) {
+      _blockedVaultMutationCount += 1;
+      safeVoice = null;
+    }
+
     final created = await ritualsStore?.createTimeCapsule(
       title: title,
       body: body,
       unlockAt: unlockAt,
+      sealStyle: sealStyle,
       senderLabel: senderLabel,
+      attachedPhotoPaths: safePhotos,
+      linkedAnniversaryTitle: cleanAnniv.isEmpty ? null : cleanAnniv,
+      voiceNote: safeVoice,
       libraryStore: libraryStore,
     );
     if (!isSyncActive) return;
     final capsuleId =
         created?.id ?? 'cap_${DateTime.now().millisecondsSinceEpoch}';
+
+    final photoRefs = _collectSafeCapsulePhotoRefs(safePhotos);
     final plainBytes = Uint8List.fromList(
       utf8.encode(
         jsonEncode(<String, Object?>{
           'title': title,
           'body': body,
           'senderLabel': senderLabel,
+          'sealStyle': sealStyle.storageKey,
+          if (cleanAnniv.isNotEmpty) 'linkedAnniversaryTitle': cleanAnniv,
+          if (safePhotos.isNotEmpty) 'attachedPhotoPaths': safePhotos,
+          if (photoRefs.isNotEmpty) 'attachedPhotoRefs': photoRefs,
+          if (safeVoice != null) 'voiceNote': safeVoice.toJson(),
         }),
       ),
     );
@@ -1759,12 +1853,49 @@ class CoupleLibraryBridge {
         title: title,
         unlockAtMs: unlockAt.millisecondsSinceEpoch,
         sealedCiphertextB64: sealedPayload,
+        sealStyle: sealStyle.storageKey,
+        linkedAnniversaryTitle: cleanAnniv.isEmpty ? null : cleanAnniv,
       );
     });
   }
 
-  /// 启封伴侣远程投递的火漆时间胶囊：在破蜡启封瞬间才端到端解密正文并写入本地 `RitualsStore`，
-  /// 同时向伴侣同步已启封回执。
+  List<Map<String, String>> _collectSafeCapsulePhotoRefs(
+    List<String> safePhotoPaths,
+  ) {
+    if (safePhotoPaths.isEmpty) return const <Map<String, String>>[];
+    final refs = <Map<String, String>>[];
+    for (final path in safePhotoPaths) {
+      PhotoItem? matched;
+      for (final album in libraryStore.albums) {
+        for (final photo in album.photos) {
+          if (photo.assetPath.trim() == path) {
+            matched = photo;
+            break;
+          }
+        }
+        if (matched != null) break;
+      }
+      if (matched != null && _isSafePhotoForSync(matched)) {
+        final sha = matched.sha256?.trim().toLowerCase() ?? '';
+        refs.add(<String, String>{
+          'photoId': matched.id,
+          if (LanAddressGuard.isValidBlobHash(sha)) 'sha256': sha,
+        });
+      } else if (path.startsWith(PhotoImageProviders.syncBlobScheme)) {
+        final hash = path
+            .substring(PhotoImageProviders.syncBlobScheme.length)
+            .trim()
+            .toLowerCase();
+        if (LanAddressGuard.isValidBlobHash(hash)) {
+          refs.add(<String, String>{'sha256': hash});
+        }
+      }
+    }
+    return refs;
+  }
+
+  /// 启封伴侣远程投递的火漆时间胶囊：在破蜡启封瞬间才端到端解密完整载荷（正文/署名/印章/纪念日/附图/留声）
+  /// 并写入本地 `RitualsStore`，同时向伴侣单次幂等同步已启封回执。
   Future<TimeCapsuleEntry?> openPartnerTimeCapsuleAndSync(
     String capsuleId, {
     bool early = false,
@@ -1776,23 +1907,17 @@ class CoupleLibraryBridge {
     if (target == null) return null;
     if (target.isOpened) return target;
 
-    String? resolvedBody;
-    final rawSealed = target.sealedCiphertextB64?.trim() ?? '';
-    if (rawSealed.isNotEmpty) {
-      resolvedBody = await _decryptSealedCapsuleBody(
-        capsuleId: target.id,
-        rawSealed: rawSealed,
-      );
-    }
-
+    final decrypted = await _resolveAndHydratePartnerCapsuleBeforeOpen(target);
     final opened = await store.openTimeCapsule(
       target.id,
       early: early,
       now: now,
       libraryStore: libraryStore,
-      resolvedBody: resolvedBody,
+      resolvedBody: decrypted?.body,
     );
-    if (opened != null && isSyncActive) {
+    if (opened != null &&
+        isSyncActive &&
+        coupleSpaceStore.mergeEngine.capsules[target.id]?.isOpened != true) {
       await _enqueueOutbound(() async {
         _outboundMutationCount += 1;
         await coupleSpaceStore.openRemoteTimeCapsule(target.id);
@@ -1801,10 +1926,79 @@ class CoupleLibraryBridge {
     return opened;
   }
 
-  Future<String?> _decryptSealedCapsuleBody({
+  Future<
+    ({
+      String body,
+      String? senderLabel,
+      WaxSealStyle? sealStyle,
+      String? linkedAnniversaryTitle,
+      List<String> attachedPhotoPaths,
+      VoiceNoteAttachment? voiceNote,
+    })?
+  >
+  _resolveAndHydratePartnerCapsuleBeforeOpen(TimeCapsuleEntry target) async {
+    final store = ritualsStore;
+    final rawSealed = target.sealedCiphertextB64?.trim() ?? '';
+    if (rawSealed.isEmpty) return null;
+    final payload = await _decryptSealedCapsulePayload(
+      capsuleId: target.id,
+      rawSealed: rawSealed,
+    );
+    if (payload == null) return null;
+
+    if (store != null && !target.isOpened) {
+      final mergedSender =
+          (payload.senderLabel != null &&
+              payload.senderLabel!.trim().isNotEmpty)
+          ? payload.senderLabel!.trim()
+          : target.senderLabel;
+      final mergedSeal = payload.sealStyle ?? target.sealStyle;
+      final mergedAnniv =
+          (payload.linkedAnniversaryTitle != null &&
+              payload.linkedAnniversaryTitle!.trim().isNotEmpty)
+          ? payload.linkedAnniversaryTitle!.trim()
+          : target.linkedAnniversaryTitle;
+      final mergedPhotos = payload.attachedPhotoPaths.isNotEmpty
+          ? payload.attachedPhotoPaths
+          : target.attachedPhotoPaths;
+      final mergedVoice = payload.voiceNote ?? target.voiceNote;
+      final needsHydrate =
+          mergedSender != target.senderLabel ||
+          mergedSeal != target.sealStyle ||
+          mergedAnniv != target.linkedAnniversaryTitle ||
+          !listEquals(mergedPhotos, target.attachedPhotoPaths) ||
+          mergedVoice != target.voiceNote;
+      if (needsHydrate) {
+        await store.importPartnerCapsule(
+          target.copyWith(
+            senderLabel: mergedSender,
+            sealStyle: mergedSeal,
+            linkedAnniversaryTitle: mergedAnniv,
+            attachedPhotoPaths: mergedPhotos,
+            voiceNote: mergedVoice,
+          ),
+          libraryStore: libraryStore,
+        );
+      }
+    }
+    return payload;
+  }
+
+  Future<
+    ({
+      String body,
+      String? senderLabel,
+      WaxSealStyle? sealStyle,
+      String? linkedAnniversaryTitle,
+      List<String> attachedPhotoPaths,
+      VoiceNoteAttachment? voiceNote,
+    })?
+  >
+  _decryptSealedCapsulePayload({
     required String capsuleId,
     required String rawSealed,
   }) async {
+    Map<String, dynamic>? decodedMap;
     try {
       if (rawSealed.startsWith(_sealedCapsuleV2Prefix)) {
         final b64 = rawSealed.substring(_sealedCapsuleV2Prefix.length);
@@ -1816,19 +2010,99 @@ class CoupleLibraryBridge {
         if (plain == null || plain.isEmpty) return null;
         final decoded = jsonDecode(utf8.decode(plain));
         if (decoded is Map) {
-          return (decoded['body'] as String?) ?? '';
+          decodedMap = Map<String, dynamic>.from(decoded);
         }
-        return null;
-      }
-      // 向后兼容历史旧版本（v11.0 迁移前）无前缀封装胶囊，仍仅在启封瞬间解出。
-      final decoded = jsonDecode(utf8.decode(base64Url.decode(rawSealed)));
-      if (decoded is Map) {
-        return (decoded['body'] as String?) ?? '';
+      } else {
+        // 向后兼容历史旧版本（v11.0 迁移前）无前缀封装胶囊，仍仅在启封瞬间解出。
+        final decoded = jsonDecode(utf8.decode(base64Url.decode(rawSealed)));
+        if (decoded is Map) {
+          decodedMap = Map<String, dynamic>.from(decoded);
+        }
       }
     } catch (_) {
       return null;
     }
-    return null;
+    if (decodedMap == null) return null;
+
+    final body = (decodedMap['body'] as String?) ?? '';
+    final rawSender = (decodedMap['senderLabel'] as String?)?.trim();
+    final safeSender =
+        rawSender != null && rawSender.isNotEmpty && !_isUnsafeText(rawSender)
+        ? rawSender
+        : null;
+    final rawSeal = (decodedMap['sealStyle'] as String?)?.trim();
+    final sealStyle = rawSeal != null && rawSeal.isNotEmpty
+        ? WaxSealStyle.fromStorage(rawSeal)
+        : null;
+    final rawAnniv = (decodedMap['linkedAnniversaryTitle'] as String?)?.trim();
+    final safeAnniv =
+        rawAnniv != null && rawAnniv.isNotEmpty && !_isUnsafeText(rawAnniv)
+        ? rawAnniv
+        : null;
+
+    final resolvedPhotos = <String>[];
+    final rawRefs = decodedMap['attachedPhotoRefs'];
+    if (rawRefs is List) {
+      for (final item in rawRefs) {
+        if (item is! Map) continue;
+        final sha = (item['sha256'] as String?)?.trim().toLowerCase() ?? '';
+        final photoId = (item['photoId'] as String?)?.trim() ?? '';
+        String? localMatch;
+        if (sha.isNotEmpty || photoId.isNotEmpty) {
+          for (final album in libraryStore.albums) {
+            for (final photo in album.photos) {
+              final pSha = photo.sha256?.trim().toLowerCase() ?? '';
+              if ((sha.isNotEmpty && pSha == sha) ||
+                  (photoId.isNotEmpty && photo.id == photoId)) {
+                localMatch = photo.assetPath.trim();
+                break;
+              }
+            }
+            if (localMatch != null && localMatch.isNotEmpty) break;
+          }
+        }
+        if (localMatch != null &&
+            localMatch.isNotEmpty &&
+            !_isVaultPath(localMatch)) {
+          if (!resolvedPhotos.contains(localMatch)) {
+            resolvedPhotos.add(localMatch);
+          }
+        } else if (LanAddressGuard.isValidBlobHash(sha)) {
+          final syncUri = '${PhotoImageProviders.syncBlobScheme}$sha';
+          if (!resolvedPhotos.contains(syncUri)) {
+            resolvedPhotos.add(syncUri);
+          }
+        }
+      }
+    }
+    final rawPaths = decodedMap['attachedPhotoPaths'];
+    if (rawPaths is List) {
+      for (final item in rawPaths) {
+        final p = item?.toString().trim() ?? '';
+        if (p.isEmpty || _isVaultPath(p) || _isUnsafeText(p)) continue;
+        if (!resolvedPhotos.contains(p)) {
+          resolvedPhotos.add(p);
+        }
+      }
+    }
+
+    VoiceNoteAttachment? safeVoice;
+    final parsedVoice = VoiceNoteAttachment.fromJson(decodedMap['voiceNote']);
+    if (parsedVoice != null &&
+        VoiceNoteAttachment.isValidFileName(parsedVoice.voiceFileName) &&
+        !_isVaultPath(parsedVoice.voiceFileName) &&
+        !_isUnsafeText(parsedVoice.voiceFileName)) {
+      safeVoice = parsedVoice;
+    }
+
+    return (
+      body: body,
+      senderLabel: safeSender,
+      sealStyle: sealStyle,
+      linkedAnniversaryTitle: safeAnniv,
+      attachedPhotoPaths: List<String>.unmodifiable(resolvedPhotos),
+      voiceNote: safeVoice,
+    );
   }
 
   // ==================== 本地 AlbumLibraryStore -> CoupleSpaceStore 监听 ====================
@@ -2571,6 +2845,17 @@ class CoupleLibraryBridge {
               'Ta';
           final rawSealed =
               (op.payload['sealedCiphertextB64'] as String?)?.trim() ?? '';
+          final sealStyle = WaxSealStyle.fromStorage(
+            op.payload['sealStyle'] as String?,
+          );
+          final rawLinkedAnniv =
+              (op.payload['linkedAnniversaryTitle'] as String?)?.trim();
+          final safeLinkedAnniv =
+              rawLinkedAnniv != null &&
+                  rawLinkedAnniv.isNotEmpty &&
+                  !_isUnsafeText(rawLinkedAnniv)
+              ? rawLinkedAnniv
+              : null;
           // 安全红线：伴侣远程火漆胶囊在正式破蜡启封前严禁解密明文 `body` 落盘，
           // 仅落密文封装 `sealedCiphertextB64`，待 `openPartnerTimeCapsuleAndSync` 启封瞬间再解密。
           unawaited(
@@ -2580,14 +2865,46 @@ class CoupleLibraryBridge {
                 title: title,
                 body: '',
                 senderLabel: senderLabel,
+                sealStyle: sealStyle,
                 createdAtMs: op.hlc.physicalMs,
                 unlockAtMs: unlockAtMs,
                 isFromPartner: true,
+                linkedAnniversaryTitle: safeLinkedAnniv,
                 sealedCiphertextB64: rawSealed.isNotEmpty ? rawSealed : null,
               ),
               libraryStore: libraryStore,
             ),
           );
+        }
+
+      case SyncOpType.capsuleOpen:
+        if (ritualsStore != null) {
+          final targetId = op.entityId.trim();
+          final existing = ritualsStore!.timeCapsuleById(targetId);
+          if (existing != null && !existing.isOpened) {
+            final openedAtMs =
+                (op.payload['openedAtMs'] as num?)?.toInt() ??
+                op.hlc.physicalMs;
+            final openedAt = DateTime.fromMillisecondsSinceEpoch(
+              openedAtMs > 0 ? openedAtMs : op.hlc.physicalMs,
+            );
+            final openedEarly =
+                existing.unlockAtMs > 0 &&
+                openedAt.millisecondsSinceEpoch < existing.unlockAtMs;
+            unawaited(() async {
+              final decrypted = await _resolveAndHydratePartnerCapsuleBeforeOpen(
+                existing,
+              );
+              if (_disposed || ritualsStore == null) return;
+              await ritualsStore!.openTimeCapsule(
+                existing.id,
+                early: openedEarly,
+                now: openedAt,
+                libraryStore: libraryStore,
+                resolvedBody: decrypted?.body,
+              );
+            }());
+          }
         }
 
       case SyncOpType.spaceMetaUpdate:

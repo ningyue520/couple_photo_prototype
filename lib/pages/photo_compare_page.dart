@@ -576,68 +576,75 @@ class _PhotoComparePageState extends State<PhotoComparePage> {
           hPad,
           isCompactHeight ? 2 : (compact ? 4 : 6),
         ),
-        child: Row(
-          children: <Widget>[
-            GalleryBackButton(
-              theme: theme,
-              onTap: () {
-                V3HapticsBridge.trigger('light_tap');
-                if (Navigator.of(context).canPop()) {
-                  Navigator.of(context).pop();
-                }
-              },
-            ),
-            SizedBox(width: compact ? 4 : 6),
-            Expanded(
-              child: Row(
-                children: <Widget>[
-                  Flexible(
-                    child: Text(
-                      '双图对比',
-                      maxLines: 1,
-                      overflow: TextOverflow.ellipsis,
-                      style: ThemeTypography.sectionHeadingStyle(
-                        color: theme.textPrimary,
-                        fontSize: compact ? 14 : 15.5,
-                      ),
-                    ),
-                  ),
-                  SizedBox(width: compact ? 4 : 8),
-                  ValueListenableBuilder<double>(
-                    valueListenable: _zoomScaleNotifier,
-                    builder: (context, scale, _) {
-                      return Container(
-                        padding: EdgeInsets.symmetric(
-                          horizontal: compact ? 5 : 7,
-                          vertical: 2,
-                        ),
-                        decoration: BoxDecoration(
-                          borderRadius: BorderRadius.circular(999),
-                          color: theme.accent.withValues(alpha: 0.14),
-                          border: Border.all(
-                            color: theme.accent.withValues(alpha: 0.28),
-                            width: 0.7,
-                          ),
-                        ),
+        child: LayoutBuilder(
+          builder: (context, constraints) {
+            final double maxRightToolsWidth = math.max(
+              128.0,
+              constraints.maxWidth - (compact ? 124.0 : 164.0),
+            );
+            return Row(
+              children: <Widget>[
+                GalleryBackButton(
+                  theme: theme,
+                  onTap: () {
+                    V3HapticsBridge.trigger('light_tap');
+                    if (Navigator.of(context).canPop()) {
+                      Navigator.of(context).pop();
+                    }
+                  },
+                ),
+                SizedBox(width: compact ? 4 : 6),
+                Expanded(
+                  child: Row(
+                    children: <Widget>[
+                      Flexible(
                         child: Text(
-                          '${scale.toStringAsFixed(1)}×',
-                          style: ThemeTypography.numeralStyle(
-                            fontSize: compact ? 10.5 : 11.5,
-                            color: theme.accent,
+                          '双图对比',
+                          maxLines: 1,
+                          overflow: TextOverflow.ellipsis,
+                          style: ThemeTypography.sectionHeadingStyle(
+                            color: theme.textPrimary,
+                            fontSize: compact ? 14 : 15.5,
                           ),
                         ),
-                      );
-                    },
+                      ),
+                      SizedBox(width: compact ? 4 : 8),
+                      ValueListenableBuilder<double>(
+                        valueListenable: _zoomScaleNotifier,
+                        builder: (context, scale, _) {
+                          return Container(
+                            padding: EdgeInsets.symmetric(
+                              horizontal: compact ? 5 : 7,
+                              vertical: 2,
+                            ),
+                            decoration: BoxDecoration(
+                              borderRadius: BorderRadius.circular(999),
+                              color: theme.accent.withValues(alpha: 0.14),
+                              border: Border.all(
+                                color: theme.accent.withValues(alpha: 0.28),
+                                width: 0.7,
+                              ),
+                            ),
+                            child: Text(
+                              '${scale.toStringAsFixed(1)}×',
+                              style: ThemeTypography.numeralStyle(
+                                fontSize: compact ? 10.5 : 11.5,
+                                color: theme.accent,
+                              ),
+                            ),
+                          );
+                        },
+                      ),
+                    ],
                   ),
-                ],
-              ),
-            ),
-            SizedBox(width: compact ? 4 : 8),
-            Flexible(
-              child: FittedBox(
-                fit: BoxFit.scaleDown,
-                alignment: Alignment.centerRight,
-                child: Row(
+                ),
+                SizedBox(width: compact ? 4 : 8),
+                ConstrainedBox(
+                  constraints: BoxConstraints(maxWidth: maxRightToolsWidth),
+                  child: FittedBox(
+                    fit: BoxFit.scaleDown,
+                    alignment: Alignment.centerRight,
+                    child: Row(
                   mainAxisSize: MainAxisSize.min,
                   children: <Widget>[
                     Semantics(
@@ -765,7 +772,9 @@ class _PhotoComparePageState extends State<PhotoComparePage> {
               ),
             ),
           ],
-        ),
+        );
+      },
+    ),
       ),
     );
   }

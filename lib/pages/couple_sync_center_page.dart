@@ -18,6 +18,7 @@ import '../theme/app_theme.dart';
 import '../theme/app_window_spec.dart';
 import '../theme/theme_typography.dart';
 import '../utils/qr_code_encoder.dart';
+import '../widgets/app_responsive_stage.dart';
 import '../widgets/gallery_back_button.dart';
 import '../widgets/glass_toast.dart';
 import '../widgets/optical_surface_card.dart';
@@ -100,6 +101,9 @@ class _CoupleSyncCenterPageState extends State<CoupleSyncCenterPage> {
   String _localLanHost = '';
   int _localLanPort = 0;
   bool _localLanServerRunning = false;
+  String _localLanGateway = '';
+  List<String> _localLanIps = const <String>[];
+  bool _isLikelyEmulatorNat = false;
   String? _lastConsistencyReport;
   bool _advancedExpanded = false;
 
@@ -208,11 +212,14 @@ class _CoupleSyncCenterPageState extends State<CoupleSyncCenterPage> {
     if (_loadingLocalLan) return;
     _loadingLocalLan = true;
     try {
-      final info = await widget.store.queryLocalLanAddress();
+      final info = await widget.store.queryLocalLanDiagnostics();
       final active = widget.store.activeTransport;
       String resolvedHost = info.host.trim();
       int resolvedPort = info.port;
       bool running = info.serverRunning;
+      String resolvedGateway = info.gateway.trim();
+      List<String> resolvedIps = info.allLanIps;
+      bool emulatorNat = info.isLikelyEmulatorNat;
       if (active is LanRealtimeTransport) {
         if (resolvedHost.isEmpty &&
             (active.boundHost?.trim().isNotEmpty ?? false)) {
@@ -222,6 +229,14 @@ class _CoupleSyncCenterPageState extends State<CoupleSyncCenterPage> {
           resolvedPort = active.boundPort;
         }
         running = running || active.isServerRunning;
+        if (resolvedGateway.isEmpty &&
+            (active.lastGateway?.trim().isNotEmpty ?? false)) {
+          resolvedGateway = active.lastGateway!.trim();
+        }
+        if (resolvedIps.isEmpty && active.localLanIps.isNotEmpty) {
+          resolvedIps = active.localLanIps;
+        }
+        emulatorNat = emulatorNat || active.isLikelyEmulatorNat;
       }
       if (resolvedHost.isEmpty && widget.localLanHostHint.trim().isNotEmpty) {
         resolvedHost = widget.localLanHostHint.trim();
@@ -234,6 +249,9 @@ class _CoupleSyncCenterPageState extends State<CoupleSyncCenterPage> {
         _localLanHost = resolvedHost;
         _localLanPort = resolvedPort;
         _localLanServerRunning = running;
+        _localLanGateway = resolvedGateway;
+        _localLanIps = resolvedIps;
+        _isLikelyEmulatorNat = emulatorNat;
       });
     } catch (_) {
       // 局域网查询失败保持现状，不抛未捕获异常
@@ -561,7 +579,7 @@ class _CoupleSyncCenterPageState extends State<CoupleSyncCenterPage> {
     }
     if (trimmed.toLowerCase().startsWith('http://')) {
       setState(
-        () => _webdavError = '强制 HTTPS 校验未通过：已拒绝不安全的明文 http:// 连接',
+        () => _webdavError = '仅支持安全加密连接，已拒绝不安全的非加密网址',
       );
       return;
     }
@@ -571,7 +589,7 @@ class _CoupleSyncCenterPageState extends State<CoupleSyncCenterPage> {
     );
     setState(() {
       _webdavError = valid == null
-          ? '地址未通过 HTTPS 与反 SSRF 校验（须为合法 https:// 端点）'
+          ? '网盘地址格式不安全或无效（请使用有效的安全加密网址）'
           : null;
     });
   }
@@ -680,8 +698,8 @@ class _CoupleSyncCenterPageState extends State<CoupleSyncCenterPage> {
     if (validated == null) {
       final isPlainHttp = rawUrl.toLowerCase().startsWith('http://');
       final msg = isPlainHttp
-          ? '强制 HTTPS 校验未通过：已拒绝不安全的明文 http:// 连接'
-          : 'WebDAV 服务器地址无效，必须为合法的 https:// 端点';
+          ? '仅支持安全加密连接，已拒绝不安全的非加密网址'
+          : '网盘地址无效，请输入有效的安全加密网址';
       setState(() => _webdavError = msg);
       GlassToast.show(
         context,
@@ -694,7 +712,7 @@ class _CoupleSyncCenterPageState extends State<CoupleSyncCenterPage> {
 
     final cleanRoot = WebDavPathSpec.sanitizeRootFolder(_webdavRootCtrl.text);
     if (cleanRoot == null) {
-      const msg = '同步目录名含非法路径穿越或保留字（禁止 .. 与 vault）';
+      const msg = '同步目录名含非法路径字符或受保护名称，请更换普通目录名';
       setState(() => _webdavError = msg);
       GlassToast.show(
         context,
@@ -811,7 +829,7 @@ class _CoupleSyncCenterPageState extends State<CoupleSyncCenterPage> {
     final rawUrl = _cloudUrlCtrl.text.trim();
     final validated = CloudEndpointValidator.validateBaseUrl(rawUrl);
     if (validated == null) {
-      const msg = '云端服务地址必须为公网可路由的 https:// 端点（严禁明文 HTTP 与内网地址）';
+      const msg = '云端服务地址必须为安全加密的公网 https:// 网址（不支持非加密连接与内网地址）';
       setState(() => _cloudError = msg);
       GlassToast.show(
         context,
@@ -872,7 +890,7 @@ class _CoupleSyncCenterPageState extends State<CoupleSyncCenterPage> {
       if (!mounted) return;
       GlassToast.show(
         context,
-        ok ? 'CloudSync 实时通道已连接' : '云端健康探测暂不可达，已保持离线待发队列保护',
+        ok ? '云端加密通道已连接' : '云端服务暂不可达，已保持离线待发队列保护',
         theme: widget.theme,
         icon: ok ? Icons.cloud_done_outlined : Icons.cloud_queue_rounded,
       );
@@ -987,10 +1005,12 @@ class _CoupleSyncCenterPageState extends State<CoupleSyncCenterPage> {
     setState(() => _syncingNow = true);
     try {
       unawaited(HapticsService.instance.trigger(HapticCue.lightTap));
+      if (!widget.store.hasLiveConnectedPeer) {
+        await widget.store.ensureLanListeningOrRescan();
+        unawaited(_refreshLocalLanAddress());
+      }
       if (widget.coupleLibraryBridge != null) {
-        await widget.coupleLibraryBridge!.triggerInitialBackfillIfNeeded(
-          force: true,
-        );
+        await widget.coupleLibraryBridge!.triggerInitialBackfillIfNeeded();
       } else {
         widget.store.onRequestBackfill?.call();
       }
@@ -998,6 +1018,7 @@ class _CoupleSyncCenterPageState extends State<CoupleSyncCenterPage> {
       if (!mounted) return;
       final String text;
       final IconData icon;
+      final int pendingOps = widget.store.pendingOfflineOpCount;
       if (summary.skippedReason == 'partner_unbound') {
         text = '检测到伴侣已解除双人绑定，全部本地回忆已完整保留';
         icon = Icons.favorite_border_rounded;
@@ -1005,10 +1026,18 @@ class _CoupleSyncCenterPageState extends State<CoupleSyncCenterPage> {
           summary.errorMessage!.trim().isNotEmpty) {
         text = '同步暂未成功：通道或网络不可达，待发记录已安全缓存';
         icon = Icons.cloud_off_rounded;
-      } else if (summary.executed) {
+      } else if (summary.executed && widget.store.hasLiveConnectedPeer) {
         text =
             '同步完成：推送 ${summary.pushedOpCount} 项 · 合入 ${summary.appliedRemoteOpCount} 项';
         icon = Icons.sync_rounded;
+      } else if (summary.executed &&
+          widget.store.activeTransport?.kind != SyncTransportKind.lan) {
+        text =
+            '同步完成：推送 ${summary.pushedOpCount} 项 · 合入 ${summary.appliedRemoteOpCount} 项';
+        icon = Icons.sync_rounded;
+      } else if (pendingOps > 0) {
+        text = '已整理 $pendingOps 项待同步，本机正在局域网与热点自动搜寻伴侣';
+        icon = Icons.wifi_find_rounded;
       } else {
         text = '已保持待机（${_friendlySkippedReason(summary.skippedReason)}）';
         icon = Icons.hourglass_empty_rounded;
@@ -1036,8 +1065,8 @@ class _CoupleSyncCenterPageState extends State<CoupleSyncCenterPage> {
     unawaited(HapticsService.instance.trigger(HapticCue.magneticSnap));
     final checkpoint = widget.store.compactCheckpoint(force: true);
     final msg = checkpoint == null
-        ? '当前暂无可压缩历史操作'
-        : '检查点 ${checkpoint.checkpointId} 已压缩（累计折叠 ${checkpoint.compactedOpCount} 条 Op）';
+        ? '当前暂无可压缩历史记录'
+        : '历史记录已整理归档（累计合并 ${checkpoint.compactedOpCount} 条记录）';
     setState(() => _lastConsistencyReport = msg);
     GlassToast.show(
       context,
@@ -1055,7 +1084,7 @@ class _CoupleSyncCenterPageState extends State<CoupleSyncCenterPage> {
         : digest.toUpperCase();
     final blocked = widget.store.mergeEngine.securityBlockedCount;
     final report =
-        '状态自检通过 · 指纹 $shortDigest · 暗室隔离 100%（累计拦截 $blocked 次越界）';
+        '状态自检通过 · 校验码 $shortDigest · 暗室隔离 100%（累计拦截 $blocked 次越界）';
     setState(() => _lastConsistencyReport = report);
     GlassToast.show(
       context,
@@ -1217,52 +1246,48 @@ class _CoupleSyncCenterPageState extends State<CoupleSyncCenterPage> {
   }
 
   Widget _buildTopBar(BuildContext context, AppWindowSpec spec) {
-    return Center(
-      child: ConstrainedBox(
-        constraints: BoxConstraints(maxWidth: spec.contentMaxWidth),
-        child: Padding(
-          padding: EdgeInsets.fromLTRB(
-            spec.horizontalPadding,
-            10,
-            spec.horizontalPadding,
-            8,
-          ),
-          child: Row(
-            children: <Widget>[
-              if (Navigator.of(context).canPop()) ...<Widget>[
-                GalleryBackButton(theme: widget.theme),
-                const SizedBox(width: 8),
-              ],
-              Expanded(
-                child: Column(
-                  crossAxisAlignment: CrossAxisAlignment.start,
-                  children: <Widget>[
-                    Text(
-                      '同步与备份',
-                      maxLines: 1,
-                      overflow: TextOverflow.ellipsis,
-                      style: ThemeTypography.titleStyle(
-                        color: widget.theme.textPrimary,
-                        fontSize: 21,
-                      ),
-                    ),
-                    Text(
-                      '端到端加密 · 隐私暗室永不上传',
-                      maxLines: 1,
-                      overflow: TextOverflow.ellipsis,
-                      style: ThemeTypography.editorialCaptionStyle(
-                        color: widget.theme.textSecondary,
-                        fontSize: 12,
-                      ),
-                    ),
-                  ],
+    final double topMaxW = spec.isPhoneLandscape
+        ? math.min(720.0, spec.contentMaxWidth)
+        : spec.contentMaxWidth;
+    return AppResponsiveStage(
+      spec: spec,
+      maxWidth: topMaxW,
+      topPadding: 10,
+      bottomPadding: 8,
+      child: Row(
+        children: <Widget>[
+          if (Navigator.of(context).canPop()) ...<Widget>[
+            GalleryBackButton(theme: widget.theme),
+            const SizedBox(width: 8),
+          ],
+          Expanded(
+            child: Column(
+              crossAxisAlignment: CrossAxisAlignment.start,
+              children: <Widget>[
+                Text(
+                  '同步与备份',
+                  maxLines: 1,
+                  overflow: TextOverflow.ellipsis,
+                  style: ThemeTypography.titleStyle(
+                    color: widget.theme.textPrimary,
+                    fontSize: 21,
+                  ),
                 ),
-              ),
-              const SizedBox(width: 8),
-              _buildSyncNowPill(fontSize: 12),
-            ],
+                Text(
+                  '端到端加密 · 隐私暗室永不上传',
+                  maxLines: 1,
+                  overflow: TextOverflow.ellipsis,
+                  style: ThemeTypography.editorialCaptionStyle(
+                    color: widget.theme.textSecondary,
+                    fontSize: 12,
+                  ),
+                ),
+              ],
+            ),
           ),
-        ),
+          const SizedBox(width: 8),
+          _buildSyncNowPill(fontSize: 12),
+        ],
       ),
     );
   }
@@ -1403,6 +1428,12 @@ class _CoupleSyncCenterPageState extends State<CoupleSyncCenterPage> {
               ),
             ],
             if (isPaired) ...<Widget>[
+              if (widget.store.space.transportKind == SyncTransportKind.none ||
+                  widget.store.space.transportKind ==
+                      SyncTransportKind.lan) ...<Widget>[
+                const SizedBox(height: 12),
+                _buildMainCardLanStatusStrip(),
+              ],
               const SizedBox(height: 14),
               LayoutBuilder(
                 builder: (ctx, btnConstraints) {
@@ -1458,6 +1489,176 @@ class _CoupleSyncCenterPageState extends State<CoupleSyncCenterPage> {
     return ValueListenableBuilder<CoupleSyncProgress>(
       valueListenable: bridge.syncProgressListenable,
       builder: (context, progress, _) => buildCard(progress),
+    );
+  }
+
+  /// V11.7 主卡本机局域网直显状态条 + 模拟器桥接/端口转发温和引导（无需翻入折叠高级区）。
+  Widget _buildMainCardLanStatusStrip() {
+    final active = widget.store.activeTransport;
+    final bool running =
+        _localLanServerRunning ||
+        (active is LanRealtimeTransport && active.isServerRunning);
+    final String host = _localLanHost.isNotEmpty
+        ? _localLanHost
+        : (active is LanRealtimeTransport ? (active.boundHost ?? '') : '');
+    final int port = _localLanPort >= 1024
+        ? _localLanPort
+        : (active is LanRealtimeTransport ? active.boundPort : 0);
+    final bool hasEndpoint = host.isNotEmpty && port >= 1024;
+    final int peerCount = widget.store.discoveredPeers.length;
+    final String addrDisplay = hasEndpoint
+        ? '$host:$port'
+        : (host.isNotEmpty ? host : '待接入 Wi-Fi 或手机热点');
+    final String stateDisplay = running
+        ? '监听中 · 已发现 $peerCount 台'
+        : '监听待唤醒 · 已发现 $peerCount 台';
+    final bool showEmulatorTip =
+        _isLikelyEmulatorNat ||
+        (active is LanRealtimeTransport && active.isLikelyEmulatorNat);
+    final String gwHint = _localLanGateway.isNotEmpty
+        ? _localLanGateway
+        : '10.0.2.2';
+
+    return Column(
+      crossAxisAlignment: CrossAxisAlignment.stretch,
+      children: <Widget>[
+        Container(
+          key: const Key('sync_main_lan_status_strip'),
+          padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 10),
+          decoration: BoxDecoration(
+            color: widget.theme.surfaceSecondary.withValues(alpha: 0.48),
+            borderRadius: BorderRadius.circular(12),
+            border: Border.all(
+              color: widget.theme.cardBorderColor,
+              width: 0.6,
+            ),
+          ),
+          child: Row(
+            children: <Widget>[
+              Icon(
+                running ? Icons.sensors_rounded : Icons.sensors_off_rounded,
+                size: 16,
+                color: running
+                    ? widget.theme.successColor
+                    : widget.theme.textSecondary,
+              ),
+              const SizedBox(width: 8),
+              Expanded(
+                child: Column(
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  children: <Widget>[
+                    Text(
+                      '本机地址：$addrDisplay',
+                      maxLines: 1,
+                      overflow: TextOverflow.ellipsis,
+                      style: ThemeTypography.monoMetaStyle(
+                        color: widget.theme.textPrimary,
+                        fontSize: 11.8,
+                        fontWeight: FontWeight.w500,
+                      ),
+                    ),
+                    const SizedBox(height: 2),
+                    Text(
+                      _localLanIps.length > 1
+                          ? '$stateDisplay · 多网卡就绪（热点/Wi-Fi）'
+                          : stateDisplay,
+                      maxLines: 1,
+                      overflow: TextOverflow.ellipsis,
+                      style: ThemeTypography.editorialCaptionStyle(
+                        color: widget.theme.textSecondary,
+                        fontSize: 11.2,
+                      ),
+                    ),
+                  ],
+                ),
+              ),
+              const SizedBox(width: 6),
+              if (hasEndpoint)
+                Semantics(
+                  button: true,
+                  label: '复制本机地址',
+                  child: SpringPressable(
+                    key: const Key('sync_main_copy_lan_btn'),
+                    onTap: () {
+                      final copyText =
+                          'lan://$host:$port/${widget.store.space.spaceId}';
+                      unawaited(Clipboard.setData(ClipboardData(text: copyText)));
+                      GlassToast.show(
+                        context,
+                        '已复制本机直连地址 $host:$port',
+                        theme: widget.theme,
+                        icon: Icons.copy_rounded,
+                      );
+                    },
+                    borderRadius: 999,
+                    child: Container(
+                      constraints: const BoxConstraints(minHeight: 36),
+                      padding: const EdgeInsets.symmetric(
+                        horizontal: 10,
+                        vertical: 6,
+                      ),
+                      decoration: BoxDecoration(
+                        color: widget.theme.cardSurfaceBg,
+                        borderRadius: BorderRadius.circular(999),
+                        border: Border.all(
+                          color: widget.theme.cardBorderColor,
+                          width: 0.6,
+                        ),
+                      ),
+                      child: Text(
+                        '复制地址',
+                        style: ThemeTypography.editorialCaptionStyle(
+                          color: widget.theme.accent,
+                          fontSize: 11.2,
+                          fontWeight: FontWeight.w600,
+                        ),
+                      ),
+                    ),
+                  ),
+                ),
+            ],
+          ),
+        ),
+        if (showEmulatorTip) ...<Widget>[
+          const SizedBox(height: 8),
+          Container(
+            key: const Key('sync_emulator_nat_guide'),
+            padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 9),
+            decoration: BoxDecoration(
+              color: widget.theme.warmGoldInk.withValues(alpha: 0.10),
+              borderRadius: BorderRadius.circular(12),
+              border: Border.all(
+                color: widget.theme.warmGoldInk.withValues(alpha: 0.30),
+                width: 0.6,
+              ),
+            ),
+            child: Row(
+              crossAxisAlignment: CrossAxisAlignment.start,
+              children: <Widget>[
+                Padding(
+                  padding: const EdgeInsets.only(top: 1),
+                  child: Icon(
+                    Icons.devices_rounded,
+                    size: 15,
+                    color: widget.theme.warmGoldInk,
+                  ),
+                ),
+                const SizedBox(width: 8),
+                Expanded(
+                  child: Text(
+                    '检测到虚拟机独立网络：开启模拟器「网络桥接」即可零配置自动连线；或在宿主机执行 adb forward tcp:48720 tcp:48720 后直连 $gwHint:48720。',
+                    style: ThemeTypography.editorialCaptionStyle(
+                      color: widget.theme.textPrimary,
+                      fontSize: 11.4,
+                      height: 1.45,
+                    ),
+                  ),
+                ),
+              ],
+            ),
+          ),
+        ],
+      ],
     );
   }
 
@@ -1690,52 +1891,51 @@ class _CoupleSyncCenterPageState extends State<CoupleSyncCenterPage> {
               : spec.contentMaxWidth);
     final RemoteUnbindSignal? unverifiedSignal =
         widget.store.isPaired ? widget.store.unverifiedRemoteUnbindSignal : null;
+    final Widget content = Column(
+      crossAxisAlignment: CrossAxisAlignment.stretch,
+      children: <Widget>[
+        if (unverifiedSignal != null) ...<Widget>[
+          _buildUnverifiedRemoteUnbindBanner(unverifiedSignal),
+          const SizedBox(height: 14),
+        ],
+        if (widget.store.hasUnreadPartnerUnboundNotice &&
+            widget.store.partnerUnboundNotice != null) ...<Widget>[
+          _buildPartnerUnboundNoticeCard(
+            widget.store.partnerUnboundNotice!,
+          ),
+          const SizedBox(height: 14),
+        ],
+        if (widget.store.isSoloOffline) ...<Widget>[
+          _buildSoloZeroNetworkBanner(),
+          const SizedBox(height: 14),
+        ],
+        _buildSimpleConnectionAndProgressCard(),
+        const SizedBox(height: 14),
+        _buildBandwidthPolicyCard(),
+        if (widget.store.isPaired &&
+            (widget.onAddMyDevice != null ||
+                widget.onOpenPairingHub != null)) ...<Widget>[
+          const SizedBox(height: 14),
+          _buildAddMyDeviceCard(),
+        ],
+        const SizedBox(height: 14),
+        _buildAdvancedSectionCard(),
+      ],
+    );
     return SingleChildScrollView(
       key: const Key('sync_center_phone_scroll'),
-      padding: widget.embedded
-          ? const EdgeInsets.fromLTRB(0, 0, 0, 24)
-          : EdgeInsets.fromLTRB(
-              spec.horizontalPadding,
-              8,
-              spec.horizontalPadding,
-              32,
+      child: widget.embedded
+          ? Padding(
+              padding: const EdgeInsets.fromLTRB(0, 0, 0, 24),
+              child: content,
+            )
+          : AppResponsiveStage(
+              spec: spec,
+              maxWidth: maxW,
+              topPadding: 8,
+              bottomPadding: 32,
+              child: content,
             ),
-      child: Center(
-        child: ConstrainedBox(
-          constraints: BoxConstraints(maxWidth: maxW),
-          child: Column(
-            crossAxisAlignment: CrossAxisAlignment.stretch,
-            children: <Widget>[
-              if (unverifiedSignal != null) ...<Widget>[
-                _buildUnverifiedRemoteUnbindBanner(unverifiedSignal),
-                const SizedBox(height: 14),
-              ],
-              if (widget.store.hasUnreadPartnerUnboundNotice &&
-                  widget.store.partnerUnboundNotice != null) ...<Widget>[
-                _buildPartnerUnboundNoticeCard(
-                  widget.store.partnerUnboundNotice!,
-                ),
-                const SizedBox(height: 14),
-              ],
-              if (widget.store.isSoloOffline) ...<Widget>[
-                _buildSoloZeroNetworkBanner(),
-                const SizedBox(height: 14),
-              ],
-              _buildSimpleConnectionAndProgressCard(),
-              const SizedBox(height: 14),
-              _buildBandwidthPolicyCard(),
-              if (widget.store.isPaired &&
-                  (widget.onAddMyDevice != null ||
-                      widget.onOpenPairingHub != null)) ...<Widget>[
-                const SizedBox(height: 14),
-                _buildAddMyDeviceCard(),
-              ],
-              const SizedBox(height: 14),
-              _buildAdvancedSectionCard(),
-            ],
-          ),
-        ),
-      ),
     );
   }
 
@@ -2549,7 +2749,7 @@ class _CoupleSyncCenterPageState extends State<CoupleSyncCenterPage> {
       crossAxisAlignment: CrossAxisAlignment.stretch,
       children: <Widget>[
         Text(
-          '自动发现的同城局域网设备（mDNS / NSD）',
+          '自动发现的同局域网 / 热点设备',
           style: ThemeTypography.editorialCaptionStyle(
             color: widget.theme.textSecondary,
           ),
@@ -2820,7 +3020,7 @@ class _CoupleSyncCenterPageState extends State<CoupleSyncCenterPage> {
                   const SizedBox(height: 5),
                   Text(
                     hasLiveLocalLanEndpoint
-                        ? '路由器隔离 mDNS 时，可让伴侣直接扫描本机标准二维码毫秒直连。'
+                        ? '若路由器隔绝自动发现，可让伴侣直接扫描本机标准二维码毫秒直连。'
                         : (widget.store.isPaired
                               ? '启动本机局域网监听后将自动分配真实端口并生成直连二维码。'
                               : '单人未配对态严守 0 监听，完成火漆配对后可开启本机直连二维码。'),
@@ -3123,7 +3323,7 @@ class _CoupleSyncCenterPageState extends State<CoupleSyncCenterPage> {
       crossAxisAlignment: CrossAxisAlignment.stretch,
       children: <Widget>[
         Text(
-          '免费网盘预设（全程本地 AES-256-GCM 密文落盘）',
+          '免费网盘预设（全程本地端到端加密后上传）',
           style: ThemeTypography.editorialCaptionStyle(
             color: widget.theme.textSecondary,
           ),
@@ -3184,7 +3384,7 @@ class _CoupleSyncCenterPageState extends State<CoupleSyncCenterPage> {
             color: widget.theme.textPrimary,
             fontSize: 13,
           ),
-          decoration: _compactInput('WebDAV 服务器地址（强制 https://）'),
+          decoration: _compactInput('网盘服务器地址（须以 https:// 开头）'),
         ),
         if (_webdavError != null) ...<Widget>[
           const SizedBox(height: 6),
@@ -3322,7 +3522,7 @@ class _CoupleSyncCenterPageState extends State<CoupleSyncCenterPage> {
               ),
               const SizedBox(height: 4),
               Text(
-                '面向已自行部署 7 接口零知识中继（Cloudflare Workers + Durable Objects + R2）的用户；未配置时默认保持 0 请求静默，日常推荐使用局域网直连或免费 WebDAV。',
+                '面向已自行搭建零知识中继服务的用户；未配置时默认保持 0 请求静默，日常推荐使用局域网直连或免费网盘。',
                 style: ThemeTypography.editorialCaptionStyle(
                   color: widget.theme.textSecondary,
                   fontSize: 11.8,
@@ -3343,7 +3543,7 @@ class _CoupleSyncCenterPageState extends State<CoupleSyncCenterPage> {
             fontSize: 13,
           ),
           decoration: _compactInput(
-            '自建中继 HTTPS 端点',
+            '自建中继安全网址',
             hintText: '例如：https://sync.your-domain.com',
           ),
         ),
@@ -3391,7 +3591,7 @@ class _CoupleSyncCenterPageState extends State<CoupleSyncCenterPage> {
         _SyncSubmitButton(
           key: const Key('cloud_connect_submit_btn'),
           theme: widget.theme,
-          label: _connecting ? '正在连接 CloudSync…' : '探测 E2EE 健康并挂载 CloudSync',
+          label: _connecting ? '正在连接自建中继…' : '检测安全连接并启用云端同步',
           icon: Icons.bolt_rounded,
           onTap: _isChannelBusy ? null : _handleCloudConnect,
         ),
@@ -3811,7 +4011,7 @@ class _CoupleSyncCenterPageState extends State<CoupleSyncCenterPage> {
               Expanded(
                 child: _TrafficStatPill(
                   theme: widget.theme,
-                  label: '累计 Op',
+                  label: '累计记录',
                   value: '${engine.totalProcessedOpCount}',
                 ),
               ),
@@ -3829,7 +4029,7 @@ class _CoupleSyncCenterPageState extends State<CoupleSyncCenterPage> {
           _TrafficStatPill(
             key: const Key('deterministic_digest_pill'),
             theme: widget.theme,
-            label: '确定性指纹',
+            label: '空间校验码',
             value: shortDigest,
           ),
           if (_lastConsistencyReport != null) ...<Widget>[

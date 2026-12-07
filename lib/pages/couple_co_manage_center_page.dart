@@ -1322,7 +1322,7 @@ class _CoupleCoManageCenterPageState extends State<CoupleCoManageCenterPage> {
     final bool useCompactTabletTitle =
         (spec.isTabletDevice && spec.width < 880.0) || spec.isPhoneLandscape;
     final bool hideIconsForNarrowLargeText =
-        spec.width <= 350.0 && textScale >= 1.25;
+        spec.width <= 360.0 || (spec.width <= 390.0 && textScale >= 1.15);
     final bool compactBar = spec.isCompactHeight;
     final int activityAlertCount = unreadCount + sharedTrashCount;
 
@@ -1349,98 +1349,103 @@ class _CoupleCoManageCenterPageState extends State<CoupleCoManageCenterPage> {
       ),
     ];
 
-    return Container(
-      key: const Key('co_manage_segment_bar'),
-      padding: EdgeInsets.all(compactBar ? 3 : 4),
-      decoration: BoxDecoration(
-        color: activeTheme.surfaceSecondary.withValues(alpha: 0.65),
-        borderRadius: BorderRadius.circular(16),
-        border: Border.all(color: activeTheme.cardBorderColor, width: 0.6),
-      ),
-      child: Row(
-        children: items.map((item) {
-          final bool selected = _activeTab == item.tab;
-          final String label = useFullTitle
-              ? item.tab.title
-              : (useCompactTabletTitle
-                    ? item.tab.compactTabletLabel
-                    : item.tab.shortLabel);
-          return Expanded(
-            child: Semantics(
-              button: true,
-              selected: selected,
-              label: item.badgeCount > 0
-                  ? '${item.tab.title}，有 ${item.badgeCount} 条待处理'
-                  : item.tab.title,
-              child: SpringPressable(
-                key: Key('co_manage_nav_${item.tab.keyName}'),
-                onTap: () => _selectTab(item.tab),
-                borderRadius: 12,
-                child: AnimatedContainer(
-                  duration: AppMotion.reduceMotionOf(context)
-                      ? Duration.zero
-                      : AppMotion.quickSwitch,
-                  curve: AppMotion.switchCurve,
-                  constraints: BoxConstraints(minHeight: compactBar ? 38 : 44),
-                  padding: EdgeInsets.symmetric(
-                    horizontal: hideIconsForNarrowLargeText ? 4 : 6,
-                    vertical: compactBar ? 6 : 8,
-                  ),
-                  decoration: BoxDecoration(
-                    color: selected
-                        ? activeTheme.controlActiveBg
-                        : Colors.transparent,
-                    borderRadius: BorderRadius.circular(12),
-                  ),
-                  child: Row(
-                    mainAxisAlignment: MainAxisAlignment.center,
-                    children: <Widget>[
-                      if (!hideIconsForNarrowLargeText) ...<Widget>[
-                        Icon(
-                          item.icon,
-                          size: 14.5,
-                          color: selected
-                              ? activeTheme.controlActiveFg
-                              : activeTheme.textSecondary,
-                        ),
-                        const SizedBox(width: 4),
-                      ],
-                      Flexible(
-                        child: Text(
-                          label,
-                          maxLines: 1,
-                          overflow: TextOverflow.ellipsis,
-                          style: ThemeTypography.editorialCaptionStyle(
+    return MediaQuery.withClampedTextScaling(
+      maxScaleFactor: 1.15,
+      child: Container(
+        key: const Key('co_manage_segment_bar'),
+        padding: EdgeInsets.all(compactBar ? 3 : 4),
+        decoration: BoxDecoration(
+          color: activeTheme.surfaceSecondary.withValues(alpha: 0.65),
+          borderRadius: BorderRadius.circular(16),
+          border: Border.all(color: activeTheme.cardBorderColor, width: 0.6),
+        ),
+        child: Row(
+          children: items.map((item) {
+            final bool selected = _activeTab == item.tab;
+            final String label = useFullTitle
+                ? item.tab.title
+                : (useCompactTabletTitle
+                      ? item.tab.compactTabletLabel
+                      : item.tab.shortLabel);
+            return Expanded(
+              child: Semantics(
+                button: true,
+                selected: selected,
+                label: item.badgeCount > 0
+                    ? '${item.tab.title}，有 ${item.badgeCount} 条待处理'
+                    : item.tab.title,
+                child: SpringPressable(
+                  key: Key('co_manage_nav_${item.tab.keyName}'),
+                  onTap: () => _selectTab(item.tab),
+                  borderRadius: 12,
+                  child: AnimatedContainer(
+                    duration: AppMotion.reduceMotionOf(context)
+                        ? Duration.zero
+                        : AppMotion.quickSwitch,
+                    curve: AppMotion.switchCurve,
+                    constraints: BoxConstraints(minHeight: compactBar ? 38 : 44),
+                    padding: EdgeInsets.symmetric(
+                      horizontal: hideIconsForNarrowLargeText ? 3 : 6,
+                      vertical: compactBar ? 6 : 8,
+                    ),
+                    decoration: BoxDecoration(
+                      color: selected
+                          ? activeTheme.controlActiveBg
+                          : Colors.transparent,
+                      borderRadius: BorderRadius.circular(12),
+                    ),
+                    child: Row(
+                      mainAxisAlignment: MainAxisAlignment.center,
+                      children: <Widget>[
+                        if (!hideIconsForNarrowLargeText) ...<Widget>[
+                          Icon(
+                            item.icon,
+                            size: 14.5,
                             color: selected
                                 ? activeTheme.controlActiveFg
-                                : activeTheme.textPrimary,
-                            fontSize: useFullTitle ? 12.2 : 11.8,
-                            fontWeight: selected
-                                ? FontWeight.w600
-                                : FontWeight.w500,
+                                : activeTheme.textSecondary,
+                          ),
+                          const SizedBox(width: 4),
+                        ],
+                        Flexible(
+                          child: Text(
+                            label,
+                            maxLines: 1,
+                            overflow: TextOverflow.ellipsis,
+                            style: ThemeTypography.editorialCaptionStyle(
+                              color: selected
+                                  ? activeTheme.controlActiveFg
+                                  : activeTheme.textPrimary,
+                              fontSize: useFullTitle
+                                  ? 12.2
+                                  : (hideIconsForNarrowLargeText ? 11.4 : 11.8),
+                              fontWeight: selected
+                                  ? FontWeight.w600
+                                  : FontWeight.w500,
+                            ),
                           ),
                         ),
-                      ),
-                      if (item.badgeCount > 0) ...<Widget>[
-                        const SizedBox(width: 3),
-                        Container(
-                          width: 6,
-                          height: 6,
-                          decoration: BoxDecoration(
-                            shape: BoxShape.circle,
-                            color: selected
-                                ? activeTheme.controlActiveFg
-                                : activeTheme.accent,
+                        if (item.badgeCount > 0) ...<Widget>[
+                          const SizedBox(width: 3),
+                          Container(
+                            width: 6,
+                            height: 6,
+                            decoration: BoxDecoration(
+                              shape: BoxShape.circle,
+                              color: selected
+                                  ? activeTheme.controlActiveFg
+                                  : activeTheme.accent,
+                            ),
                           ),
-                        ),
+                        ],
                       ],
-                    ],
+                    ),
                   ),
                 ),
               ),
-            ),
-          );
-        }).toList(growable: false),
+            );
+          }).toList(growable: false),
+        ),
       ),
     );
   }

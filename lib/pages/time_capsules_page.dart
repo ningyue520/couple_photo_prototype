@@ -8,18 +8,22 @@ import 'package:material_ui/material_ui.dart';
 import '../config/test_lab_flags.dart';
 import '../models/couple_space_model.dart';
 import '../models/time_capsule_model.dart';
+import '../models/voice_note_model.dart';
 import '../models/wax_envelope_model.dart';
 import '../services/album_library_store.dart';
 import '../services/memory_interaction_store.dart';
 import '../services/rituals_store.dart';
 import '../services/sync/couple_library_bridge.dart';
 import '../services/sync/couple_space_store.dart';
+import '../services/sync/couple_sync_protocol.dart';
+import '../services/voice_note_service.dart';
 import '../services/wax_envelope_service.dart';
 import '../theme/app_motion.dart';
 import '../theme/app_theme.dart';
 import '../theme/app_window_spec.dart';
 import '../theme/theme_typography.dart';
 import '../utils/couple_label_parser.dart';
+import '../utils/image_providers.dart';
 import '../widgets/app_responsive_stage.dart';
 import '../widgets/couple_postcard_exchange_panel.dart';
 import '../widgets/gallery_back_button.dart';
@@ -28,7 +32,513 @@ import '../widgets/glass_toast.dart';
 import '../widgets/optical_surface_card.dart';
 import '../widgets/spring_pressable.dart';
 import '../widgets/time_capsule_editor_sheet.dart';
+import '../widgets/wax_delivery_glow_dialog.dart';
 import '../widgets/wax_envelope_reveal_dialog.dart';
+
+const String _kSealedCapsuleV2Prefix = 'v2_enc:';
+
+/// 双人时光胶囊远端投递结果状态。
+enum CoupleCapsuleDeliveryStatus {
+  /// 单人本地模式，仅本地封存。
+  localOnly,
+
+  /// 已通过在线双人通道即时加密送达给伴侣。
+  deliveredLive,
+
+  /// 伴侣暂未连线，已加密安全封存进离线队列，连线后自动送达。
+  queuedOffline,
+
+  /// 加密或投递失败（本地胶囊已安全保留）。
+  failed,
+}
+
+bool _isSafeCapsulePublicPath(String rawPath) {
+  final lower = rawPath.trim().replaceAll('\\', '/').toLowerCase();
+  if (lower.isEmpty || lower.contains('..')) return false;
+  return !lower.contains('/private_vault/') &&
+      !lower.contains('/vault_media/') &&
+      !lower.contains('/vault_thumbs/') &&
+      !lower.contains('/vault_staging/') &&
+      !lower.contains('/restore_tx/') &&
+      !lower.endsWith('.wyv') &&
+      !lower.endsWith('.wyvm');
+}
+
+/// 统一解密时光胶囊密文载荷（支持 `v2_enc:` 端到端加密、历史 base64Url JSON 及明文兜底）。
+Future<Map<String, Object?>?> decodeSealedTimeCapsulePayload({
+  required String capsuleId,
+  required String rawSealed,
+  CoupleSpaceStore? coupleSpaceStore,
+}) async {
+  final trimmed = rawSealed.trim();
+  if (trimmed.isEmpty) return null;
+  try {
+    if (trimmed.startsWith(_kSealedCapsuleV2Prefix)) {
+      if (coupleSpaceStore == null) return null;
+      final b64 = trimmed.substring(_kSealedCapsuleV2Prefix.length);
+      final encrypted = Uint8List.fromList(
+        base64Url.decode(base64Url.normalize(b64)),
+      );
+      final plain = await coupleSpaceStore.decryptMediaBlob(
+        blobHash: 'capsule:$capsuleId',
+        encryptedBytes: encrypted,
+      );
+      if (plain == null || plain.isEmpty) return null;
+      final parsed = jsonDecode(utf8.decode(plain));
+      if (parsed is Map) {
+        return parsed.map((k, v) => MapEntry(k.toString(), v));
+      }
+      return null;
+    }
+    final normalized = base64Url.normalize(trimmed);
+    final decodedText = utf8.decode(base64Url.decode(normalized));
+    final parsed = jsonDecode(decodedText);
+    if (parsed is Map) {
+      return parsed.map((k, v) => MapEntry(k.toString(), v));
+    }
+  } catch (_) {
+    try {
+      final decodedText = utf8.decode(base64.decode(trimmed));
+      if (decodedText.trim().isNotEmpty && !decodedText.contains('\u0000')) {
+        return <String, Object?>{'body': decodedText.trim()};
+      }
+    } catch (_) {}
+  }
+  return null;
+}
+
+String _normalizeSealedCiphertextForBridge(String rawSealed) {
+  final trimmed = rawSealed.trim();
+  if (trimmed.startsWith(_kSealedCapsuleV2Prefix)) {
+    final body = trimmed.substring(_kSealedCapsuleV2Prefix.length);
+    return '$_kSealedCapsuleV2Prefix${base64Url.normalize(body)}';
+  }
+  return trimmed;
+}
+
+List<String> _resolveDecodedCapsulePhotoPaths(
+  Map<String, Object?> parsed, {
+  AlbumLibraryStore? libraryStore,
+  CoupleLibraryBridge? coupleLibraryBridge,
+}) {
+  final resolved = <String>[];
+  final seen = <String>{};
+
+  void addPath(String? candidate) {
+    final p = candidate?.trim() ?? '';
+    if (p.isEmpty || !_isSafeCapsulePublicPath(p)) return;
+    if (seen.add(p)) {
+      resolved.add(p);
+    }
+  }
+
+  final publicById = <String, String>{};
+  final publicBySha = <String, String>{};
+  if (libraryStore != null) {
+    for (final entry in libraryStore.allPhotoEntries()) {
+      final path = entry.photo.assetPath.trim();
+      if (!_isSafeCapsulePublicPath(path)) continue;
+      publicById[entry.photo.id] = path;
+      final sha = entry.photo.sha256?.trim().toLowerCase();
+      if (sha != null && sha.isNotEmpty) {
+        publicBySha[sha] = path;
+      }
+    }
+  }
+
+  final rawRefs = parsed['attachedPhotoRefs'];
+  if (rawRefs is List) {
+    for (final item in rawRefs) {
+      if (item is! Map) continue;
+      final photoId = item['photoId']?.toString().trim() ?? '';
+      final sha = item['sha256']?.toString().trim().toLowerCase() ?? '';
+      final syncUri = item['syncBlobUri']?.toString().trim() ?? '';
+      final fallbackPath = item['assetPath']?.toString().trim() ?? '';
+      if (photoId.isNotEmpty && publicById.containsKey(photoId)) {
+        addPath(publicById[photoId]);
+        continue;
+      }
+      if (sha.isNotEmpty && publicBySha.containsKey(sha)) {
+        addPath(publicBySha[sha]);
+        continue;
+      }
+      if (syncUri.startsWith(PhotoImageProviders.syncBlobScheme)) {
+        final blobKey = PhotoImageProviders.extractSyncBlobKey(syncUri);
+        if (blobKey != null && coupleLibraryBridge != null) {
+          unawaited(
+            coupleLibraryBridge
+                .ensureSyncedPhotoBlobLocal(
+                  blobKey: blobKey,
+                  tier: SyncBlobTier.thumbnail,
+                )
+                .catchError((Object _) => null),
+          );
+        }
+        addPath(syncUri);
+        continue;
+      }
+      addPath(fallbackPath);
+    }
+  }
+
+  final rawPaths = parsed['attachedPhotoPaths'];
+  if (rawPaths is List) {
+    for (final item in rawPaths) {
+      final p = item?.toString().trim() ?? '';
+      if (p.startsWith(PhotoImageProviders.syncBlobScheme)) {
+        final blobKey = PhotoImageProviders.extractSyncBlobKey(p);
+        if (blobKey != null && publicBySha.containsKey(blobKey)) {
+          addPath(publicBySha[blobKey]);
+          continue;
+        }
+        if (blobKey != null && coupleLibraryBridge != null) {
+          unawaited(
+            coupleLibraryBridge
+                .ensureSyncedPhotoBlobLocal(
+                  blobKey: blobKey,
+                  tier: SyncBlobTier.thumbnail,
+                )
+                .catchError((Object _) => null),
+          );
+        }
+      }
+      addPath(p);
+    }
+  }
+
+  return List<String>.unmodifiable(resolved);
+}
+
+TimeCapsuleEntry _applyDecodedPayloadToCapsule(
+  TimeCapsuleEntry base,
+  Map<String, Object?> parsed, {
+  AlbumLibraryStore? libraryStore,
+  CoupleLibraryBridge? coupleLibraryBridge,
+}) {
+  final decodedBody = (parsed['body'] as String?)?.trim() ?? '';
+  final decodedSender = (parsed['senderLabel'] as String?)?.trim() ?? '';
+  final rawStyle = parsed['sealStyle']?.toString().trim() ?? '';
+  final rawAnniv = parsed['linkedAnniversaryTitle']?.toString().trim() ?? '';
+  final decodedPhotos = _resolveDecodedCapsulePhotoPaths(
+    parsed,
+    libraryStore: libraryStore,
+    coupleLibraryBridge: coupleLibraryBridge,
+  );
+  final decodedVoice = VoiceNoteAttachment.fromJson(parsed['voiceNote']);
+  if (decodedVoice != null && coupleLibraryBridge != null) {
+    unawaited(
+      coupleLibraryBridge
+          .ensureSyncedVoiceNoteLocal(voiceFileName: decodedVoice.voiceFileName)
+          .catchError((Object _) => false),
+    );
+  }
+
+  return base.copyWith(
+    body: decodedBody.isNotEmpty ? decodedBody : base.body,
+    senderLabel: decodedSender.isNotEmpty ? decodedSender : base.senderLabel,
+    sealStyle: rawStyle.isNotEmpty
+        ? WaxSealStyle.fromStorage(rawStyle)
+        : base.sealStyle,
+    linkedAnniversaryTitle: rawAnniv.isNotEmpty
+        ? rawAnniv
+        : base.linkedAnniversaryTitle,
+    attachedPhotoPaths: base.attachedPhotoPaths.isEmpty &&
+            decodedPhotos.isNotEmpty
+        ? decodedPhotos
+        : null,
+    voiceNote: base.voiceNote == null && decodedVoice != null
+        ? decodedVoice
+        : null,
+  );
+}
+
+/// 将已创建的本地时光胶囊完整加密投递给已配对伴侣（完整携带正文、印章、署名、纪念日、附图公开标识与留声）。
+///
+/// 明确区分「实时送达在线伴侣（`deliveredLive`）」与「未连线离线入队（`queuedOffline`）」。
+Future<CoupleCapsuleDeliveryStatus> deliverTimeCapsuleToCoupleSpace({
+  required TimeCapsuleEntry capsule,
+  required CoupleSpaceStore? coupleSpaceStore,
+  AlbumLibraryStore? libraryStore,
+}) async {
+  if (coupleSpaceStore == null || !coupleSpaceStore.isPaired) {
+    return CoupleCapsuleDeliveryStatus.localOnly;
+  }
+  try {
+    final safePhotos = capsule.attachedPhotoPaths
+        .map((p) => p.trim())
+        .where(_isSafeCapsulePublicPath)
+        .toList(growable: false);
+
+    final photoRefs = <Map<String, Object?>>[];
+    if (safePhotos.isNotEmpty) {
+      final byPath = <String, ({String id, String? sha256})>{};
+      if (libraryStore != null) {
+        for (final entry in libraryStore.allPhotoEntries()) {
+          final p = entry.photo.assetPath.trim();
+          if (_isSafeCapsulePublicPath(p)) {
+            byPath[p] = (
+              id: entry.photo.id,
+              sha256: entry.photo.sha256?.trim().toLowerCase(),
+            );
+          }
+        }
+      }
+      for (final path in safePhotos) {
+        final matched = byPath[path];
+        final existingBlobKey = PhotoImageProviders.extractSyncBlobKey(path);
+        final sha = matched?.sha256 ?? existingBlobKey;
+        final syncUri = existingBlobKey != null
+            ? path
+            : ((sha != null && sha.isNotEmpty)
+                  ? '${PhotoImageProviders.syncBlobScheme}$sha'
+                  : null);
+        photoRefs.add(<String, Object?>{
+          if (matched != null) 'photoId': matched.id,
+          if (sha != null && sha.isNotEmpty) 'sha256': sha,
+          'syncBlobUri': ?syncUri,
+          'assetPath': path,
+        });
+      }
+    }
+
+    final voiceNote = capsule.voiceNote;
+    if (voiceNote != null &&
+        VoiceNoteAttachment.isValidFileName(voiceNote.voiceFileName) &&
+        coupleSpaceStore.activeTransport != null) {
+      try {
+        final voiceBytes = await VoiceNoteService.instance.readVoiceFileBytes(
+          voiceNote.voiceFileName,
+        );
+        if (voiceBytes != null && voiceBytes.isNotEmpty) {
+          final encryptedVoice = await coupleSpaceStore.encryptMediaBlob(
+            blobHash: voiceNote.voiceFileName,
+            plainBytes: voiceBytes,
+          );
+          if (encryptedVoice != null && encryptedVoice.length >= 28) {
+            await coupleSpaceStore.uploadEncryptedBlob(
+              blobHash: voiceNote.voiceFileName,
+              tier: SyncBlobTier.voiceNote,
+              encryptedBytes: encryptedVoice,
+            );
+          }
+        }
+      } catch (_) {}
+    }
+
+    final plainBytes = Uint8List.fromList(
+      utf8.encode(
+        jsonEncode(<String, Object?>{
+          'title': capsule.title,
+          'body': capsule.body,
+          'senderLabel': capsule.senderLabel,
+          'sealStyle': capsule.sealStyle.storageKey,
+          if (capsule.linkedAnniversaryTitle != null &&
+              capsule.linkedAnniversaryTitle!.trim().isNotEmpty)
+            'linkedAnniversaryTitle': capsule.linkedAnniversaryTitle!.trim(),
+          if (safePhotos.isNotEmpty) 'attachedPhotoPaths': safePhotos,
+          if (photoRefs.isNotEmpty) 'attachedPhotoRefs': photoRefs,
+          if (voiceNote != null) 'voiceNote': voiceNote.toJson(),
+        }),
+      ),
+    );
+    final encrypted = await coupleSpaceStore.encryptMediaBlob(
+      blobHash: 'capsule:${capsule.id}',
+      plainBytes: plainBytes,
+    );
+    if (encrypted == null || encrypted.length < 28) {
+      return CoupleCapsuleDeliveryStatus.failed;
+    }
+    final sealedPayload =
+        '$_kSealedCapsuleV2Prefix${base64UrlEncode(encrypted)}';
+    final res = await coupleSpaceStore.deliverRemoteTimeCapsule(
+      capsuleId: capsule.id,
+      title: capsule.title,
+      unlockAtMs: capsule.unlockAtMs,
+      sealedCiphertextB64: sealedPayload,
+    );
+    if (!res.didMutateState &&
+        !coupleSpaceStore.mergeEngine.capsules.containsKey(capsule.id)) {
+      return CoupleCapsuleDeliveryStatus.failed;
+    }
+    final bool liveDelivered =
+        coupleSpaceStore.hasLiveConnectedPeer &&
+        !coupleSpaceStore.hasPendingOfflineQueue &&
+        coupleSpaceStore.syncStatus != CoupleSyncStatus.pendingOfflineQueue;
+    return liveDelivered
+        ? CoupleCapsuleDeliveryStatus.deliveredLive
+        : CoupleCapsuleDeliveryStatus.queuedOffline;
+  } catch (_) {
+    return CoupleCapsuleDeliveryStatus.failed;
+  }
+}
+
+/// 统一时光胶囊启封协调入口（供首页到期弹窗、拾光月历、胶囊珍藏馆全线共用）。
+///
+/// 核心保证：
+/// 1. 破蜡前仅在内存中通过 `coupleLibraryBridge` / `coupleSpaceStore` 完整解密还原
+///    `body`、`senderLabel`、`sealStyle`、`linkedAnniversaryTitle`、`attachedPhotoPaths`、`voiceNote`，
+///    绝不提前修改 `ritualsStore` 状态或吞掉破蜡仪式；
+/// 2. 用户点「稍后」或取消时 0 落盘、0 远端入队；
+/// 3. 破蜡触发瞬间原子执行单次持久化落盘并单次回执 `openRemoteTimeCapsule`（绝不丢正文、绝不双写）。
+Future<bool> openTimeCapsuleWithUnifiedReveal(
+  BuildContext context, {
+  required TimeCapsuleEntry capsule,
+  required RitualsStore ritualsStore,
+  required AdaptivePhotoTheme theme,
+  AlbumLibraryStore? libraryStore,
+  CoupleSpaceStore? coupleSpaceStore,
+  CoupleLibraryBridge? coupleLibraryBridge,
+  bool early = false,
+  bool isReplay = false,
+  bool? skipEnvelopeToLetter,
+  DateTime? now,
+  VoidCallback? onLater,
+  bool? isPaired,
+  String? pairedSelfName,
+  String? pairedPartnerName,
+}) async {
+  final effectiveNow = now ?? DateTime.now();
+  final effectiveSpaceStore =
+      coupleSpaceStore ?? coupleLibraryBridge?.coupleSpaceStore;
+  final effectiveIsPaired =
+      isPaired ?? (effectiveSpaceStore?.isPaired == true);
+  final effectiveSelfName =
+      pairedSelfName ?? effectiveSpaceStore?.space.me?.displayName;
+  final effectivePartnerName =
+      pairedPartnerName ?? effectiveSpaceStore?.space.partner?.displayName;
+
+  final existingLocal = ritualsStore.timeCapsuleById(capsule.id);
+  final baseCapsule = existingLocal ?? capsule;
+  final remoteNotice = effectiveSpaceStore?.mergeEngine.capsules[capsule.id];
+  final rawSealed = baseCapsule.hasSealedCiphertext
+      ? baseCapsule.sealedCiphertextB64!.trim()
+      : (remoteNotice?.sealedCiphertextB64.trim() ?? '');
+
+  Map<String, Object?>? decodedPayload;
+  TimeCapsuleEntry displayCapsule = baseCapsule;
+  if (rawSealed.isNotEmpty &&
+      (baseCapsule.hasSealedCiphertext || baseCapsule.body.trim().isEmpty)) {
+    decodedPayload = await decodeSealedTimeCapsulePayload(
+      capsuleId: baseCapsule.id,
+      rawSealed: rawSealed,
+      coupleSpaceStore: effectiveSpaceStore,
+    );
+    if (decodedPayload != null) {
+      displayCapsule = _applyDecodedPayloadToCapsule(
+        baseCapsule,
+        decodedPayload,
+        libraryStore: libraryStore,
+        coupleLibraryBridge: coupleLibraryBridge,
+      );
+    }
+  }
+  if (!context.mounted) return false;
+
+  final bool alreadyOpenedLocal = baseCapsule.isOpened;
+  final bool resolvedSkipEnvelope =
+      skipEnvelopeToLetter ?? (alreadyOpenedLocal && !isReplay);
+
+  var committed = false;
+  Future<void> commitOpenOnce() async {
+    if (committed || alreadyOpenedLocal || isReplay) return;
+    committed = true;
+
+    final String? decodedBody = (decodedPayload?['body'] as String?)?.trim();
+    final bool hasDecodedBody = decodedBody != null && decodedBody.isNotEmpty;
+    final bool remoteAlreadyOpened =
+        effectiveSpaceStore?.mergeEngine.capsules[baseCapsule.id]?.isOpened ==
+        true;
+
+    // 1. 破蜡触发瞬间，若是伴侣胶囊或本地尚无记录，先在 sealed 态补齐解密得到的完整元数据
+    //   （senderLabel / sealStyle / linkedAnniversaryTitle / 附图 / 留声）并规范化密文 padding，
+    //    确保随后 openTimeCapsule / bridge.openPartnerTimeCapsuleAndSync 永久保留全部信息。
+    if (baseCapsule.isFromPartner || existingLocal == null) {
+      final normalizedSealed = rawSealed.isNotEmpty
+          ? _normalizeSealedCiphertextForBridge(rawSealed)
+          : baseCapsule.sealedCiphertextB64;
+      final hydratedSealed = displayCapsule.copyWith(
+        body: hasDecodedBody && !baseCapsule.hasSealedCiphertext
+            ? decodedBody
+            : baseCapsule.body,
+        status: TimeCapsuleStatus.sealed,
+        clearOpenedAt: true,
+        sealedCiphertextB64: normalizedSealed,
+      );
+      await ritualsStore.importPartnerCapsule(
+        hydratedSealed,
+        libraryStore: libraryStore,
+      );
+    }
+
+    // 2. 原子落盘启封 + 单次回执伴侣端（严禁 bridge 与宿主各调一次导致双写）
+    var remoteSyncedByBridge = false;
+    TimeCapsuleEntry? openedResult;
+    final currentLocal = ritualsStore.timeCapsuleById(baseCapsule.id);
+    if (coupleLibraryBridge != null &&
+        currentLocal != null &&
+        currentLocal.hasSealedCiphertext) {
+      try {
+        final bridgeSyncWillSend = coupleLibraryBridge.isSyncActive;
+        openedResult = await coupleLibraryBridge.openPartnerTimeCapsuleAndSync(
+          baseCapsule.id,
+          early: early,
+          now: effectiveNow,
+        );
+        if (openedResult != null && bridgeSyncWillSend) {
+          remoteSyncedByBridge = true;
+        }
+      } catch (_) {
+        openedResult = null;
+      }
+    }
+
+    openedResult ??= await ritualsStore.openTimeCapsule(
+      baseCapsule.id,
+      early: early,
+      now: effectiveNow,
+      libraryStore: libraryStore,
+      resolvedBody: hasDecodedBody
+          ? decodedBody
+          : (displayCapsule.body.trim().isNotEmpty
+                ? displayCapsule.body.trim()
+                : null),
+    );
+
+    if (!remoteSyncedByBridge &&
+        !remoteAlreadyOpened &&
+        effectiveSpaceStore != null &&
+        effectiveSpaceStore.isPaired &&
+        effectiveSpaceStore.mergeEngine.capsules.containsKey(baseCapsule.id)) {
+      try {
+        await effectiveSpaceStore.openRemoteTimeCapsule(baseCapsule.id);
+      } catch (_) {}
+    }
+  }
+
+  final opened = await showTimeCapsuleRevealExperience(
+    context,
+    theme: theme,
+    capsule: displayCapsule,
+    libraryStore: libraryStore,
+    ritualsStore: ritualsStore,
+    isReplay: isReplay,
+    isEarlyOpen: early || displayCapsule.isOpenedEarly,
+    skipEnvelopeToLetter: resolvedSkipEnvelope,
+    openedAtOverride: effectiveNow,
+    isPaired: effectiveIsPaired,
+    pairedSelfName: effectiveSelfName,
+    pairedPartnerName: effectivePartnerName,
+    onLater: onLater,
+    onOpened: () {
+      unawaited(commitOpenOnce());
+    },
+  );
+
+  if (opened && !committed && !alreadyOpenedLocal && !isReplay) {
+    await commitOpenOnce();
+  }
+  return opened;
+}
 
 /// 打开「火漆时光胶囊信 · 主珍藏馆」独立二级页（双 Tab：待启封 / 已启封珍藏）。
 Future<void> openTimeCapsulesPage(
@@ -91,6 +601,13 @@ class TimeCapsulesPage extends StatefulWidget {
   /// V11.2 可选双人数据总线（用于破蜡瞬间端到端解密伴侣胶囊并同步启封回执）。
   final CoupleLibraryBridge? coupleLibraryBridge;
 
+  /// 仅测试用：重置内存中的已删远端胶囊缓存以模拟应用重启后重新从持久化加载。
+  @visibleForTesting
+  static void resetDeletedRemoteCapsuleCacheForTesting() {
+    _TimeCapsulesPageState._deletedRemoteIdsBySpace.clear();
+    _TimeCapsulesPageState._deletedRemoteLoaded = false;
+  }
+
   @override
   State<TimeCapsulesPage> createState() => _TimeCapsulesPageState();
 }
@@ -103,14 +620,25 @@ void _safePopCapsuleRoute<T>(BuildContext ctx, [T? result]) {
 }
 
 class _TimeCapsulesPageState extends State<TimeCapsulesPage> {
-  static const String _sealedCapsuleV2Prefix = 'v2_enc:';
-  static final Set<String> _deletedRemoteCapsuleIds = <String>{};
+  static const MethodChannel _storageChannel = MethodChannel(
+    'couple_photo_prototype/storage',
+  );
+  static const String _deletedRemoteStorageFile =
+      'deleted_remote_capsules.json';
+  static final Map<String, Set<String>> _deletedRemoteIdsBySpace =
+      <String, Set<String>>{};
+  static bool _deletedRemoteLoaded = false;
 
   late int _tabIndex; // 0 = 待启封, 1 = 已启封珍藏
   late Listenable _mergedListenable;
   Timer? _countdownTicker;
   Duration? _activeTickerInterval;
   bool _openingCapsule = false;
+  bool _composingCapsule = false;
+  bool _sendingCapsule = false;
+  bool _deletingCapsule = false;
+  bool _wasPaired = false;
+  String? _lastSpaceId;
 
   DateTime get _now => (widget.clock ?? DateTime.now)();
   WaxEnvelopeService get _envelopeService =>
@@ -120,6 +648,131 @@ class _TimeCapsulesPageState extends State<TimeCapsulesPage> {
     themeId: widget.libraryStore.effectiveGalleryTheme(),
     ambientTintEnabled: widget.libraryStore.ambientTintEnabled,
   );
+
+  String get _currentSpaceKey {
+    final id = widget.coupleSpaceStore?.space.spaceId.trim() ?? '';
+    return id.isEmpty ? '_default' : id;
+  }
+
+  Set<String> get _currentDeletedRemoteIds =>
+      _deletedRemoteIdsBySpace[_currentSpaceKey] ?? const <String>{};
+
+  Future<void> _loadDeletedRemoteCapsuleIds() async {
+    if (_deletedRemoteLoaded) return;
+    _deletedRemoteLoaded = true;
+    try {
+      String? raw;
+      try {
+        final detailed = await _storageChannel.invokeMapMethod<Object?, Object?>(
+          'readDetailed',
+          <String, Object?>{'fileName': _deletedRemoteStorageFile},
+        );
+        if (detailed != null && detailed['exists'] == true) {
+          raw = detailed['content']?.toString();
+        }
+      } catch (_) {
+        raw = await _storageChannel.invokeMethod<String>(
+          'read',
+          <String, Object?>{'fileName': _deletedRemoteStorageFile},
+        );
+      }
+      if (raw != null && raw.trim().isNotEmpty) {
+        final parsed = jsonDecode(raw);
+        if (parsed is Map) {
+          for (final entry in parsed.entries) {
+            final key = entry.key.toString().trim();
+            if (key.isEmpty || entry.value is! List) continue;
+            final bucket = _deletedRemoteIdsBySpace.putIfAbsent(
+              key,
+              () => <String>{},
+            );
+            for (final id in entry.value as List) {
+              final clean = id?.toString().trim() ?? '';
+              if (clean.isNotEmpty) bucket.add(clean);
+            }
+          }
+        }
+      }
+      if (mounted) {
+        _syncCountdownTicker();
+        setState(() {});
+      }
+    } catch (_) {}
+  }
+
+  Future<void> _persistDeletedRemoteCapsuleIds() async {
+    try {
+      final serialized = jsonEncode(
+        _deletedRemoteIdsBySpace.map(
+          (k, v) => MapEntry<String, List<String>>(
+            k,
+            v.toList(growable: false),
+          ),
+        ),
+      );
+      try {
+        await _storageChannel.invokeMethod<Object?>(
+          'writeDetailed',
+          <String, Object?>{
+            'fileName': _deletedRemoteStorageFile,
+            'content': serialized,
+          },
+        );
+      } catch (_) {
+        await _storageChannel.invokeMethod<Object?>(
+          'write',
+          <String, Object?>{
+            'fileName': _deletedRemoteStorageFile,
+            'content': serialized,
+          },
+        );
+      }
+    } catch (_) {}
+  }
+
+  void _markRemoteCapsuleDeleted(String capsuleId) {
+    final clean = capsuleId.trim();
+    if (clean.isEmpty) return;
+    final bucket = _deletedRemoteIdsBySpace.putIfAbsent(
+      _currentSpaceKey,
+      () => <String>{},
+    );
+    if (bucket.add(clean)) {
+      unawaited(_persistDeletedRemoteCapsuleIds());
+    }
+  }
+
+  void _unmarkRemoteCapsuleDeleted(String capsuleId) {
+    final clean = capsuleId.trim();
+    if (clean.isEmpty) return;
+    final bucket = _deletedRemoteIdsBySpace[_currentSpaceKey];
+    if (bucket != null && bucket.remove(clean)) {
+      unawaited(_persistDeletedRemoteCapsuleIds());
+    }
+  }
+
+  void _handleCoupleSpaceChanged() {
+    final nowPaired = _isCouplePaired;
+    final currentSpaceId = widget.coupleSpaceStore?.space.spaceId.trim();
+    if (_wasPaired && !nowPaired) {
+      // 解绑后清理旧双人空间的远端删除墓碑，避免残留脏状态。
+      if (_lastSpaceId != null && _lastSpaceId!.isNotEmpty) {
+        _deletedRemoteIdsBySpace.remove(_lastSpaceId);
+      }
+      _deletedRemoteIdsBySpace.remove('_default');
+      unawaited(_persistDeletedRemoteCapsuleIds());
+    } else if (_lastSpaceId != null &&
+        _lastSpaceId!.isNotEmpty &&
+        currentSpaceId != null &&
+        currentSpaceId.isNotEmpty &&
+        currentSpaceId != _lastSpaceId) {
+      _deletedRemoteIdsBySpace.remove(_lastSpaceId);
+      unawaited(_persistDeletedRemoteCapsuleIds());
+    }
+    _wasPaired = nowPaired;
+    _lastSpaceId = currentSpaceId;
+    _syncCountdownTicker();
+  }
 
   Listenable _buildMergedListenable() => Listenable.merge(<Listenable>[
     widget.ritualsStore,
@@ -131,26 +784,58 @@ class _TimeCapsulesPageState extends State<TimeCapsulesPage> {
   void initState() {
     super.initState();
     _tabIndex = widget.initialTabIndex == 1 ? 1 : 0;
+    _wasPaired = _isCouplePaired;
+    _lastSpaceId = widget.coupleSpaceStore?.space.spaceId.trim();
     _mergedListenable = _buildMergedListenable();
     widget.ritualsStore.addListener(_syncCountdownTicker);
-    widget.coupleSpaceStore?.addListener(_syncCountdownTicker);
-    if (!widget.ritualsStore.isLoaded) {
-      unawaited(widget.ritualsStore.load().catchError((Object _) {}));
+    widget.coupleSpaceStore?.addListener(_handleCoupleSpaceChanged);
+    unawaited(_loadDeletedRemoteCapsuleIds());
+    final Future<void>? loadFuture = widget.ritualsStore.isLoaded
+        ? null
+        : widget.ritualsStore.load().catchError((Object _) {});
+    if (loadFuture != null) {
+      unawaited(loadFuture);
     }
     _syncCountdownTicker();
     if (widget.highlightCapsuleId != null) {
-      WidgetsBinding.instance.addPostFrameCallback((_) {
-        if (!mounted) return;
-        final target = widget.ritualsStore.timeCapsuleById(
-          widget.highlightCapsuleId!,
-        );
-        if (target != null && target.isOpened) {
-          setState(() => _tabIndex = 1);
-          unawaited(_openLetterForReading(target, isReplay: false));
-        } else if (target != null && target.isDueAt(_now)) {
-          unawaited(_openDueCapsule(target));
-        }
-      });
+      unawaited(_openHighlightedCapsuleAfterLoad(loadFuture));
+    }
+  }
+
+  Future<void> _openHighlightedCapsuleAfterLoad(
+    Future<void>? pendingLoad,
+  ) async {
+    if (pendingLoad != null) {
+      await pendingLoad;
+    }
+    if (!mounted) return;
+    final completer = Completer<void>();
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      if (!completer.isCompleted) completer.complete();
+    });
+    await completer.future;
+    if (!mounted) return;
+    final highlightId = widget.highlightCapsuleId?.trim() ?? '';
+    if (highlightId.isEmpty) return;
+    final target = widget.ritualsStore.timeCapsuleById(highlightId);
+    if (target != null) {
+      if (target.isOpened) {
+        setState(() => _tabIndex = 1);
+        await _openLetterForReading(target, isReplay: false);
+      } else if (target.isDueAt(_now)) {
+        await _openDueCapsule(target);
+      }
+      return;
+    }
+    final remoteNotice =
+        widget.coupleSpaceStore?.mergeEngine.capsules[highlightId];
+    if (remoteNotice != null) {
+      if (remoteNotice.isOpened) {
+        setState(() => _tabIndex = 1);
+        await _openRemoteCapsuleExperience(remoteNotice, isJustOpened: false);
+      } else if (remoteNotice.canOpenAt(_now.millisecondsSinceEpoch)) {
+        await _openRemoteCapsuleExperience(remoteNotice, isJustOpened: true);
+      }
     }
   }
 
@@ -162,8 +847,10 @@ class _TimeCapsulesPageState extends State<TimeCapsulesPage> {
       widget.ritualsStore.addListener(_syncCountdownTicker);
     }
     if (!identical(oldWidget.coupleSpaceStore, widget.coupleSpaceStore)) {
-      oldWidget.coupleSpaceStore?.removeListener(_syncCountdownTicker);
-      widget.coupleSpaceStore?.addListener(_syncCountdownTicker);
+      oldWidget.coupleSpaceStore?.removeListener(_handleCoupleSpaceChanged);
+      widget.coupleSpaceStore?.addListener(_handleCoupleSpaceChanged);
+      _wasPaired = _isCouplePaired;
+      _lastSpaceId = widget.coupleSpaceStore?.space.spaceId.trim();
     }
     if (!identical(oldWidget.ritualsStore, widget.ritualsStore) ||
         !identical(oldWidget.libraryStore, widget.libraryStore) ||
@@ -176,7 +863,7 @@ class _TimeCapsulesPageState extends State<TimeCapsulesPage> {
   @override
   void dispose() {
     widget.ritualsStore.removeListener(_syncCountdownTicker);
-    widget.coupleSpaceStore?.removeListener(_syncCountdownTicker);
+    widget.coupleSpaceStore?.removeListener(_handleCoupleSpaceChanged);
     _countdownTicker?.cancel();
     _countdownTicker = null;
     _activeTickerInterval = null;
@@ -248,58 +935,17 @@ class _TimeCapsulesPageState extends State<TimeCapsulesPage> {
     if (coupleStore == null || !coupleStore.isPaired) {
       return const <RemoteTimeCapsuleNotice>[];
     }
+    final deletedIds = _currentDeletedRemoteIds;
     final list = coupleStore.mergeEngine.capsules.values
         .where((c) {
           final cleanId = c.capsuleId.trim();
           return c.isOpened == opened &&
               !localIds.contains(cleanId) &&
-              !_deletedRemoteCapsuleIds.contains(cleanId);
+              !deletedIds.contains(cleanId);
         })
         .toList();
     list.sort((a, b) => b.createdAtMs.compareTo(a.createdAtMs));
     return list;
-  }
-
-  Future<Map<String, Object?>?> _decodeSealedPayloadMap({
-    required String capsuleId,
-    required String rawSealed,
-  }) async {
-    final trimmed = rawSealed.trim();
-    if (trimmed.isEmpty) return null;
-    try {
-      if (trimmed.startsWith(_sealedCapsuleV2Prefix)) {
-        final coupleStore = widget.coupleSpaceStore;
-        if (coupleStore == null) return null;
-        final b64 = trimmed.substring(_sealedCapsuleV2Prefix.length);
-        final encrypted = Uint8List.fromList(
-          base64Url.decode(base64Url.normalize(b64)),
-        );
-        final plain = await coupleStore.decryptMediaBlob(
-          blobHash: 'capsule:$capsuleId',
-          encryptedBytes: encrypted,
-        );
-        if (plain == null || plain.isEmpty) return null;
-        final parsed = jsonDecode(utf8.decode(plain));
-        if (parsed is Map) {
-          return parsed.map((k, v) => MapEntry(k.toString(), v));
-        }
-        return null;
-      }
-      final normalized = base64Url.normalize(trimmed);
-      final decodedText = utf8.decode(base64Url.decode(normalized));
-      final parsed = jsonDecode(decodedText);
-      if (parsed is Map) {
-        return parsed.map((k, v) => MapEntry(k.toString(), v));
-      }
-    } catch (_) {
-      try {
-        final decodedText = utf8.decode(base64.decode(trimmed));
-        if (decodedText.trim().isNotEmpty && !decodedText.contains('\u0000')) {
-          return <String, Object?>{'body': decodedText.trim()};
-        }
-      } catch (_) {}
-    }
-    return null;
   }
 
   Future<TimeCapsuleEntry> _materializeRemoteCapsuleAsync(
@@ -320,43 +966,19 @@ class _TimeCapsulesPageState extends State<TimeCapsulesPage> {
     final coupleStore = widget.coupleSpaceStore;
     final bool isFromPartner =
         coupleStore == null || rc.senderMemberId != coupleStore.myMemberId;
-    var body = '';
-    var senderLabel = isFromPartner
+    final senderLabel = isFromPartner
         ? (coupleStore?.space.findMember(rc.senderMemberId)?.displayName ??
               _pairedPartnerName ??
               'Ta')
         : (_pairedSelfName ?? widget.libraryStore.soloDisplayName());
-    var sealStyle = WaxSealStyle.crimsonSea;
-    String? linkedAnniversaryTitle;
+    final rawSealed = rc.sealedCiphertextB64.trim();
 
-    final parsed = await _decodeSealedPayloadMap(
-      capsuleId: rc.capsuleId,
-      rawSealed: rc.sealedCiphertextB64,
-    );
-    if (parsed != null) {
-      body = (parsed['body'] as String?)?.trim() ?? '';
-      final fromLabel = (parsed['senderLabel'] as String?)?.trim() ?? '';
-      if (fromLabel.isNotEmpty) {
-        senderLabel = fromLabel;
-      }
-      final rawStyle = parsed['sealStyle']?.toString();
-      if (rawStyle != null && rawStyle.trim().isNotEmpty) {
-        sealStyle = WaxSealStyle.fromStorage(rawStyle);
-      }
-      final rawAnniv = parsed['linkedAnniversaryTitle']?.toString().trim();
-      if (rawAnniv != null && rawAnniv.isNotEmpty) {
-        linkedAnniversaryTitle = rawAnniv;
-      }
-    }
-
-    return TimeCapsuleEntry(
+    var entry = TimeCapsuleEntry(
       id: rc.capsuleId,
       title: rc.title.trim().isNotEmpty ? rc.title.trim() : '火漆时光胶囊信',
-      body: body.isNotEmpty
-          ? body
-          : '这是一封跨越时光寄来的火漆胶囊信，愿此刻的温柔与你长伴。',
+      body: '',
       senderLabel: senderLabel,
-      sealStyle: sealStyle,
+      sealStyle: WaxSealStyle.crimsonSea,
       createdAtMs: rc.createdAtMs > 0
           ? rc.createdAtMs
           : _now.millisecondsSinceEpoch,
@@ -366,8 +988,28 @@ class _TimeCapsulesPageState extends State<TimeCapsulesPage> {
       status: opened ? TimeCapsuleStatus.opened : TimeCapsuleStatus.sealed,
       openedAtMs: opened ? (rc.openedAtMs ?? _now.millisecondsSinceEpoch) : null,
       isFromPartner: isFromPartner,
-      linkedAnniversaryTitle: linkedAnniversaryTitle,
+      sealedCiphertextB64: rawSealed.isNotEmpty ? rawSealed : null,
     );
+
+    final parsed = await decodeSealedTimeCapsulePayload(
+      capsuleId: rc.capsuleId,
+      rawSealed: rawSealed,
+      coupleSpaceStore: coupleStore,
+    );
+    if (parsed != null) {
+      entry = _applyDecodedPayloadToCapsule(
+        entry,
+        parsed,
+        libraryStore: widget.libraryStore,
+        coupleLibraryBridge: widget.coupleLibraryBridge,
+      );
+    }
+    if (opened && entry.body.trim().isEmpty) {
+      entry = entry.copyWith(
+        body: '这是一封跨越时光寄来的火漆胶囊信，愿此刻的温柔与你长伴。',
+      );
+    }
+    return entry;
   }
 
   Future<void> _openRemoteCapsuleExperience(
@@ -376,7 +1018,9 @@ class _TimeCapsulesPageState extends State<TimeCapsulesPage> {
   }) async {
     if (_openingCapsule || !mounted) return;
     final now = _now;
-    if (isJustOpened && !rc.isOpened && !rc.canOpenAt(now.millisecondsSinceEpoch)) {
+    if (isJustOpened &&
+        !rc.isOpened &&
+        !rc.canOpenAt(now.millisecondsSinceEpoch)) {
       GlassToast.show(
         context,
         '尚未到达约定解封时间，再耐心等等这份惊喜吧',
@@ -387,62 +1031,29 @@ class _TimeCapsulesPageState extends State<TimeCapsulesPage> {
     }
     _openingCapsule = true;
     try {
-      TimeCapsuleEntry? openedEntry;
-      final bridge = widget.coupleLibraryBridge;
-      final existingLocal = widget.ritualsStore.timeCapsuleById(rc.capsuleId);
-      if (bridge != null && existingLocal != null) {
-        openedEntry = await bridge.openPartnerTimeCapsuleAndSync(
-          rc.capsuleId,
-          early: false,
-          now: now,
-        );
-      }
-      if (openedEntry == null) {
-        var entry = await _materializeRemoteCapsuleAsync(rc, opened: true);
-        if (!mounted) return;
-        if (widget.ritualsStore.timeCapsuleById(entry.id) == null) {
-          entry = await widget.ritualsStore.importPartnerCapsule(
-            entry.copyWith(
-              status: TimeCapsuleStatus.sealed,
-              clearOpenedAt: true,
-            ),
-            libraryStore: widget.libraryStore,
-          );
-        }
-        openedEntry =
-            await widget.ritualsStore.openTimeCapsule(
-              entry.id,
-              early: false,
-              now: now,
-              libraryStore: widget.libraryStore,
-              resolvedBody: entry.body,
-            ) ??
-            entry.copyWith(
-              status: TimeCapsuleStatus.opened,
-              openedAtMs: rc.openedAtMs ?? now.millisecondsSinceEpoch,
-            );
-        final coupleStore = widget.coupleSpaceStore;
-        if (coupleStore != null && coupleStore.isPaired && !rc.isOpened) {
-          try {
-            await coupleStore.openRemoteTimeCapsule(rc.capsuleId);
-          } catch (_) {}
-        }
-      }
+      // 严禁在破蜡前抢先调用 openTimeCapsule / openRemoteTimeCapsule！
+      // 先在内存中还原展示态，交由统一启封协调器在破蜡瞬间单次落盘并回执伴侣端。
+      final materialized = await _materializeRemoteCapsuleAsync(
+        rc,
+        opened: !isJustOpened || rc.isOpened,
+      );
       if (!mounted) return;
-      await showTimeCapsuleRevealExperience(
+      final opened = await openTimeCapsuleWithUnifiedReveal(
         context,
-        theme: _activeTheme,
-        capsule: openedEntry,
-        libraryStore: widget.libraryStore,
+        capsule: materialized,
         ritualsStore: widget.ritualsStore,
+        theme: _activeTheme,
+        libraryStore: widget.libraryStore,
+        coupleSpaceStore: widget.coupleSpaceStore,
+        coupleLibraryBridge: widget.coupleLibraryBridge,
         isReplay: false,
         skipEnvelopeToLetter: !isJustOpened,
-        openedAtOverride: now,
+        now: now,
         isPaired: _isCouplePaired,
         pairedSelfName: _pairedSelfName,
         pairedPartnerName: _pairedPartnerName,
       );
-      if (isJustOpened && mounted) {
+      if (isJustOpened && opened && mounted) {
         setState(() => _tabIndex = 1);
       }
     } catch (_) {
@@ -460,72 +1071,60 @@ class _TimeCapsulesPageState extends State<TimeCapsulesPage> {
   }
 
   Future<void> _composeNewCapsule() async {
-    final theme = _activeTheme;
-    final created = await showTimeCapsuleEditorSheet(
-      context,
-      theme: theme,
-      libraryStore: widget.libraryStore,
-      ritualsStore: widget.ritualsStore,
-      envelopeService: _envelopeService,
-      isPaired: _isCouplePaired,
-      partnerName: _pairedPartnerName,
-    );
-    if (!mounted || created == null) return;
-    _deletedRemoteCapsuleIds.remove(created.id.trim());
-    final coupleStore = widget.coupleSpaceStore;
-    bool deliveredToPartner = false;
-    bool deliveryFailed = false;
-    if (coupleStore != null && coupleStore.isPaired) {
-      try {
-        final plainBytes = Uint8List.fromList(
-          utf8.encode(
-            jsonEncode(<String, Object?>{
-              'title': created.title,
-              'body': created.body,
-              'senderLabel': created.senderLabel,
-              'sealStyle': created.sealStyle.storageKey,
-              if (created.linkedAnniversaryTitle != null &&
-                  created.linkedAnniversaryTitle!.trim().isNotEmpty)
-                'linkedAnniversaryTitle':
-                    created.linkedAnniversaryTitle!.trim(),
-            }),
-          ),
+    if (_composingCapsule || !mounted) return;
+    _composingCapsule = true;
+    try {
+      final theme = _activeTheme;
+      CoupleCapsuleDeliveryStatus? deliveryStatus;
+      final created = await showTimeCapsuleEditorSheet(
+        context,
+        theme: theme,
+        libraryStore: widget.libraryStore,
+        ritualsStore: widget.ritualsStore,
+        envelopeService: _envelopeService,
+        isPaired: _isCouplePaired,
+        partnerName: _pairedPartnerName,
+        coupleSpaceStore: widget.coupleSpaceStore,
+        onCoupleDeliveryStatus: (status) => deliveryStatus = status,
+      );
+      if (!mounted || created == null) return;
+      _unmarkRemoteCapsuleDeleted(created.id);
+
+      // 兜底：若编辑器因特殊调用未执行双人投递（例如自定义未传回调），再补执行一次。
+      if (deliveryStatus == null &&
+          widget.coupleSpaceStore != null &&
+          widget.coupleSpaceStore!.isPaired) {
+        deliveryStatus = await deliverTimeCapsuleToCoupleSpace(
+          capsule: created,
+          coupleSpaceStore: widget.coupleSpaceStore,
+          libraryStore: widget.libraryStore,
         );
-        final encrypted = await coupleStore.encryptMediaBlob(
-          blobHash: 'capsule:${created.id}',
-          plainBytes: plainBytes,
-        );
-        if (encrypted != null && encrypted.length >= 28) {
-          final sealedPayload =
-              '$_sealedCapsuleV2Prefix${base64UrlEncode(encrypted)}';
-          await coupleStore.deliverRemoteTimeCapsule(
-            capsuleId: created.id,
-            title: created.title,
-            unlockAtMs: created.unlockAtMs,
-            sealedCiphertextB64: sealedPayload,
-          );
-          deliveredToPartner = true;
-        } else {
-          deliveryFailed = true;
-        }
-      } catch (_) {
-        deliveryFailed = true;
       }
+      if (!mounted) return;
+      setState(() => _tabIndex = 0);
+      final String toastMsg = switch (deliveryStatus) {
+        CoupleCapsuleDeliveryStatus.deliveredLive =>
+          '已用「${created.sealStyle.label}」火漆封存《${created.title}》并加密送达给 Ta',
+        CoupleCapsuleDeliveryStatus.queuedOffline =>
+          '已安全封存《${created.title}》，连线后将自动送达给 Ta',
+        CoupleCapsuleDeliveryStatus.failed =>
+          '已本地火漆封存《${created.title}》，远端加密投递暂未完成',
+        CoupleCapsuleDeliveryStatus.localOnly || null =>
+          '已用「${created.sealStyle.label}」火漆封存《${created.title}》',
+      };
+      GlassToast.show(
+        context,
+        toastMsg,
+        theme: _activeTheme,
+        icon: deliveryStatus == CoupleCapsuleDeliveryStatus.failed
+            ? Icons.cloud_off_rounded
+            : (deliveryStatus == CoupleCapsuleDeliveryStatus.queuedOffline
+                  ? Icons.schedule_send_rounded
+                  : Icons.auto_awesome_rounded),
+      );
+    } finally {
+      _composingCapsule = false;
     }
-    if (!mounted) return;
-    setState(() => _tabIndex = 0);
-    GlassToast.show(
-      context,
-      deliveryFailed
-          ? '已本地火漆封存《${created.title}》，远端加密投递暂未完成'
-          : (deliveredToPartner
-                ? '已用「${created.sealStyle.label}」火漆封存《${created.title}》并加密投递给伴侣'
-                : '已用「${created.sealStyle.label}」火漆封存《${created.title}》'),
-      theme: _activeTheme,
-      icon: deliveryFailed
-          ? Icons.cloud_off_rounded
-          : Icons.auto_awesome_rounded,
-    );
   }
 
   Future<TimeCapsuleEntry?> _openLocalCapsuleAndSync(
@@ -533,41 +1132,79 @@ class _TimeCapsulesPageState extends State<TimeCapsulesPage> {
     required bool early,
     required DateTime now,
   }) async {
+    final coupleStore = widget.coupleSpaceStore;
     final bridge = widget.coupleLibraryBridge;
+    final remoteAlreadyOpened =
+        coupleStore?.mergeEngine.capsules[capsule.id]?.isOpened == true;
+
+    Map<String, Object?>? decodedPayload;
+    final rawSealed = capsule.hasSealedCiphertext
+        ? capsule.sealedCiphertextB64!.trim()
+        : (coupleStore?.mergeEngine.capsules[capsule.id]?.sealedCiphertextB64
+                  .trim() ??
+              '');
+    if (rawSealed.isNotEmpty) {
+      decodedPayload = await decodeSealedTimeCapsulePayload(
+        capsuleId: capsule.id,
+        rawSealed: rawSealed,
+        coupleSpaceStore: coupleStore,
+      );
+      if (decodedPayload != null && capsule.isFromPartner) {
+        final hydrated = _applyDecodedPayloadToCapsule(
+          capsule,
+          decodedPayload,
+          libraryStore: widget.libraryStore,
+          coupleLibraryBridge: bridge,
+        );
+        await widget.ritualsStore.importPartnerCapsule(
+          hydrated.copyWith(
+            body: capsule.body,
+            status: TimeCapsuleStatus.sealed,
+            clearOpenedAt: true,
+            sealedCiphertextB64: _normalizeSealedCiphertextForBridge(rawSealed),
+          ),
+          libraryStore: widget.libraryStore,
+        );
+      }
+    }
+
+    var remoteSyncedByBridge = false;
+    TimeCapsuleEntry? updated;
     if (bridge != null && capsule.hasSealedCiphertext) {
       try {
-        final synced = await bridge.openPartnerTimeCapsuleAndSync(
+        final willSend = bridge.isSyncActive;
+        updated = await bridge.openPartnerTimeCapsuleAndSync(
           capsule.id,
           early: early,
           now: now,
         );
-        if (synced != null) return synced;
+        if (updated != null && willSend) {
+          remoteSyncedByBridge = true;
+        }
       } catch (_) {}
     }
 
-    String? resolvedBody;
-    if (capsule.hasSealedCiphertext) {
-      final parsed = await _decodeSealedPayloadMap(
-        capsuleId: capsule.id,
-        rawSealed: capsule.sealedCiphertextB64!,
+    if (updated == null) {
+      final decodedBody = (decodedPayload?['body'] as String?)?.trim();
+      updated = await widget.ritualsStore.openTimeCapsule(
+        capsule.id,
+        early: early,
+        now: now,
+        libraryStore: widget.libraryStore,
+        resolvedBody: (decodedBody != null && decodedBody.isNotEmpty)
+            ? decodedBody
+            : null,
       );
-      resolvedBody = (parsed?['body'] as String?)?.trim();
     }
 
-    final updated = await widget.ritualsStore.openTimeCapsule(
-      capsule.id,
-      early: early,
-      now: now,
-      libraryStore: widget.libraryStore,
-      resolvedBody: resolvedBody,
-    );
-
-    final coupleStore = widget.coupleSpaceStore;
-    if (updated != null && coupleStore != null && coupleStore.isPaired) {
+    if (updated != null &&
+        !remoteSyncedByBridge &&
+        !remoteAlreadyOpened &&
+        coupleStore != null &&
+        coupleStore.isPaired &&
+        coupleStore.mergeEngine.capsules.containsKey(capsule.id)) {
       try {
-        if (coupleStore.mergeEngine.capsules.containsKey(capsule.id)) {
-          await coupleStore.openRemoteTimeCapsule(capsule.id);
-        }
+        await coupleStore.openRemoteTimeCapsule(capsule.id);
       } catch (_) {}
     }
     return updated;
@@ -577,44 +1214,20 @@ class _TimeCapsulesPageState extends State<TimeCapsulesPage> {
     if (_openingCapsule || !mounted) return;
     _openingCapsule = true;
     try {
-      final now = _now;
-      TimeCapsuleEntry displayCapsule = capsule;
-      if (capsule.hasSealedCiphertext) {
-        final parsed = await _decodeSealedPayloadMap(
-          capsuleId: capsule.id,
-          rawSealed: capsule.sealedCiphertextB64!,
-        );
-        final decodedBody = (parsed?['body'] as String?)?.trim();
-        if (decodedBody != null && decodedBody.isNotEmpty) {
-          displayCapsule = capsule.copyWith(body: decodedBody);
-        }
-      }
-      if (!mounted) return;
-      var markedOpened = false;
-      final opened = await showTimeCapsuleRevealExperience(
+      final opened = await openTimeCapsuleWithUnifiedReveal(
         context,
-        theme: _activeTheme,
-        capsule: displayCapsule,
-        libraryStore: widget.libraryStore,
+        capsule: capsule,
         ritualsStore: widget.ritualsStore,
+        theme: _activeTheme,
+        libraryStore: widget.libraryStore,
+        coupleSpaceStore: widget.coupleSpaceStore,
+        coupleLibraryBridge: widget.coupleLibraryBridge,
         isReplay: false,
-        openedAtOverride: now,
+        now: _now,
         isPaired: _isCouplePaired,
         pairedSelfName: _pairedSelfName,
         pairedPartnerName: _pairedPartnerName,
-        onOpened: () {
-          if (!markedOpened) {
-            markedOpened = true;
-            unawaited(
-              _openLocalCapsuleAndSync(capsule, early: false, now: now),
-            );
-          }
-        },
       );
-      if (!mounted) return;
-      if (opened && !markedOpened) {
-        await _openLocalCapsuleAndSync(capsule, early: false, now: now);
-      }
       if (opened && mounted) {
         setState(() => _tabIndex = 1);
       }
@@ -725,6 +1338,7 @@ class _TimeCapsulesPageState extends State<TimeCapsulesPage> {
         libraryStore: widget.libraryStore,
         ritualsStore: widget.ritualsStore,
         isReplay: false,
+        isEarlyOpen: true,
         isPaired: _isCouplePaired,
         pairedSelfName: _pairedSelfName,
         pairedPartnerName: _pairedPartnerName,
@@ -750,36 +1364,64 @@ class _TimeCapsulesPageState extends State<TimeCapsulesPage> {
     TimeCapsuleEntry capsule, {
     required bool isReplay,
   }) async {
-    await showTimeCapsuleRevealExperience(
+    await openTimeCapsuleWithUnifiedReveal(
       context,
-      theme: _activeTheme,
       capsule: capsule,
-      libraryStore: widget.libraryStore,
       ritualsStore: widget.ritualsStore,
+      theme: _activeTheme,
+      libraryStore: widget.libraryStore,
+      coupleSpaceStore: widget.coupleSpaceStore,
+      coupleLibraryBridge: widget.coupleLibraryBridge,
       isReplay: isReplay,
       skipEnvelopeToLetter: !isReplay,
+      now: _now,
       isPaired: _isCouplePaired,
       pairedSelfName: _pairedSelfName,
       pairedPartnerName: _pairedPartnerName,
     );
   }
 
-  Future<void> _sendCapsuleToPartner(TimeCapsuleEntry capsule) async {
-    V3HapticsBridge.trigger('light_tap');
-    final theme = _activeTheme;
-    final mode = await showDialog<({WaxEnvelopeDeliveryMode mode, String pass})>(
-      context: context,
-      builder: (_) => _SendCapsulePartnerDialog(theme: theme),
-    );
-    if (!mounted || mode == null) return;
+  List<String> _resolvePackableCapsulePhotoPaths(TimeCapsuleEntry capsule) {
+    final result = <String>[];
+    for (final raw in capsule.attachedPhotoPaths) {
+      final trimmed = raw.trim();
+      if (!_isSafeCapsulePublicPath(trimmed)) continue;
+      final blobKey = PhotoImageProviders.extractSyncBlobKey(trimmed);
+      if (blobKey != null) {
+        final cached = PhotoImageProviders.cachedSyncBlobPath(
+          blobKey,
+          preferOriginal: true,
+        );
+        result.add(
+          (cached != null && cached.trim().isNotEmpty) ? cached.trim() : trimmed,
+        );
+      } else {
+        result.add(trimmed);
+      }
+    }
+    return List<String>.unmodifiable(result);
+  }
 
-    final result = await _envelopeService.exportTimeCapsule(
-      capsulePayloadJson: jsonEncode(capsule.toJson()),
-      photoPaths: capsule.attachedPhotoPaths,
-      voiceNote: capsule.voiceNote,
-      greeting:
-          '一封封存至 ${TimeCapsuleEntry.formatDotDate(capsule.unlockAtMs)} 的时光胶囊信',
-      senderLabel: capsule.senderLabel.isNotEmpty
+  Future<void> _sendCapsuleToPartner(TimeCapsuleEntry capsule) async {
+    if (_sendingCapsule || !mounted) return;
+    _sendingCapsule = true;
+    try {
+      V3HapticsBridge.trigger('light_tap');
+      final theme = _activeTheme;
+      final mode = await showDialog<({WaxEnvelopeDeliveryMode mode, String pass})>(
+        context: context,
+        builder: (_) => _SendCapsulePartnerDialog(theme: theme),
+      );
+      if (!mounted || mode == null) return;
+
+      final bool isShare = mode.mode == WaxEnvelopeDeliveryMode.share;
+      final List<String> resolvedPhotos = _resolvePackableCapsulePhotoPaths(
+        capsule,
+      );
+      final TimeCapsuleEntry exportCapsule = resolvedPhotos.isEmpty
+          ? capsule
+          : capsule.copyWith(attachedPhotoPaths: resolvedPhotos);
+      final String sender = capsule.senderLabel.isNotEmpty
           ? capsule.senderLabel
           : CoupleLabelParser.displayLabelForMode(
               widget.libraryStore.coupleLabel,
@@ -787,106 +1429,178 @@ class _TimeCapsulesPageState extends State<TimeCapsulesPage> {
               selfNameOverride: _pairedSelfName,
               partnerNameOverride: _pairedPartnerName,
               soloFallback: widget.libraryStore.soloDisplayName(),
-            ),
-      themeId: widget.libraryStore.effectiveGalleryTheme().storageValue,
-      unlockAtMs: capsule.unlockAtMs,
-      sealStyle: capsule.sealStyle.storageKey,
-      passphrase: mode.pass.isEmpty ? null : mode.pass,
-      deliveryMode: mode.mode,
-    );
-    if (!mounted) return;
-    if (result.isOk) {
-      V3HapticsBridge.trigger('heart_bloom');
-      GlassToast.show(
+            );
+      final List<String> contentParts = <String>['1 封长信'];
+      if (resolvedPhotos.isNotEmpty) {
+        contentParts.add('${resolvedPhotos.length} 张合影');
+      }
+      if (capsule.hasVoiceNote) {
+        contentParts.add('1 段留声');
+      }
+
+      WaxEnvelopeExportResult? result;
+      Object? exportErr;
+      final bool confirmed = await showWaxDeliveryGlowDialog(
         context,
-        mode.mode == WaxEnvelopeDeliveryMode.share
-            ? '火漆时光胶囊已准备就绪，请发送给 TA'
-            : '已保存时光胶囊火漆信文件',
         theme: _activeTheme,
-        icon: Icons.check_circle_outline_rounded,
+        title: isShare ? '确认封蜡寄出' : '确认封蜡另存',
+        subtitle: isShare
+            ? '封缄后将调起分享寄给 TA，对方导入后仍保持火漆锁定'
+            : '火漆封缄后将保存至你选择的目录，静待启封日',
+        heroLabel: '时光胶囊启封日',
+        heroValue: TimeCapsuleEntry.formatDotDate(capsule.unlockAtMs),
+        heroSubValue: TimeCapsuleEntry.formatHourMinute(capsule.unlockAt),
+        sealStyle: capsule.sealStyle,
+        details: <WaxDeliveryDetailRow>[
+          WaxDeliveryDetailRow(
+            label: '胶囊标题',
+            value: '《${capsule.title}》',
+          ),
+          WaxDeliveryDetailRow(
+            label: '胶囊内容',
+            value: contentParts.join(' · '),
+          ),
+          WaxDeliveryDetailRow(
+            label: '保护方式',
+            value: mode.pass.isNotEmpty ? '已设拆信口令保护' : '火漆礼封封装（免口令）',
+          ),
+        ],
+        confirmLabel: isShare ? '确认封蜡寄出' : '确认封蜡另存',
+        deliveringHint: isShare ? '正在封蜡打包寄出…' : '正在封蜡打包保存…',
+        deliveredHint: isShare ? '已安全封缄就绪' : '已安全保存火漆文件',
+        onConfirm: () async {
+          try {
+            result = await _envelopeService.exportTimeCapsule(
+              capsulePayloadJson: jsonEncode(exportCapsule.toJson()),
+              photoPaths: resolvedPhotos,
+              voiceNote: capsule.voiceNote,
+              greeting:
+                  '一封封存至 ${TimeCapsuleEntry.formatDotDate(capsule.unlockAtMs)} 的时光胶囊信',
+              senderLabel: sender,
+              themeId: widget.libraryStore.effectiveGalleryTheme().storageValue,
+              unlockAtMs: capsule.unlockAtMs,
+              sealStyle: capsule.sealStyle.storageKey,
+              passphrase: mode.pass.isEmpty ? null : mode.pass,
+              deliveryMode: mode.mode,
+            );
+            return result!.isOk;
+          } catch (err) {
+            exportErr = err;
+            return false;
+          }
+        },
       );
-    } else if (!result.isCancelled) {
-      GlassToast.show(
-        context,
-        '导出时光胶囊失败，请稍后重试',
-        theme: _activeTheme,
-        icon: Icons.error_outline_rounded,
-      );
+      if (!mounted) return;
+      if (exportErr != null) {
+        GlassToast.show(
+          context,
+          '导出时光胶囊失败，请检查存储空间后重试',
+          theme: _activeTheme,
+          icon: Icons.error_outline_rounded,
+        );
+        return;
+      }
+      final resolved = result;
+      if (!confirmed && resolved == null) return;
+      if (resolved != null && resolved.isOk) {
+        V3HapticsBridge.trigger('heart_bloom');
+        GlassToast.show(
+          context,
+          isShare ? '火漆时光胶囊已准备就绪，请发送给 TA' : '已保存时光胶囊火漆信文件',
+          theme: _activeTheme,
+          icon: Icons.check_circle_outline_rounded,
+        );
+      } else if (resolved != null && !resolved.isCancelled) {
+        GlassToast.show(
+          context,
+          '导出时光胶囊失败，请检查存储空间后重试',
+          theme: _activeTheme,
+          icon: Icons.error_outline_rounded,
+        );
+      }
+    } finally {
+      _sendingCapsule = false;
     }
   }
 
   Future<void> _confirmDeleteCapsule(TimeCapsuleEntry capsule) async {
-    final theme = _activeTheme;
-    final ok = await showDialog<bool>(
-      context: context,
-      builder: (dCtx) {
-        final Size dSize = MediaQuery.sizeOf(dCtx);
-        final bool tightDialog = dSize.width < 360 || dSize.height < 520;
-        return AlertDialog(
-          scrollable: true,
-          insetPadding: tightDialog
-              ? const EdgeInsets.symmetric(horizontal: 16, vertical: 12)
-              : const EdgeInsets.symmetric(horizontal: 28, vertical: 20),
-          backgroundColor: theme.paperFrameBg,
-        shape: RoundedRectangleBorder(
-          borderRadius: BorderRadius.circular(22),
-          side: BorderSide(
-            color: theme.cardBorderColor,
-            width: theme.cardBorderWidth,
-          ),
-        ),
-        title: Text(
-          '删除这封时光胶囊信？',
-          style: ThemeTypography.sectionHeadingStyle(
-            color: theme.textPrimary,
-            fontSize: 15.8,
-            fontWeight: FontWeight.w600,
-          ),
-        ),
-        content: Text(
-          '删除《${capsule.title}》后无法恢复，但不会影响你公开相册中的原照片。',
-          style: AppTheme.bodyStyle.copyWith(
-            color: theme.textSecondary,
-            fontSize: 13.2,
-          ),
-        ),
-        actions: <Widget>[
-          TextButton(
-            onPressed: () => _safePopCapsuleRoute(dCtx, false),
-            child: Text('取消', style: TextStyle(color: theme.textSecondary)),
-          ),
-          TextButton(
-            onPressed: () => _safePopCapsuleRoute(dCtx, true),
-            child: Text(
-              '删除',
-              style: TextStyle(
-                color: theme.dangerColor,
+    if (_deletingCapsule || !mounted) return;
+    _deletingCapsule = true;
+    try {
+      final theme = _activeTheme;
+      final ok = await showDialog<bool>(
+        context: context,
+        builder: (dCtx) {
+          final Size dSize = MediaQuery.sizeOf(dCtx);
+          final bool tightDialog = dSize.width < 360 || dSize.height < 520;
+          return AlertDialog(
+            scrollable: true,
+            insetPadding: tightDialog
+                ? const EdgeInsets.symmetric(horizontal: 16, vertical: 12)
+                : const EdgeInsets.symmetric(horizontal: 28, vertical: 20),
+            backgroundColor: theme.paperFrameBg,
+            shape: RoundedRectangleBorder(
+              borderRadius: BorderRadius.circular(22),
+              side: BorderSide(
+                color: theme.cardBorderColor,
+                width: theme.cardBorderWidth,
+              ),
+            ),
+            title: Text(
+              '删除这封时光胶囊信？',
+              style: ThemeTypography.sectionHeadingStyle(
+                color: theme.textPrimary,
+                fontSize: 15.8,
                 fontWeight: FontWeight.w600,
               ),
             ),
-          ),
-        ],
+            content: Text(
+              '删除《${capsule.title}》后无法恢复，但不会影响你公开相册中的原照片。',
+              style: AppTheme.bodyStyle.copyWith(
+                color: theme.textSecondary,
+                fontSize: 13.2,
+              ),
+            ),
+            actions: <Widget>[
+              TextButton(
+                onPressed: () => _safePopCapsuleRoute(dCtx, false),
+                child: Text('取消', style: TextStyle(color: theme.textSecondary)),
+              ),
+              TextButton(
+                onPressed: () => _safePopCapsuleRoute(dCtx, true),
+                child: Text(
+                  '删除',
+                  style: TextStyle(
+                    color: theme.dangerColor,
+                    fontWeight: FontWeight.w600,
+                  ),
+                ),
+              ),
+            ],
+          );
+        },
       );
-      },
-    );
-    if (!mounted || ok != true) return;
-    // 先记录远端屏蔽墓碑，防止本地删除后下一帧远端胶囊回流复活。
-    _deletedRemoteCapsuleIds.add(capsule.id.trim());
-    await widget.ritualsStore.deleteTimeCapsule(
-      capsule.id,
-      libraryStore: widget.libraryStore,
-      externalReferencedVoiceFileNames:
-          widget.interactionStore?.allVoiceFileNames ?? const <String>{},
-    );
-    if (mounted) {
-      _syncCountdownTicker();
-      setState(() {});
-      GlassToast.show(
-        context,
-        '已删除《${capsule.title}》',
-        theme: _activeTheme,
-        icon: Icons.delete_outline_rounded,
+      if (!mounted || ok != true) return;
+      // 持久化记录远端屏蔽墓碑，防止本地删除或应用重启后远端胶囊回流复活。
+      _markRemoteCapsuleDeleted(capsule.id);
+      await widget.ritualsStore.deleteTimeCapsule(
+        capsule.id,
+        libraryStore: widget.libraryStore,
+        externalReferencedVoiceFileNames:
+            widget.interactionStore?.allVoiceFileNames ?? const <String>{},
       );
+      if (mounted) {
+        _syncCountdownTicker();
+        setState(() {});
+        GlassToast.show(
+          context,
+          '已删除《${capsule.title}》',
+          theme: _activeTheme,
+          icon: Icons.delete_outline_rounded,
+        );
+      }
+    } finally {
+      _deletingCapsule = false;
     }
   }
 
@@ -1757,6 +2471,7 @@ class _TimeCapsulesPageState extends State<TimeCapsulesPage> {
                 spacing: 8,
                 runSpacing: 8,
                 alignment: WrapAlignment.end,
+                crossAxisAlignment: WrapCrossAlignment.center,
                 children: <Widget>[
                   if (isDue)
                     SpringPressable(
@@ -1858,45 +2573,49 @@ class _TimeCapsulesPageState extends State<TimeCapsulesPage> {
                       ),
                     ),
                   ],
-                  SpringPressable(
-                    key: ValueKey<String>('capsule_send_partner_${c.id}'),
-                    onTap: () => _sendCapsuleToPartner(c),
-                    borderRadius: 999,
-                    rippleColor: theme.accent,
-                    child: Container(
-                      padding: const EdgeInsets.symmetric(
-                        horizontal: 11,
-                        vertical: 6.5,
-                      ),
-                      decoration: BoxDecoration(
-                        borderRadius: BorderRadius.circular(999),
-                        color: theme.cardSurfaceBg,
-                        border: Border.all(
-                          color: theme.cardBorderColor,
-                          width: theme.cardBorderWidth,
+                  if (!c.isFromPartner &&
+                      (!_isCouplePaired ||
+                          !(widget.coupleSpaceStore?.hasLiveConnectedPeer ??
+                              false)))
+                    SpringPressable(
+                      key: ValueKey<String>('capsule_send_partner_${c.id}'),
+                      onTap: () => _sendCapsuleToPartner(c),
+                      borderRadius: 999,
+                      rippleColor: theme.accent,
+                      child: Container(
+                        padding: const EdgeInsets.symmetric(
+                          horizontal: 11,
+                          vertical: 6.5,
+                        ),
+                        decoration: BoxDecoration(
+                          borderRadius: BorderRadius.circular(999),
+                          color: theme.cardSurfaceBg,
+                          border: Border.all(
+                            color: theme.cardBorderColor,
+                            width: theme.cardBorderWidth,
+                          ),
+                        ),
+                        child: Row(
+                          mainAxisSize: MainAxisSize.min,
+                          children: <Widget>[
+                            Icon(
+                              Icons.send_outlined,
+                              size: 13,
+                              color: theme.accent,
+                            ),
+                            const SizedBox(width: 4),
+                            Text(
+                              '寄给 TA',
+                              style: ThemeTypography.metaStyle(
+                                color: theme.textPrimary,
+                                fontSize: 11.4,
+                                fontWeight: FontWeight.w500,
+                              ),
+                            ),
+                          ],
                         ),
                       ),
-                      child: Row(
-                        mainAxisSize: MainAxisSize.min,
-                        children: <Widget>[
-                          Icon(
-                            Icons.send_outlined,
-                            size: 13,
-                            color: theme.accent,
-                          ),
-                          const SizedBox(width: 4),
-                          Text(
-                            '寄给 TA',
-                            style: ThemeTypography.metaStyle(
-                              color: theme.textPrimary,
-                              fontSize: 11.4,
-                              fontWeight: FontWeight.w500,
-                            ),
-                          ),
-                        ],
-                      ),
                     ),
-                  ),
                   Semantics(
                     button: true,
                     label: '删除时光胶囊《${c.title}》',
@@ -2294,6 +3013,30 @@ class _TimeCapsulesPageState extends State<TimeCapsulesPage> {
                           fontSize: 10.8,
                         ),
                       ),
+                    Semantics(
+                      button: true,
+                      label: '删除已启封时光胶囊《${c.title}》',
+                      child: GestureDetector(
+                        key: ValueKey<String>('capsule_delete_${c.id}'),
+                        behavior: HitTestBehavior.opaque,
+                        onTap: () => _confirmDeleteCapsule(c),
+                        child: ConstrainedBox(
+                          constraints: const BoxConstraints(
+                            minWidth: 44,
+                            minHeight: 44,
+                          ),
+                          child: Center(
+                            widthFactor: 1.0,
+                            heightFactor: 1.0,
+                            child: Icon(
+                              Icons.delete_outline_rounded,
+                              size: 18,
+                              color: theme.textSecondary.withValues(alpha: 0.72),
+                            ),
+                          ),
+                        ),
+                      ),
+                    ),
                   ],
                 ),
               ],
@@ -2419,6 +3162,7 @@ class _SendCapsulePartnerDialog extends StatefulWidget {
 
 class _SendCapsulePartnerDialogState extends State<_SendCapsulePartnerDialog> {
   late final TextEditingController _passCtrl;
+  String? _errorText;
 
   @override
   void initState() {
@@ -2430,6 +3174,17 @@ class _SendCapsulePartnerDialogState extends State<_SendCapsulePartnerDialog> {
   void dispose() {
     _passCtrl.dispose();
     super.dispose();
+  }
+
+  void _submit(WaxEnvelopeDeliveryMode mode) {
+    final pass = _passCtrl.text.trim();
+    if (pass.isNotEmpty && (pass.length < 4 || pass.length > 12)) {
+      setState(() {
+        _errorText = '拆信口令需为 4–12 位，或留空直接封存';
+      });
+      return;
+    }
+    _safePopCapsuleRoute(context, (mode: mode, pass: pass));
   }
 
   @override
@@ -2465,58 +3220,100 @@ class _SendCapsulePartnerDialogState extends State<_SendCapsulePartnerDialog> {
           crossAxisAlignment: CrossAxisAlignment.stretch,
           children: <Widget>[
             Text(
-              '生成专属加密火漆信包寄给 TA，对方导入后同样保持火漆锁定，静待解封日。',
+              '生成专属火漆信包寄给 TA，对方导入后同样保持火漆锁定，静待解封日。',
               style: AppTheme.bodyStyle.copyWith(
                 color: theme.textSecondary,
                 fontSize: 13,
                 height: 1.5,
               ),
             ),
-            const SizedBox(height: 10),
-            TextField(
-              controller: _passCtrl,
-              maxLength: 16,
-              cursorColor: theme.accent,
-              style: TextStyle(color: theme.textPrimary, fontSize: 13.5),
-              decoration: InputDecoration(
-                isDense: true,
-                counterText: '',
-                labelText: '6 位拆信口令（选填）',
-                labelStyle: TextStyle(color: theme.textSecondary),
-                hintText: '留空则明文封缄',
+            const SizedBox(height: 12),
+            Container(
+              padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 6),
+              decoration: BoxDecoration(
+                color: theme.cardSurfaceBg,
+                borderRadius: BorderRadius.circular(12),
+                border: Border.all(
+                  color: _errorText != null
+                      ? theme.dangerColor
+                      : theme.cardBorderColor,
+                  width: theme.cardBorderWidth,
+                ),
               ),
+              child: TextField(
+                key: const Key('capsule_send_partner_pass_input'),
+                controller: _passCtrl,
+                maxLength: 12,
+                cursorColor: theme.accent,
+                onChanged: (_) {
+                  if (_errorText != null) {
+                    setState(() => _errorText = null);
+                  }
+                },
+                style: TextStyle(color: theme.textPrimary, fontSize: 13.5),
+                decoration: InputDecoration(
+                  isDense: true,
+                  counterText: '',
+                  border: InputBorder.none,
+                  enabledBorder: InputBorder.none,
+                  focusedBorder: InputBorder.none,
+                  disabledBorder: InputBorder.none,
+                  hintText: '可选 4–12 位拆信口令（留空则无需口令直接封存）',
+                  hintStyle: ThemeTypography.metaStyle(
+                    color: theme.textSecondary,
+                    fontSize: 12,
+                  ),
+                ),
+              ),
+            ),
+            if (_errorText != null) ...<Widget>[
+              const SizedBox(height: 6),
+              Text(
+                _errorText!,
+                style: ThemeTypography.metaStyle(
+                  color: theme.dangerColor,
+                  fontSize: 11.5,
+                ),
+              ),
+            ],
+            const SizedBox(height: 14),
+            Wrap(
+              spacing: 8,
+              runSpacing: 8,
+              alignment: WrapAlignment.end,
+              crossAxisAlignment: WrapCrossAlignment.center,
+              children: <Widget>[
+                TextButton(
+                  onPressed: () => _safePopCapsuleRoute(context),
+                  child: Text(
+                    '取消',
+                    style: TextStyle(color: theme.textSecondary),
+                  ),
+                ),
+                TextButton(
+                  key: const Key('capsule_send_save_saf_btn'),
+                  onPressed: () => _submit(WaxEnvelopeDeliveryMode.saveSaf),
+                  child: Text(
+                    '另存文件',
+                    style: TextStyle(color: theme.textPrimary),
+                  ),
+                ),
+                TextButton(
+                  key: const Key('capsule_send_share_btn'),
+                  onPressed: () => _submit(WaxEnvelopeDeliveryMode.share),
+                  child: Text(
+                    '立即分享给 TA',
+                    style: TextStyle(
+                      color: theme.accent,
+                      fontWeight: FontWeight.w600,
+                    ),
+                  ),
+                ),
+              ],
             ),
           ],
         ),
       ),
-      actions: <Widget>[
-        TextButton(
-          onPressed: () => _safePopCapsuleRoute(context),
-          child: Text('取消', style: TextStyle(color: theme.textSecondary)),
-        ),
-        TextButton(
-          key: const Key('capsule_send_save_saf_btn'),
-          onPressed: () => _safePopCapsuleRoute(context, (
-            mode: WaxEnvelopeDeliveryMode.saveSaf,
-            pass: _passCtrl.text.trim(),
-          )),
-          child: Text('另存文件', style: TextStyle(color: theme.textPrimary)),
-        ),
-        TextButton(
-          key: const Key('capsule_send_share_btn'),
-          onPressed: () => _safePopCapsuleRoute(context, (
-            mode: WaxEnvelopeDeliveryMode.share,
-            pass: _passCtrl.text.trim(),
-          )),
-          child: Text(
-            '立即分享给 TA',
-            style: TextStyle(
-              color: theme.accent,
-              fontWeight: FontWeight.w600,
-            ),
-          ),
-        ),
-      ],
     );
   }
 }

@@ -4,6 +4,7 @@ import 'dart:math' as math;
 import 'package:material_ui/material_ui.dart';
 
 import '../models/album_model.dart';
+import '../models/time_capsule_model.dart';
 import '../models/wax_envelope_model.dart';
 import '../services/album_library_store.dart';
 import '../services/memory_interaction_store.dart';
@@ -12,12 +13,14 @@ import '../theme/app_theme.dart';
 import '../theme/gallery_theme_pack.dart';
 import '../theme/theme_typography.dart';
 import '../utils/couple_label_parser.dart';
+import '../utils/image_providers.dart';
 import '../widgets/gallery_modal_sheet.dart';
 import '../widgets/glass_toast.dart';
 import '../widgets/pure_switch.dart';
 import '../widgets/spring_pressable.dart';
+import '../widgets/wax_delivery_glow_dialog.dart';
 
-/// 弹出「封缄寄给 TA（.withyou-album 单册火漆信封）」底部工作台。
+/// 弹出「封缄寄给 TA（单册火漆信封）」底部工作台。
 Future<WaxEnvelopeExportResult?> showWaxEnvelopeExportSheet(
   BuildContext context, {
   required AdaptivePhotoTheme theme,
@@ -25,13 +28,16 @@ Future<WaxEnvelopeExportResult?> showWaxEnvelopeExportSheet(
   required AlbumLibraryStore libraryStore,
   required MemoryInteractionStore interactionStore,
   bool isVaultAlbum = false,
+  bool confirmBeforeExport = true,
 }) {
+  final ValueNotifier<bool> dismissibleNotifier = ValueNotifier<bool>(true);
   return showGalleryModalSheet<WaxEnvelopeExportResult>(
     context: context,
     theme: theme,
     showDragHandle: false,
     contentPadding: EdgeInsets.zero,
     maxHeightFactor: 0.90,
+    dismissibleListenable: dismissibleNotifier,
     presentation: GallerySheetPresentation.dialog,
     themeListenable: libraryStore,
     themeResolver: () => AdaptivePhotoTheme.fromGalleryTheme(
@@ -44,8 +50,10 @@ Future<WaxEnvelopeExportResult?> showWaxEnvelopeExportSheet(
       libraryStore: libraryStore,
       interactionStore: interactionStore,
       isVaultAlbum: isVaultAlbum,
+      confirmBeforeExport: confirmBeforeExport,
+      dismissibleNotifier: dismissibleNotifier,
     ),
-  );
+  ).whenComplete(dismissibleNotifier.dispose);
 }
 
 class WaxEnvelopeExportSheet extends StatefulWidget {
@@ -56,6 +64,8 @@ class WaxEnvelopeExportSheet extends StatefulWidget {
     required this.libraryStore,
     required this.interactionStore,
     this.isVaultAlbum = false,
+    this.confirmBeforeExport = true,
+    this.dismissibleNotifier,
   });
 
   final AdaptivePhotoTheme theme;
@@ -63,6 +73,8 @@ class WaxEnvelopeExportSheet extends StatefulWidget {
   final AlbumLibraryStore libraryStore;
   final MemoryInteractionStore interactionStore;
   final bool isVaultAlbum;
+  final bool confirmBeforeExport;
+  final ValueNotifier<bool>? dismissibleNotifier;
 
   @override
   State<WaxEnvelopeExportSheet> createState() => _WaxEnvelopeExportSheetState();
@@ -126,6 +138,69 @@ class _WaxEnvelopeExportSheetState extends State<WaxEnvelopeExportSheet> {
     });
   }
 
+  void _setSubmitting(bool value) {
+    if (_submitting != value) {
+      _submitting = value;
+      widget.dismissibleNotifier?.value = !value;
+    }
+  }
+
+  static String _friendlyExportError(String? code) {
+    return switch (code?.trim().toLowerCase()) {
+      'disk_full' => '手机剩余存储空间不足，请清理后再试',
+      'busy' => '正在处理另一项封缄任务，请稍候片刻重试',
+      'vault_locked' => '私密暗室尚未解锁，请先解锁后再封缄',
+      'wrong_passphrase' => '私密暗室相册必须设置 4–12 位封缄口令',
+      'restore_in_progress' => '正在进行备份恢复，请完成后再封缄',
+      'unsupported' => '当前设备暂不支持火漆信封导出',
+      'io_error' ||
+      'corrupt_archive' ||
+      'corrupted_archive' ||
+      'invalid_response' => '封缄读写未完成，请检查存储空间后重试',
+      _ => '封缄未能完成，请检查存储空间后重试',
+    };
+  }
+
+  ({AlbumModel exportAlbum, List<String> photoPaths})
+  _resolvePackableAlbumAndPhotos() {
+    final photoPaths = <String>[];
+    final remappedPhotos = <PhotoItem>[];
+    var changed = false;
+    for (final p in widget.album.photos) {
+      final rawPath = p.assetPath.trim();
+      if (p.isLocalFile) {
+        photoPaths.add(rawPath);
+        remappedPhotos.add(p);
+        continue;
+      }
+      final blobKey = PhotoImageProviders.extractSyncBlobKey(rawPath);
+      if (blobKey != null) {
+        final cachedPath = PhotoImageProviders.cachedSyncBlobPath(
+          blobKey,
+          preferOriginal: true,
+        );
+        if (cachedPath != null && cachedPath.trim().isNotEmpty) {
+          final resolved = cachedPath.trim();
+          photoPaths.add(resolved);
+          remappedPhotos.add(p.copyWith(assetPath: resolved));
+          changed = true;
+        } else {
+          // 保留 sync://blob/ 交由原生层在 sync_blobs 缓存目录中二次定位，不静默丢弃。
+          photoPaths.add(rawPath);
+          remappedPhotos.add(p);
+        }
+      } else {
+        remappedPhotos.add(p);
+      }
+    }
+    return (
+      exportAlbum: changed
+          ? widget.album.copyWith(photos: remappedPhotos)
+          : widget.album,
+      photoPaths: List<String>.unmodifiable(photoPaths),
+    );
+  }
+
   Future<void> _submit(WaxEnvelopeDeliveryMode deliveryMode) async {
     if (_submitting) return;
     final passphrase = _passphraseController.text.trim();
@@ -136,7 +211,7 @@ class _WaxEnvelopeExportSheetState extends State<WaxEnvelopeExportSheet> {
 
     V3HapticsBridge.trigger('light_tap');
     setState(() {
-      _submitting = true;
+      _setSubmitting(true);
       _errorText = null;
     });
 
@@ -144,10 +219,8 @@ class _WaxEnvelopeExportSheetState extends State<WaxEnvelopeExportSheet> {
       final photoIds = widget.album.photos
           .map((p) => p.id)
           .toList(growable: false);
-      final photoPaths = widget.album.photos
-          .where((p) => p.isLocalFile)
-          .map((p) => p.assetPath)
-          .toList(growable: false);
+      final packable = _resolvePackableAlbumAndPhotos();
+      final photoPaths = packable.photoPaths;
       final motionPaths = widget.album.photos
           .where((p) => p.hasLocalMotionVideo)
           .map((p) => p.motionVideoPath!)
@@ -159,56 +232,138 @@ class _WaxEnvelopeExportSheetState extends State<WaxEnvelopeExportSheet> {
           ? widget.album.bgmPath!.trim()
           : null;
 
-      final albumJson = jsonEncode(widget.album.toJson());
+      final albumJson = jsonEncode(packable.exportAlbum.toJson());
       final whispersJson = jsonEncode(
         widget.interactionStore.snapshotInteractions(photoIds),
       );
+      final AdaptivePhotoTheme activeTheme =
+          GalleryModalSheetScope.themeOf(context) ?? widget.theme;
+      final bool isShare = deliveryMode == WaxEnvelopeDeliveryMode.share;
+      final String partnerName = CoupleLabelParser.parse(
+        widget.libraryStore.coupleLabel,
+      ).partnerName;
+      final String heroDate = widget.album.date.trim().isNotEmpty
+          ? widget.album.date.trim()
+          : TimeCapsuleEntry.formatDotDate(
+              DateTime.now().millisecondsSinceEpoch,
+            );
+      final String contentSummary =
+          '《${widget.album.title}》· ${widget.album.photos.length} 帧'
+          '${_motionCount > 0 ? ' · $_motionCount 实况' : ''}';
+      final List<WaxDeliveryDetailRow> details = <WaxDeliveryDetailRow>[
+        WaxDeliveryDetailRow(
+          label: '收件人',
+          value: isShare ? '$partnerName · 火漆信封' : '本机安全目录',
+        ),
+        WaxDeliveryDetailRow(
+          label: '信封内容',
+          value: contentSummary,
+        ),
+        WaxDeliveryDetailRow(
+          label: '保护方式',
+          value: _encryptWithPassphrase
+              ? '封缄口令私密加密'
+              : '火漆礼封封装（未设口令）',
+        ),
+        WaxDeliveryDetailRow(
+          label: '启封前状态',
+          value: _encryptWithPassphrase ? '需凭封缄口令破蜡查收' : '对方破蜡后即可珍藏',
+        ),
+      ];
 
-      final result = await WaxEnvelopeService.instance.exportSingleAlbum(
-        albumPayloadJson: albumJson,
-        whispersJson: whispersJson,
-        photoPaths: photoPaths,
-        motionPaths: motionPaths,
-        audioPath: audioPath,
-        greeting: _greetingController.text,
-        senderLabel: _senderController.text,
-        themeId: widget.libraryStore.galleryTheme.storageValue,
-        passphrase: _encryptWithPassphrase ? passphrase : null,
-        compressCopyForShare: _compressCopyForShare,
-        deliveryMode: deliveryMode,
+      WaxEnvelopeExportResult? result;
+      Object? exportError;
+      final bool confirmed = await showWaxDeliveryGlowDialog(
+        context,
+        theme: activeTheme,
+        title: isShare ? '确认封蜡投递' : '确认封蜡另存',
+        subtitle: isShare
+            ? '加密封缄后将调起分享送达伴侣'
+            : '火漆封缄后将保存至你选择的安全目录',
+        heroLabel: '封缄相册日期',
+        heroValue: heroDate,
+        heroSubValue:
+            '${widget.album.photos.length} 帧 · 约 ${_formatMb(_estimatedTotalBytes)}',
+        sealStyle: widget.isVaultAlbum
+            ? WaxSealStyle.crimsonSea
+            : WaxSealStyle.amberHearts,
+        details: details,
+        confirmLabel: isShare ? '确认封蜡寄出' : '确认封蜡另存',
+        deliveringHint: isShare ? '正在封蜡加密投递…' : '正在封蜡加密打包…',
+        deliveredHint: isShare ? '已安全封存送达' : '已安全封缄打包',
+        deliveryDuration: const Duration(milliseconds: 780),
+        autoConfirm: !widget.confirmBeforeExport,
+        onConfirm: () async {
+          try {
+            result = await WaxEnvelopeService.instance.exportSingleAlbum(
+              albumPayloadJson: albumJson,
+              whispersJson: whispersJson,
+              photoPaths: photoPaths,
+              motionPaths: motionPaths,
+              audioPath: audioPath,
+              greeting: _greetingController.text,
+              senderLabel: _senderController.text,
+              themeId: widget.libraryStore.effectiveGalleryTheme().storageValue,
+              passphrase: _encryptWithPassphrase ? passphrase : null,
+              compressCopyForShare: _compressCopyForShare,
+              deliveryMode: deliveryMode,
+            );
+            return result!.isOk;
+          } catch (err) {
+            exportError = err;
+            return false;
+          }
+        },
       );
 
       if (!mounted) return;
-      if (result.isOk) {
+      if (exportError != null) {
+        setState(() {
+          _setSubmitting(false);
+          _errorText = '封缄过程出现异常，请检查存储空间后重试';
+        });
+        return;
+      }
+      if (!confirmed && result == null) {
+        setState(() => _setSubmitting(false));
+        return;
+      }
+      final WaxEnvelopeExportResult? resolvedResult = result;
+      if (resolvedResult == null) {
+        setState(() => _setSubmitting(false));
+        return;
+      }
+
+      if (resolvedResult.isOk) {
         GlassToast.show(
           context,
-          deliveryMode == WaxEnvelopeDeliveryMode.share
-              ? '火漆信封已封缄，正在调起系统分享'
-              : '火漆信封已保存至所选目录',
-          theme: GalleryModalSheetScope.themeOf(context) ?? widget.theme,
+          isShare ? '火漆信封已封缄，正在调起系统分享' : '火漆信封已保存至所选目录',
+          theme: activeTheme,
           icon: Icons.mark_email_read_rounded,
         );
         if (ModalRoute.of(context)?.isCurrent == true) {
-          Navigator.of(context).pop(result);
+          Navigator.of(context).pop(resolvedResult);
         }
-      } else if (result.isCancelled) {
-        setState(() => _submitting = false);
+      } else if (resolvedResult.isCancelled) {
+        setState(() => _setSubmitting(false));
       } else {
         setState(() {
-          _submitting = false;
-          _errorText = '封缄失败（${result.errorCode ?? '请检查存储空间后重试'}）';
+          _setSubmitting(false);
+          _errorText = _friendlyExportError(resolvedResult.errorCode);
         });
       }
     } catch (_) {
       if (mounted) {
         setState(() {
-          _submitting = false;
+          _setSubmitting(false);
           _errorText = '封缄过程出现异常，请检查存储空间后重试';
         });
       }
     } finally {
       if (mounted && _submitting) {
-        setState(() => _submitting = false);
+        setState(() => _setSubmitting(false));
+      } else if (!mounted) {
+        widget.dismissibleNotifier?.value = true;
       }
     }
   }
@@ -221,8 +376,16 @@ class _WaxEnvelopeExportSheetState extends State<WaxEnvelopeExportSheet> {
 
   @override
   Widget build(BuildContext context) {
-    final activeTheme = GalleryModalSheetScope.themeOf(context) ?? widget.theme;
-    final pack = widget.libraryStore.activeThemePack;
+    return ListenableBuilder(
+      listenable: widget.libraryStore,
+      builder: (context, _) {
+        final activeTheme =
+            GalleryModalSheetScope.themeOf(context) ??
+            AdaptivePhotoTheme.fromGalleryTheme(
+              themeId: widget.libraryStore.effectiveGalleryTheme(),
+              ambientTintEnabled: widget.libraryStore.ambientTintEnabled,
+            );
+        final pack = widget.libraryStore.activeThemePack;
     final bool isDesktopModal = GalleryModalSheetScope.isDesktopModalOf(
       context,
     );
@@ -357,6 +520,9 @@ class _WaxEnvelopeExportSheetState extends State<WaxEnvelopeExportSheet> {
                     ),
                     decoration: InputDecoration(
                       border: InputBorder.none,
+                      enabledBorder: InputBorder.none,
+                      focusedBorder: InputBorder.none,
+                      disabledBorder: InputBorder.none,
                       counterText: '',
                       hintText: '写一句想在信封上说的话',
                       hintStyle: ThemeTypography.metaStyle(
@@ -380,6 +546,9 @@ class _WaxEnvelopeExportSheetState extends State<WaxEnvelopeExportSheet> {
                     ),
                     decoration: InputDecoration(
                       border: InputBorder.none,
+                      enabledBorder: InputBorder.none,
+                      focusedBorder: InputBorder.none,
+                      disabledBorder: InputBorder.none,
                       counterText: '',
                       hintText: '你的称呼',
                       hintStyle: ThemeTypography.metaStyle(
@@ -412,7 +581,7 @@ class _WaxEnvelopeExportSheetState extends State<WaxEnvelopeExportSheet> {
                                 Text(
                                   widget.isVaultAlbum
                                       ? '暗室相册 · 建议 6 位口令加密'
-                                      : '使用 6 位口令封缄加密（AES-256）',
+                                      : '使用 6 位口令封缄加密',
                                   style: ThemeTypography.bodyStyle(
                                     color: pack.textPrimary,
                                     fontSize: 13.5,
@@ -433,7 +602,7 @@ class _WaxEnvelopeExportSheetState extends State<WaxEnvelopeExportSheet> {
                           PureSwitch(
                             switchKey: const Key('wax_export_encrypt_switch'),
                             value: _encryptWithPassphrase,
-                            theme: widget.theme,
+                            theme: activeTheme,
                             onChanged: (v) {
                               setState(() {
                                 _encryptWithPassphrase = v;
@@ -471,6 +640,9 @@ class _WaxEnvelopeExportSheetState extends State<WaxEnvelopeExportSheet> {
                                   ).copyWith(letterSpacing: 1.5),
                                   decoration: InputDecoration(
                                     border: InputBorder.none,
+                                    enabledBorder: InputBorder.none,
+                                    focusedBorder: InputBorder.none,
+                                    disabledBorder: InputBorder.none,
                                     counterText: '',
                                     hintText: '输入 6 位口令',
                                     hintStyle: ThemeTypography.metaStyle(
@@ -532,7 +704,7 @@ class _WaxEnvelopeExportSheetState extends State<WaxEnvelopeExportSheet> {
                             Text(
                               _exceedsShareSoftLimit
                                   ? '本次体积超过 95MB · 建议高清副本瘦身'
-                                  : '本次副本 3840px 高清瘦身',
+                                  : '本次副本高清画质轻量化',
                               style: ThemeTypography.bodyStyle(
                                 color: pack.textPrimary,
                                 fontSize: 13,
@@ -553,7 +725,7 @@ class _WaxEnvelopeExportSheetState extends State<WaxEnvelopeExportSheet> {
                       PureSwitch(
                         switchKey: const Key('wax_export_compress_switch'),
                         value: _compressCopyForShare,
-                        theme: widget.theme,
+                        theme: activeTheme,
                         onChanged: (v) =>
                             setState(() => _compressCopyForShare = v),
                       ),
@@ -641,22 +813,25 @@ class _WaxEnvelopeExportSheetState extends State<WaxEnvelopeExportSheet> {
           );
 
     // 宿主 GalleryModalSheet（手机端与平板弹窗）已提供顶圆角、描边、阴影与 SafeArea，严禁手机端再套第二层容器。
-    if (isDesktopModal) {
-      return Container(
-        key: const Key('wax_envelope_export_sheet'),
-        child: scrollContent,
-      );
-    }
-
-    return Padding(
-      padding: EdgeInsets.only(bottom: bottomInset),
-      child: ConstrainedBox(
-        key: const Key('wax_envelope_export_sheet'),
-        constraints: BoxConstraints(
-          maxHeight: MediaQuery.sizeOf(context).height * 0.86,
-        ),
-        child: scrollContent,
-      ),
+    return PopScope(
+      canPop: !_submitting,
+      child: isDesktopModal
+          ? Container(
+              key: const Key('wax_envelope_export_sheet'),
+              child: scrollContent,
+            )
+          : Padding(
+              padding: EdgeInsets.only(bottom: bottomInset),
+              child: ConstrainedBox(
+                key: const Key('wax_envelope_export_sheet'),
+                constraints: BoxConstraints(
+                  maxHeight: MediaQuery.sizeOf(context).height * 0.86,
+                ),
+                child: scrollContent,
+              ),
+            ),
+    );
+      },
     );
   }
 

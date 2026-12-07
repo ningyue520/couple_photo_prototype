@@ -1547,97 +1547,50 @@ class _MemoryPlayerPageState extends State<MemoryPlayerPage>
                       reduceMotion: reduceMotion,
                     ),
 
-                  // 6. 后台/锁屏返回前台时的克制「轻触继续」胶囊
+                  // 6. 后台/锁屏返回前台时的克制「轻触继续」胶囊（下移至画面下方 0.72，永不压人脸）
                   if (showResumePrompt)
                     Positioned.fill(
-                      child: Center(
-                        child: Semantics(
-                          button: true,
-                          label: '轻触继续放映',
-                          child: SpringPressable(
-                            key: const Key('theater_resume_prompt'),
-                            onTap: _resumeFromPause,
-                            borderRadius: 999,
-                            rippleColor: themePack.accent,
-                            hapticCue: 'light_tap',
-                            child: LiquidGlassContainer(
+                      child: SafeArea(
+                        child: Align(
+                          alignment: const Alignment(0.0, 0.72),
+                          child: Semantics(
+                            button: true,
+                            label: '轻触继续放映',
+                            child: SpringPressable(
+                              key: const Key('theater_resume_prompt'),
+                              onTap: _resumeFromPause,
                               borderRadius: 999,
-                              isDark: isDarkTheme,
-                              blurSigma: 0,
-                              enableBlur: false,
-                              fillColor: themePack.glassFillElevated,
-                              padding: const EdgeInsets.symmetric(
-                                horizontal: 22,
-                                vertical: 12,
-                              ),
-                              child: Row(
-                                mainAxisSize: MainAxisSize.min,
-                                children: <Widget>[
-                                  Icon(
-                                    Icons.play_arrow_rounded,
-                                    size: 20,
-                                    color: themePack.accent,
-                                  ),
-                                  const SizedBox(width: 8),
-                                  Text(
-                                    '轻触继续',
-                                    style: TextStyle(
-                                      fontSize: 14.5,
-                                      fontWeight: FontWeight.w500,
-                                      letterSpacing: 1.4,
-                                      color: themePack.textPrimary,
+                              rippleColor: themePack.accent,
+                              hapticCue: 'light_tap',
+                              child: LiquidGlassContainer(
+                                borderRadius: 999,
+                                isDark: isDarkTheme,
+                                blurSigma: 0,
+                                enableBlur: false,
+                                fillColor: themePack.glassFillElevated,
+                                padding: const EdgeInsets.symmetric(
+                                  horizontal: 22,
+                                  vertical: 12,
+                                ),
+                                child: Row(
+                                  mainAxisSize: MainAxisSize.min,
+                                  children: <Widget>[
+                                    Icon(
+                                      Icons.play_arrow_rounded,
+                                      size: 20,
+                                      color: themePack.accent,
                                     ),
-                                  ),
-                                ],
-                              ),
-                            ),
-                          ),
-                        ),
-                      ),
-                    ),
-
-                  // 6b. 播放态单击呼出居中大「暂停 / 继续」播控圆钮（随 HUD 同步淡隐，彻底释放顶栏与画框顶边）
-                  if (_stage == _PlaybackStage.playing && !showResumePrompt)
-                    Positioned.fill(
-                      child: Center(
-                        child: IgnorePointer(
-                          ignoring: !showHud,
-                          child: AnimatedOpacity(
-                            opacity: showHud ? 1.0 : 0.0,
-                            duration: Duration(
-                              milliseconds: reduceMotion ? 80 : 220,
-                            ),
-                            child: Tooltip(
-                              message: _isPaused ? '继续' : '暂停',
-                              child: Semantics(
-                                button: true,
-                                label: _isPaused ? '继续放映' : '暂停放映',
-                                child: SpringPressable(
-                                  key: const Key('theater_center_play_pause_btn'),
-                                  onTap: _toggleUserPause,
-                                  borderRadius: 999,
-                                  rippleColor: themePack.accent,
-                                  hapticCue: 'light_tap',
-                                  child: LiquidGlassContainer(
-                                    borderRadius: 999,
-                                    isDark: isDarkTheme,
-                                    blurSigma: 0,
-                                    enableBlur: false,
-                                    fillColor: themePack.glassFillElevated,
-                                    child: SizedBox(
-                                      width: 58,
-                                      height: 58,
-                                      child: Center(
-                                        child: Icon(
-                                          _isPaused
-                                              ? Icons.play_arrow_rounded
-                                              : Icons.pause_rounded,
-                                          size: 28,
-                                          color: themePack.textPrimary,
-                                        ),
+                                    const SizedBox(width: 8),
+                                    Text(
+                                      '轻触继续',
+                                      style: TextStyle(
+                                        fontSize: 14.5,
+                                        fontWeight: FontWeight.w500,
+                                        letterSpacing: 1.4,
+                                        color: themePack.textPrimary,
                                       ),
                                     ),
-                                  ),
+                                  ],
                                 ),
                               ),
                             ),
@@ -1790,7 +1743,7 @@ class _MemoryPlayerPageState extends State<MemoryPlayerPage>
                                         ),
                                         if (showWideHeaderTitle) ...<Widget>[
                                           const SizedBox(width: 12),
-                                          Flexible(
+                                          Expanded(
                                             child: Text(
                                               '${widget.album.title.trim()} · 回忆剧场',
                                               maxLines: 1,
@@ -1811,165 +1764,28 @@ class _MemoryPlayerPageState extends State<MemoryPlayerPage>
                                                   ),
                                             ),
                                           ),
-                                        ],
-                                        const SizedBox(width: 8),
-                                        Expanded(
-                                          child: Align(
-                                            alignment: Alignment.centerRight,
-                                            child: FittedBox(
-                                              fit: BoxFit.scaleDown,
+                                          const SizedBox(width: 12),
+                                          _buildHeaderRightTools(
+                                            themePack: themePack,
+                                            theme: theme,
+                                          ),
+                                        ] else ...<Widget>[
+                                          const SizedBox(width: 8),
+                                          Expanded(
+                                            child: Align(
                                               alignment: Alignment.centerRight,
-                                              child: Row(
-                                                mainAxisSize: MainAxisSize.min,
-                                                children: <Widget>[
-                                                  _TheaterToolIsland(
-                                                    themePack: themePack,
-                                                    children: <Widget>[
-                                                      if (_canManageBgm)
-                                                        ListenableBuilder(
-                                                          listenable: widget
-                                                              .libraryStore!,
-                                                          builder: (
-                                                            context,
-                                                            _,
-                                                          ) {
-                                                            final bool
-                                                            hasCustom =
-                                                                _effectiveBgmPath !=
-                                                                null;
-                                                            return _IslandIconButton(
-                                                              key: const Key(
-                                                                'theater_bgm_btn',
-                                                              ),
-                                                              themePack:
-                                                                  themePack,
-                                                              tooltip:
-                                                                  '剧场配乐：$_effectiveBgmTitle',
-                                                              icon: hasCustom
-                                                                  ? Icons
-                                                                        .music_note_rounded
-                                                                  : Icons
-                                                                        .music_note_outlined,
-                                                              highlightColor:
-                                                                  hasCustom
-                                                                  ? themePack
-                                                                        .accent
-                                                                  : null,
-                                                              onPressed: () =>
-                                                                  _openBgmSheet(
-                                                                    theme,
-                                                                  ),
-                                                            );
-                                                          },
-                                                        ),
-                                                      ValueListenableBuilder<
-                                                        bool
-                                                      >(
-                                                        valueListenable:
-                                                            SoundService
-                                                                .instance
-                                                                .isMuted,
-                                                        builder: (
-                                                          context,
-                                                          muted,
-                                                          _,
-                                                        ) {
-                                                          return _IslandIconButton(
-                                                            themePack:
-                                                                themePack,
-                                                            tooltip: muted
-                                                                ? '取消静音'
-                                                                : '静音',
-                                                            icon: muted
-                                                                ? Icons
-                                                                      .volume_off_rounded
-                                                                : Icons
-                                                                      .volume_up_rounded,
-                                                            onPressed: () {
-                                                              final bool
-                                                              willUnmute =
-                                                                  SoundService
-                                                                      .instance
-                                                                      .isMuted
-                                                                      .value;
-                                                              unawaited(
-                                                                SoundService
-                                                                    .instance
-                                                                    .toggleMute(),
-                                                              );
-                                                              if (willUnmute &&
-                                                                  !_isPaused &&
-                                                                  _stage !=
-                                                                      _PlaybackStage
-                                                                          .ending) {
-                                                                if (_pendingBgmSwitch) {
-                                                                  _pendingBgmSwitch =
-                                                                      false;
-                                                                  unawaited(
-                                                                    SoundService
-                                                                        .instance
-                                                                        .switchAmbient(
-                                                                          customAudioPath:
-                                                                              _effectiveBgmPath,
-                                                                        ),
-                                                                  );
-                                                                } else {
-                                                                  unawaited(
-                                                                    SoundService
-                                                                        .instance
-                                                                        .resumeAmbient(),
-                                                                  );
-                                                                }
-                                                              }
-                                                              _wakeHud();
-                                                            },
-                                                          );
-                                                        },
-                                                      ),
-                                                      _IslandIconButton(
-                                                        key: const Key(
-                                                          'theater_orientation_lock_btn',
-                                                        ),
-                                                        themePack: themePack,
-                                                        tooltip:
-                                                            _orientationLock
-                                                                .isLocked
-                                                            ? '${_orientationLock.label}（点按解锁）'
-                                                            : '锁定当前屏幕方向',
-                                                        icon:
-                                                            _orientationLock
-                                                                .isLocked
-                                                            ? Icons
-                                                                  .screen_lock_rotation_rounded
-                                                            : Icons
-                                                                  .screen_rotation_rounded,
-                                                        highlightColor:
-                                                            _orientationLock
-                                                                .isLocked
-                                                            ? themePack.accent
-                                                            : null,
-                                                        onPressed: () {
-                                                          V3HapticsBridge.trigger(
-                                                            'light_tap',
-                                                          );
-                                                          unawaited(
-                                                            _toggleOrientationLock(),
-                                                          );
-                                                        },
-                                                      ),
-                                                    ],
-                                                  ),
-                                                  const SizedBox(width: 8),
-                                                  _HudCloseCircleButton(
-                                                    themePack: themePack,
-                                                    tooltip: '关闭回忆放映',
-                                                    onPressed: _closePlayer,
-                                                  ),
-                                                ],
+                                              child: FittedBox(
+                                                fit: BoxFit.scaleDown,
+                                                alignment:
+                                                    Alignment.centerRight,
+                                                child: _buildHeaderRightTools(
+                                                  themePack: themePack,
+                                                  theme: theme,
+                                                ),
                                               ),
                                             ),
                                           ),
-                                        ),
+                                        ],
                                       ],
                                     ),
                                   ],
@@ -1982,7 +1798,7 @@ class _MemoryPlayerPageState extends State<MemoryPlayerPage>
                     ),
                   ),
 
-                  // 8. 底部安全区剧场风格切换悬浮胶囊（高对比 6 套主题自适应）
+                  // 8. 底部安全区暂停/继续圆钮 + 剧场风格切换悬浮胶囊（彻底释放人物脸部中心区）
                   if (_stage != _PlaybackStage.ending)
                     Positioned(
                       left: 14,
@@ -1998,65 +1814,120 @@ class _MemoryPlayerPageState extends State<MemoryPlayerPage>
                           child: Center(
                             child: FittedBox(
                               fit: BoxFit.scaleDown,
-                              child: Container(
-                                padding: const EdgeInsets.all(4),
-                                decoration: BoxDecoration(
-                                  borderRadius: BorderRadius.circular(999),
-                                  color: themePack.glassFillElevated,
-                                  border: Border.all(
-                                    color: themePack.cardBorder,
-                                    width: themePack.cardBorderWidth,
-                                  ),
-                                  boxShadow: themePack.opticalCardShadows(
-                                    compact: true,
-                                    elevation: 0.75,
-                                  ),
-                                ),
-                                child: Row(
-                                  mainAxisSize: MainAxisSize.min,
-                                  children: MemoryStylePreset.values.map((
-                                    preset,
-                                  ) {
-                                    final selected = _stylePreset == preset;
-                                    return GestureDetector(
-                                      behavior: HitTestBehavior.opaque,
-                                      onTap: () => _switchStyle(preset),
-                                      child: AnimatedContainer(
-                                        duration: reduceMotion
-                                            ? Duration.zero
-                                            : AppMotion.quickSwitch,
-                                        curve: AppMotion.switchCurve,
-                                        padding: const EdgeInsets.symmetric(
-                                          horizontal: 13,
-                                          vertical: 6.5,
-                                        ),
-                                        decoration: BoxDecoration(
-                                          borderRadius: BorderRadius.circular(
-                                            999,
+                              child: Row(
+                                mainAxisSize: MainAxisSize.min,
+                                children: <Widget>[
+                                  if (_stage == _PlaybackStage.playing &&
+                                      !showResumePrompt) ...<Widget>[
+                                    Tooltip(
+                                      message: _isPaused ? '继续' : '暂停',
+                                      child: Semantics(
+                                        button: true,
+                                        label: _isPaused ? '继续放映' : '暂停放映',
+                                        child: SpringPressable(
+                                          key: const Key(
+                                            'theater_center_play_pause_btn',
                                           ),
-                                          color: selected
-                                              ? themePack.controlActiveBg
-                                              : Colors.transparent,
-                                        ),
-                                        child: Text(
-                                          preset.label,
-                                          textScaler: MediaQuery.textScalerOf(
-                                            context,
-                                          ).clamp(maxScaleFactor: 1.18),
-                                          style: ThemeTypography.metaStyle(
-                                            fontSize: 11.8,
-                                            fontWeight: selected
-                                                ? FontWeight.w600
-                                                : FontWeight.w500,
-                                            color: selected
-                                                ? themePack.controlActiveFg
-                                                : themePack.textSecondary,
+                                          onTap: _toggleUserPause,
+                                          borderRadius: 999,
+                                          rippleColor: themePack.accent,
+                                          hapticCue: 'light_tap',
+                                          child: Container(
+                                            width: 36,
+                                            height: 36,
+                                            decoration: BoxDecoration(
+                                              shape: BoxShape.circle,
+                                              color:
+                                                  themePack.glassFillElevated,
+                                              border: Border.all(
+                                                color: themePack.cardBorder,
+                                                width:
+                                                    themePack.cardBorderWidth,
+                                              ),
+                                              boxShadow: themePack
+                                                  .opticalCardShadows(
+                                                    compact: true,
+                                                    elevation: 0.75,
+                                                  ),
+                                            ),
+                                            child: Center(
+                                              child: Icon(
+                                                _isPaused
+                                                    ? Icons.play_arrow_rounded
+                                                    : Icons.pause_rounded,
+                                                size: 19,
+                                                color: _isPaused
+                                                    ? themePack.accent
+                                                    : themePack.textPrimary,
+                                              ),
+                                            ),
                                           ),
                                         ),
                                       ),
-                                    );
-                                  }).toList(growable: false),
-                                ),
+                                    ),
+                                    const SizedBox(width: 8),
+                                  ],
+                                  Container(
+                                    padding: const EdgeInsets.all(4),
+                                    decoration: BoxDecoration(
+                                      borderRadius: BorderRadius.circular(999),
+                                      color: themePack.glassFillElevated,
+                                      border: Border.all(
+                                        color: themePack.cardBorder,
+                                        width: themePack.cardBorderWidth,
+                                      ),
+                                      boxShadow: themePack.opticalCardShadows(
+                                        compact: true,
+                                        elevation: 0.75,
+                                      ),
+                                    ),
+                                    child: Row(
+                                      mainAxisSize: MainAxisSize.min,
+                                      children: MemoryStylePreset.values.map((
+                                        preset,
+                                      ) {
+                                        final selected = _stylePreset == preset;
+                                        return GestureDetector(
+                                          behavior: HitTestBehavior.opaque,
+                                          onTap: () => _switchStyle(preset),
+                                          child: AnimatedContainer(
+                                            duration: reduceMotion
+                                                ? Duration.zero
+                                                : AppMotion.quickSwitch,
+                                            curve: AppMotion.switchCurve,
+                                            padding: const EdgeInsets.symmetric(
+                                              horizontal: 13,
+                                              vertical: 6.5,
+                                            ),
+                                            decoration: BoxDecoration(
+                                              borderRadius:
+                                                  BorderRadius.circular(999),
+                                              color: selected
+                                                  ? themePack.controlActiveBg
+                                                  : Colors.transparent,
+                                            ),
+                                            child: Text(
+                                              preset.label,
+                                              textScaler:
+                                                  MediaQuery.textScalerOf(
+                                                    context,
+                                                  ).clamp(maxScaleFactor: 1.18),
+                                              style: ThemeTypography.metaStyle(
+                                                fontSize: 11.8,
+                                                fontWeight: selected
+                                                    ? FontWeight.w600
+                                                    : FontWeight.w500,
+                                                color: selected
+                                                    ? themePack.controlActiveFg
+                                                    : themePack.textSecondary,
+                                              ),
+                                            ),
+                                          ),
+                                        );
+                                      }).toList(growable: false),
+                                    ),
+                                  ),
+                                ],
                               ),
                             ),
                           ),
@@ -2069,6 +1940,93 @@ class _MemoryPlayerPageState extends State<MemoryPlayerPage>
           ),
         ),
       ),
+    );
+  }
+
+  Widget _buildHeaderRightTools({
+    required GalleryThemePack themePack,
+    required AdaptivePhotoTheme theme,
+  }) {
+    return Row(
+      mainAxisSize: MainAxisSize.min,
+      children: <Widget>[
+        _TheaterToolIsland(
+          themePack: themePack,
+          children: <Widget>[
+            if (_canManageBgm)
+              ListenableBuilder(
+                listenable: widget.libraryStore!,
+                builder: (context, _) {
+                  final bool hasCustom = _effectiveBgmPath != null;
+                  return _IslandIconButton(
+                    key: const Key('theater_bgm_btn'),
+                    themePack: themePack,
+                    tooltip: '剧场配乐：$_effectiveBgmTitle',
+                    icon: hasCustom
+                        ? Icons.music_note_rounded
+                        : Icons.music_note_outlined,
+                    highlightColor: hasCustom ? themePack.accent : null,
+                    onPressed: () => _openBgmSheet(theme),
+                  );
+                },
+              ),
+            ValueListenableBuilder<bool>(
+              valueListenable: SoundService.instance.isMuted,
+              builder: (context, muted, _) {
+                return _IslandIconButton(
+                  themePack: themePack,
+                  tooltip: muted ? '取消静音' : '静音',
+                  icon: muted
+                      ? Icons.volume_off_rounded
+                      : Icons.volume_up_rounded,
+                  onPressed: () {
+                    final bool willUnmute =
+                        SoundService.instance.isMuted.value;
+                    unawaited(SoundService.instance.toggleMute());
+                    if (willUnmute &&
+                        !_isPaused &&
+                        _stage != _PlaybackStage.ending) {
+                      if (_pendingBgmSwitch) {
+                        _pendingBgmSwitch = false;
+                        unawaited(
+                          SoundService.instance.switchAmbient(
+                            customAudioPath: _effectiveBgmPath,
+                          ),
+                        );
+                      } else {
+                        unawaited(SoundService.instance.resumeAmbient());
+                      }
+                    }
+                    _wakeHud();
+                  },
+                );
+              },
+            ),
+            _IslandIconButton(
+              key: const Key('theater_orientation_lock_btn'),
+              themePack: themePack,
+              tooltip: _orientationLock.isLocked
+                  ? '${_orientationLock.label}（点按解锁）'
+                  : '锁定当前屏幕方向',
+              icon: _orientationLock.isLocked
+                  ? Icons.screen_lock_rotation_rounded
+                  : Icons.screen_rotation_rounded,
+              highlightColor:
+                  _orientationLock.isLocked ? themePack.accent : null,
+              onPressed: () {
+                V3HapticsBridge.trigger('light_tap');
+                unawaited(_toggleOrientationLock());
+              },
+            ),
+          ],
+        ),
+        const SizedBox(width: 8),
+        _HudCloseCircleButton(
+          themePack: themePack,
+          tooltip: '关闭回忆放映',
+          onPressed: _closePlayer,
+        ),
+      ],
     );
   }
 }
@@ -2116,12 +2074,17 @@ class _AmbientDiffusionBackdrop extends StatelessWidget {
       allowUpscaling: false,
     );
     final bool isDark = themePack.isDark;
+    final Color ambientTint = InkSpreadPhotoFrame.resolveAmbientColor(
+      photo,
+      themePack: themePack,
+    );
+    // 压低 28px 超低清底图块状噪点，通过高均匀底色蒙层 + 大尺度平滑色温双层渐变营造电影级暗房/画廊氛围
     final Color scrimTint = isDark
         ? themePack.canvasBase.withValues(
-            alpha: stylePreset == MemoryStylePreset.liquidDream ? 0.68 : 0.78,
+            alpha: stylePreset == MemoryStylePreset.liquidDream ? 0.80 : 0.88,
           )
         : themePack.canvasBase.withValues(
-            alpha: stylePreset == MemoryStylePreset.liquidDream ? 0.86 : 0.91,
+            alpha: stylePreset == MemoryStylePreset.liquidDream ? 0.90 : 0.94,
           );
 
     return RepaintBoundary(
@@ -2146,21 +2109,37 @@ class _AmbientDiffusionBackdrop extends StatelessWidget {
           ColoredBox(color: scrimTint),
           DecoratedBox(
             decoration: BoxDecoration(
+              gradient: LinearGradient(
+                begin: Alignment.topLeft,
+                end: Alignment.bottomRight,
+                colors: <Color>[
+                  ambientTint.withValues(alpha: isDark ? 0.10 : 0.08),
+                  Colors.transparent,
+                  themePack.secondaryAccent.withValues(
+                    alpha: isDark ? 0.07 : 0.06,
+                  ),
+                ],
+                stops: const <double>[0.0, 0.52, 1.0],
+              ),
+            ),
+          ),
+          DecoratedBox(
+            decoration: BoxDecoration(
               gradient: RadialGradient(
                 center: Alignment.center,
-                radius: 1.08,
+                radius: 1.15,
                 colors: isDark
-                    ? const <Color>[
-                        Colors.transparent,
-                        Color(0x280C0B0A),
-                        Color(0x520C0B0A),
+                    ? <Color>[
+                        ambientTint.withValues(alpha: 0.06),
+                        themePack.canvasBase.withValues(alpha: 0.18),
+                        themePack.canvasBase.withValues(alpha: 0.42),
                       ]
                     : <Color>[
                         Colors.transparent,
-                        themePack.surfaceSecondary.withValues(alpha: 0.16),
-                        themePack.surfaceSecondary.withValues(alpha: 0.34),
+                        themePack.surfaceSecondary.withValues(alpha: 0.14),
+                        themePack.surfaceSecondary.withValues(alpha: 0.28),
                       ],
-                stops: const <double>[0.35, 0.78, 1.0],
+                stops: const <double>[0.28, 0.74, 1.0],
               ),
             ),
           ),
@@ -2603,9 +2582,10 @@ class _InkTheaterStage extends StatelessWidget {
     final double outerRadius = isDream
         ? 24.0
         : (isTablet ? 22.0 : (isCompactH ? 14.0 : 18.0));
-    final double paperBorderWidth = isCompactH
-        ? 5.0
-        : (isTablet ? 10.0 : (isNarrow ? 6.0 : 8.0));
+    // 深色暗房主题收细为 3.5~4.5dp 精装微距光边；浅色画廊保持无酸相纸白边质感
+    final double paperBorderWidth = themePack.isDark
+        ? (isCompactH ? 3.5 : (isTablet ? 4.2 : 3.8))
+        : (isCompactH ? 5.0 : (isTablet ? 9.5 : (isNarrow ? 6.0 : 8.0)));
     final double glowSpread = isTablet
         ? (isDream ? 62.0 : 52.0)
         : (isNarrow ? 22.0 : (isDream ? 42.0 : 34.0));
@@ -3043,24 +3023,73 @@ class _InkMinimalCaptionBar extends StatelessWidget {
 
     final Widget content;
     if (isWide || isCompactH) {
-      // 平板横屏 / 紧凑横屏：极简单行底签（日期·地点 — 「诗句」）
-      content = isCurrentActive && !reduceMotion && captionText.isNotEmpty
-          ? _FocusRevealSubtitle(
-              text: combinedLine,
-              elapsedMsListenable: elapsedMsListenable,
-              reduceMotion: reduceMotion,
-              textAlign: TextAlign.center,
-              style: captionStyle,
-              accentGlowColor: themePack.accent,
-              maxLines: 1,
-            )
-          : Text(
-              combinedLine,
-              maxLines: 1,
-              overflow: TextOverflow.ellipsis,
-              textAlign: TextAlign.center,
-              style: captionStyle,
-            );
+      // 平板横屏 / 紧凑横屏：极简单行底签（日期地点降噪 textSecondary，诗句聚焦 textPrimary）
+      if (metaPrefix.isNotEmpty && captionText.isNotEmpty) {
+        final TextStyle metaStyle = ThemeTypography.monoMetaStyle(
+          fontSize: isCompactH ? 11.0 : 12.2,
+          letterSpacing: 0.6,
+          color: themePack.textSecondary,
+          fontWeight: FontWeight.w400,
+        );
+        content = Row(
+          mainAxisSize: MainAxisSize.min,
+          mainAxisAlignment: MainAxisAlignment.center,
+          children: <Widget>[
+            Flexible(
+              flex: 0,
+              child: Text(
+                '$metaPrefix — ',
+                maxLines: 1,
+                overflow: TextOverflow.ellipsis,
+                style: metaStyle,
+              ),
+            ),
+            Flexible(
+              child: isCurrentActive && !reduceMotion
+                  ? _FocusRevealSubtitle(
+                      text: '「$captionText」',
+                      elapsedMsListenable: elapsedMsListenable,
+                      reduceMotion: reduceMotion,
+                      textAlign: TextAlign.left,
+                      style: captionStyle,
+                      accentGlowColor: themePack.accent,
+                      maxLines: 1,
+                    )
+                  : Text(
+                      '「$captionText」',
+                      maxLines: 1,
+                      overflow: TextOverflow.ellipsis,
+                      style: captionStyle,
+                    ),
+            ),
+          ],
+        );
+      } else {
+        content = isCurrentActive && !reduceMotion && captionText.isNotEmpty
+            ? _FocusRevealSubtitle(
+                text: combinedLine,
+                elapsedMsListenable: elapsedMsListenable,
+                reduceMotion: reduceMotion,
+                textAlign: TextAlign.center,
+                style: captionStyle,
+                accentGlowColor: themePack.accent,
+                maxLines: 1,
+              )
+            : Text(
+                combinedLine,
+                maxLines: 1,
+                overflow: TextOverflow.ellipsis,
+                textAlign: TextAlign.center,
+                style: captionText.isEmpty
+                    ? ThemeTypography.monoMetaStyle(
+                        fontSize: isCompactH ? 11.0 : 12.2,
+                        letterSpacing: 0.6,
+                        color: themePack.textSecondary,
+                        fontWeight: FontWeight.w400,
+                      )
+                    : captionStyle,
+              );
+      }
     } else {
       // 手机竖屏：精炼双层底签（眉标日期地点 + 一至两行温润诗句）
       content = Column(

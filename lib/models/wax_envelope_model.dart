@@ -141,6 +141,7 @@ class WaxEnvelopeInspectResult {
     this.unlockAtMs,
     this.sealStyle,
     this.errorCode,
+    this.cooldownRemainingMs = 0,
   });
 
   final String status;
@@ -157,11 +158,13 @@ class WaxEnvelopeInspectResult {
   final int? unlockAtMs;
   final String? sealStyle;
   final String? errorCode;
+  final int cooldownRemainingMs;
 
   bool get isReady => status == 'ready';
   bool get needsPassphrase => status == 'needs_passphrase';
   bool get isCancelled => status == 'cancelled';
   bool get isFailure => !isReady && !needsPassphrase && !isCancelled;
+  bool get isInCooldown => cooldownRemainingMs > 0;
   bool get isWrongPassphrase =>
       errorCode == 'wrong_passphrase' || status == 'wrong_passphrase';
 
@@ -205,6 +208,7 @@ class WaxEnvelopeInspectResult {
       unlockAtMs: _optionalInt(raw['unlockAtMs']) ?? coverMeta.unlockAtMs,
       sealStyle: _optionalNonEmpty(raw['sealStyle']) ?? coverMeta.sealStyle,
       errorCode: _optionalNonEmpty(raw['errorCode']),
+      cooldownRemainingMs: _nonNegativeInt(raw['cooldownRemainingMs']),
     );
   }
 }
@@ -216,6 +220,7 @@ class WaxEnvelopeCommitResult {
     required this.status,
     this.packageType,
     this.importedPhotoFiles = const <String, String>{},
+    this.importedPhotoSha256s = const <String, String>{},
     this.importedMotionFiles = const <String, String>{},
     this.importedVoiceFiles = const <String, String>{},
     this.importedAudioPath,
@@ -231,6 +236,9 @@ class WaxEnvelopeCommitResult {
 
   /// `entryKey/originalPath -> 落盘后本机私有路径` 的映射表（同时兼容原生返回 Map 或 List）。
   final Map<String, String> importedPhotoFiles;
+
+  /// `entryKey/originalPath/targetPath -> 实测 SHA-256` 的映射表（供去重与本地库回填）。
+  final Map<String, String> importedPhotoSha256s;
   final Map<String, String> importedMotionFiles;
   final Map<String, String> importedVoiceFiles;
   final String? importedAudioPath;
@@ -255,6 +263,7 @@ class WaxEnvelopeCommitResult {
       status: status,
       packageType: WaxEnvelopePackageType.fromWire(raw['packageType']),
       importedPhotoFiles: _parsePathMapping(raw['importedPhotoFiles']),
+      importedPhotoSha256s: _parsePathMapping(raw['importedPhotoSha256s']),
       importedMotionFiles: _parsePathMapping(raw['importedMotionFiles']),
       importedVoiceFiles: _parsePathMapping(raw['importedVoiceFiles']),
       importedAudioPath: _optionalNonEmpty(raw['importedAudioPath']),

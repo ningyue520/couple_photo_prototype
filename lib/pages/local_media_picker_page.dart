@@ -14,6 +14,7 @@ import '../theme/app_theme.dart';
 import '../theme/app_window_spec.dart';
 import '../theme/theme_typography.dart';
 import '../widgets/album_action_sheets.dart';
+import '../widgets/app_responsive_stage.dart';
 import '../widgets/create_album_sheet.dart';
 import '../widgets/detent_pinch_zoom_stage.dart';
 import '../widgets/gallery_back_button.dart';
@@ -24,6 +25,7 @@ import '../widgets/grid_drag_select_controller.dart';
 import '../widgets/lazy_layout_helpers.dart';
 import '../widgets/optical_surface_card.dart';
 import '../widgets/spring_pressable.dart';
+import 'today_capture_scan_page.dart';
 
 /// 内置全分类相册选图器的返回结果：已安全拷贝至私有目录的照片记录与目标相册 ID。
 @immutable
@@ -113,6 +115,7 @@ class _LocalMediaPickerPageState extends State<LocalMediaPickerPage>
   bool _loadingBuckets = false;
   bool _loadingPage = false;
   bool _importing = false;
+  bool _openingTodayScan = false;
   bool _hasMore = false;
   bool _awaitingSettingsReturn = false;
   bool _nextPageScheduled = false;
@@ -850,11 +853,36 @@ class _LocalMediaPickerPageState extends State<LocalMediaPickerPage>
     );
   }
 
+  Future<void> _openTodayCaptureScan() async {
+    if (_importing || _openingTodayScan) return;
+    _openingTodayScan = true;
+    V3HapticsBridge.trigger('light_tap');
+    try {
+      final scanResult = await openTodayCaptureScanPage(
+        context,
+        theme: widget.theme,
+        libraryStore: widget.libraryStore,
+        initialAlbumId: _targetAlbumId ?? widget.initialAlbumId,
+        galleryService: _gallery,
+      );
+      if (!mounted || scanResult == null || scanResult.records.isEmpty) return;
+      Navigator.of(context).pop(
+        LocalMediaPickerResult(
+          records: scanResult.records,
+          targetAlbumId: scanResult.targetAlbumId,
+        ),
+      );
+    } finally {
+      _openingTodayScan = false;
+    }
+  }
+
   @override
   Widget build(BuildContext context) {
     final theme = widget.theme;
     final spec = AppWindowSpec.of(context);
     final bool isTabletLandscape = spec.useLeftNavRail;
+    final bool compactStrip = spec.isPhoneLandscape || spec.isCompactHeight;
     final canRead = _permissionStatus?.canReadMedia == true;
     final isLimited = _permissionStatus == LocalGalleryPermissionStatus.limited;
     final bool showPersistentBucketRail =
@@ -886,27 +914,44 @@ class _LocalMediaPickerPageState extends State<LocalMediaPickerPage>
                   if (_pendingDraftImport != null)
                     _buildDraftRecoveryBar(theme, spec: spec),
                   if (isLimited) _buildLimitedAccessBanner(theme, spec: spec),
-                  if (canRead) _buildFilterRow(theme, spec: spec),
+                  if (canRead && !compactStrip)
+                    _buildTodayScanBanner(theme, spec: spec),
+                  if (canRead)
+                    _buildFilterRow(
+                      theme,
+                      spec: spec,
+                      includeCompactTodayScan: compactStrip,
+                    ),
                   Expanded(
-                    child: Row(
-                      crossAxisAlignment: CrossAxisAlignment.stretch,
-                      children: <Widget>[
-                        if (showPersistentBucketRail)
-                          KeyedSubtree(
-                            key: const Key(
-                              'local_picker_tablet_landscape_split',
-                            ),
-                            child: _buildTabletBucketRail(theme, spec: spec),
-                          ),
-                        Expanded(
-                          child: _buildBodyContent(
-                            theme,
-                            spec: spec,
-                            canRead: canRead,
-                            hasSideBucketRail: showPersistentBucketRail,
-                          ),
+                    child: Center(
+                      child: ConstrainedBox(
+                        constraints: BoxConstraints(
+                          maxWidth: spec.contentMaxWidth,
                         ),
-                      ],
+                        child: Row(
+                          crossAxisAlignment: CrossAxisAlignment.stretch,
+                          children: <Widget>[
+                            if (showPersistentBucketRail)
+                              KeyedSubtree(
+                                key: const Key(
+                                  'local_picker_tablet_landscape_split',
+                                ),
+                                child: _buildTabletBucketRail(
+                                  theme,
+                                  spec: spec,
+                                ),
+                              ),
+                            Expanded(
+                              child: _buildBodyContent(
+                                theme,
+                                spec: spec,
+                                canRead: canRead,
+                                hasSideBucketRail: showPersistentBucketRail,
+                              ),
+                            ),
+                          ],
+                        ),
+                      ),
                     ),
                   ),
                   if (canRead) _buildBottomBar(theme, spec: spec),
@@ -1070,21 +1115,21 @@ class _LocalMediaPickerPageState extends State<LocalMediaPickerPage>
     final bucket = _currentBucket;
     final bool isTablet = spec.isTabletDevice;
     final bool compactBar = spec.isPhoneLandscape || spec.isCompactHeight;
+    final double hPad = isTablet ? spec.horizontalPadding : 12.0;
     return Container(
-      padding: EdgeInsets.fromLTRB(
-        isTablet ? spec.horizontalPadding - 5 : 8,
-        compactBar ? 2 : 6,
-        isTablet ? spec.horizontalPadding : 12,
-        compactBar ? 2 : 8,
-      ),
       decoration: BoxDecoration(
         color: theme.canvasBase,
         border: Border(
           bottom: BorderSide(color: theme.cardBorderColor, width: 0.6),
         ),
       ),
-      child: Row(
-        children: <Widget>[
+      child: AppResponsiveStage(
+        spec: spec,
+        horizontalPadding: hPad,
+        topPadding: compactBar ? 2 : 6,
+        bottomPadding: compactBar ? 2 : 8,
+        child: Row(
+          children: <Widget>[
           GalleryBackButton(
             key: const Key('local_picker_close_btn'),
             theme: theme,
@@ -1214,6 +1259,84 @@ class _LocalMediaPickerPageState extends State<LocalMediaPickerPage>
             ),
           ),
         ],
+        ),
+      ),
+    );
+  }
+
+  Widget _buildTodayScanBanner(
+    AdaptivePhotoTheme theme, {
+    required AppWindowSpec spec,
+  }) {
+    final bool narrow = spec.width < 360.0;
+    final double hPad = spec.isTabletDevice ? spec.horizontalPadding : 12.0;
+    return AppResponsiveStage(
+      spec: spec,
+      horizontalPadding: hPad,
+      topPadding: 8,
+      child: clampResponsiveTextScale(
+        context: context,
+        maxScale: 1.2,
+        child: Semantics(
+          button: true,
+          label: '扫描今日拍摄，按本机离线智能分类快速选图',
+          child: SpringPressable(
+            key: const Key('local_picker_today_scan_btn'),
+            onTap: _importing ? null : _openTodayCaptureScan,
+            borderRadius: 14,
+            rippleColor: theme.accent,
+            child: Container(
+              padding: EdgeInsets.symmetric(
+                horizontal: narrow ? 10 : 12,
+                vertical: 8,
+              ),
+              decoration: BoxDecoration(
+                color: theme.paperFrameBg,
+                borderRadius: BorderRadius.circular(14),
+                border: Border.all(
+                  color: theme.cardBorderColor,
+                  width: theme.cardBorderWidth,
+                ),
+              ),
+              child: Row(
+                children: <Widget>[
+                  Container(
+                    width: 26,
+                    height: 26,
+                    decoration: BoxDecoration(
+                      shape: BoxShape.circle,
+                      color: theme.accentSoft,
+                    ),
+                    child: Icon(
+                      Icons.auto_awesome_rounded,
+                      size: 14,
+                      color: theme.accent,
+                    ),
+                  ),
+                  const SizedBox(width: 9),
+                  Expanded(
+                    child: Text(
+                      narrow ? '扫描今日拍摄' : '扫描今日拍摄 · 离线智能分类选图',
+                      maxLines: 1,
+                      overflow: TextOverflow.ellipsis,
+                      style: ThemeTypography.metaStyle(
+                        color: theme.textPrimary,
+                        fontSize: 12.4,
+                        fontWeight: FontWeight.w600,
+                      ),
+                    ),
+                  ),
+                  const SizedBox(width: 6),
+                  Icon(
+                    Icons.chevron_right_rounded,
+                    size: 17,
+                    color: theme.textSecondary,
+                  ),
+                ],
+              ),
+            ),
+          ),
+        ),
       ),
     );
   }
@@ -1225,13 +1348,16 @@ class _LocalMediaPickerPageState extends State<LocalMediaPickerPage>
     final count = _pendingDraftImport?.photos.length ?? 0;
     final bool compactStrip = spec.isPhoneLandscape || spec.isCompactHeight;
     final double hPad = spec.isTabletDevice ? spec.horizontalPadding : 12.0;
-    return Container(
-      key: const Key('local_picker_draft_recovery_bar'),
-      margin: EdgeInsets.fromLTRB(hPad, compactStrip ? 4 : 8, hPad, 0),
-      padding: EdgeInsets.symmetric(
-        horizontal: compactStrip ? 10 : 12,
-        vertical: compactStrip ? 4.5 : 9,
-      ),
+    return AppResponsiveStage(
+      spec: spec,
+      horizontalPadding: hPad,
+      topPadding: compactStrip ? 4 : 8,
+      child: Container(
+        key: const Key('local_picker_draft_recovery_bar'),
+        padding: EdgeInsets.symmetric(
+          horizontal: compactStrip ? 10 : 12,
+          vertical: compactStrip ? 4.5 : 9,
+        ),
       decoration: BoxDecoration(
         color: theme.paperFrameBg,
         borderRadius: BorderRadius.circular(compactStrip ? 10 : 14),
@@ -1285,6 +1411,7 @@ class _LocalMediaPickerPageState extends State<LocalMediaPickerPage>
           ),
         ],
       ),
+      ),
     );
   }
 
@@ -1294,13 +1421,16 @@ class _LocalMediaPickerPageState extends State<LocalMediaPickerPage>
   }) {
     final bool compactStrip = spec.isPhoneLandscape || spec.isCompactHeight;
     final double hPad = spec.isTabletDevice ? spec.horizontalPadding : 12.0;
-    return Container(
-      key: const Key('local_picker_limited_banner'),
-      margin: EdgeInsets.fromLTRB(hPad, compactStrip ? 4 : 8, hPad, 0),
-      padding: EdgeInsets.symmetric(
-        horizontal: compactStrip ? 10 : 12,
-        vertical: compactStrip ? 4 : 8,
-      ),
+    return AppResponsiveStage(
+      spec: spec,
+      horizontalPadding: hPad,
+      topPadding: compactStrip ? 4 : 8,
+      child: Container(
+        key: const Key('local_picker_limited_banner'),
+        padding: EdgeInsets.symmetric(
+          horizontal: compactStrip ? 10 : 12,
+          vertical: compactStrip ? 4 : 8,
+        ),
       decoration: BoxDecoration(
         color: theme.surfaceSecondary,
         borderRadius: BorderRadius.circular(compactStrip ? 10 : 12),
@@ -1351,12 +1481,14 @@ class _LocalMediaPickerPageState extends State<LocalMediaPickerPage>
           ),
         ],
       ),
+      ),
     );
   }
 
   Widget _buildFilterRow(
     AdaptivePhotoTheme theme, {
     required AppWindowSpec spec,
+    bool includeCompactTodayScan = false,
   }) {
     final animatedCount = _assets
         .where((asset) => _effectiveKindFor(asset) != LocalMediaAsset.kindStill)
@@ -1364,13 +1496,11 @@ class _LocalMediaPickerPageState extends State<LocalMediaPickerPage>
     final importedCount = _assets.where(_isAlreadyImported).length;
     final bool compactStrip = spec.isPhoneLandscape || spec.isCompactHeight;
     final double hPad = spec.isTabletDevice ? spec.horizontalPadding : 12.0;
-    return Padding(
-      padding: EdgeInsets.fromLTRB(
-        hPad,
-        compactStrip ? 5 : 10,
-        hPad,
-        compactStrip ? 5 : 8,
-      ),
+    return AppResponsiveStage(
+      spec: spec,
+      horizontalPadding: hPad,
+      topPadding: compactStrip ? 5 : 10,
+      bottomPadding: compactStrip ? 5 : 8,
       child: Row(
         children: <Widget>[
           Expanded(
@@ -1378,6 +1508,16 @@ class _LocalMediaPickerPageState extends State<LocalMediaPickerPage>
               scrollDirection: Axis.horizontal,
               child: Row(
                 children: <Widget>[
+                  if (includeCompactTodayScan) ...<Widget>[
+                    _FilterCapsule(
+                      chipKey: const Key('local_picker_today_scan_btn'),
+                      label: '扫描今日拍摄',
+                      selected: false,
+                      theme: theme,
+                      onTap: _openTodayCaptureScan,
+                    ),
+                    const SizedBox(width: 8),
+                  ],
                   _FilterCapsule(
                     chipKey: const Key('local_picker_filter_all'),
                     label: '全部',
@@ -1758,23 +1898,22 @@ class _LocalMediaPickerPageState extends State<LocalMediaPickerPage>
     final canImport = selectedCount > 0 && !_importing;
     final bool isTablet = spec.isTabletDevice;
     final bool compactBar = spec.isPhoneLandscape || spec.isCompactHeight;
-    final double hPad = isTablet ? spec.horizontalPadding : 14.0;
+    final double hPad = isTablet ? spec.horizontalPadding : 12.0;
 
     return Container(
       key: const Key('local_picker_bottom_bar'),
-      padding: EdgeInsets.fromLTRB(
-        hPad,
-        compactBar ? 6 : 10,
-        hPad,
-        compactBar ? 6 : 12,
-      ),
       decoration: BoxDecoration(
         color: theme.paperFrameBg,
         border: Border(
           top: BorderSide(color: theme.cardBorderColor, width: 0.6),
         ),
       ),
-      child: Row(
+      child: AppResponsiveStage(
+        spec: spec,
+        horizontalPadding: hPad,
+        topPadding: compactBar ? 6 : 10,
+        bottomPadding: compactBar ? 6 : 12,
+        child: Row(
         children: <Widget>[
           Expanded(
             child: SpringPressable(
@@ -1864,6 +2003,7 @@ class _LocalMediaPickerPageState extends State<LocalMediaPickerPage>
             ),
           ),
         ],
+      ),
       ),
     );
   }
@@ -2293,6 +2433,17 @@ class _BucketPickerSheetState extends State<_BucketPickerSheet> {
               border: OutlineInputBorder(
                 borderRadius: BorderRadius.circular(14),
                 borderSide: BorderSide.none,
+              ),
+              enabledBorder: OutlineInputBorder(
+                borderRadius: BorderRadius.circular(14),
+                borderSide: BorderSide.none,
+              ),
+              focusedBorder: OutlineInputBorder(
+                borderRadius: BorderRadius.circular(14),
+                borderSide: BorderSide(
+                  color: theme.accent.withValues(alpha: 0.55),
+                  width: 1.0,
+                ),
               ),
             ),
           ),

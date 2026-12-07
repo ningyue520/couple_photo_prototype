@@ -12,6 +12,7 @@ import '../../utils/image_providers.dart';
 import '../../widgets/album_cover_crop_sheet.dart';
 import '../../widgets/liquid_glass.dart';
 import '../../widgets/optical_surface_card.dart';
+import '../../widgets/sailing_chapter_track.dart';
 import '../../widgets/spring_pressable.dart';
 import '../album_page.dart';
 
@@ -170,38 +171,50 @@ class TabletAlbumPortraitHeroCard extends StatelessWidget {
                                       ),
                                     ),
                                     const SizedBox(width: 8),
-                                    if (album.category.trim().isNotEmpty &&
-                                        !narrowHero)
-                                      Flexible(
-                                        child: Container(
-                                          padding: const EdgeInsets.symmetric(
-                                            horizontal: 8,
-                                            vertical: 3,
-                                          ),
-                                          decoration: BoxDecoration(
-                                            borderRadius: BorderRadius.circular(
-                                              999,
+                                    Expanded(
+                                      child: Row(
+                                        children: <Widget>[
+                                          if (album.category.trim().isNotEmpty &&
+                                              !narrowHero)
+                                            Flexible(
+                                              child: Container(
+                                                padding:
+                                                    const EdgeInsets.symmetric(
+                                                      horizontal: 8,
+                                                      vertical: 3,
+                                                    ),
+                                                decoration: BoxDecoration(
+                                                  borderRadius:
+                                                      BorderRadius.circular(
+                                                        999,
+                                                      ),
+                                                  color: theme.surfaceSecondary,
+                                                ),
+                                                child: Text(
+                                                  album.category,
+                                                  maxLines: 1,
+                                                  overflow:
+                                                      TextOverflow.ellipsis,
+                                                  style:
+                                                      ThemeTypography.metaStyle(
+                                                        fontSize: 10.8,
+                                                        color:
+                                                            theme.textPrimary,
+                                                        fontWeight:
+                                                            FontWeight.w500,
+                                                      ),
+                                                ),
+                                              ),
                                             ),
-                                            color: theme.surfaceSecondary,
-                                          ),
-                                          child: Text(
-                                            album.category,
-                                            maxLines: 1,
-                                            overflow: TextOverflow.ellipsis,
-                                            style: ThemeTypography.metaStyle(
-                                              fontSize: 10.8,
-                                              color: theme.textPrimary,
-                                              fontWeight: FontWeight.w500,
-                                            ),
-                                          ),
-                                        ),
+                                          if (headerExtraBadge != null &&
+                                              !narrowHero) ...<Widget>[
+                                            const SizedBox(width: 6),
+                                            Flexible(child: headerExtraBadge!),
+                                          ],
+                                        ],
                                       ),
-                                    if (headerExtraBadge != null &&
-                                        !narrowHero) ...<Widget>[
-                                      const SizedBox(width: 6),
-                                      Flexible(child: headerExtraBadge!),
-                                    ],
-                                    const Spacer(),
+                                    ),
+                                    const SizedBox(width: 8),
                                     _PortraitHeroPillBtn(
                                       icon: Icons.add_photo_alternate_outlined,
                                       label: '加图',
@@ -933,26 +946,39 @@ class TabletAlbumSplitView extends StatelessWidget {
                         ),
                         ),
                         if (dayChapters.isNotEmpty)
-                          SliverPadding(
+                          SliverSailingChapterTrack(
                             key: const Key('album_tablet_chapter_tree'),
-                            padding: const EdgeInsets.fromLTRB(18, 0, 18, 12),
-                            sliver: SliverList.builder(
-                              itemCount: dayChapters.length,
-                              itemBuilder: (context, index) {
-                                final chapter = dayChapters[index];
-                                return ValueListenableBuilder<int>(
-                                  valueListenable: activeChapterIndexNotifier,
-                                  builder: (context, activeIdx, _) {
-                                    return _RailChapterNode(
-                                      chapter: chapter,
-                                      active: activeIdx == index,
-                                      theme: theme,
-                                      onTap: () => onSelectChapter(chapter),
-                                    );
-                                  },
+                            padding: const EdgeInsets.fromLTRB(10, 0, 14, 12),
+                            items: List<SailingChapterItem>.generate(
+                              dayChapters.length,
+                              (index) {
+                                final AlbumDayChapter chapter =
+                                    dayChapters[index];
+                                final String subtitle =
+                                    chapter.headerTitle.trim().isNotEmpty
+                                        ? chapter.headerTitle.trim()
+                                        : chapter.shortDateLabel;
+                                return SailingChapterItem(
+                                  id: chapter.dateKey,
+                                  tag: chapter.displayTag,
+                                  title: subtitle,
+                                  trailingText: '${chapter.photos.length}',
+                                  semanticLabel:
+                                      '${chapter.displayTag} $subtitle，${chapter.photos.length}帧',
+                                  itemKey: Key(
+                                    'album_rail_chapter_${chapter.dateKey}',
+                                  ),
                                 );
                               },
+                              growable: false,
                             ),
+                            activeIndexNotifier: activeChapterIndexNotifier,
+                            theme: theme,
+                            onSelectIndex: (index) {
+                              if (index >= 0 && index < dayChapters.length) {
+                                onSelectChapter(dayChapters[index]);
+                              }
+                            },
                           )
                         else
                           const SliverToBoxAdapter(child: SizedBox(height: 12)),
@@ -1170,103 +1196,6 @@ class _RailFilterChip extends StatelessWidget {
               fontWeight: active ? FontWeight.w600 : FontWeight.w500,
               color: active ? theme.controlActiveFg : theme.textPrimary,
             ),
-          ),
-        ),
-      ),
-    );
-  }
-}
-
-class _RailChapterNode extends StatelessWidget {
-  const _RailChapterNode({
-    required this.chapter,
-    required this.active,
-    required this.theme,
-    required this.onTap,
-  });
-
-  final AlbumDayChapter chapter;
-  final bool active;
-  final AdaptivePhotoTheme theme;
-  final VoidCallback onTap;
-
-  @override
-  Widget build(BuildContext context) {
-    final String subtitle = chapter.headerTitle.trim().isNotEmpty
-        ? chapter.headerTitle.trim()
-        : chapter.shortDateLabel;
-    return Semantics(
-      button: true,
-      selected: active,
-      label: '${chapter.displayTag} $subtitle，${chapter.photos.length}帧',
-      child: SpringPressable(
-        key: Key('album_rail_chapter_${chapter.dateKey}'),
-        onTap: onTap,
-        borderRadius: 12,
-        rippleColor: theme.accent,
-        child: AnimatedContainer(
-          duration: AppMotion.reduceMotionOf(context)
-              ? Duration.zero
-              : const Duration(milliseconds: 160),
-          margin: const EdgeInsets.only(bottom: 5),
-          padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 8),
-          decoration: BoxDecoration(
-            borderRadius: BorderRadius.circular(12),
-            color: active
-                ? theme.accent.withValues(alpha: theme.isLight ? 0.12 : 0.20)
-                : Colors.transparent,
-            border: Border.all(
-              color: active
-                  ? theme.accent.withValues(alpha: 0.36)
-                  : Colors.transparent,
-              width: 0.6,
-            ),
-          ),
-          child: Row(
-            children: <Widget>[
-              Container(
-                width: 5,
-                height: 5,
-                decoration: BoxDecoration(
-                  shape: BoxShape.circle,
-                  color: active
-                      ? theme.accent
-                      : theme.textSecondary.withValues(alpha: 0.42),
-                ),
-              ),
-              const SizedBox(width: 8),
-              Text(
-                chapter.displayTag,
-                style: ThemeTypography.monoMetaStyle(
-                  fontSize: 11.2,
-                  fontWeight: FontWeight.w600,
-                  color: active ? theme.accent : theme.textPrimary,
-                ),
-              ),
-              if (subtitle.isNotEmpty) ...<Widget>[
-                const SizedBox(width: 6),
-                Expanded(
-                  child: Text(
-                    subtitle,
-                    maxLines: 1,
-                    overflow: TextOverflow.ellipsis,
-                    style: ThemeTypography.metaStyle(
-                      fontSize: 11.4,
-                      color: active ? theme.textPrimary : theme.textSecondary,
-                    ),
-                  ),
-                ),
-              ] else
-                const Spacer(),
-              const SizedBox(width: 6),
-              Text(
-                '${chapter.photos.length}',
-                style: ThemeTypography.monoMetaStyle(
-                  fontSize: 10.8,
-                  color: theme.textSecondary,
-                ),
-              ),
-            ],
           ),
         ),
       ),

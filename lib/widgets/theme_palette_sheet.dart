@@ -478,18 +478,50 @@ class _ThemePaletteSheetBody extends StatelessWidget {
                           ],
                         )
                       else
-                        SingleChildScrollView(
-                          scrollDirection: Axis.horizontal,
-                          physics: const BouncingScrollPhysics(),
-                          child: Row(
-                            crossAxisAlignment: CrossAxisAlignment.start,
-                            children: <Widget>[
-                              for (int i = 0; i < GalleryThemePack.all.length; i++) ...<Widget>[
-                                if (i > 0) const SizedBox(width: 10),
-                                buildSwatchCard(GalleryThemePack.all[i]),
-                              ],
-                            ],
-                          ),
+                        Stack(
+                          children: <Widget>[
+                            SingleChildScrollView(
+                              scrollDirection: Axis.horizontal,
+                              physics: const BouncingScrollPhysics(),
+                              padding: const EdgeInsets.only(right: 22),
+                              child: Row(
+                                crossAxisAlignment: CrossAxisAlignment.start,
+                                children: <Widget>[
+                                  for (int i = 0; i < GalleryThemePack.all.length; i++) ...<Widget>[
+                                    if (i > 0) const SizedBox(width: 10),
+                                    buildSwatchCard(GalleryThemePack.all[i]),
+                                  ],
+                                ],
+                              ),
+                            ),
+                            Positioned(
+                              top: 0,
+                              bottom: 0,
+                              right: 0,
+                              width: 24,
+                              child: IgnorePointer(
+                                child: DecoratedBox(
+                                  key: const Key(
+                                    'theme_palette_horizontal_fade_hint',
+                                  ),
+                                  decoration: BoxDecoration(
+                                    gradient: LinearGradient(
+                                      begin: Alignment.centerLeft,
+                                      end: Alignment.centerRight,
+                                      colors: <Color>[
+                                        currentTheme.paperFrameBg.withValues(
+                                          alpha: 0.0,
+                                        ),
+                                        currentTheme.paperFrameBg.withValues(
+                                          alpha: 0.92,
+                                        ),
+                                      ],
+                                    ),
+                                  ),
+                                ),
+                              ),
+                            ),
+                          ],
                         ),
                       SizedBox(height: isTabletIsland ? 10 : 12),
                       if (sideBySideControls)

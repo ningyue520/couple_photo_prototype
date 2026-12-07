@@ -1412,7 +1412,153 @@ object V11TransportNativeTest {
             }
         }
 
-        println("ALL $passed V11.1 NATIVE TRANSPORT TESTS PASSED")
+        // =====================================================================
+        // 12. V11.7 热点/局域网 UDP 48721 零明文发现、固定端口 48720 优先绑定、模拟器 NAT 诊断与同 peerId 热替换
+        // =====================================================================
+        run {
+            val probeHash = "0123456789abcdef0123456789abcdef"
+            val probeWire = LanSyncProtocolSpec.encodeUdpDiscoveryPacket(
+                isProbe = true,
+                spaceIdHash = probeHash,
+                peerId = "dev_hotspot_phone",
+                wsPort = LanSyncProtocolSpec.DEFAULT_LAN_PORT,
+            )
+            val decodedProbe = LanSyncProtocolSpec.decodeUdpDiscoveryPacket(probeWire)
+            val pongWire = LanSyncProtocolSpec.encodeUdpDiscoveryPacket(
+                isProbe = false,
+                spaceIdHash = probeHash,
+                peerId = "dev_hotspot_pad",
+                wsPort = 48729,
+            )
+            val decodedPong = LanSyncProtocolSpec.decodeUdpDiscoveryPacket(pongWire)
+            val badMagic = probeWire.copyOf().also { it[0] = 'X'.code.toByte() }
+            val truncatedUdp = probeWire.copyOf(probeWire.size - 3)
+            assertTrue(
+                "UDP 48721 discovery PROBE/PONG packets round-trip cleanly and reject corrupted/truncated bytes",
+                decodedProbe != null &&
+                    decodedProbe.isProbe &&
+                    decodedProbe.spaceIdHash == probeHash &&
+                    decodedProbe.peerId == "dev_hotspot_phone" &&
+                    decodedProbe.wsPort == LanSyncProtocolSpec.DEFAULT_LAN_PORT &&
+                    decodedPong != null &&
+                    !decodedPong.isProbe &&
+                    decodedPong.wsPort == 48729 &&
+                    LanSyncProtocolSpec.decodeUdpDiscoveryPacket(badMagic) == null &&
+                    LanSyncProtocolSpec.decodeUdpDiscoveryPacket(truncatedUdp) == null,
+                "probe=$decodedProbe, pong=$decodedPong",
+            )
+            assertThrows("UDP discovery encoder rejects vault identifier") {
+                LanSyncProtocolSpec.encodeUdpDiscoveryPacket(
+                    isProbe = true,
+                    spaceIdHash = "private_vault_hash",
+                    peerId = "dev_a",
+                    wsPort = 48720,
+                )
+            }
+            assertThrows("UDP discovery encoder rejects privileged port < 1024") {
+                LanSyncProtocolSpec.encodeUdpDiscoveryPacket(
+                    isProbe = true,
+                    spaceIdHash = probeHash,
+                    peerId = "dev_a",
+                    wsPort = 80,
+                )
+            }
+
+            assertTrue(
+                "isLikelyEmulatorNat detects Android emulator NAT (10.0.2.15/10.0.2.2) without false positives on real LAN/hotspot IPs",
+                LanSyncProtocolSpec.isLikelyEmulatorNat(listOf("10.0.2.15"), "10.0.2.2") &&
+                    LanSyncProtocolSpec.isLikelyEmulatorNat(listOf("10.0.2.16"), null) &&
+                    !LanSyncProtocolSpec.isLikelyEmulatorNat(listOf("192.168.43.1"), "192.168.43.1") &&
+                    !LanSyncProtocolSpec.isLikelyEmulatorNat(listOf("192.168.31.88"), "192.168.31.1") &&
+                    !LanSyncProtocolSpec.isLikelyEmulatorNat(listOf("172.20.10.2"), "172.20.10.1"),
+            )
+
+            val lanIps = LanSyncServerController.findLocalLanIpAddresses()
+            assertTrue(
+                "findLocalLanIpAddresses returns only RFC1918/Link-Local addresses without emitting network traffic",
+                lanIps.all { LanSyncProtocolSpec.isAllowedLanAddress(it) },
+                "lanIps=$lanIps",
+            )
+
+            // 48720 优先绑定 + 第二实例冲突平滑回退 + 同 peerId 新入站热替换不触发 409 Conflict 误杀
+            val v117Ctx = Context(sandboxDir)
+            val srv1 = LanSyncServerController(
+                context = v117Ctx,
+                onTraffic = { _, _ -> },
+                onInboundFrame = { _, _ -> },
+            )
+            val srv2 = LanSyncServerController(
+                context = v117Ctx,
+                onTraffic = { _, _ -> },
+                onInboundFrame = { _, _ -> },
+            )
+            val cli1 = LanSyncServerController(
+                context = v117Ctx,
+                onTraffic = { _, _ -> },
+                onInboundFrame = { _, _ -> },
+            )
+            val cli2 = LanSyncServerController(
+                context = v117Ctx,
+                onTraffic = { _, _ -> },
+                onInboundFrame = { _, _ -> },
+            )
+            try {
+                val p1 = srv1.startServer(
+                    localPeerId = "peer_v117_s1",
+                    preferredPort = 0,
+                    advertiseNsd = false,
+                    expectedSpaceIdHash = probeHash,
+                )
+                val p2 = srv2.startServer(
+                    localPeerId = "peer_v117_s2",
+                    preferredPort = 0,
+                    advertiseNsd = false,
+                    expectedSpaceIdHash = probeHash,
+                )
+                assertTrue(
+                    "startServer(preferredPort=0) binds valid port (preferring 48720) and second instance falls back cleanly",
+                    p1 in 1024..65535 && p2 in 1024..65535 && p1 != p2,
+                    "p1=$p1, p2=$p2",
+                )
+
+                val diag = srv1.getLocalLanDiagnostics()
+                assertTrue(
+                    "getLocalLanDiagnostics returns consistent host/port/allLanIps",
+                    diag.port == p1 && diag.serverRunning && diag.allLanIps.all { LanSyncProtocolSpec.isAllowedLanAddress(it) },
+                    "diag=$diag",
+                )
+
+                val localLanIp = lanIps.firstOrNull()
+                if (localLanIp != null && LanSyncProtocolSpec.isAllowedLanAddress(localLanIp)) {
+                    // 第一个连接以 peer_same_id 入站，紧接着第二个连接以同一已鉴权 peer_same_id 入站，必须热替换放行而不报 409 Conflict
+                    val r1 = cli1.connectToPeer(
+                        host = localLanIp,
+                        port = p1,
+                        localPeerId = "peer_same_id",
+                        spaceIdHash = probeHash,
+                    )
+                    val r2 = cli2.connectToPeer(
+                        host = localLanIp,
+                        port = p1,
+                        localPeerId = "peer_same_id",
+                        spaceIdHash = probeHash,
+                    )
+                    val sentAfterHotSwap = cli2.sendFrame(r2, "after-hotswap".toByteArray(StandardCharsets.UTF_8))
+                    assertTrue(
+                        "Authenticated reconnect with same peerId hot-replaces stale inbound socket without 409 Conflict",
+                        r1 == "peer_v117_s1" && r2 == "peer_v117_s1" && sentAfterHotSwap,
+                        "r1=$r1, r2=$r2, sent=$sentAfterHotSwap",
+                    )
+                }
+            } finally {
+                cli2.close()
+                cli1.close()
+                srv2.close()
+                srv1.close()
+            }
+        }
+
+        println("ALL $passed V11.7 NATIVE TRANSPORT TESTS PASSED")
     }
 }
 '@

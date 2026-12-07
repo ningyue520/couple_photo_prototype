@@ -15,6 +15,7 @@ import '../theme/app_theme.dart';
 import '../theme/app_window_spec.dart';
 import '../theme/theme_typography.dart';
 import '../widgets/album_action_sheets.dart';
+import '../widgets/app_responsive_stage.dart';
 import '../widgets/create_album_sheet.dart';
 import '../widgets/detent_pinch_zoom_stage.dart';
 import '../widgets/gallery_back_button.dart';
@@ -787,15 +788,29 @@ class _TodayCaptureScanPageState extends State<TodayCaptureScanPage>
                     if (canRead && _visibleAssets.isNotEmpty)
                       _buildBatchSelectRow(spec),
                     Expanded(
-                      child: _buildBody(spec, canRead: canRead),
+                      child: Center(
+                        child: ConstrainedBox(
+                          constraints: BoxConstraints(
+                            maxWidth: spec.contentMaxWidth,
+                          ),
+                          child: _buildBody(spec, canRead: canRead),
+                        ),
+                      ),
                     ),
                   ] else
                     // 矮横屏仅吸顶极简顶栏（约 48dp）与底部确认条，其余控制条并入 CustomScrollView 随网格滚走
                     Expanded(
-                      child: _buildCompactScrollBody(
-                        spec,
-                        canRead: canRead,
-                        isLimited: isLimited,
+                      child: Center(
+                        child: ConstrainedBox(
+                          constraints: BoxConstraints(
+                            maxWidth: spec.contentMaxWidth,
+                          ),
+                          child: _buildCompactScrollBody(
+                            spec,
+                            canRead: canRead,
+                            isLimited: isLimited,
+                          ),
+                        ),
                       ),
                     ),
                   if (canRead)
@@ -812,20 +827,20 @@ class _TodayCaptureScanPageState extends State<TodayCaptureScanPage>
 
   Widget _buildHeader(AppWindowSpec spec, {bool compactBar = false}) {
     final bool isTablet = spec.isTabletDevice;
+    final double hPad = isTablet ? spec.horizontalPadding : 12.0;
     return Container(
-      padding: EdgeInsets.fromLTRB(
-        isTablet ? spec.horizontalPadding - 5 : 8,
-        compactBar ? 0 : 6,
-        isTablet ? spec.horizontalPadding : 12,
-        compactBar ? 0 : 8,
-      ),
       decoration: BoxDecoration(
         color: widget.theme.canvasBase,
         border: Border(
           bottom: BorderSide(color: widget.theme.cardBorderColor, width: 0.6),
         ),
       ),
-      child: Row(
+      child: AppResponsiveStage(
+        spec: spec,
+        horizontalPadding: hPad,
+        topPadding: compactBar ? 0 : 6,
+        bottomPadding: compactBar ? 0 : 8,
+        child: Row(
         children: <Widget>[
           GalleryBackButton(
             key: const Key('today_scan_close_btn'),
@@ -894,15 +909,19 @@ class _TodayCaptureScanPageState extends State<TodayCaptureScanPage>
           ),
         ],
       ),
+      ),
     );
   }
 
   Widget _buildLimitedBanner(AppWindowSpec spec) {
     final double hPad = spec.isTabletDevice ? spec.horizontalPadding : 12.0;
-    return Container(
-      key: const Key('today_scan_limited_banner'),
-      margin: EdgeInsets.fromLTRB(hPad, 8, hPad, 0),
-      padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 8),
+    return AppResponsiveStage(
+      spec: spec,
+      horizontalPadding: hPad,
+      topPadding: 8,
+      child: Container(
+        key: const Key('today_scan_limited_banner'),
+        padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 8),
       decoration: BoxDecoration(
         color: widget.theme.surfaceSecondary,
         borderRadius: BorderRadius.circular(12),
@@ -941,13 +960,17 @@ class _TodayCaptureScanPageState extends State<TodayCaptureScanPage>
           ),
         ],
       ),
+      ),
     );
   }
 
   Widget _buildRangeControls(AppWindowSpec spec) {
     final double hPad = spec.isTabletDevice ? spec.horizontalPadding : 12.0;
-    return Padding(
-      padding: EdgeInsets.fromLTRB(hPad, 10, hPad, 6),
+    return AppResponsiveStage(
+      spec: spec,
+      horizontalPadding: hPad,
+      topPadding: 10,
+      bottomPadding: 6,
       child: SingleChildScrollView(
         scrollDirection: Axis.horizontal,
         child: Row(
@@ -995,10 +1018,14 @@ class _TodayCaptureScanPageState extends State<TodayCaptureScanPage>
   Widget _buildVisionProgressBar(AppWindowSpec spec) {
     final total = _assets.length;
     final double hPad = spec.isTabletDevice ? spec.horizontalPadding : 12.0;
-    return Container(
-      key: const Key('today_scan_vision_progress'),
-      margin: EdgeInsets.fromLTRB(hPad, 4, hPad, 4),
-      padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 8),
+    return AppResponsiveStage(
+      spec: spec,
+      horizontalPadding: hPad,
+      topPadding: 4,
+      bottomPadding: 4,
+      child: Container(
+        key: const Key('today_scan_vision_progress'),
+        padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 8),
       decoration: BoxDecoration(
         color: widget.theme.paperFrameBg,
         borderRadius: BorderRadius.circular(14),
@@ -1045,14 +1072,18 @@ class _TodayCaptureScanPageState extends State<TodayCaptureScanPage>
           ),
         ],
       ),
+      ),
     );
   }
 
   Widget _buildCategoryBar(AppWindowSpec spec) {
     final tabs = _buildCategoryTabs();
     final double hPad = spec.isTabletDevice ? spec.horizontalPadding : 12.0;
-    return Padding(
-      padding: EdgeInsets.fromLTRB(hPad, 4, hPad, 6),
+    return AppResponsiveStage(
+      spec: spec,
+      horizontalPadding: hPad,
+      topPadding: 4,
+      bottomPadding: 6,
       child: SingleChildScrollView(
         scrollDirection: Axis.horizontal,
         child: Row(
@@ -1080,14 +1111,12 @@ class _TodayCaptureScanPageState extends State<TodayCaptureScanPage>
     final allSelected =
         visible.isNotEmpty &&
         visible.every((asset) => _selectedAssetsById.containsKey(asset.id));
-    final double hPad = spec.isTabletDevice ? spec.horizontalPadding : 14.0;
-    return Padding(
-      padding: EdgeInsets.fromLTRB(
-        hPad,
-        2,
-        spec.isTabletDevice ? hPad : 12.0,
-        6,
-      ),
+    final double hPad = spec.isTabletDevice ? spec.horizontalPadding : 12.0;
+    return AppResponsiveStage(
+      spec: spec,
+      horizontalPadding: hPad,
+      topPadding: 2,
+      bottomPadding: 6,
       child: Row(
         children: <Widget>[
           Expanded(
@@ -1594,22 +1623,21 @@ class _TodayCaptureScanPageState extends State<TodayCaptureScanPage>
     final targetAlbum = _resolvedTargetAlbum;
     final selectedCount = _selectedIds.length;
     final canImport = selectedCount > 0 && !_importing;
-    final double hPad = spec.isTabletDevice ? spec.horizontalPadding : 14.0;
+    final double hPad = spec.isTabletDevice ? spec.horizontalPadding : 12.0;
 
     return Container(
-      padding: EdgeInsets.fromLTRB(
-        hPad,
-        compactBar ? 6 : 10,
-        hPad,
-        compactBar ? 6 : 12,
-      ),
       decoration: BoxDecoration(
         color: widget.theme.paperFrameBg,
         border: Border(
           top: BorderSide(color: widget.theme.cardBorderColor, width: 0.6),
         ),
       ),
-      child: Row(
+      child: AppResponsiveStage(
+        spec: spec,
+        horizontalPadding: hPad,
+        topPadding: compactBar ? 6 : 10,
+        bottomPadding: compactBar ? 6 : 12,
+        child: Row(
         children: <Widget>[
           Expanded(
             child: SpringPressable(
@@ -1696,6 +1724,7 @@ class _TodayCaptureScanPageState extends State<TodayCaptureScanPage>
             ),
           ),
         ],
+      ),
       ),
     );
   }

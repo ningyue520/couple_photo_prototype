@@ -501,8 +501,10 @@ class _LiquidPulloutMenuState extends State<LiquidPulloutMenu> {
 
   late final _SpringCurve _openCurve = _SpringCurve(_pulloutSpring);
   static const _SuctionReverseCurve _reverseCurve = _SuctionReverseCurve();
+  final ScrollController _scrollController = ScrollController();
   final GlobalKey _measuredContentKey = GlobalKey();
   double? _measuredCardHeight;
+  bool _showBottomScrollFade = false;
   Size? _initialViewportSize;
   bool _resizeDismissScheduled = false;
   bool _actionDispatched = false;
@@ -510,7 +512,25 @@ class _LiquidPulloutMenuState extends State<LiquidPulloutMenu> {
   @override
   void initState() {
     super.initState();
+    _scrollController.addListener(_updateBottomScrollFade);
     _scheduleMeasureContentHeight();
+  }
+
+  @override
+  void dispose() {
+    _scrollController.removeListener(_updateBottomScrollFade);
+    _scrollController.dispose();
+    super.dispose();
+  }
+
+  void _updateBottomScrollFade() {
+    if (!mounted || !_scrollController.hasClients) return;
+    final ScrollPosition pos = _scrollController.position;
+    final bool hasMoreBelow =
+        pos.maxScrollExtent > 2.0 && pos.pixels < pos.maxScrollExtent - 2.0;
+    if (hasMoreBelow != _showBottomScrollFade) {
+      setState(() => _showBottomScrollFade = hasMoreBelow);
+    }
   }
 
   @override
@@ -535,6 +555,7 @@ class _LiquidPulloutMenuState extends State<LiquidPulloutMenu> {
           setState(() => _measuredCardHeight = h);
         }
       }
+      _updateBottomScrollFade();
     });
   }
 
@@ -658,6 +679,12 @@ class _LiquidPulloutMenuState extends State<LiquidPulloutMenu> {
       targetCardHeight,
     );
 
+    final bool hasOverflowEstimate =
+        (_measuredCardHeight ?? estimatedHeight) > geo.maxCardHeight + 2.0;
+    final bool effectiveShowScrollFade = _scrollController.hasClients
+        ? _showBottomScrollFade
+        : hasOverflowEstimate;
+
     final Widget menuScrollContent = Material(
       type: MaterialType.transparency,
       child: ConstrainedBox(
@@ -666,49 +693,90 @@ class _LiquidPulloutMenuState extends State<LiquidPulloutMenu> {
           maxWidth: geo.cardWidth,
           maxHeight: geo.maxCardHeight,
         ),
-        child: SingleChildScrollView(
-          key: const Key('liquid_pullout_menu_scroll_view'),
-          physics: const BouncingScrollPhysics(
-            parent: AlwaysScrollableScrollPhysics(),
-          ),
-          child: Padding(
-            key: _measuredContentKey,
-            padding: const EdgeInsets.symmetric(vertical: 6.0),
-            child: Column(
-              mainAxisSize: MainAxisSize.min,
-              crossAxisAlignment: CrossAxisAlignment.stretch,
-              children: <Widget>[
-                for (final LiquidPulloutMenuAction action in primaryActions)
-                  _LiquidMenuActionRow(
-                    action: action,
-                    theme: theme,
-                    compact: false,
-                    onPressed: () => _handleActionTap(action),
+        child: Stack(
+          children: <Widget>[
+            NotificationListener<ScrollMetricsNotification>(
+              onNotification: (_) {
+                _updateBottomScrollFade();
+                return false;
+              },
+              child: SingleChildScrollView(
+                key: const Key('liquid_pullout_menu_scroll_view'),
+                controller: _scrollController,
+                physics: const BouncingScrollPhysics(
+                  parent: AlwaysScrollableScrollPhysics(),
+                ),
+                child: Padding(
+                  key: _measuredContentKey,
+                  padding: const EdgeInsets.symmetric(vertical: 6.0),
+                  child: Column(
+                    mainAxisSize: MainAxisSize.min,
+                    crossAxisAlignment: CrossAxisAlignment.stretch,
+                    children: <Widget>[
+                      for (final LiquidPulloutMenuAction action
+                          in primaryActions)
+                        _LiquidMenuActionRow(
+                          action: action,
+                          theme: theme,
+                          compact: false,
+                          onPressed: () => _handleActionTap(action),
+                        ),
+                      if (primaryActions.isNotEmpty &&
+                          secondaryActions.isNotEmpty) ...<Widget>[
+                        Padding(
+                          key: const Key('liquid_pullout_menu_divider'),
+                          padding: const EdgeInsets.symmetric(
+                            horizontal: 14.0,
+                            vertical: 4.0,
+                          ),
+                          child: Container(
+                            height: 0.6,
+                            color: theme.dividerColor,
+                          ),
+                        ),
+                      ],
+                      for (final LiquidPulloutMenuAction action
+                          in secondaryActions)
+                        _LiquidMenuActionRow(
+                          action: action,
+                          theme: theme,
+                          compact: true,
+                          onPressed: () => _handleActionTap(action),
+                        ),
+                    ],
                   ),
-                if (primaryActions.isNotEmpty &&
-                    secondaryActions.isNotEmpty) ...<Widget>[
-                  Padding(
-                    key: const Key('liquid_pullout_menu_divider'),
-                    padding: const EdgeInsets.symmetric(
-                      horizontal: 14.0,
-                      vertical: 4.0,
-                    ),
-                    child: Container(
-                      height: 0.6,
-                      color: theme.dividerColor,
-                    ),
-                  ),
-                ],
-                for (final LiquidPulloutMenuAction action in secondaryActions)
-                  _LiquidMenuActionRow(
-                    action: action,
-                    theme: theme,
-                    compact: true,
-                    onPressed: () => _handleActionTap(action),
-                  ),
-              ],
+                ),
+              ),
             ),
-          ),
+            // 列表溢出时的 14dp 底部柔雾渐隐滚动暗示（滚到底部自动消隐，绝不遮挡点击）
+            Positioned(
+              left: 0,
+              right: 0,
+              bottom: 0,
+              height: 14.0,
+              child: IgnorePointer(
+                child: AnimatedOpacity(
+                  key: const Key('liquid_pullout_menu_scroll_fade'),
+                  opacity: effectiveShowScrollFade ? 1.0 : 0.0,
+                  duration: reduceMotion
+                      ? Duration.zero
+                      : const Duration(milliseconds: 160),
+                  child: DecoratedBox(
+                    decoration: BoxDecoration(
+                      gradient: LinearGradient(
+                        begin: Alignment.topCenter,
+                        end: Alignment.bottomCenter,
+                        colors: <Color>[
+                          surfaceFill.withValues(alpha: 0.0),
+                          surfaceFill.withValues(alpha: 0.96),
+                        ],
+                      ),
+                    ),
+                  ),
+                ),
+              ),
+            ),
+          ],
         ),
       ),
     );

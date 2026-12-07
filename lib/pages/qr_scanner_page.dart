@@ -1545,7 +1545,10 @@ class _ManualQrPayloadInputBodyState extends State<_ManualQrPayloadInputBody> {
               decoration: InputDecoration(
                 isDense: true,
                 border: InputBorder.none,
-                hintText: '粘贴 withyou://... 或 JSON 连接载荷',
+                enabledBorder: InputBorder.none,
+                focusedBorder: InputBorder.none,
+                disabledBorder: InputBorder.none,
+                hintText: '粘贴伴侣发来的邀请码或连接口令',
                 hintStyle: ThemeTypography.metaStyle(
                   color: theme.textSecondary.withValues(alpha: 0.7),
                   fontSize: 12.5,

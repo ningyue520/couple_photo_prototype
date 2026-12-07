@@ -1061,8 +1061,10 @@ class _HomeHorizontalAlbumCardState extends State<HomeHorizontalAlbumCard> {
                           Row(
                             children: <Widget>[
                               if (hasCategory) ...<Widget>[
-                                Flexible(
-                                  flex: 2,
+                                ConstrainedBox(
+                                  constraints: const BoxConstraints(
+                                    maxWidth: 96,
+                                  ),
                                   child: Container(
                                     padding: const EdgeInsets.symmetric(
                                       horizontal: 7,
@@ -1091,7 +1093,6 @@ class _HomeHorizontalAlbumCardState extends State<HomeHorizontalAlbumCard> {
                                 const SizedBox(width: 6),
                               ],
                               Expanded(
-                                flex: 3,
                                 child: Text(
                                   album.date,
                                   maxLines: 1,

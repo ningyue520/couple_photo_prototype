@@ -2963,7 +2963,14 @@ class _HomeMomentsTabState extends State<HomeMomentsTab> {
                                   ),
                                   decoration: BoxDecoration(
                                     borderRadius: BorderRadius.circular(5),
-                                    color: const Color(0xB81E1B18),
+                                    color: theme.pack.opticalShadowInk
+                                        .withValues(alpha: 0.44),
+                                    border: Border.all(
+                                      color: Colors.white.withValues(
+                                        alpha: 0.20,
+                                      ),
+                                      width: 0.5,
+                                    ),
                                   ),
                                   child: const Text(
                                     'LIVE',

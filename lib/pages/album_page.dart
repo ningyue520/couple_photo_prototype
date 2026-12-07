@@ -220,6 +220,7 @@ class _AlbumPageState extends State<AlbumPage> {
   bool _isSelecting = false;
   bool _isReordering = false;
   bool _isTrashBusy = false;
+  bool _deleteFlowBusy = false;
   bool _isVaultBusy = false;
   bool _importFlowBusy = false;
   bool _pickingAudio = false;
@@ -2192,6 +2193,19 @@ class _AlbumPageState extends State<AlbumPage> {
     AlbumModel album,
     AdaptivePhotoTheme theme,
   ) async {
+    if (_deleteFlowBusy || _isTrashBusy || _selectedPhotoIds.isEmpty) return;
+    _deleteFlowBusy = true;
+    try {
+      await _deleteSelectedPhotosLocked(album, theme);
+    } finally {
+      _deleteFlowBusy = false;
+    }
+  }
+
+  Future<void> _deleteSelectedPhotosLocked(
+    AlbumModel album,
+    AdaptivePhotoTheme theme,
+  ) async {
     if (_selectedPhotoIds.isEmpty) return;
     if (!_guardCuratorMutation(
       album,
@@ -3493,8 +3507,10 @@ class _AlbumPageState extends State<AlbumPage> {
                         Row(
                           children: <Widget>[
                             if (album.category.trim().isNotEmpty) ...<Widget>[
-                              Flexible(
-                                flex: 2,
+                              ConstrainedBox(
+                                constraints: const BoxConstraints(
+                                  maxWidth: 116,
+                                ),
                                 child: Container(
                                   padding: EdgeInsets.symmetric(
                                     horizontal: isCompactHeight ? 8 : 9,
@@ -3502,7 +3518,8 @@ class _AlbumPageState extends State<AlbumPage> {
                                   ),
                                   decoration: BoxDecoration(
                                     borderRadius: BorderRadius.circular(999),
-                                    color: const Color(0xCC2B2622),
+                                    color: theme.pack.opticalShadowInk
+                                        .withValues(alpha: 0.42),
                                     border: Border.all(
                                       color: Colors.white.withValues(
                                         alpha: 0.24,
@@ -3525,7 +3542,6 @@ class _AlbumPageState extends State<AlbumPage> {
                               const SizedBox(width: 8),
                             ],
                             Expanded(
-                              flex: 3,
                               child: Text(
                                 _displayCoverDateAndLabel(album),
                                 maxLines: 1,

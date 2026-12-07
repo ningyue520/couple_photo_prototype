@@ -788,7 +788,7 @@ class _MemorySearchSheetBodyState extends State<_MemorySearchSheetBody> {
     final Widget inputField = ConstrainedBox(
       constraints: BoxConstraints(minHeight: isWide ? 40 : 44),
       child: Container(
-        padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 6),
+        padding: const EdgeInsets.symmetric(horizontal: 13, vertical: 8),
         decoration: BoxDecoration(
           borderRadius: BorderRadius.circular(999),
           color: isWide ? theme.pack.glassFillElevated : theme.surfaceSecondary,
@@ -823,12 +823,15 @@ class _MemorySearchSheetBodyState extends State<_MemorySearchSheetBody> {
                 cursorColor: theme.accent,
                 decoration: InputDecoration(
                   isDense: true,
-                  contentPadding: const EdgeInsets.symmetric(vertical: 2),
+                  contentPadding: EdgeInsets.zero,
                   border: InputBorder.none,
-                  hintText: '搜地点、拼音(如 dali/dl)、心情或悄悄话…',
+                  enabledBorder: InputBorder.none,
+                  focusedBorder: InputBorder.none,
+                  disabledBorder: InputBorder.none,
+                  hintText: '搜索地点、拼音或心情…',
                   hintStyle: ThemeTypography.editorialCaptionStyle(
-                    color: theme.textSecondary.withValues(alpha: 0.72),
-                    fontSize: 12.8,
+                    color: theme.textSecondary.withValues(alpha: 0.74),
+                    fontSize: 13.0,
                     height: 1.25,
                   ),
                 ),
@@ -1210,79 +1213,81 @@ class _MemorySearchSheetBodyState extends State<_MemorySearchSheetBody> {
     final selectedCount = selectedTone == null
         ? 0
         : (_cachedColorToneCounts[selectedTone] ?? 0);
+    final double dotTargetSize = isWide ? 36.0 : 34.0;
 
-    final Widget dotsStrip = SingleChildScrollView(
+    final Widget dotsRow = Row(
       key: const Key('search_color_tone_strip'),
-      scrollDirection: Axis.horizontal,
-      physics: const BouncingScrollPhysics(),
-      child: Row(
-        children: <Widget>[
-          for (var i = 0; i < PhotoColorTone.values.length; i++) ...<Widget>[
-            if (i > 0) SizedBox(width: isCompactPhone ? 7 : 10),
-            _buildColorToneDot(
-              tone: PhotoColorTone.values[i],
-              selected: selectedTone == PhotoColorTone.values[i],
-              theme: theme,
-              duration: duration,
-            ),
-          ],
-        ],
-      ),
+      mainAxisAlignment: MainAxisAlignment.spaceBetween,
+      children: <Widget>[
+        for (final tone in PhotoColorTone.values)
+          _buildColorToneDot(
+            tone: tone,
+            selected: selectedTone == tone,
+            theme: theme,
+            duration: duration,
+            targetSize: dotTargetSize,
+          ),
+      ],
     );
 
-    return OpticalSurfaceCard(
-      theme: theme,
-      borderRadius: 14,
-      compact: true,
-      suppressShadow: true,
-      borderWidth: 0.6,
-      color: theme.surfaceSecondary.withValues(
-        alpha: theme.isLight ? 0.62 : 0.72,
-      ),
-      padding: EdgeInsets.symmetric(
-        horizontal: isCompactPhone ? 10 : 14,
-        vertical: isCompactPhone ? 4 : 6,
-      ),
-      child: Row(
-        children: <Widget>[
-          Text(
-            isWide ? '按主色调寻影' : '色调',
-            style: ThemeTypography.editorialCaptionStyle(
-              color: theme.textSecondary,
-              fontSize: isCompactPhone ? 10.8 : 11.6,
-              fontWeight: FontWeight.w500,
-            ),
+    final Widget headerRow = Row(
+      children: <Widget>[
+        Text(
+          isWide ? '按主色调寻影' : '色调',
+          style: ThemeTypography.editorialCaptionStyle(
+            color: theme.textSecondary,
+            fontSize: isCompactPhone ? 11.2 : 12.0,
+            fontWeight: FontWeight.w500,
           ),
-          SizedBox(width: isCompactPhone ? 8 : 12),
-          Expanded(child: dotsStrip),
-          if (isWide || selectedTone != null) ...<Widget>[
-            SizedBox(width: isCompactPhone ? 6 : 10),
-            Flexible(
-              flex: 0,
+        ),
+        const SizedBox(width: 8),
+        Expanded(
+          child: Align(
+            alignment: Alignment.centerRight,
+            child: (selectedTone != null || isWide)
+                ? Text(
+                    selectedTone != null
+                        ? '${selectedTone.label} · $selectedCount 帧'
+                        : '7 色莫兰迪',
+                    maxLines: 1,
+                    overflow: TextOverflow.ellipsis,
+                    textAlign: TextAlign.end,
+                    style: ThemeTypography.monoMetaStyle(
+                      color: selectedTone != null
+                          ? theme.accent
+                          : theme.textSecondary.withValues(alpha: 0.72),
+                      fontSize: isCompactPhone ? 10.6 : 11.2,
+                      fontWeight: selectedTone != null
+                          ? FontWeight.w600
+                          : FontWeight.w400,
+                    ),
+                  )
+                : const SizedBox.shrink(),
+          ),
+        ),
+      ],
+    );
+
+    return Padding(
+      padding: EdgeInsets.symmetric(
+        horizontal: isWide ? 2 : 0,
+        vertical: isCompactPhone ? 2 : 4,
+      ),
+      child: Column(
+        mainAxisSize: MainAxisSize.min,
+        crossAxisAlignment: CrossAxisAlignment.stretch,
+        children: <Widget>[
+          headerRow,
+          SizedBox(height: isCompactPhone ? 4 : 6),
+          if (isWide)
+            Center(
               child: ConstrainedBox(
-                constraints: BoxConstraints(
-                  maxWidth: isCompactPhone ? 86 : 168,
-                ),
-                child: Text(
-                  selectedTone != null
-                      ? '${selectedTone.label} · $selectedCount 帧'
-                      : '7 色莫兰迪',
-                  maxLines: 1,
-                  overflow: TextOverflow.ellipsis,
-                  textAlign: TextAlign.end,
-                  style: ThemeTypography.monoMetaStyle(
-                    color: selectedTone != null
-                        ? theme.accent
-                        : theme.textSecondary.withValues(alpha: 0.76),
-                    fontSize: isCompactPhone ? 10.2 : 11.0,
-                    fontWeight: selectedTone != null
-                        ? FontWeight.w600
-                        : FontWeight.w400,
-                  ),
-                ),
+                constraints: const BoxConstraints(maxWidth: 420),
+                child: dotsRow,
               ),
-            ),
-          ],
+            )
+          else
+            dotsRow,
         ],
       ),
     );
@@ -1293,6 +1298,7 @@ class _MemorySearchSheetBodyState extends State<_MemorySearchSheetBody> {
     required bool selected,
     required AdaptivePhotoTheme theme,
     required Duration duration,
+    required double targetSize,
   }) {
     final isLightSwatch = tone == PhotoColorTone.snowWhite;
     return Semantics(
@@ -1306,15 +1312,15 @@ class _MemorySearchSheetBodyState extends State<_MemorySearchSheetBody> {
         child: Tooltip(
           message: tone.label,
           child: SizedBox(
-            width: 32,
-            height: 32,
+            width: targetSize,
+            height: targetSize,
             child: Center(
               child: AnimatedContainer(
                 duration: duration,
                 curve: AppMotion.switchCurve,
-                width: selected ? 28 : 24,
-                height: selected ? 28 : 24,
-                padding: EdgeInsets.all(selected ? 2.5 : 0),
+                width: selected ? 26 : 22,
+                height: selected ? 26 : 22,
+                padding: EdgeInsets.all(selected ? 2.4 : 0),
                 decoration: BoxDecoration(
                   shape: BoxShape.circle,
                   border: Border.all(
@@ -1323,7 +1329,7 @@ class _MemorySearchSheetBodyState extends State<_MemorySearchSheetBody> {
                         : (isLightSwatch
                               ? theme.cardBorderColor
                               : Colors.transparent),
-                    width: selected ? 1.6 : 0.8,
+                    width: selected ? 1.5 : 0.7,
                   ),
                 ),
                 child: DecoratedBox(
@@ -1334,13 +1340,13 @@ class _MemorySearchSheetBodyState extends State<_MemorySearchSheetBody> {
                       color: theme.textPrimary.withValues(
                         alpha: isLightSwatch ? 0.18 : 0.10,
                       ),
-                      width: 0.6,
+                      width: 0.5,
                     ),
                   ),
                   child: selected
                       ? Icon(
                           Icons.check_rounded,
-                          size: 13,
+                          size: 12.5,
                           color: isLightSwatch
                               ? const Color(0xFF2F2A26)
                               : Colors.white,
@@ -1405,6 +1411,7 @@ class _MemorySearchSheetBodyState extends State<_MemorySearchSheetBody> {
                             builder: (_) => MotionMomentsPage(
                               libraryStore: widget.libraryStore,
                               interactionStore: widget.interactionStore,
+                              coupleSpaceStore: widget.coupleSpaceStore,
                             ),
                           ),
                         );
@@ -1439,6 +1446,7 @@ class _MemorySearchSheetBodyState extends State<_MemorySearchSheetBody> {
                       libraryStore: widget.libraryStore,
                       interactionStore: widget.interactionStore,
                       category: item.category,
+                      coupleSpaceStore: widget.coupleSpaceStore,
                     );
                   },
                   borderRadius: 16,
@@ -1480,6 +1488,10 @@ class _MemorySearchSheetBodyState extends State<_MemorySearchSheetBody> {
                       borderRadius: 999,
                       compact: true,
                       suppressShadow: true,
+                      borderWidth: 0.5,
+                      color: theme.surfaceSecondary.withValues(
+                        alpha: theme.isLight ? 0.56 : 0.48,
+                      ),
                       padding: const EdgeInsets.symmetric(
                         horizontal: 13,
                         vertical: 6.5,
@@ -1543,14 +1555,17 @@ class _MemorySearchSheetBodyState extends State<_MemorySearchSheetBody> {
               errorBuilder: (_, _, _) =>
                   ColoredBox(color: theme.surfaceSecondary),
             ),
-            const IgnorePointer(
+            IgnorePointer(
               child: DecoratedBox(
                 decoration: BoxDecoration(
                   gradient: LinearGradient(
                     begin: Alignment.topCenter,
                     end: Alignment.bottomCenter,
-                    stops: <double>[0.35, 1.0],
-                    colors: <Color>[Color(0x001E1B18), Color(0xB81E1B18)],
+                    stops: const <double>[0.38, 1.0],
+                    colors: <Color>[
+                      theme.pack.opticalShadowInk.withValues(alpha: 0.0),
+                      theme.pack.opticalShadowInk.withValues(alpha: 0.62),
+                    ],
                   ),
                 ),
               ),
@@ -1561,12 +1576,16 @@ class _MemorySearchSheetBodyState extends State<_MemorySearchSheetBody> {
                 left: 6,
                 child: Container(
                   padding: const EdgeInsets.symmetric(
-                    horizontal: 5,
+                    horizontal: 5.5,
                     vertical: 2,
                   ),
                   decoration: BoxDecoration(
                     borderRadius: BorderRadius.circular(6),
-                    color: const Color(0x991E1B18),
+                    color: theme.pack.opticalShadowInk.withValues(alpha: 0.46),
+                    border: Border.all(
+                      color: Colors.white.withValues(alpha: 0.20),
+                      width: 0.5,
+                    ),
                   ),
                   child: Text(
                     badge,
@@ -1728,7 +1747,13 @@ class _TabletSearchPhotoCard extends StatelessWidget {
                               ),
                               decoration: BoxDecoration(
                                 borderRadius: BorderRadius.circular(6),
-                                color: const Color(0x9E1E1B18),
+                                color: theme.pack.opticalShadowInk.withValues(
+                                  alpha: 0.46,
+                                ),
+                                border: Border.all(
+                                  color: Colors.white.withValues(alpha: 0.20),
+                                  width: 0.5,
+                                ),
                               ),
                               child: Text(
                                 motionBadge,
@@ -1743,9 +1768,15 @@ class _TabletSearchPhotoCard extends StatelessWidget {
                             if (motionBadge != null) const SizedBox(width: 4),
                             Container(
                               padding: const EdgeInsets.all(3.5),
-                              decoration: const BoxDecoration(
+                              decoration: BoxDecoration(
                                 shape: BoxShape.circle,
-                                color: Color(0x9E1E1B18),
+                                color: theme.pack.opticalShadowInk.withValues(
+                                  alpha: 0.46,
+                                ),
+                                border: Border.all(
+                                  color: Colors.white.withValues(alpha: 0.20),
+                                  width: 0.5,
+                                ),
                               ),
                               child: const Icon(
                                 Icons.graphic_eq_rounded,

@@ -765,49 +765,52 @@ class _YearCoverCard extends StatelessWidget {
                   crossAxisAlignment: CrossAxisAlignment.baseline,
                   textBaseline: TextBaseline.alphabetic,
                   children: <Widget>[
-                    Flexible(
-                      child: FittedBox(
-                        fit: BoxFit.scaleDown,
+                    Expanded(
+                      child: Align(
                         alignment: Alignment.centerLeft,
-                        child: Text(
-                          group.yearLabel,
-                          maxLines: 1,
-                          softWrap: false,
-                          style: ThemeTypography.displayNumeralStyle(
-                            color: theme.textPrimary,
-                            fontSize: compactLandscape
-                                ? 24.0
-                                : (narrow ? 32.0 : 38.0),
-                            letterSpacing: -0.8,
-                            fontWeight: FontWeight.w600,
+                        child: FittedBox(
+                          fit: BoxFit.scaleDown,
+                          alignment: Alignment.centerLeft,
+                          child: Text(
+                            group.yearLabel,
+                            maxLines: 1,
+                            softWrap: false,
+                            style: ThemeTypography.displayNumeralStyle(
+                              color: theme.textPrimary,
+                              fontSize: compactLandscape
+                                  ? 24.0
+                                  : (narrow ? 32.0 : 38.0),
+                              letterSpacing: -0.8,
+                              fontWeight: FontWeight.w600,
+                            ),
                           ),
                         ),
                       ),
                     ),
                     const SizedBox(width: 10),
-                    Expanded(
-                      child: Align(
-                        alignment: Alignment.centerRight,
-                        child: Container(
-                          padding: const EdgeInsets.symmetric(
-                            horizontal: 10,
-                            vertical: 4,
+                    ConstrainedBox(
+                      constraints: BoxConstraints(
+                        maxWidth: narrow ? 136 : 172,
+                      ),
+                      child: Container(
+                        padding: const EdgeInsets.symmetric(
+                          horizontal: 10,
+                          vertical: 4,
+                        ),
+                        decoration: BoxDecoration(
+                          borderRadius: BorderRadius.circular(999),
+                          color: theme.surfaceSecondary.withValues(
+                            alpha: theme.isLight ? 0.78 : 0.64,
                           ),
-                          decoration: BoxDecoration(
-                            borderRadius: BorderRadius.circular(999),
-                            color: theme.surfaceSecondary.withValues(
-                              alpha: theme.isLight ? 0.78 : 0.64,
-                            ),
-                          ),
-                          child: Text(
-                            statsText,
-                            maxLines: 1,
-                            overflow: TextOverflow.ellipsis,
-                            style: ThemeTypography.monoMetaStyle(
-                              color: theme.textSecondary,
-                              fontSize: narrow ? 10.8 : 11.5,
-                              fontWeight: FontWeight.w500,
-                            ),
+                        ),
+                        child: Text(
+                          statsText,
+                          maxLines: 1,
+                          overflow: TextOverflow.ellipsis,
+                          style: ThemeTypography.monoMetaStyle(
+                            color: theme.textSecondary,
+                            fontSize: narrow ? 10.8 : 11.5,
+                            fontWeight: FontWeight.w500,
                           ),
                         ),
                       ),

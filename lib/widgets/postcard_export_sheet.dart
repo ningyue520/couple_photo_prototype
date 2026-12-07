@@ -14,6 +14,7 @@ import '../theme/app_theme.dart';
 import '../theme/theme_typography.dart';
 import '../utils/couple_label_parser.dart';
 import '../utils/image_providers.dart';
+import 'app_responsive_stage.dart';
 import 'gallery_modal_sheet.dart';
 import 'glass_toast.dart';
 import 'spring_pressable.dart';
@@ -326,100 +327,127 @@ class _PostcardExportSheetBodyState extends State<_PostcardExportSheetBody> {
               ),
             ],
           ),
-              // 版式分段切换 + 悄悄话开关
-              Row(
-                children: <Widget>[
-                  Expanded(
-                    child: Container(
-                      padding: const EdgeInsets.all(3),
-                      decoration: BoxDecoration(
-                        borderRadius: BorderRadius.circular(999),
-                        color: theme.cardSurfaceBg,
-                        border: Border.all(color: theme.cardBorderColor),
-                      ),
-                      child: Row(
-                        children: PostcardStyle.values
-                            .map((style) {
-                              final active = _style == style;
-                              return Expanded(
-                                child: GestureDetector(
-                                  onTap: () {
-                                    if (!_exporting && _style != style) {
-                                      V3HapticsBridge.trigger('light_tap');
-                                      setState(() => _style = style);
-                                    }
-                                  },
-                                  child: AnimatedContainer(
-                                    duration: AppMotion.reduceMotionOf(context)
-                                        ? Duration.zero
-                                        : AppMotion.quickSwitch,
-                                    curve: AppMotion.switchCurve,
-                                    padding: const EdgeInsets.symmetric(
-                                      vertical: 7,
-                                    ),
-                                    decoration: BoxDecoration(
-                                      borderRadius: BorderRadius.circular(999),
-                                      color: active
-                                          ? theme.controlActiveBg
-                                          : Colors.transparent,
-                                    ),
-                                    alignment: Alignment.center,
-                                    child: Text(
-                                      style.label,
-                                      maxLines: 1,
-                                      overflow: TextOverflow.ellipsis,
-                                      style: ThemeTypography.metaStyle(
-                                        fontSize: 12.5,
-                                        fontWeight: active
-                                            ? FontWeight.w600
-                                            : FontWeight.w400,
-                                        color: active
-                                            ? theme.controlActiveFg
-                                            : theme.textPrimary,
+              // 版式分段切换 + 悄悄话开关（320dp 极窄屏大字限幅与紧凑内边距防截断）
+              clampResponsiveTextScale(
+                context: context,
+                maxScale: 1.15,
+                child: Builder(
+                  builder: (innerCtx) {
+                    final bool narrowSheet =
+                        MediaQuery.sizeOf(innerCtx).width <= 350.0;
+                    return Row(
+                      children: <Widget>[
+                        Expanded(
+                          child: Container(
+                            padding: const EdgeInsets.all(3),
+                            decoration: BoxDecoration(
+                              borderRadius: BorderRadius.circular(999),
+                              color: theme.cardSurfaceBg,
+                              border: Border.all(color: theme.cardBorderColor),
+                            ),
+                            child: Row(
+                              children: PostcardStyle.values
+                                  .map((style) {
+                                    final active = _style == style;
+                                    return Expanded(
+                                      child: GestureDetector(
+                                        onTap: () {
+                                          if (!_exporting && _style != style) {
+                                            V3HapticsBridge.trigger(
+                                              'light_tap',
+                                            );
+                                            setState(() => _style = style);
+                                          }
+                                        },
+                                        child: AnimatedContainer(
+                                          duration: AppMotion.reduceMotionOf(
+                                            innerCtx,
+                                          )
+                                              ? Duration.zero
+                                              : AppMotion.quickSwitch,
+                                          curve: AppMotion.switchCurve,
+                                          padding: EdgeInsets.symmetric(
+                                            horizontal: narrowSheet ? 4 : 6,
+                                            vertical: 7,
+                                          ),
+                                          decoration: BoxDecoration(
+                                            borderRadius:
+                                                BorderRadius.circular(999),
+                                            color: active
+                                                ? theme.controlActiveBg
+                                                : Colors.transparent,
+                                          ),
+                                          alignment: Alignment.center,
+                                          child: FittedBox(
+                                            fit: BoxFit.scaleDown,
+                                            child: Text(
+                                              style.label,
+                                              maxLines: 1,
+                                              softWrap: false,
+                                              style: ThemeTypography.metaStyle(
+                                                fontSize: narrowSheet
+                                                    ? 11.6
+                                                    : 12.5,
+                                                fontWeight: active
+                                                    ? FontWeight.w600
+                                                    : FontWeight.w400,
+                                                color: active
+                                                    ? theme.controlActiveFg
+                                                    : theme.textPrimary,
+                                              ),
+                                            ),
+                                          ),
+                                        ),
                                       ),
-                                    ),
-                                  ),
-                                ),
-                              );
-                            })
-                            .toList(growable: false),
-                      ),
-                    ),
-                  ),
-                  if (whispers.isNotEmpty) ...<Widget>[
-                    const SizedBox(width: 8),
-                    GestureDetector(
-                      onTap: () {
-                        if (_exporting) return;
-                        V3HapticsBridge.trigger('light_tap');
-                        setState(() => _includeWhispers = !_includeWhispers);
-                      },
-                      child: Container(
-                        padding: const EdgeInsets.symmetric(
-                          horizontal: 11,
-                          vertical: 8,
-                        ),
-                        decoration: BoxDecoration(
-                          borderRadius: BorderRadius.circular(999),
-                          color: _includeWhispers
-                              ? theme.controlActiveBg
-                              : theme.cardSurfaceBg,
-                          border: Border.all(color: theme.cardBorderColor),
-                        ),
-                        child: Text(
-                          '悄悄话',
-                          style: ThemeTypography.metaStyle(
-                            fontSize: 12,
-                            fontWeight: FontWeight.w500,
-                            color: _includeWhispers
-                                ? theme.controlActiveFg
-                                : theme.textSecondary,
+                                    );
+                                  })
+                                  .toList(growable: false),
+                            ),
                           ),
                         ),
-                      ),
-                    ),
-                  ],
-                ],
+                        if (whispers.isNotEmpty) ...<Widget>[
+                          SizedBox(width: narrowSheet ? 6 : 8),
+                          GestureDetector(
+                            onTap: () {
+                              if (_exporting) return;
+                              V3HapticsBridge.trigger('light_tap');
+                              setState(
+                                () => _includeWhispers = !_includeWhispers,
+                              );
+                            },
+                            child: Container(
+                              padding: EdgeInsets.symmetric(
+                                horizontal: narrowSheet ? 9 : 11,
+                                vertical: 8,
+                              ),
+                              decoration: BoxDecoration(
+                                borderRadius: BorderRadius.circular(999),
+                                color: _includeWhispers
+                                    ? theme.controlActiveBg
+                                    : theme.cardSurfaceBg,
+                                border: Border.all(
+                                  color: theme.cardBorderColor,
+                                ),
+                              ),
+                              child: Text(
+                                '悄悄话',
+                                maxLines: 1,
+                                softWrap: false,
+                                style: ThemeTypography.metaStyle(
+                                  fontSize: narrowSheet ? 11.4 : 12,
+                                  fontWeight: FontWeight.w500,
+                                  color: _includeWhispers
+                                      ? theme.controlActiveFg
+                                      : theme.textSecondary,
+                                ),
+                              ),
+                            ),
+                          ),
+                        ],
+                      ],
+                    );
+                  },
+                ),
               ),
               const SizedBox(height: 14),
               // 明信片 3:4 画布预览（展示用外阴影/圆角置放于 RepaintBoundary 外部展示台，
@@ -932,7 +960,8 @@ class _EditorialFilmPostcardCanvas extends StatelessWidget {
                 ),
               ),
               const SizedBox(width: 8),
-              Flexible(
+              ConstrainedBox(
+                constraints: const BoxConstraints(maxWidth: 118),
                 child: Text(
                   bottomRightMeta,
                   maxLines: 1,

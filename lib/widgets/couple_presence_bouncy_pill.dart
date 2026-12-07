@@ -1758,24 +1758,20 @@ class _IslandPalette {
   final Color onlineDotColor;
 
   /// 6 套 `GalleryThemePack` 亮暗全适配：
-  /// - 亮色主题：高定「暖炭深墨悬浮岛」（与 `mockup_9` 100% 同源高级感）；
-  /// - 暗色主题：抬升一层微亮暖/冷灰浮岛（`glassFillElevated` + 柔描边，绝不糊黑）。
+  /// - 亮色与暗色主题统一消费 `glassFillElevated` 柔光浮卡体系，告别奶白画布上生硬重黑块。
   factory _IslandPalette.fromTheme(AdaptivePhotoTheme theme) {
     if (theme.isLight) {
-      final Color bg = theme.controlActiveBg;
-      final Color fg = theme.controlActiveFg;
       return _IslandPalette(
-        background: bg,
-        primaryText: fg,
-        secondaryText: fg.withValues(alpha: 0.66),
-        borderColor: fg.withValues(alpha: 0.14),
-        dividerColor: fg.withValues(alpha: 0.12),
-        ctaBg: fg,
-        ctaFg: bg,
-        secondaryButtonBg: fg.withValues(alpha: 0.08),
-        secondaryButtonBorder: fg.withValues(alpha: 0.18),
-        // 暖炭深底上使用柔松青点亮在线态，温润清晰。
-        onlineDotColor: const Color(0xFF7CA98A),
+        background: theme.glassFillElevated,
+        primaryText: theme.textPrimary,
+        secondaryText: theme.textSecondary,
+        borderColor: theme.cardBorderColor,
+        dividerColor: theme.dividerColor,
+        ctaBg: theme.controlActiveBg,
+        ctaFg: theme.controlActiveFg,
+        secondaryButtonBg: theme.surfaceSecondary.withValues(alpha: 0.88),
+        secondaryButtonBorder: theme.cardBorderColor,
+        onlineDotColor: theme.successColor,
       );
     }
     return _IslandPalette(

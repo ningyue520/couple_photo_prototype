@@ -448,7 +448,15 @@ void main() {
         await _pumpFrames(tester, 300);
         // 自动压蜡期间可见实体铜印舞台
         expect(find.byKey(const Key('capsule_brass_press_stage')), findsOneWidget);
-        // 等待 0.8s 压蜡 + 260ms 金环定格完成自动提交
+        // 等待 0.8s 压蜡 + 260ms 金环定格 -> 弹出 V11.7 默认前置确认卡 -> 确认封蜡寄出后落盘
+        await _pumpFrames(tester, 1100);
+        expect(
+          find.byKey(const Key('wax_delivery_glow_dialog')),
+          findsOneWidget,
+        );
+        await tester.tap(
+          find.byKey(const Key('wax_delivery_glow_confirm_btn')),
+        );
         await _pumpFrames(tester, 1100);
         expect(stores.rit.timeCapsules.length, countBefore + 1);
         final created = stores.rit.timeCapsules.first;
@@ -789,25 +797,27 @@ void main() {
 
         final polaroidStage = find.byKey(const Key('collage_canvas_polaroid'));
         expect(polaroidStage, findsOneWidget);
-        final rows = find.descendant(
-          of: polaroidStage,
-          matching: find.byType(Row),
+        final slot0Size = tester.getSize(
+          find.byKey(const ValueKey<String>('collage_slot_0')),
         );
-        // 第 1 行左卡（index 0）与第 2 行左卡（index 2）的宽度必须完全一致（0 错位）
-        final row1FirstCard = find.descendant(
-          of: rows.at(0),
-          matching: find.byType(Transform),
-        ).first;
-        final row2FirstCard = find.descendant(
-          of: rows.at(1),
-          matching: find.byType(Transform),
-        ).first;
-        final rect1 = tester.getRect(row1FirstCard);
-        final rect3 = tester.getRect(row2FirstCard);
+        final slot2Size = tester.getSize(
+          find.byKey(const ValueKey<String>('collage_slot_2')),
+        );
+        final thirdCentered = find.byKey(
+          const Key('collage_polaroid_third_centered'),
+        );
+        expect(thirdCentered, findsOneWidget);
         expect(
-          (rect1.width - rect3.width).abs(),
+          (slot0Size.width - slot2Size.width).abs(),
           lessThanOrEqualTo(0.5),
-          reason: '3 张拍立得第 3 张宽度应与第 1 张严格一致，不得错位 6dp',
+          reason: '3 张拍立得第 3 张宽度应与第 1 张严格一致',
+        );
+        expect(
+          (tester.getRect(thirdCentered).center.dx -
+                  tester.getRect(polaroidStage).center.dx)
+              .abs(),
+          lessThanOrEqualTo(1.5),
+          reason: '3 张拍立得第 3 张应严格水平居中',
         );
 
         // 2) 320×568 @1.5x 旧照羽化模式零溢出且画布保持可见高度

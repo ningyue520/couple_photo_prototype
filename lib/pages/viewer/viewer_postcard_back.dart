@@ -1048,6 +1048,9 @@ class _FloatingCrystalPostcardState extends State<FloatingCrystalPostcard>
                                 decoration: InputDecoration(
                                   isDense: true,
                                   border: InputBorder.none,
+                                  enabledBorder: InputBorder.none,
+                                  focusedBorder: InputBorder.none,
+                                  disabledBorder: InputBorder.none,
                                   hintText: '写一句此刻想说的话…',
                                   hintStyle: AppTheme.secondaryMetaStyle
                                       .copyWith(

@@ -6,12 +6,14 @@ import 'package:material_ui/material_ui.dart';
 import '../models/album_model.dart';
 import '../services/album_library_store.dart';
 import '../services/memory_interaction_store.dart';
+import '../services/sync/couple_space_store.dart';
 import '../theme/app_motion.dart';
 import '../theme/app_theme.dart';
 import '../theme/app_window_spec.dart';
 import '../theme/theme_typography.dart';
 import '../utils/image_providers.dart';
 import '../widgets/album_action_sheets.dart';
+import '../widgets/app_responsive_stage.dart';
 import '../widgets/gallery_back_button.dart';
 import '../widgets/gallery_page_route.dart';
 import '../widgets/gallery_photo_card.dart';
@@ -44,10 +46,12 @@ class MotionMomentsPage extends StatefulWidget {
     super.key,
     required this.libraryStore,
     required this.interactionStore,
+    this.coupleSpaceStore,
   });
 
   final AlbumLibraryStore libraryStore;
   final MemoryInteractionStore interactionStore;
+  final CoupleSpaceStore? coupleSpaceStore;
 
   @override
   State<MotionMomentsPage> createState() => _MotionMomentsPageState();
@@ -62,6 +66,7 @@ class _MotionMomentsPageState extends State<MotionMomentsPage> {
   MotionMomentsFilter _filter = MotionMomentsFilter.all;
   int _columnTierIndex = 1;
   bool _isSelecting = false;
+  bool _isDeletingSelected = false;
   final Set<String> _selectedCompositeKeys = <String>{};
 
   List<int> _columnOptionsForSpec(AppWindowSpec spec, double availW) {
@@ -226,6 +231,7 @@ class _MotionMomentsPageState extends State<MotionMomentsPage> {
             initialIndex: index,
             interactionStore: widget.interactionStore,
             libraryStore: widget.libraryStore,
+            coupleSpaceStore: widget.coupleSpaceStore,
             thumbnailProviders: thumbProviders,
             zoomHandle: handle,
             hideViewerPhotoNotifier: hideViewerPhotoNotifier,
@@ -411,61 +417,66 @@ class _MotionMomentsPageState extends State<MotionMomentsPage> {
     Set<String> validKeys,
     AdaptivePhotoTheme theme,
   ) async {
-    if (validKeys.isEmpty) return;
-    final count = validKeys.length;
-    final confirmed = await showDialog<bool>(
-      context: context,
-      builder: (dCtx) => AlertDialog(
-        backgroundColor: theme.surfaceSecondary,
-        title: Text(
-          '删除选中的 $count 张动态照片？',
-          style: TextStyle(color: theme.textPrimary, fontSize: 17),
-        ),
-        content: Text(
-          '删除后照片及伴生动态视频将从对应相册移除，无法撤销。',
-          style: TextStyle(color: theme.textSecondary, fontSize: 13.5),
-        ),
-        actions: <Widget>[
-          TextButton(
-            onPressed: () {
-              if (ModalRoute.of(dCtx)?.isCurrent != true) return;
-              Navigator.of(dCtx).pop(false);
-            },
-            child: Text('取消', style: TextStyle(color: theme.textSecondary)),
+    if (_isDeletingSelected || validKeys.isEmpty) return;
+    _isDeletingSelected = true;
+    try {
+      final count = validKeys.length;
+      final confirmed = await showDialog<bool>(
+        context: context,
+        builder: (dCtx) => AlertDialog(
+          backgroundColor: theme.surfaceSecondary,
+          title: Text(
+            '删除选中的 $count 张动态照片？',
+            style: TextStyle(color: theme.textPrimary, fontSize: 17),
           ),
-          TextButton(
-            onPressed: () {
-              if (ModalRoute.of(dCtx)?.isCurrent != true) return;
-              Navigator.of(dCtx).pop(true);
-            },
-            child: Text(
-              '确认删除',
-              style: TextStyle(color: theme.dangerColor),
+          content: Text(
+            '删除后照片及伴生动态视频将从对应相册移除，无法撤销。',
+            style: TextStyle(color: theme.textSecondary, fontSize: 13.5),
+          ),
+          actions: <Widget>[
+            TextButton(
+              onPressed: () {
+                if (ModalRoute.of(dCtx)?.isCurrent != true) return;
+                Navigator.of(dCtx).pop(false);
+              },
+              child: Text('取消', style: TextStyle(color: theme.textSecondary)),
             ),
-          ),
-        ],
-      ),
-    );
-    if (confirmed != true || !mounted) return;
+            TextButton(
+              onPressed: () {
+                if (ModalRoute.of(dCtx)?.isCurrent != true) return;
+                Navigator.of(dCtx).pop(true);
+              },
+              child: Text(
+                '确认删除',
+                style: TextStyle(color: theme.dangerColor),
+              ),
+            ),
+          ],
+        ),
+      );
+      if (confirmed != true || !mounted) return;
 
-    final groupedByFrom = <String, List<String>>{};
-    for (final entry in currentEntries) {
-      if (validKeys.contains(_compositeKey(entry))) {
-        groupedByFrom
-            .putIfAbsent(entry.album.albumId, () => <String>[])
-            .add(entry.photo.id);
+      final groupedByFrom = <String, List<String>>{};
+      for (final entry in currentEntries) {
+        if (validKeys.contains(_compositeKey(entry))) {
+          groupedByFrom
+              .putIfAbsent(entry.album.albumId, () => <String>[])
+              .add(entry.photo.id);
+        }
       }
-    }
-    final removed = await performAlbumDeletion(
-      context,
-      widget.libraryStore,
-      () => widget.libraryStore.deletePhotoBatch(groupedByFrom),
-    );
-    if (removed && mounted) {
-      setState(() {
-        _selectedCompositeKeys.clear();
-        _isSelecting = false;
-      });
+      final removed = await performAlbumDeletion(
+        context,
+        widget.libraryStore,
+        () => widget.libraryStore.deletePhotoBatch(groupedByFrom),
+      );
+      if (removed && mounted) {
+        setState(() {
+          _selectedCompositeKeys.clear();
+          _isSelecting = false;
+        });
+      }
+    } finally {
+      _isDeletingSelected = false;
     }
   }
 
@@ -495,9 +506,16 @@ class _MotionMomentsPageState extends State<MotionMomentsPage> {
         final double horizontalPadding = isTablet
             ? spec.horizontalPadding
             : 16.0;
+        final double rawCrossWidth = math.max(
+          120.0,
+          screenWidth - safeLeft - safeRight,
+        );
+        final double stageWidth = spec.contentMaxWidth.isFinite
+            ? math.min(rawCrossWidth, spec.contentMaxWidth)
+            : rawCrossWidth;
         final double availW = math.max(
           120.0,
-          screenWidth - safeLeft - safeRight - horizontalPadding * 2,
+          stageWidth - horizontalPadding * 2,
         );
         final List<int> columnOptions = _columnOptionsForSpec(spec, availW);
         final int effectiveColumns = _effectiveColumnsForSpec(spec, availW);
@@ -564,24 +582,27 @@ class _MotionMomentsPageState extends State<MotionMomentsPage> {
                     ),
                   ),
                 ),
-                CustomScrollView(
-                  key: const ValueKey<String>('motion_moments_scroll'),
-                  controller: _scrollController,
-                  physics: const BouncingScrollPhysics(
-                    parent: AlwaysScrollableScrollPhysics(),
-                  ),
-                  slivers: <Widget>[
-                    SliverToBoxAdapter(
-                      child: SafeArea(
-                        bottom: false,
-                        child: Padding(
-                          padding: EdgeInsets.fromLTRB(
-                            horizontalPadding,
-                            spec.useLeftNavRail ? 6 : 10,
-                            horizontalPadding,
-                            spec.useLeftNavRail ? 6 : 8,
-                          ),
-                          child: Column(
+                SafeArea(
+                  top: false,
+                  bottom: false,
+                  child: CustomScrollView(
+                    key: const ValueKey<String>('motion_moments_scroll'),
+                    controller: _scrollController,
+                    physics: const BouncingScrollPhysics(
+                      parent: AlwaysScrollableScrollPhysics(),
+                    ),
+                    slivers: <Widget>[
+                      SliverToBoxAdapter(
+                        child: SafeArea(
+                          left: false,
+                          right: false,
+                          bottom: false,
+                          child: AppResponsiveStage(
+                            spec: spec,
+                            horizontalPadding: horizontalPadding,
+                            topPadding: spec.useLeftNavRail ? 6 : 10,
+                            bottomPadding: spec.useLeftNavRail ? 6 : 8,
+                            child: Column(
                             crossAxisAlignment: CrossAxisAlignment.start,
                             children: <Widget>[
                               Row(
@@ -902,14 +923,13 @@ class _MotionMomentsPageState extends State<MotionMomentsPage> {
                       )
                     else ...<Widget>[
                       for (final group in groups) ...<Widget>[
-                        SliverToBoxAdapter(
+                        buildResponsiveStageSliver(
+                          spec: spec,
+                          horizontalPadding: horizontalPadding,
+                          topPadding: 14,
+                          bottomPadding: 8,
                           child: Padding(
-                            padding: EdgeInsets.fromLTRB(
-                              safeLeft + horizontalPadding + 4,
-                              14,
-                              safeRight + horizontalPadding + 4,
-                              8,
-                            ),
+                            padding: const EdgeInsets.symmetric(horizontal: 4),
                             child: Row(
                               children: <Widget>[
                                 Text(
@@ -931,13 +951,9 @@ class _MotionMomentsPageState extends State<MotionMomentsPage> {
                             ),
                           ),
                         ),
-                        SliverPadding(
-                          padding: EdgeInsets.fromLTRB(
-                            safeLeft + horizontalPadding,
-                            0,
-                            safeRight + horizontalPadding,
-                            0,
-                          ),
+                        buildResponsiveStageSliverWrapper(
+                          spec: spec,
+                          horizontalPadding: horizontalPadding,
                           sliver: SliverGrid(
                             delegate: SliverChildBuilderDelegate(
                               (context, idx) {
@@ -1061,6 +1077,7 @@ class _MotionMomentsPageState extends State<MotionMomentsPage> {
                       ),
                     ],
                   ],
+                ),
                 ),
                 if (effectiveSelecting)
                   Positioned(

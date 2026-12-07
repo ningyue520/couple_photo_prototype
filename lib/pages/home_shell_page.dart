@@ -46,7 +46,6 @@ import '../widgets/surface_texture_layer.dart';
 import '../widgets/theme_palette_sheet.dart';
 import '../widgets/theme_transition_scope.dart';
 import '../widgets/time_capsule_editor_sheet.dart';
-import '../widgets/wax_envelope_reveal_dialog.dart';
 import '../widgets/widget_studio_sheet.dart';
 import 'album_page.dart';
 import 'couple_co_manage_center_page.dart';
@@ -132,6 +131,9 @@ class _HomeShellPageState extends State<HomeShellPage>
   bool _trashMutationBusy = false;
   bool _isVaultBusy = false;
   bool _importFlowBusy = false;
+  bool _createAlbumBusy = false;
+  bool _todayCaptureScanBusy = false;
+  bool _quickCaptureBusy = false;
   bool _handlingDeepLink = false;
   bool _handlingLaunchIntent = false;
   bool _handlingEnvelopeUri = false;
@@ -360,19 +362,54 @@ class _HomeShellPageState extends State<HomeShellPage>
       case 'private_vault':
         await _openVaultEntry(theme);
       case 'time_capsule':
+        final coupleStore = _activeCoupleSpaceStore;
+        final isPaired = coupleStore?.isPaired == true;
+        final partnerName = coupleStore?.space.partner?.displayName;
         final created = await showTimeCapsuleEditorSheet(
           context,
           theme: theme,
           libraryStore: widget.libraryStore,
           ritualsStore: _effectiveRitualsStore,
+          isPaired: isPaired,
+          partnerName: partnerName,
         );
         if (mounted && created != null) {
-          GlassToast.show(
-            context,
-            '时光胶囊《${created.title}》已用火漆封存',
-            theme: theme,
-            icon: Icons.auto_awesome_rounded,
-          );
+          if (isPaired) {
+            final deliveryStatus = await deliverTimeCapsuleToCoupleSpace(
+              capsule: created,
+              coupleSpaceStore: coupleStore,
+              libraryStore: widget.libraryStore,
+            );
+            if (!mounted) return;
+            final String trimmedPartner = partnerName?.trim() ?? '';
+            final String recipientLabel =
+                trimmedPartner.isNotEmpty ? trimmedPartner : '伴侣';
+            final String toastMsg = switch (deliveryStatus) {
+              CoupleCapsuleDeliveryStatus.deliveredLive =>
+                '时光胶囊《${created.title}》已加密投递给$recipientLabel',
+              CoupleCapsuleDeliveryStatus.queuedOffline =>
+                '时光胶囊《${created.title}》已安全封存，连线后将自动送达给 Ta',
+              CoupleCapsuleDeliveryStatus.failed =>
+                '时光胶囊《${created.title}》已本地封存，远端加密投递暂未完成',
+              CoupleCapsuleDeliveryStatus.localOnly =>
+                '时光胶囊《${created.title}》已用火漆封存',
+            };
+            GlassToast.show(
+              context,
+              toastMsg,
+              theme: theme,
+              icon: deliveryStatus == CoupleCapsuleDeliveryStatus.failed
+                  ? Icons.info_outline_rounded
+                  : Icons.auto_awesome_rounded,
+            );
+          } else {
+            GlassToast.show(
+              context,
+              '时光胶囊《${created.title}》已用火漆封存',
+              theme: theme,
+              icon: Icons.auto_awesome_rounded,
+            );
+          }
         }
     }
   }
@@ -581,21 +618,15 @@ class _HomeShellPageState extends State<HomeShellPage>
     _deferredDueCapsuleIds.add(capsule.id);
     _dueCapsuleDialogOpen = true;
     try {
-      await showTimeCapsuleRevealExperience(
+      await openTimeCapsuleWithUnifiedReveal(
         context,
-        theme: theme,
         capsule: capsule,
-        libraryStore: widget.libraryStore,
         ritualsStore: rituals,
+        theme: theme,
+        libraryStore: widget.libraryStore,
+        coupleSpaceStore: _activeCoupleSpaceStore,
+        coupleLibraryBridge: widget.coupleLibraryBridge,
         isReplay: false,
-        onOpened: () {
-          unawaited(
-            rituals.openTimeCapsule(
-              capsule.id,
-              libraryStore: widget.libraryStore,
-            ),
-          );
-        },
         onLater: () {
           _deferredDueCapsuleIds.add(capsule.id);
         },
@@ -1004,6 +1035,7 @@ class _HomeShellPageState extends State<HomeShellPage>
         builder: (_) => MotionMomentsPage(
           libraryStore: widget.libraryStore,
           interactionStore: widget.interactionStore,
+          coupleSpaceStore: _activeCoupleSpaceStore,
         ),
       ),
     );
@@ -1741,7 +1773,9 @@ class _HomeShellPageState extends State<HomeShellPage>
       theme: theme,
       libraryStore: widget.libraryStore,
       ritualsStore: rituals,
+      interactionStore: widget.interactionStore,
       coupleSpaceStore: _activeCoupleSpaceStore,
+      coupleLibraryBridge: widget.coupleLibraryBridge,
       initialTabIndex: initialTabIndex,
       highlightCapsuleId: highlightCapsuleId,
     );
@@ -1760,6 +1794,7 @@ class _HomeShellPageState extends State<HomeShellPage>
           libraryStore: widget.libraryStore,
           interactionStore: widget.interactionStore,
           ritualsStore: rituals,
+          coupleSpaceStore: _activeCoupleSpaceStore,
         ),
       ),
     );
@@ -1772,33 +1807,29 @@ class _HomeShellPageState extends State<HomeShellPage>
     if (!mounted) return;
     final rituals = _effectiveRitualsStore;
     if (capsule.isOpened) {
-      await showTimeCapsuleRevealExperience(
+      await openTimeCapsuleWithUnifiedReveal(
         context,
-        theme: theme,
         capsule: capsule,
-        libraryStore: widget.libraryStore,
         ritualsStore: rituals,
+        theme: theme,
+        libraryStore: widget.libraryStore,
+        coupleSpaceStore: _activeCoupleSpaceStore,
+        coupleLibraryBridge: widget.coupleLibraryBridge,
         isReplay: true,
         skipEnvelopeToLetter: true,
       );
       return;
     }
     if (capsule.isDueAt(DateTime.now())) {
-      await showTimeCapsuleRevealExperience(
+      await openTimeCapsuleWithUnifiedReveal(
         context,
-        theme: theme,
         capsule: capsule,
-        libraryStore: widget.libraryStore,
         ritualsStore: rituals,
+        theme: theme,
+        libraryStore: widget.libraryStore,
+        coupleSpaceStore: _activeCoupleSpaceStore,
+        coupleLibraryBridge: widget.coupleLibraryBridge,
         isReplay: false,
-        onOpened: () {
-          unawaited(
-            rituals.openTimeCapsule(
-              capsule.id,
-              libraryStore: widget.libraryStore,
-            ),
-          );
-        },
       );
       return;
     }
@@ -1993,32 +2024,38 @@ class _HomeShellPageState extends State<HomeShellPage>
   }
 
   Future<void> _handleCreateAlbum(AdaptivePhotoTheme theme) async {
-    final String? preselectedCategory =
-        _selectedCategory != '全部' &&
-                widget.libraryStore.categories.contains(_selectedCategory)
-            ? _selectedCategory
-            : null;
-    final created = await showCreateOrEditAlbumSheet(
-      context,
-      libraryStore: widget.libraryStore,
-      theme: theme,
-      initialCategory: preselectedCategory,
-    );
-    if (created != null && mounted) {
-      if (_activeTab != HomeTab.albums) {
-        setState(() {
-          _activeTab = HomeTab.albums;
-        });
+    if (_createAlbumBusy) return;
+    _createAlbumBusy = true;
+    try {
+      final String? preselectedCategory =
+          _selectedCategory != '全部' &&
+                  widget.libraryStore.categories.contains(_selectedCategory)
+              ? _selectedCategory
+              : null;
+      final created = await showCreateOrEditAlbumSheet(
+        context,
+        libraryStore: widget.libraryStore,
+        theme: theme,
+        initialCategory: preselectedCategory,
+      );
+      if (created != null && mounted) {
+        if (_activeTab != HomeTab.albums) {
+          setState(() {
+            _activeTab = HomeTab.albums;
+          });
+        }
+        final String targetTab =
+            created.category.trim().isEmpty ? '全部' : created.category;
+        if (_selectedCategory != '全部' && _selectedCategory != targetTab) {
+          WidgetsBinding.instance.addPostFrameCallback((_) {
+            if (mounted) {
+              _selectCategoryTab(targetTab);
+            }
+          });
+        }
       }
-      final String targetTab =
-          created.category.trim().isEmpty ? '全部' : created.category;
-      if (_selectedCategory != '全部' && _selectedCategory != targetTab) {
-        WidgetsBinding.instance.addPostFrameCallback((_) {
-          if (mounted) {
-            _selectCategoryTab(targetTab);
-          }
-        });
-      }
+    } finally {
+      _createAlbumBusy = false;
     }
   }
 
@@ -2103,6 +2140,16 @@ class _HomeShellPageState extends State<HomeShellPage>
   /// V8.0-M3 「扫描今日拍摄 & AI 智能分类选图」极速入库流：
   /// 选完一步归类落库，同时将预计算的端侧 AI 标签写入新照片并同步 SQLite 检索索引（零重复推理）。
   Future<void> _runTodayCaptureScanFlow(AdaptivePhotoTheme theme) async {
+    if (_todayCaptureScanBusy) return;
+    _todayCaptureScanBusy = true;
+    try {
+      await _runTodayCaptureScanFlowLocked(theme);
+    } finally {
+      _todayCaptureScanBusy = false;
+    }
+  }
+
+  Future<void> _runTodayCaptureScanFlowLocked(AdaptivePhotoTheme theme) async {
     final result = await openTodayCaptureScanPage(
       context,
       theme: theme,
@@ -2177,6 +2224,16 @@ class _HomeShellPageState extends State<HomeShellPage>
 
   /// 拍一张立刻收录：一级直连系统相机快拍并收入目标相册。
   Future<void> _runQuickCaptureFlow(AdaptivePhotoTheme theme) async {
+    if (_quickCaptureBusy) return;
+    _quickCaptureBusy = true;
+    try {
+      await _runQuickCaptureFlowLocked(theme);
+    } finally {
+      _quickCaptureBusy = false;
+    }
+  }
+
+  Future<void> _runQuickCaptureFlowLocked(AdaptivePhotoTheme theme) async {
     final service = MediaImportService.instance;
     final result = await service.capturePhotoDetailed();
     if (!mounted) return;

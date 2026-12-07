@@ -2147,7 +2147,150 @@ class CoViewRipple {
   }
 }
 
-/// 跨手机/平板归一化坐标同屏状态（含指尖涟漪与跨端坐标映射）。
+/// 同屏看图实时飘屏弹幕单条载荷（端到端加密传输，支持多轨道温和飘屏）。
+@immutable
+class CoViewDanmaku {
+  const CoViewDanmaku({
+    required this.danmakuId,
+    required this.senderMemberId,
+    required this.senderDeviceId,
+    required this.senderName,
+    required this.photoId,
+    required this.text,
+    required this.emittedAtMs,
+    this.ttlMs = defaultTtlMs,
+    this.styleTag = defaultStyleTag,
+  });
+
+  static const int defaultTtlMs = 9000;
+  static const int maxTextLength = 40;
+  static const String defaultStyleTag = 'soft_glass';
+
+  final String danmakuId;
+  final String senderMemberId;
+  final String senderDeviceId;
+  final String senderName;
+  final String photoId;
+  final String text;
+  final int emittedAtMs;
+  final int ttlMs;
+  final String styleTag;
+
+  bool isActiveAt(int nowMs) => nowMs < emittedAtMs + ttlMs;
+
+  /// 静态净化弹幕文本：剔除控制字符、将换行/制表折叠为空格、trim，并按 Unicode runes 严格截断至 <= 40 字。
+  static String sanitizeText(String raw) {
+    if (raw.isEmpty) return '';
+    final buffer = StringBuffer();
+    var lastWasWhitespaceFold = false;
+    for (final rune in raw.runes) {
+      if (rune == 0x20 ||
+          rune == 0x0A ||
+          rune == 0x0D ||
+          rune == 0x09 ||
+          rune == 0x2028 ||
+          rune == 0x2029) {
+        if (!lastWasWhitespaceFold) {
+          buffer.writeCharCode(0x20);
+          lastWasWhitespaceFold = true;
+        }
+        continue;
+      }
+      if ((rune >= 0x00 && rune <= 0x1F) || (rune >= 0x7F && rune <= 0x9F)) {
+        continue;
+      }
+      lastWasWhitespaceFold = false;
+      buffer.writeCharCode(rune);
+    }
+    final trimmed = buffer.toString().trim();
+    if (trimmed.isEmpty) return '';
+    final runes = trimmed.runes;
+    if (runes.length <= maxTextLength) return trimmed;
+    return String.fromCharCodes(runes.take(maxTextLength)).trimRight();
+  }
+
+  CoViewDanmaku copyWith({
+    String? danmakuId,
+    String? senderMemberId,
+    String? senderDeviceId,
+    String? senderName,
+    String? photoId,
+    String? text,
+    int? emittedAtMs,
+    int? ttlMs,
+    String? styleTag,
+  }) {
+    return CoViewDanmaku(
+      danmakuId: danmakuId ?? this.danmakuId,
+      senderMemberId: senderMemberId ?? this.senderMemberId,
+      senderDeviceId: senderDeviceId ?? this.senderDeviceId,
+      senderName: senderName ?? this.senderName,
+      photoId: photoId ?? this.photoId,
+      text: text ?? this.text,
+      emittedAtMs: emittedAtMs ?? this.emittedAtMs,
+      ttlMs: ttlMs ?? this.ttlMs,
+      styleTag: styleTag ?? this.styleTag,
+    );
+  }
+
+  Map<String, dynamic> toJson() => <String, dynamic>{
+    'danmakuId': danmakuId,
+    'senderMemberId': senderMemberId,
+    'senderDeviceId': senderDeviceId,
+    'senderName': senderName,
+    'photoId': photoId,
+    'text': sanitizeText(text),
+    'emittedAtMs': emittedAtMs,
+    'ttlMs': ttlMs > 0 ? ttlMs : defaultTtlMs,
+    'styleTag': styleTag.trim().isEmpty ? defaultStyleTag : styleTag.trim(),
+  };
+
+  factory CoViewDanmaku.fromJson(Map<String, dynamic> json) {
+    final parsedTtl = _parseInt(json['ttlMs'], fallback: defaultTtlMs);
+    final rawStyle = _parseString(json['styleTag']).trim();
+    return CoViewDanmaku(
+      danmakuId: _parseString(json['danmakuId']).trim(),
+      senderMemberId: _parseString(json['senderMemberId']).trim(),
+      senderDeviceId: _parseString(json['senderDeviceId']).trim(),
+      senderName: _parseString(json['senderName']).trim(),
+      photoId: _parseString(json['photoId']).trim(),
+      text: sanitizeText(_parseString(json['text'])),
+      emittedAtMs: _parseNonNegativeInt(json['emittedAtMs']),
+      ttlMs: parsedTtl > 0 ? parsedTtl : defaultTtlMs,
+      styleTag: rawStyle.isEmpty ? defaultStyleTag : rawStyle,
+    );
+  }
+
+  @override
+  bool operator ==(Object other) {
+    return identical(this, other) ||
+        (other is CoViewDanmaku &&
+            other.danmakuId == danmakuId &&
+            other.senderMemberId == senderMemberId &&
+            other.senderDeviceId == senderDeviceId &&
+            other.senderName == senderName &&
+            other.photoId == photoId &&
+            other.text == text &&
+            other.emittedAtMs == emittedAtMs &&
+            other.ttlMs == ttlMs &&
+            other.styleTag == styleTag);
+  }
+
+  @override
+  int get hashCode => Object.hash(
+    danmakuId,
+    senderMemberId,
+    senderDeviceId,
+    senderName,
+    photoId,
+    text,
+    emittedAtMs,
+    ttlMs,
+    styleTag,
+  );
+}
+
+/// 跨手机/平板归一化坐标同屏状态（含指尖涟漪、实时弹幕与跨端坐标映射）。
 @immutable
 class CoViewState {
   const CoViewState({
@@ -2163,7 +2306,11 @@ class CoViewState {
     this.zoomScale = 1.0,
     this.activeRipples = const <CoViewRipple>[],
     this.participantDeviceIds = const <String>{},
+    this.activeDanmaku = const <CoViewDanmaku>[],
+    this.signalSenderDeviceId,
   });
+
+  static const int maxActiveDanmaku = 12;
 
   final String sessionId;
   final String activeAlbumId;
@@ -2177,6 +2324,15 @@ class CoViewState {
   final double zoomScale;
   final List<CoViewRipple> activeRipples;
   final Set<String> participantDeviceIds;
+  final List<CoViewDanmaku> activeDanmaku;
+  final String? signalSenderDeviceId;
+
+  /// 当前同屏信令帧的真实发件设备 ID（旧版协议无该字段时回退 `leaderDeviceId`）。
+  String get effectiveSenderDeviceId {
+    final sender = signalSenderDeviceId?.trim();
+    if (sender != null && sender.isNotEmpty) return sender;
+    return leaderDeviceId.trim();
+  }
 
   double get clampedFocusX => _clampUnit(normalizedFocusX);
   double get clampedFocusY => _clampUnit(normalizedFocusY);
@@ -2235,6 +2391,15 @@ class CoViewState {
         .toList(growable: false);
   }
 
+  /// 过滤掉在 [nowMs] 时刻已过期的飘屏弹幕（最多保活 [maxActiveDanmaku] 条）。
+  List<CoViewDanmaku> liveDanmakuAt(int nowMs) {
+    final live = activeDanmaku.where((d) => d.isActiveAt(nowMs)).toList();
+    if (live.length > maxActiveDanmaku) {
+      live.removeRange(0, live.length - maxActiveDanmaku);
+    }
+    return List<CoViewDanmaku>.unmodifiable(live);
+  }
+
   CoViewState copyWith({
     String? sessionId,
     String? activeAlbumId,
@@ -2248,7 +2413,19 @@ class CoViewState {
     double? zoomScale,
     List<CoViewRipple>? activeRipples,
     Set<String>? participantDeviceIds,
+    List<CoViewDanmaku>? activeDanmaku,
+    String? signalSenderDeviceId,
   }) {
+    List<CoViewDanmaku> boundedDanmaku;
+    if (activeDanmaku == null) {
+      boundedDanmaku = this.activeDanmaku;
+    } else if (activeDanmaku.length > maxActiveDanmaku) {
+      boundedDanmaku = List<CoViewDanmaku>.unmodifiable(
+        activeDanmaku.sublist(activeDanmaku.length - maxActiveDanmaku),
+      );
+    } else {
+      boundedDanmaku = List<CoViewDanmaku>.unmodifiable(activeDanmaku);
+    }
     return CoViewState(
       sessionId: sessionId ?? this.sessionId,
       activeAlbumId: activeAlbumId ?? this.activeAlbumId,
@@ -2266,11 +2443,17 @@ class CoViewState {
       participantDeviceIds: participantDeviceIds == null
           ? this.participantDeviceIds
           : Set<String>.unmodifiable(participantDeviceIds),
+      activeDanmaku: boundedDanmaku,
+      signalSenderDeviceId: signalSenderDeviceId ?? this.signalSenderDeviceId,
     );
   }
 
   Map<String, dynamic> toJson() {
     final sortedParticipants = participantDeviceIds.toList()..sort();
+    final boundedDanmaku = activeDanmaku.length > maxActiveDanmaku
+        ? activeDanmaku.sublist(activeDanmaku.length - maxActiveDanmaku)
+        : activeDanmaku;
+    final cleanSender = signalSenderDeviceId?.trim();
     return <String, dynamic>{
       'sessionId': sessionId,
       'activeAlbumId': activeAlbumId,
@@ -2286,6 +2469,11 @@ class CoViewState {
           .map((r) => r.toJson())
           .toList(growable: false),
       'participantDeviceIds': sortedParticipants,
+      'activeDanmaku': boundedDanmaku
+          .map((d) => d.toJson())
+          .toList(growable: false),
+      if (cleanSender != null && cleanSender.isNotEmpty)
+        'signalSenderDeviceId': cleanSender,
     };
   }
 
@@ -2301,6 +2489,24 @@ class CoViewState {
         }
       }
     }
+    final rawDanmaku = json['activeDanmaku'];
+    final danmaku = <CoViewDanmaku>[];
+    if (rawDanmaku is List) {
+      for (final item in rawDanmaku) {
+        if (item is Map) {
+          final parsed = CoViewDanmaku.fromJson(
+            Map<String, dynamic>.from(item),
+          );
+          if (parsed.danmakuId.isNotEmpty && parsed.text.isNotEmpty) {
+            danmaku.add(parsed);
+          }
+        }
+      }
+      if (danmaku.length > maxActiveDanmaku) {
+        danmaku.removeRange(0, danmaku.length - maxActiveDanmaku);
+      }
+    }
+    final rawSender = _parseNullableString(json['signalSenderDeviceId'])?.trim();
     return CoViewState(
       sessionId: _parseString(json['sessionId']).trim(),
       activeAlbumId: _parseString(json['activeAlbumId']).trim(),
@@ -2320,6 +2526,9 @@ class CoViewState {
           .toDouble(),
       activeRipples: List<CoViewRipple>.unmodifiable(ripples),
       participantDeviceIds: _parseStringSet(json['participantDeviceIds']),
+      activeDanmaku: List<CoViewDanmaku>.unmodifiable(danmaku),
+      signalSenderDeviceId:
+          rawSender != null && rawSender.isNotEmpty ? rawSender : null,
     );
   }
 }

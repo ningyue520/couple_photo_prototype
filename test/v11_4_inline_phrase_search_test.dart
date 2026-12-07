@@ -381,7 +381,12 @@ void main() {
       );
       await _pumpFrames(tester, 200);
 
-      expect(find.text('自然语检索'), findsOneWidget);
+      // V11.7 移除非交互粗边「自然语检索」伪按钮胶囊，直接突出自然语活字筛选句
+      expect(
+        find.byKey(const Key('inline_phrase_eyebrow_badge')),
+        findsNothing,
+      );
+      expect(find.text('自然语检索'), findsNothing);
       expect(find.text('全部年份'), findsOneWidget);
       expect(find.text('全部地点'), findsOneWidget);
       expect(find.text('全部瞬间'), findsOneWidget);

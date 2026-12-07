@@ -594,6 +594,7 @@ class CloudSyncTransport
   final LinkedHashSet<String> _seenCoViewSignalIds = LinkedHashSet<String>();
   final LinkedHashMap<String, int> _lastCoViewUpdatedAtByLeader =
       LinkedHashMap<String, int>();
+  int _coViewSignalSeq = 0;
 
   Uri? get baseUri => _baseUri;
   String? get currentAccessToken => _accessToken;
@@ -1884,19 +1885,25 @@ class CloudSyncTransport
     }
     if (LanAddressGuard.containsVaultOrTraversal(state.activeAlbumId) ||
         LanAddressGuard.containsVaultOrTraversal(state.activePhotoId) ||
-        LanAddressGuard.containsVaultOrTraversal(state.sessionId)) {
+        LanAddressGuard.containsVaultOrTraversal(state.sessionId) ||
+        state.activeDanmaku.any(
+          (d) =>
+              LanAddressGuard.containsVaultOrTraversal(d.text) ||
+              LanAddressGuard.containsVaultOrTraversal(d.photoId),
+        )) {
       return false;
     }
 
     final nowMs = _nowMsProvider();
+    final seq = ++_coViewSignalSeq;
     final safeDevice = _config!.deviceId.replaceAll(
       RegExp(r'[^A-Za-z0-9_-]'),
       '_',
     );
-    final candidateId = 'cv_${nowMs}_$safeDevice';
+    final candidateId = 'cv_${nowMs}_${seq}_$safeDevice';
     final signalId = candidateId.length <= 64
         ? candidateId
-        : 'cv_${nowMs}_${SyncCryptoHelper.sha256Hex(_config!.deviceId).substring(0, 16)}';
+        : 'cv_${nowMs}_${seq}_${SyncCryptoHelper.sha256Hex(_config!.deviceId).substring(0, 12)}';
     final plaintextJson = jsonEncode(state.toJson());
     final encrypted = coViewEncryptor != null
         ? await coViewEncryptor!(
@@ -2278,8 +2285,8 @@ class CloudSyncTransport
         _seenCoViewSignalIds.remove(_seenCoViewSignalIds.first);
       }
     }
-    final leaderKey =
-        '${state.leaderMemberId}|${state.leaderDeviceId}|${state.sessionId}';
+    final effectiveSender = state.effectiveSenderDeviceId;
+    final leaderKey = '$effectiveSender|${state.sessionId}';
     final lastTs = _lastCoViewUpdatedAtByLeader[leaderKey];
     if (lastTs != null && state.updatedAtMs < lastTs) {
       return false;
@@ -2323,11 +2330,21 @@ class CloudSyncTransport
           LanAddressGuard.containsVaultOrTraversal(state.sessionId)) {
         return;
       }
+      final sanitizedDanmaku = state.activeDanmaku
+          .where(
+            (d) =>
+                !LanAddressGuard.containsVaultOrTraversal(d.text) &&
+                !LanAddressGuard.containsVaultOrTraversal(d.photoId),
+          )
+          .toList(growable: false);
+      final safeState = sanitizedDanmaku.length == state.activeDanmaku.length
+          ? state
+          : state.copyWith(activeDanmaku: sanitizedDanmaku);
       if (!_recordAndCheckCoViewReplay(
         signalId: signalId,
         sentAtMs: sentAtMs,
         ttlMs: ttlMs,
-        state: state,
+        state: safeState,
       )) {
         return;
       }
@@ -2336,7 +2353,7 @@ class CloudSyncTransport
         category: TrafficCategory.coViewSignal,
         bytes: wireBytes,
       );
-      _inboundCoViewController.add(state);
+      _inboundCoViewController.add(safeState);
     } catch (_) {
       // 密文验签或结构异常静默丢弃
     }

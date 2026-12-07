@@ -2472,6 +2472,13 @@ class CoupleSyncMergeEngine {
   MergeApplyResult _applyCapsuleOpen(SyncOp op) {
     final capsuleId = op.entityId.trim();
     final existing = _capsules[capsuleId];
+    if (existing != null && existing.isOpened) {
+      return MergeApplyResult(
+        opId: op.opId,
+        outcome: MergeApplyOutcome.duplicateIgnored,
+        canonicalEntityId: capsuleId,
+      );
+    }
     final openedAt =
         (op.payload['openedAtMs'] as num?)?.toInt() ?? op.hlc.physicalMs;
     if (existing == null) {

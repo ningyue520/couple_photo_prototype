@@ -1409,10 +1409,12 @@ class WaxEnvelopeController(
 
             storageGate.withSharedAccess {
                 for (rawPath in photoPaths.distinct()) {
-                    // 时光胶囊附图仅允许公开图库路径，严禁打包暗室密文
-                    if (!VisionLabelMapper.isAllowedVisionPath(rawPath) ||
-                        VisionLabelMapper.isContentUri(rawPath) ||
-                        VisionLabelMapper.isFlutterAssetPath(rawPath)
+                    // 时光胶囊附图仅允许公开图库路径及已校验白名单的双人同步图缓存，严禁打包暗室密文
+                    val isSyncBlobUri = rawPath.trim().startsWith("sync://blob/", ignoreCase = true)
+                    if (!isSyncBlobUri &&
+                        (!VisionLabelMapper.isAllowedVisionPath(rawPath) ||
+                            VisionLabelMapper.isContentUri(rawPath) ||
+                            VisionLabelMapper.isFlutterAssetPath(rawPath))
                     ) {
                         continue
                     }
@@ -1887,14 +1889,21 @@ class WaxEnvelopeController(
         }
 
         worker.execute {
+            var commitSucceeded = false
             val payload = try {
-                commitSessionOnWorker(session, zipFile, manifest, existingSha256List, importToVault)
+                val res = commitSessionOnWorker(session, zipFile, manifest, existingSha256List, importToVault)
+                commitSucceeded = (res["status"] as? String) == "ok"
+                res
             } catch (error: Throwable) {
                 val code = ErrorClassifier.classify(error, ErrorClassifier.CODE_IO_ERROR)
                 ErrorClassifier.DiagnosticRing.record("wax_envelope", "commit", code)
                 mapOf("status" to "failure", "errorCode" to code)
             } finally {
-                destroySession(sessionId)
+                // 仅在提交成功时销毁 session；失败（如空间不足/暗室未解锁/恢复冲突）保留 session 供重试，
+                // 取消或退出页面时通过 cancelEnvelopeSession 显式销毁，避免重试必报文件损坏。
+                if (commitSucceeded) {
+                    destroySession(sessionId)
+                }
             }
             postResult(result, payload)
         }
@@ -2880,14 +2889,60 @@ class WaxEnvelopeController(
             trimmed.replace('\\', '/').contains("/vault_media/", ignoreCase = true)
     }
 
+    private fun syncBlobsOriginalDir(): File =
+        File(File(appContext.filesDir, CoupleSyncChannelSpec.SYNC_BLOBS_DIR_NAME), "original")
+
+    private fun syncBlobsThumbDir(): File =
+        File(File(appContext.filesDir, CoupleSyncChannelSpec.SYNC_BLOBS_DIR_NAME), "thumb")
+
+    private fun resolveSyncBlobFileByUri(rawUri: String): File? {
+        val trimmed = rawUri.trim()
+        if (!trimmed.startsWith("sync://blob/", ignoreCase = true)) return null
+        val key = trimmed.substring("sync://blob/".length).trim()
+        if (key.isEmpty() || !key.matches(Regex("^[a-fA-F0-9_-]{8,128}$"))) return null
+        val dirs = listOf(syncBlobsOriginalDir(), syncBlobsThumbDir())
+        val exts = listOf(".bin", ".jpg", ".jpeg", ".png", ".webp", "")
+        for (dir in dirs) {
+            if (!dir.isDirectory) continue
+            val dirCanon = runCatching { dir.canonicalPath.replace('\\', '/') }.getOrNull() ?: continue
+            for (ext in exts) {
+                val candidate = runCatching { File(dir, "$key$ext").canonicalFile }.getOrNull() ?: continue
+                val canon = candidate.absolutePath.replace('\\', '/')
+                if (canon.startsWith("$dirCanon/") &&
+                    candidate.isFile &&
+                    candidate.canRead() &&
+                    candidate.length() > 0L
+                ) {
+                    return candidate
+                }
+            }
+        }
+        return null
+    }
+
     private fun resolvePublicUserFile(rawPath: String): File? {
+        val trimmed = rawPath.trim()
+        if (trimmed.isEmpty()) return null
+        if (trimmed.startsWith("sync://blob/", ignoreCase = true)) {
+            return resolveSyncBlobFileByUri(trimmed)
+        }
         return try {
-            val file = File(rawPath).canonicalFile
+            val file = File(trimmed).canonicalFile
             if (!file.isFile || !file.canRead() || file.length() <= 0L) return null
             val canon = file.absolutePath.replace('\\', '/')
             val photosCanon = userPhotosDir().canonicalPath.replace('\\', '/')
             val audioCanon = userAudioDir().canonicalPath.replace('\\', '/')
-            if (canon.startsWith("$photosCanon/") || canon.startsWith("$audioCanon/")) file else null
+            val syncOrigCanon = syncBlobsOriginalDir().canonicalPath.replace('\\', '/')
+            val syncThumbCanon = syncBlobsThumbDir().canonicalPath.replace('\\', '/')
+            if (canon.startsWith("$photosCanon/") ||
+                canon.startsWith("$audioCanon/") ||
+                canon.startsWith("$syncOrigCanon/") ||
+                canon.startsWith("$syncThumbCanon/")
+            ) {
+                file
+            } else {
+                null
+            }
         } catch (_: Exception) {
             null
         }

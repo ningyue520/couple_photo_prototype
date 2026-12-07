@@ -912,6 +912,7 @@ class CoupleSyncChannelController(
             "sendLanFrame", "lanSendEnvelopes", "lanSendCoViewSignal", "lanSendBlob" ->
                 runAsync(ioExecutor, result) { handleSendLanFrame(call) }
             "listDiscoveredPeers", "lanGetStatus" -> runAsync(ioExecutor, result) { handleListDiscoveredPeers() }
+            "rescanLanPeers", "lanRescan" -> runAsync(ioExecutor, result) { handleRescanLanPeers() }
             "getLocalLanAddress", "lanGetLocalAddress" -> runAsync(ioExecutor, result) { handleGetLocalLanAddress() }
             "markSpaceUnboundTombstone", "lanMarkSpaceUnboundTombstone" ->
                 runAsync(snapshotExecutor, result) { handleMarkSpaceUnboundTombstone(call) }
@@ -1982,27 +1983,37 @@ class CoupleSyncChannelController(
             }
         }
         val pairingToken = call.argument<String>("pairingToken")?.trim().orEmpty()
+        val spaceId = call.argument<String>("spaceId")?.trim().orEmpty()
+        val unbindKey = deriveUnbindKeyForSpaceOrNull(spaceId)
         val persistedUnbound = loadPersistedUnboundSpaceEntries()
         lanController.setUnboundSpaceTombstones(persistedUnbound)
 
-        val port = lanController.startServer(
-            localPeerId = localPeerId,
-            preferredPort = preferredPort,
-            advertiseNsd = advertiseNsd,
-            expectedSpaceIdHash = spaceIdHash,
-            expectedPairingToken = pairingToken,
-        )
+        val port = try {
+            lanController.startServer(
+                localPeerId = localPeerId,
+                preferredPort = preferredPort,
+                advertiseNsd = advertiseNsd,
+                expectedSpaceIdHash = spaceIdHash,
+                expectedPairingToken = pairingToken,
+                gatewayUnbindKey = unbindKey,
+            )
+        } finally {
+            CoupleCryptoEngine.zeroize(unbindKey)
+        }
         val discovering = if (startDiscovery) {
             lanController.startDiscovery()
         } else {
             false
         }
-        val hostIp = lanController.findLocalLanIpAddress()
+        val diag = lanController.getLocalLanDiagnostics()
         return mapOf(
             "ok" to true,
             "port" to port,
-            "host" to hostIp,
-            "boundHost" to hostIp,
+            "host" to diag.host,
+            "boundHost" to diag.host,
+            "gateway" to diag.gateway,
+            "allLanIps" to diag.allLanIps,
+            "isLikelyEmulatorNat" to diag.isLikelyEmulatorNat,
             "serviceType" to LanSyncProtocolSpec.SERVICE_TYPE,
             "discovering" to discovering,
         )
@@ -2149,41 +2160,56 @@ class CoupleSyncChannelController(
 
     private fun handleGetLocalLanAddress(): Map<String, Any?> {
         if (lanInitialized.get()) {
-            val status = lanController.getStatus()
-            val running = status.running
-            val host = status.boundHost ?: LanSyncServerController.findLocalLanIpAddress()
-            val port = if (running) status.port else 0
+            val diag = lanController.getLocalLanDiagnostics()
             return mapOf(
                 "ok" to true,
-                "host" to host,
-                "port" to port,
-                "serverRunning" to running,
+                "host" to diag.host,
+                "port" to diag.port,
+                "serverRunning" to diag.serverRunning,
+                "gateway" to diag.gateway,
+                "allLanIps" to diag.allLanIps,
+                "isLikelyEmulatorNat" to diag.isLikelyEmulatorNat,
             )
         }
+        val diag = LanSyncServerController.collectLocalLanDiagnostics(appContext)
         return mapOf(
             "ok" to true,
-            "host" to LanSyncServerController.findLocalLanIpAddress(),
+            "host" to diag.host,
             "port" to 0,
             "serverRunning" to false,
+            "gateway" to diag.gateway,
+            "allLanIps" to diag.allLanIps,
+            "isLikelyEmulatorNat" to diag.isLikelyEmulatorNat,
         )
+    }
+
+    private fun handleRescanLanPeers(): Map<String, Any?> {
+        if (lanInitialized.get()) {
+            lanController.triggerRescan()
+        }
+        return handleListDiscoveredPeers()
     }
 
     private fun handleListDiscoveredPeers(): Map<String, Any?> {
         if (!lanInitialized.get()) {
-            val localHost = LanSyncServerController.findLocalLanIpAddress()
+            val diag = LanSyncServerController.collectLocalLanDiagnostics(appContext)
             return mapOf(
                 "running" to false,
                 "port" to 0,
                 "boundHost" to null,
-                "localHost" to localHost,
+                "localHost" to diag.host,
                 "localPort" to 0,
+                "gateway" to diag.gateway,
+                "allLanIps" to diag.allLanIps,
+                "isLikelyEmulatorNat" to diag.isLikelyEmulatorNat,
                 "connectedPeers" to emptyList<String>(),
                 "discoveredPeers" to emptyList<Map<String, Any>>(),
                 "peers" to emptyList<Map<String, Any>>(),
             )
         }
         val status = lanController.getStatus()
-        val localHost = status.boundHost ?: LanSyncServerController.findLocalLanIpAddress()
+        val diag = lanController.getLocalLanDiagnostics()
+        val localHost = diag.host ?: status.boundHost
         val localPort = if (status.running) status.port else 0
         val peerMaps = status.discoveredPeers.map { peer ->
             mapOf(
@@ -2203,6 +2229,9 @@ class CoupleSyncChannelController(
             "boundHost" to status.boundHost,
             "localHost" to localHost,
             "localPort" to localPort,
+            "gateway" to diag.gateway,
+            "allLanIps" to diag.allLanIps,
+            "isLikelyEmulatorNat" to diag.isLikelyEmulatorNat,
             "connectedPeers" to status.connectedPeers,
             "discoveredPeers" to peerMaps,
             "peers" to peerMaps,

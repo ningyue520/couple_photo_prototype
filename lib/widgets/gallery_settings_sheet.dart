@@ -1899,7 +1899,7 @@ class _GallerySettingsSheetContentState
                       vertical: 6,
                     ),
                     child: Text(
-                      '与你同框 · V11.5',
+                      '与你同框 · V11.7',
                       maxLines: 1,
                       overflow: TextOverflow.ellipsis,
                       style: ThemeTypography.monoMetaStyle(
@@ -2441,8 +2441,8 @@ class _GallerySettingsSheetContentState
                         Divider(height: 12, color: theme.dividerColor),
                         Text(
                           progress.totalCount > 0
-                              ? '本地索引状态：${progress.indexedCount} / ${progress.totalCount} 帧（引擎 ${progress.searchEngine.toUpperCase()}）'
-                              : '本地搜索索引待首次整理（引擎 ${progress.searchEngine.toUpperCase()}）',
+                              ? '本地搜索索引：已整理 ${progress.indexedCount} / ${progress.totalCount} 帧'
+                              : '本地搜索索引待首次整理',
                           maxLines: 2,
                           overflow: TextOverflow.ellipsis,
                           style: ThemeTypography.monoMetaStyle(

@@ -1803,6 +1803,7 @@ class AlbumLibraryStore extends ChangeNotifier {
     required AlbumModel importedAlbum,
     String? mergeIntoAlbumId,
     Map<String, String> importedPhotoFiles = const <String, String>{},
+    Map<String, String> importedPhotoSha256s = const <String, String>{},
     Map<String, String> importedMotionFiles = const <String, String>{},
     String? importedAudioPath,
   }) {
@@ -1822,36 +1823,60 @@ class AlbumLibraryStore extends ChangeNotifier {
       }
     }
 
-    String resolveMappedPath(
+    /// 将发件方路径映射到本机刚落盘路径；绝不回退返回发件方本机旧路径（杜绝去重跳过时造幽灵裂图）。
+    String? resolveMappedPath(
       String original,
       String photoId,
       Map<String, String> mapping,
     ) {
-      if (mapping.isEmpty) return original;
-      final direct = mapping[original] ?? mapping[photoId];
+      final cleanOriginal = original.trim();
+      if (cleanOriginal.startsWith('assets/')) return cleanOriginal;
+      if (mapping.isEmpty) return null;
+      final direct = mapping[cleanOriginal] ?? mapping[photoId];
       if (direct != null && direct.trim().isNotEmpty) return direct.trim();
-      final baseName = original.replaceAll('\\', '/').split('/').last;
+      final baseName = cleanOriginal.replaceAll('\\', '/').split('/').last;
       final byBase = mapping[baseName];
       if (byBase != null && byBase.trim().isNotEmpty) return byBase.trim();
-      return original;
+      return null;
+    }
+
+    String? resolvePhotoSha(PhotoItem raw, String? mappedAsset) {
+      final direct = raw.sha256?.trim().toLowerCase();
+      if (direct != null && direct.isNotEmpty) return direct;
+      if (importedPhotoSha256s.isEmpty) return null;
+      final baseName = raw.assetPath.replaceAll('\\', '/').split('/').last;
+      final candidate =
+          (mappedAsset != null ? importedPhotoSha256s[mappedAsset] : null) ??
+          importedPhotoSha256s[raw.assetPath] ??
+          importedPhotoSha256s[raw.id] ??
+          importedPhotoSha256s[baseName];
+      final normalized = candidate?.trim().toLowerCase();
+      return (normalized != null && normalized.isNotEmpty) ? normalized : null;
     }
 
     final toAttach = <PhotoItem>[];
     var skippedDuplicateCount = 0;
     for (var i = 0; i < importedAlbum.photos.length; i++) {
       final raw = importedAlbum.photos[i];
-      final sha = raw.sha256?.trim().toLowerCase();
-      if (sha != null && sha.isNotEmpty && existingBySha.containsKey(sha)) {
-        photoIdMap[raw.id] = existingBySha[sha]!.id;
-        skippedDuplicateCount++;
-        continue;
-      }
       final mappedAsset = resolveMappedPath(
         raw.assetPath,
         raw.id,
         importedPhotoFiles,
       );
-      if (!_isPublicSafeAssetPath(mappedAsset)) continue;
+      final sha = resolvePhotoSha(raw, mappedAsset);
+      if (sha != null && sha.isNotEmpty && existingBySha.containsKey(sha)) {
+        photoIdMap[raw.id] = existingBySha[sha]!.id;
+        skippedDuplicateCount++;
+        continue;
+      }
+      if (mappedAsset == null || !_isPublicSafeAssetPath(mappedAsset)) {
+        // 原生层已去重跳过或该照片未实际落盘：绝不回退写入发件方旧路径产生幽灵裂图。
+        if (raw.assetPath.trim().isNotEmpty &&
+            !raw.assetPath.trim().startsWith('assets/')) {
+          skippedDuplicateCount++;
+        }
+        continue;
+      }
       final mappedMotion = raw.motionVideoPath == null
           ? null
           : resolveMappedPath(
@@ -1861,10 +1886,15 @@ class AlbumLibraryStore extends ChangeNotifier {
             );
       final nextId = 'env_${nowMs}_${_idSeq++}_$i';
       photoIdMap[raw.id] = nextId;
-      final prepared = raw.copyWith(
+      final PhotoItem basePhoto =
+          (raw.motionVideoPath != null && mappedMotion == null)
+          ? PhotoItem.fromJson(raw.toJson()..remove('motionVideoPath'))
+          : raw;
+      final prepared = basePhoto.copyWith(
         id: nextId,
         assetPath: mappedAsset,
         motionVideoPath: mappedMotion,
+        sha256: sha ?? raw.sha256,
       );
       if (!_canAttachPhoto(prepared)) continue;
       toAttach.add(prepared);

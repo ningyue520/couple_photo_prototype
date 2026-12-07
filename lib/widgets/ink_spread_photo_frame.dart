@@ -410,9 +410,9 @@ class _InkSpreadPhotoFrameState extends State<InkSpreadPhotoFrame>
     if (!pack.isDark) {
       return pack.paperSurface;
     }
-    // 深色主题（静夜暖炭 / 石墨深灰）：高定暗房柔和相纸框，克制不刺眼
-    return Color.lerp(pack.paperSurface, const Color(0xFFF4EFE8), 0.12) ??
-        pack.paperSurface;
+    // 深色暗房精装极细光边：贴近暗房深炭基调，避免厚重死灰塑料边框
+    return Color.lerp(pack.surfaceSecondary, pack.paperSurface, 0.28) ??
+        pack.surfaceSecondary;
   }
 
   Widget _buildTransitionContent({
@@ -1091,78 +1091,90 @@ class _InkAmbientHaloPainter extends CustomPainter {
         Color.lerp(fromColor, toColor, (t * 0.52).clamp(0.0, 1.0)) ?? blended;
 
     final double baseAlpha = isDark
-        ? (richGlow ? 0.34 : 0.24)
-        : (richGlow ? 0.36 : 0.28);
+        ? (richGlow ? 0.24 : 0.18)
+        : (richGlow ? 0.28 : 0.22);
 
-    // 1. 画框四周整体柔和背光（与新旧主色同步 Color.lerp）
-    final double mainRadius =
-        math.max(size.width, size.height) * 0.62 + spread * 1.15;
     final Offset center = Offset(size.width * 0.5, size.height * 0.5);
-    canvas.drawOval(
-      Rect.fromCenter(
-        center: center,
-        width: size.width + spread * 2.2,
-        height: size.height + spread * 2.1,
-      ),
-      Paint()
-        ..shader = ui.Gradient.radial(
-          center,
-          mainRadius,
-          <Color>[
-            blended.withValues(alpha: baseAlpha * 0.92),
-            blended.withValues(alpha: baseAlpha * 0.48),
-            blended.withValues(alpha: 0.0),
-          ],
-          const <double>[0.35, 0.72, 1.0],
-        ),
+
+    // 1. 真椭圆高斯衰减背光（canvas.scale 使径向渐变 1.0 边界与椭圆 100% 贴合，零灰圆盘硬轮廓）
+    final double rx = size.width * 0.86 + spread * 1.35;
+    final double ry = size.height * 0.86 + spread * 1.35;
+    _drawGaussianEllipticalHalo(
+      canvas: canvas,
+      center: center,
+      rx: rx,
+      ry: ry,
+      color: blended,
+      peakAlpha: baseAlpha,
     );
 
-    // 2. 新图晕染起点侧的率先色温溢出（呼应实机图暖冷双侧交融）
+    // 2. 新图晕染起点侧的轻柔色温溢散（同样采用真椭圆渐隐至 0.0，避免偏心圆硬截断）
     final Offset leadAnchor = Offset(
-      size.width * (0.18 + origin.dx * 0.64),
-      size.height * (0.24 + origin.dy * 0.52),
+      size.width * (0.24 + origin.dx * 0.52),
+      size.height * (0.28 + origin.dy * 0.44),
     );
-    final double sideRadius =
-        math.min(size.width, size.height) * 0.68 + spread * 1.05;
-    canvas.drawCircle(
-      leadAnchor,
-      sideRadius,
-      Paint()
-        ..shader = ui.Gradient.radial(
-          leadAnchor,
-          sideRadius,
-          <Color>[
-            leadingColor.withValues(alpha: baseAlpha * 0.72),
-            leadingColor.withValues(alpha: baseAlpha * 0.22),
-            leadingColor.withValues(alpha: 0.0),
-          ],
-          const <double>[0.18, 0.66, 1.0],
-        ),
+    final double sideRx = size.width * 0.68 + spread * 1.15;
+    final double sideRy = size.height * 0.68 + spread * 1.15;
+    _drawGaussianEllipticalHalo(
+      canvas: canvas,
+      center: leadAnchor,
+      rx: sideRx,
+      ry: sideRy,
+      color: leadingColor,
+      peakAlpha: baseAlpha * (t < 0.995 ? 0.62 : 0.34),
     );
 
-    // 3. 对侧保留渐隐旧图余韵，过渡完成后与新图主色融为一体
+    // 3. 过渡中对侧保留渐隐旧图余韵，过渡完成后与新图主色融为一体
     if (t < 0.995 && fromColor != toColor) {
       final Offset trailAnchor = Offset(
-        size.width * (0.18 + (1.0 - origin.dx) * 0.64),
-        size.height * (0.24 + (1.0 - origin.dy) * 0.52),
+        size.width * (0.24 + (1.0 - origin.dx) * 0.52),
+        size.height * (0.28 + (1.0 - origin.dy) * 0.44),
       );
-      final double fadeOut = (1.0 - t * 0.65).clamp(0.0, 1.0);
-      canvas.drawCircle(
-        trailAnchor,
-        sideRadius,
-        Paint()
-          ..shader = ui.Gradient.radial(
-            trailAnchor,
-            sideRadius,
-            <Color>[
-              trailingColor.withValues(alpha: baseAlpha * 0.68 * fadeOut),
-              trailingColor.withValues(alpha: baseAlpha * 0.18 * fadeOut),
-              trailingColor.withValues(alpha: 0.0),
-            ],
-            const <double>[0.18, 0.64, 1.0],
-          ),
+      final double fadeOut = (1.0 - t * 0.70).clamp(0.0, 1.0);
+      _drawGaussianEllipticalHalo(
+        canvas: canvas,
+        center: trailAnchor,
+        rx: sideRx,
+        ry: sideRy,
+        color: trailingColor,
+        peakAlpha: baseAlpha * 0.56 * fadeOut,
       );
     }
+  }
+
+  void _drawGaussianEllipticalHalo({
+    required Canvas canvas,
+    required Offset center,
+    required double rx,
+    required double ry,
+    required Color color,
+    required double peakAlpha,
+  }) {
+    if (rx <= 1.0 || ry <= 1.0 || peakAlpha <= 0.002) {
+      return;
+    }
+    const double unitRadius = 100.0;
+    canvas.save();
+    canvas.translate(center.dx, center.dy);
+    canvas.scale(rx / unitRadius, ry / unitRadius);
+    canvas.drawCircle(
+      Offset.zero,
+      unitRadius,
+      Paint()
+        ..shader = ui.Gradient.radial(
+          Offset.zero,
+          unitRadius,
+          <Color>[
+            color.withValues(alpha: peakAlpha),
+            color.withValues(alpha: peakAlpha * 0.64),
+            color.withValues(alpha: peakAlpha * 0.28),
+            color.withValues(alpha: peakAlpha * 0.08),
+            color.withValues(alpha: 0.0),
+          ],
+          const <double>[0.0, 0.30, 0.58, 0.82, 1.0],
+        ),
+    );
+    canvas.restore();
   }
 
   @override

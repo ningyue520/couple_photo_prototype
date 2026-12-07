@@ -1097,25 +1097,24 @@ class _BucketPhotoPickerSheetBodyState
                 // 至少 1 句见证语
                 Row(
                   children: <Widget>[
-                    Expanded(
-                      child: Text(
-                        '点亮见证语（必填）',
-                        maxLines: 1,
-                        overflow: TextOverflow.ellipsis,
-                        style: ThemeTypography.metaStyle(
-                          color: _needNoteHint
-                              ? theme.dangerColor
-                              : theme.textSecondary,
-                          fontSize: 11.8,
-                          fontWeight: FontWeight.w600,
-                        ),
+                    Text(
+                      '点亮见证语（必填）',
+                      maxLines: 1,
+                      softWrap: false,
+                      style: ThemeTypography.metaStyle(
+                        color: _needNoteHint
+                            ? theme.dangerColor
+                            : theme.textSecondary,
+                        fontSize: 11.8,
+                        fontWeight: FontWeight.w600,
                       ),
                     ),
                     const SizedBox(width: 8),
-                    Flexible(
+                    Expanded(
                       child: Text(
                         '至少写 1 句留给未来的我们',
                         maxLines: 1,
+                        textAlign: TextAlign.right,
                         overflow: TextOverflow.ellipsis,
                         style: ThemeTypography.metaStyle(
                           color: theme.textSecondary.withValues(alpha: 0.72),

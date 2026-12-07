@@ -2329,29 +2329,38 @@ class _TimelineDateSectionHeader extends StatelessWidget {
         ),
         const SizedBox(width: 8),
         Expanded(
-          child: Row(
-            children: <Widget>[
-              Flexible(
-                child: Text(
-                  '$yearPrefix$count 帧',
-                  maxLines: 1,
-                  overflow: TextOverflow.ellipsis,
-                  style: ThemeTypography.monoMetaStyle(
-                    color: theme.textSecondary,
-                    fontSize: 11.5,
-                    letterSpacing: 0.25,
-                    fontWeight: FontWeight.w500,
+          child: LayoutBuilder(
+            builder: (context, constraints) {
+              final double maxLabelW = math.max(
+                0.0,
+                constraints.maxWidth - 22.0,
+              );
+              return Row(
+                children: <Widget>[
+                  ConstrainedBox(
+                    constraints: BoxConstraints(maxWidth: maxLabelW),
+                    child: Text(
+                      '$yearPrefix$count 帧',
+                      maxLines: 1,
+                      overflow: TextOverflow.ellipsis,
+                      style: ThemeTypography.monoMetaStyle(
+                        color: theme.textSecondary,
+                        fontSize: 11.5,
+                        letterSpacing: 0.25,
+                        fontWeight: FontWeight.w500,
+                      ),
+                    ),
                   ),
-                ),
-              ),
-              const SizedBox(width: 10),
-              Expanded(
-                child: Container(
-                  height: 0.6,
-                  color: theme.dividerColor,
-                ),
-              ),
-            ],
+                  const SizedBox(width: 10),
+                  Expanded(
+                    child: Container(
+                      height: 0.6,
+                      color: theme.dividerColor,
+                    ),
+                  ),
+                ],
+              );
+            },
           ),
         ),
       ],

@@ -630,6 +630,15 @@ class CoupleSpaceStore extends ChangeNotifier {
   /// 内存态当前待配对邀请（供 Hub 页重进时无需重新建邀即可恢复 Step 2 二维码）。
   WaxPairingInvite? _activePendingInvite;
 
+  /// 同屏弹幕跨机时钟锚点与本地频控（800ms 冷却 + 10 秒滑窗 <= 6 条，最多记住 128 条弹幕）。
+  static const int _danmakuCooldownMs = 800;
+  static const int _danmakuRateWindowMs = 10 * 1000;
+  static const int _danmakuRateWindowMax = 6;
+  static const int _maxDanmakuAnchors = 128;
+  final Map<String, int> _danmakuLocalAnchors = <String, int>{};
+  int? _lastLocalDanmakuEmittedAtMs;
+  final List<int> _recentLocalDanmakuTimestamps = <int>[];
+
   static const int _consumedRetentionMs = 24 * 60 * 60 * 1000;
 
   bool get isLoaded => _isLoaded;
@@ -721,6 +730,7 @@ class CoupleSpaceStore extends ChangeNotifier {
     _lastPullCursor = null;
     _latestCheckpoint = null;
     _coViewState = null;
+    _resetCoViewDanmakuTracking();
     _discoveredPeers = const <SyncPeerPresence>[];
     _attentionReason = null;
     _spaceKeyMaterial = '';
@@ -875,6 +885,26 @@ class CoupleSpaceStore extends ChangeNotifier {
   /// 查询本机真实局域网私网 IP 与当前监听端口（绝不唤醒网络监听）。
   Future<({String host, int port, bool serverRunning})>
   queryLocalLanAddress() async {
+    final diag = await queryLocalLanDiagnostics();
+    return (
+      host: diag.host,
+      port: diag.port,
+      serverRunning: diag.serverRunning,
+    );
+  }
+
+  /// 查询本机局域网完整诊断信息（含默认网关、全部候选私网 IP 与模拟器 NAT 识别，绝不唤醒网络监听）。
+  Future<
+    ({
+      String host,
+      int port,
+      bool serverRunning,
+      String gateway,
+      List<String> allLanIps,
+      bool isLikelyEmulatorNat,
+    })
+  >
+  queryLocalLanDiagnostics() async {
     try {
       final raw = await _syncChannel.invokeMapMethod<Object?, Object?>(
         'getLocalLanAddress',
@@ -884,14 +914,46 @@ class CoupleSpaceStore extends ChangeNotifier {
         final host = (raw['host'] as String?)?.trim() ?? '';
         final port = (raw['port'] as num?)?.toInt() ?? 0;
         final running = (raw['serverRunning'] as bool?) ?? false;
-        return (host: host, port: port, serverRunning: running);
+        final gateway = (raw['gateway'] as String?)?.trim() ?? '';
+        final rawIps = raw['allLanIps'];
+        final allIps = <String>[];
+        if (rawIps is List) {
+          for (final item in rawIps) {
+            final s = item?.toString().trim() ?? '';
+            if (s.isNotEmpty && !allIps.contains(s)) {
+              allIps.add(s);
+            }
+          }
+        }
+        if (host.isNotEmpty && !allIps.contains(host)) {
+          allIps.insert(0, host);
+        }
+        final isLikelyEmulatorNat =
+            (raw['isLikelyEmulatorNat'] as bool?) ??
+            ((host == '10.0.2.15' || host == '10.0.2.16') &&
+                (gateway == '10.0.2.2' || gateway.isEmpty));
+        return (
+          host: host,
+          port: port,
+          serverRunning: running,
+          gateway: gateway,
+          allLanIps: List<String>.unmodifiable(allIps),
+          isLikelyEmulatorNat: isLikelyEmulatorNat,
+        );
       }
     } on MissingPluginException {
       // 无原生插件环境静默降级
     } on PlatformException {
       // 静默降级
     }
-    return (host: '', port: 0, serverRunning: false);
+    return (
+      host: '',
+      port: 0,
+      serverRunning: false,
+      gateway: '',
+      allLanIps: const <String>[],
+      isLikelyEmulatorNat: false,
+    );
   }
 
   /// 序列化非敏感双人空间状态快照（严禁包含任何空间主密钥明文或暗室路径）。
@@ -1098,6 +1160,11 @@ class CoupleSpaceStore extends ChangeNotifier {
       _mergeEngine.restoreFromCheckpoint(cp);
       _latestCheckpoint = cp;
     }
+    final beforeCoalesceCount = _pendingOutboundOps.length;
+    _coalescePendingOutboundQueue();
+    if (_pendingOutboundOps.length < beforeCoalesceCount) {
+      _schedulePersist();
+    }
     final rawTransportMeta = data['transportMeta'];
     if (rawTransportMeta is Map) {
       _savedTransportMeta = Map<String, dynamic>.unmodifiable(
@@ -1270,6 +1337,13 @@ class CoupleSpaceStore extends ChangeNotifier {
   int get pendingOfflineOpCount => _pendingOutboundOps.length;
   List<SyncOp> get pendingOutboundOps =>
       List<SyncOp>.unmodifiable(_pendingOutboundOps);
+  bool isOpPendingOutbound(String opId) {
+    final cleanId = opId.trim();
+    if (cleanId.isEmpty) return false;
+    return _pendingOutboundOps.any((op) => op.opId == cleanId);
+  }
+  bool _lastRemoteCapsuleDeliveredLive = false;
+  bool get lastRemoteCapsuleDeliveredLive => _lastRemoteCapsuleDeliveredLive;
   TrafficAuditSnapshot get trafficAudit => _trafficAudit;
   CoViewState? get coViewState => _coViewState;
   SyncCheckpoint? get latestCheckpoint => _latestCheckpoint;
@@ -1478,8 +1552,13 @@ class CoupleSpaceStore extends ChangeNotifier {
     Map<SyncTransportKind, CoupleSyncTransport Function()> factories,
   ) async {
     if (!isPaired || _disposed) return false;
-    final kind = _space.transportKind;
-    if (kind == SyncTransportKind.none) return false;
+    var kind = _space.transportKind;
+    if (kind == SyncTransportKind.none) {
+      if (!factories.containsKey(SyncTransportKind.lan)) {
+        return false;
+      }
+      kind = SyncTransportKind.lan;
+    }
     final factory = factories[kind];
     if (factory == null) return false;
     final meta = _savedTransportMeta;
@@ -1574,11 +1653,13 @@ class CoupleSpaceStore extends ChangeNotifier {
     }
 
     if (ok && isPaired && !_disposed) {
-      rememberTransportMeta(<String, dynamic>{
-        ..._savedTransportMeta,
-        if (hasPeerEndpoint) 'lanHost': cleanHost,
-        if (hasPeerEndpoint) 'lanPort': peerPort,
-      });
+      if (hasPeerEndpoint && transport.hasConnectedPeer) {
+        rememberTransportMeta(<String, dynamic>{
+          ..._savedTransportMeta,
+          'lanHost': cleanHost,
+          'lanPort': peerPort,
+        });
+      }
       if (_space.transportKind != SyncTransportKind.lan) {
         _space = _space.copyWith(transportKind: SyncTransportKind.lan);
         _notify();
@@ -1586,6 +1667,39 @@ class CoupleSpaceStore extends ChangeNotifier {
       onRequestBackfill?.call();
     }
     return ok;
+  }
+
+  /// 已配对但通道尚未挂接或局域网暂未连上伴侣时，主动触发一次局域网自动重连或重扫探测。
+  /// 单人未配对态严格 0 字节外联直接返回 `false`。
+  Future<bool> ensureLanListeningOrRescan() async {
+    if (!isPaired || _disposed) return false;
+    final t = _transport;
+    if (t == null) {
+      if (_space.transportKind == SyncTransportKind.none ||
+          _space.transportKind == SyncTransportKind.lan) {
+        final savedHost = (_savedTransportMeta['lanHost'] as String?)?.trim();
+        final savedPort = (_savedTransportMeta['lanPort'] as num?)?.toInt();
+        return autoConnectLanAfterPairing(
+          peerHost: savedHost,
+          peerPort: savedPort,
+        );
+      }
+      return false;
+    }
+    if (t is LanRealtimeTransport && !t.hasConnectedPeer) {
+      if (!t.isServerRunning) {
+        final savedHost = (_savedTransportMeta['lanHost'] as String?)?.trim();
+        final savedPort = (_savedTransportMeta['lanPort'] as num?)?.toInt();
+        return autoConnectLanAfterPairing(
+          peerHost: savedHost,
+          peerPort: savedPort,
+          existingTransport: t,
+        );
+      }
+      await t.refreshDiscoveredPeers(triggerRescan: true);
+      return t.hasConnectedPeer || t.isServerRunning;
+    }
+    return t.connectionState.isReadyForTransfer;
   }
 
   /// 伴侣单方面解除双人绑定后的结构化通知（若有）。
@@ -2115,6 +2229,7 @@ class CoupleSpaceStore extends ChangeNotifier {
     _lastPullCursor = null;
     _latestCheckpoint = null;
     _coViewState = null;
+    _resetCoViewDanmakuTracking();
     _discoveredPeers = const <SyncPeerPresence>[];
     _unverifiedRemoteUnbindSignal = null;
     _rawActivities.clear();
@@ -2236,6 +2351,39 @@ class CoupleSpaceStore extends ChangeNotifier {
     _activePendingInvite = invite;
     _notify();
     return invite;
+  }
+
+  /// 更新当前待配对邀请中的本机局域网监听地址与真实端口（供发起方启动/恢复监听后即时同步二维码）。
+  void updateActivePendingInviteLanEndpoint({
+    required String lanHost,
+    required int lanPort,
+  }) {
+    final cleanHost = lanHost.trim();
+    final safePort = lanPort >= 1024 && lanPort <= 65535 ? lanPort : 0;
+    var changed = false;
+    final active = _activePendingInvite;
+    if (active != null &&
+        (active.lanHost != cleanHost || active.lanPort != safePort)) {
+      _activePendingInvite = active.copyWith(
+        lanHost: cleanHost,
+        lanPort: safePort,
+      );
+      changed = true;
+    }
+    final meta = _space.pendingInviteMeta;
+    if (meta != null &&
+        (meta.lanHost != cleanHost || meta.lanPort != safePort)) {
+      _space = _space.copyWith(
+        pendingInviteMeta: meta.copyWith(
+          lanHost: cleanHost,
+          lanPort: safePort,
+        ),
+      );
+      changed = true;
+    }
+    if (changed) {
+      _notify();
+    }
   }
 
   /// V11.2 加入方扫码接受邀请后，生成携带本机真实成员 ID、公钥、challengeCode 与防伪造 MAC 的双向握手回执码。
@@ -3227,6 +3375,7 @@ class CoupleSpaceStore extends ChangeNotifier {
     _lastAcceptedChallengeCode = '';
     _lastPullCursor = null;
     _coViewState = null;
+    _resetCoViewDanmakuTracking();
     _discoveredPeers = const <SyncPeerPresence>[];
     _attentionReason = null;
 
@@ -3404,10 +3553,24 @@ class CoupleSpaceStore extends ChangeNotifier {
       return false;
     }
 
+    final shouldPersistLanEndpoint =
+        transport is! LanRealtimeTransport || transport.hasConnectedPeer;
     rememberTransportMeta(<String, dynamic>{
-      if (config.lanHost != null && config.lanHost!.trim().isNotEmpty)
+      if (!shouldPersistLanEndpoint &&
+          _savedTransportMeta['lanHost'] is String &&
+          (_savedTransportMeta['lanHost'] as String).trim().isNotEmpty)
+        'lanHost': (_savedTransportMeta['lanHost'] as String).trim(),
+      if (!shouldPersistLanEndpoint &&
+          _savedTransportMeta['lanPort'] is num &&
+          (_savedTransportMeta['lanPort'] as num).toInt() >= 1024)
+        'lanPort': (_savedTransportMeta['lanPort'] as num).toInt(),
+      if (shouldPersistLanEndpoint &&
+          config.lanHost != null &&
+          config.lanHost!.trim().isNotEmpty)
         'lanHost': config.lanHost!.trim(),
-      if (config.lanPort != null && config.lanPort! >= 1024)
+      if (shouldPersistLanEndpoint &&
+          config.lanPort != null &&
+          config.lanPort! >= 1024)
         'lanPort': config.lanPort!,
       if (config.endpointUrl != null && config.endpointUrl!.trim().isNotEmpty)
         'endpointUrl': config.endpointUrl!.trim(),
@@ -3818,7 +3981,14 @@ class CoupleSpaceStore extends ChangeNotifier {
     final effectiveLayer =
         layerOverride ?? albumMeta?.layer ?? SpaceIsolationLayer.shared;
 
+    final canonicalExistingId = _mergeEngine.resolveCanonicalPhotoId(photoId);
+    final existingPhoto = _mergeEngine.photos[canonicalExistingId];
     var resolvedOrderKey = orderKey?.trim() ?? '';
+    if (resolvedOrderKey.isEmpty &&
+        existingPhoto != null &&
+        existingPhoto.orderKey.trim().isNotEmpty) {
+      resolvedOrderKey = existingPhoto.orderKey.trim();
+    }
     if (resolvedOrderKey.isEmpty) {
       final currentPhotos = visiblePhotosInAlbum(albumId);
       final tailKey = currentPhotos.isNotEmpty
@@ -4324,13 +4494,21 @@ class CoupleSpaceStore extends ChangeNotifier {
   }
 
   /// 远程投递未拆封火漆时间胶囊。
+  ///
+  /// 完成后可通过 [lastRemoteCapsuleDeliveredLive] 与 [isOpPendingOutbound]
+  /// 精确区分「已实时加密送达伴侣」还是「已安全暂存离线队列，连线后自动送达」。
   Future<MergeApplyResult> deliverRemoteTimeCapsule({
     required String capsuleId,
     required String title,
     required int unlockAtMs,
     required String sealedCiphertextB64,
+    String? sealStyle,
+    String? linkedAnniversaryTitle,
   }) async {
+    _lastRemoteCapsuleDeliveredLive = false;
     final now = _nowMsProvider();
+    final cleanSealStyle = sealStyle?.trim() ?? '';
+    final cleanLinkedTitle = linkedAnniversaryTitle?.trim() ?? '';
     final op = _buildLocalOp(
       type: SyncOpType.capsuleDeliver,
       entityId: capsuleId,
@@ -4340,10 +4518,17 @@ class CoupleSpaceStore extends ChangeNotifier {
         'unlockAtMs': unlockAtMs,
         'createdAtMs': now,
         'sealedCiphertextB64': sealedCiphertextB64,
+        if (cleanSealStyle.isNotEmpty) 'sealStyle': cleanSealStyle,
+        if (cleanLinkedTitle.isNotEmpty)
+          'linkedAnniversaryTitle': cleanLinkedTitle,
       },
     );
     final res = await _commitLocalOp(op);
     if (res.didMutateState) {
+      _lastRemoteCapsuleDeliveredLive =
+          isPaired &&
+          hasLiveConnectedPeer &&
+          !isOpPendingOutbound(op.opId);
       _recordActivity(
         kind: CoupleActivityKind.capsuleDelivered,
         actorMemberId: _myMemberId,
@@ -4381,6 +4566,11 @@ class CoupleSpaceStore extends ChangeNotifier {
     if (_disposed) return false;
     final now = _nowMsProvider();
     final liveRipples = _coViewState?.liveRipplesAt(now) ?? const <CoViewRipple>[];
+    final liveDanmaku = _mergeLiveDanmaku(
+      existing: _coViewState?.activeDanmaku ?? const <CoViewDanmaku>[],
+      incoming: const <CoViewDanmaku>[],
+      nowMs: now,
+    );
     final nextState = CoViewState(
       sessionId: sessionId,
       activeAlbumId: activeAlbumId,
@@ -4397,6 +4587,8 @@ class CoupleSpaceStore extends ChangeNotifier {
         ...?_coViewState?.participantDeviceIds,
         _myDeviceId,
       },
+      activeDanmaku: liveDanmaku,
+      signalSenderDeviceId: _myDeviceId,
     );
     _coViewState = nextState;
     _notify();
@@ -4405,6 +4597,129 @@ class CoupleSpaceStore extends ChangeNotifier {
       return false;
     }
     return _transport!.sendCoViewSignal(nextState);
+  }
+
+  /// 跨机时钟免疫：首次见到某条远端/本机 `danmakuId` 时锚定本机当前时间 `nowMs`，
+  /// 避免跨机时钟差导致远端弹幕一收到就过期或因后续同屏心跳被重复触发飘屏。
+  int danmakuLocalAnchorMs(String danmakuId, int fallbackEmittedAtMs) {
+    final cleanId = danmakuId.trim();
+    if (cleanId.isEmpty) return fallbackEmittedAtMs;
+    final existing = _danmakuLocalAnchors[cleanId];
+    if (existing != null) return existing;
+    final anchor = _nowMsProvider();
+    _recordDanmakuAnchor(cleanId, anchor);
+    return anchor;
+  }
+
+  /// 发射一条同屏实时飘屏弹幕（内置 800ms 冷却 + 10 秒滑窗最多 6 条 + 暗室路径检查）。
+  ///
+  /// 校验通过后本机 0ms 立即合入 `_coViewState` 并 `_notify()`，若处于已配对且已连线态，
+  /// 复用 `sendCoViewSignal` 加密推送给伴侣（单人未配对态严格 0 外联）。
+  Future<bool> emitCoViewDanmaku({
+    required String text,
+    required String photoId,
+    String albumId = '',
+    String styleTag = 'soft_glass',
+  }) async {
+    if (_disposed) return false;
+    final cleanText = CoViewDanmaku.sanitizeText(text);
+    if (cleanText.isEmpty) return false;
+
+    final cleanPhotoId = photoId.trim();
+    final cleanAlbumId = albumId.trim();
+    final cleanStyleTag = styleTag.trim().isEmpty
+        ? CoViewDanmaku.defaultStyleTag
+        : styleTag.trim();
+
+    if (!_isSafeCoViewDanmakuPayload(
+      text: cleanText,
+      photoId: cleanPhotoId,
+      albumId: cleanAlbumId,
+      styleTag: cleanStyleTag,
+    )) {
+      return false;
+    }
+
+    final now = _nowMsProvider();
+    final lastEmitted = _lastLocalDanmakuEmittedAtMs;
+    if (lastEmitted != null &&
+        now >= lastEmitted &&
+        now - lastEmitted < _danmakuCooldownMs) {
+      return false;
+    }
+    _recentLocalDanmakuTimestamps.removeWhere(
+      (ts) => ts > now || now - ts >= _danmakuRateWindowMs,
+    );
+    if (_recentLocalDanmakuTimestamps.length >= _danmakuRateWindowMax) {
+      return false;
+    }
+
+    _lastLocalDanmakuEmittedAtMs = now;
+    _recentLocalDanmakuTimestamps.add(now);
+
+    final canonicalPhotoId = cleanPhotoId.isEmpty
+        ? (_coViewState?.activePhotoId ?? '')
+        : _mergeEngine.resolveCanonicalPhotoId(cleanPhotoId);
+    final base =
+        _coViewState ??
+        CoViewState(
+          sessionId: 'cv_${_space.spaceId}',
+          activeAlbumId: cleanAlbumId,
+          activePhotoId: canonicalPhotoId,
+          leaderMemberId: _myMemberId,
+          leaderDeviceId: _myDeviceId,
+          updatedAtMs: now,
+          signalSenderDeviceId: _myDeviceId,
+        );
+    final resolvedAlbumId = cleanAlbumId.isNotEmpty
+        ? cleanAlbumId
+        : base.activeAlbumId;
+    final resolvedPhotoId = canonicalPhotoId.isNotEmpty
+        ? canonicalPhotoId
+        : base.activePhotoId;
+    final senderName = (_space.me?.displayName.trim().isNotEmpty ?? false)
+        ? _space.me!.displayName.trim()
+        : '我';
+
+    final danmakuId = 'dmk_${_myDeviceId}_${now}_${++_localSeq}';
+    _recordDanmakuAnchor(danmakuId, now);
+    final item = CoViewDanmaku(
+      danmakuId: danmakuId,
+      senderMemberId: _myMemberId,
+      senderDeviceId: _myDeviceId,
+      senderName: senderName,
+      photoId: resolvedPhotoId,
+      text: cleanText,
+      emittedAtMs: now,
+      ttlMs: CoViewDanmaku.defaultTtlMs,
+      styleTag: cleanStyleTag,
+    );
+
+    final mergedDanmaku = _mergeLiveDanmaku(
+      existing: base.activeDanmaku,
+      incoming: <CoViewDanmaku>[item],
+      nowMs: now,
+    );
+    final next = base.copyWith(
+      activeAlbumId: base.activeAlbumId.isEmpty
+          ? resolvedAlbumId
+          : base.activeAlbumId,
+      activePhotoId: base.activePhotoId.isEmpty
+          ? resolvedPhotoId
+          : base.activePhotoId,
+      updatedAtMs: now,
+      activeRipples: base.liveRipplesAt(now),
+      activeDanmaku: mergedDanmaku,
+      participantDeviceIds: <String>{...base.participantDeviceIds, _myDeviceId},
+      signalSenderDeviceId: _myDeviceId,
+    );
+    _coViewState = next;
+    _notify();
+
+    if (isPaired && _transport != null) {
+      await _transport!.sendCoViewSignal(next);
+    }
+    return true;
   }
 
   /// 从任意设备（手机竖屏或平板横屏）照片内容区局部像素点发射归一化指尖涟漪。
@@ -4451,6 +4766,7 @@ class CoupleSpaceStore extends ChangeNotifier {
           leaderMemberId: _myMemberId,
           leaderDeviceId: _myDeviceId,
           updatedAtMs: now,
+          signalSenderDeviceId: _myDeviceId,
         );
     final ripple = CoViewRipple(
       rippleId: 'rip_${_myDeviceId}_${now}_${++_localSeq}',
@@ -4463,12 +4779,19 @@ class CoupleSpaceStore extends ChangeNotifier {
       label: label,
     );
     final mergedRipples = <CoViewRipple>[...base.liveRipplesAt(now), ripple];
+    final liveDanmaku = _mergeLiveDanmaku(
+      existing: base.activeDanmaku,
+      incoming: const <CoViewDanmaku>[],
+      nowMs: now,
+    );
     final next = base.copyWith(
       updatedAtMs: now,
       normalizedFocusX: normalizedX,
       normalizedFocusY: normalizedY,
       activeRipples: mergedRipples,
+      activeDanmaku: liveDanmaku,
       participantDeviceIds: <String>{...base.participantDeviceIds, _myDeviceId},
+      signalSenderDeviceId: _myDeviceId,
     );
     _coViewState = next;
     _notify();
@@ -4571,6 +4894,81 @@ class CoupleSpaceStore extends ChangeNotifier {
     return result;
   }
 
+  /// 计算幂等覆写类出站操作的 LWW 合并语义键；追加事件类返回 `null`（完整保留）。
+  String? _outboundCoalesceKey(SyncOp op) {
+    final entityId = op.entityId.trim();
+    switch (op.type) {
+      case SyncOpType.albumMetaUpdate:
+        return 'album_meta|$entityId';
+      case SyncOpType.photoUpsert:
+        return 'photo_upsert|${_mergeEngine.resolveCanonicalPhotoId(entityId)}';
+      case SyncOpType.photoFieldUpdate:
+        final field = (op.payload['field'] as String?)?.trim() ?? '';
+        return 'photo_field|${_mergeEngine.resolveCanonicalPhotoId(entityId)}|$field';
+      case SyncOpType.photoReorder:
+        return 'photo_reorder|${_mergeEngine.resolveCanonicalPhotoId(entityId)}';
+      case SyncOpType.dualHeartToggle:
+        return 'dual_heart|${_mergeEngine.resolveCanonicalPhotoId(entityId)}|${op.authorMemberId.trim()}';
+      case SyncOpType.photoHideForMe:
+        return 'photo_hide|${_mergeEngine.resolveCanonicalPhotoId(entityId)}|${op.authorMemberId.trim()}';
+      case SyncOpType.diaryHighlightUpdate:
+        return 'diary_highlight|$entityId|${op.authorMemberId.trim()}';
+      case SyncOpType.spaceMetaUpdate:
+        final field = (op.payload['field'] as String?)?.trim() ?? '';
+        return 'space_meta|$entityId|$field';
+      case SyncOpType.bucketPerspectiveUpsert:
+        return 'bucket_perspective|$entityId|${op.authorMemberId.trim()}';
+      case SyncOpType.capsuleOpen:
+        return 'capsule_open|$entityId';
+      default:
+        return null;
+    }
+  }
+
+  /// 向指定队列按语义键执行 LWW 幂等合并入队（同键仅保留最新 HLC，杜绝离线重复膨胀）。
+  void _enqueueCoalescedOp(List<SyncOp> queue, SyncOp op) {
+    if (queue.any((existing) => existing.opId == op.opId)) {
+      return;
+    }
+    final key = _outboundCoalesceKey(op);
+    if (key == null) {
+      queue.add(op);
+      return;
+    }
+
+    var latest = op;
+    var foundOlderOrSame = false;
+    final removeIndices = <int>[];
+    for (var i = 0; i < queue.length; i++) {
+      final existing = queue[i];
+      if (_outboundCoalesceKey(existing) == key) {
+        if (existing.hlc > latest.hlc) {
+          latest = existing;
+        }
+        removeIndices.add(i);
+        foundOlderOrSame = true;
+      }
+    }
+    if (!foundOlderOrSame) {
+      queue.add(op);
+      return;
+    }
+    for (var i = removeIndices.length - 1; i >= 0; i--) {
+      queue.removeAt(removeIndices[i]);
+    }
+    queue.add(latest);
+  }
+
+  /// 冷启动或恢复快照后对历史待同步队列执行一次性 LWW 语义瘦身去重。
+  void _coalescePendingOutboundQueue() {
+    if (_pendingOutboundOps.length <= 1) return;
+    final original = List<SyncOp>.of(_pendingOutboundOps);
+    _pendingOutboundOps.clear();
+    for (final op in original) {
+      _enqueueCoalescedOp(_pendingOutboundOps, op);
+    }
+  }
+
   void _enqueueOutboundIfPaired(SyncOp op) {
     if (!isPaired) {
       // 单人未配对态 0 外联，也不积压伴侣同步队列。
@@ -4578,7 +4976,7 @@ class CoupleSpaceStore extends ChangeNotifier {
     }
 
     if (op.layer == SpaceIsolationLayer.personal) {
-      _personalLayerOps.add(op);
+      _enqueueCoalescedOp(_personalLayerOps, op);
       return;
     }
 
@@ -4587,9 +4985,8 @@ class CoupleSpaceStore extends ChangeNotifier {
     if (op.type != SyncOpType.albumSurpriseReveal &&
         (op.layer == SpaceIsolationLayer.surpriseDraft ||
             (albumMeta != null && albumMeta.isSealedSurprise))) {
-      _heldSurpriseDraftOps
-          .putIfAbsent(albumId, () => <SyncOp>[])
-          .add(op);
+      final bucket = _heldSurpriseDraftOps.putIfAbsent(albumId, () => <SyncOp>[]);
+      _enqueueCoalescedOp(bucket, op);
       return;
     }
 
@@ -4597,14 +4994,13 @@ class CoupleSpaceStore extends ChangeNotifier {
       op,
       albumMetas: _mergeEngine.albums,
     )) {
-      _pendingOutboundOps.add(op);
+      _enqueueCoalescedOp(_pendingOutboundOps, op);
       _recordSharedOpArchive(op);
     }
   }
 
   void _recordSharedOpArchive(SyncOp op) {
-    if (_sharedOpArchive.any((existing) => existing.opId == op.opId)) return;
-    _sharedOpArchive.add(op);
+    _enqueueCoalescedOp(_sharedOpArchive, op);
     if (_sharedOpArchive.length > _maxSharedOpArchiveEntries) {
       _sharedOpArchive.removeRange(
         0,
@@ -4871,7 +5267,9 @@ class CoupleSpaceStore extends ChangeNotifier {
     for (var round = 0; round < 8; round++) {
       if (!isPaired || _pendingOutboundOps.isEmpty) break;
       final transport = _transport;
-      if (transport == null || !transport.connectionState.isReadyForTransfer) {
+      if (transport == null ||
+          !transport.connectionState.isReadyForTransfer ||
+          (transport is LanRealtimeTransport && !transport.hasConnectedPeer)) {
         _setSyncStatus(CoupleSyncStatus.pendingOfflineQueue);
         break;
       }
@@ -5332,6 +5730,7 @@ class CoupleSpaceStore extends ChangeNotifier {
     _lastAcceptedChallengeCode = '';
     _lastPullCursor = null;
     _coViewState = null;
+    _resetCoViewDanmakuTracking();
     _discoveredPeers = const <SyncPeerPresence>[];
     _attentionReason = null;
 
@@ -5412,19 +5811,149 @@ class CoupleSpaceStore extends ChangeNotifier {
         upper == 'HTTP_410_SPACE_UNBOUND';
   }
 
+  void _resetCoViewDanmakuTracking() {
+    _danmakuLocalAnchors.clear();
+    _lastLocalDanmakuEmittedAtMs = null;
+    _recentLocalDanmakuTimestamps.clear();
+  }
+
+  void _recordDanmakuAnchor(String danmakuId, int anchorMs) {
+    final cleanId = danmakuId.trim();
+    if (cleanId.isEmpty) return;
+    if (_danmakuLocalAnchors.containsKey(cleanId)) return;
+    while (_danmakuLocalAnchors.length >= _maxDanmakuAnchors) {
+      _danmakuLocalAnchors.remove(_danmakuLocalAnchors.keys.first);
+    }
+    _danmakuLocalAnchors[cleanId] = anchorMs;
+  }
+
+  bool _isSafeCoViewDanmakuPayload({
+    required String text,
+    required String photoId,
+    required String albumId,
+    required String styleTag,
+  }) {
+    if (LanAddressGuard.containsVaultOrTraversal(text) ||
+        LanAddressGuard.containsVaultOrTraversal(photoId) ||
+        LanAddressGuard.containsVaultOrTraversal(albumId) ||
+        LanAddressGuard.containsVaultOrTraversal(styleTag)) {
+      return false;
+    }
+    if (!SyncSecurityGuard.validateTextValue(
+          text,
+          fieldPath: 'danmaku.text',
+        ).isAllowed ||
+        !SyncSecurityGuard.validateTextValue(
+          photoId,
+          fieldPath: 'danmaku.photoId',
+        ).isAllowed ||
+        !SyncSecurityGuard.validateTextValue(
+          albumId,
+          fieldPath: 'danmaku.albumId',
+        ).isAllowed) {
+      return false;
+    }
+    return true;
+  }
+
+  List<CoViewDanmaku> _mergeLiveDanmaku({
+    required List<CoViewDanmaku> existing,
+    required List<CoViewDanmaku> incoming,
+    required int nowMs,
+  }) {
+    final byId = <String, CoViewDanmaku>{};
+    void consider(CoViewDanmaku item) {
+      if (item.danmakuId.trim().isEmpty) return;
+      final cleanText = CoViewDanmaku.sanitizeText(item.text);
+      if (cleanText.isEmpty) return;
+      if (!_isSafeCoViewDanmakuPayload(
+        text: cleanText,
+        photoId: item.photoId,
+        albumId: '',
+        styleTag: item.styleTag,
+      )) {
+        return;
+      }
+      final anchorMs = danmakuLocalAnchorMs(item.danmakuId, item.emittedAtMs);
+      final ttl = item.ttlMs > 0 ? item.ttlMs : CoViewDanmaku.defaultTtlMs;
+      if (nowMs >= anchorMs + ttl) return;
+      byId[item.danmakuId] = item.text == cleanText
+          ? item
+          : item.copyWith(text: cleanText);
+    }
+
+    for (final item in existing) {
+      consider(item);
+    }
+    for (final item in incoming) {
+      consider(item);
+    }
+
+    final merged = byId.values.toList()
+      ..sort((a, b) {
+        final anchorA = _danmakuLocalAnchors[a.danmakuId] ?? a.emittedAtMs;
+        final anchorB = _danmakuLocalAnchors[b.danmakuId] ?? b.emittedAtMs;
+        final byAnchor = anchorA.compareTo(anchorB);
+        if (byAnchor != 0) return byAnchor;
+        return a.danmakuId.compareTo(b.danmakuId);
+      });
+    if (merged.length > CoViewState.maxActiveDanmaku) {
+      merged.removeRange(0, merged.length - CoViewState.maxActiveDanmaku);
+    }
+    return List<CoViewDanmaku>.unmodifiable(merged);
+  }
+
   void _applyInboundCoViewSignal(CoViewState incoming) {
-    if (!isPaired || incoming.leaderDeviceId == _myDeviceId) return;
+    if (!isPaired) return;
+    final effectiveSender = incoming.effectiveSenderDeviceId;
+    if (effectiveSender.isEmpty || effectiveSender == _myDeviceId) return;
+
     final now = _nowMsProvider();
     final existingRipples = _coViewState?.liveRipplesAt(now) ?? <CoViewRipple>[];
     final rippleById = <String, CoViewRipple>{
       for (final r in existingRipples) r.rippleId: r,
-      for (final r in incoming.liveRipplesAt(now)) r.rippleId: r,
+      for (final r in incoming.activeRipples)
+        if (r.rippleId.trim().isNotEmpty &&
+            !LanAddressGuard.containsVaultOrTraversal(r.label) &&
+            (r.isActiveAt(now) ||
+                (r.senderDeviceId != _myDeviceId &&
+                    (r.emittedAtMs - now).abs() <= 120000)))
+          r.rippleId: r,
     };
 
+    final mergedDanmaku = _mergeLiveDanmaku(
+      existing: _coViewState?.activeDanmaku ?? const <CoViewDanmaku>[],
+      incoming: incoming.activeDanmaku,
+      nowMs: now,
+    );
+
     final participants = <String>{
+      ...?_coViewState?.participantDeviceIds,
       ...incoming.participantDeviceIds,
       _myDeviceId,
+      effectiveSender,
     };
+
+    // 若本机当前是 Leader，且收到的是 Follower 发来的互动帧（涟漪 / 弹幕），
+    // 仅合并涟漪、弹幕与参与者集合，绝不覆写 Leader 本地的最新翻页与缩放状态。
+    final current = _coViewState;
+    final isFollowerFeedbackToMeAsLeader =
+        current != null &&
+        incoming.leaderDeviceId.trim() == _myDeviceId &&
+        effectiveSender != _myDeviceId;
+
+    if (isFollowerFeedbackToMeAsLeader) {
+      _coViewState = current.copyWith(
+        updatedAtMs: now > current.updatedAtMs ? now : current.updatedAtMs,
+        activeRipples: rippleById.values.toList(growable: false),
+        activeDanmaku: mergedDanmaku,
+        participantDeviceIds: participants,
+        signalSenderDeviceId: effectiveSender,
+      );
+      _notify();
+      return;
+    }
+
     if (incoming.isFollowing && incoming.leaderDeviceId.trim().isNotEmpty) {
       participants.add(incoming.leaderDeviceId.trim());
     } else if (!incoming.isFollowing) {
@@ -5433,7 +5962,9 @@ class CoupleSpaceStore extends ChangeNotifier {
 
     _coViewState = incoming.copyWith(
       activeRipples: rippleById.values.toList(growable: false),
+      activeDanmaku: mergedDanmaku,
       participantDeviceIds: participants,
+      signalSenderDeviceId: effectiveSender,
     );
     _notify();
   }

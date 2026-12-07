@@ -401,6 +401,14 @@ void main() {
       await tester.tap(find.byKey(const Key('wax_export_share_btn')));
       await tester.pumpAndSettle();
 
+      // V11.7 生产默认开启前置核对确认卡：确认后才执行原生封缄导出
+      expect(
+        find.byKey(const Key('wax_delivery_glow_dialog')),
+        findsOneWidget,
+      );
+      await tester.tap(find.byKey(const Key('wax_delivery_glow_confirm_btn')));
+      await tester.pumpAndSettle();
+
       expect(capturedArgs, isNotNull);
       expect(capturedArgs!['passphrase'], '520131');
       expect(capturedArgs!['deliveryMode'], 'share');

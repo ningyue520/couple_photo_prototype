@@ -31,6 +31,7 @@ import '../theme/theme_typography.dart';
 import '../utils/couple_label_parser.dart';
 import '../utils/image_providers.dart';
 import '../widgets/album_action_sheets.dart';
+import '../widgets/co_view_danmaku_stage.dart';
 import '../widgets/couple_co_view_overlay.dart';
 import '../widgets/couple_postcard_exchange_panel.dart';
 import '../widgets/gallery_modal_sheet.dart';
@@ -262,11 +263,16 @@ class _PhotoViewerPageState extends State<PhotoViewerPage>
   final GlobalKey _backVoiceZoneKey = GlobalKey();
   final GlobalKey _backInputZoneKey = GlobalKey();
   final GlobalKey _filmstripZoneKey = GlobalKey();
+  final GlobalKey _danmakuInputZoneKey = GlobalKey();
   final GlobalKey _wideSpreadBackKey = GlobalKey();
   final GlobalKey _moreButtonKey = GlobalKey();
   bool _isMoreMenuOpen = false;
   final TextEditingController _whisperController = TextEditingController();
   final FocusNode _whisperFocusNode = FocusNode();
+  final TextEditingController _danmakuController = TextEditingController();
+  final FocusNode _danmakuFocusNode = FocusNode(
+    debugLabel: 'co_view_danmaku_input',
+  );
   final ValueNotifier<bool> _isCurrentVoicePlayingNotifier =
       ValueNotifier<bool>(false);
   bool _viewerVoiceSessionRequested = false;
@@ -313,6 +319,8 @@ class _PhotoViewerPageState extends State<PhotoViewerPage>
   List<LibraryPhotoEntry>? _coViewCrossAlbumEntries;
   String? _waitingSyncCoViewPhotoId;
   final Map<String, bool> _localFavoriteIntent = <String, bool>{};
+  final Set<String> _togglingFavoritePhotoIds = <String>{};
+  bool _deleteFlowBusy = false;
   late final String _coViewSessionId;
   String? _applyingRemoteCoViewPhotoId;
   bool _exchangeVoiceBusy = false;
@@ -799,6 +807,8 @@ class _PhotoViewerPageState extends State<PhotoViewerPage>
     _sparkleController.dispose();
     _whisperFocusNode.dispose();
     _whisperController.dispose();
+    _danmakuFocusNode.dispose();
+    _danmakuController.dispose();
     _pageController.dispose();
     clearGestureDetailsCache();
     super.dispose();
@@ -2069,6 +2079,7 @@ class _PhotoViewerPageState extends State<PhotoViewerPage>
                 libraryStore: widget.libraryStore,
                 thumbnailProviders: widget.thumbnailProviders,
                 ritualsStore: widget.ritualsStore,
+                coupleSpaceStore: widget.coupleSpaceStore,
               ),
             ),
           );
@@ -2088,6 +2099,7 @@ class _PhotoViewerPageState extends State<PhotoViewerPage>
     final BuildContext? primaryCtx = primary?.context;
     final bool editingText =
         _whisperFocusNode.hasFocus ||
+        _danmakuFocusNode.hasFocus ||
         (primary != null &&
             primary != _keyboardFocusNode &&
             primaryCtx != null &&
@@ -2308,6 +2320,18 @@ class _PhotoViewerPageState extends State<PhotoViewerPage>
       }
       final filmstripRect = _globalRectOf(_filmstripZoneKey, inflate: 12.0);
       if (filmstripRect != null && filmstripRect.contains(event.position)) {
+        _trackingPointer = null;
+        _isDraggingFlipUp = false;
+        _isDraggingFlipDown = false;
+        _isPullingDown = false;
+        return;
+      }
+      final danmakuInputRect = _globalRectOf(
+        _danmakuInputZoneKey,
+        inflate: 8.0,
+      );
+      if (danmakuInputRect != null &&
+          danmakuInputRect.contains(event.position)) {
         _trackingPointer = null;
         _isDraggingFlipUp = false;
         _isDraggingFlipDown = false;
@@ -2722,39 +2746,45 @@ class _PhotoViewerPageState extends State<PhotoViewerPage>
     required AdaptivePhotoTheme theme,
     required DualHeartState currentState,
   }) async {
-    final bool nextLiked = !currentState.includesMine;
-    final bool willBecomeMutual = nextLiked && currentState.includesPartner;
-    unawaited(
-      HapticsService.instance.trigger(
-        willBecomeMutual ? HapticCue.sparkleCharge : HapticCue.lightTap,
-      ),
-    );
-    // 0 延迟同步落盘本地布尔收藏（单/双人态均立即生效）
-    widget.interactionStore.setFavorite(photo.id, nextLiked);
-    final coupleStore = widget.coupleSpaceStore;
-    if (coupleStore != null && coupleStore.isPaired) {
-      setState(() => _localFavoriteIntent[photo.id] = nextLiked);
-      try {
-        await coupleStore.toggleDualHeart(
-          photoId: photo.id,
-          liked: nextLiked,
-        );
-        if (mounted) {
-          setState(() => _localFavoriteIntent.remove(photo.id));
-          if (willBecomeMutual) {
-            GlassToast.show(
-              context,
-              '达成金色双人挚爱 · 已开启防误删保护锁',
-              theme: theme,
-              icon: Icons.auto_awesome_rounded,
-            );
+    if (_togglingFavoritePhotoIds.contains(photo.id)) return;
+    _togglingFavoritePhotoIds.add(photo.id);
+    try {
+      final bool nextLiked = !currentState.includesMine;
+      final bool willBecomeMutual = nextLiked && currentState.includesPartner;
+      unawaited(
+        HapticsService.instance.trigger(
+          willBecomeMutual ? HapticCue.sparkleCharge : HapticCue.lightTap,
+        ),
+      );
+      // 0 延迟同步落盘本地布尔收藏（单/双人态均立即生效）
+      widget.interactionStore.setFavorite(photo.id, nextLiked);
+      final coupleStore = widget.coupleSpaceStore;
+      if (coupleStore != null && coupleStore.isPaired) {
+        setState(() => _localFavoriteIntent[photo.id] = nextLiked);
+        try {
+          await coupleStore.toggleDualHeart(
+            photoId: photo.id,
+            liked: nextLiked,
+          );
+          if (mounted) {
+            setState(() => _localFavoriteIntent.remove(photo.id));
+            if (willBecomeMutual) {
+              GlassToast.show(
+                context,
+                '达成金色双人挚爱 · 已开启防误删保护锁',
+                theme: theme,
+                icon: Icons.auto_awesome_rounded,
+              );
+            }
+          }
+        } catch (_) {
+          if (mounted) {
+            setState(() => _localFavoriteIntent.remove(photo.id));
           }
         }
-      } catch (_) {
-        if (mounted) {
-          setState(() => _localFavoriteIntent.remove(photo.id));
-        }
       }
+    } finally {
+      _togglingFavoritePhotoIds.remove(photo.id);
     }
   }
 
@@ -2818,8 +2848,12 @@ class _PhotoViewerPageState extends State<PhotoViewerPage>
     V3HapticsBridge.trigger('light_tap');
     setState(() => _isMoreMenuOpen = true);
     try {
+      final CoupleSpaceStore? coupleStore = widget.coupleSpaceStore;
+      final int pinCount = coupleStore != null
+          ? coupleStore.mergeEngine.pinNotesForPhoto(entry.photo.id).length
+          : 0;
       final List<LiquidPulloutMenuAction> actions = <LiquidPulloutMenuAction>[
-        // 顶部最高频 4 项核心创作与互动动作
+        // 顶部高频核心创作与互动动作（含单/双人皆可本地使用的「贴角落批注」）
         LiquidPulloutMenuAction(
           icon: Icons.auto_awesome_mosaic_outlined,
           label: '生成明信片分享',
@@ -2855,6 +2889,27 @@ class _PhotoViewerPageState extends State<PhotoViewerPage>
             }());
           },
         ),
+        if (coupleStore != null)
+          LiquidPulloutMenuAction(
+            key: const Key('viewer_pin_note_tile'),
+            icon: _pinNoteModeActive
+                ? Icons.push_pin_rounded
+                : Icons.push_pin_outlined,
+            label: _pinNoteModeActive ? '退出贴批注' : '贴角落批注',
+            isPrimary: true,
+            accentTint: _pinNoteModeActive,
+            trailingBadge: pinCount > 0 ? '$pinCount 条' : null,
+            onTap: () {
+              if (!mounted) return;
+              HapticsService.instance.trigger(HapticCue.lightTap);
+              setState(() {
+                _pinNoteModeActive = !_pinNoteModeActive;
+                if (_pinNoteModeActive && !_showOverlay) {
+                  _showOverlay = true;
+                }
+              });
+            },
+          ),
         LiquidPulloutMenuAction(
           key: const Key('viewer_time_frame_tile'),
           icon: Icons.camera_enhance_outlined,
@@ -2914,27 +2969,8 @@ class _PhotoViewerPageState extends State<PhotoViewerPage>
             }());
           },
         ),
-        // 下方 0.6px 细分隔线收纳其余全部既有动作项（一个不少、Key 全量保留，并新增贴批注入口）
-        if (widget.coupleSpaceStore != null &&
-            widget.coupleSpaceStore!.isPaired) ...<LiquidPulloutMenuAction>[
-          LiquidPulloutMenuAction(
-            key: const Key('viewer_pin_note_tile'),
-            icon: _pinNoteModeActive
-                ? Icons.push_pin_rounded
-                : Icons.push_pin_outlined,
-            label: _pinNoteModeActive ? '退出贴批注模式' : '贴角落微光批注',
-            accentTint: _pinNoteModeActive,
-            onTap: () {
-              if (!mounted) return;
-              HapticsService.instance.trigger(HapticCue.lightTap);
-              setState(() {
-                _pinNoteModeActive = !_pinNoteModeActive;
-                if (_pinNoteModeActive && !_showOverlay) {
-                  _showOverlay = true;
-                }
-              });
-            },
-          ),
+        // 下方 0.6px 细分隔线收纳其余全部既有动作项
+        if (coupleStore != null && coupleStore.isPaired)
           LiquidPulloutMenuAction(
             key: const Key('viewer_coview_toggle_tile'),
             icon: _coViewingEnabled
@@ -2947,7 +2983,6 @@ class _PhotoViewerPageState extends State<PhotoViewerPage>
               _toggleCoViewing(entry);
             },
           ),
-        ],
         LiquidPulloutMenuAction(
           key: const Key('viewer_exif_darkroom_tile'),
           icon: Icons.tune_rounded,
@@ -3024,6 +3059,7 @@ class _PhotoViewerPageState extends State<PhotoViewerPage>
         theme: theme,
         anchorKey: _moreButtonKey,
         actions: actions,
+        maxPrimaryActions: 5,
       );
     } finally {
       if (mounted && _isMoreMenuOpen) {
@@ -3179,136 +3215,142 @@ class _PhotoViewerPageState extends State<PhotoViewerPage>
     LibraryPhotoEntry entry,
     AdaptivePhotoTheme theme,
   ) async {
-    final coupleStore = widget.coupleSpaceStore;
-    if (coupleStore != null && coupleStore.isPaired) {
-      final dualState = coupleStore.dualHeartStateOf(entry.photo.id);
-      if (dualState == DualHeartState.mutual ||
-          dualState == DualHeartState.partnerOnly) {
-        final action = await showGalleryModalSheet<String>(
-          context: context,
-          theme: theme,
-          presentation: GallerySheetPresentation.centeredDialog,
-          title: dualState == DualHeartState.mutual
-              ? '这是一张双人共同挚爱'
-              : '伴侣点亮了这张照片',
-          subtitle: '建议优先仅在你的视野中隐藏，不打扰对方的珍藏',
-          builder: (sheetCtx) => Column(
-            mainAxisSize: MainAxisSize.min,
-            crossAxisAlignment: CrossAxisAlignment.stretch,
-            children: <Widget>[
-              SpringPressable(
-                onTap: () => Navigator.of(sheetCtx).pop('hide_mine'),
-                borderRadius: 14,
-                child: Container(
-                  padding: const EdgeInsets.symmetric(
-                    horizontal: 14,
-                    vertical: 12,
-                  ),
-                  decoration: BoxDecoration(
-                    borderRadius: BorderRadius.circular(14),
-                    color: theme.controlActiveBg,
-                  ),
-                  alignment: Alignment.center,
-                  child: Text(
-                    '仅在我这里隐藏（推荐）',
-                    style: ThemeTypography.bodyStyle(
-                      color: theme.controlActiveFg,
-                      fontWeight: FontWeight.w600,
+    if (_deleteFlowBusy || _isTrashBusy || _deletingPhoto) return;
+    _deleteFlowBusy = true;
+    try {
+      final coupleStore = widget.coupleSpaceStore;
+      if (coupleStore != null && coupleStore.isPaired) {
+        final dualState = coupleStore.dualHeartStateOf(entry.photo.id);
+        if (dualState == DualHeartState.mutual ||
+            dualState == DualHeartState.partnerOnly) {
+          final action = await showGalleryModalSheet<String>(
+            context: context,
+            theme: theme,
+            presentation: GallerySheetPresentation.centeredDialog,
+            title: dualState == DualHeartState.mutual
+                ? '这是一张双人共同挚爱'
+                : '伴侣点亮了这张照片',
+            subtitle: '建议优先仅在你的视野中隐藏，不打扰对方的珍藏',
+            builder: (sheetCtx) => Column(
+              mainAxisSize: MainAxisSize.min,
+              crossAxisAlignment: CrossAxisAlignment.stretch,
+              children: <Widget>[
+                SpringPressable(
+                  onTap: () => Navigator.of(sheetCtx).pop('hide_mine'),
+                  borderRadius: 14,
+                  child: Container(
+                    padding: const EdgeInsets.symmetric(
+                      horizontal: 14,
+                      vertical: 12,
+                    ),
+                    decoration: BoxDecoration(
+                      borderRadius: BorderRadius.circular(14),
+                      color: theme.controlActiveBg,
+                    ),
+                    alignment: Alignment.center,
+                    child: Text(
+                      '仅在我这里隐藏（推荐）',
+                      style: ThemeTypography.bodyStyle(
+                        color: theme.controlActiveFg,
+                        fontWeight: FontWeight.w600,
+                      ),
                     ),
                   ),
                 ),
-              ),
-              const SizedBox(height: 10),
-              SpringPressable(
-                onTap: () => Navigator.of(sheetCtx).pop('trash_both'),
-                borderRadius: 14,
-                child: Container(
-                  padding: const EdgeInsets.symmetric(
-                    horizontal: 14,
-                    vertical: 12,
-                  ),
-                  decoration: BoxDecoration(
-                    borderRadius: BorderRadius.circular(14),
-                    color: theme.surfaceSecondary,
-                  ),
-                  alignment: Alignment.center,
-                  child: Text(
-                    '仍移入 30 天共同回收站',
-                    style: ThemeTypography.bodyStyle(
-                      color: theme.dangerColor,
-                      fontWeight: FontWeight.w500,
+                const SizedBox(height: 10),
+                SpringPressable(
+                  onTap: () => Navigator.of(sheetCtx).pop('trash_both'),
+                  borderRadius: 14,
+                  child: Container(
+                    padding: const EdgeInsets.symmetric(
+                      horizontal: 14,
+                      vertical: 12,
+                    ),
+                    decoration: BoxDecoration(
+                      borderRadius: BorderRadius.circular(14),
+                      color: theme.surfaceSecondary,
+                    ),
+                    alignment: Alignment.center,
+                    child: Text(
+                      '仍移入 30 天共同回收站',
+                      style: ThemeTypography.bodyStyle(
+                        color: theme.dangerColor,
+                        fontWeight: FontWeight.w500,
+                      ),
                     ),
                   ),
                 ),
-              ),
-            ],
-          ),
-        );
-        if (!mounted || action == null) return;
-        if (action == 'hide_mine') {
-          await coupleStore.hidePhotoForMeOnly(
-            photoId: entry.photo.id,
-            hidden: true,
+              ],
+            ),
           );
-          if (!mounted) return;
+          if (!mounted || action == null) return;
+          if (action == 'hide_mine') {
+            await coupleStore.hidePhotoForMeOnly(
+              photoId: entry.photo.id,
+              hidden: true,
+            );
+            if (!mounted) return;
+            GlassToast.show(
+              context,
+              '已仅在你的视野中隐藏，伴侣端完整保留',
+              theme: theme,
+              icon: Icons.visibility_off_outlined,
+            );
+            return;
+          }
+        }
+      }
+      if (_isTrashBusy || _deletingPhoto) return;
+      _isTrashBusy = true;
+      _deletingPhoto = true;
+      _stopLivePhotoPlayback(
+        clearAutoPlayMark: true,
+        resetAnimatedImagePause: true,
+      );
+      _stopViewerVoiceSession();
+      try {
+        final batchId = await widget.libraryStore.softDeletePhotos(
+          albumId: entry.album.albumId,
+          photoIds: <String>[entry.photo.id],
+        );
+        if (!mounted) return;
+        if (batchId == null) {
           GlassToast.show(
             context,
-            '已仅在你的视野中隐藏，伴侣端完整保留',
+            '照片列表已变化，请稍后重试',
             theme: theme,
-            icon: Icons.visibility_off_outlined,
+            icon: Icons.info_outline_rounded,
           );
           return;
         }
-      }
-    }
-    if (_isTrashBusy || _deletingPhoto) return;
-    _isTrashBusy = true;
-    _deletingPhoto = true;
-    _stopLivePhotoPlayback(
-      clearAutoPlayMark: true,
-      resetAnimatedImagePause: true,
-    );
-    _stopViewerVoiceSession();
-    try {
-      final batchId = await widget.libraryStore.softDeletePhotos(
-        albumId: entry.album.albumId,
-        photoIds: <String>[entry.photo.id],
-      );
-      if (!mounted) return;
-      if (batchId == null) {
+        V3HapticsBridge.trigger('glass_switch');
+        _showTrashUndoBar(
+          hostContext: context,
+          theme: theme,
+          message: '已移入 30 天回收站',
+          batchId: batchId,
+        );
+        _reconcileEntriesAfterMutation();
+      } catch (error) {
+        if (!mounted) return;
         GlassToast.show(
           context,
-          '照片列表已变化，请稍后重试',
+          _describeTrashFailure(
+            error,
+            fallback: '移入回收站失败，原照片已保留，请重试',
+          ),
           theme: theme,
-          icon: Icons.info_outline_rounded,
+          icon: Icons.error_outline_rounded,
         );
-        return;
+      } finally {
+        _deletingPhoto = false;
+        _isTrashBusy = false;
+        if (mounted && _liveEntries.isEmpty && !_isPopping) {
+          _reconcileEntriesAfterMutation();
+        }
       }
-      V3HapticsBridge.trigger('glass_switch');
-      _showTrashUndoBar(
-        hostContext: context,
-        theme: theme,
-        message: '已移入 30 天回收站',
-        batchId: batchId,
-      );
-      _reconcileEntriesAfterMutation();
-    } catch (error) {
-      if (!mounted) return;
-      GlassToast.show(
-        context,
-        _describeTrashFailure(
-          error,
-          fallback: '移入回收站失败，原照片已保留，请重试',
-        ),
-        theme: theme,
-        icon: Icons.error_outline_rounded,
-      );
     } finally {
-      _deletingPhoto = false;
-      _isTrashBusy = false;
-      if (mounted && _liveEntries.isEmpty && !_isPopping) {
-        _reconcileEntriesAfterMutation();
-      }
+      _deleteFlowBusy = false;
     }
   }
 
@@ -3824,6 +3866,23 @@ class _PhotoViewerPageState extends State<PhotoViewerPage>
                             topInset: coViewTopInset,
                             showBottomMicroDock: false,
                             inlineMicroDockInTopBar: showSpreadSidePane,
+                            avoidTopPinBanner: _pinNoteModeActive,
+                            onBeforeTapRipple: () {
+                              if (_danmakuFocusNode.hasFocus) {
+                                _danmakuFocusNode.unfocus();
+                                return true;
+                              }
+                              return false;
+                            },
+                            onInlineMicroBubbleEmit: (label) => unawaited(
+                              _emitCoViewDanmaku(
+                                currentEntry,
+                                label,
+                                styleTag: label == CoViewDanmakuStage.heartToken
+                                    ? 'heart'
+                                    : CoViewDanmaku.defaultStyleTag,
+                              ),
+                            ),
                             selectedMicroBubble: _selectedCoViewBubble,
                             onSelectedMicroBubbleChanged: (nextBubble) {
                               if (mounted &&
@@ -3852,7 +3911,7 @@ class _PhotoViewerPageState extends State<PhotoViewerPage>
                     !_showOverlay || _isPopping,
                   ),
                 )
-              else if (isCouplePaired && (isWideSpread || !_isFlipped))
+              else if (coupleStore != null && (isWideSpread || !_isFlipped))
                 Positioned.fill(
                   child: LayoutBuilder(
                     builder: (context, constraints) {
@@ -4037,164 +4096,258 @@ class _PhotoViewerPageState extends State<PhotoViewerPage>
               ),
 
               // 5. 正面底部统一流式 Column（物理 0 重叠）：
-              // 手机同屏微意象条 -> 时光对比胶囊 -> 36dp 胶片条 -> 单卡一体玻璃信息岛（内嵌唯一红心收藏与上滑翻面底缘）
+              // 极净单行同屏弹幕输入条 -> 时光对比胶囊 -> 36dp 胶片条 -> 单卡一体玻璃信息岛（软键盘弹出时局部平滑抬起不重建看图页）
               if (isWideSpread || !_isFlipped)
                 Positioned(
                   left: 0,
                   right: 0,
                   bottom: 0,
-                  child: ValueListenableBuilder<bool>(
-                    valueListenable: _isPullingDownNotifier,
-                    builder: (context, isPulling, _) {
-                      final bool overlayVisible =
-                          baseOverlayVisible && !isPulling;
-                      final PhotoItem? pairedOrigin =
-                          _resolvePublicPairedOrigin(currentPhoto);
-                      final bool showBottomMicroDock =
-                          !showSpreadSidePane &&
-                          showCoViewOverlay &&
-                          widget.coViewOverlayBuilder == null &&
-                          isCouplePaired &&
-                          overlayVisible;
-                      return Column(
-                        mainAxisSize: MainAxisSize.min,
-                        children: <Widget>[
-                          if (showBottomMicroDock)
-                            Padding(
-                              padding: const EdgeInsets.fromLTRB(14, 0, 14, 6),
-                              child: Center(
-                                child: CoViewMicroReactionDock(
-                                  theme: theme,
-                                  selectedBubble: _selectedCoViewBubble,
-                                  onSelectBubble: (nextBubble) {
-                                    if (mounted &&
-                                        _selectedCoViewBubble != nextBubble) {
-                                      setState(
-                                        () => _selectedCoViewBubble = nextBubble,
-                                      );
-                                    }
-                                  },
-                                ),
-                              ),
+                  child: Builder(
+                    builder: (context) {
+                      final double kb = MediaQuery.viewInsetsOf(context).bottom;
+                      return ListenableBuilder(
+                        listenable: Listenable.merge(<Listenable>[
+                          _isPullingDownNotifier,
+                          _danmakuFocusNode,
+                        ]),
+                        builder: (context, _) {
+                          final bool isPulling = _isPullingDownNotifier.value;
+                          final bool overlayVisible =
+                              baseOverlayVisible && !isPulling;
+                          final PhotoItem? pairedOrigin =
+                              _resolvePublicPairedOrigin(currentPhoto);
+                          final bool showDanmakuBar =
+                              showCoViewOverlay &&
+                              widget.coViewOverlayBuilder == null &&
+                              isCouplePaired &&
+                              overlayVisible;
+                          final bool danmakuKeyboardOpen =
+                              showDanmakuBar &&
+                              _danmakuFocusNode.hasFocus &&
+                              kb > 0.0;
+                          final bool hideLowerForKeyboard = danmakuKeyboardOpen;
+
+                          return AnimatedPadding(
+                            duration: reduceMotion
+                                ? Duration.zero
+                                : const Duration(milliseconds: 140),
+                            curve: Curves.easeOutCubic,
+                            padding: EdgeInsets.only(
+                              bottom: danmakuKeyboardOpen ? kb + 6.0 : 0.0,
                             ),
-                          if (pairedOrigin != null)
-                            IgnorePointer(
-                              ignoring: !overlayVisible,
-                              child: AnimatedOpacity(
-                                opacity: overlayVisible ? 1.0 : 0.0,
-                                duration: reduceMotion
-                                    ? Duration.zero
-                                    : const Duration(milliseconds: 180),
-                                child: Padding(
-                                  padding: const EdgeInsets.fromLTRB(
-                                    16,
-                                    0,
-                                    16,
-                                    6,
-                                  ),
-                                  child: _buildTimeCurtainPill(
-                                    theme: theme,
-                                    currentPhoto: currentPhoto,
-                                    originPhoto: pairedOrigin,
-                                  ),
-                                ),
-                              ),
-                            ),
-                          if (entries.length > 1 && !isCompactPhoneLandscape)
-                            KeyedSubtree(
-                              key: _filmstripZoneKey,
-                              child: Padding(
-                                padding: EdgeInsets.only(
-                                  bottom: showSpreadSidePane
-                                      ? math.max(
-                                          MediaQuery.paddingOf(context).bottom,
-                                          8.0,
-                                        )
-                                      : 4.0,
-                                ),
-                                child: ViewerFilmstripScrubber(
-                                  key: const Key('viewer_filmstrip_scrubber'),
-                                  entries: entries,
-                                  currentIndex: safeIdx,
-                                  theme: theme,
-                                  visible: overlayVisible,
-                                  pageListenable: _pageController,
-                                  pageReader: () {
-                                    if (_pageController.positions.length == 1 &&
-                                        _pageController.position.haveDimensions) {
-                                      return _pageController.page ??
-                                          safeIdx.toDouble();
-                                    }
-                                    return safeIdx.toDouble();
-                                  },
-                                  onSelectIndex: (targetIdx, {required immediate}) {
-                                    _jumpToIndexFromFilmstrip(
-                                      targetIdx,
-                                      immediate: immediate,
-                                    );
-                                  },
-                                  onScrubStateChanged: (scrubbing) {
-                                    _isScrubbingFilmstrip = scrubbing;
-                                    if (scrubbing) {
-                                      _stopLivePhotoPlayback();
-                                      _stopViewerVoiceSession();
-                                    }
-                                  },
-                                  onPointerTouchChanged: (touching) {
-                                    _isTouchingFilmstrip = touching;
-                                  },
-                                ),
-                              ),
-                            ),
-                          // 平板横屏右侧明信片侧板已展开时，左侧隐藏底部信息岛，红心收藏迁至右侧侧栏顶栏。
-                          if (!showSpreadSidePane)
-                            ListenableBuilder(
-                              listenable: _bottomBarInteractionListenable,
-                              builder: (context, _) {
-                                final isVoicePlaying =
-                                    _isCurrentVoicePlayingNotifier.value;
-                                final photoVoice = widget.interactionStore
-                                    .voiceNoteFor(currentPhoto.id);
-                                final bottomWhispers = widget.interactionStore
-                                    .whispersFor(currentPhoto);
-                                return ViewerBottomOverlayBar(
-                                  visible: overlayVisible,
-                                  photo: currentPhoto,
-                                  whisperCount: bottomWhispers.length,
-                                  theme: theme,
-                                  flipHintAnimation: _peekController,
-                                  hasVoiceNote: photoVoice != null,
-                                  isVoicePlaying:
-                                      photoVoice != null && isVoicePlaying,
-                                  showFlipHint: !isWideSpread,
-                                  compactLandscape: isCompactPhoneLandscape,
-                                  trailingFavoriteSlot:
-                                      _buildUnifiedFavoriteHeartButton(
-                                        photo: currentPhoto,
-                                        theme: theme,
-                                        coupleStore: coupleStore,
+                            child: Column(
+                              mainAxisSize: MainAxisSize.min,
+                              children: <Widget>[
+                                if (showDanmakuBar)
+                                  KeyedSubtree(
+                                    key: _danmakuInputZoneKey,
+                                    child: Padding(
+                                      padding: EdgeInsets.fromLTRB(
+                                        isCompactPhoneLandscape ? 14 : 16,
+                                        0,
+                                        isCompactPhoneLandscape ? 14 : 16,
+                                        showSpreadSidePane &&
+                                                entries.length <= 1
+                                            ? math.max(
+                                                MediaQuery.paddingOf(
+                                                  context,
+                                                ).bottom,
+                                                10.0,
+                                              )
+                                            : 6.0,
                                       ),
-                                  onInfoCardTap: () => unawaited(
-                                    _openExifDarkroomSheet(
-                                      currentEntry,
-                                      theme,
-                                      isWideSpread: isWideSpread,
+                                      child: showSpreadSidePane
+                                          ? Center(
+                                              child: ConstrainedBox(
+                                                constraints:
+                                                    const BoxConstraints(
+                                                      maxWidth: 440.0,
+                                                    ),
+                                                child: CoViewDanmakuInputBar(
+                                                  theme: theme,
+                                                  controller:
+                                                      _danmakuController,
+                                                  focusNode: _danmakuFocusNode,
+                                                  quickLabels: CoupleCoViewOverlay
+                                                      .microReactionBubbles,
+                                                  selectedQuickLabel:
+                                                      _selectedCoViewBubble,
+                                                  showQuickLabels: false,
+                                                  onQuickLabelTap: (label) =>
+                                                      _handleCoViewQuickReactionTap(
+                                                        currentEntry,
+                                                        label,
+                                                      ),
+                                                  onSendDanmaku: (text) =>
+                                                      _emitCoViewDanmaku(
+                                                        currentEntry,
+                                                        text,
+                                                      ),
+                                                ),
+                                              ),
+                                            )
+                                          : CoViewDanmakuInputBar(
+                                              theme: theme,
+                                              controller: _danmakuController,
+                                              focusNode: _danmakuFocusNode,
+                                              quickLabels: CoupleCoViewOverlay
+                                                  .microReactionBubbles,
+                                              selectedQuickLabel:
+                                                  _selectedCoViewBubble,
+                                              showQuickLabels: true,
+                                              onQuickLabelTap: (label) =>
+                                                  _handleCoViewQuickReactionTap(
+                                                    currentEntry,
+                                                    label,
+                                                  ),
+                                              onSendDanmaku: (text) =>
+                                                  _emitCoViewDanmaku(
+                                                    currentEntry,
+                                                    text,
+                                                  ),
+                                            ),
                                     ),
                                   ),
-                                  onVoiceTap: photoVoice == null
-                                      ? null
-                                      : () => _toggleCurrentPhotoVoice(
-                                          currentPhoto,
+                                if (!hideLowerForKeyboard &&
+                                    pairedOrigin != null)
+                                  IgnorePointer(
+                                    ignoring: !overlayVisible,
+                                    child: AnimatedOpacity(
+                                      opacity: overlayVisible ? 1.0 : 0.0,
+                                      duration: reduceMotion
+                                          ? Duration.zero
+                                          : const Duration(milliseconds: 180),
+                                      child: Padding(
+                                        padding: const EdgeInsets.fromLTRB(
+                                          16,
+                                          0,
+                                          16,
+                                          6,
                                         ),
-                                  onFlipToBackTap: isWideSpread
-                                      ? () => setState(
-                                          () => _spreadSidePaneCollapsed = false,
-                                        )
-                                      : () => _snapFlipTo(true),
-                                );
-                              },
+                                        child: _buildTimeCurtainPill(
+                                          theme: theme,
+                                          currentPhoto: currentPhoto,
+                                          originPhoto: pairedOrigin,
+                                        ),
+                                      ),
+                                    ),
+                                  ),
+                                if (!hideLowerForKeyboard &&
+                                    entries.length > 1 &&
+                                    !isCompactPhoneLandscape)
+                                  KeyedSubtree(
+                                    key: _filmstripZoneKey,
+                                    child: Padding(
+                                      padding: EdgeInsets.only(
+                                        bottom: showSpreadSidePane
+                                            ? math.max(
+                                                MediaQuery.paddingOf(
+                                                  context,
+                                                ).bottom,
+                                                8.0,
+                                              )
+                                            : 4.0,
+                                      ),
+                                      child: ViewerFilmstripScrubber(
+                                        key: const Key(
+                                          'viewer_filmstrip_scrubber',
+                                        ),
+                                        entries: entries,
+                                        currentIndex: safeIdx,
+                                        theme: theme,
+                                        visible: overlayVisible,
+                                        pageListenable: _pageController,
+                                        pageReader: () {
+                                          if (_pageController
+                                                      .positions
+                                                      .length ==
+                                                  1 &&
+                                              _pageController
+                                                  .position
+                                                  .haveDimensions) {
+                                            return _pageController.page ??
+                                                safeIdx.toDouble();
+                                          }
+                                          return safeIdx.toDouble();
+                                        },
+                                        onSelectIndex:
+                                            (targetIdx, {required immediate}) {
+                                              _jumpToIndexFromFilmstrip(
+                                                targetIdx,
+                                                immediate: immediate,
+                                              );
+                                            },
+                                        onScrubStateChanged: (scrubbing) {
+                                          _isScrubbingFilmstrip = scrubbing;
+                                          if (scrubbing) {
+                                            _stopLivePhotoPlayback();
+                                            _stopViewerVoiceSession();
+                                          }
+                                        },
+                                        onPointerTouchChanged: (touching) {
+                                          _isTouchingFilmstrip = touching;
+                                        },
+                                      ),
+                                    ),
+                                  ),
+                                // 平板横屏右侧明信片侧板已展开或弹幕键盘弹出时，左侧隐藏底部信息岛。
+                                if (!hideLowerForKeyboard &&
+                                    !showSpreadSidePane)
+                                  ListenableBuilder(
+                                    listenable: _bottomBarInteractionListenable,
+                                    builder: (context, _) {
+                                      final isVoicePlaying =
+                                          _isCurrentVoicePlayingNotifier.value;
+                                      final photoVoice = widget.interactionStore
+                                          .voiceNoteFor(currentPhoto.id);
+                                      final bottomWhispers = widget
+                                          .interactionStore
+                                          .whispersFor(currentPhoto);
+                                      return ViewerBottomOverlayBar(
+                                        visible: overlayVisible,
+                                        photo: currentPhoto,
+                                        whisperCount: bottomWhispers.length,
+                                        theme: theme,
+                                        flipHintAnimation: _peekController,
+                                        hasVoiceNote: photoVoice != null,
+                                        isVoicePlaying:
+                                            photoVoice != null &&
+                                            isVoicePlaying,
+                                        showFlipHint: !isWideSpread,
+                                        compactLandscape:
+                                            isCompactPhoneLandscape,
+                                        trailingFavoriteSlot:
+                                            _buildUnifiedFavoriteHeartButton(
+                                              photo: currentPhoto,
+                                              theme: theme,
+                                              coupleStore: coupleStore,
+                                            ),
+                                        onInfoCardTap: () => unawaited(
+                                          _openExifDarkroomSheet(
+                                            currentEntry,
+                                            theme,
+                                            isWideSpread: isWideSpread,
+                                          ),
+                                        ),
+                                        onVoiceTap: photoVoice == null
+                                            ? null
+                                            : () => _toggleCurrentPhotoVoice(
+                                                currentPhoto,
+                                              ),
+                                        onFlipToBackTap: isWideSpread
+                                            ? () => setState(
+                                                () =>
+                                                    _spreadSidePaneCollapsed =
+                                                        false,
+                                              )
+                                            : () => _snapFlipTo(true),
+                                      );
+                                    },
+                                  ),
+                              ],
                             ),
-                        ],
+                          );
+                        },
                       );
                     },
                   ),
@@ -4500,7 +4653,40 @@ class _PhotoViewerPageState extends State<PhotoViewerPage>
     );
   }
 
+  Future<bool> _emitCoViewDanmaku(
+    LibraryPhotoEntry entry,
+    String text, {
+    String styleTag = CoViewDanmaku.defaultStyleTag,
+  }) async {
+    final coupleStore = widget.coupleSpaceStore;
+    if (coupleStore == null || !coupleStore.isPaired) return false;
+    return coupleStore.emitCoViewDanmaku(
+      text: text,
+      photoId: entry.photo.id,
+      albumId: entry.album.albumId,
+      styleTag: styleTag,
+    );
+  }
+
+  void _handleCoViewQuickReactionTap(LibraryPhotoEntry entry, String label) {
+    if (mounted && _selectedCoViewBubble != label) {
+      setState(() => _selectedCoViewBubble = label);
+    }
+    unawaited(
+      _emitCoViewDanmaku(
+        entry,
+        label,
+        styleTag: label == CoViewDanmakuStage.heartToken
+            ? 'heart'
+            : CoViewDanmaku.defaultStyleTag,
+      ),
+    );
+  }
+
   void _exitCoViewing(LibraryPhotoEntry entry) {
+    if (_danmakuFocusNode.hasFocus) {
+      _danmakuFocusNode.unfocus();
+    }
     final coupleStore = widget.coupleSpaceStore;
     if (coupleStore != null && coupleStore.isPaired) {
       unawaited(

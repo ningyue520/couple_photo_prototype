@@ -174,7 +174,7 @@ class _PhotoPinNotesOverlayState extends State<PhotoPinNotesOverlay> {
         theme: widget.theme,
         themeListenable: widget.themeListenable,
         themeResolver: widget.themeResolver,
-        title: '贴一条角落微光批注',
+        title: '贴角落批注',
         subtitle: '限 20 字以内的贴身彩蛋，仅在展开态温柔浮现',
         sheetKey: const Key('pin_note_create_sheet'),
         builder: (sheetCtx) => _PinNoteEditorSheetBody(
@@ -354,7 +354,7 @@ class _PhotoPinNotesOverlayState extends State<PhotoPinNotesOverlay> {
             const SizedBox(width: 6),
             Flexible(
               child: Text(
-                '轻点照片贴批注',
+                '轻点照片任意角落贴批注',
                 maxLines: 1,
                 overflow: TextOverflow.ellipsis,
                 style: ThemeTypography.editorialCaptionStyle(
@@ -481,7 +481,7 @@ class _PhotoPinNotesOverlayState extends State<PhotoPinNotesOverlay> {
                       ),
                       const SizedBox(width: 4),
                       Text(
-                        active ? '取消批注' : '贴批注',
+                        active ? '退出贴批注' : '贴角落批注',
                         maxLines: 1,
                         overflow: TextOverflow.ellipsis,
                         style: ThemeTypography.editorialCaptionStyle(
@@ -797,8 +797,7 @@ class _PinNoteEditorSheetBodyState extends State<_PinNoteEditorSheetBody> {
         theme: activeTheme,
         maxLength: PhotoPinNotesOverlay.maxNoteLength,
         currentLength: currentLen,
-        counterHint:
-            '落点 (${widget.nx.toStringAsFixed(2)}, ${widget.ny.toStringAsFixed(2)})',
+        counterHint: '已锁定当前位置',
         child: Column(
           mainAxisSize: MainAxisSize.min,
           crossAxisAlignment: CrossAxisAlignment.stretch,
@@ -825,6 +824,20 @@ class _PinNoteEditorSheetBodyState extends State<_PinNoteEditorSheetBody> {
                   ),
                 ),
                 enabledBorder: OutlineInputBorder(
+                  borderRadius: BorderRadius.circular(14),
+                  borderSide: BorderSide(
+                    color: activeTheme.cardBorderColor,
+                    width: 0.6,
+                  ),
+                ),
+                focusedBorder: OutlineInputBorder(
+                  borderRadius: BorderRadius.circular(14),
+                  borderSide: BorderSide(
+                    color: activeTheme.accent,
+                    width: 1.0,
+                  ),
+                ),
+                disabledBorder: OutlineInputBorder(
                   borderRadius: BorderRadius.circular(14),
                   borderSide: BorderSide(
                     color: activeTheme.cardBorderColor,

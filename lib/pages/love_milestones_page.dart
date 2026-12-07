@@ -14,6 +14,7 @@ import '../services/media_import_service.dart';
 import '../services/memory_interaction_store.dart';
 import '../services/milestone_timeline_service.dart';
 import '../services/rituals_store.dart';
+import '../services/sync/couple_space_store.dart';
 import '../theme/app_theme.dart';
 import '../theme/app_window_spec.dart';
 import '../theme/gallery_theme_pack.dart';
@@ -37,6 +38,7 @@ Future<void> openLoveMilestonesPage(
   required MemoryInteractionStore interactionStore,
   RitualsStore? ritualsStore,
   MediaImportService? mediaService,
+  CoupleSpaceStore? coupleSpaceStore,
 }) {
   return Navigator.of(context).push<void>(
     GalleryPageRoute<void>(
@@ -45,6 +47,7 @@ Future<void> openLoveMilestonesPage(
         interactionStore: interactionStore,
         ritualsStore: ritualsStore,
         mediaService: mediaService,
+        coupleSpaceStore: coupleSpaceStore,
       ),
     ),
   );
@@ -63,12 +66,14 @@ class LoveMilestonesPage extends StatefulWidget {
     required this.interactionStore,
     this.ritualsStore,
     this.mediaService,
+    this.coupleSpaceStore,
   });
 
   final AlbumLibraryStore libraryStore;
   final MemoryInteractionStore interactionStore;
   final RitualsStore? ritualsStore;
   final MediaImportService? mediaService;
+  final CoupleSpaceStore? coupleSpaceStore;
 
   @override
   State<LoveMilestonesPage> createState() => _LoveMilestonesPageState();
@@ -390,6 +395,7 @@ class _LoveMilestonesPageState extends State<LoveMilestonesPage> {
           interactionStore: widget.interactionStore,
           thumbnailProviders: thumbProviders,
           ritualsStore: widget.ritualsStore,
+          coupleSpaceStore: widget.coupleSpaceStore,
         ),
       ),
     );
@@ -576,8 +582,8 @@ class _LoveMilestonesPageState extends State<LoveMilestonesPage> {
               ),
             ),
             const SizedBox(width: 8),
-            Flexible(
-              flex: includeCompactTitle ? 0 : 1,
+            ConstrainedBox(
+              constraints: BoxConstraints(maxWidth: isCompact ? 132 : 168),
               child: Semantics(
                 button: true,
                 label: '导出长卡',

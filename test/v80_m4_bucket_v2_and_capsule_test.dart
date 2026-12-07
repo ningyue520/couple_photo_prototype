@@ -925,11 +925,19 @@ void main() {
           await _pumpFrames(tester, 340);
           expect(stores.rit.timeCapsules.length, countBefore);
 
-          // 再次按住完整 0.8s + 260ms 落印金环定格 -> 正式封存落盘
+          // 再次按住完整 0.8s + 260ms 落印金环定格 -> 弹出「确认封蜡投递」前置核对卡 -> 确认封蜡寄出后落盘
           final fullHold = await tester.startGesture(holdBtnCenter);
           await _pumpFrames(tester, 900);
           await fullHold.up();
           await _pumpFrames(tester, 450);
+          expect(
+            find.byKey(const Key('wax_delivery_glow_dialog')),
+            findsOneWidget,
+          );
+          await tester.tap(
+            find.byKey(const Key('wax_delivery_glow_confirm_btn')),
+          );
+          await _pumpFrames(tester, 1100);
           expect(stores.rit.timeCapsules.length, countBefore + 1);
           final sealed = stores.rit.timeCapsules.firstWhere(
             (c) => c.title == '铜印压蜡封存信',

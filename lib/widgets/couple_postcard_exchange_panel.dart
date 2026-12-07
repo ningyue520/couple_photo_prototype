@@ -1,5 +1,7 @@
 import 'dart:async';
+import 'dart:convert';
 import 'dart:math' as math;
+import 'dart:typed_data';
 import 'dart:ui' show ImageFilter;
 
 import 'package:material_ui/material_ui.dart';
@@ -718,6 +720,13 @@ class _CouplePostcardExchangePanelState
                           borderSide: BorderSide(
                             color: widget.theme.cardBorderColor,
                             width: 0.6,
+                          ),
+                        ),
+                        focusedBorder: OutlineInputBorder(
+                          borderRadius: BorderRadius.circular(14),
+                          borderSide: BorderSide(
+                            color: widget.theme.accent,
+                            width: 1.0,
                           ),
                         ),
                       ),
@@ -2191,9 +2200,8 @@ class _AlbumCollabModeSheetContentState
     setState(() => _syncing = true);
     try {
       if (widget.coupleLibraryBridge != null) {
-        await widget.coupleLibraryBridge!.triggerInitialBackfillIfNeeded(
-          force: true,
-        );
+        // 严禁传 force: true 导致重复造 opId 塞爆同步队列，仅执行幂等增量同步。
+        await widget.coupleLibraryBridge!.triggerInitialBackfillIfNeeded();
       } else {
         widget.store.onRequestBackfill?.call();
       }
@@ -2689,6 +2697,13 @@ class _AlbumCollabModeSheetContentState
                               borderSide: BorderSide(
                                 color: activeTheme.cardBorderColor,
                                 width: 0.6,
+                              ),
+                            ),
+                            focusedBorder: OutlineInputBorder(
+                              borderRadius: BorderRadius.circular(14),
+                              borderSide: BorderSide(
+                                color: activeTheme.accent,
+                                width: 1.0,
                               ),
                             ),
                           ),
@@ -3301,6 +3316,7 @@ class RemoteTimeCapsuleDeliveryCard extends StatefulWidget {
     this.nowMsProvider,
     this.onOpened,
     this.onTapRead,
+    this.sealStyle,
   });
 
   final CoupleSpaceStore store;
@@ -3309,6 +3325,7 @@ class RemoteTimeCapsuleDeliveryCard extends StatefulWidget {
   final int Function()? nowMsProvider;
   final VoidCallback? onOpened;
   final VoidCallback? onTapRead;
+  final WaxSealStyle? sealStyle;
 
   @override
   State<RemoteTimeCapsuleDeliveryCard> createState() =>
@@ -3317,16 +3334,119 @@ class RemoteTimeCapsuleDeliveryCard extends StatefulWidget {
 
 class _RemoteTimeCapsuleDeliveryCardState
     extends State<RemoteTimeCapsuleDeliveryCard> {
+  static const String _sealedCapsuleV2Prefix = 'v2_enc:';
+
   bool _opening = false;
+  WaxSealStyle? _resolvedSealStyle;
+  String? _resolvedStyleCipherKey;
+
+  @override
+  void initState() {
+    super.initState();
+    _resolveRealSealStyleIfNeeded();
+  }
+
+  @override
+  void didUpdateWidget(covariant RemoteTimeCapsuleDeliveryCard oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    if (oldWidget.capsule.capsuleId != widget.capsule.capsuleId ||
+        oldWidget.capsule.sealedCiphertextB64 !=
+            widget.capsule.sealedCiphertextB64 ||
+        oldWidget.sealStyle != widget.sealStyle) {
+      _resolveRealSealStyleIfNeeded();
+    }
+  }
+
+  void _resolveRealSealStyleIfNeeded() {
+    if (widget.sealStyle != null) {
+      _resolvedSealStyle = widget.sealStyle;
+      return;
+    }
+    final raw = widget.capsule.sealedCiphertextB64.trim();
+    if (raw.isEmpty) return;
+    final key = '${widget.capsule.capsuleId}:$raw';
+    if (_resolvedStyleCipherKey == key) return;
+    _resolvedStyleCipherKey = key;
+    unawaited(_decodeSealStyleAsync(widget.capsule.capsuleId, raw, key));
+  }
+
+  Future<void> _decodeSealStyleAsync(
+    String capsuleId,
+    String raw,
+    String expectedKey,
+  ) async {
+    try {
+      Map<Object?, Object?>? parsed;
+      if (raw.startsWith(_sealedCapsuleV2Prefix)) {
+        final b64 = raw.substring(_sealedCapsuleV2Prefix.length);
+        final encrypted = Uint8List.fromList(
+          base64Url.decode(base64Url.normalize(b64)),
+        );
+        final plain = await widget.store.decryptMediaBlob(
+          blobHash: 'capsule:$capsuleId',
+          encryptedBytes: encrypted,
+        );
+        if (plain != null && plain.isNotEmpty) {
+          final obj = jsonDecode(utf8.decode(plain));
+          if (obj is Map) parsed = obj;
+        }
+      } else {
+        final obj = jsonDecode(
+          utf8.decode(base64Url.decode(base64Url.normalize(raw))),
+        );
+        if (obj is Map) parsed = obj;
+      }
+      final rawStyle = parsed?['sealStyle']?.toString().trim() ?? '';
+      if (rawStyle.isEmpty || !mounted || _resolvedStyleCipherKey != expectedKey) {
+        return;
+      }
+      final nextStyle = WaxSealStyle.fromStorage(rawStyle);
+      if (nextStyle != _resolvedSealStyle) {
+        setState(() => _resolvedSealStyle = nextStyle);
+      }
+    } catch (_) {}
+  }
+
+  static String _formatPreciseCountdown(int unlockAtMs, int nowMs) {
+    final diffMs = unlockAtMs - nowMs;
+    if (diffMs <= 0) return '已到启封日，随时破蜡开启';
+    final totalSecs = (diffMs / 1000).ceil();
+    if (totalSecs < 60) {
+      return totalSecs <= 10 ? '距火漆解锁不到 1 分钟' : '距火漆解锁还有 $totalSecs 秒';
+    }
+    final totalMins = (totalSecs / 60).ceil();
+    if (totalMins < 60) {
+      return '距火漆解锁还有 $totalMins 分钟';
+    }
+    final totalHours = totalMins ~/ 60;
+    final remMins = totalMins % 60;
+    if (totalHours < 24) {
+      return remMins == 0
+          ? '距火漆解锁还有 $totalHours 小时'
+          : '距火漆解锁还有 $totalHours 小时 $remMins 分钟';
+    }
+    final days = totalHours ~/ 24;
+    final remHours = totalHours % 24;
+    return remHours == 0
+        ? '距火漆解锁还有 $days 天'
+        : '距火漆解锁还有 $days 天 $remHours 小时';
+  }
 
   Future<void> _handleOpenCapsule() async {
     if (_opening) return;
+    // 当存在 onOpened 宿主接管时（如时光胶囊馆完整破蜡仪式），绝不抢先调用 openRemoteTimeCapsule
+    // 或抢弹「已启封」Toast，统一由破蜡完成回调单次落盘并同步回执，彻底杜绝双写入队与吞仪式。
+    if (widget.onOpened != null) {
+      unawaited(HapticsService.instance.trigger(HapticCue.waxCrack));
+      widget.onOpened!.call();
+      return;
+    }
+
     setState(() => _opening = true);
     unawaited(HapticsService.instance.trigger(HapticCue.waxCrack));
     try {
       await widget.store.openRemoteTimeCapsule(widget.capsule.capsuleId);
       if (!mounted) return;
-      widget.onOpened?.call();
       GlassToast.show(
         context,
         '火漆时间胶囊已启封',
@@ -3366,9 +3486,10 @@ class _RemoteTimeCapsuleDeliveryCardState
     final senderLabel = isFromMe
         ? '我远程投递给 Ta'
         : '${widget.store.space.partner?.displayName ?? "Ta"} 寄来的未拆封火漆胶囊';
-    final remainDays = capsule.unlockAtMs <= nowMs
-        ? 0
-        : ((capsule.unlockAtMs - nowMs) / (24 * 60 * 60 * 1000)).ceil();
+    final effectiveSealStyle =
+        _resolvedSealStyle ??
+        widget.sealStyle ??
+        (capsule.isOpened ? WaxSealStyle.pineStar : WaxSealStyle.crimsonSea);
 
     return OpticalSurfaceCard(
       key: Key('remote_capsule_card_${capsule.capsuleId}'),
@@ -3377,9 +3498,7 @@ class _RemoteTimeCapsuleDeliveryCardState
       child: Row(
         children: <Widget>[
           WaxSealMedallionWidget(
-            style: capsule.isOpened
-                ? WaxSealStyle.pineStar
-                : WaxSealStyle.crimsonSea,
+            style: effectiveSealStyle,
             size: 52,
             brokenRemnant: capsule.isOpened,
           ),
@@ -3412,7 +3531,7 @@ class _RemoteTimeCapsuleDeliveryCardState
                 Text(
                   capsule.isOpened
                       ? '已于启封日拆阅'
-                      : (canOpen ? '已到启封日，随时破蜡开启' : '距火漆解锁还有 $remainDays 天'),
+                      : _formatPreciseCountdown(capsule.unlockAtMs, nowMs),
                   maxLines: 2,
                   overflow: TextOverflow.ellipsis,
                   style: ThemeTypography.monoMetaStyle(
@@ -3946,6 +4065,20 @@ class _BucketPerspectiveEditorSheetBodyState
                   borderSide: BorderSide(
                     color: activeTheme.cardBorderColor,
                     width: 0.6,
+                  ),
+                ),
+                enabledBorder: OutlineInputBorder(
+                  borderRadius: BorderRadius.circular(14),
+                  borderSide: BorderSide(
+                    color: activeTheme.cardBorderColor,
+                    width: 0.6,
+                  ),
+                ),
+                focusedBorder: OutlineInputBorder(
+                  borderRadius: BorderRadius.circular(14),
+                  borderSide: BorderSide(
+                    color: activeTheme.accent,
+                    width: 1.0,
                   ),
                 ),
               ),

@@ -405,14 +405,14 @@ class _InlinePhraseFilterBarState extends State<InlinePhraseFilterBar> {
         final bool isCompactScreen = !isWide &&
             (isNarrow || screenSize.height < 620.0);
         final double phraseFontSize = isWide
-            ? (availWidth >= 760.0 ? 20.5 : 18.0)
-            : (isCompactScreen ? 13.0 : 15.5);
+            ? (availWidth >= 760.0 ? 17.5 : 15.8)
+            : (isCompactScreen ? 12.2 : 13.5);
         final double chipFontSize = isWide
-            ? (availWidth >= 760.0 ? 18.5 : 16.5)
-            : (isCompactScreen ? 12.6 : 14.5);
+            ? (availWidth >= 760.0 ? 18.0 : 16.0)
+            : (isCompactScreen ? 12.6 : 14.2);
         final double chipIconSize = isWide
-            ? (availWidth >= 760.0 ? 18.0 : 16.5)
-            : (isCompactScreen ? 13.0 : 15.0);
+            ? (availWidth >= 760.0 ? 17.5 : 16.0)
+            : (isCompactScreen ? 13.0 : 14.8);
         final double maxChipWidth = math.max(
           92.0,
           math.min(
@@ -420,13 +420,20 @@ class _InlinePhraseFilterBarState extends State<InlinePhraseFilterBar> {
             isWide ? 248.0 : (isCompactScreen ? 156.0 : 200.0),
           ),
         );
+        final double momentPrefixReserve = isWide
+            ? 68.0
+            : (isCompactScreen ? 52.0 : 58.0);
+        final double momentMaxChipWidth = math.max(
+          86.0,
+          math.min(maxChipWidth, availWidth - momentPrefixReserve),
+        );
 
-        final TextStyle phraseWordStyle = ThemeTypography.sectionHeadingStyle(
-          color: theme.textPrimary,
+        final TextStyle phraseWordStyle = ThemeTypography.bodyStyle(
+          color: theme.textSecondary.withValues(alpha: 0.88),
           fontSize: phraseFontSize,
-          fontWeight: FontWeight.w500,
+          fontWeight: FontWeight.w400,
           height: 1.32,
-          letterSpacing: 0.2,
+          letterSpacing: 0.15,
         );
 
         final String yearLabel = widget.value.year == null
@@ -450,39 +457,6 @@ class _InlinePhraseFilterBarState extends State<InlinePhraseFilterBar> {
           mainAxisSize: MainAxisSize.min,
           crossAxisAlignment: CrossAxisAlignment.stretch,
           children: <Widget>[
-            Center(
-              child: Container(
-                key: const Key('inline_phrase_eyebrow_badge'),
-                padding: EdgeInsets.symmetric(
-                  horizontal: isWide ? 14 : (isCompactScreen ? 9 : 11),
-                  vertical: isWide ? 4.5 : (isCompactScreen ? 2 : 3),
-                ),
-                decoration: BoxDecoration(
-                  borderRadius: BorderRadius.circular(999),
-                  color: theme.pack.glassFillElevated.withValues(
-                    alpha: theme.isLight ? 0.72 : 0.60,
-                  ),
-                  border: Border.all(
-                    color: theme.textPrimary.withValues(
-                      alpha: theme.isLight ? 0.68 : 0.64,
-                    ),
-                    width: 0.9,
-                  ),
-                ),
-                child: Text(
-                  '自然语检索',
-                  maxLines: 1,
-                  overflow: TextOverflow.ellipsis,
-                  style: ThemeTypography.metaStyle(
-                    color: theme.textPrimary,
-                    fontSize: isWide ? 12.2 : (isCompactScreen ? 10.2 : 11.0),
-                    fontWeight: FontWeight.w600,
-                    letterSpacing: 0.4,
-                  ),
-                ),
-              ),
-            ),
-            SizedBox(height: isWide ? 12 : (isCompactScreen ? 5 : 8)),
             _buildMaybeAnimatedSize(
               reduceMotion: reduceMotion,
               duration: animDuration,
@@ -494,7 +468,7 @@ class _InlinePhraseFilterBarState extends State<InlinePhraseFilterBar> {
                   alignment: WrapAlignment.center,
                   crossAxisAlignment: WrapCrossAlignment.center,
                   spacing: isWide ? 8 : (isCompactScreen ? 4 : 6),
-                  runSpacing: isWide ? 10 : (isCompactScreen ? 4.5 : 8),
+                  runSpacing: isWide ? 10 : (isCompactScreen ? 5 : 8),
                   children: <Widget>[
                     Text('翻看', style: phraseWordStyle),
                     _InlineMorphPhraseChip(
@@ -543,28 +517,44 @@ class _InlinePhraseFilterBarState extends State<InlinePhraseFilterBar> {
                       reduceMotion: reduceMotion,
                       onTap: () => _togglePicker(InlinePhraseSlot.location),
                     ),
-                    Text('拍下的', style: phraseWordStyle),
-                    _InlineMorphPhraseChip(
-                      slotKey: const Key('inline_phrase_slot_moment'),
-                      pickerTriggerKey: const Key(
-                        'inline_phrase_picker_trigger_moment',
+                    // 将「拍下的」与瞬间胶囊轻编组，防止手机换行时孤词悬垂首行末尾
+                    ConstrainedBox(
+                      constraints: BoxConstraints(maxWidth: availWidth),
+                      child: Row(
+                        key: const Key('inline_phrase_moment_group'),
+                        mainAxisSize: MainAxisSize.min,
+                        crossAxisAlignment: CrossAxisAlignment.center,
+                        children: <Widget>[
+                          Text('拍下的', style: phraseWordStyle),
+                          SizedBox(width: isWide ? 8 : (isCompactScreen ? 4 : 6)),
+                          Flexible(
+                            child: _InlineMorphPhraseChip(
+                              slotKey: const Key('inline_phrase_slot_moment'),
+                              pickerTriggerKey: const Key(
+                                'inline_phrase_picker_trigger_moment',
+                              ),
+                              semanticLabel: '瞬间筛选：${moment.label}，轻点展开选择列表',
+                              theme: theme,
+                              label: moment.label,
+                              icon: moment == InlinePhraseMoment.all
+                                  ? moment.icon
+                                  : moment.activeIcon,
+                              iconColor: momentIconColor,
+                              isActive: moment != InlinePhraseMoment.all,
+                              isExpanded:
+                                  _expandedSlot == InlinePhraseSlot.moment,
+                              fontSize: chipFontSize,
+                              iconSize: chipIconSize,
+                              maxWidth: momentMaxChipWidth,
+                              isWide: isWide,
+                              isCompact: isCompactScreen,
+                              reduceMotion: reduceMotion,
+                              onTap: () =>
+                                  _togglePicker(InlinePhraseSlot.moment),
+                            ),
+                          ),
+                        ],
                       ),
-                      semanticLabel: '瞬间筛选：${moment.label}，轻点展开选择列表',
-                      theme: theme,
-                      label: moment.label,
-                      icon: moment == InlinePhraseMoment.all
-                          ? moment.icon
-                          : moment.activeIcon,
-                      iconColor: momentIconColor,
-                      isActive: moment != InlinePhraseMoment.all,
-                      isExpanded: _expandedSlot == InlinePhraseSlot.moment,
-                      fontSize: chipFontSize,
-                      iconSize: chipIconSize,
-                      maxWidth: maxChipWidth,
-                      isWide: isWide,
-                      isCompact: isCompactScreen,
-                      reduceMotion: reduceMotion,
-                      onTap: () => _togglePicker(InlinePhraseSlot.moment),
                     ),
                     Text('回忆', style: phraseWordStyle),
                   ],
@@ -928,14 +918,16 @@ class _InlineMorphPhraseChip extends StatelessWidget {
     final Color chipBg = (isActive || isExpanded)
         ? theme.pack.glassFillElevated
         : theme.surfaceSecondary.withValues(
-            alpha: theme.isLight ? 0.90 : 0.94,
+            alpha: theme.isLight ? 0.68 : 0.72,
           );
     final Color chipBorder = isExpanded
-        ? theme.accent.withValues(alpha: theme.isLight ? 0.70 : 0.80)
+        ? theme.accent.withValues(alpha: theme.isLight ? 0.68 : 0.78)
         : (isActive
-              ? theme.accent.withValues(alpha: theme.isLight ? 0.48 : 0.62)
-              : theme.cardBorderColor);
-    final double borderWidth = (isActive || isExpanded) ? 0.85 : 0.6;
+              ? theme.accent.withValues(alpha: theme.isLight ? 0.48 : 0.60)
+              : theme.cardBorderColor.withValues(
+                  alpha: theme.isLight ? 0.85 : 0.72,
+                ));
+    final double borderWidth = (isActive || isExpanded) ? 0.8 : 0.5;
 
     final TextStyle labelStyle = useMonoNumeral
         ? ThemeTypography.numeralStyle(
@@ -975,10 +967,12 @@ class _InlineMorphPhraseChip extends StatelessWidget {
               borderRadius: BorderRadius.circular(999),
               color: chipBg,
               border: Border.all(color: chipBorder, width: borderWidth),
-              boxShadow: theme.pack.opticalCardShadows(
-                compact: true,
-                elevation: (isActive || isExpanded) ? 0.68 : 0.32,
-              ),
+              boxShadow: (isActive || isExpanded)
+                  ? theme.pack.opticalCardShadows(
+                      compact: true,
+                      elevation: 0.45,
+                    )
+                  : const <BoxShadow>[],
             ),
             child: OpticalRimOverlay(
               theme: theme,

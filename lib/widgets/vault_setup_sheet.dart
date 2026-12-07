@@ -411,6 +411,7 @@ class _VaultSetupSheetState extends State<VaultSetupSheet> {
   }
 
   Future<void> _submitSetupVault() async {
+    if (_submitting) return;
     setState(() {
       _submitting = true;
       _errorText = null;
@@ -453,6 +454,7 @@ class _VaultSetupSheetState extends State<VaultSetupSheet> {
     required String? newDecoyPin,
     required String successToast,
   }) async {
+    if (_submitting) return;
     setState(() {
       _submitting = true;
       _errorText = null;

@@ -9,10 +9,12 @@ import '../services/album_library_store.dart';
 import '../services/memory_interaction_store.dart';
 import '../services/offline_vision_service.dart';
 import '../services/rituals_store.dart';
+import '../services/sync/couple_space_store.dart';
 import '../theme/app_theme.dart';
 import '../theme/app_window_spec.dart';
 import '../theme/theme_typography.dart';
 import '../utils/image_providers.dart';
+import '../widgets/app_responsive_stage.dart';
 import '../widgets/gallery_back_button.dart';
 import '../widgets/gallery_modal_sheet.dart';
 import '../widgets/gallery_page_route.dart';
@@ -28,6 +30,7 @@ Future<void> openVisionClusterPage(
   required MemoryInteractionStore interactionStore,
   required VisionCategory category,
   RitualsStore? ritualsStore,
+  CoupleSpaceStore? coupleSpaceStore,
 }) {
   return Navigator.of(context).push<void>(
     GalleryPageRoute<void>(
@@ -37,6 +40,7 @@ Future<void> openVisionClusterPage(
         interactionStore: interactionStore,
         category: category,
         ritualsStore: ritualsStore,
+        coupleSpaceStore: coupleSpaceStore,
       ),
     ),
   );
@@ -50,6 +54,7 @@ class VisionClusterPage extends StatelessWidget {
     required this.interactionStore,
     required this.category,
     this.ritualsStore,
+    this.coupleSpaceStore,
   });
 
   final AdaptivePhotoTheme theme;
@@ -57,6 +62,7 @@ class VisionClusterPage extends StatelessWidget {
   final MemoryInteractionStore interactionStore;
   final VisionCategory category;
   final RitualsStore? ritualsStore;
+  final CoupleSpaceStore? coupleSpaceStore;
 
   void _openViewer(
     BuildContext context,
@@ -83,6 +89,7 @@ class VisionClusterPage extends StatelessWidget {
           initialIndex: index,
           interactionStore: interactionStore,
           libraryStore: libraryStore,
+          coupleSpaceStore: coupleSpaceStore,
           thumbnailProviders: thumbProviders,
           ritualsStore: ritualsStore,
         ),
@@ -195,12 +202,17 @@ class VisionClusterPage extends StatelessWidget {
     final screenWidth = spec.width;
     final dpr = MediaQuery.devicePixelRatioOf(context);
     final bool isTablet = spec.isTabletDevice;
+    final double headerHPad = isTablet ? spec.horizontalPadding : 14.0;
     final double gridHPad = isTablet ? spec.horizontalPadding : 6.0;
     final double gridSpacing = isTablet ? 6.0 : 4.0;
-    final double availW = math.max(
+    final double rawCrossWidth = math.max(
       120.0,
-      screenWidth - mediaPadding.horizontal - gridHPad * 2,
+      screenWidth - mediaPadding.horizontal,
     );
+    final double stageWidth = spec.contentMaxWidth.isFinite
+        ? math.min(rawCrossWidth, spec.contentMaxWidth)
+        : rawCrossWidth;
+    final double availW = math.max(120.0, stageWidth - gridHPad * 2);
     final int crossAxisCount = spec.gridColumnsForWidth(
       availW,
       targetTileWidth: 158.0,
@@ -239,13 +251,11 @@ class VisionClusterPage extends StatelessWidget {
               child: Column(
               crossAxisAlignment: CrossAxisAlignment.stretch,
               children: <Widget>[
-                Padding(
-                  padding: EdgeInsets.fromLTRB(
-                    isTablet ? math.max(4.0, spec.horizontalPadding - 5.0) : 6,
-                    spec.isCompactHeight ? 2 : 6,
-                    isTablet ? spec.horizontalPadding : 16,
-                    spec.isCompactHeight ? 4 : 8,
-                  ),
+                AppResponsiveStage(
+                  spec: spec,
+                  horizontalPadding: headerHPad,
+                  topPadding: spec.isCompactHeight ? 2 : 6,
+                  bottomPadding: spec.isCompactHeight ? 4 : 8,
                   child: Row(
                     children: <Widget>[
                       GalleryBackButton(
@@ -313,14 +323,15 @@ class VisionClusterPage extends StatelessWidget {
                                   vertical: 24,
                                 ),
                         )
-                      : GridView.builder(
-                          key: const Key('vision_cluster_grid'),
-                          padding: EdgeInsets.fromLTRB(
-                            gridHPad,
-                            isTablet ? 10 : 8,
-                            gridHPad,
-                            isTablet ? 24 : 20,
-                          ),
+                      : AppResponsiveStage(
+                          spec: spec,
+                          horizontalPadding: gridHPad,
+                          child: GridView.builder(
+                            key: const Key('vision_cluster_grid'),
+                            padding: EdgeInsets.only(
+                              top: isTablet ? 10 : 8,
+                              bottom: isTablet ? 24 : 20,
+                            ),
                           gridDelegate:
                               SliverGridDelegateWithFixedCrossAxisCount(
                                 crossAxisCount: crossAxisCount,
@@ -412,6 +423,7 @@ class VisionClusterPage extends StatelessWidget {
                               ),
                             );
                           },
+                        ),
                         ),
                 ),
               ],
