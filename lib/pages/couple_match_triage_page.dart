@@ -15,6 +15,7 @@ import '../theme/app_motion.dart';
 import '../theme/app_theme.dart';
 import '../theme/app_window_spec.dart';
 import '../theme/theme_typography.dart';
+import '../widgets/app_responsive_stage.dart';
 import '../widgets/gallery_back_button.dart';
 import '../widgets/gallery_modal_sheet.dart';
 import '../widgets/glass_toast.dart';
@@ -863,9 +864,10 @@ class _CoupleMatchTriagePageState extends State<CoupleMatchTriagePage>
             return Column(
               children: <Widget>[
                 if (!widget.embedded) _buildTopBar(context, spec, session),
-                if (widget.embedded && session != null)
+                if (widget.embedded && session != null && !spec.isCompactHeight)
                   _buildEmbeddedSessionToolbar(spec),
-                if (_isSoloOfflineMode) _buildSoloOfflineBanner(spec),
+                if (_isSoloOfflineMode && !spec.isCompactHeight)
+                  _buildSoloOfflineBanner(spec),
                 Expanded(
                   child: buildMainStage(useSplit, constraints.maxWidth),
                 ),
@@ -1011,23 +1013,65 @@ class _CoupleMatchTriagePageState extends State<CoupleMatchTriagePage>
         ],
       ),
     );
-    return Padding(
-      padding: widget.embedded
-          ? const EdgeInsets.fromLTRB(0, 0, 0, 6)
-          : EdgeInsets.fromLTRB(
-              spec.horizontalPadding,
-              4,
-              spec.horizontalPadding,
-              4,
+    if (widget.embedded) {
+      return Padding(padding: const EdgeInsets.fromLTRB(0, 0, 0, 6), child: card);
+    }
+    return AppResponsiveStage(
+      spec: spec,
+      topPadding: 4,
+      bottomPadding: 4,
+      child: card,
+    );
+  }
+
+  Widget _buildCompactResetSessionButton({required bool dense}) {
+    final bool canReset = !_hasInFlightMutation;
+    return clampResponsiveTextScale(
+      context: context,
+      maxScale: 1.15,
+      child: Semantics(
+        button: true,
+        enabled: canReset,
+        label: '重选挑图张数',
+        child: SpringPressable(
+          key: const Key('triage_new_session_btn'),
+          onTap: canReset
+              ? () => setState(() => _activeSessionId = null)
+              : null,
+          borderRadius: 999,
+          child: Container(
+            constraints: BoxConstraints(
+              minWidth: 44,
+              minHeight: dense ? 36 : 44,
             ),
-      child: spec.contentMaxWidth.isFinite && !spec.useLeftNavRail && !widget.embedded
-          ? Center(
-              child: ConstrainedBox(
-                constraints: BoxConstraints(maxWidth: spec.contentMaxWidth),
-                child: card,
+            alignment: Alignment.center,
+            padding: EdgeInsets.symmetric(
+              horizontal: dense ? 10 : 12,
+              vertical: dense ? 6 : 9,
+            ),
+            decoration: BoxDecoration(
+              color: widget.theme.cardSurfaceBg.withValues(
+                alpha: canReset ? 1.0 : 0.55,
               ),
-            )
-          : card,
+              borderRadius: BorderRadius.circular(999),
+              border: Border.all(
+                color: widget.theme.cardBorderColor,
+                width: widget.theme.cardBorderWidth,
+              ),
+            ),
+            child: Text(
+              '重选张数',
+              maxLines: 1,
+              overflow: TextOverflow.ellipsis,
+              style: ThemeTypography.editorialCaptionStyle(
+                color: widget.theme.textPrimary,
+                fontSize: dense ? 11.2 : 11.8,
+                fontWeight: FontWeight.w500,
+              ),
+            ),
+          ),
+        ),
+      ),
     );
   }
 
@@ -1036,14 +1080,10 @@ class _CoupleMatchTriagePageState extends State<CoupleMatchTriagePage>
     AppWindowSpec spec,
     CoTriageSession? session,
   ) {
-    final bool canReset = !_hasInFlightMutation;
-    return Padding(
-      padding: EdgeInsets.fromLTRB(
-        spec.horizontalPadding,
-        spec.isCompactHeight ? 6 : 10,
-        spec.horizontalPadding,
-        spec.isCompactHeight ? 4 : 8,
-      ),
+    return AppResponsiveStage(
+      spec: spec,
+      topPadding: spec.isCompactHeight ? 4 : 10,
+      bottomPadding: spec.isCompactHeight ? 2 : 8,
       child: Row(
         children: <Widget>[
           if (Navigator.of(context).canPop()) ...<Widget>[
@@ -1060,64 +1100,27 @@ class _CoupleMatchTriagePageState extends State<CoupleMatchTriagePage>
                   overflow: TextOverflow.ellipsis,
                   style: ThemeTypography.titleStyle(
                     color: widget.theme.textPrimary,
-                    fontSize: 20.5,
+                    fontSize: spec.isCompactHeight ? 18.0 : 20.5,
                   ),
                 ),
-                Text(
-                  session == null
-                      ? '背靠背双人盲选 · 零剧透默契挑图'
-                      : '顶部仅显示彼此进度 · 绝不剧透单张选择',
-                  maxLines: 1,
-                  overflow: TextOverflow.ellipsis,
-                  style: ThemeTypography.editorialCaptionStyle(
-                    color: widget.theme.textSecondary,
-                    fontSize: 12,
+                if (!spec.isCompactHeight)
+                  Text(
+                    session == null
+                        ? '背靠背双人盲选 · 零剧透默契挑图'
+                        : '顶部仅显示彼此进度 · 绝不剧透单张选择',
+                    maxLines: 1,
+                    overflow: TextOverflow.ellipsis,
+                    style: ThemeTypography.editorialCaptionStyle(
+                      color: widget.theme.textSecondary,
+                      fontSize: 12,
+                    ),
                   ),
-                ),
               ],
             ),
           ),
           if (session != null) ...<Widget>[
             const SizedBox(width: 8),
-            Semantics(
-              button: true,
-              enabled: canReset,
-              label: '重选挑图张数',
-              child: SpringPressable(
-                key: const Key('triage_new_session_btn'),
-                onTap: canReset
-                    ? () => setState(() => _activeSessionId = null)
-                    : null,
-                borderRadius: 999,
-                child: Container(
-                  constraints: const BoxConstraints(minHeight: 44),
-                  alignment: Alignment.center,
-                  padding: const EdgeInsets.symmetric(
-                    horizontal: 12,
-                    vertical: 9,
-                  ),
-                  decoration: BoxDecoration(
-                    color: widget.theme.cardSurfaceBg.withValues(
-                      alpha: canReset ? 1.0 : 0.55,
-                    ),
-                    borderRadius: BorderRadius.circular(999),
-                    border: Border.all(
-                      color: widget.theme.cardBorderColor,
-                      width: 0.6,
-                    ),
-                  ),
-                  child: Text(
-                    '重选张数',
-                    maxLines: 1,
-                    overflow: TextOverflow.ellipsis,
-                    style: ThemeTypography.editorialCaptionStyle(
-                      color: widget.theme.textPrimary,
-                      fontSize: 11.8,
-                    ),
-                  ),
-                ),
-              ),
-            ),
+            _buildCompactResetSessionButton(dense: spec.isCompactHeight),
           ],
         ],
       ),
@@ -1138,197 +1141,299 @@ class _CoupleMatchTriagePageState extends State<CoupleMatchTriagePage>
       if (maxCount > 0) maxCount,
     }.toList()..sort();
 
-    return Center(
-      child: SingleChildScrollView(
-        key: const PageStorageKey<String>('triage_setup_scroll'),
-        padding: widget.embedded
-            ? const EdgeInsets.fromLTRB(0, 0, 0, 20)
-            : EdgeInsets.all(spec.horizontalPadding),
-        child: ConstrainedBox(
-          constraints: const BoxConstraints(maxWidth: 520),
-          child: OpticalSurfaceCard(
-            key: const Key('triage_setup_card'),
-            theme: widget.theme,
-            padding: const EdgeInsets.all(22),
-            child: Column(
-              crossAxisAlignment: CrossAxisAlignment.stretch,
-              children: <Widget>[
-                Row(
+    final Widget setupCard = OpticalSurfaceCard(
+      key: const Key('triage_setup_card'),
+      theme: widget.theme,
+      padding: EdgeInsets.all(spec.isCompactHeight ? 16 : 22),
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.stretch,
+        children: <Widget>[
+          Row(
+            children: <Widget>[
+              Container(
+                width: 44,
+                height: 44,
+                decoration: BoxDecoration(
+                  shape: BoxShape.circle,
+                  color: widget.theme.accentSoft,
+                ),
+                child: Icon(
+                  Icons.style_outlined,
+                  size: 21,
+                  color: widget.theme.accent,
+                ),
+              ),
+              const SizedBox(width: 12),
+              Expanded(
+                child: Column(
+                  crossAxisAlignment: CrossAxisAlignment.start,
                   children: <Widget>[
-                    Container(
-                      width: 44,
-                      height: 44,
-                      decoration: BoxDecoration(
-                        shape: BoxShape.circle,
-                        color: widget.theme.accentSoft,
-                      ),
-                      child: Icon(
-                        Icons.style_outlined,
-                        size: 21,
-                        color: widget.theme.accent,
+                    Text(
+                      _isSoloOfflineMode ? '发起单人快速挑图' : '发起背靠背默契挑图',
+                      style: ThemeTypography.sectionHeadingStyle(
+                        color: widget.theme.textPrimary,
+                        fontSize: 17.5,
                       ),
                     ),
-                    const SizedBox(width: 12),
-                    Expanded(
+                    Text(
+                      '当前相册共有 $maxCount 张候选照片',
+                      style: ThemeTypography.editorialCaptionStyle(
+                        color: widget.theme.textSecondary,
+                      ),
+                    ),
+                  ],
+                ),
+              ),
+            ],
+          ),
+          const SizedBox(height: 16),
+          Text(
+            '选择本轮目标张数',
+            style: ThemeTypography.editorialCaptionStyle(
+              color: widget.theme.textSecondary,
+            ),
+          ),
+          const SizedBox(height: 10),
+          if (presets.isEmpty)
+            GalleryEmptyState(
+              theme: widget.theme,
+              title: '相册还没有候选照片',
+              subtitle: '先向共管相册添加几张照片，再来一起背靠背划卡挑图吧',
+              padding: const EdgeInsets.symmetric(vertical: 16),
+            )
+          else ...<Widget>[
+            Wrap(
+              spacing: 10,
+              runSpacing: 10,
+              children: presets.map((n) {
+                final selected = effectiveTarget == n;
+                final label = n == maxCount ? '全部 $n 张' : '$n 张';
+                return Semantics(
+                  button: true,
+                  selected: selected,
+                  label: '选择本轮目标张数：$label',
+                  child: SpringPressable(
+                    key: Key('triage_target_count_$n'),
+                    onTap: _startingSession
+                        ? null
+                        : () {
+                            unawaited(
+                              HapticsService.instance.trigger(
+                                HapticCue.glassSwitch,
+                              ),
+                            );
+                            setState(() => _selectedTargetCount = n);
+                          },
+                    borderRadius: 14,
+                    child: Container(
+                      constraints: const BoxConstraints(
+                        minWidth: 44,
+                        minHeight: 44,
+                      ),
+                      alignment: Alignment.center,
+                      padding: const EdgeInsets.symmetric(
+                        horizontal: 16,
+                        vertical: 10,
+                      ),
+                      decoration: BoxDecoration(
+                        color: selected
+                            ? widget.theme.controlActiveBg
+                            : widget.theme.surfaceSecondary.withValues(
+                                alpha: 0.55,
+                              ),
+                        borderRadius: BorderRadius.circular(14),
+                      ),
+                      child: Text(
+                        label,
+                        style: ThemeTypography.numeralStyle(
+                          color: selected
+                              ? widget.theme.controlActiveFg
+                              : widget.theme.textPrimary,
+                          fontSize: 14,
+                          fontWeight: FontWeight.w600,
+                        ),
+                      ),
+                    ),
+                  ),
+                );
+              }).toList(growable: false),
+            ),
+            const SizedBox(height: 16),
+            Container(
+              padding: const EdgeInsets.all(13),
+              decoration: BoxDecoration(
+                color: widget.theme.surfaceSecondary.withValues(alpha: 0.45),
+                borderRadius: BorderRadius.circular(14),
+              ),
+              child: Text(
+                '• 右滑留下 · 左滑舍弃 · 上滑金色超爱\n'
+                '• 过程严格盲选不剧透，双方投完同步揭晓 💯 默契 / 🤔 分歧 / 🗑️ 淘汰',
+                style: ThemeTypography.editorialCaptionStyle(
+                  color: widget.theme.textSecondary,
+                  fontSize: 12.2,
+                  height: 1.55,
+                ),
+              ),
+            ),
+            const SizedBox(height: 18),
+            Semantics(
+              button: true,
+              enabled: !_startingSession,
+              label: _isSoloOfflineMode
+                  ? '开始单人快速挑图，共 $effectiveTarget 张'
+                  : '开始背靠背挑图，共 $effectiveTarget 张',
+              child: SpringPressable(
+                key: const Key('triage_start_session_btn'),
+                onTap: _startingSession ? null : _startNewSession,
+                borderRadius: 16,
+                child: Container(
+                  constraints: const BoxConstraints(minHeight: 48),
+                  padding: const EdgeInsets.symmetric(
+                    horizontal: 14,
+                    vertical: 12,
+                  ),
+                  alignment: Alignment.center,
+                  decoration: BoxDecoration(
+                    color: widget.theme.controlActiveBg.withValues(
+                      alpha: _startingSession ? 0.55 : 1.0,
+                    ),
+                    borderRadius: BorderRadius.circular(16),
+                  ),
+                  child: Text(
+                    _startingSession
+                        ? '正在准备本轮挑图…'
+                        : (_isSoloOfflineMode
+                              ? '开始单人快速挑图（$effectiveTarget 张）'
+                              : '开始背靠背挑图（$effectiveTarget 张）'),
+                    maxLines: 2,
+                    overflow: TextOverflow.ellipsis,
+                    textAlign: TextAlign.center,
+                    style: ThemeTypography.bodyStyle(
+                      color: widget.theme.controlActiveFg,
+                      fontSize: 14.5,
+                      fontWeight: FontWeight.w600,
+                    ),
+                  ),
+                ),
+              ),
+            ),
+          ],
+        ],
+      ),
+    );
+
+    final previewIds = candidates.take(6).toList(growable: false);
+    final bool showWidePreview =
+        !spec.isCompactHeight && previewIds.isNotEmpty && spec.width >= 880.0;
+
+    final Widget setupStageContent = LayoutBuilder(
+      builder: (context, setupConstraints) {
+        final bool twoColSetup =
+            showWidePreview && setupConstraints.maxWidth >= 780.0;
+        if (!twoColSetup) {
+          return Center(
+            child: ConstrainedBox(
+              constraints: const BoxConstraints(maxWidth: 560),
+              child: setupCard,
+            ),
+          );
+        }
+        final double stageW = math.min(920.0, setupConstraints.maxWidth);
+        final double previewPaneInnerW = math.max(
+          160.0,
+          (stageW - 18.0) * (44.0 / 100.0) - 40.0,
+        );
+        const double previewGap = 10.0;
+        final int previewCols = previewIds.length <= 2 ? 2 : 3;
+        final double previewTileW = math.max(
+          56.0,
+          (previewPaneInnerW - previewGap * (previewCols - 1)) / previewCols,
+        );
+        return Center(
+          child: ConstrainedBox(
+            constraints: const BoxConstraints(maxWidth: 920),
+            child: IntrinsicHeight(
+              child: Row(
+                crossAxisAlignment: CrossAxisAlignment.stretch,
+                children: <Widget>[
+                  Expanded(flex: 56, child: setupCard),
+                  const SizedBox(width: 18),
+                  Expanded(
+                    flex: 44,
+                    child: OpticalSurfaceCard(
+                      theme: widget.theme,
+                      padding: const EdgeInsets.all(20),
                       child: Column(
-                        crossAxisAlignment: CrossAxisAlignment.start,
+                        crossAxisAlignment: CrossAxisAlignment.stretch,
                         children: <Widget>[
                           Text(
-                            _isSoloOfflineMode ? '发起单人快速挑图' : '发起背靠背默契挑图',
+                            '候选照片预览',
                             style: ThemeTypography.sectionHeadingStyle(
                               color: widget.theme.textPrimary,
-                              fontSize: 17.5,
+                              fontSize: 15.5,
                             ),
                           ),
+                          const SizedBox(height: 4),
                           Text(
-                            '当前相册共有 $maxCount 张候选照片',
+                            '本轮将按序抽取 $effectiveTarget 张背靠背独立划卡',
                             style: ThemeTypography.editorialCaptionStyle(
                               color: widget.theme.textSecondary,
+                              fontSize: 12,
+                            ),
+                          ),
+                          const SizedBox(height: 14),
+                          Wrap(
+                            spacing: previewGap,
+                            runSpacing: previewGap,
+                            children: List<Widget>.generate(
+                              previewIds.length,
+                              (i) {
+                                final pid = previewIds[i];
+                                final photo =
+                                    widget.store.mergeEngine.photos[pid];
+                                return SizedBox(
+                                  width: previewTileW,
+                                  height: previewTileW,
+                                  child: ClipRRect(
+                                    borderRadius: BorderRadius.circular(12),
+                                    child: widget.photoPreviewBuilder != null
+                                        ? widget.photoPreviewBuilder!(
+                                            context,
+                                            pid,
+                                          )
+                                        : _DefaultPolaroidPreview(
+                                            photoId: pid,
+                                            photo: photo,
+                                            theme: widget.theme,
+                                            orderLabel:
+                                                'NO.${(i + 1).toString().padLeft(2, '0')}',
+                                          ),
+                                  ),
+                                );
+                              },
                             ),
                           ),
                         ],
                       ),
                     ),
-                  ],
-                ),
-                const SizedBox(height: 16),
-                Text(
-                  '选择本轮目标张数',
-                  style: ThemeTypography.editorialCaptionStyle(
-                    color: widget.theme.textSecondary,
-                  ),
-                ),
-                const SizedBox(height: 10),
-                if (presets.isEmpty)
-                  GalleryEmptyState(
-                    theme: widget.theme,
-                    title: '相册还没有候选照片',
-                    subtitle: '先向共管相册添加几张照片，再来一起背靠背划卡挑图吧',
-                    padding: const EdgeInsets.symmetric(vertical: 16),
-                  )
-                else ...<Widget>[
-                  Wrap(
-                    spacing: 10,
-                    runSpacing: 10,
-                    children: presets.map((n) {
-                      final selected = effectiveTarget == n;
-                      final label = n == maxCount ? '全部 $n 张' : '$n 张';
-                      return Semantics(
-                        button: true,
-                        selected: selected,
-                        label: '选择本轮目标张数：$label',
-                        child: SpringPressable(
-                          key: Key('triage_target_count_$n'),
-                          onTap: _startingSession
-                              ? null
-                              : () {
-                                  unawaited(
-                                    HapticsService.instance.trigger(
-                                      HapticCue.glassSwitch,
-                                    ),
-                                  );
-                                  setState(() => _selectedTargetCount = n);
-                                },
-                          borderRadius: 14,
-                          child: Container(
-                            constraints: const BoxConstraints(
-                              minWidth: 44,
-                              minHeight: 44,
-                            ),
-                            alignment: Alignment.center,
-                            padding: const EdgeInsets.symmetric(
-                              horizontal: 16,
-                              vertical: 10,
-                            ),
-                            decoration: BoxDecoration(
-                              color: selected
-                                  ? widget.theme.controlActiveBg
-                                  : widget.theme.surfaceSecondary.withValues(
-                                      alpha: 0.55,
-                                    ),
-                              borderRadius: BorderRadius.circular(14),
-                            ),
-                            child: Text(
-                              label,
-                              style: ThemeTypography.numeralStyle(
-                                color: selected
-                                    ? widget.theme.controlActiveFg
-                                    : widget.theme.textPrimary,
-                                fontSize: 14,
-                                fontWeight: FontWeight.w600,
-                              ),
-                            ),
-                          ),
-                        ),
-                      );
-                    }).toList(growable: false),
-                  ),
-                  const SizedBox(height: 16),
-                  Container(
-                    padding: const EdgeInsets.all(13),
-                    decoration: BoxDecoration(
-                      color: widget.theme.surfaceSecondary.withValues(
-                        alpha: 0.45,
-                      ),
-                      borderRadius: BorderRadius.circular(14),
-                    ),
-                    child: Text(
-                      '• 右滑留下 · 左滑舍弃 · 上滑金色超爱\n'
-                      '• 过程严格盲选不剧透，双方投完同步揭晓 💯 默契 / 🤔 分歧 / 🗑️ 淘汰',
-                      style: ThemeTypography.editorialCaptionStyle(
-                        color: widget.theme.textSecondary,
-                        fontSize: 12.2,
-                        height: 1.55,
-                      ),
-                    ),
-                  ),
-                  const SizedBox(height: 18),
-                  Semantics(
-                    button: true,
-                    enabled: !_startingSession,
-                    label: _isSoloOfflineMode
-                        ? '开始单人快速挑图，共 $effectiveTarget 张'
-                        : '开始背靠背挑图，共 $effectiveTarget 张',
-                    child: SpringPressable(
-                      key: const Key('triage_start_session_btn'),
-                      onTap: _startingSession ? null : _startNewSession,
-                      borderRadius: 16,
-                      child: Container(
-                        constraints: const BoxConstraints(minHeight: 48),
-                        padding: const EdgeInsets.symmetric(
-                          horizontal: 14,
-                          vertical: 12,
-                        ),
-                        alignment: Alignment.center,
-                        decoration: BoxDecoration(
-                          color: widget.theme.controlActiveBg.withValues(
-                            alpha: _startingSession ? 0.55 : 1.0,
-                          ),
-                          borderRadius: BorderRadius.circular(16),
-                        ),
-                        child: Text(
-                          _startingSession
-                              ? '正在准备本轮挑图…'
-                              : (_isSoloOfflineMode
-                                    ? '开始单人快速挑图（$effectiveTarget 张）'
-                                    : '开始背靠背挑图（$effectiveTarget 张）'),
-                          maxLines: 2,
-                          overflow: TextOverflow.ellipsis,
-                          textAlign: TextAlign.center,
-                          style: ThemeTypography.bodyStyle(
-                            color: widget.theme.controlActiveFg,
-                            fontSize: 14.5,
-                            fontWeight: FontWeight.w600,
-                          ),
-                        ),
-                      ),
-                    ),
                   ),
                 ],
-              ],
+              ),
             ),
           ),
-        ),
+        );
+      },
+    );
+
+    return Center(
+      child: SingleChildScrollView(
+        key: const PageStorageKey<String>('triage_setup_scroll'),
+        padding: widget.embedded
+            ? const EdgeInsets.fromLTRB(0, 0, 0, 20)
+            : EdgeInsets.symmetric(vertical: spec.isCompactHeight ? 8 : 20),
+        child: widget.embedded
+            ? setupStageContent
+            : AppResponsiveStage(spec: spec, child: setupStageContent),
       ),
     );
   }
@@ -1341,7 +1446,7 @@ class _CoupleMatchTriagePageState extends State<CoupleMatchTriagePage>
   }) {
     final readyForReveal = _isSessionReadyForReveal(session, pair);
     final nextPhoto = _nextUnvotedPhotoId(session);
-    final double maxW = spec.isPhoneLandscape ? 560.0 : spec.contentMaxWidth;
+    final double maxW = spec.isPhoneLandscape ? 600.0 : spec.contentMaxWidth;
     final Widget stage = Column(
       key: const Key('triage_phone_stage'),
       children: <Widget>[
@@ -1350,12 +1455,14 @@ class _CoupleMatchTriagePageState extends State<CoupleMatchTriagePage>
               ? const EdgeInsets.fromLTRB(0, 0, 0, 6)
               : EdgeInsets.symmetric(
                   horizontal: spec.horizontalPadding,
-                  vertical: 6,
+                  vertical: spec.isCompactHeight ? 2 : 6,
                 ),
           child: _buildProgressHeader(
             session,
+            spec: spec,
             pair: pair,
             isTrueSolo: isTrueSolo,
+            showCompactResetAction: widget.embedded && spec.isCompactHeight,
           ),
         ),
         Expanded(
@@ -1372,7 +1479,7 @@ class _CoupleMatchTriagePageState extends State<CoupleMatchTriagePage>
                         spec,
                         session,
                         nextPhoto,
-                        isWide: false,
+                        isWide: spec.isTabletDevice,
                       )),
         ),
       ],
@@ -1398,131 +1505,153 @@ class _CoupleMatchTriagePageState extends State<CoupleMatchTriagePage>
     final nextPhoto = _nextUnvotedPhotoId(session);
     final double effectiveW =
         availableWidth.isFinite && availableWidth > 0
-        ? availableWidth
+        ? (spec.contentMaxWidth.isFinite && !widget.embedded
+              ? math.min(availableWidth, spec.contentMaxWidth)
+              : availableWidth)
         : spec.width;
     final double rightRailWidth = widget.embedded
-        ? math.min(300.0, effectiveW * 0.34).clamp(220.0, 300.0)
+        ? math.min(320.0, effectiveW * 0.34).clamp(220.0, 320.0)
         : (spec.isCompactHeight
-              ? math.min(272.0, effectiveW * 0.36).clamp(210.0, 272.0)
-              : 340.0);
+              ? math.min(272.0, effectiveW * 0.35).clamp(210.0, 272.0)
+              : math.min(400.0, effectiveW * 0.34).clamp(280.0, 400.0));
 
-    return Padding(
+    final Widget splitRow = Row(
       key: const Key('triage_tablet_split_stage'),
-      padding: widget.embedded
-          ? const EdgeInsets.fromLTRB(0, 0, 0, 8)
-          : EdgeInsets.fromLTRB(
-              spec.horizontalPadding,
-              spec.isCompactHeight ? 2 : 6,
-              spec.horizontalPadding,
-              spec.isCompactHeight ? 8 : 20,
-            ),
-      child: Row(
-        crossAxisAlignment: CrossAxisAlignment.stretch,
-        children: <Widget>[
-          Expanded(
-            flex: 62,
-            child: KeyedSubtree(
-              key: widget.embedded ? null : const Key('split_left_pane_top'),
-              child: Container(
-                key: const Key('triage_tablet_left_stage'),
-                child: readyForReveal
-                    ? _buildRevealReport(
-                        session,
-                        spec,
-                        pair: pair,
-                        isTrueSolo: isTrueSolo,
-                      )
-                    : (nextPhoto == null
-                          ? _buildWaitingForPartnerCard(session)
-                          : _buildSwipeDeckArea(
-                              spec,
-                              session,
-                              nextPhoto,
-                              isWide: true,
-                            )),
-              ),
+      crossAxisAlignment: CrossAxisAlignment.stretch,
+      children: <Widget>[
+        Expanded(
+          flex: 62,
+          child: KeyedSubtree(
+            key: widget.embedded ? null : const Key('split_left_pane_top'),
+            child: Container(
+              key: const Key('triage_tablet_left_stage'),
+              child: readyForReveal
+                  ? _buildRevealReport(
+                      session,
+                      spec,
+                      pair: pair,
+                      isTrueSolo: isTrueSolo,
+                    )
+                  : (nextPhoto == null
+                        ? _buildWaitingForPartnerCard(session)
+                        : _buildSwipeDeckArea(
+                            spec,
+                            session,
+                            nextPhoto,
+                            isWide: true,
+                          )),
             ),
           ),
-          SizedBox(width: spec.isCompactHeight ? 12 : 16),
-          SizedBox(
-            key: const Key('triage_tablet_right_rail'),
-            width: rightRailWidth,
-            child: KeyedSubtree(
-              key: widget.embedded ? null : const Key('split_right_pane_top'),
-              child: _buildLazyRightRail(
-                session,
-                pair: pair,
-                isTrueSolo: isTrueSolo,
-                revealed: readyForReveal,
-              ),
+        ),
+        SizedBox(width: spec.isCompactHeight ? 10 : 16),
+        SizedBox(
+          key: const Key('triage_tablet_right_rail'),
+          width: rightRailWidth,
+          child: KeyedSubtree(
+            key: widget.embedded ? null : const Key('split_right_pane_top'),
+            child: _buildLazyRightRail(
+              session,
+              spec: spec,
+              pair: pair,
+              isTrueSolo: isTrueSolo,
+              revealed: readyForReveal,
             ),
           ),
-        ],
-      ),
+        ),
+      ],
+    );
+
+    if (widget.embedded) {
+      return Padding(
+        padding: EdgeInsets.fromLTRB(0, 0, 0, spec.isCompactHeight ? 4 : 8),
+        child: splitRow,
+      );
+    }
+    return AppResponsiveStage(
+      spec: spec,
+      topPadding: spec.isCompactHeight ? 2 : 6,
+      bottomPadding: spec.isCompactHeight ? 6 : 20,
+      child: splitRow,
     );
   }
 
   Widget _buildLazyRightRail(
     CoTriageSession session, {
+    required AppWindowSpec spec,
     required List<String> pair,
     required bool isTrueSolo,
     required bool revealed,
   }) {
     final String? partnerId = pair.length >= 2 ? pair[1] : null;
+    final double cardRadius = widget.theme.pack.cardRadius;
+    final double borderW = widget.theme.cardBorderWidth;
+    final bool hasItems = session.photoIds.isNotEmpty;
     return CustomScrollView(
       key: const PageStorageKey<String>('triage_right_rail_scroll'),
       slivers: <Widget>[
         SliverToBoxAdapter(
           child: _buildProgressHeader(
             session,
+            spec: spec,
             pair: pair,
             isTrueSolo: isTrueSolo,
+            showCompactResetAction: widget.embedded && spec.isCompactHeight,
           ),
         ),
         const SliverToBoxAdapter(child: SizedBox(height: 12)),
         SliverToBoxAdapter(
-          child: Container(
-            key: const Key('triage_blind_queue_panel'),
-            padding: const EdgeInsets.fromLTRB(16, 16, 16, 10),
-            decoration: BoxDecoration(
-              color: widget.theme.cardSurfaceBg,
-              borderRadius: const BorderRadius.vertical(
-                top: Radius.circular(20),
-              ),
-              border: Border(
-                top: BorderSide(
-                  color: widget.theme.cardBorderColor,
-                  width: 0.6,
-                ),
-                left: BorderSide(
-                  color: widget.theme.cardBorderColor,
-                  width: 0.6,
-                ),
-                right: BorderSide(
-                  color: widget.theme.cardBorderColor,
-                  width: 0.6,
-                ),
-              ),
-            ),
-            child: Column(
-              crossAxisAlignment: CrossAxisAlignment.stretch,
-              children: <Widget>[
-                Text(
-                  '实时挑图队列（${session.photoIds.length} 张）',
-                  style: ThemeTypography.sectionHeadingStyle(
-                    color: widget.theme.textPrimary,
-                    fontSize: 15,
+          child: OpticalRimOverlay(
+            theme: widget.theme,
+            borderRadius: cardRadius,
+            child: Container(
+              key: const Key('triage_blind_queue_panel'),
+              padding: EdgeInsets.fromLTRB(16, 14, 16, hasItems ? 10 : 14),
+              decoration: BoxDecoration(
+                color: widget.theme.cardSurfaceBg,
+                borderRadius: hasItems
+                    ? BorderRadius.vertical(top: Radius.circular(cardRadius))
+                    : BorderRadius.circular(cardRadius),
+                border: Border(
+                  top: BorderSide(
+                    color: widget.theme.cardBorderColor,
+                    width: borderW,
                   ),
-                ),
-                const SizedBox(height: 4),
-                Text(
-                  revealed ? '已完成揭晓' : '仅展示我的选择，绝不剧透 Ta 的单张决策',
-                  style: ThemeTypography.editorialCaptionStyle(
-                    color: widget.theme.textSecondary,
-                    fontSize: 11.5,
+                  left: BorderSide(
+                    color: widget.theme.cardBorderColor,
+                    width: borderW,
                   ),
+                  right: BorderSide(
+                    color: widget.theme.cardBorderColor,
+                    width: borderW,
+                  ),
+                  bottom: hasItems
+                      ? BorderSide.none
+                      : BorderSide(
+                          color: widget.theme.cardBorderColor,
+                          width: borderW,
+                        ),
                 ),
-              ],
+              ),
+              child: Column(
+                crossAxisAlignment: CrossAxisAlignment.stretch,
+                children: <Widget>[
+                  Text(
+                    '实时挑图队列（${session.photoIds.length} 张）',
+                    style: ThemeTypography.sectionHeadingStyle(
+                      color: widget.theme.textPrimary,
+                      fontSize: 15,
+                    ),
+                  ),
+                  const SizedBox(height: 4),
+                  Text(
+                    revealed ? '已完成揭晓' : '仅展示我的选择，绝不剧透 Ta 的单张决策',
+                    style: ThemeTypography.editorialCaptionStyle(
+                      color: widget.theme.textSecondary,
+                      fontSize: 11.5,
+                    ),
+                  ),
+                ],
+              ),
             ),
           ),
         ),
@@ -1535,21 +1664,21 @@ class _CoupleMatchTriagePageState extends State<CoupleMatchTriagePage>
               decoration: BoxDecoration(
                 color: widget.theme.cardSurfaceBg,
                 borderRadius: isLast
-                    ? const BorderRadius.vertical(bottom: Radius.circular(20))
+                    ? BorderRadius.vertical(bottom: Radius.circular(cardRadius))
                     : BorderRadius.zero,
                 border: Border(
                   left: BorderSide(
                     color: widget.theme.cardBorderColor,
-                    width: 0.6,
+                    width: borderW,
                   ),
                   right: BorderSide(
                     color: widget.theme.cardBorderColor,
-                    width: 0.6,
+                    width: borderW,
                   ),
                   bottom: isLast
                       ? BorderSide(
                           color: widget.theme.cardBorderColor,
-                          width: 0.6,
+                          width: borderW,
                         )
                       : BorderSide.none,
                 ),
@@ -1571,8 +1700,10 @@ class _CoupleMatchTriagePageState extends State<CoupleMatchTriagePage>
 
   Widget _buildProgressHeader(
     CoTriageSession session, {
+    required AppWindowSpec spec,
     required List<String> pair,
     required bool isTrueSolo,
+    bool showCompactResetAction = false,
   }) {
     final total = math.max(1, session.photoIds.length);
     final myDone = _votedCountFor(session, _myMemberId);
@@ -1585,7 +1716,7 @@ class _CoupleMatchTriagePageState extends State<CoupleMatchTriagePage>
     return OpticalSurfaceCard(
       key: const Key('triage_progress_header'),
       theme: widget.theme,
-      padding: const EdgeInsets.all(14),
+      padding: EdgeInsets.all(spec.isCompactHeight ? 10 : 14),
       child: Column(
         crossAxisAlignment: CrossAxisAlignment.stretch,
         children: <Widget>[
@@ -1601,7 +1732,7 @@ class _CoupleMatchTriagePageState extends State<CoupleMatchTriagePage>
                 ),
               ),
               if (!isTrueSolo) ...<Widget>[
-                const SizedBox(width: 14),
+                const SizedBox(width: 12),
                 Expanded(
                   child: _ProgressBarColumn(
                     theme: widget.theme,
@@ -1614,7 +1745,7 @@ class _CoupleMatchTriagePageState extends State<CoupleMatchTriagePage>
               ],
             ],
           ),
-          const SizedBox(height: 8),
+          SizedBox(height: spec.isCompactHeight ? 6 : 8),
           Row(
             children: <Widget>[
               Icon(
@@ -1641,6 +1772,10 @@ class _CoupleMatchTriagePageState extends State<CoupleMatchTriagePage>
                   ),
                 ),
               ),
+              if (showCompactResetAction) ...<Widget>[
+                const SizedBox(width: 8),
+                _buildCompactResetSessionButton(dense: true),
+              ],
             ],
           ),
         ],
@@ -1663,187 +1798,214 @@ class _CoupleMatchTriagePageState extends State<CoupleMatchTriagePage>
     final reduceMotion = AppMotion.reduceMotionOf(context);
     final compact = spec.isCompactHeight;
     final bool canInteract = !_submittingVote && !_closingSession;
+    final bool isTabletPortrait = isWide && !spec.useCompactSplit && !compact;
+    final double cardMaxW = isTabletPortrait ? 560.0 : (isWide ? 500.0 : 390.0);
+    final double cardMaxH = isTabletPortrait ? 680.0 : (isWide ? 540.0 : 470.0);
 
-    return Column(
-      key: const Key('triage_photo_stage'),
-      children: <Widget>[
-        Expanded(
-          child: Center(
-            child: Padding(
-              padding: EdgeInsets.symmetric(
-                horizontal: compact ? 8 : (isWide ? 20 : 16),
-                vertical: compact ? 2 : 8,
-              ),
-              child: ConstrainedBox(
-                constraints: BoxConstraints(
-                  maxWidth: isWide ? 480 : 380,
-                  maxHeight: isWide ? 520 : 460,
-                ),
-                child: RepaintBoundary(
-                  child: AnimatedBuilder(
-                    animation: _flyOutCtrl,
-                    builder: (context, _) {
-                      final exiting = _exitingCard;
-                      final flyT = Curves.easeInCubic.transform(
-                        _flyOutCtrl.value.clamp(0.0, 1.0),
-                      );
-                      final double activeScale =
-                          (!reduceMotion && exiting != null)
-                          ? (0.94 + 0.06 * flyT)
-                          : 1.0;
+    final Widget cardStack = Center(
+      child: Padding(
+        padding: EdgeInsets.symmetric(
+          horizontal: compact ? 4 : (isWide ? 20 : 16),
+          vertical: compact ? 2 : 8,
+        ),
+        child: ConstrainedBox(
+          constraints: BoxConstraints(maxWidth: cardMaxW, maxHeight: cardMaxH),
+          child: RepaintBoundary(
+            child: AnimatedBuilder(
+              animation: _flyOutCtrl,
+              builder: (context, _) {
+                final exiting = _exitingCard;
+                final flyT = Curves.easeInCubic.transform(
+                  _flyOutCtrl.value.clamp(0.0, 1.0),
+                );
+                final double activeScale = (!reduceMotion && exiting != null)
+                    ? (0.94 + 0.06 * flyT)
+                    : 1.0;
 
-                      return ValueListenableBuilder<Offset>(
-                        valueListenable: _dragOffsetNotifier,
-                        builder: (context, dragOffset, _) {
-                          final stamp = _resolveDragStamp(dragOffset);
-                          final rotation = reduceMotion
-                              ? 0.0
-                              : (dragOffset.dx / 380.0).clamp(-0.18, 0.18);
-                          final dragProgress = (dragOffset.distance / 140.0)
-                              .clamp(0.0, 1.0);
-                          final double underScale = reduceMotion
-                              ? 0.96
-                              : (0.94 + 0.06 * dragProgress);
+                return ValueListenableBuilder<Offset>(
+                  valueListenable: _dragOffsetNotifier,
+                  builder: (context, dragOffset, _) {
+                    final stamp = _resolveDragStamp(dragOffset);
+                    final rotation = reduceMotion
+                        ? 0.0
+                        : (dragOffset.dx / 380.0).clamp(-0.18, 0.18);
+                    final dragProgress = (dragOffset.distance / 140.0).clamp(
+                      0.0,
+                      1.0,
+                    );
+                    final double underScale = reduceMotion
+                        ? 0.96
+                        : (0.94 + 0.06 * dragProgress);
 
-                          return Stack(
-                            clipBehavior: Clip.none,
-                            fit: StackFit.expand,
-                            children: <Widget>[
-                              if (secondPhotoId != null)
-                                IgnorePointer(
-                                  child: Transform.scale(
-                                    scale: underScale,
-                                    child: Opacity(
-                                      opacity: (0.72 + 0.28 * dragProgress)
-                                          .clamp(0.72, 1.0),
-                                      child: _buildPhotoCardSurface(
-                                        photoId: secondPhotoId,
-                                        orderIndex: secondIdx,
-                                        totalCount: total,
-                                        compact: compact,
-                                        stamp: null,
-                                      ),
-                                    ),
-                                  ),
+                    return Stack(
+                      clipBehavior: Clip.none,
+                      fit: StackFit.expand,
+                      children: <Widget>[
+                        if (secondPhotoId != null)
+                          IgnorePointer(
+                            child: Transform.scale(
+                              scale: underScale,
+                              child: Opacity(
+                                opacity: (0.72 + 0.28 * dragProgress).clamp(
+                                  0.72,
+                                  1.0,
                                 ),
-                              GestureDetector(
-                                key: const Key('triage_swipe_card'),
-                                onPanStart: canInteract
-                                    ? _onCardPanStart
-                                    : null,
-                                onPanUpdate: canInteract
-                                    ? _onCardPanUpdate
-                                    : null,
-                                onPanEnd: canInteract ? _onCardPanEnd : null,
-                                onPanCancel: _onCardPanCancel,
-                                child: Transform.scale(
-                                  scale: activeScale,
-                                  child: Transform.translate(
-                                    offset: reduceMotion
-                                        ? Offset.zero
-                                        : dragOffset,
-                                    child: Transform.rotate(
-                                      angle: rotation,
-                                      child: _buildPhotoCardSurface(
-                                        photoId: currentPhotoId,
-                                        orderIndex: idx,
-                                        totalCount: total,
-                                        compact: compact,
-                                        stamp: stamp,
-                                      ),
-                                    ),
+                                child: _buildPhotoCardSurface(
+                                  photoId: secondPhotoId,
+                                  orderIndex: secondIdx,
+                                  totalCount: total,
+                                  compact: compact,
+                                  stamp: null,
+                                ),
+                              ),
+                            ),
+                          ),
+                        GestureDetector(
+                          key: const Key('triage_swipe_card'),
+                          onPanStart: canInteract ? _onCardPanStart : null,
+                          onPanUpdate: canInteract ? _onCardPanUpdate : null,
+                          onPanEnd: canInteract ? _onCardPanEnd : null,
+                          onPanCancel: _onCardPanCancel,
+                          child: Transform.scale(
+                            scale: activeScale,
+                            child: Transform.translate(
+                              offset: reduceMotion ? Offset.zero : dragOffset,
+                              child: Transform.rotate(
+                                angle: rotation,
+                                child: _buildPhotoCardSurface(
+                                  photoId: currentPhotoId,
+                                  orderIndex: idx,
+                                  totalCount: total,
+                                  compact: compact,
+                                  stamp: stamp,
+                                ),
+                              ),
+                            ),
+                          ),
+                        ),
+                        if (!reduceMotion && exiting != null)
+                          IgnorePointer(
+                            child: Opacity(
+                              opacity: (1.0 - flyT).clamp(0.0, 1.0),
+                              child: Transform.translate(
+                                offset: Offset.lerp(
+                                  exiting.startOffset,
+                                  exiting.targetOffset,
+                                  flyT,
+                                )!,
+                                child: Transform.rotate(
+                                  angle:
+                                      (Offset.lerp(
+                                                exiting.startOffset,
+                                                exiting.targetOffset,
+                                                flyT,
+                                              )!.dx /
+                                              380.0)
+                                          .clamp(-0.26, 0.26),
+                                  child: _buildPhotoCardSurface(
+                                    photoId: exiting.photoId,
+                                    orderIndex: exiting.orderIndex,
+                                    totalCount: exiting.totalCount,
+                                    compact: compact,
+                                    stamp: _stampForVote(exiting.vote),
                                   ),
                                 ),
                               ),
-                              if (!reduceMotion && exiting != null)
-                                IgnorePointer(
-                                  child: Opacity(
-                                    opacity: (1.0 - flyT).clamp(0.0, 1.0),
-                                    child: Transform.translate(
-                                      offset: Offset.lerp(
-                                        exiting.startOffset,
-                                        exiting.targetOffset,
-                                        flyT,
-                                      )!,
-                                      child: Transform.rotate(
-                                        angle:
-                                            (Offset.lerp(
-                                                      exiting.startOffset,
-                                                      exiting.targetOffset,
-                                                      flyT,
-                                                    )!.dx /
-                                                    380.0)
-                                                .clamp(-0.26, 0.26),
-                                        child: _buildPhotoCardSurface(
-                                          photoId: exiting.photoId,
-                                          orderIndex: exiting.orderIndex,
-                                          totalCount: exiting.totalCount,
-                                          compact: compact,
-                                          stamp: _stampForVote(exiting.vote),
-                                        ),
-                                      ),
-                                    ),
-                                  ),
-                                ),
-                            ],
-                          );
-                        },
-                      );
-                    },
-                  ),
+                            ),
+                          ),
+                      ],
+                    );
+                  },
+                );
+              },
+            ),
+          ),
+        ),
+      ),
+    );
+
+    final Widget discardBtn = _VoteActionCircle(
+      key: const Key('triage_vote_discard_btn'),
+      theme: widget.theme,
+      icon: Icons.close_rounded,
+      label: '左滑舍弃',
+      accentColor: widget.theme.dangerColor,
+      onAccentColor: widget.theme.onDanger,
+      compact: compact,
+      showLabel: !compact,
+      onTap: canInteract ? () => _castVote(CoTriageVote.discard) : null,
+    );
+    final Widget superBtn = _VoteActionCircle(
+      key: const Key('triage_vote_super_btn'),
+      theme: widget.theme,
+      icon: Icons.auto_awesome_rounded,
+      label: '上滑超爱',
+      accentColor: widget.theme.warmGoldInk,
+      onAccentColor: widget.theme.onWarmGold,
+      highlighted: true,
+      compact: compact,
+      showLabel: !compact,
+      onTap: canInteract ? () => _castVote(CoTriageVote.superLike) : null,
+    );
+    final Widget keepBtn = _VoteActionCircle(
+      key: const Key('triage_vote_keep_btn'),
+      theme: widget.theme,
+      icon: Icons.favorite_rounded,
+      label: '右滑留下',
+      accentColor: widget.theme.successColor,
+      onAccentColor: widget.theme.onSuccess,
+      compact: compact,
+      showLabel: !compact,
+      onTap: canInteract ? () => _castVote(CoTriageVote.keep) : null,
+    );
+
+    // 手机横屏等矮屏改为「左照片卡 + 右竖排 3 紧凑圆钮」，释放底部约 125dp 给主照片舞台。
+    if (compact) {
+      return Row(
+        key: const Key('triage_photo_stage'),
+        crossAxisAlignment: CrossAxisAlignment.stretch,
+        children: <Widget>[
+          Expanded(child: cardStack),
+          Padding(
+            padding: const EdgeInsets.only(left: 10, right: 4),
+            child: Center(
+              child: FittedBox(
+                fit: BoxFit.scaleDown,
+                child: Column(
+                  mainAxisSize: MainAxisSize.min,
+                  children: <Widget>[
+                    keepBtn,
+                    const SizedBox(height: 10),
+                    superBtn,
+                    const SizedBox(height: 10),
+                    discardBtn,
+                  ],
                 ),
               ),
             ),
           ),
-        ),
+        ],
+      );
+    }
+
+    return Column(
+      key: const Key('triage_photo_stage'),
+      children: <Widget>[
+        Expanded(child: cardStack),
         Padding(
-          padding: EdgeInsets.fromLTRB(
-            compact ? 10 : 20,
-            compact ? 4 : 4,
-            compact ? 10 : 20,
-            compact ? 6 : 18,
-          ),
-          child: Row(
-            mainAxisAlignment: MainAxisAlignment.center,
-            children: <Widget>[
-              _VoteActionCircle(
-                key: const Key('triage_vote_discard_btn'),
-                theme: widget.theme,
-                icon: Icons.close_rounded,
-                label: '左滑舍弃',
-                accentColor: widget.theme.dangerColor,
-                onAccentColor: widget.theme.onDanger,
-                compact: compact,
-                onTap: canInteract
-                    ? () => _castVote(CoTriageVote.discard)
-                    : null,
-              ),
-              SizedBox(width: compact ? 14 : 18),
-              _VoteActionCircle(
-                key: const Key('triage_vote_super_btn'),
-                theme: widget.theme,
-                icon: Icons.auto_awesome_rounded,
-                label: '上滑超爱',
-                accentColor: widget.theme.warmGoldInk,
-                onAccentColor: widget.theme.onWarmGold,
-                highlighted: true,
-                compact: compact,
-                onTap: canInteract
-                    ? () => _castVote(CoTriageVote.superLike)
-                    : null,
-              ),
-              SizedBox(width: compact ? 14 : 18),
-              _VoteActionCircle(
-                key: const Key('triage_vote_keep_btn'),
-                theme: widget.theme,
-                icon: Icons.favorite_rounded,
-                label: '右滑留下',
-                accentColor: widget.theme.successColor,
-                onAccentColor: widget.theme.onSuccess,
-                compact: compact,
-                onTap: canInteract ? () => _castVote(CoTriageVote.keep) : null,
-              ),
-            ],
+          padding: const EdgeInsets.fromLTRB(16, 4, 16, 18),
+          child: FittedBox(
+            fit: BoxFit.scaleDown,
+            child: Row(
+              mainAxisAlignment: MainAxisAlignment.center,
+              children: <Widget>[
+                discardBtn,
+                const SizedBox(width: 18),
+                superBtn,
+                const SizedBox(width: 18),
+                keepBtn,
+              ],
+            ),
           ),
         ),
       ],
@@ -2238,7 +2400,7 @@ class _CoupleMatchTriagePageState extends State<CoupleMatchTriagePage>
                     Expanded(
                       child: _ReportBucketCounter(
                         theme: widget.theme,
-                        label: isTrueSolo ? '✨ 本轮保留' : '💯 默契一致',
+                        label: isTrueSolo ? '✨ 保留' : '💯 默契',
                         count: matched.length,
                       ),
                     ),
@@ -2247,7 +2409,7 @@ class _CoupleMatchTriagePageState extends State<CoupleMatchTriagePage>
                       Expanded(
                         child: _ReportBucketCounter(
                           theme: widget.theme,
-                          label: '🤔 分歧待商量',
+                          label: '🤔 分歧',
                           count: conflicts.length,
                         ),
                       ),
@@ -2256,7 +2418,7 @@ class _CoupleMatchTriagePageState extends State<CoupleMatchTriagePage>
                     Expanded(
                       child: _ReportBucketCounter(
                         theme: widget.theme,
-                        label: isTrueSolo ? '🗑️ 本轮淘汰' : '🗑️ 双方淘汰',
+                        label: '🗑️ 淘汰',
                         count: eliminated.length,
                       ),
                     ),
@@ -2285,7 +2447,11 @@ class _CoupleMatchTriagePageState extends State<CoupleMatchTriagePage>
             ? null
             : LayoutBuilder(
                 builder: (ctx, btnConstraints) {
-                  final bool stackButtons = btnConstraints.maxWidth < 290;
+                  final double textScale = MediaQuery.textScalerOf(
+                    ctx,
+                  ).scale(1.0);
+                  final bool stackButtons =
+                      btnConstraints.maxWidth < 310 || textScale >= 1.25;
                   final Widget createBtn = Semantics(
                     button: true,
                     enabled: !_creatingMatchedAlbum && !albumAlreadyCreated,
@@ -2537,74 +2703,80 @@ class _CoupleMatchTriagePageState extends State<CoupleMatchTriagePage>
   }) {
     final bool hasFooter = footerAction != null;
     final bool hasItems = items.isNotEmpty;
+    final double cardRadius = widget.theme.pack.cardRadius;
+    final double borderW = widget.theme.cardBorderWidth;
 
     return <Widget>[
       SliverPadding(
         padding: EdgeInsets.fromLTRB(hPadLeft, 0, hPadRight, 0),
         sliver: SliverToBoxAdapter(
-          child: Container(
-            key: sectionKey,
-            padding: EdgeInsets.fromLTRB(
-              16,
-              16,
-              16,
-              (!hasItems && !hasFooter) ? 16 : 10,
-            ),
-            decoration: BoxDecoration(
-              color: widget.theme.cardSurfaceBg,
-              borderRadius: (!hasItems && !hasFooter)
-                  ? BorderRadius.circular(20)
-                  : const BorderRadius.vertical(top: Radius.circular(20)),
-              border: Border(
-                top: BorderSide(
-                  color: widget.theme.cardBorderColor,
-                  width: 0.6,
-                ),
-                left: BorderSide(
-                  color: widget.theme.cardBorderColor,
-                  width: 0.6,
-                ),
-                right: BorderSide(
-                  color: widget.theme.cardBorderColor,
-                  width: 0.6,
-                ),
-                bottom: (!hasItems && !hasFooter)
-                    ? BorderSide(
-                        color: widget.theme.cardBorderColor,
-                        width: 0.6,
-                      )
-                    : BorderSide.none,
+          child: OpticalRimOverlay(
+            theme: widget.theme,
+            borderRadius: cardRadius,
+            child: Container(
+              key: sectionKey,
+              padding: EdgeInsets.fromLTRB(
+                16,
+                16,
+                16,
+                (!hasItems && !hasFooter) ? 16 : 10,
               ),
-            ),
-            child: Column(
-              crossAxisAlignment: CrossAxisAlignment.stretch,
-              children: <Widget>[
-                Text(
-                  title,
-                  style: ThemeTypography.sectionHeadingStyle(
-                    color: widget.theme.textPrimary,
-                    fontSize: 15.5,
+              decoration: BoxDecoration(
+                color: widget.theme.cardSurfaceBg,
+                borderRadius: (!hasItems && !hasFooter)
+                    ? BorderRadius.circular(cardRadius)
+                    : BorderRadius.vertical(top: Radius.circular(cardRadius)),
+                border: Border(
+                  top: BorderSide(
+                    color: widget.theme.cardBorderColor,
+                    width: borderW,
                   ),
-                ),
-                const SizedBox(height: 2),
-                Text(
-                  subtitle,
-                  style: ThemeTypography.editorialCaptionStyle(
-                    color: widget.theme.textSecondary,
-                    fontSize: 11.8,
+                  left: BorderSide(
+                    color: widget.theme.cardBorderColor,
+                    width: borderW,
                   ),
+                  right: BorderSide(
+                    color: widget.theme.cardBorderColor,
+                    width: borderW,
+                  ),
+                  bottom: (!hasItems && !hasFooter)
+                      ? BorderSide(
+                          color: widget.theme.cardBorderColor,
+                          width: borderW,
+                        )
+                      : BorderSide.none,
                 ),
-                if (!hasItems) ...<Widget>[
-                  const SizedBox(height: 10),
+              ),
+              child: Column(
+                crossAxisAlignment: CrossAxisAlignment.stretch,
+                children: <Widget>[
                   Text(
-                    '本分组暂无照片',
-                    style: ThemeTypography.editorialCaptionStyle(
-                      color: widget.theme.textSecondary,
-                      fontSize: 12,
+                    title,
+                    style: ThemeTypography.sectionHeadingStyle(
+                      color: widget.theme.textPrimary,
+                      fontSize: 15.5,
                     ),
                   ),
+                  const SizedBox(height: 2),
+                  Text(
+                    subtitle,
+                    style: ThemeTypography.editorialCaptionStyle(
+                      color: widget.theme.textSecondary,
+                      fontSize: 11.8,
+                    ),
+                  ),
+                  if (!hasItems) ...<Widget>[
+                    const SizedBox(height: 10),
+                    Text(
+                      '本分组暂无照片',
+                      style: ThemeTypography.editorialCaptionStyle(
+                        color: widget.theme.textSecondary,
+                        fontSize: 12,
+                      ),
+                    ),
+                  ],
                 ],
-              ],
+              ),
             ),
           ),
         ),
@@ -2612,42 +2784,88 @@ class _CoupleMatchTriagePageState extends State<CoupleMatchTriagePage>
       if (hasItems)
         SliverPadding(
           padding: EdgeInsets.fromLTRB(hPadLeft, 0, hPadRight, 0),
-          sliver: SliverList.builder(
-            itemCount: items.length,
-            itemBuilder: (context, index) {
-              final bool isLast = index == items.length - 1;
-              final bool closeBottom = isLast && !hasFooter;
-              return Container(
-                padding: EdgeInsets.fromLTRB(16, 0, 16, closeBottom ? 16 : 8),
-                decoration: BoxDecoration(
-                  color: widget.theme.cardSurfaceBg,
-                  borderRadius: closeBottom
-                      ? const BorderRadius.vertical(bottom: Radius.circular(20))
-                      : BorderRadius.zero,
-                  border: Border(
-                    left: BorderSide(
-                      color: widget.theme.cardBorderColor,
-                      width: 0.6,
+          sliver: SliverLayoutBuilder(
+            builder: (context, constraints) {
+              final bool twoCols =
+                  constraints.crossAxisExtent >= 620.0 && items.length >= 2;
+              final int rowCount = twoCols
+                  ? (items.length + 1) ~/ 2
+                  : items.length;
+              return SliverList.builder(
+                itemCount: rowCount,
+                itemBuilder: (context, rowIndex) {
+                  final bool isLast = rowIndex == rowCount - 1;
+                  final bool closeBottom = isLast && !hasFooter;
+                  final Widget rowContent;
+                  if (!twoCols) {
+                    rowContent = _buildOutcomeItemRow(
+                      session: session,
+                      item: items[rowIndex],
+                      partnerId: partnerId,
+                      isTrueSolo: isTrueSolo,
+                      showHideOption: showHideOption,
+                    );
+                  } else {
+                    final int firstIdx = rowIndex * 2;
+                    final int secondIdx = firstIdx + 1;
+                    rowContent = IntrinsicHeight(
+                      child: Row(
+                        crossAxisAlignment: CrossAxisAlignment.stretch,
+                        children: <Widget>[
+                          Expanded(
+                            child: _buildOutcomeItemRow(
+                              session: session,
+                              item: items[firstIdx],
+                              partnerId: partnerId,
+                              isTrueSolo: isTrueSolo,
+                              showHideOption: showHideOption,
+                            ),
+                          ),
+                          const SizedBox(width: 8),
+                          Expanded(
+                            child: secondIdx < items.length
+                                ? _buildOutcomeItemRow(
+                                    session: session,
+                                    item: items[secondIdx],
+                                    partnerId: partnerId,
+                                    isTrueSolo: isTrueSolo,
+                                    showHideOption: showHideOption,
+                                  )
+                                : const SizedBox.shrink(),
+                          ),
+                        ],
+                      ),
+                    );
+                  }
+                  return Container(
+                    padding: EdgeInsets.fromLTRB(16, 0, 16, closeBottom ? 16 : 8),
+                    decoration: BoxDecoration(
+                      color: widget.theme.cardSurfaceBg,
+                      borderRadius: closeBottom
+                          ? BorderRadius.vertical(
+                              bottom: Radius.circular(cardRadius),
+                            )
+                          : BorderRadius.zero,
+                      border: Border(
+                        left: BorderSide(
+                          color: widget.theme.cardBorderColor,
+                          width: borderW,
+                        ),
+                        right: BorderSide(
+                          color: widget.theme.cardBorderColor,
+                          width: borderW,
+                        ),
+                        bottom: closeBottom
+                            ? BorderSide(
+                                color: widget.theme.cardBorderColor,
+                                width: borderW,
+                              )
+                            : BorderSide.none,
+                      ),
                     ),
-                    right: BorderSide(
-                      color: widget.theme.cardBorderColor,
-                      width: 0.6,
-                    ),
-                    bottom: closeBottom
-                        ? BorderSide(
-                            color: widget.theme.cardBorderColor,
-                            width: 0.6,
-                          )
-                        : BorderSide.none,
-                  ),
-                ),
-                child: _buildOutcomeItemRow(
-                  session: session,
-                  item: items[index],
-                  partnerId: partnerId,
-                  isTrueSolo: isTrueSolo,
-                  showHideOption: showHideOption,
-                ),
+                    child: rowContent,
+                  );
+                },
               );
             },
           ),
@@ -2660,21 +2878,21 @@ class _CoupleMatchTriagePageState extends State<CoupleMatchTriagePage>
               padding: const EdgeInsets.fromLTRB(16, 4, 16, 16),
               decoration: BoxDecoration(
                 color: widget.theme.cardSurfaceBg,
-                borderRadius: const BorderRadius.vertical(
-                  bottom: Radius.circular(20),
+                borderRadius: BorderRadius.vertical(
+                  bottom: Radius.circular(cardRadius),
                 ),
                 border: Border(
                   left: BorderSide(
                     color: widget.theme.cardBorderColor,
-                    width: 0.6,
+                    width: borderW,
                   ),
                   right: BorderSide(
                     color: widget.theme.cardBorderColor,
-                    width: 0.6,
+                    width: borderW,
                   ),
                   bottom: BorderSide(
                     color: widget.theme.cardBorderColor,
-                    width: 0.6,
+                    width: borderW,
                   ),
                 ),
               ),
@@ -2903,15 +3121,23 @@ class _CoupleMatchTriagePageState extends State<CoupleMatchTriagePage>
             ),
           ),
           const SizedBox(width: 6),
-          Text(
-            myVote != null
-                ? '我:${myVote.label}'
-                : (partnerVoted && !revealed ? 'Ta已选' : '待划'),
-            style: ThemeTypography.editorialCaptionStyle(
-              color: myVote != null
-                  ? widget.theme.accent
-                  : widget.theme.textSecondary,
-              fontSize: 11.2,
+          Flexible(
+            flex: 0,
+            child: ConstrainedBox(
+              constraints: const BoxConstraints(maxWidth: 74),
+              child: Text(
+                myVote != null
+                    ? '我:${myVote.label}'
+                    : (partnerVoted && !revealed ? 'Ta已选' : '待划'),
+                maxLines: 1,
+                overflow: TextOverflow.ellipsis,
+                style: ThemeTypography.editorialCaptionStyle(
+                  color: myVote != null
+                      ? widget.theme.accent
+                      : widget.theme.textSecondary,
+                  fontSize: 11.2,
+                ),
+              ),
             ),
           ),
         ],
@@ -3066,6 +3292,7 @@ class _VoteActionCircle extends StatelessWidget {
     required this.onTap,
     this.highlighted = false,
     this.compact = false,
+    this.showLabel = true,
   });
 
   final AdaptivePhotoTheme theme;
@@ -3076,11 +3303,12 @@ class _VoteActionCircle extends StatelessWidget {
   final VoidCallback? onTap;
   final bool highlighted;
   final bool compact;
+  final bool showLabel;
 
   @override
   Widget build(BuildContext context) {
     final diameter = compact
-        ? (highlighted ? 50.0 : 44.0)
+        ? (highlighted ? 48.0 : 44.0)
         : (highlighted ? 62.0 : 54.0);
     final bool enabled = onTap != null;
     return Semantics(
@@ -3121,14 +3349,16 @@ class _VoteActionCircle extends StatelessWidget {
               ),
             ),
           ),
-          SizedBox(height: compact ? 3 : 6),
-          Text(
-            label,
-            style: ThemeTypography.editorialCaptionStyle(
-              color: theme.textSecondary,
-              fontSize: compact ? 10.2 : 11.2,
+          if (showLabel) ...<Widget>[
+            SizedBox(height: compact ? 3 : 6),
+            Text(
+              label,
+              style: ThemeTypography.editorialCaptionStyle(
+                color: theme.textSecondary,
+                fontSize: compact ? 10.2 : 11.2,
+              ),
             ),
-          ),
+          ],
         ],
       ),
     );
@@ -3149,7 +3379,7 @@ class _ReportBucketCounter extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     return Container(
-      padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 9),
+      padding: const EdgeInsets.symmetric(horizontal: 6, vertical: 8),
       decoration: BoxDecoration(
         color: theme.surfaceSecondary.withValues(alpha: 0.5),
         borderRadius: BorderRadius.circular(12),
@@ -3165,13 +3395,16 @@ class _ReportBucketCounter extends StatelessWidget {
             ),
           ),
           const SizedBox(height: 2),
-          Text(
-            label,
-            maxLines: 1,
-            overflow: TextOverflow.ellipsis,
-            style: ThemeTypography.editorialCaptionStyle(
-              color: theme.textSecondary,
-              fontSize: 11,
+          FittedBox(
+            fit: BoxFit.scaleDown,
+            child: Text(
+              label,
+              maxLines: 1,
+              softWrap: false,
+              style: ThemeTypography.editorialCaptionStyle(
+                color: theme.textSecondary,
+                fontSize: 11,
+              ),
             ),
           ),
         ],

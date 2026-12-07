@@ -315,6 +315,31 @@ class HomeMagazineHeader extends StatelessWidget {
     );
   }
 
+  static bool _isGenericCoupleLabel(String raw) {
+    final String normalized = raw.trim().replaceAll(RegExp(r'\s+'), ' ');
+    if (normalized.isEmpty) return true;
+    const Set<String> genericLabels = <String>{
+      '我 & 我',
+      '我 & Ta',
+      '我 & TA',
+      '我 & ta',
+      '我 & 你',
+      '我＆我',
+      '我＆Ta',
+      '我＆TA',
+      '我＆你',
+      '我 · 我',
+      '我 · Ta',
+      '我 · TA',
+      '我 · 你',
+      '我的画册',
+      '我的时光集',
+      '纪念档案',
+      '我',
+    };
+    return genericLabels.contains(normalized);
+  }
+
   /// 平板横屏 `48dp` 极净单行轻顶栏（品牌印章与快捷工具已归位左侧悬浮导航轨）。
   Widget _buildCompactLandscapeBar({
     required BuildContext context,
@@ -324,6 +349,18 @@ class HomeMagazineHeader extends StatelessWidget {
   }) {
     final pack = theme.pack;
     final double hPad = windowSpec.horizontalPadding;
+    final bool hasPresenceSlot = couplePresenceSlot != null;
+    // 已配对且顶栏右侧已呈现双人在线胶囊时：
+    // - 若情侣名为默认泛称（如「我 & 我 / 我 & Ta / 我 & 你 / 我的画册」），精简为「相伴 N 天 / 纪念档案」消除重复；
+    // - 若用户已自定义双人昵称（如「林晚 & 陈屿」），完整保留展示，不抹掉个性化落款。
+    final bool compactGenericChip =
+        isCouplePaired && hasPresenceSlot && _isGenericCoupleLabel(coupleLabel);
+    final String profileChipText = compactGenericChip
+        ? (togetherDays != null ? '相伴 $togetherDays 天' : '纪念档案')
+        : (togetherDays != null
+              ? '$coupleLabel · 相伴 $togetherDays 天'
+              : coupleLabel);
+
     return SafeArea(
       bottom: false,
       left: false,
@@ -337,127 +374,143 @@ class HomeMagazineHeader extends StatelessWidget {
             child: Row(
               crossAxisAlignment: CrossAxisAlignment.center,
               children: <Widget>[
-                Semantics(
-                  header: true,
-                  button: onHeaderTap != null,
-                  label: '与你同框，轻点返回顶部',
-                  child: GestureDetector(
-                    behavior: HitTestBehavior.opaque,
-                    onTap: onHeaderTap == null
-                        ? null
-                        : () {
-                            V3HapticsBridge.trigger('light_tap');
-                            onHeaderTap!();
-                          },
-                    onLongPress:
-                        (onVaultSecretTrigger ?? onTitleLongPress) == null
-                        ? null
-                        : () {
-                            V3HapticsBridge.trigger('glass_switch');
-                            (onVaultSecretTrigger ?? onTitleLongPress)!();
-                          },
-                    child: Padding(
-                      padding: const EdgeInsets.symmetric(vertical: 6.0),
-                      child: Text(
-                        '与你同框',
-                        maxLines: 1,
-                        softWrap: false,
-                        style: ThemeTypography.titleStyle(
-                          fontSize: 19.5,
-                          letterSpacing: pack.titleLetterSpacing,
-                          fontWeight: FontWeight.w600,
-                          color: theme.textPrimary,
-                        ),
-                      ),
-                    ),
-                  ),
-                ),
-                const SizedBox(width: 14),
-                Flexible(
-                  child: Semantics(
-                    button: true,
-                    label: togetherDays != null
-                        ? '$coupleLabel，相伴 $togetherDays 天，点按编辑纪念档案'
-                        : '$coupleLabel，点按编辑纪念档案',
-                    child: SpringPressable(
-                      onTap: onCoupleProfileTap,
-                      borderRadius: actionRadius,
-                      rippleColor: theme.accent,
-                      child: ConstrainedBox(
-                        constraints: const BoxConstraints(minHeight: 40.0),
-                        child: Align(
-                          alignment: Alignment.centerLeft,
-                          widthFactor: 1.0,
-                          child: AnimatedContainer(
-                            duration: switchDuration,
-                            curve: pack.switchCurve,
-                            padding: const EdgeInsets.symmetric(
-                              vertical: 4.0,
-                              horizontal: 10,
-                            ),
-                            decoration: BoxDecoration(
-                              borderRadius: BorderRadius.circular(actionRadius),
-                              color: theme.surfaceSecondary.withValues(
-                                alpha: theme.isLight ? 0.72 : 0.85,
+                Expanded(
+                  child: Row(
+                    crossAxisAlignment: CrossAxisAlignment.center,
+                    children: <Widget>[
+                      Semantics(
+                        header: true,
+                        button: onHeaderTap != null,
+                        label: '与你同框，轻点返回顶部',
+                        child: GestureDetector(
+                          behavior: HitTestBehavior.opaque,
+                          onTap: onHeaderTap == null
+                              ? null
+                              : () {
+                                  V3HapticsBridge.trigger('light_tap');
+                                  onHeaderTap!();
+                                },
+                          onLongPress:
+                              (onVaultSecretTrigger ?? onTitleLongPress) == null
+                              ? null
+                              : () {
+                                  V3HapticsBridge.trigger('glass_switch');
+                                  (onVaultSecretTrigger ?? onTitleLongPress)!();
+                                },
+                          child: Padding(
+                            padding: const EdgeInsets.symmetric(vertical: 6.0),
+                            child: Text(
+                              '与你同框',
+                              maxLines: 1,
+                              softWrap: false,
+                              style: ThemeTypography.titleStyle(
+                                fontSize: 19.5,
+                                letterSpacing: pack.titleLetterSpacing,
+                                fontWeight: FontWeight.w600,
+                                color: theme.textPrimary,
                               ),
-                              border: Border.all(
-                                color: theme.cardBorderColor,
-                                width: pack.cardBorderWidth,
-                              ),
-                            ),
-                            child: Row(
-                              mainAxisSize: MainAxisSize.min,
-                              children: <Widget>[
-                                Icon(
-                                  isCouplePaired
-                                      ? Icons.favorite_rounded
-                                      : Icons.auto_stories_outlined,
-                                  size: 11.5,
-                                  color: theme.accent,
-                                ),
-                                const SizedBox(width: 5),
-                                Flexible(
-                                  child: Text(
-                                    togetherDays != null
-                                        ? '$coupleLabel · 相伴 $togetherDays 天'
-                                        : coupleLabel,
-                                    maxLines: 1,
-                                    overflow: TextOverflow.ellipsis,
-                                    style: ThemeTypography.metaStyle(
-                                      fontSize: 12.0,
-                                      color: theme.textPrimary,
-                                    ),
-                                  ),
-                                ),
-                                const SizedBox(width: 4),
-                                Icon(
-                                  Icons.edit_outlined,
-                                  size: 11,
-                                  color: theme.textSecondary,
-                                ),
-                              ],
                             ),
                           ),
                         ),
                       ),
-                    ),
-                  ),
-                ),
-                const SizedBox(width: 12),
-                Text(
-                  '$albumCount 本 · $totalPhotoCount 帧',
-                  maxLines: 1,
-                  softWrap: false,
-                  style: ThemeTypography.monoMetaStyle(
-                    fontSize: 11.8,
-                    letterSpacing: 0.22,
-                    fontWeight: FontWeight.w500,
-                    color: theme.textSecondary,
+                      const SizedBox(width: 12),
+                      Text(
+                        '$albumCount 本 · $totalPhotoCount 帧',
+                        maxLines: 1,
+                        softWrap: false,
+                        style: ThemeTypography.monoMetaStyle(
+                          fontSize: 11.8,
+                          letterSpacing: 0.22,
+                          fontWeight: FontWeight.w500,
+                          color: theme.textSecondary,
+                        ),
+                      ),
+                      const SizedBox(width: 10),
+                      Flexible(
+                        child: Semantics(
+                          button: true,
+                          label: togetherDays != null
+                              ? '$coupleLabel，相伴 $togetherDays 天，点按编辑纪念档案'
+                              : '$coupleLabel，点按编辑纪念档案',
+                          child: SpringPressable(
+                            onTap: onCoupleProfileTap,
+                            borderRadius: actionRadius,
+                            rippleColor: theme.accent,
+                            child: ConstrainedBox(
+                              constraints: const BoxConstraints(minHeight: 40.0),
+                              child: Align(
+                                alignment: Alignment.centerLeft,
+                                widthFactor: 1.0,
+                                child: AnimatedContainer(
+                                  duration: switchDuration,
+                                  curve: pack.switchCurve,
+                                  padding: const EdgeInsets.symmetric(
+                                    vertical: 4.0,
+                                    horizontal: 9,
+                                  ),
+                                  decoration: BoxDecoration(
+                                    borderRadius: BorderRadius.circular(
+                                      actionRadius,
+                                    ),
+                                    color: theme.surfaceSecondary.withValues(
+                                      alpha: compactGenericChip
+                                          ? (theme.isLight ? 0.50 : 0.56)
+                                          : (theme.isLight ? 0.72 : 0.85),
+                                    ),
+                                    border: Border.all(
+                                      color: theme.cardBorderColor.withValues(
+                                        alpha: compactGenericChip ? 0.65 : 1.0,
+                                      ),
+                                      width: pack.cardBorderWidth,
+                                    ),
+                                  ),
+                                  child: Row(
+                                    mainAxisSize: MainAxisSize.min,
+                                    children: <Widget>[
+                                      Icon(
+                                        isCouplePaired
+                                            ? Icons.favorite_rounded
+                                            : Icons.auto_stories_outlined,
+                                        size: 11.5,
+                                        color: theme.accent,
+                                      ),
+                                      const SizedBox(width: 5),
+                                      Flexible(
+                                        child: Text(
+                                          profileChipText,
+                                          maxLines: 1,
+                                          overflow: TextOverflow.ellipsis,
+                                          style: ThemeTypography.metaStyle(
+                                            fontSize: 11.8,
+                                            color: compactGenericChip
+                                                ? theme.textSecondary
+                                                : theme.textPrimary,
+                                          ),
+                                        ),
+                                      ),
+                                      if (!compactGenericChip) ...<Widget>[
+                                        const SizedBox(width: 4),
+                                        Icon(
+                                          Icons.edit_outlined,
+                                          size: 11,
+                                          color: theme.textSecondary,
+                                        ),
+                                      ],
+                                    ],
+                                  ),
+                                ),
+                              ),
+                            ),
+                          ),
+                        ),
+                      ),
+                    ],
                   ),
                 ),
                 if (couplePresenceSlot != null) ...<Widget>[
-                  const SizedBox(width: 10),
+                  const SizedBox(width: 12),
                   ConstrainedBox(
+                    key: const Key('home_header_couple_presence_right_slot'),
                     constraints: const BoxConstraints(
                       minHeight: 36.0,
                       maxHeight: 40.0,

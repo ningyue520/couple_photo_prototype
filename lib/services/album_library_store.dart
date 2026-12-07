@@ -2607,16 +2607,40 @@ class AlbumLibraryStore extends ChangeNotifier {
   }
 
   /// 从双人空间同步最新双方昵称回本地档案，保留现有连接符与扉页签名。
+  /// 若伴侣昵称留空或与本机同为默认 `'我'`，自动回退为 `'Ta'`（或非默认对端设备名），彻底杜绝 `'我 & 我'`。
   void syncCoupleProfileFromSpace({
     required String selfName,
     required String partnerName,
+    String? partnerDeviceName,
   }) {
     if (_disposed || _storageFrozen || !_loaded) return;
     final parsed = CoupleLabelParser.parse(_coupleLabel);
     final nextSelf = selfName.trim().isEmpty ? parsed.selfName : selfName.trim();
-    final nextPartner = partnerName.trim().isEmpty
-        ? parsed.partnerName
-        : partnerName.trim();
+    var nextPartner = partnerName.trim();
+    if (nextPartner.isEmpty) {
+      nextPartner = parsed.partnerName == CoupleLabelParser.defaultSelfName
+          ? 'Ta'
+          : (parsed.partnerName.trim().isEmpty ? 'Ta' : parsed.partnerName.trim());
+    }
+    if (nextPartner == CoupleLabelParser.defaultSelfName &&
+        nextSelf == CoupleLabelParser.defaultSelfName) {
+      final devFallback = partnerDeviceName?.trim() ?? '';
+      const genericDeviceNames = <String>{
+        '我的手机',
+        '我的平板',
+        '我的设备',
+        '我的折叠屏',
+        '我的桌面端',
+        'Ta 的设备',
+        '伴侣设备',
+      };
+      nextPartner =
+          (devFallback.isNotEmpty &&
+              devFallback != nextSelf &&
+              !genericDeviceNames.contains(devFallback))
+          ? devFallback
+          : 'Ta';
+    }
     final nextLabel = CoupleLabelParser.format(
       selfName: nextSelf,
       partnerName: nextPartner,
@@ -2629,6 +2653,38 @@ class AlbumLibraryStore extends ChangeNotifier {
     } finally {
       _suppressLocalMutationNotifications = previousSuppressed;
     }
+  }
+
+  /// 同步媒体 Blob 落盘后触发轻量界面刷新（不写盘、不触发本地变更外发），确保封面/网格/看图自动重绘。
+  void notifySyncedMediaUpdated() {
+    if (_disposed) return;
+    notifyListeners();
+  }
+
+  /// 为缺少或非规范 `sha256` 的本地照片静默回写补算出的 64-hex 摘要（不触发外发回调，防循环）。
+  bool backfillPhotoSha256({
+    required String albumId,
+    required String photoId,
+    required String sha256,
+  }) {
+    if (_disposed || _storageFrozen) return false;
+    final cleanSha = sha256.trim().toLowerCase();
+    if (cleanSha.length != 64) return false;
+    final albumIdx = _albums.indexWhere((a) => a.albumId == albumId);
+    if (albumIdx < 0) return false;
+    final album = _albums[albumIdx];
+    final photoIdx = album.photos.indexWhere((p) => p.id == photoId);
+    if (photoIdx < 0) return false;
+    final current = album.photos[photoIdx];
+    if (current.sha256?.trim().toLowerCase() == cleanSha) return false;
+    final updatedPhotos = List<PhotoItem>.of(album.photos);
+    updatedPhotos[photoIdx] = current.copyWith(sha256: cleanSha);
+    _albums[albumIdx] = album.copyWith(
+      photos: List<PhotoItem>.unmodifiable(updatedPhotos),
+    );
+    _invalidateQueryCaches();
+    _scheduleWrite();
+    return true;
   }
 
   /// 捕获当前纪念日列表与主日期快照，用于在落盘失败时原子回滚内存状态。

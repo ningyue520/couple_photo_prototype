@@ -69,6 +69,8 @@ class EncryptedCoViewEnvelope {
     this.aadB64 = '',
     this.senderMemberId = '',
     this.senderDeviceId = '',
+    this.envelopeId = '',
+    this.sentAtMs = 0,
     this.algorithm = 'AES-256-GCM',
   });
 
@@ -79,6 +81,8 @@ class EncryptedCoViewEnvelope {
   final String aadB64;
   final String senderMemberId;
   final String senderDeviceId;
+  final String envelopeId;
+  final int sentAtMs;
   final String algorithm;
 
   bool get isValidAesGcm =>
@@ -97,6 +101,8 @@ class EncryptedCoViewEnvelope {
     if (aadB64.isNotEmpty) 'aadB64': aadB64,
     if (senderMemberId.isNotEmpty) 'senderMemberId': senderMemberId,
     if (senderDeviceId.isNotEmpty) 'senderDeviceId': senderDeviceId,
+    if (envelopeId.isNotEmpty) 'envelopeId': envelopeId,
+    if (sentAtMs > 0) 'sentAtMs': sentAtMs,
   };
 
   static EncryptedCoViewEnvelope? tryFromJson(Map<Object?, Object?> raw) {
@@ -111,6 +117,11 @@ class EncryptedCoViewEnvelope {
     final aadB64 = _lanTrimmedString(raw['aadB64']);
     final senderMemberId = _lanTrimmedString(raw['senderMemberId']);
     final senderDeviceId = _lanTrimmedString(raw['senderDeviceId']);
+    final envelopeId = _lanTrimmedString(
+      raw['envelopeId'],
+      fallback: _lanTrimmedString(raw['signalId']),
+    );
+    final sentAtMs = _lanFiniteInt(raw['sentAtMs']);
     final env = EncryptedCoViewEnvelope(
       keyVersion: keyVersion,
       nonceB64: nonceB64,
@@ -119,6 +130,8 @@ class EncryptedCoViewEnvelope {
       aadB64: aadB64,
       senderMemberId: senderMemberId,
       senderDeviceId: senderDeviceId,
+      envelopeId: envelopeId,
+      sentAtMs: sentAtMs,
       algorithm: algorithm,
     );
     return env.isValidAesGcm ? env : null;
@@ -170,6 +183,8 @@ abstract final class NativeAesGcmCoViewCipher {
       final merged = Map<Object?, Object?>.from(raw);
       merged.putIfAbsent('senderMemberId', () => memberId);
       merged.putIfAbsent('senderDeviceId', () => deviceId);
+      merged.putIfAbsent('envelopeId', () => signalId);
+      merged.putIfAbsent('sentAtMs', () => sentAtMs);
       return EncryptedCoViewEnvelope.tryFromJson(merged);
     } on MissingPluginException {
       return null;
@@ -194,6 +209,9 @@ abstract final class NativeAesGcmCoViewCipher {
             'keyVersion': envelope.keyVersion,
             'senderMemberId': envelope.senderMemberId,
             'senderDeviceId': envelope.senderDeviceId,
+            if (envelope.envelopeId.isNotEmpty)
+              'envelopeId': envelope.envelopeId,
+            if (envelope.sentAtMs > 0) 'sentAtMs': envelope.sentAtMs,
             'nonceB64': envelope.nonceB64,
             'ciphertextB64': envelope.ciphertextB64,
             'authTagB64': envelope.authTagB64,
@@ -223,6 +241,10 @@ abstract final class NativeAesGcmCoViewCipher {
 abstract final class LanAddressGuard {
   static final RegExp _safeIdRegex = RegExp(r'^[A-Za-z0-9._-]{1,64}$');
   static final RegExp _sha256HexRegex = RegExp(r'^[0-9a-fA-F]{64}$');
+  static final RegExp _safeVoiceFileRegex = RegExp(
+    r'^[A-Za-z0-9._-]{1,128}\.(m4a|aac|wav|ogg|opus)$',
+    caseSensitive: false,
+  );
   static final RegExp _ipv4SegmentRegex = RegExp(r'^(0|[1-9][0-9]{0,2})$');
   static final RegExp _ipv6ZoneRegex = RegExp(r'^[A-Za-z0-9_.\-]{1,32}$');
 
@@ -308,6 +330,36 @@ abstract final class LanAddressGuard {
     final trimmed = hash.trim();
     if (containsVaultOrTraversal(trimmed)) return false;
     return _sha256HexRegex.hasMatch(trimmed);
+  }
+
+  /// 校验合法离线语音留声文件名（禁止路径穿越与暗室特征）。
+  static bool isValidVoiceBlobKey(String? key) {
+    if (key == null) return false;
+    final trimmed = key.trim();
+    if (trimmed.isEmpty ||
+        trimmed.startsWith('.') ||
+        containsVaultOrTraversal(trimmed)) {
+      return false;
+    }
+    return _safeVoiceFileRegex.hasMatch(trimmed);
+  }
+
+  /// 按层级校验密文块键：图片缩略图/原图强校验 64-hex SHA-256；语音留声放行 64-hex 或合法音频文件名。
+  static bool isValidBlobKeyForTier(String? key, SyncBlobTier tier) {
+    if (isValidBlobHash(key)) return true;
+    if (tier == SyncBlobTier.voiceNote) {
+      return isValidVoiceBlobKey(key);
+    }
+    return false;
+  }
+
+  /// 规范化媒体键：图片类统一小写；语音文件名保留合法原名（不破坏磁盘文件名匹配）。
+  static String normalizeBlobKeyForTier(String raw, SyncBlobTier tier) {
+    final trimmed = raw.trim();
+    if (tier == SyncBlobTier.voiceNote && !isValidBlobHash(trimmed)) {
+      return trimmed;
+    }
+    return trimmed.toLowerCase();
   }
 
   /// 递归检查映射/列表结构中是否夹带暗室标识或明文违禁字段。
@@ -509,6 +561,20 @@ class InboundLanBlobPacket {
   final Uint8List encryptedBytes;
 }
 
+/// 局域网对端真实连接/断开状态变更事件（与本地 Server 监听态严格解耦）。
+@immutable
+class LanPeerConnectionEvent {
+  const LanPeerConnectionEvent({
+    required this.peerId,
+    required this.connected,
+    required this.timestampMs,
+  });
+
+  final String peerId;
+  final bool connected;
+  final int timestampMs;
+}
+
 /// ¥0 同城局域网毫秒级实时传输适配器（桥接原生 `couple_photo_prototype/couple_sync` 通道）。
 ///
 /// 原生通道方法对齐 `CoupleSyncChannelController`：
@@ -529,13 +595,16 @@ class LanRealtimeTransport
     this.serviceType = '_withyousync._tcp.',
     this.chunkSizeBytes = 64 * 1024,
     this.listenNativeEventChannel = false,
+    bool? autoConnectDiscoveredPeers,
   }) : _channel =
            channel ?? const MethodChannel(kCoupleSyncMethodChannelName),
        _eventChannel =
            eventChannel ?? const EventChannel(kCoupleSyncEventChannelName),
-       _nowMsProvider = nowMsProvider ?? _defaultNowMs;
+       _nowMsProvider = nowMsProvider ?? _defaultNowMs,
+       autoConnectDiscoveredPeers =
+           autoConnectDiscoveredPeers ?? listenNativeEventChannel;
 
-  /// V11.1 生产实机工厂：默认开启原生 EventChannel 实时监听，接收 LAN 帧、发现设备、同屏与 Blob 推送。
+  /// V11.1 生产实机工厂：默认开启原生 EventChannel 实时监听与 NSD 伴侣自动重连。
   factory LanRealtimeTransport.live({
     MethodChannel? channel,
     EventChannel? eventChannel,
@@ -550,6 +619,7 @@ class LanRealtimeTransport
       coViewEncryptor: coViewEncryptor,
       coViewDecryptor: coViewDecryptor,
       listenNativeEventChannel: true,
+      autoConnectDiscoveredPeers: true,
     );
   }
 
@@ -561,6 +631,7 @@ class LanRealtimeTransport
   final String serviceType;
   final int chunkSizeBytes;
   final bool listenNativeEventChannel;
+  final bool autoConnectDiscoveredPeers;
 
   final StreamController<SyncTransportConnectionState> _stateController =
       StreamController<SyncTransportConnectionState>.broadcast();
@@ -578,6 +649,8 @@ class LanRealtimeTransport
       StreamController<InboundLanBlobPacket>.broadcast();
   final StreamController<Map<String, dynamic>> _inboundPairingAckController =
       StreamController<Map<String, dynamic>>.broadcast();
+  final StreamController<LanPeerConnectionEvent> _peerConnectionController =
+      StreamController<LanPeerConnectionEvent>.broadcast();
 
   StreamSubscription<Object?>? _eventSubscription;
   SyncTransportConnectionState _connectionState =
@@ -605,6 +678,9 @@ class LanRealtimeTransport
   final Map<String, List<Completer<Uint8List?>>> _pendingBlobDownloads =
       <String, List<Completer<Uint8List?>>>{};
   final LinkedHashSet<String> _connectedPeerIds = LinkedHashSet<String>();
+  final Set<String> _inFlightPeerConnectIds = <String>{};
+  final Map<String, int> _peerReconnectAttempts = <String, int>{};
+  final Map<String, int> _peerNextConnectAllowedAtMs = <String, int>{};
   final LinkedHashSet<String> _seenCoViewSignalIds = LinkedHashSet<String>();
   final LinkedHashMap<String, int> _lastCoViewUpdatedAtByLeader =
       LinkedHashMap<String, int>();
@@ -613,6 +689,10 @@ class LanRealtimeTransport
   /// 收到对端 `blob_get` 请求时的本地密文查询钩子（供 `CoupleLibraryBridge` 注入）。
   Future<Uint8List?> Function(String blobHash, SyncBlobTier tier)?
       onResolveLocalEncryptedBlob;
+
+  /// 收到对端 `sync_hello` 互拉请求时的回调（供 `CoupleSpaceStore` 补发对端缺失的共享层 Op）。
+  Future<void> Function(String peerId, Set<String> peerKnownOpIds)?
+      onPeerSyncHelloReceived;
 
   /// V11.2 局域网 `pair_ack` 防抢注验签上下文（配对窗口期强检 challengeCode + HMAC + TTL）。
   ({
@@ -648,12 +728,16 @@ class LanRealtimeTransport
   String? get connectedPeerId => _connectedPeerId;
   Set<String> get connectedPeerIds => Set<String>.unmodifiable(_connectedPeerIds);
   bool get isServerRunning => _serverRunning;
+  bool get serverRunning => _serverRunning;
+  bool get hasConnectedPeer => _connectedPeerIds.isNotEmpty;
   Set<String> get knownRemoteBlobHashes =>
       Set<String>.unmodifiable(_knownRemoteBlobHashes);
   Stream<InboundLanBlobPacket> get inboundBlobs =>
       _inboundBlobController.stream;
   Stream<Map<String, dynamic>> get inboundPairingAcks =>
       _inboundPairingAckController.stream;
+  Stream<LanPeerConnectionEvent> get peerConnectionEvents =>
+      _peerConnectionController.stream;
 
   void _recordKnownRemoteBlob(String casKey) {
     _knownRemoteBlobHashes.remove(casKey);
@@ -692,23 +776,50 @@ class LanRealtimeTransport
     return cached;
   }
 
-  void _recordConnectedPeer(String? peerId) {
+  bool _recordConnectedPeer(String? peerId) {
     final clean = peerId?.trim();
-    if (clean == null || clean.isEmpty) return;
+    if (clean == null || clean.isEmpty) return false;
+    final wasAlreadyConnected = _connectedPeerIds.contains(clean);
     _connectedPeerIds.remove(clean);
     _connectedPeerIds.add(clean);
     _connectedPeerId = clean;
+    _peerReconnectAttempts.remove(clean);
+    _peerNextConnectAllowedAtMs.remove(clean);
+    if (!wasAlreadyConnected && !_disposed) {
+      _peerConnectionController.add(
+        LanPeerConnectionEvent(
+          peerId: clean,
+          connected: true,
+          timestampMs: _nowMsProvider(),
+        ),
+      );
+    }
+    return !wasAlreadyConnected;
   }
 
-  void _removeConnectedPeer(String? peerId) {
+  bool _removeConnectedPeer(String? peerId) {
     final clean = peerId?.trim();
-    if (clean == null || clean.isEmpty) return;
-    _connectedPeerIds.remove(clean);
+    if (clean == null || clean.isEmpty) return false;
+    final removed = _connectedPeerIds.remove(clean);
     if (_connectedPeerId == clean) {
       _connectedPeerId = _connectedPeerIds.isNotEmpty
           ? _connectedPeerIds.last
           : null;
     }
+    if (removed) {
+      _peerReconnectAttempts.remove(clean);
+      _peerNextConnectAllowedAtMs.remove(clean);
+      if (!_disposed) {
+        _peerConnectionController.add(
+          LanPeerConnectionEvent(
+            peerId: clean,
+            connected: false,
+            timestampMs: _nowMsProvider(),
+          ),
+        );
+      }
+    }
+    return removed;
   }
 
   void _completeAllPendingBlobDownloads() {
@@ -730,6 +841,9 @@ class LanRealtimeTransport
     _completeAllPendingBlobDownloads();
     _connectedPeerIds.clear();
     _connectedPeerId = null;
+    _inFlightPeerConnectIds.clear();
+    _peerReconnectAttempts.clear();
+    _peerNextConnectAllowedAtMs.clear();
     _seenCoViewSignalIds.clear();
     _lastCoViewUpdatedAtByLeader.clear();
     _expectedPairingAckGuard = null;
@@ -920,46 +1034,52 @@ class LanRealtimeTransport
       _resetSpaceScopedState();
     }
 
+    final canReuseRunningServer =
+        _serverRunning && previousSpaceId == config.spaceId;
     _config = config;
-    _setState(SyncTransportConnectionState.connecting);
+    if (!hasConnectedPeer) {
+      _setState(SyncTransportConnectionState.connecting);
+    }
 
     try {
       final spaceIdHash = SyncCryptoHelper.lanSpaceIdHash(config.spaceId);
-      final preferredLocalPort = _asInt(config.extra['localLanPort']);
-      final safePreferredPort =
-          (preferredLocalPort >= 1024 && preferredLocalPort <= 65535)
-          ? preferredLocalPort
-          : 0;
-      final serverRaw = await _channel.invokeMapMethod<Object?, Object?>(
-        'startLanDiscoveryAndServer',
-        <String, Object?>{
-          'spaceId': config.spaceId,
-          'spaceIdHash': spaceIdHash,
-          'memberId': config.memberId,
-          'deviceId': config.deviceId,
-          'deviceName': config.deviceName,
-          'serviceType': serviceType,
-          'preferredPort': safePreferredPort,
-          'advertiseNsd': true,
-        },
-      );
-      final started = _lanBool(serverRaw?['ok'], fallback: serverRaw != null);
-      if (!started) {
-        _connected = false;
-        _serverRunning = false;
-        _setState(SyncTransportConnectionState.error);
-        return false;
+      if (!canReuseRunningServer) {
+        final preferredLocalPort = _asInt(config.extra['localLanPort']);
+        final safePreferredPort =
+            (preferredLocalPort >= 1024 && preferredLocalPort <= 65535)
+            ? preferredLocalPort
+            : 0;
+        final serverRaw = await _channel.invokeMapMethod<Object?, Object?>(
+          'startLanDiscoveryAndServer',
+          <String, Object?>{
+            'spaceId': config.spaceId,
+            'spaceIdHash': spaceIdHash,
+            'memberId': config.memberId,
+            'deviceId': config.deviceId,
+            'deviceName': config.deviceName,
+            'serviceType': serviceType,
+            'preferredPort': safePreferredPort,
+            'advertiseNsd': true,
+          },
+        );
+        final started = _lanBool(serverRaw?['ok'], fallback: serverRaw != null);
+        if (!started) {
+          _connected = false;
+          _serverRunning = false;
+          _setState(SyncTransportConnectionState.error);
+          return false;
+        }
+        _boundPort = _asInt(serverRaw?['port'], fallback: 0);
+        _serverRunning = true;
+        final rawBoundHost =
+            _lanNullableTrimmedString(serverRaw?['host']) ??
+            _lanNullableTrimmedString(serverRaw?['boundHost']);
+        if (rawBoundHost != null &&
+            LanAddressGuard.isAllowedLanAddress(rawBoundHost)) {
+          _boundHost = rawBoundHost;
+        }
       }
-      _boundPort = _asInt(serverRaw?['port'], fallback: 0);
-      _serverRunning = true;
-      final rawBoundHost =
-          _lanNullableTrimmedString(serverRaw?['host']) ??
-          _lanNullableTrimmedString(serverRaw?['boundHost']);
-      if (rawBoundHost != null &&
-          LanAddressGuard.isAllowedLanAddress(rawBoundHost)) {
-        _boundHost = rawBoundHost;
-      }
-      if (listenNativeEventChannel) {
+      if (listenNativeEventChannel && _eventSubscription == null) {
         _attachNativeEventChannel();
       }
 
@@ -1001,7 +1121,10 @@ class LanRealtimeTransport
           _setState(SyncTransportConnectionState.error);
           return false;
         }
-        _recordConnectedPeer(_lanNullableTrimmedString(peerRaw?['peerId']));
+        final resolvedPeerId =
+            _lanNullableTrimmedString(peerRaw?['peerId']) ??
+            'lan_${targetHost}_$targetPort';
+        _recordConnectedPeer(resolvedPeerId);
         final handshakeSent = _asInt(peerRaw?['bytesSent']);
         final handshakeRecv = _asInt(peerRaw?['bytesReceived']);
         if (handshakeSent > 0) {
@@ -1022,8 +1145,15 @@ class LanRealtimeTransport
         }
       }
 
-      _connected = true;
-      _setState(SyncTransportConnectionState.connected);
+      // 严格拆分 serverRunning 与 hasConnectedPeer：仅当真实连上对端时才置 connected，
+      // 0 对端仅起监听保持 connecting 待连线态，彻底杜绝假连通。
+      if (hasConnectedPeer) {
+        _connected = true;
+        _setState(SyncTransportConnectionState.connected);
+      } else {
+        _connected = false;
+        _setState(SyncTransportConnectionState.connecting);
+      }
       return true;
     } on MissingPluginException {
       await _rollbackServerStart();
@@ -1059,7 +1189,9 @@ class LanRealtimeTransport
     required int port,
     String? peerIdHint,
   }) async {
-    if (_disposed || !_connected || _config == null) return false;
+    if (_disposed || (!_connected && !_serverRunning) || _config == null) {
+      return false;
+    }
     if (!LanAddressGuard.isAllowedLanAddress(host)) return false;
     if (port < 1024 || port > 65535) return false;
     if (peerIdHint != null && !LanAddressGuard.isSafeIdentifier(peerIdHint)) {
@@ -1097,9 +1229,13 @@ class LanRealtimeTransport
       }
       final ok = _lanBool(peerRaw?['ok']);
       if (ok) {
-        _recordConnectedPeer(
-          _lanNullableTrimmedString(peerRaw?['peerId']) ?? peerIdHint,
-        );
+        final resolvedPeerId =
+            _lanNullableTrimmedString(peerRaw?['peerId']) ??
+            peerIdHint ??
+            'lan_${host.trim()}_$port';
+        _connected = true;
+        _setState(SyncTransportConnectionState.connected);
+        _recordConnectedPeer(resolvedPeerId);
         final sent = _asInt(peerRaw?['bytesSent']);
         final recv = _asInt(peerRaw?['bytesReceived']);
         if (sent > 0) {
@@ -1127,12 +1263,72 @@ class LanRealtimeTransport
     }
   }
 
+  /// 向局域网已连上的伴侣发送 `sync_hello` 互拉帧（仅携带本地已合入的 opId 集合，零明文业务数据）。
+  Future<bool> sendSyncHello({
+    required Set<String> knownOpIds,
+    String? targetPeerId,
+  }) async {
+    if (_disposed || !_serverRunning || !hasConnectedPeer || _config == null) {
+      return false;
+    }
+    final safeOpIds = <String>[];
+    for (final rawId in knownOpIds) {
+      final clean = rawId.trim();
+      if (clean.isEmpty || LanAddressGuard.containsVaultOrTraversal(clean)) {
+        continue;
+      }
+      safeOpIds.add(clean);
+      if (safeOpIds.length >= 2048) break;
+    }
+    final frameBytes = Uint8List.fromList(
+      utf8.encode(
+        jsonEncode(<String, Object?>{
+          'protocolVersion': kCoupleSyncProtocolVersion,
+          'frameKind': 'sync_hello',
+          'spaceId': _config!.spaceId,
+          'senderDeviceId': _config!.deviceId,
+          'knownOpIds': safeOpIds,
+        }),
+      ),
+    );
+    final effectivePeerId =
+        (targetPeerId != null && targetPeerId.trim().isNotEmpty)
+        ? targetPeerId.trim()
+        : _connectedPeerId;
+    try {
+      final raw = await _channel.invokeMapMethod<Object?, Object?>(
+        'sendLanFrame',
+        <String, Object?>{
+          'spaceId': _config!.spaceId,
+          'peerId': ?effectivePeerId,
+          'frameKind': 'sync_hello',
+          'payloadBytes': frameBytes,
+        },
+      );
+      final ok = _lanBool(raw?['ok']);
+      if (ok) {
+        _emitTraffic(
+          direction: TrafficDirection.upload,
+          category: TrafficCategory.handshake,
+          bytes: _asInt(raw?['bytesSent'], fallback: frameBytes.length),
+        );
+      }
+      return ok;
+    } on MissingPluginException {
+      return false;
+    } on PlatformException {
+      return false;
+    }
+  }
+
   /// 生成 10 分钟有效期的局域网火漆扫码配对 JSON（桥接原生 `buildPairingQrPayload`）。
   Future<String?> buildPairingQrPayload({
     required String ephemeralPubKeyBase64,
     required String pairingToken,
   }) async {
-    if (_disposed || !_connected || _config == null) return null;
+    if (_disposed || (!_connected && !_serverRunning) || _config == null) {
+      return null;
+    }
     if (ephemeralPubKeyBase64.trim().isEmpty || pairingToken.trim().isEmpty) {
       return null;
     }
@@ -1158,10 +1354,26 @@ class LanRealtimeTransport
   @override
   Future<void> disconnect() async {
     final wasRunning = _connected || _serverRunning;
+    final prevPeers = List<String>.of(_connectedPeerIds);
     _connected = false;
     _serverRunning = false;
     _connectedPeerId = null;
     _connectedPeerIds.clear();
+    _inFlightPeerConnectIds.clear();
+    _peerReconnectAttempts.clear();
+    _peerNextConnectAllowedAtMs.clear();
+    if (!_disposed) {
+      final now = _nowMsProvider();
+      for (final peerId in prevPeers) {
+        _peerConnectionController.add(
+          LanPeerConnectionEvent(
+            peerId: peerId,
+            connected: false,
+            timestampMs: now,
+          ),
+        );
+      }
+    }
     _completeAllPendingBlobDownloads();
     await _eventSubscription?.cancel();
     _eventSubscription = null;
@@ -1179,10 +1391,16 @@ class LanRealtimeTransport
 
   @override
   Future<SyncPushResult> pushEnvelopes(List<SyncEnvelopeV1> envelopes) async {
-    if (_disposed || !_connected || _config == null) {
+    if (_disposed || (!_connected && !_serverRunning) || _config == null) {
       return SyncPushResult.failure(
         errorCode: 'not_connected',
         errorMessage: '局域网实时通道尚未连接',
+      );
+    }
+    if (listenNativeEventChannel && !hasConnectedPeer) {
+      return SyncPushResult.failure(
+        errorCode: 'no_connected_peer',
+        errorMessage: '等待伴侣在同一 Wi-Fi 下连线',
       );
     }
     if (envelopes.isEmpty) {
@@ -1220,7 +1438,11 @@ class LanRealtimeTransport
           'envelopeCount': envelopes.length,
         },
       );
-      _setState(SyncTransportConnectionState.connected);
+      _setState(
+        hasConnectedPeer
+            ? SyncTransportConnectionState.connected
+            : SyncTransportConnectionState.connecting,
+      );
 
       final ok = _lanBool(raw?['ok']);
       if (_isSpaceUnboundMap(raw)) {
@@ -1279,13 +1501,21 @@ class LanRealtimeTransport
         bytesReceived: recvBytes,
       );
     } on MissingPluginException {
-      _setState(SyncTransportConnectionState.connected);
+      _setState(
+        hasConnectedPeer
+            ? SyncTransportConnectionState.connected
+            : SyncTransportConnectionState.connecting,
+      );
       return SyncPushResult.failure(
         errorCode: 'native_plugin_unavailable',
         errorMessage: '局域网原生通道不可用',
       );
     } on PlatformException catch (e) {
-      _setState(SyncTransportConnectionState.connected);
+      _setState(
+        hasConnectedPeer
+            ? SyncTransportConnectionState.connected
+            : SyncTransportConnectionState.connecting,
+      );
       return SyncPushResult.failure(
         errorCode: e.code,
         errorMessage: e.message ?? '局域网原生调用失败',
@@ -1298,7 +1528,7 @@ class LanRealtimeTransport
     String? sinceCursor,
     int limit = 100,
   }) async {
-    if (_disposed || !_connected || _config == null) {
+    if (_disposed || (!_connected && !_serverRunning) || _config == null) {
       return SyncPullResult.failure(
         errorCode: 'not_connected',
         errorMessage: '局域网实时通道尚未连接',
@@ -1346,15 +1576,18 @@ class LanRealtimeTransport
     required SyncBlobTier tier,
     required Uint8List encryptedBytes,
   }) async {
-    if (_disposed || !_connected || _config == null) {
+    if (_disposed || (!_connected && !_serverRunning) || _config == null) {
       return SyncBlobTransferResult.failure(
         blobHash: blobHash,
         tier: tier,
         errorCode: 'not_connected',
       );
     }
-    final normalizedHash = blobHash.trim().toLowerCase();
-    if (!LanAddressGuard.isValidBlobHash(normalizedHash)) {
+    final normalizedHash = LanAddressGuard.normalizeBlobKeyForTier(
+      blobHash,
+      tier,
+    );
+    if (!LanAddressGuard.isValidBlobKeyForTier(normalizedHash, tier)) {
       return SyncBlobTransferResult.failure(
         blobHash: blobHash,
         tier: tier,
@@ -1386,6 +1619,14 @@ class LanRealtimeTransport
       return SyncBlobTransferResult.skipped(
         blobHash: normalizedHash,
         tier: tier,
+      );
+    }
+    if (listenNativeEventChannel && !hasConnectedPeer) {
+      return SyncBlobTransferResult.failure(
+        blobHash: normalizedHash,
+        tier: tier,
+        errorCode: 'no_connected_peer',
+        errorMessage: '等待伴侣在同一 Wi-Fi 下连线',
       );
     }
 
@@ -1495,15 +1736,18 @@ class LanRealtimeTransport
     required String blobHash,
     required SyncBlobTier tier,
   }) async {
-    if (_disposed || !_connected || _config == null) {
+    if (_disposed || (!_connected && !_serverRunning) || _config == null) {
       return SyncBlobTransferResult.failure(
         blobHash: blobHash,
         tier: tier,
         errorCode: 'not_connected',
       );
     }
-    final normalizedHash = blobHash.trim().toLowerCase();
-    if (!LanAddressGuard.isValidBlobHash(normalizedHash)) {
+    final normalizedHash = LanAddressGuard.normalizeBlobKeyForTier(
+      blobHash,
+      tier,
+    );
+    if (!LanAddressGuard.isValidBlobKeyForTier(normalizedHash, tier)) {
       return SyncBlobTransferResult.failure(
         blobHash: blobHash,
         tier: tier,
@@ -1520,6 +1764,14 @@ class LanRealtimeTransport
         tier: tier,
         bytesTransferred: cached.length,
         encryptedBytes: cached,
+      );
+    }
+    if (listenNativeEventChannel && !hasConnectedPeer) {
+      return SyncBlobTransferResult.failure(
+        blobHash: normalizedHash,
+        tier: tier,
+        errorCode: 'no_connected_peer',
+        errorMessage: '等待伴侣在同一 Wi-Fi 下连线',
       );
     }
 
@@ -1632,7 +1884,12 @@ class LanRealtimeTransport
 
   @override
   Future<bool> sendCoViewSignal(CoViewState state) async {
-    if (_disposed || !_connected || _config == null) return false;
+    if (_disposed || (!_connected && !_serverRunning) || _config == null) {
+      return false;
+    }
+    if (listenNativeEventChannel && !hasConnectedPeer) {
+      return false;
+    }
     if (LanAddressGuard.containsVaultOrTraversal(state.activeAlbumId) ||
         LanAddressGuard.containsVaultOrTraversal(state.activePhotoId) ||
         LanAddressGuard.containsVaultOrTraversal(state.sessionId)) {
@@ -1684,6 +1941,10 @@ class LanRealtimeTransport
       senderDeviceId: encrypted.senderDeviceId.isNotEmpty
           ? encrypted.senderDeviceId
           : _config!.deviceId,
+      envelopeId: encrypted.envelopeId.isNotEmpty
+          ? encrypted.envelopeId
+          : signalId,
+      sentAtMs: encrypted.sentAtMs > 0 ? encrypted.sentAtMs : nowMs,
       algorithm: encrypted.algorithm,
     );
 
@@ -1727,7 +1988,9 @@ class LanRealtimeTransport
 
   @override
   Future<bool> checkHealth() async {
-    if (_disposed || !_connected || _config == null) return false;
+    if (_disposed || (!_connected && !_serverRunning) || _config == null) {
+      return false;
+    }
     try {
       final raw = await _channel.invokeMapMethod<Object?, Object?>(
         'listDiscoveredPeers',
@@ -1814,28 +2077,36 @@ class LanRealtimeTransport
     switch (type) {
       case 'lan_peer_connected':
         final remotePeerId = _lanNullableTrimmedString(event['peerId']);
-        if (remotePeerId != null) {
-          _recordConnectedPeer(remotePeerId);
-        }
-        if (!_connected) {
-          _connected = true;
-          _setState(SyncTransportConnectionState.connected);
-        }
+        final effectivePeerId = remotePeerId ?? 'lan_peer_remote';
+        _connected = true;
+        _setState(SyncTransportConnectionState.connected);
+        _recordConnectedPeer(effectivePeerId);
       case 'lan_peer_disconnected':
         final remotePeerId = _lanNullableTrimmedString(event['peerId']);
-        _removeConnectedPeer(remotePeerId);
-        if (_connectedPeerIds.isEmpty && !_serverRunning) {
+        if (remotePeerId != null) {
+          _removeConnectedPeer(remotePeerId);
+        } else if (_connectedPeerIds.isNotEmpty) {
+          for (final id in List<String>.of(_connectedPeerIds)) {
+            _removeConnectedPeer(id);
+          }
+        }
+        if (_connectedPeerIds.isEmpty) {
           _connected = false;
-          _setState(SyncTransportConnectionState.disconnected);
+          _setState(
+            _serverRunning
+                ? SyncTransportConnectionState.connecting
+                : SyncTransportConnectionState.disconnected,
+          );
         }
       case 'lan_frame':
-        if (!_connected && _serverRunning) {
-          _connected = true;
-          _setState(SyncTransportConnectionState.connected);
-        }
         final sourcePeerId = _lanNullableTrimmedString(event['peerId']);
         if (sourcePeerId != null) {
+          _connected = true;
+          _setState(SyncTransportConnectionState.connected);
           _recordConnectedPeer(sourcePeerId);
+        } else if (!_connected && _serverRunning && hasConnectedPeer) {
+          _connected = true;
+          _setState(SyncTransportConnectionState.connected);
         }
         final bytesRaw = event['payloadBytes'] ?? event['bytes'];
         final data = _lanUint8List(bytesRaw);
@@ -1955,11 +2226,14 @@ class LanRealtimeTransport
             (spaceId.isNotEmpty && spaceId != _config!.spaceId)) {
           return;
         }
-        final hash = _lanTrimmedString(decoded['blobHash']).toLowerCase();
-        if (!LanAddressGuard.isValidBlobHash(hash)) return;
         final tier = SyncBlobTier.fromStorage(
           _lanNullableTrimmedString(decoded['tier']),
         );
+        final hash = LanAddressGuard.normalizeBlobKeyForTier(
+          _lanTrimmedString(decoded['blobHash']),
+          tier,
+        );
+        if (!LanAddressGuard.isValidBlobKeyForTier(hash, tier)) return;
         final rawBytes = Uint8List.fromList(
           base64Decode(_lanTrimmedString(decoded['encryptedB64'])),
         );
@@ -1998,11 +2272,14 @@ class LanRealtimeTransport
             (spaceId != null && spaceId != _config!.spaceId)) {
           return;
         }
-        final hash = _lanTrimmedString(decoded['blobHash']).toLowerCase();
         final tier = SyncBlobTier.fromStorage(
           _lanNullableTrimmedString(decoded['tier']),
         );
-        if (LanAddressGuard.isValidBlobHash(hash)) {
+        final hash = LanAddressGuard.normalizeBlobKeyForTier(
+          _lanTrimmedString(decoded['blobHash']),
+          tier,
+        );
+        if (LanAddressGuard.isValidBlobKeyForTier(hash, tier)) {
           unawaited(
             _serveInboundBlobRequest(
               hash,
@@ -2010,6 +2287,39 @@ class LanRealtimeTransport
               targetPeerId: sourcePeerId,
             ),
           );
+        }
+        return;
+      }
+      if (kind == 'sync_hello') {
+        final spaceId = _lanNullableTrimmedString(decoded['spaceId']);
+        if (_config == null ||
+            (spaceId != null && spaceId != _config!.spaceId)) {
+          return;
+        }
+        if (LanAddressGuard.hasForbiddenPayloadMarker(decoded)) return;
+        final senderDeviceId =
+            _lanNullableTrimmedString(decoded['senderDeviceId']) ??
+            sourcePeerId ??
+            '';
+        if (senderDeviceId.isEmpty || senderDeviceId == _config!.deviceId) {
+          return;
+        }
+        final rawKnown = decoded['knownOpIds'];
+        final knownIds = <String>{};
+        if (rawKnown is List) {
+          for (final item in rawKnown) {
+            if (item is String) {
+              final clean = item.trim();
+              if (clean.isNotEmpty &&
+                  !LanAddressGuard.containsVaultOrTraversal(clean)) {
+                knownIds.add(clean);
+              }
+            }
+          }
+        }
+        final handler = onPeerSyncHelloReceived;
+        if (handler != null) {
+          unawaited(handler(senderDeviceId, knownIds));
         }
         return;
       }
@@ -2257,18 +2567,43 @@ class LanRealtimeTransport
     int? sentAtMs,
     int? ttlMs,
   }) async {
-    if (_disposed || !_connected || _config == null || !envelope.isValidAesGcm) {
+    if (_disposed ||
+        (!_connected && !_serverRunning) ||
+        _config == null ||
+        !envelope.isValidAesGcm) {
       return;
     }
+    final resolvedEnvelopeId = envelope.envelopeId.isNotEmpty
+        ? envelope.envelopeId
+        : (signalId?.trim() ?? '');
+    final resolvedSentAtMs = envelope.sentAtMs > 0
+        ? envelope.sentAtMs
+        : (sentAtMs ?? 0);
+    final effectiveEnvelope =
+        (resolvedEnvelopeId == envelope.envelopeId &&
+            resolvedSentAtMs == envelope.sentAtMs)
+        ? envelope
+        : EncryptedCoViewEnvelope(
+            keyVersion: envelope.keyVersion,
+            nonceB64: envelope.nonceB64,
+            ciphertextB64: envelope.ciphertextB64,
+            authTagB64: envelope.authTagB64,
+            aadB64: envelope.aadB64,
+            senderMemberId: envelope.senderMemberId,
+            senderDeviceId: envelope.senderDeviceId,
+            envelopeId: resolvedEnvelopeId,
+            sentAtMs: resolvedSentAtMs,
+            algorithm: envelope.algorithm,
+          );
     final plainJson = coViewDecryptor != null
         ? await coViewDecryptor!(
             spaceId: _config!.spaceId,
-            envelope: envelope,
+            envelope: effectiveEnvelope,
           )
         : await NativeAesGcmCoViewCipher.decryptViaChannel(
             _channel,
             spaceId: _config!.spaceId,
-            envelope: envelope,
+            envelope: effectiveEnvelope,
           );
     if (_disposed || plainJson == null || plainJson.isEmpty) return;
     try {
@@ -2341,6 +2676,56 @@ class LanRealtimeTransport
     if (!_disposed) {
       _peersController.add(_peers);
     }
+    if (autoConnectDiscoveredPeers && _serverRunning && _config != null) {
+      _scheduleAutoConnectForDiscoveredPeers(safePeers, now);
+    }
+  }
+
+  void _scheduleAutoConnectForDiscoveredPeers(
+    List<SyncPeerPresence> peers,
+    int nowMs,
+  ) {
+    final cfg = _config;
+    if (cfg == null || _disposed || !_serverRunning) return;
+    for (final peer in peers) {
+      final peerId = peer.deviceId.trim();
+      final host = peer.host?.trim();
+      final port = peer.port;
+      if (peerId.isEmpty ||
+          peerId == cfg.deviceId ||
+          host == null ||
+          host.isEmpty ||
+          port == null ||
+          port < 1024 ||
+          !peer.isOnline) {
+        continue;
+      }
+      if (_connectedPeerIds.contains(peerId) ||
+          _inFlightPeerConnectIds.contains(peerId)) {
+        continue;
+      }
+      final nextAllowedAt = _peerNextConnectAllowedAtMs[peerId] ?? 0;
+      if (nowMs < nextAllowedAt) continue;
+
+      _inFlightPeerConnectIds.add(peerId);
+      unawaited(
+        connectToPeer(
+          host: host,
+          port: port,
+          peerIdHint: peerId,
+        ).then((ok) {
+          if (!ok && !_disposed) {
+            final attempts = (_peerReconnectAttempts[peerId] ?? 0) + 1;
+            _peerReconnectAttempts[peerId] = attempts;
+            final shift = min(attempts - 1, 5);
+            final backoffMs = min(1000 * (1 << shift), 30000);
+            _peerNextConnectAllowedAtMs[peerId] = _nowMsProvider() + backoffMs;
+          }
+        }).whenComplete(() {
+          _inFlightPeerConnectIds.remove(peerId);
+        }),
+      );
+    }
   }
 
   @override
@@ -2364,6 +2749,7 @@ class LanRealtimeTransport
     await _remoteUnbindController.close();
     await _inboundBlobController.close();
     await _inboundPairingAckController.close();
+    await _peerConnectionController.close();
   }
 
   static int _asInt(Object? raw, {int fallback = 0}) =>

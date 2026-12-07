@@ -681,30 +681,35 @@ void main() {
       addTearDown(tester.view.resetDevicePixelRatio);
 
       int cols = 3;
+      List<LibraryPhotoEntry> currentEntries = entries;
+      late StateSetter outerSetState;
       await tester.pumpWidget(
         MaterialApp(
           home: StatefulBuilder(
-            builder: (context, setState) => Scaffold(
-              body: HomeTimelineView(
-                theme: theme,
-                interactionStore: stores.mem,
-                filteredEntries: entries,
-                entriesForFilter: (_) => entries,
-                gridColumns: cols,
-                timelineFilter: TimelineFilter.all,
-                isSelecting: false,
-                selectedCompositeKeys: const <String>{},
-                hiddenSourcePhotoId: hiddenId,
-                safeBottom: 0,
-                compositeKeyFor: (e) => '${e.album.albumId}::${e.photo.id}',
-                onGridColumnsChanged: (next) => setState(() => cols = next),
-                onToggleSelecting: () {},
-                onFilterChanged: (_) {},
-                onEmptyActionTap: () {},
-                onToggleSelectEntry: (_, _) {},
-                onStartSelectEntry: (_) {},
-              ),
-            ),
+            builder: (context, setState) {
+              outerSetState = setState;
+              return Scaffold(
+                body: HomeTimelineView(
+                  theme: theme,
+                  interactionStore: stores.mem,
+                  filteredEntries: currentEntries,
+                  entriesForFilter: (_) => currentEntries,
+                  gridColumns: cols,
+                  timelineFilter: TimelineFilter.all,
+                  isSelecting: false,
+                  selectedCompositeKeys: const <String>{},
+                  hiddenSourcePhotoId: hiddenId,
+                  safeBottom: 0,
+                  compositeKeyFor: (e) => '${e.album.albumId}::${e.photo.id}',
+                  onGridColumnsChanged: (next) => setState(() => cols = next),
+                  onToggleSelecting: () {},
+                  onFilterChanged: (_) {},
+                  onEmptyActionTap: () {},
+                  onToggleSelectEntry: (_, _) {},
+                  onStartSelectEntry: (_) {},
+                ),
+              );
+            },
           ),
         ),
       );
@@ -737,7 +742,8 @@ void main() {
         2,
       );
 
-      // 2) 旋转到平板横屏 1280×800 -> 单行筛选与列数控制 + 4列/6列/8列 + 月/年 3 列
+      // 2) 旋转到平板横屏 1280×800 -> 单行筛选与列数控制 + 4列/6列/8列；
+      //    V11.5 防黑洞新契约：仅 2 个年份时动态收紧为 2 列（消除右侧 1/3 黑洞），>= 3 年时展开满 3 列。
       tester.view.physicalSize = const Size(1280, 800);
       await _pumpFrames(tester, 300);
       expect(
@@ -748,11 +754,42 @@ void main() {
       expect(find.byKey(const Key('timeline_grid_columns_6')), findsOneWidget);
       expect(find.byKey(const Key('timeline_grid_columns_8')), findsOneWidget);
 
-      final yearGridLandscape = tester.widget<SliverGrid>(
+      final yearGridTwoYears = tester.widget<SliverGrid>(
         find.byKey(const Key('timeline_adaptive_year_grid')),
       );
       expect(
-        (yearGridLandscape.gridDelegate
+        (yearGridTwoYears.gridDelegate
+                as SliverGridDelegateWithFixedCrossAxisCount)
+            .crossAxisCount,
+        2,
+      );
+
+      // 补入第 3 个年份（2023）照片，验证 >= 3 年时平板横屏完整展开 3 列
+      final p2023 = _writeTempPng(tempDir, 'v11_2023.png');
+      stores.lib.createAlbum(
+        title: '初遇那年',
+        category: '旅行',
+        initialPhotos: <PhotoItem>[
+          _makePhoto(
+            id: 'tp_2023',
+            path: p2023,
+            caption: '海边夕阳',
+            location: '厦门',
+            dateLabel: '2023.06.01',
+            takenAtMs: DateTime(2023, 6, 1, 18, 0).millisecondsSinceEpoch,
+          ),
+        ],
+      );
+      outerSetState(() {
+        currentEntries = stores.lib.allPhotoEntries();
+      });
+      await _pumpFrames(tester, 250);
+
+      final yearGridThreeYears = tester.widget<SliverGrid>(
+        find.byKey(const Key('timeline_adaptive_year_grid')),
+      );
+      expect(
+        (yearGridThreeYears.gridDelegate
                 as SliverGridDelegateWithFixedCrossAxisCount)
             .crossAxisCount,
         3,

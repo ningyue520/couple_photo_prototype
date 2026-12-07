@@ -14,6 +14,7 @@ import '../theme/app_window_spec.dart';
 import '../theme/gallery_theme_pack.dart';
 import '../theme/theme_typography.dart';
 import '../utils/image_providers.dart';
+import '../widgets/app_responsive_stage.dart';
 import '../widgets/gallery_back_button.dart';
 import '../widgets/gallery_page_route.dart';
 import '../widgets/glass_toast.dart';
@@ -338,52 +339,16 @@ class _MomentsTheaterHubPageState extends State<MomentsTheaterHubPage> {
           ambientTintEnabled: false,
         );
         final spec = AppWindowSpec.of(context);
-        final screenWidth = spec.width;
         final dpr = MediaQuery.devicePixelRatioOf(context);
         final safeBottom = MediaQuery.paddingOf(context).bottom;
         final bool isTablet = spec.isTabletDevice && !spec.isPhoneLayout;
         final bool isWideRowHero = spec.useLeftNavRail || spec.useCompactSplit;
         final bool useGridAlbums = isTablet || spec.isPhoneLandscape;
-        final double hPad = isTablet
-            ? spec.horizontalPadding
-            : (screenWidth <= 345 ? 16.0 : 20.0);
+        final double hPad = spec.horizontalPadding;
         final double stageMaxWidth = spec.contentMaxWidth;
-        final double effectiveStageWidth = stageMaxWidth.isFinite
-            ? math.min(screenWidth, stageMaxWidth)
-            : screenWidth;
-        final double stageSideMargin =
-            (isTablet &&
-                stageMaxWidth.isFinite &&
-                screenWidth > stageMaxWidth)
-            ? (screenWidth - stageMaxWidth) * 0.5 + hPad
-            : hPad;
-        final double innerStageWidth = math.max(
-          240.0,
-          effectiveStageWidth - hPad * 2,
-        );
-        final int albumGridColumns = spec.gridColumnsForWidth(
-          innerStageWidth,
-          targetTileWidth: spec.isPhoneLandscape ? 235.0 : 295.0,
-          minCols: 2,
-          maxCols: 4,
-        );
-        const double albumGridSpacing = 12.0;
-        final double albumGridCellWidth =
-            (innerStageWidth - albumGridSpacing * (albumGridColumns - 1)) /
-            albumGridColumns;
         final double textScale = MediaQuery.textScalerOf(
           context,
         ).scale(1.0).clamp(1.0, 1.25);
-
-        Widget wrapStage(Widget child) {
-          if (!isTablet || !stageMaxWidth.isFinite) return child;
-          return Center(
-            child: ConstrainedBox(
-              constraints: BoxConstraints(maxWidth: stageMaxWidth),
-              child: child,
-            ),
-          );
-        }
 
         final albums = store.albums;
         final allEntries = store.allPhotoEntries();
@@ -425,81 +390,110 @@ class _MomentsTheaterHubPageState extends State<MomentsTheaterHubPage> {
             backgroundColor: theme.canvasBase,
             body: SafeArea(
               bottom: false,
-              child: Column(
-                crossAxisAlignment: CrossAxisAlignment.stretch,
-                children: <Widget>[
-                  wrapStage(
-                    Padding(
-                      padding: EdgeInsets.fromLTRB(
-                        math.max(8.0, hPad - 5.0),
-                        6,
-                        hPad,
-                        8,
-                      ),
-                      child: Row(
-                        children: <Widget>[
-                          GalleryBackButton(
-                            key: const Key('theater_hub_back_btn'),
-                            theme: theme,
-                            onTap: () {
-                              if (ModalRoute.of(context)?.isCurrent == true) {
-                                Navigator.of(context).pop();
-                              }
-                            },
-                          ),
-                          const SizedBox(width: 8),
-                          Expanded(
-                            child: Column(
-                              crossAxisAlignment: CrossAxisAlignment.start,
-                              mainAxisSize: MainAxisSize.min,
-                              children: <Widget>[
-                                Text(
-                                  '拾光放映室',
-                                  maxLines: 1,
-                                  overflow: TextOverflow.ellipsis,
-                                  style: ThemeTypography.titleStyle(
-                                    color: theme.textPrimary,
-                                    fontSize: 20,
-                                    letterSpacing:
-                                        theme.pack.titleLetterSpacing * 0.6,
-                                  ),
-                                ),
-                                const SizedBox(height: 1),
-                                Text(
-                                  '宽银幕、梦境与拍立得 · 随时配乐重温',
-                                  maxLines: 1,
-                                  overflow: TextOverflow.ellipsis,
-                                  style: ThemeTypography.metaStyle(
-                                    color: theme.textSecondary,
-                                    fontSize: 11.5,
-                                  ),
-                                ),
-                              ],
+              child: LayoutBuilder(
+                builder: (context, safeConstraints) {
+                  final double safeWidth = safeConstraints.maxWidth.isFinite &&
+                          safeConstraints.maxWidth > 0
+                      ? safeConstraints.maxWidth
+                      : spec.width;
+                  final double effectiveStageWidth = stageMaxWidth.isFinite
+                      ? math.min(safeWidth, stageMaxWidth)
+                      : safeWidth;
+                  final double innerStageWidth = math.max(
+                    240.0,
+                    effectiveStageWidth - hPad * 2,
+                  );
+                  final int rawGridColumns = spec.gridColumnsForWidth(
+                    innerStageWidth,
+                    targetTileWidth: spec.isPhoneLandscape ? 235.0 : 295.0,
+                    minCols: 2,
+                    maxCols: 4,
+                  );
+                  final int albumGridColumns = resolveAdaptiveGridColumns(
+                    maxColumns: rawGridColumns,
+                    itemCount: albums.length,
+                    minColumns: 1,
+                  );
+                  const double albumGridSpacing = 12.0;
+                  final double albumGridCellWidth =
+                      (innerStageWidth -
+                          albumGridSpacing * (albumGridColumns - 1)) /
+                      albumGridColumns;
+
+                  return Column(
+                    crossAxisAlignment: CrossAxisAlignment.stretch,
+                    children: <Widget>[
+                      AppResponsiveStage(
+                        spec: spec,
+                        maxWidth: stageMaxWidth,
+                        horizontalPadding: hPad,
+                        topPadding: spec.isCompactHeight ? 4 : 6,
+                        bottomPadding: spec.isCompactHeight ? 4 : 8,
+                        child: Row(
+                          children: <Widget>[
+                            GalleryBackButton(
+                              key: const Key('theater_hub_back_btn'),
+                              theme: theme,
+                              onTap: () {
+                                if (ModalRoute.of(context)?.isCurrent == true) {
+                                  Navigator.of(context).pop();
+                                }
+                              },
                             ),
+                            const SizedBox(width: 8),
+                            Expanded(
+                              child: Column(
+                                crossAxisAlignment: CrossAxisAlignment.start,
+                                mainAxisSize: MainAxisSize.min,
+                                children: <Widget>[
+                                  Text(
+                                    '拾光放映室',
+                                    maxLines: 1,
+                                    overflow: TextOverflow.ellipsis,
+                                    style: ThemeTypography.titleStyle(
+                                      color: theme.textPrimary,
+                                      fontSize: spec.isCompactHeight ? 18 : 20,
+                                      letterSpacing:
+                                          theme.pack.titleLetterSpacing * 0.6,
+                                    ),
+                                  ),
+                                  if (!spec.isCompactHeight) ...<Widget>[
+                                    const SizedBox(height: 1),
+                                    Text(
+                                      '宽银幕、梦境与拍立得 · 随时配乐重温',
+                                      maxLines: 1,
+                                      overflow: TextOverflow.ellipsis,
+                                      style: ThemeTypography.metaStyle(
+                                        color: theme.textSecondary,
+                                        fontSize: 11.5,
+                                      ),
+                                    ),
+                                  ],
+                                ],
+                              ),
+                            ),
+                          ],
+                        ),
+                      ),
+                      Expanded(
+                        child: CustomScrollView(
+                          scrollCacheExtent: spec.scrollCacheExtentSpec,
+                          physics: const BouncingScrollPhysics(
+                            parent: AlwaysScrollableScrollPhysics(),
                           ),
-                        ],
-                      ),
-                    ),
-                  ),
-                  Expanded(
-                    child: CustomScrollView(
-                      scrollCacheExtent: spec.scrollCacheExtentSpec,
-                      physics: const BouncingScrollPhysics(
-                        parent: AlwaysScrollableScrollPhysics(),
-                      ),
-                      slivers: <Widget>[
-                        SliverToBoxAdapter(
-                          child: wrapStage(
-                            Padding(
-                              padding: EdgeInsets.fromLTRB(hPad, 4, hPad, 10),
+                          slivers: <Widget>[
+                            buildResponsiveStageSliver(
+                              spec: spec,
+                              maxWidth: stageMaxWidth,
+                              horizontalPadding: hPad,
+                              topPadding: 4,
+                              bottomPadding: 10,
                               child: _buildSectionLabel('主题放映', theme),
                             ),
-                          ),
-                        ),
-                        SliverToBoxAdapter(
-                          child: wrapStage(
-                            Padding(
-                              padding: EdgeInsets.symmetric(horizontal: hPad),
+                            buildResponsiveStageSliver(
+                              spec: spec,
+                              maxWidth: stageMaxWidth,
+                              horizontalPadding: hPad,
                               child: isWideRowHero
                                   ? IntrinsicHeight(
                                       child: Row(
@@ -691,24 +685,22 @@ class _MomentsTheaterHubPageState extends State<MomentsTheaterHubPage> {
                                       ],
                                     ),
                             ),
-                          ),
-                        ),
-                        SliverToBoxAdapter(
-                          child: wrapStage(
-                            Padding(
-                              padding: EdgeInsets.fromLTRB(hPad, 20, hPad, 10),
+                            buildResponsiveStageSliver(
+                              spec: spec,
+                              maxWidth: stageMaxWidth,
+                              horizontalPadding: hPad,
+                              topPadding: spec.isCompactHeight ? 12 : 20,
+                              bottomPadding: 10,
                               child: _buildSectionLabel(
                                 '按相册放映与配乐（${albums.length}）',
                                 theme,
                               ),
                             ),
-                          ),
-                        ),
-                        if (albums.isEmpty)
-                          SliverToBoxAdapter(
-                            child: wrapStage(
-                              Padding(
-                                padding: EdgeInsets.symmetric(horizontal: hPad),
+                            if (albums.isEmpty)
+                              buildResponsiveStageSliver(
+                                spec: spec,
+                                maxWidth: stageMaxWidth,
+                                horizontalPadding: hPad,
                                 child: Center(
                                   child: ConstrainedBox(
                                     constraints: const BoxConstraints(
@@ -773,76 +765,85 @@ class _MomentsTheaterHubPageState extends State<MomentsTheaterHubPage> {
                                     ),
                                   ),
                                 ),
+                              )
+                            else if (useGridAlbums)
+                              buildResponsiveStageSliverWrapper(
+                                spec: spec,
+                                maxWidth: stageMaxWidth,
+                                horizontalPadding: hPad,
+                                sliver: SliverGrid(
+                                  key: const Key('theater_hub_tablet_album_grid'),
+                                  gridDelegate:
+                                      SliverGridDelegateWithFixedCrossAxisCount(
+                                    crossAxisCount: albumGridColumns,
+                                    crossAxisSpacing: albumGridSpacing,
+                                    mainAxisSpacing: albumGridSpacing,
+                                    mainAxisExtent:
+                                        (albumGridCellWidth *
+                                                (spec.isCompactHeight
+                                                    ? 0.50
+                                                    : 0.56))
+                                            .clamp(
+                                              spec.isCompactHeight
+                                                  ? 92.0
+                                                  : 112.0,
+                                              spec.isCompactHeight
+                                                  ? 136.0
+                                                  : 184.0,
+                                            ) +
+                                        (84.0 * textScale).ceilToDouble(),
+                                  ),
+                                  delegate: SliverChildBuilderDelegate(
+                                    (context, index) {
+                                      final album = albums[index];
+                                      return _TheaterAlbumGridCard(
+                                        album: album,
+                                        theme: theme,
+                                        cellWidth: albumGridCellWidth,
+                                        dpr: dpr,
+                                        onPlay: () =>
+                                            _openAlbumPlayer(album, theme),
+                                        onConfigureBgm: () =>
+                                            _showAlbumBgmSheet(album, theme),
+                                      );
+                                    },
+                                    childCount: albums.length,
+                                  ),
+                                ),
+                              )
+                            else
+                              buildResponsiveStageSliverWrapper(
+                                spec: spec,
+                                maxWidth: stageMaxWidth,
+                                horizontalPadding: hPad,
+                                sliver: SliverList.separated(
+                                  itemCount: albums.length,
+                                  separatorBuilder: (_, _) =>
+                                      const SizedBox(height: 10),
+                                  itemBuilder: (context, index) {
+                                    final album = albums[index];
+                                    return _TheaterAlbumTile(
+                                      album: album,
+                                      theme: theme,
+                                      screenWidth: safeWidth,
+                                      dpr: dpr,
+                                      onPlay: () =>
+                                          _openAlbumPlayer(album, theme),
+                                      onConfigureBgm: () =>
+                                          _showAlbumBgmSheet(album, theme),
+                                    );
+                                  },
+                                ),
                               ),
+                            SliverToBoxAdapter(
+                              child: SizedBox(height: safeBottom + 28),
                             ),
-                          )
-                        else if (useGridAlbums)
-                          SliverPadding(
-                            padding: EdgeInsets.symmetric(
-                              horizontal: stageSideMargin,
-                            ),
-                            sliver: SliverGrid(
-                              key: const Key('theater_hub_tablet_album_grid'),
-                              gridDelegate:
-                                  SliverGridDelegateWithFixedCrossAxisCount(
-                                crossAxisCount: albumGridColumns,
-                                crossAxisSpacing: albumGridSpacing,
-                                mainAxisSpacing: albumGridSpacing,
-                                mainAxisExtent:
-                                    (albumGridCellWidth *
-                                            (spec.isCompactHeight ? 0.50 : 0.56))
-                                        .clamp(
-                                          spec.isCompactHeight ? 92.0 : 112.0,
-                                          spec.isCompactHeight ? 136.0 : 184.0,
-                                        ) +
-                                    (78.0 * textScale).ceilToDouble(),
-                              ),
-                              delegate: SliverChildBuilderDelegate(
-                                (context, index) {
-                                  final album = albums[index];
-                                  return _TheaterAlbumGridCard(
-                                    album: album,
-                                    theme: theme,
-                                    cellWidth: albumGridCellWidth,
-                                    dpr: dpr,
-                                    onPlay: () =>
-                                        _openAlbumPlayer(album, theme),
-                                    onConfigureBgm: () =>
-                                        _showAlbumBgmSheet(album, theme),
-                                  );
-                                },
-                                childCount: albums.length,
-                              ),
-                            ),
-                          )
-                        else
-                          SliverPadding(
-                            padding: EdgeInsets.symmetric(horizontal: hPad),
-                            sliver: SliverList.separated(
-                              itemCount: albums.length,
-                              separatorBuilder: (_, _) =>
-                                  const SizedBox(height: 10),
-                              itemBuilder: (context, index) {
-                                final album = albums[index];
-                                return _TheaterAlbumTile(
-                                  album: album,
-                                  theme: theme,
-                                  screenWidth: screenWidth,
-                                  dpr: dpr,
-                                  onPlay: () => _openAlbumPlayer(album, theme),
-                                  onConfigureBgm: () =>
-                                      _showAlbumBgmSheet(album, theme),
-                                );
-                              },
-                            ),
-                          ),
-                        SliverToBoxAdapter(
-                          child: SizedBox(height: safeBottom + 28),
+                          ],
                         ),
-                      ],
-                    ),
-                  ),
-                ],
+                      ),
+                    ],
+                  );
+                },
               ),
             ),
           ),
@@ -935,38 +936,47 @@ class _MomentsTheaterHubPageState extends State<MomentsTheaterHubPage> {
                 ),
               ),
               const SizedBox(width: 8),
-              SpringPressable(
-                key: const Key('theater_hub_play_date_btn'),
-                onTap: () => _openVirtualPlayer(
-                  virtualId: 'virtual_theater_day_${activeDateKey ?? 'none'}',
-                  title: activeDateKey != null ? '$activeDateKey 的时光' : '某日回忆',
-                  date: activeDateKey ?? '',
-                  subtitle: '当日共 ${dayEntries.length} 帧光影',
-                  closingLine: '把这一天的温柔再看一遍',
-                  entries: dayEntries,
-                  theme: theme,
-                  emptyMessage: '当前没有可放映的日期照片',
-                ),
-                borderRadius: 999,
-                rippleColor: theme.accent,
-                child: Container(
-                  height: 32,
-                  alignment: Alignment.center,
-                  padding: const EdgeInsets.symmetric(horizontal: 12),
-                  decoration: BoxDecoration(
-                    borderRadius: BorderRadius.circular(999),
-                    color: dayEntries.isNotEmpty
-                        ? theme.controlActiveBg
-                        : theme.surfaceSecondary,
+              clampResponsiveTextScale(
+                context: context,
+                maxScale: 1.25,
+                child: SpringPressable(
+                  key: const Key('theater_hub_play_date_btn'),
+                  onTap: () => _openVirtualPlayer(
+                    virtualId: 'virtual_theater_day_${activeDateKey ?? 'none'}',
+                    title: activeDateKey != null ? '$activeDateKey 的时光' : '某日回忆',
+                    date: activeDateKey ?? '',
+                    subtitle: '当日共 ${dayEntries.length} 帧光影',
+                    closingLine: '把这一天的温柔再看一遍',
+                    entries: dayEntries,
+                    theme: theme,
+                    emptyMessage: '当前没有可放映的日期照片',
                   ),
-                  child: Text(
-                    '放映当日',
-                    style: ThemeTypography.metaStyle(
+                  borderRadius: 999,
+                  rippleColor: theme.accent,
+                  child: Container(
+                    constraints: const BoxConstraints(minHeight: 32),
+                    alignment: Alignment.center,
+                    padding: const EdgeInsets.symmetric(
+                      horizontal: 12,
+                      vertical: 6,
+                    ),
+                    decoration: BoxDecoration(
+                      borderRadius: BorderRadius.circular(999),
                       color: dayEntries.isNotEmpty
-                          ? theme.controlActiveFg
-                          : theme.textSecondary,
-                      fontSize: 12,
-                      fontWeight: FontWeight.w600,
+                          ? theme.controlActiveBg
+                          : theme.surfaceSecondary,
+                    ),
+                    child: Text(
+                      '放映当日',
+                      maxLines: 1,
+                      overflow: TextOverflow.ellipsis,
+                      style: ThemeTypography.metaStyle(
+                        color: dayEntries.isNotEmpty
+                            ? theme.controlActiveFg
+                            : theme.textSecondary,
+                        fontSize: 12,
+                        fontWeight: FontWeight.w600,
+                      ),
                     ),
                   ),
                 ),
@@ -1256,8 +1266,9 @@ class _TheaterAlbumGridCard extends StatelessWidget {
               ),
             ),
           ),
-          MediaQuery.withClampedTextScaling(
-            maxScaleFactor: 1.25,
+          clampResponsiveTextScale(
+            context: context,
+            maxScale: 1.25,
             child: Padding(
               padding: const EdgeInsets.fromLTRB(12, 10, 12, 11),
               child: Row(
@@ -1334,9 +1345,12 @@ class _TheaterAlbumGridCard extends StatelessWidget {
                       borderRadius: 999,
                       rippleColor: theme.accent,
                       child: Container(
-                        height: 32,
+                        constraints: const BoxConstraints(minHeight: 32),
                         alignment: Alignment.center,
-                        padding: const EdgeInsets.symmetric(horizontal: 12),
+                        padding: const EdgeInsets.symmetric(
+                          horizontal: 12,
+                          vertical: 6,
+                        ),
                         decoration: BoxDecoration(
                           borderRadius: BorderRadius.circular(999),
                           color: album.photos.isNotEmpty
@@ -1345,6 +1359,8 @@ class _TheaterAlbumGridCard extends StatelessWidget {
                         ),
                         child: Text(
                           '放映',
+                          maxLines: 1,
+                          overflow: TextOverflow.ellipsis,
                           style: ThemeTypography.metaStyle(
                             color: album.photos.isNotEmpty
                                 ? theme.controlActiveFg
@@ -1510,29 +1526,38 @@ class _TheaterAlbumTile extends StatelessWidget {
             Semantics(
               button: true,
               label: '放映「${album.title}」',
-              child: SpringPressable(
-                key: ValueKey<String>('theater_album_play_${album.albumId}'),
-                onTap: onPlay,
-                borderRadius: 999,
-                rippleColor: theme.accent,
-                child: Container(
-                  height: 32,
-                  alignment: Alignment.center,
-                  padding: const EdgeInsets.symmetric(horizontal: 12),
-                  decoration: BoxDecoration(
-                    borderRadius: BorderRadius.circular(999),
-                    color: album.photos.isNotEmpty
-                        ? theme.controlActiveBg
-                        : theme.surfaceSecondary,
-                  ),
-                  child: Text(
-                    '放映',
-                    style: ThemeTypography.metaStyle(
+              child: clampResponsiveTextScale(
+                context: context,
+                maxScale: 1.25,
+                child: SpringPressable(
+                  key: ValueKey<String>('theater_album_play_${album.albumId}'),
+                  onTap: onPlay,
+                  borderRadius: 999,
+                  rippleColor: theme.accent,
+                  child: Container(
+                    constraints: const BoxConstraints(minHeight: 32),
+                    alignment: Alignment.center,
+                    padding: const EdgeInsets.symmetric(
+                      horizontal: 12,
+                      vertical: 6,
+                    ),
+                    decoration: BoxDecoration(
+                      borderRadius: BorderRadius.circular(999),
                       color: album.photos.isNotEmpty
-                          ? theme.controlActiveFg
-                          : theme.textSecondary,
-                      fontSize: 12,
-                      fontWeight: FontWeight.w600,
+                          ? theme.controlActiveBg
+                          : theme.surfaceSecondary,
+                    ),
+                    child: Text(
+                      '放映',
+                      maxLines: 1,
+                      overflow: TextOverflow.ellipsis,
+                      style: ThemeTypography.metaStyle(
+                        color: album.photos.isNotEmpty
+                            ? theme.controlActiveFg
+                            : theme.textSecondary,
+                        fontSize: 12,
+                        fontWeight: FontWeight.w600,
+                      ),
                     ),
                   ),
                 ),

@@ -976,7 +976,7 @@ void main() {
         find.byKey(const Key('settings_couple_activity_feed_tile')),
         findsNothing,
       );
-      expect(find.text('与你同框 · V11.3'), findsOneWidget);
+      expect(find.text('与你同框 · V11.5'), findsOneWidget);
 
       await tester.ensureVisible(
         find.byKey(const Key('settings_couple_space_hub_tile')),
@@ -1070,10 +1070,16 @@ void main() {
       expect(thirdDevice.space.me?.devices.length, 1);
       expect(thirdDevice.space.me?.devices.single.deviceName, '林晚的备用手机');
 
-      // 4) 切换到同步与流量审计 Tab：校验真 ISO 局域网 QR 码（真实私网 IP，零 192.168.1.108 硬编码）
+      // 4) 切换到同步与流量审计 Tab：展开二级高级设置后校验真 ISO 局域网 QR 码（真实私网 IP，零 192.168.1.108 硬编码）
       await tester.tap(find.byKey(const Key('co_manage_nav_sync')));
       await _pumpFrames(tester, 350);
       expect(find.byType(CoupleSyncCenterPage), findsOneWidget);
+      final syncAdvToggle = find.byKey(
+        const Key('sync_advanced_section_toggle'),
+      );
+      await tester.ensureVisible(syncAdvToggle);
+      await tester.tap(syncAdvToggle);
+      await _pumpFrames(tester, 300);
       expect(find.byKey(const Key('local_lan_address_card')), findsOneWidget);
       final lanQr = tester.widget<StandardQrCodeView>(
         find.byKey(const Key('lan_fallback_qr_card')),

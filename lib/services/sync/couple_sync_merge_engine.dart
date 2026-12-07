@@ -720,6 +720,28 @@ class CoupleSyncMergeEngine {
     return current;
   }
 
+  /// 查询某张照片当前已点亮双心的成员 ID 集合。
+  /// 优先读 `_photos[canonical]?.likedByMemberIds`；若照片尚未入同步表
+  /// （例如配对前既有本地照片或演示图），回退聚合 `_heartClocks[canonical]` 中 `slot.value == true` 的成员 ID，
+  /// 与后续 `photoUpsert` 到达时的 `_recomputePhotoDerivedFlags` 100% 交换一致。
+  Set<String> likedMemberIdsFor(String photoId) {
+    final canonical = resolveCanonicalPhotoId(photoId);
+    if (canonical.isEmpty) return const <String>{};
+    final photo = _photos[canonical];
+    if (photo != null) {
+      return photo.likedByMemberIds;
+    }
+    final slots = _heartClocks[canonical];
+    if (slots == null || slots.isEmpty) return const <String>{};
+    final liked = <String>{};
+    for (final entry in slots.entries) {
+      if (entry.value.value) {
+        liked.add(entry.key);
+      }
+    }
+    return Set<String>.unmodifiable(liked);
+  }
+
   /// 获取某本相册在指定成员视角下的有序可见照片列表（按 FractionalIndex 升序）。
   List<SyncPhotoRecord> visiblePhotosInAlbum(
     String albumId, {

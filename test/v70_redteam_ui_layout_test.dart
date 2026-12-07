@@ -1034,9 +1034,14 @@ void main() {
           await _pumpFrames(tester, 300);
           _expectNoBackdropFilter(tester, 'VaultGate-Uninit ${c.tag}');
           expect(
-            find.byKey(const Key('vault_gate_setup_btn')).hitTestable(),
+            find.byKey(const Key('vault_keypad_stage')),
             findsOneWidget,
-            reason: '[VaultGate ${c.tag}] 未初始化引导按钮不可点击',
+            reason: '[VaultGate ${c.tag}] 未初始化态未直入纯键盘设密舞台',
+          );
+          expect(
+            find.byKey(const Key('vault_pin_key_1')).hitTestable(),
+            findsOneWidget,
+            reason: '[VaultGate ${c.tag}] 未初始化态数字键盘不可点击',
           );
 
           // B. 锁定态（0-9 键盘 + 生物识别钮 + 退格 + 确认）+ 触发 5 次输错冷却态
@@ -1556,8 +1561,8 @@ void main() {
                 findsOneWidget,
               );
             } else {
-              // 极简数字键盘：设置 1234 -> 确认页故意输 1235 触发错误横幅验证窄屏大字零溢出
-              for (final ch in <String>['1', '2', '3', '4']) {
+              // 极简 6 位定长自动流转键盘：设置 123456 自动进入确认 -> 故意输 123457 自动触发错误横幅验证窄屏大字零溢出
+              for (final ch in <String>['1', '2', '3', '4', '5', '6']) {
                 await _tapHitTestable(
                   tester,
                   find.byKey(Key('vault_setup_digit_$ch')),
@@ -1567,15 +1572,8 @@ void main() {
                 );
                 await tester.pump();
               }
-              await _tapHitTestable(
-                tester,
-                find.byKey(const Key('vault_setup_submit_btn')),
-                'VaultSetup(init) ${c.tag}',
-                '进入确认步',
-                ensureVisibleFirst: true,
-              );
-              await _pumpFrames(tester, 200);
-              for (final ch in <String>['1', '2', '3', '5']) {
+              await _pumpFrames(tester, 220);
+              for (final ch in <String>['1', '2', '3', '4', '5', '7']) {
                 await _tapHitTestable(
                   tester,
                   find.byKey(Key('vault_setup_digit_$ch')),
@@ -1585,13 +1583,6 @@ void main() {
                 );
                 await tester.pump();
               }
-              await _tapHitTestable(
-                tester,
-                find.byKey(const Key('vault_setup_submit_btn')),
-                'VaultSetup(init) ${c.tag}',
-                '提交触发校验横幅',
-                ensureVisibleFirst: true,
-              );
               await _pumpFrames(tester, 240);
               expect(
                 find.byKey(const Key('vault_setup_error_banner')),

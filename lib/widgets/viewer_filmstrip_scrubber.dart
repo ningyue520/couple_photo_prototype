@@ -60,11 +60,11 @@ class ViewerFilmstripScrubber extends StatefulWidget {
   final bool showForSinglePhoto;
 
   /// 单帧步进宽度（含微间距），供滑扫几何映射与测试校验。
-  static const double baseItemWidth = 26.0;
-  static const double activeItemWidth = 40.0;
+  static const double baseItemWidth = 22.0;
+  static const double activeItemWidth = 34.0;
   static const double itemGap = 3.5;
   static const double itemExtent = baseItemWidth + itemGap;
-  static const double stripHeight = 44.0;
+  static const double stripHeight = 36.0;
 
   @override
   State<ViewerFilmstripScrubber> createState() =>
@@ -501,8 +501,8 @@ class _FilmstripFrameCell extends StatelessWidget {
     required this.onTap,
   });
 
-  static const double _fixedFrameWidth = 26.0;
-  static const double _fixedFrameHeight = 36.0;
+  static const double _fixedFrameWidth = 22.0;
+  static const double _fixedFrameHeight = 30.0;
 
   final int index;
   final PhotoItem photo;
@@ -511,8 +511,7 @@ class _FilmstripFrameCell extends StatelessWidget {
   final ValueListenable<double> proximityListenable;
   final VoidCallback onTap;
 
-  @override
-  Widget build(BuildContext context) {
+  Widget _buildThumbImage() {
     final ImageProvider provider = PhotoImageProviders.stillForTier(
       photo.assetPath,
       tier: PhotoDecodeTier.microGrid,
@@ -522,7 +521,7 @@ class _FilmstripFrameCell extends StatelessWidget {
       sha256: photo.sha256,
     );
 
-    final Widget thumbImage = photo.isAnimatedImage
+    return photo.isAnimatedImage
         ? _SafeFirstFrameThumb(
             provider: provider,
             theme: theme,
@@ -542,6 +541,18 @@ class _FilmstripFrameCell extends StatelessWidget {
               ),
             ),
           );
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final bool isSyncBlob =
+        PhotoImageProviders.extractSyncBlobKey(photo.assetPath) != null;
+    final Widget thumbImage = isSyncBlob
+        ? ValueListenableBuilder<int>(
+            valueListenable: PhotoImageProviders.syncBlobRevision,
+            builder: (context, _, _) => _buildThumbImage(),
+          )
+        : _buildThumbImage();
 
     final Color inactiveVeilColor = theme.isLight
         ? theme.canvasBase

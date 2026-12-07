@@ -27,6 +27,10 @@ class PhotoPinNotesOverlay extends StatefulWidget {
     this.allowCreateByLongPress = true,
     this.expandBubblesByDefault = true,
     this.requireExplicitPinMode = false,
+    this.showFloatingTogglePill = true,
+    this.pinModeActive,
+    this.onPinModeChanged,
+    this.topHintInset = 0,
     this.bottomInset = 0,
     this.themeListenable,
     this.themeResolver,
@@ -43,6 +47,18 @@ class PhotoPinNotesOverlay extends StatefulWidget {
   final bool allowCreateByLongPress;
   final bool expandBubblesByDefault;
   final bool requireExplicitPinMode;
+
+  /// 是否在画面右下展示常驻悬空「贴批注」浮动开关（默认 `true` 保单测兼容；看图页传 `false` 收入 `…` 轻菜单）。
+  final bool showFloatingTogglePill;
+
+  /// 外部受控贴批注落点模式（非 null 时由父级受控）。
+  final bool? pinModeActive;
+
+  /// 贴批注落点模式变更通知（贴完一条、切图或点取消后自动退回 `false`）。
+  final ValueChanged<bool>? onPinModeChanged;
+
+  /// 无右下浮动开关时，激活态顶部单行轻提示的顶部偏移。
+  final double topHintInset;
   final double bottomInset;
   final Listenable? themeListenable;
   final AdaptivePhotoTheme Function()? themeResolver;
@@ -70,6 +86,20 @@ class _PhotoPinNotesOverlayState extends State<PhotoPinNotesOverlay> {
   bool _pinModeActive = false;
   bool _editorOpen = false;
 
+  bool get _effectivePinModeActive => widget.pinModeActive ?? _pinModeActive;
+
+  void _setPinModeActive(bool next) {
+    if (_effectivePinModeActive == next) return;
+    if (widget.pinModeActive == null) {
+      if (mounted) {
+        setState(() => _pinModeActive = next);
+      } else {
+        _pinModeActive = next;
+      }
+    }
+    widget.onPinModeChanged?.call(next);
+  }
+
   List<_PinGlowOption> _glowOptionsFor(AdaptivePhotoTheme theme) =>
       <_PinGlowOption>[
         _PinGlowOption(
@@ -96,8 +126,15 @@ class _PhotoPinNotesOverlayState extends State<PhotoPinNotesOverlay> {
     if (oldWidget.photoId != widget.photoId ||
         !widget.isChromeVisible ||
         !widget.requireExplicitPinMode) {
-      if (_pinModeActive) {
+      if (_effectivePinModeActive) {
         _pinModeActive = false;
+        if (widget.onPinModeChanged != null) {
+          WidgetsBinding.instance.addPostFrameCallback((_) {
+            if (mounted) {
+              widget.onPinModeChanged?.call(false);
+            }
+          });
+        }
       }
     }
   }
@@ -152,8 +189,8 @@ class _PhotoPinNotesOverlayState extends State<PhotoPinNotesOverlay> {
       );
     } finally {
       _editorOpen = false;
-      if (mounted && _pinModeActive) {
-        setState(() => _pinModeActive = false);
+      if (mounted && _effectivePinModeActive) {
+        _setPinModeActive(false);
       }
     }
   }
@@ -232,11 +269,11 @@ class _PhotoPinNotesOverlayState extends State<PhotoPinNotesOverlay> {
                       child: const SizedBox.expand(),
                     ),
                   ),
-                if (widget.requireExplicitPinMode && _pinModeActive)
+                if (widget.requireExplicitPinMode && _effectivePinModeActive)
                   Positioned.fill(
                     child: GestureDetector(
                       key: const Key('pin_notes_explicit_capture_canvas'),
-                      behavior: HitTestBehavior.translucent,
+                      behavior: HitTestBehavior.opaque,
                       onTapUp: (details) =>
                           _triggerPinAt(details.localPosition, contentRect),
                       onLongPressStart: (details) =>
@@ -246,7 +283,8 @@ class _PhotoPinNotesOverlayState extends State<PhotoPinNotesOverlay> {
                   ),
                 for (final note in notes)
                   ..._buildProjectedPinNote(note, contentRect, fullSize),
-                if (widget.requireExplicitPinMode)
+                if (widget.requireExplicitPinMode &&
+                    widget.showFloatingTogglePill)
                   Positioned(
                     left: 14,
                     right: 14,
@@ -259,6 +297,24 @@ class _PhotoPinNotesOverlayState extends State<PhotoPinNotesOverlay> {
                         child: _buildPinModeTogglePill(),
                       ),
                     ),
+                  )
+                else if (widget.requireExplicitPinMode &&
+                    !widget.showFloatingTogglePill &&
+                    _effectivePinModeActive)
+                  Positioned(
+                    top: widget.topHintInset,
+                    left: 14,
+                    right: 14,
+                    child: SafeArea(
+                      top: widget.topHintInset <= 0,
+                      bottom: false,
+                      child: Padding(
+                        padding: EdgeInsets.only(
+                          top: widget.topHintInset > 0 ? 4 : 8,
+                        ),
+                        child: Center(child: _buildActiveTopPinBanner()),
+                      ),
+                    ),
                   ),
               ],
             );
@@ -268,8 +324,84 @@ class _PhotoPinNotesOverlayState extends State<PhotoPinNotesOverlay> {
     );
   }
 
+  Widget _buildActiveTopPinBanner() {
+    return GestureDetector(
+      behavior: HitTestBehavior.opaque,
+      onTap: () {},
+      child: Container(
+        key: const Key('pin_note_active_banner'),
+        constraints: const BoxConstraints(minHeight: 34),
+        padding: const EdgeInsets.fromLTRB(12, 3, 4, 3),
+        decoration: BoxDecoration(
+          color: widget.theme.cardSurfaceBg.withValues(
+            alpha: widget.theme.isLight ? 0.94 : 0.90,
+          ),
+          borderRadius: BorderRadius.circular(999),
+          border: Border.all(
+            color: widget.theme.accent.withValues(alpha: 0.45),
+            width: 0.7,
+          ),
+          boxShadow: widget.theme.opticalCardShadows(compact: true),
+        ),
+        child: Row(
+          mainAxisSize: MainAxisSize.min,
+          children: <Widget>[
+            Icon(
+              Icons.push_pin_rounded,
+              size: 14,
+              color: widget.theme.accent,
+            ),
+            const SizedBox(width: 6),
+            Flexible(
+              child: Text(
+                '轻点照片贴批注',
+                maxLines: 1,
+                overflow: TextOverflow.ellipsis,
+                style: ThemeTypography.editorialCaptionStyle(
+                  color: widget.theme.textPrimary,
+                  fontSize: 11.6,
+                  fontWeight: FontWeight.w500,
+                ),
+              ),
+            ),
+            const SizedBox(width: 8),
+            Semantics(
+              button: true,
+              label: '退出贴批注模式',
+              child: SpringPressable(
+                key: const Key('pin_note_mode_toggle_btn'),
+                onTap: () {
+                  unawaited(HapticsService.instance.trigger(HapticCue.lightTap));
+                  _setPinModeActive(false);
+                },
+                borderRadius: 999,
+                child: Container(
+                  height: 26,
+                  padding: const EdgeInsets.symmetric(horizontal: 10),
+                  alignment: Alignment.center,
+                  decoration: BoxDecoration(
+                    color: widget.theme.controlActiveBg,
+                    borderRadius: BorderRadius.circular(999),
+                  ),
+                  child: Text(
+                    '取消',
+                    style: ThemeTypography.editorialCaptionStyle(
+                      color: widget.theme.controlActiveFg,
+                      fontSize: 11.2,
+                      fontWeight: FontWeight.w600,
+                    ),
+                  ),
+                ),
+              ),
+            ),
+          ],
+        ),
+      ),
+    );
+  }
+
   Widget _buildPinModeTogglePill() {
-    final bool active = _pinModeActive;
+    final bool active = _effectivePinModeActive;
     final bg = active
         ? widget.theme.controlActiveBg
         : widget.theme.cardSurfaceBg.withValues(
@@ -317,7 +449,7 @@ class _PhotoPinNotesOverlayState extends State<PhotoPinNotesOverlay> {
             key: const Key('pin_note_mode_toggle_btn'),
             onTap: () {
               unawaited(HapticsService.instance.trigger(HapticCue.lightTap));
-              setState(() => _pinModeActive = !_pinModeActive);
+              _setPinModeActive(!active);
             },
             borderRadius: 999,
             child: ConstrainedBox(
@@ -459,9 +591,12 @@ class _PhotoPinNotesOverlayState extends State<PhotoPinNotesOverlay> {
         Positioned(
           left: bubbleLeft,
           top: bubbleTop,
-          child: ConstrainedBox(
-            constraints: BoxConstraints(maxWidth: bubbleMaxWidth),
-            child: Container(
+          child: GestureDetector(
+            behavior: HitTestBehavior.opaque,
+            onTap: () {},
+            child: ConstrainedBox(
+              constraints: BoxConstraints(maxWidth: bubbleMaxWidth),
+              child: Container(
               key: Key('pin_note_bubble_${note.noteId}'),
               padding: EdgeInsets.fromLTRB(10, 4, canDelete ? 2 : 10, 4),
               decoration: BoxDecoration(
@@ -546,6 +681,7 @@ class _PhotoPinNotesOverlayState extends State<PhotoPinNotesOverlay> {
                 ],
               ),
             ),
+          ),
           ),
         ),
     ];

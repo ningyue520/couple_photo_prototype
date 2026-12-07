@@ -19,6 +19,7 @@ import '../theme/app_window_spec.dart';
 import '../theme/gallery_theme_pack.dart';
 import '../theme/theme_typography.dart';
 import '../utils/image_providers.dart';
+import '../widgets/app_responsive_stage.dart';
 import '../widgets/gallery_back_button.dart';
 import '../widgets/gallery_modal_sheet.dart';
 import '../widgets/gallery_page_route.dart';
@@ -611,14 +612,21 @@ class _FootprintAndAnnualPageState extends State<FootprintAndAnnualPage> {
     Widget buildBodyContent() {
       if (isSplitLandscape) {
         if (_tabletAnnualMode) {
-          return Padding(
-            key: const Key('footprint_tablet_annual_split'),
-            padding: EdgeInsets.fromLTRB(hPad, 6, hPad, 12),
+          final double annualStageMaxW = windowSpec.contentMaxWidth.isFinite
+              ? math.min(windowSpec.contentMaxWidth, 1080.0)
+              : double.infinity;
+          return AppResponsiveStage(
+            spec: windowSpec,
+            maxWidth: annualStageMaxW,
+            horizontalPadding: hPad,
+            topPadding: 6,
+            bottomPadding: 12,
             child: Row(
+              key: const Key('footprint_tablet_annual_split'),
               crossAxisAlignment: CrossAxisAlignment.stretch,
               children: <Widget>[
                 Expanded(
-                  flex: 56,
+                  flex: 52,
                   child: LayoutBuilder(
                     builder: (context, constraints) {
                       final double availW = constraints.maxWidth;
@@ -659,7 +667,7 @@ class _FootprintAndAnnualPageState extends State<FootprintAndAnnualPage> {
                 ),
                 const SizedBox(width: 18),
                 Expanded(
-                  flex: 44,
+                  flex: 48,
                   child: KeyedSubtree(
                     key: const Key('split_right_pane_top'),
                     child: SingleChildScrollView(
@@ -697,66 +705,75 @@ class _FootprintAndAnnualPageState extends State<FootprintAndAnnualPage> {
           );
         }
 
-        return LayoutBuilder(
-          builder: (context, constraints) {
-            final double availW = constraints.maxWidth;
-            final double availH = constraints.maxHeight;
-            final bool compactLandscape = availH < 440.0;
-            final double gap = compactLandscape ? 12.0 : 18.0;
-            final double innerW = math.max(320.0, availW - hPad * 2 - gap);
-            final int leftFlex = compactLandscape ? 54 : 58;
-            final int rightFlex = 100 - leftFlex;
-            final double rightPaneW = innerW * (rightFlex / 100.0);
-            final int gridCols = windowSpec.gridColumnsForWidth(
-              rightPaneW,
-              targetTileWidth: compactLandscape ? 136.0 : 162.0,
-              minCols: 2,
-              maxCols: 3,
-            );
+        return AppResponsiveStage(
+          spec: windowSpec,
+          horizontalPadding: hPad,
+          topPadding: windowSpec.isCompactHeight ? 4 : 6,
+          bottomPadding: windowSpec.isCompactHeight ? 8 : 14,
+          child: LayoutBuilder(
+            builder: (context, constraints) {
+              final double availW = constraints.maxWidth;
+              final double availH = constraints.maxHeight;
+              final bool compactLandscape =
+                  availH < 440.0 || windowSpec.isCompactHeight;
+              final double gap = compactLandscape ? 12.0 : 18.0;
+              final double innerW = math.max(320.0, availW - gap);
+              final int leftFlex = compactLandscape ? 54 : 58;
+              final int rightFlex = 100 - leftFlex;
+              final double rightPaneW = innerW * (rightFlex / 100.0);
+              final int rawGridCols = windowSpec.gridColumnsForWidth(
+                rightPaneW,
+                targetTileWidth: compactLandscape ? 136.0 : 162.0,
+                minCols: 2,
+                maxCols: 3,
+              );
+              final int gridCols = resolveAdaptiveGridColumns(
+                maxColumns: rawGridCols,
+                itemCount: filteredEntries.length,
+                minColumns: 2,
+              );
 
-            return Padding(
-              key: const Key('footprint_tablet_landscape_split'),
-              padding: EdgeInsets.fromLTRB(
-                hPad,
-                compactLandscape ? 4 : 6,
-                hPad,
-                compactLandscape ? 8 : 14,
-              ),
-              child: Row(
+              final Widget statsBanner = _buildFootprintStatsBanner(
+                pack,
+                theme,
+                provinceCount: provinceCounts.length,
+                cityCount: cityCounts.length,
+                locatedCount: allEntries.length - secretEntries.length,
+                secretCount: secretEntries.length,
+                compact: compactLandscape,
+              );
+              final Widget mapCard = _buildVectorChinaMapCard(
+                pack,
+                theme,
+                provinceCounts: provinceCounts,
+                selectedProvince: selectedProvince,
+                overseasCityCounts: overseasCityCounts,
+                fillAvailableHeight: true,
+                compact: compactLandscape,
+              );
+
+              return Row(
+                key: const Key('footprint_tablet_landscape_split'),
                 crossAxisAlignment: CrossAxisAlignment.stretch,
                 children: <Widget>[
                   Expanded(
                     flex: leftFlex,
-                    child: Column(
-                      crossAxisAlignment: CrossAxisAlignment.stretch,
-                      children: <Widget>[
-                        KeyedSubtree(
-                          key: const Key('split_left_pane_top'),
-                          child: _buildFootprintStatsBanner(
-                            pack,
-                            theme,
-                            provinceCount: provinceCounts.length,
-                            cityCount: cityCounts.length,
-                            locatedCount:
-                                allEntries.length - secretEntries.length,
-                            secretCount: secretEntries.length,
-                            compact: compactLandscape,
+                    child: compactLandscape
+                        ? KeyedSubtree(
+                            key: const Key('split_left_pane_top'),
+                            child: mapCard,
+                          )
+                        : Column(
+                            crossAxisAlignment: CrossAxisAlignment.stretch,
+                            children: <Widget>[
+                              KeyedSubtree(
+                                key: const Key('split_left_pane_top'),
+                                child: statsBanner,
+                              ),
+                              const SizedBox(height: 10),
+                              Expanded(child: mapCard),
+                            ],
                           ),
-                        ),
-                        SizedBox(height: compactLandscape ? 8 : 10),
-                        Expanded(
-                          child: _buildVectorChinaMapCard(
-                            pack,
-                            theme,
-                            provinceCounts: provinceCounts,
-                            selectedProvince: selectedProvince,
-                            overseasCityCounts: overseasCityCounts,
-                            fillAvailableHeight: true,
-                            compact: compactLandscape,
-                          ),
-                        ),
-                      ],
-                    ),
                   ),
                   SizedBox(width: gap),
                   Expanded(
@@ -771,9 +788,13 @@ class _FootprintAndAnnualPageState extends State<FootprintAndAnnualPage> {
                       child: Column(
                         crossAxisAlignment: CrossAxisAlignment.stretch,
                         children: <Widget>[
-                          KeyedSubtree(
-                            key: const Key('split_right_pane_top'),
-                            child: _buildRightFilterHeaderCard(
+                          if (compactLandscape) ...<Widget>[
+                            KeyedSubtree(
+                              key: const Key('split_right_pane_top'),
+                              child: statsBanner,
+                            ),
+                            const SizedBox(height: 8),
+                            _buildRightFilterHeaderCard(
                               pack,
                               theme,
                               sortedCities: sortedCities,
@@ -781,7 +802,18 @@ class _FootprintAndAnnualPageState extends State<FootprintAndAnnualPage> {
                               filteredCount: filteredEntries.length,
                               compact: compactLandscape,
                             ),
-                          ),
+                          ] else
+                            KeyedSubtree(
+                              key: const Key('split_right_pane_top'),
+                              child: _buildRightFilterHeaderCard(
+                                pack,
+                                theme,
+                                sortedCities: sortedCities,
+                                secretCount: secretEntries.length,
+                                filteredCount: filteredEntries.length,
+                                compact: compactLandscape,
+                              ),
+                            ),
                           if (!compactLandscape &&
                               sortedCities.isNotEmpty) ...<Widget>[
                             const SizedBox(height: 10),
@@ -804,11 +836,20 @@ class _FootprintAndAnnualPageState extends State<FootprintAndAnnualPage> {
                     ),
                   ),
                 ],
-              ),
-            );
-          },
+              );
+            },
+          ),
         );
       }
+
+      final double portraitStageInnerW = math.max(
+        240.0,
+        (isTabletPortrait
+                ? math.min(windowSpec.width, windowSpec.contentMaxWidth)
+                : windowSpec.width) -
+            hPad * 2,
+      );
+      final double annualPosterWidth = math.min(480.0, portraitStageInnerW);
 
       final Widget singleColumnScroll = CustomScrollView(
         key: const PageStorageKey<String>('footprint_map_scroll'),
@@ -851,41 +892,50 @@ class _FootprintAndAnnualPageState extends State<FootprintAndAnnualPage> {
                   theme,
                   entries: filteredEntries,
                   isSecretMode: _activeFilterKey == '__secret__',
-                  crossAxisCount: isTabletPortrait ? 3 : 2,
-                  sectionWidth: math.max(
-                    240.0,
-                    (isTabletPortrait
-                            ? math.min(windowSpec.width, 760.0)
-                            : windowSpec.width) -
-                        hPad * 2,
-                  ),
+                  crossAxisCount: isTabletPortrait
+                      ? resolveAdaptiveGridColumns(
+                          maxColumns: 3,
+                          itemCount: filteredEntries.length,
+                          minColumns: 2,
+                        )
+                      : 2,
+                  sectionWidth: portraitStageInnerW,
                 ),
                 const SizedBox(height: 24),
                 _buildAnnualHeader(pack, theme, years, activeYear),
                 const SizedBox(height: 12),
-                KeyedSubtree(
-                  key: const Key('annual_poster_stage'),
-                  child: _buildAnnualPosterPreview(
-                    pack,
-                    theme,
-                    annualData,
-                    posterLogicalWidth: isTabletPortrait
-                        ? math.min(windowSpec.width, 760.0) - hPad * 2
-                        : windowSpec.width - hPad * 2,
+                Center(
+                  child: ConstrainedBox(
+                    constraints: const BoxConstraints(maxWidth: 480.0),
+                    child: Column(
+                      crossAxisAlignment: CrossAxisAlignment.stretch,
+                      children: <Widget>[
+                        KeyedSubtree(
+                          key: const Key('annual_poster_stage'),
+                          child: _buildAnnualPosterPreview(
+                            pack,
+                            theme,
+                            annualData,
+                            posterLogicalWidth: annualPosterWidth,
+                          ),
+                        ),
+                        const SizedBox(height: 12),
+                        _buildAnnualExportActions(pack, theme, activeYear),
+                      ],
+                    ),
                   ),
                 ),
-                const SizedBox(height: 12),
-                _buildAnnualExportActions(pack, theme, activeYear),
               ]),
             ),
           ),
         ],
       );
       if (isTabletPortrait) {
-        return Center(
-          child: ConstrainedBox(
+        return AppResponsiveStage(
+          spec: windowSpec,
+          horizontalPadding: 0,
+          child: KeyedSubtree(
             key: const Key('footprint_tablet_portrait_stage'),
-            constraints: const BoxConstraints(maxWidth: 760.0),
             child: singleColumnScroll,
           ),
         );
@@ -953,101 +1003,107 @@ class _FootprintAndAnnualPageState extends State<FootprintAndAnnualPage> {
   }) {
     final double hPad = windowSpec.horizontalPadding;
     final bool compactTop = windowSpec.isCompactHeight;
-    return Padding(
-      padding: EdgeInsets.fromLTRB(
-        hPad,
-        compactTop ? 2 : 6,
-        hPad,
-        compactTop ? 2 : 4,
-      ),
-      child: Row(
-        children: <Widget>[
-          GalleryBackButton(
-            key: const Key('footprint_back_btn'),
-            theme: theme,
-            onTap: () {
-              if (ModalRoute.of(context)?.isCurrent == true) {
-                Navigator.of(context).pop();
-              }
-            },
-          ),
-          const SizedBox(width: 6),
-          Expanded(
-            child: Column(
-              crossAxisAlignment: CrossAxisAlignment.start,
-              mainAxisSize: MainAxisSize.min,
-              children: <Widget>[
-                Text(
-                  '足迹与年度画报',
-                  maxLines: 1,
-                  overflow: TextOverflow.ellipsis,
-                  style: ThemeTypography.sectionHeadingStyle(
-                    color: pack.textPrimary,
-                    fontSize: compactTop ? 15.5 : 17,
-                    fontWeight: FontWeight.w600,
-                  ),
-                ),
-                if (!compactTop)
-                  Text(
-                    '100% 离线矢量地图 · 仅统计公开相册',
-                    maxLines: 1,
-                    overflow: TextOverflow.ellipsis,
-                    style: ThemeTypography.metaStyle(
-                      color: pack.textSecondary,
-                      fontSize: 11,
-                    ),
-                  ),
-              ],
+    final double? topBarMaxW =
+        (showTabletModeSwitcher && _tabletAnnualMode && windowSpec.contentMaxWidth.isFinite)
+            ? math.min(windowSpec.contentMaxWidth, 1080.0)
+            : null;
+    return AppResponsiveStage(
+      spec: windowSpec,
+      maxWidth: topBarMaxW,
+      horizontalPadding: hPad,
+      topPadding: compactTop ? 2 : 6,
+      bottomPadding: compactTop ? 2 : 4,
+      child: clampResponsiveTextScale(
+        context: context,
+        maxScale: 1.25,
+        child: Row(
+          children: <Widget>[
+            GalleryBackButton(
+              key: const Key('footprint_back_btn'),
+              theme: theme,
+              onTap: () {
+                if (ModalRoute.of(context)?.isCurrent == true) {
+                  Navigator.of(context).pop();
+                }
+              },
             ),
-          ),
-          if (showTabletModeSwitcher) ...<Widget>[
-            const SizedBox(width: 8),
-            Container(
-              padding: const EdgeInsets.all(2.5),
-              decoration: BoxDecoration(
-                color: pack.cardSurface,
-                borderRadius: BorderRadius.circular(999),
-                border: Border.all(color: pack.cardBorder, width: 0.6),
-              ),
-              child: Row(
+            const SizedBox(width: 6),
+            Expanded(
+              child: Column(
+                crossAxisAlignment: CrossAxisAlignment.start,
                 mainAxisSize: MainAxisSize.min,
                 children: <Widget>[
-                  _buildTabletModeChip(
-                    key: const Key('footprint_tablet_mode_map'),
-                    label: '足迹地图',
-                    active: !_tabletAnnualMode,
-                    pack: pack,
-                    onTap: _exportingPoster
-                        ? null
-                        : () {
-                            if (!_tabletAnnualMode) return;
-                            V3HapticsBridge.trigger('light_tap');
-                            setState(() => _tabletAnnualMode = false);
-                          },
+                  Text(
+                    '足迹与年度画报',
+                    maxLines: 1,
+                    overflow: TextOverflow.ellipsis,
+                    style: ThemeTypography.sectionHeadingStyle(
+                      color: pack.textPrimary,
+                      fontSize: compactTop ? 15.5 : 17,
+                      fontWeight: FontWeight.w600,
+                    ),
                   ),
-                  _buildTabletModeChip(
-                    key: const Key('footprint_tablet_mode_annual'),
-                    label: '年度画报',
-                    active: _tabletAnnualMode,
-                    pack: pack,
-                    onTap: _exportingPoster
-                        ? null
-                        : () {
-                            if (_tabletAnnualMode) return;
-                            V3HapticsBridge.trigger('light_tap');
-                            setState(() => _tabletAnnualMode = true);
-                          },
-                  ),
+                  if (!compactTop)
+                    Text(
+                      '100% 离线矢量地图 · 仅统计公开相册',
+                      maxLines: 1,
+                      overflow: TextOverflow.ellipsis,
+                      style: ThemeTypography.metaStyle(
+                        color: pack.textSecondary,
+                        fontSize: 11,
+                      ),
+                    ),
                 ],
               ),
             ),
-          ],
-          const SizedBox(width: 8),
-          SpringPressable(
-            key: const Key('footprint_backfill_gps_btn'),
-            onTap: _backfillingGps ? null : _triggerGpsBackfill,
-            borderRadius: 999,
-            rippleColor: pack.accent,
+            if (showTabletModeSwitcher) ...<Widget>[
+              const SizedBox(width: 8),
+              Container(
+                padding: const EdgeInsets.all(2.5),
+                decoration: BoxDecoration(
+                  color: pack.cardSurface,
+                  borderRadius: BorderRadius.circular(999),
+                  border: Border.all(color: pack.cardBorder, width: 0.6),
+                ),
+                child: Row(
+                  mainAxisSize: MainAxisSize.min,
+                  children: <Widget>[
+                    _buildTabletModeChip(
+                      key: const Key('footprint_tablet_mode_map'),
+                      label: '足迹地图',
+                      active: !_tabletAnnualMode,
+                      pack: pack,
+                      onTap: _exportingPoster
+                          ? null
+                          : () {
+                              if (!_tabletAnnualMode) return;
+                              V3HapticsBridge.trigger('light_tap');
+                              setState(() => _tabletAnnualMode = false);
+                            },
+                    ),
+                    _buildTabletModeChip(
+                      key: const Key('footprint_tablet_mode_annual'),
+                      label: '年度画报',
+                      active: _tabletAnnualMode,
+                      pack: pack,
+                      onTap: _exportingPoster
+                          ? null
+                          : () {
+                              if (_tabletAnnualMode) return;
+                              V3HapticsBridge.trigger('light_tap');
+                              setState(() => _tabletAnnualMode = true);
+                            },
+                    ),
+                  ],
+                ),
+              ),
+            ],
+            const SizedBox(width: 8),
+            SpringPressable(
+              key: const Key('footprint_backfill_gps_btn'),
+              onTap: _backfillingGps ? null : _triggerGpsBackfill,
+              borderRadius: 999,
+              rippleColor: pack.accent,
             child: Container(
               padding: const EdgeInsets.symmetric(horizontal: 11, vertical: 7),
               decoration: BoxDecoration(
@@ -1078,9 +1134,10 @@ class _FootprintAndAnnualPageState extends State<FootprintAndAnnualPage> {
                   ),
                 ],
               ),
+              ),
             ),
-          ),
-        ],
+          ],
+        ),
       ),
     );
   }
@@ -1700,47 +1757,54 @@ class _FootprintAndAnnualPageState extends State<FootprintAndAnnualPage> {
                           ),
                         ),
                       ),
-                      Container(
-                        height: 30,
-                        padding: const EdgeInsets.symmetric(horizontal: 8),
-                        decoration: BoxDecoration(
-                          color: pack.cardSurface,
-                          border: Border(
-                            top: BorderSide(
-                              color: pack.cardBorder.withValues(alpha: 0.55),
-                              width: 0.5,
-                            ),
+                      clampResponsiveTextScale(
+                        context: context,
+                        maxScale: 1.25,
+                        child: Container(
+                          constraints: const BoxConstraints(minHeight: 30),
+                          padding: const EdgeInsets.symmetric(
+                            horizontal: 8,
+                            vertical: 5,
                           ),
-                        ),
-                        child: Row(
-                          children: <Widget>[
-                            Icon(
-                              isSecretMode
-                                  ? Icons.add_location_alt_outlined
-                                  : (hasCity
-                                        ? Icons.place_outlined
-                                        : Icons.explore_outlined),
-                              size: 11.5,
-                              color: isSecretMode || hasCity
-                                  ? pack.accent
-                                  : pack.textSecondary,
-                            ),
-                            const SizedBox(width: 4),
-                            Expanded(
-                              child: Text(
-                                labelText,
-                                maxLines: 1,
-                                overflow: TextOverflow.ellipsis,
-                                style: ThemeTypography.metaStyle(
-                                  color: isSecretMode
-                                      ? pack.accent
-                                      : pack.textPrimary,
-                                  fontSize: 10.8,
-                                  fontWeight: FontWeight.w500,
-                                ),
+                          decoration: BoxDecoration(
+                            color: pack.cardSurface,
+                            border: Border(
+                              top: BorderSide(
+                                color: pack.cardBorder.withValues(alpha: 0.55),
+                                width: 0.5,
                               ),
                             ),
-                          ],
+                          ),
+                          child: Row(
+                            children: <Widget>[
+                              Icon(
+                                isSecretMode
+                                    ? Icons.add_location_alt_outlined
+                                    : (hasCity
+                                          ? Icons.place_outlined
+                                          : Icons.explore_outlined),
+                                size: 11.5,
+                                color: isSecretMode || hasCity
+                                    ? pack.accent
+                                    : pack.textSecondary,
+                              ),
+                              const SizedBox(width: 4),
+                              Expanded(
+                                child: Text(
+                                  labelText,
+                                  maxLines: 1,
+                                  overflow: TextOverflow.ellipsis,
+                                  style: ThemeTypography.metaStyle(
+                                    color: isSecretMode
+                                        ? pack.accent
+                                        : pack.textPrimary,
+                                    fontSize: 10.8,
+                                    fontWeight: FontWeight.w500,
+                                  ),
+                                ),
+                              ),
+                            ],
+                          ),
                         ),
                       ),
                     ],
@@ -1996,7 +2060,7 @@ class _FootprintAndAnnualPageState extends State<FootprintAndAnnualPage> {
                     if (i > 0) const SizedBox(width: 8),
                     Expanded(
                       child: AspectRatio(
-                        aspectRatio: 0.82,
+                        aspectRatio: data.highlights.length == 1 ? 1.32 : 0.82,
                         child: Container(
                           padding: const EdgeInsets.all(4),
                           decoration: BoxDecoration(

@@ -282,7 +282,7 @@ class ViewerDisplayController {
   }
 }
 
-/// 纯净态 / 影院态极克制的悬浮「方向锁」小胶囊（>= 48dp 点击热区 + 完整 Semantics）。
+/// 纯净态 / 影院态极克制的悬浮「方向锁」小胶囊（支持顶栏单行 36×36 轻图标圆钮与独立 48dp 热区胶囊）。
 class ViewerOrientationLockPill extends StatelessWidget {
   const ViewerOrientationLockPill({
     super.key,
@@ -291,6 +291,8 @@ class ViewerOrientationLockPill extends StatelessWidget {
     required this.onTap,
     this.darkBackdrop = false,
     this.buttonKey,
+    this.compactIconOnly = false,
+    this.embeddedInTopBar = false,
   });
 
   final ViewerOrientationLockMode lockMode;
@@ -298,6 +300,12 @@ class ViewerOrientationLockPill extends StatelessWidget {
   final VoidCallback onTap;
   final bool darkBackdrop;
   final Key? buttonKey;
+
+  /// 仅显示 36×36 圆形图标按钮（供手机看图顶栏单行收纳，彻底消除与同屏条撞车）。
+  final bool compactIconOnly;
+
+  /// 嵌入 36dp 高顶栏单行时取消外层 48dp 撑高，与顶栏其他按钮中心齐平。
+  final bool embeddedInTopBar;
 
   @override
   Widget build(BuildContext context) {
@@ -325,14 +333,17 @@ class ViewerOrientationLockPill extends StatelessWidget {
         Icons.screen_lock_landscape_rounded,
     };
 
-    return Semantics(
-      button: true,
-      toggled: locked,
-      excludeSemantics: true,
-      label: locked ? '${lockMode.label}，点按解除方向锁' : '自动旋转，点按锁定当前方向',
-      child: ConstrainedBox(
-        constraints: const BoxConstraints(minWidth: 48, minHeight: 48),
-        child: Center(
+    final String semanticLabel =
+        locked ? '${lockMode.label}，点按解除方向锁' : '自动旋转，点按锁定当前方向';
+
+    if (compactIconOnly) {
+      return Semantics(
+        button: true,
+        toggled: locked,
+        excludeSemantics: true,
+        label: semanticLabel,
+        child: Tooltip(
+          message: lockMode.label,
           child: SpringPressable(
             key: buttonKey,
             onTap: onTap,
@@ -340,40 +351,77 @@ class ViewerOrientationLockPill extends StatelessWidget {
             rippleColor: theme.accent,
             hapticCue: 'light_tap',
             child: AnimatedContainer(
-              duration: reduceMotion
-                  ? Duration.zero
-                  : AppMotion.quickSwitch,
+              duration: reduceMotion ? Duration.zero : AppMotion.quickSwitch,
               curve: AppMotion.switchCurve,
-              padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 6),
+              width: 36,
+              height: 36,
+              alignment: Alignment.center,
               decoration: BoxDecoration(
-                borderRadius: BorderRadius.circular(999),
+                shape: BoxShape.circle,
                 color: bg,
                 border: Border.all(color: borderColor, width: 0.65),
               ),
-              child: Row(
-                mainAxisSize: MainAxisSize.min,
-                children: <Widget>[
-                  Icon(icon, size: 14, color: fg),
-                  const SizedBox(width: 5),
-                  Text(
-                    lockMode.label,
-                    maxLines: 1,
-                    softWrap: false,
-                    textScaler: MediaQuery.textScalerOf(
-                      context,
-                    ).clamp(maxScaleFactor: 1.15),
-                    style: ThemeTypography.metaStyle(
-                      color: fg,
-                      fontSize: 11,
-                      fontWeight: locked ? FontWeight.w600 : FontWeight.w500,
-                    ),
-                  ),
-                ],
-              ),
+              child: Icon(icon, size: 17, color: fg),
             ),
           ),
         ),
+      );
+    }
+
+    final Widget pillCore = SpringPressable(
+      key: buttonKey,
+      onTap: onTap,
+      borderRadius: 999,
+      rippleColor: theme.accent,
+      hapticCue: 'light_tap',
+      child: AnimatedContainer(
+        duration: reduceMotion ? Duration.zero : AppMotion.quickSwitch,
+        curve: AppMotion.switchCurve,
+        height: embeddedInTopBar ? 36 : null,
+        padding: EdgeInsets.symmetric(
+          horizontal: 10,
+          vertical: embeddedInTopBar ? 0 : 6,
+        ),
+        decoration: BoxDecoration(
+          borderRadius: BorderRadius.circular(999),
+          color: bg,
+          border: Border.all(color: borderColor, width: 0.65),
+        ),
+        child: Row(
+          mainAxisSize: MainAxisSize.min,
+          crossAxisAlignment: CrossAxisAlignment.center,
+          children: <Widget>[
+            Icon(icon, size: 14, color: fg),
+            const SizedBox(width: 5),
+            Text(
+              lockMode.label,
+              maxLines: 1,
+              softWrap: false,
+              textScaler: MediaQuery.textScalerOf(
+                context,
+              ).clamp(maxScaleFactor: 1.15),
+              style: ThemeTypography.metaStyle(
+                color: fg,
+                fontSize: 11,
+                fontWeight: locked ? FontWeight.w600 : FontWeight.w500,
+              ),
+            ),
+          ],
+        ),
       ),
+    );
+
+    return Semantics(
+      button: true,
+      toggled: locked,
+      excludeSemantics: true,
+      label: semanticLabel,
+      child: embeddedInTopBar
+          ? pillCore
+          : ConstrainedBox(
+              constraints: const BoxConstraints(minWidth: 48, minHeight: 48),
+              child: Center(child: pillCore),
+            ),
     );
   }
 }

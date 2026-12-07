@@ -27,8 +27,8 @@ enum _VaultSheetStep {
 }
 
 /// 隐私暗室极简安全设置与数字圆点设密抽屉：
-/// - 首次开启（`isChangeMode == false`）：手机锁屏风纯数字圆点键盘两步设密（4–8 位），
-///   支持同步开启指纹/面容快速解锁，并将低频的「访客伪装密码」折叠至底部高级选项；
+/// - 首次开启（`isChangeMode == false`）：默认 6 位定长纯键盘两步设密，输满 6 位自动推进至再次确认、
+///   再次确认输满 6 位自动完成开启与解锁（并保留 4–8 位老密码手点兼容）；移除确认页冗余开关与伪装入口防小屏顶飞；
 /// - 安全设置（`isChangeMode == true`）：默认仅展示清爽 4 行（指纹/面容常显、防截屏 0 延迟开关、
 ///   修改暗室密码、访客伪装密码），点击密码项再原地切入极简数字圆点键盘，彻底告别表单堆叠。
 class VaultSetupSheet extends StatefulWidget {
@@ -72,6 +72,7 @@ class VaultSetupSheet extends StatefulWidget {
 
 class _VaultSetupSheetState extends State<VaultSetupSheet> {
   static const int _minPinLength = 4;
+  static const int _defaultPinLength = 6;
   static const int _maxPinLength = 8;
 
   late _VaultSheetStep _step;
@@ -80,7 +81,6 @@ class _VaultSetupSheetState extends State<VaultSetupSheet> {
   String _primaryPinBuffer = '';
   String _decoyPinBuffer = '';
 
-  bool _enableBiometric = false;
   bool _submitting = false;
   bool _togglingBiometric = false;
   String? _errorText;
@@ -96,9 +96,6 @@ class _VaultSetupSheetState extends State<VaultSetupSheet> {
     _step = widget.isChangeMode
         ? _VaultSheetStep.overview
         : _VaultSheetStep.setupPrimary;
-    _enableBiometric = widget.isChangeMode
-        ? widget.vaultStore.biometricEnabled
-        : widget.vaultStore.biometricAvailable;
   }
 
   String _describeVaultError(VaultException error) {
@@ -134,12 +131,30 @@ class _VaultSetupSheetState extends State<VaultSetupSheet> {
   }
 
   void _appendDigit(String digit) {
-    if (_submitting || _activeDigits.length >= _maxPinLength) return;
+    final int maxLen =
+        (_step == _VaultSheetStep.setupPrimary ||
+            _step == _VaultSheetStep.setupConfirm)
+        ? (_step == _VaultSheetStep.setupConfirm &&
+                  _primaryPinBuffer.isNotEmpty
+              ? _primaryPinBuffer.length
+              : _defaultPinLength)
+        : _maxPinLength;
+    if (_submitting || _activeDigits.length >= maxLen) return;
     V3HapticsBridge.trigger('light_tap');
+    final nextDigits = '$_activeDigits$digit';
     setState(() {
-      _activeDigits = '$_activeDigits$digit';
+      _activeDigits = nextDigits;
       _errorText = null;
     });
+    // 新建密码默认 6 位定长，输满自动流转至确认 / 自动完成开启与解锁
+    if (_step == _VaultSheetStep.setupPrimary &&
+        nextDigits.length == _defaultPinLength) {
+      unawaited(_handleKeypadAction());
+    } else if (_step == _VaultSheetStep.setupConfirm &&
+        _primaryPinBuffer.isNotEmpty &&
+        nextDigits.length == _primaryPinBuffer.length) {
+      unawaited(_handleKeypadAction());
+    }
   }
 
   void _backspace() {
@@ -208,13 +223,6 @@ class _VaultSetupSheetState extends State<VaultSetupSheet> {
   Future<void> _handleBiometricSwitch(bool enabled) async {
     if (_busy) return;
     V3HapticsBridge.trigger('light_tap');
-    if (!widget.isChangeMode) {
-      setState(() {
-        _enableBiometric = enabled;
-        _errorText = null;
-      });
-      return;
-    }
 
     setState(() {
       _togglingBiometric = true;
@@ -224,9 +232,6 @@ class _VaultSetupSheetState extends State<VaultSetupSheet> {
       final next = await widget.vaultStore.setBiometricEnabled(enabled);
       if (!mounted) return;
       V3HapticsBridge.trigger('glass_switch');
-      setState(() {
-        _enableBiometric = next.biometricEnabled;
-      });
       GlassToast.show(
         context,
         next.biometricEnabled ? '已开启指纹 / 面容快速解锁' : '已关闭生物识别解锁',
@@ -236,7 +241,6 @@ class _VaultSetupSheetState extends State<VaultSetupSheet> {
     } on VaultException catch (error) {
       if (!mounted) return;
       setState(() {
-        _enableBiometric = widget.vaultStore.biometricEnabled;
         if (!error.isBiometricCancelled) {
           _errorText = _describeVaultError(error);
         }
@@ -244,7 +248,6 @@ class _VaultSetupSheetState extends State<VaultSetupSheet> {
     } catch (_) {
       if (!mounted) return;
       setState(() {
-        _enableBiometric = widget.vaultStore.biometricEnabled;
         _errorText = '更新生物识别设置失败，请稍后重试';
       });
     } finally {
@@ -416,8 +419,7 @@ class _VaultSetupSheetState extends State<VaultSetupSheet> {
       await widget.vaultStore.setupVault(
         primaryPin: _primaryPinBuffer,
         decoyPin: _decoyPinBuffer.isEmpty ? null : _decoyPinBuffer,
-        enableBiometric:
-            widget.vaultStore.biometricAvailable && _enableBiometric,
+        enableBiometric: false,
       );
       if (!mounted) return;
       V3HapticsBridge.trigger('sparkle_charge');
@@ -515,8 +517,8 @@ class _VaultSetupSheetState extends State<VaultSetupSheet> {
   String _stepSubtitle() {
     return switch (_step) {
       _VaultSheetStep.overview => '',
-      _VaultSheetStep.setupPrimary => '输入 4–8 位数字作为暗室解锁密码（零云端上传）',
-      _VaultSheetStep.setupConfirm => '请再输入一遍刚才设定的数字密码',
+      _VaultSheetStep.setupPrimary => '请输入 6 位数字密码，输满自动进入下一步',
+      _VaultSheetStep.setupConfirm => '请再输一遍刚才设定的密码，输满自动开启暗室',
       _VaultSheetStep.setupDecoy => '输入该密码将无痕进入空暗室，留空则不启用',
       _VaultSheetStep.changeCurrent => '请先输入当前 4–8 位密码以验证身份',
       _VaultSheetStep.changeNew => '请输入新的 4–8 位数字密码',
@@ -763,7 +765,12 @@ class _VaultSetupSheetState extends State<VaultSetupSheet> {
   }
 
   Widget _buildPinDots(AdaptivePhotoTheme theme, {required bool reduceMotion}) {
-    final totalSlots = _activeDigits.length > 6 ? _maxPinLength : 6;
+    final int totalSlots =
+        (_step == _VaultSheetStep.setupConfirm && _primaryPinBuffer.isNotEmpty)
+        ? _primaryPinBuffer.length.clamp(_minPinLength, _maxPinLength)
+        : (_activeDigits.length > _defaultPinLength
+              ? _maxPinLength
+              : _defaultPinLength);
     return Row(
       mainAxisAlignment: MainAxisAlignment.center,
       children: List<Widget>.generate(totalSlots, (index) {
@@ -819,13 +826,22 @@ class _VaultSetupSheetState extends State<VaultSetupSheet> {
                 ),
               ),
               child: Center(
-                child: Text(
-                  digit,
-                  style: ThemeTypography.numeralStyle(
-                    color: theme.textPrimary,
-                    fontSize: compact ? 19 : 21,
-                    fontWeight: FontWeight.w500,
-                    height: 1.0,
+                child: Padding(
+                  padding: const EdgeInsets.symmetric(
+                    horizontal: 6,
+                    vertical: 2,
+                  ),
+                  child: FittedBox(
+                    fit: BoxFit.scaleDown,
+                    child: Text(
+                      digit,
+                      style: ThemeTypography.numeralStyle(
+                        color: theme.textPrimary,
+                        fontSize: compact ? 19 : 21,
+                        fontWeight: FontWeight.w500,
+                        height: 1.0,
+                      ),
+                    ),
                   ),
                 ),
               ),
@@ -887,7 +903,6 @@ class _VaultSetupSheetState extends State<VaultSetupSheet> {
     required bool compact,
     required bool reduceMotion,
   }) {
-    final bioAvailable = widget.vaultStore.biometricAvailable;
     final pack = theme.pack;
     final canSubmit = _primaryButtonEnabled;
 
@@ -949,46 +964,6 @@ class _VaultSetupSheetState extends State<VaultSetupSheet> {
             ),
           ],
         ),
-        if (_step == _VaultSheetStep.setupConfirm) ...<Widget>[
-          const SizedBox(height: 10),
-          _buildToggleRow(
-            switchKey: const Key('vault_setup_biometric_switch'),
-            icon: Icons.fingerprint_rounded,
-            title: '开启指纹 / 面容快速解锁',
-            subtitle: bioAvailable
-                ? '下次进入暗室一碰即开，免输密码'
-                : '暂未检测到系统指纹，录入后可在暗室设置中开启',
-            value: bioAvailable && _enableBiometric,
-            onChanged: (!bioAvailable || _submitting)
-                ? null
-                : _handleBiometricSwitch,
-            theme: theme,
-          ),
-          const SizedBox(height: 6),
-          Center(
-            child: TextButton(
-              key: const Key('vault_setup_add_decoy_btn'),
-              onPressed: _submitting
-                  ? null
-                  : () {
-                      V3HapticsBridge.trigger('light_tap');
-                      _transitionTo(
-                        _VaultSheetStep.setupDecoy,
-                        initialDigits: _decoyPinBuffer,
-                      );
-                    },
-              child: Text(
-                _decoyPinBuffer.isEmpty
-                    ? '高级：添加访客伪装密码 ›'
-                    : '已设置访客伪装密码（点击修改）›',
-                style: ThemeTypography.metaStyle(
-                  color: theme.textSecondary,
-                  fontSize: 12,
-                ),
-              ),
-            ),
-          ),
-        ],
         const SizedBox(height: 10),
         Semantics(
           button: true,

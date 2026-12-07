@@ -328,6 +328,19 @@ class _FakeNativeVault {
         failedAttempts = 0;
         lockoutRemainingMs = 0;
         return _statusMap();
+      case 'changePins':
+        final cur = (args['currentPrimaryPin'] as String?) ?? '';
+        final nextP = (args['newPrimaryPin'] as String?) ?? '';
+        final nextD = args['newDecoyPin'] as String?;
+        if (cur != primaryPin) {
+          throw PlatformException(code: 'wrong_pin');
+        }
+        if (nextD != null && nextD.isNotEmpty && nextD == nextP) {
+          throw PlatformException(code: 'same_pin_not_allowed');
+        }
+        primaryPin = nextP;
+        decoyPin = (nextD == null || nextD.isEmpty) ? null : nextD;
+        return _statusMap();
       case 'unlockWithPin':
         if (lockoutRemainingMs > 0) {
           throw PlatformException(
@@ -1450,17 +1463,42 @@ void main() {
       );
       await _pumpFrames(tester, 450);
 
-      // 1. 长按首页刊头「与你同框」触发暗室门禁
+      // 1. 长按首页刊头「与你同框」直入纯键盘 2 步 6 位设密暗室门禁（零科普阻断页）
       expect(find.byKey(const Key('home_vault_secret_title')), findsOneWidget);
       await tester.longPress(find.byKey(const Key('home_vault_secret_title')));
       await _pumpFrames(tester, 450);
       expect(find.byKey(const Key('vault_gate_page')), findsOneWidget);
-      expect(find.byKey(const Key('vault_gate_setup_btn')), findsOneWidget);
+      expect(find.byKey(const Key('vault_keypad_stage')), findsOneWidget);
 
-      // 2. 点击「设置密码并开启」打开 VaultSetupSheet
-      await tester.tap(find.byKey(const Key('vault_gate_setup_btn')));
+      Future<void> tapGateDigits(String pin) async {
+        for (final ch in pin.split('')) {
+          final keyFinder = find.byKey(Key('vault_pin_key_$ch'));
+          await tester.ensureVisible(keyFinder);
+          await tester.tap(keyFinder);
+          await tester.pump(const Duration(milliseconds: 20));
+        }
+      }
+
+      // 2. 输满 6 位主密码 135724 自动推进至再次确认 -> 再次输满 135724 自动开启并进入暗室
+      await tapGateDigits('135724');
+      await _pumpFrames(tester, 260);
+      await tapGateDigits('135724');
+      await _pumpFrames(tester, 500);
+
+      expect(fakeVault.initialized, isTrue);
+      expect(fakeVault.primaryPin, '135724');
+      expect(vaultStore.isPrimaryMode, isTrue);
+      expect(find.byKey(const Key('vault_home_page')), findsOneWidget);
+
+      // 3. 在暗室内二级设置中设置访客伪装密码：输入与主密码相同的 135724 被拦截，换 975318 成功
+      await tester.tap(find.byKey(const Key('vault_home_settings_btn')));
       await _pumpFrames(tester, 400);
       expect(find.byKey(const Key('vault_setup_sheet')), findsOneWidget);
+
+      final decoyTile = find.byKey(const Key('vault_setup_decoy_pin_tile'));
+      await tester.ensureVisible(decoyTile);
+      await tester.tap(decoyTile);
+      await _pumpFrames(tester, 260);
 
       Future<void> tapSetupDigits(String pin) async {
         for (final ch in pin.split('')) {
@@ -1471,37 +1509,25 @@ void main() {
         }
       }
 
-      // 3. 数字键盘设置主密码 1357 -> 确认页展开伪装密码输入相同 1357 -> 拦截并显示错误横幅
-      await tapSetupDigits('1357');
+      // 第一步：先校验当前主密码 135724 进入伪装密码设置步
+      await tapSetupDigits('135724');
       await tester.tap(find.byKey(const Key('vault_setup_submit_btn')));
-      await _pumpFrames(tester, 220);
+      await _pumpFrames(tester, 250);
 
-      final addDecoyBtn = find.byKey(const Key('vault_setup_add_decoy_btn'));
-      await tester.ensureVisible(addDecoyBtn);
-      await tester.tap(addDecoyBtn);
-      await _pumpFrames(tester, 220);
-
-      await tapSetupDigits('1357');
+      // 第二步：输入与主密码相同的 135724 触发同码拦截横幅
+      await tapSetupDigits('135724');
       await tester.tap(find.byKey(const Key('vault_setup_submit_btn')));
       await _pumpFrames(tester, 250);
       expect(find.byKey(const Key('vault_setup_error_banner')), findsOneWidget);
       expect(find.text('伪装密码不能与主密码相同'), findsOneWidget);
-      expect(fakeVault.initialized, isFalse);
 
-      // 4. 输入不同伪装密码 9753 -> 回到确认页提交 -> 开启成功并自动跳进 VaultHomePage
-      await tapSetupDigits('9753');
+      // 换用不同的 6 位伪装密码 975318 成功保存
+      await tapSetupDigits('975318');
       await tester.tap(find.byKey(const Key('vault_setup_submit_btn')));
-      await _pumpFrames(tester, 250);
-      final confirmSubmit = find.byKey(const Key('vault_setup_submit_btn'));
-      await tester.ensureVisible(confirmSubmit);
-      await tester.tap(confirmSubmit);
-      await _pumpFrames(tester, 500);
+      await _pumpFrames(tester, 300);
 
-      expect(fakeVault.initialized, isTrue);
-      expect(fakeVault.primaryPin, '1357');
-      expect(fakeVault.decoyPin, '9753');
+      expect(fakeVault.decoyPin, '975318');
       expect(vaultStore.isPrimaryMode, isTrue);
-      expect(find.byKey(const Key('vault_home_page')), findsOneWidget);
 
       await tester.pumpWidget(const SizedBox.shrink());
       await _pumpFrames(tester, 100);

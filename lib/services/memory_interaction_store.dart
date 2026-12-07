@@ -37,6 +37,7 @@ class MemoryInteractionStore extends ChangeNotifier {
 
   final bool _useDetailedStorage;
   final Map<String, int> _hearts = <String, int>{};
+  final Set<String> _favoritePhotoIds = <String>{};
   final Map<String, List<WhisperNote>> _userWhispers =
       <String, List<WhisperNote>>{};
   final Map<String, Map<String, List<TextHighlightSpan>>> _whisperHighlights =
@@ -256,6 +257,7 @@ class MemoryInteractionStore extends ChangeNotifier {
     _storageFrozen = false;
     _pendingWriteWhileFrozen = false;
     _hearts.clear();
+    _favoritePhotoIds.clear();
     _userWhispers.clear();
     _whisperHighlights.clear();
     _normalizedWhisperHighlightsCache.clear();
@@ -338,6 +340,7 @@ class MemoryInteractionStore extends ChangeNotifier {
       // 兼容少数早期单测仅对无参 read 返回 memories_state、对带参 read 返回 library_state 的桩实现。
       if (decoded is Map<String, dynamic> &&
           !decoded.containsKey('hearts') &&
+          !decoded.containsKey('favoritePhotoIds') &&
           !decoded.containsKey('whispers') &&
           !decoded.containsKey('voiceNotes') &&
           !decoded.containsKey('hasDiscoveredFlip') &&
@@ -391,6 +394,12 @@ class MemoryInteractionStore extends ChangeNotifier {
       if (flip != null && flip is! bool) {
         throw const FormatException('Invalid flip state');
       }
+      final rawFavoritePhotoIds = decoded['favoritePhotoIds'];
+      if (rawFavoritePhotoIds != null &&
+          (rawFavoritePhotoIds is! List ||
+              rawFavoritePhotoIds.any((item) => item is! String))) {
+        throw const FormatException('Invalid favoritePhotoIds');
+      }
       final rawAppliedOps = decoded['appliedVaultTransferOpIds'];
       if (rawAppliedOps != null &&
           (rawAppliedOps is! List ||
@@ -436,6 +445,14 @@ class MemoryInteractionStore extends ChangeNotifier {
       }
       for (final entry in hearts.entries) {
         _hearts[entry.key] = entry.value + extraHeartsFor(entry.key);
+      }
+      if (rawFavoritePhotoIds is List) {
+        for (final rawId in rawFavoritePhotoIds.cast<String>()) {
+          final cleanId = rawId.trim();
+          if (cleanId.isNotEmpty) {
+            _favoritePhotoIds.add(cleanId);
+          }
+        }
       }
       for (final entry in whispers.entries) {
         _userWhispers[entry.key] = [
@@ -648,8 +665,43 @@ class MemoryInteractionStore extends ChangeNotifier {
     _voiceNotes.values.map((note) => note.voiceFileName),
   );
 
-  /// 精选判定：有额外心动、用户悄悄话或离线留声的照片均为「精选」。
+  /// 本地持久化布尔收藏集合只读快照。
+  Set<String> get favoritePhotoIds => Set<String>.unmodifiable(_favoritePhotoIds);
+
+  /// 查询指定照片是否已收藏（单人离线与双人共管均可 0 延迟读取）。
+  bool isFavorite(String photoId) {
+    final cleanId = photoId.trim();
+    if (cleanId.isEmpty) return false;
+    return _favoritePhotoIds.contains(cleanId);
+  }
+
+  /// 设定指定照片的本地持久化布尔收藏状态。
+  void setFavorite(String photoId, bool liked) {
+    final cleanId = photoId.trim();
+    if (cleanId.isEmpty) return;
+    final changed = liked
+        ? _favoritePhotoIds.add(cleanId)
+        : _favoritePhotoIds.remove(cleanId);
+    if (!changed) return;
+    _bumpPhotoInteractionNotifier(cleanId);
+    if (!_disposed) {
+      notifyListeners();
+    }
+    _scheduleWrite();
+  }
+
+  /// 切换指定照片的本地持久化布尔收藏状态，返回切换后的最新状态。
+  bool toggleFavorite(String photoId) {
+    final cleanId = photoId.trim();
+    if (cleanId.isEmpty) return false;
+    final nextLiked = !_favoritePhotoIds.contains(cleanId);
+    setFavorite(cleanId, nextLiked);
+    return nextLiked;
+  }
+
+  /// 精选判定：已收藏、有额外心动、用户悄悄话或离线留声的照片均为「精选」。
   bool isFeaturedPhoto(String photoId) =>
+      isFavorite(photoId) ||
       extraHeartsFor(photoId) > 0 ||
       userWhispersFor(photoId).isNotEmpty ||
       hasVoiceNote(photoId);
@@ -790,6 +842,9 @@ class MemoryInteractionStore extends ChangeNotifier {
       if (_hearts.remove(photoId) != null) {
         changed = true;
       }
+      if (_favoritePhotoIds.remove(photoId)) {
+        changed = true;
+      }
       if (_userWhispers.remove(photoId) != null) {
         changed = true;
       }
@@ -870,6 +925,8 @@ class MemoryInteractionStore extends ChangeNotifier {
   Set<String> _collectOrphanIds(Set<String> validPhotoIds) => <String>{
     for (final id in _hearts.keys)
       if (!validPhotoIds.contains(id)) id,
+    for (final id in _favoritePhotoIds)
+      if (!validPhotoIds.contains(id)) id,
     for (final id in _userWhispers.keys)
       if (!validPhotoIds.contains(id)) id,
     for (final id in _whisperHighlights.keys)
@@ -899,6 +956,7 @@ class MemoryInteractionStore extends ChangeNotifier {
     }
     final uniqueIds = photoIds.toSet();
     final exportedHearts = <String, int>{};
+    final exportedFavorites = <String>[];
     final exportedWhispers = <String, List<Map<String, dynamic>>>{};
     final exportedWhisperHighlights =
         <String, Map<String, List<Map<String, dynamic>>>>{};
@@ -907,6 +965,9 @@ class MemoryInteractionStore extends ChangeNotifier {
       final count = _hearts[id];
       if (count != null && count > 0) {
         exportedHearts[id] = count;
+      }
+      if (_favoritePhotoIds.contains(id)) {
+        exportedFavorites.add(id);
       }
       final notes = _userWhispers[id];
       if (notes != null && notes.isNotEmpty) {
@@ -935,6 +996,7 @@ class MemoryInteractionStore extends ChangeNotifier {
     }
     return <String, dynamic>{
       'hearts': exportedHearts,
+      if (exportedFavorites.isNotEmpty) 'favoritePhotoIds': exportedFavorites,
       'whispers': exportedWhispers,
       if (exportedWhisperHighlights.isNotEmpty)
         'whisperHighlights': exportedWhisperHighlights,
@@ -951,6 +1013,7 @@ class MemoryInteractionStore extends ChangeNotifier {
     if (photoIds.isEmpty) return;
     final uniqueIds = photoIds.toSet();
     final backupHearts = <String, int>{};
+    final backupFavorites = <String>{};
     final backupWhispers = <String, List<WhisperNote>>{};
     final backupWhisperHighlights =
         <String, Map<String, List<TextHighlightSpan>>>{};
@@ -959,6 +1022,9 @@ class MemoryInteractionStore extends ChangeNotifier {
       final count = _hearts[id];
       if (count != null) {
         backupHearts[id] = count;
+      }
+      if (_favoritePhotoIds.contains(id)) {
+        backupFavorites.add(id);
       }
       final notes = _userWhispers[id];
       if (notes != null) {
@@ -977,6 +1043,7 @@ class MemoryInteractionStore extends ChangeNotifier {
       }
     }
     if (backupHearts.isEmpty &&
+        backupFavorites.isEmpty &&
         backupWhispers.isEmpty &&
         backupWhisperHighlights.isEmpty &&
         backupVoiceNotes.isEmpty) {
@@ -997,6 +1064,7 @@ class MemoryInteractionStore extends ChangeNotifier {
         _hearts[entry.key] = entry.value;
         _heartNotifiers[entry.key]?.value = entry.value;
       }
+      _favoritePhotoIds.addAll(backupFavorites);
       for (final entry in backupWhispers.entries) {
         _userWhispers[entry.key] = entry.value;
       }
@@ -1046,6 +1114,7 @@ class MemoryInteractionStore extends ChangeNotifier {
     }
 
     final backupHearts = Map<String, int>.of(_hearts);
+    final backupFavorites = Set<String>.of(_favoritePhotoIds);
     final backupWhispers = <String, List<WhisperNote>>{
       for (final entry in _userWhispers.entries)
         entry.key: List<WhisperNote>.of(entry.value),
@@ -1085,6 +1154,19 @@ class MemoryInteractionStore extends ChangeNotifier {
         _heartNotifiers[item]?.value = next;
         touchedPhotoIds.add(item);
         changed = true;
+      }
+    }
+
+    final rawFavorites = snapshot['favoritePhotoIds'];
+    if (rawFavorites is List) {
+      for (final item in rawFavorites) {
+        if (item is! String) continue;
+        final cleanId = item.trim();
+        if (cleanId.isEmpty) continue;
+        if (_favoritePhotoIds.add(cleanId)) {
+          touchedPhotoIds.add(cleanId);
+          changed = true;
+        }
       }
     }
 
@@ -1188,6 +1270,9 @@ class MemoryInteractionStore extends ChangeNotifier {
         _hearts
           ..clear()
           ..addAll(backupHearts);
+        _favoritePhotoIds
+          ..clear()
+          ..addAll(backupFavorites);
         _userWhispers
           ..clear()
           ..addAll(backupWhispers);
@@ -1306,6 +1391,8 @@ class MemoryInteractionStore extends ChangeNotifier {
     final payload = <String, dynamic>{
       'schemaVersion': currentSchemaVersion,
       'hearts': Map<String, int>.of(_hearts),
+      if (_favoritePhotoIds.isNotEmpty)
+        'favoritePhotoIds': _favoritePhotoIds.toList(growable: false),
       'whispers': _userWhispers.map(
         (key, value) => MapEntry(key, value.map((w) => w.toJson()).toList()),
       ),
@@ -1332,7 +1419,10 @@ class MemoryInteractionStore extends ChangeNotifier {
         ),
     };
     final complexity =
-        _hearts.length + _userWhispers.length * 2 + _voiceNotes.length * 2;
+        _hearts.length +
+        _favoritePhotoIds.length +
+        _userWhispers.length * 2 +
+        _voiceNotes.length * 2;
     final encoded = await BackgroundJsonCodec.encode(
       payload,
       complexityHint: complexity,

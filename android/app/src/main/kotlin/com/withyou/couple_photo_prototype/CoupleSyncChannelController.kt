@@ -406,6 +406,106 @@ object CoupleSyncChannelSpec {
     }
 
     /**
+     * 校验同步缩略图（`tier == "thumb"`）文件头魔数，放行标准 WebP / JPEG / PNG / GIF / HEIF(AVIF)，
+     * 拒绝非图片文本或损坏脏字节，避免拿缩略图哈希去比原图 SHA-256 导致 100% 落盘失败。
+     */
+    fun isValidThumbnailImageMagic(bytes: ByteArray): Boolean {
+        if (bytes.size < 3) return false
+        val b0 = bytes[0].toInt() and 0xFF
+        val b1 = bytes[1].toInt() and 0xFF
+        val b2 = bytes[2].toInt() and 0xFF
+        // JPEG: FF D8 FF
+        if (b0 == 0xFF && b1 == 0xD8 && b2 == 0xFF) return true
+        // PNG: 89 50 4E 47 0D 0A 1A 0A
+        if (bytes.size >= 8 &&
+            b0 == 0x89 && b1 == 0x50 && b2 == 0x4E &&
+            (bytes[3].toInt() and 0xFF) == 0x47 &&
+            (bytes[4].toInt() and 0xFF) == 0x0D &&
+            (bytes[5].toInt() and 0xFF) == 0x0A &&
+            (bytes[6].toInt() and 0xFF) == 0x1A &&
+            (bytes[7].toInt() and 0xFF) == 0x0A
+        ) {
+            return true
+        }
+        // WebP: RIFF....WEBP
+        if (bytes.size >= 12 &&
+            b0 == 0x52 && b1 == 0x49 && b2 == 0x46 && (bytes[3].toInt() and 0xFF) == 0x46 &&
+            (bytes[8].toInt() and 0xFF) == 0x57 &&
+            (bytes[9].toInt() and 0xFF) == 0x45 &&
+            (bytes[10].toInt() and 0xFF) == 0x42 &&
+            (bytes[11].toInt() and 0xFF) == 0x50
+        ) {
+            return true
+        }
+        // GIF87a / GIF89a
+        if (bytes.size >= 6 &&
+            b0 == 0x47 && b1 == 0x49 && b2 == 0x46 &&
+            (bytes[3].toInt() and 0xFF) == 0x38 &&
+            ((bytes[4].toInt() and 0xFF) == 0x37 || (bytes[4].toInt() and 0xFF) == 0x39) &&
+            (bytes[5].toInt() and 0xFF) == 0x61
+        ) {
+            return true
+        }
+        // ISO BMFF (HEIF / AVIF): ....ftyp
+        if (bytes.size >= 12 &&
+            (bytes[4].toInt() and 0xFF) == 0x66 &&
+            (bytes[5].toInt() and 0xFF) == 0x74 &&
+            (bytes[6].toInt() and 0xFF) == 0x79 &&
+            (bytes[7].toInt() and 0xFF) == 0x70
+        ) {
+            return true
+        }
+        return false
+    }
+
+    /**
+     * 解析 WebDAV 密文块相对路径：
+     * - 分层路径：`blobs/thumb/<sha>.enc`、`blobs/original/<sha>.enc`、`blobs/voice/<sha>.enc`
+     * - 兼容旧路径：`blobs/<sha>.enc`
+     */
+    fun parseWebDavBlobRelativePath(relPath: String): Pair<String, String?>? {
+        val clean = relPath.trim()
+        if (clean.isEmpty() || !clean.startsWith("${WebDavSyncSpec.BLOBS_DIR}/")) return null
+        if (clean.contains("..") || clean.contains('\\') || WebDavSyncSpec.containsForbiddenVaultKeyword(clean)) {
+            throw SecurityException("Blocked unsafe WebDAV blob relativePath")
+        }
+        val parts = clean.split('/')
+        if (parts.size == 2 && parts[0] == WebDavSyncSpec.BLOBS_DIR && parts[1].endsWith(WebDavSyncSpec.ENC_EXTENSION)) {
+            val sha = parts[1].removeSuffix(WebDavSyncSpec.ENC_EXTENSION).lowercase(Locale.US)
+            if (WebDavSyncSpec.isValidSha256Hex(sha)) return sha to null
+        }
+        if (parts.size == 3 &&
+            parts[0] == WebDavSyncSpec.BLOBS_DIR &&
+            parts[1] in setOf("thumb", "original", "voice") &&
+            parts[2].endsWith(WebDavSyncSpec.ENC_EXTENSION)
+        ) {
+            val sha = parts[2].removeSuffix(WebDavSyncSpec.ENC_EXTENSION).lowercase(Locale.US)
+            if (WebDavSyncSpec.isValidSha256Hex(sha)) return sha to parts[1]
+        }
+        return null
+    }
+
+    /**
+     * 将逻辑 `sha256 + tier` 映射为 WebDAV 远端互不覆盖的 64-hex 槽位键：
+     * - `thumb` / `thumbnail` -> `sha256Hex("withyou:v11.5:webdav:thumb:$sha")`
+     * - `voice` / `voice_note` -> `sha256Hex("withyou:v11.5:webdav:voice:$sha")`
+     * - `original` / 未指定 -> `$sha`
+     */
+    fun resolveWebDavBlobStorageSlotSha(rawShaOrKey: String, rawTier: String?): String {
+        val canonicalSha = CoupleCryptoEngine.deriveLogicalBlobSha256(rawShaOrKey)
+        val normalizedTier = rawTier?.trim()?.lowercase(Locale.US).orEmpty()
+        return when (normalizedTier) {
+            "thumb", "thumbnail" -> CoupleCryptoEngine.sha256Hex(
+                "withyou:v11.5:webdav:thumb:$canonicalSha".toByteArray(StandardCharsets.UTF_8),
+            )
+            "voice", "voice_note" -> CoupleCryptoEngine.sha256Hex(
+                "withyou:v11.5:webdav:voice:$canonicalSha".toByteArray(StandardCharsets.UTF_8),
+            )
+            else -> canonicalSha
+        }
+    }
+
+    /**
      * 纯逻辑校验并解密高阶 `SyncEnvelopeV1`（供运行时与 JVM 红队单测共享）：
      * 1. 强校验 `envelope["spaceId"] == expectedSpaceId` 与 `keyVersion >= 1`；
      * 2. 根据权威字段重建 `expectedAad`（同时支持新 v2 长度前缀绑定 `envelopeId`/`sentAtMs` 与旧 v1 兼容格式）；
@@ -1144,12 +1244,18 @@ class CoupleSyncChannelController(
      */
     private fun handleEncryptChunk(call: MethodCall): Map<String, Any> {
         val key = resolveChunkAesKey32(call)
-        val blobSha256 = (call.argument<String>("blobSha256") ?: call.argument<String>("blobHash"))
-            ?.trim()?.lowercase(Locale.US)
+        val rawBlobKey = (call.argument<String>("blobSha256") ?: call.argument<String>("blobHash"))
+            ?.trim()
             ?: run {
                 CoupleCryptoEngine.zeroize(key)
                 throw IllegalArgumentException("Missing blobSha256 / blobHash")
             }
+        val blobSha256 = try {
+            CoupleCryptoEngine.deriveLogicalBlobSha256(rawBlobKey)
+        } catch (t: Throwable) {
+            CoupleCryptoEngine.zeroize(key)
+            throw t
+        }
         val chunkIndex = call.argument<Number>("chunkIndex")?.toInt() ?: 0
         val isFinal = call.argument<Boolean>("isFinal")
         val totalChunks = call.argument<Number>("totalChunks")?.toInt()
@@ -1191,12 +1297,18 @@ class CoupleSyncChannelController(
      */
     private fun handleDecryptChunk(call: MethodCall): Map<String, Any> {
         val key = resolveChunkAesKey32(call)
-        val blobSha256 = (call.argument<String>("blobSha256") ?: call.argument<String>("blobHash"))
-            ?.trim()?.lowercase(Locale.US)
+        val rawBlobKey = (call.argument<String>("blobSha256") ?: call.argument<String>("blobHash"))
+            ?.trim()
             ?: run {
                 CoupleCryptoEngine.zeroize(key)
                 throw IllegalArgumentException("Missing blobSha256 / blobHash")
             }
+        val blobSha256 = try {
+            CoupleCryptoEngine.deriveLogicalBlobSha256(rawBlobKey)
+        } catch (t: Throwable) {
+            CoupleCryptoEngine.zeroize(key)
+            throw t
+        }
         val chunkIndex = call.argument<Number>("chunkIndex")?.toInt() ?: 0
         val isFinal = call.argument<Boolean>("isFinal")
         val totalChunks = call.argument<Number>("totalChunks")?.toInt()
@@ -2475,12 +2587,20 @@ class CoupleSyncChannelController(
             throw IllegalArgumentException("Sync blob exceeds ${CoupleSyncChannelSpec.MAX_SYNC_BLOB_BYTES} bytes")
         }
         val (lockKey, targetFile) = resolveSafeSyncBlobFile(blobHash, tier)
+        val normalizedTier = CoupleSyncChannelSpec.normalizeSyncBlobTierOrNull(tier)
         val normalizedExpectedSha = blobHash?.let { ThumbPyramidSpec.normalizeSha256OrNull(it) }
-        // 契约 4：当 blobHash 为 64-hex SHA-256 时强校验内容实测摘要一致，彻底阻断 CAS 投毒
-        if (normalizedExpectedSha != null) {
+        // V11.5 根治缩略图落盘 100% 失败：
+        // - `tier == "original"` 时强校验内容实测 SHA-256 与 64-hex blobHash 严格一致，防 CAS 投毒；
+        // - `tier == "thumb"` 时以原图 64-hex 作缓存键，校验 WebP/JPEG/PNG/GIF/HEIF 文件头魔数即可，
+        //   绝不再拿 256px 缩略图哈希去比原图 SHA-256。
+        if (normalizedTier == "original" && normalizedExpectedSha != null) {
             val actualSha = CoupleCryptoEngine.sha256Hex(bytes)
             if (!constantTimeEqualsAscii(actualSha, normalizedExpectedSha)) {
                 throw SecurityException("Sync blob content SHA-256 mismatch")
+            }
+        } else if (normalizedTier == "thumb") {
+            if (!CoupleSyncChannelSpec.isValidThumbnailImageMagic(bytes)) {
+                throw SecurityException("Sync thumbnail blob has invalid image header magic")
             }
         }
         synchronized(lockForSyncBlob(lockKey)) {
@@ -3003,12 +3123,17 @@ class CoupleSyncChannelController(
         val ensureDirs = call.argument<Boolean>("ensureDirs") ?: false
 
         val res = if (kind == "blob" || kind == "blobs") {
-            val sha256 = call.argument<String>("sha256")?.trim()?.takeIf { it.isNotEmpty() }
+            val parsedRel = CoupleSyncChannelSpec.parseWebDavBlobRelativePath(relPath)
+            val rawSha = call.argument<String>("sha256")?.trim()?.takeIf { it.isNotEmpty() }
+                ?: parsedRel?.first
                 ?: relPath.removePrefix("${WebDavSyncSpec.BLOBS_DIR}/").removeSuffix(WebDavSyncSpec.ENC_EXTENSION)
+            val effectiveTier = call.argument<String>("tier")?.trim()?.takeIf { it.isNotEmpty() }
+                ?: parsedRel?.second
+            val slotSha = CoupleSyncChannelSpec.resolveWebDavBlobStorageSlotSha(rawSha, effectiveTier)
             if (ensureDirs) {
                 webDavController.mkcol("${WebDavSyncSpec.BLOBS_DIR}/")
             }
-            webDavController.putBlob(sha256, payload)
+            webDavController.putBlob(slotSha, payload)
         } else {
             val (memberId, cursor) = resolveOpMemberAndCursor(call, relPath)
             if (ensureDirs) {
@@ -3036,9 +3161,21 @@ class CoupleSyncChannelController(
                 else -> "op"
             }
         val res = if (kind == "blob" || kind == "blobs") {
-            val sha256 = call.argument<String>("sha256")?.trim()?.takeIf { it.isNotEmpty() }
+            val parsedRel = CoupleSyncChannelSpec.parseWebDavBlobRelativePath(relPath)
+            val rawSha = call.argument<String>("sha256")?.trim()?.takeIf { it.isNotEmpty() }
+                ?: parsedRel?.first
                 ?: relPath.removePrefix("${WebDavSyncSpec.BLOBS_DIR}/").removeSuffix(WebDavSyncSpec.ENC_EXTENSION)
-            webDavController.getBlob(sha256)
+            val effectiveTier = call.argument<String>("tier")?.trim()?.takeIf { it.isNotEmpty() }
+                ?: parsedRel?.second
+            val slotSha = CoupleSyncChannelSpec.resolveWebDavBlobStorageSlotSha(rawSha, effectiveTier)
+            val primary = webDavController.getBlob(slotSha)
+            if (!primary.ok && primary.statusCode == 404 && slotSha != rawSha.lowercase(Locale.US)) {
+                val canonicalRaw = CoupleCryptoEngine.deriveLogicalBlobSha256(rawSha)
+                val fallback = webDavController.getBlob(canonicalRaw)
+                if (fallback.ok) fallback else primary
+            } else {
+                primary
+            }
         } else {
             val (memberId, cursor) = resolveOpMemberAndCursor(call, relPath)
             webDavController.getOpLog(memberId, cursor)
@@ -3074,11 +3211,31 @@ class CoupleSyncChannelController(
     }
 
     private fun handleWebDavDelete(call: MethodCall): Map<String, Any?> {
-        val relativePath = call.argument<String>("relativePath")?.trim()?.takeIf { it.isNotEmpty() }
-            ?: run {
+        val rawRelPath = call.argument<String>("relativePath")?.trim().orEmpty()
+        val parsedBlobRel = if (rawRelPath.isNotEmpty()) {
+            CoupleSyncChannelSpec.parseWebDavBlobRelativePath(rawRelPath)
+        } else {
+            null
+        }
+        val relativePath = when {
+            parsedBlobRel != null -> {
+                val effectiveTier = call.argument<String>("tier")?.trim()?.takeIf { it.isNotEmpty() }
+                    ?: parsedBlobRel.second
+                val slotSha = CoupleSyncChannelSpec.resolveWebDavBlobStorageSlotSha(
+                    parsedBlobRel.first,
+                    effectiveTier,
+                )
+                WebDavSyncSpec.buildBlobRelativePath(slotSha)
+            }
+            rawRelPath.isNotEmpty() -> rawRelPath
+            else -> {
                 val kind = call.argument<String>("kind")?.trim()?.lowercase(Locale.US) ?: "op"
                 if (kind == "blob" || kind == "blobs") {
-                    WebDavSyncSpec.buildBlobRelativePath(call.argument<String>("sha256")?.trim().orEmpty())
+                    val slotSha = CoupleSyncChannelSpec.resolveWebDavBlobStorageSlotSha(
+                        call.argument<String>("sha256")?.trim().orEmpty(),
+                        call.argument<String>("tier"),
+                    )
+                    WebDavSyncSpec.buildBlobRelativePath(slotSha)
                 } else {
                     WebDavSyncSpec.buildOpLogRelativePath(
                         call.argument<String>("memberId")?.trim().orEmpty(),
@@ -3086,6 +3243,7 @@ class CoupleSyncChannelController(
                     )
                 }
             }
+        }
         val res = webDavController.deleteResource(relativePath)
         return mapOf(
             "ok" to res.ok,

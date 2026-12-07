@@ -12,8 +12,9 @@ import '../theme/app_theme.dart';
 import '../theme/gallery_theme_pack.dart';
 import '../utils/image_providers.dart';
 
-/// Bencho 风格 3D 纵深斜切叠牌预览舞台：
-/// - 忠实复刻 `skewY(6deg)` + 纵深递进槽位 + 同心圆角极细发丝相纸框；
+/// V11.5 平正白边扇形叠牌预览舞台：
+/// - 根据传入 `width / height` 动态派生单牌尺寸与递进步进，确保 4 张叠牌总包络严格落在容器内不越界；
+/// - 前排主图零切变、零倾斜（移除 `skewY`），后排采用极克制的平正扇形递进，彻底消除竖版截屏与文字锯齿发糊；
 /// - 最前张卡片支持轻点抽牌及垂直橡皮筋轻拨，抽牌瞬间绘制顺序立刻沉底，
 ///   其余卡片丝滑向前提补，同时通过 [onFrontPhotoChanged] 联动右侧文字。
 class CardSwapStack extends StatefulWidget {
@@ -57,14 +58,65 @@ class CardSwapStack extends StatefulWidget {
 class _CardSwapStackState extends State<CardSwapStack>
     with TickerProviderStateMixin {
   static const int _maxStackCards = 4;
-  static const double _cardWidth = 84.0;
-  static const double _cardHeight = 104.0;
-  static const double _baseLeft = 4.0;
-  static const double _baseBottom = 4.0;
-  static const double _stepX = 12.0;
-  static const double _stepY = 8.0;
-  static const double _stepZ = 24.0;
-  static const double _skewRad = 0.104719755; // ~6 deg
+  static const double _stepZ = 20.0;
+  static const double _fanStepRad = 0.024; // ~1.38 deg/layer，仅作用于后排，前排严格 0° 平正
+
+  double? _cachedWidth;
+  double? _cachedHeight;
+
+  ({
+    double cardWidth,
+    double cardHeight,
+    double baseLeft,
+    double baseBottom,
+    double stepX,
+    double stepY,
+  }) _resolveMetrics() {
+    final double w = widget.width.isFinite && widget.width > 40.0
+        ? widget.width
+        : 124.0;
+    final double h = widget.height.isFinite && widget.height > 40.0
+        ? widget.height
+        : 130.0;
+    final int offsetLayers = _maxStackCards - 1; // 3 步递进包络
+    const double edgePad = 3.0;
+    const double rotGuardX = 3.0;
+    const double rotGuardY = 3.0;
+
+    final double stepX = (w * 0.068).clamp(5.0, 9.5);
+    final double stepY = (h * 0.048).clamp(3.8, 6.5);
+    final double maxCardW = math.max(
+      36.0,
+      w - edgePad - rotGuardX - stepX * offsetLayers,
+    );
+    final double maxCardH = math.max(
+      40.0,
+      h - edgePad - rotGuardY - stepY * offsetLayers,
+    );
+
+    // 保持清晰舒适的相纸画幅（不会过扁或过细），并把剩余空间均匀居中于容器内
+    final double cardW = maxCardW.clamp(36.0, maxCardH * 1.15);
+    final double cardH = maxCardH.clamp(40.0, cardW * 1.32);
+    final double totalEnvelopeW = cardW + stepX * offsetLayers + rotGuardX;
+    final double totalEnvelopeH = cardH + stepY * offsetLayers + rotGuardY;
+    final double baseLeft = math.max(
+      edgePad,
+      (w - totalEnvelopeW) * 0.5,
+    );
+    final double baseBottom = math.max(
+      edgePad,
+      (h - totalEnvelopeH) * 0.5,
+    );
+
+    return (
+      cardWidth: cardW,
+      cardHeight: cardH,
+      baseLeft: baseLeft,
+      baseBottom: baseBottom,
+      stepX: stepX,
+      stepY: stepY,
+    );
+  }
 
   late final AnimationController _swapCtrl;
   late final CurvedAnimation _swapCurve;
@@ -159,20 +211,29 @@ class _CardSwapStackState extends State<CardSwapStack>
     required Color hairlineBorder,
     required bool isLight,
     required GalleryThemePack pack,
+    required double cardWidth,
   }) {
     final bool needsRebuild = _cachedCardSlabs.length != _visiblePhotos.length ||
         _cachedIsLight != isLight ||
         _cachedThemeId != pack.id ||
         _cachedScreenWidth != widget.screenWidth ||
-        _cachedDpr != widget.devicePixelRatio;
+        _cachedDpr != widget.devicePixelRatio ||
+        _cachedWidth != widget.width ||
+        _cachedHeight != widget.height;
     if (!needsRebuild) return;
 
     _cachedIsLight = isLight;
     _cachedThemeId = pack.id;
     _cachedScreenWidth = widget.screenWidth;
     _cachedDpr = widget.devicePixelRatio;
-    final double slabOuterRadius = (pack.cardRadius * 0.68).clamp(5.5, 16.0);
-    final double slabInnerRadius = (slabOuterRadius - 2.0).clamp(1.5, 13.5);
+    _cachedWidth = widget.width;
+    _cachedHeight = widget.height;
+    final double slabOuterRadius = (pack.cardRadius * 0.64).clamp(6.0, 15.0);
+    final double slabInnerRadius = (slabOuterRadius - 2.0).clamp(2.0, 13.0);
+    final double decodeWidth = math.max(
+      widget.screenWidth * 0.35,
+      cardWidth * 1.6,
+    );
 
     _cachedCardSlabs = List<Widget>.generate(_visiblePhotos.length, (idx) {
       final photo = _visiblePhotos[idx];
@@ -180,13 +241,14 @@ class _CardSwapStackState extends State<CardSwapStack>
         image: PhotoImageProviders.stillForTier(
           photo.assetPath,
           tier: PhotoDecodeTier.editorialCard,
-          logicalScreenWidth: widget.screenWidth * 0.35,
+          logicalScreenWidth: decodeWidth,
           devicePixelRatio: widget.devicePixelRatio,
           isAnimated: photo.isAnimatedImage,
           sha256: photo.sha256,
         ),
         fit: BoxFit.cover,
         alignment: photo.smartAlignment,
+        filterQuality: FilterQuality.medium,
         gaplessPlayback: true,
       );
       return RepaintBoundary(
@@ -439,21 +501,24 @@ class _CardSwapStackState extends State<CardSwapStack>
 
   Matrix4 _slotTransform(
     double slotIndex, {
+    required double stepX,
+    required double stepY,
     Offset extraOffset = Offset.zero,
     double extraRotateZ = 0.0,
   }) {
-    final double dx = slotIndex * _stepX + extraOffset.dx;
-    final double dy = -slotIndex * _stepY + extraOffset.dy;
+    final double dx = slotIndex * stepX + extraOffset.dx;
+    final double dy = -slotIndex * stepY + extraOffset.dy;
     final double dz = -slotIndex * _stepZ;
     final double scale = (1.0 - slotIndex * 0.045).clamp(0.80, 1.0);
+    // 前排 slotIndex == 0 严格 0° 平正呈现，后排轻度扇形展开，完全移除导致文字糊块的 skewY。
+    final double totalRotateZ = slotIndex * _fanStepRad + extraRotateZ;
 
     final matrix = Matrix4.identity()
-      ..setEntry(3, 2, 0.001)
-      ..translateByDouble(dx, dy, dz, 1.0)
-      ..multiply(Matrix4.skewY(_skewRad));
+      ..setEntry(3, 2, 0.0008)
+      ..translateByDouble(dx, dy, dz, 1.0);
 
-    if (extraRotateZ.abs() > 0.0001) {
-      matrix.rotateZ(extraRotateZ);
+    if (totalRotateZ.abs() > 0.0001) {
+      matrix.rotateZ(totalRotateZ);
     }
     matrix.scaleByDouble(scale, scale, 1.0, 1.0);
     return matrix;
@@ -466,8 +531,9 @@ class _CardSwapStackState extends State<CardSwapStack>
     final Color slabBg = pack.paperSurface;
     final Color hairlineBorder =
         isLight ? const Color(0x1F211C18) : const Color(0x28F0EAE1);
-    final double slabOuterRadius = (pack.cardRadius * 0.68).clamp(5.5, 16.0);
-    final double slabInnerRadius = (slabOuterRadius - 2.0).clamp(1.5, 13.5);
+    final double slabOuterRadius = (pack.cardRadius * 0.64).clamp(6.0, 15.0);
+    final double slabInnerRadius = (slabOuterRadius - 2.0).clamp(2.0, 13.0);
+    final metrics = _resolveMetrics();
 
     if (_visiblePhotos.isEmpty) {
       return Semantics(
@@ -484,13 +550,17 @@ class _CardSwapStackState extends State<CardSwapStack>
               clipBehavior: Clip.none,
               children: <Widget>[
                 Positioned(
-                  left: _baseLeft,
-                  bottom: _baseBottom,
-                  width: _cardWidth,
-                  height: _cardHeight,
+                  left: metrics.baseLeft,
+                  bottom: metrics.baseBottom,
+                  width: metrics.cardWidth,
+                  height: metrics.cardHeight,
                   child: Transform(
                     alignment: Alignment.center,
-                    transform: _slotTransform(1.0),
+                    transform: _slotTransform(
+                      1.0,
+                      stepX: metrics.stepX,
+                      stepY: metrics.stepY,
+                    ),
                     child: _SlabFrame(
                       slabBg: slabBg.withValues(alpha: 0.72),
                       hairlineBorder: hairlineBorder,
@@ -509,13 +579,17 @@ class _CardSwapStackState extends State<CardSwapStack>
                   ),
                 ),
                 Positioned(
-                  left: _baseLeft,
-                  bottom: _baseBottom,
-                  width: _cardWidth,
-                  height: _cardHeight,
+                  left: metrics.baseLeft,
+                  bottom: metrics.baseBottom,
+                  width: metrics.cardWidth,
+                  height: metrics.cardHeight,
                   child: Transform(
                     alignment: Alignment.center,
-                    transform: _slotTransform(0.0),
+                    transform: _slotTransform(
+                      0.0,
+                      stepX: metrics.stepX,
+                      stepY: metrics.stepY,
+                    ),
                     child: _SlabFrame(
                       slabBg: slabBg,
                       hairlineBorder: hairlineBorder,
@@ -560,6 +634,7 @@ class _CardSwapStackState extends State<CardSwapStack>
       hairlineBorder: hairlineBorder,
       isLight: isLight,
       pack: pack,
+      cardWidth: metrics.cardWidth,
     );
 
     return RepaintBoundary(
@@ -589,13 +664,17 @@ class _CardSwapStackState extends State<CardSwapStack>
                   // 单张照片时在底部垫一张实体相纸底卡，保留层叠装帧感
                   stackChildren.add(
                     Positioned(
-                      left: _baseLeft,
-                      bottom: _baseBottom,
-                      width: _cardWidth,
-                      height: _cardHeight,
+                      left: metrics.baseLeft,
+                      bottom: metrics.baseBottom,
+                      width: metrics.cardWidth,
+                      height: metrics.cardHeight,
                       child: Transform(
                         alignment: Alignment.center,
-                        transform: _slotTransform(1.0),
+                        transform: _slotTransform(
+                          1.0,
+                          stepX: metrics.stepX,
+                          stepY: metrics.stepY,
+                        ),
                         child: _SlabFrame(
                           slabBg: slabBg.withValues(alpha: 0.76),
                           hairlineBorder: hairlineBorder,
@@ -635,14 +714,16 @@ class _CardSwapStackState extends State<CardSwapStack>
                   stackChildren.add(
                     Positioned(
                       key: ValueKey<String>('csw_card_${photo.id}_$photoIdx'),
-                      left: _baseLeft,
-                      bottom: _baseBottom,
-                      width: _cardWidth,
-                      height: _cardHeight,
+                      left: metrics.baseLeft,
+                      bottom: metrics.baseBottom,
+                      width: metrics.cardWidth,
+                      height: metrics.cardHeight,
                       child: Transform(
                         alignment: Alignment.center,
                         transform: _slotTransform(
                           animSlot,
+                          stepX: metrics.stepX,
+                          stepY: metrics.stepY,
                           extraOffset: extra.offset,
                           extraRotateZ: extra.rot,
                         ),

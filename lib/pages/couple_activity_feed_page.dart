@@ -1,4 +1,5 @@
 import 'dart:async';
+import 'dart:math' as math;
 
 import 'package:flutter/services.dart';
 import 'package:material_ui/material_ui.dart';
@@ -11,6 +12,7 @@ import '../services/sync/couple_sync_merge_engine.dart';
 import '../theme/app_theme.dart';
 import '../theme/app_window_spec.dart';
 import '../theme/theme_typography.dart';
+import '../widgets/app_responsive_stage.dart';
 import '../widgets/gallery_back_button.dart';
 import '../widgets/gallery_modal_sheet.dart';
 import '../widgets/glass_toast.dart';
@@ -546,8 +548,11 @@ class _CoupleActivityFeedPageState extends State<CoupleActivityFeedPage> {
         final Widget bodyContent = LayoutBuilder(
           builder: (context, constraints) {
             final bool isTwoPane = widget.embedded
-                ? constraints.maxWidth >= 700.0
-                : spec.useLeftNavRail;
+                ? (!spec.useLeftNavRail &&
+                      spec.isTabletDevice &&
+                      !spec.isCompactHeight &&
+                      constraints.maxWidth >= 860.0)
+                : (spec.useLeftNavRail && !spec.isCompactHeight);
             return isTwoPane
                 ? _buildTabletTwoPane(
                     spec,
@@ -609,13 +614,11 @@ class _CoupleActivityFeedPageState extends State<CoupleActivityFeedPage> {
     AppWindowSpec spec, {
     required int unreadCount,
   }) {
-    return Padding(
-      padding: EdgeInsets.fromLTRB(
-        spec.horizontalPadding,
-        10,
-        spec.horizontalPadding,
-        8,
-      ),
+    final bool isNarrow = spec.width < 360.0;
+    return AppResponsiveStage(
+      spec: spec,
+      topPadding: spec.isCompactHeight ? 6 : 10,
+      bottomPadding: spec.isCompactHeight ? 4 : 8,
       child: Row(
         children: <Widget>[
           if (Navigator.of(context).canPop()) ...<Widget>[
@@ -632,7 +635,7 @@ class _CoupleActivityFeedPageState extends State<CoupleActivityFeedPage> {
                   overflow: TextOverflow.ellipsis,
                   style: ThemeTypography.titleStyle(
                     color: widget.theme.textPrimary,
-                    fontSize: 20.5,
+                    fontSize: isNarrow ? 18.0 : 20.5,
                   ),
                 ),
                 Text(
@@ -641,7 +644,7 @@ class _CoupleActivityFeedPageState extends State<CoupleActivityFeedPage> {
                   overflow: TextOverflow.ellipsis,
                   style: ThemeTypography.editorialCaptionStyle(
                     color: widget.theme.textSecondary,
-                    fontSize: 12,
+                    fontSize: isNarrow ? 11.2 : 12,
                   ),
                 ),
               ],
@@ -650,45 +653,51 @@ class _CoupleActivityFeedPageState extends State<CoupleActivityFeedPage> {
           if (_section == CoupleSafetyNetSection.activityFeed &&
               unreadCount > 0) ...<Widget>[
             const SizedBox(width: 8),
-            Semantics(
-              button: true,
-              label: '将全部 $unreadCount 条动态标为已阅',
-              child: SpringPressable(
-                key: const Key('activity_mark_all_read_btn'),
-                onTap: () {
-                  unawaited(HapticsService.instance.trigger(HapticCue.lightTap));
-                  widget.store.markAllActivitiesRead();
-                  GlassToast.show(
-                    context,
-                    '已将 $unreadCount 条动态标为已阅',
-                    theme: widget.theme,
-                    icon: Icons.done_all_rounded,
-                  );
-                },
-                borderRadius: 999,
-                child: Container(
-                  constraints: const BoxConstraints(minHeight: 44),
-                  alignment: Alignment.center,
-                  padding: const EdgeInsets.symmetric(
-                    horizontal: 12,
-                    vertical: 9,
-                  ),
-                  decoration: BoxDecoration(
-                    color: widget.theme.cardSurfaceBg,
-                    borderRadius: BorderRadius.circular(999),
-                    border: Border.all(
-                      color: widget.theme.cardBorderColor,
-                      width: 0.6,
+            clampResponsiveTextScale(
+              context: context,
+              maxScale: 1.15,
+              child: Semantics(
+                button: true,
+                label: '将全部 $unreadCount 条动态标为已阅',
+                child: SpringPressable(
+                  key: const Key('activity_mark_all_read_btn'),
+                  onTap: () {
+                    unawaited(
+                      HapticsService.instance.trigger(HapticCue.lightTap),
+                    );
+                    widget.store.markAllActivitiesRead();
+                    GlassToast.show(
+                      context,
+                      '已将 $unreadCount 条动态标为已阅',
+                      theme: widget.theme,
+                      icon: Icons.done_all_rounded,
+                    );
+                  },
+                  borderRadius: 999,
+                  child: Container(
+                    constraints: const BoxConstraints(minHeight: 44),
+                    alignment: Alignment.center,
+                    padding: const EdgeInsets.symmetric(
+                      horizontal: 12,
+                      vertical: 9,
                     ),
-                  ),
-                  child: Text(
-                    '全部已阅',
-                    maxLines: 1,
-                    overflow: TextOverflow.ellipsis,
-                    style: ThemeTypography.editorialCaptionStyle(
-                      color: widget.theme.textPrimary,
-                      fontSize: 11.8,
-                      fontWeight: FontWeight.w500,
+                    decoration: BoxDecoration(
+                      color: widget.theme.cardSurfaceBg,
+                      borderRadius: BorderRadius.circular(999),
+                      border: Border.all(
+                        color: widget.theme.cardBorderColor,
+                        width: 0.6,
+                      ),
+                    ),
+                    child: Text(
+                      '全部已阅',
+                      maxLines: 1,
+                      overflow: TextOverflow.ellipsis,
+                      style: ThemeTypography.editorialCaptionStyle(
+                        color: widget.theme.textPrimary,
+                        fontSize: 11.8,
+                        fontWeight: FontWeight.w500,
+                      ),
                     ),
                   ),
                 ),
@@ -720,96 +729,102 @@ class _CoupleActivityFeedPageState extends State<CoupleActivityFeedPage> {
                   horizontal: spec.horizontalPadding,
                   vertical: 6,
                 ),
-          child: Row(
-            children: CoupleSafetyNetSection.values.map((sec) {
-              final selected = _section == sec;
-              final count = _countForSection(
-                sec,
-                allEvents: allEvents,
-                trashEntries: trashEntries,
-                hiddenPhotos: hiddenPhotos,
-              );
-              final label = count > 0
-                  ? '${_shortSectionLabel(sec)} $count'
-                  : _shortSectionLabel(sec);
-              return Expanded(
-                child: Padding(
-                  padding: EdgeInsets.only(
-                    right: sec == CoupleSafetyNetSection.values.last ? 0 : 8,
-                  ),
-                  child: Semantics(
-                    button: true,
-                    selected: selected,
-                    label: '${sec.label}，$count 项',
-                    child: SpringPressable(
-                      key: Key('safety_tab_${sec.keyName}'),
-                      onTap: () {
-                        unawaited(
-                          HapticsService.instance.trigger(
-                            HapticCue.glassSwitch,
+          child: clampResponsiveTextScale(
+            context: context,
+            maxScale: 1.15,
+            child: Row(
+              children: CoupleSafetyNetSection.values.map((sec) {
+                final selected = _section == sec;
+                final count = _countForSection(
+                  sec,
+                  allEvents: allEvents,
+                  trashEntries: trashEntries,
+                  hiddenPhotos: hiddenPhotos,
+                );
+                final label = count > 0
+                    ? '${_shortSectionLabel(sec)} $count'
+                    : _shortSectionLabel(sec);
+                return Expanded(
+                  child: Padding(
+                    padding: EdgeInsets.only(
+                      right: sec == CoupleSafetyNetSection.values.last
+                          ? 0
+                          : (spec.width < 360 ? 6 : 8),
+                    ),
+                    child: Semantics(
+                      button: true,
+                      selected: selected,
+                      label: '${sec.label}，$count 项',
+                      child: SpringPressable(
+                        key: Key('safety_tab_${sec.keyName}'),
+                        onTap: () {
+                          unawaited(
+                            HapticsService.instance.trigger(
+                              HapticCue.glassSwitch,
+                            ),
+                          );
+                          setState(() => _section = sec);
+                        },
+                        borderRadius: widget.embedded ? 10 : 12,
+                        child: Container(
+                          constraints: const BoxConstraints(minHeight: 44),
+                          alignment: Alignment.center,
+                          padding: const EdgeInsets.symmetric(
+                            horizontal: 4,
+                            vertical: 8,
                           ),
-                        );
-                        setState(() => _section = sec);
-                      },
-                      borderRadius: widget.embedded ? 10 : 12,
-                      child: Container(
-                        constraints: const BoxConstraints(minHeight: 44),
-                        alignment: Alignment.center,
-                        padding: const EdgeInsets.symmetric(
-                          horizontal: 6,
-                          vertical: 8,
-                        ),
-                        decoration: widget.embedded
-                            ? BoxDecoration(
-                                color: selected
-                                    ? widget.theme.accentSoft
-                                    : Colors.transparent,
-                                borderRadius: BorderRadius.circular(10),
-                                border: Border(
-                                  bottom: BorderSide(
+                          decoration: widget.embedded
+                              ? BoxDecoration(
+                                  color: selected
+                                      ? widget.theme.accentSoft
+                                      : Colors.transparent,
+                                  borderRadius: BorderRadius.circular(10),
+                                  border: Border(
+                                    bottom: BorderSide(
+                                      color: selected
+                                          ? widget.theme.accent
+                                          : widget.theme.cardBorderColor,
+                                      width: selected ? 1.8 : 0.6,
+                                    ),
+                                  ),
+                                )
+                              : BoxDecoration(
+                                  color: selected
+                                      ? widget.theme.controlActiveBg
+                                      : widget.theme.cardSurfaceBg,
+                                  borderRadius: BorderRadius.circular(12),
+                                  border: Border.all(
                                     color: selected
-                                        ? widget.theme.accent
+                                        ? Colors.transparent
                                         : widget.theme.cardBorderColor,
-                                    width: selected ? 1.8 : 0.6,
+                                    width: 0.6,
                                   ),
                                 ),
-                              )
-                            : BoxDecoration(
-                                color: selected
-                                    ? widget.theme.controlActiveBg
-                                    : widget.theme.cardSurfaceBg,
-                                borderRadius: BorderRadius.circular(12),
-                                border: Border.all(
-                                  color: selected
-                                      ? Colors.transparent
-                                      : widget.theme.cardBorderColor,
-                                  width: 0.6,
-                                ),
-                              ),
-                        child: Text(
-                          label,
-                          maxLines: 1,
-                          overflow: TextOverflow.ellipsis,
-                          style: ThemeTypography.editorialCaptionStyle(
-                            color: widget.embedded
-                                ? (selected
-                                      ? widget.theme.accent
-                                      : widget.theme.textSecondary)
-                                : (selected
-                                      ? widget.theme.controlActiveFg
-                                      : widget.theme.textPrimary),
-                            fontSize: 12,
-                            fontWeight: selected
-                                ? FontWeight.w600
-                                : FontWeight.w500,
+                          child: Text(
+                            label,
+                            maxLines: 1,
+                            overflow: TextOverflow.ellipsis,
+                            style: ThemeTypography.editorialCaptionStyle(
+                              color: widget.embedded
+                                  ? (selected
+                                        ? widget.theme.accent
+                                        : widget.theme.textSecondary)
+                                  : (selected
+                                        ? widget.theme.controlActiveFg
+                                        : widget.theme.textPrimary),
+                              fontSize: 12,
+                              fontWeight: selected
+                                  ? FontWeight.w600
+                                  : FontWeight.w500,
+                            ),
                           ),
                         ),
                       ),
                     ),
                   ),
-                ),
-              );
-            }).toList(growable: false),
+                );
+              }).toList(growable: false),
+            ),
           ),
         ),
         Expanded(
@@ -844,19 +859,10 @@ class _CoupleActivityFeedPageState extends State<CoupleActivityFeedPage> {
     required List<SyncPhotoRecord> hiddenPhotos,
   }) {
     final double leftPaneWidth = widget.embedded ? 232.0 : 280.0;
-    return Padding(
+    final Widget paneRow = Row(
       key: const Key('activity_feed_tablet_two_pane'),
-      padding: widget.embedded
-          ? const EdgeInsets.fromLTRB(0, 4, 0, 12)
-          : EdgeInsets.fromLTRB(
-              spec.horizontalPadding,
-              8,
-              spec.horizontalPadding,
-              20,
-            ),
-      child: Row(
-        crossAxisAlignment: CrossAxisAlignment.start,
-        children: <Widget>[
+      crossAxisAlignment: CrossAxisAlignment.start,
+      children: <Widget>[
           SizedBox(
             key: const Key('split_left_pane_top'),
             width: leftPaneWidth,
@@ -1002,7 +1008,18 @@ class _CoupleActivityFeedPageState extends State<CoupleActivityFeedPage> {
             ),
           ),
         ],
-      ),
+      );
+    if (widget.embedded) {
+      return Padding(
+        padding: const EdgeInsets.fromLTRB(0, 4, 0, 12),
+        child: paneRow,
+      );
+    }
+    return AppResponsiveStage(
+      spec: spec,
+      topPadding: 8,
+      bottomPadding: 20,
+      child: paneRow,
     );
   }
 
@@ -1047,223 +1064,256 @@ class _CoupleActivityFeedPageState extends State<CoupleActivityFeedPage> {
         filtered.isEmpty &&
         _filter != ActivityFeedFilter.all &&
         allEvents.isNotEmpty;
+    final double hPad = isWidePadding(spec);
 
-    return Column(
-      crossAxisAlignment: CrossAxisAlignment.stretch,
-      children: <Widget>[
-        Padding(
-          padding: EdgeInsets.fromLTRB(
-            isWidePadding(spec),
-            4,
-            isWidePadding(spec),
-            8,
-          ),
-          child: Row(
-            children: <Widget>[
-              Expanded(
-                child: SingleChildScrollView(
-                  scrollDirection: Axis.horizontal,
-                  child: Row(
-                    children: ActivityFeedFilter.values.map((f) {
-                      final selected = _filter == f;
-                      return Padding(
-                        padding: const EdgeInsets.only(right: 8),
-                        child: Semantics(
-                          button: true,
-                          selected: selected,
-                          label: '筛选动态：${f.label}',
-                          child: SpringPressable(
-                            key: Key('activity_filter_${f.keyName}'),
-                            onTap: () {
-                              unawaited(
-                                HapticsService.instance.trigger(
-                                  HapticCue.lightTap,
-                                ),
-                              );
-                              setState(() => _filter = f);
-                            },
-                            borderRadius: 999,
-                            child: ConstrainedBox(
-                              constraints: const BoxConstraints(minHeight: 44),
-                              child: Center(
-                                child: Container(
-                                  padding: const EdgeInsets.symmetric(
-                                    horizontal: 13,
-                                    vertical: 8,
-                                  ),
-                                  decoration: BoxDecoration(
-                                    color: selected
-                                        ? widget.theme.accentSoft
-                                        : widget.theme.cardSurfaceBg,
-                                    borderRadius: BorderRadius.circular(999),
-                                    border: Border.all(
-                                      color: selected
-                                          ? widget.theme.accent
-                                          : widget.theme.cardBorderColor,
-                                      width: selected ? 0.9 : 0.6,
-                                    ),
-                                  ),
-                                  child: Text(
-                                    f.label,
-                                    maxLines: 1,
-                                    overflow: TextOverflow.ellipsis,
-                                    style:
-                                        ThemeTypography.editorialCaptionStyle(
-                                          color: selected
-                                              ? widget.theme.accent
-                                              : widget.theme.textSecondary,
-                                          fontSize: 12.2,
-                                          fontWeight: selected
-                                              ? FontWeight.w600
-                                              : FontWeight.w500,
-                                        ),
-                                  ),
-                                ),
-                              ),
-                            ),
+    Widget buildFilterScrollRow() {
+      return SingleChildScrollView(
+        scrollDirection: Axis.horizontal,
+        child: Row(
+          children: ActivityFeedFilter.values.map((f) {
+            final selected = _filter == f;
+            return Padding(
+              padding: const EdgeInsets.only(right: 8),
+              child: Semantics(
+                button: true,
+                selected: selected,
+                label: '筛选动态：${f.label}',
+                child: SpringPressable(
+                  key: Key('activity_filter_${f.keyName}'),
+                  onTap: () {
+                    unawaited(
+                      HapticsService.instance.trigger(HapticCue.lightTap),
+                    );
+                    setState(() => _filter = f);
+                  },
+                  borderRadius: 999,
+                  child: ConstrainedBox(
+                    constraints: const BoxConstraints(minHeight: 44),
+                    child: Center(
+                      child: Container(
+                        padding: const EdgeInsets.symmetric(
+                          horizontal: 13,
+                          vertical: 8,
+                        ),
+                        decoration: BoxDecoration(
+                          color: selected
+                              ? widget.theme.accentSoft
+                              : widget.theme.cardSurfaceBg,
+                          borderRadius: BorderRadius.circular(999),
+                          border: Border.all(
+                            color: selected
+                                ? widget.theme.accent
+                                : widget.theme.cardBorderColor,
+                            width: selected ? 0.9 : 0.6,
                           ),
                         ),
-                      );
-                    }).toList(growable: false),
+                        child: Text(
+                          f.label,
+                          maxLines: 1,
+                          overflow: TextOverflow.ellipsis,
+                          style: ThemeTypography.editorialCaptionStyle(
+                            color: selected
+                                ? widget.theme.accent
+                                : widget.theme.textSecondary,
+                            fontSize: 12.2,
+                            fontWeight: selected
+                                ? FontWeight.w600
+                                : FontWeight.w500,
+                          ),
+                        ),
+                      ),
+                    ),
                   ),
                 ),
               ),
-              if (widget.embedded && unreadCount > 0) ...<Widget>[
-                const SizedBox(width: 6),
-                Semantics(
-                  button: true,
-                  label: '将全部 $unreadCount 条动态标为已阅',
-                  child: SpringPressable(
-                    key: const Key('activity_mark_all_read_btn'),
-                    onTap: () {
-                      unawaited(
-                        HapticsService.instance.trigger(HapticCue.lightTap),
-                      );
-                      widget.store.markAllActivitiesRead();
-                      GlassToast.show(
-                        context,
-                        '已将 $unreadCount 条动态标为已阅',
-                        theme: widget.theme,
-                        icon: Icons.done_all_rounded,
-                      );
-                    },
-                    borderRadius: 999,
-                    child: Container(
-                      constraints: const BoxConstraints(minHeight: 44),
-                      alignment: Alignment.center,
-                      padding: const EdgeInsets.symmetric(
-                        horizontal: 12,
-                        vertical: 9,
-                      ),
-                      decoration: BoxDecoration(
-                        color: widget.theme.cardSurfaceBg,
-                        borderRadius: BorderRadius.circular(999),
-                        border: Border.all(
-                          color: widget.theme.cardBorderColor,
-                          width: 0.6,
-                        ),
-                      ),
-                      child: Text(
-                        '全部已阅 $unreadCount',
-                        maxLines: 1,
-                        overflow: TextOverflow.ellipsis,
-                        style: ThemeTypography.editorialCaptionStyle(
-                          color: widget.theme.textPrimary,
-                          fontSize: 11.8,
-                          fontWeight: FontWeight.w600,
-                        ),
-                      ),
-                    ),
-                  ),
+            );
+          }).toList(growable: false),
+        ),
+      );
+    }
+
+    Widget buildEmbeddedMarkAllReadBtn() {
+      return clampResponsiveTextScale(
+        context: context,
+        maxScale: 1.15,
+        child: Semantics(
+          button: true,
+          label: '将全部 $unreadCount 条动态标为已阅',
+          child: SpringPressable(
+            key: const Key('activity_mark_all_read_btn'),
+            onTap: () {
+              unawaited(HapticsService.instance.trigger(HapticCue.lightTap));
+              widget.store.markAllActivitiesRead();
+              GlassToast.show(
+                context,
+                '已将 $unreadCount 条动态标为已阅',
+                theme: widget.theme,
+                icon: Icons.done_all_rounded,
+              );
+            },
+            borderRadius: 999,
+            child: Container(
+              constraints: const BoxConstraints(minHeight: 44),
+              alignment: Alignment.center,
+              padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 9),
+              decoration: BoxDecoration(
+                color: widget.theme.cardSurfaceBg,
+                borderRadius: BorderRadius.circular(999),
+                border: Border.all(
+                  color: widget.theme.cardBorderColor,
+                  width: 0.6,
                 ),
-              ],
-            ],
+              ),
+              child: Text(
+                '全部已阅 $unreadCount',
+                maxLines: 1,
+                overflow: TextOverflow.ellipsis,
+                style: ThemeTypography.editorialCaptionStyle(
+                  color: widget.theme.textPrimary,
+                  fontSize: 11.8,
+                  fontWeight: FontWeight.w600,
+                ),
+              ),
+            ),
           ),
         ),
-        Expanded(
-          child: filtered.isEmpty
-              ? Center(
-                  child: SingleChildScrollView(
-                    padding: const EdgeInsets.symmetric(
-                      horizontal: 16,
-                      vertical: 20,
-                    ),
-                    child: Column(
-                      mainAxisSize: MainAxisSize.min,
-                      children: <Widget>[
-                        GalleryEmptyState(
-                          theme: widget.theme,
-                          illustration: GalleryEmptyIllustration.timelineSpark,
-                          title: isFilterEmpty
-                              ? '「${_filter.label}」暂无动态'
-                              : '信箱静谧如初',
-                          subtitle: isFilterEmpty
-                              ? '其他分类下共有 ${allEvents.length} 条记录，点击下方可一键回到全部视图'
-                              : '双方的新照片、交换日记与整理动态会在 5 分钟窗口内智能折叠汇总于此',
+      );
+    }
+
+    return LayoutBuilder(
+      builder: (context, constraints) {
+        final double availW = constraints.maxWidth - hPad * 2;
+        final bool capFeedWidth = availW > 780.0;
+        final bool stackReadBtn =
+            widget.embedded && unreadCount > 0 && availW < 420.0;
+
+        Widget wrapFeedWidth(Widget child) {
+          if (!capFeedWidth) return child;
+          return Align(
+            alignment: Alignment.topCenter,
+            child: ConstrainedBox(
+              constraints: const BoxConstraints(maxWidth: 780.0),
+              child: child,
+            ),
+          );
+        }
+
+        return Column(
+          crossAxisAlignment: CrossAxisAlignment.stretch,
+          children: <Widget>[
+            Padding(
+              padding: EdgeInsets.fromLTRB(hPad, 4, hPad, 8),
+              child: wrapFeedWidth(
+                stackReadBtn
+                    ? Column(
+                        crossAxisAlignment: CrossAxisAlignment.stretch,
+                        children: <Widget>[
+                          buildFilterScrollRow(),
+                          const SizedBox(height: 6),
+                          Align(
+                            alignment: Alignment.centerRight,
+                            child: buildEmbeddedMarkAllReadBtn(),
+                          ),
+                        ],
+                      )
+                    : Row(
+                        children: <Widget>[
+                          Expanded(child: buildFilterScrollRow()),
+                          if (widget.embedded && unreadCount > 0) ...<Widget>[
+                            const SizedBox(width: 8),
+                            buildEmbeddedMarkAllReadBtn(),
+                          ],
+                        ],
+                      ),
+              ),
+            ),
+            Expanded(
+              child: filtered.isEmpty
+                  ? Center(
+                      child: SingleChildScrollView(
+                        padding: const EdgeInsets.symmetric(
+                          horizontal: 16,
+                          vertical: 20,
                         ),
-                        if (isFilterEmpty) ...<Widget>[
-                          const SizedBox(height: 14),
-                          Semantics(
-                            button: true,
-                            label: '查看全部动态',
-                            child: SpringPressable(
-                              key: const Key('activity_filter_reset_all_btn'),
-                              onTap: () {
-                                unawaited(
-                                  HapticsService.instance.trigger(
-                                    HapticCue.lightTap,
+                        child: Column(
+                          mainAxisSize: MainAxisSize.min,
+                          children: <Widget>[
+                            GalleryEmptyState(
+                              theme: widget.theme,
+                              illustration:
+                                  GalleryEmptyIllustration.timelineSpark,
+                              title: isFilterEmpty
+                                  ? '「${_filter.label}」暂无动态'
+                                  : '信箱静谧如初',
+                              subtitle: isFilterEmpty
+                                  ? '其他分类下共有 ${allEvents.length} 条记录，点击下方可一键回到全部视图'
+                                  : '双方的新照片、交换日记与整理动态会在 5 分钟窗口内智能折叠汇总于此',
+                            ),
+                            if (isFilterEmpty) ...<Widget>[
+                              const SizedBox(height: 14),
+                              Semantics(
+                                button: true,
+                                label: '查看全部动态',
+                                child: SpringPressable(
+                                  key: const Key(
+                                    'activity_filter_reset_all_btn',
                                   ),
-                                );
-                                setState(
-                                  () => _filter = ActivityFeedFilter.all,
-                                );
-                              },
-                              borderRadius: 999,
-                              child: Container(
-                                constraints: const BoxConstraints(
-                                  minHeight: 44,
-                                ),
-                                padding: const EdgeInsets.symmetric(
-                                  horizontal: 18,
-                                  vertical: 10,
-                                ),
-                                decoration: BoxDecoration(
-                                  color: widget.theme.controlActiveBg,
-                                  borderRadius: BorderRadius.circular(999),
-                                ),
-                                child: Text(
-                                  '查看全部动态',
-                                  style: ThemeTypography.editorialCaptionStyle(
-                                    color: widget.theme.controlActiveFg,
-                                    fontSize: 12.6,
-                                    fontWeight: FontWeight.w600,
+                                  onTap: () {
+                                    unawaited(
+                                      HapticsService.instance.trigger(
+                                        HapticCue.lightTap,
+                                      ),
+                                    );
+                                    setState(
+                                      () => _filter = ActivityFeedFilter.all,
+                                    );
+                                  },
+                                  borderRadius: 999,
+                                  child: Container(
+                                    constraints: const BoxConstraints(
+                                      minHeight: 44,
+                                    ),
+                                    padding: const EdgeInsets.symmetric(
+                                      horizontal: 18,
+                                      vertical: 10,
+                                    ),
+                                    decoration: BoxDecoration(
+                                      color: widget.theme.controlActiveBg,
+                                      borderRadius: BorderRadius.circular(999),
+                                    ),
+                                    child: Text(
+                                      '查看全部动态',
+                                      style:
+                                          ThemeTypography.editorialCaptionStyle(
+                                            color: widget.theme.controlActiveFg,
+                                            fontSize: 12.6,
+                                            fontWeight: FontWeight.w600,
+                                          ),
+                                    ),
                                   ),
                                 ),
                               ),
-                            ),
-                          ),
-                        ],
-                      ],
+                            ],
+                          ],
+                        ),
+                      ),
+                    )
+                  : ListView.separated(
+                      key: const Key('activity_feed_list'),
+                      padding: EdgeInsets.fromLTRB(hPad, 4, hPad, 28),
+                      itemCount: filtered.length,
+                      separatorBuilder: (_, _) => const SizedBox(height: 12),
+                      itemBuilder: (context, index) => wrapFeedWidth(
+                        _buildAggregatedActivityCard(
+                          filtered[index],
+                          nowMs: nowMs,
+                        ),
+                      ),
                     ),
-                  ),
-                )
-              : ListView.separated(
-                  key: const Key('activity_feed_list'),
-                  padding: EdgeInsets.fromLTRB(
-                    isWidePadding(spec),
-                    4,
-                    isWidePadding(spec),
-                    28,
-                  ),
-                  itemCount: filtered.length,
-                  separatorBuilder: (_, _) => const SizedBox(height: 12),
-                  itemBuilder: (context, index) => _buildAggregatedActivityCard(
-                    filtered[index],
-                    nowMs: nowMs,
-                  ),
-                ),
-        ),
-      ],
+            ),
+          ],
+        );
+      },
     );
   }
 
@@ -1444,8 +1494,14 @@ class _CoupleActivityFeedPageState extends State<CoupleActivityFeedPage> {
     final double hPad = isWidePadding(spec);
     return LayoutBuilder(
       builder: (context, constraints) {
-        final int cols =
-            isWide && (constraints.maxWidth - hPad * 2) >= 620 ? 2 : 1;
+        final double listAvailW = math.max(
+          160.0,
+          constraints.maxWidth - hPad * 2,
+        );
+        final int cols = isWide && listAvailW >= 620 ? 2 : 1;
+        final double cardInnerW = cols == 2
+            ? math.max(120.0, (listAvailW - 12.0) / 2.0 - 28.0)
+            : math.max(120.0, listAvailW - 28.0);
         final int rowCount = cols == 1
             ? entries.length
             : (entries.length + 1) ~/ 2;
@@ -1462,29 +1518,36 @@ class _CoupleActivityFeedPageState extends State<CoupleActivityFeedPage> {
                     return _buildTrashEntryCard(
                       entries[rowIndex],
                       nowMs: nowMs,
+                      cardInnerWidth: cardInnerW,
                     );
                   }
                   final int firstIdx = rowIndex * 2;
                   final int secondIdx = firstIdx + 1;
-                  return Row(
-                    crossAxisAlignment: CrossAxisAlignment.start,
-                    children: <Widget>[
-                      Expanded(
-                        child: _buildTrashEntryCard(
-                          entries[firstIdx],
-                          nowMs: nowMs,
+                  return IntrinsicHeight(
+                    child: Row(
+                      crossAxisAlignment: CrossAxisAlignment.stretch,
+                      children: <Widget>[
+                        Expanded(
+                          child: _buildTrashEntryCard(
+                            entries[firstIdx],
+                            nowMs: nowMs,
+                            stretchHeight: true,
+                            cardInnerWidth: cardInnerW,
+                          ),
                         ),
-                      ),
-                      const SizedBox(width: 12),
-                      Expanded(
-                        child: secondIdx < entries.length
-                            ? _buildTrashEntryCard(
-                                entries[secondIdx],
-                                nowMs: nowMs,
-                              )
-                            : const SizedBox.shrink(),
-                      ),
-                    ],
+                        const SizedBox(width: 12),
+                        Expanded(
+                          child: secondIdx < entries.length
+                              ? _buildTrashEntryCard(
+                                  entries[secondIdx],
+                                  nowMs: nowMs,
+                                  stretchHeight: true,
+                                  cardInnerWidth: cardInnerW,
+                                )
+                              : const SizedBox.shrink(),
+                        ),
+                      ],
+                    ),
                   );
                 },
               ),
@@ -1495,7 +1558,12 @@ class _CoupleActivityFeedPageState extends State<CoupleActivityFeedPage> {
     );
   }
 
-  Widget _buildTrashEntryCard(SharedTrashEntry entry, {required int nowMs}) {
+  Widget _buildTrashEntryCard(
+    SharedTrashEntry entry, {
+    required int nowMs,
+    bool stretchHeight = false,
+    double cardInnerWidth = 320.0,
+  }) {
     final photo = widget.store.mergeEngine.photos[entry.photoId];
     final actor = _memberDisplayName(entry.deletedByMemberId);
     final remainDays = entry.remainingDaysAt(nowMs);
@@ -1612,10 +1680,18 @@ class _CoupleActivityFeedPageState extends State<CoupleActivityFeedPage> {
               ),
             ),
           ],
+          if (stretchHeight) const Spacer(),
           const SizedBox(height: 12),
-          Row(
-            children: <Widget>[
-              Expanded(
+          Builder(
+            builder: (context) {
+              final double textScale = MediaQuery.textScalerOf(
+                context,
+              ).scale(1.0);
+              final bool stackActions =
+                  cardInnerWidth < 276.0 || textScale >= 1.35;
+              final Widget restoreOnlyBtn = clampResponsiveTextScale(
+                context: context,
+                maxScale: 1.2,
                 child: Semantics(
                   button: true,
                   enabled: !isBusy,
@@ -1652,10 +1728,10 @@ class _CoupleActivityFeedPageState extends State<CoupleActivityFeedPage> {
                     ),
                   ),
                 ),
-              ),
-              const SizedBox(width: 8),
-              Expanded(
-                flex: 2,
+              );
+              final Widget rescueLockBtn = clampResponsiveTextScale(
+                context: context,
+                maxScale: 1.2,
                 child: Semantics(
                   button: true,
                   enabled: !isBusy,
@@ -1689,7 +1765,7 @@ class _CoupleActivityFeedPageState extends State<CoupleActivityFeedPage> {
                           const SizedBox(width: 5),
                           Flexible(
                             child: Text(
-                              isBusy ? '救回中…' : '一键救回并设挚爱保护锁',
+                              isBusy ? '救回中…' : '救回并设保护锁',
                               maxLines: 1,
                               overflow: TextOverflow.ellipsis,
                               style: ThemeTypography.editorialCaptionStyle(
@@ -1704,8 +1780,25 @@ class _CoupleActivityFeedPageState extends State<CoupleActivityFeedPage> {
                     ),
                   ),
                 ),
-              ),
-            ],
+              );
+              if (stackActions) {
+                return Column(
+                  crossAxisAlignment: CrossAxisAlignment.stretch,
+                  children: <Widget>[
+                    rescueLockBtn,
+                    const SizedBox(height: 8),
+                    restoreOnlyBtn,
+                  ],
+                );
+              }
+              return Row(
+                children: <Widget>[
+                  Expanded(child: restoreOnlyBtn),
+                  const SizedBox(width: 8),
+                  Expanded(flex: 2, child: rescueLockBtn),
+                ],
+              );
+            },
           ),
           const SizedBox(height: 6),
           Align(
@@ -1769,8 +1862,14 @@ class _CoupleActivityFeedPageState extends State<CoupleActivityFeedPage> {
     final double hPad = isWidePadding(spec);
     return LayoutBuilder(
       builder: (context, constraints) {
-        final int cols =
-            isWide && (constraints.maxWidth - hPad * 2) >= 620 ? 2 : 1;
+        final double listAvailW = math.max(
+          160.0,
+          constraints.maxWidth - hPad * 2,
+        );
+        final int cols = isWide && listAvailW >= 620 ? 2 : 1;
+        final double cardInnerW = cols == 2
+            ? math.max(120.0, (listAvailW - 12.0) / 2.0 - 26.0)
+            : math.max(120.0, listAvailW - 26.0);
         final int rowCount = cols == 1
             ? photos.length
             : (photos.length + 1) ~/ 2;
@@ -1831,23 +1930,34 @@ class _CoupleActivityFeedPageState extends State<CoupleActivityFeedPage> {
                   separatorBuilder: (_, _) => const SizedBox(height: 12),
                   itemBuilder: (context, rowIndex) {
                     if (cols == 1) {
-                      return _buildHiddenPhotoCard(photos[rowIndex]);
+                      return _buildHiddenPhotoCard(
+                        photos[rowIndex],
+                        cardInnerWidth: cardInnerW,
+                      );
                     }
                     final int firstIdx = rowIndex * 2;
                     final int secondIdx = firstIdx + 1;
-                    return Row(
-                      crossAxisAlignment: CrossAxisAlignment.start,
-                      children: <Widget>[
-                        Expanded(
-                          child: _buildHiddenPhotoCard(photos[firstIdx]),
-                        ),
-                        const SizedBox(width: 12),
-                        Expanded(
-                          child: secondIdx < photos.length
-                              ? _buildHiddenPhotoCard(photos[secondIdx])
-                              : const SizedBox.shrink(),
-                        ),
-                      ],
+                    return IntrinsicHeight(
+                      child: Row(
+                        crossAxisAlignment: CrossAxisAlignment.stretch,
+                        children: <Widget>[
+                          Expanded(
+                            child: _buildHiddenPhotoCard(
+                              photos[firstIdx],
+                              cardInnerWidth: cardInnerW,
+                            ),
+                          ),
+                          const SizedBox(width: 12),
+                          Expanded(
+                            child: secondIdx < photos.length
+                                ? _buildHiddenPhotoCard(
+                                    photos[secondIdx],
+                                    cardInnerWidth: cardInnerW,
+                                  )
+                                : const SizedBox.shrink(),
+                          ),
+                        ],
+                      ),
                     );
                   },
                 ),
@@ -1858,93 +1968,119 @@ class _CoupleActivityFeedPageState extends State<CoupleActivityFeedPage> {
     );
   }
 
-  Widget _buildHiddenPhotoCard(SyncPhotoRecord photo) {
+  Widget _buildHiddenPhotoCard(
+    SyncPhotoRecord photo, {
+    double cardInnerWidth = 320.0,
+  }) {
     final bool isBusy = _busyPhotoIds.contains(photo.photoId);
+    final Widget unhideBtn = clampResponsiveTextScale(
+      context: context,
+      maxScale: 1.2,
+      child: Semantics(
+        button: true,
+        enabled: !isBusy,
+        label: '取消隐藏照片',
+        child: SpringPressable(
+          key: Key('unhide_photo_btn_${photo.photoId}'),
+          onTap: isBusy ? null : () => _unhidePhoto(photo),
+          borderRadius: 999,
+          child: Container(
+            constraints: const BoxConstraints(minWidth: 44, minHeight: 44),
+            alignment: Alignment.center,
+            padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 9),
+            decoration: BoxDecoration(
+              color: widget.theme.controlActiveBg.withValues(
+                alpha: isBusy ? 0.55 : 1.0,
+              ),
+              borderRadius: BorderRadius.circular(999),
+            ),
+            child: Text(
+              isBusy ? '恢复中…' : '取消隐藏',
+              maxLines: 1,
+              overflow: TextOverflow.ellipsis,
+              style: ThemeTypography.editorialCaptionStyle(
+                color: widget.theme.controlActiveFg,
+                fontSize: 11.8,
+                fontWeight: FontWeight.w600,
+              ),
+            ),
+          ),
+        ),
+      ),
+    );
+
     return OpticalSurfaceCard(
       key: Key('hidden_photo_card_${photo.photoId}'),
       theme: widget.theme,
       padding: const EdgeInsets.all(13),
-      child: Row(
-        children: <Widget>[
-          Semantics(
-            button: true,
-            label: '已隐藏照片预览',
-            child: SpringPressable(
-              onTap: () => _handleOpenPhotoThumbnail(
-                photo.photoId,
-                isHiddenSection: true,
+      child: Builder(
+        builder: (context) {
+          final double textScale = MediaQuery.textScalerOf(context).scale(1.0);
+          final bool stackUnhide =
+              cardInnerWidth < 280.0 || textScale >= 1.35;
+          final Widget infoRow = Row(
+            children: <Widget>[
+              Semantics(
+                button: true,
+                label: '已隐藏照片预览',
+                child: SpringPressable(
+                  onTap: () => _handleOpenPhotoThumbnail(
+                    photo.photoId,
+                    isHiddenSection: true,
+                  ),
+                  borderRadius: 10,
+                  child: _buildPhotoMiniTile(context, photo.photoId, size: 58),
+                ),
               ),
-              borderRadius: 10,
-              child: _buildPhotoMiniTile(context, photo.photoId, size: 58),
-            ),
-          ),
-          const SizedBox(width: 12),
-          Expanded(
-            child: Column(
-              crossAxisAlignment: CrossAxisAlignment.start,
-              children: <Widget>[
-                Text(
-                  photo.caption.trim().isNotEmpty
-                      ? photo.caption
-                      : '照片 ${photo.photoId}',
-                  maxLines: 1,
-                  overflow: TextOverflow.ellipsis,
-                  style: ThemeTypography.sectionHeadingStyle(
-                    color: widget.theme.textPrimary,
-                    fontSize: 14.2,
-                  ),
+              const SizedBox(width: 12),
+              Expanded(
+                child: Column(
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  children: <Widget>[
+                    Text(
+                      photo.caption.trim().isNotEmpty
+                          ? photo.caption
+                          : '照片 ${photo.photoId}',
+                      maxLines: 1,
+                      overflow: TextOverflow.ellipsis,
+                      style: ThemeTypography.sectionHeadingStyle(
+                        color: widget.theme.textPrimary,
+                        fontSize: 14.2,
+                      ),
+                    ),
+                    const SizedBox(height: 3),
+                    Text(
+                      photo.dateLabel.isNotEmpty
+                          ? '${photo.dateLabel} · 伴侣端正常可见'
+                          : '伴侣端 100% 正常可见',
+                      maxLines: 1,
+                      overflow: TextOverflow.ellipsis,
+                      style: ThemeTypography.editorialCaptionStyle(
+                        color: widget.theme.textSecondary,
+                        fontSize: 11.6,
+                      ),
+                    ),
+                  ],
                 ),
-                const SizedBox(height: 3),
-                Text(
-                  photo.dateLabel.isNotEmpty
-                      ? '${photo.dateLabel} · 伴侣端正常可见'
-                      : '伴侣端 100% 正常可见',
-                  maxLines: 1,
-                  overflow: TextOverflow.ellipsis,
-                  style: ThemeTypography.editorialCaptionStyle(
-                    color: widget.theme.textSecondary,
-                    fontSize: 11.6,
-                  ),
-                ),
+              ),
+              if (!stackUnhide) ...<Widget>[
+                const SizedBox(width: 8),
+                Flexible(flex: 0, child: unhideBtn),
               ],
-            ),
-          ),
-          const SizedBox(width: 8),
-          Semantics(
-            button: true,
-            enabled: !isBusy,
-            label: '取消隐藏照片',
-            child: SpringPressable(
-              key: Key('unhide_photo_btn_${photo.photoId}'),
-              onTap: isBusy ? null : () => _unhidePhoto(photo),
-              borderRadius: 999,
-              child: Container(
-                constraints: const BoxConstraints(minWidth: 44, minHeight: 44),
-                alignment: Alignment.center,
-                padding: const EdgeInsets.symmetric(
-                  horizontal: 12,
-                  vertical: 9,
-                ),
-                decoration: BoxDecoration(
-                  color: widget.theme.controlActiveBg.withValues(
-                    alpha: isBusy ? 0.55 : 1.0,
-                  ),
-                  borderRadius: BorderRadius.circular(999),
-                ),
-                child: Text(
-                  isBusy ? '恢复中…' : '取消隐藏',
-                  maxLines: 1,
-                  overflow: TextOverflow.ellipsis,
-                  style: ThemeTypography.editorialCaptionStyle(
-                    color: widget.theme.controlActiveFg,
-                    fontSize: 11.8,
-                    fontWeight: FontWeight.w600,
-                  ),
-                ),
-              ),
-            ),
-          ),
-        ],
+            ],
+          );
+
+          if (!stackUnhide) return infoRow;
+          return Column(
+            crossAxisAlignment: CrossAxisAlignment.stretch,
+            mainAxisSize: MainAxisSize.min,
+            children: <Widget>[
+              infoRow,
+              const SizedBox(height: 8),
+              Align(alignment: Alignment.centerRight, child: unhideBtn),
+            ],
+          );
+        },
       ),
     );
   }

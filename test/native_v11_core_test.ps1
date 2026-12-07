@@ -1572,12 +1572,36 @@ object V11CoreNativeTest {
                 "save1=$save1Err, load2=$load2, oversize=$oversizeErr, nul=$nulSnapErr",
             )
 
-            // 8.3 SyncBlob 写/读/路径解析 + 路径穿越/暗室拦截 + CAS 内容哈希防投毒 + buildSyncMediaBytes
-            val blobPayload = byteArrayOf(0x52, 0x49, 0x46, 0x46, 0x01, 0x02, 0x03, 0x04)
+            // 8.3 SyncBlob 写/读/路径解析 + 路径穿越/暗室拦截 + 原图 CAS 内容哈希防投毒 + 缩略图魔数校验 + buildSyncMediaBytes
+            val blobPayload = byteArrayOf(
+                0x52, 0x49, 0x46, 0x46,
+                0x10, 0x00, 0x00, 0x00,
+                0x57, 0x45, 0x42, 0x50,
+                0x56, 0x50, 0x38, 0x20,
+            )
             val blobHash = CoupleCryptoEngine.sha256Hex(blobPayload)
+            val originalPhotoSha = "a".repeat(64)
             val (wThumb, wThumbErr) = callV111(
                 "writeSyncBlob",
                 mapOf("blobHash" to blobHash, "tier" to "thumb", "bytes" to blobPayload),
+            )
+            // V11.5 核心回归：tier=thumb 以原图 64-hex 作键写 256px WebP 缩略图必须成功（不再误比原图哈希）
+            val (wThumbByOrigKey, wThumbByOrigKeyErr) = callV111(
+                "writeSyncBlob",
+                mapOf("blobHash" to originalPhotoSha, "tier" to "thumb", "bytes" to blobPayload),
+            )
+            // V11.5 安全守卫：tier=thumb 写非法非图片脏字节必须被拦截；tier=original 哈希不匹配必须被拦截
+            val (_, badThumbMagicErr) = callV111(
+                "writeSyncBlob",
+                mapOf("blobHash" to originalPhotoSha, "tier" to "thumb", "bytes" to "not-an-image-script".toByteArray()),
+            )
+            val (_, badOriginalHashErr) = callV111(
+                "writeSyncBlob",
+                mapOf("blobHash" to originalPhotoSha, "tier" to "original", "bytes" to blobPayload),
+            )
+            val (wOrigValid, wOrigValidErr) = callV111(
+                "writeSyncBlob",
+                mapOf("blobHash" to blobHash, "tier" to "original", "bytes" to blobPayload),
             )
             val (resThumb, resThumbErr) = callV111(
                 "resolveSyncBlobPath",
@@ -1601,9 +1625,15 @@ object V11CoreNativeTest {
             val readBytes = thumbMap?.get("bytes") as? ByteArray
             val resolvedPath = (resThumb as? Map<*, *>)?.get("path") as? String
             assertTrue(
-                "SyncBlob write/resolve/read round-trips under sync_blobs/<tier>/<hash>.bin and blocks traversal/vault/wyv",
+                "SyncBlob write/resolve/read round-trips under sync_blobs/<tier>/<hash>.bin, allows thumb keyed by original SHA, and blocks bad magic/CAS mismatch/traversal/vault",
                 wThumbErr == null &&
                     (wThumb as? Map<*, *>)?.get("bytes") == blobPayload.size &&
+                    wThumbByOrigKeyErr == null &&
+                    (wThumbByOrigKey as? Map<*, *>)?.get("ok") == true &&
+                    badThumbMagicErr?.startsWith("SECURITY_BLOCKED:") == true &&
+                    badOriginalHashErr?.startsWith("SECURITY_BLOCKED:") == true &&
+                    wOrigValidErr == null &&
+                    (wOrigValid as? Map<*, *>)?.get("ok") == true &&
                     resThumbErr == null &&
                     (resThumb as? Map<*, *>)?.get("exists") == true &&
                     resolvedPath?.replace('\\', '/')?.endsWith("/sync_blobs/thumb/$blobHash.bin") == true &&
@@ -1618,8 +1648,41 @@ object V11CoreNativeTest {
                     travHashErr?.startsWith("SECURITY_BLOCKED:") == true &&
                     vaultHashBlobErr?.startsWith("SECURITY_BLOCKED:") == true &&
                     wyvHashErr?.startsWith("SECURITY_BLOCKED:") == true,
-                "path=$resolvedPath, badTier=$badTierErr, travHash=$travHashErr, vaultHash=$vaultHashBlobErr",
+                "path=$resolvedPath, thumbByOrigErr=$wThumbByOrigKeyErr, badThumbMagic=$badThumbMagicErr, badOrigHash=$badOriginalHashErr, badTier=$badTierErr",
             )
+
+            // V11.5: 语音/胶囊逻辑键规范 64-hex 派生 + WebDAV 分层槽位互不覆盖
+            val derivedPhotoKey = CoupleCryptoEngine.deriveLogicalBlobSha256(originalPhotoSha)
+            val derivedVoiceKey = CoupleCryptoEngine.deriveLogicalBlobSha256("voice_20261207_01.m4a")
+            val derivedCapsuleKey = CoupleCryptoEngine.deriveLogicalBlobSha256("capsule:cap_1001")
+            val chunkKey32 = ByteArray(32) { (it + 7).toByte() }
+            val voicePlain = "voice-bytes-test".toByteArray()
+            val voiceEnc = CoupleCryptoEngine.encryptChunk(chunkKey32, derivedVoiceKey, 0, voicePlain)
+            val voiceDec = CoupleCryptoEngine.decryptChunk(chunkKey32, derivedVoiceKey, 0, voiceEnc)
+            val thumbSlot = CoupleSyncChannelSpec.resolveWebDavBlobStorageSlotSha(originalPhotoSha, "thumbnail")
+            val origSlot = CoupleSyncChannelSpec.resolveWebDavBlobStorageSlotSha(originalPhotoSha, "original")
+            val voiceSlot = CoupleSyncChannelSpec.resolveWebDavBlobStorageSlotSha("voice_20261207_01.m4a", "voice_note")
+            val parsedThumbRel = CoupleSyncChannelSpec.parseWebDavBlobRelativePath("blobs/thumb/$originalPhotoSha.enc")
+            val parsedOrigRel = CoupleSyncChannelSpec.parseWebDavBlobRelativePath("blobs/original/$originalPhotoSha.enc")
+            assertTrue(
+                "V11.5 logical blob keys derive deterministic 64-hex and WebDAV thumb/original/voice slots are isolated",
+                derivedPhotoKey == originalPhotoSha &&
+                    derivedVoiceKey.length == 64 &&
+                    derivedCapsuleKey.length == 64 &&
+                    derivedVoiceKey != derivedCapsuleKey &&
+                    voiceDec.contentEquals(voicePlain) &&
+                    thumbSlot.length == 64 &&
+                    origSlot == originalPhotoSha &&
+                    thumbSlot != origSlot &&
+                    voiceSlot.length == 64 &&
+                    voiceSlot != thumbSlot &&
+                    parsedThumbRel == (originalPhotoSha to "thumb") &&
+                    parsedOrigRel == (originalPhotoSha to "original"),
+                "thumbSlot=$thumbSlot, origSlot=$origSlot, parsedThumb=$parsedThumbRel",
+            )
+            assertThrows("deriveLogicalBlobSha256 blocks vault logical key") {
+                CoupleCryptoEngine.deriveLogicalBlobSha256("vault/secret.m4a")
+            }
 
             // buildSyncMediaBytes：放行沙盒内 original/voice，硬拒 private_vault / .wyv / 路径穿越 / 沙盒外文件
             val photosDir = File(v111Ctx.filesDir, "user_photos").apply { mkdirs() }

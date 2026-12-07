@@ -1117,7 +1117,7 @@ void main() {
       expect(pull2.isOk, isTrue);
       expect(pull2.envelopes, isEmpty);
 
-      // 上传与下载密文块（blobs/<sha256>.enc）
+      // 上传与下载密文块（分层路径：blobs/thumb/<sha256>.enc 与 blobs/original/<sha256>.enc 互不覆盖）
       final blobBytes = _makeEncryptedBlob('dav-thumb-01', length: 200);
       final sha = SyncCryptoHelper.digestHex('dav-thumb-01');
       final up = await transport.uploadBlob(
@@ -1126,7 +1126,7 @@ void main() {
         encryptedBytes: blobBytes,
       );
       expect(up.ok, isTrue);
-      expect(remoteStorage.containsKey('blobs/$sha.enc'), isTrue);
+      expect(remoteStorage.containsKey('blobs/thumb/$sha.enc'), isTrue);
 
       final down = await transport.downloadBlob(
         blobHash: sha,
@@ -1151,7 +1151,10 @@ void main() {
       );
 
       expect(await transport.checkHealth(), isTrue);
-      expect(await transport.deleteRemoteEncrypted('blobs/$sha.enc'), isTrue);
+      expect(
+        await transport.deleteRemoteEncrypted('blobs/thumb/$sha.enc'),
+        isTrue,
+      );
       expect(await transport.deleteRemoteEncrypted('../vault/x.enc'), isFalse);
       await transport.clearSavedConfig();
       expect(

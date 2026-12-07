@@ -16,6 +16,7 @@ import '../../theme/app_window_spec.dart';
 import '../../theme/theme_typography.dart';
 import '../../utils/image_providers.dart';
 import '../../utils/lunar_calendar.dart';
+import '../../widgets/app_responsive_stage.dart';
 import '../../widgets/elastic_photo_accordion.dart';
 import '../../widgets/gallery_modal_sheet.dart';
 import '../../widgets/gallery_page_route.dart';
@@ -758,11 +759,12 @@ class _HomeMomentsTabState extends State<HomeMomentsTab> {
       );
     }
 
-    Widget buildTabletCountdownStrip() {
+    Widget buildTabletCountdownStrip({required double rightPaneWidth}) {
       final sealed = rituals?.sealedTimeCapsules ?? const <TimeCapsuleEntry>[];
       final int readyCapsules = sealed.where((c) => c.isDueAt(now)).length;
       final int sealedCapsules = sealed.length - readyCapsules;
       final int totalFrames = allEntries.length;
+      final bool useTwoByTwoMetrics = rightPaneWidth < 430.0;
       return OpticalSurfaceCard(
         key: const Key('moments_tablet_countdown_card'),
         theme: theme,
@@ -850,41 +852,97 @@ class _HomeMomentsTabState extends State<HomeMomentsTab> {
               ],
             ),
             const SizedBox(height: 12),
-            Row(
-              children: <Widget>[
-                Expanded(
-                  child: _TabletMomentsMetricChip(
-                    theme: theme,
-                    label: '本月瞬间',
-                    value: '$monthPhotoFrameCount 帧',
+            if (useTwoByTwoMetrics)
+              Column(
+                key: const Key('moments_tablet_metrics_2x2'),
+                crossAxisAlignment: CrossAxisAlignment.stretch,
+                children: <Widget>[
+                  IntrinsicHeight(
+                    child: Row(
+                      crossAxisAlignment: CrossAxisAlignment.stretch,
+                      children: <Widget>[
+                        Expanded(
+                          child: _TabletMomentsMetricChip(
+                            theme: theme,
+                            label: '本月瞬间',
+                            value: '$monthPhotoFrameCount 帧',
+                          ),
+                        ),
+                        const SizedBox(width: 8),
+                        Expanded(
+                          child: _TabletMomentsMetricChip(
+                            theme: theme,
+                            label: '纪念日',
+                            value: '${store.anniversaries.length} 个',
+                          ),
+                        ),
+                      ],
+                    ),
                   ),
-                ),
-                const SizedBox(width: 8),
-                Expanded(
-                  child: _TabletMomentsMetricChip(
-                    theme: theme,
-                    label: '纪念日',
-                    value: '${store.anniversaries.length} 个',
+                  const SizedBox(height: 8),
+                  IntrinsicHeight(
+                    child: Row(
+                      crossAxisAlignment: CrossAxisAlignment.stretch,
+                      children: <Widget>[
+                        Expanded(
+                          child: _TabletMomentsMetricChip(
+                            theme: theme,
+                            label: '百事志',
+                            value: '$doneBucket / $totalBucket',
+                          ),
+                        ),
+                        const SizedBox(width: 8),
+                        Expanded(
+                          child: _TabletMomentsMetricChip(
+                            theme: theme,
+                            label: '点亮城市',
+                            value: '$litCityCount 城',
+                          ),
+                        ),
+                      ],
+                    ),
                   ),
+                ],
+              )
+            else
+              IntrinsicHeight(
+                child: Row(
+                  crossAxisAlignment: CrossAxisAlignment.stretch,
+                  children: <Widget>[
+                    Expanded(
+                      child: _TabletMomentsMetricChip(
+                        theme: theme,
+                        label: '本月瞬间',
+                        value: '$monthPhotoFrameCount 帧',
+                      ),
+                    ),
+                    const SizedBox(width: 8),
+                    Expanded(
+                      child: _TabletMomentsMetricChip(
+                        theme: theme,
+                        label: '纪念日',
+                        value: '${store.anniversaries.length} 个',
+                      ),
+                    ),
+                    const SizedBox(width: 8),
+                    Expanded(
+                      child: _TabletMomentsMetricChip(
+                        theme: theme,
+                        label: '百事志',
+                        value: '$doneBucket / $totalBucket',
+                      ),
+                    ),
+                    const SizedBox(width: 8),
+                    Expanded(
+                      child: _TabletMomentsMetricChip(
+                        theme: theme,
+                        label: '点亮城市',
+                        value: '$litCityCount 城',
+                      ),
+                    ),
+                  ],
                 ),
-                const SizedBox(width: 8),
-                Expanded(
-                  child: _TabletMomentsMetricChip(
-                    theme: theme,
-                    label: '百事志',
-                    value: '$doneBucket / $totalBucket',
-                  ),
-                ),
-                const SizedBox(width: 8),
-                Expanded(
-                  child: _TabletMomentsMetricChip(
-                    theme: theme,
-                    label: '点亮城市',
-                    value: '$litCityCount 城',
-                  ),
-                ),
-              ],
-            ),
+              ),
           ],
         ),
       );
@@ -1066,61 +1124,85 @@ class _HomeMomentsTabState extends State<HomeMomentsTab> {
                     parent: AlwaysScrollableScrollPhysics(),
                   ),
                   slivers: <Widget>[
-                    SliverToBoxAdapter(child: headerRow),
-                    SliverToBoxAdapter(
-                      child: Padding(
+                    buildResponsiveStageSliver(
+                      spec: windowSpec,
+                      horizontalPadding: 0.0,
+                      child: headerRow,
+                    ),
+                    buildResponsiveStageSliver(
+                      spec: windowSpec,
+                      horizontalPadding: hPad,
+                      topPadding: 2.0,
+                      child: Row(
                         key: const Key('moments_tablet_landscape_split'),
-                        padding: EdgeInsets.fromLTRB(hPad, 2, hPad, 0),
-                        child: Row(
-                          crossAxisAlignment: CrossAxisAlignment.start,
-                          children: <Widget>[
-                            Expanded(
-                              flex: 45,
-                              child: _buildJournalCalendarCard(
-                                context: context,
-                                theme: theme,
-                                screenWidth: leftPaneWidth,
-                                dpr: dpr,
-                                weekDays: weekDays,
-                                entriesByDate: entriesByDate,
-                                visibleAnniversaries: visibleAnniversaries,
-                                selectedKey: selectedKey,
-                                selectedDayEntries: selectedDayEntries,
-                                selectedDayAnniversaries:
-                                    selectedDayAnniversaries,
-                                selectedDayCapsules: selectedDayCapsules,
-                                monthPhotoDayCount: monthPhotoDayCount,
-                                monthPhotoFrameCount: monthPhotoFrameCount,
-                                weekPhotoDayCount: weekPhotoDayCount,
-                                latestPhotoDate: latestPhotoDate,
-                              ),
-                            ),
-                            const SizedBox(width: 22),
-                            Expanded(
-                              flex: 55,
-                              child: Column(
-                                crossAxisAlignment: CrossAxisAlignment.stretch,
-                                children: <Widget>[
-                                  buildTabletCountdownStrip(),
+                        crossAxisAlignment: CrossAxisAlignment.start,
+                        children: <Widget>[
+                          Expanded(
+                            flex: 45,
+                            child: Column(
+                              crossAxisAlignment: CrossAxisAlignment.stretch,
+                              mainAxisSize: MainAxisSize.min,
+                              children: <Widget>[
+                                _buildJournalCalendarCard(
+                                  context: context,
+                                  theme: theme,
+                                  screenWidth: leftPaneWidth,
+                                  dpr: dpr,
+                                  weekDays: weekDays,
+                                  entriesByDate: entriesByDate,
+                                  visibleAnniversaries: visibleAnniversaries,
+                                  selectedKey: selectedKey,
+                                  selectedDayEntries: selectedDayEntries,
+                                  selectedDayAnniversaries:
+                                      selectedDayAnniversaries,
+                                  selectedDayCapsules: selectedDayCapsules,
+                                  monthPhotoDayCount: monthPhotoDayCount,
+                                  monthPhotoFrameCount: monthPhotoFrameCount,
+                                  weekPhotoDayCount: weekPhotoDayCount,
+                                  latestPhotoDate: latestPhotoDate,
+                                ),
+                                if (!_calendarExpanded) ...<Widget>[
                                   const SizedBox(height: 12),
-                                  ?tabletCoupleFeedSlot,
-                                  if (onThisDayEntries.isNotEmpty) ...<Widget>[
-                                    _buildOnThisDayQuietCard(
-                                      context: context,
-                                      theme: theme,
-                                      entries: onThisDayEntries,
-                                      now: now,
-                                      screenWidth: rightPaneWidth,
-                                      dpr: dpr,
-                                    ),
-                                    const SizedBox(height: 12),
-                                  ],
-                                  buildSixEntryGrid(columns: rightColumns),
+                                  _buildTabletCollapsedHighlightsCard(
+                                    context: context,
+                                    theme: theme,
+                                    allEntries: allEntries,
+                                    selectedDayEntries: selectedDayEntries,
+                                    leftPaneWidth: leftPaneWidth,
+                                    dpr: dpr,
+                                    latestPhotoDate: latestPhotoDate,
+                                  ),
                                 ],
-                              ),
+                              ],
                             ),
-                          ],
-                        ),
+                          ),
+                          const SizedBox(width: 22),
+                          Expanded(
+                            flex: 55,
+                            child: Column(
+                              crossAxisAlignment: CrossAxisAlignment.stretch,
+                              children: <Widget>[
+                                buildTabletCountdownStrip(
+                                  rightPaneWidth: rightPaneWidth,
+                                ),
+                                const SizedBox(height: 12),
+                                ?tabletCoupleFeedSlot,
+                                if (onThisDayEntries.isNotEmpty) ...<Widget>[
+                                  _buildOnThisDayQuietCard(
+                                    context: context,
+                                    theme: theme,
+                                    entries: onThisDayEntries,
+                                    now: now,
+                                    screenWidth: rightPaneWidth,
+                                    dpr: dpr,
+                                  ),
+                                  const SizedBox(height: 12),
+                                ],
+                                buildSixEntryGrid(columns: rightColumns),
+                              ],
+                            ),
+                          ),
+                        ],
                       ),
                     ),
                     SliverToBoxAdapter(
@@ -1233,27 +1315,33 @@ class _HomeMomentsTabState extends State<HomeMomentsTab> {
                 ),
               )
             else ...<Widget>[
-              // 2. 中部：2×2 极净纯色四宫格轻卡（手机竖屏 100% 保持原样）
+              // 2. 中部：2×2 极净纯色四宫格轻卡（补齐 IntrinsicHeight + stretch 保证同行卡片严格等高）
               SliverToBoxAdapter(
                 child: constrainStage(
                   Padding(
                     padding: EdgeInsets.fromLTRB(hPad, 0, hPad, 12),
                     child: Column(
                       children: <Widget>[
-                        Row(
-                          children: <Widget>[
-                            Expanded(child: bucketTile),
-                            const SizedBox(width: 10),
-                            Expanded(child: footprintTile),
-                          ],
+                        IntrinsicHeight(
+                          child: Row(
+                            crossAxisAlignment: CrossAxisAlignment.stretch,
+                            children: <Widget>[
+                              Expanded(child: bucketTile),
+                              const SizedBox(width: 10),
+                              Expanded(child: footprintTile),
+                            ],
+                          ),
                         ),
                         const SizedBox(height: 10),
-                        Row(
-                          children: <Widget>[
-                            Expanded(child: capsuleTile),
-                            const SizedBox(width: 10),
-                            Expanded(child: theaterTile),
-                          ],
+                        IntrinsicHeight(
+                          child: Row(
+                            crossAxisAlignment: CrossAxisAlignment.stretch,
+                            children: <Widget>[
+                              Expanded(child: capsuleTile),
+                              const SizedBox(width: 10),
+                              Expanded(child: theaterTile),
+                            ],
+                          ),
                         ),
                       ],
                     ),
@@ -1459,6 +1547,146 @@ class _HomeMomentsTabState extends State<HomeMomentsTab> {
           ],
           ),
         ),
+      ),
+    );
+  }
+
+  /// 平板横屏左栏折叠月历为周历时，下方自动补呈轻精选画册卡，消除 550dp 空洞。
+  Widget _buildTabletCollapsedHighlightsCard({
+    required BuildContext context,
+    required AdaptivePhotoTheme theme,
+    required List<LibraryPhotoEntry> allEntries,
+    required List<LibraryPhotoEntry> selectedDayEntries,
+    required double leftPaneWidth,
+    required double dpr,
+    required DateTime? latestPhotoDate,
+  }) {
+    final List<LibraryPhotoEntry> sourceEntries =
+        selectedDayEntries.length >= 3
+            ? selectedDayEntries
+            : allEntries;
+    final List<LibraryPhotoEntry> highlights = sourceEntries
+        .take(6)
+        .toList(growable: false);
+    final String heading = selectedDayEntries.length >= 3
+        ? '当日光影精选'
+        : '近期光影精选';
+
+    return OpticalSurfaceCard(
+      key: const Key('moments_tablet_collapsed_highlights_card'),
+      theme: theme,
+      borderRadius: theme.cardRadius,
+      color: theme.cardSurfaceBg,
+      compact: true,
+      padding: const EdgeInsets.fromLTRB(16, 14, 16, 14),
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.stretch,
+        mainAxisSize: MainAxisSize.min,
+        children: <Widget>[
+          Row(
+            children: <Widget>[
+              Expanded(
+                child: Text(
+                  heading,
+                  maxLines: 1,
+                  overflow: TextOverflow.ellipsis,
+                  style: ThemeTypography.sectionHeadingStyle(
+                    color: theme.textPrimary,
+                    fontSize: 14.5,
+                    fontWeight: FontWeight.w600,
+                  ),
+                ),
+              ),
+              const SizedBox(width: 8),
+              SpringPressable(
+                onTap: _toggleCalendarExpanded,
+                borderRadius: 999,
+                rippleColor: theme.accent,
+                child: Padding(
+                  padding: const EdgeInsets.symmetric(
+                    horizontal: 8,
+                    vertical: 4,
+                  ),
+                  child: Text(
+                    '展开月历',
+                    style: ThemeTypography.metaStyle(
+                      color: theme.accent,
+                      fontSize: 11.5,
+                      fontWeight: FontWeight.w600,
+                    ),
+                  ),
+                ),
+              ),
+            ],
+          ),
+          const SizedBox(height: 10),
+          if (highlights.isEmpty)
+            Padding(
+              padding: const EdgeInsets.symmetric(vertical: 18),
+              child: Text(
+                latestPhotoDate != null
+                    ? '周历模式下可随时展开完整月历，回顾每一天珍藏'
+                    : '导入第一组照片后，这里会自动呈现精选瞬间',
+                textAlign: TextAlign.center,
+                style: ThemeTypography.metaStyle(
+                  color: theme.textSecondary,
+                  fontSize: 12.0,
+                ),
+              ),
+            )
+          else
+            Column(
+              children: <Widget>[
+                for (int row = 0; row < (highlights.length + 2) ~/ 3; row++) ...<Widget>[
+                  if (row > 0) const SizedBox(height: 6),
+                  Row(
+                    children: <Widget>[
+                      for (int col = 0; col < 3; col++) ...<Widget>[
+                        if (col > 0) const SizedBox(width: 6),
+                        Expanded(
+                          child: () {
+                            final int idx = row * 3 + col;
+                            if (idx >= highlights.length) {
+                              return const SizedBox.shrink();
+                            }
+                            final entry = highlights[idx];
+                            return GestureDetector(
+                              onTap: () {
+                                V3HapticsBridge.trigger('light_tap');
+                                widget.onOpenPhotoEntries(sourceEntries, idx);
+                              },
+                              child: ClipRRect(
+                                borderRadius: BorderRadius.circular(10),
+                                child: AspectRatio(
+                                  aspectRatio: 1.0,
+                                  child: Image(
+                                    image: PhotoImageProviders.stillForTier(
+                                      entry.photo.assetPath,
+                                      tier: PhotoDecodeTier.microGrid,
+                                      logicalScreenWidth: leftPaneWidth / 3,
+                                      devicePixelRatio: dpr,
+                                      isAnimated: entry.photo.isAnimatedImage,
+                                      sha256: entry.photo.sha256,
+                                    ),
+                                    fit: BoxFit.cover,
+                                    alignment: entry.photo.smartAlignment,
+                                    gaplessPlayback: true,
+                                    errorBuilder: (_, _, _) => ColoredBox(
+                                      color: theme.surfaceSecondary,
+                                    ),
+                                  ),
+                                ),
+                              ),
+                            );
+                          }(),
+                        ),
+                      ],
+                    ],
+                  ),
+                ],
+              ],
+            ),
+        ],
       ),
     );
   }

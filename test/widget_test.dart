@@ -473,8 +473,18 @@ void main() {
     await pumpFrames(tester, 500);
     expect(find.byType(PhotoViewerPage), findsOneWidget);
 
-    // 1. 轻点上方空白区域直接关闭返回 AlbumPage
+    // 1. V11.5 极净手势契约：轻点上方留白仅切换纯净模式绝不误退看图页，再点恢复，点返回钮退出
     await tester.tapAt(const Offset(195, 110));
+    await pumpFrames(tester, 450);
+    expect(find.byType(PhotoViewerPage), findsOneWidget);
+    expect(find.byKey(const Key('viewer_orientation_lock_btn')), findsNothing);
+
+    await tester.tapAt(const Offset(195, 110));
+    await pumpFrames(tester, 450);
+    expect(find.byType(PhotoViewerPage), findsOneWidget);
+    expect(find.byKey(const Key('viewer_orientation_lock_btn')), findsOneWidget);
+
+    await tester.tap(find.byTooltip('返回'));
     await pumpFrames(tester, 750);
     expect(find.byType(PhotoViewerPage), findsNothing);
     expect(find.byType(AlbumPage), findsOneWidget);
@@ -488,7 +498,8 @@ void main() {
     await pumpFrames(tester, 450);
     expect(find.byType(PhotoViewerPage), findsNothing);
 
-    // 3. 再次点开照片，验证正面双击点赞（不放大、不误关闭）、上滑 3D 翻面写悄悄话、导出预览及从上往下拉翻回正面
+    // 3. 再次点开照片，验证用户拍板 A1：移除 ✨ N 无限计数钮，底栏唯一实心红心二态收藏开关，
+    //    并验证上滑 3D 翻面写悄悄话、导出预览及从上往下拉翻回正面
     await tester.tap(find.byType(Image).at(1));
     await pumpFrames(tester, 500);
     expect(find.byType(PhotoViewerPage), findsOneWidget);
@@ -496,15 +507,35 @@ void main() {
     final initialHearts = seasideAlbum.photos.first.initialHearts;
     expect(
       find.bySemanticsLabel('点亮心动微光，当前 $initialHearts 次'),
+      findsNothing,
+    );
+    final favHeartBtn = find.byKey(const Key('viewer_dual_favorite_heart_btn'));
+    expect(favHeartBtn, findsOneWidget);
+    expect(
+      find.descendant(
+        of: favHeartBtn,
+        matching: find.byIcon(Icons.favorite_border_rounded),
+      ),
       findsOneWidget,
     );
-    await tester.tapAt(const Offset(195, 422));
-    await tester.pump(const Duration(milliseconds: 60));
-    await tester.tapAt(const Offset(195, 422));
-    await pumpFrames(tester, 500);
-    expect(find.byType(PhotoViewerPage), findsOneWidget);
+
+    await tester.tap(favHeartBtn);
+    await pumpFrames(tester, 300);
+    final filledHeart = tester.widget<Icon>(
+      find.descendant(
+        of: favHeartBtn,
+        matching: find.byIcon(Icons.favorite_rounded),
+      ),
+    );
+    expect(filledHeart.color, const Color(0xFFE05263));
+
+    await tester.tap(favHeartBtn);
+    await pumpFrames(tester, 300);
     expect(
-      find.bySemanticsLabel('点亮心动微光，当前 ${initialHearts + 1} 次'),
+      find.descendant(
+        of: favHeartBtn,
+        matching: find.byIcon(Icons.favorite_border_rounded),
+      ),
       findsOneWidget,
     );
 

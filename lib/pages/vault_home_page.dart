@@ -21,6 +21,7 @@ import '../theme/app_window_spec.dart';
 import '../theme/gallery_theme_pack.dart';
 import '../theme/theme_typography.dart';
 import '../utils/vault_image_provider.dart';
+import '../widgets/app_responsive_stage.dart';
 import '../widgets/framed_photo_shell.dart';
 import '../widgets/gallery_back_button.dart';
 import '../widgets/gallery_modal_sheet.dart';
@@ -45,6 +46,7 @@ class VaultHomePage extends StatefulWidget {
     this.vaultStore,
     this.gravityZListenable,
     this.faceDownHoldDuration = const Duration(milliseconds: 400),
+    this.promptBiometricAfterSetup = false,
   });
 
   final AlbumLibraryStore libraryStore;
@@ -56,6 +58,9 @@ class VaultHomePage extends StatefulWidget {
 
   /// 扣桌翻转触发无声锁定的最小持续时长（默认 400ms）。
   final Duration faceDownHoldDuration;
+
+  /// 首次设密刚完成进入暗室时，轻弹一次指纹 / 面容快速解锁确认条。
+  final bool promptBiometricAfterSetup;
 
   @override
   State<VaultHomePage> createState() => _VaultHomePageState();
@@ -71,6 +76,8 @@ class _VaultHomePageState extends State<VaultHomePage> {
   bool _isSelecting = false;
   bool _actionBusy = false;
   bool _resumingTransfers = false;
+  bool _dismissedBiometricPrompt = false;
+  bool _enablingBiometricPrompt = false;
   _VaultMediaFilter _mediaFilter = _VaultMediaFilter.all;
   final Set<String> _selectedIds = <String>{};
 
@@ -385,7 +392,7 @@ class _VaultHomePageState extends State<VaultHomePage> {
   ) {
     final radius = theme.pack.photoRadius.clamp(10.0, 16.0);
     return Padding(
-      padding: const EdgeInsets.fromLTRB(12, 2, 12, 8),
+      padding: const EdgeInsets.fromLTRB(0, 2, 0, 8),
       child: Semantics(
         button: true,
         label: '有未完成的迁移正在处理，点击继续',
@@ -669,6 +676,166 @@ class _VaultHomePageState extends State<VaultHomePage> {
     );
   }
 
+  Future<void> _enableBiometricFromQuickPrompt(
+    VaultStore store,
+    AdaptivePhotoTheme theme,
+  ) async {
+    if (_enablingBiometricPrompt) return;
+    V3HapticsBridge.trigger('light_tap');
+    setState(() => _enablingBiometricPrompt = true);
+    try {
+      final status = await store.setBiometricEnabled(true);
+      if (!mounted) return;
+      setState(() {
+        _enablingBiometricPrompt = false;
+        if (status.biometricEnabled) {
+          _dismissedBiometricPrompt = true;
+        }
+      });
+      if (status.biometricEnabled) {
+        V3HapticsBridge.trigger('glass_switch');
+        GlassToast.show(
+          context,
+          '已开启指纹 / 面容快速解锁',
+          theme: theme,
+          icon: Icons.fingerprint_rounded,
+        );
+      }
+    } on VaultException catch (error) {
+      if (!mounted) return;
+      setState(() => _enablingBiometricPrompt = false);
+      if (!error.isBiometricCancelled) {
+        GlassToast.show(
+          context,
+          DiagnosticLogService.describeStructuredError(error.code),
+          theme: theme,
+          icon: Icons.error_outline_rounded,
+        );
+      }
+    } catch (_) {
+      if (!mounted) return;
+      setState(() => _enablingBiometricPrompt = false);
+    }
+  }
+
+  Widget _buildBiometricQuickPromptCard(
+    VaultStore store,
+    AdaptivePhotoTheme theme,
+  ) {
+    final pack = theme.pack;
+    return Padding(
+      padding: const EdgeInsets.only(bottom: 10),
+      child: OpticalSurfaceCard(
+        key: const Key('vault_biometric_quick_prompt_card'),
+        theme: theme,
+        color: theme.cardSurfaceBg,
+        borderRadius: math.min(18.0, pack.cardRadius),
+        compact: true,
+        padding: const EdgeInsets.fromLTRB(14, 10, 10, 10),
+        child: Row(
+          children: <Widget>[
+            Container(
+              width: 34,
+              height: 34,
+              decoration: BoxDecoration(
+                shape: BoxShape.circle,
+                color: theme.accentSoft,
+              ),
+              child: Icon(
+                Icons.fingerprint_rounded,
+                size: 18,
+                color: theme.accent,
+              ),
+            ),
+            const SizedBox(width: 10),
+            Expanded(
+              child: Column(
+                crossAxisAlignment: CrossAxisAlignment.start,
+                mainAxisSize: MainAxisSize.min,
+                children: <Widget>[
+                  Text(
+                    '开启指纹 / 面容快速解锁',
+                    maxLines: 1,
+                    overflow: TextOverflow.ellipsis,
+                    style: ThemeTypography.bodyStyle(
+                      color: theme.textPrimary,
+                      fontSize: 13.2,
+                      fontWeight: FontWeight.w500,
+                    ),
+                  ),
+                  Text(
+                    '下次进入暗室一碰即开，免输密码',
+                    maxLines: 1,
+                    overflow: TextOverflow.ellipsis,
+                    style: ThemeTypography.metaStyle(
+                      color: theme.textSecondary,
+                      fontSize: 11.4,
+                    ),
+                  ),
+                ],
+              ),
+            ),
+            const SizedBox(width: 8),
+            SpringPressable(
+              key: const Key('vault_biometric_quick_enable_btn'),
+              onTap: _enablingBiometricPrompt
+                  ? null
+                  : () => unawaited(
+                      _enableBiometricFromQuickPrompt(store, theme),
+                    ),
+              borderRadius: 999,
+              rippleColor: theme.accent,
+              child: Container(
+                constraints: const BoxConstraints(minHeight: 34),
+                padding: const EdgeInsets.symmetric(
+                  horizontal: 12,
+                  vertical: 6,
+                ),
+                decoration: BoxDecoration(
+                  borderRadius: BorderRadius.circular(999),
+                  color: theme.controlActiveBg,
+                ),
+                alignment: Alignment.center,
+                child: Text(
+                  _enablingBiometricPrompt ? '开启中…' : '开启',
+                  style: ThemeTypography.metaStyle(
+                    color: theme.controlActiveFg,
+                    fontSize: 11.8,
+                    fontWeight: FontWeight.w600,
+                  ),
+                ),
+              ),
+            ),
+            const SizedBox(width: 4),
+            Semantics(
+              button: true,
+              label: '暂不开启指纹解锁',
+              child: SpringPressable(
+                key: const Key('vault_biometric_quick_skip_btn'),
+                onTap: _enablingBiometricPrompt
+                    ? null
+                    : () => setState(() => _dismissedBiometricPrompt = true),
+                borderRadius: 999,
+                rippleColor: theme.accent,
+                child: SizedBox(
+                  width: 34,
+                  height: 34,
+                  child: Center(
+                    child: Icon(
+                      Icons.close_rounded,
+                      size: 16,
+                      color: theme.textSecondary,
+                    ),
+                  ),
+                ),
+              ),
+            ),
+          ],
+        ),
+      ),
+    );
+  }
+
   Widget _buildIconCircleButton({
     required Key buttonKey,
     required IconData icon,
@@ -676,6 +843,7 @@ class _VaultHomePageState extends State<VaultHomePage> {
     required AdaptivePhotoTheme theme,
     required VoidCallback? onTap,
     bool highlight = false,
+    double hitSize = 44.0,
   }) {
     return Tooltip(
       message: semanticLabel,
@@ -687,23 +855,29 @@ class _VaultHomePageState extends State<VaultHomePage> {
           onTap: onTap,
           borderRadius: 999,
           rippleColor: theme.accent,
-          child: Container(
-            width: 38,
-            height: 38,
-            decoration: BoxDecoration(
-              shape: BoxShape.circle,
-              color: highlight ? theme.accentSoft : theme.cardSurfaceBg,
-              border: Border.all(
-                color: highlight
-                    ? theme.accent.withValues(alpha: 0.4)
-                    : theme.cardBorderColor,
-                width: theme.cardBorderWidth,
+          child: SizedBox(
+            width: hitSize,
+            height: hitSize,
+            child: Center(
+              child: Container(
+                width: 38,
+                height: 38,
+                decoration: BoxDecoration(
+                  shape: BoxShape.circle,
+                  color: highlight ? theme.accentSoft : theme.cardSurfaceBg,
+                  border: Border.all(
+                    color: highlight
+                        ? theme.accent.withValues(alpha: 0.4)
+                        : theme.cardBorderColor,
+                    width: theme.cardBorderWidth,
+                  ),
+                ),
+                child: Icon(
+                  icon,
+                  size: 18,
+                  color: highlight ? theme.accent : theme.textPrimary,
+                ),
               ),
-            ),
-            child: Icon(
-              icon,
-              size: 18,
-              color: highlight ? theme.accent : theme.textPrimary,
             ),
           ),
         ),
@@ -717,88 +891,95 @@ class _VaultHomePageState extends State<VaultHomePage> {
     List<VaultPhotoItem> items,
   ) {
     final pack = theme.pack;
-    return Padding(
-      padding: EdgeInsets.fromLTRB(_isSelecting ? 12 : 7, 4, 12, 4),
-      child: Row(
-        children: <Widget>[
-          if (_isSelecting)
-            _buildIconCircleButton(
-              buttonKey: const Key('vault_home_cancel_select_btn'),
-              icon: Icons.close_rounded,
-              semanticLabel: '取消多选',
-              theme: theme,
-              onTap: _actionBusy ? null : _exitSelection,
-            )
-          else
-            GalleryBackButton(
-              key: const Key('vault_home_back_btn'),
-              theme: theme,
-              onTap: _actionBusy ? null : () => Navigator.of(context).maybePop(),
-            ),
-          SizedBox(width: _isSelecting ? 10 : 5),
-          Expanded(
-            child: Text(
-              _isSelecting ? '已选 ${_selectedIds.length} 项' : '隐私暗室',
-              maxLines: 1,
-              overflow: TextOverflow.ellipsis,
-              style: ThemeTypography.sectionHeadingStyle(
-                color: theme.textPrimary,
-                fontSize: 18,
-                letterSpacing: pack.titleLetterSpacing * 0.75,
-              ).copyWith(fontFeatures: ThemeTypography.tabularFigures),
-            ),
-          ),
-          const SizedBox(width: 6),
-          if (_isSelecting) ...<Widget>[
-            Builder(
-              builder: (_) {
-                final bool allSelected =
-                    items.isNotEmpty &&
-                    items.every((item) => _selectedIds.contains(item.id));
-                return _buildIconCircleButton(
-                  buttonKey: const Key('vault_home_select_all_btn'),
-                  icon: allSelected
-                      ? Icons.deselect_rounded
-                      : Icons.select_all_rounded,
-                  semanticLabel: allSelected ? '取消全选' : '全选',
-                  theme: theme,
-                  highlight: allSelected,
-                  onTap: (_actionBusy || items.isEmpty)
-                      ? null
-                      : () => _toggleSelectAll(items),
-                );
-              },
-            ),
-            const SizedBox(width: 6),
-          ] else ...<Widget>[
-            if (items.isNotEmpty) ...<Widget>[
+    return ConstrainedBox(
+      constraints: const BoxConstraints(minHeight: 52.0),
+      child: Padding(
+        padding: const EdgeInsets.symmetric(vertical: 2),
+        child: Row(
+          children: <Widget>[
+            // 多选取消按钮与 GalleryBackButton 统一 48×48dp 热区，杜绝切换多选时整页下跳 10dp。
+            if (_isSelecting)
               _buildIconCircleButton(
-                buttonKey: const Key('vault_home_select_btn'),
-                icon: Icons.checklist_rounded,
-                semanticLabel: '多选管理',
+                buttonKey: const Key('vault_home_cancel_select_btn'),
+                icon: Icons.close_rounded,
+                semanticLabel: '取消多选',
                 theme: theme,
-                onTap: _actionBusy ? null : _enterSelection,
+                hitSize: 48.0,
+                onTap: _actionBusy ? null : _exitSelection,
+              )
+            else
+              GalleryBackButton(
+                key: const Key('vault_home_back_btn'),
+                theme: theme,
+                onTap: _actionBusy
+                    ? null
+                    : () => Navigator.of(context).maybePop(),
               ),
-              const SizedBox(width: 6),
+            const SizedBox(width: 6),
+            Expanded(
+              child: Text(
+                _isSelecting ? '已选 ${_selectedIds.length} 项' : '隐私暗室',
+                maxLines: 1,
+                overflow: TextOverflow.ellipsis,
+                style: ThemeTypography.sectionHeadingStyle(
+                  color: theme.textPrimary,
+                  fontSize: 18,
+                  letterSpacing: pack.titleLetterSpacing * 0.75,
+                ).copyWith(fontFeatures: ThemeTypography.tabularFigures),
+              ),
+            ),
+            const SizedBox(width: 4),
+            if (_isSelecting) ...<Widget>[
+              Builder(
+                builder: (_) {
+                  final bool allSelected =
+                      items.isNotEmpty &&
+                      items.every((item) => _selectedIds.contains(item.id));
+                  return _buildIconCircleButton(
+                    buttonKey: const Key('vault_home_select_all_btn'),
+                    icon: allSelected
+                        ? Icons.deselect_rounded
+                        : Icons.select_all_rounded,
+                    semanticLabel: allSelected ? '取消全选' : '全选',
+                    theme: theme,
+                    highlight: allSelected,
+                    onTap: (_actionBusy || items.isEmpty)
+                        ? null
+                        : () => _toggleSelectAll(items),
+                  );
+                },
+              ),
+              const SizedBox(width: 2),
+            ] else ...<Widget>[
+              if (items.isNotEmpty) ...<Widget>[
+                _buildIconCircleButton(
+                  buttonKey: const Key('vault_home_select_btn'),
+                  icon: Icons.checklist_rounded,
+                  semanticLabel: '多选管理',
+                  theme: theme,
+                  onTap: _actionBusy ? null : _enterSelection,
+                ),
+                const SizedBox(width: 2),
+              ],
+              _buildIconCircleButton(
+                buttonKey: const Key('vault_home_settings_btn'),
+                icon: Icons.tune_rounded,
+                semanticLabel: '暗室安全设置',
+                theme: theme,
+                onTap: _actionBusy ? null : () => _openSettings(store, theme),
+              ),
+              const SizedBox(width: 2),
             ],
             _buildIconCircleButton(
-              buttonKey: const Key('vault_home_settings_btn'),
-              icon: Icons.tune_rounded,
-              semanticLabel: '暗室安全设置',
+              buttonKey: const Key('vault_home_lock_btn'),
+              icon: Icons.lock_rounded,
+              semanticLabel: '立即上锁',
               theme: theme,
-              onTap: _actionBusy ? null : () => _openSettings(store, theme),
+              highlight: true,
+              onTap: _actionBusy ? null : () => _handleLockNow(store),
             ),
-            const SizedBox(width: 6),
           ],
-          _buildIconCircleButton(
-            buttonKey: const Key('vault_home_lock_btn'),
-            icon: Icons.lock_rounded,
-            semanticLabel: '立即上锁',
-            theme: theme,
-            highlight: true,
-            onTap: _actionBusy ? null : () => _handleLockNow(store),
-          ),
-        ],
+        ),
       ),
     );
   }
@@ -809,14 +990,17 @@ class _VaultHomePageState extends State<VaultHomePage> {
     List<VaultPhotoItem> items,
   ) {
     final motionCount = items
-        .where((item) => item.isLivePhoto || item.hasMotionVideo || item.isAnimatedImage)
+        .where(
+          (item) =>
+              item.isLivePhoto || item.hasMotionVideo || item.isAnimatedImage,
+        )
         .length;
     final summaryText = motionCount > 0
         ? '共 ${items.length} 帧私密回忆 · 含 $motionCount 帧动态'
         : '共 ${items.length} 帧私密回忆';
 
     return Padding(
-      padding: const EdgeInsets.fromLTRB(14, 2, 14, 10),
+      padding: const EdgeInsets.only(top: 2, bottom: 10),
       child: Wrap(
         spacing: 8,
         runSpacing: 6,
@@ -1430,33 +1614,16 @@ class _VaultHomePageState extends State<VaultHomePage> {
                   math.min(screenWidth - mediaPadding.horizontal, 760.0) - 24.0,
                 )
               : math.max(120.0, screenWidth - mediaPadding.horizontal - 24.0));
-    final int crossAxisCount = isTabletLandscape
-        ? windowSpec.gridColumnsForWidth(
-            gridAvailW,
-            targetTileWidth: 196.0,
-            minCols: 3,
-            maxCols: 6,
-          )
-        : (isTabletPortrait
-              ? windowSpec.gridColumnsForWidth(
-                  gridAvailW,
-                  targetTileWidth: 172.0,
-                  minCols: 3,
-                  maxCols: 5,
-                )
-              : (windowSpec.isPhoneLandscape
-                    ? windowSpec.gridColumnsForWidth(
-                        gridAvailW,
-                        targetTileWidth: 152.0,
-                        minCols: 4,
-                        maxCols: 6,
-                      )
-                    : windowSpec.gridColumnsForWidth(
-                        gridAvailW,
-                        targetTileWidth: 126.0,
-                        minCols: 2,
-                        maxCols: 3,
-                      )));
+
+    final bool showBiometricPrompt =
+        widget.promptBiometricAfterSetup &&
+        !_dismissedBiometricPrompt &&
+        store.isPrimaryMode &&
+        store.biometricAvailable &&
+        !store.biometricEnabled;
+    final double stageHPad = windowSpec.isPhoneLayout
+        ? 12.0
+        : windowSpec.horizontalPadding;
 
     Widget buildVaultGridArea(List<VaultPhotoItem> list) {
       if (items.isEmpty) {
@@ -1535,35 +1702,70 @@ class _VaultHomePageState extends State<VaultHomePage> {
           ),
         );
       }
-      return KeyedSubtree(
-        key: const Key('vault_home_grid'),
-        child: GridView.builder(
-          key: const PageStorageKey<String>('vault_home_grid_scroll'),
-          physics: const BouncingScrollPhysics(),
-          padding: EdgeInsets.fromLTRB(
-            12,
-            isTabletLandscape ? 8 : 2,
-            isTabletLandscape ? 16 : 12,
-            _isSelecting ? 16 : MediaQuery.paddingOf(context).bottom + 20,
-          ),
-          gridDelegate: SliverGridDelegateWithFixedCrossAxisCount(
-            crossAxisCount: crossAxisCount,
-            crossAxisSpacing: isTabletLandscape ? 10 : 8,
-            mainAxisSpacing: isTabletLandscape ? 10 : 8,
-            childAspectRatio: 0.99,
-          ),
-          itemCount: list.length,
-          itemBuilder: (context, index) {
-            final item = list[index];
-            final int realIndex = itemIndexById[item.id] ?? index;
-            return _buildGridTile(
-              store,
-              theme,
-              item,
-              realIndex,
-            );
-          },
-        ),
+      return LayoutBuilder(
+        builder: (context, gridConstraints) {
+          final double availW = gridConstraints.maxWidth.isFinite &&
+                  gridConstraints.maxWidth > 0
+              ? gridConstraints.maxWidth
+              : gridAvailW;
+          final int dynamicCols = isTabletLandscape
+              ? windowSpec.gridColumnsForWidth(
+                  availW,
+                  targetTileWidth: 196.0,
+                  minCols: 3,
+                  maxCols: 6,
+                )
+              : (isTabletPortrait
+                    ? windowSpec.gridColumnsForWidth(
+                        availW,
+                        targetTileWidth: 172.0,
+                        minCols: 3,
+                        maxCols: 5,
+                      )
+                    : (windowSpec.isPhoneLandscape
+                          ? windowSpec.gridColumnsForWidth(
+                              availW,
+                              targetTileWidth: 152.0,
+                              minCols: 4,
+                              maxCols: 6,
+                            )
+                          : windowSpec.gridColumnsForWidth(
+                              availW,
+                              targetTileWidth: 126.0,
+                              minCols: 2,
+                              maxCols: 3,
+                            )));
+          return KeyedSubtree(
+            key: const Key('vault_home_grid'),
+            child: GridView.builder(
+              key: const PageStorageKey<String>('vault_home_grid_scroll'),
+              physics: const BouncingScrollPhysics(),
+              padding: EdgeInsets.fromLTRB(
+                0,
+                isTabletLandscape ? 8 : 2,
+                0,
+                _isSelecting ? 16 : MediaQuery.paddingOf(context).bottom + 20,
+              ),
+              gridDelegate: SliverGridDelegateWithFixedCrossAxisCount(
+                crossAxisCount: dynamicCols,
+                crossAxisSpacing: isTabletLandscape ? 10 : 8,
+                mainAxisSpacing: isTabletLandscape ? 10 : 8,
+                childAspectRatio: 0.99,
+              ),
+              itemCount: list.length,
+              itemBuilder: (context, index) {
+                final item = list[index];
+                final int realIndex = itemIndexById[item.id] ?? index;
+                return _buildGridTile(
+                  store,
+                  theme,
+                  item,
+                  realIndex,
+                );
+              },
+            ),
+          );
+        },
       );
     }
 
@@ -1614,7 +1816,7 @@ class _VaultHomePageState extends State<VaultHomePage> {
 
       return Padding(
         key: const Key('vault_tablet_portrait_filter_bar'),
-        padding: const EdgeInsets.fromLTRB(12, 0, 12, 10),
+        padding: const EdgeInsets.only(bottom: 10),
         child: SingleChildScrollView(
           scrollDirection: Axis.horizontal,
           physics: const BouncingScrollPhysics(),
@@ -1711,105 +1913,110 @@ class _VaultHomePageState extends State<VaultHomePage> {
         );
       }
 
-      return Padding(
-        padding: EdgeInsets.fromLTRB(
-          16,
-          8,
-          8,
-          MediaQuery.paddingOf(context).bottom + 16,
-        ),
-        child: SizedBox(
-          width: 252.0,
-          child: OpticalSurfaceCard(
-            key: const Key('vault_tablet_floating_side_card'),
-            theme: theme,
-            color: theme.cardSurfaceBg,
-            borderRadius: 22,
-            elevation: 0.85,
-            padding: EdgeInsets.zero,
-            child: SingleChildScrollView(
-              key: const PageStorageKey<String>('vault_tablet_side_rail_scroll'),
-              physics: const BouncingScrollPhysics(
-                parent: AlwaysScrollableScrollPhysics(),
-              ),
-              padding: const EdgeInsets.fromLTRB(14, 14, 14, 18),
-              child: Column(
-                crossAxisAlignment: CrossAxisAlignment.stretch,
-                children: <Widget>[
-                  Container(
-                    padding: const EdgeInsets.all(13),
-                    decoration: BoxDecoration(
-                      borderRadius: BorderRadius.circular(16),
-                      color: theme.surfaceSecondary,
-                      border: Border.all(
-                        color: theme.cardBorderColor,
-                        width: theme.cardBorderWidth,
+      // 顶对齐自适应内容高度，杜绝左栏垂直拉伸造成 550dp 空洞。
+      return Align(
+        alignment: Alignment.topCenter,
+        child: Padding(
+          padding: EdgeInsets.fromLTRB(
+            0,
+            8,
+            16,
+            MediaQuery.paddingOf(context).bottom + 16,
+          ),
+          child: SizedBox(
+            width: 248.0,
+            child: OpticalSurfaceCard(
+              key: const Key('vault_tablet_floating_side_card'),
+              theme: theme,
+              color: theme.cardSurfaceBg,
+              borderRadius: 22,
+              elevation: 0.85,
+              padding: EdgeInsets.zero,
+              child: SingleChildScrollView(
+                key: const PageStorageKey<String>(
+                  'vault_tablet_side_rail_scroll',
+                ),
+                physics: const BouncingScrollPhysics(),
+                padding: const EdgeInsets.fromLTRB(14, 14, 14, 16),
+                child: Column(
+                  mainAxisSize: MainAxisSize.min,
+                  crossAxisAlignment: CrossAxisAlignment.stretch,
+                  children: <Widget>[
+                    Container(
+                      padding: const EdgeInsets.all(13),
+                      decoration: BoxDecoration(
+                        borderRadius: BorderRadius.circular(16),
+                        color: theme.surfaceSecondary,
+                        border: Border.all(
+                          color: theme.cardBorderColor,
+                          width: theme.cardBorderWidth,
+                        ),
                       ),
-                    ),
-                    child: Column(
-                      crossAxisAlignment: CrossAxisAlignment.start,
-                      children: <Widget>[
-                        Row(
-                          children: <Widget>[
-                            Icon(
-                              Icons.verified_user_outlined,
-                              size: 15,
-                              color: theme.accent,
-                            ),
-                            const SizedBox(width: 6),
-                            Expanded(
-                              child: Text(
-                                store.screenSecureEnabled
-                                    ? '防截屏与本地加密已开启'
-                                    : '本地分块加密隔离中',
-                                maxLines: 1,
-                                overflow: TextOverflow.ellipsis,
-                                style: ThemeTypography.metaStyle(
-                                  color: theme.accent,
-                                  fontSize: 11.2,
-                                  fontWeight: FontWeight.w600,
+                      child: Column(
+                        crossAxisAlignment: CrossAxisAlignment.start,
+                        children: <Widget>[
+                          Row(
+                            children: <Widget>[
+                              Icon(
+                                Icons.verified_user_outlined,
+                                size: 15,
+                                color: theme.accent,
+                              ),
+                              const SizedBox(width: 6),
+                              Expanded(
+                                child: Text(
+                                  store.screenSecureEnabled
+                                      ? '防截屏与本地加密已开启'
+                                      : '本地加密隔离中',
+                                  maxLines: 1,
+                                  overflow: TextOverflow.ellipsis,
+                                  style: ThemeTypography.metaStyle(
+                                    color: theme.accent,
+                                    fontSize: 11.2,
+                                    fontWeight: FontWeight.w600,
+                                  ),
                                 ),
                               ),
-                            ),
-                          ],
-                        ),
-                        const SizedBox(height: 6),
-                        Text(
-                          '离开应用或息屏自动重锁，零明文外泄。',
-                          style: ThemeTypography.metaStyle(
-                            color: theme.textSecondary,
-                            fontSize: 11.4,
-                            height: 1.45,
+                            ],
                           ),
-                        ),
-                      ],
+                          const SizedBox(height: 6),
+                          Text(
+                            '离开应用或息屏自动上锁，保护你的私密回忆。',
+                            style: ThemeTypography.metaStyle(
+                              color: theme.textSecondary,
+                              fontSize: 11.4,
+                              height: 1.45,
+                            ),
+                          ),
+                        ],
+                      ),
                     ),
-                  ),
-                  const SizedBox(height: 14),
-                  filterRow(
-                    key: const Key('vault_filter_all'),
-                    filter: _VaultMediaFilter.all,
-                    icon: Icons.photo_library_outlined,
-                    label: '全部私密回忆',
-                    count: items.length,
-                  ),
-                  const SizedBox(height: 6),
-                  filterRow(
-                    key: const Key('vault_filter_photos'),
-                    filter: _VaultMediaFilter.photos,
-                    icon: Icons.image_outlined,
-                    label: '静帧相片',
-                    count: stillCount,
-                  ),
-                  const SizedBox(height: 6),
-                  filterRow(
-                    key: const Key('vault_filter_motion'),
-                    filter: _VaultMediaFilter.motion,
-                    icon: Icons.motion_photos_on_rounded,
-                    label: '实况与动态',
-                    count: motionCount,
-                  ),
-                ],
+                    const SizedBox(height: 14),
+                    filterRow(
+                      key: const Key('vault_filter_all'),
+                      filter: _VaultMediaFilter.all,
+                      icon: Icons.photo_library_outlined,
+                      label: '全部私密回忆',
+                      count: items.length,
+                    ),
+                    const SizedBox(height: 6),
+                    filterRow(
+                      key: const Key('vault_filter_photos'),
+                      filter: _VaultMediaFilter.photos,
+                      icon: Icons.image_outlined,
+                      label: '静帧相片',
+                      count: stillCount,
+                    ),
+                    const SizedBox(height: 6),
+                    filterRow(
+                      key: const Key('vault_filter_motion'),
+                      filter: _VaultMediaFilter.motion,
+                      icon: Icons.motion_photos_on_rounded,
+                      label: '实况与动态',
+                      count: motionCount,
+                    ),
+                  ],
+                ),
               ),
             ),
           ),
@@ -1836,92 +2043,92 @@ class _VaultHomePageState extends State<VaultHomePage> {
             SurfaceTextureLayer(theme: theme),
             SafeArea(
               bottom: false,
-              child: Column(
-                crossAxisAlignment: CrossAxisAlignment.stretch,
-                children: <Widget>[
-                  _buildTopBar(store, theme, visibleItems),
-                  if (_actionBusy)
-                    LinearProgressIndicator(
-                      minHeight: 2,
-                      color: theme.accent,
-                      backgroundColor: theme.surfaceSecondary,
-                    ),
-                  if (_shouldShowPendingTransferBanner(store))
-                    _buildPendingTransferBanner(store, theme),
-                  if (!isTabletLandscape && items.isNotEmpty)
-                    _buildSummaryStrip(store, theme, items),
-                  Expanded(
-                    child: isTabletLandscape
-                        ? Row(
-                            key: const Key('vault_tablet_landscape_split'),
-                            crossAxisAlignment: CrossAxisAlignment.stretch,
-                            children: <Widget>[
-                              buildTabletSideRail(),
-                              Expanded(
-                                child: Column(
-                                  crossAxisAlignment:
-                                      CrossAxisAlignment.stretch,
-                                  children: <Widget>[
-                                    Expanded(
-                                      child: buildVaultGridArea(visibleItems),
-                                    ),
-                                    if (_isSelecting)
-                                      Center(
-                                        child: ConstrainedBox(
-                                          constraints: const BoxConstraints(
-                                            maxWidth: 560.0,
-                                          ),
-                                          child: _buildSelectionBottomBar(
-                                            store,
-                                            theme,
-                                            visibleItems,
-                                          ),
-                                        ),
-                                      ),
-                                  ],
-                                ),
-                              ),
-                            ],
-                          )
-                        : (isTabletPortrait
-                            ? Center(
-                                child: ConstrainedBox(
-                                  key: const Key('vault_tablet_portrait_stage'),
-                                  constraints: const BoxConstraints(
-                                    maxWidth: 760.0,
-                                  ),
+              child: AppResponsiveStage(
+                spec: windowSpec,
+                horizontalPadding: stageHPad,
+                child: Column(
+                  crossAxisAlignment: CrossAxisAlignment.stretch,
+                  children: <Widget>[
+                    _buildTopBar(store, theme, visibleItems),
+                    if (_actionBusy)
+                      LinearProgressIndicator(
+                        minHeight: 2,
+                        color: theme.accent,
+                        backgroundColor: theme.surfaceSecondary,
+                      ),
+                    if (showBiometricPrompt)
+                      _buildBiometricQuickPromptCard(store, theme),
+                    if (_shouldShowPendingTransferBanner(store))
+                      _buildPendingTransferBanner(store, theme),
+                    if (!isTabletLandscape && items.isNotEmpty)
+                      _buildSummaryStrip(store, theme, items),
+                    Expanded(
+                      child: (isTabletLandscape && items.isNotEmpty)
+                          ? Row(
+                              key: const Key('vault_tablet_landscape_split'),
+                              crossAxisAlignment: CrossAxisAlignment.stretch,
+                              children: <Widget>[
+                                buildTabletSideRail(),
+                                Expanded(
                                   child: Column(
                                     crossAxisAlignment:
                                         CrossAxisAlignment.stretch,
                                     children: <Widget>[
-                                      if (items.isNotEmpty)
-                                        buildTabletPortraitFilterStrip(),
                                       Expanded(
                                         child: buildVaultGridArea(visibleItems),
                                       ),
+                                      if (_isSelecting)
+                                        Center(
+                                          child: ConstrainedBox(
+                                            constraints: const BoxConstraints(
+                                              maxWidth: 560.0,
+                                            ),
+                                            child: _buildSelectionBottomBar(
+                                              store,
+                                              theme,
+                                              visibleItems,
+                                            ),
+                                          ),
+                                        ),
                                     ],
                                   ),
                                 ),
-                              )
-                            : buildVaultGridArea(visibleItems)),
-                  ),
-                  if (!isTabletLandscape && _isSelecting)
-                    Center(
-                      child: ConstrainedBox(
-                        constraints: BoxConstraints(
-                          maxWidth:
-                              (isTabletPortrait || windowSpec.isPhoneLandscape)
-                                  ? 560.0
-                                  : double.infinity,
-                        ),
-                        child: _buildSelectionBottomBar(
-                          store,
-                          theme,
-                          visibleItems,
+                              ],
+                            )
+                          : (isTabletPortrait
+                              ? Column(
+                                  key: const Key('vault_tablet_portrait_stage'),
+                                  crossAxisAlignment:
+                                      CrossAxisAlignment.stretch,
+                                  children: <Widget>[
+                                    if (items.isNotEmpty)
+                                      buildTabletPortraitFilterStrip(),
+                                    Expanded(
+                                      child: buildVaultGridArea(visibleItems),
+                                    ),
+                                  ],
+                                )
+                              : buildVaultGridArea(visibleItems)),
+                    ),
+                    if ((!isTabletLandscape || items.isEmpty) && _isSelecting)
+                      Center(
+                        child: ConstrainedBox(
+                          constraints: BoxConstraints(
+                            maxWidth:
+                                (isTabletPortrait ||
+                                        windowSpec.isPhoneLandscape)
+                                    ? 560.0
+                                    : double.infinity,
+                          ),
+                          child: _buildSelectionBottomBar(
+                            store,
+                            theme,
+                            visibleItems,
+                          ),
                         ),
                       ),
-                    ),
-                ],
+                  ],
+                ),
               ),
             ),
           ],
@@ -2864,19 +3071,25 @@ class _VaultPhotoViewerPageState extends State<_VaultPhotoViewerPage>
                       12,
                       compactViewer ? 2 : 6,
                     ),
-                    child: Row(
-                      children: <Widget>[
-                        GalleryBackButton(
-                          key: const Key('vault_viewer_back_btn'),
-                          theme: theme,
-                          translucent: true,
-                          tooltip: '关闭看图器',
-                          onTap: _popViewerOnce,
-                        ),
-                        const SizedBox(width: 6),
-                        Expanded(
-                          child: Center(
+                    // 顶栏页码采用 Stack(Alignment.center) 独立居中，避免右侧 LIVE/静音钮将其左偏 60dp。
+                    child: SizedBox(
+                      height: 48,
+                      child: Stack(
+                        alignment: Alignment.center,
+                        children: <Widget>[
+                          Align(
+                            alignment: Alignment.centerLeft,
+                            child: GalleryBackButton(
+                              key: const Key('vault_viewer_back_btn'),
+                              theme: theme,
+                              translucent: true,
+                              tooltip: '关闭看图器',
+                              onTap: _popViewerOnce,
+                            ),
+                          ),
+                          IgnorePointer(
                             child: Container(
+                              key: const Key('vault_viewer_page_indicator'),
                               padding: const EdgeInsets.symmetric(
                                 horizontal: 11,
                                 vertical: 5,
@@ -2901,107 +3114,120 @@ class _VaultPhotoViewerPageState extends State<_VaultPhotoViewerPage>
                               ),
                             ),
                           ),
-                        ),
-                        const SizedBox(width: 8),
-                        if (current.hasMotionVideo) ...<Widget>[
-                          Semantics(
-                            button: true,
-                            label: isPlayingCurrent ? '暂停实况' : '播放实况',
-                            child: SpringPressable(
-                              key: const Key('vault_viewer_live_btn'),
-                              onTap: _videoLoading
-                                  ? null
-                                  : () => unawaited(_toggleLiveVideo(current)),
-                              borderRadius: 999,
-                              rippleColor: theme.accent,
-                              child: Container(
-                                height: 36,
-                                padding: const EdgeInsets.symmetric(
-                                  horizontal: 10,
-                                ),
-                                decoration: BoxDecoration(
-                                  borderRadius: BorderRadius.circular(999),
-                                  color: isPlayingCurrent
-                                      ? theme.accentSoft
-                                      : theme.glassFillElevated,
-                                  border: Border.all(
-                                    color: isPlayingCurrent
-                                        ? theme.accent
-                                        : theme.cardBorderColor,
-                                    width: theme.cardBorderWidth,
-                                  ),
-                                ),
-                                child: Row(
-                                  mainAxisSize: MainAxisSize.min,
-                                  children: <Widget>[
-                                    if (_videoLoading)
-                                      SizedBox(
-                                        width: 13,
-                                        height: 13,
-                                        child: CircularProgressIndicator(
-                                          strokeWidth: 1.8,
-                                          color: theme.accent,
+                          if (current.hasMotionVideo)
+                            Align(
+                              alignment: Alignment.centerRight,
+                              child: Row(
+                                mainAxisSize: MainAxisSize.min,
+                                children: <Widget>[
+                                  Semantics(
+                                    button: true,
+                                    label: isPlayingCurrent ? '暂停实况' : '播放实况',
+                                    child: SpringPressable(
+                                      key: const Key('vault_viewer_live_btn'),
+                                      onTap: _videoLoading
+                                          ? null
+                                          : () => unawaited(
+                                              _toggleLiveVideo(current),
+                                            ),
+                                      borderRadius: 999,
+                                      rippleColor: theme.accent,
+                                      child: Container(
+                                        constraints: const BoxConstraints(
+                                          minHeight: 36,
                                         ),
-                                      )
-                                    else
-                                      Icon(
-                                        isPlayingCurrent
-                                            ? Icons.pause_rounded
-                                            : Icons.motion_photos_on_rounded,
-                                        size: 15,
-                                        color: isPlayingCurrent
-                                            ? theme.accent
-                                            : theme.textPrimary,
-                                      ),
-                                    const SizedBox(width: 4),
-                                    Text(
-                                      'LIVE',
-                                      style: ThemeTypography.metaStyle(
-                                        color: isPlayingCurrent
-                                            ? theme.accent
-                                            : theme.textPrimary,
-                                        fontSize: 11,
-                                        fontWeight: FontWeight.w600,
+                                        padding: const EdgeInsets.symmetric(
+                                          horizontal: 10,
+                                          vertical: 6,
+                                        ),
+                                        decoration: BoxDecoration(
+                                          borderRadius:
+                                              BorderRadius.circular(999),
+                                          color: isPlayingCurrent
+                                              ? theme.accentSoft
+                                              : theme.glassFillElevated,
+                                          border: Border.all(
+                                            color: isPlayingCurrent
+                                                ? theme.accent
+                                                : theme.cardBorderColor,
+                                            width: theme.cardBorderWidth,
+                                          ),
+                                        ),
+                                        child: Row(
+                                          mainAxisSize: MainAxisSize.min,
+                                          children: <Widget>[
+                                            if (_videoLoading)
+                                              SizedBox(
+                                                width: 13,
+                                                height: 13,
+                                                child:
+                                                    CircularProgressIndicator(
+                                                      strokeWidth: 1.8,
+                                                      color: theme.accent,
+                                                    ),
+                                              )
+                                            else
+                                              Icon(
+                                                isPlayingCurrent
+                                                    ? Icons.pause_rounded
+                                                    : Icons
+                                                          .motion_photos_on_rounded,
+                                                size: 15,
+                                                color: isPlayingCurrent
+                                                    ? theme.accent
+                                                    : theme.textPrimary,
+                                              ),
+                                            const SizedBox(width: 4),
+                                            Text(
+                                              'LIVE',
+                                              style: ThemeTypography.metaStyle(
+                                                color: isPlayingCurrent
+                                                    ? theme.accent
+                                                    : theme.textPrimary,
+                                                fontSize: 11,
+                                                fontWeight: FontWeight.w600,
+                                              ),
+                                            ),
+                                          ],
+                                        ),
                                       ),
                                     ),
-                                  ],
-                                ),
-                              ),
-                            ),
-                          ),
-                          const SizedBox(width: 6),
-                          Semantics(
-                            button: true,
-                            label: _videoMuted ? '取消静音' : '静音',
-                            child: SpringPressable(
-                              key: const Key('vault_viewer_mute_btn'),
-                              onTap: () => unawaited(_toggleVideoMute()),
-                              borderRadius: 999,
-                              rippleColor: theme.accent,
-                              child: Container(
-                                width: 36,
-                                height: 36,
-                                decoration: BoxDecoration(
-                                  shape: BoxShape.circle,
-                                  color: theme.glassFillElevated,
-                                  border: Border.all(
-                                    color: theme.cardBorderColor,
-                                    width: theme.cardBorderWidth,
                                   ),
-                                ),
-                                child: Icon(
-                                  _videoMuted
-                                      ? Icons.volume_off_rounded
-                                      : Icons.volume_up_rounded,
-                                  size: 16,
-                                  color: theme.textPrimary,
-                                ),
+                                  const SizedBox(width: 6),
+                                  Semantics(
+                                    button: true,
+                                    label: _videoMuted ? '取消静音' : '静音',
+                                    child: SpringPressable(
+                                      key: const Key('vault_viewer_mute_btn'),
+                                      onTap: () => unawaited(_toggleVideoMute()),
+                                      borderRadius: 999,
+                                      rippleColor: theme.accent,
+                                      child: Container(
+                                        width: 36,
+                                        height: 36,
+                                        decoration: BoxDecoration(
+                                          shape: BoxShape.circle,
+                                          color: theme.glassFillElevated,
+                                          border: Border.all(
+                                            color: theme.cardBorderColor,
+                                            width: theme.cardBorderWidth,
+                                          ),
+                                        ),
+                                        child: Icon(
+                                          _videoMuted
+                                              ? Icons.volume_off_rounded
+                                              : Icons.volume_up_rounded,
+                                          size: 16,
+                                          color: theme.textPrimary,
+                                        ),
+                                      ),
+                                    ),
+                                  ),
+                                ],
                               ),
                             ),
-                          ),
-                        ] else
-                          const SizedBox(width: 48),
-                      ],
+                        ],
+                      ),
                     ),
                   ),
                 ),
@@ -3022,7 +3248,12 @@ class _VaultPhotoViewerPageState extends State<_VaultPhotoViewerPage>
                     ),
                     child: Center(
                       child: ConstrainedBox(
-                        constraints: const BoxConstraints(maxWidth: 560.0),
+                        constraints: BoxConstraints(
+                          maxWidth: 560.0,
+                          maxHeight:
+                              viewerSpec.height *
+                              (compactViewer ? 0.42 : 0.38),
+                        ),
                         child: Container(
                           padding: compactViewer
                               ? const EdgeInsets.fromLTRB(12, 8, 12, 8)
@@ -3039,122 +3270,142 @@ class _VaultPhotoViewerPageState extends State<_VaultPhotoViewerPage>
                               width: theme.cardBorderWidth,
                             ),
                           ),
-                          child: Column(
-                            mainAxisSize: MainAxisSize.min,
-                            crossAxisAlignment: CrossAxisAlignment.stretch,
-                            children: <Widget>[
-                              if (compactViewer) ...<Widget>[
-                                if (hasCompactTopInfo) ...<Widget>[
-                                  Row(
-                                    children: <Widget>[
-                                      if (trimmedCaption.isNotEmpty ||
-                                          metaParts.isNotEmpty)
-                                        Expanded(
-                                          child: Text(
-                                            trimmedCaption.isNotEmpty
-                                                ? (metaParts.isNotEmpty
-                                                      ? '$trimmedCaption · ${metaParts.join(' · ')}'
-                                                      : trimmedCaption)
-                                                : metaParts.join(' · '),
-                                            maxLines: 1,
-                                            overflow: TextOverflow.ellipsis,
-                                            style: ThemeTypography.metaStyle(
-                                              color: trimmedCaption.isNotEmpty
-                                                  ? theme.textPrimary
-                                                  : theme.textSecondary,
-                                              fontSize: 12.2,
-                                              fontWeight:
-                                                  trimmedCaption.isNotEmpty
-                                                      ? FontWeight.w500
-                                                      : FontWeight.w400,
-                                            ),
-                                          ),
-                                        )
-                                      else
-                                        const Spacer(),
-                                      if (isHearted) ...<Widget>[
-                                        const SizedBox(width: 6),
-                                        Container(
-                                          padding: const EdgeInsets.symmetric(
-                                            horizontal: 6,
-                                            vertical: 2,
-                                          ),
-                                          decoration: BoxDecoration(
-                                            borderRadius: BorderRadius.circular(
-                                              999,
-                                            ),
-                                            color: theme.accentSoft,
-                                          ),
-                                          child: Row(
-                                            mainAxisSize: MainAxisSize.min,
-                                            children: <Widget>[
-                                              Icon(
-                                                Icons.favorite_rounded,
-                                                size: 11,
-                                                color: theme.accent,
+                          child: SingleChildScrollView(
+                            physics: const BouncingScrollPhysics(),
+                            child: Column(
+                              mainAxisSize: MainAxisSize.min,
+                              crossAxisAlignment: CrossAxisAlignment.stretch,
+                              children: <Widget>[
+                                if (compactViewer) ...<Widget>[
+                                  if (hasCompactTopInfo) ...<Widget>[
+                                    Row(
+                                      children: <Widget>[
+                                        if (trimmedCaption.isNotEmpty ||
+                                            metaParts.isNotEmpty)
+                                          Expanded(
+                                            child: Text(
+                                              trimmedCaption.isNotEmpty
+                                                  ? (metaParts.isNotEmpty
+                                                        ? '$trimmedCaption · ${metaParts.join(' · ')}'
+                                                        : trimmedCaption)
+                                                  : metaParts.join(' · '),
+                                              maxLines: 1,
+                                              overflow: TextOverflow.ellipsis,
+                                              style: ThemeTypography.metaStyle(
+                                                color: trimmedCaption.isNotEmpty
+                                                    ? theme.textPrimary
+                                                    : theme.textSecondary,
+                                                fontSize: 12.2,
+                                                fontWeight:
+                                                    trimmedCaption.isNotEmpty
+                                                        ? FontWeight.w500
+                                                        : FontWeight.w400,
                                               ),
-                                              const SizedBox(width: 3),
-                                              Text(
-                                                '$heartCount',
-                                                style:
-                                                    ThemeTypography.metaStyle(
-                                                      color: theme.accent,
-                                                      fontSize: 10.5,
-                                                      fontWeight:
-                                                          FontWeight.w500,
-                                                    ),
-                                              ),
-                                            ],
-                                          ),
-                                        ),
-                                      ],
-                                      if (hasWhispersOrVoice) ...<Widget>[
-                                        const SizedBox(width: 6),
-                                        SpringPressable(
-                                          key: const Key(
-                                            'vault_viewer_whispers_btn',
-                                          ),
-                                          onTap: () => unawaited(
-                                            _showWhispersSheet(current, theme),
-                                          ),
-                                          borderRadius: 999,
-                                          rippleColor: theme.accent,
-                                          child: Container(
+                                            ),
+                                          )
+                                        else
+                                          const Spacer(),
+                                        if (isHearted) ...<Widget>[
+                                          const SizedBox(width: 6),
+                                          Container(
                                             padding: const EdgeInsets.symmetric(
-                                              horizontal: 8,
-                                              vertical: 2.5,
+                                              horizontal: 6,
+                                              vertical: 2,
                                             ),
                                             decoration: BoxDecoration(
                                               borderRadius:
                                                   BorderRadius.circular(999),
-                                              color: theme.cardSurfaceBg,
-                                              border: Border.all(
-                                                color: theme.cardBorderColor,
-                                                width: theme.cardBorderWidth,
-                                              ),
+                                              color: theme.accentSoft,
                                             ),
-                                            child: Text(
-                                              whisperCount > 0 &&
-                                                      voiceNote != null
-                                                  ? '悄悄话 $whisperCount · 留声'
-                                                  : (whisperCount > 0
-                                                        ? '悄悄话 $whisperCount'
-                                                        : '私密留声'),
-                                              maxLines: 1,
-                                              softWrap: false,
-                                              style: ThemeTypography.metaStyle(
-                                                color: theme.textPrimary,
-                                                fontSize: 10.8,
+                                            child: Row(
+                                              mainAxisSize: MainAxisSize.min,
+                                              children: <Widget>[
+                                                Icon(
+                                                  Icons.favorite_rounded,
+                                                  size: 11,
+                                                  color: theme.accent,
+                                                ),
+                                                const SizedBox(width: 3),
+                                                Text(
+                                                  '$heartCount',
+                                                  style:
+                                                      ThemeTypography.metaStyle(
+                                                        color: theme.accent,
+                                                        fontSize: 10.5,
+                                                        fontWeight:
+                                                            FontWeight.w500,
+                                                      ),
+                                                ),
+                                              ],
+                                            ),
+                                          ),
+                                        ],
+                                        if (hasWhispersOrVoice) ...<Widget>[
+                                          const SizedBox(width: 6),
+                                          Flexible(
+                                            flex: 0,
+                                            child: ConstrainedBox(
+                                              constraints: const BoxConstraints(
+                                                maxWidth: 148,
+                                              ),
+                                              child: SpringPressable(
+                                                key: const Key(
+                                                  'vault_viewer_whispers_btn',
+                                                ),
+                                                onTap: () => unawaited(
+                                                  _showWhispersSheet(
+                                                    current,
+                                                    theme,
+                                                  ),
+                                                ),
+                                                borderRadius: 999,
+                                                rippleColor: theme.accent,
+                                                child: Container(
+                                                  padding:
+                                                      const EdgeInsets.symmetric(
+                                                        horizontal: 8,
+                                                        vertical: 2.5,
+                                                      ),
+                                                  decoration: BoxDecoration(
+                                                    borderRadius:
+                                                        BorderRadius.circular(
+                                                          999,
+                                                        ),
+                                                    color: theme.cardSurfaceBg,
+                                                    border: Border.all(
+                                                      color:
+                                                          theme.cardBorderColor,
+                                                      width:
+                                                          theme.cardBorderWidth,
+                                                    ),
+                                                  ),
+                                                  child: Text(
+                                                    whisperCount > 0 &&
+                                                            voiceNote != null
+                                                        ? '悄悄话 $whisperCount · 留声'
+                                                        : (whisperCount > 0
+                                                              ? '悄悄话 $whisperCount'
+                                                              : '私密留声'),
+                                                    maxLines: 1,
+                                                    overflow:
+                                                        TextOverflow.ellipsis,
+                                                    style:
+                                                        ThemeTypography.metaStyle(
+                                                          color:
+                                                              theme.textPrimary,
+                                                          fontSize: 10.8,
+                                                        ),
+                                                  ),
+                                                ),
                                               ),
                                             ),
                                           ),
-                                        ),
+                                        ],
                                       ],
-                                    ],
-                                  ),
-                                  const SizedBox(height: 6),
-                                ],
-                              ] else ...<Widget>[
+                                    ),
+                                    const SizedBox(height: 6),
+                                  ],
+                                ] else ...<Widget>[
                                 if (trimmedCaption.isNotEmpty) ...<Widget>[
                                   Text(
                                     trimmedCaption,
@@ -3413,7 +3664,8 @@ class _VaultPhotoViewerPageState extends State<_VaultPhotoViewerPage>
                                   ),
                                 ],
                               ),
-                            ],
+                              ],
+                            ),
                           ),
                         ),
                       ),

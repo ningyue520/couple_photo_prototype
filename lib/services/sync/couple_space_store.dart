@@ -8,6 +8,7 @@ import '../../models/couple_space_model.dart';
 import '../../models/text_highlight_span.dart';
 import 'couple_sync_merge_engine.dart';
 import 'couple_sync_protocol.dart';
+import 'lan_realtime_transport.dart';
 
 /// 火漆扫码配对一次性邀请载荷（默认 10 分钟过期，仅线下扫码或私密渠道交换）。
 @immutable
@@ -600,6 +601,10 @@ class CoupleSpaceStore extends ChangeNotifier {
   void Function(Map<String, dynamic> state)? _bridgeStateImporter;
   Map<String, dynamic>? _pendingImportedBridgeState;
 
+  /// 轻量解耦钩子（由 `CoupleLibraryBridge` 自动绑定，避免 UI 层强耦合 Bridge 实例）。
+  VoidCallback? onRequestBackfill;
+  Future<bool> Function(String albumId)? onRevealSurpriseAlbum;
+
   /// 未经端到端验签的远端解绑信号（仅暂停同步并提示核实，绝不静默销毁主密钥）。
   RemoteUnbindSignal? _unverifiedRemoteUnbindSignal;
 
@@ -700,6 +705,7 @@ class CoupleSpaceStore extends ChangeNotifier {
     _heldSurpriseDraftOps.clear();
     _personalLayerOps.clear();
     _pendingOutboundOps.clear();
+    _sharedOpArchive.clear();
     _rawActivities.clear();
     _activitiesRevision++;
     _localUnboundSpaceHashes.clear();
@@ -1208,9 +1214,14 @@ class CoupleSpaceStore extends ChangeNotifier {
   StreamSubscription<SyncTransportConnectionState>? _connStateSub;
   StreamSubscription<List<SyncPeerPresence>>? _peersSub;
   StreamSubscription<RemoteUnbindSignal>? _remoteUnbindSub;
+  StreamSubscription<LanPeerConnectionEvent>? _lanPeerConnSub;
 
   /// 断网或传输未就绪时积压的待发加密操作队列。
   final List<SyncOp> _pendingOutboundOps = <SyncOp>[];
+
+  /// 近期已提交的共享层操作归档（供 LAN `sync_hello` 互拉增量补发，上限 2048 条）。
+  final List<SyncOp> _sharedOpArchive = <SyncOp>[];
+  static const int _maxSharedOpArchiveEntries = 2048;
   Future<({int pushed, int blocked, String? error})>? _outboundFlushInFlight;
   Future<void>? _remoteUnbindInFlight;
 
@@ -1268,6 +1279,58 @@ class CoupleSpaceStore extends ChangeNotifier {
   CoupleSyncTransport? get activeTransport => _transport;
   MethodChannel get syncChannel => _syncChannel;
 
+  /// 当前活跃传输通道是否已真实连上至少 1 个对端设备（绝不把 0 对端监听误报为已连通）。
+  bool get hasLiveConnectedPeer {
+    if (!isPaired) return false;
+    final t = _transport;
+    if (t == null) return false;
+    if (t is LanRealtimeTransport) {
+      return t.hasConnectedPeer;
+    }
+    if (t.kind == SyncTransportKind.mock) {
+      return t.connectionState.isReadyForTransfer;
+    }
+    if (t.kind == SyncTransportKind.cloud) {
+      if (!t.connectionState.isReadyForTransfer) return false;
+      return _discoveredPeers.any(
+            (p) => p.isOnline && p.deviceId != _myDeviceId,
+          ) ||
+          (_space.partner?.hasAnyOnlineDevice ?? false);
+    }
+    return false;
+  }
+
+  /// 真实同屏人数：本机 1 + 在线参与同屏的对端数；未真实连通对端时恒为 1（绝不硬编码假 2 端）。
+  int get activeCoViewParticipantCount {
+    if (!isPaired || !hasLiveConnectedPeer) return 1;
+    final state = _coViewState;
+    if (state == null) return 1;
+    final participants = <String>{
+      _myDeviceId,
+      for (final id in state.participantDeviceIds)
+        if (id.trim().isNotEmpty) id.trim(),
+    };
+    if (state.isFollowing && state.leaderDeviceId.trim().isNotEmpty) {
+      participants.add(state.leaderDeviceId.trim());
+    }
+    return participants.length;
+  }
+
+  /// 将照片/语音/时间胶囊的逻辑媒体键统一规范为 64 位小写 hex：
+  /// - 若原本已是合法 64-hex 照片哈希，原样返回小写（100% 保持既有照片加密 AAD 不变）；
+  /// - 否则（如 `voice_*.m4a` 或 `capsule:<id>`）安全校验后派生规范 `sha256Hex(logicalKey)`。
+  static String canonicalChunkBlobHash(String rawKey) {
+    final trimmed = rawKey.trim();
+    if (trimmed.isEmpty) return '';
+    if (LanAddressGuard.isValidBlobHash(trimmed)) {
+      return trimmed.toLowerCase();
+    }
+    if (LanAddressGuard.containsVaultOrTraversal(trimmed)) {
+      return '';
+    }
+    return SyncCryptoHelper.sha256Hex(trimmed);
+  }
+
   /// V11.2 使用空间主密钥加密媒体分片/缩略图/语音字节（优先走原生 Keystore AES-256-GCM，支持冷启动零明文驻留）。
   Future<Uint8List?> encryptMediaBlob({
     required String blobHash,
@@ -1276,14 +1339,16 @@ class CoupleSpaceStore extends ChangeNotifier {
     if (!isPaired || !hasActiveSpaceKey || plainBytes.isEmpty) {
       return null;
     }
+    final canonicalBlobSha = canonicalChunkBlobHash(blobHash);
+    if (canonicalBlobSha.isEmpty) return null;
     try {
       final raw = await _syncChannel.invokeMapMethod<Object?, Object?>(
         'encryptChunk',
         <String, Object?>{
           'spaceId': _space.spaceId,
           'keyVersion': _space.spaceKeyVersion,
-          'blobSha256': blobHash,
-          'blobHash': blobHash,
+          'blobSha256': canonicalBlobSha,
+          'blobHash': canonicalBlobSha,
           'chunkIndex': 0,
           'plaintext': plainBytes,
           'plainBytes': plainBytes,
@@ -1305,7 +1370,7 @@ class CoupleSpaceStore extends ChangeNotifier {
     return SyncCryptoHelper.sealBlob(
       plaintext: plainBytes,
       spaceKeyMaterial: _spaceKeyMaterial,
-      blobHash: blobHash,
+      blobHash: canonicalBlobSha,
       keyVersion: _space.spaceKeyVersion,
     );
   }
@@ -1318,14 +1383,16 @@ class CoupleSpaceStore extends ChangeNotifier {
     if (!isPaired || !hasActiveSpaceKey || encryptedBytes.length < 28) {
       return null;
     }
+    final canonicalBlobSha = canonicalChunkBlobHash(blobHash);
+    if (canonicalBlobSha.isEmpty) return null;
     try {
       final raw = await _syncChannel.invokeMapMethod<Object?, Object?>(
         'decryptChunk',
         <String, Object?>{
           'spaceId': _space.spaceId,
           'keyVersion': _space.spaceKeyVersion,
-          'blobSha256': blobHash,
-          'blobHash': blobHash,
+          'blobSha256': canonicalBlobSha,
+          'blobHash': canonicalBlobSha,
           'chunkIndex': 0,
           'encryptedChunk': encryptedBytes,
           'encryptedBytes': encryptedBytes,
@@ -1348,10 +1415,23 @@ class CoupleSpaceStore extends ChangeNotifier {
       return SyncCryptoHelper.openBlob(
         sealedBytes: encryptedBytes,
         spaceKeyMaterial: _spaceKeyMaterial,
-        blobHash: blobHash,
+        blobHash: canonicalBlobSha,
         keyVersion: _space.spaceKeyVersion,
       );
     } on SyncEnvelopeAuthException {
+      // 兼容旧纯内存测试用原始逻辑键密封的密文
+      if (canonicalBlobSha != blobHash.trim()) {
+        try {
+          return SyncCryptoHelper.openBlob(
+            sealedBytes: encryptedBytes,
+            spaceKeyMaterial: _spaceKeyMaterial,
+            blobHash: blobHash.trim(),
+            keyVersion: _space.spaceKeyVersion,
+          );
+        } on SyncEnvelopeAuthException {
+          return null;
+        }
+      }
       return null;
     }
   }
@@ -1404,6 +1484,24 @@ class CoupleSpaceStore extends ChangeNotifier {
     if (factory == null) return false;
     final meta = _savedTransportMeta;
     final currentDev = _space.me?.findDevice(_myDeviceId);
+    final savedEndpoint =
+        (meta['endpointUrl'] as String?)?.trim().takeIfNotEmpty ??
+        (meta['webdavUrl'] as String?)?.trim().takeIfNotEmpty ??
+        (meta['webdavBaseUrl'] as String?)?.trim().takeIfNotEmpty;
+    final savedWebdavUrl =
+        (meta['webdavBaseUrl'] as String?)?.trim().takeIfNotEmpty ??
+        (meta['webdavUrl'] as String?)?.trim().takeIfNotEmpty ??
+        savedEndpoint;
+    final savedWebdavUser =
+        (meta['webdavUser'] as String?)?.trim().takeIfNotEmpty ??
+        (meta['webdavUsername'] as String?)?.trim().takeIfNotEmpty;
+    final savedWebdavRoot =
+        (meta['webdavRoot'] as String?)?.trim().takeIfNotEmpty ??
+        (meta['webdavRootPath'] as String?)?.trim().takeIfNotEmpty ??
+        '/withyou_sync';
+    final partnerMemberId =
+        _space.partner?.memberId.trim().takeIfNotEmpty ??
+        (meta['partnerMemberId'] as String?)?.trim().takeIfNotEmpty;
     final config = SyncTransportConfig(
       spaceId: _space.spaceId,
       memberId: _myMemberId,
@@ -1411,16 +1509,83 @@ class CoupleSpaceStore extends ChangeNotifier {
       deviceName: currentDev?.deviceName ?? '我的设备',
       lanHost: (meta['lanHost'] as String?)?.trim(),
       lanPort: (meta['lanPort'] as num?)?.toInt(),
-      endpointUrl: (meta['endpointUrl'] as String?)?.trim(),
+      endpointUrl: savedEndpoint,
+      webdavBaseUrl: kind == SyncTransportKind.webdav ? savedWebdavUrl : null,
+      webdavUsername: kind == SyncTransportKind.webdav ? savedWebdavUser : null,
+      webdavRootPath: savedWebdavRoot,
+      cloudBaseUrl: kind == SyncTransportKind.cloud ? savedEndpoint : null,
       bandwidthPolicy: _space.bandwidthPolicy,
       extra: <String, Object?>{
+        'partnerMemberId': ?partnerMemberId,
         if (meta['webdavRoot'] is String) 'webdavRoot': meta['webdavRoot'],
         if (meta['webdavUser'] is String) 'webdavUser': meta['webdavUser'],
+        if (meta['webdavPresetId'] is String)
+          'webdavPresetId': meta['webdavPresetId'],
         if (meta['allowPrivateLanHttps'] is bool)
           'allowPrivateLanHttps': meta['allowPrivateLanHttps'],
       },
     );
     return connectTransport(factory(), configOverride: config);
+  }
+
+  /// 配对完成后自动复用/建立局域网同步通道、持久化 `transportKind = lan` 并触发首次存量相册补推。
+  Future<bool> autoConnectLanAfterPairing({
+    String? peerHost,
+    int? peerPort,
+    LanRealtimeTransport? existingTransport,
+  }) async {
+    if (!isPaired || _disposed) return false;
+    final cleanHost = peerHost?.trim() ?? '';
+    final hasPeerEndpoint =
+        cleanHost.isNotEmpty &&
+        LanAddressGuard.isAllowedLanAddress(cleanHost) &&
+        peerPort != null &&
+        peerPort >= 1024 &&
+        peerPort <= 65535;
+    final currentDev = _space.me?.findDevice(_myDeviceId);
+    final transport =
+        existingTransport ??
+        (_transport is LanRealtimeTransport
+            ? _transport as LanRealtimeTransport
+            : LanRealtimeTransport.live(channel: _syncChannel));
+    transport.clearExpectedPairingAckGuard();
+
+    final baseConfig = SyncTransportConfig(
+      spaceId: _space.spaceId,
+      memberId: _myMemberId,
+      deviceId: _myDeviceId,
+      deviceName: currentDev?.deviceName ?? '我的设备',
+      lanHost: hasPeerEndpoint ? cleanHost : null,
+      lanPort: hasPeerEndpoint ? peerPort : null,
+      bandwidthPolicy: _space.bandwidthPolicy,
+    );
+
+    var ok = await connectTransport(transport, configOverride: baseConfig);
+    if (!ok && hasPeerEndpoint && isPaired && !_disposed) {
+      // 直连对端暂不可达时（如跨子网或对端正在切换监听），自动回退为本地 NSD 监听等待自动建连。
+      final listenOnlyConfig = SyncTransportConfig(
+        spaceId: _space.spaceId,
+        memberId: _myMemberId,
+        deviceId: _myDeviceId,
+        deviceName: currentDev?.deviceName ?? '我的设备',
+        bandwidthPolicy: _space.bandwidthPolicy,
+      );
+      ok = await connectTransport(transport, configOverride: listenOnlyConfig);
+    }
+
+    if (ok && isPaired && !_disposed) {
+      rememberTransportMeta(<String, dynamic>{
+        ..._savedTransportMeta,
+        if (hasPeerEndpoint) 'lanHost': cleanHost,
+        if (hasPeerEndpoint) 'lanPort': peerPort,
+      });
+      if (_space.transportKind != SyncTransportKind.lan) {
+        _space = _space.copyWith(transportKind: SyncTransportKind.lan);
+        _notify();
+      }
+      onRequestBackfill?.call();
+    }
+    return ok;
   }
 
   /// 伴侣单方面解除双人绑定后的结构化通知（若有）。
@@ -1483,14 +1648,19 @@ class CoupleSpaceStore extends ChangeNotifier {
       _mergeEngine.visiblePhotosInAlbum(albumId, viewerMemberId: _myMemberId);
 
   /// 查询某张照片在当前成员视角下的三态双心状态。
+  /// 优先读已同步照片表，未入表时自动回退聚合 `_heartClocks`，根除未同步旧图点心无响应死锁。
   DualHeartState dualHeartStateOf(String photoId) {
-    final canonical = _mergeEngine.resolveCanonicalPhotoId(photoId);
-    final photo = _mergeEngine.photos[canonical];
-    if (photo == null) return DualHeartState.none;
-    return photo.dualHeartStateFor(
-      myMemberId: _myMemberId,
-      partnerMemberId: _space.partner?.memberId,
-    );
+    final likedMembers = _mergeEngine.likedMemberIdsFor(photoId);
+    if (likedMembers.isEmpty) return DualHeartState.none;
+    final mine = likedMembers.contains(_myMemberId);
+    final partnerId = _space.partner?.memberId;
+    final partnerLiked = partnerId != null && partnerId.isNotEmpty
+        ? likedMembers.contains(partnerId)
+        : likedMembers.any((id) => id != _myMemberId);
+    if (mine && partnerLiked) return DualHeartState.mutual;
+    if (mine) return DualHeartState.mineOnly;
+    if (partnerLiked) return DualHeartState.partnerOnly;
+    return DualHeartState.none;
   }
 
   /// 注册远端操作合入监听器（仅在收到并合并远端 `SyncOp` 时触发，本地操作不触发）。
@@ -1941,6 +2111,7 @@ class CoupleSpaceStore extends ChangeNotifier {
     _heldSurpriseDraftOps.clear();
     _personalLayerOps.clear();
     _pendingOutboundOps.clear();
+    _sharedOpArchive.clear();
     _lastPullCursor = null;
     _latestCheckpoint = null;
     _coViewState = null;
@@ -2565,6 +2736,11 @@ class CoupleSpaceStore extends ChangeNotifier {
           .toList(growable: false),
     );
 
+    final safePartnerName = _resolveSafePartnerDisplayName(
+      invite.inviterDisplayName,
+      myDisplayName: me.displayName,
+      partnerDeviceName: invite.inviterDeviceName,
+    );
     final partnerDevice = SyncDevice(
       deviceId: invite.inviterDeviceId,
       memberId: invite.inviterMemberId,
@@ -2574,12 +2750,12 @@ class CoupleSpaceStore extends ChangeNotifier {
       addedAtMs: now,
       lastSeenAtMs: now,
       isCurrentDevice: false,
-      isOnline: true,
+      isOnline: false,
     );
     final partner = CoupleMember(
       memberId: invite.inviterMemberId,
       role: CoupleMemberRole.partner,
-      displayName: invite.inviterDisplayName,
+      displayName: safePartnerName,
       identityPublicKeyB64: invite.inviterPublicKeyB64,
       joinedAtMs: now,
       devices: <SyncDevice>[partnerDevice],
@@ -2731,6 +2907,12 @@ class CoupleSpaceStore extends ChangeNotifier {
       );
     }
 
+    final me = _space.me!;
+    final safePartnerName = _resolveSafePartnerDisplayName(
+      partnerDisplayName,
+      myDisplayName: me.displayName,
+      partnerDeviceName: partnerDeviceName,
+    );
     final partnerDevice = SyncDevice(
       deviceId: partnerDeviceId,
       memberId: partnerMemberId,
@@ -2740,18 +2922,17 @@ class CoupleSpaceStore extends ChangeNotifier {
       addedAtMs: now,
       lastSeenAtMs: now,
       isCurrentDevice: false,
-      isOnline: true,
+      isOnline: false,
     );
     final partner = CoupleMember(
       memberId: partnerMemberId,
       role: CoupleMemberRole.partner,
-      displayName: partnerDisplayName,
+      displayName: safePartnerName,
       identityPublicKeyB64: partnerPublicKeyB64,
       joinedAtMs: now,
       devices: <SyncDevice>[partnerDevice],
     );
 
-    final me = _space.me!;
     final emblems = SyncCryptoHelper.deriveSafetyEmblems(
       spaceId: _space.spaceId,
       publicKeyA: me.identityPublicKeyB64,
@@ -3036,6 +3217,7 @@ class CoupleSpaceStore extends ChangeNotifier {
     await disconnectTransport(disposeTransport: true);
     await _tryNativeClearSpaceKey(oldSpaceId);
     _pendingOutboundOps.clear();
+    _sharedOpArchive.clear();
     _heldSurpriseDraftOps.clear();
     _personalLayerOps.clear();
     _unverifiedRemoteUnbindSignal = null;
@@ -3126,7 +3308,24 @@ class CoupleSpaceStore extends ChangeNotifier {
       return false;
     }
 
-    await disconnectTransport();
+    if (!identical(_transport, transport)) {
+      await disconnectTransport();
+    } else {
+      await _envelopeSub?.cancel();
+      await _coViewSub?.cancel();
+      await _trafficSub?.cancel();
+      await _connStateSub?.cancel();
+      await _peersSub?.cancel();
+      await _remoteUnbindSub?.cancel();
+      await _lanPeerConnSub?.cancel();
+      _envelopeSub = null;
+      _coViewSub = null;
+      _trafficSub = null;
+      _connStateSub = null;
+      _peersSub = null;
+      _remoteUnbindSub = null;
+      _lanPeerConnSub = null;
+    }
     _transport = transport;
     _unverifiedRemoteUnbindSignal = null;
 
@@ -3158,6 +3357,13 @@ class CoupleSpaceStore extends ChangeNotifier {
     _remoteUnbindSub = transport.remoteUnbindSignals.listen((signal) {
       unawaited(_handleRemoteUnbindSignal(signal));
     });
+
+    if (transport is LanRealtimeTransport) {
+      transport.onPeerSyncHelloReceived = _handleLanPeerSyncHello;
+      _lanPeerConnSub = transport.peerConnectionEvents.listen((event) {
+        _handleLanPeerConnectionEvent(transport, event);
+      });
+    }
 
     final currentDev = _space.me!.findDevice(_myDeviceId);
     final config =
@@ -3205,13 +3411,36 @@ class CoupleSpaceStore extends ChangeNotifier {
         'lanPort': config.lanPort!,
       if (config.endpointUrl != null && config.endpointUrl!.trim().isNotEmpty)
         'endpointUrl': config.endpointUrl!.trim(),
+      if (config.webdavBaseUrl != null &&
+          config.webdavBaseUrl!.trim().isNotEmpty) ...<String, dynamic>{
+        'webdavUrl': config.webdavBaseUrl!.trim(),
+        'webdavBaseUrl': config.webdavBaseUrl!.trim(),
+        if (config.endpointUrl == null || config.endpointUrl!.trim().isEmpty)
+          'endpointUrl': config.webdavBaseUrl!.trim(),
+      },
+      if (config.webdavUsername != null &&
+          config.webdavUsername!.trim().isNotEmpty)
+        'webdavUser': config.webdavUsername!.trim(),
+      if (config.webdavRootPath.trim().isNotEmpty)
+        'webdavRoot': config.webdavRootPath.trim(),
       if (config.extra['webdavRoot'] is String)
         'webdavRoot': config.extra['webdavRoot'],
       if (config.extra['webdavUser'] is String)
         'webdavUser': config.extra['webdavUser'],
+      if (config.extra['webdavPresetId'] is String)
+        'webdavPresetId': config.extra['webdavPresetId'],
       if (config.extra['allowPrivateLanHttps'] is bool)
         'allowPrivateLanHttps': config.extra['allowPrivateLanHttps'],
+      if (_space.partner?.memberId.trim().isNotEmpty == true)
+        'partnerMemberId': _space.partner!.memberId.trim(),
     });
+    if (transport is LanRealtimeTransport) {
+      _setPartnerOnlineState(
+        transport.hasConnectedPeer,
+        peerId: transport.connectedPeerId,
+        notify: false,
+      );
+    }
     _space = _space.copyWith(
       transportKind: transport.kind,
       syncStatus: _deriveHealthyStatus(),
@@ -3219,7 +3448,19 @@ class CoupleSpaceStore extends ChangeNotifier {
     _notify();
 
     if (isPaired && identical(_transport, transport)) {
-      await syncNow();
+      if (transport is LanRealtimeTransport) {
+        if (transport.hasConnectedPeer) {
+          unawaited(
+            transport.sendSyncHello(
+              knownOpIds: _mergeEngine.appliedOpIds,
+              targetPeerId: transport.connectedPeerId,
+            ),
+          );
+          await syncNow();
+        }
+      } else {
+        await syncNow();
+      }
     }
     return isPaired && identical(_transport, transport);
   }
@@ -3244,15 +3485,22 @@ class CoupleSpaceStore extends ChangeNotifier {
     await _connStateSub?.cancel();
     await _peersSub?.cancel();
     await _remoteUnbindSub?.cancel();
+    await _lanPeerConnSub?.cancel();
     _envelopeSub = null;
     _coViewSub = null;
     _trafficSub = null;
     _connStateSub = null;
     _peersSub = null;
     _remoteUnbindSub = null;
+    _lanPeerConnSub = null;
 
     final prev = _transport;
     _transport = null;
+    if (prev is LanRealtimeTransport) {
+      if (prev.onPeerSyncHelloReceived == _handleLanPeerSyncHello) {
+        prev.onPeerSyncHelloReceived = null;
+      }
+    }
     if (prev != null) {
       try {
         await prev.disconnect();
@@ -3264,6 +3512,7 @@ class CoupleSpaceStore extends ChangeNotifier {
     }
 
     if (isPaired) {
+      _setPartnerOnlineState(false, notify: false);
       _space = _space.copyWith(
         transportKind: preserveSavedTransportKind
             ? _space.transportKind
@@ -4349,7 +4598,233 @@ class CoupleSpaceStore extends ChangeNotifier {
       albumMetas: _mergeEngine.albums,
     )) {
       _pendingOutboundOps.add(op);
+      _recordSharedOpArchive(op);
     }
+  }
+
+  void _recordSharedOpArchive(SyncOp op) {
+    if (_sharedOpArchive.any((existing) => existing.opId == op.opId)) return;
+    _sharedOpArchive.add(op);
+    if (_sharedOpArchive.length > _maxSharedOpArchiveEntries) {
+      _sharedOpArchive.removeRange(
+        0,
+        _sharedOpArchive.length - _maxSharedOpArchiveEntries,
+      );
+    }
+  }
+
+  void _handleLanPeerConnectionEvent(
+    LanRealtimeTransport transport,
+    LanPeerConnectionEvent event,
+  ) {
+    if (_disposed || !isPaired || !identical(_transport, transport)) return;
+    if (event.connected) {
+      _setPartnerOnlineState(true, peerId: event.peerId, notify: false);
+      _space = _space.copyWith(syncStatus: _deriveHealthyStatus());
+      _notify();
+      unawaited(_flushOutboundSerialized());
+      unawaited(
+        transport.sendSyncHello(
+          knownOpIds: _mergeEngine.appliedOpIds,
+          targetPeerId: event.peerId,
+        ),
+      );
+      onRequestBackfill?.call();
+    } else {
+      final stillHasAny = transport.hasConnectedPeer;
+      _setPartnerOnlineState(
+        stillHasAny,
+        peerId: stillHasAny ? event.peerId : null,
+        notify: false,
+      );
+      _space = _space.copyWith(syncStatus: _deriveHealthyStatus());
+      _notify();
+    }
+  }
+
+  Future<void> _handleLanPeerSyncHello(
+    String peerId,
+    Set<String> peerKnownOpIds,
+  ) async {
+    if (_disposed || !isPaired) return;
+    final transport = _transport;
+    if (transport is! LanRealtimeTransport || !transport.hasConnectedPeer) {
+      return;
+    }
+    final opsToSend = <SyncOp>[];
+    final queuedOpIds = <String>{};
+    for (final op in _sharedOpArchive) {
+      if (peerKnownOpIds.contains(op.opId) || !queuedOpIds.add(op.opId)) {
+        continue;
+      }
+      if (SyncSecurityGuard.canDeliverToPartner(
+        op,
+        albumMetas: _mergeEngine.albums,
+      )) {
+        opsToSend.add(op);
+      }
+    }
+    // 兜底：若冷启后 `_sharedOpArchive` 为空，按合并引擎现有可见共享相册/照片合成幂等同步 Op 补推。
+    if (_sharedOpArchive.isEmpty &&
+        (_mergeEngine.albums.isNotEmpty || _mergeEngine.photos.isNotEmpty)) {
+      for (final meta in _mergeEngine.albums.values) {
+        if (meta.layer != SpaceIsolationLayer.shared || meta.isSealedSurprise) {
+          continue;
+        }
+        final synthId = 'sync_hello_album_${_myDeviceId}_${meta.albumId}';
+        if (peerKnownOpIds.contains(synthId) || !queuedOpIds.add(synthId)) {
+          continue;
+        }
+        final op = SyncOp(
+          opId: synthId,
+          spaceId: _space.spaceId,
+          authorMemberId: _myMemberId,
+          deviceId: _myDeviceId,
+          hlc: _hlcClock.nextLocal(),
+          type: SyncOpType.albumMetaUpdate,
+          entityId: meta.albumId,
+          layer: SpaceIsolationLayer.shared,
+          payload: <String, Object?>{
+            'albumId': meta.albumId,
+            'title': meta.title,
+            'collabMode': meta.collabMode.storageValue,
+            'layer': meta.layer.storageValue,
+            'curatorMemberId': meta.curatorMemberId,
+            'isSurpriseRevealed': meta.isSurpriseRevealed,
+            'surpriseTeaserTitle': meta.surpriseTeaserTitle,
+          },
+        );
+        if (SyncSecurityGuard.validateOp(op).isAllowed) {
+          opsToSend.add(op);
+        }
+      }
+      for (final photo in _mergeEngine.photos.values) {
+        if (photo.layer != SpaceIsolationLayer.shared || photo.isTrashed) {
+          continue;
+        }
+        final albumMeta = _mergeEngine.albums[photo.albumId];
+        if (albumMeta != null &&
+            (albumMeta.layer != SpaceIsolationLayer.shared ||
+                albumMeta.isSealedSurprise)) {
+          continue;
+        }
+        final synthId = 'sync_hello_photo_${_myDeviceId}_${photo.photoId}';
+        if (peerKnownOpIds.contains(synthId) || !queuedOpIds.add(synthId)) {
+          continue;
+        }
+        final op = SyncOp(
+          opId: synthId,
+          spaceId: _space.spaceId,
+          authorMemberId: _myMemberId,
+          deviceId: _myDeviceId,
+          hlc: _hlcClock.nextLocal(),
+          type: SyncOpType.photoUpsert,
+          entityId: photo.photoId,
+          layer: SpaceIsolationLayer.shared,
+          payload: <String, Object?>{
+            'albumId': photo.albumId,
+            'sha256': photo.sha256,
+            'caption': photo.caption,
+            'location': photo.location,
+            'dateLabel': photo.dateLabel,
+            'weatherTag': photo.weatherTag,
+            'orderKey': photo.orderKey,
+            'takenAtMs': photo.takenAtMs,
+            'createdAtMs': photo.createdAtMs,
+            'thumbBlobHash': photo.thumbBlobHash,
+            'originalBlobHash': photo.originalBlobHash,
+            'fileSizeBytes': photo.fileSizeBytes,
+          },
+        );
+        if (SyncSecurityGuard.validateOp(op).isAllowed) {
+          opsToSend.add(op);
+        }
+      }
+    }
+    if (opsToSend.isEmpty) return;
+
+    const batchSize = 50;
+    for (var i = 0; i < opsToSend.length; i += batchSize) {
+      if (_disposed || !isPaired || !identical(_transport, transport)) return;
+      final end = (i + batchSize < opsToSend.length)
+          ? i + batchSize
+          : opsToSend.length;
+      final slice = opsToSend.sublist(i, end);
+      try {
+        final env = await _sealEnvelope(slice);
+        await transport.pushEnvelopes(<SyncEnvelopeV1>[env]);
+      } catch (_) {
+        break;
+      }
+    }
+  }
+
+  void _setPartnerOnlineState(
+    bool online, {
+    String? peerId,
+    bool notify = true,
+  }) {
+    final partner = _space.partner;
+    if (partner == null) return;
+    final cleanPeerId = peerId?.trim() ?? '';
+    final now = _nowMsProvider();
+    var changed = false;
+    final updatedDevices = partner.devices.map((d) {
+      final matchesTarget =
+          cleanPeerId.isEmpty ||
+          d.deviceId == cleanPeerId ||
+          partner.devices.length == 1;
+      if (!matchesTarget) return d;
+      if (d.isOnline == online && (!online || d.lastSeenAtMs >= now)) {
+        return d;
+      }
+      changed = true;
+      return d.copyWith(
+        isOnline: online,
+        lastSeenAtMs: online ? now : d.lastSeenAtMs,
+      );
+    }).toList(growable: false);
+    if (!changed) return;
+    final updatedMembers = _space.members
+        .map(
+          (m) => m.memberId == partner.memberId
+              ? m.copyWith(devices: updatedDevices)
+              : m,
+        )
+        .toList(growable: false);
+    _space = _space.copyWith(members: updatedMembers);
+    if (notify) {
+      _notify();
+    }
+  }
+
+  static String _resolveSafePartnerDisplayName(
+    String rawPartnerName, {
+    required String myDisplayName,
+    String partnerDeviceName = '',
+  }) {
+    final cleanSelf = myDisplayName.trim();
+    final cleanPartner = rawPartnerName.trim();
+    if (cleanPartner.isNotEmpty &&
+        !(cleanPartner == '我' && (cleanSelf.isEmpty || cleanSelf == '我'))) {
+      return cleanPartner;
+    }
+    const genericDeviceNames = <String>{
+      '我的手机',
+      '我的平板',
+      '我的设备',
+      '我的折叠屏',
+      '我的桌面端',
+      'Ta 的设备',
+      '伴侣设备',
+    };
+    final devName = partnerDeviceName.trim();
+    if (devName.isNotEmpty &&
+        devName != cleanSelf &&
+        !genericDeviceNames.contains(devName)) {
+      return devName;
+    }
+    return 'Ta';
   }
 
   Future<void> _tryImmediateFlush() async {
@@ -4835,16 +5310,19 @@ class CoupleSpaceStore extends ChangeNotifier {
     final connSub = _connStateSub;
     final peersSub = _peersSub;
     final remoteUnbindSub = _remoteUnbindSub;
+    final lanPeerConnSub = _lanPeerConnSub;
     _envelopeSub = null;
     _coViewSub = null;
     _trafficSub = null;
     _connStateSub = null;
     _peersSub = null;
     _remoteUnbindSub = null;
+    _lanPeerConnSub = null;
     final prevTransport = _transport;
     _transport = null;
 
     _pendingOutboundOps.clear();
+    _sharedOpArchive.clear();
     _heldSurpriseDraftOps.clear();
     _personalLayerOps.clear();
     _unverifiedRemoteUnbindSignal = null;
@@ -4914,6 +5392,7 @@ class CoupleSpaceStore extends ChangeNotifier {
     await connSub?.cancel();
     await peersSub?.cancel();
     await remoteUnbindSub?.cancel();
+    await lanPeerConnSub?.cancel();
     if (prevTransport != null) {
       try {
         await prevTransport.disconnect();
@@ -4942,12 +5421,19 @@ class CoupleSpaceStore extends ChangeNotifier {
       for (final r in incoming.liveRipplesAt(now)) r.rippleId: r,
     };
 
+    final participants = <String>{
+      ...incoming.participantDeviceIds,
+      _myDeviceId,
+    };
+    if (incoming.isFollowing && incoming.leaderDeviceId.trim().isNotEmpty) {
+      participants.add(incoming.leaderDeviceId.trim());
+    } else if (!incoming.isFollowing) {
+      participants.remove(incoming.leaderDeviceId.trim());
+    }
+
     _coViewState = incoming.copyWith(
       activeRipples: rippleById.values.toList(growable: false),
-      participantDeviceIds: <String>{
-        ...incoming.participantDeviceIds,
-        _myDeviceId,
-      },
+      participantDeviceIds: participants,
     );
     _notify();
   }
@@ -4987,6 +5473,9 @@ class CoupleSpaceStore extends ChangeNotifier {
     }
     final t = _transport;
     if (t == null || !t.connectionState.isReadyForTransfer) {
+      return CoupleSyncStatus.pairedIdle;
+    }
+    if (t is LanRealtimeTransport && !t.hasConnectedPeer) {
       return CoupleSyncStatus.pairedIdle;
     }
     return switch (t.kind) {
@@ -5255,17 +5744,29 @@ class CoupleSpaceStore extends ChangeNotifier {
     unawaited(_connStateSub?.cancel());
     unawaited(_peersSub?.cancel());
     unawaited(_remoteUnbindSub?.cancel());
+    unawaited(_lanPeerConnSub?.cancel());
     final activeTransport = _transport;
     _transport = null;
+    if (activeTransport is LanRealtimeTransport) {
+      if (activeTransport.onPeerSyncHelloReceived == _handleLanPeerSyncHello) {
+        activeTransport.onPeerSyncHelloReceived = null;
+      }
+    }
     if (activeTransport != null) {
       unawaited(activeTransport.dispose().catchError((Object _) {}));
     }
     _bridgeStateExporter = null;
     _bridgeStateImporter = null;
+    onRequestBackfill = null;
+    onRevealSurpriseAlbum = null;
     _remoteOpsAppliedListeners.clear();
     _partnerUnboundListeners.clear();
     super.dispose();
   }
 
   static int _systemNowMs() => DateTime.now().millisecondsSinceEpoch;
+}
+
+extension _CoupleSpaceStoreNullableStringExt on String {
+  String? get takeIfNotEmpty => isEmpty ? null : this;
 }

@@ -20,6 +20,7 @@ import '../theme/gallery_theme_pack.dart';
 import '../theme/theme_typography.dart';
 import '../utils/image_providers.dart';
 import '../widgets/album_action_sheets.dart';
+import '../widgets/app_responsive_stage.dart';
 import '../widgets/gallery_back_button.dart';
 import '../widgets/gallery_modal_sheet.dart';
 import '../widgets/gallery_page_route.dart';
@@ -603,7 +604,8 @@ class _EditorialCollageStudioPageState
   Widget build(BuildContext context) {
     final theme = _canvasTheme;
     final windowSpec = AppWindowSpec.of(context);
-    final screenWidth = MediaQuery.sizeOf(context).width;
+    final screenSize = MediaQuery.sizeOf(context);
+    final screenWidth = screenSize.width;
     final safeBottom = MediaQuery.paddingOf(context).bottom;
     final bool isTabletLandscape = windowSpec.useLeftNavRail;
     final bool useSplit = windowSpec.useCompactSplit || isTabletLandscape;
@@ -755,6 +757,122 @@ class _EditorialCollageStudioPageState
     }
 
     Widget buildThemeAndTextBar({bool showInlineNameTag = true}) {
+      Widget buildThemeSwatch(GalleryThemeId id, {double hitSize = 44.0}) {
+        final pack = GalleryThemePack.of(id);
+        final selected = _config.themeId == id;
+        return Semantics(
+          button: true,
+          selected: selected,
+          label: '底色：${id.label}',
+          child: GestureDetector(
+            key: ValueKey<String>(
+              'collage_theme_${id.storageValue}',
+            ),
+            behavior: HitTestBehavior.opaque,
+            onTap: () {
+              V3HapticsBridge.trigger('light_tap');
+              setState(() {
+                _config = _config.copyWith(themeId: id);
+              });
+            },
+            child: SizedBox(
+              width: hitSize,
+              height: hitSize,
+              child: Center(
+                child: Container(
+                  width: 28,
+                  height: 28,
+                  decoration: BoxDecoration(
+                    shape: BoxShape.circle,
+                    color: pack.canvasBase,
+                    border: Border.all(
+                      color: selected ? theme.accent : theme.cardBorderColor,
+                      width: selected ? 2.2 : 0.9,
+                    ),
+                  ),
+                  child: selected
+                      ? Center(
+                          child: Container(
+                            width: 8,
+                            height: 8,
+                            decoration: BoxDecoration(
+                              shape: BoxShape.circle,
+                              color: pack.accent,
+                            ),
+                          ),
+                        )
+                      : null,
+                ),
+              ),
+            ),
+          ),
+        );
+      }
+
+      final Widget editTextBtn = clampResponsiveTextScale(
+        context: context,
+        maxScale: 1.25,
+        child: SpringPressable(
+          key: const Key('collage_edit_text_btn'),
+          onTap: _openTextWatermarkEditor,
+          borderRadius: 999,
+          rippleColor: theme.accent,
+          child: Container(
+            constraints: const BoxConstraints(minHeight: 34),
+            padding: const EdgeInsets.symmetric(
+              horizontal: 10,
+              vertical: 6.5,
+            ),
+            decoration: BoxDecoration(
+              borderRadius: BorderRadius.circular(999),
+              color: theme.surfaceSecondary,
+              border: Border.all(
+                color: theme.cardBorderColor,
+                width: theme.cardBorderWidth,
+              ),
+            ),
+            child: Row(
+              mainAxisSize: MainAxisSize.min,
+              children: <Widget>[
+                Icon(
+                  Icons.text_fields_rounded,
+                  size: 13.5,
+                  color: theme.accent,
+                ),
+                const SizedBox(width: 4),
+                Text(
+                  '标题与水印',
+                  style: ThemeTypography.metaStyle(
+                    color: theme.textPrimary,
+                    fontSize: 11.5,
+                    fontWeight: FontWeight.w500,
+                  ),
+                ),
+              ],
+            ),
+          ),
+        ),
+      );
+
+      if (!showInlineNameTag) {
+        // 横屏/平板右控制栏：色块与「标题与水印」分两行展示，确保矮横屏 6 个主题色块 100% 完整可见不截隐
+        return Column(
+          mainAxisSize: MainAxisSize.min,
+          crossAxisAlignment: CrossAxisAlignment.stretch,
+          children: <Widget>[
+            Wrap(
+              spacing: 2,
+              runSpacing: 2,
+              children: GalleryThemeId.values
+                  .map((id) => buildThemeSwatch(id, hitSize: 40.0))
+                  .toList(growable: false),
+            ),
+            const SizedBox(height: 6),
+            Align(alignment: Alignment.centerLeft, child: editTextBtn),
+          ],
+        );
+      }
+
       return Column(
         mainAxisSize: MainAxisSize.min,
         crossAxisAlignment: CrossAxisAlignment.stretch,
@@ -767,131 +885,41 @@ class _EditorialCollageStudioPageState
                   physics: const BouncingScrollPhysics(),
                   child: Row(
                     mainAxisSize: MainAxisSize.min,
-                    children: GalleryThemeId.values.map((id) {
-                      final pack = GalleryThemePack.of(id);
-                      final selected = _config.themeId == id;
-                      return Semantics(
-                        button: true,
-                        selected: selected,
-                        label: '底色：${id.label}',
-                        child: GestureDetector(
-                          key: ValueKey<String>(
-                            'collage_theme_${id.storageValue}',
-                          ),
-                          behavior: HitTestBehavior.opaque,
-                          onTap: () {
-                            V3HapticsBridge.trigger('light_tap');
-                            setState(() {
-                              _config = _config.copyWith(themeId: id);
-                            });
-                          },
-                          child: SizedBox(
-                            width: 44,
-                            height: 44,
-                            child: Center(
-                              child: Container(
-                                width: 28,
-                                height: 28,
-                                decoration: BoxDecoration(
-                                  shape: BoxShape.circle,
-                                  color: pack.canvasBase,
-                                  border: Border.all(
-                                    color: selected
-                                        ? theme.accent
-                                        : theme.cardBorderColor,
-                                    width: selected ? 2.2 : 0.9,
-                                  ),
-                                ),
-                                child: selected
-                                    ? Center(
-                                        child: Container(
-                                          width: 8,
-                                          height: 8,
-                                          decoration: BoxDecoration(
-                                            shape: BoxShape.circle,
-                                            color: pack.accent,
-                                          ),
-                                        ),
-                                      )
-                                    : null,
-                              ),
-                            ),
-                          ),
-                        ),
-                      );
-                    }).toList(growable: false),
+                    children: GalleryThemeId.values
+                        .map((id) => buildThemeSwatch(id))
+                        .toList(growable: false),
                   ),
                 ),
               ),
               const SizedBox(width: 6),
-              SpringPressable(
-                key: const Key('collage_edit_text_btn'),
-                onTap: _openTextWatermarkEditor,
-                borderRadius: 999,
-                rippleColor: theme.accent,
-                child: Container(
-                  padding: const EdgeInsets.symmetric(
-                    horizontal: 10,
-                    vertical: 6.5,
-                  ),
-                  decoration: BoxDecoration(
-                    borderRadius: BorderRadius.circular(999),
-                    color: theme.surfaceSecondary,
-                    border: Border.all(
-                      color: theme.cardBorderColor,
-                      width: theme.cardBorderWidth,
-                    ),
-                  ),
-                  child: Row(
-                    mainAxisSize: MainAxisSize.min,
-                    children: <Widget>[
-                      Icon(
-                        Icons.text_fields_rounded,
-                        size: 13.5,
-                        color: theme.accent,
-                      ),
-                      const SizedBox(width: 4),
-                      Text(
-                        '标题与水印',
-                        style: ThemeTypography.metaStyle(
-                          color: theme.textPrimary,
-                          fontSize: 11.5,
-                          fontWeight: FontWeight.w500,
-                        ),
-                      ),
-                    ],
+              editTextBtn,
+            ],
+          ),
+          const SizedBox(height: 2),
+          Row(
+            children: <Widget>[
+              Container(
+                padding: const EdgeInsets.symmetric(
+                  horizontal: 8,
+                  vertical: 2.5,
+                ),
+                decoration: BoxDecoration(
+                  color: theme.surfaceSecondary.withValues(alpha: 0.78),
+                  borderRadius: BorderRadius.circular(999),
+                ),
+                child: Text(
+                  '当前相纸 · ${_config.themeId.label}',
+                  maxLines: 1,
+                  overflow: TextOverflow.ellipsis,
+                  style: ThemeTypography.metaStyle(
+                    color: theme.textSecondary,
+                    fontSize: 10.5,
+                    fontWeight: FontWeight.w500,
                   ),
                 ),
               ),
             ],
           ),
-          if (showInlineNameTag) ...<Widget>[
-            const SizedBox(height: 2),
-            Row(
-              children: <Widget>[
-                Container(
-                  padding: const EdgeInsets.symmetric(
-                    horizontal: 8,
-                    vertical: 2.5,
-                  ),
-                  decoration: BoxDecoration(
-                    color: theme.surfaceSecondary.withValues(alpha: 0.78),
-                    borderRadius: BorderRadius.circular(999),
-                  ),
-                  child: Text(
-                    '当前相纸 · ${_config.themeId.label}',
-                    maxLines: 1,
-                    overflow: TextOverflow.ellipsis,
-                    style: ThemeTypography.metaStyle(
-                      color: theme.textSecondary,
-                      fontSize: 10.5,
-                      fontWeight: FontWeight.w500,
-                    ),
-                  ),
-                ),
-              ],
-            ),
-          ],
         ],
       );
     }
@@ -1058,116 +1086,118 @@ class _EditorialCollageStudioPageState
           child: Column(
             crossAxisAlignment: CrossAxisAlignment.stretch,
             children: <Widget>[
-              // 顶部极净导航栏（外边距对齐 spec.horizontalPadding）
-              Padding(
-                padding: EdgeInsets.fromLTRB(
-                  hPad,
-                  isCompactHeight ? 2 : 8,
-                  hPad,
-                  isCompactHeight ? 2 : 6,
-                ),
-                child: Row(
-                  children: <Widget>[
-                    GalleryBackButton(
-                      key: const Key('collage_back_btn'),
-                      theme: theme,
-                      onTap: () {
-                        if (ModalRoute.of(context)?.isCurrent == true) {
-                          Navigator.of(context).pop();
-                        }
-                      },
-                    ),
-                    const SizedBox(width: 6),
-                    Expanded(
-                      child: Column(
-                        crossAxisAlignment: CrossAxisAlignment.start,
-                        mainAxisSize: MainAxisSize.min,
-                        children: <Widget>[
-                          Text(
-                            '高定出片工坊',
-                            maxLines: 1,
-                            overflow: TextOverflow.ellipsis,
-                            style: ThemeTypography.titleStyle(
-                              color: theme.textPrimary,
-                              fontSize: isCompactHeight
-                                  ? 16.5
-                                  : (compact ? 17.5 : 19.0),
-                              letterSpacing: theme.pack.titleLetterSpacing * 0.5,
-                            ),
-                          ),
-                          Text(
-                            '${_config.template.label} · 已选 ${_selectedEntries.length} 张',
-                            maxLines: 1,
-                            overflow: TextOverflow.ellipsis,
-                            style: ThemeTypography.metaStyle(
-                              color: theme.textSecondary,
-                              fontSize: 11.2,
-                            ).copyWith(
-                              fontFeatures: ThemeTypography.tabularFigures,
-                            ),
-                          ),
-                        ],
+              // 顶部极净导航栏（统一 AppResponsiveStage 对齐左右版心与超宽屏限宽）
+              AppResponsiveStage(
+                spec: windowSpec,
+                horizontalPadding: hPad,
+                topPadding: isCompactHeight ? 2 : 8,
+                bottomPadding: isCompactHeight ? 2 : 6,
+                child: clampResponsiveTextScale(
+                  context: context,
+                  maxScale: 1.25,
+                  child: Row(
+                    children: <Widget>[
+                      GalleryBackButton(
+                        key: const Key('collage_back_btn'),
+                        theme: theme,
+                        onTap: () {
+                          if (ModalRoute.of(context)?.isCurrent == true) {
+                            Navigator.of(context).pop();
+                          }
+                        },
                       ),
-                    ),
-                    const SizedBox(width: 8),
-                    SpringPressable(
-                      key: const Key('collage_pick_photos_btn'),
-                      onTap: _openPublicPhotoPicker,
-                      borderRadius: 999,
-                      rippleColor: theme.accent,
-                      child: Container(
-                        padding: EdgeInsets.symmetric(
-                          horizontal: compact ? 10 : 12,
-                          vertical: 7,
-                        ),
-                        decoration: BoxDecoration(
-                          borderRadius: BorderRadius.circular(999),
-                          color: theme.cardSurfaceBg,
-                          border: Border.all(
-                            color: theme.cardBorderColor,
-                            width: theme.cardBorderWidth,
-                          ),
-                        ),
-                        child: Row(
+                      const SizedBox(width: 6),
+                      Expanded(
+                        child: Column(
+                          crossAxisAlignment: CrossAxisAlignment.start,
                           mainAxisSize: MainAxisSize.min,
                           children: <Widget>[
-                            Icon(
-                              Icons.photo_library_outlined,
-                              size: 14.5,
-                              color: theme.accent,
-                            ),
-                            const SizedBox(width: 4),
                             Text(
-                              _selectedEntries.isEmpty ? '选照片' : '换图',
-                              style: ThemeTypography.metaStyle(
+                              '高定出片工坊',
+                              maxLines: 1,
+                              overflow: TextOverflow.ellipsis,
+                              style: ThemeTypography.titleStyle(
                                 color: theme.textPrimary,
-                                fontSize: 12,
-                                fontWeight: FontWeight.w500,
+                                fontSize: isCompactHeight
+                                    ? 16.5
+                                    : (compact ? 17.5 : 19.0),
+                                letterSpacing:
+                                    theme.pack.titleLetterSpacing * 0.5,
+                              ),
+                            ),
+                            Text(
+                              '${_config.template.label} · 已选 ${_selectedEntries.length} 张',
+                              maxLines: 1,
+                              overflow: TextOverflow.ellipsis,
+                              style: ThemeTypography.metaStyle(
+                                color: theme.textSecondary,
+                                fontSize: 11.2,
+                              ).copyWith(
+                                fontFeatures: ThemeTypography.tabularFigures,
                               ),
                             ),
                           ],
                         ),
                       ),
-                    ),
-                  ],
+                      const SizedBox(width: 8),
+                      SpringPressable(
+                        key: const Key('collage_pick_photos_btn'),
+                        onTap: _openPublicPhotoPicker,
+                        borderRadius: 999,
+                        rippleColor: theme.accent,
+                        child: Container(
+                          constraints: const BoxConstraints(minHeight: 34),
+                          padding: EdgeInsets.symmetric(
+                            horizontal: compact ? 10 : 12,
+                            vertical: 7,
+                          ),
+                          decoration: BoxDecoration(
+                            borderRadius: BorderRadius.circular(999),
+                            color: theme.cardSurfaceBg,
+                            border: Border.all(
+                              color: theme.cardBorderColor,
+                              width: theme.cardBorderWidth,
+                            ),
+                          ),
+                          child: Row(
+                            mainAxisSize: MainAxisSize.min,
+                            children: <Widget>[
+                              Icon(
+                                Icons.photo_library_outlined,
+                                size: 14.5,
+                                color: theme.accent,
+                              ),
+                              const SizedBox(width: 4),
+                              Text(
+                                _selectedEntries.isEmpty ? '选照片' : '换图',
+                                style: ThemeTypography.metaStyle(
+                                  color: theme.textPrimary,
+                                  fontSize: 12,
+                                  fontWeight: FontWeight.w500,
+                                ),
+                              ),
+                            ],
+                          ),
+                        ),
+                      ),
+                    ],
+                  ),
                 ),
               ),
 
               if (useSplit)
                 Expanded(
-                  child: Row(
-                    key: const Key('collage_tablet_landscape_split'),
-                    crossAxisAlignment: CrossAxisAlignment.stretch,
-                    children: <Widget>[
-                      Expanded(
-                        flex: 62,
-                        child: Padding(
-                          padding: EdgeInsets.fromLTRB(
-                            hPad,
-                            12,
-                            12,
-                            splitBottomPad,
-                          ),
+                  child: AppResponsiveStage(
+                    spec: windowSpec,
+                    horizontalPadding: hPad,
+                    topPadding: 12,
+                    bottomPadding: splitBottomPad,
+                    child: Row(
+                      key: const Key('collage_tablet_landscape_split'),
+                      crossAxisAlignment: CrossAxisAlignment.stretch,
+                      children: <Widget>[
+                        Expanded(
+                          flex: 62,
                           child: Container(
                             key: const Key('split_left_pane_top'),
                             decoration: BoxDecoration(
@@ -1218,7 +1248,7 @@ class _EditorialCollageStudioPageState
                                     );
                                   }
                                   final double designCanvasW = math.min(
-                                    520.0,
+                                    560.0,
                                     math.max(280.0, maxCanvasW),
                                   );
                                   return SingleChildScrollView(
@@ -1231,7 +1261,10 @@ class _EditorialCollageStudioPageState
                                     padding: const EdgeInsets.all(14),
                                     child: ConstrainedBox(
                                       constraints: BoxConstraints(
-                                        minHeight: math.max(0.0, maxCanvasH - 4.0),
+                                        minHeight: math.max(
+                                          0.0,
+                                          maxCanvasH - 4.0,
+                                        ),
                                       ),
                                       child: Center(
                                         child: ConstrainedBox(
@@ -1257,15 +1290,8 @@ class _EditorialCollageStudioPageState
                             ),
                           ),
                         ),
-                      ),
-                      Padding(
-                        padding: EdgeInsets.fromLTRB(
-                          4,
-                          12,
-                          hPad,
-                          splitBottomPad,
-                        ),
-                        child: SizedBox(
+                        const SizedBox(width: 16),
+                        SizedBox(
                           key: const Key('split_right_pane_top'),
                           width: railWidth,
                           child: OpticalSurfaceCard(
@@ -1330,19 +1356,23 @@ class _EditorialCollageStudioPageState
                                   ),
                           ),
                         ),
-                      ),
-                    ],
+                      ],
+                    ),
                   ),
                 )
               else ...<Widget>[
-                // 中央可滚动出片画布预览区（平板竖屏宽画布，手机竖屏原样）
+                // 中央可滚动出片画布预览区（平板竖屏统一版心，手机竖屏原样）
                 Expanded(
-                  child: buildCanvasStage(
-                    maxCanvasWidth: isTabletPortrait ? 520.0 : 440.0,
+                  child: AppResponsiveStage(
+                    spec: windowSpec,
+                    horizontalPadding: 0,
+                    child: buildCanvasStage(
+                      maxCanvasWidth: isTabletPortrait ? 520.0 : 440.0,
+                    ),
                   ),
                 ),
 
-                // 底部极净控制面板（模板 + 5 套底色 + 参数 + 导出）
+                // 底部极净控制面板（限高 <= 0.44 屏高 + 可滚动，防止 320x568 羽化模式压死画布）
                 Container(
                   padding: EdgeInsets.fromLTRB(
                     hPad,
@@ -1362,24 +1392,30 @@ class _EditorialCollageStudioPageState
                   child: Center(
                     child: ConstrainedBox(
                       constraints: BoxConstraints(
-                        maxWidth: isTabletPortrait ? 680.0 : double.infinity,
+                        maxWidth: isTabletPortrait
+                            ? math.min(windowSpec.contentMaxWidth, 680.0)
+                            : double.infinity,
+                        maxHeight: math.max(168.0, screenSize.height * 0.44),
                       ),
-                      child: Column(
-                        mainAxisSize: MainAxisSize.min,
-                        crossAxisAlignment: CrossAxisAlignment.stretch,
-                        children: <Widget>[
-                          buildTemplateSelector(wrapLayout: false),
-                          const SizedBox(height: 10),
-                          if (_config.template ==
-                              CollageTemplateKind
-                                  .remoteOldPhotoComposite) ...<Widget>[
-                            _buildRemoteCompositeControls(theme, compact),
-                            const SizedBox(height: 9),
+                      child: SingleChildScrollView(
+                        physics: const BouncingScrollPhysics(),
+                        child: Column(
+                          mainAxisSize: MainAxisSize.min,
+                          crossAxisAlignment: CrossAxisAlignment.stretch,
+                          children: <Widget>[
+                            buildTemplateSelector(wrapLayout: false),
+                            const SizedBox(height: 10),
+                            if (_config.template ==
+                                CollageTemplateKind
+                                    .remoteOldPhotoComposite) ...<Widget>[
+                              _buildRemoteCompositeControls(theme, compact),
+                              const SizedBox(height: 9),
+                            ],
+                            buildThemeAndTextBar(showInlineNameTag: true),
+                            const SizedBox(height: 10),
+                            buildExportActionsBar(stackedForRail: false),
                           ],
-                          buildThemeAndTextBar(showInlineNameTag: true),
-                          const SizedBox(height: 10),
-                          buildExportActionsBar(stackedForRail: false),
-                        ],
+                        ),
                       ),
                     ),
                   ),
@@ -1639,7 +1675,8 @@ class _EditorialCollageStudioPageState
     AdaptivePhotoTheme theme,
     List<LibraryPhotoEntry> photos,
   ) {
-    final screenWidth = MediaQuery.sizeOf(context).width;
+    final screenSize = MediaQuery.sizeOf(context);
+    final screenWidth = screenSize.width;
     final dpr = MediaQuery.devicePixelRatioOf(context);
     final isTriad = photos.length >= 3;
 
@@ -1803,7 +1840,8 @@ class _EditorialCollageStudioPageState
     AdaptivePhotoTheme theme,
     List<LibraryPhotoEntry> photos,
   ) {
-    final screenWidth = MediaQuery.sizeOf(context).width;
+    final screenSize = MediaQuery.sizeOf(context);
+    final screenWidth = screenSize.width;
     final dpr = MediaQuery.devicePixelRatioOf(context);
 
     return Container(
@@ -1931,7 +1969,8 @@ class _EditorialCollageStudioPageState
     AdaptivePhotoTheme theme,
     List<LibraryPhotoEntry> photos,
   ) {
-    final screenWidth = MediaQuery.sizeOf(context).width;
+    final screenSize = MediaQuery.sizeOf(context);
+    final screenWidth = screenSize.width;
     final dpr = MediaQuery.devicePixelRatioOf(context);
     final reduceMotion = AppMotion.reduceMotionOf(context);
     final angles = reduceMotion
@@ -2023,10 +2062,10 @@ class _EditorialCollageStudioPageState
             Row(
               children: <Widget>[
                 Expanded(child: buildPolaroid(2)),
-                if (photos.length >= 4) ...<Widget>[
-                  const SizedBox(width: 12),
-                  Expanded(child: buildPolaroid(3)),
-                ] else
+                const SizedBox(width: 12),
+                if (photos.length >= 4)
+                  Expanded(child: buildPolaroid(3))
+                else
                   const Expanded(child: SizedBox.shrink()),
               ],
             ),
@@ -2076,7 +2115,8 @@ class _EditorialCollageStudioPageState
     AdaptivePhotoTheme theme,
     List<LibraryPhotoEntry> photos,
   ) {
-    final screenWidth = MediaQuery.sizeOf(context).width;
+    final screenSize = MediaQuery.sizeOf(context);
+    final screenWidth = screenSize.width;
     final dpr = MediaQuery.devicePixelRatioOf(context);
     final left = photos[0];
     final right = photos[1];
@@ -2838,58 +2878,97 @@ class _CollageTextEditorSheetState extends State<_CollageTextEditorSheet> {
                   ),
                 ),
                 const SizedBox(height: 14),
-                Row(
-                  children: <Widget>[
-                    Expanded(
-                      child: TextButton(
-                        onPressed: () {
-                          if (ModalRoute.of(context)?.isCurrent == true) {
-                            Navigator.of(context).pop();
-                          }
-                        },
-                        child: Text(
-                          '取消',
-                          style: TextStyle(color: theme.textSecondary),
-                        ),
-                      ),
-                    ),
-                    const SizedBox(width: 8),
-                    Expanded(
-                      child: SpringPressable(
-                        key: const Key('collage_text_apply_btn'),
-                        onTap: () {
-                          if (ModalRoute.of(context)?.isCurrent != true) return;
-                          Navigator.of(context).pop(
-                            widget.initialConfig.copyWith(
-                              title: _titleCtrl.text.trim(),
-                              metaLine: _metaCtrl.text.trim(),
-                              whisperNote: _whisperCtrl.text.trim(),
-                              showWatermark: _showWatermark,
-                            ),
-                          );
-                        },
-                        borderRadius: 999,
-                        rippleColor: theme.accent,
-                        child: Container(
-                          alignment: Alignment.center,
-                          padding: const EdgeInsets.symmetric(vertical: 10),
-                          decoration: BoxDecoration(
-                            borderRadius: BorderRadius.circular(999),
-                            color: theme.controlActiveBg,
-                          ),
-                          child: Text(
-                            '应用排版',
-                            style: ThemeTypography.metaStyle(
-                              color: theme.controlActiveFg,
-                              fontSize: 13,
-                              fontWeight: FontWeight.w600,
+                clampResponsiveTextScale(
+                  context: context,
+                  maxScale: 1.25,
+                  child: IntrinsicHeight(
+                    child: Row(
+                      crossAxisAlignment: CrossAxisAlignment.stretch,
+                      children: <Widget>[
+                        Expanded(
+                          child: SpringPressable(
+                            onTap: () {
+                              if (ModalRoute.of(context)?.isCurrent == true) {
+                                Navigator.of(context).pop();
+                              }
+                            },
+                            borderRadius: 999,
+                            rippleColor: theme.accent,
+                            child: Container(
+                              constraints: const BoxConstraints(minHeight: 44),
+                              alignment: Alignment.center,
+                              padding: const EdgeInsets.symmetric(
+                                horizontal: 12,
+                                vertical: 10,
+                              ),
+                              decoration: BoxDecoration(
+                                borderRadius: BorderRadius.circular(999),
+                                color: theme.surfaceSecondary,
+                                border: Border.all(
+                                  color: theme.cardBorderColor,
+                                  width: theme.cardBorderWidth,
+                                ),
+                              ),
+                              child: Text(
+                                '取消',
+                                maxLines: 1,
+                                overflow: TextOverflow.ellipsis,
+                                style: ThemeTypography.metaStyle(
+                                  color: theme.textSecondary,
+                                  fontSize: 13,
+                                  fontWeight: FontWeight.w500,
+                                ),
+                              ),
                             ),
                           ),
                         ),
-                      ),
+                        const SizedBox(width: 10),
+                        Expanded(
+                          child: SpringPressable(
+                            key: const Key('collage_text_apply_btn'),
+                            onTap: () {
+                              if (ModalRoute.of(context)?.isCurrent != true) {
+                                return;
+                              }
+                              Navigator.of(context).pop(
+                                widget.initialConfig.copyWith(
+                                  title: _titleCtrl.text.trim(),
+                                  metaLine: _metaCtrl.text.trim(),
+                                  whisperNote: _whisperCtrl.text.trim(),
+                                  showWatermark: _showWatermark,
+                                ),
+                              );
+                            },
+                            borderRadius: 999,
+                            rippleColor: theme.accent,
+                            child: Container(
+                              constraints: const BoxConstraints(minHeight: 44),
+                              alignment: Alignment.center,
+                              padding: const EdgeInsets.symmetric(
+                                horizontal: 12,
+                                vertical: 10,
+                              ),
+                              decoration: BoxDecoration(
+                                borderRadius: BorderRadius.circular(999),
+                                color: theme.controlActiveBg,
+                              ),
+                              child: Text(
+                                '应用排版',
+                                maxLines: 1,
+                                overflow: TextOverflow.ellipsis,
+                                style: ThemeTypography.metaStyle(
+                                  color: theme.controlActiveFg,
+                                  fontSize: 13,
+                                  fontWeight: FontWeight.w600,
+                                ),
+                              ),
+                            ),
+                          ),
+                        ),
+                      ],
                     ),
-                ],
-              ),
+                  ),
+                ),
             ],
           ),
         );
@@ -2976,196 +3055,216 @@ class _PublicLibraryPhotoPickerSheetState
             const <LibraryPhotoEntry>[]);
 
     final canConfirm = _picked.length >= widget.minCount;
-    final double maxSheetH = math.max(
-      180.0,
-      math.min(560.0, screenSize.height * 0.72),
+    final bool isDesktopModal = GalleryModalSheetScope.isDesktopModalOf(
+      context,
     );
-    final double sheetH = (screenSize.height * 0.66).clamp(180.0, maxSheetH);
+    final double phoneSheetH = math.max(
+      220.0,
+      math.min(screenSize.height * 0.72, screenSize.height - 96.0),
+    );
 
-    return SizedBox(
-      height: sheetH,
-      child: Column(
-        crossAxisAlignment: CrossAxisAlignment.stretch,
-        children: <Widget>[
-          Row(
-                  children: <Widget>[
-                    Expanded(
-                      child: Text(
-                        '选择公开照片（${_picked.length}/${widget.maxCount}）',
-                        maxLines: 1,
-                        overflow: TextOverflow.ellipsis,
-                        style: ThemeTypography.sectionHeadingStyle(
-                          color: theme.textPrimary,
-                          fontSize: 15.5,
-                          fontWeight: FontWeight.w600,
-                        ).copyWith(fontFeatures: ThemeTypography.tabularFigures),
+    final Widget pickerContent = Column(
+      crossAxisAlignment: CrossAxisAlignment.stretch,
+      children: <Widget>[
+        clampResponsiveTextScale(
+          context: context,
+          maxScale: 1.25,
+          child: Row(
+            children: <Widget>[
+              Expanded(
+                child: Text(
+                  '选择公开照片（${_picked.length}/${widget.maxCount}）',
+                  maxLines: 1,
+                  overflow: TextOverflow.ellipsis,
+                  style: ThemeTypography.sectionHeadingStyle(
+                    color: theme.textPrimary,
+                    fontSize: 15.5,
+                    fontWeight: FontWeight.w600,
+                  ).copyWith(fontFeatures: ThemeTypography.tabularFigures),
+                ),
+              ),
+              const SizedBox(width: 8),
+              Semantics(
+                button: true,
+                enabled: canConfirm,
+                label: '确定',
+                child: SpringPressable(
+                  key: const Key('collage_picker_confirm_btn'),
+                  onTap: canConfirm
+                      ? () {
+                          if (ModalRoute.of(context)?.isCurrent == true) {
+                            Navigator.of(context).pop(_picked);
+                          }
+                        }
+                      : null,
+                  borderRadius: 999,
+                  rippleColor: theme.accent,
+                  child: Container(
+                    constraints: const BoxConstraints(minHeight: 40),
+                    alignment: Alignment.center,
+                    padding: const EdgeInsets.symmetric(
+                      horizontal: 14,
+                      vertical: 8,
+                    ),
+                    decoration: BoxDecoration(
+                      borderRadius: BorderRadius.circular(999),
+                      color: canConfirm
+                          ? theme.controlActiveBg
+                          : theme.surfaceSecondary,
+                    ),
+                    child: Text(
+                      '确定',
+                      style: ThemeTypography.metaStyle(
+                        color: canConfirm
+                            ? theme.controlActiveFg
+                            : theme.textSecondary,
+                        fontSize: 12.5,
+                        fontWeight: FontWeight.w600,
                       ),
                     ),
-                    const SizedBox(width: 8),
-                    Semantics(
-                      button: true,
-                      enabled: canConfirm,
-                      label: '确定',
-                      child: SpringPressable(
-                        key: const Key('collage_picker_confirm_btn'),
-                        onTap: canConfirm
-                            ? () {
-                                if (ModalRoute.of(context)?.isCurrent == true) {
-                                  Navigator.of(context).pop(_picked);
-                                }
-                              }
-                            : null,
-                        borderRadius: 999,
-                        rippleColor: theme.accent,
-                        child: Container(
-                          constraints: const BoxConstraints(minHeight: 40),
-                          alignment: Alignment.center,
-                          padding: const EdgeInsets.symmetric(
-                            horizontal: 14,
-                            vertical: 8,
-                          ),
-                          decoration: BoxDecoration(
-                            borderRadius: BorderRadius.circular(999),
-                            color: canConfirm
-                                ? theme.controlActiveBg
-                                : theme.surfaceSecondary,
-                          ),
-                          child: Text(
-                            '确定',
-                            style: ThemeTypography.metaStyle(
-                              color: canConfirm
-                                  ? theme.controlActiveFg
-                                  : theme.textSecondary,
-                              fontSize: 12.5,
-                              fontWeight: FontWeight.w600,
-                            ),
-                          ),
-                        ),
-                      ),
+                  ),
+                ),
+              ),
+            ],
+          ),
+        ),
+        if (publicAlbums.length > 1) ...<Widget>[
+          const SizedBox(height: 10),
+          clampResponsiveTextScale(
+            context: context,
+            maxScale: 1.25,
+            child: SingleChildScrollView(
+              scrollDirection: Axis.horizontal,
+              physics: const BouncingScrollPhysics(),
+              child: Row(
+                children: <Widget>[
+                  _buildAlbumChip(
+                    label: '全部公开',
+                    active: _filterAlbumId == null,
+                    theme: theme,
+                    onTap: () => setState(() => _filterAlbumId = null),
+                  ),
+                  for (final album in publicAlbums) ...<Widget>[
+                    const SizedBox(width: 6),
+                    _buildAlbumChip(
+                      label: album.title,
+                      active: _filterAlbumId == album.albumId,
+                      theme: theme,
+                      onTap: () =>
+                          setState(() => _filterAlbumId = album.albumId),
                     ),
                   ],
+                ],
+              ),
+            ),
+          ),
+        ],
+        const SizedBox(height: 10),
+        Expanded(
+          child: LayoutBuilder(
+            builder: (context, gridConstraints) {
+              final double availW =
+                  gridConstraints.maxWidth.isFinite &&
+                      gridConstraints.maxWidth > 0
+                  ? gridConstraints.maxWidth
+                  : screenSize.width;
+              final int gridCols = (availW / 110.0).floor().clamp(3, 5);
+              return GridView.builder(
+                physics: const BouncingScrollPhysics(),
+                itemCount: visibleEntries.length,
+                gridDelegate: SliverGridDelegateWithFixedCrossAxisCount(
+                  crossAxisCount: gridCols,
+                  crossAxisSpacing: 6,
+                  mainAxisSpacing: 6,
                 ),
-                if (publicAlbums.length > 1) ...<Widget>[
-                  const SizedBox(height: 10),
-                  SizedBox(
-                    height: 30,
-                    child: ListView(
-                      scrollDirection: Axis.horizontal,
-                      physics: const BouncingScrollPhysics(),
-                      children: <Widget>[
-                        _buildAlbumChip(
-                          label: '全部公开',
-                          active: _filterAlbumId == null,
-                          theme: theme,
-                          onTap: () => setState(() => _filterAlbumId = null),
-                        ),
-                        for (final album in publicAlbums) ...<Widget>[
-                          const SizedBox(width: 6),
-                          _buildAlbumChip(
-                            label: album.title,
-                            active: _filterAlbumId == album.albumId,
-                            theme: theme,
-                            onTap: () =>
-                                setState(() => _filterAlbumId = album.albumId),
+                itemBuilder: (context, index) {
+                  final entry = visibleEntries[index];
+                  final pickedIdx = _indexOfPicked(entry);
+                  final selected = pickedIdx >= 0;
+                  return GestureDetector(
+                    key: ValueKey<String>(
+                      'collage_picker_photo_${entry.photo.id}',
+                    ),
+                    onTap: () => _toggleEntry(entry),
+                    child: ClipRRect(
+                      borderRadius: BorderRadius.circular(10),
+                      child: Stack(
+                        fit: StackFit.expand,
+                        children: <Widget>[
+                          Image(
+                            image: PhotoImageProviders.stillForTier(
+                              entry.photo.assetPath,
+                              tier: PhotoDecodeTier.microGrid,
+                              logicalScreenWidth: availW / gridCols,
+                              devicePixelRatio: dpr,
+                              isAnimated: entry.photo.isAnimatedImage,
+                              sha256: entry.photo.sha256,
+                            ),
+                            fit: BoxFit.cover,
+                            gaplessPlayback: true,
+                            errorBuilder: (_, _, _) => ColoredBox(
+                              color: theme.surfaceSecondary,
+                            ),
+                          ),
+                          if (selected)
+                            Positioned.fill(
+                              child: DecoratedBox(
+                                decoration: BoxDecoration(
+                                  border: Border.all(
+                                    color: theme.accent,
+                                    width: 2.2,
+                                  ),
+                                  color: theme.accent.withValues(alpha: 0.16),
+                                ),
+                              ),
+                            ),
+                          Positioned(
+                            top: 5,
+                            right: 5,
+                            child: Container(
+                              width: 20,
+                              height: 20,
+                              alignment: Alignment.center,
+                              decoration: BoxDecoration(
+                                shape: BoxShape.circle,
+                                color: selected
+                                    ? theme.controlActiveBg
+                                    : const Color(0x7A1E1B18),
+                                border: Border.all(
+                                  color: Colors.white,
+                                  width: 1.2,
+                                ),
+                              ),
+                              child: selected
+                                  ? Text(
+                                      '${pickedIdx + 1}',
+                                      style: const TextStyle(
+                                        color: Colors.white,
+                                        fontSize: 10.5,
+                                        fontWeight: FontWeight.w600,
+                                        fontFeatures:
+                                            ThemeTypography.tabularFigures,
+                                      ),
+                                    )
+                                  : null,
+                            ),
                           ),
                         ],
-                      ],
+                      ),
                     ),
-                  ),
-                ],
-                const SizedBox(height: 10),
-                Expanded(
-                  child: GridView.builder(
-                    physics: const BouncingScrollPhysics(),
-                    itemCount: visibleEntries.length,
-                    gridDelegate:
-                        const SliverGridDelegateWithFixedCrossAxisCount(
-                      crossAxisCount: 3,
-                      crossAxisSpacing: 6,
-                      mainAxisSpacing: 6,
-                    ),
-                    itemBuilder: (context, index) {
-                      final entry = visibleEntries[index];
-                      final pickedIdx = _indexOfPicked(entry);
-                      final selected = pickedIdx >= 0;
-                      return GestureDetector(
-                        key: ValueKey<String>(
-                          'collage_picker_photo_${entry.photo.id}',
-                        ),
-                        onTap: () => _toggleEntry(entry),
-                        child: ClipRRect(
-                          borderRadius: BorderRadius.circular(10),
-                          child: Stack(
-                            fit: StackFit.expand,
-                            children: <Widget>[
-                              Image(
-                                image: PhotoImageProviders.stillForTier(
-                                  entry.photo.assetPath,
-                                  tier: PhotoDecodeTier.microGrid,
-                                  logicalScreenWidth: screenSize.width / 3,
-                                  devicePixelRatio: dpr,
-                                  isAnimated: entry.photo.isAnimatedImage,
-                                  sha256: entry.photo.sha256,
-                                ),
-                                fit: BoxFit.cover,
-                                gaplessPlayback: true,
-                                errorBuilder: (_, _, _) => ColoredBox(
-                                  color: theme.surfaceSecondary,
-                                ),
-                              ),
-                              if (selected)
-                                Positioned.fill(
-                                  child: DecoratedBox(
-                                    decoration: BoxDecoration(
-                                      border: Border.all(
-                                        color: theme.accent,
-                                        width: 2.2,
-                                      ),
-                                      color: theme.accent.withValues(alpha: 0.16),
-                                    ),
-                                  ),
-                                ),
-                              Positioned(
-                                top: 5,
-                                right: 5,
-                                child: Container(
-                                  width: 20,
-                                  height: 20,
-                                  alignment: Alignment.center,
-                                  decoration: BoxDecoration(
-                                    shape: BoxShape.circle,
-                                    color: selected
-                                        ? theme.controlActiveBg
-                                        : const Color(0x7A1E1B18),
-                                    border: Border.all(
-                                      color: Colors.white,
-                                      width: 1.2,
-                                    ),
-                                  ),
-                                  child: selected
-                                      ? Text(
-                                          '${pickedIdx + 1}',
-                                          style: const TextStyle(
-                                            color: Colors.white,
-                                            fontSize: 10.5,
-                                            fontWeight: FontWeight.w600,
-                                            fontFeatures:
-                                                ThemeTypography.tabularFigures,
-                                          ),
-                                        )
-                                      : null,
-                                ),
-                              ),
-                            ],
-                          ),
-                        ),
-                      );
-                    },
-                  ),
-                ),
-              ],
-      ),
+                  );
+                },
+              );
+            },
+          ),
+        ),
+      ],
     );
+
+    if (isDesktopModal) {
+      return pickerContent;
+    }
+    return SizedBox(height: phoneSheetH, child: pickerContent);
   }
 
   Widget _buildAlbumChip({
@@ -3177,8 +3276,9 @@ class _PublicLibraryPhotoPickerSheetState
     return GestureDetector(
       onTap: onTap,
       child: Container(
+        constraints: const BoxConstraints(minHeight: 32),
         alignment: Alignment.center,
-        padding: const EdgeInsets.symmetric(horizontal: 10),
+        padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 6),
         decoration: BoxDecoration(
           borderRadius: BorderRadius.circular(999),
           color: active ? theme.controlActiveBg : theme.surfaceSecondary,

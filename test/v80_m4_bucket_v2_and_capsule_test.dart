@@ -619,18 +619,20 @@ void main() {
           expect(stores.rit.bucketList.isCompleted('bucket_001'), isTrue);
           expect(stores.rit.todayCompletedItemId(fixedNow), 'bucket_001');
 
-          // 2) 当日再点 NO.002 -> 弹出每日限 1 件温润提示卡，点「设为明日约定」
+          // 2) V11.5 取消每日限 1 件硬墙：当日再点 NO.002 直接畅通进入选图面板，绝不弹每日限 1 件拦截卡
           await tester.tap(
             find.byKey(const ValueKey<String>('bucket_card_bucket_002')),
           );
           await _pumpFrames(tester, 300);
-          expect(find.byKey(const Key('bucket_daily_limit_dialog')), findsOneWidget);
-          expect(find.textContaining('02:30'), findsOneWidget);
-          await tester.tap(
-            find.byKey(const Key('bucket_set_tomorrow_promise_btn')),
+          expect(find.byKey(const Key('bucket_daily_limit_dialog')), findsNothing);
+          expect(
+            find.byKey(const Key('bucket_photo_picker_sheet')),
+            findsOneWidget,
           );
-          await _pumpFrames(tester, 300);
-          expect(stores.rit.bucketList.tomorrowPromiseItemId, 'bucket_002');
+          Navigator.of(
+            tester.element(find.byKey(const Key('bucket_photo_picker_sheet'))),
+          ).pop();
+          await _pumpFrames(tester, 260);
 
           // 3) 切换「已完成」筛选，快速露出页尾隐秘诗句伏笔（不剧透卷名），轻点弹温润 Toast
           await tester.tap(
@@ -849,11 +851,15 @@ void main() {
             findsOneWidget,
           );
 
-          // 4) 写信面板精雕校验：双人档案左侧默认落款联动 + 正式版仅 3 快捷预设 + 合一日期时间铭牌 + 5 列机械滚轮 + 长按 0.8s 实体铜印压蜡（中途松手回退 & 满 0.8s 封存）
+          // 4) V11.5 写信面板精雕校验：首屏极简（正文 + 启封时间 3 快捷预设 + 合一日期时间铭牌）+ 按需展开标题/默认落款与 4 款火漆 + 5 列机械滚轮 + 铜印压蜡（拖出取消回退 & 满 0.8s 封存）
           stores.lib.updateCoupleLabel('林晚 · 陈屿');
           await tester.tap(find.byKey(const Key('capsules_compose_btn')));
           await _pumpFrames(tester, 320);
           expect(find.byKey(const Key('time_capsule_editor_sheet')), findsOneWidget);
+          // 首屏标题与落款默认收拢，点击轻图标按需展开后仍自动联动双人档案左侧默认落款
+          expect(find.byKey(const Key('capsule_editor_sender_input')), findsNothing);
+          await tester.tap(find.byKey(const Key('capsule_tool_title_btn')));
+          await _pumpFrames(tester, 220);
           final senderField = tester.widget<TextField>(
             find.byKey(const Key('capsule_editor_sender_input')),
           );
@@ -866,6 +872,9 @@ void main() {
           expect(find.byKey(const ValueKey<String>('capsule_preset_10m')), findsNothing);
           expect(find.byKey(const ValueKey<String>('capsule_preset_1h')), findsNothing);
           expect(find.byKey(const Key('capsule_custom_datetime_pill')), findsOneWidget);
+          // 点击火漆样式轻图标按需展开，校验 4 款精雕火漆样式齐全
+          await tester.tap(find.byKey(const Key('capsule_tool_seal_btn')));
+          await _pumpFrames(tester, 220);
           expect(find.text('温润琥珀 · 双心'), findsOneWidget);
           expect(find.text('勃艮第红 · 山海'), findsOneWidget);
           expect(find.text('松石青绿 · 星月'), findsOneWidget);
@@ -873,7 +882,12 @@ void main() {
           expect(find.byKey(const Key('capsule_seal_btn_mini_medallion')), findsOneWidget);
 
           // 打开一体化 5 列精密机械滚轮选时并确认
-          await tester.tap(find.byKey(const Key('capsule_custom_datetime_pill')));
+          final customDatetimePill = find.byKey(
+            const Key('capsule_custom_datetime_pill'),
+          );
+          await tester.ensureVisible(customDatetimePill);
+          await _pumpFrames(tester, 120);
+          await tester.tap(customDatetimePill);
           await _pumpFrames(tester, 300);
           expect(find.byKey(const Key('capsule_wheel_datetime_sheet')), findsOneWidget);
           expect(find.byKey(const Key('capsule_wheel_year')), findsOneWidget);
@@ -886,24 +900,28 @@ void main() {
           await tester.tap(find.byKey(const Key('capsule_wheel_confirm_btn')));
           await _pumpFrames(tester, 260);
 
-          // 填写标题与正文 -> 测试长按 300ms 浮现铜印压蜡舞台后中途松手回退（绝不提交）
-          await tester.enterText(
-            find.byKey(const Key('capsule_editor_title_input')),
-            '铜印压蜡封存信',
-          );
-          await tester.enterText(
-            find.byKey(const Key('capsule_editor_body_input')),
-            '愿下一次重逢依然满怀炙热。',
-          );
+          // 重新切回标题区填写标题，并填写正文 -> 测试按住 300ms 浮现铜印压蜡舞台后滑出按钮触发取消回退（绝不提交）
+          await tester.tap(find.byKey(const Key('capsule_tool_title_btn')));
+          await _pumpFrames(tester, 220);
+          final titleInput = find.byKey(const Key('capsule_editor_title_input'));
+          await tester.ensureVisible(titleInput);
+          await _pumpFrames(tester, 120);
+          await tester.enterText(titleInput, '铜印压蜡封存信');
+          final bodyInput = find.byKey(const Key('capsule_editor_body_input'));
+          await tester.ensureVisible(bodyInput);
+          await _pumpFrames(tester, 120);
+          await tester.enterText(bodyInput, '愿下一次重逢依然满怀炙热。');
           await _pumpFrames(tester, 120);
           final countBefore = stores.rit.timeCapsules.length;
           final holdBtnCenter = tester.getCenter(
             find.byKey(const Key('capsule_editor_hold_seal_btn')),
           );
-          final shortHold = await tester.startGesture(holdBtnCenter);
+          final cancelledHold = await tester.startGesture(holdBtnCenter);
           await _pumpFrames(tester, 320);
           expect(find.byKey(const Key('capsule_brass_press_stage')), findsOneWidget);
-          await shortHold.up();
+          await cancelledHold.moveBy(const Offset(0, -180));
+          await _pumpFrames(tester, 60);
+          await cancelledHold.up();
           await _pumpFrames(tester, 340);
           expect(stores.rit.timeCapsules.length, countBefore);
 
@@ -1017,7 +1035,7 @@ void main() {
           await tester.tap(find.byKey(const Key('capsules_compose_btn')));
           await _pumpFrames(tester, 300);
           expect(find.byKey(const Key('time_capsule_editor_sheet')), findsOneWidget);
-          expect(find.text('解封时间'), findsOneWidget);
+          expect(find.text('启封时间'), findsOneWidget);
           expect(find.byKey(const ValueKey<String>('capsule_preset_10s')), findsNothing);
           expect(find.byKey(const ValueKey<String>('capsule_preset_1m')), findsNothing);
           expect(find.byKey(const ValueKey<String>('capsule_preset_30d')), findsOneWidget);
@@ -1192,17 +1210,23 @@ void main() {
           expect(stores.rit.isVolume2Unlocked, isTrue);
           expect(stores.rit.bucketList.isCompleted('bucket_101'), isTrue);
 
-          // 4) 当日再点第二卷 NO.102 -> 仍遵守每日防刷弹出温润倒计时卡
+          // 4) V11.5 取消每日限 1 件硬墙：当日再点第二卷 NO.102 直接畅通打开选图面板，不再弹倒计时拦截卡
           await tester.tap(
             find.byKey(const ValueKey<String>('bucket_card_bucket_102')),
           );
           await _pumpFrames(tester, 300);
           expect(
             find.byKey(const Key('bucket_daily_limit_dialog')),
+            findsNothing,
+          );
+          expect(
+            find.byKey(const Key('bucket_photo_picker_sheet')),
             findsOneWidget,
           );
-          await tester.tap(find.text('好，明天见'));
-          await _pumpFrames(tester, 200);
+          Navigator.of(
+            tester.element(find.byKey(const Key('bucket_photo_picker_sheet'))),
+          ).pop();
+          await _pumpFrames(tester, 240);
 
           // 5) 撤销当日新卷首件后礼遇名额立即恢复
           await stores.rit.uncompleteBucketItem('bucket_101');

@@ -20,6 +20,7 @@ import '../theme/app_theme.dart';
 import '../theme/app_window_spec.dart';
 import '../theme/theme_typography.dart';
 import '../utils/couple_label_parser.dart';
+import '../widgets/app_responsive_stage.dart';
 import '../widgets/couple_postcard_exchange_panel.dart';
 import '../widgets/gallery_back_button.dart';
 import '../widgets/gallery_page_route.dart';
@@ -466,6 +467,8 @@ class _TimeCapsulesPageState extends State<TimeCapsulesPage> {
       libraryStore: widget.libraryStore,
       ritualsStore: widget.ritualsStore,
       envelopeService: _envelopeService,
+      isPaired: _isCouplePaired,
+      partnerName: _pairedPartnerName,
     );
     if (!mounted || created == null) return;
     _deletedRemoteCapsuleIds.remove(created.id.trim());
@@ -636,8 +639,14 @@ class _TimeCapsulesPageState extends State<TimeCapsulesPage> {
     final confirmed = await showDialog<bool>(
       context: context,
       builder: (dCtx) {
+        final Size dSize = MediaQuery.sizeOf(dCtx);
+        final bool tightDialog = dSize.width < 360 || dSize.height < 520;
         return AlertDialog(
           key: const Key('capsule_early_open_confirm_dialog'),
+          scrollable: true,
+          insetPadding: tightDialog
+              ? const EdgeInsets.symmetric(horizontal: 16, vertical: 12)
+              : const EdgeInsets.symmetric(horizontal: 28, vertical: 20),
           backgroundColor: theme.paperFrameBg,
           shape: RoundedRectangleBorder(
             borderRadius: BorderRadius.circular(24),
@@ -810,8 +819,15 @@ class _TimeCapsulesPageState extends State<TimeCapsulesPage> {
     final theme = _activeTheme;
     final ok = await showDialog<bool>(
       context: context,
-      builder: (dCtx) => AlertDialog(
-        backgroundColor: theme.paperFrameBg,
+      builder: (dCtx) {
+        final Size dSize = MediaQuery.sizeOf(dCtx);
+        final bool tightDialog = dSize.width < 360 || dSize.height < 520;
+        return AlertDialog(
+          scrollable: true,
+          insetPadding: tightDialog
+              ? const EdgeInsets.symmetric(horizontal: 16, vertical: 12)
+              : const EdgeInsets.symmetric(horizontal: 28, vertical: 20),
+          backgroundColor: theme.paperFrameBg,
         shape: RoundedRectangleBorder(
           borderRadius: BorderRadius.circular(22),
           side: BorderSide(
@@ -850,7 +866,8 @@ class _TimeCapsulesPageState extends State<TimeCapsulesPage> {
             ),
           ),
         ],
-      ),
+      );
+      },
     );
     if (!mounted || ok != true) return;
     // 先记录远端屏蔽墓碑，防止本地删除后下一帧远端胶囊回流复活。
@@ -911,9 +928,59 @@ class _TimeCapsulesPageState extends State<TimeCapsulesPage> {
             remoteSealedOnly
                 .where((c) => c.canOpenAt(now.millisecondsSinceEpoch))
                 .length;
-        final int tabletCardColumns = isTabletLandscape
-            ? ((mediaSize.width - leftRailOuterWidth) >= 820.0 ? 3 : 2)
-            : (isTabletPortrait ? 2 : 1);
+        final double stageOuterWidth = windowSpec.contentMaxWidth.isFinite
+            ? math.min(mediaSize.width, windowSpec.contentMaxWidth)
+            : mediaSize.width;
+        final double rightAreaNetWidth = math.max(
+          240.0,
+          stageOuterWidth - leftRailOuterWidth - 8.0 - hPad,
+        );
+        // 3 列阈值提至净宽 >= 960dp，避免 1024~1120dp 平板强开 3 列挤压文字；手机横屏 2 列利用宽幅视口
+        final int cardColumns = isTabletLandscape
+            ? (rightAreaNetWidth >= 960.0 ? 3 : 2)
+            : ((isTabletPortrait || isPhoneLandscape) ? 2 : 1);
+
+        Widget buildSegmentBar() {
+          return clampResponsiveTextScale(
+            context: context,
+            maxScale: 1.25,
+            child: Container(
+              padding: const EdgeInsets.all(3),
+              decoration: BoxDecoration(
+                borderRadius: BorderRadius.circular(999),
+                color: theme.surfaceSecondary,
+                border: Border.all(
+                  color: theme.cardBorderColor,
+                  width: theme.cardBorderWidth,
+                ),
+              ),
+              child: Row(
+                children: <Widget>[
+                  _buildSegmentTab(
+                    key: const Key('capsules_tab_sealed'),
+                    index: 0,
+                    label: '待启封 · $totalSealedCount',
+                    theme: theme,
+                  ),
+                  _buildSegmentTab(
+                    key: const Key('capsules_tab_opened'),
+                    index: 1,
+                    label: '已启封珍藏 · $totalOpenedCount',
+                    theme: theme,
+                  ),
+                ],
+              ),
+            ),
+          );
+        }
+
+        final Widget? inlineCompactHeaderSliver =
+            (!isTabletLandscape && compactHeight)
+            ? SliverPadding(
+                padding: EdgeInsets.fromLTRB(hPad, 2, hPad, 10),
+                sliver: SliverToBoxAdapter(child: buildSegmentBar()),
+              )
+            : null;
 
         return AnnotatedRegion<SystemUiOverlayStyle>(
           value: SystemUiOverlayStyle(
@@ -929,263 +996,211 @@ class _TimeCapsulesPageState extends State<TimeCapsulesPage> {
             key: const Key('time_capsules_page'),
             backgroundColor: theme.canvasBase,
             body: SafeArea(
-            child: Column(
-              crossAxisAlignment: CrossAxisAlignment.stretch,
-              children: <Widget>[
-                // 顶栏（左缘严格对齐 spec.horizontalPadding）
-                Padding(
-                  padding: EdgeInsets.fromLTRB(
-                    hPad,
-                    compactHeight ? 4 : 6,
-                    hPad,
-                    compactHeight ? 4 : 6,
-                  ),
-                  child: Row(
-                    children: <Widget>[
-                      GalleryBackButton(
-                        key: const Key('capsules_back_btn'),
-                        theme: theme,
-                        tooltip: '返回上一页',
-                        onTap: () => _safePopCapsuleRoute(context),
-                      ),
-                      const SizedBox(width: 6),
-                      Expanded(
-                        child: Column(
-                          crossAxisAlignment: CrossAxisAlignment.start,
-                          children: <Widget>[
-                            Text(
-                              '时光胶囊信',
-                              maxLines: 1,
-                              overflow: TextOverflow.ellipsis,
-                              style: ThemeTypography.sectionHeadingStyle(
-                                color: theme.textPrimary,
-                                fontSize: 17.5,
-                                fontWeight: FontWeight.w600,
-                              ),
-                            ),
-                            Text(
-                              dueCount > 0
-                                  ? '有 $dueCount 封火漆信已到期可启封'
-                                  : '火漆封存 · 永久时光信笺陈列馆',
-                              maxLines: 1,
-                              overflow: TextOverflow.ellipsis,
-                              style: ThemeTypography.metaStyle(
-                                color: dueCount > 0
-                                    ? theme.accent
-                                    : theme.textSecondary,
-                                fontSize: 11,
-                              ),
-                            ),
-                          ],
-                        ),
-                      ),
-                      const SizedBox(width: 6),
-                      Semantics(
-                        button: true,
-                        label: '写一封时光胶囊信',
-                        child: SpringPressable(
-                          key: const Key('capsules_compose_btn'),
-                          onTap: _composeNewCapsule,
-                          borderRadius: 999,
-                          rippleColor: theme.accent,
-                          child: ConstrainedBox(
-                            constraints: const BoxConstraints(minHeight: 48),
-                            child: Center(
-                              widthFactor: 1.0,
-                              child: Container(
-                                padding: EdgeInsets.symmetric(
-                                  horizontal: compact ? 10 : 12,
-                                  vertical: 7,
+              child: Column(
+                crossAxisAlignment: CrossAxisAlignment.stretch,
+                children: <Widget>[
+                  // 顶栏：统一 AppResponsiveStage 对齐左右版心，消除三层阶梯错位
+                  AppResponsiveStage(
+                    spec: windowSpec,
+                    horizontalPadding: hPad,
+                    topPadding: compactHeight ? 2 : 6,
+                    bottomPadding: compactHeight ? 2 : 6,
+                    child: clampResponsiveTextScale(
+                      context: context,
+                      maxScale: 1.25,
+                      child: Row(
+                        children: <Widget>[
+                          GalleryBackButton(
+                            key: const Key('capsules_back_btn'),
+                            theme: theme,
+                            tooltip: '返回上一页',
+                            onTap: () => _safePopCapsuleRoute(context),
+                          ),
+                          const SizedBox(width: 6),
+                          Expanded(
+                            child: Column(
+                              crossAxisAlignment: CrossAxisAlignment.start,
+                              mainAxisSize: MainAxisSize.min,
+                              children: <Widget>[
+                                Text(
+                                  '时光胶囊信',
+                                  maxLines: 1,
+                                  overflow: TextOverflow.ellipsis,
+                                  style: ThemeTypography.sectionHeadingStyle(
+                                    color: theme.textPrimary,
+                                    fontSize: compactHeight ? 16 : 17.5,
+                                    fontWeight: FontWeight.w600,
+                                  ),
                                 ),
-                                decoration: BoxDecoration(
-                                  borderRadius: BorderRadius.circular(999),
-                                  color: theme.controlActiveBg,
-                                ),
-                                child: Row(
-                                  mainAxisSize: MainAxisSize.min,
-                                  children: <Widget>[
-                                    Icon(
-                                      Icons.edit_outlined,
-                                      size: 14,
-                                      color: theme.controlActiveFg,
+                                if (!compactHeight)
+                                  Text(
+                                    dueCount > 0
+                                        ? '有 $dueCount 封火漆信已到期可启封'
+                                        : '火漆封存 · 永久时光信笺陈列馆',
+                                    maxLines: 1,
+                                    overflow: TextOverflow.ellipsis,
+                                    style: ThemeTypography.metaStyle(
+                                      color: dueCount > 0
+                                          ? theme.accent
+                                          : theme.textSecondary,
+                                      fontSize: 11,
                                     ),
-                                    const SizedBox(width: 4),
-                                    Text(
-                                      '写一封',
-                                      style: ThemeTypography.metaStyle(
-                                        color: theme.controlActiveFg,
-                                        fontSize: 11.8,
-                                        fontWeight: FontWeight.w600,
-                                      ),
-                                    ),
-                                  ],
-                                ),
-                              ),
+                                  ),
+                              ],
                             ),
                           ),
-                        ),
-                      ),
-                    ],
-                  ),
-                ),
-
-                // 双分段极简 Tab（平板横屏收进左侧侧轨，手机横屏限宽 560dp，平板竖屏限宽 740dp）
-                if (!isTabletLandscape)
-                  Padding(
-                    padding: EdgeInsets.fromLTRB(
-                      hPad,
-                      2,
-                      hPad,
-                      compactHeight ? 8 : 12,
-                    ),
-                    child: Center(
-                      child: ConstrainedBox(
-                        constraints: BoxConstraints(
-                          maxWidth: isTabletPortrait
-                              ? 740.0
-                              : (isPhoneLandscape ? 560.0 : double.infinity),
-                        ),
-                        child: Container(
-                          padding: const EdgeInsets.all(3),
-                          decoration: BoxDecoration(
-                            borderRadius: BorderRadius.circular(999),
-                            color: theme.surfaceSecondary,
-                            border: Border.all(
-                              color: theme.cardBorderColor,
-                              width: theme.cardBorderWidth,
-                            ),
-                          ),
-                          child: Row(
-                            children: <Widget>[
-                              _buildSegmentTab(
-                                key: const Key('capsules_tab_sealed'),
-                                index: 0,
-                                label: '待启封 · $totalSealedCount',
-                                theme: theme,
-                              ),
-                              _buildSegmentTab(
-                                key: const Key('capsules_tab_opened'),
-                                index: 1,
-                                label: '已启封珍藏 · $totalOpenedCount',
-                                theme: theme,
-                              ),
-                            ],
-                          ),
-                        ),
-                      ),
-                    ),
-                  ),
-
-                Expanded(
-                  child: isTabletLandscape
-                      ? Row(
-                          key: const Key('capsules_tablet_landscape_split'),
-                          crossAxisAlignment: CrossAxisAlignment.stretch,
-                          children: <Widget>[
-                            SizedBox(
-                              width: leftRailOuterWidth,
-                              child: _buildTabletSideRail(
-                                theme: theme,
-                                hPad: hPad,
-                                sealedCount: totalSealedCount,
-                                openedCount: totalOpenedCount,
-                                dueCount: dueCount,
-                              ),
-                            ),
-                            Expanded(
-                              child: Padding(
-                                padding: const EdgeInsets.only(top: 8),
-                                child: KeyedSubtree(
-                                  key: const Key('split_right_pane_top'),
-                                  child: _tabIndex == 0
-                                      ? _buildSealedTab(
-                                          sealedList,
-                                          remoteSealedOnly,
-                                          now,
-                                          theme,
-                                          hPad,
-                                          compact,
-                                          columns: tabletCardColumns,
-                                          leftPadding: 8.0,
-                                          topPadding: 0.0,
-                                          compactHeight: compactHeight,
-                                        )
-                                      : _buildOpenedArchiveTab(
-                                          openedList,
-                                          remoteOpenedOnly,
-                                          theme,
-                                          hPad,
-                                          compact,
-                                          columns: tabletCardColumns,
-                                          leftPadding: 8.0,
-                                          topPadding: 0.0,
-                                          compactHeight: compactHeight,
-                                        ),
-                                ),
-                              ),
-                            ),
-                          ],
-                        )
-                      : (isTabletPortrait
-                          ? Center(
-                              child: ConstrainedBox(
-                                key: const Key('capsules_tablet_portrait_stage'),
-                                constraints: const BoxConstraints(
-                                  maxWidth: 740.0,
-                                ),
-                                child: _tabIndex == 0
-                                    ? _buildSealedTab(
-                                        sealedList,
-                                        remoteSealedOnly,
-                                        now,
-                                        theme,
-                                        hPad,
-                                        compact,
-                                        columns: tabletCardColumns,
-                                        compactHeight: compactHeight,
-                                      )
-                                    : _buildOpenedArchiveTab(
-                                        openedList,
-                                        remoteOpenedOnly,
-                                        theme,
-                                        hPad,
-                                        compact,
-                                        columns: tabletCardColumns,
-                                        compactHeight: compactHeight,
-                                      ),
-                              ),
-                            )
-                          : Center(
+                          const SizedBox(width: 6),
+                          Semantics(
+                            button: true,
+                            label: '写一封时光胶囊信',
+                            child: SpringPressable(
+                              key: const Key('capsules_compose_btn'),
+                              onTap: _composeNewCapsule,
+                              borderRadius: 999,
+                              rippleColor: theme.accent,
                               child: ConstrainedBox(
                                 constraints: BoxConstraints(
-                                  maxWidth: isPhoneLandscape
-                                      ? 560.0
-                                      : double.infinity,
+                                  minHeight: compactHeight ? 40 : 48,
                                 ),
-                                child: _tabIndex == 0
-                                    ? _buildSealedTab(
-                                        sealedList,
-                                        remoteSealedOnly,
-                                        now,
-                                        theme,
-                                        hPad,
-                                        compact,
-                                        compactHeight: compactHeight,
-                                      )
-                                    : _buildOpenedArchiveTab(
-                                        openedList,
-                                        remoteOpenedOnly,
-                                        theme,
-                                        hPad,
-                                        compact,
-                                        compactHeight: compactHeight,
-                                      ),
+                                child: Center(
+                                  widthFactor: 1.0,
+                                  child: Container(
+                                    padding: EdgeInsets.symmetric(
+                                      horizontal: compact ? 10 : 12,
+                                      vertical: 7,
+                                    ),
+                                    decoration: BoxDecoration(
+                                      borderRadius: BorderRadius.circular(999),
+                                      color: theme.controlActiveBg,
+                                    ),
+                                    child: Row(
+                                      mainAxisSize: MainAxisSize.min,
+                                      children: <Widget>[
+                                        Icon(
+                                          Icons.edit_outlined,
+                                          size: 14,
+                                          color: theme.controlActiveFg,
+                                        ),
+                                        const SizedBox(width: 4),
+                                        Text(
+                                          '写一封',
+                                          style: ThemeTypography.metaStyle(
+                                            color: theme.controlActiveFg,
+                                            fontSize: 11.8,
+                                            fontWeight: FontWeight.w600,
+                                          ),
+                                        ),
+                                      ],
+                                    ),
+                                  ),
+                                ),
                               ),
-                            )),
-                ),
-              ],
+                            ),
+                          ),
+                        ],
+                      ),
+                    ),
+                  ),
+
+                  // 双分段极简 Tab（平板横屏收进左轨；矮横屏随正文滚入 CustomScrollView 压缩双固定头；其余统一 AppResponsiveStage）
+                  if (!isTabletLandscape && !compactHeight)
+                    AppResponsiveStage(
+                      spec: windowSpec,
+                      horizontalPadding: hPad,
+                      topPadding: 2,
+                      bottomPadding: 12,
+                      child: buildSegmentBar(),
+                    ),
+
+                  Expanded(
+                    child: isTabletLandscape
+                        ? AppResponsiveStage(
+                            spec: windowSpec,
+                            horizontalPadding: 0,
+                            child: Row(
+                              key: const Key('capsules_tablet_landscape_split'),
+                              crossAxisAlignment: CrossAxisAlignment.stretch,
+                              children: <Widget>[
+                                SizedBox(
+                                  width: leftRailOuterWidth,
+                                  child: _buildTabletSideRail(
+                                    theme: theme,
+                                    hPad: hPad,
+                                    sealedCount: totalSealedCount,
+                                    openedCount: totalOpenedCount,
+                                    dueCount: dueCount,
+                                  ),
+                                ),
+                                Expanded(
+                                  child: Padding(
+                                    padding: const EdgeInsets.only(top: 8),
+                                    child: KeyedSubtree(
+                                      key: const Key('split_right_pane_top'),
+                                      child: _tabIndex == 0
+                                          ? _buildSealedTab(
+                                              sealedList,
+                                              remoteSealedOnly,
+                                              now,
+                                              theme,
+                                              hPad,
+                                              compact,
+                                              columns: cardColumns,
+                                              leftPadding: 8.0,
+                                              topPadding: 0.0,
+                                              compactHeight: compactHeight,
+                                            )
+                                          : _buildOpenedArchiveTab(
+                                              openedList,
+                                              remoteOpenedOnly,
+                                              theme,
+                                              hPad,
+                                              compact,
+                                              columns: cardColumns,
+                                              leftPadding: 8.0,
+                                              topPadding: 0.0,
+                                              compactHeight: compactHeight,
+                                            ),
+                                    ),
+                                  ),
+                                ),
+                              ],
+                            ),
+                          )
+                        : AppResponsiveStage(
+                            spec: windowSpec,
+                            horizontalPadding: 0,
+                            child: KeyedSubtree(
+                              key: isTabletPortrait
+                                  ? const Key('capsules_tablet_portrait_stage')
+                                  : null,
+                              child: _tabIndex == 0
+                                  ? _buildSealedTab(
+                                      sealedList,
+                                      remoteSealedOnly,
+                                      now,
+                                      theme,
+                                      hPad,
+                                      compact,
+                                      columns: cardColumns,
+                                      compactHeight: compactHeight,
+                                      leadingSliver: inlineCompactHeaderSliver,
+                                    )
+                                  : _buildOpenedArchiveTab(
+                                      openedList,
+                                      remoteOpenedOnly,
+                                      theme,
+                                      hPad,
+                                      compact,
+                                      columns: cardColumns,
+                                      compactHeight: compactHeight,
+                                      leadingSliver: inlineCompactHeaderSliver,
+                                    ),
+                            ),
+                          ),
+                  ),
+                ],
+              ),
             ),
-          ),
           ),
         );
       },
@@ -1440,12 +1455,13 @@ class _TimeCapsulesPageState extends State<TimeCapsulesPage> {
     double? leftPadding,
     double? topPadding,
     bool compactHeight = false,
+    Widget? leadingSliver,
   }) {
     final CoupleSpaceStore? coupleStore = widget.coupleSpaceStore;
     final bool isCouplePaired = coupleStore != null && coupleStore.isPaired;
 
     if (list.isEmpty && remoteCapsules.isEmpty) {
-      return _buildEmptyState(
+      final Widget emptyBody = _buildEmptyState(
         theme: theme,
         icon: Icons.mark_email_unread_outlined,
         title: '还没有封存中的时光胶囊信',
@@ -1454,6 +1470,19 @@ class _TimeCapsulesPageState extends State<TimeCapsulesPage> {
         onCta: _composeNewCapsule,
         compactHeight: compactHeight,
       );
+      if (leadingSliver != null) {
+        return CustomScrollView(
+          key: const PageStorageKey<String>('capsules_sealed_scroll'),
+          physics: const BouncingScrollPhysics(
+            parent: AlwaysScrollableScrollPhysics(),
+          ),
+          slivers: <Widget>[
+            leadingSliver,
+            SliverFillRemaining(hasScrollBody: false, child: emptyBody),
+          ],
+        );
+      }
+      return emptyBody;
     }
 
     Widget buildSealedCard(TimeCapsuleEntry c) {
@@ -1483,23 +1512,72 @@ class _TimeCapsulesPageState extends State<TimeCapsulesPage> {
     }
 
     final int remoteCount = isCouplePaired ? remoteCapsules.length : 0;
-    final int totalCount = remoteCount + list.length;
     final double resolvedLeft = leftPadding ?? hPad;
     final double resolvedTop = topPadding ?? (columns > 1 ? 6 : 2);
+    final int remoteCols = resolveAdaptiveGridColumns(
+      maxColumns: columns,
+      itemCount: remoteCount,
+      minColumns: 1,
+    );
+    final int localCols = resolveAdaptiveGridColumns(
+      maxColumns: columns,
+      itemCount: list.length,
+      minColumns: 1,
+    );
 
+    // 远端伴侣投递胶囊卡与本地封存胶囊卡严格分块渲染，彻底避免高度差异在同行内互相拉歪
     return CustomScrollView(
       key: const PageStorageKey<String>('capsules_sealed_scroll'),
       physics: const BouncingScrollPhysics(
         parent: AlwaysScrollableScrollPhysics(),
       ),
       slivers: <Widget>[
-        SliverPadding(
-          padding: EdgeInsets.fromLTRB(resolvedLeft, resolvedTop, hPad, 28),
-          sliver: _buildLazyMultiColumnSliver(
-            itemCount: totalCount,
-            columns: columns,
-            itemBuilder: (idx) {
-              if (idx < remoteCount) {
+        ?leadingSliver,
+        if (remoteCount > 0) ...<Widget>[
+          SliverPadding(
+            padding: EdgeInsets.fromLTRB(
+              resolvedLeft + 2,
+              resolvedTop,
+              hPad + 2,
+              8,
+            ),
+            sliver: SliverToBoxAdapter(
+              child: Row(
+                children: <Widget>[
+                  Expanded(
+                    child: Text(
+                      '双人同步 · 待启封火漆信',
+                      maxLines: 1,
+                      overflow: TextOverflow.ellipsis,
+                      style: ThemeTypography.metaStyle(
+                        color: theme.accent,
+                        fontSize: 12,
+                        fontWeight: FontWeight.w600,
+                      ),
+                    ),
+                  ),
+                  Text(
+                    '共 $remoteCount 封',
+                    style: ThemeTypography.metaStyle(
+                      color: theme.textSecondary,
+                      fontSize: 11.2,
+                    ).copyWith(fontFeatures: ThemeTypography.tabularFigures),
+                  ),
+                ],
+              ),
+            ),
+          ),
+          SliverPadding(
+            padding: EdgeInsets.fromLTRB(
+              resolvedLeft,
+              0,
+              hPad,
+              list.isNotEmpty ? 14 : 28,
+            ),
+            sliver: _buildLazyMultiColumnSliver(
+              itemCount: remoteCount,
+              columns: remoteCols,
+              itemBuilder: (idx) {
                 final rc = remoteCapsules[idx];
                 return RemoteTimeCapsuleDeliveryCard(
                   key: ValueKey<String>(
@@ -1516,11 +1594,54 @@ class _TimeCapsulesPageState extends State<TimeCapsulesPage> {
                     _openRemoteCapsuleExperience(rc, isJustOpened: false),
                   ),
                 );
-              }
-              return buildSealedCard(list[idx - remoteCount]);
-            },
+              },
+            ),
           ),
-        ),
+        ],
+        if (list.isNotEmpty) ...<Widget>[
+          if (remoteCount > 0)
+            SliverPadding(
+              padding: EdgeInsets.fromLTRB(resolvedLeft + 2, 0, hPad + 2, 8),
+              sliver: SliverToBoxAdapter(
+                child: Row(
+                  children: <Widget>[
+                    Expanded(
+                      child: Text(
+                        '我的封存信笺',
+                        maxLines: 1,
+                        overflow: TextOverflow.ellipsis,
+                        style: ThemeTypography.metaStyle(
+                          color: theme.textSecondary,
+                          fontSize: 12,
+                          fontWeight: FontWeight.w600,
+                        ),
+                      ),
+                    ),
+                    Text(
+                      '共 ${list.length} 封',
+                      style: ThemeTypography.metaStyle(
+                        color: theme.textSecondary,
+                        fontSize: 11.2,
+                      ).copyWith(fontFeatures: ThemeTypography.tabularFigures),
+                    ),
+                  ],
+                ),
+              ),
+            ),
+          SliverPadding(
+            padding: EdgeInsets.fromLTRB(
+              resolvedLeft,
+              remoteCount > 0 ? 0 : resolvedTop,
+              hPad,
+              28,
+            ),
+            sliver: _buildLazyMultiColumnSliver(
+              itemCount: list.length,
+              columns: localCols,
+              itemBuilder: (idx) => buildSealedCard(list[idx]),
+            ),
+          ),
+        ],
       ],
     );
   }
@@ -1776,17 +1897,27 @@ class _TimeCapsulesPageState extends State<TimeCapsulesPage> {
                       ),
                     ),
                   ),
-                  GestureDetector(
-                    onTap: () => _confirmDeleteCapsule(c),
-                    child: Padding(
-                      padding: const EdgeInsets.symmetric(
-                        horizontal: 4,
-                        vertical: 6,
-                      ),
-                      child: Icon(
-                        Icons.delete_outline_rounded,
-                        size: 17,
-                        color: theme.textSecondary.withValues(alpha: 0.7),
+                  Semantics(
+                    button: true,
+                    label: '删除时光胶囊《${c.title}》',
+                    child: GestureDetector(
+                      key: ValueKey<String>('capsule_delete_${c.id}'),
+                      behavior: HitTestBehavior.opaque,
+                      onTap: () => _confirmDeleteCapsule(c),
+                      child: ConstrainedBox(
+                        constraints: const BoxConstraints(
+                          minWidth: 44,
+                          minHeight: 44,
+                        ),
+                        child: Center(
+                          widthFactor: 1.0,
+                          heightFactor: 1.0,
+                          child: Icon(
+                            Icons.delete_outline_rounded,
+                            size: 18,
+                            color: theme.textSecondary.withValues(alpha: 0.72),
+                          ),
+                        ),
                       ),
                     ),
                   ),
@@ -1807,12 +1938,13 @@ class _TimeCapsulesPageState extends State<TimeCapsulesPage> {
     double? leftPadding,
     double? topPadding,
     bool compactHeight = false,
+    Widget? leadingSliver,
   }) {
     final CoupleSpaceStore? coupleStore = widget.coupleSpaceStore;
     final bool isCouplePaired = coupleStore != null && coupleStore.isPaired;
 
     if (list.isEmpty && remoteOpenedCapsules.isEmpty) {
-      return _buildEmptyState(
+      final Widget emptyBody = _buildEmptyState(
         theme: theme,
         icon: Icons.auto_stories_outlined,
         title: '时光信笺陈列架还是空的',
@@ -1821,6 +1953,19 @@ class _TimeCapsulesPageState extends State<TimeCapsulesPage> {
         onCta: _composeNewCapsule,
         compactHeight: compactHeight,
       );
+      if (leadingSliver != null) {
+        return CustomScrollView(
+          key: const PageStorageKey<String>('capsules_opened_scroll'),
+          physics: const BouncingScrollPhysics(
+            parent: AlwaysScrollableScrollPhysics(),
+          ),
+          slivers: <Widget>[
+            leadingSliver,
+            SliverFillRemaining(hasScrollBody: false, child: emptyBody),
+          ],
+        );
+      }
+      return emptyBody;
     }
 
     // 按启封年份降序分组
@@ -1843,6 +1988,7 @@ class _TimeCapsulesPageState extends State<TimeCapsulesPage> {
           parent: AlwaysScrollableScrollPhysics(),
         ),
         slivers: <Widget>[
+          ?leadingSliver,
           if (hasRemoteSection) ...<Widget>[
             SliverPadding(
               padding: EdgeInsets.fromLTRB(resolvedLeft + 2, resolvedTop, hPad + 2, 8),
@@ -2289,8 +2435,14 @@ class _SendCapsulePartnerDialogState extends State<_SendCapsulePartnerDialog> {
   @override
   Widget build(BuildContext context) {
     final theme = widget.theme;
+    final Size dSize = MediaQuery.sizeOf(context);
+    final bool tightDialog = dSize.width < 360 || dSize.height < 520;
     return AlertDialog(
       key: const Key('capsule_send_partner_dialog'),
+      scrollable: true,
+      insetPadding: tightDialog
+          ? const EdgeInsets.symmetric(horizontal: 16, vertical: 12)
+          : const EdgeInsets.symmetric(horizontal: 28, vertical: 20),
       backgroundColor: theme.paperFrameBg,
       shape: RoundedRectangleBorder(
         borderRadius: BorderRadius.circular(24),

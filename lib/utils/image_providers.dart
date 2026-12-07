@@ -406,6 +406,21 @@ class PhotoImageProviders {
     _diskThumbProviderCache.removeWhere(
       (k, _) => matchesEntryPath(k.$1) || matchesEntryPath(k.$2),
     );
+    try {
+      final imageCache = PaintingBinding.instance.imageCache;
+      imageCache.evict(FileImage(File(cleanPath)));
+      imageCache.evict(FileImage(File(virtualUri)));
+      if (previousPath != null && previousPath != cleanPath) {
+        imageCache.evict(FileImage(File(previousPath)));
+      }
+      if (isOriginal &&
+          previousThumbPath != null &&
+          previousThumbPath != cleanPath) {
+        imageCache.evict(FileImage(File(previousThumbPath)));
+      }
+    } catch (_) {
+      // 无 WidgetsBinding 的纯 Dart 环境下安全忽略。
+    }
     syncBlobRevision.value += 1;
   }
 

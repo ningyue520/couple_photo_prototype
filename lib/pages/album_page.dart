@@ -30,6 +30,7 @@ import '../utils/scoped_photo_visibility_notifier.dart';
 import '../widgets/album_action_sheets.dart';
 import '../widgets/album_chapter_toc_sheet.dart';
 import '../widgets/album_cover_crop_sheet.dart';
+import '../widgets/app_responsive_stage.dart';
 import '../widgets/couple_postcard_exchange_panel.dart';
 import '../widgets/create_album_sheet.dart';
 import '../widgets/detent_pinch_zoom_stage.dart';
@@ -2668,7 +2669,10 @@ class _AlbumPageState extends State<AlbumPage> {
         final double heroHeight = isTabletPortrait
             ? 176.0 + MediaQuery.paddingOf(context).top
             : (windowSpec.isCompactHeight
-                  ? (screenSize.height * 0.36).clamp(132.0, 172.0)
+                  ? math.max(
+                      (screenSize.height * 0.36).clamp(132.0, 172.0),
+                      MediaQuery.paddingOf(context).top + 124.0,
+                    )
                   : (screenSize.height * 0.45).clamp(245.0, 385.0));
         _lastHeroHeight = isTabletLandscape ? 0.0 : heroHeight;
 
@@ -2703,17 +2707,20 @@ class _AlbumPageState extends State<AlbumPage> {
             !effectivePinned &&
             album.coverPhotoOrNull != null;
 
-        final Widget? coupleCollabBadge = isCouplePaired
+        final Widget? coupleCollabBadge = coupleStore != null
             ? Builder(
                 builder: (badgeCtx) {
-                  final SharedAlbumMeta? meta =
-                      coupleStore.mergeEngine.albums[album.albumId];
-                  final String badgeLabel = meta?.isSealedSurprise == true
-                      ? '惊喜盲盒'
-                      : (meta?.collabMode.label ?? '平等共管');
+                  final SharedAlbumMeta? meta = isCouplePaired
+                      ? coupleStore.mergeEngine.albums[album.albumId]
+                      : null;
+                  final bool isSealedSurprise =
+                      isCouplePaired && meta?.isSealedSurprise == true;
+                  final String badgeLabel = isSealedSurprise ? '惊喜筹备' : '共享';
                   return Semantics(
                     button: true,
-                    label: '相册协作模式：$badgeLabel',
+                    label: isCouplePaired
+                        ? '相册共享设置：$badgeLabel'
+                        : '共享这本相册（连线另一半）',
                     child: SpringPressable(
                       key: const Key('album_couple_collab_badge'),
                       onTap: () => unawaited(
@@ -2723,14 +2730,15 @@ class _AlbumPageState extends State<AlbumPage> {
                           theme: theme,
                           albumId: album.albumId,
                           albumTitle: album.title,
+                          coupleLibraryBridge: widget.coupleLibraryBridge,
                         ),
                       ),
                       borderRadius: 999,
                       rippleColor: theme.accent,
                       child: Container(
                         padding: const EdgeInsets.symmetric(
-                          horizontal: 9,
-                          vertical: 4,
+                          horizontal: 10,
+                          vertical: 4.5,
                         ),
                         decoration: BoxDecoration(
                           borderRadius: BorderRadius.circular(999),
@@ -2744,10 +2752,10 @@ class _AlbumPageState extends State<AlbumPage> {
                           mainAxisSize: MainAxisSize.min,
                           children: <Widget>[
                             Icon(
-                              meta?.isSealedSurprise == true
+                              isSealedSurprise
                                   ? Icons.card_giftcard_rounded
                                   : Icons.people_outline_rounded,
-                              size: 12,
+                              size: 13,
                               color: theme.accent,
                             ),
                             const SizedBox(width: 4),
@@ -2757,7 +2765,7 @@ class _AlbumPageState extends State<AlbumPage> {
                               softWrap: false,
                               style: ThemeTypography.metaStyle(
                                 color: theme.accent,
-                                fontSize: 10.8,
+                                fontSize: 11.2,
                                 fontWeight: FontWeight.w600,
                               ),
                             ),
@@ -3070,10 +3078,19 @@ class _AlbumPageState extends State<AlbumPage> {
                                   theme,
                                 )
                               : null,
-                          couplePaired: isCouplePaired,
-                          coupleCollabBadge: coupleCollabBadge,
-                          onOpenCoupleTriage: effectiveOnOpenCoupleTriage,
-                          onOpenCoView: effectiveOnOpenCoView,
+                          // 平板竖屏由上方精装头卡唯一承载双人共享/挑图/同屏入口，防止上下重复挂两份。
+                          couplePaired: isTabletPortrait
+                              ? false
+                              : isCouplePaired,
+                          coupleCollabBadge: isTabletPortrait
+                              ? null
+                              : coupleCollabBadge,
+                          onOpenCoupleTriage: isTabletPortrait
+                              ? null
+                              : effectiveOnOpenCoupleTriage,
+                          onOpenCoView: isTabletPortrait
+                              ? null
+                              : effectiveOnOpenCoView,
                         ),
                       ),
                     ] else
@@ -3366,6 +3383,8 @@ class _AlbumPageState extends State<AlbumPage> {
   }) {
     final screenWidth = MediaQuery.sizeOf(context).width;
     final dpr = MediaQuery.devicePixelRatioOf(context);
+    final double topInset = MediaQuery.paddingOf(context).top;
+    final bool isCompactHeight = AppWindowSpec.of(context).isCompactHeight;
     final cover = album.coverPhotoOrNull;
 
     return SizedBox(
@@ -3455,102 +3474,110 @@ class _AlbumPageState extends State<AlbumPage> {
             ),
           ),
 
-          // 封面底部信息 + 宝石播片钮
+          // 封面底部信息（手机横屏短视口自动缩字号、隐藏副标题并硬隔离顶钮区，杜绝重叠）
           Positioned(
+            top: isCompactHeight ? topInset + 54 : null,
             left: 20,
             right: 20,
-            bottom: 22,
-            child: Row(
-              crossAxisAlignment: CrossAxisAlignment.end,
-              children: <Widget>[
-                Expanded(
-                  child: Column(
-                    crossAxisAlignment: CrossAxisAlignment.start,
-                    mainAxisSize: MainAxisSize.min,
-                    children: <Widget>[
-                      Row(
-                        children: <Widget>[
-                          if (album.category.trim().isNotEmpty) ...<Widget>[
-                            Flexible(
-                              flex: 2,
-                              child: Container(
-                                padding: const EdgeInsets.symmetric(
-                                  horizontal: 9,
-                                  vertical: 3.5,
-                                ),
-                                decoration: BoxDecoration(
-                                  borderRadius: BorderRadius.circular(999),
-                                  color: const Color(0xCC2B2622),
-                                  border: Border.all(
-                                    color: Colors.white.withValues(alpha: 0.24),
-                                    width: 0.6,
+            bottom: isCompactHeight ? 14 : 22,
+            child: Align(
+              alignment: Alignment.bottomLeft,
+              child: Row(
+                crossAxisAlignment: CrossAxisAlignment.end,
+                children: <Widget>[
+                  Expanded(
+                    child: Column(
+                      crossAxisAlignment: CrossAxisAlignment.start,
+                      mainAxisSize: MainAxisSize.min,
+                      children: <Widget>[
+                        Row(
+                          children: <Widget>[
+                            if (album.category.trim().isNotEmpty) ...<Widget>[
+                              Flexible(
+                                flex: 2,
+                                child: Container(
+                                  padding: EdgeInsets.symmetric(
+                                    horizontal: isCompactHeight ? 8 : 9,
+                                    vertical: isCompactHeight ? 2.5 : 3.5,
+                                  ),
+                                  decoration: BoxDecoration(
+                                    borderRadius: BorderRadius.circular(999),
+                                    color: const Color(0xCC2B2622),
+                                    border: Border.all(
+                                      color: Colors.white.withValues(
+                                        alpha: 0.24,
+                                      ),
+                                      width: 0.6,
+                                    ),
+                                  ),
+                                  child: Text(
+                                    album.category,
+                                    maxLines: 1,
+                                    overflow: TextOverflow.ellipsis,
+                                    style: TextStyle(
+                                      fontSize: isCompactHeight ? 10.0 : 10.5,
+                                      color: Colors.white,
+                                      fontWeight: FontWeight.w500,
+                                    ),
                                   ),
                                 ),
-                                child: Text(
-                                  album.category,
-                                  maxLines: 1,
-                                  overflow: TextOverflow.ellipsis,
-                                  style: const TextStyle(
-                                    fontSize: 10.5,
-                                    color: Colors.white,
-                                    fontWeight: FontWeight.w500,
-                                  ),
+                              ),
+                              const SizedBox(width: 8),
+                            ],
+                            Expanded(
+                              flex: 3,
+                              child: Text(
+                                _displayCoverDateAndLabel(album),
+                                maxLines: 1,
+                                overflow: TextOverflow.ellipsis,
+                                style: AppTheme.secondaryMetaStyle.copyWith(
+                                  fontSize: isCompactHeight ? 10.8 : 11.5,
+                                  color: Colors.white.withValues(alpha: 0.86),
+                                  fontFeatures: ThemeTypography.tabularFigures,
                                 ),
                               ),
                             ),
-                            const SizedBox(width: 8),
                           ],
-                          Expanded(
-                            flex: 3,
-                            child: Text(
-                              _displayCoverDateAndLabel(album),
-                              maxLines: 1,
-                              overflow: TextOverflow.ellipsis,
-                              style: AppTheme.secondaryMetaStyle.copyWith(
-                                fontSize: 11.5,
-                                color: Colors.white.withValues(alpha: 0.86),
-                                fontFeatures: ThemeTypography.tabularFigures,
+                        ),
+                        SizedBox(height: isCompactHeight ? 3 : 6),
+                        Text(
+                          album.title,
+                          key: const Key('album_cover_hero_title'),
+                          maxLines: isCompactHeight ? 1 : 2,
+                          overflow: TextOverflow.ellipsis,
+                          style: AppTheme.albumTitleStyle.copyWith(
+                            fontSize: isCompactHeight ? 19 : 27,
+                            height: isCompactHeight ? 1.12 : 1.18,
+                            letterSpacing: theme.pack.titleLetterSpacing,
+                            color: Colors.white,
+                            shadows: <Shadow>[
+                              Shadow(
+                                color: AppTheme.warmScrimDark.withValues(
+                                  alpha: 0.42,
+                                ),
+                                blurRadius: 10,
                               ),
+                            ],
+                          ),
+                        ),
+                        if (!isCompactHeight &&
+                            album.subtitle.isNotEmpty) ...<Widget>[
+                          const SizedBox(height: 4),
+                          Text(
+                            album.subtitle,
+                            maxLines: 1,
+                            overflow: TextOverflow.ellipsis,
+                            style: AppTheme.bodyStyle.copyWith(
+                              fontSize: 13,
+                              color: Colors.white.withValues(alpha: 0.88),
                             ),
                           ),
                         ],
-                      ),
-                      const SizedBox(height: 6),
-                      Text(
-                        album.title,
-                        maxLines: 2,
-                        overflow: TextOverflow.ellipsis,
-                        style: AppTheme.albumTitleStyle.copyWith(
-                          fontSize: 27,
-                          height: 1.18,
-                          letterSpacing: theme.pack.titleLetterSpacing,
-                          color: Colors.white,
-                          shadows: <Shadow>[
-                            Shadow(
-                              color: AppTheme.warmScrimDark.withValues(
-                                alpha: 0.42,
-                              ),
-                              blurRadius: 10,
-                            ),
-                          ],
-                        ),
-                      ),
-                      if (album.subtitle.isNotEmpty) ...<Widget>[
-                        const SizedBox(height: 4),
-                        Text(
-                          album.subtitle,
-                          maxLines: 1,
-                          overflow: TextOverflow.ellipsis,
-                          style: AppTheme.bodyStyle.copyWith(
-                            fontSize: 13,
-                            color: Colors.white.withValues(alpha: 0.88),
-                          ),
-                        ),
                       ],
-                    ],
+                    ),
                   ),
-                ),
-              ],
+                ],
+              ),
             ),
           ),
         ],
@@ -3565,6 +3592,7 @@ class _AlbumPageState extends State<AlbumPage> {
     bool canManage = true,
   }) {
     return Row(
+      key: const Key('album_cover_top_nav_bar'),
       children: <Widget>[
         _buildHeroCircleAction(
           icon: Icons.arrow_back_ios_new_rounded,
@@ -3747,74 +3775,47 @@ class _AlbumPageState extends State<AlbumPage> {
     AdaptivePhotoTheme theme, {
     bool isTabletLandscape = false,
   }) {
-    return Padding(
-      padding: isTabletLandscape
-          ? const EdgeInsets.fromLTRB(12, 0, 16, 10)
-          : const EdgeInsets.fromLTRB(16, 10, 16, 2),
-      child: OpticalSurfaceCard(
-        key: const Key('album_reorder_guide_banner'),
-        theme: theme,
-        color: theme.paperFrameBg,
-        borderRadius: 14,
-        compact: true,
-        padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 8),
-        child: Row(
-          children: <Widget>[
-            Icon(Icons.drag_indicator_rounded, size: 16, color: theme.accent),
-            const SizedBox(width: 6),
-            Expanded(
-              child: Text(
-                '长按任意照片浮起拖拽，松手即保存自定义顺序',
-                maxLines: 2,
-                overflow: TextOverflow.ellipsis,
-                style: ThemeTypography.metaStyle(
-                  color: theme.textPrimary,
-                  fontSize: 11.8,
-                ),
+    final AppWindowSpec windowSpec = AppWindowSpec.of(context);
+    final bool isTabletPortrait =
+        windowSpec.isTabletDevice && !isTabletLandscape;
+    final Widget bannerCard = OpticalSurfaceCard(
+      key: const Key('album_reorder_guide_banner'),
+      theme: theme,
+      color: theme.paperFrameBg,
+      borderRadius: 14,
+      compact: true,
+      padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 8),
+      child: Row(
+        children: <Widget>[
+          Icon(Icons.drag_indicator_rounded, size: 16, color: theme.accent),
+          const SizedBox(width: 6),
+          Expanded(
+            child: Text(
+              '长按任意照片浮起拖拽，松手即保存自定义顺序',
+              maxLines: 2,
+              overflow: TextOverflow.ellipsis,
+              style: ThemeTypography.metaStyle(
+                color: theme.textPrimary,
+                fontSize: 11.8,
               ),
             ),
-            if (album.customOrderEnabled) ...<Widget>[
-              const SizedBox(width: 6),
-              SpringPressable(
-                key: const Key('album_reset_chrono_btn'),
-                onTap: () => _resetOrderToChronological(album, theme),
-                borderRadius: 999,
-                rippleColor: theme.accent,
-                child: Padding(
-                  padding: const EdgeInsets.symmetric(
-                    horizontal: 8,
-                    vertical: 5,
-                  ),
-                  child: Text(
-                    '按时间排序',
-                    style: ThemeTypography.metaStyle(
-                      color: theme.accent,
-                      fontSize: 11.5,
-                      fontWeight: FontWeight.w600,
-                    ),
-                  ),
-                ),
-              ),
-            ],
-            const SizedBox(width: 4),
+          ),
+          if (album.customOrderEnabled) ...<Widget>[
+            const SizedBox(width: 6),
             SpringPressable(
-              key: const Key('album_finish_reorder_btn'),
-              onTap: () => setState(() => _isReordering = false),
+              key: const Key('album_reset_chrono_btn'),
+              onTap: () => _resetOrderToChronological(album, theme),
               borderRadius: 999,
               rippleColor: theme.accent,
-              child: Container(
+              child: Padding(
                 padding: const EdgeInsets.symmetric(
-                  horizontal: 10,
+                  horizontal: 8,
                   vertical: 5,
                 ),
-                decoration: BoxDecoration(
-                  borderRadius: BorderRadius.circular(999),
-                  color: theme.controlActiveBg,
-                ),
                 child: Text(
-                  '完成',
+                  '按时间排序',
                   style: ThemeTypography.metaStyle(
-                    color: theme.controlActiveFg,
+                    color: theme.accent,
                     fontSize: 11.5,
                     fontWeight: FontWeight.w600,
                   ),
@@ -3822,8 +3823,48 @@ class _AlbumPageState extends State<AlbumPage> {
               ),
             ),
           ],
-        ),
+          const SizedBox(width: 4),
+          SpringPressable(
+            key: const Key('album_finish_reorder_btn'),
+            onTap: () => setState(() => _isReordering = false),
+            borderRadius: 999,
+            rippleColor: theme.accent,
+            child: Container(
+              padding: const EdgeInsets.symmetric(
+                horizontal: 10,
+                vertical: 5,
+              ),
+              decoration: BoxDecoration(
+                borderRadius: BorderRadius.circular(999),
+                color: theme.controlActiveBg,
+              ),
+              child: Text(
+                '完成',
+                style: ThemeTypography.metaStyle(
+                  color: theme.controlActiveFg,
+                  fontSize: 11.5,
+                  fontWeight: FontWeight.w600,
+                ),
+              ),
+            ),
+          ),
+        ],
       ),
+    );
+    if (isTabletPortrait) {
+      return AppResponsiveStage(
+        spec: windowSpec,
+        horizontalPadding: windowSpec.horizontalPadding,
+        topPadding: 10,
+        bottomPadding: 2,
+        child: bannerCard,
+      );
+    }
+    return Padding(
+      padding: isTabletLandscape
+          ? const EdgeInsets.fromLTRB(12, 0, 16, 10)
+          : const EdgeInsets.fromLTRB(16, 10, 16, 2),
+      child: bannerCard,
     );
   }
 
@@ -3838,18 +3879,23 @@ class _AlbumPageState extends State<AlbumPage> {
   }) {
     final screenWidth = MediaQuery.sizeOf(context).width;
     final bool isTabletLandscape = windowSpec.useLeftNavRail;
+    final bool isTabletPortrait =
+        windowSpec.isTabletDevice && !isTabletLandscape;
     final double stageWidth = isTabletLandscape
         ? math.max(320.0, screenWidth - TabletAlbumSplitView.leftRailWidth)
-        : screenWidth;
+        : (isTabletPortrait
+              ? math.min(screenWidth, windowSpec.contentMaxWidth)
+              : screenWidth);
     final dpr = MediaQuery.devicePixelRatioOf(context);
-    final bool isWideScreen = windowSpec.isTabletDevice;
     final double leftPad = isTabletLandscape
         ? 12.0
-        : (isWideScreen ? 24.0 : 16.0);
+        : (isTabletPortrait ? windowSpec.horizontalPadding : 16.0);
     final double rightPad = isTabletLandscape
         ? 16.0
-        : (isWideScreen ? 24.0 : 16.0);
-    final double hPad = isTabletLandscape ? 14.0 : (isWideScreen ? 24.0 : 16.0);
+        : (isTabletPortrait ? windowSpec.horizontalPadding : 16.0);
+    final double hPad = isTabletLandscape
+        ? 14.0
+        : (isTabletPortrait ? windowSpec.horizontalPadding : 16.0);
 
     Widget buildGridTile(PhotoItem photo, int globalIndex) {
       final provider = PhotoImageProviders.sharedGridTile(
@@ -4042,61 +4088,38 @@ class _AlbumPageState extends State<AlbumPage> {
         final chapter = dayChapters[cIdx];
         final int startOffset = offset;
         offset += chapter.photos.length;
+        final Widget chapterHeader = AlbumDayChapterHeader(
+          chapter: chapter,
+          theme: theme,
+          anchorKey: _keyForChapter(chapter.dateKey),
+          onEditTitle: (c) => _editDayChapterTitle(album, c, theme),
+          horizontalPadding: isTabletPortrait
+              ? 0.0
+              : (isTabletLandscape ? leftPad : hPad),
+          topPadding: cIdx == 0 ? (isTabletLandscape ? 2.0 : 14.0) : 20.0,
+          bottomPadding: 10,
+        );
         slivers.add(
           SliverToBoxAdapter(
             child: KeyedSubtree(
               key: (isTabletLandscape && cIdx == 0)
                   ? const Key('split_right_pane_top')
                   : null,
-              child: AlbumDayChapterHeader(
-                chapter: chapter,
-                theme: theme,
-                anchorKey: _keyForChapter(chapter.dateKey),
-                onEditTitle: (c) => _editDayChapterTitle(album, c, theme),
-                horizontalPadding: isTabletLandscape ? leftPad : hPad,
-                topPadding: cIdx == 0
-                    ? (isTabletLandscape ? 2.0 : 14.0)
-                    : 20.0,
-                bottomPadding: 10,
-              ),
+              child: isTabletPortrait
+                  ? AppResponsiveStage(
+                      spec: windowSpec,
+                      horizontalPadding: hPad,
+                      child: chapterHeader,
+                    )
+                  : chapterHeader,
             ),
           ),
         );
-        slivers.add(
-          SliverPadding(
-            padding: EdgeInsets.fromLTRB(leftPad, 0, rightPad, 8),
-            sliver: SliverGrid(
-              delegate: SliverChildBuilderDelegate(
-                (context, idx) =>
-                    buildGridTile(chapter.photos[idx], startOffset + idx),
-                childCount: chapter.photos.length,
-              ),
-              gridDelegate: SliverGridDelegateWithFixedCrossAxisCount(
-                crossAxisCount: effectiveGridCols,
-                crossAxisSpacing: 8,
-                mainAxisSpacing: 8,
-                childAspectRatio: 0.92,
-              ),
-            ),
-          ),
-        );
-      }
-      return slivers;
-    }
-
-    return <Widget>[
-      SliverPadding(
-        padding: EdgeInsets.fromLTRB(
-          leftPad,
-          isTabletLandscape ? 0.0 : 16.0,
-          rightPad,
-          12.0,
-        ),
-        sliver: SliverGrid(
-          key: isTabletLandscape ? const Key('split_right_pane_top') : null,
+        final Widget chapterGrid = SliverGrid(
           delegate: SliverChildBuilderDelegate(
-            (context, index) => buildGridTile(photos[index], index),
-            childCount: photos.length,
+            (context, idx) =>
+                buildGridTile(chapter.photos[idx], startOffset + idx),
+            childCount: chapter.photos.length,
           ),
           gridDelegate: SliverGridDelegateWithFixedCrossAxisCount(
             crossAxisCount: effectiveGridCols,
@@ -4104,8 +4127,55 @@ class _AlbumPageState extends State<AlbumPage> {
             mainAxisSpacing: 8,
             childAspectRatio: 0.92,
           ),
-        ),
+        );
+        slivers.add(
+          isTabletPortrait
+              ? buildResponsiveStageSliverWrapper(
+                  spec: windowSpec,
+                  horizontalPadding: hPad,
+                  bottomPadding: 8,
+                  sliver: chapterGrid,
+                )
+              : SliverPadding(
+                  padding: EdgeInsets.fromLTRB(leftPad, 0, rightPad, 8),
+                  sliver: chapterGrid,
+                ),
+        );
+      }
+      return slivers;
+    }
+
+    final Widget plainGrid = SliverGrid(
+      key: isTabletLandscape ? const Key('split_right_pane_top') : null,
+      delegate: SliverChildBuilderDelegate(
+        (context, index) => buildGridTile(photos[index], index),
+        childCount: photos.length,
       ),
+      gridDelegate: SliverGridDelegateWithFixedCrossAxisCount(
+        crossAxisCount: effectiveGridCols,
+        crossAxisSpacing: 8,
+        mainAxisSpacing: 8,
+        childAspectRatio: 0.92,
+      ),
+    );
+    return <Widget>[
+      isTabletPortrait
+          ? buildResponsiveStageSliverWrapper(
+              spec: windowSpec,
+              horizontalPadding: hPad,
+              topPadding: 16.0,
+              bottomPadding: 12.0,
+              sliver: plainGrid,
+            )
+          : SliverPadding(
+              padding: EdgeInsets.fromLTRB(
+                leftPad,
+                isTabletLandscape ? 0.0 : 16.0,
+                rightPad,
+                12.0,
+              ),
+              sliver: plainGrid,
+            ),
     ];
   }
 

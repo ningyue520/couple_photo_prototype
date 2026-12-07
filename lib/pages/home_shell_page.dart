@@ -2300,10 +2300,8 @@ class _HomeShellPageState extends State<HomeShellPage>
 
   Future<void> _handleDockPlusPressed(AdaptivePhotoTheme theme) async {
     if (_importFlowBusy) return;
-    if (_activeTab == HomeTab.timeline) {
-      await _handleQuickImportFromTimeline(theme);
-      return;
-    }
+    // V11.5：跨 Tab（相册 / 照片 / 拾光）点击 `+` 行为 100% 一致，收敛为 4 项高频创作：
+    // 导入照片 / 拍一张 / 新建相册 / 拼图同框。
     // 严格设备隔离：仅纯手机端（!isTabletDevice）启用底部液态玻璃 Dock 原地展开快捷菜单；
     // 平板横屏左轨与平板竖屏保持原有 showGalleryModalSheet 创作弹层零回归。
     if (!AppWindowSpec.of(context).isTabletDevice) {
@@ -2321,7 +2319,7 @@ class _HomeShellPageState extends State<HomeShellPage>
         theme: theme,
         sheetKey: const Key('home_plus_creation_sheet'),
         contentPadding: const EdgeInsets.fromLTRB(12, 0, 12, 12),
-        maxHeightFactor: 0.85,
+        maxHeightFactor: 0.72,
         builder: (sheetCtx) {
           var popped = false;
           void popChoice(String value) {
@@ -2350,14 +2348,14 @@ class _HomeShellPageState extends State<HomeShellPage>
                     ),
                   ),
                   title: Text(
-                    '从相册导入照片',
+                    '导入照片',
                     style: AppTheme.bodyStyle.copyWith(
                       color: theme.textPrimary,
                       fontWeight: FontWeight.w600,
                     ),
                   ),
                   subtitle: Text(
-                    '读取手机全部分类相册，选完一步归类',
+                    '从设备相册批量挑选，一步归类收录',
                     maxLines: 1,
                     overflow: TextOverflow.ellipsis,
                     style: AppTheme.secondaryMetaStyle.copyWith(
@@ -2374,20 +2372,20 @@ class _HomeShellPageState extends State<HomeShellPage>
                 ),
                 Divider(height: 1, color: theme.dividerColor),
                 ListTile(
-                  key: const Key('plus_action_scan_today_captures'),
+                  key: const Key('plus_action_capture_photo'),
                   leading: Icon(
-                    Icons.auto_awesome_outlined,
+                    Icons.photo_camera_outlined,
                     color: theme.accent,
                   ),
                   title: Text(
-                    '扫描今日拍摄',
+                    '拍一张',
                     style: AppTheme.bodyStyle.copyWith(
                       color: theme.textPrimary,
                       fontWeight: FontWeight.w600,
                     ),
                   ),
                   subtitle: Text(
-                    '端侧离线 AI 自动分类当天照片，按类精选导入',
+                    '快拍新瞬间并自动收入当前相册',
                     maxLines: 1,
                     overflow: TextOverflow.ellipsis,
                     style: AppTheme.secondaryMetaStyle.copyWith(
@@ -2400,24 +2398,24 @@ class _HomeShellPageState extends State<HomeShellPage>
                     size: 18,
                     color: theme.textSecondary,
                   ),
-                  onTap: () => popChoice('scan_today_captures'),
+                  onTap: () => popChoice('capture_photo'),
                 ),
                 Divider(height: 1, color: theme.dividerColor),
                 ListTile(
-                  key: const Key('plus_action_time_frame_camera'),
+                  key: const Key('plus_action_new_album'),
                   leading: Icon(
-                    Icons.camera_enhance_outlined,
+                    Icons.create_new_folder_outlined,
                     color: theme.accent,
                   ),
                   title: Text(
-                    '跨时空同框拍摄',
+                    '新建相册',
                     style: AppTheme.bodyStyle.copyWith(
                       color: theme.textPrimary,
                       fontWeight: FontWeight.w600,
                     ),
                   ),
                   subtitle: Text(
-                    '叠影轮廓与情侣姿势，隔空或故地同框',
+                    '可命名、选分类并立刻导入照片',
                     maxLines: 1,
                     overflow: TextOverflow.ellipsis,
                     style: AppTheme.secondaryMetaStyle.copyWith(
@@ -2430,7 +2428,7 @@ class _HomeShellPageState extends State<HomeShellPage>
                     size: 18,
                     color: theme.textSecondary,
                   ),
-                  onTap: () => popChoice('time_frame_camera'),
+                  onTap: () => popChoice('new_album'),
                 ),
                 Divider(height: 1, color: theme.dividerColor),
                 ListTile(
@@ -2440,7 +2438,7 @@ class _HomeShellPageState extends State<HomeShellPage>
                     color: theme.accent,
                   ),
                   title: Text(
-                    '高定出片拼图',
+                    '拼图同框',
                     style: AppTheme.bodyStyle.copyWith(
                       color: theme.textPrimary,
                       fontWeight: FontWeight.w600,
@@ -2461,99 +2459,6 @@ class _HomeShellPageState extends State<HomeShellPage>
                     color: theme.textSecondary,
                   ),
                   onTap: () => popChoice('editorial_collage'),
-                ),
-                Divider(height: 1, color: theme.dividerColor),
-                ListTile(
-                  key: const Key('plus_action_unseal_envelope'),
-                  leading: Icon(
-                    Icons.mark_email_read_outlined,
-                    color: theme.accent,
-                  ),
-                  title: Text(
-                    '拆封火漆信封',
-                    style: AppTheme.bodyStyle.copyWith(
-                      color: theme.textPrimary,
-                      fontWeight: FontWeight.w600,
-                    ),
-                  ),
-                  subtitle: Text(
-                    '导入 TA 寄来的单册影集或时光胶囊信',
-                    maxLines: 1,
-                    overflow: TextOverflow.ellipsis,
-                    style: AppTheme.secondaryMetaStyle.copyWith(
-                      fontSize: 12,
-                      color: theme.textSecondary,
-                    ),
-                  ),
-                  trailing: Icon(
-                    Icons.chevron_right_rounded,
-                    size: 18,
-                    color: theme.textSecondary,
-                  ),
-                  onTap: () => popChoice('unseal_envelope'),
-                ),
-                Divider(height: 1, color: theme.dividerColor),
-                ListTile(
-                  key: const Key('plus_action_capture_photo'),
-                  leading: Icon(
-                    Icons.photo_camera_outlined,
-                    color: theme.accent,
-                  ),
-                  title: Text(
-                    '拍一张立刻收录',
-                    style: AppTheme.bodyStyle.copyWith(
-                      color: theme.textPrimary,
-                    ),
-                  ),
-                  subtitle: Text(
-                    '快拍新瞬间并自动收入当前相册',
-                    maxLines: 1,
-                    overflow: TextOverflow.ellipsis,
-                    style: AppTheme.secondaryMetaStyle.copyWith(
-                      fontSize: 12,
-                      color: theme.textSecondary,
-                    ),
-                  ),
-                  onTap: () => popChoice('capture_photo'),
-                ),
-                Divider(height: 1, color: theme.dividerColor),
-                ListTile(
-                  key: const Key('plus_action_new_album'),
-                  leading: Icon(
-                    Icons.add_photo_alternate_outlined,
-                    color: theme.accent,
-                  ),
-                  title: Text(
-                    '新建一本相册',
-                    style: AppTheme.bodyStyle.copyWith(
-                      color: theme.textPrimary,
-                    ),
-                  ),
-                  subtitle: Text(
-                    '可命名、选分类并立刻导入照片',
-                    maxLines: 1,
-                    overflow: TextOverflow.ellipsis,
-                    style: AppTheme.secondaryMetaStyle.copyWith(
-                      fontSize: 12,
-                      color: theme.textSecondary,
-                    ),
-                  ),
-                  onTap: () => popChoice('new_album'),
-                ),
-                Divider(height: 1, color: theme.dividerColor),
-                ListTile(
-                  key: const Key('plus_action_new_category'),
-                  leading: Icon(
-                    Icons.sell_outlined,
-                    color: theme.accent,
-                  ),
-                  title: Text(
-                    '新建相册分类',
-                    style: AppTheme.bodyStyle.copyWith(
-                      color: theme.textPrimary,
-                    ),
-                  ),
-                  onTap: () => popChoice('new_category'),
                 ),
               ],
             ),
@@ -3443,9 +3348,7 @@ class _HomeShellPageState extends State<HomeShellPage>
         final windowSpec = AppWindowSpec.of(context);
         final bool useLeftRail = windowSpec.useLeftNavRail;
         final bool plusMenuAllowed =
-            !windowSpec.isTabletDevice &&
-            _activeTab != HomeTab.timeline &&
-            !effectiveTimelineSelecting;
+            !windowSpec.isTabletDevice && !effectiveTimelineSelecting;
         if (_plusMenuExpanded.value && !plusMenuAllowed) {
           WidgetsBinding.instance.addPostFrameCallback((_) {
             if (mounted && _plusMenuExpanded.value) {
@@ -3732,6 +3635,9 @@ class _HomeShellPageState extends State<HomeShellPage>
                                     coupleStore
                                         ?.hasUnreadPartnerUnboundNotice ==
                                     true,
+                                suppressRedundantCouplePill:
+                                    _activeTab == HomeTab.albums &&
+                                    _isCouplePaired,
                                 onCoupleSpaceTap: () =>
                                     _openCoupleSpaceHub(theme),
                               );

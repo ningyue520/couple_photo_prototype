@@ -13,6 +13,7 @@ import '../theme/app_window_spec.dart';
 import '../theme/gallery_theme_pack.dart';
 import '../theme/theme_typography.dart';
 import '../utils/image_providers.dart';
+import '../widgets/app_responsive_stage.dart';
 import '../widgets/framed_photo_shell.dart';
 import '../widgets/gallery_back_button.dart';
 import '../widgets/gallery_modal_sheet.dart';
@@ -225,6 +226,7 @@ class _TrashBinPageState extends State<TrashBinPage> {
       context: context,
       builder: (dCtx) => AlertDialog(
         key: const Key('trash_purge_confirm_dialog'),
+        scrollable: true,
         backgroundColor: theme.paperFrameBg,
         shape: RoundedRectangleBorder(
           borderRadius: BorderRadius.circular(22),
@@ -382,6 +384,7 @@ class _TrashBinPageState extends State<TrashBinPage> {
       context: context,
       builder: (dCtx) => AlertDialog(
         key: const Key('trash_empty_confirm_dialog'),
+        scrollable: true,
         backgroundColor: theme.paperFrameBg,
         shape: RoundedRectangleBorder(
           borderRadius: BorderRadius.circular(22),
@@ -622,7 +625,6 @@ class _TrashBinPageState extends State<TrashBinPage> {
         final bool isTablet = spec.isTabletDevice;
         final mediaPadding = MediaQuery.paddingOf(context);
         final safeBottom = mediaPadding.bottom;
-        final screenWidth = spec.width;
         final dpr = MediaQuery.devicePixelRatioOf(context);
         final sizeLabel = _formatBytes(store.trashEstimatedBytes);
 
@@ -658,14 +660,12 @@ class _TrashBinPageState extends State<TrashBinPage> {
                           ? _buildEmptyState(
                               theme,
                               spec,
-                              safeBottom,
                               isTablet: isTablet,
                             )
                           : _buildTrashGrid(
                               theme: theme,
                               spec: spec,
                               items: items,
-                              screenWidth: screenWidth,
                               dpr: dpr,
                               safePadding: mediaPadding,
                             ),
@@ -706,21 +706,18 @@ class _TrashBinPageState extends State<TrashBinPage> {
     required String sizeLabel,
   }) {
     final subtitleParts = <String>[
-      '最多保留 30 天',
-      '共 ${items.length} 项（$totalPhotos 张）',
+      '共 ${items.length} 项 · $totalPhotos 张',
       if (sizeLabel.isNotEmpty) '约 $sizeLabel',
     ];
     final double hPad = spec.isTabletDevice ? spec.horizontalPadding : 16.0;
 
     return SafeArea(
       bottom: false,
-      child: Padding(
-        padding: EdgeInsets.fromLTRB(
-          math.max(4.0, hPad - 5.0),
-          spec.isCompactHeight ? 4 : 8,
-          hPad,
-          spec.isCompactHeight ? 4 : 8,
-        ),
+      child: AppResponsiveStage(
+        spec: spec,
+        horizontalPadding: hPad,
+        topPadding: spec.isCompactHeight ? 4 : 8,
+        bottomPadding: spec.isCompactHeight ? 4 : 8,
         child: Row(
           children: <Widget>[
             GalleryBackButton(
@@ -763,8 +760,9 @@ class _TrashBinPageState extends State<TrashBinPage> {
               const SizedBox(width: 8),
               Flexible(
                 flex: 0,
-                child: MediaQuery.withClampedTextScaling(
-                  maxScaleFactor: 1.15,
+                child: clampResponsiveTextScale(
+                  context: context,
+                  maxScale: 1.15,
                   child: Row(
                     mainAxisSize: MainAxisSize.min,
                     children: <Widget>[
@@ -774,9 +772,14 @@ class _TrashBinPageState extends State<TrashBinPage> {
                         borderRadius: 999,
                         rippleColor: theme.accent,
                         child: Container(
+                          constraints: const BoxConstraints(
+                            minWidth: 44,
+                            minHeight: 44,
+                          ),
+                          alignment: Alignment.center,
                           padding: const EdgeInsets.symmetric(
-                            horizontal: 11,
-                            vertical: 7,
+                            horizontal: 13,
+                            vertical: 8,
                           ),
                           decoration: BoxDecoration(
                             borderRadius: BorderRadius.circular(999),
@@ -796,7 +799,7 @@ class _TrashBinPageState extends State<TrashBinPage> {
                             softWrap: false,
                             overflow: TextOverflow.ellipsis,
                             style: AppTheme.bodyStyle.copyWith(
-                              fontSize: 12,
+                              fontSize: 12.2,
                               fontWeight: FontWeight.w500,
                               color: _isSelecting
                                   ? theme.accent
@@ -814,9 +817,14 @@ class _TrashBinPageState extends State<TrashBinPage> {
                         borderRadius: 999,
                         rippleColor: theme.dangerColor,
                         child: Container(
+                          constraints: const BoxConstraints(
+                            minWidth: 44,
+                            minHeight: 44,
+                          ),
+                          alignment: Alignment.center,
                           padding: const EdgeInsets.symmetric(
-                            horizontal: 11,
-                            vertical: 7,
+                            horizontal: 13,
+                            vertical: 8,
                           ),
                           decoration: BoxDecoration(
                             borderRadius: BorderRadius.circular(999),
@@ -832,7 +840,7 @@ class _TrashBinPageState extends State<TrashBinPage> {
                             softWrap: false,
                             overflow: TextOverflow.ellipsis,
                             style: AppTheme.bodyStyle.copyWith(
-                              fontSize: 12,
+                              fontSize: 12.2,
                               fontWeight: FontWeight.w500,
                               color: theme.dangerColor,
                             ),
@@ -852,8 +860,7 @@ class _TrashBinPageState extends State<TrashBinPage> {
 
   Widget _buildEmptyState(
     AdaptivePhotoTheme theme,
-    AppWindowSpec spec,
-    double safeBottom, {
+    AppWindowSpec spec, {
     required bool isTablet,
   }) {
     final bool compactH = spec.isCompactHeight;
@@ -866,7 +873,7 @@ class _TrashBinPageState extends State<TrashBinPage> {
             28,
             compactH ? 10 : 20,
             28,
-            compactH ? 16 : (safeBottom + 40),
+            compactH ? 16 : 24,
           ),
           child: ConstrainedBox(
             constraints: BoxConstraints(
@@ -948,7 +955,6 @@ class _TrashBinPageState extends State<TrashBinPage> {
     required AdaptivePhotoTheme theme,
     required AppWindowSpec spec,
     required List<TrashItemModel> items,
-    required double screenWidth,
     required double dpr,
     required EdgeInsets safePadding,
   }) {
@@ -956,33 +962,24 @@ class _TrashBinPageState extends State<TrashBinPage> {
         ? spec.horizontalPadding
         : 16.0;
     final double spacing = spec.isTabletDevice ? 14.0 : 12.0;
-    final double availW = math.max(
-      120.0,
-      screenWidth - safePadding.horizontal - horizontalPadding * 2,
-    );
-    final int crossAxisCount = spec.gridColumnsForWidth(
-      availW,
-      targetTileWidth: 158.0,
-      minCols: 2,
-      maxCols: 6,
-    );
-    final cellWidth =
-        (availW - spacing * (crossAxisCount - 1)) / crossAxisCount;
     final double safeBottom = safePadding.bottom;
+    final double clampedScale = MediaQuery.textScalerOf(
+      context,
+    ).scale(1.0).clamp(1.0, 1.15);
 
-    return CustomScrollView(
-      physics: const BouncingScrollPhysics(
-        parent: AlwaysScrollableScrollPhysics(),
-      ),
-      slivers: <Widget>[
-        SliverToBoxAdapter(
-          child: Padding(
-            padding: EdgeInsets.fromLTRB(
-              safePadding.left + horizontalPadding,
-              2,
-              safePadding.right + horizontalPadding,
-              12,
-            ),
+    return SafeArea(
+      top: false,
+      bottom: false,
+      child: CustomScrollView(
+        physics: const BouncingScrollPhysics(
+          parent: AlwaysScrollableScrollPhysics(),
+        ),
+        slivers: <Widget>[
+          buildResponsiveStageSliver(
+            spec: spec,
+            horizontalPadding: horizontalPadding,
+            topPadding: 2,
+            bottomPadding: 12,
             child: Container(
               padding: const EdgeInsets.symmetric(horizontal: 13, vertical: 9),
               decoration: BoxDecoration(
@@ -1011,43 +1008,65 @@ class _TrashBinPageState extends State<TrashBinPage> {
               ),
             ),
           ),
-        ),
-        SliverPadding(
-          padding: EdgeInsets.fromLTRB(
-            safePadding.left + horizontalPadding,
-            0,
-            safePadding.right + horizontalPadding,
-            0,
+          SliverLayoutBuilder(
+            builder: (context, constraints) {
+              final double crossExtent = constraints.crossAxisExtent;
+              final double stageWidth = spec.contentMaxWidth.isFinite
+                  ? math.min(crossExtent, spec.contentMaxWidth)
+                  : crossExtent;
+              final double outerSide = math.max(
+                0.0,
+                (crossExtent - stageWidth) / 2.0,
+              );
+              final double totalH = outerSide + horizontalPadding;
+              final double availW = math.max(
+                120.0,
+                stageWidth - horizontalPadding * 2,
+              );
+              final int crossAxisCount = spec.gridColumnsForWidth(
+                availW,
+                targetTileWidth: 158.0,
+                minCols: 2,
+                maxCols: 6,
+              );
+              final double cellWidth =
+                  (availW - spacing * (crossAxisCount - 1)) / crossAxisCount;
+              // FramedPhotoShell(compact:true) 的内照片区宽 = cellWidth - 14 - 2*border，
+              // 照片高比 cellWidth 矮约 15dp，加上顶 pad(7) + 边框(2) + footer(~36~43dp)，
+              // 精准校准为 cellWidth + (10 + 35*scale) 彻底消除每卡底约 25dp 死白边。
+              final double mainAxisExtent =
+                  cellWidth + (10.0 + 35.0 * clampedScale).ceilToDouble();
+
+              return SliverPadding(
+                padding: EdgeInsets.fromLTRB(totalH, 0, totalH, 0),
+                sliver: SliverGrid(
+                  gridDelegate: SliverGridDelegateWithFixedCrossAxisCount(
+                    crossAxisCount: crossAxisCount,
+                    crossAxisSpacing: spacing,
+                    mainAxisSpacing: spacing,
+                    mainAxisExtent: mainAxisExtent,
+                  ),
+                  delegate: SliverChildBuilderDelegate(
+                    (context, index) {
+                      final item = items[index];
+                      return _buildTrashCard(
+                        item: item,
+                        theme: theme,
+                        cellWidth: cellWidth,
+                        dpr: dpr,
+                      );
+                    },
+                    childCount: items.length,
+                  ),
+                ),
+              );
+            },
           ),
-          sliver: SliverGrid(
-            gridDelegate: SliverGridDelegateWithFixedCrossAxisCount(
-              crossAxisCount: crossAxisCount,
-              crossAxisSpacing: spacing,
-              mainAxisSpacing: spacing,
-              mainAxisExtent:
-                  cellWidth +
-                  (56.0 * MediaQuery.textScalerOf(context).scale(1.0).clamp(1.0, 1.15))
-                      .ceilToDouble() +
-                  8.0,
-            ),
-            delegate: SliverChildBuilderDelegate(
-              (context, index) {
-                final item = items[index];
-                return _buildTrashCard(
-                  item: item,
-                  theme: theme,
-                  cellWidth: cellWidth,
-                  dpr: dpr,
-                );
-              },
-              childCount: items.length,
-            ),
+          SliverToBoxAdapter(
+            child: SizedBox(height: safeBottom + (_isSelecting ? 98 : 28)),
           ),
-        ),
-        SliverToBoxAdapter(
-          child: SizedBox(height: safeBottom + (_isSelecting ? 98 : 28)),
-        ),
-      ],
+        ],
+      ),
     );
   }
 
@@ -1088,12 +1107,13 @@ class _TrashBinPageState extends State<TrashBinPage> {
               ? Duration.zero
               : const Duration(milliseconds: 160),
           curve: Curves.easeOutCubic,
-          child: FramedPhotoShell(
-            theme: theme,
-            compact: true,
-            footer: MediaQuery.withClampedTextScaling(
-              maxScaleFactor: 1.15,
-              child: Padding(
+          child: clampResponsiveTextScale(
+            context: context,
+            maxScale: 1.15,
+            child: FramedPhotoShell(
+              theme: theme,
+              compact: true,
+              footer: Padding(
                 padding: const EdgeInsets.fromLTRB(8, 6, 8, 8),
                 child: Column(
                   crossAxisAlignment: CrossAxisAlignment.start,
@@ -1124,141 +1144,166 @@ class _TrashBinPageState extends State<TrashBinPage> {
                   ],
                 ),
               ),
-            ),
-            child: AspectRatio(
-              aspectRatio: 1.0,
-              child: Stack(
-                fit: StackFit.expand,
-                children: <Widget>[
-                  _buildCoverImage(
-                    photo: coverPhoto,
-                    theme: theme,
-                    cellWidth: cellWidth,
-                    dpr: dpr,
-                  ),
-                  if (item.kind == TrashItemKind.album)
-                    Positioned(
-                      top: 6,
-                      left: 6,
-                      child: IgnorePointer(
-                        child: Container(
-                          padding: const EdgeInsets.symmetric(
-                            horizontal: 6,
-                            vertical: 2.5,
-                          ),
-                          decoration: BoxDecoration(
-                            borderRadius: BorderRadius.circular(999),
-                            color: AppTheme.warmScrimDark.withValues(
-                              alpha: 0.68,
-                            ),
-                          ),
-                          child: Row(
-                            mainAxisSize: MainAxisSize.min,
-                            children: <Widget>[
-                              const Icon(
-                                Icons.collections_outlined,
-                                size: 11,
-                                color: Colors.white,
+              child: AspectRatio(
+                aspectRatio: 1.0,
+                child: Stack(
+                  fit: StackFit.expand,
+                  children: <Widget>[
+                    _buildCoverImage(
+                      photo: coverPhoto,
+                      theme: theme,
+                      cellWidth: cellWidth,
+                      dpr: dpr,
+                    ),
+                    if (item.kind == TrashItemKind.album)
+                      Positioned(
+                        top: 6,
+                        left: 6,
+                        right: _isSelecting ? 34 : 6,
+                        child: Align(
+                          alignment: Alignment.topLeft,
+                          child: IgnorePointer(
+                            child: Container(
+                              padding: const EdgeInsets.symmetric(
+                                horizontal: 6,
+                                vertical: 2.5,
                               ),
-                              const SizedBox(width: 3),
-                              Text(
-                                '相册 · ${item.totalPhotoCount}',
-                                style: ThemeTypography.metaStyle(
-                                  color: Colors.white,
-                                  fontSize: 9.5,
-                                  fontWeight: FontWeight.w500,
-                                ).copyWith(
-                                  fontFeatures: ThemeTypography.tabularFigures,
+                              decoration: BoxDecoration(
+                                borderRadius: BorderRadius.circular(999),
+                                color: AppTheme.warmScrimDark.withValues(
+                                  alpha: 0.68,
                                 ),
                               ),
-                            ],
+                              child: Row(
+                                mainAxisSize: MainAxisSize.min,
+                                children: <Widget>[
+                                  const Icon(
+                                    Icons.collections_outlined,
+                                    size: 11,
+                                    color: Colors.white,
+                                  ),
+                                  const SizedBox(width: 3),
+                                  Flexible(
+                                    child: Text(
+                                      '相册 · ${item.totalPhotoCount}',
+                                      maxLines: 1,
+                                      overflow: TextOverflow.ellipsis,
+                                      style: ThemeTypography.metaStyle(
+                                        color: Colors.white,
+                                        fontSize: 9.5,
+                                        fontWeight: FontWeight.w500,
+                                      ).copyWith(
+                                        fontFeatures:
+                                            ThemeTypography.tabularFigures,
+                                      ),
+                                    ),
+                                  ),
+                                ],
+                              ),
+                            ),
+                          ),
+                        ),
+                      )
+                    else if (coverPhoto != null && coverPhoto.isMotion)
+                      Positioned(
+                        top: 6,
+                        left: 6,
+                        right: _isSelecting ? 34 : 6,
+                        child: Align(
+                          alignment: Alignment.topLeft,
+                          child: IgnorePointer(
+                            child: Container(
+                              padding: const EdgeInsets.symmetric(
+                                horizontal: 5.5,
+                                vertical: 2,
+                              ),
+                              decoration: BoxDecoration(
+                                borderRadius: BorderRadius.circular(999),
+                                color: AppTheme.warmScrimDark.withValues(
+                                  alpha: 0.64,
+                                ),
+                              ),
+                              child: Text(
+                                coverPhoto.isAnimatedImage ? 'GIF' : 'LIVE',
+                                maxLines: 1,
+                                overflow: TextOverflow.ellipsis,
+                                style: ThemeTypography.metaStyle(
+                                  color: Colors.white,
+                                  fontSize: 9,
+                                  letterSpacing: 0.6,
+                                  fontWeight: FontWeight.w600,
+                                ),
+                              ),
+                            ),
                           ),
                         ),
                       ),
-                    )
-                  else if (coverPhoto != null && coverPhoto.isMotion)
                     Positioned(
-                      top: 6,
                       left: 6,
-                      child: IgnorePointer(
-                        child: Container(
-                          padding: const EdgeInsets.symmetric(
-                            horizontal: 5.5,
-                            vertical: 2,
-                          ),
-                          decoration: BoxDecoration(
-                            borderRadius: BorderRadius.circular(999),
-                            color: AppTheme.warmScrimDark.withValues(
-                              alpha: 0.64,
-                            ),
-                          ),
-                          child: Text(
-                            coverPhoto.isAnimatedImage ? 'GIF' : 'LIVE',
-                            style: ThemeTypography.metaStyle(
-                              color: Colors.white,
-                              fontSize: 9,
-                              letterSpacing: 0.6,
-                              fontWeight: FontWeight.w600,
-                            ),
-                          ),
-                        ),
-                      ),
-                    ),
-                  Positioned(
-                    right: 6,
-                    bottom: 6,
-                    child: IgnorePointer(
-                      child: Container(
-                        padding: const EdgeInsets.symmetric(
-                          horizontal: 6.5,
-                          vertical: 2.5,
-                        ),
-                        decoration: BoxDecoration(
-                          borderRadius: BorderRadius.circular(999),
-                          color: urgent
-                              ? theme.dangerColor.withValues(alpha: 0.88)
-                              : AppTheme.warmScrimDark.withValues(alpha: 0.68),
-                        ),
-                        child: Text(
-                          '剩余 $remainingDays 天',
-                          style: ThemeTypography.metaStyle(
-                            color: urgent ? theme.onDanger : Colors.white,
-                            fontSize: 9.5,
-                            fontWeight: FontWeight.w600,
-                          ).copyWith(
-                            fontFeatures: ThemeTypography.tabularFigures,
-                          ),
-                        ),
-                      ),
-                    ),
-                  ),
-                  if (_isSelecting)
-                    Positioned(
-                      top: 6,
                       right: 6,
-                      child: Container(
-                        width: 22,
-                        height: 22,
-                        decoration: BoxDecoration(
-                          shape: BoxShape.circle,
-                          color: selected
-                              ? theme.accent
-                              : AppTheme.warmScrimDark.withValues(alpha: 0.45),
-                          border: Border.all(
-                            color: selected ? theme.accent : Colors.white,
-                            width: 1.5,
+                      bottom: 6,
+                      child: Align(
+                        alignment: Alignment.bottomRight,
+                        child: IgnorePointer(
+                          child: Container(
+                            padding: const EdgeInsets.symmetric(
+                              horizontal: 6.5,
+                              vertical: 2.5,
+                            ),
+                            decoration: BoxDecoration(
+                              borderRadius: BorderRadius.circular(999),
+                              color: urgent
+                                  ? theme.dangerColor.withValues(alpha: 0.88)
+                                  : AppTheme.warmScrimDark.withValues(
+                                      alpha: 0.68,
+                                    ),
+                            ),
+                            child: Text(
+                              '剩余 $remainingDays 天',
+                              maxLines: 1,
+                              overflow: TextOverflow.ellipsis,
+                              style: ThemeTypography.metaStyle(
+                                color: urgent ? theme.onDanger : Colors.white,
+                                fontSize: 9.5,
+                                fontWeight: FontWeight.w600,
+                              ).copyWith(
+                                fontFeatures: ThemeTypography.tabularFigures,
+                              ),
+                            ),
                           ),
                         ),
-                        child: selected
-                            ? Icon(
-                                Icons.check_rounded,
-                                size: 14,
-                                color: theme.onAccent,
-                              )
-                            : null,
                       ),
                     ),
-                ],
+                    if (_isSelecting)
+                      Positioned(
+                        top: 6,
+                        right: 6,
+                        child: Container(
+                          width: 22,
+                          height: 22,
+                          decoration: BoxDecoration(
+                            shape: BoxShape.circle,
+                            color: selected
+                                ? theme.accent
+                                : AppTheme.warmScrimDark.withValues(
+                                    alpha: 0.45,
+                                  ),
+                            border: Border.all(
+                              color: selected ? theme.accent : Colors.white,
+                              width: 1.5,
+                            ),
+                          ),
+                          child: selected
+                              ? Icon(
+                                  Icons.check_rounded,
+                                  size: 14,
+                                  color: theme.onAccent,
+                                )
+                              : null,
+                        ),
+                      ),
+                  ],
+                ),
               ),
             ),
           ),

@@ -635,8 +635,8 @@ void main() {
       await interactions.load();
       interactions.markFlipDiscovered();
 
-      // 1. 默认 viewerDoubleTapZooms == false：双击仅心动点赞 +1 且缩放保持 1.0x
-      expect(library.viewerDoubleTapZooms, isFalse);
+      // 1. V11.5 默认 viewerDoubleTapZooms == true：双击默认 1.0x ↔ 2.5x 精准缩放
+      expect(library.viewerDoubleTapZooms, isTrue);
 
       final photo = PhotoItem(
         id: 'zoom_p1',
@@ -694,22 +694,7 @@ void main() {
       );
       await _pumpFrames(tester, 260);
 
-      final heartsInitial = interactions.extraHeartsFor(photo.id);
-      await tester.tapAt(const Offset(195, 422));
-      await tester.pump(const Duration(milliseconds: 50));
-      await tester.tapAt(const Offset(195, 422));
-      await _pumpFrames(tester, 260);
-      expect(interactions.extraHeartsFor(photo.id), greaterThan(heartsInitial));
-      final extImgBefore = tester.widget<ExtendedImage>(find.byType(ExtendedImage));
-      final gestureStateBefore =
-          (extImgBefore.extendedImageGestureKey!
-                  as GlobalKey<ExtendedImageGestureState>)
-              .currentState!;
-      expect(gestureStateBefore.gestureDetails?.totalScale ?? 1.0, closeTo(1.0, 0.05));
-
-      // 2. 开启双击缩放后：双击屏幕中央 -> 放大至 2.5x、升级 FilterQuality.high 且不再误加点赞
-      library.setViewerDoubleTapZooms(true);
-      await _pumpFrames(tester, 120);
+      // 1. 默认双击缩放：双击屏幕中央 -> 放大至 2.5x、升级 FilterQuality.high 且不误加点赞
       final heartsBefore = interactions.extraHeartsFor(photo.id);
       await tester.tapAt(const Offset(195, 422));
       await tester.pump(const Duration(milliseconds: 50));
@@ -731,6 +716,22 @@ void main() {
       await tester.tapAt(const Offset(195, 422));
       await _pumpFrames(tester, 300);
       expect(gestureState.gestureDetails?.totalScale ?? 1.0, closeTo(1.0, 0.1));
+
+      // 2. 手动关闭双击缩放后：双击不再缩放（保持 1.0x）
+      library.setViewerDoubleTapZooms(false);
+      await _pumpFrames(tester, 120);
+      final heartsInitial = interactions.extraHeartsFor(photo.id);
+      await tester.tapAt(const Offset(195, 422));
+      await tester.pump(const Duration(milliseconds: 50));
+      await tester.tapAt(const Offset(195, 422));
+      await _pumpFrames(tester, 260);
+      expect(interactions.extraHeartsFor(photo.id), greaterThan(heartsInitial));
+      final extImgAfter = tester.widget<ExtendedImage>(find.byType(ExtendedImage));
+      final gestureStateAfter =
+          (extImgAfter.extendedImageGestureKey!
+                  as GlobalKey<ExtendedImageGestureState>)
+              .currentState!;
+      expect(gestureStateAfter.gestureDetails?.totalScale ?? 1.0, closeTo(1.0, 0.05));
     });
   });
 

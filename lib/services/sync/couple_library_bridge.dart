@@ -1,7 +1,9 @@
 import 'dart:async';
 import 'dart:convert';
+import 'dart:io';
 
 import 'package:flutter/foundation.dart';
+import 'package:flutter/services.dart';
 
 import '../../models/album_model.dart';
 import '../../models/couple_space_model.dart';
@@ -17,6 +19,43 @@ import 'couple_space_store.dart';
 import 'couple_sync_merge_engine.dart';
 import 'couple_sync_protocol.dart';
 import 'lan_realtime_transport.dart';
+
+String _computeSha256BytesHexIsolate(Uint8List bytes) =>
+    SyncCryptoHelper.sha256BytesHex(bytes);
+
+/// 双人首次存量补推与增量同步实时进度快照（供配对页/同步中心/顶栏胶囊轻量监听）。
+@immutable
+class CoupleSyncProgress {
+  const CoupleSyncProgress({
+    this.syncedCount = 0,
+    this.totalCount = 0,
+    this.isSyncing = false,
+    this.statusText = '',
+  });
+
+  final int syncedCount;
+  final int totalCount;
+  final bool isSyncing;
+  final String statusText;
+
+  double get fraction => totalCount <= 0
+      ? (isSyncing ? 0.0 : 1.0)
+      : (syncedCount / totalCount).clamp(0.0, 1.0);
+
+  CoupleSyncProgress copyWith({
+    int? syncedCount,
+    int? totalCount,
+    bool? isSyncing,
+    String? statusText,
+  }) {
+    return CoupleSyncProgress(
+      syncedCount: syncedCount ?? this.syncedCount,
+      totalCount: totalCount ?? this.totalCount,
+      isSyncing: isSyncing ?? this.isSyncing,
+      statusText: statusText ?? this.statusText,
+    );
+  }
+}
 
 /// 带挚爱保护锁与「仅在我这里隐藏」出口的照片删除结果。
 @immutable
@@ -61,9 +100,12 @@ class CoupleLibraryBridge {
   }) {
     libraryStore.addLocalMutationListener(_onLocalLibraryMutation);
     libraryStore.addPhotosTransferredToVaultListener(_onPhotosTransferredToVault);
+    libraryStore.addListener(_onLibraryStoreChanged);
     coupleSpaceStore.addRemoteOpsAppliedListener(_onRemoteOpsApplied);
     coupleSpaceStore.addPartnerUnboundListener(_onPartnerUnbound);
     coupleSpaceStore.addListener(_onCoupleSpaceChanged);
+    coupleSpaceStore.onRequestBackfill = _handleStoreRequestedBackfill;
+    coupleSpaceStore.onRevealSurpriseAlbum = revealSurpriseAlbumAndSync;
     coupleSpaceStore.registerBridgeStateHooks(
       exporter: _exportBridgeState,
       importer: _importBridgeState,
@@ -84,13 +126,25 @@ class CoupleLibraryBridge {
   final Set<String> _appliedRemoteDiaryIds = <String>{};
   final Set<String> _hiddenForMePhotoIds = <String>{};
   final Set<String> _inFlightBlobDownloads = <String>{};
+  final Set<String> _inFlightShaBackfillKeys = <String>{};
   final Set<String> _pendingConfirmedTrashIds = <String>{};
+  final Set<String> _backfilledSpaceIds = <String>{};
+  final Set<String> _uploadedThumbBlobKeys = <String>{};
+  final ValueNotifier<CoupleSyncProgress> _syncProgressNotifier =
+      ValueNotifier<CoupleSyncProgress>(const CoupleSyncProgress());
+  Future<void>? _backfillInFlight;
   StreamSubscription<InboundLanBlobPacket>? _lanBlobSub;
   CoupleSyncTransport? _attachedTransportRef;
   String _lastSyncedCoupleNamesKey = '';
 
   static const String _sealedCapsuleV2Prefix = 'v2_enc:';
   static const int _maxInboundBlobBytes = 64 * 1024 * 1024;
+  static const int _maxBackfillHashFileBytes = 48 * 1024 * 1024;
+  static const int _isolateHashThresholdBytes = 256 * 1024;
+
+  /// 双人同步实时进度通知器（供配对页、同步中心与状态胶囊直接订阅）。
+  ValueListenable<CoupleSyncProgress> get syncProgressListenable =>
+      _syncProgressNotifier;
 
   /// 将 Dart [SyncBlobTier] 映射到 Android 原生通道契约 1 约定的 wire 值（`thumb`/`original`/`voice`）。
   static String _nativeWireTier(SyncBlobTier tier) => tier.nativeWireTier;
@@ -103,6 +157,8 @@ class CoupleLibraryBridge {
       },
       'hiddenForMePhotoIds': _hiddenForMePhotoIds.toList(growable: false),
       'appliedRemoteDiaryIds': _appliedRemoteDiaryIds.toList(growable: false),
+      if (_backfilledSpaceIds.isNotEmpty)
+        'backfilledSpaceIds': _backfilledSpaceIds.toList(growable: false),
     };
   }
 
@@ -140,6 +196,17 @@ class CoupleLibraryBridge {
               .where((s) => s.isNotEmpty),
         );
     }
+    final rawBackfilled = data['backfilledSpaceIds'];
+    if (rawBackfilled is List) {
+      _backfilledSpaceIds
+        ..clear()
+        ..addAll(
+          rawBackfilled
+              .whereType<String>()
+              .map((s) => s.trim())
+              .where((s) => s.isNotEmpty && !_isUnsafeText(s)),
+        );
+    }
   }
 
   /// 离线整库备份恢复后清空桥接内存集合，防止旧空间隔离层残留污染恢复后的图库。
@@ -148,8 +215,462 @@ class CoupleLibraryBridge {
     _appliedRemoteDiaryIds.clear();
     _hiddenForMePhotoIds.clear();
     _inFlightBlobDownloads.clear();
+    _inFlightShaBackfillKeys.clear();
     _pendingConfirmedTrashIds.clear();
+    _backfilledSpaceIds.clear();
+    _uploadedThumbBlobKeys.clear();
     _lastSyncedCoupleNamesKey = '';
+    if (!_disposed) {
+      _syncProgressNotifier.value = const CoupleSyncProgress();
+    }
+  }
+
+  void _onLibraryStoreChanged() {
+    if (_disposed || !coupleSpaceStore.isPaired) return;
+    if (libraryStore.isLoaded &&
+        !_backfilledSpaceIds.contains(coupleSpaceStore.space.spaceId)) {
+      unawaited(triggerInitialBackfillIfNeeded());
+    }
+  }
+
+  void _handleStoreRequestedBackfill() {
+    if (_disposed || !coupleSpaceStore.isPaired) return;
+    unawaited(triggerInitialBackfillIfNeeded());
+  }
+
+  /// 配对生效或主动触发时，扫描公开相册（自动跳过个人私享/暗室/回收站），
+  /// 为缺失 `sha256` 的本地照片补算真实哈希并写回，幂等入队 `albumMetaUpdate` + `photoUpsert`
+  /// 并分批推送 256px WebP 缩略图（Wi-Fi 全量模式同步推送原图）。
+  Future<void> triggerInitialBackfillIfNeeded({bool force = false}) {
+    if (_disposed || !coupleSpaceStore.isPaired) {
+      return Future<void>.value();
+    }
+    final existing = _backfillInFlight;
+    if (existing != null) return existing;
+    final spaceId = coupleSpaceStore.space.spaceId.trim();
+    if (spaceId.isEmpty) return Future<void>.value();
+
+    final hasPendingThumbUpload =
+        coupleSpaceStore.activeTransport != null &&
+        coupleSpaceStore.hasLiveConnectedPeer &&
+        _hasUnpushedPublicThumbs();
+    if (!force &&
+        _backfilledSpaceIds.contains(spaceId) &&
+        !hasPendingThumbUpload) {
+      return Future<void>.value();
+    }
+    if (libraryStore.albums.isEmpty && !libraryStore.isLoaded) {
+      return Future<void>.value();
+    }
+
+    final future = _runInitialBackfill(spaceId: spaceId, force: force);
+    _backfillInFlight = future;
+    return future.whenComplete(() {
+      if (identical(_backfillInFlight, future)) {
+        _backfillInFlight = null;
+      }
+    });
+  }
+
+  bool _hasUnpushedPublicThumbs() {
+    if (coupleSpaceStore.space.bandwidthPolicy ==
+        SyncBandwidthPolicy.metadataOnly) {
+      return false;
+    }
+    for (final album in libraryStore.albums) {
+      final layer = layerForAlbum(album.albumId);
+      if (layer != SpaceIsolationLayer.shared) continue;
+      for (final photo in album.photos) {
+        if (!_isSafePhotoForSync(photo)) continue;
+        final path = photo.assetPath.trim();
+        if (path.isEmpty || path.startsWith(PhotoImageProviders.syncBlobScheme)) {
+          continue;
+        }
+        final sha = photo.sha256?.trim().toLowerCase() ?? '';
+        final key = LanAddressGuard.isValidBlobHash(sha) ? sha : photo.id;
+        if (!_uploadedThumbBlobKeys.contains(key)) {
+          return true;
+        }
+      }
+    }
+    return false;
+  }
+
+  Future<void> _runInitialBackfill({
+    required String spaceId,
+    required bool force,
+  }) async {
+    if (_disposed || !coupleSpaceStore.isPaired) return;
+    if (coupleSpaceStore.space.spaceId != spaceId) return;
+
+    final eligibleAlbums = <AlbumModel>[];
+    final workItems = <({AlbumModel album, SpaceIsolationLayer layer, PhotoItem photo})>[];
+
+    for (final album in libraryStore.albums) {
+      if (_isUnsafeText(album.albumId) || _isUnsafeText(album.title)) {
+        _blockedVaultMutationCount += 1;
+        continue;
+      }
+      final layer = layerForAlbum(album.albumId);
+      if (layer == SpaceIsolationLayer.personal) continue;
+      eligibleAlbums.add(album);
+      for (final photo in album.photos) {
+        if (!_isSafePhotoForSync(photo)) {
+          _blockedVaultMutationCount += 1;
+          continue;
+        }
+        workItems.add((album: album, layer: layer, photo: photo));
+      }
+    }
+
+    if (eligibleAlbums.isEmpty) {
+      _backfilledSpaceIds.add(spaceId);
+      coupleSpaceStore.requestPersist();
+      _emitSyncProgress(
+        const CoupleSyncProgress(
+          syncedCount: 0,
+          totalCount: 0,
+          isSyncing: false,
+          statusText: '已同步',
+        ),
+      );
+      return;
+    }
+
+    final totalCount = workItems.length;
+    var syncedCount = 0;
+    _emitSyncProgress(
+      CoupleSyncProgress(
+        syncedCount: 0,
+        totalCount: totalCount,
+        isSyncing: true,
+        statusText: totalCount > 0 ? '正在同步 0 / $totalCount 张' : '正在同步相册…',
+      ),
+    );
+
+    try {
+      for (final album in eligibleAlbums) {
+        if (_disposed ||
+            !coupleSpaceStore.isPaired ||
+            coupleSpaceStore.space.spaceId != spaceId) {
+          return;
+        }
+        final layer = layerForAlbum(album.albumId);
+        final existingMeta = coupleSpaceStore.mergeEngine.albums[album.albumId];
+        if (force || existingMeta == null) {
+          await coupleSpaceStore.configureAlbumCollab(
+            albumId: album.albumId,
+            title: album.title,
+            mode: existingMeta?.collabMode ??
+                (layer == SpaceIsolationLayer.surpriseDraft
+                    ? AlbumCollabMode.surpriseBox
+                    : AlbumCollabMode.equal),
+            layer: layer,
+            curatorMemberId: existingMeta?.curatorMemberId.isNotEmpty == true
+                ? existingMeta!.curatorMemberId
+                : coupleSpaceStore.myMemberId,
+          );
+        }
+      }
+
+      final blobUploadBatch = <Future<void>>[];
+      for (final item in workItems) {
+        if (_disposed ||
+            !coupleSpaceStore.isPaired ||
+            coupleSpaceStore.space.spaceId != spaceId) {
+          return;
+        }
+        final photo = item.photo;
+        final resolvedSha = await _resolveAndBackfillPhotoSha256(
+          albumId: item.album.albumId,
+          photo: photo,
+        );
+        final effectivePhoto =
+            (resolvedSha.isNotEmpty &&
+                resolvedSha != (photo.sha256 ?? '').trim().toLowerCase())
+            ? photo.copyWith(sha256: resolvedSha)
+            : photo;
+
+        final canonicalId = coupleSpaceStore.mergeEngine.resolveCanonicalPhotoId(
+          effectivePhoto.id,
+        );
+        final existingRecord = coupleSpaceStore.mergeEngine.photos[canonicalId];
+        final needsUpsert =
+            force ||
+            existingRecord == null ||
+            (resolvedSha.isNotEmpty &&
+                existingRecord.sha256.trim().toLowerCase() != resolvedSha);
+
+        final blobKey = resolvedSha.isNotEmpty
+            ? resolvedSha
+            : CoupleSpaceStore.canonicalChunkBlobHash(effectivePhoto.id);
+
+        if (needsUpsert) {
+          final cloudHashes = item.layer == SpaceIsolationLayer.shared
+              ? await _prepareCloudBlobsAndScheduleUpload(
+                  effectivePhoto,
+                  blobKey,
+                )
+              : (thumbBlobHash: '', originalBlobHash: '');
+          await coupleSpaceStore.addPhoto(
+            photoId: effectivePhoto.id,
+            albumId: item.album.albumId,
+            sha256: resolvedSha.isNotEmpty
+                ? resolvedSha
+                : (effectivePhoto.sha256 ?? ''),
+            caption: effectivePhoto.caption,
+            location: effectivePhoto.location,
+            dateLabel: effectivePhoto.dateLabel,
+            weatherTag: effectivePhoto.weatherTag,
+            takenAtMs: effectivePhoto.effectiveTakenAtMs,
+            thumbBlobHash: cloudHashes.thumbBlobHash,
+            originalBlobHash: cloudHashes.originalBlobHash,
+            fileSizeBytes: effectivePhoto.fileSizeBytes ?? 0,
+            layerOverride: item.layer,
+          );
+        }
+
+        if (item.layer == SpaceIsolationLayer.shared &&
+            coupleSpaceStore.activeTransport != null &&
+            coupleSpaceStore.activeTransport!.kind != SyncTransportKind.cloud &&
+            !effectivePhoto.assetPath
+                .trim()
+                .startsWith(PhotoImageProviders.syncBlobScheme) &&
+            (force || !_uploadedThumbBlobKeys.contains(blobKey))) {
+          blobUploadBatch.add(
+            _uploadPhotoMediaBlobsIfEligible(effectivePhoto, blobKey).then((_) {
+              if (coupleSpaceStore.hasLiveConnectedPeer ||
+                  coupleSpaceStore.activeTransport?.kind ==
+                      SyncTransportKind.webdav ||
+                  coupleSpaceStore.activeTransport?.kind ==
+                      SyncTransportKind.mock) {
+                _uploadedThumbBlobKeys.add(blobKey);
+              }
+            }),
+          );
+          if (blobUploadBatch.length >= 4) {
+            await Future.wait<void>(blobUploadBatch);
+            blobUploadBatch.clear();
+          }
+        }
+
+        syncedCount += 1;
+        _emitSyncProgress(
+          CoupleSyncProgress(
+            syncedCount: syncedCount,
+            totalCount: totalCount,
+            isSyncing: syncedCount < totalCount,
+            statusText: syncedCount < totalCount
+                ? '正在同步 $syncedCount / $totalCount 张'
+                : '已同步 $totalCount 张照片',
+          ),
+        );
+      }
+
+      if (blobUploadBatch.isNotEmpty) {
+        await Future.wait<void>(blobUploadBatch);
+        blobUploadBatch.clear();
+      }
+
+      _backfilledSpaceIds.add(spaceId);
+      coupleSpaceStore.requestPersist();
+      if (coupleSpaceStore.activeTransport != null) {
+        unawaited(coupleSpaceStore.syncNow().catchError((Object _) {
+          return const CoupleSyncRunSummary(executed: false);
+        }));
+      }
+      _emitSyncProgress(
+        CoupleSyncProgress(
+          syncedCount: totalCount,
+          totalCount: totalCount,
+          isSyncing: false,
+          statusText: totalCount > 0 ? '已同步 $totalCount 张照片' : '已同步',
+        ),
+      );
+    } catch (_) {
+      _emitSyncProgress(
+        CoupleSyncProgress(
+          syncedCount: syncedCount,
+          totalCount: totalCount,
+          isSyncing: false,
+          statusText: syncedCount > 0 ? '已同步 $syncedCount / $totalCount 张' : '',
+        ),
+      );
+    }
+  }
+
+  void _emitSyncProgress(CoupleSyncProgress progress) {
+    if (_disposed) return;
+    _syncProgressNotifier.value = progress;
+  }
+
+  Future<String> _resolveAndBackfillPhotoSha256({
+    required String albumId,
+    required PhotoItem photo,
+  }) async {
+    if (_disposed) return '';
+    final existing = photo.sha256?.trim().toLowerCase() ?? '';
+    if (LanAddressGuard.isValidBlobHash(existing)) {
+      return existing;
+    }
+    final cleanPath = photo.assetPath.trim();
+    if (cleanPath.isEmpty ||
+        cleanPath.startsWith(PhotoImageProviders.syncBlobScheme) ||
+        _isVaultPath(cleanPath)) {
+      return '';
+    }
+    try {
+      Uint8List? bytes;
+      if (cleanPath.startsWith('assets/')) {
+        try {
+          final data = await rootBundle.load(cleanPath);
+          bytes = data.buffer.asUint8List(
+            data.offsetInBytes,
+            data.lengthInBytes,
+          );
+        } catch (_) {
+          bytes = null;
+        }
+      } else {
+        final file = File(cleanPath);
+        if (await file.exists()) {
+          final len = await file.length();
+          if (len > 0 && len <= _maxBackfillHashFileBytes) {
+            bytes = await file.readAsBytes();
+          }
+        }
+      }
+      if (_disposed) return '';
+      if (bytes != null && bytes.isNotEmpty) {
+        final computed = bytes.length > _isolateHashThresholdBytes
+            ? await compute(_computeSha256BytesHexIsolate, bytes)
+            : SyncCryptoHelper.sha256BytesHex(bytes);
+        if (_disposed) return '';
+        if (LanAddressGuard.isValidBlobHash(computed)) {
+          libraryStore.backfillPhotoSha256(
+            albumId: albumId,
+            photoId: photo.id,
+            sha256: computed,
+          );
+          return computed;
+        }
+      }
+    } catch (_) {
+      // 无法读取本地文件时保持原状
+    }
+    return '';
+  }
+
+  /// 将磁盘 SHA-256 补算与加密媒体 Blob 上传完全解耦于 `_outboundTaskQueue`：
+  /// 既避免真机大文件读盘阻塞删照/点红心等轻量元数据同步，也杜绝 FakeAsync 下挂死 `flushPendingBridgeTasks()`。
+  void _scheduleBackgroundSha256BackfillAndUpload({
+    required String albumId,
+    required PhotoItem photo,
+    required SpaceIsolationLayer layer,
+    bool allowMediaUpload = true,
+  }) {
+    if (_disposed || !isSyncActive) return;
+    if (!_isSafePhotoForSync(photo)) return;
+    final existing = photo.sha256?.trim().toLowerCase() ?? '';
+    final cleanPath = photo.assetPath.trim();
+    final needsBackfill =
+        !LanAddressGuard.isValidBlobHash(existing) &&
+        cleanPath.isNotEmpty &&
+        !cleanPath.startsWith(PhotoImageProviders.syncBlobScheme) &&
+        !_isVaultPath(cleanPath);
+    final needsMediaUpload =
+        allowMediaUpload &&
+        layer == SpaceIsolationLayer.shared &&
+        coupleSpaceStore.activeTransport != null &&
+        coupleSpaceStore.activeTransport!.kind != SyncTransportKind.cloud;
+    if (!needsBackfill && !needsMediaUpload) return;
+
+    final taskKey = '$albumId:${photo.id}';
+    if (!_inFlightShaBackfillKeys.add(taskKey)) return;
+    unawaited(
+      _runBackgroundSha256BackfillAndUpload(
+        albumId: albumId,
+        photo: photo,
+        layer: layer,
+        needsBackfill: needsBackfill,
+        needsMediaUpload: needsMediaUpload,
+      ).whenComplete(() {
+        _inFlightShaBackfillKeys.remove(taskKey);
+      }),
+    );
+  }
+
+  Future<void> _runBackgroundSha256BackfillAndUpload({
+    required String albumId,
+    required PhotoItem photo,
+    required SpaceIsolationLayer layer,
+    required bool needsBackfill,
+    required bool needsMediaUpload,
+  }) async {
+    if (_disposed || !isSyncActive) return;
+    var resolvedSha = photo.sha256?.trim().toLowerCase() ?? '';
+    if (needsBackfill) {
+      final computed = await _resolveAndBackfillPhotoSha256(
+        albumId: albumId,
+        photo: photo,
+      );
+      if (_disposed || !isSyncActive) return;
+      if (computed.isNotEmpty) {
+        resolvedSha = computed;
+      }
+    }
+
+    // 确认照片仍存活于目标相册且未被软删入共同回收站，防止并发删图竞态复活。
+    final currentAlbum = libraryStore.albumById(albumId);
+    PhotoItem? currentPhoto;
+    if (currentAlbum != null) {
+      for (final p in currentAlbum.photos) {
+        if (p.id == photo.id) {
+          currentPhoto = p;
+          break;
+        }
+      }
+    }
+    if (currentPhoto == null) return;
+    final canonicalId = coupleSpaceStore.mergeEngine.resolveCanonicalPhotoId(
+      currentPhoto.id,
+    );
+    final existingRecord = coupleSpaceStore.mergeEngine.photos[canonicalId];
+    if (existingRecord != null && existingRecord.isTrashed) return;
+
+    final currentLayer = layerForAlbum(albumId);
+    if (currentLayer == SpaceIsolationLayer.personal) return;
+
+    if (needsBackfill &&
+        LanAddressGuard.isValidBlobHash(resolvedSha) &&
+        (existingRecord == null ||
+            existingRecord.sha256.trim().toLowerCase() != resolvedSha)) {
+      await coupleSpaceStore.addPhoto(
+        photoId: currentPhoto.id,
+        albumId: albumId,
+        sha256: resolvedSha,
+        caption: currentPhoto.caption,
+        location: currentPhoto.location,
+        dateLabel: currentPhoto.dateLabel,
+        weatherTag: currentPhoto.weatherTag,
+        takenAtMs: currentPhoto.effectiveTakenAtMs,
+        fileSizeBytes: currentPhoto.fileSizeBytes ?? 0,
+        layerOverride: currentLayer,
+      );
+    }
+
+    if (needsMediaUpload &&
+        !_disposed &&
+        isSyncActive &&
+        currentLayer == SpaceIsolationLayer.shared &&
+        coupleSpaceStore.activeTransport?.kind != SyncTransportKind.cloud) {
+      final blobKey = CoupleSpaceStore.canonicalChunkBlobHash(
+        resolvedSha.isNotEmpty ? resolvedSha : currentPhoto.id,
+      );
+      if (blobKey.isNotEmpty) {
+        await _uploadPhotoMediaBlobsIfEligible(currentPhoto, blobKey);
+      }
+    }
   }
 
   void _onCoupleSpaceChanged() {
@@ -167,13 +688,41 @@ class CoupleLibraryBridge {
       }
     }
     if (coupleSpaceStore.isPaired) {
+      final spaceId = coupleSpaceStore.space.spaceId.trim();
+      if (spaceId.isNotEmpty &&
+          !_backfilledSpaceIds.contains(spaceId) &&
+          (libraryStore.isLoaded || libraryStore.albums.isNotEmpty)) {
+        unawaited(triggerInitialBackfillIfNeeded());
+      }
       if (!libraryStore.isLoaded || libraryStore.isStorageFrozen) {
         return;
       }
       final selfName = coupleSpaceStore.space.me?.displayName.trim() ?? '';
-      final partnerName =
-          coupleSpaceStore.space.partner?.displayName.trim() ?? '';
-      final sig = '$selfName|$partnerName';
+      final partner = coupleSpaceStore.space.partner;
+      final partnerDeviceName =
+          partner != null && partner.devices.isNotEmpty
+              ? partner.devices.first.deviceName.trim()
+              : '';
+      var partnerName = partner?.displayName.trim() ?? '';
+      if (partnerName.isEmpty ||
+          (partnerName == '我' && (selfName.isEmpty || selfName == '我'))) {
+        const genericDeviceNames = <String>{
+          '我的手机',
+          '我的平板',
+          '我的设备',
+          '我的折叠屏',
+          '我的桌面端',
+          'Ta 的设备',
+          '伴侣设备',
+        };
+        partnerName =
+            (partnerDeviceName.isNotEmpty &&
+                    partnerDeviceName != selfName &&
+                    !genericDeviceNames.contains(partnerDeviceName))
+                ? partnerDeviceName
+                : 'Ta';
+      }
+      final sig = '$selfName|$partnerName|$partnerDeviceName';
       if (selfName.isNotEmpty &&
           partnerName.isNotEmpty &&
           sig != _lastSyncedCoupleNamesKey) {
@@ -183,6 +732,7 @@ class CoupleLibraryBridge {
           libraryStore.syncCoupleProfileFromSpace(
             selfName: selfName,
             partnerName: partnerName,
+            partnerDeviceName: partnerDeviceName,
           );
         } finally {
           _applyingRemoteDepth -= 1;
@@ -250,6 +800,7 @@ class CoupleLibraryBridge {
           localPath,
           isOriginal: packet.tier == SyncBlobTier.original,
         );
+        libraryStore.notifySyncedMediaUpdated();
       }
     } catch (_) {
       // 无插件或写盘异常静默忽略
@@ -361,9 +912,21 @@ class CoupleLibraryBridge {
   }) async {
     final cleanPath = assetPath.trim();
     if (cleanPath.isEmpty ||
-        cleanPath.startsWith('assets/') ||
         cleanPath.startsWith(PhotoImageProviders.syncBlobScheme) ||
         _isUnsafeText(cleanPath)) {
+      return null;
+    }
+    if (cleanPath.startsWith('assets/')) {
+      try {
+        final data = await rootBundle.load(cleanPath);
+        final bytes = data.buffer.asUint8List(
+          data.offsetInBytes,
+          data.lengthInBytes,
+        );
+        if (bytes.isNotEmpty && bytes.length <= 8 * 1024 * 1024) {
+          return bytes;
+        }
+      } catch (_) {}
       return null;
     }
     try {
@@ -406,7 +969,7 @@ class CoupleLibraryBridge {
     if (policy == SyncBandwidthPolicy.metadataOnly) {
       return (thumbBlobHash: '', originalBlobHash: '');
     }
-    final blobKey = canonicalHashKey.trim().toLowerCase();
+    final blobKey = CoupleSpaceStore.canonicalChunkBlobHash(canonicalHashKey);
     if (blobKey.isEmpty) {
       return (thumbBlobHash: '', originalBlobHash: '');
     }
@@ -472,7 +1035,7 @@ class CoupleLibraryBridge {
     final policy = coupleSpaceStore.space.bandwidthPolicy;
     if (policy == SyncBandwidthPolicy.metadataOnly) return;
 
-    final blobKey = canonicalHashKey.trim().toLowerCase();
+    final blobKey = CoupleSpaceStore.canonicalChunkBlobHash(canonicalHashKey);
     if (blobKey.isEmpty) return;
 
     final useCipherShaAsRemoteKey = transport.kind == SyncTransportKind.cloud;
@@ -580,6 +1143,7 @@ class CoupleLibraryBridge {
             path,
             isOriginal: tier == SyncBlobTier.original,
           );
+          libraryStore.notifySyncedMediaUpdated();
           return path;
         }
       }
@@ -619,6 +1183,7 @@ class CoupleLibraryBridge {
           path,
           isOriginal: tier == SyncBlobTier.original,
         );
+        libraryStore.notifySyncedMediaUpdated();
         return path;
       }
     } catch (_) {}
@@ -876,26 +1441,45 @@ class CoupleLibraryBridge {
     );
   }
 
-  /// 一键揭晓惊喜盲盒相册并补推该相册全部公开照片的加密缩略图/原图 Blob：
+  /// 一键揭晓惊喜盲盒相册并补推该相册全部公开照片的元数据与加密缩略图/原图 Blob：
   /// 筹备期（`surpriseDraft`）严禁外发任何媒体二进制，仅在揭晓瞬间由本方法安全补推。
-  Future<MergeApplyResult> revealSurpriseAlbumAndSync(String albumId) async {
+  Future<bool> revealSurpriseAlbumAndSync(String albumId) async {
     _assertNotVaultText(albumId, 'albumId');
     _albumLayers[albumId] = SpaceIsolationLayer.shared;
     coupleSpaceStore.requestPersist();
     final res = await coupleSpaceStore.revealSurpriseAlbum(albumId);
-    if (res.didMutateState && isSyncActive) {
+    if (isSyncActive) {
       final album = libraryStore.albumById(albumId);
       if (album != null) {
         for (final photo in album.photos) {
           if (!_isSafePhotoForSync(photo)) continue;
-          final blobKey = (photo.sha256 ?? '').trim().isNotEmpty
-              ? photo.sha256!.trim()
-              : photo.id;
-          unawaited(_uploadPhotoMediaBlobsIfEligible(photo, blobKey));
+          final effectiveSha = (photo.sha256 ?? '').trim();
+          final canonicalId = coupleSpaceStore.mergeEngine
+              .resolveCanonicalPhotoId(photo.id);
+          if (!coupleSpaceStore.mergeEngine.photos.containsKey(canonicalId)) {
+            await coupleSpaceStore.addPhoto(
+              photoId: photo.id,
+              albumId: albumId,
+              sha256: effectiveSha,
+              caption: photo.caption,
+              location: photo.location,
+              dateLabel: photo.dateLabel,
+              weatherTag: photo.weatherTag,
+              takenAtMs: photo.effectiveTakenAtMs,
+              fileSizeBytes: photo.fileSizeBytes ?? 0,
+              layerOverride: SpaceIsolationLayer.shared,
+            );
+          }
+          _scheduleBackgroundSha256BackfillAndUpload(
+            albumId: albumId,
+            photo: photo,
+            layer: SpaceIsolationLayer.shared,
+          );
         }
       }
     }
-    return res;
+    return res.didMutateState ||
+        coupleSpaceStore.mergeEngine.albums[albumId]?.isSurpriseRevealed == true;
   }
 
   /// 等待全部已排队的本地变更同步编码任务完成（测试与退出前刷盘用）。
@@ -987,7 +1571,7 @@ class CoupleLibraryBridge {
     });
   }
 
-  /// 收藏双心协同写入（同步本地 `MemoryInteractionStore` 与双人 `CoupleSpaceStore`）。
+  /// 收藏双心协同写入（同步本地 `MemoryInteractionStore` 持久化布尔收藏与双人 `CoupleSpaceStore`）。
   Future<void> toggleFavoriteHeart({
     required String albumId,
     required String photoId,
@@ -997,11 +1581,7 @@ class CoupleLibraryBridge {
       _blockedVaultMutationCount += 1;
       return;
     }
-    if (liked && interactionStore != null) {
-      if (interactionStore!.extraHeartsFor(photoId) <= 0) {
-        interactionStore!.addHeart(photoId);
-      }
-    }
+    interactionStore?.setFavorite(photoId, liked);
     if (!isSyncActive || !_isAlbumDeliverable(albumId)) {
       if (layerForAlbum(albumId) == SpaceIsolationLayer.personal) {
         _skippedPrivateMutationCount += 1;
@@ -1342,11 +1922,12 @@ class CoupleLibraryBridge {
           _blockedVaultMutationCount += 1;
           continue;
         }
+        final effectiveSha = (photo.sha256 ?? '').trim();
         _outboundMutationCount += 1;
         await coupleSpaceStore.addPhoto(
           photoId: photo.id,
           albumId: targetAlbumId,
-          sha256: photo.sha256 ?? '',
+          sha256: effectiveSha,
           caption: photo.caption,
           location: photo.location,
           dateLabel: photo.dateLabel,
@@ -1355,12 +1936,11 @@ class CoupleLibraryBridge {
           fileSizeBytes: photo.fileSizeBytes ?? 0,
           layerOverride: targetLayer,
         );
-        if (targetLayer == SpaceIsolationLayer.shared) {
-          final blobKey = (photo.sha256 ?? '').trim().isNotEmpty
-              ? photo.sha256!.trim()
-              : photo.id;
-          unawaited(_uploadPhotoMediaBlobsIfEligible(photo, blobKey));
-        }
+        _scheduleBackgroundSha256BackfillAndUpload(
+          albumId: targetAlbumId,
+          photo: photo,
+          layer: targetLayer,
+        );
       }
     });
   }
@@ -1401,9 +1981,10 @@ class CoupleLibraryBridge {
           _blockedVaultMutationCount += 1;
           continue;
         }
-        final blobKey = (photo.sha256 ?? '').trim().isNotEmpty
-            ? photo.sha256!.trim()
-            : photo.id;
+        final effectiveSha = (photo.sha256 ?? '').trim();
+        final blobKey = CoupleSpaceStore.canonicalChunkBlobHash(
+          effectiveSha.isNotEmpty ? effectiveSha : photo.id,
+        );
         final cloudHashes = layer == SpaceIsolationLayer.shared
             ? await _prepareCloudBlobsAndScheduleUpload(photo, blobKey)
             : (thumbBlobHash: '', originalBlobHash: '');
@@ -1411,7 +1992,7 @@ class CoupleLibraryBridge {
         await coupleSpaceStore.addPhoto(
           photoId: photo.id,
           albumId: album.albumId,
-          sha256: photo.sha256 ?? '',
+          sha256: effectiveSha,
           caption: photo.caption,
           location: photo.location,
           dateLabel: photo.dateLabel,
@@ -1422,10 +2003,13 @@ class CoupleLibraryBridge {
           fileSizeBytes: photo.fileSizeBytes ?? 0,
           layerOverride: layer,
         );
-        if (layer == SpaceIsolationLayer.shared &&
-            coupleSpaceStore.activeTransport?.kind != SyncTransportKind.cloud) {
-          unawaited(_uploadPhotoMediaBlobsIfEligible(photo, blobKey));
-        }
+        _scheduleBackgroundSha256BackfillAndUpload(
+          albumId: album.albumId,
+          photo: photo,
+          layer: layer,
+          allowMediaUpload:
+              coupleSpaceStore.activeTransport?.kind != SyncTransportKind.cloud,
+        );
       }
     });
   }
@@ -1479,9 +2063,10 @@ class CoupleLibraryBridge {
 
     _enqueueOutbound(() async {
       for (final photo in safePhotos) {
-        final blobKey = (photo.sha256 ?? '').trim().isNotEmpty
-            ? photo.sha256!.trim()
-            : photo.id;
+        final effectiveSha = (photo.sha256 ?? '').trim();
+        final blobKey = CoupleSpaceStore.canonicalChunkBlobHash(
+          effectiveSha.isNotEmpty ? effectiveSha : photo.id,
+        );
         final cloudHashes = layer == SpaceIsolationLayer.shared
             ? await _prepareCloudBlobsAndScheduleUpload(photo, blobKey)
             : (thumbBlobHash: '', originalBlobHash: '');
@@ -1489,7 +2074,7 @@ class CoupleLibraryBridge {
         await coupleSpaceStore.addPhoto(
           photoId: photo.id,
           albumId: event.albumId,
-          sha256: photo.sha256 ?? '',
+          sha256: effectiveSha,
           caption: photo.caption,
           location: photo.location,
           dateLabel: photo.dateLabel,
@@ -1500,10 +2085,13 @@ class CoupleLibraryBridge {
           fileSizeBytes: photo.fileSizeBytes ?? 0,
           layerOverride: layer,
         );
-        if (layer == SpaceIsolationLayer.shared &&
-            coupleSpaceStore.activeTransport?.kind != SyncTransportKind.cloud) {
-          unawaited(_uploadPhotoMediaBlobsIfEligible(photo, blobKey));
-        }
+        _scheduleBackgroundSha256BackfillAndUpload(
+          albumId: event.albumId,
+          photo: photo,
+          layer: layer,
+          allowMediaUpload:
+              coupleSpaceStore.activeTransport?.kind != SyncTransportKind.cloud,
+        );
       }
     });
   }
@@ -1885,12 +2473,16 @@ class CoupleLibraryBridge {
         final canonicalId = coupleSpaceStore.mergeEngine.resolveCanonicalPhotoId(
           op.entityId,
         );
+        // 绝不再用 likedByMemberIds.length 暴力覆盖 extraHearts 光尘计数；
+        // 仅同步本人名下多设备（同 memberId）的本地布尔收藏态，伴侣点赞由 dualHeartStateOf 独立体现，尊重本人当前收藏状态。
         if (interactionStore != null) {
-          final record = coupleSpaceStore.mergeEngine.photos[canonicalId];
-          final targetCount = record != null
-              ? record.likedByMemberIds.length
-              : (op.payload['liked'] == true ? 1 : 0);
-          interactionStore!.setExtraHearts(canonicalId, targetCount);
+          final likedMembers = coupleSpaceStore.mergeEngine.likedMemberIdsFor(
+            canonicalId,
+          );
+          final mineLiked = likedMembers.contains(coupleSpaceStore.myMemberId);
+          if (op.authorMemberId == coupleSpaceStore.myMemberId) {
+            interactionStore!.setFavorite(canonicalId, mineLiked);
+          }
         }
 
       case SyncOpType.diaryAppend:
@@ -2151,6 +2743,12 @@ class CoupleLibraryBridge {
         _handleMissingSyncBlobWithTier) {
       PhotoImageProviders.onMissingSyncBlobRequestedWithTier = null;
     }
+    if (coupleSpaceStore.onRequestBackfill == _handleStoreRequestedBackfill) {
+      coupleSpaceStore.onRequestBackfill = null;
+    }
+    if (coupleSpaceStore.onRevealSurpriseAlbum == revealSurpriseAlbumAndSync) {
+      coupleSpaceStore.onRevealSurpriseAlbum = null;
+    }
     coupleSpaceStore.unregisterBridgeStateHooks(
       exporter: _exportBridgeState,
       importer: _importBridgeState,
@@ -2159,8 +2757,10 @@ class CoupleLibraryBridge {
     libraryStore.removePhotosTransferredToVaultListener(
       _onPhotosTransferredToVault,
     );
+    libraryStore.removeListener(_onLibraryStoreChanged);
     coupleSpaceStore.removeRemoteOpsAppliedListener(_onRemoteOpsApplied);
     coupleSpaceStore.removePartnerUnboundListener(_onPartnerUnbound);
     coupleSpaceStore.removeListener(_onCoupleSpaceChanged);
+    _syncProgressNotifier.dispose();
   }
 }

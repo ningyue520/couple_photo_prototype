@@ -332,13 +332,22 @@ class DeskAlbumSpreadSliver extends StatelessWidget {
       // 根据平板横竖屏真实右侧净宽与视口高度动态计算安全画幅比例，确保每张装裱卡在一屏内完整呼吸零裁切。
       final bool isLandscapeSplit =
           isTabletLandscapeSplit || windowSpec.useLeftNavRail;
+      final double stageMaxW = isLandscapeSplit
+          ? 960.0
+          : windowSpec.contentMaxWidth;
+      final double hEdgePad = isLandscapeSplit
+          ? 12.0
+          : windowSpec.horizontalPadding;
+      final double rEdgePad = isLandscapeSplit
+          ? 16.0
+          : windowSpec.horizontalPadding;
       final double estimatedStageW = (isLandscapeSplit
               ? (screenWidth - 320.0)
-              : screenWidth)
-          .clamp(460.0, 960.0);
+              : math.min(screenWidth, stageMaxW))
+          .clamp(460.0, stageMaxW);
       final double singleColCardW = math.max(
         180.0,
-        (estimatedStageW - 56.0 - 20.0) * 0.5,
+        (estimatedStageW - hEdgePad - rEdgePad - 20.0) * 0.5,
       );
       final double maxSafePhotoH = (screenHeight * 0.56).clamp(220.0, 460.0);
       final double minSafeSpreadRatio = (singleColCardW / maxSafePhotoH).clamp(
@@ -346,10 +355,28 @@ class DeskAlbumSpreadSliver extends StatelessWidget {
         1.12,
       );
 
-      Widget buildSpreadCard(int i) {
+      double resolveUnifiedPairRatio(int leftIndex, int rightIndex) {
+        final double leftRaw = _aspectRatioForHint(
+          photos[leftIndex].aspectHint,
+        ).clamp(0.75, 1.5);
+        final double rightRaw = _aspectRatioForHint(
+          photos[rightIndex].aspectHint,
+        ).clamp(0.75, 1.5);
+        final double target;
+        if (leftRaw < 0.95 && rightRaw < 0.95) {
+          target = 0.85;
+        } else if (leftRaw > 1.15 && rightRaw > 1.15) {
+          target = 1.35;
+        } else {
+          target = 1.05;
+        }
+        return math.max(target, minSafeSpreadRatio);
+      }
+
+      Widget buildSpreadCard(int i, {double? ratioOverride}) {
         final photo = photos[i];
         final rawRatio = _aspectRatioForHint(photo.aspectHint).clamp(0.75, 1.5);
-        final ratio = math.max(rawRatio, minSafeSpreadRatio);
+        final ratio = ratioOverride ?? math.max(rawRatio, minSafeSpreadRatio);
         final isCover = photo.id == album.coverPhotoId;
         final String frameIndexStr = (i + 1).toString().padLeft(2, '0');
         final pack = theme.pack;
@@ -662,8 +689,8 @@ class DeskAlbumSpreadSliver extends StatelessWidget {
         );
       }
 
-      final double leftEdgePad = isTabletLandscapeSplit ? 12.0 : 28.0;
-      final double rightEdgePad = isTabletLandscapeSplit ? 16.0 : 28.0;
+      final double leftEdgePad = hEdgePad;
+      final double rightEdgePad = rEdgePad;
 
       return SliverList.builder(
         itemCount: rows.length,
@@ -674,11 +701,14 @@ class DeskAlbumSpreadSliver extends StatelessWidget {
           final bool alignSplitTop = isTabletLandscapeSplit && isFirstRow;
           final String rowStableKey =
               'album_wide_spread_row_${photos[row.leftIdx].id}_${row.rightIdx != null ? photos[row.rightIdx!].id : 'single'}';
+          final double? pairRatio = row.rightIdx != null
+              ? resolveUnifiedPairRatio(row.leftIdx, row.rightIdx!)
+              : null;
           return Center(
             key: ValueKey<String>(rowStableKey),
             child: ConstrainedBox(
               key: Key('album_wide_spread_row_$rowIdx'),
-              constraints: const BoxConstraints(maxWidth: 960.0),
+              constraints: BoxConstraints(maxWidth: stageMaxW),
               child: Column(
                 key: alignSplitTop ? const Key('split_right_pane_top') : null,
                 crossAxisAlignment: CrossAxisAlignment.stretch,
@@ -689,7 +719,7 @@ class DeskAlbumSpreadSliver extends StatelessWidget {
                       theme: theme,
                       anchorKey: keyForChapter?.call(row.dayHeader!.dateKey),
                       onEditTitle: onEditChapterTitle,
-                      horizontalPadding: isTabletLandscapeSplit ? 12 : 28,
+                      horizontalPadding: leftEdgePad,
                       topPadding: isFirstRow
                           ? (isTabletLandscapeSplit ? 2.0 : 18.0)
                           : 26.0,
@@ -723,13 +753,25 @@ class DeskAlbumSpreadSliver extends StatelessWidget {
                       22.0,
                     ),
                     child: row.rightIdx != null
-                        ? Row(
-                            crossAxisAlignment: CrossAxisAlignment.start,
-                            children: <Widget>[
-                              Expanded(child: buildSpreadCard(row.leftIdx)),
-                              const SizedBox(width: 20),
-                              Expanded(child: buildSpreadCard(row.rightIdx!)),
-                            ],
+                        ? IntrinsicHeight(
+                            child: Row(
+                              crossAxisAlignment: CrossAxisAlignment.stretch,
+                              children: <Widget>[
+                                Expanded(
+                                  child: buildSpreadCard(
+                                    row.leftIdx,
+                                    ratioOverride: pairRatio,
+                                  ),
+                                ),
+                                const SizedBox(width: 20),
+                                Expanded(
+                                  child: buildSpreadCard(
+                                    row.rightIdx!,
+                                    ratioOverride: pairRatio,
+                                  ),
+                                ),
+                              ],
+                            ),
                           )
                         : buildFeaturedSingleSpreadCard(row.leftIdx),
                   ),

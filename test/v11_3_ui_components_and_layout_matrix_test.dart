@@ -166,15 +166,21 @@ const List<_ViewportCase> _kAllTenViewports = <_ViewportCase>[
   ),
 ];
 
-const List<String> _kEightLegacyPlusKeys = <String>[
+const List<String> _kFourCorePlusKeys = <String>[
   'plus_action_import_photos',
+  'plus_action_capture_photo',
   'plus_action_new_album',
-  'plus_action_time_frame_camera',
   'plus_action_editorial_collage',
+];
+
+const List<String> _kRemovedSecondaryPlusKeys = <String>[
+  'plus_action_time_frame_camera',
   'plus_action_unseal_envelope',
   'plus_action_scan_today_captures',
-  'plus_action_capture_photo',
   'plus_action_new_category',
+  'plus_action_couple_quick_pair',
+  'plus_action_couple_match_triage',
+  'plus_action_couple_activity_feed',
 ];
 
 Future<ExtractedPhotoPalette> _stubPalette(String _) async =>
@@ -807,7 +813,7 @@ void main() {
       expect(sheetFinder, findsOneWidget);
       expect(scrimFinder, findsOneWidget);
 
-      // 8 个既有 plus_action_* Key 全在且都在视口内、不与 Dock 重叠
+      // V11.5：收敛后的 4 项高频创作 plus_action_* Key 全在且都在视口内、不与 Dock 重叠
       final dockRect = tester.getRect(dockPlusFinder);
       final sheetRect = tester.getRect(sheetFinder);
       expect(
@@ -815,7 +821,7 @@ void main() {
         lessThanOrEqualTo(dockRect.top + 1.0),
         reason: '浮盘必须浮于 Dock 上方，不得遮挡 Dock',
       );
-      for (final keyName in _kEightLegacyPlusKeys) {
+      for (final keyName in _kFourCorePlusKeys) {
         _assertInsideViewport(
           tester,
           find.byKey(Key(keyName)),
@@ -823,19 +829,13 @@ void main() {
           '单人手机竖屏 $keyName',
         );
       }
-      // 单人态显示扫码配对，绝不显示双人已配对入口
-      expect(
-        find.byKey(const Key('plus_action_couple_quick_pair')),
-        findsOneWidget,
-      );
-      expect(
-        find.byKey(const Key('plus_action_couple_match_triage')),
-        findsNothing,
-      );
-      expect(
-        find.byKey(const Key('plus_action_couple_activity_feed')),
-        findsNothing,
-      );
+      for (final removedKey in _kRemovedSecondaryPlusKeys) {
+        expect(
+          find.byKey(Key(removedKey)),
+          findsNothing,
+          reason: 'V11.5 次级/冗余入口 $removedKey 已归回各自唯一主入口',
+        );
+      }
 
       // 1a) 点暗幕关闭
       await tester.tapAt(const Offset(24, 96));
@@ -859,15 +859,14 @@ void main() {
       expect(sheetFinder, findsNothing);
       expect(find.byType(HomeShellPage), findsOneWidget);
 
-      // 1d) 验证入口真实可通（点击「新建分类」弹出分类名对话框并收起浮盘）
+      // 1d) 验证入口真实可通（点击「新建相册」收起浮盘并弹出新建相册流）
       await tester.tap(dockPlusFinder);
       await _pumpFrames(tester, 380);
-      await tester.tap(find.byKey(const Key('plus_action_new_category')));
+      await tester.tap(find.byKey(const Key('plus_action_new_album')));
       await _pumpFrames(tester, 350);
       expect(sheetFinder, findsNothing);
-      expect(find.text('新建相册分类'), findsOneWidget);
 
-      // 2) 双人已配对态 + 手机横屏 844×390（1×6 单行模式 + 总高 <= 186dp + V11.2 排他锁）
+      // 2) 双人已配对态 + 手机横屏 844×390（1×4 单行模式 + 总高 <= 186dp）
       const phoneLandscape = _ViewportCase(
         label: '手机横屏 844×390',
         size: Size(844, 390),
@@ -904,7 +903,7 @@ void main() {
         phoneLandscape.size,
         '手机横屏浮盘整体',
       );
-      for (final keyName in _kEightLegacyPlusKeys) {
+      for (final keyName in _kFourCorePlusKeys) {
         _assertInsideViewport(
           tester,
           find.byKey(Key(keyName)),
@@ -912,19 +911,9 @@ void main() {
           '双人手机横屏 $keyName',
         );
       }
-      // V11.2 排他锁：已配对严禁出现扫码配对，必须出现默契挑图与双人信箱
-      expect(
-        find.byKey(const Key('plus_action_couple_quick_pair')),
-        findsNothing,
-      );
-      expect(
-        find.byKey(const Key('plus_action_couple_match_triage')),
-        findsOneWidget,
-      );
-      expect(
-        find.byKey(const Key('plus_action_couple_activity_feed')),
-        findsOneWidget,
-      );
+      for (final removedKey in _kRemovedSecondaryPlusKeys) {
+        expect(find.byKey(Key(removedKey)), findsNothing);
+      }
 
       // 3) 窄屏大字 320×568 @1.5x 零溢出校验
       const narrowBig = _ViewportCase(

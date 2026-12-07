@@ -31,11 +31,19 @@ import 'pure_switch.dart';
 import 'spring_pressable.dart';
 import 'widget_studio_sheet.dart';
 
-/// 弹出「画廊设置与离线换机」液态玻璃底部面板：
-/// - 省空间高清模式开关（实时持久化至 [AlbumLibraryStore]）
-/// - 离线整库 `.withyou` 导出（支持 WYE1 口令加密与暗室分舱）
-/// - 预览校验后两阶段原子恢复（支持加密包口令解锁、暗室保留与 P0-1 排他冻结重载）
-/// - 存储与隐私：30 天回收站、隐私暗室、防截屏保护与存储空间体检
+EdgeInsets _adaptiveSettingsDialogInsetPadding(BuildContext context) {
+  final Size size = MediaQuery.sizeOf(context);
+  if (size.width < 380.0 || size.height < 520.0) {
+    return const EdgeInsets.symmetric(horizontal: 16, vertical: 12);
+  }
+  return const EdgeInsets.symmetric(horizontal: 32, vertical: 20);
+}
+
+/// 弹出「画廊设置与离线换机」自适应弹层：
+/// - 节省手机空间开关（实时持久化至 [AlbumLibraryStore]）
+/// - 离线整库备份导出（支持密码加密保护与暗室分舱）
+/// - 预览校验后两阶段原子恢复（支持加密包解锁、暗室保留与 P0-1 排他冻结重载）
+/// - 存储与隐私：30 天回收站、隐私暗室、防截屏保护、清理残留缓存与底部折叠高级维护
 Future<void> showGallerySettingsSheet(
   BuildContext context, {
   required AlbumLibraryStore libraryStore,
@@ -56,13 +64,17 @@ Future<void> showGallerySettingsSheet(
   VoidCallback? onOpenCoupleActivityFeed,
 }) {
   V3HapticsBridge.trigger('light_tap');
+  final ValueNotifier<bool> canDismissNotifier = ValueNotifier<bool>(true);
   return showGalleryModalSheet<void>(
     context: context,
     theme: theme,
     sheetKey: const Key('gallery_settings_modal_sheet'),
-    contentPadding: const EdgeInsets.fromLTRB(18, 2, 18, 8),
+    title: '画廊设置与离线换机',
+    showCloseButton: true,
+    dismissibleListenable: canDismissNotifier,
+    contentPadding: const EdgeInsets.fromLTRB(18, 0, 18, 8),
     maxHeightFactor: 0.88,
-    presentation: GallerySheetPresentation.sideDrawer,
+    presentation: GallerySheetPresentation.auto,
     themeListenable: libraryStore,
     themeResolver: () => AdaptivePhotoTheme.fromGalleryTheme(
       themeId: libraryStore.effectiveGalleryTheme(),
@@ -74,6 +86,7 @@ Future<void> showGallerySettingsSheet(
         libraryStore: libraryStore,
         interactionStore: interactionStore,
         theme: theme,
+        canDismissNotifier: canDismissNotifier,
         onRestored: onRestored,
         backupService: backupService ?? BackupArchiveService.instance,
         vaultStore: vaultStore,
@@ -89,7 +102,7 @@ Future<void> showGallerySettingsSheet(
         onOpenCoupleActivityFeed: onOpenCoupleActivityFeed,
       );
     },
-  );
+  ).whenComplete(canDismissNotifier.dispose);
 }
 
 class _GallerySettingsSheetContent extends StatefulWidget {
@@ -100,6 +113,7 @@ class _GallerySettingsSheetContent extends StatefulWidget {
     required this.theme,
     required this.backupService,
     required this.mediaService,
+    this.canDismissNotifier,
     this.onRestored,
     this.vaultStore,
     this.ritualsStore,
@@ -119,6 +133,7 @@ class _GallerySettingsSheetContent extends StatefulWidget {
   final AdaptivePhotoTheme theme;
   final BackupArchiveService backupService;
   final MediaImportService mediaService;
+  final ValueNotifier<bool>? canDismissNotifier;
   final VoidCallback? onRestored;
   final VaultStore? vaultStore;
   final RitualsStore? ritualsStore;
@@ -145,6 +160,7 @@ class _GallerySettingsSheetContentState
   bool _encryptExport = false;
   bool _includeVaultInExport = false;
   bool _auditingStorage = false;
+  bool _advancedMaintenanceExpanded = false;
   StorageHealthReport? _lastAuditReport;
   int _versionTapCount = 0;
   DateTime? _lastVersionTapAt;
@@ -152,6 +168,10 @@ class _GallerySettingsSheetContentState
   bool _popped = false;
   VaultStore? _cachedVaultStore;
   Listenable? _mergedListenable;
+
+  void _syncDismissible() {
+    widget.canDismissNotifier?.value = !_busy;
+  }
 
   void _rebuildMergedListenable(VaultStore? vaultStore) {
     final visionService = OfflineVisionService.instance;
@@ -201,13 +221,6 @@ class _GallerySettingsSheetContentState
       activePaths.addAll(rituals.collectAllReferencedMediaPaths());
     }
     return activePaths;
-  }
-
-  void _popSafely() {
-    if (_popped || _busy || !mounted) return;
-    if (ModalRoute.of(context)?.isCurrent != true) return;
-    _popped = true;
-    Navigator.of(context).pop();
   }
 
   VaultStore? _resolveVaultStore({bool listen = true}) {
@@ -270,6 +283,7 @@ class _GallerySettingsSheetContentState
         _activePhaseLabel = label;
         _progress = null;
       });
+      _syncDismissible();
     }
     _progressSub = widget.backupService.watchProgress().listen((event) {
       if (!mounted || !_busy) return;
@@ -290,6 +304,7 @@ class _GallerySettingsSheetContentState
           _activePhaseLabel = null;
           _progress = null;
         });
+        _syncDismissible();
       }
     }
   }
@@ -968,6 +983,8 @@ class _GallerySettingsSheetContentState
               canPop: !purging,
               child: AlertDialog(
                 key: const Key('storage_audit_dialog'),
+                scrollable: true,
+                insetPadding: _adaptiveSettingsDialogInsetPadding(dCtx),
                 backgroundColor: theme.paperFrameBg,
                 shape: RoundedRectangleBorder(
                   borderRadius: BorderRadius.circular(22),
@@ -977,87 +994,85 @@ class _GallerySettingsSheetContentState
                   ),
                 ),
                 title: Text(
-                  '存储空间体检',
+                  '存储占用与残留清理',
                   style: ThemeTypography.titleStyle(
                     color: theme.textPrimary,
                     fontSize: 17,
                     letterSpacing: theme.pack.titleLetterSpacing * 0.6,
                   ),
                 ),
-                content: SingleChildScrollView(
-                  child: Column(
-                    mainAxisSize: MainAxisSize.min,
-                    crossAxisAlignment: CrossAxisAlignment.stretch,
-                    children: <Widget>[
-                      _buildSegmentedStorageBar(
-                        dialogSnapshot,
-                        theme,
-                        reduceMotion: reduceMotion,
-                      ),
-                      const SizedBox(height: 12),
+                content: Column(
+                  mainAxisSize: MainAxisSize.min,
+                  crossAxisAlignment: CrossAxisAlignment.stretch,
+                  children: <Widget>[
+                    _buildSegmentedStorageBar(
+                      dialogSnapshot,
+                      theme,
+                      reduceMotion: reduceMotion,
+                    ),
+                    const SizedBox(height: 12),
+                    _buildAuditRow(
+                      label: '照片原图（${currentReport.photoCount} 张）',
+                      value: _formatBytes(currentReport.photoBytes),
+                      theme: theme,
+                    ),
+                    _buildAuditRow(
+                      label: '实况伴生视频',
+                      value: _formatBytes(currentReport.motionBytes),
+                      theme: theme,
+                    ),
+                    _buildAuditRow(
+                      label: '专属配乐（${currentReport.audioCount} 首）',
+                      value: _formatBytes(currentReport.audioBytes),
+                      theme: theme,
+                    ),
+                    _buildAuditRow(
+                      label: '缩略图磁盘缓存',
+                      value: _formatBytes(currentReport.thumbCacheBytes),
+                      theme: theme,
+                    ),
+                    if (showVaultSize && currentReport.vaultBytes > 0)
                       _buildAuditRow(
-                        label: '照片原图（${currentReport.photoCount} 张）',
-                        value: _formatBytes(currentReport.photoBytes),
+                        label: '隐私暗室加密分舱',
+                        value: _formatBytes(currentReport.vaultBytes),
                         theme: theme,
                       ),
-                      _buildAuditRow(
-                        label: '实况伴生视频',
-                        value: _formatBytes(currentReport.motionBytes),
-                        theme: theme,
-                      ),
-                      _buildAuditRow(
-                        label: '专属配乐（${currentReport.audioCount} 首）',
-                        value: _formatBytes(currentReport.audioBytes),
-                        theme: theme,
-                      ),
-                      _buildAuditRow(
-                        label: '缩略图磁盘缓存',
-                        value: _formatBytes(currentReport.thumbCacheBytes),
-                        theme: theme,
-                      ),
-                      if (showVaultSize && currentReport.vaultBytes > 0)
-                        _buildAuditRow(
-                          label: '隐私暗室加密分舱',
-                          value: _formatBytes(currentReport.vaultBytes),
-                          theme: theme,
-                        ),
-                      Divider(height: 16, color: theme.dividerColor),
-                      _buildAuditRow(
-                        label: '画廊私有总占用',
-                        value: _formatBytes(visibleTotalBytes),
-                        theme: theme,
-                        emphasize: true,
-                      ),
-                      const SizedBox(height: 8),
-                      Container(
-                        padding: const EdgeInsets.all(10),
-                        decoration: BoxDecoration(
-                          borderRadius: BorderRadius.circular(12),
+                    Divider(height: 16, color: theme.dividerColor),
+                    _buildAuditRow(
+                      label: '画廊私有总占用',
+                      value: _formatBytes(visibleTotalBytes),
+                      theme: theme,
+                      emphasize: true,
+                    ),
+                    const SizedBox(height: 8),
+                    Container(
+                      padding: const EdgeInsets.all(10),
+                      decoration: BoxDecoration(
+                        borderRadius: BorderRadius.circular(12),
+                        color: canPurge
+                            ? theme.accent.withValues(
+                                alpha: theme.isLight ? 0.10 : 0.18,
+                              )
+                            : theme.cardSurfaceBg,
+                        border: Border.all(
                           color: canPurge
-                              ? theme.accent.withValues(
-                                  alpha: theme.isLight ? 0.10 : 0.18,
-                                )
-                              : theme.cardSurfaceBg,
-                          border: Border.all(
-                            color: canPurge
-                                ? theme.accent.withValues(alpha: 0.35)
-                                : theme.cardBorderColor,
-                            width: 0.7,
-                          ),
-                        ),
-                        child: Text(
-                          LibraryMaintenanceHelper.buildSelfHealAdvice(
-                            currentReport,
-                          ),
-                          style: ThemeTypography.editorialCaptionStyle(
-                            fontSize: 12,
-                            height: 1.45,
-                            color: theme.textSecondary,
-                          ),
+                              ? theme.accent.withValues(alpha: 0.35)
+                              : theme.cardBorderColor,
+                          width: 0.7,
                         ),
                       ),
-                    ],
-                  ),
+                      child: Text(
+                        LibraryMaintenanceHelper.buildSelfHealAdvice(
+                          currentReport,
+                        ),
+                        style: ThemeTypography.editorialCaptionStyle(
+                          fontSize: 12,
+                          height: 1.45,
+                          color: theme.textSecondary,
+                        ),
+                      ),
+                    ),
+                  ],
                 ),
                 actions: <Widget>[
                   TextButton(
@@ -1083,9 +1098,10 @@ class _GallerySettingsSheetContentState
                               if (mounted) {
                                 setState(() {
                                   _busy = true;
-                                  _activePhaseLabel = '正在清理孤儿媒体…';
+                                  _activePhaseLabel = '正在清理残留文件…';
                                   _progress = null;
                                 });
+                                _syncDismissible();
                               }
                               try {
                                 final latestActive =
@@ -1113,7 +1129,7 @@ class _GallerySettingsSheetContentState
                                 }
                                 V3HapticsBridge.trigger('heart_bloom');
                                 _showToast(
-                                  '已清理孤儿媒体，释放 ${_formatBytes(purgedReport.reclaimedBytes)}',
+                                  '已清理残留文件，释放 ${_formatBytes(purgedReport.reclaimedBytes)}',
                                   icon: Icons.cleaning_services_outlined,
                                 );
                               } catch (_) {
@@ -1121,7 +1137,7 @@ class _GallerySettingsSheetContentState
                                   setDialogState(() => purging = false);
                                 }
                                 _showToast(
-                                  '清理孤儿媒体失败，请稍后重试',
+                                  '清理残留文件失败，请稍后重试',
                                   icon: Icons.error_outline_rounded,
                                 );
                               } finally {
@@ -1131,11 +1147,12 @@ class _GallerySettingsSheetContentState
                                     _activePhaseLabel = null;
                                     _progress = null;
                                   });
+                                  _syncDismissible();
                                 }
                               }
                             },
                       child: Text(
-                        purging ? '清理中…' : '一键清理孤儿媒体',
+                        purging ? '清理中…' : '一键清理残留文件',
                         style: TextStyle(
                           color: theme.accent,
                           fontWeight: FontWeight.w600,
@@ -1230,7 +1247,7 @@ class _GallerySettingsSheetContentState
     final theme = _liveTheme;
     final metaParts = <String>[];
     if (info.isEncrypted) {
-      metaParts.add('WYE1 加密备份');
+      metaParts.add('密码加密备份');
     }
     if (info.exportedAtMs != null && info.exportedAtMs! > 0) {
       final dt = DateTime.fromMillisecondsSinceEpoch(info.exportedAtMs!);
@@ -1260,6 +1277,8 @@ class _GallerySettingsSheetContentState
           builder: (dCtx, setDialogState) {
             return AlertDialog(
               key: const Key('backup_restore_preview_dialog'),
+              scrollable: true,
+              insetPadding: _adaptiveSettingsDialogInsetPadding(dCtx),
               backgroundColor: theme.paperFrameBg,
               shape: RoundedRectangleBorder(
                 borderRadius: BorderRadius.circular(22),
@@ -1275,114 +1294,112 @@ class _GallerySettingsSheetContentState
                   color: theme.textPrimary,
                 ),
               ),
-              content: SingleChildScrollView(
-                child: Column(
-                  mainAxisSize: MainAxisSize.min,
-                  crossAxisAlignment: CrossAxisAlignment.start,
-                  children: <Widget>[
-                    Text(
-                      previewSummary,
-                      style: AppTheme.bodyStyle.copyWith(
-                        fontSize: 13.8,
-                        height: 1.5,
-                        color: theme.textPrimary,
-                      ),
+              content: Column(
+                mainAxisSize: MainAxisSize.min,
+                crossAxisAlignment: CrossAxisAlignment.start,
+                children: <Widget>[
+                  Text(
+                    previewSummary,
+                    style: AppTheme.bodyStyle.copyWith(
+                      fontSize: 13.8,
+                      height: 1.5,
+                      color: theme.textPrimary,
                     ),
-                    if (metaParts.isNotEmpty) ...<Widget>[
-                      const SizedBox(height: 8),
-                      Text(
-                        metaParts.join(' · '),
-                        style: AppTheme.secondaryMetaStyle.copyWith(
-                          fontSize: 12,
-                          color: theme.accent,
-                          fontFeatures: ThemeTypography.tabularFigures,
-                        ),
-                      ),
-                    ],
-                    if (!info.hasVault && localHasVault) ...<Widget>[
-                      const SizedBox(height: 10),
-                      Container(
-                        padding: const EdgeInsets.all(10),
-                        decoration: BoxDecoration(
-                          borderRadius: BorderRadius.circular(12),
-                          color: theme.accent.withValues(
-                            alpha: theme.isLight ? 0.10 : 0.16,
-                          ),
-                          border: Border.all(
-                            color: theme.accent.withValues(alpha: 0.35),
-                            width: 0.7,
-                          ),
-                        ),
-                        child: Text(
-                          '该备份不含隐私暗室数据，恢复公开画廊后将完整保留本机隐私暗室。',
-                          style: AppTheme.secondaryMetaStyle.copyWith(
-                            fontSize: 11.8,
-                            height: 1.45,
-                            color: theme.textPrimary,
-                          ),
-                        ),
-                      ),
-                    ],
-                    if (info.hasVault) ...<Widget>[
-                      const SizedBox(height: 10),
-                      Container(
-                        padding: const EdgeInsets.fromLTRB(10, 6, 6, 6),
-                        decoration: BoxDecoration(
-                          borderRadius: BorderRadius.circular(12),
-                          color: theme.cardSurfaceBg,
-                          border: Border.all(
-                            color: theme.cardBorderColor,
-                            width: 0.7,
-                          ),
-                        ),
-                        child: Row(
-                          children: <Widget>[
-                            Expanded(
-                              child: Column(
-                                crossAxisAlignment: CrossAxisAlignment.start,
-                                children: <Widget>[
-                                  Text(
-                                    '覆盖本机隐私暗室（含 ${info.vaultItemCount} 项）',
-                                    style: AppTheme.bodyStyle.copyWith(
-                                      fontSize: 12.5,
-                                      fontWeight: FontWeight.w500,
-                                      color: theme.textPrimary,
-                                    ),
-                                  ),
-                                  const SizedBox(height: 2),
-                                  Text(
-                                    '默认关闭，保留本机现有暗室内容',
-                                    style: AppTheme.secondaryMetaStyle.copyWith(
-                                      fontSize: 11,
-                                      color: theme.textSecondary,
-                                    ),
-                                  ),
-                                ],
-                              ),
-                            ),
-                            PureSwitch(
-                              switchKey: const Key(
-                                'backup_restore_replace_vault_switch',
-                              ),
-                              value: replaceLocalVault,
-                              theme: theme,
-                              onChanged: (v) =>
-                                  setDialogState(() => replaceLocalVault = v),
-                            ),
-                          ],
-                        ),
-                      ),
-                    ],
+                  ),
+                  if (metaParts.isNotEmpty) ...<Widget>[
                     const SizedBox(height: 8),
                     Text(
-                      '恢复前将冻结后台写入并校验完整性；若中途异常将完整回滚，保留现有画廊。',
+                      metaParts.join(' · '),
                       style: AppTheme.secondaryMetaStyle.copyWith(
                         fontSize: 12,
-                        color: theme.textSecondary,
+                        color: theme.accent,
+                        fontFeatures: ThemeTypography.tabularFigures,
                       ),
                     ),
                   ],
-                ),
+                  if (!info.hasVault && localHasVault) ...<Widget>[
+                    const SizedBox(height: 10),
+                    Container(
+                      padding: const EdgeInsets.all(10),
+                      decoration: BoxDecoration(
+                        borderRadius: BorderRadius.circular(12),
+                        color: theme.accent.withValues(
+                          alpha: theme.isLight ? 0.10 : 0.16,
+                        ),
+                        border: Border.all(
+                          color: theme.accent.withValues(alpha: 0.35),
+                          width: 0.7,
+                        ),
+                      ),
+                      child: Text(
+                        '该备份不含隐私暗室数据，恢复公开画廊后将完整保留本机隐私暗室。',
+                        style: AppTheme.secondaryMetaStyle.copyWith(
+                          fontSize: 11.8,
+                          height: 1.45,
+                          color: theme.textPrimary,
+                        ),
+                      ),
+                    ),
+                  ],
+                  if (info.hasVault) ...<Widget>[
+                    const SizedBox(height: 10),
+                    Container(
+                      padding: const EdgeInsets.fromLTRB(10, 6, 6, 6),
+                      decoration: BoxDecoration(
+                        borderRadius: BorderRadius.circular(12),
+                        color: theme.cardSurfaceBg,
+                        border: Border.all(
+                          color: theme.cardBorderColor,
+                          width: 0.7,
+                        ),
+                      ),
+                      child: Row(
+                        children: <Widget>[
+                          Expanded(
+                            child: Column(
+                              crossAxisAlignment: CrossAxisAlignment.start,
+                              children: <Widget>[
+                                Text(
+                                  '覆盖本机隐私暗室（含 ${info.vaultItemCount} 项）',
+                                  style: AppTheme.bodyStyle.copyWith(
+                                    fontSize: 12.5,
+                                    fontWeight: FontWeight.w500,
+                                    color: theme.textPrimary,
+                                  ),
+                                ),
+                                const SizedBox(height: 2),
+                                Text(
+                                  '默认关闭，保留本机现有暗室内容',
+                                  style: AppTheme.secondaryMetaStyle.copyWith(
+                                    fontSize: 11,
+                                    color: theme.textSecondary,
+                                  ),
+                                ),
+                              ],
+                            ),
+                          ),
+                          PureSwitch(
+                            switchKey: const Key(
+                              'backup_restore_replace_vault_switch',
+                            ),
+                            value: replaceLocalVault,
+                            theme: theme,
+                            onChanged: (v) =>
+                                setDialogState(() => replaceLocalVault = v),
+                          ),
+                        ],
+                      ),
+                    ),
+                  ],
+                  const SizedBox(height: 8),
+                  Text(
+                    '恢复前将暂停后台写入并校验完整性；若中途异常将完整回滚，保留现有画廊。',
+                    style: AppTheme.secondaryMetaStyle.copyWith(
+                      fontSize: 12,
+                      color: theme.textSecondary,
+                    ),
+                  ),
+                ],
               ),
               actions: <Widget>[
                 TextButton(
@@ -1521,7 +1538,9 @@ class _GallerySettingsSheetContentState
                   crossAxisAlignment: CrossAxisAlignment.start,
                   children: <Widget>[
                     Text(
-                      '存储空间仪表盘',
+                      '存储空间概览',
+                      maxLines: 1,
+                      overflow: TextOverflow.ellipsis,
                       style: ThemeTypography.sectionHeadingStyle(
                         color: theme.textPrimary,
                         fontSize: 13.8,
@@ -1530,7 +1549,9 @@ class _GallerySettingsSheetContentState
                     ),
                     const SizedBox(height: 2),
                     Text(
-                      snapshot.isEstimated ? '本地元数据估算视图' : snapshot.healthLabel,
+                      snapshot.isEstimated ? '本地空间估算' : snapshot.healthLabel,
+                      maxLines: 1,
+                      overflow: TextOverflow.ellipsis,
                       style: ThemeTypography.editorialCaptionStyle(
                         color: snapshot.hasOrphans
                             ? theme.accent
@@ -1541,12 +1562,18 @@ class _GallerySettingsSheetContentState
                   ],
                 ),
               ),
-              Text(
-                _formatBytes(snapshot.visibleTotalBytes),
-                style: ThemeTypography.numeralStyle(
-                  color: theme.textPrimary,
-                  fontSize: 16.5,
-                  fontWeight: FontWeight.w600,
+              const SizedBox(width: 10),
+              Flexible(
+                flex: 0,
+                child: Text(
+                  _formatBytes(snapshot.visibleTotalBytes),
+                  maxLines: 1,
+                  overflow: TextOverflow.ellipsis,
+                  style: ThemeTypography.numeralStyle(
+                    color: theme.textPrimary,
+                    fontSize: 16.5,
+                    fontWeight: FontWeight.w600,
+                  ),
                 ),
               ),
             ],
@@ -1699,64 +1726,6 @@ class _GallerySettingsSheetContentState
             mainAxisSize: MainAxisSize.min,
             crossAxisAlignment: CrossAxisAlignment.stretch,
             children: <Widget>[
-              Row(
-                children: <Widget>[
-                  Expanded(
-                    child: Text(
-                      '画廊设置与离线换机',
-                      maxLines: 1,
-                      overflow: TextOverflow.ellipsis,
-                      style: ThemeTypography.sectionHeadingStyle(
-                        color: theme.textPrimary,
-                        fontSize: 17.5,
-                        fontWeight: FontWeight.w500,
-                      ),
-                    ),
-                  ),
-                  const SizedBox(width: 8),
-                  Semantics(
-                    button: true,
-                    enabled: !_busy,
-                    excludeSemantics: true,
-                    label: '关闭设置',
-                    child: SpringPressable(
-                      onTap: _busy ? null : _popSafely,
-                      borderRadius: 999,
-                      rippleColor: theme.accent,
-                      child: ConstrainedBox(
-                        constraints: const BoxConstraints(
-                          minWidth: 48,
-                          minHeight: 48,
-                        ),
-                        child: Center(
-                          child: Container(
-                            width: 34,
-                            height: 34,
-                            decoration: BoxDecoration(
-                              shape: BoxShape.circle,
-                              color: theme.surfaceSecondary.withValues(
-                                alpha: theme.isLight ? 0.85 : 0.92,
-                              ),
-                              border: Border.all(
-                                color: theme.cardBorderColor,
-                                width: theme.cardBorderWidth,
-                              ),
-                            ),
-                            child: Icon(
-                              Icons.close_rounded,
-                              size: 16.5,
-                              color: _busy
-                                  ? theme.textSecondary.withValues(alpha: 0.4)
-                                  : theme.textSecondary,
-                            ),
-                          ),
-                        ),
-                      ),
-                    ),
-                  ),
-                ],
-              ),
-              const SizedBox(height: 10),
               Flexible(
                 child: SingleChildScrollView(
                   physics: const BouncingScrollPhysics(),
@@ -1772,56 +1741,18 @@ class _GallerySettingsSheetContentState
                       const SizedBox(height: 14),
                       _buildSectionTitle('存储优化', theme),
                       const SizedBox(height: 8),
-                      OpticalSurfaceCard(
+                      _buildSwitchTile(
+                        switchKey: const Key('settings_space_saver_switch'),
+                        icon: Icons.photo_size_select_large_rounded,
+                        title: '节省手机空间（自动温和压缩超大原图）',
+                        subtitle: '默认关闭保留原图；动态照片与动图自动原样保留',
+                        value: spaceSaver,
                         theme: theme,
-                        borderRadius: 18,
-                        compact: true,
-                        suppressShadow: true,
-                        padding: const EdgeInsets.fromLTRB(14, 10, 10, 10),
-                        child: Row(
-                          crossAxisAlignment: CrossAxisAlignment.center,
-                          children: <Widget>[
-                            Expanded(
-                              child: Column(
-                                crossAxisAlignment: CrossAxisAlignment.start,
-                                children: <Widget>[
-                                  Text(
-                                    '省空间高清模式（新导入超大图限边 3840px · Q92）',
-                                    style: ThemeTypography.bodyStyle(
-                                      fontSize: 13.5,
-                                      fontWeight: FontWeight.w500,
-                                      color: theme.textPrimary,
-                                    ),
-                                  ),
-                                  const SizedBox(height: 3),
-                                  Text(
-                                    '默认关闭保留原图；动态照片与动图自动原样无损保留',
-                                    style: ThemeTypography.editorialCaptionStyle(
-                                      fontSize: 11.8,
-                                      color: theme.textSecondary,
-                                    ),
-                                  ),
-                                ],
-                              ),
-                            ),
-                            const SizedBox(width: 8),
-                            PureSwitch(
-                              switchKey: const Key(
-                                'settings_space_saver_switch',
-                              ),
-                              value: spaceSaver,
-                              theme: theme,
-                              onChanged: _busy
-                                  ? null
-                                  : (enabled) {
-                                      V3HapticsBridge.trigger('light_tap');
-                                      widget.libraryStore.setSpaceSaverEnabled(
-                                        enabled,
-                                      );
-                                    },
-                            ),
-                          ],
-                        ),
+                        disabled: _busy,
+                        onChanged: (enabled) {
+                          V3HapticsBridge.trigger('light_tap');
+                          widget.libraryStore.setSpaceSaverEnabled(enabled);
+                        },
                       ),
                       const SizedBox(height: 14),
                       _buildSectionTitle('桌面与小组件', theme),
@@ -1852,7 +1783,7 @@ class _GallerySettingsSheetContentState
                         key: const Key('settings_restore_backup_btn'),
                         icon: Icons.restore_page_outlined,
                         title: '从备份恢复',
-                        subtitle: '选择备份文件还原，支持加密包解锁与失败回滚',
+                        subtitle: '选择备份文件还原，支持密码加密备份解锁与失败回滚',
                         theme: theme,
                         disabled: _busy,
                         onTap: _handleRestoreBackup,
@@ -1861,8 +1792,8 @@ class _GallerySettingsSheetContentState
                       _buildActionTile(
                         key: const Key('settings_unseal_envelope_btn'),
                         icon: Icons.mark_email_read_outlined,
-                        title: '拆封火漆信封',
-                        subtitle: '选择 .withyou-album 或 .withyou-capsule 破蜡收录',
+                        title: '打开好友发来的相册 / 时光信',
+                        subtitle: '选择好友发来的相册或时光信文件并导入画廊',
                         theme: theme,
                         disabled: _busy,
                         onTap: _handleOpenWaxEnvelopeUnseal,
@@ -1937,13 +1868,19 @@ class _GallerySettingsSheetContentState
                       _buildActionTile(
                         key: const Key('settings_storage_audit_tile'),
                         icon: Icons.cleaning_services_outlined,
-                        title: '一键深度自愈体检',
+                        title: '清理多余缓存与残留文件',
                         subtitle: _auditingStorage
-                            ? '正在统计媒体占用与孤儿残留…'
-                            : '精确盘点原图/实况/配乐/缓存占用并清理 7 天孤儿媒体',
+                            ? '正在统计相册占用与残留文件…'
+                            : '统计照片、实况与缓存占用，清理不再使用的残留文件',
                         theme: theme,
                         disabled: _busy || _auditingStorage,
                         onTap: _handleStorageHealthAudit,
+                      ),
+                      const SizedBox(height: 14),
+                      _buildAdvancedMaintenanceSection(
+                        theme,
+                        visionService,
+                        reduceMotion: reduceMotion,
                       ),
                       const SizedBox(height: 8),
                     ],
@@ -1962,7 +1899,7 @@ class _GallerySettingsSheetContentState
                       vertical: 6,
                     ),
                     child: Text(
-                      '与你同框 · V11.3',
+                      '与你同框 · V11.5',
                       maxLines: 1,
                       overflow: TextOverflow.ellipsis,
                       style: ThemeTypography.monoMetaStyle(
@@ -2164,22 +2101,30 @@ class _GallerySettingsSheetContentState
                           ],
                         ),
                       ),
-                      const SizedBox(width: 6),
-                      Container(
-                        padding: const EdgeInsets.symmetric(
-                          horizontal: 8.5,
-                          vertical: 3,
-                        ),
-                        decoration: BoxDecoration(
-                          borderRadius: BorderRadius.circular(999),
-                          color: badgeBg,
-                        ),
-                        child: Text(
-                          badgeText,
-                          style: ThemeTypography.monoMetaStyle(
-                            color: badgeFg,
-                            fontSize: 10.6,
-                            fontWeight: FontWeight.w600,
+                      const SizedBox(width: 8),
+                      Flexible(
+                        flex: 0,
+                        child: ConstrainedBox(
+                          constraints: const BoxConstraints(maxWidth: 96),
+                          child: Container(
+                            padding: const EdgeInsets.symmetric(
+                              horizontal: 8.5,
+                              vertical: 3,
+                            ),
+                            decoration: BoxDecoration(
+                              borderRadius: BorderRadius.circular(999),
+                              color: badgeBg,
+                            ),
+                            child: Text(
+                              badgeText,
+                              maxLines: 1,
+                              overflow: TextOverflow.ellipsis,
+                              style: ThemeTypography.monoMetaStyle(
+                                color: badgeFg,
+                                fontSize: 10.6,
+                                fontWeight: FontWeight.w600,
+                              ),
+                            ),
                           ),
                         ),
                       ),
@@ -2264,17 +2209,16 @@ class _GallerySettingsSheetContentState
     final running = visionService.isRunning;
     final String statusText;
     if (!enabled) {
-      statusText = '已关闭 · 开启后按场景自动归类并加速中文搜索';
+      statusText = '已关闭 · 开启后按场景自动归类并加速搜索';
     } else if (!progress.isSupported) {
-      statusText = '当前设备暂不支持端侧视觉推理，保留高速本地检索';
+      statusText = '当前设备暂不支持智能识图，仍保留本地快速找图';
     } else if (running) {
       statusText =
-          '正在本机离线分析 ${progress.indexedCount} / ${progress.totalCount} 帧…';
+          '正在本机整理画面 ${progress.indexedCount} / ${progress.totalCount} 张…';
     } else if (progress.totalCount > 0) {
-      statusText =
-          '已索引 ${progress.indexedCount} / ${progress.totalCount} 帧 · 引擎 ${progress.searchEngine.toUpperCase()}';
+      statusText = '已整理 ${progress.indexedCount} / ${progress.totalCount} 张照片';
     } else {
-      statusText = '空闲时自动为公开照片生成场景标签与搜索索引';
+      statusText = '空闲时自动帮公开照片整理画面与搜索记录';
     }
 
     return OpticalSurfaceCard(
@@ -2290,6 +2234,22 @@ class _GallerySettingsSheetContentState
         children: <Widget>[
           Row(
             children: <Widget>[
+              Container(
+                width: 36,
+                height: 36,
+                decoration: BoxDecoration(
+                  shape: BoxShape.circle,
+                  color: theme.accent.withValues(
+                    alpha: theme.isLight ? 0.12 : 0.20,
+                  ),
+                ),
+                child: Icon(
+                  Icons.auto_awesome_outlined,
+                  size: 19,
+                  color: theme.accent,
+                ),
+              ),
+              const SizedBox(width: 12),
               Expanded(
                 child: Column(
                   crossAxisAlignment: CrossAxisAlignment.start,
@@ -2362,59 +2322,194 @@ class _GallerySettingsSheetContentState
               ),
             ),
           ],
-          const SizedBox(height: 4),
-          Align(
-            alignment: Alignment.centerLeft,
-            child: Semantics(
-              button: true,
-              label: '一键重建索引',
-              child: GestureDetector(
-                key: const Key('settings_rebuild_vision_index_btn'),
-                behavior: HitTestBehavior.opaque,
-                onTap: _busy || !enabled
-                    ? null
-                    : () {
-                        V3HapticsBridge.trigger('light_tap');
-                        _showToast(
-                          '已启动本机离线重建智能与搜索索引',
-                          icon: Icons.auto_awesome_outlined,
-                        );
-                        unawaited(
-                          visionService.scheduleIdleIndexing(
-                            widget.libraryStore,
-                            widget.interactionStore,
-                            forceReindex: true,
-                          ),
-                        );
-                      },
-                child: ConstrainedBox(
-                  constraints: const BoxConstraints(minHeight: 40),
-                  child: Center(
-                    widthFactor: 1.0,
-                    child: Opacity(
-                      opacity: (_busy || !enabled) ? 0.45 : 1.0,
-                      child: Container(
-                        padding: const EdgeInsets.symmetric(
-                          horizontal: 11,
-                          vertical: 5.5,
-                        ),
-                        decoration: BoxDecoration(
-                          borderRadius: BorderRadius.circular(999),
-                          color: theme.surfaceSecondary,
-                          border: Border.all(
-                            color: theme.cardBorderColor,
-                            width: theme.cardBorderWidth,
-                          ),
-                        ),
-                        child: Text(
-                          '一键重建索引',
-                          style: ThemeTypography.metaStyle(
-                            color: theme.textPrimary,
-                            fontSize: 11.4,
-                            fontWeight: FontWeight.w500,
-                          ),
-                        ),
+        ],
+      ),
+    );
+  }
+
+  Widget _buildAdvancedMaintenanceSection(
+    AdaptivePhotoTheme theme,
+    OfflineVisionService visionService, {
+    required bool reduceMotion,
+  }) {
+    final enabled = visionService.isEnabled;
+    final progress = visionService.progressNotifier.value;
+    final Duration duration =
+        reduceMotion ? Duration.zero : AppMotion.quickSwitch;
+
+    return OpticalSurfaceCard(
+      key: const Key('settings_advanced_maintenance_section'),
+      theme: theme,
+      borderRadius: 18,
+      compact: true,
+      suppressShadow: true,
+      padding: EdgeInsets.zero,
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.stretch,
+        mainAxisSize: MainAxisSize.min,
+        children: <Widget>[
+          Semantics(
+            button: true,
+            expanded: _advancedMaintenanceExpanded,
+            label: '高级维护，展开或收起搜索索引维护选项',
+            child: SpringPressable(
+              key: const Key('settings_advanced_maintenance_toggle'),
+              onTap: () {
+                V3HapticsBridge.trigger('light_tap');
+                setState(
+                  () => _advancedMaintenanceExpanded =
+                      !_advancedMaintenanceExpanded,
+                );
+              },
+              borderRadius: 18,
+              rippleColor: theme.accent,
+              child: Padding(
+                padding: const EdgeInsets.fromLTRB(14, 12, 12, 12),
+                child: Row(
+                  children: <Widget>[
+                    Container(
+                      width: 36,
+                      height: 36,
+                      decoration: BoxDecoration(
+                        shape: BoxShape.circle,
+                        color: theme.surfaceSecondary,
                       ),
+                      child: Icon(
+                        Icons.build_circle_outlined,
+                        size: 19,
+                        color: theme.textSecondary,
+                      ),
+                    ),
+                    const SizedBox(width: 12),
+                    Expanded(
+                      child: Column(
+                        crossAxisAlignment: CrossAxisAlignment.start,
+                        children: <Widget>[
+                          Text(
+                            '高级维护',
+                            style: ThemeTypography.bodyStyle(
+                              fontSize: 13.8,
+                              fontWeight: FontWeight.w500,
+                              color: theme.textPrimary,
+                            ),
+                          ),
+                          const SizedBox(height: 2),
+                          Text(
+                            '搜索不到新照片时可在此重新整理记录',
+                            maxLines: 1,
+                            overflow: TextOverflow.ellipsis,
+                            style: ThemeTypography.editorialCaptionStyle(
+                              fontSize: 11.4,
+                              color: theme.textSecondary,
+                            ),
+                          ),
+                        ],
+                      ),
+                    ),
+                    const SizedBox(width: 8),
+                    AnimatedRotation(
+                      turns: _advancedMaintenanceExpanded ? 0.5 : 0.0,
+                      duration: duration,
+                      curve: AppMotion.switchCurve,
+                      child: Icon(
+                        Icons.keyboard_arrow_down_rounded,
+                        size: 20,
+                        color: theme.textSecondary,
+                      ),
+                    ),
+                  ],
+                ),
+              ),
+            ),
+          ),
+          ClipRect(
+            child: AnimatedAlign(
+              alignment: Alignment.topCenter,
+              heightFactor: _advancedMaintenanceExpanded ? 1.0 : 0.0,
+              duration: duration,
+              curve: AppMotion.switchCurve,
+              child: ExcludeSemantics(
+                excluding: !_advancedMaintenanceExpanded,
+                child: IgnorePointer(
+                  ignoring: !_advancedMaintenanceExpanded,
+                  child: Padding(
+                    padding: const EdgeInsets.fromLTRB(14, 0, 14, 12),
+                    child: Column(
+                      crossAxisAlignment: CrossAxisAlignment.stretch,
+                      mainAxisSize: MainAxisSize.min,
+                      children: <Widget>[
+                        Divider(height: 12, color: theme.dividerColor),
+                        Text(
+                          progress.totalCount > 0
+                              ? '本地索引状态：${progress.indexedCount} / ${progress.totalCount} 帧（引擎 ${progress.searchEngine.toUpperCase()}）'
+                              : '本地搜索索引待首次整理（引擎 ${progress.searchEngine.toUpperCase()}）',
+                          maxLines: 2,
+                          overflow: TextOverflow.ellipsis,
+                          style: ThemeTypography.monoMetaStyle(
+                            color: theme.textSecondary,
+                            fontSize: 11.2,
+                          ),
+                        ),
+                        const SizedBox(height: 8),
+                        Align(
+                          alignment: Alignment.centerLeft,
+                          child: Semantics(
+                            button: true,
+                            label: '一键重建索引',
+                            child: GestureDetector(
+                              key: const Key('settings_rebuild_vision_index_btn'),
+                              behavior: HitTestBehavior.opaque,
+                              onTap: _busy || !enabled
+                                  ? null
+                                  : () {
+                                      V3HapticsBridge.trigger('light_tap');
+                                      _showToast(
+                                        '已启动重新整理照片搜索记录',
+                                        icon: Icons.auto_awesome_outlined,
+                                      );
+                                      unawaited(
+                                        visionService.scheduleIdleIndexing(
+                                          widget.libraryStore,
+                                          widget.interactionStore,
+                                          forceReindex: true,
+                                        ),
+                                      );
+                                    },
+                              child: ConstrainedBox(
+                                constraints: const BoxConstraints(minHeight: 40),
+                                child: Center(
+                                  widthFactor: 1.0,
+                                  child: Opacity(
+                                    opacity: (_busy || !enabled) ? 0.45 : 1.0,
+                                    child: Container(
+                                      padding: const EdgeInsets.symmetric(
+                                        horizontal: 12,
+                                        vertical: 6,
+                                      ),
+                                      decoration: BoxDecoration(
+                                        borderRadius: BorderRadius.circular(999),
+                                        color: theme.surfaceSecondary,
+                                        border: Border.all(
+                                          color: theme.cardBorderColor,
+                                          width: theme.cardBorderWidth,
+                                        ),
+                                      ),
+                                      child: Text(
+                                        '重新整理搜索索引',
+                                        style: ThemeTypography.metaStyle(
+                                          color: theme.textPrimary,
+                                          fontSize: 11.4,
+                                          fontWeight: FontWeight.w500,
+                                        ),
+                                      ),
+                                    ),
+                                  ),
+                                ),
+                              ),
+                            ),
+                          ),
+                        ),
+                      ],
                     ),
                   ),
                 ),
@@ -2574,12 +2669,17 @@ class _GallerySettingsSheetContentState
                 ),
               ),
               const SizedBox(width: 8),
-              Text(
-                detail,
-                style: AppTheme.secondaryMetaStyle.copyWith(
-                  fontSize: 11.5,
-                  color: theme.textSecondary,
-                  fontFeatures: ThemeTypography.tabularFigures,
+              Flexible(
+                flex: 0,
+                child: Text(
+                  detail,
+                  maxLines: 1,
+                  overflow: TextOverflow.ellipsis,
+                  style: AppTheme.secondaryMetaStyle.copyWith(
+                    fontSize: 11.5,
+                    color: theme.textSecondary,
+                    fontFeatures: ThemeTypography.tabularFigures,
+                  ),
                 ),
               ),
             ],
@@ -2782,6 +2882,8 @@ class _BackupExportDialogState extends State<_BackupExportDialog> {
     final needPassphrase = _encrypt || _includeVault;
     return AlertDialog(
       key: const Key('backup_export_passphrase_dialog'),
+      scrollable: true,
+      insetPadding: _adaptiveSettingsDialogInsetPadding(context),
       backgroundColor: theme.paperFrameBg,
       shape: RoundedRectangleBorder(
         borderRadius: BorderRadius.circular(22),
@@ -2798,11 +2900,10 @@ class _BackupExportDialogState extends State<_BackupExportDialog> {
           letterSpacing: theme.pack.titleLetterSpacing * 0.6,
         ),
       ),
-      content: SingleChildScrollView(
-        child: Column(
-          mainAxisSize: MainAxisSize.min,
-          crossAxisAlignment: CrossAxisAlignment.stretch,
-          children: <Widget>[
+      content: Column(
+        mainAxisSize: MainAxisSize.min,
+        crossAxisAlignment: CrossAxisAlignment.stretch,
+        children: <Widget>[
             Container(
               padding: const EdgeInsets.fromLTRB(12, 8, 8, 8),
               decoration: BoxDecoration(
@@ -2990,7 +3091,6 @@ class _BackupExportDialogState extends State<_BackupExportDialog> {
               ),
             ],
           ],
-        ),
       ),
       actions: <Widget>[
         TextButton(
@@ -3092,25 +3192,26 @@ class _UnlockBackupPassphraseDialogState
     return PopScope(
       canPop: !_verifying,
       child: AlertDialog(
-      key: const Key('backup_unlock_passphrase_dialog'),
-      backgroundColor: theme.paperFrameBg,
-      shape: RoundedRectangleBorder(
-        borderRadius: BorderRadius.circular(22),
-        side: BorderSide(
-          color: theme.cardBorderColor,
-          width: theme.cardBorderWidth,
+        key: const Key('backup_unlock_passphrase_dialog'),
+        scrollable: true,
+        insetPadding: _adaptiveSettingsDialogInsetPadding(context),
+        backgroundColor: theme.paperFrameBg,
+        shape: RoundedRectangleBorder(
+          borderRadius: BorderRadius.circular(22),
+          side: BorderSide(
+            color: theme.cardBorderColor,
+            width: theme.cardBorderWidth,
+          ),
         ),
-      ),
-      title: Text(
-        '输入加密备份口令',
-        style: ThemeTypography.titleStyle(
-          color: theme.textPrimary,
-          fontSize: 17,
-          letterSpacing: theme.pack.titleLetterSpacing * 0.6,
+        title: Text(
+          '输入备份密码',
+          style: ThemeTypography.titleStyle(
+            color: theme.textPrimary,
+            fontSize: 17,
+            letterSpacing: theme.pack.titleLetterSpacing * 0.6,
+          ),
         ),
-      ),
-      content: SingleChildScrollView(
-        child: Column(
+        content: Column(
           mainAxisSize: MainAxisSize.min,
           crossAxisAlignment: CrossAxisAlignment.stretch,
           children: <Widget>[
@@ -3132,7 +3233,7 @@ class _UnlockBackupPassphraseDialogState
               onSubmitted: (_) => unawaited(_submit()),
               style: TextStyle(color: theme.textPrimary),
               decoration: InputDecoration(
-                labelText: '备份口令',
+                labelText: '备份密码',
                 labelStyle: TextStyle(color: theme.textSecondary),
                 enabledBorder: OutlineInputBorder(
                   borderRadius: BorderRadius.circular(14),
@@ -3166,8 +3267,7 @@ class _UnlockBackupPassphraseDialogState
             ],
           ],
         ),
-      ),
-      actions: <Widget>[
+        actions: <Widget>[
         TextButton(
           onPressed: _verifying
               ? null

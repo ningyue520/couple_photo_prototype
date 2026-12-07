@@ -1,5 +1,6 @@
 import 'dart:math' as math;
 
+import 'package:flutter/foundation.dart';
 import 'package:flutter/physics.dart';
 import 'package:material_ui/material_ui.dart';
 
@@ -71,6 +72,7 @@ class GalleryModalSheetScope extends InheritedWidget {
     super.key,
     required this.presentation,
     this.theme,
+    this.hasHostHeader = false,
     required super.child,
   });
 
@@ -78,6 +80,9 @@ class GalleryModalSheetScope extends InheritedWidget {
 
   /// 当前宿主弹层的实时主题快照（传入 `themeListenable`/`themeResolver` 时随换肤实时更新）。
   final AdaptivePhotoTheme? theme;
+
+  /// 宿主是否已统一渲染顶栏标题 / 关闭钮，用于防止子组件二次画关闭钮叠压重影。
+  final bool hasHostHeader;
 
   /// 当前是否承载于平板居中精装弹窗或右侧全高抽屉内。
   bool get isDesktopModal =>
@@ -104,9 +109,16 @@ class GalleryModalSheetScope extends InheritedWidget {
     return maybeOf(context)?.isDesktopModal ?? false;
   }
 
+  /// 判断宿主是否已统一渲染顶栏与关闭按钮（防套娃、防双「×」重影）。
+  static bool hasHostHeaderOf(BuildContext context) {
+    return maybeOf(context)?.hasHostHeader ?? false;
+  }
+
   @override
   bool updateShouldNotify(covariant GalleryModalSheetScope oldWidget) {
-    return oldWidget.presentation != presentation || oldWidget.theme != theme;
+    return oldWidget.presentation != presentation ||
+        oldWidget.theme != theme ||
+        oldWidget.hasHostHeader != hasHostHeader;
   }
 }
 
@@ -123,8 +135,10 @@ Future<T?> showGalleryModalSheet<T>({
   String? subtitle,
   Widget? trailing,
   bool showDragHandle = true,
+  bool showCloseButton = false,
   bool isScrollControlled = true,
   bool isDismissible = true,
+  ValueListenable<bool>? dismissibleListenable,
   bool enableDrag = true,
   bool useSafeArea = true,
   bool useRootNavigator = false,
@@ -142,6 +156,8 @@ Future<T?> showGalleryModalSheet<T>({
     requested: presentation,
     maxHeightFactor: maxHeightFactor,
   );
+  final bool hasHostHeader =
+      title != null || subtitle != null || trailing != null;
   final Color barrierColor = theme.pack.opticalShadowInk.withValues(
     alpha: theme.isLight ? 0.32 : 0.48,
   );
@@ -154,6 +170,7 @@ Future<T?> showGalleryModalSheet<T>({
       return GalleryModalSheetScope(
         presentation: resolved,
         theme: theme,
+        hasHostHeader: hasHostHeader,
         child: buildShell(theme),
       );
     }
@@ -164,6 +181,7 @@ Future<T?> showGalleryModalSheet<T>({
         return GalleryModalSheetScope(
           presentation: resolved,
           theme: activeTheme,
+          hasHostHeader: hasHostHeader,
           child: buildShell(activeTheme),
         );
       },
@@ -203,6 +221,8 @@ Future<T?> showGalleryModalSheet<T>({
           subtitle: subtitle,
           trailing: trailing,
           showDragHandle: showDragHandle,
+          showCloseButton: showCloseButton && isDismissible,
+          dismissibleListenable: dismissibleListenable,
           contentPadding: contentPadding,
           maxHeightFactor: maxHeightFactor,
           child: builder(sheetCtx),
@@ -235,6 +255,7 @@ Future<T?> showGalleryModalSheet<T>({
             subtitle: subtitle,
             trailing: trailing,
             isDismissible: isDismissible,
+            dismissibleListenable: dismissibleListenable,
             contentPadding: contentPadding,
             child: builder(dialogCtx),
           ),
@@ -249,6 +270,7 @@ Future<T?> showGalleryModalSheet<T>({
           subtitle: subtitle,
           trailing: trailing,
           isDismissible: isDismissible,
+          dismissibleListenable: dismissibleListenable,
           contentPadding: contentPadding,
           maxHeightFactor: maxHeightFactor,
           child: builder(dialogCtx),
@@ -357,6 +379,7 @@ class _GalleryCenteredDialogContainer extends StatelessWidget {
     this.subtitle,
     this.trailing,
     required this.isDismissible,
+    this.dismissibleListenable,
     this.contentPadding,
     this.maxHeightFactor,
   });
@@ -367,6 +390,7 @@ class _GalleryCenteredDialogContainer extends StatelessWidget {
   final String? subtitle;
   final Widget? trailing;
   final bool isDismissible;
+  final ValueListenable<bool>? dismissibleListenable;
   final EdgeInsetsGeometry? contentPadding;
   final double? maxHeightFactor;
 
@@ -380,7 +404,10 @@ class _GalleryCenteredDialogContainer extends StatelessWidget {
     );
     final double maxH = math.min(
       availableH,
-      screenSize.height * (maxHeightFactor ?? 0.84).clamp(0.40, 0.90),
+      math.min(
+        screenSize.height * (maxHeightFactor ?? 0.84).clamp(0.40, 0.90),
+        math.max(120.0, (screenSize.height - keyboardInset) * 0.94),
+      ),
     );
     final double maxW = math.min(
       AppWindowSpec.tabletDialogMaxWidth,
@@ -404,6 +431,7 @@ class _GalleryCenteredDialogContainer extends StatelessWidget {
             subtitle: subtitle,
             trailing: trailing,
             showCloseButton: isDismissible && trailing == null,
+            dismissibleListenable: dismissibleListenable,
             topPadding: 14,
           )
         else if (contentPadding != EdgeInsets.zero)
@@ -465,6 +493,8 @@ class _GalleryCenteredDialogContainer extends StatelessWidget {
                                       ),
                                       theme: theme,
                                       visualSize: 30,
+                                      dismissibleListenable:
+                                          dismissibleListenable,
                                     ),
                                   ),
                                 ],
@@ -492,6 +522,7 @@ class _GallerySideDrawerContainer extends StatefulWidget {
     this.subtitle,
     this.trailing,
     required this.isDismissible,
+    this.dismissibleListenable,
     this.contentPadding,
   });
 
@@ -501,6 +532,7 @@ class _GallerySideDrawerContainer extends StatefulWidget {
   final String? subtitle;
   final Widget? trailing;
   final bool isDismissible;
+  final ValueListenable<bool>? dismissibleListenable;
   final EdgeInsetsGeometry? contentPadding;
 
   @override
@@ -535,8 +567,11 @@ class _GallerySideDrawerContainerState
     super.dispose();
   }
 
+  bool get _canDismissNow =>
+      widget.isDismissible && (widget.dismissibleListenable?.value ?? true);
+
   void _handleHorizontalDragStart(DragStartDetails details) {
-    if (!widget.isDismissible || _dismissing) return;
+    if (!_canDismissNow || _dismissing) return;
     if (_dragOffsetController.isAnimating) {
       _dragOffsetController.stop();
     }
@@ -546,7 +581,7 @@ class _GallerySideDrawerContainerState
     DragUpdateDetails details,
     double drawerWidth,
   ) {
-    if (!widget.isDismissible || _dismissing || drawerWidth <= 1.0) return;
+    if (!_canDismissNow || _dismissing || drawerWidth <= 1.0) return;
     final double current = _dragOffsetController.value;
     final double dx = details.delta.dx;
     if (current <= 0.0 && dx <= 0.0) return;
@@ -557,7 +592,7 @@ class _GallerySideDrawerContainerState
     DragEndDetails details,
     double drawerWidth,
   ) {
-    if (!widget.isDismissible || _dismissing) return;
+    if (!_canDismissNow || _dismissing) return;
     final double offset = _dragOffsetController.value;
     if (offset <= 0.0) return;
     final double vx = details.velocity.pixelsPerSecond.dx;
@@ -572,7 +607,7 @@ class _GallerySideDrawerContainerState
   }
 
   void _handleHorizontalDragCancel() {
-    if (!widget.isDismissible || _dismissing) return;
+    if (!_canDismissNow || _dismissing) return;
     if (_dragOffsetController.value > 0.0) {
       _animateSnapBack(0.0);
     }
@@ -624,6 +659,7 @@ class _GallerySideDrawerContainerState
             subtitle: widget.subtitle,
             trailing: widget.trailing,
             showCloseButton: widget.isDismissible && widget.trailing == null,
+            dismissibleListenable: widget.dismissibleListenable,
             topPadding: 10,
           )
         else if (widget.contentPadding != EdgeInsets.zero)
@@ -686,6 +722,8 @@ class _GallerySideDrawerContainerState
                                 ),
                                 theme: widget.theme,
                                 visualSize: 30,
+                                dismissibleListenable:
+                                    widget.dismissibleListenable,
                               ),
                             ),
                           ],
@@ -750,6 +788,7 @@ class _AdaptiveModalHeader extends StatelessWidget {
     required this.trailing,
     required this.showCloseButton,
     required this.topPadding,
+    this.dismissibleListenable,
   });
 
   final AdaptivePhotoTheme theme;
@@ -758,6 +797,7 @@ class _AdaptiveModalHeader extends StatelessWidget {
   final Widget? trailing;
   final bool showCloseButton;
   final double topPadding;
+  final ValueListenable<bool>? dismissibleListenable;
 
   @override
   Widget build(BuildContext context) {
@@ -805,6 +845,7 @@ class _AdaptiveModalHeader extends StatelessWidget {
             _ModalCloseCircleButton(
               key: const Key('gallery_modal_close_btn'),
               theme: theme,
+              dismissibleListenable: dismissibleListenable,
             ),
           ],
         ],
@@ -819,19 +860,21 @@ class _ModalCloseCircleButton extends StatelessWidget {
     super.key,
     required this.theme,
     this.visualSize = 34.0,
+    this.dismissibleListenable,
   });
 
   final AdaptivePhotoTheme theme;
   final double visualSize;
+  final ValueListenable<bool>? dismissibleListenable;
 
-  @override
-  Widget build(BuildContext context) {
+  Widget _buildButton(BuildContext context, bool enabled) {
     return Semantics(
       button: true,
+      enabled: enabled,
       excludeSemantics: true,
       label: '关闭面板',
       child: SpringPressable(
-        onTap: () => Navigator.of(context).maybePop(),
+        onTap: enabled ? () => Navigator.of(context).maybePop() : null,
         borderRadius: 999,
         rippleColor: theme.accent,
         child: SizedBox(
@@ -850,7 +893,9 @@ class _ModalCloseCircleButton extends StatelessWidget {
               child: Icon(
                 Icons.close_rounded,
                 size: visualSize <= 30.0 ? 16 : 17,
-                color: theme.textSecondary,
+                color: enabled
+                    ? theme.textSecondary
+                    : theme.textSecondary.withValues(alpha: 0.38),
               ),
             ),
           ),
@@ -858,10 +903,23 @@ class _ModalCloseCircleButton extends StatelessWidget {
       ),
     );
   }
+
+  @override
+  Widget build(BuildContext context) {
+    final listenable = dismissibleListenable;
+    if (listenable == null) {
+      return _buildButton(context, true);
+    }
+    return ValueListenableBuilder<bool>(
+      valueListenable: listenable,
+      builder: (ctx, enabled, _) => _buildButton(ctx, enabled),
+    );
+  }
 }
 
 /// V10.0 全站统一标准底部弹层容器：
 /// 严守阳光桌面纯色美学、24dp 顶部圆角、36×4dp 极细抓手、安全区留白与无障碍路由语义。
+/// V11.5 统一规范：外层单次消费 `viewInsets.bottom` 并剥离防子表单双扣键盘，按 `(H - keyboard) * 0.94` 安全限高。
 class GalleryModalSheet extends StatelessWidget {
   const GalleryModalSheet({
     super.key,
@@ -871,6 +929,8 @@ class GalleryModalSheet extends StatelessWidget {
     this.subtitle,
     this.trailing,
     this.showDragHandle = true,
+    this.showCloseButton = false,
+    this.dismissibleListenable,
     this.contentPadding,
     this.maxHeightFactor,
     this.surfaceColor,
@@ -885,6 +945,8 @@ class GalleryModalSheet extends StatelessWidget {
   final String? subtitle;
   final Widget? trailing;
   final bool showDragHandle;
+  final bool showCloseButton;
+  final ValueListenable<bool>? dismissibleListenable;
   final EdgeInsetsGeometry? contentPadding;
   final double? maxHeightFactor;
   final Color? surfaceColor;
@@ -892,8 +954,11 @@ class GalleryModalSheet extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     final double screenHeight = MediaQuery.sizeOf(context).height;
-    final double maxH =
-        screenHeight * (maxHeightFactor ?? 0.90).clamp(0.35, 0.95);
+    final double keyboardInset = MediaQuery.viewInsetsOf(context).bottom;
+    final double maxH = math.min(
+      screenHeight * (maxHeightFactor ?? 0.90).clamp(0.35, 0.95),
+      math.max(120.0, (screenHeight - keyboardInset) * 0.94),
+    );
     final Color bg = surfaceColor ?? theme.cardSurfaceBg;
 
     Widget inner = Column(
@@ -917,7 +982,7 @@ class GalleryModalSheet extends StatelessWidget {
           ),
         if (title != null || subtitle != null || trailing != null)
           Padding(
-            padding: const EdgeInsets.fromLTRB(20, 6, 16, 12),
+            padding: const EdgeInsets.fromLTRB(20, 4, 12, 10),
             child: Row(
               crossAxisAlignment: CrossAxisAlignment.center,
               children: <Widget>[
@@ -955,6 +1020,13 @@ class GalleryModalSheet extends StatelessWidget {
                 if (trailing != null) ...<Widget>[
                   const SizedBox(width: 10),
                   trailing!,
+                ] else if (showCloseButton) ...<Widget>[
+                  const SizedBox(width: 4),
+                  _ModalCloseCircleButton(
+                    key: const Key('gallery_modal_close_btn'),
+                    theme: theme,
+                    dismissibleListenable: dismissibleListenable,
+                  ),
                 ],
               ],
             ),
@@ -969,49 +1041,57 @@ class GalleryModalSheet extends StatelessWidget {
       ],
     );
 
-    return RepaintBoundary(
-      child: Semantics(
-        scopesRoute: true,
-        namesRoute: true,
-        explicitChildNodes: true,
-        label: title ?? '底部面板',
-        child: ConstrainedBox(
-          constraints: BoxConstraints(maxHeight: maxH),
-          child: Container(
-            decoration: BoxDecoration(
-              color: bg,
-              borderRadius: const BorderRadius.vertical(
-                top: Radius.circular(topCornerRadius),
-              ),
-              border: Border(
-                top: BorderSide(
-                  color: theme.cardBorderColor,
-                  width: theme.cardBorderWidth,
+    return Padding(
+      padding: EdgeInsets.only(bottom: keyboardInset),
+      // 宿主单次消费 viewInsets.bottom 后立即剥离，彻底杜绝子表单与搜索面板双扣键盘溢出。
+      child: MediaQuery.removeViewInsets(
+        context: context,
+        removeBottom: true,
+        child: RepaintBoundary(
+          child: Semantics(
+            scopesRoute: true,
+            namesRoute: true,
+            explicitChildNodes: true,
+            label: title ?? '底部面板',
+            child: ConstrainedBox(
+              constraints: BoxConstraints(maxHeight: maxH),
+              child: Container(
+                decoration: BoxDecoration(
+                  color: bg,
+                  borderRadius: const BorderRadius.vertical(
+                    top: Radius.circular(topCornerRadius),
+                  ),
+                  border: Border(
+                    top: BorderSide(
+                      color: theme.cardBorderColor,
+                      width: theme.cardBorderWidth,
+                    ),
+                    left: BorderSide(
+                      color: theme.cardBorderColor,
+                      width: theme.cardBorderWidth,
+                    ),
+                    right: BorderSide(
+                      color: theme.cardBorderColor,
+                      width: theme.cardBorderWidth,
+                    ),
+                  ),
+                  boxShadow: theme.opticalCardShadows(elevation: 1.15),
                 ),
-                left: BorderSide(
-                  color: theme.cardBorderColor,
-                  width: theme.cardBorderWidth,
-                ),
-                right: BorderSide(
-                  color: theme.cardBorderColor,
-                  width: theme.cardBorderWidth,
-                ),
-              ),
-              boxShadow: theme.opticalCardShadows(elevation: 1.15),
-            ),
-            child: ClipRRect(
-              borderRadius: const BorderRadius.vertical(
-                top: Radius.circular(topCornerRadius),
-              ),
-              child: OpticalRimOverlay(
-                theme: theme,
-                borderRadius: topCornerRadius,
-                strokeWidth: 0.65,
-                child: SafeArea(
-                  top: false,
-                  child: Material(
-                    type: MaterialType.transparency,
-                    child: inner,
+                child: ClipRRect(
+                  borderRadius: const BorderRadius.vertical(
+                    top: Radius.circular(topCornerRadius),
+                  ),
+                  child: OpticalRimOverlay(
+                    theme: theme,
+                    borderRadius: topCornerRadius,
+                    strokeWidth: 0.65,
+                    child: SafeArea(
+                      top: false,
+                      child: Material(
+                        type: MaterialType.transparency,
+                        child: inner,
+                      ),
+                    ),
                   ),
                 ),
               ),

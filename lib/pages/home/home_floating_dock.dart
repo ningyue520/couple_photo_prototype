@@ -1064,11 +1064,12 @@ class HomeTimelineSelectionBar extends StatelessWidget {
   }
 }
 
-/// V11.3 手机端独有底部液态玻璃 Dock 原地展开快捷菜单（方案 1A · 创作优先）：
+/// V11.5 手机端独有底部液态玻璃 Dock 原地展开快捷菜单（极净 4 项高频创作）：
 /// - 仅在 `!AppWindowSpec.isTabletDevice`（纯手机端竖屏与横屏）生效，平板设备零接入；
 /// - 收起态完全不占位不截获事件；展开态由临界阻尼物理弹簧在 Dock 正上方 12dp 原地呼吸弹出；
 /// - 零实时高斯模糊滤镜，采用 `theme.glassFillElevated + OpticalRimOverlay + theme.opticalCardShadows` 保 120Hz 满帧；
-/// - 手机竖屏为 2×3 极净圆角瓦片宫格 + 下层极轻辅助胶囊；手机横屏自动切换单行 1×6 紧凑高定瓦片（总高 <= 186dp）。
+/// - 跨 Tab（相册 / 照片 / 拾光）行为完全一致，收敛为 4 项高频创作：
+///   导入照片 / 拍一张 / 新建相册 / 拼图同框（手机竖屏 2×2 瓦片宫格，手机横屏 1×4 单行紧凑瓦片）。
 class HomePlusCreationPopover extends StatefulWidget {
   const HomePlusCreationPopover({
     super.key,
@@ -1122,6 +1123,12 @@ class _HomePlusCreationPopoverState extends State<HomePlusCreationPopover>
       accentHint: true,
     ),
     _PlusGridTileSpec(
+      action: 'capture_photo',
+      widgetKey: Key('plus_action_capture_photo'),
+      title: '拍一张',
+      icon: Icons.photo_camera_outlined,
+    ),
+    _PlusGridTileSpec(
       action: 'new_album',
       widgetKey: Key('plus_action_new_album'),
       title: '新建相册',
@@ -1129,29 +1136,11 @@ class _HomePlusCreationPopoverState extends State<HomePlusCreationPopover>
       icon: Icons.create_new_folder_outlined,
     ),
     _PlusGridTileSpec(
-      action: 'time_frame_camera',
-      widgetKey: Key('plus_action_time_frame_camera'),
-      title: '同框相机',
-      icon: Icons.photo_camera_outlined,
-    ),
-    _PlusGridTileSpec(
       action: 'editorial_collage',
       widgetKey: Key('plus_action_editorial_collage'),
-      title: '高定拼图',
+      title: '拼图同框',
       icon: Icons.auto_awesome_mosaic_outlined,
-    ),
-    _PlusGridTileSpec(
-      action: 'unseal_envelope',
-      widgetKey: Key('plus_action_unseal_envelope'),
-      title: '火漆信封',
-      icon: Icons.mark_email_unread_outlined,
       accentHint: true,
-    ),
-    _PlusGridTileSpec(
-      action: 'scan_today_captures',
-      widgetKey: Key('plus_action_scan_today_captures'),
-      title: '今日扫拍',
-      icon: Icons.auto_awesome_outlined,
     ),
   ];
 
@@ -1244,8 +1233,8 @@ class _HomePlusCreationPopoverState extends State<HomePlusCreationPopover>
         ? math.min(availH, 186.0)
         : availH;
     final double panelWidth = isLandscapeCompact
-        ? math.min(screenSize.width - 48.0, 560.0)
-        : math.min(screenSize.width - 36.0, 356.0);
+        ? math.min(screenSize.width - 48.0, 440.0)
+        : math.min(screenSize.width - 36.0, 296.0);
     final double panelRadius = pack.dockRadius.clamp(24.0, 30.0);
 
     final List<BoxShadow> panelShadows = pack.shadowStrength <= 0.01
@@ -1253,45 +1242,6 @@ class _HomePlusCreationPopoverState extends State<HomePlusCreationPopover>
         : theme.opticalCardShadows(elevation: 1.2);
     final Color scrimBase = pack.opticalShadowInk;
     final double scrimMaxAlpha = theme.isLight ? 0.16 : 0.38;
-
-    final List<_PlusAuxChipSpec> auxChips = <_PlusAuxChipSpec>[
-      const _PlusAuxChipSpec(
-        action: 'capture_photo',
-        widgetKey: Key('plus_action_capture_photo'),
-        label: '拍一张',
-        icon: Icons.camera_alt_outlined,
-      ),
-      const _PlusAuxChipSpec(
-        action: 'new_category',
-        widgetKey: Key('plus_action_new_category'),
-        label: '新建分类',
-        icon: Icons.sell_outlined,
-      ),
-      if (!widget.isCouplePaired)
-        const _PlusAuxChipSpec(
-          action: 'couple_quick_pair',
-          widgetKey: Key('plus_action_couple_quick_pair'),
-          label: '扫码配对',
-          icon: Icons.qr_code_scanner_rounded,
-          accentTint: true,
-        )
-      else ...const <_PlusAuxChipSpec>[
-        _PlusAuxChipSpec(
-          action: 'couple_match_triage',
-          widgetKey: Key('plus_action_couple_match_triage'),
-          label: '默契挑图',
-          icon: Icons.style_outlined,
-          accentTint: true,
-        ),
-        _PlusAuxChipSpec(
-          action: 'couple_activity_feed',
-          widgetKey: Key('plus_action_couple_activity_feed'),
-          label: '双人信箱',
-          icon: Icons.mail_outline_rounded,
-          accentTint: true,
-        ),
-      ],
-    ];
 
     return Stack(
       fit: StackFit.expand,
@@ -1373,56 +1323,20 @@ class _HomePlusCreationPopoverState extends State<HomePlusCreationPopover>
                                 child: SingleChildScrollView(
                                   physics: const BouncingScrollPhysics(),
                                   padding: EdgeInsets.fromLTRB(
-                                    isLandscapeCompact ? 14 : (isNarrow ? 12 : 16),
+                                    isLandscapeCompact ? 14 : (isNarrow ? 14 : 18),
                                     isLandscapeCompact ? 12 : (isNarrow ? 14 : 18),
-                                    isLandscapeCompact ? 14 : (isNarrow ? 12 : 16),
-                                    isLandscapeCompact ? 5 : (isNarrow ? 7 : 9),
+                                    isLandscapeCompact ? 14 : (isNarrow ? 14 : 18),
+                                    isLandscapeCompact ? 10 : (isNarrow ? 12 : 16),
                                   ),
-                                  child: Column(
-                                    mainAxisSize: MainAxisSize.min,
-                                    crossAxisAlignment:
-                                        CrossAxisAlignment.stretch,
-                                    children: <Widget>[
-                                      if (isLandscapeCompact)
-                                        _buildSingleRowSixGrid(
+                                  child: isLandscapeCompact
+                                      ? _buildSingleRowFourGrid(
                                           theme: theme,
                                           compact: true,
                                         )
-                                      else
-                                        _buildTwoByThreeGrid(
+                                      : _buildTwoByTwoGrid(
                                           theme: theme,
                                           isNarrow: isNarrow,
                                         ),
-                                      Padding(
-                                        padding: EdgeInsets.only(
-                                          top: isLandscapeCompact
-                                              ? 8
-                                              : (isNarrow ? 10 : 14),
-                                          bottom: isLandscapeCompact ? 2 : 4,
-                                        ),
-                                        child: Container(
-                                          height: 0.6,
-                                          color: theme.dividerColor,
-                                        ),
-                                      ),
-                                      Wrap(
-                                        alignment: WrapAlignment.center,
-                                        spacing: isLandscapeCompact ? 8 : 7,
-                                        runSpacing: 0,
-                                        children: <Widget>[
-                                          for (final chip in auxChips)
-                                            _PlusAuxCapsuleButton(
-                                              spec: chip,
-                                              theme: theme,
-                                              compact:
-                                                  isLandscapeCompact || isNarrow,
-                                              onTap: () => widget
-                                                  .onSelectAction(chip.action),
-                                            ),
-                                        ],
-                                      ),
-                                    ],
-                                  ),
                                 ),
                               ),
                             ),
@@ -1440,26 +1354,26 @@ class _HomePlusCreationPopoverState extends State<HomePlusCreationPopover>
     );
   }
 
-  Widget _buildTwoByThreeGrid({
+  Widget _buildTwoByTwoGrid({
     required AdaptivePhotoTheme theme,
     required bool isNarrow,
   }) {
-    final double rowGap = isNarrow ? 11.0 : 15.0;
+    final double rowGap = isNarrow ? 12.0 : 16.0;
     return Column(
       mainAxisSize: MainAxisSize.min,
       children: <Widget>[
         Row(
           crossAxisAlignment: CrossAxisAlignment.start,
           children: <Widget>[
-            for (int i = 0; i < 3; i++)
+            for (int i = 0; i < 2; i++)
               Expanded(
                 child: _PlusTileButton(
                   spec: _primaryTiles[i],
                   theme: theme,
-                  traySize: isNarrow ? 46.0 : 50.0,
-                  iconSize: isNarrow ? 21.0 : 22.5,
-                  fontSize: isNarrow ? 11.8 : 12.6,
-                  labelGap: isNarrow ? 6.0 : 7.5,
+                  traySize: isNarrow ? 48.0 : 52.0,
+                  iconSize: isNarrow ? 22.0 : 23.5,
+                  fontSize: isNarrow ? 12.0 : 12.8,
+                  labelGap: isNarrow ? 6.5 : 8.0,
                   onTap: () => widget.onSelectAction(_primaryTiles[i].action),
                 ),
               ),
@@ -1469,15 +1383,15 @@ class _HomePlusCreationPopoverState extends State<HomePlusCreationPopover>
         Row(
           crossAxisAlignment: CrossAxisAlignment.start,
           children: <Widget>[
-            for (int i = 3; i < 6; i++)
+            for (int i = 2; i < 4; i++)
               Expanded(
                 child: _PlusTileButton(
                   spec: _primaryTiles[i],
                   theme: theme,
-                  traySize: isNarrow ? 46.0 : 50.0,
-                  iconSize: isNarrow ? 21.0 : 22.5,
-                  fontSize: isNarrow ? 11.8 : 12.6,
-                  labelGap: isNarrow ? 6.0 : 7.5,
+                  traySize: isNarrow ? 48.0 : 52.0,
+                  iconSize: isNarrow ? 22.0 : 23.5,
+                  fontSize: isNarrow ? 12.0 : 12.8,
+                  labelGap: isNarrow ? 6.5 : 8.0,
                   onTap: () => widget.onSelectAction(_primaryTiles[i].action),
                 ),
               ),
@@ -1487,7 +1401,7 @@ class _HomePlusCreationPopoverState extends State<HomePlusCreationPopover>
     );
   }
 
-  Widget _buildSingleRowSixGrid({
+  Widget _buildSingleRowFourGrid({
     required AdaptivePhotoTheme theme,
     required bool compact,
   }) {
@@ -1499,10 +1413,10 @@ class _HomePlusCreationPopoverState extends State<HomePlusCreationPopover>
             child: _PlusTileButton(
               spec: spec,
               theme: theme,
-              traySize: compact ? 42.0 : 46.0,
-              iconSize: compact ? 19.5 : 21.0,
-              fontSize: compact ? 11.2 : 12.0,
-              labelGap: compact ? 4.5 : 6.0,
+              traySize: compact ? 44.0 : 48.0,
+              iconSize: compact ? 20.5 : 22.0,
+              fontSize: compact ? 11.6 : 12.4,
+              labelGap: compact ? 5.0 : 6.5,
               onTap: () => widget.onSelectAction(spec.action),
             ),
           ),
@@ -1528,23 +1442,6 @@ class _PlusGridTileSpec {
   final IconData icon;
   final String? legacySearchLabel;
   final bool accentHint;
-}
-
-@immutable
-class _PlusAuxChipSpec {
-  const _PlusAuxChipSpec({
-    required this.action,
-    required this.widgetKey,
-    required this.label,
-    required this.icon,
-    this.accentTint = false,
-  });
-
-  final String action;
-  final Key widgetKey;
-  final String label;
-  final IconData icon;
-  final bool accentTint;
 }
 
 class _PlusTileButton extends StatelessWidget {
@@ -1654,87 +1551,6 @@ class _PlusTileButton extends StatelessWidget {
                 ),
               ),
             ],
-          ),
-        ),
-      ),
-    );
-  }
-}
-
-class _PlusAuxCapsuleButton extends StatelessWidget {
-  const _PlusAuxCapsuleButton({
-    required this.spec,
-    required this.theme,
-    required this.compact,
-    required this.onTap,
-  });
-
-  final _PlusAuxChipSpec spec;
-  final AdaptivePhotoTheme theme;
-  final bool compact;
-  final VoidCallback onTap;
-
-  @override
-  Widget build(BuildContext context) {
-    final Color bg = spec.accentTint
-        ? theme.accent.withValues(alpha: theme.isLight ? 0.10 : 0.18)
-        : theme.surfaceSecondary.withValues(
-            alpha: theme.isLight ? 0.72 : 0.86,
-          );
-    final Color border = spec.accentTint
-        ? theme.accent.withValues(alpha: theme.isLight ? 0.28 : 0.36)
-        : theme.cardBorderColor;
-    final Color fg = spec.accentTint ? theme.accent : theme.textSecondary;
-
-    return Semantics(
-      button: true,
-      label: spec.label,
-      child: SpringPressable(
-        key: spec.widgetKey,
-        onTap: onTap,
-        borderRadius: 999,
-        rippleColor: theme.accent,
-        child: ConstrainedBox(
-          constraints: const BoxConstraints(minHeight: 36.0),
-          child: Center(
-            widthFactor: 1.0,
-            heightFactor: 1.0,
-            child: Container(
-              padding: EdgeInsets.symmetric(
-                horizontal: compact ? 9.5 : 11.0,
-                vertical: compact ? 5.0 : 6.0,
-              ),
-              decoration: BoxDecoration(
-                borderRadius: BorderRadius.circular(999),
-                color: bg,
-                border: Border.all(
-                  color: border,
-                  width: theme.cardBorderWidth,
-                ),
-              ),
-              child: Row(
-                mainAxisSize: MainAxisSize.min,
-                children: <Widget>[
-                  Icon(
-                    spec.icon,
-                    size: compact ? 13.0 : 14.0,
-                    color: fg,
-                  ),
-                  const SizedBox(width: 4.5),
-                  Text(
-                    spec.label,
-                    maxLines: 1,
-                    softWrap: false,
-                    style: ThemeTypography.metaStyle(
-                      fontSize: compact ? 11.3 : 12.0,
-                      height: 1.15,
-                      fontWeight: FontWeight.w500,
-                      color: spec.accentTint ? theme.accent : theme.textPrimary,
-                    ),
-                  ),
-                ],
-              ),
-            ),
           ),
         ),
       ),

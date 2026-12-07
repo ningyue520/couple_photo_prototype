@@ -196,9 +196,9 @@ Future<void> showExclusiveBindingBlockedDialog(
 
 /// V11.1 大一统「双人同框共管中心」四大工作区页签。
 enum CoupleCoManageTab {
-  space('space', '空间与多设备', '空间管理', '空间'),
-  sync('sync', '同步与流量审计', '同步审计', '同步'),
-  activity('activity', '同框动态与回收站', '同框动态', '动态'),
+  space('space', '空间与设备', '空间管理', '空间'),
+  sync('sync', '同步与备份', '同步备份', '同步'),
+  activity('activity', '动态与回收站', '同框动态', '动态'),
   triage('triage', '双人默契挑图', '默契挑图', '挑图');
 
   const CoupleCoManageTab(
@@ -465,29 +465,34 @@ class _CoupleCoManageCenterPageState extends State<CoupleCoManageCenterPage> {
                                 ),
                               ),
                               const SizedBox(width: 12),
-                              Column(
-                                crossAxisAlignment: CrossAxisAlignment.start,
-                                mainAxisSize: MainAxisSize.min,
-                                children: <Widget>[
-                                  Text(
-                                    '当前会话累计外联流量',
-                                    style:
-                                        ThemeTypography.editorialCaptionStyle(
-                                          color: sheetTheme.textSecondary,
-                                          fontSize: 12,
-                                        ),
-                                  ),
-                                  const SizedBox(height: 2),
-                                  Text(
-                                    _formatBytes(audit.totalBytes),
-                                    key: const Key('solo_zero_bytes_badge'),
-                                    style: ThemeTypography.displayNumeralStyle(
-                                      color: sheetTheme.successColor,
-                                      fontSize: 24,
-                                      fontWeight: FontWeight.w600,
+                              Flexible(
+                                child: Column(
+                                  crossAxisAlignment: CrossAxisAlignment.start,
+                                  mainAxisSize: MainAxisSize.min,
+                                  children: <Widget>[
+                                    Text(
+                                      '当前会话累计外联流量',
+                                      maxLines: 2,
+                                      overflow: TextOverflow.ellipsis,
+                                      style:
+                                          ThemeTypography.editorialCaptionStyle(
+                                            color: sheetTheme.textSecondary,
+                                            fontSize: 12,
+                                          ),
                                     ),
-                                  ),
-                                ],
+                                    const SizedBox(height: 2),
+                                    Text(
+                                      _formatBytes(audit.totalBytes),
+                                      key: const Key('solo_zero_bytes_badge'),
+                                      style:
+                                          ThemeTypography.displayNumeralStyle(
+                                            color: sheetTheme.successColor,
+                                            fontSize: 24,
+                                            fontWeight: FontWeight.w600,
+                                          ),
+                                    ),
+                                  ],
+                                ),
                               ),
                             ],
                           ),
@@ -737,6 +742,15 @@ class _CoupleCoManageCenterPageState extends State<CoupleCoManageCenterPage> {
     );
   }
 
+  String _resolvePartnerDisplayName(CoupleSpace space) {
+    final String myName = space.me?.displayName.trim() ?? '我';
+    final String raw = space.partner?.displayName.trim() ?? '';
+    if (raw.isEmpty || (raw == '我' && (myName.isEmpty || myName == '我'))) {
+      return 'Ta';
+    }
+    return raw;
+  }
+
   Widget _buildTopBar(
     BuildContext context,
     AppWindowSpec spec,
@@ -744,131 +758,149 @@ class _CoupleCoManageCenterPageState extends State<CoupleCoManageCenterPage> {
     AdaptivePhotoTheme activeTheme, {
     required bool isPaired,
   }) {
-    final String partnerName =
-        space.partner?.displayName.trim().isNotEmpty == true
-        ? space.partner!.displayName.trim()
-        : 'Ta';
+    final String partnerName = _resolvePartnerDisplayName(space);
+    final bool liveConnected = widget.store.hasLiveConnectedPeer;
+    final bool compactBar = spec.isCompactHeight;
+    final bool hasSideNav = isPaired && spec.useLeftNavRail;
     final String subtitle = isPaired
-        ? '已与 $partnerName 共管 · ${space.spaceName}'
+        ? (hasSideNav
+              ? '已与 $partnerName 共管'
+              : '已与 $partnerName 共管 · ${space.spaceName}')
         : (widget.store.hasUnreadPartnerUnboundNotice
               ? '对方已解除双人绑定 · 本地回忆完整保留'
               : '单人离线保护中 · 物理 0 字节外联');
-    final double maxPillWidth = math.max(108.0, spec.width * 0.38);
+    final double maxPillWidth = spec.width <= 340.0
+        ? 96.0
+        : math.max(108.0, spec.width * 0.34);
+    final String statusPillText = isPaired
+        ? (liveConnected ? '已连线' : '等待同 Wi-Fi')
+        : (spec.width <= 340.0 ? '0 外联' : '0 外联公示');
 
-    return Padding(
-      padding: EdgeInsets.fromLTRB(
-        spec.horizontalPadding,
-        10,
-        spec.horizontalPadding,
-        8,
-      ),
-      child: Row(
-        children: <Widget>[
-          if (Navigator.of(context).canPop()) ...<Widget>[
-            GalleryBackButton(
-              key: const Key('co_manage_back_btn'),
-              theme: activeTheme,
-            ),
-            const SizedBox(width: 8),
-          ],
-          Expanded(
-            child: Column(
-              crossAxisAlignment: CrossAxisAlignment.start,
-              mainAxisSize: MainAxisSize.min,
-              children: <Widget>[
-                Text(
-                  '双人同框共管中心',
-                  maxLines: 1,
-                  overflow: TextOverflow.ellipsis,
-                  style: ThemeTypography.titleStyle(
-                    color: activeTheme.textPrimary,
-                    fontSize: 20.5,
-                  ),
-                ),
-                Text(
-                  subtitle,
-                  maxLines: 1,
-                  overflow: TextOverflow.ellipsis,
-                  style: ThemeTypography.editorialCaptionStyle(
-                    color: activeTheme.textSecondary,
-                    fontSize: 12,
-                  ),
-                ),
-              ],
-            ),
+    return Center(
+      child: ConstrainedBox(
+        constraints: BoxConstraints(maxWidth: spec.contentMaxWidth),
+        child: Padding(
+          padding: EdgeInsets.fromLTRB(
+            spec.horizontalPadding,
+            compactBar ? 6 : 10,
+            spec.horizontalPadding,
+            compactBar ? 4 : 8,
           ),
-          const SizedBox(width: 8),
-          Flexible(
-            flex: 0,
-            child: ConstrainedBox(
-              constraints: BoxConstraints(
-                minHeight: 44,
-                maxWidth: maxPillWidth,
-              ),
-              child: Semantics(
-                button: true,
-                label: isPaired
-                    ? '同步状态：${space.syncStatus.label}，点击查看同步与审计'
-                    : '查看单人 0 字节外联公示',
-                child: SpringPressable(
-                  key: const Key('co_manage_status_pill'),
-                  onTap: isPaired
-                      ? () => _selectTab(CoupleCoManageTab.sync)
-                      : _openSoloZeroNetworkSheet,
-                  borderRadius: 999,
-                  child: Center(
-                    widthFactor: 1,
-                    child: Container(
-                      constraints: const BoxConstraints(minHeight: 44),
-                      padding: const EdgeInsets.symmetric(
-                        horizontal: 12,
-                        vertical: 9,
+          child: Row(
+            children: <Widget>[
+              if (Navigator.of(context).canPop()) ...<Widget>[
+                GalleryBackButton(
+                  key: const Key('co_manage_back_btn'),
+                  theme: activeTheme,
+                ),
+                const SizedBox(width: 8),
+              ],
+              Expanded(
+                child: Column(
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  mainAxisSize: MainAxisSize.min,
+                  children: <Widget>[
+                    Text(
+                      '双人共管中心',
+                      maxLines: 1,
+                      overflow: TextOverflow.ellipsis,
+                      style: ThemeTypography.titleStyle(
+                        color: activeTheme.textPrimary,
+                        fontSize: compactBar ? 18.0 : 20.5,
                       ),
-                      decoration: BoxDecoration(
-                        color: activeTheme.cardSurfaceBg,
-                        borderRadius: BorderRadius.circular(999),
-                        border: Border.all(
-                          color: activeTheme.cardBorderColor,
-                          width: 0.6,
+                    ),
+                    if (!compactBar)
+                      Text(
+                        subtitle,
+                        maxLines: 1,
+                        overflow: TextOverflow.ellipsis,
+                        style: ThemeTypography.editorialCaptionStyle(
+                          color: activeTheme.textSecondary,
+                          fontSize: 12,
                         ),
                       ),
-                      child: Row(
-                        mainAxisSize: MainAxisSize.min,
-                        children: <Widget>[
-                          Container(
-                            width: 7,
-                            height: 7,
-                            decoration: BoxDecoration(
-                              shape: BoxShape.circle,
-                              color: isPaired
-                                  ? activeTheme.successColor
-                                  : activeTheme.successColor.withValues(
-                                      alpha: 0.72,
-                                    ),
+                  ],
+                ),
+              ),
+              const SizedBox(width: 8),
+              Flexible(
+                flex: 0,
+                child: ConstrainedBox(
+                  constraints: BoxConstraints(
+                    minHeight: compactBar ? 38 : 44,
+                    maxWidth: maxPillWidth,
+                  ),
+                  child: Semantics(
+                    button: true,
+                    label: isPaired
+                        ? '连接状态：$statusPillText，点击查看同步与备份'
+                        : '查看单人 0 字节外联公示',
+                    child: SpringPressable(
+                      key: const Key('co_manage_status_pill'),
+                      onTap: isPaired
+                          ? () => _selectTab(CoupleCoManageTab.sync)
+                          : _openSoloZeroNetworkSheet,
+                      borderRadius: 999,
+                      child: Center(
+                        widthFactor: 1,
+                        child: Container(
+                          constraints: BoxConstraints(
+                            minHeight: compactBar ? 38 : 44,
+                          ),
+                          padding: EdgeInsets.symmetric(
+                            horizontal: spec.width <= 340.0 ? 9 : 12,
+                            vertical: compactBar ? 6 : 9,
+                          ),
+                          decoration: BoxDecoration(
+                            color: activeTheme.cardSurfaceBg,
+                            borderRadius: BorderRadius.circular(999),
+                            border: Border.all(
+                              color: activeTheme.cardBorderColor,
+                              width: 0.6,
                             ),
                           ),
-                          const SizedBox(width: 6),
-                          Flexible(
-                            child: Text(
-                              isPaired ? space.syncStatus.label : '0 外联公示',
-                              maxLines: 1,
-                              overflow: TextOverflow.ellipsis,
-                              style: ThemeTypography.editorialCaptionStyle(
-                                color: activeTheme.textPrimary,
-                                fontSize: 11.8,
-                                fontWeight: FontWeight.w500,
+                          child: Row(
+                            mainAxisSize: MainAxisSize.min,
+                            children: <Widget>[
+                              Container(
+                                width: 7,
+                                height: 7,
+                                decoration: BoxDecoration(
+                                  shape: BoxShape.circle,
+                                  color: isPaired
+                                      ? (liveConnected
+                                            ? activeTheme.successColor
+                                            : activeTheme.textSecondary
+                                                  .withValues(alpha: 0.55))
+                                      : activeTheme.successColor.withValues(
+                                          alpha: 0.72,
+                                        ),
+                                ),
                               ),
-                            ),
+                              const SizedBox(width: 6),
+                              Flexible(
+                                child: Text(
+                                  statusPillText,
+                                  maxLines: 1,
+                                  overflow: TextOverflow.ellipsis,
+                                  style: ThemeTypography.editorialCaptionStyle(
+                                    color: activeTheme.textPrimary,
+                                    fontSize: 11.6,
+                                    fontWeight: FontWeight.w500,
+                                  ),
+                                ),
+                              ),
+                            ],
                           ),
-                        ],
+                        ),
                       ),
                     ),
                   ),
                 ),
               ),
-            ),
+            ],
           ),
-        ],
+        ),
       ),
     );
   }
@@ -885,35 +917,39 @@ class _CoupleCoManageCenterPageState extends State<CoupleCoManageCenterPage> {
       child: IndexedStack(
         index: showingSoloSync ? 1 : 0,
         children: <Widget>[
-          Padding(
-            padding: EdgeInsets.fromLTRB(
-              spec.horizontalPadding,
-              6,
-              spec.horizontalPadding,
-              0,
+          Center(
+            child: ConstrainedBox(
+              constraints: BoxConstraints(maxWidth: spec.contentMaxWidth),
+              child: Padding(
+                padding: EdgeInsets.fromLTRB(
+                  spec.horizontalPadding,
+                  6,
+                  spec.horizontalPadding,
+                  0,
+                ),
+                child: _buildEmbeddedPane(CoupleCoManageTab.space, activeTheme),
+              ),
             ),
-            child: _buildEmbeddedPane(CoupleCoManageTab.space, activeTheme),
           ),
-          if (_allowSoloSyncPreview || _visitedTabs.contains(CoupleCoManageTab.sync))
+          if (_allowSoloSyncPreview ||
+              _visitedTabs.contains(CoupleCoManageTab.sync))
             Column(
               children: <Widget>[
-                Padding(
-                  padding: EdgeInsets.fromLTRB(
-                    spec.horizontalPadding,
-                    2,
-                    spec.horizontalPadding,
-                    6,
-                  ),
-                  child: Center(
-                    child: ConstrainedBox(
-                      constraints: BoxConstraints(
-                        maxWidth: spec.contentMaxWidth,
+                Center(
+                  child: ConstrainedBox(
+                    constraints: BoxConstraints(maxWidth: spec.contentMaxWidth),
+                    child: Padding(
+                      padding: EdgeInsets.fromLTRB(
+                        spec.horizontalPadding,
+                        2,
+                        spec.horizontalPadding,
+                        6,
                       ),
                       child: Row(
                         children: <Widget>[
                           Semantics(
                             button: true,
-                            label: '返回火漆配对',
+                            label: '返回配对',
                             child: SpringPressable(
                               key: const Key('solo_back_to_pairing_btn'),
                               onTap: () => _selectTab(CoupleCoManageTab.space),
@@ -940,7 +976,7 @@ class _CoupleCoManageCenterPageState extends State<CoupleCoManageCenterPage> {
                                     ),
                                     const SizedBox(width: 5),
                                     Text(
-                                      '返回火漆配对',
+                                      '返回配对',
                                       maxLines: 1,
                                       overflow: TextOverflow.ellipsis,
                                       style:
@@ -958,7 +994,7 @@ class _CoupleCoManageCenterPageState extends State<CoupleCoManageCenterPage> {
                           const SizedBox(width: 10),
                           Expanded(
                             child: Text(
-                              '当前单人未配对 · 正在查看 0 外联公示与通道预检',
+                              '当前单人未配对 · 正在查看 0 外联与同步详情',
                               maxLines: 2,
                               overflow: TextOverflow.ellipsis,
                               style: ThemeTypography.editorialCaptionStyle(
@@ -973,13 +1009,20 @@ class _CoupleCoManageCenterPageState extends State<CoupleCoManageCenterPage> {
                   ),
                 ),
                 Expanded(
-                  child: Padding(
-                    padding: EdgeInsets.symmetric(
-                      horizontal: spec.horizontalPadding,
-                    ),
-                    child: _buildEmbeddedPane(
-                      CoupleCoManageTab.sync,
-                      activeTheme,
+                  child: Center(
+                    child: ConstrainedBox(
+                      constraints: BoxConstraints(
+                        maxWidth: spec.contentMaxWidth,
+                      ),
+                      child: Padding(
+                        padding: EdgeInsets.symmetric(
+                          horizontal: spec.horizontalPadding,
+                        ),
+                        child: _buildEmbeddedPane(
+                          CoupleCoManageTab.sync,
+                          activeTheme,
+                        ),
+                      ),
                     ),
                   ),
                 ),
@@ -1019,56 +1062,63 @@ class _CoupleCoManageCenterPageState extends State<CoupleCoManageCenterPage> {
     required int sharedTrashCount,
   }) {
     if (spec.useLeftNavRail) {
+      final double stageW = math.min(spec.width, spec.contentMaxWidth);
       final double navWidth = math
-          .min(252.0, spec.width * 0.23)
-          .clamp(212.0, 252.0);
-      return Padding(
-        key: const Key('co_manage_tablet_landscape_workspace'),
-        padding: EdgeInsets.fromLTRB(
-          spec.horizontalPadding,
-          6,
-          spec.horizontalPadding,
-          14,
-        ),
-        child: Row(
-          crossAxisAlignment: CrossAxisAlignment.stretch,
-          children: <Widget>[
-            SizedBox(
-              key: const Key('split_left_pane_top'),
-              width: navWidth,
-              child: _buildTabletSideNavCard(
-                space,
-                activeTheme,
-                pendingCount: pendingCount,
-                unreadCount: unreadCount,
-                sharedTrashCount: sharedTrashCount,
-              ),
+          .min(248.0, stageW * 0.23)
+          .clamp(212.0, 248.0);
+      return Center(
+        child: ConstrainedBox(
+          constraints: BoxConstraints(maxWidth: spec.contentMaxWidth),
+          child: Padding(
+            key: const Key('co_manage_tablet_landscape_workspace'),
+            padding: EdgeInsets.fromLTRB(
+              spec.horizontalPadding,
+              6,
+              spec.horizontalPadding,
+              14,
             ),
-            const SizedBox(width: 16),
-            Expanded(
-              child: KeyedSubtree(
-                key: const Key('split_right_pane_top'),
-                child: _buildPairedIndexedStack(activeTheme),
-              ),
+            child: Row(
+              crossAxisAlignment: CrossAxisAlignment.stretch,
+              children: <Widget>[
+                SizedBox(
+                  key: const Key('split_left_pane_top'),
+                  width: navWidth,
+                  child: _buildTabletSideNavCard(
+                    space,
+                    activeTheme,
+                    pendingCount: pendingCount,
+                    unreadCount: unreadCount,
+                    sharedTrashCount: sharedTrashCount,
+                  ),
+                ),
+                const SizedBox(width: 16),
+                Expanded(
+                  child: KeyedSubtree(
+                    key: const Key('split_right_pane_top'),
+                    child: _buildPairedIndexedStack(activeTheme),
+                  ),
+                ),
+              ],
             ),
-          ],
+          ),
         ),
       );
     }
 
+    final bool compactBar = spec.isCompactHeight;
     return Column(
       key: const Key('co_manage_compact_workspace'),
       children: <Widget>[
-        Padding(
-          padding: EdgeInsets.fromLTRB(
-            spec.horizontalPadding,
-            4,
-            spec.horizontalPadding,
-            8,
-          ),
-          child: Center(
-            child: ConstrainedBox(
-              constraints: BoxConstraints(maxWidth: spec.contentMaxWidth),
+        Center(
+          child: ConstrainedBox(
+            constraints: BoxConstraints(maxWidth: spec.contentMaxWidth),
+            child: Padding(
+              padding: EdgeInsets.fromLTRB(
+                spec.horizontalPadding,
+                compactBar ? 2 : 4,
+                spec.horizontalPadding,
+                compactBar ? 4 : 8,
+              ),
               child: _buildTopSegmentBar(
                 spec,
                 activeTheme,
@@ -1080,9 +1130,16 @@ class _CoupleCoManageCenterPageState extends State<CoupleCoManageCenterPage> {
           ),
         ),
         Expanded(
-          child: Padding(
-            padding: EdgeInsets.symmetric(horizontal: spec.horizontalPadding),
-            child: _buildPairedIndexedStack(activeTheme),
+          child: Center(
+            child: ConstrainedBox(
+              constraints: BoxConstraints(maxWidth: spec.contentMaxWidth),
+              child: Padding(
+                padding: EdgeInsets.symmetric(
+                  horizontal: spec.horizontalPadding,
+                ),
+                child: _buildPairedIndexedStack(activeTheme),
+              ),
+            ),
           ),
         ),
       ],
@@ -1108,15 +1165,15 @@ class _CoupleCoManageCenterPageState extends State<CoupleCoManageCenterPage> {
           (
             tab: CoupleCoManageTab.space,
             icon: Icons.favorite_outline_rounded,
-            subtitle: '${space.members.length}/2 成员 · $deviceCount 台设备',
+            subtitle: '${space.members.length}/2 位成员 · 管理设备',
             badge: null,
           ),
           (
             tab: CoupleCoManageTab.sync,
             icon: Icons.sync_lock_rounded,
             subtitle: pendingCount > 0
-                ? '待传 $pendingCount 项 · ${space.syncStatus.label}'
-                : space.syncStatus.label,
+                ? '待同步 $pendingCount 项'
+                : (widget.store.hasLiveConnectedPeer ? '实时连线中' : '同 Wi-Fi 自动同步'),
             badge: pendingCount > 0 ? '$pendingCount' : null,
           ),
           (
@@ -1260,9 +1317,13 @@ class _CoupleCoManageCenterPageState extends State<CoupleCoManageCenterPage> {
     required int unreadCount,
     required int sharedTrashCount,
   }) {
-    final bool useFullTitle = spec.isTabletDevice && spec.width >= 760.0;
+    final double textScale = MediaQuery.textScalerOf(context).scale(1.0);
+    final bool useFullTitle = spec.isTabletDevice && spec.width >= 880.0;
     final bool useCompactTabletTitle =
-        (spec.isTabletDevice && spec.width < 760.0) || spec.isPhoneLandscape;
+        (spec.isTabletDevice && spec.width < 880.0) || spec.isPhoneLandscape;
+    final bool hideIconsForNarrowLargeText =
+        spec.width <= 350.0 && textScale >= 1.25;
+    final bool compactBar = spec.isCompactHeight;
     final int activityAlertCount = unreadCount + sharedTrashCount;
 
     final items = <({CoupleCoManageTab tab, IconData icon, int badgeCount})>[
@@ -1290,7 +1351,7 @@ class _CoupleCoManageCenterPageState extends State<CoupleCoManageCenterPage> {
 
     return Container(
       key: const Key('co_manage_segment_bar'),
-      padding: const EdgeInsets.all(4),
+      padding: EdgeInsets.all(compactBar ? 3 : 4),
       decoration: BoxDecoration(
         color: activeTheme.surfaceSecondary.withValues(alpha: 0.65),
         borderRadius: BorderRadius.circular(16),
@@ -1320,10 +1381,10 @@ class _CoupleCoManageCenterPageState extends State<CoupleCoManageCenterPage> {
                       ? Duration.zero
                       : AppMotion.quickSwitch,
                   curve: AppMotion.switchCurve,
-                  constraints: const BoxConstraints(minHeight: 44),
-                  padding: const EdgeInsets.symmetric(
-                    horizontal: 6,
-                    vertical: 8,
+                  constraints: BoxConstraints(minHeight: compactBar ? 38 : 44),
+                  padding: EdgeInsets.symmetric(
+                    horizontal: hideIconsForNarrowLargeText ? 4 : 6,
+                    vertical: compactBar ? 6 : 8,
                   ),
                   decoration: BoxDecoration(
                     color: selected
@@ -1334,14 +1395,16 @@ class _CoupleCoManageCenterPageState extends State<CoupleCoManageCenterPage> {
                   child: Row(
                     mainAxisAlignment: MainAxisAlignment.center,
                     children: <Widget>[
-                      Icon(
-                        item.icon,
-                        size: 14.5,
-                        color: selected
-                            ? activeTheme.controlActiveFg
-                            : activeTheme.textSecondary,
-                      ),
-                      const SizedBox(width: 4),
+                      if (!hideIconsForNarrowLargeText) ...<Widget>[
+                        Icon(
+                          item.icon,
+                          size: 14.5,
+                          color: selected
+                              ? activeTheme.controlActiveFg
+                              : activeTheme.textSecondary,
+                        ),
+                        const SizedBox(width: 4),
+                      ],
                       Flexible(
                         child: Text(
                           label,
@@ -1393,6 +1456,7 @@ class _CoupleCoManageCenterPageState extends State<CoupleCoManageCenterPage> {
         store: widget.store,
         theme: activeTheme,
         embedded: true,
+        coupleLibraryBridge: bridge,
         onOpenSyncCenter: () => _selectTab(CoupleCoManageTab.sync),
         onOpenActivityFeed: () => _selectTab(CoupleCoManageTab.activity),
         onOpenMatchTriage: () => _selectTab(CoupleCoManageTab.triage),
@@ -1403,10 +1467,12 @@ class _CoupleCoManageCenterPageState extends State<CoupleCoManageCenterPage> {
         store: widget.store,
         theme: activeTheme,
         embedded: true,
+        coupleLibraryBridge: bridge,
         onConnectLan: widget.onConnectLan,
         onConnectWebDav: widget.onConnectWebDav,
         onConnectCloud: widget.onConnectCloud,
         onOpenPairingHub: () => _selectTab(CoupleCoManageTab.space),
+        onAddMyDevice: () => _selectTab(CoupleCoManageTab.space),
       ),
       CoupleCoManageTab.activity => CoupleActivityFeedPage(
         key: _activityPaneKey,

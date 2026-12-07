@@ -33,6 +33,7 @@ class DeskFloatingNavRail extends StatefulWidget {
     this.partnerOnline = false,
     this.syncPendingCount = 0,
     this.hasPartnerUnboundNotice = false,
+    this.suppressRedundantCouplePill = false,
     this.onCoupleSpaceTap,
   });
 
@@ -55,6 +56,10 @@ class DeskFloatingNavRail extends StatefulWidget {
 
   /// 是否存在伴侣单方面解除绑定的未读温柔通知（以低饱和暖金呼吸微点轻示，轻点直达查看）。
   final bool hasPartnerUnboundNotice;
+
+  /// 当顶栏最右侧已展示双人灵动在线胶囊（平板横屏已配对相册态）时隐藏左轨顶部重复心形胶囊，
+  /// 保持双人入口唯一性；存在未读解绑通知或待同步数时仍保留轻量提示角标。
+  final bool suppressRedundantCouplePill;
 
   /// 轻点品牌徽章下方呼吸微点直达双人空间中枢 / 动态信箱。
   final VoidCallback? onCoupleSpaceTap;
@@ -221,13 +226,9 @@ class _DeskFloatingNavRailState extends State<DeskFloatingNavRail>
 
                   final int utilityCount = widget.onSettingsTap != null ? 3 : 2;
                   final double toolGap = compact ? 2.0 : 4.0;
+                  final bool showCouplePillInRail = _shouldShowCouplePill();
                   final double brandNeeded =
-                      (widget.onCoupleSpaceTap != null ||
-                          widget.partnerOnline ||
-                          widget.syncPendingCount > 0 ||
-                          widget.hasPartnerUnboundNotice)
-                      ? 88.0
-                      : 44.0;
+                      showCouplePillInRail ? 88.0 : 44.0;
                   final double minNeeded =
                       brandNeeded +
                       (slotH * _tabs.length + tabGap * (_tabs.length - 1)) +
@@ -277,15 +278,19 @@ class _DeskFloatingNavRailState extends State<DeskFloatingNavRail>
     );
   }
 
+  bool _shouldShowCouplePill() {
+    final int pending = widget.syncPendingCount < 0 ? 0 : widget.syncPendingCount;
+    final bool hasUrgentBadge = widget.hasPartnerUnboundNotice || pending > 0;
+    if (hasUrgentBadge) return true;
+    if (widget.suppressRedundantCouplePill) return false;
+    return widget.onCoupleSpaceTap != null || widget.partnerOnline;
+  }
+
   Widget _buildBrandSeal(AdaptivePhotoTheme theme) {
     final bool online = widget.partnerOnline;
     final int pending = widget.syncPendingCount < 0 ? 0 : widget.syncPendingCount;
     final bool hasUnboundNotice = widget.hasPartnerUnboundNotice;
-    final bool showCouplePill =
-        widget.onCoupleSpaceTap != null ||
-        online ||
-        pending > 0 ||
-        hasUnboundNotice;
+    final bool showCouplePill = _shouldShowCouplePill();
     final Color statusDotColor = hasUnboundNotice
         ? theme.warmGoldInk
         : (online

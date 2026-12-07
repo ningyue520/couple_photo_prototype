@@ -417,12 +417,49 @@ abstract final class WebDavPathSpec {
     return '$opsDir/$memberId/$cursor$encExtension';
   }
 
-  /// 构建内容寻址密文块路径：`blobs/<sha256>.enc`。
-  static String buildBlobRelativePath(String sha256) {
-    final cleaned = sha256.trim().toLowerCase();
-    if (!_sha256HexRegex.hasMatch(cleaned) ||
-        LanAddressGuard.containsVaultOrTraversal(cleaned)) {
+  static const Set<String> allowedBlobTierSegments = <String>{
+    'thumb',
+    'original',
+    'voice',
+  };
+
+  /// 将 [SyncBlobTier] 映射为 WebDAV 分层子目录段（`thumb` / `original` / `voice`），避免缩略图与原图互相覆盖。
+  static String blobTierSegment(SyncBlobTier tier) => switch (tier) {
+    SyncBlobTier.thumbnail => 'thumb',
+    SyncBlobTier.original => 'original',
+    SyncBlobTier.voiceNote => 'voice',
+  };
+
+  /// 规范化密文块哈希：图片层严格要求 64-hex；语音层支持 64-hex 或合法音频文件名（派生确定性 64-hex）。
+  static String normalizeBlobSha256(
+    String rawBlobKey, {
+    SyncBlobTier? tier,
+  }) {
+    final trimmed = rawBlobKey.trim();
+    if (trimmed.isEmpty || LanAddressGuard.containsVaultOrTraversal(trimmed)) {
       throw const FormatException('Unsafe WebDAV blob sha256 rejected');
+    }
+    final lower = trimmed.toLowerCase();
+    if (_sha256HexRegex.hasMatch(lower)) {
+      return lower;
+    }
+    if (tier == SyncBlobTier.voiceNote &&
+        LanAddressGuard.isValidVoiceBlobKey(trimmed)) {
+      return SyncCryptoHelper.sha256Hex(trimmed);
+    }
+    throw const FormatException('Unsafe WebDAV blob sha256 rejected');
+  }
+
+  /// 构建内容寻址密文块路径：
+  /// - 指定 [tier] 时：`blobs/thumb/<sha256>.enc`、`blobs/original/<sha256>.enc`、`blobs/voice/<sha256>.enc`（互不覆盖）；
+  /// - 未指定 [tier] 时保持兼容旧路径：`blobs/<sha256>.enc`。
+  static String buildBlobRelativePath(
+    String sha256, {
+    SyncBlobTier? tier,
+  }) {
+    final cleaned = normalizeBlobSha256(sha256, tier: tier);
+    if (tier != null) {
+      return '$blobsDir/${blobTierSegment(tier)}/$cleaned$encExtension';
     }
     return '$blobsDir/$cleaned$encExtension';
   }
@@ -447,6 +484,17 @@ abstract final class WebDavPathSpec {
     }
     if (parts[0] == blobsDir && parts.length == 2) {
       final fileName = parts[1];
+      if (!fileName.endsWith(encExtension)) return false;
+      final hash = fileName.substring(
+        0,
+        fileName.length - encExtension.length,
+      );
+      return _sha256HexRegex.hasMatch(hash);
+    }
+    if (parts[0] == blobsDir &&
+        parts.length == 3 &&
+        allowedBlobTierSegments.contains(parts[1])) {
+      final fileName = parts[2];
       if (!fileName.endsWith(encExtension)) return false;
       final hash = fileName.substring(
         0,
@@ -831,7 +879,11 @@ class WebDavSyncTransport
   Future<bool> connect(SyncTransportConfig config) async {
     if (_disposed) return false;
 
-    final rawUrl = (config.webdavBaseUrl ?? config.endpointUrl)?.trim();
+    final rawUrl =
+        (config.webdavBaseUrl ??
+                config.endpointUrl ??
+                _davNullableTrimmedString(config.extra['webdavUrl']))
+            ?.trim();
     if (rawUrl == null || rawUrl.isEmpty) {
       _validatedEndpoint = null;
       _connected = false;
@@ -1447,10 +1499,14 @@ class WebDavSyncTransport
       );
     }
 
-    final normalizedHash = blobHash.trim().toLowerCase();
+    final String normalizedHash;
     final String relativePath;
     try {
-      relativePath = WebDavPathSpec.buildBlobRelativePath(normalizedHash);
+      normalizedHash = WebDavPathSpec.normalizeBlobSha256(blobHash, tier: tier);
+      relativePath = WebDavPathSpec.buildBlobRelativePath(
+        normalizedHash,
+        tier: tier,
+      );
     } on FormatException catch (e) {
       return SyncBlobTransferResult.failure(
         blobHash: blobHash,
@@ -1588,10 +1644,14 @@ class WebDavSyncTransport
       );
     }
 
-    final normalizedHash = blobHash.trim().toLowerCase();
+    final String normalizedHash;
     final String relativePath;
     try {
-      relativePath = WebDavPathSpec.buildBlobRelativePath(normalizedHash);
+      normalizedHash = WebDavPathSpec.normalizeBlobSha256(blobHash, tier: tier);
+      relativePath = WebDavPathSpec.buildBlobRelativePath(
+        normalizedHash,
+        tier: tier,
+      );
     } on FormatException catch (e) {
       return SyncBlobTransferResult.failure(
         blobHash: blobHash,
@@ -1602,7 +1662,7 @@ class WebDavSyncTransport
     }
 
     try {
-      final raw = await _channel.invokeMapMethod<Object?, Object?>(
+      var raw = await _channel.invokeMapMethod<Object?, Object?>(
         'webDavGetEncrypted',
         <String, Object?>{
           'spaceId': _config!.spaceId,
@@ -1621,8 +1681,39 @@ class WebDavSyncTransport
           errorMessage: '对方已解除双人绑定',
         );
       }
-      final ok = _davBool(raw?['ok']);
-      final data = _davUint8List(raw?['encryptedBytes']);
+      var ok = _davBool(raw?['ok']);
+      var data = _davUint8List(raw?['encryptedBytes']);
+      // 向后兼容历史旧版客户端未分层路径 `blobs/<sha>.enc`
+      if ((!ok || data == null || data.isEmpty) &&
+          tier == SyncBlobTier.thumbnail) {
+        final legacyPath = WebDavPathSpec.buildBlobRelativePath(normalizedHash);
+        final legacyRaw = await _channel.invokeMapMethod<Object?, Object?>(
+          'webDavGetEncrypted',
+          <String, Object?>{
+            'spaceId': _config!.spaceId,
+            'kind': 'blob',
+            'sha256': normalizedHash,
+            'relativePath': legacyPath,
+            'tier': tier.storageValue,
+          },
+        );
+        if (_checkAndEmitSpaceUnbound(legacyRaw)) {
+          _setState(SyncTransportConnectionState.disconnected);
+          return SyncBlobTransferResult.failure(
+            blobHash: normalizedHash,
+            tier: tier,
+            errorCode: RemoteUnbindSignal.errorCodeSpaceUnbound,
+            errorMessage: '对方已解除双人绑定',
+          );
+        }
+        final legacyOk = _davBool(legacyRaw?['ok']);
+        final legacyData = _davUint8List(legacyRaw?['encryptedBytes']);
+        if (legacyOk && legacyData != null && legacyData.isNotEmpty) {
+          raw = legacyRaw;
+          ok = true;
+          data = legacyData;
+        }
+      }
       if (!ok || data == null || data.isEmpty) {
         return SyncBlobTransferResult.failure(
           blobHash: normalizedHash,

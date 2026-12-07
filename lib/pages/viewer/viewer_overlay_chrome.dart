@@ -22,6 +22,8 @@ class ViewerTopOverlayBar extends StatelessWidget {
     required this.onMoreTap,
     this.onDarkroomInfoTap,
     this.extraTrailingActions = const <Widget>[],
+    this.moreButtonKey,
+    this.isMoreMenuOpen = false,
   });
 
   final bool visible;
@@ -33,8 +35,15 @@ class ViewerTopOverlayBar extends StatelessWidget {
   final VoidCallback? onDarkroomInfoTap;
   final List<Widget> extraTrailingActions;
 
+  /// 右上角「更多操作」圆钮锚点 Key（供液态吸附轻菜单精准对齐原地拉展）。
+  final GlobalKey? moreButtonKey;
+
+  /// 液态轻菜单是否处于展开态（控制圆钮图标平滑过渡为 `×`）。
+  final bool isMoreMenuOpen;
+
   @override
   Widget build(BuildContext context) {
+    final bool reduceMotion = AppMotion.reduceMotionOf(context);
     return IgnorePointer(
       ignoring: !visible,
       child: AnimatedOpacity(
@@ -162,23 +171,78 @@ class ViewerTopOverlayBar extends StatelessWidget {
                                 child: Semantics(
                                   button: true,
                                   excludeSemantics: true,
-                                  label: '更多操作',
+                                  label: isMoreMenuOpen ? '关闭更多操作' : '更多操作',
                                   child: Tooltip(
-                                    message: '更多操作',
+                                    message: isMoreMenuOpen ? '关闭更多操作' : '更多操作',
                                     child: LiquidGlassContainer(
+                                      key: moreButtonKey,
                                       borderRadius: 999,
                                       blurSigma: 0,
                                       enableBlur: false,
-                                      fillColor: theme.glassFillElevated,
+                                      fillColor: isMoreMenuOpen
+                                          ? (theme.isLight
+                                                ? theme.paperFrameBg
+                                                : theme.glassFillElevated)
+                                          : theme.glassFillElevated,
                                       theme: theme,
                                       child: SizedBox(
                                         width: 36,
                                         height: 36,
                                         child: Center(
-                                          child: Icon(
-                                            Icons.more_horiz_rounded,
-                                            size: 18.5,
-                                            color: theme.textPrimary,
+                                          child: AnimatedSwitcher(
+                                            duration: reduceMotion
+                                                ? Duration.zero
+                                                : const Duration(
+                                                    milliseconds: 220,
+                                                  ),
+                                            switchInCurve: Curves.easeOutCubic,
+                                            switchOutCurve: Curves.easeInCubic,
+                                            transitionBuilder:
+                                                (child, animation) {
+                                                  if (reduceMotion) {
+                                                    return child;
+                                                  }
+                                                  final bool isCloseChild =
+                                                      child.key ==
+                                                      const ValueKey<String>(
+                                                        'viewer_more_icon_close',
+                                                      );
+                                                  return FadeTransition(
+                                                    opacity: animation,
+                                                    child: RotationTransition(
+                                                      turns: Tween<double>(
+                                                        begin: isCloseChild
+                                                            ? -0.25
+                                                            : 0.25,
+                                                        end: 0.0,
+                                                      ).animate(animation),
+                                                      child: ScaleTransition(
+                                                        scale: Tween<double>(
+                                                          begin: 0.72,
+                                                          end: 1.0,
+                                                        ).animate(animation),
+                                                        child: child,
+                                                      ),
+                                                    ),
+                                                  );
+                                                },
+                                            child: isMoreMenuOpen
+                                                ? Icon(
+                                                    Icons.close_rounded,
+                                                    key: const ValueKey<String>(
+                                                      'viewer_more_icon_close',
+                                                    ),
+                                                    size: 18.0,
+                                                    color: theme.textPrimary,
+                                                  )
+                                                : Icon(
+                                                    Icons.more_horiz_rounded,
+                                                    key: const ValueKey<String>(
+                                                      'viewer_more_icon_more',
+                                                    ),
+                                                    size: 18.5,
+                                                    color: theme.textPrimary,
+                                                  ),
                                           ),
                                         ),
                                       ),
@@ -202,33 +266,38 @@ class ViewerTopOverlayBar extends StatelessWidget {
   }
 }
 
-/// 全屏看图底部悬浮信息岛（自适应渐变、短句地点、心动呼吸徽章与上滑翻面引导）。
+/// 全屏看图底部悬浮信息岛（单卡一体玻璃岛：短句地点、唯一红心收藏与内嵌底缘上滑翻面引导）。
 class ViewerBottomOverlayBar extends StatelessWidget {
   const ViewerBottomOverlayBar({
     super.key,
     required this.visible,
     required this.photo,
     required this.whisperCount,
-    required this.extraHeartListenable,
-    required this.heartButtonKey,
     required this.theme,
-    required this.onHeartTap,
     required this.onFlipToBackTap,
+    this.extraHeartListenable,
+    this.heartButtonKey,
+    this.onHeartTap,
+    this.trailingFavoriteSlot,
     this.flipHintAnimation,
     this.hasVoiceNote = false,
     this.isVoicePlaying = false,
     this.onVoiceTap,
     this.onInfoCardTap,
     this.showFlipHint = true,
+    this.compactLandscape = false,
   });
 
   final bool visible;
   final PhotoItem photo;
   final int whisperCount;
-  final ValueListenable<int> extraHeartListenable;
-  final GlobalKey heartButtonKey;
+  final ValueListenable<int>? extraHeartListenable;
+  final GlobalKey? heartButtonKey;
   final AdaptivePhotoTheme theme;
-  final VoidCallback onHeartTap;
+  final VoidCallback? onHeartTap;
+
+  /// V11.5 右侧唯一「❤️ 收藏红心」开关槽位（取代原无限叠加 `✨ N` 计数钮）。
+  final Widget? trailingFavoriteSlot;
   final VoidCallback onFlipToBackTap;
   final ValueListenable<double>? flipHintAnimation;
   final bool hasVoiceNote;
@@ -236,6 +305,9 @@ class ViewerBottomOverlayBar extends StatelessWidget {
   final VoidCallback? onVoiceTap;
   final VoidCallback? onInfoCardTap;
   final bool showFlipHint;
+
+  /// 手机矮横屏紧凑单行模式（隐藏副标题与上滑翻面底缘，保持 >70% 照片净空）。
+  final bool compactLandscape;
 
   @override
   Widget build(BuildContext context) {
@@ -247,6 +319,7 @@ class ViewerBottomOverlayBar extends StatelessWidget {
       if (photo.location.trim().isNotEmpty) photo.location.trim(),
       if (photo.weatherTag.trim().isNotEmpty) photo.weatherTag.trim(),
     ].join(' · ');
+    final bool renderFlipEdge = showFlipHint && !compactLandscape;
 
     return IgnorePointer(
       ignoring: !visible,
@@ -257,211 +330,226 @@ class ViewerBottomOverlayBar extends StatelessWidget {
         child: SafeArea(
           top: false,
           child: Padding(
-            padding: const EdgeInsets.fromLTRB(16, 4, 16, 8),
-            child: Column(
-              mainAxisSize: MainAxisSize.min,
-              children: <Widget>[
-                LiquidGlassContainer(
-                  theme: theme,
-                  borderRadius: 20,
-                  blurSigma: 0,
-                  enableBlur: false,
-                  fillColor: theme.glassFillElevated,
-                  padding: const EdgeInsets.fromLTRB(15, 11, 12, 11),
-                  child: Row(
-                    crossAxisAlignment: CrossAxisAlignment.center,
-                    children: <Widget>[
-                      Expanded(
-                        child: GestureDetector(
-                          behavior: HitTestBehavior.opaque,
-                          onTap: onInfoCardTap,
-                          child: Column(
-                            crossAxisAlignment: CrossAxisAlignment.start,
-                            children: <Widget>[
-                              if (primaryLine.isNotEmpty)
-                                Text(
-                                  primaryLine,
-                                  maxLines: 1,
-                                  overflow: TextOverflow.ellipsis,
-                                  style: ThemeTypography.bodyStyle(
-                                    fontSize: 14,
-                                    height: 1.25,
-                                    color: theme.textPrimary,
-                                  ).copyWith(
-                                    fontFeatures:
-                                        ThemeTypography.tabularFigures,
-                                  ),
-                                ),
-                              if (primaryLine.isNotEmpty &&
-                                  secondaryLine.isNotEmpty)
-                                const SizedBox(height: 2.5),
-                              if (secondaryLine.isNotEmpty)
-                                Text(
-                                  secondaryLine,
-                                  maxLines: 1,
-                                  overflow: TextOverflow.ellipsis,
-                                  style: ThemeTypography.metaStyle(
-                                    fontSize: 11.5,
-                                    height: 1.25,
-                                    color: theme.textSecondary,
-                                  ),
-                                ),
-                            ],
-                          ),
-                        ),
-                      ),
-                      const SizedBox(width: 6),
-                      if (hasVoiceNote && onVoiceTap != null) ...<Widget>[
-                        Semantics(
-                          button: true,
-                          excludeSemantics: true,
-                          label: isVoicePlaying ? '暂停照片留声' : '播放照片留声',
-                          child: GestureDetector(
-                            key: const Key('viewer_overlay_voice_btn'),
-                            behavior: HitTestBehavior.opaque,
-                            onTap: () {
-                              V3HapticsBridge.trigger('light_tap');
-                              onVoiceTap?.call();
-                            },
-                            child: ConstrainedBox(
-                              constraints: const BoxConstraints(
-                                minWidth: 40,
-                                minHeight: 40,
-                              ),
-                              child: Center(
-                                child: Container(
-                                  width: 32,
-                                  height: 32,
-                                  alignment: Alignment.center,
-                                  decoration: BoxDecoration(
-                                    shape: BoxShape.circle,
-                                    color: isVoicePlaying
-                                        ? theme.accent
-                                        : theme.surfaceSecondary.withValues(
-                                            alpha: theme.isLight ? 0.72 : 0.78,
-                                          ),
-                                    border: Border.all(
-                                      color: isVoicePlaying
-                                          ? theme.accent
-                                          : theme.cardBorderColor,
-                                      width: 0.6,
-                                    ),
-                                  ),
-                                  child: isVoicePlaying
-                                      ? RepaintBoundary(
-                                          child: MiniVoiceBarsIndicator(
-                                            color: theme.onAccent,
-                                            size: const Size(14, 12),
-                                          ),
-                                        )
-                                      : Icon(
-                                          Icons.graphic_eq_rounded,
-                                          size: 15,
-                                          color: theme.accent,
-                                        ),
-                                ),
-                              ),
+            padding: compactLandscape
+                ? const EdgeInsets.fromLTRB(14, 2, 14, 4)
+                : const EdgeInsets.fromLTRB(16, 4, 16, 8),
+            child: GestureDetector(
+              behavior: HitTestBehavior.opaque,
+              onTap: () {},
+              child: LiquidGlassContainer(
+                theme: theme,
+                borderRadius: compactLandscape ? 16 : 20,
+                blurSigma: 0,
+                enableBlur: false,
+                fillColor: theme.glassFillElevated,
+                padding: EdgeInsets.zero,
+                child: Column(
+                  mainAxisSize: MainAxisSize.min,
+                  crossAxisAlignment: CrossAxisAlignment.stretch,
+                  children: <Widget>[
+                    Padding(
+                      padding: compactLandscape
+                          ? const EdgeInsets.fromLTRB(12, 3, 8, 3)
+                          : EdgeInsets.fromLTRB(
+                              14,
+                              8,
+                              10,
+                              renderFlipEdge ? 6 : 8,
                             ),
-                          ),
-                        ),
-                        const SizedBox(width: 4),
-                      ],
-                      ValueListenableBuilder<int>(
-                        valueListenable: extraHeartListenable,
-                        builder: (context, extra, _) {
-                          return BreathingSparkleBadge(
-                            key: heartButtonKey,
-                            hearts: photo.initialHearts + extra,
-                            theme: theme,
-                            embeddedInGlass: true,
-                            onTap: onHeartTap,
-                          );
-                        },
-                      ),
-                    ],
-                  ),
-                ),
-                if (showFlipHint) ...<Widget>[
-                  const SizedBox(height: 6),
-                  Semantics(
-                    button: true,
-                    excludeSemantics: true,
-                    label: '上滑翻面查看悄悄话',
-                    child: GestureDetector(
-                      behavior: HitTestBehavior.opaque,
-                      onTap: onFlipToBackTap,
-                      child: AnimatedBuilder(
-                        animation:
-                            flipHintAnimation ??
-                            const AlwaysStoppedAnimation<double>(0.0),
-                        builder: (context, _) {
-                          final double hint = (flipHintAnimation?.value ?? 0.0)
-                              .clamp(0.0, 1.0);
-                          return Transform.translate(
-                            offset: Offset(0, -4.0 * hint),
-                            child: Container(
-                              padding: const EdgeInsets.symmetric(
-                                horizontal: 14,
-                                vertical: 4,
-                              ),
-                              decoration: BoxDecoration(
-                                borderRadius: BorderRadius.circular(999),
-                                color: theme.glassFill,
-                                border: Border.all(
-                                  color: theme.cardBorderColor,
-                                  width: 0.6,
-                                ),
-                              ),
-                              child: Row(
+                      child: Row(
+                        crossAxisAlignment: CrossAxisAlignment.center,
+                        children: <Widget>[
+                          Expanded(
+                            child: GestureDetector(
+                              behavior: HitTestBehavior.opaque,
+                              onTap: onInfoCardTap,
+                              child: Column(
+                                crossAxisAlignment: CrossAxisAlignment.start,
                                 mainAxisSize: MainAxisSize.min,
                                 children: <Widget>[
-                                  Container(
-                                    width: 20 + 4 * hint,
-                                    height: 2.0 + 0.6 * hint,
-                                    decoration: BoxDecoration(
-                                      borderRadius: BorderRadius.circular(99),
-                                      color: theme.accent.withValues(
-                                        alpha: (0.72 + 0.28 * hint).clamp(
-                                          0.0,
-                                          1.0,
-                                        ),
+                                  if (primaryLine.isNotEmpty)
+                                    Text(
+                                      primaryLine,
+                                      maxLines: 1,
+                                      overflow: TextOverflow.ellipsis,
+                                      style: ThemeTypography.bodyStyle(
+                                        fontSize: compactLandscape ? 13 : 13.8,
+                                        height: 1.22,
+                                        color: theme.textPrimary,
+                                      ).copyWith(
+                                        fontFeatures:
+                                            ThemeTypography.tabularFigures,
                                       ),
-                                      boxShadow: hint > 0.02
-                                          ? <BoxShadow>[
-                                              BoxShadow(
-                                                color: theme.accent.withValues(
-                                                  alpha: 0.42 * hint,
-                                                ),
-                                                blurRadius: 8 * hint,
-                                              ),
-                                            ]
-                                          : null,
                                     ),
-                                  ),
-                                  const SizedBox(width: 8),
-                                  Text(
-                                    '上滑翻面 · $whisperCount',
-                                    style: ThemeTypography.monoMetaStyle(
-                                      color: theme.textPrimary.withValues(
-                                        alpha: (0.85 + 0.15 * hint).clamp(
-                                          0.0,
-                                          1.0,
-                                        ),
+                                  if (!compactLandscape &&
+                                      primaryLine.isNotEmpty &&
+                                      secondaryLine.isNotEmpty)
+                                    const SizedBox(height: 2),
+                                  if (!compactLandscape &&
+                                      secondaryLine.isNotEmpty)
+                                    Text(
+                                      secondaryLine,
+                                      maxLines: 1,
+                                      overflow: TextOverflow.ellipsis,
+                                      style: ThemeTypography.metaStyle(
+                                        fontSize: 11.2,
+                                        height: 1.2,
+                                        color: theme.textSecondary,
                                       ),
-                                      fontSize: 11,
-                                      letterSpacing: 0.7,
                                     ),
-                                  ),
                                 ],
                               ),
                             ),
-                          );
-                        },
+                          ),
+                          const SizedBox(width: 6),
+                          if (hasVoiceNote && onVoiceTap != null) ...<Widget>[
+                            Semantics(
+                              button: true,
+                              excludeSemantics: true,
+                              label: isVoicePlaying ? '暂停照片留声' : '播放照片留声',
+                              child: GestureDetector(
+                                key: const Key('viewer_overlay_voice_btn'),
+                                behavior: HitTestBehavior.opaque,
+                                onTap: () {
+                                  V3HapticsBridge.trigger('light_tap');
+                                  onVoiceTap?.call();
+                                },
+                                child: ConstrainedBox(
+                                  constraints: BoxConstraints(
+                                    minWidth: compactLandscape ? 36 : 40,
+                                    minHeight: compactLandscape ? 36 : 40,
+                                  ),
+                                  child: Center(
+                                    child: Container(
+                                      width: 32,
+                                      height: 32,
+                                      alignment: Alignment.center,
+                                      decoration: BoxDecoration(
+                                        shape: BoxShape.circle,
+                                        color: isVoicePlaying
+                                            ? theme.accent
+                                            : theme.surfaceSecondary.withValues(
+                                                alpha: theme.isLight
+                                                    ? 0.72
+                                                    : 0.78,
+                                              ),
+                                        border: Border.all(
+                                          color: isVoicePlaying
+                                              ? theme.accent
+                                              : theme.cardBorderColor,
+                                          width: 0.6,
+                                        ),
+                                      ),
+                                      child: isVoicePlaying
+                                          ? RepaintBoundary(
+                                              child: MiniVoiceBarsIndicator(
+                                                color: theme.onAccent,
+                                                size: const Size(14, 12),
+                                              ),
+                                            )
+                                          : Icon(
+                                              Icons.graphic_eq_rounded,
+                                              size: 15,
+                                              color: theme.accent,
+                                            ),
+                                    ),
+                                  ),
+                                ),
+                              ),
+                            ),
+                            const SizedBox(width: 4),
+                          ],
+                          ?trailingFavoriteSlot,
+                        ],
                       ),
                     ),
-                  ),
-                ],
-              ],
+                    if (renderFlipEdge) ...<Widget>[
+                      Container(
+                        height: 0.6,
+                        color: theme.cardBorderColor.withValues(alpha: 0.55),
+                      ),
+                      Semantics(
+                        button: true,
+                        excludeSemantics: true,
+                        label: '上滑翻面查看悄悄话',
+                        child: GestureDetector(
+                          behavior: HitTestBehavior.opaque,
+                          onTap: onFlipToBackTap,
+                          child: AnimatedBuilder(
+                            animation:
+                                flipHintAnimation ??
+                                const AlwaysStoppedAnimation<double>(0.0),
+                            builder: (context, _) {
+                              final double hint =
+                                  (flipHintAnimation?.value ?? 0.0).clamp(
+                                    0.0,
+                                    1.0,
+                                  );
+                              return Transform.translate(
+                                offset: Offset(0, -2.5 * hint),
+                                child: Padding(
+                                  padding: const EdgeInsets.symmetric(
+                                    horizontal: 14,
+                                    vertical: 5,
+                                  ),
+                                  child: Row(
+                                    mainAxisAlignment: MainAxisAlignment.center,
+                                    mainAxisSize: MainAxisSize.max,
+                                    children: <Widget>[
+                                      Container(
+                                        width: 18 + 4 * hint,
+                                        height: 2.0 + 0.5 * hint,
+                                        decoration: BoxDecoration(
+                                          borderRadius: BorderRadius.circular(
+                                            99,
+                                          ),
+                                          color: theme.accent.withValues(
+                                            alpha: (0.72 + 0.28 * hint).clamp(
+                                              0.0,
+                                              1.0,
+                                            ),
+                                          ),
+                                          boxShadow: hint > 0.02
+                                              ? <BoxShadow>[
+                                                  BoxShadow(
+                                                    color: theme.accent
+                                                        .withValues(
+                                                          alpha: 0.42 * hint,
+                                                        ),
+                                                    blurRadius: 8 * hint,
+                                                  ),
+                                                ]
+                                              : null,
+                                        ),
+                                      ),
+                                      const SizedBox(width: 8),
+                                      Text(
+                                        '上滑翻面 · $whisperCount',
+                                        maxLines: 1,
+                                        overflow: TextOverflow.ellipsis,
+                                        style: ThemeTypography.monoMetaStyle(
+                                          color: theme.textPrimary.withValues(
+                                            alpha: (0.85 + 0.15 * hint).clamp(
+                                              0.0,
+                                              1.0,
+                                            ),
+                                          ),
+                                          fontSize: 10.8,
+                                          letterSpacing: 0.7,
+                                        ),
+                                      ),
+                                    ],
+                                  ),
+                                ),
+                              );
+                            },
+                          ),
+                        ),
+                      ),
+                    ],
+                  ],
+                ),
+              ),
             ),
           ),
         ),

@@ -28,7 +28,7 @@ class LibraryThemePreferences {
     this.alwaysShowIntroRitual = false,
     this.lastAnniversaryIntroDate,
     this.pinchDetentSoundEnabled = true,
-    this.viewerDoubleTapZooms = false,
+    this.viewerDoubleTapZooms = true,
     this.privacyRecentsBlurEnabled = false,
     this.vaultFaceDownLockEnabled = true,
   });
@@ -264,7 +264,7 @@ class LibraryThemePreferences {
         lastAnniversaryIntroDate!.trim().isNotEmpty)
       'lastAnniversaryIntroDate': lastAnniversaryIntroDate!.trim(),
     if (!pinchDetentSoundEnabled) 'pinchDetentSoundEnabled': false,
-    if (viewerDoubleTapZooms) 'viewerDoubleTapZooms': true,
+    if (!viewerDoubleTapZooms) 'viewerDoubleTapZooms': false,
     if (privacyRecentsBlurEnabled) 'privacyRecentsBlurEnabled': true,
     if (!vaultFaceDownLockEnabled) 'vaultFaceDownLockEnabled': false,
   };
@@ -366,7 +366,7 @@ class LibraryThemePreferences {
         : true;
     final viewerDoubleTapZooms = decoded['viewerDoubleTapZooms'] is bool
         ? decoded['viewerDoubleTapZooms'] as bool
-        : false;
+        : true;
     final privacyRecentsBlurEnabled =
         decoded['privacyRecentsBlurEnabled'] is bool
         ? decoded['privacyRecentsBlurEnabled'] as bool

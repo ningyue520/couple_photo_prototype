@@ -163,7 +163,7 @@ void main() {
       expect(store.alwaysShowIntroRitual, isFalse);
       expect(store.lastAnniversaryIntroDate, isNull);
       expect(store.pinchDetentSoundEnabled, isTrue);
-      expect(store.viewerDoubleTapZooms, isFalse);
+      expect(store.viewerDoubleTapZooms, isTrue);
       expect(store.privacyRecentsBlurEnabled, isFalse);
       expect(store.vaultFaceDownLockEnabled, isTrue);
 
@@ -184,7 +184,7 @@ void main() {
       // 修改全部 V10 偏好并落盘
       store.setAlwaysShowIntroRitual(true);
       store.setPinchDetentSoundEnabled(false);
-      store.setViewerDoubleTapZooms(true);
+      store.setViewerDoubleTapZooms(false);
       store.setPrivacyRecentsBlurEnabled(true);
       store.setVaultFaceDownLockEnabled(false);
       await store.flushChanges();
@@ -198,7 +198,7 @@ void main() {
       expect(reloaded.lastAnniversaryIntroDate, '2026.05.20');
       expect(reloaded.shouldShowAnniversaryIntroToday(anniv2026), isFalse);
       expect(reloaded.pinchDetentSoundEnabled, isFalse);
-      expect(reloaded.viewerDoubleTapZooms, isTrue);
+      expect(reloaded.viewerDoubleTapZooms, isFalse);
       expect(reloaded.privacyRecentsBlurEnabled, isTrue);
       expect(reloaded.vaultFaceDownLockEnabled, isFalse);
     });
@@ -642,15 +642,21 @@ void main() {
       expect(find.textContaining('海边蓝调时刻'), findsOneWidget);
       expect(find.textContaining('大理日落合照'), findsNothing);
 
-      // 3) 再次点击取消色票，输入首字母 `dl` + 叠加「有留声」胶囊精准命中
+      // 3) 再次点击取消色票，输入首字母 `dl` + 自然语瞬间槽点选「有留声」精准命中
       await tester.tap(
         find.byKey(const ValueKey<String>('search_color_tone_coastal_blue')),
       );
       await _pumpFrames(tester, 200);
       await tester.enterText(find.byType(TextField).first, 'dl');
       await _pumpFrames(tester, 300);
-      await tester.tap(find.byKey(const Key('search_facet_voice')));
-      await _pumpFrames(tester, 200);
+      await tester.tap(find.byKey(const Key('inline_phrase_slot_moment')));
+      await _pumpFrames(tester, 220);
+      await tester.tap(
+        find.byKey(
+          const ValueKey<String>('inline_phrase_option_moment_with_voice'),
+        ),
+      );
+      await _pumpFrames(tester, 220);
       expect(find.textContaining('大理日落合照'), findsOneWidget);
       expect(find.textContaining('海边蓝调时刻'), findsNothing);
     });
@@ -745,7 +751,7 @@ void main() {
 
       expect(lib.alwaysShowIntroRitual, isTrue);
       expect(lib.pinchDetentSoundEnabled, isFalse);
-      expect(lib.viewerDoubleTapZooms, isTrue);
+      expect(lib.viewerDoubleTapZooms, isFalse);
       expect(lib.privacyRecentsBlurEnabled, isTrue);
       expect(lib.vaultFaceDownLockEnabled, isFalse);
 

@@ -13,10 +13,123 @@ import '../theme/theme_typography.dart';
 import 'glass_toast.dart';
 import 'spring_pressable.dart';
 
-/// V11.0 双人同屏一起翻相册浮层：
-/// - 顶部极细呼吸条显示同屏状态与主控权一键接力「换我来翻」；
-/// - 全屏透明点击捕捉层以跨手机/平板归一化坐标 `(0..1, 0..1)` 发射并渲染温柔「指尖涟漪」扩散动画；
-/// - 内置 3 枚极简微意象气泡：`看这里` / `❤️` / `笑死`。
+/// V11.5 紧凑版指尖涟漪微意象选择器（去冗余文字、高 34dp、显式消费点击防透传）：
+/// - 手机竖屏态直接嵌入看图页底部流式 `Column` 首项（物理 0 重叠）；
+/// - 平板横屏对开态通过 `embeddedInTopBar: true` 并入顶部同屏细条右侧同行，释放照片底部净空。
+class CoViewMicroReactionDock extends StatelessWidget {
+  const CoViewMicroReactionDock({
+    super.key,
+    required this.theme,
+    required this.selectedBubble,
+    required this.onSelectBubble,
+    this.embeddedInTopBar = false,
+  });
+
+  final AdaptivePhotoTheme theme;
+  final String selectedBubble;
+  final ValueChanged<String> onSelectBubble;
+  final bool embeddedInTopBar;
+
+  @override
+  Widget build(BuildContext context) {
+    final Widget chipsRow = Row(
+      mainAxisSize: MainAxisSize.min,
+      children: <Widget>[
+        for (var i = 0;
+            i < CoupleCoViewOverlay.microReactionBubbles.length;
+            i++) ...<Widget>[
+          _buildChip(
+            index: i,
+            label: CoupleCoViewOverlay.microReactionBubbles[i],
+          ),
+          if (i < CoupleCoViewOverlay.microReactionBubbles.length - 1)
+            const SizedBox(width: 4),
+        ],
+      ],
+    );
+
+    if (embeddedInTopBar) {
+      return GestureDetector(
+        key: const Key('co_view_micro_reaction_bar'),
+        behavior: HitTestBehavior.opaque,
+        onTap: () {},
+        child: chipsRow,
+      );
+    }
+
+    final Color bg = theme.cardSurfaceBg.withValues(
+      alpha: theme.isLight ? 0.92 : 0.86,
+    );
+    return GestureDetector(
+      behavior: HitTestBehavior.opaque,
+      onTap: () {},
+      child: Container(
+        key: const Key('co_view_micro_reaction_bar'),
+        height: 34,
+        padding: const EdgeInsets.symmetric(horizontal: 4, vertical: 3),
+        decoration: BoxDecoration(
+          color: bg,
+          borderRadius: BorderRadius.circular(999),
+          border: Border.all(
+            color: theme.cardBorderColor,
+            width: 0.6,
+          ),
+          boxShadow: theme.opticalCardShadows(compact: true),
+        ),
+        child: SingleChildScrollView(
+          scrollDirection: Axis.horizontal,
+          child: chipsRow,
+        ),
+      ),
+    );
+  }
+
+  Widget _buildChip({required int index, required String label}) {
+    final bool selected = selectedBubble == label;
+    return Semantics(
+      button: true,
+      selected: selected,
+      label: '指尖涟漪微意象：$label',
+      child: SpringPressable(
+        key: Key('co_view_micro_bubble_$index'),
+        onTap: () {
+          unawaited(HapticsService.instance.trigger(HapticCue.lightTap));
+          onSelectBubble(selected ? '' : label);
+        },
+        borderRadius: 999,
+        child: Container(
+          height: embeddedInTopBar ? 26 : 28,
+          constraints: const BoxConstraints(minWidth: 38),
+          padding: EdgeInsets.symmetric(
+            horizontal: embeddedInTopBar ? 8 : 10,
+          ),
+          alignment: Alignment.center,
+          decoration: BoxDecoration(
+            color: selected
+                ? theme.controlActiveBg
+                : theme.surfaceSecondary.withValues(alpha: 0.65),
+            borderRadius: BorderRadius.circular(999),
+          ),
+          child: Text(
+            label,
+            maxLines: 1,
+            overflow: TextOverflow.ellipsis,
+            style: ThemeTypography.editorialCaptionStyle(
+              color: selected ? theme.controlActiveFg : theme.textPrimary,
+              fontSize: 11.4,
+              fontWeight: selected ? FontWeight.w600 : FontWeight.w500,
+            ),
+          ),
+        ),
+      ),
+    );
+  }
+}
+
+/// V11.0 / V11.5 双人同屏一起翻相册浮层：
+/// - 顶部极细呼吸条反映真实对端在线状态与真实人数（未连上显琥珀「等待伴侣连线…」，真连上才亮绿灯）；
+/// - 全屏点击捕捉层显式消费 Tap 发射跨设备归一化「指尖涟漪」，绝不透传底层切纯净态或误退看图；
+/// - 支持独立底部微意象条、看图页外部流式底栏接入或平板横屏顶条右侧同行整合。
 class CoupleCoViewOverlay extends StatefulWidget {
   const CoupleCoViewOverlay({
     super.key,
@@ -32,6 +145,11 @@ class CoupleCoViewOverlay extends StatefulWidget {
     this.enableBreathPulse = true,
     this.topInset = 0,
     this.bottomInset = 0,
+    this.showTopBar = true,
+    this.showBottomMicroDock = true,
+    this.inlineMicroDockInTopBar = false,
+    this.selectedMicroBubble,
+    this.onSelectedMicroBubbleChanged,
     this.child,
   });
 
@@ -53,6 +171,17 @@ class CoupleCoViewOverlay extends StatefulWidget {
   final bool enableBreathPulse;
   final double topInset;
   final double bottomInset;
+  final bool showTopBar;
+
+  /// 是否在浮层内渲染底部悬浮微意象条（默认 `true` 保单测兼容；看图页传 `false` 改由底部流式 Column 或顶条承接）。
+  final bool showBottomMicroDock;
+
+  /// 宽屏/平板横屏对开态可将 3 枚涟漪微意象胶囊直接并入顶部同屏细条右侧同行。
+  final bool inlineMicroDockInTopBar;
+
+  /// 外部受控当前选中微意象（为 null 时使用内部状态）。
+  final String? selectedMicroBubble;
+  final ValueChanged<String>? onSelectedMicroBubbleChanged;
   final Widget? child;
 
   @override
@@ -67,15 +196,21 @@ class _CoupleCoViewOverlayState extends State<CoupleCoViewOverlay>
   bool _takingControl = false;
   bool _isForeground = true;
 
-  // 单指短轻点检测：不参与 GestureArena 竞技场，绝不劫持看图器单击纯净态与双击心动
-  int _activePointerCount = 0;
-  int? _activeRipplePointer;
-  Offset? _rippleDownPos;
-  int _rippleDownAtMs = 0;
-
   // 最早过期涟漪定时清理句柄
   Timer? _rippleCleanupTimer;
   int? _scheduledCleanupAtMs;
+
+  String get _effectiveSelectedMicroBubble =>
+      widget.selectedMicroBubble ?? _selectedMicroBubble;
+
+  void _updateSelectedMicroBubble(String next) {
+    if (widget.onSelectedMicroBubbleChanged != null) {
+      widget.onSelectedMicroBubbleChanged!(next);
+    }
+    if (widget.selectedMicroBubble == null && mounted) {
+      setState(() => _selectedMicroBubble = next);
+    }
+  }
 
   @override
   void initState() {
@@ -281,57 +416,10 @@ class _CoupleCoViewOverlayState extends State<CoupleCoViewOverlay>
         contentTop: contentRect.top,
         contentWidth: contentRect.width,
         contentHeight: contentRect.height,
-        label: _selectedMicroBubble,
+        label: _effectiveSelectedMicroBubble,
       );
     } catch (_) {
       // 忽略异常涟漪帧，不影响看图体验
-    }
-  }
-
-  void _onRipplePointerDown(PointerDownEvent event) {
-    _activePointerCount += 1;
-    if (_activePointerCount == 1) {
-      _activeRipplePointer = event.pointer;
-      _rippleDownPos = event.localPosition;
-      _rippleDownAtMs = DateTime.now().millisecondsSinceEpoch;
-    } else {
-      // 多指触控（如缩放）立即放弃涟漪判定
-      _activeRipplePointer = null;
-      _rippleDownPos = null;
-    }
-  }
-
-  void _onRipplePointerMove(PointerMoveEvent event) {
-    if (event.pointer != _activeRipplePointer || _rippleDownPos == null) return;
-    if ((event.localPosition - _rippleDownPos!).distance >= 12.0) {
-      _activeRipplePointer = null;
-      _rippleDownPos = null;
-    }
-  }
-
-  void _onRipplePointerUp(PointerUpEvent event, Rect contentRect) {
-    _activePointerCount = math.max(0, _activePointerCount - 1);
-    final bool isCandidate =
-        event.pointer == _activeRipplePointer &&
-        _activePointerCount == 0 &&
-        _rippleDownPos != null;
-    final Offset? downPos = _rippleDownPos;
-    final int downAtMs = _rippleDownAtMs;
-    _activeRipplePointer = null;
-    _rippleDownPos = null;
-    if (!isCandidate || downPos == null) return;
-    final double distance = (event.localPosition - downPos).distance;
-    final int elapsedMs = DateTime.now().millisecondsSinceEpoch - downAtMs;
-    if (distance < 12.0 && elapsedMs < 260) {
-      unawaited(_handleTapRipple(event.localPosition, contentRect));
-    }
-  }
-
-  void _onRipplePointerCancel(PointerCancelEvent event) {
-    _activePointerCount = math.max(0, _activePointerCount - 1);
-    if (event.pointer == _activeRipplePointer) {
-      _activeRipplePointer = null;
-      _rippleDownPos = null;
     }
   }
 
@@ -369,67 +457,76 @@ class _CoupleCoViewOverlayState extends State<CoupleCoViewOverlay>
               fit: StackFit.expand,
               children: <Widget>[
                 if (widget.child != null) widget.child!,
-                // 全屏透明短轻点观察层（Listener 不介入 Tap 竞技场，绝不劫持看图单击/双击）
+                // 全屏显式单击捕捉层：消费轻点并发射指尖涟漪，绝不透传给底层导致切纯净态或误退看图；
+                // 左右滑翻页、下拉退出与双指缩放走 Drag/Scale 通道，不受单击手势干扰。
                 Positioned.fill(
-                  child: Listener(
+                  child: GestureDetector(
                     key: const Key('co_view_ripple_capture_layer'),
                     behavior: HitTestBehavior.translucent,
-                    onPointerDown: _onRipplePointerDown,
-                    onPointerMove: _onRipplePointerMove,
-                    onPointerUp: (event) =>
-                        _onRipplePointerUp(event, contentRect),
-                    onPointerCancel: _onRipplePointerCancel,
+                    onTapUp: (details) => unawaited(
+                      _handleTapRipple(details.localPosition, contentRect),
+                    ),
                     child: const SizedBox.expand(),
                   ),
                 ),
                 // 温柔指尖涟漪与微意象气泡渲染层
                 for (final ripple in ripples)
                   _buildProjectedRipple(ripple, contentRect, fullSize),
-                // 顶部极细呼吸条
-                Positioned(
-                  top: widget.topInset,
-                  left: 0,
-                  right: 0,
-                  child: SafeArea(
-                    top: widget.topInset <= 0,
-                    bottom: false,
-                    child: Padding(
-                      padding: EdgeInsets.fromLTRB(
-                        14,
-                        widget.topInset > 0 ? 4 : 8,
-                        14,
-                        0,
-                      ),
-                      child: Center(
-                        child: ConstrainedBox(
-                          constraints: const BoxConstraints(maxWidth: 540),
-                          child: _buildTopBreathBar(
-                            state: state,
-                            isLeader: isLeader,
+                // 顶部极细呼吸条（平板对开态可直接同行内嵌 3 枚涟漪轻胶囊）
+                if (widget.showTopBar)
+                  Positioned(
+                    top: widget.topInset,
+                    left: 0,
+                    right: 0,
+                    child: SafeArea(
+                      top: widget.topInset <= 0,
+                      bottom: false,
+                      child: Padding(
+                        padding: EdgeInsets.fromLTRB(
+                          14,
+                          widget.topInset > 0 ? 4 : 8,
+                          14,
+                          0,
+                        ),
+                        child: Center(
+                          child: ConstrainedBox(
+                            constraints: BoxConstraints(
+                              maxWidth:
+                                  widget.inlineMicroDockInTopBar ? 740 : 540,
+                            ),
+                            child: _buildTopBreathBar(
+                              state: state,
+                              isLeader: isLeader,
+                            ),
                           ),
                         ),
                       ),
                     ),
                   ),
-                ),
-                // 底部 3 枚极简微意象气泡选择器
-                Positioned(
-                  left: 14,
-                  right: 14,
-                  bottom: widget.bottomInset,
-                  child: SafeArea(
-                    top: false,
-                    bottom: widget.bottomInset <= 0,
-                    child: Padding(
-                      padding: EdgeInsets.only(
-                        bottom: widget.bottomInset > 0 ? 4 : 12,
-                      ),
-                      child: Center(
-                        child: _buildMicroReactionDock(),
+                // 底部 3 枚极简微意象气泡选择器（独立使用时默认展示；看图页归入流式底栏或顶条同行）
+                if (widget.showBottomMicroDock &&
+                    !widget.inlineMicroDockInTopBar)
+                  Positioned(
+                    left: 14,
+                    right: 14,
+                    bottom: widget.bottomInset,
+                    child: SafeArea(
+                      top: false,
+                      bottom: widget.bottomInset <= 0,
+                      child: Padding(
+                        padding: EdgeInsets.only(
+                          bottom: widget.bottomInset > 0 ? 4 : 12,
+                        ),
+                        child: Center(
+                          child: CoViewMicroReactionDock(
+                            theme: widget.theme,
+                            selectedBubble: _effectiveSelectedMicroBubble,
+                            onSelectBubble: _updateSelectedMicroBubble,
+                          ),
+                        ),
                       ),
                     ),
                   ),
-                ),
               ],
             );
           },
@@ -445,219 +542,147 @@ class _CoupleCoViewOverlayState extends State<CoupleCoViewOverlay>
     final bg = widget.theme.cardSurfaceBg.withValues(
       alpha: widget.theme.isLight ? 0.92 : 0.88,
     );
-    final participants = math.max(
-      2,
-      state?.participantDeviceIds.length ?? 2,
-    );
-    final Color statusColor = widget.theme.successColor;
+    final bool peerConnected = widget.store.hasLiveConnectedPeer;
+    final int realParticipants = widget.store.activeCoViewParticipantCount;
+    final bool liveTogether = peerConnected || realParticipants >= 2;
+    final Color statusColor = liveTogether
+        ? widget.theme.successColor
+        : widget.theme.warmGoldInk;
+    final String statusText;
+    if (!liveTogether) {
+      statusText = isLeader ? '等待伴侣连线…' : '同屏 · $_partnerName 正在翻页';
+    } else if (isLeader) {
+      statusText = '同屏 · 我主控 ($realParticipants 人同看)';
+    } else {
+      statusText = '同屏 · $_partnerName 正在翻页';
+    }
 
-    return Container(
-      key: const Key('co_view_top_breath_bar'),
-      padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 2),
-      decoration: BoxDecoration(
-        color: bg,
-        borderRadius: BorderRadius.circular(999),
-        border: Border.all(
-          color: widget.theme.cardBorderColor,
-          width: 0.6,
-        ),
-        boxShadow: widget.theme.opticalCardShadows(compact: true),
-      ),
-      child: Row(
-        mainAxisSize: MainAxisSize.min,
-        children: <Widget>[
-          RepaintBoundary(
-            child: AnimatedBuilder(
-              animation: _breathCtrl,
-              builder: (context, _) {
-                final pulse = 0.45 + 0.55 * _breathCtrl.value;
-                return Container(
-                  width: 8,
-                  height: 8,
-                  decoration: BoxDecoration(
-                    shape: BoxShape.circle,
-                    color: statusColor.withValues(alpha: pulse),
-                  ),
-                );
-              },
-            ),
+    return GestureDetector(
+      behavior: HitTestBehavior.opaque,
+      onTap: () {},
+      child: Container(
+        key: const Key('co_view_top_breath_bar'),
+        constraints: const BoxConstraints(minHeight: 34),
+        padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 3),
+        decoration: BoxDecoration(
+          color: bg,
+          borderRadius: BorderRadius.circular(999),
+          border: Border.all(
+            color: liveTogether
+                ? widget.theme.cardBorderColor
+                : widget.theme.warmGoldInk.withValues(alpha: 0.45),
+            width: 0.65,
           ),
-          const SizedBox(width: 8),
-          Flexible(
-            child: Padding(
-              padding: const EdgeInsets.symmetric(vertical: 8),
+          boxShadow: widget.theme.opticalCardShadows(compact: true),
+        ),
+        child: Row(
+          mainAxisSize: MainAxisSize.min,
+          crossAxisAlignment: CrossAxisAlignment.center,
+          children: <Widget>[
+            RepaintBoundary(
+              child: AnimatedBuilder(
+                animation: _breathCtrl,
+                builder: (context, _) {
+                  final pulse = 0.45 + 0.55 * _breathCtrl.value;
+                  return Container(
+                    key: const Key('co_view_status_dot'),
+                    width: 7.5,
+                    height: 7.5,
+                    decoration: BoxDecoration(
+                      shape: BoxShape.circle,
+                      color: statusColor.withValues(alpha: pulse),
+                    ),
+                  );
+                },
+              ),
+            ),
+            const SizedBox(width: 7),
+            Flexible(
               child: Text(
-                isLeader
-                    ? '同屏一起翻 · 由我主控 ($participants 端)'
-                    : '同屏一起翻 · $_partnerName 正在翻页',
+                statusText,
                 key: const Key('co_view_status_text'),
                 maxLines: 1,
                 overflow: TextOverflow.ellipsis,
                 style: ThemeTypography.editorialCaptionStyle(
                   color: widget.theme.textPrimary,
-                  fontSize: 12,
+                  fontSize: 11.6,
                   fontWeight: FontWeight.w500,
                 ),
               ),
             ),
-          ),
-          if (!isLeader) ...<Widget>[
-            const SizedBox(width: 6),
-            Semantics(
-              button: true,
-              enabled: !_takingControl,
-              label: '换我来翻，接力同屏主控权',
-              child: SpringPressable(
-                key: const Key('co_view_take_control_btn'),
-                onTap: _takingControl ? null : _handleTakeControl,
-                borderRadius: 999,
-                child: ConstrainedBox(
-                  constraints: const BoxConstraints(minHeight: 44),
-                  child: Center(
-                    child: Container(
-                      padding: const EdgeInsets.symmetric(
-                        horizontal: 10,
-                        vertical: 5,
+            if (!isLeader) ...<Widget>[
+              const SizedBox(width: 6),
+              Semantics(
+                button: true,
+                enabled: !_takingControl,
+                label: '换我来翻，接力同屏主控权',
+                child: SpringPressable(
+                  key: const Key('co_view_take_control_btn'),
+                  onTap: _takingControl ? null : _handleTakeControl,
+                  borderRadius: 999,
+                  child: Container(
+                    height: 26,
+                    padding: const EdgeInsets.symmetric(horizontal: 9),
+                    alignment: Alignment.center,
+                    decoration: BoxDecoration(
+                      color: widget.theme.controlActiveBg.withValues(
+                        alpha: _takingControl ? 0.55 : 1.0,
                       ),
-                      decoration: BoxDecoration(
-                        color: widget.theme.controlActiveBg.withValues(
-                          alpha: _takingControl ? 0.55 : 1.0,
-                        ),
-                        borderRadius: BorderRadius.circular(999),
-                      ),
-                      child: Text(
-                        _takingControl ? '切换中…' : '换我来翻',
-                        maxLines: 1,
-                        overflow: TextOverflow.ellipsis,
-                        style: ThemeTypography.editorialCaptionStyle(
-                          color: widget.theme.controlActiveFg,
-                          fontSize: 11.4,
-                          fontWeight: FontWeight.w600,
-                        ),
+                      borderRadius: BorderRadius.circular(999),
+                    ),
+                    child: Text(
+                      _takingControl ? '切换中…' : '换我来翻',
+                      maxLines: 1,
+                      overflow: TextOverflow.ellipsis,
+                      style: ThemeTypography.editorialCaptionStyle(
+                        color: widget.theme.controlActiveFg,
+                        fontSize: 11.0,
+                        fontWeight: FontWeight.w600,
                       ),
                     ),
                   ),
                 ),
               ),
-            ),
-          ],
-          if (widget.onExitCoView != null) ...<Widget>[
-            const SizedBox(width: 2),
-            Semantics(
-              button: true,
-              label: '退出同屏一起翻',
-              child: SpringPressable(
-                key: const Key('co_view_exit_btn'),
-                onTap: widget.onExitCoView,
-                borderRadius: 999,
-                child: SizedBox(
-                  width: 44,
-                  height: 44,
-                  child: Center(
-                    child: Icon(
-                      Icons.close_rounded,
-                      size: 16,
-                      color: widget.theme.textSecondary,
+            ],
+            if (widget.inlineMicroDockInTopBar) ...<Widget>[
+              const SizedBox(width: 8),
+              Container(
+                width: 0.6,
+                height: 16,
+                color: widget.theme.cardBorderColor,
+              ),
+              const SizedBox(width: 6),
+              CoViewMicroReactionDock(
+                theme: widget.theme,
+                selectedBubble: _effectiveSelectedMicroBubble,
+                onSelectBubble: _updateSelectedMicroBubble,
+                embeddedInTopBar: true,
+              ),
+            ],
+            if (widget.onExitCoView != null) ...<Widget>[
+              const SizedBox(width: 4),
+              Semantics(
+                button: true,
+                label: '退出同屏一起翻',
+                child: SpringPressable(
+                  key: const Key('co_view_exit_btn'),
+                  onTap: widget.onExitCoView,
+                  borderRadius: 999,
+                  child: SizedBox(
+                    width: 28,
+                    height: 28,
+                    child: Center(
+                      child: Icon(
+                        Icons.close_rounded,
+                        size: 15,
+                        color: widget.theme.textSecondary,
+                      ),
                     ),
                   ),
                 ),
               ),
-            ),
-          ],
-        ],
-      ),
-    );
-  }
-
-  Widget _buildMicroReactionDock() {
-    final bg = widget.theme.cardSurfaceBg.withValues(
-      alpha: widget.theme.isLight ? 0.92 : 0.86,
-    );
-    return Container(
-      key: const Key('co_view_micro_reaction_bar'),
-      padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 2),
-      decoration: BoxDecoration(
-        color: bg,
-        borderRadius: BorderRadius.circular(999),
-        border: Border.all(
-          color: widget.theme.cardBorderColor,
-          width: 0.6,
-        ),
-        boxShadow: widget.theme.opticalCardShadows(compact: true),
-      ),
-      child: SingleChildScrollView(
-        scrollDirection: Axis.horizontal,
-        child: Row(
-          mainAxisSize: MainAxisSize.min,
-          children: <Widget>[
-            Padding(
-              padding: const EdgeInsets.symmetric(horizontal: 6),
-              child: Text(
-                '轻点发涟漪',
-                maxLines: 1,
-                overflow: TextOverflow.ellipsis,
-                style: ThemeTypography.editorialCaptionStyle(
-                  color: widget.theme.textSecondary,
-                  fontSize: 11,
-                ),
-              ),
-            ),
-            for (var i = 0;
-                i < CoupleCoViewOverlay.microReactionBubbles.length;
-                i++) ...<Widget>[
-              _buildMicroBubbleChip(
-                index: i,
-                label: CoupleCoViewOverlay.microReactionBubbles[i],
-              ),
-              if (i < CoupleCoViewOverlay.microReactionBubbles.length - 1)
-                const SizedBox(width: 4),
             ],
           ],
-        ),
-      ),
-    );
-  }
-
-  Widget _buildMicroBubbleChip({required int index, required String label}) {
-    final selected = _selectedMicroBubble == label;
-    return Semantics(
-      button: true,
-      selected: selected,
-      label: '指尖涟漪微意象：$label',
-      child: SpringPressable(
-        key: Key('co_view_micro_bubble_$index'),
-        onTap: () {
-          unawaited(HapticsService.instance.trigger(HapticCue.lightTap));
-          setState(() {
-            _selectedMicroBubble = selected ? '' : label;
-          });
-        },
-        borderRadius: 999,
-        child: ConstrainedBox(
-          constraints: const BoxConstraints(minWidth: 44, minHeight: 44),
-          child: Center(
-            child: Container(
-              padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 6),
-              decoration: BoxDecoration(
-                color: selected
-                    ? widget.theme.controlActiveBg
-                    : widget.theme.surfaceSecondary.withValues(alpha: 0.65),
-                borderRadius: BorderRadius.circular(999),
-              ),
-              child: Text(
-                label,
-                maxLines: 1,
-                overflow: TextOverflow.ellipsis,
-                style: ThemeTypography.editorialCaptionStyle(
-                  color: selected
-                      ? widget.theme.controlActiveFg
-                      : widget.theme.textPrimary,
-                  fontSize: 11.8,
-                  fontWeight: selected ? FontWeight.w600 : FontWeight.w500,
-                ),
-              ),
-            ),
-          ),
         ),
       ),
     );

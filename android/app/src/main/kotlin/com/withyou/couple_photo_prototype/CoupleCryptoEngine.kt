@@ -452,6 +452,32 @@ object CoupleCryptoEngine {
     }
 
     /**
+     * 将照片、语音留声（`voice_*.m4a`）或时间胶囊（`capsule:<id>`）逻辑键统一规范为 64 位小写 hex：
+     * - 若输入本身已是合法 64-hex 照片哈希，原样返回小写（保持既有照片分片 AAD 100% 不变）；
+     * - 否则在通过安全校验（拒绝空串、空字节、路径穿越与暗室特征）后返回 `sha256Hex(trimmed)`，
+     *   与 Dart 侧 `CoupleSpaceStore.canonicalChunkBlobHash` 逐比特一致。
+     */
+    fun deriveLogicalBlobSha256(logicalKey: String): String {
+        val trimmed = logicalKey.trim()
+        require(trimmed.isNotEmpty()) { "Logical blob key must not be empty" }
+        val lower = trimmed.lowercase(Locale.US)
+        if (SHA256_HEX_REGEX.matches(lower)) {
+            return lower
+        }
+        if (trimmed.indexOf('\u0000') >= 0 ||
+            lower.contains("..") ||
+            lower.contains('/') ||
+            lower.contains('\\') ||
+            lower.contains("vault") ||
+            lower.contains("decoy") ||
+            lower.contains(".wyv")
+        ) {
+            throw SecurityException("Unsafe logical blob key rejected")
+        }
+        return sha256Hex(trimmed.toByteArray(StandardCharsets.UTF_8))
+    }
+
+    /**
      * 构造媒体分块 AEAD 附加认证数据（AAD），强绑定 `blobSha256 + chunkIndex`（防乱序、防跨文件拼接篡改）；
      * 可选绑定 `isFinal` 与 `totalChunks` 防末尾截断。
      */

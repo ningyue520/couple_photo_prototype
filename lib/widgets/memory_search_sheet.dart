@@ -1,4 +1,5 @@
 import 'dart:async';
+import 'dart:math' as math;
 
 import 'package:material_ui/material_ui.dart';
 
@@ -9,22 +10,25 @@ import '../pages/vision_cluster_page.dart';
 import '../services/album_library_store.dart';
 import '../services/memory_interaction_store.dart';
 import '../services/offline_vision_service.dart';
+import '../services/sync/couple_space_store.dart';
 import '../theme/app_motion.dart';
 import '../theme/app_theme.dart';
+import '../theme/app_window_spec.dart';
 import '../theme/theme_typography.dart';
 import '../utils/image_providers.dart';
 import '../utils/offline_pinyin_helper.dart';
+import 'app_responsive_stage.dart';
 import 'gallery_modal_sheet.dart';
 import 'gallery_page_route.dart';
-import 'lazy_layout_helpers.dart';
+import 'inline_phrase_filter_bar.dart';
 import 'optical_surface_card.dart';
 import 'spring_pressable.dart';
 
-/// V10 全局回忆搜索面板：
-/// - 全离线中文全拼 / 首字母 / 中英混合容错搜索 + 命中原字实时高亮；
-/// - 5 枚极净多维组合轻胶囊（双人合照 / 实况动图 / 有留声 / 有悄悄话 / 精选）；
-/// - 7 枚莫兰迪/自然主色调圆点筛选（零额外算力，支持外部传入 [initialColorToneKey] 一键直达）；
-/// - 完整保留原生 SQLite WAL/FTS 检索与空态智能视觉聚落横滑入口。
+/// V11.5 全局回忆搜索面板（自然语活字筛选句 + 7 色莫兰迪极净瘦身版）：
+/// - 搜索输入框下方集成中文自然语活字筛选句（年份 × 地点 × 瞬间维度，单点整枚胶囊即展开清爽贴靠候选列表）；
+/// - 完整保留全离线中文全拼 / 首字母 / 中英混合容错搜索 + 命中原字实时高亮 + SQLite WAL/FTS；
+/// - 删去与自然语重复的 5 枚多维胶囊与第二个重置钮，仅保留紧凑一行 7 枚莫兰迪/自然主色调圆点（`initialColorToneKey`）与空态画面卡片；
+/// - 双端自适应：平板（`AppWindowSpec >= 600dp`）宽幅居中精装画廊浮窗 + 动态 3~4 列匹配照片网格，手机保持底部弹层 + 紧凑列表。
 Future<void> showMemorySearchSheet(
   BuildContext context, {
   required AlbumLibraryStore libraryStore,
@@ -35,8 +39,50 @@ Future<void> showMemorySearchSheet(
   onOpenPhoto,
   VoidCallback? onOpenMotionMoments,
   String? initialColorToneKey,
+  CoupleSpaceStore? coupleSpaceStore,
 }) {
   V3HapticsBridge.trigger('light_tap');
+  final AppWindowSpec windowSpec = AppWindowSpec.of(context);
+  if (windowSpec.isTabletDevice) {
+    final bool reduceMotion = AppMotion.reduceMotionOf(context);
+    final Color barrierColor = theme.pack.opticalShadowInk.withValues(
+      alpha: theme.isLight ? 0.32 : 0.50,
+    );
+    return showGeneralDialog<void>(
+      context: context,
+      barrierDismissible: true,
+      barrierLabel: '回忆检索',
+      barrierColor: barrierColor,
+      transitionDuration: reduceMotion
+          ? Duration.zero
+          : const Duration(milliseconds: 240),
+      pageBuilder: (dialogCtx, _, _) {
+        return _TabletWideSearchDialogContainer(
+          key: const Key('memory_search_modal_sheet'),
+          theme: theme,
+          child: _MemorySearchSheetBody(
+            libraryStore: libraryStore,
+            interactionStore: interactionStore,
+            coupleSpaceStore: coupleSpaceStore,
+            theme: theme,
+            onOpenAlbum: onOpenAlbum,
+            onOpenPhoto: onOpenPhoto,
+            onOpenMotionMoments: onOpenMotionMoments,
+            initialColorToneKey: initialColorToneKey,
+            isTabletWide: true,
+          ),
+        );
+      },
+      transitionBuilder: (ctx, animation, _, child) {
+        if (reduceMotion) return child;
+        return _TabletSearchDialogTransition(
+          animation: animation,
+          child: child,
+        );
+      },
+    );
+  }
+
   return showGalleryModalSheet<void>(
     context: context,
     theme: theme,
@@ -47,14 +93,168 @@ Future<void> showMemorySearchSheet(
       return _MemorySearchSheetBody(
         libraryStore: libraryStore,
         interactionStore: interactionStore,
+        coupleSpaceStore: coupleSpaceStore,
         theme: theme,
         onOpenAlbum: onOpenAlbum,
         onOpenPhoto: onOpenPhoto,
         onOpenMotionMoments: onOpenMotionMoments,
         initialColorToneKey: initialColorToneKey,
+        isTabletWide: false,
       );
     },
   );
+}
+
+class _TabletSearchDialogTransition extends StatefulWidget {
+  const _TabletSearchDialogTransition({
+    required this.animation,
+    required this.child,
+  });
+
+  final Animation<double> animation;
+  final Widget child;
+
+  @override
+  State<_TabletSearchDialogTransition> createState() =>
+      _TabletSearchDialogTransitionState();
+}
+
+class _TabletSearchDialogTransitionState
+    extends State<_TabletSearchDialogTransition> {
+  static final Animatable<double> _scaleTween = Tween<double>(
+    begin: 0.965,
+    end: 1.0,
+  );
+
+  late CurvedAnimation _curved;
+  late Animation<double> _scale;
+
+  void _initAnimations(Animation<double> parent) {
+    _curved = CurvedAnimation(
+      parent: parent,
+      curve: Curves.easeOutCubic,
+      reverseCurve: Curves.easeInCubic,
+    );
+    _scale = _scaleTween.animate(_curved);
+  }
+
+  @override
+  void initState() {
+    super.initState();
+    _initAnimations(widget.animation);
+  }
+
+  @override
+  void didUpdateWidget(covariant _TabletSearchDialogTransition oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    if (oldWidget.animation != widget.animation) {
+      _curved.dispose();
+      _initAnimations(widget.animation);
+    }
+  }
+
+  @override
+  void dispose() {
+    _curved.dispose();
+    super.dispose();
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    return FadeTransition(
+      opacity: _curved,
+      child: ScaleTransition(scale: _scale, child: widget.child),
+    );
+  }
+}
+
+class _TabletWideSearchDialogContainer extends StatelessWidget {
+  const _TabletWideSearchDialogContainer({
+    super.key,
+    required this.theme,
+    required this.child,
+  });
+
+  final AdaptivePhotoTheme theme;
+  final Widget child;
+
+  @override
+  Widget build(BuildContext context) {
+    final Size screenSize = MediaQuery.sizeOf(context);
+    final double keyboardInset = MediaQuery.viewInsetsOf(context).bottom;
+    final double horizontalMargin = screenSize.width >= 960.0 ? 36.0 : 20.0;
+    final double verticalMargin = screenSize.height >= 700.0 ? 28.0 : 16.0;
+    final double maxW = math.min(
+      980.0,
+      math.max(320.0, screenSize.width - horizontalMargin * 2),
+    );
+    final double availableH = math.max(
+      180.0,
+      screenSize.height - keyboardInset - verticalMargin * 2,
+    );
+    final double maxH = math.min(
+      availableH,
+      math.max(180.0, (screenSize.height - keyboardInset) * 0.94),
+    );
+    const double radius = 26.0;
+
+    return Semantics(
+      scopesRoute: true,
+      namesRoute: true,
+      explicitChildNodes: true,
+      label: '回忆检索',
+      child: Padding(
+        padding: EdgeInsets.fromLTRB(
+          horizontalMargin,
+          verticalMargin,
+          horizontalMargin,
+          verticalMargin + keyboardInset,
+        ),
+        child: MediaQuery.removeViewInsets(
+          context: context,
+          removeBottom: true,
+          child: Center(
+            child: RepaintBoundary(
+              child: ConstrainedBox(
+                constraints: BoxConstraints(maxWidth: maxW, maxHeight: maxH),
+                child: Container(
+                  decoration: BoxDecoration(
+                    color: theme.canvasBase,
+                    borderRadius: BorderRadius.circular(radius),
+                    border: Border.all(
+                      color: theme.cardBorderColor,
+                      width: 0.6,
+                    ),
+                    boxShadow: theme.pack.opticalCardShadows(elevation: 1.25),
+                  ),
+                  child: ClipRRect(
+                    borderRadius: BorderRadius.circular(radius),
+                    child: OpticalRimOverlay(
+                      theme: theme,
+                      borderRadius: radius,
+                      strokeWidth: 0.65,
+                      child: Material(
+                        type: MaterialType.transparency,
+                        child: Padding(
+                          padding: EdgeInsets.fromLTRB(
+                            screenSize.width >= 900.0 ? 26 : 18,
+                            14,
+                            screenSize.width >= 900.0 ? 26 : 18,
+                            14,
+                          ),
+                          child: child,
+                        ),
+                      ),
+                    ),
+                  ),
+                ),
+              ),
+            ),
+          ),
+        ),
+      ),
+    );
+  }
 }
 
 class _MemorySearchSheetBody extends StatefulWidget {
@@ -64,17 +264,21 @@ class _MemorySearchSheetBody extends StatefulWidget {
     required this.theme,
     required this.onOpenAlbum,
     required this.onOpenPhoto,
+    required this.isTabletWide,
+    this.coupleSpaceStore,
     this.onOpenMotionMoments,
     this.initialColorToneKey,
   });
 
   final AlbumLibraryStore libraryStore;
   final MemoryInteractionStore interactionStore;
+  final CoupleSpaceStore? coupleSpaceStore;
   final AdaptivePhotoTheme theme;
   final ValueChanged<AlbumModel> onOpenAlbum;
   final void Function(List<LibraryPhotoEntry> entries, int index) onOpenPhoto;
   final VoidCallback? onOpenMotionMoments;
   final String? initialColorToneKey;
+  final bool isTabletWide;
 
   @override
   State<_MemorySearchSheetBody> createState() => _MemorySearchSheetBodyState();
@@ -87,9 +291,13 @@ class _MemorySearchSheetBodyState extends State<_MemorySearchSheetBody> {
   int _nativeQueryGen = 0;
   List<SearchIndexMatch> _nativeMatches = const <SearchIndexMatch>[];
   late PhotoSearchFilter _filter;
+  InlinePhraseFilter _phraseFilter = InlinePhraseFilter.empty;
 
-  // 按 libraryRevision 缓存单遍视觉聚落、快捷标签、动态照片与主色调计数，避免键盘弹出期间重复扫描。
+  // 按 libraryRevision 缓存单遍公开照片、自然语目录、视觉聚落、快捷标签、动态照片与主色调计数，避免键盘弹出期间重复扫描。
   int _cachedLibRev = -1;
+  Set<String> _cachedTrashedIds = const <String>{};
+  List<LibraryPhotoEntry> _cachedPublicEntries = const <LibraryPhotoEntry>[];
+  InlinePhraseCatalog _cachedPhraseCatalog = InlinePhraseCatalog.empty;
   Map<VisionCategory, List<LibraryPhotoEntry>> _cachedClusterMap =
       const <VisionCategory, List<LibraryPhotoEntry>>{};
   List<({VisionCategory category, List<LibraryPhotoEntry> entries})>
@@ -111,6 +319,24 @@ class _MemorySearchSheetBodyState extends State<_MemorySearchSheetBody> {
     final int libRev = widget.libraryStore.libraryRevision;
     if (libRev == _cachedLibRev) return;
     _cachedLibRev = libRev;
+    final trashedIds = widget.libraryStore.trashItems
+        .expand((item) => item.allPhotos)
+        .map((p) => p.id)
+        .toSet();
+    _cachedTrashedIds = Set<String>.unmodifiable(trashedIds);
+    final publicEntries = <LibraryPhotoEntry>[];
+    for (final entry in widget.libraryStore.orderedPhotoEntries) {
+      final photo = entry.photo;
+      if (trashedIds.contains(photo.id)) continue;
+      if (!LibraryQuerySelector.isPublicSafeAssetPath(photo.assetPath)) {
+        continue;
+      }
+      publicEntries.add(entry);
+    }
+    _cachedPublicEntries = List<LibraryPhotoEntry>.unmodifiable(publicEntries);
+    _cachedPhraseCatalog = InlinePhraseCatalog.extract(
+      orderedEntries: _cachedPublicEntries,
+    );
     _cachedClusterMap = widget.libraryStore.publicVisionClusters();
     _cachedNonEmptyClusters = List.unmodifiable(
       <({VisionCategory category, List<LibraryPhotoEntry> entries})>[
@@ -120,7 +346,7 @@ class _MemorySearchSheetBodyState extends State<_MemorySearchSheetBody> {
             (category: cat, entries: _cachedClusterMap[cat]!),
       ],
     );
-    _cachedQuickTags = _buildQuickTags();
+    _cachedQuickTags = _buildQuickTags(_cachedPublicEntries);
     _cachedMotionEntries = widget.libraryStore.motionPhotoCount > 0
         ? widget.libraryStore.allMotionPhotoEntries()
         : const <LibraryPhotoEntry>[];
@@ -178,6 +404,15 @@ class _MemorySearchSheetBodyState extends State<_MemorySearchSheetBody> {
   bool _photoIsFeatured(PhotoItem photo) =>
       widget.interactionStore.isFeaturedPhoto(photo.id);
 
+  /// 「双人挚爱」真实判定：已配对双人空间按金色双向点心，单机模式优雅回落至单机精选。
+  bool _photoIsMutualFavorite(PhotoItem photo) {
+    final space = widget.coupleSpaceStore;
+    if (space != null && space.isPaired) {
+      return space.dualHeartStateOf(photo.id).isMutual;
+    }
+    return _photoIsFeatured(photo);
+  }
+
   bool _matchesActiveFilter(PhotoItem photo) {
     if (_filter.isEmpty) return true;
     if (_filter.onlyCouple && !photo.isCouplePhoto) return false;
@@ -192,16 +427,89 @@ class _MemorySearchSheetBodyState extends State<_MemorySearchSheetBody> {
     return true;
   }
 
+  bool _matchesAllFilters(PhotoItem photo) {
+    if (!_matchesActiveFilter(photo)) return false;
+    if (_phraseFilter.isNotEmpty &&
+        !InlinePhraseCatalog.matchesPhoto(
+          photo,
+          _phraseFilter,
+          isMutualLove: _photoIsMutualFavorite,
+          hasVoice: _photoHasVoice,
+          hasWhisper: _photoHasWhisper,
+        )) {
+      return false;
+    }
+    return true;
+  }
+
+  Map<InlinePhraseMoment, int> _computeMomentCounts() {
+    final baseFilter = InlinePhraseFilter(
+      year: _phraseFilter.year,
+      location: _phraseFilter.location,
+    );
+    var allCount = 0;
+    var mutualCount = 0;
+    var couplePhotoCount = 0;
+    var voiceCount = 0;
+    var whisperCount = 0;
+    var motionCount = 0;
+    for (final entry in _cachedPublicEntries) {
+      final photo = entry.photo;
+      if (!_matchesActiveFilter(photo)) continue;
+      if (baseFilter.isNotEmpty &&
+          !InlinePhraseCatalog.matchesPhoto(
+            photo,
+            baseFilter,
+            isMutualLove: _photoIsMutualFavorite,
+            hasVoice: _photoHasVoice,
+            hasWhisper: _photoHasWhisper,
+          )) {
+        continue;
+      }
+      allCount++;
+      if (_photoIsMutualFavorite(photo)) mutualCount++;
+      if (photo.isCouplePhoto) couplePhotoCount++;
+      if (_photoHasVoice(photo)) voiceCount++;
+      if (_photoHasWhisper(photo)) whisperCount++;
+      if (photo.isMotion) motionCount++;
+    }
+    return <InlinePhraseMoment, int>{
+      InlinePhraseMoment.all: allCount,
+      InlinePhraseMoment.mutualLove: mutualCount,
+      InlinePhraseMoment.couplePhoto: couplePhotoCount,
+      InlinePhraseMoment.withVoice: voiceCount,
+      InlinePhraseMoment.withWhisper: whisperCount,
+      InlinePhraseMoment.motion: motionCount,
+    };
+  }
+
   String _buildFacetHint(LibraryPhotoEntry entry) {
     final photo = entry.photo;
     final tags = <String>[];
+    if (_phraseFilter.year != null) {
+      tags.add('${_phraseFilter.year}年');
+    }
+    if (_phraseFilter.location != null) {
+      tags.add(_phraseFilter.location!);
+    }
+    if (_phraseFilter.moment != InlinePhraseMoment.all) {
+      tags.add(_phraseFilter.moment.label);
+    }
     if (_filter.colorTone != null) {
       tags.add(_filter.colorTone!.label);
     }
     if (_filter.onlyCouple) tags.add('双人合照');
-    if (_filter.onlyMotion) tags.add(photo.motionBadgeLabel ?? '实况');
-    if (_filter.onlyWithVoice) tags.add('有留声');
-    if (_filter.onlyWithWhisper) tags.add('悄悄话');
+    if (_filter.onlyMotion && _phraseFilter.moment != InlinePhraseMoment.motion) {
+      tags.add(photo.motionBadgeLabel ?? '实况');
+    }
+    if (_filter.onlyWithVoice &&
+        _phraseFilter.moment != InlinePhraseMoment.withVoice) {
+      tags.add('有留声');
+    }
+    if (_filter.onlyWithWhisper &&
+        _phraseFilter.moment != InlinePhraseMoment.withWhisper) {
+      tags.add('悄悄话');
+    }
     if (_filter.onlyFeatured) tags.add('精选');
     final prefix = tags.isEmpty ? '' : '${tags.join(' · ')} · ';
     if (photo.caption.trim().isNotEmpty) {
@@ -216,27 +524,20 @@ class _MemorySearchSheetBodyState extends State<_MemorySearchSheetBody> {
   List<({LibraryPhotoEntry entry, String matchHint})> _mergeMatchedPhotos(
     String trimmed,
   ) {
-    final trashedIds = widget.libraryStore.trashItems
-        .expand((item) => item.allPhotos)
-        .map((p) => p.id)
-        .toSet();
+    _ensureCatalogMemoized();
+    final trashedIds = _cachedTrashedIds;
 
-    // 仅激活多维轻胶囊或主色调筛选、未输入文字时：直接单遍筛选公开活跃照片
+    // 仅激活自然语活字、多维轻胶囊或主色调筛选、未输入文字时：直接单遍筛选公开活跃照片
     if (trimmed.isEmpty) {
-      if (_filter.isEmpty) {
+      if (_filter.isEmpty && _phraseFilter.isEmpty) {
         return const <({LibraryPhotoEntry entry, String matchHint})>[];
       }
-      final filtered = LibraryQuerySelector.filterByFacets(
-        widget.libraryStore.orderedPhotoEntries,
-        _filter,
-        hasVoice: _photoHasVoice,
-        hasWhisper: _photoHasWhisper,
-        isFeatured: _photoIsFeatured,
-        trashedPhotoIds: trashedIds,
-      );
-      return filtered
-          .map((entry) => (entry: entry, matchHint: _buildFacetHint(entry)))
-          .toList(growable: false);
+      final matched = <({LibraryPhotoEntry entry, String matchHint})>[];
+      for (final entry in _cachedPublicEntries) {
+        if (!_matchesAllFilters(entry.photo)) continue;
+        matched.add((entry: entry, matchHint: _buildFacetHint(entry)));
+      }
+      return matched;
     }
 
     final local = widget.libraryStore.searchPhotos(
@@ -245,10 +546,7 @@ class _MemorySearchSheetBodyState extends State<_MemorySearchSheetBody> {
           widget.interactionStore.userWhispersFor(photo.id),
     );
     final publicById = <String, LibraryPhotoEntry>{
-      for (final entry in widget.libraryStore.allPhotoEntries())
-        if (!trashedIds.contains(entry.photo.id) &&
-            LibraryQuerySelector.isPublicSafeAssetPath(entry.photo.assetPath))
-          entry.photo.id: entry,
+      for (final entry in _cachedPublicEntries) entry.photo.id: entry,
     };
 
     final merged = <({LibraryPhotoEntry entry, String matchHint})>[];
@@ -257,7 +555,7 @@ class _MemorySearchSheetBodyState extends State<_MemorySearchSheetBody> {
     // 1. 优先纳入口径一致的原生 SQLite WAL/FTS 毫秒级命中（严格限定公开活跃相册）
     for (final m in _nativeMatches) {
       final entry = publicById[m.photoId];
-      if (entry == null || !_matchesActiveFilter(entry.photo)) continue;
+      if (entry == null || !_matchesAllFilters(entry.photo)) continue;
       if (!seenIds.add(entry.photo.id)) continue;
       final hint = switch (m.matchedField) {
         'autoTags' =>
@@ -283,20 +581,19 @@ class _MemorySearchSheetBodyState extends State<_MemorySearchSheetBody> {
           !LibraryQuerySelector.isPublicSafeAssetPath(photo.assetPath)) {
         continue;
       }
-      if (!_matchesActiveFilter(photo)) continue;
+      if (!_matchesAllFilters(photo)) continue;
       if (seenIds.add(photo.id)) {
         merged.add(item);
       }
     }
 
     // 3. 结合 VisionCategory 自然词与拼音关键词匹配离线 autoTags（复用单遍聚落缓存）
-    _ensureCatalogMemoized();
     final matchedCats = _matchVisionCategories(trimmed);
     for (final cat in matchedCats) {
       final catEntries =
           _cachedClusterMap[cat] ?? const <LibraryPhotoEntry>[];
       for (final entry in catEntries) {
-        if (!_matchesActiveFilter(entry.photo)) continue;
+        if (!_matchesAllFilters(entry.photo)) continue;
         if (seenIds.add(entry.photo.id)) {
           merged.add((entry: entry, matchHint: '智能聚落 · ${cat.label}'));
         }
@@ -311,9 +608,9 @@ class _MemorySearchSheetBodyState extends State<_MemorySearchSheetBody> {
     return _cachedNonEmptyClusters;
   }
 
-  List<String> _buildQuickTags() {
+  List<String> _buildQuickTags(List<LibraryPhotoEntry> publicEntries) {
     final tags = <String>{};
-    for (final entry in widget.libraryStore.orderedPhotoEntries) {
+    for (final entry in publicEntries) {
       final loc = entry.photo.location.trim();
       if (loc.isNotEmpty) {
         tags.add(loc);
@@ -363,26 +660,42 @@ class _MemorySearchSheetBodyState extends State<_MemorySearchSheetBody> {
     V3HapticsBridge.trigger('light_tap');
     setState(() {
       _filter = PhotoSearchFilter.empty;
+      _phraseFilter = InlinePhraseFilter.empty;
     });
   }
 
   @override
   Widget build(BuildContext context) {
     final theme = widget.theme;
+    final AppWindowSpec windowSpec = AppWindowSpec.of(context);
+    final Size screenSize = MediaQuery.sizeOf(context);
     final dpr = MediaQuery.devicePixelRatioOf(context);
     final reduceMotion = AppMotion.reduceMotionOf(context);
+    final bool isWide = widget.isTabletWide;
+    final bool isCompactPhone =
+        !isWide && (screenSize.height < 620.0 || screenSize.width < 360.0);
+    final bool allowAutofocus =
+        _filter.colorTone == null &&
+        !windowSpec.isCompactHeight &&
+        !windowSpec.isPhoneLandscape;
 
     _ensureCatalogMemoized();
     final quickTags = _cachedQuickTags;
     final trimmed = _query.trim();
-    final hasSearchOrFilter = trimmed.isNotEmpty || _filter.isNotEmpty;
+    final bool hasAnyFilter = _filter.isNotEmpty || _phraseFilter.isNotEmpty;
+    final bool hasSearchOrFilter = trimmed.isNotEmpty || hasAnyFilter;
 
-    final matchedAlbums = (trimmed.isEmpty || _filter.isNotEmpty)
+    final matchedAlbums = (trimmed.isEmpty || hasAnyFilter)
         ? const <AlbumModel>[]
         : widget.libraryStore.searchAlbums(trimmed);
     final matchedPhotos = hasSearchOrFilter
         ? _mergeMatchedPhotos(trimmed)
         : const <({LibraryPhotoEntry entry, String matchHint})>[];
+    final int liveMatchedCount = hasSearchOrFilter
+        ? matchedPhotos.length
+        : _cachedPublicEntries.length;
+    final Map<InlinePhraseMoment, int> momentCounts = _computeMomentCounts();
+
     final visionClusters = !hasSearchOrFilter
         ? _nonEmptyVisionClusters()
         : const <({VisionCategory category, List<LibraryPhotoEntry> entries})>[];
@@ -397,379 +710,563 @@ class _MemorySearchSheetBodyState extends State<_MemorySearchSheetBody> {
       theme: theme,
       dismissKeyboardOnTapOutside: false,
       child: Column(
-        mainAxisSize: MainAxisSize.min,
+        mainAxisSize: isWide ? MainAxisSize.max : MainAxisSize.min,
         crossAxisAlignment: CrossAxisAlignment.stretch,
         children: <Widget>[
-          Row(
-            children: <Widget>[
-              Expanded(
-                child: Container(
-                  height: 44,
-                  padding: const EdgeInsets.symmetric(horizontal: 12),
-                  decoration: BoxDecoration(
-                    borderRadius: BorderRadius.circular(999),
-                    color: theme.surfaceSecondary,
-                    border: Border.all(
-                      color: theme.cardBorderColor,
-                      width: theme.cardBorderWidth,
-                    ),
-                  ),
-                  child: Row(
-                    children: <Widget>[
-                      Icon(
-                        Icons.search_rounded,
-                        size: 19,
-                        color: theme.textSecondary,
-                      ),
-                      const SizedBox(width: 8),
-                      Expanded(
-                        child: TextField(
-                          key: const Key('memory_search_input'),
-                          controller: _queryCtrl,
-                          autofocus: _filter.colorTone == null,
-                          onChanged: _changeQuery,
-                          onSubmitted: (value) =>
-                              _changeQuery(value, immediately: true),
-                          style: ThemeTypography.bodyStyle(
-                            color: theme.textPrimary,
-                            fontSize: 14.2,
-                            height: 1.25,
-                          ),
-                          cursorColor: theme.accent,
-                          decoration: InputDecoration(
-                            isDense: true,
-                            border: InputBorder.none,
-                            hintText: '搜地点、拼音(如 dali/dl)、聚落或悄悄话…',
-                            hintStyle: ThemeTypography.editorialCaptionStyle(
-                              color: theme.textSecondary.withValues(
-                                alpha: 0.72,
-                              ),
-                              fontSize: 13.0,
-                              height: 1.25,
-                            ),
-                          ),
-                        ),
-                      ),
-                      if (trimmed.isNotEmpty)
-                        Semantics(
-                          button: true,
-                          label: '清空搜索词',
-                          child: GestureDetector(
-                            key: const Key('memory_search_clear_query_btn'),
-                            behavior: HitTestBehavior.opaque,
-                            onTap: () {
-                              _queryCtrl.clear();
-                              _nativeQueryGen++;
-                              setState(() {
-                                _query = '';
-                                _nativeMatches = const <SearchIndexMatch>[];
-                              });
-                            },
-                            child: Padding(
-                              padding: const EdgeInsets.all(4),
-                              child: Icon(
-                                Icons.cancel_rounded,
-                                size: 17,
-                                color: theme.textSecondary,
-                              ),
-                            ),
-                          ),
-                        ),
-                    ],
-                  ),
-                ),
-              ),
-              const SizedBox(width: 6),
-              Semantics(
-                button: true,
-                label: '取消搜索',
-                child: TextButton(
-                  onPressed: () => Navigator.of(context).pop(),
-                  child: Text(
-                    '取消',
-                    style: ThemeTypography.bodyStyle(
-                      color: theme.textSecondary,
-                      fontSize: 14,
-                    ),
-                  ),
-                ),
-              ),
-            ],
+          _buildTopSearchHeader(
+            theme: theme,
+            trimmed: trimmed,
+            isWide: isWide,
+            allowAutofocus: allowAutofocus,
           ),
-          const SizedBox(height: 10),
-          _buildFacetCapsulesRow(theme, reduceMotion),
-          const SizedBox(height: 10),
-          _buildColorToneStrip(theme, reduceMotion),
-          const SizedBox(height: 12),
+          SizedBox(height: isWide ? 10 : (isCompactPhone ? 5 : 8)),
           Flexible(
-            child: !hasSearchOrFilter
-                ? _buildEmptyQueryCatalog(
-                    theme: theme,
-                    dpr: dpr,
-                    totalClusterCards: totalClusterCards,
-                    hasMotionCard: hasMotionCard,
-                    motionEntries: motionEntries,
-                    visionClusters: visionClusters,
-                    quickTags: quickTags,
-                  )
-                : (matchedAlbums.isEmpty && matchedPhotos.isEmpty)
-                ? SingleChildScrollView(
-                    child: GalleryEmptyState(
-                      theme: theme,
-                      illustration: GalleryEmptyIllustration.searchLens,
-                      title: trimmed.isNotEmpty
-                          ? '没有找到与「$trimmed」相关的记忆'
-                          : '当前筛选条件下暂无匹配照片',
-                      subtitle: _filter.isNotEmpty
-                          ? '试试放宽胶囊筛选或切换另一种莫兰迪色调'
-                          : '支持中文、全拼（如 dali）与首字母（如 dl）快速找图',
-                      actionLabel: _filter.isNotEmpty ? '清空筛选条件' : null,
-                      actionKey: const Key('search_clear_filters_empty_btn'),
-                      onAction: _filter.isNotEmpty ? _clearAllFilters : null,
-                      padding: const EdgeInsets.symmetric(
-                        horizontal: 20,
-                        vertical: 28,
-                      ),
+            child: CustomScrollView(
+              physics: const BouncingScrollPhysics(),
+              slivers: <Widget>[
+                SliverToBoxAdapter(
+                  child: Padding(
+                    padding: EdgeInsets.only(
+                      bottom: isWide ? 10 : (isCompactPhone ? 5 : 8),
                     ),
-                  )
-                : _buildResults(
-                    matchedAlbums,
-                    matchedPhotos,
-                    trimmed,
-                    theme,
-                    dpr,
+                    child: InlinePhraseFilterBar(
+                      theme: theme,
+                      value: _phraseFilter,
+                      catalog: _cachedPhraseCatalog,
+                      matchedCount: liveMatchedCount,
+                      momentCounts: momentCounts,
+                      isTabletWide: isWide,
+                      hasExternalFilter: _filter.isNotEmpty,
+                      onChanged: (next) {
+                        setState(() => _phraseFilter = next);
+                      },
+                      onResetAll: _clearAllFilters,
+                    ),
                   ),
+                ),
+                SliverToBoxAdapter(
+                  child: _buildColorToneStrip(
+                    theme,
+                    reduceMotion,
+                    isWide: isWide,
+                    isCompactPhone: isCompactPhone,
+                  ),
+                ),
+                SliverToBoxAdapter(
+                  child: SizedBox(height: isWide ? 12 : (isCompactPhone ? 6 : 10)),
+                ),
+                ..._buildContentSlivers(
+                  context: context,
+                  theme: theme,
+                  dpr: dpr,
+                  isWide: isWide,
+                  trimmed: trimmed,
+                  hasAnyFilter: hasAnyFilter,
+                  hasSearchOrFilter: hasSearchOrFilter,
+                  matchedAlbums: matchedAlbums,
+                  matchedPhotos: matchedPhotos,
+                  totalClusterCards: totalClusterCards,
+                  hasMotionCard: hasMotionCard,
+                  motionEntries: motionEntries,
+                  visionClusters: visionClusters,
+                  quickTags: quickTags,
+                ),
+              ],
+            ),
           ),
         ],
       ),
     );
   }
 
-  Widget _buildFacetCapsulesRow(AdaptivePhotoTheme theme, bool reduceMotion) {
-    final duration = reduceMotion ? Duration.zero : AppMotion.quickSwitch;
-    final facets = <({Key key, String label, IconData icon, bool selected, VoidCallback onTap})>[
-      (
-        key: const Key('search_facet_couple'),
-        label: '双人合照',
-        icon: Icons.people_outline_rounded,
-        selected: _filter.onlyCouple,
-        onTap: () {
-          V3HapticsBridge.trigger('light_tap');
-          setState(
-            () => _filter = _filter.copyWith(onlyCouple: !_filter.onlyCouple),
-          );
-        },
-      ),
-      (
-        key: const Key('search_facet_motion'),
-        label: '实况动图',
-        icon: Icons.motion_photos_on_outlined,
-        selected: _filter.onlyMotion,
-        onTap: () {
-          V3HapticsBridge.trigger('light_tap');
-          setState(
-            () => _filter = _filter.copyWith(onlyMotion: !_filter.onlyMotion),
-          );
-        },
-      ),
-      (
-        key: const Key('search_facet_voice'),
-        label: '有留声',
-        icon: Icons.graphic_eq_rounded,
-        selected: _filter.onlyWithVoice,
-        onTap: () {
-          V3HapticsBridge.trigger('light_tap');
-          setState(
-            () => _filter = _filter.copyWith(
-              onlyWithVoice: !_filter.onlyWithVoice,
+  Widget _buildTopSearchHeader({
+    required AdaptivePhotoTheme theme,
+    required String trimmed,
+    required bool isWide,
+    required bool allowAutofocus,
+  }) {
+    final Widget inputField = ConstrainedBox(
+      constraints: BoxConstraints(minHeight: isWide ? 40 : 44),
+      child: Container(
+        padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 6),
+        decoration: BoxDecoration(
+          borderRadius: BorderRadius.circular(999),
+          color: isWide ? theme.pack.glassFillElevated : theme.surfaceSecondary,
+          border: Border.all(
+            color: theme.cardBorderColor,
+            width: theme.cardBorderWidth,
+          ),
+          boxShadow: isWide
+              ? theme.pack.opticalCardShadows(compact: true, elevation: 0.35)
+              : null,
+        ),
+        child: Row(
+          children: <Widget>[
+            Icon(
+              Icons.search_rounded,
+              size: 18.5,
+              color: theme.textSecondary,
             ),
-          );
-        },
-      ),
-      (
-        key: const Key('search_facet_whisper'),
-        label: '有悄悄话',
-        icon: Icons.chat_bubble_outline_rounded,
-        selected: _filter.onlyWithWhisper,
-        onTap: () {
-          V3HapticsBridge.trigger('light_tap');
-          setState(
-            () => _filter = _filter.copyWith(
-              onlyWithWhisper: !_filter.onlyWithWhisper,
-            ),
-          );
-        },
-      ),
-      (
-        key: const Key('search_facet_featured'),
-        label: '精选',
-        icon: Icons.favorite_border_rounded,
-        selected: _filter.onlyFeatured,
-        onTap: () {
-          V3HapticsBridge.trigger('light_tap');
-          setState(
-            () => _filter = _filter.copyWith(
-              onlyFeatured: !_filter.onlyFeatured,
-            ),
-          );
-        },
-      ),
-    ];
-
-    return SizedBox(
-      height: 34,
-      child: ListView.separated(
-        key: const Key('search_facet_capsules_strip'),
-        scrollDirection: Axis.horizontal,
-        physics: const BouncingScrollPhysics(),
-        itemCount: facets.length + (_filter.isNotEmpty ? 1 : 0),
-        separatorBuilder: (_, _) => const SizedBox(width: 7),
-        itemBuilder: (context, index) {
-          if (_filter.isNotEmpty && index == facets.length) {
-            return Semantics(
-              button: true,
-              label: '重置筛选',
-              child: SpringPressable(
-                key: const Key('search_facet_reset_btn'),
-                onTap: _clearAllFilters,
-                borderRadius: 999,
-                rippleColor: theme.accent,
-                child: Container(
-                  padding: const EdgeInsets.symmetric(
-                    horizontal: 10,
-                    vertical: 6,
-                  ),
-                  decoration: BoxDecoration(
-                    borderRadius: BorderRadius.circular(999),
-                    color: theme.surfaceSecondary,
-                    border: Border.all(
-                      color: theme.cardBorderColor,
-                      width: theme.cardBorderWidth,
-                    ),
-                  ),
-                  child: Row(
-                    mainAxisSize: MainAxisSize.min,
-                    children: <Widget>[
-                      Icon(
-                        Icons.refresh_rounded,
-                        size: 13,
-                        color: theme.textSecondary,
-                      ),
-                      const SizedBox(width: 4),
-                      Text(
-                        '重置',
-                        style: ThemeTypography.metaStyle(
-                          color: theme.textSecondary,
-                          fontSize: 11.5,
-                        ),
-                      ),
-                    ],
+            const SizedBox(width: 8),
+            Expanded(
+              child: TextField(
+                key: const Key('memory_search_input'),
+                controller: _queryCtrl,
+                autofocus: allowAutofocus,
+                onChanged: _changeQuery,
+                onSubmitted: (value) => _changeQuery(value, immediately: true),
+                style: ThemeTypography.bodyStyle(
+                  color: theme.textPrimary,
+                  fontSize: 14.0,
+                  height: 1.25,
+                ),
+                cursorColor: theme.accent,
+                decoration: InputDecoration(
+                  isDense: true,
+                  contentPadding: const EdgeInsets.symmetric(vertical: 2),
+                  border: InputBorder.none,
+                  hintText: '搜地点、拼音(如 dali/dl)、心情或悄悄话…',
+                  hintStyle: ThemeTypography.editorialCaptionStyle(
+                    color: theme.textSecondary.withValues(alpha: 0.72),
+                    fontSize: 12.8,
+                    height: 1.25,
                   ),
                 ),
               ),
-            );
-          }
+            ),
+            if (trimmed.isNotEmpty)
+              Semantics(
+                button: true,
+                label: '清空搜索词',
+                child: GestureDetector(
+                  key: const Key('memory_search_clear_query_btn'),
+                  behavior: HitTestBehavior.opaque,
+                  onTap: () {
+                    _queryCtrl.clear();
+                    _nativeQueryGen++;
+                    setState(() {
+                      _query = '';
+                      _nativeMatches = const <SearchIndexMatch>[];
+                    });
+                  },
+                  child: Padding(
+                    padding: const EdgeInsets.all(4),
+                    child: Icon(
+                      Icons.cancel_rounded,
+                      size: 17,
+                      color: theme.textSecondary,
+                    ),
+                  ),
+                ),
+              ),
+          ],
+        ),
+      ),
+    );
 
-          final item = facets[index];
-          return Semantics(
+    if (isWide) {
+      return Row(
+        children: <Widget>[
+          Text(
+            '回忆检索',
+            style: ThemeTypography.sectionHeadingStyle(
+              color: theme.textSecondary,
+              fontSize: 16.5,
+              fontWeight: FontWeight.w500,
+              letterSpacing: 0.3,
+            ),
+          ),
+          const SizedBox(width: 16),
+          Expanded(
+            child: Align(
+              alignment: Alignment.center,
+              child: ConstrainedBox(
+                constraints: const BoxConstraints(maxWidth: 440),
+                child: inputField,
+              ),
+            ),
+          ),
+          const SizedBox(width: 12),
+          Semantics(
             button: true,
-            selected: item.selected,
-            label: item.label,
+            label: '取消搜索',
             child: SpringPressable(
-              key: item.key,
-              onTap: item.onTap,
+              key: const Key('memory_search_tablet_close_btn'),
+              onTap: () => Navigator.of(context).pop(),
               borderRadius: 999,
               rippleColor: theme.accent,
-              child: AnimatedContainer(
-                duration: duration,
-                curve: AppMotion.switchCurve,
-                padding: const EdgeInsets.symmetric(
-                  horizontal: 11,
-                  vertical: 6,
-                ),
+              child: Container(
+                width: 36,
+                height: 36,
                 decoration: BoxDecoration(
-                  borderRadius: BorderRadius.circular(999),
-                  color: item.selected
-                      ? theme.controlActiveBg
-                      : theme.cardSurfaceBg,
+                  shape: BoxShape.circle,
+                  color: theme.pack.glassFillElevated,
                   border: Border.all(
-                    color: item.selected
-                        ? theme.controlActiveBg
-                        : theme.cardBorderColor,
-                    width: theme.cardBorderWidth,
+                    color: theme.cardBorderColor,
+                    width: 0.6,
+                  ),
+                  boxShadow: theme.pack.opticalCardShadows(
+                    compact: true,
+                    elevation: 0.5,
                   ),
                 ),
-                child: Row(
-                  mainAxisSize: MainAxisSize.min,
-                  children: <Widget>[
-                    Icon(
-                      item.icon,
-                      size: 13.5,
-                      color: item.selected
-                          ? theme.controlActiveFg
-                          : theme.textSecondary,
-                    ),
-                    const SizedBox(width: 4.5),
-                    Text(
-                      item.label,
-                      maxLines: 1,
-                      overflow: TextOverflow.ellipsis,
-                      style: ThemeTypography.metaStyle(
-                        color: item.selected
-                            ? theme.controlActiveFg
-                            : theme.textPrimary,
-                        fontSize: 11.8,
-                        fontWeight: item.selected
-                            ? FontWeight.w600
-                            : FontWeight.w400,
-                      ),
-                    ),
-                  ],
+                child: OpticalRimOverlay(
+                  theme: theme,
+                  borderRadius: 999,
+                  strokeWidth: 0.6,
+                  child: Icon(
+                    Icons.close_rounded,
+                    size: 18,
+                    color: theme.textPrimary,
+                  ),
                 ),
               ),
             ),
-          );
-        },
+          ),
+        ],
+      );
+    }
+
+    return Row(
+      children: <Widget>[
+        Expanded(child: inputField),
+        const SizedBox(width: 6),
+        Semantics(
+          button: true,
+          label: '取消搜索',
+          child: TextButton(
+            onPressed: () => Navigator.of(context).pop(),
+            child: Text(
+              '取消',
+              style: ThemeTypography.bodyStyle(
+                color: theme.textSecondary,
+                fontSize: 14,
+              ),
+            ),
+          ),
+        ),
+      ],
+    );
+  }
+
+  List<Widget> _buildContentSlivers({
+    required BuildContext context,
+    required AdaptivePhotoTheme theme,
+    required double dpr,
+    required bool isWide,
+    required String trimmed,
+    required bool hasAnyFilter,
+    required bool hasSearchOrFilter,
+    required List<AlbumModel> matchedAlbums,
+    required List<({LibraryPhotoEntry entry, String matchHint})> matchedPhotos,
+    required int totalClusterCards,
+    required bool hasMotionCard,
+    required List<LibraryPhotoEntry> motionEntries,
+    required List<({VisionCategory category, List<LibraryPhotoEntry> entries})>
+    visionClusters,
+    required List<String> quickTags,
+  }) {
+    if (!hasSearchOrFilter) {
+      final List<Widget> emptySlivers = <Widget>[
+        SliverToBoxAdapter(
+          child: _buildEmptyQueryCatalog(
+            theme: theme,
+            dpr: dpr,
+            totalClusterCards: totalClusterCards,
+            hasMotionCard: hasMotionCard,
+            motionEntries: motionEntries,
+            visionClusters: visionClusters,
+            quickTags: quickTags,
+          ),
+        ),
+      ];
+      if (isWide && _cachedPublicEntries.isNotEmpty) {
+        final previewItems = _cachedPublicEntries
+            .map(
+              (entry) => (
+                entry: entry,
+                matchHint: entry.photo.caption.trim().isNotEmpty
+                    ? entry.photo.caption.trim()
+                    : (entry.photo.location.trim().isNotEmpty
+                          ? entry.photo.location.trim()
+                          : entry.album.title),
+              ),
+            )
+            .toList(growable: false);
+        emptySlivers.addAll(<Widget>[
+          const SliverToBoxAdapter(child: SizedBox(height: 14)),
+          SliverToBoxAdapter(
+            child: _buildSectionHeading(
+              theme,
+              '全部回忆（${previewItems.length}）',
+            ),
+          ),
+          _buildTabletPhotoSliverGrid(
+            context: context,
+            photos: previewItems,
+            query: '',
+            theme: theme,
+            dpr: dpr,
+          ),
+        ]);
+      }
+      return emptySlivers;
+    }
+
+    if (matchedAlbums.isEmpty && matchedPhotos.isEmpty) {
+      return <Widget>[
+        SliverToBoxAdapter(
+          child: GalleryEmptyState(
+            theme: theme,
+            illustration: GalleryEmptyIllustration.searchLens,
+            title: trimmed.isNotEmpty
+                ? '没有找到与「$trimmed」相关的记忆'
+                : '当前筛选条件下暂无匹配照片',
+            subtitle: hasAnyFilter
+                ? '试试放宽年份、地点、瞬间条件或换一种色调'
+                : '支持中文、全拼（如 dali）与首字母（如 dl）快速找图',
+            actionLabel: hasAnyFilter ? '清空筛选条件' : null,
+            actionKey: const Key('search_clear_filters_empty_btn'),
+            onAction: hasAnyFilter ? _clearAllFilters : null,
+            padding: const EdgeInsets.symmetric(horizontal: 20, vertical: 22),
+          ),
+        ),
+      ];
+    }
+
+    final List<Widget> resultSlivers = <Widget>[];
+    if (matchedAlbums.isNotEmpty) {
+      resultSlivers.add(
+        SliverToBoxAdapter(
+          child: _buildSectionHeading(
+            theme,
+            '匹配的影集（${matchedAlbums.length}）',
+          ),
+        ),
+      );
+      resultSlivers.add(
+        SliverList.builder(
+          itemCount: matchedAlbums.length,
+          itemBuilder: (context, index) {
+            final album = matchedAlbums[index];
+            final Widget row = _SearchAlbumRow(
+              album: album,
+              query: trimmed,
+              theme: theme,
+              dpr: dpr,
+              onTap: () {
+                Navigator.of(context).pop();
+                widget.onOpenAlbum(album);
+              },
+            );
+            if (!isWide) return row;
+            return Align(
+              alignment: Alignment.centerLeft,
+              child: ConstrainedBox(
+                constraints: const BoxConstraints(maxWidth: 560),
+                child: row,
+              ),
+            );
+          },
+        ),
+      );
+      resultSlivers.add(const SliverToBoxAdapter(child: SizedBox(height: 10)));
+    }
+
+    if (matchedPhotos.isNotEmpty) {
+      final String photoHeadingLabel =
+          _filter.colorTone != null && trimmed.isEmpty && _phraseFilter.isEmpty
+          ? '${_filter.colorTone!.label} · 匹配的瞬间（${matchedPhotos.length}）'
+          : '匹配的瞬间与悄悄话（${matchedPhotos.length}）';
+      resultSlivers.add(
+        SliverToBoxAdapter(
+          child: _buildSectionHeading(theme, photoHeadingLabel),
+        ),
+      );
+      if (isWide) {
+        resultSlivers.add(
+          _buildTabletPhotoSliverGrid(
+            context: context,
+            photos: matchedPhotos,
+            query: trimmed,
+            theme: theme,
+            dpr: dpr,
+          ),
+        );
+      } else {
+        resultSlivers.add(
+          SliverList.builder(
+            itemCount: matchedPhotos.length,
+            itemBuilder: (context, index) {
+              return _SearchPhotoRow(
+                item: matchedPhotos[index],
+                query: trimmed,
+                theme: theme,
+                dpr: dpr,
+                hasVoice: _photoHasVoice(matchedPhotos[index].entry.photo),
+                onTap: () {
+                  final entries = matchedPhotos
+                      .map((photo) => photo.entry)
+                      .toList(growable: false);
+                  Navigator.of(context).pop();
+                  widget.onOpenPhoto(entries, index);
+                },
+              );
+            },
+          ),
+        );
+      }
+    }
+
+    return resultSlivers;
+  }
+
+  Widget _buildSectionHeading(AdaptivePhotoTheme theme, String label) {
+    return Padding(
+      padding: const EdgeInsets.only(bottom: 8),
+      child: Text(
+        label,
+        style: ThemeTypography.editorialCaptionStyle(
+          color: theme.textSecondary,
+          fontSize: 12,
+          fontWeight: FontWeight.w500,
+        ),
       ),
     );
   }
 
-  Widget _buildColorToneStrip(AdaptivePhotoTheme theme, bool reduceMotion) {
+  Widget _buildTabletPhotoSliverGrid({
+    required BuildContext context,
+    required List<({LibraryPhotoEntry entry, String matchHint})> photos,
+    required String query,
+    required AdaptivePhotoTheme theme,
+    required double dpr,
+  }) {
+    final double textScale = MediaQuery.textScalerOf(
+      context,
+    ).scale(1.0).clamp(1.0, 1.35);
+    final double screenW = MediaQuery.sizeOf(context).width;
+
+    return SliverLayoutBuilder(
+      builder: (context, constraints) {
+        final double availW = constraints.crossAxisExtent.isFinite &&
+                constraints.crossAxisExtent > 0
+            ? constraints.crossAxisExtent
+            : math.max(
+                480.0,
+                math.min(980.0, screenW - 40.0) -
+                    (screenW >= 900.0 ? 52.0 : 36.0),
+              );
+        // 600~760dp 折叠屏采用 3 列防 4 列挤压截断，>=768dp 宽幅平板保持 4 列。
+        final int crossAxisCount =
+            (screenW < 768.0 || availW < 640.0) ? 3 : 4;
+        const double spacing = 12.0;
+        final double tileW =
+            (availW - spacing * (crossAxisCount - 1)) / crossAxisCount;
+        final double footerHeight = 42.0 * textScale + 18.0;
+        final double tileExtent = math.max(168.0, tileW * 0.98 + footerHeight);
+
+        return SliverGrid(
+          key: const Key('search_tablet_photo_grid'),
+          gridDelegate: SliverGridDelegateWithFixedCrossAxisCount(
+            crossAxisCount: crossAxisCount,
+            mainAxisSpacing: spacing,
+            crossAxisSpacing: spacing,
+            mainAxisExtent: tileExtent,
+          ),
+          delegate: SliverChildBuilderDelegate(
+            (context, index) {
+              final item = photos[index];
+              return _TabletSearchPhotoCard(
+                item: item,
+                query: query,
+                theme: theme,
+                dpr: dpr,
+                hasVoice: _photoHasVoice(item.entry.photo),
+                onTap: () {
+                  final entries = photos
+                      .map((photo) => photo.entry)
+                      .toList(growable: false);
+                  Navigator.of(context).pop();
+                  widget.onOpenPhoto(entries, index);
+                },
+              );
+            },
+            childCount: photos.length,
+          ),
+        );
+      },
+    );
+  }
+
+  Widget _buildColorToneStrip(
+    AdaptivePhotoTheme theme,
+    bool reduceMotion, {
+    required bool isWide,
+    required bool isCompactPhone,
+  }) {
     final duration = reduceMotion ? Duration.zero : AppMotion.quickSwitch;
     final selectedTone = _filter.colorTone;
     final selectedCount = selectedTone == null
         ? 0
         : (_cachedColorToneCounts[selectedTone] ?? 0);
 
+    final Widget dotsStrip = SingleChildScrollView(
+      key: const Key('search_color_tone_strip'),
+      scrollDirection: Axis.horizontal,
+      physics: const BouncingScrollPhysics(),
+      child: Row(
+        children: <Widget>[
+          for (var i = 0; i < PhotoColorTone.values.length; i++) ...<Widget>[
+            if (i > 0) SizedBox(width: isCompactPhone ? 7 : 10),
+            _buildColorToneDot(
+              tone: PhotoColorTone.values[i],
+              selected: selectedTone == PhotoColorTone.values[i],
+              theme: theme,
+              duration: duration,
+            ),
+          ],
+        ],
+      ),
+    );
+
     return OpticalSurfaceCard(
       theme: theme,
-      borderRadius: 16,
+      borderRadius: 14,
       compact: true,
       suppressShadow: true,
+      borderWidth: 0.6,
       color: theme.surfaceSecondary.withValues(
-        alpha: theme.isLight ? 0.65 : 0.72,
+        alpha: theme.isLight ? 0.62 : 0.72,
       ),
-      padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 8),
-      child: Column(
-        crossAxisAlignment: CrossAxisAlignment.stretch,
-        mainAxisSize: MainAxisSize.min,
+      padding: EdgeInsets.symmetric(
+        horizontal: isCompactPhone ? 10 : 14,
+        vertical: isCompactPhone ? 4 : 6,
+      ),
+      child: Row(
         children: <Widget>[
-          Row(
-            children: <Widget>[
-              Text(
-                '按主色调寻影',
-                style: ThemeTypography.editorialCaptionStyle(
-                  color: theme.textSecondary,
-                  fontSize: 11.4,
-                  fontWeight: FontWeight.w500,
+          Text(
+            isWide ? '按主色调寻影' : '色调',
+            style: ThemeTypography.editorialCaptionStyle(
+              color: theme.textSecondary,
+              fontSize: isCompactPhone ? 10.8 : 11.6,
+              fontWeight: FontWeight.w500,
+            ),
+          ),
+          SizedBox(width: isCompactPhone ? 8 : 12),
+          Expanded(child: dotsStrip),
+          if (isWide || selectedTone != null) ...<Widget>[
+            SizedBox(width: isCompactPhone ? 6 : 10),
+            Flexible(
+              flex: 0,
+              child: ConstrainedBox(
+                constraints: BoxConstraints(
+                  maxWidth: isCompactPhone ? 86 : 168,
                 ),
-              ),
-              const SizedBox(width: 8),
-              Expanded(
                 child: Text(
                   selectedTone != null
                       ? '${selectedTone.label} · $selectedCount 帧'
-                      : '7 色莫兰迪色谱 · 零算力直筛',
+                      : '7 色莫兰迪',
                   maxLines: 1,
                   overflow: TextOverflow.ellipsis,
                   textAlign: TextAlign.end,
@@ -777,34 +1274,15 @@ class _MemorySearchSheetBodyState extends State<_MemorySearchSheetBody> {
                     color: selectedTone != null
                         ? theme.accent
                         : theme.textSecondary.withValues(alpha: 0.76),
-                    fontSize: 11.0,
+                    fontSize: isCompactPhone ? 10.2 : 11.0,
                     fontWeight: selectedTone != null
                         ? FontWeight.w600
                         : FontWeight.w400,
                   ),
                 ),
               ),
-            ],
-          ),
-          const SizedBox(height: 8),
-          SingleChildScrollView(
-            key: const Key('search_color_tone_strip'),
-            scrollDirection: Axis.horizontal,
-            physics: const BouncingScrollPhysics(),
-            child: Row(
-              children: <Widget>[
-                for (var i = 0; i < PhotoColorTone.values.length; i++) ...<Widget>[
-                  if (i > 0) const SizedBox(width: 10),
-                  _buildColorToneDot(
-                    tone: PhotoColorTone.values[i],
-                    selected: selectedTone == PhotoColorTone.values[i],
-                    theme: theme,
-                    duration: duration,
-                  ),
-                ],
-              ],
             ),
-          ),
+          ],
         ],
       ),
     );
@@ -887,82 +1365,50 @@ class _MemorySearchSheetBodyState extends State<_MemorySearchSheetBody> {
     visionClusters,
     required List<String> quickTags,
   }) {
-    return SingleChildScrollView(
-      physics: const BouncingScrollPhysics(),
-      child: Column(
-        crossAxisAlignment: CrossAxisAlignment.start,
-        children: <Widget>[
-          if (totalClusterCards > 0) ...<Widget>[
-            Text(
-              '智能视觉聚落',
-              key: const Key('search_vision_clusters_title'),
-              style: ThemeTypography.editorialCaptionStyle(
-                color: theme.textSecondary,
-                fontSize: 12,
-                fontWeight: FontWeight.w500,
-              ),
+    return Column(
+      crossAxisAlignment: CrossAxisAlignment.start,
+      mainAxisSize: MainAxisSize.min,
+      children: <Widget>[
+        if (totalClusterCards > 0) ...<Widget>[
+          Text(
+            '按画面找回忆',
+            key: const Key('search_vision_clusters_title'),
+            style: ThemeTypography.editorialCaptionStyle(
+              color: theme.textSecondary,
+              fontSize: 12,
+              fontWeight: FontWeight.w500,
             ),
-            const SizedBox(height: 10),
-            SizedBox(
-              height: 108,
-              child: ListView.separated(
-                key: const Key('search_vision_clusters_strip'),
-                scrollDirection: Axis.horizontal,
-                physics: const BouncingScrollPhysics(),
-                itemCount: totalClusterCards,
-                separatorBuilder: (_, _) => const SizedBox(width: 10),
-                itemBuilder: (context, index) {
-                  if (hasMotionCard && index == 0) {
-                    final cover = motionEntries.first.photo;
-                    return SpringPressable(
-                      key: const Key('search_vision_cluster_motion'),
-                      onTap: () {
-                        V3HapticsBridge.trigger('light_tap');
-                        final navigator = Navigator.of(context);
-                        navigator.pop();
-                        if (widget.onOpenMotionMoments != null) {
-                          widget.onOpenMotionMoments!();
-                        } else {
-                          navigator.push<void>(
-                            GalleryPageRoute<void>(
-                              builder: (_) => MotionMomentsPage(
-                                libraryStore: widget.libraryStore,
-                                interactionStore: widget.interactionStore,
-                              ),
-                            ),
-                          );
-                        }
-                      },
-                      borderRadius: 16,
-                      rippleColor: theme.accent,
-                      child: _buildClusterCoverCard(
-                        theme: theme,
-                        cover: cover,
-                        dpr: dpr,
-                        title: '动态瞬间',
-                        countLabel: '${motionEntries.length} 帧',
-                        badge: 'LIVE',
-                      ),
-                    );
-                  }
-
-                  final item =
-                      visionClusters[hasMotionCard ? index - 1 : index];
-                  final cover = item.entries.first.photo;
+          ),
+          const SizedBox(height: 8),
+          SizedBox(
+            height: 108,
+            child: ListView.separated(
+              key: const Key('search_vision_clusters_strip'),
+              scrollDirection: Axis.horizontal,
+              physics: const BouncingScrollPhysics(),
+              itemCount: totalClusterCards,
+              separatorBuilder: (_, _) => const SizedBox(width: 10),
+              itemBuilder: (context, index) {
+                if (hasMotionCard && index == 0) {
+                  final cover = motionEntries.first.photo;
                   return SpringPressable(
-                    key: ValueKey<String>(
-                      'search_vision_cluster_${item.category.storageKey}',
-                    ),
+                    key: const Key('search_vision_cluster_motion'),
                     onTap: () {
                       V3HapticsBridge.trigger('light_tap');
-                      Navigator.of(context).pop();
-                      openVisionClusterPage(
-                        context,
-                        theme: theme,
-                        libraryStore: widget.libraryStore,
-                        interactionStore: widget.interactionStore,
-                        category: item.category,
-                      );
+                      final navigator = Navigator.of(context);
+                      navigator.pop();
+                      if (widget.onOpenMotionMoments != null) {
+                        widget.onOpenMotionMoments!();
+                      } else {
+                        navigator.push<void>(
+                          GalleryPageRoute<void>(
+                            builder: (_) => MotionMomentsPage(
+                              libraryStore: widget.libraryStore,
+                              interactionStore: widget.interactionStore,
+                            ),
+                          ),
+                        );
+                      }
                     },
                     borderRadius: 16,
                     rippleColor: theme.accent,
@@ -970,15 +1416,47 @@ class _MemorySearchSheetBodyState extends State<_MemorySearchSheetBody> {
                       theme: theme,
                       cover: cover,
                       dpr: dpr,
-                      title: item.category.label,
-                      countLabel: '${item.entries.length} 帧',
+                      title: '动态瞬间',
+                      countLabel: '${motionEntries.length} 帧',
+                      badge: 'LIVE',
                     ),
                   );
-                },
-              ),
+                }
+
+                final item =
+                    visionClusters[hasMotionCard ? index - 1 : index];
+                final cover = item.entries.first.photo;
+                return SpringPressable(
+                  key: ValueKey<String>(
+                    'search_vision_cluster_${item.category.storageKey}',
+                  ),
+                  onTap: () {
+                    V3HapticsBridge.trigger('light_tap');
+                    Navigator.of(context).pop();
+                    openVisionClusterPage(
+                      context,
+                      theme: theme,
+                      libraryStore: widget.libraryStore,
+                      interactionStore: widget.interactionStore,
+                      category: item.category,
+                    );
+                  },
+                  borderRadius: 16,
+                  rippleColor: theme.accent,
+                  child: _buildClusterCoverCard(
+                    theme: theme,
+                    cover: cover,
+                    dpr: dpr,
+                    title: item.category.label,
+                    countLabel: '${item.entries.length} 帧',
+                  ),
+                );
+              },
             ),
-            const SizedBox(height: 16),
-          ],
+          ),
+          const SizedBox(height: 14),
+        ],
+        if (quickTags.isNotEmpty) ...<Widget>[
           Text(
             '常去的地方与主题',
             style: ThemeTypography.editorialCaptionStyle(
@@ -987,7 +1465,7 @@ class _MemorySearchSheetBodyState extends State<_MemorySearchSheetBody> {
               fontWeight: FontWeight.w500,
             ),
           ),
-          const SizedBox(height: 10),
+          const SizedBox(height: 8),
           Wrap(
             spacing: 8,
             runSpacing: 8,
@@ -1004,13 +1482,15 @@ class _MemorySearchSheetBodyState extends State<_MemorySearchSheetBody> {
                       suppressShadow: true,
                       padding: const EdgeInsets.symmetric(
                         horizontal: 13,
-                        vertical: 7,
+                        vertical: 6.5,
                       ),
                       child: Text(
                         tag,
+                        maxLines: 1,
+                        overflow: TextOverflow.ellipsis,
                         style: ThemeTypography.metaStyle(
                           color: theme.textPrimary,
-                          fontSize: 12.4,
+                          fontSize: 12.2,
                         ),
                       ),
                     ),
@@ -1019,7 +1499,7 @@ class _MemorySearchSheetBodyState extends State<_MemorySearchSheetBody> {
                 .toList(growable: false),
           ),
         ],
-      ),
+      ],
     );
   }
 
@@ -1031,166 +1511,108 @@ class _MemorySearchSheetBodyState extends State<_MemorySearchSheetBody> {
     required String countLabel,
     String? badge,
   }) {
-    return Container(
-      width: 96,
-      decoration: BoxDecoration(
-        borderRadius: BorderRadius.circular(16),
-        color: theme.cardSurfaceBg,
-        border: Border.all(
-          color: theme.cardBorderColor,
-          width: theme.cardBorderWidth,
+    return clampResponsiveTextScale(
+      context: context,
+      maxScale: 1.25,
+      child: Container(
+        width: 96,
+        decoration: BoxDecoration(
+          borderRadius: BorderRadius.circular(16),
+          color: theme.cardSurfaceBg,
+          border: Border.all(
+            color: theme.cardBorderColor,
+            width: theme.cardBorderWidth,
+          ),
         ),
-      ),
-      clipBehavior: Clip.antiAlias,
-      child: Stack(
-        fit: StackFit.expand,
-        children: <Widget>[
-          Image(
-            image: PhotoImageProviders.stillForTier(
-              cover.assetPath,
-              tier: PhotoDecodeTier.microGrid,
-              logicalScreenWidth: 160,
-              devicePixelRatio: dpr,
-              isAnimated: cover.isAnimatedImage,
-              sha256: cover.sha256,
-            ),
-            fit: BoxFit.cover,
-            alignment: cover.smartAlignment,
-            gaplessPlayback: true,
-            errorBuilder: (_, _, _) =>
-                ColoredBox(color: theme.surfaceSecondary),
-          ),
-          const IgnorePointer(
-            child: DecoratedBox(
-              decoration: BoxDecoration(
-                gradient: LinearGradient(
-                  begin: Alignment.topCenter,
-                  end: Alignment.bottomCenter,
-                  stops: <double>[0.35, 1.0],
-                  colors: <Color>[Color(0x001E1B18), Color(0xB81E1B18)],
-                ),
+        clipBehavior: Clip.antiAlias,
+        child: Stack(
+          fit: StackFit.expand,
+          children: <Widget>[
+            Image(
+              image: PhotoImageProviders.stillForTier(
+                cover.assetPath,
+                tier: PhotoDecodeTier.microGrid,
+                logicalScreenWidth: 160,
+                devicePixelRatio: dpr,
+                isAnimated: cover.isAnimatedImage,
+                sha256: cover.sha256,
               ),
+              fit: BoxFit.cover,
+              alignment: cover.smartAlignment,
+              gaplessPlayback: true,
+              errorBuilder: (_, _, _) =>
+                  ColoredBox(color: theme.surfaceSecondary),
             ),
-          ),
-          if (badge != null)
-            Positioned(
-              top: 6,
-              left: 6,
-              child: Container(
-                padding: const EdgeInsets.symmetric(horizontal: 5, vertical: 2),
+            const IgnorePointer(
+              child: DecoratedBox(
                 decoration: BoxDecoration(
-                  borderRadius: BorderRadius.circular(6),
-                  color: const Color(0x991E1B18),
-                ),
-                child: Text(
-                  badge,
-                  style: ThemeTypography.monoMetaStyle(
-                    color: Colors.white,
-                    fontSize: 8.5,
-                    fontWeight: FontWeight.w700,
-                    letterSpacing: 0.4,
+                  gradient: LinearGradient(
+                    begin: Alignment.topCenter,
+                    end: Alignment.bottomCenter,
+                    stops: <double>[0.35, 1.0],
+                    colors: <Color>[Color(0x001E1B18), Color(0xB81E1B18)],
                   ),
                 ),
               ),
             ),
-          Positioned(
-            left: 8,
-            right: 8,
-            bottom: 7,
-            child: Column(
-              crossAxisAlignment: CrossAxisAlignment.start,
-              mainAxisSize: MainAxisSize.min,
-              children: <Widget>[
-                Text(
-                  title,
-                  maxLines: 1,
-                  overflow: TextOverflow.ellipsis,
-                  style: ThemeTypography.metaStyle(
-                    color: Colors.white,
-                    fontSize: 12,
-                    fontWeight: FontWeight.w600,
+            if (badge != null)
+              Positioned(
+                top: 6,
+                left: 6,
+                child: Container(
+                  padding: const EdgeInsets.symmetric(
+                    horizontal: 5,
+                    vertical: 2,
+                  ),
+                  decoration: BoxDecoration(
+                    borderRadius: BorderRadius.circular(6),
+                    color: const Color(0x991E1B18),
+                  ),
+                  child: Text(
+                    badge,
+                    maxLines: 1,
+                    overflow: TextOverflow.ellipsis,
+                    style: ThemeTypography.monoMetaStyle(
+                      color: Colors.white,
+                      fontSize: 8.5,
+                      fontWeight: FontWeight.w700,
+                      letterSpacing: 0.4,
+                    ),
                   ),
                 ),
-                Text(
-                  countLabel,
-                  style: ThemeTypography.monoMetaStyle(
-                    color: Colors.white.withValues(alpha: 0.84),
-                    fontSize: 10.2,
+              ),
+            Positioned(
+              left: 8,
+              right: 8,
+              bottom: 7,
+              child: Column(
+                crossAxisAlignment: CrossAxisAlignment.start,
+                mainAxisSize: MainAxisSize.min,
+                children: <Widget>[
+                  Text(
+                    title,
+                    maxLines: 1,
+                    overflow: TextOverflow.ellipsis,
+                    style: ThemeTypography.metaStyle(
+                      color: Colors.white,
+                      fontSize: 12,
+                      fontWeight: FontWeight.w600,
+                    ),
                   ),
-                ),
-              ],
+                  Text(
+                    countLabel,
+                    maxLines: 1,
+                    overflow: TextOverflow.ellipsis,
+                    style: ThemeTypography.monoMetaStyle(
+                      color: Colors.white.withValues(alpha: 0.84),
+                      fontSize: 10.2,
+                    ),
+                  ),
+                ],
+              ),
             ),
-          ),
-        ],
-      ),
-    );
-  }
-
-  Widget _buildResults(
-    List<AlbumModel> albums,
-    List<({LibraryPhotoEntry entry, String matchHint})> photos,
-    String query,
-    AdaptivePhotoTheme theme,
-    double dpr,
-  ) {
-    final albumRows = albums.isEmpty ? 0 : albums.length + 2;
-    Widget heading(String label) => Padding(
-      padding: const EdgeInsets.only(bottom: 8),
-      child: Text(
-        label,
-        style: ThemeTypography.editorialCaptionStyle(
-          color: theme.textSecondary,
-          fontSize: 12,
-          fontWeight: FontWeight.w500,
+          ],
         ),
-      ),
-    );
-
-    final totalItems = albumRows + (photos.isEmpty ? 0 : photos.length + 1);
-    return BoundedLazyList(
-      itemCount: totalItems,
-      estimatedItemExtent: 68,
-      fallbackMaxHeight: 420,
-      child: ListView.builder(
-        itemCount: totalItems,
-        itemBuilder: (context, index) {
-          if (index < albumRows) {
-            if (index == 0) return heading('匹配的影集（${albums.length}）');
-            if (index == albumRows - 1) return const SizedBox(height: 12);
-            final album = albums[index - 1];
-            return _SearchAlbumRow(
-              album: album,
-              query: query,
-              theme: theme,
-              dpr: dpr,
-              onTap: () {
-                Navigator.of(context).pop();
-                widget.onOpenAlbum(album);
-              },
-            );
-          }
-          if (index == albumRows) {
-            final label = _filter.colorTone != null && query.isEmpty
-                ? '${_filter.colorTone!.label} · 匹配的瞬间（${photos.length}）'
-                : '匹配的瞬间与悄悄话（${photos.length}）';
-            return heading(label);
-          }
-          final photoIndex = index - albumRows - 1;
-          return _SearchPhotoRow(
-            item: photos[photoIndex],
-            query: query,
-            theme: theme,
-            dpr: dpr,
-            hasVoice: _photoHasVoice(photos[photoIndex].entry.photo),
-            onTap: () {
-              final entries = photos
-                  .map((photo) => photo.entry)
-                  .toList(growable: false);
-              Navigator.of(context).pop();
-              widget.onOpenPhoto(entries, photoIndex);
-            },
-          );
-        },
       ),
     );
   }
@@ -1224,6 +1646,183 @@ TextSpan _buildHighlightedTextSpan({
       if (range.end < text.length) TextSpan(text: text.substring(range.end)),
     ],
   );
+}
+
+class _TabletSearchPhotoCard extends StatelessWidget {
+  const _TabletSearchPhotoCard({
+    required this.item,
+    required this.query,
+    required this.theme,
+    required this.dpr,
+    required this.hasVoice,
+    required this.onTap,
+  });
+
+  final ({LibraryPhotoEntry entry, String matchHint}) item;
+  final String query;
+  final AdaptivePhotoTheme theme;
+  final double dpr;
+  final bool hasVoice;
+  final VoidCallback onTap;
+
+  @override
+  Widget build(BuildContext context) {
+    final photo = item.entry.photo;
+    final tone = PhotoColorTone.classifyPhoto(photo);
+    final String? motionBadge = photo.motionBadgeLabel;
+
+    return SpringPressable(
+      onTap: onTap,
+      borderRadius: 16,
+      rippleColor: theme.accent,
+      child: OpticalSurfaceCard(
+        theme: theme,
+        borderRadius: 16,
+        compact: true,
+        elevation: 0.72,
+        borderWidth: 0.6,
+        color: theme.pack.glassFillElevated,
+        clipBehavior: Clip.antiAlias,
+        child: Column(
+          crossAxisAlignment: CrossAxisAlignment.stretch,
+          children: <Widget>[
+            Expanded(
+              child: Stack(
+                fit: StackFit.expand,
+                children: <Widget>[
+                  Image(
+                    image: PhotoImageProviders.stillForTier(
+                      photo.assetPath,
+                      tier: PhotoDecodeTier.microGrid,
+                      logicalScreenWidth: 260,
+                      devicePixelRatio: dpr,
+                      isAnimated: photo.isAnimatedImage,
+                      sha256: photo.sha256,
+                    ),
+                    fit: BoxFit.cover,
+                    alignment: photo.smartAlignment,
+                    gaplessPlayback: true,
+                    errorBuilder: (_, _, _) => ColoredBox(
+                      color: theme.surfaceSecondary,
+                      child: Center(
+                        child: Icon(
+                          Icons.broken_image_outlined,
+                          size: 24,
+                          color: theme.textSecondary,
+                        ),
+                      ),
+                    ),
+                  ),
+                  if (motionBadge != null || hasVoice)
+                    Positioned(
+                      top: 7,
+                      right: 7,
+                      child: Row(
+                        mainAxisSize: MainAxisSize.min,
+                        children: <Widget>[
+                          if (motionBadge != null)
+                            Container(
+                              padding: const EdgeInsets.symmetric(
+                                horizontal: 5.5,
+                                vertical: 2,
+                              ),
+                              decoration: BoxDecoration(
+                                borderRadius: BorderRadius.circular(6),
+                                color: const Color(0x9E1E1B18),
+                              ),
+                              child: Text(
+                                motionBadge,
+                                style: ThemeTypography.monoMetaStyle(
+                                  color: Colors.white,
+                                  fontSize: 8.5,
+                                  fontWeight: FontWeight.w700,
+                                ),
+                              ),
+                            ),
+                          if (hasVoice) ...<Widget>[
+                            if (motionBadge != null) const SizedBox(width: 4),
+                            Container(
+                              padding: const EdgeInsets.all(3.5),
+                              decoration: const BoxDecoration(
+                                shape: BoxShape.circle,
+                                color: Color(0x9E1E1B18),
+                              ),
+                              child: const Icon(
+                                Icons.graphic_eq_rounded,
+                                size: 11,
+                                color: Colors.white,
+                              ),
+                            ),
+                          ],
+                        ],
+                      ),
+                    ),
+                ],
+              ),
+            ),
+            Padding(
+              padding: const EdgeInsets.fromLTRB(9, 7, 9, 8),
+              child: clampResponsiveTextScale(
+                context: context,
+                maxScale: 1.25,
+                child: Column(
+                  mainAxisSize: MainAxisSize.min,
+                  crossAxisAlignment: CrossAxisAlignment.center,
+                  children: <Widget>[
+                    Text(
+                      photo.dateLabel,
+                      maxLines: 1,
+                      overflow: TextOverflow.ellipsis,
+                      style: ThemeTypography.monoMetaStyle(
+                        color: theme.textSecondary,
+                        fontSize: 11.2,
+                        fontWeight: FontWeight.w500,
+                      ),
+                    ),
+                    const SizedBox(height: 2.5),
+                    Row(
+                      mainAxisAlignment: MainAxisAlignment.center,
+                      children: <Widget>[
+                        Container(
+                          width: 6.5,
+                          height: 6.5,
+                          decoration: BoxDecoration(
+                            shape: BoxShape.circle,
+                            color: tone.swatchColor,
+                            border: Border.all(
+                              color: theme.cardBorderColor,
+                              width: 0.5,
+                            ),
+                          ),
+                        ),
+                        const SizedBox(width: 4.5),
+                        Flexible(
+                          child: Text.rich(
+                            _buildHighlightedTextSpan(
+                              text: item.matchHint,
+                              query: query,
+                              baseStyle: ThemeTypography.metaStyle(
+                                color: theme.textPrimary,
+                                fontSize: 11.6,
+                                height: 1.25,
+                              ),
+                              highlightColor: theme.accent,
+                            ),
+                            maxLines: 1,
+                            overflow: TextOverflow.ellipsis,
+                          ),
+                        ),
+                      ],
+                    ),
+                  ],
+                ),
+              ),
+            ),
+          ],
+        ),
+      ),
+    );
+  }
 }
 
 class _SearchAlbumRow extends StatelessWidget {

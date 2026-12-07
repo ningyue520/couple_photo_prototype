@@ -482,26 +482,19 @@ void main() {
       );
       await _pumpFrames(tester, 400);
 
-      // 点底部 (+)：确认一级直达出现「跨时空同框拍摄」与「高定出片拼图」
+      // 点底部 (+)：V11.5 收敛为 4 项高频创作，包含一级直达「拼图同框」
       await tester.tap(find.byKey(const Key('dock_plus_btn')));
       await _pumpFrames(tester, 320);
-      expect(find.byKey(const Key('plus_action_time_frame_camera')), findsOneWidget);
+      expect(find.byKey(const Key('plus_action_import_photos')), findsOneWidget);
+      expect(find.byKey(const Key('plus_action_capture_photo')), findsOneWidget);
+      expect(find.byKey(const Key('plus_action_new_album')), findsOneWidget);
       expect(find.byKey(const Key('plus_action_editorial_collage')), findsOneWidget);
 
-      // 点击「高定出片拼图」1 步直达 EditorialCollageStudioPage
+      // 点击「拼图同框」1 步直达 EditorialCollageStudioPage
       await tester.tap(find.byKey(const Key('plus_action_editorial_collage')));
       await _pumpFrames(tester, 450);
       expect(find.byType(EditorialCollageStudioPage), findsOneWidget);
       Navigator.of(tester.element(find.byType(EditorialCollageStudioPage))).pop();
-      await _pumpFrames(tester, 360);
-
-      // 再次点 (+) -> 点击「跨时空同框拍摄」1 步直达 TimeFrameCameraPage
-      await tester.tap(find.byKey(const Key('dock_plus_btn')));
-      await _pumpFrames(tester, 320);
-      await tester.tap(find.byKey(const Key('plus_action_time_frame_camera')));
-      await _pumpFrames(tester, 450);
-      expect(find.byType(TimeFrameCameraPage), findsOneWidget);
-      Navigator.of(tester.element(find.byType(TimeFrameCameraPage))).pop();
       await _pumpFrames(tester, 360);
 
       // 进相册详情页 -> 切网格 -> 多选 1 张时不显示拼图，选 2 张时显示拼图并直达工坊

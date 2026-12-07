@@ -1373,6 +1373,11 @@ void main() {
         await precacheImage(provider, ctx);
       });
 
+      addTearDown(() async {
+        await tester.pumpWidget(const SizedBox());
+        await tester.pump();
+      });
+
       await tester.pumpWidget(
         MaterialApp(
           home: PhotoViewerPage(
@@ -1433,22 +1438,75 @@ void main() {
       await tester.pump(const Duration(milliseconds: 140));
       expect(find.byType(Texture), findsOneWidget);
 
-      // 2. 双击画面触发心动点赞 +1 且不放大图片，不与 LIVE 冲突
+      // 2a. V11.5 默认 viewerDoubleTapZooms == true：双击实况画面触发 2.5x 缩放并停止实况释放纹理 201
+      expect(library.viewerDoubleTapZooms, isTrue);
+      await tester.tapAt(const Offset(200, 320));
+      await tester.pump(const Duration(milliseconds: 40));
+      await tester.tapAt(const Offset(200, 320));
+      for (int i = 0; i < 12; i++) {
+        await tester.pump(const Duration(milliseconds: 40));
+      }
+      final latestGestureState =
+          (tester
+                      .widget<ExtendedImage>(find.byType(ExtendedImage))
+                      .extendedImageGestureKey!
+                  as GlobalKey<ExtendedImageGestureState>)
+              .currentState!;
+      expect(
+        latestGestureState.gestureDetails?.totalScale ?? 1.0,
+        greaterThan(1.4),
+      );
+      expect(find.byType(Texture), findsNothing);
+      expect(
+        calls.any((c) => c.method == 'dispose' && (c.arguments as Map)['textureId'] == 201),
+        isTrue,
+      );
+
+      // 再次双击复位 1.0x（等待弹簧落定），然后切换至关闭双击缩放模式并长按重播（分配纹理 202）
+      await tester.tapAt(const Offset(200, 320));
+      await tester.pump(const Duration(milliseconds: 40));
+      await tester.tapAt(const Offset(200, 320));
+      for (int i = 0; i < 15; i++) {
+        await tester.pump(const Duration(milliseconds: 40));
+      }
+      expect(
+        latestGestureState.gestureDetails?.totalScale ?? 1.0,
+        closeTo(1.0, 0.05),
+      );
+      library.setViewerDoubleTapZooms(false);
+      await tester.pump(const Duration(milliseconds: 100));
+      await tester.longPressAt(const Offset(200, 320));
+      await tester.pump();
+      await tester.pump(const Duration(milliseconds: 80));
+      eventSink!.success(<String, Object?>{
+        'textureId': 202,
+        'type': 'first_frame',
+        'width': 1080,
+        'height': 1440,
+      });
+      await tester.pump();
+      await tester.pump(const Duration(milliseconds: 140));
+      expect(find.byType(Texture), findsOneWidget);
+
+      // 2b. viewerDoubleTapZooms == false：双击画面触发心动点赞 +1 且不放大图片，不与 LIVE 冲突
       final heartsBefore = interactions.extraHeartsFor(livePhoto.id);
       await tester.tapAt(const Offset(200, 320));
       await tester.pump(const Duration(milliseconds: 40));
       await tester.tapAt(const Offset(200, 320));
       await tester.pump(const Duration(milliseconds: 180));
       expect(interactions.extraHeartsFor(livePhoto.id), greaterThan(heartsBefore));
-      expect(gestureState.gestureDetails?.totalScale ?? 1.0, closeTo(1.0, 0.02));
+      expect(
+        latestGestureState.gestureDetails?.totalScale ?? 1.0,
+        closeTo(1.0, 0.02),
+      );
 
-      // 3. 点击底部翻面进入 3D 背面 -> 立即停播并释放纹理 201
+      // 3. 点击底部翻面进入 3D 背面 -> 立即停播并释放纹理 202
       await tester.tap(find.textContaining('上滑翻面'));
       await tester.pump();
       await tester.pump(const Duration(milliseconds: 300));
       expect(find.byType(Texture), findsNothing);
       expect(
-        calls.any((c) => c.method == 'dispose' && (c.arguments as Map)['textureId'] == 201),
+        calls.any((c) => c.method == 'dispose' && (c.arguments as Map)['textureId'] == 202),
         isTrue,
       );
 

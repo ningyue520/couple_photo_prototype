@@ -205,6 +205,9 @@ class _CouplePresenceBouncyPillState extends State<CouplePresenceBouncyPill>
     damping: 38.0,
   );
 
+  final GlobalKey _triggerKey = GlobalKey(
+    debugLabel: 'couple_presence_pill_trigger',
+  );
   final LayerLink _layerLink = LayerLink();
   final OverlayPortalController _overlayCtrl = OverlayPortalController();
   late final AnimationController _expandCtrl;
@@ -263,8 +266,8 @@ class _CouplePresenceBouncyPillState extends State<CouplePresenceBouncyPill>
 
   bool _computePartnerOnline(CoupleSpaceStore? store) {
     if (store == null || !store.isPaired) return false;
-    return store.space.partner?.hasAnyOnlineDevice == true ||
-        store.syncStatus == CoupleSyncStatus.lanRealtime;
+    return store.hasLiveConnectedPeer ||
+        store.space.partner?.hasAnyOnlineDevice == true;
   }
 
   void _onStoreChanged() {
@@ -426,7 +429,7 @@ class _CouplePresenceBouncyPillState extends State<CouplePresenceBouncyPill>
     final CoupleMember? partner = space.partner;
 
     final String myName = _cleanName(me?.displayName, fallback: '我');
-    final String partnerName = _cleanName(partner?.displayName, fallback: 'Ta');
+    final String partnerName = _resolvePartnerName(partner, myName: myName);
 
     final String? savedMySwatch =
         store.savedTransportMeta['myMorandiSwatchId'] as String?;
@@ -439,9 +442,7 @@ class _CouplePresenceBouncyPillState extends State<CouplePresenceBouncyPill>
       avoid: myColor,
     );
 
-    final bool partnerOnline =
-        partner?.hasAnyOnlineDevice == true ||
-        store.syncStatus == CoupleSyncStatus.lanRealtime;
+    final bool partnerOnline = _computePartnerOnline(store);
 
     final CoViewState? coView = store.coViewState;
     final bool hasActiveCoView =
@@ -498,13 +499,17 @@ class _CouplePresenceBouncyPillState extends State<CouplePresenceBouncyPill>
 
     final String subline;
     if (pendingOps > 0) {
-      subline = '${syncStatus.label} · 待同步 $pendingOps 项';
-    } else if (syncStatus.isRealtimeConnected) {
-      subline = '${syncStatus.label} · 已加密同步';
+      subline = partnerOnline
+          ? '已连线 · 正在同步 $pendingOps 项'
+          : '待同步 $pendingOps 项 · 连同 Wi-Fi 自动传';
+    } else if (partnerOnline) {
+      subline = '已连线 · 自动加密同步';
     } else if (syncStatus == CoupleSyncStatus.webdavSyncing) {
-      subline = '${syncStatus.label} · 端到端加密';
+      subline = '网盘同步 · 端到端加密';
+    } else if (syncStatus == CoupleSyncStatus.cloudRealtime) {
+      subline = '云端同步 · 端到端加密';
     } else {
-      subline = '${syncStatus.label} · ${space.bandwidthPolicy.label}';
+      subline = '等待同 Wi-Fi 自动连线';
     }
 
     final SyncDevice? partnerDevice = _pickPrimaryDevice(
@@ -535,9 +540,9 @@ class _CouplePresenceBouncyPillState extends State<CouplePresenceBouncyPill>
           ? '在线 · 邀请你加入同屏共看'
           : '邀请你加入同屏共看';
     } else if (partnerOnline) {
-      partnerDeviceStatus = '在线 · ${syncStatus.label}';
+      partnerDeviceStatus = '已连线 · 实时加密同步';
     } else {
-      partnerDeviceStatus = '离线 · 静候下次连线';
+      partnerDeviceStatus = '待机中 · 同 Wi-Fi 自动连线';
     }
 
     final String myDeviceTitle =
@@ -549,11 +554,11 @@ class _CouplePresenceBouncyPillState extends State<CouplePresenceBouncyPill>
 
     final String myDeviceStatus;
     if (pendingOps > 0) {
-      myDeviceStatus = '待同步 $pendingOps 项 · 联网后自动加密补发';
-    } else if (syncStatus.isRealtimeConnected) {
-      myDeviceStatus = '已同步 · ${syncStatus.label}';
+      myDeviceStatus = '待同步 $pendingOps 项 · 连线后自动补发';
+    } else if (partnerOnline) {
+      myDeviceStatus = '已同步 · 已加密连接';
     } else {
-      myDeviceStatus = '本机在线 · ${space.bandwidthPolicy.label}';
+      myDeviceStatus = '本机待机 · ${space.bandwidthPolicy.label}';
     }
 
     final String headerChipText;
@@ -564,12 +569,14 @@ class _CouplePresenceBouncyPillState extends State<CouplePresenceBouncyPill>
     } else if (pendingOps > 0) {
       headerChipText = '待同步 $pendingOps';
     } else {
-      headerChipText = '$partnerName · 双人空间';
+      headerChipText = '$partnerName · 待连线';
     }
 
     return _PresenceSnapshot(
       myInitial: _firstGlyph(myName, fallback: '我'),
-      partnerInitial: _firstGlyph(partnerName, fallback: 'T'),
+      partnerInitial: partnerName == 'Ta'
+          ? 'Ta'
+          : _firstGlyph(partnerName, fallback: 'Ta'),
       myColor: myColor.color,
       partnerColor: partnerColor.color,
       partnerName: partnerName,
@@ -593,6 +600,29 @@ class _CouplePresenceBouncyPillState extends State<CouplePresenceBouncyPill>
   static String _cleanName(String? raw, {required String fallback}) {
     final trimmed = raw?.trim() ?? '';
     return trimmed.isEmpty ? fallback : trimmed;
+  }
+
+  static String _resolvePartnerName(
+    CoupleMember? partner, {
+    required String myName,
+  }) {
+    final String raw = partner?.displayName.trim() ?? '';
+    if (raw.isEmpty || (raw == '我' && myName == '我')) {
+      if (partner != null) {
+        for (final dev in partner.devices) {
+          final devName = dev.deviceName.trim();
+          if (devName.isNotEmpty &&
+              devName != '我的手机' &&
+              devName != '我的平板' &&
+              devName != '我的设备' &&
+              devName != '我的横屏平板') {
+            return devName;
+          }
+        }
+      }
+      return 'Ta';
+    }
+    return raw;
   }
 
   static String _firstGlyph(String name, {required String fallback}) {
@@ -754,7 +784,10 @@ class _CouplePresenceBouncyPillState extends State<CouplePresenceBouncyPill>
             ),
             child: CompositedTransformTarget(
               link: _layerLink,
-              child: RepaintBoundary(child: triggerBody),
+              child: RepaintBoundary(
+                key: _triggerKey,
+                child: triggerBody,
+              ),
             ),
           ),
         ),
@@ -826,7 +859,10 @@ class _CouplePresenceBouncyPillState extends State<CouplePresenceBouncyPill>
       ),
       child: CompositedTransformTarget(
         link: _layerLink,
-        child: RepaintBoundary(child: triggerBody),
+        child: RepaintBoundary(
+          key: _triggerKey,
+          child: triggerBody,
+        ),
       ),
     );
   }
@@ -849,6 +885,45 @@ class _CouplePresenceBouncyPillState extends State<CouplePresenceBouncyPill>
     final Alignment scaleAlignment = targetAnchor == Alignment.bottomRight
         ? Alignment.topRight
         : Alignment.topCenter;
+    final Size screenSize = MediaQuery.sizeOf(context);
+    final AppWindowSpec spec = AppWindowSpec.of(context);
+    final double minSafeLeft =
+        (spec.useLeftNavRail &&
+            widget.mode == CouplePresencePresentationMode.headerSlotPopover)
+        ? 92.0
+        : 16.0;
+    final double maxSafeRight = screenSize.width - 16.0;
+    final double clampedMaxWidth = math.max(
+      220.0,
+      math.min(maxWidth, maxSafeRight - minSafeLeft),
+    );
+    double horizontalShift = 0.0;
+    final RenderObject? triggerObj = _triggerKey.currentContext
+        ?.findRenderObject();
+    if (triggerObj is RenderBox && triggerObj.hasSize && triggerObj.attached) {
+      final Offset triggerOrigin = triggerObj.localToGlobal(Offset.zero);
+      final double triggerLeft = triggerOrigin.dx;
+      final double triggerRight = triggerOrigin.dx + triggerObj.size.width;
+      final double triggerCenter = triggerOrigin.dx + triggerObj.size.width / 2;
+      final double expectedLeft = targetAnchor == Alignment.bottomRight
+          ? triggerRight - clampedMaxWidth
+          : triggerCenter - clampedMaxWidth / 2;
+      final double expectedRight = expectedLeft + clampedMaxWidth;
+      if (expectedLeft < minSafeLeft) {
+        horizontalShift = minSafeLeft - expectedLeft;
+      } else if (expectedRight > maxSafeRight) {
+        horizontalShift = maxSafeRight - expectedRight;
+      }
+      // 二次钳制，确保右偏校正不会反向压出右边界或左边界
+      final double shiftedRight = expectedRight + horizontalShift;
+      if (shiftedRight > maxSafeRight) {
+        horizontalShift -= (shiftedRight - maxSafeRight);
+      }
+      final double shiftedLeft = expectedLeft + horizontalShift;
+      if (shiftedLeft < minSafeLeft && triggerLeft >= minSafeLeft) {
+        horizontalShift += (minSafeLeft - shiftedLeft);
+      }
+    }
 
     return Stack(
       children: <Widget>[
@@ -865,7 +940,7 @@ class _CouplePresenceBouncyPillState extends State<CouplePresenceBouncyPill>
           showWhenUnlinked: false,
           targetAnchor: targetAnchor,
           followerAnchor: followerAnchor,
-          offset: Offset(0, verticalOffset),
+          offset: Offset(horizontalShift, verticalOffset),
           child: Material(
             type: MaterialType.transparency,
             child: FadeTransition(
@@ -888,7 +963,7 @@ class _CouplePresenceBouncyPillState extends State<CouplePresenceBouncyPill>
                   child: ConstrainedBox(
                     key: const Key('couple_presence_expanded_card'),
                     constraints: BoxConstraints(
-                      maxWidth: maxWidth,
+                      maxWidth: clampedMaxWidth,
                       maxHeight: maxHeight,
                     ),
                     child: _wrapIslandSurface(
@@ -1451,9 +1526,9 @@ class _CouplePresenceBouncyPillState extends State<CouplePresenceBouncyPill>
         borderRadius: 999,
         rippleColor: widget.theme.accent,
         child: Container(
-          height: compact ? 34.0 : 38.0,
+          constraints: BoxConstraints(minHeight: compact ? 34.0 : 38.0),
           alignment: Alignment.center,
-          padding: const EdgeInsets.symmetric(horizontal: 10),
+          padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 6),
           decoration: BoxDecoration(
             borderRadius: BorderRadius.circular(999),
             color: palette.secondaryButtonBg,
@@ -1635,15 +1710,21 @@ class _MonogramCircle extends StatelessWidget {
         color: fillColor,
         border: Border.all(color: ringColor, width: 1.4),
       ),
-      child: Text(
-        glyph,
-        maxLines: 1,
-        softWrap: false,
-        style: ThemeTypography.metaStyle(
-          fontSize: fontSize,
-          height: 1.0,
-          fontWeight: FontWeight.w600,
-          color: const Color(0xFFFFFCF8),
+      child: Padding(
+        padding: const EdgeInsets.all(1.5),
+        child: FittedBox(
+          fit: BoxFit.scaleDown,
+          child: Text(
+            glyph,
+            maxLines: 1,
+            softWrap: false,
+            style: ThemeTypography.metaStyle(
+              fontSize: fontSize,
+              height: 1.0,
+              fontWeight: FontWeight.w600,
+              color: const Color(0xFFFFFCF8),
+            ),
+          ),
         ),
       ),
     );

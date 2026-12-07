@@ -5,6 +5,7 @@ import '../models/album_model.dart';
 import '../theme/app_motion.dart';
 import '../theme/app_theme.dart';
 import '../theme/theme_typography.dart';
+import '../utils/image_providers.dart';
 import '../utils/scoped_photo_visibility_notifier.dart';
 import 'spring_pressable.dart';
 
@@ -71,20 +72,90 @@ class GalleryPhotoCard extends StatelessWidget {
     final innerHighlight =
         photoTheme?.innerHighlightColor ?? theme.innerHighlightColor;
 
-    Widget imageCore = Image(
-      image: provider,
-      fit: BoxFit.cover,
-      alignment: imageAlignment,
-      gaplessPlayback: true,
-      errorBuilder: (context, _, _) => ColoredBox(
-        color: placeholderSurface,
-        child: Icon(
-          Icons.broken_image_outlined,
-          color: theme.textSecondary,
-          size: 22,
+    final bool isSyncBlob =
+        PhotoImageProviders.extractSyncBlobKey(photo.assetPath) != null;
+
+    Widget buildStaticImage(ImageProvider activeProvider, {bool pendingBlob = false}) {
+      if (pendingBlob) {
+        return ColoredBox(
+          key: ValueKey<String>('sync_blob_pending_${photo.id}'),
+          color: placeholderSurface,
+          child: Center(
+            child: Icon(
+              Icons.cloud_download_outlined,
+              color: theme.textSecondary.withValues(alpha: 0.62),
+              size: 20,
+            ),
+          ),
+        );
+      }
+      return Image(
+        image: activeProvider,
+        fit: BoxFit.cover,
+        alignment: imageAlignment,
+        gaplessPlayback: true,
+        errorBuilder: (context, _, _) => ColoredBox(
+          color: placeholderSurface,
+          child: Icon(
+            Icons.broken_image_outlined,
+            color: theme.textSecondary,
+            size: 22,
+          ),
         ),
-      ),
-    );
+      );
+    }
+
+    Widget imageCore;
+    if (isSyncBlob) {
+      final media = MediaQuery.of(context);
+      imageCore = ValueListenableBuilder<int>(
+        valueListenable: PhotoImageProviders.syncBlobRevision,
+        builder: (context, syncRev, _) {
+          final String effectivePath = PhotoImageProviders.resolveEffectivePath(
+            photo.assetPath,
+          );
+          final bool pendingBlob =
+              effectivePath.startsWith(PhotoImageProviders.syncBlobScheme);
+          if (pendingBlob) {
+            PhotoImageProviders.notifyMissingSyncBlob(photo.assetPath);
+          }
+          final ImageProvider resolvedProvider = pendingBlob
+              ? provider
+              : PhotoImageProviders.sharedGridTile(
+                  photo.assetPath,
+                  logicalScreenWidth: media.size.width,
+                  devicePixelRatio: media.devicePixelRatio,
+                  isAnimated: photo.isAnimatedImage,
+                  sha256: photo.sha256,
+                );
+          return AnimatedSwitcher(
+            duration: reduceMotion
+                ? Duration.zero
+                : const Duration(milliseconds: 220),
+            switchInCurve: Curves.easeOutCubic,
+            layoutBuilder: (currentChild, previousChildren) => Stack(
+              fit: StackFit.passthrough,
+              alignment: Alignment.center,
+              children: <Widget>[
+                ...previousChildren,
+                ?currentChild,
+              ],
+            ),
+            child: KeyedSubtree(
+              key: ValueKey<String>(
+                'gallery_card_sync_${photo.id}_${pendingBlob ? 'pending' : syncRev}',
+              ),
+              child: buildStaticImage(
+                resolvedProvider,
+                pendingBlob: pendingBlob,
+              ),
+            ),
+          );
+        },
+      );
+    } else {
+      imageCore = buildStaticImage(provider);
+    }
 
     if (aspectRatio != null) {
       imageCore = AspectRatio(

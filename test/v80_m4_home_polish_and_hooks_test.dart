@@ -658,18 +658,13 @@ void main() {
         Navigator.of(tester.element(find.byType(TimeCapsulesPage))).pop();
         await _pumpFrames(tester, 550);
 
-        // 2) 底部 (+) 抽屉包含「拆封火漆信封」
+        // 2) V11.5 底部 (+) 抽屉收敛为 4 项高频创作（拆封信封回归设置页唯一主入口）
         await tester.tap(find.bySemanticsLabel('新建或导入'));
         await _pumpFrames(tester, 360);
-        final plusUnseal = find.byKey(const Key('plus_action_unseal_envelope'));
-        await tester.ensureVisible(plusUnseal);
-        await _pumpFrames(tester, 120);
-        expect(plusUnseal, findsOneWidget);
-        await tester.tap(plusUnseal);
-        await _pumpFrames(tester, 420);
-        expect(find.byType(WaxEnvelopeUnsealPage), findsOneWidget);
-        Navigator.of(tester.element(find.byType(WaxEnvelopeUnsealPage))).pop();
-        await _pumpFrames(tester, 550);
+        expect(find.byKey(const Key('plus_action_import_photos')), findsOneWidget);
+        expect(find.byKey(const Key('plus_action_unseal_envelope')), findsNothing);
+        await tester.tap(find.byKey(const Key('dock_plus_btn')));
+        await _pumpFrames(tester, 260);
 
         // 3) 切回「相册」Tab -> 进相册 -> 更多菜单含「封缄寄给 TA（火漆信封）」
         await tester.tap(find.text('相册'));

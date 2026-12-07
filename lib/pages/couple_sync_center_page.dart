@@ -1,5 +1,6 @@
 import 'dart:async';
 import 'dart:convert';
+import 'dart:math' as math;
 
 import 'package:flutter/services.dart';
 import 'package:material_ui/material_ui.dart';
@@ -7,10 +8,12 @@ import 'package:material_ui/material_ui.dart';
 import '../models/couple_space_model.dart';
 import '../services/haptics_service.dart';
 import '../services/sync/cloud_sync_transport.dart';
+import '../services/sync/couple_library_bridge.dart';
 import '../services/sync/couple_space_store.dart';
 import '../services/sync/couple_sync_protocol.dart';
 import '../services/sync/lan_realtime_transport.dart';
 import '../services/sync/webdav_sync_transport.dart';
+import '../theme/app_motion.dart';
 import '../theme/app_theme.dart';
 import '../theme/app_window_spec.dart';
 import '../theme/theme_typography.dart';
@@ -37,23 +40,29 @@ class CoupleSyncCenterPage extends StatefulWidget {
     required this.store,
     required this.theme,
     this.embedded = false,
+    this.coupleLibraryBridge,
     this.onConnectLan,
     this.onConnectWebDav,
     this.onConnectCloud,
     this.onOpenPairingHub,
+    this.onAddMyDevice,
     this.localLanHostHint = '',
     this.localLanPortHint = 0,
+    this.initiallyExpandAdvanced = false,
   });
 
   final CoupleSpaceStore store;
   final AdaptivePhotoTheme theme;
   final bool embedded;
+  final CoupleLibraryBridge? coupleLibraryBridge;
   final Future<bool> Function(String host, int port)? onConnectLan;
   final Future<bool> Function(SyncTransportConfig config)? onConnectWebDav;
   final Future<bool> Function(SyncTransportConfig config)? onConnectCloud;
   final VoidCallback? onOpenPairingHub;
+  final VoidCallback? onAddMyDevice;
   final String localLanHostHint;
   final int localLanPortHint;
+  final bool initiallyExpandAdvanced;
 
   @override
   State<CoupleSyncCenterPage> createState() => _CoupleSyncCenterPageState();
@@ -92,6 +101,7 @@ class _CoupleSyncCenterPageState extends State<CoupleSyncCenterPage> {
   int _localLanPort = 0;
   bool _localLanServerRunning = false;
   String? _lastConsistencyReport;
+  bool _advancedExpanded = false;
 
   bool get _isChannelBusy => _connecting || _syncingNow || _disconnecting;
 
@@ -107,6 +117,7 @@ class _CoupleSyncCenterPageState extends State<CoupleSyncCenterPage> {
     _cloudUrlCtrl = TextEditingController();
     _cloudTokenCtrl = TextEditingController();
 
+    _advancedExpanded = widget.initiallyExpandAdvanced;
     _hydratingFormFromStore();
     unawaited(_refreshLocalLanAddress());
   }
@@ -976,6 +987,13 @@ class _CoupleSyncCenterPageState extends State<CoupleSyncCenterPage> {
     setState(() => _syncingNow = true);
     try {
       unawaited(HapticsService.instance.trigger(HapticCue.lightTap));
+      if (widget.coupleLibraryBridge != null) {
+        await widget.coupleLibraryBridge!.triggerInitialBackfillIfNeeded(
+          force: true,
+        );
+      } else {
+        widget.store.onRequestBackfill?.call();
+      }
       final summary = await widget.store.syncNow();
       if (!mounted) return;
       final String text;
@@ -1057,7 +1075,7 @@ class _CoupleSyncCenterPageState extends State<CoupleSyncCenterPage> {
         final bodyContent = LayoutBuilder(
           builder: (context, constraints) {
             final bool isTwoPane = widget.embedded
-                ? (spec.useLeftNavRail && constraints.maxWidth >= 700)
+                ? (spec.useLeftNavRail && constraints.maxWidth >= 860)
                 : spec.useLeftNavRail;
             return isTwoPane
                 ? _buildTabletTwoPane(spec)
@@ -1172,13 +1190,17 @@ class _CoupleSyncCenterPageState extends State<CoupleSyncCenterPage> {
   }
 
   Widget _buildEmbeddedActionHeader() {
+    final bool liveConnected = widget.store.hasLiveConnectedPeer;
+    final String summaryText = !widget.store.isPaired
+        ? '未配对时保持纯离线 · 隐私暗室永不上传'
+        : (liveConnected ? '已连线伴侣 · 同 Wi-Fi 自动加密同步' : '等待同 Wi-Fi 连线 · 隐私暗室永不上传');
     return Padding(
       padding: const EdgeInsets.fromLTRB(0, 0, 0, 8),
       child: Row(
         children: <Widget>[
           Expanded(
             child: Text(
-              '全链路 E2EE 零知识加密 · 暗室物理硬隔离',
+              summaryText,
               maxLines: 1,
               overflow: TextOverflow.ellipsis,
               style: ThemeTypography.editorialCaptionStyle(
@@ -1195,53 +1217,477 @@ class _CoupleSyncCenterPageState extends State<CoupleSyncCenterPage> {
   }
 
   Widget _buildTopBar(BuildContext context, AppWindowSpec spec) {
-    return Padding(
-      padding: EdgeInsets.fromLTRB(
-        spec.horizontalPadding,
-        10,
-        spec.horizontalPadding,
-        8,
+    return Center(
+      child: ConstrainedBox(
+        constraints: BoxConstraints(maxWidth: spec.contentMaxWidth),
+        child: Padding(
+          padding: EdgeInsets.fromLTRB(
+            spec.horizontalPadding,
+            10,
+            spec.horizontalPadding,
+            8,
+          ),
+          child: Row(
+            children: <Widget>[
+              if (Navigator.of(context).canPop()) ...<Widget>[
+                GalleryBackButton(theme: widget.theme),
+                const SizedBox(width: 8),
+              ],
+              Expanded(
+                child: Column(
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  children: <Widget>[
+                    Text(
+                      '同步与备份',
+                      maxLines: 1,
+                      overflow: TextOverflow.ellipsis,
+                      style: ThemeTypography.titleStyle(
+                        color: widget.theme.textPrimary,
+                        fontSize: 21,
+                      ),
+                    ),
+                    Text(
+                      '端到端加密 · 隐私暗室永不上传',
+                      maxLines: 1,
+                      overflow: TextOverflow.ellipsis,
+                      style: ThemeTypography.editorialCaptionStyle(
+                        color: widget.theme.textSecondary,
+                        fontSize: 12,
+                      ),
+                    ),
+                  ],
+                ),
+              ),
+              const SizedBox(width: 8),
+              _buildSyncNowPill(fontSize: 12),
+            ],
+          ),
+        ),
       ),
-      child: Row(
-        children: <Widget>[
-          if (Navigator.of(context).canPop()) ...<Widget>[
-            GalleryBackButton(theme: widget.theme),
-            const SizedBox(width: 8),
-          ],
-          Expanded(
-            child: Column(
+    );
+  }
+
+  Widget _buildSimpleConnectionAndProgressCard() {
+    final bool isPaired = widget.store.isPaired;
+    final bool liveConnected = widget.store.hasLiveConnectedPeer;
+    final int pendingOps = widget.store.pendingOfflineOpCount;
+    final CoupleMember? partner = widget.store.space.partner;
+    final String myName = widget.store.space.me?.displayName.trim() ?? '我';
+    final String rawPartnerName = partner?.displayName.trim() ?? '';
+    final String partnerName =
+        (rawPartnerName.isEmpty ||
+            (rawPartnerName == '我' && (myName.isEmpty || myName == '我')))
+        ? 'Ta'
+        : rawPartnerName;
+
+    Widget buildCard(CoupleSyncProgress? progress) {
+      final bool isBackfilling =
+          progress != null &&
+          (progress.isSyncing ||
+              (progress.totalCount > 0 &&
+                  progress.syncedCount < progress.totalCount));
+      final String title;
+      final String subtitle;
+      if (!isPaired) {
+        title = '尚未连线伴侣';
+        subtitle = '单人状态下纯离线运行，配对后连上同一 Wi-Fi 自动加密同步。';
+      } else if (isBackfilling) {
+        title =
+            '正在同步相册与照片 ${progress.syncedCount} / ${progress.totalCount} 张';
+        subtitle = progress.statusText.isNotEmpty
+            ? progress.statusText
+            : '端到端加密传输中，保持同一 Wi-Fi 即可';
+      } else if (liveConnected) {
+        title = '已连线 $partnerName';
+        subtitle = progress != null && progress.totalCount > 0
+            ? '已同步 ${progress.syncedCount} 张照片 · 双端实时保持最新'
+            : (pendingOps > 0
+                  ? '正在加密同步 $pendingOps 项变更'
+                  : '局域网通道畅通 · 照片、红心与留言自动同步');
+      } else if (widget.store.space.transportKind == SyncTransportKind.webdav) {
+        title = '网盘加密同步已就绪';
+        subtitle = pendingOps > 0 ? '待同步 $pendingOps 项，点击立即同步' : '已配置加密网盘异地互传';
+      } else if (widget.store.space.transportKind == SyncTransportKind.cloud) {
+        title = '云端加密中继已就绪';
+        subtitle = pendingOps > 0 ? '待同步 $pendingOps 项，点击立即同步' : '异地实时加密同步中';
+      } else {
+        title = '等待连接同一 Wi-Fi';
+        subtitle = pendingOps > 0
+            ? '有 $pendingOps 项待同步，两台设备连同一 Wi-Fi 后自动互传'
+            : '两台设备连上同一个 Wi-Fi（或手机热点）就会自动连线同步';
+      }
+
+      return OpticalSurfaceCard(
+        key: const Key('sync_simple_connection_card'),
+        theme: widget.theme,
+        padding: const EdgeInsets.all(18),
+        child: Column(
+          crossAxisAlignment: CrossAxisAlignment.stretch,
+          children: <Widget>[
+            Row(
               crossAxisAlignment: CrossAxisAlignment.start,
               children: <Widget>[
-                Text(
-                  '同步与流量审计',
-                  maxLines: 1,
-                  overflow: TextOverflow.ellipsis,
-                  style: ThemeTypography.titleStyle(
-                    color: widget.theme.textPrimary,
-                    fontSize: 21,
+                Container(
+                  width: 40,
+                  height: 40,
+                  decoration: BoxDecoration(
+                    shape: BoxShape.circle,
+                    color: (liveConnected || isBackfilling)
+                        ? widget.theme.successColor.withValues(alpha: 0.14)
+                        : widget.theme.surfaceSecondary,
+                  ),
+                  child: Icon(
+                    !isPaired
+                        ? Icons.wifi_off_rounded
+                        : (isBackfilling
+                              ? Icons.sync_rounded
+                              : (liveConnected
+                                    ? Icons.wifi_tethering_rounded
+                                    : Icons.wifi_find_rounded)),
+                    size: 20,
+                    color: (liveConnected || isBackfilling)
+                        ? widget.theme.successColor
+                        : widget.theme.textSecondary,
                   ),
                 ),
-                Text(
-                  '全链路 E2EE 零知识加密 · 暗室物理硬隔离',
-                  maxLines: 1,
-                  overflow: TextOverflow.ellipsis,
-                  style: ThemeTypography.editorialCaptionStyle(
-                    color: widget.theme.textSecondary,
-                    fontSize: 12,
+                const SizedBox(width: 12),
+                Expanded(
+                  child: Column(
+                    crossAxisAlignment: CrossAxisAlignment.start,
+                    children: <Widget>[
+                      Text(
+                        title,
+                        key: const Key('sync_simple_status_title'),
+                        style: ThemeTypography.sectionHeadingStyle(
+                          color: widget.theme.textPrimary,
+                          fontSize: 16,
+                        ),
+                      ),
+                      const SizedBox(height: 3),
+                      Text(
+                        subtitle,
+                        style: ThemeTypography.editorialCaptionStyle(
+                          color: widget.theme.textSecondary,
+                          fontSize: 12,
+                          height: 1.45,
+                        ),
+                      ),
+                    ],
                   ),
                 ),
               ],
             ),
+            if (isBackfilling && progress.totalCount > 0) ...<Widget>[
+              const SizedBox(height: 12),
+              ClipRRect(
+                borderRadius: BorderRadius.circular(999),
+                child: SizedBox(
+                  height: 6,
+                  child: Stack(
+                    fit: StackFit.expand,
+                    children: <Widget>[
+                      ColoredBox(
+                        color: widget.theme.cardBorderColor.withValues(
+                          alpha: 0.45,
+                        ),
+                      ),
+                      FractionallySizedBox(
+                        alignment: Alignment.centerLeft,
+                        widthFactor: (progress.syncedCount / progress.totalCount)
+                            .clamp(0.05, 1.0),
+                        child: ColoredBox(color: widget.theme.successColor),
+                      ),
+                    ],
+                  ),
+                ),
+              ),
+            ],
+            if (isPaired) ...<Widget>[
+              const SizedBox(height: 14),
+              LayoutBuilder(
+                builder: (ctx, btnConstraints) {
+                  final double scale = MediaQuery.textScalerOf(ctx).scale(1.0);
+                  final bool stackBtns =
+                      btnConstraints.maxWidth < 290 || scale >= 1.25;
+                  final Widget syncBtn = _SyncSubmitButton(
+                    key: const Key('sync_simple_sync_now_btn'),
+                    theme: widget.theme,
+                    label: _syncingNow ? '正在同步…' : '立即同步',
+                    icon: Icons.sync_rounded,
+                    onTap: _isChannelBusy ? null : _handleSyncNow,
+                  );
+                  final Widget scanLanBtn = _SyncSubmitButton(
+                    key: const Key('scan_lan_qr_btn'),
+                    theme: widget.theme,
+                    label: '扫码直连伴侣',
+                    icon: Icons.qr_code_scanner_rounded,
+                    secondary: true,
+                    onTap: (_scanningLanQr || _isChannelBusy)
+                        ? null
+                        : _handleScanPartnerLanQr,
+                  );
+                  if (stackBtns) {
+                    return Column(
+                      crossAxisAlignment: CrossAxisAlignment.stretch,
+                      children: <Widget>[
+                        syncBtn,
+                        const SizedBox(height: 8),
+                        scanLanBtn,
+                      ],
+                    );
+                  }
+                  return Row(
+                    children: <Widget>[
+                      Expanded(child: syncBtn),
+                      const SizedBox(width: 10),
+                      Expanded(child: scanLanBtn),
+                    ],
+                  );
+                },
+              ),
+            ],
+          ],
+        ),
+      );
+    }
+
+    final bridge = widget.coupleLibraryBridge;
+    if (bridge == null) {
+      return buildCard(null);
+    }
+    return ValueListenableBuilder<CoupleSyncProgress>(
+      valueListenable: bridge.syncProgressListenable,
+      builder: (context, progress, _) => buildCard(progress),
+    );
+  }
+
+  Widget _buildAddMyDeviceCard() {
+    if (!widget.store.isPaired) return const SizedBox.shrink();
+    final VoidCallback? action =
+        widget.onAddMyDevice ?? widget.onOpenPairingHub;
+    if (action == null) return const SizedBox.shrink();
+    return OpticalSurfaceCard(
+      key: const Key('sync_center_add_device_card'),
+      theme: widget.theme,
+      padding: const EdgeInsets.all(16),
+      child: LayoutBuilder(
+        builder: (ctx, constraints) {
+          final double scale = MediaQuery.textScalerOf(ctx).scale(1.0);
+          final bool stack = constraints.maxWidth < 310 || scale >= 1.25;
+          final Widget info = Row(
+            children: <Widget>[
+              Container(
+                width: 36,
+                height: 36,
+                decoration: BoxDecoration(
+                  shape: BoxShape.circle,
+                  color: widget.theme.accentSoft,
+                ),
+                child: Icon(
+                  Icons.tablet_mac_rounded,
+                  size: 18,
+                  color: widget.theme.accent,
+                ),
+              ),
+              const SizedBox(width: 10),
+              Expanded(
+                child: Column(
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  children: <Widget>[
+                    Text(
+                      '添加我的另一台设备（如平板）',
+                      maxLines: 2,
+                      overflow: TextOverflow.ellipsis,
+                      style: ThemeTypography.sectionHeadingStyle(
+                        color: widget.theme.textPrimary,
+                        fontSize: 14.6,
+                      ),
+                    ),
+                    const SizedBox(height: 2),
+                    Text(
+                      '手机和平板共享同一份双人相册与收藏',
+                      maxLines: 2,
+                      overflow: TextOverflow.ellipsis,
+                      style: ThemeTypography.editorialCaptionStyle(
+                        color: widget.theme.textSecondary,
+                        fontSize: 11.6,
+                      ),
+                    ),
+                  ],
+                ),
+              ),
+            ],
+          );
+          final Widget btn = Semantics(
+            button: true,
+            label: '添加我的另一台设备',
+            child: SpringPressable(
+              key: const Key('sync_center_add_device_btn'),
+              onTap: action,
+              borderRadius: 999,
+              child: Container(
+                constraints: const BoxConstraints(minHeight: 44),
+                alignment: Alignment.center,
+                padding: const EdgeInsets.symmetric(
+                  horizontal: 14,
+                  vertical: 9,
+                ),
+                decoration: BoxDecoration(
+                  color: widget.theme.surfaceSecondary,
+                  borderRadius: BorderRadius.circular(999),
+                  border: Border.all(
+                    color: widget.theme.cardBorderColor,
+                    width: 0.6,
+                  ),
+                ),
+                child: Text(
+                  '去添加',
+                  maxLines: 1,
+                  overflow: TextOverflow.ellipsis,
+                  style: ThemeTypography.editorialCaptionStyle(
+                    color: widget.theme.textPrimary,
+                    fontSize: 12,
+                    fontWeight: FontWeight.w600,
+                  ),
+                ),
+              ),
+            ),
+          );
+          if (stack) {
+            return Column(
+              crossAxisAlignment: CrossAxisAlignment.stretch,
+              children: <Widget>[info, const SizedBox(height: 10), btn],
+            );
+          }
+          return Row(
+            children: <Widget>[
+              Expanded(child: info),
+              const SizedBox(width: 10),
+              btn,
+            ],
+          );
+        },
+      ),
+    );
+  }
+
+  Widget _buildAdvancedSectionCard() {
+    final bool reduceMotion = AppMotion.reduceMotionOf(context);
+    final Widget expandedContent = _advancedExpanded
+        ? Padding(
+            key: const Key('sync_advanced_section_panel'),
+            padding: const EdgeInsets.only(top: 14),
+            child: Column(
+              crossAxisAlignment: CrossAxisAlignment.stretch,
+              children: <Widget>[
+                _buildSixStatusMatrixCard(),
+                const SizedBox(height: 14),
+                _buildTransportConfigCard(),
+                const SizedBox(height: 14),
+                _buildTrafficAuditCard(),
+                const SizedBox(height: 14),
+                _buildCheckpointAndConsistencyCard(),
+              ],
+            ),
+          )
+        : const SizedBox.shrink();
+
+    return OpticalSurfaceCard(
+      key: const Key('sync_advanced_section_card'),
+      theme: widget.theme,
+      padding: const EdgeInsets.all(16),
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.stretch,
+        children: <Widget>[
+          Semantics(
+            button: true,
+            toggled: _advancedExpanded,
+            label: '高级同步与安全审计，包含自定义网盘、云中继、IP 端口、实时流量审计与一致性自检',
+            child: SpringPressable(
+              key: const Key('sync_advanced_section_toggle'),
+              onTap: () {
+                unawaited(HapticsService.instance.trigger(HapticCue.lightTap));
+                setState(() => _advancedExpanded = !_advancedExpanded);
+              },
+              borderRadius: 14,
+              child: Container(
+                constraints: const BoxConstraints(minHeight: 46),
+                padding: const EdgeInsets.symmetric(vertical: 4),
+                child: Row(
+                  children: <Widget>[
+                    Container(
+                      width: 34,
+                      height: 34,
+                      decoration: BoxDecoration(
+                        shape: BoxShape.circle,
+                        color: widget.theme.surfaceSecondary,
+                      ),
+                      child: Icon(
+                        Icons.tune_rounded,
+                        size: 17,
+                        color: widget.theme.accent,
+                      ),
+                    ),
+                    const SizedBox(width: 10),
+                    Expanded(
+                      child: Column(
+                        crossAxisAlignment: CrossAxisAlignment.start,
+                        children: <Widget>[
+                          Text(
+                            '高级同步与安全审计',
+                            maxLines: 1,
+                            overflow: TextOverflow.ellipsis,
+                            style: ThemeTypography.sectionHeadingStyle(
+                              color: widget.theme.textPrimary,
+                              fontSize: 15,
+                            ),
+                          ),
+                          const SizedBox(height: 2),
+                          Text(
+                            '自定义网盘 (WebDAV) · 云中继 · IP/端口 · 流量审计与自检',
+                            maxLines: 2,
+                            overflow: TextOverflow.ellipsis,
+                            style: ThemeTypography.editorialCaptionStyle(
+                              color: widget.theme.textSecondary,
+                              fontSize: 11.4,
+                            ),
+                          ),
+                        ],
+                      ),
+                    ),
+                    const SizedBox(width: 6),
+                    Icon(
+                      _advancedExpanded
+                          ? Icons.keyboard_arrow_up_rounded
+                          : Icons.keyboard_arrow_down_rounded,
+                      size: 20,
+                      color: widget.theme.textSecondary,
+                    ),
+                  ],
+                ),
+              ),
+            ),
           ),
-          const SizedBox(width: 8),
-          _buildSyncNowPill(fontSize: 12),
+          if (reduceMotion)
+            expandedContent
+          else
+            AnimatedSize(
+              duration: AppMotion.quickSwitch,
+              curve: AppMotion.switchCurve,
+              alignment: Alignment.topCenter,
+              child: expandedContent,
+            ),
         ],
       ),
     );
   }
 
   Widget _buildPhoneSingleColumn(AppWindowSpec spec) {
-    final double maxW = spec.isPhoneLandscape ? 560.0 : spec.contentMaxWidth;
+    final double maxW = widget.embedded
+        ? double.infinity
+        : (spec.isPhoneLandscape
+              ? math.min(720.0, spec.contentMaxWidth)
+              : spec.contentMaxWidth);
     final RemoteUnbindSignal? unverifiedSignal =
         widget.store.isPaired ? widget.store.unverifiedRemoteUnbindSignal : null;
     return SingleChildScrollView(
@@ -1256,9 +1702,7 @@ class _CoupleSyncCenterPageState extends State<CoupleSyncCenterPage> {
             ),
       child: Center(
         child: ConstrainedBox(
-          constraints: BoxConstraints(
-            maxWidth: widget.embedded ? double.infinity : maxW,
-          ),
+          constraints: BoxConstraints(maxWidth: maxW),
           child: Column(
             crossAxisAlignment: CrossAxisAlignment.stretch,
             children: <Widget>[
@@ -1277,15 +1721,17 @@ class _CoupleSyncCenterPageState extends State<CoupleSyncCenterPage> {
                 _buildSoloZeroNetworkBanner(),
                 const SizedBox(height: 14),
               ],
-              _buildSixStatusMatrixCard(),
-              const SizedBox(height: 16),
-              _buildTransportConfigCard(),
-              const SizedBox(height: 16),
+              _buildSimpleConnectionAndProgressCard(),
+              const SizedBox(height: 14),
               _buildBandwidthPolicyCard(),
-              const SizedBox(height: 16),
-              _buildTrafficAuditCard(),
-              const SizedBox(height: 16),
-              _buildCheckpointAndConsistencyCard(),
+              if (widget.store.isPaired &&
+                  (widget.onAddMyDevice != null ||
+                      widget.onOpenPairingHub != null)) ...<Widget>[
+                const SizedBox(height: 14),
+                _buildAddMyDeviceCard(),
+              ],
+              const SizedBox(height: 14),
+              _buildAdvancedSectionCard(),
             ],
           ),
         ),
@@ -1296,72 +1742,88 @@ class _CoupleSyncCenterPageState extends State<CoupleSyncCenterPage> {
   Widget _buildTabletTwoPane(AppWindowSpec spec) {
     final RemoteUnbindSignal? unverifiedSignal =
         widget.store.isPaired ? widget.store.unverifiedRemoteUnbindSignal : null;
-    return Padding(
-      key: const Key('sync_center_tablet_two_pane'),
-      padding: widget.embedded
-          ? const EdgeInsets.fromLTRB(0, 0, 0, 10)
-          : EdgeInsets.fromLTRB(
-              spec.horizontalPadding,
-              8,
-              spec.horizontalPadding,
-              24,
-            ),
-      child: Row(
-        crossAxisAlignment: CrossAxisAlignment.start,
-        children: <Widget>[
-          Expanded(
-            flex: 46,
-            child: KeyedSubtree(
-              key: widget.embedded ? null : const Key('split_left_pane_top'),
-              child: SingleChildScrollView(
-                key: const PageStorageKey<String>('sync_center_left_scroll'),
-                child: Column(
-                  crossAxisAlignment: CrossAxisAlignment.stretch,
-                  children: <Widget>[
-                    if (unverifiedSignal != null) ...<Widget>[
-                      _buildUnverifiedRemoteUnbindBanner(unverifiedSignal),
-                      const SizedBox(height: 14),
-                    ],
-                    if (widget.store.hasUnreadPartnerUnboundNotice &&
-                        widget.store.partnerUnboundNotice != null) ...<Widget>[
-                      _buildPartnerUnboundNoticeCard(
-                        widget.store.partnerUnboundNotice!,
-                      ),
-                      const SizedBox(height: 14),
-                    ],
-                    if (widget.store.isSoloOffline) ...<Widget>[
-                      _buildSoloZeroNetworkBanner(),
-                      const SizedBox(height: 14),
-                    ],
-                    _buildSixStatusMatrixCard(),
-                    const SizedBox(height: 16),
-                    _buildBandwidthPolicyCard(),
-                    const SizedBox(height: 16),
-                    _buildCheckpointAndConsistencyCard(),
-                  ],
+    return Center(
+      child: ConstrainedBox(
+        constraints: BoxConstraints(
+          maxWidth: widget.embedded ? double.infinity : spec.contentMaxWidth,
+        ),
+        child: Padding(
+          key: const Key('sync_center_tablet_two_pane'),
+          padding: widget.embedded
+              ? const EdgeInsets.fromLTRB(0, 0, 0, 10)
+              : EdgeInsets.fromLTRB(
+                  spec.horizontalPadding,
+                  8,
+                  spec.horizontalPadding,
+                  24,
+                ),
+          child: Row(
+            crossAxisAlignment: CrossAxisAlignment.start,
+            children: <Widget>[
+              Expanded(
+                flex: 48,
+                child: KeyedSubtree(
+                  key: widget.embedded
+                      ? null
+                      : const Key('split_left_pane_top'),
+                  child: SingleChildScrollView(
+                    key: const PageStorageKey<String>(
+                      'sync_center_left_scroll',
+                    ),
+                    child: Column(
+                      crossAxisAlignment: CrossAxisAlignment.stretch,
+                      children: <Widget>[
+                        if (unverifiedSignal != null) ...<Widget>[
+                          _buildUnverifiedRemoteUnbindBanner(unverifiedSignal),
+                          const SizedBox(height: 14),
+                        ],
+                        if (widget.store.hasUnreadPartnerUnboundNotice &&
+                            widget.store.partnerUnboundNotice !=
+                                null) ...<Widget>[
+                          _buildPartnerUnboundNoticeCard(
+                            widget.store.partnerUnboundNotice!,
+                          ),
+                          const SizedBox(height: 14),
+                        ],
+                        if (widget.store.isSoloOffline) ...<Widget>[
+                          _buildSoloZeroNetworkBanner(),
+                          const SizedBox(height: 14),
+                        ],
+                        _buildSimpleConnectionAndProgressCard(),
+                        const SizedBox(height: 14),
+                        _buildBandwidthPolicyCard(),
+                        if (widget.store.isPaired &&
+                            (widget.onAddMyDevice != null ||
+                                widget.onOpenPairingHub != null)) ...<Widget>[
+                          const SizedBox(height: 14),
+                          _buildAddMyDeviceCard(),
+                        ],
+                      ],
+                    ),
+                  ),
                 ),
               ),
-            ),
-          ),
-          const SizedBox(width: 16),
-          Expanded(
-            flex: 54,
-            child: KeyedSubtree(
-              key: widget.embedded ? null : const Key('split_right_pane_top'),
-              child: SingleChildScrollView(
-                key: const PageStorageKey<String>('sync_center_right_scroll'),
-                child: Column(
-                  crossAxisAlignment: CrossAxisAlignment.stretch,
-                  children: <Widget>[
-                    _buildTransportConfigCard(),
-                    const SizedBox(height: 16),
-                    _buildTrafficAuditCard(),
-                  ],
+              const SizedBox(width: 16),
+              Expanded(
+                flex: 52,
+                child: KeyedSubtree(
+                  key: widget.embedded
+                      ? null
+                      : const Key('split_right_pane_top'),
+                  child: SingleChildScrollView(
+                    key: const PageStorageKey<String>(
+                      'sync_center_right_scroll',
+                    ),
+                    child: Column(
+                      crossAxisAlignment: CrossAxisAlignment.stretch,
+                      children: <Widget>[_buildAdvancedSectionCard()],
+                    ),
+                  ),
                 ),
               ),
-            ),
+            ],
           ),
-        ],
+        ),
       ),
     );
   }
@@ -1744,8 +2206,8 @@ class _CoupleSyncCenterPageState extends State<CoupleSyncCenterPage> {
       ),
       (
         status: CoupleSyncStatus.cloudRealtime,
-        title: 'CloudSync 上云',
-        subtitle: '商业实时中继',
+        title: '云中继实时',
+        subtitle: '异地加密中继',
         icon: Icons.bolt_rounded,
       ),
       (
@@ -1753,12 +2215,6 @@ class _CoupleSyncCenterPageState extends State<CoupleSyncCenterPage> {
         title: '离线待发队列',
         subtitle: '积压 ${widget.store.pendingOfflineOpCount} 项',
         icon: Icons.outbox_rounded,
-      ),
-      (
-        status: CoupleSyncStatus.attentionNeeded,
-        title: '需要处理',
-        subtitle: widget.store.attentionReason != null ? '存在待核实告警' : '凭据与安全正常',
-        icon: Icons.gpp_maybe_outlined,
       ),
     ];
 
@@ -1974,19 +2430,19 @@ class _CoupleSyncCenterPageState extends State<CoupleSyncCenterPage> {
                 child: _TabPill(
                   key: const Key('transport_tab_lan'),
                   theme: widget.theme,
-                  label: '局域网直连',
+                  label: '局域网',
                   selected: _activeTab == _SyncChannelTab.lan,
                   onTap: _isChannelBusy
                       ? null
                       : () => setState(() => _activeTab = _SyncChannelTab.lan),
                 ),
               ),
-              const SizedBox(width: 8),
+              const SizedBox(width: 6),
               Expanded(
                 child: _TabPill(
                   key: const Key('transport_tab_webdav'),
                   theme: widget.theme,
-                  label: 'WebDAV 免费',
+                  label: 'WebDAV',
                   selected: _activeTab == _SyncChannelTab.webdav,
                   onTap: _isChannelBusy
                       ? null
@@ -1994,12 +2450,12 @@ class _CoupleSyncCenterPageState extends State<CoupleSyncCenterPage> {
                             setState(() => _activeTab = _SyncChannelTab.webdav),
                 ),
               ),
-              const SizedBox(width: 8),
+              const SizedBox(width: 6),
               Expanded(
                 child: _TabPill(
                   key: const Key('transport_tab_cloud'),
                   theme: widget.theme,
-                  label: 'CloudSync',
+                  label: '云中继',
                   selected: _activeTab == _SyncChannelTab.cloud,
                   onTap: _isChannelBusy
                       ? null
@@ -2523,75 +2979,73 @@ class _CoupleSyncCenterPageState extends State<CoupleSyncCenterPage> {
           child: Column(
             crossAxisAlignment: CrossAxisAlignment.stretch,
             children: <Widget>[
-              Row(
+              Wrap(
+                spacing: 8,
+                runSpacing: 8,
+                alignment: WrapAlignment.spaceBetween,
+                crossAxisAlignment: WrapCrossAlignment.center,
                 children: <Widget>[
-                  Expanded(
-                    child: Text(
-                      '连接伴侣目标地址',
-                      maxLines: 1,
-                      overflow: TextOverflow.ellipsis,
-                      style: ThemeTypography.sectionHeadingStyle(
-                        color: widget.theme.textPrimary,
-                        fontSize: 14.2,
-                      ),
+                  Text(
+                    '连接伴侣目标地址',
+                    maxLines: 1,
+                    overflow: TextOverflow.ellipsis,
+                    style: ThemeTypography.sectionHeadingStyle(
+                      color: widget.theme.textPrimary,
+                      fontSize: 14.2,
                     ),
                   ),
-                  const SizedBox(width: 8),
-                  Flexible(
-                    flex: 0,
-                    child: Semantics(
-                      button: true,
-                      enabled: !_scanningLanQr && !_isChannelBusy,
-                      label: '扫描伴侣局域网连接二维码',
-                      child: SpringPressable(
-                        key: const Key('scan_lan_qr_btn'),
-                        onTap: (_scanningLanQr || _isChannelBusy)
-                            ? null
-                            : _handleScanPartnerLanQr,
-                        borderRadius: 999,
-                        child: Container(
-                          constraints: const BoxConstraints(minHeight: 44),
-                          padding: const EdgeInsets.symmetric(
-                            horizontal: 11,
-                            vertical: 9,
+                  Semantics(
+                    button: true,
+                    enabled: !_scanningLanQr && !_isChannelBusy,
+                    label: '扫描伴侣局域网连接二维码',
+                    child: SpringPressable(
+                      key: const Key('advanced_scan_lan_qr_btn'),
+                      onTap: (_scanningLanQr || _isChannelBusy)
+                          ? null
+                          : _handleScanPartnerLanQr,
+                      borderRadius: 999,
+                      child: Container(
+                        constraints: const BoxConstraints(minHeight: 44),
+                        padding: const EdgeInsets.symmetric(
+                          horizontal: 11,
+                          vertical: 9,
+                        ),
+                        decoration: BoxDecoration(
+                          color: widget.theme.accentSoft.withValues(
+                            alpha: (_scanningLanQr || _isChannelBusy)
+                                ? 0.55
+                                : 1.0,
                           ),
-                          decoration: BoxDecoration(
-                            color: widget.theme.accentSoft.withValues(
-                              alpha: (_scanningLanQr || _isChannelBusy)
-                                  ? 0.55
-                                  : 1.0,
+                          borderRadius: BorderRadius.circular(999),
+                          border: Border.all(
+                            color: widget.theme.accent.withValues(
+                              alpha: 0.35,
                             ),
-                            borderRadius: BorderRadius.circular(999),
-                            border: Border.all(
-                              color: widget.theme.accent.withValues(
-                                alpha: 0.35,
-                              ),
-                              width: 0.6,
-                            ),
+                            width: 0.6,
                           ),
-                          child: Row(
-                            mainAxisSize: MainAxisSize.min,
-                            children: <Widget>[
-                              Icon(
-                                Icons.qr_code_scanner_rounded,
-                                size: 14,
-                                color: widget.theme.accent,
-                              ),
-                              const SizedBox(width: 5),
-                              Flexible(
-                                child: Text(
-                                  '扫伴侣局域网码',
-                                  maxLines: 1,
-                                  overflow: TextOverflow.ellipsis,
-                                  style: ThemeTypography.editorialCaptionStyle(
-                                    color: widget.theme.accent,
-                                    fontSize: 11.6,
-                                    fontWeight: FontWeight.w600,
-                                  ),
+                        ),
+                        child: Row(
+                          mainAxisSize: MainAxisSize.min,
+                          children: <Widget>[
+                            Icon(
+                              Icons.qr_code_scanner_rounded,
+                              size: 14,
+                              color: widget.theme.accent,
+                            ),
+                            const SizedBox(width: 5),
+                            Flexible(
+                              child: Text(
+                                '扫伴侣局域网码',
+                                maxLines: 1,
+                                overflow: TextOverflow.ellipsis,
+                                style: ThemeTypography.editorialCaptionStyle(
+                                  color: widget.theme.accent,
+                                  fontSize: 11.6,
+                                  fontWeight: FontWeight.w600,
                                 ),
                               ),
-                            ],
-                          ),
+                            ),
+                          ],
                         ),
                       ),
                     ),
@@ -2981,7 +3435,7 @@ class _CoupleSyncCenterPageState extends State<CoupleSyncCenterPage> {
         crossAxisAlignment: CrossAxisAlignment.start,
         children: <Widget>[
           Text(
-            '3 档省流同步策略',
+            '照片同步画质与省流开关',
             style: ThemeTypography.sectionHeadingStyle(
               color: widget.theme.textPrimary,
               fontSize: 16,
@@ -3054,21 +3508,21 @@ class _CoupleSyncCenterPageState extends State<CoupleSyncCenterPage> {
                 child: Column(
                   crossAxisAlignment: CrossAxisAlignment.start,
                   children: <Widget>[
-                    Row(
+                    Wrap(
+                      spacing: 6,
+                      runSpacing: 4,
+                      crossAxisAlignment: WrapCrossAlignment.center,
                       children: <Widget>[
-                        Flexible(
-                          child: Text(
-                            item.title,
-                            maxLines: 1,
-                            overflow: TextOverflow.ellipsis,
-                            style: ThemeTypography.bodyStyle(
-                              color: widget.theme.textPrimary,
-                              fontSize: 13.8,
-                              fontWeight: FontWeight.w600,
-                            ),
+                        Text(
+                          item.title,
+                          maxLines: 2,
+                          overflow: TextOverflow.ellipsis,
+                          style: ThemeTypography.bodyStyle(
+                            color: widget.theme.textPrimary,
+                            fontSize: 13.8,
+                            fontWeight: FontWeight.w600,
                           ),
                         ),
-                        const SizedBox(width: 6),
                         Container(
                           padding: const EdgeInsets.symmetric(
                             horizontal: 7,
@@ -3369,15 +3823,14 @@ class _CoupleSyncCenterPageState extends State<CoupleSyncCenterPage> {
                   value: '${engine.compactedOpCount}',
                 ),
               ),
-              const SizedBox(width: 8),
-              Expanded(
-                child: _TrafficStatPill(
-                  theme: widget.theme,
-                  label: '确定性指纹',
-                  value: shortDigest,
-                ),
-              ),
             ],
+          ),
+          const SizedBox(height: 8),
+          _TrafficStatPill(
+            key: const Key('deterministic_digest_pill'),
+            theme: widget.theme,
+            label: '确定性指纹',
+            value: shortDigest,
           ),
           if (_lastConsistencyReport != null) ...<Widget>[
             const SizedBox(height: 10),
@@ -3398,29 +3851,44 @@ class _CoupleSyncCenterPageState extends State<CoupleSyncCenterPage> {
             ),
           ],
           const SizedBox(height: 12),
-          Row(
-            children: <Widget>[
-              Expanded(
-                child: _SyncSubmitButton(
-                  key: const Key('compact_checkpoint_btn'),
-                  theme: widget.theme,
-                  label: '检查点压缩',
-                  icon: Icons.compress_rounded,
-                  secondary: true,
-                  onTap: _handleCompactCheckpoint,
-                ),
-              ),
-              const SizedBox(width: 10),
-              Expanded(
-                child: _SyncSubmitButton(
-                  key: const Key('consistency_self_check_btn'),
-                  theme: widget.theme,
-                  label: '一致性自检',
-                  icon: Icons.fact_check_outlined,
-                  onTap: _handleConsistencyCheck,
-                ),
-              ),
-            ],
+          LayoutBuilder(
+            builder: (ctx, btnConstraints) {
+              final double scale = MediaQuery.textScalerOf(ctx).scale(1.0);
+              final bool stackBtns =
+                  btnConstraints.maxWidth < 280 || scale >= 1.25;
+              final Widget compactBtn = _SyncSubmitButton(
+                key: const Key('compact_checkpoint_btn'),
+                theme: widget.theme,
+                label: '检查点压缩',
+                icon: Icons.compress_rounded,
+                secondary: true,
+                onTap: _handleCompactCheckpoint,
+              );
+              final Widget checkBtn = _SyncSubmitButton(
+                key: const Key('consistency_self_check_btn'),
+                theme: widget.theme,
+                label: '一致性自检',
+                icon: Icons.fact_check_outlined,
+                onTap: _handleConsistencyCheck,
+              );
+              if (stackBtns) {
+                return Column(
+                  crossAxisAlignment: CrossAxisAlignment.stretch,
+                  children: <Widget>[
+                    compactBtn,
+                    const SizedBox(height: 8),
+                    checkBtn,
+                  ],
+                );
+              }
+              return Row(
+                children: <Widget>[
+                  Expanded(child: compactBtn),
+                  const SizedBox(width: 10),
+                  Expanded(child: checkBtn),
+                ],
+              );
+            },
           ),
         ],
       ),
@@ -3436,21 +3904,21 @@ class _CoupleSyncCenterPageState extends State<CoupleSyncCenterPage> {
       fillColor: widget.theme.surfaceSecondary.withValues(alpha: 0.45),
       contentPadding: const EdgeInsets.symmetric(horizontal: 12, vertical: 11),
       border: OutlineInputBorder(
-        borderRadius: BorderRadius.circular(12),
+        borderRadius: BorderRadius.circular(14),
         borderSide: BorderSide(
           color: widget.theme.cardBorderColor,
           width: 0.6,
         ),
       ),
       enabledBorder: OutlineInputBorder(
-        borderRadius: BorderRadius.circular(12),
+        borderRadius: BorderRadius.circular(14),
         borderSide: BorderSide(
           color: widget.theme.cardBorderColor,
           width: 0.6,
         ),
       ),
       focusedBorder: OutlineInputBorder(
-        borderRadius: BorderRadius.circular(12),
+        borderRadius: BorderRadius.circular(14),
         borderSide: BorderSide(color: widget.theme.accent, width: 1.0),
       ),
     );
@@ -3485,7 +3953,7 @@ class _TabPill extends StatelessWidget {
         child: Container(
           constraints: const BoxConstraints(minHeight: 44),
           alignment: Alignment.center,
-          padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 9),
+          padding: const EdgeInsets.symmetric(horizontal: 4, vertical: 9),
           decoration: BoxDecoration(
             color: selected
                 ? theme.controlActiveBg.withValues(alpha: enabled ? 1.0 : 0.55)
@@ -3637,33 +4105,42 @@ class _MiniChannelCounter extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
-    return Container(
-      padding: const EdgeInsets.symmetric(horizontal: 9, vertical: 5),
-      decoration: BoxDecoration(
-        color: theme.cardSurfaceBg,
-        borderRadius: BorderRadius.circular(999),
-        border: Border.all(color: theme.cardBorderColor, width: 0.6),
-      ),
-      child: Row(
-        mainAxisSize: MainAxisSize.min,
-        children: <Widget>[
-          Text(
-            label,
-            style: ThemeTypography.editorialCaptionStyle(
-              color: theme.textSecondary,
-              fontSize: 11,
+    return MediaQuery.withClampedTextScaling(
+      maxScaleFactor: 1.25,
+      child: Container(
+        padding: const EdgeInsets.symmetric(horizontal: 9, vertical: 5),
+        decoration: BoxDecoration(
+          color: theme.cardSurfaceBg,
+          borderRadius: BorderRadius.circular(999),
+          border: Border.all(color: theme.cardBorderColor, width: 0.6),
+        ),
+        child: Row(
+          mainAxisSize: MainAxisSize.min,
+          children: <Widget>[
+            Flexible(
+              child: Text(
+                label,
+                maxLines: 1,
+                overflow: TextOverflow.ellipsis,
+                style: ThemeTypography.editorialCaptionStyle(
+                  color: theme.textSecondary,
+                  fontSize: 11,
+                ),
+              ),
             ),
-          ),
-          const SizedBox(width: 6),
-          Text(
-            bytesText,
-            style: ThemeTypography.monoMetaStyle(
-              color: theme.textPrimary,
-              fontSize: 11.2,
-              fontWeight: FontWeight.w600,
+            const SizedBox(width: 6),
+            Text(
+              bytesText,
+              maxLines: 1,
+              softWrap: false,
+              style: ThemeTypography.monoMetaStyle(
+                color: theme.textPrimary,
+                fontSize: 11.2,
+                fontWeight: FontWeight.w600,
+              ),
             ),
-          ),
-        ],
+          ],
+        ),
       ),
     );
   }

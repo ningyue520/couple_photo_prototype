@@ -1,3 +1,5 @@
+import 'dart:math' as math;
+
 import 'package:material_ui/material_ui.dart';
 
 import '../data/offline_geo_catalog.dart';
@@ -5,8 +7,10 @@ import '../models/album_model.dart';
 import '../services/album_library_store.dart';
 import '../services/haptics_service.dart';
 import '../theme/app_theme.dart';
+import '../theme/app_window_spec.dart';
 import '../theme/theme_typography.dart';
 import '../utils/image_providers.dart';
+import 'app_responsive_stage.dart';
 import 'optical_surface_card.dart';
 import 'spring_pressable.dart';
 
@@ -304,9 +308,20 @@ class TimelineMonthGalleryView extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
-    final screenWidth = MediaQuery.sizeOf(context).width;
+    final spec = AppWindowSpec.of(context);
+    final screenWidth = spec.width;
     final dpr = MediaQuery.devicePixelRatioOf(context);
     final bool narrow = screenWidth <= 345;
+    final bool compactLandscape =
+        spec.isPhoneLandscape || (spec.isCompactHeight && screenWidth >= 560.0);
+    final int monthPhotoCols = compactLandscape
+        ? spec.gridColumnsForWidth(
+            screenWidth - 32.0,
+            targetTileWidth: 124.0,
+            minCols: 5,
+            maxCols: 6,
+          )
+        : 4;
 
     return NotificationListener<ScrollUpdateNotification>(
       onNotification: (n) {
@@ -332,9 +347,9 @@ class TimelineMonthGalleryView extends StatelessWidget {
                 child: Padding(
                   padding: EdgeInsets.fromLTRB(
                     narrow ? 16 : 20,
-                    16,
+                    compactLandscape ? 10 : 16,
                     narrow ? 16 : 20,
-                    9,
+                    compactLandscape ? 6 : 9,
                   ),
                   child: _MonthGroupHeader(
                     group: group,
@@ -356,7 +371,7 @@ class TimelineMonthGalleryView extends StatelessWidget {
                       final provider = PhotoImageProviders.stillForTier(
                         entry.photo.assetPath,
                         tier: PhotoDecodeTier.microGrid,
-                        logicalScreenWidth: screenWidth / 4,
+                        logicalScreenWidth: screenWidth / monthPhotoCols,
                         devicePixelRatio: dpr,
                         isAnimated: entry.photo.isAnimatedImage,
                         sha256: entry.photo.sha256,
@@ -389,8 +404,8 @@ class TimelineMonthGalleryView extends StatelessWidget {
                     },
                     childCount: group.entries.length,
                   ),
-                  gridDelegate: const SliverGridDelegateWithFixedCrossAxisCount(
-                    crossAxisCount: 4,
+                  gridDelegate: SliverGridDelegateWithFixedCrossAxisCount(
+                    crossAxisCount: monthPhotoCols,
                     crossAxisSpacing: 4,
                     mainAxisSpacing: 4,
                     childAspectRatio: 1.0,
@@ -525,10 +540,23 @@ class TimelineYearGalleryView extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
-    final screenWidth = MediaQuery.sizeOf(context).width;
+    final spec = AppWindowSpec.of(context);
+    final screenWidth = spec.width;
+    final screenHeight = spec.height;
     final dpr = MediaQuery.devicePixelRatioOf(context);
     final bool narrow = screenWidth <= 345;
+    final bool compactLandscape = spec.isCompactHeight || spec.isPhoneLandscape;
     final double hPad = narrow ? 16.0 : 20.0;
+    final int compactCols = compactLandscape
+        ? resolveAdaptiveGridColumns(
+            maxColumns: screenWidth >= 560.0 ? 2 : 1,
+            itemCount: years.length,
+            minColumns: 1,
+          )
+        : 1;
+    final double? maxCoverHeight = compactLandscape
+        ? math.min(180.0, math.max(108.0, screenHeight * 0.42))
+        : null;
 
     return NotificationListener<ScrollUpdateNotification>(
       onNotification: (n) {
@@ -547,33 +575,102 @@ class TimelineYearGalleryView extends StatelessWidget {
         slivers: <Widget>[
           if (years.isEmpty)
             emptyStateSliver
-          else ...<Widget>[
-            SliverPadding(
-              padding: EdgeInsets.fromLTRB(hPad, 12, hPad, 0),
-              sliver: SliverList.builder(
-                itemCount: years.length,
-                itemBuilder: (context, index) {
-                  final group = years[index];
-                  return Padding(
-                    padding: const EdgeInsets.only(bottom: 18),
-                    child: RepaintBoundary(
+          else if (compactLandscape && compactCols >= 2) ...<Widget>[
+            buildResponsiveStageSliverWrapper(
+              spec: spec,
+              maxWidth: math.min(screenWidth, 820.0),
+              horizontalPadding: hPad,
+              topPadding: 8.0,
+              sliver: SliverGrid(
+                delegate: SliverChildBuilderDelegate(
+                  (context, index) {
+                    final group = years[index];
+                    return RepaintBoundary(
                       child: _YearCoverCard(
                         group: group,
                         theme: theme,
-                        screenWidth: screenWidth,
+                        screenWidth: screenWidth * 0.5,
                         dpr: dpr,
-                        narrow: narrow,
+                        narrow: true,
+                        compactLandscape: true,
+                        expandCover: true,
+                        maxCoverHeight: maxCoverHeight,
                         onTap: () {
                           HapticsService.instance.trigger(HapticCue.glassSwitch);
                           onSelectYear(group);
                         },
                       ),
+                    );
+                  },
+                  childCount: years.length,
+                ),
+                gridDelegate: SliverGridDelegateWithFixedCrossAxisCount(
+                  crossAxisCount: compactCols,
+                  crossAxisSpacing: 14,
+                  mainAxisSpacing: 14,
+                  mainAxisExtent: math.min(
+                    260.0,
+                    math.max(208.0, screenHeight * 0.64),
+                  ),
+                ),
+              ),
+            ),
+            SliverToBoxAdapter(child: SizedBox(height: safeBottom + 96)),
+          ] else ...<Widget>[
+            SliverPadding(
+              padding: EdgeInsets.fromLTRB(
+                hPad,
+                compactLandscape ? 8 : 12,
+                hPad,
+                0,
+              ),
+              sliver: SliverList.builder(
+                itemCount: years.length,
+                itemBuilder: (context, index) {
+                  final group = years[index];
+                  final Widget card = _YearCoverCard(
+                    group: group,
+                    theme: theme,
+                    screenWidth: compactLandscape
+                        ? math.min(screenWidth, 460.0)
+                        : screenWidth,
+                    dpr: dpr,
+                    narrow: narrow || compactLandscape,
+                    compactLandscape: compactLandscape,
+                    maxCoverHeight: maxCoverHeight,
+                    onTap: () {
+                      HapticsService.instance.trigger(HapticCue.glassSwitch);
+                      onSelectYear(group);
+                    },
+                  );
+                  return Padding(
+                    padding: EdgeInsets.only(
+                      bottom: compactLandscape ? 12 : 18,
+                    ),
+                    child: RepaintBoundary(
+                      child: compactLandscape
+                          ? Center(
+                              child: ConstrainedBox(
+                                constraints: const BoxConstraints(
+                                  maxWidth: 460.0,
+                                ),
+                                child: SizedBox(
+                                  width: double.infinity,
+                                  child: card,
+                                ),
+                              ),
+                            )
+                          : card,
                     ),
                   );
                 },
               ),
             ),
-            SliverToBoxAdapter(child: SizedBox(height: safeBottom + 108)),
+            SliverToBoxAdapter(
+              child: SizedBox(
+                height: safeBottom + (compactLandscape ? 92 : 108),
+              ),
+            ),
           ],
         ],
       ),
@@ -588,6 +685,9 @@ class _YearCoverCard extends StatelessWidget {
     required this.screenWidth,
     required this.dpr,
     required this.narrow,
+    this.compactLandscape = false,
+    this.expandCover = false,
+    this.maxCoverHeight,
     required this.onTap,
   });
 
@@ -596,6 +696,9 @@ class _YearCoverCard extends StatelessWidget {
   final double screenWidth;
   final double dpr;
   final bool narrow;
+  final bool compactLandscape;
+  final bool expandCover;
+  final double? maxCoverHeight;
   final VoidCallback onTap;
 
   @override
@@ -641,9 +744,9 @@ class _YearCoverCard extends StatelessWidget {
           child: Container(
             padding: EdgeInsets.fromLTRB(
               narrow ? 14 : 18,
+              compactLandscape ? 11 : (narrow ? 14 : 18),
               narrow ? 14 : 18,
-              narrow ? 14 : 18,
-              narrow ? 14 : 16,
+              compactLandscape ? 11 : (narrow ? 14 : 16),
             ),
             decoration: BoxDecoration(
               borderRadius: BorderRadius.circular(cardRadius),
@@ -656,7 +759,7 @@ class _YearCoverCard extends StatelessWidget {
             ),
             child: Column(
               crossAxisAlignment: CrossAxisAlignment.stretch,
-              mainAxisSize: MainAxisSize.min,
+              mainAxisSize: expandCover ? MainAxisSize.max : MainAxisSize.min,
               children: <Widget>[
                 Row(
                   crossAxisAlignment: CrossAxisAlignment.baseline,
@@ -672,7 +775,9 @@ class _YearCoverCard extends StatelessWidget {
                           softWrap: false,
                           style: ThemeTypography.displayNumeralStyle(
                             color: theme.textPrimary,
-                            fontSize: narrow ? 32.0 : 38.0,
+                            fontSize: compactLandscape
+                                ? 24.0
+                                : (narrow ? 32.0 : 38.0),
                             letterSpacing: -0.8,
                             fontWeight: FontWeight.w600,
                           ),
@@ -709,26 +814,73 @@ class _YearCoverCard extends StatelessWidget {
                     ),
                   ],
                 ),
-                SizedBox(height: narrow ? 12 : 14),
-                ClipRRect(
-                  borderRadius: BorderRadius.circular(photoRadius),
-                  child: AspectRatio(
-                    aspectRatio: 1.56,
-                    child: DecoratedBox(
-                      decoration: BoxDecoration(color: theme.surfaceSecondary),
-                      child: Image(
-                        image: provider,
-                        fit: BoxFit.cover,
-                        alignment: const Alignment(0, -0.18),
-                        gaplessPlayback: true,
-                        errorBuilder: (_, _, _) => ColoredBox(
+                SizedBox(height: compactLandscape ? 8 : (narrow ? 12 : 14)),
+                if (expandCover)
+                  Expanded(
+                    child: ClipRRect(
+                      borderRadius: BorderRadius.circular(photoRadius),
+                      child: DecoratedBox(
+                        decoration: BoxDecoration(
                           color: theme.surfaceSecondary,
+                        ),
+                        child: Image(
+                          image: provider,
+                          fit: BoxFit.cover,
+                          alignment: const Alignment(0, -0.18),
+                          gaplessPlayback: true,
+                          errorBuilder: (_, _, _) => ColoredBox(
+                            color: theme.surfaceSecondary,
+                          ),
+                        ),
+                      ),
+                    ),
+                  )
+                else if (compactLandscape && maxCoverHeight != null)
+                  ConstrainedBox(
+                    constraints: BoxConstraints(maxHeight: maxCoverHeight!),
+                    child: ClipRRect(
+                      borderRadius: BorderRadius.circular(photoRadius),
+                      child: AspectRatio(
+                        aspectRatio: 2.15,
+                        child: DecoratedBox(
+                          decoration: BoxDecoration(
+                            color: theme.surfaceSecondary,
+                          ),
+                          child: Image(
+                            image: provider,
+                            fit: BoxFit.cover,
+                            alignment: const Alignment(0, -0.18),
+                            gaplessPlayback: true,
+                            errorBuilder: (_, _, _) => ColoredBox(
+                              color: theme.surfaceSecondary,
+                            ),
+                          ),
+                        ),
+                      ),
+                    ),
+                  )
+                else
+                  ClipRRect(
+                    borderRadius: BorderRadius.circular(photoRadius),
+                    child: AspectRatio(
+                      aspectRatio: 1.56,
+                      child: DecoratedBox(
+                        decoration: BoxDecoration(
+                          color: theme.surfaceSecondary,
+                        ),
+                        child: Image(
+                          image: provider,
+                          fit: BoxFit.cover,
+                          alignment: const Alignment(0, -0.18),
+                          gaplessPlayback: true,
+                          errorBuilder: (_, _, _) => ColoredBox(
+                            color: theme.surfaceSecondary,
+                          ),
                         ),
                       ),
                     ),
                   ),
-                ),
-                const SizedBox(height: 12),
+                SizedBox(height: compactLandscape ? 8 : 12),
                 Row(
                   children: <Widget>[
                     Expanded(

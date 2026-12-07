@@ -14,6 +14,7 @@ import '../../theme/app_theme.dart';
 import '../../theme/app_window_spec.dart';
 import '../../theme/theme_typography.dart';
 import '../../utils/image_providers.dart';
+import '../../widgets/app_responsive_stage.dart';
 import '../../widgets/detent_pinch_zoom_stage.dart';
 import '../../widgets/gallery_modal_sheet.dart';
 import '../../widgets/gallery_photo_card.dart';
@@ -1180,7 +1181,70 @@ class _HomeTimelineViewState extends State<HomeTimelineView> {
                     ],
                   ),
                 )
-              : Padding(
+              : windowSpec.isCompactHeight
+                  ? Padding(
+                      key: const Key('timeline_compact_landscape_header'),
+                      padding: const EdgeInsets.fromLTRB(0, 6, 0, 4),
+                      child: Column(
+                        crossAxisAlignment: CrossAxisAlignment.start,
+                        mainAxisSize: MainAxisSize.min,
+                        children: <Widget>[
+                          Padding(
+                            padding: EdgeInsets.symmetric(horizontal: headerHPad),
+                            child: Row(
+                              crossAxisAlignment: CrossAxisAlignment.center,
+                              children: <Widget>[
+                                Text(
+                                  '全部时光',
+                                  maxLines: 1,
+                                  softWrap: false,
+                                  textScaler: MediaQuery.textScalerOf(
+                                    context,
+                                  ).clamp(maxScaleFactor: 1.15),
+                                  style: ThemeTypography.titleStyle(
+                                    fontSize: 19.5,
+                                    color: theme.textPrimary,
+                                  ),
+                                ),
+                                const SizedBox(width: 8),
+                                Expanded(
+                                  child: Text(
+                                    '共 ${activeEntries.length} 帧',
+                                    maxLines: 1,
+                                    overflow: TextOverflow.ellipsis,
+                                    style: ThemeTypography.monoMetaStyle(
+                                      fontSize: 11.5,
+                                      letterSpacing: 0.2,
+                                      fontWeight: FontWeight.w400,
+                                      color: theme.textSecondary,
+                                    ),
+                                  ),
+                                ),
+                                const SizedBox(width: 8),
+                                MediaQuery.withClampedTextScaling(
+                                  maxScaleFactor: 1.12,
+                                  child: Row(
+                                    mainAxisSize: MainAxisSize.min,
+                                    children: <Widget>[
+                                      columnsSelector,
+                                      const SizedBox(width: 6),
+                                      zoomControl,
+                                      const SizedBox(width: 6),
+                                      selectActionButton,
+                                    ],
+                                  ),
+                                ),
+                              ],
+                            ),
+                          ),
+                          const SizedBox(height: 4),
+                          buildFilterStrip(
+                            padding: EdgeInsets.symmetric(horizontal: headerHPad),
+                          ),
+                        ],
+                      ),
+                    )
+                  : Padding(
                   padding: const EdgeInsets.fromLTRB(0, 12, 0, 8),
                   child: Column(
                     crossAxisAlignment: CrossAxisAlignment.start,
@@ -2325,12 +2389,28 @@ class _AdaptiveTimelineMonthGridView extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     final spec = AppWindowSpec.of(context);
-    final screenWidth = math.max(
+    final int effectiveColumns = resolveAdaptiveGridColumns(
+      maxColumns: columns,
+      itemCount: months.length,
+      minColumns: 1,
+    );
+    final double stageMaxWidth = switch (effectiveColumns) {
+      1 => math.min(spec.contentMaxWidth, 600.0),
+      2 => math.min(spec.contentMaxWidth, 940.0),
+      _ => spec.contentMaxWidth,
+    };
+    final double screenWidth = math.max(
       240.0,
-      MediaQuery.sizeOf(context).width - spec.navRailWidth,
+      math.min(
+        MediaQuery.sizeOf(context).width - spec.navRailWidth,
+        stageMaxWidth.isFinite ? stageMaxWidth : double.infinity,
+      ),
     );
     final dpr = MediaQuery.devicePixelRatioOf(context);
     final double cardRadius = theme.cardRadius.clamp(16.0, 22.0);
+    final double cardAspectRatio = effectiveColumns == 1
+        ? (spec.isCompactHeight ? 1.95 : 1.38)
+        : (spec.isCompactHeight ? 1.32 : 1.05);
 
     return NotificationListener<ScrollUpdateNotification>(
       onNotification: (n) {
@@ -2354,13 +2434,11 @@ class _AdaptiveTimelineMonthGridView extends StatelessWidget {
           if (months.isEmpty)
             emptyStateSliver
           else ...<Widget>[
-            SliverPadding(
-              padding: EdgeInsets.fromLTRB(
-                horizontalPadding,
-                10,
-                horizontalPadding,
-                0,
-              ),
+            buildResponsiveStageSliverWrapper(
+              spec: spec,
+              maxWidth: stageMaxWidth,
+              horizontalPadding: horizontalPadding,
+              topPadding: 10.0,
               sliver: SliverGrid(
                 key: const Key('timeline_adaptive_month_grid'),
                 delegate: SliverChildBuilderDelegate(
@@ -2459,7 +2537,8 @@ class _AdaptiveTimelineMonthGridView extends StatelessWidget {
                                                     idx: row * 2 + col,
                                                     screenWidth: math.max(
                                                       120.0,
-                                                      screenWidth / columns,
+                                                      screenWidth /
+                                                          effectiveColumns,
                                                     ),
                                                     dpr: dpr,
                                                   ),
@@ -2483,10 +2562,10 @@ class _AdaptiveTimelineMonthGridView extends StatelessWidget {
                   childCount: months.length,
                 ),
                 gridDelegate: SliverGridDelegateWithFixedCrossAxisCount(
-                  crossAxisCount: columns,
+                  crossAxisCount: effectiveColumns,
                   crossAxisSpacing: 14,
                   mainAxisSpacing: 14,
-                  childAspectRatio: 1.05,
+                  childAspectRatio: cardAspectRatio,
                 ),
               ),
             ),
@@ -2561,13 +2640,29 @@ class _AdaptiveTimelineYearGridView extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     final spec = AppWindowSpec.of(context);
-    final screenWidth = math.max(
+    final int effectiveColumns = resolveAdaptiveGridColumns(
+      maxColumns: columns,
+      itemCount: years.length,
+      minColumns: 1,
+    );
+    final double stageMaxWidth = switch (effectiveColumns) {
+      1 => math.min(spec.contentMaxWidth, 560.0),
+      2 => math.min(spec.contentMaxWidth, 920.0),
+      _ => spec.contentMaxWidth,
+    };
+    final double screenWidth = math.max(
       240.0,
-      MediaQuery.sizeOf(context).width - spec.navRailWidth,
+      math.min(
+        MediaQuery.sizeOf(context).width - spec.navRailWidth,
+        stageMaxWidth.isFinite ? stageMaxWidth : double.infinity,
+      ),
     );
     final dpr = MediaQuery.devicePixelRatioOf(context);
     final double cardRadius = theme.cardRadius.clamp(18.0, 24.0);
     final double photoRadius = theme.pack.photoRadius.clamp(12.0, 16.0);
+    final double cardAspectRatio = effectiveColumns == 1
+        ? (spec.isCompactHeight ? 1.85 : 1.24)
+        : (spec.isCompactHeight ? 1.32 : 0.96);
 
     return NotificationListener<ScrollUpdateNotification>(
       onNotification: (n) {
@@ -2590,13 +2685,11 @@ class _AdaptiveTimelineYearGridView extends StatelessWidget {
           if (years.isEmpty)
             emptyStateSliver
           else ...<Widget>[
-            SliverPadding(
-              padding: EdgeInsets.fromLTRB(
-                horizontalPadding,
-                12,
-                horizontalPadding,
-                0,
-              ),
+            buildResponsiveStageSliverWrapper(
+              spec: spec,
+              maxWidth: stageMaxWidth,
+              horizontalPadding: horizontalPadding,
+              topPadding: 12.0,
               sliver: SliverGrid(
                 key: const Key('timeline_adaptive_year_grid'),
                 delegate: SliverChildBuilderDelegate(
@@ -2623,7 +2716,7 @@ class _AdaptiveTimelineYearGridView extends StatelessWidget {
                     final provider = PhotoImageProviders.stillForTier(
                       cover.assetPath,
                       tier: PhotoDecodeTier.editorialCard,
-                      logicalScreenWidth: screenWidth / columns,
+                      logicalScreenWidth: screenWidth / effectiveColumns,
                       devicePixelRatio: dpr,
                       isAnimated: cover.isAnimatedImage,
                       sha256: cover.sha256,
@@ -2765,10 +2858,10 @@ class _AdaptiveTimelineYearGridView extends StatelessWidget {
                   childCount: years.length,
                 ),
                 gridDelegate: SliverGridDelegateWithFixedCrossAxisCount(
-                  crossAxisCount: columns,
+                  crossAxisCount: effectiveColumns,
                   crossAxisSpacing: 16,
                   mainAxisSpacing: 16,
-                  childAspectRatio: 0.96,
+                  childAspectRatio: cardAspectRatio,
                 ),
               ),
             ),

@@ -8,6 +8,7 @@ import 'package:material_ui/material_ui.dart';
 import '../models/couple_space_model.dart';
 import '../models/time_capsule_model.dart';
 import '../services/haptics_service.dart';
+import '../services/sync/couple_library_bridge.dart';
 import '../services/sync/couple_space_store.dart';
 import '../services/sync/couple_sync_merge_engine.dart';
 import '../services/sync/couple_sync_protocol.dart';
@@ -39,6 +40,7 @@ class CoupleSpaceHubPage extends StatefulWidget {
     required this.store,
     required this.theme,
     this.embedded = false,
+    this.coupleLibraryBridge,
     this.onOpenSyncCenter,
     this.onOpenActivityFeed,
     this.onOpenMatchTriage,
@@ -49,6 +51,7 @@ class CoupleSpaceHubPage extends StatefulWidget {
   final CoupleSpaceStore store;
   final AdaptivePhotoTheme theme;
   final bool embedded;
+  final CoupleLibraryBridge? coupleLibraryBridge;
   final VoidCallback? onOpenSyncCenter;
   final VoidCallback? onOpenActivityFeed;
   final VoidCallback? onOpenMatchTriage;
@@ -94,6 +97,9 @@ class _CoupleSpaceHubPageState extends State<CoupleSpaceHubPage>
 
   String _selectedSwatchId = _morandiSwatches.first.id;
   bool _joinMode = false;
+  bool _customizeExpanded = false;
+  bool _privacyVerifyExpanded = false;
+  bool _syncingBackfill = false;
   bool _busy = false;
   bool _openingJoinSource = false;
   bool _generatingReceipt = false;
@@ -280,6 +286,108 @@ class _CoupleSpaceHubPageState extends State<CoupleSpaceHubPage>
             .whenComplete(() => transport.dispose().catchError((Object _) {})),
       );
     }
+  }
+
+  /// 在配对成功瞬间接管配对期 LAN 通道（绝不杀掉已有连接），交给 Store 自动维持同步通道。
+  LanRealtimeTransport? _takeOverPairingLanTransport() {
+    unawaited(_pairingTransportAckSub?.cancel().catchError((Object _) {}));
+    _pairingTransportAckSub = null;
+    final transport = _pairingLanTransport;
+    _pairingLanTransport = null;
+    transport?.clearExpectedPairingAckGuard();
+    return transport;
+  }
+
+  /// 配对完成后自动保持/建立局域网连接，并立即触发首次存量相册与照片补推。
+  Future<void> _autoConnectAndBackfillAfterPairing({
+    String? peerHost,
+    int? peerPort,
+    LanRealtimeTransport? existingTransport,
+  }) async {
+    final String? validHost =
+        peerHost != null &&
+            peerHost.trim().isNotEmpty &&
+            LanAddressGuard.isAllowedLanAddress(peerHost.trim())
+        ? peerHost.trim()
+        : null;
+    final int? validPort =
+        (peerPort != null && peerPort >= 1024) ? peerPort : null;
+    try {
+      await widget.store.autoConnectLanAfterPairing(
+        peerHost: validHost,
+        peerPort: validPort,
+        existingTransport: existingTransport,
+      );
+    } catch (_) {
+      // 局域网建连在模拟器或离线单测环境可能失败，不阻塞配对成功态。
+    }
+    if (!mounted) return;
+    try {
+      if (widget.coupleLibraryBridge != null) {
+        await widget.coupleLibraryBridge!.triggerInitialBackfillIfNeeded();
+      } else {
+        widget.store.onRequestBackfill?.call();
+      }
+    } catch (_) {
+      // 补推队列异常不阻断主界面。
+    }
+  }
+
+  Future<void> _handleManualSyncAndBackfill() async {
+    if (_syncingBackfill || !widget.store.isPaired) return;
+    unawaited(HapticsService.instance.trigger(HapticCue.lightTap));
+    setState(() => _syncingBackfill = true);
+    try {
+      if (widget.coupleLibraryBridge != null) {
+        await widget.coupleLibraryBridge!.triggerInitialBackfillIfNeeded(
+          force: true,
+        );
+      } else {
+        widget.store.onRequestBackfill?.call();
+      }
+      final summary = await widget.store.syncNow();
+      if (!mounted) return;
+      GlassToast.show(
+        context,
+        summary.executed || widget.store.hasLiveConnectedPeer
+            ? '已开始双向加密同步相册与照片'
+            : '已加入同步队列，连上同一 Wi-Fi 后将自动同步',
+        theme: widget.theme,
+        icon: Icons.sync_rounded,
+      );
+    } catch (_) {
+      if (!mounted) return;
+      GlassToast.show(
+        context,
+        '同步请求暂未完成，联网后会自动重试',
+        theme: widget.theme,
+        icon: Icons.info_outline_rounded,
+      );
+    } finally {
+      if (mounted) setState(() => _syncingBackfill = false);
+    }
+  }
+
+  String _resolvePartnerDisplayName(CoupleSpace space) {
+    final String myName = space.me?.displayName.trim() ?? '我';
+    final CoupleMember? partner = space.partner;
+    final String raw = partner?.displayName.trim() ?? '';
+    if (raw.isEmpty || (raw == '我' && (myName.isEmpty || myName == '我'))) {
+      if (partner != null) {
+        for (final dev in partner.devices) {
+          final devName = dev.deviceName.trim();
+          if (devName.isNotEmpty &&
+              devName != '我的手机' &&
+              devName != '我的平板' &&
+              devName != '我的设备' &&
+              devName != '我的横屏平板') {
+            return devName;
+          }
+        }
+      }
+      return 'Ta';
+    }
+    return raw;
   }
 
   Future<WaxPairingInvite> _ensurePairingLanListenerReady(
@@ -966,8 +1074,15 @@ class _CoupleSpaceHubPageState extends State<CoupleSpaceHubPage>
         }
         _countdownTimer?.cancel();
         _countdownTimer = null;
-        _stopPairingLanTransport();
+        final existingLan = _takeOverPairingLanTransport();
         _joinCodeCtrl.clear();
+        unawaited(
+          _autoConnectAndBackfillAfterPairing(
+            peerHost: devAuth.lanHost,
+            peerPort: devAuth.lanPort,
+            existingTransport: existingLan,
+          ),
+        );
         if (!mounted) return;
         unawaited(HapticsService.instance.trigger(HapticCue.magneticSnap));
         setState(() {
@@ -980,7 +1095,7 @@ class _CoupleSpaceHubPageState extends State<CoupleSpaceHubPage>
         });
         GlassToast.show(
           context,
-          '已作为你的同账号设备「$chosenName」加入「${devAuth.spaceName}」（不占伴侣名额）',
+          '已作为你的设备「$chosenName」加入「${devAuth.spaceName}」，正在自动同步相册',
           theme: widget.theme,
           icon: Icons.devices_other_rounded,
         );
@@ -1047,7 +1162,7 @@ class _CoupleSpaceHubPageState extends State<CoupleSpaceHubPage>
       );
       _countdownTimer?.cancel();
       _countdownTimer = null;
-      _stopPairingLanTransport();
+      final existingLan = _takeOverPairingLanTransport();
       _joinCodeCtrl.clear();
 
       // 生成携带本机真实公钥、挑战码与成员 ID 的双向握手回执
@@ -1087,12 +1202,22 @@ class _CoupleSpaceHubPageState extends State<CoupleSpaceHubPage>
         }
       }
 
+      // 加入方完成后立即自动建立局域网同步通道并触发首次存量相册同步
+      unawaited(
+        _autoConnectAndBackfillAfterPairing(
+          peerHost: invite.lanHost,
+          peerPort: invite.lanPort,
+          existingTransport: existingLan,
+        ),
+      );
+
       if (!mounted) return;
       setState(() {
         _myGeneratedReceipt = receipt;
         _lastAcceptedChallengeCode = invite.challengeCode;
         _receiptLanAutoSent = lanSent;
         _joinMode = false;
+        _privacyVerifyExpanded = false;
         _emblemsConfirmedByUser = false;
         _emblemMismatchFlagged = false;
         _checkedEmblemIndices.clear();
@@ -1100,10 +1225,10 @@ class _CoupleSpaceHubPageState extends State<CoupleSpaceHubPage>
       GlassToast.show(
         context,
         lanSent
-            ? '已接入空间并自动通过局域网回传公钥回执，请核对 4 枚安全纹章'
-            : '已接入空间！请让发起方扫下方「我的配对回执二维码」完成双向核验',
+            ? '连线成功！正在自动建立局域网连接并同步相册'
+            : '已加入双人空间！正在准备同步相册（异地可在下方「隐私与加密验证」查看回执码）',
         theme: widget.theme,
-        icon: Icons.shield_outlined,
+        icon: Icons.favorite_rounded,
       );
     } on PairingExclusiveLockException catch (e) {
       if (!mounted) return;
@@ -1155,10 +1280,11 @@ class _CoupleSpaceHubPageState extends State<CoupleSpaceHubPage>
       return false;
     }
 
+    // 先接管配对期 LAN 通道再调用 completePairingWithReceipt，避免 _onStoreChanged 误杀已有连接！
+    final LanRealtimeTransport? handedOffLan = _takeOverPairingLanTransport();
     try {
       unawaited(HapticsService.instance.trigger(HapticCue.magneticSnap));
       widget.store.completePairingWithReceipt(receipt);
-      _stopPairingLanTransport();
       _observedLanTransport?.clearExpectedPairingAckGuard();
       if (receipt.lanHost.isNotEmpty &&
           receipt.lanPort >= 1024 &&
@@ -1171,10 +1297,26 @@ class _CoupleSpaceHubPageState extends State<CoupleSpaceHubPage>
       _countdownTimer?.cancel();
       _countdownTimer = null;
       _joinCodeCtrl.clear();
+
+      // 配对完成瞬间保持/建立 LAN 同步通道，并自动触发首次存量相册同步
+      unawaited(
+        _autoConnectAndBackfillAfterPairing(
+          peerHost: receipt.lanHost,
+          peerPort: receipt.lanPort,
+          existingTransport: handedOffLan,
+        ),
+      );
+
+      final String partnerDisplay =
+          (receipt.partnerDisplayName.trim().isEmpty ||
+              receipt.partnerDisplayName.trim() == '我')
+          ? 'Ta'
+          : receipt.partnerDisplayName.trim();
       if (mounted) {
         setState(() {
           _activeInvite = null;
           _activeSixDigitCode = '';
+          _privacyVerifyExpanded = false;
           _emblemsConfirmedByUser = false;
           _emblemMismatchFlagged = false;
           _checkedEmblemIndices.clear();
@@ -1182,14 +1324,24 @@ class _CoupleSpaceHubPageState extends State<CoupleSpaceHubPage>
         GlassToast.show(
           context,
           viaLanAuto
-              ? '已自动收到「${receipt.partnerDisplayName}」的加密回执，请双方核对 4 枚安全纹章'
-              : '已核验「${receipt.partnerDisplayName}」的真实公钥回执，请双方核对 4 枚安全纹章',
+              ? '已与「$partnerDisplay」连线成功，正在自动同步相册与照片'
+              : '已与「$partnerDisplay」配对成功，正在自动同步相册与照片',
           theme: widget.theme,
-          icon: Icons.verified_user_outlined,
+          icon: Icons.favorite_rounded,
         );
       }
       return true;
     } on PairingExclusiveLockException catch (e) {
+      if (handedOffLan != null) {
+        unawaited(
+          handedOffLan
+              .disconnect()
+              .catchError((Object _) {})
+              .whenComplete(
+                () => handedOffLan.dispose().catchError((Object _) {}),
+              ),
+        );
+      }
       if (mounted) {
         unawaited(
           showExclusiveBindingBlockedDialog(
@@ -1202,6 +1354,16 @@ class _CoupleSpaceHubPageState extends State<CoupleSpaceHubPage>
       }
       return false;
     } on SyncSecurityViolationException {
+      if (handedOffLan != null) {
+        unawaited(
+          handedOffLan
+              .disconnect()
+              .catchError((Object _) {})
+              .whenComplete(
+                () => handedOffLan.dispose().catchError((Object _) {}),
+              ),
+        );
+      }
       if (mounted && !viaLanAuto) {
         GlassToast.show(
           context,
@@ -1212,6 +1374,16 @@ class _CoupleSpaceHubPageState extends State<CoupleSpaceHubPage>
       }
       return false;
     } catch (_) {
+      if (handedOffLan != null) {
+        unawaited(
+          handedOffLan
+              .disconnect()
+              .catchError((Object _) {})
+              .whenComplete(
+                () => handedOffLan.dispose().catchError((Object _) {}),
+              ),
+        );
+      }
       if (mounted && !viaLanAuto) {
         GlassToast.show(
           context,
@@ -1546,82 +1718,100 @@ class _CoupleSpaceHubPageState extends State<CoupleSpaceHubPage>
                         ),
                       ),
                       const SizedBox(height: 16),
-                      Row(
-                        children: <Widget>[
-                          Expanded(
-                            child: _SecondaryActionButton(
-                              theme: widget.theme,
-                              label: '再想想',
-                              onTap: unbinding
-                                  ? null
-                                  : () {
-                                      if (ModalRoute.of(sheetCtx)?.isCurrent ==
-                                          true) {
+                      LayoutBuilder(
+                        builder: (btnCtx, btnConstraints) {
+                          final double btnScale = MediaQuery.textScalerOf(
+                            btnCtx,
+                          ).scale(1.0);
+                          final bool stackUnbindBtns =
+                              btnConstraints.maxWidth < 290 ||
+                              btnScale >= 1.25;
+                          final Widget cancelBtn = _SecondaryActionButton(
+                            theme: widget.theme,
+                            label: '再想想',
+                            onTap: unbinding
+                                ? null
+                                : () {
+                                    if (ModalRoute.of(sheetCtx)?.isCurrent ==
+                                        true) {
+                                      Navigator.of(sheetCtx).pop();
+                                    }
+                                  },
+                          );
+                          final Widget confirmBtn = _PrimaryActionButton(
+                            key: const Key('confirm_graceful_unbind_btn'),
+                            theme: widget.theme,
+                            label: unbinding ? '正在体面解绑…' : '确认体面解绑',
+                            backgroundColor: (acknowledgedCopy && !unbinding)
+                                ? widget.theme.dangerColor
+                                : widget.theme.surfaceSecondary,
+                            foregroundColor: (acknowledgedCopy && !unbinding)
+                                ? widget.theme.onDanger
+                                : widget.theme.textSecondary,
+                            onTap: (acknowledgedCopy && !unbinding)
+                                ? () async {
+                                    setModalState(() => unbinding = true);
+                                    try {
+                                      unawaited(
+                                        HapticsService.instance.trigger(
+                                          HapticCue.waxCrack,
+                                        ),
+                                      );
+                                      await widget.store.gracefulUnbind(
+                                        keepCompleteLocalCopy: true,
+                                      );
+                                      _resetTransientStateAfterUnbind();
+                                      if (sheetCtx.mounted &&
+                                          ModalRoute.of(
+                                                sheetCtx,
+                                              )?.isCurrent ==
+                                              true) {
                                         Navigator.of(sheetCtx).pop();
                                       }
-                                    },
-                            ),
-                          ),
-                          const SizedBox(width: 10),
-                          Expanded(
-                            child: _PrimaryActionButton(
-                              key: const Key('confirm_graceful_unbind_btn'),
-                              theme: widget.theme,
-                              label: unbinding ? '正在体面解绑…' : '确认体面解绑',
-                              backgroundColor: (acknowledgedCopy && !unbinding)
-                                  ? widget.theme.dangerColor
-                                  : widget.theme.surfaceSecondary,
-                              foregroundColor: (acknowledgedCopy && !unbinding)
-                                  ? widget.theme.onDanger
-                                  : widget.theme.textSecondary,
-                              onTap: (acknowledgedCopy && !unbinding)
-                                  ? () async {
-                                      setModalState(() => unbinding = true);
-                                      try {
-                                        unawaited(
-                                          HapticsService.instance.trigger(
-                                            HapticCue.waxCrack,
-                                          ),
+                                      if (mounted) {
+                                        GlassToast.show(
+                                          context,
+                                          '已体面解绑，全部本地照片与悄悄话副本已完整保留',
+                                          theme: widget.theme,
+                                          icon: Icons.favorite_border_rounded,
                                         );
-                                        await widget.store.gracefulUnbind(
-                                          keepCompleteLocalCopy: true,
+                                      }
+                                    } catch (_) {
+                                      if (sheetCtx.mounted) {
+                                        setModalState(
+                                          () => unbinding = false,
                                         );
-                                        _resetTransientStateAfterUnbind();
-                                        if (sheetCtx.mounted &&
-                                            ModalRoute.of(
-                                                  sheetCtx,
-                                                )?.isCurrent ==
-                                                true) {
-                                          Navigator.of(sheetCtx).pop();
-                                        }
-                                        if (mounted) {
-                                          GlassToast.show(
-                                            context,
-                                            '已体面解绑，全部本地照片与悄悄话副本已完整保留',
-                                            theme: widget.theme,
-                                            icon: Icons.favorite_border_rounded,
-                                          );
-                                        }
-                                      } catch (_) {
-                                        if (sheetCtx.mounted) {
-                                          setModalState(
-                                            () => unbinding = false,
-                                          );
-                                        }
-                                        if (mounted) {
-                                          GlassToast.show(
-                                            context,
-                                            '解除绑定未能完成，请稍后重试',
-                                            theme: widget.theme,
-                                            icon: Icons.error_outline_rounded,
-                                          );
-                                        }
+                                      }
+                                      if (mounted) {
+                                        GlassToast.show(
+                                          context,
+                                          '解除绑定未能完成，请稍后重试',
+                                          theme: widget.theme,
+                                          icon: Icons.error_outline_rounded,
+                                        );
                                       }
                                     }
-                                  : null,
-                            ),
-                          ),
-                        ],
+                                  }
+                                : null,
+                          );
+                          if (stackUnbindBtns) {
+                            return Column(
+                              crossAxisAlignment: CrossAxisAlignment.stretch,
+                              children: <Widget>[
+                                confirmBtn,
+                                const SizedBox(height: 8),
+                                cancelBtn,
+                              ],
+                            );
+                          }
+                          return Row(
+                            children: <Widget>[
+                              Expanded(child: cancelBtn),
+                              const SizedBox(width: 10),
+                              Expanded(child: confirmBtn),
+                            ],
+                          );
+                        },
                       ),
                     ],
                   ),
@@ -1652,7 +1842,7 @@ class _CoupleSpaceHubPageState extends State<CoupleSpaceHubPage>
         final bodyContent = LayoutBuilder(
           builder: (context, constraints) {
             final bool useTwoPane = widget.embedded
-                ? (spec.useLeftNavRail && constraints.maxWidth >= 700)
+                ? (spec.useLeftNavRail && constraints.maxWidth >= 860)
                 : spec.useLeftNavRail;
             return useTwoPane
                 ? _buildTabletTwoPane(
@@ -1702,114 +1892,126 @@ class _CoupleSpaceHubPageState extends State<CoupleSpaceHubPage>
     AppWindowSpec spec,
     CoupleSpace space,
   ) {
-    return Padding(
-      padding: EdgeInsets.fromLTRB(
-        spec.horizontalPadding,
-        10,
-        spec.horizontalPadding,
-        8,
-      ),
-      child: Row(
-        children: <Widget>[
-          if (Navigator.of(context).canPop()) ...<Widget>[
-            GalleryBackButton(theme: widget.theme),
-            const SizedBox(width: 8),
-          ],
-          Expanded(
-            child: Column(
-              crossAxisAlignment: CrossAxisAlignment.start,
-              mainAxisSize: MainAxisSize.min,
-              children: <Widget>[
-                Text(
-                  '双人空间中枢',
-                  maxLines: 1,
-                  overflow: TextOverflow.ellipsis,
-                  style: ThemeTypography.titleStyle(
-                    color: widget.theme.textPrimary,
-                    fontSize: 21,
-                  ),
-                ),
-                Text(
-                  space.isPaired
-                      ? '${space.spaceName} · 端到端零知识加密'
-                      : (widget.store.hasUnreadPartnerUnboundNotice
-                            ? '对方已解除双人绑定 · 本地副本完整保留'
-                            : '单人离线保护中 · 0 字节外联'),
-                  maxLines: 1,
-                  overflow: TextOverflow.ellipsis,
-                  style: ThemeTypography.editorialCaptionStyle(
-                    color: widget.theme.textSecondary,
-                    fontSize: 12,
-                  ),
-                ),
-              ],
-            ),
+    final bool liveConnected = widget.store.hasLiveConnectedPeer;
+    final String statusPillText = !space.isPaired
+        ? '单人纯离线'
+        : (liveConnected ? '已连线' : '等待同 Wi-Fi');
+    return Center(
+      child: ConstrainedBox(
+        constraints: BoxConstraints(maxWidth: spec.contentMaxWidth),
+        child: Padding(
+          padding: EdgeInsets.fromLTRB(
+            spec.horizontalPadding,
+            10,
+            spec.horizontalPadding,
+            8,
           ),
-          const SizedBox(width: 8),
-          Flexible(
-            flex: 0,
-            child: ConstrainedBox(
-              constraints: const BoxConstraints(maxWidth: 152, minHeight: 44),
-              child: Align(
-                widthFactor: 1.0,
-                child: Semantics(
-                  button: widget.onOpenSyncCenter != null,
-                  label: '同步状态：${space.syncStatus.label}',
-                  child: SpringPressable(
-                    key: const Key('hub_sync_status_pill'),
-                    onTap: widget.onOpenSyncCenter,
-                    borderRadius: 999,
-                    child: Container(
-                      constraints: const BoxConstraints(minHeight: 36),
-                      padding: const EdgeInsets.symmetric(
-                        horizontal: 11,
-                        vertical: 7,
+          child: Row(
+            children: <Widget>[
+              if (Navigator.of(context).canPop()) ...<Widget>[
+                GalleryBackButton(theme: widget.theme),
+                const SizedBox(width: 8),
+              ],
+              Expanded(
+                child: Column(
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  mainAxisSize: MainAxisSize.min,
+                  children: <Widget>[
+                    Text(
+                      '双人空间',
+                      maxLines: 1,
+                      overflow: TextOverflow.ellipsis,
+                      style: ThemeTypography.titleStyle(
+                        color: widget.theme.textPrimary,
+                        fontSize: 21,
                       ),
-                      decoration: BoxDecoration(
-                        color: widget.theme.cardSurfaceBg,
-                        borderRadius: BorderRadius.circular(999),
-                        border: Border.all(
-                          color: widget.theme.cardBorderColor,
-                          width: 0.6,
-                        ),
+                    ),
+                    Text(
+                      space.isPaired
+                          ? '已与 ${_resolvePartnerDisplayName(space)} 连线 · 端到端加密'
+                          : (widget.store.hasUnreadPartnerUnboundNotice
+                                ? '对方已解除双人绑定 · 本地回忆完整保留'
+                                : '单人离线保护中 · 0 字节外联'),
+                      maxLines: 1,
+                      overflow: TextOverflow.ellipsis,
+                      style: ThemeTypography.editorialCaptionStyle(
+                        color: widget.theme.textSecondary,
+                        fontSize: 12,
                       ),
-                      child: Row(
-                        mainAxisSize: MainAxisSize.min,
-                        children: <Widget>[
-                          Container(
-                            width: 7,
-                            height: 7,
-                            decoration: BoxDecoration(
-                              shape: BoxShape.circle,
-                              color: space.isPaired
-                                  ? widget.theme.successColor
-                                  : widget.theme.textSecondary.withValues(
-                                      alpha: 0.55,
-                                    ),
+                    ),
+                  ],
+                ),
+              ),
+              const SizedBox(width: 8),
+              Flexible(
+                flex: 0,
+                child: ConstrainedBox(
+                  constraints: const BoxConstraints(
+                    maxWidth: 152,
+                    minHeight: 44,
+                  ),
+                  child: Align(
+                    widthFactor: 1.0,
+                    child: Semantics(
+                      button: widget.onOpenSyncCenter != null,
+                      label: '连接状态：$statusPillText',
+                      child: SpringPressable(
+                        key: const Key('hub_sync_status_pill'),
+                        onTap: widget.onOpenSyncCenter,
+                        borderRadius: 999,
+                        child: Container(
+                          constraints: const BoxConstraints(minHeight: 44),
+                          padding: const EdgeInsets.symmetric(
+                            horizontal: 12,
+                            vertical: 9,
+                          ),
+                          decoration: BoxDecoration(
+                            color: widget.theme.cardSurfaceBg,
+                            borderRadius: BorderRadius.circular(999),
+                            border: Border.all(
+                              color: widget.theme.cardBorderColor,
+                              width: 0.6,
                             ),
                           ),
-                          const SizedBox(width: 6),
-                          Flexible(
-                            child: Text(
-                              space.syncStatus.label,
-                              maxLines: 1,
-                              overflow: TextOverflow.ellipsis,
-                              style: ThemeTypography.editorialCaptionStyle(
-                                color: widget.theme.textPrimary,
-                                fontSize: 11.8,
-                                fontWeight: FontWeight.w500,
+                          child: Row(
+                            mainAxisSize: MainAxisSize.min,
+                            children: <Widget>[
+                              Container(
+                                width: 7,
+                                height: 7,
+                                decoration: BoxDecoration(
+                                  shape: BoxShape.circle,
+                                  color: liveConnected
+                                      ? widget.theme.successColor
+                                      : widget.theme.textSecondary.withValues(
+                                          alpha: 0.55,
+                                        ),
+                                ),
                               ),
-                            ),
+                              const SizedBox(width: 6),
+                              Flexible(
+                                child: Text(
+                                  statusPillText,
+                                  maxLines: 1,
+                                  overflow: TextOverflow.ellipsis,
+                                  style: ThemeTypography.editorialCaptionStyle(
+                                    color: widget.theme.textPrimary,
+                                    fontSize: 11.8,
+                                    fontWeight: FontWeight.w500,
+                                  ),
+                                ),
+                              ),
+                            ],
                           ),
-                        ],
+                        ),
                       ),
                     ),
                   ),
                 ),
               ),
-            ),
+            ],
           ),
-        ],
+        ),
       ),
     );
   }
@@ -1819,7 +2021,11 @@ class _CoupleSpaceHubPageState extends State<CoupleSpaceHubPage>
     AppWindowSpec spec,
     CoupleSpace space,
   ) {
-    final double maxW = spec.isPhoneLandscape ? 560.0 : spec.contentMaxWidth;
+    final double maxW = widget.embedded
+        ? double.infinity
+        : (spec.isPhoneLandscape
+              ? math.min(720.0, spec.contentMaxWidth)
+              : spec.contentMaxWidth);
     return SingleChildScrollView(
       key: const Key('couple_hub_phone_scroll'),
       padding: widget.embedded
@@ -1847,7 +2053,7 @@ class _CoupleSpaceHubPageState extends State<CoupleSpaceHubPage>
               const SizedBox(height: 16),
               _buildWaxPairingRitualCard(space),
               const SizedBox(height: 16),
-              _buildMembersDevicesCard(space, isWide: false),
+              _buildMembersDevicesCard(space),
               if (!widget.embedded && _hasAnyQuickNavAction) ...<Widget>[
                 const SizedBox(height: 16),
                 _buildQuickFeatureNavCard(),
@@ -1873,76 +2079,93 @@ class _CoupleSpaceHubPageState extends State<CoupleSpaceHubPage>
         availableWidth.isFinite && availableWidth > 0
         ? availableWidth
         : spec.width;
+    final double stageMaxWidth = widget.embedded
+        ? effectiveWidth
+        : math.min(effectiveWidth, spec.contentMaxWidth);
     final double leftColWidth = math.min(
       380.0,
-      math.max(270.0, effectiveWidth * 0.36),
+      math.max(270.0, stageMaxWidth * 0.36),
     );
-    return Padding(
-      key: const Key('couple_hub_tablet_two_pane'),
-      padding: widget.embedded
-          ? const EdgeInsets.fromLTRB(0, 0, 0, 10)
-          : EdgeInsets.fromLTRB(
-              spec.horizontalPadding,
-              8,
-              spec.horizontalPadding,
-              24,
-            ),
-      child: Row(
-        crossAxisAlignment: CrossAxisAlignment.start,
-        children: <Widget>[
-          SizedBox(
-            key: widget.embedded ? null : const Key('split_left_pane_top'),
-            width: leftColWidth,
-            child: SingleChildScrollView(
-              key: PageStorageKey<String>(
-                'couple_hub_tablet_left_${widget.embedded}',
-              ),
-              child: Column(
-                crossAxisAlignment: CrossAxisAlignment.stretch,
-                children: <Widget>[
-                  if (widget.store.hasUnreadPartnerUnboundNotice &&
-                      widget.store.partnerUnboundNotice != null) ...<Widget>[
-                    _buildPartnerUnboundNoticeCard(
-                      widget.store.partnerUnboundNotice!,
-                    ),
-                    const SizedBox(height: 16),
-                  ],
-                  _buildOverviewCard(space),
-                  if (!widget.embedded && _hasAnyQuickNavAction) ...<Widget>[
-                    const SizedBox(height: 16),
-                    _buildQuickFeatureNavCard(),
-                  ],
-                  if (space.isPaired) ...<Widget>[
-                    const SizedBox(height: 16),
-                    _buildGracefulUnbindCard(),
-                  ],
-                ],
-              ),
-            ),
-          ),
-          const SizedBox(width: 16),
-          Expanded(
-            child: KeyedSubtree(
-              key: widget.embedded ? null : const Key('split_right_pane_top'),
-              child: SingleChildScrollView(
-                key: PageStorageKey<String>(
-                  'couple_hub_tablet_right_${widget.embedded}',
+    final bool putMembersInLeft = !space.isPaired || widget.embedded;
+
+    return Center(
+      child: ConstrainedBox(
+        constraints: BoxConstraints(
+          maxWidth: widget.embedded ? double.infinity : spec.contentMaxWidth,
+        ),
+        child: Padding(
+          key: const Key('couple_hub_tablet_two_pane'),
+          padding: widget.embedded
+              ? const EdgeInsets.fromLTRB(0, 0, 0, 10)
+              : EdgeInsets.fromLTRB(
+                  spec.horizontalPadding,
+                  8,
+                  spec.horizontalPadding,
+                  24,
                 ),
-                child: Column(
-                  crossAxisAlignment: CrossAxisAlignment.stretch,
-                  children: <Widget>[
-                    _buildWaxPairingRitualCard(space),
-                    const SizedBox(height: 16),
-                    _buildMembersDevicesCard(
-                      space,
-                      isWide: effectiveWidth - leftColWidth >= 560,
-                    ),
-                  ],
+          child: Row(
+            crossAxisAlignment: CrossAxisAlignment.start,
+            children: <Widget>[
+              SizedBox(
+                key: widget.embedded ? null : const Key('split_left_pane_top'),
+                width: leftColWidth,
+                child: SingleChildScrollView(
+                  key: PageStorageKey<String>(
+                    'couple_hub_tablet_left_${widget.embedded}',
+                  ),
+                  child: Column(
+                    crossAxisAlignment: CrossAxisAlignment.stretch,
+                    children: <Widget>[
+                      if (widget.store.hasUnreadPartnerUnboundNotice &&
+                          widget.store.partnerUnboundNotice != null) ...<Widget>[
+                        _buildPartnerUnboundNoticeCard(
+                          widget.store.partnerUnboundNotice!,
+                        ),
+                        const SizedBox(height: 16),
+                      ],
+                      _buildOverviewCard(space),
+                      if (putMembersInLeft) ...<Widget>[
+                        const SizedBox(height: 16),
+                        _buildMembersDevicesCard(space),
+                      ],
+                      if (!widget.embedded && _hasAnyQuickNavAction) ...<Widget>[
+                        const SizedBox(height: 16),
+                        _buildQuickFeatureNavCard(),
+                      ],
+                      if (space.isPaired) ...<Widget>[
+                        const SizedBox(height: 16),
+                        _buildGracefulUnbindCard(),
+                      ],
+                    ],
+                  ),
                 ),
               ),
-            ),
+              const SizedBox(width: 16),
+              Expanded(
+                child: KeyedSubtree(
+                  key: widget.embedded
+                      ? null
+                      : const Key('split_right_pane_top'),
+                  child: SingleChildScrollView(
+                    key: PageStorageKey<String>(
+                      'couple_hub_tablet_right_${widget.embedded}',
+                    ),
+                    child: Column(
+                      crossAxisAlignment: CrossAxisAlignment.stretch,
+                      children: <Widget>[
+                        _buildWaxPairingRitualCard(space),
+                        if (!putMembersInLeft) ...<Widget>[
+                          const SizedBox(height: 16),
+                          _buildMembersDevicesCard(space),
+                        ],
+                      ],
+                    ),
+                  ),
+                ),
+              ),
+            ],
           ),
-        ],
+        ),
       ),
     );
   }
@@ -2149,7 +2372,11 @@ class _CoupleSpaceHubPageState extends State<CoupleSpaceHubPage>
                     ),
                     const SizedBox(height: 2),
                     Text(
-                      space.pairingState.label,
+                      space.isPaired
+                          ? '已与 ${_resolvePartnerDisplayName(space)} 配对 · ${widget.store.hasLiveConnectedPeer ? "已连线" : "等待同 Wi-Fi"}'
+                          : space.pairingState.label,
+                      maxLines: 1,
+                      overflow: TextOverflow.ellipsis,
                       style: ThemeTypography.editorialCaptionStyle(
                         color: widget.theme.textSecondary,
                       ),
@@ -2157,7 +2384,8 @@ class _CoupleSpaceHubPageState extends State<CoupleSpaceHubPage>
                   ],
                 ),
               ),
-              if (space.safetyVerified)
+              if (space.safetyVerified) ...<Widget>[
+                const SizedBox(width: 8),
                 Flexible(
                   flex: 0,
                   child: Container(
@@ -2179,20 +2407,23 @@ class _CoupleSpaceHubPageState extends State<CoupleSpaceHubPage>
                           color: widget.theme.successColor,
                         ),
                         const SizedBox(width: 4),
-                        Text(
-                          '纹章已验真',
-                          maxLines: 1,
-                          overflow: TextOverflow.ellipsis,
-                          style: ThemeTypography.editorialCaptionStyle(
-                            color: widget.theme.successColor,
-                            fontSize: 11.2,
-                            fontWeight: FontWeight.w600,
+                        Flexible(
+                          child: Text(
+                            '纹章已验真',
+                            maxLines: 1,
+                            overflow: TextOverflow.ellipsis,
+                            style: ThemeTypography.editorialCaptionStyle(
+                              color: widget.theme.successColor,
+                              fontSize: 11.2,
+                              fontWeight: FontWeight.w600,
+                            ),
                           ),
                         ),
                       ],
                     ),
                   ),
                 ),
+              ],
             ],
           ),
           const SizedBox(height: 16),
@@ -2414,6 +2645,7 @@ class _CoupleSpaceHubPageState extends State<CoupleSpaceHubPage>
 
   Widget _buildWaxPairingRitualCard(CoupleSpace space) {
     final step = _currentRitualStep;
+    final String partnerName = _resolvePartnerDisplayName(space);
     return OpticalSurfaceCard(
       key: const Key('wax_pairing_ritual_card'),
       theme: widget.theme,
@@ -2428,7 +2660,9 @@ class _CoupleSpaceHubPageState extends State<CoupleSpaceHubPage>
                   crossAxisAlignment: CrossAxisAlignment.start,
                   children: <Widget>[
                     Text(
-                      '火漆信物配对仪式',
+                      space.isPaired ? '已与 $partnerName 连线' : '和另一半一步连线',
+                      maxLines: 1,
+                      overflow: TextOverflow.ellipsis,
                       style: ThemeTypography.sectionHeadingStyle(
                         color: widget.theme.textPrimary,
                         fontSize: 17,
@@ -2436,7 +2670,9 @@ class _CoupleSpaceHubPageState extends State<CoupleSpaceHubPage>
                     ),
                     const SizedBox(height: 2),
                     Text(
-                      '端到端 X25519 + AES-256-GCM 零知识握手',
+                      space.isPaired
+                          ? '同 Wi-Fi 自动加密同步相册与照片，隐私暗室永不上传'
+                          : '扫一次码即刻连线并自动同步相册，空间名随时可改',
                       style: ThemeTypography.editorialCaptionStyle(
                         color: widget.theme.textSecondary,
                       ),
@@ -2444,16 +2680,22 @@ class _CoupleSpaceHubPageState extends State<CoupleSpaceHubPage>
                   ],
                 ),
               ),
-              if (space.isPaired && space.safetyVerified)
+              if (space.isPaired) ...<Widget>[
+                const SizedBox(width: 8),
                 Icon(
-                  Icons.verified_rounded,
-                  size: 22,
-                  color: widget.theme.successColor,
+                  widget.store.hasLiveConnectedPeer
+                      ? Icons.favorite_rounded
+                      : Icons.wifi_tethering_rounded,
+                  size: 20,
+                  color: widget.store.hasLiveConnectedPeer
+                      ? widget.theme.successColor
+                      : widget.theme.accent,
                 ),
+              ],
             ],
           ),
           const SizedBox(height: 14),
-          _buildStepBar(step, space.safetyVerified),
+          _buildStepBar(step, space.isPaired),
           const SizedBox(height: 18),
           if (step == 1) _buildRitualStep1(),
           if (step == 2) _buildRitualStep2(),
@@ -2463,19 +2705,20 @@ class _CoupleSpaceHubPageState extends State<CoupleSpaceHubPage>
     );
   }
 
-  Widget _buildStepBar(int activeStep, bool verified) {
-    const labels = <String>['创建空间', '信物口令', '纹章落印'];
+  Widget _buildStepBar(int activeStep, bool isPaired) {
+    const labels = <String>['邀请或扫码', '连线自动同步'];
+    final int stageIndex = isPaired ? 2 : 1;
     return LayoutBuilder(
       builder: (context, constraints) {
         final compact = constraints.maxWidth < 290;
         return Row(
-          children: List<Widget>.generate(3, (index) {
+          children: List<Widget>.generate(2, (index) {
             final number = index + 1;
-            final done = number < activeStep || (number == 3 && verified);
-            final active = number == activeStep;
+            final done = isPaired || number < stageIndex;
+            final active = !isPaired && number == stageIndex;
             return Expanded(
               child: Semantics(
-                selected: active,
+                selected: active || (isPaired && number == 2),
                 label:
                     '第 $number 步：${labels[index]}${done ? '，已完成' : (active ? '，进行中' : '')}',
                 child: Row(
@@ -2516,7 +2759,9 @@ class _CoupleSpaceHubPageState extends State<CoupleSpaceHubPage>
                           color: active || done
                               ? widget.theme.textPrimary
                               : widget.theme.textSecondary,
-                          fontWeight: active ? FontWeight.w600 : FontWeight.w400,
+                          fontWeight: active || (isPaired && number == 2)
+                              ? FontWeight.w600
+                              : FontWeight.w400,
                           fontSize: compact ? 11.2 : 12,
                         ),
                       ),
@@ -2531,157 +2776,411 @@ class _CoupleSpaceHubPageState extends State<CoupleSpaceHubPage>
     );
   }
 
-  Widget _buildRitualStep1() {
-    return Column(
-      crossAxisAlignment: CrossAxisAlignment.stretch,
-      children: <Widget>[
-        Row(
-          children: <Widget>[
-            Expanded(
-              child: _ChoiceCapsule(
-                key: const Key('ritual_mode_create'),
-                theme: widget.theme,
-                label: '发起新空间',
-                icon: Icons.auto_awesome_outlined,
-                selected: !_joinMode,
-                onTap: _isUiBusy
-                    ? null
-                    : () => setState(() => _joinMode = false),
-              ),
-            ),
-            const SizedBox(width: 8),
-            Expanded(
-              child: _ChoiceCapsule(
-                key: const Key('ritual_mode_join'),
-                theme: widget.theme,
-                label: '扫码 / 粘贴加入',
-                icon: Icons.qr_code_scanner_rounded,
-                selected: _joinMode,
-                onTap: _isUiBusy
-                    ? null
-                    : () => setState(() => _joinMode = true),
-              ),
-            ),
-          ],
+  Widget _buildNearbyLanPeersCard() {
+    final peers = widget.store.discoveredPeers;
+    if (peers.isEmpty) return const SizedBox.shrink();
+    return Container(
+      key: const Key('hub_nearby_lan_peers_card'),
+      padding: const EdgeInsets.all(12),
+      decoration: BoxDecoration(
+        color: widget.theme.successColor.withValues(alpha: 0.08),
+        borderRadius: BorderRadius.circular(14),
+        border: Border.all(
+          color: widget.theme.successColor.withValues(alpha: 0.35),
+          width: 0.7,
         ),
-        const SizedBox(height: 16),
-        if (!_joinMode) ...<Widget>[
-          TextField(
-            key: const Key('pairing_space_name_field'),
-            controller: _spaceNameCtrl,
-            enabled: !_isUiBusy,
-            style: ThemeTypography.bodyStyle(color: widget.theme.textPrimary),
-            decoration: _inputDecoration('双人空间名称', '例如：我们的记忆空间'),
-          ),
-          const SizedBox(height: 12),
-          TextField(
-            key: const Key('pairing_my_nickname_field'),
-            controller: _myNicknameCtrl,
-            enabled: !_isUiBusy,
-            style: ThemeTypography.bodyStyle(color: widget.theme.textPrimary),
-            decoration: _inputDecoration('我的昵称', '例如：林深'),
-          ),
-          const SizedBox(height: 14),
-          Text(
-            '选择我的莫兰迪微色点',
-            style: ThemeTypography.editorialCaptionStyle(
-              color: widget.theme.textSecondary,
-            ),
+      ),
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.stretch,
+        children: <Widget>[
+          Row(
+            children: <Widget>[
+              Icon(
+                Icons.wifi_tethering_rounded,
+                size: 16,
+                color: widget.theme.successColor,
+              ),
+              const SizedBox(width: 6),
+              Expanded(
+                child: Text(
+                  '附近同 Wi-Fi 发现伴侣设备',
+                  maxLines: 1,
+                  overflow: TextOverflow.ellipsis,
+                  style: ThemeTypography.sectionHeadingStyle(
+                    color: widget.theme.textPrimary,
+                    fontSize: 13.4,
+                  ),
+                ),
+              ),
+            ],
           ),
           const SizedBox(height: 8),
-          Wrap(
-            spacing: 8,
-            runSpacing: 6,
-            children: _morandiSwatches.map((swatch) {
-              final selected = swatch.id == _selectedSwatchId;
-              return Semantics(
-                button: true,
-                selected: selected,
-                enabled: !_isUiBusy,
-                label: '选择微色点：${swatch.label}',
-                child: ConstrainedBox(
-                  constraints: const BoxConstraints(minHeight: 44),
-                  child: Align(
-                    widthFactor: 1.0,
+          for (final peer in peers) ...<Widget>[
+            Row(
+              children: <Widget>[
+                Expanded(
+                  child: Text(
+                    peer.deviceName.trim().isNotEmpty
+                        ? peer.deviceName.trim()
+                        : '同 Wi-Fi 伴侣设备',
+                    maxLines: 1,
+                    overflow: TextOverflow.ellipsis,
+                    style: ThemeTypography.bodyStyle(
+                      color: widget.theme.textPrimary,
+                      fontSize: 13.0,
+                      fontWeight: FontWeight.w500,
+                    ),
+                  ),
+                ),
+                const SizedBox(width: 8),
+                Flexible(
+                  flex: 0,
+                  child: Semantics(
+                    button: true,
+                    label: '一键连线 ${peer.deviceName}',
                     child: SpringPressable(
-                      key: Key('morandi_swatch_${swatch.id}'),
+                      key: Key('hub_nearby_peer_connect_${peer.deviceId}'),
                       onTap: _isUiBusy
                           ? null
                           : () {
-                              unawaited(
-                                HapticsService.instance.trigger(
-                                  HapticCue.lightTap,
-                                ),
-                              );
-                              setState(() => _selectedSwatchId = swatch.id);
-                              _mergeAndRememberTransportMeta(<String, dynamic>{
-                                'myMorandiSwatchId': swatch.id,
-                              });
+                              if (widget.store.isPaired) {
+                                unawaited(
+                                  _autoConnectAndBackfillAfterPairing(
+                                    peerHost: peer.host,
+                                    peerPort: peer.port,
+                                  ),
+                                );
+                              } else {
+                                unawaited(_handleOpenCameraScannerForJoin());
+                              }
                             },
                       borderRadius: 999,
                       child: Container(
+                        constraints: const BoxConstraints(minHeight: 40),
                         padding: const EdgeInsets.symmetric(
-                          horizontal: 11,
+                          horizontal: 12,
                           vertical: 8,
                         ),
                         decoration: BoxDecoration(
-                          color: selected
-                              ? swatch.color.withValues(alpha: 0.16)
-                              : widget.theme.surfaceSecondary.withValues(
-                                  alpha: 0.45,
-                                ),
+                          color: widget.theme.controlActiveBg,
                           borderRadius: BorderRadius.circular(999),
-                          border: Border.all(
-                            color: selected
-                                ? swatch.color
-                                : widget.theme.cardBorderColor,
-                            width: selected ? 1.0 : 0.6,
-                          ),
                         ),
-                        child: Row(
-                          mainAxisSize: MainAxisSize.min,
-                          children: <Widget>[
-                            Container(
-                              width: 12,
-                              height: 12,
-                              decoration: BoxDecoration(
-                                shape: BoxShape.circle,
-                                color: swatch.color,
-                              ),
-                            ),
-                            const SizedBox(width: 6),
-                            Text(
-                              swatch.label,
-                              style: ThemeTypography.editorialCaptionStyle(
-                                color: widget.theme.textPrimary,
-                                fontSize: 12,
-                                fontWeight: selected
-                                    ? FontWeight.w600
-                                    : FontWeight.w400,
-                              ),
-                            ),
-                          ],
+                        child: Text(
+                          widget.store.isPaired ? '一键连线' : '扫码连线',
+                          maxLines: 1,
+                          overflow: TextOverflow.ellipsis,
+                          style: ThemeTypography.editorialCaptionStyle(
+                            color: widget.theme.controlActiveFg,
+                            fontSize: 11.6,
+                            fontWeight: FontWeight.w600,
+                          ),
                         ),
                       ),
                     ),
                   ),
                 ),
+              ],
+            ),
+            if (peer != peers.last) const SizedBox(height: 6),
+          ],
+        ],
+      ),
+    );
+  }
+
+  Widget _buildRitualStep1() {
+    final bool reduceMotion = AppMotion.reduceMotionOf(context);
+    final Widget customizeForm = _customizeExpanded
+        ? Padding(
+            key: const Key('pairing_customize_panel'),
+            padding: const EdgeInsets.only(top: 12),
+            child: Column(
+              crossAxisAlignment: CrossAxisAlignment.stretch,
+              children: <Widget>[
+                TextField(
+                  key: const Key('pairing_space_name_field'),
+                  controller: _spaceNameCtrl,
+                  enabled: !_isUiBusy,
+                  style: ThemeTypography.bodyStyle(
+                    color: widget.theme.textPrimary,
+                  ),
+                  decoration: _inputDecoration('双人空间名称', '默认：我们的记忆空间'),
+                ),
+                const SizedBox(height: 10),
+                TextField(
+                  key: const Key('pairing_my_nickname_field'),
+                  controller: _myNicknameCtrl,
+                  enabled: !_isUiBusy,
+                  style: ThemeTypography.bodyStyle(
+                    color: widget.theme.textPrimary,
+                  ),
+                  decoration: _inputDecoration(
+                    '我的昵称（选填）',
+                    '例如：林深（伴侣未填时默认显示 Ta）',
+                  ),
+                ),
+                const SizedBox(height: 12),
+                Text(
+                  '我的专属色点',
+                  style: ThemeTypography.editorialCaptionStyle(
+                    color: widget.theme.textSecondary,
+                  ),
+                ),
+                const SizedBox(height: 8),
+                Wrap(
+                  spacing: 8,
+                  runSpacing: 6,
+                  children: _morandiSwatches.map((swatch) {
+                    final selected = swatch.id == _selectedSwatchId;
+                    return Semantics(
+                      button: true,
+                      selected: selected,
+                      enabled: !_isUiBusy,
+                      label: '选择微色点：${swatch.label}',
+                      child: ConstrainedBox(
+                        constraints: const BoxConstraints(minHeight: 44),
+                        child: Align(
+                          widthFactor: 1.0,
+                          child: SpringPressable(
+                            key: Key('morandi_swatch_${swatch.id}'),
+                            onTap: _isUiBusy
+                                ? null
+                                : () {
+                                    unawaited(
+                                      HapticsService.instance.trigger(
+                                        HapticCue.lightTap,
+                                      ),
+                                    );
+                                    setState(
+                                      () => _selectedSwatchId = swatch.id,
+                                    );
+                                    _mergeAndRememberTransportMeta(
+                                      <String, dynamic>{
+                                        'myMorandiSwatchId': swatch.id,
+                                      },
+                                    );
+                                  },
+                            borderRadius: 999,
+                            child: Container(
+                              padding: const EdgeInsets.symmetric(
+                                horizontal: 11,
+                                vertical: 8,
+                              ),
+                              decoration: BoxDecoration(
+                                color: selected
+                                    ? swatch.color.withValues(alpha: 0.16)
+                                    : widget.theme.surfaceSecondary.withValues(
+                                        alpha: 0.45,
+                                      ),
+                                borderRadius: BorderRadius.circular(999),
+                                border: Border.all(
+                                  color: selected
+                                      ? swatch.color
+                                      : widget.theme.cardBorderColor,
+                                  width: selected ? 1.0 : 0.6,
+                                ),
+                              ),
+                              child: Row(
+                                mainAxisSize: MainAxisSize.min,
+                                children: <Widget>[
+                                  Container(
+                                    width: 12,
+                                    height: 12,
+                                    decoration: BoxDecoration(
+                                      shape: BoxShape.circle,
+                                      color: swatch.color,
+                                    ),
+                                  ),
+                                  const SizedBox(width: 6),
+                                  Flexible(
+                                    child: Text(
+                                      swatch.label,
+                                      maxLines: 1,
+                                      overflow: TextOverflow.ellipsis,
+                                      style:
+                                          ThemeTypography.editorialCaptionStyle(
+                                            color: widget.theme.textPrimary,
+                                            fontSize: 12,
+                                            fontWeight: selected
+                                                ? FontWeight.w600
+                                                : FontWeight.w400,
+                                          ),
+                                    ),
+                                  ),
+                                ],
+                              ),
+                            ),
+                          ),
+                        ),
+                      ),
+                    );
+                  }).toList(growable: false),
+                ),
+              ],
+            ),
+          )
+        : const SizedBox.shrink();
+
+    return Column(
+      crossAxisAlignment: CrossAxisAlignment.stretch,
+      children: <Widget>[
+        LayoutBuilder(
+          builder: (ctx, constraints) {
+            final double textScale = MediaQuery.textScalerOf(ctx).scale(1.0);
+            final bool stackModeTabs =
+                constraints.maxWidth < 290 || textScale >= 1.25;
+            final Widget createBtn = _ChoiceCapsule(
+              key: const Key('ritual_mode_create'),
+              theme: widget.theme,
+              label: '邀请另一半',
+              icon: Icons.qr_code_2_rounded,
+              selected: !_joinMode,
+              onTap: _isUiBusy
+                  ? null
+                  : () => setState(() => _joinMode = false),
+            );
+            final Widget joinBtn = _ChoiceCapsule(
+              key: const Key('ritual_mode_join'),
+              theme: widget.theme,
+              label: '扫码加入',
+              icon: Icons.qr_code_scanner_rounded,
+              selected: _joinMode,
+              onTap: _isUiBusy ? null : () => setState(() => _joinMode = true),
+            );
+            if (stackModeTabs) {
+              return Column(
+                crossAxisAlignment: CrossAxisAlignment.stretch,
+                children: <Widget>[
+                  createBtn,
+                  const SizedBox(height: 8),
+                  joinBtn,
+                ],
               );
-            }).toList(growable: false),
+            }
+            return Row(
+              children: <Widget>[
+                Expanded(child: createBtn),
+                const SizedBox(width: 8),
+                Expanded(child: joinBtn),
+              ],
+            );
+          },
+        ),
+        const SizedBox(height: 16),
+        if (!_joinMode) ...<Widget>[
+          Container(
+            padding: const EdgeInsets.all(14),
+            decoration: BoxDecoration(
+              color: widget.theme.surfaceSecondary.withValues(alpha: 0.45),
+              borderRadius: BorderRadius.circular(16),
+              border: Border.all(
+                color: widget.theme.cardBorderColor,
+                width: 0.6,
+              ),
+            ),
+            child: Column(
+              crossAxisAlignment: CrossAxisAlignment.start,
+              children: <Widget>[
+                Text(
+                  '点一下生成邀请二维码，另一半扫一扫就自动连上线',
+                  style: ThemeTypography.bodyStyle(
+                    color: widget.theme.textPrimary,
+                    fontSize: 13.6,
+                    fontWeight: FontWeight.w500,
+                    height: 1.45,
+                  ),
+                ),
+                const SizedBox(height: 4),
+                Text(
+                  '连上同一 Wi-Fi 后会自动同步相册与照片，空间名与称呼配对后随时可改。',
+                  style: ThemeTypography.editorialCaptionStyle(
+                    color: widget.theme.textSecondary,
+                    fontSize: 11.8,
+                    height: 1.45,
+                  ),
+                ),
+              ],
+            ),
           ),
-          const SizedBox(height: 16),
+          const SizedBox(height: 14),
           _PrimaryActionButton(
             key: const Key('generate_wax_invite_btn'),
             theme: widget.theme,
-            label: _isUiBusy ? '正在铸造信物…' : '生成 10 分钟火漆信物',
-            icon: Icons.vpn_key_outlined,
+            label: _isUiBusy ? '正在准备二维码…' : '邀请另一半（生成二维码）',
+            icon: Icons.qr_code_2_rounded,
             onTap: _isUiBusy ? null : _handleCreateInvite,
           ),
+          const SizedBox(height: 10),
+          Semantics(
+            button: true,
+            toggled: _customizeExpanded,
+            label: '自定义空间名、昵称与头像色',
+            child: SpringPressable(
+              key: const Key('pairing_customize_toggle'),
+              onTap: _isUiBusy
+                  ? null
+                  : () {
+                      unawaited(
+                        HapticsService.instance.trigger(HapticCue.lightTap),
+                      );
+                      setState(() => _customizeExpanded = !_customizeExpanded);
+                    },
+              borderRadius: 12,
+              child: Container(
+                constraints: const BoxConstraints(minHeight: 44),
+                padding: const EdgeInsets.symmetric(
+                  horizontal: 10,
+                  vertical: 8,
+                ),
+                child: Row(
+                  children: <Widget>[
+                    Icon(
+                      Icons.tune_rounded,
+                      size: 15,
+                      color: widget.theme.textSecondary,
+                    ),
+                    const SizedBox(width: 6),
+                    Expanded(
+                      child: Text(
+                        '自定义空间名、昵称与头像色（选填）',
+                        maxLines: 1,
+                        overflow: TextOverflow.ellipsis,
+                        style: ThemeTypography.editorialCaptionStyle(
+                          color: widget.theme.textSecondary,
+                          fontSize: 12,
+                        ),
+                      ),
+                    ),
+                    Icon(
+                      _customizeExpanded
+                          ? Icons.keyboard_arrow_up_rounded
+                          : Icons.keyboard_arrow_down_rounded,
+                      size: 18,
+                      color: widget.theme.textSecondary,
+                    ),
+                  ],
+                ),
+              ),
+            ),
+          ),
+          if (reduceMotion)
+            customizeForm
+          else
+            AnimatedSize(
+              duration: AppMotion.quickSwitch,
+              curve: AppMotion.switchCurve,
+              alignment: Alignment.topCenter,
+              child: customizeForm,
+            ),
         ] else ...<Widget>[
+          if (widget.store.discoveredPeers.isNotEmpty) ...<Widget>[
+            _buildNearbyLanPeersCard(),
+            const SizedBox(height: 12),
+          ],
           _PrimaryActionButton(
             key: const Key('open_qr_scanner_btn'),
             theme: widget.theme,
-            label: _isUiBusy ? '正在核验信物…' : '打开相机扫一扫',
+            label: _isUiBusy ? '正在连线…' : '打开相机扫一扫',
             icon: Icons.qr_code_scanner_rounded,
             onTap: _isUiBusy ? null : _handleOpenCameraScannerForJoin,
           ),
@@ -2689,42 +3188,9 @@ class _CoupleSpaceHubPageState extends State<CoupleSpaceHubPage>
           _SecondaryActionButton(
             key: const Key('paste_pairing_payload_btn'),
             theme: widget.theme,
-            label: '粘贴完整加密信物',
+            label: '粘贴伴侣发来的邀请码',
             icon: Icons.content_paste_rounded,
             onTap: _isUiBusy ? null : _handlePasteJoinPayloadFromClipboard,
-          ),
-          const SizedBox(height: 14),
-          Container(
-            padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 10),
-            decoration: BoxDecoration(
-              color: widget.theme.surfaceSecondary.withValues(alpha: 0.45),
-              borderRadius: BorderRadius.circular(14),
-              border: Border.all(
-                color: widget.theme.cardBorderColor,
-                width: 0.6,
-              ),
-            ),
-            child: Row(
-              crossAxisAlignment: CrossAxisAlignment.start,
-              children: <Widget>[
-                Icon(
-                  Icons.verified_user_outlined,
-                  size: 16,
-                  color: widget.theme.accent,
-                ),
-                const SizedBox(width: 8),
-                Expanded(
-                  child: Text(
-                    '统一识别伴侣火漆邀请码（withyou://pair）、同账号多设备授权码（withyou://dev）与伴侣回执码（withyou://ack）。6 位短码仅用于当面口头核对。',
-                    style: ThemeTypography.editorialCaptionStyle(
-                      color: widget.theme.textSecondary,
-                      fontSize: 11.6,
-                      height: 1.45,
-                    ),
-                  ),
-                ),
-              ],
-            ),
           ),
           const SizedBox(height: 12),
           TextField(
@@ -2740,23 +3206,16 @@ class _CoupleSpaceHubPageState extends State<CoupleSpaceHubPage>
               fontSize: 12.8,
             ),
             decoration: _inputDecoration(
-              '或手动粘贴完整加密信物',
-              'withyou://pair?v=1&d=… / withyou://dev?…',
+              '或手动粘贴邀请码 / 设备授权码',
+              '粘贴伴侣分享的邀请内容',
             ),
           ),
           const SizedBox(height: 12),
-          TextField(
-            controller: _myNicknameCtrl,
-            enabled: !_isUiBusy,
-            style: ThemeTypography.bodyStyle(color: widget.theme.textPrimary),
-            decoration: _inputDecoration('我的昵称', '例如：阿柠'),
-          ),
-          const SizedBox(height: 14),
           _PrimaryActionButton(
             key: const Key('join_by_code_submit_btn'),
             theme: widget.theme,
-            label: _isUiBusy ? '正在解析信物…' : '解析加密信物并加入',
-            icon: Icons.shield_outlined,
+            label: _isUiBusy ? '正在连线…' : '立即加入',
+            icon: Icons.favorite_outline_rounded,
             onTap: _isUiBusy ? null : _handleJoinByCode,
           ),
         ],
@@ -2804,7 +3263,7 @@ class _CoupleSpaceHubPageState extends State<CoupleSpaceHubPage>
                         const SizedBox(width: 8),
                         Expanded(
                           child: Text(
-                            '上次发起的火漆邀请仍在等待伴侣回执',
+                            '正在等待伴侣扫码加入',
                             style: ThemeTypography.sectionHeadingStyle(
                               color: widget.theme.textPrimary,
                               fontSize: 14.8,
@@ -2842,7 +3301,7 @@ class _CoupleSpaceHubPageState extends State<CoupleSpaceHubPage>
                 ),
                 const SizedBox(height: 8),
                 Text(
-                  '出于零明文密钥安全原则，重启后不直接缓存上次的二维码明文。若伴侣已扫描完成，可直接点击下方核验其回执码；或重新生成新二维码、取消本次配对。',
+                  '可点击重新生成二维码让伴侣扫描；若伴侣异地已扫码，也可点击下方录入伴侣回执码。',
                   style: ThemeTypography.editorialCaptionStyle(
                     color: widget.theme.textSecondary,
                     fontSize: 12,
@@ -2856,30 +3315,45 @@ class _CoupleSpaceHubPageState extends State<CoupleSpaceHubPage>
           _PrimaryActionButton(
             key: const Key('partner_scanned_next_btn'),
             theme: widget.theme,
-            label: '扫伴侣回执码完成核验',
+            label: '异地 / 手动扫码或粘贴伴侣回执',
             icon: Icons.qr_code_scanner_rounded,
             onTap: _isUiBusy ? null : _handleOpenPartnerReceiptSheet,
           ),
           const SizedBox(height: 10),
-          Row(
-            children: <Widget>[
-              Expanded(
-                child: _SecondaryActionButton(
-                  theme: widget.theme,
-                  label: '重新生成二维码',
-                  onTap: _isUiBusy ? null : _handleCreateInvite,
-                ),
-              ),
-              const SizedBox(width: 10),
-              Expanded(
-                child: _SecondaryActionButton(
-                  key: const Key('cancel_pending_pairing_btn'),
-                  theme: widget.theme,
-                  label: '取消本次配对',
-                  onTap: _isUiBusy ? null : _handleCancelPendingPairing,
-                ),
-              ),
-            ],
+          LayoutBuilder(
+            builder: (ctx, constraints) {
+              final double textScale = MediaQuery.textScalerOf(ctx).scale(1.0);
+              final bool stackBtns =
+                  constraints.maxWidth < 290 || textScale >= 1.25;
+              final Widget regenBtn = _SecondaryActionButton(
+                theme: widget.theme,
+                label: '重新生成二维码',
+                onTap: _isUiBusy ? null : _handleCreateInvite,
+              );
+              final Widget cancelBtn = _SecondaryActionButton(
+                key: const Key('cancel_pending_pairing_btn'),
+                theme: widget.theme,
+                label: '取消本次配对',
+                onTap: _isUiBusy ? null : _handleCancelPendingPairing,
+              );
+              if (stackBtns) {
+                return Column(
+                  crossAxisAlignment: CrossAxisAlignment.stretch,
+                  children: <Widget>[
+                    regenBtn,
+                    const SizedBox(height: 8),
+                    cancelBtn,
+                  ],
+                );
+              }
+              return Row(
+                children: <Widget>[
+                  Expanded(child: regenBtn),
+                  const SizedBox(width: 10),
+                  Expanded(child: cancelBtn),
+                ],
+              );
+            },
           ),
         ],
       );
@@ -2908,29 +3382,30 @@ class _CoupleSpaceHubPageState extends State<CoupleSpaceHubPage>
               _AdaptiveStandardQrView(
                 key: const Key('wax_pairing_qr_widget'),
                 data: compactQrPayload,
-                size: 192,
+                size: 204,
                 theme: widget.theme,
                 centerSealColor: WaxSealStyle.crimsonSea.waxColor,
                 centerSealSymbol: '♡',
-                semanticsLabel: '火漆配对标准二维码',
+                semanticsLabel: '邀请另一半二维码',
               ),
-              const SizedBox(height: 14),
+              const SizedBox(height: 12),
               Text(
-                '当面核验短码（供口头核对是否同一张码）',
+                '让另一半打开「扫码加入」扫一下，同 Wi-Fi 下自动连线同步',
                 textAlign: TextAlign.center,
-                style: ThemeTypography.editorialCaptionStyle(
-                  color: widget.theme.textSecondary,
-                  fontSize: 11.6,
+                style: ThemeTypography.bodyStyle(
+                  color: widget.theme.textPrimary,
+                  fontSize: 13.0,
+                  fontWeight: FontWeight.w500,
                 ),
               ),
-              const SizedBox(height: 4),
+              const SizedBox(height: 6),
               Text(
                 _activeSixDigitCode,
                 key: const Key('wax_pairing_six_digit_code'),
                 style: ThemeTypography.displayNumeralStyle(
-                  color: widget.theme.textPrimary,
-                  fontSize: 28,
-                  letterSpacing: 2.2,
+                  color: widget.theme.textSecondary,
+                  fontSize: 20,
+                  letterSpacing: 2.0,
                 ),
               ),
               const SizedBox(height: 8),
@@ -2969,14 +3444,18 @@ class _CoupleSpaceHubPageState extends State<CoupleSpaceHubPage>
                                   : widget.theme.accent,
                             ),
                             const SizedBox(width: 5),
-                            Text(
-                              expired ? '已过期' : '有效期 $countdown',
-                              key: const Key('wax_invite_countdown_text'),
-                              style: ThemeTypography.monoMetaStyle(
-                                color: expired
-                                    ? widget.theme.dangerColor
-                                    : widget.theme.textPrimary,
-                                fontSize: 12,
+                            Flexible(
+                              child: Text(
+                                expired ? '已过期' : '有效期 $countdown',
+                                key: const Key('wax_invite_countdown_text'),
+                                maxLines: 1,
+                                overflow: TextOverflow.ellipsis,
+                                style: ThemeTypography.monoMetaStyle(
+                                  color: expired
+                                      ? widget.theme.dangerColor
+                                      : widget.theme.textPrimary,
+                                  fontSize: 12,
+                                ),
                               ),
                             ),
                           ],
@@ -2985,7 +3464,7 @@ class _CoupleSpaceHubPageState extends State<CoupleSpaceHubPage>
                       Semantics(
                         button: true,
                         enabled: !expired,
-                        label: expired ? '加密信物已过期不可复制' : '复制加密信物',
+                        label: expired ? '邀请码已过期不可复制' : '复制邀请码发给另一半',
                         child: ConstrainedBox(
                           constraints: const BoxConstraints(minHeight: 44),
                           child: Align(
@@ -2998,7 +3477,7 @@ class _CoupleSpaceHubPageState extends State<CoupleSpaceHubPage>
                                       if (invite.isExpiredAt(_nowMs())) {
                                         GlassToast.show(
                                           context,
-                                          '当前火漆信物已超时失效，请重新生成',
+                                          '当前邀请已超时失效，请重新生成',
                                           theme: widget.theme,
                                           icon: Icons.schedule_rounded,
                                         );
@@ -3011,7 +3490,7 @@ class _CoupleSpaceHubPageState extends State<CoupleSpaceHubPage>
                                       );
                                       GlassToast.show(
                                         context,
-                                        '已复制加密信物（含空间主密钥，请仅通过私密渠道发给伴侣并及时清理剪贴板）',
+                                        '已复制邀请码，请直接私发给伴侣',
                                         theme: widget.theme,
                                         icon: Icons.qr_code_2_rounded,
                                       );
@@ -3043,66 +3522,22 @@ class _CoupleSpaceHubPageState extends State<CoupleSpaceHubPage>
                                           : widget.theme.accent,
                                     ),
                                     const SizedBox(width: 5),
-                                    Text(
-                                      expired ? '信物已过期' : '复制加密信物',
-                                      style:
-                                          ThemeTypography.editorialCaptionStyle(
-                                            color: expired
-                                                ? widget.theme.textSecondary
-                                                : widget.theme.textPrimary,
-                                            fontSize: 11.8,
-                                            fontWeight: FontWeight.w500,
-                                          ),
+                                    Flexible(
+                                      child: Text(
+                                        expired ? '已过期' : '复制邀请码',
+                                        maxLines: 1,
+                                        overflow: TextOverflow.ellipsis,
+                                        style:
+                                            ThemeTypography.editorialCaptionStyle(
+                                              color: expired
+                                                  ? widget.theme.textSecondary
+                                                  : widget.theme.textPrimary,
+                                              fontSize: 11.8,
+                                              fontWeight: FontWeight.w500,
+                                            ),
+                                      ),
                                     ),
                                   ],
-                                ),
-                              ),
-                            ),
-                          ),
-                        ),
-                      ),
-                      Semantics(
-                        button: true,
-                        label: '复制当面核验短码',
-                        child: ConstrainedBox(
-                          constraints: const BoxConstraints(minHeight: 44),
-                          child: Align(
-                            widthFactor: 1.0,
-                            child: SpringPressable(
-                              key: const Key('copy_wax_code_btn'),
-                              onTap: () {
-                                unawaited(
-                                  Clipboard.setData(
-                                    ClipboardData(text: _activeSixDigitCode),
-                                  ),
-                                );
-                                GlassToast.show(
-                                  context,
-                                  '已复制当面核验短码 $_activeSixDigitCode',
-                                  theme: widget.theme,
-                                  icon: Icons.verified_outlined,
-                                );
-                              },
-                              borderRadius: 999,
-                              child: Container(
-                                padding: const EdgeInsets.symmetric(
-                                  horizontal: 11,
-                                  vertical: 7,
-                                ),
-                                decoration: BoxDecoration(
-                                  color: widget.theme.cardSurfaceBg,
-                                  borderRadius: BorderRadius.circular(999),
-                                  border: Border.all(
-                                    color: widget.theme.cardBorderColor,
-                                    width: 0.6,
-                                  ),
-                                ),
-                                child: Text(
-                                  '复制核验短码',
-                                  style: ThemeTypography.editorialCaptionStyle(
-                                    color: widget.theme.textSecondary,
-                                    fontSize: 11.8,
-                                  ),
                                 ),
                               ),
                             ),
@@ -3126,12 +3561,13 @@ class _CoupleSpaceHubPageState extends State<CoupleSpaceHubPage>
                   ),
                   child: Text(
                     lanListenerReady
-                        ? '本机局域网监听已就绪 ${invite.lanHost}:${invite.lanPort} · 同 Wi-Fi 扫码后将自动接收公钥回执'
-                        : '已内嵌本机局域网地址 ${invite.lanHost}:${invite.lanPort} · 同 Wi-Fi 扫码后可自动回传公钥回执',
+                        ? '同 Wi-Fi 自动连线已就绪 · 对方扫一次即可完成连线并同步'
+                        : '已就绪 · 双方在同一 Wi-Fi 下扫码可自动完成连线',
                     textAlign: TextAlign.center,
-                    style: ThemeTypography.monoMetaStyle(
+                    style: ThemeTypography.editorialCaptionStyle(
                       color: widget.theme.successColor,
-                      fontSize: 11.0,
+                      fontSize: 11.4,
+                      fontWeight: FontWeight.w500,
                     ),
                   ),
                 ),
@@ -3139,67 +3575,54 @@ class _CoupleSpaceHubPageState extends State<CoupleSpaceHubPage>
             ],
           ),
         ),
-        const SizedBox(height: 14),
-        Container(
-          padding: const EdgeInsets.all(12),
-          decoration: BoxDecoration(
-            color: widget.theme.surfaceSecondary.withValues(alpha: 0.40),
-            borderRadius: BorderRadius.circular(14),
-            border: Border.all(
-              color: widget.theme.cardBorderColor,
-              width: 0.6,
-            ),
-          ),
-          child: Row(
-            crossAxisAlignment: CrossAxisAlignment.start,
-            children: <Widget>[
-              Icon(
-                Icons.swap_horiz_rounded,
-                size: 17,
-                color: widget.theme.accent,
-              ),
-              const SizedBox(width: 8),
-              Expanded(
-                child: Text(
-                  '请伴侣打开「扫码 / 粘贴加入」扫描上方二维码。同 Wi-Fi 下将自动尝试局域网回传；异地或未自动跳转时，请点击下方按钮扫描或粘贴伴侣的配对回执码。',
-                  style: ThemeTypography.editorialCaptionStyle(
-                    color: widget.theme.textSecondary,
-                    fontSize: 11.8,
-                    height: 1.45,
-                  ),
-                ),
-              ),
-            ],
-          ),
-        ),
-        const SizedBox(height: 14),
-        _PrimaryActionButton(
+        if (widget.store.discoveredPeers.isNotEmpty) ...<Widget>[
+          const SizedBox(height: 12),
+          _buildNearbyLanPeersCard(),
+        ],
+        const SizedBox(height: 12),
+        // 异地或跨网兜底入口（不再作为强制二次扫码拦截步骤）
+        _SecondaryActionButton(
           key: const Key('partner_scanned_next_btn'),
           theme: widget.theme,
-          label: '扫伴侣回执码完成核验',
+          label: '异地 / 未自动跳转？扫或贴伴侣回执',
           icon: Icons.qr_code_scanner_rounded,
           onTap: _isUiBusy ? null : _handleOpenPartnerReceiptSheet,
         ),
         const SizedBox(height: 10),
-        Row(
-          children: <Widget>[
-            Expanded(
-              child: _SecondaryActionButton(
-                theme: widget.theme,
-                label: '重新生成',
-                onTap: _isUiBusy ? null : _handleCreateInvite,
-              ),
-            ),
-            const SizedBox(width: 10),
-            Expanded(
-              child: _SecondaryActionButton(
-                key: const Key('cancel_pending_pairing_btn'),
-                theme: widget.theme,
-                label: '取消本次配对',
-                onTap: _isUiBusy ? null : _handleCancelPendingPairing,
-              ),
-            ),
-          ],
+        LayoutBuilder(
+          builder: (ctx, constraints) {
+            final double textScale = MediaQuery.textScalerOf(ctx).scale(1.0);
+            final bool stackBtns =
+                constraints.maxWidth < 290 || textScale >= 1.25;
+            final Widget regenBtn = _SecondaryActionButton(
+              theme: widget.theme,
+              label: '重新生成',
+              onTap: _isUiBusy ? null : _handleCreateInvite,
+            );
+            final Widget cancelBtn = _SecondaryActionButton(
+              key: const Key('cancel_pending_pairing_btn'),
+              theme: widget.theme,
+              label: '取消本次配对',
+              onTap: _isUiBusy ? null : _handleCancelPendingPairing,
+            );
+            if (stackBtns) {
+              return Column(
+                crossAxisAlignment: CrossAxisAlignment.stretch,
+                children: <Widget>[
+                  regenBtn,
+                  const SizedBox(height: 8),
+                  cancelBtn,
+                ],
+              );
+            }
+            return Row(
+              children: <Widget>[
+                Expanded(child: regenBtn),
+                const SizedBox(width: 10),
+                Expanded(child: cancelBtn),
+              ],
+            );
+          },
         ),
       ],
     );
@@ -3290,6 +3713,185 @@ class _CoupleSpaceHubPageState extends State<CoupleSpaceHubPage>
     );
   }
 
+  Widget _buildLiveSyncProgressBanner(CoupleSpace space) {
+    final bool liveConnected = widget.store.hasLiveConnectedPeer;
+    final String partnerName = _resolvePartnerDisplayName(space);
+    final int pendingOps = widget.store.pendingOfflineOpCount;
+
+    Widget buildBody(CoupleSyncProgress? progress) {
+      final bool isBackfilling =
+          progress != null &&
+          (progress.isSyncing ||
+              (progress.totalCount > 0 &&
+                  progress.syncedCount < progress.totalCount));
+      final String headline;
+      if (isBackfilling) {
+        headline =
+            '正在同步相册与照片 ${progress.syncedCount} / ${progress.totalCount} 张';
+      } else if (progress != null && progress.totalCount > 0) {
+        headline = '已同步 ${progress.syncedCount} 张照片 · 双端保持最新';
+      } else if (liveConnected) {
+        headline = '已连线 $partnerName · 相册与照片自动加密同步';
+      } else if (pendingOps > 0) {
+        headline = '待同步 $pendingOps 项 · 连上同一 Wi-Fi 后自动发送';
+      } else {
+        headline = '已配对 $partnerName · 连上同一 Wi-Fi 自动同步';
+      }
+      final String subline = isBackfilling && progress.statusText.isNotEmpty
+          ? progress.statusText
+          : (liveConnected ? '当前局域网实时通道已畅通' : '若双方异地，可在同步中心配置网盘或云中继');
+
+      return Container(
+        key: const Key('hub_live_sync_progress_card'),
+        padding: const EdgeInsets.all(14),
+        decoration: BoxDecoration(
+          color: (liveConnected || isBackfilling)
+              ? widget.theme.successColor.withValues(alpha: 0.09)
+              : widget.theme.surfaceSecondary.withValues(alpha: 0.45),
+          borderRadius: BorderRadius.circular(16),
+          border: Border.all(
+            color: (liveConnected || isBackfilling)
+                ? widget.theme.successColor.withValues(alpha: 0.36)
+                : widget.theme.cardBorderColor,
+            width: 0.7,
+          ),
+        ),
+        child: Column(
+          crossAxisAlignment: CrossAxisAlignment.stretch,
+          children: <Widget>[
+            Row(
+              children: <Widget>[
+                Container(
+                  width: 34,
+                  height: 34,
+                  decoration: BoxDecoration(
+                    shape: BoxShape.circle,
+                    color: liveConnected
+                        ? widget.theme.successColor.withValues(alpha: 0.16)
+                        : widget.theme.cardSurfaceBg,
+                  ),
+                  child: Icon(
+                    isBackfilling
+                        ? Icons.sync_rounded
+                        : (liveConnected
+                              ? Icons.wifi_tethering_rounded
+                              : Icons.cloud_done_outlined),
+                    size: 18,
+                    color: liveConnected || isBackfilling
+                        ? widget.theme.successColor
+                        : widget.theme.textSecondary,
+                  ),
+                ),
+                const SizedBox(width: 10),
+                Expanded(
+                  child: Column(
+                    crossAxisAlignment: CrossAxisAlignment.start,
+                    children: <Widget>[
+                      Text(
+                        headline,
+                        key: const Key('hub_sync_progress_text'),
+                        maxLines: 2,
+                        overflow: TextOverflow.ellipsis,
+                        style: ThemeTypography.bodyStyle(
+                          color: widget.theme.textPrimary,
+                          fontSize: 13.6,
+                          fontWeight: FontWeight.w600,
+                        ),
+                      ),
+                      const SizedBox(height: 2),
+                      Text(
+                        subline,
+                        maxLines: 2,
+                        overflow: TextOverflow.ellipsis,
+                        style: ThemeTypography.editorialCaptionStyle(
+                          color: widget.theme.textSecondary,
+                          fontSize: 11.4,
+                        ),
+                      ),
+                    ],
+                  ),
+                ),
+                const SizedBox(width: 8),
+                Flexible(
+                  flex: 0,
+                  child: Semantics(
+                    button: true,
+                    enabled: !_syncingBackfill,
+                    label: '立即同步相册与照片',
+                    child: SpringPressable(
+                      key: const Key('hub_trigger_backfill_btn'),
+                      onTap: _syncingBackfill
+                          ? null
+                          : _handleManualSyncAndBackfill,
+                      borderRadius: 999,
+                      child: Container(
+                        constraints: const BoxConstraints(minHeight: 40),
+                        padding: const EdgeInsets.symmetric(
+                          horizontal: 12,
+                          vertical: 8,
+                        ),
+                        decoration: BoxDecoration(
+                          color: widget.theme.controlActiveBg.withValues(
+                            alpha: _syncingBackfill ? 0.55 : 1.0,
+                          ),
+                          borderRadius: BorderRadius.circular(999),
+                        ),
+                        child: Text(
+                          _syncingBackfill ? '同步中' : '立即同步',
+                          maxLines: 1,
+                          overflow: TextOverflow.ellipsis,
+                          style: ThemeTypography.editorialCaptionStyle(
+                            color: widget.theme.controlActiveFg,
+                            fontSize: 11.6,
+                            fontWeight: FontWeight.w600,
+                          ),
+                        ),
+                      ),
+                    ),
+                  ),
+                ),
+              ],
+            ),
+            if (isBackfilling && progress.totalCount > 0) ...<Widget>[
+              const SizedBox(height: 10),
+              ClipRRect(
+                borderRadius: BorderRadius.circular(999),
+                child: SizedBox(
+                  height: 6,
+                  child: Stack(
+                    fit: StackFit.expand,
+                    children: <Widget>[
+                      ColoredBox(
+                        color: widget.theme.cardBorderColor.withValues(
+                          alpha: 0.45,
+                        ),
+                      ),
+                      FractionallySizedBox(
+                        alignment: Alignment.centerLeft,
+                        widthFactor: (progress.syncedCount / progress.totalCount)
+                            .clamp(0.05, 1.0),
+                        child: ColoredBox(color: widget.theme.successColor),
+                      ),
+                    ],
+                  ),
+                ),
+              ),
+            ],
+          ],
+        ),
+      );
+    }
+
+    final bridge = widget.coupleLibraryBridge;
+    if (bridge == null) {
+      return buildBody(null);
+    }
+    return ValueListenableBuilder<CoupleSyncProgress>(
+      valueListenable: bridge.syncProgressListenable,
+      builder: (context, progress, _) => buildBody(progress),
+    );
+  }
+
   Widget _buildRitualStep3(CoupleSpace space) {
     final emblems = space.safetyEmblems;
     final verified = space.safetyVerified;
@@ -3301,315 +3903,113 @@ class _CoupleSpaceHubPageState extends State<CoupleSpaceHubPage>
         emblems.length == 4 &&
         !_emblemMismatchFlagged;
 
-    return Column(
-      crossAxisAlignment: CrossAxisAlignment.stretch,
-      children: <Widget>[
-        if (receipt != null) ...<Widget>[
-          _buildMyPartnerReceiptCard(receipt),
-          const SizedBox(height: 16),
-        ] else if (space.isPaired && !verified) ...<Widget>[
-          Align(
-            alignment: Alignment.centerLeft,
-            child: Semantics(
-              button: true,
-              enabled: !_generatingReceipt,
-              label: '展示我的配对回执二维码',
-              child: ConstrainedBox(
-                constraints: const BoxConstraints(minHeight: 44),
-                child: Align(
-                  widthFactor: 1.0,
-                  child: SpringPressable(
-                    key: const Key('show_my_receipt_qr_btn'),
-                    onTap: _generatingReceipt
-                        ? null
-                        : () async {
-                            setState(() => _generatingReceipt = true);
-                            try {
-                              final lan = await widget.store
-                                  .queryLocalLanAddress();
-                              final generated = widget.store
-                                  .buildPartnerPairingReceipt(
-                                    challengeCode: _lastAcceptedChallengeCode,
-                                    lanHost: lan.host,
-                                    lanPort: lan.port,
-                                  );
-                              if (!mounted) return;
-                              if (generated == null) {
-                                GlassToast.show(
-                                  context,
-                                  '当前空间状态暂不支持生成配对回执',
-                                  theme: widget.theme,
-                                  icon: Icons.info_outline_rounded,
-                                );
-                                return;
-                              }
-                              setState(() => _myGeneratedReceipt = generated);
-                            } catch (_) {
-                              if (!mounted) return;
-                              GlassToast.show(
-                                context,
-                                '生成配对回执失败，请稍后重试',
-                                theme: widget.theme,
-                                icon: Icons.error_outline_rounded,
-                              );
-                            } finally {
-                              if (mounted) {
-                                setState(() => _generatingReceipt = false);
-                              }
-                            }
-                          },
-                    borderRadius: 999,
-                    child: Container(
-                      padding: const EdgeInsets.symmetric(
-                        horizontal: 12,
-                        vertical: 8,
-                      ),
-                      decoration: BoxDecoration(
-                        color: widget.theme.surfaceSecondary.withValues(
-                          alpha: 0.55,
-                        ),
-                        borderRadius: BorderRadius.circular(999),
-                        border: Border.all(
-                          color: widget.theme.cardBorderColor,
-                          width: 0.6,
-                        ),
-                      ),
-                      child: Row(
-                        mainAxisSize: MainAxisSize.min,
-                        children: <Widget>[
-                          Icon(
-                            Icons.qr_code_2_rounded,
-                            size: 14,
-                            color: widget.theme.accent,
-                          ),
-                          const SizedBox(width: 6),
-                          Text(
-                            _generatingReceipt
-                                ? '正在生成回执…'
-                                : '展示我的配对回执二维码',
-                            style: ThemeTypography.editorialCaptionStyle(
-                              color: widget.theme.textPrimary,
-                              fontSize: 11.8,
-                              fontWeight: FontWeight.w500,
-                            ),
-                          ),
-                        ],
-                      ),
-                    ),
-                  ),
-                ),
-              ),
-            ),
-          ),
-          const SizedBox(height: 12),
-        ],
-        Text(
-          verified
-              ? '4 枚默契安全纹章已核对落印，你们之间的每一条照片与悄悄话均由双方密钥端到端守护。'
-              : '请与伴侣口头或当面核对屏幕上的 4 枚安全纹章完全一致（可轻点逐枚打卡）后，长按下方火漆章 0.8 秒完成同步落印。',
-          style: ThemeTypography.bodyStyle(
-            color: widget.theme.textSecondary,
-            fontSize: 13.4,
-          ),
-        ),
-        const SizedBox(height: 14),
-        LayoutBuilder(
-          builder: (context, constraints) {
-            final useTwoByTwo =
-                constraints.maxWidth < 310 && emblems.length == 4;
-            if (useTwoByTwo) {
-              return Column(
-                children: <Widget>[
-                  Row(
-                    children: <Widget>[
-                      Expanded(
-                        child: _buildSafetyEmblemTile(
-                          emblems[0],
-                          0,
-                          verified: verified,
-                        ),
-                      ),
-                      const SizedBox(width: 8),
-                      Expanded(
-                        child: _buildSafetyEmblemTile(
-                          emblems[1],
-                          1,
-                          verified: verified,
-                        ),
-                      ),
-                    ],
-                  ),
-                  const SizedBox(height: 8),
-                  Row(
-                    children: <Widget>[
-                      Expanded(
-                        child: _buildSafetyEmblemTile(
-                          emblems[2],
-                          2,
-                          verified: verified,
-                        ),
-                      ),
-                      const SizedBox(width: 8),
-                      Expanded(
-                        child: _buildSafetyEmblemTile(
-                          emblems[3],
-                          3,
-                          verified: verified,
-                        ),
-                      ),
-                    ],
-                  ),
-                ],
-              );
-            }
-            return Row(
-              children: List<Widget>.generate(emblems.length, (index) {
-                return Expanded(
-                  child: Padding(
-                    padding: EdgeInsets.only(
-                      left: index == 0 ? 0 : 4,
-                      right: index == emblems.length - 1 ? 0 : 4,
-                    ),
-                    child: _buildSafetyEmblemTile(
-                      emblems[index],
-                      index,
-                      verified: verified,
-                    ),
-                  ),
-                );
-              }),
-            );
-          },
-        ),
-        if (!verified && space.isPaired && emblems.length == 4) ...<Widget>[
-          const SizedBox(height: 12),
-          Container(
-            key: const Key('safety_emblem_confirm_card'),
-            padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 10),
-            decoration: BoxDecoration(
-              color: _emblemMismatchFlagged
-                  ? widget.theme.dangerColor.withValues(alpha: 0.10)
-                  : widget.theme.surfaceSecondary.withValues(alpha: 0.45),
-              borderRadius: BorderRadius.circular(14),
-              border: Border.all(
-                color: _emblemMismatchFlagged
-                    ? widget.theme.dangerColor.withValues(alpha: 0.45)
-                    : (_emblemsConfirmedByUser
-                          ? widget.theme.successColor.withValues(alpha: 0.45)
-                          : widget.theme.cardBorderColor),
-                width: 0.7,
-              ),
-            ),
+    final Widget privacyVerifyBody = _privacyVerifyExpanded
+        ? Padding(
+            key: const Key('hub_privacy_verify_panel'),
+            padding: const EdgeInsets.only(top: 12),
             child: Column(
               crossAxisAlignment: CrossAxisAlignment.stretch,
               children: <Widget>[
-                Semantics(
-                  button: true,
-                  checked: _emblemsConfirmedByUser && !_emblemMismatchFlagged,
-                  label: '我已与伴侣核对上述 4 枚安全纹章完全一致',
-                  child: SpringPressable(
-                    key: const Key('safety_emblem_confirm_checkbox'),
-                    onTap: () {
-                      unawaited(
-                        HapticsService.instance.trigger(HapticCue.lightTap),
-                      );
-                      setState(() {
-                        _emblemMismatchFlagged = false;
-                        _emblemsConfirmedByUser = !_emblemsConfirmedByUser;
-                        if (_emblemsConfirmedByUser) {
-                          _checkedEmblemIndices
-                            ..clear()
-                            ..addAll(const <int>[0, 1, 2, 3]);
-                        } else {
-                          _checkedEmblemIndices.clear();
-                        }
-                      });
-                    },
-                    borderRadius: 10,
-                    child: Container(
-                      constraints: const BoxConstraints(minHeight: 44),
-                      padding: const EdgeInsets.symmetric(vertical: 4),
-                      child: Row(
-                        children: <Widget>[
-                          Icon(
-                            (_emblemsConfirmedByUser && !_emblemMismatchFlagged)
-                                ? Icons.check_box_rounded
-                                : Icons.check_box_outline_blank_rounded,
-                            size: 19,
-                            color:
-                                (_emblemsConfirmedByUser &&
-                                    !_emblemMismatchFlagged)
-                                ? widget.theme.successColor
-                                : widget.theme.textSecondary,
-                          ),
-                          const SizedBox(width: 8),
-                          Expanded(
-                            child: Text(
-                              '我已与伴侣核对上述 4 枚安全纹章完全一致',
-                              style: ThemeTypography.editorialCaptionStyle(
-                                color: widget.theme.textPrimary,
-                                fontSize: 12.2,
-                                fontWeight: FontWeight.w500,
+                if (receipt != null) ...<Widget>[
+                  _buildMyPartnerReceiptCard(receipt),
+                  const SizedBox(height: 14),
+                ] else if (space.isPaired && !verified) ...<Widget>[
+                  Align(
+                    alignment: Alignment.centerLeft,
+                    child: Semantics(
+                      button: true,
+                      enabled: !_generatingReceipt,
+                      label: '展示我的配对回执二维码',
+                      child: ConstrainedBox(
+                        constraints: const BoxConstraints(minHeight: 44),
+                        child: Align(
+                          widthFactor: 1.0,
+                          child: SpringPressable(
+                            key: const Key('show_my_receipt_qr_btn'),
+                            onTap: _generatingReceipt
+                                ? null
+                                : () async {
+                                    setState(() => _generatingReceipt = true);
+                                    try {
+                                      final lan = await widget.store
+                                          .queryLocalLanAddress();
+                                      final generated = widget.store
+                                          .buildPartnerPairingReceipt(
+                                            challengeCode:
+                                                _lastAcceptedChallengeCode,
+                                            lanHost: lan.host,
+                                            lanPort: lan.port,
+                                          );
+                                      if (!mounted) return;
+                                      if (generated == null) {
+                                        GlassToast.show(
+                                          context,
+                                          '当前空间状态暂不支持生成配对回执',
+                                          theme: widget.theme,
+                                          icon: Icons.info_outline_rounded,
+                                        );
+                                        return;
+                                      }
+                                      setState(
+                                        () => _myGeneratedReceipt = generated,
+                                      );
+                                    } catch (_) {
+                                      if (!mounted) return;
+                                      GlassToast.show(
+                                        context,
+                                        '生成配对回执失败，请稍后重试',
+                                        theme: widget.theme,
+                                        icon: Icons.error_outline_rounded,
+                                      );
+                                    } finally {
+                                      if (mounted) {
+                                        setState(
+                                          () => _generatingReceipt = false,
+                                        );
+                                      }
+                                    }
+                                  },
+                            borderRadius: 999,
+                            child: Container(
+                              padding: const EdgeInsets.symmetric(
+                                horizontal: 12,
+                                vertical: 8,
                               ),
-                            ),
-                          ),
-                        ],
-                      ),
-                    ),
-                  ),
-                ),
-                const SizedBox(height: 4),
-                Align(
-                  alignment: Alignment.centerRight,
-                  child: Semantics(
-                    button: true,
-                    label: _emblemMismatchFlagged
-                        ? '已标记纹章存在差异，点击解除锁定'
-                        : '纹章不一致，立即拦截落印',
-                    child: ConstrainedBox(
-                      constraints: const BoxConstraints(minHeight: 44),
-                      child: Align(
-                        widthFactor: 1.0,
-                        child: SpringPressable(
-                          key: const Key('safety_emblem_mismatch_btn'),
-                          onTap: () {
-                            unawaited(
-                              HapticsService.instance.trigger(
-                                HapticCue.lightTap,
+                              decoration: BoxDecoration(
+                                color: widget.theme.surfaceSecondary.withValues(
+                                  alpha: 0.55,
+                                ),
+                                borderRadius: BorderRadius.circular(999),
+                                border: Border.all(
+                                  color: widget.theme.cardBorderColor,
+                                  width: 0.6,
+                                ),
                               ),
-                            );
-                            setState(() {
-                              _emblemMismatchFlagged = !_emblemMismatchFlagged;
-                              if (_emblemMismatchFlagged) {
-                                _emblemsConfirmedByUser = false;
-                                _checkedEmblemIndices.clear();
-                              }
-                            });
-                            if (_emblemMismatchFlagged) {
-                              GlassToast.show(
-                                context,
-                                '已拦截火漆落印；若双机纹章不一致，请切勿继续同步并立即解绑',
-                                theme: widget.theme,
-                                icon: Icons.gpp_maybe_outlined,
-                              );
-                            }
-                          },
-                          borderRadius: 999,
-                          child: Padding(
-                            padding: const EdgeInsets.symmetric(
-                              horizontal: 8,
-                              vertical: 6,
-                            ),
-                            child: Text(
-                              _emblemMismatchFlagged
-                                  ? '已标记存在差异（点击恢复核对）'
-                                  : '纹章不一致？点击拦截落印',
-                              style: ThemeTypography.editorialCaptionStyle(
-                                color: _emblemMismatchFlagged
-                                    ? widget.theme.dangerColor
-                                    : widget.theme.textSecondary,
-                                fontSize: 11.4,
-                                fontWeight: FontWeight.w500,
+                              child: Row(
+                                mainAxisSize: MainAxisSize.min,
+                                children: <Widget>[
+                                  Icon(
+                                    Icons.qr_code_2_rounded,
+                                    size: 14,
+                                    color: widget.theme.accent,
+                                  ),
+                                  const SizedBox(width: 6),
+                                  Flexible(
+                                    child: Text(
+                                      _generatingReceipt
+                                          ? '正在生成回执…'
+                                          : '展示我的配对回执二维码',
+                                      maxLines: 1,
+                                      overflow: TextOverflow.ellipsis,
+                                      style:
+                                          ThemeTypography.editorialCaptionStyle(
+                                            color: widget.theme.textPrimary,
+                                            fontSize: 11.8,
+                                            fontWeight: FontWeight.w500,
+                                          ),
+                                    ),
+                                  ),
+                                ],
                               ),
                             ),
                           ),
@@ -3617,97 +4017,441 @@ class _CoupleSpaceHubPageState extends State<CoupleSpaceHubPage>
                       ),
                     ),
                   ),
+                  const SizedBox(height: 12),
+                ],
+                Text(
+                  verified
+                      ? '4 枚安全纹章已核对落印，双端密钥指纹完全一致。'
+                      : '双人空间已生效可用。如需额外确认端到端加密指纹，可与伴侣核对下方 4 枚安全纹章并长按落印。',
+                  style: ThemeTypography.bodyStyle(
+                    color: widget.theme.textSecondary,
+                    fontSize: 12.8,
+                  ),
                 ),
-              ],
-            ),
-          ),
-        ],
-        const SizedBox(height: 18),
-        Center(
-          child: Column(
-            children: <Widget>[
-              Semantics(
-                button: true,
-                enabled: canStamp,
-                label: verified
-                    ? '火漆已落印验真'
-                    : (_emblemMismatchFlagged
-                          ? '纹章存在差异，火漆落印已锁定'
-                          : '确认 4 枚安全纹章一致后，长按 0.8 秒火漆章完成同步落印'),
-                child: Listener(
-                  key: const Key('wax_seal_hold_button'),
-                  onPointerDown: verified
-                      ? null
-                      : (event) => _startSealHold(event.pointer),
-                  onPointerUp: verified
-                      ? null
-                      : (event) => _cancelSealHold(event.pointer),
-                  onPointerCancel: verified
-                      ? null
-                      : (event) => _cancelSealHold(event.pointer),
-                  child: RepaintBoundary(
-                    child: AnimatedBuilder(
-                      animation: _sealHoldCtrl,
-                      builder: (context, child) {
-                        final progress = verified ? 1.0 : _sealHoldCtrl.value;
-                        final scale = reduceMotion
-                            ? 1.0
-                            : (_isHoldingSeal ? (1.0 - progress * 0.06) : 1.0);
-                        return Transform.scale(
-                          scale: scale,
-                          child: SizedBox(
-                            width: 112,
-                            height: 112,
-                            child: CustomPaint(
-                              painter: _SealProgressRingPainter(
-                                progress: progress,
-                                trackColor: widget.theme.cardBorderColor,
-                                progressColor: verified
-                                    ? widget.theme.successColor
-                                    : widget.theme.warmGoldInk,
+                const SizedBox(height: 12),
+                LayoutBuilder(
+                  builder: (context, constraints) {
+                    final double textScale = MediaQuery.textScalerOf(
+                      context,
+                    ).scale(1.0);
+                    final useTwoByTwo =
+                        (constraints.maxWidth < 330 || textScale >= 1.25) &&
+                        emblems.length == 4;
+                    if (useTwoByTwo) {
+                      return Column(
+                        children: <Widget>[
+                          Row(
+                            children: <Widget>[
+                              Expanded(
+                                child: _buildSafetyEmblemTile(
+                                  emblems[0],
+                                  0,
+                                  verified: verified,
+                                ),
                               ),
-                              child: Center(
-                                child: WaxSealMedallionWidget(
-                                  style: verified
-                                      ? WaxSealStyle.pineStar
-                                      : WaxSealStyle.crimsonSea,
-                                  size: 84,
+                              const SizedBox(width: 8),
+                              Expanded(
+                                child: _buildSafetyEmblemTile(
+                                  emblems[1],
+                                  1,
+                                  verified: verified,
+                                ),
+                              ),
+                            ],
+                          ),
+                          const SizedBox(height: 8),
+                          Row(
+                            children: <Widget>[
+                              Expanded(
+                                child: _buildSafetyEmblemTile(
+                                  emblems[2],
+                                  2,
+                                  verified: verified,
+                                ),
+                              ),
+                              const SizedBox(width: 8),
+                              Expanded(
+                                child: _buildSafetyEmblemTile(
+                                  emblems[3],
+                                  3,
+                                  verified: verified,
+                                ),
+                              ),
+                            ],
+                          ),
+                        ],
+                      );
+                    }
+                    return Row(
+                      children: List<Widget>.generate(emblems.length, (index) {
+                        return Expanded(
+                          child: Padding(
+                            padding: EdgeInsets.only(
+                              left: index == 0 ? 0 : 4,
+                              right: index == emblems.length - 1 ? 0 : 4,
+                            ),
+                            child: _buildSafetyEmblemTile(
+                              emblems[index],
+                              index,
+                              verified: verified,
+                            ),
+                          ),
+                        );
+                      }),
+                    );
+                  },
+                ),
+                if (!verified && space.isPaired && emblems.length == 4) ...<Widget>[
+                  const SizedBox(height: 12),
+                  Container(
+                    key: const Key('safety_emblem_confirm_card'),
+                    padding: const EdgeInsets.symmetric(
+                      horizontal: 12,
+                      vertical: 10,
+                    ),
+                    decoration: BoxDecoration(
+                      color: _emblemMismatchFlagged
+                          ? widget.theme.dangerColor.withValues(alpha: 0.10)
+                          : widget.theme.surfaceSecondary.withValues(
+                              alpha: 0.45,
+                            ),
+                      borderRadius: BorderRadius.circular(14),
+                      border: Border.all(
+                        color: _emblemMismatchFlagged
+                            ? widget.theme.dangerColor.withValues(alpha: 0.45)
+                            : (_emblemsConfirmedByUser
+                                  ? widget.theme.successColor.withValues(
+                                      alpha: 0.45,
+                                    )
+                                  : widget.theme.cardBorderColor),
+                        width: 0.7,
+                      ),
+                    ),
+                    child: Column(
+                      crossAxisAlignment: CrossAxisAlignment.stretch,
+                      children: <Widget>[
+                        Semantics(
+                          button: true,
+                          checked:
+                              _emblemsConfirmedByUser &&
+                              !_emblemMismatchFlagged,
+                          label: '我已与伴侣核对上述 4 枚安全纹章完全一致',
+                          child: SpringPressable(
+                            key: const Key('safety_emblem_confirm_checkbox'),
+                            onTap: () {
+                              unawaited(
+                                HapticsService.instance.trigger(
+                                  HapticCue.lightTap,
+                                ),
+                              );
+                              setState(() {
+                                _emblemMismatchFlagged = false;
+                                _emblemsConfirmedByUser =
+                                    !_emblemsConfirmedByUser;
+                                if (_emblemsConfirmedByUser) {
+                                  _checkedEmblemIndices
+                                    ..clear()
+                                    ..addAll(const <int>[0, 1, 2, 3]);
+                                } else {
+                                  _checkedEmblemIndices.clear();
+                                }
+                              });
+                            },
+                            borderRadius: 10,
+                            child: Container(
+                              constraints: const BoxConstraints(minHeight: 44),
+                              padding: const EdgeInsets.symmetric(vertical: 4),
+                              child: Row(
+                                children: <Widget>[
+                                  Icon(
+                                    (_emblemsConfirmedByUser &&
+                                            !_emblemMismatchFlagged)
+                                        ? Icons.check_box_rounded
+                                        : Icons.check_box_outline_blank_rounded,
+                                    size: 19,
+                                    color:
+                                        (_emblemsConfirmedByUser &&
+                                            !_emblemMismatchFlagged)
+                                        ? widget.theme.successColor
+                                        : widget.theme.textSecondary,
+                                  ),
+                                  const SizedBox(width: 8),
+                                  Expanded(
+                                    child: Text(
+                                      '我已与伴侣核对上述 4 枚安全纹章完全一致',
+                                      style:
+                                          ThemeTypography.editorialCaptionStyle(
+                                            color: widget.theme.textPrimary,
+                                            fontSize: 12.2,
+                                            fontWeight: FontWeight.w500,
+                                          ),
+                                    ),
+                                  ),
+                                ],
+                              ),
+                            ),
+                          ),
+                        ),
+                        const SizedBox(height: 4),
+                        Align(
+                          alignment: Alignment.centerRight,
+                          child: Semantics(
+                            button: true,
+                            label: _emblemMismatchFlagged
+                                ? '已标记纹章存在差异，点击解除锁定'
+                                : '纹章不一致，立即拦截落印',
+                            child: ConstrainedBox(
+                              constraints: const BoxConstraints(minHeight: 44),
+                              child: Align(
+                                widthFactor: 1.0,
+                                child: SpringPressable(
+                                  key: const Key('safety_emblem_mismatch_btn'),
+                                  onTap: () {
+                                    unawaited(
+                                      HapticsService.instance.trigger(
+                                        HapticCue.lightTap,
+                                      ),
+                                    );
+                                    setState(() {
+                                      _emblemMismatchFlagged =
+                                          !_emblemMismatchFlagged;
+                                      if (_emblemMismatchFlagged) {
+                                        _emblemsConfirmedByUser = false;
+                                        _checkedEmblemIndices.clear();
+                                      }
+                                    });
+                                    if (_emblemMismatchFlagged) {
+                                      GlassToast.show(
+                                        context,
+                                        '已拦截落印；若双机纹章不一致，请立即解除绑定',
+                                        theme: widget.theme,
+                                        icon: Icons.gpp_maybe_outlined,
+                                      );
+                                    }
+                                  },
+                                  borderRadius: 999,
+                                  child: Padding(
+                                    padding: const EdgeInsets.symmetric(
+                                      horizontal: 8,
+                                      vertical: 6,
+                                    ),
+                                    child: Text(
+                                      _emblemMismatchFlagged
+                                          ? '已标记存在差异（点击恢复核对）'
+                                          : '纹章不一致？点击拦截',
+                                      style:
+                                          ThemeTypography.editorialCaptionStyle(
+                                            color: _emblemMismatchFlagged
+                                                ? widget.theme.dangerColor
+                                                : widget.theme.textSecondary,
+                                            fontSize: 11.4,
+                                            fontWeight: FontWeight.w500,
+                                          ),
+                                    ),
+                                  ),
                                 ),
                               ),
                             ),
                           ),
-                        );
-                      },
+                        ),
+                      ],
+                    ),
+                  ),
+                ],
+                const SizedBox(height: 16),
+                Center(
+                  child: Column(
+                    children: <Widget>[
+                      Semantics(
+                        button: true,
+                        enabled: canStamp,
+                        label: verified
+                            ? '火漆已落印验真'
+                            : (_emblemMismatchFlagged
+                                  ? '纹章存在差异，火漆落印已锁定'
+                                  : '可选：长按 0.8 秒火漆章完成安全指纹落印'),
+                        child: Listener(
+                          key: const Key('wax_seal_hold_button'),
+                          onPointerDown: verified
+                              ? null
+                              : (event) => _startSealHold(event.pointer),
+                          onPointerUp: verified
+                              ? null
+                              : (event) => _cancelSealHold(event.pointer),
+                          onPointerCancel: verified
+                              ? null
+                              : (event) => _cancelSealHold(event.pointer),
+                          child: RepaintBoundary(
+                            child: AnimatedBuilder(
+                              animation: _sealHoldCtrl,
+                              builder: (context, child) {
+                                final progress =
+                                    verified ? 1.0 : _sealHoldCtrl.value;
+                                final scale = reduceMotion
+                                    ? 1.0
+                                    : (_isHoldingSeal
+                                          ? (1.0 - progress * 0.06)
+                                          : 1.0);
+                                return Transform.scale(
+                                  scale: scale,
+                                  child: SizedBox(
+                                    width: 108,
+                                    height: 108,
+                                    child: CustomPaint(
+                                      painter: _SealProgressRingPainter(
+                                        progress: progress,
+                                        trackColor:
+                                            widget.theme.cardBorderColor,
+                                        progressColor: verified
+                                            ? widget.theme.successColor
+                                            : widget.theme.warmGoldInk,
+                                      ),
+                                      child: Center(
+                                        child: WaxSealMedallionWidget(
+                                          style: verified
+                                              ? WaxSealStyle.pineStar
+                                              : WaxSealStyle.crimsonSea,
+                                          size: 80,
+                                        ),
+                                      ),
+                                    ),
+                                  ),
+                                );
+                              },
+                            ),
+                          ),
+                        ),
+                      ),
+                      const SizedBox(height: 8),
+                      AnimatedBuilder(
+                        animation: _sealHoldCtrl,
+                        builder: (context, _) {
+                          final text = verified
+                              ? '火漆已落印 · 安全指纹 ${space.spaceKeyFingerprint.isEmpty ? '已锁定' : space.spaceKeyFingerprint.substring(0, math.min(8, space.spaceKeyFingerprint.length)).toUpperCase()}'
+                              : (_emblemMismatchFlagged
+                                    ? '已锁定落印 · 请核对或解除绑定'
+                                    : (_isHoldingSeal
+                                          ? '落印中 ${(0.8 * (1.0 - _sealHoldCtrl.value)).clamp(0.0, 0.8).toStringAsFixed(1)}s…'
+                                          : '长按火漆章 0.8s 留作加密验真记录（可选）'));
+                          return Text(
+                            text,
+                            key: const Key('wax_seal_hold_hint'),
+                            textAlign: TextAlign.center,
+                            style: ThemeTypography.monoMetaStyle(
+                              color: verified
+                                  ? widget.theme.successColor
+                                  : (_emblemMismatchFlagged
+                                        ? widget.theme.dangerColor
+                                        : widget.theme.textSecondary),
+                              fontSize: 11.8,
+                            ),
+                          );
+                        },
+                      ),
+                    ],
+                  ),
+                ),
+              ],
+            ),
+          )
+        : const SizedBox.shrink();
+
+    return Column(
+      crossAxisAlignment: CrossAxisAlignment.stretch,
+      children: <Widget>[
+        _buildLiveSyncProgressBanner(space),
+        const SizedBox(height: 12),
+        // 二级折叠「隐私与加密验证」：不再阻断配对后立即可用，需要核对指纹或火漆落印时随时展开
+        Container(
+          decoration: BoxDecoration(
+            color: widget.theme.surfaceSecondary.withValues(alpha: 0.36),
+            borderRadius: BorderRadius.circular(16),
+            border: Border.all(
+              color: widget.theme.cardBorderColor,
+              width: 0.6,
+            ),
+          ),
+          padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 6),
+          child: Column(
+            crossAxisAlignment: CrossAxisAlignment.stretch,
+            children: <Widget>[
+              Semantics(
+                button: true,
+                toggled: _privacyVerifyExpanded,
+                label: '隐私与加密验证，展开核对安全纹章与端到端指纹',
+                child: SpringPressable(
+                  key: const Key('hub_privacy_verify_toggle'),
+                  onTap: () {
+                    unawaited(
+                      HapticsService.instance.trigger(HapticCue.lightTap),
+                    );
+                    setState(
+                      () => _privacyVerifyExpanded = !_privacyVerifyExpanded,
+                    );
+                  },
+                  borderRadius: 12,
+                  child: Container(
+                    constraints: const BoxConstraints(minHeight: 44),
+                    padding: const EdgeInsets.symmetric(vertical: 6),
+                    child: Row(
+                      children: <Widget>[
+                        Icon(
+                          verified
+                              ? Icons.verified_user_rounded
+                              : Icons.shield_outlined,
+                          size: 16,
+                          color: verified
+                              ? widget.theme.successColor
+                              : widget.theme.accent,
+                        ),
+                        const SizedBox(width: 8),
+                        Expanded(
+                          child: Text(
+                            '隐私与加密验证',
+                            maxLines: 1,
+                            overflow: TextOverflow.ellipsis,
+                            style: ThemeTypography.bodyStyle(
+                              color: widget.theme.textPrimary,
+                              fontSize: 13.4,
+                              fontWeight: FontWeight.w500,
+                            ),
+                          ),
+                        ),
+                        const SizedBox(width: 6),
+                        Text(
+                          verified ? '已验真' : '安全纹章',
+                          maxLines: 1,
+                          overflow: TextOverflow.ellipsis,
+                          style: ThemeTypography.editorialCaptionStyle(
+                            color: verified
+                                ? widget.theme.successColor
+                                : widget.theme.textSecondary,
+                            fontSize: 11.4,
+                            fontWeight: FontWeight.w500,
+                          ),
+                        ),
+                        const SizedBox(width: 4),
+                        Icon(
+                          _privacyVerifyExpanded
+                              ? Icons.keyboard_arrow_up_rounded
+                              : Icons.keyboard_arrow_down_rounded,
+                          size: 18,
+                          color: widget.theme.textSecondary,
+                        ),
+                      ],
                     ),
                   ),
                 ),
               ),
-              const SizedBox(height: 10),
-              AnimatedBuilder(
-                animation: _sealHoldCtrl,
-                builder: (context, _) {
-                  final text = verified
-                      ? '火漆已同步落印 · 安全指纹 ${space.spaceKeyFingerprint.isEmpty ? '已锁定' : space.spaceKeyFingerprint.substring(0, math.min(8, space.spaceKeyFingerprint.length)).toUpperCase()}'
-                      : (_emblemMismatchFlagged
-                            ? '已锁定落印 · 请与伴侣核对无误或点击下方「解除绑定」'
-                            : (_isHoldingSeal
-                                  ? '确认 4 枚纹章一致 · 落印中 ${(0.8 * (1.0 - _sealHoldCtrl.value)).clamp(0.0, 0.8).toStringAsFixed(1)}s…'
-                                  : '确认纹章一致后，长按火漆章 0.8s 触发线性马达同步落印'));
-                  return Text(
-                    text,
-                    key: const Key('wax_seal_hold_hint'),
-                    textAlign: TextAlign.center,
-                    style: ThemeTypography.monoMetaStyle(
-                      color: verified
-                          ? widget.theme.successColor
-                          : (_emblemMismatchFlagged
-                                ? widget.theme.dangerColor
-                                : widget.theme.textSecondary),
-                      fontSize: 12,
-                    ),
-                  );
-                },
-              ),
+              if (reduceMotion)
+                privacyVerifyBody
+              else
+                AnimatedSize(
+                  duration: AppMotion.quickSwitch,
+                  curve: AppMotion.switchCurve,
+                  alignment: Alignment.topCenter,
+                  child: privacyVerifyBody,
+                ),
             ],
           ),
         ),
@@ -3842,12 +4586,16 @@ class _CoupleSpaceHubPageState extends State<CoupleSpaceHubPage>
                           color: widget.theme.accent,
                         ),
                         const SizedBox(width: 6),
-                        Text(
-                          '复制加密回执（异地发送）',
-                          style: ThemeTypography.editorialCaptionStyle(
-                            color: widget.theme.textPrimary,
-                            fontSize: 12,
-                            fontWeight: FontWeight.w500,
+                        Flexible(
+                          child: Text(
+                            '复制加密回执（异地发送）',
+                            maxLines: 1,
+                            overflow: TextOverflow.ellipsis,
+                            style: ThemeTypography.editorialCaptionStyle(
+                              color: widget.theme.textPrimary,
+                              fontSize: 12,
+                              fontWeight: FontWeight.w500,
+                            ),
                           ),
                         ),
                       ],
@@ -3862,196 +4610,226 @@ class _CoupleSpaceHubPageState extends State<CoupleSpaceHubPage>
     );
   }
 
-  Widget _buildMembersDevicesCard(CoupleSpace space, {required bool isWide}) {
+  Widget _buildMembersDevicesCard(CoupleSpace space) {
     final members = space.members;
     return OpticalSurfaceCard(
       key: const Key('members_devices_card'),
       theme: widget.theme,
       padding: const EdgeInsets.all(18),
-      child: Column(
-        crossAxisAlignment: CrossAxisAlignment.stretch,
-        children: <Widget>[
-          Row(
+      child: LayoutBuilder(
+        builder: (context, constraints) {
+          final double availW = constraints.maxWidth.isFinite
+              ? constraints.maxWidth
+              : 320.0;
+          final double textScale = MediaQuery.textScalerOf(context).scale(1.0);
+          final bool wrapHeader = availW < 320 || textScale >= 1.25;
+          final bool useTwoColMembers = availW >= 520 && members.length == 2;
+
+          final Widget headerTitle = Column(
+            crossAxisAlignment: CrossAxisAlignment.start,
             children: <Widget>[
-              Expanded(
-                child: Column(
-                  crossAxisAlignment: CrossAxisAlignment.start,
-                  children: <Widget>[
-                    Text(
-                      '成员与多设备管理',
-                      maxLines: 1,
-                      overflow: TextOverflow.ellipsis,
-                      style: ThemeTypography.sectionHeadingStyle(
-                        color: widget.theme.textPrimary,
-                        fontSize: 16.5,
-                      ),
-                    ),
-                    const SizedBox(height: 2),
-                    Text(
-                      '2 位成员 × 手机/横屏平板多端协同',
-                      maxLines: 2,
-                      overflow: TextOverflow.ellipsis,
-                      style: ThemeTypography.editorialCaptionStyle(
-                        color: widget.theme.textSecondary,
-                      ),
-                    ),
-                  ],
+              Text(
+                '成员与多设备管理',
+                maxLines: 1,
+                overflow: TextOverflow.ellipsis,
+                style: ThemeTypography.sectionHeadingStyle(
+                  color: widget.theme.textPrimary,
+                  fontSize: 16.5,
                 ),
               ),
-              if (space.isPaired) ...<Widget>[
-                const SizedBox(width: 8),
-                Flexible(
-                  flex: 0,
-                  child: Semantics(
-                    button: true,
-                    enabled: !_isUiBusy,
-                    label: '添加第二台设备码',
-                    child: ConstrainedBox(
-                      constraints: const BoxConstraints(minHeight: 44),
-                      child: Align(
-                        widthFactor: 1.0,
-                        child: SpringPressable(
-                          key: const Key('open_add_device_sheet_btn'),
-                          onTap: _isUiBusy ? null : _openAddDeviceSheet,
-                          borderRadius: 999,
-                          child: Container(
-                            padding: const EdgeInsets.symmetric(
-                              horizontal: 12,
-                              vertical: 8,
-                            ),
-                            decoration: BoxDecoration(
-                              color: widget.theme.controlActiveBg,
-                              borderRadius: BorderRadius.circular(999),
-                            ),
-                            child: Row(
-                              mainAxisSize: MainAxisSize.min,
-                              children: <Widget>[
-                                Icon(
-                                  Icons.add_rounded,
-                                  size: 15,
-                                  color: widget.theme.controlActiveFg,
-                                ),
-                                const SizedBox(width: 4),
-                                Text(
-                                  '添加第二台设备码',
-                                  maxLines: 1,
-                                  overflow: TextOverflow.ellipsis,
-                                  style: ThemeTypography.editorialCaptionStyle(
-                                    color: widget.theme.controlActiveFg,
-                                    fontSize: 11.8,
-                                    fontWeight: FontWeight.w500,
-                                  ),
-                                ),
-                              ],
-                            ),
-                          ),
-                        ),
-                      ),
-                    ),
-                  ),
+              const SizedBox(height: 2),
+              Text(
+                '2 位成员 × 手机/平板多端同步',
+                maxLines: 2,
+                overflow: TextOverflow.ellipsis,
+                style: ThemeTypography.editorialCaptionStyle(
+                  color: widget.theme.textSecondary,
                 ),
-              ],
+              ),
             ],
-          ),
-          if (!space.isPaired) ...<Widget>[
-            const SizedBox(height: 10),
-            Container(
-              key: const Key('add_device_requires_pairing_hint'),
-              padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 9),
-              decoration: BoxDecoration(
-                color: widget.theme.surfaceSecondary.withValues(alpha: 0.42),
-                borderRadius: BorderRadius.circular(12),
-                border: Border.all(
-                  color: widget.theme.cardBorderColor,
-                  width: 0.6,
-                ),
-              ),
-              child: Row(
-                children: <Widget>[
-                  Icon(
-                    Icons.devices_other_rounded,
-                    size: 15,
-                    color: widget.theme.textSecondary,
-                  ),
-                  const SizedBox(width: 8),
-                  Expanded(
-                    child: Text(
-                      '完成双人配对后，可将本人平板/备用机接入同一空间（不占伴侣名额）',
-                      style: ThemeTypography.editorialCaptionStyle(
-                        color: widget.theme.textSecondary,
-                        fontSize: 11.6,
-                      ),
+          );
+
+          final Widget addDeviceBtn = Semantics(
+            button: true,
+            enabled: !_isUiBusy,
+            label: '添加第二台设备码',
+            child: ConstrainedBox(
+              constraints: const BoxConstraints(minHeight: 44),
+              child: Align(
+                widthFactor: 1.0,
+                child: SpringPressable(
+                  key: const Key('open_add_device_sheet_btn'),
+                  onTap: _isUiBusy ? null : _openAddDeviceSheet,
+                  borderRadius: 999,
+                  child: Container(
+                    padding: const EdgeInsets.symmetric(
+                      horizontal: 12,
+                      vertical: 8,
                     ),
-                  ),
-                ],
-              ),
-            ),
-          ],
-          const SizedBox(height: 14),
-          if (isWide && members.length == 2)
-            Row(
-              crossAxisAlignment: CrossAxisAlignment.start,
-              children: <Widget>[
-                Expanded(child: _buildMemberBlock(members[0])),
-                const SizedBox(width: 12),
-                Expanded(child: _buildMemberBlock(members[1])),
-              ],
-            )
-          else
-            Column(
-              crossAxisAlignment: CrossAxisAlignment.stretch,
-              children: <Widget>[
-                for (var i = 0; i < members.length; i++) ...<Widget>[
-                  _buildMemberBlock(members[i]),
-                  if (i < members.length - 1) const SizedBox(height: 12),
-                ],
-                if (members.length < CoupleSpace.maxMembers) ...<Widget>[
-                  const SizedBox(height: 12),
-                  Container(
-                    padding: const EdgeInsets.all(14),
                     decoration: BoxDecoration(
-                      color: widget.theme.surfaceSecondary.withValues(
-                        alpha: 0.35,
-                      ),
-                      borderRadius: BorderRadius.circular(16),
-                      border: Border.all(
-                        color: widget.theme.cardBorderColor,
-                        width: 0.6,
-                      ),
+                      color: widget.theme.controlActiveBg,
+                      borderRadius: BorderRadius.circular(999),
                     ),
                     child: Row(
+                      mainAxisSize: MainAxisSize.min,
                       children: <Widget>[
                         Icon(
-                          Icons.person_add_alt_1_outlined,
-                          size: 18,
-                          color: widget.theme.textSecondary,
+                          Icons.add_rounded,
+                          size: 15,
+                          color: widget.theme.controlActiveFg,
                         ),
-                        const SizedBox(width: 10),
-                        Expanded(
+                        const SizedBox(width: 4),
+                        Flexible(
                           child: Text(
-                            '伴侣席位 · 完成火漆配对后自动锁定（上限 2 位）',
+                            '添加我的另一台设备',
+                            maxLines: 1,
+                            overflow: TextOverflow.ellipsis,
                             style: ThemeTypography.editorialCaptionStyle(
-                              color: widget.theme.textSecondary,
-                              fontSize: 12,
+                              color: widget.theme.controlActiveFg,
+                              fontSize: 11.8,
+                              fontWeight: FontWeight.w500,
                             ),
                           ),
                         ),
                       ],
                     ),
                   ),
-                ],
-              ],
+                ),
+              ),
             ),
-        ],
+          );
+
+          return Column(
+            crossAxisAlignment: CrossAxisAlignment.stretch,
+            children: <Widget>[
+              if (wrapHeader && space.isPaired)
+                Wrap(
+                  spacing: 8,
+                  runSpacing: 8,
+                  alignment: WrapAlignment.spaceBetween,
+                  crossAxisAlignment: WrapCrossAlignment.center,
+                  children: <Widget>[headerTitle, addDeviceBtn],
+                )
+              else
+                Row(
+                  children: <Widget>[
+                    Expanded(child: headerTitle),
+                    if (space.isPaired) ...<Widget>[
+                      const SizedBox(width: 8),
+                      Flexible(flex: 0, child: addDeviceBtn),
+                    ],
+                  ],
+                ),
+              if (!space.isPaired) ...<Widget>[
+                const SizedBox(height: 10),
+                Container(
+                  key: const Key('add_device_requires_pairing_hint'),
+                  padding: const EdgeInsets.symmetric(
+                    horizontal: 12,
+                    vertical: 9,
+                  ),
+                  decoration: BoxDecoration(
+                    color: widget.theme.surfaceSecondary.withValues(
+                      alpha: 0.42,
+                    ),
+                    borderRadius: BorderRadius.circular(12),
+                    border: Border.all(
+                      color: widget.theme.cardBorderColor,
+                      width: 0.6,
+                    ),
+                  ),
+                  child: Row(
+                    children: <Widget>[
+                      Icon(
+                        Icons.devices_other_rounded,
+                        size: 15,
+                        color: widget.theme.textSecondary,
+                      ),
+                      const SizedBox(width: 8),
+                      Expanded(
+                        child: Text(
+                          '连线完成后，可将你的平板或备用机接入同一空间',
+                          style: ThemeTypography.editorialCaptionStyle(
+                            color: widget.theme.textSecondary,
+                            fontSize: 11.6,
+                          ),
+                        ),
+                      ),
+                    ],
+                  ),
+                ),
+              ],
+              const SizedBox(height: 14),
+              if (useTwoColMembers)
+                IntrinsicHeight(
+                  child: Row(
+                    crossAxisAlignment: CrossAxisAlignment.stretch,
+                    children: <Widget>[
+                      Expanded(child: _buildMemberBlock(members[0], space)),
+                      const SizedBox(width: 12),
+                      Expanded(child: _buildMemberBlock(members[1], space)),
+                    ],
+                  ),
+                )
+              else
+                Column(
+                  crossAxisAlignment: CrossAxisAlignment.stretch,
+                  children: <Widget>[
+                    for (var i = 0; i < members.length; i++) ...<Widget>[
+                      _buildMemberBlock(members[i], space),
+                      if (i < members.length - 1) const SizedBox(height: 12),
+                    ],
+                    if (members.length < CoupleSpace.maxMembers) ...<Widget>[
+                      const SizedBox(height: 12),
+                      Container(
+                        padding: const EdgeInsets.all(14),
+                        decoration: BoxDecoration(
+                          color: widget.theme.surfaceSecondary.withValues(
+                            alpha: 0.35,
+                          ),
+                          borderRadius: BorderRadius.circular(16),
+                          border: Border.all(
+                            color: widget.theme.cardBorderColor,
+                            width: 0.6,
+                          ),
+                        ),
+                        child: Row(
+                          children: <Widget>[
+                            Icon(
+                              Icons.person_add_alt_1_outlined,
+                              size: 18,
+                              color: widget.theme.textSecondary,
+                            ),
+                            const SizedBox(width: 10),
+                            Expanded(
+                              child: Text(
+                                '伴侣席位 · 扫码连线后自动锁定（上限 2 位）',
+                                style: ThemeTypography.editorialCaptionStyle(
+                                  color: widget.theme.textSecondary,
+                                  fontSize: 12,
+                                ),
+                              ),
+                            ),
+                          ],
+                        ),
+                      ),
+                    ],
+                  ],
+                ),
+            ],
+          );
+        },
       ),
     );
   }
 
-  Widget _buildMemberBlock(CoupleMember member) {
+  Widget _buildMemberBlock(CoupleMember member, CoupleSpace space) {
     final isMe = member.role == CoupleMemberRole.me;
     final dotColor = isMe ? _selectedSwatch.color : widget.theme.accent;
     final rawName = member.displayName.trim();
-    final headingName = rawName.isEmpty ? member.role.defaultLabel : rawName;
+    final headingName = isMe
+        ? (rawName.isEmpty ? member.role.defaultLabel : rawName)
+        : _resolvePartnerDisplayName(space);
     final roleBadge = isMe ? '本人' : '伴侣';
 
     return Container(

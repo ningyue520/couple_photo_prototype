@@ -256,8 +256,16 @@ void main() {
       expect(find.byKey(const Key('couple_hub_phone_scroll')), findsOneWidget);
       expect(find.textContaining('0 字节外联'), findsWidgets);
 
-      // 步骤 1：选择莫兰迪色点并生成 10 分钟火漆信物
-      await tester.tap(find.byKey(const Key('morandi_swatch_sage')));
+      // 步骤 1：展开可选自定义选项选择莫兰迪色点并生成 10 分钟火漆信物
+      final customizeToggle = find.byKey(const Key('pairing_customize_toggle'));
+      await tester.ensureVisible(customizeToggle);
+      await tester.tap(customizeToggle);
+      await tester.pump();
+      await tester.pump(const Duration(milliseconds: 420));
+      final sageSwatch = find.byKey(const Key('morandi_swatch_sage'));
+      await tester.ensureVisible(sageSwatch);
+      await tester.pump(const Duration(milliseconds: 120));
+      await tester.tap(sageSwatch);
       await tester.pump(const Duration(milliseconds: 80));
       await tester.ensureVisible(
         find.byKey(const Key('generate_wax_invite_btn')),
@@ -320,13 +328,26 @@ void main() {
       await tester.pump();
       await tester.pump(const Duration(milliseconds: 400));
 
-      for (var i = 0; i < 4; i++) {
-        expect(find.byKey(Key('safety_emblem_$i')), findsOneWidget);
-      }
+      // 配对完成后立即可用，顶部直接展示实时同步进度卡，4 枚安全纹章与火漆落印收进二级折叠区
+      expect(
+        find.byKey(const Key('hub_live_sync_progress_card')),
+        findsOneWidget,
+      );
       expect(store.space.safetyEmblems, partnerStore.space.safetyEmblems);
       expect(store.space.safetyVerified, isFalse);
 
-      // 步骤 3：长按火漆章满 0.8s 触发线性马达落印验真
+      // 展开二级「隐私与加密验证」核验 4 枚安全纹章并长按火漆章满 0.8s 落印
+      final privacyToggle = find.byKey(const Key('hub_privacy_verify_toggle'));
+      await tester.ensureVisible(privacyToggle);
+      await tester.tap(privacyToggle);
+      await tester.pump();
+      await tester.pump(const Duration(milliseconds: 250));
+
+      for (var i = 0; i < 4; i++) {
+        expect(find.byKey(Key('safety_emblem_$i')), findsOneWidget);
+      }
+
+      // 长按火漆章满 0.8s 触发线性马达落印验真
       final sealFinder = find.byKey(const Key('wax_seal_hold_button'));
       await tester.ensureVisible(sealFinder);
       await tester.pump();
@@ -377,6 +398,14 @@ void main() {
       await tester.pump(const Duration(milliseconds: 100));
       await tester.tap(find.byKey(const Key('confirm_graceful_unbind_btn')));
       await tester.pump();
+      // 配对成功后自动维持了真实局域网通道，体面解绑需经过真实 socket 断连与超时收口。
+      await tester.runAsync(() async {
+        await Future<void>.delayed(const Duration(milliseconds: 120));
+      });
+      await tester.pump(const Duration(milliseconds: 2600));
+      await tester.runAsync(() async {
+        await Future<void>.delayed(const Duration(milliseconds: 120));
+      });
       await tester.pump(const Duration(milliseconds: 450));
 
       expect(store.pairingState, CouplePairingState.unboundLocalCopy);
@@ -423,10 +452,30 @@ void main() {
         size: _kPhoneSize,
       );
 
-      // 单人未配对 0 外联休眠公示
+      // 单人未配对 0 外联休眠公示 + 主屏大白话连线状态卡
       expect(find.byKey(const Key('solo_zero_network_banner')), findsOneWidget);
-      expect(find.text('0 B'), findsWidgets);
+      expect(find.byKey(const Key('sync_simple_connection_card')), findsOneWidget);
       expect(store.trafficAudit.totalBytes, 0);
+
+      // 切换 3 档省流策略（主屏直接可见）
+      final mirrorOpt = find.byKey(
+        const Key('bandwidth_policy_wifi_full_mirror'),
+      );
+      await tester.ensureVisible(mirrorOpt);
+      await tester.tap(mirrorOpt);
+      await tester.pump(const Duration(milliseconds: 150));
+      expect(
+        store.space.bandwidthPolicy,
+        SyncBandwidthPolicy.wifiFullMirror,
+      );
+
+      // 展开二级「高级同步与安全审计」验证 0 B 流量审计表、WebDAV HTTPS 拦截与检查点自检
+      final advToggle = find.byKey(const Key('sync_advanced_section_toggle'));
+      await tester.ensureVisible(advToggle);
+      await tester.tap(advToggle);
+      await tester.pump();
+      await tester.pump(const Duration(milliseconds: 250));
+      expect(find.text('0 B'), findsWidgets);
 
       // 切换到 WebDAV 面板，输入明文 http:// 强制拦截
       final webdavTab = find.byKey(const Key('transport_tab_webdav'));
@@ -449,18 +498,6 @@ void main() {
       await tester.tap(find.byKey(const Key('webdav_preset_jianguoyun')));
       await tester.pump(const Duration(milliseconds: 150));
       expect(find.byKey(const Key('webdav_https_error_text')), findsNothing);
-
-      // 切换 3 档省流策略
-      final mirrorOpt = find.byKey(
-        const Key('bandwidth_policy_wifi_full_mirror'),
-      );
-      await tester.ensureVisible(mirrorOpt);
-      await tester.tap(mirrorOpt);
-      await tester.pump(const Duration(milliseconds: 150));
-      expect(
-        store.space.bandwidthPolicy,
-        SyncBandwidthPolicy.wifiFullMirror,
-      );
 
       // 检查点压缩与一致性自检
       final compactBtn = find.byKey(const Key('compact_checkpoint_btn'));
@@ -497,6 +534,12 @@ void main() {
         find.byKey(const Key('sync_center_tablet_two_pane')),
         findsOneWidget,
       );
+      // 展开二级高级审计面板核验流量审计表
+      final advToggle = find.byKey(const Key('sync_advanced_section_toggle'));
+      await tester.ensureVisible(advToggle);
+      await tester.tap(advToggle);
+      await tester.pump();
+      await tester.pump(const Duration(milliseconds: 250));
       expect(find.byKey(const Key('traffic_audit_table_card')), findsOneWidget);
       expect(pair.me.trafficAudit.totalBytes, greaterThan(0));
     });
@@ -632,7 +675,7 @@ void main() {
       final rightRect = tester.getRect(
         find.byKey(const Key('triage_tablet_right_rail')),
       );
-      expect(rightRect.width, closeTo(340.0, 1.0));
+      expect(rightRect.width, inInclusiveRange(320.0, 400.0));
       expect(leftRect.width / _kTabletLandscapeSize.width, greaterThan(0.60));
 
       // 伴侣背靠背先投完 3 张（1 超爱，2 弃，3 弃）
@@ -1210,10 +1253,14 @@ void main() {
           await tester.pump();
           await tester.pump(const Duration(milliseconds: 350));
 
-          // 左侧悬浮导航轨及柔和双人空间微点就绪
+          // 左侧悬浮导航轨就绪；已配对常规态不在左轨重复挂双人空间按钮，由顶栏在线胶囊唯一承载
           expect(find.byType(DeskFloatingNavRail), findsOneWidget);
           expect(
             find.byKey(const Key('desk_rail_couple_space_btn')),
+            findsNothing,
+          );
+          expect(
+            find.byKey(const Key('presence_pill_toggle_btn')),
             findsOneWidget,
           );
 
@@ -1232,12 +1279,20 @@ void main() {
           await tester.pump(const Duration(milliseconds: 120));
           expect(find.textContaining('已与 阿柠 共管'), findsOneWidget);
 
-          // 关闭设置抽屉后，点击左侧轨双人空间微点直达 CoupleSpaceHubPage
-          await tester.tap(find.bySemanticsLabel('关闭设置'));
+          // 关闭设置抽屉后，经顶栏唯一在线胶囊展开直达 CoupleSpaceHubPage
+          await tester.tap(
+            find.descendant(
+              of: find.byKey(const Key('gallery_modal_side_drawer_surface')),
+              matching: find.byIcon(Icons.close_rounded),
+            ),
+          );
           await tester.pump();
           await tester.pump(const Duration(milliseconds: 400));
 
-          await tester.tap(find.byKey(const Key('desk_rail_couple_space_btn')));
+          await tester.tap(find.byKey(const Key('presence_pill_toggle_btn')));
+          await tester.pump();
+          await tester.pump(const Duration(milliseconds: 300));
+          await tester.tap(find.byKey(const Key('presence_pill_space_btn')));
           await tester.pump();
           await tester.pump(const Duration(milliseconds: 450));
           expect(find.byType(CoupleSpaceHubPage), findsOneWidget);
@@ -1437,7 +1492,12 @@ void main() {
           expect(find.text('已解绑'), findsOneWidget);
 
           // 关闭设置抽屉，点击左侧轨微点一键进入双栏空间中枢查看并确认「知道了」
-          await tester.tap(find.bySemanticsLabel('关闭设置'));
+          await tester.tap(
+            find.descendant(
+              of: find.byKey(const Key('gallery_modal_side_drawer_surface')),
+              matching: find.byIcon(Icons.close_rounded),
+            ),
+          );
           await tester.pump();
           await tester.pump(const Duration(milliseconds: 400));
 

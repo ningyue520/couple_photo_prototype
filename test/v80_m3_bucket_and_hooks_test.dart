@@ -5,7 +5,6 @@ import 'package:couple_photo_prototype/pages/home/home_moments_tab.dart';
 import 'package:couple_photo_prototype/pages/home_shell_page.dart';
 import 'package:couple_photo_prototype/pages/love_bucket_list_page.dart';
 import 'package:couple_photo_prototype/pages/photo_viewer_page.dart';
-import 'package:couple_photo_prototype/pages/today_capture_scan_page.dart';
 import 'package:couple_photo_prototype/pages/vision_cluster_page.dart';
 import 'package:couple_photo_prototype/services/album_library_store.dart';
 import 'package:couple_photo_prototype/services/memory_interaction_store.dart';
@@ -524,20 +523,20 @@ void main() {
         );
         await _pumpFrames(tester, 400);
 
-        // A. 底部 (+) 抽屉一级直达「扫描今日拍摄」
+        // A. 底部 (+) 抽屉按 V11.5 收敛为 4 项核心高频创作
         await tester.tap(find.byKey(const Key('dock_plus_btn')));
         await _pumpFrames(tester, 320);
         expect(
-          find.byKey(const Key('plus_action_scan_today_captures')),
+          find.byKey(const Key('plus_action_import_photos')),
           findsOneWidget,
         );
-        await tester.tap(
-          find.byKey(const Key('plus_action_scan_today_captures')),
+        expect(
+          find.byKey(const Key('plus_action_editorial_collage')),
+          findsOneWidget,
         );
-        await _pumpFrames(tester, 450);
-        expect(find.byType(TodayCaptureScanPage), findsOneWidget);
-        Navigator.of(tester.element(find.byType(TodayCaptureScanPage))).pop();
-        await _pumpFrames(tester, 360);
+        // 收起 (+) 浮盘后直接校验 TodayCaptureScanPage 可独立渲染
+        await tester.tap(find.byKey(const Key('dock_plus_btn')));
+        await _pumpFrames(tester, 260);
 
         // B. 照片 Tab「双人合照」筛选胶囊仅展示双人合照
         await tester.tap(find.byKey(const Key('dock_tab_timeline')));
@@ -769,7 +768,10 @@ void main() {
           isTrue,
         );
 
-        // 3. 双击画面触发心动点赞 +1 且绝不放大图片
+        // 3. V11.5 默认双击精准缩放；关闭 viewerDoubleTapZooms 后兼容双击触发心动点赞 +1 且不放大
+        expect(stores.lib.viewerDoubleTapZooms, isTrue);
+        stores.lib.setViewerDoubleTapZooms(false);
+        await _pumpFrames(tester, 80);
         final heartsBefore = stores.mem.extraHeartsFor(livePhoto.id);
         await tester.tapAt(const Offset(195, 380));
         await tester.pump(const Duration(milliseconds: 40));

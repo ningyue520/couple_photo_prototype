@@ -5,6 +5,7 @@ import '../../models/album_model.dart';
 import '../../services/memory_interaction_store.dart';
 import '../../theme/app_motion.dart';
 import '../../theme/app_theme.dart';
+import '../../theme/app_window_spec.dart';
 import '../../theme/theme_typography.dart';
 import '../../utils/album_day_chapters.dart';
 import '../../utils/image_providers.dart';
@@ -59,249 +60,305 @@ class TabletAlbumPortraitHeroCard extends StatelessWidget {
   Widget build(BuildContext context) {
     final topPad = MediaQuery.paddingOf(context).top;
     final dpr = MediaQuery.devicePixelRatioOf(context);
+    final windowSpec = AppWindowSpec.of(context);
     final cover = album.coverPhotoOrNull;
     final double cardRadius = theme.cardRadius.clamp(18.0, 22.0);
     final double photoRadius = theme.pack.photoRadius.clamp(12.0, 16.0);
+    final double hPad = windowSpec.horizontalPadding;
 
     return MediaQuery.withClampedTextScaling(
       maxScaleFactor: 1.25,
-      child: Padding(
-        padding: EdgeInsets.fromLTRB(24, topPad + 10, 24, 8),
-        child: Center(
+      child: Center(
         child: ConstrainedBox(
-          constraints: const BoxConstraints(maxWidth: 760.0),
-          child: OpticalRimOverlay(
-            theme: theme,
-            borderRadius: cardRadius,
-            inset: theme.cardBorderWidth,
-            child: Container(
-              key: const Key('album_tablet_portrait_hero_card'),
-              constraints: const BoxConstraints(minHeight: 158.0),
-              padding: const EdgeInsets.all(12),
-              decoration: BoxDecoration(
-                borderRadius: BorderRadius.circular(cardRadius),
-                color: theme.paperFrameBg,
-                border: Border.all(
-                  color: theme.cardBorderColor,
-                  width: theme.cardBorderWidth,
-                ),
-                boxShadow: theme.opticalCardShadows(compact: true),
-              ),
-              child: IntrinsicHeight(
-                child: Row(
-                  crossAxisAlignment: CrossAxisAlignment.stretch,
-                  children: <Widget>[
-                    // 左侧精装缩略封面
-                    SizedBox(
-                      width: 172.0,
-                      child: ConstrainedBox(
-                        constraints: const BoxConstraints(minHeight: 134.0),
-                        child: ClipRRect(
-                          borderRadius: BorderRadius.circular(photoRadius),
-                          child: cover != null
-                              ? AlbumCoverCropImage(
-                                  album: album,
-                                  image: PhotoImageProviders.stillForTier(
-                                    cover.assetPath,
-                                    tier: PhotoDecodeTier.editorialCard,
-                                    logicalScreenWidth: 260,
-                                    devicePixelRatio: dpr,
-                                    isAnimated: cover.isAnimatedImage,
-                                    sha256: cover.sha256,
-                                  ),
-                                )
-                              : ColoredBox(
-                                  color: theme.surfaceSecondary,
-                                  child: Center(
-                                    child: Icon(
-                                      Icons.photo_album_outlined,
-                                      size: 32,
-                                      color: theme.textSecondary,
-                                    ),
-                                  ),
-                                ),
-                        ),
+          constraints: BoxConstraints(maxWidth: windowSpec.contentMaxWidth),
+          child: Padding(
+            padding: EdgeInsets.fromLTRB(hPad, topPad + 10, hPad, 8),
+            child: LayoutBuilder(
+              builder: (context, constraints) {
+                final bool narrowHero = constraints.maxWidth < 660.0;
+                final double coverWidth = narrowHero ? 142.0 : 172.0;
+                final bool hasCoupleActions =
+                    onOpenCoupleTriage != null || onOpenCoView != null;
+
+                return OpticalRimOverlay(
+                  theme: theme,
+                  borderRadius: cardRadius,
+                  inset: theme.cardBorderWidth,
+                  child: Container(
+                    key: const Key('album_tablet_portrait_hero_card'),
+                    constraints: const BoxConstraints(minHeight: 158.0),
+                    padding: const EdgeInsets.all(12),
+                    decoration: BoxDecoration(
+                      borderRadius: BorderRadius.circular(cardRadius),
+                      color: theme.paperFrameBg,
+                      border: Border.all(
+                        color: theme.cardBorderColor,
+                        width: theme.cardBorderWidth,
                       ),
+                      boxShadow: theme.opticalCardShadows(compact: true),
                     ),
-                    const SizedBox(width: 16),
-                    // 右侧标题、日期与快捷操作区
-                    Expanded(
-                      child: Column(
-                        crossAxisAlignment: CrossAxisAlignment.start,
-                        mainAxisAlignment: MainAxisAlignment.spaceBetween,
-                        mainAxisSize: MainAxisSize.min,
+                    child: IntrinsicHeight(
+                      child: Row(
+                        crossAxisAlignment: CrossAxisAlignment.stretch,
                         children: <Widget>[
-                        Row(
-                          children: <Widget>[
-                            Semantics(
-                              button: true,
-                              label: '返回相册列表',
-                              child: SpringPressable(
-                                onTap: onBack,
-                                borderRadius: 999,
-                                rippleColor: theme.accent,
-                                child: Container(
-                                  width: 34,
-                                  height: 34,
-                                  decoration: BoxDecoration(
-                                    shape: BoxShape.circle,
-                                    color: theme.surfaceSecondary,
-                                  ),
-                                  child: Icon(
-                                    Icons.arrow_back_ios_new_rounded,
-                                    size: 15,
-                                    color: theme.textPrimary,
-                                  ),
+                          // 左侧精装缩略封面
+                          SizedBox(
+                            width: coverWidth,
+                            child: ConstrainedBox(
+                              constraints: const BoxConstraints(
+                                minHeight: 134.0,
+                              ),
+                              child: ClipRRect(
+                                borderRadius: BorderRadius.circular(
+                                  photoRadius,
                                 ),
+                                child: cover != null
+                                    ? AlbumCoverCropImage(
+                                        album: album,
+                                        image: PhotoImageProviders.stillForTier(
+                                          cover.assetPath,
+                                          tier: PhotoDecodeTier.editorialCard,
+                                          logicalScreenWidth: 260,
+                                          devicePixelRatio: dpr,
+                                          isAnimated: cover.isAnimatedImage,
+                                          sha256: cover.sha256,
+                                        ),
+                                      )
+                                    : ColoredBox(
+                                        color: theme.surfaceSecondary,
+                                        child: Center(
+                                          child: Icon(
+                                            Icons.photo_album_outlined,
+                                            size: 32,
+                                            color: theme.textSecondary,
+                                          ),
+                                        ),
+                                      ),
                               ),
                             ),
-                            const SizedBox(width: 8),
-                            if (album.category.trim().isNotEmpty)
-                              Flexible(
-                                child: Container(
-                                  padding: const EdgeInsets.symmetric(
-                                    horizontal: 8,
-                                    vertical: 3,
-                                  ),
-                                  decoration: BoxDecoration(
-                                    borderRadius: BorderRadius.circular(999),
-                                    color: theme.surfaceSecondary,
-                                  ),
-                                  child: Text(
-                                    album.category,
-                                    maxLines: 1,
-                                    overflow: TextOverflow.ellipsis,
-                                    style: ThemeTypography.metaStyle(
-                                      fontSize: 10.8,
-                                      color: theme.textPrimary,
-                                      fontWeight: FontWeight.w500,
-                                    ),
-                                  ),
-                                ),
-                              ),
-                            if (headerExtraBadge != null) ...<Widget>[
-                              const SizedBox(width: 6),
-                              Flexible(child: headerExtraBadge!),
-                            ],
-                            const Spacer(),
-                            _PortraitHeroPillBtn(
-                              icon: Icons.add_photo_alternate_outlined,
-                              label: '加图',
-                              theme: theme,
-                              accentIcon: true,
-                              onTap: onAddPhotos,
-                            ),
-                            const SizedBox(width: 6),
-                            _PortraitHeroPillBtn(
-                              label: isSelecting ? '完成' : '管理',
-                              theme: theme,
-                              active: isSelecting,
-                              onTap: canManage ? onToggleSelecting : null,
-                            ),
-                            const SizedBox(width: 6),
-                            Semantics(
-                              button: true,
-                              label: '更多相册操作',
-                              child: SpringPressable(
-                                onTap: onMoreTap,
-                                borderRadius: 999,
-                                rippleColor: theme.accent,
-                                child: Container(
-                                  width: 34,
-                                  height: 34,
-                                  decoration: BoxDecoration(
-                                    shape: BoxShape.circle,
-                                    color: theme.surfaceSecondary,
-                                  ),
-                                  child: Icon(
-                                    Icons.more_horiz_rounded,
-                                    size: 17,
-                                    color: theme.textPrimary,
-                                  ),
-                                ),
-                              ),
-                            ),
-                          ],
-                        ),
-                        Column(
-                          crossAxisAlignment: CrossAxisAlignment.start,
-                          mainAxisSize: MainAxisSize.min,
-                          children: <Widget>[
-                            Text(
-                              album.title,
-                              maxLines: 1,
-                              overflow: TextOverflow.ellipsis,
-                              style: AppTheme.albumTitleStyle.copyWith(
-                                fontSize: 22,
-                                height: 1.18,
-                                letterSpacing: theme.pack.titleLetterSpacing,
-                                color: theme.textPrimary,
-                              ),
-                            ),
-                            const SizedBox(height: 3),
-                            Row(
+                          ),
+                          const SizedBox(width: 14),
+                          // 右侧标题、日期与快捷操作区
+                          Expanded(
+                            child: Column(
+                              crossAxisAlignment: CrossAxisAlignment.start,
+                              mainAxisAlignment: MainAxisAlignment.spaceBetween,
+                              mainAxisSize: MainAxisSize.min,
                               children: <Widget>[
-                                Expanded(
-                                  child: Text(
-                                    '${album.date} · ${album.coupleLabel}${album.subtitle.isNotEmpty ? ' · ${album.subtitle}' : ''}',
-                                    maxLines: 1,
-                                    overflow: TextOverflow.ellipsis,
-                                    style: ThemeTypography.monoMetaStyle(
-                                      fontSize: 11.5,
-                                      color: theme.textSecondary,
+                                Row(
+                                  children: <Widget>[
+                                    Semantics(
+                                      button: true,
+                                      label: '返回相册列表',
+                                      child: SpringPressable(
+                                        onTap: onBack,
+                                        borderRadius: 999,
+                                        rippleColor: theme.accent,
+                                        child: Container(
+                                          width: 34,
+                                          height: 34,
+                                          decoration: BoxDecoration(
+                                            shape: BoxShape.circle,
+                                            color: theme.surfaceSecondary,
+                                          ),
+                                          child: Icon(
+                                            Icons.arrow_back_ios_new_rounded,
+                                            size: 15,
+                                            color: theme.textPrimary,
+                                          ),
+                                        ),
+                                      ),
                                     ),
-                                  ),
+                                    const SizedBox(width: 8),
+                                    if (album.category.trim().isNotEmpty &&
+                                        !narrowHero)
+                                      Flexible(
+                                        child: Container(
+                                          padding: const EdgeInsets.symmetric(
+                                            horizontal: 8,
+                                            vertical: 3,
+                                          ),
+                                          decoration: BoxDecoration(
+                                            borderRadius: BorderRadius.circular(
+                                              999,
+                                            ),
+                                            color: theme.surfaceSecondary,
+                                          ),
+                                          child: Text(
+                                            album.category,
+                                            maxLines: 1,
+                                            overflow: TextOverflow.ellipsis,
+                                            style: ThemeTypography.metaStyle(
+                                              fontSize: 10.8,
+                                              color: theme.textPrimary,
+                                              fontWeight: FontWeight.w500,
+                                            ),
+                                          ),
+                                        ),
+                                      ),
+                                    if (headerExtraBadge != null &&
+                                        !narrowHero) ...<Widget>[
+                                      const SizedBox(width: 6),
+                                      Flexible(child: headerExtraBadge!),
+                                    ],
+                                    const Spacer(),
+                                    _PortraitHeroPillBtn(
+                                      icon: Icons.add_photo_alternate_outlined,
+                                      label: '加图',
+                                      theme: theme,
+                                      accentIcon: true,
+                                      onTap: onAddPhotos,
+                                    ),
+                                    const SizedBox(width: 6),
+                                    _PortraitHeroPillBtn(
+                                      label: isSelecting ? '完成' : '管理',
+                                      theme: theme,
+                                      active: isSelecting,
+                                      onTap: canManage
+                                          ? onToggleSelecting
+                                          : null,
+                                    ),
+                                    const SizedBox(width: 6),
+                                    Semantics(
+                                      button: true,
+                                      label: '更多相册操作',
+                                      child: SpringPressable(
+                                        onTap: onMoreTap,
+                                        borderRadius: 999,
+                                        rippleColor: theme.accent,
+                                        child: Container(
+                                          width: 34,
+                                          height: 34,
+                                          decoration: BoxDecoration(
+                                            shape: BoxShape.circle,
+                                            color: theme.surfaceSecondary,
+                                          ),
+                                          child: Icon(
+                                            Icons.more_horiz_rounded,
+                                            size: 17,
+                                            color: theme.textPrimary,
+                                          ),
+                                        ),
+                                      ),
+                                    ),
+                                  ],
                                 ),
-                                if (onOpenCoupleTriage != null) ...<Widget>[
-                                  const SizedBox(width: 8),
-                                  _PortraitHeroPillBtn(
-                                    icon: Icons.favorite_border_rounded,
-                                    label: '默契挑图',
-                                    theme: theme,
-                                    onTap: onOpenCoupleTriage,
+                                const SizedBox(height: 6),
+                                Column(
+                                  crossAxisAlignment: CrossAxisAlignment.start,
+                                  mainAxisSize: MainAxisSize.min,
+                                  children: <Widget>[
+                                    Text(
+                                      album.title,
+                                      maxLines: 1,
+                                      overflow: TextOverflow.ellipsis,
+                                      style: AppTheme.albumTitleStyle.copyWith(
+                                        fontSize: narrowHero ? 20 : 22,
+                                        height: 1.18,
+                                        letterSpacing:
+                                            theme.pack.titleLetterSpacing,
+                                        color: theme.textPrimary,
+                                      ),
+                                    ),
+                                    const SizedBox(height: 3),
+                                    Row(
+                                      children: <Widget>[
+                                        Expanded(
+                                          child: Text(
+                                            '${album.date} · ${album.coupleLabel}${album.subtitle.isNotEmpty ? ' · ${album.subtitle}' : ''}',
+                                            maxLines: 1,
+                                            overflow: TextOverflow.ellipsis,
+                                            style:
+                                                ThemeTypography.monoMetaStyle(
+                                                  fontSize: 11.5,
+                                                  color: theme.textSecondary,
+                                                ),
+                                          ),
+                                        ),
+                                        if (!narrowHero &&
+                                            onOpenCoupleTriage !=
+                                                null) ...<Widget>[
+                                          const SizedBox(width: 8),
+                                          _PortraitHeroPillBtn(
+                                            icon: Icons.favorite_border_rounded,
+                                            label: '默契挑图',
+                                            theme: theme,
+                                            onTap: onOpenCoupleTriage,
+                                          ),
+                                        ],
+                                        if (!narrowHero &&
+                                            onOpenCoView != null) ...<Widget>[
+                                          const SizedBox(width: 6),
+                                          _PortraitHeroPillBtn(
+                                            icon: Icons.group_outlined,
+                                            label: '同屏翻看',
+                                            theme: theme,
+                                            onTap: onOpenCoView,
+                                          ),
+                                        ],
+                                      ],
+                                    ),
+                                  ],
+                                ),
+                                const SizedBox(height: 6),
+                                if (narrowHero &&
+                                    (headerExtraBadge != null ||
+                                        hasCoupleActions))
+                                  Wrap(
+                                    spacing: 6,
+                                    runSpacing: 6,
+                                    crossAxisAlignment:
+                                        WrapCrossAlignment.center,
+                                    children: <Widget>[
+                                      ?headerExtraBadge,
+                                      if (onOpenCoupleTriage != null)
+                                        _PortraitHeroPillBtn(
+                                          icon: Icons.favorite_border_rounded,
+                                          label: '默契挑图',
+                                          theme: theme,
+                                          onTap: onOpenCoupleTriage,
+                                        ),
+                                      if (onOpenCoView != null)
+                                        _PortraitHeroPillBtn(
+                                          icon: Icons.group_outlined,
+                                          label: '同屏翻看',
+                                          theme: theme,
+                                          onTap: onOpenCoView,
+                                        ),
+                                    ],
+                                  )
+                                else
+                                  ValueListenableBuilder<int>(
+                                    valueListenable: interactionStore
+                                        .totalExtraHeartsNotifier,
+                                    builder: (context, _, _) {
+                                      final hearts = interactionStore
+                                          .totalHearts(album);
+                                      return Text(
+                                        '共 ${album.photos.length} 帧记忆 · $hearts 次心动',
+                                        maxLines: 1,
+                                        overflow: TextOverflow.ellipsis,
+                                        style: ThemeTypography.monoMetaStyle(
+                                          fontSize: 11.2,
+                                          color: theme.accent,
+                                          fontWeight: FontWeight.w500,
+                                        ),
+                                      );
+                                    },
                                   ),
-                                ],
-                                if (onOpenCoView != null) ...<Widget>[
-                                  const SizedBox(width: 6),
-                                  _PortraitHeroPillBtn(
-                                    icon: Icons.group_outlined,
-                                    label: '同屏翻看',
-                                    theme: theme,
-                                    onTap: onOpenCoView,
-                                  ),
-                                ],
                               ],
                             ),
-                          ],
-                        ),
-                        ValueListenableBuilder<int>(
-                          valueListenable:
-                              interactionStore.totalExtraHeartsNotifier,
-                          builder: (context, _, _) {
-                            final hearts = interactionStore.totalHearts(album);
-                            return Text(
-                              '共 ${album.photos.length} 帧记忆 · $hearts 次心动',
-                              maxLines: 1,
-                              overflow: TextOverflow.ellipsis,
-                              style: ThemeTypography.monoMetaStyle(
-                                fontSize: 11.2,
-                                color: theme.accent,
-                                fontWeight: FontWeight.w500,
-                              ),
-                              );
-                            },
                           ),
                         ],
                       ),
                     ),
-                  ],
-                ),
-              ),
+                  ),
+                );
+              },
             ),
           ),
         ),
       ),
-    ),
     );
   }
 }
@@ -1281,11 +1338,15 @@ class AlbumModeHeaderDelegate extends SliverPersistentHeaderDelegate {
 
   bool get _showSecondaryBar => album.photos.isNotEmpty;
 
-  @override
-  double get minExtent => topPadding + (_showSecondaryBar ? 92.0 : 54.0);
+  double get _effectiveTopPadding => isPinned ? topPadding : 0.0;
 
   @override
-  double get maxExtent => topPadding + (_showSecondaryBar ? 92.0 : 54.0);
+  double get minExtent =>
+      _effectiveTopPadding + (_showSecondaryBar ? 92.0 : 54.0);
+
+  @override
+  double get maxExtent =>
+      _effectiveTopPadding + (_showSecondaryBar ? 92.0 : 54.0);
 
   @override
   Widget build(
@@ -1441,16 +1502,17 @@ class AlbumModeHeaderDelegate extends SliverPersistentHeaderDelegate {
       ),
     );
 
+    final AppWindowSpec windowSpec = AppWindowSpec.of(context);
+    final bool isTabletPortraitStage =
+        windowSpec.isTabletDevice && !windowSpec.useLeftNavRail;
+    final double hPad = isTabletPortraitStage
+        ? windowSpec.horizontalPadding
+        : (compact ? 12.0 : 16.0);
     final Widget bar = MediaQuery.withClampedTextScaling(
       maxScaleFactor: 1.15,
       child: Container(
+        key: const Key('album_mode_header_bar'),
         height: minExtent,
-        padding: EdgeInsets.fromLTRB(
-          compact ? 12 : 16,
-          topPadding,
-          compact ? 12 : 16,
-          0,
-        ),
         decoration: BoxDecoration(
           color: pinned
               ? theme.surfacePrimary.withValues(alpha: 0.96)
@@ -1462,9 +1524,25 @@ class AlbumModeHeaderDelegate extends SliverPersistentHeaderDelegate {
             ),
           ),
         ),
-        child: Column(
-          mainAxisAlignment: MainAxisAlignment.center,
-          children: <Widget>[
+        child: Center(
+          child: ConstrainedBox(
+            constraints: BoxConstraints(
+              maxWidth: isTabletPortraitStage
+                  ? windowSpec.contentMaxWidth
+                  : double.infinity,
+            ),
+            child: SizedBox(
+              width: double.infinity,
+              child: Padding(
+                padding: EdgeInsets.fromLTRB(
+                  hPad,
+                  _effectiveTopPadding,
+                  hPad,
+                  0,
+                ),
+                child: Column(
+                  mainAxisAlignment: MainAxisAlignment.center,
+                  children: <Widget>[
             SizedBox(
               height: _showSecondaryBar ? 45.0 : 52.0,
               child: Row(
@@ -1602,6 +1680,10 @@ class AlbumModeHeaderDelegate extends SliverPersistentHeaderDelegate {
                     ),
                   ] else ...<Widget>[
                     const Spacer(),
+                    if (coupleCollabBadge != null) ...<Widget>[
+                      coupleCollabBadge!,
+                      const SizedBox(width: 8),
+                    ],
                     Text(
                       '0 帧',
                       style: ThemeTypography.monoMetaStyle(
@@ -1626,6 +1708,10 @@ class AlbumModeHeaderDelegate extends SliverPersistentHeaderDelegate {
                           mainAxisSize: MainAxisSize.min,
                           crossAxisAlignment: CrossAxisAlignment.center,
                           children: <Widget>[
+                            if (coupleCollabBadge != null) ...<Widget>[
+                              coupleCollabBadge!,
+                              const SizedBox(width: 8),
+                            ],
                             filterToggle,
                             const SizedBox(width: 8),
                             chapterToggle,
@@ -1719,15 +1805,11 @@ class AlbumModeHeaderDelegate extends SliverPersistentHeaderDelegate {
                               ),
                             ],
                             if (couplePaired) ...<Widget>[
-                              if (coupleCollabBadge != null) ...<Widget>[
-                                const SizedBox(width: 8),
-                                coupleCollabBadge!,
-                              ],
                               if (onOpenCoupleTriage != null) ...<Widget>[
                                 const SizedBox(width: 8),
                                 _PortraitHeroPillBtn(
                                   icon: Icons.favorite_border_rounded,
-                                  label: '一起挑图',
+                                  label: '默契挑图',
                                   theme: theme,
                                   onTap: onOpenCoupleTriage,
                                 ),
@@ -1800,6 +1882,10 @@ class AlbumModeHeaderDelegate extends SliverPersistentHeaderDelegate {
                 ),
               ),
           ],
+                ),
+              ),
+            ),
+          ),
         ),
       ),
     );

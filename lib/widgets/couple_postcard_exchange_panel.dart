@@ -1,5 +1,6 @@
 import 'dart:async';
 import 'dart:math' as math;
+import 'dart:ui' show ImageFilter;
 
 import 'package:material_ui/material_ui.dart';
 
@@ -7,12 +8,17 @@ import '../models/album_model.dart';
 import '../models/couple_space_model.dart';
 import '../models/time_capsule_model.dart';
 import '../models/voice_note_model.dart';
+import '../pages/couple_co_manage_center_page.dart';
 import '../services/haptics_service.dart';
+import '../services/sync/couple_library_bridge.dart';
 import '../services/sync/couple_space_store.dart';
 import '../services/sync/couple_sync_merge_engine.dart';
+import '../theme/app_motion.dart';
 import '../theme/app_theme.dart';
+import '../theme/app_window_spec.dart';
 import '../theme/theme_typography.dart';
 import 'gallery_modal_sheet.dart';
+import 'gallery_page_route.dart';
 import 'glass_toast.dart';
 import 'morandi_highlight_text.dart';
 import 'optical_surface_card.dart';
@@ -1479,34 +1485,76 @@ class _DualFavoriteHeartButtonState extends State<DualFavoriteHeartButton> {
     );
   }
 
+  static const Color _roseFavoriteColor = Color(0xFFE05263);
+
   Widget _buildButton(BuildContext context, DualHeartState state) {
     final bool isMutual = state == DualHeartState.mutual;
     final bool isPartnerOnly = state == DualHeartState.partnerOnly;
     final bool isMineOnly = state == DualHeartState.mineOnly;
+    final bool reduceMotion = AppMotion.reduceMotionOf(context);
 
     final Color goldInk = widget.theme.warmGoldInk;
-    final Color roseInk = widget.theme.roseInk;
+    final Color roseInk = _roseFavoriteColor;
 
     final Color bgColor = switch (state) {
       DualHeartState.mutual => goldInk.withValues(alpha: 0.16),
-      DualHeartState.partnerOnly => roseInk.withValues(alpha: 0.14),
-      DualHeartState.mineOnly => widget.theme.accentSoft,
+      DualHeartState.partnerOnly => roseInk.withValues(alpha: 0.12),
+      DualHeartState.mineOnly => roseInk.withValues(alpha: 0.14),
       DualHeartState.none => widget.theme.cardSurfaceBg,
     };
     final Color borderColor = switch (state) {
       DualHeartState.mutual => goldInk.withValues(alpha: 0.65),
-      DualHeartState.partnerOnly => roseInk.withValues(alpha: 0.50),
-      DualHeartState.mineOnly => widget.theme.accent.withValues(alpha: 0.45),
+      DualHeartState.partnerOnly => roseInk.withValues(alpha: 0.45),
+      DualHeartState.mineOnly => roseInk.withValues(alpha: 0.52),
       DualHeartState.none => widget.theme.cardBorderColor,
     };
     final Color labelColor = switch (state) {
       DualHeartState.mutual => goldInk,
       DualHeartState.partnerOnly => roseInk,
-      DualHeartState.mineOnly => widget.theme.accent,
+      DualHeartState.mineOnly => roseInk,
       DualHeartState.none => widget.theme.textSecondary,
     };
 
     final bool interactive = _canInteract && !_toggling;
+
+    final Widget heartIcon = SizedBox(
+      key: ValueKey<String>('heart_state_${state.name}'),
+      width: isMutual ? 24 : 18,
+      height: 18,
+      child: isMutual
+          ? Stack(
+              clipBehavior: Clip.none,
+              children: <Widget>[
+                Positioned(
+                  left: 0,
+                  top: 1,
+                  child: Icon(
+                    Icons.favorite_rounded,
+                    size: 16,
+                    color: roseInk,
+                  ),
+                ),
+                Positioned(
+                  left: 8,
+                  top: 0,
+                  child: Icon(
+                    Icons.favorite_rounded,
+                    size: 17,
+                    color: goldInk,
+                  ),
+                ),
+              ],
+            )
+          : Icon(
+              isMineOnly
+                  ? Icons.favorite_rounded
+                  : Icons.favorite_border_rounded,
+              size: 17,
+              color: (isMineOnly || isPartnerOnly)
+                  ? roseInk
+                  : widget.theme.textSecondary,
+            ),
+    );
 
     return Semantics(
       button: _canInteract,
@@ -1517,7 +1565,7 @@ class _DualFavoriteHeartButtonState extends State<DualFavoriteHeartButton> {
         key: const Key('dual_favorite_heart_btn'),
         onTap: interactive ? () => _handleTap(state) : null,
         borderRadius: 999,
-        feedbackStyle: isMutual || isPartnerOnly
+        feedbackStyle: isMutual || isMineOnly || isPartnerOnly
             ? SpringFeedbackStyle.ritual
             : SpringFeedbackStyle.subtle,
         child: Container(
@@ -1535,45 +1583,16 @@ class _DualFavoriteHeartButtonState extends State<DualFavoriteHeartButton> {
             mainAxisSize: MainAxisSize.min,
             mainAxisAlignment: MainAxisAlignment.center,
             children: <Widget>[
-              SizedBox(
-                width: isMutual ? 24 : 18,
-                height: 18,
-                child: isMutual
-                    ? Stack(
-                        clipBehavior: Clip.none,
-                        children: <Widget>[
-                          Positioned(
-                            left: 0,
-                            top: 1,
-                            child: Icon(
-                              Icons.favorite_rounded,
-                              size: 16,
-                              color: roseInk,
-                            ),
-                          ),
-                          Positioned(
-                            left: 8,
-                            top: 0,
-                            child: Icon(
-                              Icons.favorite_rounded,
-                              size: 17,
-                              color: goldInk,
-                            ),
-                          ),
-                        ],
-                      )
-                    : Icon(
-                        isMineOnly
-                            ? Icons.favorite_rounded
-                            : Icons.favorite_border_rounded,
-                        size: 17,
-                        color: isPartnerOnly
-                            ? roseInk
-                            : (isMineOnly
-                                  ? widget.theme.accent
-                                  : widget.theme.textSecondary),
-                      ),
-              ),
+              reduceMotion
+                  ? heartIcon
+                  : AnimatedSwitcher(
+                      duration: const Duration(milliseconds: 220),
+                      switchInCurve: Curves.easeOutBack,
+                      switchOutCurve: Curves.easeInCubic,
+                      transitionBuilder: (child, anim) =>
+                          ScaleTransition(scale: anim, child: child),
+                      child: heartIcon,
+                    ),
               if (widget.showLabel) ...<Widget>[
                 const SizedBox(width: 6),
                 Flexible(
@@ -1584,7 +1603,7 @@ class _DualFavoriteHeartButtonState extends State<DualFavoriteHeartButton> {
                     style: ThemeTypography.editorialCaptionStyle(
                       color: labelColor,
                       fontSize: 12,
-                      fontWeight: isMutual || isPartnerOnly
+                      fontWeight: isMutual || isMineOnly || isPartnerOnly
                           ? FontWeight.w600
                           : FontWeight.w500,
                     ),
@@ -1599,31 +1618,270 @@ class _DualFavoriteHeartButtonState extends State<DualFavoriteHeartButton> {
   }
 }
 
-/// 呼出相册共管协作模式配置弹层（平等共管 / 策展人守护 / 惊喜盲盒筹备与一键火漆揭晓）。
+/// 呼出 V11.5 极简相册共享与协作卡（打开即平铺 3 张大白话模式卡、点选即生效、零工程黑话）。
+///
+/// - 手机竖屏：居中精致浮卡（外圆角 `28dp`，左右留白 `16dp`，`SingleChildScrollView` 防极窄大字溢出）；
+/// - 平板横/竖屏：居中 `440dp` 限宽精装浮窗，背景轻度虚化柔暗；
+/// - 完整适配 6 套 `GalleryThemePack` 深浅主题与 `AppMotion.reduceMotionOf(context)`。
 Future<void> showAlbumCollabModeSheet(
   BuildContext context, {
   required CoupleSpaceStore store,
   required AdaptivePhotoTheme theme,
   required String albumId,
   required String albumTitle,
+  CoupleLibraryBridge? coupleLibraryBridge,
   Listenable? themeListenable,
   AdaptivePhotoTheme Function()? themeResolver,
+  VoidCallback? onCopyEncryptedToken,
+  VoidCallback? onSendWaxInvite,
+  VoidCallback? onManageCoupleSpace,
 }) {
-  return showGalleryModalSheet<void>(
-    context: context,
-    theme: theme,
-    themeListenable: themeListenable,
-    themeResolver: themeResolver,
-    title: '相册协作与空间隔离',
-    subtitle: '为《$albumTitle》设定双方协作边界与惊喜揭晓仪式',
-    sheetKey: const Key('album_collab_mode_sheet'),
-    builder: (sheetCtx) => AlbumCollabModeSheetContent(
-      store: store,
-      theme: GalleryModalSheetScope.themeOf(sheetCtx) ?? theme,
-      albumId: albumId,
-      albumTitle: albumTitle,
-    ),
+  final AppWindowSpec spec = AppWindowSpec.of(context);
+  final bool reduceMotion = AppMotion.reduceMotionOf(context);
+  final Color barrierColor = theme.pack.opticalShadowInk.withValues(
+    alpha: theme.isLight ? 0.28 : 0.50,
   );
+  final GallerySheetPresentation resolvedPresentation = spec.isTabletDevice
+      ? GallerySheetPresentation.dialog
+      : GallerySheetPresentation.bottomSheet;
+
+  Widget wrapLiveTheme(
+    Widget Function(AdaptivePhotoTheme activeTheme) buildShell,
+  ) {
+    if (themeListenable == null || themeResolver == null) {
+      return GalleryModalSheetScope(
+        presentation: resolvedPresentation,
+        theme: theme,
+        child: buildShell(theme),
+      );
+    }
+    return AnimatedBuilder(
+      animation: themeListenable,
+      builder: (ctx, _) {
+        final AdaptivePhotoTheme activeTheme = themeResolver();
+        return GalleryModalSheetScope(
+          presentation: resolvedPresentation,
+          theme: activeTheme,
+          child: buildShell(activeTheme),
+        );
+      },
+    );
+  }
+
+  return showGeneralDialog<void>(
+    context: context,
+    barrierDismissible: true,
+    barrierLabel: '共享《$albumTitle》',
+    barrierColor: barrierColor,
+    transitionDuration: reduceMotion ? Duration.zero : AppMotion.quickSwitch,
+    pageBuilder: (dialogCtx, _, _) {
+      return wrapLiveTheme(
+        (activeTheme) => _AlbumCollabShareCardDialogShell(
+          theme: activeTheme,
+          albumTitle: albumTitle,
+          child: AlbumCollabModeSheetContent(
+            store: store,
+            theme: activeTheme,
+            albumId: albumId,
+            albumTitle: albumTitle,
+            coupleLibraryBridge: coupleLibraryBridge,
+            onCopyEncryptedToken: onCopyEncryptedToken,
+            onSendWaxInvite: onSendWaxInvite,
+            onManageCoupleSpace: onManageCoupleSpace,
+            onClose: () => Navigator.of(dialogCtx).maybePop(),
+          ),
+        ),
+      );
+    },
+    transitionBuilder: (ctx, animation, _, child) {
+      if (reduceMotion) return child;
+      return _AlbumCollabCardTransition(animation: animation, child: child);
+    },
+  );
+}
+
+class _AlbumCollabCardTransition extends StatefulWidget {
+  const _AlbumCollabCardTransition({
+    required this.animation,
+    required this.child,
+  });
+
+  final Animation<double> animation;
+  final Widget child;
+
+  @override
+  State<_AlbumCollabCardTransition> createState() =>
+      _AlbumCollabCardTransitionState();
+}
+
+class _AlbumCollabCardTransitionState extends State<_AlbumCollabCardTransition> {
+  static final Animatable<double> _scaleTween = Tween<double>(
+    begin: 0.94,
+    end: 1.0,
+  );
+
+  late CurvedAnimation _curved;
+  late Animation<double> _scale;
+
+  void _initAnimations(Animation<double> parent) {
+    _curved = CurvedAnimation(
+      parent: parent,
+      curve: AppMotion.switchCurve,
+      reverseCurve: Curves.easeInCubic,
+    );
+    _scale = _scaleTween.animate(_curved);
+  }
+
+  @override
+  void initState() {
+    super.initState();
+    _initAnimations(widget.animation);
+  }
+
+  @override
+  void didUpdateWidget(covariant _AlbumCollabCardTransition oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    if (oldWidget.animation != widget.animation) {
+      _curved.dispose();
+      _initAnimations(widget.animation);
+    }
+  }
+
+  @override
+  void dispose() {
+    _curved.dispose();
+    super.dispose();
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final double targetBlurSigma = AppWindowSpec.of(context).isTabletDevice
+        ? 6.5
+        : 4.5;
+    return Stack(
+      children: <Widget>[
+        Positioned.fill(
+          child: IgnorePointer(
+            child: AnimatedBuilder(
+              animation: _curved,
+              builder: (ctx, _) {
+                final double sigma = targetBlurSigma * _curved.value;
+                if (sigma <= 0.05) {
+                  return const SizedBox.shrink();
+                }
+                return BackdropFilter(
+                  filter: ImageFilter.blur(sigmaX: sigma, sigmaY: sigma),
+                  child: const SizedBox.expand(),
+                );
+              },
+            ),
+          ),
+        ),
+        FadeTransition(
+          opacity: _curved,
+          child: ScaleTransition(scale: _scale, child: widget.child),
+        ),
+      ],
+    );
+  }
+}
+
+class _AlbumCollabShareCardDialogShell extends StatelessWidget {
+  const _AlbumCollabShareCardDialogShell({
+    required this.theme,
+    required this.albumTitle,
+    required this.child,
+  });
+
+  static const double tabletCardMaxWidth = 440.0;
+  static const double cardCornerRadius = 28.0;
+
+  final AdaptivePhotoTheme theme;
+  final String albumTitle;
+  final Widget child;
+
+  @override
+  Widget build(BuildContext context) {
+    final Size screenSize = MediaQuery.sizeOf(context);
+    final EdgeInsets safePadding = MediaQuery.paddingOf(context);
+    final double keyboardInset = MediaQuery.viewInsetsOf(context).bottom;
+    final AppWindowSpec spec = AppWindowSpec.fromSize(screenSize);
+    final bool isTablet = spec.isTabletDevice;
+    final double horizontalMargin = isTablet ? 24.0 : 16.0;
+    final double maxCardWidth = isTablet
+        ? math.min(
+            tabletCardMaxWidth,
+            math.max(240.0, screenSize.width - 48.0),
+          )
+        : (spec.isPhoneLandscape
+              ? math.min(
+                  tabletCardMaxWidth,
+                  math.max(240.0, screenSize.width - 32.0),
+                )
+              : math.max(240.0, screenSize.width - horizontalMargin * 2));
+    final double verticalTop = math.max(16.0, safePadding.top + 12.0);
+    final double verticalBottom = math.max(
+      math.max(16.0, safePadding.bottom + 12.0),
+      keyboardInset + 12.0,
+    );
+    final double maxCardHeight = math.max(
+      200.0,
+      screenSize.height - verticalTop - verticalBottom,
+    );
+
+    return Semantics(
+      scopesRoute: true,
+      namesRoute: true,
+      explicitChildNodes: true,
+      label: '共享《$albumTitle》',
+      child: Padding(
+        padding: EdgeInsets.fromLTRB(
+          horizontalMargin,
+          verticalTop,
+          horizontalMargin,
+          verticalBottom,
+        ),
+        child: MediaQuery.removeViewInsets(
+          context: context,
+          removeBottom: true,
+          child: Center(
+            child: RepaintBoundary(
+              child: ConstrainedBox(
+                constraints: BoxConstraints(
+                  maxWidth: maxCardWidth,
+                  maxHeight: maxCardHeight,
+                ),
+                child: Container(
+                  key: const Key('album_collab_mode_sheet'),
+                  decoration: BoxDecoration(
+                    color: theme.glassFillElevated,
+                    borderRadius: BorderRadius.circular(cardCornerRadius),
+                    border: Border.all(
+                      color: theme.cardBorderColor,
+                      width: 0.6,
+                    ),
+                    boxShadow: theme.opticalCardShadows(elevation: 1.35),
+                  ),
+                  child: ClipRRect(
+                    borderRadius: BorderRadius.circular(cardCornerRadius),
+                    child: OpticalRimOverlay(
+                      theme: theme,
+                      borderRadius: cardCornerRadius,
+                      strokeWidth: 0.65,
+                      child: Material(
+                        type: MaterialType.transparency,
+                        child: child,
+                      ),
+                    ),
+                  ),
+                ),
+              ),
+            ),
+          ),
+        ),
+      ),
+    );
+  }
 }
 
 class AlbumCollabModeSheetContent extends StatefulWidget {
@@ -1633,12 +1891,24 @@ class AlbumCollabModeSheetContent extends StatefulWidget {
     required this.theme,
     required this.albumId,
     required this.albumTitle,
+    this.coupleLibraryBridge,
+    this.onCopyEncryptedToken,
+    this.onSendWaxInvite,
+    this.onManageCoupleSpace,
+    this.onClose,
+    this.initiallyExpanded = true,
   });
 
   final CoupleSpaceStore store;
   final AdaptivePhotoTheme theme;
   final String albumId;
   final String albumTitle;
+  final CoupleLibraryBridge? coupleLibraryBridge;
+  final VoidCallback? onCopyEncryptedToken;
+  final VoidCallback? onSendWaxInvite;
+  final VoidCallback? onManageCoupleSpace;
+  final VoidCallback? onClose;
+  final bool initiallyExpanded;
 
   @override
   State<AlbumCollabModeSheetContent> createState() =>
@@ -1650,6 +1920,8 @@ class _AlbumCollabModeSheetContentState
   late AlbumCollabMode _selectedMode;
   late final TextEditingController _teaserCtrl;
   bool _submitting = false;
+  bool _syncing = false;
+  String? _queuedTeaserText;
 
   @override
   void initState() {
@@ -1657,7 +1929,9 @@ class _AlbumCollabModeSheetContentState
     final existing = widget.store.mergeEngine.albums[widget.albumId];
     _selectedMode = existing?.collabMode ?? AlbumCollabMode.equal;
     _teaserCtrl = TextEditingController(
-      text: existing?.surpriseTeaserTitle ?? '一份偷偷准备好的惊喜相册',
+      text: existing?.surpriseTeaserTitle.isNotEmpty == true
+          ? existing!.surpriseTeaserTitle
+          : '一份偷偷准备好的惊喜相册',
     );
   }
 
@@ -1667,33 +1941,73 @@ class _AlbumCollabModeSheetContentState
     super.dispose();
   }
 
-  Future<void> _saveMode(AdaptivePhotoTheme activeTheme) async {
+  void _closeSheet() {
+    unawaited(HapticsService.instance.trigger(HapticCue.lightTap));
+    if (widget.onClose != null) {
+      widget.onClose!();
+      return;
+    }
+    if (ModalRoute.of(context)?.isCurrent == true) {
+      Navigator.of(context).maybePop();
+    }
+  }
+
+  static String _friendlyModeTitle(AlbumCollabMode mode) => switch (mode) {
+    AlbumCollabMode.equal => '一起管理',
+    AlbumCollabMode.curatorGuarded => '我来整理',
+    AlbumCollabMode.surpriseBox => '偷偷准备惊喜',
+  };
+
+  static String _friendlyModeDesc(AlbumCollabMode mode) => switch (mode) {
+    AlbumCollabMode.equal => '双方都能加照片、排序和删除',
+    AlbumCollabMode.curatorGuarded => 'Ta 可以加照片和留言，只有我能删改',
+    AlbumCollabMode.surpriseBox => '先藏着不给 Ta 看，挑好后一键送出',
+  };
+
+  static IconData _modeIcon(AlbumCollabMode mode) => switch (mode) {
+    AlbumCollabMode.equal => Icons.people_outline_rounded,
+    AlbumCollabMode.curatorGuarded => Icons.shield_outlined,
+    AlbumCollabMode.surpriseBox => Icons.card_giftcard_outlined,
+  };
+
+  Future<void> _selectAndSaveMode(
+    AlbumCollabMode targetMode,
+    AdaptivePhotoTheme activeTheme,
+  ) async {
     if (_submitting) return;
-    setState(() => _submitting = true);
-    unawaited(HapticsService.instance.trigger(HapticCue.magneticSnap));
+    final AlbumCollabMode previousMode = _selectedMode;
+    unawaited(HapticsService.instance.trigger(HapticCue.glassSwitch));
+    setState(() {
+      _selectedMode = targetMode;
+      _submitting = true;
+    });
+
     try {
       final existing = widget.store.mergeEngine.albums[widget.albumId];
-      final String trimmedTeaser =
-          _selectedMode == AlbumCollabMode.surpriseBox
+      final String trimmedTeaser = targetMode == AlbumCollabMode.surpriseBox
           ? _teaserCtrl.text.trim()
           : '';
       final bool unchanged =
           existing != null &&
-          existing.collabMode == _selectedMode &&
+          existing.collabMode == targetMode &&
           (existing.surpriseTeaserTitle == trimmedTeaser ||
-              _selectedMode != AlbumCollabMode.surpriseBox);
+              targetMode != AlbumCollabMode.surpriseBox);
+
       final MergeApplyResult res = await widget.store.configureAlbumCollab(
         albumId: widget.albumId,
         title: widget.albumTitle,
-        mode: _selectedMode,
+        mode: targetMode,
         surpriseTeaserTitle: trimmedTeaser,
       );
       if (!mounted) return;
       if (!res.didMutateState && !unchanged) {
+        setState(() {
+          _selectedMode = existing?.collabMode ?? previousMode;
+        });
         final String reason =
             res.outcome == MergeApplyOutcome.blockedByCuratorGuard
-            ? '当前相册受策展人守护，仅策展人本人可修改协作模式'
-            : (res.message.isNotEmpty ? res.message : '协作模式未能变更，请检查权限后重试');
+            ? '当前相册由对方整理，仅对方可修改权限设置'
+            : (res.message.isNotEmpty ? res.message : '权限设置未能生效，请稍后重试');
         GlassToast.show(
           context,
           reason,
@@ -1702,34 +2016,90 @@ class _AlbumCollabModeSheetContentState
         );
         return;
       }
+
+      final String toastMsg = targetMode == AlbumCollabMode.surpriseBox
+          ? '已设为「偷偷准备惊喜」，挑好后可一键送给 Ta'
+          : '已切换为「${_friendlyModeTitle(targetMode)}」';
       GlassToast.show(
         context,
-        '已切换为「${_selectedMode.label}」',
+        toastMsg,
         theme: activeTheme,
-        icon: Icons.verified_outlined,
+        icon: Icons.check_circle_outline_rounded,
       );
-      if (ModalRoute.of(context)?.isCurrent == true) {
-        Navigator.of(context).pop();
-      }
     } on SyncSecurityViolationException {
       if (!mounted) return;
+      setState(() {
+        _selectedMode =
+            widget.store.mergeEngine.albums[widget.albumId]?.collabMode ??
+            previousMode;
+      });
       GlassToast.show(
         context,
-        '标题或副标题包含受限字符，请修改后重试',
+        '预告文案包含受限字符，请修改后重试',
         theme: activeTheme,
         icon: Icons.shield_outlined,
       );
     } catch (_) {
       if (!mounted) return;
+      setState(() {
+        _selectedMode =
+            widget.store.mergeEngine.albums[widget.albumId]?.collabMode ??
+            previousMode;
+      });
       GlassToast.show(
         context,
-        '保存协作模式失败，请稍后重试',
+        '切换共享方式失败，请稍后重试',
         theme: activeTheme,
         icon: Icons.error_outline_rounded,
       );
     } finally {
       if (mounted) {
         setState(() => _submitting = false);
+      }
+      final String? pendingTeaser = _queuedTeaserText;
+      if (pendingTeaser != null &&
+          mounted &&
+          _selectedMode == AlbumCollabMode.surpriseBox) {
+        _queuedTeaserText = null;
+        unawaited(_persistSurpriseTeaser(pendingTeaser, activeTheme));
+      }
+    }
+  }
+
+  Future<void> _persistSurpriseTeaser(
+    String rawText,
+    AdaptivePhotoTheme activeTheme,
+  ) async {
+    if (_selectedMode != AlbumCollabMode.surpriseBox) return;
+    if (_submitting) {
+      _queuedTeaserText = rawText;
+      return;
+    }
+    final existing = widget.store.mergeEngine.albums[widget.albumId];
+    final String trimmed = rawText.trim();
+    if (existing != null &&
+        existing.collabMode == AlbumCollabMode.surpriseBox &&
+        existing.surpriseTeaserTitle == trimmed) {
+      return;
+    }
+    _submitting = true;
+    try {
+      await widget.store.configureAlbumCollab(
+        albumId: widget.albumId,
+        title: widget.albumTitle,
+        mode: AlbumCollabMode.surpriseBox,
+        surpriseTeaserTitle: trimmed,
+      );
+    } catch (_) {
+      // 悬念语实时保存失败不打断输入体验，点击「现在送给 Ta」时会再兜底提交一次。
+    } finally {
+      _submitting = false;
+      final String? next = _queuedTeaserText;
+      if (next != null && next != rawText && mounted) {
+        _queuedTeaserText = null;
+        unawaited(_persistSurpriseTeaser(next, activeTheme));
+      } else {
+        _queuedTeaserText = null;
       }
     }
   }
@@ -1739,14 +2109,45 @@ class _AlbumCollabModeSheetContentState
     setState(() => _submitting = true);
     unawaited(HapticsService.instance.trigger(HapticCue.waxCrack));
     try {
-      final MergeApplyResult res = await widget.store.revealSurpriseAlbum(
-        widget.albumId,
-      );
+      // 揭晓前确保用户刚输入的最新悬念语已写入。
+      final existing = widget.store.mergeEngine.albums[widget.albumId];
+      final String trimmedTeaser = _teaserCtrl.text.trim();
+      if (existing == null ||
+          existing.collabMode != AlbumCollabMode.surpriseBox ||
+          existing.surpriseTeaserTitle != trimmedTeaser) {
+        await widget.store.configureAlbumCollab(
+          albumId: widget.albumId,
+          title: widget.albumTitle,
+          mode: AlbumCollabMode.surpriseBox,
+          surpriseTeaserTitle: trimmedTeaser,
+        );
+      }
+
+      bool revealed = false;
+      String failReason = '';
+      if (widget.coupleLibraryBridge != null) {
+        revealed = await widget.coupleLibraryBridge!
+            .revealSurpriseAlbumAndSync(widget.albumId);
+      } else if (widget.store.onRevealSurpriseAlbum != null) {
+        revealed = await widget.store.onRevealSurpriseAlbum!(widget.albumId);
+      } else {
+        final MergeApplyResult res = await widget.store.revealSurpriseAlbum(
+          widget.albumId,
+        );
+        revealed = res.didMutateState;
+        failReason = res.message;
+        if (revealed) {
+          unawaited(
+            widget.store.syncNow().then((_) {}, onError: (Object _) {}),
+          );
+        }
+      }
+
       if (!mounted) return;
-      if (!res.didMutateState) {
+      if (!revealed) {
         GlassToast.show(
           context,
-          res.message.isNotEmpty ? res.message : '该惊喜盲盒已揭晓或暂不可操作',
+          failReason.isNotEmpty ? failReason : '这份惊喜已经送给 Ta 啦',
           theme: activeTheme,
           icon: Icons.info_outline_rounded,
         );
@@ -1754,7 +2155,7 @@ class _AlbumCollabModeSheetContentState
       }
       GlassToast.show(
         context,
-        '火漆已启封！惊喜盲盒相册已向 Ta 揭晓',
+        '惊喜已送给 Ta！相册与照片正在加密同步',
         theme: activeTheme,
         icon: Icons.auto_awesome_rounded,
       );
@@ -1765,7 +2166,7 @@ class _AlbumCollabModeSheetContentState
       if (!mounted) return;
       GlassToast.show(
         context,
-        '启封校验未通过，请稍后重试',
+        '揭晓校验未通过，请稍后重试',
         theme: activeTheme,
         icon: Icons.shield_outlined,
       );
@@ -1773,7 +2174,7 @@ class _AlbumCollabModeSheetContentState
       if (!mounted) return;
       GlassToast.show(
         context,
-        '惊喜盲盒揭晓失败，请稍后重试',
+        '送出惊喜暂未成功，请稍后重试',
         theme: activeTheme,
         icon: Icons.error_outline_rounded,
       );
@@ -1784,265 +2185,1108 @@ class _AlbumCollabModeSheetContentState
     }
   }
 
+  Future<void> _handleSyncAlbumNow(AdaptivePhotoTheme activeTheme) async {
+    if (_syncing || _submitting) return;
+    unawaited(HapticsService.instance.trigger(HapticCue.lightTap));
+    setState(() => _syncing = true);
+    try {
+      if (widget.coupleLibraryBridge != null) {
+        await widget.coupleLibraryBridge!.triggerInitialBackfillIfNeeded(
+          force: true,
+        );
+      } else {
+        widget.store.onRequestBackfill?.call();
+      }
+      final summary = await widget.store.syncNow();
+      if (!mounted) return;
+      if (summary.executed || widget.store.hasLiveConnectedPeer) {
+        GlassToast.show(
+          context,
+          '已开始同步《${widget.albumTitle}》给 Ta',
+          theme: activeTheme,
+          icon: Icons.sync_rounded,
+        );
+      } else {
+        GlassToast.show(
+          context,
+          '已加入同步队列，双方连上同一 Wi-Fi 后将自动同步',
+          theme: activeTheme,
+          icon: Icons.wifi_tethering_rounded,
+        );
+      }
+    } catch (_) {
+      if (!mounted) return;
+      GlassToast.show(
+        context,
+        '同步请求暂未完成，稍后联网会自动重试',
+        theme: activeTheme,
+        icon: Icons.info_outline_rounded,
+      );
+    } finally {
+      if (mounted) {
+        setState(() => _syncing = false);
+      }
+    }
+  }
+
+  void _openCoupleSpacePage(AdaptivePhotoTheme activeTheme) {
+    unawaited(HapticsService.instance.trigger(HapticCue.magneticSnap));
+    if (widget.onManageCoupleSpace != null) {
+      if (ModalRoute.of(context)?.isCurrent == true) {
+        Navigator.of(context).pop();
+      }
+      widget.onManageCoupleSpace!();
+      return;
+    }
+    final NavigatorState navigator = Navigator.of(context);
+    if (ModalRoute.of(context)?.isCurrent == true) {
+      navigator.pop();
+    }
+    unawaited(
+      navigator.push<void>(
+        GalleryPageRoute<void>(
+          builder: (_) => CoupleCoManageCenterPage(
+            store: widget.store,
+            theme: activeTheme,
+            initialTab: CoupleCoManageTab.space,
+            albumId: widget.albumId,
+            albumTitle: widget.albumTitle,
+            coupleLibraryBridge: widget.coupleLibraryBridge,
+          ),
+        ),
+      ),
+    );
+  }
+
+  static String _avatarInitial(String name, {required String fallback}) {
+    final trimmed = name.trim();
+    if (trimmed.isEmpty) return fallback;
+    return String.fromCharCode(trimmed.runes.first);
+  }
+
+  static String _resolvePartnerName(CoupleMember? partner, String myName) {
+    final String raw = partner?.displayName.trim() ?? '';
+    if (raw.isEmpty || (raw == '我' && myName == '我')) {
+      final String devName = partner?.devices.isNotEmpty == true
+          ? partner!.devices.first.deviceName.trim()
+          : '';
+      if (devName.isNotEmpty && devName != '我的手机' && devName != '我的平板') {
+        return devName;
+      }
+      return 'Ta';
+    }
+    return raw;
+  }
+
+  static String _formatDevicesSummary(
+    CoupleMember? member, {
+    required bool isMe,
+  }) {
+    if (member == null || member.devices.isEmpty) {
+      return isMe ? '我的设备' : '已配对设备';
+    }
+    final devices = member.devices;
+    final bool hasPhone = devices.any(
+      (d) => d.formFactor == DeviceFormFactor.phone,
+    );
+    final bool hasTablet = devices.any(
+      (d) => d.formFactor == DeviceFormFactor.tablet,
+    );
+    final bool hasFoldable = devices.any(
+      (d) => d.formFactor == DeviceFormFactor.foldable,
+    );
+    if (hasPhone && hasTablet) {
+      if (devices.length == 2) {
+        return isMe ? '我的手机与平板' : '手机与平板';
+      }
+      return isMe
+          ? '手机与平板等 ${devices.length} 台'
+          : '手机与平板 · ${devices.length} 台';
+    }
+    if (devices.length == 1) {
+      final first = devices.first;
+      final cleanName = first.deviceName.trim();
+      if (cleanName.isNotEmpty && cleanName.length <= 12) {
+        return cleanName;
+      }
+      return isMe ? '我的${first.formFactor.label}' : first.formFactor.label;
+    }
+    if (hasTablet && !hasPhone) {
+      return '${isMe ? "我的" : ""}平板 · ${devices.length} 台';
+    }
+    if (hasFoldable) {
+      return '${isMe ? "我的" : ""}折叠屏 · ${devices.length} 台';
+    }
+    return '${isMe ? "我的" : ""}设备 · ${devices.length} 台';
+  }
+
+  static String _resolveFriendlySyncStatus(CoupleSpaceStore store) {
+    if (!store.isPaired || store.isSoloOffline) {
+      return '尚未连线伴侣';
+    }
+    if (store.hasLiveConnectedPeer) {
+      return '已连线 · 自动加密同步';
+    }
+    final SyncTransportKind kind = store.space.transportKind;
+    final CoupleSyncStatus status = store.syncStatus;
+    if (kind == SyncTransportKind.webdav ||
+        status == CoupleSyncStatus.webdavSyncing) {
+      return '网盘加密同步';
+    }
+    if (kind == SyncTransportKind.cloud ||
+        status == CoupleSyncStatus.cloudRealtime) {
+      return '云端加密同步';
+    }
+    if (store.hasPendingOfflineQueue) {
+      return '待同步 ${store.pendingOfflineOpCount} 项 · 连同 Wi-Fi 自动传';
+    }
+    return '等待同 Wi-Fi 自动同步';
+  }
+
   @override
   Widget build(BuildContext context) {
     final activeTheme = GalleryModalSheetScope.themeOf(context) ?? widget.theme;
+    final bool reduceMotion = AppMotion.reduceMotionOf(context);
+    final double textScale = MediaQuery.textScalerOf(context).scale(14.0) / 14.0;
+
     return AnimatedBuilder(
       animation: widget.store,
       builder: (context, _) {
-        final existing = widget.store.mergeEngine.albums[widget.albumId];
-        final isSealedSurprise = existing?.isSealedSurprise == true;
+        final SharedAlbumMeta? existing =
+            widget.store.mergeEngine.albums[widget.albumId];
+        final bool isPaired = widget.store.isPaired;
+        final CoupleSpace space = widget.store.space;
+        final CoupleMember? me = space.me;
+        final CoupleMember? partner = space.partner;
 
-        final modes = <({AlbumCollabMode mode, String desc, IconData icon})>[
-          (
-            mode: AlbumCollabMode.equal,
-            desc: '双方平等添图、排序、点亮双心与续写明信片交换日记',
-            icon: Icons.people_outline_rounded,
-          ),
-          (
-            mode: AlbumCollabMode.curatorGuarded,
-            desc: '伴侣可自由添图、双心与留声，删除或改排受策展人保护',
-            icon: Icons.shield_outlined,
-          ),
-          (
-            mode: AlbumCollabMode.surpriseBox,
-            desc: '筹备期仅自己可见，绝不提前下发伴侣；就绪后一键火漆揭晓',
-            icon: Icons.card_giftcard_outlined,
-          ),
-        ];
+        final AlbumCollabMode activeMode =
+            existing?.collabMode ?? _selectedMode;
+        final bool showSurpriseControls =
+            _selectedMode == AlbumCollabMode.surpriseBox ||
+            existing?.isSealedSurprise == true;
+        final bool isSealedSurprise = existing?.isSealedSurprise == true;
 
-        return SingleChildScrollView(
-          child: KeyboardAwareSheetWrapper(
-            theme: activeTheme,
-            child: Column(
-              mainAxisSize: MainAxisSize.min,
-              crossAxisAlignment: CrossAxisAlignment.stretch,
+        final String effectiveCuratorId =
+            (existing != null && existing.curatorMemberId.isNotEmpty)
+            ? existing.curatorMemberId
+            : widget.store.myMemberId;
+        final bool iAmCurator = effectiveCuratorId == widget.store.myMemberId;
+        final bool blockedByPartnerCurator =
+            existing != null &&
+            !existing.canMutateStructure(widget.store.myMemberId);
+
+        final String meDisplayName =
+            me != null && me.displayName.trim().isNotEmpty
+            ? me.displayName.trim()
+            : '我';
+        final String partnerDisplayName = _resolvePartnerName(
+          partner,
+          meDisplayName,
+        );
+
+        final String myRoleLabel = iAmCurator
+            ? (activeMode == AlbumCollabMode.curatorGuarded ? '整理者' : '一起管理')
+            : (activeMode == AlbumCollabMode.curatorGuarded ? '可加图留言' : '一起管理');
+        final String partnerRoleLabel = !isPaired
+            ? '未连线'
+            : (activeMode == AlbumCollabMode.surpriseBox && isSealedSurprise
+                  ? '惊喜保密中'
+                  : (!iAmCurator &&
+                            partner != null &&
+                            effectiveCuratorId == partner.memberId
+                        ? '整理者'
+                        : (activeMode == AlbumCollabMode.curatorGuarded
+                              ? '可加图留言'
+                              : '一起管理')));
+
+        final String meSummary =
+            '$meDisplayName · ${_formatDevicesSummary(me, isMe: true)}';
+        final String partnerSummary = isPaired && partner != null
+            ? '$partnerDisplayName · ${_formatDevicesSummary(partner, isMe: false)}'
+            : '等待另一半加入';
+        final String transportLabel = _resolveFriendlySyncStatus(widget.store);
+
+        final Color pillSurface = activeTheme.surfaceSecondary;
+        final Color innerWhitePill = activeTheme.isLight
+            ? activeTheme.cardSurfaceBg
+            : Color.alphaBlend(
+                activeTheme.textPrimary.withValues(alpha: 0.08),
+                activeTheme.cardSurfaceBg,
+              );
+        final Color meAvatarBg = activeTheme.isLight
+            ? const Color(0xFF8C6B5A)
+            : activeTheme.accent.withValues(alpha: 0.30);
+        final Color meAvatarFg = activeTheme.isLight
+            ? Colors.white
+            : activeTheme.textPrimary;
+        final Color partnerAvatarBg = isPaired
+            ? (activeTheme.isLight
+                  ? const Color(0xFFC7AFB2)
+                  : activeTheme.roseInk.withValues(alpha: 0.28))
+            : pillSurface;
+        final Color partnerAvatarFg = isPaired
+            ? (activeTheme.isLight ? Colors.white : activeTheme.textPrimary)
+            : activeTheme.textSecondary;
+        final bool isLiveSync = widget.store.hasLiveConnectedPeer;
+        final Color syncAvatarBg = isLiveSync
+            ? activeTheme.successColor.withValues(
+                alpha: activeTheme.isLight ? 0.13 : 0.22,
+              )
+            : pillSurface;
+        final Color syncAvatarFg = isLiveSync
+            ? activeTheme.successColor
+            : activeTheme.textSecondary;
+
+        return LayoutBuilder(
+          builder: (context, constraints) {
+            final double availW = constraints.maxWidth.isFinite
+                ? constraints.maxWidth
+                : 358.0;
+            final bool compactCard = availW < 330.0;
+            final double cardPad = compactCard ? 14.0 : 18.0;
+            final double innerW = math.max(180.0, availW - cardPad * 2);
+            final bool stackMemberMeta =
+                innerW < 268.0 && textScale >= 1.30;
+            final bool stackRevealButton =
+                innerW < 280.0 || (textScale >= 1.35 && innerW < 320.0);
+
+            final Widget headerRow = Row(
               children: <Widget>[
-                if (isSealedSurprise) ...<Widget>[
-                  OpticalSurfaceCard(
-                    key: const Key('surprise_box_reveal_card'),
-                    theme: activeTheme,
-                    color: activeTheme.warmGoldInk.withValues(alpha: 0.12),
-                    borderColor: activeTheme.warmGoldInk.withValues(
-                      alpha: 0.45,
+                Expanded(
+                  child: Container(
+                    key: const Key('album_collab_header_pill'),
+                    constraints: const BoxConstraints(minHeight: 44),
+                    padding: const EdgeInsets.symmetric(
+                      horizontal: 14,
+                      vertical: 10,
                     ),
-                    showRim: false,
-                    suppressShadow: true,
-                    padding: const EdgeInsets.all(14),
+                    decoration: BoxDecoration(
+                      color: pillSurface,
+                      borderRadius: BorderRadius.circular(999),
+                      border: Border.all(
+                        color: activeTheme.cardBorderColor,
+                        width: 0.6,
+                      ),
+                    ),
                     child: Row(
                       children: <Widget>[
-                        const WaxSealMedallionWidget(
-                          style: WaxSealStyle.amberHearts,
-                          size: 46,
-                        ),
-                        const SizedBox(width: 12),
-                        Expanded(
-                          child: Column(
-                            crossAxisAlignment: CrossAxisAlignment.start,
-                            children: <Widget>[
-                              Text(
-                                '惊喜盲盒筹备中（伴侣不可见）',
-                                style: ThemeTypography.sectionHeadingStyle(
-                                  color: activeTheme.textPrimary,
-                                  fontSize: 14,
-                                ),
-                              ),
-                              Text(
-                                '准备好了吗？点击立刻破蜡揭晓并推送给 Ta',
-                                style: ThemeTypography.editorialCaptionStyle(
-                                  color: activeTheme.textSecondary,
-                                  fontSize: 11.6,
-                                ),
-                              ),
-                            ],
-                          ),
+                        Icon(
+                          Icons.people_outline_rounded,
+                          size: 17,
+                          color: activeTheme.textPrimary,
                         ),
                         const SizedBox(width: 8),
-                        Semantics(
-                          button: true,
-                          enabled: !_submitting,
-                          label: '火漆揭晓惊喜盲盒相册',
-                          child: SpringPressable(
-                            key: const Key('reveal_surprise_wax_btn'),
-                            onTap: _submitting
-                                ? null
-                                : () => _revealSurprise(activeTheme),
-                            borderRadius: 999,
-                            child: Container(
-                              constraints: const BoxConstraints(
-                                minWidth: 44,
-                                minHeight: 44,
-                              ),
-                              alignment: Alignment.center,
-                              padding: const EdgeInsets.symmetric(
-                                horizontal: 14,
-                                vertical: 10,
-                              ),
-                              decoration: BoxDecoration(
-                                color: activeTheme.warmGoldInk.withValues(
-                                  alpha: _submitting ? 0.55 : 1.0,
-                                ),
-                                borderRadius: BorderRadius.circular(999),
-                              ),
-                              child: Text(
-                                _submitting ? '启封中…' : '火漆揭晓',
-                                maxLines: 1,
-                                overflow: TextOverflow.ellipsis,
-                                style: ThemeTypography.editorialCaptionStyle(
-                                  color: activeTheme.onWarmGold,
-                                  fontSize: 12,
-                                  fontWeight: FontWeight.w600,
-                                ),
-                              ),
+                        Expanded(
+                          child: Text(
+                            '共享《${widget.albumTitle}》',
+                            maxLines: 1,
+                            overflow: TextOverflow.ellipsis,
+                            style: ThemeTypography.sectionHeadingStyle(
+                              color: activeTheme.textPrimary,
+                              fontSize: 15,
+                              fontWeight: FontWeight.w600,
                             ),
                           ),
                         ),
                       ],
                     ),
                   ),
-                  const SizedBox(height: 14),
-                ],
-                for (final item in modes) ...<Widget>[
-                  Semantics(
-                    button: true,
-                    selected: _selectedMode == item.mode,
-                    label: '${item.mode.label}：${item.desc}',
-                    child: SpringPressable(
-                      key: Key('collab_mode_option_${item.mode.storageValue}'),
-                      onTap: _submitting
-                          ? null
-                          : () {
-                              unawaited(
-                                HapticsService.instance.trigger(
-                                  HapticCue.glassSwitch,
-                                ),
-                              );
-                              setState(() => _selectedMode = item.mode);
-                            },
-                      borderRadius: 14,
-                      child: Container(
-                        constraints: const BoxConstraints(minHeight: 48),
-                        padding: const EdgeInsets.all(12),
-                        decoration: BoxDecoration(
-                          color: _selectedMode == item.mode
-                              ? activeTheme.accentSoft
-                              : activeTheme.surfaceSecondary.withValues(
-                                  alpha: 0.45,
-                                ),
-                          borderRadius: BorderRadius.circular(14),
-                          border: Border.all(
-                            color: _selectedMode == item.mode
-                                ? activeTheme.accent
-                                : activeTheme.cardBorderColor,
-                            width: _selectedMode == item.mode ? 1.0 : 0.6,
-                          ),
-                        ),
-                        child: Row(
-                          children: <Widget>[
-                            Icon(
-                              item.icon,
-                              size: 19,
-                              color: _selectedMode == item.mode
-                                  ? activeTheme.accent
-                                  : activeTheme.textSecondary,
-                            ),
-                            const SizedBox(width: 10),
-                            Expanded(
-                              child: Column(
-                                crossAxisAlignment: CrossAxisAlignment.start,
-                                children: <Widget>[
-                                  Text(
-                                    item.mode.label,
-                                    style: ThemeTypography.sectionHeadingStyle(
-                                      color: activeTheme.textPrimary,
-                                      fontSize: 14.2,
-                                    ),
-                                  ),
-                                  Text(
-                                    item.desc,
-                                    style:
-                                        ThemeTypography.editorialCaptionStyle(
-                                          color: activeTheme.textSecondary,
-                                          fontSize: 11.8,
-                                        ),
-                                  ),
-                                ],
-                              ),
-                            ),
-                          ],
-                        ),
-                      ),
-                    ),
-                  ),
-                  const SizedBox(height: 8),
-                ],
-                if (_selectedMode == AlbumCollabMode.surpriseBox) ...<Widget>[
-                  const SizedBox(height: 4),
-                  TextField(
-                    key: const Key('surprise_teaser_field'),
-                    controller: _teaserCtrl,
-                    maxLength: 60,
-                    style: ThemeTypography.bodyStyle(
-                      color: activeTheme.textPrimary,
-                      fontSize: 13.5,
-                    ),
-                    decoration: InputDecoration(
-                      counterText: '',
-                      labelText: '惊喜揭晓悬念副标题',
-                      filled: true,
-                      fillColor: activeTheme.surfaceSecondary.withValues(
-                        alpha: 0.45,
-                      ),
-                      border: OutlineInputBorder(
-                        borderRadius: BorderRadius.circular(14),
-                        borderSide: BorderSide(
+                ),
+                const SizedBox(width: 10),
+                Semantics(
+                  button: true,
+                  label: '关闭共享设置',
+                  child: SpringPressable(
+                    key: const Key('album_collab_close_btn'),
+                    onTap: _closeSheet,
+                    borderRadius: 999,
+                    feedbackStyle: SpringFeedbackStyle.subtle,
+                    child: Container(
+                      width: 44,
+                      height: 44,
+                      alignment: Alignment.center,
+                      decoration: BoxDecoration(
+                        color: pillSurface,
+                        shape: BoxShape.circle,
+                        border: Border.all(
                           color: activeTheme.cardBorderColor,
                           width: 0.6,
                         ),
                       ),
-                    ),
-                  ),
-                ],
-                const SizedBox(height: 14),
-                Semantics(
-                  button: true,
-                  enabled: !_submitting,
-                  label: '保存协作模式',
-                  child: SpringPressable(
-                    key: const Key('save_collab_mode_btn'),
-                    onTap: _submitting ? null : () => _saveMode(activeTheme),
-                    borderRadius: 14,
-                    child: Container(
-                      constraints: const BoxConstraints(minHeight: 46),
-                      padding: const EdgeInsets.symmetric(
-                        horizontal: 14,
-                        vertical: 11,
-                      ),
-                      alignment: Alignment.center,
-                      decoration: BoxDecoration(
-                        color: activeTheme.controlActiveBg.withValues(
-                          alpha: _submitting ? 0.55 : 1.0,
-                        ),
-                        borderRadius: BorderRadius.circular(14),
-                      ),
-                      child: Text(
-                        _submitting ? '正在保存…' : '保存协作模式',
-                        maxLines: 1,
-                        overflow: TextOverflow.ellipsis,
-                        style: ThemeTypography.bodyStyle(
-                          color: activeTheme.controlActiveFg,
-                          fontSize: 14,
-                          fontWeight: FontWeight.w600,
-                        ),
+                      child: Icon(
+                        Icons.close_rounded,
+                        size: 19,
+                        color: activeTheme.textPrimary,
                       ),
                     ),
                   ),
                 ),
               ],
-            ),
-          ),
+            );
+
+            // 未配对态：温暖直白的 1 步连线引导卡
+            if (!isPaired) {
+              return SingleChildScrollView(
+                padding: EdgeInsets.all(cardPad),
+                child: Column(
+                  mainAxisSize: MainAxisSize.min,
+                  crossAxisAlignment: CrossAxisAlignment.stretch,
+                  children: <Widget>[
+                    headerRow,
+                    const SizedBox(height: 16),
+                    Container(
+                      key: const Key('album_collab_unpaired_guide'),
+                      padding: const EdgeInsets.all(16),
+                      decoration: BoxDecoration(
+                        color: pillSurface.withValues(
+                          alpha: activeTheme.isLight ? 0.65 : 0.72,
+                        ),
+                        borderRadius: BorderRadius.circular(20),
+                        border: Border.all(
+                          color: activeTheme.cardBorderColor,
+                          width: 0.6,
+                        ),
+                      ),
+                      child: Column(
+                        crossAxisAlignment: CrossAxisAlignment.start,
+                        children: <Widget>[
+                          Row(
+                            children: <Widget>[
+                              Container(
+                                width: 38,
+                                height: 38,
+                                decoration: BoxDecoration(
+                                  shape: BoxShape.circle,
+                                  color: activeTheme.accentSoft,
+                                ),
+                                child: Icon(
+                                  Icons.favorite_rounded,
+                                  size: 19,
+                                  color: activeTheme.accent,
+                                ),
+                              ),
+                              const SizedBox(width: 10),
+                              Expanded(
+                                child: Text(
+                                  '连上另一半，一起珍藏这本相册',
+                                  style: ThemeTypography.sectionHeadingStyle(
+                                    color: activeTheme.textPrimary,
+                                    fontSize: 15,
+                                  ),
+                                ),
+                              ),
+                            ],
+                          ),
+                          const SizedBox(height: 10),
+                          Text(
+                            '扫码一步连线后，这本相册就会端到端加密同步给 Ta。你们可以自由选择「一起管理」「我来整理」或「偷偷准备惊喜」。',
+                            style: ThemeTypography.bodyStyle(
+                              color: activeTheme.textSecondary,
+                              fontSize: 13.0,
+                              height: 1.5,
+                            ),
+                          ),
+                          const SizedBox(height: 12),
+                          Wrap(
+                            spacing: 8,
+                            runSpacing: 6,
+                            children: <Widget>[
+                              for (final mode in AlbumCollabMode.values)
+                                Container(
+                                  padding: const EdgeInsets.symmetric(
+                                    horizontal: 10,
+                                    vertical: 5,
+                                  ),
+                                  decoration: BoxDecoration(
+                                    color: innerWhitePill,
+                                    borderRadius: BorderRadius.circular(999),
+                                    border: Border.all(
+                                      color: activeTheme.cardBorderColor,
+                                      width: 0.6,
+                                    ),
+                                  ),
+                                  child: Row(
+                                    mainAxisSize: MainAxisSize.min,
+                                    children: <Widget>[
+                                      Icon(
+                                        _modeIcon(mode),
+                                        size: 13,
+                                        color: activeTheme.accent,
+                                      ),
+                                      const SizedBox(width: 5),
+                                      Text(
+                                        _friendlyModeTitle(mode),
+                                        style:
+                                            ThemeTypography.editorialCaptionStyle(
+                                              color: activeTheme.textPrimary,
+                                              fontSize: 11.6,
+                                              fontWeight: FontWeight.w500,
+                                            ),
+                                      ),
+                                    ],
+                                  ),
+                                ),
+                            ],
+                          ),
+                        ],
+                      ),
+                    ),
+                    const SizedBox(height: 16),
+                    _buildBottomActionPill(
+                      buttonKey: const Key('album_collab_go_pair_btn'),
+                      activeTheme: activeTheme,
+                      icon: Icons.favorite_outline_rounded,
+                      label: '一键去连线另一半',
+                      backgroundColor: activeTheme.controlActiveBg,
+                      foregroundColor: activeTheme.controlActiveFg,
+                      hasBorder: false,
+                      disabled: false,
+                      onTap: () => _openCoupleSpacePage(activeTheme),
+                    ),
+                  ],
+                ),
+              );
+            }
+
+            // 已配对态：默认平铺 3 张大白话模式卡（点选即自动保存，0 保存确认钮）
+            final Widget surpriseSection = showSurpriseControls
+                ? Padding(
+                    padding: const EdgeInsets.only(top: 10),
+                    child: Column(
+                      mainAxisSize: MainAxisSize.min,
+                      crossAxisAlignment: CrossAxisAlignment.stretch,
+                      children: <Widget>[
+                        TextField(
+                          key: const Key('surprise_teaser_field'),
+                          controller: _teaserCtrl,
+                          maxLength: 60,
+                          onChanged: (value) => unawaited(
+                            _persistSurpriseTeaser(value, activeTheme),
+                          ),
+                          onSubmitted: (value) => unawaited(
+                            _persistSurpriseTeaser(value, activeTheme),
+                          ),
+                          style: ThemeTypography.bodyStyle(
+                            color: activeTheme.textPrimary,
+                            fontSize: 13.2,
+                          ),
+                          decoration: InputDecoration(
+                            counterText: '',
+                            labelText: '给 Ta 的惊喜预告（选填）',
+                            hintText: '例如：偷偷攒了一整年的海边日落',
+                            isDense: true,
+                            filled: true,
+                            fillColor: innerWhitePill,
+                            border: OutlineInputBorder(
+                              borderRadius: BorderRadius.circular(14),
+                              borderSide: BorderSide(
+                                color: activeTheme.cardBorderColor,
+                                width: 0.6,
+                              ),
+                            ),
+                            enabledBorder: OutlineInputBorder(
+                              borderRadius: BorderRadius.circular(14),
+                              borderSide: BorderSide(
+                                color: activeTheme.cardBorderColor,
+                                width: 0.6,
+                              ),
+                            ),
+                          ),
+                        ),
+                        const SizedBox(height: 10),
+                        _buildSurpriseRevealCard(
+                          activeTheme: activeTheme,
+                          stackButton: stackRevealButton,
+                        ),
+                      ],
+                    ),
+                  )
+                : const SizedBox.shrink(
+                    key: ValueKey<String>('surprise_controls_hidden'),
+                  );
+
+            return SingleChildScrollView(
+              padding: EdgeInsets.all(cardPad),
+              child: Column(
+                mainAxisSize: MainAxisSize.min,
+                crossAxisAlignment: CrossAxisAlignment.stretch,
+                children: <Widget>[
+                  headerRow,
+                  const SizedBox(height: 14),
+
+                  // 1. 默认平铺 3 张大白话共享方式卡片（点选即自动生效，零保存钮）
+                  Container(
+                    key: const Key('album_collab_mode_expanded_panel'),
+                    padding: const EdgeInsets.all(10),
+                    decoration: BoxDecoration(
+                      color: pillSurface.withValues(
+                        alpha: activeTheme.isLight ? 0.65 : 0.72,
+                      ),
+                      borderRadius: BorderRadius.circular(20),
+                      border: Border.all(
+                        color: activeTheme.cardBorderColor,
+                        width: 0.6,
+                      ),
+                    ),
+                    child: Column(
+                      mainAxisSize: MainAxisSize.min,
+                      crossAxisAlignment: CrossAxisAlignment.stretch,
+                      children: <Widget>[
+                        Padding(
+                          padding: const EdgeInsets.fromLTRB(4, 2, 4, 8),
+                          child: Row(
+                            children: <Widget>[
+                              Expanded(
+                                child: Text(
+                                  '这本相册怎么共享',
+                                  maxLines: 1,
+                                  overflow: TextOverflow.ellipsis,
+                                  style: ThemeTypography.editorialCaptionStyle(
+                                    color: activeTheme.textSecondary,
+                                    fontSize: 12.2,
+                                    fontWeight: FontWeight.w500,
+                                  ),
+                                ),
+                              ),
+                              Text(
+                                '点选即生效',
+                                maxLines: 1,
+                                overflow: TextOverflow.ellipsis,
+                                style: ThemeTypography.editorialCaptionStyle(
+                                  color: activeTheme.accent,
+                                  fontSize: 11.4,
+                                  fontWeight: FontWeight.w600,
+                                ),
+                              ),
+                            ],
+                          ),
+                        ),
+                        if (blockedByPartnerCurator) ...<Widget>[
+                          Container(
+                            key: const Key('collab_curator_guard_notice'),
+                            margin: const EdgeInsets.only(bottom: 8),
+                            padding: const EdgeInsets.symmetric(
+                              horizontal: 10,
+                              vertical: 8,
+                            ),
+                            decoration: BoxDecoration(
+                              color: activeTheme.warmGoldInk.withValues(
+                                alpha: 0.12,
+                              ),
+                              borderRadius: BorderRadius.circular(12),
+                              border: Border.all(
+                                color: activeTheme.warmGoldInk.withValues(
+                                  alpha: 0.35,
+                                ),
+                                width: 0.6,
+                              ),
+                            ),
+                            child: Row(
+                              children: <Widget>[
+                                Icon(
+                                  Icons.shield_outlined,
+                                  size: 15,
+                                  color: activeTheme.warmGoldInk,
+                                ),
+                                const SizedBox(width: 6),
+                                Expanded(
+                                  child: Text(
+                                    '当前由 $partnerDisplayName 负责整理，仅对方可修改共享权限',
+                                    style:
+                                        ThemeTypography.editorialCaptionStyle(
+                                          color: activeTheme.textPrimary,
+                                          fontSize: 11.4,
+                                        ),
+                                  ),
+                                ),
+                              ],
+                            ),
+                          ),
+                        ],
+                        for (final mode in AlbumCollabMode.values) ...<Widget>[
+                          _buildModeOptionCard(
+                            activeTheme: activeTheme,
+                            innerWhitePill: innerWhitePill,
+                            mode: mode,
+                            title: _friendlyModeTitle(mode),
+                            desc: _friendlyModeDesc(mode),
+                            icon: _modeIcon(mode),
+                            reduceMotion: reduceMotion,
+                          ),
+                          if (mode != AlbumCollabMode.values.last)
+                            const SizedBox(height: 6),
+                        ],
+                        if (reduceMotion)
+                          surpriseSection
+                        else
+                          AnimatedSize(
+                            duration: AppMotion.quickSwitch,
+                            curve: AppMotion.switchCurve,
+                            alignment: Alignment.topCenter,
+                            child: surpriseSection,
+                          ),
+                      ],
+                    ),
+                  ),
+
+                  const SizedBox(height: 16),
+
+                  // 2. 空间成员与同步状态
+                  Padding(
+                    padding: const EdgeInsets.symmetric(horizontal: 2),
+                    child: Text(
+                      '共享成员与状态',
+                      style: ThemeTypography.editorialCaptionStyle(
+                        color: activeTheme.textSecondary,
+                        fontSize: 12.2,
+                        fontWeight: FontWeight.w500,
+                      ),
+                    ),
+                  ),
+                  const SizedBox(height: 10),
+                  _buildMemberOrTransportRow(
+                    rowKey: const Key('collab_member_row_me'),
+                    activeTheme: activeTheme,
+                    avatarBg: meAvatarBg,
+                    avatarChild: Text(
+                      _avatarInitial(meDisplayName, fallback: '我'),
+                      style: ThemeTypography.sectionHeadingStyle(
+                        color: meAvatarFg,
+                        fontSize: 14.5,
+                        fontWeight: FontWeight.w600,
+                      ),
+                    ),
+                    primaryText: meSummary,
+                    trailingText: myRoleLabel,
+                    useMonoTrailing: false,
+                    stackTrailing: stackMemberMeta,
+                  ),
+                  const SizedBox(height: 10),
+                  _buildMemberOrTransportRow(
+                    rowKey: const Key('collab_member_row_partner'),
+                    activeTheme: activeTheme,
+                    avatarBg: partnerAvatarBg,
+                    avatarChild: partner != null
+                        ? Text(
+                            _avatarInitial(partnerDisplayName, fallback: 'Ta'),
+                            style: ThemeTypography.sectionHeadingStyle(
+                              color: partnerAvatarFg,
+                              fontSize: 14.5,
+                              fontWeight: FontWeight.w600,
+                            ),
+                          )
+                        : Icon(
+                            Icons.person_outline_rounded,
+                            size: 18,
+                            color: partnerAvatarFg,
+                          ),
+                    primaryText: partnerSummary,
+                    trailingText: partnerRoleLabel,
+                    useMonoTrailing: false,
+                    stackTrailing: stackMemberMeta,
+                  ),
+                  const SizedBox(height: 10),
+                  _buildMemberOrTransportRow(
+                    rowKey: const Key('collab_sync_transport_row'),
+                    activeTheme: activeTheme,
+                    avatarBg: syncAvatarBg,
+                    avatarChild: Icon(
+                      isLiveSync
+                          ? Icons.verified_user_outlined
+                          : Icons.wifi_tethering_rounded,
+                      size: 18,
+                      color: syncAvatarFg,
+                    ),
+                    primaryText: '同步状态',
+                    trailingText: transportLabel,
+                    useMonoTrailing: false,
+                    stackTrailing: stackMemberMeta,
+                  ),
+
+                  const SizedBox(height: 16),
+
+                  // 3. 底部纯粹单主钮：立即同步本相册（彻底清除串台的复制设备码与离线包按钮）
+                  _buildBottomActionPill(
+                    buttonKey: const Key('album_collab_sync_now_btn'),
+                    activeTheme: activeTheme,
+                    icon: Icons.sync_rounded,
+                    label: _syncing ? '正在同步本相册…' : '立即同步本相册',
+                    backgroundColor: activeTheme.controlActiveBg,
+                    foregroundColor: activeTheme.controlActiveFg,
+                    hasBorder: false,
+                    disabled: _syncing || _submitting,
+                    onTap: () => unawaited(_handleSyncAlbumNow(activeTheme)),
+                  ),
+                ],
+              ),
+            );
+          },
         );
       },
+    );
+  }
+
+  Widget _buildSurpriseRevealCard({
+    required AdaptivePhotoTheme activeTheme,
+    required bool stackButton,
+  }) {
+    final Widget revealButton = Semantics(
+      button: true,
+      enabled: !_submitting,
+      label: '现在送给 Ta，揭晓惊喜相册并立即同步',
+      child: SpringPressable(
+        key: const Key('reveal_surprise_wax_btn'),
+        onTap: _submitting ? null : () => _revealSurprise(activeTheme),
+        borderRadius: 999,
+        child: Container(
+          constraints: const BoxConstraints(minWidth: 44, minHeight: 40),
+          alignment: Alignment.center,
+          padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 9),
+          decoration: BoxDecoration(
+            color: activeTheme.warmGoldInk.withValues(
+              alpha: _submitting ? 0.55 : 1.0,
+            ),
+            borderRadius: BorderRadius.circular(999),
+          ),
+          child: Text(
+            _submitting ? '送出中…' : '现在送给 Ta',
+            maxLines: 1,
+            overflow: TextOverflow.ellipsis,
+            style: ThemeTypography.editorialCaptionStyle(
+              color: activeTheme.onWarmGold,
+              fontSize: 12,
+              fontWeight: FontWeight.w600,
+            ),
+          ),
+        ),
+      ),
+    );
+
+    final Widget titleAndDesc = Column(
+      crossAxisAlignment: CrossAxisAlignment.start,
+      children: <Widget>[
+        Text(
+          '惊喜筹备中 · Ta 暂时看不到',
+          style: ThemeTypography.sectionHeadingStyle(
+            color: activeTheme.textPrimary,
+            fontSize: 13.5,
+          ),
+        ),
+        const SizedBox(height: 2),
+        Text(
+          '挑好照片了吗？点击立刻揭晓并同步给 Ta',
+          style: ThemeTypography.editorialCaptionStyle(
+            color: activeTheme.textSecondary,
+            fontSize: 11.4,
+          ),
+        ),
+      ],
+    );
+
+    return OpticalSurfaceCard(
+      key: const Key('surprise_box_reveal_card'),
+      theme: activeTheme,
+      borderRadius: 18,
+      color: activeTheme.warmGoldInk.withValues(alpha: 0.11),
+      borderColor: activeTheme.warmGoldInk.withValues(alpha: 0.42),
+      borderWidth: 0.6,
+      showRim: false,
+      suppressShadow: true,
+      padding: const EdgeInsets.all(12),
+      child: stackButton
+          ? Column(
+              crossAxisAlignment: CrossAxisAlignment.stretch,
+              children: <Widget>[
+                Row(
+                  children: <Widget>[
+                    const WaxSealMedallionWidget(
+                      style: WaxSealStyle.amberHearts,
+                      size: 38,
+                    ),
+                    const SizedBox(width: 10),
+                    Expanded(child: titleAndDesc),
+                  ],
+                ),
+                const SizedBox(height: 10),
+                revealButton,
+              ],
+            )
+          : Row(
+              children: <Widget>[
+                const WaxSealMedallionWidget(
+                  style: WaxSealStyle.amberHearts,
+                  size: 40,
+                ),
+                const SizedBox(width: 10),
+                Expanded(child: titleAndDesc),
+                const SizedBox(width: 8),
+                revealButton,
+              ],
+            ),
+    );
+  }
+
+  Widget _buildModeOptionCard({
+    required AdaptivePhotoTheme activeTheme,
+    required Color innerWhitePill,
+    required AlbumCollabMode mode,
+    required String title,
+    required String desc,
+    required IconData icon,
+    required bool reduceMotion,
+  }) {
+    final bool selected = _selectedMode == mode;
+    final Widget checkIndicator = AnimatedScale(
+      scale: selected ? 1.0 : 0.01,
+      duration: reduceMotion ? Duration.zero : const Duration(milliseconds: 220),
+      curve: Curves.easeOutBack,
+      child: selected
+          ? Container(
+              width: 20,
+              height: 20,
+              decoration: BoxDecoration(
+                shape: BoxShape.circle,
+                color: activeTheme.accent,
+              ),
+              child: Icon(
+                Icons.check_rounded,
+                size: 13.5,
+                color: activeTheme.controlActiveFg,
+              ),
+            )
+          : const SizedBox(width: 20, height: 20),
+    );
+
+    return Semantics(
+      button: true,
+      selected: selected,
+      label: '$title：$desc',
+      child: SpringPressable(
+        key: Key('collab_mode_option_${mode.storageValue}'),
+        onTap: _submitting
+            ? null
+            : () => unawaited(_selectAndSaveMode(mode, activeTheme)),
+        borderRadius: 14,
+        feedbackStyle: SpringFeedbackStyle.subtle,
+        child: Container(
+          constraints: const BoxConstraints(minHeight: 50),
+          padding: const EdgeInsets.symmetric(horizontal: 11, vertical: 10),
+          decoration: BoxDecoration(
+            color: selected
+                ? innerWhitePill
+                : innerWhitePill.withValues(alpha: 0.48),
+            borderRadius: BorderRadius.circular(14),
+            border: Border.all(
+              color: selected
+                  ? activeTheme.accent.withValues(alpha: 0.78)
+                  : activeTheme.cardBorderColor,
+              width: selected ? 1.0 : 0.6,
+            ),
+            boxShadow: selected
+                ? activeTheme.opticalCardShadows(compact: true, elevation: 0.45)
+                : const <BoxShadow>[],
+          ),
+          child: Row(
+            crossAxisAlignment: CrossAxisAlignment.start,
+            children: <Widget>[
+              Padding(
+                padding: const EdgeInsets.only(top: 1),
+                child: Icon(
+                  icon,
+                  size: 18,
+                  color: selected
+                      ? activeTheme.accent
+                      : activeTheme.textSecondary,
+                ),
+              ),
+              const SizedBox(width: 9),
+              Expanded(
+                child: Column(
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  children: <Widget>[
+                    Row(
+                      children: <Widget>[
+                        Expanded(
+                          child: Text(
+                            title,
+                            maxLines: 1,
+                            overflow: TextOverflow.ellipsis,
+                            style: ThemeTypography.sectionHeadingStyle(
+                              color: activeTheme.textPrimary,
+                              fontSize: 13.8,
+                              fontWeight: selected
+                                  ? FontWeight.w600
+                                  : FontWeight.w500,
+                            ),
+                          ),
+                        ),
+                        const SizedBox(width: 6),
+                        checkIndicator,
+                      ],
+                    ),
+                    const SizedBox(height: 2),
+                    Text(
+                      desc,
+                      style: ThemeTypography.editorialCaptionStyle(
+                        color: activeTheme.textSecondary,
+                        fontSize: 11.4,
+                      ),
+                    ),
+                  ],
+                ),
+              ),
+            ],
+          ),
+        ),
+      ),
+    );
+  }
+
+  Widget _buildMemberOrTransportRow({
+    required Key rowKey,
+    required AdaptivePhotoTheme activeTheme,
+    required Color avatarBg,
+    required Widget avatarChild,
+    required String primaryText,
+    required String trailingText,
+    required bool useMonoTrailing,
+    required bool stackTrailing,
+  }) {
+    final TextStyle trailingStyle = useMonoTrailing
+        ? ThemeTypography.monoMetaStyle(
+            color: activeTheme.textSecondary,
+            fontSize: 12.2,
+            letterSpacing: 0.15,
+            fontWeight: FontWeight.w500,
+          )
+        : ThemeTypography.editorialCaptionStyle(
+            color: activeTheme.textSecondary,
+            fontSize: 12.6,
+            fontWeight: FontWeight.w500,
+          );
+
+    return Row(
+      key: rowKey,
+      children: <Widget>[
+        Container(
+          width: 34,
+          height: 34,
+          alignment: Alignment.center,
+          decoration: BoxDecoration(color: avatarBg, shape: BoxShape.circle),
+          child: avatarChild,
+        ),
+        const SizedBox(width: 11),
+        Expanded(
+          child: stackTrailing
+              ? Column(
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  children: <Widget>[
+                    Text(
+                      primaryText,
+                      maxLines: 1,
+                      overflow: TextOverflow.ellipsis,
+                      style: ThemeTypography.bodyStyle(
+                        color: activeTheme.textPrimary,
+                        fontSize: 13.8,
+                        fontWeight: FontWeight.w500,
+                      ),
+                    ),
+                    const SizedBox(height: 2),
+                    Text(
+                      trailingText,
+                      maxLines: 1,
+                      overflow: TextOverflow.ellipsis,
+                      style: trailingStyle,
+                    ),
+                  ],
+                )
+              : Row(
+                  children: <Widget>[
+                    Expanded(
+                      child: Text(
+                        primaryText,
+                        maxLines: 1,
+                        overflow: TextOverflow.ellipsis,
+                        style: ThemeTypography.bodyStyle(
+                          color: activeTheme.textPrimary,
+                          fontSize: 13.8,
+                          fontWeight: FontWeight.w500,
+                        ),
+                      ),
+                    ),
+                    const SizedBox(width: 8),
+                    Flexible(
+                      flex: 0,
+                      child: Text(
+                        trailingText,
+                        maxLines: 1,
+                        overflow: TextOverflow.ellipsis,
+                        textAlign: TextAlign.right,
+                        style: trailingStyle,
+                      ),
+                    ),
+                  ],
+                ),
+        ),
+      ],
+    );
+  }
+
+  Widget _buildBottomActionPill({
+    required Key buttonKey,
+    required AdaptivePhotoTheme activeTheme,
+    required IconData icon,
+    required String label,
+    required Color backgroundColor,
+    required Color foregroundColor,
+    required bool hasBorder,
+    required bool disabled,
+    required VoidCallback onTap,
+  }) {
+    return Semantics(
+      button: true,
+      enabled: !disabled,
+      label: label,
+      child: SpringPressable(
+        key: buttonKey,
+        onTap: disabled ? null : onTap,
+        borderRadius: 999,
+        feedbackStyle: hasBorder
+            ? SpringFeedbackStyle.subtle
+            : SpringFeedbackStyle.ritual,
+        child: Container(
+          constraints: const BoxConstraints(minHeight: 46),
+          padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 11),
+          alignment: Alignment.center,
+          decoration: BoxDecoration(
+            color: backgroundColor.withValues(alpha: disabled ? 0.55 : 1.0),
+            borderRadius: BorderRadius.circular(999),
+            border: hasBorder
+                ? Border.all(color: activeTheme.cardBorderColor, width: 0.6)
+                : null,
+          ),
+          child: Row(
+            mainAxisAlignment: MainAxisAlignment.center,
+            mainAxisSize: MainAxisSize.min,
+            children: <Widget>[
+              Icon(icon, size: 16, color: foregroundColor),
+              const SizedBox(width: 6),
+              Flexible(
+                child: Text(
+                  label,
+                  maxLines: 1,
+                  overflow: TextOverflow.ellipsis,
+                  style: ThemeTypography.bodyStyle(
+                    color: foregroundColor,
+                    fontSize: 13.4,
+                    fontWeight: FontWeight.w600,
+                  ),
+                ),
+              ),
+            ],
+          ),
+        ),
+      ),
     );
   }
 }
@@ -2142,6 +3386,7 @@ class _RemoteTimeCapsuleDeliveryCardState
           const SizedBox(width: 12),
           Expanded(
             child: Column(
+              mainAxisSize: MainAxisSize.min,
               crossAxisAlignment: CrossAxisAlignment.start,
               children: <Widget>[
                 Text(
