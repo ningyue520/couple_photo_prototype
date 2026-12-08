@@ -245,6 +245,8 @@ object CoupleCryptoEngine {
     const val MIN_ENVELOPE_BYTES = ENVELOPE_HEADER_BYTES + GCM_TAG_BYTES
     const val SAFETY_EMBLEM_COUNT = 4
     const val SAFETY_CHECK_CODE_LENGTH = 8
+    const val SAFETY_EMBLEM_V2_PROTOCOL_VERSION = 2
+    const val SAFETY_EMBLEM_V2_SCOPE = "identity_and_space_key"
 
     private const val HMAC_ALGORITHM = "HmacSHA256"
     private const val AES_GCM_TRANSFORMATION = "AES/GCM/NoPadding"
@@ -255,6 +257,7 @@ object CoupleCryptoEngine {
 
     private val SAFETY_EMBLEM_SALT = "withyou-v11-safety-emblem-salt".toByteArray(StandardCharsets.UTF_8)
     private val SAFETY_EMBLEM_INFO = "withyou:v11:safety-emblems:v1".toByteArray(StandardCharsets.UTF_8)
+    private val SAFETY_EMBLEM_V2_SALT = "withyou-v11-safety-emblem-v2-salt".toByteArray(StandardCharsets.UTF_8)
 
     /** 16 枚高辨识度浪漫默契安全纹章目录（双端确定性无放回选 4 枚用于防中间人目视核对）。 */
     val SAFETY_EMBLEM_CATALOG: List<String> = listOf(
@@ -274,6 +277,26 @@ object CoupleCryptoEngine {
         "sunflower_seed",
         "music_vinyl",
         "coffee_cup",
+    )
+
+    /** V11.8 R6 跨端统一 16 枚安全纹章词表（严格按顺序与 Dart `SyncCryptoHelper.emblemCatalog` 对齐）。 */
+    val SAFETY_EMBLEM_CATALOG_V2: List<String> = listOf(
+        "moon",
+        "pine",
+        "shell",
+        "spark",
+        "lantern",
+        "wave",
+        "leaf",
+        "bell",
+        "cloud",
+        "compass",
+        "feather",
+        "pearl",
+        "bridge",
+        "lotus",
+        "prism",
+        "kite",
     )
 
     private val BASE64_DECODE_TABLE = IntArray(128) { -1 }.apply {
@@ -301,6 +324,33 @@ object CoupleCryptoEngine {
             "checkCode" to checkCode,
             "formattedCheckCode" to formattedCheckCode,
             "digestHex" to digestHex,
+        )
+    }
+
+    /** V11.8 R6 空间主密钥 + 双方身份公钥强绑定安全纹章 V2 指纹。 */
+    data class BoundSafetyFingerprint(
+        val protocolVersion: Int = SAFETY_EMBLEM_V2_PROTOCOL_VERSION,
+        val scope: String = SAFETY_EMBLEM_V2_SCOPE,
+        val emblemIds: List<String>,
+        val checkCode: String,
+        val commitmentHex: String,
+        val keyVersion: Int,
+    ) {
+        val formattedCheckCode: String
+            get() = if (checkCode.length == 8) {
+                "${checkCode.substring(0, 4)}-${checkCode.substring(4, 8)}"
+            } else {
+                checkCode
+            }
+
+        fun toMap(): Map<String, Any> = mapOf(
+            "protocolVersion" to protocolVersion,
+            "scope" to scope,
+            "emblemIds" to emblemIds,
+            "checkCode" to checkCode,
+            "formattedCheckCode" to formattedCheckCode,
+            "commitmentHex" to commitmentHex,
+            "keyVersion" to keyVersion,
         )
     }
 
@@ -596,6 +646,77 @@ object CoupleCryptoEngine {
         }
     }
 
+    /**
+     * V11.8 R6：基于空间主密钥 + `spaceId` + 双方排序公钥 + `keyVersion` 的 RFC 5869 HKDF-SHA256
+     * 跨端确定性安全纹章 V2 派生，同时绑定身份公钥与活跃空间密钥（防仅验证公钥却持不同空间密钥的中间人/静默降级）。
+     */
+    fun deriveBoundSafetyEmblemsV2(
+        spaceMasterKey32: ByteArray,
+        spaceId: String,
+        publicKeyA: String,
+        publicKeyB: String,
+        keyVersion: Int = 1,
+    ): BoundSafetyFingerprint {
+        require(spaceMasterKey32.size == KEY_SIZE_BYTES) {
+            "Space master key must be $KEY_SIZE_BYTES bytes, got ${spaceMasterKey32.size}"
+        }
+        val sid = spaceId.trim()
+        require(sid.isNotEmpty()) { "spaceId must not be blank" }
+        val pkA = publicKeyA.trim()
+        val pkB = publicKeyB.trim()
+        require(pkA.isNotEmpty() && pkB.isNotEmpty()) {
+            "publicKeyA and publicKeyB must not be blank"
+        }
+        val keys = listOf(pkA, pkB).sorted()
+        val ver = maxOf(1, keyVersion)
+        val info = "withyou:v11:safety-emblems:v2|$sid|v$ver|${keys[0]}|${keys[1]}"
+            .toByteArray(StandardCharsets.UTF_8)
+        val okm = hkdfDeriveKey(
+            ikm = spaceMasterKey32,
+            salt = SAFETY_EMBLEM_V2_SALT,
+            info = info,
+            length = 32,
+        )
+        try {
+            val commitmentBytes = okm.copyOfRange(0, 16)
+            val commitmentHex = try {
+                toHex(commitmentBytes)
+            } finally {
+                Arrays.fill(commitmentBytes, 0.toByte())
+            }
+
+            val remaining = SAFETY_EMBLEM_CATALOG_V2.toMutableList()
+            val emblems = ArrayList<String>(SAFETY_EMBLEM_COUNT)
+            for (i in 0 until SAFETY_EMBLEM_COUNT) {
+                val idx = (((okm[i * 2].toInt() and 0xFF) shl 8) or (okm[i * 2 + 1].toInt() and 0xFF)) % remaining.size
+                emblems.add(remaining.removeAt(idx))
+            }
+
+            // okm[8..12] 共 5 字节 = 40 bits，按大端顺序每 5-bit 映射 1 个 Crockford Base32 字符，得到 8 位确认码
+            var bits40 = 0L
+            for (i in 0 until 5) {
+                bits40 = (bits40 shl 8) or (okm[8 + i].toLong() and 0xFFL)
+            }
+            val codeBuilder = StringBuilder(SAFETY_CHECK_CODE_LENGTH)
+            for (j in 0 until SAFETY_CHECK_CODE_LENGTH) {
+                val shift = (SAFETY_CHECK_CODE_LENGTH - 1 - j) * 5
+                val idx = ((bits40 ushr shift) and 0x1FL).toInt()
+                codeBuilder.append(SAFETY_CODE_ALPHABET[idx])
+            }
+
+            return BoundSafetyFingerprint(
+                protocolVersion = SAFETY_EMBLEM_V2_PROTOCOL_VERSION,
+                scope = SAFETY_EMBLEM_V2_SCOPE,
+                emblemIds = emblems,
+                checkCode = codeBuilder.toString(),
+                commitmentHex = commitmentHex,
+                keyVersion = ver,
+            )
+        } finally {
+            Arrays.fill(okm, 0.toByte())
+        }
+    }
+
     fun sha256Hex(bytes: ByteArray): String = toHex(MessageDigest.getInstance("SHA-256").digest(bytes))
 
     fun toHex(bytes: ByteArray): String {
@@ -716,6 +837,7 @@ object SyncSecurityGuard {
         "space_key_seed",
         "tombstone_seed",
         "webdav_seed",
+        "cloud_session_seed",
         "backup_staging",
         "backup_restore_tmp",
         "backup_rollback_tmp",
@@ -757,6 +879,7 @@ object SyncSecurityGuard {
         ".withyou_space_key_seed",
         ".withyou_tombstone_seed",
         ".withyou_webdav_seed",
+        ".withyou_cloud_session_seed",
         "backup_staging",
         "backup_restore_tmp",
         "backup_rollback_tmp",

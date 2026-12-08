@@ -241,6 +241,11 @@ abstract final class NativeAesGcmCoViewCipher {
 abstract final class LanAddressGuard {
   static final RegExp _safeIdRegex = RegExp(r'^[A-Za-z0-9._-]{1,64}$');
   static final RegExp _sha256HexRegex = RegExp(r'^[0-9a-fA-F]{64}$');
+  /// `sync_hello` 协商帧 `stateDigest` 允许的最大长度（兼容 64-hex SHA-256、带算法/版本前缀摘要及 128-hex SHA-512）。
+  static const int maxStateDigestLength = 128;
+  static final RegExp _safeStateDigestRegex = RegExp(
+    r'^[A-Za-z0-9._:\-]{1,128}$',
+  );
   static final RegExp _safeVoiceFileRegex = RegExp(
     r'^(voice|vn)_[A-Za-z0-9_-]{2,110}\.(m4a|aac|mp4|wav|ogg|opus|mp3)$',
     caseSensitive: false,
@@ -330,6 +335,23 @@ abstract final class LanAddressGuard {
     final trimmed = hash.trim();
     if (containsVaultOrTraversal(trimmed)) return false;
     return _sha256HexRegex.hasMatch(trimmed);
+  }
+
+  /// 安全清洗 `sync_hello` 协商帧中的 `stateDigest`（CRDT 确定性摘要）：
+  /// - 拒绝非字符串、超长原始输入（> 256 字符先 O(1) 截断防大串 CPU DoS）与超 128 字符值；
+  /// - 强制 `[A-Za-z0-9._:\-]` 字符白名单并拦截暗室/路径穿越特征；
+  /// - 任何不合规值统一返回 `null`（安全回退无摘要），绝不截断制造伪摘要。
+  static String? sanitizeStateDigest(Object? raw) {
+    if (raw is! String) return null;
+    if (raw.length > maxStateDigestLength * 2) return null;
+    final trimmed = raw.trim();
+    if (trimmed.isEmpty ||
+        trimmed.length > maxStateDigestLength ||
+        !_safeStateDigestRegex.hasMatch(trimmed) ||
+        containsVaultOrTraversal(trimmed)) {
+      return null;
+    }
+    return trimmed;
   }
 
   /// 校验合法离线语音留声文件名（禁止路径穿越与暗室特征）。
@@ -569,6 +591,34 @@ class LanPeerConnectionEvent {
   final String peerId;
   final bool connected;
   final int timestampMs;
+}
+
+/// 局域网对端发来的 `sync_hello` 互拉与能力协商事件（100% 向后兼容旧节点未携带扩展字段）。
+@immutable
+class LanSyncHelloEvent {
+  const LanSyncHelloEvent({
+    required this.peerId,
+    required this.knownOpIds,
+    this.stateDigest,
+    this.supportsFilteredCheckpoint = false,
+    this.receivedAtMs = 0,
+  });
+
+  /// 发件伴侣设备 ID（优先取帧内 `senderDeviceId`，缺省回退连接层 `sourcePeerId`）。
+  final String peerId;
+
+  /// 对端已合入的 opId 集合（安全过滤并上限钳位至 2048 条）。
+  final Set<String> knownOpIds;
+
+  /// 对端 CRDT 确定性摘要（可选；旧节点未携带或格式不合法时为 `null`），
+  /// 用于双方已完全一致时零字节跳过检查点下发。
+  final String? stateDigest;
+
+  /// 对端是否支持接收经 E2EE 信封封装的过滤检查点恢复（旧节点未携带时默认为 `false`）。
+  final bool supportsFilteredCheckpoint;
+
+  /// 本机收到该 `sync_hello` 帧时的本地时间戳（毫秒）。
+  final int receivedAtMs;
 }
 
 /// 局域网/热点握手出现 `CLOCK_SKEW` 时的统一可读提示文案。
@@ -893,7 +943,8 @@ class LanRealtimeTransport
         CoupleSyncTransport,
         CoupleSyncUnbindSignaling,
         CoupleSyncUnbindPublisher,
-        CoupleSyncAuthenticatedCoViewSignaling {
+        CoupleSyncAuthenticatedCoViewSignaling,
+        CoupleSyncRepositoryIdentityProvider {
   /// 单帧发送密文字节阈值（默认 6 MiB 原始密文 -> 约 8 MiB Base64，远低于 16 MiB 单帧红线）。
   static const int defaultSingleFrameMaxBlobBytes = 6 * 1024 * 1024;
 
@@ -902,6 +953,27 @@ class LanRealtimeTransport
 
   /// 应用层分片重组允许的最大密文总长度（默认 32 MiB，与原生 `MAX_SYNC_BLOB_BYTES` 严格对齐）。
   static const int defaultMaxChunkedBlobBytes = 32 * 1024 * 1024;
+
+  /// 原生 LAN WebSocket 单帧硬上限（16 MiB，与 Android `LanSyncProtocolSpec.MAX_WS_FRAME_BYTES` 严格对齐）。
+  static const int maxNativeWebSocketFrameBytes = 16 * 1024 * 1024;
+
+  /// 原生 LAN 应用数据帧包头字节开销（4 B Magic + 1 B PacketType，与 `encodeAppDataPacket` 对齐）。
+  static const int nativeAppDataPacketHeaderBytes = 5;
+
+  /// 单次 `sendLanFrame` 应用载荷（如 `envelopes` / `sync_hello` JSON 帧）最大可发送字节数
+  /// （`16 MiB - 5 B = 16,777,211 B`；超出此值原生 `writeSessionFrame` 会拒绝发送以防 OOM DoS）。
+  static const int maxSingleFramePayloadBytes =
+      maxNativeWebSocketFrameBytes - nativeAppDataPacketHeaderBytes;
+
+  /// 建议上层单次 `pushEnvelopes` 打包 `envelopes` 帧的安全目标上限（8 MiB 线缆字节）。
+  ///
+  /// 128 KiB ~ 256 KiB 级分片检查点 `SyncEnvelopeV1`（Base64 + JSON 封装后约 180 KiB ~ 350 KiB/片）
+  /// 可无障碍单帧或多片合批推送；控制在 8 MiB 内可为 16 MiB 原生红线与 32 MiB EventChannel 背压留足余量。
+  static const int recommendedMaxEnvelopeFrameBytes = 8 * 1024 * 1024;
+
+  /// 入站信封内存缓冲硬上限（条数与字节预算，防 OOM DoS，超出按 FIFO 淘汰旧信封）。
+  static const int maxInboundBufferEnvelopes = _maxInboundBufferEnvelopes;
+  static const int maxInboundBufferBytes = _maxInboundBufferBytes;
 
   LanRealtimeTransport({
     MethodChannel? channel,
@@ -1036,6 +1108,8 @@ class LanRealtimeTransport
       StreamController<Map<String, dynamic>>.broadcast();
   final StreamController<LanPeerConnectionEvent> _peerConnectionController =
       StreamController<LanPeerConnectionEvent>.broadcast();
+  final StreamController<LanSyncHelloEvent> _syncHelloController =
+      StreamController<LanSyncHelloEvent>.broadcast();
 
   StreamSubscription<Object?>? _eventSubscription;
   void Function(Map<String, Object?>)? _routerListener;
@@ -1108,9 +1182,12 @@ class LanRealtimeTransport
   Future<Uint8List?> Function(String blobHash, SyncBlobTier tier)?
       onResolveLocalEncryptedBlob;
 
-  /// 收到对端 `sync_hello` 互拉请求时的回调（供 `CoupleSpaceStore` 补发对端缺失的共享层 Op）。
+  /// 收到对端 `sync_hello` 互拉请求时的回调（供 `CoupleSpaceStore` 补发对端缺失的共享层 Op，保持旧签名 100% 兼容）。
   Future<void> Function(String peerId, Set<String> peerKnownOpIds)?
       onPeerSyncHelloReceived;
+
+  /// 收到对端 `sync_hello` 互拉与能力协商事件时的完整结构化回调（携带 `stateDigest` 与 `supportsFilteredCheckpoint`）。
+  Future<void> Function(LanSyncHelloEvent event)? onPeerSyncHelloEvent;
 
   /// V11.2 局域网 `pair_ack` 防抢注验签上下文（配对窗口期强检 challengeCode + HMAC + TTL）。
   ({
@@ -1144,6 +1221,13 @@ class LanRealtimeTransport
   int get boundPort => _boundPort;
   String? get boundHost => _boundHost;
   String? get connectedPeerId => _connectedPeerId;
+
+  @override
+  String? get activeRepositoryIdentity => SyncRepositoryIdentityHelper.buildLanRepoId(
+    peerDeviceId: _connectedPeerId,
+    host: _config?.lanHost ?? _boundHost,
+    port: _config?.lanPort ?? (_boundPort > 0 ? _boundPort : null),
+  );
   String? get lastConnectError => _lastConnectError;
   String? get lastGateway => _lastGateway;
   String? get gatewayIp => _lastGateway;
@@ -1185,6 +1269,9 @@ class LanRealtimeTransport
       _inboundPairingAckController.stream;
   Stream<LanPeerConnectionEvent> get peerConnectionEvents =>
       _peerConnectionController.stream;
+
+  /// 局域网对端入站 `sync_hello` 协商事件流（携带 `knownOpIds`、可选 `stateDigest` 与 `supportsFilteredCheckpoint`）。
+  Stream<LanSyncHelloEvent> get syncHelloStream => _syncHelloController.stream;
 
   /// 非破坏性未验签解绑告警流（`UNVERIFIED_SPACE_UNBOUND` 绝不触发断连 DoS，但会向 Store/UI 明确上报核实）。
   Stream<RemoteUnbindSignal> get unverifiedRemoteUnbindNotices =>
@@ -2570,10 +2657,13 @@ class LanRealtimeTransport
     return false;
   }
 
-  /// 向局域网已连上的伴侣发送 `sync_hello` 互拉帧（仅携带本地已合入的 opId 集合，零明文业务数据）。
+  /// 向局域网已连上的伴侣发送 `sync_hello` 互拉与能力协商帧
+  /// （仅携带本地已合入的 opId 集合、可选状态摘要与能力声明，零明文业务数据）。
   Future<bool> sendSyncHello({
     required Set<String> knownOpIds,
     String? targetPeerId,
+    String? stateDigest,
+    bool supportsFilteredCheckpoint = true,
   }) async {
     if (_disposed || !_serverRunning || !hasConnectedPeer || _config == null) {
       return false;
@@ -2587,6 +2677,7 @@ class LanRealtimeTransport
       safeOpIds.add(clean);
       if (safeOpIds.length >= 2048) break;
     }
+    final safeStateDigest = LanAddressGuard.sanitizeStateDigest(stateDigest);
     final frameBytes = Uint8List.fromList(
       utf8.encode(
         jsonEncode(<String, Object?>{
@@ -2595,6 +2686,8 @@ class LanRealtimeTransport
           'spaceId': _config!.spaceId,
           'senderDeviceId': _config!.deviceId,
           'knownOpIds': safeOpIds,
+          'stateDigest': ?safeStateDigest,
+          'supportsFilteredCheckpoint': supportsFilteredCheckpoint,
         }),
       ),
     );
@@ -2720,6 +2813,13 @@ class LanRealtimeTransport
       'envelopes': envelopes.map((e) => e.toJson()).toList(growable: false),
     });
     final wireBytes = Uint8List.fromList(utf8.encode(payloadJson));
+    if (wireBytes.length > maxSingleFramePayloadBytes) {
+      return SyncPushResult.failure(
+        errorCode: 'lan_frame_too_large',
+        errorMessage:
+            '局域网单帧密文体积（${wireBytes.length} B）超出单帧上限（$maxSingleFramePayloadBytes B），请分片推送',
+      );
+    }
 
     _setState(SyncTransportConnectionState.syncing);
     try {
@@ -4324,6 +4424,27 @@ class LanRealtimeTransport
             }
           }
         }
+        final stateDigest = LanAddressGuard.sanitizeStateDigest(
+          decoded['stateDigest'],
+        );
+        final supportsFilteredCheckpoint = _lanBool(
+          decoded['supportsFilteredCheckpoint'],
+          fallback: false,
+        );
+        final event = LanSyncHelloEvent(
+          peerId: senderDeviceId,
+          knownOpIds: Set<String>.unmodifiable(knownIds),
+          stateDigest: stateDigest,
+          supportsFilteredCheckpoint: supportsFilteredCheckpoint,
+          receivedAtMs: _nowMsProvider(),
+        );
+        if (!_disposed) {
+          _syncHelloController.add(event);
+        }
+        final eventHandler = onPeerSyncHelloEvent;
+        if (eventHandler != null) {
+          unawaited(eventHandler(event));
+        }
         final handler = onPeerSyncHelloReceived;
         if (handler != null) {
           unawaited(handler(senderDeviceId, knownIds));
@@ -5440,6 +5561,7 @@ class LanRealtimeTransport
     await _inboundBlobController.close();
     await _inboundPairingAckController.close();
     await _peerConnectionController.close();
+    await _syncHelloController.close();
   }
 
   static int _asInt(Object? raw, {int fallback = 0}) =>

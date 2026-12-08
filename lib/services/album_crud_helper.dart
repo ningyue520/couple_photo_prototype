@@ -104,6 +104,7 @@ class SyncedAlbumMutation {
     this.albumCoverPhotoId,
     this.photo,
     this.photoId = '',
+    this.aliasPhotoIds = const <String>[],
     this.photoFields = const <String, String>{},
     this.orderedPhotoIds = const <String>[],
     this.trashedAtMs,
@@ -119,6 +120,7 @@ class SyncedAlbumMutation {
   final String? albumCoverPhotoId;
   final PhotoItem? photo;
   final String photoId;
+  final List<String> aliasPhotoIds;
   final Map<String, String> photoFields;
   final List<String> orderedPhotoIds;
   final int? trashedAtMs;

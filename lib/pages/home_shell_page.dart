@@ -50,6 +50,7 @@ import '../widgets/time_capsule_editor_sheet.dart';
 import '../widgets/widget_studio_sheet.dart';
 import 'album_page.dart';
 import 'couple_co_manage_center_page.dart';
+import 'couple_match_triage_page.dart';
 import 'editorial_collage_studio_page.dart';
 import 'footprint_and_annual_page.dart';
 import 'home/desk_floating_nav_rail.dart';
@@ -1516,12 +1517,16 @@ class _HomeShellPageState extends State<HomeShellPage>
     );
   }
 
-  Future<void> _createMatchedAlbumFromTriage(
-    List<String> photoIds,
-    AdaptivePhotoTheme theme, {
+  Future<MatchTriageAlbumCreateResult> _createMatchedAlbumFromTriage(
+    List<String> photoIds, {
     String? sourceAlbumTitle,
   }) async {
-    if (_triageMutationBusy) return;
+    if (_triageMutationBusy) {
+      return const MatchTriageAlbumCreateResult(
+        savedCount: 0,
+        errorMessage: '正在处理上一项操作，请稍候重试',
+      );
+    }
     _triageMutationBusy = true;
     try {
       final nowMs = DateTime.now().millisecondsSinceEpoch;
@@ -1536,54 +1541,40 @@ class _HomeShellPageState extends State<HomeShellPage>
         );
       }
       if (selectedPhotos.isEmpty) {
-        if (mounted) {
-          GlassToast.show(
-            context,
-            '暂未找到可入册的本地照片',
-            theme: theme,
-            icon: Icons.info_outline_rounded,
-          );
-        }
-        return;
+        return const MatchTriageAlbumCreateResult(
+          savedCount: 0,
+          errorMessage: '未找到可保存的本地照片，请稍后重试',
+        );
       }
       final cleanSource = sourceAlbumTitle?.trim() ?? '';
       final String albumTitle =
           cleanSource.isNotEmpty && cleanSource != '双人默契挑图'
           ? '$cleanSource · 默契精选'
           : '默契精选合册';
-      final created = widget.libraryStore.createAlbum(
+      final created = await widget.libraryStore.createAlbumAndFlush(
         title: albumTitle,
         subtitle: '双人默契挑图精选 ${selectedPhotos.length} 帧',
         initialPhotos: selectedPhotos,
       );
-      await widget.libraryStore.flushChanges().catchError((Object _) {});
-      if (!mounted) return;
-      V3HapticsBridge.trigger('heart_bloom');
-      GlassToast.show(
-        context,
-        '已新建精选相册《${created.title}》（${selectedPhotos.length} 帧）',
-        theme: theme,
-        icon: Icons.auto_awesome_rounded,
+      if (mounted) {
+        V3HapticsBridge.trigger('heart_bloom');
+      }
+      return MatchTriageAlbumCreateResult(
+        savedCount: created.photos.length,
+        albumTitle: created.title,
       );
     } catch (_) {
-      if (mounted) {
-        GlassToast.show(
-          context,
-          '创建默契精选相册失败，请稍后重试',
-          theme: theme,
-          icon: Icons.error_outline_rounded,
-        );
-      }
+      return const MatchTriageAlbumCreateResult(
+        savedCount: 0,
+        errorMessage: '精选相册保存失败，请检查存储空间后重试',
+      );
     } finally {
       _triageMutationBusy = false;
     }
   }
 
-  Future<void> _starMatchedPhotosFromTriage(
-    List<String> photoIds,
-    AdaptivePhotoTheme theme,
-  ) async {
-    if (_triageMutationBusy) return;
+  Future<int> _starMatchedPhotosFromTriage(List<String> photoIds) async {
+    if (_triageMutationBusy) return -1;
     _triageMutationBusy = true;
     try {
       final bridge = widget.coupleLibraryBridge;
@@ -1600,7 +1591,12 @@ class _HomeShellPageState extends State<HomeShellPage>
           );
           starred += 1;
         } else {
-          if (widget.interactionStore.extraHeartsFor(targetPhotoId) <= 0) {
+          if (entry == null &&
+              (coupleStore == null || !coupleStore.isPaired)) {
+            continue;
+          }
+          if (entry != null &&
+              widget.interactionStore.extraHeartsFor(targetPhotoId) <= 0) {
             widget.interactionStore.addHeart(targetPhotoId);
           }
           if (coupleStore != null && coupleStore.isPaired) {
@@ -1612,23 +1608,13 @@ class _HomeShellPageState extends State<HomeShellPage>
           starred += 1;
         }
       }
-      if (!mounted || starred <= 0) return;
-      V3HapticsBridge.trigger('heart_bloom');
-      GlassToast.show(
-        context,
-        '已将 $starred 张默契瞬间点亮为挚爱',
-        theme: theme,
-        icon: Icons.favorite_rounded,
-      );
-    } catch (_) {
-      if (mounted) {
-        GlassToast.show(
-          context,
-          '点亮挚爱未全部完成，请稍后重试',
-          theme: theme,
-          icon: Icons.error_outline_rounded,
-        );
+      if (starred > 0) {
+        await widget.interactionStore.flush();
+        if (mounted) {
+          V3HapticsBridge.trigger('heart_bloom');
+        }
       }
+      return starred;
     } finally {
       _triageMutationBusy = false;
     }
@@ -1743,11 +1729,9 @@ class _HomeShellPageState extends State<HomeShellPage>
                 : focused?.photos.map((p) => p.id).toList(growable: false),
             onCreateMatchedAlbum: (photoIds) => _createMatchedAlbumFromTriage(
               photoIds,
-              theme,
               sourceAlbumTitle: albumTitle,
             ),
-            onStarMatchedPhotos: (photoIds) =>
-                _starMatchedPhotosFromTriage(photoIds, theme),
+            onStarMatchedPhotos: _starMatchedPhotosFromTriage,
           ),
         ),
       );

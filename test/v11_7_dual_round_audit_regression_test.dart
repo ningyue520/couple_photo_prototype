@@ -552,6 +552,16 @@ void main() {
               'protocolVersion': 1,
             });
           }
+          if (method == 'GET' && uri.path == '/v1/spaces/$spaceId/quota') {
+            return jsonResp(200, <String, Object?>{
+              'spaceId': spaceId,
+              'usedBytes': 0,
+              'quotaBytes': 1073741824,
+              'remainingBytes': 1073741824,
+              'blobCount': 0,
+              'latestCursor': 3,
+            });
+          }
           if (method == 'GET' && uri.path == '/v1/spaces/$spaceId/ops') {
             pullCalls += 1;
             final since = uri.queryParameters['sinceCursor'] ?? '0';

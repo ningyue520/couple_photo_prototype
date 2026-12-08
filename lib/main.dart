@@ -190,7 +190,9 @@ class _CouplePhotoAppState extends State<CouplePhotoApp>
           <SyncTransportKind, CoupleSyncTransport Function()>{
             SyncTransportKind.lan: LanRealtimeTransport.live,
             SyncTransportKind.webdav: WebDavSyncTransport.new,
-            SyncTransportKind.cloud: CloudSyncTransport.new,
+            SyncTransportKind.cloud: () => CloudSyncTransport(
+              credentialStore: _coupleSpaceStore.cloudCredentialStore,
+            ),
           },
         );
     _coupleLibraryBridge = CoupleLibraryBridge(
@@ -698,25 +700,11 @@ class _CouplePhotoAppState extends State<CouplePhotoApp>
           _scheduleStartupMaintenance();
         }
         if (_storesLoaded && _coupleSpaceStore.isPaired && !_isStorageFrozen) {
-          if (_coupleSpaceStore.activeTransport == null) {
-            unawaited(
-              _coupleSpaceStore
-                  .autoReconnectFromSavedMeta(_syncTransportFactories)
-                  .catchError((Object _) => false),
-            );
-          } else {
-            unawaited(
-              _coupleSpaceStore
-                  .ensureLanListeningOrRescan()
-                  .catchError((Object _) => false)
-                  .then((_) async {
-                    if (_disposed || !_coupleSpaceStore.isPaired) return;
-                    await _coupleSpaceStore.syncNow().catchError(
-                      (Object _) => const CoupleSyncRunSummary(executed: false),
-                    );
-                  }),
-            );
-          }
+          unawaited(
+            _coupleSpaceStore
+                .resumeTransportForForeground(_syncTransportFactories)
+                .catchError((Object _) => false),
+          );
         }
     }
   }

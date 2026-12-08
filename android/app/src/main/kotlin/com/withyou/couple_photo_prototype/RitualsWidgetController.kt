@@ -4,13 +4,17 @@ import android.Manifest
 import android.app.Activity
 import android.appwidget.AppWidgetManager
 import android.content.ComponentName
+import android.content.Context
 import android.content.Intent
 import android.content.pm.PackageManager
+import android.net.Uri
 import android.os.Build
 import android.os.Handler
 import android.os.Looper
+import android.provider.Settings
 import android.system.Os
 import androidx.core.app.ActivityCompat
+import androidx.core.app.NotificationManagerCompat
 import androidx.core.content.ContextCompat
 import io.flutter.plugin.common.MethodCall
 import io.flutter.plugin.common.MethodChannel
@@ -27,7 +31,9 @@ import java.util.concurrent.Executors
  * - `syncWidgetSnapshot`
  * - `requestPinWidget({size: "2x2"|"4x2"|"4x4"}) -> {supported, requested}`
  * - `scheduleReminders({coupleLabel, anniversaries})`
+ * - `checkNotificationPermission() -> Boolean`
  * - `requestNotificationPermission() -> Boolean`
+ * - `openNotificationSettings() -> Boolean`
  * - `consumePendingDeepLink() -> Map?`
  */
 class RitualsWidgetController(
@@ -65,7 +71,9 @@ class RitualsWidgetController(
                 val size = call.argument<String>("size")
                 handleRequestPinWidget(size, result)
             }
+            "checkNotificationPermission" -> result.success(areNotificationsEffectivelyEnabled())
             "requestNotificationPermission" -> handleRequestNotificationPermission(result)
+            "openNotificationSettings" -> handleOpenNotificationSettings(result)
             "consumePendingDeepLink" -> {
                 val consumed = pendingDeepLink
                 pendingDeepLink = null
@@ -109,7 +117,8 @@ class RitualsWidgetController(
         if (requestCode != REQUEST_NOTIFICATION_PERMISSION) return false
         val pending = pendingNotifResult ?: return true
         pendingNotifResult = null
-        val granted = grantResults.isNotEmpty() && grantResults[0] == PackageManager.PERMISSION_GRANTED
+        val runtimeGranted = grantResults.isNotEmpty() && grantResults[0] == PackageManager.PERMISSION_GRANTED
+        val granted = runtimeGranted && areNotificationsEffectivelyEnabled()
         pending.success(granted)
         return true
     }
@@ -219,17 +228,47 @@ class RitualsWidgetController(
         }
     }
 
+    /**
+     * 综合判定当前应用通知是否有效可用：
+     * 1. Android 全版本先校验系统通知总开关（`NotificationManagerCompat.areNotificationsEnabled`）；
+     * 2. Android 13+（API 33+）额外校验运行时 `POST_NOTIFICATIONS` 权限。
+     */
+    private fun areNotificationsEffectivelyEnabled(): Boolean {
+        val context = activity.applicationContext
+        val systemEnabled = try {
+            NotificationManagerCompat.from(context).areNotificationsEnabled()
+        } catch (_: Exception) {
+            false
+        }
+        if (!systemEnabled) {
+            return false
+        }
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+            return ContextCompat.checkSelfPermission(
+                context,
+                Manifest.permission.POST_NOTIFICATIONS,
+            ) == PackageManager.PERMISSION_GRANTED
+        }
+        return true
+    }
+
     private fun handleRequestNotificationPermission(result: MethodChannel.Result) {
-        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.TIRAMISU) {
+        if (areNotificationsEffectivelyEnabled()) {
             result.success(true)
             return
         }
-        val granted = ContextCompat.checkSelfPermission(
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.TIRAMISU) {
+            // API < 33 无运行时通知权限框，系统通知总开关关闭时直接返回 false，交由 UI 引导前往系统设置
+            result.success(false)
+            return
+        }
+        val runtimeGranted = ContextCompat.checkSelfPermission(
             activity,
             Manifest.permission.POST_NOTIFICATIONS,
         ) == PackageManager.PERMISSION_GRANTED
-        if (granted) {
-            result.success(true)
+        if (runtimeGranted) {
+            // 运行时权限已授予但系统通知总开关关闭，再次 requestPermissions 无效，直接返回 false
+            result.success(false)
             return
         }
         if (pendingNotifResult != null) {
@@ -246,6 +285,49 @@ class RitualsWidgetController(
         } catch (_: Exception) {
             pendingNotifResult = null
             result.success(false)
+        }
+    }
+
+    private fun handleOpenNotificationSettings(result: MethodChannel.Result) {
+        val context: Context = activity
+        val packageName = context.packageName
+        val notificationSettingsIntent = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+            Intent(Settings.ACTION_APP_NOTIFICATION_SETTINGS).apply {
+                putExtra(Settings.EXTRA_APP_PACKAGE, packageName)
+            }
+        } else {
+            Intent("android.settings.APP_NOTIFICATION_SETTINGS").apply {
+                putExtra("app_package", packageName)
+                putExtra("app_uid", context.applicationInfo.uid)
+            }
+        }
+        if (tryStartSettingsIntent(context, notificationSettingsIntent, checkResolvable = true)) {
+            result.success(true)
+            return
+        }
+        val detailsIntent = Intent(
+            Settings.ACTION_APPLICATION_DETAILS_SETTINGS,
+            Uri.fromParts("package", packageName, null),
+        )
+        result.success(tryStartSettingsIntent(context, detailsIntent, checkResolvable = false))
+    }
+
+    private fun tryStartSettingsIntent(
+        context: Context,
+        intent: Intent,
+        checkResolvable: Boolean,
+    ): Boolean {
+        return try {
+            if (context !is Activity) {
+                intent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+            }
+            if (checkResolvable && intent.resolveActivity(context.packageManager) == null) {
+                return false
+            }
+            context.startActivity(intent)
+            true
+        } catch (_: Exception) {
+            false
         }
     }
 

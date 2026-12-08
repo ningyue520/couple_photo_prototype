@@ -1001,12 +1001,16 @@ class VoiceNoteController(
                 readyPlayer.setOnErrorListener { _, _, _ ->
                     if (mediaPlayer !== readyPlayer) return@setOnErrorListener true
                     val failedName = playbackLogicalName ?: ""
+                    val failedPos = safeCurrentPosition(readyPlayer)
+                    val failedDuration = playbackDurationMs
                     ErrorClassifier.DiagnosticRing.record("voice_note", "playback", ErrorClassifier.CODE_DECODE_FAILED)
                     stopPlaybackInternal(emitCompleted = false, reason = "error")
                     emitEvent(
                         mapOf(
-                            "type" to "playback_completed",
+                            "type" to "playback_error",
                             "voiceFileName" to failedName,
+                            "positionMs" to failedPos,
+                            "durationMs" to failedDuration,
                             "errorCode" to ErrorClassifier.CODE_DECODE_FAILED,
                         ),
                     )
@@ -1098,6 +1102,7 @@ class VoiceNoteController(
         val mp = mediaPlayer
         val wasActive = mp != null
         val prevName = playbackLogicalName ?: ""
+        val prevPos = if (mp != null) safeCurrentPosition(mp) else 0
         val prevDuration = playbackDurationMs
         val tempFile = playbackVaultTempFile
 
@@ -1126,8 +1131,9 @@ class VoiceNoteController(
         if (wasActive && emitCompleted) {
             emitEvent(
                 mapOf(
-                    "type" to "playback_completed",
+                    "type" to "playback_stopped",
                     "voiceFileName" to prevName,
+                    "positionMs" to prevPos,
                     "durationMs" to prevDuration,
                     "reason" to reason,
                 ),

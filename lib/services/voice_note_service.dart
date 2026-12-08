@@ -152,6 +152,67 @@ class VoicePlaybackState {
   );
 }
 
+/// 离线留声单次播放会话结束的终态分类。
+enum VoicePlaybackTerminalKind {
+  /// 尚无播放终态。
+  none,
+
+  /// 自然正常播放完毕（无报错、未被主动停止或中断）。
+  completed,
+
+  /// 被本机主动停止、切曲、音频失焦、退后台或暗室锁屏等中断。
+  stopped,
+
+  /// 播放过程中发生解码或底层播放器错误。
+  error,
+}
+
+/// 离线留声单次播放会话结束后的终态快照。
+@immutable
+class VoicePlaybackOutcome {
+  const VoicePlaybackOutcome({
+    required this.kind,
+    this.voiceFileName,
+    this.activeTargetKey,
+    this.positionMs = 0,
+    this.durationMs = 0,
+    this.errorCode,
+    this.sequence = 0,
+  });
+
+  final VoicePlaybackTerminalKind kind;
+  final String? voiceFileName;
+  final String? activeTargetKey;
+  final int positionMs;
+  final int durationMs;
+  final String? errorCode;
+  final int sequence;
+
+  @override
+  bool operator ==(Object other) {
+    return identical(this, other) ||
+        other is VoicePlaybackOutcome &&
+            other.kind == kind &&
+            other.voiceFileName == voiceFileName &&
+            other.activeTargetKey == activeTargetKey &&
+            other.positionMs == positionMs &&
+            other.durationMs == durationMs &&
+            other.errorCode == errorCode &&
+            other.sequence == sequence;
+  }
+
+  @override
+  int get hashCode => Object.hash(
+    kind,
+    voiceFileName,
+    activeTargetKey,
+    positionMs,
+    durationMs,
+    errorCode,
+    sequence,
+  );
+}
+
 /// 可选测试/仿真委托接口，便于在纯 Dart / Widget 测试中无缝模拟录音与播放流程。
 abstract class VoiceNoteServiceDelegate {
   Future<bool> checkPermission();
@@ -208,6 +269,8 @@ class VoiceNoteService {
       ValueNotifier<VoiceRecordState>(VoiceRecordState.idle);
   final ValueNotifier<VoicePlaybackState> _playbackStateNotifier =
       ValueNotifier<VoicePlaybackState>(VoicePlaybackState.idle);
+  final ValueNotifier<VoicePlaybackOutcome?> _lastPlaybackOutcomeNotifier =
+      ValueNotifier<VoicePlaybackOutcome?>(null);
   final StreamController<({String? targetKey, VoiceNoteAttachment note})>
   _autoStoppedController =
       StreamController<
@@ -217,6 +280,7 @@ class VoiceNoteService {
   StreamSubscription<Object?>? _eventSubscription;
   String _pendingAuthorLabel = '';
   int _playGeneration = 0;
+  int _playbackOutcomeSeq = 0;
 
   @visibleForTesting
   VoiceNoteServiceDelegate? testDelegate;
@@ -226,6 +290,37 @@ class VoiceNoteService {
 
   ValueNotifier<VoicePlaybackState> get playbackStateNotifier =>
       _playbackStateNotifier;
+
+  /// 最近一次语音播放会话结束的终态监听（在 `_playbackStateNotifier` 归零为 `idle` 前写入）。
+  ValueNotifier<VoicePlaybackOutcome?> get lastPlaybackOutcomeNotifier =>
+      _lastPlaybackOutcomeNotifier;
+
+  /// 最近一次语音播放会话结束的终态快照。
+  VoicePlaybackOutcome? get lastPlaybackOutcome =>
+      _lastPlaybackOutcomeNotifier.value;
+
+  void _recordPlaybackOutcome({
+    required VoicePlaybackTerminalKind kind,
+    String? voiceFileName,
+    String? activeTargetKey,
+    int positionMs = 0,
+    int durationMs = 0,
+    String? errorCode,
+  }) {
+    final safeDuration = durationMs < 0 ? 0 : durationMs;
+    final safePos = safeDuration > 0
+        ? positionMs.clamp(0, safeDuration)
+        : (positionMs < 0 ? 0 : positionMs);
+    _lastPlaybackOutcomeNotifier.value = VoicePlaybackOutcome(
+      kind: kind,
+      voiceFileName: voiceFileName,
+      activeTargetKey: activeTargetKey,
+      positionMs: safePos,
+      durationMs: safeDuration,
+      errorCode: errorCode,
+      sequence: ++_playbackOutcomeSeq,
+    );
+  }
 
   /// 当录制达到最大时长由原生自动结束时触发，供页面及时回存 [VoiceNoteAttachment]。
   Stream<({String? targetKey, VoiceNoteAttachment note})>
@@ -554,6 +649,18 @@ class VoiceNoteService {
         return false;
       }
       if (started) {
+        final prev = _playbackStateNotifier.value;
+        if (prev.playingFileName != null &&
+            (prev.activeTargetKey != cleanTarget ||
+                prev.playingFileName != note.voiceFileName)) {
+          _recordPlaybackOutcome(
+            kind: VoicePlaybackTerminalKind.stopped,
+            voiceFileName: prev.playingFileName,
+            activeTargetKey: prev.activeTargetKey,
+            positionMs: prev.positionMs,
+            durationMs: prev.durationMs,
+          );
+        }
         _playbackStateNotifier.value = VoicePlaybackState(
           playingFileName: note.voiceFileName,
           activeTargetKey: cleanTarget,
@@ -589,6 +696,18 @@ class VoiceNoteService {
         return false;
       }
       if (ok) {
+        final prev = _playbackStateNotifier.value;
+        if (prev.playingFileName != null &&
+            (prev.activeTargetKey != cleanTarget ||
+                prev.playingFileName != note.voiceFileName)) {
+          _recordPlaybackOutcome(
+            kind: VoicePlaybackTerminalKind.stopped,
+            voiceFileName: prev.playingFileName,
+            activeTargetKey: prev.activeTargetKey,
+            positionMs: prev.positionMs,
+            durationMs: prev.durationMs,
+          );
+        }
         _playbackStateNotifier.value = VoicePlaybackState(
           playingFileName: note.voiceFileName,
           activeTargetKey: cleanTarget,
@@ -660,6 +779,16 @@ class VoiceNoteService {
   /// 停止留声播放并释放音频焦点与暗室临时解密缓存。
   Future<void> stopPlayback() async {
     _playGeneration++;
+    final current = _playbackStateNotifier.value;
+    if (current.playingFileName != null || current.isPlaying) {
+      _recordPlaybackOutcome(
+        kind: VoicePlaybackTerminalKind.stopped,
+        voiceFileName: current.playingFileName,
+        activeTargetKey: current.activeTargetKey,
+        positionMs: current.positionMs,
+        durationMs: current.durationMs,
+      );
+    }
     _playbackStateNotifier.value = VoicePlaybackState.idle;
     final delegate = testDelegate;
     if (delegate != null) {
@@ -923,12 +1052,61 @@ class VoiceNoteService {
       case 'playback_completed':
       case 'playback_stopped':
       case 'playback_error':
+        final current = _playbackStateNotifier.value;
         final eventFile = rawEvent['voiceFileName']?.toString().trim();
-        final currentFile = _playbackStateNotifier.value.playingFileName;
+        final currentFile = current.playingFileName;
         if (eventFile == null ||
             eventFile.isEmpty ||
             currentFile == null ||
             eventFile == currentFile) {
+          final rawError = rawEvent['errorCode']?.toString().trim();
+          final hasErrorCode = rawError != null && rawError.isNotEmpty;
+          final rawReason = rawEvent['reason']?.toString().trim();
+          final hasNonCompletedReason =
+              rawReason != null &&
+              rawReason.isNotEmpty &&
+              rawReason != 'completed';
+          final VoicePlaybackTerminalKind terminalKind;
+          if (type == 'playback_error' || hasErrorCode) {
+            terminalKind = VoicePlaybackTerminalKind.error;
+          } else if (type == 'playback_stopped' || hasNonCompletedReason) {
+            terminalKind = VoicePlaybackTerminalKind.stopped;
+          } else {
+            terminalKind = VoicePlaybackTerminalKind.completed;
+          }
+          final rawDuration = rawEvent['durationMs'];
+          final durationMs =
+              rawDuration is num && rawDuration.isFinite && rawDuration > 0
+              ? rawDuration.toInt()
+              : current.durationMs;
+          final rawPos = rawEvent['positionMs'];
+          final int positionMs;
+          if (rawPos is num && rawPos.isFinite && rawPos >= 0) {
+            positionMs = durationMs > 0
+                ? rawPos.toInt().clamp(0, durationMs)
+                : rawPos.toInt();
+          } else if (terminalKind == VoicePlaybackTerminalKind.completed &&
+              durationMs > 0) {
+            positionMs = durationMs;
+          } else {
+            positionMs = current.positionMs;
+          }
+          final resolvedFileName =
+              (eventFile != null && eventFile.isNotEmpty)
+              ? eventFile
+              : currentFile;
+          final resolvedErrorCode =
+              terminalKind == VoicePlaybackTerminalKind.error
+              ? _sanitizeErrorCode(rawError, fallback: 'playback_failed')
+              : null;
+          _recordPlaybackOutcome(
+            kind: terminalKind,
+            voiceFileName: resolvedFileName,
+            activeTargetKey: current.activeTargetKey,
+            positionMs: positionMs,
+            durationMs: durationMs,
+            errorCode: resolvedErrorCode,
+          );
           _playbackStateNotifier.value = VoicePlaybackState.idle;
         }
         break;
@@ -943,8 +1121,10 @@ class VoiceNoteService {
     testDelegate = null;
     _pendingAuthorLabel = '';
     _playGeneration++;
+    _playbackOutcomeSeq = 0;
     _recordStateNotifier.value = VoiceRecordState.idle;
     _playbackStateNotifier.value = VoicePlaybackState.idle;
+    _lastPlaybackOutcomeNotifier.value = null;
   }
 
   static VoiceNoteAttachment? _parseAttachmentFromNativeMap(

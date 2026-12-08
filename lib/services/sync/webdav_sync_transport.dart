@@ -561,7 +561,9 @@ class WebDavSyncTransport
     implements
         CoupleSyncTransport,
         CoupleSyncUnbindSignaling,
-        CoupleSyncUnbindPublisher {
+        CoupleSyncUnbindPublisher,
+        CoupleSyncRepositoryIdentityProvider,
+        CoupleSyncPullAckTransport {
   WebDavSyncTransport({
     MethodChannel? channel,
     int Function()? nowMsProvider,
@@ -592,6 +594,7 @@ class WebDavSyncTransport
   SyncTransportConfig? _config;
   Uri? _validatedEndpoint;
   String _sanitizedRootFolder = WebDavPathSpec.defaultRootFolder;
+  String? _activeUsername;
   bool _connected = false;
   bool _disposed = false;
   int _pushSequence = 0;
@@ -615,6 +618,21 @@ class WebDavSyncTransport
 
   final LinkedHashSet<String> _knownRemoteBlobs = LinkedHashSet<String>();
   final LinkedHashSet<String> _pulledOpPaths = LinkedHashSet<String>();
+  final Map<String, _WebDavPendingSourceRecord> _pendingPullSourcesById =
+      <String, _WebDavPendingSourceRecord>{};
+  List<_WebDavPendingSourceRecord> _lastPullOrderedRecords =
+      const <_WebDavPendingSourceRecord>[];
+
+  String? get activeEndpointUrl => _validatedEndpoint?.toString();
+  String get sanitizedRootFolder => _sanitizedRootFolder;
+
+  @override
+  String? get activeRepositoryIdentity =>
+      SyncRepositoryIdentityHelper.buildWebDavRepoId(
+        _validatedEndpoint?.toString(),
+        rootPath: _sanitizedRootFolder,
+        username: _activeUsername,
+      );
 
   void _recordKnownRemoteBlob(String casKey) {
     _knownRemoteBlobs.remove(casKey);
@@ -635,6 +653,8 @@ class WebDavSyncTransport
   void _resetSpaceCaches() {
     _knownRemoteBlobs.clear();
     _pulledOpPaths.clear();
+    _pendingPullSourcesById.clear();
+    _lastPullOrderedRecords = const <_WebDavPendingSourceRecord>[];
     _lastPushedTimestampMs = 0;
   }
 
@@ -1225,8 +1245,25 @@ class WebDavSyncTransport
       return false;
     }
 
+    final nextUsernameRaw =
+        (config.webdavUsername ??
+                _davNullableTrimmedString(config.extra['webdavUsername']))
+            ?.trim();
+    final nextUsername =
+        (nextUsernameRaw != null && nextUsernameRaw.isNotEmpty)
+        ? nextUsernameRaw
+        : null;
     final previousSpaceId = _config?.spaceId;
-    if (previousSpaceId != null && previousSpaceId != config.spaceId) {
+    final previousRepoId = activeRepositoryIdentity;
+    final nextRepoId = SyncRepositoryIdentityHelper.buildWebDavRepoId(
+      validated.toString(),
+      rootPath: cleanRoot,
+      username: nextUsername,
+    );
+    if ((previousSpaceId != null && previousSpaceId != config.spaceId) ||
+        (previousRepoId != null &&
+            nextRepoId != null &&
+            previousRepoId != nextRepoId)) {
       _resetSpaceCaches();
     }
 
@@ -1241,6 +1278,7 @@ class WebDavSyncTransport
     _config = sanitizedConfig;
     _validatedEndpoint = validated;
     _sanitizedRootFolder = cleanRoot;
+    _activeUsername = nextUsername;
     _setState(SyncTransportConnectionState.connecting);
 
     try {
@@ -1319,6 +1357,7 @@ class WebDavSyncTransport
     await disconnect();
     _resetSpaceCaches();
     _validatedEndpoint = null;
+    _activeUsername = null;
     _config = null;
     _setState(SyncTransportConnectionState.unconfigured);
     try {
@@ -1356,6 +1395,8 @@ class WebDavSyncTransport
   Future<void> disconnect() async {
     _connected = false;
     _config = null;
+    _pendingPullSourcesById.clear();
+    _lastPullOrderedRecords = const <_WebDavPendingSourceRecord>[];
     _setState(
       isConfigured
           ? SyncTransportConnectionState.disconnected
@@ -1725,12 +1766,23 @@ class WebDavSyncTransport
         return a.groupKey.compareTo(b.groupKey);
       });
 
-      final envelopes = <SyncEnvelopeV1>[];
+      final allEnvelopes = <SyncEnvelopeV1>[];
+      final pulledSources = <SyncPulledSourceItem>[];
+      final batchRecords = <_WebDavPendingSourceRecord>[];
       final blockedGroups = <String>{};
+      final previewGroupCursors = Map<String, String>.from(updatedGroupCursors);
+      var failedSourceCount = 0;
+      String? firstErrorCode;
+      String? firstErrorMessage;
+      var hasCorruptedSource = false;
+      var hasAdvanceableSelfEcho = false;
       var hasMore = false;
 
+      _pendingPullSourcesById.clear();
+      _lastPullOrderedRecords = const <_WebDavPendingSourceRecord>[];
+
       for (var i = 0; i < candidates.length; i++) {
-        if (envelopes.length >= safeLimit) {
+        if (allEnvelopes.length >= safeLimit) {
           hasMore = true;
           break;
         }
@@ -1754,40 +1806,147 @@ class WebDavSyncTransport
             errorMessage: '对方已解除双人绑定',
           );
         }
-        if (!_davBool(getRaw?['ok'])) {
-          // 单文件下载失败：立即冻结该设备组游标推进，确保下次拉取重试本文件！
-          blockedGroups.add(item.groupKey);
-          continue;
-        }
 
-        final data = _davUint8List(getRaw?['encryptedBytes']);
-        if (data == null || data.isEmpty) {
+        final getOk = _davBool(getRaw?['ok']);
+        final data = getOk ? _davUint8List(getRaw?['encryptedBytes']) : null;
+        if (!getOk || data == null || data.isEmpty) {
+          // 单文件下载失败或返回空体：立即冻结该设备组游标，绝不写入 _pulledOpPaths，保证下次重试！
           blockedGroups.add(item.groupKey);
+          failedSourceCount += 1;
+          if (firstErrorCode == null) {
+            firstErrorCode = !getOk
+                ? _resolveWebDavErrorCode(getRaw, fallback: 'webdav_get_failed')
+                : 'webdav_empty_payload';
+            firstErrorMessage = WebDavPathSpec.redactSecrets(
+              _davTrimmedString(
+                getRaw?['errorMessage'],
+                fallback: !getOk ? 'WebDAV 文件拉取失败' : 'WebDAV 文件返回空内容',
+              ),
+            );
+          }
+          final failedRecord = _WebDavPendingSourceRecord(
+            sourceId: item.relativePath,
+            groupKey: item.groupKey,
+            cursor: item.cursor,
+            downloadFailed: true,
+            selfEchoOnly: false,
+            decodeCorrupted: false,
+          );
+          batchRecords.add(failedRecord);
+          _pendingPullSourcesById[item.relativePath] = failedRecord;
           continue;
         }
         if (_asInt(getRaw?['bytesReceived']) == 0) {
           totalRecv += data.length;
         }
 
-        final parsed = _decodeEnvelopesBatch(
+        final decodedBatch = _decodeEnvelopesBatchDetailed(
           data: data,
           expectedSpaceId: _config!.spaceId,
+          selfDeviceId: _config!.deviceId,
           fallbackCursor: item.cursor,
         );
-        for (final env in parsed) {
-          if (env.senderDeviceId == _config!.deviceId) continue;
-          envelopes.add(env);
+
+        if (decodedBatch.decodeCorrupted) {
+          // 确定性格式损坏毒丸：绝不静默推进游标，交由 Store 隔离决策后在 acknowledgePullBatch 推进。
+          hasCorruptedSource = true;
+          blockedGroups.add(item.groupKey);
+          pulledSources.add(
+            SyncPulledSourceItem(
+              sourceId: item.relativePath,
+              groupKey: item.groupKey,
+              cursor: item.cursor,
+              envelopeIds: const <String>[],
+              selfEchoOnly: false,
+              decodeCorrupted: true,
+            ),
+          );
+          final corruptedRecord = _WebDavPendingSourceRecord(
+            sourceId: item.relativePath,
+            groupKey: item.groupKey,
+            cursor: item.cursor,
+            downloadFailed: false,
+            selfEchoOnly: false,
+            decodeCorrupted: true,
+          );
+          batchRecords.add(corruptedRecord);
+          _pendingPullSourcesById[item.relativePath] = corruptedRecord;
+          continue;
         }
-        _recordPulledOpPath(item.relativePath);
+
+        if (decodedBatch.selfEchoOnly) {
+          // 仅含本机自推回声：待 Store 确认后再通过 acknowledgePullBatch 写入 _pulledOpPaths 并推进游标。
+          pulledSources.add(
+            SyncPulledSourceItem(
+              sourceId: item.relativePath,
+              groupKey: item.groupKey,
+              cursor: item.cursor,
+              envelopeIds: const <String>[],
+              selfEchoOnly: true,
+              decodeCorrupted: false,
+            ),
+          );
+          final echoRecord = _WebDavPendingSourceRecord(
+            sourceId: item.relativePath,
+            groupKey: item.groupKey,
+            cursor: item.cursor,
+            downloadFailed: false,
+            selfEchoOnly: true,
+            decodeCorrupted: false,
+          );
+          batchRecords.add(echoRecord);
+          _pendingPullSourcesById[item.relativePath] = echoRecord;
+          if (!blockedGroups.contains(item.groupKey)) {
+            hasAdvanceableSelfEcho = true;
+            final prev = previewGroupCursors[item.groupKey];
+            if (prev == null || item.cursor.compareTo(prev) > 0) {
+              previewGroupCursors[item.groupKey] = item.cursor;
+            }
+          }
+          continue;
+        }
+
+        allEnvelopes.addAll(decodedBatch.foreignEnvelopes);
+        final envIds = decodedBatch.foreignEnvelopes
+            .map((e) => e.envelopeId)
+            .toList(growable: false);
+        pulledSources.add(
+          SyncPulledSourceItem(
+            sourceId: item.relativePath,
+            groupKey: item.groupKey,
+            cursor: item.cursor,
+            envelopeIds: List<String>.unmodifiable(envIds),
+            selfEchoOnly: false,
+            decodeCorrupted: false,
+          ),
+        );
+        final okRecord = _WebDavPendingSourceRecord(
+          sourceId: item.relativePath,
+          groupKey: item.groupKey,
+          cursor: item.cursor,
+          downloadFailed: false,
+          selfEchoOnly: false,
+          decodeCorrupted: false,
+        );
+        batchRecords.add(okRecord);
+        _pendingPullSourcesById[item.relativePath] = okRecord;
+        // 严禁在 pullEnvelopes 中提前调用 _recordPulledOpPath，统一延后至 acknowledgePullBatch！
         if (!blockedGroups.contains(item.groupKey)) {
-          final prev = updatedGroupCursors[item.groupKey];
+          final prev = previewGroupCursors[item.groupKey];
           if (prev == null || item.cursor.compareTo(prev) > 0) {
-            updatedGroupCursors[item.groupKey] = item.cursor;
+            previewGroupCursors[item.groupKey] = item.cursor;
           }
         }
       }
 
-      if (tombstoneRelativePath != null && envelopes.isEmpty) {
+      _lastPullOrderedRecords = List<_WebDavPendingSourceRecord>.unmodifiable(
+        batchRecords,
+      );
+
+      if (tombstoneRelativePath != null &&
+          allEnvelopes.isEmpty &&
+          failedSourceCount == 0 &&
+          !hasCorruptedSource) {
         final tombstoneCheck = await _fetchAndVerifyWebDavTombstone(
           tombstoneRelativePath,
         );
@@ -1845,18 +2004,46 @@ class WebDavSyncTransport
         );
       }
 
-      final nextCursor = _encodeCompositeCursor(
-        updatedGroupCursors,
+      // 诚实报告全失败：503 / 超时等失败绝不伪装为成功空批次！
+      if (allEnvelopes.isEmpty &&
+          failedSourceCount > 0 &&
+          !hasAdvanceableSelfEcho) {
+        _setState(SyncTransportConnectionState.connected);
+        return SyncPullResult.failure(
+          errorCode: firstErrorCode ?? 'webdav_pull_failed',
+          errorMessage: firstErrorMessage ?? 'WebDAV 文件拉取失败',
+          failedSourceCount: failedSourceCount,
+        );
+      }
+
+      final safePreviewCursor = _encodeCompositeCursor(
+        previewGroupCursors,
         fallback: sinceCursor,
       );
 
       _setState(SyncTransportConnectionState.connected);
+      if (failedSourceCount > 0) {
+        return SyncPullResult(
+          envelopes: List<SyncEnvelopeV1>.unmodifiable(allEnvelopes),
+          nextCursor: safePreviewCursor,
+          hasMore: false,
+          bytesSent: totalSent,
+          bytesReceived: totalRecv,
+          partialFailure: true,
+          failedSourceCount: failedSourceCount,
+          partialErrorCode: firstErrorCode ?? 'webdav_pull_failed',
+          partialErrorMessage: firstErrorMessage ?? '部分 WebDAV 文件拉取失败',
+          pulledSources: List<SyncPulledSourceItem>.unmodifiable(pulledSources),
+        );
+      }
+
       return SyncPullResult(
-        envelopes: List<SyncEnvelopeV1>.unmodifiable(envelopes),
-        nextCursor: nextCursor,
+        envelopes: List<SyncEnvelopeV1>.unmodifiable(allEnvelopes),
+        nextCursor: safePreviewCursor,
         hasMore: hasMore || tombstoneRelativePath != null,
         bytesSent: totalSent,
         bytesReceived: totalRecv,
+        pulledSources: List<SyncPulledSourceItem>.unmodifiable(pulledSources),
       );
     } on MissingPluginException {
       _setState(SyncTransportConnectionState.connected);
@@ -1873,6 +2060,49 @@ class WebDavSyncTransport
         ),
       );
     }
+  }
+
+  /// 两阶段拉取确认：仅在 Store 真正完成解密合入落盘或毒丸隔离决策后，
+  /// 按设备组严格有序前缀写入 `_pulledOpPaths` 并推进复合游标。
+  @override
+  String? acknowledgePullBatch({
+    String? baseCursor,
+    required Set<String> acceptedSourceIds,
+    Set<String> quarantinedSourceIds = const <String>{},
+    Set<String> failedSourceIds = const <String>{},
+  }) {
+    final parsedBase = _decodeSinceCursor(baseCursor);
+    final updatedGroupCursors = Map<String, String>.from(
+      parsedBase.groupCursors,
+    );
+    final frozenGroups = <String>{};
+
+    for (final record in _lastPullOrderedRecords) {
+      final sourceId = record.sourceId;
+      final isFailed =
+          record.downloadFailed || failedSourceIds.contains(sourceId);
+      final isAcknowledged =
+          !isFailed &&
+          (acceptedSourceIds.contains(sourceId) ||
+              quarantinedSourceIds.contains(sourceId));
+
+      if (!isAcknowledged) {
+        // 下载期失败、Store 处理失败或尚未确认的源项：冻结该组游标且绝不写入 _pulledOpPaths，
+        // 确保失败项的 cursor > 冻结后的组游标，下次重拉必定补齐。
+        frozenGroups.add(record.groupKey);
+        continue;
+      }
+
+      _recordPulledOpPath(sourceId);
+      if (!frozenGroups.contains(record.groupKey)) {
+        final prev = updatedGroupCursors[record.groupKey];
+        if (prev == null || record.cursor.compareTo(prev) > 0) {
+          updatedGroupCursors[record.groupKey] = record.cursor;
+        }
+      }
+    }
+
+    return _encodeCompositeCursor(updatedGroupCursors, fallback: baseCursor);
   }
 
   @override
@@ -2245,6 +2475,7 @@ class WebDavSyncTransport
     await disconnect();
     _resetSpaceCaches();
     _validatedEndpoint = null;
+    _activeUsername = null;
     _config = null;
     _disposed = true;
     await _stateController.close();
@@ -2255,53 +2486,85 @@ class WebDavSyncTransport
     await _remoteUnbindController.close();
   }
 
-  List<SyncEnvelopeV1> _decodeEnvelopesBatch({
+  ({
+    List<SyncEnvelopeV1> foreignEnvelopes,
+    bool selfEchoOnly,
+    bool decodeCorrupted,
+  })
+  _decodeEnvelopesBatchDetailed({
     required Uint8List data,
     required String expectedSpaceId,
+    required String selfDeviceId,
     required String fallbackCursor,
   }) {
     try {
       final decoded = jsonDecode(utf8.decode(data));
-      final out = <SyncEnvelopeV1>[];
+      final foreignOut = <SyncEnvelopeV1>[];
+      var validCount = 0;
+      var selfEchoCount = 0;
+
+      void acceptEnvelope(SyncEnvelopeV1 rawEnv) {
+        var env = rawEnv;
+        if (env.cursor == null || env.cursor!.isEmpty) {
+          env = env.copyWith(cursor: fallbackCursor);
+        }
+        if (env.spaceId != expectedSpaceId ||
+            !LanAddressGuard.isSafeEnvelope(env)) {
+          return;
+        }
+        validCount += 1;
+        if (env.senderDeviceId == selfDeviceId) {
+          selfEchoCount += 1;
+        } else {
+          foreignOut.add(env);
+        }
+      }
+
       if (decoded is Map) {
         final rawList = decoded['envelopes'];
         if (rawList is List) {
           for (final item in rawList) {
             if (item is Map) {
               try {
-                var env = SyncEnvelopeV1.fromJson(<String, dynamic>{
+                final env = SyncEnvelopeV1.fromJson(<String, dynamic>{
                   for (final entry in item.entries)
                     entry.key.toString(): entry.value,
                 });
-                if (env.cursor == null || env.cursor!.isEmpty) {
-                  env = env.copyWith(cursor: fallbackCursor);
-                }
-                if (env.spaceId == expectedSpaceId &&
-                    LanAddressGuard.isSafeEnvelope(env)) {
-                  out.add(env);
-                }
+                acceptEnvelope(env);
               } catch (_) {
                 // 单条坏信封隔离跳过，防毒丸阻塞批次
               }
             }
           }
         } else if (decoded['envelopeId'] is String) {
-          var env = SyncEnvelopeV1.fromJson(<String, dynamic>{
+          final env = SyncEnvelopeV1.fromJson(<String, dynamic>{
             for (final entry in decoded.entries)
               entry.key.toString(): entry.value,
           });
-          if (env.cursor == null || env.cursor!.isEmpty) {
-            env = env.copyWith(cursor: fallbackCursor);
-          }
-          if (env.spaceId == expectedSpaceId &&
-              LanAddressGuard.isSafeEnvelope(env)) {
-            out.add(env);
-          }
+          acceptEnvelope(env);
         }
       }
-      return out;
+
+      if (validCount == 0) {
+        return (
+          foreignEnvelopes: const <SyncEnvelopeV1>[],
+          selfEchoOnly: false,
+          decodeCorrupted: true,
+        );
+      }
+      final isSelfEchoOnly =
+          foreignOut.isEmpty && selfEchoCount == validCount;
+      return (
+        foreignEnvelopes: foreignOut,
+        selfEchoOnly: isSelfEchoOnly,
+        decodeCorrupted: false,
+      );
     } catch (_) {
-      return const <SyncEnvelopeV1>[];
+      return (
+        foreignEnvelopes: const <SyncEnvelopeV1>[],
+        selfEchoOnly: false,
+        decodeCorrupted: true,
+      );
     }
   }
 
@@ -2323,4 +2586,22 @@ class _WebDavOpRef {
   final String groupKey;
   final String cursor;
   final String relativePath;
+}
+
+class _WebDavPendingSourceRecord {
+  const _WebDavPendingSourceRecord({
+    required this.sourceId,
+    required this.groupKey,
+    required this.cursor,
+    required this.downloadFailed,
+    required this.selfEchoOnly,
+    required this.decodeCorrupted,
+  });
+
+  final String sourceId;
+  final String groupKey;
+  final String cursor;
+  final bool downloadFailed;
+  final bool selfEchoOnly;
+  final bool decodeCorrupted;
 }

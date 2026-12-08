@@ -1,4 +1,5 @@
 import 'dart:convert';
+import 'dart:math' as math;
 
 import 'package:flutter/foundation.dart';
 
@@ -430,6 +431,34 @@ class MergeApplyResult {
   bool get didMutateState => outcome == MergeApplyOutcome.applied;
 }
 
+/// 过滤检查点状态合入后的结构化影响摘要。
+@immutable
+class FilteredSnapshotMergeResult {
+  const FilteredSnapshotMergeResult({
+    this.didMutate = false,
+    this.affectedAlbumIds = const <String>{},
+    this.affectedPhotoIds = const <String>{},
+    this.affectedDiaryIds = const <String>{},
+    this.affectedHeartPhotoIds = const <String>{},
+    this.affectedBucketIds = const <String>{},
+    this.affectedCapsuleIds = const <String>{},
+    this.anniversariesUpdated = false,
+    this.spaceMetaUpdated = false,
+    this.revokedDeviceIdsAdded = const <String>{},
+  });
+
+  final bool didMutate;
+  final Set<String> affectedAlbumIds;
+  final Set<String> affectedPhotoIds;
+  final Set<String> affectedDiaryIds;
+  final Set<String> affectedHeartPhotoIds;
+  final Set<String> affectedBucketIds;
+  final Set<String> affectedCapsuleIds;
+  final bool anniversariesUpdated;
+  final bool spaceMetaUpdated;
+  final Set<String> revokedDeviceIdsAdded;
+}
+
 class _LwwBoolSlot {
   _LwwBoolSlot({required this.value, required this.hlc});
   bool value;
@@ -653,6 +682,16 @@ class CoupleSyncMergeEngine {
   final Map<String, String> _sha256ToCanonicalId = <String, String>{};
   final Map<String, String> _photoIdAliases = <String, String>{};
 
+  /// 已证实缺失的缩略图/原图媒体哈希墓碑（`canonicalPhotoId -> Set<String>`）。
+  final Map<String, Set<String>> _invalidatedThumbBlobHashes =
+      <String, Set<String>>{};
+  final Map<String, Set<String>> _invalidatedOriginalBlobHashes =
+      <String, Set<String>>{};
+
+  /// 经传输确认上传的缩略图/原图媒体哈希世代（`canonicalPhotoId -> epoch`，缺省 0）。
+  final Map<String, int> _thumbBlobEpochs = <String, int>{};
+  final Map<String, int> _originalBlobEpochs = <String, int>{};
+
   /// `canonicalPhotoId -> { fieldName -> HlcTimestamp }`
   final Map<String, Map<String, HlcTimestamp>> _photoFieldClocks =
       <String, Map<String, HlcTimestamp>>{};
@@ -748,9 +787,22 @@ class CoupleSyncMergeEngine {
   final Map<String, HlcTimestamp> _spaceMetaFieldClocks =
       <String, HlcTimestamp>{};
   final Map<String, String> _memberDisplayNames = <String, String>{};
+  List<Map<String, Object?>> _anniversariesSnapshot =
+      const <Map<String, Object?>>[];
+  String? _primaryAnniversaryDateSnapshot;
 
   Map<String, String> get memberDisplayNames =>
       Map<String, String>.unmodifiable(_memberDisplayNames);
+
+  List<Map<String, Object?>> get anniversariesSnapshot =>
+      List<Map<String, Object?>>.unmodifiable(
+        _anniversariesSnapshot.map(
+          (item) => Map<String, Object?>.unmodifiable(item),
+        ),
+      );
+
+  String? get primaryAnniversaryDateSnapshot =>
+      _primaryAnniversaryDateSnapshot;
 
   final List<String> _appliedOpOrder = <String>[];
   final Set<String> _appliedOpIds = <String>{};
@@ -777,6 +829,10 @@ class CoupleSyncMergeEngine {
     _photoOriginClocks.clear();
     _sha256ToCanonicalId.clear();
     _photoIdAliases.clear();
+    _invalidatedThumbBlobHashes.clear();
+    _invalidatedOriginalBlobHashes.clear();
+    _thumbBlobEpochs.clear();
+    _originalBlobEpochs.clear();
     _photoFieldClocks.clear();
     _photoFieldUndo.clear();
     _heartClocks.clear();
@@ -806,6 +862,8 @@ class CoupleSyncMergeEngine {
     _spaceMetaClock = null;
     _spaceMetaFieldClocks.clear();
     _memberDisplayNames.clear();
+    _anniversariesSnapshot = const <Map<String, Object?>>[];
+    _primaryAnniversaryDateSnapshot = null;
     _appliedOpOrder.clear();
     _appliedOpIds.clear();
     _watermarkHlc = null;
@@ -926,6 +984,125 @@ class CoupleSyncMergeEngine {
       guard += 1;
     }
     return current;
+  }
+
+  /// 查询某张照片（支持传别名 ID）当前缩略图媒体哈希的确认上传世代（缺省为 0）。
+  int thumbBlobEpochFor(String photoId) {
+    final canonical = resolveCanonicalPhotoId(photoId);
+    if (canonical.isEmpty) return 0;
+    return _thumbBlobEpochs[canonical] ?? 0;
+  }
+
+  /// 查询某张照片（支持传别名 ID）当前原图媒体哈希的确认上传世代（缺省为 0）。
+  int originalBlobEpochFor(String photoId) {
+    final canonical = resolveCanonicalPhotoId(photoId);
+    if (canonical.isEmpty) return 0;
+    return _originalBlobEpochs[canonical] ?? 0;
+  }
+
+  /// 查询某张照片（支持传别名 ID）已证实缺失并被墓碑化的缩略图哈希集合。
+  Set<String> invalidatedThumbBlobHashesFor(String photoId) {
+    final canonical = resolveCanonicalPhotoId(photoId);
+    if (canonical.isEmpty) return const <String>{};
+    final set = _invalidatedThumbBlobHashes[canonical];
+    if (set == null || set.isEmpty) return const <String>{};
+    return Set<String>.unmodifiable(set);
+  }
+
+  /// 查询某张照片（支持传别名 ID）已证实缺失并被墓碑化的原图哈希集合。
+  Set<String> invalidatedOriginalBlobHashesFor(String photoId) {
+    final canonical = resolveCanonicalPhotoId(photoId);
+    if (canonical.isEmpty) return const <String>{};
+    final set = _invalidatedOriginalBlobHashes[canonical];
+    if (set == null || set.isEmpty) return const <String>{};
+    return Set<String>.unmodifiable(set);
+  }
+
+  /// 确定性合并照片媒体哈希引用、确认上传世代（epoch）与失效哈希墓碑集。
+  ///
+  /// 严格满足交换律与幂等律，且 100% 向后兼容 `epoch == 0` 旧节点：
+  /// - 命中墓碑集合的哈希立即判为无效，彻底打破失效小哈希字典序锁死；
+  /// - 双有效且 `epoch` 不同时采纳更高 `epoch` 者（经确认上传的 `epoch >= 1` 可安全替换旧盲写 `epoch == 0`）；
+  /// - 双有效且 `epoch` 相同时回退字典序最小 `_minNonEmptyString`，与双健康并发上传旧行为 100% 一致。
+  static ({String hash, int epoch, Set<String> invalidatedHashes})
+  mergePhotoBlobHashReference({
+    required String existingHash,
+    required int existingEpoch,
+    required String incomingHash,
+    required int incomingEpoch,
+    Set<String> existingInvalidated = const <String>{},
+    Iterable<String> incomingInvalidated = const <String>[],
+  }) {
+    final cleanExistingHash = existingHash.trim();
+    final cleanIncomingHash = incomingHash.trim();
+    final cleanExistingEpoch = existingEpoch < 0 ? 0 : existingEpoch;
+    final cleanIncomingEpoch = incomingEpoch < 0 ? 0 : incomingEpoch;
+
+    final mergedInvalid = <String>{};
+    for (final raw in existingInvalidated) {
+      final trimmed = raw.trim();
+      if (trimmed.isNotEmpty) {
+        mergedInvalid.add(trimmed);
+      }
+    }
+    for (final raw in incomingInvalidated) {
+      final trimmed = raw.trim();
+      if (trimmed.isNotEmpty) {
+        mergedInvalid.add(trimmed);
+      }
+    }
+
+    final maxEpoch = math.max(cleanExistingEpoch, cleanIncomingEpoch);
+    final existingValid =
+        cleanExistingHash.isNotEmpty &&
+        !mergedInvalid.contains(cleanExistingHash);
+    final incomingValid =
+        cleanIncomingHash.isNotEmpty &&
+        !mergedInvalid.contains(cleanIncomingHash);
+
+    if (!existingValid && !incomingValid) {
+      return (hash: '', epoch: maxEpoch, invalidatedHashes: mergedInvalid);
+    }
+    if (!existingValid && incomingValid) {
+      return (
+        hash: cleanIncomingHash,
+        epoch: maxEpoch,
+        invalidatedHashes: mergedInvalid,
+      );
+    }
+    if (existingValid && !incomingValid) {
+      return (
+        hash: cleanExistingHash,
+        epoch: maxEpoch,
+        invalidatedHashes: mergedInvalid,
+      );
+    }
+
+    if (cleanIncomingHash == cleanExistingHash) {
+      return (
+        hash: cleanExistingHash,
+        epoch: maxEpoch,
+        invalidatedHashes: mergedInvalid,
+      );
+    }
+    if (cleanIncomingEpoch != cleanExistingEpoch) {
+      return cleanIncomingEpoch > cleanExistingEpoch
+          ? (
+              hash: cleanIncomingHash,
+              epoch: cleanIncomingEpoch,
+              invalidatedHashes: mergedInvalid,
+            )
+          : (
+              hash: cleanExistingHash,
+              epoch: cleanExistingEpoch,
+              invalidatedHashes: mergedInvalid,
+            );
+    }
+    return (
+      hash: _minNonEmptyString(cleanExistingHash, cleanIncomingHash),
+      epoch: cleanExistingEpoch,
+      invalidatedHashes: mergedInvalid,
+    );
   }
 
   /// 查询某张照片当前已点亮双心的成员 ID 集合。
@@ -1049,15 +1226,20 @@ class CoupleSyncMergeEngine {
     required String photoId,
     required String actorMemberId,
     bool confirmedByBoth = false,
+    String? fallbackAlbumId,
   }) {
     final canonical = resolveCanonicalPhotoId(photoId);
     final photo = _photos[canonical];
-    if (photo == null) return DeleteGuardDecision.allowedSoftTrash;
-
-    final albumMeta = _albums[photo.albumId];
-    if (albumMeta != null && !albumMeta.canMutateStructure(actorMemberId)) {
-      return DeleteGuardDecision.blockedByCuratorGuard;
+    final effectiveAlbumId = (photo != null && photo.albumId.isNotEmpty)
+        ? photo.albumId
+        : (fallbackAlbumId?.trim() ?? '');
+    if (effectiveAlbumId.isNotEmpty) {
+      final albumMeta = _albums[effectiveAlbumId];
+      if (albumMeta != null && !albumMeta.canMutateStructure(actorMemberId)) {
+        return DeleteGuardDecision.blockedByCuratorGuard;
+      }
     }
+    if (photo == null) return DeleteGuardDecision.allowedSoftTrash;
 
     if (!confirmedByBoth) {
       if (protectMutualFavorites && photo.isMutualFavorite) {
@@ -1209,6 +1391,2590 @@ class CoupleSyncMergeEngine {
   Map<String, Object?> exportSnapshot() =>
       _buildCanonicalStateMap(includeInternalClocks: true);
 
+  /// 导出面向对端的安全过滤 CRDT 状态检查点（含墓碑与时钟，绝不泄露私享/未揭晓惊喜/暗室路径）。
+  ///
+  /// - [isSameMemberDevice] 为 `false`（伴侣）时，彻底剥离 `_hideClocks` 与照片 `hiddenByMemberIds`；
+  /// - [isSameMemberDevice] 为 `true`（同成员多设备）时，仅导出归属 [myMemberId] 的隐藏槽位。
+  Map<String, Object?> exportFilteredSnapshotForPeer({
+    required bool isSameMemberDevice,
+    required String myMemberId,
+  }) {
+    final cleanMy = myMemberId.trim();
+
+    Map<String, dynamic> sortedMap<T>(
+      Map<String, T> source,
+      dynamic Function(T value) encode,
+    ) {
+      final keys = source.keys.toList()..sort();
+      return <String, dynamic>{for (final k in keys) k: encode(source[k] as T)};
+    }
+
+    // 1. 相册：仅放行 layer == shared && !isSealedSurprise 且通过安全审计的相册。
+    final filteredAlbums = <String, SharedAlbumMeta>{};
+    for (final entry in _albums.entries) {
+      final meta = entry.value;
+      if (meta.layer != SpaceIsolationLayer.shared || meta.isSealedSurprise) {
+        continue;
+      }
+      if (!_isSafeAlbumMeta(meta)) continue;
+      filteredAlbums[entry.key] = meta;
+    }
+    final allowedAlbumIds = filteredAlbums.keys.toSet();
+
+    bool isAlbumAllowed(String albumId) {
+      final clean = albumId.trim();
+      if (clean.isEmpty) return false;
+      if (_albums.containsKey(clean)) {
+        return allowedAlbumIds.contains(clean);
+      }
+      return _isSafeText(clean, 'albumId');
+    }
+
+    // 2. 照片：导出归属放行相册且 layer == shared 的全部照片（含 isTrashed == true 墓碑）。
+    final filteredPhotos = <String, Map<String, dynamic>>{};
+    final allowedPhotoIds = <String>{};
+    for (final entry in _photos.entries) {
+      final photo = entry.value;
+      if (photo.layer != SpaceIsolationLayer.shared) continue;
+      if (!isAlbumAllowed(photo.albumId)) continue;
+      if (!_isSafePhotoRecord(photo)) continue;
+      allowedPhotoIds.add(entry.key);
+      final sanitizedHidden =
+          (isSameMemberDevice &&
+              cleanMy.isNotEmpty &&
+              photo.hiddenByMemberIds.contains(cleanMy))
+          ? <String>{cleanMy}
+          : const <String>{};
+      filteredPhotos[entry.key] = photo
+          .copyWith(hiddenByMemberIds: sanitizedHidden)
+          .toJson();
+    }
+
+    final filteredAlbumClocks = <String, HlcTimestamp>{
+      for (final id in allowedAlbumIds)
+        if (_albumClocks.containsKey(id)) id: _albumClocks[id]!,
+    };
+    final filteredAlbumRevealClocks = <String, HlcTimestamp>{
+      for (final id in allowedAlbumIds)
+        if (_albumRevealClocks.containsKey(id)) id: _albumRevealClocks[id]!,
+    };
+
+    final filteredPhotoOriginClocks = <String, HlcTimestamp>{
+      for (final id in allowedPhotoIds)
+        if (_photoOriginClocks.containsKey(id)) id: _photoOriginClocks[id]!,
+    };
+    final filteredPhotoFieldClocks = <String, Map<String, HlcTimestamp>>{
+      for (final id in allowedPhotoIds)
+        if (_photoFieldClocks.containsKey(id)) id: _photoFieldClocks[id]!,
+    };
+    final filteredThumbBlobEpochs = <String, int>{
+      for (final id in allowedPhotoIds)
+        if ((_thumbBlobEpochs[id] ?? 0) > 0) id: _thumbBlobEpochs[id]!,
+    };
+    final filteredOriginalBlobEpochs = <String, int>{
+      for (final id in allowedPhotoIds)
+        if ((_originalBlobEpochs[id] ?? 0) > 0) id: _originalBlobEpochs[id]!,
+    };
+    final filteredInvalidatedThumbBlobHashes = <String, List<String>>{};
+    for (final id in allowedPhotoIds) {
+      final rawSet = _invalidatedThumbBlobHashes[id];
+      if (rawSet == null || rawSet.isEmpty) continue;
+      final safeHashes = <String>[
+        for (final h in rawSet)
+          if (h.trim().isNotEmpty &&
+              _isSafeText(h.trim(), 'photo.invalidatedThumbBlobHash'))
+            h.trim(),
+      ]..sort();
+      if (safeHashes.isNotEmpty) {
+        filteredInvalidatedThumbBlobHashes[id] = safeHashes;
+      }
+    }
+    final filteredInvalidatedOriginalBlobHashes = <String, List<String>>{};
+    for (final id in allowedPhotoIds) {
+      final rawSet = _invalidatedOriginalBlobHashes[id];
+      if (rawSet == null || rawSet.isEmpty) continue;
+      final safeHashes = <String>[
+        for (final h in rawSet)
+          if (h.trim().isNotEmpty &&
+              _isSafeText(h.trim(), 'photo.invalidatedOriginalBlobHash'))
+            h.trim(),
+      ]..sort();
+      if (safeHashes.isNotEmpty) {
+        filteredInvalidatedOriginalBlobHashes[id] = safeHashes;
+      }
+    }
+    final filteredPhotoIdAliases = <String, String>{};
+    for (final entry in _photoIdAliases.entries) {
+      final resolved = resolveCanonicalPhotoId(entry.value);
+      if (!allowedPhotoIds.contains(resolved)) continue;
+      if (!_isSafeText(entry.key, 'photoIdAlias.key') ||
+          !_isSafeText(entry.value, 'photoIdAlias.value')) {
+        continue;
+      }
+      filteredPhotoIdAliases[entry.key] = entry.value;
+    }
+
+    // 3. 软删除时钟与回收站墓碑（含乱序先到但尚未有照片记录的安全墓碑）。
+    final filteredTrashClocks = <String, _TrashClockSlot>{};
+    for (final entry in _trashClocks.entries) {
+      final pid = entry.key;
+      final slot = entry.value;
+      if (!_isSafeText(pid, 'trash.photoId') ||
+          !_isSafeText(slot.reason, 'trash.reason')) {
+        continue;
+      }
+      if (allowedPhotoIds.contains(pid)) {
+        filteredTrashClocks[pid] = slot;
+        continue;
+      }
+      if (_photos.containsKey(pid)) continue;
+      final binEntry = _trashBin[pid];
+      if (binEntry != null &&
+          binEntry.albumId.isNotEmpty &&
+          !isAlbumAllowed(binEntry.albumId)) {
+        continue;
+      }
+      filteredTrashClocks[pid] = slot;
+    }
+
+    final filteredTrashBin = <String, SharedTrashEntry>{};
+    for (final entry in _trashBin.entries) {
+      final pid = entry.key;
+      final item = entry.value;
+      if (!_isSafeText(pid, 'trash.photoId') ||
+          !_isSafeText(item.reason, 'trash.reason')) {
+        continue;
+      }
+      if (allowedPhotoIds.contains(pid) ||
+          (!_photos.containsKey(pid) &&
+              (item.albumId.isEmpty || isAlbumAllowed(item.albumId)))) {
+        filteredTrashBin[pid] = item;
+      }
+    }
+
+    // 4. 双心点赞与仅我隐藏：_hideClocks 对伴侣彻底剥离为空。
+    final filteredHeartClocks = <String, Map<String, _LwwBoolSlot>>{
+      for (final id in allowedPhotoIds)
+        if (_heartClocks.containsKey(id)) id: _heartClocks[id]!,
+    };
+    final filteredHideClocks = <String, Map<String, _LwwBoolSlot>>{};
+    if (isSameMemberDevice && cleanMy.isNotEmpty) {
+      for (final id in allowedPhotoIds) {
+        final mySlot = _hideClocks[id]?[cleanMy];
+        if (mySlot != null) {
+          filteredHideClocks[id] = <String, _LwwBoolSlot>{cleanMy: mySlot};
+        }
+      }
+    }
+
+    // 5. 交换日记、回执与莫兰迪高亮：仅导出 shared 层且归属放行照片/相册的安全条目。
+    final filteredDiaryById = <String, ExchangeDiaryEntry>{};
+    final allowedDiaryIds = <String>{};
+    for (final entry in _diaryById.entries) {
+      final entryId = entry.key;
+      final diary = entry.value;
+      final layer = _diaryLayers[entryId];
+      if (layer != null && layer != SpaceIsolationLayer.shared) continue;
+      if (!_isSafeDiaryEntry(diary)) continue;
+      if (diary.photoId.isNotEmpty) {
+        final canonicalPhotoId = resolveCanonicalPhotoId(diary.photoId);
+        if (_photos.containsKey(canonicalPhotoId) &&
+            !allowedPhotoIds.contains(canonicalPhotoId)) {
+          continue;
+        }
+      }
+      filteredDiaryById[entryId] = diary;
+      allowedDiaryIds.add(entryId);
+    }
+
+    final filteredPendingReceipts = <String, _PendingDiaryReceipts>{};
+    for (final entry in _pendingDiaryReceipts.entries) {
+      final entryId = entry.key;
+      if (!_isSafeText(entryId, 'diary.entryId')) continue;
+      final layer = _diaryLayers[entryId];
+      if (layer != null && layer != SpaceIsolationLayer.shared) continue;
+      if (_diaryById.containsKey(entryId) && !allowedDiaryIds.contains(entryId)) {
+        continue;
+      }
+      filteredPendingReceipts[entryId] = entry.value;
+    }
+
+    final filteredPendingHighlights = <String, _PendingDiaryHighlightSlot>{};
+    for (final entry in _pendingDiaryHighlights.entries) {
+      final entryId = entry.key;
+      if (!_isSafeText(entryId, 'diary.entryId')) continue;
+      final layer = _diaryLayers[entryId];
+      if (layer != null && layer != SpaceIsolationLayer.shared) continue;
+      if (_diaryById.containsKey(entryId) && !allowedDiaryIds.contains(entryId)) {
+        continue;
+      }
+      filteredPendingHighlights[entryId] = entry.value;
+    }
+
+    final filteredDiaryLayers = <String, SpaceIsolationLayer>{
+      for (final id in allowedDiaryIds) id: SpaceIsolationLayer.shared,
+      for (final id in filteredPendingReceipts.keys)
+        if (_diaryLayers[id] == SpaceIsolationLayer.shared)
+          id: SpaceIsolationLayer.shared,
+      for (final id in filteredPendingHighlights.keys)
+        if (_diaryLayers[id] == SpaceIsolationLayer.shared)
+          id: SpaceIsolationLayer.shared,
+    };
+
+    final filteredDiaryHighlightClocks = <String, HlcTimestamp>{
+      for (final entry in _diaryHighlightClocks.entries)
+        if (allowedDiaryIds.contains(entry.key) ||
+            filteredPendingHighlights.containsKey(entry.key))
+          entry.key: entry.value,
+    };
+
+    final filteredDiaryHighlightMemberSlots =
+        <String, Map<String, _DiaryMemberHighlightSlot>>{
+          for (final id in allowedDiaryIds)
+            if (_diaryHighlightMemberSlots.containsKey(id))
+              id: _diaryHighlightMemberSlots[id]!,
+        };
+
+    // 6. 角落图钉（保留 isDeleted == true 墓碑）。
+    final filteredPinNotes = <String, PhotoPinNote>{};
+    for (final entry in _pinNotes.entries) {
+      final note = entry.value;
+      final cp = resolveCanonicalPhotoId(note.photoId);
+      if (!allowedPhotoIds.contains(cp)) continue;
+      if (!_isSafePinNote(note)) continue;
+      filteredPinNotes[entry.key] = note;
+    }
+    final filteredPinNoteClocks = <String, HlcTimestamp>{
+      for (final id in filteredPinNotes.keys)
+        if (_pinNoteClocks.containsKey(id)) id: _pinNoteClocks[id]!,
+    };
+
+    // 7. 百事志双视角感言。
+    final filteredBucketRecords = <String, BucketDualPerspectiveRecord>{};
+    final filteredBucketNoteClocks = <String, Map<String, HlcTimestamp>>{};
+    for (final entry in _bucketRecords.entries) {
+      final bucketId = entry.key;
+      final rec = entry.value;
+      if (!_isSafeText(bucketId, 'bucket.id')) continue;
+      final safeNotes = <String, BucketMemberNote>{};
+      for (final ne in rec.notesByMember.entries) {
+        if (!_isSafeText(ne.key, 'bucket.memberId') ||
+            !_isSafeText(ne.value.note, 'bucket.note') ||
+            !_isSafeText(ne.value.moodTag, 'bucket.moodTag')) {
+          continue;
+        }
+        safeNotes[ne.key] = ne.value;
+      }
+      final safeLinked = <String>{};
+      for (final pid in rec.linkedPhotoIds) {
+        final cp = resolveCanonicalPhotoId(pid);
+        if (!_isSafeText(cp, 'bucket.linkedPhotoId')) continue;
+        if (_photos.containsKey(cp) && !allowedPhotoIds.contains(cp)) continue;
+        safeLinked.add(cp);
+      }
+      filteredBucketRecords[bucketId] = BucketDualPerspectiveRecord(
+        bucketItemId: rec.bucketItemId,
+        completedByMemberIds: rec.completedByMemberIds,
+        completedAtMs: rec.completedAtMs,
+        notesByMember: Map<String, BucketMemberNote>.unmodifiable(safeNotes),
+        linkedPhotoIds: Set<String>.unmodifiable(safeLinked),
+      );
+      final clocks = _bucketNoteClocks[bucketId];
+      if (clocks != null && clocks.isNotEmpty) {
+        filteredBucketNoteClocks[bucketId] = clocks;
+      }
+    }
+
+    // 8. 远程时间胶囊（保持密文与拆封态，不解密明文）。
+    final filteredCapsules = <String, RemoteTimeCapsuleNotice>{};
+    for (final entry in _capsules.entries) {
+      if (_isSafeCapsule(entry.value)) {
+        filteredCapsules[entry.key] = entry.value;
+      }
+    }
+
+    // 9. 背靠背默契挑图会话。
+    final filteredCoTriageSessions = <String, CoTriageSession>{};
+    final filteredCoTriageVoteClocks = <String, Map<String, HlcTimestamp>>{};
+    for (final entry in _coTriageSessions.entries) {
+      final sid = entry.key;
+      final session = entry.value;
+      if (session.albumId.isNotEmpty && !isAlbumAllowed(session.albumId)) {
+        continue;
+      }
+      if (!_isSafeCoTriageSession(session)) continue;
+      final safePhotoIds = <String>[];
+      final safePhotoSet = <String>{};
+      for (final pid in session.photoIds) {
+        final cp = resolveCanonicalPhotoId(pid);
+        if (_photos.containsKey(cp) && !allowedPhotoIds.contains(cp)) continue;
+        if (safePhotoSet.add(cp)) safePhotoIds.add(cp);
+      }
+      final safeVotes = <String, Map<String, CoTriageVote>>{};
+      for (final ve in session.votes.entries) {
+        final cp = resolveCanonicalPhotoId(ve.key);
+        if (_photos.containsKey(cp) && !allowedPhotoIds.contains(cp)) continue;
+        safeVotes[cp] = Map<String, CoTriageVote>.from(ve.value);
+      }
+      filteredCoTriageSessions[sid] = session.copyWith(
+        photoIds: safePhotoIds,
+        votes: safeVotes,
+      );
+      final rawVoteClocks = _coTriageVoteClocks[sid];
+      if (rawVoteClocks != null && rawVoteClocks.isNotEmpty) {
+        final keptClocks = <String, HlcTimestamp>{};
+        for (final vc in rawVoteClocks.entries) {
+          final sep = vc.key.indexOf('|');
+          if (sep <= 0) continue;
+          final cp = resolveCanonicalPhotoId(vc.key.substring(0, sep));
+          if (_photos.containsKey(cp) && !allowedPhotoIds.contains(cp)) continue;
+          keptClocks[vc.key] = vc.value;
+        }
+        if (keptClocks.isNotEmpty) {
+          filteredCoTriageVoteClocks[sid] = keptClocks;
+        }
+      }
+    }
+
+    // 10. 成员设备与永久吊销墓碑。
+    final filteredMemberDevices = <String, Map<String, SyncDevice>>{};
+    for (final entry in _memberDevices.entries) {
+      if (!_isSafeText(entry.key, 'memberId')) continue;
+      final inner = <String, SyncDevice>{};
+      for (final de in entry.value.entries) {
+        if (_isSafeSyncDevice(de.value)) {
+          inner[de.key] = de.value;
+        }
+      }
+      if (inner.isNotEmpty) {
+        filteredMemberDevices[entry.key] = inner;
+      }
+    }
+    final filteredMemberDeviceClocks = <String, Map<String, HlcTimestamp>>{};
+    for (final entry in _memberDeviceClocks.entries) {
+      if (!_isSafeText(entry.key, 'memberId')) continue;
+      final inner = <String, HlcTimestamp>{};
+      for (final de in entry.value.entries) {
+        if (_isSafeText(de.key, 'deviceId')) {
+          inner[de.key] = de.value;
+        }
+      }
+      if (inner.isNotEmpty) {
+        filteredMemberDeviceClocks[entry.key] = inner;
+      }
+    }
+    final filteredRevokedDeviceClocks = <String, Map<String, HlcTimestamp>>{};
+    for (final entry in _revokedDeviceClocks.entries) {
+      if (!_isSafeText(entry.key, 'memberId')) continue;
+      final inner = <String, HlcTimestamp>{};
+      for (final de in entry.value.entries) {
+        if (_isSafeText(de.key, 'deviceId')) {
+          inner[de.key] = de.value;
+        }
+      }
+      if (inner.isNotEmpty) {
+        filteredRevokedDeviceClocks[entry.key] = inner;
+      }
+    }
+
+    // 11. 成员昵称、空间元信息时钟与纪念日快照。
+    final filteredMemberDisplayNames = <String, String>{};
+    for (final entry in _memberDisplayNames.entries) {
+      if (_isSafeText(entry.key, 'memberId') &&
+          _isSafeText(entry.value, 'memberDisplayName')) {
+        filteredMemberDisplayNames[entry.key] = entry.value;
+      }
+    }
+    final filteredAnniversaries = <Map<String, Object?>>[
+      for (final item in _anniversariesSnapshot)
+        if (_isSafeJsonObject(item, 'anniversary'))
+          Map<String, Object?>.from(item),
+    ];
+    final safePrimaryAnniv =
+        _primaryAnniversaryDateSnapshot != null &&
+            _isSafeText(
+              _primaryAnniversaryDateSnapshot!,
+              'primaryAnniversaryDate',
+            )
+        ? _primaryAnniversaryDateSnapshot
+        : null;
+
+    return <String, Object?>{
+      'filteredSchemaVersion': 1,
+      'albums': sortedMap(filteredAlbums, (v) => v.toJson()),
+      'albumClocks': sortedMap(filteredAlbumClocks, (v) => v.toJson()),
+      'albumRevealClocks': sortedMap(
+        filteredAlbumRevealClocks,
+        (v) => v.toJson(),
+      ),
+      'photos': sortedMap(filteredPhotos, (v) => v),
+      'photoIdAliases': sortedMap(filteredPhotoIdAliases, (v) => v),
+      'photoOriginClocks': sortedMap(
+        filteredPhotoOriginClocks,
+        (v) => v.toJson(),
+      ),
+      'photoFieldClocks': sortedMap(
+        filteredPhotoFieldClocks,
+        (inner) => sortedMap(inner, (v) => v.toJson()),
+      ),
+      if (filteredThumbBlobEpochs.isNotEmpty)
+        'thumbBlobEpochs': sortedMap(filteredThumbBlobEpochs, (v) => v),
+      if (filteredOriginalBlobEpochs.isNotEmpty)
+        'originalBlobEpochs': sortedMap(filteredOriginalBlobEpochs, (v) => v),
+      if (filteredInvalidatedThumbBlobHashes.isNotEmpty)
+        'invalidatedThumbBlobHashes': sortedMap(
+          filteredInvalidatedThumbBlobHashes,
+          (v) => v,
+        ),
+      if (filteredInvalidatedOriginalBlobHashes.isNotEmpty)
+        'invalidatedOriginalBlobHashes': sortedMap(
+          filteredInvalidatedOriginalBlobHashes,
+          (v) => v,
+        ),
+      'heartClocks': sortedMap(
+        filteredHeartClocks,
+        (inner) => sortedMap(inner, (v) => v.toJson()),
+      ),
+      'hideClocks': sortedMap(
+        filteredHideClocks,
+        (inner) => sortedMap(inner, (v) => v.toJson()),
+      ),
+      'trashClocks': sortedMap(filteredTrashClocks, (v) => v.toJson()),
+      'trashBin': sortedMap(filteredTrashBin, (v) => v.toJson()),
+      'diaryById': sortedMap(filteredDiaryById, (v) => v.toJson()),
+      'diaryLayers': sortedMap(filteredDiaryLayers, (v) => v.storageValue),
+      'diaryHighlightClocks': sortedMap(
+        filteredDiaryHighlightClocks,
+        (v) => v.toJson(),
+      ),
+      'diaryHighlightMemberSlots': sortedMap(
+        filteredDiaryHighlightMemberSlots,
+        (inner) => sortedMap(inner, (v) => v.toJson()),
+      ),
+      'pendingDiaryReceipts': sortedMap(
+        filteredPendingReceipts,
+        (v) => v.toJson(),
+      ),
+      'pendingDiaryHighlights': sortedMap(
+        filteredPendingHighlights,
+        (v) => v.toJson(),
+      ),
+      'pinNotes': sortedMap(filteredPinNotes, (v) => v.toJson()),
+      'pinNoteClocks': sortedMap(filteredPinNoteClocks, (v) => v.toJson()),
+      'bucketRecords': sortedMap(filteredBucketRecords, (v) => v.toJson()),
+      'bucketNoteClocks': sortedMap(
+        filteredBucketNoteClocks,
+        (inner) => sortedMap(inner, (v) => v.toJson()),
+      ),
+      'capsules': sortedMap(filteredCapsules, (v) => v.toJson()),
+      'coTriageSessions': sortedMap(
+        filteredCoTriageSessions,
+        (v) => v.toJson(),
+      ),
+      'coTriageVoteClocks': sortedMap(
+        filteredCoTriageVoteClocks,
+        (inner) => sortedMap(inner, (v) => v.toJson()),
+      ),
+      'memberDevices': sortedMap(
+        filteredMemberDevices,
+        (inner) => sortedMap(inner, (v) => v.toJson()),
+      ),
+      'memberDeviceClocks': sortedMap(
+        filteredMemberDeviceClocks,
+        (inner) => sortedMap(inner, (v) => v.toJson()),
+      ),
+      'revokedDeviceClocks': sortedMap(
+        filteredRevokedDeviceClocks,
+        (inner) => sortedMap(inner, (v) => v.toJson()),
+      ),
+      'memberDisplayNames': sortedMap(filteredMemberDisplayNames, (v) => v),
+      'spaceMetaFieldClocks': sortedMap(
+        _spaceMetaFieldClocks,
+        (v) => v.toJson(),
+      ),
+      if (_spaceMetaClock != null) 'spaceMetaClock': _spaceMetaClock!.toJson(),
+      if (filteredAnniversaries.isNotEmpty)
+        'anniversariesSnapshot': filteredAnniversaries,
+      'primaryAnniversaryDateSnapshot': ?safePrimaryAnniv,
+    };
+  }
+
+  /// 按 CRDT 法则逐实体安全合入对端发来的过滤检查点，绝不覆盖本地状态，严格防越权与防篡改。
+  FilteredSnapshotMergeResult mergeFilteredSnapshot(
+    Map<String, Object?> snapshot, {
+    required String senderMemberId,
+    required String myMemberId,
+    required Set<String> allowedMemberIds,
+    Set<String> revokedDeviceIds = const <String>{},
+  }) {
+    final cleanSender = senderMemberId.trim();
+    final cleanMy = myMemberId.trim();
+    final cleanAllowed = allowedMemberIds
+        .map((e) => e.trim())
+        .where((e) => e.isNotEmpty)
+        .toSet();
+    if (cleanSender.isEmpty || !cleanAllowed.contains(cleanSender)) {
+      return const FilteredSnapshotMergeResult();
+    }
+    final isFromSelf = cleanMy.isNotEmpty && cleanSender == cleanMy;
+
+    final effectiveRevokedDevices = <String>{
+      for (final d in revokedDeviceIds)
+        if (d.trim().isNotEmpty) d.trim(),
+      ...allRevokedDeviceIds,
+    };
+
+    bool isAllowedMember(String memberId) {
+      final clean = memberId.trim();
+      return clean.isNotEmpty && cleanAllowed.contains(clean);
+    }
+
+    bool isRevokedDev(String deviceId) {
+      final clean = deviceId.trim();
+      if (clean.isEmpty) return false;
+      return effectiveRevokedDevices.contains(clean) || isDeviceRevoked(clean);
+    }
+
+    bool isClockRevoked(HlcTimestamp hlc) => isRevokedDev(hlc.deviceId);
+
+    HlcTimestamp? tryParseHlc(Object? raw) {
+      if (raw == null) return null;
+      try {
+        return HlcTimestamp.fromJson(raw);
+      } catch (_) {
+        return null;
+      }
+    }
+
+    var didMutate = false;
+    final affectedAlbumIds = <String>{};
+    final affectedPhotoIds = <String>{};
+    final affectedDiaryIds = <String>{};
+    final affectedHeartPhotoIds = <String>{};
+    final affectedBucketIds = <String>{};
+    final affectedCapsuleIds = <String>{};
+    var anniversariesUpdated = false;
+    var spaceMetaUpdated = false;
+    final revokedDeviceIdsAdded = <String>{};
+    final photosToRecompute = <String>{};
+
+    // ==================== 1. 优先合并永久吊销设备墓碑 ====================
+    final rawRevokedClocks = snapshot['revokedDeviceClocks'];
+    if (rawRevokedClocks is Map) {
+      for (final me in rawRevokedClocks.entries) {
+        final memberId = me.key.toString().trim();
+        if (!isAllowedMember(memberId) || !_isSafeText(memberId, 'memberId')) {
+          continue;
+        }
+        if (me.value is! Map) continue;
+        for (final de in (me.value as Map).entries) {
+          final deviceId = de.key.toString().trim();
+          if (deviceId.isEmpty || !_isSafeText(deviceId, 'deviceId')) continue;
+          final remoteClock = tryParseHlc(de.value);
+          if (remoteClock == null) continue;
+          final wasRevoked = isDeviceRevoked(deviceId);
+          final revokeMap = _revokedDeviceClocks.putIfAbsent(
+            memberId,
+            () => <String, HlcTimestamp>{},
+          );
+          final prev = revokeMap[deviceId];
+          if (prev == null || remoteClock > prev) {
+            revokeMap[deviceId] = remoteClock;
+            didMutate = true;
+          }
+          if (_memberDevices[memberId]?.remove(deviceId) != null) {
+            didMutate = true;
+          }
+          effectiveRevokedDevices.add(deviceId);
+          if (!wasRevoked) {
+            revokedDeviceIdsAdded.add(deviceId);
+            didMutate = true;
+          }
+        }
+      }
+    }
+
+    // ==================== 2. 合并成员多设备注册表 ====================
+    final incomingMemberDevClocks = <String, Map<String, HlcTimestamp>>{};
+    final rawMemberDevClocks = snapshot['memberDeviceClocks'];
+    if (rawMemberDevClocks is Map) {
+      for (final me in rawMemberDevClocks.entries) {
+        final memberId = me.key.toString().trim();
+        if (!isAllowedMember(memberId) || me.value is! Map) continue;
+        final inner = <String, HlcTimestamp>{};
+        for (final de in (me.value as Map).entries) {
+          final deviceId = de.key.toString().trim();
+          final clock = tryParseHlc(de.value);
+          if (deviceId.isNotEmpty && clock != null && !isClockRevoked(clock)) {
+            inner[deviceId] = clock;
+          }
+        }
+        incomingMemberDevClocks[memberId] = inner;
+      }
+    }
+
+    final rawMemberDevices = snapshot['memberDevices'];
+    if (rawMemberDevices is Map) {
+      for (final me in rawMemberDevices.entries) {
+        final memberId = me.key.toString().trim();
+        if (!isAllowedMember(memberId) ||
+            !_isSafeText(memberId, 'memberId') ||
+            me.value is! Map) {
+          continue;
+        }
+        for (final de in (me.value as Map).entries) {
+          if (de.value is! Map) continue;
+          SyncDevice incoming;
+          try {
+            incoming = SyncDevice.fromJson(
+              Map<String, dynamic>.from(de.value as Map),
+            );
+          } catch (_) {
+            continue;
+          }
+          final deviceId = incoming.deviceId.isNotEmpty
+              ? incoming.deviceId
+              : de.key.toString().trim();
+          if (deviceId.isEmpty ||
+              incoming.memberId != memberId ||
+              isRevokedDev(deviceId) ||
+              !_isSafeSyncDevice(incoming)) {
+            continue;
+          }
+          var ownedByOther = false;
+          for (final other in _memberDevices.entries) {
+            if (other.key != memberId && other.value.containsKey(deviceId)) {
+              ownedByOther = true;
+              break;
+            }
+          }
+          if (ownedByOther) continue;
+
+          final remoteClock = incomingMemberDevClocks[memberId]?[deviceId];
+          final localClock = _memberDeviceClocks[memberId]?[deviceId];
+          final devicesMap = _memberDevices.putIfAbsent(
+            memberId,
+            () => <String, SyncDevice>{},
+          );
+          final existingDev = devicesMap[deviceId];
+          if (existingDev != null) {
+            if (remoteClock == null ||
+                (localClock != null && remoteClock <= localClock)) {
+              continue;
+            }
+          } else {
+            final seededIds = _seededMemberDeviceIds[memberId] ?? const <String>{};
+            final activeIds = <String>{
+              ...devicesMap.keys,
+              for (final id in seededIds)
+                if (!isRevokedDev(id)) id,
+            };
+            if (!activeIds.contains(deviceId) &&
+                activeIds.length >= CoupleMember.maxDevicesPerMember) {
+              continue;
+            }
+          }
+          devicesMap[deviceId] = incoming.copyWith(isCurrentDevice: false);
+          if (remoteClock != null) {
+            _memberDeviceClocks.putIfAbsent(
+              memberId,
+              () => <String, HlcTimestamp>{},
+            )[deviceId] = remoteClock;
+          }
+          didMutate = true;
+        }
+      }
+    }
+
+    // ==================== 3. 合并共享相册元数据 ====================
+    final incomingAlbumClocks = <String, HlcTimestamp>{};
+    final rawAlbumClocks = snapshot['albumClocks'];
+    if (rawAlbumClocks is Map) {
+      for (final e in rawAlbumClocks.entries) {
+        final clock = tryParseHlc(e.value);
+        if (clock != null) {
+          incomingAlbumClocks[e.key.toString().trim()] = clock;
+        }
+      }
+    }
+
+    final incomingRevealClocks = <String, HlcTimestamp>{};
+    final rawRevealClocks = snapshot['albumRevealClocks'];
+    if (rawRevealClocks is Map) {
+      for (final e in rawRevealClocks.entries) {
+        final clock = tryParseHlc(e.value);
+        if (clock != null && !isClockRevoked(clock)) {
+          incomingRevealClocks[e.key.toString().trim()] = clock;
+        }
+      }
+    }
+
+    final rejectedAlbumIds = <String>{};
+    final rawAlbums = snapshot['albums'];
+    if (rawAlbums is Map) {
+      for (final e in rawAlbums.entries) {
+        final mapKey = e.key.toString().trim();
+        if (e.value is! Map) continue;
+        SharedAlbumMeta incoming;
+        try {
+          incoming = SharedAlbumMeta.fromJson(
+            Map<String, dynamic>.from(e.value as Map),
+          );
+        } catch (_) {
+          if (mapKey.isNotEmpty) rejectedAlbumIds.add(mapKey);
+          continue;
+        }
+        final albumId = incoming.albumId.isNotEmpty ? incoming.albumId : mapKey;
+        if (albumId.isEmpty) continue;
+        if (incoming.layer != SpaceIsolationLayer.shared ||
+            incoming.isSealedSurprise ||
+            !_isSafeAlbumMeta(incoming) ||
+            (incoming.curatorMemberId.isNotEmpty &&
+                !isAllowedMember(incoming.curatorMemberId))) {
+          rejectedAlbumIds.add(albumId);
+          continue;
+        }
+        final remoteClock = incomingAlbumClocks[albumId];
+        if (remoteClock != null && isClockRevoked(remoteClock)) {
+          continue;
+        }
+
+        final existing = _albums[albumId];
+        if (existing != null && existing.layer == SpaceIsolationLayer.personal) {
+          rejectedAlbumIds.add(albumId);
+          continue;
+        }
+        if (existing != null &&
+            existing.collabMode == AlbumCollabMode.curatorGuarded &&
+            !existing.canMutateStructure(cleanSender)) {
+          continue;
+        }
+
+        final remoteReveal = incomingRevealClocks[albumId];
+        if (remoteReveal != null) {
+          final prevReveal = _albumRevealClocks[albumId];
+          if (prevReveal == null || remoteReveal > prevReveal) {
+            _albumRevealClocks[albumId] = remoteReveal;
+            didMutate = true;
+            affectedAlbumIds.add(albumId);
+          }
+        }
+
+        final alreadyRevealed = _albumRevealClocks.containsKey(albumId);
+        final normalizedIncoming = SharedAlbumMeta(
+          albumId: albumId,
+          title: incoming.title,
+          layer: SpaceIsolationLayer.shared,
+          collabMode:
+              (alreadyRevealed &&
+                  incoming.collabMode == AlbumCollabMode.surpriseBox)
+              ? AlbumCollabMode.equal
+              : incoming.collabMode,
+          curatorMemberId: incoming.curatorMemberId,
+          isSurpriseRevealed: alreadyRevealed ? true : incoming.isSurpriseRevealed,
+          surpriseRevealAtMs:
+              existing?.surpriseRevealAtMs ?? incoming.surpriseRevealAtMs,
+          surpriseTeaserTitle: incoming.surpriseTeaserTitle,
+          updatedAtMs: incoming.updatedAtMs,
+        );
+
+        final localClock = _albumClocks[albumId];
+        final shouldAccept = existing == null
+            ? true
+            : (remoteClock != null
+                  ? (localClock == null || remoteClock > localClock)
+                  : (localClock == null &&
+                        normalizedIncoming.updatedAtMs > existing.updatedAtMs));
+        if (shouldAccept) {
+          _albums[albumId] = normalizedIncoming;
+          if (remoteClock != null) {
+            _albumClocks[albumId] = remoteClock;
+          }
+          didMutate = true;
+          affectedAlbumIds.add(albumId);
+        }
+      }
+    }
+
+    // ==================== 4. 合并照片、起源时钟、字段时钟与别名 ====================
+    final incomingOriginClocks = <String, HlcTimestamp>{};
+    final rawOriginClocks = snapshot['photoOriginClocks'];
+    if (rawOriginClocks is Map) {
+      for (final e in rawOriginClocks.entries) {
+        final clock = tryParseHlc(e.value);
+        if (clock != null) {
+          incomingOriginClocks[e.key.toString().trim()] = clock;
+        }
+      }
+    }
+
+    final incomingFieldClocks = <String, Map<String, HlcTimestamp>>{};
+    final rawFieldClocks = snapshot['photoFieldClocks'];
+    if (rawFieldClocks is Map) {
+      for (final e in rawFieldClocks.entries) {
+        if (e.value is! Map) continue;
+        final inner = <String, HlcTimestamp>{};
+        for (final fe in (e.value as Map).entries) {
+          final clock = tryParseHlc(fe.value);
+          if (clock != null) {
+            inner[fe.key.toString().trim()] = clock;
+          }
+        }
+        incomingFieldClocks[e.key.toString().trim()] = inner;
+      }
+    }
+
+    final incomingThumbBlobEpochs = <String, int>{};
+    final rawThumbEpochs = snapshot['thumbBlobEpochs'];
+    if (rawThumbEpochs is Map) {
+      for (final e in rawThumbEpochs.entries) {
+        final pid = e.key.toString().trim();
+        final epoch = _parseNonNegativeInt(e.value);
+        if (pid.isNotEmpty && epoch > 0) {
+          incomingThumbBlobEpochs[pid] = epoch;
+        }
+      }
+    }
+
+    final incomingOriginalBlobEpochs = <String, int>{};
+    final rawOrigEpochs = snapshot['originalBlobEpochs'];
+    if (rawOrigEpochs is Map) {
+      for (final e in rawOrigEpochs.entries) {
+        final pid = e.key.toString().trim();
+        final epoch = _parseNonNegativeInt(e.value);
+        if (pid.isNotEmpty && epoch > 0) {
+          incomingOriginalBlobEpochs[pid] = epoch;
+        }
+      }
+    }
+
+    final incomingInvalidatedThumbBlobHashes = <String, Set<String>>{};
+    final rawInvalidThumb = snapshot['invalidatedThumbBlobHashes'];
+    if (rawInvalidThumb is Map) {
+      for (final e in rawInvalidThumb.entries) {
+        final pid = e.key.toString().trim();
+        if (pid.isEmpty) continue;
+        final safe = <String>{
+          for (final h in _parseStringOrStringList(e.value))
+            if (_isSafeText(h, 'photo.invalidatedThumbBlobHash')) h,
+        };
+        if (safe.isNotEmpty) {
+          incomingInvalidatedThumbBlobHashes[pid] = safe;
+        }
+      }
+    }
+
+    final incomingInvalidatedOriginalBlobHashes = <String, Set<String>>{};
+    final rawInvalidOrig = snapshot['invalidatedOriginalBlobHashes'];
+    if (rawInvalidOrig is Map) {
+      for (final e in rawInvalidOrig.entries) {
+        final pid = e.key.toString().trim();
+        if (pid.isEmpty) continue;
+        final safe = <String>{
+          for (final h in _parseStringOrStringList(e.value))
+            if (_isSafeText(h, 'photo.invalidatedOriginalBlobHash')) h,
+        };
+        if (safe.isNotEmpty) {
+          incomingInvalidatedOriginalBlobHashes[pid] = safe;
+        }
+      }
+    }
+
+    final incomingToCanonicalPhotoId = <String, String>{};
+    final acceptedIncomingPhotoIds = <String>{};
+    final rejectedIncomingPhotoIds = <String>{};
+
+    final rawPhotos = snapshot['photos'];
+    if (rawPhotos is Map) {
+      for (final e in rawPhotos.entries) {
+        final rawKey = e.key.toString().trim();
+        if (e.value is! Map) continue;
+        SyncPhotoRecord incoming;
+        try {
+          incoming = SyncPhotoRecord.fromJson(
+            Map<String, dynamic>.from(e.value as Map),
+          );
+        } catch (_) {
+          if (rawKey.isNotEmpty) rejectedIncomingPhotoIds.add(rawKey);
+          continue;
+        }
+        final incomingId = incoming.photoId.isNotEmpty ? incoming.photoId : rawKey;
+        if (incomingId.isEmpty) continue;
+        if (incoming.layer != SpaceIsolationLayer.shared ||
+            !_isSafePhotoRecord(incoming) ||
+            (incoming.addedByMemberId.isNotEmpty &&
+                !isAllowedMember(incoming.addedByMemberId)) ||
+            rejectedAlbumIds.contains(incoming.albumId)) {
+          rejectedIncomingPhotoIds.add(incomingId);
+          continue;
+        }
+        final localAlbum = _albums[incoming.albumId];
+        if (localAlbum != null &&
+            (localAlbum.layer != SpaceIsolationLayer.shared ||
+                localAlbum.isSealedSurprise)) {
+          rejectedIncomingPhotoIds.add(incomingId);
+          continue;
+        }
+        final remoteOriginClock = incomingOriginClocks[incomingId];
+        if (remoteOriginClock != null && isClockRevoked(remoteOriginClock)) {
+          rejectedIncomingPhotoIds.add(incomingId);
+          continue;
+        }
+
+        // 规范化 canonicalId（沿用同册 sha256 字典序最小确定性法则）。
+        var canonicalId = resolveCanonicalPhotoId(incomingId);
+        final normalizedSha = incoming.sha256.trim().toLowerCase();
+        if (normalizedSha.isNotEmpty && incoming.albumId.isNotEmpty) {
+          final shaKey = _shaKeyFor(incoming.albumId, normalizedSha);
+          final existingBySha = _sha256ToCanonicalId[shaKey];
+          if (existingBySha != null && existingBySha != canonicalId) {
+            if (canonicalId.compareTo(existingBySha) < 0) {
+              _relocateCanonicalPhotoId(
+                oldId: existingBySha,
+                newId: canonicalId,
+              );
+              _photoIdAliases[existingBySha] = canonicalId;
+              didMutate = true;
+            } else {
+              _photoIdAliases[canonicalId] = existingBySha;
+              canonicalId = existingBySha;
+            }
+          }
+          _sha256ToCanonicalId[shaKey] = canonicalId;
+        }
+
+        incomingToCanonicalPhotoId[incomingId] = canonicalId;
+        acceptedIncomingPhotoIds.add(incomingId);
+        acceptedIncomingPhotoIds.add(canonicalId);
+
+        final safeAliases = <String>{
+          for (final a in incoming.aliasPhotoIds)
+            if (a.trim().isNotEmpty &&
+                a.trim() != canonicalId &&
+                _isSafeText(a.trim(), 'photo.alias'))
+              a.trim(),
+          if (incomingId != canonicalId) incomingId,
+        };
+        for (final alias in safeAliases) {
+          if (alias != canonicalId && !_photoIdAliases.containsKey(alias)) {
+            _photoIdAliases[alias] = canonicalId;
+          }
+          incomingToCanonicalPhotoId[alias] = canonicalId;
+        }
+
+        final existing = _photos[canonicalId];
+        final prevOrigin = _photoOriginClocks[canonicalId];
+        var originUpdated = false;
+        var isEarlierOrigin = false;
+        if (remoteOriginClock != null &&
+            (prevOrigin == null || remoteOriginClock < prevOrigin)) {
+          _photoOriginClocks[canonicalId] = remoteOriginClock;
+          originUpdated = true;
+          isEarlierOrigin = true;
+        }
+
+        final remoteFields = incomingFieldClocks[incomingId] ??
+            const <String, HlcTimestamp>{};
+        final localFields = _photoFieldClocks.putIfAbsent(
+          canonicalId,
+          () => <String, HlcTimestamp>{},
+        );
+
+        final incomingThumbEpoch = math.max(
+          incomingThumbBlobEpochs[incomingId] ?? 0,
+          rawKey != incomingId ? (incomingThumbBlobEpochs[rawKey] ?? 0) : 0,
+        );
+        final incomingOrigEpoch = math.max(
+          incomingOriginalBlobEpochs[incomingId] ?? 0,
+          rawKey != incomingId
+              ? (incomingOriginalBlobEpochs[rawKey] ?? 0)
+              : 0,
+        );
+        final incomingInvalidThumb = <String>{
+          ...?incomingInvalidatedThumbBlobHashes[incomingId],
+          if (rawKey != incomingId)
+            ...?incomingInvalidatedThumbBlobHashes[rawKey],
+        };
+        final incomingInvalidOrig = <String>{
+          ...?incomingInvalidatedOriginalBlobHashes[incomingId],
+          if (rawKey != incomingId)
+            ...?incomingInvalidatedOriginalBlobHashes[rawKey],
+        };
+
+        final prevThumbEpoch = _thumbBlobEpochs[canonicalId] ?? 0;
+        final prevOrigEpoch = _originalBlobEpochs[canonicalId] ?? 0;
+        final prevInvalidThumb =
+            _invalidatedThumbBlobHashes[canonicalId] ?? const <String>{};
+        final prevInvalidOrig =
+            _invalidatedOriginalBlobHashes[canonicalId] ?? const <String>{};
+
+        final mergedThumb = mergePhotoBlobHashReference(
+          existingHash: existing?.thumbBlobHash ?? '',
+          existingEpoch: prevThumbEpoch,
+          incomingHash: incoming.thumbBlobHash,
+          incomingEpoch: incomingThumbEpoch,
+          existingInvalidated: prevInvalidThumb,
+          incomingInvalidated: incomingInvalidThumb,
+        );
+        final mergedOrig = mergePhotoBlobHashReference(
+          existingHash: existing?.originalBlobHash ?? '',
+          existingEpoch: prevOrigEpoch,
+          incomingHash: incoming.originalBlobHash,
+          incomingEpoch: incomingOrigEpoch,
+          existingInvalidated: prevInvalidOrig,
+          incomingInvalidated: incomingInvalidOrig,
+        );
+        final blobMetaChanged =
+            mergedThumb.epoch != prevThumbEpoch ||
+            mergedOrig.epoch != prevOrigEpoch ||
+            mergedThumb.invalidatedHashes.length != prevInvalidThumb.length ||
+            !prevInvalidThumb.containsAll(mergedThumb.invalidatedHashes) ||
+            mergedOrig.invalidatedHashes.length != prevInvalidOrig.length ||
+            !prevInvalidOrig.containsAll(mergedOrig.invalidatedHashes);
+        if (blobMetaChanged) {
+          _storePhotoBlobMeta(
+            canonicalId: canonicalId,
+            thumbEpoch: mergedThumb.epoch,
+            originalEpoch: mergedOrig.epoch,
+            invalidatedThumb: mergedThumb.invalidatedHashes,
+            invalidatedOriginal: mergedOrig.invalidatedHashes,
+          );
+        }
+
+        if (existing == null) {
+          // 新建记录：派生标志 (liked/hidden/isTrashed) 全部置默认，待下方时钟合入后统一重算。
+          var created = SyncPhotoRecord(
+            photoId: canonicalId,
+            albumId: incoming.albumId,
+            sha256: normalizedSha,
+            caption: '',
+            location: '',
+            dateLabel: '',
+            weatherTag: '',
+            orderKey: 'V',
+            takenAtMs: incoming.takenAtMs,
+            createdAtMs: incoming.createdAtMs,
+            addedByMemberId: incoming.addedByMemberId,
+            layer: SpaceIsolationLayer.shared,
+            thumbBlobHash: mergedThumb.hash,
+            originalBlobHash: mergedOrig.hash,
+            fileSizeBytes: incoming.fileSizeBytes,
+            aliasPhotoIds: Set<String>.unmodifiable(safeAliases),
+          );
+          for (final field in const <String>[
+            'albumId',
+            'caption',
+            'location',
+            'dateLabel',
+            'weatherTag',
+            'orderKey',
+          ]) {
+            final rClock = remoteFields[field];
+            if (rClock != null && isClockRevoked(rClock)) continue;
+            final val = _readPhotoField(incoming, field);
+            if (val.isNotEmpty) {
+              created = _writePhotoField(created, field, val);
+            }
+            if (rClock != null) {
+              localFields[field] = rClock;
+            }
+          }
+          _photos[canonicalId] = created;
+          didMutate = true;
+          affectedPhotoIds.add(canonicalId);
+          photosToRecompute.add(canonicalId);
+          if (created.albumId.isNotEmpty) {
+            affectedAlbumIds.add(created.albumId);
+          }
+        } else {
+          final mergedAliases = <String>{
+            ...existing.aliasPhotoIds,
+            ...safeAliases,
+          }..remove(canonicalId);
+          final resolvedAddedBy =
+              (isEarlierOrigin && incoming.addedByMemberId.isNotEmpty) ||
+                  existing.addedByMemberId.isEmpty
+              ? incoming.addedByMemberId
+              : existing.addedByMemberId;
+
+          var merged = existing.copyWith(
+            sha256: _minNonEmptyString(existing.sha256, normalizedSha),
+            takenAtMs: _minNonZero(existing.takenAtMs, incoming.takenAtMs),
+            createdAtMs: _minNonZero(existing.createdAtMs, incoming.createdAtMs),
+            addedByMemberId: resolvedAddedBy,
+            layer: _mergeLayer(existing.layer, SpaceIsolationLayer.shared),
+            thumbBlobHash: mergedThumb.hash,
+            originalBlobHash: mergedOrig.hash,
+            fileSizeBytes: incoming.fileSizeBytes > existing.fileSizeBytes
+                ? incoming.fileSizeBytes
+                : existing.fileSizeBytes,
+            aliasPhotoIds: Set<String>.unmodifiable(mergedAliases),
+          );
+
+          final albumGuard = _albums[existing.albumId];
+          final curatorBlocksStructure =
+              albumGuard != null && !albumGuard.canMutateStructure(cleanSender);
+
+          var fieldClockAdvanced = false;
+          for (final field in const <String>[
+            'albumId',
+            'caption',
+            'location',
+            'dateLabel',
+            'weatherTag',
+            'orderKey',
+          ]) {
+            if (curatorBlocksStructure &&
+                (field == 'orderKey' || field == 'albumId')) {
+              continue;
+            }
+            final rClock = remoteFields[field];
+            if (rClock != null && isClockRevoked(rClock)) continue;
+            final lClock = localFields[field];
+            final rVal = _readPhotoField(incoming, field);
+            final lVal = _readPhotoField(merged, field);
+            if (rClock != null) {
+              if (lClock == null || rClock > lClock) {
+                localFields[field] = rClock;
+                merged = _writePhotoField(merged, field, rVal);
+                fieldClockAdvanced = true;
+              }
+            } else if (lClock == null && lVal.isEmpty && rVal.isNotEmpty) {
+              merged = _writePhotoField(merged, field, rVal);
+            }
+          }
+
+          final recordChanged =
+              originUpdated ||
+              fieldClockAdvanced ||
+              blobMetaChanged ||
+              !_photoRecordEquals(existing, merged);
+          if (recordChanged) {
+            _photos[canonicalId] = merged;
+            didMutate = true;
+            affectedPhotoIds.add(canonicalId);
+            photosToRecompute.add(canonicalId);
+            if (merged.albumId.isNotEmpty) {
+              affectedAlbumIds.add(merged.albumId);
+            }
+          }
+        }
+      }
+    }
+
+    final rawAliases = snapshot['photoIdAliases'];
+    if (rawAliases is Map) {
+      for (final e in rawAliases.entries) {
+        final alias = e.key.toString().trim();
+        final target = e.value.toString().trim();
+        if (alias.isEmpty ||
+            target.isEmpty ||
+            alias == target ||
+            !_isSafeText(alias, 'photoIdAlias.key') ||
+            !_isSafeText(target, 'photoIdAlias.value')) {
+          continue;
+        }
+        final canonical =
+            incomingToCanonicalPhotoId[target] ??
+            resolveCanonicalPhotoId(target);
+        if (!acceptedIncomingPhotoIds.contains(canonical) &&
+            !_photos.containsKey(canonical)) {
+          continue;
+        }
+        if (alias != canonical &&
+            resolveCanonicalPhotoId(canonical) != alias &&
+            _photoIdAliases[alias] != canonical) {
+          _photoIdAliases[alias] = canonical;
+          didMutate = true;
+        }
+      }
+    }
+
+    // ==================== 5. 合并软删除时钟与回收站墓碑 ====================
+    final rawTrashClocks = snapshot['trashClocks'];
+    if (rawTrashClocks is Map) {
+      for (final e in rawTrashClocks.entries) {
+        final rawPid = e.key.toString().trim();
+        if (rawPid.isEmpty ||
+            rejectedIncomingPhotoIds.contains(rawPid) ||
+            !_isSafeText(rawPid, 'trash.photoId') ||
+            e.value is! Map) {
+          continue;
+        }
+        _TrashClockSlot slot;
+        try {
+          slot = _TrashClockSlot.fromJson(
+            Map<String, dynamic>.from(e.value as Map),
+          );
+        } catch (_) {
+          continue;
+        }
+        if (!isAllowedMember(slot.actorMemberId) ||
+            isClockRevoked(slot.hlc) ||
+            !_isSafeText(slot.reason, 'trash.reason')) {
+          continue;
+        }
+        final canonicalId =
+            incomingToCanonicalPhotoId[rawPid] ??
+            resolveCanonicalPhotoId(rawPid);
+        final localPhoto = _photos[canonicalId];
+        if (localPhoto != null) {
+          if (localPhoto.layer != SpaceIsolationLayer.shared) continue;
+          final albumMeta = _albums[localPhoto.albumId];
+          if (albumMeta != null) {
+            if (albumMeta.layer != SpaceIsolationLayer.shared ||
+                albumMeta.isSealedSurprise) {
+              continue;
+            }
+            if (slot.isTrashed &&
+                !albumMeta.canMutateStructure(slot.actorMemberId)) {
+              continue;
+            }
+          }
+        }
+        final prev = _trashClocks[canonicalId];
+        if (prev == null || slot.hlc > prev.hlc) {
+          _trashClocks[canonicalId] = slot;
+          didMutate = true;
+          affectedPhotoIds.add(canonicalId);
+          photosToRecompute.add(canonicalId);
+        }
+      }
+    }
+
+    final rawTrashBin = snapshot['trashBin'];
+    if (rawTrashBin is Map) {
+      for (final e in rawTrashBin.entries) {
+        final rawPid = e.key.toString().trim();
+        if (rawPid.isEmpty ||
+            rejectedIncomingPhotoIds.contains(rawPid) ||
+            !_isSafeText(rawPid, 'trash.photoId') ||
+            e.value is! Map) {
+          continue;
+        }
+        SharedTrashEntry entry;
+        try {
+          entry = SharedTrashEntry.fromJson(
+            Map<String, dynamic>.from(e.value as Map),
+          );
+        } catch (_) {
+          continue;
+        }
+        if (!entry.isRestored) continue;
+        if (entry.restoredByMemberId != null &&
+            entry.restoredByMemberId!.isNotEmpty &&
+            !isAllowedMember(entry.restoredByMemberId!)) {
+          continue;
+        }
+        final canonicalId =
+            incomingToCanonicalPhotoId[rawPid] ??
+            resolveCanonicalPhotoId(rawPid);
+        final trashSlot = _trashClocks[canonicalId];
+        if (trashSlot != null && !trashSlot.isTrashed) {
+          final localBin = _trashBin[canonicalId];
+          if (localBin != null && !localBin.isRestored) {
+            _trashBin[canonicalId] = localBin.copyWith(
+              restoredAtMs: entry.restoredAtMs,
+              restoredByMemberId: entry.restoredByMemberId,
+            );
+            didMutate = true;
+          }
+        }
+      }
+    }
+
+    // ==================== 6. 合并双心点赞时钟（单成员归属槽位防篡改） ====================
+    final rawHeartClocks = snapshot['heartClocks'];
+    if (rawHeartClocks is Map) {
+      for (final pe in rawHeartClocks.entries) {
+        final rawPid = pe.key.toString().trim();
+        if (rawPid.isEmpty ||
+            rejectedIncomingPhotoIds.contains(rawPid) ||
+            !_isSafeText(rawPid, 'heart.photoId') ||
+            pe.value is! Map) {
+          continue;
+        }
+        final canonicalId =
+            incomingToCanonicalPhotoId[rawPid] ??
+            resolveCanonicalPhotoId(rawPid);
+        final localPhoto = _photos[canonicalId];
+        if (localPhoto != null) {
+          if (localPhoto.layer != SpaceIsolationLayer.shared) continue;
+          final albumMeta = _albums[localPhoto.albumId];
+          if (albumMeta != null &&
+              (albumMeta.layer != SpaceIsolationLayer.shared ||
+                  albumMeta.isSealedSurprise)) {
+            continue;
+          }
+        }
+        for (final me in (pe.value as Map).entries) {
+          final memberId = me.key.toString().trim();
+          if (!isAllowedMember(memberId) || me.value is! Map) continue;
+          _LwwBoolSlot slot;
+          try {
+            slot = _LwwBoolSlot.fromJson(
+              Map<String, dynamic>.from(me.value as Map),
+            );
+          } catch (_) {
+            continue;
+          }
+          if (isClockRevoked(slot.hlc)) continue;
+          final localMap = _heartClocks.putIfAbsent(
+            canonicalId,
+            () => <String, _LwwBoolSlot>{},
+          );
+          final localSlot = localMap[memberId];
+          // 单成员归属槽位防篡改：来自伴侣时，归属 myMemberId 的槽位仅在本地完全缺失时允许冷启回填。
+          if (!isFromSelf && cleanMy.isNotEmpty && memberId == cleanMy) {
+            if (localSlot != null) continue;
+            localMap[memberId] = slot;
+            didMutate = true;
+            affectedHeartPhotoIds.add(canonicalId);
+            affectedPhotoIds.add(canonicalId);
+            photosToRecompute.add(canonicalId);
+            continue;
+          }
+          if (localSlot == null || slot.hlc > localSlot.hlc) {
+            localMap[memberId] = slot;
+            didMutate = true;
+            affectedHeartPhotoIds.add(canonicalId);
+            affectedPhotoIds.add(canonicalId);
+            photosToRecompute.add(canonicalId);
+          }
+        }
+      }
+    }
+
+    // ==================== 7. 合并仅我隐藏时钟（仅同成员设备允许） ====================
+    if (isFromSelf && cleanMy.isNotEmpty) {
+      final rawHideClocks = snapshot['hideClocks'];
+      if (rawHideClocks is Map) {
+        for (final pe in rawHideClocks.entries) {
+          final rawPid = pe.key.toString().trim();
+          if (rawPid.isEmpty ||
+              rejectedIncomingPhotoIds.contains(rawPid) ||
+              !_isSafeText(rawPid, 'hide.photoId') ||
+              pe.value is! Map) {
+            continue;
+          }
+          final canonicalId =
+              incomingToCanonicalPhotoId[rawPid] ??
+              resolveCanonicalPhotoId(rawPid);
+          final rawMySlot = (pe.value as Map)[cleanMy];
+          if (rawMySlot is! Map) continue;
+          _LwwBoolSlot slot;
+          try {
+            slot = _LwwBoolSlot.fromJson(Map<String, dynamic>.from(rawMySlot));
+          } catch (_) {
+            continue;
+          }
+          if (isClockRevoked(slot.hlc)) continue;
+          final localMap = _hideClocks.putIfAbsent(
+            canonicalId,
+            () => <String, _LwwBoolSlot>{},
+          );
+          final localSlot = localMap[cleanMy];
+          if (localSlot == null || slot.hlc > localSlot.hlc) {
+            localMap[cleanMy] = slot;
+            didMutate = true;
+            affectedPhotoIds.add(canonicalId);
+            photosToRecompute.add(canonicalId);
+          }
+        }
+      }
+    }
+
+    // ==================== 8. 统一重跑受影响照片的派生状态（含策展人锁 + 挚爱锁 + 回收站） ====================
+    if (affectedAlbumIds.isNotEmpty) {
+      for (final entry in _photos.entries) {
+        if (affectedAlbumIds.contains(entry.value.albumId)) {
+          photosToRecompute.add(entry.key);
+        }
+      }
+    }
+    for (final pid in photosToRecompute) {
+      final before = _photos[pid];
+      if (before == null) continue;
+      _recomputePhotoDerivedFlags(pid);
+      final after = _photos[pid];
+      if (after != null && !_photoRecordEquals(before, after)) {
+        didMutate = true;
+        affectedPhotoIds.add(pid);
+      }
+    }
+
+    // ==================== 9. 合并交换日记、回执与莫兰迪高亮 ====================
+    final rejectedDiaryIds = <String>{};
+    final rawDiaryLayers = snapshot['diaryLayers'];
+    if (rawDiaryLayers is Map) {
+      for (final e in rawDiaryLayers.entries) {
+        final eid = e.key.toString().trim();
+        final layer = SpaceIsolationLayer.fromStorage(e.value?.toString());
+        if (layer != SpaceIsolationLayer.shared) {
+          rejectedDiaryIds.add(eid);
+        }
+      }
+    }
+
+    final incomingDiarySlots =
+        <String, Map<String, _DiaryMemberHighlightSlot>>{};
+    final rawDiaryMemberSlots = snapshot['diaryHighlightMemberSlots'];
+    if (rawDiaryMemberSlots is Map) {
+      for (final e in rawDiaryMemberSlots.entries) {
+        final eid = e.key.toString().trim();
+        if (eid.isEmpty ||
+            rejectedDiaryIds.contains(eid) ||
+            e.value is! Map) {
+          continue;
+        }
+        final inner = <String, _DiaryMemberHighlightSlot>{};
+        for (final me in (e.value as Map).entries) {
+          final mKey = me.key.toString().trim();
+          final slot = _DiaryMemberHighlightSlot.tryFromJson(
+            me.value,
+            fallbackMemberId: mKey,
+          );
+          if (slot == null || isClockRevoked(slot.hlc)) continue;
+          if (slot.memberId != '_legacy' && !isAllowedMember(slot.memberId)) {
+            continue;
+          }
+          inner[mKey] = slot;
+        }
+        if (inner.isNotEmpty) {
+          incomingDiarySlots[eid] = inner;
+        }
+      }
+    }
+
+    final rawDiaries = snapshot['diaryById'];
+    if (rawDiaries is Map) {
+      for (final e in rawDiaries.entries) {
+        final keyId = e.key.toString().trim();
+        if (e.value is! Map) continue;
+        ExchangeDiaryEntry incoming;
+        try {
+          incoming = ExchangeDiaryEntry.fromJson(
+            Map<String, dynamic>.from(e.value as Map),
+          );
+        } catch (_) {
+          if (keyId.isNotEmpty) rejectedDiaryIds.add(keyId);
+          continue;
+        }
+        final entryId = incoming.entryId.isNotEmpty ? incoming.entryId : keyId;
+        if (entryId.isEmpty ||
+            rejectedDiaryIds.contains(entryId) ||
+            !isAllowedMember(incoming.authorMemberId) ||
+            isRevokedDev(incoming.authorDeviceId) ||
+            !_isSafeDiaryEntry(incoming)) {
+          rejectedDiaryIds.add(entryId);
+          continue;
+        }
+        final localLayer = _diaryLayers[entryId];
+        if (localLayer != null && localLayer != SpaceIsolationLayer.shared) {
+          rejectedDiaryIds.add(entryId);
+          continue;
+        }
+        if (incoming.photoId.isNotEmpty &&
+            rejectedIncomingPhotoIds.contains(incoming.photoId)) {
+          rejectedDiaryIds.add(entryId);
+          continue;
+        }
+        final canonicalPhotoId = incoming.photoId.isNotEmpty
+            ? (incomingToCanonicalPhotoId[incoming.photoId] ??
+                  resolveCanonicalPhotoId(incoming.photoId))
+            : '';
+        if (canonicalPhotoId.isNotEmpty) {
+          final linkedPhoto = _photos[canonicalPhotoId];
+          if (linkedPhoto != null) {
+            if (linkedPhoto.layer != SpaceIsolationLayer.shared) {
+              rejectedDiaryIds.add(entryId);
+              continue;
+            }
+            final linkedAlbum = _albums[linkedPhoto.albumId];
+            if (linkedAlbum != null &&
+                (linkedAlbum.layer != SpaceIsolationLayer.shared ||
+                    linkedAlbum.isSealedSurprise)) {
+              rejectedDiaryIds.add(entryId);
+              continue;
+            }
+          }
+        }
+
+        final existing = _diaryById[entryId];
+        if (existing == null) {
+          final pendingReceipts = _pendingDiaryReceipts.remove(entryId);
+          final mergedReads = <String, int>{...?pendingReceipts?.read};
+          final mergedListened = <String, int>{...?pendingReceipts?.listened};
+          for (final re in incoming.readReceipts.entries) {
+            if (!isAllowedMember(re.key)) continue;
+            final prev = mergedReads[re.key] ?? 0;
+            if (re.value > prev) mergedReads[re.key] = re.value;
+          }
+          for (final le in incoming.listenedReceipts.entries) {
+            if (!isAllowedMember(le.key)) continue;
+            final prev = mergedListened[le.key] ?? 0;
+            if (le.value > prev) mergedListened[le.key] = le.value;
+          }
+
+          final pendingHl = _pendingDiaryHighlights.remove(entryId);
+          final mergedSlots = <String, _DiaryMemberHighlightSlot>{
+            ...?pendingHl?.memberSlots,
+          };
+          final remoteSlots = incomingDiarySlots[entryId];
+          if (remoteSlots != null) {
+            for (final se in remoteSlots.entries) {
+              final cur = mergedSlots[se.key];
+              if (cur == null || se.value.hlc > cur.hlc) {
+                mergedSlots[se.key] = se.value;
+              }
+            }
+          }
+          if (mergedSlots.isEmpty && incoming.highlights.isNotEmpty) {
+            final parsedHlc = tryParseHlc(
+              incoming.highlightsHlcRaw.isNotEmpty
+                  ? incoming.highlightsHlcRaw
+                  : null,
+            );
+            final seedHlc =
+                parsedHlc ??
+                HlcTimestamp(
+                  physicalMs: incoming.highlightsUpdatedAtMs,
+                  logicalCounter: 0,
+                  deviceId: incoming.authorDeviceId.isNotEmpty
+                      ? incoming.authorDeviceId
+                      : 'legacy',
+                );
+            if (!isClockRevoked(seedHlc)) {
+              mergedSlots['_legacy'] = _DiaryMemberHighlightSlot(
+                memberId: '_legacy',
+                spans: incoming.highlights,
+                hlc: seedHlc,
+              );
+            }
+          }
+
+          var resolvedSpans = const <TextHighlightSpan>[];
+          var resolvedUpdatedMs = 0;
+          var resolvedHlcRaw = '';
+          if (mergedSlots.isNotEmpty) {
+            _diaryHighlightMemberSlots[entryId] = mergedSlots;
+            final computed = _computeMergedDiaryHighlights(
+              mergedSlots,
+              text: incoming.text,
+            );
+            resolvedSpans = computed.spans;
+            resolvedUpdatedMs = computed.latestHlc.physicalMs;
+            resolvedHlcRaw = computed.latestHlc.serialize();
+            _diaryHighlightClocks[entryId] = computed.latestHlc;
+          }
+
+          final validVoiceSha = _isValidSha256Hex64(incoming.voiceCipherSha256)
+              ? incoming.voiceCipherSha256
+              : '';
+          _diaryLayers[entryId] = SpaceIsolationLayer.shared;
+          _diaryById[entryId] = ExchangeDiaryEntry(
+            entryId: entryId,
+            photoId: canonicalPhotoId,
+            authorMemberId: incoming.authorMemberId,
+            authorDeviceId: incoming.authorDeviceId,
+            createdAtMs: incoming.createdAtMs,
+            text: incoming.text,
+            voiceBlobHash: incoming.voiceBlobHash,
+            voiceCipherSha256: validVoiceSha,
+            voiceDurationMs: incoming.voiceDurationMs,
+            waveformBars: incoming.waveformBars,
+            readReceipts: Map<String, int>.unmodifiable(mergedReads),
+            listenedReceipts: Map<String, int>.unmodifiable(mergedListened),
+            highlights: resolvedSpans,
+            highlightsUpdatedAtMs: resolvedUpdatedMs,
+            highlightsHlcRaw: resolvedHlcRaw,
+          );
+          didMutate = true;
+          affectedDiaryIds.add(entryId);
+        } else {
+          // 既有不可变日记：绝不覆写正文与语音，只合入回执、缺失语音哈希与莫兰迪高亮槽位。
+          var diaryChanged = false;
+          final nextReads = Map<String, int>.from(existing.readReceipts);
+          for (final re in incoming.readReceipts.entries) {
+            if (!isAllowedMember(re.key)) continue;
+            final prev = nextReads[re.key] ?? 0;
+            if (re.value > prev) {
+              nextReads[re.key] = re.value;
+              diaryChanged = true;
+            }
+          }
+          final nextListened = Map<String, int>.from(existing.listenedReceipts);
+          for (final le in incoming.listenedReceipts.entries) {
+            if (!isAllowedMember(le.key)) continue;
+            final prev = nextListened[le.key] ?? 0;
+            if (le.value > prev) {
+              nextListened[le.key] = le.value;
+              diaryChanged = true;
+            }
+          }
+          var nextVoiceSha = existing.voiceCipherSha256;
+          if (nextVoiceSha.isEmpty &&
+              _isValidSha256Hex64(incoming.voiceCipherSha256)) {
+            nextVoiceSha = incoming.voiceCipherSha256;
+            diaryChanged = true;
+          }
+
+          var nextHighlights = existing.highlights;
+          var nextHlUpdatedMs = existing.highlightsUpdatedAtMs;
+          var nextHlHlcRaw = existing.highlightsHlcRaw;
+          final remoteSlots = incomingDiarySlots[entryId];
+          if (remoteSlots != null && remoteSlots.isNotEmpty) {
+            final localSlots = _diaryHighlightMemberSlots.putIfAbsent(
+              entryId,
+              () => <String, _DiaryMemberHighlightSlot>{},
+            );
+            var slotChanged = false;
+            for (final se in remoteSlots.entries) {
+              final cur = localSlots[se.key];
+              if (!isFromSelf && cleanMy.isNotEmpty && se.key == cleanMy) {
+                if (cur != null) continue;
+                localSlots[se.key] = se.value;
+                slotChanged = true;
+                continue;
+              }
+              if (cur == null || se.value.hlc > cur.hlc) {
+                localSlots[se.key] = se.value;
+                slotChanged = true;
+              }
+            }
+            if (slotChanged) {
+              final computed = _computeMergedDiaryHighlights(
+                localSlots,
+                text: existing.text,
+              );
+              _diaryHighlightClocks[entryId] = computed.latestHlc;
+              nextHighlights = computed.spans;
+              nextHlUpdatedMs = computed.latestHlc.physicalMs;
+              nextHlHlcRaw = computed.latestHlc.serialize();
+              diaryChanged = true;
+            }
+          }
+
+          if (diaryChanged) {
+            _diaryById[entryId] = existing.copyWith(
+              voiceCipherSha256: nextVoiceSha,
+              readReceipts: nextReads,
+              listenedReceipts: nextListened,
+              highlights: nextHighlights,
+              highlightsUpdatedAtMs: nextHlUpdatedMs,
+              highlightsHlcRaw: nextHlHlcRaw,
+            );
+            didMutate = true;
+            affectedDiaryIds.add(entryId);
+          }
+        }
+      }
+    }
+
+    final rawPendingReceipts = snapshot['pendingDiaryReceipts'];
+    if (rawPendingReceipts is Map) {
+      for (final e in rawPendingReceipts.entries) {
+        final eid = e.key.toString().trim();
+        if (eid.isEmpty ||
+            rejectedDiaryIds.contains(eid) ||
+            !_isSafeText(eid, 'diary.entryId') ||
+            e.value is! Map) {
+          continue;
+        }
+        final localLayer = _diaryLayers[eid];
+        if (localLayer != null && localLayer != SpaceIsolationLayer.shared) {
+          continue;
+        }
+        final parsed = _PendingDiaryReceipts.fromJson(
+          Map<String, dynamic>.from(e.value as Map),
+        );
+        final existingDiary = _diaryById[eid];
+        if (existingDiary != null) {
+          var changed = false;
+          final nextReads = Map<String, int>.from(existingDiary.readReceipts);
+          final nextListened = Map<String, int>.from(
+            existingDiary.listenedReceipts,
+          );
+          for (final re in parsed.read.entries) {
+            if (!isAllowedMember(re.key)) continue;
+            if (re.value > (nextReads[re.key] ?? 0)) {
+              nextReads[re.key] = re.value;
+              changed = true;
+            }
+          }
+          for (final le in parsed.listened.entries) {
+            if (!isAllowedMember(le.key)) continue;
+            if (le.value > (nextListened[le.key] ?? 0)) {
+              nextListened[le.key] = le.value;
+              changed = true;
+            }
+          }
+          if (changed) {
+            _diaryById[eid] = existingDiary.copyWith(
+              readReceipts: nextReads,
+              listenedReceipts: nextListened,
+            );
+            didMutate = true;
+            affectedDiaryIds.add(eid);
+          }
+        } else {
+          final target = _pendingDiaryReceipts.putIfAbsent(
+            eid,
+            _PendingDiaryReceipts.new,
+          );
+          var changed = false;
+          for (final re in parsed.read.entries) {
+            if (!isAllowedMember(re.key)) continue;
+            if (re.value > (target.read[re.key] ?? 0)) {
+              target.read[re.key] = re.value;
+              changed = true;
+            }
+          }
+          for (final le in parsed.listened.entries) {
+            if (!isAllowedMember(le.key)) continue;
+            if (le.value > (target.listened[le.key] ?? 0)) {
+              target.listened[le.key] = le.value;
+              changed = true;
+            }
+          }
+          if (changed) {
+            didMutate = true;
+          } else if (target.read.isEmpty && target.listened.isEmpty) {
+            _pendingDiaryReceipts.remove(eid);
+          }
+        }
+      }
+    }
+
+    final rawPendingHighlights = snapshot['pendingDiaryHighlights'];
+    if (rawPendingHighlights is Map) {
+      for (final e in rawPendingHighlights.entries) {
+        final eid = e.key.toString().trim();
+        if (eid.isEmpty ||
+            rejectedDiaryIds.contains(eid) ||
+            !_isSafeText(eid, 'diary.entryId')) {
+          continue;
+        }
+        final localLayer = _diaryLayers[eid];
+        if (localLayer != null && localLayer != SpaceIsolationLayer.shared) {
+          continue;
+        }
+        final parsed = _PendingDiaryHighlightSlot.tryFromJson(e.value);
+        if (parsed == null) continue;
+        final validSlots = <String, _DiaryMemberHighlightSlot>{};
+        for (final se in parsed.memberSlots.entries) {
+          if (isClockRevoked(se.value.hlc)) continue;
+          if (se.value.memberId != '_legacy' &&
+              !isAllowedMember(se.value.memberId)) {
+            continue;
+          }
+          validSlots[se.key] = se.value;
+        }
+        if (validSlots.isEmpty) continue;
+
+        final existingDiary = _diaryById[eid];
+        if (existingDiary != null) {
+          final localSlots = _diaryHighlightMemberSlots.putIfAbsent(
+            eid,
+            () => <String, _DiaryMemberHighlightSlot>{},
+          );
+          var changed = false;
+          for (final se in validSlots.entries) {
+            final cur = localSlots[se.key];
+            if (!isFromSelf && cleanMy.isNotEmpty && se.key == cleanMy) {
+              if (cur != null) continue;
+              localSlots[se.key] = se.value;
+              changed = true;
+              continue;
+            }
+            if (cur == null || se.value.hlc > cur.hlc) {
+              localSlots[se.key] = se.value;
+              changed = true;
+            }
+          }
+          if (changed) {
+            final computed = _computeMergedDiaryHighlights(
+              localSlots,
+              text: existingDiary.text,
+            );
+            _diaryHighlightClocks[eid] = computed.latestHlc;
+            _diaryById[eid] = existingDiary.copyWith(
+              highlights: computed.spans,
+              highlightsUpdatedAtMs: computed.latestHlc.physicalMs,
+              highlightsHlcRaw: computed.latestHlc.serialize(),
+            );
+            didMutate = true;
+            affectedDiaryIds.add(eid);
+          }
+        } else {
+          _evictOldestPendingDiaryHighlightIfNeeded(eid);
+          final prevPending = _pendingDiaryHighlights[eid];
+          final nextSlots = Map<String, _DiaryMemberHighlightSlot>.from(
+            prevPending?.memberSlots ??
+                const <String, _DiaryMemberHighlightSlot>{},
+          );
+          var changed = false;
+          for (final se in validSlots.entries) {
+            final cur = nextSlots[se.key];
+            if (!isFromSelf && cleanMy.isNotEmpty && se.key == cleanMy) {
+              if (cur != null) continue;
+              nextSlots[se.key] = se.value;
+              changed = true;
+              continue;
+            }
+            if (cur == null || se.value.hlc > cur.hlc) {
+              nextSlots[se.key] = se.value;
+              changed = true;
+            }
+          }
+          if (changed) {
+            final computed = _computeMergedDiaryHighlights(nextSlots);
+            _pendingDiaryHighlights[eid] = _PendingDiaryHighlightSlot(
+              memberSlots: nextSlots,
+              latestHlc: computed.latestHlc,
+            );
+            _diaryHighlightClocks[eid] = computed.latestHlc;
+            didMutate = true;
+          }
+        }
+      }
+    }
+
+    // ==================== 10. 合并照片角落图钉（含删除墓碑 + 本人署名防篡改） ====================
+    final incomingPinClocks = <String, HlcTimestamp>{};
+    final rawPinClocks = snapshot['pinNoteClocks'];
+    if (rawPinClocks is Map) {
+      for (final e in rawPinClocks.entries) {
+        final clock = tryParseHlc(e.value);
+        if (clock != null) {
+          incomingPinClocks[e.key.toString().trim()] = clock;
+        }
+      }
+    }
+
+    final rawPins = snapshot['pinNotes'];
+    if (rawPins is Map) {
+      for (final e in rawPins.entries) {
+        final keyId = e.key.toString().trim();
+        if (e.value is! Map) continue;
+        PhotoPinNote incoming;
+        try {
+          incoming = PhotoPinNote.fromJson(
+            Map<String, dynamic>.from(e.value as Map),
+          );
+        } catch (_) {
+          continue;
+        }
+        final noteId = incoming.noteId.isNotEmpty ? incoming.noteId : keyId;
+        if (noteId.isEmpty ||
+            !isAllowedMember(incoming.authorMemberId) ||
+            !_isSafePinNote(incoming)) {
+          continue;
+        }
+        final remoteClock = incomingPinClocks[noteId];
+        if (remoteClock != null && isClockRevoked(remoteClock)) continue;
+        if (rejectedIncomingPhotoIds.contains(incoming.photoId)) continue;
+        final canonicalPhotoId =
+            incomingToCanonicalPhotoId[incoming.photoId] ??
+            resolveCanonicalPhotoId(incoming.photoId);
+        final linkedPhoto = _photos[canonicalPhotoId];
+        if (linkedPhoto != null) {
+          if (linkedPhoto.layer != SpaceIsolationLayer.shared) continue;
+          final linkedAlbum = _albums[linkedPhoto.albumId];
+          if (linkedAlbum != null &&
+              (linkedAlbum.layer != SpaceIsolationLayer.shared ||
+                  linkedAlbum.isSealedSurprise)) {
+            continue;
+          }
+        }
+
+        final incomingReaders = incoming.readByMemberIds
+            .where(isAllowedMember)
+            .toSet();
+        final existing = _pinNotes[noteId];
+        final localClock = _pinNoteClocks[noteId];
+
+        // 严防跨作者覆盖同一 noteId 正文，仅放行已阅并集。
+        if (existing != null &&
+            existing.authorMemberId.isNotEmpty &&
+            existing.authorMemberId != incoming.authorMemberId) {
+          final mergedReaders = <String>{
+            ...existing.readByMemberIds,
+            ...incomingReaders,
+          };
+          if (mergedReaders.length > existing.readByMemberIds.length) {
+            _pinNotes[noteId] = existing.copyWith(
+              readByMemberIds: mergedReaders,
+            );
+            didMutate = true;
+            affectedPhotoIds.add(canonicalPhotoId);
+          }
+          continue;
+        }
+
+        // 单成员归属槽位防篡改：来自伴侣的本人署名图钉，本地已有时绝不覆写，仅合并已阅回执；本地缺失时允许冷启回填。
+        if (!isFromSelf &&
+            cleanMy.isNotEmpty &&
+            incoming.authorMemberId == cleanMy) {
+          if (existing != null) {
+            final mergedReaders = <String>{
+              ...existing.readByMemberIds,
+              ...incomingReaders,
+            };
+            if (mergedReaders.length > existing.readByMemberIds.length) {
+              _pinNotes[noteId] = existing.copyWith(
+                readByMemberIds: mergedReaders,
+              );
+              didMutate = true;
+              affectedPhotoIds.add(canonicalPhotoId);
+            }
+            continue;
+          }
+          if (!incoming.isDeleted &&
+              _activePinNoteCountForPhoto(canonicalPhotoId) >=
+                  maxPinNotesPerPhoto) {
+            continue;
+          }
+          _pinNotes[noteId] = PhotoPinNote(
+            noteId: noteId,
+            photoId: canonicalPhotoId,
+            authorMemberId: incoming.authorMemberId,
+            normalizedX: incoming.clampedX,
+            normalizedY: incoming.clampedY,
+            text: incoming.text,
+            createdAtMs: incoming.createdAtMs,
+            updatedAtMs: incoming.updatedAtMs,
+            colorTag: incoming.colorTag,
+            isDeleted: incoming.isDeleted,
+            readByMemberIds: Set<String>.unmodifiable(incomingReaders),
+          );
+          if (remoteClock != null) {
+            _pinNoteClocks[noteId] = remoteClock;
+          }
+          didMutate = true;
+          affectedPhotoIds.add(canonicalPhotoId);
+          continue;
+        }
+
+        if (existing == null) {
+          if (!incoming.isDeleted &&
+              _activePinNoteCountForPhoto(canonicalPhotoId) >=
+                  maxPinNotesPerPhoto) {
+            continue;
+          }
+          _pinNotes[noteId] = PhotoPinNote(
+            noteId: noteId,
+            photoId: canonicalPhotoId,
+            authorMemberId: incoming.authorMemberId,
+            normalizedX: incoming.clampedX,
+            normalizedY: incoming.clampedY,
+            text: incoming.text,
+            createdAtMs: incoming.createdAtMs,
+            updatedAtMs: incoming.updatedAtMs,
+            colorTag: incoming.colorTag,
+            isDeleted: incoming.isDeleted,
+            readByMemberIds: Set<String>.unmodifiable(incomingReaders),
+          );
+          if (remoteClock != null) {
+            _pinNoteClocks[noteId] = remoteClock;
+          }
+          didMutate = true;
+          affectedPhotoIds.add(canonicalPhotoId);
+        } else {
+          final mergedReaders = <String>{
+            ...existing.readByMemberIds,
+            ...incomingReaders,
+          };
+          final remoteWins = remoteClock != null
+              ? (localClock == null || remoteClock > localClock)
+              : (localClock == null &&
+                    incoming.updatedAtMs > existing.updatedAtMs);
+          if (remoteWins) {
+            if (existing.isDeleted &&
+                !incoming.isDeleted &&
+                _activePinNoteCountForPhoto(canonicalPhotoId) >=
+                    maxPinNotesPerPhoto) {
+              continue;
+            }
+            _pinNotes[noteId] = PhotoPinNote(
+              noteId: noteId,
+              photoId: canonicalPhotoId,
+              authorMemberId: existing.authorMemberId.isNotEmpty
+                  ? existing.authorMemberId
+                  : incoming.authorMemberId,
+              normalizedX: incoming.clampedX,
+              normalizedY: incoming.clampedY,
+              text: incoming.text,
+              createdAtMs: _minNonZero(existing.createdAtMs, incoming.createdAtMs),
+              updatedAtMs: incoming.updatedAtMs,
+              colorTag: incoming.colorTag,
+              isDeleted: incoming.isDeleted,
+              readByMemberIds: Set<String>.unmodifiable(mergedReaders),
+            );
+            if (remoteClock != null) {
+              _pinNoteClocks[noteId] = remoteClock;
+            }
+            didMutate = true;
+            affectedPhotoIds.add(canonicalPhotoId);
+          } else if (mergedReaders.length > existing.readByMemberIds.length) {
+            _pinNotes[noteId] = existing.copyWith(
+              readByMemberIds: mergedReaders,
+            );
+            didMutate = true;
+            affectedPhotoIds.add(canonicalPhotoId);
+          }
+        }
+      }
+    }
+
+    // ==================== 11. 合并百事志双视角感言（单成员归属槽位防篡改） ====================
+    final incomingBucketClocks = <String, Map<String, HlcTimestamp>>{};
+    final rawBucketClocks = snapshot['bucketNoteClocks'];
+    if (rawBucketClocks is Map) {
+      for (final e in rawBucketClocks.entries) {
+        if (e.value is! Map) continue;
+        final inner = <String, HlcTimestamp>{};
+        for (final be in (e.value as Map).entries) {
+          final mId = be.key.toString().trim();
+          final clock = tryParseHlc(be.value);
+          if (isAllowedMember(mId) && clock != null && !isClockRevoked(clock)) {
+            inner[mId] = clock;
+          }
+        }
+        incomingBucketClocks[e.key.toString().trim()] = inner;
+      }
+    }
+
+    final rawBuckets = snapshot['bucketRecords'];
+    if (rawBuckets is Map) {
+      for (final e in rawBuckets.entries) {
+        final keyId = e.key.toString().trim();
+        if (e.value is! Map) continue;
+        BucketDualPerspectiveRecord incoming;
+        try {
+          incoming = BucketDualPerspectiveRecord.fromJson(
+            Map<String, dynamic>.from(e.value as Map),
+          );
+        } catch (_) {
+          continue;
+        }
+        final bucketId = incoming.bucketItemId.isNotEmpty
+            ? incoming.bucketItemId
+            : keyId;
+        if (bucketId.isEmpty || !_isSafeText(bucketId, 'bucket.id')) continue;
+
+        final existing = _bucketRecords[bucketId];
+        final localClocks = _bucketNoteClocks[bucketId];
+        final remoteClocks = incomingBucketClocks[bucketId];
+
+        final nextNotes = Map<String, BucketMemberNote>.from(
+          existing?.notesByMember ?? const <String, BucketMemberNote>{},
+        );
+        final nextClocks = Map<String, HlcTimestamp>.from(
+          localClocks ?? const <String, HlcTimestamp>{},
+        );
+        var clocksChanged = false;
+
+        for (final ne in incoming.notesByMember.entries) {
+          final memberId = ne.key.trim();
+          final note = ne.value;
+          if (!isAllowedMember(memberId)) continue;
+          if (!_isSafeText(note.note, 'bucket.note') ||
+              !_isSafeText(note.moodTag, 'bucket.moodTag')) {
+            continue;
+          }
+          final rClock = remoteClocks?[memberId];
+          final lClock = nextClocks[memberId];
+          final lNote = nextNotes[memberId];
+
+          // 单成员归属槽位防篡改：来自伴侣时，本人感言仅在本地槽位完全不存在时允许冷启回填。
+          if (!isFromSelf && cleanMy.isNotEmpty && memberId == cleanMy) {
+            if (lNote != null || lClock != null) continue;
+            nextNotes[memberId] = note;
+            if (rClock != null) {
+              nextClocks[memberId] = rClock;
+              clocksChanged = true;
+            }
+            continue;
+          }
+
+          if (rClock != null) {
+            if (lClock == null || rClock > lClock) {
+              nextNotes[memberId] = note;
+              nextClocks[memberId] = rClock;
+              clocksChanged = true;
+            }
+          } else if (lClock == null &&
+              (lNote == null || note.updatedAtMs > lNote.updatedAtMs)) {
+            nextNotes[memberId] = note;
+          }
+        }
+
+        if (remoteClocks != null) {
+          for (final ce in remoteClocks.entries) {
+            final memberId = ce.key;
+            if (!isAllowedMember(memberId)) continue;
+            if (!isFromSelf && cleanMy.isNotEmpty && memberId == cleanMy) {
+              if (nextClocks.containsKey(memberId) ||
+                  nextNotes.containsKey(memberId)) {
+                continue;
+              }
+            }
+            final cur = nextClocks[memberId];
+            if (cur == null || ce.value > cur) {
+              nextClocks[memberId] = ce.value;
+              clocksChanged = true;
+            }
+          }
+        }
+
+        final nextCompleted = <String>{
+          ...?existing?.completedByMemberIds,
+          for (final m in incoming.completedByMemberIds)
+            if (isAllowedMember(m)) m,
+        };
+        final nextLinked = <String>{...?existing?.linkedPhotoIds};
+        for (final rawPid in incoming.linkedPhotoIds) {
+          if (rejectedIncomingPhotoIds.contains(rawPid) ||
+              !_isSafeText(rawPid, 'bucket.linkedPhotoId')) {
+            continue;
+          }
+          final cp =
+              incomingToCanonicalPhotoId[rawPid] ??
+              resolveCanonicalPhotoId(rawPid);
+          final linkedPhoto = _photos[cp];
+          if (linkedPhoto != null &&
+              linkedPhoto.layer != SpaceIsolationLayer.shared) {
+            continue;
+          }
+          if (cp.isNotEmpty) nextLinked.add(cp);
+        }
+
+        int? mergedCompletedAt = existing?.completedAtMs;
+        final incAt = incoming.completedAtMs;
+        if (incAt != null && incAt > 0) {
+          if (mergedCompletedAt == null || incAt < mergedCompletedAt) {
+            mergedCompletedAt = incAt;
+          }
+        }
+
+        final mergedBucket = BucketDualPerspectiveRecord(
+          bucketItemId: bucketId,
+          completedByMemberIds: Set<String>.unmodifiable(nextCompleted),
+          completedAtMs: mergedCompletedAt,
+          notesByMember: Map<String, BucketMemberNote>.unmodifiable(nextNotes),
+          linkedPhotoIds: Set<String>.unmodifiable(nextLinked),
+        );
+
+        final isEmptyNew =
+            existing == null &&
+            mergedBucket.completedByMemberIds.isEmpty &&
+            mergedBucket.notesByMember.isEmpty &&
+            mergedBucket.linkedPhotoIds.isEmpty;
+        if (isEmptyNew) continue;
+
+        if (existing == null ||
+            clocksChanged ||
+            !_bucketRecordEquals(existing, mergedBucket)) {
+          _bucketRecords[bucketId] = mergedBucket;
+          if (nextClocks.isNotEmpty) {
+            _bucketNoteClocks[bucketId] = nextClocks;
+          }
+          didMutate = true;
+          affectedBucketIds.add(bucketId);
+        }
+      }
+    }
+
+    // ==================== 12. 合并远程火漆时间胶囊（保留密文，单调拆封） ====================
+    final rawCapsules = snapshot['capsules'];
+    if (rawCapsules is Map) {
+      for (final e in rawCapsules.entries) {
+        final keyId = e.key.toString().trim();
+        if (e.value is! Map) continue;
+        RemoteTimeCapsuleNotice incoming;
+        try {
+          incoming = RemoteTimeCapsuleNotice.fromJson(
+            Map<String, dynamic>.from(e.value as Map),
+          );
+        } catch (_) {
+          continue;
+        }
+        final capsuleId = incoming.capsuleId.isNotEmpty
+            ? incoming.capsuleId
+            : keyId;
+        if (capsuleId.isEmpty || !_isSafeCapsule(incoming)) continue;
+        if (incoming.senderMemberId.isNotEmpty &&
+            !isAllowedMember(incoming.senderMemberId)) {
+          continue;
+        }
+        if (incoming.openedByMemberId != null &&
+            incoming.openedByMemberId!.isNotEmpty &&
+            !isAllowedMember(incoming.openedByMemberId!)) {
+          continue;
+        }
+
+        final existing = _capsules[capsuleId];
+        if (existing == null) {
+          _capsules[capsuleId] = incoming;
+          didMutate = true;
+          affectedCapsuleIds.add(capsuleId);
+        } else {
+          final nextOpened = existing.isOpened || incoming.isOpened;
+          int? nextOpenedAt = existing.openedAtMs;
+          if (incoming.openedAtMs != null) {
+            if (nextOpenedAt == null || incoming.openedAtMs! < nextOpenedAt) {
+              nextOpenedAt = incoming.openedAtMs;
+            }
+          }
+          final nextOpenedBy =
+              (existing.openedByMemberId != null &&
+                  existing.openedByMemberId!.isNotEmpty)
+              ? existing.openedByMemberId
+              : incoming.openedByMemberId;
+          final nextSender = existing.senderMemberId.isNotEmpty
+              ? existing.senderMemberId
+              : incoming.senderMemberId;
+          final nextTitle = existing.title.isNotEmpty
+              ? existing.title
+              : incoming.title;
+          final nextUnlockAt = existing.unlockAtMs > 0
+              ? existing.unlockAtMs
+              : incoming.unlockAtMs;
+          final nextCreatedAt = _minNonZero(
+            existing.createdAtMs,
+            incoming.createdAtMs,
+          );
+          final nextCipher = existing.sealedCiphertextB64.isNotEmpty
+              ? existing.sealedCiphertextB64
+              : incoming.sealedCiphertextB64;
+
+          final changed =
+              nextOpened != existing.isOpened ||
+              nextOpenedAt != existing.openedAtMs ||
+              nextOpenedBy != existing.openedByMemberId ||
+              nextSender != existing.senderMemberId ||
+              nextTitle != existing.title ||
+              nextUnlockAt != existing.unlockAtMs ||
+              nextCreatedAt != existing.createdAtMs ||
+              nextCipher != existing.sealedCiphertextB64;
+          if (changed) {
+            _capsules[capsuleId] = RemoteTimeCapsuleNotice(
+              capsuleId: capsuleId,
+              senderMemberId: nextSender,
+              title: nextTitle,
+              unlockAtMs: nextUnlockAt,
+              createdAtMs: nextCreatedAt,
+              sealedCiphertextB64: nextCipher,
+              isOpened: nextOpened,
+              openedAtMs: nextOpenedAt,
+              openedByMemberId: nextOpenedBy,
+            );
+            didMutate = true;
+            affectedCapsuleIds.add(capsuleId);
+          }
+        }
+      }
+    }
+
+    // ==================== 13. 合并背靠背默契挑图会话 ====================
+    final incomingTriageClocks = <String, Map<String, HlcTimestamp>>{};
+    final rawTriageClocks = snapshot['coTriageVoteClocks'];
+    if (rawTriageClocks is Map) {
+      for (final e in rawTriageClocks.entries) {
+        if (e.value is! Map) continue;
+        final inner = <String, HlcTimestamp>{};
+        for (final ve in (e.value as Map).entries) {
+          final clock = tryParseHlc(ve.value);
+          if (clock != null && !isClockRevoked(clock)) {
+            inner[ve.key.toString().trim()] = clock;
+          }
+        }
+        incomingTriageClocks[e.key.toString().trim()] = inner;
+      }
+    }
+
+    final rawTriages = snapshot['coTriageSessions'];
+    if (rawTriages is Map) {
+      for (final e in rawTriages.entries) {
+        final keyId = e.key.toString().trim();
+        if (e.value is! Map) continue;
+        CoTriageSession incoming;
+        try {
+          incoming = CoTriageSession.fromJson(
+            Map<String, dynamic>.from(e.value as Map),
+          );
+        } catch (_) {
+          continue;
+        }
+        final sid = incoming.sessionId.isNotEmpty ? incoming.sessionId : keyId;
+        if (sid.isEmpty ||
+            !_isSafeCoTriageSession(incoming) ||
+            (incoming.createdByMemberId.isNotEmpty &&
+                !isAllowedMember(incoming.createdByMemberId)) ||
+            rejectedAlbumIds.contains(incoming.albumId)) {
+          continue;
+        }
+        final albumMeta = _albums[incoming.albumId];
+        if (albumMeta != null &&
+            (albumMeta.layer != SpaceIsolationLayer.shared ||
+                albumMeta.isSealedSurprise)) {
+          continue;
+        }
+
+        final existing = _coTriageSessions[sid];
+        final localClocks = _coTriageVoteClocks[sid];
+        final remoteClocks = incomingTriageClocks[sid];
+        final nextClocks = Map<String, HlcTimestamp>.from(
+          localClocks ?? const <String, HlcTimestamp>{},
+        );
+
+        final mergedPhotoIdSet = <String>{...?existing?.photoIds};
+        for (final rawPid in incoming.photoIds) {
+          if (rejectedIncomingPhotoIds.contains(rawPid)) continue;
+          final cp =
+              incomingToCanonicalPhotoId[rawPid] ??
+              resolveCanonicalPhotoId(rawPid);
+          final lp = _photos[cp];
+          if (lp != null && lp.layer != SpaceIsolationLayer.shared) continue;
+          if (cp.isNotEmpty) mergedPhotoIdSet.add(cp);
+        }
+
+        final nextVotes = <String, Map<String, CoTriageVote>>{
+          if (existing != null)
+            for (final ve in existing.votes.entries)
+              ve.key: Map<String, CoTriageVote>.from(ve.value),
+        };
+        var votesOrClocksChanged = false;
+
+        for (final ve in incoming.votes.entries) {
+          final rawPid = ve.key;
+          if (rejectedIncomingPhotoIds.contains(rawPid)) continue;
+          final cp =
+              incomingToCanonicalPhotoId[rawPid] ??
+              resolveCanonicalPhotoId(rawPid);
+          final lp = _photos[cp];
+          if (lp != null && lp.layer != SpaceIsolationLayer.shared) continue;
+          if (cp.isEmpty) continue;
+          for (final mv in ve.value.entries) {
+            final memberId = mv.key.trim();
+            if (!isAllowedMember(memberId)) continue;
+            final slotKey = '$cp|$memberId';
+            final rawSlotKey = '$rawPid|$memberId';
+            final rClock = remoteClocks?[rawSlotKey] ?? remoteClocks?[slotKey];
+            final lClock = nextClocks[slotKey];
+            final curVote = nextVotes[cp]?[memberId];
+            if (!isFromSelf && cleanMy.isNotEmpty && memberId == cleanMy) {
+              if (curVote != null || lClock != null) continue;
+            }
+            if (rClock != null) {
+              if (lClock == null || rClock > lClock) {
+                nextVotes.putIfAbsent(
+                  cp,
+                  () => <String, CoTriageVote>{},
+                )[memberId] = mv.value;
+                nextClocks[slotKey] = rClock;
+                mergedPhotoIdSet.add(cp);
+                votesOrClocksChanged = true;
+              }
+            } else if (lClock == null && curVote == null) {
+              nextVotes.putIfAbsent(
+                cp,
+                () => <String, CoTriageVote>{},
+              )[memberId] = mv.value;
+              mergedPhotoIdSet.add(cp);
+              votesOrClocksChanged = true;
+            }
+          }
+        }
+
+        final sortedPhotoIds = mergedPhotoIdSet.toList()..sort();
+        int? mergedClosedAt = existing?.closedAtMs;
+        if (incoming.closedAtMs != null) {
+          if (mergedClosedAt == null || incoming.closedAtMs! > mergedClosedAt) {
+            mergedClosedAt = incoming.closedAtMs;
+          }
+        }
+
+        final mergedSession = CoTriageSession(
+          sessionId: sid,
+          albumId: existing?.albumId.isNotEmpty == true
+              ? existing!.albumId
+              : incoming.albumId,
+          photoIds: List<String>.unmodifiable(sortedPhotoIds),
+          createdByMemberId: existing?.createdByMemberId.isNotEmpty == true
+              ? existing!.createdByMemberId
+              : incoming.createdByMemberId,
+          createdAtMs: _minNonZero(
+            existing?.createdAtMs ?? 0,
+            incoming.createdAtMs,
+          ),
+          closedAtMs: mergedClosedAt,
+          revealOnlyWhenBothVoted:
+              existing?.revealOnlyWhenBothVoted ??
+              incoming.revealOnlyWhenBothVoted,
+          votes: Map<String, Map<String, CoTriageVote>>.unmodifiable(
+            nextVotes.map(
+              (k, v) => MapEntry<String, Map<String, CoTriageVote>>(
+                k,
+                Map<String, CoTriageVote>.unmodifiable(v),
+              ),
+            ),
+          ),
+        );
+
+        if (existing == null ||
+            votesOrClocksChanged ||
+            !_coTriageSessionEquals(existing, mergedSession)) {
+          _coTriageSessions[sid] = mergedSession;
+          if (nextClocks.isNotEmpty) {
+            _coTriageVoteClocks[sid] = nextClocks;
+          }
+          didMutate = true;
+        }
+      }
+    }
+
+    // ==================== 14. 合并空间元信息、成员昵称与纪念日快照 ====================
+    final incomingSpaceFieldClocks = <String, HlcTimestamp>{};
+    final rawSpaceFieldClocks = snapshot['spaceMetaFieldClocks'];
+    if (rawSpaceFieldClocks is Map) {
+      for (final e in rawSpaceFieldClocks.entries) {
+        final key = e.key.toString().trim();
+        final clock = tryParseHlc(e.value);
+        if (key.isNotEmpty &&
+            clock != null &&
+            !isClockRevoked(clock) &&
+            _isSafeText(key, 'spaceMetaFieldClock')) {
+          incomingSpaceFieldClocks[key] = clock;
+        }
+      }
+    }
+
+    final rawDisplayNames = snapshot['memberDisplayNames'];
+    if (rawDisplayNames is Map) {
+      for (final e in rawDisplayNames.entries) {
+        final memberId = e.key.toString().trim();
+        final name = e.value?.toString().trim() ?? '';
+        if (!isAllowedMember(memberId) ||
+            name.isEmpty ||
+            !_isSafeText(name, 'memberDisplayName')) {
+          continue;
+        }
+        final clockKey = 'memberDisplayName:$memberId';
+        final rClock = incomingSpaceFieldClocks[clockKey];
+        final lClock = _spaceMetaFieldClocks[clockKey];
+        final lName = _memberDisplayNames[memberId];
+        if (!isFromSelf &&
+            cleanMy.isNotEmpty &&
+            memberId == cleanMy &&
+            lName != null &&
+            lName.isNotEmpty) {
+          continue;
+        }
+        final shouldWrite = rClock != null
+            ? (lClock == null || rClock > lClock)
+            : (lClock == null && (lName == null || lName.isEmpty));
+        if (shouldWrite) {
+          _memberDisplayNames[memberId] = name;
+          if (rClock != null) {
+            _spaceMetaFieldClocks[clockKey] = rClock;
+          }
+          didMutate = true;
+          spaceMetaUpdated = true;
+        }
+      }
+    }
+
+    var annivFieldClockAdvanced = false;
+    for (final e in incomingSpaceFieldClocks.entries) {
+      if (e.key.startsWith('memberDisplayName:')) continue;
+      final prev = _spaceMetaFieldClocks[e.key];
+      if (prev == null || e.value > prev) {
+        _spaceMetaFieldClocks[e.key] = e.value;
+        didMutate = true;
+        spaceMetaUpdated = true;
+        if (e.key == 'field:anniversaries' ||
+            e.key == 'field:primaryAnniversaryDate') {
+          annivFieldClockAdvanced = true;
+        }
+      }
+    }
+
+    final rawSpaceMetaClock = tryParseHlc(snapshot['spaceMetaClock']);
+    final validSpaceMetaClock =
+        rawSpaceMetaClock != null && !isClockRevoked(rawSpaceMetaClock)
+        ? rawSpaceMetaClock
+        : null;
+    final spaceMetaClockAdvanced =
+        validSpaceMetaClock != null &&
+        (_spaceMetaClock == null || validSpaceMetaClock > _spaceMetaClock!);
+
+    final rawAnnivs = snapshot['anniversariesSnapshot'];
+    List<Map<String, Object?>>? safeIncomingAnnivs;
+    if (rawAnnivs is List) {
+      final normalized = _normalizeAnniversariesList(rawAnnivs);
+      if (normalized != null &&
+          normalized.every((item) => _isSafeJsonObject(item, 'anniversary'))) {
+        safeIncomingAnnivs = normalized;
+      }
+    }
+    final rawPrimaryAnniv = snapshot['primaryAnniversaryDateSnapshot'];
+    final safeIncomingPrimary =
+        rawPrimaryAnniv is String &&
+            _isSafeText(rawPrimaryAnniv.trim(), 'primaryAnniversaryDate')
+        ? rawPrimaryAnniv.trim()
+        : null;
+
+    if (spaceMetaClockAdvanced) {
+      _spaceMetaClock = validSpaceMetaClock;
+      didMutate = true;
+      spaceMetaUpdated = true;
+    }
+
+    final shouldColdFillAnniv =
+        validSpaceMetaClock == null &&
+        _spaceMetaClock == null &&
+        _anniversariesSnapshot.isEmpty &&
+        _primaryAnniversaryDateSnapshot == null &&
+        ((safeIncomingAnnivs != null && safeIncomingAnnivs.isNotEmpty) ||
+            (safeIncomingPrimary != null && safeIncomingPrimary.isNotEmpty));
+
+    if (spaceMetaClockAdvanced || annivFieldClockAdvanced || shouldColdFillAnniv) {
+      var annivChanged = false;
+      if (safeIncomingAnnivs != null) {
+        _anniversariesSnapshot = safeIncomingAnnivs;
+        annivChanged = true;
+      }
+      if (safeIncomingPrimary != null) {
+        _primaryAnniversaryDateSnapshot = safeIncomingPrimary;
+        annivChanged = true;
+      }
+      if (annivChanged) {
+        anniversariesUpdated = true;
+        spaceMetaUpdated = true;
+        didMutate = true;
+      }
+    }
+
+    if (didMutate) {
+      _markStateMutated();
+    }
+
+    return FilteredSnapshotMergeResult(
+      didMutate: didMutate,
+      affectedAlbumIds: Set<String>.unmodifiable(affectedAlbumIds),
+      affectedPhotoIds: Set<String>.unmodifiable(affectedPhotoIds),
+      affectedDiaryIds: Set<String>.unmodifiable(affectedDiaryIds),
+      affectedHeartPhotoIds: Set<String>.unmodifiable(affectedHeartPhotoIds),
+      affectedBucketIds: Set<String>.unmodifiable(affectedBucketIds),
+      affectedCapsuleIds: Set<String>.unmodifiable(affectedCapsuleIds),
+      anniversariesUpdated: anniversariesUpdated,
+      spaceMetaUpdated: spaceMetaUpdated,
+      revokedDeviceIdsAdded: Set<String>.unmodifiable(revokedDeviceIdsAdded),
+    );
+  }
+
   /// 导入由 [exportSnapshot] 生成的状态快照。
   void importSnapshot(Map<String, Object?> snapshot) {
     _albums.clear();
@@ -1218,6 +3984,10 @@ class CoupleSyncMergeEngine {
     _photoOriginClocks.clear();
     _sha256ToCanonicalId.clear();
     _photoIdAliases.clear();
+    _invalidatedThumbBlobHashes.clear();
+    _invalidatedOriginalBlobHashes.clear();
+    _thumbBlobEpochs.clear();
+    _originalBlobEpochs.clear();
     _photoFieldClocks.clear();
     _photoFieldUndo.clear();
     _heartClocks.clear();
@@ -1247,6 +4017,8 @@ class CoupleSyncMergeEngine {
     _spaceMetaClock = null;
     _spaceMetaFieldClocks.clear();
     _memberDisplayNames.clear();
+    _anniversariesSnapshot = const <Map<String, Object?>>[];
+    _primaryAnniversaryDateSnapshot = null;
     _markStateMutated();
 
     final rawAlbums = snapshot['albums'];
@@ -1317,6 +4089,50 @@ class CoupleSyncMergeEngine {
             inner[fe.key.toString()] = HlcTimestamp.fromJson(fe.value);
           }
           _photoFieldClocks[e.key.toString()] = inner;
+        }
+      }
+    }
+
+    final rawThumbEpochs = snapshot['thumbBlobEpochs'];
+    if (rawThumbEpochs is Map) {
+      for (final e in rawThumbEpochs.entries) {
+        final pid = e.key.toString().trim();
+        final epoch = _parseNonNegativeInt(e.value);
+        if (pid.isNotEmpty && epoch > 0) {
+          _thumbBlobEpochs[pid] = epoch;
+        }
+      }
+    }
+
+    final rawOrigEpochs = snapshot['originalBlobEpochs'];
+    if (rawOrigEpochs is Map) {
+      for (final e in rawOrigEpochs.entries) {
+        final pid = e.key.toString().trim();
+        final epoch = _parseNonNegativeInt(e.value);
+        if (pid.isNotEmpty && epoch > 0) {
+          _originalBlobEpochs[pid] = epoch;
+        }
+      }
+    }
+
+    final rawInvalidThumb = snapshot['invalidatedThumbBlobHashes'];
+    if (rawInvalidThumb is Map) {
+      for (final e in rawInvalidThumb.entries) {
+        final pid = e.key.toString().trim();
+        final hashes = _parseStringOrStringList(e.value);
+        if (pid.isNotEmpty && hashes.isNotEmpty) {
+          _invalidatedThumbBlobHashes[pid] = hashes;
+        }
+      }
+    }
+
+    final rawInvalidOrig = snapshot['invalidatedOriginalBlobHashes'];
+    if (rawInvalidOrig is Map) {
+      for (final e in rawInvalidOrig.entries) {
+        final pid = e.key.toString().trim();
+        final hashes = _parseStringOrStringList(e.value);
+        if (pid.isNotEmpty && hashes.isNotEmpty) {
+          _invalidatedOriginalBlobHashes[pid] = hashes;
         }
       }
     }
@@ -1553,6 +4369,16 @@ class CoupleSyncMergeEngine {
         }
       }
     }
+    final parsedAnniversaries = _normalizeAnniversariesList(
+      snapshot['anniversariesSnapshot'],
+    );
+    if (parsedAnniversaries != null) {
+      _anniversariesSnapshot = parsedAnniversaries;
+    }
+    final rawPrimaryAnniv = snapshot['primaryAnniversaryDateSnapshot'];
+    if (rawPrimaryAnniv is String) {
+      _primaryAnniversaryDateSnapshot = rawPrimaryAnniv.trim();
+    }
     final rawUnknownOps = snapshot['preservedUnknownOps'];
     if (rawUnknownOps is Map) {
       for (final e in rawUnknownOps.entries) {
@@ -1670,6 +4496,7 @@ class CoupleSyncMergeEngine {
           _memberDisplayNames[memberScope] = incomingName;
         }
       }
+      _captureAnniversariesFromPayload(op.payload);
       return MergeApplyResult(
         opId: op.opId,
         outcome: MergeApplyOutcome.applied,
@@ -1684,11 +4511,29 @@ class CoupleSyncMergeEngine {
       );
     }
     _spaceMetaClock = op.hlc;
+    _captureAnniversariesFromPayload(op.payload);
     return MergeApplyResult(
       opId: op.opId,
       outcome: MergeApplyOutcome.applied,
       canonicalEntityId: op.entityId,
     );
+  }
+
+  void _captureAnniversariesFromPayload(Map<String, Object?> payload) {
+    if (payload.containsKey('anniversaries')) {
+      final normalized = _normalizeAnniversariesList(payload['anniversaries']);
+      if (normalized != null) {
+        _anniversariesSnapshot = normalized;
+      }
+    }
+    if (payload.containsKey('primaryAnniversaryDate')) {
+      final rawPrimary = payload['primaryAnniversaryDate'];
+      if (rawPrimary is String) {
+        _primaryAnniversaryDateSnapshot = rawPrimary.trim();
+      } else if (rawPrimary == null) {
+        _primaryAnniversaryDateSnapshot = null;
+      }
+    }
   }
 
   MergeApplyResult _preserveUnknownOp(SyncOp op) {
@@ -1809,6 +4654,15 @@ class CoupleSyncMergeEngine {
     );
     _albumClocks[albumId] = op.hlc;
 
+    // 重算归属该相册的全部照片派生状态（确保乱序到达的策展人守护锁立即拦截先到软删）。
+    final affectedIds = <String>[
+      for (final entry in _photos.entries)
+        if (entry.value.albumId == albumId) entry.key,
+    ];
+    for (final photoId in affectedIds) {
+      _recomputePhotoDerivedFlags(photoId);
+    }
+
     return MergeApplyResult(
       opId: op.opId,
       outcome: MergeApplyOutcome.applied,
@@ -1895,6 +4749,44 @@ class CoupleSyncMergeEngine {
     final incomingThumb = (op.payload['thumbBlobHash'] as String?)?.trim() ?? '';
     final incomingOrig =
         (op.payload['originalBlobHash'] as String?)?.trim() ?? '';
+    final incomingThumbEpoch = _parseNonNegativeInt(
+      op.payload['thumbBlobEpoch'],
+    );
+    final incomingOrigEpoch = _parseNonNegativeInt(
+      op.payload['originalBlobEpoch'],
+    );
+    final incomingInvalidThumb = _parseStringOrStringList(
+      op.payload['replacesThumbBlobHash'],
+    );
+    final incomingInvalidOrig = _parseStringOrStringList(
+      op.payload['replacesOriginalBlobHash'],
+    );
+
+    final mergedThumb = mergePhotoBlobHashReference(
+      existingHash: existing?.thumbBlobHash ?? '',
+      existingEpoch: _thumbBlobEpochs[canonicalId] ?? 0,
+      incomingHash: incomingThumb,
+      incomingEpoch: incomingThumbEpoch,
+      existingInvalidated:
+          _invalidatedThumbBlobHashes[canonicalId] ?? const <String>{},
+      incomingInvalidated: incomingInvalidThumb,
+    );
+    final mergedOrig = mergePhotoBlobHashReference(
+      existingHash: existing?.originalBlobHash ?? '',
+      existingEpoch: _originalBlobEpochs[canonicalId] ?? 0,
+      incomingHash: incomingOrig,
+      incomingEpoch: incomingOrigEpoch,
+      existingInvalidated:
+          _invalidatedOriginalBlobHashes[canonicalId] ?? const <String>{},
+      incomingInvalidated: incomingInvalidOrig,
+    );
+    _storePhotoBlobMeta(
+      canonicalId: canonicalId,
+      thumbEpoch: mergedThumb.epoch,
+      originalEpoch: mergedOrig.epoch,
+      invalidatedThumb: mergedThumb.invalidatedHashes,
+      invalidatedOriginal: mergedOrig.invalidatedHashes,
+    );
 
     final prevOrigin = _photoOriginClocks[canonicalId];
     final isEarlierOrigin = prevOrigin == null || op.hlc < prevOrigin;
@@ -1920,8 +4812,8 @@ class CoupleSyncMergeEngine {
             createdAtMs: incomingCreated,
             addedByMemberId: op.authorMemberId,
             layer: op.layer,
-            thumbBlobHash: incomingThumb,
-            originalBlobHash: incomingOrig,
+            thumbBlobHash: mergedThumb.hash,
+            originalBlobHash: mergedOrig.hash,
             fileSizeBytes: incomingSize,
             aliasPhotoIds: mergedAliases,
           )
@@ -1931,14 +4823,8 @@ class CoupleSyncMergeEngine {
             createdAtMs: _minNonZero(existing.createdAtMs, incomingCreated),
             addedByMemberId: resolvedAddedBy,
             layer: _mergeLayer(existing.layer, op.layer),
-            thumbBlobHash: _minNonEmptyString(
-              existing.thumbBlobHash,
-              incomingThumb,
-            ),
-            originalBlobHash: _minNonEmptyString(
-              existing.originalBlobHash,
-              incomingOrig,
-            ),
+            thumbBlobHash: mergedThumb.hash,
+            originalBlobHash: mergedOrig.hash,
             fileSizeBytes: incomingSize > existing.fileSizeBytes
                 ? incomingSize
                 : existing.fileSizeBytes,
@@ -2091,6 +4977,7 @@ class CoupleSyncMergeEngine {
       photoId: canonicalId,
       actorMemberId: op.authorMemberId,
       confirmedByBoth: confirmedByBoth,
+      fallbackAlbumId: (op.payload['albumId'] as String?)?.trim(),
     );
 
     if (decision == DeleteGuardDecision.blockedByCuratorGuard) {
@@ -3704,28 +6591,37 @@ class CoupleSyncMergeEngine {
 
     final trashSlot = _trashClocks[canonicalId];
     var effectiveTrashed = false;
+    var blockedByCurator = false;
     if (trashSlot != null && trashSlot.isTrashed) {
-      // 并发保护律与严格交换律：
-      // 1. 当前仍受双人挚爱或伴侣点赞保护时，单方软删不可生效；
-      // 2. 若伴侣在该单方软删之后更新了点赞态（hlc > trashSlot.hlc），则旧单方软删被永久中和，
-      //    防止先前被保护锁挡住的旧软删在后续取消点赞时“僵尸复活”拖图入回收站。
-      // 本规则仅依赖 LWW 寄存器 (_trashClocks, _heartClocks) 的最终值，对任意到达顺序 100% 交换收敛。
-      final blockedByMutual = protectMutualFavorites && likes.length >= 2;
-      final blockedByPartner =
-          protectPartnerLiked &&
-          likes.any((id) => id != trashSlot.actorMemberId);
-      final neutralizedByLaterPartnerHeart =
-          !trashSlot.confirmedByBoth &&
-          heartSlots != null &&
-          heartSlots.entries.any(
-            (e) =>
-                e.key != trashSlot.actorMemberId && e.value.hlc > trashSlot.hlc,
-          );
-      if (trashSlot.confirmedByBoth ||
-          (!blockedByMutual &&
-              !blockedByPartner &&
-              !neutralizedByLaterPartnerHeart)) {
-        effectiveTrashed = true;
+      // 策展人守护锁优先级最高（高于 confirmedByBoth 与挚爱保护锁），确保乱序软删绝不绕过。
+      final albumMeta = _albums[record.albumId];
+      blockedByCurator =
+          albumMeta != null &&
+          !albumMeta.canMutateStructure(trashSlot.actorMemberId);
+      if (!blockedByCurator) {
+        // 并发保护律与严格交换律：
+        // 1. 当前仍受双人挚爱或伴侣点赞保护时，单方软删不可生效；
+        // 2. 若伴侣在该单方软删之后更新了点赞态（hlc > trashSlot.hlc），则旧单方软删被永久中和，
+        //    防止先前被保护锁挡住的旧软删在后续取消点赞时“僵尸复活”拖图入回收站。
+        // 本规则仅依赖 LWW 寄存器 (_trashClocks, _heartClocks) 的最终值，对任意到达顺序 100% 交换收敛。
+        final blockedByMutual = protectMutualFavorites && likes.length >= 2;
+        final blockedByPartner =
+            protectPartnerLiked &&
+            likes.any((id) => id != trashSlot.actorMemberId);
+        final neutralizedByLaterPartnerHeart =
+            !trashSlot.confirmedByBoth &&
+            heartSlots != null &&
+            heartSlots.entries.any(
+              (e) =>
+                  e.key != trashSlot.actorMemberId &&
+                  e.value.hlc > trashSlot.hlc,
+            );
+        if (trashSlot.confirmedByBoth ||
+            (!blockedByMutual &&
+                !blockedByPartner &&
+                !neutralizedByLaterPartnerHeart)) {
+          effectiveTrashed = true;
+        }
       }
     }
 
@@ -3745,6 +6641,8 @@ class CoupleSyncMergeEngine {
         wasMutualFavorite: likes.length >= 2,
         reason: trashSlot.reason,
       );
+    } else if (blockedByCurator) {
+      _trashBin.remove(canonicalId);
     } else if (_trashBin.containsKey(canonicalId) &&
         !_trashBin[canonicalId]!.isRestored) {
       // 保护锁守护复活或被还原时移出活跃回收站。
@@ -3772,12 +6670,51 @@ class CoupleSyncMergeEngine {
       _photoOriginClocks[newId] = oldOrigin;
     }
 
+    final oldThumbEpoch = _thumbBlobEpochs.remove(oldId) ?? 0;
+    final newThumbEpoch = _thumbBlobEpochs[newId] ?? 0;
+    final oldOrigEpoch = _originalBlobEpochs.remove(oldId) ?? 0;
+    final newOrigEpoch = _originalBlobEpochs[newId] ?? 0;
+    final oldInvalidThumb =
+        _invalidatedThumbBlobHashes.remove(oldId) ?? const <String>{};
+    final newInvalidThumb =
+        _invalidatedThumbBlobHashes[newId] ?? const <String>{};
+    final oldInvalidOrig =
+        _invalidatedOriginalBlobHashes.remove(oldId) ?? const <String>{};
+    final newInvalidOrig =
+        _invalidatedOriginalBlobHashes[newId] ?? const <String>{};
+
+    final mergedThumb = mergePhotoBlobHashReference(
+      existingHash: existingNew?.thumbBlobHash ?? '',
+      existingEpoch: newThumbEpoch,
+      incomingHash: oldPhoto?.thumbBlobHash ?? '',
+      incomingEpoch: oldThumbEpoch,
+      existingInvalidated: newInvalidThumb,
+      incomingInvalidated: oldInvalidThumb,
+    );
+    final mergedOrig = mergePhotoBlobHashReference(
+      existingHash: existingNew?.originalBlobHash ?? '',
+      existingEpoch: newOrigEpoch,
+      incomingHash: oldPhoto?.originalBlobHash ?? '',
+      incomingEpoch: oldOrigEpoch,
+      existingInvalidated: newInvalidOrig,
+      incomingInvalidated: oldInvalidOrig,
+    );
+    _storePhotoBlobMeta(
+      canonicalId: newId,
+      thumbEpoch: mergedThumb.epoch,
+      originalEpoch: mergedOrig.epoch,
+      invalidatedThumb: mergedThumb.invalidatedHashes,
+      invalidatedOriginal: mergedOrig.invalidatedHashes,
+    );
+
     if (oldPhoto != null) {
       if (existingNew == null) {
         final aliases = <String>{...oldPhoto.aliasPhotoIds, oldId}
           ..remove(newId);
         _photos[newId] = oldPhoto.copyWith(
           photoId: newId,
+          thumbBlobHash: mergedThumb.hash,
+          originalBlobHash: mergedOrig.hash,
           aliasPhotoIds: aliases,
         );
         if (oldFieldClocks != null) {
@@ -3800,14 +6737,8 @@ class CoupleSyncMergeEngine {
               ? oldPhoto.addedByMemberId
               : existingNew.addedByMemberId,
           layer: _mergeLayer(existingNew.layer, oldPhoto.layer),
-          thumbBlobHash: _minNonEmptyString(
-            existingNew.thumbBlobHash,
-            oldPhoto.thumbBlobHash,
-          ),
-          originalBlobHash: _minNonEmptyString(
-            existingNew.originalBlobHash,
-            oldPhoto.originalBlobHash,
-          ),
+          thumbBlobHash: mergedThumb.hash,
+          originalBlobHash: mergedOrig.hash,
           fileSizeBytes: oldPhoto.fileSizeBytes > existingNew.fileSizeBytes
               ? oldPhoto.fileSizeBytes
               : existingNew.fileSizeBytes,
@@ -3828,11 +6759,21 @@ class CoupleSyncMergeEngine {
         }
         _photos[newId] = merged;
       }
-    } else if (oldFieldClocks != null) {
-      for (final entry in oldFieldClocks.entries) {
-        final cur = newFieldClocks[entry.key];
-        if (cur == null || entry.value > cur) {
-          newFieldClocks[entry.key] = entry.value;
+    } else {
+      if (existingNew != null &&
+          (existingNew.thumbBlobHash != mergedThumb.hash ||
+              existingNew.originalBlobHash != mergedOrig.hash)) {
+        _photos[newId] = existingNew.copyWith(
+          thumbBlobHash: mergedThumb.hash,
+          originalBlobHash: mergedOrig.hash,
+        );
+      }
+      if (oldFieldClocks != null) {
+        for (final entry in oldFieldClocks.entries) {
+          final cur = newFieldClocks[entry.key];
+          if (cur == null || entry.value > cur) {
+            newFieldClocks[entry.key] = entry.value;
+          }
         }
       }
     }
@@ -4041,6 +6982,66 @@ class CoupleSyncMergeEngine {
     return a.compareTo(b) <= 0 ? a : b;
   }
 
+  static int _parseNonNegativeInt(Object? raw) {
+    if (raw is int) return raw < 0 ? 0 : raw;
+    if (raw is num) {
+      final v = raw.toInt();
+      return v < 0 ? 0 : v;
+    }
+    if (raw is String) {
+      final parsed = int.tryParse(raw.trim());
+      if (parsed != null && parsed > 0) return parsed;
+    }
+    return 0;
+  }
+
+  static Set<String> _parseStringOrStringList(Object? raw) {
+    final result = <String>{};
+    if (raw is String) {
+      final trimmed = raw.trim();
+      if (trimmed.isNotEmpty) result.add(trimmed);
+    } else if (raw is Iterable) {
+      for (final item in raw) {
+        if (item is String) {
+          final trimmed = item.trim();
+          if (trimmed.isNotEmpty) result.add(trimmed);
+        }
+      }
+    }
+    return result;
+  }
+
+  void _storePhotoBlobMeta({
+    required String canonicalId,
+    required int thumbEpoch,
+    required int originalEpoch,
+    required Set<String> invalidatedThumb,
+    required Set<String> invalidatedOriginal,
+  }) {
+    if (thumbEpoch > 0) {
+      _thumbBlobEpochs[canonicalId] = thumbEpoch;
+    } else {
+      _thumbBlobEpochs.remove(canonicalId);
+    }
+    if (originalEpoch > 0) {
+      _originalBlobEpochs[canonicalId] = originalEpoch;
+    } else {
+      _originalBlobEpochs.remove(canonicalId);
+    }
+    if (invalidatedThumb.isNotEmpty) {
+      _invalidatedThumbBlobHashes[canonicalId] = <String>{...invalidatedThumb};
+    } else {
+      _invalidatedThumbBlobHashes.remove(canonicalId);
+    }
+    if (invalidatedOriginal.isNotEmpty) {
+      _invalidatedOriginalBlobHashes[canonicalId] = <String>{
+        ...invalidatedOriginal,
+      };
+    } else {
+      _invalidatedOriginalBlobHashes.remove(canonicalId);
+    }
+  }
+
   static SpaceIsolationLayer _mergeLayer(
     SpaceIsolationLayer a,
     SpaceIsolationLayer b,
@@ -4080,6 +7081,12 @@ class CoupleSyncMergeEngine {
         ),
       if (_memberDisplayNames.isNotEmpty)
         'memberDisplayNames': sortedMap(_memberDisplayNames, (v) => v),
+      if (_anniversariesSnapshot.isNotEmpty)
+        'anniversariesSnapshot': _anniversariesSnapshot
+            .map((item) => Map<String, Object?>.from(item))
+            .toList(growable: false),
+      if (_primaryAnniversaryDateSnapshot != null)
+        'primaryAnniversaryDateSnapshot': _primaryAnniversaryDateSnapshot,
     };
 
     if (includeInternalClocks) {
@@ -4127,6 +7134,24 @@ class CoupleSyncMergeEngine {
         _photoFieldClocks,
         (inner) => sortedMap(inner, (v) => v.toJson()),
       );
+      if (_thumbBlobEpochs.isNotEmpty) {
+        result['thumbBlobEpochs'] = sortedMap(_thumbBlobEpochs, (v) => v);
+      }
+      if (_originalBlobEpochs.isNotEmpty) {
+        result['originalBlobEpochs'] = sortedMap(_originalBlobEpochs, (v) => v);
+      }
+      if (_invalidatedThumbBlobHashes.isNotEmpty) {
+        result['invalidatedThumbBlobHashes'] = sortedMap(
+          _invalidatedThumbBlobHashes,
+          (set) => set.toList()..sort(),
+        );
+      }
+      if (_invalidatedOriginalBlobHashes.isNotEmpty) {
+        result['invalidatedOriginalBlobHashes'] = sortedMap(
+          _invalidatedOriginalBlobHashes,
+          (set) => set.toList()..sort(),
+        );
+      }
       result['photoFieldUndo'] = sortedMap(
         _photoFieldUndo,
         (inner) => sortedMap(inner, (v) => v.toJson()),
@@ -4197,5 +7222,193 @@ class CoupleSyncMergeEngine {
         target[e.key.toString()] = inner;
       }
     }
+  }
+
+  static bool _isSafeText(String value, String fieldPath) =>
+      SyncSecurityGuard.validateTextValue(value, fieldPath: fieldPath).isAllowed;
+
+  static bool _isSafeJsonObject(Object? value, String fieldPath) =>
+      SyncSecurityGuard._scanObject(
+        value,
+        fieldPath,
+        depth: 0,
+        visitedNodes: <int>[0],
+      ).isAllowed;
+
+  static bool _isSafeAlbumMeta(SharedAlbumMeta meta) =>
+      _isSafeText(meta.albumId, 'album.albumId') &&
+      _isSafeText(meta.title, 'album.title') &&
+      _isSafeText(meta.curatorMemberId, 'album.curatorMemberId') &&
+      _isSafeText(meta.surpriseTeaserTitle, 'album.surpriseTeaserTitle');
+
+  static bool _isSafePhotoRecord(SyncPhotoRecord p) {
+    if (!_isSafeText(p.photoId, 'photo.photoId') ||
+        !_isSafeText(p.albumId, 'photo.albumId') ||
+        !_isSafeText(p.sha256, 'photo.sha256') ||
+        !_isSafeText(p.caption, 'photo.caption') ||
+        !_isSafeText(p.location, 'photo.location') ||
+        !_isSafeText(p.dateLabel, 'photo.dateLabel') ||
+        !_isSafeText(p.weatherTag, 'photo.weatherTag') ||
+        !_isSafeText(p.orderKey, 'photo.orderKey') ||
+        !_isSafeText(p.addedByMemberId, 'photo.addedByMemberId') ||
+        !_isSafeText(p.thumbBlobHash, 'photo.thumbBlobHash') ||
+        !_isSafeText(p.originalBlobHash, 'photo.originalBlobHash')) {
+      return false;
+    }
+    for (final alias in p.aliasPhotoIds) {
+      if (!_isSafeText(alias, 'photo.aliasPhotoId')) return false;
+    }
+    return true;
+  }
+
+  static bool _isSafeDiaryEntry(ExchangeDiaryEntry e) =>
+      _isSafeText(e.entryId, 'diary.entryId') &&
+      _isSafeText(e.photoId, 'diary.photoId') &&
+      _isSafeText(e.authorMemberId, 'diary.authorMemberId') &&
+      _isSafeText(e.authorDeviceId, 'diary.authorDeviceId') &&
+      _isSafeText(e.text, 'diary.text') &&
+      _isSafeText(e.voiceBlobHash, 'diary.voiceBlobHash') &&
+      _isSafeText(e.voiceCipherSha256, 'diary.voiceCipherSha256');
+
+  static bool _isSafePinNote(PhotoPinNote n) =>
+      _isSafeText(n.noteId, 'pin.noteId') &&
+      _isSafeText(n.photoId, 'pin.photoId') &&
+      _isSafeText(n.authorMemberId, 'pin.authorMemberId') &&
+      _isSafeText(n.text, 'pin.text') &&
+      _isSafeText(n.colorTag, 'pin.colorTag');
+
+  static bool _isSafeCapsule(RemoteTimeCapsuleNotice c) =>
+      _isSafeText(c.capsuleId, 'capsule.capsuleId') &&
+      _isSafeText(c.senderMemberId, 'capsule.senderMemberId') &&
+      _isSafeText(c.title, 'capsule.title') &&
+      _isSafeText(c.sealedCiphertextB64, 'capsule.sealedCiphertextB64') &&
+      _isSafeText(c.openedByMemberId ?? '', 'capsule.openedByMemberId');
+
+  static bool _isSafeCoTriageSession(CoTriageSession s) {
+    if (!_isSafeText(s.sessionId, 'triage.sessionId') ||
+        !_isSafeText(s.albumId, 'triage.albumId') ||
+        !_isSafeText(s.createdByMemberId, 'triage.createdByMemberId')) {
+      return false;
+    }
+    for (final pid in s.photoIds) {
+      if (!_isSafeText(pid, 'triage.photoId')) return false;
+    }
+    return true;
+  }
+
+  static bool _isSafeSyncDevice(SyncDevice d) =>
+      _isSafeText(d.deviceId, 'device.deviceId') &&
+      _isSafeText(d.memberId, 'device.memberId') &&
+      _isSafeText(d.deviceName, 'device.deviceName') &&
+      _isSafeText(d.publicKeyB64, 'device.publicKeyB64') &&
+      _isSafeText(d.appVersion, 'device.appVersion');
+
+  int _activePinNoteCountForPhoto(String canonicalPhotoId) {
+    var count = 0;
+    for (final n in _pinNotes.values) {
+      if (!n.isDeleted &&
+          resolveCanonicalPhotoId(n.photoId) == canonicalPhotoId) {
+        count += 1;
+      }
+    }
+    return count;
+  }
+
+  static List<Map<String, Object?>>? _normalizeAnniversariesList(Object? raw) {
+    if (raw is! List) return null;
+    final list = <Map<String, Object?>>[];
+    for (final item in raw) {
+      if (item is Map) {
+        list.add(_cloneSortedJsonMap(item));
+      }
+    }
+    return List<Map<String, Object?>>.unmodifiable(list);
+  }
+
+  static Map<String, Object?> _cloneSortedJsonMap(Map<Object?, Object?> raw) {
+    final keys = raw.keys.map((k) => k.toString()).toList()..sort();
+    final map = <String, Object?>{};
+    for (final k in keys) {
+      map[k] = _cloneJsonValue(raw[k]);
+    }
+    return Map<String, Object?>.unmodifiable(map);
+  }
+
+  static Object? _cloneJsonValue(Object? value) {
+    if (value == null || value is String || value is num || value is bool) {
+      return value;
+    }
+    if (value is Map) {
+      return _cloneSortedJsonMap(value);
+    }
+    if (value is List) {
+      return List<Object?>.unmodifiable(value.map(_cloneJsonValue));
+    }
+    return value.toString();
+  }
+
+  static bool _photoRecordEquals(SyncPhotoRecord a, SyncPhotoRecord b) =>
+      a.photoId == b.photoId &&
+      a.albumId == b.albumId &&
+      a.sha256 == b.sha256 &&
+      a.caption == b.caption &&
+      a.location == b.location &&
+      a.dateLabel == b.dateLabel &&
+      a.weatherTag == b.weatherTag &&
+      a.orderKey == b.orderKey &&
+      a.takenAtMs == b.takenAtMs &&
+      a.createdAtMs == b.createdAtMs &&
+      a.addedByMemberId == b.addedByMemberId &&
+      a.layer == b.layer &&
+      a.thumbBlobHash == b.thumbBlobHash &&
+      a.originalBlobHash == b.originalBlobHash &&
+      a.fileSizeBytes == b.fileSizeBytes &&
+      a.isTrashed == b.isTrashed &&
+      setEquals(a.likedByMemberIds, b.likedByMemberIds) &&
+      setEquals(a.hiddenByMemberIds, b.hiddenByMemberIds) &&
+      setEquals(a.aliasPhotoIds, b.aliasPhotoIds);
+
+  static bool _bucketRecordEquals(
+    BucketDualPerspectiveRecord a,
+    BucketDualPerspectiveRecord b,
+  ) {
+    if (a.bucketItemId != b.bucketItemId ||
+        a.completedAtMs != b.completedAtMs ||
+        !setEquals(a.completedByMemberIds, b.completedByMemberIds) ||
+        !setEquals(a.linkedPhotoIds, b.linkedPhotoIds) ||
+        a.notesByMember.length != b.notesByMember.length) {
+      return false;
+    }
+    for (final e in a.notesByMember.entries) {
+      final other = b.notesByMember[e.key];
+      if (other == null ||
+          other.memberId != e.value.memberId ||
+          other.note != e.value.note ||
+          other.updatedAtMs != e.value.updatedAtMs ||
+          other.moodTag != e.value.moodTag) {
+        return false;
+      }
+    }
+    return true;
+  }
+
+  static bool _coTriageSessionEquals(CoTriageSession a, CoTriageSession b) {
+    if (a.sessionId != b.sessionId ||
+        a.albumId != b.albumId ||
+        a.createdByMemberId != b.createdByMemberId ||
+        a.createdAtMs != b.createdAtMs ||
+        a.closedAtMs != b.closedAtMs ||
+        a.revealOnlyWhenBothVoted != b.revealOnlyWhenBothVoted ||
+        !listEquals(a.photoIds, b.photoIds) ||
+        a.votes.length != b.votes.length) {
+      return false;
+    }
+    for (final e in a.votes.entries) {
+      final otherVotes = b.votes[e.key];
+      if (otherVotes == null || !mapEquals(e.value, otherVotes)) {
+        return false;
+      }
+    }
+    return true;
   }
 }

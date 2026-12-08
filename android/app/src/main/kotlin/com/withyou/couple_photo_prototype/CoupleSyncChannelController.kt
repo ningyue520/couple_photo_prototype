@@ -15,13 +15,18 @@ import androidx.exifinterface.media.ExifInterface
 import io.flutter.plugin.common.EventChannel
 import io.flutter.plugin.common.MethodCall
 import io.flutter.plugin.common.MethodChannel
+import java.io.ByteArrayInputStream
 import java.io.ByteArrayOutputStream
+import java.io.DataInputStream
+import java.io.DataOutputStream
 import java.io.File
 import java.io.FileOutputStream
 import java.io.IOException
 import java.io.RandomAccessFile
+import java.net.URI
 import java.nio.charset.StandardCharsets
 import java.security.KeyStore
+import java.security.MessageDigest
 import java.security.SecureRandom
 import java.util.Arrays
 import java.util.Locale
@@ -98,6 +103,7 @@ object CoupleSyncChannelSpec {
         ".withyou_space_key_seed.bin",
         ".withyou_tombstone_seed.bin",
         ".withyou_webdav_seed.bin",
+        ".withyou_cloud_session_seed.bin",
         "couple_space_state.json",
         "library_state.json",
         "memories_state.json",
@@ -126,6 +132,46 @@ object CoupleSyncChannelSpec {
         val lower = trimmed.lowercase(Locale.US)
         if (lower.contains("vault") || lower.contains("decoy")) return false
         return SAFE_SPACE_ID_REGEX.matches(trimmed)
+    }
+
+    /**
+     * 规范化云端会话 `baseUrl`：去除首尾空白与尾随斜杠，scheme 与 host 小写化，并移除默认端口（https:443 / http:80），
+     * 用于会话存取与匹配比对。
+     */
+    fun normalizeCloudSessionBaseUrl(rawBaseUrl: String?): String {
+        val trimmed = rawBaseUrl?.trim().orEmpty()
+        if (trimmed.isEmpty()) return ""
+        val parsed = runCatching { URI(trimmed) }.getOrNull()
+        val scheme = parsed?.scheme?.lowercase(Locale.US)
+        val host = parsed?.host?.lowercase(Locale.US)
+        if (!scheme.isNullOrEmpty() && !host.isNullOrEmpty()) {
+            val normalizedHost = if (host.contains(':') && !host.startsWith('[')) "[$host]" else host
+            val port = parsed.port
+            val portPart = when {
+                port <= 0 -> ""
+                scheme == "https" && port == 443 -> ""
+                scheme == "http" && port == 80 -> ""
+                else -> ":$port"
+            }
+            val pathPart = (parsed.rawPath ?: "").trimEnd('/')
+            val queryPart = parsed.rawQuery?.takeIf { it.isNotEmpty() }?.let { "?$it" }.orEmpty()
+            return "$scheme://$normalizedHost$portPart$pathPart$queryPart"
+        }
+        val stripped = trimmed.trimEnd('/')
+        val schemeIdx = stripped.indexOf("://")
+        if (schemeIdx > 0) {
+            val rawScheme = stripped.substring(0, schemeIdx).lowercase(Locale.US)
+            val rest = stripped.substring(schemeIdx + 3)
+            val slashIdx = rest.indexOf('/')
+            return if (slashIdx >= 0) {
+                val authority = rest.substring(0, slashIdx).lowercase(Locale.US)
+                val path = rest.substring(slashIdx).trimEnd('/')
+                "$rawScheme://$authority$path"
+            } else {
+                "$rawScheme://${rest.lowercase(Locale.US)}"
+            }
+        }
+        return stripped
     }
 
     /** 校验并归一化同步媒体 Blob 层级白名单：双向兼容 Dart `SyncBlobTier`（`thumbnail`/`voice_note`）与原生短名（`thumb`/`voice`）。 */
@@ -739,6 +785,12 @@ class CoupleSyncChannelController(
         appContext.getSharedPreferences(UNBOUND_TOMBSTONE_PREFS_NAME, Context.MODE_PRIVATE)
     }
 
+    // V11.8 R2: 物理隔离的独立云端会话安全存储（独立 Prefs / Keystore Alias / Fallback Seed / 锁与后端 Pin）
+    private val cloudSessionLock = Any()
+    private val cloudSessionPrefs: SharedPreferences by lazy {
+        appContext.getSharedPreferences(CLOUD_SESSION_PREFS_NAME, Context.MODE_PRIVATE)
+    }
+
     private val snapshotLock = Any()
     private val syncBlobLocks = ConcurrentHashMap<String, Any>()
     private val syncBlobEvictLock = Any()
@@ -749,6 +801,9 @@ class CoupleSyncChannelController(
 
     @Volatile
     private var inMemoryTombstoneFallbackSeed: ByteArray? = null
+
+    @Volatile
+    private var inMemoryCloudSessionFallbackSeed: ByteArray? = null
 
     private val eventSinkLock = Any()
     private val internalEventTokenSeq = AtomicLong(1_000_000L)
@@ -1059,6 +1114,8 @@ class CoupleSyncChannelController(
                             "lanServerStoppedEvent" to true,
                             "lanCandidateHosts" to true,
                             "orphanBindingLockReset" to true,
+                            "cloudSessionSecureStorage" to true,
+                            "boundSafetyEmblemsV2" to true,
                             "protocolVersion" to CoupleCryptoEngine.PROTOCOL_VERSION,
                         ),
                     )
@@ -1088,6 +1145,9 @@ class CoupleSyncChannelController(
             "clearSpaceMasterKey" -> runAsync(snapshotExecutor, result) { handleClearSpaceMasterKey(call) }
             "forceResetOrphanExclusiveBindingLock" ->
                 runAsync(snapshotExecutor, result) { handleForceResetOrphanExclusiveBindingLock() }
+            "saveCloudSessionTokens" -> runAsync(snapshotExecutor, result) { handleSaveCloudSessionTokens(call) }
+            "loadCloudSessionTokens" -> runAsync(snapshotExecutor, result) { handleLoadCloudSessionTokens(call) }
+            "clearCloudSessionTokens" -> runAsync(snapshotExecutor, result) { handleClearCloudSessionTokens(call) }
 
             // =================================================================
             // 2. 真·行级 SQLite WAL 关系型存储与流量审计
@@ -1232,6 +1292,7 @@ class CoupleSyncChannelController(
                 wipeSeedVariants(appContext.filesDir, TOMBSTONE_FALLBACK_SEED_FILE)
                 deleteKeystoreAliasSafe(TOMBSTONE_KEYSTORE_ALIAS)
             }
+            runCatching { clearAllCloudSessionTokensInternal() }
             runCatching { handleClearWebDavConfig() }
         }
     }
@@ -1283,6 +1344,10 @@ class CoupleSyncChannelController(
                 synchronized(tombstoneWrapLock) {
                     inMemoryTombstoneFallbackSeed?.let { Arrays.fill(it, 0.toByte()) }
                     inMemoryTombstoneFallbackSeed = null
+                }
+                synchronized(cloudSessionLock) {
+                    inMemoryCloudSessionFallbackSeed?.let { Arrays.fill(it, 0.toByte()) }
+                    inMemoryCloudSessionFallbackSeed = null
                 }
             },
             "withyou-sync-dispose",
@@ -1629,10 +1694,56 @@ class CoupleSyncChannelController(
     }
 
     private fun handleDeriveSafetyEmblems(call: MethodCall): Map<String, Any> {
+        val spaceId = call.argument<String>("spaceId")?.trim().orEmpty()
+        val publicKeyA = call.argument<String>("publicKeyA")?.trim().orEmpty()
+        val publicKeyB = call.argument<String>("publicKeyB")?.trim().orEmpty()
+        if (spaceId.isNotEmpty() && publicKeyA.isNotEmpty() && publicKeyB.isNotEmpty()) {
+            if (!CoupleSyncChannelSpec.isSafeSpaceId(spaceId)) {
+                throw SecurityException("Unsafe spaceId in deriveSafetyEmblems")
+            }
+            if (publicKeyA.length > 512 || publicKeyB.length > 512 ||
+                publicKeyA.any { it.code < 0x20 || it.code == 0x7F } ||
+                publicKeyB.any { it.code < 0x20 || it.code == 0x7F }
+            ) {
+                throw SecurityException("Unsafe public key in deriveSafetyEmblems")
+            }
+            val keyVersion = (call.argument<Number>("keyVersion")?.toInt() ?: 1).coerceAtLeast(1)
+            val rawKey = optionalBytesArg(call, "spaceMasterKey", "spaceMasterKeyBase64")
+                ?: optionalBytesArg(call, "key", "keyBase64")
+                ?: (loadStoredSpaceMasterKeyBytes(spaceId)
+                    ?: throw IllegalStateException("Space master key not found for $spaceId"))
+            var derivedKey32: ByteArray? = null
+            return try {
+                val effectiveKey32 = if (rawKey.size == CoupleCryptoEngine.KEY_SIZE_BYTES) {
+                    rawKey
+                } else {
+                    MessageDigest.getInstance("SHA-256").digest(rawKey).also { derivedKey32 = it }
+                }
+                val bound = CoupleCryptoEngine.deriveBoundSafetyEmblemsV2(
+                    spaceMasterKey32 = effectiveKey32,
+                    spaceId = spaceId,
+                    publicKeyA = publicKeyA,
+                    publicKeyB = publicKeyB,
+                    keyVersion = keyVersion,
+                )
+                mapOf(
+                    "ok" to true,
+                    "protocolVersion" to bound.protocolVersion,
+                    "scope" to bound.scope,
+                    "emblemIds" to bound.emblemIds,
+                    "checkCode" to bound.checkCode,
+                    "formattedCheckCode" to bound.formattedCheckCode,
+                    "commitmentHex" to bound.commitmentHex,
+                    "keyVersion" to bound.keyVersion,
+                )
+            } finally {
+                CoupleCryptoEngine.zeroize(rawKey, derivedKey32)
+            }
+        }
+
         val key = optionalBytesArg(call, "spaceMasterKey", "spaceMasterKeyBase64")
             ?: optionalBytesArg(call, "key", "keyBase64")
             ?: run {
-                val spaceId = call.argument<String>("spaceId")?.trim().orEmpty()
                 if (spaceId.isEmpty()) {
                     throw IllegalArgumentException("Missing spaceMasterKey / key / spaceId")
                 }
@@ -4727,6 +4838,464 @@ class CoupleSyncChannelController(
         return fresh
     }
 
+    // =========================================================================
+    // V11.8 R2: 物理隔离的原生 Keystore 加密云端会话安全存储
+    // =========================================================================
+
+    private data class CloudSessionTokenRecord(
+        val spaceId: String,
+        val memberId: String,
+        val deviceId: String,
+        val baseUrl: String,
+        val accessToken: String,
+        val refreshToken: String,
+        val accessTokenExpiresAtMs: Long,
+        val refreshTokenExpiresAtMs: Long,
+    )
+
+    private fun cloudSessionPref(spaceIdHash: String, suffix: String): String =
+        "${CLOUD_SESSION_ENTRY_PREFIX}${spaceIdHash}_$suffix"
+
+    private fun buildCloudSessionAad(spaceIdHash: String): ByteArray =
+        "withyou:v11.8:cloud-session:$spaceIdHash".toByteArray(StandardCharsets.UTF_8)
+
+    private class ZeroizableByteArrayOutputStream(size: Int) : ByteArrayOutputStream(size) {
+        fun zeroizeInternalBuffer() {
+            Arrays.fill(buf, 0.toByte())
+        }
+    }
+
+    private fun encodeCloudSessionRecord(record: CloudSessionTokenRecord): ByteArray {
+        val baos = ZeroizableByteArrayOutputStream(512)
+        return try {
+            val dos = DataOutputStream(baos)
+            dos.writeByte('W'.code)
+            dos.writeByte('C'.code)
+            dos.writeByte('S'.code)
+            dos.writeByte(CLOUD_SESSION_RECORD_FORMAT_VERSION)
+
+            fun writeUtf8Field(fieldName: String, value: String) {
+                val bytes = value.toByteArray(StandardCharsets.UTF_8)
+                try {
+                    if (bytes.size > MAX_CLOUD_SESSION_FIELD_BYTES) {
+                        throw IllegalArgumentException("Cloud session field $fieldName exceeds size limit")
+                    }
+                    dos.writeInt(bytes.size)
+                    dos.write(bytes)
+                } finally {
+                    Arrays.fill(bytes, 0.toByte())
+                }
+            }
+
+            writeUtf8Field("spaceId", record.spaceId)
+            writeUtf8Field("memberId", record.memberId)
+            writeUtf8Field("deviceId", record.deviceId)
+            writeUtf8Field("baseUrl", record.baseUrl)
+            writeUtf8Field("accessToken", record.accessToken)
+            writeUtf8Field("refreshToken", record.refreshToken)
+            dos.writeLong(record.accessTokenExpiresAtMs)
+            dos.writeLong(record.refreshTokenExpiresAtMs)
+            dos.flush()
+
+            val encoded = baos.toByteArray()
+            if (encoded.size > MAX_CLOUD_SESSION_PAYLOAD_BYTES) {
+                CoupleCryptoEngine.zeroize(encoded)
+                throw IllegalArgumentException("Cloud session payload exceeds size limit")
+            }
+            encoded
+        } finally {
+            baos.zeroizeInternalBuffer()
+        }
+    }
+
+    private fun decodeCloudSessionRecordOrNull(plainBytes: ByteArray): CloudSessionTokenRecord? {
+        if (plainBytes.size < 4 + 6 * 4 + 2 * 8 || plainBytes.size > MAX_CLOUD_SESSION_PAYLOAD_BYTES) {
+            return null
+        }
+        if (plainBytes[0] != 'W'.code.toByte() ||
+            plainBytes[1] != 'C'.code.toByte() ||
+            plainBytes[2] != 'S'.code.toByte() ||
+            (plainBytes[3].toInt() and 0xFF) != CLOUD_SESSION_RECORD_FORMAT_VERSION
+        ) {
+            return null
+        }
+        return runCatching {
+            val bais = ByteArrayInputStream(plainBytes, 4, plainBytes.size - 4)
+            val dis = DataInputStream(bais)
+
+            fun readUtf8Field(): String {
+                val len = dis.readInt()
+                if (len < 0 || len > MAX_CLOUD_SESSION_FIELD_BYTES || len > bais.available()) {
+                    throw IOException("Malformed cloud session field length")
+                }
+                val buf = ByteArray(len)
+                try {
+                    dis.readFully(buf)
+                    return String(buf, StandardCharsets.UTF_8)
+                } finally {
+                    Arrays.fill(buf, 0.toByte())
+                }
+            }
+
+            val spaceId = readUtf8Field()
+            val memberId = readUtf8Field()
+            val deviceId = readUtf8Field()
+            val baseUrl = readUtf8Field()
+            val accessToken = readUtf8Field()
+            val refreshToken = readUtf8Field()
+            val accessTokenExpiresAtMs = dis.readLong()
+            val refreshTokenExpiresAtMs = dis.readLong()
+            if (bais.available() != 0) {
+                return@runCatching null
+            }
+            CloudSessionTokenRecord(
+                spaceId = spaceId,
+                memberId = memberId,
+                deviceId = deviceId,
+                baseUrl = baseUrl,
+                accessToken = accessToken,
+                refreshToken = refreshToken,
+                accessTokenExpiresAtMs = accessTokenExpiresAtMs,
+                refreshTokenExpiresAtMs = refreshTokenExpiresAtMs,
+            )
+        }.getOrNull()
+    }
+
+    /**
+     * 必须在单线程 FIFO `snapshotExecutor` 内执行：
+     * 加密持久化指定 `spaceId` 的云端会话凭据，使用同步 `.commit()` 落盘，严防 refresh token rotation 并发乱序写回旧 token。
+     */
+    private fun handleSaveCloudSessionTokens(call: MethodCall): Boolean = withGateShared {
+        val spaceId = call.argument<String>("spaceId")?.trim().orEmpty()
+        if (spaceId.isEmpty()) {
+            throw IllegalArgumentException("Missing spaceId")
+        }
+        if (!CoupleSyncChannelSpec.isSafeSpaceId(spaceId)) {
+            throw SecurityException("Unsafe spaceId rejected")
+        }
+        val memberId = call.argument<String>("memberId")?.trim().orEmpty()
+        val deviceId = call.argument<String>("deviceId")?.trim().orEmpty()
+        val baseUrl = CoupleSyncChannelSpec.normalizeCloudSessionBaseUrl(call.argument<String>("baseUrl"))
+        val accessToken = call.argument<String>("accessToken")?.trim().orEmpty()
+        val refreshToken = call.argument<String>("refreshToken")?.trim().orEmpty()
+        val accessTokenExpiresAtMs = call.argument<Number>("accessTokenExpiresAtMs")?.toLong() ?: 0L
+        val refreshTokenExpiresAtMs = call.argument<Number>("refreshTokenExpiresAtMs")?.toLong() ?: 0L
+
+        val record = CloudSessionTokenRecord(
+            spaceId = spaceId,
+            memberId = memberId,
+            deviceId = deviceId,
+            baseUrl = baseUrl,
+            accessToken = accessToken,
+            refreshToken = refreshToken,
+            accessTokenExpiresAtMs = accessTokenExpiresAtMs,
+            refreshTokenExpiresAtMs = refreshTokenExpiresAtMs,
+        )
+        val plainBytes = encodeCloudSessionRecord(record)
+        val spaceIdHash = computeLockHash(spaceId)
+        val aad = buildCloudSessionAad(spaceIdHash)
+        try {
+            synchronized(cloudSessionLock) {
+                val pinnedBackend = cloudSessionPrefs.getString(CLOUD_SESSION_WRAP_BACKEND_PIN_PREF, null)
+                val wrapped = wrapCloudSessionBytesLocked(plainBytes, aad, pinnedBackend)
+                val editor = cloudSessionPrefs.edit()
+                    .putString(cloudSessionPref(spaceIdHash, "mode"), wrapped.mode)
+                    .putString(cloudSessionPref(spaceIdHash, "salt"), wrapped.saltBase64)
+                    .putString(cloudSessionPref(spaceIdHash, "iv"), wrapped.ivBase64)
+                    .putString(cloudSessionPref(spaceIdHash, "ct"), wrapped.ciphertextBase64)
+                if (pinnedBackend == null) {
+                    editor.putString(CLOUD_SESSION_WRAP_BACKEND_PIN_PREF, wrapped.mode)
+                }
+                val committed = editor.commit()
+                if (!committed) {
+                    throw IOException("Failed to synchronously commit cloud session tokens")
+                }
+                true
+            }
+        } finally {
+            CoupleCryptoEngine.zeroize(plainBytes)
+        }
+    }
+
+    /**
+     * 解密读取指定 `spaceId` 的云端会话凭据：
+     * - 记录不存在、解密失败、或调用方提供了非空 `baseUrl`/`deviceId` 与存档不匹配时返回 `null`；
+     * - `baseUrl` 规范化去尾斜杠并忽略 scheme/host 大小写比较。
+     */
+    private fun handleLoadCloudSessionTokens(call: MethodCall): Map<String, Any?>? = withGateShared {
+        val spaceId = call.argument<String>("spaceId")?.trim().orEmpty()
+        if (spaceId.isEmpty()) {
+            return@withGateShared null
+        }
+        if (!CoupleSyncChannelSpec.isSafeSpaceId(spaceId)) {
+            throw SecurityException("Unsafe spaceId rejected")
+        }
+        val expectedBaseUrl = CoupleSyncChannelSpec.normalizeCloudSessionBaseUrl(call.argument<String>("baseUrl"))
+        val expectedDeviceId = call.argument<String>("deviceId")?.trim().orEmpty()
+        val spaceIdHash = computeLockHash(spaceId)
+        val aad = buildCloudSessionAad(spaceIdHash)
+
+        val plainBytes = synchronized(cloudSessionLock) {
+            val mode = cloudSessionPrefs.getString(cloudSessionPref(spaceIdHash, "mode"), null)
+                ?: return@synchronized null
+            val salt = cloudSessionPrefs.getString(cloudSessionPref(spaceIdHash, "salt"), "") ?: ""
+            val iv = cloudSessionPrefs.getString(cloudSessionPref(spaceIdHash, "iv"), null)
+                ?: return@synchronized null
+            val ct = cloudSessionPrefs.getString(cloudSessionPref(spaceIdHash, "ct"), null)
+                ?: return@synchronized null
+            val pinnedBackend = cloudSessionPrefs.getString(CLOUD_SESSION_WRAP_BACKEND_PIN_PREF, null)
+            val wrapped = WrappedSecret(
+                mode = mode,
+                saltBase64 = salt,
+                ivBase64 = iv,
+                ciphertextBase64 = ct,
+            )
+            unwrapCloudSessionBytesLocked(wrapped, aad, pinnedBackend)
+        } ?: return@withGateShared null
+
+        val record = try {
+            decodeCloudSessionRecordOrNull(plainBytes)
+        } finally {
+            CoupleCryptoEngine.zeroize(plainBytes)
+        } ?: return@withGateShared null
+
+        if (record.spaceId != spaceId) {
+            return@withGateShared null
+        }
+        if (expectedBaseUrl.isNotEmpty() &&
+            CoupleSyncChannelSpec.normalizeCloudSessionBaseUrl(record.baseUrl) != expectedBaseUrl
+        ) {
+            return@withGateShared null
+        }
+        if (expectedDeviceId.isNotEmpty() && record.deviceId != expectedDeviceId) {
+            return@withGateShared null
+        }
+
+        mapOf(
+            "spaceId" to record.spaceId,
+            "memberId" to record.memberId,
+            "deviceId" to record.deviceId,
+            "baseUrl" to record.baseUrl,
+            "accessToken" to record.accessToken,
+            "refreshToken" to record.refreshToken,
+            "accessTokenExpiresAtMs" to record.accessTokenExpiresAtMs,
+            "refreshTokenExpiresAtMs" to record.refreshTokenExpiresAtMs,
+        )
+    }
+
+    /**
+     * 清理云端会话安全存储：
+     * - `spaceId` 为空或 `"*"` 时清空整个 `CLOUD_SESSION_PREFS_NAME`、删除独立 Keystore Alias 并物理覆写擦除 fallback seed；
+     * - 否则删除指定 `spaceId` 条目，若删除后已无剩余条目也一并完整清理。
+     */
+    private fun handleClearCloudSessionTokens(call: MethodCall): Boolean = withGateShared {
+        val spaceId = call.argument<String>("spaceId")?.trim().orEmpty()
+        if (spaceId.isEmpty() || spaceId == "*") {
+            clearAllCloudSessionTokensInternal()
+            return@withGateShared true
+        }
+        if (!CoupleSyncChannelSpec.isSafeSpaceId(spaceId)) {
+            throw SecurityException("Unsafe spaceId rejected")
+        }
+        val spaceIdHash = computeLockHash(spaceId)
+        synchronized(cloudSessionLock) {
+            val committed = cloudSessionPrefs.edit()
+                .remove(cloudSessionPref(spaceIdHash, "mode"))
+                .remove(cloudSessionPref(spaceIdHash, "salt"))
+                .remove(cloudSessionPref(spaceIdHash, "iv"))
+                .remove(cloudSessionPref(spaceIdHash, "ct"))
+                .commit()
+            if (!committed) {
+                throw IOException("Failed to synchronously clear cloud session tokens")
+            }
+            val hasRemainingEntries = cloudSessionPrefs.getAll().keys.any {
+                it.startsWith(CLOUD_SESSION_ENTRY_PREFIX)
+            }
+            if (!hasRemainingEntries) {
+                runCatching { cloudSessionPrefs.edit().clear().commit() }
+                inMemoryCloudSessionFallbackSeed?.let { Arrays.fill(it, 0.toByte()) }
+                inMemoryCloudSessionFallbackSeed = null
+                wipeSeedVariants(appContext.filesDir, CLOUD_SESSION_FALLBACK_SEED_FILE)
+                deleteKeystoreAliasSafe(CLOUD_SESSION_KEYSTORE_ALIAS)
+            }
+        }
+        true
+    }
+
+    private fun clearAllCloudSessionTokensInternal() {
+        synchronized(cloudSessionLock) {
+            runCatching { cloudSessionPrefs.edit().clear().commit() }
+            inMemoryCloudSessionFallbackSeed?.let { Arrays.fill(it, 0.toByte()) }
+            inMemoryCloudSessionFallbackSeed = null
+            wipeSeedVariants(appContext.filesDir, CLOUD_SESSION_FALLBACK_SEED_FILE)
+            deleteKeystoreAliasSafe(CLOUD_SESSION_KEYSTORE_ALIAS)
+        }
+    }
+
+    /**
+     * 必须在持有 `cloudSessionLock` 内调用：
+     * - 已锁定 Keystore 后端的设备遇瞬态异常直接抛错，绝不静默降级到沙盒 PBKDF2；
+     * - 仅在无 AndroidKeyStore Provider（如纯 JVM 单测或极端无 Keystore ROM）或首次 Keystore 不可用时受控降级。
+     */
+    private fun wrapCloudSessionBytesLocked(
+        plainBytes: ByteArray,
+        aad: ByteArray,
+        pinnedBackend: String?,
+    ): WrappedSecret {
+        val hasKeystoreProvider = runCatching {
+            val ks = KeyStore.getInstance(ANDROID_KEYSTORE_PROVIDER)
+            ks.load(null)
+            true
+        }.getOrDefault(false)
+
+        if (pinnedBackend == CLOUD_SESSION_WRAP_MODE_KEYSTORE_GCM ||
+            (pinnedBackend == null && hasKeystoreProvider)
+        ) {
+            val ksResult = runCatching {
+                val key = getOrCreateCloudSessionKeystoreKeyLocked()
+                val cipher = Cipher.getInstance(AES_GCM_TRANSFORMATION)
+                cipher.init(Cipher.ENCRYPT_MODE, key)
+                if (aad.isNotEmpty()) {
+                    cipher.updateAAD(aad)
+                }
+                val iv = cipher.iv
+                val ct = cipher.doFinal(plainBytes)
+                WrappedSecret(
+                    mode = CLOUD_SESSION_WRAP_MODE_KEYSTORE_GCM,
+                    saltBase64 = "",
+                    ivBase64 = CoupleCryptoEngine.encodeBase64(iv),
+                    ciphertextBase64 = CoupleCryptoEngine.encodeBase64(ct),
+                )
+            }
+            if (ksResult.isSuccess) {
+                return ksResult.getOrThrow()
+            }
+            if (pinnedBackend == CLOUD_SESSION_WRAP_MODE_KEYSTORE_GCM) {
+                throw IllegalStateException(
+                    "AndroidKeyStore transient failure for cloud session wrap key; refusing silent fallback",
+                    ksResult.exceptionOrNull(),
+                )
+            }
+        }
+
+        val salt = ByteArray(16).also { secureRandom.nextBytes(it) }
+        val iv = ByteArray(12).also { secureRandom.nextBytes(it) }
+        val keyBytes = deriveCloudSessionFallbackKeyLocked(salt, createSeedIfMissing = true)
+            ?: throw IOException("Unable to derive cloud session fallback key")
+        return try {
+            val cipher = Cipher.getInstance(AES_GCM_TRANSFORMATION)
+            cipher.init(Cipher.ENCRYPT_MODE, SecretKeySpec(keyBytes, "AES"), GCMParameterSpec(GCM_TAG_BITS, iv))
+            if (aad.isNotEmpty()) {
+                cipher.updateAAD(aad)
+            }
+            val ct = cipher.doFinal(plainBytes)
+            WrappedSecret(
+                mode = CLOUD_SESSION_WRAP_MODE_FALLBACK_PBKDF2,
+                saltBase64 = CoupleCryptoEngine.encodeBase64(salt),
+                ivBase64 = CoupleCryptoEngine.encodeBase64(iv),
+                ciphertextBase64 = CoupleCryptoEngine.encodeBase64(ct),
+            )
+        } finally {
+            Arrays.fill(keyBytes, 0.toByte())
+        }
+    }
+
+    private fun unwrapCloudSessionBytesLocked(
+        wrapped: WrappedSecret,
+        aad: ByteArray,
+        pinnedBackend: String?,
+    ): ByteArray? {
+        if (pinnedBackend != null && wrapped.mode != pinnedBackend) return null
+        val iv = CoupleCryptoEngine.decodeBase64OrNull(wrapped.ivBase64) ?: return null
+        val ct = CoupleCryptoEngine.decodeBase64OrNull(wrapped.ciphertextBase64) ?: return null
+        return when (wrapped.mode) {
+            CLOUD_SESSION_WRAP_MODE_KEYSTORE_GCM -> runCatching {
+                val key = getExistingKeystoreWrapKeyLocked(CLOUD_SESSION_KEYSTORE_ALIAS) ?: return@runCatching null
+                val cipher = Cipher.getInstance(AES_GCM_TRANSFORMATION)
+                cipher.init(Cipher.DECRYPT_MODE, key, GCMParameterSpec(GCM_TAG_BITS, iv))
+                if (aad.isNotEmpty()) {
+                    cipher.updateAAD(aad)
+                }
+                cipher.doFinal(ct)
+            }.getOrNull()
+
+            CLOUD_SESSION_WRAP_MODE_FALLBACK_PBKDF2 -> runCatching {
+                val salt = CoupleCryptoEngine.decodeBase64OrNull(wrapped.saltBase64)
+                    ?.takeIf { it.isNotEmpty() }
+                    ?: return@runCatching null
+                val keyBytes = deriveCloudSessionFallbackKeyLocked(salt, createSeedIfMissing = false)
+                    ?: return@runCatching null
+                try {
+                    val cipher = Cipher.getInstance(AES_GCM_TRANSFORMATION)
+                    cipher.init(Cipher.DECRYPT_MODE, SecretKeySpec(keyBytes, "AES"), GCMParameterSpec(GCM_TAG_BITS, iv))
+                    if (aad.isNotEmpty()) {
+                        cipher.updateAAD(aad)
+                    }
+                    cipher.doFinal(ct)
+                } finally {
+                    Arrays.fill(keyBytes, 0.toByte())
+                }
+            }.getOrNull()
+
+            else -> null
+        }
+    }
+
+    private fun getOrCreateCloudSessionKeystoreKeyLocked(): SecretKey {
+        val ks = KeyStore.getInstance(ANDROID_KEYSTORE_PROVIDER)
+        ks.load(null)
+        if (ks.containsAlias(CLOUD_SESSION_KEYSTORE_ALIAS)) {
+            return (ks.getKey(CLOUD_SESSION_KEYSTORE_ALIAS, null) as? SecretKey)
+                ?: throw IOException("Existing Keystore alias $CLOUD_SESSION_KEYSTORE_ALIAS is temporarily unreadable; refusing overwrite")
+        }
+        val gen = KeyGenerator.getInstance(KeyProperties.KEY_ALGORITHM_AES, ANDROID_KEYSTORE_PROVIDER)
+        val spec = KeyGenParameterSpec.Builder(
+            CLOUD_SESSION_KEYSTORE_ALIAS,
+            KeyProperties.PURPOSE_ENCRYPT or KeyProperties.PURPOSE_DECRYPT,
+        )
+            .setKeySize(256)
+            .setBlockModes(KeyProperties.BLOCK_MODE_GCM)
+            .setEncryptionPaddings(KeyProperties.ENCRYPTION_PADDING_NONE)
+            .setRandomizedEncryptionRequired(true)
+            .build()
+        gen.init(spec)
+        return gen.generateKey()
+    }
+
+    private fun deriveCloudSessionFallbackKeyLocked(salt: ByteArray, createSeedIfMissing: Boolean): ByteArray? {
+        val seed = getCloudSessionFallbackSeedLocked(createIfMissing = createSeedIfMissing) ?: return null
+        val chars = CoupleCryptoEngine.encodeBase64(seed).toCharArray()
+        return try {
+            val spec = PBEKeySpec(chars, salt, FALLBACK_PBKDF2_ITERATIONS, 256)
+            SecretKeyFactory.getInstance("PBKDF2WithHmacSHA256").generateSecret(spec).encoded
+        } finally {
+            Arrays.fill(seed, 0.toByte())
+            Arrays.fill(chars, '\u0000')
+        }
+    }
+
+    private fun getCloudSessionFallbackSeedLocked(createIfMissing: Boolean): ByteArray? {
+        val dir = appContext.filesDir
+        val file = File(dir, CLOUD_SESSION_FALLBACK_SEED_FILE)
+        if (file.isFile && file.length() == 32L) {
+            val existing = runCatching { file.readBytes() }.getOrNull()
+            if (existing != null && existing.size == 32) {
+                inMemoryCloudSessionFallbackSeed?.let { Arrays.fill(it, 0.toByte()) }
+                inMemoryCloudSessionFallbackSeed = existing.copyOf()
+                return existing
+            }
+        }
+        val cached = inMemoryCloudSessionFallbackSeed
+        if (cached != null && cached.size == 32) return cached.copyOf()
+        if (!createIfMissing) return null
+        val fresh = ByteArray(32).also { secureRandom.nextBytes(it) }
+        if (!dir.exists()) dir.mkdirs()
+        writeBytesAtomically(file, fresh, preserveHealthyBackup = false)
+        inMemoryCloudSessionFallbackSeed?.let { Arrays.fill(it, 0.toByte()) }
+        inMemoryCloudSessionFallbackSeed = fresh.copyOf()
+        return fresh
+    }
+
     companion object {
         const val METHOD_CHANNEL = CoupleSyncChannelSpec.METHOD_CHANNEL
         const val EVENT_CHANNEL = CoupleSyncChannelSpec.EVENT_CHANNEL
@@ -4742,6 +5311,14 @@ class CoupleSyncChannelController(
         private const val UNBOUND_TOMBSTONE_PROOF_KEY_PREFIX = "tombstone_key_"
         private const val UNBOUND_TOMBSTONE_PROOF_WRAPPED_PREFIX = "tombstone_key_wrap_"
         private const val TOMBSTONE_WRAP_BACKEND_PIN_PREF = "tombstone_wrap_backend_pin_v1"
+        private const val CLOUD_SESSION_PREFS_NAME = "withyou_cloud_session_secure_v1"
+        private const val CLOUD_SESSION_KEYSTORE_ALIAS = "withyou_cloud_session_wrap_v1"
+        private const val CLOUD_SESSION_FALLBACK_SEED_FILE = ".withyou_cloud_session_seed.bin"
+        private const val CLOUD_SESSION_WRAP_BACKEND_PIN_PREF = "cloud_session_wrap_backend_pin_v1"
+        private const val CLOUD_SESSION_ENTRY_PREFIX = "cs_"
+        private const val CLOUD_SESSION_RECORD_FORMAT_VERSION = 1
+        private const val MAX_CLOUD_SESSION_FIELD_BYTES = 16 * 1024
+        private const val MAX_CLOUD_SESSION_PAYLOAD_BYTES = 64 * 1024
         private const val ANDROID_KEYSTORE_PROVIDER = "AndroidKeyStore"
         private const val KEYSTORE_ALIAS = "withyou_couple_master_wrap_v1"
         private const val TOMBSTONE_KEYSTORE_ALIAS = "withyou_couple_tombstone_wrap_v1"
@@ -4759,6 +5336,8 @@ class CoupleSyncChannelController(
         private const val WRAP_MODE_FALLBACK_PBKDF2 = "pbkdf2_fallback_v1"
         private const val TOMBSTONE_WRAP_MODE_KEYSTORE_GCM = "tomb_ks_aes_gcm_v1"
         private const val TOMBSTONE_WRAP_MODE_FALLBACK_PBKDF2 = "tomb_pbkdf2_fb_v1"
+        private const val CLOUD_SESSION_WRAP_MODE_KEYSTORE_GCM = "cs_ks_aes_gcm_v1"
+        private const val CLOUD_SESSION_WRAP_MODE_FALLBACK_PBKDF2 = "cs_pbkdf2_fb_v1"
 
         /**
          * P1-R3-01: 严格识别 `tombstonePrefs` 中的真实墓碑时间戳键（`tombstone_<spaceIdHash>`），

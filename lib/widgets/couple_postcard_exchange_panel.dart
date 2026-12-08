@@ -27,6 +27,63 @@ import 'optical_surface_card.dart';
 import 'spring_pressable.dart';
 import 'wax_envelope_reveal_dialog.dart';
 
+/// 双人交换日记语音留声触发「已听」回执的最短真实播放达标阈值（毫秒）。
+///
+/// 判定口径：
+/// 1. 常规时长音频：真实播放进度推进至至少 `1500ms`（`kExchangeVoiceListenedMinMs`）；
+/// 2. 极短音频：达标阈值为 `min(1500ms, (durationMs * 0.5).round())`，即至少真实播放满 50%
+///    或收到无报错的自然播放完成终态（`VoicePlaybackTerminalKind.completed`）；
+/// 3. 若因文件缺失、远端拉取失败、播放报错（`error`）或达标前主动取消/停播（`stopped`）终止，
+///    绝不发送「已听」回执。
+const int kExchangeVoiceListenedMinMs = 1500;
+
+/// 计算交换日记语音留声触发「已听」回执的最低真实播放时长（毫秒）。
+int computeExchangeVoiceListenedThresholdMs(int durationMs) {
+  if (durationMs <= 0) return kExchangeVoiceListenedMinMs;
+  final int halfDurationMs = (durationMs * 0.5).round();
+  final int threshold = math.min(kExchangeVoiceListenedMinMs, halfDurationMs);
+  return math.max(1, threshold);
+}
+
+/// 根据双人空间配对、照片共享隔离层、出站离线队列与实时通道状态，
+/// 诚实返回交换日记或语音留声保存后的同步反馈文案（严禁离线虚报“已同步”）。
+String resolveExchangeDiarySaveNotice({
+  required CoupleSpaceStore store,
+  required String photoId,
+  String? albumId,
+  String? opId,
+  bool isVoice = false,
+}) {
+  final String subject = isVoice ? '语音留声' : '交换日记';
+  final bool deliverable =
+      store.isPaired &&
+      store.isPhotoDeliverableToPartner(photoId: photoId, albumId: albumId);
+  if (!deliverable) {
+    return '$subject已保存到本地';
+  }
+  final String cleanOpId = (opId ?? '').trim();
+  final bool pendingOutbound =
+      (cleanOpId.isNotEmpty && store.isOpPendingOutbound(cleanOpId)) ||
+      store.syncStatus == CoupleSyncStatus.pendingOfflineQueue ||
+      (cleanOpId.isEmpty && store.hasPendingOfflineQueue);
+  if (pendingOutbound) {
+    return '$subject已本地保存，待连接后同步';
+  }
+  final SyncTransportKind? transportKind = store.activeTransport?.kind;
+  if (transportKind == SyncTransportKind.webdav &&
+      !store.hasLiveConnectedPeer) {
+    return '$subject已上传至云端网盘，待伴侣拉取';
+  }
+  if (store.hasLiveConnectedPeer) {
+    return isVoice ? '语音留声已贴上明信片并同步' : '交换日记已落纸同步';
+  }
+  if (transportKind == SyncTransportKind.cloud &&
+      store.activeTransport!.connectionState.isReadyForTransfer) {
+    return '$subject已上传至云端，待伴侣上线同步';
+  }
+  return '$subject已本地保存，待连接后同步';
+}
+
 /// V11.0 明信片背面「双人实时交换日记 + 语音留声连播 + 温柔已阅/已听邮戳微印」组件。
 class CouplePostcardExchangePanel extends StatefulWidget {
   const CouplePostcardExchangePanel({
@@ -54,7 +111,11 @@ class CouplePostcardExchangePanel extends StatefulWidget {
   final AdaptivePhotoTheme theme;
   final String photoId;
   final String? albumId;
-  final Future<void> Function(ExchangeDiaryEntry entry)? onPlayVoiceEntry;
+  /// 播放单条语音留声的外部回调：
+  /// - 推荐返回 `Future<bool>`，`true` 表示真实播放已达 [kExchangeVoiceListenedMinMs] 阈值或自然正常播完，
+  ///   `false` 表示缺文件、拉取失败、播放报错或未达标即停止/切走（绝不发「已听」回执且中止连播）；
+  /// - 向后兼容历史返回 `Future<void>` 的测试回调（仅在正常返回且未被取消时视为完成）。
+  final Future<Object?> Function(ExchangeDiaryEntry entry)? onPlayVoiceEntry;
   final VoidCallback? onStopVoice;
   final Future<void> Function()? onRecordVoice;
   final List<WhisperNote> legacyWhispers;
@@ -195,16 +256,22 @@ class _CouplePostcardExchangePanelState
     setState(() => _sendingDiary = true);
     unawaited(HapticsService.instance.trigger(HapticCue.lightTap));
     try {
-      await widget.store.appendExchangeDiary(
+      final MergeApplyResult res = await widget.store.appendExchangeDiary(
         photoId: widget.photoId,
         albumId: widget.albumId,
         text: text,
       );
       if (!mounted) return;
       _diaryCtrl.clear();
+      final String saveNotice = resolveExchangeDiarySaveNotice(
+        store: widget.store,
+        photoId: widget.photoId,
+        albumId: widget.albumId,
+        opId: res.opId,
+      );
       GlassToast.show(
         context,
-        '交换日记已落纸同步',
+        saveNotice,
         theme: widget.theme,
         icon: Icons.edit_note_rounded,
       );
@@ -252,7 +319,7 @@ class _CouplePostcardExchangePanelState
         return;
       }
       final now = DateTime.now().millisecondsSinceEpoch;
-      await widget.store.appendExchangeDiary(
+      final MergeApplyResult res = await widget.store.appendExchangeDiary(
         photoId: widget.photoId,
         albumId: widget.albumId,
         text: '留下一段轻声悄悄话',
@@ -272,9 +339,16 @@ class _CouplePostcardExchangePanelState
         ],
       );
       if (!mounted) return;
+      final String voiceNotice = resolveExchangeDiarySaveNotice(
+        store: widget.store,
+        photoId: widget.photoId,
+        albumId: widget.albumId,
+        opId: res.opId,
+        isVoice: true,
+      );
       GlassToast.show(
         context,
-        '语音留声已贴上明信片背面',
+        voiceNotice,
         theme: widget.theme,
         icon: Icons.graphic_eq_rounded,
       );
@@ -460,6 +534,48 @@ class _CouplePostcardExchangePanelState
     GlassToast.show(context, notice, theme: widget.theme, icon: icon);
   }
 
+  Future<void> _ackListenedIfNeeded(
+    ExchangeDiaryEntry entry,
+    int sessionToken,
+  ) async {
+    if (!mounted || sessionToken != _playbackSessionToken) return;
+    final ExchangeDiaryEntry latestEntry =
+        widget.store.mergeEngine.diaryEntryById(entry.entryId) ?? entry;
+    final bool shouldAckListened =
+        latestEntry.authorMemberId != widget.store.myMemberId &&
+        !latestEntry.isListenedBy(widget.store.myMemberId);
+    if (!shouldAckListened) return;
+    try {
+      await widget.store.acknowledgeDiaryReceipt(
+        entryId: latestEntry.entryId,
+        isListened: true,
+      );
+    } catch (_) {
+      // 回执异常不阻断本地音频播放收尾，也不卡死高亮态
+    }
+  }
+
+  Future<void> _completeSimulatedVoicePlayback(
+    ExchangeDiaryEntry entry,
+    int token, {
+    List<ExchangeDiaryEntry>? playlist,
+  }) async {
+    if (!mounted || token != _playbackSessionToken) return;
+    await _ackListenedIfNeeded(entry, token);
+    if (!mounted || token != _playbackSessionToken) return;
+    if (playlist != null && _continuousPlaying) {
+      final idx = playlist.indexWhere((e) => e.entryId == entry.entryId);
+      if (idx >= 0 && idx + 1 < playlist.length) {
+        unawaited(_playVoiceEntry(playlist[idx + 1], playlist: playlist));
+        return;
+      }
+    }
+    setState(() {
+      _playingEntryId = null;
+      _continuousPlaying = false;
+    });
+  }
+
   Future<void> _playVoiceEntry(
     ExchangeDiaryEntry entry, {
     List<ExchangeDiaryEntry>? playlist,
@@ -480,26 +596,20 @@ class _CouplePostcardExchangePanelState
       _continuousPlaying = playlist != null;
     });
 
-    // 仅对伴侣发出的、且我尚未听过的语音留声补发已听邮戳回执
-    final bool shouldAckListened =
-        entry.authorMemberId != widget.store.myMemberId &&
-        !entry.isListenedBy(widget.store.myMemberId);
-    if (shouldAckListened) {
-      try {
-        await widget.store.acknowledgeDiaryReceipt(
-          entryId: entry.entryId,
-          isListened: true,
-        );
-      } catch (_) {
-        // 回执异常不阻断本地音频播放，也不卡死高亮态
-      }
-    }
-    if (!mounted || token != _playbackSessionToken) return;
-
     if (widget.onPlayVoiceEntry != null) {
+      bool shouldContinuePlaylist = false;
       try {
-        await widget.onPlayVoiceEntry!(entry);
+        final Object? rawOutcome = await widget.onPlayVoiceEntry!(entry);
+        if (!mounted || token != _playbackSessionToken) {
+          return;
+        }
+        final bool playbackQualified = rawOutcome is bool ? rawOutcome : true;
+        shouldContinuePlaylist = playbackQualified;
+        if (playbackQualified) {
+          await _ackListenedIfNeeded(entry, token);
+        }
       } catch (_) {
+        shouldContinuePlaylist = false;
         if (mounted && token == _playbackSessionToken) {
           GlassToast.show(
             context,
@@ -510,7 +620,9 @@ class _CouplePostcardExchangePanelState
         }
       } finally {
         if (mounted && token == _playbackSessionToken) {
-          if (playlist != null && _continuousPlaying) {
+          if (shouldContinuePlaylist &&
+              playlist != null &&
+              _continuousPlaying) {
             final idx = playlist.indexWhere((e) => e.entryId == entry.entryId);
             if (idx >= 0 && idx + 1 < playlist.length) {
               unawaited(_playVoiceEntry(playlist[idx + 1], playlist: playlist));
@@ -543,17 +655,9 @@ class _CouplePostcardExchangePanelState
 
     _playbackTimer = Timer(const Duration(milliseconds: 900), () {
       if (!mounted || token != _playbackSessionToken) return;
-      if (playlist != null) {
-        final idx = playlist.indexWhere((e) => e.entryId == entry.entryId);
-        if (idx >= 0 && idx + 1 < playlist.length) {
-          unawaited(_playVoiceEntry(playlist[idx + 1], playlist: playlist));
-          return;
-        }
-      }
-      setState(() {
-        _playingEntryId = null;
-        _continuousPlaying = false;
-      });
+      unawaited(
+        _completeSimulatedVoicePlayback(entry, token, playlist: playlist),
+      );
     });
   }
 

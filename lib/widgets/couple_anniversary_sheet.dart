@@ -1,6 +1,7 @@
 import 'dart:async';
 import 'dart:math' as math;
 
+import 'package:flutter/foundation.dart';
 import 'package:flutter/services.dart';
 import 'package:material_ui/material_ui.dart';
 
@@ -86,7 +87,8 @@ class _CoupleAnniversarySheet extends StatefulWidget {
       _CoupleAnniversarySheetState();
 }
 
-class _CoupleAnniversarySheetState extends State<_CoupleAnniversarySheet> {
+class _CoupleAnniversarySheetState extends State<_CoupleAnniversarySheet>
+    with WidgetsBindingObserver {
   static const List<String> _signaturePresets = <String>[
     '把并肩看过的光影，都收进私人画册',
     '山海有期，岁岁同框',
@@ -106,11 +108,18 @@ class _CoupleAnniversarySheetState extends State<_CoupleAnniversarySheet> {
   bool _savingProfile = false;
   bool _editorOpen = false;
   bool _popped = false;
+  bool _notificationPermissionDenied = false;
+  bool _openingNotificationSettings = false;
+  int _listPermissionCheckSeq = 0;
   String? _profileError;
+
+  bool get _hasAnyReminderEnabled =>
+      widget.libraryStore.anniversaries.any((item) => item.reminderEnabled);
 
   @override
   void initState() {
     super.initState();
+    WidgetsBinding.instance.addObserver(this);
     _activeTab = widget.initialTab;
     final parsed = CoupleLabelParser.parse(widget.libraryStore.coupleLabel);
     final String? selfOverride =
@@ -142,10 +151,16 @@ class _CoupleAnniversarySheetState extends State<_CoupleAnniversarySheet> {
     _selfCtrl.addListener(_onProfileFieldChanged);
     _partnerCtrl.addListener(_onProfileFieldChanged);
     _sigCtrl.addListener(_onProfileFieldChanged);
+    if (widget.ritualsStore != null && _hasAnyReminderEnabled) {
+      unawaited(
+        _refreshListNotificationPermission(rescheduleOnRestore: false),
+      );
+    }
   }
 
   @override
   void dispose() {
+    WidgetsBinding.instance.removeObserver(this);
     _selfCtrl.removeListener(_onProfileFieldChanged);
     _partnerCtrl.removeListener(_onProfileFieldChanged);
     _sigCtrl.removeListener(_onProfileFieldChanged);
@@ -153,6 +168,73 @@ class _CoupleAnniversarySheetState extends State<_CoupleAnniversarySheet> {
     _partnerCtrl.dispose();
     _sigCtrl.dispose();
     super.dispose();
+  }
+
+  @override
+  void didChangeAppLifecycleState(AppLifecycleState state) {
+    if (state != AppLifecycleState.resumed) return;
+    if (widget.ritualsStore == null || !_hasAnyReminderEnabled) return;
+    unawaited(
+      _refreshListNotificationPermission(rescheduleOnRestore: !_editorOpen),
+    );
+  }
+
+  Future<void> _refreshListNotificationPermission({
+    required bool rescheduleOnRestore,
+  }) async {
+    final ritualsStore = widget.ritualsStore;
+    if (ritualsStore == null) return;
+    if (!_hasAnyReminderEnabled) {
+      if (mounted && _notificationPermissionDenied) {
+        setState(() => _notificationPermissionDenied = false);
+      }
+      return;
+    }
+    final int seq = ++_listPermissionCheckSeq;
+    final bool wasDenied = _notificationPermissionDenied;
+    final bool granted = await ritualsStore.checkNotificationPermission();
+    if (!mounted || seq != _listPermissionCheckSeq) return;
+    if (!_hasAnyReminderEnabled) {
+      if (_notificationPermissionDenied) {
+        setState(() => _notificationPermissionDenied = false);
+      }
+      return;
+    }
+    final bool nextDenied = !granted;
+    if (_notificationPermissionDenied != nextDenied) {
+      setState(() => _notificationPermissionDenied = nextDenied);
+    }
+    if (rescheduleOnRestore && wasDenied && granted) {
+      await ritualsStore.syncFromLibrary(widget.libraryStore);
+      if (!mounted) return;
+      GlassToast.show(
+        context,
+        '系统通知已开启，已重新调度纪念日提醒',
+        theme: GalleryModalSheetScope.themeOf(context) ?? widget.theme,
+        icon: Icons.notifications_active_outlined,
+      );
+    }
+  }
+
+  Future<void> _openNotificationSettingsFromList() async {
+    final ritualsStore = widget.ritualsStore;
+    if (ritualsStore == null || _openingNotificationSettings) return;
+    _openingNotificationSettings = true;
+    V3HapticsBridge.trigger('light_tap');
+    try {
+      final opened = await ritualsStore.openNotificationSettings();
+      if (!mounted) return;
+      if (!opened) {
+        GlassToast.show(
+          context,
+          '请前往系统设置手动开启本应用通知权限',
+          theme: GalleryModalSheetScope.themeOf(context) ?? widget.theme,
+          icon: Icons.settings_outlined,
+        );
+      }
+    } finally {
+      _openingNotificationSettings = false;
+    }
   }
 
   void _onProfileFieldChanged() {
@@ -222,7 +304,7 @@ class _CoupleAnniversarySheetState extends State<_CoupleAnniversarySheet> {
     V3HapticsBridge.trigger('light_tap');
     final activeTheme = GalleryModalSheetScope.themeOf(context) ?? widget.theme;
     try {
-      final result = await showGalleryModalSheet<_AnniversaryEditorOutcome>(
+      final result = await showGalleryModalSheet<_AnniversaryEditorResult>(
         context: context,
         theme: activeTheme,
         showDragHandle: false,
@@ -241,19 +323,64 @@ class _CoupleAnniversarySheetState extends State<_CoupleAnniversarySheet> {
           ritualsStore: widget.ritualsStore,
         ),
       );
-      if (!mounted || result == null) return;
-      final String message = switch (result) {
+      if (!mounted) return;
+      if (!_hasAnyReminderEnabled) {
+        if (_notificationPermissionDenied) {
+          setState(() => _notificationPermissionDenied = false);
+        }
+      } else if (result != null &&
+          result.outcome != _AnniversaryEditorOutcome.deleted &&
+          result.reminderEnabled) {
+        if (_notificationPermissionDenied !=
+            result.notificationPermissionDenied) {
+          setState(
+            () => _notificationPermissionDenied =
+                result.notificationPermissionDenied,
+          );
+        }
+      } else if (widget.ritualsStore != null) {
+        unawaited(
+          _refreshListNotificationPermission(rescheduleOnRestore: false),
+        );
+      }
+      if (result == null) return;
+      final bool savedWithDeniedNotif =
+          result.outcome != _AnniversaryEditorOutcome.deleted &&
+          result.reminderEnabled &&
+          result.notificationPermissionDenied;
+      final bool savedWithActiveReminder =
+          result.outcome != _AnniversaryEditorOutcome.deleted &&
+          result.reminderEnabled &&
+          !result.notificationPermissionDenied;
+      final String message = switch (result.outcome) {
+        _AnniversaryEditorOutcome.deleted => '已删除纪念日',
+        _AnniversaryEditorOutcome.added ||
+        _AnniversaryEditorOutcome.updated when savedWithDeniedNotif =>
+          '纪念日与提醒规则已保存，但系统通知未开启，前往系统设置开启后生效',
+        _AnniversaryEditorOutcome.added ||
+        _AnniversaryEditorOutcome.updated when savedWithActiveReminder =>
+          '已保存并开启到期提醒',
         _AnniversaryEditorOutcome.added => '已添加纪念日',
         _AnniversaryEditorOutcome.updated => '已更新纪念日',
-        _AnniversaryEditorOutcome.deleted => '已删除纪念日',
+      };
+      final IconData toastIcon = switch (result.outcome) {
+        _AnniversaryEditorOutcome.deleted => Icons.delete_outline_rounded,
+        _AnniversaryEditorOutcome.added ||
+        _AnniversaryEditorOutcome.updated when savedWithDeniedNotif =>
+          Icons.notifications_off_outlined,
+        _AnniversaryEditorOutcome.added ||
+        _AnniversaryEditorOutcome.updated when savedWithActiveReminder =>
+          Icons.notifications_active_outlined,
+        _ => Icons.check_circle_outline_rounded,
       };
       GlassToast.show(
         context,
         message,
         theme: GalleryModalSheetScope.themeOf(context) ?? widget.theme,
-        icon: result == _AnniversaryEditorOutcome.deleted
-            ? Icons.delete_outline_rounded
-            : Icons.check_circle_outline_rounded,
+        icon: toastIcon,
+        duration: savedWithDeniedNotif
+            ? const Duration(milliseconds: 3600)
+            : null,
       );
     } finally {
       _editorOpen = false;
@@ -300,7 +427,9 @@ class _CoupleAnniversarySheetState extends State<_CoupleAnniversarySheet> {
           widget.isPaired ? cleanPartner : null,
         );
       } catch (error, stackTrace) {
-        debugPrint('onProfileSaved callback error: $error\n$stackTrace');
+        if (kDebugMode) {
+          debugPrint('onProfileSaved callback error: $error\n$stackTrace');
+        }
       }
       if (!mounted) return;
       _safePop();
@@ -412,6 +541,14 @@ class _CoupleAnniversarySheetState extends State<_CoupleAnniversarySheet> {
                                   () => _activeTab =
                                       CoupleHubTab.anniversaries,
                                 );
+                                if (widget.ritualsStore != null &&
+                                    _hasAnyReminderEnabled) {
+                                  unawaited(
+                                    _refreshListNotificationPermission(
+                                      rescheduleOnRestore: false,
+                                    ),
+                                  );
+                                }
                               },
                             ),
                             _SegmentPillButton(
@@ -579,10 +716,28 @@ class _CoupleAnniversarySheetState extends State<_CoupleAnniversarySheet> {
       );
     }
 
+    final bool showListNotifDeniedBanner =
+        widget.ritualsStore != null &&
+        _notificationPermissionDenied &&
+        resolvedList.any((entry) => entry.item.reminderEnabled);
+
     return Column(
       mainAxisSize: MainAxisSize.min,
       crossAxisAlignment: CrossAxisAlignment.stretch,
       children: <Widget>[
+        if (showListNotifDeniedBanner) ...<Widget>[
+          _NotificationPermissionDeniedBanner(
+            bannerKey: const Key('anniversary_list_notification_denied_banner'),
+            buttonKey: const Key(
+              'anniversary_list_open_notification_settings_btn',
+            ),
+            title: '系统通知未开启',
+            message: '提醒规则已保存，但系统通知权限未开启，前往系统设置开启后自动恢复到期提醒。',
+            theme: theme,
+            onOpenSettings: _openNotificationSettingsFromList,
+          ),
+          const SizedBox(height: 12),
+        ],
         Padding(
           padding: const EdgeInsets.only(left: indicatorGutter, bottom: 6),
           child: Text(
@@ -598,6 +753,7 @@ class _CoupleAnniversarySheetState extends State<_CoupleAnniversarySheet> {
             resolved: resolvedList[i],
             isNearest: i == 0,
             indicatorGutter: indicatorGutter,
+            notificationPermissionDenied: showListNotifDeniedBanner,
             theme: theme,
             onTap: () => _openEditor(existing: resolvedList[i].item),
           ),
@@ -1579,11 +1735,13 @@ class _AnniversaryListRow extends StatelessWidget {
     required this.indicatorGutter,
     required this.theme,
     required this.onTap,
+    this.notificationPermissionDenied = false,
   });
 
   final ResolvedAnniversary resolved;
   final bool isNearest;
   final double indicatorGutter;
+  final bool notificationPermissionDenied;
   final AdaptivePhotoTheme theme;
   final VoidCallback onTap;
 
@@ -1649,9 +1807,13 @@ class _AnniversaryListRow extends StatelessWidget {
                       if (resolved.item.reminderEnabled) ...<Widget>[
                         const SizedBox(width: 4),
                         Icon(
-                          Icons.notifications_none_rounded,
+                          notificationPermissionDenied
+                              ? Icons.notifications_off_outlined
+                              : Icons.notifications_none_rounded,
                           size: 13,
-                          color: theme.accent,
+                          color: notificationPermissionDenied
+                              ? theme.amberInk
+                              : theme.accent,
                         ),
                       ],
                     ],
@@ -1691,7 +1853,166 @@ class _AnniversaryListRow extends StatelessWidget {
   }
 }
 
+/// 通知权限未开启告警提示卡（明确区分「提醒规则会保存」与「系统通知未开启」，确保 320×568 @1.5x 零溢出与 44dp 触控热区）。
+class _NotificationPermissionDeniedBanner extends StatelessWidget {
+  const _NotificationPermissionDeniedBanner({
+    required this.bannerKey,
+    required this.buttonKey,
+    required this.title,
+    required this.message,
+    required this.theme,
+    required this.onOpenSettings,
+  });
+
+  final Key bannerKey;
+  final Key buttonKey;
+  final String title;
+  final String message;
+  final AdaptivePhotoTheme theme;
+  final VoidCallback? onOpenSettings;
+
+  @override
+  Widget build(BuildContext context) {
+    final bool isLight = theme.isLight;
+    final Color cardBg = Color.alphaBlend(
+      theme.amberInk.withValues(alpha: isLight ? 0.08 : 0.14),
+      theme.surfaceSecondary,
+    );
+    final Color borderColor = theme.amberInk.withValues(
+      alpha: isLight ? 0.34 : 0.44,
+    );
+    final Color iconBg = theme.amberInk.withValues(
+      alpha: isLight ? 0.14 : 0.22,
+    );
+
+    return Container(
+      key: bannerKey,
+      padding: const EdgeInsets.fromLTRB(12, 11, 12, 11),
+      decoration: BoxDecoration(
+        color: cardBg,
+        borderRadius: BorderRadius.circular(14),
+        border: Border.all(color: borderColor, width: 0.8),
+      ),
+      child: Column(
+        mainAxisSize: MainAxisSize.min,
+        crossAxisAlignment: CrossAxisAlignment.stretch,
+        children: <Widget>[
+          Row(
+            crossAxisAlignment: CrossAxisAlignment.start,
+            children: <Widget>[
+              Container(
+                width: 26,
+                height: 26,
+                decoration: BoxDecoration(
+                  shape: BoxShape.circle,
+                  color: iconBg,
+                ),
+                alignment: Alignment.center,
+                child: Icon(
+                  Icons.notifications_off_outlined,
+                  size: 15,
+                  color: theme.amberInk,
+                ),
+              ),
+              const SizedBox(width: 9),
+              Expanded(
+                child: Column(
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  mainAxisSize: MainAxisSize.min,
+                  children: <Widget>[
+                    Text(
+                      title,
+                      style: ThemeTypography.bodyStyle(
+                        color: theme.amberInk,
+                        fontSize: 13.0,
+                        height: 1.25,
+                        fontWeight: FontWeight.w600,
+                      ),
+                    ),
+                    const SizedBox(height: 3),
+                    Text(
+                      message,
+                      style: ThemeTypography.metaStyle(
+                        color: theme.textPrimary,
+                        fontSize: 12.0,
+                        height: 1.4,
+                      ),
+                    ),
+                  ],
+                ),
+              ),
+            ],
+          ),
+          const SizedBox(height: 10),
+          Semantics(
+            button: true,
+            enabled: onOpenSettings != null,
+            label: '去系统设置开启通知权限',
+            child: SpringPressable(
+              key: buttonKey,
+              onTap: onOpenSettings,
+              borderRadius: 10,
+              rippleColor: theme.onAccent,
+              child: ConstrainedBox(
+                constraints: const BoxConstraints(minHeight: 44),
+                child: Container(
+                  padding: const EdgeInsets.symmetric(
+                    horizontal: 14,
+                    vertical: 10,
+                  ),
+                  decoration: BoxDecoration(
+                    color: theme.accent,
+                    borderRadius: BorderRadius.circular(10),
+                  ),
+                  alignment: Alignment.center,
+                  child: Row(
+                    mainAxisSize: MainAxisSize.min,
+                    mainAxisAlignment: MainAxisAlignment.center,
+                    children: <Widget>[
+                      Icon(
+                        Icons.settings_outlined,
+                        size: 15,
+                        color: theme.onAccent,
+                      ),
+                      const SizedBox(width: 6),
+                      Flexible(
+                        child: Text(
+                          '去系统设置开启',
+                          maxLines: 1,
+                          overflow: TextOverflow.ellipsis,
+                          style: ThemeTypography.bodyStyle(
+                            color: theme.onAccent,
+                            fontSize: 13.0,
+                            height: 1.15,
+                            fontWeight: FontWeight.w600,
+                          ),
+                        ),
+                      ),
+                    ],
+                  ),
+                ),
+              ),
+            ),
+          ),
+        ],
+      ),
+    );
+  }
+}
+
 enum _AnniversaryEditorOutcome { added, updated, deleted }
+
+class _AnniversaryEditorResult {
+  const _AnniversaryEditorResult({
+    required this.outcome,
+    this.reminderEnabled = false,
+    this.notificationPermissionDenied = false,
+  });
+
+  final _AnniversaryEditorOutcome outcome;
+  final bool reminderEnabled;
+  final bool notificationPermissionDenied;
+}
 
 class _AnniversaryEditorSheet extends StatefulWidget {
   const _AnniversaryEditorSheet({
@@ -1711,7 +2032,8 @@ class _AnniversaryEditorSheet extends StatefulWidget {
       _AnniversaryEditorSheetState();
 }
 
-class _AnniversaryEditorSheetState extends State<_AnniversaryEditorSheet> {
+class _AnniversaryEditorSheetState extends State<_AnniversaryEditorSheet>
+    with WidgetsBindingObserver {
   static const List<String> _presetTitles = <String>[
     '在一起',
     'TA 的生日',
@@ -1738,6 +2060,10 @@ class _AnniversaryEditorSheetState extends State<_AnniversaryEditorSheet> {
   late bool _isLeapMonth;
   late Set<int> _selectedLeadDays;
   late bool _reminderEnabled;
+  bool _notificationPermissionDenied = false;
+  bool _checkingNotificationPermission = false;
+  bool _openingNotificationSettings = false;
+  int _permissionRequestSeq = 0;
   bool _busy = false;
   bool _popped = false;
   String? _errorText;
@@ -1751,6 +2077,7 @@ class _AnniversaryEditorSheetState extends State<_AnniversaryEditorSheet> {
   @override
   void initState() {
     super.initState();
+    WidgetsBinding.instance.addObserver(this);
     final now = DateTime.now();
     final today = DateTime(now.year, now.month, now.day);
     final todayLunar =
@@ -1794,12 +2121,90 @@ class _AnniversaryEditorSheetState extends State<_AnniversaryEditorSheet> {
       _selectedLeadDays = Set<int>.from(AnniversaryItem.defaultLeadDays);
       _reminderEnabled = false;
     }
+
+    if (_reminderEnabled && widget.ritualsStore != null) {
+      _checkingNotificationPermission = true;
+      unawaited(
+        _refreshNotificationPermission(
+          rescheduleOnRestore: false,
+          notifyStart: false,
+        ),
+      );
+    }
   }
 
   @override
   void dispose() {
+    WidgetsBinding.instance.removeObserver(this);
     _titleCtrl.dispose();
     super.dispose();
+  }
+
+  @override
+  void didChangeAppLifecycleState(AppLifecycleState state) {
+    if (state != AppLifecycleState.resumed) return;
+    if (!_reminderEnabled || widget.ritualsStore == null) return;
+    unawaited(
+      _refreshNotificationPermission(
+        rescheduleOnRestore: true,
+        notifyStart: true,
+      ),
+    );
+  }
+
+  Future<void> _refreshNotificationPermission({
+    required bool rescheduleOnRestore,
+    required bool notifyStart,
+  }) async {
+    final ritualsStore = widget.ritualsStore;
+    if (ritualsStore == null || !_reminderEnabled) return;
+    final int seq = ++_permissionRequestSeq;
+    final bool wasDenied = _notificationPermissionDenied;
+    if (notifyStart && mounted && !_checkingNotificationPermission) {
+      setState(() => _checkingNotificationPermission = true);
+    }
+    final bool granted = await ritualsStore.checkNotificationPermission();
+    if (!mounted || seq != _permissionRequestSeq || !_reminderEnabled) return;
+    setState(() {
+      _checkingNotificationPermission = false;
+      _notificationPermissionDenied = !granted;
+    });
+    if (rescheduleOnRestore && wasDenied && granted) {
+      final bool hasSavedRecord =
+          _isEditing ||
+          widget.libraryStore.anniversaries.any((item) => item.reminderEnabled);
+      if (hasSavedRecord) {
+        await ritualsStore.syncFromLibrary(widget.libraryStore);
+      }
+      if (!mounted) return;
+      GlassToast.show(
+        context,
+        hasSavedRecord ? '系统通知已开启，已重新调度纪念日提醒' : '系统通知已开启，保存后到期提醒将按时弹出',
+        theme: GalleryModalSheetScope.themeOf(context) ?? widget.theme,
+        icon: Icons.notifications_active_outlined,
+      );
+    }
+  }
+
+  Future<void> _openNotificationSettings() async {
+    final ritualsStore = widget.ritualsStore;
+    if (ritualsStore == null || _openingNotificationSettings) return;
+    _openingNotificationSettings = true;
+    V3HapticsBridge.trigger('light_tap');
+    try {
+      final opened = await ritualsStore.openNotificationSettings();
+      if (!mounted) return;
+      if (!opened) {
+        GlassToast.show(
+          context,
+          '请前往系统设置手动开启本应用通知权限',
+          theme: GalleryModalSheetScope.themeOf(context) ?? widget.theme,
+          icon: Icons.settings_outlined,
+        );
+      }
+    } finally {
+      _openingNotificationSettings = false;
+    }
   }
 
   String _formatYmd(DateTime dt) {
@@ -1888,7 +2293,7 @@ class _AnniversaryEditorSheetState extends State<_AnniversaryEditorSheet> {
     });
   }
 
-  void _safePop(_AnniversaryEditorOutcome? result) {
+  void _safePop(_AnniversaryEditorResult? result) {
     if (_popped || !mounted) return;
     if (ModalRoute.of(context)?.isCurrent != true) return;
     _popped = true;
@@ -1961,15 +2366,33 @@ class _AnniversaryEditorSheetState extends State<_AnniversaryEditorSheet> {
   Future<void> _toggleReminder(bool enabled) async {
     if (_busy) return;
     V3HapticsBridge.trigger('light_tap');
+    if (!enabled) {
+      ++_permissionRequestSeq;
+      setState(() {
+        _reminderEnabled = false;
+        _notificationPermissionDenied = false;
+        _checkingNotificationPermission = false;
+      });
+      return;
+    }
+    final int seq = ++_permissionRequestSeq;
     setState(() {
-      _reminderEnabled = enabled;
-      if (enabled && _selectedLeadDays.isEmpty) {
+      _reminderEnabled = true;
+      if (_selectedLeadDays.isEmpty) {
         _selectedLeadDays = Set<int>.from(AnniversaryItem.defaultLeadDays);
       }
+      if (widget.ritualsStore != null) {
+        _checkingNotificationPermission = true;
+      }
     });
-    if (enabled && widget.ritualsStore != null) {
-      unawaited(widget.ritualsStore!.requestNotificationPermission());
-    }
+    if (widget.ritualsStore == null) return;
+    final bool granted = await widget.ritualsStore!
+        .requestNotificationPermission();
+    if (!mounted || seq != _permissionRequestSeq || !_reminderEnabled) return;
+    setState(() {
+      _checkingNotificationPermission = false;
+      _notificationPermissionDenied = !granted;
+    });
   }
 
   Future<void> _save() async {
@@ -2039,14 +2462,36 @@ class _AnniversaryEditorSheetState extends State<_AnniversaryEditorSheet> {
         mutated = true;
       }
       await store.flushChanges();
+      bool effectiveDenied = _notificationPermissionDenied;
+      if (_reminderEnabled &&
+          widget.ritualsStore != null &&
+          _checkingNotificationPermission) {
+        final bool granted = await widget.ritualsStore!
+            .checkNotificationPermission();
+        effectiveDenied = !granted;
+        if (mounted) {
+          setState(() {
+            _checkingNotificationPermission = false;
+            _notificationPermissionDenied = effectiveDenied;
+          });
+        }
+      }
       if (widget.ritualsStore != null) {
-        unawaited(widget.ritualsStore!.syncFromLibrary(store));
+        unawaited(
+          widget.ritualsStore!
+              .syncFromLibrary(store)
+              .catchError((Object _) {}),
+        );
       }
       if (!mounted) return;
       _safePop(
-        _isEditing
-            ? _AnniversaryEditorOutcome.updated
-            : _AnniversaryEditorOutcome.added,
+        _AnniversaryEditorResult(
+          outcome: _isEditing
+              ? _AnniversaryEditorOutcome.updated
+              : _AnniversaryEditorOutcome.added,
+          reminderEnabled: _reminderEnabled,
+          notificationPermissionDenied: _reminderEnabled && effectiveDenied,
+        ),
       );
     } on FormatException {
       if (mutated) store.restoreAnniversarySnapshot(snapshot);
@@ -2073,10 +2518,18 @@ class _AnniversaryEditorSheetState extends State<_AnniversaryEditorSheet> {
       deleted = store.deleteAnniversary(existing.id);
       await store.flushChanges();
       if (widget.ritualsStore != null) {
-        unawaited(widget.ritualsStore!.syncFromLibrary(store));
+        unawaited(
+          widget.ritualsStore!
+              .syncFromLibrary(store)
+              .catchError((Object _) {}),
+        );
       }
       if (!mounted) return;
-      _safePop(_AnniversaryEditorOutcome.deleted);
+      _safePop(
+        const _AnniversaryEditorResult(
+          outcome: _AnniversaryEditorOutcome.deleted,
+        ),
+      );
     } catch (_) {
       if (deleted) store.restoreAnniversarySnapshot(snapshot);
       if (mounted) setState(() => _errorText = '删除失败，请重试');
@@ -2584,6 +3037,24 @@ class _AnniversaryEditorSheetState extends State<_AnniversaryEditorSheet> {
                             ],
                           ),
                         ),
+                        if (_notificationPermissionDenied &&
+                            widget.ritualsStore != null) ...<Widget>[
+                          _NotificationPermissionDeniedBanner(
+                            bannerKey: const Key(
+                              'anniversary_notification_permission_denied_banner',
+                            ),
+                            buttonKey: const Key(
+                              'anniversary_open_notification_settings_btn',
+                            ),
+                            title: '系统通知权限未开启',
+                            message: '纪念日提醒规则将会保存，但系统通知权限未开启，到期提醒暂无法弹出。',
+                            theme: theme,
+                            onOpenSettings: _busy
+                                ? null
+                                : _openNotificationSettings,
+                          ),
+                          const SizedBox(height: 10),
+                        ],
                       ],
                       if (_errorText case final err?) ...<Widget>[
                         const SizedBox(height: 8),

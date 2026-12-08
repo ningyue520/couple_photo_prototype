@@ -53,6 +53,7 @@ class RitualsStore extends ChangeNotifier {
   Future<void>? _enterFreezeFuture;
   Timer? _debounce;
   Set<String> Function()? _hiddenPhotoIdsProvider;
+  bool? _lastKnownNotificationPermissionGranted;
 
   /// 注册「仅对我隐藏」照片 ID 提供者（供桌面小组件快照自动过滤隐藏照片，向后兼容）。
   void setHiddenPhotoIdsProvider(Set<String> Function()? provider) {
@@ -65,6 +66,10 @@ class RitualsStore extends ChangeNotifier {
   RitualsState get state => _state;
   WidgetPreference get widgetPreference => _state.widgetPreference;
   BucketListState get bucketList => _state.parsedBucketList;
+
+  /// 最近一次通过原生通道检测或申请得到的系统通知权限状态（未知时为 `null`）。
+  bool? get lastKnownNotificationPermissionGranted =>
+      _lastKnownNotificationPermissionGranted;
 
   /// 将本地日期规范化为 `YYYY-MM-DD` 自然日键。
   static String dayKeyOf(DateTime date) => formatBucketDayKey(date);
@@ -1458,14 +1463,80 @@ class RitualsStore extends ChangeNotifier {
     }
   }
 
-  /// 按需向系统申请通知权限（Android 13+ `POST_NOTIFICATIONS`）。
+  void _recordNotificationPermissionStatus(bool granted) {
+    _lastKnownNotificationPermissionGranted = granted;
+  }
+
+  /// 只读检查系统通知是否处于有效开启状态（覆盖全版本总开关与 Android 13+ 权限，不弹权限申请框）。
+  ///
+  /// 在无原生通道（`MissingPluginException`）或老测试 mock 返回 `null` 时，
+  /// 不盲目假装被拒以保持老测试兼容，回落至最近已知状态或 `true`；
+  /// 当通道显式返回 `bool`/`Map` 时准确反映结果并更新 `lastKnownNotificationPermissionGranted`。
+  Future<bool> checkNotificationPermission() async {
+    try {
+      final raw = await _widgetChannel.invokeMethod<Object?>(
+        'checkNotificationPermission',
+      );
+      if (raw == null) {
+        return _lastKnownNotificationPermissionGranted ?? true;
+      }
+      final bool granted;
+      if (raw is bool) {
+        granted = raw;
+      } else if (raw is Map) {
+        granted = raw['granted'] == true;
+      } else {
+        granted = false;
+      }
+      _recordNotificationPermissionStatus(granted);
+      return granted;
+    } on MissingPluginException {
+      return _lastKnownNotificationPermissionGranted ?? true;
+    } on PlatformException {
+      _recordNotificationPermissionStatus(false);
+      return false;
+    } on TypeError {
+      _recordNotificationPermissionStatus(false);
+      return false;
+    }
+  }
+
+  /// 按需向系统申请通知权限（覆盖全版本通知总开关与 Android 13+ `POST_NOTIFICATIONS`）。
   Future<bool> requestNotificationPermission() async {
     try {
       final raw = await _widgetChannel.invokeMethod<Object?>(
         'requestNotificationPermission',
       );
+      final bool granted;
+      if (raw is bool) {
+        granted = raw;
+      } else if (raw is Map) {
+        granted = raw['granted'] == true;
+      } else {
+        granted = false;
+      }
+      _recordNotificationPermissionStatus(granted);
+      return granted;
+    } on MissingPluginException {
+      _recordNotificationPermissionStatus(false);
+      return false;
+    } on PlatformException {
+      _recordNotificationPermissionStatus(false);
+      return false;
+    } on TypeError {
+      _recordNotificationPermissionStatus(false);
+      return false;
+    }
+  }
+
+  /// 拉起系统应用通知设置页（不支持或拉起失败时返回 `false`）。
+  Future<bool> openNotificationSettings() async {
+    try {
+      final raw = await _widgetChannel.invokeMethod<Object?>(
+        'openNotificationSettings',
+      );
       if (raw is bool) return raw;
-      if (raw is Map) return raw['granted'] == true;
+      if (raw is Map) return raw['opened'] == true || raw['ok'] == true;
       return false;
     } on MissingPluginException {
       return false;

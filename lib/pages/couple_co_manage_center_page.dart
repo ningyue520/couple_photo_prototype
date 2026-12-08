@@ -382,8 +382,8 @@ class CoupleCoManageCenterPage extends StatefulWidget {
   final String albumTitle;
   final List<String>? candidatePhotoIds;
   final CoupleLibraryBridge? coupleLibraryBridge;
-  final Future<void> Function(List<String> photoIds)? onCreateMatchedAlbum;
-  final Future<void> Function(List<String> photoIds)? onStarMatchedPhotos;
+  final Future<Object?> Function(List<String> photoIds)? onCreateMatchedAlbum;
+  final Future<Object?> Function(List<String> photoIds)? onStarMatchedPhotos;
   final int Function()? nowMsProvider;
   final Listenable? themeListenable;
   final AdaptivePhotoTheme Function()? themeResolver;

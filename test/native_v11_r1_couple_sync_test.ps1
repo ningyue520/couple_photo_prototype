@@ -1896,6 +1896,428 @@ fun main() {
         }
     }
 
+    // V11.8 R2 #43: 原生云会话安全存储读写 + URL 规范化 + 空间/设备/URL 隔离 + 密文零明文校验
+    run {
+        val r2Dir = File(sandbox, "v118_r2_cloud_session_store").apply { mkdirs() }
+        val ctx = Context(r2Dir)
+        val ctrl = CoupleSyncChannelController(ctx)
+        val spaceId = "sp_r2_cloud_alpha"
+        val memberId = "mem_r2_alice"
+        val deviceId = "dev_r2_pixel9"
+        val accessToken = "atk_r2_secret_9911_alpha"
+        val refreshToken = "rtk_r2_secret_8822_omega"
+        val accessExpMs = 1_800_000_111_000L
+        val refreshExpMs = 1_802_592_222_000L
+        try {
+            val saveOut = callMethod(
+                ctrl,
+                "saveCloudSessionTokens",
+                mapOf(
+                    "spaceId" to spaceId,
+                    "memberId" to memberId,
+                    "deviceId" to deviceId,
+                    "baseUrl" to "HTTPS://Sync.Example.com:443/",
+                    "accessToken" to accessToken,
+                    "refreshToken" to refreshToken,
+                    "accessTokenExpiresAtMs" to accessExpMs,
+                    "refreshTokenExpiresAtMs" to refreshExpMs,
+                ),
+            )
+            val loadNormalized = callMethod(
+                ctrl,
+                "loadCloudSessionTokens",
+                mapOf(
+                    "spaceId" to spaceId,
+                    "deviceId" to deviceId,
+                    "baseUrl" to "https://sync.example.com",
+                ),
+            )
+            val loadedMap = loadNormalized.value as? Map<*, *>
+            val fieldsMatch = loadedMap != null &&
+                loadedMap["spaceId"] == spaceId &&
+                loadedMap["memberId"] == memberId &&
+                loadedMap["deviceId"] == deviceId &&
+                loadedMap["baseUrl"] == "https://sync.example.com" &&
+                loadedMap["accessToken"] == accessToken &&
+                loadedMap["refreshToken"] == refreshToken &&
+                (loadedMap["accessTokenExpiresAtMs"] as? Number)?.toLong() == accessExpMs &&
+                (loadedMap["refreshTokenExpiresAtMs"] as? Number)?.toLong() == refreshExpMs
+
+            val diffUrlOut = callMethod(
+                ctrl,
+                "loadCloudSessionTokens",
+                mapOf(
+                    "spaceId" to spaceId,
+                    "deviceId" to deviceId,
+                    "baseUrl" to "https://other.example.com",
+                ),
+            )
+            val diffPortOut = callMethod(
+                ctrl,
+                "loadCloudSessionTokens",
+                mapOf(
+                    "spaceId" to spaceId,
+                    "deviceId" to deviceId,
+                    "baseUrl" to "https://sync.example.com:8443",
+                ),
+            )
+            val diffDeviceOut = callMethod(
+                ctrl,
+                "loadCloudSessionTokens",
+                mapOf(
+                    "spaceId" to spaceId,
+                    "deviceId" to "dev_r2_other",
+                    "baseUrl" to "https://sync.example.com",
+                ),
+            )
+            val diffSpaceOut = callMethod(
+                ctrl,
+                "loadCloudSessionTokens",
+                mapOf(
+                    "spaceId" to "sp_r2_cloud_other",
+                    "deviceId" to deviceId,
+                    "baseUrl" to "https://sync.example.com",
+                ),
+            )
+
+            val rawPrefs = ctx.getSharedPreferences("withyou_cloud_session_secure_v1", 0).getAll()
+            val hasCipherEntries = rawPrefs.keys.any { it.startsWith("cs_") && it.endsWith("_ct") }
+            val secrets = listOf(accessToken, refreshToken, spaceId)
+            val noPlaintextLeak = rawPrefs.isNotEmpty() && rawPrefs.entries.none { (k, v) ->
+                val vStr = v?.toString().orEmpty()
+                secrets.any { s -> k.contains(s) || vStr.contains(s) }
+            }
+            val seedFile = File(r2Dir, ".withyou_cloud_session_seed.bin")
+            val seedCreated = seedFile.isFile && seedFile.length() == 32L
+
+            check(
+                "V11.8 R2 cloud session save/load normalizes HTTPS:443 URL, enforces space/device/baseUrl isolation, and stores zero plaintext in prefs",
+                saveOut.errCode == null && saveOut.value == true &&
+                    loadNormalized.errCode == null && fieldsMatch &&
+                    diffUrlOut.errCode == null && diffUrlOut.value == null &&
+                    diffPortOut.errCode == null && diffPortOut.value == null &&
+                    diffDeviceOut.errCode == null && diffDeviceOut.value == null &&
+                    diffSpaceOut.errCode == null && diffSpaceOut.value == null &&
+                    hasCipherEntries && noPlaintextLeak && seedCreated,
+                "save=${saveOut.errCode}/${saveOut.value}, fields=$fieldsMatch, diffUrl=${diffUrlOut.value}, diffPort=${diffPortOut.value}, diffDev=${diffDeviceOut.value}, diffSp=${diffSpaceOut.value}, cipher=$hasCipherEntries, noLeak=$noPlaintextLeak, seed=$seedCreated",
+            )
+        } finally {
+            ctrl.dispose()
+        }
+    }
+
+    // V11.8 R2 #44: 单空间 clearCloudSessionTokens 隔离清理、全清自动擦除种子文件，以及 clearAllForRestore(clearCredentials=true) 物理擦除
+    run {
+        val r2CleanDir = File(sandbox, "v118_r2_cloud_session_clear").apply { mkdirs() }
+        val ctx = Context(r2CleanDir)
+        val ctrl = CoupleSyncChannelController(ctx)
+        val seedFile = File(r2CleanDir, ".withyou_cloud_session_seed.bin")
+        val prefs = ctx.getSharedPreferences("withyou_cloud_session_secure_v1", 0)
+        try {
+            val saveA = callMethod(
+                ctrl,
+                "saveCloudSessionTokens",
+                mapOf(
+                    "spaceId" to "sp_r2_clean_a",
+                    "memberId" to "mem_a",
+                    "deviceId" to "dev_a",
+                    "baseUrl" to "https://sync.example.com/",
+                    "accessToken" to "atk_clean_a",
+                    "refreshToken" to "rtk_clean_a",
+                    "accessTokenExpiresAtMs" to 1_800_001_000_000L,
+                    "refreshTokenExpiresAtMs" to 1_800_002_000_000L,
+                ),
+            )
+            val saveB = callMethod(
+                ctrl,
+                "saveCloudSessionTokens",
+                mapOf(
+                    "spaceId" to "sp_r2_clean_b",
+                    "memberId" to "mem_b",
+                    "deviceId" to "dev_b",
+                    "baseUrl" to "https://sync.example.com/",
+                    "accessToken" to "atk_clean_b",
+                    "refreshToken" to "rtk_clean_b",
+                    "accessTokenExpiresAtMs" to 1_800_003_000_000L,
+                    "refreshTokenExpiresAtMs" to 1_800_004_000_000L,
+                ),
+            )
+            val seedExistsAfterSave = seedFile.isFile && seedFile.length() == 32L
+
+            val clearA = callMethod(ctrl, "clearCloudSessionTokens", mapOf("spaceId" to "sp_r2_clean_a"))
+            val loadAAfterClearA = callMethod(
+                ctrl,
+                "loadCloudSessionTokens",
+                mapOf("spaceId" to "sp_r2_clean_a", "deviceId" to "dev_a", "baseUrl" to "https://sync.example.com"),
+            )
+            val loadBAfterClearA = callMethod(
+                ctrl,
+                "loadCloudSessionTokens",
+                mapOf("spaceId" to "sp_r2_clean_b", "deviceId" to "dev_b", "baseUrl" to "https://sync.example.com"),
+            )
+            val bSurvivedSingleClear = (loadBAfterClearA.value as? Map<*, *>)?.get("accessToken") == "atk_clean_b"
+            val seedKeptWhileBAlive = seedFile.isFile
+
+            val clearB = callMethod(ctrl, "clearCloudSessionTokens", mapOf("spaceId" to "sp_r2_clean_b"))
+            val loadBAfterClearAll = callMethod(
+                ctrl,
+                "loadCloudSessionTokens",
+                mapOf("spaceId" to "sp_r2_clean_b", "deviceId" to "dev_b", "baseUrl" to "https://sync.example.com"),
+            )
+            val seedGoneAfterAllCleared = !seedFile.exists() &&
+                !File(r2CleanDir, ".withyou_cloud_session_seed.bin.bak").exists() &&
+                !File(r2CleanDir, ".withyou_cloud_session_seed.bin.tmp").exists()
+            val prefsEmptyAfterAllCleared = prefs.getAll().isEmpty()
+
+            // 重新写入后验证 clearAllForRestore(clearCredentials = true) 彻底清零云端会话且物理擦除种子文件
+            val resaveOut = callMethod(
+                ctrl,
+                "saveCloudSessionTokens",
+                mapOf(
+                    "spaceId" to "sp_r2_restore_wipe",
+                    "memberId" to "mem_restore",
+                    "deviceId" to "dev_restore",
+                    "baseUrl" to "https://sync.example.com",
+                    "accessToken" to "atk_before_restore",
+                    "refreshToken" to "rtk_before_restore",
+                    "accessTokenExpiresAtMs" to 1_800_005_000_000L,
+                    "refreshTokenExpiresAtMs" to 1_800_006_000_000L,
+                ),
+            )
+            val loadBeforeRestore = callMethod(
+                ctrl,
+                "loadCloudSessionTokens",
+                mapOf("spaceId" to "sp_r2_restore_wipe", "deviceId" to "dev_restore", "baseUrl" to "https://sync.example.com"),
+            )
+            val seedRecreated = seedFile.isFile && seedFile.length() == 32L
+
+            ctrl.clearAllForRestore(clearCredentials = true)
+
+            val loadAfterRestore = callMethod(
+                ctrl,
+                "loadCloudSessionTokens",
+                mapOf("spaceId" to "sp_r2_restore_wipe", "deviceId" to "dev_restore", "baseUrl" to "https://sync.example.com"),
+            )
+            val seedGoneAfterRestore = !seedFile.exists() &&
+                !File(r2CleanDir, ".withyou_cloud_session_seed.bin.bak").exists() &&
+                !File(r2CleanDir, ".withyou_cloud_session_seed.bin.tmp").exists()
+            val prefsEmptyAfterRestore = prefs.getAll().isEmpty()
+            val seedField = CoupleSyncChannelController::class.java
+                .getDeclaredField("inMemoryCloudSessionFallbackSeed")
+                .apply { isAccessible = true }
+            val inMemorySeedCleared = seedField.get(ctrl) == null
+
+            check(
+                "V11.8 R2 clearCloudSessionTokens removes single space, auto-wipes .withyou_cloud_session_seed.bin when empty, and clearAllForRestore(true) wipes session + seed",
+                saveA.errCode == null && saveA.value == true &&
+                    saveB.errCode == null && saveB.value == true &&
+                    seedExistsAfterSave &&
+                    clearA.errCode == null && clearA.value == true &&
+                    loadAAfterClearA.errCode == null && loadAAfterClearA.value == null &&
+                    loadBAfterClearA.errCode == null && bSurvivedSingleClear && seedKeptWhileBAlive &&
+                    clearB.errCode == null && clearB.value == true &&
+                    loadBAfterClearAll.errCode == null && loadBAfterClearAll.value == null &&
+                    seedGoneAfterAllCleared && prefsEmptyAfterAllCleared &&
+                    resaveOut.errCode == null && resaveOut.value == true &&
+                    (loadBeforeRestore.value as? Map<*, *>)?.get("accessToken") == "atk_before_restore" &&
+                    seedRecreated &&
+                    loadAfterRestore.errCode == null && loadAfterRestore.value == null &&
+                    seedGoneAfterRestore && prefsEmptyAfterRestore && inMemorySeedCleared,
+                "seedAfterSave=$seedExistsAfterSave, bSurvived=$bSurvivedSingleClear, seedGoneAll=$seedGoneAfterAllCleared, prefsEmptyAll=$prefsEmptyAfterAllCleared, seedRecreated=$seedRecreated, loadAfterRestore=${loadAfterRestore.value}, seedGoneRestore=$seedGoneAfterRestore, prefsEmptyRestore=$prefsEmptyAfterRestore, memCleared=$inMemorySeedCleared",
+            )
+        } finally {
+            ctrl.dispose()
+        }
+    }
+
+    // V11.8 R2 & R6 #45: getCapabilities 在 solo 未唤醒 LAN 下宣告 cloudSessionSecureStorage 与 boundSafetyEmblemsV2
+    run {
+        val capsDir = File(sandbox, "v118_r2_r6_capabilities_solo").apply { mkdirs() }
+        val ctrl = CoupleSyncChannelController(Context(capsDir))
+        try {
+            val capsOut = callMethod(ctrl, "getCapabilities")
+            val caps = capsOut.value as? Map<*, *>
+            val lanInitField = CoupleSyncChannelController::class.java
+                .getDeclaredField("lanInitialized")
+                .apply { isAccessible = true }
+            val lanStillDormant = !(lanInitField.get(ctrl) as java.util.concurrent.atomic.AtomicBoolean).get()
+            check(
+                "V11.8 R2 & R6 getCapabilities advertises cloudSessionSecureStorage=true and boundSafetyEmblemsV2=true in solo mode without waking LAN",
+                capsOut.errCode == null &&
+                    caps != null &&
+                    caps["cloudSessionSecureStorage"] == true &&
+                    caps["boundSafetyEmblemsV2"] == true &&
+                    lanStillDormant,
+                "err=${capsOut.errCode}, cloudSession=${caps?.get("cloudSessionSecureStorage")}, boundV2=${caps?.get("boundSafetyEmblemsV2")}, lanDormant=$lanStillDormant",
+            )
+        } finally {
+            ctrl.dispose()
+        }
+    }
+
+    // V11.8 R6 #46: deriveBoundSafetyEmblemsV2 交换律、16 词表无放回唯一性、以及空间主密钥 / keyVersion 敏感性
+    run {
+        val keyA = ByteArray(32) { ((it * 7 + 13) and 0xFF).toByte() }
+        val keyB = keyA.copyOf().also { it[31] = (it[31].toInt() xor 0x01).toByte() }
+        val spaceId = "sp_r6_commute_test"
+        val pubA = "pk_r6_alice_ed25519_001"
+        val pubB = "pk_r6_bob_ed25519_002"
+
+        val fpAB = CoupleCryptoEngine.deriveBoundSafetyEmblemsV2(keyA, spaceId, pubA, pubB, keyVersion = 1)
+        val fpBA = CoupleCryptoEngine.deriveBoundSafetyEmblemsV2(keyA, spaceId, pubB, pubA, keyVersion = 1)
+        val fpDiffKey = CoupleCryptoEngine.deriveBoundSafetyEmblemsV2(keyB, spaceId, pubA, pubB, keyVersion = 1)
+        val fpDiffVer = CoupleCryptoEngine.deriveBoundSafetyEmblemsV2(keyA, spaceId, pubA, pubB, keyVersion = 2)
+
+        val catalogSet = CoupleCryptoEngine.SAFETY_EMBLEM_CATALOG_V2.toSet()
+        val validEmblems = CoupleCryptoEngine.SAFETY_EMBLEM_CATALOG_V2.size == 16 &&
+            fpAB.emblemIds.size == 4 &&
+            fpAB.emblemIds.toSet().size == 4 &&
+            fpAB.emblemIds.all { it in catalogSet }
+        val validFormat = fpAB.protocolVersion == 2 &&
+            fpAB.scope == "identity_and_space_key" &&
+            fpAB.keyVersion == 1 &&
+            fpAB.checkCode.length == 8 &&
+            fpAB.formattedCheckCode == "${fpAB.checkCode.substring(0, 4)}-${fpAB.checkCode.substring(4, 8)}" &&
+            fpAB.commitmentHex.length == 32 &&
+            Regex("^[0-9a-f]{32}$").matches(fpAB.commitmentHex)
+        val commutative = fpAB.emblemIds == fpBA.emblemIds &&
+            fpAB.checkCode == fpBA.checkCode &&
+            fpAB.formattedCheckCode == fpBA.formattedCheckCode &&
+            fpAB.commitmentHex == fpBA.commitmentHex
+        val keySensitive = fpDiffKey.commitmentHex != fpAB.commitmentHex &&
+            fpDiffKey.checkCode != fpAB.checkCode &&
+            fpDiffKey.emblemIds != fpAB.emblemIds
+        val versionSensitive = fpDiffVer.keyVersion == 2 &&
+            fpDiffVer.commitmentHex != fpAB.commitmentHex &&
+            fpDiffVer.checkCode != fpAB.checkCode &&
+            fpDiffVer.emblemIds != fpAB.emblemIds
+
+        check(
+            "V11.8 R6 deriveBoundSafetyEmblemsV2 is commutative for (pubA,pubB), draws 4 unique V2 catalog emblems, and changes on masterKey or keyVersion mutation",
+            validEmblems && validFormat && commutative && keySensitive && versionSensitive,
+            "validEmblems=$validEmblems, validFormat=$validFormat, commutative=$commutative, keySens=$keySensitive, verSens=$versionSensitive",
+        )
+    }
+
+    // V11.8 R6 #47: 原生通道 deriveSafetyEmblems V2 零明文出 Keystore 与 CoupleCryptoEngine 字节级一致
+    run {
+        val r6Dir = File(sandbox, "v118_r6_channel_v2_emblems").apply { mkdirs() }
+        val ctrl = CoupleSyncChannelController(Context(r6Dir))
+        val spaceId = "sp_r6_keystore_v2"
+        val pubA = "pk_r6_channel_alice"
+        val pubB = "pk_r6_channel_bob"
+        val masterKey = ByteArray(32) { ((it * 11 + 3) and 0xFF).toByte() }
+        val masterKeyB64 = CoupleCryptoEngine.encodeBase64(masterKey)
+        val masterKeyHex = CoupleCryptoEngine.toHex(masterKey)
+        try {
+            val storeOut = callMethod(
+                ctrl,
+                "storeSpaceMasterKey",
+                mapOf("spaceId" to spaceId, "spaceKeyB64" to masterKeyB64),
+            )
+            val deriveOut = callMethod(
+                ctrl,
+                "deriveSafetyEmblems",
+                mapOf(
+                    "spaceId" to spaceId,
+                    "publicKeyA" to pubA,
+                    "publicKeyB" to pubB,
+                    "keyVersion" to 2,
+                ),
+            )
+            val deriveReversed = callMethod(
+                ctrl,
+                "deriveSafetyEmblems",
+                mapOf(
+                    "spaceId" to spaceId,
+                    "publicKeyA" to pubB,
+                    "publicKeyB" to pubA,
+                    "keyVersion" to 2,
+                ),
+            )
+            val expected = CoupleCryptoEngine.deriveBoundSafetyEmblemsV2(
+                spaceMasterKey32 = masterKey,
+                spaceId = spaceId,
+                publicKeyA = pubA,
+                publicKeyB = pubB,
+                keyVersion = 2,
+            )
+            val resp = deriveOut.value as? Map<*, *>
+            val respRev = deriveReversed.value as? Map<*, *>
+            val exactMatch = resp != null &&
+                resp["ok"] == true &&
+                (resp["protocolVersion"] as? Number)?.toInt() == 2 &&
+                resp["scope"] == "identity_and_space_key" &&
+                (resp["keyVersion"] as? Number)?.toInt() == 2 &&
+                resp["emblemIds"] == expected.emblemIds &&
+                resp["checkCode"] == expected.checkCode &&
+                resp["formattedCheckCode"] == expected.formattedCheckCode &&
+                resp["commitmentHex"] == expected.commitmentHex &&
+                respRev != null &&
+                respRev["emblemIds"] == expected.emblemIds &&
+                respRev["checkCode"] == expected.checkCode &&
+                respRev["commitmentHex"] == expected.commitmentHex
+
+            val noKeyLeakInResp = resp != null && resp.entries.none { (k, v) ->
+                val kLower = k?.toString()?.lowercase(java.util.Locale.US).orEmpty()
+                val vStr = v?.toString().orEmpty()
+                kLower.contains("masterkey") ||
+                    kLower.contains("spacekey") ||
+                    kLower.contains("keyb64") ||
+                    kLower.contains("secret") ||
+                    vStr.contains(masterKeyB64) ||
+                    vStr.contains(masterKeyHex, ignoreCase = true)
+            }
+
+            check(
+                "V11.8 R6 native deriveSafetyEmblems V2 derives from Keystore without exporting masterKey and matches CoupleCryptoEngine byte-for-byte",
+                storeOut.errCode == null &&
+                    deriveOut.errCode == null &&
+                    deriveReversed.errCode == null &&
+                    exactMatch &&
+                    noKeyLeakInResp,
+                "storeErr=${storeOut.errCode}, deriveErr=${deriveOut.errCode}, exactMatch=$exactMatch, noKeyLeak=$noKeyLeakInResp, resp=$resp",
+            )
+        } finally {
+            ctrl.dispose()
+        }
+    }
+
+    // V11.8 R6 #48: Kotlin 与 Dart V2 固定测试向量跨端字节对齐（32B 0x00..0x1F, sp_vec_v2, pk_alice_v2, pk_bob_v2, v1）
+    run {
+        val vecMasterKey = ByteArray(32) { it.toByte() }
+        val vecFp = CoupleCryptoEngine.deriveBoundSafetyEmblemsV2(
+            spaceMasterKey32 = vecMasterKey,
+            spaceId = "sp_vec_v2",
+            publicKeyA = "pk_alice_v2",
+            publicKeyB = "pk_bob_v2",
+            keyVersion = 1,
+        )
+        val vecFpSwapped = CoupleCryptoEngine.deriveBoundSafetyEmblemsV2(
+            spaceMasterKey32 = vecMasterKey,
+            spaceId = "sp_vec_v2",
+            publicKeyA = "pk_bob_v2",
+            publicKeyB = "pk_alice_v2",
+            keyVersion = 1,
+        )
+        val expectedEmblems = listOf("spark", "bell", "pine", "moon")
+        val expectedCheckCode = "BJQGTV9K"
+        val expectedFormattedCode = "BJQG-TV9K"
+        val expectedCommitmentHex = "c9b3ccb1bcf3fd4c5caf0d6d33f3fd5f"
+        check(
+            "V11.8 R6 fixed cross-platform V2 test vector matches deterministic Dart/Kotlin HKDF-SHA256 output (emblems=${vecFp.emblemIds}, checkCode=${vecFp.checkCode}, commitment=${vecFp.commitmentHex})",
+            vecFp.protocolVersion == 2 &&
+                vecFp.scope == "identity_and_space_key" &&
+                vecFp.keyVersion == 1 &&
+                vecFp.emblemIds == expectedEmblems &&
+                vecFp.checkCode == expectedCheckCode &&
+                vecFp.formattedCheckCode == expectedFormattedCode &&
+                vecFp.commitmentHex == expectedCommitmentHex &&
+                vecFpSwapped == vecFp,
+            "got emblems=${vecFp.emblemIds}, checkCode=${vecFp.checkCode}, commitment=${vecFp.commitmentHex}",
+        )
+    }
+
     println("ALL $passed V11.8 ROUND-1/2/3 COUPLE SYNC NATIVE TESTS PASSED")
 }
 '@

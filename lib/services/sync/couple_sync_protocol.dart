@@ -886,6 +886,120 @@ class SyncEnvelopeAuthException implements Exception {
   String toString() => 'SyncEnvelopeAuthException: $message';
 }
 
+/// 安全纹章验真作用域分级（区分未验真、V1 仅身份公钥绑定与 V2 身份公钥 + 空间主密钥强绑定）。
+enum SafetyVerificationScope {
+  unverified('unverified'),
+  identityOnlyV1('identity_only_v1'),
+  identityAndSpaceKeyV2('identity_and_space_key_v2');
+
+  const SafetyVerificationScope(this.storageValue);
+  final String storageValue;
+
+  static SafetyVerificationScope fromStorage(String? raw) {
+    final cleaned = raw?.trim().toLowerCase();
+    return switch (cleaned) {
+      'identity_only_v1' || 'identity_only' || 'v1' =>
+        SafetyVerificationScope.identityOnlyV1,
+      'identity_and_space_key_v2' || 'identity_and_space_key' || 'v2' =>
+        SafetyVerificationScope.identityAndSpaceKeyV2,
+      _ => SafetyVerificationScope.unverified,
+    };
+  }
+}
+
+/// V2 强绑定安全纹章印记（同时承诺双方身份公钥、空间 ID、密钥版本与 32B 空间主密钥）。
+@immutable
+class BoundSafetyEmblemSeal {
+  const BoundSafetyEmblemSeal({
+    this.protocolVersion = 2,
+    required this.scope,
+    required this.emblemIds,
+    required this.checkCode,
+    required this.commitmentHex,
+    this.keyVersion = 1,
+  });
+
+  final int protocolVersion;
+  final SafetyVerificationScope scope;
+  final List<String> emblemIds;
+  final String checkCode;
+  final String commitmentHex;
+  final int keyVersion;
+
+  bool get isSpaceKeyBound =>
+      scope == SafetyVerificationScope.identityAndSpaceKeyV2;
+
+  String get formattedCheckCode => checkCode.length == 8
+      ? '${checkCode.substring(0, 4)}-${checkCode.substring(4, 8)}'
+      : checkCode;
+
+  /// 将 [emblemIds] 映射回 [SyncCryptoHelper.emblemCatalog] 中对应的视觉纹章对象。
+  List<SafetySealEmblem> get emblems {
+    final out = <SafetySealEmblem>[];
+    for (final id in emblemIds) {
+      for (final item in SyncCryptoHelper.emblemCatalog) {
+        if (item.code == id) {
+          out.add(item);
+          break;
+        }
+      }
+    }
+    return List<SafetySealEmblem>.unmodifiable(out);
+  }
+
+  Map<String, dynamic> toJson() => <String, dynamic>{
+    'protocolVersion': protocolVersion,
+    'scope': scope.storageValue,
+    'emblemIds': List<String>.from(emblemIds),
+    'checkCode': checkCode,
+    'commitmentHex': commitmentHex,
+    'keyVersion': keyVersion,
+  };
+
+  factory BoundSafetyEmblemSeal.fromJson(Map<String, dynamic> json) {
+    final rawIds = json['emblemIds'];
+    final ids = <String>[];
+    if (rawIds is List) {
+      for (final item in rawIds) {
+        final cleaned = item?.toString().trim() ?? '';
+        if (cleaned.isNotEmpty) ids.add(cleaned);
+      }
+    }
+    return BoundSafetyEmblemSeal(
+      protocolVersion: _protoFiniteInt(json['protocolVersion'], fallback: 2),
+      scope: SafetyVerificationScope.fromStorage(
+        _protoNullableTrimmedString(json['scope']),
+      ),
+      emblemIds: List<String>.unmodifiable(ids),
+      checkCode: _protoTrimmedString(json['checkCode']),
+      commitmentHex: _protoTrimmedString(json['commitmentHex']).toLowerCase(),
+      keyVersion: _protoFiniteInt(json['keyVersion'], fallback: 1),
+    );
+  }
+
+  @override
+  bool operator ==(Object other) {
+    return identical(this, other) ||
+        (other is BoundSafetyEmblemSeal &&
+            other.protocolVersion == protocolVersion &&
+            other.scope == scope &&
+            listEquals(other.emblemIds, emblemIds) &&
+            other.checkCode == checkCode &&
+            other.commitmentHex == commitmentHex &&
+            other.keyVersion == keyVersion);
+  }
+
+  @override
+  int get hashCode => Object.hash(
+    protocolVersion,
+    scope,
+    Object.hashAll(emblemIds),
+    checkCode,
+    commitmentHex,
+    keyVersion,
+  );
+}
+
 /// 纯 Dart 零依赖认证加密与确定性 256-bit 摘要工具。
 ///
 /// 职责定位：
@@ -1295,10 +1409,15 @@ abstract final class SyncCryptoHelper {
     return buffer.toString();
   }
 
-  /// 基于 `spaceId` 与两位成员公钥（自动排序对称化）确定性派生 4 枚安全纹章。
+  static const String _crockfordBase32Alphabet =
+      '0123456789ABCDEFGHJKMNPQRSTVWXYZ';
+  static const String _safetyEmblemV2SaltText =
+      'withyou-v11-safety-emblem-v2-salt';
+
+  /// 【v1 兼容实现】仅基于 `spaceId` 与两位成员身份公钥（自动排序对称化）确定性派生 4 枚安全纹章。
   ///
-  /// 双方无论谁先谁后，只要空间 ID 与双方公钥完全一致，必定看到一模一样的 4 枚纹章；
-  /// 若存在中间人篡改任意一方公钥，派生的纹章序列将立刻失配。
+  /// 注意：本方法为 `v1` 协议，仅绑定 `spaceId + sorted(publicKeyA, publicKeyB)` 身份公钥，
+  /// **不绑定空间主密钥**；新配对与高安全验真请使用 [deriveBoundSafetyEmblemsV2]。
   static List<SafetySealEmblem> deriveSafetyEmblems({
     required String spaceId,
     required String publicKeyA,
@@ -1325,6 +1444,100 @@ abstract final class SyncCryptoHelper {
       fallback += 1;
     }
     return List<SafetySealEmblem>.unmodifiable(selected);
+  }
+
+  /// 将空间主密钥（Base64URL / 标准 Base64，或测试 UTF-8 串）解码并归一化为严格 32 字节 IKM。
+  static Uint8List _normalizeSpaceKey32ForV2(String spaceKeyMaterialB64) {
+    final trimmed = spaceKeyMaterialB64.trim();
+    if (trimmed.isEmpty) {
+      throw ArgumentError.value(
+        spaceKeyMaterialB64,
+        'spaceKeyMaterialB64',
+        'V2 安全纹章派生必须提供非空空间主密钥',
+      );
+    }
+    Uint8List rawBytes;
+    final compact = trimmed
+        .replaceAll(RegExp(r'\s+'), '')
+        .replaceAll('-', '+')
+        .replaceAll('_', '/');
+    try {
+      rawBytes = Uint8List.fromList(base64.decode(base64.normalize(compact)));
+    } catch (_) {
+      rawBytes = Uint8List.fromList(utf8.encode(trimmed));
+    }
+    if (rawBytes.length == 32) {
+      return rawBytes;
+    }
+    return sha256Bytes(rawBytes);
+  }
+
+  /// 【v2 强绑定实现】基于 32B 空间主密钥 + `spaceId` + `keyVersion` + 排序后双方身份公钥，
+  /// 经 RFC 5869 HKDF-SHA256 确定性派生 4 枚无放回安全纹章、8 位 Crockford Base32 校验码与 32 位 commitmentHex。
+  ///
+  /// 与 Android 原生 Kotlin `CoupleCryptoEngine` 100% 字节级一致：
+  /// - `ikm`: Base64URL/Base64 解码后的 32B 空间主密钥（若非 32B 则经 SHA-256 归一化至 32B）；
+  /// - `salt`: `utf8("withyou-v11-safety-emblem-v2-salt")`；
+  /// - `info`: `utf8("withyou:v11:safety-emblems:v2|$sid|v$ver|${sorted[0]}|${sorted[1]}")`，`L = 32`；
+  /// - `commitmentHex`: `okm[0..15]`（16 字节 -> 32 位小写 hex）；
+  /// - `emblemIds`: 按 `emblemCatalog`（16 枚原序）无放回抽取 4 枚，索引 `((okm[i*2] << 8) | okm[i*2+1]) % remaining.length`；
+  /// - `checkCode`: `okm[8..12]`（40 bits）按 Crockford Base32 编码为 8 字符。
+  static BoundSafetyEmblemSeal deriveBoundSafetyEmblemsV2({
+    required String spaceId,
+    required String publicKeyA,
+    required String publicKeyB,
+    required String spaceKeyMaterialB64,
+    int keyVersion = 1,
+  }) {
+    if (keyVersion < 1) {
+      throw ArgumentError.value(
+        keyVersion,
+        'keyVersion',
+        'V2 安全纹章 keyVersion 必须 >= 1',
+      );
+    }
+    final sid = spaceId.trim();
+    final sorted = <String>[publicKeyA.trim(), publicKeyB.trim()]..sort();
+    final ikm = _normalizeSpaceKey32ForV2(spaceKeyMaterialB64);
+    final salt = utf8.encode(_safetyEmblemV2SaltText);
+    final info = utf8.encode(
+      'withyou:v11:safety-emblems:v2|$sid|v$keyVersion|${sorted[0]}|${sorted[1]}',
+    );
+    final okm = hkdfSha256(ikm: ikm, salt: salt, info: info, length: 32);
+
+    final commitmentHex = bytesToHex(Uint8List.sublistView(okm, 0, 16));
+
+    final remaining = emblemCatalog.map((e) => e.code).toList();
+    final emblemIds = <String>[];
+    for (var i = 0; i < 4; i++) {
+      final hi = okm[i * 2] & 0xFF;
+      final lo = okm[i * 2 + 1] & 0xFF;
+      final idx = ((hi << 8) | lo) % remaining.length;
+      emblemIds.add(remaining.removeAt(idx));
+    }
+
+    var bitBuffer = 0;
+    var bitCount = 0;
+    final checkCodeBuf = StringBuffer();
+    for (var i = 8; i < 13; i++) {
+      bitBuffer = ((bitBuffer << 8) | (okm[i] & 0xFF)) & 0xFFFF;
+      bitCount += 8;
+      while (bitCount >= 5) {
+        bitCount -= 5;
+        final charIdx = (bitBuffer >> bitCount) & 0x1F;
+        checkCodeBuf.write(_crockfordBase32Alphabet[charIdx]);
+        bitBuffer &= (1 << bitCount) - 1;
+      }
+    }
+
+    return BoundSafetyEmblemSeal(
+      protocolVersion: 2,
+      scope: SafetyVerificationScope.identityAndSpaceKeyV2,
+      emblemIds: List<String>.unmodifiable(emblemIds),
+      checkCode: checkCodeBuf.toString(),
+      commitmentHex: commitmentHex,
+      keyVersion: keyVersion,
+    );
   }
 
   /// 使用 HKDF-SHA256 + 随机 12B Nonce + SHA-256-CTR + Encrypt-then-MAC (HMAC-SHA256)
@@ -1933,6 +2146,48 @@ class SyncPushResult {
   }
 }
 
+/// 单条远端拉取源项描述（用于两阶段拉取确认与按组有序游标提交，如 WebDAV 相对路径对象）。
+@immutable
+class SyncPulledSourceItem {
+  const SyncPulledSourceItem({
+    required this.sourceId,
+    required this.groupKey,
+    required this.cursor,
+    this.envelopeIds = const <String>[],
+    this.selfEchoOnly = false,
+    this.decodeCorrupted = false,
+  });
+
+  final String sourceId;
+  final String groupKey;
+  final String cursor;
+  final List<String> envelopeIds;
+  final bool selfEchoOnly;
+  final bool decodeCorrupted;
+
+  @override
+  bool operator ==(Object other) {
+    return identical(this, other) ||
+        (other is SyncPulledSourceItem &&
+            other.sourceId == sourceId &&
+            other.groupKey == groupKey &&
+            other.cursor == cursor &&
+            listEquals(other.envelopeIds, envelopeIds) &&
+            other.selfEchoOnly == selfEchoOnly &&
+            other.decodeCorrupted == decodeCorrupted);
+  }
+
+  @override
+  int get hashCode => Object.hash(
+    sourceId,
+    groupKey,
+    cursor,
+    Object.hashAll(envelopeIds),
+    selfEchoOnly,
+    decodeCorrupted,
+  );
+}
+
 /// 拉取增量加密信封批结果。
 @immutable
 class SyncPullResult {
@@ -1944,6 +2199,11 @@ class SyncPullResult {
     this.bytesReceived = 0,
     this.errorCode,
     this.errorMessage,
+    this.partialFailure = false,
+    this.failedSourceCount = 0,
+    this.partialErrorCode,
+    this.partialErrorMessage,
+    this.pulledSources = const <SyncPulledSourceItem>[],
   });
 
   final List<SyncEnvelopeV1> envelopes;
@@ -1953,8 +2213,15 @@ class SyncPullResult {
   final int bytesReceived;
   final String? errorCode;
   final String? errorMessage;
+  final bool partialFailure;
+  final int failedSourceCount;
+  final String? partialErrorCode;
+  final String? partialErrorMessage;
+  final List<SyncPulledSourceItem> pulledSources;
 
   bool get isOk => errorCode == null;
+
+  bool get isComplete => isOk && !partialFailure;
 
   factory SyncPullResult.empty({String? nextCursor}) {
     return SyncPullResult(
@@ -1966,11 +2233,13 @@ class SyncPullResult {
   factory SyncPullResult.failure({
     required String errorCode,
     String? errorMessage,
+    int failedSourceCount = 0,
   }) {
     return SyncPullResult(
       envelopes: const <SyncEnvelopeV1>[],
       errorCode: errorCode,
       errorMessage: errorMessage,
+      failedSourceCount: failedSourceCount,
     );
   }
 }
@@ -2199,6 +2468,147 @@ abstract class CoupleSyncDeviceRevocationPublisher {
     required String targetDeviceId,
     String reason = '',
   });
+}
+
+/// 支持两阶段拉取确认与按组有序前缀游标推进的可选扩展接口（如 WebDAV 异步对象存储）。
+abstract interface class CoupleSyncPullAckTransport {
+  String? acknowledgePullBatch({
+    String? baseCursor,
+    required Set<String> acceptedSourceIds,
+    Set<String> quarantinedSourceIds = const <String>{},
+    Set<String> failedSourceIds = const <String>{},
+  });
+}
+
+/// 暴露当前传输适配器所绑定的规范化远端仓库标识（用于多后端/多账号游标桶隔离）。
+abstract interface class CoupleSyncRepositoryIdentityProvider {
+  String? get activeRepositoryIdentity;
+}
+
+/// 跨传输通道/跨后端/跨账号游标桶标识规范化纯静态工具。
+abstract final class SyncRepositoryIdentityHelper {
+  static const String defaultWebDavRoot = 'withyou_sync';
+
+  /// 规范化端点 URL：仅允许 `https://` 或测试 `http://`，小写 scheme/host、
+  /// 剥离默认端口（`:443` / `:80`）并去掉多余尾部 `/`；非法地址返回 `null`。
+  static String? normalizeEndpointUrl(String? rawUrl) {
+    if (rawUrl == null) return null;
+    final trimmed = rawUrl.trim();
+    if (trimmed.isEmpty || trimmed.length > 1024) return null;
+    for (var i = 0; i < trimmed.length; i++) {
+      final code = trimmed.codeUnitAt(i);
+      if (code <= 0x20 || code == 0x7F || code == 0x5C) return null;
+    }
+
+    final uri = Uri.tryParse(trimmed);
+    if (uri == null) return null;
+    final scheme = uri.scheme.toLowerCase();
+    if (scheme != 'https' && scheme != 'http') return null;
+    if (uri.userInfo.isNotEmpty || uri.hasQuery || uri.hasFragment) return null;
+    if (uri.hasPort && (uri.port < 1 || uri.port > 65535)) return null;
+
+    final hostLower = uri.host.trim().toLowerCase();
+    if (hostLower.isEmpty) return null;
+
+    var cleanPath = uri.path;
+    if (cleanPath.contains('..') || cleanPath.contains('\\')) return null;
+    while (cleanPath.endsWith('/')) {
+      cleanPath = cleanPath.substring(0, cleanPath.length - 1);
+    }
+
+    final defaultPort = scheme == 'https' ? 443 : 80;
+    final int? effectivePort =
+        uri.hasPort && uri.port != defaultPort ? uri.port : null;
+
+    return Uri(
+      scheme: scheme,
+      host: hostLower,
+      port: effectivePort,
+      path: cleanPath,
+    ).toString();
+  }
+
+  /// 生成 Cloud 同步仓库唯一标识：`cloud|url=<normalized>`。
+  static String? buildCloudRepoId(String? baseUrl) {
+    final normalized = normalizeEndpointUrl(baseUrl);
+    if (normalized == null) return null;
+    return 'cloud|url=$normalized';
+  }
+
+  /// 生成 WebDAV 同步仓库唯一标识：`webdav|url=<normalized>|root=/<sanitizedRoot>[|u=<sha256_12>]`。
+  ///
+  /// - `rootPath` 清洗首尾斜杠与冗余空段，为空时默认 `'withyou_sync'`；含越界路径段时返回 `null`；
+  /// - 仅在传入非空 `username` 时规范化小写并拼接短 SHA-256 前 12 位，无 `username` 时不拼确保冷启一致。
+  static String? buildWebDavRepoId(
+    String? baseUrl, {
+    String? rootPath,
+    String? username,
+  }) {
+    final normalized = normalizeEndpointUrl(baseUrl);
+    if (normalized == null) return null;
+
+    final sanitizedRoot = _sanitizeWebDavRootPath(rootPath);
+    if (sanitizedRoot == null) return null;
+
+    final cleanUser = username?.trim().toLowerCase() ?? '';
+    final userSuffix = cleanUser.isEmpty
+        ? ''
+        : '|u=${SyncCryptoHelper.sha256Hex(cleanUser).substring(0, 12)}';
+    return 'webdav|url=$normalized|root=/$sanitizedRoot$userSuffix';
+  }
+
+  static String? _sanitizeWebDavRootPath(String? rawRoot) {
+    if (rawRoot == null) return defaultWebDavRoot;
+    final trimmed = rawRoot.trim();
+    if (trimmed.isEmpty) return defaultWebDavRoot;
+    if (trimmed.contains('\\') ||
+        trimmed.contains('?') ||
+        trimmed.contains('#')) {
+      return null;
+    }
+    for (var i = 0; i < trimmed.length; i++) {
+      final code = trimmed.codeUnitAt(i);
+      if (code < 0x20 || code == 0x7F) return null;
+    }
+    final segments = <String>[];
+    for (final rawSeg in trimmed.split('/')) {
+      final seg = rawSeg.trim();
+      if (seg.isEmpty) continue;
+      if (seg == '.' || seg == '..' || seg.contains('..')) return null;
+      segments.add(seg);
+    }
+    if (segments.isEmpty) return defaultWebDavRoot;
+    return segments.join('/');
+  }
+
+  /// 生成局域网对端仓库唯一标识：优先 `lan|peer=<peerDeviceId>`，否则 `lan|addr=<host>:<port>`。
+  static String? buildLanRepoId({
+    String? peerDeviceId,
+    String? host,
+    int? port,
+  }) {
+    final cleanPeer = peerDeviceId?.trim() ?? '';
+    if (cleanPeer.isNotEmpty) {
+      return 'lan|peer=$cleanPeer';
+    }
+    final cleanHost = host?.trim().toLowerCase() ?? '';
+    if (cleanHost.isNotEmpty && port != null && port > 0 && port <= 65535) {
+      return 'lan|addr=$cleanHost:$port';
+    }
+    return null;
+  }
+
+  /// 构造 V2 作用域隔离游标桶键：`v2|space=<spaceId>|kind=<kind>|repo=<repoId>`。
+  static String buildCursorBucketKey({
+    required String spaceId,
+    required SyncTransportKind kind,
+    required String repositoryIdentity,
+  }) =>
+      'v2|space=${spaceId.trim()}|kind=${kind.storageValue}|repo=${repositoryIdentity.trim()}';
+
+  /// 判断游标桶键是否为 V2 作用域隔离键。
+  static bool isScopedCursorBucketKey(String key) =>
+      key.startsWith('v2|space=');
 }
 
 /// 为任意 [CoupleSyncTransport] 提供零破坏兼容的上下行解绑、设备吊销与认证同屏能力扩展。
@@ -2496,12 +2906,13 @@ class _StoredEnvelope {
   final SyncEnvelopeV1 envelope;
 }
 
-/// 全内存双机并发加密同步传输适配器（实现 [CoupleSyncTransport]、[CoupleSyncUnbindSignaling] 与 [CoupleSyncUnbindPublisher]）。
+/// 全内存双机并发加密同步传输适配器（实现 [CoupleSyncTransport]、[CoupleSyncUnbindSignaling]、[CoupleSyncUnbindPublisher] 与 [CoupleSyncRepositoryIdentityProvider]）。
 class MockDualDeviceTransport
     implements
         CoupleSyncTransport,
         CoupleSyncUnbindSignaling,
-        CoupleSyncUnbindPublisher {
+        CoupleSyncUnbindPublisher,
+        CoupleSyncRepositoryIdentityProvider {
   MockDualDeviceTransport({
     required this.hub,
     required this.deviceId,
@@ -2551,6 +2962,21 @@ class MockDualDeviceTransport
 
   @override
   bool get isConfigured => _config != null;
+
+  @override
+  String? get activeRepositoryIdentity {
+    final cfg = _config;
+    if (cfg != null) {
+      final rawUrl = cfg.endpointUrl ?? cfg.cloudBaseUrl ?? cfg.webdavBaseUrl;
+      final normalized = SyncRepositoryIdentityHelper.normalizeEndpointUrl(
+        rawUrl,
+      );
+      if (normalized != null) {
+        return 'mock|url=$normalized';
+      }
+    }
+    return 'mock|hub=${identityHashCode(hub)}';
+  }
 
   @override
   Stream<SyncTransportConnectionState> get connectionStateStream =>

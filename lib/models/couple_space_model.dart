@@ -1,6 +1,8 @@
 import 'package:flutter/foundation.dart';
 import 'package:flutter/widgets.dart' show Characters;
 
+import '../services/sync/couple_sync_protocol.dart'
+    show SafetyVerificationScope;
 import 'text_highlight_span.dart';
 
 /// V11.7 同步单行文本安全净化器（供同屏弹幕、照片图钉批注与涟漪标签统一复用）：
@@ -1077,6 +1079,9 @@ class CoupleSpace {
     this.spaceKeyFingerprint = '',
     this.safetyEmblems = const <SafetySealEmblem>[],
     this.safetyVerified = false,
+    this.safetyVerificationScope = SafetyVerificationScope.unverified,
+    this.safetyVerificationKeyVersion = 0,
+    this.safetyVerificationCommitmentHex,
     this.syncStatus = CoupleSyncStatus.soloOffline,
     this.bandwidthPolicy = SyncBandwidthPolicy.fastSaver,
     this.transportKind = SyncTransportKind.none,
@@ -1099,6 +1104,9 @@ class CoupleSpace {
   final String spaceKeyFingerprint;
   final List<SafetySealEmblem> safetyEmblems;
   final bool safetyVerified;
+  final SafetyVerificationScope safetyVerificationScope;
+  final int safetyVerificationKeyVersion;
+  final String? safetyVerificationCommitmentHex;
   final CoupleSyncStatus syncStatus;
   final SyncBandwidthPolicy bandwidthPolicy;
   final SyncTransportKind transportKind;
@@ -1161,6 +1169,10 @@ class CoupleSpace {
     String? spaceKeyFingerprint,
     List<SafetySealEmblem>? safetyEmblems,
     bool? safetyVerified,
+    SafetyVerificationScope? safetyVerificationScope,
+    int? safetyVerificationKeyVersion,
+    String? safetyVerificationCommitmentHex,
+    bool clearSafetyVerificationCommitmentHex = false,
     CoupleSyncStatus? syncStatus,
     SyncBandwidthPolicy? bandwidthPolicy,
     SyncTransportKind? transportKind,
@@ -1193,6 +1205,14 @@ class CoupleSpace {
           ? this.safetyEmblems
           : List<SafetySealEmblem>.unmodifiable(safetyEmblems),
       safetyVerified: safetyVerified ?? this.safetyVerified,
+      safetyVerificationScope:
+          safetyVerificationScope ?? this.safetyVerificationScope,
+      safetyVerificationKeyVersion:
+          safetyVerificationKeyVersion ?? this.safetyVerificationKeyVersion,
+      safetyVerificationCommitmentHex: clearSafetyVerificationCommitmentHex
+          ? null
+          : (safetyVerificationCommitmentHex ??
+                this.safetyVerificationCommitmentHex),
       syncStatus: syncStatus ?? this.syncStatus,
       bandwidthPolicy: bandwidthPolicy ?? this.bandwidthPolicy,
       transportKind: transportKind ?? this.transportKind,
@@ -1225,6 +1245,9 @@ class CoupleSpace {
         .map((e) => e.toJson())
         .toList(growable: false),
     'safetyVerified': safetyVerified,
+    'safetyVerificationScope': safetyVerificationScope.storageValue,
+    'safetyVerificationKeyVersion': safetyVerificationKeyVersion,
+    'safetyVerificationCommitmentHex': ?safetyVerificationCommitmentHex,
     'syncStatus': syncStatus.storageValue,
     'bandwidthPolicy': bandwidthPolicy.storageValue,
     'transportKind': transportKind.storageValue,
@@ -1283,6 +1306,35 @@ class CoupleSpace {
       }
     }
     final parsedKeyVersion = _parseInt(json['spaceKeyVersion'], fallback: 1);
+    final parsedSafetyVerified = _parseBool(json['safetyVerified']);
+    final rawSafetyScope = _parseNullableString(json['safetyVerificationScope']);
+    final SafetyVerificationScope parsedSafetyScope;
+    if (rawSafetyScope != null && rawSafetyScope.trim().isNotEmpty) {
+      final decodedScope = SafetyVerificationScope.fromStorage(rawSafetyScope);
+      parsedSafetyScope = parsedSafetyVerified
+          ? (decodedScope == SafetyVerificationScope.unverified
+                ? SafetyVerificationScope.identityOnlyV1
+                : decodedScope)
+          : SafetyVerificationScope.unverified;
+    } else if (parsedSafetyVerified) {
+      // 旧快照缺失 safetyVerificationScope 时保守降落为 identityOnlyV1，绝不静默升格为 V2。
+      parsedSafetyScope = SafetyVerificationScope.identityOnlyV1;
+    } else {
+      parsedSafetyScope = SafetyVerificationScope.unverified;
+    }
+    final parsedSafetyKeyVersion =
+        parsedSafetyScope == SafetyVerificationScope.unverified
+        ? 0
+        : _parseNonNegativeInt(json['safetyVerificationKeyVersion']);
+    final rawSafetyCommitment = _parseNullableString(
+      json['safetyVerificationCommitmentHex'],
+    )?.trim().toLowerCase();
+    final parsedSafetyCommitment =
+        parsedSafetyScope == SafetyVerificationScope.unverified ||
+            rawSafetyCommitment == null ||
+            rawSafetyCommitment.isEmpty
+        ? null
+        : rawSafetyCommitment;
     return CoupleSpace(
       spaceId: _parseString(json['spaceId']).trim(),
       spaceName: _parseString(json['spaceName'], fallback: '我们的记忆空间').trim(),
@@ -1295,7 +1347,10 @@ class CoupleSpace {
       spaceKeyVersion: parsedKeyVersion < 1 ? 1 : parsedKeyVersion,
       spaceKeyFingerprint: _parseString(json['spaceKeyFingerprint']).trim(),
       safetyEmblems: List<SafetySealEmblem>.unmodifiable(emblems),
-      safetyVerified: _parseBool(json['safetyVerified']),
+      safetyVerified: parsedSafetyVerified,
+      safetyVerificationScope: parsedSafetyScope,
+      safetyVerificationKeyVersion: parsedSafetyKeyVersion,
+      safetyVerificationCommitmentHex: parsedSafetyCommitment,
       syncStatus: CoupleSyncStatus.fromStorage(
         _parseNullableString(json['syncStatus']),
       ),

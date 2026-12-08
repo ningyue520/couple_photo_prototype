@@ -3207,25 +3207,18 @@ class AlbumLibraryStore extends ChangeNotifier {
     _scheduleWrite();
   }
 
-  AlbumModel createAlbum({
+  ({AlbumModel album, String cleanCat}) _buildNewAlbum({
     required String title,
-    String subtitle = '',
-    String? date,
-    String category = '',
-    List<PhotoItem> initialPhotos = const <PhotoItem>[],
-    bool isPinned = false,
-    String? bgmPath,
-    String? bgmTitle,
-    bool emitSyncEvent = true,
+    required String subtitle,
+    required String? date,
+    required String category,
+    required List<PhotoItem> initialPhotos,
+    required bool isPinned,
+    required String? bgmPath,
+    required String? bgmTitle,
   }) {
-    if (_disposed || _storageFrozen) {
-      throw StateError('Storage is frozen or disposed during createAlbum');
-    }
     final cleanTitle = AlbumCrudHelper.sanitizeAlbumTitle(title);
     final cleanCat = AlbumCrudHelper.sanitizeCategory(category);
-    if (cleanCat.isNotEmpty && !_categories.contains(cleanCat)) {
-      _categories.add(cleanCat);
-    }
     final now = DateTime.now();
     final nowMs = now.millisecondsSinceEpoch;
     final cleanDate = (date == null || date.trim().isEmpty)
@@ -3256,6 +3249,40 @@ class AlbumLibraryStore extends ChangeNotifier {
           ? cleanBgmTitle
           : null,
     );
+    return (album: album, cleanCat: cleanCat);
+  }
+
+  AlbumModel createAlbum({
+    required String title,
+    String subtitle = '',
+    String? date,
+    String category = '',
+    List<PhotoItem> initialPhotos = const <PhotoItem>[],
+    bool isPinned = false,
+    String? bgmPath,
+    String? bgmTitle,
+    bool emitSyncEvent = true,
+  }) {
+    if (_disposed || _storageFrozen) {
+      throw StateError('Storage is frozen or disposed during createAlbum');
+    }
+    final built = _buildNewAlbum(
+      title: title,
+      subtitle: subtitle,
+      date: date,
+      category: category,
+      initialPhotos: initialPhotos,
+      isPinned: isPinned,
+      bgmPath: bgmPath,
+      bgmTitle: bgmTitle,
+    );
+    final album = built.album;
+    final cleanCat = built.cleanCat;
+    final id = album.albumId;
+    final photos = album.photos;
+    if (cleanCat.isNotEmpty && !_categories.contains(cleanCat)) {
+      _categories.add(cleanCat);
+    }
     _albums.add(album);
     _recentlyAddedAlbumId = id;
     for (final p in photos) {
@@ -3264,6 +3291,124 @@ class AlbumLibraryStore extends ChangeNotifier {
     notifyListeners();
     _scheduleWrite();
     unawaited(_hydratePalettes());
+    if (emitSyncEvent) {
+      _emitLocalMutation(
+        LocalLibraryMutationEvent(
+          kind: LocalLibraryMutationKind.albumCreated,
+          albumId: id,
+          album: album,
+          photos: photos,
+          photoIds: photos.map((p) => p.id).toList(growable: false),
+        ),
+      );
+    }
+    return album;
+  }
+
+  /// 原子创建相册并等待快照持久化落盘确认：
+  /// - 写盘期间暂不派发 `albumCreated` 同步事件与调色板提取；
+  /// - 若 `flushChanges()` 抛错或因冻结/重载未能确认落盘，立即回滚内存中的新相册、
+  ///   新增分类、最近添加标记与脏状态并通知监听器，再原样 `rethrow`；
+  /// - 仅在确认落盘成功后派发 `albumCreated` 同步事件并返回创建好的 [AlbumModel]。
+  Future<AlbumModel> createAlbumAndFlush({
+    required String title,
+    String subtitle = '',
+    String? date,
+    String category = '',
+    List<PhotoItem> initialPhotos = const <PhotoItem>[],
+    bool isPinned = false,
+    String? bgmPath,
+    String? bgmTitle,
+    bool emitSyncEvent = true,
+  }) async {
+    if (_disposed || _storageFrozen) {
+      throw StateError(
+        'Storage is frozen or disposed during createAlbumAndFlush',
+      );
+    }
+    if (_loadFailed) {
+      throw StateError('Library must be loaded before saving');
+    }
+    if (!_loaded) {
+      await load();
+    }
+    if (_disposed || _storageFrozen) {
+      throw StateError(
+        'Storage is frozen or disposed during createAlbumAndFlush',
+      );
+    }
+    final built = _buildNewAlbum(
+      title: title,
+      subtitle: subtitle,
+      date: date,
+      category: category,
+      initialPhotos: initialPhotos,
+      isPinned: isPinned,
+      bgmPath: bgmPath,
+      bgmTitle: bgmTitle,
+    );
+    final album = built.album;
+    final cleanCat = built.cleanCat;
+    final id = album.albumId;
+    final photos = album.photos;
+
+    final reloadEpoch = _reloadEpoch;
+    final previousVersion = _version;
+    final previousPersistedVersion = _persistedVersion;
+    final previousPendingWriteWhileFrozen = _pendingWriteWhileFrozen;
+    final previousRecentAlbumId = _recentlyAddedAlbumId;
+    final addedCategory =
+        cleanCat.isNotEmpty && !_categories.contains(cleanCat);
+    final newlyAddedRecentPhotoIds = <String>[];
+
+    if (addedCategory) {
+      _categories.add(cleanCat);
+    }
+    _albums.add(album);
+    _recentlyAddedAlbumId = id;
+    for (final p in photos) {
+      if (_recentlyAddedPhotoIds.add(p.id)) {
+        newlyAddedRecentPhotoIds.add(p.id);
+      }
+    }
+    _notifyLibraryDataChanged();
+    _scheduleWrite();
+    final targetVersion = _version;
+
+    try {
+      await flushChanges();
+      if (reloadEpoch != _reloadEpoch || _persistedVersion < targetVersion) {
+        throw StateError('Created album snapshot was not durably persisted');
+      }
+    } catch (_) {
+      if (reloadEpoch == _reloadEpoch) {
+        _albums.removeWhere((a) => a.albumId == id);
+        if (addedCategory && !_albums.any((a) => a.category == cleanCat)) {
+          _categories.remove(cleanCat);
+        }
+        if (_recentlyAddedAlbumId == id) {
+          _recentlyAddedAlbumId = previousRecentAlbumId;
+        }
+        for (final pid in newlyAddedRecentPhotoIds) {
+          _recentlyAddedPhotoIds.remove(pid);
+        }
+        _rollbackUncommittedVersion(
+          previousVersion: previousVersion,
+          targetVersion: targetVersion,
+          previousPersistedVersion: previousPersistedVersion,
+        );
+        if (_version == previousVersion &&
+            _persistedVersion == previousPersistedVersion) {
+          _pendingWriteWhileFrozen = previousPendingWriteWhileFrozen;
+        }
+        _notifyLibraryDataChanged();
+      }
+      rethrow;
+    }
+
+    if (!_disposed) {
+      unawaited(_hydratePalettes());
+    }
     if (emitSyncEvent) {
       _emitLocalMutation(
         LocalLibraryMutationEvent(
@@ -5924,21 +6069,194 @@ class AlbumLibraryStore extends ChangeNotifier {
     return true;
   }
 
+  Set<String> _collectSyncedTargetPhotoIds(SyncedAlbumMutation m) {
+    final ids = <String>{};
+    final primary = m.photoId.trim();
+    if (primary.isNotEmpty) ids.add(primary);
+    final incomingPhotoId = m.photo?.id.trim() ?? '';
+    if (incomingPhotoId.isNotEmpty) ids.add(incomingPhotoId);
+    for (final alias in m.aliasPhotoIds) {
+      final trimmed = alias.trim();
+      if (trimmed.isNotEmpty) ids.add(trimmed);
+    }
+    return ids;
+  }
+
+  String _normalizePhotoSha256(String? raw) =>
+      raw?.trim().toLowerCase() ?? '';
+
+  bool _matchesSyncedPhoto(
+    PhotoItem photo, {
+    required Set<String> targetIds,
+    String normalizedSha256 = '',
+    String scopeAlbumId = '',
+    String photoAlbumId = '',
+  }) {
+    if (targetIds.contains(photo.id)) return true;
+    if (normalizedSha256.isEmpty) return false;
+    final sameAlbum =
+        scopeAlbumId.isNotEmpty &&
+        photoAlbumId.isNotEmpty &&
+        scopeAlbumId == photoAlbumId;
+    if (!sameAlbum) return false;
+    return _normalizePhotoSha256(photo.sha256) == normalizedSha256;
+  }
+
+  bool _matchesSyncedTrashItem(
+    TrashItemModel item, {
+    required Set<String> targetIds,
+    String normalizedSha256 = '',
+    String scopeAlbumId = '',
+  }) {
+    if (item.kind != TrashItemKind.photo) return false;
+    final photo = item.photo;
+    if (photo == null) return false;
+    return _matchesSyncedPhoto(
+      photo,
+      targetIds: targetIds,
+      normalizedSha256: normalizedSha256,
+      scopeAlbumId: scopeAlbumId,
+      photoAlbumId: item.originalAlbumId.trim(),
+    );
+  }
+
+  PhotoItem _mergeSyncedPhotoMetadata(PhotoItem base, PhotoItem? incoming) {
+    if (incoming == null) return base;
+    final baseSha = _normalizePhotoSha256(base.sha256);
+    final incomingSha = _normalizePhotoSha256(incoming.sha256);
+    final shouldUpgradePath =
+        base.isSyncedRemoteBlob &&
+        incoming.isLocalFile &&
+        incoming.assetPath.trim().isNotEmpty &&
+        _canAttachPhoto(incoming);
+    return base.copyWith(
+      assetPath: shouldUpgradePath ? incoming.assetPath : null,
+      caption: incoming.caption.isNotEmpty ? incoming.caption : null,
+      location: incoming.location.isNotEmpty ? incoming.location : null,
+      dateLabel: incoming.dateLabel.isNotEmpty ? incoming.dateLabel : null,
+      weatherTag: incoming.weatherTag.isNotEmpty ? incoming.weatherTag : null,
+      chapterNote: incoming.chapterNote.isNotEmpty
+          ? incoming.chapterNote
+          : null,
+      chapterTag: incoming.chapterTag.isNotEmpty ? incoming.chapterTag : null,
+      sha256: (baseSha.isEmpty && incomingSha.isNotEmpty) ? incomingSha : null,
+      takenAtMs:
+          ((base.takenAtMs == null || base.takenAtMs! <= 0) &&
+              incoming.takenAtMs != null &&
+              incoming.takenAtMs! > 0)
+          ? incoming.takenAtMs
+          : null,
+      createdAtMs: (base.createdAtMs <= 0 && incoming.createdAtMs > 0)
+          ? incoming.createdAtMs
+          : null,
+      fileSizeBytes:
+          ((base.fileSizeBytes == null || base.fileSizeBytes! <= 0) &&
+              incoming.fileSizeBytes != null &&
+              incoming.fileSizeBytes! > 0)
+          ? incoming.fileSizeBytes
+          : null,
+      autoTags: (base.autoTags.isEmpty && incoming.autoTags.isNotEmpty)
+          ? incoming.autoTags
+          : null,
+    );
+  }
+
+  List<String>? _parseSyncedTagsField(Map<String, String> fields) {
+    final raw = fields.containsKey('autoTags')
+        ? fields['autoTags']
+        : (fields.containsKey('tags') ? fields['tags'] : null);
+    if (raw == null) return null;
+    final trimmed = raw.trim();
+    if (trimmed.isEmpty) return const <String>[];
+    if (trimmed.startsWith('[')) {
+      try {
+        final decoded = jsonDecode(trimmed);
+        if (decoded is List) {
+          return decoded
+              .map((e) => e.toString().trim())
+              .where((e) => e.isNotEmpty)
+              .toList(growable: false);
+        }
+      } catch (_) {}
+    }
+    return trimmed
+        .split(RegExp(r'[,，]'))
+        .map((e) => e.trim())
+        .where((e) => e.isNotEmpty)
+        .toList(growable: false);
+  }
+
+  PhotoItem _applyPhotoFieldsMap(PhotoItem cur, Map<String, String> fields) {
+    final nextCaption = fields['caption'];
+    final nextLocation = fields['location'];
+    final nextDate = fields['dateLabel'];
+    final nextWeather = fields['weatherTag'];
+    final nextNote = fields['chapterNote'] ?? fields['note'];
+    final nextChapterTag = fields['chapterTag'];
+    final nextTime = fields['timeLabel'];
+    final nextAutoTags = _parseSyncedTagsField(fields);
+    return cur.copyWith(
+      caption: nextCaption,
+      location: nextLocation,
+      dateLabel: nextDate,
+      weatherTag: nextWeather,
+      chapterNote: nextNote,
+      chapterTag: nextChapterTag,
+      timeLabel: nextTime,
+      autoTags: nextAutoTags,
+    );
+  }
+
+  bool _syncedPhotoContentEquals(PhotoItem a, PhotoItem b) =>
+      a.id == b.id &&
+      a.assetPath == b.assetPath &&
+      a.caption == b.caption &&
+      a.location == b.location &&
+      a.dateLabel == b.dateLabel &&
+      a.weatherTag == b.weatherTag &&
+      a.timeLabel == b.timeLabel &&
+      a.chapterNote == b.chapterNote &&
+      a.chapterTag == b.chapterTag &&
+      _normalizePhotoSha256(a.sha256) == _normalizePhotoSha256(b.sha256) &&
+      a.takenAtMs == b.takenAtMs &&
+      a.createdAtMs == b.createdAtMs &&
+      a.fileSizeBytes == b.fileSizeBytes &&
+      listEquals(a.autoTags, b.autoTags);
+
   bool _applySyncedPhotoFields(SyncedAlbumMutation m) {
-    final targetPhotoId = m.photoId.trim();
-    if (targetPhotoId.isEmpty || m.photoFields.isEmpty) return false;
-    var albumIdx = m.albumId.isNotEmpty
-        ? _albums.indexWhere((a) => a.albumId == m.albumId)
+    final targetIds = _collectSyncedTargetPhotoIds(m);
+    if (targetIds.isEmpty || m.photoFields.isEmpty) return false;
+    final scopeAlbumId = m.albumId.trim();
+    final incomingSha = _normalizePhotoSha256(m.photo?.sha256);
+
+    var albumIdx = scopeAlbumId.isNotEmpty
+        ? _albums.indexWhere((a) => a.albumId == scopeAlbumId)
         : -1;
     var photoIdx = -1;
     if (albumIdx >= 0) {
-      photoIdx = _albums[albumIdx].photos.indexWhere(
-        (p) => p.id == targetPhotoId,
+      final album = _albums[albumIdx];
+      photoIdx = album.photos.indexWhere(
+        (p) => _matchesSyncedPhoto(
+          p,
+          targetIds: targetIds,
+          normalizedSha256: incomingSha,
+          scopeAlbumId: scopeAlbumId,
+          photoAlbumId: album.albumId,
+        ),
       );
     }
     if (photoIdx < 0) {
       for (var ai = 0; ai < _albums.length; ai++) {
-        final pi = _albums[ai].photos.indexWhere((p) => p.id == targetPhotoId);
+        final album = _albums[ai];
+        final pi = album.photos.indexWhere(
+          (p) => _matchesSyncedPhoto(
+            p,
+            targetIds: targetIds,
+            normalizedSha256: incomingSha,
+            scopeAlbumId: scopeAlbumId,
+            photoAlbumId: album.albumId,
+          ),
+        );
         if (pi >= 0) {
           albumIdx = ai;
           photoIdx = pi;
@@ -5946,32 +6264,41 @@ class AlbumLibraryStore extends ChangeNotifier {
         }
       }
     }
-    if (albumIdx < 0 || photoIdx < 0) return false;
 
-    final album = _albums[albumIdx];
-    final photos = List<PhotoItem>.of(album.photos);
-    final cur = photos[photoIdx];
-    final nextCaption = m.photoFields['caption'];
-    final nextLocation = m.photoFields['location'];
-    final nextDate = m.photoFields['dateLabel'];
-    final nextWeather = m.photoFields['weatherTag'];
-    final next = cur.copyWith(
-      caption: nextCaption,
-      location: nextLocation,
-      dateLabel: nextDate,
-      weatherTag: nextWeather,
-    );
-    if (next.caption == cur.caption &&
-        next.location == cur.location &&
-        next.dateLabel == cur.dateLabel &&
-        next.weatherTag == cur.weatherTag) {
-      return false;
+    if (albumIdx >= 0 && photoIdx >= 0) {
+      final album = _albums[albumIdx];
+      final photos = List<PhotoItem>.of(album.photos);
+      final cur = photos[photoIdx];
+      final next = _applyPhotoFieldsMap(cur, m.photoFields);
+      if (_syncedPhotoContentEquals(cur, next)) {
+        return false;
+      }
+      photos[photoIdx] = next;
+      _albums[albumIdx] = album.copyWith(
+        photos: List<PhotoItem>.unmodifiable(photos),
+      );
+      return true;
     }
-    photos[photoIdx] = next;
-    _albums[albumIdx] = album.copyWith(
-      photos: List<PhotoItem>.unmodifiable(photos),
-    );
-    return true;
+
+    // 若活跃相册未命中，则检查回收站中匹配项并同步更新其照片元数据，防止恢复后丢失。
+    var trashMutated = false;
+    for (var ti = 0; ti < _trashItems.length; ti++) {
+      final item = _trashItems[ti];
+      if (!_matchesSyncedTrashItem(
+        item,
+        targetIds: targetIds,
+        normalizedSha256: incomingSha,
+        scopeAlbumId: scopeAlbumId,
+      )) {
+        continue;
+      }
+      final cur = item.photo!;
+      final next = _applyPhotoFieldsMap(cur, m.photoFields);
+      if (_syncedPhotoContentEquals(cur, next)) continue;
+      _trashItems[ti] = item.copyWith(photo: next);
+      trashMutated = true;
+    }
+    return trashMutated;
   }
 
   bool _applySyncedReorderAlbum(SyncedAlbumMutation m) {
@@ -6012,111 +6339,364 @@ class AlbumLibraryStore extends ChangeNotifier {
   }
 
   bool _applySyncedSoftTrashPhoto(SyncedAlbumMutation m) {
-    final targetId = m.photoId.trim();
-    if (targetId.isEmpty) return false;
-    var ai = m.albumId.isNotEmpty
-        ? _albums.indexWhere((a) => a.albumId == m.albumId)
-        : -1;
-    var pi = ai >= 0
-        ? _albums[ai].photos.indexWhere((p) => p.id == targetId)
-        : -1;
-    if (pi < 0) {
-      for (var i = 0; i < _albums.length; i++) {
-        final found = _albums[i].photos.indexWhere((p) => p.id == targetId);
-        if (found >= 0) {
-          ai = i;
-          pi = found;
-          break;
-        }
+    final targetIds = _collectSyncedTargetPhotoIds(m);
+    if (targetIds.isEmpty) return false;
+    final targetAlbumId = m.albumId.trim();
+    final incomingSha = _normalizePhotoSha256(m.photo?.sha256);
+
+    // 先扫描全部相册（优先 m.albumId，也全扫防搬迁残留），移除所有匹配副本。
+    final scanOrder = <int>[];
+    if (targetAlbumId.isNotEmpty) {
+      final preferredIdx = _albums.indexWhere(
+        (a) => a.albumId == targetAlbumId,
+      );
+      if (preferredIdx >= 0) {
+        scanOrder.add(preferredIdx);
       }
     }
-    if (ai < 0 || pi < 0) return false;
-    final album = _albums[ai];
-    final removed = album.photos[pi];
-    final remaining = List<PhotoItem>.of(album.photos)..removeAt(pi);
-    final nextCover = remaining.any((p) => p.id == album.coverPhotoId)
-        ? album.coverPhotoId
-        : (remaining.isEmpty ? '' : remaining.first.id);
-    final resetCrop = remaining.isEmpty || nextCover != album.coverPhotoId;
-    _albums[ai] = album.copyWith(
-      photos: List<PhotoItem>.unmodifiable(remaining),
-      coverPhotoId: nextCover,
-      coverAlignmentX: resetCrop ? 0.0 : null,
-      coverAlignmentY: resetCrop ? 0.0 : null,
-      coverScale: resetCrop ? 1.0 : null,
-      closingLine: '那天一共 ${remaining.length} 张，下一次去哪呢',
-    );
-    final nowMs = m.trashedAtMs ?? DateTime.now().millisecondsSinceEpoch;
-    if (!_trashItems.any(
-      (item) => item.kind == TrashItemKind.photo && item.photo?.id == targetId,
-    )) {
-      _trashItems.add(
-        TrashItemModel(
-          id: 'tr_sync_${nowMs}_${_idSeq++}',
-          kind: TrashItemKind.photo,
-          deletedAtEpochMs: nowMs,
-          expiresAtEpochMs: nowMs + TrashItemModel.defaultRetentionMs,
-          originalAlbumId: album.albumId,
-          originalAlbumTitle: album.title,
-          originalAlbumCategory: album.category,
-          photo: removed,
-        ),
-      );
+    for (var i = 0; i < _albums.length; i++) {
+      if (!scanOrder.contains(i)) {
+        scanOrder.add(i);
+      }
     }
+
+    var mutated = false;
+    PhotoItem? primaryRemoved;
+    AlbumModel? removedFromAlbum;
+    final effectiveTargetIds = <String>{...targetIds};
+    var effectiveSha = incomingSha;
+
+    for (final ai in scanOrder) {
+      final album = _albums[ai];
+      final remaining = <PhotoItem>[];
+      final removedHere = <PhotoItem>[];
+      for (final photo in album.photos) {
+        if (_matchesSyncedPhoto(
+          photo,
+          targetIds: effectiveTargetIds,
+          normalizedSha256: effectiveSha,
+          scopeAlbumId: targetAlbumId,
+          photoAlbumId: album.albumId,
+        )) {
+          removedHere.add(photo);
+          effectiveTargetIds.add(photo.id);
+          final pSha = _normalizePhotoSha256(photo.sha256);
+          if (effectiveSha.isEmpty && pSha.isNotEmpty) {
+            effectiveSha = pSha;
+          }
+        } else {
+          remaining.add(photo);
+        }
+      }
+      if (removedHere.isEmpty) continue;
+
+      if (primaryRemoved == null) {
+        primaryRemoved = removedHere.firstWhere(
+          (p) => p.isLocalFile,
+          orElse: () => removedHere.first,
+        );
+        removedFromAlbum = album;
+      } else if (!primaryRemoved.isLocalFile) {
+        final localHit = removedHere.where((p) => p.isLocalFile);
+        if (localHit.isNotEmpty) {
+          primaryRemoved = localHit.first;
+          removedFromAlbum = album;
+        }
+      }
+
+      final nextCover = remaining.any((p) => p.id == album.coverPhotoId)
+          ? album.coverPhotoId
+          : (remaining.isEmpty ? '' : remaining.first.id);
+      final resetCrop = remaining.isEmpty || nextCover != album.coverPhotoId;
+      _albums[ai] = album.copyWith(
+        photos: List<PhotoItem>.unmodifiable(remaining),
+        coverPhotoId: nextCover,
+        coverAlignmentX: resetCrop ? 0.0 : null,
+        coverAlignmentY: resetCrop ? 0.0 : null,
+        coverScale: resetCrop ? 1.0 : null,
+        closingLine: '那天一共 ${remaining.length} 张，下一次去哪呢',
+      );
+      mutated = true;
+    }
+
+    // 构造回收站承载照片：优先保留本地移出照片并用远端字段补齐；乱序场景直接物化 m.photo。
+    PhotoItem? trashPhoto;
+    if (primaryRemoved != null) {
+      trashPhoto = _mergeSyncedPhotoMetadata(primaryRemoved, m.photo);
+    } else if (m.photo != null && _canAttachPhoto(m.photo!)) {
+      trashPhoto = m.photo!;
+    }
+    if (trashPhoto == null) return mutated;
+
+    final resolvedAlbumId = targetAlbumId.isNotEmpty
+        ? targetAlbumId
+        : (removedFromAlbum?.albumId ?? '');
+    AlbumModel? metaAlbum = removedFromAlbum;
+    if (resolvedAlbumId.isNotEmpty &&
+        (metaAlbum == null || metaAlbum.albumId != resolvedAlbumId)) {
+      final foundIdx = _albums.indexWhere((a) => a.albumId == resolvedAlbumId);
+      if (foundIdx >= 0) {
+        metaAlbum = _albums[foundIdx];
+      }
+    }
+    final resolvedAlbumTitle =
+        (m.albumTitle != null && m.albumTitle!.trim().isNotEmpty)
+        ? m.albumTitle!.trim()
+        : (metaAlbum?.title ?? '');
+    final resolvedAlbumCategory =
+        (m.albumCategory != null && m.albumCategory!.trim().isNotEmpty)
+        ? AlbumCrudHelper.sanitizeCategory(m.albumCategory!)
+        : metaAlbum?.category;
+
+    final trashSha = _normalizePhotoSha256(trashPhoto.sha256);
+    if (effectiveSha.isEmpty && trashSha.isNotEmpty) {
+      effectiveSha = trashSha;
+    }
+
+    final matchedTrashIndices = <int>[];
+    for (var ti = 0; ti < _trashItems.length; ti++) {
+      if (_matchesSyncedTrashItem(
+        _trashItems[ti],
+        targetIds: effectiveTargetIds,
+        normalizedSha256: effectiveSha,
+        scopeAlbumId: resolvedAlbumId,
+      )) {
+        matchedTrashIndices.add(ti);
+      }
+    }
+
+    if (matchedTrashIndices.isNotEmpty) {
+      final keepIdx = matchedTrashIndices.first;
+      final existing = _trashItems[keepIdx];
+      final existingPhoto = existing.photo;
+      final mergedPhoto = primaryRemoved != null
+          ? (existingPhoto != null &&
+                    existingPhoto.isLocalFile &&
+                    !trashPhoto.isLocalFile
+                ? _mergeSyncedPhotoMetadata(existingPhoto, trashPhoto)
+                : trashPhoto)
+          : (existingPhoto != null
+                ? _mergeSyncedPhotoMetadata(existingPhoto, trashPhoto)
+                : trashPhoto);
+
+      final nextDeletedAt =
+          m.trashedAtMs ??
+          (existing.deletedAtEpochMs > 0
+              ? existing.deletedAtEpochMs
+              : DateTime.now().millisecondsSinceEpoch);
+      final nextExpiresAt = nextDeletedAt + TrashItemModel.defaultRetentionMs;
+      final nextOrigAlbumId = resolvedAlbumId.isNotEmpty
+          ? resolvedAlbumId
+          : existing.originalAlbumId;
+      final nextOrigAlbumTitle = resolvedAlbumTitle.isNotEmpty
+          ? resolvedAlbumTitle
+          : existing.originalAlbumTitle;
+      final nextOrigAlbumCategory =
+          (resolvedAlbumCategory != null && resolvedAlbumCategory.isNotEmpty)
+          ? resolvedAlbumCategory
+          : existing.originalAlbumCategory;
+
+      final entryChanged =
+          existing.deletedAtEpochMs != nextDeletedAt ||
+          existing.expiresAtEpochMs != nextExpiresAt ||
+          existing.originalAlbumId != nextOrigAlbumId ||
+          existing.originalAlbumTitle != nextOrigAlbumTitle ||
+          existing.originalAlbumCategory != nextOrigAlbumCategory ||
+          existingPhoto == null ||
+          !_syncedPhotoContentEquals(existingPhoto, mergedPhoto);
+      if (entryChanged) {
+        _trashItems[keepIdx] = existing.copyWith(
+          deletedAtEpochMs: nextDeletedAt,
+          expiresAtEpochMs: nextExpiresAt,
+          originalAlbumId: nextOrigAlbumId,
+          originalAlbumTitle: nextOrigAlbumTitle,
+          originalAlbumCategory: nextOrigAlbumCategory,
+          photo: mergedPhoto,
+        );
+        mutated = true;
+      }
+
+      if (matchedTrashIndices.length > 1) {
+        for (var i = matchedTrashIndices.length - 1; i >= 1; i--) {
+          _trashItems.removeAt(matchedTrashIndices[i]);
+        }
+        mutated = true;
+      }
+      return mutated;
+    }
+
+    final deletedAtMs = m.trashedAtMs ?? DateTime.now().millisecondsSinceEpoch;
+    _trashItems.add(
+      TrashItemModel(
+        id: 'tr_sync_${deletedAtMs}_${_idSeq++}',
+        kind: TrashItemKind.photo,
+        deletedAtEpochMs: deletedAtMs,
+        expiresAtEpochMs: deletedAtMs + TrashItemModel.defaultRetentionMs,
+        originalAlbumId: resolvedAlbumId,
+        originalAlbumTitle: resolvedAlbumTitle,
+        originalAlbumCategory: resolvedAlbumCategory,
+        photo: trashPhoto,
+      ),
+    );
     return true;
   }
 
   bool _applySyncedRestoreTrashedPhoto(SyncedAlbumMutation m) {
-    final targetId = m.photoId.trim();
-    if (targetId.isEmpty) return false;
-    final ti = _trashItems.indexWhere(
-      (item) => item.kind == TrashItemKind.photo && item.photo?.id == targetId,
-    );
-    if (ti < 0) return false;
-    final entry = _trashItems[ti];
-    final photo = entry.photo;
-    if (photo == null) {
-      // 损坏的空条目直接清除并返回 true，确保刷新缓存与写盘一致。
-      _trashItems.removeAt(ti);
-      return true;
+    final targetIds = _collectSyncedTargetPhotoIds(m);
+    if (targetIds.isEmpty) return false;
+    final targetAlbumHint = m.albumId.trim();
+    final incomingSha = _normalizePhotoSha256(m.photo?.sha256);
+
+    final matchedIndices = <int>[];
+    final effectiveTargetIds = <String>{...targetIds};
+    var effectiveSha = incomingSha;
+
+    for (var ti = 0; ti < _trashItems.length; ti++) {
+      final item = _trashItems[ti];
+      if (_matchesSyncedTrashItem(
+        item,
+        targetIds: effectiveTargetIds,
+        normalizedSha256: effectiveSha,
+        scopeAlbumId: targetAlbumHint,
+      )) {
+        matchedIndices.add(ti);
+        final p = item.photo;
+        if (p != null) {
+          effectiveTargetIds.add(p.id);
+          final pSha = _normalizePhotoSha256(p.sha256);
+          if (effectiveSha.isEmpty && pSha.isNotEmpty) {
+            effectiveSha = pSha;
+          }
+        }
+      }
     }
-    if (!_canAttachPhoto(photo)) return false;
-    final rawTargetAlbumId = m.albumId.trim().isNotEmpty
-        ? m.albumId.trim()
-        : entry.originalAlbumId.trim();
+
+    PhotoItem? pickedTrashPhoto;
+    var fallbackAlbumId = '';
+    var fallbackAlbumTitle = '';
+    final matchedTrashRecordIds = <String>{};
+
+    for (final ti in matchedIndices) {
+      final entry = _trashItems[ti];
+      matchedTrashRecordIds.add(entry.id);
+      if (fallbackAlbumId.isEmpty && entry.originalAlbumId.trim().isNotEmpty) {
+        fallbackAlbumId = entry.originalAlbumId.trim();
+      }
+      if (fallbackAlbumTitle.isEmpty &&
+          entry.originalAlbumTitle.trim().isNotEmpty) {
+        fallbackAlbumTitle = entry.originalAlbumTitle.trim();
+      }
+      final candidate = entry.photo;
+      if (candidate == null) continue;
+      if (pickedTrashPhoto == null ||
+          (!pickedTrashPhoto.isLocalFile && candidate.isLocalFile)) {
+        pickedTrashPhoto = candidate;
+      }
+    }
+
+    final PhotoItem? primaryPhoto;
+    if (pickedTrashPhoto != null) {
+      primaryPhoto = _mergeSyncedPhotoMetadata(pickedTrashPhoto, m.photo);
+    } else if (m.photo != null) {
+      primaryPhoto = m.photo!;
+    } else {
+      // 仅命中损坏空条目时直接清理，保持持久化一致。
+      if (matchedIndices.isNotEmpty) {
+        for (var i = matchedIndices.length - 1; i >= 0; i--) {
+          _trashItems.removeAt(matchedIndices[i]);
+        }
+        return true;
+      }
+      return false;
+    }
+
+    if (!_canAttachPhoto(primaryPhoto)) return false;
+
+    final rawTargetAlbumId = targetAlbumHint.isNotEmpty
+        ? targetAlbumHint
+        : fallbackAlbumId;
     final targetAlbumId = rawTargetAlbumId.isNotEmpty
         ? rawTargetAlbumId
         : recoveredMemoriesAlbumId;
     final targetAlbumTitle = rawTargetAlbumId.isNotEmpty
-        ? entry.originalAlbumTitle
+        ? ((m.albumTitle != null && m.albumTitle!.trim().isNotEmpty)
+              ? m.albumTitle!.trim()
+              : fallbackAlbumTitle)
         : recoveredMemoriesAlbumTitle;
-    _applySyncedUpsertPhoto(
+
+    // 若目标相册已存在按 aliasPhotoIds 匹配的活跃副本，复用其 ID 保证恢复后活跃副本严格唯一。
+    var photoToUpsert = primaryPhoto;
+    final targetAlbumIdx = _albums.indexWhere(
+      (a) => a.albumId == targetAlbumId,
+    );
+    if (targetAlbumIdx >= 0) {
+      final targetAlbum = _albums[targetAlbumIdx];
+      final existingIdx = targetAlbum.photos.indexWhere(
+        (p) => _matchesSyncedPhoto(
+          p,
+          targetIds: effectiveTargetIds,
+          normalizedSha256: effectiveSha,
+          scopeAlbumId: targetAlbumId,
+          photoAlbumId: targetAlbum.albumId,
+        ),
+      );
+      if (existingIdx >= 0) {
+        final existingActive = targetAlbum.photos[existingIdx];
+        if (existingActive.id != photoToUpsert.id) {
+          photoToUpsert = existingActive.isLocalFile &&
+                  !photoToUpsert.isLocalFile
+              ? _mergeSyncedPhotoMetadata(existingActive, photoToUpsert)
+              : photoToUpsert.copyWith(id: existingActive.id);
+        }
+      }
+    }
+
+    final upserted = _applySyncedUpsertPhoto(
       SyncedAlbumMutation(
         kind: SyncedAlbumMutationKind.upsertPhoto,
         albumId: targetAlbumId,
         albumTitle: targetAlbumTitle,
-        photo: photo,
+        photo: photoToUpsert,
       ),
     );
-    final normalizedSha = photo.sha256?.trim().toLowerCase();
+
+    final finalSha = _normalizePhotoSha256(photoToUpsert.sha256);
+    if (effectiveSha.isEmpty && finalSha.isNotEmpty) {
+      effectiveSha = finalSha;
+    }
+    effectiveTargetIds.add(photoToUpsert.id);
+
     final presentInTarget = _albums.any(
       (a) =>
           a.albumId == targetAlbumId &&
           a.photos.any(
-            (p) =>
-                p.id == photo.id ||
-                (normalizedSha != null &&
-                    normalizedSha.isNotEmpty &&
-                    p.sha256?.trim().toLowerCase() == normalizedSha),
+            (p) => _matchesSyncedPhoto(
+              p,
+              targetIds: effectiveTargetIds,
+              normalizedSha256: effectiveSha,
+              scopeAlbumId: targetAlbumId,
+              photoAlbumId: a.albumId,
+            ),
           ),
     );
     if (!presentInTarget) return false;
-    final currentTrashIdx = _trashItems.indexWhere((item) => item.id == entry.id);
-    if (currentTrashIdx >= 0) {
-      _trashItems.removeAt(currentTrashIdx);
-      return true;
+
+    // 一次性移除回收站中全部匹配条目，杜绝残留旧 trash 或重复条目。
+    var removedCount = 0;
+    for (var i = _trashItems.length - 1; i >= 0; i--) {
+      final item = _trashItems[i];
+      if (matchedTrashRecordIds.contains(item.id) ||
+          _matchesSyncedTrashItem(
+            item,
+            targetIds: effectiveTargetIds,
+            normalizedSha256: effectiveSha,
+            scopeAlbumId: targetAlbumId,
+          )) {
+        _trashItems.removeAt(i);
+        removedCount += 1;
+      }
     }
-    return false;
+    return upserted || removedCount > 0;
   }
 
   bool _applySyncedAnniversaries(SyncedAlbumMutation m) {

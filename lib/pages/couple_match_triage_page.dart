@@ -23,6 +23,24 @@ import '../widgets/optical_surface_card.dart';
 import '../widgets/spring_pressable.dart';
 import '../widgets/surface_texture_layer.dart';
 
+/// 默契挑图一键新建精选相册的结构化写盘结果契约。
+@immutable
+class MatchTriageAlbumCreateResult {
+  const MatchTriageAlbumCreateResult({
+    required this.savedCount,
+    this.albumTitle,
+    this.errorMessage,
+    this.retryable = true,
+  });
+
+  final int savedCount;
+  final String? albumTitle;
+  final String? errorMessage;
+  final bool retryable;
+
+  bool get isSuccess => savedCount > 0 && errorMessage == null;
+}
+
 /// V11.0 双人背靠背默契挑图（Couple Match）：
 /// - 支持发起挑图目标张数；
 /// - 背靠背手势划卡（右滑留 / 左滑弃 / 上滑超爱，带 `HapticsService` 轻触感）；
@@ -57,8 +75,8 @@ class CoupleMatchTriagePage extends StatefulWidget {
   final CoupleLibraryBridge? bridge;
   final Future<int> Function(String albumId, List<String> photoIds)?
   onTrashEliminatedPhotos;
-  final Future<void> Function(List<String> photoIds)? onCreateMatchedAlbum;
-  final Future<void> Function(List<String> photoIds)? onStarMatchedPhotos;
+  final Future<Object?> Function(List<String> photoIds)? onCreateMatchedAlbum;
+  final Future<Object?> Function(List<String> photoIds)? onStarMatchedPhotos;
 
   @override
   State<CoupleMatchTriagePage> createState() => _CoupleMatchTriagePageState();
@@ -753,55 +771,101 @@ class _CoupleMatchTriagePageState extends State<CoupleMatchTriagePage>
     setState(() => _creatingMatchedAlbum = true);
     try {
       unawaited(HapticsService.instance.trigger(HapticCue.polaroidDrop));
-      int createdPhotoCount = matchedIds.length;
+      final MatchTriageAlbumCreateResult result;
       if (widget.onCreateMatchedAlbum != null) {
-        await widget.onCreateMatchedAlbum!(matchedIds);
+        final Object? raw = await widget.onCreateMatchedAlbum!(matchedIds);
+        if (raw is MatchTriageAlbumCreateResult) {
+          result = raw;
+        } else if (raw is int) {
+          result = raw > 0
+              ? MatchTriageAlbumCreateResult(savedCount: raw)
+              : const MatchTriageAlbumCreateResult(
+                  savedCount: 0,
+                  errorMessage: '未找到可保存的本地照片，请稍后重试',
+                );
+        } else if (raw is bool) {
+          result = raw
+              ? MatchTriageAlbumCreateResult(savedCount: matchedIds.length)
+              : const MatchTriageAlbumCreateResult(
+                  savedCount: 0,
+                  errorMessage: '新建精选相册失败，请稍后重试',
+                );
+        } else {
+          // 兼容历史 Future<void> 回调（含箭头赋值表达式返回非结果对象）
+          result = MatchTriageAlbumCreateResult(savedCount: matchedIds.length);
+        }
       } else if (widget.bridge != null) {
         final lib = widget.bridge!.libraryStore;
-        final idSet = matchedIds.toSet();
+        final mergeEngine = widget.store.mergeEngine;
         final byId = <String, PhotoItem>{};
+        final byCanonical = <String, PhotoItem>{};
         for (final entry in lib.allPhotoEntries()) {
-          if (idSet.contains(entry.photo.id) &&
-              !byId.containsKey(entry.photo.id)) {
-            byId[entry.photo.id] = entry.photo;
+          byId.putIfAbsent(entry.photo.id, () => entry.photo);
+          final canonical = mergeEngine.resolveCanonicalPhotoId(entry.photo.id);
+          byCanonical.putIfAbsent(canonical, () => entry.photo);
+        }
+        final orderedPhotos = <PhotoItem>[];
+        final seenIds = <String>{};
+        for (final rawId in matchedIds) {
+          final cleanId = rawId.trim();
+          if (cleanId.isEmpty) continue;
+          final canonical = mergeEngine.resolveCanonicalPhotoId(cleanId);
+          final matched = byId[cleanId] ?? byCanonical[canonical];
+          if (matched != null && seenIds.add(matched.id)) {
+            orderedPhotos.add(matched);
           }
         }
-        final orderedPhotos = matchedIds
-            .map((id) => byId[id])
-            .whereType<PhotoItem>()
-            .toList(growable: false);
         if (orderedPhotos.isEmpty) {
-          if (!mounted) return;
-          GlassToast.show(
-            context,
-            '未在本地相册中找到匹配的原图，暂无法创建空相册',
-            theme: widget.theme,
-            icon: Icons.info_outline_rounded,
+          result = const MatchTriageAlbumCreateResult(
+            savedCount: 0,
+            errorMessage: '未在本地相册中找到匹配的原图，暂无法创建空相册',
           );
-          return;
+        } else {
+          final created = await lib.createAlbumAndFlush(
+            title: '${widget.albumTitle} · 默契精选',
+            subtitle: '挑图精选 ${orderedPhotos.length} 张珍藏瞬间',
+            category: '纪念日',
+            initialPhotos: orderedPhotos,
+          );
+          result = MatchTriageAlbumCreateResult(
+            savedCount: created.photos.length,
+            albumTitle: created.title,
+          );
         }
-        createdPhotoCount = orderedPhotos.length;
-        lib.createAlbum(
-          title: '${widget.albumTitle} · 默契精选',
-          subtitle: '挑图精选 $createdPhotoCount 张珍藏瞬间',
-          category: '纪念日',
-          initialPhotos: orderedPhotos,
-        );
       } else {
-        if (!mounted) return;
+        result = const MatchTriageAlbumCreateResult(
+          savedCount: 0,
+          errorMessage: '请在完整相册视图执行一键新建精选相册',
+          retryable: false,
+        );
+      }
+
+      if (!mounted) return;
+      if (!result.isSuccess) {
+        final String failMsg =
+            (result.errorMessage != null &&
+                result.errorMessage!.trim().isNotEmpty)
+            ? result.errorMessage!.trim()
+            : '新建精选相册失败，请稍后重试';
         GlassToast.show(
           context,
-          '请在完整相册视图执行一键新建精选相册',
+          failMsg,
           theme: widget.theme,
-          icon: Icons.info_outline_rounded,
+          icon: result.retryable
+              ? Icons.error_outline_rounded
+              : Icons.info_outline_rounded,
         );
         return;
       }
-      if (!mounted) return;
+
       setState(() => _createdAlbumSessionIds.add(session.sessionId));
+      final String? cleanTitle = result.albumTitle?.trim();
+      final String successMsg = (cleanTitle != null && cleanTitle.isNotEmpty)
+          ? '已新建精选相册《$cleanTitle》（${result.savedCount} 张）'
+          : '已一键新建精选相册（${result.savedCount} 张）';
       GlassToast.show(
         context,
-        '已一键新建精选相册（$createdPhotoCount 张）',
+        successMsg,
         theme: widget.theme,
         icon: Icons.photo_album_outlined,
       );
@@ -817,7 +881,7 @@ class _CoupleMatchTriagePageState extends State<CoupleMatchTriagePage>
       if (!mounted) return;
       GlassToast.show(
         context,
-        '新建精选相册失败，请稍后重试',
+        '精选相册保存失败，请检查存储空间后重试',
         theme: widget.theme,
         icon: Icons.error_outline_rounded,
       );
@@ -831,9 +895,29 @@ class _CoupleMatchTriagePageState extends State<CoupleMatchTriagePage>
     setState(() => _starringMatched = true);
     try {
       unawaited(HapticsService.instance.trigger(HapticCue.sparkleCharge));
+      final int starredCount;
       if (widget.onStarMatchedPhotos != null) {
-        await widget.onStarMatchedPhotos!(matchedIds);
+        final Object? raw = await widget.onStarMatchedPhotos!(matchedIds);
+        if (raw is int) {
+          if (raw < 0) {
+            if (!mounted) return;
+            GlassToast.show(
+              context,
+              '正在处理上一项操作，请稍候重试',
+              theme: widget.theme,
+              icon: Icons.info_outline_rounded,
+            );
+            return;
+          }
+          starredCount = raw;
+        } else if (raw is bool) {
+          starredCount = raw ? matchedIds.length : 0;
+        } else {
+          // 兼容历史 Future<void> 回调
+          starredCount = matchedIds.length;
+        }
       } else if (widget.bridge != null) {
+        var count = 0;
         for (final pid in matchedIds) {
           final realAlbumId = _resolveAlbumIdForPhoto(pid);
           await widget.bridge!.toggleFavoriteHeart(
@@ -841,16 +925,30 @@ class _CoupleMatchTriagePageState extends State<CoupleMatchTriagePage>
             photoId: pid,
             liked: true,
           );
+          count += 1;
         }
+        starredCount = count;
       } else {
+        var count = 0;
         for (final pid in matchedIds) {
           await widget.store.toggleDualHeart(photoId: pid, liked: true);
+          count += 1;
         }
+        starredCount = count;
       }
       if (!mounted) return;
+      if (starredCount <= 0) {
+        GlassToast.show(
+          context,
+          '未找到可点亮的匹配照片，请稍后重试',
+          theme: widget.theme,
+          icon: Icons.info_outline_rounded,
+        );
+        return;
+      }
       GlassToast.show(
         context,
-        '已批量点亮 ${matchedIds.length} 张照片的挚爱印记',
+        '已批量点亮 $starredCount 张照片的挚爱印记',
         theme: widget.theme,
         icon: Icons.auto_awesome_rounded,
       );

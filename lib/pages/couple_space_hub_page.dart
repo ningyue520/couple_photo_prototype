@@ -87,6 +87,20 @@ class _MorandiSwatch {
   final Color color;
 }
 
+enum _SafetyVerificationDisplayState {
+  /// V2 双方身份公钥 + 当前活跃空间主密钥强绑定已核验，且版本与承诺哈希一致
+  verifiedSpaceKeyV2,
+
+  /// V2 曾核验，但空间密钥版本已轮换或承诺哈希失配，需重新核对当前纹章
+  needsReverifyKeyChanged,
+
+  /// 仅 V1 双方身份公钥已核验（未绑定空间主密钥）
+  verifiedIdentityOnlyV1,
+
+  /// 尚未完成核验（包括新加入未继承验真保证的设备）
+  unverified,
+}
+
 class _CoupleSpaceHubPageState extends State<CoupleSpaceHubPage>
     with SingleTickerProviderStateMixin, WidgetsBindingObserver {
   static const List<_MorandiSwatch> _morandiSwatches = <_MorandiSwatch>[
@@ -148,6 +162,10 @@ class _CoupleSpaceHubPageState extends State<CoupleSpaceHubPage>
   bool _emblemsConfirmedByUser = false;
   bool _emblemMismatchFlagged = false;
   final Set<int> _checkedEmblemIndices = <int>{};
+  BoundSafetyEmblemSeal? _activeSafetySeal;
+  String _safetySealCacheKey = '';
+  bool _resolvingSafetySeal = false;
+  int _safetySealLoadGen = 0;
 
   WaxPairingInvite? _activeInvite;
   String _activeSixDigitCode = '';
@@ -304,6 +322,7 @@ class _CoupleSpaceHubPageState extends State<CoupleSpaceHubPage>
     widget.store.addListener(_onStoreChanged);
     _syncLanPairingAckListener();
     _syncTransientScreenSecure(widget.vaultStore);
+    _refreshActiveSafetySealIfNeeded();
   }
 
   @override
@@ -589,6 +608,10 @@ class _CoupleSpaceHubPageState extends State<CoupleSpaceHubPage>
       _emblemsConfirmedByUser = false;
       _emblemMismatchFlagged = false;
       _checkedEmblemIndices.clear();
+      _safetySealLoadGen++;
+      _activeSafetySeal = null;
+      _safetySealCacheKey = '';
+      _resolvingSafetySeal = false;
       _activeInvite = null;
       _activeSixDigitCode = '';
       _myGeneratedReceipt = null;
@@ -612,6 +635,7 @@ class _CoupleSpaceHubPageState extends State<CoupleSpaceHubPage>
       _restorePendingInviteIfNeeded();
       widget.store.addListener(_onStoreChanged);
       _syncLanPairingAckListener();
+      _refreshActiveSafetySealIfNeeded();
     }
     if (!identical(oldWidget.vaultStore, widget.vaultStore)) {
       _syncTransientScreenSecure(
@@ -622,6 +646,7 @@ class _CoupleSpaceHubPageState extends State<CoupleSpaceHubPage>
 
   @override
   void dispose() {
+    _safetySealLoadGen++;
     WidgetsBinding.instance.removeObserver(this);
     widget.store.removeListener(_onStoreChanged);
     _syncTransientScreenSecure(null);
@@ -1090,7 +1115,172 @@ class _CoupleSpaceHubPageState extends State<CoupleSpaceHubPage>
       _emblemMismatchFlagged = false;
       _checkedEmblemIndices.clear();
     }
+    _refreshActiveSafetySealIfNeeded();
+    final space = widget.store.space;
+    final displayState = _resolveSafetyVerificationDisplayState(space);
+    if (!_isSealStampedLocked(displayState, _validActiveSafetySeal) &&
+        !_isHoldingSeal &&
+        _sealHoldCtrl.value > 0) {
+      _sealHoldCtrl.reset();
+    }
     _syncLanPairingAckListener();
+  }
+
+  String _computeSafetySealCacheKey(CoupleSpace space) {
+    if (!space.isPaired) return '';
+    final spaceId = space.spaceId.trim();
+    final pubA = space.me?.identityPublicKeyB64.trim() ?? '';
+    final pubB = space.partner?.identityPublicKeyB64.trim() ?? '';
+    if (spaceId.isEmpty || pubA.isEmpty || pubB.isEmpty) return '';
+    final keyVersion = space.spaceKeyVersion < 1 ? 1 : space.spaceKeyVersion;
+    final keyId = space.spaceKeyId.trim();
+    final keyFp = space.spaceKeyFingerprint.trim();
+    final hasKey = widget.store.hasActiveSpaceKey ? '1' : '0';
+    return '$spaceId|$keyVersion|$pubA|$pubB|$keyId|$keyFp|$hasKey';
+  }
+
+  BoundSafetyEmblemSeal? get _validActiveSafetySeal {
+    final seal = _activeSafetySeal;
+    if (seal == null) return null;
+    if (seal.scope != SafetyVerificationScope.identityAndSpaceKeyV2) {
+      return null;
+    }
+    if (seal.emblemIds.length != 4 || seal.emblems.length != 4) {
+      return null;
+    }
+    return seal;
+  }
+
+  void _refreshActiveSafetySealIfNeeded({bool force = false}) {
+    final space = widget.store.space;
+    final nextKey = _computeSafetySealCacheKey(space);
+    if (nextKey.isEmpty) {
+      if (_activeSafetySeal != null ||
+          _safetySealCacheKey.isNotEmpty ||
+          _resolvingSafetySeal) {
+        _safetySealLoadGen++;
+        _activeSafetySeal = null;
+        _safetySealCacheKey = '';
+        _resolvingSafetySeal = false;
+      }
+      return;
+    }
+    final keyChanged = nextKey != _safetySealCacheKey;
+    if (!keyChanged && (!force || _resolvingSafetySeal)) {
+      return;
+    }
+    _safetySealCacheKey = nextKey;
+    if (keyChanged) {
+      _activeSafetySeal = null;
+      _emblemsConfirmedByUser = false;
+      _emblemMismatchFlagged = false;
+      _checkedEmblemIndices.clear();
+      if (!_isHoldingSeal && _sealHoldCtrl.value > 0) {
+        _sealHoldCtrl.reset();
+      }
+    }
+    final gen = ++_safetySealLoadGen;
+    _resolvingSafetySeal = true;
+    unawaited(
+      widget.store.resolveActiveSafetySeal().then(
+        (seal) {
+          if (!mounted || gen != _safetySealLoadGen) return;
+          if (_computeSafetySealCacheKey(widget.store.space) != nextKey) {
+            return;
+          }
+          final validSeal =
+              seal != null &&
+                  seal.scope == SafetyVerificationScope.identityAndSpaceKeyV2 &&
+                  seal.emblemIds.length == 4 &&
+                  seal.emblems.length == 4
+              ? seal
+              : null;
+          setState(() {
+            _activeSafetySeal = validSeal;
+            _resolvingSafetySeal = false;
+            final currentDisplayState = _resolveSafetyVerificationDisplayState(
+              widget.store.space,
+            );
+            if (!_isSealStampedLocked(currentDisplayState, validSeal) &&
+                !_isHoldingSeal &&
+                _sealHoldCtrl.value > 0) {
+              _sealHoldCtrl.reset();
+            }
+          });
+        },
+        onError: (Object _) {
+          if (!mounted || gen != _safetySealLoadGen) return;
+          setState(() {
+            _activeSafetySeal = null;
+            _resolvingSafetySeal = false;
+          });
+        },
+      ),
+    );
+  }
+
+  _SafetyVerificationDisplayState _resolveSafetyVerificationDisplayState(
+    CoupleSpace space,
+  ) {
+    if (!space.safetyVerified) {
+      return _SafetyVerificationDisplayState.unverified;
+    }
+    final activeSeal = _validActiveSafetySeal;
+    if (space.safetyVerificationScope ==
+        SafetyVerificationScope.identityAndSpaceKeyV2) {
+      final storedCommitment =
+          space.safetyVerificationCommitmentHex?.trim().toLowerCase() ?? '';
+      final commitmentMatches =
+          activeSeal == null ||
+          (storedCommitment.isNotEmpty &&
+              storedCommitment ==
+                  activeSeal.commitmentHex.trim().toLowerCase());
+      final sealVersionMatches =
+          activeSeal == null || activeSeal.keyVersion == space.spaceKeyVersion;
+      if (widget.store.isSpaceKeySafetyVerified &&
+          commitmentMatches &&
+          sealVersionMatches) {
+        return _SafetyVerificationDisplayState.verifiedSpaceKeyV2;
+      }
+      return _SafetyVerificationDisplayState.needsReverifyKeyChanged;
+    }
+    return _SafetyVerificationDisplayState.verifiedIdentityOnlyV1;
+  }
+
+  bool _isSealStampedLocked(
+    _SafetyVerificationDisplayState displayState,
+    BoundSafetyEmblemSeal? activeSeal,
+  ) {
+    if (displayState == _SafetyVerificationDisplayState.verifiedSpaceKeyV2) {
+      return true;
+    }
+    if (displayState ==
+            _SafetyVerificationDisplayState.verifiedIdentityOnlyV1 &&
+        activeSeal == null) {
+      return true;
+    }
+    return false;
+  }
+
+  List<SafetySealEmblem> _resolveDisplayedSafetyEmblems(CoupleSpace space) {
+    final activeSeal = _validActiveSafetySeal;
+    if (activeSeal != null) {
+      return activeSeal.emblems;
+    }
+    if (space.safetyEmblems.length == 4) {
+      return space.safetyEmblems;
+    }
+    final spaceId = space.spaceId.trim();
+    final pubA = space.me?.identityPublicKeyB64.trim() ?? '';
+    final pubB = space.partner?.identityPublicKeyB64.trim() ?? '';
+    if (spaceId.isNotEmpty && pubA.isNotEmpty && pubB.isNotEmpty) {
+      return SyncCryptoHelper.deriveSafetyEmblems(
+        spaceId: spaceId,
+        publicKeyA: pubA,
+        publicKeyB: pubB,
+      );
+    }
+    return space.safetyEmblems;
   }
 
   void _syncLanPairingAckListener() {
@@ -2368,8 +2558,20 @@ class _CoupleSpaceHubPageState extends State<CoupleSpaceHubPage>
 
   void _startSealHold(int pointer) {
     final space = widget.store.space;
-    if (space.safetyVerified) return;
-    if (!space.isPaired || space.safetyEmblems.length != 4) return;
+    final activeSeal = _validActiveSafetySeal;
+    final displayState = _resolveSafetyVerificationDisplayState(space);
+    if (_isSealStampedLocked(displayState, activeSeal)) return;
+    if (_resolvingSafetySeal && activeSeal == null) {
+      GlassToast.show(
+        context,
+        '正在读取当前空间密钥安全纹章，请稍候再长按落印',
+        theme: widget.theme,
+        icon: Icons.hourglass_top_rounded,
+      );
+      return;
+    }
+    final emblems = _resolveDisplayedSafetyEmblems(space);
+    if (!space.isPaired || emblems.length != 4) return;
     if (_activeSealPointer != null) return;
     if (_emblemMismatchFlagged) {
       GlassToast.show(
@@ -2383,7 +2585,9 @@ class _CoupleSpaceHubPageState extends State<CoupleSpaceHubPage>
     if (widget.requireExplicitEmblemCheckbox && !_emblemsConfirmedByUser) {
       GlassToast.show(
         context,
-        '请先勾选「我已与伴侣核对上述 4 枚安全纹章完全一致」再长按落印',
+        activeSeal != null
+            ? '请先勾选「我已与伴侣核对上述 4 枚安全纹章一致」再长按落印'
+            : '请先勾选「我已与伴侣核对上述 4 枚双方身份公钥纹章一致」再长按落印',
         theme: widget.theme,
         icon: Icons.verified_user_outlined,
       );
@@ -2406,9 +2610,12 @@ class _CoupleSpaceHubPageState extends State<CoupleSpaceHubPage>
     setState(() => _isHoldingSeal = false);
     if (!wasCompleted) {
       _sealHoldCtrl.reverse();
+      final hasV2Seal = _validActiveSafetySeal != null;
       GlassToast.show(
         context,
-        '请先确认 4 枚安全纹章与伴侣一致，再按住火漆章满 0.8 秒完成落印',
+        hasV2Seal
+            ? '请先确认 4 枚安全纹章与伴侣一致，再按住火漆章满 0.8 秒完成落印'
+            : '请先确认 4 枚双方身份公钥纹章与伴侣一致，再按住火漆章满 0.8 秒完成落印',
         theme: widget.theme,
         icon: Icons.touch_app_outlined,
       );
@@ -2417,16 +2624,29 @@ class _CoupleSpaceHubPageState extends State<CoupleSpaceHubPage>
 
   void _completeWaxSealVerification() {
     final space = widget.store.space;
-    final emblems = space.safetyEmblems;
+    final activeSeal = _validActiveSafetySeal;
+    final emblems = _resolveDisplayedSafetyEmblems(space);
     if (!space.isPaired || emblems.length != 4 || _emblemMismatchFlagged) {
       return;
     }
-    final expectedCodes = List<String>.unmodifiable(
-      emblems.map((e) => e.code.trim()),
-    );
-    if (expectedCodes.any((c) => c.isEmpty)) return;
+    final expectedCodes = activeSeal != null
+        ? List<String>.unmodifiable(activeSeal.emblemIds)
+        : List<String>.unmodifiable(emblems.map((e) => e.code.trim()));
+    if (expectedCodes.length != 4 || expectedCodes.any((c) => c.isEmpty)) {
+      return;
+    }
     unawaited(HapticsService.instance.trigger(HapticCue.brassStamp));
-    final ok = widget.store.verifySafetyEmblems(expectedCodes);
+    final ok = activeSeal != null
+        ? widget.store.verifySafetyEmblems(
+            expectedCodes,
+            verifiedScope: SafetyVerificationScope.identityAndSpaceKeyV2,
+            verifiedKeyVersion: activeSeal.keyVersion,
+            verifiedCommitmentHex: activeSeal.commitmentHex,
+          )
+        : widget.store.verifySafetyEmblems(
+            expectedCodes,
+            verifiedScope: SafetyVerificationScope.identityOnlyV1,
+          );
     if (!mounted) return;
     setState(() {
       if (ok) {
@@ -2434,11 +2654,23 @@ class _CoupleSpaceHubPageState extends State<CoupleSpaceHubPage>
         _checkedEmblemIndices
           ..clear()
           ..addAll(const <int>[0, 1, 2, 3]);
+      } else {
+        _sealHoldCtrl.reset();
       }
     });
+    final String toastMessage;
+    if (ok) {
+      toastMessage = activeSeal != null
+          ? '火漆落印完成 · 密钥与身份已核验（v${activeSeal.keyVersion}）'
+          : '火漆落印完成 · 双方身份公钥已核验（未绑密钥）';
+    } else {
+      toastMessage = activeSeal != null
+          ? '安全纹章核验未通过，请重新核对'
+          : '身份公钥纹章核验未通过，请重新核对';
+    }
     GlassToast.show(
       context,
-      ok ? '火漆落印完成 · 双人加密空间已验真生效' : '纹章验真未通过，请重新核对',
+      toastMessage,
       theme: widget.theme,
       icon: ok ? Icons.verified_rounded : Icons.warning_amber_rounded,
     );
@@ -3606,6 +3838,30 @@ class _CoupleSpaceHubPageState extends State<CoupleSpaceHubPage>
   Widget _buildOverviewCard(CoupleSpace space) {
     final memberCount = space.members.length;
     final deviceCount = space.deviceCount;
+    final safetyDisplayState = _resolveSafetyVerificationDisplayState(space);
+    final Widget? overviewSafetyBadge = switch (safetyDisplayState) {
+      _SafetyVerificationDisplayState.verifiedSpaceKeyV2 => _buildOverviewSafetyPill(
+          badgeKey: const Key('hub_safety_verified_badge'),
+          icon: Icons.verified_rounded,
+          label: '密钥与身份已核验（v${space.spaceKeyVersion}）',
+          color: widget.theme.successColor,
+        ),
+      _SafetyVerificationDisplayState.verifiedIdentityOnlyV1 =>
+        _buildOverviewSafetyPill(
+          badgeKey: const Key('hub_safety_identity_only_badge'),
+          icon: Icons.verified_user_outlined,
+          label: '身份公钥已核验（未绑密钥）',
+          color: widget.theme.warmGoldInk,
+        ),
+      _SafetyVerificationDisplayState.needsReverifyKeyChanged =>
+        _buildOverviewSafetyPill(
+          badgeKey: const Key('hub_safety_reverify_badge'),
+          icon: Icons.gpp_maybe_outlined,
+          label: '空间密钥已变更，请重新核对当前纹章',
+          color: widget.theme.dangerColor,
+        ),
+      _SafetyVerificationDisplayState.unverified => null,
+    };
     return OpticalSurfaceCard(
       theme: widget.theme,
       padding: const EdgeInsets.all(18),
@@ -3661,48 +3917,12 @@ class _CoupleSpaceHubPageState extends State<CoupleSpaceHubPage>
                   ],
                 ),
               ),
-              if (space.safetyVerified) ...<Widget>[
-                const SizedBox(width: 8),
-                Flexible(
-                  flex: 0,
-                  child: Container(
-                    key: const Key('hub_safety_verified_badge'),
-                    padding: const EdgeInsets.symmetric(
-                      horizontal: 10,
-                      vertical: 5,
-                    ),
-                    decoration: BoxDecoration(
-                      color: widget.theme.successColor.withValues(alpha: 0.14),
-                      borderRadius: BorderRadius.circular(999),
-                    ),
-                    child: Row(
-                      mainAxisSize: MainAxisSize.min,
-                      children: <Widget>[
-                        Icon(
-                          Icons.verified_rounded,
-                          size: 13,
-                          color: widget.theme.successColor,
-                        ),
-                        const SizedBox(width: 4),
-                        Flexible(
-                          child: Text(
-                            '纹章已验真',
-                            maxLines: 1,
-                            overflow: TextOverflow.ellipsis,
-                            style: ThemeTypography.editorialCaptionStyle(
-                              color: widget.theme.successColor,
-                              fontSize: 11.2,
-                              fontWeight: FontWeight.w600,
-                            ),
-                          ),
-                        ),
-                      ],
-                    ),
-                  ),
-                ),
-              ],
             ],
           ),
+          if (overviewSafetyBadge != null) ...<Widget>[
+            const SizedBox(height: 10),
+            overviewSafetyBadge,
+          ],
           const SizedBox(height: 16),
           Row(
             children: <Widget>[
@@ -5365,18 +5585,59 @@ class _CoupleSpaceHubPageState extends State<CoupleSpaceHubPage>
     );
   }
 
+  Widget _buildOverviewSafetyPill({
+    required Key badgeKey,
+    required IconData icon,
+    required String label,
+    required Color color,
+  }) {
+    return Container(
+      key: badgeKey,
+      padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 5),
+      decoration: BoxDecoration(
+        color: color.withValues(alpha: 0.14),
+        borderRadius: BorderRadius.circular(999),
+        border: Border.all(color: color.withValues(alpha: 0.34), width: 0.6),
+      ),
+      child: Row(
+        mainAxisSize: MainAxisSize.min,
+        children: <Widget>[
+          Icon(icon, size: 13, color: color),
+          const SizedBox(width: 5),
+          Flexible(
+            child: Text(
+              label,
+              maxLines: 2,
+              overflow: TextOverflow.ellipsis,
+              style: ThemeTypography.editorialCaptionStyle(
+                color: color,
+                fontSize: 11.4,
+                fontWeight: FontWeight.w600,
+              ),
+            ),
+          ),
+        ],
+      ),
+    );
+  }
+
   Widget _buildSafetyEmblemTile(
     SafetySealEmblem emblem,
     int index, {
-    required bool verified,
+    required bool locked,
+    required bool isSpaceKeyBound,
   }) {
-    final checked = verified || _checkedEmblemIndices.contains(index);
+    final checked = locked || _checkedEmblemIndices.contains(index);
+    final activeTone = isSpaceKeyBound
+        ? widget.theme.successColor
+        : widget.theme.warmGoldInk;
     return Semantics(
-      button: !verified,
+      button: !locked,
       checked: checked,
-      label: '第 ${index + 1} 枚安全纹章：${emblem.label}${checked ? '，已核对' : ''}',
+      label:
+          '第 ${index + 1} 枚${isSpaceKeyBound ? '安全纹章' : '身份公钥纹章'}：${emblem.label}${checked ? '，已核对' : ''}',
       child: SpringPressable(
-        onTap: verified
+        onTap: locked
             ? null
             : () {
                 unawaited(HapticsService.instance.trigger(HapticCue.lightTap));
@@ -5396,13 +5657,13 @@ class _CoupleSpaceHubPageState extends State<CoupleSpaceHubPage>
           constraints: const BoxConstraints(minHeight: 82),
           padding: const EdgeInsets.symmetric(horizontal: 6, vertical: 10),
           decoration: BoxDecoration(
-            color: verified || checked
-                ? widget.theme.successColor.withValues(alpha: 0.10)
+            color: checked
+                ? activeTone.withValues(alpha: 0.10)
                 : widget.theme.surfaceSecondary.withValues(alpha: 0.55),
             borderRadius: BorderRadius.circular(16),
             border: Border.all(
-              color: verified || checked
-                  ? widget.theme.successColor.withValues(alpha: 0.45)
+              color: checked
+                  ? activeTone.withValues(alpha: 0.45)
                   : widget.theme.cardBorderColor,
               width: 0.7,
             ),
@@ -5414,9 +5675,7 @@ class _CoupleSpaceHubPageState extends State<CoupleSpaceHubPage>
               Text(
                 '0${index + 1}',
                 style: ThemeTypography.monoMetaStyle(
-                  color: verified || checked
-                      ? widget.theme.successColor
-                      : widget.theme.textSecondary,
+                  color: checked ? activeTone : widget.theme.textSecondary,
                   fontSize: 10,
                 ),
               ),
@@ -5425,9 +5684,7 @@ class _CoupleSpaceHubPageState extends State<CoupleSpaceHubPage>
                 emblem.symbol,
                 style: TextStyle(
                   fontSize: 22,
-                  color: verified || checked
-                      ? widget.theme.successColor
-                      : widget.theme.textPrimary,
+                  color: checked ? activeTone : widget.theme.textPrimary,
                 ),
               ),
               const SizedBox(height: 4),
@@ -5634,15 +5891,155 @@ class _CoupleSpaceHubPageState extends State<CoupleSpaceHubPage>
   }
 
   Widget _buildRitualStep3(CoupleSpace space) {
-    final emblems = space.safetyEmblems;
-    final verified = space.safetyVerified;
+    final activeSeal = _validActiveSafetySeal;
+    final hasV2Seal = activeSeal != null;
+    final displayState = _resolveSafetyVerificationDisplayState(space);
+    final sealLocked = _isSealStampedLocked(displayState, activeSeal);
+    final emblems = _resolveDisplayedSafetyEmblems(space);
     final reduceMotion = AppMotion.reduceMotionOf(context);
     final receipt = _myGeneratedReceipt;
     final canStamp =
-        !verified &&
+        !sealLocked &&
+        !(_resolvingSafetySeal && !hasV2Seal) &&
         space.isPaired &&
         emblems.length == 4 &&
         !_emblemMismatchFlagged;
+
+    final ({IconData icon, String label, Color color}) scopeBadgeMeta =
+        switch (displayState) {
+          _SafetyVerificationDisplayState.verifiedSpaceKeyV2 => (
+            icon: Icons.verified_rounded,
+            label: '密钥与身份已核验（v${space.spaceKeyVersion}）',
+            color: widget.theme.successColor,
+          ),
+          _SafetyVerificationDisplayState.verifiedIdentityOnlyV1 => (
+            icon: Icons.verified_user_outlined,
+            label: '身份公钥已核验（未绑密钥）',
+            color: widget.theme.warmGoldInk,
+          ),
+          _SafetyVerificationDisplayState.needsReverifyKeyChanged => (
+            icon: Icons.gpp_maybe_outlined,
+            label: '空间密钥已变更（当前 v${space.spaceKeyVersion}）',
+            color: widget.theme.dangerColor,
+          ),
+          _SafetyVerificationDisplayState.unverified => hasV2Seal
+              ? (
+                  icon: Icons.shield_outlined,
+                  label: '未核验 · 身份与空间密钥（v${activeSeal.keyVersion}）',
+                  color: widget.theme.accent,
+                )
+              : (
+                  icon: Icons.badge_outlined,
+                  label: '未核验 · 仅双方身份公钥（未绑密钥）',
+                  color: widget.theme.warmGoldInk,
+                ),
+        };
+
+    final ({String message, Color color, IconData icon})? reverifyHintMeta;
+    if (displayState ==
+        _SafetyVerificationDisplayState.needsReverifyKeyChanged) {
+      reverifyHintMeta = (
+        message: '空间密钥已变更，请重新核对当前纹章并长按下方火漆章完成重新落印。',
+        color: widget.theme.dangerColor,
+        icon: Icons.gpp_maybe_outlined,
+      );
+    } else if (displayState ==
+            _SafetyVerificationDisplayState.verifiedIdentityOnlyV1 &&
+        hasV2Seal) {
+      reverifyHintMeta = (
+        message:
+            '建议重新核对新版纹章以确认当前活跃空间密钥（v${activeSeal.keyVersion}），核对一致后长按下方火漆章即可升级落印。',
+        color: widget.theme.warmGoldInk,
+        icon: Icons.upgrade_rounded,
+      );
+    } else {
+      reverifyHintMeta = null;
+    }
+
+    final String descriptionText;
+    if (displayState == _SafetyVerificationDisplayState.verifiedSpaceKeyV2) {
+      descriptionText =
+          '4 枚安全纹章已核对落印，双端身份与当前活跃空间密钥（v${space.spaceKeyVersion}）一致。';
+    } else if (hasV2Seal) {
+      descriptionText =
+          '以下 4 枚安全纹章由空间 ID、双方身份公钥与当前活跃空间密钥（v${activeSeal.keyVersion}）共同派生，与伴侣当面核对一致后长按落印。';
+    } else if (displayState ==
+        _SafetyVerificationDisplayState.verifiedIdentityOnlyV1) {
+      descriptionText =
+          '4 枚身份公钥纹章已核对落印。以下 4 枚纹章仅基于双方身份公钥与空间 ID 派生，用于核对身份归属，不代表已验证当前会话加密密钥。';
+    } else {
+      descriptionText =
+          '以下 4 枚纹章仅基于双方身份公钥与空间 ID 派生，用于核对身份归属，不代表已验证当前会话加密密钥。';
+    }
+
+    final String confirmCheckboxLabel = hasV2Seal
+        ? '我已与伴侣核对上述 4 枚安全纹章一致'
+        : '我已与伴侣核对上述 4 枚双方身份公钥纹章一致';
+
+    final String sealSemanticsLabel;
+    if (displayState == _SafetyVerificationDisplayState.verifiedSpaceKeyV2) {
+      sealSemanticsLabel =
+          '火漆已落印，密钥与身份已核验（v${space.spaceKeyVersion}）';
+    } else if (sealLocked) {
+      sealSemanticsLabel = '火漆已落印，双方身份公钥已核验（未绑密钥）';
+    } else if (_emblemMismatchFlagged) {
+      sealSemanticsLabel = '纹章存在差异，火漆落印已锁定';
+    } else if (displayState ==
+            _SafetyVerificationDisplayState.verifiedIdentityOnlyV1 &&
+        hasV2Seal) {
+      sealSemanticsLabel =
+          '长按 0.8 秒火漆章升级完成身份与当前活跃空间密钥（v${activeSeal.keyVersion}）核验';
+    } else if (displayState ==
+        _SafetyVerificationDisplayState.needsReverifyKeyChanged) {
+      sealSemanticsLabel = hasV2Seal
+          ? '空间密钥已变更，长按 0.8 秒火漆章重新完成身份与空间密钥（v${activeSeal.keyVersion}）核验'
+          : '空间密钥已变更，长按 0.8 秒火漆章重新完成双方身份公钥核验';
+    } else {
+      sealSemanticsLabel = hasV2Seal
+          ? '长按 0.8 秒火漆章完成身份与空间密钥（v${activeSeal.keyVersion}）核验落印'
+          : '长按 0.8 秒火漆章完成双方身份公钥核验落印（不含会话密钥）';
+    }
+
+    final Color sealProgressColor =
+        displayState == _SafetyVerificationDisplayState.verifiedSpaceKeyV2
+        ? widget.theme.successColor
+        : (displayState ==
+                  _SafetyVerificationDisplayState.needsReverifyKeyChanged
+              ? widget.theme.dangerColor
+              : widget.theme.warmGoldInk);
+
+    final WaxSealStyle sealMedallionStyle =
+        displayState == _SafetyVerificationDisplayState.verifiedSpaceKeyV2
+        ? WaxSealStyle.pineStar
+        : (sealLocked ? WaxSealStyle.amberHearts : WaxSealStyle.crimsonSea);
+
+    final ({IconData icon, String shortLabel, Color color, String semantics})
+    headerMeta = switch (displayState) {
+      _SafetyVerificationDisplayState.verifiedSpaceKeyV2 => (
+        icon: Icons.verified_user_rounded,
+        shortLabel: '已核验 v${space.spaceKeyVersion}',
+        color: widget.theme.successColor,
+        semantics: '隐私与加密验证，密钥与身份已核验（v${space.spaceKeyVersion}）',
+      ),
+      _SafetyVerificationDisplayState.verifiedIdentityOnlyV1 => (
+        icon: Icons.verified_user_outlined,
+        shortLabel: hasV2Seal ? '待升级核验' : '仅身份核验',
+        color: widget.theme.warmGoldInk,
+        semantics: '隐私与加密验证，双方身份公钥已核验（未绑密钥）',
+      ),
+      _SafetyVerificationDisplayState.needsReverifyKeyChanged => (
+        icon: Icons.gpp_maybe_outlined,
+        shortLabel: '需重验',
+        color: widget.theme.dangerColor,
+        semantics: '隐私与加密验证，空间密钥已变更，请重新核对当前纹章',
+      ),
+      _SafetyVerificationDisplayState.unverified => (
+        icon: Icons.shield_outlined,
+        shortLabel: '未核验',
+        color: widget.theme.accent,
+        semantics: '隐私与加密验证，展开核对当前安全纹章',
+      ),
+    };
 
     final Widget privacyVerifyBody = _privacyVerifyExpanded
         ? Padding(
@@ -5654,7 +6051,7 @@ class _CoupleSpaceHubPageState extends State<CoupleSpaceHubPage>
                 if (receipt != null) ...<Widget>[
                   _buildMyPartnerReceiptCard(receipt),
                   const SizedBox(height: 14),
-                ] else if (space.isPaired && !verified) ...<Widget>[
+                ] else if (space.isPaired && !space.safetyVerified) ...<Widget>[
                   Align(
                     alignment: Alignment.centerLeft,
                     child: Semantics(
@@ -5764,10 +6161,153 @@ class _CoupleSpaceHubPageState extends State<CoupleSpaceHubPage>
                   ),
                   const SizedBox(height: 12),
                 ],
+                Wrap(
+                  spacing: 8,
+                  runSpacing: 6,
+                  crossAxisAlignment: WrapCrossAlignment.center,
+                  children: <Widget>[
+                    Container(
+                      key: const Key('safety_verification_scope_badge'),
+                      padding: const EdgeInsets.symmetric(
+                        horizontal: 10,
+                        vertical: 5,
+                      ),
+                      decoration: BoxDecoration(
+                        color: scopeBadgeMeta.color.withValues(alpha: 0.13),
+                        borderRadius: BorderRadius.circular(999),
+                        border: Border.all(
+                          color: scopeBadgeMeta.color.withValues(alpha: 0.35),
+                          width: 0.6,
+                        ),
+                      ),
+                      child: Row(
+                        mainAxisSize: MainAxisSize.min,
+                        children: <Widget>[
+                          Icon(
+                            scopeBadgeMeta.icon,
+                            size: 13,
+                            color: scopeBadgeMeta.color,
+                          ),
+                          const SizedBox(width: 5),
+                          Flexible(
+                            child: Text(
+                              scopeBadgeMeta.label,
+                              maxLines: 2,
+                              overflow: TextOverflow.ellipsis,
+                              style: ThemeTypography.editorialCaptionStyle(
+                                color: scopeBadgeMeta.color,
+                                fontSize: 11.4,
+                                fontWeight: FontWeight.w600,
+                              ),
+                            ),
+                          ),
+                        ],
+                      ),
+                    ),
+                    if (hasV2Seal) ...<Widget>[
+                      Container(
+                        key: const Key('safety_seal_key_version_badge'),
+                        padding: const EdgeInsets.symmetric(
+                          horizontal: 8,
+                          vertical: 5,
+                        ),
+                        decoration: BoxDecoration(
+                          color: widget.theme.surfaceSecondary.withValues(
+                            alpha: 0.65,
+                          ),
+                          borderRadius: BorderRadius.circular(999),
+                          border: Border.all(
+                            color: widget.theme.cardBorderColor,
+                            width: 0.6,
+                          ),
+                        ),
+                        child: Text(
+                          'v${activeSeal.keyVersion}',
+                          style: ThemeTypography.monoMetaStyle(
+                            color: widget.theme.textPrimary,
+                            fontSize: 11.2,
+                            fontWeight: FontWeight.w600,
+                          ),
+                        ),
+                      ),
+                      Semantics(
+                        label:
+                            '8 位短确认码 ${activeSeal.formattedCheckCode}，密钥版本 v${activeSeal.keyVersion}',
+                        child: Container(
+                          key: const Key('safety_seal_v2_check_code'),
+                          padding: const EdgeInsets.symmetric(
+                            horizontal: 9,
+                            vertical: 5,
+                          ),
+                          decoration: BoxDecoration(
+                            color: widget.theme.surfaceSecondary.withValues(
+                              alpha: 0.65,
+                            ),
+                            borderRadius: BorderRadius.circular(999),
+                            border: Border.all(
+                              color: widget.theme.cardBorderColor,
+                              width: 0.6,
+                            ),
+                          ),
+                          child: Text(
+                            '确认码 ${activeSeal.formattedCheckCode}',
+                            style: ThemeTypography.monoMetaStyle(
+                              color: widget.theme.textPrimary,
+                              fontSize: 11.2,
+                              fontWeight: FontWeight.w600,
+                            ),
+                          ),
+                        ),
+                      ),
+                    ],
+                  ],
+                ),
+                if (reverifyHintMeta != null) ...<Widget>[
+                  const SizedBox(height: 10),
+                  Container(
+                    key: const Key('safety_verification_reverify_hint'),
+                    padding: const EdgeInsets.symmetric(
+                      horizontal: 11,
+                      vertical: 9,
+                    ),
+                    decoration: BoxDecoration(
+                      color: reverifyHintMeta.color.withValues(alpha: 0.11),
+                      borderRadius: BorderRadius.circular(12),
+                      border: Border.all(
+                        color: reverifyHintMeta.color.withValues(alpha: 0.36),
+                        width: 0.7,
+                      ),
+                    ),
+                    child: Row(
+                      crossAxisAlignment: CrossAxisAlignment.start,
+                      children: <Widget>[
+                        Padding(
+                          padding: const EdgeInsets.only(top: 1),
+                          child: Icon(
+                            reverifyHintMeta.icon,
+                            size: 15,
+                            color: reverifyHintMeta.color,
+                          ),
+                        ),
+                        const SizedBox(width: 7),
+                        Expanded(
+                          child: Text(
+                            reverifyHintMeta.message,
+                            style: ThemeTypography.editorialCaptionStyle(
+                              color: reverifyHintMeta.color,
+                              fontSize: 12.0,
+                              fontWeight: FontWeight.w500,
+                            ),
+                          ),
+                        ),
+                      ],
+                    ),
+                  ),
+                ],
+                const SizedBox(height: 10),
                 Text(
-                  verified
-                      ? '4 枚安全纹章已核对落印，双端密钥指纹完全一致。'
-                      : '双人空间已生效可用。如需额外确认端到端加密指纹，可与伴侣核对下方 4 枚安全纹章并长按落印。',
+                  descriptionText,
+                  key: const Key('safety_verification_description'),
                   style: ThemeTypography.bodyStyle(
                     color: widget.theme.textSecondary,
                     fontSize: 12.8,
@@ -5791,7 +6331,8 @@ class _CoupleSpaceHubPageState extends State<CoupleSpaceHubPage>
                                 child: _buildSafetyEmblemTile(
                                   emblems[0],
                                   0,
-                                  verified: verified,
+                                  locked: sealLocked,
+                                  isSpaceKeyBound: hasV2Seal,
                                 ),
                               ),
                               const SizedBox(width: 8),
@@ -5799,7 +6340,8 @@ class _CoupleSpaceHubPageState extends State<CoupleSpaceHubPage>
                                 child: _buildSafetyEmblemTile(
                                   emblems[1],
                                   1,
-                                  verified: verified,
+                                  locked: sealLocked,
+                                  isSpaceKeyBound: hasV2Seal,
                                 ),
                               ),
                             ],
@@ -5811,7 +6353,8 @@ class _CoupleSpaceHubPageState extends State<CoupleSpaceHubPage>
                                 child: _buildSafetyEmblemTile(
                                   emblems[2],
                                   2,
-                                  verified: verified,
+                                  locked: sealLocked,
+                                  isSpaceKeyBound: hasV2Seal,
                                 ),
                               ),
                               const SizedBox(width: 8),
@@ -5819,7 +6362,8 @@ class _CoupleSpaceHubPageState extends State<CoupleSpaceHubPage>
                                 child: _buildSafetyEmblemTile(
                                   emblems[3],
                                   3,
-                                  verified: verified,
+                                  locked: sealLocked,
+                                  isSpaceKeyBound: hasV2Seal,
                                 ),
                               ),
                             ],
@@ -5838,7 +6382,8 @@ class _CoupleSpaceHubPageState extends State<CoupleSpaceHubPage>
                             child: _buildSafetyEmblemTile(
                               emblems[index],
                               index,
-                              verified: verified,
+                              locked: sealLocked,
+                              isSpaceKeyBound: hasV2Seal,
                             ),
                           ),
                         );
@@ -5846,7 +6391,9 @@ class _CoupleSpaceHubPageState extends State<CoupleSpaceHubPage>
                     );
                   },
                 ),
-                if (!verified && space.isPaired && emblems.length == 4) ...<Widget>[
+                if (!sealLocked &&
+                    space.isPaired &&
+                    emblems.length == 4) ...<Widget>[
                   const SizedBox(height: 12),
                   Container(
                     key: const Key('safety_emblem_confirm_card'),
@@ -5865,9 +6412,10 @@ class _CoupleSpaceHubPageState extends State<CoupleSpaceHubPage>
                         color: _emblemMismatchFlagged
                             ? widget.theme.dangerColor.withValues(alpha: 0.45)
                             : (_emblemsConfirmedByUser
-                                  ? widget.theme.successColor.withValues(
-                                      alpha: 0.45,
-                                    )
+                                  ? (hasV2Seal
+                                            ? widget.theme.successColor
+                                            : widget.theme.warmGoldInk)
+                                        .withValues(alpha: 0.45)
                                   : widget.theme.cardBorderColor),
                         width: 0.7,
                       ),
@@ -5880,7 +6428,7 @@ class _CoupleSpaceHubPageState extends State<CoupleSpaceHubPage>
                           checked:
                               _emblemsConfirmedByUser &&
                               !_emblemMismatchFlagged,
-                          label: '我已与伴侣核对上述 4 枚安全纹章完全一致',
+                          label: confirmCheckboxLabel,
                           child: SpringPressable(
                             key: const Key('safety_emblem_confirm_checkbox'),
                             onTap: () {
@@ -5917,13 +6465,15 @@ class _CoupleSpaceHubPageState extends State<CoupleSpaceHubPage>
                                     color:
                                         (_emblemsConfirmedByUser &&
                                             !_emblemMismatchFlagged)
-                                        ? widget.theme.successColor
+                                        ? (hasV2Seal
+                                              ? widget.theme.successColor
+                                              : widget.theme.warmGoldInk)
                                         : widget.theme.textSecondary,
                                   ),
                                   const SizedBox(width: 8),
                                   Expanded(
                                     child: Text(
-                                      '我已与伴侣核对上述 4 枚安全纹章完全一致',
+                                      confirmCheckboxLabel,
                                       style:
                                           ThemeTypography.editorialCaptionStyle(
                                             color: widget.theme.textPrimary,
@@ -6016,28 +6566,25 @@ class _CoupleSpaceHubPageState extends State<CoupleSpaceHubPage>
                       Semantics(
                         button: true,
                         enabled: canStamp,
-                        label: verified
-                            ? '火漆已落印验真'
-                            : (_emblemMismatchFlagged
-                                  ? '纹章存在差异，火漆落印已锁定'
-                                  : '可选：长按 0.8 秒火漆章完成安全指纹落印'),
+                        label: sealSemanticsLabel,
                         child: Listener(
                           key: const Key('wax_seal_hold_button'),
-                          onPointerDown: verified
+                          onPointerDown: sealLocked
                               ? null
                               : (event) => _startSealHold(event.pointer),
-                          onPointerUp: verified
+                          onPointerUp: sealLocked
                               ? null
                               : (event) => _cancelSealHold(event.pointer),
-                          onPointerCancel: verified
+                          onPointerCancel: sealLocked
                               ? null
                               : (event) => _cancelSealHold(event.pointer),
                           child: RepaintBoundary(
                             child: AnimatedBuilder(
                               animation: _sealHoldCtrl,
                               builder: (context, child) {
-                                final progress =
-                                    verified ? 1.0 : _sealHoldCtrl.value;
+                                final progress = sealLocked
+                                    ? 1.0
+                                    : _sealHoldCtrl.value;
                                 final scale = reduceMotion
                                     ? 1.0
                                     : (_isHoldingSeal
@@ -6053,15 +6600,11 @@ class _CoupleSpaceHubPageState extends State<CoupleSpaceHubPage>
                                         progress: progress,
                                         trackColor:
                                             widget.theme.cardBorderColor,
-                                        progressColor: verified
-                                            ? widget.theme.successColor
-                                            : widget.theme.warmGoldInk,
+                                        progressColor: sealProgressColor,
                                       ),
                                       child: Center(
                                         child: WaxSealMedallionWidget(
-                                          style: verified
-                                              ? WaxSealStyle.pineStar
-                                              : WaxSealStyle.crimsonSea,
+                                          style: sealMedallionStyle,
                                           size: 80,
                                         ),
                                       ),
@@ -6077,23 +6620,54 @@ class _CoupleSpaceHubPageState extends State<CoupleSpaceHubPage>
                       AnimatedBuilder(
                         animation: _sealHoldCtrl,
                         builder: (context, _) {
-                          final text = verified
-                              ? '火漆已落印 · 安全指纹 ${space.spaceKeyFingerprint.isEmpty ? '已锁定' : space.spaceKeyFingerprint.substring(0, math.min(8, space.spaceKeyFingerprint.length)).toUpperCase()}'
-                              : (_emblemMismatchFlagged
-                                    ? '已锁定落印 · 请核对或解除绑定'
-                                    : (_isHoldingSeal
-                                          ? '落印中 ${(0.8 * (1.0 - _sealHoldCtrl.value)).clamp(0.0, 0.8).toStringAsFixed(1)}s…'
-                                          : '长按火漆章 0.8s 留作加密验真记录（可选）'));
+                          final String text;
+                          final Color hintColor;
+                          if (displayState ==
+                              _SafetyVerificationDisplayState
+                                  .verifiedSpaceKeyV2) {
+                            text = hasV2Seal
+                                ? '火漆已落印 · 密钥与身份已核验（v${space.spaceKeyVersion} · 确认码 ${activeSeal.formattedCheckCode}）'
+                                : '火漆已落印 · 密钥与身份已核验（v${space.spaceKeyVersion}）';
+                            hintColor = widget.theme.successColor;
+                          } else if (sealLocked) {
+                            text = '火漆已落印 · 双方身份公钥已核验（未绑密钥）';
+                            hintColor = widget.theme.warmGoldInk;
+                          } else if (_emblemMismatchFlagged) {
+                            text = '已锁定落印 · 请核对或解除绑定';
+                            hintColor = widget.theme.dangerColor;
+                          } else if (_isHoldingSeal) {
+                            text =
+                                '落印中 ${(0.8 * (1.0 - _sealHoldCtrl.value)).clamp(0.0, 0.8).toStringAsFixed(1)}s…';
+                            hintColor = sealProgressColor;
+                          } else if (displayState ==
+                              _SafetyVerificationDisplayState
+                                  .needsReverifyKeyChanged) {
+                            text = hasV2Seal
+                                ? '长按火漆章 0.8s 重新落印（空间密钥 v${activeSeal.keyVersion}）'
+                                : '长按火漆章 0.8s 重新完成双方身份公钥核验（未绑密钥）';
+                            hintColor = widget.theme.dangerColor;
+                          } else if (displayState ==
+                                  _SafetyVerificationDisplayState
+                                      .verifiedIdentityOnlyV1 &&
+                              hasV2Seal) {
+                            text =
+                                '长按火漆章 0.8s 升级为身份与空间密钥（v${activeSeal.keyVersion}）核验';
+                            hintColor = widget.theme.warmGoldInk;
+                          } else if (_resolvingSafetySeal && !hasV2Seal) {
+                            text = '正在加载当前活跃空间密钥安全纹章…';
+                            hintColor = widget.theme.textSecondary;
+                          } else {
+                            text = hasV2Seal
+                                ? '长按火漆章 0.8s 核验身份与空间密钥（v${activeSeal.keyVersion}）'
+                                : '长按火漆章 0.8s 留作双方身份公钥核验记录（未绑密钥）';
+                            hintColor = widget.theme.textSecondary;
+                          }
                           return Text(
                             text,
                             key: const Key('wax_seal_hold_hint'),
                             textAlign: TextAlign.center,
                             style: ThemeTypography.monoMetaStyle(
-                              color: verified
-                                  ? widget.theme.successColor
-                                  : (_emblemMismatchFlagged
-                                        ? widget.theme.dangerColor
-                                        : widget.theme.textSecondary),
+                              color: hintColor,
                               fontSize: 11.8,
                             ),
                           );
@@ -6112,7 +6686,7 @@ class _CoupleSpaceHubPageState extends State<CoupleSpaceHubPage>
       children: <Widget>[
         _buildLiveSyncProgressBanner(space),
         const SizedBox(height: 12),
-        // 二级折叠「隐私与加密验证」：不再阻断配对后立即可用，需要核对指纹或火漆落印时随时展开
+        // 二级折叠「隐私与加密验证」：不阻断配对后立即可用，需要核对安全纹章或重新落印时随时展开
         Container(
           decoration: BoxDecoration(
             color: widget.theme.surfaceSecondary.withValues(alpha: 0.36),
@@ -6129,16 +6703,20 @@ class _CoupleSpaceHubPageState extends State<CoupleSpaceHubPage>
               Semantics(
                 button: true,
                 toggled: _privacyVerifyExpanded,
-                label: '隐私与加密验证，展开核对安全纹章与端到端指纹',
+                label: headerMeta.semantics,
                 child: SpringPressable(
                   key: const Key('hub_privacy_verify_toggle'),
                   onTap: () {
                     unawaited(
                       HapticsService.instance.trigger(HapticCue.lightTap),
                     );
-                    setState(
-                      () => _privacyVerifyExpanded = !_privacyVerifyExpanded,
-                    );
+                    final nextExpanded = !_privacyVerifyExpanded;
+                    setState(() => _privacyVerifyExpanded = nextExpanded);
+                    if (nextExpanded) {
+                      _refreshActiveSafetySealIfNeeded(
+                        force: _validActiveSafetySeal == null,
+                      );
+                    }
                   },
                   borderRadius: 12,
                   child: Container(
@@ -6147,13 +6725,9 @@ class _CoupleSpaceHubPageState extends State<CoupleSpaceHubPage>
                     child: Row(
                       children: <Widget>[
                         Icon(
-                          verified
-                              ? Icons.verified_user_rounded
-                              : Icons.shield_outlined,
+                          headerMeta.icon,
                           size: 16,
-                          color: verified
-                              ? widget.theme.successColor
-                              : widget.theme.accent,
+                          color: headerMeta.color,
                         ),
                         const SizedBox(width: 8),
                         Expanded(
@@ -6169,16 +6743,21 @@ class _CoupleSpaceHubPageState extends State<CoupleSpaceHubPage>
                           ),
                         ),
                         const SizedBox(width: 6),
-                        Text(
-                          verified ? '已验真' : '安全纹章',
-                          maxLines: 1,
-                          overflow: TextOverflow.ellipsis,
-                          style: ThemeTypography.editorialCaptionStyle(
-                            color: verified
-                                ? widget.theme.successColor
-                                : widget.theme.textSecondary,
-                            fontSize: 11.4,
-                            fontWeight: FontWeight.w500,
+                        Flexible(
+                          flex: 0,
+                          child: Text(
+                            headerMeta.shortLabel,
+                            maxLines: 1,
+                            overflow: TextOverflow.ellipsis,
+                            style: ThemeTypography.editorialCaptionStyle(
+                              color:
+                                  displayState ==
+                                      _SafetyVerificationDisplayState.unverified
+                                  ? widget.theme.textSecondary
+                                  : headerMeta.color,
+                              fontSize: 11.4,
+                              fontWeight: FontWeight.w500,
+                            ),
                           ),
                         ),
                         const SizedBox(width: 4),

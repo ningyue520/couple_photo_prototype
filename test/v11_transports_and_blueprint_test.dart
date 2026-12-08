@@ -2210,6 +2210,25 @@ void main() {
             ),
           );
         }
+        if (call.method == 'GET' &&
+            path == '/v1/spaces/$spaceId/quota' &&
+            !isUnboundOnServer) {
+          return CloudHttpResponse(
+            statusCode: 200,
+            bodyBytes: Uint8List.fromList(
+              utf8.encode(
+                jsonEncode(<String, Object?>{
+                  'spaceId': spaceId,
+                  'usedBytes': 0,
+                  'quotaBytes': 1073741824,
+                  'remainingBytes': 1073741824,
+                  'blobCount': 0,
+                  'latestCursor': 0,
+                }),
+              ),
+            ),
+          );
+        }
         if (call.method == 'POST' && path == '/v1/spaces/$spaceId/unbind') {
           isUnboundOnServer = true;
           return CloudHttpResponse(
@@ -2305,6 +2324,8 @@ void main() {
       );
 
       // 2. B 在线收到 WS space_unbound 实时广播 -> 立即发出 viaOfflineTombstone=false 信号且不再重连
+      // 先以未解绑态建立 B 的实时长连接，随后再由服务端标记解绑并广播 space_unbound
+      isUnboundOnServer = false;
       final wsConnectorB = _FakeCloudWebSocketConnector();
       final transportB = CloudSyncTransport(
         httpClient: httpClient,
@@ -2326,6 +2347,7 @@ void main() {
         ),
         isTrue,
       );
+      isUnboundOnServer = true;
       wsConnectorB.connections.single.injectServerFrame(<String, Object?>{
         'type': 'space_unbound',
         'spaceId': spaceId,
@@ -2341,7 +2363,7 @@ void main() {
       expect(signalsB.single.unboundAtMs, unboundAtMs);
       expect(wsConnectorB.connections.length, 1); // 已停止无意义重连
 
-      // 3. B 离线重连拉取 /ops 遇 HTTP 410 SPACE_UNBOUND -> 返回 errorCode=SPACE_UNBOUND 并推送离线墓碑信号
+      // 3. B 离线重连遇 HTTP 410 SPACE_UNBOUND -> connect() 严校验返回 false、推送离线墓碑信号且 readiness=spaceUnbound
       final transportOfflineB = CloudSyncTransport(
         httpClient: httpClient,
         webSocketConnector: _FakeCloudWebSocketConnector(),
@@ -2360,10 +2382,9 @@ void main() {
             sessionToken: 'tok_b',
           ),
         ),
-        isTrue,
+        isFalse,
       );
-      final pullGone = await transportOfflineB.pullEnvelopes(sinceCursor: '0');
-      expect(pullGone.errorCode, RemoteUnbindSignal.errorCodeSpaceUnbound);
+      expect(transportOfflineB.readinessState, CloudReadinessState.spaceUnbound);
       await Future<void>.delayed(Duration.zero);
       expect(offlineSignals.length, 1);
       expect(offlineSignals.single.viaOfflineTombstone, isTrue);
@@ -2371,6 +2392,36 @@ void main() {
       expect(offlineSignals.single.initiatorMemberId, 'member_a');
       expect(offlineSignals.single.unboundAtMs, unboundAtMs);
       expect(offlineSignals.single.verifiedCryptographically, isFalse);
+
+      // 3b. 若 B 在解绑前已建连，随后 A 解绑，B 拉取 /ops 遇 HTTP 410 同样返回 errorCode=SPACE_UNBOUND 并推离线墓碑
+      isUnboundOnServer = false;
+      final transportPullGoneB = CloudSyncTransport(
+        httpClient: httpClient,
+        webSocketConnector: _FakeCloudWebSocketConnector(),
+        enableRealtimeWebSocket: false,
+      );
+      addTearDown(transportPullGoneB.dispose);
+      final pullGoneSignals = <RemoteUnbindSignal>[];
+      transportPullGoneB.remoteUnbindSignals.listen(pullGoneSignals.add);
+      expect(
+        await transportPullGoneB.connect(
+          const SyncTransportConfig(
+            spaceId: spaceId,
+            memberId: 'member_b',
+            deviceId: 'dev_pad_b',
+            cloudBaseUrl: 'https://sync.example.com',
+            sessionToken: 'tok_b',
+          ),
+        ),
+        isTrue,
+      );
+      isUnboundOnServer = true;
+      final pullGone = await transportPullGoneB.pullEnvelopes(sinceCursor: '0');
+      expect(pullGone.errorCode, RemoteUnbindSignal.errorCodeSpaceUnbound);
+      await Future<void>.delayed(Duration.zero);
+      expect(pullGoneSignals.length, 1);
+      expect(pullGoneSignals.single.viaOfflineTombstone, isTrue);
+      expect(pullGoneSignals.single.statusCode, 410);
     });
   });
 
@@ -2402,6 +2453,16 @@ void main() {
             'zeroKnowledge': true,
             'apiVersion': 1,
             'protocolVersion': 1,
+          });
+        }
+        if (call.method == 'GET' && path == '/v1/spaces/$spaceId/quota') {
+          return jsonResp(200, <String, Object?>{
+            'spaceId': spaceId,
+            'usedBytes': 0,
+            'quotaBytes': 1073741824,
+            'remainingBytes': 1073741824,
+            'blobCount': 0,
+            'latestCursor': 9,
           });
         }
         if (call.method == 'GET' && path == '/v1/spaces/$spaceId/ops') {

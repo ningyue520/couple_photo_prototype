@@ -1062,9 +1062,11 @@ void main() {
 
       await tester.tap(find.byKey(const Key('postcard_voice_playlist_btn')));
       await tester.pump(const Duration(milliseconds: 200));
-      expect(find.text('我已听'), findsOneWidget);
-      // 消耗定时器完成连播收尾
+      // R10：播放刚开始且尚未达标时绝不提前发送「我已听」回执
+      expect(find.text('我已听'), findsNothing);
+      // 消耗定时器完成模拟连播后才发出温柔已听邮戳
       await tester.pump(const Duration(milliseconds: 1000));
+      expect(find.text('我已听'), findsOneWidget);
 
       // 3. 远端火漆时间胶囊启封
       final openCapsuleBtn = find.byKey(

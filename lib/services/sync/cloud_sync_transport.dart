@@ -327,6 +327,407 @@ class CloudSessionTokens {
   }
 }
 
+/// 持久化存储的云端设备会话令牌载体（用于冷启恢复与刷新前原子落盘）。
+@immutable
+class CloudStoredSession {
+  const CloudStoredSession({
+    required this.spaceId,
+    required this.memberId,
+    required this.deviceId,
+    required this.baseUrl,
+    required this.accessToken,
+    required this.refreshToken,
+    this.accessTokenExpiresAtMs = 0,
+    this.refreshTokenExpiresAtMs = 0,
+  });
+
+  final String spaceId;
+  final String memberId;
+  final String deviceId;
+  final String baseUrl;
+  final String accessToken;
+  final String refreshToken;
+  final int accessTokenExpiresAtMs;
+  final int refreshTokenExpiresAtMs;
+
+  bool get hasAnyToken =>
+      accessToken.trim().isNotEmpty || refreshToken.trim().isNotEmpty;
+
+  CloudSessionTokens toSessionTokens() => CloudSessionTokens(
+    spaceId: spaceId,
+    memberId: memberId,
+    deviceId: deviceId,
+    accessToken: accessToken,
+    refreshToken: refreshToken,
+    accessTokenExpiresAtMs: accessTokenExpiresAtMs,
+    refreshTokenExpiresAtMs: refreshTokenExpiresAtMs,
+  );
+
+  Map<String, Object?> toJson() => <String, Object?>{
+    'spaceId': spaceId,
+    'memberId': memberId,
+    'deviceId': deviceId,
+    'baseUrl': baseUrl,
+    'accessToken': accessToken,
+    'refreshToken': refreshToken,
+    'accessTokenExpiresAtMs': accessTokenExpiresAtMs,
+    'refreshTokenExpiresAtMs': refreshTokenExpiresAtMs,
+  };
+
+  static CloudStoredSession? tryFromMap(Map<Object?, Object?>? raw) {
+    if (raw == null) return null;
+    final nested = raw['session'];
+    final source = nested is Map<Object?, Object?> ? nested : raw;
+    final spaceId = _cloudTrimmedString(source['spaceId']);
+    final accessToken = _cloudTrimmedString(source['accessToken']);
+    final refreshToken = _cloudTrimmedString(source['refreshToken']);
+    if (spaceId.isEmpty || (accessToken.isEmpty && refreshToken.isEmpty)) {
+      return null;
+    }
+    return CloudStoredSession(
+      spaceId: spaceId,
+      memberId: _cloudTrimmedString(source['memberId']),
+      deviceId: _cloudTrimmedString(source['deviceId']),
+      baseUrl: _cloudTrimmedString(source['baseUrl']),
+      accessToken: accessToken,
+      refreshToken: refreshToken,
+      accessTokenExpiresAtMs: _cloudFiniteInt(source['accessTokenExpiresAtMs']),
+      refreshTokenExpiresAtMs: _cloudFiniteInt(
+        source['refreshTokenExpiresAtMs'],
+      ),
+    );
+  }
+
+  @override
+  bool operator ==(Object other) {
+    return identical(this, other) ||
+        (other is CloudStoredSession &&
+            other.spaceId == spaceId &&
+            other.memberId == memberId &&
+            other.deviceId == deviceId &&
+            other.baseUrl == baseUrl &&
+            other.accessToken == accessToken &&
+            other.refreshToken == refreshToken &&
+            other.accessTokenExpiresAtMs == accessTokenExpiresAtMs &&
+            other.refreshTokenExpiresAtMs == refreshTokenExpiresAtMs);
+  }
+
+  @override
+  int get hashCode => Object.hash(
+    spaceId,
+    memberId,
+    deviceId,
+    baseUrl,
+    accessToken,
+    refreshToken,
+    accessTokenExpiresAtMs,
+    refreshTokenExpiresAtMs,
+  );
+}
+
+/// 云端会话凭据安全持久化抽象（支持原生加密存储与测试内存桩）。
+abstract interface class CloudSessionCredentialStore {
+  Future<void> save(CloudStoredSession session);
+
+  Future<CloudStoredSession?> load({
+    required String spaceId,
+    String? baseUrl,
+    String? deviceId,
+  });
+
+  Future<void> clear({required String spaceId});
+}
+
+/// 默认基于原生安全通道（Android Keystore 加密存储）的云端会话凭据存储。
+class NativeCloudSessionCredentialStore implements CloudSessionCredentialStore {
+  NativeCloudSessionCredentialStore({MethodChannel? channel})
+    : _channel = channel ?? const MethodChannel(kCoupleSyncMethodChannelName);
+
+  final MethodChannel _channel;
+
+  @override
+  Future<void> save(CloudStoredSession session) async {
+    final cleanSpaceId = session.spaceId.trim();
+    if (cleanSpaceId.isEmpty) return;
+    final normalizedUrl =
+        SyncRepositoryIdentityHelper.normalizeEndpointUrl(session.baseUrl) ??
+        session.baseUrl.trim();
+    try {
+      await _channel.invokeMethod<Object?>(
+        'saveCloudSessionTokens',
+        <String, Object?>{
+          'spaceId': cleanSpaceId,
+          'memberId': session.memberId.trim(),
+          'deviceId': session.deviceId.trim(),
+          'baseUrl': normalizedUrl,
+          'accessToken': session.accessToken.trim(),
+          'refreshToken': session.refreshToken.trim(),
+          'accessTokenExpiresAtMs': session.accessTokenExpiresAtMs,
+          'refreshTokenExpiresAtMs': session.refreshTokenExpiresAtMs,
+        },
+      );
+    } on MissingPluginException {
+      // 无原生插件环境（如纯 Dart 单测）安全降级不崩溃
+    } on PlatformException {
+      // 原生存储异常安全降级不抛出未捕获崩溃
+    }
+  }
+
+  @override
+  Future<CloudStoredSession?> load({
+    required String spaceId,
+    String? baseUrl,
+    String? deviceId,
+  }) async {
+    final cleanSpaceId = spaceId.trim();
+    if (cleanSpaceId.isEmpty) return null;
+    final expectedUrl = SyncRepositoryIdentityHelper.normalizeEndpointUrl(
+      baseUrl,
+    );
+    final expectedDeviceId = deviceId?.trim();
+    try {
+      final raw = await _channel.invokeMapMethod<Object?, Object?>(
+        'loadCloudSessionTokens',
+        <String, Object?>{
+          'spaceId': cleanSpaceId,
+          'baseUrl': ?expectedUrl,
+          if (expectedDeviceId != null && expectedDeviceId.isNotEmpty)
+            'deviceId': expectedDeviceId,
+        },
+      );
+      if (raw == null) return null;
+      if (raw.containsKey('ok') && !_cloudBool(raw['ok'], fallback: true)) {
+        return null;
+      }
+      if (raw.containsKey('found') &&
+          !_cloudBool(raw['found'], fallback: true)) {
+        return null;
+      }
+      final parsed = CloudStoredSession.tryFromMap(raw);
+      if (parsed == null || parsed.spaceId != cleanSpaceId) return null;
+      if (expectedUrl != null && parsed.baseUrl.isNotEmpty) {
+        final storedUrl = SyncRepositoryIdentityHelper.normalizeEndpointUrl(
+          parsed.baseUrl,
+        );
+        if (storedUrl != expectedUrl) return null;
+      }
+      if (expectedDeviceId != null &&
+          expectedDeviceId.isNotEmpty &&
+          parsed.deviceId.isNotEmpty &&
+          parsed.deviceId != expectedDeviceId) {
+        return null;
+      }
+      return parsed;
+    } on MissingPluginException {
+      return null;
+    } on PlatformException {
+      return null;
+    }
+  }
+
+  @override
+  Future<void> clear({required String spaceId}) async {
+    final cleanSpaceId = spaceId.trim();
+    if (cleanSpaceId.isEmpty) return;
+    try {
+      await _channel.invokeMethod<Object?>(
+        'clearCloudSessionTokens',
+        <String, Object?>{'spaceId': cleanSpaceId},
+      );
+    } on MissingPluginException {
+      // 无原生插件环境安全降级不崩溃
+    } on PlatformException {
+      // 原生清除异常安全降级不崩溃
+    }
+  }
+}
+
+/// 纯内存云端会话凭据存储实现（供单元测试与沙箱验证使用）。
+class InMemoryCloudSessionCredentialStore
+    implements CloudSessionCredentialStore {
+  final Map<String, CloudStoredSession> _sessions =
+      <String, CloudStoredSession>{};
+
+  int saveCallCount = 0;
+  int loadCallCount = 0;
+  int clearCallCount = 0;
+
+  CloudStoredSession? peek(String spaceId) => _sessions[spaceId.trim()];
+
+  @override
+  Future<void> save(CloudStoredSession session) async {
+    saveCallCount += 1;
+    final cleanSpaceId = session.spaceId.trim();
+    if (cleanSpaceId.isEmpty) return;
+    final normalizedUrl =
+        SyncRepositoryIdentityHelper.normalizeEndpointUrl(session.baseUrl) ??
+        session.baseUrl.trim();
+    _sessions[cleanSpaceId] = CloudStoredSession(
+      spaceId: cleanSpaceId,
+      memberId: session.memberId.trim(),
+      deviceId: session.deviceId.trim(),
+      baseUrl: normalizedUrl,
+      accessToken: session.accessToken.trim(),
+      refreshToken: session.refreshToken.trim(),
+      accessTokenExpiresAtMs: session.accessTokenExpiresAtMs,
+      refreshTokenExpiresAtMs: session.refreshTokenExpiresAtMs,
+    );
+  }
+
+  @override
+  Future<CloudStoredSession?> load({
+    required String spaceId,
+    String? baseUrl,
+    String? deviceId,
+  }) async {
+    loadCallCount += 1;
+    final cleanSpaceId = spaceId.trim();
+    final stored = _sessions[cleanSpaceId];
+    if (stored == null || !stored.hasAnyToken) return null;
+    final expectedUrl = SyncRepositoryIdentityHelper.normalizeEndpointUrl(
+      baseUrl,
+    );
+    if (expectedUrl != null && stored.baseUrl.isNotEmpty) {
+      final storedUrl = SyncRepositoryIdentityHelper.normalizeEndpointUrl(
+        stored.baseUrl,
+      );
+      if (storedUrl != expectedUrl) return null;
+    }
+    final expectedDeviceId = deviceId?.trim();
+    if (expectedDeviceId != null &&
+        expectedDeviceId.isNotEmpty &&
+        stored.deviceId.isNotEmpty &&
+        stored.deviceId != expectedDeviceId) {
+      return null;
+    }
+    return stored;
+  }
+
+  @override
+  Future<void> clear({required String spaceId}) async {
+    clearCallCount += 1;
+    _sessions.remove(spaceId.trim());
+  }
+}
+
+/// 云端连接精细就绪态（彻底区分未配置、网络不可达、未鉴权、会话过期、设备被吊销、空间解绑、仅 HTTP 可用与全实时就绪）。
+enum CloudReadinessState {
+  unconfigured('unconfigured'),
+  endpointUnreachable('endpoint_unreachable'),
+  backendReachableUnauthenticated('backend_reachable_unauthenticated'),
+  sessionExpired('session_expired'),
+  deviceRevoked('device_revoked'),
+  spaceUnbound('space_unbound'),
+  authenticatedHttpOnly('authenticated_http_only'),
+  authenticatedRealtime('authenticated_realtime');
+
+  const CloudReadinessState(this.storageValue);
+  final String storageValue;
+
+  bool get isAuthenticated =>
+      this == CloudReadinessState.authenticatedHttpOnly ||
+      this == CloudReadinessState.authenticatedRealtime;
+
+  bool get isRealtimeLive =>
+      this == CloudReadinessState.authenticatedRealtime;
+}
+
+/// 云端连接分层诊断快照（明确分离网络连通性、登录鉴权态与 WebSocket 实时链路态）。
+@immutable
+class CloudConnectionDiagnostics {
+  const CloudConnectionDiagnostics({
+    required this.readiness,
+    this.backendReachable = false,
+    this.authenticated = false,
+    this.realtimeWebSocketLive = false,
+    this.lastErrorCode,
+    this.lastErrorMessage,
+    this.isNetworkError = false,
+    this.isAuthError = false,
+    this.updatedAtMs = 0,
+  });
+
+  const CloudConnectionDiagnostics.unconfigured({this.updatedAtMs = 0})
+    : readiness = CloudReadinessState.unconfigured,
+      backendReachable = false,
+      authenticated = false,
+      realtimeWebSocketLive = false,
+      lastErrorCode = null,
+      lastErrorMessage = null,
+      isNetworkError = false,
+      isAuthError = false;
+
+  final CloudReadinessState readiness;
+  final bool backendReachable;
+  final bool authenticated;
+  final bool realtimeWebSocketLive;
+  final String? lastErrorCode;
+  final String? lastErrorMessage;
+  final bool isNetworkError;
+  final bool isAuthError;
+  final int updatedAtMs;
+
+  @override
+  bool operator ==(Object other) {
+    return identical(this, other) ||
+        (other is CloudConnectionDiagnostics &&
+            other.readiness == readiness &&
+            other.backendReachable == backendReachable &&
+            other.authenticated == authenticated &&
+            other.realtimeWebSocketLive == realtimeWebSocketLive &&
+            other.lastErrorCode == lastErrorCode &&
+            other.lastErrorMessage == lastErrorMessage &&
+            other.isNetworkError == isNetworkError &&
+            other.isAuthError == isAuthError &&
+            other.updatedAtMs == updatedAtMs);
+  }
+
+  @override
+  int get hashCode => Object.hash(
+    readiness,
+    backendReachable,
+    authenticated,
+    realtimeWebSocketLive,
+    lastErrorCode,
+    lastErrorMessage,
+    isNetworkError,
+    isAuthError,
+    updatedAtMs,
+  );
+}
+
+enum _CloudRefreshOutcome {
+  refreshed,
+  noRefreshToken,
+  sessionExpired,
+  deviceRevoked,
+  spaceUnbound,
+  rateLimited,
+  networkOrServerError,
+}
+
+class _RefreshSessionResult {
+  const _RefreshSessionResult({
+    required this.outcome,
+    this.tokens,
+    this.errorCode,
+    this.errorMessage,
+  });
+
+  final _CloudRefreshOutcome outcome;
+  final CloudSessionTokens? tokens;
+  final String? errorCode;
+  final String? errorMessage;
+}
+
+enum _WsOpenOutcome {
+  connected,
+  transientFailure,
+  authExpired,
+  deviceRevoked,
+  spaceUnbound,
+}
+
 /// 云端空间配额快照（对齐 OpenAPI `SpaceQuotaResponse`）。
 @immutable
 class CloudSpaceQuota {
@@ -529,11 +930,13 @@ class CloudSyncTransport
         CoupleSyncUnbindSignaling,
         CoupleSyncUnbindPublisher,
         CoupleSyncDeviceRevocationPublisher,
-        CoupleSyncAuthenticatedCoViewSignaling {
+        CoupleSyncAuthenticatedCoViewSignaling,
+        CoupleSyncRepositoryIdentityProvider {
   CloudSyncTransport({
     CloudHttpClient? httpClient,
     CloudWebSocketConnector? webSocketConnector,
     MethodChannel? cryptoChannel,
+    CloudSessionCredentialStore? credentialStore,
     this.coViewEncryptor,
     this.coViewDecryptor,
     this.unbindProofProvider,
@@ -549,12 +952,16 @@ class CloudSyncTransport
            webSocketConnector ?? const DartIoCloudWebSocketConnector(),
        _cryptoChannel =
            cryptoChannel ?? const MethodChannel(kCoupleSyncMethodChannelName),
+       _credentialStore =
+           credentialStore ??
+           NativeCloudSessionCredentialStore(channel: cryptoChannel),
        _nowMsProvider = nowMsProvider ?? _defaultNowMs;
 
   final CloudHttpClient _httpClient;
   final bool _ownsHttpClient;
   final CloudWebSocketConnector _wsConnector;
   final MethodChannel _cryptoChannel;
+  final CloudSessionCredentialStore _credentialStore;
   final CoViewSignalEncryptor? coViewEncryptor;
   final CoViewSignalDecryptor? coViewDecryptor;
   final CloudUnbindProofProvider? unbindProofProvider;
@@ -567,6 +974,8 @@ class CloudSyncTransport
 
   final StreamController<SyncTransportConnectionState> _stateController =
       StreamController<SyncTransportConnectionState>.broadcast();
+  final StreamController<CloudConnectionDiagnostics> _diagnosticsController =
+      StreamController<CloudConnectionDiagnostics>.broadcast();
   final StreamController<SyncEnvelopeV1> _inboundEnvelopeController =
       StreamController<SyncEnvelopeV1>.broadcast();
   final StreamController<CoViewState> _inboundCoViewController =
@@ -583,10 +992,14 @@ class CloudSyncTransport
 
   SyncTransportConnectionState _connectionState =
       SyncTransportConnectionState.unconfigured;
+  CloudConnectionDiagnostics _diagnostics =
+      const CloudConnectionDiagnostics.unconfigured();
   SyncTransportConfig? _config;
   Uri? _baseUri;
   String? _accessToken;
   String? _refreshToken;
+  int _accessTokenExpiresAtMs = 0;
+  int _refreshTokenExpiresAtMs = 0;
   bool _connected = false;
   bool _disposed = false;
   bool _manualDisconnect = false;
@@ -596,6 +1009,7 @@ class CloudSyncTransport
   static const int maxPushBatchBytes = 480 * 1024;
   static const int _maxSeenCoViewSignals = 512;
   static const int _maxCoViewLeaders = 64;
+  static const int _accessTokenRefreshLeadMs = 30 * 1000;
   static const Duration _wsConnectTimeout = Duration(seconds: 15);
   static const Set<String> _allowedPresignedHeaderNames = <String>{
     'content-type',
@@ -613,7 +1027,7 @@ class CloudSyncTransport
   bool _wsAuthRefreshedInCycle = false;
   int _lastWsPongAtMs = 0;
   int _rateLimitedUntilMs = 0;
-  Future<CloudSessionTokens?>? _inFlightRefresh;
+  Future<_RefreshSessionResult>? _inFlightRefresh;
   final Random _jitterRandom = Random.secure();
 
   final Map<String, SyncPeerPresence> _onlinePeers =
@@ -633,6 +1047,18 @@ class CloudSyncTransport
   bool get isWebSocketConnected => _wsConnection != null;
   int get lastWebSocketPongAtMs => _lastWsPongAtMs;
   int get rateLimitedUntilMs => _rateLimitedUntilMs;
+
+  CloudReadinessState get readinessState => _diagnostics.readiness;
+  CloudConnectionDiagnostics get diagnostics => _diagnostics;
+  Stream<CloudConnectionDiagnostics> get diagnosticsStream =>
+      _diagnosticsController.stream;
+  bool get isBackendReachable => _diagnostics.backendReachable;
+  bool get isAuthenticated => _diagnostics.authenticated;
+  bool get isRealtimeWebSocketLive => _diagnostics.realtimeWebSocketLive;
+
+  @override
+  String? get activeRepositoryIdentity =>
+      SyncRepositoryIdentityHelper.buildCloudRepoId(_baseUri?.toString());
 
   void _recordKnownRemoteBlob(String casKey) {
     _knownRemoteBlobs.remove(casKey);
@@ -869,6 +1295,16 @@ class CloudSyncTransport
     _connected = false;
     _cancelReconnectTimer();
     unawaited(_closeWebSocket());
+    _updateDiagnostics(
+      readiness: CloudReadinessState.spaceUnbound,
+      backendReachable: true,
+      authenticated: false,
+      realtimeWebSocketLive: false,
+      lastErrorCode: RemoteUnbindSignal.errorCodeSpaceUnbound,
+      lastErrorMessage: '对方已解除双人绑定',
+      isNetworkError: false,
+      isAuthError: false,
+    );
     _setState(SyncTransportConnectionState.disconnected);
     if (!_disposed && targetSpaceId != null && targetSpaceId.isNotEmpty) {
       await _emitVerifiedOrUnverifiedRemoteUnbind(
@@ -1022,6 +1458,186 @@ class CloudSyncTransport
     _stateController.add(next);
   }
 
+  void _updateDiagnostics({
+    required CloudReadinessState readiness,
+    required bool backendReachable,
+    required bool authenticated,
+    required bool realtimeWebSocketLive,
+    String? lastErrorCode,
+    String? lastErrorMessage,
+    bool isNetworkError = false,
+    bool isAuthError = false,
+  }) {
+    if (_disposed) return;
+    final sanitizedMessage = lastErrorMessage == null
+        ? null
+        : _redactError(lastErrorMessage);
+    final next = CloudConnectionDiagnostics(
+      readiness: readiness,
+      backendReachable: backendReachable,
+      authenticated: authenticated,
+      realtimeWebSocketLive: realtimeWebSocketLive,
+      lastErrorCode: lastErrorCode,
+      lastErrorMessage: sanitizedMessage,
+      isNetworkError: isNetworkError,
+      isAuthError: isAuthError,
+      updatedAtMs: _nowMsProvider(),
+    );
+    _diagnostics = next;
+    _diagnosticsController.add(next);
+  }
+
+  bool _isAccessTokenNearExpiry() {
+    if (_accessTokenExpiresAtMs <= 0) return false;
+    return _nowMsProvider() + _accessTokenRefreshLeadMs >=
+        _accessTokenExpiresAtMs;
+  }
+
+  static bool _isRevocationErrorCode(String? rawCode) {
+    final code = rawCode?.trim().toUpperCase() ?? '';
+    return code == 'DEVICE_REVOKED' || code == 'TOKEN_REUSE_DETECTED';
+  }
+
+  static bool _isDeviceRevokedResponse(
+    int statusCode,
+    Map<String, dynamic>? json,
+  ) {
+    final errCode = (_cloudNullableTrimmedString(json?['error']) ?? '')
+        .toUpperCase();
+    if (_isRevocationErrorCode(errCode)) return true;
+    return statusCode == 403 && errCode.isEmpty;
+  }
+
+  Future<void> _persistSessionTokens(CloudSessionTokens tokens) async {
+    final uri = _baseUri;
+    final cfg = _config;
+    if (uri == null || cfg == null) return;
+    final cleanSpaceId = tokens.spaceId.trim().isNotEmpty
+        ? tokens.spaceId.trim()
+        : cfg.spaceId;
+    final cleanAccess = tokens.accessToken.trim();
+    final cleanRefresh = tokens.refreshToken.trim();
+    if (cleanSpaceId.isEmpty || cleanAccess.isEmpty || cleanRefresh.isEmpty) {
+      return;
+    }
+    final normalizedUrl =
+        SyncRepositoryIdentityHelper.normalizeEndpointUrl(uri.toString()) ??
+        uri.toString();
+    await _credentialStore.save(
+      CloudStoredSession(
+        spaceId: cleanSpaceId,
+        memberId: tokens.memberId.trim().isNotEmpty
+            ? tokens.memberId.trim()
+            : cfg.memberId,
+        deviceId: tokens.deviceId.trim().isNotEmpty
+            ? tokens.deviceId.trim()
+            : cfg.deviceId,
+        baseUrl: normalizedUrl,
+        accessToken: cleanAccess,
+        refreshToken: cleanRefresh,
+        accessTokenExpiresAtMs: tokens.accessTokenExpiresAtMs,
+        refreshTokenExpiresAtMs: tokens.refreshTokenExpiresAtMs,
+      ),
+    );
+  }
+
+  Future<void> _persistCurrentSession() async {
+    final cfg = _config;
+    final access = _accessToken?.trim() ?? '';
+    final refresh = _refreshToken?.trim() ?? '';
+    if (cfg == null || access.isEmpty || refresh.isEmpty) return;
+    await _persistSessionTokens(
+      CloudSessionTokens(
+        spaceId: cfg.spaceId,
+        memberId: cfg.memberId,
+        deviceId: cfg.deviceId,
+        accessToken: access,
+        refreshToken: refresh,
+        accessTokenExpiresAtMs: _accessTokenExpiresAtMs,
+        refreshTokenExpiresAtMs: _refreshTokenExpiresAtMs,
+      ),
+    );
+  }
+
+  Future<void> _handleDeviceRevoked({
+    required String spaceId,
+    String errorCode = 'DEVICE_REVOKED',
+    String? errorMessage,
+  }) async {
+    _manualDisconnect = true;
+    _connected = false;
+    _accessToken = null;
+    _refreshToken = null;
+    _accessTokenExpiresAtMs = 0;
+    _refreshTokenExpiresAtMs = 0;
+    _inFlightRefresh = null;
+    _cancelReconnectTimer();
+    await _closeWebSocket();
+    final cleanSpaceId = spaceId.trim();
+    if (cleanSpaceId.isNotEmpty) {
+      await _credentialStore.clear(spaceId: cleanSpaceId);
+    }
+    _updateDiagnostics(
+      readiness: CloudReadinessState.deviceRevoked,
+      backendReachable: true,
+      authenticated: false,
+      realtimeWebSocketLive: false,
+      lastErrorCode: errorCode,
+      lastErrorMessage: errorMessage ?? '当前设备会话已被吊销，请重新配对',
+      isNetworkError: false,
+      isAuthError: true,
+    );
+    _setState(SyncTransportConnectionState.disconnected);
+  }
+
+  Future<void> _handleSessionExpired({
+    required String spaceId,
+    required bool clearStoredCredentials,
+    String errorCode = 'TOKEN_EXPIRED',
+    String? errorMessage,
+  }) async {
+    _manualDisconnect = true;
+    _connected = false;
+    _accessToken = null;
+    _accessTokenExpiresAtMs = 0;
+    if (clearStoredCredentials) {
+      _refreshToken = null;
+      _refreshTokenExpiresAtMs = 0;
+      final cleanSpaceId = spaceId.trim();
+      if (cleanSpaceId.isNotEmpty) {
+        await _credentialStore.clear(spaceId: cleanSpaceId);
+      }
+    }
+    _cancelReconnectTimer();
+    await _closeWebSocket();
+    _updateDiagnostics(
+      readiness: CloudReadinessState.sessionExpired,
+      backendReachable: true,
+      authenticated: false,
+      realtimeWebSocketLive: false,
+      lastErrorCode: errorCode,
+      lastErrorMessage: errorMessage ?? '云端登录会话已过期，请重新配对授权',
+      isNetworkError: false,
+      isAuthError: true,
+    );
+    _setState(SyncTransportConnectionState.disconnected);
+  }
+
+  /// 显式清理当前或指定空间在安全存储与内存中的云端会话凭据（供解绑、吊销或用户主动退出调用）。
+  Future<void> clearPersistedSession({String? spaceId}) async {
+    final targetSpaceId = (spaceId ?? _config?.spaceId ?? '').trim();
+    if (targetSpaceId.isEmpty || targetSpaceId == _config?.spaceId) {
+      _accessToken = null;
+      _refreshToken = null;
+      _accessTokenExpiresAtMs = 0;
+      _refreshTokenExpiresAtMs = 0;
+      _inFlightRefresh = null;
+    }
+    if (targetSpaceId.isNotEmpty) {
+      await _credentialStore.clear(spaceId: targetSpaceId);
+    }
+  }
+
   void _emitTraffic({
     required TrafficDirection direction,
     required TrafficCategory category,
@@ -1044,10 +1660,18 @@ class CloudSyncTransport
   void updateSessionTokens({
     required String accessToken,
     String? refreshToken,
+    int? accessTokenExpiresAtMs,
+    int? refreshTokenExpiresAtMs,
   }) {
     _accessToken = accessToken.trim().isEmpty ? null : accessToken.trim();
     if (refreshToken != null) {
       _refreshToken = refreshToken.trim().isEmpty ? null : refreshToken.trim();
+    }
+    if (accessTokenExpiresAtMs != null) {
+      _accessTokenExpiresAtMs = accessTokenExpiresAtMs;
+    }
+    if (refreshTokenExpiresAtMs != null) {
+      _refreshTokenExpiresAtMs = refreshTokenExpiresAtMs;
     }
   }
 
@@ -1057,11 +1681,18 @@ class CloudSyncTransport
     _manualDisconnect = false;
     _cancelReconnectTimer();
 
+    // 第 1 步：校验 baseUri 与核心标识符，并按需从安全存储恢复会话令牌对
     final rawBaseUrl = (config.cloudBaseUrl ?? config.endpointUrl)?.trim();
     if (rawBaseUrl == null || rawBaseUrl.isEmpty) {
       _config = null;
       _baseUri = null;
       _connected = false;
+      _updateDiagnostics(
+        readiness: CloudReadinessState.unconfigured,
+        backendReachable: false,
+        authenticated: false,
+        realtimeWebSocketLive: false,
+      );
       _setState(SyncTransportConnectionState.unconfigured);
       return false;
     }
@@ -1071,6 +1702,14 @@ class CloudSyncTransport
         !LanAddressGuard.isSafeIdentifier(config.deviceId)) {
       _baseUri = null;
       _connected = false;
+      _updateDiagnostics(
+        readiness: CloudReadinessState.unconfigured,
+        backendReachable: false,
+        authenticated: false,
+        realtimeWebSocketLive: false,
+        lastErrorCode: 'invalid_identifier',
+        lastErrorMessage: '空间或设备标识非法，已拒绝云端连接',
+      );
       _setState(SyncTransportConnectionState.error);
       return false;
     }
@@ -1079,12 +1718,32 @@ class CloudSyncTransport
     if (validated == null) {
       _baseUri = null;
       _connected = false;
+      _updateDiagnostics(
+        readiness: CloudReadinessState.unconfigured,
+        backendReachable: false,
+        authenticated: false,
+        realtimeWebSocketLive: false,
+        lastErrorCode: 'invalid_endpoint',
+        lastErrorMessage: '云端服务地址不符合 HTTPS 公网安全规范',
+      );
       _setState(SyncTransportConnectionState.error);
       return false;
     }
 
+    final normalizedUrl =
+        SyncRepositoryIdentityHelper.normalizeEndpointUrl(
+          validated.toString(),
+        ) ??
+        validated.toString();
     final previousSpaceId = _config?.spaceId;
-    if (previousSpaceId != null && previousSpaceId != config.spaceId) {
+    final previousNormalizedUrl = _baseUri == null
+        ? null
+        : SyncRepositoryIdentityHelper.normalizeEndpointUrl(
+            _baseUri!.toString(),
+          );
+    if ((previousSpaceId != null && previousSpaceId != config.spaceId) ||
+        (previousNormalizedUrl != null &&
+            previousNormalizedUrl != normalizedUrl)) {
       await _closeWebSocket();
       _knownRemoteBlobs.clear();
       _onlinePeers.clear();
@@ -1093,6 +1752,8 @@ class CloudSyncTransport
       _coViewClockOffsetBySender.clear();
       _accessToken = null;
       _refreshToken = null;
+      _accessTokenExpiresAtMs = 0;
+      _refreshTokenExpiresAtMs = 0;
       _inFlightRefresh = null;
       _rateLimitedUntilMs = 0;
       if (!_disposed) {
@@ -1102,37 +1763,364 @@ class CloudSyncTransport
 
     _config = config;
     _baseUri = validated;
-    if (config.sessionToken != null && config.sessionToken!.trim().isNotEmpty) {
-      _accessToken = config.sessionToken!.trim();
-    }
-    final extraRefresh = _cloudNullableTrimmedString(
+
+    final configAccess = config.sessionToken?.trim();
+    final configRefresh = _cloudNullableTrimmedString(
       config.extra['refreshToken'],
     );
-    if (extraRefresh != null) {
-      _refreshToken = extraRefresh;
+    final configAccessExp = _cloudNullableFiniteInt(
+      config.extra['accessTokenExpiresAtMs'],
+    );
+    final configRefreshExp = _cloudNullableFiniteInt(
+      config.extra['refreshTokenExpiresAtMs'],
+    );
+    final configHasTokens =
+        (configAccess != null && configAccess.isNotEmpty) ||
+        (configRefresh != null && configRefresh.isNotEmpty);
+
+    if (configAccess != null && configAccess.isNotEmpty) {
+      _accessToken = configAccess;
+      _accessTokenExpiresAtMs = configAccessExp ?? 0;
+    }
+    if (configRefresh != null && configRefresh.isNotEmpty) {
+      _refreshToken = configRefresh;
+      _refreshTokenExpiresAtMs = configRefreshExp ?? 0;
+    }
+
+    if (!configHasTokens &&
+        (_accessToken == null || _accessToken!.isEmpty) &&
+        (_refreshToken == null || _refreshToken!.isEmpty)) {
+      final restored = await _credentialStore.load(
+        spaceId: config.spaceId,
+        baseUrl: normalizedUrl,
+        deviceId: config.deviceId,
+      );
+      if (restored != null) {
+        if (restored.accessToken.isNotEmpty) {
+          _accessToken = restored.accessToken;
+          _accessTokenExpiresAtMs = restored.accessTokenExpiresAtMs;
+        }
+        if (restored.refreshToken.isNotEmpty) {
+          _refreshToken = restored.refreshToken;
+          _refreshTokenExpiresAtMs = restored.refreshTokenExpiresAtMs;
+        }
+      }
     }
 
     _setState(SyncTransportConnectionState.connecting);
 
-    final healthy = await _probeHealthEndpoint(validated);
-    if (!healthy) {
+    // 第 2 步：探测公开 GET /v1/health
+    final health = await _probeHealthEndpointDetailed(validated);
+    if (!health.ok) {
       _connected = false;
+      _updateDiagnostics(
+        readiness: CloudReadinessState.endpointUnreachable,
+        backendReachable: false,
+        authenticated: false,
+        realtimeWebSocketLive: false,
+        lastErrorCode: health.errorCode ?? 'endpoint_unreachable',
+        lastErrorMessage: health.errorMessage ?? '云端服务不可达',
+        isNetworkError: true,
+        isAuthError: false,
+      );
       _setState(SyncTransportConnectionState.error);
       return false;
     }
 
+    // 第 3 步：鉴权验活（无令牌绝不置 connected；先刷新临期令牌，再经 GET /quota 验活）
+    final hasAccess = _accessToken != null && _accessToken!.isNotEmpty;
+    final hasRefresh = _refreshToken != null && _refreshToken!.isNotEmpty;
+    if (!hasAccess && !hasRefresh) {
+      _connected = false;
+      _updateDiagnostics(
+        readiness: CloudReadinessState.backendReachableUnauthenticated,
+        backendReachable: true,
+        authenticated: false,
+        realtimeWebSocketLive: false,
+        lastErrorCode: 'unauthenticated',
+        lastErrorMessage: '云端服务可达，但尚未完成设备登录配对授权',
+        isNetworkError: false,
+        isAuthError: true,
+      );
+      _setState(SyncTransportConnectionState.disconnected);
+      return false;
+    }
+
+    if ((!hasAccess || _isAccessTokenNearExpiry()) && hasRefresh) {
+      final preRefresh = await _refreshSessionDetailed();
+      switch (preRefresh.outcome) {
+        case _CloudRefreshOutcome.refreshed:
+          break;
+        case _CloudRefreshOutcome.deviceRevoked:
+        case _CloudRefreshOutcome.spaceUnbound:
+        case _CloudRefreshOutcome.sessionExpired:
+          return false;
+        case _CloudRefreshOutcome.noRefreshToken:
+        case _CloudRefreshOutcome.rateLimited:
+        case _CloudRefreshOutcome.networkOrServerError:
+          if (_accessToken == null || _accessToken!.isEmpty) {
+            _connected = false;
+            _updateDiagnostics(
+              readiness: CloudReadinessState.endpointUnreachable,
+              backendReachable: true,
+              authenticated: false,
+              realtimeWebSocketLive: false,
+              lastErrorCode: preRefresh.errorCode ?? 'refresh_network_error',
+              lastErrorMessage: preRefresh.errorMessage ?? '刷新云端会话时网络或服务端异常',
+              isNetworkError: true,
+              isAuthError: false,
+            );
+            _setState(SyncTransportConnectionState.error);
+            return false;
+          }
+      }
+    }
+
+    final quotaVerified = await _verifySessionViaQuota(
+      validated,
+      spaceId: config.spaceId,
+      persistIfValid: configHasTokens,
+    );
+    if (!quotaVerified || _disposed) {
+      return false;
+    }
+
+    // 第 4 步：进入已鉴权状态，按需建立实时 WebSocket（WS 瞬时失败优雅降级为 authenticatedHttpOnly）
     _connected = true;
     _reconnectAttempt = 0;
     _wsAuthRefreshedInCycle = false;
 
-    if (enableRealtimeWebSocket && _accessToken != null) {
-      await _openWebSocket();
+    if (!enableRealtimeWebSocket) {
+      _updateDiagnostics(
+        readiness: CloudReadinessState.authenticatedHttpOnly,
+        backendReachable: true,
+        authenticated: true,
+        realtimeWebSocketLive: false,
+        isNetworkError: false,
+        isAuthError: false,
+      );
+      _setState(SyncTransportConnectionState.connected);
+      return true;
     }
 
-    if (!_disposed && _connected) {
-      _setState(SyncTransportConnectionState.connected);
+    final wsOutcome = await _openWebSocket();
+    if (_disposed) return false;
+    switch (wsOutcome) {
+      case _WsOpenOutcome.connected:
+        _connected = true;
+        _updateDiagnostics(
+          readiness: CloudReadinessState.authenticatedRealtime,
+          backendReachable: true,
+          authenticated: true,
+          realtimeWebSocketLive: true,
+          isNetworkError: false,
+          isAuthError: false,
+        );
+        _setState(SyncTransportConnectionState.connected);
+        return true;
+      case _WsOpenOutcome.transientFailure:
+        _connected = true;
+        _updateDiagnostics(
+          readiness: CloudReadinessState.authenticatedHttpOnly,
+          backendReachable: true,
+          authenticated: true,
+          realtimeWebSocketLive: false,
+          lastErrorCode: 'ws_connect_failed',
+          lastErrorMessage: '实时通道暂不可用，已降级为普通同步并自动重连',
+          isNetworkError: true,
+          isAuthError: false,
+        );
+        _setState(SyncTransportConnectionState.connected);
+        return true;
+      case _WsOpenOutcome.deviceRevoked:
+      case _WsOpenOutcome.authExpired:
+      case _WsOpenOutcome.spaceUnbound:
+        return false;
     }
-    return _connected;
+  }
+
+  Future<bool> _verifySessionViaQuota(
+    Uri baseUri, {
+    required String spaceId,
+    required bool persistIfValid,
+  }) async {
+    final quotaUri = CloudEndpointValidator.buildApiUri(
+      baseUri,
+      CloudApiRoutes.spaceQuotaPath(spaceId),
+    );
+
+    Future<CloudHttpResponse> sendOnce() async {
+      final resp = await _httpClient.send(
+        method: 'GET',
+        uri: quotaUri,
+        headers: <String, String>{
+          'Authorization': 'Bearer $_accessToken',
+          'Accept': 'application/json',
+        },
+      );
+      _emitTraffic(
+        direction: TrafficDirection.upload,
+        category: TrafficCategory.handshake,
+        bytes: 64,
+      );
+      _emitTraffic(
+        direction: TrafficDirection.download,
+        category: TrafficCategory.handshake,
+        bytes: resp.bodyBytes.length,
+      );
+      return resp;
+    }
+
+    CloudHttpResponse resp;
+    try {
+      resp = await sendOnce();
+    } catch (e) {
+      _connected = false;
+      _updateDiagnostics(
+        readiness: CloudReadinessState.endpointUnreachable,
+        backendReachable: false,
+        authenticated: false,
+        realtimeWebSocketLive: false,
+        lastErrorCode: 'network_error',
+        lastErrorMessage: _redactError(e.toString()),
+        isNetworkError: true,
+        isAuthError: false,
+      );
+      _setState(SyncTransportConnectionState.error);
+      return false;
+    }
+
+    if (resp.statusCode == 401) {
+      final firstJson = resp.tryDecodeJsonObject();
+      final firstErrCode =
+          (_cloudNullableTrimmedString(firstJson?['error']) ?? '')
+              .toUpperCase();
+      if (_isRevocationErrorCode(firstErrCode)) {
+        await _handleDeviceRevoked(
+          spaceId: spaceId,
+          errorCode: firstErrCode,
+          errorMessage: _cloudNullableTrimmedString(firstJson?['message']),
+        );
+        return false;
+      }
+
+      if (_refreshToken != null && _refreshToken!.isNotEmpty) {
+        final refreshRes = await _refreshSessionDetailed();
+        switch (refreshRes.outcome) {
+          case _CloudRefreshOutcome.refreshed:
+            try {
+              resp = await sendOnce();
+            } catch (e) {
+              _connected = false;
+              _updateDiagnostics(
+                readiness: CloudReadinessState.endpointUnreachable,
+                backendReachable: false,
+                authenticated: false,
+                realtimeWebSocketLive: false,
+                lastErrorCode: 'network_error',
+                lastErrorMessage: _redactError(e.toString()),
+                isNetworkError: true,
+                isAuthError: false,
+              );
+              _setState(SyncTransportConnectionState.error);
+              return false;
+            }
+          case _CloudRefreshOutcome.deviceRevoked:
+          case _CloudRefreshOutcome.spaceUnbound:
+          case _CloudRefreshOutcome.sessionExpired:
+            return false;
+          case _CloudRefreshOutcome.noRefreshToken:
+            await _handleSessionExpired(
+              spaceId: spaceId,
+              clearStoredCredentials: true,
+              errorCode: firstErrCode.isNotEmpty
+                  ? firstErrCode
+                  : 'TOKEN_EXPIRED',
+              errorMessage: _cloudNullableTrimmedString(firstJson?['message']),
+            );
+            return false;
+          case _CloudRefreshOutcome.rateLimited:
+          case _CloudRefreshOutcome.networkOrServerError:
+            _connected = false;
+            _updateDiagnostics(
+              readiness: CloudReadinessState.endpointUnreachable,
+              backendReachable: true,
+              authenticated: false,
+              realtimeWebSocketLive: false,
+              lastErrorCode: refreshRes.errorCode ?? 'refresh_network_error',
+              lastErrorMessage: refreshRes.errorMessage ?? '刷新云端会话时网络异常',
+              isNetworkError: true,
+              isAuthError: false,
+            );
+            _setState(SyncTransportConnectionState.error);
+            return false;
+        }
+      } else {
+        await _handleSessionExpired(
+          spaceId: spaceId,
+          clearStoredCredentials: true,
+          errorCode: firstErrCode.isNotEmpty ? firstErrCode : 'TOKEN_EXPIRED',
+          errorMessage: _cloudNullableTrimmedString(firstJson?['message']),
+        );
+        return false;
+      }
+    }
+
+    if (await _handlePossibleSpaceUnboundResponse(resp)) {
+      return false;
+    }
+
+    final json = resp.tryDecodeJsonObject();
+    final errCode = (_cloudNullableTrimmedString(json?['error']) ?? '')
+        .toUpperCase();
+    final errMsg = _cloudNullableTrimmedString(json?['message']);
+
+    if (resp.statusCode == 200) {
+      if (persistIfValid &&
+          _refreshToken != null &&
+          _refreshToken!.isNotEmpty) {
+        await _persistCurrentSession();
+      }
+      return true;
+    }
+
+    if (_isDeviceRevokedResponse(resp.statusCode, json)) {
+      await _handleDeviceRevoked(
+        spaceId: spaceId,
+        errorCode: errCode.isNotEmpty ? errCode : 'DEVICE_REVOKED',
+        errorMessage: errMsg,
+      );
+      return false;
+    }
+
+    if (resp.statusCode == 401 || resp.statusCode == 403) {
+      final hasRefreshLeft = _refreshToken != null && _refreshToken!.isNotEmpty;
+      await _handleSessionExpired(
+        spaceId: spaceId,
+        clearStoredCredentials: !hasRefreshLeft,
+        errorCode: errCode.isNotEmpty ? errCode : 'http_${resp.statusCode}',
+        errorMessage: errMsg,
+      );
+      return false;
+    }
+
+    if (resp.statusCode == 429) {
+      _recordRateLimitBackoff(resp.headers);
+    }
+
+    _connected = false;
+    _updateDiagnostics(
+      readiness: CloudReadinessState.endpointUnreachable,
+      backendReachable: resp.statusCode < 500,
+      authenticated: false,
+      realtimeWebSocketLive: false,
+      lastErrorCode: errCode.isNotEmpty ? errCode : 'http_${resp.statusCode}',
+      lastErrorMessage: errMsg ?? '云端服务响应异常（HTTP ${resp.statusCode}）',
+      isNetworkError: true,
+      isAuthError: false,
+    );
+    _setState(SyncTransportConnectionState.error);
+    return false;
   }
 
   @override
@@ -1144,12 +2132,25 @@ class CloudSyncTransport
     _wsAuthRefreshedInCycle = false;
     _cancelReconnectTimer();
     await _closeWebSocket();
+    // 仅清理内存会话引用，绝不破坏安全存储中的持久化会话令牌（便于退后台后冷启恢复）。
     _accessToken = null;
     _refreshToken = null;
+    _accessTokenExpiresAtMs = 0;
+    _refreshTokenExpiresAtMs = 0;
     _inFlightRefresh = null;
     _onlinePeers.clear();
     if (!_disposed) {
       _peersController.add(const <SyncPeerPresence>[]);
+    }
+    if (_diagnostics.readiness.isAuthenticated) {
+      _updateDiagnostics(
+        readiness: isConfigured
+            ? CloudReadinessState.backendReachableUnauthenticated
+            : CloudReadinessState.unconfigured,
+        backendReachable: isConfigured && _diagnostics.backendReachable,
+        authenticated: false,
+        realtimeWebSocketLive: false,
+      );
     }
     _setState(
       isConfigured
@@ -1162,10 +2163,11 @@ class CloudSyncTransport
   @override
   Future<bool> checkHealth() async {
     if (_disposed || _baseUri == null) return false;
-    return _probeHealthEndpoint(_baseUri!);
+    return (await _probeHealthEndpointDetailed(_baseUri!)).ok;
   }
 
-  Future<bool> _probeHealthEndpoint(Uri baseUri) async {
+  Future<({bool ok, String? errorCode, String? errorMessage})>
+  _probeHealthEndpointDetailed(Uri baseUri) async {
     final uri = CloudEndpointValidator.buildApiUri(
       baseUri,
       CloudApiRoutes.healthPath,
@@ -1186,14 +2188,39 @@ class CloudSyncTransport
         category: TrafficCategory.handshake,
         bytes: resp.bodyBytes.length,
       );
-      if (resp.statusCode != 200) return false;
+      if (resp.statusCode != 200) {
+        return (
+          ok: false,
+          errorCode: 'http_${resp.statusCode}',
+          errorMessage: '云端健康检查失败（HTTP ${resp.statusCode}）',
+        );
+      }
       final body = resp.tryDecodeJsonObject();
-      if (body == null) return false;
-      return body['status'] == 'ok' &&
+      if (body == null) {
+        return (
+          ok: false,
+          errorCode: 'invalid_health_payload',
+          errorMessage: '云端健康检查响应格式无效',
+        );
+      }
+      final healthy =
+          body['status'] == 'ok' &&
           body['e2eeRequired'] == true &&
           body['zeroKnowledge'] == true;
-    } catch (_) {
-      return false;
+      if (!healthy) {
+        return (
+          ok: false,
+          errorCode: 'health_policy_mismatch',
+          errorMessage: '云端节点未声明强制零知识加密能力',
+        );
+      }
+      return (ok: true, errorCode: null, errorMessage: null);
+    } catch (e) {
+      return (
+        ok: false,
+        errorCode: 'network_error',
+        errorMessage: _redactError(e.toString()),
+      );
     }
   }
 
@@ -1335,8 +2362,13 @@ class CloudSyncTransport
       CloudSessionTokens? tokens;
       if (json['accessToken'] is String && json['refreshToken'] is String) {
         tokens = CloudSessionTokens.fromJson(json);
-        _accessToken = tokens.accessToken;
-        _refreshToken = tokens.refreshToken;
+        if (tokens.accessToken.isNotEmpty && tokens.refreshToken.isNotEmpty) {
+          await _persistSessionTokens(tokens);
+          _accessToken = tokens.accessToken;
+          _refreshToken = tokens.refreshToken;
+          _accessTokenExpiresAtMs = tokens.accessTokenExpiresAtMs;
+          _refreshTokenExpiresAtMs = tokens.refreshTokenExpiresAtMs;
+        }
       }
 
       return CloudPairingResult(
@@ -1372,6 +2404,10 @@ class CloudSyncTransport
 
   /// 接口 3/7：`POST /v1/sessions/refresh` 设备会话滚动换签（带 SingleFlight 锁防止并发 401 重放踢登）。
   Future<CloudSessionTokens?> refreshSession() {
+    return _refreshSessionDetailed().then((res) => res.tokens);
+  }
+
+  Future<_RefreshSessionResult> _refreshSessionDetailed() {
     final existing = _inFlightRefresh;
     if (existing != null) {
       return existing;
@@ -1381,10 +2417,15 @@ class CloudSyncTransport
         _config == null ||
         _refreshToken == null ||
         _refreshToken!.isEmpty) {
-      return Future<CloudSessionTokens?>.value(null);
+      return Future<_RefreshSessionResult>.value(
+        const _RefreshSessionResult(
+          outcome: _CloudRefreshOutcome.noRefreshToken,
+          errorCode: 'missing_refresh_token',
+        ),
+      );
     }
 
-    late final Future<CloudSessionTokens?> future;
+    late final Future<_RefreshSessionResult> future;
     future = _performRefreshSession().whenComplete(() {
       if (identical(_inFlightRefresh, future)) {
         _inFlightRefresh = null;
@@ -1394,13 +2435,16 @@ class CloudSyncTransport
     return future;
   }
 
-  Future<CloudSessionTokens?> _performRefreshSession() async {
+  Future<_RefreshSessionResult> _performRefreshSession() async {
     if (_disposed ||
         _baseUri == null ||
         _config == null ||
         _refreshToken == null ||
         _refreshToken!.isEmpty) {
-      return null;
+      return const _RefreshSessionResult(
+        outcome: _CloudRefreshOutcome.noRefreshToken,
+        errorCode: 'missing_refresh_token',
+      );
     }
 
     final targetSpaceId = _config!.spaceId;
@@ -1440,25 +2484,101 @@ class CloudSyncTransport
       );
       if (resp.statusCode == 429) {
         _recordRateLimitBackoff(resp.headers);
+        return const _RefreshSessionResult(
+          outcome: _CloudRefreshOutcome.rateLimited,
+          errorCode: 'http_429',
+          errorMessage: '云端换签请求过于频繁，请稍后重试',
+        );
       }
-      if (resp.statusCode != 200) {
-        await _handlePossibleSpaceUnboundResponse(resp);
-        return null;
+      if (await _handlePossibleSpaceUnboundResponse(resp)) {
+        return const _RefreshSessionResult(
+          outcome: _CloudRefreshOutcome.spaceUnbound,
+          errorCode: RemoteUnbindSignal.errorCodeSpaceUnbound,
+          errorMessage: '对方已解除双人绑定',
+        );
       }
+
       final json = resp.tryDecodeJsonObject();
-      if (json == null) return null;
+      final errCode = (_cloudNullableTrimmedString(json?['error']) ?? '')
+          .toUpperCase();
+      final errMsg = _cloudNullableTrimmedString(json?['message']);
+
+      if (resp.statusCode != 200) {
+        if (_isDeviceRevokedResponse(resp.statusCode, json)) {
+          await _handleDeviceRevoked(
+            spaceId: targetSpaceId,
+            errorCode: errCode.isNotEmpty ? errCode : 'DEVICE_REVOKED',
+            errorMessage: errMsg,
+          );
+          return _RefreshSessionResult(
+            outcome: _CloudRefreshOutcome.deviceRevoked,
+            errorCode: errCode.isNotEmpty ? errCode : 'DEVICE_REVOKED',
+            errorMessage: errMsg,
+          );
+        }
+        if (resp.statusCode == 401) {
+          await _handleSessionExpired(
+            spaceId: targetSpaceId,
+            clearStoredCredentials: true,
+            errorCode: errCode.isNotEmpty ? errCode : 'TOKEN_EXPIRED',
+            errorMessage: errMsg,
+          );
+          return _RefreshSessionResult(
+            outcome: _CloudRefreshOutcome.sessionExpired,
+            errorCode: errCode.isNotEmpty ? errCode : 'TOKEN_EXPIRED',
+            errorMessage: errMsg,
+          );
+        }
+        // 5xx 或其他瞬时故障绝不清空安全存储中的有效凭据！
+        return _RefreshSessionResult(
+          outcome: _CloudRefreshOutcome.networkOrServerError,
+          errorCode: errCode.isNotEmpty ? errCode : 'http_${resp.statusCode}',
+          errorMessage: errMsg ?? '云端会话刷新失败（HTTP ${resp.statusCode}）',
+        );
+      }
+
+      if (json == null) {
+        return const _RefreshSessionResult(
+          outcome: _CloudRefreshOutcome.networkOrServerError,
+          errorCode: 'invalid_refresh_payload',
+        );
+      }
       final tokens = CloudSessionTokens.fromJson(json);
       if (tokens.accessToken.isEmpty || tokens.refreshToken.isEmpty) {
-        return null;
+        return const _RefreshSessionResult(
+          outcome: _CloudRefreshOutcome.networkOrServerError,
+          errorCode: 'empty_refresh_tokens',
+        );
       }
       if (_disposed || _config?.spaceId != targetSpaceId) {
-        return null;
+        return const _RefreshSessionResult(
+          outcome: _CloudRefreshOutcome.networkOrServerError,
+          errorCode: 'space_switched_during_refresh',
+        );
+      }
+
+      // 原子先落盘：必须先 await 安全存储落盘，再更新内存令牌，严防崩溃后重放旧 refresh jti 触发 TOKEN_REUSE_DETECTED！
+      await _persistSessionTokens(tokens);
+      if (_disposed || _config?.spaceId != targetSpaceId) {
+        return const _RefreshSessionResult(
+          outcome: _CloudRefreshOutcome.networkOrServerError,
+          errorCode: 'space_switched_during_refresh',
+        );
       }
       _accessToken = tokens.accessToken;
       _refreshToken = tokens.refreshToken;
-      return tokens;
-    } catch (_) {
-      return null;
+      _accessTokenExpiresAtMs = tokens.accessTokenExpiresAtMs;
+      _refreshTokenExpiresAtMs = tokens.refreshTokenExpiresAtMs;
+      return _RefreshSessionResult(
+        outcome: _CloudRefreshOutcome.refreshed,
+        tokens: tokens,
+      );
+    } catch (e) {
+      return _RefreshSessionResult(
+        outcome: _CloudRefreshOutcome.networkOrServerError,
+        errorCode: 'network_error',
+        errorMessage: _redactError(e.toString()),
+      );
     }
   }
 
@@ -1574,6 +2694,40 @@ class CloudSyncTransport
                 (retrySec != null ? '请求过于频繁，请 ${retrySec}s 后重试' : '云端请求限流'),
           );
         }
+        if (_isDeviceRevokedResponse(resp.statusCode, json)) {
+          final errCode =
+              _cloudNullableTrimmedString(json?['error']) ?? 'DEVICE_REVOKED';
+          final errMsg =
+              _cloudNullableTrimmedString(json?['message']) ?? '设备权限已被拒绝或吊销';
+          await _handleDeviceRevoked(
+            spaceId: _config!.spaceId,
+            errorCode: errCode,
+            errorMessage: errMsg,
+          );
+          return SyncPushResult.failure(
+            errorCode: errCode,
+            errorMessage: errMsg,
+          );
+        }
+        if (resp.statusCode == 401) {
+          final errCode =
+              _cloudNullableTrimmedString(json?['error']) ?? 'TOKEN_EXPIRED';
+          final errMsg = _cloudNullableTrimmedString(json?['message']);
+          if (_refreshToken == null || _refreshToken!.isEmpty) {
+            await _handleSessionExpired(
+              spaceId: _config!.spaceId,
+              clearStoredCredentials: true,
+              errorCode: errCode,
+              errorMessage: errMsg,
+            );
+          } else {
+            _setState(SyncTransportConnectionState.error);
+          }
+          return SyncPushResult.failure(
+            errorCode: errCode,
+            errorMessage: errMsg ?? '访问令牌已失效',
+          );
+        }
         if (resp.statusCode == 403) {
           _setState(SyncTransportConnectionState.error);
           return SyncPushResult.failure(
@@ -1687,6 +2841,40 @@ class CloudSyncTransport
           errorMessage:
               _cloudNullableTrimmedString(json?['message']) ??
               (retrySec != null ? '请求过于频繁，请 ${retrySec}s 后重试' : '云端请求限流'),
+        );
+      }
+      if (_isDeviceRevokedResponse(resp.statusCode, json)) {
+        final errCode =
+            _cloudNullableTrimmedString(json?['error']) ?? 'DEVICE_REVOKED';
+        final errMsg =
+            _cloudNullableTrimmedString(json?['message']) ?? '设备权限已被拒绝或吊销';
+        await _handleDeviceRevoked(
+          spaceId: _config!.spaceId,
+          errorCode: errCode,
+          errorMessage: errMsg,
+        );
+        return SyncPullResult.failure(
+          errorCode: errCode,
+          errorMessage: errMsg,
+        );
+      }
+      if (resp.statusCode == 401) {
+        final errCode =
+            _cloudNullableTrimmedString(json?['error']) ?? 'TOKEN_EXPIRED';
+        final errMsg = _cloudNullableTrimmedString(json?['message']);
+        if (_refreshToken == null || _refreshToken!.isEmpty) {
+          await _handleSessionExpired(
+            spaceId: _config!.spaceId,
+            clearStoredCredentials: true,
+            errorCode: errCode,
+            errorMessage: errMsg,
+          );
+        } else {
+          _setState(SyncTransportConnectionState.error);
+        }
+        return SyncPullResult.failure(
+          errorCode: errCode,
+          errorMessage: errMsg ?? '访问令牌已失效',
         );
       }
       if (resp.statusCode == 403) {
@@ -1901,6 +3089,23 @@ class CloudSyncTransport
       if (presignResp.statusCode == 429) {
         _recordRateLimitBackoff(presignResp.headers);
       }
+      if (_isDeviceRevokedResponse(presignResp.statusCode, presignJson)) {
+        final errCode =
+            _cloudNullableTrimmedString(presignJson?['error']) ??
+            'DEVICE_REVOKED';
+        final errMsg = _cloudNullableTrimmedString(presignJson?['message']);
+        await _handleDeviceRevoked(
+          spaceId: _config!.spaceId,
+          errorCode: errCode,
+          errorMessage: errMsg,
+        );
+        return SyncBlobTransferResult.failure(
+          blobHash: normalizedHash,
+          tier: tier,
+          errorCode: errCode,
+          errorMessage: errMsg,
+        );
+      }
       if (presignResp.statusCode != 200 || presignJson == null) {
         return SyncBlobTransferResult.failure(
           blobHash: normalizedHash,
@@ -2099,6 +3304,23 @@ class CloudSyncTransport
       if (presignResp.statusCode == 429) {
         _recordRateLimitBackoff(presignResp.headers);
       }
+      if (_isDeviceRevokedResponse(presignResp.statusCode, presignJson)) {
+        final errCode =
+            _cloudNullableTrimmedString(presignJson?['error']) ??
+            'DEVICE_REVOKED';
+        final errMsg = _cloudNullableTrimmedString(presignJson?['message']);
+        await _handleDeviceRevoked(
+          spaceId: _config!.spaceId,
+          errorCode: errCode,
+          errorMessage: errMsg,
+        );
+        return SyncBlobTransferResult.failure(
+          blobHash: normalizedHash,
+          tier: tier,
+          errorCode: errCode,
+          errorMessage: errMsg,
+        );
+      }
       if (presignResp.statusCode != 200 || presignJson == null) {
         return SyncBlobTransferResult.failure(
           blobHash: normalizedHash,
@@ -2185,8 +3407,17 @@ class CloudSyncTransport
       );
       if (resp == null) return null;
       if (await _handlePossibleSpaceUnboundResponse(resp)) return null;
-      if (resp.statusCode != 200) return null;
       final json = resp.tryDecodeJsonObject();
+      if (_isDeviceRevokedResponse(resp.statusCode, json)) {
+        await _handleDeviceRevoked(
+          spaceId: _config!.spaceId,
+          errorCode:
+              _cloudNullableTrimmedString(json?['error']) ?? 'DEVICE_REVOKED',
+          errorMessage: _cloudNullableTrimmedString(json?['message']),
+        );
+        return null;
+      }
+      if (resp.statusCode != 200) return null;
       if (json == null) return null;
       return CloudSpaceQuota.fromJson(json);
     } catch (_) {
@@ -2293,36 +3524,47 @@ class CloudSyncTransport
   }
 
   bool _isAuthHandshakeError(Object error) {
+    if (_isDeviceRevokedHandshakeError(error)) return false;
     final text = error.toString().toLowerCase();
-    return text.contains('401') || text.contains('unauthorized');
+    return text.contains('401') ||
+        text.contains('4401') ||
+        text.contains('unauthorized') ||
+        text.contains('token_expired');
   }
 
   bool _isSpaceUnboundHandshakeError(Object error) {
     final text = error.toString().toUpperCase();
     return text.contains('410') ||
+        text.contains('4410') ||
         text.contains(RemoteUnbindSignal.errorCodeSpaceUnbound);
   }
 
   bool _isDeviceRevokedHandshakeError(Object error) {
     final text = error.toString().toLowerCase();
-    return text.contains('403') || text.contains('device_revoked');
+    return text.contains('403') ||
+        text.contains('device_revoked') ||
+        text.contains('token_reuse_detected');
   }
 
-  Future<void> _openWebSocket() async {
+  Future<_WsOpenOutcome> _openWebSocket() async {
     if (_disposed ||
         _manualDisconnect ||
         _openingWs ||
         _baseUri == null ||
         _config == null) {
-      return;
+      return _WsOpenOutcome.transientFailure;
     }
-    if (_accessToken == null || _accessToken!.isEmpty) return;
+    if (_accessToken == null || _accessToken!.isEmpty) {
+      return _WsOpenOutcome.authExpired;
+    }
 
     _openingWs = true;
     final gen = ++_wsGeneration;
     try {
       await _closeWebSocket(incrementGeneration: false);
-      if (_disposed || _manualDisconnect || gen != _wsGeneration) return;
+      if (_disposed || _manualDisconnect || gen != _wsGeneration) {
+        return _WsOpenOutcome.transientFailure;
+      }
 
       final wsUri = CloudEndpointValidator.buildWebSocketUri(
         _baseUri!,
@@ -2341,11 +3583,23 @@ class CloudSyncTransport
         } catch (_) {
           // 忽略关闭异常
         }
-        return;
+        return _WsOpenOutcome.transientFailure;
       }
       _wsConnection = conn;
       _reconnectAttempt = 0;
       _wsAuthRefreshedInCycle = false;
+
+      if (_connected) {
+        _updateDiagnostics(
+          readiness: CloudReadinessState.authenticatedRealtime,
+          backendReachable: true,
+          authenticated: true,
+          realtimeWebSocketLive: true,
+          isNetworkError: false,
+          isAuthError: false,
+        );
+        _setState(SyncTransportConnectionState.connected);
+      }
 
       _wsMessageSub = conn.messages.listen(
         _handleWsMessage,
@@ -2366,12 +3620,25 @@ class CloudSyncTransport
           },
         ),
       );
+      return _WsOpenOutcome.connected;
     } catch (e) {
-      if (_disposed || _manualDisconnect || gen != _wsGeneration) return;
+      if (_disposed || _manualDisconnect || gen != _wsGeneration) {
+        return _WsOpenOutcome.transientFailure;
+      }
       if (_isSpaceUnboundHandshakeError(e)) {
         _manualDisconnect = true;
         _connected = false;
         _cancelReconnectTimer();
+        _updateDiagnostics(
+          readiness: CloudReadinessState.spaceUnbound,
+          backendReachable: true,
+          authenticated: false,
+          realtimeWebSocketLive: false,
+          lastErrorCode: RemoteUnbindSignal.errorCodeSpaceUnbound,
+          lastErrorMessage: '对方已解除双人绑定',
+          isNetworkError: false,
+          isAuthError: false,
+        );
         if (_config != null) {
           _remoteUnbindController.add(
             RemoteUnbindSignal(
@@ -2386,33 +3653,98 @@ class CloudSyncTransport
           );
         }
         _setState(SyncTransportConnectionState.disconnected);
-        return;
+        return _WsOpenOutcome.spaceUnbound;
       }
       if (_isDeviceRevokedHandshakeError(e)) {
-        _manualDisconnect = true;
-        _connected = false;
-        _cancelReconnectTimer();
-        _setState(SyncTransportConnectionState.error);
-        return;
+        final spaceId = _config?.spaceId ?? '';
+        await _handleDeviceRevoked(
+          spaceId: spaceId,
+          errorCode: 'DEVICE_REVOKED',
+          errorMessage: _redactError(e.toString()),
+        );
+        return _WsOpenOutcome.deviceRevoked;
       }
-      if (_isAuthHandshakeError(e) &&
-          !_wsAuthRefreshedInCycle &&
-          _refreshToken != null &&
-          _refreshToken!.isNotEmpty) {
-        _wsAuthRefreshedInCycle = true;
-        final refreshed = await refreshSession();
-        if (refreshed != null &&
-            !_disposed &&
-            !_manualDisconnect &&
-            gen == _wsGeneration) {
-          _openingWs = false;
-          await _openWebSocket();
-          return;
+      if (_isAuthHandshakeError(e)) {
+        final spaceId = _config?.spaceId ?? '';
+        if (!_wsAuthRefreshedInCycle &&
+            _refreshToken != null &&
+            _refreshToken!.isNotEmpty) {
+          _wsAuthRefreshedInCycle = true;
+          final refreshRes = await _refreshSessionDetailed();
+          switch (refreshRes.outcome) {
+            case _CloudRefreshOutcome.refreshed:
+              if (!_disposed && !_manualDisconnect && gen == _wsGeneration) {
+                _openingWs = false;
+                return _openWebSocket();
+              }
+              return _WsOpenOutcome.transientFailure;
+            case _CloudRefreshOutcome.deviceRevoked:
+              return _WsOpenOutcome.deviceRevoked;
+            case _CloudRefreshOutcome.spaceUnbound:
+              return _WsOpenOutcome.spaceUnbound;
+            case _CloudRefreshOutcome.sessionExpired:
+              return _WsOpenOutcome.authExpired;
+            case _CloudRefreshOutcome.noRefreshToken:
+              await _handleSessionExpired(
+                spaceId: spaceId,
+                clearStoredCredentials: true,
+                errorCode: 'TOKEN_EXPIRED',
+                errorMessage: '实时连接鉴权已过期',
+              );
+              return _WsOpenOutcome.authExpired;
+            case _CloudRefreshOutcome.rateLimited:
+            case _CloudRefreshOutcome.networkOrServerError:
+              _scheduleReconnect();
+              return _WsOpenOutcome.transientFailure;
+          }
         }
+        await _handleSessionExpired(
+          spaceId: spaceId,
+          clearStoredCredentials:
+              _refreshToken == null || _refreshToken!.isEmpty,
+          errorCode: 'TOKEN_EXPIRED',
+          errorMessage: _redactError(e.toString()),
+        );
+        return _WsOpenOutcome.authExpired;
       }
       _scheduleReconnect();
+      return _WsOpenOutcome.transientFailure;
     } finally {
       _openingWs = false;
+    }
+  }
+
+  Future<void> _handleWsRuntimeTokenExpired() async {
+    if (_disposed || _manualDisconnect || _config == null) return;
+    final spaceId = _config!.spaceId;
+    if (_refreshToken == null || _refreshToken!.isEmpty) {
+      await _handleSessionExpired(
+        spaceId: spaceId,
+        clearStoredCredentials: true,
+        errorCode: 'TOKEN_EXPIRED',
+        errorMessage: '云端实时令牌已过期',
+      );
+      return;
+    }
+    final refreshRes = await _refreshSessionDetailed();
+    if (_disposed || _manualDisconnect) return;
+    switch (refreshRes.outcome) {
+      case _CloudRefreshOutcome.refreshed:
+        await _openWebSocket();
+      case _CloudRefreshOutcome.deviceRevoked:
+      case _CloudRefreshOutcome.spaceUnbound:
+      case _CloudRefreshOutcome.sessionExpired:
+        return;
+      case _CloudRefreshOutcome.noRefreshToken:
+        await _handleSessionExpired(
+          spaceId: spaceId,
+          clearStoredCredentials: true,
+          errorCode: 'TOKEN_EXPIRED',
+          errorMessage: '云端实时令牌已过期',
+        );
+      case _CloudRefreshOutcome.rateLimited:
+      case _CloudRefreshOutcome.networkOrServerError:
+        _scheduleReconnect();
     }
   }
 
@@ -2493,11 +3825,13 @@ class CloudSyncTransport
               _cloudNullableTrimmedString(frame['revokedDeviceId']) ??
               _cloudTrimmedString(frame['deviceId']);
           if (revokedDevId == _config!.deviceId) {
-            _manualDisconnect = true;
-            _connected = false;
-            _cancelReconnectTimer();
-            unawaited(_closeWebSocket());
-            _setState(SyncTransportConnectionState.error);
+            unawaited(
+              _handleDeviceRevoked(
+                spaceId: _config!.spaceId,
+                errorCode: 'DEVICE_REVOKED',
+                errorMessage: _cloudNullableTrimmedString(frame['message']),
+              ),
+            );
           } else if (revokedDevId.isNotEmpty &&
               _onlinePeers.remove(revokedDevId) != null) {
             _peersController.add(
@@ -2512,7 +3846,8 @@ class CloudSyncTransport
                   .toUpperCase();
           final statusCode = _cloudFiniteInt(frame['statusCode']);
           if (errCode == RemoteUnbindSignal.errorCodeSpaceUnbound ||
-              statusCode == RemoteUnbindSignal.httpStatusGone) {
+              statusCode == RemoteUnbindSignal.httpStatusGone ||
+              statusCode == 4410) {
             final frameSpaceId =
                 _cloudNullableTrimmedString(frame['spaceId']) ??
                 _config!.spaceId;
@@ -2521,6 +3856,16 @@ class CloudSyncTransport
             _connected = false;
             _cancelReconnectTimer();
             unawaited(_closeWebSocket());
+            _updateDiagnostics(
+              readiness: CloudReadinessState.spaceUnbound,
+              backendReachable: true,
+              authenticated: false,
+              realtimeWebSocketLive: false,
+              lastErrorCode: RemoteUnbindSignal.errorCodeSpaceUnbound,
+              lastErrorMessage: '对方已解除双人绑定',
+              isNetworkError: false,
+              isAuthError: false,
+            );
             _setState(SyncTransportConnectionState.disconnected);
             unawaited(
               _emitVerifiedOrUnverifiedRemoteUnbind(
@@ -2533,14 +3878,19 @@ class CloudSyncTransport
                 viaOfflineTombstone: false,
               ),
             );
-          } else if (errCode == 'DEVICE_REVOKED' ||
-              errCode == 'TOKEN_REUSE_DETECTED' ||
-              statusCode == 403) {
-            _manualDisconnect = true;
-            _connected = false;
-            _cancelReconnectTimer();
-            unawaited(_closeWebSocket());
-            _setState(SyncTransportConnectionState.error);
+          } else if (_isRevocationErrorCode(errCode) || statusCode == 403) {
+            unawaited(
+              _handleDeviceRevoked(
+                spaceId: _config!.spaceId,
+                errorCode: errCode.isNotEmpty ? errCode : 'DEVICE_REVOKED',
+                errorMessage: _cloudNullableTrimmedString(frame['message']),
+              ),
+            );
+          } else if (errCode == 'TOKEN_EXPIRED' ||
+              errCode == 'UNAUTHORIZED' ||
+              statusCode == 401 ||
+              statusCode == 4401) {
+            unawaited(_handleWsRuntimeTokenExpired());
           }
         case 'op_broadcast':
           final items = frame['items'];
@@ -2596,6 +3946,16 @@ class CloudSyncTransport
           _connected = false;
           _cancelReconnectTimer();
           unawaited(_closeWebSocket());
+          _updateDiagnostics(
+            readiness: CloudReadinessState.spaceUnbound,
+            backendReachable: true,
+            authenticated: false,
+            realtimeWebSocketLive: false,
+            lastErrorCode: RemoteUnbindSignal.errorCodeSpaceUnbound,
+            lastErrorMessage: '对方已解除双人绑定',
+            isNetworkError: false,
+            isAuthError: false,
+          );
           _setState(SyncTransportConnectionState.disconnected);
           unawaited(
             _emitVerifiedOrUnverifiedRemoteUnbind(
@@ -2825,7 +4185,30 @@ class CloudSyncTransport
     _wsMessageSub = null;
     _wsConnection = null;
 
+    if (_diagnostics.readiness == CloudReadinessState.authenticatedRealtime) {
+      _updateDiagnostics(
+        readiness: CloudReadinessState.authenticatedHttpOnly,
+        backendReachable: true,
+        authenticated: true,
+        realtimeWebSocketLive: false,
+        lastErrorCode: 'ws_disconnected',
+        lastErrorMessage: '实时通道已断开，正在重连（仍可普通同步）',
+        isNetworkError: true,
+        isAuthError: false,
+      );
+    }
+
     if (_reconnectAttempt >= maxReconnectAttempts) {
+      _updateDiagnostics(
+        readiness: CloudReadinessState.authenticatedHttpOnly,
+        backendReachable: true,
+        authenticated: true,
+        realtimeWebSocketLive: false,
+        lastErrorCode: 'ws_reconnect_exhausted',
+        lastErrorMessage: '实时通道多次重连未恢复，当前仅普通同步可用',
+        isNetworkError: true,
+        isAuthError: false,
+      );
       _setState(SyncTransportConnectionState.error);
       return;
     }
@@ -2899,6 +4282,12 @@ class CloudSyncTransport
 
     final first = await exec();
     if (first.statusCode == 401 && _refreshToken != null) {
+      final firstJson = first.tryDecodeJsonObject();
+      if (_isRevocationErrorCode(
+        _cloudNullableTrimmedString(firstJson?['error']),
+      )) {
+        return first;
+      }
       final rotated = await refreshSession();
       if (rotated != null) {
         return exec();
@@ -2998,6 +4387,7 @@ class CloudSyncTransport
       await _httpClient.close();
     }
     await _stateController.close();
+    await _diagnosticsController.close();
     await _inboundEnvelopeController.close();
     await _inboundCoViewController.close();
     await _authenticatedCoViewController.close();

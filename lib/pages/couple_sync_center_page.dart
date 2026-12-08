@@ -47,6 +47,7 @@ class CoupleSyncCenterPage extends StatefulWidget {
     this.onConnectLanWithCandidates,
     this.onConnectWebDav,
     this.onConnectCloud,
+    this.cloudTransportFactory,
     this.onOpenPairingHub,
     this.onAddMyDevice,
     this.localLanHostHint = '',
@@ -67,6 +68,7 @@ class CoupleSyncCenterPage extends StatefulWidget {
   onConnectLanWithCandidates;
   final Future<bool> Function(SyncTransportConfig config)? onConnectWebDav;
   final Future<bool> Function(SyncTransportConfig config)? onConnectCloud;
+  final CoupleSyncTransport Function()? cloudTransportFactory;
   final VoidCallback? onOpenPairingHub;
   final VoidCallback? onAddMyDevice;
   final String localLanHostHint;
@@ -92,6 +94,7 @@ class _CoupleSyncCenterPageState extends State<CoupleSyncCenterPage> {
   late final TextEditingController _webdavPassCtrl;
   late final TextEditingController _cloudUrlCtrl;
   late final TextEditingController _cloudTokenCtrl;
+  late final TextEditingController _cloudRoomCodeCtrl;
 
   String _selectedWebDavPresetId = WebDavPathSpec.presets.first.id;
   bool _allowPrivateLanWebDav = false;
@@ -100,12 +103,16 @@ class _CoupleSyncCenterPageState extends State<CoupleSyncCenterPage> {
   String? _lanError;
   String? _webdavError;
   String? _cloudError;
+  String? _cloudRoomError;
+  String _cloudJoinMode = 'partner';
   static const Duration _lanOpTimeout = Duration(seconds: 15);
   static const Duration _remoteOpTimeout = Duration(seconds: 25);
 
   bool _connecting = false;
   bool _disconnecting = false;
   bool _syncingNow = false;
+  bool _enrollingCloudRoom = false;
+  bool _joiningCloudRoom = false;
   bool _scanningLanQr = false;
   bool _confirmingUnverifiedUnbind = false;
   bool _loadingLocalLan = false;
@@ -118,10 +125,21 @@ class _CoupleSyncCenterPageState extends State<CoupleSyncCenterPage> {
   late bool _wasPaired;
   int _opSeq = 0;
   CoupleSyncTransport? _inFlightCreatedTransport;
+  String? _cloudIssuedRoomCode;
+  int _cloudIssuedRoomExpiresAtMs = 0;
+  CloudConnectionDiagnostics? _lastAttemptCloudDiagnostics;
   String? _lastConsistencyReport;
   bool _advancedExpanded = false;
 
-  bool get _isChannelBusy => _connecting || _syncingNow || _disconnecting;
+  bool get _isChannelBusy =>
+      _connecting ||
+      _syncingNow ||
+      _disconnecting ||
+      _enrollingCloudRoom ||
+      _joiningCloudRoom;
+
+  bool get _isCloudPanelCurrentlyVisible =>
+      _advancedExpanded && _activeTab == _SyncChannelTab.cloud;
 
   @override
   void initState() {
@@ -134,6 +152,7 @@ class _CoupleSyncCenterPageState extends State<CoupleSyncCenterPage> {
     _webdavPassCtrl = TextEditingController();
     _cloudUrlCtrl = TextEditingController();
     _cloudTokenCtrl = TextEditingController();
+    _cloudRoomCodeCtrl = TextEditingController();
 
     _advancedExpanded = widget.initiallyExpandAdvanced;
     _wasPaired = widget.store.isPaired;
@@ -147,11 +166,18 @@ class _CoupleSyncCenterPageState extends State<CoupleSyncCenterPage> {
     final bool nowPaired = widget.store.isPaired;
     if (_wasPaired && !nowPaired) {
       _wasPaired = false;
+      _cloudTokenCtrl.clear();
+      _cloudRoomCodeCtrl.clear();
       setState(() {
         _localLanServerRunning = false;
         _localLanPort = 0;
         _localLanGateway = '';
         _isLikelyEmulatorNat = false;
+        _cloudError = null;
+        _cloudRoomError = null;
+        _cloudIssuedRoomCode = null;
+        _cloudIssuedRoomExpiresAtMs = 0;
+        _lastAttemptCloudDiagnostics = null;
       });
       unawaited(_refreshLocalLanAddress());
     } else if (!_wasPaired && nowPaired) {
@@ -241,6 +267,10 @@ class _CoupleSyncCenterPageState extends State<CoupleSyncCenterPage> {
     _webdavPassCtrl.clear();
     _cloudUrlCtrl.text = savedCloudUrl;
     _cloudTokenCtrl.clear();
+    _cloudRoomCodeCtrl.clear();
+    _cloudIssuedRoomCode = null;
+    _cloudIssuedRoomExpiresAtMs = 0;
+    _lastAttemptCloudDiagnostics = null;
 
     _activeTab = switch (savedKind) {
       SyncTransportKind.webdav => _SyncChannelTab.webdav,
@@ -268,9 +298,15 @@ class _CoupleSyncCenterPageState extends State<CoupleSyncCenterPage> {
       }
       _connecting = false;
       _syncingNow = false;
+      _enrollingCloudRoom = false;
+      _joiningCloudRoom = false;
       _lanError = null;
       _webdavError = null;
       _cloudError = null;
+      _cloudRoomError = null;
+      _cloudIssuedRoomCode = null;
+      _cloudIssuedRoomExpiresAtMs = 0;
+      _lastAttemptCloudDiagnostics = null;
       _lastConsistencyReport = null;
       _hydratingFormFromStore();
       unawaited(_refreshLocalLanAddress());
@@ -715,6 +751,7 @@ class _CoupleSyncCenterPageState extends State<CoupleSyncCenterPage> {
     _webdavPassCtrl.dispose();
     _cloudUrlCtrl.dispose();
     _cloudTokenCtrl.dispose();
+    _cloudRoomCodeCtrl.dispose();
     super.dispose();
   }
 
@@ -906,7 +943,12 @@ class _CoupleSyncCenterPageState extends State<CoupleSyncCenterPage> {
           'lanPort': port,
           if (hostsToTry.isNotEmpty) 'lanCandidateHosts': hostsToTry,
         });
-        setState(() => _lanError = null);
+        setState(() {
+          _lanError = null;
+          _lastAttemptCloudDiagnostics = null;
+          _cloudIssuedRoomCode = null;
+          _cloudIssuedRoomExpiresAtMs = 0;
+        });
         if (widget.coupleLibraryBridge != null) {
           unawaited(
             widget.coupleLibraryBridge!
@@ -1105,6 +1147,11 @@ class _CoupleSyncCenterPageState extends State<CoupleSyncCenterPage> {
           'webdavPresetId': _selectedWebDavPresetId,
           'allowPrivateLanHttps': _allowPrivateLanWebDav,
         });
+        setState(() {
+          _lastAttemptCloudDiagnostics = null;
+          _cloudIssuedRoomCode = null;
+          _cloudIssuedRoomExpiresAtMs = 0;
+        });
       }
       GlassToast.show(
         context,
@@ -1145,6 +1192,317 @@ class _CoupleSyncCenterPageState extends State<CoupleSyncCenterPage> {
     }
   }
 
+  CoupleSyncTransport _createCloudTransport() {
+    return widget.cloudTransportFactory?.call() ?? CloudSyncTransport();
+  }
+
+  CloudConnectionDiagnostics? _effectiveCloudDiagnostics() {
+    final storeDiag = widget.store.cloudDiagnostics;
+    if (storeDiag != null) return storeDiag;
+    if (!widget.store.isPaired) return null;
+    final active = widget.store.activeTransport;
+    if (active != null && active is! CloudSyncTransport) {
+      return null;
+    }
+    return _lastAttemptCloudDiagnostics;
+  }
+
+  CloudReadinessState _effectiveCloudReadinessState() {
+    final diag = _effectiveCloudDiagnostics();
+    if (diag != null) return diag.readiness;
+    return widget.store.cloudReadinessState;
+  }
+
+  bool _isCloudPrimaryContext() {
+    final active = widget.store.activeTransport;
+    if (active is CloudSyncTransport) return true;
+    if (active != null) return false;
+    return widget.store.space.transportKind == SyncTransportKind.cloud ||
+        widget.store.cloudDiagnostics != null;
+  }
+
+  ({
+    String badgeLabel,
+    String cardTitle,
+    String detailText,
+    IconData icon,
+    Color toneColor,
+    bool isAuthIssue,
+    bool isNetworkIssue,
+  })
+  _describeCloudReadiness(
+    CloudReadinessState readiness,
+    CloudConnectionDiagnostics? diagnostics, {
+    int pendingOps = 0,
+  }) {
+    return switch (readiness) {
+      CloudReadinessState.unconfigured => (
+        badgeLabel: '未配置云端中继',
+        cardTitle: '未配置云端中继地址',
+        detailText: '未配置云端中继地址，当前保持 0 请求静默，可在云中继面板配置地址并完成设备授权',
+        icon: Icons.cloud_off_outlined,
+        toneColor: widget.theme.textSecondary,
+        isAuthIssue: false,
+        isNetworkIssue: false,
+      ),
+      CloudReadinessState.endpointUnreachable => (
+        badgeLabel: '网络错误 · 中继不可达',
+        cardTitle: '中继服务不可达（网络错误）',
+        detailText: pendingOps > 0
+            ? '中继服务不可达，请检查网络或服务器地址 · 待同步 $pendingOps 项已安全留在本地'
+            : '中继服务不可达，请检查网络或服务器地址',
+        icon: Icons.wifi_off_rounded,
+        toneColor: widget.theme.amberInk,
+        isAuthIssue: false,
+        isNetworkIssue: true,
+      ),
+      CloudReadinessState.backendReachableUnauthenticated => (
+        badgeLabel: '服务可达 · 未完成设备授权',
+        cardTitle: '中继服务可达，尚未完成设备授权',
+        detailText: '中继服务可达，尚未完成设备授权（未开启同步）',
+        icon: Icons.gpp_maybe_outlined,
+        toneColor: widget.theme.warmGoldInk,
+        isAuthIssue: true,
+        isNetworkIssue: false,
+      ),
+      CloudReadinessState.sessionExpired => (
+        badgeLabel: '鉴权失败 · 会话已过期',
+        cardTitle: '云端会话已过期',
+        detailText: '云端会话已过期，请重新完成设备授权或更新令牌',
+        icon: Icons.gpp_bad_outlined,
+        toneColor: widget.theme.dangerColor,
+        isAuthIssue: true,
+        isNetworkIssue: false,
+      ),
+      CloudReadinessState.deviceRevoked => (
+        badgeLabel: '设备已吊销 · 凭据已清除',
+        cardTitle: '此设备的云端授权已被撤销',
+        detailText: '此设备的云端授权已被撤销，安全凭据已清除，请重新授权',
+        icon: Icons.block_rounded,
+        toneColor: widget.theme.dangerColor,
+        isAuthIssue: true,
+        isNetworkIssue: false,
+      ),
+      CloudReadinessState.spaceUnbound => (
+        badgeLabel: '空间已解绑',
+        cardTitle: '云端空间已解绑',
+        detailText: '云端空间已解绑，同步通道已停止，本地回忆完整保留',
+        icon: Icons.link_off_rounded,
+        toneColor: widget.theme.dangerColor,
+        isAuthIssue: true,
+        isNetworkIssue: false,
+      ),
+      CloudReadinessState.authenticatedHttpOnly => (
+        badgeLabel: '已鉴权 · 实时通道重连中',
+        cardTitle: '云端会话已鉴权（普通同步可用）',
+        detailText: pendingOps > 0
+            ? '云端会话已鉴权（支持加密上传与拉取），待同步 $pendingOps 项；实时通道重连中，同屏互动需实时通道在线'
+            : '云端会话已鉴权（支持加密上传与拉取），实时通道重连中，同屏互动需实时通道在线',
+        icon: Icons.cloud_sync_outlined,
+        toneColor: widget.theme.accent,
+        isAuthIssue: false,
+        isNetworkIssue: diagnostics?.isNetworkError == true,
+      ),
+      CloudReadinessState.authenticatedRealtime => (
+        badgeLabel: '已鉴权 · 实时在线',
+        cardTitle: '云端会话已鉴权 · 实时加密同步在线',
+        detailText: pendingOps > 0
+            ? '云端会话已鉴权 · 实时加密同步在线（待同步 $pendingOps 项）'
+            : '云端会话已鉴权 · 实时加密同步在线',
+        icon: Icons.cloud_done_outlined,
+        toneColor: widget.theme.successColor,
+        isAuthIssue: false,
+        isNetworkIssue: false,
+      ),
+    };
+  }
+
+  CloudConnectionDiagnostics _syntheticDiagnosticsForReadiness(
+    CloudReadinessState readiness, {
+    String? errorCode,
+    String? errorMessage,
+  }) {
+    return switch (readiness) {
+      CloudReadinessState.unconfigured =>
+        CloudConnectionDiagnostics.unconfigured(
+          updatedAtMs: widget.store.currentNowMs(),
+        ),
+      CloudReadinessState.endpointUnreachable => CloudConnectionDiagnostics(
+        readiness: CloudReadinessState.endpointUnreachable,
+        backendReachable: false,
+        authenticated: false,
+        realtimeWebSocketLive: false,
+        lastErrorCode: errorCode ?? 'endpoint_unreachable',
+        lastErrorMessage: errorMessage ?? '中继服务不可达，请检查网络或服务器地址',
+        isNetworkError: true,
+        isAuthError: false,
+        updatedAtMs: widget.store.currentNowMs(),
+      ),
+      CloudReadinessState.backendReachableUnauthenticated =>
+        CloudConnectionDiagnostics(
+          readiness: CloudReadinessState.backendReachableUnauthenticated,
+          backendReachable: true,
+          authenticated: false,
+          realtimeWebSocketLive: false,
+          lastErrorCode: errorCode ?? 'unauthenticated',
+          lastErrorMessage: errorMessage ?? '中继服务可达，尚未完成设备授权（未开启同步）',
+          isNetworkError: false,
+          isAuthError: true,
+          updatedAtMs: widget.store.currentNowMs(),
+        ),
+      CloudReadinessState.sessionExpired => CloudConnectionDiagnostics(
+        readiness: CloudReadinessState.sessionExpired,
+        backendReachable: true,
+        authenticated: false,
+        realtimeWebSocketLive: false,
+        lastErrorCode: errorCode ?? 'session_expired',
+        lastErrorMessage: errorMessage ?? '云端会话已过期，请重新完成设备授权或更新令牌',
+        isNetworkError: false,
+        isAuthError: true,
+        updatedAtMs: widget.store.currentNowMs(),
+      ),
+      CloudReadinessState.deviceRevoked => CloudConnectionDiagnostics(
+        readiness: CloudReadinessState.deviceRevoked,
+        backendReachable: true,
+        authenticated: false,
+        realtimeWebSocketLive: false,
+        lastErrorCode: errorCode ?? 'device_revoked',
+        lastErrorMessage:
+            errorMessage ?? '此设备的云端授权已被撤销，安全凭据已清除，请重新授权',
+        isNetworkError: false,
+        isAuthError: true,
+        updatedAtMs: widget.store.currentNowMs(),
+      ),
+      CloudReadinessState.spaceUnbound => CloudConnectionDiagnostics(
+        readiness: CloudReadinessState.spaceUnbound,
+        backendReachable: true,
+        authenticated: false,
+        realtimeWebSocketLive: false,
+        lastErrorCode: errorCode ?? 'space_unbound',
+        lastErrorMessage: errorMessage ?? '云端空间已解绑',
+        isNetworkError: false,
+        isAuthError: true,
+        updatedAtMs: widget.store.currentNowMs(),
+      ),
+      CloudReadinessState.authenticatedHttpOnly => CloudConnectionDiagnostics(
+        readiness: CloudReadinessState.authenticatedHttpOnly,
+        backendReachable: true,
+        authenticated: true,
+        realtimeWebSocketLive: false,
+        lastErrorCode: errorCode,
+        lastErrorMessage: errorMessage,
+        isNetworkError: false,
+        isAuthError: false,
+        updatedAtMs: widget.store.currentNowMs(),
+      ),
+      CloudReadinessState.authenticatedRealtime => CloudConnectionDiagnostics(
+        readiness: CloudReadinessState.authenticatedRealtime,
+        backendReachable: true,
+        authenticated: true,
+        realtimeWebSocketLive: true,
+        lastErrorCode: errorCode,
+        lastErrorMessage: errorMessage,
+        isNetworkError: false,
+        isAuthError: false,
+        updatedAtMs: widget.store.currentNowMs(),
+      ),
+    };
+  }
+
+  ({String message, IconData icon}) _cloudFailureFeedback(
+    CloudReadinessState readiness,
+    CloudConnectionDiagnostics? diagnostics,
+  ) {
+    return switch (readiness) {
+      CloudReadinessState.backendReachableUnauthenticated => (
+        message: '中继服务可达，但尚未完成设备授权（未开启同步）',
+        icon: Icons.gpp_maybe_outlined,
+      ),
+      CloudReadinessState.sessionExpired => (
+        message: '云端会话已过期，请重新完成设备授权或更新令牌',
+        icon: Icons.gpp_bad_outlined,
+      ),
+      CloudReadinessState.deviceRevoked => (
+        message: '当前设备已被吊销，安全凭据已清除，请重新完成设备授权',
+        icon: Icons.block_rounded,
+      ),
+      CloudReadinessState.spaceUnbound => (
+        message: '云端空间已解绑，同步已停止，本地回忆完整保留',
+        icon: Icons.link_off_rounded,
+      ),
+      CloudReadinessState.endpointUnreachable => (
+        message: '无法连接云端中继（网络错误），请检查网络或服务器地址',
+        icon: Icons.wifi_off_rounded,
+      ),
+      CloudReadinessState.unconfigured => (
+        message: '未配置有效的云端中继地址，请先填写安全公网网址',
+        icon: Icons.cloud_off_outlined,
+      ),
+      CloudReadinessState.authenticatedHttpOnly => (
+        message: '已鉴权同步已就绪（实时通道重连中）',
+        icon: Icons.cloud_sync_outlined,
+      ),
+      CloudReadinessState.authenticatedRealtime => (
+        message: '已鉴权实时同步已连接',
+        icon: Icons.cloud_done_outlined,
+      ),
+    };
+  }
+
+  CloudConnectionDiagnostics _buildPairingFailureDiagnostics(
+    CloudPairingResult? result,
+  ) {
+    final code = (result?.errorCode ?? '').trim();
+    final upper = code.toUpperCase();
+    final rawMsg = (result?.errorMessage ?? '').trim();
+    if (upper.contains('DEVICE_REVOKED')) {
+      return _syntheticDiagnosticsForReadiness(
+        CloudReadinessState.deviceRevoked,
+        errorCode: code,
+        errorMessage: rawMsg.isNotEmpty
+            ? rawMsg
+            : '此设备的云端授权已被撤销，安全凭据已清除，请重新授权',
+      );
+    }
+    if (upper.contains('SPACE_UNBOUND') || upper == 'HTTP_410') {
+      return _syntheticDiagnosticsForReadiness(
+        CloudReadinessState.spaceUnbound,
+        errorCode: code,
+        errorMessage: rawMsg.isNotEmpty ? rawMsg : '云端空间已解绑',
+      );
+    }
+    if (upper.contains('SESSION_EXPIRED') ||
+        upper.contains('TOKEN_EXPIRED') ||
+        upper.contains('UNAUTHORIZED') ||
+        upper == 'HTTP_401') {
+      return _syntheticDiagnosticsForReadiness(
+        CloudReadinessState.sessionExpired,
+        errorCode: code,
+        errorMessage: rawMsg.isNotEmpty
+            ? rawMsg
+            : '云端会话已过期，请重新完成设备授权或更新令牌',
+      );
+    }
+    if (upper.isEmpty ||
+        upper.contains('NETWORK') ||
+        upper.contains('TIMEOUT') ||
+        upper.contains('UNREACHABLE') ||
+        upper.startsWith('HTTP_5')) {
+      return _syntheticDiagnosticsForReadiness(
+        CloudReadinessState.endpointUnreachable,
+        errorCode: code.isNotEmpty ? code : 'network_error',
+        errorMessage: rawMsg.isNotEmpty ? rawMsg : '中继服务不可达，请检查网络或服务器地址',
+      );
+    }
+    return _syntheticDiagnosticsForReadiness(
+      CloudReadinessState.backendReachableUnauthenticated,
+      errorCode: code,
+      errorMessage: rawMsg.isNotEmpty
+          ? rawMsg
+          : '云端房间授权未通过，请确认房间码有效并重试',
+    );
+  }
+
   Future<void> _handleCloudConnect() async {
     if (_isChannelBusy) return;
     final rawUrl = _cloudUrlCtrl.text.trim();
@@ -1172,24 +1530,27 @@ class _CoupleSyncCenterPageState extends State<CoupleSyncCenterPage> {
       return;
     }
 
+    final manualToken = _cloudTokenCtrl.text.trim();
     final config = SyncTransportConfig(
       spaceId: widget.store.space.spaceId,
       memberId: widget.store.myMemberId,
       deviceId: widget.store.myDeviceId,
+      endpointUrl: validated.toString(),
       cloudBaseUrl: validated.toString(),
-      sessionToken: _cloudTokenCtrl.text.trim().isEmpty
-          ? null
-          : _cloudTokenCtrl.text.trim(),
+      sessionToken: manualToken.isEmpty ? null : manualToken,
       bandwidthPolicy: widget.store.space.bandwidthPolicy,
     );
     final int seq = ++_opSeq;
-    setState(() => _connecting = true);
+    setState(() {
+      _connecting = true;
+      _lastAttemptCloudDiagnostics = null;
+    });
     unawaited(HapticsService.instance.trigger(HapticCue.magneticSnap));
-    CloudSyncTransport? createdTransport;
+    CoupleSyncTransport? createdTransport;
     try {
-      bool ok = false;
+      bool connected = false;
       if (widget.onConnectCloud != null) {
-        ok = await widget.onConnectCloud!(config).timeout(_remoteOpTimeout);
+        connected = await widget.onConnectCloud!(config).timeout(_remoteOpTimeout);
       } else {
         await widget.store
             .disconnectTransport(
@@ -1198,29 +1559,72 @@ class _CoupleSyncCenterPageState extends State<CoupleSyncCenterPage> {
             )
             .timeout(_remoteOpTimeout);
         if (!mounted || seq != _opSeq) return;
-        createdTransport = CloudSyncTransport();
+        createdTransport = _createCloudTransport();
         _inFlightCreatedTransport = createdTransport;
-        ok = await widget.store
+        connected = await widget.store
             .connectTransport(createdTransport, configOverride: config)
             .timeout(_remoteOpTimeout);
         if (identical(_inFlightCreatedTransport, createdTransport)) {
           _inFlightCreatedTransport = null;
         }
-        if (!ok || seq != _opSeq) {
+        if (!connected || seq != _opSeq) {
+          final CloudConnectionDiagnostics? capturedDiag =
+              createdTransport is CloudSyncTransport
+              ? createdTransport.diagnostics
+              : null;
           unawaited(createdTransport.dispose().catchError((Object _) {}));
+          if (mounted && seq == _opSeq && capturedDiag != null) {
+            _lastAttemptCloudDiagnostics = capturedDiag;
+          }
         }
       }
       if (!mounted || seq != _opSeq) return;
-      if (ok) {
+
+      final bool isAuthenticated = connected && widget.store.isCloudAuthenticated;
+      if (isAuthenticated) {
         _mergeAndRememberTransportMeta(<String, dynamic>{
           'cloudUrl': validated.toString(),
         });
+        setState(() {
+          _lastAttemptCloudDiagnostics = null;
+        });
+        final bool realtimeLive = widget.store.isCloudRealtimeWebSocketLive;
+        GlassToast.show(
+          context,
+          realtimeLive ? '已鉴权实时同步已连接' : '已鉴权同步已就绪（实时通道重连中）',
+          theme: widget.theme,
+          icon: realtimeLive
+              ? Icons.cloud_done_outlined
+              : Icons.cloud_sync_outlined,
+        );
+        return;
       }
+
+      final CloudConnectionDiagnostics? diag =
+          widget.store.cloudDiagnostics ?? _lastAttemptCloudDiagnostics;
+      final CloudReadinessState storeReadiness = widget.store.cloudReadinessState;
+      final CloudReadinessState readiness = diag?.readiness ??
+          (storeReadiness != CloudReadinessState.unconfigured
+              ? storeReadiness
+              : (connected
+                    ? CloudReadinessState.backendReachableUnauthenticated
+                    : CloudReadinessState.endpointUnreachable));
+      if (diag == null) {
+        _lastAttemptCloudDiagnostics = _syntheticDiagnosticsForReadiness(
+          readiness,
+        );
+      }
+      if (readiness == CloudReadinessState.deviceRevoked ||
+          readiness == CloudReadinessState.spaceUnbound) {
+        _cloudTokenCtrl.clear();
+      }
+      setState(() {});
+      final feedback = _cloudFailureFeedback(readiness, diag);
       GlassToast.show(
         context,
-        ok ? '云端加密通道已连接' : '云端服务暂不可达，已保持离线待发队列保护',
+        feedback.message,
         theme: widget.theme,
-        icon: ok ? Icons.cloud_done_outlined : Icons.cloud_queue_rounded,
+        icon: feedback.icon,
       );
     } on TimeoutException {
       if (createdTransport != null) {
@@ -1230,9 +1634,16 @@ class _CoupleSyncCenterPageState extends State<CoupleSyncCenterPage> {
         unawaited(createdTransport.dispose().catchError((Object _) {}));
       }
       if (!mounted || seq != _opSeq) return;
+      setState(() {
+        _lastAttemptCloudDiagnostics = _syntheticDiagnosticsForReadiness(
+          CloudReadinessState.endpointUnreachable,
+          errorCode: 'connect_timeout',
+          errorMessage: '无法连接云端中继（网络超时），请检查网络或服务器地址',
+        );
+      });
       GlassToast.show(
         context,
-        '云端通道连接超时，待传记录已安全保存在本地，请稍后重试',
+        '无法连接云端中继（网络超时），待传记录已安全保存在本地，请稍后重试',
         theme: widget.theme,
         icon: Icons.schedule_rounded,
       );
@@ -1244,15 +1655,348 @@ class _CoupleSyncCenterPageState extends State<CoupleSyncCenterPage> {
         unawaited(createdTransport.dispose().catchError((Object _) {}));
       }
       if (!mounted || seq != _opSeq) return;
+      setState(() {
+        _lastAttemptCloudDiagnostics = _syntheticDiagnosticsForReadiness(
+          CloudReadinessState.endpointUnreachable,
+          errorCode: 'connect_exception',
+          errorMessage: '无法连接云端中继（网络错误），请检查网络或服务器地址',
+        );
+      });
       GlassToast.show(
         context,
-        '云端通道连接出现异常，待传操作已安全留在本地队列',
+        '无法连接云端中继（网络错误），待传操作已安全留在本地队列',
         theme: widget.theme,
-        icon: Icons.error_outline_rounded,
+        icon: Icons.wifi_off_rounded,
       );
     } finally {
       if (mounted && seq == _opSeq) setState(() => _connecting = false);
     }
+  }
+
+  Future<void> _handleEnrollCloudHostRoom() async {
+    if (_isChannelBusy) return;
+    final rawUrl = _cloudUrlCtrl.text.trim();
+    final validated = CloudEndpointValidator.validateBaseUrl(rawUrl);
+    if (validated == null) {
+      const msg = '云端服务地址必须为安全加密的公网网址（不支持非加密连接与内网地址）';
+      setState(() => _cloudError = msg);
+      GlassToast.show(
+        context,
+        msg,
+        theme: widget.theme,
+        icon: Icons.gpp_bad_outlined,
+      );
+      return;
+    }
+    setState(() {
+      _cloudError = null;
+      _cloudRoomError = null;
+    });
+
+    if (!widget.store.isPaired) {
+      GlassToast.show(
+        context,
+        '单人未配对态保持纯离线不发请求，请先完成双人配对后再发起云端房间授权',
+        theme: widget.theme,
+        icon: Icons.shield_outlined,
+      );
+      return;
+    }
+
+    final int seq = ++_opSeq;
+    setState(() {
+      _enrollingCloudRoom = true;
+      _lastAttemptCloudDiagnostics = null;
+    });
+    unawaited(HapticsService.instance.trigger(HapticCue.magneticSnap));
+    try {
+      final result = await widget.store
+          .enrollCloudHostRoom(
+            cloudBaseUrl: validated.toString(),
+            transportFactory: _createCloudTransport,
+          )
+          .timeout(_remoteOpTimeout);
+      if (!mounted || seq != _opSeq) return;
+
+      if (result == null || !result.ok) {
+        final fallbackDiag = _buildPairingFailureDiagnostics(result);
+        setState(() {
+          _lastAttemptCloudDiagnostics =
+              widget.store.cloudDiagnostics ?? fallbackDiag;
+        });
+        final msg = (result?.errorMessage?.trim().isNotEmpty == true)
+            ? result!.errorMessage!.trim()
+            : _cloudFailureFeedback(
+                fallbackDiag.readiness,
+                fallbackDiag,
+              ).message;
+        GlassToast.show(
+          context,
+          msg,
+          theme: widget.theme,
+          icon: fallbackDiag.isAuthError
+              ? Icons.gpp_bad_outlined
+              : Icons.wifi_off_rounded,
+        );
+        return;
+      }
+
+      final issuedCode = (result.roomCode ?? '').trim().toUpperCase();
+      _mergeAndRememberTransportMeta(<String, dynamic>{
+        'cloudUrl': validated.toString(),
+      });
+      _cloudTokenCtrl.clear();
+      setState(() {
+        _cloudIssuedRoomCode = issuedCode.isNotEmpty ? issuedCode : null;
+        _cloudIssuedRoomExpiresAtMs = result.expiresAtMs ?? 0;
+        _lastAttemptCloudDiagnostics = null;
+      });
+
+      final bool authed = widget.store.isCloudAuthenticated;
+      final bool realtimeLive = widget.store.isCloudRealtimeWebSocketLive;
+      if (authed) {
+        GlassToast.show(
+          context,
+          realtimeLive
+              ? (issuedCode.isNotEmpty
+                    ? '云端授权房间 $issuedCode 已创建 · 已鉴权实时同步已连接'
+                    : '云端设备授权成功 · 已鉴权实时同步已连接')
+              : (issuedCode.isNotEmpty
+                    ? '云端授权房间 $issuedCode 已创建 · 已鉴权同步已就绪（实时通道重连中）'
+                    : '云端设备授权成功 · 已鉴权同步已就绪（实时通道重连中）'),
+          theme: widget.theme,
+          icon: realtimeLive
+              ? Icons.cloud_done_outlined
+              : Icons.cloud_sync_outlined,
+        );
+      } else {
+        final readiness = _effectiveCloudReadinessState();
+        final feedback = _cloudFailureFeedback(
+          readiness,
+          _effectiveCloudDiagnostics(),
+        );
+        GlassToast.show(
+          context,
+          issuedCode.isNotEmpty
+              ? '已生成房间码 $issuedCode，但${feedback.message}'
+              : feedback.message,
+          theme: widget.theme,
+          icon: feedback.icon,
+        );
+      }
+    } on TimeoutException {
+      if (!mounted || seq != _opSeq) return;
+      setState(() {
+        _lastAttemptCloudDiagnostics = _syntheticDiagnosticsForReadiness(
+          CloudReadinessState.endpointUnreachable,
+          errorCode: 'enroll_timeout',
+          errorMessage: '发起云端房间授权超时（网络错误），请检查网络或服务器地址',
+        );
+      });
+      GlassToast.show(
+        context,
+        '发起云端房间授权超时（网络错误），请检查网络后重试',
+        theme: widget.theme,
+        icon: Icons.schedule_rounded,
+      );
+    } catch (_) {
+      if (!mounted || seq != _opSeq) return;
+      setState(() {
+        _lastAttemptCloudDiagnostics = _syntheticDiagnosticsForReadiness(
+          CloudReadinessState.endpointUnreachable,
+          errorCode: 'enroll_exception',
+          errorMessage: '发起云端房间授权失败（网络错误），请检查网络或服务器地址',
+        );
+      });
+      GlassToast.show(
+        context,
+        '发起云端房间授权失败（网络错误），请检查网络后重试',
+        theme: widget.theme,
+        icon: Icons.wifi_off_rounded,
+      );
+    } finally {
+      if (mounted && seq == _opSeq) {
+        setState(() => _enrollingCloudRoom = false);
+      }
+    }
+  }
+
+  Future<void> _handleJoinCloudPairingRoom() async {
+    if (_isChannelBusy) return;
+    final rawUrl = _cloudUrlCtrl.text.trim();
+    final validated = CloudEndpointValidator.validateBaseUrl(rawUrl);
+    if (validated == null) {
+      const msg = '云端服务地址必须为安全加密的公网网址（不支持非加密连接与内网地址）';
+      setState(() => _cloudError = msg);
+      GlassToast.show(
+        context,
+        msg,
+        theme: widget.theme,
+        icon: Icons.gpp_bad_outlined,
+      );
+      return;
+    }
+    final cleanCode = _cloudRoomCodeCtrl.text
+        .trim()
+        .replaceAll(RegExp(r'[\s\-]+'), '')
+        .toUpperCase();
+    if (cleanCode.isEmpty) {
+      const msg = '请输入一次性 8 位云端授权房间码';
+      setState(() {
+        _cloudError = null;
+        _cloudRoomError = msg;
+      });
+      GlassToast.show(
+        context,
+        msg,
+        theme: widget.theme,
+        icon: Icons.pin_outlined,
+      );
+      return;
+    }
+    setState(() {
+      _cloudError = null;
+      _cloudRoomError = null;
+    });
+
+    if (!widget.store.isPaired) {
+      GlassToast.show(
+        context,
+        '单人未配对态保持纯离线不发请求，请先完成双人配对后再加入云端房间',
+        theme: widget.theme,
+        icon: Icons.shield_outlined,
+      );
+      return;
+    }
+
+    final int seq = ++_opSeq;
+    setState(() {
+      _joiningCloudRoom = true;
+      _lastAttemptCloudDiagnostics = null;
+    });
+    unawaited(HapticsService.instance.trigger(HapticCue.magneticSnap));
+    try {
+      final result = await widget.store
+          .joinCloudPairingRoom(
+            cloudBaseUrl: validated.toString(),
+            roomCode: cleanCode,
+            transportFactory: _createCloudTransport,
+            joinMode: _cloudJoinMode,
+          )
+          .timeout(_remoteOpTimeout);
+      if (!mounted || seq != _opSeq) return;
+
+      if (result == null || !result.ok) {
+        final fallbackDiag = _buildPairingFailureDiagnostics(result);
+        setState(() {
+          _lastAttemptCloudDiagnostics =
+              widget.store.cloudDiagnostics ?? fallbackDiag;
+        });
+        final msg = (result?.errorMessage?.trim().isNotEmpty == true)
+            ? result!.errorMessage!.trim()
+            : _cloudFailureFeedback(
+                fallbackDiag.readiness,
+                fallbackDiag,
+              ).message;
+        GlassToast.show(
+          context,
+          msg,
+          theme: widget.theme,
+          icon: fallbackDiag.isAuthError
+              ? Icons.gpp_bad_outlined
+              : Icons.wifi_off_rounded,
+        );
+        return;
+      }
+
+      _mergeAndRememberTransportMeta(<String, dynamic>{
+        'cloudUrl': validated.toString(),
+      });
+      _cloudTokenCtrl.clear();
+      _cloudRoomCodeCtrl.clear();
+      setState(() {
+        _lastAttemptCloudDiagnostics = null;
+      });
+
+      final bool authed = widget.store.isCloudAuthenticated;
+      final bool realtimeLive = widget.store.isCloudRealtimeWebSocketLive;
+      if (authed) {
+        GlassToast.show(
+          context,
+          realtimeLive
+              ? '已加入云端授权房间 · 已鉴权实时同步已连接'
+              : '已加入云端授权房间 · 已鉴权同步已就绪（实时通道重连中）',
+          theme: widget.theme,
+          icon: realtimeLive
+              ? Icons.cloud_done_outlined
+              : Icons.cloud_sync_outlined,
+        );
+      } else {
+        final readiness = _effectiveCloudReadinessState();
+        final feedback = _cloudFailureFeedback(
+          readiness,
+          _effectiveCloudDiagnostics(),
+        );
+        GlassToast.show(
+          context,
+          feedback.message,
+          theme: widget.theme,
+          icon: feedback.icon,
+        );
+      }
+    } on TimeoutException {
+      if (!mounted || seq != _opSeq) return;
+      setState(() {
+        _lastAttemptCloudDiagnostics = _syntheticDiagnosticsForReadiness(
+          CloudReadinessState.endpointUnreachable,
+          errorCode: 'join_timeout',
+          errorMessage: '加入云端授权房间超时（网络错误），请检查网络或服务器地址',
+        );
+      });
+      GlassToast.show(
+        context,
+        '加入云端授权房间超时（网络错误），请检查网络后重试',
+        theme: widget.theme,
+        icon: Icons.schedule_rounded,
+      );
+    } catch (_) {
+      if (!mounted || seq != _opSeq) return;
+      setState(() {
+        _lastAttemptCloudDiagnostics = _syntheticDiagnosticsForReadiness(
+          CloudReadinessState.endpointUnreachable,
+          errorCode: 'join_exception',
+          errorMessage: '加入云端授权房间失败（网络错误），请检查网络或服务器地址',
+        );
+      });
+      GlassToast.show(
+        context,
+        '加入云端授权房间失败（网络错误），请检查网络后重试',
+        theme: widget.theme,
+        icon: Icons.wifi_off_rounded,
+      );
+    } finally {
+      if (mounted && seq == _opSeq) {
+        setState(() => _joiningCloudRoom = false);
+      }
+    }
+  }
+
+  Future<void> _handleCopyIssuedCloudRoomCode() async {
+    final code = _cloudIssuedRoomCode?.trim() ?? '';
+    if (code.isEmpty) return;
+    unawaited(HapticsService.instance.trigger(HapticCue.lightTap));
+    try {
+      await Clipboard.setData(ClipboardData(text: code));
+    } catch (_) {
+      // 忽略无剪贴板环境异常
+    }
+    if (!mounted) return;
+    GlassToast.show(
+      context,
+      '已复制云端授权房间码：$code',
+      theme: widget.theme,
+      icon: Icons.copy_rounded,
+    );
   }
 
   Future<void> _handleDisconnectAndClearCredentials() async {
@@ -1260,6 +2004,7 @@ class _CoupleSyncCenterPageState extends State<CoupleSyncCenterPage> {
     setState(() => _disconnecting = true);
     unawaited(HapticsService.instance.trigger(HapticCue.lightTap));
     try {
+      await widget.store.clearPersistedCloudSession();
       await widget.store.disconnectTransport(
         disposeTransport: true,
         preserveSavedTransportKind: false,
@@ -1274,16 +2019,21 @@ class _CoupleSyncCenterPageState extends State<CoupleSyncCenterPage> {
       widget.store.rememberTransportMeta(const <String, dynamic>{});
       _webdavPassCtrl.clear();
       _cloudTokenCtrl.clear();
+      _cloudRoomCodeCtrl.clear();
       await _refreshLocalLanAddress();
       if (!mounted) return;
       setState(() {
         _lanError = null;
         _webdavError = null;
         _cloudError = null;
+        _cloudRoomError = null;
+        _cloudIssuedRoomCode = null;
+        _cloudIssuedRoomExpiresAtMs = 0;
+        _lastAttemptCloudDiagnostics = null;
       });
       GlassToast.show(
         context,
-        '已断开当前同步通道并清除已保存凭据',
+        '已断开当前同步通道并彻底清除已保存凭据',
         theme: widget.theme,
         icon: Icons.link_off_rounded,
       );
@@ -1406,6 +2156,14 @@ class _CoupleSyncCenterPageState extends State<CoupleSyncCenterPage> {
       } else if (summary.skippedReason == 'unverified_unbind_signal') {
         text = '对方可能已解除配对，同步已暂停，请先在上方提示卡核对状态';
         icon = Icons.gpp_maybe_outlined;
+      } else if (activeKind == SyncTransportKind.cloud &&
+          !widget.store.isCloudAuthenticated) {
+        final feedback = _cloudFailureFeedback(
+          _effectiveCloudReadinessState(),
+          _effectiveCloudDiagnostics(),
+        );
+        text = feedback.message;
+        icon = feedback.icon;
       } else if (summary.errorMessage != null ||
           summary.blockedSecurityOpCount > 0 ||
           summary.skippedReason == 'sync_context_changed' ||
@@ -1416,7 +2174,8 @@ class _CoupleSyncCenterPageState extends State<CoupleSyncCenterPage> {
           pendingOps == 0 &&
           (widget.store.hasLiveConnectedPeer ||
               activeKind == SyncTransportKind.webdav ||
-              activeKind == SyncTransportKind.cloud)) {
+              (activeKind == SyncTransportKind.cloud &&
+                  widget.store.isCloudAuthenticated))) {
         text =
             '本轮同步完成：推送 ${summary.pushedOpCount} 项 · 合入 ${summary.appliedRemoteOpCount} 项';
         icon = Icons.sync_rounded;
@@ -1613,9 +2372,35 @@ class _CoupleSyncCenterPageState extends State<CoupleSyncCenterPage> {
 
   Widget _buildEmbeddedActionHeader() {
     final bool liveConnected = widget.store.hasLiveConnectedPeer;
-    final String summaryText = !widget.store.isPaired
-        ? '未配对时保持纯离线 · 隐私暗室永不上传'
-        : (liveConnected ? '已连线伴侣 · 同 Wi-Fi 自动加密同步' : '等待同 Wi-Fi 连线 · 隐私暗室永不上传');
+    final bool isCloudContext = _isCloudPrimaryContext();
+    final CloudReadinessState cloudState = _effectiveCloudReadinessState();
+    final String summaryText;
+    if (!widget.store.isPaired) {
+      summaryText = '未配对时保持纯离线 · 隐私暗室永不上传';
+    } else if (isCloudContext) {
+      summaryText = switch (cloudState) {
+        CloudReadinessState.authenticatedRealtime =>
+          '云端会话已鉴权 · 实时加密同步在线',
+        CloudReadinessState.authenticatedHttpOnly =>
+          '云端已鉴权（普通同步可用） · 实时通道重连中',
+        CloudReadinessState.backendReachableUnauthenticated =>
+          '中继服务可达，尚未完成设备授权（未开启同步）',
+        CloudReadinessState.endpointUnreachable =>
+          '中继服务不可达（网络错误） · 隐私暗室永不上传',
+        CloudReadinessState.sessionExpired =>
+          '云端会话已过期 · 请重新完成设备授权',
+        CloudReadinessState.deviceRevoked =>
+          '此设备云端授权已撤销 · 安全凭据已清除',
+        CloudReadinessState.spaceUnbound =>
+          '云端空间已解绑 · 本地回忆完整保留',
+        CloudReadinessState.unconfigured =>
+          '未配置云端中继地址 · 隐私暗室永不上传',
+      };
+    } else {
+      summaryText = liveConnected
+          ? '已连线伴侣 · 同 Wi-Fi 自动加密同步'
+          : '等待同 Wi-Fi 连线 · 隐私暗室永不上传';
+    }
     return Padding(
       padding: const EdgeInsets.fromLTRB(0, 0, 0, 8),
       child: LayoutBuilder(
@@ -1756,33 +2541,96 @@ class _CoupleSyncCenterPageState extends State<CoupleSyncCenterPage> {
           (progress.isSyncing ||
               (progress.totalCount > 0 &&
                   progress.syncedCount < progress.totalCount));
+      final bool isCloudContext = isPaired && _isCloudPrimaryContext();
+      final CloudConnectionDiagnostics? cloudDiag = isCloudContext
+          ? _effectiveCloudDiagnostics()
+          : null;
+      final CloudReadinessState cloudReadiness = isCloudContext
+          ? _effectiveCloudReadinessState()
+          : CloudReadinessState.unconfigured;
+      final cloudInfo = _describeCloudReadiness(
+        cloudReadiness,
+        cloudDiag,
+        pendingOps: pendingOps,
+      );
+
       final String title;
       final String subtitle;
+      final IconData statusIcon;
+      final Color statusIconBg;
+      final Color statusIconFg;
       if (!isPaired) {
         title = '尚未连线伴侣';
         subtitle = '单人状态下纯离线运行，配对后连上同一 Wi-Fi 自动加密同步。';
+        statusIcon = Icons.wifi_off_rounded;
+        statusIconBg = widget.theme.surfaceSecondary;
+        statusIconFg = widget.theme.textSecondary;
       } else if (isBackfilling && liveConnected) {
         title = '正在整理相册与照片 ${progress.syncedCount} / ${progress.totalCount} 张';
         subtitle = progress.statusText.isNotEmpty
             ? progress.statusText
-            : '端到端加密传输中，保持同一 Wi-Fi 即可';
+            : (isCloudContext
+                  ? '端到端加密云端传输中，请保持网络畅通'
+                  : '端到端加密传输中，保持同一 Wi-Fi 即可');
+        statusIcon = Icons.sync_rounded;
+        statusIconBg = widget.theme.successColor.withValues(alpha: 0.14);
+        statusIconFg = widget.theme.successColor;
+      } else if (isCloudContext) {
+        if (liveConnected &&
+            cloudReadiness == CloudReadinessState.authenticatedRealtime) {
+          title = '云端会话已鉴权 · 实时加密同步在线';
+          subtitle = pendingOps > 0
+              ? '伴侣 $partnerName 在线 · 待同步 $pendingOps 项'
+              : '伴侣 $partnerName 在线 · 照片、红心、留言与同屏互动可实时加密同步';
+          statusIcon = Icons.cloud_done_outlined;
+          statusIconBg = widget.theme.successColor.withValues(alpha: 0.14);
+          statusIconFg = widget.theme.successColor;
+        } else {
+          title = cloudInfo.cardTitle;
+          subtitle = cloudInfo.detailText;
+          statusIcon = cloudInfo.icon;
+          statusIconBg =
+              cloudReadiness == CloudReadinessState.unconfigured
+              ? widget.theme.surfaceSecondary
+              : cloudInfo.toneColor.withValues(alpha: 0.14);
+          statusIconFg = cloudInfo.toneColor;
+        }
       } else if (liveConnected) {
         title = '已连线 $partnerName';
         subtitle = pendingOps > 0
             ? '有 $pendingOps 项待同步'
             : '局域网通道已连接 · 照片、红心与留言可自动同步';
+        statusIcon = Icons.wifi_tethering_rounded;
+        statusIconBg = widget.theme.successColor.withValues(alpha: 0.14);
+        statusIconFg = widget.theme.successColor;
       } else if (widget.store.space.transportKind == SyncTransportKind.webdav) {
         title = '网盘加密同步已就绪';
         subtitle = pendingOps > 0 ? '待同步 $pendingOps 项，点击立即同步' : '已配置加密网盘异地互传';
-      } else if (widget.store.space.transportKind == SyncTransportKind.cloud) {
-        title = '云端加密中继已就绪';
-        subtitle = pendingOps > 0 ? '待同步 $pendingOps 项，点击立即同步' : '异地实时加密同步中';
+        statusIcon = Icons.cloud_sync_outlined;
+        statusIconBg = widget.theme.accentSoft;
+        statusIconFg = widget.theme.accent;
       } else {
         title = '等待连接同一 Wi-Fi';
         subtitle = pendingOps > 0
             ? '有 $pendingOps 项待同步，两台设备连同一 Wi-Fi 后自动互传'
             : '两台设备连上同一个 Wi-Fi（或手机热点）就会自动连线同步';
+        statusIcon = Icons.wifi_find_rounded;
+        statusIconBg = widget.theme.surfaceSecondary;
+        statusIconFg = widget.theme.textSecondary;
       }
+
+      final Widget? mainCardCloudBanner = isCloudContext
+          ? _buildCloudIssueBanner(
+              authBannerKey: _isCloudPanelCurrentlyVisible
+                  ? const Key('sync_simple_cloud_auth_banner')
+                  : const Key('cloud_auth_error_banner'),
+              networkBannerKey: _isCloudPanelCurrentlyVisible
+                  ? const Key('sync_simple_cloud_network_banner')
+                  : const Key('cloud_network_error_banner'),
+              readiness: cloudReadiness,
+              diagnostics: cloudDiag,
+            )
+          : null;
 
       return OpticalSurfaceCard(
         key: const Key('sync_simple_connection_card'),
@@ -1799,22 +2647,12 @@ class _CoupleSyncCenterPageState extends State<CoupleSyncCenterPage> {
                   height: 40,
                   decoration: BoxDecoration(
                     shape: BoxShape.circle,
-                    color: (liveConnected || isBackfilling)
-                        ? widget.theme.successColor.withValues(alpha: 0.14)
-                        : widget.theme.surfaceSecondary,
+                    color: statusIconBg,
                   ),
                   child: Icon(
-                    !isPaired
-                        ? Icons.wifi_off_rounded
-                        : (isBackfilling
-                              ? Icons.sync_rounded
-                              : (liveConnected
-                                    ? Icons.wifi_tethering_rounded
-                                    : Icons.wifi_find_rounded)),
+                    statusIcon,
                     size: 20,
-                    color: (liveConnected || isBackfilling)
-                        ? widget.theme.successColor
-                        : widget.theme.textSecondary,
+                    color: statusIconFg,
                   ),
                 ),
                 const SizedBox(width: 12),
@@ -1844,6 +2682,21 @@ class _CoupleSyncCenterPageState extends State<CoupleSyncCenterPage> {
                 ),
               ],
             ),
+            if (isCloudContext) ...<Widget>[
+              const SizedBox(height: 12),
+              _buildCloudReadinessBadge(
+                badgeKey: _isCloudPanelCurrentlyVisible
+                    ? const Key('sync_simple_cloud_readiness_badge')
+                    : const Key('cloud_readiness_status_badge'),
+                readiness: cloudReadiness,
+                diagnostics: cloudDiag,
+                compact: true,
+              ),
+              if (mainCardCloudBanner != null) ...<Widget>[
+                const SizedBox(height: 8),
+                mainCardCloudBanner,
+              ],
+            ],
             if (isBackfilling && progress.totalCount > 0) ...<Widget>[
               const SizedBox(height: 12),
               ClipRRect(
@@ -3096,7 +3949,10 @@ class _CoupleSyncCenterPageState extends State<CoupleSyncCenterPage> {
     final bool hasActiveOrSavedChannel =
         widget.store.activeTransport != null ||
         widget.store.savedTransportMeta.isNotEmpty ||
-        widget.store.space.transportKind != SyncTransportKind.none;
+        widget.store.space.transportKind != SyncTransportKind.none ||
+        widget.store.cloudDiagnostics != null ||
+        _lastAttemptCloudDiagnostics != null ||
+        (_cloudIssuedRoomCode != null && _cloudIssuedRoomCode!.isNotEmpty);
 
     return OpticalSurfaceCard(
       key: const Key('sync_transport_config_card'),
@@ -4090,7 +4946,316 @@ class _CoupleSyncCenterPageState extends State<CoupleSyncCenterPage> {
     );
   }
 
+  Widget _buildCloudReadinessBadge({
+    required Key badgeKey,
+    required CloudReadinessState readiness,
+    required CloudConnectionDiagnostics? diagnostics,
+    bool compact = false,
+  }) {
+    final info = _describeCloudReadiness(
+      readiness,
+      diagnostics,
+      pendingOps: widget.store.pendingOfflineOpCount,
+    );
+    final bool backendReachable =
+        diagnostics?.backendReachable ?? widget.store.isCloudBackendReachable;
+    final bool authenticated =
+        diagnostics?.authenticated ?? widget.store.isCloudAuthenticated;
+    final bool realtimeLive =
+        diagnostics?.realtimeWebSocketLive ??
+        widget.store.isCloudRealtimeWebSocketLive;
+    final Color tone = info.toneColor;
+    final Color surfaceTint = readiness == CloudReadinessState.unconfigured
+        ? widget.theme.surfaceSecondary.withValues(alpha: 0.45)
+        : tone.withValues(alpha: 0.10);
+    final Color borderColor = readiness == CloudReadinessState.unconfigured
+        ? widget.theme.cardBorderColor
+        : tone.withValues(alpha: 0.36);
+
+    Widget buildLayerPill(String label, bool active, Color activeColor) {
+      return Container(
+        padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 3),
+        decoration: BoxDecoration(
+          color: active
+              ? activeColor.withValues(alpha: 0.14)
+              : widget.theme.surfaceSecondary.withValues(alpha: 0.55),
+          borderRadius: BorderRadius.circular(999),
+          border: Border.all(
+            color: active
+                ? activeColor.withValues(alpha: 0.35)
+                : widget.theme.cardBorderColor,
+            width: 0.5,
+          ),
+        ),
+        child: Row(
+          mainAxisSize: MainAxisSize.min,
+          children: <Widget>[
+            Icon(
+              active ? Icons.check_circle_outline_rounded : Icons.circle_outlined,
+              size: 11.5,
+              color: active ? activeColor : widget.theme.textSecondary,
+            ),
+            const SizedBox(width: 4),
+            Text(
+              label,
+              maxLines: 1,
+              overflow: TextOverflow.ellipsis,
+              style: ThemeTypography.editorialCaptionStyle(
+                color: active ? activeColor : widget.theme.textSecondary,
+                fontSize: 10.6,
+                fontWeight: active ? FontWeight.w600 : FontWeight.w500,
+              ),
+            ),
+          ],
+        ),
+      );
+    }
+
+    return Container(
+      key: badgeKey,
+      padding: EdgeInsets.all(compact ? 11 : 12),
+      decoration: BoxDecoration(
+        color: surfaceTint,
+        borderRadius: BorderRadius.circular(14),
+        border: Border.all(color: borderColor, width: 0.7),
+      ),
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: <Widget>[
+          Row(
+            crossAxisAlignment: CrossAxisAlignment.center,
+            children: <Widget>[
+              Icon(info.icon, size: 16, color: tone),
+              const SizedBox(width: 7),
+              Expanded(
+                child: Text(
+                  info.badgeLabel,
+                  maxLines: 2,
+                  overflow: TextOverflow.ellipsis,
+                  style: ThemeTypography.editorialCaptionStyle(
+                    color: tone,
+                    fontSize: 12.2,
+                    fontWeight: FontWeight.w700,
+                  ),
+                ),
+              ),
+            ],
+          ),
+          if (!compact) ...<Widget>[
+            const SizedBox(height: 5),
+            Text(
+              info.detailText,
+              style: ThemeTypography.editorialCaptionStyle(
+                color: widget.theme.textPrimary.withValues(alpha: 0.88),
+                fontSize: 11.8,
+                height: 1.45,
+              ),
+            ),
+          ],
+          const SizedBox(height: 8),
+          Wrap(
+            spacing: 6,
+            runSpacing: 6,
+            children: <Widget>[
+              buildLayerPill(
+                backendReachable ? '服务可达' : '服务未达',
+                backendReachable,
+                widget.theme.accent,
+              ),
+              buildLayerPill(
+                authenticated ? '设备已鉴权' : '设备未鉴权',
+                authenticated,
+                widget.theme.successColor,
+              ),
+              buildLayerPill(
+                realtimeLive ? '实时通道在线' : '实时通道离线',
+                realtimeLive,
+                widget.theme.successColor,
+              ),
+            ],
+          ),
+        ],
+      ),
+    );
+  }
+
+  Widget? _buildCloudIssueBanner({
+    required Key authBannerKey,
+    required Key networkBannerKey,
+    required CloudReadinessState readiness,
+    required CloudConnectionDiagnostics? diagnostics,
+  }) {
+    final info = _describeCloudReadiness(
+      readiness,
+      diagnostics,
+      pendingOps: widget.store.pendingOfflineOpCount,
+    );
+    final rawDetail = diagnostics?.lastErrorMessage?.trim() ?? '';
+
+    if (info.isAuthIssue) {
+      final Color ink = readiness ==
+              CloudReadinessState.backendReachableUnauthenticated
+          ? widget.theme.warmGoldInk
+          : widget.theme.dangerColor;
+      final String heading = switch (readiness) {
+        CloudReadinessState.backendReachableUnauthenticated =>
+          '尚未完成设备授权（非网络故障）',
+        CloudReadinessState.sessionExpired => '鉴权失败 · 云端会话已过期',
+        CloudReadinessState.deviceRevoked => '设备授权已被吊销 · 安全凭据已清除',
+        CloudReadinessState.spaceUnbound => '空间已解绑 · 云端同步已停止',
+        _ => '云端设备授权状态异常',
+      };
+      final bool showExtraDetail =
+          rawDetail.isNotEmpty &&
+          rawDetail != info.detailText &&
+          !info.detailText.contains(rawDetail);
+      return Container(
+        key: authBannerKey,
+        padding: const EdgeInsets.all(11),
+        decoration: BoxDecoration(
+          color: ink.withValues(alpha: 0.10),
+          borderRadius: BorderRadius.circular(12),
+          border: Border.all(color: ink.withValues(alpha: 0.36), width: 0.65),
+        ),
+        child: Row(
+          crossAxisAlignment: CrossAxisAlignment.start,
+          children: <Widget>[
+            Padding(
+              padding: const EdgeInsets.only(top: 1),
+              child: Icon(info.icon, size: 16, color: ink),
+            ),
+            const SizedBox(width: 8),
+            Expanded(
+              child: Column(
+                crossAxisAlignment: CrossAxisAlignment.start,
+                children: <Widget>[
+                  Text(
+                    heading,
+                    style: ThemeTypography.editorialCaptionStyle(
+                      color: ink,
+                      fontSize: 12,
+                      fontWeight: FontWeight.w700,
+                    ),
+                  ),
+                  const SizedBox(height: 2),
+                  Text(
+                    info.detailText,
+                    style: ThemeTypography.editorialCaptionStyle(
+                      color: widget.theme.textPrimary.withValues(alpha: 0.88),
+                      fontSize: 11.6,
+                      height: 1.4,
+                    ),
+                  ),
+                  if (showExtraDetail) ...<Widget>[
+                    const SizedBox(height: 3),
+                    Text(
+                      rawDetail,
+                      maxLines: 3,
+                      overflow: TextOverflow.ellipsis,
+                      style: ThemeTypography.editorialCaptionStyle(
+                        color: widget.theme.textSecondary,
+                        fontSize: 11.2,
+                      ),
+                    ),
+                  ],
+                ],
+              ),
+            ),
+          ],
+        ),
+      );
+    }
+
+    if (info.isNetworkIssue) {
+      final Color ink = widget.theme.amberInk;
+      final bool isWsDegraded =
+          readiness == CloudReadinessState.authenticatedHttpOnly;
+      final String heading = isWsDegraded
+          ? '实时通道网络波动（会话鉴权仍有效）'
+          : '网络错误 · 中继服务不可达（非登录失效）';
+      final String body = isWsDegraded
+          ? '云端会话已鉴权（支持加密上传与拉取），实时通道正在后台自动重连，同屏互动需实时通道在线。'
+          : '中继服务不可达，请检查网络或服务器地址；待传记录已安全留在本地离线队列。';
+      final bool showExtraDetail =
+          rawDetail.isNotEmpty &&
+          rawDetail != body &&
+          !body.contains(rawDetail);
+      return Container(
+        key: networkBannerKey,
+        padding: const EdgeInsets.all(11),
+        decoration: BoxDecoration(
+          color: ink.withValues(alpha: 0.11),
+          borderRadius: BorderRadius.circular(12),
+          border: Border.all(color: ink.withValues(alpha: 0.38), width: 0.65),
+        ),
+        child: Row(
+          crossAxisAlignment: CrossAxisAlignment.start,
+          children: <Widget>[
+            Padding(
+              padding: const EdgeInsets.only(top: 1),
+              child: Icon(
+                isWsDegraded
+                    ? Icons.cloud_sync_outlined
+                    : Icons.wifi_off_rounded,
+                size: 16,
+                color: ink,
+              ),
+            ),
+            const SizedBox(width: 8),
+            Expanded(
+              child: Column(
+                crossAxisAlignment: CrossAxisAlignment.start,
+                children: <Widget>[
+                  Text(
+                    heading,
+                    style: ThemeTypography.editorialCaptionStyle(
+                      color: ink,
+                      fontSize: 12,
+                      fontWeight: FontWeight.w700,
+                    ),
+                  ),
+                  const SizedBox(height: 2),
+                  Text(
+                    body,
+                    style: ThemeTypography.editorialCaptionStyle(
+                      color: widget.theme.textPrimary.withValues(alpha: 0.88),
+                      fontSize: 11.6,
+                      height: 1.4,
+                    ),
+                  ),
+                  if (showExtraDetail) ...<Widget>[
+                    const SizedBox(height: 3),
+                    Text(
+                      rawDetail,
+                      maxLines: 3,
+                      overflow: TextOverflow.ellipsis,
+                      style: ThemeTypography.editorialCaptionStyle(
+                        color: widget.theme.textSecondary,
+                        fontSize: 11.2,
+                      ),
+                    ),
+                  ],
+                ],
+              ),
+            ),
+          ],
+        ),
+      );
+    }
+
+    return null;
+  }
+
   Widget _buildCloudPanel() {
+    final CloudConnectionDiagnostics? cloudDiag = _effectiveCloudDiagnostics();
+    final CloudReadinessState cloudReadiness = _effectiveCloudReadinessState();
+    final Widget? issueBanner = _buildCloudIssueBanner(
+      authBannerKey: const Key('cloud_auth_error_banner'),
+      networkBannerKey: const Key('cloud_network_error_banner'),
+      readiness: cloudReadiness,
+      diagnostics: cloudDiag,
+    );
+
     return Column(
       crossAxisAlignment: CrossAxisAlignment.stretch,
       children: <Widget>[
@@ -4112,15 +5277,26 @@ class _CoupleSyncCenterPageState extends State<CoupleSyncCenterPage> {
               ),
               const SizedBox(height: 4),
               Text(
-                '面向已自行搭建零知识中继服务的用户；未配置时默认保持 0 请求静默，日常推荐使用局域网直连或免费网盘。',
+                '面向已自行搭建零知识中继服务的用户；仅连通服务器健康检查不会开启同步，须通过房间设备授权或有效令牌完成鉴权后才进入同步态。',
                 style: ThemeTypography.editorialCaptionStyle(
                   color: widget.theme.textSecondary,
                   fontSize: 11.8,
+                  height: 1.45,
                 ),
               ),
             ],
           ),
         ),
+        const SizedBox(height: 10),
+        _buildCloudReadinessBadge(
+          badgeKey: const Key('cloud_readiness_status_badge'),
+          readiness: cloudReadiness,
+          diagnostics: cloudDiag,
+        ),
+        if (issueBanner != null) ...<Widget>[
+          const SizedBox(height: 8),
+          issueBanner,
+        ],
         const SizedBox(height: 12),
         TextField(
           key: const Key('cloud_url_field'),
@@ -4148,7 +5324,231 @@ class _CoupleSyncCenterPageState extends State<CoupleSyncCenterPage> {
             ),
           ),
         ],
-        const SizedBox(height: 10),
+        const SizedBox(height: 14),
+        Container(
+          padding: const EdgeInsets.all(13),
+          decoration: BoxDecoration(
+            color: widget.theme.surfaceSecondary.withValues(alpha: 0.36),
+            borderRadius: BorderRadius.circular(14),
+            border: Border.all(
+              color: widget.theme.cardBorderColor,
+              width: 0.6,
+            ),
+          ),
+          child: Column(
+            crossAxisAlignment: CrossAxisAlignment.stretch,
+            children: <Widget>[
+              Text(
+                '云端房间设备授权（推荐）',
+                style: ThemeTypography.sectionHeadingStyle(
+                  color: widget.theme.textPrimary,
+                  fontSize: 13.6,
+                ),
+              ),
+              const SizedBox(height: 4),
+              Text(
+                '一台设备发起授权获取一次性 8 位云端房间码，另一台设备输入房间码加入；双方令牌均自动加密落盘并立即建立已鉴权会话。',
+                style: ThemeTypography.editorialCaptionStyle(
+                  color: widget.theme.textSecondary,
+                  fontSize: 11.4,
+                  height: 1.45,
+                ),
+              ),
+              const SizedBox(height: 10),
+              _SyncSubmitButton(
+                key: const Key('cloud_enroll_host_room_btn'),
+                theme: widget.theme,
+                label: _enrollingCloudRoom ? '正在创建云端授权房间…' : '发起云端房间授权',
+                icon: Icons.vpn_key_outlined,
+                onTap: _isChannelBusy ? null : _handleEnrollCloudHostRoom,
+              ),
+              if (_cloudIssuedRoomCode != null &&
+                  _cloudIssuedRoomCode!.isNotEmpty) ...<Widget>[
+                const SizedBox(height: 10),
+                Container(
+                  key: const Key('cloud_issued_room_code_card'),
+                  padding: const EdgeInsets.all(11),
+                  decoration: BoxDecoration(
+                    color: widget.theme.warmGoldInk.withValues(alpha: 0.10),
+                    borderRadius: BorderRadius.circular(12),
+                    border: Border.all(
+                      color: widget.theme.warmGoldInk.withValues(alpha: 0.38),
+                      width: 0.65,
+                    ),
+                  ),
+                  child: LayoutBuilder(
+                    builder: (roomCtx, roomConstraints) {
+                      final double scale = MediaQuery.textScalerOf(
+                        roomCtx,
+                      ).scale(1.0);
+                      final bool stackCopy =
+                          roomConstraints.maxWidth < 290 || scale >= 1.3;
+                      final String expiresHint =
+                          _cloudIssuedRoomExpiresAtMs > 0
+                          ? '一次性房间码 · 有效期至 ${_formatTimeHm(_cloudIssuedRoomExpiresAtMs)} · 请发给伴侣或另一设备加入'
+                          : '一次性 8 位房间码 · 请发给伴侣或你的另一台设备输入加入';
+                      final Widget codeInfo = Column(
+                        crossAxisAlignment: CrossAxisAlignment.start,
+                        children: <Widget>[
+                          Text(
+                            _cloudIssuedRoomCode!,
+                            key: const Key('cloud_issued_room_code_text'),
+                            style: ThemeTypography.monoMetaStyle(
+                              color: widget.theme.warmGoldInk,
+                              fontSize: 18,
+                              fontWeight: FontWeight.w700,
+                            ),
+                          ),
+                          const SizedBox(height: 3),
+                          Text(
+                            expiresHint,
+                            style: ThemeTypography.editorialCaptionStyle(
+                              color: widget.theme.textSecondary,
+                              fontSize: 11.2,
+                              height: 1.35,
+                            ),
+                          ),
+                        ],
+                      );
+                      final Widget copyBtn = Semantics(
+                        button: true,
+                        label: '复制云端授权房间码',
+                        child: SpringPressable(
+                          key: const Key('cloud_copy_room_code_btn'),
+                          onTap: _handleCopyIssuedCloudRoomCode,
+                          borderRadius: 10,
+                          child: Container(
+                            constraints: const BoxConstraints(
+                              minWidth: 44,
+                              minHeight: 44,
+                            ),
+                            padding: const EdgeInsets.symmetric(
+                              horizontal: 12,
+                              vertical: 8,
+                            ),
+                            alignment: Alignment.center,
+                            decoration: BoxDecoration(
+                              color: widget.theme.warmGoldInk.withValues(
+                                alpha: 0.16,
+                              ),
+                              borderRadius: BorderRadius.circular(10),
+                            ),
+                            child: Row(
+                              mainAxisSize: MainAxisSize.min,
+                              children: <Widget>[
+                                Icon(
+                                  Icons.copy_rounded,
+                                  size: 14,
+                                  color: widget.theme.warmGoldInk,
+                                ),
+                                const SizedBox(width: 5),
+                                Text(
+                                  '复制房间码',
+                                  maxLines: 1,
+                                  overflow: TextOverflow.ellipsis,
+                                  style: ThemeTypography.editorialCaptionStyle(
+                                    color: widget.theme.warmGoldInk,
+                                    fontSize: 11.8,
+                                    fontWeight: FontWeight.w600,
+                                  ),
+                                ),
+                              ],
+                            ),
+                          ),
+                        ),
+                      );
+                      if (stackCopy) {
+                        return Column(
+                          crossAxisAlignment: CrossAxisAlignment.stretch,
+                          children: <Widget>[
+                            codeInfo,
+                            const SizedBox(height: 8),
+                            copyBtn,
+                          ],
+                        );
+                      }
+                      return Row(
+                        children: <Widget>[
+                          Expanded(child: codeInfo),
+                          const SizedBox(width: 10),
+                          copyBtn,
+                        ],
+                      );
+                    },
+                  ),
+                ),
+              ],
+              const SizedBox(height: 12),
+              Row(
+                children: <Widget>[
+                  Expanded(
+                    child: _TabPill(
+                      key: const Key('cloud_join_mode_partner_btn'),
+                      theme: widget.theme,
+                      label: '伴侣设备加入',
+                      selected: _cloudJoinMode == 'partner',
+                      onTap: _isChannelBusy
+                          ? null
+                          : () => setState(() => _cloudJoinMode = 'partner'),
+                    ),
+                  ),
+                  const SizedBox(width: 6),
+                  Expanded(
+                    child: _TabPill(
+                      key: const Key('cloud_join_mode_same_device_btn'),
+                      theme: widget.theme,
+                      label: '我的另一设备',
+                      selected: _cloudJoinMode == 'same_member_device',
+                      onTap: _isChannelBusy
+                          ? null
+                          : () => setState(
+                              () => _cloudJoinMode = 'same_member_device',
+                            ),
+                    ),
+                  ),
+                ],
+              ),
+              const SizedBox(height: 8),
+              TextField(
+                key: const Key('cloud_join_room_code_field'),
+                controller: _cloudRoomCodeCtrl,
+                textCapitalization: TextCapitalization.characters,
+                autocorrect: false,
+                enableSuggestions: false,
+                onChanged: (_) => setState(() => _cloudRoomError = null),
+                style: ThemeTypography.monoMetaStyle(
+                  color: widget.theme.textPrimary,
+                  fontSize: 13.5,
+                ),
+                decoration: _compactInput(
+                  '一次性 8 位云端房间码',
+                  hintText: '例如：AB12CD34',
+                ),
+              ),
+              if (_cloudRoomError != null) ...<Widget>[
+                const SizedBox(height: 6),
+                Text(
+                  _cloudRoomError!,
+                  key: const Key('cloud_room_validation_error'),
+                  style: ThemeTypography.editorialCaptionStyle(
+                    color: widget.theme.dangerColor,
+                    fontSize: 12,
+                  ),
+                ),
+              ],
+              const SizedBox(height: 10),
+              _SyncSubmitButton(
+                key: const Key('cloud_join_room_btn'),
+                theme: widget.theme,
+                label: _joiningCloudRoom ? '正在加入云端授权房间…' : '输入房间码加入云端',
+                icon: Icons.login_rounded,
+                secondary: true,
+                onTap: _isChannelBusy ? null : _handleJoinCloudPairingRoom,
+              ),
+            ],
+          ),
+        ),
+        const SizedBox(height: 14),
         TextField(
           key: const Key('cloud_token_field'),
           controller: _cloudTokenCtrl,
@@ -4159,7 +5559,7 @@ class _CoupleSyncCenterPageState extends State<CoupleSyncCenterPage> {
             color: widget.theme.textPrimary,
             fontSize: 13,
           ),
-          decoration: _compactInput('设备会话令牌（可选，配对后自动签发）').copyWith(
+          decoration: _compactInput('手动会话令牌（高级/测试可选）').copyWith(
             suffixIcon: Semantics(
               button: true,
               label: _obscureCloudToken ? '显示设备会话令牌' : '隐藏设备会话令牌',
@@ -4177,11 +5577,21 @@ class _CoupleSyncCenterPageState extends State<CoupleSyncCenterPage> {
             ),
           ),
         ),
+        const SizedBox(height: 6),
+        Text(
+          '提示：未填写令牌且本机无已存会话时，下方按钮仅检测中继服务可达性，不会进入已连接或同步状态；日常请使用上方云端房间授权。',
+          key: const Key('cloud_token_hint_text'),
+          style: ThemeTypography.editorialCaptionStyle(
+            color: widget.theme.textSecondary,
+            fontSize: 11.3,
+            height: 1.4,
+          ),
+        ),
         const SizedBox(height: 12),
         _SyncSubmitButton(
           key: const Key('cloud_connect_submit_btn'),
           theme: widget.theme,
-          label: _connecting ? '正在连接云端通道…' : '检测安全连接并启用云端同步',
+          label: _connecting ? '正在检测并验证云端会话…' : '检测云端服务并验证会话',
           icon: Icons.bolt_rounded,
           onTap: _isChannelBusy ? null : _handleCloudConnect,
         ),

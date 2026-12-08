@@ -332,7 +332,7 @@ class _PhotoViewerPageState extends State<PhotoViewerPage>
   late final String _coViewSessionId;
   String? _applyingRemoteCoViewPhotoId;
   bool _exchangeVoiceBusy = false;
-  Completer<void>? _activeExchangeVoiceCompleter;
+  Completer<bool>? _activeExchangeVoiceCompleter;
   final ValueNotifier<Rect?> _livePhotoContentRectNotifier =
       ValueNotifier<Rect?>(null);
   final MorandiHighlightScopeController _postcardHighlightScope =
@@ -778,7 +778,7 @@ class _PhotoViewerPageState extends State<PhotoViewerPage>
     final activeVoiceCompleter = _activeExchangeVoiceCompleter;
     _activeExchangeVoiceCompleter = null;
     if (activeVoiceCompleter != null && !activeVoiceCompleter.isCompleted) {
-      activeVoiceCompleter.complete();
+      activeVoiceCompleter.complete(false);
     }
     if (_coViewingEnabled) {
       _coViewingEnabled = false;
@@ -5398,6 +5398,7 @@ class _PhotoViewerPageState extends State<PhotoViewerPage>
         final savedNote = stopRes.note!;
         _handleSavePhotoVoiceNote(photo, savedNote);
         final resolvedAlbumId = (albumId ?? '').trim();
+        String? savedOpId;
         // P1-1: 优先走 CoupleLibraryBridge.attachVoiceNoteAndSync 统一完成加密上传/离线补传队列与交换日记写入。
         if (coupleStore.onAttachVoiceNoteAndSync != null &&
             resolvedAlbumId.isNotEmpty) {
@@ -5411,7 +5412,7 @@ class _PhotoViewerPageState extends State<PhotoViewerPage>
             authorLabel: savedNote.authorLabel,
           );
         } else {
-          await coupleStore.appendExchangeDiary(
+          final diaryRes = await coupleStore.appendExchangeDiary(
             photoId: photo.id,
             albumId: albumId,
             text: '',
@@ -5419,11 +5420,19 @@ class _PhotoViewerPageState extends State<PhotoViewerPage>
             voiceDurationMs: savedNote.durationMs,
             waveformBars: savedNote.waveformBars,
           );
+          savedOpId = diaryRes.opId;
         }
         if (!mounted) return;
+        final String voiceNotice = resolveExchangeDiarySaveNotice(
+          store: coupleStore,
+          photoId: photo.id,
+          albumId: albumId,
+          opId: savedOpId,
+          isVoice: true,
+        );
         GlassToast.show(
           context,
-          '真实语音留声已贴上明信片背面',
+          voiceNotice,
           theme: theme,
           icon: Icons.graphic_eq_rounded,
         );
@@ -5487,7 +5496,7 @@ class _PhotoViewerPageState extends State<PhotoViewerPage>
     }
   }
 
-  Future<void> _handlePlayCoupleExchangeVoiceEntry({
+  Future<bool> _handlePlayCoupleExchangeVoiceEntry({
     required ExchangeDiaryEntry entry,
     required AdaptivePhotoTheme theme,
   }) async {
@@ -5502,7 +5511,7 @@ class _PhotoViewerPageState extends State<PhotoViewerPage>
           icon: Icons.graphic_eq_rounded,
         );
       }
-      return;
+      return false;
     }
 
     if (_motionState.value.isLivePlaying) {
@@ -5511,14 +5520,25 @@ class _PhotoViewerPageState extends State<PhotoViewerPage>
     final targetKey = 'photo_exchange_play_${entry.entryId}';
     // P1-1: 播放远端交换日记语音前，若本地尚未落盘则先触发桥接层下载并解密远端语音 Blob。
     final existingLocalBytes = await service.readVoiceFileBytes(fileName);
+    if (!mounted) return false;
     if ((existingLocalBytes == null || existingLocalBytes.isEmpty) &&
         widget.coupleSpaceStore?.onEnsureSyncedVoiceNoteLocal != null) {
       final cipherSha = entry.voiceCipherSha256.trim();
-      await widget.coupleSpaceStore!.onEnsureSyncedVoiceNoteLocal!(
-        voiceFileName: fileName,
-        voiceCipherSha256: cipherSha.isNotEmpty ? cipherSha : null,
-      );
-      if (!mounted) return;
+      final bool fetchedLocal =
+          await widget.coupleSpaceStore!.onEnsureSyncedVoiceNoteLocal!(
+            voiceFileName: fileName,
+            voiceCipherSha256: cipherSha.isNotEmpty ? cipherSha : null,
+          );
+      if (!mounted) return false;
+      if (!fetchedLocal) {
+        GlassToast.show(
+          context,
+          '这段远端留声音频暂未同步到本地，请确认双方已连线后重试',
+          theme: theme,
+          icon: Icons.volume_off_outlined,
+        );
+        return false;
+      }
     }
     final attachment = VoiceNoteAttachment(
       voiceFileName: fileName,
@@ -5527,6 +5547,7 @@ class _PhotoViewerPageState extends State<PhotoViewerPage>
       recordedAtMs: entry.createdAtMs,
     );
     _viewerVoiceSessionRequested = true;
+    final int baselineOutcomeSeq = service.lastPlaybackOutcome?.sequence ?? 0;
     final started = await service.play(attachment, targetKey: targetKey);
     if (!started) {
       if (mounted) {
@@ -5537,40 +5558,133 @@ class _PhotoViewerPageState extends State<PhotoViewerPage>
           icon: Icons.volume_off_outlined,
         );
       }
-      return;
+      return false;
     }
 
     final prevCompleter = _activeExchangeVoiceCompleter;
     if (prevCompleter != null && !prevCompleter.isCompleted) {
-      prevCompleter.complete();
+      prevCompleter.complete(false);
     }
-    final completer = Completer<void>();
+    final completer = Completer<bool>();
     _activeExchangeVoiceCompleter = completer;
+
+    int maxObservedPositionMs = 0;
+    int effectiveDurationMs = math.max(0, entry.voiceDurationMs);
+    bool listenedQualified = false;
+    bool terminatedWithError = false;
     Timer? guardTimer;
-    void onPlaybackUpdate() {
-      final pb = service.playbackStateNotifier.value;
-      if (!mounted ||
-          !pb.isPlaying ||
-          pb.activeTargetKey != targetKey ||
-          pb.playingFileName != fileName) {
-        if (!completer.isCompleted) {
-          completer.complete();
-        }
+
+    int currentThresholdMs() =>
+        computeExchangeVoiceListenedThresholdMs(effectiveDurationMs);
+
+    void completeOnce(bool qualified) {
+      if (!completer.isCompleted) {
+        completer.complete(qualified);
       }
     }
 
+    bool matchesThisSessionOutcome(VoicePlaybackOutcome? outcome) {
+      if (outcome == null || outcome.sequence <= baselineOutcomeSeq) {
+        return false;
+      }
+      final String? outcomeTarget = outcome.activeTargetKey?.trim();
+      if (outcomeTarget != null &&
+          outcomeTarget.isNotEmpty &&
+          outcomeTarget != targetKey) {
+        return false;
+      }
+      final String? outcomeFile = outcome.voiceFileName?.trim();
+      if (outcomeFile != null &&
+          outcomeFile.isNotEmpty &&
+          outcomeFile != fileName) {
+        return false;
+      }
+      return true;
+    }
+
+    void consumeOutcomeIfMatched() {
+      if (completer.isCompleted) return;
+      final outcome = service.lastPlaybackOutcomeNotifier.value;
+      if (!matchesThisSessionOutcome(outcome)) return;
+      final VoicePlaybackOutcome matched = outcome!;
+      if (matched.durationMs > 0) {
+        effectiveDurationMs = matched.durationMs;
+      }
+      if (matched.positionMs > maxObservedPositionMs) {
+        maxObservedPositionMs = matched.positionMs;
+      }
+      switch (matched.kind) {
+        case VoicePlaybackTerminalKind.error:
+          terminatedWithError = true;
+          listenedQualified = false;
+          if (mounted) {
+            GlassToast.show(
+              context,
+              '语音播放异常，请稍后重试',
+              theme: theme,
+              icon: Icons.volume_off_outlined,
+            );
+          }
+          completeOnce(false);
+          break;
+        case VoicePlaybackTerminalKind.completed:
+          if (!terminatedWithError &&
+              (matched.errorCode == null || matched.errorCode!.isEmpty)) {
+            listenedQualified = true;
+          }
+          completeOnce(!terminatedWithError && listenedQualified);
+          break;
+        case VoicePlaybackTerminalKind.stopped:
+          if (!terminatedWithError &&
+              maxObservedPositionMs >= currentThresholdMs()) {
+            listenedQualified = true;
+          }
+          completeOnce(!terminatedWithError && listenedQualified);
+          break;
+        case VoicePlaybackTerminalKind.none:
+          break;
+      }
+    }
+
+    void onPlaybackUpdate() {
+      if (completer.isCompleted) return;
+      consumeOutcomeIfMatched();
+      if (completer.isCompleted) return;
+
+      final pb = service.playbackStateNotifier.value;
+      final bool isSameSession =
+          pb.activeTargetKey == targetKey && pb.playingFileName == fileName;
+      if (isSameSession) {
+        if (pb.durationMs > 0) {
+          effectiveDurationMs = pb.durationMs;
+        }
+        if (pb.positionMs > maxObservedPositionMs) {
+          maxObservedPositionMs = pb.positionMs;
+        }
+        if (!terminatedWithError &&
+            maxObservedPositionMs >= currentThresholdMs()) {
+          listenedQualified = true;
+        }
+      }
+      if (!mounted || !pb.isPlaying || !isSameSession) {
+        completeOnce(!terminatedWithError && listenedQualified);
+      }
+    }
+
+    service.lastPlaybackOutcomeNotifier.addListener(consumeOutcomeIfMatched);
     service.playbackStateNotifier.addListener(onPlaybackUpdate);
     final timeoutMs = math.max(2500, entry.voiceDurationMs + 2500);
     guardTimer = Timer(Duration(milliseconds: timeoutMs), () {
-      if (!completer.isCompleted) {
-        completer.complete();
-      }
+      completeOnce(!terminatedWithError && listenedQualified);
     });
     onPlaybackUpdate();
     try {
-      await completer.future;
+      return await completer.future;
     } finally {
       guardTimer.cancel();
+      service.lastPlaybackOutcomeNotifier.removeListener(
+        consumeOutcomeIfMatched,
+      );
       service.playbackStateNotifier.removeListener(onPlaybackUpdate);
       if (identical(_activeExchangeVoiceCompleter, completer)) {
         _activeExchangeVoiceCompleter = null;
