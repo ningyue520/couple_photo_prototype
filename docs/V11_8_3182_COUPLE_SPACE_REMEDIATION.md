@@ -13,6 +13,6 @@ The reviewed candidate is `f93d2c4`, imported from the supplied 3182 review bund
 
 Both MuMu guests currently expose 10.0.2.15 on separate NATs. The installed candidate is 11.8.0 with Android versionCode 3182. Clipboard pairing can establish the relationship, but the earlier run did not establish an authenticated LAN session or receive an original photo. The patched checkout has not been installed.
 
-The checkout declares 11.8.0+1182. For an in-place upgrade from versionCode 3182, use an effective versionCode greater than 3182 and the matching signing identity. Verify the actual signed artifact, since an Android build can override the checkout version.
+The checkout declares 11.8.0+3183. The highest versionCode in the archived V11 APKs and on both MuMu instances was 3182. Verify that the signed candidate keeps versionCode 3183 or higher and uses the existing signing identity, then check that an in-place upgrade retains albums and the paired space. Android builds can override the checkout version.
 
 On two devices with mutually reachable addresses on the same network, verify pairing, interactive sync, receipt of an original photo and whisper, and recovery from backgrounding or Wi-Fi loss. Unbind and pair with a different test account, then verify former albums stay local until explicitly shared.

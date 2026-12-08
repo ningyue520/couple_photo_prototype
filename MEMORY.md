@@ -15,3 +15,4 @@
 - Persist interaction cleanup with the album deletion. Acknowledge it only after saving the interaction snapshot, and defer cleanup while another photo still references the same private path.
 
 - Keep former shared albums private after unbinding and require explicit per-album sharing in the next relationship. Queued edits are scoped to their original space, while network work must also revalidate its transport and relevant album visibility. Report local preparation separately from remote delivery.
+- Select the Android versionCode using the highest installed or archived artifact in the upgrade path. A build-number override can differ from pubspec.yaml. Check the signed artifact before testing an in-place upgrade.
