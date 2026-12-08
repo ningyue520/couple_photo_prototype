@@ -44,6 +44,7 @@ class CoupleSyncCenterPage extends StatefulWidget {
     this.embedded = false,
     this.coupleLibraryBridge,
     this.onConnectLan,
+    this.onConnectLanWithCandidates,
     this.onConnectWebDav,
     this.onConnectCloud,
     this.onOpenPairingHub,
@@ -58,6 +59,12 @@ class CoupleSyncCenterPage extends StatefulWidget {
   final bool embedded;
   final CoupleLibraryBridge? coupleLibraryBridge;
   final Future<bool> Function(String host, int port)? onConnectLan;
+  final Future<bool> Function(
+    String host,
+    int port,
+    List<String> candidateHosts,
+  )?
+  onConnectLanWithCandidates;
   final Future<bool> Function(SyncTransportConfig config)? onConnectWebDav;
   final Future<bool> Function(SyncTransportConfig config)? onConnectCloud;
   final VoidCallback? onOpenPairingHub;
@@ -106,6 +113,7 @@ class _CoupleSyncCenterPageState extends State<CoupleSyncCenterPage> {
   int _localLanPort = 0;
   bool _localLanServerRunning = false;
   String _localLanGateway = '';
+  List<String> _localLanCandidateIps = const <String>[];
   bool _isLikelyEmulatorNat = false;
   late bool _wasPaired;
   int _opSeq = 0;
@@ -314,12 +322,22 @@ class _CoupleSyncCenterPageState extends State<CoupleSyncCenterPage> {
       if (isPaired && resolvedPort <= 0 && widget.localLanPortHint >= 1024) {
         resolvedPort = widget.localLanPortHint;
       }
+      final candidateIps = <String>[
+        for (final ip in info.allLanIps)
+          if (LanAddressGuard.isAllowedLanAddress(ip)) ip,
+      ];
+      if (resolvedHost.isNotEmpty &&
+          LanAddressGuard.isAllowedLanAddress(resolvedHost) &&
+          !candidateIps.contains(resolvedHost)) {
+        candidateIps.insert(0, resolvedHost);
+      }
       if (!mounted) return;
       setState(() {
         _localLanHost = resolvedHost;
         _localLanPort = resolvedPort;
         _localLanServerRunning = running;
         _localLanGateway = resolvedGateway;
+        _localLanCandidateIps = List<String>.unmodifiable(candidateIps);
         _isLikelyEmulatorNat = emulatorNat;
       });
     } catch (_) {
@@ -425,6 +443,7 @@ class _CoupleSyncCenterPageState extends State<CoupleSyncCenterPage> {
   ({
     String host,
     int port,
+    List<String> candidateHosts,
     bool blockedByExclusiveLock,
     String? blockedReason,
   })?
@@ -434,7 +453,7 @@ class _CoupleSyncCenterPageState extends State<CoupleSyncCenterPage> {
     final String currentSpaceId = widget.store.space.spaceId.trim();
     final bool isPaired = widget.store.isPaired;
 
-    // 1. 标准 lan://host:port/<spaceId> 格式（强验私网白名单与 spaceId 排他锁）
+    // 1. 标准 lan://host:port/<spaceId>[?hs=ip1,ip2] 格式（强验私网白名单与 spaceId 排他锁）
     if (trimmed.toLowerCase().startsWith('lan://')) {
       final uri = Uri.tryParse(trimmed);
       final String host = uri?.host.trim() ?? '';
@@ -452,6 +471,7 @@ class _CoupleSyncCenterPageState extends State<CoupleSyncCenterPage> {
             return (
               host: '',
               port: 0,
+              candidateHosts: const <String>[],
               blockedByExclusiveLock: true,
               blockedReason: '该面对面连接码缺少双人空间标识，为守护当前绑定安全已拒绝连接',
             );
@@ -460,14 +480,28 @@ class _CoupleSyncCenterPageState extends State<CoupleSyncCenterPage> {
             return (
               host: '',
               port: 0,
+              candidateHosts: const <String>[],
               blockedByExclusiveLock: true,
               blockedReason: '该连接码属于其他双人空间，已触发 1v1 排他绑定保护拦截',
             );
           }
         }
+        final candidates = <String>[host];
+        final rawHs = uri.queryParameters['hs']?.trim() ?? '';
+        if (rawHs.isNotEmpty) {
+          for (final item in rawHs.split(',')) {
+            final ip = item.trim();
+            if (ip.isNotEmpty &&
+                !candidates.contains(ip) &&
+                LanAddressGuard.isAllowedLanAddress(ip)) {
+              candidates.add(ip);
+            }
+          }
+        }
         return (
           host: host,
           port: uri.port,
+          candidateHosts: List<String>.unmodifiable(candidates),
           blockedByExclusiveLock: false,
           blockedReason: null,
         );
@@ -482,17 +516,17 @@ class _CoupleSyncCenterPageState extends State<CoupleSyncCenterPage> {
         return (
           host: '',
           port: 0,
+          candidateHosts: const <String>[],
           blockedByExclusiveLock: true,
           blockedReason: '当前已处于双人绑定中，无法扫描加入其他空间的火漆邀请码',
         );
       }
-      final String host = invite.lanHost.trim();
-      if (invite.hasLanEndpoint &&
-          isPaired &&
-          LanAddressGuard.isAllowedLanAddress(host)) {
+      final allHosts = invite.allCandidateHosts;
+      if (invite.hasLanEndpoint && isPaired && allHosts.isNotEmpty) {
         return (
-          host: host,
+          host: allHosts.first,
           port: invite.lanPort,
+          candidateHosts: allHosts,
           blockedByExclusiveLock: false,
           blockedReason: null,
         );
@@ -506,6 +540,7 @@ class _CoupleSyncCenterPageState extends State<CoupleSyncCenterPage> {
         return (
           host: '',
           port: 0,
+          candidateHosts: const <String>[],
           blockedByExclusiveLock: true,
           blockedReason: '当前已处于双人绑定中，无法导入其他空间的设备授权码',
         );
@@ -519,6 +554,7 @@ class _CoupleSyncCenterPageState extends State<CoupleSyncCenterPage> {
         return (
           host: host,
           port: devAuth.lanPort,
+          candidateHosts: <String>[host],
           blockedByExclusiveLock: false,
           blockedReason: null,
         );
@@ -532,19 +568,20 @@ class _CoupleSyncCenterPageState extends State<CoupleSyncCenterPage> {
         return (
           host: '',
           port: 0,
+          candidateHosts: const <String>[],
           blockedByExclusiveLock: true,
           blockedReason: '该回执码不属于当前绑定的双人空间，已拒绝局域网连接',
         );
       }
-      final String host = receipt.lanHost.trim();
-      if (host.isNotEmpty &&
+      final allHosts = receipt.allCandidateHosts;
+      if (allHosts.isNotEmpty &&
           receipt.lanPort >= 1024 &&
           receipt.lanPort <= 65535 &&
-          isPaired &&
-          LanAddressGuard.isAllowedLanAddress(host)) {
+          isPaired) {
         return (
-          host: host,
+          host: allHosts.first,
           port: receipt.lanPort,
+          candidateHosts: allHosts,
           blockedByExclusiveLock: false,
           blockedReason: null,
         );
@@ -565,6 +602,7 @@ class _CoupleSyncCenterPageState extends State<CoupleSyncCenterPage> {
           return (
             host: '',
             port: 0,
+            candidateHosts: const <String>[],
             blockedByExclusiveLock: true,
             blockedReason: '已配对状态下请扫描携带当前空间标识的伴侣直连二维码，已拒绝未验证空间的裸地址覆盖',
           );
@@ -572,6 +610,7 @@ class _CoupleSyncCenterPageState extends State<CoupleSyncCenterPage> {
         return (
           host: candidateHost,
           port: candidatePort,
+          candidateHosts: <String>[candidateHost],
           blockedByExclusiveLock: false,
           blockedReason: null,
         );
@@ -636,6 +675,9 @@ class _CoupleSyncCenterPageState extends State<CoupleSyncCenterPage> {
         theme: widget.theme,
         store: widget.store,
         onManageCurrentBinding: widget.onOpenPairingHub,
+        onResetOrphanLock: () async {
+          await widget.store.forceResetOrphanBindingLock();
+        },
       );
       return;
     }
@@ -644,7 +686,11 @@ class _CoupleSyncCenterPageState extends State<CoupleSyncCenterPage> {
       _lanPortCtrl.text = '${parsed.port}';
       _lanError = null;
     });
-    await _handleLanConnect(hostOverride: parsed.host, portOverride: parsed.port);
+    await _handleLanConnect(
+      hostOverride: parsed.host,
+      portOverride: parsed.port,
+      candidateHosts: parsed.candidateHosts,
+    );
   }
 
   @override
@@ -722,6 +768,7 @@ class _CoupleSyncCenterPageState extends State<CoupleSyncCenterPage> {
   Future<void> _handleLanConnect({
     String? hostOverride,
     int? portOverride,
+    List<String>? candidateHosts,
   }) async {
     if (_isChannelBusy) return;
     final host = (hostOverride ?? _lanHostCtrl.text).trim();
@@ -755,58 +802,144 @@ class _CoupleSyncCenterPageState extends State<CoupleSyncCenterPage> {
       return;
     }
 
+    final hostsToTry = <String>[host];
+    if (candidateHosts != null) {
+      for (final raw in candidateHosts) {
+        final ip = raw.trim();
+        if (ip.isNotEmpty &&
+            !hostsToTry.contains(ip) &&
+            LanAddressGuard.isAllowedLanAddress(ip)) {
+          hostsToTry.add(ip);
+        }
+      }
+    }
+
     final int seq = ++_opSeq;
     setState(() => _connecting = true);
     unawaited(HapticsService.instance.trigger(HapticCue.magneticSnap));
     LanRealtimeTransport? createdTransport;
     try {
       bool ok = false;
-      if (widget.onConnectLan != null) {
-        ok = await widget.onConnectLan!(host, port).timeout(_lanOpTimeout);
-      } else {
-        await widget.store
-            .disconnectTransport(
-              disposeTransport: true,
-              preserveSavedTransportKind: true,
-            )
+      String matchedHost = host;
+      if (widget.onConnectLanWithCandidates != null) {
+        final res = await widget
+            .onConnectLanWithCandidates!(hostsToTry.first, port, hostsToTry)
             .timeout(_lanOpTimeout);
-        if (!mounted || seq != _opSeq) return;
-        createdTransport = LanRealtimeTransport.live();
-        _inFlightCreatedTransport = createdTransport;
-        ok = await widget.store
+        if (res) {
+          ok = true;
+          matchedHost = hostsToTry.first;
+        }
+      } else if (widget.onConnectLan != null) {
+        for (final candidate in hostsToTry) {
+          if (!mounted || seq != _opSeq) return;
+          final res = await widget.onConnectLan!(
+            candidate,
+            port,
+          ).timeout(_lanOpTimeout);
+          if (res) {
+            ok = true;
+            matchedHost = candidate;
+            if (widget.store.hasLiveConnectedPeer) break;
+          }
+        }
+      } else {
+        // P2-3: 优先复用既有 LanRealtimeTransport，避免拆掉已有本机监听端口。
+        final active = widget.store.activeTransport;
+        LanRealtimeTransport targetTransport;
+        if (active is LanRealtimeTransport) {
+          targetTransport = active;
+        } else {
+          await widget.store
+              .disconnectTransport(
+                disposeTransport: true,
+                preserveSavedTransportKind: true,
+              )
+              .timeout(_lanOpTimeout);
+          if (!mounted || seq != _opSeq) return;
+          createdTransport = LanRealtimeTransport.live();
+          _inFlightCreatedTransport = createdTransport;
+          targetTransport = createdTransport;
+        }
+        // R2-P0-APP-02: 单次 connectTransport 完整透传 lanCandidateHosts，交由传输层内部顺序探测 + 热点网关兜底。
+        final res = await widget.store
             .connectTransport(
-              createdTransport,
+              targetTransport,
               configOverride: SyncTransportConfig(
                 spaceId: widget.store.space.spaceId,
                 memberId: widget.store.myMemberId,
                 deviceId: widget.store.myDeviceId,
-                lanHost: host,
+                lanHost: hostsToTry.first,
                 lanPort: port,
+                lanCandidateHosts: hostsToTry,
                 bandwidthPolicy: widget.store.space.bandwidthPolicy,
               ),
             )
             .timeout(_lanOpTimeout);
-        if (identical(_inFlightCreatedTransport, createdTransport)) {
-          _inFlightCreatedTransport = null;
+        if (res) {
+          ok = true;
+          matchedHost = hostsToTry.first;
         }
-        if (!ok || seq != _opSeq) {
-          unawaited(createdTransport.dispose().catchError((Object _) {}));
+        if (createdTransport != null) {
+          if (identical(_inFlightCreatedTransport, createdTransport)) {
+            _inFlightCreatedTransport = null;
+          }
+          if (!ok || seq != _opSeq) {
+            unawaited(createdTransport.dispose().catchError((Object _) {}));
+          }
         }
       }
       if (!mounted || seq != _opSeq) return;
-      if (ok) {
+
+      // P0-3 核心修复：只有真实连上对端（hasLiveConnectedPeer == true）才报“直连已建立”并落盘 endpoint + 触发首次回填！
+      final bool liveConnected = ok && widget.store.hasLiveConnectedPeer;
+      final String? diagnostic = widget.store.lastTransportDiagnosticMessage;
+      unawaited(_refreshLocalLanAddress());
+      if (liveConnected) {
+        _lanHostCtrl.text = matchedHost;
         _mergeAndRememberTransportMeta(<String, dynamic>{
-          'lanHost': host,
+          'lanHost': matchedHost,
           'lanPort': port,
+          if (hostsToTry.isNotEmpty) 'lanCandidateHosts': hostsToTry,
         });
-        unawaited(_refreshLocalLanAddress());
+        setState(() => _lanError = null);
+        if (widget.coupleLibraryBridge != null) {
+          unawaited(
+            widget.coupleLibraryBridge!
+                .triggerInitialBackfillIfNeeded()
+                .catchError((Object _) {}),
+          );
+        } else {
+          widget.store.onRequestBackfill?.call();
+        }
+        GlassToast.show(
+          context,
+          '面对面加密直连已建立，正在自动同步相册',
+          theme: widget.theme,
+          icon: Icons.wifi_tethering_rounded,
+        );
+      } else if (ok) {
+        final msg = (diagnostic != null && diagnostic.isNotEmpty)
+            ? diagnostic
+            : '本机已开启等待连线，尚未连上对方（请确认双方在同一热点/Wi-Fi 或检查系统时间）';
+        setState(() => _lanError = msg);
+        GlassToast.show(
+          context,
+          msg,
+          theme: widget.theme,
+          icon: Icons.wifi_find_rounded,
+        );
+      } else {
+        final msg = (diagnostic != null && diagnostic.isNotEmpty)
+            ? diagnostic
+            : '暂未连上伴侣设备，请确认双方在同一 Wi-Fi 或个人热点下并检查系统时间';
+        setState(() => _lanError = msg);
+        GlassToast.show(
+          context,
+          msg,
+          theme: widget.theme,
+          icon: Icons.wifi_off_rounded,
+        );
       }
-      GlassToast.show(
-        context,
-        ok ? '面对面加密直连已建立' : '暂未连上伴侣设备，请确认双方在同一 Wi-Fi 或热点下',
-        theme: widget.theme,
-        icon: ok ? Icons.wifi_tethering_rounded : Icons.wifi_off_rounded,
-      );
     } on TimeoutException {
       if (createdTransport != null) {
         if (identical(_inFlightCreatedTransport, createdTransport)) {
@@ -815,9 +948,11 @@ class _CoupleSyncCenterPageState extends State<CoupleSyncCenterPage> {
         unawaited(createdTransport.dispose().catchError((Object _) {}));
       }
       if (!mounted || seq != _opSeq) return;
+      const timeoutMsg = '面对面直连超时，请开启同一热点或 Wi-Fi 后重试';
+      setState(() => _lanError = timeoutMsg);
       GlassToast.show(
         context,
-        '面对面直连超时，请开启同一热点或 Wi-Fi 后重试',
+        timeoutMsg,
         theme: widget.theme,
         icon: Icons.schedule_rounded,
       );
@@ -829,9 +964,14 @@ class _CoupleSyncCenterPageState extends State<CoupleSyncCenterPage> {
         unawaited(createdTransport.dispose().catchError((Object _) {}));
       }
       if (!mounted || seq != _opSeq) return;
+      final diag = widget.store.lastTransportDiagnosticMessage;
+      final errMsg = (diag != null && diag.isNotEmpty)
+          ? diag
+          : '面对面连接出现异常，请确认双方在同一 Wi-Fi 或热点后重试';
+      setState(() => _lanError = errMsg);
       GlassToast.show(
         context,
-        '面对面连接出现异常，请确认双方在同一 Wi-Fi 后重试',
+        errMsg,
         theme: widget.theme,
         icon: Icons.error_outline_rounded,
       );
@@ -3080,8 +3220,14 @@ class _CoupleSyncCenterPageState extends State<CoupleSyncCenterPage> {
     final String localLanEndpoint = hasLiveLocalLanEndpoint
         ? '$_localLanHost:$_localLanPort'
         : '';
+    final List<String> extraLocalHosts = _localLanCandidateIps
+        .where((ip) => ip != _localLanHost)
+        .take(3)
+        .toList(growable: false);
     final String localLanQrData = hasLiveLocalLanEndpoint
-        ? 'lan://$_localLanHost:$_localLanPort/${widget.store.space.spaceId}'
+        ? (extraLocalHosts.isNotEmpty
+              ? 'lan://$_localLanHost:$_localLanPort/${widget.store.space.spaceId}?hs=${extraLocalHosts.join(",")}'
+              : 'lan://$_localLanHost:$_localLanPort/${widget.store.space.spaceId}')
         : '';
     final bool showEmulatorTip =
         kDebugMode &&

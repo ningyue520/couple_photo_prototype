@@ -138,6 +138,7 @@ class _CouplePhotoAppState extends State<CouplePhotoApp>
   late final bool _ownsCoupleSpaceStore;
   late Future<void> _initFuture;
   Future<void>? _vaultReconcileFuture;
+  Future<void>? _coupleSpaceLoadFuture;
   Timer? _maintenanceTimer;
   Timer? _widgetSyncDebounceTimer;
   StreamSubscription<Object?>? _launchIntentSub;
@@ -198,6 +199,10 @@ class _CouplePhotoAppState extends State<CouplePhotoApp>
       interactionStore: _interactionStore,
       ritualsStore: _ritualsStore,
     );
+    _interactionStore.externalReferencedVoiceFileNamesProvider = () => <String>{
+      ..._ritualsStore.allCapsuleVoiceFileNames,
+      ..._coupleSpaceStore.allReferencedExchangeVoiceFileNames,
+    };
     _vaultStore.attachStores(
       libraryStore: _libraryStore,
       interactionStore: _interactionStore,
@@ -356,33 +361,32 @@ class _CouplePhotoAppState extends State<CouplePhotoApp>
     _lastSyncedLibraryRevision = _libraryStore.libraryRevision;
     _lastSyncedPreferencesRevision = _libraryStore.preferencesRevision;
     _storesLoaded = true;
-    unawaited(
-      _coupleSpaceStore
-          .load()
-          .then<void>((_) {
-            if (_disposed || _isStorageFrozen) return;
-            final DeviceFormFactor actualFormFactor =
-                AppWindowSpec.detectTabletFromDispatcher()
-                    ? DeviceFormFactor.tablet
-                    : DeviceFormFactor.phone;
+    _coupleSpaceLoadFuture = _coupleSpaceStore
+        .load()
+        .then<void>((_) {
+          if (_disposed || _isStorageFrozen) return;
+          final DeviceFormFactor actualFormFactor =
+              AppWindowSpec.detectTabletFromDispatcher()
+                  ? DeviceFormFactor.tablet
+                  : DeviceFormFactor.phone;
+          unawaited(
+            _coupleSpaceStore
+                .normalizeLocalDeviceFormFactor(
+                  actualFormFactor: actualFormFactor,
+                )
+                .catchError((Object _) => false),
+          );
+          if (_coupleSpaceStore.isPaired &&
+              _coupleSpaceStore.activeTransport == null) {
             unawaited(
               _coupleSpaceStore
-                  .normalizeLocalDeviceFormFactor(
-                    actualFormFactor: actualFormFactor,
-                  )
+                  .autoReconnectFromSavedMeta(_syncTransportFactories)
                   .catchError((Object _) => false),
             );
-            if (_coupleSpaceStore.isPaired &&
-                _coupleSpaceStore.activeTransport == null) {
-              unawaited(
-                _coupleSpaceStore
-                    .autoReconnectFromSavedMeta(_syncTransportFactories)
-                    .catchError((Object _) => false),
-              );
-            }
-          })
-          .catchError((Object _) {}),
-    );
+          }
+        })
+        .catchError((Object _) {});
+    unawaited(_coupleSpaceLoadFuture);
     // 将桌面小组件快照同步与原生冷启动意图拉取推迟至首帧渲染完成后执行，避免与首页首帧构建争抢主线程与 Binder。
     WidgetsBinding.instance.addPostFrameCallback((_) {
       if (_disposed || _isStorageFrozen) return;
@@ -429,11 +433,18 @@ class _CouplePhotoAppState extends State<CouplePhotoApp>
     }
     _maintenanceRunning = true;
     try {
-      // 0. 严格等待暗室冷启未完成迁移事务对账收尾，避免维护清理与暗室回滚并发竞态。
+      // 0. 严格等待暗室冷启未完成迁移事务对账与双人空间状态快照装载收尾，
+      // 避免维护清理与暗室回滚并发竞态或双人空间尚未就绪时误删远端照互动与交换日记语音。
       final reconcile = _vaultReconcileFuture;
       if (reconcile != null) {
         try {
           await reconcile;
+        } catch (_) {}
+      }
+      final coupleLoad = _coupleSpaceLoadFuture;
+      if (coupleLoad != null) {
+        try {
+          await coupleLoad;
         } catch (_) {}
       }
       if (!mounted || _disposed || _isStorageFrozen) return;
@@ -457,30 +468,37 @@ class _CouplePhotoAppState extends State<CouplePhotoApp>
 
       if (!mounted || _disposed || _isStorageFrozen) return;
 
-      // 3. 延迟孤儿互动对账（合并公开相册、回收站与双人同步引擎照片及别名白名单，防止远端照互动被误清）。
-      try {
-        final validPhotoIds = <String>{
-          ..._libraryStore.collectAllValidPhotoIds(),
-        };
-        for (final record in _coupleSpaceStore.mergeEngine.photos.values) {
-          validPhotoIds.add(record.photoId);
-          validPhotoIds.addAll(record.aliasPhotoIds);
-        }
-        await _interactionStore.reconcileOrphans(validPhotoIds);
-      } catch (_) {}
+      // 3 & 3.5 仅在双人空间快照已完整装载且未失败时执行破坏性孤儿互动与孤儿语音 GC，
+      // 防止加载失败或未就绪导致 mergeEngine 与交换日记语音白名单为空而误删数据。
+      final bool coupleWhiteListTrusted =
+          _coupleSpaceStore.isLoaded && !_coupleSpaceStore.loadFailed;
+      if (coupleWhiteListTrusted) {
+        // 3. 延迟孤儿互动对账（合并公开相册、回收站与双人同步引擎照片及别名白名单，防止远端照互动被误清）。
+        try {
+          final validPhotoIds = <String>{
+            ..._libraryStore.collectAllValidPhotoIds(),
+          };
+          for (final record in _coupleSpaceStore.mergeEngine.photos.values) {
+            validPhotoIds.add(record.photoId);
+            validPhotoIds.addAll(record.aliasPhotoIds);
+          }
+          await _interactionStore.reconcileOrphans(validPhotoIds);
+        } catch (_) {}
 
-      if (!mounted || _disposed || _isStorageFrozen) return;
+        if (!mounted || _disposed || _isStorageFrozen) return;
 
-      // 3.5 孤儿离线语音文件清理（合并公开照片留声与时光胶囊伴信语音引用白名单）。
-      try {
-        final referencedVoiceFiles = <String>{
-          ..._interactionStore.allVoiceFileNames,
-          ..._ritualsStore.allCapsuleVoiceFileNames,
-        };
-        await VoiceNoteService.instance.pruneOrphanVoiceFiles(
-          referencedVoiceFiles,
-        );
-      } catch (_) {}
+        // 3.5 孤儿离线语音文件清理（合并公开照片留声、时光胶囊伴信与双人交换日记全部语音引用白名单）。
+        try {
+          final referencedVoiceFiles = <String>{
+            ..._interactionStore.allVoiceFileNames,
+            ..._ritualsStore.allCapsuleVoiceFileNames,
+            ..._coupleSpaceStore.allReferencedExchangeVoiceFileNames,
+          };
+          await VoiceNoteService.instance.pruneOrphanVoiceFiles(
+            referencedVoiceFiles,
+          );
+        } catch (_) {}
+      }
 
       if (!mounted || _disposed || _isStorageFrozen) return;
 
@@ -688,9 +706,15 @@ class _CouplePhotoAppState extends State<CouplePhotoApp>
             );
           } else {
             unawaited(
-              _coupleSpaceStore.syncNow().catchError(
-                (Object _) => const CoupleSyncRunSummary(executed: false),
-              ),
+              _coupleSpaceStore
+                  .ensureLanListeningOrRescan()
+                  .catchError((Object _) => false)
+                  .then((_) async {
+                    if (_disposed || !_coupleSpaceStore.isPaired) return;
+                    await _coupleSpaceStore.syncNow().catchError(
+                      (Object _) => const CoupleSyncRunSummary(executed: false),
+                    );
+                  }),
             );
           }
         }
@@ -722,6 +746,7 @@ class _CouplePhotoAppState extends State<CouplePhotoApp>
     _widgetSyncDebounceTimer = null;
     _libraryStore.removeListener(_onLibraryChangedForWidgetSync);
     _ritualsStore.setHiddenPhotoIdsProvider(null);
+    _interactionStore.externalReferencedVoiceFileNamesProvider = null;
     WidgetsBinding.instance.removeObserver(this);
     _coupleLibraryBridge?.dispose();
     _coupleLibraryBridge = null;

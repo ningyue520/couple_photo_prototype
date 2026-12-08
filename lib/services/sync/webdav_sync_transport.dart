@@ -450,8 +450,8 @@ abstract final class WebDavPathSpec {
       return lower;
     }
     if (tier == SyncBlobTier.voiceNote &&
-        LanAddressGuard.isValidVoiceBlobKey(trimmed)) {
-      return SyncCryptoHelper.sha256Hex(trimmed);
+        LanAddressGuard.isValidVoiceBlobKey(lower)) {
+      return SyncCryptoHelper.sha256Hex(lower);
     }
     throw const FormatException('Unsafe WebDAV blob sha256 rejected');
   }
@@ -820,17 +820,20 @@ class WebDavSyncTransport
       return false;
     }
     try {
-      final raw = await _channel.invokeMapMethod<Object?, Object?>(
-        'webDavPutEncrypted',
-        <String, Object?>{
-          'spaceId': _config!.spaceId,
-          'kind': 'unbind_tombstone',
-          'memberId': initiatorMemberId.trim(),
-          'cursor': 'unbind_tombstone',
-          'relativePath': WebDavPathSpec.unbindTombstoneFileName,
-          'encryptedBytes': tombstonePayload,
-        },
-      );
+      final raw = await _channel
+          .invokeMapMethod<Object?, Object?>(
+            'webDavPutEncrypted',
+            <String, Object?>{
+              'spaceId': _config!.spaceId,
+              'kind': 'unbind_tombstone',
+              'memberId': initiatorMemberId.trim(),
+              'cursor': 'unbind_tombstone',
+              'relativePath': WebDavPathSpec.unbindTombstoneFileName,
+              'ensureDirs': true,
+              'encryptedBytes': tombstonePayload,
+            },
+          )
+          .timeout(const Duration(seconds: 5));
       final ok = _davBool(raw?['ok']);
       final sent = _asInt(raw?['bytesSent'], fallback: tombstonePayload.length);
       if (ok && sent > 0) {
@@ -841,9 +844,13 @@ class WebDavSyncTransport
         );
       }
       return ok;
+    } on TimeoutException {
+      return false;
     } on MissingPluginException {
       return false;
     } on PlatformException {
+      return false;
+    } catch (_) {
       return false;
     }
   }

@@ -1,4 +1,5 @@
 import 'dart:io';
+import 'dart:math' as math;
 
 import 'package:couple_photo_prototype/models/album_model.dart';
 import 'package:couple_photo_prototype/models/couple_space_model.dart';
@@ -965,6 +966,250 @@ void main() {
         });
         expect(errors, isEmpty, reason: '主题 ${pack.label} 渲染异常: $errors');
       }
+    });
+  });
+
+  group('4. 照片区域自适应毛玻璃（亮图/暗图/复杂纹理/WCAG 对比度/稳态模糊）', () {
+    double wcagContrast(Color fg, Color bg) {
+      final double l1 = math.max(fg.computeLuminance(), bg.computeLuminance());
+      final double l2 = math.min(fg.computeLuminance(), bg.computeLuminance());
+      return (l1 + 0.05) / (l2 + 0.05);
+    }
+
+    test('resolveAdaptiveLiquidGlassStyle 在亮图、暗图与高对比分界图均输出真实毛玻璃且满足 WCAG AA+', () {
+      final AdaptivePhotoTheme lightTheme = AdaptivePhotoTheme.fromGalleryTheme(
+        themeId: GalleryThemeId.warmPaper,
+      );
+      final AdaptivePhotoTheme darkTheme = AdaptivePhotoTheme.fromGalleryTheme(
+        themeId: GalleryThemeId.eveningCinema,
+      );
+
+      // 1) 浅色主题 + 雨天暗绿/深紫复杂图 -> 自动切入烟熏深色毛玻璃 + 高对比亮字与亮红
+      final AdaptiveLiquidGlassStyle onDarkPhoto =
+          resolveAdaptiveLiquidGlassStyle(
+            theme: lightTheme,
+            backdrop: const LiquidGlassBackdropMetrics(
+              luminance: 0.28,
+              contrastStdDev: 0.24,
+              tintColor: Color(0xFF354A33),
+              isSampled: true,
+            ),
+            blurActive: true,
+          );
+      expect(onDarkPhoto.useDarkGlass, isTrue);
+      expect(onDarkPhoto.surfaceBaseColor.a, inInclusiveRange(0.74, 0.88));
+      expect(onDarkPhoto.surfaceTopColor.a, greaterThanOrEqualTo(0.74));
+      expect(onDarkPhoto.blurSigma, greaterThanOrEqualTo(20.0));
+      // 哪怕最极端局部纯白透穿，前景色与合成底色对比度依然远超 WCAG AA (4.5)
+      final Color worstOnWhite = Color.alphaBlend(
+        onDarkPhoto.surfaceBaseColor,
+        Colors.white,
+      );
+      final Color worstOnBlack = Color.alphaBlend(
+        onDarkPhoto.surfaceBaseColor,
+        Colors.black,
+      );
+      expect(
+        wcagContrast(onDarkPhoto.textPrimary, worstOnWhite),
+        greaterThanOrEqualTo(6.5),
+      );
+      expect(
+        wcagContrast(onDarkPhoto.dangerColor, worstOnWhite),
+        greaterThanOrEqualTo(4.2),
+      );
+      expect(
+        wcagContrast(onDarkPhoto.dangerColor, worstOnBlack),
+        greaterThanOrEqualTo(7.0),
+      );
+
+      // 2) 浅色主题 + 亮天空/雪景图 -> 保持柔雾乳白毛玻璃 + 深墨高对比文字
+      final AdaptiveLiquidGlassStyle onBrightPhoto =
+          resolveAdaptiveLiquidGlassStyle(
+            theme: lightTheme,
+            backdrop: const LiquidGlassBackdropMetrics(
+              luminance: 0.82,
+              contrastStdDev: 0.12,
+              tintColor: Color(0xFFDDE7F0),
+              isSampled: true,
+            ),
+            blurActive: true,
+          );
+      expect(onBrightPhoto.useDarkGlass, isFalse);
+      expect(onBrightPhoto.surfaceBaseColor.a, inInclusiveRange(0.76, 0.88));
+      final Color lightWorstOnBlack = Color.alphaBlend(
+        onBrightPhoto.surfaceBaseColor,
+        Colors.black,
+      );
+      expect(
+        wcagContrast(onBrightPhoto.textPrimary, lightWorstOnBlack),
+        greaterThanOrEqualTo(7.5),
+      );
+      expect(
+        wcagContrast(onBrightPhoto.dangerColor, Colors.white),
+        greaterThanOrEqualTo(5.0),
+      );
+
+      // 3) 高对比黑白分界线图（平板跨边场景）：blurSigma 与雾度自动加强
+      final AdaptiveLiquidGlassStyle lowVariance =
+          resolveAdaptiveLiquidGlassStyle(
+            theme: lightTheme,
+            backdrop: const LiquidGlassBackdropMetrics(
+              luminance: 0.58,
+              contrastStdDev: 0.04,
+            ),
+            blurActive: true,
+          );
+      final AdaptiveLiquidGlassStyle highVariance =
+          resolveAdaptiveLiquidGlassStyle(
+            theme: lightTheme,
+            backdrop: const LiquidGlassBackdropMetrics(
+              luminance: 0.58,
+              contrastStdDev: 0.36,
+            ),
+            blurActive: true,
+          );
+      expect(highVariance.blurSigma, greaterThan(lowVariance.blurSigma));
+      expect(
+        highVariance.surfaceBaseColor.a,
+        greaterThan(lowVariance.surfaceBaseColor.a),
+      );
+
+      // 4) 深色主题在亮图上仍维持深色烟熏毛玻璃并自动加浓防透底
+      final AdaptiveLiquidGlassStyle darkOnBright =
+          resolveAdaptiveLiquidGlassStyle(
+            theme: darkTheme,
+            backdrop: const LiquidGlassBackdropMetrics(
+              luminance: 0.88,
+              contrastStdDev: 0.18,
+            ),
+            blurActive: true,
+          );
+      expect(darkOnBright.useDarkGlass, isTrue);
+      expect(
+        wcagContrast(
+          darkOnBright.textPrimary,
+          Color.alphaBlend(darkOnBright.surfaceBaseColor, Colors.white),
+        ),
+        greaterThanOrEqualTo(7.5),
+      );
+    });
+
+    test('LiquidGlassBackdropMetrics.fromRgba 精准区分右上暗区与亮区及混合高方差', () {
+      // 构造 4x4 图：左半全白、右半全黑，仅采样右半区域应精准识别为暗区
+      final Uint8List rgba = Uint8List(4 * 4 * 4);
+      for (int y = 0; y < 4; y++) {
+        for (int x = 0; x < 4; x++) {
+          final int i = (y * 4 + x) * 4;
+          final int v = x < 2 ? 245 : 24;
+          rgba[i] = v;
+          rgba[i + 1] = v;
+          rgba[i + 2] = v;
+          rgba[i + 3] = 255;
+        }
+      }
+      final LiquidGlassBackdropMetrics rightRegion =
+          LiquidGlassBackdropMetrics.fromRgba(
+            rgba,
+            width: 4,
+            height: 4,
+            region: const Rect.fromLTWH(0.5, 0.0, 0.5, 1.0),
+          );
+      expect(rightRegion.luminance, lessThan(0.15));
+      expect(rightRegion.contrastStdDev, lessThan(0.05));
+
+      final LiquidGlassBackdropMetrics fullRegion =
+          LiquidGlassBackdropMetrics.fromRgba(
+            rgba,
+            width: 4,
+            height: 4,
+            region: const Rect.fromLTWH(0.0, 0.0, 1.0, 1.0),
+          );
+      expect(fullRegion.luminance, inInclusiveRange(0.45, 0.60));
+      expect(fullRegion.contrastStdDev, greaterThan(0.35));
+    });
+
+    testWidgets('展开稳态真实挂载 BackdropFilter 且表面填充层不丢失底色不透明度', (
+      tester,
+    ) async {
+      tester.view.physicalSize = const Size(390, 844);
+      tester.view.devicePixelRatio = 1.0;
+      addTearDown(tester.view.resetPhysicalSize);
+      addTearDown(tester.view.resetDevicePixelRatio);
+
+      final GlobalKey anchorKey = GlobalKey();
+      final AdaptivePhotoTheme theme = AdaptivePhotoTheme.fromGalleryTheme(
+        themeId: GalleryThemeId.warmPaper,
+      );
+
+      await tester.pumpWidget(
+        MaterialApp(
+          theme: AppTheme.buildTheme(pack: GalleryThemePack.warmPaper),
+          home: Builder(
+            builder: (context) => Scaffold(
+              body: ViewerTopOverlayBar(
+                visible: true,
+                isFlipped: false,
+                indexText: '01 / 06',
+                theme: theme,
+                moreButtonKey: anchorKey,
+                onBackTap: () {},
+                onMoreTap: () => showLiquidPulloutMenu<void>(
+                  context: context,
+                  theme: theme,
+                  anchorKey: anchorKey,
+                  backdropMetrics: const LiquidGlassBackdropMetrics(
+                    luminance: 0.25,
+                    contrastStdDev: 0.25,
+                    tintColor: Color(0xFF2D432A),
+                  ),
+                  actions: <LiquidPulloutMenuAction>[
+                    LiquidPulloutMenuAction(
+                      icon: Icons.auto_awesome_mosaic_outlined,
+                      label: '生成明信片分享',
+                      isPrimary: true,
+                      onTap: () {},
+                    ),
+                    LiquidPulloutMenuAction(
+                      icon: Icons.delete_outline_rounded,
+                      label: '删除这张照片',
+                      isDestructive: true,
+                      onTap: () {},
+                    ),
+                  ],
+                ),
+              ),
+            ),
+          ),
+        ),
+      );
+      await tester.pump();
+
+      await tester.tap(find.byTooltip('更多操作'));
+      await _pumpFrames(tester, 400);
+
+      // 展开落定后必须挂载局部裁切 BackdropFilter 毛玻璃
+      expect(
+        find.byKey(const Key('liquid_pullout_menu_backdrop_blur')),
+        findsOneWidget,
+      );
+      // 表面填充层仅使用合成渐变（不再混用 color + gradient 吞底色），且渐变色具备真实磨砂不透明度
+      final DecoratedBox surfaceBox = tester.widget<DecoratedBox>(
+        find.byKey(const Key('liquid_pullout_menu_surface_fill')),
+      );
+      final BoxDecoration decoration = surfaceBox.decoration as BoxDecoration;
+      expect(decoration.color, isNull);
+      final LinearGradient grad = decoration.gradient! as LinearGradient;
+      for (final Color c in grad.colors) {
+        expect(c.a, greaterThanOrEqualTo(0.72));
+      }
+
+      // 暗图自适应切换为高对比亮色文字（象牙白），非深色文字陷进暗底
+      final Text titleText = tester.widget<Text>(find.text('生成明信片分享'));
+      expect(titleText.style!.color!.computeLuminance(), greaterThan(0.8));
+
+      await tester.tap(find.byKey(const Key('liquid_pullout_menu_close_btn')));
+      await _pumpFrames(tester, 300);
+      expect(find.byKey(const Key('liquid_pullout_menu_overlay')), findsNothing);
     });
   });
 }

@@ -940,6 +940,7 @@ class PendingPairingInviteMeta {
     this.challengeCode = '',
     this.lanHost = '',
     this.lanPort = 0,
+    this.candidateHosts = const <String>[],
     this.sealedPayloadForResume = '',
   });
 
@@ -951,6 +952,7 @@ class PendingPairingInviteMeta {
   final int expiresAtMs;
   final String lanHost;
   final int lanPort;
+  final List<String> candidateHosts;
   final String sealedPayloadForResume;
 
   bool isExpiredAt(int nowMs) => nowMs >= expiresAtMs;
@@ -966,6 +968,7 @@ class PendingPairingInviteMeta {
     int? expiresAtMs,
     String? lanHost,
     int? lanPort,
+    List<String>? candidateHosts,
     String? sealedPayloadForResume,
   }) {
     return PendingPairingInviteMeta(
@@ -977,6 +980,9 @@ class PendingPairingInviteMeta {
       expiresAtMs: expiresAtMs ?? this.expiresAtMs,
       lanHost: lanHost ?? this.lanHost,
       lanPort: lanPort ?? this.lanPort,
+      candidateHosts: candidateHosts == null
+          ? this.candidateHosts
+          : List<String>.unmodifiable(candidateHosts),
       sealedPayloadForResume:
           sealedPayloadForResume ?? this.sealedPayloadForResume,
     );
@@ -991,11 +997,22 @@ class PendingPairingInviteMeta {
     'expiresAtMs': expiresAtMs,
     if (lanHost.trim().isNotEmpty) 'lanHost': lanHost.trim(),
     if (lanPort >= 1024) 'lanPort': lanPort,
+    if (candidateHosts.isNotEmpty) 'candidateHosts': candidateHosts,
     if (sealedPayloadForResume.isNotEmpty)
       'sealedPayloadForResume': sealedPayloadForResume,
   };
 
   factory PendingPairingInviteMeta.fromJson(Map<String, dynamic> json) {
+    final rawCandidates = json['candidateHosts'];
+    final parsedCandidates = <String>[];
+    if (rawCandidates is List) {
+      for (final item in rawCandidates) {
+        final s = _parseString(item).trim();
+        if (s.isNotEmpty && !parsedCandidates.contains(s)) {
+          parsedCandidates.add(s);
+        }
+      }
+    }
     return PendingPairingInviteMeta(
       spaceId: _parseString(json['spaceId']).trim(),
       spaceName: _parseString(json['spaceName']).trim(),
@@ -1005,6 +1022,7 @@ class PendingPairingInviteMeta {
       expiresAtMs: _parseInt(json['expiresAtMs']),
       lanHost: _parseString(json['lanHost']).trim(),
       lanPort: _parseInt(json['lanPort']),
+      candidateHosts: List<String>.unmodifiable(parsedCandidates),
       sealedPayloadForResume: _parseString(
         json['sealedPayloadForResume'],
       ).trim(),
@@ -1023,6 +1041,7 @@ class PendingPairingInviteMeta {
             other.expiresAtMs == expiresAtMs &&
             other.lanHost == lanHost &&
             other.lanPort == lanPort &&
+            listEquals(other.candidateHosts, candidateHosts) &&
             other.sealedPayloadForResume == sealedPayloadForResume);
   }
 
@@ -1036,6 +1055,7 @@ class PendingPairingInviteMeta {
     expiresAtMs,
     lanHost,
     lanPort,
+    Object.hashAll(candidateHosts),
     sealedPayloadForResume,
   );
 }

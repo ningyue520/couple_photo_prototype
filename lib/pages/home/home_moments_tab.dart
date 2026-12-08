@@ -57,6 +57,7 @@ class HomeMomentsTab extends StatefulWidget {
     this.nowOverride,
     this.coupleFeedSlot,
     this.coupleSpaceStore,
+    this.onOpenCoupleActivityFeed,
   });
 
   final AdaptivePhotoTheme theme;
@@ -91,6 +92,9 @@ class HomeMomentsTab extends StatefulWidget {
 
   /// V11.0 可选双人实时共管仓库（已配对时默认呈现极净同框动态摘要卡；未配对 0 像素）。
   final CoupleSpaceStore? coupleSpaceStore;
+
+  /// R2-P1-APP-01: 优先复用首页壳层完整接线的双人动态页入口（含 CoupleLibraryBridge 与共享回收站回调）。
+  final VoidCallback? onOpenCoupleActivityFeed;
 
   @override
   State<HomeMomentsTab> createState() => _HomeMomentsTabState();
@@ -1812,6 +1816,10 @@ class _HomeMomentsTabState extends State<HomeMomentsTab> {
     _openingCoupleFeed = true;
     V3HapticsBridge.trigger('light_tap');
     try {
+      if (widget.onOpenCoupleActivityFeed != null) {
+        widget.onOpenCoupleActivityFeed!();
+        return;
+      }
       await Navigator.of(context).push<void>(
         GalleryPageRoute<void>(
           builder: (_) => CoupleActivityFeedPage(

@@ -622,6 +622,8 @@ class CloudSyncTransport
   final LinkedHashSet<String> _seenCoViewSignalIds = LinkedHashSet<String>();
   final LinkedHashMap<String, int> _lastCoViewUpdatedAtByLeader =
       LinkedHashMap<String, int>();
+  final LinkedHashMap<String, int> _coViewClockOffsetBySender =
+      LinkedHashMap<String, int>();
   int _coViewSignalSeq = 0;
 
   Uri? get baseUri => _baseUri;
@@ -1088,6 +1090,7 @@ class CloudSyncTransport
       _onlinePeers.clear();
       _seenCoViewSignalIds.clear();
       _lastCoViewUpdatedAtByLeader.clear();
+      _coViewClockOffsetBySender.clear();
       _accessToken = null;
       _refreshToken = null;
       _inFlightRefresh = null;
@@ -2651,14 +2654,6 @@ class CloudSyncTransport
       return false;
     }
     final cipherReplayKey = 'c:$cleanFingerprint';
-    if (authenticatedSentAtMs > 0) {
-      final nowMs = _nowMsProvider();
-      final safeTtl = (ttlMs != null && ttlMs > 0) ? ttlMs : 60000;
-      final maxWindowMs = max(safeTtl * 5, 60000);
-      if (nowMs - authenticatedSentAtMs > maxWindowMs) {
-        return false;
-      }
-    }
     if (_seenCoViewSignalIds.contains(cipherReplayKey) ||
         (cleanSignalId.isNotEmpty &&
             _seenCoViewSignalIds.contains('id:$cleanSignalId'))) {
@@ -2669,6 +2664,35 @@ class CloudSyncTransport
     final lastTs = _lastCoViewUpdatedAtByLeader[leaderKey];
     if (lastTs != null && state.updatedAtMs < lastTs) {
       return false;
+    }
+    if (authenticatedSentAtMs > 0) {
+      final nowMs = _nowMsProvider();
+      final safeTtl = (ttlMs != null && ttlMs > 0) ? ttlMs : 60000;
+      final maxWindowMs = max(safeTtl * 5, 60000);
+      final observedOffsetMs = nowMs - authenticatedSentAtMs;
+      final baselineOffsetMs = _coViewClockOffsetBySender[effectiveSender];
+      if (baselineOffsetMs == null) {
+        if (observedOffsetMs.abs() > 24 * 60 * 60 * 1000) {
+          return false;
+        }
+        _coViewClockOffsetBySender[effectiveSender] = observedOffsetMs;
+      } else {
+        final relativeAgeMs = observedOffsetMs - baselineOffsetMs;
+        if (relativeAgeMs > maxWindowMs) {
+          return false;
+        }
+        if (observedOffsetMs < baselineOffsetMs &&
+            (baselineOffsetMs - observedOffsetMs) <= maxWindowMs) {
+          _coViewClockOffsetBySender.remove(effectiveSender);
+          _coViewClockOffsetBySender[effectiveSender] = observedOffsetMs;
+        } else {
+          _coViewClockOffsetBySender.remove(effectiveSender);
+          _coViewClockOffsetBySender[effectiveSender] = baselineOffsetMs;
+        }
+      }
+      while (_coViewClockOffsetBySender.length > _maxCoViewLeaders) {
+        _coViewClockOffsetBySender.remove(_coViewClockOffsetBySender.keys.first);
+      }
     }
     _seenCoViewSignalIds.add(cipherReplayKey);
     if (cleanSignalId.isNotEmpty) {
@@ -2968,6 +2992,7 @@ class CloudSyncTransport
     _knownRemoteBlobs.clear();
     _seenCoViewSignalIds.clear();
     _lastCoViewUpdatedAtByLeader.clear();
+    _coViewClockOffsetBySender.clear();
     _disposed = true;
     if (_ownsHttpClient) {
       await _httpClient.close();

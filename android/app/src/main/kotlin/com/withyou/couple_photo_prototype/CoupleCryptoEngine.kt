@@ -714,6 +714,7 @@ object SyncSecurityGuard {
         "keystore",
         "master_key",
         "space_key_seed",
+        "tombstone_seed",
         "webdav_seed",
         "backup_staging",
         "backup_restore_tmp",
@@ -754,6 +755,7 @@ object SyncSecurityGuard {
         ".wyvm",
         "withyou_state_wal",
         ".withyou_space_key_seed",
+        ".withyou_tombstone_seed",
         ".withyou_webdav_seed",
         "backup_staging",
         "backup_restore_tmp",
@@ -780,21 +782,20 @@ object SyncSecurityGuard {
         "/data/user_de/",
         "/storage/emulated/",
         "/sdcard/",
-        "/dev/",
-        "/sys/",
-        "/proc/",
-        "file:/",
-        "file://",
-        "content://",
-        "../",
-        "..\\",
+        "\"/dev/",
+        "\"/sys/",
+        "\"/proc/",
+        "\"file:/",
+        "\"content://",
         "%2e%2e",
         "%252e",
-        "%2f",
-        "%252f",
-        "%5c",
-        "%255c",
     )
+
+    private val JSON_PATH_TRAVERSAL_REGEX = Regex("""(?:^|["/\\])\.\.(?:/|\\)""")
+
+    /** 精准识别路径穿越片段（如 `"../secret"`、`a/../b`、`..\secret`），避免误伤普通用户备注中的省略号接斜杠（如 `".../今天"`）。 */
+    private fun containsPathTraversalSequence(compactLower: String): Boolean =
+        JSON_PATH_TRAVERSAL_REGEX.containsMatchIn(compactLower)
 
     /**
      * 逐字符循环解码 `%HH` 百分号编码（最多 4 轮），遇到孤立非法 `%` 保留原字符不中断解码，
@@ -950,7 +951,9 @@ object SyncSecurityGuard {
                 val compactLower = candidate
                     .lowercase(Locale.US)
                     .filterNot { it == ' ' || it == '\t' || it == '\r' || it == '\n' }
-                if (FORBIDDEN_PAYLOAD_PATTERNS.any { compactLower.contains(it) }) {
+                if (FORBIDDEN_PAYLOAD_PATTERNS.any { compactLower.contains(it) } ||
+                    containsPathTraversalSequence(compactLower)
+                ) {
                     throw SecurityException("Blocked sync payload: forbidden vault or absolute path token in JSON payload")
                 }
             }

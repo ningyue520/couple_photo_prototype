@@ -75,6 +75,7 @@ class AlbumPage extends StatefulWidget {
     this.headerExtraBadge,
     this.coupleSpaceStore,
     this.coupleLibraryBridge,
+    this.onManageCoupleSpace,
   });
 
   final String albumId;
@@ -95,6 +96,9 @@ class AlbumPage extends StatefulWidget {
 
   /// V11.1 可选双人数据桥接器（用于挑图淘汰与挚爱收藏真实双向回写）。
   final CoupleLibraryBridge? coupleLibraryBridge;
+
+  /// R2-P1-APP-06: 复用首页壳层完整接线的「管理情侣空间」回调，避免相册共管面板落入无接线 fallback。
+  final VoidCallback? onManageCoupleSpace;
 
   @override
   State<AlbumPage> createState() => _AlbumPageState();
@@ -2887,6 +2891,7 @@ class _AlbumPageState extends State<AlbumPage> {
                           albumId: album.albumId,
                           albumTitle: album.title,
                           coupleLibraryBridge: widget.coupleLibraryBridge,
+                          onManageCoupleSpace: widget.onManageCoupleSpace,
                         ),
                       ),
                       borderRadius: 999,
@@ -2958,9 +2963,12 @@ class _AlbumPageState extends State<AlbumPage> {
                           theme: theme,
                           albumId: album.albumId,
                           albumTitle: album.title,
-                          candidatePhotoIds: displayPhotos
-                              .map((p) => p.id)
-                              .toList(growable: false),
+                          // R2-P1-APP-06: 挂载 bridge 时传 null 以启用动态候选照片实时刷新。
+                          candidatePhotoIds: widget.coupleLibraryBridge != null
+                              ? null
+                              : displayPhotos
+                                    .map((p) => p.id)
+                                    .toList(growable: false),
                           bridge: widget.coupleLibraryBridge,
                           photoPreviewBuilder: (ctx, photoId) =>
                               _buildTriagePhotoPreview(

@@ -486,8 +486,8 @@ class _PairedPresenceBouncyPillState extends State<_PairedPresenceBouncyPill>
 
   bool _computePartnerOnline(CoupleSpaceStore store) {
     if (!store.isPaired) return false;
-    return store.hasLiveConnectedPeer ||
-        store.space.partner?.hasAnyOnlineDevice == true;
+    // P2-1: 仅实时通道已连上对端才显示伴侣在线，严防冷启离线陈旧设备态误报在线。
+    return store.hasLiveConnectedPeer;
   }
 
   void _onStoreChanged() {
@@ -696,7 +696,9 @@ class _PairedPresenceBouncyPillState extends State<_PairedPresenceBouncyPill>
 
     final CoViewState? coView = store.coViewState;
     final bool hasActiveCoView =
-        coView != null && coView.activePhotoId.isNotEmpty;
+        coView != null &&
+        coView.isFollowing &&
+        coView.activePhotoId.isNotEmpty;
     final bool hasPartnerCoViewInvite =
         hasActiveCoView && coView.leaderDeviceId != store.myDeviceId;
 

@@ -109,6 +109,16 @@ class _CoupleMatchTriagePageState extends State<CoupleMatchTriagePage>
       _starringMatched ||
       _hidingConflictPhotoIds.isNotEmpty;
 
+  late Listenable _mergedListenable;
+  String? _userExplicitlyClosedSessionId;
+
+  void _rebuildMergedListenable() {
+    final lib = widget.bridge?.libraryStore;
+    _mergedListenable = lib == null
+        ? widget.store
+        : Listenable.merge(<Listenable>[widget.store, lib]);
+  }
+
   @override
   void initState() {
     super.initState();
@@ -123,11 +133,63 @@ class _CoupleMatchTriagePageState extends State<CoupleMatchTriagePage>
       }
     });
 
+    _rebuildMergedListenable();
+    widget.store.addListener(_onStoreOrLibraryChanged);
+    widget.bridge?.libraryStore.addListener(_onStoreOrLibraryChanged);
     _syncSessionAndTargetCount(resetExplicitSession: true);
+  }
+
+  void _onStoreOrLibraryChanged() {
+    if (!mounted) return;
+    final sessions = widget.store.mergeEngine.coTriageSessions;
+    final current = _activeSessionId == null ? null : sessions[_activeSessionId];
+    var changed = false;
+
+    // P1-4 & R2-P2-APP-03: 监听 store 变化自动切入伴侣新发起的挑图会话；
+    // 改为按已关闭 sessionId 过滤，确保用户主动结轮后仍可自动切入伴侣新发起的下一轮！
+    if (current == null || current.isClosed) {
+      final activeOpen = sessions.values.where((s) => !s.isClosed).toList()
+        ..sort((a, b) => b.createdAtMs.compareTo(a.createdAtMs));
+      CoTriageSession? picked;
+      for (final s in activeOpen) {
+        if (s.sessionId == _userExplicitlyClosedSessionId) continue;
+        if (s.albumId == widget.albumId) {
+          picked = s;
+          break;
+        }
+      }
+      if (picked == null) {
+        for (final s in activeOpen) {
+          if (s.sessionId != _userExplicitlyClosedSessionId) {
+            picked = s;
+            break;
+          }
+        }
+      }
+      if (picked != null &&
+          (current == null || picked.createdAtMs > current.createdAtMs) &&
+          picked.sessionId != _activeSessionId) {
+        _activeSessionId = picked.sessionId;
+        changed = true;
+      }
+    }
+
+    final candidates = _resolveCandidatePhotoIds();
+    if (candidates.isNotEmpty) {
+      final nextTarget = _selectedTargetCount.clamp(1, candidates.length);
+      if (nextTarget != _selectedTargetCount) {
+        _selectedTargetCount = nextTarget;
+        changed = true;
+      }
+    }
+    if (changed) {
+      setState(() {});
+    }
   }
 
   void _syncSessionAndTargetCount({required bool resetExplicitSession}) {
     if (resetExplicitSession) {
+      _userExplicitlyClosedSessionId = null;
       _activeSessionId = widget.initialSessionId;
       if (_activeSessionId == null &&
           widget.store.mergeEngine.coTriageSessions.isNotEmpty) {
@@ -137,6 +199,14 @@ class _CoupleMatchTriagePageState extends State<CoupleMatchTriagePage>
           ..sort((a, b) => b.createdAtMs.compareTo(a.createdAtMs));
         if (matching.isNotEmpty) {
           _activeSessionId = matching.first.sessionId;
+        } else {
+          final openAny = widget.store.mergeEngine.coTriageSessions.values
+              .where((s) => !s.isClosed)
+              .toList()
+            ..sort((a, b) => b.createdAtMs.compareTo(a.createdAtMs));
+          if (openAny.isNotEmpty) {
+            _activeSessionId = openAny.first.sessionId;
+          }
         }
       }
     }
@@ -153,11 +223,24 @@ class _CoupleMatchTriagePageState extends State<CoupleMatchTriagePage>
   void didUpdateWidget(covariant CoupleMatchTriagePage oldWidget) {
     super.didUpdateWidget(oldWidget);
     final bool storeChanged = !identical(oldWidget.store, widget.store);
+    final bool bridgeChanged = !identical(oldWidget.bridge, widget.bridge);
     final bool albumChanged = oldWidget.albumId != widget.albumId;
     final bool initialSessionChanged =
         oldWidget.initialSessionId != widget.initialSessionId;
     final bool candidatesChanged =
         oldWidget.candidatePhotoIds != widget.candidatePhotoIds;
+
+    if (storeChanged) {
+      oldWidget.store.removeListener(_onStoreOrLibraryChanged);
+      widget.store.addListener(_onStoreOrLibraryChanged);
+    }
+    if (bridgeChanged) {
+      oldWidget.bridge?.libraryStore.removeListener(_onStoreOrLibraryChanged);
+      widget.bridge?.libraryStore.addListener(_onStoreOrLibraryChanged);
+    }
+    if (storeChanged || bridgeChanged) {
+      _rebuildMergedListenable();
+    }
 
     if (storeChanged || albumChanged || initialSessionChanged) {
       _springBackCtrl.stop();
@@ -168,13 +251,15 @@ class _CoupleMatchTriagePageState extends State<CoupleMatchTriagePage>
         _createdAlbumSessionIds.clear();
       }
       _syncSessionAndTargetCount(resetExplicitSession: true);
-    } else if (candidatesChanged) {
+    } else if (candidatesChanged || bridgeChanged) {
       _syncSessionAndTargetCount(resetExplicitSession: false);
     }
   }
 
   @override
   void dispose() {
+    widget.store.removeListener(_onStoreOrLibraryChanged);
+    widget.bridge?.libraryStore.removeListener(_onStoreOrLibraryChanged);
     _springBackCtrl
       ..removeListener(_onSpringBackTick)
       ..dispose();
@@ -206,6 +291,45 @@ class _CoupleMatchTriagePageState extends State<CoupleMatchTriagePage>
     if (widget.candidatePhotoIds != null &&
         widget.candidatePhotoIds!.isNotEmpty) {
       raw = widget.candidatePhotoIds!;
+    } else if (widget.bridge != null) {
+      // P1-4: 动态从 libraryStore + sync mergeEngine 实时汇总候选照片，本地增删或远端同步立即生效。
+      final bridge = widget.bridge!;
+      final dynamicIds = <String>[];
+      final targetAlbum = widget.albumId.trim().isNotEmpty
+          ? bridge.libraryStore.albumById(widget.albumId.trim())
+          : null;
+      if (targetAlbum != null &&
+          bridge.layerForAlbum(targetAlbum.albumId) !=
+              SpaceIsolationLayer.personal) {
+        for (final p in bridge.visibleAlbumPhotos(targetAlbum.albumId)) {
+          dynamicIds.add(p.id);
+        }
+      }
+      if (dynamicIds.isEmpty) {
+        for (final album in bridge.libraryStore.albums) {
+          if (bridge.layerForAlbum(album.albumId) ==
+              SpaceIsolationLayer.personal) {
+            continue;
+          }
+          for (final p in bridge.visibleAlbumPhotos(album.albumId)) {
+            dynamicIds.add(p.id);
+          }
+        }
+      }
+      final syncedAlbumPhotos = widget.store.visiblePhotosInAlbum(
+        widget.albumId,
+      );
+      for (final p in syncedAlbumPhotos) {
+        dynamicIds.add(p.photoId);
+      }
+      if (dynamicIds.isEmpty) {
+        for (final p in widget.store.mergeEngine.photos.values) {
+          if (p.isVisibleTo(widget.store.myMemberId)) {
+            dynamicIds.add(p.photoId);
+          }
+        }
+      }
+      raw = dynamicIds;
     } else {
       final albumPhotos = widget.store.visiblePhotosInAlbum(widget.albumId);
       if (albumPhotos.isNotEmpty) {
@@ -226,6 +350,25 @@ class _CoupleMatchTriagePageState extends State<CoupleMatchTriagePage>
       filtered.add(clean);
     }
     return filtered;
+  }
+
+  /// P1-4: 跨相册加星前精准解析照片真实归属相册 ID，严禁统一硬塞进 `widget.albumId`。
+  String _resolveAlbumIdForPhoto(String photoId) {
+    final canonical = widget.store.mergeEngine.resolveCanonicalPhotoId(photoId);
+    final bridge = widget.bridge;
+    if (bridge != null) {
+      for (final album in bridge.libraryStore.albums) {
+        if (album.photos.any((p) => p.id == photoId || p.id == canonical)) {
+          return album.albumId;
+        }
+      }
+    }
+    final syncedAlbumId =
+        widget.store.mergeEngine.photos[canonical]?.albumId.trim() ?? '';
+    if (syncedAlbumId.isNotEmpty) {
+      return syncedAlbumId;
+    }
+    return widget.albumId;
   }
 
   CoTriageSession? get _activeSession {
@@ -692,8 +835,9 @@ class _CoupleMatchTriagePageState extends State<CoupleMatchTriagePage>
         await widget.onStarMatchedPhotos!(matchedIds);
       } else if (widget.bridge != null) {
         for (final pid in matchedIds) {
+          final realAlbumId = _resolveAlbumIdForPhoto(pid);
           await widget.bridge!.toggleFavoriteHeart(
-            albumId: widget.albumId,
+            albumId: realAlbumId,
             photoId: pid,
             liked: true,
           );
@@ -804,6 +948,7 @@ class _CoupleMatchTriagePageState extends State<CoupleMatchTriagePage>
     unawaited(HapticsService.instance.trigger(HapticCue.waxCrack));
     try {
       await widget.store.closeCoTriageSession(session.sessionId);
+      _userExplicitlyClosedSessionId = session.sessionId;
       if (!mounted) return;
       GlassToast.show(
         context,
@@ -829,7 +974,7 @@ class _CoupleMatchTriagePageState extends State<CoupleMatchTriagePage>
     final spec = AppWindowSpec.of(context);
 
     return AnimatedBuilder(
-      animation: widget.store,
+      animation: _mergedListenable,
       builder: (context, _) {
         final session = _activeSession;
         final List<String> pair = _computeMemberPair(session);

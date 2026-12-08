@@ -832,22 +832,20 @@ class MainActivity : FlutterFragmentActivity() {
             coupleSync.onMethodCall(call, result)
         }
         EventChannel(messenger, CoupleSyncChannelController.EVENT_CHANNEL).setStreamHandler(object : EventChannel.StreamHandler {
-            private var activeSink: EventChannel.EventSink? = null
-            private var activeToken: Long = 0L
+            private val subscriptionGate = EventChannelSubscriptionGate<EventChannel.EventSink> {
+                coupleSyncStreamTokenSeq.incrementAndGet()
+            }
 
             override fun onListen(arguments: Any?, events: EventChannel.EventSink?) {
-                val token = coupleSyncStreamTokenSeq.incrementAndGet()
-                activeSink = events
-                activeToken = token
-                coupleSync.setEventSink(events, token)
+                val handle = subscriptionGate.onListen(arguments, events)
+                if (handle != null) {
+                    coupleSync.setEventSink(handle.sink, handle.token)
+                }
             }
             override fun onCancel(arguments: Any?) {
-                val sink = activeSink
-                val token = activeToken
-                activeSink = null
-                activeToken = 0L
-                if (coupleSyncInitialized) {
-                    coupleSync.clearEventSink(sink, token)
+                val cancelled = subscriptionGate.onCancel(arguments)
+                if (cancelled != null && coupleSyncInitialized) {
+                    coupleSync.clearEventSink(cancelled.sink, cancelled.token)
                 }
             }
         })

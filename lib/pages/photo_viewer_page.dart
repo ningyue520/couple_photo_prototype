@@ -567,6 +567,32 @@ class _PhotoViewerPageState extends State<PhotoViewerPage>
     );
 
     _restoreSystemUi();
+    // R2-P1-APP-04: 从首页悬浮药丸等入口以 initialCoViewing=true 跟随进入时，
+    // 主动回发 Follower 加入信号，确保 Leader 端实时显示「2 人同屏」。
+    if (_coViewingEnabled) {
+      final coupleStore = widget.coupleSpaceStore;
+      final existingCoView = coupleStore?.coViewState;
+      if (coupleStore != null &&
+          coupleStore.isPaired &&
+          existingCoView != null &&
+          existingCoView.isFollowing &&
+          existingCoView.leaderDeviceId.trim().isNotEmpty &&
+          existingCoView.leaderDeviceId != coupleStore.myDeviceId) {
+        scheduleMicrotask(() {
+          if (!mounted || !_coViewingEnabled || !coupleStore.isPaired) return;
+          final currentRemote = coupleStore.coViewState;
+          if (currentRemote != null &&
+              currentRemote.isFollowing &&
+              currentRemote.leaderDeviceId != coupleStore.myDeviceId) {
+            unawaited(
+              coupleStore
+                  .joinCoViewAsFollower(currentRemote)
+                  .catchError((Object _) => false),
+            );
+          }
+        });
+      }
+    }
     WidgetsBinding.instance.addPostFrameCallback((_) {
       if (!mounted) return;
       _syncZoomHandle(
@@ -761,23 +787,37 @@ class _PhotoViewerPageState extends State<PhotoViewerPage>
           ? _liveEntries[_currentIndex.clamp(0, _liveEntries.length - 1)]
           : null;
       if (coupleStore != null && coupleStore.isPaired && currentEntry != null) {
-        final String sessionId =
-            coupleStore.coViewState?.sessionId ?? _coViewSessionId;
+        final CoViewState? existingState = coupleStore.coViewState;
+        final bool isFollowerOfPartnerSession =
+            existingState != null &&
+            existingState.isFollowing &&
+            existingState.leaderDeviceId.trim().isNotEmpty &&
+            existingState.leaderDeviceId != coupleStore.myDeviceId;
+        final String sessionId = existingState?.sessionId ?? _coViewSessionId;
         final String albumId = currentEntry.album.albumId;
         final String photoId = currentEntry.photo.id;
         scheduleMicrotask(() {
           try {
             if (!coupleStore.isPaired) return;
-            unawaited(
-              coupleStore
-                  .broadcastCoViewState(
-                    sessionId: sessionId,
-                    activeAlbumId: albumId,
-                    activePhotoId: photoId,
-                    isFollowing: false,
-                  )
-                  .catchError((Object _) => false),
-            );
+            if (isFollowerOfPartnerSession) {
+              // R2-P1-APP-04: Follower 退出看图页仅退出参与，绝不篡改 Leader 身份解散对方会话。
+              unawaited(
+                coupleStore
+                    .leaveCoViewAsFollower()
+                    .catchError((Object _) => false),
+              );
+            } else {
+              unawaited(
+                coupleStore
+                    .broadcastCoViewState(
+                      sessionId: sessionId,
+                      activeAlbumId: albumId,
+                      activePhotoId: photoId,
+                      isFollowing: false,
+                    )
+                    .catchError((Object _) => false),
+              );
+            }
           } catch (_) {
             // 仓库已释放时安全忽略，绝不在 dispose 期间同步触发 notifyListeners。
           }
@@ -942,7 +982,19 @@ class _PhotoViewerPageState extends State<PhotoViewerPage>
     }
     if (!_coViewingEnabled || _isPopping) return;
     final coupleStore = widget.coupleSpaceStore;
-    if (coupleStore == null || !coupleStore.isPaired) return;
+    if (coupleStore == null || !coupleStore.isPaired) {
+      // R2-P1-APP-04: 看图同屏期间遭遇主动或伴侣解绑，立即安全复位同屏态、停计时器并失焦弹幕输入。
+      if (_danmakuFocusNode.hasFocus) {
+        _danmakuFocusNode.unfocus();
+      }
+      _clearCoViewWaitingState(updateState: false);
+      setState(() {
+        _coViewingEnabled = false;
+        _waitingSyncCoViewPhotoId = null;
+        _coViewSyncTimedOut = false;
+      });
+      return;
+    }
     final coState = coupleStore.coViewState;
     if (coState == null ||
         !coState.isFollowing ||
@@ -3261,12 +3313,43 @@ class _PhotoViewerPageState extends State<PhotoViewerPage>
         ),
       ];
 
+      // 基于当前照片与视口形态计算首帧底层光学兜底指标，并在打开瞬间异步局部像素精采，
+      // 确保保留毛玻璃磨砂质感的同时，在暗图、亮图与高对比复杂纹理/边界图上均 100% 清晰可读。
+      final Color photoPrimary = entry.photo.primaryAuraColor;
+      final double fallbackPhotoLum = entry.photo.isLightTone != null
+          ? (entry.photo.isLightTone!
+                ? math.max(0.64, photoPrimary.computeLuminance())
+                : math.min(0.32, photoPrimary.computeLuminance()))
+          : photoPrimary.computeLuminance().clamp(0.18, 0.82);
+      final LiquidGlassBackdropMetrics initialPhotoBackdrop =
+          LiquidGlassBackdropMetrics(
+            luminance: fallbackPhotoLum,
+            contrastStdDev: _wideSpreadSnapshot ? 0.22 : 0.16,
+            tintColor: photoPrimary,
+          );
+      final LiquidGlassBackdropMetrics? wideCanvasBackdrop =
+          _wideSpreadSnapshot
+          ? LiquidGlassBackdropMetrics(
+              luminance: theme.surfacePrimary.computeLuminance(),
+              contrastStdDev: 0.04,
+              tintColor: theme.surfacePrimary,
+            )
+          : null;
+
       await showLiquidPulloutMenu<void>(
         context: context,
         theme: theme,
         anchorKey: _moreButtonKey,
         actions: actions,
         maxPrimaryActions: 5,
+        enableBlur: true,
+        backdropMetrics: initialPhotoBackdrop,
+        backdropImagePath: entry.photo.assetPath,
+        backdropSampleRegion: _wideSpreadSnapshot
+            ? const Rect.fromLTWH(0.55, 0.06, 0.45, 0.62)
+            : const Rect.fromLTWH(0.32, 0.08, 0.66, 0.58),
+        canvasBlendBackdrop: wideCanvasBackdrop,
+        canvasBlendWeight: _wideSpreadSnapshot ? 0.45 : 0.0,
       );
     } finally {
       if (mounted && _isMoreMenuOpen) {
@@ -5192,14 +5275,24 @@ class _PhotoViewerPageState extends State<PhotoViewerPage>
     _clearCoViewWaitingState(updateState: false);
     final coupleStore = widget.coupleSpaceStore;
     if (coupleStore != null && coupleStore.isPaired) {
-      unawaited(
-        coupleStore.broadcastCoViewState(
-          sessionId: coupleStore.coViewState?.sessionId ?? _coViewSessionId,
-          activeAlbumId: entry.album.albumId,
-          activePhotoId: entry.photo.id,
-          isFollowing: false,
-        ),
-      );
+      final CoViewState? existingState = coupleStore.coViewState;
+      final bool isFollowerOfPartnerSession =
+          existingState != null &&
+          existingState.isFollowing &&
+          existingState.leaderDeviceId.trim().isNotEmpty &&
+          existingState.leaderDeviceId != coupleStore.myDeviceId;
+      if (isFollowerOfPartnerSession) {
+        unawaited(coupleStore.leaveCoViewAsFollower());
+      } else {
+        unawaited(
+          coupleStore.broadcastCoViewState(
+            sessionId: existingState?.sessionId ?? _coViewSessionId,
+            activeAlbumId: entry.album.albumId,
+            activePhotoId: entry.photo.id,
+            isFollowing: false,
+          ),
+        );
+      }
     }
     if (mounted) {
       setState(() {
@@ -5251,6 +5344,8 @@ class _PhotoViewerPageState extends State<PhotoViewerPage>
 
     if (partnerHasActiveSession) {
       _followRemoteCoViewTarget(existing, coupleStore);
+      // P1-6: Follower 加入伴侣同屏会话时主动回发参与信号，让 Leader 端实时显示「2 人同屏」。
+      unawaited(coupleStore.joinCoViewAsFollower(existing));
       return;
     }
 
@@ -5302,14 +5397,29 @@ class _PhotoViewerPageState extends State<PhotoViewerPage>
         }
         final savedNote = stopRes.note!;
         _handleSavePhotoVoiceNote(photo, savedNote);
-        await coupleStore.appendExchangeDiary(
-          photoId: photo.id,
-          albumId: albumId,
-          text: '',
-          voiceBlobHash: savedNote.voiceFileName,
-          voiceDurationMs: savedNote.durationMs,
-          waveformBars: savedNote.waveformBars,
-        );
+        final resolvedAlbumId = (albumId ?? '').trim();
+        // P1-1: 优先走 CoupleLibraryBridge.attachVoiceNoteAndSync 统一完成加密上传/离线补传队列与交换日记写入。
+        if (coupleStore.onAttachVoiceNoteAndSync != null &&
+            resolvedAlbumId.isNotEmpty) {
+          await coupleStore.onAttachVoiceNoteAndSync!(
+            albumId: resolvedAlbumId,
+            photoId: photo.id,
+            voiceFileName: savedNote.voiceFileName,
+            durationMs: savedNote.durationMs,
+            waveformBars: savedNote.waveformBars,
+            recordedAtMs: savedNote.recordedAtMs,
+            authorLabel: savedNote.authorLabel,
+          );
+        } else {
+          await coupleStore.appendExchangeDiary(
+            photoId: photo.id,
+            albumId: albumId,
+            text: '',
+            voiceBlobHash: savedNote.voiceFileName,
+            voiceDurationMs: savedNote.durationMs,
+            waveformBars: savedNote.waveformBars,
+          );
+        }
         if (!mounted) return;
         GlassToast.show(
           context,
@@ -5399,6 +5509,17 @@ class _PhotoViewerPageState extends State<PhotoViewerPage>
       _stopLivePhotoPlayback();
     }
     final targetKey = 'photo_exchange_play_${entry.entryId}';
+    // P1-1: 播放远端交换日记语音前，若本地尚未落盘则先触发桥接层下载并解密远端语音 Blob。
+    final existingLocalBytes = await service.readVoiceFileBytes(fileName);
+    if ((existingLocalBytes == null || existingLocalBytes.isEmpty) &&
+        widget.coupleSpaceStore?.onEnsureSyncedVoiceNoteLocal != null) {
+      final cipherSha = entry.voiceCipherSha256.trim();
+      await widget.coupleSpaceStore!.onEnsureSyncedVoiceNoteLocal!(
+        voiceFileName: fileName,
+        voiceCipherSha256: cipherSha.isNotEmpty ? cipherSha : null,
+      );
+      if (!mounted) return;
+    }
     final attachment = VoiceNoteAttachment(
       voiceFileName: fileName,
       durationMs: entry.voiceDurationMs,
@@ -5411,7 +5532,7 @@ class _PhotoViewerPageState extends State<PhotoViewerPage>
       if (mounted) {
         GlassToast.show(
           context,
-          '暂无法播放该段语音留声',
+          '这段远端留声音频暂未同步到本地，请确认双方已连线后重试',
           theme: theme,
           icon: Icons.volume_off_outlined,
         );

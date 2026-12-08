@@ -245,10 +245,17 @@ TimeCapsuleEntry _applyDecodedPayloadToCapsule(
     coupleLibraryBridge: coupleLibraryBridge,
   );
   final decodedVoice = VoiceNoteAttachment.fromJson(parsed['voiceNote']);
+  final decodedVoiceCipherSha =
+      parsed['voiceCipherSha256']?.toString().trim() ?? '';
   if (decodedVoice != null && coupleLibraryBridge != null) {
     unawaited(
       coupleLibraryBridge
-          .ensureSyncedVoiceNoteLocal(voiceFileName: decodedVoice.voiceFileName)
+          .ensureSyncedVoiceNoteLocal(
+            voiceFileName: decodedVoice.voiceFileName,
+            voiceCipherSha256: decodedVoiceCipherSha.isNotEmpty
+                ? decodedVoiceCipherSha
+                : null,
+          )
           .catchError((Object _) => false),
     );
   }
@@ -280,14 +287,57 @@ Future<CoupleCapsuleDeliveryStatus> deliverTimeCapsuleToCoupleSpace({
   required TimeCapsuleEntry capsule,
   required CoupleSpaceStore? coupleSpaceStore,
   AlbumLibraryStore? libraryStore,
+  CoupleLibraryBridge? coupleLibraryBridge,
 }) async {
   if (coupleSpaceStore == null || !coupleSpaceStore.isPaired) {
     return CoupleCapsuleDeliveryStatus.localOnly;
   }
   try {
+    // R2-P1-APP-03: 优先统一经由 CoupleLibraryBridge（或 Store 注册的 Bridge 钩子）加密密封并投递，
+    // 确保离线语音入补传队列、过滤本机绝对路径、完整透传 sealStyle/linkedAnniversaryTitle。
+    final bool? bridgeOk = coupleLibraryBridge != null
+        ? await coupleLibraryBridge.deliverExistingTimeCapsuleToPartner(capsule)
+        : (coupleSpaceStore.onDeliverTimeCapsuleViaBridge != null
+              ? await coupleSpaceStore.onDeliverTimeCapsuleViaBridge!(
+                  capsuleId: capsule.id,
+                  title: capsule.title,
+                  body: capsule.body,
+                  unlockAt: DateTime.fromMillisecondsSinceEpoch(
+                    capsule.unlockAtMs,
+                  ),
+                  senderLabel: capsule.senderLabel,
+                  sealStyleKey: capsule.sealStyle.storageKey,
+                  linkedAnniversaryTitle: capsule.linkedAnniversaryTitle,
+                  attachedPhotoPaths: capsule.attachedPhotoPaths,
+                  voiceNoteJson: capsule.voiceNote?.toJson(),
+                )
+              : null);
+    if (bridgeOk != null) {
+      if (!bridgeOk &&
+          !coupleSpaceStore.mergeEngine.capsules.containsKey(capsule.id)) {
+        return CoupleCapsuleDeliveryStatus.failed;
+      }
+      final bool liveDelivered =
+          coupleSpaceStore.hasLiveConnectedPeer &&
+          !coupleSpaceStore.hasPendingOfflineQueue &&
+          coupleSpaceStore.syncStatus != CoupleSyncStatus.pendingOfflineQueue;
+      return liveDelivered
+          ? CoupleCapsuleDeliveryStatus.deliveredLive
+          : CoupleCapsuleDeliveryStatus.queuedOffline;
+    }
+
     final safePhotos = capsule.attachedPhotoPaths
         .map((p) => p.trim())
         .where(_isSafeCapsulePublicPath)
+        .toList(growable: false);
+    // 同步胶囊载荷只携带白名单可移植逻辑路径（assets/ 或 sync://blob/<64-hex>），
+    // 本机文件系统绝对路径绝不写入 attachedPhotoPaths，仅通过 attachedPhotoRefs 传递公开照片 ID/SHA。
+    final remoteSafePhotoPaths = safePhotos
+        .where(
+          (p) =>
+              p.startsWith('assets/') ||
+              p.startsWith(PhotoImageProviders.syncBlobScheme),
+        )
         .toList(growable: false);
 
     final photoRefs = <Map<String, Object?>>[];
@@ -317,35 +367,50 @@ Future<CoupleCapsuleDeliveryStatus> deliverTimeCapsuleToCoupleSpace({
           if (matched != null) 'photoId': matched.id,
           if (sha != null && sha.isNotEmpty) 'sha256': sha,
           'syncBlobUri': ?syncUri,
-          'assetPath': path,
+          if (path.startsWith('assets/') ||
+              path.startsWith(PhotoImageProviders.syncBlobScheme))
+            'assetPath': path,
         });
       }
     }
 
     final voiceNote = capsule.voiceNote;
+    String voiceCipherSha256 = '';
     if (voiceNote != null &&
-        VoiceNoteAttachment.isValidFileName(voiceNote.voiceFileName) &&
-        coupleSpaceStore.activeTransport != null) {
+        VoiceNoteAttachment.isValidFileName(voiceNote.voiceFileName)) {
       try {
         final voiceBytes = await VoiceNoteService.instance.readVoiceFileBytes(
           voiceNote.voiceFileName,
         );
         if (voiceBytes != null && voiceBytes.isNotEmpty) {
+          // P1-2: 统一使用 64-hex voiceRemoteBlobHashForFileName 加密与上传，并写入 voiceCipherSha256 兼容 Cloud CAS / LAN / WebDAV。
+          final logicalHash = CoupleLibraryBridge.voiceRemoteBlobHashForFileName(
+            voiceNote.voiceFileName,
+          );
           final encryptedVoice = await coupleSpaceStore.encryptMediaBlob(
-            blobHash: voiceNote.voiceFileName,
+            blobHash: logicalHash,
             plainBytes: voiceBytes,
           );
           if (encryptedVoice != null && encryptedVoice.length >= 28) {
-            await coupleSpaceStore.uploadEncryptedBlob(
-              blobHash: voiceNote.voiceFileName,
-              tier: SyncBlobTier.voiceNote,
-              encryptedBytes: encryptedVoice,
-            );
+            voiceCipherSha256 = SyncCryptoHelper.sha256BytesHex(encryptedVoice);
+            final activeTransport = coupleSpaceStore.activeTransport;
+            if (activeTransport != null) {
+              final uploadHash =
+                  activeTransport.kind == SyncTransportKind.cloud
+                  ? voiceCipherSha256
+                  : logicalHash;
+              await coupleSpaceStore.uploadEncryptedBlob(
+                blobHash: uploadHash,
+                tier: SyncBlobTier.voiceNote,
+                encryptedBytes: encryptedVoice,
+              );
+            }
           }
         }
       } catch (_) {}
     }
 
+    final cleanAnniv = capsule.linkedAnniversaryTitle?.trim() ?? '';
     final plainBytes = Uint8List.fromList(
       utf8.encode(
         jsonEncode(<String, Object?>{
@@ -353,12 +418,13 @@ Future<CoupleCapsuleDeliveryStatus> deliverTimeCapsuleToCoupleSpace({
           'body': capsule.body,
           'senderLabel': capsule.senderLabel,
           'sealStyle': capsule.sealStyle.storageKey,
-          if (capsule.linkedAnniversaryTitle != null &&
-              capsule.linkedAnniversaryTitle!.trim().isNotEmpty)
-            'linkedAnniversaryTitle': capsule.linkedAnniversaryTitle!.trim(),
-          if (safePhotos.isNotEmpty) 'attachedPhotoPaths': safePhotos,
+          if (cleanAnniv.isNotEmpty) 'linkedAnniversaryTitle': cleanAnniv,
+          if (remoteSafePhotoPaths.isNotEmpty)
+            'attachedPhotoPaths': remoteSafePhotoPaths,
           if (photoRefs.isNotEmpty) 'attachedPhotoRefs': photoRefs,
           if (voiceNote != null) 'voiceNote': voiceNote.toJson(),
+          if (voiceCipherSha256.isNotEmpty)
+            'voiceCipherSha256': voiceCipherSha256,
         }),
       ),
     );
@@ -376,6 +442,8 @@ Future<CoupleCapsuleDeliveryStatus> deliverTimeCapsuleToCoupleSpace({
       title: capsule.title,
       unlockAtMs: capsule.unlockAtMs,
       sealedCiphertextB64: sealedPayload,
+      sealStyle: capsule.sealStyle.storageKey,
+      linkedAnniversaryTitle: cleanAnniv.isEmpty ? null : cleanAnniv,
     );
     if (!res.didMutateState &&
         !coupleSpaceStore.mergeEngine.capsules.containsKey(capsule.id)) {
@@ -1205,6 +1273,7 @@ class _TimeCapsulesPageState extends State<TimeCapsulesPage>
           capsule: created,
           coupleSpaceStore: widget.coupleSpaceStore,
           libraryStore: widget.libraryStore,
+          coupleLibraryBridge: widget.coupleLibraryBridge,
         );
       }
       if (!mounted) return;
@@ -2724,10 +2793,8 @@ class _TimeCapsulesPageState extends State<TimeCapsulesPage>
                         ),
                       ),
                   ],
-                  if (!c.isFromPartner &&
-                      (!_isCouplePaired ||
-                          !(widget.coupleSpaceStore?.hasLiveConnectedPeer ??
-                              false)))
+                  // P1-2: 修复写反的显隐条件，已配对在线/离线及单人态均正常显示「寄给 TA / 导出火漆信」。
+                  if (!c.isFromPartner)
                     SpringPressable(
                       key: ValueKey<String>('capsule_send_partner_${c.id}'),
                       onTap: () => _sendCapsuleToPartner(c),

@@ -859,6 +859,25 @@ class MemoryInteractionStore extends ChangeNotifier {
       userWhispersFor(photoId).isNotEmpty ||
       hasVoiceNote(photoId);
 
+  /// 外部模块注册的语音文件引用提供者（如双人交换日记、时光胶囊引用的语音文件名），
+  /// 用于在单槽 `setVoiceNote` 覆写或 `removeVoiceNote` 时避免误删仍被引用的历史/伴侣语音文件。
+  Set<String> Function()? externalReferencedVoiceFileNamesProvider;
+
+  Set<String> _collectReferencedVoiceFileNames({
+    Set<String>? extraReferenced,
+  }) {
+    final external = externalReferencedVoiceFileNamesProvider?.call();
+    if ((external == null || external.isEmpty) &&
+        (extraReferenced == null || extraReferenced.isEmpty)) {
+      return allVoiceFileNames;
+    }
+    return <String>{
+      ...allVoiceFileNames,
+      ...?external,
+      ...?extraReferenced,
+    };
+  }
+
   /// 为指定照片挂载或替换离线留声附件，并在旧语音文件无其他引用时异步安全清理。
   void setVoiceNote(String photoId, VoiceNoteAttachment note) {
     final cleanId = photoId.trim();
@@ -875,7 +894,7 @@ class MemoryInteractionStore extends ChangeNotifier {
     }
     _scheduleWrite();
     if (previous != null && previous.voiceFileName != note.voiceFileName) {
-      final referenced = allVoiceFileNames;
+      final referenced = _collectReferencedVoiceFileNames();
       unawaited(
         VoiceNoteService.instance.deleteVoiceFileIfUnreferenced(
           previous.voiceFileName,
@@ -899,10 +918,9 @@ class MemoryInteractionStore extends ChangeNotifier {
     }
     _scheduleWrite();
     if (deleteFileIfUnreferenced) {
-      final referenced = externalReferencedVoiceFileNames == null ||
-              externalReferencedVoiceFileNames.isEmpty
-          ? allVoiceFileNames
-          : <String>{...allVoiceFileNames, ...externalReferencedVoiceFileNames};
+      final referenced = _collectReferencedVoiceFileNames(
+        extraReferenced: externalReferencedVoiceFileNames,
+      );
       unawaited(
         VoiceNoteService.instance.deleteVoiceFileIfUnreferenced(
           removed.voiceFileName,
@@ -1059,7 +1077,7 @@ class MemoryInteractionStore extends ChangeNotifier {
     }
     _scheduleWrite();
     if (deleteUnreferencedVoiceFiles && removedVoiceFileNames.isNotEmpty) {
-      final referenced = allVoiceFileNames;
+      final referenced = _collectReferencedVoiceFileNames();
       for (final fileName in removedVoiceFileNames) {
         unawaited(
           VoiceNoteService.instance.deleteVoiceFileIfUnreferenced(

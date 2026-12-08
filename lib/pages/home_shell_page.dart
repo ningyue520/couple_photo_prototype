@@ -18,6 +18,7 @@ import '../services/rituals_store.dart';
 import '../services/sync/couple_library_bridge.dart';
 import '../services/sync/couple_space_store.dart';
 import '../services/sync/couple_sync_protocol.dart';
+import '../services/sync/lan_realtime_transport.dart';
 import '../services/vault_service.dart';
 import '../services/vault_store.dart';
 import '../services/wax_envelope_service.dart';
@@ -1047,6 +1048,14 @@ class _HomeShellPageState extends State<HomeShellPage>
           interactionStore: widget.interactionStore,
           coupleSpaceStore: _activeCoupleSpaceStore,
           coupleLibraryBridge: widget.coupleLibraryBridge,
+          onManageCoupleSpace: () {
+            if (!mounted) return;
+            final theme = AdaptivePhotoTheme.fromGalleryTheme(
+              themeId: _effectiveThemeId(widget.libraryStore),
+              ambientTintEnabled: widget.libraryStore.ambientTintEnabled,
+            );
+            unawaited(_openCoupleSpaceHub(theme));
+          },
         ),
       ),
     );
@@ -1668,7 +1677,11 @@ class _HomeShellPageState extends State<HomeShellPage>
                 ? null
                 : (host, port) async {
                     if (!store.isPaired) return false;
-                    final transport = factories![SyncTransportKind.lan]!();
+                    // P2-3: 优先复用既有 LanRealtimeTransport，避免手动直连前销毁正在监听的端口。
+                    final active = store.activeTransport;
+                    final transport = active is LanRealtimeTransport
+                        ? active
+                        : factories![SyncTransportKind.lan]!();
                     return store.connectTransport(
                       transport,
                       configOverride: SyncTransportConfig(
@@ -1677,6 +1690,27 @@ class _HomeShellPageState extends State<HomeShellPage>
                         deviceId: store.myDeviceId,
                         lanHost: host,
                         lanPort: port,
+                        bandwidthPolicy: store.space.bandwidthPolicy,
+                      ),
+                    );
+                  },
+            onConnectLanWithCandidates: factories?[SyncTransportKind.lan] == null
+                ? null
+                : (host, port, candidateHosts) async {
+                    if (!store.isPaired) return false;
+                    final active = store.activeTransport;
+                    final transport = active is LanRealtimeTransport
+                        ? active
+                        : factories![SyncTransportKind.lan]!();
+                    return store.connectTransport(
+                      transport,
+                      configOverride: SyncTransportConfig(
+                        spaceId: store.space.spaceId,
+                        memberId: store.myMemberId,
+                        deviceId: store.myDeviceId,
+                        lanHost: host,
+                        lanPort: port,
+                        lanCandidateHosts: candidateHosts,
                         bandwidthPolicy: store.space.bandwidthPolicy,
                       ),
                     );
@@ -1703,9 +1737,10 @@ class _HomeShellPageState extends State<HomeShellPage>
                   },
             albumId: albumId,
             albumTitle: albumTitle,
-            candidatePhotoIds: focused?.photos
-                .map((p) => p.id)
-                .toList(growable: false),
+            // P1-4: 存在 coupleLibraryBridge 时由挑图页实时监听 libraryStore 动态刷新候选池，告别静态快照滞后。
+            candidatePhotoIds: widget.coupleLibraryBridge != null
+                ? null
+                : focused?.photos.map((p) => p.id).toList(growable: false),
             onCreateMatchedAlbum: (photoIds) => _createMatchedAlbumFromTriage(
               photoIds,
               theme,
@@ -3394,6 +3429,7 @@ class _HomeShellPageState extends State<HomeShellPage>
       final coupleStore = _activeCoupleSpaceStore;
       final coView = coupleStore?.coViewState;
       if (coView != null &&
+          coView.isFollowing &&
           coView.activePhotoId.isNotEmpty &&
           coView.leaderDeviceId != coupleStore?.myDeviceId) {
         await _joinPartnerCoView(coView, theme);
@@ -3472,6 +3508,7 @@ class _HomeShellPageState extends State<HomeShellPage>
               coupleStore != null &&
               coupleStore.isPaired &&
               coView != null &&
+              coView.isFollowing &&
               coView.activePhotoId.isNotEmpty &&
               coView.leaderDeviceId != coupleStore.myDeviceId;
           if (!hasPartnerCoViewInvite) {
@@ -3757,6 +3794,8 @@ class _HomeShellPageState extends State<HomeShellPage>
                     interactionStore: widget.interactionStore,
                     ritualsStore: _effectiveRitualsStore,
                     coupleSpaceStore: _activeCoupleSpaceStore,
+                    onOpenCoupleActivityFeed: () =>
+                        unawaited(_openCoupleActivityFeed(theme)),
                     safeBottom: safeBottom,
                     scrollToTopSignal: _momentsScrollToTopSignal,
                     onOpenPhotoEntries: (entries, index) =>
@@ -3787,6 +3826,7 @@ class _HomeShellPageState extends State<HomeShellPage>
                         libraryStore: store,
                         interactionStore: widget.interactionStore,
                         ritualsStore: _effectiveRitualsStore,
+                        coupleSpaceStore: _activeCoupleSpaceStore,
                       );
                     },
                     onOpenTimeCapsules: () => _openTimeCapsules(theme),
@@ -3950,14 +3990,7 @@ class _HomeShellPageState extends State<HomeShellPage>
                                 partnerOnline:
                                     coupleStore != null &&
                                     coupleStore.isPaired &&
-                                    (coupleStore
-                                                .space
-                                                .partner
-                                                ?.hasAnyOnlineDevice ==
-                                            true ||
-                                        coupleStore
-                                            .syncStatus
-                                            .isRealtimeConnected),
+                                    coupleStore.hasLiveConnectedPeer,
                                 syncPendingCount:
                                     coupleStore?.pendingOfflineOpCount ?? 0,
                                 hasPartnerUnboundNotice:

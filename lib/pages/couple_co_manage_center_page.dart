@@ -16,6 +16,7 @@ import '../theme/app_window_spec.dart';
 import '../theme/theme_typography.dart';
 import '../widgets/gallery_back_button.dart';
 import '../widgets/gallery_modal_sheet.dart';
+import '../widgets/glass_toast.dart';
 import '../widgets/optical_surface_card.dart';
 import '../widgets/spring_pressable.dart';
 import '../widgets/surface_texture_layer.dart';
@@ -24,18 +25,23 @@ import 'couple_match_triage_page.dart';
 import 'couple_space_hub_page.dart';
 import 'couple_sync_center_page.dart';
 
-/// V11.2 全站统一温柔排他绑定拦截弹窗：
-/// 当用户已绑定或处于有效待配对态却尝试发起新邀请、扫码加入他人空间或扫他人局域网码时，
-/// 清晰温和地说明唯一排他原则，仅提供「知道了」与「前往管理当前绑定」（或「取消当前待配对」），
-/// 绝不提供一键覆盖，确保 1v1 单偶制排他锁零破坏。
+/// V11.2 全站统一温柔排他绑定拦截弹窗（R1 根治死砖死锁版）：
+/// - 当本地处于真实已配对态时，清晰说明唯一排他原则并提供「前往管理当前绑定」或「解除当前绑定」可达出口；
+/// - 当本地显示为未配对（1/2 成员单人离线）却触发硬件排他锁冲突时，识别为异常残留孤儿锁，
+///   直接提供「清除异常残留锁」主按钮，一键清理并恢复配对，绝不给死胡同弹窗把设备锁成砖头！
 Future<void> showExclusiveBindingBlockedDialog(
   BuildContext context, {
   required AdaptivePhotoTheme theme,
   required CoupleSpaceStore store,
   PairingExclusiveLockException? exception,
   VoidCallback? onManageCurrentBinding,
+  VoidCallback? onOpenGracefulUnbind,
   Future<void> Function()? onCancelPendingPairing,
+  Future<void> Function()? onResetOrphanLock,
 }) async {
+  final bool isOrphanHardwareLock = store.isOrphanHardwareLockConflict(
+    exception,
+  );
   final code = exception?.code ??
       (store.isPaired
           ? PairingExclusiveLockCode.alreadyPaired
@@ -56,9 +62,11 @@ Future<void> showExclusiveBindingBlockedDialog(
       exception != null &&
       exception.code != PairingExclusiveLockCode.alreadyPaired;
   final bool isAlreadyPaired =
-      code == PairingExclusiveLockCode.alreadyPaired ||
-      (!hasExplicitNonPairedException && store.isPaired);
+      !isOrphanHardwareLock &&
+      (code == PairingExclusiveLockCode.alreadyPaired ||
+          (!hasExplicitNonPairedException && store.isPaired));
   final bool isPendingLocked =
+      !isOrphanHardwareLock &&
       !isAlreadyPaired &&
       (code == PairingExclusiveLockCode.pairingPendingLocked ||
           (!hasExplicitNonPairedException &&
@@ -66,142 +74,236 @@ Future<void> showExclusiveBindingBlockedDialog(
   final bool isDeviceLimitReached =
       code == PairingExclusiveLockCode.deviceLimitReached;
 
-  final String title = isAlreadyPaired
-      ? '当前已处于双人绑定中'
-      : (isPendingLocked
-            ? '当前有进行中的火漆邀请'
-            : switch (code) {
-                PairingExclusiveLockCode.inviteAlreadyConsumed => '该火漆信物已使用',
-                PairingExclusiveLockCode.inviteExpired => '该火漆信物已过期',
-                PairingExclusiveLockCode.challengeMismatch => '核验口令不匹配',
-                PairingExclusiveLockCode.spaceUnboundTombstone => '该空间已解绑停用',
-                PairingExclusiveLockCode.deviceAuthAlreadyUsed => '该设备授权码已使用',
-                PairingExclusiveLockCode.deviceLimitReached =>
-                  '本账号已绑定满 ${CoupleMember.maxDevicesPerMember} 台设备',
-                _ => '无法完成本次配对操作',
-              });
+  final String title = isOrphanHardwareLock
+      ? '检测到异常残留的绑定锁'
+      : (isAlreadyPaired
+            ? '当前已处于双人绑定中'
+            : (isPendingLocked
+                  ? '当前有进行中的火漆邀请'
+                  : switch (code) {
+                      PairingExclusiveLockCode.inviteAlreadyConsumed =>
+                        '该火漆信物已使用',
+                      PairingExclusiveLockCode.inviteExpired => '该火漆信物已过期',
+                      PairingExclusiveLockCode.challengeMismatch => '核验口令不匹配',
+                      PairingExclusiveLockCode.spaceUnboundTombstone =>
+                        '该空间已解绑停用',
+                      PairingExclusiveLockCode.deviceAuthAlreadyUsed =>
+                        '该设备授权码已使用',
+                      PairingExclusiveLockCode.deviceLimitReached =>
+                        '本账号已绑定满 ${CoupleMember.maxDevicesPerMember} 台设备',
+                      _ => '无法完成本次配对操作',
+                    }));
 
-  final String message = isAlreadyPaired
-      ? '你当前已与「$partnerName」绑定在《$spaceName》双人空间。为守护双人空间的唯一与私密，在解除当前绑定前，无法再与其他人建立配对或加入其他空间。'
-      : (isPendingLocked
-            ? '你发起的《$spaceName》火漆邀请仍在有效期内。若想扫描加入他人的双人空间，请先取消当前待配对邀请。'
-            : (isDeviceLimitReached
-                  ? '本账号最多可绑定 ${CoupleMember.maxDevicesPerMember} 台设备。请先在下方「成员与设备」列表中移除一台不再使用的闲置设备，再重新添加新设备。'
-                  : (exception?.message ??
-                        '当前信物校验未通过，为守护双人空间私密性已自动拦截。')));
+  final String message = isOrphanHardwareLock
+      ? '本机当前处于单人未配对状态，但系统安全存储中残留了上次未清理完的排他绑定锁。点击下方「清除异常残留锁」即可立即恢复配对，不会删除本机任何照片。'
+      : (isAlreadyPaired
+            ? '你当前已与「$partnerName」绑定在《$spaceName》双人空间。为守护双人空间的唯一与私密，在解除当前绑定前，无法再与其他人建立配对或加入其他空间。'
+            : (isPendingLocked
+                  ? '你发起的《$spaceName》火漆邀请仍在有效期内。若想扫描加入他人的双人空间，请先取消当前待配对邀请。'
+                  : (isDeviceLimitReached
+                        ? '本账号最多可绑定 ${CoupleMember.maxDevicesPerMember} 台设备。请先在下方「成员与设备」列表中移除一台不再使用的闲置设备，再重新添加新设备。'
+                        : (exception?.message ??
+                              '当前信物校验未通过，为守护双人空间私密性已自动拦截。'))));
 
-  final IconData iconData = isAlreadyPaired
-      ? Icons.favorite_rounded
-      : (isPendingLocked
-            ? Icons.hourglass_top_rounded
-            : (isDeviceLimitReached
-                  ? Icons.devices_other_rounded
-                  : Icons.shield_outlined));
+  final IconData iconData = isOrphanHardwareLock
+      ? Icons.lock_reset_rounded
+      : (isAlreadyPaired
+            ? Icons.favorite_rounded
+            : (isPendingLocked
+                  ? Icons.hourglass_top_rounded
+                  : (isDeviceLimitReached
+                        ? Icons.devices_other_rounded
+                        : Icons.shield_outlined)));
 
   unawaited(HapticsService.instance.trigger(HapticCue.lightTap));
   await showDialog<void>(
     context: context,
     builder: (dCtx) {
-      return AlertDialog(
-        key: const Key('exclusive_binding_blocked_dialog'),
-        backgroundColor: theme.paperFrameBg,
-        shape: RoundedRectangleBorder(
-          borderRadius: BorderRadius.circular(22),
-          side: BorderSide(
-            color: theme.cardBorderColor,
-            width: theme.cardBorderWidth,
-          ),
-        ),
-        title: Row(
-          children: <Widget>[
-            Container(
-              width: 36,
-              height: 36,
-              decoration: BoxDecoration(
-                shape: BoxShape.circle,
-                color: theme.accentSoft,
+      var resettingOrphan = false;
+      return StatefulBuilder(
+        builder: (dialogCtx, setDialogState) {
+          return AlertDialog(
+            key: const Key('exclusive_binding_blocked_dialog'),
+            backgroundColor: theme.paperFrameBg,
+            shape: RoundedRectangleBorder(
+              borderRadius: BorderRadius.circular(22),
+              side: BorderSide(
+                color: theme.cardBorderColor,
+                width: theme.cardBorderWidth,
               ),
-              child: Icon(iconData, size: 18, color: theme.accent),
             ),
-            const SizedBox(width: 10),
-            Expanded(
-              child: Text(
-                title,
-                maxLines: 2,
-                overflow: TextOverflow.ellipsis,
-                style: ThemeTypography.sectionHeadingStyle(
-                  color: theme.textPrimary,
-                  fontSize: 16.5,
-                  fontWeight: FontWeight.w600,
+            title: Row(
+              children: <Widget>[
+                Container(
+                  width: 36,
+                  height: 36,
+                  decoration: BoxDecoration(
+                    shape: BoxShape.circle,
+                    color: isOrphanHardwareLock
+                        ? theme.dangerColor.withValues(alpha: 0.14)
+                        : theme.accentSoft,
+                  ),
+                  child: Icon(
+                    iconData,
+                    size: 18,
+                    color: isOrphanHardwareLock
+                        ? theme.dangerColor
+                        : theme.accent,
+                  ),
                 ),
-              ),
+                const SizedBox(width: 10),
+                Expanded(
+                  child: Text(
+                    title,
+                    maxLines: 2,
+                    overflow: TextOverflow.ellipsis,
+                    style: ThemeTypography.sectionHeadingStyle(
+                      color: theme.textPrimary,
+                      fontSize: 16.5,
+                      fontWeight: FontWeight.w600,
+                    ),
+                  ),
+                ),
+              ],
             ),
-          ],
-        ),
-        content: SingleChildScrollView(
-          child: Text(
-            message,
-            style: ThemeTypography.bodyStyle(
-              color: theme.textSecondary,
-              fontSize: 13.6,
-              height: 1.55,
-            ),
-          ),
-        ),
-        actions: <Widget>[
-          if (isAlreadyPaired && onManageCurrentBinding != null)
-            TextButton(
-              key: const Key('exclusive_lock_manage_btn'),
-              onPressed: () {
-                if (ModalRoute.of(dCtx)?.isCurrent == true) {
-                  Navigator.of(dCtx).pop();
-                }
-                onManageCurrentBinding();
-              },
+            content: SingleChildScrollView(
               child: Text(
-                '前往管理当前绑定',
+                message,
                 style: ThemeTypography.bodyStyle(
-                  color: theme.accent,
-                  fontSize: 13.4,
-                  fontWeight: FontWeight.w500,
+                  color: theme.textSecondary,
+                  fontSize: 13.6,
+                  height: 1.55,
                 ),
               ),
             ),
-          if (isPendingLocked && onCancelPendingPairing != null)
-            TextButton(
-              key: const Key('exclusive_lock_cancel_pending_btn'),
-              onPressed: () async {
-                if (ModalRoute.of(dCtx)?.isCurrent == true) {
-                  Navigator.of(dCtx).pop();
-                }
-                await onCancelPendingPairing();
-              },
-              child: Text(
-                '取消当前待配对',
-                style: ThemeTypography.bodyStyle(
-                  color: theme.dangerColor,
-                  fontSize: 13.4,
-                  fontWeight: FontWeight.w500,
+            actions: <Widget>[
+              if (isOrphanHardwareLock)
+                TextButton(
+                  key: const Key('exclusive_lock_reset_orphan_btn'),
+                  onPressed: resettingOrphan
+                      ? null
+                      : () async {
+                          setDialogState(() => resettingOrphan = true);
+                          var resetSucceeded = true;
+                          try {
+                            if (onResetOrphanLock != null) {
+                              await onResetOrphanLock();
+                              resetSucceeded = !store.hasOrphanNativeBindingLock;
+                            } else {
+                              resetSucceeded =
+                                  await store.forceResetOrphanBindingLock();
+                            }
+                          } catch (_) {
+                            resetSucceeded = false;
+                          } finally {
+                            if (dialogCtx.mounted &&
+                                ModalRoute.of(dialogCtx)?.isCurrent == true) {
+                              Navigator.of(dialogCtx).pop();
+                            }
+                          }
+                          if (onResetOrphanLock == null && context.mounted) {
+                            GlassToast.show(
+                              context,
+                              resetSucceeded
+                                  ? '已清除异常残留的绑定锁，现在可以重新配对'
+                                  : '未能清除硬件残留锁，请重启应用后重试',
+                              theme: theme,
+                              icon: resetSucceeded
+                                  ? Icons.lock_open_rounded
+                                  : Icons.error_outline_rounded,
+                            );
+                          }
+                        },
+                  child: Text(
+                    resettingOrphan ? '正在清除…' : '清除异常残留锁',
+                    style: ThemeTypography.bodyStyle(
+                      color: theme.dangerColor,
+                      fontSize: 13.6,
+                      fontWeight: FontWeight.w600,
+                    ),
+                  ),
+                ),
+              if (isAlreadyPaired && onManageCurrentBinding != null)
+                TextButton(
+                  key: const Key('exclusive_lock_manage_btn'),
+                  onPressed: () {
+                    if (ModalRoute.of(dialogCtx)?.isCurrent == true) {
+                      Navigator.of(dialogCtx).pop();
+                    }
+                    onManageCurrentBinding();
+                  },
+                  child: Text(
+                    '前往管理当前绑定',
+                    style: ThemeTypography.bodyStyle(
+                      color: theme.accent,
+                      fontSize: 13.4,
+                      fontWeight: FontWeight.w500,
+                    ),
+                  ),
+                ),
+              if (isAlreadyPaired &&
+                  onManageCurrentBinding == null &&
+                  onOpenGracefulUnbind != null)
+                TextButton(
+                  key: const Key('exclusive_lock_unbind_btn'),
+                  onPressed: () {
+                    if (ModalRoute.of(dialogCtx)?.isCurrent == true) {
+                      Navigator.of(dialogCtx).pop();
+                    }
+                    onOpenGracefulUnbind();
+                  },
+                  child: Text(
+                    '解除当前绑定',
+                    style: ThemeTypography.bodyStyle(
+                      color: theme.dangerColor,
+                      fontSize: 13.4,
+                      fontWeight: FontWeight.w600,
+                    ),
+                  ),
+                ),
+              if (isPendingLocked)
+                TextButton(
+                  key: const Key('exclusive_lock_cancel_pending_btn'),
+                  onPressed: () async {
+                    if (ModalRoute.of(dialogCtx)?.isCurrent == true) {
+                      Navigator.of(dialogCtx).pop();
+                    }
+                    if (onCancelPendingPairing != null) {
+                      await onCancelPendingPairing();
+                    } else {
+                      await store.cancelPendingPairing();
+                    }
+                  },
+                  child: Text(
+                    '取消当前待配对',
+                    style: ThemeTypography.bodyStyle(
+                      color: theme.dangerColor,
+                      fontSize: 13.4,
+                      fontWeight: FontWeight.w500,
+                    ),
+                  ),
+                ),
+              TextButton(
+                key: const Key('exclusive_lock_ack_btn'),
+                onPressed: resettingOrphan
+                    ? null
+                    : () {
+                        if (ModalRoute.of(dialogCtx)?.isCurrent == true) {
+                          Navigator.of(dialogCtx).pop();
+                        }
+                      },
+                child: Text(
+                  isPendingLocked ? '继续等待' : '知道了',
+                  style: ThemeTypography.bodyStyle(
+                    color: theme.textPrimary,
+                    fontSize: 13.6,
+                    fontWeight: FontWeight.w600,
+                  ),
                 ),
               ),
-            ),
-          TextButton(
-            key: const Key('exclusive_lock_ack_btn'),
-            onPressed: () {
-              if (ModalRoute.of(dCtx)?.isCurrent == true) {
-                Navigator.of(dCtx).pop();
-              }
-            },
-            child: Text(
-              isPendingLocked ? '继续等待' : '知道了',
-              style: ThemeTypography.bodyStyle(
-                color: theme.textPrimary,
-                fontSize: 13.6,
-                fontWeight: FontWeight.w600,
-              ),
-            ),
-          ),
-        ],
+            ],
+          );
+        },
       );
     },
   );
@@ -244,6 +346,7 @@ class CoupleCoManageCenterPage extends StatefulWidget {
     this.photoPreviewBuilder,
     this.onOpenPhoto,
     this.onConnectLan,
+    this.onConnectLanWithCandidates,
     this.onConnectWebDav,
     this.onConnectCloud,
     this.albumId = 'album_default',
@@ -267,6 +370,12 @@ class CoupleCoManageCenterPage extends StatefulWidget {
   photoPreviewBuilder;
   final ValueChanged<String>? onOpenPhoto;
   final Future<bool> Function(String host, int port)? onConnectLan;
+  final Future<bool> Function(
+    String host,
+    int port,
+    List<String> candidateHosts,
+  )?
+  onConnectLanWithCandidates;
   final Future<bool> Function(SyncTransportConfig config)? onConnectWebDav;
   final Future<bool> Function(SyncTransportConfig config)? onConnectCloud;
   final String albumId;
@@ -1490,6 +1599,7 @@ class _CoupleCoManageCenterPageState extends State<CoupleCoManageCenterPage> {
         embedded: true,
         coupleLibraryBridge: bridge,
         onConnectLan: widget.onConnectLan,
+        onConnectLanWithCandidates: widget.onConnectLanWithCandidates,
         onConnectWebDav: widget.onConnectWebDav,
         onConnectCloud: widget.onConnectCloud,
         onOpenPairingHub: () => _selectTab(CoupleCoManageTab.space),

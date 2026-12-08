@@ -745,6 +745,12 @@ class CoupleSyncMergeEngine {
   PartnerUnboundNotice? _recordedUnbindNotice;
   HlcTimestamp? _unbindClock;
   HlcTimestamp? _spaceMetaClock;
+  final Map<String, HlcTimestamp> _spaceMetaFieldClocks =
+      <String, HlcTimestamp>{};
+  final Map<String, String> _memberDisplayNames = <String, String>{};
+
+  Map<String, String> get memberDisplayNames =>
+      Map<String, String>.unmodifiable(_memberDisplayNames);
 
   final List<String> _appliedOpOrder = <String>[];
   final Set<String> _appliedOpIds = <String>{};
@@ -798,6 +804,8 @@ class CoupleSyncMergeEngine {
     _recordedUnbindNotice = null;
     _unbindClock = null;
     _spaceMetaClock = null;
+    _spaceMetaFieldClocks.clear();
+    _memberDisplayNames.clear();
     _appliedOpOrder.clear();
     _appliedOpIds.clear();
     _watermarkHlc = null;
@@ -976,6 +984,10 @@ class CoupleSyncMergeEngine {
     if (clean.isEmpty) return null;
     return _diaryById[clean];
   }
+
+  /// 全量双人交换日记只读快照（供语音防误删白名单与按需同步扫描使用）。
+  List<ExchangeDiaryEntry> get allDiaryEntries =>
+      List<ExchangeDiaryEntry>.unmodifiable(_diaryById.values);
 
   /// 按语音留声文件名反查已持久化的 Cloud CAS `voiceCipherSha256`（冷启重拉兜底）。
   String? findVoiceCipherSha256ByFileName(String voiceFileName) {
@@ -1233,6 +1245,8 @@ class CoupleSyncMergeEngine {
     _recordedUnbindNotice = null;
     _unbindClock = null;
     _spaceMetaClock = null;
+    _spaceMetaFieldClocks.clear();
+    _memberDisplayNames.clear();
     _markStateMutated();
 
     final rawAlbums = snapshot['albums'];
@@ -1519,6 +1533,26 @@ class CoupleSyncMergeEngine {
     if (snapshot['spaceMetaClock'] != null) {
       _spaceMetaClock = HlcTimestamp.fromJson(snapshot['spaceMetaClock']);
     }
+    final rawSpaceMetaFieldClocks = snapshot['spaceMetaFieldClocks'];
+    if (rawSpaceMetaFieldClocks is Map) {
+      for (final e in rawSpaceMetaFieldClocks.entries) {
+        if (e.value != null) {
+          _spaceMetaFieldClocks[e.key.toString()] = HlcTimestamp.fromJson(
+            e.value,
+          );
+        }
+      }
+    }
+    final rawMemberDisplayNames = snapshot['memberDisplayNames'];
+    if (rawMemberDisplayNames is Map) {
+      for (final e in rawMemberDisplayNames.entries) {
+        final memberId = e.key.toString().trim();
+        final name = e.value?.toString().trim() ?? '';
+        if (memberId.isNotEmpty && name.isNotEmpty) {
+          _memberDisplayNames[memberId] = name;
+        }
+      }
+    }
     final rawUnknownOps = snapshot['preservedUnknownOps'];
     if (rawUnknownOps is Map) {
       for (final e in rawUnknownOps.entries) {
@@ -1612,6 +1646,36 @@ class CoupleSyncMergeEngine {
   }
 
   MergeApplyResult _applySpaceMetaUpdate(SyncOp op) {
+    final field = (op.payload['field'] as String?)?.trim() ?? '';
+    if (field.isNotEmpty) {
+      final memberScope = field == 'memberDisplayName'
+          ? op.authorMemberId.trim()
+          : '';
+      final clockKey = memberScope.isNotEmpty
+          ? '$field:$memberScope'
+          : 'field:$field';
+      final prevClock = _spaceMetaFieldClocks[clockKey];
+      if (prevClock != null && op.hlc <= prevClock) {
+        return MergeApplyResult(
+          opId: op.opId,
+          outcome: MergeApplyOutcome.staleIgnored,
+          canonicalEntityId: op.entityId,
+        );
+      }
+      _spaceMetaFieldClocks[clockKey] = op.hlc;
+      if (field == 'memberDisplayName' && memberScope.isNotEmpty) {
+        final incomingName =
+            (op.payload['memberDisplayName'] as String?)?.trim() ?? '';
+        if (incomingName.isNotEmpty) {
+          _memberDisplayNames[memberScope] = incomingName;
+        }
+      }
+      return MergeApplyResult(
+        opId: op.opId,
+        outcome: MergeApplyOutcome.applied,
+        canonicalEntityId: op.entityId,
+      );
+    }
     if (_spaceMetaClock != null && op.hlc <= _spaceMetaClock!) {
       return MergeApplyResult(
         opId: op.opId,
@@ -4014,6 +4078,8 @@ class CoupleSyncMergeEngine {
           _memberDevices,
           (inner) => sortedMap(inner, (v) => v.toJson()),
         ),
+      if (_memberDisplayNames.isNotEmpty)
+        'memberDisplayNames': sortedMap(_memberDisplayNames, (v) => v),
     };
 
     if (includeInternalClocks) {
@@ -4022,6 +4088,12 @@ class CoupleSyncMergeEngine {
       }
       if (_spaceMetaClock != null) {
         result['spaceMetaClock'] = _spaceMetaClock!.toJson();
+      }
+      if (_spaceMetaFieldClocks.isNotEmpty) {
+        result['spaceMetaFieldClocks'] = sortedMap(
+          _spaceMetaFieldClocks,
+          (v) => v.toJson(),
+        );
       }
       if (_preservedUnknownOps.isNotEmpty) {
         result['preservedUnknownOps'] = sortedMap(

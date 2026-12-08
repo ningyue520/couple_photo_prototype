@@ -1790,6 +1790,7 @@ class SyncTransportConfig {
     this.endpointUrl,
     this.lanHost,
     this.lanPort,
+    this.lanCandidateHosts = const <String>[],
     this.webdavBaseUrl,
     this.webdavUsername,
     this.webdavRootPath = '/withyou_sync',
@@ -1807,6 +1808,7 @@ class SyncTransportConfig {
   final String? endpointUrl;
   final String? lanHost;
   final int? lanPort;
+  final List<String> lanCandidateHosts;
   final String? webdavBaseUrl;
   final String? webdavUsername;
   final String webdavRootPath;
@@ -1816,10 +1818,58 @@ class SyncTransportConfig {
   final bool onWifi;
   final Map<String, Object?> extra;
 
+  /// 解析可选的多候选局域网地址列表（兼容 `List`、`Iterable` 或逗号分隔字符串，按顺序去重）。
+  static List<String> parseLanCandidateHosts(Object? raw) {
+    final result = <String>[];
+    void addHost(String value) {
+      final clean = value.trim();
+      if (clean.isNotEmpty && !result.contains(clean)) {
+        result.add(clean);
+      }
+    }
+
+    if (raw is Iterable) {
+      for (final item in raw) {
+        if (item is String) {
+          addHost(item);
+        }
+      }
+    } else if (raw is String) {
+      for (final segment in raw.split(RegExp(r'[\s,;]+'))) {
+        addHost(segment);
+      }
+    }
+    return List<String>.unmodifiable(result);
+  }
+
+  /// 汇总主地址 `lanHost`、显式 `lanCandidateHosts` 以及 `extra` 中的候选地址（保序去重）。
+  List<String> get resolvedLanCandidateHosts {
+    final merged = <String>[];
+    void addIfMissing(String? raw) {
+      final clean = raw?.trim();
+      if (clean != null && clean.isNotEmpty && !merged.contains(clean)) {
+        merged.add(clean);
+      }
+    }
+
+    addIfMissing(lanHost);
+    for (final host in lanCandidateHosts) {
+      addIfMissing(host);
+    }
+    for (final host in parseLanCandidateHosts(extra['lanCandidateHosts'])) {
+      addIfMissing(host);
+    }
+    for (final host in parseLanCandidateHosts(extra['candidateHosts'])) {
+      addIfMissing(host);
+    }
+    return List<String>.unmodifiable(merged);
+  }
+
   SyncTransportConfig copyWith({
     String? endpointUrl,
     String? lanHost,
     int? lanPort,
+    List<String>? lanCandidateHosts,
     String? webdavBaseUrl,
     String? webdavUsername,
     String? webdavRootPath,
@@ -1837,6 +1887,7 @@ class SyncTransportConfig {
       endpointUrl: endpointUrl ?? this.endpointUrl,
       lanHost: lanHost ?? this.lanHost,
       lanPort: lanPort ?? this.lanPort,
+      lanCandidateHosts: lanCandidateHosts ?? this.lanCandidateHosts,
       webdavBaseUrl: webdavBaseUrl ?? this.webdavBaseUrl,
       webdavUsername: webdavUsername ?? this.webdavUsername,
       webdavRootPath: webdavRootPath ?? this.webdavRootPath,
@@ -2015,6 +2066,7 @@ class SyncPeerPresence {
     required this.deviceName,
     this.host,
     this.port,
+    this.candidateHosts = const <String>[],
     this.discoveredAtMs = 0,
     this.isOnline = true,
   });
@@ -2024,8 +2076,24 @@ class SyncPeerPresence {
   final String deviceName;
   final String? host;
   final int? port;
+  final List<String> candidateHosts;
   final int discoveredAtMs;
   final bool isOnline;
+
+  List<String> get resolvedCandidateHosts {
+    final merged = <String>[];
+    final primary = host?.trim();
+    if (primary != null && primary.isNotEmpty) {
+      merged.add(primary);
+    }
+    for (final candidate in candidateHosts) {
+      final clean = candidate.trim();
+      if (clean.isNotEmpty && !merged.contains(clean)) {
+        merged.add(clean);
+      }
+    }
+    return List<String>.unmodifiable(merged);
+  }
 }
 
 /// 三档可插拔双人同步传输统一抽象接口。

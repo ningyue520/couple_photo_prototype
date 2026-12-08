@@ -465,12 +465,60 @@ class _CoupleActivityFeedPageState extends State<CoupleActivityFeedPage> {
     setState(() => _busyPhotoIds.add(photo.photoId));
     unawaited(HapticsService.instance.trigger(HapticCue.lightTap));
     try {
-      final MergeApplyResult res = await widget.store.hidePhotoForMeOnly(
-        photoId: photo.photoId,
-        hidden: false,
+      final canonical = widget.store.mergeEngine.resolveCanonicalPhotoId(
+        photo.photoId,
       );
+      final myId = widget.store.myMemberId;
+      final bridge = widget.bridge;
+      bool didMutate = false;
+      if (bridge != null) {
+        final wasHiddenInBridge =
+            bridge.hiddenForMePhotoIds.contains(photo.photoId) ||
+            bridge.hiddenForMePhotoIds.contains(canonical);
+        final wasHiddenInEngine =
+            widget.store.mergeEngine.photos[canonical]?.hiddenByMemberIds
+                .contains(myId) ==
+            true;
+        var resolvedAlbumId = photo.albumId.trim();
+        if (resolvedAlbumId.isEmpty) {
+          for (final album in bridge.libraryStore.albums) {
+            if (album.photos.any(
+              (p) => p.id == photo.photoId || p.id == canonical,
+            )) {
+              resolvedAlbumId = album.albumId;
+              break;
+            }
+          }
+        }
+        // P1-3: 统一走 CoupleLibraryBridge.hidePhotoForMeOnly(hidden: false) 同步移除本地 _hiddenForMePhotoIds 缓存。
+        await bridge.hidePhotoForMeOnly(
+          albumId: resolvedAlbumId,
+          photoId: photo.photoId,
+          hidden: false,
+        );
+        final stillHiddenInEngine =
+            widget.store.mergeEngine.photos[canonical]?.hiddenByMemberIds
+                .contains(myId) ==
+            true;
+        if (stillHiddenInEngine) {
+          final fallbackRes = await widget.store.hidePhotoForMeOnly(
+            photoId: photo.photoId,
+            hidden: false,
+          );
+          didMutate =
+              wasHiddenInBridge || wasHiddenInEngine || fallbackRes.didMutateState;
+        } else {
+          didMutate = wasHiddenInBridge || wasHiddenInEngine;
+        }
+      } else {
+        final MergeApplyResult res = await widget.store.hidePhotoForMeOnly(
+          photoId: photo.photoId,
+          hidden: false,
+        );
+        didMutate = res.didMutateState;
+      }
       if (!mounted) return;
-      if (!res.didMutateState) {
+      if (!didMutate) {
         GlassToast.show(
           context,
           '该照片已处于可见状态',

@@ -1,3 +1,4 @@
+import 'dart:async';
 import 'dart:convert';
 import 'dart:io';
 
@@ -1126,5 +1127,1614 @@ void main() {
       expect(storeA.space.partner!.displayName, 'Ta');
       expect(storeB.space.partner!.displayName, 'Ta');
     });
+  });
+
+  group('R1 传输层与协议层根治回归（事件路由/停服同步/解绑送达/时钟偏移/多候选探测/大块分片）', () {
+    test(
+      '[P0-01] 进程级原生事件路由器防止临时实例 dispose 冲垮正式实例 onCancel，并支持 eventStreamOverride 注入',
+      () async {
+        const methodCh = MethodChannel('test/r1_p0_01_method_ch');
+        const eventCh = EventChannel('test/r1_p0_01_event_ch');
+        var listenCount = 0;
+        var cancelCount = 0;
+        MockStreamHandlerEventSink? activeSink;
+
+        final messenger =
+            TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger;
+        messenger.setMockMethodCallHandler(methodCh, (call) async {
+          switch (call.method) {
+            case 'getLocalLanAddress':
+              return <String, Object?>{
+                'host': '192.168.43.1',
+                'port': 48801,
+                'serverRunning': true,
+              };
+            case 'startLanDiscoveryAndServer':
+              return <String, Object?>{
+                'ok': true,
+                'host': '192.168.43.1',
+                'port': 48801,
+              };
+            case 'listDiscoveredPeers':
+              return <String, Object?>{'running': true};
+            case 'stopLanService':
+              return <String, Object?>{'ok': true};
+            default:
+              return null;
+          }
+        });
+        messenger.setMockStreamHandler(
+          eventCh,
+          MockStreamHandler.inline(
+            onListen: (_, sink) {
+              listenCount += 1;
+              activeSink = sink;
+            },
+            onCancel: (_) {
+              cancelCount += 1;
+              activeSink = null;
+            },
+          ),
+        );
+        addTearDown(() async {
+          await LanRealtimeTransport.debugResetNativeEventRouters(
+            channelName: eventCh.name,
+          );
+          messenger.setMockMethodCallHandler(methodCh, null);
+          messenger.setMockStreamHandler(eventCh, null);
+        });
+
+        final tempLan = LanRealtimeTransport.live(
+          channel: methodCh,
+          eventChannel: eventCh,
+        );
+        final mainLan = LanRealtimeTransport.live(
+          channel: methodCh,
+          eventChannel: eventCh,
+        );
+        addTearDown(tempLan.dispose);
+        addTearDown(mainLan.dispose);
+
+        const cfg = SyncTransportConfig(
+          spaceId: 'spc_r1_router',
+          memberId: 'mem_a',
+          deviceId: 'dev_phone_a',
+        );
+        expect(await tempLan.connect(cfg), isTrue);
+        expect(await mainLan.connect(cfg), isTrue);
+        expect(listenCount, 1, reason: '多实例共享同一 EventChannel 只应建立 1 次原生订阅');
+
+        // 释放临时配对实例，绝不可触发原生 onCancel 踩踏正式实例
+        await tempLan.dispose();
+        expect(cancelCount, 0);
+        expect(activeSink, isNotNull);
+
+        activeSink!.success(<String, Object?>{
+          'type': 'lan_peer_connected',
+          'peerId': 'dev_pad_b',
+        });
+        await Future<void>.delayed(const Duration(milliseconds: 20));
+        expect(mainLan.hasConnectedPeer, isTrue);
+        expect(mainLan.connectedPeerIds, contains('dev_pad_b'));
+
+        // 最后一个实例释放时才串行释放底层订阅
+        await mainLan.dispose();
+        expect(cancelCount, 1);
+
+        // 验证纯单测 eventStreamOverride 注入与断开取消
+        final overrideCtrl = StreamController<Object?>.broadcast();
+        addTearDown(overrideCtrl.close);
+        final injectedLan = LanRealtimeTransport(
+          channel: methodCh,
+          eventStreamOverride: overrideCtrl.stream,
+          listenNativeEventChannel: true,
+          autoConnectDiscoveredPeers: false,
+        );
+        addTearDown(injectedLan.dispose);
+        expect(await injectedLan.connect(cfg), isTrue);
+        overrideCtrl.add(<String, Object?>{
+          'type': 'lan_peer_connected',
+          'peerId': 'dev_override_peer',
+        });
+        await Future<void>.delayed(const Duration(milliseconds: 20));
+        expect(injectedLan.connectedPeerIds, contains('dev_override_peer'));
+        await injectedLan.disconnect();
+        overrideCtrl.add(<String, Object?>{
+          'type': 'lan_peer_connected',
+          'peerId': 'dev_after_disconnect',
+        });
+        await Future<void>.delayed(const Duration(milliseconds: 20));
+        expect(injectedLan.connectedPeerIds, isEmpty);
+      },
+    );
+
+    test(
+      '[P0-04] lan_server_stopped、后台杀服重检、connectedPeers 全量差集清理僵尸对端及 listening 态分离',
+      () async {
+        const ch = MethodChannel('test/r1_p0_04_state_sync_ch');
+        var nativeRunning = true;
+        var nativeConnectedPeers = <String>['dev_pad_1', 'dev_pad_zombie'];
+        var startServerCount = 0;
+
+        TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger
+            .setMockMethodCallHandler(ch, (call) async {
+              switch (call.method) {
+                case 'startLanDiscoveryAndServer':
+                  startServerCount += 1;
+                  nativeRunning = true;
+                  return <String, Object?>{
+                    'ok': true,
+                    'host': '192.168.43.1',
+                    'port': 48804,
+                  };
+                case 'listDiscoveredPeers':
+                  return <String, Object?>{
+                    'running': nativeRunning,
+                    'localHost': '192.168.43.1',
+                    'localPort': nativeRunning ? 48804 : 0,
+                    'connectedPeers': nativeRunning
+                        ? nativeConnectedPeers
+                        : const <String>[],
+                    'discoveredPeers': const <Object?>[],
+                  };
+                case 'stopLanService':
+                  nativeRunning = false;
+                  return <String, Object?>{'ok': true};
+                default:
+                  return null;
+              }
+            });
+        addTearDown(() {
+          TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger
+              .setMockMethodCallHandler(ch, null);
+        });
+
+        final lan = LanRealtimeTransport(
+          channel: ch,
+          listenNativeEventChannel: false,
+          autoConnectDiscoveredPeers: false,
+        );
+        addTearDown(lan.dispose);
+        final connEvents = <LanPeerConnectionEvent>[];
+        lan.peerConnectionEvents.listen(connEvents.add);
+
+        const cfg = SyncTransportConfig(
+          spaceId: 'spc_r1_p04',
+          memberId: 'mem_a',
+          deviceId: 'dev_phone_a',
+        );
+        expect(await lan.connect(cfg), isTrue);
+        expect(startServerCount, 1);
+        expect(lan.serverRunning, isTrue);
+        expect(lan.hasConnectedPeer, isTrue);
+        expect(lan.isListening, isFalse);
+        expect(lan.connectedPeerIds, containsAll(<String>['dev_pad_1', 'dev_pad_zombie']));
+
+        // 1. 原生 connectedPeers 做全量差集同步：移除已断连的僵尸 dev_pad_zombie
+        nativeConnectedPeers = <String>['dev_pad_1'];
+        await lan.refreshDiscoveredPeers(triggerRescan: false);
+        await Future<void>.delayed(Duration.zero);
+        expect(lan.connectedPeerIds, <String>{'dev_pad_1'});
+        expect(
+          connEvents.any((e) => e.peerId == 'dev_pad_zombie' && !e.connected),
+          isTrue,
+        );
+
+        // 2. 所有对端离线但本机仍在监听 -> 明确进入 isListening（connecting）绝不假绿
+        nativeConnectedPeers = <String>[];
+        expect(await lan.checkHealth(), isTrue);
+        expect(lan.serverRunning, isTrue);
+        expect(lan.hasConnectedPeer, isFalse);
+        expect(lan.isListening, isTrue);
+        expect(lan.connectionState, SyncTransportConnectionState.connecting);
+
+        // 3. 模拟切后台原生被杀服：先由 connect() 核实真实 running 状态并自动重启服务
+        nativeRunning = false;
+        expect(await lan.connect(cfg), isTrue);
+        expect(
+          startServerCount,
+          2,
+          reason: '原生已停服时 connect() 绝不能复用假阳性 _serverRunning，必须重新起服',
+        );
+
+        // 4. 原生通过 EventChannel 推送 lan_server_stopped -> 立即重置全部状态与连接对端
+        lan.handleNativeEvent(<String, Object?>{
+          'type': 'lan_peer_connected',
+          'peerId': 'dev_pad_live',
+        });
+        expect(lan.hasConnectedPeer, isTrue);
+        lan.handleNativeEvent(<String, Object?>{
+          'type': 'lan_server_stopped',
+          'reason': '后台资源回收停服',
+        });
+        await Future<void>.delayed(Duration.zero);
+        expect(lan.serverRunning, isFalse);
+        expect(lan.hasConnectedPeer, isFalse);
+        expect(lan.isListening, isFalse);
+        expect(lan.connectionState, SyncTransportConnectionState.disconnected);
+        expect(
+          connEvents.any((e) => e.peerId == 'dev_pad_live' && !e.connected),
+          isTrue,
+        );
+      },
+    );
+
+    test(
+      '[P0-05] notifySpaceUnbound 先发高优先级在线解绑控制帧+flush 再落墓碑，收端验签秒解绑且 stopLanService 超时不挂死',
+      () async {
+        const ch = MethodChannel('test/r1_p0_05_unbind_ch');
+        final order = <String>[];
+        Uint8List? capturedUnbindFrame;
+        var hangStopService = false;
+
+        TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger
+            .setMockMethodCallHandler(ch, (call) async {
+              final args = call.arguments is Map
+                  ? Map<String, Object?>.from(call.arguments as Map)
+                  : const <String, Object?>{};
+              switch (call.method) {
+                case 'startLanDiscoveryAndServer':
+                  return <String, Object?>{
+                    'ok': true,
+                    'host': '192.168.43.1',
+                    'port': 48805,
+                  };
+                case 'listDiscoveredPeers':
+                  return <String, Object?>{
+                    'running': true,
+                    'connectedPeers': <String>['dev_pad_b'],
+                  };
+                case 'sendLanFrame':
+                  final fk = args['frameKind'] as String?;
+                  order.add('sendLanFrame:$fk');
+                  if (fk == 'space_unbound') {
+                    capturedUnbindFrame = args['payloadBytes'] as Uint8List;
+                  }
+                  return <String, Object?>{'ok': true};
+                case 'markSpaceUnboundTombstone':
+                  order.add('markSpaceUnboundTombstone');
+                  return <String, Object?>{'ok': true};
+                case 'stopLanService':
+                  if (hangStopService) {
+                    return Completer<Object?>().future;
+                  }
+                  return <String, Object?>{'ok': true};
+                default:
+                  return null;
+              }
+            });
+        addTearDown(() {
+          TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger
+              .setMockMethodCallHandler(ch, null);
+        });
+
+        const spaceId = 'spc_r1_unbind';
+        const spaceKey = 'r1-p0-05-space-key-material';
+        const unboundAtMs = 1785000001000;
+        final validProof = SyncCryptoHelper.computeCloudUnbindProof(
+          spaceKeyMaterial: spaceKey,
+          spaceId: spaceId,
+          unboundByMemberId: 'mem_a',
+          unboundAtMs: unboundAtMs,
+        );
+
+        final sender = LanRealtimeTransport(
+          channel: ch,
+          unbindFrameFlushDelay: const Duration(milliseconds: 20),
+          stopLanServiceTimeout: const Duration(milliseconds: 60),
+        );
+        addTearDown(sender.dispose);
+        expect(
+          await sender.connect(
+            const SyncTransportConfig(
+              spaceId: spaceId,
+              memberId: 'mem_a',
+              deviceId: 'dev_phone_a',
+            ),
+          ),
+          isTrue,
+        );
+        expect(sender.hasConnectedPeer, isTrue);
+
+        final marked = await sender.notifySpaceUnbound(
+          spaceId: spaceId,
+          initiatorMemberId: 'mem_a',
+          initiatorDisplayName: '小安',
+          unboundAtMs: unboundAtMs,
+          reason: 'user_unbind',
+          unbindProof: validProof,
+        );
+        expect(marked, isTrue);
+        expect(order, <String>[
+          'sendLanFrame:space_unbound',
+          'markSpaceUnboundTombstone',
+        ]);
+        expect(capturedUnbindFrame, isNotNull);
+
+        // 收端（平板）收到该实时控制帧并验签通过 -> 立即推送已验签 RemoteUnbindSignal 并断开
+        final receiver = LanRealtimeTransport(
+          channel: ch,
+          unbindProofVerifier: ({
+            required String spaceId,
+            required String unboundByMemberId,
+            required int unboundAtMs,
+            required String unbindProof,
+          }) async => SyncCryptoHelper.verifyCloudUnbindProof(
+            spaceKeyMaterial: spaceKey,
+            spaceId: spaceId,
+            unboundByMemberId: unboundByMemberId,
+            unboundAtMs: unboundAtMs,
+            actualProof: unbindProof,
+          ),
+        );
+        addTearDown(receiver.dispose);
+        final verifiedSignals = <RemoteUnbindSignal>[];
+        final unverifiedNotices = <RemoteUnbindSignal>[];
+        receiver.remoteUnbindSignals.listen(verifiedSignals.add);
+        receiver.unverifiedRemoteUnbindNotices.listen(unverifiedNotices.add);
+
+        await receiver.connect(
+          const SyncTransportConfig(
+            spaceId: spaceId,
+            memberId: 'mem_b',
+            deviceId: 'dev_pad_b',
+          ),
+        );
+
+        // 先测伪造错误 proof 的控制帧 -> 绝不进 verifiedSignals，但必须进入 unverifiedNotices
+        final forgedFrame = Uint8List.fromList(
+          utf8.encode(
+            jsonEncode(<String, Object?>{
+              'frameKind': 'space_unbound',
+              'spaceId': spaceId,
+              'initiatorMemberId': 'mem_a',
+              'unboundAtMs': unboundAtMs,
+              'unbindProof':
+                  '0000000000000000000000000000000000000000000000000000000000000000',
+            }),
+          ),
+        );
+        receiver.handleNativeEvent(<String, Object?>{
+          'type': 'lan_frame',
+          'peerId': 'dev_phone_a',
+          'payloadBytes': forgedFrame,
+        });
+        await Future<void>.delayed(const Duration(milliseconds: 30));
+        expect(verifiedSignals, isEmpty);
+        expect(unverifiedNotices.length, 1);
+
+        // 再投递真实已签名控制帧 -> 立刻触发 verifiedCryptographically == true
+        receiver.handleNativeEvent(<String, Object?>{
+          'type': 'lan_frame',
+          'peerId': 'dev_phone_a',
+          'payloadBytes': capturedUnbindFrame,
+        });
+        await Future<void>.delayed(const Duration(milliseconds: 40));
+        expect(verifiedSignals.length, 1);
+        expect(verifiedSignals.single.verifiedCryptographically, isTrue);
+        expect(verifiedSignals.single.viaOfflineTombstone, isFalse);
+
+        // 验证原生 stopLanService 卡死时 disconnect() 在保护超时内干净返回不挂死
+        hangStopService = true;
+        final sw = Stopwatch()..start();
+        await sender.disconnect();
+        sw.stop();
+        expect(sw.elapsedMilliseconds, lessThan(1000));
+        expect(sender.connectionState, SyncTransportConnectionState.disconnected);
+      },
+    );
+
+    test(
+      '[P0-06 & P1-02] CLOCK_SKEW 显式诊断与上抛、UNVERIFIED_SPACE_UNBOUND 非静默上报、同屏跨机 8 分钟时钟偏移自适应',
+      () async {
+        const ch = MethodChannel('test/r1_p0_06_clock_ch');
+        var localNowMs = 1786000000000;
+
+        TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger
+            .setMockMethodCallHandler(ch, (call) async {
+              switch (call.method) {
+                case 'startLanDiscoveryAndServer':
+                  return <String, Object?>{
+                    'ok': true,
+                    'host': '192.168.43.1',
+                    'port': 48806,
+                  };
+                case 'listDiscoveredPeers':
+                  return <String, Object?>{'running': true};
+                case 'connectLanPeer':
+                  throw PlatformException(
+                    code: 'LAN_AUTH_FAILED',
+                    message: 'Handshake rejected: CLOCK_SKEW',
+                    details: <String, Object?>{
+                      'authError': 'CLOCK_SKEW',
+                      'serverTsMs': localNowMs + 600000,
+                    },
+                  );
+                case 'sendLanFrame':
+                  return <String, Object?>{
+                    'ok': false,
+                    'spaceUnbound': false,
+                    'unverifiedSpaceUnbound': true,
+                    'statusCode': 410,
+                    'errorCode': 'UNVERIFIED_SPACE_UNBOUND',
+                  };
+                case 'stopLanService':
+                  return <String, Object?>{'ok': true};
+                default:
+                  return null;
+              }
+            });
+        addTearDown(() {
+          TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger
+              .setMockMethodCallHandler(ch, null);
+        });
+
+        final diagEvents = <LanAuthDiagnosticEvent>[];
+        final unverifiedNotices = <RemoteUnbindSignal>[];
+        final verifiedSignals = <RemoteUnbindSignal>[];
+        final lan = LanRealtimeTransport(
+          channel: ch,
+          nowMsProvider: () => localNowMs,
+          onAuthDiagnostic: diagEvents.add,
+          coViewDecryptor: ({
+            required String spaceId,
+            required EncryptedCoViewEnvelope envelope,
+          }) async => utf8.decode(base64Decode(envelope.ciphertextB64)),
+        );
+        addTearDown(lan.dispose);
+        lan.unverifiedRemoteUnbindNotices.listen(unverifiedNotices.add);
+        lan.remoteUnbindSignals.listen(verifiedSignals.add);
+
+        // 1. connect() 命中 CLOCK_SKEW 必须记录中文引导并进入 error 态（不静默吞掉）
+        await lan.connect(
+          const SyncTransportConfig(
+            spaceId: 'spc_r1_clock',
+            memberId: 'mem_a',
+            deviceId: 'dev_phone_a',
+            lanHost: '192.168.43.2',
+            lanPort: 48806,
+          ),
+        );
+        expect(lan.hasClockSkewError, isTrue);
+        expect(lan.lastConnectError, kLanClockSkewUserMessage);
+        expect(lan.connectionState, SyncTransportConnectionState.error);
+        expect(diagEvents.any((e) => e.code == 'CLOCK_SKEW'), isTrue);
+
+        // 2. connectToPeer() 与 sendPairingAckFrame() 必须显式抛出 LanClockSkewException
+        await expectLater(
+          lan.connectToPeer(host: '192.168.43.2', port: 48806),
+          throwsA(isA<LanClockSkewException>()),
+        );
+        await expectLater(
+          lan.sendPairingAckFrame(
+            spaceId: 'spc_r1_clock',
+            host: '192.168.43.2',
+            port: 48806,
+            localDeviceId: 'dev_phone_a',
+            receiptJson: const <String, dynamic>{'spaceId': 'spc_r1_clock'},
+          ),
+          throwsA(isA<LanClockSkewException>()),
+        );
+
+        // 3. UNVERIFIED_SPACE_UNBOUND 绝不静默丢弃且不触发断连 DoS
+        final pushRes = await lan.pushEnvelopes(<SyncEnvelopeV1>[
+          SyncEnvelopeV1(
+            envelopeId: 'env_r1_u1',
+            spaceId: 'spc_r1_clock',
+            senderMemberId: 'mem_a',
+            senderDeviceId: 'dev_phone_a',
+            keyVersion: 1,
+            sentAtMs: localNowMs,
+            nonceB64: base64Encode(List<int>.filled(12, 1)),
+            ciphertextB64: base64Encode(utf8.encode('{"ops":[]}')),
+            authTagB64: base64Encode(List<int>.filled(16, 2)),
+          ),
+        ]);
+        expect(pushRes.accepted, isFalse);
+        expect(pushRes.errorCode, 'UNVERIFIED_SPACE_UNBOUND');
+        await Future<void>.delayed(Duration.zero);
+        expect(verifiedSignals, isEmpty);
+        expect(unverifiedNotices, isNotEmpty);
+        expect(lan.lastUnverifiedUnbindSignal, isNotNull);
+
+        // 4. 同屏信令跨机 8 分钟时钟偏移自适应 + 陈旧重放包依然严格拦截
+        final receivedCoViews = <CoViewState>[];
+        lan.inboundCoViewSignals.listen(receivedCoViews.add);
+        final remoteSlowBaseMs = localNowMs - const Duration(minutes: 8).inMilliseconds;
+
+        Uint8List buildCoView(String id, int remoteTs, String photoId, int salt) {
+          final stateJson = jsonEncode(
+            CoViewState(
+              sessionId: 'cv_skew',
+              activeAlbumId: 'alb_1',
+              activePhotoId: photoId,
+              leaderMemberId: 'mem_b',
+              leaderDeviceId: 'dev_pad_skew',
+              signalSenderDeviceId: 'dev_pad_skew',
+              updatedAtMs: remoteTs,
+            ).toJson(),
+          );
+          return Uint8List.fromList(
+            utf8.encode(
+              jsonEncode(<String, Object?>{
+                'frameKind': 'co_view',
+                'spaceId': 'spc_r1_clock',
+                'signalId': id,
+                'sentAtMs': remoteTs,
+                'ttlMs': 2400,
+                'encryptedSignal': <String, Object?>{
+                  'keyVersion': 1,
+                  'nonceB64': base64Encode(List<int>.filled(12, salt)),
+                  'ciphertextB64': base64Encode(utf8.encode(stateJson)),
+                  'authTagB64': base64Encode(List<int>.filled(16, salt)),
+                  'senderMemberId': 'mem_b',
+                  'senderDeviceId': 'dev_pad_skew',
+                  'envelopeId': id,
+                  'sentAtMs': remoteTs,
+                },
+              }),
+            ),
+          );
+        }
+
+        // 第 1 帧（对端慢 8 分钟）建立基线放行
+        lan.handleNativeEvent(<String, Object?>{
+          'type': 'lan_frame',
+          'peerId': 'dev_pad_skew',
+          'payloadBytes': buildCoView('sig_1', remoteSlowBaseMs, 'p_1', 11),
+        });
+        await Future<void>.delayed(const Duration(milliseconds: 20));
+        expect(receivedCoViews.length, 1);
+
+        // 2 秒后第 2 帧（依旧相对本机慢 8 分钟，但相对基线仅差 0ms）必须顺畅放行！
+        localNowMs += 2000;
+        lan.handleNativeEvent(<String, Object?>{
+          'type': 'lan_frame',
+          'peerId': 'dev_pad_skew',
+          'payloadBytes': buildCoView('sig_2', remoteSlowBaseMs + 2000, 'p_2', 12),
+        });
+        await Future<void>.delayed(const Duration(milliseconds: 20));
+        expect(receivedCoViews.length, 2);
+        expect(receivedCoViews.last.activePhotoId, 'p_2');
+
+        // 本机过去 2 分钟后，如果有人重放一条比基线陈旧超过 60s 的旧时间戳新帧 -> 必须拦截！
+        localNowMs += 120000;
+        lan.handleNativeEvent(<String, Object?>{
+          'type': 'lan_frame',
+          'peerId': 'dev_pad_skew',
+          'payloadBytes': buildCoView('sig_stale', remoteSlowBaseMs + 3000, 'p_stale', 13),
+        });
+        await Future<void>.delayed(const Duration(milliseconds: 20));
+        expect(receivedCoViews.length, 2);
+      },
+    );
+
+    test(
+      '[P1-01 & P0-03 & P2-01] 多候选 IP 探测（lanCandidateHosts + gatewayIp）与退避期真实 Timer 自动重连',
+      () async {
+        const ch = MethodChannel('test/r1_p1_01_candidates_ch');
+        final triedHosts = <String>[];
+        var peerConnectAttempts = 0;
+
+        TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger
+            .setMockMethodCallHandler(ch, (call) async {
+              final args = call.arguments is Map
+                  ? Map<String, Object?>.from(call.arguments as Map)
+                  : const <String, Object?>{};
+              switch (call.method) {
+                case 'startLanDiscoveryAndServer':
+                  return <String, Object?>{
+                    'ok': true,
+                    'host': '192.168.43.88',
+                    'port': 48811,
+                    'candidateHosts': <String>['192.168.43.88', '192.168.1.88'],
+                    'gatewayIp': '192.168.43.1',
+                    'isLikelyEmulatorNat': false,
+                  };
+                case 'listDiscoveredPeers':
+                  return <String, Object?>{
+                    'running': true,
+                    'candidateHosts': <String>['192.168.43.88', '192.168.1.88'],
+                    'gatewayIp': '192.168.43.1',
+                  };
+                case 'connectLanPeer':
+                  final h = (args['host'] as String?) ?? '';
+                  triedHosts.add(h);
+                  if (h == '192.168.43.1') {
+                    return <String, Object?>{'ok': true, 'peerId': 'dev_hotspot_host'};
+                  }
+                  if (h == '192.168.43.20') {
+                    peerConnectAttempts += 1;
+                    if (peerConnectAttempts == 1) {
+                      return <String, Object?>{'ok': false, 'errorCode': 'refused'};
+                    }
+                    return <String, Object?>{'ok': true, 'peerId': 'dev_timer_peer'};
+                  }
+                  return <String, Object?>{'ok': false, 'errorCode': 'unreachable'};
+                case 'stopLanService':
+                  return <String, Object?>{'ok': true};
+                default:
+                  return null;
+              }
+            });
+        addTearDown(() {
+          TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger
+              .setMockMethodCallHandler(ch, null);
+        });
+
+        // 1. 验证 SyncTransportConfig.lanCandidateHosts 协议解析与多候选顺序探测（含热点网关兜底）
+        const cfg = SyncTransportConfig(
+          spaceId: 'spc_r1_multi_ip',
+          memberId: 'mem_a',
+          deviceId: 'dev_pad_a',
+          lanHost: '192.168.1.10',
+          lanPort: 48811,
+          lanCandidateHosts: <String>['192.168.100.10', '8.8.8.8'],
+        );
+        expect(cfg.resolvedLanCandidateHosts, <String>[
+          '192.168.1.10',
+          '192.168.100.10',
+          '8.8.8.8',
+        ]);
+
+        final lan = LanRealtimeTransport(
+          channel: ch,
+          listenNativeEventChannel: false,
+          autoConnectDiscoveredPeers: true,
+          peerReconnectBaseDelay: const Duration(milliseconds: 25),
+          maxPeerReconnectDelay: const Duration(milliseconds: 100),
+        );
+        addTearDown(lan.dispose);
+
+        expect(await lan.connect(cfg), isTrue);
+        expect(lan.candidateHosts, <String>['192.168.43.88', '192.168.1.88']);
+        expect(lan.gatewayIp, '192.168.43.1');
+        // 自动跳过公网 8.8.8.8，按顺序试 192.168.1.10 -> 192.168.100.10 -> 网关 192.168.43.1 命中！
+        expect(triedHosts, <String>[
+          '192.168.1.10',
+          '192.168.100.10',
+          '192.168.43.1',
+        ]);
+        expect(lan.hasConnectedPeer, isTrue);
+        expect(lan.connectedPeerIds, contains('dev_hotspot_host'));
+
+        // 2. 验证退避期真实单次 Timer 自动重连（首次失败后无需新事件，到期自动重试成功！）
+        lan.handleNativeEvent(<String, Object?>{
+          'type': 'lan_peers',
+          'peers': <Map<String, Object?>>[
+            <String, Object?>{
+              'deviceId': 'dev_timer_peer',
+              'memberId': 'mem_b',
+              'deviceName': '伴侣手机',
+              'host': '192.168.43.20',
+              'port': 48811,
+              'isOnline': true,
+            },
+          ],
+        });
+        await Future<void>.delayed(const Duration(milliseconds: 10));
+        expect(peerConnectAttempts, 1);
+        expect(lan.connectedPeerIds.contains('dev_timer_peer'), isFalse);
+
+        // 等待退避 Timer（25ms）自然到期触发自动重试
+        await Future<void>.delayed(const Duration(milliseconds: 80));
+        expect(peerConnectAttempts, 2);
+        expect(lan.connectedPeerIds, contains('dev_timer_peer'));
+      },
+    );
+
+    test(
+      '[P1-03] 大原图应用层有序分片帧（blob_chunk_part/blob_chunk_end）双向稳传重组与下载超时诊断',
+      () async {
+        const chA = MethodChannel('test/r1_p1_03_chunk_a');
+        const chB = MethodChannel('test/r1_p1_03_chunk_b');
+        late LanRealtimeTransport lanA;
+        late LanRealtimeTransport lanB;
+        final sentFrameKinds = <String>[];
+
+        Future<Object?> handleMock(
+          MethodCall call, {
+          required LanRealtimeTransport Function() peerGetter,
+          required String localPeerId,
+          required String remotePeerId,
+          bool dropBlobGet = false,
+        }) async {
+          final args = call.arguments is Map
+              ? Map<String, Object?>.from(call.arguments as Map)
+              : const <String, Object?>{};
+          switch (call.method) {
+            case 'getLocalLanAddress':
+              return <String, Object?>{
+                'host': '192.168.43.10',
+                'port': 48813,
+                'serverRunning': true,
+              };
+            case 'startLanDiscoveryAndServer':
+              return <String, Object?>{
+                'ok': true,
+                'host': '192.168.43.10',
+                'port': 48813,
+              };
+            case 'listDiscoveredPeers':
+              return <String, Object?>{
+                'running': true,
+                'connectedPeers': <String>[remotePeerId],
+              };
+            case 'sendLanFrame':
+              final fk = (args['frameKind'] as String?) ?? '';
+              sentFrameKinds.add(fk);
+              final payload = args['payloadBytes'] as Uint8List;
+              if (!(dropBlobGet && fk == 'blob_get')) {
+                Future<void>.microtask(() {
+                  peerGetter().handleNativeEvent(<String, Object?>{
+                    'type': 'lan_frame',
+                    'peerId': localPeerId,
+                    'payloadBytes': payload,
+                  });
+                });
+              }
+              return <String, Object?>{'ok': true, 'bytesSent': payload.length};
+            case 'stopLanService':
+              return <String, Object?>{'ok': true};
+            default:
+              return null;
+          }
+        }
+
+        var dropGetOnA = false;
+        final messenger =
+            TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger;
+        messenger.setMockMethodCallHandler(
+          chA,
+          (call) => handleMock(
+            call,
+            peerGetter: () => lanB,
+            localPeerId: 'dev_phone_a',
+            remotePeerId: 'dev_pad_b',
+            dropBlobGet: dropGetOnA,
+          ),
+        );
+        messenger.setMockMethodCallHandler(
+          chB,
+          (call) => handleMock(
+            call,
+            peerGetter: () => lanA,
+            localPeerId: 'dev_pad_b',
+            remotePeerId: 'dev_phone_a',
+          ),
+        );
+        addTearDown(() {
+          messenger.setMockMethodCallHandler(chA, null);
+          messenger.setMockMethodCallHandler(chB, null);
+        });
+
+        final streamA = StreamController<Object?>.broadcast();
+        final streamB = StreamController<Object?>.broadcast();
+        addTearDown(streamA.close);
+        addTearDown(streamB.close);
+
+        // 用小阈值模拟 12~30 MiB 大原图分片场景（1234 B 密文 -> 5 片 + 1 结束帧）
+        lanA = LanRealtimeTransport(
+          channel: chA,
+          eventStreamOverride: streamA.stream,
+          listenNativeEventChannel: true,
+          autoConnectDiscoveredPeers: false,
+          blobDownloadTimeout: const Duration(milliseconds: 60),
+          maxSingleFrameBlobBytes: 1024,
+          blobChunkRawBytes: 300,
+          maxChunkedBlobBytes: 4096,
+        );
+        lanB = LanRealtimeTransport(
+          channel: chB,
+          eventStreamOverride: streamB.stream,
+          listenNativeEventChannel: true,
+          autoConnectDiscoveredPeers: false,
+          blobDownloadTimeout: const Duration(milliseconds: 60),
+          maxSingleFrameBlobBytes: 1024,
+          blobChunkRawBytes: 300,
+          maxChunkedBlobBytes: 4096,
+        );
+        addTearDown(lanA.dispose);
+        addTearDown(lanB.dispose);
+
+        await lanA.connect(
+          const SyncTransportConfig(
+            spaceId: 'spc_r1_chunk',
+            memberId: 'mem_a',
+            deviceId: 'dev_phone_a',
+            bandwidthPolicy: SyncBandwidthPolicy.wifiFullMirror,
+            onWifi: true,
+          ),
+        );
+        await lanB.connect(
+          const SyncTransportConfig(
+            spaceId: 'spc_r1_chunk',
+            memberId: 'mem_b',
+            deviceId: 'dev_pad_b',
+            bandwidthPolicy: SyncBandwidthPolicy.wifiFullMirror,
+            onWifi: true,
+          ),
+        );
+
+        final receivedOnB = <InboundLanBlobPacket>[];
+        lanB.inboundBlobs.listen(receivedOnB.add);
+
+        final bigCipher = Uint8List.fromList(
+          List<int>.generate(1234, (i) => (i * 37 + 11) & 0xFF),
+        );
+        final blobHash = SyncCryptoHelper.sha256BytesHex(bigCipher);
+
+        // 1. uploadBlob 自动切分为 5 个 blob_chunk_part + 1 个 blob_chunk_end，收端 100% 比特级重组
+        final uploadRes = await lanA.uploadBlob(
+          blobHash: blobHash,
+          tier: SyncBlobTier.original,
+          encryptedBytes: bigCipher,
+        );
+        expect(uploadRes.ok, isTrue);
+        await Future<void>.delayed(const Duration(milliseconds: 30));
+        expect(
+          sentFrameKinds.where((k) => k == 'blob_chunk_part').length,
+          5,
+        );
+        expect(
+          sentFrameKinds.where((k) => k == 'blob_chunk_end').length,
+          1,
+        );
+        expect(receivedOnB.length, 1);
+        expect(receivedOnB.single.encryptedBytes, orderedEquals(bigCipher));
+
+        // 2. 反向按需下载大原图（blob_get -> 对端 _serveInboundBlobRequest 分片回传 -> 完整重组）
+        final secondCipher = Uint8List.fromList(
+          List<int>.generate(1500, (i) => (i * 19 + 5) & 0xFF),
+        );
+        final secondHash = SyncCryptoHelper.sha256BytesHex(secondCipher);
+        lanB.onResolveLocalEncryptedBlob = (hash, tier) async {
+          if (hash == secondHash && tier == SyncBlobTier.original) {
+            return secondCipher;
+          }
+          return null;
+        };
+        final downRes = await lanA.downloadBlob(
+          blobHash: secondHash,
+          tier: SyncBlobTier.original,
+        );
+        expect(downRes.ok, isTrue);
+        expect(downRes.encryptedBytes, orderedEquals(secondCipher));
+
+        // 3. 超出最大允许上限的大文件返回清晰错误码而非静默丢弃
+        final oversized = Uint8List(5000);
+        final overRes = await lanA.uploadBlob(
+          blobHash: SyncCryptoHelper.sha256BytesHex(oversized),
+          tier: SyncBlobTier.original,
+          encryptedBytes: oversized,
+        );
+        expect(overRes.ok, isFalse);
+        expect(overRes.errorCode, 'blob_too_large');
+
+        // 4. 下载无回包时按可配超时返回 download_timeout
+        dropGetOnA = true;
+        final missingHash = SyncCryptoHelper.sha256Hex('missing-original-blob');
+        final timeoutRes = await lanA.downloadBlob(
+          blobHash: missingHash,
+          tier: SyncBlobTier.original,
+        );
+        expect(timeoutRes.ok, isFalse);
+        expect(timeoutRes.errorCode, 'download_timeout');
+      },
+    );
+
+    testWidgets(
+      '[P0-01 回归] FakeAsync 下未 mock EventChannel 且 startLanDiscoveryAndServer 抛 MissingPluginException 时 connect 回滚零挂起零泄露 Timer',
+      (WidgetTester tester) async {
+        const methodCh = MethodChannel('test/r1_fakeasync_rollback_method_ch');
+        const unmockedEventCh = EventChannel(
+          'test/r1_fakeasync_unmocked_event_ch',
+        );
+        final messenger =
+            TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger;
+        messenger.setMockMethodCallHandler(methodCh, (call) async {
+          if (call.method == 'getLocalLanAddress') {
+            return <String, Object?>{
+              'host': '192.168.31.88',
+              'port': 48712,
+              'serverRunning': true,
+            };
+          }
+          throw MissingPluginException('unimplemented ${call.method}');
+        });
+        addTearDown(() async {
+          await LanRealtimeTransport.debugResetNativeEventRouters(
+            channelName: unmockedEventCh.name,
+          );
+          messenger.setMockMethodCallHandler(methodCh, null);
+        });
+
+        final lan = LanRealtimeTransport.live(
+          channel: methodCh,
+          eventChannel: unmockedEventCh,
+        );
+        addTearDown(lan.dispose);
+
+        bool? ok;
+        unawaited(
+          lan
+              .connect(
+                const SyncTransportConfig(
+                  spaceId: 'spc_fakeasync_rollback',
+                  memberId: 'mem_a',
+                  deviceId: 'dev_a',
+                ),
+              )
+              .then((v) => ok = v),
+        );
+        await tester.pump();
+        await tester.pump(const Duration(milliseconds: 50));
+        expect(ok, isFalse);
+        expect(lan.connectionState, SyncTransportConnectionState.disconnected);
+        unawaited(lan.dispose());
+        await tester.pump();
+      },
+    );
+  });
+
+  group('R2 传输层深度复审专项回归（P1-NET-03~06 / P2-NET-02~04）', () {
+    test(
+      '[P1-NET-03] 乱序先到 blob_chunk_end 完整重组、断线立即唤醒等待器、32 MiB 统一上限',
+      () async {
+        expect(
+          LanRealtimeTransport.defaultMaxChunkedBlobBytes,
+          32 * 1024 * 1024,
+        );
+
+        const ch = MethodChannel('test/r2_p1_net_03_chunk_ch');
+        final messenger =
+            TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger;
+        messenger.setMockMethodCallHandler(ch, (call) async {
+          switch (call.method) {
+            case 'getLocalLanAddress':
+              return <String, Object?>{
+                'host': '192.168.43.10',
+                'port': 48830,
+                'serverRunning': true,
+              };
+            case 'startLanDiscoveryAndServer':
+              return <String, Object?>{
+                'ok': true,
+                'host': '192.168.43.10',
+                'port': 48830,
+              };
+            case 'listDiscoveredPeers':
+              return <String, Object?>{
+                'running': true,
+                'connectedPeers': <String>['dev_peer_b'],
+              };
+            case 'sendLanFrame':
+              return <String, Object?>{'ok': true};
+            case 'stopLanService':
+              return <String, Object?>{'ok': true};
+            default:
+              return null;
+          }
+        });
+        addTearDown(() => messenger.setMockMethodCallHandler(ch, null));
+
+        final overrideStream = StreamController<Object?>.broadcast();
+        addTearDown(overrideStream.close);
+        final lan = LanRealtimeTransport(
+          channel: ch,
+          eventStreamOverride: overrideStream.stream,
+          listenNativeEventChannel: true,
+          autoConnectDiscoveredPeers: false,
+          blobDownloadTimeout: const Duration(seconds: 15),
+          maxSingleFrameBlobBytes: 512,
+          blobChunkRawBytes: 256,
+          blobChunkPacingDelay: Duration.zero,
+        );
+        addTearDown(lan.dispose);
+
+        await lan.connect(
+          const SyncTransportConfig(
+            spaceId: 'spc_r2_chunk',
+            memberId: 'mem_a',
+            deviceId: 'dev_a',
+          ),
+        );
+
+        final received = <InboundLanBlobPacket>[];
+        lan.inboundBlobs.listen(received.add);
+
+        final payload = Uint8List.fromList(
+          List<int>.generate(700, (i) => (i * 29 + 7) & 0xFF),
+        );
+        final sha = SyncCryptoHelper.sha256BytesHex(payload);
+
+        // 1. 乱序先投递 blob_chunk_end，再乱序投递 part 2 -> 0 -> 1，必须 100% 比特级重组
+        void injectFrame(Map<String, Object?> body) {
+          lan.handleNativeEvent(<String, Object?>{
+            'type': 'lan_frame',
+            'peerId': 'dev_peer_b',
+            'payloadBytes': Uint8List.fromList(utf8.encode(jsonEncode(body))),
+          });
+        }
+
+        injectFrame(<String, Object?>{
+          'frameKind': 'blob_chunk_end',
+          'spaceId': 'spc_r2_chunk',
+          'transferId': 'bt_out_of_order_01',
+          'blobHash': sha,
+          'tier': 'original',
+          'totalParts': 3,
+          'totalBytes': payload.length,
+          'cipherSha256': sha,
+        });
+        injectFrame(<String, Object?>{
+          'frameKind': 'blob_chunk_part',
+          'spaceId': 'spc_r2_chunk',
+          'transferId': 'bt_out_of_order_01',
+          'blobHash': sha,
+          'tier': 'original',
+          'partIndex': 2,
+          'totalParts': 3,
+          'totalBytes': payload.length,
+          'cipherSha256': sha,
+          'chunkB64': base64Encode(payload.sublist(512, 700)),
+        });
+        injectFrame(<String, Object?>{
+          'frameKind': 'blob_chunk_part',
+          'spaceId': 'spc_r2_chunk',
+          'transferId': 'bt_out_of_order_01',
+          'blobHash': sha,
+          'tier': 'original',
+          'partIndex': 0,
+          'totalParts': 3,
+          'totalBytes': payload.length,
+          'cipherSha256': sha,
+          'chunkB64': base64Encode(payload.sublist(0, 256)),
+        });
+        injectFrame(<String, Object?>{
+          'frameKind': 'blob_chunk_part',
+          'spaceId': 'spc_r2_chunk',
+          'transferId': 'bt_out_of_order_01',
+          'blobHash': sha,
+          'tier': 'original',
+          'partIndex': 1,
+          'totalParts': 3,
+          'totalBytes': payload.length,
+          'cipherSha256': sha,
+          'chunkB64': base64Encode(payload.sublist(256, 512)),
+        });
+
+        await Future<void>.delayed(const Duration(milliseconds: 20));
+        expect(received.length, 1);
+        expect(received.single.encryptedBytes, orderedEquals(payload));
+
+        // 2. 挂起 downloadBlob 时遇到 lan_peer_disconnected：立即失败唤醒（不干等 15s 超时）
+        final missingHash = SyncCryptoHelper.sha256Hex('disconnect-wakeup');
+        final sw = Stopwatch()..start();
+        final downFuture = lan.downloadBlob(
+          blobHash: missingHash,
+          tier: SyncBlobTier.original,
+        );
+        await Future<void>.delayed(const Duration(milliseconds: 20));
+        lan.handleNativeEvent(<String, Object?>{
+          'type': 'lan_peer_disconnected',
+          'peerId': 'dev_peer_b',
+        });
+        final downRes = await downFuture;
+        sw.stop();
+        expect(downRes.ok, isFalse);
+        expect(sw.elapsedMilliseconds, lessThan(1500));
+      },
+    );
+
+    test(
+      '[P1-NET-04] _NativeLanEventRouter 传递唯一 subscriptionId 并在 onDone/onError 后受控重挂不失聪',
+      () async {
+        const methodCh = MethodChannel('test/r2_p1_net_04_method_ch');
+        const eventCh = EventChannel('test/r2_p1_net_04_event_ch');
+        final observedSubIds = <String>[];
+        MockStreamHandlerEventSink? latestSink;
+
+        final messenger =
+            TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger;
+        messenger.setMockMethodCallHandler(methodCh, (call) async {
+          switch (call.method) {
+            case 'getLocalLanAddress':
+              return <String, Object?>{
+                'host': '192.168.43.1',
+                'port': 48834,
+                'serverRunning': true,
+              };
+            case 'startLanDiscoveryAndServer':
+              return <String, Object?>{
+                'ok': true,
+                'host': '192.168.43.1',
+                'port': 48834,
+              };
+            case 'listDiscoveredPeers':
+              return <String, Object?>{'running': true};
+            case 'stopLanService':
+              return <String, Object?>{'ok': true};
+            default:
+              return null;
+          }
+        });
+        messenger.setMockStreamHandler(
+          eventCh,
+          MockStreamHandler.inline(
+            onListen: (arguments, sink) {
+              if (arguments is Map && arguments['subscriptionId'] is String) {
+                observedSubIds.add(arguments['subscriptionId'] as String);
+              }
+              latestSink = sink;
+            },
+            onCancel: (_) {
+              latestSink = null;
+            },
+          ),
+        );
+        addTearDown(() async {
+          await LanRealtimeTransport.debugResetNativeEventRouters(
+            channelName: eventCh.name,
+          );
+          messenger.setMockMethodCallHandler(methodCh, null);
+          messenger.setMockStreamHandler(eventCh, null);
+        });
+
+        final lan = LanRealtimeTransport.live(
+          channel: methodCh,
+          eventChannel: eventCh,
+        );
+        addTearDown(lan.dispose);
+        expect(
+          await lan.connect(
+            const SyncTransportConfig(
+              spaceId: 'spc_r2_router',
+              memberId: 'mem_a',
+              deviceId: 'dev_a',
+            ),
+          ),
+          isTrue,
+        );
+        expect(observedSubIds.length, 1);
+        expect(observedSubIds.first, startsWith('lan_router_'));
+
+        // 模拟原生流报错（onError + cancelOnError=true），路由器应在保留监听者前提下受控重挂并分配新 subscriptionId，且事件继续畅通送达！
+        latestSink!.error(code: 'STREAM_BROKEN', message: 'transient error');
+        await Future<void>.delayed(const Duration(milliseconds: 260));
+        expect(observedSubIds.length, greaterThanOrEqualTo(2));
+        expect(observedSubIds.last, isNot(observedSubIds.first));
+        expect(latestSink, isNotNull);
+
+        latestSink!.success(<String, Object?>{
+          'type': 'lan_peer_connected',
+          'peerId': 'dev_recovered_peer',
+        });
+        await Future<void>.delayed(const Duration(milliseconds: 20));
+        expect(lan.connectedPeerIds, contains('dev_recovered_peer'));
+
+        // 再模拟原生流意外 onDone，也应再次触发受控重挂并递增 subscriptionId
+        final subCountBeforeDone = observedSubIds.length;
+        latestSink!.endOfStream();
+        await Future<void>.delayed(const Duration(milliseconds: 260));
+        expect(observedSubIds.length, greaterThan(subCountBeforeDone));
+      },
+    );
+
+    test(
+      '[P1-NET-05] 跨端语音白名单正则、扩展名集与小写规范化与原生严格一致',
+      () {
+        expect(
+          LanAddressGuard.isValidVoiceBlobKey('vn_20260601_001.m4a'),
+          isTrue,
+        );
+        expect(
+          LanAddressGuard.isValidVoiceBlobKey('voice_hello_01.mp3'),
+          isTrue,
+        );
+        expect(
+          LanAddressGuard.isValidVoiceBlobKey('VN_UpperCase_02.MP4'),
+          isTrue,
+        );
+        expect(
+          LanAddressGuard.isValidVoiceBlobKey('voice_note-99.opus'),
+          isTrue,
+        );
+        // 严禁无前缀、多点号、前导点、暗室与非法后缀
+        expect(LanAddressGuard.isValidVoiceBlobKey('random_audio.m4a'), isFalse);
+        expect(LanAddressGuard.isValidVoiceBlobKey('vn_a.b.m4a'), isFalse);
+        expect(LanAddressGuard.isValidVoiceBlobKey('.vn_hidden.m4a'), isFalse);
+        expect(LanAddressGuard.isValidVoiceBlobKey('vn_vault_01.m4a'), isFalse);
+        expect(LanAddressGuard.isValidVoiceBlobKey('vn_bad_01.exe'), isFalse);
+
+        // 统一小写规范化（LAN 与 WebDAV 均大小写一致）
+        expect(
+          LanAddressGuard.normalizeBlobKeyForTier(
+            'VN_MixedCase_01.M4A',
+            SyncBlobTier.voiceNote,
+          ),
+          'vn_mixedcase_01.m4a',
+        );
+        expect(
+          WebDavPathSpec.normalizeBlobSha256(
+            'VN_MixedCase_01.M4A',
+            tier: SyncBlobTier.voiceNote,
+          ),
+          WebDavPathSpec.normalizeBlobSha256(
+            'vn_mixedcase_01.m4a',
+            tier: SyncBlobTier.voiceNote,
+          ),
+        );
+      },
+    );
+
+    test(
+      '[P1-NET-06] 自动发现重连遇 CLOCK_SKEW 立即停退避置 error，且兼容原生 lan_auth_error 网关兜底事件',
+      () async {
+        const ch = MethodChannel('test/r2_p1_net_06_auth_ch');
+        var connectPeerCalls = 0;
+        final messenger =
+            TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger;
+        messenger.setMockMethodCallHandler(ch, (call) async {
+          switch (call.method) {
+            case 'startLanDiscoveryAndServer':
+              return <String, Object?>{
+                'ok': true,
+                'host': '192.168.43.88',
+                'port': 48836,
+              };
+            case 'listDiscoveredPeers':
+              return <String, Object?>{'running': true};
+            case 'connectLanPeer':
+              connectPeerCalls += 1;
+              throw PlatformException(
+                code: 'SECURITY_BLOCKED',
+                message: 'CLOCK_SKEW',
+                details: const <String, Object?>{
+                  'authError': 'CLOCK_SKEW',
+                  'serverTsMs': 1789000999000,
+                },
+              );
+            case 'stopLanService':
+              return <String, Object?>{'ok': true};
+            default:
+              return null;
+          }
+        });
+        addTearDown(() => messenger.setMockMethodCallHandler(ch, null));
+
+        final diagEvents = <LanAuthDiagnosticEvent>[];
+        final unverifiedNotices = <RemoteUnbindSignal>[];
+        final verifiedSignals = <RemoteUnbindSignal>[];
+        final lan = LanRealtimeTransport(
+          channel: ch,
+          listenNativeEventChannel: false,
+          autoConnectDiscoveredPeers: true,
+          peerReconnectBaseDelay: const Duration(milliseconds: 20),
+          maxPeerReconnectDelay: const Duration(milliseconds: 60),
+          onAuthDiagnostic: diagEvents.add,
+        );
+        addTearDown(lan.dispose);
+        lan.unverifiedRemoteUnbindNotices.listen(unverifiedNotices.add);
+        lan.remoteUnbindSignals.listen(verifiedSignals.add);
+
+        const spaceId = 'spc_r2_auth_diag';
+        expect(
+          await lan.connect(
+            const SyncTransportConfig(
+              spaceId: spaceId,
+              memberId: 'mem_a',
+              deviceId: 'dev_a',
+            ),
+          ),
+          isTrue,
+        );
+
+        // 1. NSD/UDP 自动发现重连命中 CLOCK_SKEW：立即停退避（只试 1 次，绝不连试 8 次）并切 error 态
+        lan.handleNativeEvent(<String, Object?>{
+          'type': 'lan_peers',
+          'peers': <Map<String, Object?>>[
+            <String, Object?>{
+              'deviceId': 'dev_skew_peer',
+              'memberId': 'mem_b',
+              'deviceName': '时钟偏移平板',
+              'host': '192.168.43.1',
+              'port': 48836,
+              'isOnline': true,
+            },
+          ],
+        });
+        await Future<void>.delayed(const Duration(milliseconds: 110));
+        expect(connectPeerCalls, 1, reason: '命中 CLOCK_SKEW 必须立即停止退避重试');
+        expect(lan.hasClockSkewError, isTrue);
+        expect(lan.lastConnectError, kLanClockSkewUserMessage);
+        expect(lan.connectionState, SyncTransportConnectionState.error);
+
+        // 2. 原生网关兜底上报 lan_auth_error（UNVERIFIED_SPACE_UNBOUND 与 CLOCK_SKEW）
+        lan.handleNativeEvent(<String, Object?>{
+          'type': 'lan_auth_error',
+          'authError': 'UNVERIFIED_SPACE_UNBOUND',
+          'errorCode': 'UNVERIFIED_SPACE_UNBOUND',
+          'unverifiedSpaceUnbound': true,
+          'verified': false,
+          'statusCode': 410,
+          'spaceIdHash': SyncCryptoHelper.lanSpaceIdHash(spaceId),
+          'host': '192.168.43.1',
+          'port': 48836,
+          'source': 'gateway_fallback',
+          'detectedAtMs': 1789001000000,
+        });
+        await Future<void>.delayed(Duration.zero);
+        expect(verifiedSignals, isEmpty);
+        expect(unverifiedNotices.length, 1);
+        expect(lan.lastUnverifiedUnbindSignal, isNotNull);
+
+        lan.handleNativeEvent(<String, Object?>{
+          'type': 'lan_auth_error',
+          'authError': 'CLOCK_SKEW',
+          'errorCode': 'CLOCK_SKEW',
+          'serverTsMs': 1789001234000,
+          'host': '192.168.43.1',
+          'port': 48836,
+          'source': 'gateway_fallback',
+        });
+        await Future<void>.delayed(Duration.zero);
+        expect(lan.lastClockSkewServerTsMs, 1789001234000);
+        expect(
+          diagEvents.where((e) => e.code == 'CLOCK_SKEW').length,
+          greaterThanOrEqualTo(2),
+        );
+      },
+    );
+
+    test(
+      '[P2-NET-02 & P2-NET-03 & P2-NET-04] WebDAV 墓碑 ensureDirs=true、历史 lanHost 撞本机仍探热点网关、解绑帧透传 initiatorDisplayName',
+      () async {
+        // 1. P2-NET-02: WebDAV notifySpaceUnbound 必须传 ensureDirs: true
+        const davCh = MethodChannel('test/r2_p2_webdav_ensure_dirs_ch');
+        Map<Object?, Object?>? putArgs;
+        final messenger =
+            TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger;
+        messenger.setMockMethodCallHandler(davCh, (call) async {
+          switch (call.method) {
+            case 'saveWebDavConfig':
+            case 'testWebDavConnection':
+              return <String, Object?>{'ok': true};
+            case 'webDavPutEncrypted':
+              putArgs = Map<Object?, Object?>.from(call.arguments as Map);
+              return <String, Object?>{'ok': true, 'bytesSent': 64};
+            default:
+              return null;
+          }
+        });
+        addTearDown(() => messenger.setMockMethodCallHandler(davCh, null));
+
+        final dav = WebDavSyncTransport(channel: davCh);
+        addTearDown(dav.dispose);
+        expect(
+          await dav.connect(
+            const SyncTransportConfig(
+              spaceId: 'spc_r2_dav',
+              memberId: 'mem_a',
+              deviceId: 'dev_a',
+              webdavBaseUrl: 'https://dav.example.com/withyou',
+              webdavUsername: 'alice',
+            ),
+          ),
+          isTrue,
+        );
+        final markedDav = await dav.notifySpaceUnbound(
+          spaceId: 'spc_r2_dav',
+          initiatorMemberId: 'mem_a',
+          unboundAtMs: 1789002000000,
+          encryptedTombstoneBytes: Uint8List.fromList(List<int>.filled(48, 9)),
+        );
+        expect(markedDav, isTrue);
+        expect(putArgs?['ensureDirs'], isTrue);
+
+        // 2. P2-NET-03 & P2-NET-04: 历史 lanHost 撞本机 IP 仍探热点网关 + 解绑控制帧透传 initiatorDisplayName
+        const lanCh = MethodChannel('test/r2_p2_lan_gw_name_ch');
+        final triedHosts = <String>[];
+        messenger.setMockMethodCallHandler(lanCh, (call) async {
+          final args = call.arguments is Map
+              ? Map<String, Object?>.from(call.arguments as Map)
+              : const <String, Object?>{};
+          switch (call.method) {
+            case 'startLanDiscoveryAndServer':
+              return <String, Object?>{
+                'ok': true,
+                'host': '192.168.43.88',
+                'port': 48840,
+                'gatewayIp': '192.168.43.1',
+                'isLikelyEmulatorNat': false,
+              };
+            case 'connectLanPeer':
+              final h = (args['host'] as String?) ?? '';
+              triedHosts.add(h);
+              if (h == '192.168.43.1') {
+                return <String, Object?>{'ok': true, 'peerId': 'dev_hotspot_gw'};
+              }
+              return <String, Object?>{'ok': false};
+            case 'listDiscoveredPeers':
+              return <String, Object?>{'running': true};
+            case 'stopLanService':
+              return <String, Object?>{'ok': true};
+            default:
+              return null;
+          }
+        });
+        addTearDown(() => messenger.setMockMethodCallHandler(lanCh, null));
+
+        const spaceKey = 'r2-p2-net-04-key';
+        final lan = LanRealtimeTransport(
+          channel: lanCh,
+          unbindProofVerifier: ({
+            required String spaceId,
+            required String unboundByMemberId,
+            required int unboundAtMs,
+            required String unbindProof,
+          }) async => SyncCryptoHelper.verifyCloudUnbindProof(
+            spaceKeyMaterial: spaceKey,
+            spaceId: spaceId,
+            unboundByMemberId: unboundByMemberId,
+            unboundAtMs: unboundAtMs,
+            actualProof: unbindProof,
+          ),
+        );
+        addTearDown(lan.dispose);
+        final signals = <RemoteUnbindSignal>[];
+        lan.remoteUnbindSignals.listen(signals.add);
+
+        // 历史 lanHost 与本机 _boundHost + _boundPort 完全碰撞 -> 跳过本机但仍追加热点 _lastGateway 192.168.43.1 建连成功！
+        expect(
+          await lan.connect(
+            const SyncTransportConfig(
+              spaceId: 'spc_r2_p2',
+              memberId: 'mem_b',
+              deviceId: 'dev_b',
+              lanHost: '192.168.43.88',
+              lanPort: 48840,
+            ),
+          ),
+          isTrue,
+        );
+        expect(triedHosts, <String>['192.168.43.1']);
+        expect(lan.hasConnectedPeer, isTrue);
+
+        const ts = 1789003000000;
+        final proof = SyncCryptoHelper.computeCloudUnbindProof(
+          spaceKeyMaterial: spaceKey,
+          spaceId: 'spc_r2_p2',
+          unboundByMemberId: 'mem_a',
+          unboundAtMs: ts,
+        );
+        lan.handleNativeEvent(<String, Object?>{
+          'type': 'lan_frame',
+          'peerId': 'dev_hotspot_gw',
+          'payloadBytes': Uint8List.fromList(
+            utf8.encode(
+              jsonEncode(<String, Object?>{
+                'frameKind': 'space_unbound',
+                'spaceId': 'spc_r2_p2',
+                'initiatorMemberId': 'mem_a',
+                'initiatorDisplayName': '林晚',
+                'unboundAtMs': ts,
+                'unbindProof': proof,
+              }),
+            ),
+          ),
+        });
+        await Future<void>.delayed(const Duration(milliseconds: 30));
+        expect(signals.length, 1);
+        expect(signals.single.verifiedCryptographically, isTrue);
+        expect(signals.single.initiatorDisplayName, '林晚');
+      },
+    );
+
+    testWidgets(
+      '[P2-R3-03] 耗尽自动重挂上限后显式重连复位 _reattachAttempts 并恢复自动重挂能力',
+      (tester) async {
+        const methodCh = MethodChannel('test/r3_p2_03_method_ch');
+        const eventCh = EventChannel('test/r3_p2_03_event_ch');
+        final observedSubIds = <String>[];
+        MockStreamHandlerEventSink? latestSink;
+        var failRemaining = 6;
+
+        final messenger =
+            TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger;
+        messenger.setMockMethodCallHandler(methodCh, (call) async {
+          switch (call.method) {
+            case 'getLocalLanAddress':
+              return <String, Object?>{
+                'host': '192.168.43.1',
+                'port': 48842,
+                'serverRunning': true,
+              };
+            case 'startLanDiscoveryAndServer':
+              return <String, Object?>{
+                'ok': true,
+                'host': '192.168.43.1',
+                'port': 48842,
+              };
+            case 'listDiscoveredPeers':
+              return <String, Object?>{'running': true};
+            case 'stopLanService':
+              return <String, Object?>{'ok': true};
+            default:
+              return null;
+          }
+        });
+        messenger.setMockStreamHandler(
+          eventCh,
+          MockStreamHandler.inline(
+            onListen: (arguments, sink) {
+              if (arguments is Map && arguments['subscriptionId'] is String) {
+                observedSubIds.add(arguments['subscriptionId'] as String);
+              }
+              latestSink = sink;
+              if (failRemaining > 0) {
+                failRemaining -= 1;
+                scheduleMicrotask(() {
+                  sink.error(code: 'STREAM_BROKEN', message: 'transient error');
+                });
+              }
+            },
+            onCancel: (_) {
+              latestSink = null;
+            },
+          ),
+        );
+        addTearDown(() async {
+          await LanRealtimeTransport.debugResetNativeEventRouters(
+            channelName: eventCh.name,
+          );
+          messenger.setMockMethodCallHandler(methodCh, null);
+          messenger.setMockStreamHandler(eventCh, null);
+        });
+
+        final lan = LanRealtimeTransport.live(
+          channel: methodCh,
+          eventChannel: eventCh,
+        );
+        addTearDown(lan.dispose);
+
+        const cfg = SyncTransportConfig(
+          spaceId: 'spc_r3_p2_03',
+          memberId: 'mem_a',
+          deviceId: 'dev_a',
+        );
+        expect(await lan.connect(cfg), isTrue);
+
+        // 推进虚拟时钟耗尽 5 次自动重挂（150 + 300 + 600 + 1200 + 2400 ms）
+        for (final stepMs in <int>[200, 350, 650, 1250, 2500]) {
+          await tester.pump(Duration(milliseconds: stepMs));
+        }
+        expect(observedSubIds.length, 6);
+        // 上限耗尽后不再继续自动重挂
+        await tester.pump(const Duration(seconds: 5));
+        expect(observedSubIds.length, 6);
+
+        // 显式重连走 _attachNativeEventChannel -> ensureSubscribed(..., resetReattachAttempts: true)
+        // 让第 7 次订阅再发生一次瞬态错误，验证配额复位后可在 150ms 内自动重挂到第 8 次并恢复收包
+        failRemaining = 1;
+        expect(await lan.connect(cfg), isTrue);
+        await tester.pump();
+        expect(observedSubIds.length, 7);
+
+        await tester.pump(const Duration(milliseconds: 220));
+        expect(observedSubIds.length, 8);
+        expect(latestSink, isNotNull);
+
+        latestSink!.success(<String, Object?>{
+          'type': 'lan_peer_connected',
+          'peerId': 'dev_after_reset_peer',
+        });
+        await tester.pump();
+        expect(lan.connectedPeerIds, contains('dev_after_reset_peer'));
+
+        await lan.dispose();
+        await tester.pump();
+      },
+    );
   });
 }

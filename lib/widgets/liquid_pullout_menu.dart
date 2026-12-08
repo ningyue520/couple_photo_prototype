@@ -1,8 +1,10 @@
 import 'dart:async';
+import 'dart:io';
 import 'dart:math' as math;
 import 'dart:ui' as ui;
 
 import 'package:flutter/physics.dart';
+import 'package:flutter/services.dart';
 import 'package:material_ui/material_ui.dart';
 
 import '../services/haptics_service.dart';
@@ -10,6 +12,433 @@ import '../theme/app_motion.dart';
 import '../theme/app_theme.dart';
 import '../theme/theme_typography.dart';
 import 'optical_surface_card.dart';
+
+/// 液态轻菜单覆盖底层画面的光学采样指标（支持局部区域像素采样与首帧元数据兜底）。
+@immutable
+class LiquidGlassBackdropMetrics {
+  const LiquidGlassBackdropMetrics({
+    required this.luminance,
+    this.contrastStdDev = 0.0,
+    this.tintColor,
+    this.isSampled = false,
+  });
+
+  /// 底层区域平均感知亮度（0.0 纯黑 ~ 1.0 纯白）。
+  final double luminance;
+
+  /// 底层区域亮度标准差（0.0 纯色 ~ 0.5 高对比复杂纹理/明暗交界线）。
+  final double contrastStdDev;
+
+  /// 底层照片的轻度环境色（用于极克制地染润磨砂玻璃基底）。
+  final Color? tintColor;
+
+  /// 是否来源于真实局部像素采样。
+  final bool isSampled;
+
+  /// 将两个底层指标（例如照片边缘与画布背景）按权重柔和混合。
+  LiquidGlassBackdropMetrics blendWith(
+    LiquidGlassBackdropMetrics other,
+    double otherWeight,
+  ) {
+    final double w = otherWeight.clamp(0.0, 1.0);
+    final double baseW = 1.0 - w;
+    final double avgLum = (luminance * baseW + other.luminance * w).clamp(
+      0.0,
+      1.0,
+    );
+    // 两块区域本身的亮度差异也会提升跨越边界时的视觉对比复杂度。
+    final double crossEdgeSpread = (luminance - other.luminance).abs() *
+        math.sqrt(w * baseW);
+    final double combinedStd = math
+        .sqrt(
+          contrastStdDev * contrastStdDev * baseW +
+              other.contrastStdDev * other.contrastStdDev * w +
+              crossEdgeSpread * crossEdgeSpread,
+        )
+        .clamp(0.0, 0.5);
+    return LiquidGlassBackdropMetrics(
+      luminance: avgLum,
+      contrastStdDev: combinedStd,
+      tintColor: tintColor != null && other.tintColor != null
+          ? Color.lerp(tintColor, other.tintColor, w)
+          : (tintColor ?? other.tintColor),
+      isSampled: isSampled || other.isSampled,
+    );
+  }
+
+  /// 基于原始 RGBA 像素数据，在归一化区域 [region] 内计算平均感知亮度与纹理复杂度标准差。
+  static LiquidGlassBackdropMetrics fromRgba(
+    Uint8List rgba, {
+    required int width,
+    required int height,
+    Rect region = const Rect.fromLTWH(0.32, 0.08, 0.66, 0.58),
+  }) {
+    if (width <= 0 || height <= 0 || rgba.length < width * height * 4) {
+      return const LiquidGlassBackdropMetrics(
+        luminance: 0.42,
+        contrastStdDev: 0.16,
+      );
+    }
+    final int x0 = (region.left.clamp(0.0, 0.95) * width).floor().clamp(
+      0,
+      width - 1,
+    );
+    final int y0 = (region.top.clamp(0.0, 0.95) * height).floor().clamp(
+      0,
+      height - 1,
+    );
+    final int x1 = (region.right.clamp(0.05, 1.0) * width).ceil().clamp(
+      x0 + 1,
+      width,
+    );
+    final int y1 = (region.bottom.clamp(0.05, 1.0) * height).ceil().clamp(
+      y0 + 1,
+      height,
+    );
+
+    double lumSum = 0.0;
+    double lumSqSum = 0.0;
+    double rSum = 0.0;
+    double gSum = 0.0;
+    double bSum = 0.0;
+    int count = 0;
+
+    for (int y = y0; y < y1; y++) {
+      final int rowOffset = y * width * 4;
+      for (int x = x0; x < x1; x++) {
+        final int idx = rowOffset + x * 4;
+        final int a = rgba[idx + 3];
+        if (a < 16) continue;
+        final double r = rgba[idx] / 255.0;
+        final double g = rgba[idx + 1] / 255.0;
+        final double b = rgba[idx + 2] / 255.0;
+        // 采用 Rec.709 感知亮度，贴合人眼对绿草/天空/暗影的明暗直觉。
+        final double luma = 0.2126 * r + 0.7152 * g + 0.0722 * b;
+        lumSum += luma;
+        lumSqSum += luma * luma;
+        rSum += r;
+        gSum += g;
+        bSum += b;
+        count++;
+      }
+    }
+
+    if (count == 0) {
+      return const LiquidGlassBackdropMetrics(
+        luminance: 0.42,
+        contrastStdDev: 0.16,
+      );
+    }
+
+    final double mean = (lumSum / count).clamp(0.0, 1.0);
+    final double variance = math.max(0.0, (lumSqSum / count) - mean * mean);
+    final double stdDev = math.sqrt(variance).clamp(0.0, 0.5);
+    final Color avgTint = Color.fromARGB(
+      255,
+      ((rSum / count) * 255.0).round().clamp(0, 255),
+      ((gSum / count) * 255.0).round().clamp(0, 255),
+      ((bSum / count) * 255.0).round().clamp(0, 255),
+    );
+
+    return LiquidGlassBackdropMetrics(
+      luminance: mean,
+      contrastStdDev: stdDev,
+      tintColor: avgTint,
+      isSampled: true,
+    );
+  }
+}
+
+/// 照片自适应液态毛玻璃解析后的完整视觉样式快照（纯值对象，便于 WCAG 对比度单测验证）。
+@immutable
+class AdaptiveLiquidGlassStyle {
+  const AdaptiveLiquidGlassStyle({
+    required this.useDarkGlass,
+    required this.surfaceBaseColor,
+    required this.surfaceTopColor,
+    required this.surfaceBottomColor,
+    required this.scrollFadeColor,
+    required this.borderColor,
+    required this.topSpecularColor,
+    required this.dividerColor,
+    required this.textPrimary,
+    required this.textSecondary,
+    required this.iconColor,
+    required this.accentColor,
+    required this.dangerColor,
+    required this.badgeFillColor,
+    required this.badgeTextColor,
+    required this.splashColor,
+    required this.destructiveSplashColor,
+    required this.blurSigma,
+    required this.barrierColor,
+  });
+
+  /// 当前自适应结果是否为深色烟熏磨砂玻璃（false 为柔雾乳白毛玻璃）。
+  final bool useDarkGlass;
+  final Color surfaceBaseColor;
+  final Color surfaceTopColor;
+  final Color surfaceBottomColor;
+  final Color scrollFadeColor;
+  final Color borderColor;
+  final Color topSpecularColor;
+  final Color dividerColor;
+  final Color textPrimary;
+  final Color textSecondary;
+  final Color iconColor;
+  final Color accentColor;
+  final Color dangerColor;
+  final Color badgeFillColor;
+  final Color badgeTextColor;
+  final Color splashColor;
+  final Color destructiveSplashColor;
+  final double blurSigma;
+  final Color barrierColor;
+}
+
+/// 轻量级局部照片采样缓存（LRU 上限 64 条，单张缩放至 <=48px 解码，零主线程卡顿）。
+class LiquidGlassBackdropSampler {
+  LiquidGlassBackdropSampler._();
+
+  static final Map<String, LiquidGlassBackdropMetrics> _cache =
+      <String, LiquidGlassBackdropMetrics>{};
+  static const int _maxCacheEntries = 64;
+
+  static void clearCache() => _cache.clear();
+
+  static String _cacheKey(String path, Rect region) {
+    return '$path|'
+        '${(region.left * 100).round()},'
+        '${(region.top * 100).round()},'
+        '${(region.right * 100).round()},'
+        '${(region.bottom * 100).round()}';
+  }
+
+  static LiquidGlassBackdropMetrics? cachedFor(
+    String path, {
+    Rect region = const Rect.fromLTWH(0.32, 0.08, 0.66, 0.58),
+  }) {
+    final String key = _cacheKey(path, region);
+    final LiquidGlassBackdropMetrics? hit = _cache.remove(key);
+    if (hit != null) {
+      _cache[key] = hit;
+    }
+    return hit;
+  }
+
+  /// 异步采样照片菜单覆盖区域的平均亮度与纹理方差；失败返回 null 以无缝沿用首帧兜底。
+  static Future<LiquidGlassBackdropMetrics?> sampleFromPath(
+    String path, {
+    Rect region = const Rect.fromLTWH(0.32, 0.08, 0.66, 0.58),
+  }) async {
+    if (path.trim().isEmpty) return null;
+    final LiquidGlassBackdropMetrics? cached = cachedFor(path, region: region);
+    if (cached != null) return cached;
+
+    ui.ImmutableBuffer? buffer;
+    ui.ImageDescriptor? descriptor;
+    ui.Codec? codec;
+    ui.Image? image;
+    try {
+      if (path.startsWith('assets/')) {
+        try {
+          buffer = await ui.ImmutableBuffer.fromAsset(path);
+        } catch (_) {
+          final ByteData data = await rootBundle.load(path);
+          buffer = await ui.ImmutableBuffer.fromUint8List(
+            data.buffer.asUint8List(data.offsetInBytes, data.lengthInBytes),
+          );
+        }
+      } else {
+        final File file = File(path);
+        if (!await file.exists()) return null;
+        buffer = await ui.ImmutableBuffer.fromFilePath(path);
+      }
+      descriptor = await ui.ImageDescriptor.encoded(buffer);
+      final int maxDim = math.max(descriptor.width, descriptor.height);
+      if (maxDim <= 0) return null;
+      // 跳过 1x1 占位极小测试像素图，避免覆写上层传入的语义兜底亮度。
+      if (descriptor.width <= 2 && descriptor.height <= 2) {
+        return null;
+      }
+      final double scale = math.min(1.0, 48.0 / maxDim);
+      codec = await descriptor.instantiateCodec(
+        targetWidth: math.max(1, (descriptor.width * scale).round()),
+        targetHeight: math.max(1, (descriptor.height * scale).round()),
+      );
+      image = (await codec.getNextFrame()).image;
+      final ByteData? byteData = await image.toByteData(
+        format: ui.ImageByteFormat.rawRgba,
+      );
+      if (byteData == null) return null;
+      final LiquidGlassBackdropMetrics metrics =
+          LiquidGlassBackdropMetrics.fromRgba(
+            byteData.buffer.asUint8List(
+              byteData.offsetInBytes,
+              byteData.lengthInBytes,
+            ),
+            width: image.width,
+            height: image.height,
+            region: region,
+          );
+      final String key = _cacheKey(path, region);
+      if (_cache.length >= _maxCacheEntries) {
+        _cache.remove(_cache.keys.first);
+      }
+      _cache[key] = metrics;
+      return metrics;
+    } catch (_) {
+      return null;
+    } finally {
+      image?.dispose();
+      codec?.dispose();
+      descriptor?.dispose();
+      buffer?.dispose();
+    }
+  }
+}
+
+/// 根据当前主题与菜单覆盖区域的照片光学指标，解析自适应毛玻璃样式：
+/// - 保留真实半透毛玻璃呼吸感（稳态动态高斯模糊 `sigma 16~24` + 顶部受光折射高光）；
+/// - 浅色主题遇暗调/深阴影复杂照片（`luminance < 0.50`）自动切换为「烟熏深色毛玻璃 + 高对比象牙白字」，
+///   亮调照片保持「柔雾乳白毛玻璃 + 深暖炭字」；
+/// - 遇到高频杂乱纹理或明暗交界线（`contrastStdDev` 偏高）时自动加大磨砂模糊与雾度浓度，
+///   确保极端最坏背衬下文字与破坏性红字均满足 WCAG AA+ 可读性。
+AdaptiveLiquidGlassStyle resolveAdaptiveLiquidGlassStyle({
+  required AdaptivePhotoTheme theme,
+  LiquidGlassBackdropMetrics? backdrop,
+  bool blurActive = true,
+}) {
+  final double lum = (backdrop?.luminance ?? (theme.isLight ? 0.72 : 0.24))
+      .clamp(0.0, 1.0);
+  final double stdDev = (backdrop?.contrastStdDev ?? 0.08).clamp(0.0, 0.5);
+
+  // 深色主题始终保持深色烟熏磨砂气质；
+  // 浅色主题根据菜单背后照片实际明暗自适应翻转（暗图/复杂阴影图切换烟熏深玻璃，亮图维持乳白柔雾玻璃）。
+  final bool useDarkGlass = !theme.isLight || (backdrop != null && lum < 0.50);
+
+  // 纹理越杂乱（如树叶+天空+草地、深浅分界线），雾度与模糊半径平滑增强以“压平杂纹、保住字锐度”。
+  final double complexityBoost = ((stdDev - 0.10) * 0.45).clamp(0.0, 0.10);
+  // 若跨越反向明暗照片（例如深玻璃压在纯亮天空上，或浅玻璃压在深暗阴影边上），额外小幅加浓防透底。
+  final double crossToneBoost = useDarkGlass
+      ? ((lum - 0.45) * 0.18).clamp(0.0, 0.08)
+      : ((0.62 - lum) * 0.22).clamp(0.0, 0.08);
+
+  // 开启实时模糊时保持通透毛玻璃观感（0.74~0.86）；动画期或关闭模糊时适度增厚（0.88~0.94）避免杂纹刺穿。
+  final double baseAlpha = blurActive
+      ? (useDarkGlass ? 0.75 : 0.78)
+      : (useDarkGlass ? 0.89 : 0.91);
+  final double effectiveAlpha = (baseAlpha + complexityBoost + crossToneBoost)
+      .clamp(0.72, blurActive ? 0.88 : 0.95);
+
+  final double blurSigma = (16.5 + stdDev * 26.0).clamp(16.0, 24.0);
+
+  final Color rawBase = useDarkGlass
+      ? (theme.isLight ? const Color(0xFF1A191C) : theme.glassFillElevated)
+      : theme.paperFrameBg;
+  final Color opaqueBase = rawBase.withValues(alpha: 1.0);
+
+  // 极克制地吸收 8% 照片环境色，让毛玻璃如同从当前画面光影中凝结而出，同时绝不浑浊。
+  final Color? photoTint = backdrop?.tintColor;
+  final Color harmonizedBase = photoTint != null
+      ? Color.lerp(
+          opaqueBase,
+          useDarkGlass
+              ? Color.lerp(photoTint, const Color(0xFF141316), 0.72)!
+              : Color.lerp(photoTint, const Color(0xFFFAF8F4), 0.78)!,
+          0.35,
+        )!
+      : opaqueBase;
+
+  final Color surfaceBaseColor = harmonizedBase.withValues(
+    alpha: effectiveAlpha,
+  );
+  // 将顶部微妙受光折射高光与底色通过 Color.alphaBlend 真实合成到渐变中，
+  // 彻底杜绝 BoxDecoration 同时设 color 与 gradient 吞掉底色的 Flutter 渲染坑。
+  final Color topHighlightOverlay = useDarkGlass
+      ? Colors.white.withValues(alpha: 0.09)
+      : Colors.white.withValues(alpha: 0.34);
+  final Color bottomShadeOverlay = useDarkGlass
+      ? Colors.black.withValues(alpha: 0.10)
+      : theme.surfaceSecondary.withValues(alpha: 0.14);
+
+  final Color surfaceTopColor = Color.alphaBlend(
+    topHighlightOverlay,
+    surfaceBaseColor,
+  );
+  final Color surfaceBottomColor = Color.alphaBlend(
+    bottomShadeOverlay,
+    surfaceBaseColor,
+  );
+
+  final Color textPrimary = useDarkGlass
+      ? const Color(0xFFFAF7F2)
+      : const Color(0xFF1A1715);
+  final Color textSecondary = useDarkGlass
+      ? const Color(0xFFD6D0C8)
+      : const Color(0xFF56504A);
+  final Color iconColor = textPrimary.withValues(alpha: 0.90);
+
+  // 强调色与破坏性红字按深/浅毛玻璃双态校准，保证在烟熏深玻璃上依然明快清晰、绝不发暗隐身。
+  final Color accentColor = useDarkGlass
+      ? (theme.accent.computeLuminance() < 0.28
+            ? Color.lerp(theme.accent, const Color(0xFFFFD8A8), 0.45)!
+            : theme.accent)
+      : (theme.accent.computeLuminance() > 0.45
+            ? Color.lerp(theme.accent, const Color(0xFF3A2A1E), 0.35)!
+            : theme.accent);
+  final Color dangerColor = useDarkGlass
+      ? const Color(0xFFFF8F8A)
+      : const Color(0xFFBA2626);
+
+  final Color borderColor = useDarkGlass
+      ? Colors.white.withValues(alpha: 0.20)
+      : Colors.white.withValues(alpha: 0.72);
+  final Color topSpecularColor = useDarkGlass
+      ? Colors.white.withValues(alpha: 0.28)
+      : Colors.white.withValues(alpha: 0.85);
+  final Color dividerColor = useDarkGlass
+      ? Colors.white.withValues(alpha: 0.14)
+      : const Color(0xFF1A1715).withValues(alpha: 0.10);
+
+  final Color badgeFillColor = useDarkGlass
+      ? Colors.white.withValues(alpha: 0.13)
+      : const Color(0xFF1A1715).withValues(alpha: 0.07);
+  final Color badgeTextColor = textSecondary;
+
+  final Color splashColor = accentColor.withValues(
+    alpha: useDarkGlass ? 0.18 : 0.11,
+  );
+  final Color destructiveSplashColor = dangerColor.withValues(
+    alpha: useDarkGlass ? 0.18 : 0.10,
+  );
+
+  final Color barrierColor = theme.pack.opticalShadowInk.withValues(
+    alpha: useDarkGlass ? 0.24 : 0.14,
+  );
+
+  return AdaptiveLiquidGlassStyle(
+    useDarkGlass: useDarkGlass,
+    surfaceBaseColor: surfaceBaseColor,
+    surfaceTopColor: surfaceTopColor,
+    surfaceBottomColor: surfaceBottomColor,
+    scrollFadeColor: harmonizedBase,
+    borderColor: borderColor,
+    topSpecularColor: topSpecularColor,
+    dividerColor: dividerColor,
+    textPrimary: textPrimary,
+    textSecondary: textSecondary,
+    iconColor: iconColor,
+    accentColor: accentColor,
+    dangerColor: dangerColor,
+    badgeFillColor: badgeFillColor,
+    badgeTextColor: badgeTextColor,
+    splashColor: splashColor,
+    destructiveSplashColor: destructiveSplashColor,
+    blurSigma: blurSigma,
+    barrierColor: barrierColor,
+  );
+}
 
 /// 液态吸附轻菜单中的单个动作项。
 @immutable
@@ -496,10 +925,15 @@ Future<T?> showLiquidPulloutMenu<T>({
   GlobalKey? anchorKey,
   Rect? anchorRect,
   bool dismissOnViewportResize = true,
-  bool enableBlur = false,
+  bool enableBlur = true,
   bool useRootNavigator = false,
   String semanticRouteLabel = '更多操作菜单',
   int maxPrimaryActions = 4,
+  LiquidGlassBackdropMetrics? backdropMetrics,
+  String? backdropImagePath,
+  Rect backdropSampleRegion = const Rect.fromLTWH(0.32, 0.08, 0.66, 0.58),
+  LiquidGlassBackdropMetrics? canvasBlendBackdrop,
+  double canvasBlendWeight = 0.0,
 }) {
   if (actions.isEmpty) {
     return Future<T?>.value(null);
@@ -517,6 +951,11 @@ Future<T?> showLiquidPulloutMenu<T>({
       enableBlur: enableBlur,
       semanticRouteLabel: semanticRouteLabel,
       maxPrimaryActions: maxPrimaryActions,
+      backdropMetrics: backdropMetrics,
+      backdropImagePath: backdropImagePath,
+      backdropSampleRegion: backdropSampleRegion,
+      canvasBlendBackdrop: canvasBlendBackdrop,
+      canvasBlendWeight: canvasBlendWeight,
     ),
   );
 }
@@ -549,6 +988,11 @@ class _LiquidPulloutMenuRoute<T> extends PopupRoute<T> {
     required this.enableBlur,
     required this.semanticRouteLabel,
     required this.maxPrimaryActions,
+    this.backdropMetrics,
+    this.backdropImagePath,
+    this.backdropSampleRegion = const Rect.fromLTWH(0.32, 0.08, 0.66, 0.58),
+    this.canvasBlendBackdrop,
+    this.canvasBlendWeight = 0.0,
   });
 
   final AdaptivePhotoTheme theme;
@@ -560,6 +1004,11 @@ class _LiquidPulloutMenuRoute<T> extends PopupRoute<T> {
   final bool enableBlur;
   final String semanticRouteLabel;
   final int maxPrimaryActions;
+  final LiquidGlassBackdropMetrics? backdropMetrics;
+  final String? backdropImagePath;
+  final Rect backdropSampleRegion;
+  final LiquidGlassBackdropMetrics? canvasBlendBackdrop;
+  final double canvasBlendWeight;
 
   @override
   Color? get barrierColor => Colors.transparent;
@@ -596,6 +1045,11 @@ class _LiquidPulloutMenuRoute<T> extends PopupRoute<T> {
       enableBlur: enableBlur,
       semanticRouteLabel: semanticRouteLabel,
       maxPrimaryActions: maxPrimaryActions,
+      backdropMetrics: backdropMetrics,
+      backdropImagePath: backdropImagePath,
+      backdropSampleRegion: backdropSampleRegion,
+      canvasBlendBackdrop: canvasBlendBackdrop,
+      canvasBlendWeight: canvasBlendWeight,
       onRequestDismiss: () {
         if (isCurrent) {
           Navigator.of(context).pop();
@@ -616,9 +1070,14 @@ class LiquidPulloutMenu extends StatefulWidget {
     this.anchorKey,
     this.initialAnchorRect,
     this.dismissOnViewportResize = true,
-    this.enableBlur = false,
+    this.enableBlur = true,
     this.semanticRouteLabel = '更多操作菜单',
     this.maxPrimaryActions = 4,
+    this.backdropMetrics,
+    this.backdropImagePath,
+    this.backdropSampleRegion = const Rect.fromLTWH(0.32, 0.08, 0.66, 0.58),
+    this.canvasBlendBackdrop,
+    this.canvasBlendWeight = 0.0,
   });
 
   final AdaptivePhotoTheme theme;
@@ -631,6 +1090,11 @@ class LiquidPulloutMenu extends StatefulWidget {
   final bool enableBlur;
   final String semanticRouteLabel;
   final int maxPrimaryActions;
+  final LiquidGlassBackdropMetrics? backdropMetrics;
+  final String? backdropImagePath;
+  final Rect backdropSampleRegion;
+  final LiquidGlassBackdropMetrics? canvasBlendBackdrop;
+  final double canvasBlendWeight;
 
   /// 浮卡圆角半径（规格固定 22dp）。
   static const double cardCornerRadius = 22.0;
@@ -660,12 +1124,55 @@ class _LiquidPulloutMenuState extends State<LiquidPulloutMenu> {
   Size? _initialViewportSize;
   bool _resizeDismissScheduled = false;
   bool _actionDispatched = false;
+  LiquidGlassBackdropMetrics? _sampledBackdrop;
 
   @override
   void initState() {
     super.initState();
     _scrollController.addListener(_updateBottomScrollFade);
     _scheduleMeasureContentHeight();
+    _initBackdropSampling();
+  }
+
+  void _initBackdropSampling() {
+    final String? path = widget.backdropImagePath;
+    if (path == null || path.trim().isEmpty) return;
+    final LiquidGlassBackdropMetrics? cached =
+        LiquidGlassBackdropSampler.cachedFor(
+          path,
+          region: widget.backdropSampleRegion,
+        );
+    if (cached != null) {
+      _sampledBackdrop = _applyCanvasBlend(cached);
+      return;
+    }
+    unawaited(() async {
+      final LiquidGlassBackdropMetrics? sampled =
+          await LiquidGlassBackdropSampler.sampleFromPath(
+            path,
+            region: widget.backdropSampleRegion,
+          );
+      if (!mounted || sampled == null) return;
+      final LiquidGlassBackdropMetrics resolved = _applyCanvasBlend(sampled);
+      setState(() => _sampledBackdrop = resolved);
+    }());
+  }
+
+  LiquidGlassBackdropMetrics _applyCanvasBlend(
+    LiquidGlassBackdropMetrics raw,
+  ) {
+    final LiquidGlassBackdropMetrics? canvas = widget.canvasBlendBackdrop;
+    if (canvas == null || widget.canvasBlendWeight <= 0.01) {
+      return raw;
+    }
+    return raw.blendWith(canvas, widget.canvasBlendWeight);
+  }
+
+  LiquidGlassBackdropMetrics? get _effectiveBackdropMetrics {
+    if (_sampledBackdrop != null) return _sampledBackdrop;
+    final LiquidGlassBackdropMetrics? initial = widget.backdropMetrics;
+    if (initial == null) return null;
+    return _applyCanvasBlend(initial);
   }
 
   @override
@@ -758,22 +1265,6 @@ class _LiquidPulloutMenuState extends State<LiquidPulloutMenu> {
     return _openCurve.transform(clamped);
   }
 
-  Color _resolveSurfaceFill(AdaptivePhotoTheme theme) {
-    // 完整适配 6 套 GalleryThemePack 主题与暗房看图氛围：
-    // 默认采用高定半透玻璃填色（零实时 BackdropFilter，保证看图/弹幕 120Hz 满帧）。
-    final Color base = theme.isLight ? theme.paperFrameBg : theme.glassFillElevated;
-    final double alpha = widget.enableBlur
-        ? (theme.isLight ? 0.91 : 0.90)
-        : (theme.isLight ? 0.95 : 0.94);
-    return base.withValues(alpha: alpha);
-  }
-
-  Color _resolveBarrierColor(AdaptivePhotoTheme theme) {
-    return theme.pack.opticalShadowInk.withValues(
-      alpha: theme.isLight ? 0.14 : 0.28,
-    );
-  }
-
   @override
   Widget build(BuildContext context) {
     final Size screenSize = MediaQuery.sizeOf(context);
@@ -818,8 +1309,22 @@ class _LiquidPulloutMenuState extends State<LiquidPulloutMenu> {
     }
 
     final AdaptivePhotoTheme theme = widget.theme;
-    final Color surfaceFill = _resolveSurfaceFill(theme);
-    final Color barrierColor = _resolveBarrierColor(theme);
+    final LiquidGlassBackdropMetrics? activeBackdrop =
+        _effectiveBackdropMetrics;
+    final bool blurEnabled = widget.enableBlur && !reduceMotion;
+    final AdaptiveLiquidGlassStyle steadyGlass =
+        resolveAdaptiveLiquidGlassStyle(
+          theme: theme,
+          backdrop: activeBackdrop,
+          blurActive: blurEnabled,
+        );
+    final AdaptiveLiquidGlassStyle motionGlass =
+        resolveAdaptiveLiquidGlassStyle(
+          theme: theme,
+          backdrop: activeBackdrop,
+          blurActive: false,
+        );
+    final Color barrierColor = steadyGlass.barrierColor;
 
     // 预估首帧卡片高度按有效 textScale 缩放，消除 1.5x 大字号首帧背景框偏矮突跳。
     final double estPrimaryRowH = math.max(44.0, 38.0 * textScale);
@@ -882,7 +1387,7 @@ class _LiquidPulloutMenuState extends State<LiquidPulloutMenu> {
                           in primaryActions)
                         _LiquidMenuActionRow(
                           action: action,
-                          theme: theme,
+                          glass: steadyGlass,
                           compact: false,
                           onPressed: () => _handleActionTap(action),
                         ),
@@ -896,7 +1401,7 @@ class _LiquidPulloutMenuState extends State<LiquidPulloutMenu> {
                           ),
                           child: Container(
                             height: 0.6,
-                            color: theme.dividerColor,
+                            color: steadyGlass.dividerColor,
                           ),
                         ),
                       ],
@@ -904,7 +1409,7 @@ class _LiquidPulloutMenuState extends State<LiquidPulloutMenu> {
                           in secondaryActions)
                         _LiquidMenuActionRow(
                           action: action,
-                          theme: theme,
+                          glass: steadyGlass,
                           compact: true,
                           onPressed: () => _handleActionTap(action),
                         ),
@@ -913,7 +1418,7 @@ class _LiquidPulloutMenuState extends State<LiquidPulloutMenu> {
                 ),
               ),
             ),
-            // 列表溢出时的 14dp 底部柔雾渐隐滚动暗示（滚到底部自动消隐，绝不遮挡点击）
+            // 列表溢出时的 14dp 底部柔雾渐隐滚动暗示（与自适应玻璃底色同源，绝不泛白边、不遮挡点击）
             Positioned(
               left: 0,
               right: 0,
@@ -932,8 +1437,8 @@ class _LiquidPulloutMenuState extends State<LiquidPulloutMenu> {
                         begin: Alignment.topCenter,
                         end: Alignment.bottomCenter,
                         colors: <Color>[
-                          surfaceFill.withValues(alpha: 0.0),
-                          surfaceFill.withValues(alpha: 0.96),
+                          steadyGlass.scrollFadeColor.withValues(alpha: 0.0),
+                          steadyGlass.scrollFadeColor.withValues(alpha: 0.92),
                         ],
                       ),
                     ),
@@ -1027,12 +1532,14 @@ class _LiquidPulloutMenuState extends State<LiquidPulloutMenu> {
             geo.opensAbove ? 1.0 : -1.0,
           );
 
-          // 仅在显式开启 enableBlur 且展开静止后启用适度轻量模糊，动画期与默认态 0 模糊保 120Hz。
+          // 展开静止落定后在最小裁切包围盒内启用真实自适应毛玻璃模糊；
+          // 拉展/吸回动画期 0 实时模糊并平滑衔接更稳重的半透底色，兼顾 120Hz 满帧与玻璃通透感。
           final bool shouldBlur =
-              widget.enableBlur &&
-              !reduceMotion &&
-              widget.animation.status == AnimationStatus.completed &&
-              surfaceFill.a < 0.95;
+              blurEnabled &&
+              widget.animation.status == AnimationStatus.completed;
+          final AdaptiveLiquidGlassStyle frameGlass = shouldBlur
+              ? steadyGlass
+              : motionGlass;
 
           // 收紧渲染层至锚点+浮卡最小包围盒（外扩 18dp 容阴影），避免全屏绘制与全屏离屏层。
           final Rect rawPathBounds = unifiedPath.getBounds();
@@ -1048,9 +1555,6 @@ class _LiquidPulloutMenuState extends State<LiquidPulloutMenu> {
             -safeSurfaceBounds.topLeft,
           );
           final double effectiveSurfaceIntensity = unitP * surfaceOpacity;
-          final Color effectiveSurfaceFill = surfaceFill.withValues(
-            alpha: (surfaceFill.a * surfaceOpacity).clamp(0.0, 1.0),
-          );
 
           return Stack(
             key: const Key('liquid_pullout_menu_overlay'),
@@ -1070,7 +1574,7 @@ class _LiquidPulloutMenuState extends State<LiquidPulloutMenu> {
                 ),
               ),
 
-              // 一体化液态轮廓层：收紧至最小包围盒，无全屏 Opacity saveLayer、无大半径实时模糊。
+              // 一体化液态轮廓层：收紧至最小包围盒，展开稳态启用局部裁切真实毛玻璃模糊。
               Positioned.fromRect(
                 rect: safeSurfaceBounds,
                 child: IgnorePointer(
@@ -1081,6 +1585,7 @@ class _LiquidPulloutMenuState extends State<LiquidPulloutMenu> {
                         painter: _LiquidPulloutShadowPainter(
                           path: localUnifiedPath,
                           theme: theme,
+                          useDarkGlass: frameGlass.useDarkGlass,
                           intensity: effectiveSurfaceIntensity,
                         ),
                       ),
@@ -1088,26 +1593,27 @@ class _LiquidPulloutMenuState extends State<LiquidPulloutMenu> {
                         clipper: _UnifiedLiquidPathClipper(localUnifiedPath),
                         child: shouldBlur
                             ? BackdropFilter(
+                                key: const Key(
+                                  'liquid_pullout_menu_backdrop_blur',
+                                ),
                                 filter: ui.ImageFilter.blur(
-                                  sigmaX: 10.0,
-                                  sigmaY: 10.0,
+                                  sigmaX: frameGlass.blurSigma,
+                                  sigmaY: frameGlass.blurSigma,
                                 ),
                                 child: _LiquidSurfaceFillLayer(
-                                  surfaceFill: effectiveSurfaceFill,
+                                  glass: frameGlass,
                                   opacity: surfaceOpacity,
-                                  theme: theme,
                                 ),
                               )
                             : _LiquidSurfaceFillLayer(
-                                surfaceFill: effectiveSurfaceFill,
+                                glass: frameGlass,
                                 opacity: surfaceOpacity,
-                                theme: theme,
                               ),
                       ),
                       CustomPaint(
                         painter: _LiquidPulloutBorderPainter(
                           path: localUnifiedPath,
-                          theme: theme,
+                          glass: frameGlass,
                           intensity: effectiveSurfaceIntensity,
                         ),
                       ),
@@ -1145,7 +1651,7 @@ class _LiquidPulloutMenuState extends State<LiquidPulloutMenu> {
                 ),
               ),
 
-              // 锚点圆钮交互层：精准贴合右上角触发圆钮，图标在 more_horiz 与 × 间平滑旋转形变。
+              // 锚点圆钮交互层：精准贴合右上角触发圆钮，图标配色与自适应毛玻璃 100% 统一。
               Positioned.fromRect(
                 rect: geo.anchorRect,
                 child: Semantics(
@@ -1162,7 +1668,7 @@ class _LiquidPulloutMenuState extends State<LiquidPulloutMenu> {
                         child: _LiquidMorphCloseIcon(
                           progress: unitP,
                           reduceMotion: reduceMotion,
-                          color: theme.textPrimary,
+                          color: steadyGlass.textPrimary,
                         ),
                       ),
                     ),
@@ -1220,31 +1726,34 @@ class _LiquidPulloutMenuState extends State<LiquidPulloutMenu> {
 
 class _LiquidSurfaceFillLayer extends StatelessWidget {
   const _LiquidSurfaceFillLayer({
-    required this.surfaceFill,
+    required this.glass,
     required this.opacity,
-    required this.theme,
   });
 
-  final Color surfaceFill;
+  final AdaptiveLiquidGlassStyle glass;
   final double opacity;
-  final AdaptivePhotoTheme theme;
 
   @override
   Widget build(BuildContext context) {
     final double op = opacity.clamp(0.0, 1.0);
-    final Color topTint = theme.isLight
-        ? Colors.white.withValues(alpha: 0.24 * op)
-        : Colors.white.withValues(alpha: 0.05 * op);
-    final Color bottomTint = theme.isLight
-        ? theme.surfaceSecondary.withValues(alpha: 0.16 * op)
-        : Colors.black.withValues(alpha: 0.08 * op);
+    // 单一合成渐变（不再混用 BoxDecoration.color 与 gradient），保留完整毛玻璃底色浓度与顶部光泽层次。
+    final Color topColor = glass.surfaceTopColor.withValues(
+      alpha: (glass.surfaceTopColor.a * op).clamp(0.0, 1.0),
+    );
+    final Color midColor = glass.surfaceBaseColor.withValues(
+      alpha: (glass.surfaceBaseColor.a * op).clamp(0.0, 1.0),
+    );
+    final Color bottomColor = glass.surfaceBottomColor.withValues(
+      alpha: (glass.surfaceBottomColor.a * op).clamp(0.0, 1.0),
+    );
     return DecoratedBox(
+      key: const Key('liquid_pullout_menu_surface_fill'),
       decoration: BoxDecoration(
-        color: surfaceFill,
         gradient: LinearGradient(
           begin: Alignment.topCenter,
           end: Alignment.bottomCenter,
-          colors: <Color>[topTint, bottomTint],
+          stops: const <double>[0.0, 0.32, 1.0],
+          colors: <Color>[topColor, midColor, bottomColor],
         ),
       ),
     );
@@ -1309,30 +1818,27 @@ class _LiquidMorphCloseIcon extends StatelessWidget {
 class _LiquidMenuActionRow extends StatelessWidget {
   const _LiquidMenuActionRow({
     required this.action,
-    required this.theme,
+    required this.glass,
     required this.compact,
     required this.onPressed,
   });
 
   final LiquidPulloutMenuAction action;
-  final AdaptivePhotoTheme theme;
+  final AdaptiveLiquidGlassStyle glass;
   final bool compact;
   final VoidCallback onPressed;
 
   @override
   Widget build(BuildContext context) {
     final Color textColor = action.isDestructive
-        ? theme.dangerColor
-        : theme.textPrimary;
+        ? glass.dangerColor
+        : glass.textPrimary;
     final Color iconColor = action.isDestructive
-        ? theme.dangerColor
-        : (action.accentTint
-              ? theme.accent
-              : theme.textPrimary.withValues(alpha: 0.86));
-    final Color splashColor = (action.isDestructive
-            ? theme.dangerColor
-            : theme.accent)
-        .withValues(alpha: theme.isLight ? 0.10 : 0.16);
+        ? glass.dangerColor
+        : (action.accentTint ? glass.accentColor : glass.iconColor);
+    final Color splashColor = action.isDestructive
+        ? glass.destructiveSplashColor
+        : glass.splashColor;
 
     return Semantics(
       button: true,
@@ -1386,16 +1892,14 @@ class _LiquidMenuActionRow extends StatelessWidget {
                         ),
                         decoration: BoxDecoration(
                           borderRadius: BorderRadius.circular(999.0),
-                          color: theme.surfaceSecondary.withValues(
-                            alpha: theme.isLight ? 0.85 : 0.72,
-                          ),
+                          color: glass.badgeFillColor,
                         ),
                         child: Text(
                           action.trailingBadge!,
                           maxLines: 1,
                           overflow: TextOverflow.ellipsis,
                           style: ThemeTypography.monoMetaStyle(
-                            color: theme.textSecondary,
+                            color: glass.badgeTextColor,
                             fontSize: 10.0,
                             letterSpacing: 0.4,
                           ),
@@ -1431,11 +1935,13 @@ class _LiquidPulloutShadowPainter extends CustomPainter {
   const _LiquidPulloutShadowPainter({
     required this.path,
     required this.theme,
+    required this.useDarkGlass,
     required this.intensity,
   });
 
   final Path path;
   final AdaptivePhotoTheme theme;
+  final bool useDarkGlass;
   final double intensity;
 
   @override
@@ -1447,12 +1953,12 @@ class _LiquidPulloutShadowPainter extends CustomPainter {
     final double strength = (theme.shadowStrength * intensity).clamp(0.0, 1.4);
 
     // 零 MaskFilter.blur 的多层轻量柔光扩散影（120Hz GPU 零高斯模糊开销，兼顾层次纵深）
-    final double outerAlpha = ((theme.isLight ? 0.032 : 0.085) * strength)
-        .clamp(0.0, 0.16);
-    final double midAlpha = ((theme.isLight ? 0.052 : 0.135) * strength)
-        .clamp(0.0, 0.24);
-    final double contactAlpha = ((theme.isLight ? 0.075 : 0.19) * strength)
-        .clamp(0.0, 0.34);
+    final double outerAlpha = ((useDarkGlass ? 0.095 : 0.042) * strength)
+        .clamp(0.0, 0.18);
+    final double midAlpha = ((useDarkGlass ? 0.145 : 0.068) * strength)
+        .clamp(0.0, 0.26);
+    final double contactAlpha = ((useDarkGlass ? 0.21 : 0.095) * strength)
+        .clamp(0.0, 0.36);
 
     final Paint shadowStroke = Paint()
       ..style = PaintingStyle.stroke
@@ -1491,6 +1997,7 @@ class _LiquidPulloutShadowPainter extends CustomPainter {
   bool shouldRepaint(covariant _LiquidPulloutShadowPainter oldDelegate) {
     return oldDelegate.path != path ||
         oldDelegate.theme != theme ||
+        oldDelegate.useDarkGlass != useDarkGlass ||
         oldDelegate.intensity != intensity;
   }
 }
@@ -1498,26 +2005,33 @@ class _LiquidPulloutShadowPainter extends CustomPainter {
 class _LiquidPulloutBorderPainter extends CustomPainter {
   const _LiquidPulloutBorderPainter({
     required this.path,
-    required this.theme,
+    required this.glass,
     required this.intensity,
   });
 
   final Path path;
-  final AdaptivePhotoTheme theme;
+  final AdaptiveLiquidGlassStyle glass;
   final double intensity;
 
   @override
   void paint(Canvas canvas, Size size) {
     if (size.isEmpty || intensity <= 0.01) return;
-    final Color rimColor = theme.isLight
-        ? theme.cardBorderColor
-        : Colors.white.withValues(alpha: 0.14);
+    final Rect bounds = path.getBounds();
     final Paint strokePaint = Paint()
       ..style = PaintingStyle.stroke
-      ..strokeWidth = 0.65
+      ..strokeWidth = 0.85
       ..isAntiAlias = true
-      ..color = rimColor.withValues(
-        alpha: (rimColor.a * intensity).clamp(0.0, 1.0),
+      ..shader = ui.Gradient.linear(
+        bounds.topCenter,
+        bounds.bottomCenter,
+        <Color>[
+          glass.topSpecularColor.withValues(
+            alpha: (glass.topSpecularColor.a * intensity).clamp(0.0, 1.0),
+          ),
+          glass.borderColor.withValues(
+            alpha: (glass.borderColor.a * intensity).clamp(0.0, 1.0),
+          ),
+        ],
       );
     canvas.drawPath(path, strokePaint);
   }
@@ -1525,7 +2039,7 @@ class _LiquidPulloutBorderPainter extends CustomPainter {
   @override
   bool shouldRepaint(covariant _LiquidPulloutBorderPainter oldDelegate) {
     return oldDelegate.path != path ||
-        oldDelegate.theme != theme ||
+        oldDelegate.glass != glass ||
         oldDelegate.intensity != intensity;
   }
 }

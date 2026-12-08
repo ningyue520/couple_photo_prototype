@@ -2,6 +2,7 @@ import 'dart:async';
 import 'dart:convert';
 import 'dart:math' as math;
 
+import 'package:flutter/foundation.dart' show listEquals;
 import 'package:flutter/scheduler.dart' show SchedulerBinding, SchedulerPhase;
 import 'package:flutter/services.dart';
 import 'package:material_ui/material_ui.dart';
@@ -132,6 +133,9 @@ class _CoupleSpaceHubPageState extends State<CoupleSpaceHubPage>
   bool _applyingReceipt = false;
   bool _openingJoinSource = false;
   bool _generatingReceipt = false;
+  bool _refreshingInviteLan = false;
+  bool _resettingOrphanLock = false;
+  bool _confirmingUnverifiedUnbind = false;
   bool _receiptSheetOpen = false;
   bool _addDeviceSheetOpen = false;
   bool _unbindSheetOpen = false;
@@ -328,23 +332,40 @@ class _CoupleSpaceHubPageState extends State<CoupleSpaceHubPage>
       _activeInvite = null;
       _activeSixDigitCode = '';
     }
-    widget.store.expireStalePendingPairingIfNeeded(notify: true);
-    if (widget.store.pairingState != CouplePairingState.pairingPending &&
-        (_activeInvite != null || _pairingLanTransport != null)) {
-      _countdownTimer?.cancel();
-      _countdownTimer = null;
-      _stopPairingLanTransport();
-      _observedLanTransport?.clearExpectedPairingAckGuard();
-      _activeInvite = null;
-      _activeSixDigitCode = '';
-    }
-    _countdownTickNotifier.value = _countdownTickNotifier.value + 1;
-    setState(() {});
-    // 保留 V11.7 演进：切回前台且邀请未过期时，若本地 LAN 监听被系统暂停则自动重启。
-    if (widget.store.pairingState != CouplePairingState.pairingPending) return;
-    final invite = _activeInvite ?? widget.store.activePendingInvite;
-    if (invite == null || invite.isExpiredAt(now)) return;
-    unawaited(_resumePendingPairingLanListenerIfStopped(invite));
+    unawaited(
+      widget.store.expireStalePendingPairingIfNeededAsync(notify: true).then((
+        _,
+      ) {
+        if (!mounted) return;
+        if (widget.store.pairingState != CouplePairingState.pairingPending &&
+            (_activeInvite != null || _pairingLanTransport != null)) {
+          _countdownTimer?.cancel();
+          _countdownTimer = null;
+          _stopPairingLanTransport();
+          _observedLanTransport?.clearExpectedPairingAckGuard();
+          _activeInvite = null;
+          _activeSixDigitCode = '';
+        }
+        _countdownTickNotifier.value = _countdownTickNotifier.value + 1;
+        setState(() {});
+        // 已配对态切回前台（如从系统设置开启个人热点或切换 Wi-Fi 回来），自动重连/刷新本机热点发现。
+        if (widget.store.isPaired) {
+          unawaited(
+            widget.store.ensureLanListeningOrRescan().catchError(
+              (Object _) => false,
+            ),
+          );
+          return;
+        }
+        // 保留 V11.7 演进：切回前台且邀请未过期时，若本地 LAN 监听被系统暂停或热点 IP 变更则自动刷新二维码地址。
+        if (widget.store.pairingState != CouplePairingState.pairingPending) {
+          return;
+        }
+        final invite = _activeInvite ?? widget.store.activePendingInvite;
+        if (invite == null || invite.isExpiredAt(_nowMs())) return;
+        unawaited(_resumePendingPairingLanListenerIfStopped(invite));
+      }),
+    );
   }
 
   Future<void> _resumePendingPairingLanListenerIfStopped(
@@ -356,23 +377,141 @@ class _CoupleSpaceHubPageState extends State<CoupleSpaceHubPage>
         invite.isExpiredAt(_nowMs())) {
       return;
     }
+    final latestCandidates = diag.allLanIps
+        .where((ip) => LanAddressGuard.isAllowedLanAddress(ip))
+        .toList(growable: false);
+    final candidatesChanged = !listEquals(
+      invite.candidateHosts,
+      latestCandidates,
+    );
     final needRestart =
         !diag.serverRunning ||
         diag.port < 1024 ||
         _pairingLanTransport == null ||
         !_pairingLanTransport!.isServerRunning ||
-        (diag.host.isNotEmpty && diag.host != invite.lanHost);
+        (diag.host.isNotEmpty && diag.host != invite.lanHost) ||
+        candidatesChanged;
     if (!needRestart) return;
     final updated = await _ensurePairingLanListenerReady(
-      invite,
+      invite.copyWith(candidateHosts: latestCandidates),
       forceRestart: true,
     );
     if (!mounted) return;
     if (_activeInvite?.spaceId == updated.spaceId &&
         _activeInvite?.challengeCode == updated.challengeCode &&
         (updated.lanHost != _activeInvite?.lanHost ||
-            updated.lanPort != _activeInvite?.lanPort)) {
+            updated.lanPort != _activeInvite?.lanPort ||
+            !listEquals(
+              updated.candidateHosts,
+              _activeInvite?.candidateHosts,
+            ))) {
       setState(() => _activeInvite = updated);
+    }
+  }
+
+  Future<void> _handleRefreshActiveInviteLanAddress() async {
+    if (_refreshingInviteLan) return;
+    final invite = _activeInvite ?? widget.store.activePendingInvite;
+    if (invite == null || invite.isExpiredAt(_nowMs())) return;
+    unawaited(HapticsService.instance.trigger(HapticCue.lightTap));
+    setState(() => _refreshingInviteLan = true);
+    try {
+      final diag = await widget.store.queryLocalLanDiagnostics();
+      if (!mounted) return;
+      final latestCandidates = diag.allLanIps
+          .where((ip) => LanAddressGuard.isAllowedLanAddress(ip))
+          .toList(growable: false);
+      final updated = await _ensurePairingLanListenerReady(
+        invite.copyWith(
+          lanHost: diag.host.isNotEmpty ? diag.host : invite.lanHost,
+          candidateHosts: latestCandidates,
+        ),
+        forceRestart: true,
+      );
+      if (!mounted) return;
+      if (_isStillMatchingPendingInvite(updated)) {
+        setState(() => _activeInvite = updated);
+      }
+      final hosts = updated.allCandidateHosts;
+      GlassToast.show(
+        context,
+        hosts.isNotEmpty && updated.lanPort >= 1024
+            ? '已刷新局域网/热点地址（${hosts.first}:${updated.lanPort}），二维码已同步更新'
+            : '暂未检测到可用 Wi-Fi 或个人热点地址，开启热点后再点此刷新即可直连',
+        theme: widget.theme,
+        icon: hosts.isNotEmpty ? Icons.wifi_tethering_rounded : Icons.wifi_off_rounded,
+      );
+    } catch (_) {
+      if (!mounted) return;
+      GlassToast.show(
+        context,
+        '刷新局域网地址未完成，请确认已开启 Wi-Fi 或个人热点后重试',
+        theme: widget.theme,
+        icon: Icons.error_outline_rounded,
+      );
+    } finally {
+      if (mounted) setState(() => _refreshingInviteLan = false);
+    }
+  }
+
+  Future<void> _handleResetOrphanBindingLock() async {
+    if (_resettingOrphanLock) return;
+    setState(() => _resettingOrphanLock = true);
+    try {
+      final cleared = await widget.store.forceResetOrphanBindingLock();
+      if (cleared) {
+        _stopPairingLanTransport();
+        _activeInvite = null;
+        _activeSixDigitCode = '';
+      }
+      if (!mounted) return;
+      setState(() {});
+      GlassToast.show(
+        context,
+        cleared
+            ? '已清除异常残留的绑定锁，现在可以正常发起邀请或扫码加入'
+            : '未能释放硬件残留锁，请稍后重试或重启应用后再试',
+        theme: widget.theme,
+        icon: cleared ? Icons.lock_open_rounded : Icons.error_outline_rounded,
+      );
+    } catch (_) {
+      if (!mounted) return;
+      GlassToast.show(
+        context,
+        '清除残留锁遇到异常，请稍后重试',
+        theme: widget.theme,
+        icon: Icons.error_outline_rounded,
+      );
+    } finally {
+      if (mounted) setState(() => _resettingOrphanLock = false);
+    }
+  }
+
+  Future<void> _handleConfirmUnverifiedUnbind() async {
+    if (_confirmingUnverifiedUnbind) return;
+    setState(() => _confirmingUnverifiedUnbind = true);
+    try {
+      final unbound = await widget.store.confirmPendingUnverifiedUnbind();
+      if (!mounted) return;
+      if (unbound) {
+        _resetTransientStateAfterUnbind();
+      }
+      GlassToast.show(
+        context,
+        unbound ? '已安全解除双人空间，本地全部照片与回忆完整保留' : '当前无待确认的远端解绑信号',
+        theme: widget.theme,
+        icon: Icons.link_off_rounded,
+      );
+    } catch (_) {
+      if (!mounted) return;
+      GlassToast.show(
+        context,
+        '确认解绑收口失败，你也可以直接使用下方「解除绑定」按钮',
+        theme: widget.theme,
+        icon: Icons.error_outline_rounded,
+      );
+    } finally {
+      if (mounted) setState(() => _confirmingUnverifiedUnbind = false);
     }
   }
 
@@ -421,7 +560,11 @@ class _CoupleSpaceHubPageState extends State<CoupleSpaceHubPage>
     if (_activeInvite?.spaceId == updated.spaceId &&
         _activeInvite?.challengeCode == updated.challengeCode &&
         (updated.lanHost != _activeInvite?.lanHost ||
-            updated.lanPort != _activeInvite?.lanPort)) {
+            updated.lanPort != _activeInvite?.lanPort ||
+            !listEquals(
+              updated.candidateHosts,
+              _activeInvite?.candidateHosts,
+            ))) {
       setState(() => _activeInvite = updated);
     }
   }
@@ -577,6 +720,7 @@ class _CoupleSpaceHubPageState extends State<CoupleSpaceHubPage>
           .autoConnectLanAfterPairing(
             peerHost: validHost,
             peerPort: validPort,
+            candidateHosts: peer.candidateHosts,
           )
           .timeout(const Duration(seconds: 15));
       if (!mounted) return;
@@ -632,6 +776,7 @@ class _CoupleSpaceHubPageState extends State<CoupleSpaceHubPage>
   Future<void> _autoConnectAndBackfillAfterPairing({
     String? peerHost,
     int? peerPort,
+    List<String>? candidateHosts,
     LanRealtimeTransport? existingTransport,
   }) async {
     final String? validHost =
@@ -646,6 +791,7 @@ class _CoupleSpaceHubPageState extends State<CoupleSpaceHubPage>
       await widget.store.autoConnectLanAfterPairing(
         peerHost: validHost,
         peerPort: validPort,
+        candidateHosts: candidateHosts,
         existingTransport: existingTransport,
       );
     } catch (_) {
@@ -861,6 +1007,19 @@ class _CoupleSpaceHubPageState extends State<CoupleSpaceHubPage>
         _onInboundLanPairingAck,
       );
 
+      final lanDiag = await widget.store.queryLocalLanDiagnostics();
+      final latestCandidates = lanDiag.allLanIps
+          .where((ip) => LanAddressGuard.isAllowedLanAddress(ip))
+          .toList(growable: true);
+      if (resolvedHost.isEmpty &&
+          lanDiag.host.isNotEmpty &&
+          LanAddressGuard.isAllowedLanAddress(lanDiag.host)) {
+        resolvedHost = lanDiag.host;
+      }
+      if (resolvedHost.isNotEmpty && !latestCandidates.contains(resolvedHost)) {
+        latestCandidates.insert(0, resolvedHost);
+      }
+
       if (resolvedHost.isNotEmpty &&
           LanAddressGuard.isAllowedLanAddress(resolvedHost)) {
         _rememberCachedPairingEndpoint(
@@ -872,8 +1031,13 @@ class _CoupleSpaceHubPageState extends State<CoupleSpaceHubPage>
         widget.store.updateActivePendingInviteLanEndpoint(
           lanHost: resolvedHost,
           lanPort: resolvedPort,
+          candidateHosts: latestCandidates,
         );
-        return invite.copyWith(lanHost: resolvedHost, lanPort: resolvedPort);
+        return invite.copyWith(
+          lanHost: resolvedHost,
+          lanPort: resolvedPort,
+          candidateHosts: latestCandidates,
+        );
       }
       return invite;
     } catch (_) {
@@ -1038,7 +1202,13 @@ class _CoupleSpaceHubPageState extends State<CoupleSpaceHubPage>
         _activeSixDigitCode = '';
         _stopPairingLanTransport();
         _observedLanTransport?.clearExpectedPairingAckGuard();
-        widget.store.expireStalePendingPairingIfNeeded();
+        unawaited(
+          widget.store.expireStalePendingPairingIfNeededAsync().then((_) {
+            if (mounted) {
+              setState(() {});
+            }
+          }),
+        );
         if (mounted) {
           setState(() {});
         }
@@ -1153,12 +1323,14 @@ class _CoupleSpaceHubPageState extends State<CoupleSpaceHubPage>
 
   Future<void> _handleCreateInvite() async {
     if (_isUiBusy) return;
-    widget.store.expireStalePendingPairingIfNeeded(notify: false);
+    await widget.store.expireStalePendingPairingIfNeededAsync(notify: false);
+    if (!mounted) return;
     if (widget.store.isPaired) {
       await showExclusiveBindingBlockedDialog(
         context,
         theme: widget.theme,
         store: widget.store,
+        onOpenGracefulUnbind: _openGracefulUnbindSheet,
       );
       return;
     }
@@ -1244,11 +1416,15 @@ class _CoupleSpaceHubPageState extends State<CoupleSpaceHubPage>
         theme: widget.theme,
         store: widget.store,
         exception: exclusiveLockError,
+        onOpenGracefulUnbind: widget.store.isPaired
+            ? _openGracefulUnbindSheet
+            : null,
         onCancelPendingPairing:
             exclusiveLockError.code ==
                 PairingExclusiveLockCode.pairingPendingLocked
             ? _handleCancelPendingPairing
             : null,
+        onResetOrphanLock: _handleResetOrphanBindingLock,
       );
     }
   }
@@ -1260,6 +1436,7 @@ class _CoupleSpaceHubPageState extends State<CoupleSpaceHubPage>
         context,
         theme: widget.theme,
         store: widget.store,
+        onOpenGracefulUnbind: _openGracefulUnbindSheet,
       );
       return;
     }
@@ -1299,6 +1476,7 @@ class _CoupleSpaceHubPageState extends State<CoupleSpaceHubPage>
         context,
         theme: widget.theme,
         store: widget.store,
+        onOpenGracefulUnbind: _openGracefulUnbindSheet,
       );
       return;
     }
@@ -1342,6 +1520,7 @@ class _CoupleSpaceHubPageState extends State<CoupleSpaceHubPage>
         context,
         theme: widget.theme,
         store: widget.store,
+        onOpenGracefulUnbind: _openGracefulUnbindSheet,
       );
       return;
     }
@@ -1765,47 +1944,64 @@ class _CoupleSpaceHubPageState extends State<CoupleSpaceHubPage>
           joinLanStarted = false;
         }
       }
-      final myLan = await widget.store.queryLocalLanAddress();
+      final myLanDiag = await widget.store.queryLocalLanDiagnostics();
       final resolvedLocalHost = (joinLan.boundHost ?? '').trim().isNotEmpty
           ? joinLan.boundHost!.trim()
-          : myLan.host;
+          : myLanDiag.host;
       final resolvedLocalPort = joinLan.boundPort >= 1024
           ? joinLan.boundPort
-          : myLan.port;
+          : myLanDiag.port;
+      final myCandidates = myLanDiag.allLanIps
+          .where((ip) => LanAddressGuard.isAllowedLanAddress(ip))
+          .toList(growable: false);
       final receipt = await widget.store.buildPartnerPairingReceiptAsync(
         challengeCode: invite.challengeCode,
         lanHost: resolvedLocalHost,
         lanPort: resolvedLocalPort,
+        candidateHosts: myCandidates,
       );
-      if (invite.hasLanEndpoint &&
-          LanAddressGuard.isAllowedLanAddress(invite.lanHost)) {
+      final inviteCandidates = invite.allCandidateHosts;
+      if (inviteCandidates.isNotEmpty && invite.lanPort >= 1024) {
         _mergeAndRememberTransportMeta(<String, dynamic>{
-          'lanHost': invite.lanHost,
+          'lanHost': inviteCandidates.first,
           'lanPort': invite.lanPort,
+          'lanCandidateHosts': inviteCandidates,
         });
       }
 
       var lanSent = false;
+      var ackMatchedHost = invite.lanHost;
+      String? clockSkewWarning;
       if (receipt != null &&
-          invite.hasLanEndpoint &&
-          LanAddressGuard.isAllowedLanAddress(invite.lanHost)) {
-        try {
-          final String? pairingToken = _deriveLanPairingToken(
-            spaceId: invite.spaceId,
-            challengeCode: invite.challengeCode,
-          );
-          lanSent = await joinLan.sendPairingAckFrame(
-            spaceId: invite.spaceId,
-            host: invite.lanHost,
-            port: invite.lanPort,
-            localDeviceId: widget.store.myDeviceId,
-            receiptJson: receipt.toJson(),
-            challengeCode: receipt.challengeCode,
-            ackMac: receipt.ackMac,
-            pairingToken: pairingToken,
-          );
-        } catch (_) {
-          lanSent = false;
+          inviteCandidates.isNotEmpty &&
+          invite.lanPort >= 1024) {
+        final String? pairingToken = _deriveLanPairingToken(
+          spaceId: invite.spaceId,
+          challengeCode: invite.challengeCode,
+        );
+        for (final candidateHost in inviteCandidates) {
+          try {
+            lanSent = await joinLan.sendPairingAckFrame(
+              spaceId: invite.spaceId,
+              host: candidateHost,
+              port: invite.lanPort,
+              localDeviceId: widget.store.myDeviceId,
+              receiptJson: receipt.toJson(),
+              challengeCode: receipt.challengeCode,
+              ackMac: receipt.ackMac,
+              pairingToken: pairingToken,
+            );
+            if (lanSent) {
+              ackMatchedHost = candidateHost;
+              break;
+            }
+          } on LanClockSkewException catch (e) {
+            lanSent = false;
+            clockSkewWarning = e.message;
+            break;
+          } catch (_) {
+            lanSent = false;
+          }
         }
       }
 
@@ -1815,8 +2011,9 @@ class _CoupleSpaceHubPageState extends State<CoupleSpaceHubPage>
       }
       unawaited(
         _autoConnectAndBackfillAfterPairing(
-          peerHost: invite.lanHost,
+          peerHost: ackMatchedHost.isNotEmpty ? ackMatchedHost : invite.lanHost,
           peerPort: invite.lanPort,
+          candidateHosts: inviteCandidates,
           existingTransport: joinLanStarted ? joinLan : null,
         ),
       );
@@ -1827,7 +2024,8 @@ class _CoupleSpaceHubPageState extends State<CoupleSpaceHubPage>
         _lastAcceptedChallengeCode = invite.challengeCode;
         _receiptLanAutoSent = lanSent;
         _joinMode = false;
-        _privacyVerifyExpanded = false;
+        // P0-3: pair_ack 未自动送达时直接展开回执码卡片，绝不折叠藏起导致发起方永远卡在等待态！
+        _privacyVerifyExpanded = !lanSent;
         _emblemsConfirmedByUser = false;
         _emblemMismatchFlagged = false;
         _checkedEmblemIndices.clear();
@@ -1836,9 +2034,12 @@ class _CoupleSpaceHubPageState extends State<CoupleSpaceHubPage>
         context,
         lanSent
             ? '连线成功！正在自动建立局域网连接并同步相册'
-            : '已加入双人空间！正在准备同步相册（异地可在下方「隐私与加密验证」查看回执码）',
+            : (clockSkewWarning ??
+                  '已加入双人空间！局域网自动回传未成功，已展开下方回执码，请让伴侣扫一扫或复制完成确认'),
         theme: widget.theme,
-        icon: Icons.favorite_rounded,
+        icon: clockSkewWarning != null
+            ? Icons.schedule_rounded
+            : Icons.favorite_rounded,
       );
     } on PairingExclusiveLockException catch (e) {
       // 排他锁或过期拦截后立即清理输入框中的明文主密钥码，避免滞留屏幕。
@@ -1881,17 +2082,26 @@ class _CoupleSpaceHubPageState extends State<CoupleSpaceHubPage>
         theme: widget.theme,
         store: widget.store,
         exception: exclusiveLockError,
+        onOpenGracefulUnbind: widget.store.isPaired
+            ? _openGracefulUnbindSheet
+            : null,
         onCancelPendingPairing:
             exclusiveLockError.code ==
                 PairingExclusiveLockCode.pairingPendingLocked
             ? _handleCancelPendingPairing
             : null,
+        onResetOrphanLock: _handleResetOrphanBindingLock,
       );
     } else if (showDefaultExclusiveDialog) {
       await showExclusiveBindingBlockedDialog(
         context,
         theme: widget.theme,
         store: widget.store,
+        onOpenGracefulUnbind: widget.store.isPaired
+            ? _openGracefulUnbindSheet
+            : null,
+        onCancelPendingPairing: _handleCancelPendingPairing,
+        onResetOrphanLock: _handleResetOrphanBindingLock,
       );
     }
   }
@@ -1924,12 +2134,12 @@ class _CoupleSpaceHubPageState extends State<CoupleSpaceHubPage>
       await widget.store.completePairingWithReceiptAsync(receipt);
       _clearCachedPairingEndpoint(receipt.spaceId, receipt.challengeCode);
       _observedLanTransport?.clearExpectedPairingAckGuard();
-      if (receipt.lanHost.isNotEmpty &&
-          receipt.lanPort >= 1024 &&
-          LanAddressGuard.isAllowedLanAddress(receipt.lanHost)) {
+      final receiptCandidates = receipt.allCandidateHosts;
+      if (receiptCandidates.isNotEmpty && receipt.lanPort >= 1024) {
         _mergeAndRememberTransportMeta(<String, dynamic>{
-          'lanHost': receipt.lanHost,
+          'lanHost': receiptCandidates.first,
           'lanPort': receipt.lanPort,
+          'lanCandidateHosts': receiptCandidates,
         });
       }
       _countdownTimer?.cancel();
@@ -1941,6 +2151,7 @@ class _CoupleSpaceHubPageState extends State<CoupleSpaceHubPage>
         _autoConnectAndBackfillAfterPairing(
           peerHost: receipt.lanHost,
           peerPort: receipt.lanPort,
+          candidateHosts: receipt.allCandidateHosts,
           existingTransport: handedOffLan,
         ),
       );
@@ -2032,11 +2243,15 @@ class _CoupleSpaceHubPageState extends State<CoupleSpaceHubPage>
             theme: widget.theme,
             store: widget.store,
             exception: exclusiveLockError,
+            onOpenGracefulUnbind: widget.store.isPaired
+                ? _openGracefulUnbindSheet
+                : null,
             onCancelPendingPairing:
                 exclusiveLockError.code ==
                     PairingExclusiveLockCode.pairingPendingLocked
                 ? _handleCancelPendingPairing
                 : null,
+            onResetOrphanLock: _handleResetOrphanBindingLock,
           ),
         );
       }
@@ -2243,6 +2458,10 @@ class _CoupleSpaceHubPageState extends State<CoupleSpaceHubPage>
         theme: widget.theme,
         store: widget.store,
         exception: e,
+        onOpenGracefulUnbind: widget.store.isPaired
+            ? _openGracefulUnbindSheet
+            : null,
+        onResetOrphanLock: _handleResetOrphanBindingLock,
       );
     } catch (_) {
       if (!mounted) return;
@@ -2377,7 +2596,8 @@ class _CoupleSpaceHubPageState extends State<CoupleSpaceHubPage>
   }
 
   Future<void> _openGracefulUnbindSheet() async {
-    if (_isUiBusy || _unbindSheetOpen) return;
+    // P0-4 铁律：主动解绑绝不被无关的 _isUiBusy（扫描/连线/拉取）阻断，仅防自身弹层重入！
+    if (_unbindSheetOpen) return;
     _unbindSheetOpen = true;
     var acknowledgedCopy = false;
     var unbinding = false;
@@ -2817,6 +3037,10 @@ class _CoupleSpaceHubPageState extends State<CoupleSpaceHubPage>
     AppWindowSpec spec,
     CoupleSpace space,
   ) {
+    final RemoteUnbindSignal? unverifiedSignal =
+        space.isPaired ? widget.store.unverifiedRemoteUnbindSignal : null;
+    final bool showOrphanLockRecovery =
+        !space.isPaired && widget.store.hasOrphanNativeBindingLock;
     final double maxW = widget.embedded
         ? double.infinity
         : (spec.isPhoneLandscape
@@ -2825,6 +3049,14 @@ class _CoupleSpaceHubPageState extends State<CoupleSpaceHubPage>
     final Widget content = Column(
       crossAxisAlignment: CrossAxisAlignment.stretch,
       children: <Widget>[
+        if (unverifiedSignal != null) ...<Widget>[
+          _buildUnverifiedRemoteUnbindBanner(unverifiedSignal),
+          const SizedBox(height: 16),
+        ],
+        if (showOrphanLockRecovery) ...<Widget>[
+          _buildOrphanLockRecoveryCard(),
+          const SizedBox(height: 16),
+        ],
         if (widget.store.hasUnreadPartnerUnboundNotice &&
             widget.store.partnerUnboundNotice != null) ...<Widget>[
           _buildPartnerUnboundNoticeCard(
@@ -2870,6 +3102,10 @@ class _CoupleSpaceHubPageState extends State<CoupleSpaceHubPage>
     CoupleSpace space, {
     required double availableWidth,
   }) {
+    final RemoteUnbindSignal? unverifiedSignal =
+        space.isPaired ? widget.store.unverifiedRemoteUnbindSignal : null;
+    final bool showOrphanLockRecovery =
+        !space.isPaired && widget.store.hasOrphanNativeBindingLock;
     final double effectiveWidth =
         availableWidth.isFinite && availableWidth > 0
         ? availableWidth
@@ -2911,6 +3147,10 @@ class _CoupleSpaceHubPageState extends State<CoupleSpaceHubPage>
                   child: Column(
                     crossAxisAlignment: CrossAxisAlignment.stretch,
                     children: <Widget>[
+                      if (showOrphanLockRecovery) ...<Widget>[
+                        _buildOrphanLockRecoveryCard(),
+                        const SizedBox(height: 16),
+                      ],
                       if (widget.store.hasUnreadPartnerUnboundNotice &&
                           widget.store.partnerUnboundNotice != null) ...<Widget>[
                         _buildPartnerUnboundNoticeCard(
@@ -2926,10 +3166,6 @@ class _CoupleSpaceHubPageState extends State<CoupleSpaceHubPage>
                       if (!widget.embedded && _hasAnyQuickNavAction) ...<Widget>[
                         const SizedBox(height: 16),
                         _buildQuickFeatureNavCard(),
-                      ],
-                      if (space.isPaired) ...<Widget>[
-                        const SizedBox(height: 16),
-                        _buildGracefulUnbindCard(),
                       ],
                     ],
                   ),
@@ -2948,10 +3184,18 @@ class _CoupleSpaceHubPageState extends State<CoupleSpaceHubPage>
                     child: Column(
                       crossAxisAlignment: CrossAxisAlignment.stretch,
                       children: <Widget>[
+                        if (unverifiedSignal != null) ...<Widget>[
+                          _buildUnverifiedRemoteUnbindBanner(unverifiedSignal),
+                          const SizedBox(height: 16),
+                        ],
                         _buildWaxPairingRitualCard(space),
                         if (!putMembersInLeft) ...<Widget>[
                           const SizedBox(height: 16),
                           _buildMembersDevicesCard(space),
+                        ],
+                        if (space.isPaired) ...<Widget>[
+                          const SizedBox(height: 16),
+                          _buildGracefulUnbindCard(),
                         ],
                       ],
                     ),
@@ -2961,6 +3205,188 @@ class _CoupleSpaceHubPageState extends State<CoupleSpaceHubPage>
             ],
           ),
         ),
+      ),
+    );
+  }
+
+  Widget _buildOrphanLockRecoveryCard() {
+    return OpticalSurfaceCard(
+      key: const Key('orphan_binding_lock_recovery_card'),
+      theme: widget.theme,
+      padding: const EdgeInsets.all(16),
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.stretch,
+        children: <Widget>[
+          Row(
+            children: <Widget>[
+              Container(
+                width: 34,
+                height: 34,
+                decoration: BoxDecoration(
+                  shape: BoxShape.circle,
+                  color: widget.theme.dangerColor.withValues(alpha: 0.14),
+                ),
+                child: Icon(
+                  Icons.lock_reset_rounded,
+                  size: 18,
+                  color: widget.theme.dangerColor,
+                ),
+              ),
+              const SizedBox(width: 10),
+              Expanded(
+                child: Text(
+                  '检测到残留的历史硬件绑定锁',
+                  style: ThemeTypography.sectionHeadingStyle(
+                    color: widget.theme.textPrimary,
+                    fontSize: 15,
+                  ),
+                ),
+              ),
+            ],
+          ),
+          const SizedBox(height: 8),
+          Text(
+            '当前处于单人未配对状态，但系统安全存储中仍有旧空间的排他锁残留，可能阻碍重新配对。清除残留锁不会影响本地任何照片。',
+            style: ThemeTypography.bodyStyle(
+              color: widget.theme.textSecondary,
+              fontSize: 12.8,
+              height: 1.5,
+            ),
+          ),
+          const SizedBox(height: 12),
+          Align(
+            alignment: Alignment.centerRight,
+            child: Semantics(
+              button: true,
+              enabled: !_resettingOrphanLock,
+              label: '一键清除异常残留绑定锁',
+              child: SpringPressable(
+                key: const Key('reset_orphan_binding_lock_btn'),
+                onTap: _resettingOrphanLock
+                    ? null
+                    : _handleResetOrphanBindingLock,
+                borderRadius: 999,
+                child: Container(
+                  constraints: const BoxConstraints(minHeight: 44),
+                  padding: const EdgeInsets.symmetric(
+                    horizontal: 14,
+                    vertical: 10,
+                  ),
+                  decoration: BoxDecoration(
+                    color: widget.theme.dangerColor.withValues(
+                      alpha: _resettingOrphanLock ? 0.55 : 1.0,
+                    ),
+                    borderRadius: BorderRadius.circular(999),
+                  ),
+                  child: Text(
+                    _resettingOrphanLock ? '正在清除…' : '清除异常残留锁',
+                    maxLines: 1,
+                    overflow: TextOverflow.ellipsis,
+                    style: ThemeTypography.editorialCaptionStyle(
+                      color: widget.theme.onDanger,
+                      fontSize: 12.2,
+                      fontWeight: FontWeight.w600,
+                    ),
+                  ),
+                ),
+              ),
+            ),
+          ),
+        ],
+      ),
+    );
+  }
+
+  Widget _buildUnverifiedRemoteUnbindBanner(RemoteUnbindSignal signal) {
+    final String initiator = signal.initiatorDisplayName.trim().isNotEmpty
+        ? signal.initiatorDisplayName.trim()
+        : _resolvePartnerDisplayName(widget.store.space);
+    return OpticalSurfaceCard(
+      key: const Key('hub_unverified_remote_unbind_banner'),
+      theme: widget.theme,
+      padding: const EdgeInsets.all(16),
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.stretch,
+        children: <Widget>[
+          Row(
+            children: <Widget>[
+              Container(
+                width: 34,
+                height: 34,
+                decoration: BoxDecoration(
+                  shape: BoxShape.circle,
+                  color: widget.theme.warmGoldInk.withValues(alpha: 0.16),
+                ),
+                child: Icon(
+                  Icons.gpp_maybe_outlined,
+                  size: 18,
+                  color: widget.theme.warmGoldInk,
+                ),
+              ),
+              const SizedBox(width: 10),
+              Expanded(
+                child: Text(
+                  '检测到对方可能已解除绑定',
+                  style: ThemeTypography.sectionHeadingStyle(
+                    color: widget.theme.textPrimary,
+                    fontSize: 15,
+                  ),
+                ),
+              ),
+            ],
+          ),
+          const SizedBox(height: 8),
+          Text(
+            '同步通道收到「$initiator」侧发来的未验签解绑信号，为防伪造拆散已暂缓自动清除密钥。若你已确认对方解绑，点击下方按钮即可安全断开并完整保留本机全部照片。',
+            style: ThemeTypography.bodyStyle(
+              color: widget.theme.textSecondary,
+              fontSize: 12.8,
+              height: 1.5,
+            ),
+          ),
+          const SizedBox(height: 12),
+          Align(
+            alignment: Alignment.centerRight,
+            child: Semantics(
+              button: true,
+              enabled: !_confirmingUnverifiedUnbind,
+              label: '我已确认对方解绑，断开当前双人空间',
+              child: SpringPressable(
+                key: const Key('hub_confirm_unverified_unbind_btn'),
+                onTap: _confirmingUnverifiedUnbind
+                    ? null
+                    : _handleConfirmUnverifiedUnbind,
+                borderRadius: 999,
+                child: Container(
+                  constraints: const BoxConstraints(minHeight: 44),
+                  padding: const EdgeInsets.symmetric(
+                    horizontal: 14,
+                    vertical: 10,
+                  ),
+                  decoration: BoxDecoration(
+                    color: widget.theme.dangerColor.withValues(
+                      alpha: _confirmingUnverifiedUnbind ? 0.55 : 1.0,
+                    ),
+                    borderRadius: BorderRadius.circular(999),
+                  ),
+                  child: Text(
+                    _confirmingUnverifiedUnbind
+                        ? '正在安全收口…'
+                        : '确认对方已解绑并断开',
+                    maxLines: 2,
+                    textAlign: TextAlign.center,
+                    overflow: TextOverflow.ellipsis,
+                    style: ThemeTypography.editorialCaptionStyle(
+                      color: widget.theme.onDanger,
+                      fontSize: 12.2,
+                      fontWeight: FontWeight.w600,
+                    ),
+                  ),
+                ),
+              ),
+            ),
+          ),
+        ],
       ),
     );
   }
@@ -3284,6 +3710,97 @@ class _CoupleSpaceHubPageState extends State<CoupleSpaceHubPage>
               ),
             ],
           ),
+          if (space.isPaired) ...<Widget>[
+            const SizedBox(height: 12),
+            Container(
+              padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 10),
+              decoration: BoxDecoration(
+                color: widget.theme.surfaceSecondary.withValues(alpha: 0.45),
+                borderRadius: BorderRadius.circular(14),
+              ),
+              child: Row(
+                children: <Widget>[
+                  Icon(
+                    widget.store.hasLiveConnectedPeer
+                        ? Icons.wifi_tethering_rounded
+                        : Icons.shield_outlined,
+                    size: 16,
+                    color: widget.store.hasLiveConnectedPeer
+                        ? widget.theme.successColor
+                        : widget.theme.textSecondary,
+                  ),
+                  const SizedBox(width: 8),
+                  Expanded(
+                    child: Text(
+                      widget.store.lastTransportDiagnosticMessage?.isNotEmpty ==
+                              true
+                          ? widget.store.lastTransportDiagnosticMessage!
+                          : '随时可离线单边解绑，完整保留本机照片副本',
+                      maxLines: 2,
+                      overflow: TextOverflow.ellipsis,
+                      style: ThemeTypography.editorialCaptionStyle(
+                        color:
+                            widget.store.lastTransportDiagnosticMessage
+                                    ?.isNotEmpty ==
+                                true
+                            ? widget.theme.dangerColor
+                            : widget.theme.textSecondary,
+                        fontSize: 11.4,
+                      ),
+                    ),
+                  ),
+                  const SizedBox(width: 8),
+                  Semantics(
+                    button: true,
+                    label: '解除当前双人绑定',
+                    child: SpringPressable(
+                      key: const Key('overview_quick_unbind_btn'),
+                      onTap: _openGracefulUnbindSheet,
+                      borderRadius: 999,
+                      child: ConstrainedBox(
+                        constraints: const BoxConstraints(
+                          minWidth: 44,
+                          minHeight: 44,
+                        ),
+                        child: Align(
+                          widthFactor: 1.0,
+                          alignment: Alignment.center,
+                          child: Container(
+                            padding: const EdgeInsets.symmetric(
+                              horizontal: 11,
+                              vertical: 6,
+                            ),
+                            decoration: BoxDecoration(
+                              color: widget.theme.dangerColor.withValues(
+                                alpha: 0.10,
+                              ),
+                              borderRadius: BorderRadius.circular(999),
+                              border: Border.all(
+                                color: widget.theme.dangerColor.withValues(
+                                  alpha: 0.35,
+                                ),
+                                width: 0.6,
+                              ),
+                            ),
+                            child: Text(
+                              '解除绑定',
+                              maxLines: 1,
+                              overflow: TextOverflow.ellipsis,
+                              style: ThemeTypography.editorialCaptionStyle(
+                                color: widget.theme.dangerColor,
+                                fontSize: 11.6,
+                                fontWeight: FontWeight.w600,
+                              ),
+                            ),
+                          ),
+                        ),
+                      ),
+                    ),
+                  ),
+                ],
+              ),
+            ),
+          ],
           if (!space.isPaired) ...<Widget>[
             const SizedBox(height: 12),
             Builder(
@@ -4566,27 +5083,112 @@ class _CoupleSpaceHubPageState extends State<CoupleSpaceHubPage>
               );
             },
           ),
-          if (invite.hasLanEndpoint) ...<Widget>[
-            const SizedBox(height: 10),
-            Container(
-              padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 6),
-              decoration: BoxDecoration(
-                color: widget.theme.successColor.withValues(alpha: 0.12),
-                borderRadius: BorderRadius.circular(10),
-              ),
-              child: Text(
-                lanListenerReady
-                    ? '同 Wi-Fi 自动连线已就绪 · 对方扫一次即可完成连线并同步'
-                    : '已就绪 · 双方在同一 Wi-Fi 下扫码可自动完成连线',
-                textAlign: TextAlign.center,
-                style: ThemeTypography.editorialCaptionStyle(
-                  color: widget.theme.successColor,
-                  fontSize: 11.4,
-                  fontWeight: FontWeight.w500,
-                ),
-              ),
-            ),
-          ],
+          const SizedBox(height: 10),
+          Builder(
+            builder: (_) {
+              final allHosts = invite.allCandidateHosts;
+              final hasEndpoint = allHosts.isNotEmpty && invite.lanPort >= 1024;
+              final endpointHint = hasEndpoint
+                  ? (allHosts.length > 1
+                        ? '已写入 ${allHosts.first}:${invite.lanPort} 等 ${allHosts.length} 个热点/Wi-Fi 地址 · 扫码即可直连'
+                        : (lanListenerReady
+                              ? '同 Wi-Fi/热点自动连线已就绪（${allHosts.first}:${invite.lanPort}）'
+                              : '已写入本机地址 ${allHosts.first}:${invite.lanPort} · 双方连同一 Wi-Fi 或热点即可直连'))
+                  : '暂未检测到 Wi-Fi 或个人热点地址 · 开完热点后点下方「刷新热点/Wi-Fi 地址」更新二维码';
+              return Column(
+                crossAxisAlignment: CrossAxisAlignment.stretch,
+                children: <Widget>[
+                  Container(
+                    padding: const EdgeInsets.symmetric(
+                      horizontal: 10,
+                      vertical: 7,
+                    ),
+                    decoration: BoxDecoration(
+                      color: hasEndpoint
+                          ? widget.theme.successColor.withValues(alpha: 0.12)
+                          : widget.theme.warmGoldInk.withValues(alpha: 0.12),
+                      borderRadius: BorderRadius.circular(10),
+                    ),
+                    child: Text(
+                      endpointHint,
+                      textAlign: TextAlign.center,
+                      style: ThemeTypography.editorialCaptionStyle(
+                        color: hasEndpoint
+                            ? widget.theme.successColor
+                            : widget.theme.warmGoldInk,
+                        fontSize: 11.4,
+                        fontWeight: FontWeight.w500,
+                      ),
+                    ),
+                  ),
+                  const SizedBox(height: 8),
+                  Center(
+                    child: Semantics(
+                      button: true,
+                      enabled: !_refreshingInviteLan,
+                      label: '刷新本机热点或局域网地址并更新二维码',
+                      child: SpringPressable(
+                        key: const Key('refresh_invite_lan_address_btn'),
+                        onTap: _refreshingInviteLan
+                            ? null
+                            : _handleRefreshActiveInviteLanAddress,
+                        borderRadius: 999,
+                        child: ConstrainedBox(
+                          constraints: const BoxConstraints(
+                            minWidth: 44,
+                            minHeight: 44,
+                          ),
+                          child: Align(
+                            widthFactor: 1.0,
+                            alignment: Alignment.center,
+                            child: Container(
+                              padding: const EdgeInsets.symmetric(
+                                horizontal: 12,
+                                vertical: 8,
+                              ),
+                              decoration: BoxDecoration(
+                                color: widget.theme.cardSurfaceBg,
+                                borderRadius: BorderRadius.circular(999),
+                                border: Border.all(
+                                  color: widget.theme.cardBorderColor,
+                                  width: 0.6,
+                                ),
+                              ),
+                              child: Row(
+                                mainAxisSize: MainAxisSize.min,
+                                children: <Widget>[
+                                  Icon(
+                                    Icons.wifi_tethering_rounded,
+                                    size: 13.5,
+                                    color: widget.theme.accent,
+                                  ),
+                                  const SizedBox(width: 5),
+                                  Flexible(
+                                    child: Text(
+                                      _refreshingInviteLan
+                                          ? '正在刷新地址…'
+                                          : '刷新热点/Wi-Fi 地址',
+                                      maxLines: 1,
+                                      overflow: TextOverflow.ellipsis,
+                                      style: ThemeTypography.editorialCaptionStyle(
+                                        color: widget.theme.textPrimary,
+                                        fontSize: 11.6,
+                                        fontWeight: FontWeight.w500,
+                                      ),
+                                    ),
+                                  ),
+                                ],
+                              ),
+                            ),
+                          ),
+                        ),
+                      ),
+                    ),
+                  ),
+                ],
+              );
+            },
+          ),
         ],
       ),
     );
@@ -4843,9 +5445,14 @@ class _CoupleSpaceHubPageState extends State<CoupleSpaceHubPage>
       } else {
         headline = '已配对 $partnerName · 连上同一 Wi-Fi 自动同步';
       }
+      final String? diagnostic = widget.store.lastTransportDiagnosticMessage;
       final String subline = isBackfilling && progress.statusText.isNotEmpty
           ? progress.statusText
-          : (liveConnected ? '当前局域网实时通道已畅通' : '若双方异地，可在同步中心配置网盘或云中继');
+          : (liveConnected
+                ? '当前局域网实时通道已畅通'
+                : ((diagnostic != null && diagnostic.isNotEmpty)
+                      ? diagnostic
+                      : '请确认双方连入同一 Wi-Fi 或手机热点；异地可在同步中心配置网盘/云中继'));
 
       return Container(
         key: const Key('hub_live_sync_progress_card'),
@@ -6378,11 +6985,11 @@ class _CoupleSpaceHubPageState extends State<CoupleSpaceHubPage>
 
           final Widget unbindBtn = Semantics(
             button: true,
-            enabled: !_isUiBusy,
+            enabled: true,
             label: '打开体面解除绑定确认弹层',
             child: SpringPressable(
               key: const Key('open_graceful_unbind_btn'),
-              onTap: _isUiBusy ? null : _openGracefulUnbindSheet,
+              onTap: _openGracefulUnbindSheet,
               borderRadius: 999,
               child: ConstrainedBox(
                 constraints: const BoxConstraints(minWidth: 44, minHeight: 44),

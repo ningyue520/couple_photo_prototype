@@ -71,6 +71,8 @@ object CoupleSyncChannelSpec {
 
     private val SAFE_SPACE_ID_REGEX = Regex("^[A-Za-z0-9._-]{1,64}$")
     private val SAFE_SYNC_BLOB_HASH_REGEX = Regex("^[A-Za-z0-9_-]{8,128}$")
+    private val SAFE_VOICE_BLOB_KEY_REGEX =
+        Regex("^(voice|vn)_[A-Za-z0-9_-]{2,110}\\.(m4a|aac|mp4|wav|ogg|opus|mp3)$", RegexOption.IGNORE_CASE)
     private val FORBIDDEN_VAULT_FRAGMENTS = listOf(
         "vault_media",
         "vault_state",
@@ -94,6 +96,7 @@ object CoupleSyncChannelSpec {
         "media_import_tmp",
         "thumb_pyramid_v11",
         ".withyou_space_key_seed.bin",
+        ".withyou_tombstone_seed.bin",
         ".withyou_webdav_seed.bin",
         "couple_space_state.json",
         "library_state.json",
@@ -136,19 +139,29 @@ object CoupleSyncChannelSpec {
         }
     }
 
-    /** 校验同步媒体 Blob 哈希文件名片段（拒绝路径穿越、控制字符与暗室关键字，统一小写消除大小写敏感文件系统错配）。 */
+    /**
+     * 校验同步媒体 Blob 哈希/语音文件名片段（拒绝路径穿越、隐藏文件前导 `.`、控制字符与暗室关键字，统一小写）：
+     * - 标准 64-hex / 字母数字下划线连字符哈希（8..128 字符）直接放行；
+     * - P0-08: 放行合法安全的语音留声文件名（如 `voice_<id>.m4a` / `vn_<id>.aac`，严格限定单扩展名白名单
+     *   `m4a|aac|mp4|wav|ogg|opus|mp3`，严禁 `..`、斜杠、前导 `.`、多 `.` 与任何 vault/decoy/wyv 关键字）。
+     */
     fun sanitizeSyncBlobHashOrNull(rawHash: String?): String? {
         if (rawHash.isNullOrBlank()) return null
         for (ch in rawHash) {
             if (ch.code < 0x20 || ch.code == 0x7F) return null
         }
         val trimmed = rawHash.trim()
-        if (trimmed.contains("..") || trimmed.contains('/') || trimmed.contains('\\') || trimmed.contains('.')) {
+        if (trimmed.contains("..") || trimmed.contains('/') || trimmed.contains('\\') || trimmed.startsWith('.')) {
             return null
         }
         val lower = trimmed.lowercase(Locale.US)
         if (lower.contains("vault") || lower.contains("decoy") || lower.contains("wyv")) {
             return null
+        }
+        if (trimmed.contains('.')) {
+            if (trimmed.count { it == '.' } != 1) return null
+            if (!SAFE_VOICE_BLOB_KEY_REGEX.matches(trimmed)) return null
+            return lower
         }
         if (!SAFE_SYNC_BLOB_HASH_REGEX.matches(trimmed)) return null
         return ThumbPyramidSpec.normalizeSha256OrNull(trimmed) ?: lower
@@ -595,6 +608,104 @@ object CoupleSyncChannelSpec {
 }
 
 /**
+ * P0-01: EventChannel 异步订阅/取消竞态隔离器（零 Android / Flutter 依赖，供 MainActivity 与 JVM 单测共用）。
+ *
+ * 为每次 onListen 创建独立 `(token, sink, subscriptionKey)` 闭环：
+ * - 带 `subscriptionKey` 的旧订阅迟到触发 `onCancel(args)` 时，只移除该 key 对应的旧句柄，绝不清掉当前新活跃 sink；
+ * - 无参 `onListen` 连续覆写旧无参订阅后旧订阅迟到触发 `onCancel(null)` 时，先消耗 `supersededNullCount`，绝不误杀新 sink；
+ * - 仅当取消目标与当前活跃句柄的 `token` 和 `sink` 引用严格一致时才释放当前活跃 sink。
+ */
+class EventChannelSubscriptionGate<S : Any>(
+    private val tokenSupplier: () -> Long,
+) {
+    data class SubscriptionHandle<S : Any>(
+        val token: Long,
+        val sink: S,
+        val subscriptionKey: String?,
+    )
+
+    private val lock = Any()
+    private var current: SubscriptionHandle<S>? = null
+    // P2-NET-01: 限制具名订阅表上限 32，防止异常未触发 onCancel 时无限累积旧 EventSink 引用
+    private val byKey = object : LinkedHashMap<String, SubscriptionHandle<S>>(16, 0.75f, false) {
+        override fun removeEldestEntry(eldest: MutableMap.MutableEntry<String, SubscriptionHandle<S>>?): Boolean {
+            if (size <= MAX_KEYED_SUBSCRIPTIONS) return false
+            val cur = current
+            return eldest?.value?.let { cur == null || it.token != cur.token || it.sink !== cur.sink } ?: true
+        }
+    }
+    private var supersededNullCount: Int = 0
+
+    companion object {
+        const val MAX_KEYED_SUBSCRIPTIONS = 32
+    }
+
+    fun extractSubscriptionKey(arguments: Any?): String? {
+        return when (arguments) {
+            is String -> arguments.trim().takeIf { it.isNotEmpty() && it.length <= 128 }
+            is Map<*, *> -> {
+                val raw = arguments["subscriptionId"]
+                    ?: arguments["listenerId"]
+                    ?: arguments["clientId"]
+                    ?: arguments["id"]
+                (raw as? String)?.trim()?.takeIf { it.isNotEmpty() && it.length <= 128 }
+            }
+            else -> null
+        }
+    }
+
+    fun onListen(arguments: Any?, sink: S?): SubscriptionHandle<S>? = synchronized(lock) {
+        if (sink == null) return@synchronized null
+        val key = extractSubscriptionKey(arguments)
+        val prev = current
+        if (prev != null && prev.subscriptionKey == null && key == null && prev.sink !== sink) {
+            supersededNullCount++
+        }
+        val handle = SubscriptionHandle(
+            token = tokenSupplier(),
+            sink = sink,
+            subscriptionKey = key,
+        )
+        current = handle
+        if (key != null) {
+            byKey[key] = handle
+        }
+        handle
+    }
+
+    fun onCancel(arguments: Any?): SubscriptionHandle<S>? = synchronized(lock) {
+        val key = extractSubscriptionKey(arguments)
+        if (key != null) {
+            val matched = byKey.remove(key) ?: return@synchronized null
+            val cur = current
+            if (cur != null && cur.token == matched.token && cur.sink === matched.sink) {
+                current = null
+                return@synchronized matched
+            }
+            return@synchronized null
+        }
+        if (supersededNullCount > 0) {
+            supersededNullCount--
+            return@synchronized null
+        }
+        val cur = current ?: return@synchronized null
+        if (cur.subscriptionKey != null) {
+            return@synchronized null
+        }
+        current = null
+        return@synchronized cur
+    }
+
+    fun currentHandle(): SubscriptionHandle<S>? = synchronized(lock) { current }
+
+    fun clearAll() = synchronized(lock) {
+        current = null
+        byKey.clear()
+        supersededNullCount = 0
+    }
+}
+
+/**
  * 《与你同框》V11.0 情侣双人共管 Android 原生总控通道控制器。
  *
  * 工程红线与隔离设计：
@@ -620,8 +731,10 @@ class CoupleSyncChannelController(
         appContext.getSharedPreferences(SPACE_KEY_PREFS_NAME, Context.MODE_PRIVATE)
     }
 
-    // 独立于空间主密钥存储，确保 clearSpaceMasterKey("*") 清密时绝不误删已持久化墓碑哈希
+    // 独立于空间主密钥存储，且使用独立 Keystore Alias 与 Fallback Seed，
+    // 确保 clearSpaceMasterKey("*") 销毁主密钥种子时绝不摧毁墓碑内已包装的 unbindKey（P0-NET-01）
     private val tombstoneLock = Any()
+    private val tombstoneWrapLock = Any()
     private val tombstonePrefs: SharedPreferences by lazy {
         appContext.getSharedPreferences(UNBOUND_TOMBSTONE_PREFS_NAME, Context.MODE_PRIVATE)
     }
@@ -634,7 +747,11 @@ class CoupleSyncChannelController(
     @Volatile
     private var inMemoryFallbackSeed: ByteArray? = null
 
+    @Volatile
+    private var inMemoryTombstoneFallbackSeed: ByteArray? = null
+
     private val eventSinkLock = Any()
+    private val internalEventTokenSeq = AtomicLong(1_000_000L)
     @Volatile
     private var eventSink: EventChannel.EventSink? = null
     @Volatile
@@ -729,6 +846,63 @@ class CoupleSyncChannelController(
                     ),
                 )
             }
+            controller.setOnServerStoppedListener { reason, disconnectedPeers ->
+                emitEvent(
+                    mapOf(
+                        "type" to "lan_server_stopped",
+                        "reason" to reason,
+                        "disconnectedPeers" to disconnectedPeers,
+                        "stoppedAtMs" to System.currentTimeMillis(),
+                    ),
+                )
+            }
+            controller.setOnAuthDiagnosticListener { code, host, port, details ->
+                // P1-NET-06: 网关直连兜底遇到 CLOCK_SKEW 或未验签 410 时透传 lan_auth_error 诊断事件，绝不静默吞错
+                val payload = LinkedHashMap<String, Any?>()
+                payload["type"] = "lan_auth_error"
+                payload["authError"] = code
+                payload["errorCode"] = code
+                payload["host"] = host
+                payload["port"] = port
+                payload["detectedAtMs"] = System.currentTimeMillis()
+                for ((k, v) in details) {
+                    if (k != "type") payload[k] = v
+                }
+                emitEvent(payload)
+            }
+            controller.setOnLocalNetworkChangedListener { diag ->
+                emitEvent(
+                    mapOf(
+                        "type" to "lan_network_changed",
+                        "host" to diag.host,
+                        "port" to diag.port,
+                        "gateway" to diag.gateway,
+                        "gatewayIp" to diag.gateway,
+                        "allLanIps" to diag.allLanIps,
+                        "candidateHosts" to diag.allLanIps,
+                        "changedAtMs" to System.currentTimeMillis(),
+                    ),
+                )
+                val allPeers = controller.getStatus().discoveredPeers.map { p ->
+                    mapOf(
+                        "serviceName" to p.serviceName,
+                        "peerId" to p.peerId,
+                        "deviceId" to p.peerId,
+                        "deviceName" to p.serviceName,
+                        "host" to p.host,
+                        "port" to p.port,
+                        "discoveredAtMs" to p.discoveredAtMs,
+                        "isOnline" to true,
+                    )
+                }
+                emitEvent(
+                    mapOf(
+                        "type" to "lan_peers",
+                        "peers" to allPeers,
+                        "discoveredPeers" to allPeers,
+                    ),
+                )
+            }
             controller.setOnPeerDiscoveredListener { peer ->
                 val allPeers = controller.getStatus().discoveredPeers.map { p ->
                     mapOf(
@@ -805,21 +979,46 @@ class CoupleSyncChannelController(
         allowCoreThreadTimeOut(true)
     }
 
+    private val lanControlThreadSeq = AtomicInteger(0)
+    // P1-05: 独立快速控制执行器（专供 stopLanService / onHostBackgrounded / getLanStatus / rescan），
+    // 与可能阻塞数秒的大图编码、WebDAV 或 TCP 连接 ioExecutor 物理隔离，彻底杜绝停服排队饿死。
+    private val lanControlExecutor: ExecutorService = ThreadPoolExecutor(
+        1,
+        2,
+        30L,
+        TimeUnit.SECONDS,
+        LinkedBlockingQueue(32),
+        ThreadFactory { runnable ->
+            Thread(runnable, "withyou-sync-ctrl-${lanControlThreadSeq.incrementAndGet()}").apply {
+                isDaemon = true
+            }
+        },
+    ).apply {
+        allowCoreThreadTimeOut(true)
+    }
+
     fun setEventSink(sink: EventChannel.EventSink?, token: Long = 0L) {
         synchronized(eventSinkLock) {
             eventSink = sink
-            activeEventToken = if (sink == null) 0L else token
+            activeEventToken = if (sink == null) {
+                0L
+            } else if (token > 0L) {
+                token
+            } else {
+                internalEventTokenSeq.incrementAndGet()
+            }
         }
     }
 
     fun clearEventSink(sink: EventChannel.EventSink? = null, token: Long = 0L) {
         synchronized(eventSinkLock) {
-            if (token > 0L) {
-                if (activeEventToken == token) {
-                    eventSink = null
-                    activeEventToken = 0L
-                }
-            } else if (sink == null || eventSink === sink) {
+            val matches = when {
+                token > 0L && sink != null -> activeEventToken == token && eventSink === sink
+                token > 0L -> activeEventToken == token
+                sink != null -> eventSink === sink
+                else -> true
+            }
+            if (matches) {
                 eventSink = null
                 activeEventToken = 0L
             }
@@ -857,6 +1056,9 @@ class CoupleSyncChannelController(
                             "cloudUnbindProof" to true,
                             "lanMutualAuth" to true,
                             "lanAuthenticatedUdpDiscovery" to true,
+                            "lanServerStoppedEvent" to true,
+                            "lanCandidateHosts" to true,
+                            "orphanBindingLockReset" to true,
                             "protocolVersion" to CoupleCryptoEngine.PROTOCOL_VERSION,
                         ),
                     )
@@ -884,6 +1086,8 @@ class CoupleSyncChannelController(
                 runAsync(snapshotExecutor, result) { handleExportSpaceMasterKeyForDeviceAuth(call) }
             "getExclusiveBindingLock" -> runAsync(snapshotExecutor, result) { handleGetExclusiveBindingLock() }
             "clearSpaceMasterKey" -> runAsync(snapshotExecutor, result) { handleClearSpaceMasterKey(call) }
+            "forceResetOrphanExclusiveBindingLock" ->
+                runAsync(snapshotExecutor, result) { handleForceResetOrphanExclusiveBindingLock() }
 
             // =================================================================
             // 2. 真·行级 SQLite WAL 关系型存储与流量审计
@@ -916,15 +1120,18 @@ class CoupleSyncChannelController(
             // =================================================================
             "startLanDiscoveryAndServer", "lanStartServer" -> runAsync(ioExecutor, result) { handleStartLan(call) }
             "lanStartDiscovery" -> runAsync(ioExecutor, result) {
+                ensureNotDisposed()
                 mapOf("ok" to lanController.startDiscovery())
             }
-            "stopLanService", "lanStop" -> runAsync(ioExecutor, result) { handleStopLan() }
+            "stopLanService", "lanStop" -> runAsync(lanControlExecutor, result) { handleStopLan() }
             "connectLanPeer", "lanConnectPeer" -> runAsync(ioExecutor, result) { handleConnectLanPeer(call) }
             "sendLanFrame", "lanSendEnvelopes", "lanSendCoViewSignal", "lanSendBlob" ->
                 runAsync(ioExecutor, result) { handleSendLanFrame(call) }
-            "listDiscoveredPeers", "lanGetStatus" -> runAsync(ioExecutor, result) { handleListDiscoveredPeers() }
-            "rescanLanPeers", "lanRescan" -> runAsync(ioExecutor, result) { handleRescanLanPeers() }
-            "getLocalLanAddress", "lanGetLocalAddress" -> runAsync(ioExecutor, result) { handleGetLocalLanAddress() }
+            "listDiscoveredPeers", "lanGetStatus", "getLanStatus" ->
+                runAsync(lanControlExecutor, result) { handleListDiscoveredPeers() }
+            "rescanLanPeers", "lanRescan" -> runAsync(lanControlExecutor, result) { handleRescanLanPeers() }
+            "getLocalLanAddress", "lanGetLocalAddress" ->
+                runAsync(lanControlExecutor, result) { handleGetLocalLanAddress() }
             "markSpaceUnboundTombstone", "lanMarkSpaceUnboundTombstone" ->
                 runAsync(snapshotExecutor, result) { handleMarkSpaceUnboundTombstone(call) }
             "isSpaceUnboundTombstone", "lanIsSpaceUnboundTombstone" ->
@@ -974,8 +1181,8 @@ class CoupleSyncChannelController(
     fun onHostBackgrounded() {
         if (disposed.get() || !lanInitialized.get()) return
         runCatching {
-            ioExecutor.execute {
-                runCatching { lanController.stop() }
+            lanControlExecutor.execute {
+                runCatching { lanController.stop("backgrounded") }
             }
         }
     }
@@ -1009,6 +1216,12 @@ class CoupleSyncChannelController(
             synchronized(tombstoneLock) {
                 runCatching { tombstonePrefs.edit().clear().commit() }
             }
+            synchronized(tombstoneWrapLock) {
+                inMemoryTombstoneFallbackSeed?.let { Arrays.fill(it, 0.toByte()) }
+                inMemoryTombstoneFallbackSeed = null
+                wipeSeedVariants(appContext.filesDir, TOMBSTONE_FALLBACK_SEED_FILE)
+                deleteKeystoreAliasSafe(TOMBSTONE_KEYSTORE_ALIAS)
+            }
             runCatching { handleClearWebDavConfig() }
         }
     }
@@ -1016,29 +1229,50 @@ class CoupleSyncChannelController(
     /**
      * 释放 LAN 服务与后台线程池（幂等安全，绝不在主线程同步写网或先关库后停池导致 ANR/句柄泄漏）：
      * 1. 先拒收新任务并关闭线程池；
-     * 2. 在独立守护线程短暂排空在途任务后停止 LAN 服务（进程级单例 DB 不被单个 Activity 销毁强关以防旋转重建竞态）。
+     * 2. P1-NET-07: 在独立守护线程中**优先立即调用 `lanController.close()` 释放 TCP 48720 / UDP 48721 端口**，
+     *    杜绝 Activity 重建期因等待 2.2s 线程池排空导致新实例绑定 UDP 48721 碰撞退回随机端口；
+     * 3. 随后排空在途存储/控制任务并零化内存种子。
      */
+    private fun ensureNotDisposed() {
+        if (disposed.get()) {
+            throw IllegalStateException("CoupleSyncChannelController has been disposed")
+        }
+    }
+
     fun dispose() {
         if (!disposed.compareAndSet(false, true)) return
         clearEventSink()
         runCatching { dbExecutor.shutdown() }
         runCatching { snapshotExecutor.shutdown() }
+        runCatching { lanControlExecutor.shutdown() }
         runCatching { ioExecutor.shutdown() }
-        val shouldCloseLan = lanInitialized.get()
+        val initiallyInitializedLan = lanInitialized.get()
         Thread(
             {
+                if (initiallyInitializedLan) {
+                    runCatching { lanController.close() }
+                }
                 runCatching { dbExecutor.awaitTermination(600L, TimeUnit.MILLISECONDS) }
                 runCatching { snapshotExecutor.awaitTermination(600L, TimeUnit.MILLISECONDS) }
+                runCatching { lanControlExecutor.awaitTermination(400L, TimeUnit.MILLISECONDS) }
                 runCatching { ioExecutor.awaitTermination(600L, TimeUnit.MILLISECONDS) }
                 runCatching { dbExecutor.shutdownNow() }
                 runCatching { snapshotExecutor.shutdownNow() }
+                runCatching { lanControlExecutor.shutdownNow() }
                 runCatching { ioExecutor.shutdownNow() }
-                if (shouldCloseLan) {
+                // P1-R3-02: 排空并中断在途任务后二次幂等复检，兜底关闭在 dispose() 并发窗口内刚完成懒初始化的 LanSyncServerController
+                runCatching { lanControlExecutor.awaitTermination(150L, TimeUnit.MILLISECONDS) }
+                runCatching { ioExecutor.awaitTermination(150L, TimeUnit.MILLISECONDS) }
+                if (lanInitialized.get()) {
                     runCatching { lanController.close() }
                 }
                 synchronized(keyStoreLock) {
                     inMemoryFallbackSeed?.let { Arrays.fill(it, 0.toByte()) }
                     inMemoryFallbackSeed = null
+                }
+                synchronized(tombstoneWrapLock) {
+                    inMemoryTombstoneFallbackSeed?.let { Arrays.fill(it, 0.toByte()) }
+                    inMemoryTombstoneFallbackSeed = null
                 }
             },
             "withyou-sync-dispose",
@@ -1641,17 +1875,79 @@ class CoupleSyncChannelController(
         return null
     }
 
+    private fun extractSpaceIdFromKeyPrefOrNull(prefKey: String): String? {
+        if (!prefKey.startsWith("sk_")) return null
+        val suffix = when {
+            prefKey.endsWith("_mode") -> "_mode"
+            prefKey.endsWith("_salt") -> "_salt"
+            prefKey.endsWith("_iv") -> "_iv"
+            prefKey.endsWith("_ct") -> "_ct"
+            else -> return null
+        }
+        return prefKey.removePrefix("sk_").removeSuffix(suffix).takeIf { it.isNotEmpty() }
+    }
+
+    private fun removeMatchingOrAllSpaceKeyEntriesLocked(
+        editor: SharedPreferences.Editor,
+        targetSpaceIdHash: String?,
+        removeAllSpaceKeys: Boolean,
+    ): Int {
+        var removed = 0
+        for (prefKey in keyPrefs.getAll().keys) {
+            val candidateSpaceId = extractSpaceIdFromKeyPrefOrNull(prefKey) ?: continue
+            val shouldRemove = removeAllSpaceKeys ||
+                (targetSpaceIdHash != null &&
+                    CoupleSyncChannelSpec.isSafeSpaceId(candidateSpaceId) &&
+                    constantTimeEqualsAscii(computeLockHash(candidateSpaceId), targetSpaceIdHash))
+            if (shouldRemove) {
+                editor.remove(prefKey)
+                removed++
+            }
+        }
+        return removed
+    }
+
     private fun clearExclusiveBindingLockIfMatches(spaceIdHash: String?) {
         synchronized(keyStoreLock) {
-            val current = readExclusiveBindingLockLocked() ?: return
-            if (spaceIdHash.isNullOrEmpty() || constantTimeEqualsAscii(current.spaceIdHash, spaceIdHash)) {
-                keyPrefs.edit()
+            val current = readExclusiveBindingLockLocked()
+            val matches = current == null ||
+                spaceIdHash.isNullOrEmpty() ||
+                constantTimeEqualsAscii(current.spaceIdHash, spaceIdHash)
+            if (matches) {
+                val editor = keyPrefs.edit()
                     .remove(LOCK_SPACE_ID_HASH_PREF)
                     .remove(LOCK_PARTNER_ID_HASH_PREF)
                     .remove(LOCK_LOCKED_AT_PREF)
-                    .commit()
+                // P1-04: 同步清理匹配的 sk_*_ct，彻底杜绝删完显式锁键后被 readExclusiveBindingLockLocked() 的 legacy 推导借尸还魂
+                removeMatchingOrAllSpaceKeyEntriesLocked(
+                    editor = editor,
+                    targetSpaceIdHash = spaceIdHash?.takeIf { it.isNotEmpty() },
+                    removeAllSpaceKeys = spaceIdHash.isNullOrEmpty(),
+                )
+                editor.commit()
             }
         }
+    }
+
+    private fun handleForceResetOrphanExclusiveBindingLock(): Map<String, Any> = withGateShared {
+        val clearedKeys = synchronized(keyStoreLock) {
+            val editor = keyPrefs.edit()
+                .remove(LOCK_SPACE_ID_HASH_PREF)
+                .remove(LOCK_PARTNER_ID_HASH_PREF)
+                .remove(LOCK_LOCKED_AT_PREF)
+            val removedSpaceKeyEntries = removeMatchingOrAllSpaceKeyEntriesLocked(
+                editor = editor,
+                targetSpaceIdHash = null,
+                removeAllSpaceKeys = true,
+            )
+            editor.commit()
+            removedSpaceKeyEntries
+        }
+        mapOf(
+            "ok" to true,
+            "locked" to false,
+            "clearedKeys" to clearedKeys,
+        )
     }
 
     private fun handleGetExclusiveBindingLock(): Map<String, Any?> {
@@ -1861,8 +2157,10 @@ class CoupleSyncChannelController(
 
     private fun handleClearSpaceMasterKey(call: MethodCall): Map<String, Any> = withGateShared {
         val spaceId = call.argument<String>("spaceId")?.trim()
+        val forceClearOrphanLock = call.argument<Boolean>("forceClearOrphanLock") == true
+        val forceClearAll = call.argument<Boolean>("forceClearAll") == true
         synchronized(keyStoreLock) {
-            if (spaceId.isNullOrEmpty() || spaceId == "*") {
+            if (spaceId.isNullOrEmpty() || spaceId == "*" || forceClearAll) {
                 keyPrefs.edit().clear().commit()
                 inMemoryFallbackSeed?.let { Arrays.fill(it, 0.toByte()) }
                 inMemoryFallbackSeed = null
@@ -1879,16 +2177,28 @@ class CoupleSyncChannelController(
                     .remove(spaceKeyPref(spaceId, "salt"))
                     .remove(spaceKeyPref(spaceId, "iv"))
                     .remove(spaceKeyPref(spaceId, "ct"))
-                if (activeLock != null && constantTimeEqualsAscii(activeLock.spaceIdHash, spaceIdHash)) {
+                val lockMatchesOrMissing = activeLock == null ||
+                    constantTimeEqualsAscii(activeLock.spaceIdHash, spaceIdHash)
+                if (forceClearOrphanLock || lockMatchesOrMissing) {
                     editor
                         .remove(LOCK_SPACE_ID_HASH_PREF)
                         .remove(LOCK_PARTNER_ID_HASH_PREF)
                         .remove(LOCK_LOCKED_AT_PREF)
+                    // P1-04: 显式解绑清空当前主密钥或强制清孤儿锁时，一并扫清全部残留 sk_*_ct，防止死砖死锁
+                    removeMatchingOrAllSpaceKeyEntriesLocked(
+                        editor = editor,
+                        targetSpaceIdHash = spaceIdHash,
+                        removeAllSpaceKeys = true,
+                    )
                 }
                 editor.commit()
             }
         }
-        mapOf("ok" to true)
+        val remainingLock = synchronized(keyStoreLock) { readExclusiveBindingLockLocked() }
+        mapOf(
+            "ok" to true,
+            "locked" to (remainingLock != null),
+        )
     }
 
     // =========================================================================
@@ -2214,6 +2524,7 @@ class CoupleSyncChannelController(
     // =========================================================================
 
     private fun handleStartLan(call: MethodCall): Map<String, Any?> {
+        ensureNotDisposed()
         val localPeerId = call.argument<String>("localPeerId")?.trim()?.takeIf { it.isNotEmpty() }
             ?: call.argument<String>("deviceId")?.trim()?.takeIf { it.isNotEmpty() }
             ?: throw IllegalArgumentException("Missing localPeerId / deviceId")
@@ -2229,16 +2540,27 @@ class CoupleSyncChannelController(
             val clean = rawHash.trim()
             if (clean.isNotEmpty()) {
                 val normalized = validateExplicitSpaceIdHash(clean)
-                persistUnboundSpaceHash(normalized, nowMs)
+                // P0-05: 不覆盖已有带 unbindKey 的完整墓碑；若当前无证明密钥且本地尚存主密钥则顺手补齐派生
+                val existingTombstoneMs = findPersistedUnboundTombstoneMs(normalized)
+                if (existingTombstoneMs == null) {
+                    val derivedKey = deriveUnbindKeyForSpaceOrNull("", normalized)
+                    try {
+                        persistUnboundSpaceHash(normalized, nowMs, derivedKey)
+                    } finally {
+                        CoupleCryptoEngine.zeroize(derivedKey)
+                    }
+                }
             }
         }
         val pairingToken = call.argument<String>("pairingToken")?.trim().orEmpty()
         val spaceId = call.argument<String>("spaceId")?.trim().orEmpty()
         val lanKeys = deriveLanKeysForSpaceOrNull(spaceId, spaceIdHash)
         val persistedUnbound = loadPersistedUnboundSpaceEntries()
-        lanController.setUnboundSpaceTombstones(persistedUnbound)
 
         val port = try {
+            // P1-R3-02: 耗时密钥派生与墓碑读取后、首次触碰 lanController 懒加载前严格检查 disposed，杜绝 dispose() 后逃逸拉起端口
+            ensureNotDisposed()
+            lanController.setUnboundSpaceTombstones(persistedUnbound)
             lanController.startServer(
                 localPeerId = localPeerId,
                 preferredPort = preferredPort,
@@ -2252,10 +2574,18 @@ class CoupleSyncChannelController(
         } finally {
             lanKeys?.zeroize()
         }
+        if (disposed.get()) {
+            runCatching { lanController.close() }
+            throw IllegalStateException("CoupleSyncChannelController has been disposed")
+        }
         val discovering = if (startDiscovery) {
             lanController.startDiscovery()
         } else {
             false
+        }
+        if (disposed.get()) {
+            runCatching { lanController.close() }
+            throw IllegalStateException("CoupleSyncChannelController has been disposed")
         }
         val diag = lanController.getLocalLanDiagnostics()
         return mapOf(
@@ -2264,7 +2594,9 @@ class CoupleSyncChannelController(
             "host" to diag.host,
             "boundHost" to diag.host,
             "gateway" to diag.gateway,
+            "gatewayIp" to diag.gateway,
             "allLanIps" to diag.allLanIps,
+            "candidateHosts" to diag.allLanIps,
             "isLikelyEmulatorNat" to diag.isLikelyEmulatorNat,
             "serviceType" to LanSyncProtocolSpec.SERVICE_TYPE,
             "discovering" to discovering,
@@ -2273,12 +2605,13 @@ class CoupleSyncChannelController(
 
     private fun handleStopLan(): Map<String, Any> {
         if (lanInitialized.get()) {
-            lanController.stop()
+            lanController.stop("user_stop")
         }
         return mapOf("ok" to true)
     }
 
     private fun handleConnectLanPeer(call: MethodCall): Map<String, Any> {
+        ensureNotDisposed()
         val host = call.argument<String>("host")?.trim().orEmpty()
         val port = call.argument<Number>("port")?.toInt()
             ?: throw IllegalArgumentException("Missing LAN peer port")
@@ -2294,6 +2627,8 @@ class CoupleSyncChannelController(
         val lanKeys = deriveLanKeysForSpaceOrNull(spaceId, spaceIdHash)
 
         return try {
+            // P1-R3-02: 触碰 lanController 前复检 disposed，避免在途连接任务在 dispose() 后懒初始化并驻留后台线程
+            ensureNotDisposed()
             val peerId = lanController.connectToPeer(
                 host = host,
                 port = port,
@@ -2304,6 +2639,10 @@ class CoupleSyncChannelController(
                 pairingToken = pairingToken,
                 lanAuthKey = lanKeys?.lanAuthKey,
             )
+            if (disposed.get()) {
+                runCatching { lanController.close() }
+                throw IllegalStateException("CoupleSyncChannelController has been disposed")
+            }
             mapOf(
                 "ok" to true,
                 "spaceUnbound" to false,
@@ -2352,7 +2691,7 @@ class CoupleSyncChannelController(
     }
 
     private fun handleSendLanFrame(call: MethodCall): Map<String, Any?> {
-        if (!lanInitialized.get()) {
+        if (disposed.get() || !lanInitialized.get()) {
             return mapOf(
                 "ok" to false,
                 "deliveredCount" to 0,
@@ -2376,11 +2715,13 @@ class CoupleSyncChannelController(
             val rawTier = call.argument<String>("tier")?.trim().orEmpty().ifEmpty { "thumb" }
             val normalizedTier = CoupleSyncChannelSpec.normalizeSyncBlobTierOrNull(rawTier)
                 ?: throw SecurityException("Invalid tier in LAN blob_get request")
-            if (!ThumbPyramidSpec.isValidSha256(blobHash)) {
-                throw SecurityException("Invalid blobHash in LAN blob_get request")
-            }
-            // normalizedTier 与 blobHash 均已通过严格字母数字白名单，绝无注入可能
-            "{\"frameKind\":\"blob_get\",\"blobHash\":\"$blobHash\",\"tier\":\"$normalizedTier\"}"
+            val safeBlobKey = if (normalizedTier == "voice") {
+                CoupleSyncChannelSpec.sanitizeSyncBlobHashOrNull(blobHash)
+            } else {
+                ThumbPyramidSpec.normalizeSha256OrNull(blobHash)
+            } ?: throw SecurityException("Invalid blobHash in LAN blob_get request")
+            // normalizedTier 与 safeBlobKey 均已通过严格字符白名单，绝无注入可能
+            "{\"frameKind\":\"blob_get\",\"blobHash\":\"$safeBlobKey\",\"tier\":\"$normalizedTier\"}"
                 .toByteArray(StandardCharsets.UTF_8)
         } else {
             throw IllegalArgumentException("Missing byte argument: payloadBytes / bytes / payload")
@@ -2422,7 +2763,9 @@ class CoupleSyncChannelController(
                 "port" to diag.port,
                 "serverRunning" to diag.serverRunning,
                 "gateway" to diag.gateway,
+                "gatewayIp" to diag.gateway,
                 "allLanIps" to diag.allLanIps,
+                "candidateHosts" to diag.allLanIps,
                 "isLikelyEmulatorNat" to diag.isLikelyEmulatorNat,
             )
         }
@@ -2433,7 +2776,9 @@ class CoupleSyncChannelController(
             "port" to 0,
             "serverRunning" to false,
             "gateway" to diag.gateway,
+            "gatewayIp" to diag.gateway,
             "allLanIps" to diag.allLanIps,
+            "candidateHosts" to diag.allLanIps,
             "isLikelyEmulatorNat" to diag.isLikelyEmulatorNat,
         )
     }
@@ -2455,7 +2800,9 @@ class CoupleSyncChannelController(
                 "localHost" to diag.host,
                 "localPort" to 0,
                 "gateway" to diag.gateway,
+                "gatewayIp" to diag.gateway,
                 "allLanIps" to diag.allLanIps,
+                "candidateHosts" to diag.allLanIps,
                 "isLikelyEmulatorNat" to diag.isLikelyEmulatorNat,
                 "connectedPeers" to emptyList<String>(),
                 "discoveredPeers" to emptyList<Map<String, Any>>(),
@@ -2485,7 +2832,9 @@ class CoupleSyncChannelController(
             "localHost" to localHost,
             "localPort" to localPort,
             "gateway" to diag.gateway,
+            "gatewayIp" to diag.gateway,
             "allLanIps" to diag.allLanIps,
+            "candidateHosts" to diag.allLanIps,
             "isLikelyEmulatorNat" to diag.isLikelyEmulatorNat,
             "connectedPeers" to status.connectedPeers,
             "discoveredPeers" to peerMaps,
@@ -2544,7 +2893,16 @@ class CoupleSyncChannelController(
         val spaceId = call.argument<String>("spaceId")?.trim().orEmpty()
         val recordedAtMs = call.argument<Number>("recordedAtMs")?.toLong()?.takeIf { it > 0L }
             ?: System.currentTimeMillis()
-        val unbindKey = deriveUnbindKeyForSpaceOrNull(spaceId, spaceIdHash)
+        // P0-05: 必须在清空主密钥/排他锁前先派生 unbindKey；若主密钥已先被清空则回退复用历史持久化的 unbindKey
+        val derivedKey = deriveUnbindKeyForSpaceOrNull(spaceId, spaceIdHash)
+        val unbindKey = derivedKey ?: run {
+            val persisted = loadPersistedUnboundSpaceEntries()
+            val matched = persisted[spaceIdHash]?.copyOf()
+            for ((k, v) in persisted) {
+                if (k != spaceIdHash) CoupleCryptoEngine.zeroize(v)
+            }
+            matched
+        }
         if (unbindKey == null) {
             Log.w(TAG, "markSpaceUnboundTombstone: spaceMasterKey unavailable for hash=$spaceIdHash; tombstone written without HMAC proof key")
         }
@@ -2609,10 +2967,11 @@ class CoupleSyncChannelController(
         recordedAtMs: Long,
         unbindKey: ByteArray? = null,
     ): Int {
-        // 严守锁序零嵌套：先在 keyStoreLock 内用 Keystore/AES-GCM 包装 unbindKey，释放后再进 tombstoneLock 写盘
+        // P0-NET-01: 使用独立 tombstoneWrapLock / TOMBSTONE_KEYSTORE_ALIAS / .withyou_tombstone_seed.bin 包装 unbindKey，
+        // 物理隔离于空间主密钥种子，确保 clearSpaceMasterKey("*") 绝不摧毁离线 410 解绑证明密钥；且严守锁序零嵌套。
         val wrappedProofCompact = if (unbindKey != null && unbindKey.isNotEmpty()) {
-            synchronized(keyStoreLock) {
-                runCatching { encodeWrappedSecretCompact(wrapSecretBytesLocked(unbindKey)) }.getOrNull()
+            synchronized(tombstoneWrapLock) {
+                runCatching { encodeWrappedSecretCompact(wrapTombstoneProofBytesLocked(unbindKey)) }.getOrNull()
             }
         } else {
             null
@@ -2620,7 +2979,8 @@ class CoupleSyncChannelController(
         synchronized(tombstoneLock) {
             val entries = ArrayList<Pair<String, Long>>()
             for ((key, rawVal) in tombstonePrefs.getAll()) {
-                if (!key.startsWith(UNBOUND_TOMBSTONE_KEY_PREFIX)) continue
+                // P1-R3-01: 严格排除元数据键（tombstone_wrap_backend_pin_v1）与证明密钥键（tombstone_key_* / tombstone_key_wrap_*）
+                if (!isTombstoneTimestampKey(key)) continue
                 val hash = key.removePrefix(UNBOUND_TOMBSTONE_KEY_PREFIX)
                 if (!LanSyncProtocolSpec.isSafePeerId(hash)) continue
                 val ts = (rawVal as? String)?.toLongOrNull() ?: 0L
@@ -2653,21 +3013,29 @@ class CoupleSyncChannelController(
     }
 
     private fun loadPersistedUnboundSpaceEntries(): Map<String, ByteArray?> {
-        // 先在 tombstoneLock 内拷贝待解包映射，释放后再进 keyStoreLock 解包，绝不双锁嵌套
-        val wrappedMap = LinkedHashMap<String, WrappedSecret>()
+        // 先在 tombstoneLock 内拷贝待解包映射，释放后分别在 tombstoneWrapLock（新独立格式）或 keyStoreLock（老升级兼容格式）解包，绝不双锁嵌套
+        val isolatedWrappedMap = LinkedHashMap<String, WrappedSecret>()
+        val legacyWrappedMap = LinkedHashMap<String, WrappedSecret>()
         val legacyPlainMap = LinkedHashMap<String, String>()
         val orderedHashes = ArrayList<String>()
         synchronized(tombstoneLock) {
             val all = tombstonePrefs.getAll()
             for (key in all.keys) {
-                if (!key.startsWith(UNBOUND_TOMBSTONE_KEY_PREFIX)) continue
+                // P1-R3-01: 严格仅载入真实墓碑时间戳键，防止 pin 键与密文证明键污染内存墓碑表
+                if (!isTombstoneTimestampKey(key)) continue
                 val hash = key.removePrefix(UNBOUND_TOMBSTONE_KEY_PREFIX)
                 if (!LanSyncProtocolSpec.isSafePeerId(hash)) continue
                 orderedHashes.add(hash)
                 val wrappedRaw = all[UNBOUND_TOMBSTONE_PROOF_WRAPPED_PREFIX + hash] as? String
                 val parsedWrapped = decodeWrappedSecretCompactOrNull(wrappedRaw)
                 if (parsedWrapped != null) {
-                    wrappedMap[hash] = parsedWrapped
+                    if (parsedWrapped.mode == TOMBSTONE_WRAP_MODE_KEYSTORE_GCM ||
+                        parsedWrapped.mode == TOMBSTONE_WRAP_MODE_FALLBACK_PBKDF2
+                    ) {
+                        isolatedWrappedMap[hash] = parsedWrapped
+                    } else {
+                        legacyWrappedMap[hash] = parsedWrapped
+                    }
                 } else {
                     val legacyB64 = all[UNBOUND_TOMBSTONE_PROOF_KEY_PREFIX + hash] as? String
                     if (!legacyB64.isNullOrBlank()) {
@@ -2677,16 +3045,71 @@ class CoupleSyncChannelController(
             }
         }
         val unwrapped = HashMap<String, ByteArray?>(orderedHashes.size)
-        if (wrappedMap.isNotEmpty()) {
+        val legacyProofsToMigrate = LinkedHashMap<String, ByteArray>()
+        if (isolatedWrappedMap.isNotEmpty()) {
+            synchronized(tombstoneWrapLock) {
+                for ((hash, secret) in isolatedWrappedMap) {
+                    unwrapped[hash] = unwrapTombstoneProofBytesLocked(secret)?.takeIf { it.isNotEmpty() }
+                }
+            }
+        }
+        if (legacyWrappedMap.isNotEmpty()) {
             synchronized(keyStoreLock) {
-                for ((hash, secret) in wrappedMap) {
-                    unwrapped[hash] = unwrapSecretBytesLocked(secret)?.takeIf { it.isNotEmpty() }
+                for ((hash, secret) in legacyWrappedMap) {
+                    if (!unwrapped.containsKey(hash)) {
+                        val plain = unwrapSecretBytesLocked(secret)?.takeIf { it.isNotEmpty() }
+                        unwrapped[hash] = plain
+                        if (plain != null) {
+                            legacyProofsToMigrate[hash] = plain.copyOf()
+                        }
+                    }
                 }
             }
         }
         for ((hash, legacyB64) in legacyPlainMap) {
             if (!unwrapped.containsKey(hash)) {
-                unwrapped[hash] = CoupleCryptoEngine.decodeBase64OrNull(legacyB64)?.takeIf { it.isNotEmpty() }
+                val plain = CoupleCryptoEngine.decodeBase64OrNull(legacyB64)?.takeIf { it.isNotEmpty() }
+                unwrapped[hash] = plain
+                if (plain != null) {
+                    legacyProofsToMigrate[hash] = plain.copyOf()
+                }
+            }
+        }
+        // P2-R3-05: 老版本历史墓碑成功解包后，在释放 keyStoreLock 后按单向锁序原地重包装迁移至独立墓碑包装密钥，
+        // 避免后续触发降级 clearSpaceMasterKey("*") 擦除旧主密钥种子时导致历史墓碑证明失效。
+        if (legacyProofsToMigrate.isNotEmpty()) {
+            val migratedCompacts = LinkedHashMap<String, String>(legacyProofsToMigrate.size)
+            try {
+                synchronized(tombstoneWrapLock) {
+                    for ((hash, plainCopy) in legacyProofsToMigrate) {
+                        val compact = runCatching {
+                            encodeWrappedSecretCompact(wrapTombstoneProofBytesLocked(plainCopy))
+                        }.getOrNull()
+                        if (compact != null) {
+                            migratedCompacts[hash] = compact
+                        }
+                    }
+                }
+            } finally {
+                for (buf in legacyProofsToMigrate.values) {
+                    Arrays.fill(buf, 0.toByte())
+                }
+            }
+            if (migratedCompacts.isNotEmpty()) {
+                synchronized(tombstoneLock) {
+                    val editor = tombstonePrefs.edit()
+                    var changed = false
+                    for ((hash, compact) in migratedCompacts) {
+                        if (tombstonePrefs.getString(UNBOUND_TOMBSTONE_KEY_PREFIX + hash, null) != null) {
+                            editor.putString(UNBOUND_TOMBSTONE_PROOF_WRAPPED_PREFIX + hash, compact)
+                            editor.remove(UNBOUND_TOMBSTONE_PROOF_KEY_PREFIX + hash)
+                            changed = true
+                        }
+                    }
+                    if (changed) {
+                        editor.commit()
+                    }
+                }
             }
         }
         val out = LinkedHashMap<String, ByteArray?>(orderedHashes.size)
@@ -2702,7 +3125,7 @@ class CoupleSyncChannelController(
         synchronized(tombstoneLock) {
             var matchedTimestamp: Long? = null
             for ((key, rawValue) in tombstonePrefs.getAll()) {
-                if (!key.startsWith(UNBOUND_TOMBSTONE_KEY_PREFIX)) continue
+                if (!isTombstoneTimestampKey(key)) continue
                 val storedHash = key.removePrefix(UNBOUND_TOMBSTONE_KEY_PREFIX)
                 if (LanSyncProtocolSpec.evaluateInboundSpaceAuthorization(
                         expectedSpaceIdHash = "__never_match__",
@@ -2739,7 +3162,7 @@ class CoupleSyncChannelController(
         return CoupleCryptoEngine.sha256Hex(spaceId.toByteArray(StandardCharsets.UTF_8)).take(32)
     }
 
-    private fun handleBuildPairingQrPayload(call: MethodCall): Map<String, Any> {
+    private fun handleBuildPairingQrPayload(call: MethodCall): Map<String, Any?> {
         val spaceId = call.argument<String>("spaceId")?.trim().orEmpty()
         val pubKeyB64 = call.argument<String>("ephemeralPubKeyBase64")
             ?: call.argument<String>("pubKeyBase64")
@@ -2747,15 +3170,40 @@ class CoupleSyncChannelController(
             ?: throw IllegalArgumentException("Missing ephemeralPubKeyBase64")
         val pairingToken = call.argument<String>("pairingToken")?.trim().orEmpty()
         val deviceName = call.argument<String>("deviceName")?.trim().orEmpty()
-        val rawHost = call.argument<String>("host")?.trim()?.takeIf { it.isNotEmpty() }
-            ?: (if (lanInitialized.get()) lanController.findLocalLanIpAddress() else LanSyncServerController.findLocalLanIpAddress())
+        val diag = if (lanInitialized.get()) {
+            lanController.getLocalLanDiagnostics()
+        } else {
+            LanSyncServerController.collectLocalLanDiagnostics(appContext)
+        }
+        val explicitHost = call.argument<String>("host")?.trim()?.takeIf { it.isNotEmpty() }
+        val explicitCandidates = call.argument<List<*>>("candidateHosts")
+            ?.mapNotNull { (it as? String)?.trim() }
+            ?.filter { it.isNotEmpty() && LanSyncProtocolSpec.isAllowedLanAddress(it) }
+            .orEmpty()
+        val orderedCandidates = LinkedHashSet<String>()
+        if (explicitHost != null && LanSyncProtocolSpec.isAllowedLanAddress(explicitHost)) {
+            orderedCandidates.add(explicitHost)
+        }
+        orderedCandidates.addAll(explicitCandidates)
+        orderedCandidates.addAll(diag.allLanIps)
+        val rawHost = explicitHost
+            ?: diag.host
+            ?: orderedCandidates.firstOrNull()
             ?: throw IllegalStateException("No available LAN IPv4 address for pairing QR")
-        val rawPort = call.argument<Number>("port")?.toInt()
-            ?: (if (lanInitialized.get()) lanController.getStatus().port else 0)
+        // P2-03: 未起服或传入 port == 0 时安全回落默认端口 48720，避免抛出未预期 IllegalArgumentException
+        val explicitPort = call.argument<Number>("port")?.toInt()
+        val runningPort = if (lanInitialized.get()) lanController.getStatus().port else 0
+        val rawPort = when {
+            explicitPort != null && explicitPort in 1024..65535 -> explicitPort
+            explicitPort != null && explicitPort != 0 -> explicitPort
+            runningPort in 1024..65535 -> runningPort
+            else -> LanSyncProtocolSpec.DEFAULT_LAN_PORT
+        }
         val ttlMs = (call.argument<Number>("ttlMs")?.toLong() ?: LanSyncProtocolSpec.PAIRING_QR_TTL_MS)
             .coerceIn(30_000L, LanSyncProtocolSpec.PAIRING_QR_TTL_MS)
         val issuedAtMs = call.argument<Number>("issuedAtMs")?.toLong() ?: System.currentTimeMillis()
         val expiresAtMs = issuedAtMs + ttlMs
+        val candidateList = orderedCandidates.toList().take(6)
 
         val qr = LanSyncProtocolSpec.PairingQrPayload(
             version = LanSyncProtocolSpec.PAIRING_QR_VERSION,
@@ -2767,6 +3215,7 @@ class CoupleSyncChannelController(
             deviceName = deviceName,
             issuedAtMs = issuedAtMs,
             expiresAtMs = expiresAtMs,
+            candidateHosts = candidateList,
         )
         val json = LanSyncProtocolSpec.encodePairingQrJson(qr)
         return mapOf(
@@ -2775,6 +3224,8 @@ class CoupleSyncChannelController(
             "qrJson" to json,
             "host" to qr.host,
             "port" to qr.port,
+            "candidateHosts" to candidateList,
+            "gatewayIp" to diag.gateway,
             "issuedAtMs" to qr.issuedAtMs,
             "expiresAtMs" to qr.expiresAtMs,
         )
@@ -3796,6 +4247,33 @@ class CoupleSyncChannelController(
         inflightEventBytes.updateAndGet { cur -> (cur - bytes).coerceAtLeast(0L) }
     }
 
+    private fun isOnMainLooperSafe(): Boolean = runCatching {
+        val myLooper = Looper::class.java.getMethod("myLooper").invoke(null)
+        myLooper != null && myLooper === Looper.getMainLooper()
+    }.getOrDefault(false)
+
+    /**
+     * P1-NET-03: 对大载荷 `lan_frame` 在后台读线程施加最高 200ms 的有界反向流控等待，
+     * 既严守 `MAX_INFLIGHT_EVENT_BYTES`（32 MiB）OOM 红线，又避免高速连发大图分片被静默丢帧；
+     * 主线程调用绝不 sleep，立判即返。
+     */
+    private fun tryReserveInflightEventBytesWithBackpressure(bytes: Long): Boolean {
+        if (bytes <= 0L) return true
+        if (tryReserveInflightEventBytes(bytes)) return true
+        if (bytes > MAX_INFLIGHT_EVENT_BYTES || isOnMainLooperSafe()) return false
+        val deadlineNanos = System.nanoTime() + EVENT_BACKPRESSURE_WAIT_MAX_MS * 1_000_000L
+        while (!disposed.get() && System.nanoTime() < deadlineNanos) {
+            try {
+                Thread.sleep(EVENT_BACKPRESSURE_POLL_SLICE_MS)
+            } catch (_: InterruptedException) {
+                Thread.currentThread().interrupt()
+                return false
+            }
+            if (tryReserveInflightEventBytes(bytes)) return true
+        }
+        return false
+    }
+
     private fun emitEvent(payload: Map<String, Any?>) {
         val snapshotSink: EventChannel.EventSink
         val snapshotToken: Long
@@ -3803,10 +4281,10 @@ class CoupleSyncChannelController(
             snapshotSink = eventSink ?: return
             snapshotToken = activeEventToken
         }
-        // R1-S-04: 对 EventChannel 大载荷帧施加 32 MiB 在途字节背压上限，防主线程队列无界堆积 OOM；
-        // 小型控制事件（解绑/连断状态通知）不受数据帧背压丢弃。
+        // R1-S-04 + P1-NET-03: 对 EventChannel 大载荷帧施加 32 MiB 在途字节背压上限 + 后台线程最高 200ms 反向流控等待；
+        // 小型控制事件（解绑/连断/鉴权诊断状态通知）不受数据帧背压丢弃。
         val reservedBytes = (payload["payloadBytes"] as? ByteArray)?.size?.toLong() ?: 0L
-        if (reservedBytes > 0L && !tryReserveInflightEventBytes(reservedBytes)) {
+        if (reservedBytes > 0L && !tryReserveInflightEventBytesWithBackpressure(reservedBytes)) {
             val dropped = droppedBackpressureEvents.incrementAndGet()
             if (dropped == 1L || dropped % 16L == 0L) {
                 Log.w(TAG, "Dropped LAN frame event due to 32MiB EventChannel backpressure (dropped=$dropped)")
@@ -3850,6 +4328,22 @@ class CoupleSyncChannelController(
                 } catch (locked: ExclusiveBindingLockedException) {
                     Log.w(TAG, "Exclusive binding lock rejected call: ${locked.message}")
                     replyError(result, "EXCLUSIVE_BINDING_LOCKED", locked.message ?: "Exclusive binding lock active")
+                } catch (skew: LanSyncServerController.ClockSkewAuthException) {
+                    Log.w(TAG, "LAN handshake rejected by CLOCK_SKEW on ${skew.host}:${skew.port}")
+                    val details = LinkedHashMap<String, Any?>()
+                    details["authError"] = skew.authError
+                    if (skew.serverTsMs != null) {
+                        details["serverTsMs"] = skew.serverTsMs
+                    }
+                    details["localTsMs"] = skew.localTsMs
+                    details["host"] = skew.host
+                    details["port"] = skew.port
+                    replyError(
+                        result,
+                        "SECURITY_BLOCKED",
+                        skew.message ?: "LAN handshake rejected due to CLOCK_SKEW",
+                        details,
+                    )
                 } catch (sec: SecurityException) {
                     Log.w(TAG, "Security rejection: ${sec.message}")
                     replyError(result, "SECURITY_BLOCKED", sec.message ?: "Blocked by sync security guard")
@@ -3870,9 +4364,14 @@ class CoupleSyncChannelController(
         }
     }
 
-    private fun replyError(result: MethodChannel.Result, code: String, message: String) {
+    private fun replyError(
+        result: MethodChannel.Result,
+        code: String,
+        message: String,
+        details: Any? = null,
+    ) {
         mainHandler.post {
-            runCatching { result.error(code, message, null) }
+            runCatching { result.error(code, message, details) }
         }
     }
 
@@ -4053,6 +4552,154 @@ class CoupleSyncChannelController(
         return fresh
     }
 
+    /**
+     * P0-NET-01: 必须在持有 `tombstoneWrapLock` 内调用，专用于包装离线 410 墓碑 `unbindKey`：
+     * 使用独立的 `TOMBSTONE_KEYSTORE_ALIAS` 与 `.withyou_tombstone_seed.bin`，与空间主密钥存储 100% 物理隔离。
+     */
+    private fun wrapTombstoneProofBytesLocked(plainBytes: ByteArray): WrappedSecret {
+        val pinnedBackend = synchronized(tombstoneLock) {
+            tombstonePrefs.getString(TOMBSTONE_WRAP_BACKEND_PIN_PREF, null)
+        }
+        val hasKeystoreProvider = runCatching {
+            KeyStore.getInstance(ANDROID_KEYSTORE_PROVIDER)
+            true
+        }.getOrDefault(false)
+
+        if (pinnedBackend == TOMBSTONE_WRAP_MODE_KEYSTORE_GCM || (pinnedBackend == null && hasKeystoreProvider)) {
+            val ksResult = runCatching {
+                val key = getOrCreateKeystoreWrapKeyLocked(TOMBSTONE_KEYSTORE_ALIAS)
+                val cipher = Cipher.getInstance(AES_GCM_TRANSFORMATION)
+                cipher.init(Cipher.ENCRYPT_MODE, key)
+                val iv = cipher.iv
+                val ct = cipher.doFinal(plainBytes)
+                WrappedSecret(
+                    mode = TOMBSTONE_WRAP_MODE_KEYSTORE_GCM,
+                    saltBase64 = "",
+                    ivBase64 = CoupleCryptoEngine.encodeBase64(iv),
+                    ciphertextBase64 = CoupleCryptoEngine.encodeBase64(ct),
+                )
+            }
+            if (ksResult.isSuccess) {
+                if (pinnedBackend == null) {
+                    synchronized(tombstoneLock) {
+                        tombstonePrefs.edit().putString(TOMBSTONE_WRAP_BACKEND_PIN_PREF, TOMBSTONE_WRAP_MODE_KEYSTORE_GCM).commit()
+                    }
+                }
+                return ksResult.getOrThrow()
+            }
+            if (pinnedBackend == TOMBSTONE_WRAP_MODE_KEYSTORE_GCM) {
+                throw IllegalStateException(
+                    "AndroidKeyStore transient failure for tombstone wrap key; refusing silent fallback",
+                    ksResult.exceptionOrNull(),
+                )
+            }
+        }
+
+        val salt = ByteArray(16).also { secureRandom.nextBytes(it) }
+        val iv = ByteArray(12).also { secureRandom.nextBytes(it) }
+        val keyBytes = deriveTombstoneFallbackKeyLocked(salt)
+        return try {
+            val cipher = Cipher.getInstance(AES_GCM_TRANSFORMATION)
+            cipher.init(Cipher.ENCRYPT_MODE, SecretKeySpec(keyBytes, "AES"), GCMParameterSpec(GCM_TAG_BITS, iv))
+            val ct = cipher.doFinal(plainBytes)
+            if (pinnedBackend == null) {
+                synchronized(tombstoneLock) {
+                    tombstonePrefs.edit().putString(TOMBSTONE_WRAP_BACKEND_PIN_PREF, TOMBSTONE_WRAP_MODE_FALLBACK_PBKDF2).commit()
+                }
+            }
+            WrappedSecret(
+                mode = TOMBSTONE_WRAP_MODE_FALLBACK_PBKDF2,
+                saltBase64 = CoupleCryptoEngine.encodeBase64(salt),
+                ivBase64 = CoupleCryptoEngine.encodeBase64(iv),
+                ciphertextBase64 = CoupleCryptoEngine.encodeBase64(ct),
+            )
+        } finally {
+            Arrays.fill(keyBytes, 0.toByte())
+        }
+    }
+
+    private fun unwrapTombstoneProofBytesLocked(wrapped: WrappedSecret): ByteArray? {
+        val iv = CoupleCryptoEngine.decodeBase64OrNull(wrapped.ivBase64) ?: return null
+        val ct = CoupleCryptoEngine.decodeBase64OrNull(wrapped.ciphertextBase64) ?: return null
+        return when (wrapped.mode) {
+            TOMBSTONE_WRAP_MODE_KEYSTORE_GCM -> runCatching {
+                val key = getExistingKeystoreWrapKeyLocked(TOMBSTONE_KEYSTORE_ALIAS) ?: return@runCatching null
+                val cipher = Cipher.getInstance(AES_GCM_TRANSFORMATION)
+                cipher.init(Cipher.DECRYPT_MODE, key, GCMParameterSpec(GCM_TAG_BITS, iv))
+                cipher.doFinal(ct)
+            }.getOrNull()
+
+            TOMBSTONE_WRAP_MODE_FALLBACK_PBKDF2 -> runCatching {
+                val salt = CoupleCryptoEngine.decodeBase64OrNull(wrapped.saltBase64) ?: return null
+                val keyBytes = deriveTombstoneFallbackKeyLocked(salt)
+                try {
+                    val cipher = Cipher.getInstance(AES_GCM_TRANSFORMATION)
+                    cipher.init(Cipher.DECRYPT_MODE, SecretKeySpec(keyBytes, "AES"), GCMParameterSpec(GCM_TAG_BITS, iv))
+                    cipher.doFinal(ct)
+                } finally {
+                    Arrays.fill(keyBytes, 0.toByte())
+                }
+            }.getOrNull()
+
+            else -> null
+        }
+    }
+
+    private fun getExistingKeystoreWrapKeyLocked(alias: String): SecretKey? {
+        val ks = KeyStore.getInstance(ANDROID_KEYSTORE_PROVIDER)
+        ks.load(null)
+        return ks.getKey(alias, null) as? SecretKey
+    }
+
+    private fun getOrCreateKeystoreWrapKeyLocked(alias: String): SecretKey {
+        getExistingKeystoreWrapKeyLocked(alias)?.let { return it }
+        val gen = KeyGenerator.getInstance(KeyProperties.KEY_ALGORITHM_AES, ANDROID_KEYSTORE_PROVIDER)
+        val spec = KeyGenParameterSpec.Builder(
+            alias,
+            KeyProperties.PURPOSE_ENCRYPT or KeyProperties.PURPOSE_DECRYPT,
+        )
+            .setKeySize(256)
+            .setBlockModes(KeyProperties.BLOCK_MODE_GCM)
+            .setEncryptionPaddings(KeyProperties.ENCRYPTION_PADDING_NONE)
+            .setRandomizedEncryptionRequired(true)
+            .build()
+        gen.init(spec)
+        return gen.generateKey()
+    }
+
+    private fun deriveTombstoneFallbackKeyLocked(salt: ByteArray): ByteArray {
+        val seed = getOrCreateTombstoneFallbackSeedLocked()
+        val chars = CoupleCryptoEngine.encodeBase64(seed).toCharArray()
+        return try {
+            val spec = PBEKeySpec(chars, salt, FALLBACK_PBKDF2_ITERATIONS, 256)
+            SecretKeyFactory.getInstance("PBKDF2WithHmacSHA256").generateSecret(spec).encoded
+        } finally {
+            Arrays.fill(seed, 0.toByte())
+            Arrays.fill(chars, '\u0000')
+        }
+    }
+
+    private fun getOrCreateTombstoneFallbackSeedLocked(): ByteArray {
+        val dir = appContext.filesDir
+        val file = File(dir, TOMBSTONE_FALLBACK_SEED_FILE)
+        if (file.isFile && file.length() == 32L) {
+            val existing = runCatching { file.readBytes() }.getOrNull()
+            if (existing != null && existing.size == 32) {
+                inMemoryTombstoneFallbackSeed = existing.copyOf()
+                return existing
+            }
+        }
+        val cached = inMemoryTombstoneFallbackSeed
+        if (cached != null && cached.size == 32) return cached.copyOf()
+        val fresh = ByteArray(32).also { secureRandom.nextBytes(it) }
+        inMemoryTombstoneFallbackSeed = fresh.copyOf()
+        runCatching {
+            if (!dir.exists()) dir.mkdirs()
+            writeBytesAtomically(file, fresh, preserveHealthyBackup = false)
+        }
+        return fresh
+    }
+
     companion object {
         const val METHOD_CHANNEL = CoupleSyncChannelSpec.METHOD_CHANNEL
         const val EVENT_CHANNEL = CoupleSyncChannelSpec.EVENT_CHANNEL
@@ -4067,16 +4714,36 @@ class CoupleSyncChannelController(
         private const val UNBOUND_TOMBSTONE_KEY_PREFIX = "tombstone_"
         private const val UNBOUND_TOMBSTONE_PROOF_KEY_PREFIX = "tombstone_key_"
         private const val UNBOUND_TOMBSTONE_PROOF_WRAPPED_PREFIX = "tombstone_key_wrap_"
+        private const val TOMBSTONE_WRAP_BACKEND_PIN_PREF = "tombstone_wrap_backend_pin_v1"
         private const val ANDROID_KEYSTORE_PROVIDER = "AndroidKeyStore"
         private const val KEYSTORE_ALIAS = "withyou_couple_master_wrap_v1"
+        private const val TOMBSTONE_KEYSTORE_ALIAS = "withyou_couple_tombstone_wrap_v1"
         private const val WEBDAV_KEYSTORE_ALIAS = "withyou_webdav_cred_key_v1"
         private val HEX_HASH_32_OR_64_REGEX = Regex("^[0-9a-f]{32}([0-9a-f]{32})?$")
         private const val MAX_INFLIGHT_EVENT_BYTES = 32L * 1024L * 1024L
+        private const val EVENT_BACKPRESSURE_WAIT_MAX_MS = 200L
+        private const val EVENT_BACKPRESSURE_POLL_SLICE_MS = 10L
         private const val AES_GCM_TRANSFORMATION = "AES/GCM/NoPadding"
         private const val GCM_TAG_BITS = 128
         private const val FALLBACK_PBKDF2_ITERATIONS = 60_000
         private const val FALLBACK_SEED_FILE = ".withyou_space_key_seed.bin"
+        private const val TOMBSTONE_FALLBACK_SEED_FILE = ".withyou_tombstone_seed.bin"
         private const val WRAP_MODE_KEYSTORE_GCM = "keystore_aes_gcm_v1"
         private const val WRAP_MODE_FALLBACK_PBKDF2 = "pbkdf2_fallback_v1"
+        private const val TOMBSTONE_WRAP_MODE_KEYSTORE_GCM = "tomb_ks_aes_gcm_v1"
+        private const val TOMBSTONE_WRAP_MODE_FALLBACK_PBKDF2 = "tomb_pbkdf2_fb_v1"
+
+        /**
+         * P1-R3-01: 严格识别 `tombstonePrefs` 中的真实墓碑时间戳键（`tombstone_<spaceIdHash>`），
+         * 排除 `TOMBSTONE_WRAP_BACKEND_PIN_PREF`、`tombstone_key_*` 与 `tombstone_key_wrap_*`，
+         * 防止元数据与证明密钥被误当成 `ts=0L` 的假墓碑载入或优先淘汰。
+         */
+        fun isTombstoneTimestampKey(key: String): Boolean {
+            if (!key.startsWith(UNBOUND_TOMBSTONE_KEY_PREFIX)) return false
+            if (key == TOMBSTONE_WRAP_BACKEND_PIN_PREF) return false
+            if (key.startsWith(UNBOUND_TOMBSTONE_PROOF_WRAPPED_PREFIX)) return false
+            if (key.startsWith(UNBOUND_TOMBSTONE_PROOF_KEY_PREFIX)) return false
+            return true
+        }
     }
 }
