@@ -770,6 +770,110 @@ void main() {
       },
     );
 
+    test('dispose stops a listener whose start completed late', () async {
+      const channel = MethodChannel('test/withyou_delayed_lan_start');
+      final messenger =
+          TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger;
+      final startEntered = Completer<void>();
+      final releaseStart = Completer<void>();
+      String? nativeOwner;
+      String? stoppedOwner;
+      messenger.setMockMethodCallHandler(channel, (call) async {
+        if (call.method == 'startLanDiscoveryAndServer') {
+          startEntered.complete();
+          await releaseStart.future;
+          nativeOwner = (call.arguments as Map)['listenerOwner'] as String?;
+          return {'ok': true, 'host': '192.168.1.30', 'port': 48720};
+        }
+        if (call.method == 'stopLanService') {
+          stoppedOwner = (call.arguments as Map)['listenerOwner'] as String?;
+          if (stoppedOwner == nativeOwner) nativeOwner = null;
+          return {'ok': true};
+        }
+        return null;
+      });
+      addTearDown(() => messenger.setMockMethodCallHandler(channel, null));
+      final lan = LanRealtimeTransport(
+        channel: channel,
+        listenNativeEventChannel: false,
+        autoConnectDiscoveredPeers: false,
+      );
+      final connecting = lan.connect(
+        const SyncTransportConfig(
+          spaceId: 'space_late_start',
+          memberId: 'member_a',
+          deviceId: 'device_a',
+        ),
+      );
+      await startEntered.future;
+      await lan.dispose();
+      releaseStart.complete();
+
+      expect(await connecting, isFalse);
+      expect(nativeOwner, isNull);
+      expect(stoppedOwner, isNotNull);
+      expect(lan.isServerRunning, isFalse);
+    });
+
+    test(
+      'one rescan restarts a native listener that stopped after startup',
+      () async {
+        final paired = await _pairTwoStores(
+          clock: _TestClock(1775200000000),
+          spaceId: 'spc_rescan_restarts_listener',
+        );
+        const channel = MethodChannel('test/withyou_listener_recovery');
+        final messenger =
+            TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger;
+        var nativeRunning = false;
+        var starts = 0;
+        messenger.setMockMethodCallHandler(channel, (call) async {
+          switch (call.method) {
+            case 'startLanDiscoveryAndServer':
+              starts++;
+              nativeRunning = true;
+              return {'ok': true, 'host': '192.168.1.30', 'port': 48720};
+            case 'listDiscoveredPeers':
+            case 'rescanLanPeers':
+              return {'ok': true, 'serverRunning': nativeRunning, 'peers': []};
+            case 'stopLanService':
+              nativeRunning = false;
+              return {'ok': true};
+            default:
+              return null;
+          }
+        });
+        final transport = LanRealtimeTransport(
+          channel: channel,
+          listenNativeEventChannel: false,
+          autoConnectDiscoveredPeers: false,
+        );
+        addTearDown(() async {
+          await paired.alice.disconnectTransport(disposeTransport: true);
+          paired.alice.dispose();
+          paired.bob.dispose();
+          messenger.setMockMethodCallHandler(channel, null);
+        });
+
+        expect(
+          await paired.alice.autoConnectLanAfterPairing(
+            existingTransport: transport,
+          ),
+          isTrue,
+        );
+        expect(starts, 1);
+        expect(transport.isServerRunning, isTrue);
+        nativeRunning = false;
+
+        expect(await paired.alice.ensureLanListeningOrRescan(), isTrue);
+        expect(starts, 2);
+        expect(transport.isServerRunning, isTrue);
+        expect(paired.alice.hasLiveConnectedPeer, isFalse);
+        expect(await paired.alice.ensureLanListeningOrRescan(), isTrue);
+        expect(starts, 2);
+      },
+    );
+
     testWidgets(
       'CoupleSyncCenterPage 主卡直显本机局域网状态条与模拟器 NAT 温和引导，且 CoupleCoManageCenterPage 在 320/360dp 窄屏零溢出零截断',
       (tester) async {

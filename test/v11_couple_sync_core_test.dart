@@ -1,3 +1,4 @@
+import 'dart:async';
 import 'dart:convert';
 import 'dart:math';
 
@@ -93,8 +94,53 @@ _createPairedDualDevices({
   );
 }
 
+class _PausedPullTransport extends MockDualDeviceTransport {
+  _PausedPullTransport({required super.hub, required super.deviceId});
+
+  final pullStarted = Completer<void>();
+  final pullResult = Completer<SyncPullResult>();
+  bool pauseNextPull = false;
+
+  @override
+  Future<SyncPullResult> pullEnvelopes({String? sinceCursor, int limit = 100}) {
+    if (!pauseNextPull) {
+      return super.pullEnvelopes(sinceCursor: sinceCursor, limit: limit);
+    }
+    pauseNextPull = false;
+    pullStarted.complete();
+    return pullResult.future;
+  }
+}
+
 void main() {
   TestWidgetsFlutterBinding.ensureInitialized();
+
+  test('replacing a transport ignores a late pull cursor', () async {
+    final env = await _createPairedDualDevices();
+    final oldTransport = _PausedPullTransport(
+      hub: env.hub,
+      deviceId: env.alice.myDeviceId,
+    );
+    await env.alice.connectTransport(oldTransport);
+    oldTransport.pauseNextPull = true;
+    final sync = env.alice.syncNow();
+    await oldTransport.pullStarted.future;
+    final replacement = MockDualDeviceTransport(
+      hub: env.hub,
+      deviceId: env.alice.myDeviceId,
+    );
+    await env.alice.connectTransport(replacement);
+    oldTransport.pullResult.complete(SyncPullResult.empty(nextCursor: 'stale'));
+    expect((await sync).skippedReason, 'sync_context_changed');
+    expect(
+      (env.alice.exportPersistenceSnapshot()['lastPullCursorsByTransport']
+              as Map?)
+          ?.values,
+      isNot(contains('stale')),
+    );
+    env.alice.dispose();
+    env.bob.dispose();
+  });
 
   group('1. 单人未配对 0 外联休眠与原生降级', () {
     test('未配对态严格维持 soloOffline 且 0 字节外联、0 次触网调用', () async {

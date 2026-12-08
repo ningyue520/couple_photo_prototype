@@ -136,11 +136,14 @@ class CoupleLibraryBridge {
       <String, SpaceIsolationLayer>{};
   /// 用户主动显式设为「仅自己私享」的相册集合（即使重新配对也严禁自动改为共享）。
   final Set<String> _explicitPersonalAlbumIds = <String>{};
-  /// 伴侣解绑时为保护本地副本而临时转为 `personal` 的原共管相册集合；
-  /// 重新配对新空间时自动恢复为可共享层，彻底根治重配后全库永久锁死瘫痪。
+
+  /// Albums retained after unbinding remain personal until explicitly shared.
   final Set<String> _unbindFrozenAlbumIds = <String>{};
   bool _legacyImportedUnbindFrozenCandidate = false;
   String _lastPairedSpaceId = '';
+  String _frozenUnboundSpaceId = '';
+  bool _freezeAlbumsWhenLoaded = false;
+  final Set<String> _explicitAfterFreeze = <String>{};
   final Set<String> _appliedRemoteDiaryIds = <String>{};
   final Set<String> _hiddenForMePhotoIds = <String>{};
   final Set<String> _inFlightBlobDownloads = <String>{};
@@ -183,6 +186,9 @@ class CoupleLibraryBridge {
 
   Map<String, dynamic> _exportBridgeState() {
     return <String, dynamic>{
+      'frozenUnboundSpaceId': _frozenUnboundSpaceId,
+      'freezeAlbumsWhenLoaded': _freezeAlbumsWhenLoaded,
+      'explicitAfterFreeze': _explicitAfterFreeze.toList(),
       'albumLayers': <String, String>{
         for (final entry in _albumLayers.entries)
           entry.key: entry.value.storageValue,
@@ -209,6 +215,13 @@ class CoupleLibraryBridge {
   }
 
   void _importBridgeState(Map<String, dynamic> data) {
+    _frozenUnboundSpaceId = data['frozenUnboundSpaceId'] as String? ?? '';
+    _freezeAlbumsWhenLoaded = data['freezeAlbumsWhenLoaded'] == true;
+    _explicitAfterFreeze
+      ..clear()
+      ..addAll(
+        (data['explicitAfterFreeze'] as List? ?? const []).whereType<String>(),
+      );
     final rawLayers = data['albumLayers'];
     if (rawLayers is Map) {
       _albumLayers.clear();
@@ -330,6 +343,9 @@ class CoupleLibraryBridge {
   /// 离线整库备份恢复后清空桥接内存集合，防止旧空间隔离层残留污染恢复后的图库。
   void resetForBackupRestore() {
     _albumLayers.clear();
+    _frozenUnboundSpaceId = '';
+    _freezeAlbumsWhenLoaded = false;
+    _explicitAfterFreeze.clear();
     _explicitPersonalAlbumIds.clear();
     _unbindFrozenAlbumIds.clear();
     _legacyImportedUnbindFrozenCandidate = false;
@@ -353,6 +369,7 @@ class CoupleLibraryBridge {
   }
 
   void _onLibraryStoreChanged() {
+    _freezeEndedSpaceAlbums();
     if (_disposed || !coupleSpaceStore.isPaired) return;
     if (libraryStore.isLoaded &&
         !_backfilledSpaceIds.contains(coupleSpaceStore.space.spaceId)) {
@@ -489,7 +506,7 @@ class CoupleLibraryBridge {
           syncedCount: 0,
           totalCount: 0,
           isSyncing: false,
-          statusText: '已同步',
+          statusText: '相册整理完成',
         ),
       );
       return;
@@ -509,11 +526,7 @@ class CoupleLibraryBridge {
         syncedCount: 0,
         totalCount: totalCount,
         isSyncing: true,
-        statusText: totalCount > 0
-            ? (hasLiveTransport
-                  ? '正在同步 0 / $totalCount 张'
-                  : '正在整理 0 / $totalCount 张')
-            : (hasLiveTransport ? '正在同步相册…' : '正在整理待同步记录…'),
+        statusText: totalCount > 0 ? '正在整理 0 / $totalCount 张' : '正在整理待同步记录…',
       ),
     );
 
@@ -563,6 +576,8 @@ class CoupleLibraryBridge {
           albumId: item.album.albumId,
           photo: photo,
         );
+        if (!_isCurrentSpace(spaceId)) return;
+        if (layerForAlbum(item.album.albumId) != item.layer) continue;
         final effectivePhoto =
             (resolvedSha.isNotEmpty &&
                 resolvedSha != (photo.sha256 ?? '').trim().toLowerCase())
@@ -594,8 +609,12 @@ class CoupleLibraryBridge {
               ? await _prepareCloudBlobsAndScheduleUpload(
                   effectivePhoto,
                   blobKey,
+                  spaceId: spaceId,
+                  albumId: item.album.albumId,
                 )
               : (thumbBlobHash: '', originalBlobHash: '');
+          if (!_isCurrentSpace(spaceId)) return;
+          if (layerForAlbum(item.album.albumId) != item.layer) continue;
           await coupleSpaceStore.addPhoto(
             photoId: effectivePhoto.id,
             albumId: item.album.albumId,
@@ -624,10 +643,13 @@ class CoupleLibraryBridge {
                 .startsWith(PhotoImageProviders.syncBlobScheme) &&
             (force || !_uploadedThumbBlobKeys.contains(blobKey))) {
           blobUploadBatch.add(
-            _uploadPhotoMediaBlobsIfEligible(effectivePhoto, blobKey).then((
-              uploadedOk,
-            ) {
-              if (uploadedOk) {
+            _uploadPhotoMediaBlobsIfEligible(
+              effectivePhoto,
+              blobKey,
+              spaceId: spaceId,
+              albumId: item.album.albumId,
+            ).then((uploadedOk) {
+              if (uploadedOk && _canSendPhoto(spaceId, item.album.albumId)) {
                 _uploadedThumbBlobKeys.add(blobKey);
               }
             }),
@@ -639,30 +661,12 @@ class CoupleLibraryBridge {
         }
 
         syncedCount += 1;
-        final liveNow =
-            coupleSpaceStore.activeTransport != null &&
-            (coupleSpaceStore.hasLiveConnectedPeer ||
-                coupleSpaceStore.activeTransport!.kind ==
-                    SyncTransportKind.webdav ||
-                coupleSpaceStore.activeTransport!.kind ==
-                    SyncTransportKind.cloud ||
-                coupleSpaceStore.activeTransport!.kind ==
-                    SyncTransportKind.mock);
-        final pendingNow = coupleSpaceStore.pendingOfflineOpCount;
         _emitSyncProgress(
           CoupleSyncProgress(
             syncedCount: syncedCount,
             totalCount: totalCount,
-            isSyncing: syncedCount < totalCount,
-            statusText: syncedCount < totalCount
-                ? (liveNow
-                      ? '正在同步 $syncedCount / $totalCount 张'
-                      : '正在整理 $syncedCount / $totalCount 张')
-                : (liveNow
-                      ? '已同步 $totalCount 张照片'
-                      : (pendingNow > 0
-                            ? '已整理 $pendingNow 项待同步'
-                            : '已整理 $totalCount 项待同步')),
+            isSyncing: true,
+            statusText: '正在整理 $syncedCount / $totalCount 张',
           ),
         );
       }
@@ -672,36 +676,28 @@ class CoupleLibraryBridge {
         blobUploadBatch.clear();
       }
 
+      if (!_isCurrentSpace(spaceId)) return;
       if (hasLiveTransport) {
         await _backfillPendingSharedVoiceBlobs(scanAllSharedVoices: true);
       }
+      if (!_isCurrentSpace(spaceId)) return;
 
       _backfilledSpaceIds.add(spaceId);
       coupleSpaceStore.requestPersist();
       if (coupleSpaceStore.activeTransport != null) {
-        unawaited(coupleSpaceStore.syncNow().catchError((Object _) {
-          return const CoupleSyncRunSummary(executed: false);
-        }));
+        unawaited(
+          coupleSpaceStore.syncNow().catchError((Object _) {
+            return const CoupleSyncRunSummary(executed: false);
+          }),
+        );
       }
-      final liveAtEnd =
-          coupleSpaceStore.activeTransport != null &&
-          (coupleSpaceStore.hasLiveConnectedPeer ||
-              coupleSpaceStore.activeTransport!.kind ==
-                  SyncTransportKind.webdav ||
-              coupleSpaceStore.activeTransport!.kind ==
-                  SyncTransportKind.cloud ||
-              coupleSpaceStore.activeTransport!.kind == SyncTransportKind.mock);
       final pendingAtEnd = coupleSpaceStore.pendingOfflineOpCount;
       _emitSyncProgress(
         CoupleSyncProgress(
           syncedCount: totalCount,
           totalCount: totalCount,
           isSyncing: false,
-          statusText: liveAtEnd
-              ? (totalCount > 0 ? '已同步 $totalCount 张照片' : '已同步')
-              : (pendingAtEnd > 0
-                    ? '已整理 $pendingAtEnd 项待同步'
-                    : (totalCount > 0 ? '已整理 $totalCount 项待同步' : '等待连线同步')),
+          statusText: pendingAtEnd > 0 ? '已整理 $pendingAtEnd 项待同步' : '相册整理完成',
         ),
       );
     } catch (_) {
@@ -824,6 +820,7 @@ class CoupleLibraryBridge {
     required bool needsBackfill,
     required bool needsMediaUpload,
   }) async {
+    final spaceId = coupleSpaceStore.space.spaceId;
     if (_disposed || !isSyncActive) return;
     var resolvedSha = photo.sha256?.trim().toLowerCase() ?? '';
     if (needsBackfill) {
@@ -831,7 +828,7 @@ class CoupleLibraryBridge {
         albumId: albumId,
         photo: photo,
       );
-      if (_disposed || !isSyncActive) return;
+      if (!_isCurrentSpace(spaceId) || layerForAlbum(albumId) != layer) return;
       if (computed.isNotEmpty) {
         resolvedSha = computed;
       }
@@ -885,12 +882,18 @@ class CoupleLibraryBridge {
         resolvedSha.isNotEmpty ? resolvedSha : currentPhoto.id,
       );
       if (blobKey.isNotEmpty) {
-        await _uploadPhotoMediaBlobsIfEligible(currentPhoto, blobKey);
+        await _uploadPhotoMediaBlobsIfEligible(
+          currentPhoto,
+          blobKey,
+          spaceId: spaceId,
+          albumId: albumId,
+        );
       }
     }
   }
 
   void _onCoupleSpaceChanged() {
+    _freezeEndedSpaceAlbums();
     if (_disposed) return;
     final active = coupleSpaceStore.activeTransport;
     if (!identical(active, _attachedTransportRef)) {
@@ -922,26 +925,9 @@ class CoupleLibraryBridge {
         if (switchedFromAnotherSpace || restoringFromUnbindFreeze) {
           // P1-APP-05: 新空间采用全新主密钥，彻底清空旧空间缩略图/语音上传队列、旧密文缓存与远端日记去重集。
           _clearSpaceScopedVoiceAndDiaryCaches();
-          // P0-2: 伴侣解绑后临时转单人本地保护的相册，在新空间配对后自动恢复为默认共享层；
-          // 用户主动设为 personal 的私享相册严守隔离不动。
-          if (_unbindFrozenAlbumIds.isNotEmpty) {
-            for (final albumId in _unbindFrozenAlbumIds.toList(growable: false)) {
-              if (!_explicitPersonalAlbumIds.contains(albumId)) {
-                _albumLayers[albumId] = defaultNewAlbumLayer;
-                restoredFromUnbindFreeze = true;
-              }
-            }
-            _unbindFrozenAlbumIds.clear();
-          } else if (_legacyImportedUnbindFrozenCandidate &&
-              _explicitPersonalAlbumIds.isEmpty) {
-            for (final albumId in _albumLayers.keys.toList(growable: false)) {
-              if (_albumLayers[albumId] == SpaceIsolationLayer.personal) {
-                _albumLayers[albumId] = defaultNewAlbumLayer;
-                restoredFromUnbindFreeze = true;
-              }
-            }
-            _legacyImportedUnbindFrozenCandidate = false;
-          }
+          // Retained albums stay personal until the user explicitly shares them.
+          _unbindFrozenAlbumIds.clear();
+          _legacyImportedUnbindFrozenCandidate = false;
           coupleSpaceStore.requestPersist();
         }
       }
@@ -1363,6 +1349,7 @@ class CoupleLibraryBridge {
     required bool scanAllSharedVoices,
   }) async {
     if (_disposed || !isSyncActive) return;
+    final sourceSpaceId = coupleSpaceStore.space.spaceId;
     final candidates = <String>{..._pendingVoiceUploadFileNames};
     if (scanAllSharedVoices) {
       final store = interactionStore;
@@ -1404,7 +1391,7 @@ class CoupleLibraryBridge {
 
     var persistedDirty = false;
     for (final voiceFileName in candidates) {
-      if (_disposed || !isSyncActive) break;
+      if (!_isCurrentSpace(sourceSpaceId)) break;
       final transport = coupleSpaceStore.activeTransport;
       if (transport == null ||
           (transport is LanRealtimeTransport &&
@@ -1426,6 +1413,11 @@ class CoupleLibraryBridge {
         final voiceBytes = await VoiceNoteService.instance.readVoiceFileBytes(
           voiceFileName,
         );
+        if (!_isCurrentSpace(sourceSpaceId) ||
+            !identical(transport, coupleSpaceStore.activeTransport) ||
+            !_isVoiceNoteAllowedForPeer(voiceFileName)) {
+          return;
+        }
         if (voiceBytes == null || voiceBytes.isEmpty) {
           continue;
         }
@@ -1433,6 +1425,11 @@ class CoupleLibraryBridge {
           blobHash: logicalHash,
           plainBytes: voiceBytes,
         );
+      }
+      if (!_isCurrentSpace(sourceSpaceId) ||
+          !identical(transport, coupleSpaceStore.activeTransport) ||
+          !_isVoiceNoteAllowedForPeer(voiceFileName)) {
+        return;
       }
       if (encryptedVoice == null || encryptedVoice.length < 28) {
         continue;
@@ -1477,6 +1474,11 @@ class CoupleLibraryBridge {
     SyncBlobTier tier,
   ) async {
     if (_disposed || !coupleSpaceStore.isPaired) return null;
+    final sourceSpaceId = coupleSpaceStore.space.spaceId;
+    final sourceTransport = coupleSpaceStore.activeTransport;
+    bool authorized() =>
+        _isCurrentSpace(sourceSpaceId) &&
+        identical(sourceTransport, coupleSpaceStore.activeTransport);
     final rawHash = blobHash.trim();
     if (rawHash.isEmpty || _isUnsafeText(rawHash)) return null;
 
@@ -1486,16 +1488,23 @@ class CoupleLibraryBridge {
       final voiceBytes = await VoiceNoteService.instance.readVoiceFileBytes(
         voiceFileName,
       );
+      if (!authorized() || !_isVoiceNoteAllowedForPeer(voiceFileName)) {
+        return null;
+      }
       if (voiceBytes != null && voiceBytes.isNotEmpty) {
         final effectiveKey = LanAddressGuard.isValidBlobHash(
           rawHash.toLowerCase(),
         )
             ? voiceRemoteBlobHashForFileName(voiceFileName)
             : voiceFileName;
-        return coupleSpaceStore.encryptMediaBlob(
+        final encrypted = await coupleSpaceStore.encryptMediaBlob(
           blobHash: effectiveKey,
           plainBytes: voiceBytes,
         );
+        if (!authorized() || !_isVoiceNoteAllowedForPeer(voiceFileName)) {
+          return null;
+        }
+        return encrypted;
       }
       return null;
     }
@@ -1520,12 +1529,21 @@ class CoupleLibraryBridge {
       final rawBytes = cached?['bytes'];
       final plain = rawBytes is Uint8List
           ? rawBytes
-          : (rawBytes is List ? Uint8List.fromList(rawBytes.cast<int>()) : null);
+          : (rawBytes is List
+                ? Uint8List.fromList(rawBytes.cast<int>())
+                : null);
+      if (!authorized() || _findSharedPhotoForPeerBlob(cleanHash) == null) {
+        return null;
+      }
       if (plain != null && plain.isNotEmpty) {
-        return await coupleSpaceStore.encryptMediaBlob(
+        final encrypted = await coupleSpaceStore.encryptMediaBlob(
           blobHash: cleanHash,
           plainBytes: plain,
         );
+        if (!authorized() || _findSharedPhotoForPeerBlob(cleanHash) == null) {
+          return null;
+        }
+        return encrypted;
       }
     } catch (_) {}
 
@@ -1534,11 +1552,18 @@ class CoupleLibraryBridge {
       sharedPhoto.assetPath,
       tier: tier,
     );
+    if (!authorized() || _findSharedPhotoForPeerBlob(cleanHash) == null) {
+      return null;
+    }
     if (mediaBytes != null && mediaBytes.isNotEmpty) {
-      return coupleSpaceStore.encryptMediaBlob(
+      final encrypted = await coupleSpaceStore.encryptMediaBlob(
         blobHash: cleanHash,
         plainBytes: mediaBytes,
       );
+      if (!authorized() || _findSharedPhotoForPeerBlob(cleanHash) == null) {
+        return null;
+      }
+      return encrypted;
     }
     return null;
   }
@@ -1593,12 +1618,17 @@ class CoupleLibraryBridge {
   Future<({String thumbBlobHash, String originalBlobHash})>
   _prepareCloudBlobsAndScheduleUpload(
     PhotoItem photo,
-    String canonicalHashKey,
-  ) async {
-    if (_disposed || !coupleSpaceStore.isPaired) {
+    String canonicalHashKey, {
+    required String spaceId,
+    required String albumId,
+  }) async {
+    if (!_canSendPhoto(spaceId, albumId)) {
       return (thumbBlobHash: '', originalBlobHash: '');
     }
     final transport = coupleSpaceStore.activeTransport;
+    bool authorized() =>
+        _canSendPhoto(spaceId, albumId) &&
+        identical(transport, coupleSpaceStore.activeTransport);
     if (transport == null || transport.kind != SyncTransportKind.cloud) {
       return (thumbBlobHash: '', originalBlobHash: '');
     }
@@ -1618,11 +1648,13 @@ class CoupleLibraryBridge {
       photo.assetPath,
       tier: SyncBlobTier.thumbnail,
     );
+    if (!authorized()) return (thumbBlobHash: '', originalBlobHash: '');
     if (thumbPlain != null && thumbPlain.isNotEmpty) {
       final encThumb = await coupleSpaceStore.encryptMediaBlob(
         blobHash: blobKey,
         plainBytes: thumbPlain,
       );
+      if (!authorized()) return (thumbBlobHash: '', originalBlobHash: '');
       if (encThumb != null && encThumb.length >= 28) {
         thumbCipherSha = SyncCryptoHelper.sha256BytesHex(encThumb);
         unawaited(
@@ -1640,11 +1672,13 @@ class CoupleLibraryBridge {
         photo.assetPath,
         tier: SyncBlobTier.original,
       );
+      if (!authorized()) return (thumbBlobHash: '', originalBlobHash: '');
       if (origPlain != null && origPlain.isNotEmpty) {
         final encOrig = await coupleSpaceStore.encryptMediaBlob(
           blobHash: blobKey,
           plainBytes: origPlain,
         );
+        if (!authorized()) return (thumbBlobHash: '', originalBlobHash: '');
         if (encOrig != null && encOrig.length >= 28) {
           origCipherSha = SyncCryptoHelper.sha256BytesHex(encOrig);
           unawaited(
@@ -1665,10 +1699,15 @@ class CoupleLibraryBridge {
   /// 返回 `true` 仅当缩略图（或无需上传的策略外条件不计入）真实拿到传输层 `ok == true`。
   Future<bool> _uploadPhotoMediaBlobsIfEligible(
     PhotoItem photo,
-    String canonicalHashKey,
-  ) async {
-    if (_disposed || !coupleSpaceStore.isPaired) return false;
+    String canonicalHashKey, {
+    required String spaceId,
+    required String albumId,
+  }) async {
+    if (!_canSendPhoto(spaceId, albumId)) return false;
     final transport = coupleSpaceStore.activeTransport;
+    bool authorized() =>
+        _canSendPhoto(spaceId, albumId) &&
+        identical(transport, coupleSpaceStore.activeTransport);
     if (transport == null) return false;
     final policy = coupleSpaceStore.space.bandwidthPolicy;
     if (policy == SyncBandwidthPolicy.metadataOnly) return false;
@@ -1683,11 +1722,13 @@ class CoupleLibraryBridge {
       photo.assetPath,
       tier: SyncBlobTier.thumbnail,
     );
+    if (!authorized()) return false;
     if (thumbPlain != null && thumbPlain.isNotEmpty) {
       final encThumb = await coupleSpaceStore.encryptMediaBlob(
         blobHash: blobKey,
         plainBytes: thumbPlain,
       );
+      if (!authorized()) return false;
       if (encThumb != null && encThumb.length >= 28) {
         final uploadHash = useCipherShaAsRemoteKey
             ? SyncCryptoHelper.sha256BytesHex(encThumb)
@@ -1706,11 +1747,13 @@ class CoupleLibraryBridge {
         photo.assetPath,
         tier: SyncBlobTier.original,
       );
+      if (!authorized()) return false;
       if (origPlain != null && origPlain.isNotEmpty) {
         final encOrig = await coupleSpaceStore.encryptMediaBlob(
           blobHash: blobKey,
           plainBytes: origPlain,
         );
+        if (!authorized()) return false;
         if (encOrig != null && encOrig.length >= 28) {
           final uploadHash = useCipherShaAsRemoteKey
               ? SyncCryptoHelper.sha256BytesHex(encOrig)
@@ -2113,6 +2156,7 @@ class CoupleLibraryBridge {
   }) async {
     _assertNotVaultText(albumId, 'albumId');
     _albumLayers[albumId] = layer;
+    if (_freezeAlbumsWhenLoaded) _explicitAfterFreeze.add(albumId);
     _unbindFrozenAlbumIds.remove(albumId);
     if (layer == SpaceIsolationLayer.personal) {
       _explicitPersonalAlbumIds.add(albumId);
@@ -2136,6 +2180,11 @@ class CoupleLibraryBridge {
       layer: layer,
       surpriseTeaserTitle: surpriseTeaserTitle,
     );
+    if (layer == SpaceIsolationLayer.shared) {
+      final inFlight = _backfillInFlight;
+      if (inFlight != null) await inFlight;
+      await triggerInitialBackfillIfNeeded(force: true);
+    }
   }
 
   /// 一键揭晓惊喜盲盒相册并补推该相册全部公开照片的元数据与加密缩略图/原图 Blob：
@@ -2143,6 +2192,7 @@ class CoupleLibraryBridge {
   Future<bool> revealSurpriseAlbumAndSync(String albumId) async {
     _assertNotVaultText(albumId, 'albumId');
     _albumLayers[albumId] = SpaceIsolationLayer.shared;
+    if (_freezeAlbumsWhenLoaded) _explicitAfterFreeze.add(albumId);
     _explicitPersonalAlbumIds.remove(albumId);
     _unbindFrozenAlbumIds.remove(albumId);
     coupleSpaceStore.requestPersist();
@@ -2270,7 +2320,8 @@ class CoupleLibraryBridge {
       }
       return;
     }
-    await _enqueueOutbound(() async {
+    await _enqueueOutbound((spaceId) async {
+      if (!_isAlbumDeliverable(albumId)) return;
       _outboundMutationCount += 1;
       await coupleSpaceStore.hidePhotoForMeOnly(
         photoId: photoId,
@@ -2296,7 +2347,8 @@ class CoupleLibraryBridge {
       }
       return;
     }
-    await _enqueueOutbound(() async {
+    await _enqueueOutbound((spaceId) async {
+      if (!_isAlbumDeliverable(albumId)) return;
       _outboundMutationCount += 1;
       await coupleSpaceStore.toggleDualHeart(photoId: photoId, liked: liked);
     });
@@ -2404,7 +2456,8 @@ class CoupleLibraryBridge {
       }
       return;
     }
-    await _enqueueOutbound(() async {
+    await _enqueueOutbound((spaceId) async {
+      if (!_isAlbumDeliverable(albumId)) return;
       _outboundMutationCount += 1;
       await coupleSpaceStore.appendExchangeDiary(
         photoId: photoId,
@@ -2442,7 +2495,8 @@ class CoupleLibraryBridge {
         coupleSpaceStore.mergeEngine.diaryEntryById(cleanEntryId) == null) {
       return;
     }
-    await _enqueueOutbound(() async {
+    await _enqueueOutbound((spaceId) async {
+      if (!_isAlbumDeliverable(albumId)) return;
       _outboundMutationCount += 1;
       await coupleSpaceStore.updateExchangeDiaryHighlights(
         photoId: photoId,
@@ -2473,7 +2527,12 @@ class CoupleLibraryBridge {
       }
       return;
     }
-    await _enqueueOutbound(() async {
+    await _enqueueOutbound((spaceId) async {
+      if (!_isAlbumDeliverable(albumId)) return;
+      final transport = coupleSpaceStore.activeTransport;
+      bool authorized() =>
+          _canSendPhoto(spaceId, albumId) &&
+          identical(transport, coupleSpaceStore.activeTransport);
       _outboundMutationCount += 1;
       String voiceCipherSha256 = '';
       Uint8List? encryptedVoice;
@@ -2487,11 +2546,13 @@ class CoupleLibraryBridge {
         final voiceBytes = await VoiceNoteService.instance.readVoiceFileBytes(
           voiceNote.voiceFileName,
         );
+        if (!authorized()) return;
         if (voiceBytes != null && voiceBytes.isNotEmpty) {
           encryptedVoice = await coupleSpaceStore.encryptMediaBlob(
             blobHash: logicalHash,
             plainBytes: voiceBytes,
           );
+          if (!authorized()) return;
           if (encryptedVoice != null && encryptedVoice.length >= 28) {
             voiceCipherSha256 = SyncCryptoHelper.sha256BytesHex(encryptedVoice);
             _voiceCipherShaByFileName[voiceNote.voiceFileName] =
@@ -2501,6 +2562,7 @@ class CoupleLibraryBridge {
           }
         }
       }
+      if (!_isCurrentSpace(spaceId) || !_isAlbumDeliverable(albumId)) return;
       await coupleSpaceStore.appendExchangeDiary(
         photoId: photoId,
         albumId: albumId,
@@ -2509,6 +2571,7 @@ class CoupleLibraryBridge {
         voiceDurationMs: voiceNote.durationMs,
         waveformBars: voiceNote.waveformBars,
       );
+      if (!authorized()) return;
       if (encryptedVoice != null && encryptedVoice.length >= 28) {
         await _uploadOrQueueSharedVoiceBlob(
           voiceFileName: voiceNote.voiceFileName,
@@ -2537,14 +2600,15 @@ class CoupleLibraryBridge {
       _blockedVaultMutationCount += 1;
       return;
     }
+    final sourceSpaceId = coupleSpaceStore.space.spaceId;
     await ritualsStore?.completeBucketItem(
       itemId: itemId,
       photoId: linkedPhotoId,
       albumId: albumId,
       note: note,
     );
-    if (!isSyncActive) return;
-    await _enqueueOutbound(() async {
+    if (!_isCurrentSpace(sourceSpaceId)) return;
+    await _enqueueOutbound((spaceId) async {
       _outboundMutationCount += 1;
       await coupleSpaceStore.upsertBucketPerspective(
         bucketItemId: itemId,
@@ -2567,6 +2631,8 @@ class CoupleLibraryBridge {
     List<String> attachedPhotoPaths = const <String>[],
     VoiceNoteAttachment? voiceNote,
   }) async {
+    final sourceSpaceId = coupleSpaceStore.space.spaceId;
+    final sourceTransport = coupleSpaceStore.activeTransport;
     final cleanAnniv = linkedAnniversaryTitle?.trim() ?? '';
     if (_isUnsafeText(title) ||
         _isUnsafeText(body) ||
@@ -2603,7 +2669,10 @@ class CoupleLibraryBridge {
       voiceNote: safeVoice,
       libraryStore: libraryStore,
     );
-    if (!isSyncActive) return;
+    if (!_isCurrentSpace(sourceSpaceId) ||
+        !identical(sourceTransport, coupleSpaceStore.activeTransport)) {
+      return;
+    }
     final capsuleId =
         created?.id ?? 'cap_${DateTime.now().millisecondsSinceEpoch}';
     await _deliverSealedTimeCapsuleToPartnerInternal(
@@ -2725,6 +2794,11 @@ class CoupleLibraryBridge {
     required List<String> safePhotos,
     required VoiceNoteAttachment? safeVoice,
   }) async {
+    final sourceSpaceId = coupleSpaceStore.space.spaceId;
+    final sourceTransport = coupleSpaceStore.activeTransport;
+    bool authorized() =>
+        _isCurrentSpace(sourceSpaceId) &&
+        identical(sourceTransport, coupleSpaceStore.activeTransport);
     final cleanAnniv = linkedAnniversaryTitle?.trim() ?? '';
     final photoRefs = _collectSafeCapsulePhotoRefs(safePhotos);
     // 同步胶囊载荷只携带白名单安全逻辑路径（assets/ 或 sync://blob/<64-hex>），
@@ -2747,11 +2821,13 @@ class CoupleLibraryBridge {
       final voiceBytes = await VoiceNoteService.instance.readVoiceFileBytes(
         safeVoice.voiceFileName,
       );
+      if (!authorized()) return false;
       if (voiceBytes != null && voiceBytes.isNotEmpty) {
         encryptedCapsuleVoice = await coupleSpaceStore.encryptMediaBlob(
           blobHash: capsuleVoiceLogicalHash,
           plainBytes: voiceBytes,
         );
+        if (!authorized()) return false;
         if (encryptedCapsuleVoice != null &&
             encryptedCapsuleVoice.length >= 28) {
           capsuleVoiceCipherSha256 = SyncCryptoHelper.sha256BytesHex(
@@ -2786,14 +2862,18 @@ class CoupleLibraryBridge {
       blobHash: 'capsule:$capsuleId',
       plainBytes: plainBytes,
     );
+    if (!authorized()) return false;
     if (encrypted == null || encrypted.length < 28) {
       // 严禁在端到端加密不可用时回退明文 Base64 外发。
       return false;
     }
-    final sealedPayload = '$_sealedCapsuleV2Prefix${base64UrlEncode(encrypted)}';
-    await _enqueueOutbound(() async {
+    final sealedPayload =
+        '$_sealedCapsuleV2Prefix${base64UrlEncode(encrypted)}';
+    var queued = false;
+    await _enqueueOutbound((spaceId) async {
+      if (!authorized() || spaceId != sourceSpaceId) return;
       _outboundMutationCount += 1;
-      await coupleSpaceStore.deliverRemoteTimeCapsule(
+      final result = await coupleSpaceStore.deliverRemoteTimeCapsule(
         capsuleId: capsuleId,
         title: title,
         unlockAtMs: unlockAt.millisecondsSinceEpoch,
@@ -2801,6 +2881,8 @@ class CoupleLibraryBridge {
         sealStyle: sealStyle.storageKey,
         linkedAnniversaryTitle: cleanAnniv.isEmpty ? null : cleanAnniv,
       );
+      queued = result.didMutateState && _isCurrentSpace(spaceId);
+      if (!queued || !authorized()) return;
       if (safeVoice != null) {
         if (encryptedCapsuleVoice != null &&
             encryptedCapsuleVoice.length >= 28) {
@@ -2816,7 +2898,7 @@ class CoupleLibraryBridge {
         }
       }
     });
-    return true;
+    return queued;
   }
 
   /// 校验可跨设备透传的胶囊附图逻辑路径白名单：仅允许 `assets/` 内置资源或合法 `sync://blob/<64-hex>`。
@@ -2895,6 +2977,7 @@ class CoupleLibraryBridge {
       return null;
     }
 
+    final sourceSpaceId = coupleSpaceStore.space.spaceId;
     final decrypted = await _resolveAndHydratePartnerCapsuleBeforeOpen(target);
     final opened = await store.openTimeCapsule(
       target.id,
@@ -2904,7 +2987,7 @@ class CoupleLibraryBridge {
       resolvedBody: decrypted?.body,
     );
     if (opened != null) {
-      if (opened.voiceNote != null) {
+      if (_isCurrentSpace(sourceSpaceId) && opened.voiceNote != null) {
         unawaited(
           ensureSyncedVoiceNoteLocal(
             voiceFileName: opened.voiceNote!.voiceFileName,
@@ -2912,9 +2995,9 @@ class CoupleLibraryBridge {
           ),
         );
       }
-      if (isSyncActive &&
+      if (_isCurrentSpace(sourceSpaceId) &&
           coupleSpaceStore.mergeEngine.capsules[target.id]?.isOpened != true) {
-        await _enqueueOutbound(() async {
+        await _enqueueOutbound((spaceId) async {
           _outboundMutationCount += 1;
           await coupleSpaceStore.openRemoteTimeCapsule(target.id);
         });
@@ -3184,8 +3267,9 @@ class CoupleLibraryBridge {
         : (event.album?.photos.map((p) => p.id).toList(growable: false) ??
               const <String>[]);
     if (idsToTrash.isEmpty) return;
-    _enqueueOutbound(() async {
+    _enqueueOutbound((spaceId) async {
       for (final pid in idsToTrash) {
+        if (!_isCurrentSpace(spaceId)) return;
         if (_isUnsafeText(pid)) {
           _blockedVaultMutationCount += 1;
           continue;
@@ -3218,13 +3302,17 @@ class CoupleLibraryBridge {
                     .where((p) => event.photoIds.contains(p.id))
                     .toList(growable: false));
     if (movedPhotos.isEmpty) return;
-    _enqueueOutbound(() async {
+    _enqueueOutbound((spaceId) async {
       for (final photo in movedPhotos) {
         if (!_isSafePhotoForSync(photo)) {
           _blockedVaultMutationCount += 1;
           continue;
         }
         final effectiveSha = (photo.sha256 ?? '').trim();
+        if (!_isCurrentSpace(spaceId) ||
+            layerForAlbum(targetAlbumId) != targetLayer) {
+          return;
+        }
         _outboundMutationCount += 1;
         await coupleSpaceStore.addPhoto(
           photoId: photo.id,
@@ -3238,6 +3326,10 @@ class CoupleLibraryBridge {
           fileSizeBytes: photo.fileSizeBytes ?? 0,
           layerOverride: targetLayer,
         );
+        if (!_isCurrentSpace(spaceId) ||
+            layerForAlbum(targetAlbumId) != targetLayer) {
+          return;
+        }
         _scheduleBackgroundSha256BackfillAndUpload(
           albumId: targetAlbumId,
           photo: photo,
@@ -3268,7 +3360,8 @@ class CoupleLibraryBridge {
       return;
     }
 
-    _enqueueOutbound(() async {
+    _enqueueOutbound((spaceId) async {
+      if (layerForAlbum(album.albumId) != layer) return;
       _outboundMutationCount += 1;
       await coupleSpaceStore.configureAlbumCollab(
         albumId: album.albumId,
@@ -3279,6 +3372,9 @@ class CoupleLibraryBridge {
         layer: layer,
       );
       for (final photo in album.photos) {
+        if (!_isCurrentSpace(spaceId) || layerForAlbum(album.albumId) != layer) {
+          return;
+        }
         if (!_isSafePhotoForSync(photo)) {
           _blockedVaultMutationCount += 1;
           continue;
@@ -3288,8 +3384,16 @@ class CoupleLibraryBridge {
           effectiveSha.isNotEmpty ? effectiveSha : photo.id,
         );
         final cloudHashes = layer == SpaceIsolationLayer.shared
-            ? await _prepareCloudBlobsAndScheduleUpload(photo, blobKey)
+            ? await _prepareCloudBlobsAndScheduleUpload(
+                photo,
+                blobKey,
+                spaceId: spaceId,
+                albumId: album.albumId,
+              )
             : (thumbBlobHash: '', originalBlobHash: '');
+        if (!_isCurrentSpace(spaceId) || layerForAlbum(album.albumId) != layer) {
+          return;
+        }
         _outboundMutationCount += 1;
         await coupleSpaceStore.addPhoto(
           photoId: photo.id,
@@ -3305,6 +3409,9 @@ class CoupleLibraryBridge {
           fileSizeBytes: photo.fileSizeBytes ?? 0,
           layerOverride: layer,
         );
+        if (!_isCurrentSpace(spaceId) || layerForAlbum(album.albumId) != layer) {
+          return;
+        }
         _scheduleBackgroundSha256BackfillAndUpload(
           albumId: album.albumId,
           photo: photo,
@@ -3329,7 +3436,8 @@ class CoupleLibraryBridge {
       return;
     }
     final existingMeta = coupleSpaceStore.mergeEngine.albums[album.albumId];
-    _enqueueOutbound(() async {
+    _enqueueOutbound((spaceId) async {
+      if (layerForAlbum(album.albumId) != layer) return;
       _outboundMutationCount += 1;
       await coupleSpaceStore.configureAlbumCollab(
         albumId: album.albumId,
@@ -3363,15 +3471,23 @@ class CoupleLibraryBridge {
     }
     if (safePhotos.isEmpty) return;
 
-    _enqueueOutbound(() async {
+    _enqueueOutbound((spaceId) async {
       for (final photo in safePhotos) {
         final effectiveSha = (photo.sha256 ?? '').trim();
         final blobKey = CoupleSpaceStore.canonicalChunkBlobHash(
           effectiveSha.isNotEmpty ? effectiveSha : photo.id,
         );
         final cloudHashes = layer == SpaceIsolationLayer.shared
-            ? await _prepareCloudBlobsAndScheduleUpload(photo, blobKey)
+            ? await _prepareCloudBlobsAndScheduleUpload(
+                photo,
+                blobKey,
+                spaceId: spaceId,
+                albumId: event.albumId,
+              )
             : (thumbBlobHash: '', originalBlobHash: '');
+        if (!_isCurrentSpace(spaceId) || layerForAlbum(event.albumId) != layer) {
+          return;
+        }
         _outboundMutationCount += 1;
         await coupleSpaceStore.addPhoto(
           photoId: photo.id,
@@ -3387,6 +3503,9 @@ class CoupleLibraryBridge {
           fileSizeBytes: photo.fileSizeBytes ?? 0,
           layerOverride: layer,
         );
+        if (!_isCurrentSpace(spaceId) || layerForAlbum(event.albumId) != layer) {
+          return;
+        }
         _scheduleBackgroundSha256BackfillAndUpload(
           albumId: event.albumId,
           photo: photo,
@@ -3433,9 +3552,12 @@ class CoupleLibraryBridge {
     }
     if (updates.isEmpty) return;
 
-    _enqueueOutbound(() async {
+    _enqueueOutbound((spaceId) async {
       for (final photoId in safePhotoIds) {
         for (final entry in updates.entries) {
+          if (!_isCurrentSpace(spaceId) || !_isAlbumDeliverable(event.albumId)) {
+            return;
+          }
           _outboundMutationCount += 1;
           await coupleSpaceStore.updatePhotoField(
             photoId: photoId,
@@ -3465,7 +3587,8 @@ class CoupleLibraryBridge {
     final movedId = event.payload['movedPhotoId'] as String?;
     final newIndex = event.payload['newIndex'] as int?;
 
-    _enqueueOutbound(() async {
+    _enqueueOutbound((spaceId) async {
+      if (!_isAlbumDeliverable(event.albumId)) return;
       if (movedId != null &&
           newIndex != null &&
           newIndex >= 0 &&
@@ -3495,6 +3618,10 @@ class CoupleLibraryBridge {
             jitterSeed: coupleSpaceStore.myDeviceId,
           );
           for (var i = 0; i < orderedIds.length; i++) {
+            if (!_isCurrentSpace(spaceId) ||
+                !_isAlbumDeliverable(event.albumId)) {
+              return;
+            }
             _outboundMutationCount += 1;
             await coupleSpaceStore.reorderPhoto(
               photoId: orderedIds[i],
@@ -3517,6 +3644,9 @@ class CoupleLibraryBridge {
           jitterSeed: coupleSpaceStore.myDeviceId,
         );
         for (var i = 0; i < orderedIds.length; i++) {
+          if (!_isCurrentSpace(spaceId) || !_isAlbumDeliverable(event.albumId)) {
+            return;
+          }
           _outboundMutationCount += 1;
           await coupleSpaceStore.reorderPhoto(
             photoId: orderedIds[i],
@@ -3534,8 +3664,11 @@ class CoupleLibraryBridge {
       return;
     }
     final confirmedSnapshot = Set<String>.of(_pendingConfirmedTrashIds);
-    _enqueueOutbound(() async {
+    _enqueueOutbound((spaceId) async {
       for (final pid in event.photoIds) {
+        if (!_isCurrentSpace(spaceId) || !_isAlbumDeliverable(event.albumId)) {
+          return;
+        }
         if (_isUnsafeText(pid)) {
           _blockedVaultMutationCount += 1;
           continue;
@@ -3555,8 +3688,11 @@ class CoupleLibraryBridge {
       _skippedPrivateMutationCount += 1;
       return;
     }
-    _enqueueOutbound(() async {
+    _enqueueOutbound((spaceId) async {
       for (final pid in event.photoIds) {
+        if (!_isCurrentSpace(spaceId) || !_isAlbumDeliverable(event.albumId)) {
+          return;
+        }
         if (_isUnsafeText(pid)) {
           _blockedVaultMutationCount += 1;
           continue;
@@ -3572,7 +3708,7 @@ class CoupleLibraryBridge {
     final primaryDate =
         (event.payload['primaryAnniversaryDate'] as String?) ?? '';
     if (rawList is! List) return;
-    _enqueueOutbound(() async {
+    _enqueueOutbound((spaceId) async {
       final op = SyncOp(
         opId:
             'op_anniv_${coupleSpaceStore.myDeviceId}_${DateTime.now().microsecondsSinceEpoch}',
@@ -4023,14 +4159,24 @@ class CoupleLibraryBridge {
 
   // ==================== 内部工具与安全检查 ====================
 
-  Future<void> _enqueueOutbound(Future<void> Function() task) {
+  Future<void> _enqueueOutbound(Future<void> Function(String) task) {
+    final spaceId = coupleSpaceStore.space.spaceId;
     final next = _outboundTaskQueue.then((_) async {
-      if (_disposed || !coupleSpaceStore.isPaired) return;
-      await task();
+      if (!_isCurrentSpace(spaceId)) return;
+      await task(spaceId);
     });
     _outboundTaskQueue = next.catchError((Object _) {});
     return next;
   }
+
+  bool _isCurrentSpace(String spaceId) =>
+      !_disposed &&
+      coupleSpaceStore.isPaired &&
+      coupleSpaceStore.space.spaceId == spaceId;
+
+  bool _canSendPhoto(String spaceId, String albumId) =>
+      _isCurrentSpace(spaceId) &&
+      layerForAlbum(albumId) == SpaceIsolationLayer.shared;
 
   bool _isAlbumDeliverable(String albumId) =>
       layerForAlbum(albumId) != SpaceIsolationLayer.personal;
@@ -4108,11 +4254,39 @@ class CoupleLibraryBridge {
     }
     coupleSpaceStore.requestPersist();
     if (!isSyncActive) return;
-    _enqueueOutbound(() async {
+    _enqueueOutbound((spaceId) async {
       for (final pid in cleanIds) {
+        if (!_isCurrentSpace(spaceId)) return;
         await coupleSpaceStore.hidePhotoForMeOnly(photoId: pid, hidden: true);
       }
     });
+  }
+
+  void _freezeEndedSpaceAlbums() {
+    if (_disposed) return;
+    final space = coupleSpaceStore.space;
+    if (space.pairingState == CouplePairingState.unboundLocalCopy &&
+        space.spaceId != _frozenUnboundSpaceId) {
+      _frozenUnboundSpaceId = space.spaceId;
+      _freezeAlbumsWhenLoaded = true;
+      _explicitAfterFreeze.clear();
+    }
+    if (!_freezeAlbumsWhenLoaded) return;
+    for (final album in libraryStore.albums) {
+      if (!_explicitAfterFreeze.contains(album.albumId)) {
+        _albumLayers[album.albumId] = SpaceIsolationLayer.personal;
+      }
+    }
+    for (final id in _albumLayers.keys.toList(growable: false)) {
+      if (!_explicitAfterFreeze.contains(id)) {
+        _albumLayers[id] = SpaceIsolationLayer.personal;
+      }
+    }
+    if (libraryStore.isLoaded) {
+      _freezeAlbumsWhenLoaded = false;
+      _explicitAfterFreeze.clear();
+    }
+    coupleSpaceStore.requestPersist();
   }
 
   void _onPartnerUnbound(PartnerUnboundNotice notice) {
@@ -4120,8 +4294,7 @@ class CoupleLibraryBridge {
     _partnerUnbindHandledCount += 1;
     _lastPairedSpaceId = '';
     _clearSpaceScopedVoiceAndDiaryCaches();
-    // P0-2: 将本地所有原共管相册温和转为本地纪念相册（personal），100% 完整保留全部照片与互动副本；
-    // 同时区分「用户显式私享」与「解绑临时冻结」相册，确保重新配对新空间时自动恢复共管，不再全库锁死！
+    // Retain all former shared albums as personal local copies.
     for (final album in libraryStore.albums) {
       final curLayer = _albumLayers[album.albumId] ??
           coupleSpaceStore.mergeEngine.albums[album.albumId]?.layer;

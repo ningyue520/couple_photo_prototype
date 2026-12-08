@@ -1123,7 +1123,7 @@ class CoupleSyncChannelController(
                 ensureNotDisposed()
                 mapOf("ok" to lanController.startDiscovery())
             }
-            "stopLanService", "lanStop" -> runAsync(lanControlExecutor, result) { handleStopLan() }
+            "stopLanService", "lanStop" -> runAsync(lanControlExecutor, result) { handleStopLan(call) }
             "connectLanPeer", "lanConnectPeer" -> runAsync(ioExecutor, result) { handleConnectLanPeer(call) }
             "sendLanFrame", "lanSendEnvelopes", "lanSendCoViewSignal", "lanSendBlob" ->
                 runAsync(ioExecutor, result) { handleSendLanFrame(call) }
@@ -1179,12 +1179,22 @@ class CoupleSyncChannelController(
      * 严防切后台后端口监听与组播锁驻留耗电。
      */
     fun onHostBackgrounded() {
-        if (disposed.get() || !lanInitialized.get()) return
+        hostBackgrounded.set(true)
+        if (disposed.get()) return
         runCatching {
             lanControlExecutor.execute {
-                runCatching { lanController.stop("backgrounded") }
+                synchronized(lanListenerLifecycleLock) {
+                    if (hostBackgrounded.get() && !disposed.get() && lanInitialized.get()) {
+                        runCatching { lanController.stop("backgrounded") }
+                        lanListenerOwner = null
+                    }
+                }
             }
         }
+    }
+
+    fun onHostForegrounded() {
+        hostBackgrounded.set(false)
     }
 
     /**
@@ -2523,6 +2533,10 @@ class CoupleSyncChannelController(
     // 4. LAN 毫秒级实时直连通道方法实现
     // =========================================================================
 
+    private val hostBackgrounded = AtomicBoolean(false)
+    private val lanListenerLifecycleLock = Any()
+    private var lanListenerOwner: String? = null
+
     private fun handleStartLan(call: MethodCall): Map<String, Any?> {
         ensureNotDisposed()
         val localPeerId = call.argument<String>("localPeerId")?.trim()?.takeIf { it.isNotEmpty() }
@@ -2557,35 +2571,41 @@ class CoupleSyncChannelController(
         val lanKeys = deriveLanKeysForSpaceOrNull(spaceId, spaceIdHash)
         val persistedUnbound = loadPersistedUnboundSpaceEntries()
 
-        val port = try {
-            // P1-R3-02: 耗时密钥派生与墓碑读取后、首次触碰 lanController 懒加载前严格检查 disposed，杜绝 dispose() 后逃逸拉起端口
-            ensureNotDisposed()
-            lanController.setUnboundSpaceTombstones(persistedUnbound)
-            lanController.startServer(
-                localPeerId = localPeerId,
-                preferredPort = preferredPort,
-                advertiseNsd = advertiseNsd,
-                expectedSpaceIdHash = spaceIdHash,
-                expectedPairingToken = pairingToken,
-                gatewayUnbindKey = lanKeys?.unbindKey,
-                lanAuthKey = lanKeys?.lanAuthKey,
-                lanDiscoveryKey = lanKeys?.lanDiscoveryKey,
-            )
+        val listenerOwner = call.argument<String>("listenerOwner")
+        val (port, discovering) = try {
+            synchronized(lanListenerLifecycleLock) {
+                // P1-R3-02: 耗时密钥派生与墓碑读取后、首次触碰 lanController 懒加载前严格检查 disposed，杜绝 dispose() 后逃逸拉起端口
+                ensureNotDisposed()
+                check(!hostBackgrounded.get()) { "Cannot start a LAN listener while the host is backgrounded" }
+                lanController.setUnboundSpaceTombstones(persistedUnbound)
+                val listeningPort = lanController.startServer(
+                    localPeerId = localPeerId,
+                    preferredPort = preferredPort,
+                    advertiseNsd = advertiseNsd,
+                    expectedSpaceIdHash = spaceIdHash,
+                    expectedPairingToken = pairingToken,
+                    gatewayUnbindKey = lanKeys?.unbindKey,
+                    lanAuthKey = lanKeys?.lanAuthKey,
+                    lanDiscoveryKey = lanKeys?.lanDiscoveryKey,
+                )
+                if (disposed.get()) {
+                    runCatching { lanController.close() }
+                    throw IllegalStateException("CoupleSyncChannelController has been disposed")
+                }
+                val discoveryStarted = if (startDiscovery) {
+                    lanController.startDiscovery()
+                } else {
+                    false
+                }
+                if (disposed.get()) {
+                    runCatching { lanController.close() }
+                    throw IllegalStateException("CoupleSyncChannelController has been disposed")
+                }
+                lanListenerOwner = listenerOwner
+                listeningPort to discoveryStarted
+            }
         } finally {
             lanKeys?.zeroize()
-        }
-        if (disposed.get()) {
-            runCatching { lanController.close() }
-            throw IllegalStateException("CoupleSyncChannelController has been disposed")
-        }
-        val discovering = if (startDiscovery) {
-            lanController.startDiscovery()
-        } else {
-            false
-        }
-        if (disposed.get()) {
-            runCatching { lanController.close() }
-            throw IllegalStateException("CoupleSyncChannelController has been disposed")
         }
         val diag = lanController.getLocalLanDiagnostics()
         return mapOf(
@@ -2603,9 +2623,16 @@ class CoupleSyncChannelController(
         )
     }
 
-    private fun handleStopLan(): Map<String, Any> {
-        if (lanInitialized.get()) {
-            lanController.stop("user_stop")
+    private fun handleStopLan(call: MethodCall): Map<String, Any> {
+        val listenerOwner = call.argument<String>("listenerOwner")
+        synchronized(lanListenerLifecycleLock) {
+            // A retired pairing transport cannot stop the listener it handed off.
+            if (listenerOwner == null || listenerOwner == lanListenerOwner) {
+                if (lanInitialized.get()) {
+                    lanController.stop("user_stop")
+                }
+                lanListenerOwner = null
+            }
         }
         return mapOf("ok" to true)
     }

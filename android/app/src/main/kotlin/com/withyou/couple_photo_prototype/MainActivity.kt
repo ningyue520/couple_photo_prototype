@@ -1685,6 +1685,13 @@ class MainActivity : FlutterFragmentActivity() {
         prepared = false
     }
 
+    override fun onStart() {
+        if (coupleSyncInitialized) {
+            coupleSync.onHostForegrounded()
+        }
+        super.onStart()
+    }
+
     override fun onResume() {
         super.onResume()
         resumed = true

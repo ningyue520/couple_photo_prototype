@@ -401,9 +401,14 @@ class _CoupleSyncCenterPageState extends State<CoupleSyncCenterPage> {
         await _refreshLocalLanAddress();
       }
       if (!mounted || seq != _opSeq) return;
+      final diagnostic = widget.store.lastTransportDiagnosticMessage;
       GlassToast.show(
         context,
-        ok ? '面对面加密快传已开启，伴侣扫码即可直连' : '开启面对面快传失败，请确认已连上 Wi-Fi 或手机热点',
+        ok
+            ? '面对面加密快传已开启，伴侣扫码即可直连'
+            : (diagnostic != null && diagnostic.isNotEmpty
+                  ? diagnostic
+                  : '本机局域网监听启动失败，请确认已连上 Wi-Fi 或手机热点'),
         theme: widget.theme,
         icon: ok ? Icons.wifi_tethering_rounded : Icons.wifi_off_rounded,
       );
@@ -1363,9 +1368,23 @@ class _CoupleSyncCenterPageState extends State<CoupleSyncCenterPage> {
     setState(() => _syncingNow = true);
     try {
       unawaited(HapticsService.instance.trigger(HapticCue.lightTap));
-      if (!widget.store.hasLiveConnectedPeer) {
-        await widget.store.ensureLanListeningOrRescan().timeout(timeout);
+      if ((activeKind == SyncTransportKind.none ||
+              activeKind == SyncTransportKind.lan) &&
+          !widget.store.hasLiveConnectedPeer) {
+        final listening = await widget.store
+            .ensureLanListeningOrRescan()
+            .timeout(timeout);
         if (!mounted || seq != _opSeq) return;
+        if (!listening) {
+          GlassToast.show(
+            context,
+            widget.store.lastTransportDiagnosticMessage ??
+                '本机局域网监听启动失败，请检查 Wi-Fi 或热点后重试',
+            theme: widget.theme,
+            icon: Icons.wifi_off_rounded,
+          );
+          return;
+        }
         unawaited(_refreshLocalLanAddress());
       }
       if (widget.coupleLibraryBridge != null) {
@@ -1387,18 +1406,19 @@ class _CoupleSyncCenterPageState extends State<CoupleSyncCenterPage> {
       } else if (summary.skippedReason == 'unverified_unbind_signal') {
         text = '对方可能已解除配对，同步已暂停，请先在上方提示卡核对状态';
         icon = Icons.gpp_maybe_outlined;
-      } else if (summary.errorMessage != null &&
-          summary.errorMessage!.trim().isNotEmpty) {
-        text = '同步暂未成功，请确认双方在同一热点或 Wi-Fi 后重试';
+      } else if (summary.errorMessage != null ||
+          summary.blockedSecurityOpCount > 0 ||
+          summary.skippedReason == 'sync_context_changed' ||
+          summary.skippedReason == 'max_rounds_reached') {
+        text = '本轮同步暂未完成，请确认连线与同步提示后重试';
         icon = Icons.cloud_off_rounded;
-      } else if (summary.executed && widget.store.hasLiveConnectedPeer) {
+      } else if (summary.completedWithoutErrors &&
+          pendingOps == 0 &&
+          (widget.store.hasLiveConnectedPeer ||
+              activeKind == SyncTransportKind.webdav ||
+              activeKind == SyncTransportKind.cloud)) {
         text =
-            '同步完成：推送 ${summary.pushedOpCount} 项 · 合入 ${summary.appliedRemoteOpCount} 项';
-        icon = Icons.sync_rounded;
-      } else if (summary.executed &&
-          widget.store.activeTransport?.kind != SyncTransportKind.lan) {
-        text =
-            '同步完成：推送 ${summary.pushedOpCount} 项 · 合入 ${summary.appliedRemoteOpCount} 项';
+            '本轮同步完成：推送 ${summary.pushedOpCount} 项 · 合入 ${summary.appliedRemoteOpCount} 项';
         icon = Icons.sync_rounded;
       } else if (pendingOps > 0) {
         text = '已整理 $pendingOps 项待同步，本机正在附近网络自动寻找伴侣';
@@ -1741,19 +1761,16 @@ class _CoupleSyncCenterPageState extends State<CoupleSyncCenterPage> {
       if (!isPaired) {
         title = '尚未连线伴侣';
         subtitle = '单人状态下纯离线运行，配对后连上同一 Wi-Fi 自动加密同步。';
-      } else if (isBackfilling) {
-        title =
-            '正在同步相册与照片 ${progress.syncedCount} / ${progress.totalCount} 张';
+      } else if (isBackfilling && liveConnected) {
+        title = '正在整理相册与照片 ${progress.syncedCount} / ${progress.totalCount} 张';
         subtitle = progress.statusText.isNotEmpty
             ? progress.statusText
             : '端到端加密传输中，保持同一 Wi-Fi 即可';
       } else if (liveConnected) {
         title = '已连线 $partnerName';
-        subtitle = progress != null && progress.totalCount > 0
-            ? '已同步 ${progress.syncedCount} 张照片 · 双端实时保持最新'
-            : (pendingOps > 0
-                  ? '正在加密同步 $pendingOps 项变更'
-                  : '局域网通道畅通 · 照片、红心与留言自动同步');
+        subtitle = pendingOps > 0
+            ? '有 $pendingOps 项待同步'
+            : '局域网通道已连接 · 照片、红心与留言可自动同步';
       } else if (widget.store.space.transportKind == SyncTransportKind.webdav) {
         title = '网盘加密同步已就绪';
         subtitle = pendingOps > 0 ? '待同步 $pendingOps 项，点击立即同步' : '已配置加密网盘异地互传';

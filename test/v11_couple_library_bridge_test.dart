@@ -1,3 +1,5 @@
+import 'dart:async';
+
 import 'package:couple_photo_prototype/models/album_model.dart';
 import 'package:couple_photo_prototype/models/couple_space_model.dart';
 import 'package:couple_photo_prototype/models/voice_note_model.dart';
@@ -11,6 +13,13 @@ import 'package:couple_photo_prototype/services/sync/couple_sync_merge_engine.da
 import 'package:couple_photo_prototype/services/sync/couple_sync_protocol.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
+
+class _CloudLikeTransport extends MockDualDeviceTransport {
+  _CloudLikeTransport({required super.hub, required super.deviceId});
+
+  @override
+  SyncTransportKind get kind => SyncTransportKind.cloud;
+}
 
 class _TestClock {
   _TestClock(this.nowMs);
@@ -635,6 +644,325 @@ void main() {
       expect(rolledBack.photos.map((p) => p.id).toList(), equals(<String>['p1', 'p2']));
       expect(rolledBack.coverPhotoId, 'p1');
     });
+  });
+
+  test(
+    'in-flight and queued old space work cannot enter a new space',
+    () async {
+      final pair = await _createPairedBridgeNodes();
+      final alice = pair.alice;
+      final transport = _CloudLikeTransport(
+        hub: pair.hub,
+        deviceId: 'cloud_alice',
+      );
+      await alice.space.connectTransport(transport);
+      final readStarted = Completer<void>();
+      final releaseRead = Completer<void>();
+      final encryptedSpaces = <String>[];
+      const syncChannel = MethodChannel('couple_photo_prototype/couple_sync');
+      TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger
+          .setMockMethodCallHandler(syncChannel, (call) async {
+            if (call.method == 'buildSyncMediaBytes') {
+              if (!readStarted.isCompleted) readStarted.complete();
+              await releaseRead.future;
+              return <String, Object?>{
+                'ok': true,
+                'bytes': Uint8List.fromList([1, 2, 3]),
+              };
+            }
+            if (call.method == 'encryptChunk') {
+              encryptedSpaces.add((call.arguments as Map)['spaceId'] as String);
+              return <String, Object?>{'chunk': Uint8List(32)};
+            }
+            throw MissingPluginException();
+          });
+      addTearDown(() {
+        if (!releaseRead.isCompleted) releaseRead.complete();
+        TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger
+            .setMockMethodCallHandler(syncChannel, null);
+      });
+      final oldAlbum = alice.library.createAlbum(
+        title: 'Old private album',
+        initialPhotos: [
+          _makePhoto('blocked_old_photo', assetPath: '/private/old.jpg'),
+        ],
+      );
+      await readStarted.future.timeout(const Duration(seconds: 5));
+      final queuedAlbum = alice.library.createAlbum(title: 'Queued old album');
+      await alice.space.gracefulUnbind();
+      final invite = await alice.space.createWaxPairingInvite(
+        customSpaceId: 'new_space',
+      );
+      final charlie = CoupleSpaceStore(
+        initialMemberId: 'charlie',
+        nowMsProvider: pair.clock.call,
+      );
+      await charlie.acceptWaxPairingInvite(invite);
+      alice.space.completePairingWithPartner(
+        partnerMemberId: charlie.myMemberId,
+        partnerDisplayName: 'Charlie',
+        partnerDeviceId: charlie.myDeviceId,
+        partnerPublicKeyB64: charlie.myPublicKeyB64,
+      );
+      releaseRead.complete();
+      await alice.bridge.flushPendingBridgeTasks();
+      expect(encryptedSpaces, isNot(contains('new_space')));
+      expect(
+        alice.space.mergeEngine.albums.containsKey(queuedAlbum.albumId),
+        isFalse,
+      );
+      expect(
+        alice.space.mergeEngine.photos.containsKey('blocked_old_photo'),
+        isFalse,
+      );
+      expect(
+        alice.bridge.layerForAlbum(oldAlbum.albumId),
+        SpaceIsolationLayer.personal,
+      );
+      charlie.dispose();
+      await pair.alice.dispose();
+      await pair.bob.dispose();
+    },
+  );
+
+  test(
+    'revoking sharing while queued prevents media and metadata sync',
+    () async {
+      final pair = await _createPairedBridgeNodes();
+      final alice = pair.alice;
+      final transport = _CloudLikeTransport(
+        hub: pair.hub,
+        deviceId: 'cloud_alice',
+      );
+      final queuedAlbum = alice.library.createAlbum(
+        title: 'Queued metadata',
+        initialPhotos: [_makePhoto('queued_caption', sha256: 'caption-sha')],
+      );
+      await alice.bridge.flushPendingBridgeTasks();
+      await alice.space.connectTransport(transport);
+      final readStarted = Completer<void>();
+      final releaseRead = Completer<void>();
+      final encryptedSpaces = <String>[];
+      const syncChannel = MethodChannel('couple_photo_prototype/couple_sync');
+      TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger
+          .setMockMethodCallHandler(syncChannel, (call) async {
+            if (call.method == 'buildSyncMediaBytes') {
+              if (!readStarted.isCompleted) readStarted.complete();
+              await releaseRead.future;
+              return <String, Object?>{
+                'ok': true,
+                'bytes': Uint8List.fromList([1, 2, 3]),
+              };
+            }
+            if (call.method == 'encryptChunk') {
+              encryptedSpaces.add((call.arguments as Map)['spaceId'] as String);
+              return <String, Object?>{'chunk': Uint8List(32)};
+            }
+            throw MissingPluginException();
+          });
+      addTearDown(() {
+        if (!releaseRead.isCompleted) releaseRead.complete();
+        TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger
+            .setMockMethodCallHandler(syncChannel, null);
+      });
+      final oldAlbum = alice.library.createAlbum(
+        title: 'Old private album',
+        initialPhotos: [
+          _makePhoto('blocked_old_photo', assetPath: '/private/old.jpg'),
+        ],
+      );
+      await readStarted.future.timeout(const Duration(seconds: 5));
+      alice.library.updatePhotoMeta(
+        albumId: queuedAlbum.albumId,
+        photoId: 'queued_caption',
+        caption: 'Must stay local',
+      );
+      await alice.bridge.setAlbumIsolation(
+        albumId: queuedAlbum.albumId,
+        layer: SpaceIsolationLayer.personal,
+      );
+      await alice.bridge.setAlbumIsolation(
+        albumId: oldAlbum.albumId,
+        layer: SpaceIsolationLayer.personal,
+      );
+      final outboundBeforeRelease = alice.bridge.outboundMutationCount;
+      releaseRead.complete();
+      await alice.bridge.flushPendingBridgeTasks();
+      expect(encryptedSpaces, isEmpty);
+      expect(alice.bridge.outboundMutationCount, outboundBeforeRelease);
+      expect(
+        alice.space.mergeEngine.photos.containsKey('blocked_old_photo'),
+        isFalse,
+      );
+      await pair.alice.dispose();
+      await pair.bob.dispose();
+    },
+  );
+
+  test('preserves queued whispers when only the transport changes', () async {
+    final pair = await _createPairedBridgeNodes();
+    final alice = pair.alice;
+    final album = alice.library.createAlbum(
+      title: 'Shared album',
+      initialPhotos: [_makePhoto('shared_note', sha256: 'note-sha')],
+    );
+    await alice.bridge.flushPendingBridgeTasks();
+    final old = _CloudLikeTransport(hub: pair.hub, deviceId: 'old_cloud');
+    await alice.space.connectTransport(old);
+
+    final readStarted = Completer<void>();
+    final releaseRead = Completer<void>();
+    const channel = MethodChannel('couple_photo_prototype/couple_sync');
+    final messenger =
+        TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger;
+    messenger.setMockMethodCallHandler(channel, (call) async {
+      if (call.method != 'buildSyncMediaBytes') throw MissingPluginException();
+      if (!readStarted.isCompleted) readStarted.complete();
+      await releaseRead.future;
+      return <String, Object?>{'ok': false};
+    });
+    addTearDown(() {
+      if (!releaseRead.isCompleted) releaseRead.complete();
+      messenger.setMockMethodCallHandler(channel, null);
+    });
+    alice.library.createAlbum(
+      title: 'Busy upload',
+      initialPhotos: [_makePhoto('slow_photo', assetPath: '/test/slow.jpg')],
+    );
+    await readStarted.future.timeout(const Duration(seconds: 5));
+    final writing = alice.bridge.addWhisperAndSync(
+      albumId: album.albumId,
+      photoId: 'shared_note',
+      author: 'Alice',
+      text: 'Keep this note',
+    );
+    final replacement = MockDualDeviceTransport(
+      hub: pair.hub,
+      deviceId: alice.space.myDeviceId,
+    );
+    await alice.space.connectTransport(replacement);
+    releaseRead.complete();
+    await writing;
+    expect(
+      alice.space.mergeEngine.diaryEntriesForPhoto('shared_note'),
+      hasLength(1),
+    );
+    await pair.alice.dispose();
+    await pair.bob.dispose();
+  });
+
+  test(
+    'local unbind keeps old albums private through re-pair and restart',
+    () async {
+      final pair = await _createPairedBridgeNodes();
+      final alice = pair.alice;
+      final album = alice.library.createAlbum(
+        title: 'Old memories',
+        initialPhotos: <PhotoItem>[_makePhoto('old_photo')],
+      );
+      await alice.bridge.flushPendingBridgeTasks();
+      await alice.space.gracefulUnbind();
+      expect(
+        alice.bridge.layerForAlbum(album.albumId),
+        SpaceIsolationLayer.personal,
+      );
+
+      final snapshot = alice.space.exportPersistenceSnapshot();
+      final restored = CoupleSpaceStore(initialMemberId: 'member_alice');
+      restored.importPersistenceSnapshot(snapshot);
+      final restoredBridge = CoupleLibraryBridge(
+        libraryStore: alice.library,
+        coupleSpaceStore: restored,
+      );
+      final invite = await restored.createWaxPairingInvite(
+        customSpaceId: 'space_c',
+      );
+      final charlie = CoupleSpaceStore(initialMemberId: 'member_charlie');
+      await charlie.acceptWaxPairingInvite(invite);
+      restored.completePairingWithPartner(
+        partnerMemberId: charlie.myMemberId,
+        partnerDisplayName: 'Charlie',
+        partnerDeviceId: charlie.myDeviceId,
+        partnerPublicKeyB64: charlie.myPublicKeyB64,
+      );
+      await restoredBridge.triggerInitialBackfillIfNeeded(force: true);
+      expect(
+        restoredBridge.layerForAlbum(album.albumId),
+        SpaceIsolationLayer.personal,
+      );
+      expect(restored.mergeEngine.albums.containsKey(album.albumId), isFalse);
+      await restoredBridge.setAlbumIsolation(
+        albumId: album.albumId,
+        layer: SpaceIsolationLayer.shared,
+      );
+      expect(
+        restoredBridge.layerForAlbum(album.albumId),
+        SpaceIsolationLayer.shared,
+      );
+      expect(restored.mergeEngine.photos.containsKey('old_photo'), isTrue);
+      restoredBridge.dispose();
+      restored.dispose();
+      charlie.dispose();
+      await pair.alice.dispose();
+      await pair.bob.dispose();
+    },
+  );
+
+  test('legacy ambiguous personal albums stay private after re-pair', () async {
+    final pair = await _createPairedBridgeNodes();
+    final alice = pair.alice;
+    final album = alice.library.createAlbum(
+      title: 'Old memories',
+      initialPhotos: <PhotoItem>[_makePhoto('old_photo')],
+    );
+    await alice.bridge.flushPendingBridgeTasks();
+    await alice.space.gracefulUnbind();
+    expect(
+      alice.bridge.layerForAlbum(album.albumId),
+      SpaceIsolationLayer.personal,
+    );
+
+    final snapshot = alice.space.exportPersistenceSnapshot();
+    final bridgeState = snapshot['bridgeState'] as Map<String, dynamic>;
+    bridgeState.remove('explicitPersonalAlbumIds');
+    bridgeState.remove('unbindFrozenAlbumIds');
+    final restored = CoupleSpaceStore(initialMemberId: 'member_alice');
+    restored.importPersistenceSnapshot(snapshot);
+    final restoredBridge = CoupleLibraryBridge(
+      libraryStore: alice.library,
+      coupleSpaceStore: restored,
+    );
+    final invite = await restored.createWaxPairingInvite(
+      customSpaceId: 'space_c',
+    );
+    final charlie = CoupleSpaceStore(initialMemberId: 'member_charlie');
+    await charlie.acceptWaxPairingInvite(invite);
+    restored.completePairingWithPartner(
+      partnerMemberId: charlie.myMemberId,
+      partnerDisplayName: 'Charlie',
+      partnerDeviceId: charlie.myDeviceId,
+      partnerPublicKeyB64: charlie.myPublicKeyB64,
+    );
+    await restoredBridge.triggerInitialBackfillIfNeeded(force: true);
+    expect(
+      restoredBridge.layerForAlbum(album.albumId),
+      SpaceIsolationLayer.personal,
+    );
+    expect(restored.mergeEngine.albums.containsKey(album.albumId), isFalse);
+    await restoredBridge.setAlbumIsolation(
+      albumId: album.albumId,
+      layer: SpaceIsolationLayer.shared,
+    );
+    expect(
+      restoredBridge.layerForAlbum(album.albumId),
+      SpaceIsolationLayer.shared,
+    );
+    expect(restored.mergeEngine.photos.containsKey('old_photo'), isTrue);
+    restoredBridge.dispose();
+    restored.dispose();
+    charlie.dispose();
+    await pair.alice.dispose();
+    await pair.bob.dispose();
   });
 
   group('6. 单方面解绑全链路桥接：原共管相册温和转为本地纪念册且全副本零丢失', () {

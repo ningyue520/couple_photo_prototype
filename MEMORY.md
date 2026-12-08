@@ -13,3 +13,5 @@
 - In editorial albums, the viewer can swipe to a photo whose source card is outside the scroll cache. Preserve the zoom route's fallback when the source rectangle is unavailable.
 - Android import progress channels stay open after an operation. Preserve cancellation through stream transforms, and record the original selection count before starting file copies so recovery can distinguish interrupted items from completed failures.
 - Persist interaction cleanup with the album deletion. Acknowledge it only after saving the interaction snapshot, and defer cleanup while another photo still references the same private path.
+
+- Keep former shared albums private after unbinding and require explicit per-album sharing in the next relationship. Queued edits are scoped to their original space, while network work must also revalidate its transport and relevant album visibility. Report local preparation separately from remote delivery.

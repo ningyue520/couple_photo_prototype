@@ -51,6 +51,27 @@ const MethodChannel _vaultChannel = MethodChannel(
 const Size _kPhoneSize = Size(390, 844);
 const Size _kTabletLandscapeSize = Size(1280, 800);
 
+class _ListenerFailureStore extends CoupleSpaceStore {
+  _ListenerFailureStore({
+    required super.initialMemberId,
+    required super.initialDeviceId,
+    required super.initialDisplayName,
+    required super.initialDeviceName,
+    required super.nowMsProvider,
+  });
+
+  bool failListener = false;
+
+  @override
+  Future<bool> ensureLanListeningOrRescan() => failListener
+      ? Future<bool>.value(false)
+      : super.ensureLanListeningOrRescan();
+
+  @override
+  String? get lastTransportDiagnosticMessage =>
+      failListener ? '本机监听测试失败' : super.lastTransportDiagnosticMessage;
+}
+
 AdaptivePhotoTheme _makeTheme([
   GalleryThemeId id = GalleryThemeId.warmPaper,
 ]) => AdaptivePhotoTheme.fromGalleryTheme(
@@ -230,7 +251,7 @@ void main() {
       tester,
     ) async {
       final nowMs = 1765000000000;
-      final store = CoupleSpaceStore(
+      final store = _ListenerFailureStore(
         initialMemberId: 'mem_lin',
         initialDeviceId: 'dev_lin_phone',
         initialDisplayName: '林深',
@@ -335,6 +356,23 @@ void main() {
       );
       expect(store.space.safetyEmblems, partnerStore.space.safetyEmblems);
       expect(store.space.safetyVerified, isFalse);
+      expect(store.hasLiveConnectedPeer, isFalse);
+      expect(find.text('已与 阿柠 配对'), findsOneWidget);
+      expect(find.text('已与 阿柠 连线'), findsNothing);
+      expect(
+        find.byWidgetPredicate(
+          (widget) =>
+              widget is Semantics &&
+              widget.properties.label == '第 2 步：连线自动同步，等待连线',
+        ),
+        findsOneWidget,
+      );
+      store.failListener = true;
+      await tester.tap(find.byKey(const Key('hub_trigger_backfill_btn')));
+      await tester.pump();
+      expect(find.text('本机监听测试失败'), findsNWidgets(3));
+      GlassToast.dismiss();
+      store.failListener = false;
 
       // 展开二级「隐私与加密验证」核验 4 枚安全纹章并长按火漆章满 0.8s 落印
       final privacyToggle = find.byKey(const Key('hub_privacy_verify_toggle'));

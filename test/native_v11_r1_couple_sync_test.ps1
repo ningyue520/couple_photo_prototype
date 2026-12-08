@@ -1,4 +1,4 @@
-$ErrorActionPreference = 'Stop'
+﻿$ErrorActionPreference = 'Stop'
 $root = Split-Path -Parent $PSScriptRoot
 $kotlinDir = Join-Path $root 'android/app/src/main/kotlin/com/withyou/couple_photo_prototype'
 
@@ -1841,6 +1841,59 @@ fun main() {
                 plain410AfterWipe,
             "oldFmt=$isOldFormat, upgraded=$bothUpgradedToIsolated, plainRemoved=$plainKeyRemoved, seedGone=$oldSeedGone, l410=$legacy410AfterWipe, p410=$plain410AfterWipe",
         )
+    }
+
+    run {
+        val ctrl = CoupleSyncChannelController(Context(File(sandbox, "listener_owner").apply { mkdirs() }))
+        val config = mapOf("localPeerId" to "owner_test", "advertiseNsd" to false, "startDiscovery" to false)
+        try {
+            val oldStart = callMethod(ctrl, "startLanDiscoveryAndServer", config + ("listenerOwner" to "temporary"))
+            val newStart = callMethod(ctrl, "startLanDiscoveryAndServer", config + ("listenerOwner" to "paired"))
+            val staleStop = callMethod(ctrl, "stopLanService", mapOf("listenerOwner" to "temporary"))
+            val afterStaleStop = callMethod(ctrl, "getLanStatus").value as? Map<*, *>
+            val liveStop = callMethod(ctrl, "stopLanService", mapOf("listenerOwner" to "paired"))
+            val afterLiveStop = callMethod(ctrl, "getLanStatus").value as? Map<*, *>
+            check(
+                "A temporary transport cannot stop the paired LAN listener",
+                oldStart.errCode == null && newStart.errCode == null &&
+                    staleStop.errCode == null && afterStaleStop?.get("running") == true &&
+                    liveStop.errCode == null && afterLiveStop?.get("running") == false,
+                "running after stale stop: $afterStaleStop, after owner stop: $afterLiveStop",
+            )
+        } finally {
+            ctrl.dispose()
+        }
+    }
+
+    run {
+        val ctrl = CoupleSyncChannelController(Context(File(sandbox, "listener_background").apply { mkdirs() }))
+        val config = mapOf("localPeerId" to "background_test", "advertiseNsd" to false, "startDiscovery" to false)
+        val controlBlocked = CountDownLatch(1)
+        val releaseControl = CountDownLatch(1)
+        try {
+            val executorField = CoupleSyncChannelController::class.java.getDeclaredField("lanControlExecutor")
+                .apply { isAccessible = true }
+            val executor = executorField.get(ctrl) as java.util.concurrent.ExecutorService
+            executor.execute {
+                controlBlocked.countDown()
+                releaseControl.await(5, TimeUnit.SECONDS)
+            }
+            val entered = controlBlocked.await(2, TimeUnit.SECONDS)
+            ctrl.onHostBackgrounded()
+            val blocked = callMethod(ctrl, "startLanDiscoveryAndServer", config)
+            ctrl.onHostForegrounded()
+            val resumed = callMethod(ctrl, "startLanDiscoveryAndServer", config)
+            releaseControl.countDown()
+            val afterQueuedStop = callMethod(ctrl, "getLanStatus").value as? Map<*, *>
+            check(
+                "A delayed background stop cannot shut down a resumed listener",
+                entered && blocked.errCode != null && resumed.errCode == null && afterQueuedStop?.get("running") == true,
+                "entered=$entered, blocked=${blocked.errCode}, resumed=${resumed.errCode}, status=$afterQueuedStop",
+            )
+        } finally {
+            releaseControl.countDown()
+            ctrl.dispose()
+        }
     }
 
     println("ALL $passed V11.8 ROUND-1/2/3 COUPLE SYNC NATIVE TESTS PASSED")

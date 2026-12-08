@@ -815,7 +815,22 @@ class _CoupleSpaceHubPageState extends State<CoupleSpaceHubPage>
     setState(() => _syncingBackfill = true);
     try {
       if (!widget.store.hasLiveConnectedPeer) {
-        await widget.store.ensureLanListeningOrRescan();
+        final ready = await widget.store.ensureLanListeningOrRescan();
+        if (!mounted) return;
+        if (!ready &&
+            (widget.store.space.transportKind == SyncTransportKind.none ||
+                widget.store.space.transportKind == SyncTransportKind.lan)) {
+          final diagnostic = widget.store.lastTransportDiagnosticMessage;
+          GlassToast.show(
+            context,
+            diagnostic != null && diagnostic.isNotEmpty
+                ? diagnostic
+                : '本机局域网监听启动失败，请检查 Wi-Fi 或热点后重试',
+            theme: widget.theme,
+            icon: Icons.wifi_off_rounded,
+          );
+          return;
+        }
       }
       if (widget.coupleLibraryBridge != null) {
         await widget.coupleLibraryBridge!.triggerInitialBackfillIfNeeded();
@@ -824,14 +839,20 @@ class _CoupleSpaceHubPageState extends State<CoupleSpaceHubPage>
       }
       final summary = await widget.store.syncNow();
       if (!mounted) return;
-      final bool isLive =
-          widget.store.hasLiveConnectedPeer ||
-          (summary.executed && summary.pushedOpCount > 0);
       final int pending = widget.store.pendingOfflineOpCount;
+      final bool synced =
+          summary.completedWithoutErrors &&
+          pending == 0 &&
+          (widget.store.hasLiveConnectedPeer || summary.pushedOpCount > 0);
       GlassToast.show(
         context,
-        isLive
-            ? '已完成双向加密同步'
+        synced
+            ? '本轮同步完成：推送 ${summary.pushedOpCount} 项 · 合入 ${summary.appliedRemoteOpCount} 项'
+            : summary.errorMessage != null ||
+                  (summary.skippedReason != null &&
+                      widget.store.hasLiveConnectedPeer) ||
+                  summary.blockedSecurityOpCount > 0
+            ? '同步暂未完成，请稍后重试'
             : (pending > 0
                   ? '已整理 $pending 项待同步，已保持局域网与热点自动搜寻'
                   : '正在搜寻同局域网或热点下的伴侣设备'),
@@ -2172,9 +2193,9 @@ class _CoupleSpaceHubPageState extends State<CoupleSpaceHubPage>
         });
         GlassToast.show(
           context,
-          viaLanAuto
+          widget.store.hasLiveConnectedPeer
               ? '已与「$partnerDisplay」连线成功，正在自动同步相册与照片'
-              : '已与「$partnerDisplay」配对成功，正在自动同步相册与照片',
+              : '已与「$partnerDisplay」配对成功，等待连线后同步',
           theme: widget.theme,
           icon: Icons.favorite_rounded,
         );
@@ -4022,7 +4043,9 @@ class _CoupleSpaceHubPageState extends State<CoupleSpaceHubPage>
                   crossAxisAlignment: CrossAxisAlignment.start,
                   children: <Widget>[
                     Text(
-                      space.isPaired ? '已与 $partnerName 连线' : '和另一半一步连线',
+                      space.isPaired
+                          ? '已与 $partnerName ${widget.store.hasLiveConnectedPeer ? '连线' : '配对'}'
+                          : '和另一半一步连线',
                       maxLines: 1,
                       overflow: TextOverflow.ellipsis,
                       style: ThemeTypography.sectionHeadingStyle(
@@ -4076,13 +4099,17 @@ class _CoupleSpaceHubPageState extends State<CoupleSpaceHubPage>
         return Row(
           children: List<Widget>.generate(2, (index) {
             final number = index + 1;
-            final done = isPaired || number < stageIndex;
-            final active = !isPaired && number == stageIndex;
+            final done = number < stageIndex;
+            final active = number == stageIndex;
+            final status = done
+                ? '，已完成'
+                : isPaired && number == 2
+                ? (widget.store.hasLiveConnectedPeer ? '，已连线，等待同步' : '，等待连线')
+                : (active ? '，进行中' : '');
             return Expanded(
               child: Semantics(
                 selected: active || (isPaired && number == 2),
-                label:
-                    '第 $number 步：${labels[index]}${done ? '，已完成' : (active ? '，进行中' : '')}',
+                label: '第 $number 步：${labels[index]}$status',
                 child: Row(
                   children: <Widget>[
                     Container(
@@ -5433,11 +5460,11 @@ class _CoupleSpaceHubPageState extends State<CoupleSpaceHubPage>
               (progress.totalCount > 0 &&
                   progress.syncedCount < progress.totalCount));
       final String headline;
-      if (isBackfilling) {
+      if (isBackfilling && liveConnected) {
         headline =
-            '正在同步相册与照片 ${progress.syncedCount} / ${progress.totalCount} 张';
-      } else if (progress != null && progress.totalCount > 0) {
-        headline = '已同步 ${progress.syncedCount} 张照片 · 双端保持最新';
+            '正在整理相册与照片 ${progress.syncedCount} / ${progress.totalCount} 张';
+      } else if (liveConnected && pendingOps > 0) {
+        headline = '已连线 $partnerName · $pendingOps 项待同步';
       } else if (liveConnected) {
         headline = '已连线 $partnerName · 相册与照片自动加密同步';
       } else if (pendingOps > 0) {
@@ -5446,7 +5473,8 @@ class _CoupleSpaceHubPageState extends State<CoupleSpaceHubPage>
         headline = '已配对 $partnerName · 连上同一 Wi-Fi 自动同步';
       }
       final String? diagnostic = widget.store.lastTransportDiagnosticMessage;
-      final String subline = isBackfilling && progress.statusText.isNotEmpty
+      final String subline =
+          isBackfilling && liveConnected && progress.statusText.isNotEmpty
           ? progress.statusText
           : (liveConnected
                 ? '当前局域网实时通道已畅通'
@@ -5458,7 +5486,7 @@ class _CoupleSpaceHubPageState extends State<CoupleSpaceHubPage>
         key: const Key('hub_live_sync_progress_card'),
         padding: const EdgeInsets.all(14),
         decoration: BoxDecoration(
-          color: (liveConnected || isBackfilling)
+          color: liveConnected
               ? widget.theme.successColor.withValues(alpha: 0.09)
               : widget.theme.surfaceSecondary.withValues(alpha: 0.45),
           borderRadius: BorderRadius.circular(16),

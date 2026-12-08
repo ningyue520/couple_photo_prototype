@@ -584,6 +584,12 @@ class CoupleSyncRunSummary {
   final int blockedSecurityOpCount;
   final String? skippedReason;
   final String? errorMessage;
+
+  bool get completedWithoutErrors =>
+      executed &&
+      skippedReason == null &&
+      errorMessage == null &&
+      blockedSecurityOpCount == 0;
 }
 
 /// 远端同步操作合入本地合并引擎后的观察回调（供 `CoupleLibraryBridge` 增量回放）。
@@ -2505,21 +2511,23 @@ class CoupleSpaceStore extends ChangeNotifier {
       return false;
     }
     if (t is LanRealtimeTransport && !t.hasConnectedPeer) {
-      if (!t.isServerRunning) {
-        final savedHost = (_savedTransportMeta['lanHost'] as String?)?.trim();
-        final savedPort = (_savedTransportMeta['lanPort'] as num?)?.toInt();
-        final savedCandidates = _extractSavedLanCandidateHosts(
-          _savedTransportMeta,
-        );
-        return autoConnectLanAfterPairing(
-          peerHost: savedHost,
-          peerPort: savedPort,
-          candidateHosts: savedCandidates,
-          existingTransport: t,
-        );
+      final spaceId = _space.spaceId;
+      if (t.isServerRunning) {
+        await t.refreshDiscoveredPeers(triggerRescan: true);
+        if (_disposed ||
+            !isPaired ||
+            _space.spaceId != spaceId ||
+            !identical(_transport, t)) {
+          return false;
+        }
+        if (t.hasConnectedPeer || t.isServerRunning) return true;
       }
-      await t.refreshDiscoveredPeers(triggerRescan: true);
-      return t.hasConnectedPeer || t.isServerRunning;
+      return autoConnectLanAfterPairing(
+        peerHost: (_savedTransportMeta['lanHost'] as String?)?.trim(),
+        peerPort: (_savedTransportMeta['lanPort'] as num?)?.toInt(),
+        candidateHosts: _extractSavedLanCandidateHosts(_savedTransportMeta),
+        existingTransport: t,
+      );
     }
     return t.connectionState.isReadyForTransfer;
   }
@@ -5206,7 +5214,7 @@ class CoupleSpaceStore extends ChangeNotifier {
     });
 
     _envelopeSub = transport.inboundEnvelopes.listen((envelope) {
-      unawaited(_handleInboundEnvelope(envelope, fromOfflinePull: false));
+      unawaited(_handleInboundEnvelope(envelope, transport: transport));
     });
 
     final authCoViewStream = transport.authenticatedInboundCoViewSignalsOrNull;
@@ -5543,6 +5551,12 @@ class CoupleSpaceStore extends ChangeNotifier {
     _notify();
   }
 
+  bool _isCurrentSyncContext(String spaceId, CoupleSyncTransport transport) =>
+      !_disposed &&
+      isPaired &&
+      _space.spaceId == spaceId &&
+      identical(_transport, transport);
+
   /// 执行一次完整增量双向同步（先冲刷离线队列，再按游标拉取对端密文并合并）。
   ///
   /// 单人未配对态直接 0 外联短路返回。
@@ -5564,6 +5578,20 @@ class CoupleSpaceStore extends ChangeNotifier {
       );
     }
 
+    final spaceId = _space.spaceId;
+    CoupleSyncRunSummary interrupted() {
+      if (_space.partnerUnboundNotice?.spaceId == spaceId) {
+        return const CoupleSyncRunSummary(
+          executed: true,
+          skippedReason: 'partner_unbound',
+        );
+      }
+      return const CoupleSyncRunSummary(
+        executed: false,
+        skippedReason: 'sync_context_changed',
+      );
+    }
+
     var pushedOps = 0;
     var pulledEnvelopes = 0;
     var appliedRemote = 0;
@@ -5575,6 +5603,7 @@ class CoupleSpaceStore extends ChangeNotifier {
 
     // 1. 串行防重入冲刷待发离线队列（显式 syncNow 跳过退避冷却，按分批 sentOpIds 精准清除落盘）。
     final flushSummary = await _flushOutboundSerialized(ignoreBackoff: true);
+    if (!_isCurrentSyncContext(spaceId, transport)) return interrupted();
     pushedOps += flushSummary.pushed;
     blockedSecurity += flushSummary.blocked;
     if (flushSummary.error != null) {
@@ -5597,11 +5626,12 @@ class CoupleSpaceStore extends ChangeNotifier {
         sinceCursor: _lastPullCursorsByTransport[cursorBucketKey],
         limit: 100,
       );
+      if (!_isCurrentSyncContext(spaceId, transport)) return interrupted();
       if (!pullRes.isOk) {
         if (_isSpaceUnboundErrorCode(pullRes.errorCode)) {
           await _handleRemoteUnbindSignal(
             RemoteUnbindSignal(
-              spaceId: _space.spaceId,
+              spaceId: spaceId,
               unboundAtMs: _nowMsProvider(),
               viaOfflineTombstone: true,
               statusCode: RemoteUnbindSignal.httpStatusGone,
@@ -5647,7 +5677,14 @@ class CoupleSpaceStore extends ChangeNotifier {
       var batchAuthFailed = false;
       for (final env in pullRes.envelopes) {
         pulledEnvelopes += 1;
-        final stats = await _handleInboundEnvelope(env, fromOfflinePull: true);
+        final stats = await _handleInboundEnvelope(
+          env,
+          transport: transport,
+          fromOfflinePull: true,
+        );
+        if (!_isCurrentSyncContext(spaceId, transport)) {
+          return interrupted();
+        }
         appliedRemote += stats.applied;
         blockedSecurity += stats.blocked;
         if (stats.authFailed) {
@@ -7517,7 +7554,13 @@ class CoupleSpaceStore extends ChangeNotifier {
 
     final inFlight = _outboundFlushInFlight;
     if (inFlight != null) {
+      final spaceId = _space.spaceId;
+      final originalTransport = _transport;
       return inFlight.then((prevResult) {
+        if (originalTransport == null ||
+            !_isCurrentSyncContext(spaceId, originalTransport)) {
+          return (pushed: 0, blocked: 0, error: 'sync_context_changed');
+        }
         final transport = _transport;
         final canTransferNow =
             isPaired &&
@@ -7571,6 +7614,7 @@ class CoupleSpaceStore extends ChangeNotifier {
 
   Future<({int pushed, int blocked, String? error})>
   _runOutboundFlushLoop() async {
+    final spaceId = _space.spaceId;
     var totalPushed = 0;
     var totalBlocked = 0;
 
@@ -7666,17 +7710,47 @@ class CoupleSpaceStore extends ChangeNotifier {
       try {
         envelope = await _sealEnvelope(batch);
       } on SyncEnvelopeAuthException catch (e) {
+        if (!_isCurrentSyncContext(spaceId, transport)) {
+          return (
+            pushed: totalPushed,
+            blocked: totalBlocked,
+            error: 'sync_context_changed',
+          );
+        }
         _recordOutboundFlushFailure();
         _setAttention('出站加密失败：${e.message}');
         return (pushed: totalPushed, blocked: totalBlocked, error: e.message);
       }
 
+      if (!_isCurrentSyncContext(spaceId, transport)) {
+        return (
+          pushed: totalPushed,
+          blocked: totalBlocked,
+          error: 'sync_context_changed',
+        );
+      }
+      // A queued operation can be withdrawn while the envelope is sealing.
+      if (batch.any(
+        (op) => !SyncSecurityGuard.canDeliverToPartner(
+          op,
+          albumMetas: _mergeEngine.albums,
+        ),
+      )) {
+        continue;
+      }
       final pushRes = await transport.pushEnvelopes(<SyncEnvelopeV1>[envelope]);
+      if (!_isCurrentSyncContext(spaceId, transport)) {
+        return (
+          pushed: totalPushed,
+          blocked: totalBlocked,
+          error: 'sync_context_changed',
+        );
+      }
       if (!pushRes.accepted) {
         if (_isSpaceUnboundErrorCode(pushRes.errorCode)) {
           await _handleRemoteUnbindSignal(
             RemoteUnbindSignal(
-              spaceId: _space.spaceId,
+              spaceId: spaceId,
               unboundAtMs: _nowMsProvider(),
               viaOfflineTombstone: true,
               statusCode: RemoteUnbindSignal.httpStatusGone,
@@ -7718,9 +7792,10 @@ class CoupleSpaceStore extends ChangeNotifier {
 
   Future<({int applied, int blocked, bool authFailed})> _handleInboundEnvelope(
     SyncEnvelopeV1 envelope, {
+    required CoupleSyncTransport transport,
     bool fromOfflinePull = false,
   }) async {
-    if (!isPaired || envelope.spaceId != _space.spaceId) {
+    if (!_isCurrentSyncContext(envelope.spaceId, transport)) {
       return (applied: 0, blocked: 0, authFailed: false);
     }
     if (envelope.senderDeviceId == _myDeviceId) {
@@ -7765,8 +7840,15 @@ class CoupleSpaceStore extends ChangeNotifier {
     try {
       ops = await _openEnvelope(envelope);
     } on SyncEnvelopeAuthException catch (e) {
+      if (!_isCurrentSyncContext(envelope.spaceId, transport)) {
+        return (applied: 0, blocked: 0, authFailed: false);
+      }
       _setAttention('收到无法通过 E2EE 验签的同步包：${e.message}');
       return (applied: 0, blocked: 1, authFailed: true);
+    }
+
+    if (!_isCurrentSyncContext(envelope.spaceId, transport)) {
+      return (applied: 0, blocked: 0, authFailed: false);
     }
 
     var applied = 0;

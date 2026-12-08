@@ -346,8 +346,8 @@ void main() {
     });
   });
 
-  group('R1-P0-2 解绑后重配新空间自动恢复共享层 + 保护显式私享相册', () {
-    test('伴侣解绑冻结原共管相册，重配新空间自动解冻共享并触发首同步，用户主动私享册严守隔离', () async {
+  group('R1-P0-2 retained albums remain private after re-pair', () {
+    test('retained albums require explicit sharing after re-pair', () async {
       final clock = _ManualClock();
       final pair = await _createPairedStores(clock);
       addTearDown(pair.alice.dispose);
@@ -388,7 +388,7 @@ void main() {
         SpaceIsolationLayer.personal,
       );
 
-      // Bob 与新伴侣 Charlie 配对进入新空间 -> sharedAlbumId 自动恢复为 shared，privateAlbumId 仍为 personal！
+      // Re-pairing does not grant access to albums from the former space.
       final charlie = CoupleSpaceStore(
         initialMemberId: 'mem_charlie',
         initialDeviceId: 'dev_charlie_phone',
@@ -401,19 +401,28 @@ void main() {
       await Future<void>.delayed(const Duration(milliseconds: 80));
 
       expect(pair.bob.isPaired, isTrue);
-      expect(bobBridge.layerForAlbum(sharedAlbumId), SpaceIsolationLayer.shared);
+      expect(
+        bobBridge.layerForAlbum(sharedAlbumId),
+        SpaceIsolationLayer.personal,
+      );
       expect(
         bobBridge.layerForAlbum(privateAlbumId),
         SpaceIsolationLayer.personal,
       );
       expect(
         pair.bob.mergeEngine.photos.values.any((p) => p.photoId == 'ph_1'),
-        isTrue,
+        isFalse,
       );
       expect(
         pair.bob.mergeEngine.photos.values.any((p) => p.photoId == 'ph_2'),
         isFalse,
       );
+      await bobBridge.setAlbumIsolation(
+        albumId: sharedAlbumId,
+        layer: SpaceIsolationLayer.shared,
+      );
+      expect(pair.bob.mergeEngine.photos.containsKey('ph_1'), isTrue);
+      expect(pair.bob.mergeEngine.photos.containsKey('ph_2'), isFalse);
     });
   });
 

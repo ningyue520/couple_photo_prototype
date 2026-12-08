@@ -1047,6 +1047,8 @@ class LanRealtimeTransport
   bool _connected = false;
   bool _serverRunning = false;
   bool _disposed = false;
+  bool _disposing = false;
+  int _connectionGeneration = 0;
   int _boundPort = 0;
   String? _boundHost;
   String? _boundPairingToken;
@@ -1455,10 +1457,16 @@ class LanRealtimeTransport
     });
   }
 
-  Future<void> _stopNativeLanServiceWithTimeout() async {
+  static int _listenerSequence = 0;
+  String? _nativeListenerOwner;
+
+  Future<void> _stopNativeLanServiceWithTimeout(String? listenerOwner) async {
+    if (listenerOwner == null) return;
     try {
       await _channel
-          .invokeMethod<Object?>('stopLanService')
+          .invokeMethod<Object?>('stopLanService', <String, Object?>{
+            'listenerOwner': listenerOwner,
+          })
           .timeout(stopLanServiceTimeout);
     } on TimeoutException {
       // 超时不挂死断开/解绑收口流程
@@ -1473,13 +1481,15 @@ class LanRealtimeTransport
     _cancelAllPeerReconnectTimers();
     _connected = false;
     _clearAllConnectedPeers();
-    await _detachNativeEventChannelSafely();
+    final listenerOwner = _nativeListenerOwner;
+    _nativeListenerOwner = null;
     if (_serverRunning) {
       _serverRunning = false;
       _boundPairingToken = null;
       _boundPort = 0;
-      await _stopNativeLanServiceWithTimeout();
     }
+    await _detachNativeEventChannelSafely();
+    await _stopNativeLanServiceWithTimeout(listenerOwner);
   }
 
   /// 查询本机真实局域网私网 IP 与已绑定端口（绝不唤醒网络监听）。
@@ -1775,7 +1785,7 @@ class LanRealtimeTransport
 
   @override
   Future<bool> connect(SyncTransportConfig config) async {
-    if (_disposed) return false;
+    if (_disposed || _disposing) return false;
 
     if (!LanAddressGuard.isSafeIdentifier(config.spaceId) ||
         !LanAddressGuard.isSafeIdentifier(config.memberId) ||
@@ -1811,6 +1821,8 @@ class LanRealtimeTransport
       return false;
     }
 
+    final generation = ++_connectionGeneration;
+    bool isCurrent() => generation == _connectionGeneration;
     final previousSpaceId = _config?.spaceId;
     if (previousSpaceId != null && previousSpaceId != config.spaceId) {
       _resetSpaceScopedState();
@@ -1835,16 +1847,19 @@ class LanRealtimeTransport
       // 确认插件在线后，严格通过进程级单路由转发器串行挂载原生 EventChannel 再启动服务端与发现，消除多实例互相踩踏 onCancel 竞态。
       if (listenNativeEventChannel && !_isEventChannelAttached) {
         if (eventStreamOverride != null) {
-          await _attachNativeEventChannel();
+          await _attachNativeEventChannel(generation);
         } else {
           final preflight = await _channel.invokeMapMethod<Object?, Object?>(
             'getLocalLanAddress',
           );
+          if (!isCurrent()) return false;
           _ingestLocalNetworkDiagnosticsFromMap(preflight);
           nativeRunningHint = _extractNativeRunningFlag(preflight);
-          await _attachNativeEventChannel();
+          await _attachNativeEventChannel(generation);
         }
       }
+
+      if (!isCurrent()) return false;
 
       // R1-P0-04：复用运行中服务端前必须先核实原生真实 running 状态，防止后台杀服后假阳性跳过起服。
       if (canReuseRunningServer) {
@@ -1854,6 +1869,7 @@ class LanRealtimeTransport
             final statusRaw = await _channel.invokeMapMethod<Object?, Object?>(
               'listDiscoveredPeers',
             );
+            if (!isCurrent()) return false;
             _ingestLocalNetworkDiagnosticsFromMap(statusRaw);
             verifiedRunning = _extractNativeRunningFlag(statusRaw);
           } on MissingPluginException {
@@ -1862,6 +1878,7 @@ class LanRealtimeTransport
             verifiedRunning = false;
           }
         }
+        if (!isCurrent()) return false;
         if (verifiedRunning == false) {
           _applyNativeServerStopped();
           canReuseRunningServer = false;
@@ -1875,6 +1892,8 @@ class LanRealtimeTransport
             (preferredLocalPort >= 1024 && preferredLocalPort <= 65535)
             ? preferredLocalPort
             : 0;
+        final listenerOwner =
+            '${DateTime.now().microsecondsSinceEpoch}_${++_listenerSequence}';
         final serverRaw = await _channel.invokeMapMethod<Object?, Object?>(
           'startLanDiscoveryAndServer',
           <String, Object?>{
@@ -1886,10 +1905,16 @@ class LanRealtimeTransport
             'serviceType': serviceType,
             'preferredPort': safePreferredPort,
             'advertiseNsd': true,
+            'listenerOwner': listenerOwner,
             'pairingToken': ?pairingToken,
           },
         );
         final started = _lanBool(serverRaw?['ok'], fallback: serverRaw != null);
+        if (!isCurrent()) {
+          // The native start may still finish after this transport is closed.
+          if (started) await _stopNativeLanServiceWithTimeout(listenerOwner);
+          return false;
+        }
         if (!started) {
           _connected = false;
           _serverRunning = false;
@@ -1900,6 +1925,7 @@ class LanRealtimeTransport
           _setState(SyncTransportConnectionState.error);
           return false;
         }
+        _nativeListenerOwner = listenerOwner;
         _boundPort = _asInt(serverRaw?['port'], fallback: 0);
         _serverRunning = true;
         _boundPairingToken = pairingToken;
@@ -1956,6 +1982,7 @@ class LanRealtimeTransport
               },
             );
           } on PlatformException catch (e) {
+            if (!isCurrent()) return false;
             final detailsMap = e.details is Map
                 ? Map<Object?, Object?>.from(e.details as Map)
                 : null;
@@ -1983,6 +2010,7 @@ class LanRealtimeTransport
                 _isSpaceUnboundMap(detailsMap);
             if (isUnboundException) {
               await _rollbackServerStart();
+              if (!isCurrent()) return false;
               _emitRemoteUnbindSignal(
                 spaceId: config.spaceId,
                 unboundAtMs: _asInt(
@@ -2022,6 +2050,7 @@ class LanRealtimeTransport
             }
             peerRaw = null;
           }
+          if (!isCurrent()) return false;
           if (peerRaw != null) {
             if (_isUnverifiedSpaceUnboundMap(peerRaw)) {
               _recordUnverifiedUnbind(
@@ -2039,6 +2068,7 @@ class LanRealtimeTransport
             }
             if (_isSpaceUnboundMap(peerRaw)) {
               await _rollbackServerStart();
+              if (!isCurrent()) return false;
               _emitRemoteUnbindSignal(
                 spaceId: config.spaceId,
                 unboundAtMs: _asInt(
@@ -2106,6 +2136,7 @@ class LanRealtimeTransport
 
       // 启动完成后主动拉取一次 listDiscoveredPeers，对齐原生已发现/已连通对端快照。
       await refreshDiscoveredPeers(triggerRescan: false);
+      if (!isCurrent()) return false;
       if (!_serverRunning) {
         _connected = false;
         _setState(SyncTransportConnectionState.disconnected);
@@ -2128,10 +2159,13 @@ class LanRealtimeTransport
       }
       return true;
     } on MissingPluginException {
+      if (!isCurrent()) return false;
       await _rollbackServerStart();
+      if (!isCurrent()) return false;
       _setState(SyncTransportConnectionState.disconnected);
       return false;
     } on PlatformException catch (e) {
+      if (!isCurrent()) return false;
       final skew = _extractClockSkewInfo(exception: e);
       if (skew.isClockSkew) {
         _recordClockSkewDiagnostic(serverTsMs: skew.serverTsMs);
@@ -2141,6 +2175,7 @@ class LanRealtimeTransport
             : e.code;
       }
       await _rollbackServerStart();
+      if (!isCurrent()) return false;
       _setState(SyncTransportConnectionState.error);
       return false;
     }
@@ -2151,6 +2186,7 @@ class LanRealtimeTransport
     bool triggerRescan = true,
   }) async {
     if (_disposed || !_serverRunning) return _peers;
+    final generation = _connectionGeneration;
     if (triggerRescan) {
       _clockSkewBlockedPeerIds.clear();
     }
@@ -2166,6 +2202,7 @@ class LanRealtimeTransport
         raw = null;
       }
     }
+    if (generation != _connectionGeneration) return _peers;
     if (raw == null) {
       try {
         raw = await _channel.invokeMapMethod<Object?, Object?>(
@@ -2177,7 +2214,9 @@ class LanRealtimeTransport
         return _peers;
       }
     }
-    if (raw == null || _disposed) return _peers;
+    if (raw == null || _disposed || generation != _connectionGeneration) {
+      return _peers;
+    }
     _ingestLocalNetworkDiagnosticsFromMap(raw);
     final nativeRunning = _extractNativeRunningFlag(raw);
     if (nativeRunning == false) {
@@ -2283,9 +2322,9 @@ class LanRealtimeTransport
     }
   }
 
-  Future<void> _attachNativeEventChannel() {
+  Future<void> _attachNativeEventChannel(int generation) {
     return _enqueueEventChannelLifecycle(() async {
-      if (_disposed) return;
+      if (_disposed || generation != _connectionGeneration) return;
       final overrideStream = eventStreamOverride;
       if (overrideStream != null) {
         final prevSub = _eventSubscription;
@@ -2293,7 +2332,7 @@ class LanRealtimeTransport
         if (prevSub != null) {
           await prevSub.cancel().catchError((Object _) {});
         }
-        if (_disposed) return;
+        if (_disposed || generation != _connectionGeneration) return;
         _eventSubscription = overrideStream.listen(
           (Object? event) {
             if (event is Map) {
@@ -2623,7 +2662,9 @@ class LanRealtimeTransport
 
   @override
   Future<void> disconnect() async {
-    final wasRunning = _connected || _serverRunning;
+    final generation = ++_connectionGeneration;
+    final listenerOwner = _nativeListenerOwner;
+    _nativeListenerOwner = null;
     _cancelAllPeerReconnectTimers();
     _connected = false;
     _serverRunning = false;
@@ -2637,10 +2678,10 @@ class LanRealtimeTransport
     _completeAllPendingBlobDownloads();
     _clearInboundBlobChunkAssemblies();
     await _detachNativeEventChannelSafely();
-    if (wasRunning) {
-      await _stopNativeLanServiceWithTimeout();
+    await _stopNativeLanServiceWithTimeout(listenerOwner);
+    if (generation == _connectionGeneration) {
+      _setState(SyncTransportConnectionState.disconnected);
     }
-    _setState(SyncTransportConnectionState.disconnected);
   }
 
   @override
@@ -5369,7 +5410,8 @@ class LanRealtimeTransport
 
   @override
   Future<void> dispose() async {
-    if (_disposed) return;
+    if (_disposed || _disposing) return;
+    _disposing = true;
     await disconnect();
     _cancelAllPeerReconnectTimers();
     _serverRunning = false;
