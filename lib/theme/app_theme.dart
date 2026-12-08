@@ -485,6 +485,36 @@ class AdaptivePhotoTheme {
           lightFactor,
         )!;
 
+  /// V7.0 语义前景色：深色半透遮罩/暗底胶囊上的高对比前景色（替代散落 `Colors.white`）。
+  Color get onScrim => Colors.white;
+
+  /// V7.0 语义次前景色：深色半透遮罩/暗底胶囊上的次级说明色。
+  Color get onScrimMuted => Colors.white.withValues(alpha: 0.78);
+
+  /// V7.0 语义阴影墨色透传（替代散落 `Colors.black`）。
+  Color get opticalShadowInk => pack.opticalShadowInk;
+
+  /// V7.0 语义深色柔罩底色。
+  Color get scrimSurface =>
+      pack.opticalShadowInk.withValues(alpha: isLight ? 0.62 : 0.72);
+
+  /// 6 套主题长虹毛玻璃竖纹锁幕语义色板（支持连续明暗插值）。
+  GalleryFlutedVeilColors get flutedVeilColors {
+    final double lf = lightFactor.isFinite
+        ? lightFactor.clamp(0.0, 1.0)
+        : (isLight ? 1.0 : 0.0);
+    if ((lf >= 0.999 && !pack.isDark) || (lf <= 0.001 && pack.isDark)) {
+      return pack.flutedVeilColors;
+    }
+    final GalleryFlutedVeilColors lightColors = !pack.isDark
+        ? pack.flutedVeilColors
+        : GalleryThemePack.warmPaper.flutedVeilColors;
+    final GalleryFlutedVeilColors darkColors = pack.isDark
+        ? pack.flutedVeilColors
+        : GalleryThemePack.eveningCinema.flutedVeilColors;
+    return GalleryFlutedVeilColors.lerp(darkColors, lightColors, lf);
+  }
+
   Color get dividerColor {
     if (usesHardEditorialOutline) {
       return pack.cardBorder.withValues(alpha: 0.45);
@@ -740,6 +770,110 @@ class AdaptivePhotoTheme {
     }
     return fallback;
   }
+}
+
+/// 6 套 `GalleryThemePack` 长虹毛玻璃竖纹锁幕专属低饱和语义色板令牌。
+@immutable
+class GalleryFlutedVeilColors {
+  const GalleryFlutedVeilColors({
+    required this.baseColor,
+    required this.amberGlow,
+    required this.seaSaltMist,
+    required this.grooveInk,
+    required this.specularColor,
+    required this.lightFactor,
+  });
+
+  final Color baseColor;
+  final Color amberGlow;
+  final Color seaSaltMist;
+  final Color grooveInk;
+  final Color specularColor;
+  final double lightFactor;
+
+  static GalleryFlutedVeilColors forThemeId(GalleryThemeId id) => switch (id) {
+    // 晨光奶白：高明度暖白晨雾 + 温润浅暖琥珀 + 轻冷海盐雾气
+    GalleryThemeId.warmPaper => const GalleryFlutedVeilColors(
+      baseColor: Color(0xFFF6F3ED),
+      amberGlow: Color(0xFFDFCCB7),
+      seaSaltMist: Color(0xFFD4DFE7),
+      grooveInk: Color(0xFFAAA096),
+      specularColor: Color(0xFFFFFFFF),
+      lightFactor: 1.0,
+    ),
+    // 海盐云白：冰雾清透长虹玻璃 + 柔和海盐蓝灰 + 晨光暖琥珀
+    GalleryThemeId.seaSalt => const GalleryFlutedVeilColors(
+      baseColor: Color(0xFFF0F4F7),
+      amberGlow: Color(0xFFE3D5C3),
+      seaSaltMist: Color(0xFFD0DCE5),
+      grooveInk: Color(0xFF93A3B0),
+      specularColor: Color(0xFFFFFFFF),
+      lightFactor: 1.0,
+    ),
+    // 青瓷浅雾：浅竹清透雾底 + 清润青瓷海盐 + 轻茶暖琥珀
+    GalleryThemeId.teaHerb => const GalleryFlutedVeilColors(
+      baseColor: Color(0xFFF1F4EF),
+      amberGlow: Color(0xFFE2D4BE),
+      seaSaltMist: Color(0xFFD1E0DA),
+      grooveInk: Color(0xFF96A59A),
+      specularColor: Color(0xFFFFFFFF),
+      lightFactor: 1.0,
+    ),
+    // 月光冷灰：美术馆极简冷灰长虹隔断 + 柔和海盐冷雾 + 暖米琥珀
+    GalleryThemeId.porcelain => const GalleryFlutedVeilColors(
+      baseColor: Color(0xFFF1F2F4),
+      amberGlow: Color(0xFFE2D6CA),
+      seaSaltMist: Color(0xFFD3DBE6),
+      grooveInk: Color(0xFF989BA5),
+      specularColor: Color(0xFFFFFFFF),
+      lightFactor: 1.0,
+    ),
+    // 静夜暖炭：深暖炭静谧暗室基底 + 温润焦糖暖琥珀 + 沉静海盐蓝灰雾气
+    GalleryThemeId.eveningCinema => const GalleryFlutedVeilColors(
+      baseColor: Color(0xFF171514),
+      amberGlow: Color(0xFF8F6540),
+      seaSaltMist: Color(0xFF4F606E),
+      grooveInk: Color(0xFF0C0B0A),
+      specularColor: Color(0xFFEDE6DC),
+      lightFactor: 0.0,
+    ),
+    // 石墨深灰：中性暗房哑灰基底 + 冷润海盐蓝灰 + 温润暖灰琥珀
+    GalleryThemeId.graphiteSlate => const GalleryFlutedVeilColors(
+      baseColor: Color(0xFF151618),
+      amberGlow: Color(0xFF7A634E),
+      seaSaltMist: Color(0xFF4A5A6A),
+      grooveInk: Color(0xFF0A0B0D),
+      specularColor: Color(0xFFE8EBF2),
+      lightFactor: 0.0,
+    ),
+  };
+
+  static GalleryFlutedVeilColors lerp(
+    GalleryFlutedVeilColors a,
+    GalleryFlutedVeilColors b,
+    double t,
+  ) {
+    final double v = t.isNaN ? 0.0 : t.clamp(0.0, 1.0);
+    if (v <= 0.0005) return a;
+    if (v >= 0.9995) return b;
+    return GalleryFlutedVeilColors(
+      baseColor: Color.lerp(a.baseColor, b.baseColor, v) ?? a.baseColor,
+      amberGlow: Color.lerp(a.amberGlow, b.amberGlow, v) ?? a.amberGlow,
+      seaSaltMist: Color.lerp(a.seaSaltMist, b.seaSaltMist, v) ?? a.seaSaltMist,
+      grooveInk: Color.lerp(a.grooveInk, b.grooveInk, v) ?? a.grooveInk,
+      specularColor:
+          Color.lerp(a.specularColor, b.specularColor, v) ?? a.specularColor,
+      lightFactor: a.lightFactor + (b.lightFactor - a.lightFactor) * v,
+    );
+  }
+}
+
+/// 为 [GalleryThemePack] 收口长虹毛玻璃与 V7.0 语义色令牌。
+extension GalleryThemePackSemanticTokens on GalleryThemePack {
+  GalleryFlutedVeilColors get flutedVeilColors =>
+      GalleryFlutedVeilColors.forThemeId(id);
+
+  Color get onScrim => Colors.white;
 }
 
 /// 兼容 V3 `SilkShaderCanvas` 与渐变组件的丝绸色板封装。

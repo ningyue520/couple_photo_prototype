@@ -128,7 +128,13 @@ class _WaxDeliveryDialogTransition extends StatefulWidget {
 
 class _WaxDeliveryDialogTransitionState
     extends State<_WaxDeliveryDialogTransition> {
+  static final Animatable<double> _scaleTween = Tween<double>(
+    begin: 0.955,
+    end: 1.0,
+  );
+
   late CurvedAnimation _curved;
+  late Animation<double> _scaleAnimation;
 
   @override
   void initState() {
@@ -138,6 +144,7 @@ class _WaxDeliveryDialogTransitionState
       curve: Curves.easeOutCubic,
       reverseCurve: Curves.easeInCubic,
     );
+    _scaleAnimation = _scaleTween.animate(_curved);
   }
 
   @override
@@ -150,6 +157,7 @@ class _WaxDeliveryDialogTransitionState
         curve: Curves.easeOutCubic,
         reverseCurve: Curves.easeInCubic,
       );
+      _scaleAnimation = _scaleTween.animate(_curved);
     }
   }
 
@@ -161,17 +169,9 @@ class _WaxDeliveryDialogTransitionState
 
   @override
   Widget build(BuildContext context) {
-    return AnimatedBuilder(
-      animation: _curved,
-      child: widget.child,
-      builder: (context, child) {
-        final double t = _curved.value.clamp(0.0, 1.0);
-        final double scale = ui.lerpDouble(0.955, 1.0, t)!;
-        return Opacity(
-          opacity: t,
-          child: Transform.scale(scale: scale, child: child),
-        );
-      },
+    return FadeTransition(
+      opacity: _curved,
+      child: ScaleTransition(scale: _scaleAnimation, child: widget.child),
     );
   }
 }
@@ -284,6 +284,7 @@ class _WaxDeliveryGlowDialogState extends State<WaxDeliveryGlowDialog>
   static const double _deliveredStageThreshold = 0.58;
 
   late final AnimationController _glowCtrl;
+  late final CurvedAnimation _statusPillFadeAnimation;
   late final List<_GlowMistSpeck> _specks;
 
   WaxDeliveryGlowPhase _phase = WaxDeliveryGlowPhase.review;
@@ -309,6 +310,10 @@ class _WaxDeliveryGlowDialogState extends State<WaxDeliveryGlowDialog>
           )
           ..addListener(_onGlowTick)
           ..addStatusListener(_onGlowStatus);
+    _statusPillFadeAnimation = CurvedAnimation(
+      parent: _glowCtrl,
+      curve: const Interval(0.0, 0.18, curve: Curves.easeOutCubic),
+    );
 
     final rng = math.Random(20270520);
     _specks = List<_GlowMistSpeck>.generate(12, (index) {
@@ -349,6 +354,7 @@ class _WaxDeliveryGlowDialogState extends State<WaxDeliveryGlowDialog>
   void dispose() {
     _minDeliveredHoldTimer?.cancel();
     _minDeliveredHoldTimer = null;
+    _statusPillFadeAnimation.dispose();
     _glowCtrl.removeListener(_onGlowTick);
     _glowCtrl.removeStatusListener(_onGlowStatus);
     _glowCtrl.dispose();
@@ -715,32 +721,44 @@ class _WaxDeliveryGlowDialogState extends State<WaxDeliveryGlowDialog>
             ],
           ),
         ),
-        const SizedBox(width: 10),
+        const SizedBox(width: 4),
         Semantics(
           button: true,
           enabled: !_isBusy,
           excludeSemantics: true,
           label: '关闭封蜡确认卡',
-          child: SpringPressable(
-            key: const Key('wax_delivery_glow_close_btn'),
-            onTap: _isBusy ? null : _handleCancelTap,
-            borderRadius: 999,
-            rippleColor: theme.accent,
-            child: Container(
-              width: 34,
-              height: 34,
-              decoration: BoxDecoration(
-                shape: BoxShape.circle,
-                color: theme.surfaceSecondary.withValues(
-                  alpha: _isBusy ? 0.55 : 0.92,
-                ),
-                border: Border.all(color: theme.cardBorderColor, width: 0.6),
-              ),
-              child: Icon(
-                Icons.close_rounded,
-                size: 16,
-                color: theme.textSecondary.withValues(
-                  alpha: _isBusy ? 0.45 : 0.92,
+          child: Listener(
+            behavior: HitTestBehavior.opaque,
+            child: SpringPressable(
+              key: const Key('wax_delivery_glow_close_btn'),
+              onTap: _isBusy ? null : _handleCancelTap,
+              borderRadius: 999,
+              rippleColor: theme.accent,
+              child: SizedBox(
+                width: 44,
+                height: 44,
+                child: Center(
+                  child: Container(
+                    width: 34,
+                    height: 34,
+                    decoration: BoxDecoration(
+                      shape: BoxShape.circle,
+                      color: theme.surfaceSecondary.withValues(
+                        alpha: _isBusy ? 0.55 : 0.92,
+                      ),
+                      border: Border.all(
+                        color: theme.cardBorderColor,
+                        width: 0.6,
+                      ),
+                    ),
+                    child: Icon(
+                      Icons.close_rounded,
+                      size: 16,
+                      color: theme.textSecondary.withValues(
+                        alpha: _isBusy ? 0.45 : 0.92,
+                      ),
+                    ),
+                  ),
                 ),
               ),
             ),
@@ -762,6 +780,33 @@ class _WaxDeliveryGlowDialogState extends State<WaxDeliveryGlowDialog>
         ? (compact ? 46.0 : 52.0)
         : (compact ? 14.0 : 16.0);
 
+    final Widget staticDetailsColumn = Column(
+      mainAxisSize: MainAxisSize.min,
+      crossAxisAlignment: CrossAxisAlignment.stretch,
+      children: <Widget>[
+        _buildHeroDateAndSeal(
+          theme: theme,
+          compact: compact,
+          animateSealShimmer: showGlowOverlay && !reduceMotion,
+        ),
+        if (widget.details.isNotEmpty) ...<Widget>[
+          SizedBox(height: compact ? 12 : 16),
+          for (int i = 0; i < widget.details.length; i++) ...<Widget>[
+            _buildDetailLine(
+              theme: theme,
+              row: widget.details[i],
+              compact: compact,
+            ),
+            if (i < widget.details.length - 1)
+              Padding(
+                padding: EdgeInsets.symmetric(vertical: compact ? 8 : 10),
+                child: Container(height: 0.6, color: theme.dividerColor),
+              ),
+          ],
+        ],
+      ],
+    );
+
     return ClipRRect(
       key: const Key('wax_delivery_glow_detail_panel'),
       borderRadius: BorderRadius.circular(innerRadius),
@@ -771,93 +816,57 @@ class _WaxDeliveryGlowDialogState extends State<WaxDeliveryGlowDialog>
           borderRadius: BorderRadius.circular(innerRadius),
           border: Border.all(color: theme.cardBorderColor, width: 0.6),
         ),
-        child: AnimatedBuilder(
-          animation: _glowCtrl,
-          builder: (context, child) {
-            final double progress = _glowCtrl.value.clamp(0.0, 1.0);
-            final double sealShimmer =
-                (!reduceMotion && showGlowOverlay && progress < 0.85)
-                ? (progress / 0.85).clamp(0.0, 1.0)
-                : -1.0;
-
-            return Stack(
-              children: <Widget>[
-                AnimatedPadding(
-                  duration: reduceMotion
-                      ? Duration.zero
-                      : const Duration(milliseconds: 180),
-                  curve: Curves.easeOutCubic,
-                  padding: EdgeInsets.fromLTRB(
-                    compact ? 14 : 18,
-                    compact ? 14 : 18,
-                    compact ? 14 : 18,
-                    statusBottomReserve,
-                  ),
-                  child: Column(
-                    mainAxisSize: MainAxisSize.min,
-                    crossAxisAlignment: CrossAxisAlignment.stretch,
-                    children: <Widget>[
-                      _buildHeroDateAndSeal(
-                        theme: theme,
-                        compact: compact,
-                        shimmerPhase: sealShimmer,
-                      ),
-                      if (widget.details.isNotEmpty) ...<Widget>[
-                        SizedBox(height: compact ? 12 : 16),
-                        for (int i = 0; i < widget.details.length; i++) ...<Widget>[
-                          _buildDetailLine(
-                            theme: theme,
-                            row: widget.details[i],
-                            compact: compact,
-                          ),
-                          if (i < widget.details.length - 1)
-                            Padding(
-                              padding: EdgeInsets.symmetric(
-                                vertical: compact ? 8 : 10,
-                              ),
-                              child: Container(
-                                height: 0.6,
-                                color: theme.dividerColor,
-                              ),
-                            ),
-                        ],
-                      ],
-                    ],
+        child: Stack(
+          children: <Widget>[
+            AnimatedPadding(
+              duration: reduceMotion
+                  ? Duration.zero
+                  : const Duration(milliseconds: 180),
+              curve: Curves.easeOutCubic,
+              padding: EdgeInsets.fromLTRB(
+                compact ? 14 : 18,
+                compact ? 14 : 18,
+                compact ? 14 : 18,
+                statusBottomReserve,
+              ),
+              child: staticDetailsColumn,
+            ),
+            if (showGlowOverlay)
+              Positioned.fill(
+                child: IgnorePointer(
+                  child: CustomPaint(
+                    key: const Key('wax_delivery_glow_mist_layer'),
+                    painter: _ChampagneMistGlowPainter(
+                      progressAnimation: _glowCtrl,
+                      isDelivered: _phase == WaxDeliveryGlowPhase.delivered,
+                      isLight: theme.isLight,
+                      reduceMotion: reduceMotion,
+                      sealAccent: widget.sealStyle.waxHighlight,
+                      roseInk: theme.roseInk,
+                      warmGoldInk: theme.warmGoldInk,
+                      accentColor: theme.accent,
+                      secondaryAccent: theme.secondaryAccent,
+                      paperSurface: theme.paperFrameBg,
+                      textPrimary: theme.textPrimary,
+                      specks: _specks,
+                    ),
                   ),
                 ),
-                if (showGlowOverlay)
-                  Positioned.fill(
-                    child: IgnorePointer(
-                      child: CustomPaint(
-                        key: const Key('wax_delivery_glow_mist_layer'),
-                        painter: _ChampagneMistGlowPainter(
-                          progress: progress,
-                          isDelivered: _phase == WaxDeliveryGlowPhase.delivered,
-                          isLight: theme.isLight,
-                          reduceMotion: reduceMotion,
-                          sealAccent: widget.sealStyle.waxHighlight,
-                          specks: _specks,
-                        ),
-                      ),
-                    ),
+              ),
+            if (showGlowOverlay)
+              Positioned(
+                left: 12,
+                right: 12,
+                bottom: compact ? 10 : 12,
+                child: Center(
+                  child: _buildStatusPill(
+                    theme: theme,
+                    compact: compact,
+                    reduceMotion: reduceMotion,
                   ),
-                if (showGlowOverlay)
-                  Positioned(
-                    left: 12,
-                    right: 12,
-                    bottom: compact ? 10 : 12,
-                    child: Center(
-                      child: _buildStatusPill(
-                        theme: theme,
-                        compact: compact,
-                        reduceMotion: reduceMotion,
-                        progress: progress,
-                      ),
-                    ),
-                  ),
-              ],
-            );
-          },
+                ),
+              ),
+          ],
         ),
       ),
     );
@@ -866,8 +875,32 @@ class _WaxDeliveryGlowDialogState extends State<WaxDeliveryGlowDialog>
   Widget _buildHeroDateAndSeal({
     required AdaptivePhotoTheme theme,
     required bool compact,
-    required double shimmerPhase,
+    required bool animateSealShimmer,
   }) {
+    final double sealSize = compact ? 46 : 56;
+    final Widget sealWidget = animateSealShimmer
+        ? AnimatedBuilder(
+            animation: _glowCtrl,
+            builder: (context, _) {
+              final double progress = _glowCtrl.value.clamp(0.0, 1.0);
+              final double shimmerPhase = progress < 0.85
+                  ? (progress / 0.85).clamp(0.0, 1.0)
+                  : -1.0;
+              return WaxSealMedallionWidget(
+                key: const Key('wax_delivery_glow_seal'),
+                style: widget.sealStyle,
+                size: sealSize,
+                shimmerPhase: shimmerPhase,
+              );
+            },
+          )
+        : WaxSealMedallionWidget(
+            key: const Key('wax_delivery_glow_seal'),
+            style: widget.sealStyle,
+            size: sealSize,
+            shimmerPhase: -1.0,
+          );
+
     return Row(
       crossAxisAlignment: CrossAxisAlignment.center,
       children: <Widget>[
@@ -922,12 +955,7 @@ class _WaxDeliveryGlowDialogState extends State<WaxDeliveryGlowDialog>
           ),
         ),
         const SizedBox(width: 10),
-        WaxSealMedallionWidget(
-          key: const Key('wax_delivery_glow_seal'),
-          style: widget.sealStyle,
-          size: compact ? 46 : 56,
-          shimmerPhase: shimmerPhase,
-        ),
+        sealWidget,
       ],
     );
   }
@@ -987,27 +1015,22 @@ class _WaxDeliveryGlowDialogState extends State<WaxDeliveryGlowDialog>
     required AdaptivePhotoTheme theme,
     required bool compact,
     required bool reduceMotion,
-    required double progress,
   }) {
     final bool isDelivered = _phase == WaxDeliveryGlowPhase.delivered;
     final String hint = isDelivered
         ? widget.deliveredHint
         : widget.deliveringHint;
-    final Color pillBg = theme.isLight
-        ? const Color(0xECFAF6F1)
-        : const Color(0xEB2A2623);
+    final Color pillBg = Color.lerp(
+      theme.paperFrameBg,
+      theme.surfaceSecondary,
+      theme.isLight ? 0.18 : 0.28,
+    )!.withValues(alpha: theme.isLight ? 0.94 : 0.93);
     final Color pillBorder = isDelivered
         ? theme.successColor.withValues(alpha: theme.isLight ? 0.34 : 0.46)
-        : (theme.isLight
-              ? const Color(0x52C9A472)
-              : const Color(0x4AD9B684));
+        : theme.warmGoldInk.withValues(alpha: theme.isLight ? 0.32 : 0.36);
     final Color iconColor = isDelivered
         ? theme.successColor
         : theme.warmGoldInk;
-
-    final double fadeIn = reduceMotion
-        ? 1.0
-        : Curves.easeOutCubic.transform((progress / 0.18).clamp(0.0, 1.0));
 
     final Widget pillContent = clampResponsiveTextScale(
       context: context,
@@ -1060,10 +1083,13 @@ class _WaxDeliveryGlowDialogState extends State<WaxDeliveryGlowDialog>
         ),
       ),
     );
-    if (fadeIn >= 0.999) {
+    if (reduceMotion) {
       return pillContent;
     }
-    return Opacity(opacity: fadeIn, child: pillContent);
+    return FadeTransition(
+      opacity: _statusPillFadeAnimation,
+      child: pillContent,
+    );
   }
 
   Widget _buildActionRow(AdaptivePhotoTheme theme, {required bool compact}) {
@@ -1198,19 +1224,31 @@ class _GlowMistSpeck {
 /// 仅用多层柔和渐变与软边径向微光点实现 120Hz 丝绸级柔光光雾质感。
 class _ChampagneMistGlowPainter extends CustomPainter {
   const _ChampagneMistGlowPainter({
-    required this.progress,
+    required this.progressAnimation,
     required this.isDelivered,
     required this.isLight,
     required this.reduceMotion,
     required this.sealAccent,
+    required this.roseInk,
+    required this.warmGoldInk,
+    required this.accentColor,
+    required this.secondaryAccent,
+    required this.paperSurface,
+    required this.textPrimary,
     required this.specks,
-  });
+  }) : super(repaint: progressAnimation);
 
-  final double progress;
+  final Animation<double> progressAnimation;
   final bool isDelivered;
   final bool isLight;
   final bool reduceMotion;
   final Color sealAccent;
+  final Color roseInk;
+  final Color warmGoldInk;
+  final Color accentColor;
+  final Color secondaryAccent;
+  final Color paperSurface;
+  final Color textPrimary;
   final List<_GlowMistSpeck> specks;
 
   @override
@@ -1219,18 +1257,22 @@ class _ChampagneMistGlowPainter extends CustomPainter {
 
     final Rect bounds = Offset.zero & size;
     final Color champagneRose = Color.lerp(
-      isLight ? const Color(0xFFE5B49F) : const Color(0xFFC98F7E),
+      isLight
+          ? Color.lerp(roseInk, paperSurface, 0.52)!
+          : Color.lerp(roseInk, accentColor, 0.25)!,
       sealAccent,
-      0.16,
+      0.20,
     )!;
     final Color champagneGold = Color.lerp(
-      isLight ? const Color(0xFFF0D4B4) : const Color(0xFFD9B282),
+      isLight
+          ? Color.lerp(warmGoldInk, paperSurface, 0.56)!
+          : Color.lerp(warmGoldInk, secondaryAccent, 0.22)!,
       sealAccent,
-      0.14,
+      0.18,
     )!;
     final Color warmIvoryGlow = isLight
-        ? const Color(0xFFFFF5E8)
-        : const Color(0xFFF5DEC0);
+        ? Color.lerp(paperSurface, warmGoldInk, 0.12)!
+        : Color.lerp(textPrimary, warmGoldInk, 0.30)!;
 
     if (reduceMotion) {
       // 无障碍减少动态效果：极轻静态香槟金底缘柔雾，零位移粒子。
@@ -1250,7 +1292,7 @@ class _ChampagneMistGlowPainter extends CustomPainter {
       return;
     }
 
-    final double t = progress.clamp(0.0, 1.0);
+    final double t = progressAnimation.value.clamp(0.0, 1.0);
     // 0..0.22 柔和涌起，0.22..0.85 饱满呼吸，0.85..1.0 温润收光
     final double riseIn = Curves.easeOutCubic.transform(
       (t / 0.22).clamp(0.0, 1.0),
@@ -1352,10 +1394,16 @@ class _ChampagneMistGlowPainter extends CustomPainter {
 
   @override
   bool shouldRepaint(covariant _ChampagneMistGlowPainter oldDelegate) {
-    return oldDelegate.progress != progress ||
+    return oldDelegate.progressAnimation != progressAnimation ||
         oldDelegate.isDelivered != isDelivered ||
         oldDelegate.isLight != isLight ||
         oldDelegate.reduceMotion != reduceMotion ||
-        oldDelegate.sealAccent != sealAccent;
+        oldDelegate.sealAccent != sealAccent ||
+        oldDelegate.roseInk != roseInk ||
+        oldDelegate.warmGoldInk != warmGoldInk ||
+        oldDelegate.accentColor != accentColor ||
+        oldDelegate.secondaryAccent != secondaryAccent ||
+        oldDelegate.paperSurface != paperSurface ||
+        oldDelegate.textPrimary != textPrimary;
   }
 }

@@ -383,7 +383,10 @@ class _DeskHomeCategoryPageState extends State<DeskHomeCategoryPage> {
                         size: 18,
                         color: theme.textSecondary,
                       ),
-                      onTap: () => Navigator.of(sheetCtx).pop(album),
+                      onTap: () {
+                        if (ModalRoute.of(sheetCtx)?.isCurrent != true) return;
+                        Navigator.of(sheetCtx).pop(album);
+                      },
                     );
                   },
                 ),

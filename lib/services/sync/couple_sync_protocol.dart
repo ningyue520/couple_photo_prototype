@@ -1121,7 +1121,25 @@ abstract final class SyncCryptoHelper {
     required String challengeCode,
   }) => sha256Hex('withyou:v11.2:invite|${spaceId.trim()}|${challengeCode.trim()}');
 
-  /// 计算伴侣双向握手回执 / LAN `pair_ack` 的抗伪造 MAC。
+  /// 将空间主密钥字符串（支持 Base64URL / 标准 Base64，带或不带 padding）归一化为原始密钥字节；
+  /// 若为非 Base64 测试占位串则回退 UTF-8 字节，确保 Dart 与 Android 原生 Keystore HMAC 100% 字节一致。
+  static Uint8List decodeKeyMaterialBytes(String spaceKeyMaterial) {
+    final trimmed = spaceKeyMaterial.trim();
+    if (trimmed.isEmpty) return Uint8List(0);
+    final normalizedB64 = trimmed.replaceAll('-', '+').replaceAll('_', '/');
+    try {
+      final padded = base64.normalize(normalizedB64);
+      final decoded = base64.decode(padded);
+      if (decoded.length >= 16 && decoded.length <= 128) {
+        return Uint8List.fromList(decoded);
+      }
+    } catch (_) {
+      // 非 Base64 测试串回退 UTF-8
+    }
+    return Uint8List.fromList(utf8.encode(trimmed));
+  }
+
+  /// 计算伴侣双向握手回执 / LAN `pair_ack` 的抗伪造 MAC（与原生 Keystore HMAC 字节级一致）。
   static String computePairingReceiptMac({
     required String spaceKeyMaterial,
     required String spaceId,
@@ -1129,9 +1147,11 @@ abstract final class SyncCryptoHelper {
     required String partnerMemberId,
     required String partnerPublicKeyB64,
   }) {
+    final keyBytes = decodeKeyMaterialBytes(spaceKeyMaterial);
+    if (keyBytes.isEmpty) return '';
     final canonical =
         'withyou:v11.2:pair_ack|${spaceId.trim()}|${challengeCode.trim()}|${partnerMemberId.trim()}|${partnerPublicKeyB64.trim()}';
-    return hmacSha256Hex(spaceKeyMaterial, canonical);
+    return bytesToHex(hmacSha256Bytes(keyBytes, utf8.encode(canonical)));
   }
 
   /// 常时校验伴侣回执 / LAN `pair_ack` 的 MAC。
@@ -1144,7 +1164,7 @@ abstract final class SyncCryptoHelper {
     required String actualMac,
   }) {
     final cleanMac = actualMac.trim().toLowerCase();
-    if (cleanMac.isEmpty || spaceKeyMaterial.isEmpty) return false;
+    if (cleanMac.isEmpty || spaceKeyMaterial.trim().isEmpty) return false;
     final expected = computePairingReceiptMac(
       spaceKeyMaterial: spaceKeyMaterial,
       spaceId: spaceId,
@@ -1152,9 +1172,49 @@ abstract final class SyncCryptoHelper {
       partnerMemberId: partnerMemberId,
       partnerPublicKeyB64: partnerPublicKeyB64,
     );
+    if (expected.isEmpty) return false;
     return constantTimeEquals(
       utf8.encode(expected),
       utf8.encode(cleanMac),
+    );
+  }
+
+  /// 计算云端解绑 410 / WS `space_unbound` 的端到端解绑证明（64 位小写 hex）。
+  static String computeCloudUnbindProof({
+    required String spaceKeyMaterial,
+    required String spaceId,
+    required String unboundByMemberId,
+    required int unboundAtMs,
+  }) {
+    final keyBytes = decodeKeyMaterialBytes(spaceKeyMaterial);
+    if (keyBytes.isEmpty || spaceId.trim().isEmpty) return '';
+    final canonical =
+        'withyou:v11.2:cloud_unbind|${spaceId.trim()}|${unboundByMemberId.trim()}|$unboundAtMs';
+    return bytesToHex(hmacSha256Bytes(keyBytes, utf8.encode(canonical)));
+  }
+
+  /// 常时校验云端解绑证明（拒绝空串或伪造证明）。
+  static bool verifyCloudUnbindProof({
+    required String spaceKeyMaterial,
+    required String spaceId,
+    required String unboundByMemberId,
+    required int unboundAtMs,
+    required String actualProof,
+  }) {
+    final cleanProof = actualProof.trim().toLowerCase();
+    if (cleanProof.length != 64 || spaceKeyMaterial.trim().isEmpty) {
+      return false;
+    }
+    final expected = computeCloudUnbindProof(
+      spaceKeyMaterial: spaceKeyMaterial,
+      spaceId: spaceId,
+      unboundByMemberId: unboundByMemberId,
+      unboundAtMs: unboundAtMs,
+    );
+    if (expected.isEmpty) return false;
+    return constantTimeEquals(
+      utf8.encode(expected),
+      utf8.encode(cleanProof),
     );
   }
 
@@ -2027,6 +2087,29 @@ abstract class CoupleSyncUnbindSignaling {
   Stream<RemoteUnbindSignal> get remoteUnbindSignals;
 }
 
+/// 经传输层 AEAD 验签后的同屏信令包装（透传不可伪造的发送者身份）。
+@immutable
+class AuthenticatedCoViewSignal {
+  const AuthenticatedCoViewSignal({
+    required this.state,
+    required this.authenticatedSenderMemberId,
+    required this.authenticatedSenderDeviceId,
+    this.envelopeId = '',
+    this.sentAtMs = 0,
+  });
+
+  final CoViewState state;
+  final String authenticatedSenderMemberId;
+  final String authenticatedSenderDeviceId;
+  final String envelopeId;
+  final int sentAtMs;
+}
+
+/// 支持透传 AEAD 认证发送者身份的同屏下行流扩展契约（零破坏兼容旧传输实现）。
+abstract class CoupleSyncAuthenticatedCoViewSignaling {
+  Stream<AuthenticatedCoViewSignal> get authenticatedInboundCoViewSignals;
+}
+
 /// 支持主动上行通知后端（Cloud `POST /v1/spaces/{spaceId}/unbind`、LAN 墓碑或沙箱）
 /// 持久化 `410 SPACE_UNBOUND` 墓碑与触发服务端 WS 实时解绑广播的扩展契约。
 abstract class CoupleSyncUnbindPublisher {
@@ -2036,10 +2119,21 @@ abstract class CoupleSyncUnbindPublisher {
     String initiatorDisplayName = '',
     required int unboundAtMs,
     String reason = '',
+    String unbindProof = '',
+    Uint8List? encryptedTombstoneBytes,
   });
 }
 
-/// 为任意 [CoupleSyncTransport] 提供零破坏兼容的上下行解绑能力扩展。
+/// 支持主动通知远端服务端吊销指定同成员设备会话与 Token 的可选扩展契约。
+abstract class CoupleSyncDeviceRevocationPublisher {
+  Future<bool> revokeRemoteDevice({
+    required String spaceId,
+    required String targetDeviceId,
+    String reason = '',
+  });
+}
+
+/// 为任意 [CoupleSyncTransport] 提供零破坏兼容的上下行解绑、设备吊销与认证同屏能力扩展。
 extension CoupleSyncTransportUnbindExt on CoupleSyncTransport {
   Stream<RemoteUnbindSignal> get remoteUnbindSignals {
     final self = this;
@@ -2047,6 +2141,16 @@ extension CoupleSyncTransportUnbindExt on CoupleSyncTransport {
       return (self as CoupleSyncUnbindSignaling).remoteUnbindSignals;
     }
     return const Stream<RemoteUnbindSignal>.empty();
+  }
+
+  /// 若传输层支持透传经 AEAD 认证的同屏发送者身份，返回对应流，否则返回 `null`。
+  Stream<AuthenticatedCoViewSignal>? get authenticatedInboundCoViewSignalsOrNull {
+    final self = this;
+    if (self is CoupleSyncAuthenticatedCoViewSignaling) {
+      return (self as CoupleSyncAuthenticatedCoViewSignaling)
+          .authenticatedInboundCoViewSignals;
+    }
+    return null;
   }
 
   /// 通知传输后端执行空间解绑（广播 WS `space_unbound` 并持久化 `410 SPACE_UNBOUND` 墓碑）；
@@ -2057,6 +2161,8 @@ extension CoupleSyncTransportUnbindExt on CoupleSyncTransport {
     String initiatorDisplayName = '',
     required int unboundAtMs,
     String reason = '',
+    String unbindProof = '',
+    Uint8List? encryptedTombstoneBytes,
   }) {
     final self = this;
     if (self is CoupleSyncUnbindPublisher) {
@@ -2065,6 +2171,25 @@ extension CoupleSyncTransportUnbindExt on CoupleSyncTransport {
         initiatorMemberId: initiatorMemberId,
         initiatorDisplayName: initiatorDisplayName,
         unboundAtMs: unboundAtMs,
+        reason: reason,
+        unbindProof: unbindProof,
+        encryptedTombstoneBytes: encryptedTombstoneBytes,
+      );
+    }
+    return Future<bool>.value(false);
+  }
+
+  /// 通知云端/远端立即吊销目标同成员设备（未实现扩展的传输层平滑返回 `false`）。
+  Future<bool> revokeRemoteDevice({
+    required String spaceId,
+    required String targetDeviceId,
+    String reason = '',
+  }) {
+    final self = this;
+    if (self is CoupleSyncDeviceRevocationPublisher) {
+      return (self as CoupleSyncDeviceRevocationPublisher).revokeRemoteDevice(
+        spaceId: spaceId,
+        targetDeviceId: targetDeviceId,
         reason: reason,
       );
     }
@@ -2715,6 +2840,8 @@ class MockDualDeviceTransport
     String initiatorDisplayName = '',
     required int unboundAtMs,
     String reason = '',
+    String unbindProof = '',
+    Uint8List? encryptedTombstoneBytes,
   }) async {
     notifyUnbindCallCount += 1;
     if (_disposed || !_connected || _config == null) return false;

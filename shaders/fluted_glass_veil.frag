@@ -16,25 +16,27 @@ uniform vec3 uSpecularColor;
 
 out vec4 fragColor;
 
-vec3 sampleAura(vec2 p, float phase, float lightW) {
-  // 整数倍 phase 驱动极缓慢呼吸漂移，保证 [0, 2*PI) 周期 100% 无缝循环
-  float driftX = sin(phase) * 0.042 + cos(phase * 2.0) * 0.016;
-  float driftY = cos(phase) * 0.034;
-
+vec3 sampleAura(
+  vec2 p,
+  float phase,
+  vec2 seaCenter,
+  vec2 amberCenter,
+  vec2 sideCenter,
+  float seaScale,
+  float amberScale,
+  float bottomAnchorWeight
+) {
   // 光晕 1：中上部海盐蓝灰薄雾（呼应冷润上沿雾光）
-  vec2 seaCenter = vec2(0.56 + driftX * 1.10, 0.18 + driftY * 0.85);
   vec2 dSea = (p - seaCenter) * vec2(0.82, 1.08);
   float seaField = 1.0 - smoothstep(0.02, 0.96, length(dSea));
   float seaGlow = seaField * seaField;
 
   // 光晕 2：中下部偏左温润暖琥珀底晕（呼应暗室暖灯透光）
-  vec2 amberCenter = vec2(0.32 - driftX * 1.05, 0.56 - driftY * 0.90);
   vec2 dAmber = (p - amberCenter) * vec2(0.86, 1.04);
   float amberField = 1.0 - smoothstep(0.02, 0.92, length(dAmber));
   float amberGlow = amberField * amberField;
 
   // 光晕 3：右侧柔和海盐平衡光带，兼顾手机竖屏与平板横屏双端构图
-  vec2 sideCenter = vec2(0.84 - driftX * 0.72, 0.46 + driftY * 0.98);
   vec2 dSide = (p - sideCenter) * vec2(0.96, 0.88);
   float sideField = 1.0 - smoothstep(0.04, 0.84, length(dSide));
   float sideGlow = sideField * sideField * 0.54;
@@ -43,19 +45,16 @@ vec3 sampleAura(vec2 p, float phase, float lightW) {
   float wave = 0.5 + 0.5 * sin(p.x * 3.0 + p.y * 2.1 + phase);
   float softPulse = 0.94 + 0.06 * wave;
 
-  float seaWeight =
-      mix(0.68, 0.62, lightW) * clamp(seaGlow + sideGlow, 0.0, 1.0) * softPulse;
+  float seaWeight = seaScale * clamp(seaGlow + sideGlow, 0.0, 1.0) * softPulse;
   float amberWeight =
-      mix(0.66, 0.60, lightW) *
-      amberGlow *
-      (0.94 + 0.06 * cos(p.y * 2.8 - phase));
+      amberScale * amberGlow * (0.94 + 0.06 * cos(p.y * 2.8 - phase));
 
   vec3 col = mix(uBaseColor, uSeaSaltColor, clamp(seaWeight, 0.0, 0.76));
   col = mix(col, uAmberColor, clamp(amberWeight, 0.0, 0.72));
 
   // 克制底部柔和锚定，保留中下部温润琥珀呼吸光晕而不压成死黑
   float bottomAnchor = smoothstep(0.68, 1.04, p.y);
-  col = mix(col, uBaseColor, bottomAnchor * mix(0.28, 0.18, lightW));
+  col = mix(col, uBaseColor, bottomAnchor * bottomAnchorWeight);
 
   return col;
 }
@@ -86,18 +85,47 @@ void main() {
   float refractDy = (1.0 - s * s) * 0.0042;
   vec2 refractedUv = clamp(uv + vec2(refractDx, refractDy), vec2(0.0), vec2(1.0));
 
+  // 预计算与采样点无关的光晕中心与权重，避免 3 点散射重复求 sin/cos 与 mix
+  float driftX = sin(phase) * 0.042 + cos(phase * 2.0) * 0.016;
+  float driftY = cos(phase) * 0.034;
+  vec2 seaCenter = vec2(0.56 + driftX * 1.10, 0.18 + driftY * 0.85);
+  vec2 amberCenter = vec2(0.32 - driftX * 1.05, 0.56 - driftY * 0.90);
+  vec2 sideCenter = vec2(0.84 - driftX * 0.72, 0.46 + driftY * 0.98);
+  float seaScale = mix(0.68, 0.62, lightW);
+  float amberScale = mix(0.66, 0.60, lightW);
+  float bottomAnchorWeight = mix(0.28, 0.18, lightW);
+
   // 3 点宽幅磨砂水平散射采样，呈现细腻喷砂光学毛玻璃质感
   float frostSpan = 0.024;
-  vec3 cMid = sampleAura(refractedUv, phase, lightW);
+  vec3 cMid = sampleAura(
+    refractedUv,
+    phase,
+    seaCenter,
+    amberCenter,
+    sideCenter,
+    seaScale,
+    amberScale,
+    bottomAnchorWeight
+  );
   vec3 cLeft = sampleAura(
     clamp(refractedUv - vec2(frostSpan, 0.0), vec2(0.0), vec2(1.0)),
     phase,
-    lightW
+    seaCenter,
+    amberCenter,
+    sideCenter,
+    seaScale,
+    amberScale,
+    bottomAnchorWeight
   );
   vec3 cRight = sampleAura(
     clamp(refractedUv + vec2(frostSpan, 0.0), vec2(0.0), vec2(1.0)),
     phase,
-    lightW
+    seaCenter,
+    amberCenter,
+    sideCenter,
+    seaScale,
+    amberScale,
+    bottomAnchorWeight
   );
   vec3 col = cMid * 0.50 + (cLeft + cRight) * 0.25;
 

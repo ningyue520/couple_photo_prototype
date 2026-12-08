@@ -44,6 +44,7 @@ Future<bool> showTimeCapsuleRevealExperience(
   bool skipEnvelopeToLetter = false,
   DateTime? openedAtOverride,
   VoidCallback? onOpened,
+  Future<void> Function()? onOpenedAsync,
   VoidCallback? onLater,
   MediaImportService? mediaService,
   bool isPaired = false,
@@ -69,6 +70,7 @@ Future<bool> showTimeCapsuleRevealExperience(
         skipEnvelopeToLetter: skipEnvelopeToLetter,
         openedAtOverride: openedAtOverride,
         onOpened: onOpened,
+        onOpenedAsync: onOpenedAsync,
         onLater: onLater,
         mediaService: mediaService ?? MediaImportService.instance,
         isPaired: isPaired,
@@ -394,6 +396,7 @@ class _WaxEnvelopeRevealOverlay extends StatefulWidget {
     this.ritualsStore,
     this.openedAtOverride,
     this.onOpened,
+    this.onOpenedAsync,
     this.onLater,
     this.isPaired = false,
     this.pairedSelfName,
@@ -409,6 +412,7 @@ class _WaxEnvelopeRevealOverlay extends StatefulWidget {
   final bool skipEnvelopeToLetter;
   final DateTime? openedAtOverride;
   final VoidCallback? onOpened;
+  final Future<void> Function()? onOpenedAsync;
   final VoidCallback? onLater;
   final MediaImportService mediaService;
   final bool isPaired;
@@ -437,8 +441,12 @@ class _WaxEnvelopeRevealOverlayState extends State<_WaxEnvelopeRevealOverlay>
   final MorandiHighlightScopeController _highlightScope =
       MorandiHighlightScopeController();
   late List<TextHighlightSpan> _capsuleHighlights;
+  late List<TextHighlightSpan> _lastPersistedHighlights;
   late List<({int start, int end, String text})> _cachedParagraphs;
   late List<List<TextHighlightSpan>> _cachedParagraphHighlights;
+  Future<void>? _openPersistenceFuture;
+  Future<void> _highlightSaveChain = Future<void>.value();
+  int _highlightSaveSeq = 0;
 
   bool _startedReveal = false;
   bool _interactiveReadingReady = false;
@@ -476,6 +484,7 @@ class _WaxEnvelopeRevealOverlayState extends State<_WaxEnvelopeRevealOverlay>
       latestCapsule?.highlights ?? widget.capsule.highlights,
       widget.capsule.body,
     );
+    _lastPersistedHighlights = _capsuleHighlights;
     _rebuildParagraphHighlightCache(rebuildParagraphs: true);
 
     if (widget.skipEnvelopeToLetter) {
@@ -490,6 +499,10 @@ class _WaxEnvelopeRevealOverlayState extends State<_WaxEnvelopeRevealOverlay>
     super.didUpdateWidget(oldWidget);
     if (oldWidget.capsule.id != widget.capsule.id ||
         oldWidget.capsule.body != widget.capsule.body) {
+      if (oldWidget.capsule.id != widget.capsule.id) {
+        _openPersistenceFuture = null;
+      }
+      _highlightSaveSeq++;
       final latestCapsule = widget.ritualsStore?.timeCapsuleById(
         widget.capsule.id,
       );
@@ -497,6 +510,7 @@ class _WaxEnvelopeRevealOverlayState extends State<_WaxEnvelopeRevealOverlay>
         latestCapsule?.highlights ?? widget.capsule.highlights,
         widget.capsule.body,
       );
+      _lastPersistedHighlights = _capsuleHighlights;
       _rebuildParagraphHighlightCache(rebuildParagraphs: true);
       _highlightScope.resetForScope();
     } else if (oldWidget.ritualsStore != null && widget.ritualsStore == null) {
@@ -538,6 +552,14 @@ class _WaxEnvelopeRevealOverlayState extends State<_WaxEnvelopeRevealOverlay>
     if (_hasNotifiedOpen) return;
     _hasNotifiedOpen = true;
     widget.onOpened?.call();
+    final asyncCallback = widget.onOpenedAsync;
+    if (asyncCallback != null) {
+      _openPersistenceFuture = Future<void>.sync(asyncCallback).catchError((
+        Object _,
+      ) {
+        // 兜底吸收启封落盘异常，避免未捕获异步错误；后续高亮写入将由 RitualsStore 校验失败并自动回滚。
+      });
+    }
   }
 
   void _scheduleThreeStageHaptics() {
@@ -816,6 +838,7 @@ class _WaxEnvelopeRevealOverlayState extends State<_WaxEnvelopeRevealOverlay>
   }
 
   void _openFullImagePreview(String path) {
+    _highlightScope.clearFocus();
     final screenWidth = MediaQuery.sizeOf(context).width;
     final dpr = MediaQuery.devicePixelRatioOf(context);
     showDialog<void>(
@@ -907,11 +930,16 @@ class _WaxEnvelopeRevealOverlayState extends State<_WaxEnvelopeRevealOverlay>
     return PopScope(
       canPop: false,
       onPopInvokedWithResult: (didPop, _) {
-        if (didPop || ModalRoute.of(context)?.isCurrent != true) return;
+        if (didPop) {
+          _highlightScope.clearFocus();
+          return;
+        }
+        if (ModalRoute.of(context)?.isCurrent != true) return;
         if (_highlightScope.isFocusing) {
           _highlightScope.clearFocus();
           return;
         }
+        _highlightScope.clearFocus();
         if (_startedReveal || widget.skipEnvelopeToLetter) {
           Navigator.of(context).pop(true);
         } else {
@@ -979,26 +1007,32 @@ class _WaxEnvelopeRevealOverlayState extends State<_WaxEnvelopeRevealOverlay>
                         ),
 
                       // 阅读画布层：在 1720ms..2150ms 无缝衔接承接已完全展开的信纸，零断层跳切！
-                      // 提升至 AnimatedBuilder.child 外复用，第 5 拍 52 帧全程 0 次重建阅读画布与段落。
+                      // 提升至 AnimatedBuilder.child 外复用，第 5 拍 52 帧全程 0 次重建阅读画布与段落；
+                      // 过渡期外包 IgnorePointer(ignoring: !_interactiveReadingReady) 阻止中途误触高亮。
                       if (showFullCanvas)
-                        FadeTransition(
-                          opacity: AlwaysStoppedAnimation<double>(
-                            _interactiveReadingReady
-                                ? 1.0
-                                : Curves.easeOutCubic.transform(letterSettleT),
-                          ),
-                          child: Transform.translate(
-                            offset: Offset(
-                              0,
+                        IgnorePointer(
+                          ignoring: !_interactiveReadingReady,
+                          child: FadeTransition(
+                            opacity: AlwaysStoppedAnimation<double>(
                               _interactiveReadingReady
-                                  ? 0.0
-                                  : (1.0 -
-                                          Curves.easeOutCubic.transform(
-                                            letterSettleT,
-                                          )) *
-                                      16.0,
+                                  ? 1.0
+                                  : Curves.easeOutCubic.transform(
+                                      letterSettleT,
+                                    ),
                             ),
-                            child: cachedReadingCanvas!,
+                            child: Transform.translate(
+                              offset: Offset(
+                                0,
+                                _interactiveReadingReady
+                                    ? 0.0
+                                    : (1.0 -
+                                              Curves.easeOutCubic.transform(
+                                                letterSettleT,
+                                              )) *
+                                          16.0,
+                              ),
+                              child: cachedReadingCanvas!,
+                            ),
                           ),
                         ),
                     ],
@@ -1014,47 +1048,62 @@ class _WaxEnvelopeRevealOverlayState extends State<_WaxEnvelopeRevealOverlay>
                 top: compactHeight ? mediaPadding.top + 10 : null,
                 right: compactHeight ? 14 : 16,
                 bottom: compactHeight ? null : mediaPadding.bottom + 18,
-                child: SpringPressable(
-                  key: const Key('wax_envelope_later_btn'),
-                  onTap: () {
-                    if (ModalRoute.of(context)?.isCurrent != true) return;
-                    V3HapticsBridge.trigger('light_tap');
-                    widget.onLater?.call();
-                    Navigator.of(context).pop(false);
-                  },
-                  borderRadius: 999,
-                  rippleColor: Colors.white,
-                  child: Container(
-                    padding: const EdgeInsets.symmetric(
-                      horizontal: 14,
-                      vertical: 9,
-                    ),
-                    decoration: BoxDecoration(
-                      borderRadius: BorderRadius.circular(999),
-                      color: const Color(0x881F1D1B),
-                      border: Border.all(
-                        color: Colors.white.withValues(alpha: 0.22),
-                        width: 0.6,
+                child: Semantics(
+                  button: true,
+                  excludeSemantics: true,
+                  label: widget.isReplay ? '关闭重播' : '稍后在拾光启封',
+                  child: SpringPressable(
+                    key: const Key('wax_envelope_later_btn'),
+                    onTap: () {
+                      if (ModalRoute.of(context)?.isCurrent != true) return;
+                      V3HapticsBridge.trigger('light_tap');
+                      widget.onLater?.call();
+                      Navigator.of(context).pop(false);
+                    },
+                    borderRadius: 999,
+                    rippleColor: Colors.white,
+                    child: ConstrainedBox(
+                      constraints: const BoxConstraints(
+                        minWidth: 44,
+                        minHeight: 44,
                       ),
-                    ),
-                    child: Row(
-                      mainAxisSize: MainAxisSize.min,
-                      children: <Widget>[
-                        Icon(
-                          Icons.schedule_rounded,
-                          size: 14,
-                          color: Colors.white.withValues(alpha: 0.85),
-                        ),
-                        const SizedBox(width: 5),
-                        Text(
-                          widget.isReplay ? '关闭' : '稍后在拾光启封',
-                          style: ThemeTypography.metaStyle(
-                            color: Colors.white.withValues(alpha: 0.92),
-                            fontSize: 12,
-                            fontWeight: FontWeight.w500,
+                      child: Center(
+                        widthFactor: 1.0,
+                        heightFactor: 1.0,
+                        child: Container(
+                          padding: const EdgeInsets.symmetric(
+                            horizontal: 14,
+                            vertical: 9,
+                          ),
+                          decoration: BoxDecoration(
+                            borderRadius: BorderRadius.circular(999),
+                            color: const Color(0x881F1D1B),
+                            border: Border.all(
+                              color: Colors.white.withValues(alpha: 0.22),
+                              width: 0.6,
+                            ),
+                          ),
+                          child: Row(
+                            mainAxisSize: MainAxisSize.min,
+                            children: <Widget>[
+                              Icon(
+                                Icons.schedule_rounded,
+                                size: 14,
+                                color: Colors.white.withValues(alpha: 0.85),
+                              ),
+                              const SizedBox(width: 5),
+                              Text(
+                                widget.isReplay ? '关闭' : '稍后在拾光启封',
+                                style: ThemeTypography.metaStyle(
+                                  color: Colors.white.withValues(alpha: 0.92),
+                                  fontSize: 12,
+                                  fontWeight: FontWeight.w500,
+                                ),
+                              ),
+                            ],
                           ),
                         ),
-                      ],
+                      ),
                     ),
                   ),
                 ),
@@ -1734,9 +1783,9 @@ class _WaxEnvelopeRevealOverlayState extends State<_WaxEnvelopeRevealOverlay>
     List<TextHighlightSpan> nextLocalSpans,
   ) {
     final store = widget.ritualsStore;
-    if (store == null) return;
-    final fullLength = widget.capsule.body.length;
-    if (fullLength <= 0) return;
+    if (store == null || !_interactiveReadingReady || _exportingLetter) return;
+    final body = widget.capsule.body;
+    if (body.isEmpty) return;
     final preserved = <TextHighlightSpan>[];
     for (final span in _capsuleHighlights) {
       if (span.end <= paraStart || span.start >= paraEnd) {
@@ -1758,15 +1807,53 @@ class _WaxEnvelopeRevealOverlayState extends State<_WaxEnvelopeRevealOverlay>
         ),
       );
     }
-    final normalized = TextHighlightSpan.normalizeForText(
-      preserved,
-      widget.capsule.body,
-    );
+    final normalized = TextHighlightSpan.normalizeForText(preserved, body);
+    final capsuleId = widget.capsule.id;
+    final seq = ++_highlightSaveSeq;
     setState(() {
       _capsuleHighlights = normalized;
       _rebuildParagraphHighlightCache(rebuildParagraphs: false);
     });
-    unawaited(store.updateCapsuleHighlights(widget.capsule.id, normalized));
+
+    _highlightSaveChain = _highlightSaveChain.then((_) async {
+      if (widget.capsule.id == capsuleId && seq != _highlightSaveSeq) {
+        return;
+      }
+      var saved = false;
+      try {
+        final openFuture = _openPersistenceFuture;
+        if (openFuture != null) {
+          await openFuture;
+        }
+        if (widget.capsule.id == capsuleId && seq != _highlightSaveSeq) {
+          return;
+        }
+        saved = await store.updateCapsuleHighlights(capsuleId, normalized);
+      } catch (_) {
+        saved = false;
+      }
+
+      if (!mounted || widget.capsule.id != capsuleId) return;
+      if (saved) {
+        _lastPersistedHighlights = normalized;
+        return;
+      }
+      if (seq != _highlightSaveSeq) return;
+      final rollback = TextHighlightSpan.normalizeForText(
+        _lastPersistedHighlights,
+        widget.capsule.body,
+      );
+      setState(() {
+        _capsuleHighlights = rollback;
+        _rebuildParagraphHighlightCache(rebuildParagraphs: false);
+      });
+      GlassToast.show(
+        context,
+        '高亮保存未完成，已恢复原样，请稍后重试',
+        theme: widget.theme,
+        icon: Icons.error_outline_rounded,
+      );
+    });
   }
 
   Widget _buildCapsuleLetterBody(
@@ -1787,7 +1874,9 @@ class _WaxEnvelopeRevealOverlayState extends State<_WaxEnvelopeRevealOverlay>
     }
 
     final bool canEditHighlights =
-        !_exportingLetter && widget.ritualsStore != null;
+        _interactiveReadingReady &&
+        !_exportingLetter &&
+        widget.ritualsStore != null;
 
     return Column(
       crossAxisAlignment: CrossAxisAlignment.stretch,
@@ -1850,42 +1939,57 @@ class _WaxEnvelopeRevealOverlayState extends State<_WaxEnvelopeRevealOverlay>
               padding: const EdgeInsets.fromLTRB(16, 8, 16, 8),
               child: Row(
                 children: <Widget>[
-                  SpringPressable(
-                    key: const Key('capsule_reading_replay_btn'),
-                    onTap: _replayAnimation,
-                    borderRadius: 999,
-                    rippleColor: Colors.white,
-                    child: Container(
-                      padding: const EdgeInsets.symmetric(
-                        horizontal: 11,
-                        vertical: 6.5,
-                      ),
-                      decoration: BoxDecoration(
-                        borderRadius: BorderRadius.circular(999),
-                        color: const Color(0x881F1D1B),
-                        border: Border.all(
-                          color: Colors.white.withValues(alpha: 0.22),
-                          width: 0.6,
+                  Semantics(
+                    button: true,
+                    excludeSemantics: true,
+                    label: '重播火漆开封动画',
+                    child: SpringPressable(
+                      key: const Key('capsule_reading_replay_btn'),
+                      onTap: _replayAnimation,
+                      borderRadius: 999,
+                      rippleColor: Colors.white,
+                      child: ConstrainedBox(
+                        constraints: const BoxConstraints(
+                          minWidth: 44,
+                          minHeight: 44,
                         ),
-                      ),
-                      child: Row(
-                        mainAxisSize: MainAxisSize.min,
-                        children: <Widget>[
-                          Icon(
-                            Icons.replay_rounded,
-                            size: 14,
-                            color: Colors.white.withValues(alpha: 0.9),
-                          ),
-                          const SizedBox(width: 4),
-                          Text(
-                            '重播开封',
-                            style: ThemeTypography.metaStyle(
-                              color: Colors.white.withValues(alpha: 0.92),
-                              fontSize: 11.6,
-                              fontWeight: FontWeight.w500,
+                        child: Center(
+                          widthFactor: 1.0,
+                          heightFactor: 1.0,
+                          child: Container(
+                            padding: const EdgeInsets.symmetric(
+                              horizontal: 11,
+                              vertical: 6.5,
+                            ),
+                            decoration: BoxDecoration(
+                              borderRadius: BorderRadius.circular(999),
+                              color: const Color(0x881F1D1B),
+                              border: Border.all(
+                                color: Colors.white.withValues(alpha: 0.22),
+                                width: 0.6,
+                              ),
+                            ),
+                            child: Row(
+                              mainAxisSize: MainAxisSize.min,
+                              children: <Widget>[
+                                Icon(
+                                  Icons.replay_rounded,
+                                  size: 14,
+                                  color: Colors.white.withValues(alpha: 0.9),
+                                ),
+                                const SizedBox(width: 4),
+                                Text(
+                                  '重播开封',
+                                  style: ThemeTypography.metaStyle(
+                                    color: Colors.white.withValues(alpha: 0.92),
+                                    fontSize: 11.6,
+                                    fontWeight: FontWeight.w500,
+                                  ),
+                                ),
+                              ],
                             ),
                           ),
-                        ],
+                        ),
                       ),
                     ),
                   ),
@@ -1901,6 +2005,7 @@ class _WaxEnvelopeRevealOverlayState extends State<_WaxEnvelopeRevealOverlay>
                           padding: const EdgeInsets.only(right: 6),
                           child: Semantics(
                             button: true,
+                            excludeSemantics: true,
                             label: '完成莫兰迪高亮标记',
                             child: SpringPressable(
                               key: const Key('morandi_highlight_done_btn'),
@@ -1917,10 +2022,11 @@ class _WaxEnvelopeRevealOverlayState extends State<_WaxEnvelopeRevealOverlay>
                               child: ConstrainedBox(
                                 constraints: const BoxConstraints(
                                   minWidth: 44,
-                                  minHeight: 38,
+                                  minHeight: 44,
                                 ),
                                 child: Center(
                                   widthFactor: 1.0,
+                                  heightFactor: 1.0,
                                   child: Container(
                                     padding: const EdgeInsets.symmetric(
                                       horizontal: 11,
@@ -1962,6 +2068,7 @@ class _WaxEnvelopeRevealOverlayState extends State<_WaxEnvelopeRevealOverlay>
                       key: const Key('capsule_reading_close_btn'),
                       onTap: () {
                         if (ModalRoute.of(context)?.isCurrent != true) return;
+                        _highlightScope.clearFocus();
                         Navigator.of(context).pop(true);
                       },
                       borderRadius: 999,

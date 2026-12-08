@@ -652,12 +652,14 @@ class _TodayCaptureScanPageState extends State<TodayCaptureScanPage>
       }
       if (result.photos.isEmpty) return;
       final albumId = _ensureTargetAlbumId();
-      Navigator.of(context).pop(
-        TodayCaptureImportResult(
-          records: result.photos,
-          targetAlbumId: albumId,
-        ),
-      );
+      if (ModalRoute.of(context)?.isCurrent == true) {
+        Navigator.of(context).pop(
+          TodayCaptureImportResult(
+            records: result.photos,
+            targetAlbumId: albumId,
+          ),
+        );
+      }
     } finally {
       if (mounted) setState(() => _importing = false);
     }
@@ -732,14 +734,16 @@ class _TodayCaptureScanPageState extends State<TodayCaptureScanPage>
       }
 
       final albumId = _ensureTargetAlbumId();
-      Navigator.of(context).pop(
-        TodayCaptureImportResult(
-          records: result.photos,
-          targetAlbumId: albumId,
-          visionBySourceUri: Map.unmodifiable(visionByUri),
-          visionByRecordIndex: Map.unmodifiable(visionByIndex),
-        ),
-      );
+      if (ModalRoute.of(context)?.isCurrent == true) {
+        Navigator.of(context).pop(
+          TodayCaptureImportResult(
+            records: result.photos,
+            targetAlbumId: albumId,
+            visionBySourceUri: Map.unmodifiable(visionByUri),
+            visionByRecordIndex: Map.unmodifiable(visionByIndex),
+          ),
+        );
+      }
     } finally {
       _progressSub?.cancel();
       _progressSub = null;
@@ -769,56 +773,59 @@ class _TodayCaptureScanPageState extends State<TodayCaptureScanPage>
         systemNavigationBarColor: pack.canvasBase,
         systemNavigationBarIconBrightness: widget.theme.statusBarIconBrightness,
       ),
-      child: Scaffold(
-        key: const Key('today_capture_scan_page'),
-        backgroundColor: pack.canvasBase,
-        body: SafeArea(
-          child: Stack(
-            children: <Widget>[
-              Column(
-                crossAxisAlignment: CrossAxisAlignment.stretch,
-                children: <Widget>[
-                  _buildHeader(spec, compactBar: compactScrollChrome),
-                  if (!compactScrollChrome) ...<Widget>[
-                    if (isLimited) _buildLimitedBanner(spec),
-                    if (canRead) _buildRangeControls(spec),
-                    if (canRead && _scanningVision)
-                      _buildVisionProgressBar(spec),
-                    if (canRead && _assets.isNotEmpty) _buildCategoryBar(spec),
-                    if (canRead && _visibleAssets.isNotEmpty)
-                      _buildBatchSelectRow(spec),
-                    Expanded(
-                      child: Center(
-                        child: ConstrainedBox(
-                          constraints: BoxConstraints(
-                            maxWidth: spec.contentMaxWidth,
-                          ),
-                          child: _buildBody(spec, canRead: canRead),
-                        ),
-                      ),
-                    ),
-                  ] else
-                    // 矮横屏仅吸顶极简顶栏（约 48dp）与底部确认条，其余控制条并入 CustomScrollView 随网格滚走
-                    Expanded(
-                      child: Center(
-                        child: ConstrainedBox(
-                          constraints: BoxConstraints(
-                            maxWidth: spec.contentMaxWidth,
-                          ),
-                          child: _buildCompactScrollBody(
-                            spec,
-                            canRead: canRead,
-                            isLimited: isLimited,
+      child: PopScope(
+        canPop: !_importing,
+        child: Scaffold(
+          key: const Key('today_capture_scan_page'),
+          backgroundColor: pack.canvasBase,
+          body: SafeArea(
+            child: Stack(
+              children: <Widget>[
+                Column(
+                  crossAxisAlignment: CrossAxisAlignment.stretch,
+                  children: <Widget>[
+                    _buildHeader(spec, compactBar: compactScrollChrome),
+                    if (!compactScrollChrome) ...<Widget>[
+                      if (isLimited) _buildLimitedBanner(spec),
+                      if (canRead) _buildRangeControls(spec),
+                      if (canRead && _scanningVision)
+                        _buildVisionProgressBar(spec),
+                      if (canRead && _assets.isNotEmpty) _buildCategoryBar(spec),
+                      if (canRead && _visibleAssets.isNotEmpty)
+                        _buildBatchSelectRow(spec),
+                      Expanded(
+                        child: Center(
+                          child: ConstrainedBox(
+                            constraints: BoxConstraints(
+                              maxWidth: spec.contentMaxWidth,
+                            ),
+                            child: _buildBody(spec, canRead: canRead),
                           ),
                         ),
                       ),
-                    ),
-                  if (canRead)
-                    _buildBottomBar(spec, compactBar: compactScrollChrome),
-                ],
-              ),
-              if (_importing) _buildImportingOverlay(),
-            ],
+                    ] else
+                      // 矮横屏仅吸顶极简顶栏（约 48dp）与底部确认条，其余控制条并入 CustomScrollView 随网格滚走
+                      Expanded(
+                        child: Center(
+                          child: ConstrainedBox(
+                            constraints: BoxConstraints(
+                              maxWidth: spec.contentMaxWidth,
+                            ),
+                            child: _buildCompactScrollBody(
+                              spec,
+                              canRead: canRead,
+                              isLimited: isLimited,
+                            ),
+                          ),
+                        ),
+                      ),
+                    if (canRead)
+                      _buildBottomBar(spec, compactBar: compactScrollChrome),
+                  ],
+                ),
+                if (_importing) _buildImportingOverlay(),
+              ],
+            ),
           ),
         ),
       ),
@@ -845,10 +852,13 @@ class _TodayCaptureScanPageState extends State<TodayCaptureScanPage>
           GalleryBackButton(
             key: const Key('today_scan_close_btn'),
             theme: widget.theme,
+            enabled: !_importing,
             tooltip: '返回',
             onTap: () {
               if (_importing) return;
-              Navigator.of(context).pop();
+              if (ModalRoute.of(context)?.isCurrent == true) {
+                Navigator.of(context).pop();
+              }
             },
           ),
           const SizedBox(width: 4),
@@ -942,7 +952,7 @@ class _TodayCaptureScanPageState extends State<TodayCaptureScanPage>
           ),
           const SizedBox(width: 8),
           TextButton(
-            onPressed: _requestPermissionOrSettings,
+            onPressed: _importing ? null : _requestPermissionOrSettings,
             style: TextButton.styleFrom(
               foregroundColor: widget.theme.accent,
               padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 4),
@@ -979,35 +989,41 @@ class _TodayCaptureScanPageState extends State<TodayCaptureScanPage>
               chipKey: const Key('today_scan_range_today'),
               label: '今天',
               selected: _rangeMode == _ScanRangeMode.today,
-              onTap: () {
-                if (_rangeMode == _ScanRangeMode.today) return;
-                V3HapticsBridge.trigger('light_tap');
-                setState(() => _rangeMode = _ScanRangeMode.today);
-                unawaited(_scanCurrentRange());
-              },
+              onTap: _importing
+                  ? null
+                  : () {
+                      if (_rangeMode == _ScanRangeMode.today) return;
+                      V3HapticsBridge.trigger('light_tap');
+                      setState(() => _rangeMode = _ScanRangeMode.today);
+                      unawaited(_scanCurrentRange());
+                    },
             ),
             const SizedBox(width: 8),
             _pillChip(
               chipKey: const Key('today_scan_range_3days'),
               label: '近 3 天',
               selected: _rangeMode == _ScanRangeMode.recent3Days,
-              onTap: () {
-                if (_rangeMode == _ScanRangeMode.recent3Days) return;
-                V3HapticsBridge.trigger('light_tap');
-                setState(() => _rangeMode = _ScanRangeMode.recent3Days);
-                unawaited(_scanCurrentRange());
-              },
+              onTap: _importing
+                  ? null
+                  : () {
+                      if (_rangeMode == _ScanRangeMode.recent3Days) return;
+                      V3HapticsBridge.trigger('light_tap');
+                      setState(() => _rangeMode = _ScanRangeMode.recent3Days);
+                      unawaited(_scanCurrentRange());
+                    },
             ),
             const SizedBox(width: 8),
             _pillChip(
               chipKey: const Key('today_scan_hide_screenshots'),
               label: _hideScreenshots ? '已隐藏截屏' : '包含截屏',
               selected: _hideScreenshots,
-              onTap: () {
-                V3HapticsBridge.trigger('light_tap');
-                setState(() => _hideScreenshots = !_hideScreenshots);
-                unawaited(_scanCurrentRange());
-              },
+              onTap: _importing
+                  ? null
+                  : () {
+                      V3HapticsBridge.trigger('light_tap');
+                      setState(() => _hideScreenshots = !_hideScreenshots);
+                      unawaited(_scanCurrentRange());
+                    },
             ),
           ],
         ),
@@ -1055,7 +1071,7 @@ class _TodayCaptureScanPageState extends State<TodayCaptureScanPage>
           ),
           TextButton(
             key: const Key('today_scan_stop_vision_btn'),
-            onPressed: _cancelVisionScan,
+            onPressed: _importing ? null : _cancelVisionScan,
             style: TextButton.styleFrom(
               foregroundColor: widget.theme.textSecondary,
               padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 2),
@@ -1094,10 +1110,12 @@ class _TodayCaptureScanPageState extends State<TodayCaptureScanPage>
                 chipKey: ValueKey<String>('today_scan_cat_${tabs[i].key}'),
                 label: '${tabs[i].label} ${tabs[i].count}',
                 selected: _activeCategoryKey == tabs[i].key,
-                onTap: () {
-                  V3HapticsBridge.trigger('light_tap');
-                  setState(() => _activeCategoryKey = tabs[i].key);
-                },
+                onTap: _importing
+                    ? null
+                    : () {
+                        V3HapticsBridge.trigger('light_tap');
+                        setState(() => _activeCategoryKey = tabs[i].key);
+                      },
               ),
             ],
           ],
@@ -1134,7 +1152,7 @@ class _TodayCaptureScanPageState extends State<TodayCaptureScanPage>
           ),
           TextButton(
             key: const Key('today_scan_select_all_btn'),
-            onPressed: _toggleSelectAllVisible,
+            onPressed: _importing ? null : _toggleSelectAllVisible,
             style: TextButton.styleFrom(
               foregroundColor: widget.theme.accent,
               padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 4),
@@ -1250,37 +1268,40 @@ class _TodayCaptureScanPageState extends State<TodayCaptureScanPage>
           isSelected: (id) => _selectedAssetsById.containsKey(id),
           onApplySelection: _applyDragSelection,
           scrollController: _gridScrollController,
-          child: CustomScrollView(
+          child: KeyedSubtree(
             key: const Key('today_scan_media_grid'),
-            controller: _gridScrollController,
-            physics: LockableBouncingScrollPhysics(
-              lockedListenable: _dragSelectController.isDraggingListenable,
-            ),
-            slivers: <Widget>[
-              ...headerSlivers,
-              SliverPadding(
-                padding: EdgeInsets.fromLTRB(
-                  gridHPad,
-                  isTablet ? 4 : 2,
-                  gridHPad,
-                  16,
-                ),
-                sliver: SliverGrid(
-                  gridDelegate: SliverGridDelegateWithFixedCrossAxisCount(
-                    crossAxisCount: crossAxisCount,
-                    mainAxisSpacing: gridSpacing,
-                    crossAxisSpacing: gridSpacing,
-                  ),
-                  delegate: SliverChildBuilderDelegate(
-                    (context, index) => _buildAssetGridTile(
-                      visible[index],
-                      index: index,
-                    ),
-                    childCount: visible.length,
-                  ),
-                ),
+            child: CustomScrollView(
+              key: const PageStorageKey<String>('today_scan_media_grid_scroll'),
+              controller: _gridScrollController,
+              physics: LockableBouncingScrollPhysics(
+                lockedListenable: _dragSelectController.isDraggingListenable,
               ),
-            ],
+              slivers: <Widget>[
+                ...headerSlivers,
+                SliverPadding(
+                  padding: EdgeInsets.fromLTRB(
+                    gridHPad,
+                    isTablet ? 4 : 2,
+                    gridHPad,
+                    16,
+                  ),
+                  sliver: SliverGrid(
+                    gridDelegate: SliverGridDelegateWithFixedCrossAxisCount(
+                      crossAxisCount: crossAxisCount,
+                      mainAxisSpacing: gridSpacing,
+                      crossAxisSpacing: gridSpacing,
+                    ),
+                    delegate: SliverChildBuilderDelegate(
+                      (context, index) => _buildAssetGridTile(
+                        visible[index],
+                        index: index,
+                      ),
+                      childCount: visible.length,
+                    ),
+                  ),
+                ),
+              ],
+            ),
           ),
         );
       },
@@ -1431,7 +1452,7 @@ class _TodayCaptureScanPageState extends State<TodayCaptureScanPage>
             '${asset.displayName.isNotEmpty ? asset.displayName : '今日照片'}${imported ? '，已收录' : ''}',
         child: GestureDetector(
           key: ValueKey<String>('today_scan_tile_${asset.id}'),
-          onTap: () => _toggleSelect(asset),
+          onTap: _importing ? null : () => _toggleSelect(asset),
           child: Container(
             decoration: BoxDecoration(
               color: widget.theme.surfaceSecondary,
@@ -1591,27 +1612,30 @@ class _TodayCaptureScanPageState extends State<TodayCaptureScanPage>
           isSelected: (id) => _selectedAssetsById.containsKey(id),
           onApplySelection: _applyDragSelection,
           scrollController: _gridScrollController,
-          child: GridView.builder(
+          child: KeyedSubtree(
             key: const Key('today_scan_media_grid'),
-            controller: _gridScrollController,
-            physics: LockableBouncingScrollPhysics(
-              lockedListenable: _dragSelectController.isDraggingListenable,
-            ),
-            padding: EdgeInsets.fromLTRB(
-              gridHPad,
-              isTablet ? 4 : 2,
-              gridHPad,
-              16,
-            ),
-            gridDelegate: SliverGridDelegateWithFixedCrossAxisCount(
-              crossAxisCount: crossAxisCount,
-              mainAxisSpacing: gridSpacing,
-              crossAxisSpacing: gridSpacing,
-            ),
-            itemCount: visible.length,
-            itemBuilder: (context, index) => _buildAssetGridTile(
-              visible[index],
-              index: index,
+            child: GridView.builder(
+              key: const PageStorageKey<String>('today_scan_media_grid_scroll'),
+              controller: _gridScrollController,
+              physics: LockableBouncingScrollPhysics(
+                lockedListenable: _dragSelectController.isDraggingListenable,
+              ),
+              padding: EdgeInsets.fromLTRB(
+                gridHPad,
+                isTablet ? 4 : 2,
+                gridHPad,
+                16,
+              ),
+              gridDelegate: SliverGridDelegateWithFixedCrossAxisCount(
+                crossAxisCount: crossAxisCount,
+                mainAxisSpacing: gridSpacing,
+                crossAxisSpacing: gridSpacing,
+              ),
+              itemCount: visible.length,
+              itemBuilder: (context, index) => _buildAssetGridTile(
+                visible[index],
+                index: index,
+              ),
             ),
           ),
         );
@@ -1640,85 +1664,102 @@ class _TodayCaptureScanPageState extends State<TodayCaptureScanPage>
         child: Row(
         children: <Widget>[
           Expanded(
-            child: SpringPressable(
-              key: const Key('today_scan_target_album_pill'),
-              onTap: _openTargetAlbumSheet,
-              borderRadius: 999,
-              rippleColor: widget.theme.accent,
-              child: Container(
-                padding: EdgeInsets.symmetric(
-                  horizontal: 12,
-                  vertical: compactBar ? 6.5 : 9,
-                ),
-                decoration: BoxDecoration(
-                  color: widget.theme.surfaceSecondary,
-                  borderRadius: BorderRadius.circular(999),
-                  border: Border.all(
-                    color: widget.theme.cardBorderColor,
-                    width: 0.6,
-                  ),
-                ),
-                child: Row(
-                  mainAxisSize: MainAxisSize.min,
-                  children: <Widget>[
-                    Icon(
-                      Icons.folder_open_rounded,
-                      size: 15.5,
-                      color: widget.theme.accent,
+            child: Semantics(
+              button: true,
+              enabled: !_importing,
+              excludeSemantics: true,
+              label: targetAlbum != null
+                  ? '选择目标相册，当前 ${targetAlbum.title}'
+                  : '选择目标相册，新建相册',
+              child: Opacity(
+                opacity: _importing ? 0.5 : 1.0,
+                child: SpringPressable(
+                  key: const Key('today_scan_target_album_pill'),
+                  onTap: _importing ? null : _openTargetAlbumSheet,
+                  borderRadius: 999,
+                  rippleColor: widget.theme.accent,
+                  child: Container(
+                    padding: EdgeInsets.symmetric(
+                      horizontal: 12,
+                      vertical: compactBar ? 6.5 : 9,
                     ),
-                    const SizedBox(width: 6),
-                    Flexible(
-                      child: Text(
-                        targetAlbum != null
-                            ? '收录至：${targetAlbum.title}'
-                            : '收录至：新建相册',
-                        maxLines: 1,
-                        overflow: TextOverflow.ellipsis,
-                        style: ThemeTypography.metaStyle(
-                          color: widget.theme.textPrimary,
-                          fontSize: 12.5,
-                          fontWeight: FontWeight.w500,
-                        ),
+                    decoration: BoxDecoration(
+                      color: widget.theme.surfaceSecondary,
+                      borderRadius: BorderRadius.circular(999),
+                      border: Border.all(
+                        color: widget.theme.cardBorderColor,
+                        width: 0.6,
                       ),
                     ),
-                    const SizedBox(width: 2),
-                    Icon(
-                      Icons.unfold_more_rounded,
-                      size: 15,
-                      color: widget.theme.textSecondary,
+                    child: Row(
+                      mainAxisSize: MainAxisSize.min,
+                      children: <Widget>[
+                        Icon(
+                          Icons.folder_open_rounded,
+                          size: 15.5,
+                          color: widget.theme.accent,
+                        ),
+                        const SizedBox(width: 6),
+                        Flexible(
+                          child: Text(
+                            targetAlbum != null
+                                ? '收录至：${targetAlbum.title}'
+                                : '收录至：新建相册',
+                            maxLines: 1,
+                            overflow: TextOverflow.ellipsis,
+                            style: ThemeTypography.metaStyle(
+                              color: widget.theme.textPrimary,
+                              fontSize: 12.5,
+                              fontWeight: FontWeight.w500,
+                            ),
+                          ),
+                        ),
+                        const SizedBox(width: 2),
+                        Icon(
+                          Icons.unfold_more_rounded,
+                          size: 15,
+                          color: widget.theme.textSecondary,
+                        ),
+                      ],
                     ),
-                  ],
+                  ),
                 ),
               ),
             ),
           ),
           const SizedBox(width: 10),
-          SpringPressable(
-            key: const Key('today_scan_import_btn'),
-            onTap: canImport ? _confirmImport : null,
-            borderRadius: 999,
-            rippleColor: widget.theme.accent,
-            child: Container(
-              padding: EdgeInsets.symmetric(
-                horizontal: 18,
-                vertical: compactBar ? 7.5 : 10,
-              ),
-              decoration: BoxDecoration(
-                color: canImport
-                    ? widget.theme.accent
-                    : widget.theme.surfaceSecondary,
-                borderRadius: BorderRadius.circular(999),
-              ),
-              child: Text(
-                '导入 $selectedCount',
-                maxLines: 1,
-                softWrap: false,
-                style: ThemeTypography.numeralStyle(
+          Semantics(
+            button: true,
+            enabled: canImport,
+            excludeSemantics: true,
+            label: '导入已选 $selectedCount 张照片',
+            child: SpringPressable(
+              key: const Key('today_scan_import_btn'),
+              onTap: canImport ? _confirmImport : null,
+              borderRadius: 999,
+              rippleColor: widget.theme.accent,
+              child: Container(
+                padding: EdgeInsets.symmetric(
+                  horizontal: 18,
+                  vertical: compactBar ? 7.5 : 10,
+                ),
+                decoration: BoxDecoration(
                   color: canImport
-                      ? widget.theme.onAccent
-                      : widget.theme.textSecondary.withValues(alpha: 0.65),
-                  fontSize: 13.5,
-                  fontWeight: FontWeight.w600,
+                      ? widget.theme.accent
+                      : widget.theme.surfaceSecondary,
+                  borderRadius: BorderRadius.circular(999),
+                ),
+                child: Text(
+                  '导入 $selectedCount',
+                  maxLines: 1,
+                  softWrap: false,
+                  style: ThemeTypography.numeralStyle(
+                    color: canImport
+                        ? widget.theme.onAccent
+                        : widget.theme.textSecondary.withValues(alpha: 0.65),
+                    fontSize: 13.5,
+                    fontWeight: FontWeight.w600,
+                  ),
                 ),
               ),
             ),
@@ -1738,32 +1779,45 @@ class _TodayCaptureScanPageState extends State<TodayCaptureScanPage>
       child: ColoredBox(
         color: const Color(0x66171615),
         child: Center(
-          child: OpticalSurfaceCard(
-            theme: widget.theme,
-            borderRadius: 18,
-            elevation: 0.9,
-            color: widget.theme.paperFrameBg,
-            padding: const EdgeInsets.symmetric(horizontal: 22, vertical: 16),
-            child: Row(
-              mainAxisSize: MainAxisSize.min,
-              children: <Widget>[
-                SizedBox(
-                  width: 18,
-                  height: 18,
-                  child: CircularProgressIndicator(
-                    strokeWidth: 2,
-                    color: widget.theme.accent,
-                  ),
+          child: Padding(
+            padding: const EdgeInsets.symmetric(horizontal: 24),
+            child: ConstrainedBox(
+              constraints: const BoxConstraints(maxWidth: 340),
+              child: OpticalSurfaceCard(
+                theme: widget.theme,
+                borderRadius: 18,
+                elevation: 0.9,
+                color: widget.theme.paperFrameBg,
+                padding: const EdgeInsets.symmetric(
+                  horizontal: 22,
+                  vertical: 16,
                 ),
-                const SizedBox(width: 12),
-                Text(
-                  label,
-                  style: ThemeTypography.bodyStyle(
-                    color: widget.theme.textPrimary,
-                    fontSize: 13.5,
-                  ),
+                child: Row(
+                  mainAxisSize: MainAxisSize.min,
+                  children: <Widget>[
+                    SizedBox(
+                      width: 18,
+                      height: 18,
+                      child: CircularProgressIndicator(
+                        strokeWidth: 2,
+                        color: widget.theme.accent,
+                      ),
+                    ),
+                    const SizedBox(width: 12),
+                    Flexible(
+                      child: Text(
+                        label,
+                        maxLines: 2,
+                        overflow: TextOverflow.ellipsis,
+                        style: ThemeTypography.bodyStyle(
+                          color: widget.theme.textPrimary,
+                          fontSize: 13.5,
+                        ),
+                      ),
+                    ),
+                  ],
                 ),
-              ],
+              ),
             ),
           ),
         ),
@@ -1775,45 +1829,51 @@ class _TodayCaptureScanPageState extends State<TodayCaptureScanPage>
     required Key chipKey,
     required String label,
     required bool selected,
-    required VoidCallback onTap,
+    required VoidCallback? onTap,
   }) {
+    final bool enabled = onTap != null;
     return Semantics(
       button: true,
+      enabled: enabled,
       selected: selected,
+      excludeSemantics: true,
       label: label,
-      child: SpringPressable(
-        key: chipKey,
-        onTap: onTap,
-        borderRadius: 999,
-        rippleColor: widget.theme.accent,
-        child: AnimatedContainer(
-          duration: AppMotion.reduceMotionOf(context)
-              ? Duration.zero
-              : AppMotion.quickSwitch,
-          curve: AppMotion.switchCurve,
-          padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 6.5),
-          decoration: BoxDecoration(
-            color: selected
-                ? widget.theme.controlActiveBg
-                : widget.theme.paperFrameBg,
-            borderRadius: BorderRadius.circular(999),
-            border: Border.all(
+      child: Opacity(
+        opacity: enabled ? 1.0 : 0.48,
+        child: SpringPressable(
+          key: chipKey,
+          onTap: onTap,
+          borderRadius: 999,
+          rippleColor: widget.theme.accent,
+          child: AnimatedContainer(
+            duration: AppMotion.reduceMotionOf(context)
+                ? Duration.zero
+                : AppMotion.quickSwitch,
+            curve: AppMotion.switchCurve,
+            padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 6.5),
+            decoration: BoxDecoration(
               color: selected
                   ? widget.theme.controlActiveBg
-                  : widget.theme.cardBorderColor,
-              width: 0.6,
+                  : widget.theme.paperFrameBg,
+              borderRadius: BorderRadius.circular(999),
+              border: Border.all(
+                color: selected
+                    ? widget.theme.controlActiveBg
+                    : widget.theme.cardBorderColor,
+                width: 0.6,
+              ),
             ),
-          ),
-          child: Text(
-            label,
-            maxLines: 1,
-            softWrap: false,
-            style: ThemeTypography.metaStyle(
-              color: selected
-                  ? widget.theme.controlActiveFg
-                  : widget.theme.textPrimary,
-              fontSize: 12,
-              fontWeight: selected ? FontWeight.w600 : FontWeight.w400,
+            child: Text(
+              label,
+              maxLines: 1,
+              softWrap: false,
+              style: ThemeTypography.metaStyle(
+                color: selected
+                    ? widget.theme.controlActiveFg
+                    : widget.theme.textPrimary,
+                fontSize: 12,
+                fontWeight: selected ? FontWeight.w600 : FontWeight.w400,
+              ),
             ),
           ),
         ),

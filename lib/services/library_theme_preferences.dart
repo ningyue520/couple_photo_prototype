@@ -31,7 +31,51 @@ class LibraryThemePreferences {
     this.viewerDoubleTapZooms = true,
     this.privacyRecentsBlurEnabled = false,
     this.vaultFaceDownLockEnabled = true,
+    this.clockFaceStyleId = defaultClockFaceStyleId,
+    this.clockShowSeconds = defaultClockShowSeconds,
+    this.clockAvoidFaceEnabled = defaultClockAvoidFaceEnabled,
+    this.clockSlideIntervalSeconds = defaultClockSlideIntervalSeconds,
+    this.clockAlbumFilterId,
   });
+
+  static const String defaultClockFaceStyleId = 'frosted_flip';
+  static const bool defaultClockShowSeconds = true;
+  static const bool defaultClockAvoidFaceEnabled = true;
+  static const int defaultClockSlideIntervalSeconds = 30;
+  static const String clockFavoritesFilterId = '__favorites__';
+
+  static const Set<String> validClockFaceStyleIds = <String>{
+    'frosted_flip',
+    'cinematic_glass',
+    'stacked_editorial',
+    'dot_matrix',
+    'liquid_whisper',
+  };
+
+  static const Set<int> validClockSlideIntervals = <int>{0, 15, 30, 60, 300};
+
+  /// 规范化表盘款式持久化 ID，非法或空串回落至默认首款。
+  static String normalizeClockFaceStyleId(String? raw) {
+    final normalized = raw?.trim().toLowerCase() ?? '';
+    return validClockFaceStyleIds.contains(normalized)
+        ? normalized
+        : defaultClockFaceStyleId;
+  }
+
+  /// 规范化背景照片自动轮播秒数档位，`<= 0` 归零（固定），未知正整数回落默认 30 秒。
+  static int normalizeClockSlideIntervalSeconds(int? raw) {
+    if (raw == null) return defaultClockSlideIntervalSeconds;
+    if (raw <= 0) return 0;
+    return validClockSlideIntervals.contains(raw)
+        ? raw
+        : defaultClockSlideIntervalSeconds;
+  }
+
+  /// 规范化桌面时钟相册来源 ID，空白串归 `null`（全部照片）。
+  static String? normalizeClockAlbumFilterId(String? raw) {
+    final trimmed = raw?.trim();
+    return (trimmed == null || trimmed.isEmpty) ? null : trimmed;
+  }
 
   final ThemeAtmosphere themeAtmosphere;
   final GalleryThemeId galleryTheme;
@@ -54,6 +98,13 @@ class LibraryThemePreferences {
   final bool viewerDoubleTapZooms;
   final bool privacyRecentsBlurEnabled;
   final bool vaultFaceDownLockEnabled;
+
+  // V11.8 平板全屏电子时钟相册偏好
+  final String clockFaceStyleId;
+  final bool clockShowSeconds;
+  final bool clockAvoidFaceEnabled;
+  final int clockSlideIntervalSeconds;
+  final String? clockAlbumFilterId;
 
   /// 解析当前有效主题包 ID（统一汇总手动固定、跟随系统与定时昼夜策略）。
   GalleryThemeId effectiveGalleryTheme({
@@ -212,7 +263,24 @@ class LibraryThemePreferences {
     bool? viewerDoubleTapZooms,
     bool? privacyRecentsBlurEnabled,
     bool? vaultFaceDownLockEnabled,
+    String? clockFaceStyleId,
+    bool? clockShowSeconds,
+    bool? clockAvoidFaceEnabled,
+    int? clockSlideIntervalSeconds,
+    String? clockAlbumFilterId,
+    bool clearClockAlbumFilterId = false,
   }) {
+    final nextClockFaceStyleId = normalizeClockFaceStyleId(
+      clockFaceStyleId ?? this.clockFaceStyleId,
+    );
+    final nextClockSlideIntervalSeconds = normalizeClockSlideIntervalSeconds(
+      clockSlideIntervalSeconds ?? this.clockSlideIntervalSeconds,
+    );
+    final nextClockAlbumFilterId = clearClockAlbumFilterId
+        ? null
+        : normalizeClockAlbumFilterId(
+            clockAlbumFilterId ?? this.clockAlbumFilterId,
+          );
     return LibraryThemePreferences(
       themeAtmosphere: themeAtmosphere ?? this.themeAtmosphere,
       galleryTheme: galleryTheme ?? this.galleryTheme,
@@ -242,32 +310,56 @@ class LibraryThemePreferences {
           privacyRecentsBlurEnabled ?? this.privacyRecentsBlurEnabled,
       vaultFaceDownLockEnabled:
           vaultFaceDownLockEnabled ?? this.vaultFaceDownLockEnabled,
+      clockFaceStyleId: nextClockFaceStyleId,
+      clockShowSeconds: clockShowSeconds ?? this.clockShowSeconds,
+      clockAvoidFaceEnabled:
+          clockAvoidFaceEnabled ?? this.clockAvoidFaceEnabled,
+      clockSlideIntervalSeconds: nextClockSlideIntervalSeconds,
+      clockAlbumFilterId: nextClockAlbumFilterId,
     );
   }
 
-  /// 生成持久化 JSON 字段（保留全部历史字段，V10 新偏好仅非默认或非空时落盘）。
-  Map<String, dynamic> toJsonFields() => <String, dynamic>{
-    'themeAtmosphere': themeAtmosphere.storageValue,
-    'galleryTheme': galleryTheme.storageValue,
-    'themeScheduleMode': themeScheduleMode.storageValue,
-    'dayThemeId': dayThemeId.storageValue,
-    'nightThemeId': nightThemeId.storageValue,
-    'dayStartMinutes': dayStartMinutes,
-    'nightStartMinutes': nightStartMinutes,
-    'ambientTintEnabled': ambientTintEnabled,
-    'hasSeenIntro': hasSeenIntro,
-    'motionSoundEnabled': motionSoundEnabled,
-    'spaceSaverEnabled': spaceSaverEnabled,
-    'dismissedCapsuleDate': ?dismissedCapsuleDate,
-    if (alwaysShowIntroRitual) 'alwaysShowIntroRitual': true,
-    if (lastAnniversaryIntroDate != null &&
-        lastAnniversaryIntroDate!.trim().isNotEmpty)
-      'lastAnniversaryIntroDate': lastAnniversaryIntroDate!.trim(),
-    if (!pinchDetentSoundEnabled) 'pinchDetentSoundEnabled': false,
-    if (!viewerDoubleTapZooms) 'viewerDoubleTapZooms': false,
-    if (privacyRecentsBlurEnabled) 'privacyRecentsBlurEnabled': true,
-    if (!vaultFaceDownLockEnabled) 'vaultFaceDownLockEnabled': false,
-  };
+  /// 生成持久化 JSON 字段（保留全部历史字段，V10/V11.8 新偏好仅非默认或非空时落盘）。
+  Map<String, dynamic> toJsonFields() {
+    final safeClockFaceStyleId = normalizeClockFaceStyleId(clockFaceStyleId);
+    final safeClockSlideInterval = normalizeClockSlideIntervalSeconds(
+      clockSlideIntervalSeconds,
+    );
+    final safeClockAlbumFilterId = normalizeClockAlbumFilterId(
+      clockAlbumFilterId,
+    );
+    return <String, dynamic>{
+      'themeAtmosphere': themeAtmosphere.storageValue,
+      'galleryTheme': galleryTheme.storageValue,
+      'themeScheduleMode': themeScheduleMode.storageValue,
+      'dayThemeId': dayThemeId.storageValue,
+      'nightThemeId': nightThemeId.storageValue,
+      'dayStartMinutes': dayStartMinutes,
+      'nightStartMinutes': nightStartMinutes,
+      'ambientTintEnabled': ambientTintEnabled,
+      'hasSeenIntro': hasSeenIntro,
+      'motionSoundEnabled': motionSoundEnabled,
+      'spaceSaverEnabled': spaceSaverEnabled,
+      'dismissedCapsuleDate': ?dismissedCapsuleDate,
+      if (alwaysShowIntroRitual) 'alwaysShowIntroRitual': true,
+      if (lastAnniversaryIntroDate != null &&
+          lastAnniversaryIntroDate!.trim().isNotEmpty)
+        'lastAnniversaryIntroDate': lastAnniversaryIntroDate!.trim(),
+      if (!pinchDetentSoundEnabled) 'pinchDetentSoundEnabled': false,
+      if (!viewerDoubleTapZooms) 'viewerDoubleTapZooms': false,
+      if (privacyRecentsBlurEnabled) 'privacyRecentsBlurEnabled': true,
+      if (!vaultFaceDownLockEnabled) 'vaultFaceDownLockEnabled': false,
+      if (safeClockFaceStyleId != defaultClockFaceStyleId)
+        'clockFaceStyleId': safeClockFaceStyleId,
+      if (clockShowSeconds != defaultClockShowSeconds)
+        'clockShowSeconds': clockShowSeconds,
+      if (clockAvoidFaceEnabled != defaultClockAvoidFaceEnabled)
+        'clockAvoidFaceEnabled': clockAvoidFaceEnabled,
+      if (safeClockSlideInterval != defaultClockSlideIntervalSeconds)
+        'clockSlideIntervalSeconds': safeClockSlideInterval,
+      'clockAlbumFilterId': ?safeClockAlbumFilterId,
+    };
+  }
 
   /// 从持久化 JSON 反序列化，缺失字段平滑回落默认配置。
   static LibraryThemePreferences fromJson(
@@ -374,6 +466,25 @@ class LibraryThemePreferences {
     final vaultFaceDownLockEnabled = decoded['vaultFaceDownLockEnabled'] is bool
         ? decoded['vaultFaceDownLockEnabled'] as bool
         : true;
+    final rawClockFaceStyleId = decoded['clockFaceStyleId'];
+    final clockFaceStyleId = normalizeClockFaceStyleId(
+      rawClockFaceStyleId is String ? rawClockFaceStyleId : null,
+    );
+    final clockShowSeconds = decoded['clockShowSeconds'] is bool
+        ? decoded['clockShowSeconds'] as bool
+        : defaultClockShowSeconds;
+    final clockAvoidFaceEnabled = decoded['clockAvoidFaceEnabled'] is bool
+        ? decoded['clockAvoidFaceEnabled'] as bool
+        : defaultClockAvoidFaceEnabled;
+    final rawClockSlideInterval = decoded['clockSlideIntervalSeconds'];
+    final int clockSlideIntervalSeconds =
+        rawClockSlideInterval is num && rawClockSlideInterval.isFinite
+        ? normalizeClockSlideIntervalSeconds(rawClockSlideInterval.toInt())
+        : defaultClockSlideIntervalSeconds;
+    final rawClockAlbumFilterId = decoded['clockAlbumFilterId'];
+    final clockAlbumFilterId = normalizeClockAlbumFilterId(
+      rawClockAlbumFilterId is String ? rawClockAlbumFilterId : null,
+    );
 
     return LibraryThemePreferences(
       themeAtmosphere: themeAtmosphere,
@@ -395,6 +506,11 @@ class LibraryThemePreferences {
       viewerDoubleTapZooms: viewerDoubleTapZooms,
       privacyRecentsBlurEnabled: privacyRecentsBlurEnabled,
       vaultFaceDownLockEnabled: vaultFaceDownLockEnabled,
+      clockFaceStyleId: clockFaceStyleId,
+      clockShowSeconds: clockShowSeconds,
+      clockAvoidFaceEnabled: clockAvoidFaceEnabled,
+      clockSlideIntervalSeconds: clockSlideIntervalSeconds,
+      clockAlbumFilterId: clockAlbumFilterId,
     );
   }
 

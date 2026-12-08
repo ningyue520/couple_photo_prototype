@@ -5,6 +5,7 @@ import 'package:flutter/services.dart';
 import 'package:flutter/widgets.dart';
 
 import '../models/album_model.dart';
+import '../models/text_highlight_span.dart';
 import '../models/vault_model.dart';
 import '../models/voice_note_model.dart';
 import '../utils/image_providers.dart';
@@ -85,6 +86,7 @@ class VaultStore extends ChangeNotifier {
   int _sessionEpoch = 0;
   int _transferOpSeq = 0;
   int _screenSecureOpSeq = 0;
+  final Map<String, int> _transientScreenSecureTokenCounts = <String, int>{};
   bool _disposed = false;
 
   VaultService get service => _service;
@@ -130,6 +132,8 @@ class VaultStore extends ChangeNotifier {
   bool get biometricAvailable => _status.biometricAvailable;
   bool get biometricEnabled => _status.biometricEnabled;
   bool get screenSecureEnabled => _status.screenSecureEnabled;
+  bool get hasTransientScreenSecure =>
+      _transientScreenSecureTokenCounts.isNotEmpty;
   int get lockoutRemainingMs => _status.lockoutRemainingMs;
   int get failedAttempts => _status.failedAttempts;
   bool get busy => _busy;
@@ -408,6 +412,54 @@ class VaultStore extends ChangeNotifier {
     }
   }
 
+  /// 为敏感页面（如暗室门禁 PIN 输入、设密抽屉、空间主密钥二维码配对、火漆口令输入）
+  /// 按 token 引用计数申请临时防截屏与多任务防窥保护（转发原生 `VaultSecurityController`，
+  /// 同时驱动顶层切后台模糊防窥遮罩）。
+  Future<void> acquireTransientScreenSecure(String token) async {
+    final clean = token.trim();
+    if (_disposed || clean.isEmpty) return;
+    final current = _transientScreenSecureTokenCounts[clean] ?? 0;
+    if (current == 0 && _transientScreenSecureTokenCounts.length >= 64) return;
+    _transientScreenSecureTokenCounts[clean] = (current + 1).clamp(1, 64);
+    if (current == 0) {
+      _safeNotify();
+    }
+    try {
+      await VaultService.defaultChannel.invokeMethod<Object?>(
+        'acquireTransientScreenSecure',
+        <String, Object?>{'token': clean},
+      );
+    } on MissingPluginException {
+      // 纯 Dart / 桌面测试环境安全忽略，保留内存引用计数供顶层防窥遮罩校验。
+    } on PlatformException {
+      // 忽略偶发平台异常，避免阻断敏感界面渲染。
+    } catch (_) {}
+  }
+
+  /// 释放由 [acquireTransientScreenSecure] 申请的临时防截屏保护（按 token 引用计数递减）。
+  Future<void> releaseTransientScreenSecure(String token) async {
+    final clean = token.trim();
+    if (clean.isEmpty) return;
+    final current = _transientScreenSecureTokenCounts[clean];
+    if (current == null || current <= 0) return;
+    if (current <= 1) {
+      _transientScreenSecureTokenCounts.remove(clean);
+      _safeNotify();
+    } else {
+      _transientScreenSecureTokenCounts[clean] = current - 1;
+    }
+    try {
+      await VaultService.defaultChannel.invokeMethod<Object?>(
+        'releaseTransientScreenSecure',
+        <String, Object?>{'token': clean},
+      );
+    } on MissingPluginException {
+      // 纯 Dart / 桌面测试环境安全忽略。
+    } on PlatformException {
+      // 忽略偶发平台异常。
+    } catch (_) {}
+  }
+
   /// 将公开相册中的指定照片迁入当前已解锁的隐私暗室（兼容既有 `List<VaultPhotoItem>` 返回类型，
   /// 并同步更新 [lastTransferResult] 区分「迁移完成」与「迁移尚在处理」）。
   Future<List<VaultPhotoItem>> movePhotosToVault({
@@ -616,7 +668,22 @@ class VaultStore extends ChangeNotifier {
 
             final extraHearts = interactionStore.extraHeartsFor(photo.id);
             final userWhispers = List<WhisperNote>.unmodifiable(
-              interactionStore.userWhispersFor(photo.id),
+              interactionStore.userWhispersFor(photo.id).map((note) {
+                final spans = interactionStore.whisperHighlightsFor(
+                  photo.id,
+                  note,
+                );
+                return note.copyWith(highlights: spans);
+              }),
+            );
+            final presetWhispers = List<WhisperNote>.unmodifiable(
+              photo.presetWhispers.map((preset) {
+                final spans = interactionStore.whisperHighlightsFor(
+                  photo.id,
+                  preset,
+                );
+                return preset.copyWith(highlights: spans);
+              }),
             );
             final (width, height) = _resolveDimensions(photo);
 
@@ -646,7 +713,7 @@ class VaultStore extends ChangeNotifier {
                 fileSizeBytes: photo.fileSizeBytes ?? photoRes.fileSizeBytes,
                 extraHearts: extraHearts,
                 initialHearts: photo.initialHearts,
-                presetWhispers: photo.presetWhispers,
+                presetWhispers: presetWhispers,
                 timeLabel: photo.timeLabel,
                 aspectHint: photo.aspectHint,
                 weatherTag: photo.weatherTag,
@@ -2125,6 +2192,7 @@ class VaultStore extends ChangeNotifier {
 
       final rawHearts = interactionsSnapshot?['hearts'];
       final rawWhispers = interactionsSnapshot?['whispers'];
+      final rawWhisperHighlights = interactionsSnapshot?['whisperHighlights'];
       final incomingEnvelopeVoices = _extractVoiceNotesFromSnapshot(
         interactionsSnapshot ?? const <String, dynamic>{},
       );
@@ -2201,24 +2269,40 @@ class VaultStore extends ChangeNotifier {
         final extraHearts = rawHearts is Map && rawHearts[photo.id] is num
             ? (rawHearts[photo.id] as num).toInt().clamp(0, 999999)
             : 0;
+        final photoHighlightsMap = _extractPhotoWhisperHighlightsRaw(
+          rawWhisperHighlights,
+          photo.id,
+        );
         final userWhispers = <WhisperNote>[];
         if (rawWhispers is Map && rawWhispers[photo.id] is List) {
           for (final item in rawWhispers[photo.id] as List) {
-            if (item is Map<String, dynamic>) {
+            WhisperNote? parsedNote;
+            if (item is WhisperNote) {
+              parsedNote = item;
+            } else if (item is Map<String, dynamic>) {
               try {
-                userWhispers.add(WhisperNote.fromJson(item));
+                parsedNote = WhisperNote.fromJson(item);
               } catch (_) {}
             } else if (item is Map) {
               try {
-                userWhispers.add(
-                  WhisperNote.fromJson(
-                    item.map((k, v) => MapEntry(k.toString(), v)),
-                  ),
+                parsedNote = WhisperNote.fromJson(
+                  item.map((k, v) => MapEntry(k.toString(), v)),
                 );
               } catch (_) {}
             }
+            if (parsedNote != null) {
+              userWhispers.add(
+                _applyHighlightsFromSnapshotMap(parsedNote, photoHighlightsMap),
+              );
+            }
           }
         }
+        final presetWhispers = List<WhisperNote>.unmodifiable(
+          photo.presetWhispers.map(
+            (preset) =>
+                _applyHighlightsFromSnapshotMap(preset, photoHighlightsMap),
+          ),
+        );
 
         final (width, height) = _resolveDimensions(photo);
         var nextId = photo.id.trim().isEmpty
@@ -2260,7 +2344,7 @@ class VaultStore extends ChangeNotifier {
             fileSizeBytes: photo.fileSizeBytes ?? 0,
             extraHearts: extraHearts,
             initialHearts: photo.initialHearts,
-            presetWhispers: photo.presetWhispers,
+            presetWhispers: presetWhispers,
             timeLabel: photo.timeLabel,
             aspectHint: photo.aspectHint,
             weatherTag: photo.weatherTag,
@@ -2751,6 +2835,26 @@ class VaultStore extends ChangeNotifier {
   @override
   void dispose() {
     _disposed = true;
+    if (_transientScreenSecureTokenCounts.isNotEmpty) {
+      final leakedEntries = Map<String, int>.from(
+        _transientScreenSecureTokenCounts,
+      );
+      _transientScreenSecureTokenCounts.clear();
+      for (final entry in leakedEntries.entries) {
+        for (var i = 0; i < entry.value; i++) {
+          try {
+            unawaited(
+              VaultService.defaultChannel
+                  .invokeMethod<Object?>(
+                    'releaseTransientScreenSecure',
+                    <String, Object?>{'token': entry.key},
+                  )
+                  .catchError((Object _) => null),
+            );
+          } catch (_) {}
+        }
+      }
+    }
     _items = const <VaultPhotoItem>[];
     _voiceNotes = const <String, VoiceNoteAttachment>{};
     _pendingTransfers = const <VaultPendingTransfer>[];
@@ -2824,6 +2928,8 @@ Map<String, dynamic> _buildRestoreInteractionsSnapshot(
 }) {
   final hearts = <String, int>{};
   final whispers = <String, List<Map<String, dynamic>>>{};
+  final whisperHighlights =
+      <String, Map<String, List<Map<String, dynamic>>>>{};
   final restoredVoices = <String, Map<String, dynamic>>{};
   for (final item in targets) {
     final heartsCount = item.extraHearts > 0
@@ -2837,19 +2943,91 @@ Map<String, dynamic> _buildRestoreInteractionsSnapshot(
           .map((w) => w.toJson())
           .toList(growable: false);
     }
+    final itemHighlights = whisperHighlights[item.id] ??
+        <String, List<Map<String, dynamic>>>{};
+    void collectHighlights(List<WhisperNote> notes) {
+      for (final note in notes) {
+        if (note.highlights.isEmpty || note.text.isEmpty) continue;
+        final normalized = TextHighlightSpan.normalizeForText(
+          note.highlights,
+          note.text,
+        );
+        if (normalized.isEmpty) continue;
+        final noteKey = MemoryInteractionStore.whisperNoteKey(note);
+        itemHighlights[noteKey] = normalized
+            .map((span) => span.toJson())
+            .toList(growable: false);
+      }
+    }
+
+    collectHighlights(item.presetWhispers);
+    collectHighlights(item.whispers);
+    if (itemHighlights.isNotEmpty) {
+      whisperHighlights[item.id] = itemHighlights;
+    }
     final voice = voiceNotes[item.id];
     if (voice != null) {
       restoredVoices[item.id] = voice.toJson();
     }
   }
-  if (hearts.isEmpty && whispers.isEmpty && restoredVoices.isEmpty) {
+  if (hearts.isEmpty &&
+      whispers.isEmpty &&
+      whisperHighlights.isEmpty &&
+      restoredVoices.isEmpty) {
     return const <String, dynamic>{};
   }
   return <String, dynamic>{
     'hearts': hearts,
     'whispers': whispers,
+    if (whisperHighlights.isNotEmpty) 'whisperHighlights': whisperHighlights,
     if (restoredVoices.isNotEmpty) 'voiceNotes': restoredVoices,
   };
+}
+
+Map<String, Object?>? _extractPhotoWhisperHighlightsRaw(
+  Object? rawWhisperHighlights,
+  String photoId,
+) {
+  if (rawWhisperHighlights is! Map || rawWhisperHighlights.isEmpty) {
+    return null;
+  }
+  final rawForPhoto =
+      rawWhisperHighlights[photoId] ?? rawWhisperHighlights[photoId.trim()];
+  if (rawForPhoto is! Map || rawForPhoto.isEmpty) {
+    return null;
+  }
+  final result = <String, Object?>{};
+  for (final entry in rawForPhoto.entries) {
+    final key = entry.key?.toString() ?? '';
+    if (key.isEmpty) continue;
+    result[key] = entry.value;
+  }
+  return result.isEmpty ? null : result;
+}
+
+WhisperNote _applyHighlightsFromSnapshotMap(
+  WhisperNote note,
+  Map<String, Object?>? photoHighlightsMap,
+) {
+  if (photoHighlightsMap == null ||
+      photoHighlightsMap.isEmpty ||
+      note.text.isEmpty) {
+    return note;
+  }
+  final primaryKey = MemoryInteractionStore.whisperNoteKey(note);
+  Object? rawSpans = photoHighlightsMap[primaryKey];
+  if (rawSpans == null && note.noteId.trim().isNotEmpty) {
+    rawSpans =
+        photoHighlightsMap[MemoryInteractionStore.legacyWhisperNoteKey(note)];
+  }
+  if (rawSpans == null) {
+    return note;
+  }
+  final parsed = TextHighlightSpan.parseList(rawSpans, text: note.text);
+  if (parsed.isEmpty) {
+    return note;
+  }
+  return note.copyWith(highlights: parsed);
 }
 
 String _encodeVaultStateJson({
@@ -2941,7 +3119,7 @@ PhotoItem _toPublicPhotoItem(
     weatherTag: item.weatherTag,
     exifTag: item.exifTag,
     initialHearts: item.initialHearts,
-    presetWhispers: item.presetWhispers,
+    presetWhispers: List<WhisperNote>.unmodifiable(item.presetWhispers),
     dateLabel: resolvedDate,
     createdAtMs: item.createdAtMs ?? item.addedAt,
     takenAtMs: item.takenAtMs,

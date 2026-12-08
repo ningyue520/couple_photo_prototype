@@ -4,6 +4,7 @@ import 'dart:io';
 
 import 'package:couple_photo_prototype/models/couple_space_model.dart';
 import 'package:couple_photo_prototype/services/sync/cloud_sync_transport.dart';
+import 'package:couple_photo_prototype/services/sync/couple_space_store.dart';
 import 'package:couple_photo_prototype/services/sync/couple_sync_protocol.dart';
 import 'package:couple_photo_prototype/services/sync/lan_realtime_transport.dart';
 import 'package:couple_photo_prototype/services/sync/webdav_sync_transport.dart';
@@ -2021,7 +2022,7 @@ void main() {
       expect(signals.length, 2);
       expect(signals.last.unboundAtMs, 1765040003000);
 
-      // 3. 上行 notifySpaceUnbound 写入标准 32-hex 哈希墓碑（零明文 spaceId）
+      // 3. 上行 notifySpaceUnbound 必须同时传 spaceId 与标准 32-hex 哈希墓碑（供原生派生 unbindKey 签发 X-WithYou-Unbind-Proof）
       final marked = await transport.notifySpaceUnbound(
         spaceId: spaceId,
         initiatorMemberId: 'member_a',
@@ -2033,7 +2034,21 @@ void main() {
       );
       final markArgs = markCall.arguments as Map;
       expect(markArgs['spaceIdHash'], expectedHash);
-      expect(markArgs.containsKey('spaceId'), isFalse);
+      expect(markArgs['spaceId'], spaceId);
+
+      // 4. 负向红队：原生上报 UNVERIFIED_SPACE_UNBOUND / spaceUnbound=false 绝不触发解绑或断连 DoS
+      final beforeCount = signals.length;
+      transport.handleNativeEvent(<String, Object?>{
+        'type': 'lan_space_unbound',
+        'spaceUnbound': false,
+        'unverifiedSpaceUnbound': true,
+        'statusCode': 410,
+        'errorCode': 'UNVERIFIED_SPACE_UNBOUND',
+        'spaceIdHash': expectedHash,
+        'detectedAtMs': 1765040006000,
+      });
+      await Future<void>.delayed(Duration.zero);
+      expect(signals.length, beforeCount);
     });
 
     test('WebDAV：加密 spaceUnbind 信封无锁落盘 ops/<member>/<cursor>.enc 并被离线伴侣拉回解密', () async {
@@ -2355,6 +2370,623 @@ void main() {
       expect(offlineSignals.single.statusCode, 410);
       expect(offlineSignals.single.initiatorMemberId, 'member_a');
       expect(offlineSignals.single.unboundAtMs, unboundAtMs);
+      expect(offlineSignals.single.verifiedCryptographically, isFalse);
+    });
+  });
+
+  group('V11.2 传输层安全红队回归（禁盲信410布尔 / WebDAV密文墓碑 / 同屏sentAtMs / 跨通道游标隔离 / LAN pair_ack Fail-Closed）', () {
+    test('Cloud：彻底禁止盲信远端 JSON verifiedCryptographically 布尔，仅本地真验签 unbindProof 放行且 GET /ops 宽限期不短路', () async {
+      const spaceId = 'space_cloud_proof_rt01';
+      const spaceKey = 'v11-2-cloud-proof-master-key-material';
+      const unboundAtMs = 1765090001000;
+      final validProof = SyncCryptoHelper.computeCloudUnbindProof(
+        spaceKeyMaterial: spaceKey,
+        spaceId: spaceId,
+        unboundByMemberId: 'member_a',
+        unboundAtMs: unboundAtMs,
+      );
+      var mode = 'forged_bool_410';
+
+      CloudHttpResponse jsonResp(int statusCode, Map<String, Object?> body) =>
+          CloudHttpResponse(
+            statusCode: statusCode,
+            bodyBytes: Uint8List.fromList(utf8.encode(jsonEncode(body))),
+          );
+
+      final httpClient = _FakeCloudHttpClient((call) async {
+        final path = call.uri.path;
+        if (call.method == 'GET' && path == '/v1/health') {
+          return jsonResp(200, <String, Object?>{
+            'status': 'ok',
+            'e2eeRequired': true,
+            'zeroKnowledge': true,
+            'apiVersion': 1,
+            'protocolVersion': 1,
+          });
+        }
+        if (call.method == 'GET' && path == '/v1/spaces/$spaceId/ops') {
+          if (mode == 'forged_bool_410') {
+            // 恶意中继伪造 verifiedCryptographically=true 但无有效 unbindProof
+            return jsonResp(410, <String, Object?>{
+              'error': 'SPACE_UNBOUND',
+              'spaceId': spaceId,
+              'unboundByMemberId': 'member_a',
+              'unboundAtMs': unboundAtMs,
+              'verifiedCryptographically': true,
+              'unbindProofVerified': true,
+              'unbindProof':
+                  '000000000000000000000000000000000000000000000000000000000000dead',
+            });
+          }
+          if (mode == 'valid_proof_410') {
+            return jsonResp(410, <String, Object?>{
+              'error': 'SPACE_UNBOUND',
+              'spaceId': spaceId,
+              'unboundByMemberId': 'member_a',
+              'unboundAtMs': unboundAtMs,
+              'unbindProof': validProof,
+            });
+          }
+          // 宽限期 200 返回加密 spaceUnbind OpLog，绝不提前短路吞掉
+          final env = _makeSealedEnvelope(
+            envelopeId: 'env_cloud_final_unbind_01',
+            spaceId: spaceId,
+            memberId: 'member_a',
+            deviceId: 'dev_phone_a',
+            spaceKey: spaceKey,
+            sentAtMs: unboundAtMs,
+            cursor: '9',
+          );
+          return jsonResp(200, <String, Object?>{
+            'ok': true,
+            'spaceUnbound': true,
+            'unboundByMemberId': 'member_a',
+            'unboundAtMs': unboundAtMs,
+            'unbindProof': validProof,
+            'nextCursor': '9',
+            'hasMore': false,
+            'items': <Object?>[
+              <String, Object?>{
+                'serverCursor': '9',
+                'envelope': <String, Object?>{
+                  'opId': env.envelopeId,
+                  'spaceId': env.spaceId,
+                  'senderMemberId': env.senderMemberId,
+                  'senderDeviceId': env.senderDeviceId,
+                  'keyVersion': env.keyVersion,
+                  'sentAtMs': env.sentAtMs,
+                  'nonceB64': env.nonceB64,
+                  'ciphertextB64': env.ciphertextB64,
+                  'authTagB64': env.authTagB64,
+                  'aadB64': env.aadB64,
+                  'opCount': env.opCount,
+                  'contentDigest': env.contentDigest,
+                },
+              },
+            ],
+          });
+        }
+        return jsonResp(404, const <String, Object?>{});
+      });
+
+      Future<bool> verifier({
+        required String spaceId,
+        required String unboundByMemberId,
+        required int unboundAtMs,
+        required String unbindProof,
+      }) async {
+        return SyncCryptoHelper.verifyCloudUnbindProof(
+          spaceKeyMaterial: spaceKey,
+          spaceId: spaceId,
+          unboundByMemberId: unboundByMemberId,
+          unboundAtMs: unboundAtMs,
+          actualProof: unbindProof,
+        );
+      }
+
+      // 1) 恶意伪造 JSON 布尔 + 错误 unbindProof：HTTP 410 与 WS space_unbound 均必须判为 verifiedCryptographically == false
+      final wsConn1 = _FakeCloudWebSocketConnector();
+      final t1 = CloudSyncTransport(
+        httpClient: httpClient,
+        webSocketConnector: wsConn1,
+        unbindProofVerifier: verifier,
+      );
+      addTearDown(t1.dispose);
+      final signals1 = <RemoteUnbindSignal>[];
+      t1.remoteUnbindSignals.listen(signals1.add);
+      expect(
+        await t1.connect(
+          const SyncTransportConfig(
+            spaceId: spaceId,
+            memberId: 'member_b',
+            deviceId: 'dev_pad_b',
+            cloudBaseUrl: 'https://sync.example.com',
+            sessionToken: 'tok_b',
+          ),
+        ),
+        isTrue,
+      );
+      wsConn1.connections.single.injectServerFrame(<String, Object?>{
+        'type': 'space_unbound',
+        'spaceId': spaceId,
+        'unboundByMemberId': 'member_a',
+        'unboundAtMs': unboundAtMs,
+        'verifiedCryptographically': true,
+        'unbindProofVerified': true,
+      });
+      await Future<void>.delayed(const Duration(milliseconds: 30));
+      expect(signals1.length, 1);
+      expect(signals1.single.verifiedCryptographically, isFalse);
+
+      // HTTP 410 伪造布尔同样被驳回为 false
+      final tHttpForged = CloudSyncTransport(
+        httpClient: httpClient,
+        webSocketConnector: _FakeCloudWebSocketConnector(),
+        enableRealtimeWebSocket: false,
+        unbindProofVerifier: verifier,
+      );
+      addTearDown(tHttpForged.dispose);
+      final httpForgedSignals = <RemoteUnbindSignal>[];
+      tHttpForged.remoteUnbindSignals.listen(httpForgedSignals.add);
+      await tHttpForged.connect(
+        const SyncTransportConfig(
+          spaceId: spaceId,
+          memberId: 'member_b',
+          deviceId: 'dev_pad_b',
+          cloudBaseUrl: 'https://sync.example.com',
+          sessionToken: 'tok_b',
+        ),
+      );
+      await tHttpForged.pullEnvelopes(sinceCursor: '0');
+      await Future<void>.delayed(const Duration(milliseconds: 20));
+      expect(httpForgedSignals.length, 1);
+      expect(httpForgedSignals.single.verifiedCryptographically, isFalse);
+
+      // 2) 真 unbindProof 经本地验签通过 -> verifiedCryptographically == true
+      mode = 'valid_proof_410';
+      final tValid = CloudSyncTransport(
+        httpClient: httpClient,
+        webSocketConnector: _FakeCloudWebSocketConnector(),
+        enableRealtimeWebSocket: false,
+        unbindProofVerifier: verifier,
+      );
+      addTearDown(tValid.dispose);
+      final validSignals = <RemoteUnbindSignal>[];
+      tValid.remoteUnbindSignals.listen(validSignals.add);
+      await tValid.connect(
+        const SyncTransportConfig(
+          spaceId: spaceId,
+          memberId: 'member_b',
+          deviceId: 'dev_pad_b',
+          cloudBaseUrl: 'https://sync.example.com',
+          sessionToken: 'tok_b',
+        ),
+      );
+      await tValid.pullEnvelopes(sinceCursor: '0');
+      await Future<void>.delayed(const Duration(milliseconds: 20));
+      expect(validSignals.length, 1);
+      expect(validSignals.single.verifiedCryptographically, isTrue);
+
+      // 3) 宽限期 GET /ops 返回 200 + spaceUnbound=true + 最终加密信封 -> 完整交付信封不短路
+      mode = 'grace_200_ops';
+      final tGrace = CloudSyncTransport(
+        httpClient: httpClient,
+        webSocketConnector: _FakeCloudWebSocketConnector(),
+        enableRealtimeWebSocket: false,
+        unbindProofVerifier: verifier,
+      );
+      addTearDown(tGrace.dispose);
+      await tGrace.connect(
+        const SyncTransportConfig(
+          spaceId: spaceId,
+          memberId: 'member_b',
+          deviceId: 'dev_pad_b',
+          cloudBaseUrl: 'https://sync.example.com',
+          sessionToken: 'tok_b',
+        ),
+      );
+      final gracePull = await tGrace.pullEnvelopes(sinceCursor: '0');
+      expect(gracePull.isOk, isTrue);
+      expect(gracePull.envelopes.length, 1);
+      expect(gracePull.envelopes.single.envelopeId, 'env_cloud_final_unbind_01');
+    });
+
+    test('WebDAV：unbind_tombstone.enc 强制 AEAD 加密零明文 PII、遇墓碑不短路加密 OpLog、且拦截第三方成员目录', () async {
+      const davCh = MethodChannel('test/webdav_v112_aead_tombstone_ch');
+      final storage = <String, Uint8List>{};
+      final entries = <Map<String, Object?>>[];
+      var mockMemberDirs = <String>['member_a', 'member_b'];
+
+      TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger
+          .setMockMethodCallHandler(davCh, (MethodCall call) async {
+            final args = call.arguments is Map
+                ? Map<String, Object?>.from(call.arguments as Map)
+                : const <String, Object?>{};
+            switch (call.method) {
+              case 'saveWebDavConfig':
+              case 'testWebDavConnection':
+                return <String, Object?>{'ok': true};
+              case 'webDavPutEncrypted':
+                final relPath = args['relativePath'] as String;
+                final bytes = args['encryptedBytes'] as Uint8List;
+                storage[relPath] = Uint8List.fromList(bytes);
+                final isTombstone = relPath.endsWith(
+                  WebDavPathSpec.unbindTombstoneFileName,
+                );
+                entries.add(<String, Object?>{
+                  'memberId': args['memberId'],
+                  'cursor': args['cursor'],
+                  'name': isTombstone
+                      ? WebDavPathSpec.unbindTombstoneFileName
+                      : '${args['cursor']}.enc',
+                  'relativePath': relPath,
+                });
+                return <String, Object?>{'ok': true, 'bytesSent': bytes.length};
+              case 'webDavListOps':
+                return <String, Object?>{
+                  'ok': true,
+                  'entries': List<Map<String, Object?>>.from(entries),
+                  'memberDirectories': mockMemberDirs,
+                };
+              case 'webDavGetEncrypted':
+                final relPath = args['relativePath'] as String;
+                final data = storage[relPath];
+                return <String, Object?>{
+                  'ok': data != null,
+                  'encryptedBytes': data,
+                };
+              default:
+                return null;
+            }
+          });
+      addTearDown(() {
+        TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger
+            .setMockMethodCallHandler(davCh, null);
+      });
+
+      const spaceId = 'space_dav_v112_aead_01';
+      const spaceKey = 'v11-2-webdav-aead-tombstone-key';
+
+      final transportA = WebDavSyncTransport(channel: davCh);
+      addTearDown(transportA.dispose);
+      expect(
+        await transportA.connect(
+          const SyncTransportConfig(
+            spaceId: spaceId,
+            memberId: 'member_a',
+            deviceId: 'dev_phone_a',
+            webdavBaseUrl: 'https://dav.jianguoyun.com/dav/',
+            extra: <String, Object?>{'spaceKeyMaterial': spaceKey},
+          ),
+        ),
+        isTrue,
+      );
+
+      // 1) 先推一条加密 OpLog，再写入加密解绑墓碑（含敏感昵称与解绑理由）
+      final env = _makeSealedEnvelope(
+        envelopeId: 'env_dav_before_tombstone',
+        spaceId: spaceId,
+        memberId: 'member_a',
+        deviceId: 'dev_phone_a',
+        spaceKey: spaceKey,
+        sentAtMs: 1765091000000,
+      );
+      expect((await transportA.pushEnvelopes(<SyncEnvelopeV1>[env])).accepted, isTrue);
+      final putTomb = await transportA.notifySpaceUnbound(
+        spaceId: spaceId,
+        initiatorMemberId: 'member_a',
+        initiatorDisplayName: '绝密伴侣昵称_SECRET_PII',
+        unboundAtMs: 1765091005000,
+        reason: '私密解绑原因_SECRET_REASON',
+      );
+      expect(putTomb, isTrue);
+
+      final tombstoneBytes = storage[WebDavPathSpec.unbindTombstoneFileName]!;
+      final rawLatin = latin1.decode(tombstoneBytes, allowInvalid: true);
+      expect(rawLatin, isNot(contains('SECRET_PII')));
+      expect(rawLatin, isNot(contains('SECRET_REASON')));
+      expect(rawLatin, isNot(contains('SPACE_UNBOUND')));
+      expect(rawLatin, isNot(contains('member_a')));
+
+      // 2) B 端首次拉取：遇墓碑绝不短路同批加密 OpLog，完整返回 envelopes 且 hasMore == true
+      final transportB = WebDavSyncTransport(channel: davCh);
+      addTearDown(transportB.dispose);
+      final signalsB = <RemoteUnbindSignal>[];
+      transportB.remoteUnbindSignals.listen(signalsB.add);
+      expect(
+        await transportB.connect(
+          const SyncTransportConfig(
+            spaceId: spaceId,
+            memberId: 'member_b',
+            deviceId: 'dev_pad_b',
+            webdavBaseUrl: 'https://dav.jianguoyun.com/dav/',
+            extra: <String, Object?>{
+              'partnerMemberId': 'member_a',
+              'spaceKeyMaterial': spaceKey,
+            },
+          ),
+        ),
+        isTrue,
+      );
+      final pull1 = await transportB.pullEnvelopes();
+      expect(pull1.isOk, isTrue);
+      expect(pull1.envelopes.length, 1);
+      expect(pull1.envelopes.single.envelopeId, 'env_dav_before_tombstone');
+      expect(pull1.hasMore, isTrue);
+      expect(signalsB, isEmpty);
+
+      // 3) 第二轮拉取无剩余常规 OpLog -> 下载并解密验签 unbind_tombstone.enc -> verifiedCryptographically == true
+      final pull2 = await transportB.pullEnvelopes(sinceCursor: pull1.nextCursor);
+      expect(pull2.errorCode, RemoteUnbindSignal.errorCodeSpaceUnbound);
+      await Future<void>.delayed(Duration.zero);
+      expect(signalsB.length, 1);
+      expect(signalsB.single.verifiedCryptographically, isTrue);
+      expect(signalsB.single.initiatorMemberId, 'member_a');
+
+      // 4) 第三方成员目录审计：memberDirectories 出现未知第 3 成员立即拦截
+      mockMemberDirs = <String>['member_a', 'member_b', 'intruder_member_c'];
+      final transportC = WebDavSyncTransport(channel: davCh);
+      addTearDown(transportC.dispose);
+      await transportC.connect(
+        const SyncTransportConfig(
+          spaceId: spaceId,
+          memberId: 'member_b',
+          deviceId: 'dev_pad_b',
+          webdavBaseUrl: 'https://dav.jianguoyun.com/dav/',
+          extra: <String, Object?>{'partnerMemberId': 'member_a'},
+        ),
+      );
+      final thirdRes = await transportC.pullEnvelopes();
+      expect(thirdRes.isOk, isFalse);
+      expect(thirdRes.errorCode, 'THIRD_PARTY_MEMBER_DETECTED');
+    });
+
+    test('Cloud 同屏 sentAtMs 与 Worker ALLOWED_WS_CO_VIEW_KEYS 100% 对齐，且下行兼容 serverTimeMs', () async {
+      final workerSrc = File(
+        'server_blueprint${Platform.pathSeparator}cloudflare_worker${Platform.pathSeparator}src${Platform.pathSeparator}index.ts',
+      ).readAsStringSync();
+      final allowStart = workerSrc.indexOf('const ALLOWED_WS_CO_VIEW_KEYS');
+      expect(allowStart, greaterThan(-1));
+      final allowBlock = workerSrc.substring(allowStart, allowStart + 500);
+      expect(allowBlock, contains("'sentAtMs'"));
+
+      final wsConn = _FakeCloudWebSocketConnector();
+      final httpClient = _FakeCloudHttpClient((call) async {
+        if (call.method == 'GET' && call.uri.path == '/v1/health') {
+          return CloudHttpResponse(
+            statusCode: 200,
+            bodyBytes: Uint8List.fromList(
+              utf8.encode(
+                '{"status":"ok","e2eeRequired":true,"zeroKnowledge":true,"apiVersion":1,"protocolVersion":1}',
+              ),
+            ),
+          );
+        }
+        return CloudHttpResponse(
+          statusCode: 200,
+          bodyBytes: Uint8List.fromList(utf8.encode('{}')),
+        );
+      });
+
+      final transport = CloudSyncTransport(
+        httpClient: httpClient,
+        webSocketConnector: wsConn,
+        coViewEncryptor: ({
+          required String spaceId,
+          required String memberId,
+          required String deviceId,
+          required String signalId,
+          required String plaintextJson,
+          required int sentAtMs,
+        }) async {
+          return EncryptedCoViewEnvelope(
+            senderMemberId: memberId,
+            senderDeviceId: deviceId,
+            keyVersion: 1,
+            nonceB64: base64Encode(List<int>.filled(12, 7)),
+            ciphertextB64: base64Encode(utf8.encode(plaintextJson)),
+            authTagB64: base64Encode(List<int>.filled(16, 9)),
+          );
+        },
+        coViewDecryptor: ({
+          required String spaceId,
+          required EncryptedCoViewEnvelope envelope,
+        }) async {
+          return utf8.decode(base64Decode(envelope.ciphertextB64));
+        },
+        nowMsProvider: () => 1765092000000,
+      );
+      addTearDown(transport.dispose);
+
+      final received = <CoViewState>[];
+      transport.inboundCoViewSignals.listen(received.add);
+      await transport.connect(
+        const SyncTransportConfig(
+          spaceId: 'space_coview_01',
+          memberId: 'member_a',
+          deviceId: 'dev_a',
+          cloudBaseUrl: 'https://sync.example.com',
+          sessionToken: 'tok_a',
+        ),
+      );
+      final sent = await transport.sendCoViewSignal(
+        const CoViewState(
+          sessionId: 'cv_align_01',
+          activeAlbumId: 'alb_1',
+          activePhotoId: 'p_1',
+          leaderMemberId: 'member_a',
+          leaderDeviceId: 'dev_a',
+          updatedAtMs: 1765092000000,
+        ),
+      );
+      expect(sent, isTrue);
+      final outbound = jsonDecode(wsConn.connections.single.sentFrames.single)
+          as Map<String, dynamic>;
+      expect(outbound['sentAtMs'], 1765092000000);
+
+      // 下行仅含 serverTimeMs（不含 sentAtMs）也能通过时间窗校验并成功解密发射
+      final incomingPlain = jsonEncode(
+        const CoViewState(
+          sessionId: 'cv_align_02',
+          activeAlbumId: 'alb_1',
+          activePhotoId: 'p_2',
+          leaderMemberId: 'member_b',
+          leaderDeviceId: 'dev_b',
+          updatedAtMs: 1765092000000,
+        ).toJson(),
+      );
+      wsConn.connections.single.injectServerFrame(<String, Object?>{
+        'type': 'co_view_signal',
+        'signalId': 'sig_srv_time_only',
+        'serverTimeMs': 1765092000000,
+        'spaceId': 'space_coview_01',
+        'senderMemberId': 'member_b',
+        'senderDeviceId': 'dev_b',
+        'keyVersion': 1,
+        'nonceB64': base64Encode(List<int>.filled(12, 8)),
+        'ciphertextB64': base64Encode(utf8.encode(incomingPlain)),
+        'authTagB64': base64Encode(List<int>.filled(16, 6)),
+      });
+      await Future<void>.delayed(const Duration(milliseconds: 30));
+      expect(received.length, 1);
+      expect(received.single.activePhotoId, 'p_2');
+    });
+
+    test('跨通道游标隔离：Cloud 整型游标 "12" 切换至 WebDAV 绝不导致 001... OpLog 永久漏拉', () async {
+      const davCh = MethodChannel('test/webdav_cursor_isolation_ch');
+      const spaceId = 'space_cursor_iso_01';
+      const spaceKey = 'v11-2-cursor-isolation-key';
+      const davCursor = '001765093000000_0001_dev_b_abcd';
+      final env = _makeSealedEnvelope(
+        envelopeId: 'env_dav_cursor_iso',
+        spaceId: spaceId,
+        memberId: 'member_b',
+        deviceId: 'dev_b',
+        spaceKey: spaceKey,
+        sentAtMs: 1765093000000,
+      );
+      final encodedEnv = Uint8List.fromList(utf8.encode(jsonEncode(env.toJson())));
+
+      TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger
+          .setMockMethodCallHandler(davCh, (MethodCall call) async {
+            switch (call.method) {
+              case 'saveWebDavConfig':
+              case 'testWebDavConnection':
+                return <String, Object?>{'ok': true};
+              case 'webDavListOps':
+                return <String, Object?>{
+                  'ok': true,
+                  'entries': <Map<String, Object?>>[
+                    <String, Object?>{
+                      'memberId': 'member_b',
+                      'cursor': davCursor,
+                      'name': '$davCursor.enc',
+                      'relativePath': 'ops/member_b/$davCursor.enc',
+                    },
+                  ],
+                };
+              case 'webDavGetEncrypted':
+                return <String, Object?>{
+                  'ok': true,
+                  'encryptedBytes': encodedEnv,
+                };
+              default:
+                return null;
+            }
+          });
+      addTearDown(() {
+        TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger
+            .setMockMethodCallHandler(davCh, null);
+      });
+
+      // 1) WebDavSyncTransport 直接收到来自 Cloud 的短数字游标 "12" 亦拒作 legacyCursor，零漏拉
+      final dav = WebDavSyncTransport(channel: davCh);
+      addTearDown(dav.dispose);
+      await dav.connect(
+        const SyncTransportConfig(
+          spaceId: spaceId,
+          memberId: 'member_a',
+          deviceId: 'dev_a',
+          webdavBaseUrl: 'https://dav.jianguoyun.com/dav/',
+          extra: <String, Object?>{'partnerMemberId': 'member_b'},
+        ),
+      );
+      final pullDirect = await dav.pullEnvelopes(sinceCursor: '12');
+      expect(pullDirect.isOk, isTrue);
+      expect(pullDirect.envelopes.length, 1);
+      expect(pullDirect.envelopes.single.envelopeId, 'env_dav_cursor_iso');
+
+      // 2) CoupleSpaceStore 持久化独立通道游标 _lastPullCursorsByTransport
+      final store = CoupleSpaceStore(
+        initialMemberId: 'member_a',
+        initialDeviceId: 'dev_a',
+      );
+      addTearDown(store.dispose);
+      final invite = await store.createWaxPairingInvite(customSpaceId: spaceId);
+      store.completePairingWithPartner(
+        partnerMemberId: 'member_b',
+        partnerDisplayName: '伴侣',
+        partnerDeviceId: 'dev_b',
+        partnerPublicKeyB64: 'pk_b',
+        sharedSpaceKeyMaterial: invite.sharedSpaceKeyMaterial,
+      );
+      final snap = store.exportPersistenceSnapshot();
+      expect(snap.containsKey('lastPullCursorsByTransport'), isTrue);
+    });
+
+    test('LAN pair_ack 在 _expectedPairingAckGuard 为空时严格 Fail-Closed 拒收伪造帧', () async {
+      const lanCh = MethodChannel('test/lan_pair_ack_fail_closed_ch');
+      TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger
+          .setMockMethodCallHandler(lanCh, (MethodCall call) async {
+            switch (call.method) {
+              case 'startLanDiscoveryAndServer':
+                return <String, Object?>{'ok': true, 'host': '192.168.1.9', 'port': 41299};
+              case 'stopLanDiscoveryAndServer':
+                return <String, Object?>{'ok': true};
+              default:
+                return null;
+            }
+          });
+      addTearDown(() {
+        TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger
+            .setMockMethodCallHandler(lanCh, null);
+      });
+
+      final lan = LanRealtimeTransport(channel: lanCh);
+      addTearDown(lan.dispose);
+      final acks = <Map<String, Object?>>[];
+      lan.inboundPairingAcks.listen(acks.add);
+      expect(
+        await lan.connect(
+          const SyncTransportConfig(
+            spaceId: 'space_lan_guard_01',
+            memberId: 'member_a',
+            deviceId: 'dev_a',
+          ),
+        ),
+        isTrue,
+      );
+
+      // 未调用 armPairingAckGuard（guard == null）时，任何入站 pair_ack 均须丢弃
+      final forgedFrame = Uint8List.fromList(
+        utf8.encode(
+          jsonEncode(<String, Object?>{
+            'kind': 'pair_ack',
+            'spaceId': 'space_lan_guard_01',
+            'partnerMemberId': 'mem_evil',
+            'partnerPublicKeyB64': 'pk_evil',
+            'challengeCode': 'ANY_CODE',
+            'ackMac': '',
+          }),
+        ),
+      );
+      lan.handleNativeEvent(<String, Object?>{
+        'type': 'lan_frame',
+        'peerId': 'dev_evil',
+        'payload': forgedFrame,
+      });
+      await Future<void>.delayed(Duration.zero);
+      expect(acks, isEmpty);
     });
   });
 }

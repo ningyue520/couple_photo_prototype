@@ -37,12 +37,28 @@ class HomeEmptyCategoryState extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     final AppWindowSpec windowSpec = AppWindowSpec.of(context);
+    final EdgeInsets mediaPad = MediaQuery.paddingOf(context);
+    final double textScale = MediaQuery.textScalerOf(context).scale(1.0);
+    final bool compactHorizontal = windowSpec.width <= 340.0;
+    final bool compactVertical =
+        windowSpec.isCompactHeight ||
+        windowSpec.height < 620.0 ||
+        (compactHorizontal && textScale >= 1.25);
+    final double safeLeft = windowSpec.useLeftNavRail ? 0.0 : mediaPad.left;
+    final double safeRight = mediaPad.right;
+    final double hPad = compactHorizontal ? 14.0 : 24.0;
+    final double topPad = compactVertical ? 4.0 : 8.0;
     final double bottomPad = windowSpec.useLeftNavRail
         ? safeBottom + 24.0
-        : (windowSpec.isCompactHeight ? safeBottom + 16.0 : safeBottom + 104.0);
+        : (compactVertical ? safeBottom + 76.0 : safeBottom + 104.0);
     final Widget content = customBody ??
         Padding(
-          padding: EdgeInsets.fromLTRB(24, 8, 24, bottomPad),
+          padding: EdgeInsets.fromLTRB(
+            hPad + safeLeft,
+            topPad,
+            hPad + safeRight,
+            bottomPad,
+          ),
           child: Center(
             child: HomeEmptyGalleryCard(
               category: category,
@@ -83,16 +99,32 @@ class HomeEmptyGalleryCard extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     final AppWindowSpec windowSpec = AppWindowSpec.of(context);
+    final double textScale = MediaQuery.textScalerOf(context).scale(1.0);
+    final bool compactLandscape =
+        windowSpec.isCompactHeight && windowSpec.width >= 480.0;
+    final bool compactVertical =
+        windowSpec.isCompactHeight ||
+        windowSpec.height < 620.0 ||
+        (windowSpec.width <= 340.0 && textScale >= 1.25);
     final pack = theme.pack;
     final Duration switchDuration = pack.effectiveSwitchDuration(context);
     final Color shadowInk = pack.opticalShadowInk;
     final double cardMaxWidth = windowSpec.isTabletDevice
         ? 420.0
-        : (windowSpec.isPhoneLandscape ? 380.0 : 320.0);
-    final double showcaseHeight = windowSpec.isCompactHeight
-        ? 98.0
+        : (compactLandscape
+              ? 440.0
+              : (windowSpec.isPhoneLandscape ? 380.0 : 320.0));
+    final double showcaseHeight = compactVertical
+        ? (textScale >= 1.3 ? 58.0 : 78.0)
         : (windowSpec.isTabletDevice ? 132.0 : 118.0);
-    final double outerPad = windowSpec.isTabletDevice ? 22.0 : 18.0;
+    final double badgeSize = windowSpec.isTabletDevice
+        ? 64.0
+        : (compactLandscape
+              ? 48.0
+              : (compactVertical && textScale >= 1.3 ? 42.0 : 58.0));
+    final double outerPad = windowSpec.isTabletDevice
+        ? 22.0
+        : (compactLandscape ? 12.0 : (compactVertical ? 14.0 : 18.0));
 
     final List<BoxShadow> shadows = pack.shadowStrength <= 0.01
         ? const <BoxShadow>[]
@@ -113,6 +145,147 @@ class HomeEmptyGalleryCard extends StatelessWidget {
             ),
           ];
 
+    Widget buildShowcase({required double width, required double height}) {
+      return Container(
+        width: width,
+        height: height,
+        alignment: Alignment.center,
+        decoration: BoxDecoration(
+          borderRadius: BorderRadius.circular(pack.photoRadius),
+          color: theme.isLight
+              ? theme.surfaceSecondary.withValues(alpha: 0.58)
+              : Color.lerp(
+                  theme.surfaceSecondary,
+                  theme.paperFrameBg,
+                  0.35,
+                ),
+          border: Border.all(
+            color: theme.isLight
+                ? theme.cardBorderColor.withValues(alpha: 0.55)
+                : theme.accent.withValues(alpha: 0.16),
+            width: 0.6,
+          ),
+        ),
+        child: Stack(
+          alignment: Alignment.center,
+          children: <Widget>[
+            // 柔光主色径向光晕，彻底告别深色空态灰炭糊成一片
+            Positioned.fill(
+              child: DecoratedBox(
+                decoration: BoxDecoration(
+                  borderRadius: BorderRadius.circular(pack.photoRadius),
+                  gradient: RadialGradient(
+                    center: Alignment.center,
+                    radius: 0.78,
+                    colors: <Color>[
+                      theme.accent.withValues(
+                        alpha: theme.isLight ? 0.16 : 0.24,
+                      ),
+                      theme.accent.withValues(
+                        alpha: theme.isLight ? 0.04 : 0.07,
+                      ),
+                      Colors.transparent,
+                    ],
+                    stops: const <double>[0.0, 0.52, 1.0],
+                  ),
+                ),
+              ),
+            ),
+            // 极细双相框重叠矢量徽章
+            Container(
+              width: badgeSize,
+              height: badgeSize,
+              decoration: BoxDecoration(
+                shape: BoxShape.circle,
+                color: theme.isLight
+                    ? theme.paperFrameBg.withValues(alpha: 0.92)
+                    : theme.paperFrameBg.withValues(alpha: 0.82),
+                border: Border.all(
+                  color: theme.accent.withValues(
+                    alpha: theme.isLight ? 0.24 : 0.34,
+                  ),
+                  width: 0.75,
+                ),
+                boxShadow: <BoxShadow>[
+                  BoxShadow(
+                    color: theme.accent.withValues(
+                      alpha: theme.isLight ? 0.10 : 0.18,
+                    ),
+                    blurRadius: 16,
+                    spreadRadius: 1,
+                  ),
+                ],
+              ),
+              child: CustomPaint(
+                painter: _EmptyDoubleFrameBadgePainter(
+                  strokeColor: theme.isLight
+                      ? theme.textPrimary.withValues(alpha: 0.78)
+                      : theme.textPrimary.withValues(alpha: 0.88),
+                  accentColor: theme.accent,
+                ),
+              ),
+            ),
+          ],
+        ),
+      );
+    }
+
+    final Widget ctaButton = SpringPressable(
+      onTap: onCreateAlbum,
+      borderRadius: 999,
+      rippleColor: theme.accent,
+      child: AnimatedContainer(
+        duration: switchDuration,
+        curve: pack.switchCurve,
+        constraints: const BoxConstraints(minHeight: 40),
+        padding: EdgeInsets.symmetric(
+          horizontal: windowSpec.isTabletDevice
+              ? 26
+              : (compactVertical ? 16 : 22),
+          vertical: compactVertical ? 8.0 : 10.5,
+        ),
+        decoration: BoxDecoration(
+          borderRadius: BorderRadius.circular(999),
+          color: theme.controlActiveBg,
+        ),
+        child: Text(
+          category == '全部' ? '创建第一本相册' : '创建「$category」相册',
+          textAlign: TextAlign.center,
+          style: ThemeTypography.bodyStyle(
+            color: theme.controlActiveFg,
+            fontSize: 13.4,
+            fontWeight: FontWeight.w600,
+          ),
+        ),
+      ),
+    );
+
+    final Widget titleText = Text(
+      category == '全部' ? '私人画廊还是空的' : '「$category」里还没有相册',
+      textAlign: compactLandscape ? TextAlign.left : TextAlign.center,
+      maxLines: compactLandscape ? 1 : (compactVertical ? 2 : null),
+      overflow: compactVertical ? TextOverflow.ellipsis : TextOverflow.visible,
+      style: ThemeTypography.sectionHeadingStyle(
+        color: theme.textPrimary,
+        fontSize: windowSpec.isTabletDevice ? 17.0 : 16.0,
+        fontWeight: FontWeight.w600,
+      ),
+    );
+
+    final Widget subtitleText = Text(
+      category == '全部'
+          ? '新建第一本专属影集，把合照与日常装裱进相纸'
+          : '新建一本专属影集，把合照与风景按主题收进画廊',
+      textAlign: compactLandscape ? TextAlign.left : TextAlign.center,
+      maxLines: compactVertical ? 2 : null,
+      overflow: compactVertical ? TextOverflow.ellipsis : TextOverflow.visible,
+      style: ThemeTypography.metaStyle(
+        color: theme.textSecondary,
+        fontSize: windowSpec.isTabletDevice ? 12.8 : 12.2,
+        height: compactVertical ? 1.35 : 1.48,
+      ),
+    );
+
     return ConstrainedBox(
       constraints: BoxConstraints(maxWidth: cardMaxWidth),
       child: OpticalRimOverlay(
@@ -122,7 +295,12 @@ class HomeEmptyGalleryCard extends StatelessWidget {
         child: AnimatedContainer(
           duration: switchDuration,
           curve: pack.switchCurve,
-          padding: EdgeInsets.fromLTRB(outerPad, outerPad, outerPad, outerPad + 2),
+          padding: EdgeInsets.fromLTRB(
+            outerPad,
+            outerPad,
+            outerPad,
+            compactVertical ? outerPad : outerPad + 2,
+          ),
           decoration: BoxDecoration(
             borderRadius: BorderRadius.circular(pack.cardRadius),
             color: theme.paperFrameBg,
@@ -132,143 +310,42 @@ class HomeEmptyGalleryCard extends StatelessWidget {
             ),
             boxShadow: shadows,
           ),
-          child: Column(
-            mainAxisSize: MainAxisSize.min,
-            children: <Widget>[
-              Container(
-                width: double.infinity,
-                height: showcaseHeight,
-                alignment: Alignment.center,
-                decoration: BoxDecoration(
-                  borderRadius: BorderRadius.circular(pack.photoRadius),
-                  color: theme.isLight
-                      ? theme.surfaceSecondary.withValues(alpha: 0.58)
-                      : Color.lerp(
-                          theme.surfaceSecondary,
-                          theme.paperFrameBg,
-                          0.35,
-                        ),
-                  border: Border.all(
-                    color: theme.isLight
-                        ? theme.cardBorderColor.withValues(alpha: 0.55)
-                        : theme.accent.withValues(alpha: 0.16),
-                    width: 0.6,
-                  ),
-                ),
-                child: Stack(
-                  alignment: Alignment.center,
+          child: compactLandscape
+              ? Row(
+                  crossAxisAlignment: CrossAxisAlignment.center,
                   children: <Widget>[
-                    // 柔光主色径向光晕，彻底告别深色空态灰炭糊成一片
-                    Positioned.fill(
-                      child: DecoratedBox(
-                        decoration: BoxDecoration(
-                          borderRadius: BorderRadius.circular(pack.photoRadius),
-                          gradient: RadialGradient(
-                            center: Alignment.center,
-                            radius: 0.78,
-                            colors: <Color>[
-                              theme.accent.withValues(
-                                alpha: theme.isLight ? 0.16 : 0.24,
-                              ),
-                              theme.accent.withValues(
-                                alpha: theme.isLight ? 0.04 : 0.07,
-                              ),
-                              Colors.transparent,
-                            ],
-                            stops: const <double>[0.0, 0.52, 1.0],
-                          ),
-                        ),
-                      ),
-                    ),
-                    // 极细双相框重叠矢量徽章
-                    Container(
-                      width: windowSpec.isTabletDevice ? 64 : 58,
-                      height: windowSpec.isTabletDevice ? 64 : 58,
-                      decoration: BoxDecoration(
-                        shape: BoxShape.circle,
-                        color: theme.isLight
-                            ? theme.paperFrameBg.withValues(alpha: 0.92)
-                            : theme.paperFrameBg.withValues(alpha: 0.82),
-                        border: Border.all(
-                          color: theme.accent.withValues(
-                            alpha: theme.isLight ? 0.24 : 0.34,
-                          ),
-                          width: 0.75,
-                        ),
-                        boxShadow: <BoxShadow>[
-                          BoxShadow(
-                            color: theme.accent.withValues(
-                              alpha: theme.isLight ? 0.10 : 0.18,
-                            ),
-                            blurRadius: 16,
-                            spreadRadius: 1,
-                          ),
+                    buildShowcase(width: 84.0, height: 84.0),
+                    const SizedBox(width: 14),
+                    Expanded(
+                      child: Column(
+                        mainAxisSize: MainAxisSize.min,
+                        crossAxisAlignment: CrossAxisAlignment.start,
+                        children: <Widget>[
+                          titleText,
+                          const SizedBox(height: 4),
+                          subtitleText,
+                          const SizedBox(height: 10),
+                          ctaButton,
                         ],
-                      ),
-                      child: CustomPaint(
-                        painter: _EmptyDoubleFrameBadgePainter(
-                          strokeColor: theme.isLight
-                              ? theme.textPrimary.withValues(alpha: 0.78)
-                              : theme.textPrimary.withValues(alpha: 0.88),
-                          accentColor: theme.accent,
-                        ),
                       ),
                     ),
                   ],
-                ),
-              ),
-              SizedBox(height: windowSpec.isCompactHeight ? 12 : 16),
-              Text(
-                category == '全部' ? '私人画廊还是空的' : '「$category」里还没有相册',
-                textAlign: TextAlign.center,
-                style: ThemeTypography.sectionHeadingStyle(
-                  color: theme.textPrimary,
-                  fontSize: windowSpec.isTabletDevice ? 17.0 : 16.0,
-                  fontWeight: FontWeight.w600,
-                ),
-              ),
-              const SizedBox(height: 6),
-              Text(
-                category == '全部'
-                    ? '新建第一本专属影集，把合照与日常装裱进相纸'
-                    : '新建一本专属影集，把合照与风景按主题收进画廊',
-                textAlign: TextAlign.center,
-                style: ThemeTypography.metaStyle(
-                  color: theme.textSecondary,
-                  fontSize: windowSpec.isTabletDevice ? 12.8 : 12.2,
-                  height: 1.48,
-                ),
-              ),
-              SizedBox(height: windowSpec.isCompactHeight ? 14 : 18),
-              SpringPressable(
-                onTap: onCreateAlbum,
-                borderRadius: 999,
-                rippleColor: theme.accent,
-                child: AnimatedContainer(
-                  duration: switchDuration,
-                  curve: pack.switchCurve,
-                  constraints: const BoxConstraints(minHeight: 40),
-                  padding: EdgeInsets.symmetric(
-                    horizontal: windowSpec.isTabletDevice ? 26 : 22,
-                    vertical: 10.5,
-                  ),
-                  decoration: BoxDecoration(
-                    borderRadius: BorderRadius.circular(999),
-                    color: theme.controlActiveBg,
-                  ),
-                  child: Text(
-                    category == '全部' ? '创建第一本相册' : '创建「$category」相册',
-                    textAlign: TextAlign.center,
-                    style: ThemeTypography.bodyStyle(
-                      color: theme.controlActiveFg,
-                      fontSize: 13.4,
-                      fontWeight: FontWeight.w600,
+                )
+              : Column(
+                  mainAxisSize: MainAxisSize.min,
+                  children: <Widget>[
+                    buildShowcase(
+                      width: double.infinity,
+                      height: showcaseHeight,
                     ),
-                  ),
+                    SizedBox(height: compactVertical ? 10 : 16),
+                    titleText,
+                    SizedBox(height: compactVertical ? 4 : 6),
+                    subtitleText,
+                    SizedBox(height: compactVertical ? 10 : 18),
+                    ctaButton,
+                  ],
                 ),
-              ),
-            ],
-          ),
         ),
       ),
     );

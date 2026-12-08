@@ -153,7 +153,7 @@ class _HomeFloatingDockState extends State<HomeFloatingDock>
     _dockScaleAnim = Tween<double>(
       begin: 1.0,
       end: 0.93,
-    ).animate(CurvedAnimation(parent: _dimCtrl, curve: Curves.easeOutCubic));
+    ).chain(CurveTween(curve: Curves.easeOutCubic)).animate(_dimCtrl);
   }
 
   @override
@@ -276,6 +276,7 @@ class _HomeFloatingDockState extends State<HomeFloatingDock>
                       ),
                       Semantics(
                         button: true,
+                        excludeSemantics: true,
                         label: widget.plusMenuExpanded ? '收起快捷菜单' : '新建或导入',
                         child: SpringPressable(
                           key: const Key('dock_plus_btn'),
@@ -709,9 +710,12 @@ class HomeTimelineSelectionBar extends StatelessWidget {
                       color: theme.textSecondary,
                     ),
                   ),
-                  onTap: () => Navigator.of(sheetCtx).pop(
-                    canCompare ? 'compare' : 'compare_disabled',
-                  ),
+                  onTap: () {
+                    if (ModalRoute.of(sheetCtx)?.isCurrent != true) return;
+                    Navigator.of(sheetCtx).pop(
+                      canCompare ? 'compare' : 'compare_disabled',
+                    );
+                  },
                 ),
                 if (onBatchEditPressed != null || onMoveToVaultPressed != null)
                   Divider(height: 1, color: theme.dividerColor),
@@ -745,9 +749,12 @@ class HomeTimelineSelectionBar extends StatelessWidget {
                       color: theme.textSecondary,
                     ),
                   ),
-                  onTap: () => Navigator.of(sheetCtx).pop(
-                    hasSelection ? 'batch_edit' : 'none_selected',
-                  ),
+                  onTap: () {
+                    if (ModalRoute.of(sheetCtx)?.isCurrent != true) return;
+                    Navigator.of(sheetCtx).pop(
+                      hasSelection ? 'batch_edit' : 'none_selected',
+                    );
+                  },
                 ),
                 if (onMoveToVaultPressed != null)
                   Divider(height: 1, color: theme.dividerColor),
@@ -781,9 +788,12 @@ class HomeTimelineSelectionBar extends StatelessWidget {
                       color: theme.textSecondary,
                     ),
                   ),
-                  onTap: () => Navigator.of(sheetCtx).pop(
-                    hasSelection ? 'vault' : 'none_selected',
-                  ),
+                  onTap: () {
+                    if (ModalRoute.of(sheetCtx)?.isCurrent != true) return;
+                    Navigator.of(sheetCtx).pop(
+                      hasSelection ? 'vault' : 'none_selected',
+                    );
+                  },
                 ),
             ],
           ),
@@ -879,6 +889,7 @@ class HomeTimelineSelectionBar extends StatelessWidget {
                         if (_canCollage) ...<Widget>[
                           Semantics(
                             button: true,
+                            excludeSemantics: true,
                             label: '拼图',
                             child: Tooltip(
                               message: '高定出片拼图',
@@ -888,6 +899,8 @@ class HomeTimelineSelectionBar extends StatelessWidget {
                                 borderRadius: btnRadius,
                                 rippleColor: theme.accent,
                                 child: Container(
+                                  constraints: const BoxConstraints(minHeight: 36),
+                                  alignment: Alignment.center,
                                   padding: EdgeInsets.symmetric(
                                     horizontal: compact ? 8.5 : 10.5,
                                     vertical: 7,
@@ -919,15 +932,19 @@ class HomeTimelineSelectionBar extends StatelessWidget {
                         ],
                         Semantics(
                           button: true,
+                          enabled: selectedCount > 0,
+                          excludeSemantics: true,
                           label: '移入相册',
                           child: Tooltip(
                             message: '移入相册',
                             child: SpringPressable(
                               key: const Key('timeline_selection_move_btn'),
-                              onTap: selectedCount == 0 ? () {} : onMovePressed,
+                              onTap: selectedCount == 0 ? null : onMovePressed,
                               borderRadius: btnRadius,
                               rippleColor: theme.accent,
                               child: Container(
+                                constraints: const BoxConstraints(minHeight: 36),
+                                alignment: Alignment.center,
                                 padding: EdgeInsets.symmetric(
                                   horizontal: buttonHPad,
                                   vertical: 7,
@@ -955,16 +972,20 @@ class HomeTimelineSelectionBar extends StatelessWidget {
                         SizedBox(width: buttonGap),
                         Semantics(
                           button: true,
+                          enabled: selectedCount > 0,
+                          excludeSemantics: true,
                           label: '删除',
                           child: Tooltip(
                             message: '删除所选照片',
                             child: SpringPressable(
                               key: const Key('timeline_selection_delete_btn'),
                               onTap:
-                                  selectedCount == 0 ? () {} : onDeletePressed,
+                                  selectedCount == 0 ? null : onDeletePressed,
                               borderRadius: btnRadius,
                               rippleColor: theme.dangerColor,
                               child: Container(
+                                constraints: const BoxConstraints(minHeight: 36),
+                                alignment: Alignment.center,
                                 padding: EdgeInsets.symmetric(
                                   horizontal: buttonHPad,
                                   vertical: 7,
@@ -994,6 +1015,7 @@ class HomeTimelineSelectionBar extends StatelessWidget {
                           SizedBox(width: buttonGap),
                           Semantics(
                             button: true,
+                            excludeSemantics: true,
                             label: '更多操作',
                             child: Tooltip(
                               message: '更多操作',
@@ -1003,6 +1025,8 @@ class HomeTimelineSelectionBar extends StatelessWidget {
                                 borderRadius: btnRadius,
                                 rippleColor: theme.accent,
                                 child: Container(
+                                  constraints: const BoxConstraints(minHeight: 36),
+                                  alignment: Alignment.center,
                                   padding: EdgeInsets.symmetric(
                                     horizontal: compact ? 9 : 11,
                                     vertical: 7,
@@ -1217,24 +1241,14 @@ class _HomePlusCreationPopoverState extends State<HomePlusCreationPopover>
     final AdaptivePhotoTheme theme = widget.theme;
     final pack = theme.pack;
     final Size screenSize = MediaQuery.sizeOf(context);
-    final double safeTop = MediaQuery.paddingOf(context).top;
-    final bool isNarrow = screenSize.width <= 345.0;
+    final EdgeInsets mediaPad = MediaQuery.paddingOf(context);
+    final double safeTop = mediaPad.top;
+    final double safeLeft = mediaPad.left;
+    final double safeRight = mediaPad.right;
+    final double viewInsetsBottom = MediaQuery.viewInsetsOf(context).bottom;
     final bool isLandscapeCompact =
         windowSpec.isPhoneLandscape || windowSpec.isCompactHeight;
     final bool reduceMotion = AppMotion.reduceMotionOf(context);
-
-    final double dockVisualHeight = isNarrow ? 45.0 : 48.0;
-    final double panelBottom = widget.safeBottom + 14.0 + dockVisualHeight + 12.0;
-    final double availH = math.max(
-      116.0,
-      screenSize.height - panelBottom - safeTop - 12.0,
-    );
-    final double panelMaxHeight = isLandscapeCompact
-        ? math.min(availH, 186.0)
-        : availH;
-    final double panelWidth = isLandscapeCompact
-        ? math.min(screenSize.width - 48.0, 440.0)
-        : math.min(screenSize.width - 36.0, 296.0);
     final double panelRadius = pack.dockRadius.clamp(24.0, 30.0);
 
     final List<BoxShadow> panelShadows = pack.shadowStrength <= 0.01
@@ -1243,100 +1257,150 @@ class _HomePlusCreationPopoverState extends State<HomePlusCreationPopover>
     final Color scrimBase = pack.opticalShadowInk;
     final double scrimMaxAlpha = theme.isLight ? 0.16 : 0.38;
 
-    return Stack(
-      fit: StackFit.expand,
-      children: <Widget>[
-        Positioned.fill(
-          child: IgnorePointer(
-            ignoring: !widget.expanded,
-            child: GestureDetector(
-              key: const Key('home_plus_menu_scrim'),
-              behavior: HitTestBehavior.opaque,
-              onTap: widget.onDismiss,
-              child: AnimatedBuilder(
-                animation: _popCtrl,
-                builder: (context, _) {
-                  final double t = _popCtrl.value.clamp(0.0, 1.0);
-                  return ColoredBox(
-                    color: scrimBase.withValues(alpha: scrimMaxAlpha * t),
-                  );
-                },
-              ),
-            ),
-          ),
-        ),
-        Positioned(
-          left: 0,
-          right: 0,
-          bottom: panelBottom,
-          child: IgnorePointer(
-            ignoring: !widget.expanded,
-            child: Center(
-              child: MediaQuery.withClampedTextScaling(
-                maxScaleFactor: 1.25,
-                child: FadeTransition(
-                  opacity: _fadeAnim,
+    return LayoutBuilder(
+      builder: (context, constraints) {
+        final double containerWidth = constraints.maxWidth.isFinite
+            ? constraints.maxWidth
+            : screenSize.width;
+        final double containerHeight = constraints.maxHeight.isFinite
+            ? constraints.maxHeight
+            : screenSize.height;
+        final double safeUsableWidth = math.max(
+          0.0,
+          containerWidth - safeLeft - safeRight,
+        );
+        final bool isNarrow = safeUsableWidth <= 345.0;
+        final double dockVisualHeight = isNarrow ? 45.0 : 48.0;
+        final double dockTopOffset =
+            widget.safeBottom + 14.0 + dockVisualHeight + 12.0;
+        final double panelBottom = viewInsetsBottom > 0.0
+            ? math.max(dockTopOffset, viewInsetsBottom + 12.0)
+            : dockTopOffset;
+        final double availH = math.max(
+          0.0,
+          containerHeight - panelBottom - safeTop - 12.0,
+        );
+        final double panelMaxHeight = isLandscapeCompact
+            ? math.min(availH, 186.0)
+            : availH;
+        final double horizontalMargin = isLandscapeCompact ? 24.0 : 18.0;
+        final double maxAllowedWidth = math.max(
+          0.0,
+          safeUsableWidth - horizontalMargin * 2,
+        );
+        final double panelWidth = math.min(
+          maxAllowedWidth,
+          isLandscapeCompact ? 440.0 : 296.0,
+        );
+
+        return Stack(
+          fit: StackFit.expand,
+          children: <Widget>[
+            Positioned.fill(
+              child: IgnorePointer(
+                ignoring: !widget.expanded,
+                child: GestureDetector(
+                  key: const Key('home_plus_menu_scrim'),
+                  behavior: HitTestBehavior.opaque,
+                  onTap: widget.onDismiss,
                   child: AnimatedBuilder(
                     animation: _popCtrl,
-                    builder: (context, child) {
-                      final double raw = _popCtrl.value;
-                      final double scale = reduceMotion
-                          ? 1.0
-                          : (0.88 + 0.12 * raw).clamp(0.84, 1.02);
-                      final double dy = reduceMotion
-                          ? 0.0
-                          : (1.0 - raw.clamp(0.0, 1.04)) * 16.0;
-                      final Matrix4 matrix =
-                          Matrix4.translationValues(0.0, dy, 0.0)..multiply(
-                            Matrix4.diagonal3Values(scale, scale, 1.0),
-                          );
-                      return Transform(
-                        alignment: Alignment.bottomCenter,
-                        transform: matrix,
-                        child: child,
+                    builder: (context, _) {
+                      final double t = _popCtrl.value.clamp(0.0, 1.0);
+                      return ColoredBox(
+                        color: scrimBase.withValues(alpha: scrimMaxAlpha * t),
                       );
                     },
-                    child: RepaintBoundary(
-                      child: SizedBox(
-                        width: panelWidth,
-                        child: OpticalRimOverlay(
-                          theme: theme,
-                          borderRadius: panelRadius,
-                          inset: pack.cardBorderWidth,
-                          child: DecoratedBox(
-                            key: const Key('home_plus_creation_sheet'),
-                            decoration: BoxDecoration(
-                              borderRadius: BorderRadius.circular(panelRadius),
-                              color: theme.glassFillElevated,
-                              border: Border.all(
-                                color: theme.cardBorderColor,
-                                width: pack.cardBorderWidth,
-                              ),
-                              boxShadow: panelShadows,
-                            ),
-                            child: ClipRRect(
-                              borderRadius: BorderRadius.circular(panelRadius),
-                              child: ConstrainedBox(
-                                constraints: BoxConstraints(
-                                  maxHeight: panelMaxHeight,
-                                ),
-                                child: SingleChildScrollView(
-                                  physics: const BouncingScrollPhysics(),
-                                  padding: EdgeInsets.fromLTRB(
-                                    isLandscapeCompact ? 14 : (isNarrow ? 14 : 18),
-                                    isLandscapeCompact ? 12 : (isNarrow ? 14 : 18),
-                                    isLandscapeCompact ? 14 : (isNarrow ? 14 : 18),
-                                    isLandscapeCompact ? 10 : (isNarrow ? 12 : 16),
+                  ),
+                ),
+              ),
+            ),
+            Positioned(
+              left: safeLeft,
+              right: safeRight,
+              bottom: panelBottom,
+              child: IgnorePointer(
+                ignoring: !widget.expanded,
+                child: Center(
+                  child: MediaQuery.withClampedTextScaling(
+                    maxScaleFactor: 1.25,
+                    child: FadeTransition(
+                      opacity: _fadeAnim,
+                      child: AnimatedBuilder(
+                        animation: _popCtrl,
+                        builder: (context, child) {
+                          final double raw = _popCtrl.value;
+                          final double scale = reduceMotion
+                              ? 1.0
+                              : (0.88 + 0.12 * raw).clamp(0.84, 1.02);
+                          final double dy = reduceMotion
+                              ? 0.0
+                              : (1.0 - raw.clamp(0.0, 1.04)) * 16.0;
+                          final Matrix4 matrix =
+                              Matrix4.translationValues(0.0, dy, 0.0)..multiply(
+                                Matrix4.diagonal3Values(scale, scale, 1.0),
+                              );
+                          return Transform(
+                            alignment: Alignment.bottomCenter,
+                            transform: matrix,
+                            child: child,
+                          );
+                        },
+                        child: RepaintBoundary(
+                          child: SizedBox(
+                            width: panelWidth,
+                            child: OpticalRimOverlay(
+                              theme: theme,
+                              borderRadius: panelRadius,
+                              inset: pack.cardBorderWidth,
+                              child: DecoratedBox(
+                                key: const Key('home_plus_creation_sheet'),
+                                decoration: BoxDecoration(
+                                  borderRadius: BorderRadius.circular(
+                                    panelRadius,
                                   ),
-                                  child: isLandscapeCompact
-                                      ? _buildSingleRowFourGrid(
-                                          theme: theme,
-                                          compact: true,
-                                        )
-                                      : _buildTwoByTwoGrid(
-                                          theme: theme,
-                                          isNarrow: isNarrow,
-                                        ),
+                                  color: theme.glassFillElevated,
+                                  border: Border.all(
+                                    color: theme.cardBorderColor,
+                                    width: pack.cardBorderWidth,
+                                  ),
+                                  boxShadow: panelShadows,
+                                ),
+                                child: ClipRRect(
+                                  borderRadius: BorderRadius.circular(
+                                    panelRadius,
+                                  ),
+                                  child: ConstrainedBox(
+                                    constraints: BoxConstraints(
+                                      maxHeight: panelMaxHeight,
+                                    ),
+                                    child: SingleChildScrollView(
+                                      physics: const BouncingScrollPhysics(),
+                                      padding: EdgeInsets.fromLTRB(
+                                        isLandscapeCompact
+                                            ? 14
+                                            : (isNarrow ? 14 : 18),
+                                        isLandscapeCompact
+                                            ? 12
+                                            : (isNarrow ? 14 : 18),
+                                        isLandscapeCompact
+                                            ? 14
+                                            : (isNarrow ? 14 : 18),
+                                        isLandscapeCompact
+                                            ? 10
+                                            : (isNarrow ? 12 : 16),
+                                      ),
+                                      child: isLandscapeCompact
+                                          ? _buildSingleRowFourGrid(
+                                              theme: theme,
+                                              compact: true,
+                                            )
+                                          : _buildTwoByTwoGrid(
+                                              theme: theme,
+                                              isNarrow: isNarrow,
+                                            ),
+                                    ),
+                                  ),
                                 ),
                               ),
                             ),
@@ -1348,9 +1412,9 @@ class _HomePlusCreationPopoverState extends State<HomePlusCreationPopover>
                 ),
               ),
             ),
-          ),
-        ),
-      ],
+          ],
+        );
+      },
     );
   }
 
@@ -1484,6 +1548,7 @@ class _PlusTileButton extends StatelessWidget {
 
     return Semantics(
       button: true,
+      excludeSemantics: true,
       label: spec.title,
       child: SpringPressable(
         key: spec.widgetKey,

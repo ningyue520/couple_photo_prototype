@@ -170,7 +170,10 @@ paths:
       operationId: pullEncryptedOps
       tags: [OpLog]
       summary: 按服务端游标增量拉取密文 OpLog（Pull）
-      description: 按 `deviceId` 隔离固定时间窗口限流（默认 `60 req/min`）。`sinceCursor` 与 `limit` 必须为纯十进制非负整数。
+      description: |
+        按 `deviceId` 隔离固定时间窗口限流（默认 `60 req/min`）。`sinceCursor` 与 `limit` 必须为纯十进制非负整数。
+        - 当空间已解绑且仍处于 7 天物理清理宽限期内时，若合法未单设备吊销的成员设备仍有未读的加密 OpLog（`sinceCursor < latestCursor`，如发起方推送的加密 `spaceUnbind` OpLog），或显式传入 `includeUnboundFinalOps=1`，服务端放行只读拉取并在响应中附带 `spaceUnbound: true`、`unboundByMemberId`、`unboundAtMs` 及原样 `unbindProof` 供离线客户端以本机空间主密钥验签；
+        - 已读完最终游标（`sinceCursor >= latestCursor` 且未显式传 `includeUnboundFinalOps=1`）或已过清理宽限期后，返回 `410 SPACE_UNBOUND` 并原样回传 `unbindProof`。
       security:
         - BearerAuth: []
       parameters:
@@ -189,6 +192,12 @@ paths:
             minimum: 1
             maximum: 200
             default: 100
+        - name: includeUnboundFinalOps
+          in: query
+          description: 空间解绑宽限期内显式放行只读拉取已提交最终加密 OpLog（传 `1` 或 `true` 启用）
+          schema:
+            type: string
+            enum: ['0', '1', 'false', 'true']
       responses:
         '200':
           description: 返回严格递增游标的加密 OpLog 列表
@@ -534,6 +543,62 @@ paths:
         '429':
           $ref: '#/components/responses/RateLimited'
 
+  /v1/spaces/{spaceId}/devices/{deviceId}/revoke:
+    parameters:
+      - $ref: '#/components/parameters/SpaceId'
+      - name: deviceId
+        in: path
+        required: true
+        description: 要吊销的同成员目标设备 ID（禁止吊销当前请求设备自身或伴侣设备）
+        schema:
+          type: string
+          pattern: '^[a-zA-Z0-9_-]{4,64}$'
+    post:
+      operationId: revokeMemberDevice
+      tags: [Auth]
+      summary: 云端单设备吊销（同成员移除其他设备并立即踢断 WS）
+      description: |
+        仅允许同一 `memberId` 的其他活跃设备调用，按调用方 `deviceId` 隔离限流（`20 req/min`）：
+        - 校验空间未解绑（`410 SPACE_UNBOUND`）、调用方设备未吊销（`403 DEVICE_REVOKED`）且目标 `deviceId` 属于同一 `memberId`（跨成员返 `403 FORBIDDEN`，目标不存在返 `404 NOT_FOUND`，禁止自吊销返 `400 BAD_REQUEST`）；
+        - 事务原子标记目标设备 `revoked = 1`、失效其 `current_refresh_jti` 并记录至 `used_refresh_jtis`；
+        - 立即向目标设备推送 `DEVICE_REVOKED` 错误帧并以 `4401 DEVICE_REVOKED` 踢断其全部 WebSocket，向同空间其余设备广播 `device_revoked` 审计通知；
+        - 此后目标设备发起的一切 `/ops`、`/blobs/*`、`/unbind`、`/ws`、`/quota` 请求均拦截返回 `403 DEVICE_REVOKED`。
+      security:
+        - BearerAuth: []
+      requestBody:
+        required: false
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: false
+              properties:
+                reason:
+                  type: string
+                  maxLength: 120
+                  description: 可选脱敏吊销原因短码（严禁夹带明文内容或暗室标识）
+      responses:
+        '200':
+          description: 目标设备已吊销并踢断实时连接
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/DeviceRevokeResponse'
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '405':
+          $ref: '#/components/responses/MethodNotAllowed'
+        '410':
+          $ref: '#/components/responses/SpaceUnbound'
+        '429':
+          $ref: '#/components/responses/RateLimited'
+
   /v1/spaces/{spaceId}/unbind:
     parameters:
       - $ref: '#/components/parameters/SpaceId'
@@ -543,8 +608,9 @@ paths:
       summary: 单方面体面解除双人空间绑定并写入 410 墓碑
       description: |
         由本空间活跃授权设备发起（按 `deviceId` 隔离固定时间窗口限流 `10 req/min`，请求体流式限长 4 KiB 且严禁未知字段）：
-        - 在 `CoupleRoomDO` 事务写入空间 `unbound` 状态（记录 `unboundByMemberId`、`unboundByDeviceId`、`unboundAtMs`）并吊销全部设备；
-        - 立即向同空间在线 WebSocket 连接广播 `space_unbound` 实时通知并以 `4410 SPACE_UNBOUND` 关闭旧会话；
+        - 在 `CoupleRoomDO` 事务写入空间 `unbound` 状态（记录 `unboundByMemberId`、`unboundByDeviceId`、`unboundAtMs` 及可选 64-hex `unbindProof`）并停用活跃设备（已被单设备吊销的设备仍保持 `403 DEVICE_REVOKED` 拦截）；
+        - 持久化本空间全部 `DISTINCT member_id` 待释放列表，即时向 `MemberBindingRegistryDO` 释放双方全局 1v1 排他锁，并对失败项由 `CoupleRoomDO.alarm()` 幂等重试直至全部释放；
+        - 立即向同空间在线 WebSocket 连接广播 `space_unbound` 实时通知（原样附带 `unbindProof`，服务端绝不输出密码学验签布尔声称）并以 `4410 SPACE_UNBOUND` 关闭旧会话；
         - 调度 DO Alarm 在宽限期（默认 7 天）到期后自动分页物理清理 R2 `spaces/<spaceId>/blobs/*` 与 `ops` 表，仅保留极简 410 墓碑。
       security:
         - BearerAuth: []
@@ -595,8 +661,8 @@ x-websocket-protocol:
       fields: [requestId, envelopes]
       description: 实时推送 1..50 条密文 OpLog（受按设备 OpLog 固定窗口限流与容量上限约束），DO 事务落盘后回复 op_ack 并广播 op_broadcast
     - type: co_view_signal
-      fields: [signalId, senderMemberId, senderDeviceId, keyVersion, nonceB64, ciphertextB64, authTagB64, aadB64, ttlMs]
-      description: 跨手机/平板归一化坐标同屏翻相册与指尖涟漪标准 AES-256-GCM 密文信令（signalId 4..128 字符，强制 12B nonceB64 与非空 16B authTagB64，ttlMs 100..60000 毫秒，瞬态转发不写磁盘）
+      fields: [signalId, senderMemberId, senderDeviceId, keyVersion, nonceB64, ciphertextB64, authTagB64, aadB64, ttlMs, sentAtMs]
+      description: 跨手机/平板归一化坐标同屏翻相册与指尖涟漪标准 AES-256-GCM 密文信令（signalId 4..128 字符，强制 12B nonceB64 与非空 16B authTagB64，ttlMs 100..60000 毫秒，可选正整数 sentAtMs，瞬态转发不写磁盘）
   serverToClientMessages:
     - type: pong
       fields: [clientTimeMs, serverTimeMs]
@@ -608,8 +674,8 @@ x-websocket-protocol:
       fields: [items, latestCursor, serverTimeMs]
       description: 向同空间其余在线设备推送新落盘的密文 OpLog
     - type: co_view_signal
-      fields: [signalId, senderMemberId, senderDeviceId, keyVersion, nonceB64, ciphertextB64, authTagB64, aadB64, ttlMs, serverTimeMs]
-      description: 同屏加密信令广播（强制附带鉴权 senderMemberId、authTagB64 与透传 ttlMs）
+      fields: [signalId, senderMemberId, senderDeviceId, keyVersion, nonceB64, ciphertextB64, authTagB64, aadB64, ttlMs, sentAtMs, serverTimeMs]
+      description: 同屏加密信令广播（强制附带鉴权 senderMemberId、authTagB64 与透传 ttlMs/sentAtMs，未传 sentAtMs 时回退 serverTimeMs）
     - type: presence
       fields: [event, memberId, deviceId, onlineDeviceCount, serverTimeMs]
       description: 在线设备状态变更（connected / disconnected，onlineDeviceCount 按 deviceId 去重统计）
@@ -619,9 +685,12 @@ x-websocket-protocol:
     - type: device_registered
       fields: [spaceId, memberId, deviceId, mode, memberDeviceCount, serverTimeMs]
       description: 空间内新设备注册的透明审计广播
+    - type: device_revoked
+      fields: [spaceId, memberId, revokedDeviceId, revokedByDeviceId, revokedAtMs, serverTimeMs]
+      description: 同成员单设备被云端吊销后的透明审计广播（目标设备已同步以 4401 DEVICE_REVOKED 断开）
     - type: space_unbound
-      fields: [spaceId, unboundByMemberId, unboundByDeviceId, unboundAtMs, serverTimeMs]
-      description: 一方体面解除双人绑定后的实时广播通知（广播后以 4410 关闭旧空间实时房间）
+      fields: [spaceId, unboundByMemberId, unboundByDeviceId, unboundAtMs, unbindProof, serverTimeMs]
+      description: 一方体面解除双人绑定后的实时广播通知（原样透传可选 64-hex unbindProof 供离线验签，服务端绝不输出密码学验签布尔声称；广播后以 4410 关闭旧空间实时房间）
     - type: error
       fields: [code, message, retryAfterMs]
       description: 帧级结构化错误提示
@@ -994,6 +1063,18 @@ components:
           type: array
           items:
             $ref: '#/components/schemas/OpPullItem'
+        spaceUnbound:
+          type: boolean
+          description: 仅当空间已解绑且宽限期内只读放行拉取最终 OpLog 时返回 true
+        unboundByMemberId:
+          type: string
+        unboundAtMs:
+          type: integer
+          format: int64
+        unbindProof:
+          type: string
+          pattern: '^[a-f0-9]{64}$'
+          description: 发起方以空间主密钥计算的解绑证明 HMAC-SHA256 64-hex（服务端原样透传，供客户端离线验签）
         serverTimeMs:
           type: integer
           format: int64
@@ -1141,6 +1222,30 @@ components:
           type: integer
           format: int64
 
+    DeviceRevokeResponse:
+      type: object
+      required: [ok, spaceId, memberId, revokedDeviceId, revokedByDeviceId, alreadyRevoked, revokedAtMs, serverTimeMs]
+      properties:
+        ok:
+          type: boolean
+          const: true
+        spaceId:
+          type: string
+        memberId:
+          type: string
+        revokedDeviceId:
+          type: string
+        revokedByDeviceId:
+          type: string
+        alreadyRevoked:
+          type: boolean
+        revokedAtMs:
+          type: integer
+          format: int64
+        serverTimeMs:
+          type: integer
+          format: int64
+
     SpaceUnbindRequest:
       type: object
       additionalProperties: false
@@ -1152,6 +1257,15 @@ components:
           type: string
           maxLength: 120
           description: 可选脱敏解绑原因短码（严禁夹带明文内容或暗室标识）
+        unbindProof:
+          type: string
+          pattern: '^[a-f0-9]{64}$'
+          description: 可选 64 位小写 hex 端到端解绑证明 HMAC-SHA256(masterKeyBytes, "withyou:v11.2:cloud_unbind|$spaceId|$unboundByMemberId|$unboundAtMs")，服务端原样持久化并随 410 / WS / 只读 /ops 回传，服务端绝不输出密码学验签布尔声称
+        unboundAtMs:
+          type: integer
+          format: int64
+          minimum: 1
+          description: 可选解绑时间戳（毫秒，供发起方锁定 unbindProof canonical 签名口径；省略时由服务端生成）
 
     SpaceUnbindResponse:
       type: object
@@ -1169,6 +1283,9 @@ components:
         unboundAtMs:
           type: integer
           format: int64
+        unbindProof:
+          type: string
+          pattern: '^[a-f0-9]{64}$'
         serverTimeMs:
           type: integer
           format: int64
@@ -1191,6 +1308,8 @@ components:
             - DEVICE_OWNERSHIP_CONFLICT
             - DEVICE_ALREADY_EXISTS
             - SELF_PAIRING_FORBIDDEN
+            - ACCOUNT_ALREADY_PAIRED
+            - SPACE_MISMATCH
             - NOT_FOUND
             - METHOD_NOT_ALLOWED
             - CONFLICT
@@ -1215,6 +1334,9 @@ components:
         unboundAtMs:
           type: integer
           format: int64
+        unbindProof:
+          type: string
+          pattern: '^[a-f0-9]{64}$'
 
   responses:
     BadRequest:

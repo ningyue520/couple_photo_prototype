@@ -338,15 +338,29 @@ class LibraryQuerySelector {
 
   static const Set<String> _untrustedSources = <String>{'unknown'};
 
-  /// 校验资源路径是否属于公开安全画廊（严格排除暗室路径与 `.wyv`/`.wyvm` 密文）。
+  /// 校验资源路径是否属于公开安全画廊（严格排除暗室路径、暂存/诱饵目录、`..` 路径穿越与 `.wyv`/`.wyvm` 密文）。
   static bool isPublicSafeAssetPath(String path) {
     final normalized = path.trim().replaceAll('\\', '/').toLowerCase();
     if (normalized.isEmpty) return false;
+    if (normalized.endsWith('.wyv') || normalized.endsWith('.wyvm')) {
+      return false;
+    }
+    final segments = normalized.split('/');
+    for (final segment in segments) {
+      if (segment == '..' ||
+          segment == 'private_vault' ||
+          segment == 'vault_media' ||
+          segment == 'vault_thumbs' ||
+          segment == 'vault_staging' ||
+          segment == 'decoy_vault') {
+        return false;
+      }
+    }
     return !normalized.contains('/private_vault/') &&
         !normalized.contains('/vault_media/') &&
         !normalized.contains('/vault_thumbs/') &&
-        !normalized.endsWith('.wyv') &&
-        !normalized.endsWith('.wyvm');
+        !normalized.contains('/vault_staging/') &&
+        !normalized.contains('/decoy_vault/');
   }
 
   static bool _isLeapYear(int year) =>

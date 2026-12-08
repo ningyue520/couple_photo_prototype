@@ -911,9 +911,11 @@ class _VaultHomePageState extends State<VaultHomePage> {
               GalleryBackButton(
                 key: const Key('vault_home_back_btn'),
                 theme: theme,
-                onTap: _actionBusy
-                    ? null
-                    : () => Navigator.of(context).maybePop(),
+                enabled: !_actionBusy,
+                onTap: () {
+                  if (ModalRoute.of(context)?.isCurrent != true) return;
+                  Navigator.of(context).maybePop();
+                },
               ),
             const SizedBox(width: 6),
             Expanded(
@@ -3082,6 +3084,7 @@ class _VaultPhotoViewerPageState extends State<_VaultPhotoViewerPage>
                             child: GalleryBackButton(
                               key: const Key('vault_viewer_back_btn'),
                               theme: theme,
+                              enabled: !_busy,
                               translucent: true,
                               tooltip: '关闭看图器',
                               onTap: _popViewerOnce,
@@ -3684,7 +3687,7 @@ class _VaultPhotoViewerPageState extends State<_VaultPhotoViewerPage>
                     child: ViewerPureCornerBeacon(
                       key: const Key('vault_pure_motion_dot'),
                       semanticLabel: isPlayingCurrent ? '暂停实况画面' : '播放实况画面',
-                      dotColor: Colors.white,
+                      dotColor: theme.accent,
                       isActive: isPlayingCurrent,
                       showMiniBarsWhenActive: false,
                       onTap: () {

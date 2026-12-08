@@ -293,9 +293,11 @@ class _MemorySearchSheetBodyState extends State<_MemorySearchSheetBody> {
   late PhotoSearchFilter _filter;
   InlinePhraseFilter _phraseFilter = InlinePhraseFilter.empty;
 
-  // 按 libraryRevision 缓存单遍公开照片、自然语目录、视觉聚落、快捷标签、动态照片与主色调计数，避免键盘弹出期间重复扫描。
+  // 按 libraryRevision / 配对态 / 本机隐藏集缓存单遍公开照片、自然语目录、视觉聚落、快捷标签、动态照片与主色调计数，避免键盘弹出期间重复扫描。
   int _cachedLibRev = -1;
+  bool _cachedIsPaired = false;
   Set<String> _cachedTrashedIds = const <String>{};
+  Set<String> _cachedHiddenIds = const <String>{};
   List<LibraryPhotoEntry> _cachedPublicEntries = const <LibraryPhotoEntry>[];
   InlinePhraseCatalog _cachedPhraseCatalog = InlinePhraseCatalog.empty;
   Map<VisionCategory, List<LibraryPhotoEntry>> _cachedClusterMap =
@@ -308,36 +310,116 @@ class _MemorySearchSheetBodyState extends State<_MemorySearchSheetBody> {
   Map<PhotoColorTone, int> _cachedColorToneCounts =
       const <PhotoColorTone, int>{};
 
+  bool get _isPaired => widget.coupleSpaceStore?.isPaired ?? false;
+
+  static bool _sameStringSet(Set<String> a, Set<String> b) {
+    if (identical(a, b)) return true;
+    if (a.length != b.length) return false;
+    for (final id in a) {
+      if (!b.contains(id)) return false;
+    }
+    return true;
+  }
+
+  Set<String> _collectHiddenPhotoIdsForMe() {
+    final CoupleSpaceStore? space = widget.coupleSpaceStore;
+    if (space == null) return const <String>{};
+    final String myId = space.myMemberId.trim();
+    if (myId.isEmpty) return const <String>{};
+    final hidden = <String>{};
+    for (final record in space.mergeEngine.photos.values) {
+      if (record.hiddenByMemberIds.contains(myId)) {
+        if (record.photoId.isNotEmpty) {
+          hidden.add(record.photoId);
+        }
+        hidden.addAll(record.aliasPhotoIds);
+      }
+    }
+    return hidden;
+  }
+
+  bool _isPhotoHiddenForMe(String photoId, {Set<String>? hiddenIds}) {
+    final Set<String> activeHidden = hiddenIds ?? _cachedHiddenIds;
+    if (activeHidden.contains(photoId)) return true;
+    final CoupleSpaceStore? space = widget.coupleSpaceStore;
+    if (space == null) return false;
+    final String myId = space.myMemberId.trim();
+    if (myId.isEmpty) return false;
+    final String canonical = space.mergeEngine.resolveCanonicalPhotoId(photoId);
+    if (activeHidden.contains(canonical)) return true;
+    final rec = space.mergeEngine.photos[canonical];
+    return rec != null && rec.hiddenByMemberIds.contains(myId);
+  }
+
+  void _onCoupleSpaceChanged() {
+    if (!mounted) return;
+    setState(() {
+      _cachedLibRev = -1;
+    });
+  }
+
   @override
   void initState() {
     super.initState();
     final initialTone = PhotoColorTone.fromKey(widget.initialColorToneKey);
     _filter = PhotoSearchFilter(colorTone: initialTone);
+    widget.coupleSpaceStore?.addListener(_onCoupleSpaceChanged);
+  }
+
+  @override
+  void didUpdateWidget(covariant _MemorySearchSheetBody oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    if (oldWidget.coupleSpaceStore != widget.coupleSpaceStore) {
+      oldWidget.coupleSpaceStore?.removeListener(_onCoupleSpaceChanged);
+      widget.coupleSpaceStore?.addListener(_onCoupleSpaceChanged);
+      _cachedLibRev = -1;
+    }
   }
 
   void _ensureCatalogMemoized() {
     final int libRev = widget.libraryStore.libraryRevision;
-    if (libRev == _cachedLibRev) return;
+    final bool isPaired = _isPaired;
+    final Set<String> hiddenIds = _collectHiddenPhotoIdsForMe();
+    if (libRev == _cachedLibRev &&
+        isPaired == _cachedIsPaired &&
+        _sameStringSet(hiddenIds, _cachedHiddenIds)) {
+      return;
+    }
     _cachedLibRev = libRev;
+    _cachedIsPaired = isPaired;
+    _cachedHiddenIds = Set<String>.unmodifiable(hiddenIds);
     final trashedIds = widget.libraryStore.trashItems
         .expand((item) => item.allPhotos)
         .map((p) => p.id)
         .toSet();
     _cachedTrashedIds = Set<String>.unmodifiable(trashedIds);
     final publicEntries = <LibraryPhotoEntry>[];
+    final clusterBuckets = <VisionCategory, List<LibraryPhotoEntry>>{};
     for (final entry in widget.libraryStore.orderedPhotoEntries) {
       final photo = entry.photo;
       if (trashedIds.contains(photo.id)) continue;
+      if (_isPhotoHiddenForMe(photo.id, hiddenIds: _cachedHiddenIds)) continue;
       if (!LibraryQuerySelector.isPublicSafeAssetPath(photo.assetPath)) {
         continue;
       }
       publicEntries.add(entry);
+      for (final cat in VisionCategory.values) {
+        if (photo.matchesVisionCategory(cat)) {
+          clusterBuckets.putIfAbsent(cat, () => <LibraryPhotoEntry>[]).add(entry);
+        }
+      }
     }
     _cachedPublicEntries = List<LibraryPhotoEntry>.unmodifiable(publicEntries);
     _cachedPhraseCatalog = InlinePhraseCatalog.extract(
       orderedEntries: _cachedPublicEntries,
+      isPaired: isPaired,
     );
-    _cachedClusterMap = widget.libraryStore.publicVisionClusters();
+    _cachedClusterMap = Map<VisionCategory, List<LibraryPhotoEntry>>.unmodifiable(
+      clusterBuckets.map(
+        (key, value) =>
+            MapEntry(key, List<LibraryPhotoEntry>.unmodifiable(value)),
+      ),
+    );
     _cachedNonEmptyClusters = List.unmodifiable(
       <({VisionCategory category, List<LibraryPhotoEntry> entries})>[
         for (final cat in VisionCategory.values)
@@ -348,13 +430,29 @@ class _MemorySearchSheetBodyState extends State<_MemorySearchSheetBody> {
     );
     _cachedQuickTags = _buildQuickTags(_cachedPublicEntries);
     _cachedMotionEntries = widget.libraryStore.motionPhotoCount > 0
-        ? widget.libraryStore.allMotionPhotoEntries()
+        ? widget.libraryStore
+              .allMotionPhotoEntries()
+              .where(
+                (entry) =>
+                    !trashedIds.contains(entry.photo.id) &&
+                    !_isPhotoHiddenForMe(
+                      entry.photo.id,
+                      hiddenIds: _cachedHiddenIds,
+                    ) &&
+                    LibraryQuerySelector.isPublicSafeAssetPath(
+                      entry.photo.assetPath,
+                    ),
+              )
+              .toList(growable: false)
         : const <LibraryPhotoEntry>[];
-    _cachedColorToneCounts = widget.libraryStore.publicColorToneCounts();
+    _cachedColorToneCounts = LibraryQuerySelector.countByColorTone(
+      _cachedPublicEntries,
+    );
   }
 
   @override
   void dispose() {
+    widget.coupleSpaceStore?.removeListener(_onCoupleSpaceChanged);
     _queryDebounce?.cancel();
     _queryCtrl.dispose();
     super.dispose();
@@ -493,12 +591,12 @@ class _MemorySearchSheetBodyState extends State<_MemorySearchSheetBody> {
       tags.add(_phraseFilter.location!);
     }
     if (_phraseFilter.moment != InlinePhraseMoment.all) {
-      tags.add(_phraseFilter.moment.label);
+      tags.add(_phraseFilter.moment.labelFor(isPaired: _isPaired));
     }
     if (_filter.colorTone != null) {
       tags.add(_filter.colorTone!.label);
     }
-    if (_filter.onlyCouple) tags.add('双人合照');
+    if (_filter.onlyCouple) tags.add(_isPaired ? '双人合照' : '合照瞬间');
     if (_filter.onlyMotion && _phraseFilter.moment != InlinePhraseMoment.motion) {
       tags.add(photo.motionBadgeLabel ?? '实况');
     }
@@ -578,6 +676,7 @@ class _MemorySearchSheetBodyState extends State<_MemorySearchSheetBody> {
     for (final item in local) {
       final photo = item.entry.photo;
       if (trashedIds.contains(photo.id) ||
+          _isPhotoHiddenForMe(photo.id) ||
           !LibraryQuerySelector.isPublicSafeAssetPath(photo.assetPath)) {
         continue;
       }
@@ -737,6 +836,7 @@ class _MemorySearchSheetBodyState extends State<_MemorySearchSheetBody> {
                       momentCounts: momentCounts,
                       isTabletWide: isWide,
                       hasExternalFilter: _filter.isNotEmpty,
+                      isPaired: _isPaired,
                       onChanged: (next) {
                         setState(() => _phraseFilter = next);
                       },
@@ -1052,8 +1152,30 @@ class _MemorySearchSheetBodyState extends State<_MemorySearchSheetBody> {
           itemCount: matchedAlbums.length,
           itemBuilder: (context, index) {
             final album = matchedAlbums[index];
+            final List<PhotoItem> visiblePhotos = album.photos
+                .where(
+                  (photo) =>
+                      !_cachedTrashedIds.contains(photo.id) &&
+                      !_isPhotoHiddenForMe(photo.id) &&
+                      LibraryQuerySelector.isPublicSafeAssetPath(
+                        photo.assetPath,
+                      ),
+                )
+                .toList(growable: false);
+            final PhotoItem? rawCover = album.coverPhotoOrNull;
+            final PhotoItem? safeCover =
+                (rawCover != null &&
+                    !_cachedTrashedIds.contains(rawCover.id) &&
+                    !_isPhotoHiddenForMe(rawCover.id) &&
+                    LibraryQuerySelector.isPublicSafeAssetPath(
+                      rawCover.assetPath,
+                    ))
+                ? rawCover
+                : (visiblePhotos.isNotEmpty ? visiblePhotos.first : null);
             final Widget row = _SearchAlbumRow(
               album: album,
+              coverPhoto: safeCover,
+              visiblePhotoCount: visiblePhotos.length,
               query: trimmed,
               theme: theme,
               dpr: dpr,
@@ -1348,7 +1470,9 @@ class _MemorySearchSheetBodyState extends State<_MemorySearchSheetBody> {
                           Icons.check_rounded,
                           size: 12.5,
                           color: isLightSwatch
-                              ? const Color(0xFF2F2A26)
+                              ? (theme.isLight
+                                    ? theme.textPrimary
+                                    : theme.pack.opticalShadowInk)
                               : Colors.white,
                         )
                       : null,
@@ -1863,9 +1987,13 @@ class _SearchAlbumRow extends StatelessWidget {
     required this.theme,
     required this.dpr,
     required this.onTap,
+    this.coverPhoto,
+    this.visiblePhotoCount,
   });
 
   final AlbumModel album;
+  final PhotoItem? coverPhoto;
+  final int? visiblePhotoCount;
   final String query;
   final AdaptivePhotoTheme theme;
   final double dpr;
@@ -1873,7 +2001,8 @@ class _SearchAlbumRow extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
-    final cover = album.coverPhotoOrNull;
+    final cover = coverPhoto;
+    final int photoCount = visiblePhotoCount ?? album.photos.length;
     final Alignment coverAlign = album.hasCustomCoverCrop
         ? album.coverAlignment
         : (cover?.smartAlignment ?? Alignment.center);
@@ -1949,8 +2078,8 @@ class _SearchAlbumRow extends StatelessWidget {
                     const SizedBox(height: 2),
                     Text(
                       album.category.trim().isNotEmpty
-                          ? '${album.category} · ${album.date} · ${album.photos.length} 帧'
-                          : '${album.date} · ${album.photos.length} 帧',
+                          ? '${album.category} · ${album.date} · $photoCount 帧'
+                          : '${album.date} · $photoCount 帧',
                       maxLines: 1,
                       overflow: TextOverflow.ellipsis,
                       style: ThemeTypography.monoMetaStyle(

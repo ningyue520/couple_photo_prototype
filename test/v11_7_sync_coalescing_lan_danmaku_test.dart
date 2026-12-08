@@ -779,6 +779,7 @@ void main() {
                 case 'getLocalLanAddress':
                   return <String, Object?>{
                     'ok': true,
+                    'serverRunning': true,
                     'host': '10.0.2.15',
                     'port': 48720,
                     'gateway': '10.0.2.2',
@@ -848,15 +849,34 @@ void main() {
           find.byKey(const Key('sync_main_lan_status_strip')),
           findsOneWidget,
         );
-        expect(find.textContaining('10.0.2.15:48720'), findsWidgets);
+        // 主卡遵循零技术黑话规范：展示温和面对面快传引导，不直曝裸 IP/端口或 adb 命令
+        expect(find.textContaining('面对面快传'), findsWidgets);
+        expect(find.textContaining('10.0.2.15:48720'), findsNothing);
+        expect(find.textContaining('adb forward'), findsNothing);
+        expect(
+          find.byKey(const Key('sync_emulator_nat_guide')),
+          findsNothing,
+        );
+
+        // 展开「高级同步与安全审计」区后可见本机直连地址与模拟器调试提示
+        final advToggle = find.byKey(const Key('sync_advanced_section_toggle'));
+        expect(advToggle, findsOneWidget);
+        await tester.ensureVisible(advToggle);
+        await tester.pump(const Duration(milliseconds: 120));
+        await tester.tap(advToggle);
+        await tester.pump(const Duration(milliseconds: 300));
+        await tester.pump(const Duration(milliseconds: 200));
+
+        expect(
+          find.byKey(const Key('local_lan_address_text')),
+          findsOneWidget,
+        );
+        expect(find.textContaining('10.0.2.15:48720'), findsOneWidget);
         expect(
           find.byKey(const Key('sync_emulator_nat_guide')),
           findsOneWidget,
         );
-        expect(
-          find.textContaining('adb forward tcp:48720 tcp:48720'),
-          findsOneWidget,
-        );
+        expect(find.textContaining('10.0.2.2:48720'), findsOneWidget);
         expect(tester.takeException(), isNull);
 
         // 2. CoupleCoManageCenterPage 320×640 & 360×780 窄屏零溢出，4 个 Tab 标签全部完整可见
@@ -1564,11 +1584,23 @@ void main() {
         expect(bobReceived.sealStyle, WaxSealStyle.pineStar);
         expect(bobReceived.linkedAnniversaryTitle, '一周年纪念日');
 
-        // 伴侣 Bob 破蜡启封：完整解密正文、署名、印章、纪念日、附图与留声并回传 capsuleOpen
-        final openedByBob = await bobBridge.openPartnerTimeCapsuleAndSync(
+        // 安全红队（R2-NS-10）：未到期且未开启 canEarlyOpen 的伴侣密文胶囊，传 early: true 必须被安全拦截返回 null 且不泄露明文元数据
+        final blockedEarlyOpen = await bobBridge.openPartnerTimeCapsuleAndSync(
           aliceLocal.id,
           early: true,
           now: DateTime.fromMillisecondsSinceEpoch(clock.nowMs + 5000),
+        );
+        expect(blockedEarlyOpen, isNull);
+        final stillSealedBob = bobRituals.timeCapsuleById(aliceLocal.id)!;
+        expect(stillSealedBob.isOpened, isFalse);
+        expect(stillSealedBob.body, isEmpty);
+        expect(stillSealedBob.attachedPhotoPaths, isEmpty);
+        expect(stillSealedBob.voiceNote, isNull);
+
+        // 到达启封时间后，伴侣 Bob 破蜡启封：完整解密正文、署名、印章、纪念日、附图与留声并回传 capsuleOpen
+        final openedByBob = await bobBridge.openPartnerTimeCapsuleAndSync(
+          aliceLocal.id,
+          now: unlockAt.add(const Duration(minutes: 1)),
         );
         expect(openedByBob, isNotNull);
         expect(openedByBob!.isOpened, isTrue);

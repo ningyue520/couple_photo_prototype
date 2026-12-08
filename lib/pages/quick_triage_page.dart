@@ -276,10 +276,11 @@ class _QuickTriagePageState extends State<QuickTriagePage>
 
   void _precacheUpcoming() {
     if (!mounted || _photos.isEmpty) return;
-    final media = MediaQuery.maybeOf(context);
-    if (media == null) return;
-    final double width = media.size.width;
-    final double dpr = media.devicePixelRatio;
+    final Size? screenSize = MediaQuery.maybeSizeOf(context);
+    final double? dprMaybe = MediaQuery.maybeDevicePixelRatioOf(context);
+    if (screenSize == null || dprMaybe == null) return;
+    final double width = screenSize.width;
+    final double dpr = dprMaybe;
     var cachedCount = 0;
     var cursor = _nextActiveIndex(_currentIndex + 1);
     while (cursor < _photos.length && cachedCount < 2) {
@@ -391,9 +392,7 @@ class _QuickTriagePageState extends State<QuickTriagePage>
     _cardOffsetAnim = Tween<Offset>(
       begin: _dragOffset.value,
       end: Offset.zero,
-    ).animate(
-      CurvedAnimation(parent: _cardAnimCtrl, curve: AppMotion.switchCurve),
-    );
+    ).chain(CurveTween(curve: AppMotion.switchCurve)).animate(_cardAnimCtrl);
     _onCardAnimDone = () {
       _dragOffset.value = Offset.zero;
     };
@@ -434,9 +433,7 @@ class _QuickTriagePageState extends State<QuickTriagePage>
     _cardOffsetAnim = Tween<Offset>(
       begin: currentOffset,
       end: targetOffset,
-    ).animate(
-      CurvedAnimation(parent: _cardAnimCtrl, curve: Curves.easeInCubic),
-    );
+    ).chain(CurveTween(curve: Curves.easeInCubic)).animate(_cardAnimCtrl);
     _onCardAnimDone = () {
       _isAnimatingOut = false;
       _dragOffset.value = Offset.zero;
@@ -982,7 +979,8 @@ class _QuickTriagePageState extends State<QuickTriagePage>
       builder: (context, _) {
         final album = widget.libraryStore.albumById(widget.albumId);
         final theme = _resolveTheme();
-        final media = MediaQuery.of(context);
+        final Size screenSize = MediaQuery.sizeOf(context);
+        final double dpr = MediaQuery.devicePixelRatioOf(context);
         final spec = AppWindowSpec.of(context);
         final bool isTablet = spec.isTabletDevice;
         final bool isTabletLandscape = spec.useLeftNavRail;
@@ -992,8 +990,8 @@ class _QuickTriagePageState extends State<QuickTriagePage>
         final bool compact =
             !isTabletLandscape &&
             (isCompactHeight ||
-                media.size.width <= 350 ||
-                media.size.height <= 600);
+                screenSize.width <= 350 ||
+                screenSize.height <= 600);
         final bool isFinished = _currentIndex >= _photos.length;
         final Widget mainStage = _photos.isEmpty
             ? _buildEmptyState(theme, compact: compact)
@@ -1002,8 +1000,8 @@ class _QuickTriagePageState extends State<QuickTriagePage>
             : _buildCardDeckStage(
                 theme: theme,
                 compact: compact,
-                logicalScreenWidth: media.size.width,
-                devicePixelRatio: media.devicePixelRatio,
+                logicalScreenWidth: screenSize.width,
+                devicePixelRatio: dpr,
                 maxCardWidth: isTablet ? 520.0 : 460.0,
               );
         final double splitHPad = isTabletLandscape
@@ -1011,7 +1009,7 @@ class _QuickTriagePageState extends State<QuickTriagePage>
             : 12.0;
         final double compactRailWidth = math.min(
           280.0,
-          math.max(240.0, media.size.width * 0.34),
+          math.max(240.0, screenSize.width * 0.34),
         );
 
         return PopScope(
@@ -1040,7 +1038,7 @@ class _QuickTriagePageState extends State<QuickTriagePage>
                                     isTabletLandscape &&
                                         spec.contentMaxWidth.isFinite
                                     ? spec.contentMaxWidth
-                                    : media.size.width,
+                                    : screenSize.width,
                               ),
                               child: Column(
                                 children: <Widget>[
@@ -1675,13 +1673,17 @@ class _QuickTriagePageState extends State<QuickTriagePage>
 
     return IgnorePointer(
       key: ValueKey<String>('triage_bg_${photo.id}'),
-      child: Transform.translate(
-        offset: Offset(0, dy),
-        child: Transform.scale(
-          scale: scale,
-          child: Opacity(
-            opacity: (1.0 - depth * 0.22).clamp(0.45, 1.0),
-            child: cachedSurface,
+      child: RepaintBoundary(
+        child: Transform.translate(
+          offset: Offset(0, dy),
+          child: Transform.scale(
+            scale: scale,
+            child: FadeTransition(
+              opacity: AlwaysStoppedAnimation<double>(
+                (1.0 - depth * 0.22).clamp(0.45, 1.0),
+              ),
+              child: cachedSurface,
+            ),
           ),
         ),
       ),
@@ -1752,13 +1754,15 @@ class _QuickTriagePageState extends State<QuickTriagePage>
                       Positioned(
                         top: 22,
                         left: 20,
-                        child: Opacity(
-                          opacity: keepAlpha,
-                          child: _buildStampBadge(
-                            label: '保留',
-                            icon: Icons.check_rounded,
-                            color: theme.accent,
-                            theme: theme,
+                        child: RepaintBoundary(
+                          child: FadeTransition(
+                            opacity: AlwaysStoppedAnimation<double>(keepAlpha),
+                            child: _buildStampBadge(
+                              label: '保留',
+                              icon: Icons.check_rounded,
+                              color: theme.accent,
+                              theme: theme,
+                            ),
                           ),
                         ),
                       ),
@@ -1766,13 +1770,17 @@ class _QuickTriagePageState extends State<QuickTriagePage>
                       Positioned(
                         top: 22,
                         right: 20,
-                        child: Opacity(
-                          opacity: deleteAlpha,
-                          child: _buildStampBadge(
-                            label: '待删',
-                            icon: Icons.delete_outline_rounded,
-                            color: theme.dangerColor,
-                            theme: theme,
+                        child: RepaintBoundary(
+                          child: FadeTransition(
+                            opacity: AlwaysStoppedAnimation<double>(
+                              deleteAlpha,
+                            ),
+                            child: _buildStampBadge(
+                              label: '待删',
+                              icon: Icons.delete_outline_rounded,
+                              color: theme.dangerColor,
+                              theme: theme,
+                            ),
                           ),
                         ),
                       ),
@@ -1782,13 +1790,17 @@ class _QuickTriagePageState extends State<QuickTriagePage>
                         left: 0,
                         right: 0,
                         child: Center(
-                          child: Opacity(
-                            opacity: heartAlpha,
-                            child: _buildStampBadge(
-                              label: '心动',
-                              icon: Icons.favorite_rounded,
-                              color: theme.accent,
-                              theme: theme,
+                          child: RepaintBoundary(
+                            child: FadeTransition(
+                              opacity: AlwaysStoppedAnimation<double>(
+                                heartAlpha,
+                              ),
+                              child: _buildStampBadge(
+                                label: '心动',
+                                icon: Icons.favorite_rounded,
+                                color: theme.accent,
+                                theme: theme,
+                              ),
                             ),
                           ),
                         ),

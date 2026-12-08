@@ -1,7 +1,10 @@
 import 'package:couple_photo_prototype/models/album_model.dart';
 import 'package:couple_photo_prototype/pages/album/tablet_album_split_view.dart';
 import 'package:couple_photo_prototype/pages/album_page.dart';
+import 'package:couple_photo_prototype/services/album_library_store.dart';
 import 'package:couple_photo_prototype/services/memory_interaction_store.dart';
+import 'package:couple_photo_prototype/services/photo_palette_extractor.dart';
+import 'package:couple_photo_prototype/services/vault_store.dart';
 import 'package:couple_photo_prototype/theme/app_theme.dart';
 import 'package:couple_photo_prototype/theme/gallery_theme_pack.dart';
 import 'package:couple_photo_prototype/utils/album_day_chapters.dart';
@@ -682,6 +685,179 @@ void main() {
           reason: 'TabletAlbumSplitView 章节数=${boundaryChapters.length} 边界报错: $errors',
         );
       }
+    });
+
+    testWidgets('快速反向切章（0→4 中途急切回 0）零反冲过冲零回弹', (tester) async {
+      final ValueNotifier<int> activeNotifier = ValueNotifier<int>(0);
+      addTearDown(activeNotifier.dispose);
+      final GlobalKey<SailingChapterTrackState> trackKey =
+          GlobalKey<SailingChapterTrackState>();
+
+      await tester.pumpWidget(
+        MaterialApp(
+          home: Scaffold(
+            body: SizedBox(
+              width: 300,
+              height: 460,
+              child: SailingChapterTrack(
+                key: trackKey,
+                items: _buildSampleItems(5),
+                activeIndexNotifier: activeNotifier,
+                theme: AdaptivePhotoTheme.fromGalleryTheme(
+                  themeId: GalleryThemeId.warmPaper,
+                ),
+                onSelectIndex: (idx) => activeNotifier.value = idx,
+              ),
+            ),
+          ),
+        ),
+      );
+      await _pumpSteps(tester, 120);
+
+      activeNotifier.value = 4;
+      await _pumpSteps(tester, 80);
+      final double turnPos = trackKey.currentState!
+          .debugSnapshot(tester.element(find.byKey(trackKey)))
+          .indexPosition;
+      expect(turnPos, greaterThan(0.2));
+
+      activeNotifier.value = 0;
+      double prev = turnPos;
+      for (int i = 0; i < 40; i++) {
+        await tester.pump(const Duration(milliseconds: 16));
+        final double cur = trackKey.currentState!
+            .debugSnapshot(tester.element(find.byKey(trackKey)))
+            .indexPosition;
+        expect(
+          cur,
+          lessThanOrEqualTo(prev + 0.002),
+          reason: '急转回第 0 章期间不得继续向下反冲（step=$i prev=$prev cur=$cur）',
+        );
+        expect(
+          cur,
+          greaterThanOrEqualTo(-0.001),
+          reason: '抵达第 0 章不得向上过冲回弹（step=$i cur=$cur）',
+        );
+        prev = cur;
+      }
+      expect(prev, closeTo(0.0, 0.02));
+    });
+
+    testWidgets('平板横屏真实 AlbumPage 点击 DAY 02 期间与落定后小船单调顺流、绝不中途或触底弹回 DAY 01', (
+      tester,
+    ) async {
+      tester.view.physicalSize = const Size(1280, 800);
+      tester.view.devicePixelRatio = 1.0;
+      addTearDown(() {
+        tester.view.resetPhysicalSize();
+        tester.view.resetDevicePixelRatio();
+      });
+
+      final List<PhotoItem> twoDayPhotos = <PhotoItem>[
+        for (int i = 0; i < 4; i++)
+          PhotoItem(
+            id: 'd1_p$i',
+            assetPath: 'missing_d1_$i.png',
+            aspectHint: 'landscape',
+            dateLabel: '2026.12.04',
+            timeLabel: '10:0$i',
+            location: '旧街',
+            caption: '第一天 $i',
+            takenAtMs: DateTime(2026, 12, 4, 10, i).millisecondsSinceEpoch,
+            presetWhispers: const <WhisperNote>[],
+          ),
+        for (int i = 0; i < 15; i++)
+          PhotoItem(
+            id: 'd2_p$i',
+            assetPath: 'missing_d2_$i.png',
+            aspectHint: 'portrait',
+            dateLabel: '2026.12.07',
+            timeLabel: '14:${(10 + i).toString().padLeft(2, '0')}',
+            location: '海边',
+            caption: '第二天 $i',
+            takenAtMs: DateTime(2026, 12, 7, 14, 10 + i).millisecondsSinceEpoch,
+            presetWhispers: const <WhisperNote>[],
+          ),
+      ];
+
+      final AlbumLibraryStore libraryStore = AlbumLibraryStore(
+        extractPalette: (_) async => const ExtractedPhotoPalette(
+          primaryHex: '#4A423B',
+          secondaryHex: '#6B7B6E',
+          highlightHex: '#E2C08D',
+          isLight: false,
+        ),
+        useDetailedStorage: false,
+      );
+      await libraryStore.load();
+      final AlbumModel twoDayAlbum = libraryStore.createAlbum(
+        title: '双日防回弹测试册',
+        category: '日常',
+        initialPhotos: twoDayPhotos,
+      );
+      final MemoryInteractionStore interactionStore = MemoryInteractionStore(
+        useDetailedStorage: false,
+      );
+      await interactionStore.load();
+      final VaultStore vaultStore = VaultStore();
+
+      await tester.pumpWidget(
+        VaultScope(
+          notifier: vaultStore,
+          child: MaterialApp(
+            home: AlbumPage(
+              albumId: twoDayAlbum.albumId,
+              libraryStore: libraryStore,
+              interactionStore: interactionStore,
+            ),
+          ),
+        ),
+      );
+      await _pumpSteps(tester, 240);
+
+      final Finder day2Finder = find.byKey(
+        const Key('album_rail_chapter_2026-12-07'),
+      );
+      if (day2Finder.evaluate().isEmpty) {
+        await tester.tap(find.byKey(const Key('album_chapter_toggle')));
+        await _pumpSteps(tester, 200);
+      }
+      expect(day2Finder, findsOneWidget);
+
+      await tester.tap(day2Finder);
+
+      final SliverSailingChapterTrackState trackState =
+          tester.state<SliverSailingChapterTrackState>(
+            find.byType(SliverSailingChapterTrack),
+          );
+      final BuildContext trackCtx = tester.element(
+        find.byType(SliverSailingChapterTrack),
+      );
+
+      double maxSeen = 0.0;
+      for (int i = 0; i < 45; i++) {
+        await tester.pump(const Duration(milliseconds: 20));
+        final double pos = trackState.debugSnapshot(trackCtx).indexPosition;
+        expect(
+          pos,
+          greaterThanOrEqualTo(maxSeen - 0.005),
+          reason:
+              '点击 DAY 02 后滚动期间与落定后小船绝不得向 DAY 01 回弹（step=$i maxSeen=$maxSeen cur=$pos）',
+        );
+        if (pos > maxSeen) maxSeen = pos;
+      }
+
+      expect(
+        trackState.debugSnapshot(trackCtx).indexPosition,
+        closeTo(1.0, 0.02),
+        reason: '动画与滚动彻底结束后小船应稳稳停泊在 DAY 02（1.0）',
+      );
+
+      await tester.pumpWidget(const SizedBox.shrink());
+      await _pumpSteps(tester, 200);
+      vaultStore.dispose();
+      libraryStore.dispose();
+      interactionStore.dispose();
     });
   });
 }

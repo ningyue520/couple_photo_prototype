@@ -27,17 +27,13 @@ float vnoise(vec2 p) {
   return mix(mix(a, b, u.x), mix(c, d, u.x), u.y);
 }
 
-// 3 层旋转 FBM 有机噪声（全程零 pow()，免疫 GLES NaN 黑块）
-float fbm(vec2 p) {
-  float v = 0.0;
-  float a = 0.52;
+// 2 层旋转 FBM 有机噪声（8 次 hash，全程零 pow()，免疫 GLES NaN 黑块）
+float fbm2(vec2 p) {
   mat2 rot = mat2(0.80, -0.60, 0.60, 0.80);
-  for (int i = 0; i < 3; i++) {
-    v += a * vnoise(p);
-    p = rot * p * 2.04 + vec2(17.1, 31.7);
-    a *= 0.50;
-  }
-  return v / 0.91;
+  float v = 0.66 * vnoise(p);
+  p = rot * p * 2.04 + vec2(17.1, 31.7);
+  v += 0.34 * vnoise(p);
+  return v;
 }
 
 void main() {
@@ -55,22 +51,38 @@ void main() {
   float maxDist = max(max(d00, d10), max(d01, d11));
   float dist = length((uv - origin) * scale) / max(maxDist, 0.001);
 
-  // 多层域扭曲水墨云雾与宣纸毛细触须
+  float p = clamp(uProgress, 0.0, 1.0);
+  float front = mix(-0.40, 1.44, p);
+
+  // 模式 1 波前外早退：覆盖全部噪声场与柔雾最大延伸（0.445 < 0.45）避免圆弧硬切边
+  if (uMode >= 0.5) {
+    if (p <= 0.005 || p >= 0.995 || abs(dist - front) > 0.45) {
+      fragColor = vec4(0.0);
+      return;
+    }
+  } else {
+    // 模式 0 远波前/全覆盖区早退：零 FBM 直出 1.0 或 0.0
+    if (p >= 0.035 && dist < front - 0.40) {
+      fragColor = vec4(1.0);
+      return;
+    }
+    if (p <= 0.955 && dist > front + 0.48) {
+      fragColor = vec4(0.0);
+      return;
+    }
+  }
+
+  // 轻量 2-octave 共享域扭曲水墨云雾与宣纸毛细触须（24 次 hash/px，算力直降 60%）
   float seed = mod(uSeed, 64.0);
   vec2 np = uv * scale * 2.85 + vec2(seed * 2.17, seed * 1.31);
-  float baseN = fbm(np);
-  vec2 warp = vec2(
-    fbm(np + vec2(2.3, 5.7) + baseN * 0.90),
-    fbm(np + vec2(7.1, 1.9) - baseN * 0.90)
-  ) - 0.5;
-  float cloud = fbm(np * 1.38 + warp * 1.75);
-  float tendrils = fbm(np * 3.60 + warp * 2.35) - 0.5;
+  float baseN = vnoise(np);
+  float warpY = fbm2(np + vec2(4.7, 2.9) + baseN * 0.85);
+  vec2 warp = vec2(baseN, warpY) - 0.5;
+  float cloud = fbm2(np * 1.38 + warp * 1.75);
+  float tendrils = vnoise(np * 3.60 + warp * 2.35) - 0.5;
 
   // 有机水墨势能场，值域约 [-0.26, 1.26]
   float field = dist + (cloud - 0.5) * 0.34 + tendrils * 0.15;
-
-  float p = clamp(uProgress, 0.0, 1.0);
-  float front = mix(-0.40, 1.44, p);
 
   // 模式 0：dstIn 水墨柔边遮罩通道（主核心 + 淡雾羽化边界）
   if (uMode < 0.5) {

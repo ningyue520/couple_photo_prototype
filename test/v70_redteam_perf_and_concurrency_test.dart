@@ -2576,7 +2576,8 @@ void main() {
         ],
         'lib/pages/vault_gate_page.dart': <String>[
           '_cooldownTimer?.cancel()',
-          '_shakeController.dispose()',
+          '_errorCapsuleTimer?.cancel()',
+          '_errorFlashTimer?.cancel()',
         ],
         'lib/pages/vault_home_page.dart': <String>[
           '_pageController.dispose()',

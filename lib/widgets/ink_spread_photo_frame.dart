@@ -137,6 +137,7 @@ class InkSpreadPhotoFrame extends StatefulWidget {
   @visibleForTesting
   static void resetShaderCacheForTesting() {
     _InkSpreadPhotoFrameState._cachedProgram = null;
+    _InkSpreadPhotoFrameState._inFlightLoad = null;
     _InkSpreadPhotoFrameState._loadFailed = false;
   }
 
@@ -168,13 +169,21 @@ class InkSpreadPhotoFrame extends StatefulWidget {
 }
 
 class _InkSpreadPhotoFrameState extends State<InkSpreadPhotoFrame>
-    with SingleTickerProviderStateMixin {
+    with SingleTickerProviderStateMixin, WidgetsBindingObserver {
   static ui.FragmentProgram? _cachedProgram;
+  static Future<ui.FragmentProgram>? _inFlightLoad;
   static bool _loadFailed = false;
 
   static const Curve _inkSpreadCurve = Cubic(0.22, 0.86, 0.32, 1.0);
 
   late final AnimationController _transitionCtrl;
+  late final CurvedAnimation _curvedTransition;
+  late final Animation<double> _glslLensScale;
+  late final Animation<double> _fallbackLensScale;
+  final Paint _edgeShaderPaint = Paint();
+  final Paint _fallbackEdgePaint = Paint()..style = PaintingStyle.stroke;
+  final Paint _ambientHaloPaint = Paint();
+
   ui.FragmentShader? _maskShader;
   ui.FragmentShader? _edgeShader;
   bool _shaderRuntimeFailed = false;
@@ -195,6 +204,7 @@ class _InkSpreadPhotoFrameState extends State<InkSpreadPhotoFrame>
   @override
   void initState() {
     super.initState();
+    WidgetsBinding.instance.addObserver(this);
     _activePhotoKey = widget.photoKey;
     _activeChild = widget.child;
     _fromAmbientColor = widget.ambientColor;
@@ -207,8 +217,40 @@ class _InkSpreadPhotoFrameState extends State<InkSpreadPhotoFrame>
       duration: widget.transitionDuration,
       value: 1.0,
     )..addStatusListener(_onTransitionStatus);
+    _curvedTransition = CurvedAnimation(
+      parent: _transitionCtrl,
+      curve: _inkSpreadCurve,
+    );
+    _glslLensScale = Tween<double>(
+      begin: 1.020,
+      end: 1.0,
+    ).animate(_curvedTransition);
+    _fallbackLensScale = Tween<double>(
+      begin: 1.014,
+      end: 1.0,
+    ).animate(_curvedTransition);
 
     _initShaders();
+  }
+
+  @override
+  void didChangeAppLifecycleState(ui.AppLifecycleState state) {
+    final bool isBackground =
+        state == ui.AppLifecycleState.inactive ||
+        state == ui.AppLifecycleState.hidden ||
+        state == ui.AppLifecycleState.paused ||
+        state == ui.AppLifecycleState.detached;
+    if (!isBackground || _disposed || !mounted) {
+      return;
+    }
+    if (_transitionCtrl.isAnimating || _outgoingChild != null) {
+      _transitionCtrl.stop();
+      _transitionCtrl.value = 1.0;
+      setState(() {
+        _outgoingChild = null;
+        _fromAmbientColor = _toAmbientColor;
+      });
+    }
   }
 
   Offset _clampOrigin(Offset raw) {
@@ -230,16 +272,20 @@ class _InkSpreadPhotoFrameState extends State<InkSpreadPhotoFrame>
       final ui.FragmentProgram program;
       if (_usesGlobalCache && _cachedProgram != null) {
         program = _cachedProgram!;
+      } else if (_usesGlobalCache) {
+        final Future<ui.FragmentProgram> inFlight = _inFlightLoad ??=
+            ui.FragmentProgram.fromAsset(
+              InkSpreadPhotoFrame.shaderAssetPath,
+            ).whenComplete(() {
+              _inFlightLoad = null;
+            });
+        final ui.FragmentProgram loaded = await inFlight;
+        _cachedProgram = loaded;
+        program = loaded;
       } else {
         final InkShaderProgramLoader loader =
             widget.shaderProgramLoader ?? ui.FragmentProgram.fromAsset;
-        final ui.FragmentProgram loaded = await loader(
-          InkSpreadPhotoFrame.shaderAssetPath,
-        );
-        if (_usesGlobalCache) {
-          _cachedProgram = loaded;
-        }
-        program = loaded;
+        program = await loader(InkSpreadPhotoFrame.shaderAssetPath);
       }
 
       if (!mounted || _disposed) {
@@ -310,10 +356,15 @@ class _InkSpreadPhotoFrameState extends State<InkSpreadPhotoFrame>
     }
   }
 
+  double _readEasedProgress() {
+    if (_outgoingChild == null) {
+      return 1.0;
+    }
+    return _inkSpreadCurve.transform(_transitionCtrl.value.clamp(0.0, 1.0));
+  }
+
   Color _currentAmbientColor() {
-    final double t = _inkSpreadCurve.transform(
-      _transitionCtrl.value.clamp(0.0, 1.0),
-    );
+    final double t = _readEasedProgress();
     return Color.lerp(_fromAmbientColor, _toAmbientColor, t) ??
         _toAmbientColor;
   }
@@ -372,7 +423,9 @@ class _InkSpreadPhotoFrameState extends State<InkSpreadPhotoFrame>
   @override
   void dispose() {
     _disposed = true;
+    WidgetsBinding.instance.removeObserver(this);
     _transitionCtrl.removeStatusListener(_onTransitionStatus);
+    _curvedTransition.dispose();
     _transitionCtrl.dispose();
     _disposeShaders();
     super.dispose();
@@ -424,119 +477,106 @@ class _InkSpreadPhotoFrameState extends State<InkSpreadPhotoFrame>
       return _activeChild;
     }
 
-    return AnimatedBuilder(
-      animation: _transitionCtrl,
-      builder: (context, _) {
-        final double rawT = _transitionCtrl.value.clamp(0.0, 1.0);
-        if (rawT >= 0.999) {
-          return _activeChild;
-        }
-        final double eased = _inkSpreadCurve.transform(rawT);
+    if (mode == InkSpreadRenderMode.reducedMotionFade) {
+      return Stack(
+        fit: StackFit.expand,
+        children: <Widget>[
+          Positioned.fill(child: outgoing),
+          Positioned.fill(
+            child: FadeTransition(
+              opacity: _transitionCtrl,
+              child: _activeChild,
+            ),
+          ),
+        ],
+      );
+    }
 
-        if (mode == InkSpreadRenderMode.reducedMotionFade) {
-          return Stack(
-            fit: StackFit.expand,
-            children: <Widget>[
-              Positioned.fill(child: outgoing),
-              Positioned.fill(
-                child: FadeTransition(
-                  opacity: _transitionCtrl,
-                  child: _activeChild,
-                ),
+    final Alignment lensAlignment = Alignment(
+      _activeOrigin.dx * 2.0 - 1.0,
+      _activeOrigin.dy * 2.0 - 1.0,
+    );
+
+    if (mode == InkSpreadRenderMode.glslInkShader &&
+        _maskShader != null &&
+        _edgeShader != null) {
+      // 740ms 晕染全程由 RenderObject + CustomPainter(repaint) + ScaleTransition 直接驱动，
+      // 彻底消除每帧 Widget 树重建与临时对象分配。
+      return Stack(
+        fit: StackFit.expand,
+        children: <Widget>[
+          Positioned.fill(child: outgoing),
+          Positioned.fill(
+            child: _InkSpreadMaskWidget(
+              shader: _maskShader!,
+              repaint: _transitionCtrl,
+              readProgress: _readEasedProgress,
+              readOrigin: () => _activeOrigin,
+              readSeed: () => _activeSeed,
+              readEdgeTint: _currentAmbientColor,
+              isDark: widget.themePack.isDark,
+              onShaderRuntimeError: _handleShaderRuntimeError,
+              child: ScaleTransition(
+                scale: _glslLensScale,
+                alignment: lensAlignment,
+                child: _activeChild,
               ),
-            ],
-          );
-        }
-
-        if (mode == InkSpreadRenderMode.glslInkShader &&
-            _maskShader != null &&
-            _edgeShader != null) {
-          // 极克制的柔焦透镜舒展缩放（1.02 -> 1.00），强化水墨边界光学折射立体感
-          final double lensScale = 1.0 + 0.020 * (1.0 - eased);
-          final Color edgeTint = _currentAmbientColor();
-          return Stack(
-            fit: StackFit.expand,
-            children: <Widget>[
-              Positioned.fill(child: outgoing),
-              Positioned.fill(
-                child: _InkSpreadMaskWidget(
-                  shader: _maskShader!,
-                  progress: eased,
-                  origin: _activeOrigin,
-                  seed: _activeSeed,
-                  edgeTint: edgeTint,
+            ),
+          ),
+          Positioned.fill(
+            child: IgnorePointer(
+              child: CustomPaint(
+                painter: _InkEdgeMistShaderPainter(
+                  repaint: _transitionCtrl,
+                  shader: _edgeShader!,
+                  paintBuffer: _edgeShaderPaint,
+                  readProgress: _readEasedProgress,
+                  readOrigin: () => _activeOrigin,
+                  readSeed: () => _activeSeed,
+                  readEdgeTint: _currentAmbientColor,
                   isDark: widget.themePack.isDark,
                   onShaderRuntimeError: _handleShaderRuntimeError,
-                  child: Transform.scale(
-                    scale: lensScale,
-                    alignment: Alignment(
-                      _activeOrigin.dx * 2.0 - 1.0,
-                      _activeOrigin.dy * 2.0 - 1.0,
-                    ),
-                    child: _activeChild,
-                  ),
                 ),
               ),
-              Positioned.fill(
-                child: IgnorePointer(
-                  child: CustomPaint(
-                    painter: _InkEdgeMistShaderPainter(
-                      shader: _edgeShader!,
-                      progress: eased,
-                      origin: _activeOrigin,
-                      seed: _activeSeed,
-                      edgeTint: edgeTint,
-                      isDark: widget.themePack.isDark,
-                      onShaderRuntimeError: _handleShaderRuntimeError,
-                    ),
-                  ),
-                ),
-              ),
-            ],
-          );
-        }
+            ),
+          ),
+        ],
+      );
+    }
 
-        // 无 Shader / 测试渲染器不支持时的多级降级：柔边径向 ShaderMask + 轻雾边界光环
-        final double fallbackLensScale = 1.0 + 0.014 * (1.0 - eased);
-        final Color edgeTint = _currentAmbientColor();
-        return Stack(
-          fit: StackFit.expand,
-          children: <Widget>[
-            Positioned.fill(child: outgoing),
-            Positioned.fill(
-              child: ShaderMask(
-                key: const Key('ink_spread_radial_fallback_mask'),
-                blendMode: BlendMode.dstIn,
-                shaderCallback: (Rect bounds) => _createRadialMistFallbackShader(
-                  bounds.size,
-                  eased,
-                  _activeOrigin,
-                ),
-                child: Transform.scale(
-                  scale: fallbackLensScale,
-                  alignment: Alignment(
-                    _activeOrigin.dx * 2.0 - 1.0,
-                    _activeOrigin.dy * 2.0 - 1.0,
-                  ),
-                  child: _activeChild,
-                ),
+    // 无 Shader / 测试渲染器不支持时的多级降级：柔边径向 ShaderMaskLayer + 轻雾边界光环（同样零每帧重建）
+    return Stack(
+      fit: StackFit.expand,
+      children: <Widget>[
+        Positioned.fill(child: outgoing),
+        Positioned.fill(
+          child: _RadialMistFallbackMaskWidget(
+            key: const Key('ink_spread_radial_fallback_mask'),
+            repaint: _transitionCtrl,
+            readProgress: _readEasedProgress,
+            readOrigin: () => _activeOrigin,
+            child: ScaleTransition(
+              scale: _fallbackLensScale,
+              alignment: lensAlignment,
+              child: _activeChild,
+            ),
+          ),
+        ),
+        Positioned.fill(
+          child: IgnorePointer(
+            child: CustomPaint(
+              painter: _RadialMistEdgeFallbackPainter(
+                repaint: _transitionCtrl,
+                paintBuffer: _fallbackEdgePaint,
+                readProgress: _readEasedProgress,
+                readOrigin: () => _activeOrigin,
+                readEdgeTint: _currentAmbientColor,
+                isDark: widget.themePack.isDark,
               ),
             ),
-            Positioned.fill(
-              child: IgnorePointer(
-                child: CustomPaint(
-                  painter: _RadialMistEdgeFallbackPainter(
-                    progress: eased,
-                    origin: _activeOrigin,
-                    edgeTint: edgeTint,
-                    isDark: widget.themePack.isDark,
-                  ),
-                ),
-              ),
-            ),
-          ],
-        );
-      },
+          ),
+        ),
+      ],
     );
   }
 
@@ -569,30 +609,22 @@ class _InkSpreadPhotoFrameState extends State<InkSpreadPhotoFrame>
         clipBehavior: Clip.none,
         fit: StackFit.expand,
         children: <Widget>[
-          // 1. 相纸画框背后环境色柔光溢散（纯径向渐变合成，零 ImageFiltered / 零 BackdropFilter）
+          // 1. 相纸画框背后环境色柔光溢散（纯径向渐变合成 + repaint 直驱，零每帧 Widget 重建）
           Positioned.fill(
             child: IgnorePointer(
-              child: AnimatedBuilder(
-                animation: _transitionCtrl,
-                builder: (context, _) {
-                  final double t = _outgoingChild == null
-                      ? 1.0
-                      : _inkSpreadCurve.transform(
-                          _transitionCtrl.value.clamp(0.0, 1.0),
-                        );
-                  return CustomPaint(
-                    painter: _InkAmbientHaloPainter(
-                      fromColor: _fromAmbientColor,
-                      toColor: _toAmbientColor,
-                      progress: t,
-                      origin: _activeOrigin,
-                      spread: widget.glowSpread,
-                      cornerRadius: outerRadius,
-                      isDark: pack.isDark,
-                      richGlow: widget.richGlow,
-                    ),
-                  );
-                },
+              child: CustomPaint(
+                painter: _InkAmbientHaloPainter(
+                  repaint: _transitionCtrl,
+                  paintBuffer: _ambientHaloPaint,
+                  fromColor: _fromAmbientColor,
+                  toColor: _toAmbientColor,
+                  readProgress: _readEasedProgress,
+                  origin: _activeOrigin,
+                  spread: widget.glowSpread,
+                  cornerRadius: outerRadius,
+                  isDark: pack.isDark,
+                  richGlow: widget.richGlow,
+                ),
               ),
             ),
           ),
@@ -753,26 +785,29 @@ class _InkShaderMaskLayer extends ShaderMaskLayer {
 }
 
 /// 使用基于 `ShaderMaskLayer` 的 compositing `RenderProxyBox` 驱动 GLSL 水墨 `BlendMode.dstIn` 遮罩：
+/// - 通过直接监听 `repaint` (`AnimationController`) 触发 `markNeedsPaint`，消除每帧 Widget 树重建；
 /// - 通过 `_InkShaderMaskLayer.markUniformsDirty()` 避免同一 `FragmentShader` 引用去重导致动画冻结；
 /// - 完整支持子树内嵌 `Texture`（实况照片）、`AnimatedOpacity` 与 `RepaintBoundary` 零崩溃合成；
 /// - 更新 uniform 异常时当帧无缝退化为柔边多段径向渐变遮罩。
 class _InkSpreadMaskWidget extends SingleChildRenderObjectWidget {
   const _InkSpreadMaskWidget({
     required this.shader,
-    required this.progress,
-    required this.origin,
-    required this.seed,
-    required this.edgeTint,
+    required this.repaint,
+    required this.readProgress,
+    required this.readOrigin,
+    required this.readSeed,
+    required this.readEdgeTint,
     required this.isDark,
     required this.onShaderRuntimeError,
     super.child,
   });
 
   final ui.FragmentShader shader;
-  final double progress;
-  final Offset origin;
-  final double seed;
-  final Color edgeTint;
+  final Listenable repaint;
+  final double Function() readProgress;
+  final Offset Function() readOrigin;
+  final double Function() readSeed;
+  final Color Function() readEdgeTint;
   final bool isDark;
   final VoidCallback onShaderRuntimeError;
 
@@ -780,10 +815,11 @@ class _InkSpreadMaskWidget extends SingleChildRenderObjectWidget {
   _RenderInkSpreadMask createRenderObject(BuildContext context) {
     return _RenderInkSpreadMask(
       shader,
-      progress,
-      origin,
-      seed,
-      edgeTint,
+      repaint,
+      readProgress,
+      readOrigin,
+      readSeed,
+      readEdgeTint,
       isDark,
       onShaderRuntimeError,
     );
@@ -796,10 +832,11 @@ class _InkSpreadMaskWidget extends SingleChildRenderObjectWidget {
   ) {
     renderObject
       ..shader = shader
-      ..progress = progress
-      ..origin = origin
-      ..seed = seed
-      ..edgeTint = edgeTint
+      ..repaint = repaint
+      ..readProgress = readProgress
+      ..readOrigin = readOrigin
+      ..readSeed = readSeed
+      ..readEdgeTint = readEdgeTint
       ..isDark = isDark
       ..onShaderRuntimeError = onShaderRuntimeError;
   }
@@ -808,19 +845,21 @@ class _InkSpreadMaskWidget extends SingleChildRenderObjectWidget {
 class _RenderInkSpreadMask extends RenderProxyBox {
   _RenderInkSpreadMask(
     this._shader,
-    this._progress,
-    this._origin,
-    this._seed,
-    this._edgeTint,
+    this._repaint,
+    this._readProgress,
+    this._readOrigin,
+    this._readSeed,
+    this._readEdgeTint,
     this._isDark,
     this._onShaderRuntimeError,
   );
 
   ui.FragmentShader _shader;
-  double _progress;
-  Offset _origin;
-  double _seed;
-  Color _edgeTint;
+  Listenable _repaint;
+  double Function() _readProgress;
+  Offset Function() _readOrigin;
+  double Function() _readSeed;
+  Color Function() _readEdgeTint;
   bool _isDark;
   VoidCallback _onShaderRuntimeError;
 
@@ -830,6 +869,18 @@ class _RenderInkSpreadMask extends RenderProxyBox {
   @override
   ShaderMaskLayer? get layer => super.layer as ShaderMaskLayer?;
 
+  @override
+  void attach(PipelineOwner owner) {
+    super.attach(owner);
+    _repaint.addListener(markNeedsPaint);
+  }
+
+  @override
+  void detach() {
+    _repaint.removeListener(markNeedsPaint);
+    super.detach();
+  }
+
   set shader(ui.FragmentShader value) {
     if (_shader != value) {
       _shader = value;
@@ -837,32 +888,32 @@ class _RenderInkSpreadMask extends RenderProxyBox {
     }
   }
 
-  set progress(double value) {
-    if (_progress != value) {
-      _progress = value;
-      markNeedsPaint();
+  set repaint(Listenable value) {
+    if (identical(_repaint, value)) return;
+    if (attached) {
+      _repaint.removeListener(markNeedsPaint);
     }
+    _repaint = value;
+    if (attached) {
+      _repaint.addListener(markNeedsPaint);
+    }
+    markNeedsPaint();
   }
 
-  set origin(Offset value) {
-    if (_origin != value) {
-      _origin = value;
-      markNeedsPaint();
-    }
+  set readProgress(double Function() value) {
+    _readProgress = value;
   }
 
-  set seed(double value) {
-    if (_seed != value) {
-      _seed = value;
-      markNeedsPaint();
-    }
+  set readOrigin(Offset Function() value) {
+    _readOrigin = value;
   }
 
-  set edgeTint(Color value) {
-    if (_edgeTint != value) {
-      _edgeTint = value;
-      markNeedsPaint();
-    }
+  set readSeed(double Function() value) {
+    _readSeed = value;
+  }
+
+  set readEdgeTint(Color Function() value) {
+    _readEdgeTint = value;
   }
 
   set isDark(bool value) {
@@ -883,41 +934,44 @@ class _RenderInkSpreadMask extends RenderProxyBox {
       layer = null;
       return;
     }
-    if (size.isEmpty || _progress >= 0.999) {
+    final double progress = _readProgress();
+    if (size.isEmpty || progress >= 0.999) {
       layer = null;
       context.paintChild(child, offset);
       return;
     }
-    if (_progress <= 0.001) {
+    if (progress <= 0.001) {
       layer = null;
       return;
     }
 
+    final Offset origin = _readOrigin();
+    final double seed = _readSeed();
+    final Color edgeTint = _readEdgeTint();
     ui.Shader activeShader;
     try {
       _shader
         ..setFloat(0, size.width)
         ..setFloat(1, size.height)
-        ..setFloat(2, _progress)
-        ..setFloat(3, _origin.dx)
-        ..setFloat(4, _origin.dy)
-        ..setFloat(5, _seed)
+        ..setFloat(2, progress)
+        ..setFloat(3, origin.dx)
+        ..setFloat(4, origin.dy)
+        ..setFloat(5, seed)
         ..setFloat(6, 0.0)
-        ..setFloat(7, _edgeTint.r)
-        ..setFloat(8, _edgeTint.g)
-        ..setFloat(9, _edgeTint.b)
+        ..setFloat(7, edgeTint.r)
+        ..setFloat(8, edgeTint.g)
+        ..setFloat(9, edgeTint.b)
         ..setFloat(10, _isDark ? 1.0 : 0.0);
       activeShader = _shader;
     } catch (_) {
-      activeShader = _createRadialMistFallbackShader(size, _progress, _origin);
+      activeShader = _createRadialMistFallbackShader(size, progress, origin);
       _onShaderRuntimeError();
     }
 
     assert(needsCompositing);
-    final _InkShaderMaskLayer maskLayer =
-        (layer is _InkShaderMaskLayer)
-            ? layer! as _InkShaderMaskLayer
-            : _InkShaderMaskLayer();
+    final _InkShaderMaskLayer maskLayer = (layer is _InkShaderMaskLayer)
+        ? layer! as _InkShaderMaskLayer
+        : _InkShaderMaskLayer();
     maskLayer
       ..shader = activeShader
       ..maskRect = offset & size
@@ -932,31 +986,154 @@ class _RenderInkSpreadMask extends RenderProxyBox {
   }
 }
 
-/// 水墨边界柔雾霭 + 极克制光学透镜折射亮脊（GLSL 模式 1）。
-class _InkEdgeMistShaderPainter extends CustomPainter {
-  const _InkEdgeMistShaderPainter({
-    required this.shader,
-    required this.progress,
-    required this.origin,
-    required this.seed,
-    required this.edgeTint,
-    required this.isDark,
-    required this.onShaderRuntimeError,
+/// 无 Shader 降级路径专用的 `repaint` 直驱柔边径向 `ShaderMaskLayer`（零每帧 Widget 重建）。
+class _RadialMistFallbackMaskWidget extends SingleChildRenderObjectWidget {
+  const _RadialMistFallbackMaskWidget({
+    super.key,
+    required this.repaint,
+    required this.readProgress,
+    required this.readOrigin,
+    super.child,
   });
 
+  final Listenable repaint;
+  final double Function() readProgress;
+  final Offset Function() readOrigin;
+
+  @override
+  _RenderRadialMistFallbackMask createRenderObject(BuildContext context) {
+    return _RenderRadialMistFallbackMask(repaint, readProgress, readOrigin);
+  }
+
+  @override
+  void updateRenderObject(
+    BuildContext context,
+    covariant _RenderRadialMistFallbackMask renderObject,
+  ) {
+    renderObject
+      ..repaint = repaint
+      ..readProgress = readProgress
+      ..readOrigin = readOrigin;
+  }
+}
+
+class _RenderRadialMistFallbackMask extends RenderProxyBox {
+  _RenderRadialMistFallbackMask(
+    this._repaint,
+    this._readProgress,
+    this._readOrigin,
+  );
+
+  Listenable _repaint;
+  double Function() _readProgress;
+  Offset Function() _readOrigin;
+
+  @override
+  bool get alwaysNeedsCompositing => child != null;
+
+  @override
+  ShaderMaskLayer? get layer => super.layer as ShaderMaskLayer?;
+
+  @override
+  void attach(PipelineOwner owner) {
+    super.attach(owner);
+    _repaint.addListener(markNeedsPaint);
+  }
+
+  @override
+  void detach() {
+    _repaint.removeListener(markNeedsPaint);
+    super.detach();
+  }
+
+  set repaint(Listenable value) {
+    if (identical(_repaint, value)) return;
+    if (attached) {
+      _repaint.removeListener(markNeedsPaint);
+    }
+    _repaint = value;
+    if (attached) {
+      _repaint.addListener(markNeedsPaint);
+    }
+    markNeedsPaint();
+  }
+
+  set readProgress(double Function() value) {
+    _readProgress = value;
+  }
+
+  set readOrigin(Offset Function() value) {
+    _readOrigin = value;
+  }
+
+  @override
+  void paint(PaintingContext context, Offset offset) {
+    final RenderBox? child = this.child;
+    if (child == null) {
+      layer = null;
+      return;
+    }
+    final double progress = _readProgress();
+    if (size.isEmpty || progress >= 0.999) {
+      layer = null;
+      context.paintChild(child, offset);
+      return;
+    }
+    if (progress <= 0.001) {
+      layer = null;
+      return;
+    }
+
+    assert(needsCompositing);
+    final _InkShaderMaskLayer maskLayer = (layer is _InkShaderMaskLayer)
+        ? layer! as _InkShaderMaskLayer
+        : _InkShaderMaskLayer();
+    maskLayer
+      ..shader = _createRadialMistFallbackShader(size, progress, _readOrigin())
+      ..maskRect = offset & size
+      ..blendMode = BlendMode.dstIn
+      ..markUniformsDirty();
+    layer = maskLayer;
+    context.pushLayer(maskLayer, super.paint, offset);
+    assert(() {
+      maskLayer.debugCreator = debugCreator;
+      return true;
+    }());
+  }
+}
+
+/// 水墨边界柔雾霭 + 极克制光学透镜折射亮脊（GLSL 模式 1，由 `repaint` 直驱零重建）。
+class _InkEdgeMistShaderPainter extends CustomPainter {
+  const _InkEdgeMistShaderPainter({
+    required Listenable repaint,
+    required this.shader,
+    required this.paintBuffer,
+    required this.readProgress,
+    required this.readOrigin,
+    required this.readSeed,
+    required this.readEdgeTint,
+    required this.isDark,
+    required this.onShaderRuntimeError,
+  }) : super(repaint: repaint);
+
   final ui.FragmentShader shader;
-  final double progress;
-  final Offset origin;
-  final double seed;
-  final Color edgeTint;
+  final Paint paintBuffer;
+  final double Function() readProgress;
+  final Offset Function() readOrigin;
+  final double Function() readSeed;
+  final Color Function() readEdgeTint;
   final bool isDark;
   final VoidCallback onShaderRuntimeError;
 
   @override
   void paint(Canvas canvas, Size size) {
+    final double progress = readProgress();
     if (size.isEmpty || progress <= 0.01 || progress >= 0.99) {
       return;
     }
+    final Offset origin = readOrigin();
+    final double seed = readSeed();
+    final Color edgeTint = readEdgeTint();
     try {
       shader
         ..setFloat(0, size.width)
@@ -971,7 +1148,8 @@ class _InkEdgeMistShaderPainter extends CustomPainter {
         ..setFloat(9, edgeTint.b)
         ..setFloat(10, isDark ? 1.0 : 0.0);
 
-      canvas.drawRect(Offset.zero & size, Paint()..shader = shader);
+      paintBuffer.shader = shader;
+      canvas.drawRect(Offset.zero & size, paintBuffer);
     } catch (_) {
       onShaderRuntimeError();
     }
@@ -979,31 +1157,30 @@ class _InkEdgeMistShaderPainter extends CustomPainter {
 
   @override
   bool shouldRepaint(covariant _InkEdgeMistShaderPainter oldDelegate) {
-    return oldDelegate.shader != shader ||
-        oldDelegate.progress != progress ||
-        oldDelegate.origin != origin ||
-        oldDelegate.seed != seed ||
-        oldDelegate.edgeTint != edgeTint ||
-        oldDelegate.isDark != isDark;
+    return oldDelegate.shader != shader || oldDelegate.isDark != isDark;
   }
 }
 
-/// 无 Shader 降级路径下的极轻边界柔雾光环。
+/// 无 Shader 降级路径下的极轻边界柔雾光环（由 `repaint` 直驱零重建）。
 class _RadialMistEdgeFallbackPainter extends CustomPainter {
   const _RadialMistEdgeFallbackPainter({
-    required this.progress,
-    required this.origin,
-    required this.edgeTint,
+    required Listenable repaint,
+    required this.paintBuffer,
+    required this.readProgress,
+    required this.readOrigin,
+    required this.readEdgeTint,
     required this.isDark,
-  });
+  }) : super(repaint: repaint);
 
-  final double progress;
-  final Offset origin;
-  final Color edgeTint;
+  final Paint paintBuffer;
+  final double Function() readProgress;
+  final Offset Function() readOrigin;
+  final Color Function() readEdgeTint;
   final bool isDark;
 
   @override
   void paint(Canvas canvas, Size size) {
+    final double progress = readProgress();
     if (size.isEmpty || progress <= 0.02 || progress >= 0.98) {
       return;
     }
@@ -1011,6 +1188,8 @@ class _RadialMistEdgeFallbackPainter extends CustomPainter {
     if (env <= 0.02) {
       return;
     }
+    final Offset origin = readOrigin();
+    final Color edgeTint = readEdgeTint();
     final Offset center = Offset(origin.dx * size.width, origin.dy * size.height);
     final double maxDx = math.max(center.dx, size.width - center.dx);
     final double maxDy = math.max(center.dy, size.height - center.dy);
@@ -1022,7 +1201,7 @@ class _RadialMistEdgeFallbackPainter extends CustomPainter {
         ? Color.lerp(edgeTint, const Color(0xFFF6F2EA), 0.35)!
         : Color.lerp(const Color(0xFFFFFDF9), edgeTint, 0.28)!;
 
-    final Paint paint = Paint()
+    paintBuffer
       ..style = PaintingStyle.stroke
       ..strokeWidth = band
       ..shader = ui.Gradient.radial(
@@ -1043,34 +1222,34 @@ class _RadialMistEdgeFallbackPainter extends CustomPainter {
         ],
       );
 
-    canvas.drawCircle(center, ringRadius, paint);
+    canvas.drawCircle(center, ringRadius, paintBuffer);
   }
 
   @override
   bool shouldRepaint(covariant _RadialMistEdgeFallbackPainter oldDelegate) {
-    return oldDelegate.progress != progress ||
-        oldDelegate.origin != origin ||
-        oldDelegate.edgeTint != edgeTint ||
-        oldDelegate.isDark != isDark;
+    return oldDelegate.isDark != isDark;
   }
 }
 
-/// 画框背后柔和环境色光晕（纯径向渐变合成，零模糊滤镜，过渡期间自然呈现旧/新双侧色彩交融）。
+/// 画框背后柔和环境色光晕（纯径向渐变合成 + `repaint` 直驱，零模糊滤镜，过渡期间自然呈现旧/新双侧色彩交融）。
 class _InkAmbientHaloPainter extends CustomPainter {
   const _InkAmbientHaloPainter({
+    required Listenable repaint,
+    required this.paintBuffer,
     required this.fromColor,
     required this.toColor,
-    required this.progress,
+    required this.readProgress,
     required this.origin,
     required this.spread,
     required this.cornerRadius,
     required this.isDark,
     required this.richGlow,
-  });
+  }) : super(repaint: repaint);
 
+  final Paint paintBuffer;
   final Color fromColor;
   final Color toColor;
-  final double progress;
+  final double Function() readProgress;
   final Offset origin;
   final double spread;
   final double cornerRadius;
@@ -1083,7 +1262,7 @@ class _InkAmbientHaloPainter extends CustomPainter {
       return;
     }
 
-    final double t = progress.clamp(0.0, 1.0);
+    final double t = readProgress().clamp(0.0, 1.0);
     final Color blended = Color.lerp(fromColor, toColor, t) ?? toColor;
     final Color leadingColor =
         Color.lerp(fromColor, toColor, (t * 1.25).clamp(0.0, 1.0)) ?? toColor;
@@ -1157,23 +1336,19 @@ class _InkAmbientHaloPainter extends CustomPainter {
     canvas.save();
     canvas.translate(center.dx, center.dy);
     canvas.scale(rx / unitRadius, ry / unitRadius);
-    canvas.drawCircle(
+    paintBuffer.shader = ui.Gradient.radial(
       Offset.zero,
       unitRadius,
-      Paint()
-        ..shader = ui.Gradient.radial(
-          Offset.zero,
-          unitRadius,
-          <Color>[
-            color.withValues(alpha: peakAlpha),
-            color.withValues(alpha: peakAlpha * 0.64),
-            color.withValues(alpha: peakAlpha * 0.28),
-            color.withValues(alpha: peakAlpha * 0.08),
-            color.withValues(alpha: 0.0),
-          ],
-          const <double>[0.0, 0.30, 0.58, 0.82, 1.0],
-        ),
+      <Color>[
+        color.withValues(alpha: peakAlpha),
+        color.withValues(alpha: peakAlpha * 0.64),
+        color.withValues(alpha: peakAlpha * 0.28),
+        color.withValues(alpha: peakAlpha * 0.08),
+        color.withValues(alpha: 0.0),
+      ],
+      const <double>[0.0, 0.30, 0.58, 0.82, 1.0],
     );
+    canvas.drawCircle(Offset.zero, unitRadius, paintBuffer);
     canvas.restore();
   }
 
@@ -1181,7 +1356,6 @@ class _InkAmbientHaloPainter extends CustomPainter {
   bool shouldRepaint(covariant _InkAmbientHaloPainter oldDelegate) {
     return oldDelegate.fromColor != fromColor ||
         oldDelegate.toColor != toColor ||
-        oldDelegate.progress != progress ||
         oldDelegate.origin != origin ||
         oldDelegate.spread != spread ||
         oldDelegate.isDark != isDark ||

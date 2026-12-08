@@ -1560,6 +1560,45 @@ class WebDavSyncController(
         }
     }
 
+    /** 列举远端 `ops/` 根目录下的全部合法成员子目录名（用于 V11.2 1v1 成员名册审计，防范异常第 3 位成员）。 */
+    fun listOpsMemberDirectories(): WebDavOperationResult<List<String>> {
+        val res = propfind("${WebDavSyncSpec.OPS_DIR}/", depth = 1)
+        if (res.statusCode == 404) {
+            return WebDavOperationResult(
+                ok = true,
+                statusCode = 404,
+                data = emptyList(),
+                sentBytes = res.sentBytes,
+                receivedBytes = res.receivedBytes,
+            )
+        }
+        if (!res.ok || res.data == null) {
+            return WebDavOperationResult(
+                ok = false,
+                statusCode = res.statusCode,
+                data = null,
+                errorMessage = res.errorMessage,
+                sentBytes = res.sentBytes,
+                receivedBytes = res.receivedBytes,
+            )
+        }
+        val members = LinkedHashSet<String>()
+        for (entry in res.data) {
+            if (!entry.isCollection) continue
+            val cleanName = entry.normalizedName.trim().trimEnd('/')
+            if (WebDavSyncSpec.isValidMemberId(cleanName)) {
+                members.add(cleanName)
+            }
+        }
+        return WebDavOperationResult(
+            ok = true,
+            statusCode = res.statusCode,
+            data = members.toList(),
+            sentBytes = res.sentBytes,
+            receivedBytes = res.receivedBytes,
+        )
+    }
+
     fun listOpLogs(memberId: String): WebDavOperationResult<List<WebDavSyncSpec.WebDavResourceEntry>> {
         val dirPath = try {
             WebDavSyncSpec.buildMemberOpsDirPath(memberId)
@@ -2735,6 +2774,6 @@ class WebDavSyncController(
         private const val READ_TIMEOUT_MS = 20_000
         private const val MAX_HTTP_RESPONSE_HEADER_BYTES = 16 * 1024
         private const val MIN_CONTROL_REQUEST_OVERHEAD_BYTES = 128L
-        private const val USER_AGENT = "WithYouSync/11.1"
+        private const val USER_AGENT = "WithYouSync/11.7"
     }
 }

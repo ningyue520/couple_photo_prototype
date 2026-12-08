@@ -3,6 +3,7 @@ import 'dart:io';
 import 'dart:math' as math;
 import 'dart:ui' as ui;
 
+import 'package:flutter/foundation.dart';
 import 'package:flutter/gestures.dart';
 import 'package:flutter/rendering.dart';
 import 'package:flutter/services.dart';
@@ -213,9 +214,13 @@ class _EditorialCollageStudioPageState
   final Map<int, GlobalKey> _slotAnchorKeys = <int, GlobalKey>{};
   late List<LibraryPhotoEntry> _selectedEntries;
   late CollageStudioConfig _config;
-  final Map<String, CollageSlotTransform> _slotTransforms =
-      <String, CollageSlotTransform>{};
+  final Map<String, ValueNotifier<CollageSlotTransform>>
+  _slotTransformNotifiers = <String, ValueNotifier<CollageSlotTransform>>{};
+  final ValueNotifier<bool> _bboxDragLockedNotifier = ValueNotifier<bool>(
+    false,
+  );
   bool _exporting = false;
+  bool _sheetOpen = false;
   bool _remoteDraggingLeft = false;
   bool _remoteDraggingRight = false;
   bool _remoteSnapX = false;
@@ -235,17 +240,39 @@ class _EditorialCollageStudioPageState
   GlobalKey _anchorKeyForSlot(int slotIndex) =>
       _slotAnchorKeys.putIfAbsent(slotIndex, GlobalKey.new);
 
+  ValueNotifier<CollageSlotTransform> _transformNotifierForPhoto(
+    String photoId,
+  ) {
+    return _slotTransformNotifiers.putIfAbsent(
+      photoId,
+      () => ValueNotifier<CollageSlotTransform>(CollageSlotTransform.identity),
+    );
+  }
+
   CollageSlotTransform _transformForPhoto(String photoId) =>
-      _slotTransforms[photoId] ?? CollageSlotTransform.identity;
+      _slotTransformNotifiers[photoId]?.value ?? CollageSlotTransform.identity;
 
   void _updateSlotTransform(String photoId, CollageSlotTransform next) {
-    setState(() {
-      if (next.isIdentity) {
-        _slotTransforms.remove(photoId);
-      } else {
-        _slotTransforms[photoId] = next;
-      }
-    });
+    final ValueNotifier<CollageSlotTransform>? existing =
+        _slotTransformNotifiers[photoId];
+    if (existing == null && next.isIdentity) return;
+    final ValueNotifier<CollageSlotTransform> notifier =
+        existing ?? _transformNotifierForPhoto(photoId);
+    if ((notifier.value.scale - next.scale).abs() < 1e-6 &&
+        notifier.value.offset == next.offset) {
+      return;
+    }
+    notifier.value = next;
+  }
+
+  @override
+  void dispose() {
+    for (final notifier in _slotTransformNotifiers.values) {
+      notifier.dispose();
+    }
+    _slotTransformNotifiers.clear();
+    _bboxDragLockedNotifier.dispose();
+    super.dispose();
   }
 
   double _slotAspectFor({
@@ -399,9 +426,16 @@ class _EditorialCollageStudioPageState
     setState(() {
       final int? idx = _selectedSlotIndex;
       if (idx != null && idx >= 0 && idx < activePhotos.length) {
-        _slotTransforms.remove(activePhotos[idx].photo.id);
+        _updateSlotTransform(
+          activePhotos[idx].photo.id,
+          CollageSlotTransform.identity,
+        );
       } else {
-        _slotTransforms.clear();
+        for (final notifier in _slotTransformNotifiers.values) {
+          if (!notifier.value.isIdentity) {
+            notifier.value = CollageSlotTransform.identity;
+          }
+        }
       }
       if (_config.template == CollageTemplateKind.remoteOldPhotoComposite) {
         _config = _config.copyWith(
@@ -549,7 +583,7 @@ class _EditorialCollageStudioPageState
       _selectedEntries.length >= _config.template.minPhotos;
 
   Future<void> _openPublicPhotoPicker() async {
-    if (_exporting) return;
+    if (_exporting || _sheetOpen) return;
     V3HapticsBridge.trigger('light_tap');
     final allPublic = widget.libraryStore.allPhotoEntries();
     if (allPublic.isEmpty) {
@@ -562,20 +596,26 @@ class _EditorialCollageStudioPageState
       return;
     }
 
-    final picked = await showGalleryModalSheet<List<LibraryPhotoEntry>>(
-      context: context,
-      theme: _canvasTheme,
-      sheetKey: const Key('collage_public_photo_picker'),
-      maxHeightFactor: 0.84,
-      contentPadding: const EdgeInsets.fromLTRB(14, 0, 14, 12),
-      builder: (sheetCtx) => _PublicLibraryPhotoPickerSheet(
+    _sheetOpen = true;
+    final List<LibraryPhotoEntry>? picked;
+    try {
+      picked = await showGalleryModalSheet<List<LibraryPhotoEntry>>(
+        context: context,
         theme: _canvasTheme,
-        libraryStore: widget.libraryStore,
-        initialSelected: _selectedEntries,
-        minCount: 2,
-        maxCount: 6,
-      ),
-    );
+        sheetKey: const Key('collage_public_photo_picker'),
+        maxHeightFactor: 0.84,
+        contentPadding: const EdgeInsets.fromLTRB(14, 0, 14, 12),
+        builder: (sheetCtx) => _PublicLibraryPhotoPickerSheet(
+          theme: _canvasTheme,
+          libraryStore: widget.libraryStore,
+          initialSelected: _selectedEntries,
+          minCount: 2,
+          maxCount: 6,
+        ),
+      );
+    } finally {
+      _sheetOpen = false;
+    }
     if (!mounted || picked == null || picked.isEmpty) return;
     setState(() {
       _selectedSlotIndex = null;
@@ -583,7 +623,7 @@ class _EditorialCollageStudioPageState
       _activeSlotInteracting = false;
       _activeSlotSnappedX = false;
       _activeSlotSnappedY = false;
-      _selectedEntries = picked.take(6).toList();
+      _selectedEntries = picked!.take(6).toList();
       if (!_config.template.supportsCount(_selectedEntries.length)) {
         _config = _config.copyWith(
           template: CollageTemplateKind.recommendedForCount(
@@ -603,30 +643,36 @@ class _EditorialCollageStudioPageState
   }
 
   Future<void> _openTextWatermarkEditor() async {
-    if (_exporting) return;
+    if (_exporting || _sheetOpen) return;
     V3HapticsBridge.trigger('light_tap');
-    final updated = await showGalleryModalSheet<CollageStudioConfig>(
-      context: context,
-      theme: _canvasTheme,
-      sheetKey: const Key('collage_text_editor_sheet'),
-      maxHeightFactor: 0.86,
-      contentPadding: const EdgeInsets.fromLTRB(18, 2, 18, 14),
-      builder: (sheetCtx) {
-        final editor = _CollageTextEditorSheet(
-          theme: _canvasTheme,
-          initialConfig: _config,
-        );
-        if (GalleryModalSheetScope.isDesktopModalOf(sheetCtx)) {
-          return editor;
-        }
-        return KeyboardAwareSheetWrapper(
-          theme: _canvasTheme,
-          child: editor,
-        );
-      },
-    );
+    _sheetOpen = true;
+    final CollageStudioConfig? updated;
+    try {
+      updated = await showGalleryModalSheet<CollageStudioConfig>(
+        context: context,
+        theme: _canvasTheme,
+        sheetKey: const Key('collage_text_editor_sheet'),
+        maxHeightFactor: 0.86,
+        contentPadding: const EdgeInsets.fromLTRB(18, 2, 18, 14),
+        builder: (sheetCtx) {
+          final editor = _CollageTextEditorSheet(
+            theme: _canvasTheme,
+            initialConfig: _config,
+          );
+          if (GalleryModalSheetScope.isDesktopModalOf(sheetCtx)) {
+            return editor;
+          }
+          return KeyboardAwareSheetWrapper(
+            theme: _canvasTheme,
+            child: editor,
+          );
+        },
+      );
+    } finally {
+      _sheetOpen = false;
+    }
     if (!mounted || updated == null) return;
-    setState(() => _config = updated);
+    setState(() => _config = updated!);
   }
 
   void _swapRemotePairOrder() {
@@ -651,23 +697,36 @@ class _EditorialCollageStudioPageState
     });
   }
 
-  Future<String?> _renderCanvasToTempPngFile() async {
+  Future<({String path, int width, int height, int fileSizeBytes})?>
+  _renderCanvasToTempPngDetails() async {
     final boundary =
         _canvasBoundaryKey.currentContext?.findRenderObject()
             as RenderRepaintBoundary?;
-    if (boundary == null) return null;
+    if (boundary == null ||
+        !boundary.attached ||
+        !boundary.hasSize ||
+        boundary.size.isEmpty) {
+      return null;
+    }
     if (boundary.debugNeedsPaint) {
       WidgetsBinding.instance.scheduleFrame();
       await WidgetsBinding.instance.endOfFrame;
-      if (!mounted) return null;
+      if (!mounted ||
+          !boundary.attached ||
+          !boundary.hasSize ||
+          boundary.size.isEmpty) {
+        return null;
+      }
     }
 
     // 按画布实际尺寸动态限幅像素比（长边 <= 2400px），防止超长胶片卷导出 OOM
     final size = boundary.size;
     final maxSide = math.max(size.width, size.height).clamp(1.0, 4000.0);
-    final double pixelRatio = (2400.0 / maxSide).clamp(1.5, 2.8);
+    final double pixelRatio = (2400.0 / maxSide).clamp(1.0, 2.8);
 
     final ui.Image image = await boundary.toImage(pixelRatio: pixelRatio);
+    final int outWidth = image.width;
+    final int outHeight = image.height;
     Uint8List? bytes;
     try {
       final byteData = await image.toByteData(format: ui.ImageByteFormat.png);
@@ -683,7 +742,17 @@ class _EditorialCollageStudioPageState
     final fileName = 'withyou_${_config.template.id}_$ts.png';
     final outFile = File('${dir.path}${Platform.pathSeparator}$fileName');
     await outFile.writeAsBytes(bytes, flush: true);
-    return outFile.path;
+    return (
+      path: outFile.path,
+      width: outWidth,
+      height: outHeight,
+      fileSizeBytes: bytes.length,
+    );
+  }
+
+  Future<String?> _renderCanvasToTempPngFile() async {
+    final rendered = await _renderCanvasToTempPngDetails();
+    return rendered?.path;
   }
 
   Future<void> _pruneStaleSharedExports(Directory dir) async {
@@ -716,12 +785,40 @@ class _EditorialCollageStudioPageState
     if (_selectedEntries.length < 2) return false;
     final left = _selectedEntries[0].photo;
     final right = _selectedEntries[1].photo;
+    final leftScale = _transformForPhoto(left.id).scale;
+    final rightScale = _transformForPhoto(right.id).scale;
     return left.isLocalFile &&
         right.isLocalFile &&
         _config.leftOffsetX.abs() < 0.01 &&
         _config.leftOffsetY.abs() < 0.01 &&
         _config.rightOffsetX.abs() < 0.01 &&
-        _config.rightOffsetY.abs() < 0.01;
+        _config.rightOffsetY.abs() < 0.01 &&
+        (leftScale - 1.0).abs() < 0.01 &&
+        (rightScale - 1.0).abs() < 0.01;
+  }
+
+  static bool _isVaultDirectoryPath(String dirPath) {
+    final normalized = dirPath.trim().replaceAll('\\', '/').toLowerCase();
+    return normalized.contains('/private_vault') ||
+        normalized.contains('/vault_media') ||
+        normalized.contains('/vault_thumbs');
+  }
+
+  Future<Directory?> _resolveWritablePhotoLibraryDir(
+    PhotoItem left,
+    PhotoItem right,
+  ) async {
+    for (final photo in <PhotoItem>[left, right]) {
+      if (!photo.isLocalFile) continue;
+      final parent = File(photo.assetPath.trim()).parent;
+      if (_isVaultDirectoryPath(parent.path)) continue;
+      try {
+        if (await parent.exists()) {
+          return parent;
+        }
+      } catch (_) {}
+    }
+    return null;
   }
 
   Future<void> _handleSaveCompositeToLibrary() async {
@@ -738,6 +835,7 @@ class _EditorialCollageStudioPageState
 
     final leftEntry = _selectedEntries[0];
     final rightEntry = _selectedEntries[1];
+    final bool useNativeCompose = _canUseNativeRemoteCompose;
     setState(() {
       _exporting = true;
       _selectedSlotIndex = null;
@@ -746,27 +844,108 @@ class _EditorialCollageStudioPageState
       _activeSlotSnappedX = false;
       _activeSlotSnappedY = false;
     });
+    String? tempPath;
     try {
       V3HapticsBridge.trigger('light_tap');
-      final composeRes = await _cameraService.composeRemotePair(
-        leftPath: leftEntry.photo.assetPath,
-        rightPath: rightEntry.photo.assetPath,
-        mode: _config.compositeMode.wireValue,
-        featherWidthRatio: _config.featherWidthRatio,
-        leftLabel: _config.showWatermark ? leftEntry.photo.dateLabel : null,
-        rightLabel: _config.showWatermark ? rightEntry.photo.dateLabel : null,
-        saveToLibrary: true,
-      );
-      if (!mounted) return;
-      if (!composeRes.ok || composeRes.record == null) {
-        GlassToast.show(
-          context,
-          '当前环境暂不支持原生合成入库，可点击「保存相册」或「分享给 TA」导出成品',
-          theme: _canvasTheme,
-          icon: Icons.info_outline_rounded,
-          duration: const Duration(milliseconds: 2400),
+      ImportedPhotoRecord? recordToSave;
+      if (useNativeCompose) {
+        final composeRes = await _cameraService.composeRemotePair(
+          leftPath: leftEntry.photo.assetPath,
+          rightPath: rightEntry.photo.assetPath,
+          mode: _config.compositeMode.wireValue,
+          featherWidthRatio: _config.featherWidthRatio,
+          leftLabel: _config.showWatermark ? leftEntry.photo.dateLabel : null,
+          rightLabel: _config.showWatermark ? rightEntry.photo.dateLabel : null,
+          saveToLibrary: true,
         );
-        return;
+        if (!mounted) return;
+        if (!composeRes.ok || composeRes.record == null) {
+          GlassToast.show(
+            context,
+            '当前环境暂不支持原生合成入库，可点击「保存相册」或「分享给 TA」导出成品',
+            theme: _canvasTheme,
+            icon: Icons.info_outline_rounded,
+            duration: const Duration(milliseconds: 2400),
+          );
+          return;
+        }
+        recordToSave = composeRes.record!;
+      } else {
+        // 槽位存在缩放或偏移（或非本地原图）时，等待隐藏选框的首帧提交后走画布截图所见即所得保存。
+        await WidgetsBinding.instance.endOfFrame;
+        if (!mounted) return;
+        final rendered = await _renderCanvasToTempPngDetails();
+        if (!mounted) return;
+        if (rendered == null || rendered.path.isEmpty) {
+          GlassToast.show(
+            context,
+            '生成同框成品失败，请稍后重试',
+            theme: _canvasTheme,
+            icon: Icons.error_outline_rounded,
+          );
+          return;
+        }
+        tempPath = rendered.path;
+        final targetAlbumId =
+            widget.libraryStore.albumById(leftEntry.album.albumId) != null
+            ? leftEntry.album.albumId
+            : widget.libraryStore.albums.firstOrNull?.albumId;
+        final persistDir = await _resolveWritablePhotoLibraryDir(
+          leftEntry.photo,
+          rightEntry.photo,
+        );
+        if (!mounted) return;
+        if (persistDir != null && targetAlbumId != null) {
+          final now = DateTime.now();
+          final ts = now.millisecondsSinceEpoch;
+          final persistedPath =
+              '${persistDir.path}${Platform.pathSeparator}withyou_remote_composite_$ts.png';
+          await File(tempPath).copy(persistedPath);
+          if (!mounted) return;
+          final String aspectHint = rendered.width > rendered.height
+              ? 'landscape'
+              : (rendered.height > rendered.width ? 'portrait' : 'square');
+          final String dateLabel =
+              '${now.year}.${now.month.toString().padLeft(2, '0')}.${now.day.toString().padLeft(2, '0')}';
+          final String timeLabel =
+              '${now.hour.toString().padLeft(2, '0')}:${now.minute.toString().padLeft(2, '0')}';
+          recordToSave = ImportedPhotoRecord(
+            path: persistedPath,
+            width: rendered.width,
+            height: rendered.height,
+            aspectHint: aspectHint,
+            dateLabel: dateLabel,
+            timeLabel: timeLabel,
+            createdAtMs: ts,
+            fileSizeBytes: rendered.fileSizeBytes,
+          );
+        } else {
+          final fileName =
+              'withyou_${_config.template.id}_${DateTime.now().millisecondsSinceEpoch}.png';
+          final result = await _mediaService.saveFileToGallery(
+            tempPath,
+            displayName: fileName,
+            mimeType: 'image/png',
+          );
+          if (!mounted) return;
+          if (result.ok) {
+            V3HapticsBridge.trigger('heart_bloom');
+            GlassToast.show(
+              context,
+              '旧照同框新图已保存至 ${result.label ?? '系统相册'}',
+              theme: _canvasTheme,
+              icon: Icons.check_circle_outline_rounded,
+            );
+          } else {
+            GlassToast.show(
+              context,
+              '未能保存到系统相册，请检查存储权限',
+              theme: _canvasTheme,
+              icon: Icons.error_outline_rounded,
+            );
+          }
+          return;
+        }
       }
 
       final targetAlbumId =
@@ -782,7 +961,7 @@ class _EditorialCollageStudioPageState
         );
         return;
       }
-      final records = <ImportedPhotoRecord>[composeRes.record!];
+      final records = <ImportedPhotoRecord>[recordToSave];
       await widget.libraryStore.addPhotosToAlbum(targetAlbumId, records);
       if (!mounted) return;
       final saved = await saveImportedPhotos(
@@ -810,6 +989,9 @@ class _EditorialCollageStudioPageState
         );
       }
     } finally {
+      if (tempPath != null) {
+        unawaited(_safeDeleteTempFile(tempPath));
+      }
       if (mounted) setState(() => _exporting = false);
     }
   }
@@ -838,6 +1020,8 @@ class _EditorialCollageStudioPageState
     bool ownsTempFile = false;
     try {
       V3HapticsBridge.trigger('light_tap');
+      await WidgetsBinding.instance.endOfFrame;
+      if (!mounted) return;
       if (_canUseNativeRemoteCompose) {
         final leftEntry = _selectedEntries[0];
         final rightEntry = _selectedEntries[1];
@@ -859,6 +1043,7 @@ class _EditorialCollageStudioPageState
       }
 
       if (tempPath == null) {
+        if (!mounted) return;
         tempPath = await _renderCanvasToTempPngFile();
         ownsTempFile = tempPath != null;
       }
@@ -991,144 +1176,248 @@ class _EditorialCollageStudioPageState
     /// 严格分端门控：仅平板端挂载 EditorialBoundingBoxEditor，手机端 0 像素改动！
     Widget wrapTabletBoundingBox(Widget exportableCanvas) {
       if (!isTabletDevice) return exportableCanvas;
-      return EditorialBoundingBoxEditor(
-        key: const Key('collage_tablet_bbox_editor'),
-        stageKey: _bboxStageKey,
-        theme: theme,
-        selected: hasValidSelection && !_exporting,
-        selectionRect: _selectedSlotRect,
-        scale: selectedTransform.scale,
-        minScale: CollageSlotTransform.minScale,
-        maxScale: CollageSlotTransform.maxScale,
-        offset: selectedTransform.offset,
-        aspectPreset: _tabletAspectPreset,
-        magneticGuidesEnabled: _magneticGuidesEnabled,
-        externalInteracting: _activeSlotInteracting,
-        externalSnappedX: _activeSlotSnappedX,
-        externalSnappedY: _activeSlotSnappedY,
-        cornerRadius: _selectedSlotCornerRadius(),
-        onScaleChanged: selectedPhoto == null
-            ? null
-            : (nextScale) {
-                final cur = _transformForPhoto(selectedPhoto.id);
-                final Size slotSize =
-                    _selectedSlotRect?.size ??
-                    (_selectedSlotIndex != null
-                        ? _measureSlotRectSync(_selectedSlotIndex!)?.size
-                        : null) ??
-                    const Size(240.0, 240.0);
-                final double refSide = math
-                    .min(slotSize.width, slotSize.height)
-                    .clamp(80.0, 600.0);
-                final double scaleFactor = (refSide / 240.0).clamp(0.4, 2.5);
-                final Offset clampedOffset =
-                    CollageSlotTransform.clampNormalizedOffset(
-                      offset: cur.offset,
-                      scale: nextScale,
-                      slotSize: slotSize,
-                      scaleFactor: scaleFactor,
-                    );
-                _updateSlotTransform(
-                  selectedPhoto.id,
-                  CollageSlotTransform(
-                    scale: nextScale.clamp(
-                      CollageSlotTransform.minScale,
-                      CollageSlotTransform.maxScale,
-                    ),
-                    offset: clampedOffset,
-                  ),
-                );
-                if (_config.template ==
-                    CollageTemplateKind.remoteOldPhotoComposite) {
-                  final bool isLeftSlot = _selectedSlotIndex == 0;
-                  final double remoteFactor = (slotSize.width / 180.0).clamp(
-                    0.45,
-                    2.2,
+
+      Widget buildEditorFor(
+        CollageSlotTransform liveTransform,
+        Widget canvasChild,
+      ) {
+        final bool isRemoteComposite =
+            _config.template == CollageTemplateKind.remoteOldPhotoComposite;
+        final Offset effectiveOffset = isRemoteComposite
+            ? (_selectedSlotIndex == 0
+                  ? Offset(_config.leftOffsetX, _config.leftOffsetY)
+                  : Offset(_config.rightOffsetX, _config.rightOffsetY))
+            : liveTransform.offset;
+
+        return EditorialBoundingBoxEditor(
+          key: const Key('collage_tablet_bbox_editor'),
+          stageKey: _bboxStageKey,
+          theme: theme,
+          selected: hasValidSelection && !_exporting,
+          selectionRect: _selectedSlotRect,
+          scale: liveTransform.scale,
+          minScale: CollageSlotTransform.minScale,
+          maxScale: CollageSlotTransform.maxScale,
+          offset: effectiveOffset,
+          aspectPreset: _tabletAspectPreset,
+          magneticGuidesEnabled: _magneticGuidesEnabled,
+          externalInteracting: _activeSlotInteracting,
+          externalSnappedX: _activeSlotSnappedX,
+          externalSnappedY: _activeSlotSnappedY,
+          cornerRadius: _selectedSlotCornerRadius(),
+          onDragActiveChanged: (active) {
+            if (_bboxDragLockedNotifier.value != active) {
+              _bboxDragLockedNotifier.value = active;
+            }
+          },
+          onScaleChanged: selectedPhoto == null
+              ? null
+              : (nextScale) {
+                  final double clampedScale = nextScale.clamp(
+                    CollageSlotTransform.minScale,
+                    CollageSlotTransform.maxScale,
                   );
-                  final Offset curRemote = isLeftSlot
-                      ? Offset(_config.leftOffsetX, _config.leftOffsetY)
-                      : Offset(_config.rightOffsetX, _config.rightOffsetY);
-                  final Offset clampedRemote =
+                  final Size slotSize =
+                      _selectedSlotRect?.size ??
+                      (_selectedSlotIndex != null
+                          ? _measureSlotRectSync(_selectedSlotIndex!)?.size
+                          : null) ??
+                      const Size(240.0, 240.0);
+                  if (isRemoteComposite) {
+                    // R1-U-07: 异地同框合拍统一单一数据源：
+                    // _slotTransforms 仅存 scale（offset 恒为 Offset.zero），
+                    // 偏移仅按 slotSize 统一换算并写入 _config.left/rightOffset。
+                    _updateSlotTransform(
+                      selectedPhoto.id,
+                      CollageSlotTransform(
+                        scale: clampedScale,
+                        offset: Offset.zero,
+                      ),
+                    );
+                    final bool isLeftSlot = _selectedSlotIndex == 0;
+                    final double refWidth =
+                        _config.compositeMode ==
+                            RemoteCompositeMode.featherBlend
+                        ? slotSize.width * 0.5
+                        : slotSize.width;
+                    final double remoteFactor = (refWidth / 180.0).clamp(
+                      0.45,
+                      2.2,
+                    );
+                    final Offset curRemote = isLeftSlot
+                        ? Offset(_config.leftOffsetX, _config.leftOffsetY)
+                        : Offset(_config.rightOffsetX, _config.rightOffsetY);
+                    final Offset clampedRemote =
+                        CollageSlotTransform.clampNormalizedOffset(
+                          offset: curRemote,
+                          scale: clampedScale,
+                          slotSize: slotSize,
+                          scaleFactor: remoteFactor,
+                        );
+                    if ((clampedRemote.dx - curRemote.dx).abs() > 1e-4 ||
+                        (clampedRemote.dy - curRemote.dy).abs() > 1e-4) {
+                      setState(() {
+                        _config = isLeftSlot
+                            ? _config.copyWith(
+                                leftOffsetX: clampedRemote.dx,
+                                leftOffsetY: clampedRemote.dy,
+                              )
+                            : _config.copyWith(
+                                rightOffsetX: clampedRemote.dx,
+                                rightOffsetY: clampedRemote.dy,
+                              );
+                      });
+                    }
+                    return;
+                  }
+                  final cur = _transformForPhoto(selectedPhoto.id);
+                  final double refSide = math
+                      .min(slotSize.width, slotSize.height)
+                      .clamp(80.0, 600.0);
+                  final double scaleFactor = (refSide / 240.0).clamp(0.4, 2.5);
+                  final Offset clampedOffset =
                       CollageSlotTransform.clampNormalizedOffset(
-                        offset: curRemote,
-                        scale: nextScale,
+                        offset: cur.offset,
+                        scale: clampedScale,
                         slotSize: slotSize,
-                        scaleFactor: remoteFactor,
+                        scaleFactor: scaleFactor,
                       );
-                  setState(() {
-                    _config = isLeftSlot
-                        ? _config.copyWith(
-                            leftOffsetX: clampedRemote.dx,
-                            leftOffsetY: clampedRemote.dy,
-                          )
-                        : _config.copyWith(
-                            rightOffsetX: clampedRemote.dx,
-                            rightOffsetY: clampedRemote.dy,
-                          );
-                  });
-                }
-              },
-        onResizeEnd: selectedPhoto == null
-            ? null
-            : () {
-                final cur = _transformForPhoto(selectedPhoto.id);
-                final Size slotSize =
-                    _selectedSlotRect?.size ??
-                    (_selectedSlotIndex != null
-                        ? _measureSlotRectSync(_selectedSlotIndex!)?.size
-                        : null) ??
-                    const Size(240.0, 240.0);
-                final double refSide = math
-                    .min(slotSize.width, slotSize.height)
-                    .clamp(80.0, 600.0);
-                final double scaleFactor = (refSide / 240.0).clamp(0.4, 2.5);
-                final settled = CollageSlotTransform.resolveSettledTransform(
-                  current: cur,
-                  slotSize: slotSize,
-                  scaleFactor: scaleFactor,
-                  snapCenter: _magneticGuidesEnabled,
-                );
-                if (settled.scale != cur.scale ||
-                    settled.offset != cur.offset) {
-                  _updateSlotTransform(selectedPhoto.id, settled);
-                }
-              },
-        onDismissSelection: _clearSelectedSlot,
+                  _updateSlotTransform(
+                    selectedPhoto.id,
+                    CollageSlotTransform(
+                      scale: clampedScale,
+                      offset: clampedOffset,
+                    ),
+                  );
+                },
+          onResizeEnd: selectedPhoto == null
+              ? null
+              : () {
+                  final cur = _transformForPhoto(selectedPhoto.id);
+                  final Size slotSize =
+                      _selectedSlotRect?.size ??
+                      (_selectedSlotIndex != null
+                          ? _measureSlotRectSync(_selectedSlotIndex!)?.size
+                          : null) ??
+                      const Size(240.0, 240.0);
+                  if (isRemoteComposite) {
+                    final bool isLeftSlot = _selectedSlotIndex == 0;
+                    final double refWidth =
+                        _config.compositeMode ==
+                            RemoteCompositeMode.featherBlend
+                        ? slotSize.width * 0.5
+                        : slotSize.width;
+                    final double remoteFactor = (refWidth / 180.0).clamp(
+                      0.45,
+                      2.2,
+                    );
+                    final Offset curRemote = isLeftSlot
+                        ? Offset(_config.leftOffsetX, _config.leftOffsetY)
+                        : Offset(_config.rightOffsetX, _config.rightOffsetY);
+                    final CollageSlotTransform settled =
+                        CollageSlotTransform.resolveSettledTransform(
+                          current: CollageSlotTransform(
+                            scale: cur.scale,
+                            offset: curRemote,
+                          ),
+                          slotSize: slotSize,
+                          scaleFactor: remoteFactor,
+                          snapCenter: _magneticGuidesEnabled,
+                        );
+                    _updateSlotTransform(
+                      selectedPhoto.id,
+                      CollageSlotTransform(
+                        scale: settled.scale,
+                        offset: Offset.zero,
+                      ),
+                    );
+                    if ((settled.offset.dx - curRemote.dx).abs() > 1e-4 ||
+                        (settled.offset.dy - curRemote.dy).abs() > 1e-4) {
+                      setState(() {
+                        _config = isLeftSlot
+                            ? _config.copyWith(
+                                leftOffsetX: settled.offset.dx,
+                                leftOffsetY: settled.offset.dy,
+                              )
+                            : _config.copyWith(
+                                rightOffsetX: settled.offset.dx,
+                                rightOffsetY: settled.offset.dy,
+                              );
+                      });
+                    }
+                    return;
+                  }
+                  final double refSide = math
+                      .min(slotSize.width, slotSize.height)
+                      .clamp(80.0, 600.0);
+                  final double scaleFactor = (refSide / 240.0).clamp(0.4, 2.5);
+                  final settled = CollageSlotTransform.resolveSettledTransform(
+                    current: cur,
+                    slotSize: slotSize,
+                    scaleFactor: scaleFactor,
+                    snapCenter: _magneticGuidesEnabled,
+                  );
+                  if (settled.scale != cur.scale ||
+                      settled.offset != cur.offset) {
+                    _updateSlotTransform(selectedPhoto.id, settled);
+                  }
+                },
+          onDismissSelection: _clearSelectedSlot,
+          child: canvasChild,
+        );
+      }
+
+      if (selectedPhoto == null) {
+        return buildEditorFor(selectedTransform, exportableCanvas);
+      }
+      return ValueListenableBuilder<CollageSlotTransform>(
+        valueListenable: _transformNotifierForPhoto(selectedPhoto.id),
         child: exportableCanvas,
+        builder: (context, liveTransform, canvasChild) =>
+            buildEditorFor(liveTransform, canvasChild!),
       );
     }
 
     Widget buildCanvasStage({required double maxCanvasWidth}) {
-      final Widget scrollBody = SingleChildScrollView(
-        key: const PageStorageKey<String>('collage_canvas_scroll'),
-        physics: const BouncingScrollPhysics(),
-        padding: isTabletDevice
-            ? EdgeInsets.zero
-            : const EdgeInsets.fromLTRB(14, 14, 14, 16),
-        child: Center(
-          child: ConstrainedBox(
-            constraints: BoxConstraints(
-              maxWidth: isTabletDevice ? maxCanvasWidth + 44.0 : maxCanvasWidth,
-            ),
-            child: _hasEnoughPhotos
-                ? wrapTabletBoundingBox(
-                    wrapExportableCanvas(
-                      _buildTemplateCanvas(
-                        context,
-                        theme: theme,
-                        photos: activePhotos,
-                        isTabletDevice: isTabletDevice,
-                      ),
-                    ),
-                  )
-                : Padding(
-                    padding: isTabletDevice
-                        ? const EdgeInsets.all(14)
-                        : EdgeInsets.zero,
-                    child: _buildNeedMorePhotosGuide(theme),
-                  ),
+      final Widget stageCanvasContent = Center(
+        child: ConstrainedBox(
+          constraints: BoxConstraints(
+            maxWidth: isTabletDevice ? maxCanvasWidth + 44.0 : maxCanvasWidth,
           ),
+          child: _hasEnoughPhotos
+              ? wrapTabletBoundingBox(
+                  wrapExportableCanvas(
+                    _buildTemplateCanvas(
+                      context,
+                      theme: theme,
+                      photos: activePhotos,
+                      isTabletDevice: isTabletDevice,
+                    ),
+                  ),
+                )
+              : Padding(
+                  padding: isTabletDevice
+                      ? const EdgeInsets.all(14)
+                      : EdgeInsets.zero,
+                  child: _buildNeedMorePhotosGuide(theme),
+                ),
         ),
+      );
+      final Widget scrollBody = ValueListenableBuilder<bool>(
+        valueListenable: _bboxDragLockedNotifier,
+        child: stageCanvasContent,
+        builder: (context, dragLocked, child) {
+          return SingleChildScrollView(
+            key: const PageStorageKey<String>('collage_canvas_scroll'),
+            physics: dragLocked
+                ? const NeverScrollableScrollPhysics()
+                : const BouncingScrollPhysics(),
+            padding: isTabletDevice
+                ? const EdgeInsets.symmetric(horizontal: 20, vertical: 8)
+                : const EdgeInsets.fromLTRB(20, 14, 20, 16),
+            child: child,
+          );
+        },
       );
 
       return Padding(
@@ -1326,6 +1615,9 @@ class _EditorialCollageStudioPageState
                 const SizedBox(width: 4),
                 Text(
                   '标题与水印',
+                  maxLines: 1,
+                  softWrap: false,
+                  overflow: TextOverflow.ellipsis,
                   style: ThemeTypography.metaStyle(
                     color: theme.textPrimary,
                     fontSize: 11.5,
@@ -1483,9 +1775,32 @@ class _EditorialCollageStudioPageState
 
     Widget buildTabletCompositionQuickBar({required bool compactInline}) {
       final bool reduceMotion = AppMotion.reduceMotionOf(context);
-      final String statusHint = hasValidSelection
-          ? '第 ${_selectedSlotIndex! + 1} 张 · ${selectedTransform.scale.toStringAsFixed(2)}×'
-          : '点画布照片微调';
+      final Widget statusHintBadge = (hasValidSelection && selectedPhoto != null)
+          ? ValueListenableBuilder<CollageSlotTransform>(
+              valueListenable: _transformNotifierForPhoto(selectedPhoto.id),
+              builder: (context, liveTransform, _) {
+                return Text(
+                  '第 ${_selectedSlotIndex! + 1} 张 · ${liveTransform.scale.toStringAsFixed(2)}×',
+                  maxLines: 1,
+                  overflow: TextOverflow.ellipsis,
+                  style: ThemeTypography.monoMetaStyle(
+                    color: theme.accent,
+                    fontSize: 10.2,
+                    fontWeight: FontWeight.w600,
+                  ),
+                );
+              },
+            )
+          : Text(
+              '点画布照片微调',
+              maxLines: 1,
+              overflow: TextOverflow.ellipsis,
+              style: ThemeTypography.monoMetaStyle(
+                color: theme.textSecondary,
+                fontSize: 10.2,
+                fontWeight: FontWeight.w600,
+              ),
+            );
 
       Widget buildRatioBtn(BoundingBoxAspectPreset preset) {
         final bool active = _tabletAspectPreset == preset;
@@ -1700,18 +2015,7 @@ class _EditorialCollageStudioPageState
                       color: theme.surfaceSecondary,
                       borderRadius: BorderRadius.circular(999),
                     ),
-                    child: Text(
-                      statusHint,
-                      maxLines: 1,
-                      overflow: TextOverflow.ellipsis,
-                      style: ThemeTypography.monoMetaStyle(
-                        color: hasValidSelection
-                            ? theme.accent
-                            : theme.textSecondary,
-                        fontSize: 10.2,
-                        fontWeight: FontWeight.w600,
-                      ),
-                    ),
+                    child: statusHintBadge,
                   ),
                 ),
               ],
@@ -1757,28 +2061,16 @@ class _EditorialCollageStudioPageState
     }
 
     Widget buildSplitControlScrollContent({required bool includeExportsInside}) {
-      return Column(
-        crossAxisAlignment: CrossAxisAlignment.stretch,
-        children: <Widget>[
-          Text(
-            '版式与模板',
-            style: ThemeTypography.metaStyle(
-              color: theme.textSecondary,
-              fontSize: 11.5,
-              fontWeight: FontWeight.w600,
-            ),
-          ),
-          const SizedBox(height: 8),
-          buildTemplateSelector(wrapLayout: true),
-          if (isTabletDevice) ...<Widget>[
-            const SizedBox(height: 14),
-            buildTabletCompositionQuickBar(compactInline: false),
-          ],
-          if (_config.template ==
-              CollageTemplateKind.remoteOldPhotoComposite) ...<Widget>[
-            const SizedBox(height: 12),
+      return clampResponsiveTextScale(
+        context: context,
+        maxScale: 1.25,
+        child: Column(
+          crossAxisAlignment: CrossAxisAlignment.stretch,
+          children: <Widget>[
             Text(
-              '画面融合参数',
+              '版式与模板',
+              maxLines: 1,
+              overflow: TextOverflow.ellipsis,
               style: ThemeTypography.metaStyle(
                 color: theme.textSecondary,
                 fontSize: 11.5,
@@ -1786,46 +2078,79 @@ class _EditorialCollageStudioPageState
               ),
             ),
             const SizedBox(height: 8),
-            _buildRemoteCompositeControls(theme, compact || isCompactHeight),
-          ],
-          const SizedBox(height: 14),
-          Row(
-            children: <Widget>[
+            buildTemplateSelector(wrapLayout: true),
+            if (isTabletDevice) ...<Widget>[
+              const SizedBox(height: 14),
+              buildTabletCompositionQuickBar(compactInline: false),
+            ],
+            if (_config.template ==
+                CollageTemplateKind.remoteOldPhotoComposite) ...<Widget>[
+              const SizedBox(height: 12),
               Text(
-                '相纸底色与文字',
+                '画面融合参数',
+                maxLines: 1,
+                overflow: TextOverflow.ellipsis,
                 style: ThemeTypography.metaStyle(
                   color: theme.textSecondary,
                   fontSize: 11.5,
                   fontWeight: FontWeight.w600,
                 ),
               ),
-              const Spacer(),
-              Container(
-                padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 2),
-                decoration: BoxDecoration(
-                  color: theme.surfaceSecondary,
-                  borderRadius: BorderRadius.circular(999),
-                ),
-                child: Text(
-                  _config.themeId.label,
-                  style: ThemeTypography.metaStyle(
-                    color: theme.accent,
-                    fontSize: 10.5,
-                    fontWeight: FontWeight.w600,
+              const SizedBox(height: 8),
+              _buildRemoteCompositeControls(theme, compact || isCompactHeight),
+            ],
+            const SizedBox(height: 14),
+            Row(
+              children: <Widget>[
+                Expanded(
+                  child: Text(
+                    '相纸底色与文字',
+                    maxLines: 1,
+                    overflow: TextOverflow.ellipsis,
+                    style: ThemeTypography.metaStyle(
+                      color: theme.textSecondary,
+                      fontSize: 11.5,
+                      fontWeight: FontWeight.w600,
+                    ),
                   ),
                 ),
-              ),
+                const SizedBox(width: 8),
+                Flexible(
+                  flex: 0,
+                  child: Container(
+                    padding: const EdgeInsets.symmetric(
+                      horizontal: 8,
+                      vertical: 2,
+                    ),
+                    decoration: BoxDecoration(
+                      color: theme.surfaceSecondary,
+                      borderRadius: BorderRadius.circular(999),
+                    ),
+                    child: Text(
+                      _config.themeId.label,
+                      maxLines: 1,
+                      softWrap: false,
+                      overflow: TextOverflow.ellipsis,
+                      style: ThemeTypography.metaStyle(
+                        color: theme.accent,
+                        fontSize: 10.5,
+                        fontWeight: FontWeight.w600,
+                      ),
+                    ),
+                  ),
+                ),
+              ],
+            ),
+            const SizedBox(height: 6),
+            buildThemeAndTextBar(showInlineNameTag: false),
+            if (includeExportsInside) ...<Widget>[
+              const SizedBox(height: 14),
+              Divider(height: 0.6, thickness: 0.6, color: theme.dividerColor),
+              const SizedBox(height: 12),
+              buildExportActionsBar(stackedForRail: true),
             ],
-          ),
-          const SizedBox(height: 6),
-          buildThemeAndTextBar(showInlineNameTag: false),
-          if (includeExportsInside) ...<Widget>[
-            const SizedBox(height: 14),
-            Divider(height: 0.6, thickness: 0.6, color: theme.dividerColor),
-            const SizedBox(height: 12),
-            buildExportActionsBar(stackedForRail: true),
           ],
-        ],
+        ),
       );
     }
 
@@ -1838,34 +2163,38 @@ class _EditorialCollageStudioPageState
         systemNavigationBarColor: theme.canvasBase,
         systemNavigationBarIconBrightness: theme.statusBarIconBrightness,
       ),
-      child: Scaffold(
-        key: const Key('editorial_collage_studio_page'),
-        backgroundColor: theme.canvasBase,
-        body: SafeArea(
-          bottom: false,
-          child: Column(
-            crossAxisAlignment: CrossAxisAlignment.stretch,
-            children: <Widget>[
-              // 顶部极净导航栏（统一 AppResponsiveStage 对齐左右版心与超宽屏限宽）
-              AppResponsiveStage(
-                spec: windowSpec,
-                horizontalPadding: hPad,
-                topPadding: isCompactHeight ? 2 : 8,
-                bottomPadding: isCompactHeight ? 2 : 6,
-                child: clampResponsiveTextScale(
-                  context: context,
-                  maxScale: 1.25,
-                  child: Row(
-                    children: <Widget>[
-                      GalleryBackButton(
-                        key: const Key('collage_back_btn'),
-                        theme: theme,
-                        onTap: () {
-                          if (ModalRoute.of(context)?.isCurrent == true) {
-                            Navigator.of(context).pop();
-                          }
-                        },
-                      ),
+      child: PopScope(
+        canPop: !_exporting,
+        child: Scaffold(
+          key: const Key('editorial_collage_studio_page'),
+          backgroundColor: theme.canvasBase,
+          body: SafeArea(
+            bottom: false,
+            child: Column(
+              crossAxisAlignment: CrossAxisAlignment.stretch,
+              children: <Widget>[
+                // 顶部极净导航栏（统一 AppResponsiveStage 对齐左右版心与超宽屏限宽）
+                AppResponsiveStage(
+                  spec: windowSpec,
+                  horizontalPadding: hPad,
+                  topPadding: isCompactHeight ? 2 : 8,
+                  bottomPadding: isCompactHeight ? 2 : 6,
+                  child: clampResponsiveTextScale(
+                    context: context,
+                    maxScale: 1.25,
+                    child: Row(
+                      children: <Widget>[
+                        GalleryBackButton(
+                          key: const Key('collage_back_btn'),
+                          theme: theme,
+                          enabled: !_exporting,
+                          onTap: () {
+                            if (_exporting) return;
+                            if (ModalRoute.of(context)?.isCurrent == true) {
+                              Navigator.of(context).pop();
+                            }
+                          },
+                        ),
                       const SizedBox(width: 6),
                       Expanded(
                         child: Column(
@@ -2011,52 +2340,67 @@ class _EditorialCollageStudioPageState
                                     560.0,
                                     math.max(280.0, maxCanvasW),
                                   );
+                                  final Widget splitCanvasBody = ConstrainedBox(
+                                    constraints: BoxConstraints(
+                                      minHeight: math.max(
+                                        0.0,
+                                        maxCanvasH - 4.0,
+                                      ),
+                                    ),
+                                    child: Center(
+                                      child: ConstrainedBox(
+                                        key: const Key(
+                                          'collage_tablet_canvas_height_guard',
+                                        ),
+                                        constraints: BoxConstraints(
+                                          maxWidth: isTabletDevice
+                                              ? math.min(
+                                                  math.max(0.0, availW - 40.0),
+                                                  designCanvasW + 44.0,
+                                                )
+                                              : designCanvasW,
+                                        ),
+                                        child: wrapTabletBoundingBox(
+                                          wrapExportableCanvas(
+                                            _buildTemplateCanvas(
+                                              context,
+                                              theme: theme,
+                                              photos: activePhotos,
+                                              isTabletDevice: isTabletDevice,
+                                            ),
+                                          ),
+                                        ),
+                                      ),
+                                    ),
+                                  );
                                   final Widget splitCanvasScroll =
-                                      SingleChildScrollView(
-                                        key: const PageStorageKey<String>(
-                                          'collage_canvas_scroll',
-                                        ),
-                                        physics: const BouncingScrollPhysics(
-                                          parent:
-                                              AlwaysScrollableScrollPhysics(),
-                                        ),
-                                        padding: isTabletDevice
-                                            ? EdgeInsets.zero
-                                            : const EdgeInsets.all(14),
-                                        child: ConstrainedBox(
-                                          constraints: BoxConstraints(
-                                            minHeight: math.max(
-                                              0.0,
-                                              maxCanvasH - 4.0,
+                                      ValueListenableBuilder<bool>(
+                                        valueListenable:
+                                            _bboxDragLockedNotifier,
+                                        child: splitCanvasBody,
+                                        builder: (context, dragLocked, child) {
+                                          return SingleChildScrollView(
+                                            key: const PageStorageKey<String>(
+                                              'collage_canvas_scroll',
                                             ),
-                                          ),
-                                          child: Center(
-                                            child: ConstrainedBox(
-                                              key: const Key(
-                                                'collage_tablet_canvas_height_guard',
-                                              ),
-                                              constraints: BoxConstraints(
-                                                maxWidth: isTabletDevice
-                                                    ? math.min(
-                                                        availW,
-                                                        designCanvasW + 44.0,
-                                                      )
-                                                    : designCanvasW,
-                                              ),
-                                              child: wrapTabletBoundingBox(
-                                                wrapExportableCanvas(
-                                                  _buildTemplateCanvas(
-                                                    context,
-                                                    theme: theme,
-                                                    photos: activePhotos,
-                                                    isTabletDevice:
-                                                        isTabletDevice,
+                                            physics: dragLocked
+                                                ? const NeverScrollableScrollPhysics()
+                                                : const BouncingScrollPhysics(
+                                                    parent:
+                                                        AlwaysScrollableScrollPhysics(),
                                                   ),
-                                                ),
-                                              ),
-                                            ),
-                                          ),
-                                        ),
+                                            padding: isTabletDevice
+                                                ? const EdgeInsets.symmetric(
+                                                    horizontal: 20,
+                                                    vertical: 8,
+                                                  )
+                                                : const EdgeInsets.symmetric(
+                                                    horizontal: 20,
+                                                    vertical: 14,
+                                                  ),
+                                            child: child,
+                                          );
+                                        },
                                       );
                                   if (!isTabletDevice) {
                                     return splitCanvasScroll;
@@ -2215,6 +2559,7 @@ class _EditorialCollageStudioPageState
               ],
             ],
           ),
+        ),
         ),
       ),
     );
@@ -2995,70 +3340,87 @@ class _EditorialCollageStudioPageState
     }) {
       final bool draggingThis =
           isLeft ? _remoteDraggingLeft : _remoteDraggingRight;
-      final double slotScale = _transformForPhoto(photo.id).scale;
-      final Offset maxPx = CollageSlotTransform.maxPanPixelsForSlot(
-        scale: slotScale,
-        slotSize: slotSize,
-      );
-      final double clampedDxPx = (offsetX * scaleFactor).clamp(
-        -maxPx.dx,
-        maxPx.dx,
-      );
-      final double clampedDyPx = (offsetY * scaleFactor).clamp(
-        -maxPx.dy,
-        maxPx.dy,
-      );
       final bool hideInlineGuide =
           isTabletDevice && _selectedSlotIndex == slotIndex;
-      return ClipRect(
-        child: Stack(
-          fit: StackFit.expand,
-          children: <Widget>[
-            Transform.translate(
-              offset: Offset(clampedDxPx, clampedDyPx),
-              child: Transform.scale(
-                scale: slotScale,
-                child: Image(
-                  image: PhotoImageProviders.stillForTier(
-                    photo.assetPath,
-                    tier: PhotoDecodeTier.fullHero,
-                    logicalScreenWidth: screenWidth * 0.6,
-                    devicePixelRatio: dpr,
-                    isAnimated: photo.isAnimatedImage,
-                    sha256: photo.sha256,
+      final Widget photoImage = Image(
+        image: PhotoImageProviders.stillForTier(
+          photo.assetPath,
+          tier: PhotoDecodeTier.fullHero,
+          logicalScreenWidth: screenWidth * 0.6,
+          devicePixelRatio: dpr,
+          isAnimated: photo.isAnimatedImage,
+          sha256: photo.sha256,
+        ),
+        fit: BoxFit.cover,
+        alignment: photo.smartAlignment,
+        width: double.infinity,
+        height: double.infinity,
+        gaplessPlayback: true,
+        errorBuilder: (_, _, _) => ColoredBox(color: theme.surfaceSecondary),
+      );
+      return RepaintBoundary(
+        child: ValueListenableBuilder<CollageSlotTransform>(
+          valueListenable: _transformNotifierForPhoto(photo.id),
+          child: photoImage,
+          builder: (context, slotTransform, cachedPhoto) {
+            final double slotScale = slotTransform.scale;
+            final Offset maxPx = CollageSlotTransform.maxPanPixelsForSlot(
+              scale: slotScale,
+              slotSize: slotSize,
+            );
+            final double clampedDxPx = (offsetX * scaleFactor).clamp(
+              -maxPx.dx,
+              maxPx.dx,
+            );
+            final double clampedDyPx = (offsetY * scaleFactor).clamp(
+              -maxPx.dy,
+              maxPx.dy,
+            );
+            return ClipRect(
+              child: Stack(
+                fit: StackFit.expand,
+                children: <Widget>[
+                  Transform.translate(
+                    offset: Offset(clampedDxPx, clampedDyPx),
+                    child: Transform.scale(
+                      scale: slotScale,
+                      child: cachedPhoto,
+                    ),
                   ),
-                  fit: BoxFit.cover,
-                  alignment: photo.smartAlignment,
-                  width: double.infinity,
-                  height: double.infinity,
-                  gaplessPlayback: true,
-                  errorBuilder: (_, _, _) => ColoredBox(
-                    color: theme.surfaceSecondary,
-                  ),
-                ),
+                  if (!_exporting &&
+                      !hideInlineGuide &&
+                      draggingThis &&
+                      _remoteSnapX)
+                    IgnorePointer(
+                      child: Center(
+                        child: Container(
+                          key: ValueKey<String>(
+                            'collage_remote_snap_v_$slotIndex',
+                          ),
+                          width: 0.9,
+                          color: theme.accent.withValues(alpha: 0.85),
+                        ),
+                      ),
+                    ),
+                  if (!_exporting &&
+                      !hideInlineGuide &&
+                      draggingThis &&
+                      _remoteSnapY)
+                    IgnorePointer(
+                      child: Center(
+                        child: Container(
+                          key: ValueKey<String>(
+                            'collage_remote_snap_h_$slotIndex',
+                          ),
+                          height: 0.9,
+                          color: theme.accent.withValues(alpha: 0.85),
+                        ),
+                      ),
+                    ),
+                ],
               ),
-            ),
-            if (!_exporting && !hideInlineGuide && draggingThis && _remoteSnapX)
-              IgnorePointer(
-                child: Center(
-                  child: Container(
-                    key: ValueKey<String>('collage_remote_snap_v_$slotIndex'),
-                    width: 0.9,
-                    color: theme.accent.withValues(alpha: 0.85),
-                  ),
-                ),
-              ),
-            if (!_exporting && !hideInlineGuide && draggingThis && _remoteSnapY)
-              IgnorePointer(
-                child: Center(
-                  child: Container(
-                    key: ValueKey<String>('collage_remote_snap_h_$slotIndex'),
-                    height: 0.9,
-                    color: theme.accent.withValues(alpha: 0.85),
-                  ),
-                ),
-              ),
-          ],
+            );
+          },
         ),
       );
     }
@@ -3159,17 +3521,20 @@ class _EditorialCollageStudioPageState
         photo.id,
         CollageSlotTransform(scale: clampedScale, offset: Offset.zero),
       );
-      setState(() {
-        _config = isLeft
-            ? _config.copyWith(
-                leftOffsetX: clampedOffset.dx,
-                leftOffsetY: clampedOffset.dy,
-              )
-            : _config.copyWith(
-                rightOffsetX: clampedOffset.dx,
-                rightOffsetY: clampedOffset.dy,
-              );
-      });
+      if ((clampedOffset.dx - curX).abs() > 1e-4 ||
+          (clampedOffset.dy - curY).abs() > 1e-4) {
+        setState(() {
+          _config = isLeft
+              ? _config.copyWith(
+                  leftOffsetX: clampedOffset.dx,
+                  leftOffsetY: clampedOffset.dy,
+                )
+              : _config.copyWith(
+                  rightOffsetX: clampedOffset.dx,
+                  rightOffsetY: clampedOffset.dy,
+                );
+        });
+      }
     }
 
     void endRemoteDrag({
@@ -3217,110 +3582,119 @@ class _EditorialCollageStudioPageState
       bool panUnlocked = false;
       Offset panOrigin = Offset.zero;
 
-      final Widget half = RawGestureDetector(
-        behavior: HitTestBehavior.opaque,
-        gestures: <Type, GestureRecognizerFactory>{
-          if (isTabletDevice)
-            TapGestureRecognizer:
-                GestureRecognizerFactoryWithHandlers<TapGestureRecognizer>(
-                  () => TapGestureRecognizer(debugOwner: this),
-                  (instance) {
-                    instance.onTap = () => _selectSlot(slotIndex);
-                  },
-                ),
-          _CollageSlotScaleGestureRecognizer:
-              GestureRecognizerFactoryWithHandlers<
-                _CollageSlotScaleGestureRecognizer
-              >(
-                () => _CollageSlotScaleGestureRecognizer(debugOwner: this),
-                (instance) {
-                  instance
-                    ..allowSingleFingerPan = slotScale > 1.01
-                    ..onStart = (details) {
-                      startScale = _transformForPhoto(photo.id).scale;
-                      lastFocal = details.localFocalPoint;
-                      panOrigin = details.localFocalPoint;
-                      usedMultiTouch = details.pointerCount >= 2;
-                      scaleUnlocked = false;
-                      panUnlocked = false;
-                      setState(() {
-                        _remoteDraggingLeft = isLeft;
-                        _remoteDraggingRight = !isLeft;
-                      });
-                    }
-                    ..onUpdate = (details) {
-                      if (details.pointerCount >= 2) {
-                        usedMultiTouch = true;
-                      }
-                      if (!usedMultiTouch && startScale <= 1.005) {
-                        return;
-                      }
-                      if (details.pointerCount >= 2) {
-                        final double scaleDiff = details.scale - 1.0;
-                        if (!scaleUnlocked &&
-                            scaleDiff.abs() >=
-                                CollageSlotTransform.pinchScaleDeadZone) {
-                          scaleUnlocked = true;
+      final Widget photoPlaneChild = buildPhotoPlane(
+        slotIndex: slotIndex,
+        photo: photo,
+        offsetX: offsetX,
+        offsetY: offsetY,
+        isLeft: isLeft,
+        scaleFactor: scaleFactor,
+        slotSize: slotSize,
+      );
+      final Widget half = ValueListenableBuilder<CollageSlotTransform>(
+        valueListenable: _transformNotifierForPhoto(photo.id),
+        child: photoPlaneChild,
+        builder: (context, slotTransform, child) {
+          return RawGestureDetector(
+            behavior: HitTestBehavior.opaque,
+            gestures: <Type, GestureRecognizerFactory>{
+              if (isTabletDevice)
+                TapGestureRecognizer:
+                    GestureRecognizerFactoryWithHandlers<TapGestureRecognizer>(
+                      () => TapGestureRecognizer(debugOwner: this),
+                      (instance) {
+                        instance.onTap = () => _selectSlot(slotIndex);
+                      },
+                    ),
+              _CollageSlotScaleGestureRecognizer:
+                  GestureRecognizerFactoryWithHandlers<
+                    _CollageSlotScaleGestureRecognizer
+                  >(
+                    () => _CollageSlotScaleGestureRecognizer(debugOwner: this),
+                    (instance) {
+                      instance
+                        ..allowSingleFingerPan = slotTransform.scale > 1.01
+                        ..onStart = (details) {
+                          startScale = _transformForPhoto(photo.id).scale;
+                          lastFocal = details.localFocalPoint;
+                          panOrigin = details.localFocalPoint;
+                          usedMultiTouch = details.pointerCount >= 2;
+                          scaleUnlocked = false;
+                          panUnlocked = false;
+                          setState(() {
+                            _remoteDraggingLeft = isLeft;
+                            _remoteDraggingRight = !isLeft;
+                          });
                         }
-                        if (scaleUnlocked) {
-                          final double adjusted = scaleDiff > 0
-                              ? math.max(
-                                  0.0,
-                                  scaleDiff -
-                                      CollageSlotTransform.pinchScaleDeadZone,
-                                )
-                              : math.min(
-                                  0.0,
-                                  scaleDiff +
-                                      CollageSlotTransform.pinchScaleDeadZone,
-                                );
-                          handleRemoteScaleUpdate(
+                        ..onUpdate = (details) {
+                          if (details.pointerCount >= 2) {
+                            usedMultiTouch = true;
+                          }
+                          if (!usedMultiTouch && startScale <= 1.005) {
+                            return;
+                          }
+                          if (details.pointerCount >= 2) {
+                            final double scaleDiff = details.scale - 1.0;
+                            if (!scaleUnlocked &&
+                                scaleDiff.abs() >=
+                                    CollageSlotTransform.pinchScaleDeadZone) {
+                              scaleUnlocked = true;
+                            }
+                            if (scaleUnlocked) {
+                              final double adjusted = scaleDiff > 0
+                                  ? math.max(
+                                      0.0,
+                                      scaleDiff -
+                                          CollageSlotTransform
+                                              .pinchScaleDeadZone,
+                                    )
+                                  : math.min(
+                                      0.0,
+                                      scaleDiff +
+                                          CollageSlotTransform
+                                              .pinchScaleDeadZone,
+                                    );
+                              handleRemoteScaleUpdate(
+                                isLeft: isLeft,
+                                photo: photo,
+                                nextScale: startScale * (1.0 + adjusted),
+                                scaleFactor: scaleFactor,
+                                slotSize: slotSize,
+                              );
+                            }
+                          }
+                          final Offset curFocal = details.localFocalPoint;
+                          final Offset prevFocal = lastFocal ?? curFocal;
+                          if (!panUnlocked) {
+                            if ((curFocal - panOrigin).distance <
+                                CollageSlotTransform.singleFingerPanDeadZone) {
+                              return;
+                            }
+                            panUnlocked = true;
+                            lastFocal = curFocal;
+                            return;
+                          }
+                          lastFocal = curFocal;
+                          handleRemotePanDelta(
                             isLeft: isLeft,
                             photo: photo,
-                            nextScale: startScale * (1.0 + adjusted),
+                            delta: curFocal - prevFocal,
                             scaleFactor: scaleFactor,
                             slotSize: slotSize,
                           );
                         }
-                      }
-                      final Offset curFocal = details.localFocalPoint;
-                      final Offset prevFocal = lastFocal ?? curFocal;
-                      if (!panUnlocked) {
-                        if ((curFocal - panOrigin).distance <
-                            CollageSlotTransform.singleFingerPanDeadZone) {
-                          return;
-                        }
-                        panUnlocked = true;
-                        lastFocal = curFocal;
-                        return;
-                      }
-                      lastFocal = curFocal;
-                      handleRemotePanDelta(
-                        isLeft: isLeft,
-                        photo: photo,
-                        delta: curFocal - prevFocal,
-                        scaleFactor: scaleFactor,
-                        slotSize: slotSize,
-                      );
-                    }
-                    ..onEnd = (_) => endRemoteDrag(
-                      isLeft: isLeft,
-                      photo: photo,
-                      scaleFactor: scaleFactor,
-                      slotSize: slotSize,
-                    );
-                },
-              ),
+                        ..onEnd = (_) => endRemoteDrag(
+                          isLeft: isLeft,
+                          photo: photo,
+                          scaleFactor: scaleFactor,
+                          slotSize: slotSize,
+                        );
+                    },
+                  ),
+            },
+            child: child,
+          );
         },
-        child: buildPhotoPlane(
-          slotIndex: slotIndex,
-          photo: photo,
-          offsetX: offsetX,
-          offsetY: offsetY,
-          isLeft: isLeft,
-          scaleFactor: scaleFactor,
-          slotSize: slotSize,
-        ),
       );
       if (!isTabletDevice) return half;
       return KeyedSubtree(key: _anchorKeyForSlot(slotIndex), child: half);
@@ -3358,9 +3732,6 @@ class _EditorialCollageStudioPageState
                   final Size halfSize = Size(halfW, fullH);
                   if (isFeather) {
                     // 顶层单一手势分发：左半双指/放大后拖左图，右半双指/放大后拖右图，未放大单指礼让滚动绝不露白
-                    final bool anyZoomed =
-                        _transformForPhoto(left.photo.id).scale > 1.01 ||
-                        _transformForPhoto(right.photo.id).scale > 1.01;
                     bool hitLeft = true;
                     double startScale = 1.0;
                     Offset? lastFocal;
@@ -3369,174 +3740,214 @@ class _EditorialCollageStudioPageState
                     bool scaleUnlocked = false;
                     bool panUnlocked = false;
 
-                    final Widget featherSurface = RawGestureDetector(
-                      key: const Key('collage_feather_pan_surface'),
-                      behavior: HitTestBehavior.opaque,
-                      gestures: <Type, GestureRecognizerFactory>{
-                        if (isTabletDevice)
-                          TapGestureRecognizer:
-                              GestureRecognizerFactoryWithHandlers<
-                                TapGestureRecognizer
-                              >(
-                                () => TapGestureRecognizer(debugOwner: this),
-                                (instance) {
-                                  instance.onTapUp = (details) {
-                                    _selectSlot(
-                                      details.localPosition.dx < halfW ? 0 : 1,
-                                    );
-                                  };
-                                },
-                              ),
-                        _CollageSlotScaleGestureRecognizer:
-                            GestureRecognizerFactoryWithHandlers<
-                              _CollageSlotScaleGestureRecognizer
-                            >(
-                              () => _CollageSlotScaleGestureRecognizer(
-                                debugOwner: this,
-                              ),
-                              (instance) {
-                                instance
-                                  ..allowSingleFingerPan = anyZoomed
-                                  ..onStart = (details) {
-                                    hitLeft =
-                                        details.localFocalPoint.dx < halfW;
-                                    final PhotoItem activePhoto = hitLeft
-                                        ? left.photo
-                                        : right.photo;
-                                    startScale = _transformForPhoto(
-                                      activePhoto.id,
-                                    ).scale;
-                                    lastFocal = details.localFocalPoint;
-                                    panOrigin = details.localFocalPoint;
-                                    usedMultiTouch = details.pointerCount >= 2;
-                                    scaleUnlocked = false;
-                                    panUnlocked = false;
-                                    setState(() {
-                                      _remoteDraggingLeft = hitLeft;
-                                      _remoteDraggingRight = !hitLeft;
-                                    });
-                                  }
-                                  ..onUpdate = (details) {
-                                    if (details.pointerCount >= 2) {
-                                      usedMultiTouch = true;
-                                    }
-                                    if (!usedMultiTouch &&
-                                        startScale <= 1.005) {
-                                      return;
-                                    }
-                                    final PhotoItem activePhoto = hitLeft
-                                        ? left.photo
-                                        : right.photo;
-                                    if (details.pointerCount >= 2) {
-                                      final double scaleDiff =
-                                          details.scale - 1.0;
-                                      if (!scaleUnlocked &&
-                                          scaleDiff.abs() >=
-                                              CollageSlotTransform
-                                                  .pinchScaleDeadZone) {
-                                        scaleUnlocked = true;
-                                      }
-                                      if (scaleUnlocked) {
-                                        final double adjusted = scaleDiff > 0
-                                            ? math.max(
-                                                0.0,
-                                                scaleDiff -
-                                                    CollageSlotTransform
-                                                        .pinchScaleDeadZone,
-                                              )
-                                            : math.min(
-                                                0.0,
-                                                scaleDiff +
-                                                    CollageSlotTransform
-                                                        .pinchScaleDeadZone,
-                                              );
-                                        handleRemoteScaleUpdate(
-                                          isLeft: hitLeft,
-                                          photo: activePhoto,
-                                          nextScale:
-                                              startScale * (1.0 + adjusted),
-                                          scaleFactor: scaleFactor,
-                                          slotSize: fullSize,
-                                        );
-                                      }
-                                    }
-                                    final Offset curFocal =
-                                        details.localFocalPoint;
-                                    final Offset prevFocal =
-                                        lastFocal ?? curFocal;
-                                    if (!panUnlocked) {
-                                      if ((curFocal - panOrigin).distance <
-                                          CollageSlotTransform
-                                              .singleFingerPanDeadZone) {
-                                        return;
-                                      }
-                                      panUnlocked = true;
-                                      lastFocal = curFocal;
-                                      return;
-                                    }
-                                    lastFocal = curFocal;
-                                    handleRemotePanDelta(
-                                      isLeft: hitLeft,
-                                      photo: activePhoto,
-                                      delta: curFocal - prevFocal,
-                                      scaleFactor: scaleFactor,
-                                      slotSize: fullSize,
-                                    );
-                                  }
-                                  ..onEnd = (_) => endRemoteDrag(
-                                    isLeft: hitLeft,
-                                    photo: hitLeft ? left.photo : right.photo,
-                                    scaleFactor: scaleFactor,
-                                    slotSize: fullSize,
-                                  );
-                              },
-                            ),
-                      },
-                      child: Stack(
-                        fit: StackFit.expand,
-                        children: <Widget>[
-                          Positioned.fill(
+                    final Widget featherPlanes = Stack(
+                      fit: StackFit.expand,
+                      children: <Widget>[
+                        Positioned.fill(
+                          child: buildPhotoPlane(
+                            slotIndex: 0,
+                            photo: left.photo,
+                            offsetX: _config.leftOffsetX,
+                            offsetY: _config.leftOffsetY,
+                            isLeft: true,
+                            scaleFactor: scaleFactor,
+                            slotSize: fullSize,
+                          ),
+                        ),
+                        Positioned.fill(
+                          child: ShaderMask(
+                            blendMode: BlendMode.dstIn,
+                            shaderCallback: (rect) {
+                              return LinearGradient(
+                                begin: Alignment.centerLeft,
+                                end: Alignment.centerRight,
+                                stops: <double>[
+                                  (0.5 - featherHalf).clamp(0.05, 0.48),
+                                  (0.5 + featherHalf).clamp(0.52, 0.95),
+                                ],
+                                colors: const <Color>[
+                                  Colors.transparent,
+                                  Colors.white,
+                                ],
+                              ).createShader(rect);
+                            },
                             child: buildPhotoPlane(
-                              slotIndex: 0,
-                              photo: left.photo,
-                              offsetX: _config.leftOffsetX,
-                              offsetY: _config.leftOffsetY,
-                              isLeft: true,
+                              slotIndex: 1,
+                              photo: right.photo,
+                              offsetX: _config.rightOffsetX,
+                              offsetY: _config.rightOffsetY,
+                              isLeft: false,
                               scaleFactor: scaleFactor,
                               slotSize: fullSize,
                             ),
                           ),
-                          Positioned.fill(
-                            child: ShaderMask(
-                              blendMode: BlendMode.dstIn,
-                              shaderCallback: (rect) {
-                                return LinearGradient(
-                                  begin: Alignment.centerLeft,
-                                  end: Alignment.centerRight,
-                                  stops: <double>[
-                                    (0.5 - featherHalf).clamp(0.05, 0.48),
-                                    (0.5 + featherHalf).clamp(0.52, 0.95),
-                                  ],
-                                  colors: const <Color>[
-                                    Colors.transparent,
-                                    Colors.white,
-                                  ],
-                                ).createShader(rect);
-                              },
-                              child: buildPhotoPlane(
-                                slotIndex: 1,
-                                photo: right.photo,
-                                offsetX: _config.rightOffsetX,
-                                offsetY: _config.rightOffsetY,
-                                isLeft: false,
-                                scaleFactor: scaleFactor,
-                                slotSize: fullSize,
-                              ),
-                            ),
-                          ),
-                        ],
-                      ),
+                        ),
+                      ],
                     );
+
+                    final Widget featherSurface =
+                        ValueListenableBuilder<CollageSlotTransform>(
+                          valueListenable: _transformNotifierForPhoto(
+                            left.photo.id,
+                          ),
+                          child: featherPlanes,
+                          builder: (context, leftTransform, planesChild) {
+                            return ValueListenableBuilder<CollageSlotTransform>(
+                              valueListenable: _transformNotifierForPhoto(
+                                right.photo.id,
+                              ),
+                              child: planesChild,
+                              builder: (context, rightTransform, cachedPlanes) {
+                                final bool anyZoomed =
+                                    leftTransform.scale > 1.01 ||
+                                    rightTransform.scale > 1.01;
+                                return RawGestureDetector(
+                                  key: const Key('collage_feather_pan_surface'),
+                                  behavior: HitTestBehavior.opaque,
+                                  gestures: <Type, GestureRecognizerFactory>{
+                                    if (isTabletDevice)
+                                      TapGestureRecognizer:
+                                          GestureRecognizerFactoryWithHandlers<
+                                            TapGestureRecognizer
+                                          >(
+                                            () => TapGestureRecognizer(
+                                              debugOwner: this,
+                                            ),
+                                            (instance) {
+                                              instance.onTapUp = (details) {
+                                                _selectSlot(
+                                                  details.localPosition.dx <
+                                                          halfW
+                                                      ? 0
+                                                      : 1,
+                                                );
+                                              };
+                                            },
+                                          ),
+                                    _CollageSlotScaleGestureRecognizer:
+                                        GestureRecognizerFactoryWithHandlers<
+                                          _CollageSlotScaleGestureRecognizer
+                                        >(
+                                          () =>
+                                              _CollageSlotScaleGestureRecognizer(
+                                                debugOwner: this,
+                                              ),
+                                          (instance) {
+                                            instance
+                                              ..allowSingleFingerPan = anyZoomed
+                                              ..onStart = (details) {
+                                                hitLeft =
+                                                    details.localFocalPoint.dx <
+                                                    halfW;
+                                                final PhotoItem activePhoto =
+                                                    hitLeft
+                                                    ? left.photo
+                                                    : right.photo;
+                                                startScale = _transformForPhoto(
+                                                  activePhoto.id,
+                                                ).scale;
+                                                lastFocal =
+                                                    details.localFocalPoint;
+                                                panOrigin =
+                                                    details.localFocalPoint;
+                                                usedMultiTouch =
+                                                    details.pointerCount >= 2;
+                                                scaleUnlocked = false;
+                                                panUnlocked = false;
+                                                setState(() {
+                                                  _remoteDraggingLeft = hitLeft;
+                                                  _remoteDraggingRight =
+                                                      !hitLeft;
+                                                });
+                                              }
+                                              ..onUpdate = (details) {
+                                                if (details.pointerCount >= 2) {
+                                                  usedMultiTouch = true;
+                                                }
+                                                if (!usedMultiTouch &&
+                                                    startScale <= 1.005) {
+                                                  return;
+                                                }
+                                                final PhotoItem activePhoto =
+                                                    hitLeft
+                                                    ? left.photo
+                                                    : right.photo;
+                                                if (details.pointerCount >= 2) {
+                                                  final double scaleDiff =
+                                                      details.scale - 1.0;
+                                                  if (!scaleUnlocked &&
+                                                      scaleDiff.abs() >=
+                                                          CollageSlotTransform
+                                                              .pinchScaleDeadZone) {
+                                                    scaleUnlocked = true;
+                                                  }
+                                                  if (scaleUnlocked) {
+                                                    final double adjusted =
+                                                        scaleDiff > 0
+                                                        ? math.max(
+                                                            0.0,
+                                                            scaleDiff -
+                                                                CollageSlotTransform
+                                                                    .pinchScaleDeadZone,
+                                                          )
+                                                        : math.min(
+                                                            0.0,
+                                                            scaleDiff +
+                                                                CollageSlotTransform
+                                                                    .pinchScaleDeadZone,
+                                                          );
+                                                    handleRemoteScaleUpdate(
+                                                      isLeft: hitLeft,
+                                                      photo: activePhoto,
+                                                      nextScale:
+                                                          startScale *
+                                                          (1.0 + adjusted),
+                                                      scaleFactor: scaleFactor,
+                                                      slotSize: fullSize,
+                                                    );
+                                                  }
+                                                }
+                                                final Offset curFocal =
+                                                    details.localFocalPoint;
+                                                final Offset prevFocal =
+                                                    lastFocal ?? curFocal;
+                                                if (!panUnlocked) {
+                                                  if ((curFocal - panOrigin)
+                                                          .distance <
+                                                      CollageSlotTransform
+                                                          .singleFingerPanDeadZone) {
+                                                    return;
+                                                  }
+                                                  panUnlocked = true;
+                                                  lastFocal = curFocal;
+                                                  return;
+                                                }
+                                                lastFocal = curFocal;
+                                                handleRemotePanDelta(
+                                                  isLeft: hitLeft,
+                                                  photo: activePhoto,
+                                                  delta: curFocal - prevFocal,
+                                                  scaleFactor: scaleFactor,
+                                                  slotSize: fullSize,
+                                                );
+                                              }
+                                              ..onEnd = (_) => endRemoteDrag(
+                                                isLeft: hitLeft,
+                                                photo: hitLeft
+                                                    ? left.photo
+                                                    : right.photo,
+                                                scaleFactor: scaleFactor,
+                                                slotSize: fullSize,
+                                              );
+                                          },
+                                        ),
+                                  },
+                                  child: cachedPlanes,
+                                );
+                              },
+                            );
+                          },
+                        );
                     if (!isTabletDevice) return featherSurface;
                     return KeyedSubtree(
                       key: _anchorKeyForSlot(_selectedSlotIndex == 1 ? 1 : 0),
@@ -3633,7 +4044,7 @@ class _EditorialCollageStudioPageState
       screenWidth: screenWidth,
       dpr: dpr,
       radius: radius,
-      transform: _transformForPhoto(photo.id),
+      transformListenable: _transformNotifierForPhoto(photo.id),
       exporting: _exporting,
       tabletBboxEnabled: isTabletDevice,
       isSelected: isTabletDevice && _selectedSlotIndex == slotIndex,
@@ -3668,7 +4079,7 @@ class _InteractiveCollageSlot extends StatefulWidget {
     required this.screenWidth,
     required this.dpr,
     required this.radius,
-    required this.transform,
+    required this.transformListenable,
     required this.exporting,
     required this.onTransformChanged,
     required this.onSwapWithSlot,
@@ -3685,7 +4096,7 @@ class _InteractiveCollageSlot extends StatefulWidget {
   final double screenWidth;
   final double dpr;
   final double radius;
-  final CollageSlotTransform transform;
+  final ValueListenable<CollageSlotTransform> transformListenable;
   final bool exporting;
   final ValueChanged<CollageSlotTransform> onTransformChanged;
   final ValueChanged<int> onSwapWithSlot;
@@ -3793,7 +4204,6 @@ class _InteractiveCollageSlotState extends State<_InteractiveCollageSlot>
   Widget build(BuildContext context) {
     final theme = widget.theme;
     final photo = widget.photo;
-    final transform = widget.transform;
 
     final Widget imageWidget = Image(
       image: PhotoImageProviders.stillForTier(
@@ -3817,381 +4227,423 @@ class _InteractiveCollageSlotState extends State<_InteractiveCollageSlot>
       ),
     );
 
-    return LayoutBuilder(
-      builder: (context, constraints) {
-        final double slotW = constraints.maxWidth.isFinite &&
-                constraints.maxWidth > 0.0
-            ? constraints.maxWidth
-            : 240.0;
-        final double slotH = constraints.maxHeight.isFinite &&
-                constraints.maxHeight > 0.0
-            ? constraints.maxHeight
-            : 240.0;
-        final Size slotSize = Size(slotW, slotH);
-        final double refSide = math.min(slotW, slotH).clamp(80.0, 600.0);
-        final double scaleFactor = (refSide / 240.0).clamp(0.4, 2.5);
+    return RepaintBoundary(
+      child: LayoutBuilder(
+        builder: (context, constraints) {
+          final double slotW = constraints.maxWidth.isFinite &&
+                  constraints.maxWidth > 0.0
+              ? constraints.maxWidth
+              : 240.0;
+          final double slotH = constraints.maxHeight.isFinite &&
+                  constraints.maxHeight > 0.0
+              ? constraints.maxHeight
+              : 240.0;
+          final Size slotSize = Size(slotW, slotH);
+          final double refSide = math.min(slotW, slotH).clamp(80.0, 600.0);
+          final double scaleFactor = (refSide / 240.0).clamp(0.4, 2.5);
 
-        // 渲染兜底防线：严格按当前槽位尺寸与倍率钳制偏移像素，未放大（s <= 1.001）物理 0 露白
-        final Offset maxPx = CollageSlotTransform.maxPanPixelsForSlot(
-          scale: transform.scale,
-          slotSize: slotSize,
-        );
-        final double renderDx = (transform.offset.dx * scaleFactor).clamp(
-          -maxPx.dx,
-          maxPx.dx,
-        );
-        final double renderDy = (transform.offset.dy * scaleFactor).clamp(
-          -maxPx.dy,
-          maxPx.dy,
-        );
+          return ValueListenableBuilder<CollageSlotTransform>(
+            valueListenable: widget.transformListenable,
+            child: imageWidget,
+            builder: (context, transform, cachedImage) {
+              // 渲染兜底防线：严格按当前槽位尺寸与倍率钳制偏移像素，未放大（s <= 1.001）物理 0 露白
+              final Offset maxPx = CollageSlotTransform.maxPanPixelsForSlot(
+                scale: transform.scale,
+                slotSize: slotSize,
+              );
+              final double renderDx = (transform.offset.dx * scaleFactor).clamp(
+                -maxPx.dx,
+                maxPx.dx,
+              );
+              final double renderDy = (transform.offset.dy * scaleFactor).clamp(
+                -maxPx.dy,
+                maxPx.dy,
+              );
 
-        final Widget transformedContent = ClipRRect(
-          borderRadius: BorderRadius.circular(widget.radius),
-          child: Stack(
-            fit: StackFit.expand,
-            children: <Widget>[
-              Transform.translate(
-                offset: Offset(renderDx, renderDy),
-                child: Transform.scale(
-                  scale: transform.scale,
-                  child: imageWidget,
-                ),
-              ),
-              if (!widget.exporting &&
-                  !(widget.tabletBboxEnabled && widget.isSelected) &&
-                  _isInteracting &&
-                  _snappedX)
-                IgnorePointer(
-                  child: Center(
-                    child: Container(
-                      key: ValueKey<String>(
-                        'collage_snap_guide_v_${widget.slotIndex}',
+              final Widget transformedContent = ClipRRect(
+                borderRadius: BorderRadius.circular(widget.radius),
+                child: Stack(
+                  fit: StackFit.expand,
+                  children: <Widget>[
+                    Transform.translate(
+                      offset: Offset(renderDx, renderDy),
+                      child: Transform.scale(
+                        scale: transform.scale,
+                        child: cachedImage,
                       ),
-                      width: 0.9,
-                      color: theme.accent.withValues(alpha: 0.9),
                     ),
-                  ),
-                ),
-              if (!widget.exporting &&
-                  !(widget.tabletBboxEnabled && widget.isSelected) &&
-                  _isInteracting &&
-                  _snappedY)
-                IgnorePointer(
-                  child: Center(
-                    child: Container(
-                      key: ValueKey<String>(
-                        'collage_snap_guide_h_${widget.slotIndex}',
-                      ),
-                      height: 0.9,
-                      color: theme.accent.withValues(alpha: 0.9),
-                    ),
-                  ),
-                ),
-            ],
-          ),
-        );
-
-        if (widget.exporting) {
-          return transformedContent;
-        }
-
-        return Listener(
-          behavior: HitTestBehavior.translucent,
-          onPointerDown: (event) {
-            final bool wasMulti = _activePointers.length >= 2;
-            _activePointers.add(event.pointer);
-            if (!wasMulti && _activePointers.length >= 2 && mounted) {
-              setState(() {});
-            }
-          },
-          onPointerUp: (event) {
-            final bool wasMulti = _activePointers.length >= 2;
-            _activePointers.remove(event.pointer);
-            if (wasMulti && _activePointers.length < 2 && mounted) {
-              setState(() {});
-            }
-          },
-          onPointerCancel: (event) {
-            final bool wasMulti = _activePointers.length >= 2;
-            _activePointers.remove(event.pointer);
-            if (wasMulti && _activePointers.length < 2 && mounted) {
-              setState(() {});
-            }
-          },
-          child: DragTarget<int>(
-            onWillAcceptWithDetails: (details) =>
-                details.data != widget.slotIndex,
-            onAcceptWithDetails: (details) =>
-                widget.onSwapWithSlot(details.data),
-            builder: (context, candidateData, rejectedData) {
-              final bool isDropHovering = candidateData.isNotEmpty;
-              return LongPressDraggable<int>(
-                data: widget.slotIndex,
-                delay: const Duration(milliseconds: 480),
-                maxSimultaneousDrags: _activePointers.length >= 2 ? 0 : 1,
-                onDragStarted: () {
-                  V3HapticsBridge.trigger('light_tap');
-                },
-                feedback: Material(
-                  type: MaterialType.transparency,
-                  child: Opacity(
-                    opacity: 0.88,
-                    child: Container(
-                      width: 96,
-                      height: 96,
-                      decoration: BoxDecoration(
-                        borderRadius: BorderRadius.circular(12),
-                        border: Border.all(color: theme.accent, width: 1.8),
-                        boxShadow: theme.opticalCardShadows(elevation: 1.4),
-                      ),
-                      clipBehavior: Clip.antiAlias,
-                      child: imageWidget,
-                    ),
-                  ),
-                ),
-                childWhenDragging: Opacity(
-                  opacity: 0.42,
-                  child: transformedContent,
-                ),
-                child: RawGestureDetector(
-                  behavior: HitTestBehavior.opaque,
-                  gestures: <Type, GestureRecognizerFactory>{
-                    if (widget.tabletBboxEnabled)
-                      TapGestureRecognizer:
-                          GestureRecognizerFactoryWithHandlers<
-                            TapGestureRecognizer
-                          >(
-                            () => TapGestureRecognizer(debugOwner: this),
-                            (instance) {
-                              instance.onTap = () =>
-                                  _handleTabletSlotTap(transform);
-                            },
-                          )
-                    else
-                      DoubleTapGestureRecognizer:
-                          GestureRecognizerFactoryWithHandlers<
-                            DoubleTapGestureRecognizer
-                          >(
-                            () => DoubleTapGestureRecognizer(debugOwner: this),
-                            (instance) {
-                              instance.onDoubleTap = () {
-                                if (!transform.isIdentity) {
-                                  V3HapticsBridge.trigger('light_tap');
-                                  _triggerLightRebound(
-                                    from: transform,
-                                    to: CollageSlotTransform.identity,
-                                  );
-                                }
-                              };
-                            },
+                    if (!widget.exporting &&
+                        !(widget.tabletBboxEnabled && widget.isSelected) &&
+                        _isInteracting &&
+                        _snappedX)
+                      IgnorePointer(
+                        child: Center(
+                          child: Container(
+                            key: ValueKey<String>(
+                              'collage_snap_guide_v_${widget.slotIndex}',
+                            ),
+                            width: 0.9,
+                            color: theme.accent.withValues(alpha: 0.9),
                           ),
-                    _CollageSlotScaleGestureRecognizer:
-                        GestureRecognizerFactoryWithHandlers<
-                          _CollageSlotScaleGestureRecognizer
-                        >(
-                          () => _CollageSlotScaleGestureRecognizer(
-                            debugOwner: this,
-                          ),
-                          (instance) {
-                            instance
-                              ..allowSingleFingerPan = transform.scale > 1.01
-                              ..onStart = (details) {
-                                _reboundCtrl.stop();
-                                _startScale = transform.scale;
-                                _startOffset = transform.offset;
-                                _startFocal = details.localFocalPoint;
-                                _panAnchorFocal = details.localFocalPoint;
-                                _gestureUsedMultiTouch =
-                                    details.pointerCount >= 2;
-                                _scaleUnlocked = false;
-                                _panUnlocked = false;
-                                if (_gestureUsedMultiTouch ||
-                                    _startScale > 1.01) {
-                                  setState(() => _isInteracting = true);
-                                  widget.onInteractionSnapChanged?.call(
-                                    true,
-                                    _snappedX,
-                                    _snappedY,
-                                  );
-                                }
-                              }
-                              ..onUpdate = (details) {
-                                if (details.pointerCount >= 2) {
-                                  _gestureUsedMultiTouch = true;
-                                }
-                                // 绝对守卫：未放大态仅双指可驱动变换，单指 100% 不改写偏移与缩放
-                                if (!_gestureUsedMultiTouch &&
-                                    _startScale <= 1.005) {
-                                  return;
-                                }
-                                double effectiveGestureScale = 1.0;
-                                if (details.pointerCount >= 2) {
-                                  final double scaleDiff = details.scale - 1.0;
-                                  if (!_scaleUnlocked &&
-                                      scaleDiff.abs() >=
-                                          CollageSlotTransform
-                                              .pinchScaleDeadZone) {
-                                    _scaleUnlocked = true;
-                                  }
-                                  if (_scaleUnlocked) {
-                                    final double adjustedDiff = scaleDiff > 0
-                                        ? math.max(
-                                            0.0,
-                                            scaleDiff -
-                                                CollageSlotTransform
-                                                    .pinchScaleDeadZone,
-                                          )
-                                        : math.min(
-                                            0.0,
-                                            scaleDiff +
-                                                CollageSlotTransform
-                                                    .pinchScaleDeadZone,
-                                          );
-                                    effectiveGestureScale = 1.0 + adjustedDiff;
-                                  }
-                                }
-                                final double nextScale =
-                                    (_startScale * effectiveGestureScale).clamp(
-                                      CollageSlotTransform.minScale,
-                                      CollageSlotTransform.maxScale,
-                                    );
-                                final Offset nextMaxPx =
-                                    CollageSlotTransform.maxPanPixelsForSlot(
-                                      scale: nextScale,
-                                      slotSize: slotSize,
-                                    );
-                                Offset nextOffset = Offset.zero;
-                                bool nextSnappedX = false;
-                                bool nextSnappedY = false;
-
-                                if (nextMaxPx != Offset.zero) {
-                                  final double maxNormX =
-                                      nextMaxPx.dx / scaleFactor;
-                                  final double maxNormY =
-                                      nextMaxPx.dy / scaleFactor;
-                                  final Offset rawDelta =
-                                      details.localFocalPoint - _startFocal;
-                                  if (details.pointerCount >= 2) {
-                                    _panUnlocked = true;
-                                    _panAnchorFocal = _startFocal;
-                                  } else if (!_panUnlocked) {
-                                    if (rawDelta.distance >=
-                                        CollageSlotTransform
-                                            .singleFingerPanDeadZone) {
-                                      _panUnlocked = true;
-                                      _panAnchorFocal =
-                                          details.localFocalPoint;
-                                    }
-                                  }
-                                  final Offset effectiveDeltaNormalized =
-                                      _panUnlocked
-                                      ? (details.localFocalPoint -
-                                                _panAnchorFocal) /
-                                            scaleFactor
-                                      : Offset.zero;
-                                  final Offset rawOffset =
-                                      _startOffset + effectiveDeltaNormalized;
-                                  final snapped = widget.magneticGuidesEnabled
-                                      ? CollageSlotTransform.applyMagneticSnap(
-                                          rawOffset,
-                                          maxOffsetX: maxNormX,
-                                          maxOffsetY: maxNormY,
-                                        )
-                                      : (
-                                          offset: Offset(
-                                            rawOffset.dx.clamp(
-                                              -maxNormX,
-                                              maxNormX,
-                                            ),
-                                            rawOffset.dy.clamp(
-                                              -maxNormY,
-                                              maxNormY,
-                                            ),
-                                          ),
-                                          snappedX: false,
-                                          snappedY: false,
-                                        );
-                                  nextOffset = snapped.offset;
-                                  nextSnappedX = snapped.snappedX;
-                                  nextSnappedY = snapped.snappedY;
-                                }
-
-                                if ((nextSnappedX && !_snappedX) ||
-                                    (nextSnappedY && !_snappedY)) {
-                                  V3HapticsBridge.trigger('light_tap');
-                                }
-                                setState(() {
-                                  _isInteracting = true;
-                                  _snappedX = nextSnappedX;
-                                  _snappedY = nextSnappedY;
-                                });
-                                widget.onInteractionSnapChanged?.call(
-                                  true,
-                                  nextSnappedX,
-                                  nextSnappedY,
-                                );
-                                widget.onTransformChanged(
-                                  CollageSlotTransform(
-                                    scale: nextScale,
-                                    offset: nextOffset,
-                                  ),
-                                );
-                              }
-                              ..onEnd = (_) {
-                                final CollageSlotTransform cur =
-                                    widget.transform;
-                                final CollageSlotTransform settled =
-                                    CollageSlotTransform.resolveSettledTransform(
-                                      current: cur,
-                                      slotSize: slotSize,
-                                      scaleFactor: scaleFactor,
-                                      snapCenter: widget.magneticGuidesEnabled,
-                                    );
-                                setState(() {
-                                  _isInteracting = false;
-                                  _snappedX = false;
-                                  _snappedY = false;
-                                  _gestureUsedMultiTouch = false;
-                                  _scaleUnlocked = false;
-                                  _panUnlocked = false;
-                                });
-                                widget.onInteractionSnapChanged?.call(
-                                  false,
-                                  false,
-                                  false,
-                                );
-                                _triggerLightRebound(from: cur, to: settled);
-                              };
-                          },
                         ),
+                      ),
+                    if (!widget.exporting &&
+                        !(widget.tabletBboxEnabled && widget.isSelected) &&
+                        _isInteracting &&
+                        _snappedY)
+                      IgnorePointer(
+                        child: Center(
+                          child: Container(
+                            key: ValueKey<String>(
+                              'collage_snap_guide_h_${widget.slotIndex}',
+                            ),
+                            height: 0.9,
+                            color: theme.accent.withValues(alpha: 0.9),
+                          ),
+                        ),
+                      ),
+                  ],
+                ),
+              );
+
+              if (widget.exporting) {
+                return transformedContent;
+              }
+
+              return Listener(
+                behavior: HitTestBehavior.translucent,
+                onPointerDown: (event) {
+                  final bool wasMulti = _activePointers.length >= 2;
+                  _activePointers.add(event.pointer);
+                  if (!wasMulti && _activePointers.length >= 2 && mounted) {
+                    setState(() {});
+                  }
+                },
+                onPointerUp: (event) {
+                  final bool wasMulti = _activePointers.length >= 2;
+                  _activePointers.remove(event.pointer);
+                  if (wasMulti && _activePointers.length < 2 && mounted) {
+                    setState(() {});
+                  }
+                },
+                onPointerCancel: (event) {
+                  final bool wasMulti = _activePointers.length >= 2;
+                  _activePointers.remove(event.pointer);
+                  if (wasMulti && _activePointers.length < 2 && mounted) {
+                    setState(() {});
+                  }
+                },
+                child: DragTarget<int>(
+                  onWillAcceptWithDetails: (details) =>
+                      details.data != widget.slotIndex,
+                  onAcceptWithDetails: (details) =>
+                      widget.onSwapWithSlot(details.data),
+                  builder: (context, candidateData, rejectedData) {
+                    final bool isDropHovering = candidateData.isNotEmpty;
+                    return LongPressDraggable<int>(
+                      data: widget.slotIndex,
+                      delay: const Duration(milliseconds: 480),
+                      maxSimultaneousDrags: _activePointers.length >= 2 ? 0 : 1,
+                      onDragStarted: () {
+                        V3HapticsBridge.trigger('light_tap');
+                      },
+                      feedback: Material(
+                        type: MaterialType.transparency,
+                        child: Opacity(
+                          opacity: 0.88,
+                          child: Container(
+                            width: 96,
+                            height: 96,
+                            decoration: BoxDecoration(
+                              borderRadius: BorderRadius.circular(12),
+                              border: Border.all(
+                                color: theme.accent,
+                                width: 1.8,
+                              ),
+                              boxShadow: theme.opticalCardShadows(
+                                elevation: 1.4,
+                              ),
+                            ),
+                            clipBehavior: Clip.antiAlias,
+                            child: cachedImage,
+                          ),
+                        ),
+                      ),
+                      childWhenDragging: Opacity(
+                        opacity: 0.42,
+                        child: transformedContent,
+                      ),
+                      child: RawGestureDetector(
+                        behavior: HitTestBehavior.opaque,
+                        gestures: <Type, GestureRecognizerFactory>{
+                          if (widget.tabletBboxEnabled)
+                            TapGestureRecognizer:
+                                GestureRecognizerFactoryWithHandlers<
+                                  TapGestureRecognizer
+                                >(
+                                  () => TapGestureRecognizer(debugOwner: this),
+                                  (instance) {
+                                    instance.onTap = () => _handleTabletSlotTap(
+                                      widget.transformListenable.value,
+                                    );
+                                  },
+                                )
+                          else
+                            DoubleTapGestureRecognizer:
+                                GestureRecognizerFactoryWithHandlers<
+                                  DoubleTapGestureRecognizer
+                                >(
+                                  () => DoubleTapGestureRecognizer(
+                                    debugOwner: this,
+                                  ),
+                                  (instance) {
+                                    instance.onDoubleTap = () {
+                                      final curTransform =
+                                          widget.transformListenable.value;
+                                      if (!curTransform.isIdentity) {
+                                        V3HapticsBridge.trigger('light_tap');
+                                        _triggerLightRebound(
+                                          from: curTransform,
+                                          to: CollageSlotTransform.identity,
+                                        );
+                                      }
+                                    };
+                                  },
+                                ),
+                          _CollageSlotScaleGestureRecognizer:
+                              GestureRecognizerFactoryWithHandlers<
+                                _CollageSlotScaleGestureRecognizer
+                              >(
+                                () => _CollageSlotScaleGestureRecognizer(
+                                  debugOwner: this,
+                                ),
+                                (instance) {
+                                  instance
+                                    ..allowSingleFingerPan =
+                                        transform.scale > 1.01
+                                    ..onStart = (details) {
+                                      _reboundCtrl.stop();
+                                      final curTransform =
+                                          widget.transformListenable.value;
+                                      _startScale = curTransform.scale;
+                                      _startOffset = curTransform.offset;
+                                      _startFocal = details.localFocalPoint;
+                                      _panAnchorFocal = details.localFocalPoint;
+                                      _gestureUsedMultiTouch =
+                                          details.pointerCount >= 2;
+                                      _scaleUnlocked = false;
+                                      _panUnlocked = false;
+                                      if (_gestureUsedMultiTouch ||
+                                          _startScale > 1.01) {
+                                        if (!_isInteracting) {
+                                          setState(() => _isInteracting = true);
+                                        }
+                                        widget.onInteractionSnapChanged?.call(
+                                          true,
+                                          _snappedX,
+                                          _snappedY,
+                                        );
+                                      }
+                                    }
+                                    ..onUpdate = (details) {
+                                      if (details.pointerCount >= 2) {
+                                        _gestureUsedMultiTouch = true;
+                                      }
+                                      // 绝对守卫：未放大态仅双指可驱动变换，单指 100% 不改写偏移与缩放
+                                      if (!_gestureUsedMultiTouch &&
+                                          _startScale <= 1.005) {
+                                        return;
+                                      }
+                                      double effectiveGestureScale = 1.0;
+                                      if (details.pointerCount >= 2) {
+                                        final double scaleDiff =
+                                            details.scale - 1.0;
+                                        if (!_scaleUnlocked &&
+                                            scaleDiff.abs() >=
+                                                CollageSlotTransform
+                                                    .pinchScaleDeadZone) {
+                                          _scaleUnlocked = true;
+                                        }
+                                        if (_scaleUnlocked) {
+                                          final double adjustedDiff =
+                                              scaleDiff > 0
+                                              ? math.max(
+                                                  0.0,
+                                                  scaleDiff -
+                                                      CollageSlotTransform
+                                                          .pinchScaleDeadZone,
+                                                )
+                                              : math.min(
+                                                  0.0,
+                                                  scaleDiff +
+                                                      CollageSlotTransform
+                                                          .pinchScaleDeadZone,
+                                                );
+                                          effectiveGestureScale =
+                                              1.0 + adjustedDiff;
+                                        }
+                                      }
+                                      final double nextScale =
+                                          (_startScale * effectiveGestureScale)
+                                              .clamp(
+                                                CollageSlotTransform.minScale,
+                                                CollageSlotTransform.maxScale,
+                                              );
+                                      final Offset nextMaxPx =
+                                          CollageSlotTransform.maxPanPixelsForSlot(
+                                            scale: nextScale,
+                                            slotSize: slotSize,
+                                          );
+                                      Offset nextOffset = Offset.zero;
+                                      bool nextSnappedX = false;
+                                      bool nextSnappedY = false;
+
+                                      if (nextMaxPx != Offset.zero) {
+                                        final double maxNormX =
+                                            nextMaxPx.dx / scaleFactor;
+                                        final double maxNormY =
+                                            nextMaxPx.dy / scaleFactor;
+                                        final Offset rawDelta =
+                                            details.localFocalPoint -
+                                            _startFocal;
+                                        if (details.pointerCount >= 2) {
+                                          _panUnlocked = true;
+                                          _panAnchorFocal = _startFocal;
+                                        } else if (!_panUnlocked) {
+                                          if (rawDelta.distance >=
+                                              CollageSlotTransform
+                                                  .singleFingerPanDeadZone) {
+                                            _panUnlocked = true;
+                                            _panAnchorFocal =
+                                                details.localFocalPoint;
+                                          }
+                                        }
+                                        final Offset effectiveDeltaNormalized =
+                                            _panUnlocked
+                                            ? (details.localFocalPoint -
+                                                      _panAnchorFocal) /
+                                                  scaleFactor
+                                            : Offset.zero;
+                                        final Offset rawOffset =
+                                            _startOffset +
+                                            effectiveDeltaNormalized;
+                                        final snapped =
+                                            widget.magneticGuidesEnabled
+                                            ? CollageSlotTransform.applyMagneticSnap(
+                                                rawOffset,
+                                                maxOffsetX: maxNormX,
+                                                maxOffsetY: maxNormY,
+                                              )
+                                            : (
+                                                offset: Offset(
+                                                  rawOffset.dx.clamp(
+                                                    -maxNormX,
+                                                    maxNormX,
+                                                  ),
+                                                  rawOffset.dy.clamp(
+                                                    -maxNormY,
+                                                    maxNormY,
+                                                  ),
+                                                ),
+                                                snappedX: false,
+                                                snappedY: false,
+                                              );
+                                        nextOffset = snapped.offset;
+                                        nextSnappedX = snapped.snappedX;
+                                        nextSnappedY = snapped.snappedY;
+                                      }
+
+                                      if ((nextSnappedX && !_snappedX) ||
+                                          (nextSnappedY && !_snappedY)) {
+                                        V3HapticsBridge.trigger('light_tap');
+                                      }
+                                      if (!_isInteracting ||
+                                          _snappedX != nextSnappedX ||
+                                          _snappedY != nextSnappedY) {
+                                        setState(() {
+                                          _isInteracting = true;
+                                          _snappedX = nextSnappedX;
+                                          _snappedY = nextSnappedY;
+                                        });
+                                      }
+                                      widget.onInteractionSnapChanged?.call(
+                                        true,
+                                        nextSnappedX,
+                                        nextSnappedY,
+                                      );
+                                      widget.onTransformChanged(
+                                        CollageSlotTransform(
+                                          scale: nextScale,
+                                          offset: nextOffset,
+                                        ),
+                                      );
+                                    }
+                                    ..onEnd = (_) {
+                                      final CollageSlotTransform cur =
+                                          widget.transformListenable.value;
+                                      final CollageSlotTransform settled =
+                                          CollageSlotTransform.resolveSettledTransform(
+                                            current: cur,
+                                            slotSize: slotSize,
+                                            scaleFactor: scaleFactor,
+                                            snapCenter:
+                                                widget.magneticGuidesEnabled,
+                                          );
+                                      _gestureUsedMultiTouch = false;
+                                      _scaleUnlocked = false;
+                                      _panUnlocked = false;
+                                      if (_isInteracting ||
+                                          _snappedX ||
+                                          _snappedY) {
+                                        setState(() {
+                                          _isInteracting = false;
+                                          _snappedX = false;
+                                          _snappedY = false;
+                                        });
+                                      }
+                                      widget.onInteractionSnapChanged?.call(
+                                        false,
+                                        false,
+                                        false,
+                                      );
+                                      _triggerLightRebound(
+                                        from: cur,
+                                        to: settled,
+                                      );
+                                    };
+                                },
+                              ),
+                        },
+                        child: AnimatedContainer(
+                          duration: AppMotion.reduceMotionOf(context)
+                              ? Duration.zero
+                              : AppMotion.quickSwitch,
+                          curve: AppMotion.switchCurve,
+                          decoration: BoxDecoration(
+                            borderRadius: BorderRadius.circular(widget.radius),
+                            border: isDropHovering
+                                ? Border.all(color: theme.accent, width: 2.0)
+                                : null,
+                          ),
+                          child: transformedContent,
+                        ),
+                      ),
+                    );
                   },
-                  child: AnimatedContainer(
-                    duration: AppMotion.reduceMotionOf(context)
-                        ? Duration.zero
-                        : AppMotion.quickSwitch,
-                    curve: AppMotion.switchCurve,
-                    decoration: BoxDecoration(
-                      borderRadius: BorderRadius.circular(widget.radius),
-                      border: isDropHovering
-                          ? Border.all(color: theme.accent, width: 2.0)
-                          : null,
-                    ),
-                    child: transformedContent,
-                  ),
                 ),
               );
             },
-          ),
-        );
-      },
+          );
+        },
+      ),
     );
   }
 }
 
 /// 拼图分格专属缩放手势识别器：
-/// - 未放大态（[allowSingleFingerPan] 为 `false`）单指移动 > 4dp 时立刻退出手势竞技场，
-///   100% 礼让外层 `SingleChildScrollView` 滚动，彻底消灭误触拉偏；
-/// - 双指落下（`pointerCount >= 2`）立即全权接管等比缩放与微调。
+/// - 未放大态（[allowSingleFingerPan] 为 `false`）单指移动超 `kTouchSlop`（18dp）时退出手势竞技场，
+///   礼让外层 `SingleChildScrollView` 滚动，同时留足真机两指触屏时间差容错；
+/// - 双指落下（`pointerCount >= 2`）立即 `accept` 锁定竞技场接管等比缩放与微调。
 class _CollageSlotScaleGestureRecognizer extends ScaleGestureRecognizer {
   _CollageSlotScaleGestureRecognizer({super.debugOwner});
 
@@ -4202,10 +4654,11 @@ class _CollageSlotScaleGestureRecognizer extends ScaleGestureRecognizer {
   @override
   void addAllowedPointer(PointerDownEvent event) {
     _pointerDownPositions[event.pointer] = event.position;
+    super.addAllowedPointer(event);
     if (_pointerDownPositions.length >= 2) {
       _rejectedSingleFinger = false;
+      resolve(GestureDisposition.accepted);
     }
-    super.addAllowedPointer(event);
   }
 
   @override
@@ -4215,7 +4668,7 @@ class _CollageSlotScaleGestureRecognizer extends ScaleGestureRecognizer {
         !_rejectedSingleFinger &&
         _pointerDownPositions.length == 1) {
       final Offset? origin = _pointerDownPositions[event.pointer];
-      if (origin != null && (event.position - origin).distance > 4.0) {
+      if (origin != null && (event.position - origin).distance > kTouchSlop) {
         _rejectedSingleFinger = true;
         resolve(GestureDisposition.rejected);
         stopTrackingPointer(event.pointer);

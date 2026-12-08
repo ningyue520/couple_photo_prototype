@@ -2,12 +2,12 @@ import 'dart:async';
 import 'dart:convert';
 import 'dart:math' as math;
 import 'dart:typed_data';
-import 'dart:ui' show ImageFilter;
 
 import 'package:material_ui/material_ui.dart';
 
 import '../models/album_model.dart';
 import '../models/couple_space_model.dart';
+import '../models/text_highlight_span.dart';
 import '../models/time_capsule_model.dart';
 import '../models/voice_note_model.dart';
 import '../pages/couple_co_manage_center_page.dart';
@@ -34,6 +34,7 @@ class CouplePostcardExchangePanel extends StatefulWidget {
     required this.store,
     required this.theme,
     required this.photoId,
+    this.albumId,
     this.onPlayVoiceEntry,
     this.onStopVoice,
     this.onRecordVoice,
@@ -46,11 +47,13 @@ class CouplePostcardExchangePanel extends StatefulWidget {
     this.embeddedSpreadMode = false,
     this.isPanelVisible = true,
     this.highlightScopeController,
+    this.inputBarZoneKey,
   });
 
   final CoupleSpaceStore store;
   final AdaptivePhotoTheme theme;
   final String photoId;
+  final String? albumId;
   final Future<void> Function(ExchangeDiaryEntry entry)? onPlayVoiceEntry;
   final VoidCallback? onStopVoice;
   final Future<void> Function()? onRecordVoice;
@@ -63,6 +66,7 @@ class CouplePostcardExchangePanel extends StatefulWidget {
   final bool embeddedSpreadMode;
   final bool isPanelVisible;
   final MorandiHighlightScopeController? highlightScopeController;
+  final GlobalKey? inputBarZoneKey;
 
   @override
   State<CouplePostcardExchangePanel> createState() =>
@@ -79,6 +83,10 @@ class _CouplePostcardExchangePanelState
   final FocusNode _diaryFocusNode = FocusNode();
   MorandiHighlightScopeController? _ownedHighlightScope;
   final Set<String> _ackingEntryIds = <String>{};
+  final Map<String, List<TextHighlightSpan>> _pendingHighlightsByEntry =
+      <String, List<TextHighlightSpan>>{};
+  final Set<String> _savingHighlightEntryIds = <String>{};
+  final Map<String, int> _highlightRollbackRev = <String, int>{};
   String? _playingEntryId;
   bool _continuousPlaying = false;
   bool _sendingDiary = false;
@@ -123,13 +131,24 @@ class _CouplePostcardExchangePanelState
       }
       _diaryCtrl.clear();
       _ackingEntryIds.clear();
+      _pendingHighlightsByEntry.clear();
+      _savingHighlightEntryIds.clear();
+      _highlightRollbackRev.clear();
       _legacyExpanded = false;
       _visibleDiaryLimit = _diaryPageSize;
       _highlightScope.resetForScope();
-    } else if (oldWidget.isPanelVisible && !widget.isPanelVisible) {
+    } else if ((oldWidget.isPanelVisible && !widget.isPanelVisible) ||
+        !_canEditDiaryHighlights) {
       _highlightScope.clearFocus();
     }
   }
+
+  bool get _canEditDiaryHighlights =>
+      widget.store.isPaired &&
+      widget.store.isPhotoDeliverableToPartner(
+        photoId: widget.photoId,
+        albumId: widget.albumId,
+      );
 
   @override
   void dispose() {
@@ -162,6 +181,7 @@ class _CouplePostcardExchangePanelState
 
   Future<void> _sendDiaryText() async {
     if (_sendingDiary) return;
+    _highlightScope.clearFocus();
     final text = _diaryCtrl.text.trim();
     if (text.isEmpty) {
       GlassToast.show(
@@ -177,6 +197,7 @@ class _CouplePostcardExchangePanelState
     try {
       await widget.store.appendExchangeDiary(
         photoId: widget.photoId,
+        albumId: widget.albumId,
         text: text,
       );
       if (!mounted) return;
@@ -212,6 +233,7 @@ class _CouplePostcardExchangePanelState
 
   Future<void> _handleAddVoiceEntry() async {
     if (_recordingActionBusy) return;
+    _highlightScope.clearFocus();
     setState(() => _recordingActionBusy = true);
     unawaited(HapticsService.instance.trigger(HapticCue.magneticSnap));
     try {
@@ -232,6 +254,7 @@ class _CouplePostcardExchangePanelState
       final now = DateTime.now().millisecondsSinceEpoch;
       await widget.store.appendExchangeDiary(
         photoId: widget.photoId,
+        albumId: widget.albumId,
         text: '留下一段轻声悄悄话',
         voiceBlobHash: 'voice_blob_${now.toRadixString(16)}',
         voiceDurationMs: 8000,
@@ -280,6 +303,7 @@ class _CouplePostcardExchangePanelState
 
   Future<void> _handleAckReadEntry(ExchangeDiaryEntry entry) async {
     if (_ackingEntryIds.contains(entry.entryId)) return;
+    _highlightScope.clearFocus();
     setState(() => _ackingEntryIds.add(entry.entryId));
     unawaited(HapticsService.instance.trigger(HapticCue.lightTap));
     try {
@@ -325,10 +349,122 @@ class _CouplePostcardExchangePanelState
     }
   }
 
+  Future<void> _handleDiaryHighlightsChanged(
+    String entryId,
+    List<TextHighlightSpan> nextSpans,
+  ) async {
+    if (!widget.store.isPaired) {
+      _rollbackDiaryHighlightUi(
+        entryId,
+        notice: '当前处于未配对只读态，无法修改双人高亮',
+      );
+      return;
+    }
+    if (!widget.store.isPhotoDeliverableToPartner(
+      photoId: widget.photoId,
+      albumId: widget.albumId,
+    )) {
+      _rollbackDiaryHighlightUi(
+        entryId,
+        notice: '当前照片处于私享或未揭晓隔离态，无法同步双人高亮',
+      );
+      return;
+    }
+    final String capturedPhotoId = widget.photoId;
+    final String? capturedAlbumId = widget.albumId;
+    _pendingHighlightsByEntry[entryId] = List<TextHighlightSpan>.unmodifiable(
+      nextSpans,
+    );
+    if (_savingHighlightEntryIds.contains(entryId)) return;
+    _savingHighlightEntryIds.add(entryId);
+    try {
+      while (_pendingHighlightsByEntry.containsKey(entryId)) {
+        final List<TextHighlightSpan> spansToSave =
+            _pendingHighlightsByEntry.remove(entryId)!;
+        if (!mounted || widget.photoId != capturedPhotoId) break;
+        try {
+          final op = await widget.store.updateExchangeDiaryHighlights(
+            photoId: capturedPhotoId,
+            entryId: entryId,
+            highlights: spansToSave,
+            albumId: capturedAlbumId,
+          );
+          if (!mounted || widget.photoId != capturedPhotoId) break;
+          if (op == null && !_pendingHighlightsByEntry.containsKey(entryId)) {
+            final latest = widget.store.mergeEngine.diaryEntryById(entryId);
+            final latestSpans =
+                latest?.highlights ?? const <TextHighlightSpan>[];
+            final bool diverged =
+                latest == null ||
+                !_highlightListsEqual(latestSpans, spansToSave);
+            if (diverged) {
+              _rollbackDiaryHighlightUi(
+                entryId,
+                notice: '高亮未同步（可能已解绑、受隔离保护或内容已更新），已恢复最新状态',
+              );
+            }
+          }
+        } on SyncSecurityViolationException {
+          _pendingHighlightsByEntry.remove(entryId);
+          if (mounted && widget.photoId == capturedPhotoId) {
+            _rollbackDiaryHighlightUi(
+              entryId,
+              notice: '高亮标记安全校验未通过，已恢复原状',
+              icon: Icons.shield_outlined,
+            );
+          }
+          break;
+        } catch (_) {
+          _pendingHighlightsByEntry.remove(entryId);
+          if (mounted && widget.photoId == capturedPhotoId) {
+            _rollbackDiaryHighlightUi(
+              entryId,
+              notice: '高亮同步暂未成功，已恢复原状，请稍后重试',
+              icon: Icons.error_outline_rounded,
+            );
+          }
+          break;
+        }
+      }
+    } finally {
+      _savingHighlightEntryIds.remove(entryId);
+    }
+  }
+
+  static bool _highlightListsEqual(
+    List<TextHighlightSpan> a,
+    List<TextHighlightSpan> b,
+  ) {
+    if (a.length != b.length) return false;
+    for (var i = 0; i < a.length; i++) {
+      if (a[i].start != b[i].start ||
+          a[i].end != b[i].end ||
+          a[i].colorId != b[i].colorId) {
+        return false;
+      }
+    }
+    return true;
+  }
+
+  void _rollbackDiaryHighlightUi(
+    String entryId, {
+    required String notice,
+    IconData icon = Icons.info_outline_rounded,
+  }) {
+    if (!mounted) return;
+    _highlightScope.clearFocus();
+    setState(() {
+      _highlightRollbackRev[entryId] =
+          (_highlightRollbackRev[entryId] ?? 0) + 1;
+    });
+    GlassToast.show(context, notice, theme: widget.theme, icon: icon);
+  }
+
   Future<void> _playVoiceEntry(
     ExchangeDiaryEntry entry, {
     List<ExchangeDiaryEntry>? playlist,
   }) async {
+    _highlightScope.clearFocus();
     _playbackTimer?.cancel();
     _playbackTimer = null;
 
@@ -445,11 +581,11 @@ class _CouplePostcardExchangePanelState
           crossAxisAlignment: CrossAxisAlignment.stretch,
           mainAxisSize: MainAxisSize.min,
           children: <Widget>[
-              Row(
-                crossAxisAlignment: CrossAxisAlignment.center,
-                children: <Widget>[
-                  Expanded(
-                    child: Column(
+              MediaQuery.withClampedTextScaling(
+                maxScaleFactor: 1.25,
+                child: LayoutBuilder(
+                  builder: (headerCtx, headerConstraints) {
+                    final Widget titleColumn = Column(
                       crossAxisAlignment: CrossAxisAlignment.start,
                       children: <Widget>[
                         Text(
@@ -471,88 +607,123 @@ class _CouplePostcardExchangePanelState
                           ),
                         ),
                       ],
-                    ),
-                  ),
-                  MorandiHighlightDoneButton(
-                    controller: _highlightScope,
-                    theme: widget.theme,
-                  ),
-                  if (voiceEntries.isNotEmpty) ...<Widget>[
-                    const SizedBox(width: 8),
-                    Semantics(
-                      button: true,
-                      label: _continuousPlaying
-                          ? '停止留声连播'
-                          : '连播全部 ${voiceEntries.length} 条语音留声',
-                      child: SpringPressable(
-                        key: const Key('postcard_voice_playlist_btn'),
-                        onTap: () {
-                          if (_continuousPlaying) {
-                            _stopActivePlayback();
-                          } else {
-                            unawaited(
-                              _playVoiceEntry(
-                                voiceEntries.first,
-                                playlist: voiceEntries,
-                              ),
-                            );
-                          }
-                        },
-                        borderRadius: 999,
-                        child: ConstrainedBox(
-                          constraints: const BoxConstraints(
-                            minWidth: 44,
-                            minHeight: 44,
-                          ),
-                          child: Center(
-                            child: Container(
-                              padding: const EdgeInsets.symmetric(
-                                horizontal: 11,
-                                vertical: 8,
-                              ),
-                              decoration: BoxDecoration(
-                                color: _continuousPlaying
-                                    ? widget.theme.controlActiveBg
-                                    : widget.theme.accentSoft,
-                                borderRadius: BorderRadius.circular(999),
-                              ),
-                              child: Row(
-                                mainAxisSize: MainAxisSize.min,
-                                children: <Widget>[
-                                  Icon(
-                                    _continuousPlaying
-                                        ? Icons.stop_rounded
-                                        : Icons.play_arrow_rounded,
-                                    size: 14,
-                                    color: _continuousPlaying
-                                        ? widget.theme.controlActiveFg
-                                        : widget.theme.accent,
-                                  ),
-                                  const SizedBox(width: 4),
-                                  Text(
-                                    _continuousPlaying
-                                        ? '停止连播'
-                                        : '留声连播(${voiceEntries.length})',
-                                    maxLines: 1,
-                                    overflow: TextOverflow.ellipsis,
-                                    style:
-                                        ThemeTypography.editorialCaptionStyle(
+                    );
+
+                    final Widget actionsGroup = Wrap(
+                      spacing: 6,
+                      runSpacing: 4,
+                      alignment: WrapAlignment.end,
+                      crossAxisAlignment: WrapCrossAlignment.center,
+                      children: <Widget>[
+                        MorandiHighlightDoneButton(
+                          controller: _highlightScope,
+                          theme: widget.theme,
+                        ),
+                        if (voiceEntries.isNotEmpty)
+                          Semantics(
+                            button: true,
+                            excludeSemantics: true,
+                            label: _continuousPlaying
+                                ? '停止留声连播'
+                                : '连播全部 ${voiceEntries.length} 条语音留声',
+                            child: SpringPressable(
+                              key: const Key('postcard_voice_playlist_btn'),
+                              onTap: () {
+                                _highlightScope.clearFocus();
+                                if (_continuousPlaying) {
+                                  _stopActivePlayback();
+                                } else {
+                                  unawaited(
+                                    _playVoiceEntry(
+                                      voiceEntries.first,
+                                      playlist: voiceEntries,
+                                    ),
+                                  );
+                                }
+                              },
+                              borderRadius: 999,
+                              child: ConstrainedBox(
+                                constraints: const BoxConstraints(
+                                  minWidth: 44,
+                                  minHeight: 44,
+                                ),
+                                child: Center(
+                                  widthFactor: 1.0,
+                                  child: Container(
+                                    padding: const EdgeInsets.symmetric(
+                                      horizontal: 11,
+                                      vertical: 8,
+                                    ),
+                                    decoration: BoxDecoration(
+                                      color: _continuousPlaying
+                                          ? widget.theme.controlActiveBg
+                                          : widget.theme.accentSoft,
+                                      borderRadius: BorderRadius.circular(999),
+                                    ),
+                                    child: Row(
+                                      mainAxisSize: MainAxisSize.min,
+                                      children: <Widget>[
+                                        Icon(
+                                          _continuousPlaying
+                                              ? Icons.stop_rounded
+                                              : Icons.play_arrow_rounded,
+                                          size: 14,
                                           color: _continuousPlaying
                                               ? widget.theme.controlActiveFg
                                               : widget.theme.accent,
-                                          fontSize: 11.4,
-                                          fontWeight: FontWeight.w600,
                                         ),
+                                        const SizedBox(width: 4),
+                                        Text(
+                                          _continuousPlaying
+                                              ? '停止连播'
+                                              : '留声连播(${voiceEntries.length})',
+                                          maxLines: 1,
+                                          overflow: TextOverflow.ellipsis,
+                                          style:
+                                              ThemeTypography.editorialCaptionStyle(
+                                                color: _continuousPlaying
+                                                    ? widget
+                                                          .theme
+                                                          .controlActiveFg
+                                                    : widget.theme.accent,
+                                                fontSize: 11.4,
+                                                fontWeight: FontWeight.w600,
+                                              ),
+                                        ),
+                                      ],
+                                    ),
                                   ),
-                                ],
+                                ),
                               ),
                             ),
                           ),
-                        ),
-                      ),
-                    ),
-                  ],
-                ],
+                      ],
+                    );
+
+                    final bool stackHeader = headerConstraints.maxWidth < 310;
+                    if (stackHeader) {
+                      return Column(
+                        crossAxisAlignment: CrossAxisAlignment.stretch,
+                        children: <Widget>[
+                          titleColumn,
+                          const SizedBox(height: 6),
+                          Align(
+                            alignment: Alignment.centerRight,
+                            child: actionsGroup,
+                          ),
+                        ],
+                      );
+                    }
+                    return Row(
+                      crossAxisAlignment: CrossAxisAlignment.center,
+                      children: <Widget>[
+                        Expanded(child: titleColumn),
+                        const SizedBox(width: 6),
+                        actionsGroup,
+                      ],
+                    );
+                  },
+                ),
               ),
               const SizedBox(height: 12),
               if (widget.legacyWhispers.isNotEmpty ||
@@ -584,10 +755,12 @@ class _CouplePostcardExchangePanelState
                     if (hiddenEarlierCount > 0) ...<Widget>[
                       Semantics(
                         button: true,
+                        excludeSemantics: true,
                         label: '展开更早 $hiddenEarlierCount 条交换日记',
                         child: SpringPressable(
                           key: const Key('postcard_diary_load_earlier_btn'),
                           onTap: () {
+                            _highlightScope.clearFocus();
                             unawaited(
                               HapticsService.instance.trigger(
                                 HapticCue.lightTap,
@@ -599,7 +772,7 @@ class _CouplePostcardExchangePanelState
                           },
                           borderRadius: 12,
                           child: Container(
-                            constraints: const BoxConstraints(minHeight: 40),
+                            constraints: const BoxConstraints(minHeight: 44),
                             alignment: Alignment.center,
                             padding: const EdgeInsets.symmetric(
                               horizontal: 12,
@@ -682,6 +855,7 @@ class _CouplePostcardExchangePanelState
               ],
               const SizedBox(height: 8),
               Row(
+                key: widget.inputBarZoneKey,
                 crossAxisAlignment: CrossAxisAlignment.center,
                 children: <Widget>[
                   Expanded(
@@ -735,6 +909,7 @@ class _CouplePostcardExchangePanelState
                   const SizedBox(width: 8),
                   Semantics(
                     button: true,
+                    excludeSemantics: true,
                     enabled: !_recordingActionBusy,
                     label: widget.isRecordingVoice ? '停止并保存语音留声' : '录制语音留声',
                     child: SpringPressable(
@@ -776,6 +951,7 @@ class _CouplePostcardExchangePanelState
                   const SizedBox(width: 6),
                   Semantics(
                     button: true,
+                    excludeSemantics: true,
                     enabled: !_sendingDiary,
                     label: '发送交换日记',
                     child: SpringPressable(
@@ -966,12 +1142,14 @@ class _CouplePostcardExchangePanelState
               const SizedBox(height: 6),
               Semantics(
                 button: true,
+                excludeSemantics: true,
                 label: _legacyExpanded
                     ? '收起配对前单人记忆'
                     : '展开全部 $totalWhispers 条配对前单人记忆',
                 child: SpringPressable(
                   key: const Key('postcard_legacy_toggle_expand_btn'),
                   onTap: () {
+                    _highlightScope.clearFocus();
                     unawaited(
                       HapticsService.instance.trigger(HapticCue.lightTap),
                     );
@@ -1179,6 +1357,7 @@ class _CouplePostcardExchangePanelState
               else
                 Semantics(
                   button: true,
+                  excludeSemantics: true,
                   enabled: !isAcking,
                   label: '轻印已阅',
                   child: SpringPressable(
@@ -1223,25 +1402,34 @@ class _CouplePostcardExchangePanelState
           ),
           if (entry.text.trim().isNotEmpty) ...<Widget>[
             const SizedBox(height: 6),
-            MorandiHighlightText(
-              key: ValueKey<String>('diary_highlight_text_${entry.entryId}'),
-              text: entry.text,
-              style: ThemeTypography.bodyStyle(
-                color: widget.theme.textPrimary,
-                fontSize: 13.6,
-              ),
-              theme: widget.theme,
-              highlights: entry.highlights,
-              scopeController: _highlightScope,
-              itemId: 'diary_${entry.entryId}',
-              interactive: true,
-              onHighlightsChanged: (nextSpans) {
-                unawaited(
-                  widget.store.updateExchangeDiaryHighlights(
-                    photoId: widget.photoId,
-                    entryId: entry.entryId,
-                    highlights: nextSpans,
+            Builder(
+              builder: (context) {
+                final int rollbackRev = _highlightRollbackRev[entry.entryId] ?? 0;
+                final bool canEditHighlight = _canEditDiaryHighlights;
+                return MorandiHighlightText(
+                  key: ValueKey<String>(
+                    rollbackRev == 0
+                        ? 'diary_highlight_text_${entry.entryId}'
+                        : 'diary_highlight_text_${entry.entryId}_r$rollbackRev',
                   ),
+                  text: entry.text,
+                  style: ThemeTypography.bodyStyle(
+                    color: widget.theme.textPrimary,
+                    fontSize: 13.6,
+                  ),
+                  theme: widget.theme,
+                  highlights: entry.highlights,
+                  scopeController: _highlightScope,
+                  itemId: 'diary_${entry.entryId}',
+                  interactive: canEditHighlight,
+                  onHighlightsChanged: canEditHighlight
+                      ? (nextSpans) => unawaited(
+                            _handleDiaryHighlightsChanged(
+                              entry.entryId,
+                              nextSpans,
+                            ),
+                          )
+                      : null,
                 );
               },
             ),
@@ -1630,7 +1818,7 @@ class _DualFavoriteHeartButtonState extends State<DualFavoriteHeartButton> {
 /// 呼出 V11.5 极简相册共享与协作卡（打开即平铺 3 张大白话模式卡、点选即生效、零工程黑话）。
 ///
 /// - 手机竖屏：居中精致浮卡（外圆角 `28dp`，左右留白 `16dp`，`SingleChildScrollView` 防极窄大字溢出）；
-/// - 平板横/竖屏：居中 `440dp` 限宽精装浮窗，背景轻度虚化柔暗；
+/// - 平板横/竖屏：居中 `440dp` 限宽精装浮窗，背景静态半透明柔罩轻暗；
 /// - 完整适配 6 套 `GalleryThemePack` 深浅主题与 `AppMotion.reduceMotionOf(context)`。
 Future<void> showAlbumCollabModeSheet(
   BuildContext context, {
@@ -1764,25 +1952,25 @@ class _AlbumCollabCardTransitionState extends State<_AlbumCollabCardTransition> 
 
   @override
   Widget build(BuildContext context) {
-    final double targetBlurSigma = AppWindowSpec.of(context).isTabletDevice
-        ? 6.5
-        : 4.5;
     return Stack(
       children: <Widget>[
+        // 静态半透明暖黑柔罩配合 FadeTransition，消除入场期逐帧全屏实时模糊卷积开销
         Positioned.fill(
           child: IgnorePointer(
-            child: AnimatedBuilder(
-              animation: _curved,
-              builder: (ctx, _) {
-                final double sigma = targetBlurSigma * _curved.value;
-                if (sigma <= 0.05) {
-                  return const SizedBox.shrink();
-                }
-                return BackdropFilter(
-                  filter: ImageFilter.blur(sigmaX: sigma, sigmaY: sigma),
-                  child: const SizedBox.expand(),
-                );
-              },
+            child: FadeTransition(
+              opacity: _curved,
+              child: const DecoratedBox(
+                decoration: BoxDecoration(
+                  gradient: RadialGradient(
+                    center: Alignment.center,
+                    radius: 1.05,
+                    colors: <Color>[
+                      Color(0x16161412),
+                      Color(0x4412100E),
+                    ],
+                  ),
+                ),
+              ),
             ),
           ),
         ),
@@ -2422,18 +2610,20 @@ class _AlbumCollabModeSheetContentState
                 activeTheme.cardSurfaceBg,
               );
         final Color meAvatarBg = activeTheme.isLight
-            ? const Color(0xFF8C6B5A)
+            ? activeTheme.controlActiveBg
             : activeTheme.accent.withValues(alpha: 0.30);
         final Color meAvatarFg = activeTheme.isLight
-            ? Colors.white
+            ? activeTheme.controlActiveFg
             : activeTheme.textPrimary;
         final Color partnerAvatarBg = isPaired
             ? (activeTheme.isLight
-                  ? const Color(0xFFC7AFB2)
+                  ? activeTheme.accent
                   : activeTheme.roseInk.withValues(alpha: 0.28))
             : pillSurface;
         final Color partnerAvatarFg = isPaired
-            ? (activeTheme.isLight ? Colors.white : activeTheme.textPrimary)
+            ? (activeTheme.isLight
+                  ? activeTheme.onAccent
+                  : activeTheme.textPrimary)
             : activeTheme.textSecondary;
         final bool isLiveSync = widget.store.hasLiveConnectedPeer;
         final Color syncAvatarBg = isLiveSync

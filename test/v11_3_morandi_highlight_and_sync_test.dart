@@ -1,3 +1,4 @@
+import 'dart:convert';
 import 'dart:io';
 
 import 'package:couple_photo_prototype/data/love_bucket_list_catalog.dart';
@@ -10,13 +11,17 @@ import 'package:couple_photo_prototype/pages/love_bucket_list_page.dart';
 import 'package:couple_photo_prototype/pages/love_milestones_page.dart';
 import 'package:couple_photo_prototype/pages/photo_viewer_page.dart';
 import 'package:couple_photo_prototype/pages/viewer/viewer_postcard_back.dart';
+import 'package:couple_photo_prototype/pages/wax_envelope_unseal_page.dart';
 import 'package:couple_photo_prototype/services/album_library_store.dart';
 import 'package:couple_photo_prototype/services/memory_interaction_store.dart';
 import 'package:couple_photo_prototype/services/photo_palette_extractor.dart';
 import 'package:couple_photo_prototype/services/rituals_store.dart';
+import 'package:couple_photo_prototype/services/sync/couple_library_bridge.dart';
 import 'package:couple_photo_prototype/services/sync/couple_space_store.dart';
 import 'package:couple_photo_prototype/services/sync/couple_sync_merge_engine.dart';
 import 'package:couple_photo_prototype/services/sync/couple_sync_protocol.dart';
+import 'package:couple_photo_prototype/services/vault_service.dart';
+import 'package:couple_photo_prototype/services/vault_store.dart';
 import 'package:couple_photo_prototype/theme/app_theme.dart';
 import 'package:couple_photo_prototype/theme/gallery_theme_pack.dart';
 import 'package:couple_photo_prototype/widgets/couple_postcard_exchange_panel.dart';
@@ -451,7 +456,7 @@ void main() {
         presetSpans,
       );
 
-      // 3) RitualsStore 时光胶囊信高亮落盘 & 冷启恢复
+      // 3) RitualsStore 时光胶囊信未启封拦截（V113-P1-07）+ 启封后高亮落盘 & 冷启恢复
       final libStore = AlbumLibraryStore(
         extractPalette: _stubPalette,
         useDetailedStorage: false,
@@ -477,6 +482,21 @@ void main() {
           updatedAtMs: 2001,
         ),
       ];
+      // 未启封态严禁写入高亮，防止正文长度侧信道泄露与密文态高亮静默蒸发
+      final blockedWhileSealed = await rituals1.updateCapsuleHighlights(
+        createdCap.id,
+        capSpans,
+      );
+      expect(blockedWhileSealed, isFalse);
+      expect(rituals1.timeCapsuleById(createdCap.id)!.highlights, isEmpty);
+
+      // 正式启封后才允许写入莫兰迪高亮并原子落盘
+      final openedCap = await rituals1.openTimeCapsule(
+        createdCap.id,
+        libraryStore: libStore,
+      );
+      expect(openedCap, isNotNull);
+      expect(openedCap!.isOpened, isTrue);
       final ok = await rituals1.updateCapsuleHighlights(createdCap.id, capSpans);
       expect(ok, isTrue);
       rituals1.dispose();
@@ -613,6 +633,11 @@ void main() {
       expect(entryA.highlights[1].colorId, 'amber_wheat');
       expect(entryA.highlightsUpdatedAtMs, 3000);
       expect(entryB.highlightsUpdatedAtMs, 3000);
+      expect(
+        engineA.computeDeterministicDigest(),
+        engineB.computeDeterministicDigest(),
+        reason: '乱序与顺序到达后双端确定性 CRDT 指纹必须 100% 比特一致',
+      );
 
       // 检查点导出 & 导入完整恢复高亮与时钟防旧写回退
       final checkpoint = engineB.exportSnapshot();
@@ -684,8 +709,29 @@ void main() {
       expect(meEntry.highlights.length, 2);
       expect(meEntry.highlights[0].colorId, 'dried_rose');
       expect(meEntry.highlights[1].colorId, 'sea_salt_blue');
+      expect(
+        pair.me.mergeEngine.computeDeterministicDigest(),
+        pair.partner.mergeEngine.computeDeterministicDigest(),
+      );
 
-      // 单人未配对态：本地更新正常但 0 离线外联投递
+      // E2EE 密文零明文红队校验：中继观测到的全部信封绝不可含日记明文与色板明文
+      expect(pair.hub.observedEnvelopes, isNotEmpty);
+      for (final env in pair.hub.observedEnvelopes) {
+        expect(
+          SyncSecurityGuard.isEnvelopeOpaque(
+            env,
+            forbiddenPlaintexts: const <String>[
+              diaryText,
+              'dried_rose',
+              'sea_salt_blue',
+            ],
+          ),
+          isTrue,
+          reason: 'E2EE 信封外壳严禁泄露日记正文或高亮色板明文',
+        );
+      }
+
+      // 单人未配对态：本地更新正常但物理 0 字节外联、0 待发离线队列
       final solo = CoupleSpaceStore(
         initialMemberId: 'mem_solo',
         initialDeviceId: 'dev_solo',
@@ -705,6 +751,19 @@ void main() {
       );
       expect(solo.isPaired, isFalse);
       expect(solo.syncStatus, CoupleSyncStatus.soloOffline);
+      expect(solo.pendingOfflineOpCount, 0);
+      expect(solo.trafficAudit.totalBytesSent, 0);
+      expect(solo.trafficAudit.totalBytesReceived, 0);
+      expect(solo.trafficAudit.recentEntries, isEmpty);
+      expect(solo.trafficAudit.soloModeZeroByteGuaranteed, isTrue);
+      expect(
+        solo.mergeEngine.diaryEntryById('e_solo')!.highlights.length,
+        1,
+      );
+      expect(
+        solo.mergeEngine.diaryEntryById('e_solo')!.highlights.first.colorId,
+        'mist_pine',
+      );
     });
   });
 
@@ -2103,6 +2162,1095 @@ void main() {
         await tester.pump();
       }
       _assertNoErrors(errors, '胶囊信 ritualsStore/里程碑/首页/PopScope/重播/导出防回归');
+    });
+  });
+
+  group('7. Wave 3 后端红队回归（P0-02 隔离层 / P1-01 火漆与暗室 / P1-02 桥接镜像 / P1-03~08 CRDT 与防复活）', () {
+    test('V113-P0-02：私享与未揭晓惊喜盲盒出站 Fail-Closed 零外发 + 入站跨层越权与已吊销设备硬拦截', () async {
+      final pair = await _createPairedStores();
+      final libMe = AlbumLibraryStore(
+        extractPalette: _stubPalette,
+        useDetailedStorage: false,
+      );
+      final interMe = MemoryInteractionStore(useDetailedStorage: false);
+      await libMe.load();
+      await interMe.load();
+
+      final tempDir = Directory.systemTemp.createTempSync('v113_p0_02_');
+      final imgFile = File('${tempDir.path}${Platform.pathSeparator}p.png')
+        ..writeAsBytesSync(_kTinyPng, flush: true);
+
+      final personalAlbum = libMe.createAlbum(
+        title: '私享手记',
+        subtitle: '仅自己可见',
+        date: '2026.06',
+        initialPhotos: <PhotoItem>[
+          PhotoItem(
+            id: 'photo_personal_1',
+            assetPath: imgFile.path,
+            timeLabel: '10:00',
+            caption: '私享手记照片',
+            aspectHint: 'portrait',
+            location: '书房',
+          ),
+        ],
+      );
+      final surpriseAlbum = libMe.createAlbum(
+        title: '未揭晓惊喜盲盒',
+        subtitle: '待揭晓',
+        date: '2026.06',
+        initialPhotos: <PhotoItem>[
+          PhotoItem(
+            id: 'photo_surprise_1',
+            assetPath: imgFile.path,
+            timeLabel: '11:00',
+            caption: '盲盒照片',
+            aspectHint: 'portrait',
+            location: '秘密基地',
+          ),
+        ],
+      );
+      final sharedAlbum = libMe.createAlbum(
+        title: '共管相册',
+        subtitle: '双人可见',
+        date: '2026.06',
+        initialPhotos: <PhotoItem>[
+          PhotoItem(
+            id: 'photo_shared_1',
+            assetPath: imgFile.path,
+            timeLabel: '12:00',
+            caption: '共管照片',
+            aspectHint: 'portrait',
+            location: '海边',
+          ),
+        ],
+      );
+
+      final bridgeMe = CoupleLibraryBridge(
+        libraryStore: libMe,
+        coupleSpaceStore: pair.me,
+        interactionStore: interMe,
+      );
+      addTearDown(() {
+        bridgeMe.dispose();
+        libMe.dispose();
+        interMe.dispose();
+        pair.me.dispose();
+        pair.partner.dispose();
+        if (tempDir.existsSync()) {
+          tempDir.deleteSync(recursive: true);
+        }
+      });
+
+      await bridgeMe.setAlbumIsolation(
+        albumId: personalAlbum.albumId,
+        layer: SpaceIsolationLayer.personal,
+      );
+      await bridgeMe.setAlbumIsolation(
+        albumId: surpriseAlbum.albumId,
+        layer: SpaceIsolationLayer.surpriseDraft,
+        surpriseTeaserTitle: '未揭晓的秘密',
+      );
+      await bridgeMe.setAlbumIsolation(
+        albumId: sharedAlbum.albumId,
+        layer: SpaceIsolationLayer.shared,
+      );
+      await Future<void>.delayed(const Duration(milliseconds: 40));
+
+      final personalPhotoId = personalAlbum.photos.first.id;
+      final surprisePhotoId = surpriseAlbum.photos.first.id;
+      final sharedPhotoId = sharedAlbum.photos.first.id;
+
+      // 1) 前端门禁判定：私享/未揭晓盲盒/未知照片一律不可外发伴侣
+      expect(
+        pair.me.isPhotoDeliverableToPartner(
+          photoId: personalPhotoId,
+          albumId: personalAlbum.albumId,
+        ),
+        isFalse,
+      );
+      expect(
+        pair.me.isPhotoDeliverableToPartner(
+          photoId: surprisePhotoId,
+          albumId: surpriseAlbum.albumId,
+        ),
+        isFalse,
+      );
+      expect(
+        pair.me.isPhotoDeliverableToPartner(photoId: 'unknown_untracked_photo'),
+        isFalse,
+        reason: '已挂载桥接但未定位到的照片必须 Fail-Closed 绝不回落 shared',
+      );
+      expect(
+        bridgeMe.canSyncPhotoToPartner(
+          photoId: personalPhotoId,
+          albumId: personalAlbum.albumId,
+        ),
+        isFalse,
+      );
+      expect(
+        bridgeMe.canSyncPhotoToPartner(
+          photoId: sharedPhotoId,
+          albumId: sharedAlbum.albumId,
+        ),
+        isTrue,
+      );
+
+      // 2) 出站 Fail-Closed：对私享与盲盒照片写日记及高亮严禁外发伴侣
+      await pair.me.appendExchangeDiary(
+        photoId: personalPhotoId,
+        entryId: 'dia_personal_secret',
+        text: '这是一条仅自己可见的私密日记。',
+      );
+      await pair.me.appendExchangeDiary(
+        photoId: surprisePhotoId,
+        entryId: 'dia_surprise_secret',
+        text: '这是一条未揭晓盲盒的惊喜日记。',
+      );
+      final personalOp = await pair.me.updateExchangeDiaryHighlights(
+        photoId: personalPhotoId,
+        entryId: 'dia_personal_secret',
+        highlights: const <TextHighlightSpan>[
+          TextHighlightSpan(start: 0, end: 6, colorId: 'dried_rose'),
+        ],
+      );
+      final surpriseOp = await pair.me.updateExchangeDiaryHighlights(
+        photoId: surprisePhotoId,
+        entryId: 'dia_surprise_secret',
+        highlights: const <TextHighlightSpan>[
+          TextHighlightSpan(start: 0, end: 6, colorId: 'amber_wheat'),
+        ],
+      );
+      final unknownOp = await pair.me.updateExchangeDiaryHighlights(
+        photoId: 'unknown_untracked_photo',
+        entryId: 'dia_unknown_secret',
+        highlights: const <TextHighlightSpan>[
+          TextHighlightSpan(start: 0, end: 4, colorId: 'mist_pine'),
+        ],
+      );
+      await Future<void>.delayed(const Duration(milliseconds: 60));
+
+      expect(personalOp?.layer, SpaceIsolationLayer.personal);
+      expect(surpriseOp?.layer, SpaceIsolationLayer.surpriseDraft);
+      expect(unknownOp?.layer, SpaceIsolationLayer.personal);
+      expect(
+        pair.partner.mergeEngine.diaryEntryById('dia_personal_secret'),
+        isNull,
+        reason: '私享日记与高亮绝不可泄露给伴侣',
+      );
+      expect(
+        pair.partner.mergeEngine.diaryEntryById('dia_surprise_secret'),
+        isNull,
+        reason: '未揭晓惊喜盲盒日记与高亮绝不可泄露给伴侣',
+      );
+      expect(
+        pair.partner.mergeEngine.diaryEntryById('dia_unknown_secret'),
+        isNull,
+        reason: '未知归属照片高亮必须 Fail-Closed 不外发',
+      );
+
+      // 3) 入站红队：伴侣伪造 layer: shared 试图跨层篡改我方私享日记高亮 -> 硬拦截
+      final forgedCrossLayerOp = SyncOp(
+        opId: 'op_forged_cross_layer_hl',
+        spaceId: pair.me.space.spaceId,
+        authorMemberId: pair.partner.myMemberId,
+        deviceId: pair.partner.myDeviceId,
+        hlc: const HlcTimestamp(
+          physicalMs: 1765999000000,
+          logicalCounter: 1,
+          deviceId: 'dev_hl_ta',
+        ),
+        type: SyncOpType.diaryHighlightUpdate,
+        entityId: 'dia_personal_secret',
+        layer: SpaceIsolationLayer.shared,
+        payload: <String, Object?>{
+          'photoId': personalPhotoId,
+          'highlights': const <TextHighlightSpan>[
+            TextHighlightSpan(
+              start: 0,
+              end: 10,
+              colorId: 'terracotta',
+              updatedAtMs: 1765999000000,
+            ),
+          ].map((s) => s.toJson()).toList(),
+        },
+      );
+      final crossLayerRes = pair.me.mergeEngine.applyOp(
+        forgedCrossLayerOp,
+        throwOnSecurityViolation: false,
+      );
+      expect(crossLayerRes.outcome, MergeApplyOutcome.blockedBySecurityGuard);
+      expect(
+        pair.me.mergeEngine.diaryEntryById('dia_personal_secret')!.highlights
+            .first
+            .colorId,
+        'dried_rose',
+      );
+
+      // 4) 已吊销设备发出的 diaryHighlightUpdate 亦被引擎直接硬拦截
+      final revokeOp = SyncOp(
+        opId: 'op_revoke_dev_bad',
+        spaceId: pair.me.space.spaceId,
+        authorMemberId: pair.partner.myMemberId,
+        deviceId: pair.partner.myDeviceId,
+        hlc: const HlcTimestamp(
+          physicalMs: 1765999001000,
+          logicalCounter: 0,
+          deviceId: 'dev_hl_ta',
+        ),
+        type: SyncOpType.deviceRevoke,
+        entityId: 'dev_revoked_evil',
+        layer: SpaceIsolationLayer.shared,
+        payload: const <String, Object?>{'deviceId': 'dev_revoked_evil'},
+      );
+      pair.me.mergeEngine.applyOp(revokeOp);
+      final fromRevokedOp = SyncOp(
+        opId: 'op_hl_from_revoked',
+        spaceId: pair.me.space.spaceId,
+        authorMemberId: pair.partner.myMemberId,
+        deviceId: 'dev_revoked_evil',
+        hlc: const HlcTimestamp(
+          physicalMs: 1765999002000,
+          logicalCounter: 0,
+          deviceId: 'dev_revoked_evil',
+        ),
+        type: SyncOpType.diaryHighlightUpdate,
+        entityId: 'dia_any_shared',
+        layer: SpaceIsolationLayer.shared,
+        payload: const <String, Object?>{
+          'photoId': 'photo_shared',
+          'highlights': <Map<String, Object?>>[
+            <String, Object?>{
+              'start': 0,
+              'end': 3,
+              'colorId': 'dried_rose',
+              'updatedAtMs': 1765999002000,
+            },
+          ],
+        },
+      );
+      final revokedRes = pair.me.mergeEngine.applyOp(
+        fromRevokedOp,
+        throwOnSecurityViolation: false,
+      );
+      expect(revokedRes.outcome, MergeApplyOutcome.blockedBySecurityGuard);
+    });
+
+    testWidgets('V113-P1-01：暗室移入/移出往返 + 火漆公开拆封完整保留预设悄悄话莫兰迪高亮', (
+      tester,
+    ) async {
+      final tempDir = Directory.systemTemp.createTempSync('v113_p1_01_');
+      final vaultMediaDir = Directory(
+        '${tempDir.path}${Platform.pathSeparator}vault_media',
+      )..createSync(recursive: true);
+      final stagingDir = Directory(
+        '${tempDir.path}${Platform.pathSeparator}staging',
+      )..createSync(recursive: true);
+      final restoredDir = Directory(
+        '${tempDir.path}${Platform.pathSeparator}restored',
+      )..createSync(recursive: true);
+      final imgFile = File('${tempDir.path}${Platform.pathSeparator}origin.png')
+        ..writeAsBytesSync(_kTinyPng, flush: true);
+      final unsealPhotoFile = File(
+        '${tempDir.path}${Platform.pathSeparator}unsealed.png',
+      )..writeAsBytesSync(_kTinyPng, flush: true);
+
+      String? vaultStateJson;
+      var vaultSeq = 0;
+      final messenger =
+          TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger;
+      messenger.setMockMethodCallHandler(_vaultChannel, (call) async {
+        final args = call.arguments is Map
+            ? Map<Object?, Object?>.from(call.arguments as Map)
+            : const <Object?, Object?>{};
+        switch (call.method) {
+          case 'getVaultStatus':
+          case 'unlockWithPin':
+            return <String, Object?>{
+              'initialized': true,
+              'unlocked': true,
+              'mode': 'primary',
+              'biometricAvailable': false,
+              'biometricEnabled': false,
+              'screenSecureEnabled': true,
+              'lockoutRemainingMs': 0,
+              'failedAttempts': 0,
+            };
+          case 'readVaultState':
+            return vaultStateJson;
+          case 'writeVaultState':
+            vaultStateJson = (args['json'] as String?) ?? '';
+            return true;
+          case 'beginTransferJournal':
+          case 'updateTransferJournal':
+          case 'completeTransferJournal':
+          case 'cleanupStagedTransferFiles':
+            return true;
+          case 'readTransferJournals':
+            return const <Object?>[];
+          case 'stageEncryptFileIntoVault':
+            final src = File((args['sourcePath'] as String?) ?? '');
+            final bytes = src.existsSync()
+                ? src.readAsBytesSync()
+                : Uint8List.fromList(_kTinyPng);
+            final name = 'vt_hl_${++vaultSeq}.wyvm';
+            final staged = File(
+              '${stagingDir.path}${Platform.pathSeparator}$name',
+            )..writeAsBytesSync(bytes, flush: true);
+            return <String, Object?>{
+              'vaultFileName': name,
+              'fileSizeBytes': bytes.length,
+              'stagedPath': staged.path,
+            };
+          case 'publishStagedVaultFiles':
+            final names =
+                (args['vaultFileNames'] as List?)?.cast<String>() ??
+                const <String>[];
+            for (final name in names) {
+              final s = File(
+                '${stagingDir.path}${Platform.pathSeparator}$name',
+              );
+              final t = File(
+                '${vaultMediaDir.path}${Platform.pathSeparator}$name',
+              );
+              if (s.existsSync()) {
+                s.renameSync(t.path);
+              }
+            }
+            return true;
+          case 'stageDecryptFileFromVault':
+            final vName = (args['vaultFileName'] as String?) ?? '';
+            final vFile = File(
+              '${vaultMediaDir.path}${Platform.pathSeparator}$vName',
+            );
+            final bytes = vFile.existsSync()
+                ? vFile.readAsBytesSync()
+                : Uint8List.fromList(_kTinyPng);
+            final outName = 'vr_hl_${++vaultSeq}.png';
+            final staged = File(
+              '${stagingDir.path}${Platform.pathSeparator}$outName',
+            )..writeAsBytesSync(bytes, flush: true);
+            final target = File(
+              '${restoredDir.path}${Platform.pathSeparator}$outName',
+            );
+            return <String, Object?>{
+              'stagedPath': staged.path,
+              'targetPath': target.path,
+              'fileSizeBytes': bytes.length,
+            };
+          case 'commitStagedRestoredFiles':
+            final files = (args['files'] as List?) ?? const <Object?>[];
+            final committed = <String>[];
+            for (final raw in files) {
+              if (raw is! Map) continue;
+              final sp = (raw['stagedPath'] as String?) ?? '';
+              final tp = (raw['targetPath'] as String?) ?? '';
+              if (tp.isEmpty) continue;
+              if (File(sp).existsSync()) {
+                File(sp).renameSync(tp);
+              }
+              committed.add(tp);
+            }
+            return committed;
+          case 'deleteVaultMedia':
+            return true;
+          default:
+            return null;
+        }
+      });
+
+      final libStore = AlbumLibraryStore(
+        extractPalette: _stubPalette,
+        useDetailedStorage: false,
+      );
+      final interStore = MemoryInteractionStore(useDetailedStorage: false);
+      final ritualsStore = RitualsStore();
+      final vaultStore = VaultStore(
+        service: VaultService(channel: _vaultChannel),
+      );
+      addTearDown(() {
+        vaultStore.dispose();
+        ritualsStore.dispose();
+        interStore.dispose();
+        libStore.dispose();
+        if (tempDir.existsSync()) {
+          tempDir.deleteSync(recursive: true);
+        }
+      });
+      await libStore.load();
+      await interStore.load();
+      await ritualsStore.load();
+      await vaultStore.unlockWithPin('123456');
+
+      const presetWhisper = WhisperNote(
+        author: '预设手记',
+        text: '海风记住这一瞬间的晚霞，也记住你笑起来的样子。',
+        timeLabel: '18:20',
+        isUserCreated: false,
+      );
+      const presetSpans = <TextHighlightSpan>[
+        TextHighlightSpan(
+          start: 0,
+          end: 11,
+          colorId: 'dried_rose',
+          updatedAtMs: 8001,
+        ),
+      ];
+      final sourceAlbum = libStore.createAlbum(
+        title: '暗室往返册',
+        subtitle: '测试',
+        date: '2026.06',
+        initialPhotos: <PhotoItem>[
+          PhotoItem(
+            id: 'photo_vault_preset_1',
+            assetPath: imgFile.path,
+            timeLabel: '18:20',
+            caption: '洱海晚霞',
+            aspectHint: 'portrait',
+            location: '洱海',
+            presetWhispers: const <WhisperNote>[presetWhisper],
+          ),
+        ],
+      );
+      final withPreset = sourceAlbum.photos.first;
+      interStore.updateWhisperHighlights(
+        photoId: withPreset.id,
+        note: presetWhisper,
+        highlights: presetSpans,
+      );
+      expect(
+        interStore.whisperHighlightsFor(withPreset.id, presetWhisper),
+        presetSpans,
+      );
+
+      // Part 1: 移入暗室 -> 公开库清除 -> 暗室记录保留预设悄悄话高亮 -> 移出暗室完整恢复
+      final moved = await vaultStore.movePhotosToVault(
+        libraryStore: libStore,
+        interactionStore: interStore,
+        sourceAlbumId: sourceAlbum.albumId,
+        photoIds: <String>[withPreset.id],
+      );
+      expect(moved.length, 1);
+      expect(
+        moved.first.presetWhispers.first.highlights,
+        presetSpans,
+        reason: '移入暗室构造 VaultPhotoItem 必须完整携带预设悄悄话高亮加密落盘',
+      );
+      expect(
+        interStore.whisperHighlightsFor(withPreset.id, presetWhisper),
+        isEmpty,
+        reason: '移入暗室后公开库不应残留该照片高亮',
+      );
+
+      final restoredPhotos = await vaultStore.restorePhotosFromVault(
+        libraryStore: libStore,
+        interactionStore: interStore,
+        vaultItemIds: <String>[moved.first.id],
+      );
+      expect(restoredPhotos.length, 1);
+      final restored = restoredPhotos.first;
+      expect(
+        interStore.whisperHighlightsFor(restored.id, presetWhisper),
+        presetSpans,
+        reason: '移出暗室还原必须无损恢复预设悄悄话的莫兰迪高亮',
+      );
+
+      // Part 2: 火漆公开拆封（WaxEnvelopeUnsealPage._remapInteractionsSnapshot）重映射预设悄悄话高亮
+      const envPreset = WhisperNote(
+        author: '火漆来信',
+        text: '跨越山海寄来的这句悄悄话，拆封后荧光笔仍在。',
+        timeLabel: '21:00',
+        isUserCreated: false,
+      );
+      const envSpans = <TextHighlightSpan>[
+        TextHighlightSpan(
+          start: 0,
+          end: 12,
+          colorId: 'sea_salt_blue',
+          updatedAtMs: 9001,
+        ),
+      ];
+      final envAlbumPayload = AlbumModel(
+        albumId: 'env_alb_src',
+        title: '火漆海风集',
+        date: '2026.06',
+        subtitle: '伴侣来信',
+        coupleLabel: '阿柠 & 林深',
+        coverPhotoId: 'env_old_photo_id',
+        closingLine: '山海有信',
+        photos: <PhotoItem>[
+          PhotoItem(
+            id: 'env_old_photo_id',
+            assetPath: unsealPhotoFile.path,
+            timeLabel: '21:00',
+            caption: '火漆拆封测试',
+            aspectHint: 'portrait',
+            presetWhispers: const <WhisperNote>[envPreset],
+          ),
+        ],
+      );
+      final envWhispersPayload = <String, dynamic>{
+        'hearts': <String, int>{'env_old_photo_id': 2},
+        'whispers': <String, List<Map<String, dynamic>>>{},
+        'whisperHighlights': <String, Map<String, List<Map<String, dynamic>>>>{
+          'env_old_photo_id': <String, List<Map<String, dynamic>>>{
+            MemoryInteractionStore.whisperNoteKey(envPreset): envSpans
+                .map((s) => s.toJson())
+                .toList(growable: false),
+          },
+        },
+      };
+
+      messenger.setMockMethodCallHandler(_envelopeChannel, (call) async {
+        switch (call.method) {
+          case 'inspectEnvelope':
+            return <String, Object?>{
+              'status': 'ready',
+              'sessionId': 'sess_hl_unseal',
+              'packageType': 'album',
+              'encrypted': false,
+              'photoCount': 1,
+              'motionCount': 0,
+              'whisperCount': 1,
+              'hasBgm': false,
+              'estimatedBytes': 4096,
+              'coverMeta': <String, Object?>{
+                'albumTitle': '火漆海风集',
+                'senderLabel': '阿柠',
+                'greeting': '请查收带高亮的纪念册',
+                'themeId': 'warm_paper',
+              },
+            };
+          case 'commitEnvelopeImport':
+            return <String, Object?>{
+              'status': 'success',
+              'packageType': 'album',
+              'albumPayloadJson': jsonEncode(envAlbumPayload.toJson()),
+              'whispersJson': jsonEncode(envWhispersPayload),
+              'importedPhotoFiles': <String, String>{
+                unsealPhotoFile.path: unsealPhotoFile.path,
+              },
+              'importedMotionFiles': <String, String>{},
+              'importedVoiceFiles': <String, String>{},
+              'skippedDuplicateCount': 0,
+            };
+          case 'cleanupEnvelopeSession':
+          case 'cancelEnvelopeSession':
+            return true;
+          default:
+            return null;
+        }
+      });
+
+      await tester.pumpWidget(
+        MaterialApp(
+          debugShowCheckedModeBanner: false,
+          theme: AppTheme.buildTheme(pack: GalleryThemePack.warmPaper),
+          home: WaxEnvelopeUnsealPage(
+            theme: AdaptivePhotoTheme.fromGalleryTheme(
+              themeId: GalleryThemeId.warmPaper,
+              ambientTintEnabled: false,
+            ),
+            libraryStore: libStore,
+            interactionStore: interStore,
+            ritualsStore: ritualsStore,
+            vaultStore: vaultStore,
+            initialUri: 'content://test/hl.withyou-album',
+          ),
+        ),
+      );
+      await _pumpFrames(tester, 360);
+      expect(find.byKey(const Key('wax_unseal_commit_album_btn')), findsOneWidget);
+      await tester.ensureVisible(
+        find.byKey(const Key('wax_unseal_commit_album_btn')),
+      );
+      await tester.tap(find.byKey(const Key('wax_unseal_commit_album_btn')));
+      await _pumpFrames(tester, 500);
+
+      final importedAlbum = libStore.albums.firstWhere(
+        (a) => a.title == '火漆海风集',
+      );
+      final importedPhoto = importedAlbum.photos.first;
+      expect(
+        interStore.whisperHighlightsFor(importedPhoto.id, envPreset),
+        envSpans,
+        reason: '火漆公开拆封必须将 whisperHighlights 重映射至新 photoId 并无损恢复',
+      );
+      await tester.pumpWidget(const SizedBox.shrink());
+      await tester.pump();
+    });
+
+    test('V113-P1-02：CoupleLibraryBridge 收到远端 diaryHighlightUpdate 自动镜像回写 MemoryInteractionStore 并持久化', () async {
+      final pair = await _createPairedStores();
+      final libMe = AlbumLibraryStore(
+        extractPalette: _stubPalette,
+        useDetailedStorage: false,
+      );
+      final libTa = AlbumLibraryStore(
+        extractPalette: _stubPalette,
+        useDetailedStorage: false,
+      );
+      final interMe = MemoryInteractionStore(useDetailedStorage: false);
+      final interTa = MemoryInteractionStore(useDetailedStorage: false);
+      await libMe.load();
+      await libTa.load();
+      await interMe.load();
+      await interTa.load();
+
+      final tempDir = Directory.systemTemp.createTempSync('v113_p1_02_');
+      final imgFile = File('${tempDir.path}${Platform.pathSeparator}bridge.png')
+        ..writeAsBytesSync(_kTinyPng, flush: true);
+
+      final bridgeMe = CoupleLibraryBridge(
+        libraryStore: libMe,
+        coupleSpaceStore: pair.me,
+        interactionStore: interMe,
+      );
+      final bridgeTa = CoupleLibraryBridge(
+        libraryStore: libTa,
+        coupleSpaceStore: pair.partner,
+        interactionStore: interTa,
+      );
+      addTearDown(() {
+        bridgeMe.dispose();
+        bridgeTa.dispose();
+        libMe.dispose();
+        libTa.dispose();
+        interMe.dispose();
+        interTa.dispose();
+        pair.me.dispose();
+        pair.partner.dispose();
+        if (tempDir.existsSync()) {
+          tempDir.deleteSync(recursive: true);
+        }
+      });
+
+      final sharedAlbum = libMe.createAlbum(
+        title: '双人桥接册',
+        subtitle: '共享',
+        date: '2026.06',
+        initialPhotos: <PhotoItem>[
+          PhotoItem(
+            id: 'photo_bridge_1',
+            assetPath: imgFile.path,
+            timeLabel: '19:30',
+            caption: '西湖晚霞',
+            aspectHint: 'landscape',
+            location: '杭州',
+          ),
+        ],
+      );
+      final photoId = sharedAlbum.photos.first.id;
+      await bridgeMe.flushPendingBridgeTasks();
+      await bridgeMe.setAlbumIsolation(
+        albumId: sharedAlbum.albumId,
+        layer: SpaceIsolationLayer.shared,
+      );
+      await Future<void>.delayed(const Duration(milliseconds: 60));
+      await bridgeMe.addWhisperAndSync(
+        albumId: sharedAlbum.albumId,
+        photoId: photoId,
+        author: '林深',
+        text: '雨停的时候，我们一起去看西湖晚霞。',
+      );
+      await Future<void>.delayed(const Duration(milliseconds: 60));
+
+      final syncedEntries = pair.partner.mergeEngine.diaryEntriesForPhoto(
+        photoId,
+      );
+      expect(syncedEntries.length, 1);
+      final sharedEntryId = syncedEntries.first.entryId;
+
+      // 伴侣端标亮重点句子
+      const partnerSpans = <TextHighlightSpan>[
+        TextHighlightSpan(
+          start: 6,
+          end: 16,
+          colorId: 'amber_wheat',
+          updatedAtMs: 7001,
+        ),
+      ];
+      await pair.partner.updateExchangeDiaryHighlights(
+        photoId: photoId,
+        entryId: sharedEntryId,
+        highlights: partnerSpans,
+      );
+      await Future<void>.delayed(const Duration(milliseconds: 60));
+
+      // 我方 MemoryInteractionStore 必须已通过 CoupleLibraryBridge 自动镜像回写
+      final meWhisper = interMe.findUserWhisperByNoteId(photoId, sharedEntryId);
+      expect(meWhisper, isNotNull);
+      expect(
+        interMe.whisperHighlightsFor(photoId, meWhisper!),
+        partnerSpans,
+        reason: 'CoupleLibraryBridge 必须把远端 diaryHighlightUpdate 镜像回写到 MemoryInteractionStore',
+      );
+
+      // 落盘冷启重读验证持久化一致
+      await interMe.flush();
+      final reloaded = MemoryInteractionStore(useDetailedStorage: false);
+      await reloaded.load();
+      addTearDown(reloaded.dispose);
+      final reloadedNote = reloaded.findUserWhisperByNoteId(
+        photoId,
+        sharedEntryId,
+      )!;
+      expect(
+        reloaded.whisperHighlightsFor(photoId, reloadedNote),
+        partnerSpans,
+      );
+    });
+
+    test('V113-P1-03/04/05/08：CRDT 2-span 交换律反例、1500 段 DoS 截断、离线并发分句并集、未知非空 colorId 防误擦除', () {
+      // 1) V113-P1-03：2-span 越界相邻同色乱序到达严守 CRDT 交换律
+      const shortText = '十个字日记正文在这里'; // length == 10
+      final opDiary = SyncOp(
+        opId: 'op_comm_diary',
+        spaceId: 'sp_comm',
+        authorMemberId: 'mem_a',
+        deviceId: 'dev_a',
+        hlc: const HlcTimestamp(
+          physicalMs: 1000,
+          logicalCounter: 0,
+          deviceId: 'dev_a',
+        ),
+        type: SyncOpType.diaryAppend,
+        entityId: 'entry_comm',
+        layer: SpaceIsolationLayer.shared,
+        payload: const <String, Object?>{
+          'photoId': 'photo_comm',
+          'text': shortText,
+        },
+      );
+      final opTwoSpans = SyncOp(
+        opId: 'op_comm_hl',
+        spaceId: 'sp_comm',
+        authorMemberId: 'mem_b',
+        deviceId: 'dev_b',
+        hlc: const HlcTimestamp(
+          physicalMs: 2000,
+          logicalCounter: 0,
+          deviceId: 'dev_b',
+        ),
+        type: SyncOpType.diaryHighlightUpdate,
+        entityId: 'entry_comm',
+        layer: SpaceIsolationLayer.shared,
+        payload: <String, Object?>{
+          'photoId': 'photo_comm',
+          'highlights': const <TextHighlightSpan>[
+            TextHighlightSpan(
+              start: 5,
+              end: 10,
+              colorId: 'dried_rose',
+              updatedAtMs: 100,
+            ),
+            TextHighlightSpan(
+              start: 10,
+              end: 15,
+              colorId: 'dried_rose',
+              updatedAtMs: 200,
+            ),
+          ].map((s) => s.toJson()).toList(),
+        },
+      );
+      final orderedEngine = CoupleSyncMergeEngine()
+        ..applyOp(opDiary)
+        ..applyOp(opTwoSpans);
+      final outOfOrderEngine = CoupleSyncMergeEngine()
+        ..applyOp(opTwoSpans)
+        ..applyOp(opDiary);
+      expect(
+        orderedEngine.diaryEntryById('entry_comm'),
+        outOfOrderEngine.diaryEntryById('entry_comm'),
+      );
+      expect(
+        orderedEngine.diaryEntryById('entry_comm')!.highlights.first.updatedAtMs,
+        100,
+      );
+      expect(
+        orderedEngine.computeDeterministicDigest(),
+        outOfOrderEngine.computeDeterministicDigest(),
+        reason: '乱序 pending 严禁提前预合并，双端指纹必须 100% 比特一致',
+      );
+
+      // 2) V113-P1-04：1500 段 DoS 截断 + SyncSecurityGuard 集合上限 + pending 有界 256
+      final dosRaw = List<Map<String, Object?>>.generate(
+        1500,
+        (i) => <String, Object?>{
+          'start': i % 200,
+          'end': (i % 200) + 3,
+          'colorId': i.isEven ? 'dried_rose' : 'mist_pine',
+          'updatedAtMs': i + 1,
+        },
+      )..add(<String, Object?>{
+          'start': 0,
+          'end': 1e18,
+          'colorId': 'amber_wheat',
+          'updatedAtMs': 99999,
+        });
+      final sw = Stopwatch()..start();
+      final dosParsed = TextHighlightSpan.parseList(dosRaw, textLength: 500);
+      sw.stop();
+      expect(dosParsed.length, lessThanOrEqualTo(TextHighlightSpan.maxSpansPerEntry));
+      expect(sw.elapsedMilliseconds, lessThan(200));
+
+      final hugeOp = SyncOp(
+        opId: 'op_dos_huge',
+        spaceId: 'sp_dos',
+        authorMemberId: 'mem_a',
+        deviceId: 'dev_a',
+        hlc: const HlcTimestamp(
+          physicalMs: 3000,
+          logicalCounter: 0,
+          deviceId: 'dev_a',
+        ),
+        type: SyncOpType.diaryHighlightUpdate,
+        entityId: 'entry_dos',
+        layer: SpaceIsolationLayer.shared,
+        payload: <String, Object?>{'highlights': dosRaw},
+      );
+      expect(SyncSecurityGuard.validateOp(hugeOp).isAllowed, isFalse);
+
+      final pendingFloodEngine = CoupleSyncMergeEngine();
+      for (var i = 0; i < 300; i++) {
+        pendingFloodEngine.applyOp(
+          SyncOp(
+            opId: 'op_pf_$i',
+            spaceId: 'sp_pf',
+            authorMemberId: 'mem_a',
+            deviceId: 'dev_a',
+            hlc: HlcTimestamp(
+              physicalMs: 1000 + i,
+              logicalCounter: 0,
+              deviceId: 'dev_a',
+            ),
+            type: SyncOpType.diaryHighlightUpdate,
+            entityId: 'ghost_entry_$i',
+            layer: SpaceIsolationLayer.shared,
+            payload: const <String, Object?>{
+              'highlights': <Map<String, Object?>>[
+                <String, Object?>{
+                  'start': 0,
+                  'end': 3,
+                  'colorId': 'dried_rose',
+                  'updatedAtMs': 100,
+                },
+              ],
+            },
+          ),
+        );
+      }
+      final floodSnap = pendingFloodEngine.exportSnapshot();
+      final pendingMap = floodSnap['pendingDiaryHighlights'] as Map;
+      expect(
+        pendingMap.length,
+        lessThanOrEqualTo(CoupleSyncMergeEngine.maxPendingDiaryHighlightEntries),
+      );
+
+      // 3) V113-P1-05：双人离线并发标亮无冲突分句取并集，不互相抹除，且双端指纹一致
+      final opAlice = SyncOp(
+        opId: 'op_conc_alice',
+        spaceId: 'sp_comm',
+        authorMemberId: 'mem_a',
+        deviceId: 'dev_a',
+        hlc: const HlcTimestamp(
+          physicalMs: 2100,
+          logicalCounter: 0,
+          deviceId: 'dev_a',
+        ),
+        type: SyncOpType.diaryHighlightUpdate,
+        entityId: 'entry_comm',
+        layer: SpaceIsolationLayer.shared,
+        payload: <String, Object?>{
+          'photoId': 'photo_comm',
+          'highlights': const <TextHighlightSpan>[
+            TextHighlightSpan(
+              start: 0,
+              end: 4,
+              colorId: 'dried_rose',
+              updatedAtMs: 2100,
+            ),
+          ].map((s) => s.toJson()).toList(),
+        },
+      );
+      final opBob = SyncOp(
+        opId: 'op_conc_bob',
+        spaceId: 'sp_comm',
+        authorMemberId: 'mem_b',
+        deviceId: 'dev_b',
+        hlc: const HlcTimestamp(
+          physicalMs: 2200,
+          logicalCounter: 0,
+          deviceId: 'dev_b',
+        ),
+        type: SyncOpType.diaryHighlightUpdate,
+        entityId: 'entry_comm',
+        layer: SpaceIsolationLayer.shared,
+        payload: <String, Object?>{
+          'photoId': 'photo_comm',
+          'highlights': const <TextHighlightSpan>[
+            TextHighlightSpan(
+              start: 6,
+              end: 10,
+              colorId: 'sea_salt_blue',
+              updatedAtMs: 2200,
+            ),
+          ].map((s) => s.toJson()).toList(),
+        },
+      );
+      final engAB = CoupleSyncMergeEngine()
+        ..applyOp(opDiary)
+        ..applyOp(opAlice)
+        ..applyOp(opBob);
+      final engBA = CoupleSyncMergeEngine()
+        ..applyOp(opDiary)
+        ..applyOp(opBob)
+        ..applyOp(opAlice);
+      final spansAB = engAB.diaryEntryById('entry_comm')!.highlights;
+      final spansBA = engBA.diaryEntryById('entry_comm')!.highlights;
+      expect(spansAB.length, 2, reason: '离线并发无冲突分句必须保留双方并集');
+      expect(spansAB[0].colorId, 'dried_rose');
+      expect(spansAB[1].colorId, 'sea_salt_blue');
+      expect(spansAB, spansBA);
+      expect(
+        engAB.computeDeterministicDigest(),
+        engBA.computeDeterministicDigest(),
+      );
+
+      // 显式全空清空（更新的 HLC）精准生效
+      final opClearAll = SyncOp(
+        opId: 'op_conc_clear',
+        spaceId: 'sp_comm',
+        authorMemberId: 'mem_a',
+        deviceId: 'dev_a',
+        hlc: const HlcTimestamp(
+          physicalMs: 3500,
+          logicalCounter: 0,
+          deviceId: 'dev_a',
+        ),
+        type: SyncOpType.diaryHighlightUpdate,
+        entityId: 'entry_comm',
+        layer: SpaceIsolationLayer.shared,
+        payload: const <String, Object?>{
+          'photoId': 'photo_comm',
+          'highlights': <Object?>[],
+        },
+      );
+      engAB.applyOp(opClearAll);
+      engBA.applyOp(opClearAll);
+      expect(engAB.diaryEntryById('entry_comm')!.highlights, isEmpty);
+      expect(engBA.diaryEntryById('entry_comm')!.highlights, isEmpty);
+
+      // 4) V113-P1-08：applyRange 传入非空未知 colorId 绝不误擦除已有合法高亮
+      const existing = <TextHighlightSpan>[
+        TextHighlightSpan(
+          start: 0,
+          end: 6,
+          colorId: 'dried_rose',
+          updatedAtMs: 100,
+        ),
+      ];
+      final preserved = TextHighlightSpan.applyRange(
+        existing,
+        start: 0,
+        end: 6,
+        textLength: 10,
+        colorId: 'unknown_future_palette_v12',
+      );
+      expect(
+        preserved,
+        existing,
+        reason: '未知非空色板 ID 必须安全忽略，绝不可先挖空误擦除已有高亮',
+      );
+    });
+
+    test('V113-P1-06：同分钟同文案两条悄悄话不串台 + 清空预设与磁盘高亮重启后绝不僵尸复活', () async {
+      // 1) 同分钟同文案两条悄悄话独立高亮零串台
+      final store1 = MemoryInteractionStore(useDetailedStorage: false);
+      await store1.load();
+      store1.addWhisper(photoId: 'p_dup', author: '林深', text: '好想你');
+      store1.addWhisper(photoId: 'p_dup', author: '林深', text: '好想你');
+      final notes = store1.userWhispersFor('p_dup').toList();
+      expect(notes.length, 2);
+      expect(notes[0].noteId, isNotEmpty);
+      expect(notes[1].noteId, isNotEmpty);
+      expect(notes[0].noteId, isNot(notes[1].noteId));
+      expect(
+        MemoryInteractionStore.whisperNoteKey(notes[0]),
+        isNot(MemoryInteractionStore.whisperNoteKey(notes[1])),
+      );
+
+      const secondSpans = <TextHighlightSpan>[
+        TextHighlightSpan(
+          start: 0,
+          end: 3,
+          colorId: 'amber_wheat',
+          updatedAtMs: 500,
+        ),
+      ];
+      store1.updateWhisperHighlights(
+        photoId: 'p_dup',
+        note: notes[1],
+        highlights: secondSpans,
+      );
+      expect(store1.whisperHighlightsFor('p_dup', notes[0]), isEmpty);
+      expect(store1.whisperHighlightsFor('p_dup', notes[1]), secondSpans);
+
+      // 2) 自带初始高亮的预设悄悄话被清空后，立即与冷启重启后均绝不复活
+      const presetWithInit = WhisperNote(
+        author: '预设手记',
+        text: '初始自带高亮的悄悄话',
+        timeLabel: '09:00',
+        isUserCreated: false,
+        highlights: <TextHighlightSpan>[
+          TextHighlightSpan(
+            start: 0,
+            end: 4,
+            colorId: 'dried_rose',
+            updatedAtMs: 10,
+          ),
+        ],
+      );
+      expect(
+        store1.whisperHighlightsFor('p_dup', presetWithInit).length,
+        1,
+      );
+      store1.updateWhisperHighlights(
+        photoId: 'p_dup',
+        note: presetWithInit,
+        highlights: const <TextHighlightSpan>[],
+      );
+      expect(
+        store1.whisperHighlightsFor('p_dup', presetWithInit),
+        isEmpty,
+        reason: '清空自带初始高亮的预设悄悄话后不得回落复活',
+      );
+      await store1.flush();
+      store1.dispose();
+
+      final store2 = MemoryInteractionStore(useDetailedStorage: false);
+      await store2.load();
+      addTearDown(store2.dispose);
+      expect(
+        store2.whisperHighlightsFor('p_dup', presetWithInit),
+        isEmpty,
+        reason: '冷启重读后显式清空墓碑必须继续阻止预设初始高亮复活',
+      );
+
+      // 3) 冷启读盘完成前抢先清空某条磁盘已有高亮，await load() 绝不把旧高亮复活回内存
+      final store3 = MemoryInteractionStore(useDetailedStorage: false);
+      addTearDown(store3.dispose);
+      store3.updateWhisperHighlights(
+        photoId: 'p_dup',
+        note: notes[1],
+        highlights: const <TextHighlightSpan>[],
+      );
+      await store3.load();
+      expect(
+        store3.whisperHighlightsFor('p_dup', notes[1]),
+        isEmpty,
+        reason: '冷启 load() 合并磁盘旧高亮时必须尊重读盘前的显式清空墓碑',
+      );
     });
   });
 }

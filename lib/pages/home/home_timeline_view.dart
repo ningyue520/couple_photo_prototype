@@ -1597,7 +1597,13 @@ class _HomeTimelineViewState extends State<HomeTimelineView> {
     final groups = memo.groups;
     final indexMap = memo.indexMap;
     final screenWidth = MediaQuery.sizeOf(context).width;
-    final contentWidth = math.max(240.0, screenWidth - windowSpec.navRailWidth);
+    final EdgeInsets mediaPad = MediaQuery.paddingOf(context);
+    final double safeLeft = windowSpec.useLeftNavRail ? 0.0 : mediaPad.left;
+    final double safeRight = mediaPad.right;
+    final contentWidth = math.max(
+      240.0,
+      screenWidth - windowSpec.navRailWidth - safeLeft - safeRight,
+    );
     final dpr = MediaQuery.devicePixelRatioOf(context);
     final textScale = MediaQuery.textScalerOf(context).scale(1.0);
     final scrollCtrl = _dayScrollControllerFor(pageFilter);
@@ -1640,7 +1646,12 @@ class _HomeTimelineViewState extends State<HomeTimelineView> {
             for (final group in groups) ...<Widget>[
               SliverToBoxAdapter(
                 child: Padding(
-                  padding: EdgeInsets.fromLTRB(sectionHPad, 12, sectionHPad, 9),
+                  padding: EdgeInsets.fromLTRB(
+                    sectionHPad + safeLeft,
+                    12,
+                    sectionHPad + safeRight,
+                    9,
+                  ),
                   child: _TimelineDateSectionHeader(
                     dateLabel: group.dateLabel,
                     count: group.entries.length,
@@ -1649,7 +1660,12 @@ class _HomeTimelineViewState extends State<HomeTimelineView> {
                 ),
               ),
               SliverPadding(
-                padding: EdgeInsets.symmetric(horizontal: gridHPad),
+                padding: EdgeInsets.fromLTRB(
+                  gridHPad + safeLeft,
+                  0,
+                  gridHPad + safeRight,
+                  0,
+                ),
                 sliver: SliverGrid(
                   delegate: SliverChildBuilderDelegate(
                     (context, idx) {
@@ -1898,16 +1914,23 @@ class _HomeTimelineViewState extends State<HomeTimelineView> {
         else
           scrollView,
         if (scrubberEnabled)
-          TimelineFastScrubber(
-            theme: theme,
-            scrollController: scrollCtrl,
-            stops: stops,
-            totalPhotoCount: entries.length,
-            enabled: scrubberEnabled,
-            topInset: 8,
-            bottomInset: windowSpec.useLeftNavRail
-                ? safeBottom + 24
-                : safeBottom + 102,
+          Positioned.fill(
+            right: safeRight,
+            child: Stack(
+              children: <Widget>[
+                TimelineFastScrubber(
+                  theme: theme,
+                  scrollController: scrollCtrl,
+                  stops: stops,
+                  totalPhotoCount: entries.length,
+                  enabled: scrubberEnabled,
+                  topInset: 8,
+                  bottomInset: windowSpec.useLeftNavRail
+                      ? safeBottom + 24
+                      : safeBottom + 102,
+                ),
+              ],
+            ),
           ),
       ],
     );

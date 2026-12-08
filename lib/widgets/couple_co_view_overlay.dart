@@ -26,12 +26,14 @@ class CoViewMicroReactionDock extends StatelessWidget {
     required this.selectedBubble,
     required this.onSelectBubble,
     this.embeddedInTopBar = false,
+    this.enableBackdropBlur = false,
   });
 
   final AdaptivePhotoTheme theme;
   final String selectedBubble;
   final ValueChanged<String> onSelectBubble;
   final bool embeddedInTopBar;
+  final bool enableBackdropBlur;
 
   @override
   Widget build(BuildContext context) {
@@ -39,9 +41,11 @@ class CoViewMicroReactionDock extends StatelessWidget {
     final Widget chipsRow = Row(
       mainAxisSize: MainAxisSize.min,
       children: <Widget>[
-        for (var i = 0;
-            i < CoupleCoViewOverlay.microReactionBubbles.length;
-            i++) ...<Widget>[
+        for (
+          var i = 0;
+          i < CoupleCoViewOverlay.microReactionBubbles.length;
+          i++
+        ) ...<Widget>[
           _buildChip(
             index: i,
             label: CoupleCoViewOverlay.microReactionBubbles[i],
@@ -62,9 +66,12 @@ class CoViewMicroReactionDock extends StatelessWidget {
     }
 
     final bool isLight = theme.isLight;
-    final Color bg = isLight
-        ? theme.paperFrameBg.withValues(alpha: 0.86)
-        : theme.glassFill.withValues(alpha: 0.72);
+    final bool applyBlur = enableBackdropBlur && !reduceMotion;
+    final Color bg = applyBlur
+        ? (isLight
+              ? theme.paperFrameBg.withValues(alpha: 0.86)
+              : theme.glassFill.withValues(alpha: 0.72))
+        : theme.glassFillElevated;
     final Color borderColor = isLight
         ? theme.cardBorderColor
         : Colors.white.withValues(alpha: 0.13);
@@ -105,7 +112,7 @@ class CoViewMicroReactionDock extends StatelessWidget {
         ),
         child: ClipRRect(
           borderRadius: BorderRadius.circular(999),
-          child: !reduceMotion
+          child: applyBlur
               ? BackdropFilter(
                   filter: ui.ImageFilter.blur(sigmaX: 12.0, sigmaY: 12.0),
                   child: pillContainer,
@@ -289,6 +296,7 @@ class _CoupleCoViewOverlayState extends State<CoupleCoViewOverlay>
       value: 0.4,
     );
     widget.store.addListener(_onStoreChanged);
+    _syncRippleCleanupFromStore();
     WidgetsBinding.instance.addPostFrameCallback((_) {
       if (mounted) {
         _checkPartnerUnboundTransition();
@@ -318,20 +326,25 @@ class _CoupleCoViewOverlayState extends State<CoupleCoViewOverlay>
       oldWidget.store.removeListener(_onStoreChanged);
       _handledPartnerUnbound = false;
       widget.store.addListener(_onStoreChanged);
+      _syncRippleCleanupFromStore();
       WidgetsBinding.instance.addPostFrameCallback((_) {
         if (mounted) {
           _checkPartnerUnboundTransition();
           _syncBreathAnimation();
         }
       });
+    } else if (oldWidget.nowMsProvider != widget.nowMsProvider) {
+      _syncRippleCleanupFromStore();
     }
-    if (oldWidget.enableBreathPulse != widget.enableBreathPulse) {
+    if (oldWidget.enableBreathPulse != widget.enableBreathPulse ||
+        oldWidget.showTopBar != widget.showTopBar) {
       _syncBreathAnimation();
     }
   }
 
   void _onStoreChanged() {
     if (!mounted) return;
+    _syncRippleCleanupFromStore();
     if (widget.store.isPaired) {
       _handledPartnerUnbound = false;
       _syncBreathAnimation();
@@ -351,6 +364,20 @@ class _CoupleCoViewOverlayState extends State<CoupleCoViewOverlay>
         _checkPartnerUnboundTransition();
       }
     }
+  }
+
+  void _syncRippleCleanupFromStore() {
+    if (!widget.store.isPaired && widget.store.hasUnreadPartnerUnboundNotice) {
+      _scheduleRippleCleanup(const <CoViewRipple>[], 0);
+      return;
+    }
+    final state = widget.store.coViewState;
+    final nowMs =
+        widget.nowMsProvider?.call() ?? DateTime.now().millisecondsSinceEpoch;
+    final ripples = state == null
+        ? const <CoViewRipple>[]
+        : state.liveRipplesAt(nowMs);
+    _scheduleRippleCleanup(ripples, nowMs);
   }
 
   void _checkPartnerUnboundTransition() {
@@ -375,6 +402,7 @@ class _CoupleCoViewOverlayState extends State<CoupleCoViewOverlay>
     if (!mounted) return;
     final reduceMotion = AppMotion.reduceMotionOf(context);
     final shouldAnimate =
+        widget.showTopBar &&
         widget.enableBreathPulse &&
         !reduceMotion &&
         !_handledPartnerUnbound &&
@@ -416,6 +444,7 @@ class _CoupleCoViewOverlayState extends State<CoupleCoViewOverlay>
       _scheduledCleanupAtMs = null;
       if (mounted) {
         setState(() {});
+        _syncRippleCleanupFromStore();
       }
     });
   }
@@ -497,11 +526,11 @@ class _CoupleCoViewOverlayState extends State<CoupleCoViewOverlay>
   Widget build(BuildContext context) {
     return AnimatedBuilder(
       animation: widget.store,
-      builder: (context, _) {
+      child: widget.child,
+      builder: (context, child) {
         if (!widget.store.isPaired &&
             widget.store.hasUnreadPartnerUnboundNotice) {
-          _scheduleRippleCleanup(const <CoViewRipple>[], 0);
-          return widget.child ?? const SizedBox.shrink();
+          return child ?? const SizedBox.shrink();
         }
         final state = widget.store.coViewState;
         final isLeader =
@@ -514,7 +543,6 @@ class _CoupleCoViewOverlayState extends State<CoupleCoViewOverlay>
         final ripples = state == null
             ? const <CoViewRipple>[]
             : state.liveRipplesAt(nowMs);
-        _scheduleRippleCleanup(ripples, nowMs);
 
         return LayoutBuilder(
           builder: (context, constraints) {
@@ -526,7 +554,7 @@ class _CoupleCoViewOverlayState extends State<CoupleCoViewOverlay>
             return Stack(
               fit: StackFit.expand,
               children: <Widget>[
-                if (widget.child != null) widget.child!,
+                ?child,
                 // 全屏显式单击捕捉层：消费轻点并发射指尖涟漪，绝不透传给底层导致切纯净态或误退看图；
                 // 左右滑翻页、下拉退出与双指缩放走 Drag/Scale 通道，不受单击手势干扰。
                 Positioned.fill(
@@ -570,7 +598,7 @@ class _CoupleCoViewOverlayState extends State<CoupleCoViewOverlay>
                       child: Padding(
                         padding: EdgeInsets.fromLTRB(
                           14,
-                          widget.topInset > 0 ? 4 : 8,
+                          widget.topInset > 0 ? 0 : 3,
                           14,
                           0,
                         ),
@@ -643,139 +671,170 @@ class _CoupleCoViewOverlayState extends State<CoupleCoViewOverlay>
       statusText = '同屏 · $_partnerName 正在翻页';
     }
 
-    return GestureDetector(
-      behavior: HitTestBehavior.opaque,
-      onTap: () {},
-      child: Container(
-        key: const Key('co_view_top_breath_bar'),
-        constraints: const BoxConstraints(minHeight: 34),
-        padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 3),
-        decoration: BoxDecoration(
-          color: bg,
-          borderRadius: BorderRadius.circular(999),
-          border: Border.all(
-            color: liveTogether
-                ? widget.theme.cardBorderColor
-                : widget.theme.warmGoldInk.withValues(alpha: 0.45),
-            width: 0.65,
+    return Stack(
+      alignment: Alignment.center,
+      children: <Widget>[
+        Positioned(
+          left: 0,
+          right: 0,
+          child: GestureDetector(
+            behavior: HitTestBehavior.opaque,
+            onTap: () {},
+            child: Container(
+              key: const Key('co_view_top_breath_bar'),
+              height: 34,
+              decoration: BoxDecoration(
+                color: bg,
+                borderRadius: BorderRadius.circular(999),
+                border: Border.all(
+                  color: liveTogether
+                      ? widget.theme.cardBorderColor
+                      : widget.theme.warmGoldInk.withValues(alpha: 0.45),
+                  width: 0.65,
+                ),
+                boxShadow: widget.theme.opticalCardShadows(compact: true),
+              ),
+            ),
           ),
-          boxShadow: widget.theme.opticalCardShadows(compact: true),
         ),
-        child: Row(
-          mainAxisSize: MainAxisSize.min,
-          crossAxisAlignment: CrossAxisAlignment.center,
-          children: <Widget>[
-            RepaintBoundary(
-              child: AnimatedBuilder(
-                animation: _breathCtrl,
-                builder: (context, _) {
-                  final pulse = 0.45 + 0.55 * _breathCtrl.value;
-                  return Container(
-                    key: const Key('co_view_status_dot'),
-                    width: 7.5,
-                    height: 7.5,
-                    decoration: BoxDecoration(
-                      shape: BoxShape.circle,
-                      color: statusColor.withValues(alpha: pulse),
-                    ),
-                  );
-                },
-              ),
+        ConstrainedBox(
+          constraints: const BoxConstraints(minHeight: 44),
+          child: Padding(
+            padding: EdgeInsets.only(
+              left: 10,
+              right: widget.onExitCoView != null ? 0 : 10,
             ),
-            const SizedBox(width: 7),
-            Flexible(
-              child: Text(
-                statusText,
-                key: const Key('co_view_status_text'),
-                maxLines: 1,
-                overflow: TextOverflow.ellipsis,
-                style: ThemeTypography.editorialCaptionStyle(
-                  color: widget.theme.textPrimary,
-                  fontSize: 11.6,
-                  fontWeight: FontWeight.w500,
+            child: Row(
+              mainAxisSize: MainAxisSize.min,
+              crossAxisAlignment: CrossAxisAlignment.center,
+              children: <Widget>[
+                RepaintBoundary(
+                  child: AnimatedBuilder(
+                    animation: _breathCtrl,
+                    builder: (context, _) {
+                      final pulse = 0.45 + 0.55 * _breathCtrl.value;
+                      return Container(
+                        key: const Key('co_view_status_dot'),
+                        width: 7.5,
+                        height: 7.5,
+                        decoration: BoxDecoration(
+                          shape: BoxShape.circle,
+                          color: statusColor.withValues(alpha: pulse),
+                        ),
+                      );
+                    },
+                  ),
                 ),
-              ),
-            ),
-            if (!isLeader) ...<Widget>[
-              const SizedBox(width: 6),
-              Semantics(
-                button: true,
-                enabled: !_takingControl,
-                label: '换我来翻，接力同屏主控权',
-                child: SpringPressable(
-                  key: const Key('co_view_take_control_btn'),
-                  onTap: _takingControl ? null : _handleTakeControl,
-                  borderRadius: 999,
-                  child: Container(
-                    height: 26,
-                    padding: const EdgeInsets.symmetric(horizontal: 9),
-                    alignment: Alignment.center,
-                    decoration: BoxDecoration(
-                      color: widget.theme.controlActiveBg.withValues(
-                        alpha: _takingControl ? 0.55 : 1.0,
-                      ),
-                      borderRadius: BorderRadius.circular(999),
-                    ),
-                    child: Text(
-                      _takingControl ? '切换中…' : '换我来翻',
-                      maxLines: 1,
-                      overflow: TextOverflow.ellipsis,
-                      style: ThemeTypography.editorialCaptionStyle(
-                        color: widget.theme.controlActiveFg,
-                        fontSize: 11.0,
-                        fontWeight: FontWeight.w600,
-                      ),
+                const SizedBox(width: 7),
+                Flexible(
+                  child: Text(
+                    statusText,
+                    key: const Key('co_view_status_text'),
+                    maxLines: 1,
+                    overflow: TextOverflow.ellipsis,
+                    style: ThemeTypography.editorialCaptionStyle(
+                      color: widget.theme.textPrimary,
+                      fontSize: 11.6,
+                      fontWeight: FontWeight.w500,
                     ),
                   ),
                 ),
-              ),
-            ],
-            if (widget.inlineMicroDockInTopBar) ...<Widget>[
-              const SizedBox(width: 8),
-              Container(
-                width: 0.6,
-                height: 16,
-                color: widget.theme.cardBorderColor,
-              ),
-              const SizedBox(width: 6),
-              CoViewMicroReactionDock(
-                theme: widget.theme,
-                selectedBubble: _effectiveSelectedMicroBubble,
-                onSelectBubble: (next) {
-                  _updateSelectedMicroBubble(next);
-                  if (next.isNotEmpty) {
-                    widget.onInlineMicroBubbleEmit?.call(next);
-                  }
-                },
-                embeddedInTopBar: true,
-              ),
-            ],
-            if (widget.onExitCoView != null) ...<Widget>[
-              const SizedBox(width: 4),
-              Semantics(
-                button: true,
-                label: '退出同屏一起翻',
-                child: SpringPressable(
-                  key: const Key('co_view_exit_btn'),
-                  onTap: widget.onExitCoView,
-                  borderRadius: 999,
-                  child: SizedBox(
-                    width: 28,
-                    height: 28,
-                    child: Center(
-                      child: Icon(
-                        Icons.close_rounded,
-                        size: 15,
-                        color: widget.theme.textSecondary,
+                if (!isLeader) ...<Widget>[
+                  const SizedBox(width: 6),
+                  Semantics(
+                    button: true,
+                    enabled: !_takingControl,
+                    label: '换我来翻，接力同屏主控权',
+                    child: SpringPressable(
+                      key: const Key('co_view_take_control_btn'),
+                      onTap: _takingControl ? null : _handleTakeControl,
+                      borderRadius: 999,
+                      child: ConstrainedBox(
+                        constraints: const BoxConstraints(
+                          minWidth: 44,
+                          minHeight: 42,
+                        ),
+                        child: Center(
+                          child: Container(
+                            height: 26,
+                            padding: const EdgeInsets.symmetric(horizontal: 9),
+                            alignment: Alignment.center,
+                            decoration: BoxDecoration(
+                              color: widget.theme.controlActiveBg.withValues(
+                                alpha: _takingControl ? 0.55 : 1.0,
+                              ),
+                              borderRadius: BorderRadius.circular(999),
+                            ),
+                            child: Text(
+                              _takingControl ? '切换中…' : '换我来翻',
+                              maxLines: 1,
+                              overflow: TextOverflow.ellipsis,
+                              style: ThemeTypography.editorialCaptionStyle(
+                                color: widget.theme.controlActiveFg,
+                                fontSize: 11.0,
+                                fontWeight: FontWeight.w600,
+                              ),
+                            ),
+                          ),
+                        ),
                       ),
                     ),
                   ),
-                ),
-              ),
-            ],
-          ],
+                ],
+                if (widget.inlineMicroDockInTopBar) ...<Widget>[
+                  const SizedBox(width: 8),
+                  Container(
+                    width: 0.6,
+                    height: 16,
+                    color: widget.theme.cardBorderColor,
+                  ),
+                  const SizedBox(width: 6),
+                  CoViewMicroReactionDock(
+                    theme: widget.theme,
+                    selectedBubble: _effectiveSelectedMicroBubble,
+                    onSelectBubble: (next) {
+                      _updateSelectedMicroBubble(next);
+                      if (next.isNotEmpty) {
+                        widget.onInlineMicroBubbleEmit?.call(next);
+                      }
+                    },
+                    embeddedInTopBar: true,
+                  ),
+                ],
+                if (widget.onExitCoView != null) ...<Widget>[
+                  const SizedBox(width: 2),
+                  Semantics(
+                    button: true,
+                    label: '退出同屏一起翻',
+                    child: SpringPressable(
+                      key: const Key('co_view_exit_btn'),
+                      onTap: widget.onExitCoView,
+                      borderRadius: 999,
+                      child: SizedBox(
+                        width: 44,
+                        height: 44,
+                        child: Center(
+                          child: SizedBox(
+                            width: 28,
+                            height: 28,
+                            child: Center(
+                              child: Icon(
+                                Icons.close_rounded,
+                                size: 15,
+                                color: widget.theme.textSecondary,
+                              ),
+                            ),
+                          ),
+                        ),
+                      ),
+                    ),
+                  ),
+                ],
+              ],
+            ),
+          ),
         ),
-      ),
+      ],
     );
   }
 

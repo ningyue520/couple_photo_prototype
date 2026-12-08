@@ -27,6 +27,7 @@ class DeskFloatingNavRail extends StatefulWidget {
     required this.onSearchTap,
     required this.onAtmosphereTap,
     this.onSettingsTap,
+    this.onClockAlbumTap,
     this.onVaultSecretTrigger,
     this.onBrandTap,
     this.onActiveTabDoubleTap,
@@ -44,6 +45,7 @@ class DeskFloatingNavRail extends StatefulWidget {
   final VoidCallback onSearchTap;
   final VoidCallback onAtmosphereTap;
   final VoidCallback? onSettingsTap;
+  final VoidCallback? onClockAlbumTap;
   final VoidCallback? onVaultSecretTrigger;
   final VoidCallback? onBrandTap;
   final ValueChanged<HomeTab>? onActiveTabDoubleTap;
@@ -224,7 +226,10 @@ class _DeskFloatingNavRailState extends State<DeskFloatingNavRail>
                     compact: compact,
                   );
 
-                  final int utilityCount = widget.onSettingsTap != null ? 3 : 2;
+                  final int utilityCount =
+                      2 +
+                      (widget.onSettingsTap != null ? 1 : 0) +
+                      (widget.onClockAlbumTap != null ? 1 : 0);
                   final double toolGap = compact ? 2.0 : 4.0;
                   final bool showCouplePillInRail = _shouldShowCouplePill();
                   final double brandNeeded =
@@ -627,6 +632,17 @@ class _DeskFloatingNavRailState extends State<DeskFloatingNavRail>
           accentTint: true,
           onTap: widget.onAtmosphereTap,
         ),
+        if (widget.onClockAlbumTap != null) ...<Widget>[
+          SizedBox(height: toolGap),
+          _RailUtilityButton(
+            buttonKey: const Key('rail_clock_album_btn'),
+            icon: Icons.schedule_rounded,
+            semanticLabel: '全屏桌面时钟',
+            size: utilitySize,
+            theme: theme,
+            onTap: widget.onClockAlbumTap!,
+          ),
+        ],
         if (widget.onSettingsTap != null) ...<Widget>[
           SizedBox(height: toolGap),
           _RailUtilityButton(

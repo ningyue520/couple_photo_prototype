@@ -1,6 +1,7 @@
 import 'dart:async';
 import 'dart:math' as math;
 
+import 'package:flutter/scheduler.dart';
 import 'package:material_ui/material_ui.dart';
 
 import '../services/diagnostic_log_service.dart';
@@ -37,11 +38,13 @@ class VaultSetupSheet extends StatefulWidget {
     required this.vaultStore,
     required this.theme,
     this.isChangeMode = false,
+    this.dismissibleNotifier,
   });
 
   final VaultStore vaultStore;
   final AdaptivePhotoTheme theme;
   final bool isChangeMode;
+  final ValueNotifier<bool>? dismissibleNotifier;
 
   /// 弹出隐私暗室配置面板；首次设置或改密成功返回 `true`，取消或关闭返回 `null`/`false`。
   static Future<bool?> show(
@@ -49,12 +52,16 @@ class VaultSetupSheet extends StatefulWidget {
     required VaultStore vaultStore,
     required AdaptivePhotoTheme theme,
     bool isChangeMode = false,
-  }) {
+  }) async {
     V3HapticsBridge.trigger('light_tap');
+    final dismissibleNotifier = ValueNotifier<bool>(true);
     return showGalleryModalSheet<bool>(
       context: context,
       theme: theme,
       showDragHandle: false,
+      showFloatingClose: false,
+      dismissibleListenable: dismissibleNotifier,
+      ownedNotifiers: <ChangeNotifier>[dismissibleNotifier],
       contentPadding: EdgeInsets.zero,
       maxHeightFactor: 0.90,
       presentation: GallerySheetPresentation.dialog,
@@ -62,6 +69,7 @@ class VaultSetupSheet extends StatefulWidget {
         vaultStore: vaultStore,
         theme: theme,
         isChangeMode: isChangeMode,
+        dismissibleNotifier: dismissibleNotifier,
       ),
     );
   }
@@ -74,6 +82,10 @@ class _VaultSetupSheetState extends State<VaultSetupSheet> {
   static const int _minPinLength = 4;
   static const int _defaultPinLength = 6;
   static const int _maxPinLength = 8;
+  static int _secureTokenSeq = 0;
+
+  late final String _transientScreenSecureToken =
+      'vault_setup_sheet_${++_secureTokenSeq}';
 
   late _VaultSheetStep _step;
   String _activeDigits = '';
@@ -90,12 +102,73 @@ class _VaultSetupSheetState extends State<VaultSetupSheet> {
       widget.isChangeMode && widget.vaultStore.isDecoyMode;
   bool get _isKeypadStep => _step != _VaultSheetStep.overview;
 
+  void _syncDismissibleNotifier() {
+    if (!mounted) return;
+    final notifier = widget.dismissibleNotifier;
+    if (notifier == null) return;
+    final canDismiss = !_busy;
+    if (notifier.value != canDismiss) {
+      notifier.value = canDismiss;
+    }
+  }
+
+  VaultStore? _transientSecureStore;
+
+  void _runWhenTreeUnlocked(VoidCallback action) {
+    final phase = SchedulerBinding.instance.schedulerPhase;
+    if (phase == SchedulerPhase.idle ||
+        phase == SchedulerPhase.postFrameCallbacks) {
+      action();
+    } else {
+      WidgetsBinding.instance.addPostFrameCallback((_) => action());
+    }
+  }
+
+  void _syncTransientScreenSecure(VaultStore? nextStore) {
+    if (identical(_transientSecureStore, nextStore)) return;
+    final prev = _transientSecureStore;
+    _transientSecureStore = nextStore;
+    _runWhenTreeUnlocked(() {
+      if (prev != null && !identical(_transientSecureStore, prev)) {
+        unawaited(
+          prev.releaseTransientScreenSecure(_transientScreenSecureToken),
+        );
+      }
+      if (nextStore != null &&
+          mounted &&
+          identical(_transientSecureStore, nextStore)) {
+        unawaited(
+          nextStore.acquireTransientScreenSecure(_transientScreenSecureToken),
+        );
+      }
+    });
+  }
+
   @override
   void initState() {
     super.initState();
     _step = widget.isChangeMode
         ? _VaultSheetStep.overview
         : _VaultSheetStep.setupPrimary;
+    _syncTransientScreenSecure(widget.vaultStore);
+    _syncDismissibleNotifier();
+  }
+
+  @override
+  void didUpdateWidget(covariant VaultSetupSheet oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    if (!identical(oldWidget.vaultStore, widget.vaultStore)) {
+      _syncTransientScreenSecure(widget.vaultStore);
+    }
+    if (!identical(oldWidget.dismissibleNotifier, widget.dismissibleNotifier)) {
+      _syncDismissibleNotifier();
+    }
+  }
+
+  @override
+  void dispose() {
+    _syncTransientScreenSecure(null);
+    super.dispose();
   }
 
   String _describeVaultError(VaultException error) {
@@ -228,6 +301,7 @@ class _VaultSetupSheetState extends State<VaultSetupSheet> {
       _togglingBiometric = true;
       _errorText = null;
     });
+    _syncDismissibleNotifier();
     try {
       final next = await widget.vaultStore.setBiometricEnabled(enabled);
       if (!mounted) return;
@@ -253,6 +327,9 @@ class _VaultSetupSheetState extends State<VaultSetupSheet> {
     } finally {
       if (mounted) {
         setState(() => _togglingBiometric = false);
+        _syncDismissibleNotifier();
+      } else {
+        _togglingBiometric = false;
       }
     }
   }
@@ -416,6 +493,7 @@ class _VaultSetupSheetState extends State<VaultSetupSheet> {
       _submitting = true;
       _errorText = null;
     });
+    _syncDismissibleNotifier();
     try {
       await widget.vaultStore.setupVault(
         primaryPin: _primaryPinBuffer,
@@ -444,6 +522,9 @@ class _VaultSetupSheetState extends State<VaultSetupSheet> {
     } finally {
       if (mounted) {
         setState(() => _submitting = false);
+        _syncDismissibleNotifier();
+      } else {
+        _submitting = false;
       }
     }
   }
@@ -459,6 +540,7 @@ class _VaultSetupSheetState extends State<VaultSetupSheet> {
       _submitting = true;
       _errorText = null;
     });
+    _syncDismissibleNotifier();
     try {
       await widget.vaultStore.changePins(
         currentPrimaryPin: currentPin,
@@ -496,6 +578,9 @@ class _VaultSetupSheetState extends State<VaultSetupSheet> {
     } finally {
       if (mounted) {
         setState(() => _submitting = false);
+        _syncDismissibleNotifier();
+      } else {
+        _submitting = false;
       }
     }
   }

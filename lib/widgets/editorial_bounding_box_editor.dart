@@ -210,6 +210,7 @@ class EditorialBoundingBoxEditor extends StatefulWidget {
     this.onOffsetChanged,
     this.onResizeStart,
     this.onResizeEnd,
+    this.onDragActiveChanged,
     this.onDismissSelection,
   });
 
@@ -322,6 +323,9 @@ class EditorialBoundingBoxEditor extends StatefulWidget {
   final ValueChanged<Offset>? onOffsetChanged;
   final ValueChanged<BoundingBoxCorner>? onResizeStart;
   final VoidCallback? onResizeEnd;
+
+  /// 角柄缩放或主体平移拖拽开始/结束（含取消）时成对回调，供外层画布临时锁定滚动。
+  final ValueChanged<bool>? onDragActiveChanged;
   final VoidCallback? onDismissSelection;
 
   @override
@@ -332,6 +336,7 @@ class EditorialBoundingBoxEditor extends StatefulWidget {
 class _EditorialBoundingBoxEditorState extends State<EditorialBoundingBoxEditor>
     with SingleTickerProviderStateMixin {
   late final AnimationController _revealController;
+  late final CurvedAnimation _revealOpacityAnimation;
   BoundingBoxCorner? _activeCorner;
   double _dragStartScale = 1.0;
   Offset _cumulativeDragDelta = Offset.zero;
@@ -343,6 +348,24 @@ class _EditorialBoundingBoxEditorState extends State<EditorialBoundingBoxEditor>
   Offset _cumulativePanDelta = Offset.zero;
   bool _panSnappedX = false;
   bool _panSnappedY = false;
+  bool _dragActiveNotified = false;
+
+  bool get _isAnyDragActive => _activeCorner != null || _bodyPanning;
+
+  void _syncDragActiveNotification({bool deferRelease = false}) {
+    final bool active = _isAnyDragActive;
+    if (active == _dragActiveNotified) return;
+    _dragActiveNotified = active;
+    final ValueChanged<bool>? callback = widget.onDragActiveChanged;
+    if (callback == null) return;
+    if (deferRelease && !active) {
+      WidgetsBinding.instance.addPostFrameCallback((_) {
+        callback(false);
+      });
+      return;
+    }
+    callback(active);
+  }
 
   @override
   void initState() {
@@ -351,6 +374,10 @@ class _EditorialBoundingBoxEditorState extends State<EditorialBoundingBoxEditor>
       vsync: this,
       duration: const Duration(milliseconds: 190),
       value: widget.selected ? 1.0 : 0.0,
+    );
+    _revealOpacityAnimation = CurvedAnimation(
+      parent: _revealController,
+      curve: Curves.easeOutCubic,
     );
   }
 
@@ -363,6 +390,7 @@ class _EditorialBoundingBoxEditorState extends State<EditorialBoundingBoxEditor>
         _bodyPanning = false;
         _panSnappedX = false;
         _panSnappedY = false;
+        _syncDragActiveNotification(deferRelease: true);
         _revealController.stop();
         _revealController.value = 0.0;
         return;
@@ -378,6 +406,16 @@ class _EditorialBoundingBoxEditorState extends State<EditorialBoundingBoxEditor>
 
   @override
   void dispose() {
+    if (_dragActiveNotified) {
+      _dragActiveNotified = false;
+      final ValueChanged<bool>? callback = widget.onDragActiveChanged;
+      if (callback != null) {
+        WidgetsBinding.instance.addPostFrameCallback((_) {
+          callback(false);
+        });
+      }
+    }
+    _revealOpacityAnimation.dispose();
     _revealController.dispose();
     super.dispose();
   }
@@ -391,6 +429,7 @@ class _EditorialBoundingBoxEditorState extends State<EditorialBoundingBoxEditor>
       _cornerDragUnlocked = false;
       _scaleSnapLatched = (_dragStartScale - widget.minScale).abs() < 0.02;
     });
+    _syncDragActiveNotification();
     widget.onResizeStart?.call(corner);
   }
 
@@ -452,6 +491,7 @@ class _EditorialBoundingBoxEditorState extends State<EditorialBoundingBoxEditor>
       _cornerDragUnlocked = false;
       _scaleSnapLatched = false;
     });
+    _syncDragActiveNotification();
     widget.onResizeEnd?.call();
   }
 
@@ -467,6 +507,7 @@ class _EditorialBoundingBoxEditorState extends State<EditorialBoundingBoxEditor>
           widget.magneticGuidesEnabled &&
           widget.offset.dy.abs() <= widget.magneticSnapThreshold;
     });
+    _syncDragActiveNotification();
   }
 
   void _handleBodyPanUpdate(DragUpdateDetails details, Rect activeRect) {
@@ -496,10 +537,15 @@ class _EditorialBoundingBoxEditorState extends State<EditorialBoundingBoxEditor>
         (snapped.snappedY && !_panSnappedY)) {
       V3HapticsBridge.trigger('light_tap');
     }
-    setState(() {
-      _panSnappedX = snapped.snappedX;
-      _panSnappedY = snapped.snappedY;
-    });
+    if (_panSnappedX != snapped.snappedX ||
+        _panSnappedY != snapped.snappedY ||
+        !_bodyPanning) {
+      setState(() {
+        _bodyPanning = true;
+        _panSnappedX = snapped.snappedX;
+        _panSnappedY = snapped.snappedY;
+      });
+    }
     widget.onOffsetChanged?.call(snapped.offset);
   }
 
@@ -511,6 +557,7 @@ class _EditorialBoundingBoxEditorState extends State<EditorialBoundingBoxEditor>
       _panSnappedX = false;
       _panSnappedY = false;
     });
+    _syncDragActiveNotification();
   }
 
   @override
@@ -718,14 +765,8 @@ class _EditorialBoundingBoxEditorState extends State<EditorialBoundingBoxEditor>
                     return overlayBody;
                   }
 
-                  return AnimatedBuilder(
-                    animation: _revealController,
-                    builder: (context, child) {
-                      final double t = Curves.easeOutCubic.transform(
-                        _revealController.value.clamp(0.0, 1.0),
-                      );
-                      return Opacity(opacity: t, child: child);
-                    },
+                  return FadeTransition(
+                    opacity: _revealOpacityAnimation,
                     child: overlayBody,
                   );
                 },
@@ -745,10 +786,30 @@ class _EditorialBoundingBoxEditorState extends State<EditorialBoundingBoxEditor>
     required bool reduceMotion,
   }) {
     final Offset vertex = corner.vertexOf(activeRect);
-    final double maxLeft = math.max(0.0, stageSize.width - hitSize);
+    // 贴近画布最左/最右边缘的角柄热区向内侧偏移 10dp，避开 Android 系统边缘返回手势热区
+    const double horizontalEdgeGuard = 10.0;
+    final double safeEdgeInset = math.min(
+      horizontalEdgeGuard,
+      math.max(0.0, (stageSize.width - hitSize) * 0.5),
+    );
+    final double minLeft = safeEdgeInset;
+    final double maxLeft = math.max(
+      minLeft,
+      stageSize.width - hitSize - safeEdgeInset,
+    );
     final double maxTop = math.max(0.0, stageSize.height - hitSize);
-    final double left = (vertex.dx - hitSize * 0.5).clamp(0.0, maxLeft);
+    final double left = (vertex.dx - hitSize * 0.5).clamp(minLeft, maxLeft);
     final double top = (vertex.dy - hitSize * 0.5).clamp(0.0, maxTop);
+    const double visualHalfMax = 13.0;
+    final double maxVisualShift = math.max(0.0, hitSize * 0.5 - visualHalfMax);
+    final double visualDx = (vertex.dx - (left + hitSize * 0.5)).clamp(
+      -maxVisualShift,
+      maxVisualShift,
+    );
+    final double visualDy = (vertex.dy - (top + hitSize * 0.5)).clamp(
+      -maxVisualShift,
+      maxVisualShift,
+    );
     final bool isDraggingThis = _activeCorner == corner;
     final bool anotherDragging = _activeCorner != null && !isDraggingThis;
 
@@ -774,53 +835,56 @@ class _EditorialBoundingBoxEditorState extends State<EditorialBoundingBoxEditor>
           onPanEnd: (_) => _handleCornerPanEnd(),
           onPanCancel: _handleCornerPanEnd,
           child: Center(
-            child: AnimatedOpacity(
-              duration: reduceMotion
-                  ? Duration.zero
-                  : const Duration(milliseconds: 140),
-              opacity: anotherDragging ? 0.42 : 1.0,
-              child: AnimatedContainer(
+            child: Transform.translate(
+              offset: Offset(visualDx, visualDy),
+              child: AnimatedOpacity(
                 duration: reduceMotion
                     ? Duration.zero
-                    : const Duration(milliseconds: 150),
-                curve: Curves.easeOutCubic,
-                width: isDraggingThis ? 26.0 : 14.0,
-                height: isDraggingThis ? 26.0 : 14.0,
-                decoration: BoxDecoration(
-                  shape: BoxShape.circle,
-                  color: isDraggingThis
-                      ? theme.controlActiveBg
-                      : theme.paperFrameBg,
-                  border: Border.all(
+                    : const Duration(milliseconds: 140),
+                opacity: anotherDragging ? 0.42 : 1.0,
+                child: AnimatedContainer(
+                  duration: reduceMotion
+                      ? Duration.zero
+                      : const Duration(milliseconds: 150),
+                  curve: Curves.easeOutCubic,
+                  width: isDraggingThis ? 26.0 : 14.0,
+                  height: isDraggingThis ? 26.0 : 14.0,
+                  decoration: BoxDecoration(
+                    shape: BoxShape.circle,
                     color: isDraggingThis
-                        ? theme.controlActiveFg.withValues(alpha: 0.25)
-                        : theme.accent,
-                    width: isDraggingThis ? 1.2 : 1.8,
-                  ),
-                  boxShadow: <BoxShadow>[
-                    BoxShadow(
-                      color: theme.pack.opticalShadowInk.withValues(
-                        alpha: theme.isLight ? 0.16 : 0.42,
-                      ),
-                      blurRadius: isDraggingThis ? 10.0 : 5.0,
-                      offset: const Offset(0, 2),
+                        ? theme.controlActiveBg
+                        : theme.paperFrameBg,
+                    border: Border.all(
+                      color: isDraggingThis
+                          ? theme.controlActiveFg.withValues(alpha: 0.25)
+                          : theme.accent,
+                      width: isDraggingThis ? 1.2 : 1.8,
                     ),
-                  ],
-                ),
-                child: isDraggingThis
-                    ? Center(
-                        child: CustomPaint(
-                          key: ValueKey<String>(
-                            'bbox_handle_arrow_${corner.keySuffix}',
-                          ),
-                          size: const Size(14, 14),
-                          painter: _DiagonalResizeArrowPainter(
-                            color: theme.controlActiveFg,
-                            angleRadians: corner.diagonalAngleRadians,
-                          ),
+                    boxShadow: <BoxShadow>[
+                      BoxShadow(
+                        color: theme.pack.opticalShadowInk.withValues(
+                          alpha: theme.isLight ? 0.16 : 0.42,
                         ),
-                      )
-                    : null,
+                        blurRadius: isDraggingThis ? 10.0 : 5.0,
+                        offset: const Offset(0, 2),
+                      ),
+                    ],
+                  ),
+                  child: isDraggingThis
+                      ? Center(
+                          child: CustomPaint(
+                            key: ValueKey<String>(
+                              'bbox_handle_arrow_${corner.keySuffix}',
+                            ),
+                            size: const Size(14, 14),
+                            painter: _DiagonalResizeArrowPainter(
+                              color: theme.controlActiveFg,
+                              angleRadians: corner.diagonalAngleRadians,
+                            ),
+                          ),
+                        )
+                      : null,
+                ),
               ),
             ),
           ),

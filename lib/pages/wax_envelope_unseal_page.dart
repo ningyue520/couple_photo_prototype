@@ -2,14 +2,17 @@ import 'dart:async';
 import 'dart:convert';
 import 'dart:math' as math;
 
+import 'package:flutter/scheduler.dart';
 import 'package:flutter/services.dart';
 import 'package:material_ui/material_ui.dart';
 
 import '../models/album_model.dart';
+import '../models/text_highlight_span.dart';
 import '../models/time_capsule_model.dart';
 import '../models/voice_note_model.dart';
 import '../models/wax_envelope_model.dart';
 import '../services/album_library_store.dart';
+import '../services/diagnostic_log_service.dart';
 import '../services/memory_interaction_store.dart';
 import '../services/rituals_store.dart';
 import '../services/vault_store.dart';
@@ -78,18 +81,67 @@ class WaxEnvelopeUnsealPage extends StatefulWidget {
 }
 
 class _WaxEnvelopeUnsealPageState extends State<WaxEnvelopeUnsealPage> {
+  static int _secureTokenSeq = 0;
+
+  late final String _transientScreenSecureToken =
+      'wax_envelope_unseal_${++_secureTokenSeq}';
+
   final TextEditingController _passphraseController = TextEditingController();
 
   WaxEnvelopeInspectResult? _inspect;
   String? _activeSessionId;
   bool _busy = false;
   bool _committed = false;
+  bool _obscurePassphrase = true;
   String? _errorText;
   Timer? _cooldownTimer;
   int _cooldownRemainingSeconds = 0;
 
   _AlbumImportTargetMode _targetMode = _AlbumImportTargetMode.newAlbum;
   String? _mergeAlbumId;
+  VaultStore? _transientSecureStore;
+
+  bool get _needsTransientScreenSecure =>
+      (_inspect?.needsPassphrase == true) ||
+      (_targetMode == _AlbumImportTargetMode.privateVault);
+
+  void _runWhenTreeUnlocked(VoidCallback action) {
+    final phase = SchedulerBinding.instance.schedulerPhase;
+    if (phase == SchedulerPhase.idle ||
+        phase == SchedulerPhase.postFrameCallbacks) {
+      action();
+    } else {
+      WidgetsBinding.instance.addPostFrameCallback((_) => action());
+    }
+  }
+
+  void _syncTransientScreenSecure({bool forceRelease = false}) {
+    final VaultStore? resolvedStore = forceRelease
+        ? null
+        : (_needsTransientScreenSecure
+              ? (widget.vaultStore ??
+                    (mounted ? VaultScope.maybeOf(context) : null))
+              : null);
+    if (identical(_transientSecureStore, resolvedStore)) return;
+    final prev = _transientSecureStore;
+    _transientSecureStore = resolvedStore;
+    _runWhenTreeUnlocked(() {
+      if (prev != null && !identical(_transientSecureStore, prev)) {
+        unawaited(
+          prev.releaseTransientScreenSecure(_transientScreenSecureToken),
+        );
+      }
+      if (resolvedStore != null &&
+          mounted &&
+          identical(_transientSecureStore, resolvedStore)) {
+        unawaited(
+          resolvedStore.acquireTransientScreenSecure(
+            _transientScreenSecureToken,
+          ),
+        );
+      }
+    });
+  }
 
   AdaptivePhotoTheme get _activeTheme => AdaptivePhotoTheme.fromGalleryTheme(
     themeId: widget.libraryStore.effectiveGalleryTheme(),
@@ -143,7 +195,22 @@ class _WaxEnvelopeUnsealPageState extends State<WaxEnvelopeUnsealPage> {
   }
 
   @override
+  void didChangeDependencies() {
+    super.didChangeDependencies();
+    _syncTransientScreenSecure();
+  }
+
+  @override
+  void didUpdateWidget(covariant WaxEnvelopeUnsealPage oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    if (!identical(oldWidget.vaultStore, widget.vaultStore)) {
+      _syncTransientScreenSecure();
+    }
+  }
+
+  @override
   void dispose() {
+    _syncTransientScreenSecure(forceRelease: true);
     _clearCooldown();
     final sessionId = _activeSessionId;
     if (sessionId != null && !_committed) {
@@ -169,21 +236,48 @@ class _WaxEnvelopeUnsealPageState extends State<WaxEnvelopeUnsealPage> {
       _busy = true;
       _errorText = null;
     });
-    final res = await WaxEnvelopeService.instance.inspectEnvelope(uri: uri);
-    if (!mounted) return;
-    if (res.isCancelled) {
-      setState(() => _busy = false);
-      return;
+    try {
+      final res = await WaxEnvelopeService.instance.inspectEnvelope(uri: uri);
+      if (!mounted) {
+        if (res.sessionId != null) {
+          unawaited(
+            WaxEnvelopeService.instance.cancelEnvelopeSession(res.sessionId!),
+          );
+        }
+        return;
+      }
+      if (res.isCancelled) {
+        return;
+      }
+      setState(() {
+        _inspect = res;
+        _activeSessionId = res.sessionId;
+        _passphraseController.clear();
+        _errorText = res.isFailure
+            ? _friendlyError(res.errorCode, fallback: '无法识别该火漆信封文件')
+            : null;
+      });
+      _syncTransientScreenSecure();
+    } catch (error) {
+      DiagnosticLogService.instance.record(
+        module: 'wax_envelope',
+        action: 'inspect',
+        code: error is PlatformException ? error.code : 'inspect_failed',
+      );
+      if (mounted) {
+        setState(() {
+          _errorText = error is PlatformException
+              ? _friendlyError(error.code, fallback: '读取火漆信封失败，请重试')
+              : '读取火漆信封失败，请确认文件完整后重试';
+        });
+      }
+    } finally {
+      if (mounted) {
+        setState(() => _busy = false);
+      } else {
+        _busy = false;
+      }
     }
-    setState(() {
-      _busy = false;
-      _inspect = res;
-      _activeSessionId = res.sessionId;
-      _passphraseController.clear();
-      _errorText = res.isFailure
-          ? _friendlyError(res.errorCode, fallback: '无法识别该火漆信封文件')
-          : null;
-    });
   }
 
   Future<void> _unlockWithPassphrase() async {
@@ -199,36 +293,67 @@ class _WaxEnvelopeUnsealPageState extends State<WaxEnvelopeUnsealPage> {
       _busy = true;
       _errorText = null;
     });
-    final res = await WaxEnvelopeService.instance.unlockEnvelope(
-      sessionId: sessionId,
-      passphrase: pass,
-    );
-    if (!mounted) return;
-    if (res.isInCooldown) {
-      setState(() {
-        _busy = false;
-        if (res.sessionId != null) _activeSessionId = res.sessionId;
-        _startCooldownCountdown(res.cooldownRemainingMs);
-      });
-      return;
-    }
-    if (res.isWrongPassphrase) {
-      setState(() {
-        _busy = false;
-        _errorText = '口令不正确，请向对方确认后再试';
-      });
-      return;
-    }
-    _clearCooldown();
-    setState(() {
-      _busy = false;
-      if (res.isReady || res.needsPassphrase) {
-        _inspect = res;
-        if (res.sessionId != null) _activeSessionId = res.sessionId;
-      } else {
-        _errorText = _friendlyError(res.errorCode, fallback: '解锁失败，请重试');
+    try {
+      final res = await WaxEnvelopeService.instance.unlockEnvelope(
+        sessionId: sessionId,
+        passphrase: pass,
+      );
+      if (!mounted) {
+        if (res.sessionId != null && res.sessionId != sessionId) {
+          unawaited(
+            WaxEnvelopeService.instance.cancelEnvelopeSession(res.sessionId!),
+          );
+        }
+        return;
       }
-    });
+      if (res.isInCooldown) {
+        _passphraseController.clear();
+        setState(() {
+          if (res.sessionId != null) _activeSessionId = res.sessionId;
+          _startCooldownCountdown(res.cooldownRemainingMs);
+        });
+        return;
+      }
+      if (res.isWrongPassphrase) {
+        _passphraseController.clear();
+        setState(() {
+          _errorText = '口令不正确，请向对方确认后再试';
+        });
+        return;
+      }
+      _clearCooldown();
+      setState(() {
+        if (res.isReady || res.needsPassphrase) {
+          _inspect = res;
+          if (res.sessionId != null) _activeSessionId = res.sessionId;
+          if (res.isReady) {
+            _passphraseController.clear();
+          }
+        } else {
+          _errorText = _friendlyError(res.errorCode, fallback: '解锁失败，请重试');
+        }
+      });
+      _syncTransientScreenSecure();
+    } catch (error) {
+      DiagnosticLogService.instance.record(
+        module: 'wax_envelope',
+        action: 'unlock',
+        code: error is PlatformException ? error.code : 'unlock_failed',
+      );
+      if (mounted) {
+        setState(() {
+          _errorText = error is PlatformException
+              ? _friendlyError(error.code, fallback: '口令校验异常，请重试')
+              : '口令校验未能完成，请重试';
+        });
+      }
+    } finally {
+      if (mounted) {
+        setState(() => _busy = false);
+      } else {
+        _busy = false;
+      }
+    }
   }
 
   Future<void> _commitUnseal() async {
@@ -255,87 +380,108 @@ class _WaxEnvelopeUnsealPageState extends State<WaxEnvelopeUnsealPage> {
       _errorText = null;
     });
 
-    final existingShaList = <String>[];
-    if (importToVault && widget.vaultStore != null) {
-      for (final item in widget.vaultStore!.items) {
-        final sha = item.sha256?.trim();
-        if (sha != null && sha.isNotEmpty) {
-          existingShaList.add(sha);
-        }
-      }
-    } else if (!isCapsule &&
-        _targetMode == _AlbumImportTargetMode.mergeExisting &&
-        _mergeAlbumId != null) {
-      final target = widget.libraryStore.albumById(_mergeAlbumId!);
-      if (target != null) {
-        for (final p in target.photos) {
-          final sha = p.sha256?.trim();
+    try {
+      final existingShaList = <String>[];
+      if (importToVault && widget.vaultStore != null) {
+        for (final item in widget.vaultStore!.items) {
+          final sha = item.sha256?.trim();
           if (sha != null && sha.isNotEmpty) {
             existingShaList.add(sha);
           }
         }
+      } else if (!isCapsule &&
+          _targetMode == _AlbumImportTargetMode.mergeExisting &&
+          _mergeAlbumId != null) {
+        final target = widget.libraryStore.albumById(_mergeAlbumId!);
+        if (target != null) {
+          for (final p in target.photos) {
+            final sha = p.sha256?.trim();
+            if (sha != null && sha.isNotEmpty) {
+              existingShaList.add(sha);
+            }
+          }
+        }
       }
-    }
 
-    final commit = await WaxEnvelopeService.instance.commitEnvelopeImport(
-      sessionId: sessionId,
-      existingSha256List: existingShaList,
-      importToVault: importToVault,
-    );
-    if (!mounted) return;
-    if (!commit.isOk) {
-      setState(() {
-        _busy = false;
-        _errorText = _friendlyError(commit.errorCode, fallback: '破蜡收录未完成，已自动回滚');
-      });
-      return;
-    }
-
-    final resolvedType = commit.packageType ?? inspect.packageType;
-    if (resolvedType == WaxEnvelopePackageType.timeCapsule) {
-      final saved = await _finalizeTimeCapsuleImport(inspect, commit);
+      final commit = await WaxEnvelopeService.instance.commitEnvelopeImport(
+        sessionId: sessionId,
+        existingSha256List: existingShaList,
+        importToVault: importToVault,
+      );
       if (!mounted) return;
-      if (!saved) {
+      if (!commit.isOk) {
         setState(() {
-          _busy = false;
-          _errorText = '时光胶囊信解析失败，请确认文件完整';
+          _errorText = _friendlyError(
+            commit.errorCode,
+            fallback: '破蜡收录未完成，已自动回滚',
+          );
+        });
+        return;
+      }
+
+      final resolvedType = commit.packageType ?? inspect.packageType;
+      if (resolvedType == WaxEnvelopePackageType.timeCapsule) {
+        final saved = await _finalizeTimeCapsuleImport(inspect, commit);
+        if (!mounted) return;
+        if (!saved) {
+          setState(() {
+            _errorText = '时光胶囊信解析失败，请确认文件完整';
+          });
+          return;
+        }
+        _committed = true;
+        GlassToast.show(
+          context,
+          '时光胶囊信已收进「拾光 · 时光胶囊信」，静候启封日',
+          theme: _activeTheme,
+          icon: Icons.mark_email_unread_rounded,
+        );
+        if (ModalRoute.of(context)?.isCurrent == true) {
+          Navigator.of(context).pop(true);
+        }
+        return;
+      }
+
+      final summary = await _finalizeAlbumImport(
+        commit,
+        importToVault: importToVault,
+      );
+      if (!mounted) return;
+      if (summary == null) {
+        setState(() {
+          _errorText = '相册数据解析失败，请确认文件完整';
         });
         return;
       }
       _committed = true;
       GlassToast.show(
         context,
-        '时光胶囊信已收进「拾光 · 时光胶囊信」，静候启封日',
+        summary,
         theme: _activeTheme,
-        icon: Icons.mark_email_unread_rounded,
+        icon: Icons.check_circle_outline_rounded,
       );
       if (ModalRoute.of(context)?.isCurrent == true) {
         Navigator.of(context).pop(true);
       }
-      return;
-    }
-
-    final summary = await _finalizeAlbumImport(
-      commit,
-      importToVault: importToVault,
-    );
-    if (!mounted) return;
-    if (summary == null) {
-      setState(() {
+    } catch (error) {
+      DiagnosticLogService.instance.record(
+        module: 'wax_envelope',
+        action: 'commit_unseal',
+        code: error is PlatformException ? error.code : 'commit_failed',
+      );
+      if (mounted) {
+        setState(() {
+          _errorText = error is PlatformException
+              ? _friendlyError(error.code, fallback: '破蜡收录异常，已保护原图库')
+              : '破蜡收录未能完成，请重试';
+        });
+      }
+    } finally {
+      if (mounted) {
+        setState(() => _busy = false);
+      } else {
         _busy = false;
-        _errorText = '相册数据解析失败，请确认文件完整';
-      });
-      return;
-    }
-    _committed = true;
-    GlassToast.show(
-      context,
-      summary,
-      theme: _activeTheme,
-      icon: Icons.check_circle_outline_rounded,
-    );
-    if (ModalRoute.of(context)?.isCurrent == true) {
-      Navigator.of(context).pop(true);
+      }
     }
   }
 
@@ -519,6 +665,8 @@ class _WaxEnvelopeUnsealPageState extends State<WaxEnvelopeUnsealPage> {
   }) {
     final remappedHearts = <String, dynamic>{};
     final remappedWhispers = <String, dynamic>{};
+    final remappedWhisperHighlights =
+        <String, Map<String, List<Map<String, dynamic>>>>{};
     final remappedVoiceNotes = <String, dynamic>{};
     final rawHearts = raw['hearts'];
     if (rawHearts is Map) {
@@ -532,6 +680,47 @@ class _WaxEnvelopeUnsealPageState extends State<WaxEnvelopeUnsealPage> {
       for (final entry in rawWhispers.entries) {
         final mappedId = photoIdMap[entry.key.toString()];
         if (mappedId != null) remappedWhispers[mappedId] = entry.value;
+      }
+    }
+    final rawWhisperHighlights = raw['whisperHighlights'];
+    if (rawWhisperHighlights is Map) {
+      for (final entry in rawWhisperHighlights.entries) {
+        final rawKey = entry.key.toString();
+        final mappedId = photoIdMap[rawKey] ?? photoIdMap[rawKey.trim()];
+        final noteMap = entry.value;
+        if (mappedId == null || noteMap is! Map) continue;
+        final serializedNotes = <String, List<Map<String, dynamic>>>{};
+        for (final inner in noteMap.entries) {
+          final noteKey = inner.key.toString();
+          if (noteKey.isEmpty) continue;
+          final parsedSpans = TextHighlightSpan.parseList(inner.value);
+          if (parsedSpans.isEmpty) continue;
+          serializedNotes[noteKey] = parsedSpans
+              .map((span) => span.toJson())
+              .toList(growable: false);
+        }
+        if (serializedNotes.isNotEmpty) {
+          final bucket = remappedWhisperHighlights.putIfAbsent(
+            mappedId,
+            () => <String, List<Map<String, dynamic>>>{},
+          );
+          for (final noteEntry in serializedNotes.entries) {
+            final existing = bucket[noteEntry.key];
+            if (existing == null || existing.isEmpty) {
+              bucket[noteEntry.key] = noteEntry.value;
+            } else {
+              final merged = TextHighlightSpan.parseList(<Object?>[
+                ...existing,
+                ...noteEntry.value,
+              ]);
+              if (merged.isNotEmpty) {
+                bucket[noteEntry.key] = merged
+                    .map((span) => span.toJson())
+                    .toList(growable: false);
+              }
+            }
+          }
+        }
       }
     }
     final rawVoiceNotes = raw['voiceNotes'];
@@ -556,6 +745,8 @@ class _WaxEnvelopeUnsealPageState extends State<WaxEnvelopeUnsealPage> {
     return <String, dynamic>{
       'hearts': remappedHearts,
       'whispers': remappedWhispers,
+      if (remappedWhisperHighlights.isNotEmpty)
+        'whisperHighlights': remappedWhisperHighlights,
       if (remappedVoiceNotes.isNotEmpty) 'voiceNotes': remappedVoiceNotes,
     };
   }
@@ -774,6 +965,7 @@ class _WaxEnvelopeUnsealPageState extends State<WaxEnvelopeUnsealPage> {
           GalleryBackButton(
             key: const Key('wax_unseal_back_btn'),
             theme: theme,
+            enabled: !_busy,
             tooltip: '返回上一页',
             onTap: () {
               if (_busy) {
@@ -986,32 +1178,74 @@ class _WaxEnvelopeUnsealPageState extends State<WaxEnvelopeUnsealPage> {
           ),
           const SizedBox(height: 8),
           Container(
-            padding: const EdgeInsets.symmetric(horizontal: 12),
+            padding: const EdgeInsets.only(left: 12, right: 4),
             decoration: BoxDecoration(
               color: pack.canvasBase,
               borderRadius: BorderRadius.circular(12),
               border: Border.all(color: pack.cardBorder, width: 0.6),
             ),
-            child: TextField(
-              key: const Key('wax_unseal_passphrase_input'),
-              controller: _passphraseController,
-              maxLength: 12,
-              style: ThemeTypography.sectionHeadingStyle(
-                color: pack.textPrimary,
-                fontSize: 16,
-              ).copyWith(letterSpacing: 2.0),
-              decoration: InputDecoration(
-                border: InputBorder.none,
-                enabledBorder: InputBorder.none,
-                focusedBorder: InputBorder.none,
-                disabledBorder: InputBorder.none,
-                counterText: '',
-                hintText: '输入 TA 告诉你的封缄口令',
-                hintStyle: ThemeTypography.metaStyle(
-                  color: pack.textSecondary,
-                  fontSize: 13,
+            child: Row(
+              children: <Widget>[
+                Expanded(
+                  child: TextField(
+                    key: const Key('wax_unseal_passphrase_input'),
+                    controller: _passphraseController,
+                    maxLength: 12,
+                    obscureText: _obscurePassphrase,
+                    autocorrect: false,
+                    enableSuggestions: false,
+                    enableIMEPersonalizedLearning: false,
+                    enableInteractiveSelection: false,
+                    contextMenuBuilder: null,
+                    autofillHints: null,
+                    style: ThemeTypography.sectionHeadingStyle(
+                      color: pack.textPrimary,
+                      fontSize: 16,
+                    ).copyWith(letterSpacing: 2.0),
+                    decoration: InputDecoration(
+                      border: InputBorder.none,
+                      enabledBorder: InputBorder.none,
+                      focusedBorder: InputBorder.none,
+                      disabledBorder: InputBorder.none,
+                      counterText: '',
+                      hintText: '输入 TA 告诉你的封缄口令',
+                      hintStyle: ThemeTypography.metaStyle(
+                        color: pack.textSecondary,
+                        fontSize: 13,
+                      ),
+                    ),
+                  ),
                 ),
-              ),
+                Semantics(
+                  button: true,
+                  excludeSemantics: true,
+                  label: _obscurePassphrase ? '显示口令' : '隐藏口令',
+                  child: SpringPressable(
+                    key: const Key('wax_unseal_passphrase_visibility_btn'),
+                    onTap: () {
+                      V3HapticsBridge.trigger('light_tap');
+                      setState(
+                        () => _obscurePassphrase = !_obscurePassphrase,
+                      );
+                    },
+                    borderRadius: 999,
+                    rippleColor: pack.accent,
+                    child: SizedBox(
+                      width: 44,
+                      height: 44,
+                      child: Center(
+                        child: Icon(
+                          _obscurePassphrase
+                              ? Icons.visibility_off_outlined
+                              : Icons.visibility_outlined,
+                          size: 18,
+                          color: pack.textSecondary,
+                        ),
+                      ),
+                    ),
+                  ),
+                ),
+              ],
             ),
           ),
           const SizedBox(height: 14),
@@ -1203,8 +1437,14 @@ class _WaxEnvelopeUnsealPageState extends State<WaxEnvelopeUnsealPage> {
             title: '作为新相册收录',
             subtitle: '保留原相册名、配乐与全部悄悄话',
             selected: _targetMode == _AlbumImportTargetMode.newAlbum,
-            onTap: () =>
-                setState(() => _targetMode = _AlbumImportTargetMode.newAlbum),
+            onTap: _busy
+                ? null
+                : () {
+                    setState(
+                      () => _targetMode = _AlbumImportTargetMode.newAlbum,
+                    );
+                    _syncTransientScreenSecure();
+                  },
           ),
           if (albums.isNotEmpty) ...<Widget>[
             const SizedBox(height: 8),
@@ -1214,9 +1454,15 @@ class _WaxEnvelopeUnsealPageState extends State<WaxEnvelopeUnsealPage> {
               title: '增量合并到已有相册',
               subtitle: '智能跳过重复照片，完整保留双方悄悄话',
               selected: _targetMode == _AlbumImportTargetMode.mergeExisting,
-              onTap: () => setState(
-                () => _targetMode = _AlbumImportTargetMode.mergeExisting,
-              ),
+              onTap: _busy
+                  ? null
+                  : () {
+                      setState(
+                        () =>
+                            _targetMode = _AlbumImportTargetMode.mergeExisting,
+                      );
+                      _syncTransientScreenSecure();
+                    },
             ),
             if (_targetMode == _AlbumImportTargetMode.mergeExisting) ...<Widget>[
               const SizedBox(height: 8),
@@ -1226,41 +1472,54 @@ class _WaxEnvelopeUnsealPageState extends State<WaxEnvelopeUnsealPage> {
                   physics: const BouncingScrollPhysics(),
                   child: Wrap(
                     spacing: 6,
-                    runSpacing: 6,
+                    runSpacing: 4,
                     children: albums.map((album) {
                       final active = _mergeAlbumId == album.albumId;
                       return SpringPressable(
                         key: Key('wax_unseal_merge_target_${album.albumId}'),
-                        onTap: () =>
-                            setState(() => _mergeAlbumId = album.albumId),
+                        onTap: _busy
+                            ? null
+                            : () => setState(
+                                () => _mergeAlbumId = album.albumId,
+                              ),
                         borderRadius: 999,
                         rippleColor: pack.accent,
-                        child: Container(
-                          padding: const EdgeInsets.symmetric(
-                            horizontal: 10,
-                            vertical: 6,
+                        child: ConstrainedBox(
+                          constraints: const BoxConstraints(
+                            minWidth: 40,
+                            minHeight: 40,
                           ),
-                          decoration: BoxDecoration(
-                            color: active
-                                ? theme.controlActiveBg
-                                : pack.canvasBase,
-                            borderRadius: BorderRadius.circular(999),
-                            border: Border.all(
-                              color: active
-                                  ? theme.controlActiveBg
-                                  : pack.cardBorder,
-                              width: 0.6,
-                            ),
-                          ),
-                          child: Text(
-                            album.title,
-                            maxLines: 1,
-                            overflow: TextOverflow.ellipsis,
-                            style: ThemeTypography.metaStyle(
-                              color: active
-                                  ? theme.controlActiveFg
-                                  : pack.textPrimary,
-                              fontSize: 11.5,
+                          child: Center(
+                            widthFactor: 1.0,
+                            heightFactor: 1.0,
+                            child: Container(
+                              padding: const EdgeInsets.symmetric(
+                                horizontal: 10,
+                                vertical: 6,
+                              ),
+                              decoration: BoxDecoration(
+                                color: active
+                                    ? theme.controlActiveBg
+                                    : pack.canvasBase,
+                                borderRadius: BorderRadius.circular(999),
+                                border: Border.all(
+                                  color: active
+                                      ? theme.controlActiveBg
+                                      : pack.cardBorder,
+                                  width: 0.6,
+                                ),
+                              ),
+                              child: Text(
+                                album.title,
+                                maxLines: 1,
+                                overflow: TextOverflow.ellipsis,
+                                style: ThemeTypography.metaStyle(
+                                  color: active
+                                      ? theme.controlActiveFg
+                                      : pack.textPrimary,
+                                  fontSize: 11.5,
+                                ),
+                              ),
                             ),
                           ),
                         ),
@@ -1279,9 +1538,14 @@ class _WaxEnvelopeUnsealPageState extends State<WaxEnvelopeUnsealPage> {
               title: '直接收入私密暗室',
               subtitle: '加密直存私密暗室，不在公开相册展示',
               selected: _targetMode == _AlbumImportTargetMode.privateVault,
-              onTap: () => setState(
-                () => _targetMode = _AlbumImportTargetMode.privateVault,
-              ),
+              onTap: _busy
+                  ? null
+                  : () {
+                      setState(
+                        () => _targetMode = _AlbumImportTargetMode.privateVault,
+                      );
+                      _syncTransientScreenSecure();
+                    },
             ),
           ],
           const SizedBox(height: 18),
@@ -1420,67 +1684,77 @@ class _TargetModeTile extends StatelessWidget {
   final String title;
   final String subtitle;
   final bool selected;
-  final VoidCallback onTap;
+  final VoidCallback? onTap;
 
   @override
   Widget build(BuildContext context) {
+    final bool enabled = onTap != null;
     return Semantics(
       button: true,
+      enabled: enabled,
       selected: selected,
+      excludeSemantics: true,
       label: '$title，$subtitle',
-      child: SpringPressable(
-        onTap: () {
-          V3HapticsBridge.trigger('light_tap');
-          onTap();
-        },
-        borderRadius: 14,
-        rippleColor: pack.accent,
-        child: AnimatedContainer(
-          duration: AppMotion.quickSwitch,
-          curve: AppMotion.switchCurve,
-          constraints: const BoxConstraints(minHeight: 48),
-          padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 10),
-          decoration: BoxDecoration(
-            color: selected ? pack.accent.withValues(alpha: 0.12) : pack.canvasBase,
-            borderRadius: BorderRadius.circular(14),
-            border: Border.all(
-              color: selected ? pack.accent : pack.cardBorder,
-              width: selected ? 1.0 : 0.6,
+      child: Opacity(
+        opacity: enabled ? 1.0 : 0.55,
+        child: SpringPressable(
+          onTap: enabled
+              ? () {
+                  V3HapticsBridge.trigger('light_tap');
+                  onTap!();
+                }
+              : null,
+          borderRadius: 14,
+          rippleColor: pack.accent,
+          child: AnimatedContainer(
+            duration: AppMotion.quickSwitch,
+            curve: AppMotion.switchCurve,
+            constraints: const BoxConstraints(minHeight: 48),
+            padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 10),
+            decoration: BoxDecoration(
+              color: selected
+                  ? pack.accent.withValues(alpha: 0.12)
+                  : pack.canvasBase,
+              borderRadius: BorderRadius.circular(14),
+              border: Border.all(
+                color: selected ? pack.accent : pack.cardBorder,
+                width: selected ? 1.0 : 0.6,
+              ),
             ),
-          ),
-          child: Row(
-            children: <Widget>[
-              Icon(
-                selected
-                    ? Icons.radio_button_checked_rounded
-                    : Icons.radio_button_unchecked_rounded,
-                size: 18,
-                color: selected ? pack.accent : pack.textSecondary,
-              ),
-              const SizedBox(width: 10),
-              Expanded(
-                child: Column(
-                  crossAxisAlignment: CrossAxisAlignment.start,
-                  children: <Widget>[
-                    Text(
-                      title,
-                      style: ThemeTypography.bodyStyle(
-                        color: pack.textPrimary,
-                        fontSize: 13.5,
-                        fontWeight: FontWeight.w600,
-                      ),
-                    ),
-                    Text(
-                      subtitle,
-                      style: ThemeTypography.metaStyle(
-                        color: pack.textSecondary,
-                        fontSize: 11,
-                      ),
-                    ),
-                  ],
+            child: Row(
+              children: <Widget>[
+                Icon(
+                  selected
+                      ? Icons.radio_button_checked_rounded
+                      : Icons.radio_button_unchecked_rounded,
+                  size: 18,
+                  color: selected ? pack.accent : pack.textSecondary,
                 ),
-              ),
-            ],
+                const SizedBox(width: 10),
+                Expanded(
+                  child: Column(
+                    crossAxisAlignment: CrossAxisAlignment.start,
+                    children: <Widget>[
+                      Text(
+                        title,
+                        style: ThemeTypography.bodyStyle(
+                          color: pack.textPrimary,
+                          fontSize: 13.5,
+                          fontWeight: FontWeight.w600,
+                        ),
+                      ),
+                      Text(
+                        subtitle,
+                        style: ThemeTypography.metaStyle(
+                          color: pack.textSecondary,
+                          fontSize: 11,
+                        ),
+                      ),
+                    ],
+                  ),
+                ),
+              ],
+            ),
           ),
         ),
       ),

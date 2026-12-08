@@ -209,6 +209,8 @@ class LibraryStateDb(context: Context) : SQLiteOpenHelper(
         /**
          * 进程级同步清理 WAL 状态表并执行 `wal_checkpoint(TRUNCATE)`（供备份恢复排他写锁内同步调用，绝不异步逃逸）。
          */
+        @JvmStatic
+        @JvmOverloads
         fun clearAllForContext(context: Context, forceDeleteOnError: Boolean = true) {
             synchronized(processLock) {
                 val helper = LibraryStateDb(context.applicationContext)

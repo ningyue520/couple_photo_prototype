@@ -115,6 +115,15 @@ class TextHighlightSpan {
   /// 单条文本最大允许保留的高亮区间上限（防止异常输入或恶意载荷膨胀）。
   static const int maxSpansPerEntry = 32;
 
+  /// 入口反序列化/规范化最多接纳的原始区间条数（硬上限防远端 O(N) / O(N^2) DoS）。
+  static const int maxInputSpans = 256;
+
+  /// 入口允许扫描的最大原始列表元素数（防止塞入上万个 null/畸形元素耗尽主线程）。
+  static const int _maxRawScanItems = 512;
+
+  /// 允许的最大 UTF-16 偏移上限（约 1M 字符，拦截 1e18 等极大幽灵区间）。
+  static const int maxSupportedTextOffset = 1 << 20;
+
   /// UTF-16 起始偏移（含）。
   final int start;
 
@@ -152,7 +161,7 @@ class TextHighlightSpan {
     'updatedAtMs': updatedAtMs,
   };
 
-  /// 安全反序列化：非法类型、负值、空/倒置区间或未知色板均返回 `null`。
+  /// 安全反序列化：非法类型、负值、空/倒置区间、超界偏移或未知色板均返回 `null`。
   static TextHighlightSpan? tryFromJson(Object? raw) {
     if (raw is! Map) return null;
     final rawStart = raw['start'];
@@ -162,9 +171,14 @@ class TextHighlightSpan {
 
     if (rawStart is! num || !rawStart.isFinite) return null;
     if (rawEnd is! num || !rawEnd.isFinite) return null;
+    if (rawStart < 0 ||
+        rawEnd <= rawStart ||
+        rawEnd > maxSupportedTextOffset) {
+      return null;
+    }
     final start = rawStart.toInt();
     final end = rawEnd.toInt();
-    if (start < 0 || end <= start) return null;
+    if (start < 0 || end <= start || end > maxSupportedTextOffset) return null;
 
     if (rawColorId is! String) return null;
     final resolvedColor = MorandiHighlightColor.tryFromId(rawColorId);
@@ -183,19 +197,46 @@ class TextHighlightSpan {
     );
   }
 
-  /// 安全解析列表（可选配合 [textLength] 做越界钳制与去重规范化）。
-  static List<TextHighlightSpan> parseList(
+  static TextHighlightSpan? _sanitizeSpanInstance(TextHighlightSpan item) {
+    final resolved = item.color;
+    if (resolved == null) return null;
+    if (item.start < 0 ||
+        item.end <= item.start ||
+        item.end > maxSupportedTextOffset) {
+      return null;
+    }
+    final safeTs = item.updatedAtMs < 0 ? 0 : item.updatedAtMs;
+    if (item.colorId == resolved.id && item.updatedAtMs == safeTs) {
+      return item;
+    }
+    return TextHighlightSpan(
+      start: item.start,
+      end: item.end,
+      colorId: resolved.id,
+      updatedAtMs: safeTs,
+    );
+  }
+
+  /// 仅做类型、坐标上限与色板安全解析而不提前合并或截断（供 CRDT 乱序 pending 槽位暂存，待正文落位后统一规范化以严守交换律）。
+  static List<TextHighlightSpan> parseUnmergedRaw(
     Object? raw, {
-    int? textLength,
-    int maxCount = maxSpansPerEntry,
+    int maxInput = maxInputSpans,
   }) {
     if (raw is! List || raw.isEmpty) {
       return const <TextHighlightSpan>[];
     }
+    final int safeInputCap = maxInput <= 0
+        ? maxInputSpans
+        : (maxInput > maxInputSpans ? maxInputSpans : maxInput);
+    final int scanLimit = raw.length < _maxRawScanItems
+        ? raw.length
+        : _maxRawScanItems;
     final parsed = <TextHighlightSpan>[];
-    final int safeCap = maxCount <= 0 ? maxSpansPerEntry : maxCount;
-    for (final item in raw) {
-      final span = item is TextHighlightSpan ? item : tryFromJson(item);
+    for (var i = 0; i < scanLimit && parsed.length < safeInputCap; i++) {
+      final item = raw[i];
+      final span = item is TextHighlightSpan
+          ? _sanitizeSpanInstance(item)
+          : tryFromJson(item);
       if (span != null) {
         parsed.add(span);
       }
@@ -203,10 +244,28 @@ class TextHighlightSpan {
     if (parsed.isEmpty) {
       return const <TextHighlightSpan>[];
     }
+    return List<TextHighlightSpan>.unmodifiable(parsed);
+  }
+
+  /// 安全解析列表（优先按完整 [text] 字素簇对齐，否则按 [textLength] 做越界钳制与规范化）。
+  static List<TextHighlightSpan> parseList(
+    Object? raw, {
+    int? textLength,
+    String? text,
+    int maxCount = maxSpansPerEntry,
+  }) {
+    final parsed = parseUnmergedRaw(raw);
+    if (parsed.isEmpty) {
+      return const <TextHighlightSpan>[];
+    }
+    final int safeCap = maxCount <= 0 ? maxSpansPerEntry : maxCount;
+    if (text != null) {
+      return normalizeForText(parsed, text, maxCount: safeCap);
+    }
     if (textLength != null) {
       return normalize(parsed, textLength, maxCount: safeCap);
     }
-    // 尚无正文长度（如乱序先到的同步高亮）：去非法重叠并限额保留
+    // 尚无正文与长度：去非法重叠并限额保留
     final maxEnd = parsed.fold<int>(
       0,
       (acc, s) => s.end > acc ? s.end : acc,
@@ -274,28 +333,34 @@ class TextHighlightSpan {
   }
 
   /// 规范化高亮列表：
-  /// 1. 钳制到 `[0, textLength]` 并过滤非法色板与空区间；
-  /// 2. 消除重叠冲突（按 `updatedAtMs` 升序叠加，较晚更新覆盖重叠区域，时间戳相同时靠后者胜）；
-  /// 3. 合并相邻同色区间并按 `start` 升序排列，限制最多 [maxCount] 段。
+  /// 1. 入口硬限最多处理 [maxInputSpans] 条合法区间，钳制到 `[0, textLength]` 并过滤非法色板与空区间；
+  /// 2. 采用 O(N log N) 扫描线消除重叠冲突（按 `updatedAtMs` 升序叠加，较晚更新覆盖重叠区域，时间戳相同时靠后者胜）；
+  /// 3. 合并相邻同色区间并按 `start` 升序排列，超限时优先保留 `updatedAtMs` 最新的 [maxCount] 段。
   static List<TextHighlightSpan> normalize(
     List<TextHighlightSpan> raw,
     int textLength, {
     int maxCount = maxSpansPerEntry,
   }) {
-    if (textLength <= 0 || raw.isEmpty) {
+    final safeTextLength = textLength > maxSupportedTextOffset
+        ? maxSupportedTextOffset
+        : textLength;
+    if (safeTextLength <= 0 || raw.isEmpty) {
       return const <TextHighlightSpan>[];
     }
+    final int scanLimit = raw.length < _maxRawScanItems
+        ? raw.length
+        : _maxRawScanItems;
     final indexed = <({TextHighlightSpan span, int order})>[];
-    for (var i = 0; i < raw.length; i++) {
+    for (var i = 0; i < scanLimit && indexed.length < maxInputSpans; i++) {
       final s = raw[i];
       final resolved = s.color;
       if (resolved == null) continue;
       final clampedStart = s.start < 0
           ? 0
-          : (s.start > textLength ? textLength : s.start);
+          : (s.start > safeTextLength ? safeTextLength : s.start);
       final clampedEnd = s.end < 0
           ? 0
-          : (s.end > textLength ? textLength : s.end);
+          : (s.end > safeTextLength ? safeTextLength : s.end);
       if (clampedEnd <= clampedStart) continue;
       indexed.add((
         span: TextHighlightSpan(
@@ -321,8 +386,11 @@ class TextHighlightSpan {
       return const <TextHighlightSpan>[];
     }
     final boundaries = _graphemeBoundaries(text);
+    final int scanLimit = raw.length < _maxRawScanItems
+        ? raw.length
+        : _maxRawScanItems;
     final indexed = <({TextHighlightSpan span, int order})>[];
-    for (var i = 0; i < raw.length; i++) {
+    for (var i = 0; i < scanLimit && indexed.length < maxInputSpans; i++) {
       final s = raw[i];
       final resolved = s.color;
       if (resolved == null) continue;
@@ -365,26 +433,97 @@ class TextHighlightSpan {
       return const <TextHighlightSpan>[];
     }
     final int safeCap = maxCount <= 0 ? maxSpansPerEntry : maxCount;
-    // 较晚更新者排后，从而在逐层叠加时覆盖旧重叠区域；同时间戳保持原输入序确定性收敛
+    // 较晚更新者优先级更高（priority 更大），同时间戳保持原输入序确定性收敛
     indexed.sort((a, b) {
       final byTs = a.span.updatedAtMs.compareTo(b.span.updatedAtMs);
       if (byTs != 0) return byTs;
       return a.order.compareTo(b.order);
     });
 
-    var current = <TextHighlightSpan>[];
-    for (final entry in indexed) {
-      current = _overlayRange(current, entry.span);
+    final int m = indexed.length;
+    final events = <({int pos, int priority, bool isStart})>[];
+    for (var p = 0; p < m; p++) {
+      final s = indexed[p].span;
+      events.add((pos: s.start, priority: p, isStart: true));
+      events.add((pos: s.end, priority: p, isStart: false));
+    }
+    events.sort((a, b) => a.pos.compareTo(b.pos));
+
+    final ended = List<bool>.filled(m, false);
+    final heap = _MaxIntHeap();
+    final merged = <TextHighlightSpan>[];
+    var idx = 0;
+    var prevPos = events[0].pos;
+
+    while (idx < events.length) {
+      final pos = events[idx].pos;
+      if (pos > prevPos) {
+        while (heap.isNotEmpty && ended[heap.peek]) {
+          heap.pop();
+        }
+        if (heap.isNotEmpty) {
+          final winner = indexed[heap.peek].span;
+          if (merged.isNotEmpty &&
+              merged.last.end == prevPos &&
+              merged.last.colorId == winner.colorId) {
+            final prev = merged.last;
+            merged[merged.length - 1] = prev.copyWith(
+              end: pos,
+              updatedAtMs: winner.updatedAtMs > prev.updatedAtMs
+                  ? winner.updatedAtMs
+                  : prev.updatedAtMs,
+            );
+          } else {
+            merged.add(
+              TextHighlightSpan(
+                start: prevPos,
+                end: pos,
+                colorId: winner.colorId,
+                updatedAtMs: winner.updatedAtMs,
+              ),
+            );
+          }
+        }
+      }
+      while (idx < events.length && events[idx].pos == pos) {
+        final ev = events[idx];
+        if (ev.isStart) {
+          heap.push(ev.priority);
+        } else {
+          ended[ev.priority] = true;
+        }
+        idx++;
+      }
+      prevPos = pos;
     }
 
-    final merged = _sortAndCoalesce(current);
-    if (merged.length > safeCap) {
-      return List<TextHighlightSpan>.unmodifiable(merged.sublist(0, safeCap));
-    }
-    return List<TextHighlightSpan>.unmodifiable(merged);
+    return _trimToMaxCount(merged, safeCap);
   }
 
-  /// 对指定 `[start, end)` 应用莫兰迪色板（传 `colorId == null` 时清除该区域高亮）。
+  /// 超出段数上限时优先保留 `updatedAtMs` 最新的 [safeCap] 段（而非机械截掉文末新画高亮），最终仍按 `start` 升序输出。
+  static List<TextHighlightSpan> _trimToMaxCount(
+    List<TextHighlightSpan> merged,
+    int safeCap,
+  ) {
+    if (merged.length <= safeCap) {
+      return List<TextHighlightSpan>.unmodifiable(merged);
+    }
+    final ranked = List<TextHighlightSpan>.of(merged)
+      ..sort((a, b) {
+        final byTs = b.updatedAtMs.compareTo(a.updatedAtMs);
+        if (byTs != 0) return byTs;
+        return a.start.compareTo(b.start);
+      });
+    final kept = ranked.sublist(0, safeCap)
+      ..sort((a, b) {
+        final byStart = a.start.compareTo(b.start);
+        if (byStart != 0) return byStart;
+        return a.end.compareTo(b.end);
+      });
+    return List<TextHighlightSpan>.unmodifiable(kept);
+  }
+
+  /// 对指定 `[start, end)` 应用莫兰迪色板（仅传 `colorId == null` 时清除该区域高亮；未知非空色板安全忽略不擦除已有高亮）。
   ///
   /// 传入完整正文 [text] 时，自动按 `Characters` 字素簇边界对齐，防止任何切片劈断代理对或 ZWJ Emoji。
   static List<TextHighlightSpan> applyRange(
@@ -411,6 +550,14 @@ class TextHighlightSpan {
     if (rangeEnd <= rangeStart) {
       return base;
     }
+    // 严格区分显式清空（colorId == null）与未知非法色板 ID（安全忽略，绝不擦除用户已有合法高亮）
+    MorandiHighlightColor? resolved;
+    if (colorId != null) {
+      resolved = MorandiHighlightColor.tryFromId(colorId);
+      if (resolved == null) {
+        return base;
+      }
+    }
     if (text != null) {
       rangeStart = snapOffsetToGraphemeBoundary(
         text,
@@ -424,7 +571,6 @@ class TextHighlightSpan {
     }
 
     final carved = _carveOutRange(base, rangeStart, rangeEnd);
-    final resolved = MorandiHighlightColor.tryFromId(colorId);
     if (resolved != null) {
       final ts = updatedAtMs ?? DateTime.now().millisecondsSinceEpoch;
       carved.add(
@@ -438,10 +584,7 @@ class TextHighlightSpan {
     }
     final merged = _sortAndCoalesce(carved);
     final int safeCap = maxCount <= 0 ? maxSpansPerEntry : maxCount;
-    if (merged.length > safeCap) {
-      return List<TextHighlightSpan>.unmodifiable(merged.sublist(0, safeCap));
-    }
-    return List<TextHighlightSpan>.unmodifiable(merged);
+    return _trimToMaxCount(merged, safeCap);
   }
 
   /// 按中文/英文常见停顿标点（`，。！？；、\n` 与英文 `,!?;` 及句末 `.`）智能切分自然分句。
@@ -569,15 +712,6 @@ class TextHighlightSpan {
     return result;
   }
 
-  static List<TextHighlightSpan> _overlayRange(
-    List<TextHighlightSpan> spans,
-    TextHighlightSpan incoming,
-  ) {
-    final carved = _carveOutRange(spans, incoming.start, incoming.end);
-    carved.add(incoming);
-    return carved;
-  }
-
   static List<TextHighlightSpan> _sortAndCoalesce(
     List<TextHighlightSpan> spans,
   ) {
@@ -626,4 +760,48 @@ class TextHighlightSpan {
   @override
   String toString() =>
       'TextHighlightSpan($start..$end, $colorId, updatedAtMs=$updatedAtMs)';
+}
+
+/// 轻量无依赖整型大顶堆，用于 O(N log N) 高亮区间扫描线叠层裁决。
+class _MaxIntHeap {
+  final List<int> _data = <int>[];
+
+  bool get isNotEmpty => _data.isNotEmpty;
+  int get peek => _data[0];
+
+  void push(int value) {
+    _data.add(value);
+    var idx = _data.length - 1;
+    while (idx > 0) {
+      final parent = (idx - 1) >> 1;
+      if (_data[parent] >= _data[idx]) break;
+      final tmp = _data[parent];
+      _data[parent] = _data[idx];
+      _data[idx] = tmp;
+      idx = parent;
+    }
+  }
+
+  int pop() {
+    final top = _data[0];
+    final last = _data.removeLast();
+    if (_data.isNotEmpty) {
+      _data[0] = last;
+      var idx = 0;
+      final len = _data.length;
+      while (true) {
+        final left = (idx << 1) + 1;
+        final right = left + 1;
+        var largest = idx;
+        if (left < len && _data[left] > _data[largest]) largest = left;
+        if (right < len && _data[right] > _data[largest]) largest = right;
+        if (largest == idx) break;
+        final tmp = _data[idx];
+        _data[idx] = _data[largest];
+        _data[largest] = tmp;
+        idx = largest;
+      }
+    }
+    return top;
+  }
 }

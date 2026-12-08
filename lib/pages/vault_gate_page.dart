@@ -2,6 +2,7 @@ import 'dart:async';
 import 'dart:math' as math;
 
 import 'package:flutter/foundation.dart';
+import 'package:flutter/scheduler.dart';
 import 'package:flutter/services.dart';
 import 'package:material_ui/material_ui.dart';
 
@@ -59,13 +60,17 @@ class VaultGatePage extends StatefulWidget {
 }
 
 class _VaultGatePageState extends State<VaultGatePage>
-    with SingleTickerProviderStateMixin {
+    with WidgetsBindingObserver {
   static const int _minPinLength = 4;
   static const int _defaultPinLength = 6;
   static const int _maxPinLength = 8;
+  static int _secureTokenSeq = 0;
 
-  late final AnimationController _shakeController;
+  late final String _transientScreenSecureToken =
+      'vault_gate_${++_secureTokenSeq}';
+
   VaultStore? _boundVaultStore;
+  VaultStore? _transientSecureStore;
   FaceDownLockMonitor? _faceDownMonitor;
   bool _initialSyncRequested = false;
   bool _navigatedToHome = false;
@@ -77,6 +82,7 @@ class _VaultGatePageState extends State<VaultGatePage>
   bool _useLegacyPinLength = false;
   bool _verifying = false;
   bool _submittingInitialSetup = false;
+  bool _showErrorCapsule = false;
   bool _showErrorFlash = false;
   bool _veilDismissed = false;
   bool _unlockSucceeded = false;
@@ -86,6 +92,8 @@ class _VaultGatePageState extends State<VaultGatePage>
   int? _cooldownEndsAtMs;
   Timer? _cooldownTimer;
   Timer? _autoSubmitTimer;
+  Timer? _errorCapsuleTimer;
+  Timer? _errorFlashTimer;
 
   bool get _isLockedOut => _cooldownRemainingMs > 0;
   int get _cooldownRemainingSeconds =>
@@ -94,16 +102,47 @@ class _VaultGatePageState extends State<VaultGatePage>
   @override
   void initState() {
     super.initState();
-    _shakeController = AnimationController(
-      vsync: this,
-      duration: const Duration(milliseconds: 380),
-    )..addStatusListener((status) {
-        if (status == AnimationStatus.completed && mounted && _showErrorFlash) {
-          setState(() => _showErrorFlash = false);
-        }
-      });
+    WidgetsBinding.instance.addObserver(this);
     widget.libraryStore.addListener(_onStoreChanged);
+    _syncTransientScreenSecure(widget.vaultStore);
     _startFaceDownMonitor();
+  }
+
+  void _runWhenTreeUnlocked(VoidCallback action) {
+    final phase = SchedulerBinding.instance.schedulerPhase;
+    if (phase == SchedulerPhase.idle ||
+        phase == SchedulerPhase.postFrameCallbacks) {
+      action();
+    } else {
+      WidgetsBinding.instance.addPostFrameCallback((_) => action());
+    }
+  }
+
+  void _syncTransientScreenSecure(VaultStore? nextStore) {
+    if (identical(_transientSecureStore, nextStore)) return;
+    final prev = _transientSecureStore;
+    _transientSecureStore = nextStore;
+    _runWhenTreeUnlocked(() {
+      if (prev != null && !identical(_transientSecureStore, prev)) {
+        unawaited(
+          prev.releaseTransientScreenSecure(_transientScreenSecureToken),
+        );
+      }
+      if (nextStore != null &&
+          mounted &&
+          identical(_transientSecureStore, nextStore)) {
+        unawaited(
+          nextStore.acquireTransientScreenSecure(_transientScreenSecureToken),
+        );
+      }
+    });
+  }
+
+  void _clearErrorFeedbackTimers() {
+    _errorCapsuleTimer?.cancel();
+    _errorCapsuleTimer = null;
+    _errorFlashTimer?.cancel();
+    _errorFlashTimer = null;
   }
 
   void _startFaceDownMonitor() {
@@ -121,9 +160,15 @@ class _VaultGatePageState extends State<VaultGatePage>
 
   void _handleFaceDownExitGate() {
     if (!mounted || _navigatedToHome) return;
+    if (ModalRoute.of(context)?.isCurrent != true) return;
+    _autoSubmitTimer?.cancel();
+    _autoSubmitTimer = null;
+    _clearErrorFeedbackTimers();
     setState(() {
       _enteredPin = '';
+      _setupFirstPin = '';
       _errorMessage = null;
+      _showErrorCapsule = false;
       _showErrorFlash = false;
     });
     final store = _boundVaultStore;
@@ -137,6 +182,58 @@ class _VaultGatePageState extends State<VaultGatePage>
   }
 
   @override
+  void didChangeAppLifecycleState(AppLifecycleState state) {
+    if (state == AppLifecycleState.inactive ||
+        state == AppLifecycleState.paused ||
+        state == AppLifecycleState.hidden ||
+        state == AppLifecycleState.detached) {
+      _autoBiometricTimer?.cancel();
+      _autoBiometricTimer = null;
+      _autoSubmitTimer?.cancel();
+      _autoSubmitTimer = null;
+      _clearErrorFeedbackTimers();
+      if (_enteredPin.isNotEmpty ||
+          _setupFirstPin.isNotEmpty ||
+          _showErrorCapsule ||
+          _showErrorFlash) {
+        if (mounted) {
+          setState(() {
+            _enteredPin = '';
+            _setupFirstPin = '';
+            _showErrorCapsule = false;
+            _showErrorFlash = false;
+          });
+        } else {
+          _enteredPin = '';
+          _setupFirstPin = '';
+          _showErrorCapsule = false;
+          _showErrorFlash = false;
+        }
+      }
+    } else if (state == AppLifecycleState.resumed) {
+      final store = _boundVaultStore;
+      if (store == null || _navigatedToHome) return;
+      unawaited(
+        store
+            .refreshStatus()
+            .then<void>((status) {
+              if (!mounted) return;
+              if (status.unlocked) {
+                if (ModalRoute.of(context)?.isCurrent == true) {
+                  _navigateToVaultHome(store);
+                }
+              } else if (status.lockoutRemainingMs > 0) {
+                _startCooldown(status.lockoutRemainingMs);
+              } else if (_isLockedOut) {
+                _stopCooldown();
+              }
+            })
+            .catchError((Object _) {}),
+      );
+    }
+  }
+
+  @override
   void didChangeDependencies() {
     super.didChangeDependencies();
     final resolved = widget.vaultStore ?? VaultScope.maybeOf(context);
@@ -146,6 +243,7 @@ class _VaultGatePageState extends State<VaultGatePage>
       _boundVaultStore?.addListener(_onVaultStoreChanged);
       _syncCooldownFromStore(resolved);
     }
+    _syncTransientScreenSecure(resolved);
 
     if (!_initialSyncRequested && resolved != null) {
       _initialSyncRequested = true;
@@ -205,6 +303,7 @@ class _VaultGatePageState extends State<VaultGatePage>
         _boundVaultStore?.addListener(_onVaultStoreChanged);
         _syncCooldownFromStore(nextStore);
       }
+      _syncTransientScreenSecure(nextStore);
     }
     if (!identical(oldWidget.gravityZListenable, widget.gravityZListenable) ||
         oldWidget.faceDownHoldDuration != widget.faceDownHoldDuration) {
@@ -214,17 +313,19 @@ class _VaultGatePageState extends State<VaultGatePage>
 
   @override
   void dispose() {
-    _faceDownMonitor?.stop();
-    _faceDownMonitor = null;
+    WidgetsBinding.instance.removeObserver(this);
     widget.libraryStore.removeListener(_onStoreChanged);
     _boundVaultStore?.removeListener(_onVaultStoreChanged);
+    _syncTransientScreenSecure(null);
+    _faceDownMonitor?.stop();
+    _faceDownMonitor = null;
     _cooldownTimer?.cancel();
     _cooldownTimer = null;
     _autoSubmitTimer?.cancel();
     _autoSubmitTimer = null;
     _autoBiometricTimer?.cancel();
     _autoBiometricTimer = null;
-    _shakeController.dispose();
+    _clearErrorFeedbackTimers();
     super.dispose();
   }
 
@@ -296,25 +397,39 @@ class _VaultGatePageState extends State<VaultGatePage>
     _cooldownTimer = null;
     _autoSubmitTimer?.cancel();
     _autoSubmitTimer = null;
+    _clearErrorFeedbackTimers();
     _cooldownEndsAtMs = null;
     if (!mounted) return;
     setState(() {
       _cooldownRemainingMs = 0;
       _errorMessage = null;
+      _showErrorCapsule = false;
+      _showErrorFlash = false;
     });
   }
 
   void _triggerErrorFeedback(String message) {
     V3HapticsBridge.trigger('magnetic_snap');
     final reduceMotion = AppMotion.reduceMotionOf(context);
+    _clearErrorFeedbackTimers();
     setState(() {
       _errorMessage = message;
-      _showErrorFlash = !reduceMotion;
+      _showErrorCapsule = !reduceMotion;
+      _showErrorFlash = true;
       _enteredPin = '';
     });
     if (!reduceMotion) {
-      _shakeController.forward(from: 0.0);
+      _errorCapsuleTimer = Timer(const Duration(milliseconds: 540), () {
+        _errorCapsuleTimer = null;
+        if (!mounted || !_showErrorCapsule) return;
+        setState(() => _showErrorCapsule = false);
+      });
     }
+    _errorFlashTimer = Timer(const Duration(milliseconds: 1600), () {
+      _errorFlashTimer = null;
+      if (!mounted || !_showErrorFlash) return;
+      setState(() => _showErrorFlash = false);
+    });
   }
 
   AdaptivePhotoTheme _currentTheme() {
@@ -337,6 +452,7 @@ class _VaultGatePageState extends State<VaultGatePage>
     _cooldownTimer = null;
     _autoSubmitTimer?.cancel();
     _autoSubmitTimer = null;
+    _clearErrorFeedbackTimers();
     if (!_veilDismissed || !_unlockSucceeded) {
       setState(() {
         _veilDismissed = true;
@@ -388,10 +504,12 @@ class _VaultGatePageState extends State<VaultGatePage>
       return;
     }
     V3HapticsBridge.trigger('light_tap');
+    _clearErrorFeedbackTimers();
     final nextPin = '$_enteredPin$digit';
     setState(() {
       _enteredPin = nextPin;
       _errorMessage = null;
+      _showErrorCapsule = false;
       _showErrorFlash = false;
     });
 
@@ -403,6 +521,7 @@ class _VaultGatePageState extends State<VaultGatePage>
             _setupFirstPin = nextPin;
             _enteredPin = '';
             _errorMessage = null;
+            _showErrorCapsule = false;
             _showErrorFlash = false;
           });
         } else if (nextPin == _setupFirstPin) {
@@ -434,10 +553,12 @@ class _VaultGatePageState extends State<VaultGatePage>
 
   Future<void> _submitInitialSetup(VaultStore store, String pin) async {
     if (_verifying || pin.length < _minPinLength) return;
+    _clearErrorFeedbackTimers();
     setState(() {
       _verifying = true;
       _submittingInitialSetup = true;
       _errorMessage = null;
+      _showErrorCapsule = false;
       _showErrorFlash = false;
     });
     try {
@@ -474,11 +595,13 @@ class _VaultGatePageState extends State<VaultGatePage>
 
   void _resetInitialSetupStep() {
     if (_verifying) return;
+    _clearErrorFeedbackTimers();
     V3HapticsBridge.trigger('light_tap');
     setState(() {
       _setupFirstPin = '';
       _enteredPin = '';
       _errorMessage = null;
+      _showErrorCapsule = false;
       _showErrorFlash = false;
     });
   }
@@ -487,10 +610,12 @@ class _VaultGatePageState extends State<VaultGatePage>
     if (_verifying || _isLockedOut || _enteredPin.isEmpty) return;
     _autoSubmitTimer?.cancel();
     _autoSubmitTimer = null;
+    _clearErrorFeedbackTimers();
     V3HapticsBridge.trigger('light_tap');
     setState(() {
       _enteredPin = _enteredPin.substring(0, _enteredPin.length - 1);
       _errorMessage = null;
+      _showErrorCapsule = false;
       _showErrorFlash = false;
     });
   }
@@ -499,10 +624,12 @@ class _VaultGatePageState extends State<VaultGatePage>
     if (_verifying || _isLockedOut || _enteredPin.isEmpty) return;
     _autoSubmitTimer?.cancel();
     _autoSubmitTimer = null;
+    _clearErrorFeedbackTimers();
     V3HapticsBridge.trigger('glass_switch');
     setState(() {
       _enteredPin = '';
       _errorMessage = null;
+      _showErrorCapsule = false;
       _showErrorFlash = false;
     });
   }
@@ -513,10 +640,12 @@ class _VaultGatePageState extends State<VaultGatePage>
     if (_verifying || _isLockedOut || _enteredPin.length < _minPinLength) {
       return;
     }
+    _clearErrorFeedbackTimers();
     final candidate = _enteredPin;
     setState(() {
       _verifying = true;
       _errorMessage = null;
+      _showErrorCapsule = false;
       _showErrorFlash = false;
     });
     try {
@@ -624,14 +753,14 @@ class _VaultGatePageState extends State<VaultGatePage>
     return theme.isLight
         ? <Shadow>[
             Shadow(
-              color: Colors.white.withValues(alpha: 0.60),
+              color: theme.onScrim.withValues(alpha: 0.60),
               blurRadius: 8,
               offset: const Offset(0, 1),
             ),
           ]
         : <Shadow>[
             Shadow(
-              color: Colors.black.withValues(alpha: 0.34),
+              color: theme.opticalShadowInk.withValues(alpha: 0.34),
               blurRadius: 10,
               offset: const Offset(0, 1),
             ),
@@ -641,9 +770,9 @@ class _VaultGatePageState extends State<VaultGatePage>
   /// 顶栏返回钮与「仅本地 · 0 同步」微丸统一的轻透玻璃填充色。
   Color _glassPillFill(AdaptivePhotoTheme theme, {bool elevated = false}) {
     if (theme.isLight) {
-      return Colors.white.withValues(alpha: elevated ? 0.62 : 0.54);
+      return theme.onScrim.withValues(alpha: elevated ? 0.62 : 0.54);
     }
-    return Colors.white.withValues(alpha: elevated ? 0.12 : 0.09);
+    return theme.onScrim.withValues(alpha: elevated ? 0.12 : 0.09);
   }
 
   /// 顶栏返回钮、微丸与玻璃圆键统一的极细高光描边色。
@@ -651,19 +780,28 @@ class _VaultGatePageState extends State<VaultGatePage>
     if (theme.isLight) {
       return theme.textPrimary.withValues(alpha: disabled ? 0.06 : 0.13);
     }
-    return Colors.white.withValues(alpha: disabled ? 0.07 : 0.17);
+    return theme.onScrim.withValues(alpha: disabled ? 0.07 : 0.17);
   }
 
   Widget _buildGlassBackButton(AdaptivePhotoTheme theme) {
-    final Color iconColor = theme.textPrimary;
+    final bool busy = _verifying || _submittingInitialSetup;
+    final Color iconColor = busy
+        ? theme.textSecondary.withValues(alpha: 0.45)
+        : theme.textPrimary;
     return Semantics(
       button: true,
+      enabled: !busy,
       label: '返回',
       child: Tooltip(
         message: '返回',
         child: SpringPressable(
           key: const Key('vault_gate_back_btn'),
-          onTap: () => Navigator.of(context).maybePop(),
+          onTap: busy
+              ? null
+              : () {
+                  if (ModalRoute.of(context)?.isCurrent != true) return;
+                  Navigator.of(context).maybePop();
+                },
           borderRadius: 24.0,
           rippleColor: theme.accent,
           child: SizedBox(
@@ -674,12 +812,13 @@ class _VaultGatePageState extends State<VaultGatePage>
                 theme: theme,
                 borderRadius: 19.0,
                 strokeWidth: 0.7,
+                enabled: !busy,
                 child: DecoratedBox(
                   decoration: BoxDecoration(
                     shape: BoxShape.circle,
                     color: _glassPillFill(theme),
                     border: Border.all(
-                      color: _glassPillBorder(theme),
+                      color: _glassPillBorder(theme, disabled: busy),
                       width: 0.7,
                     ),
                   ),
@@ -716,12 +855,12 @@ class _VaultGatePageState extends State<VaultGatePage>
         ? theme.dangerColor.withValues(alpha: 0.55)
         : (theme.isLight
               ? theme.textPrimary.withValues(alpha: 0.20)
-              : Colors.white.withValues(alpha: 0.28));
+              : theme.onScrim.withValues(alpha: 0.28));
     final Color innerBorder = lockedOut
         ? theme.dangerColor.withValues(alpha: 0.30)
         : (theme.isLight
               ? theme.textPrimary.withValues(alpha: 0.11)
-              : Colors.white.withValues(alpha: 0.16));
+              : theme.onScrim.withValues(alpha: 0.16));
 
     return OpticalRimOverlay(
       theme: theme,
@@ -734,8 +873,8 @@ class _VaultGatePageState extends State<VaultGatePage>
         decoration: BoxDecoration(
           borderRadius: BorderRadius.circular(outerRadius),
           color: theme.isLight
-              ? Colors.white.withValues(alpha: 0.44)
-              : Colors.white.withValues(alpha: 0.06),
+              ? theme.onScrim.withValues(alpha: 0.44)
+              : theme.onScrim.withValues(alpha: 0.06),
           border: Border.all(color: outerBorder, width: 0.9),
         ),
         child: DecoratedBox(
@@ -763,81 +902,97 @@ class _VaultGatePageState extends State<VaultGatePage>
     final pack = theme.pack;
     final textScale = MediaQuery.textScalerOf(context).scale(1.0);
     final showLocalBadge = !compact && maxWidth >= 360 && textScale < 1.3;
+    final bool centerTitleWithBadge = showLocalBadge && maxWidth >= 460;
     final Color titleColor = theme.textPrimary;
     final Color badgeInk = theme.textPrimary;
-    return SizedBox(
-      height: compact ? 48 : 52,
-      child: Stack(
-        alignment: Alignment.center,
-        children: <Widget>[
-          Align(
-            alignment: Alignment.centerLeft,
-            child: _buildGlassBackButton(theme),
+
+    final Widget titleWidget = Text(
+      '隐私暗室',
+      textAlign: (!showLocalBadge || centerTitleWithBadge)
+          ? TextAlign.center
+          : TextAlign.left,
+      maxLines: 1,
+      overflow: TextOverflow.ellipsis,
+      style: ThemeTypography.sectionHeadingStyle(
+        color: titleColor,
+        fontSize: compact ? 16.5 : 17.5,
+        letterSpacing: pack.titleLetterSpacing,
+      ).copyWith(shadows: _glassTextShadows(theme)),
+    );
+
+    final Widget localBadge = OpticalRimOverlay(
+      theme: theme,
+      borderRadius: 999,
+      strokeWidth: 0.65,
+      child: Container(
+        key: const Key('vault_gate_local_only_badge'),
+        constraints: BoxConstraints(
+          maxWidth: centerTitleWithBadge ? 144 : 136,
+        ),
+        padding: const EdgeInsets.symmetric(
+          horizontal: 11,
+          vertical: 6.5,
+        ),
+        decoration: BoxDecoration(
+          color: _glassPillFill(theme),
+          borderRadius: BorderRadius.circular(999),
+          border: Border.all(
+            color: _glassPillBorder(theme),
+            width: 0.7,
           ),
-          Padding(
-            padding: EdgeInsets.symmetric(
-              horizontal: showLocalBadge ? 140 : 54,
+        ),
+        child: Row(
+          mainAxisSize: MainAxisSize.min,
+          children: <Widget>[
+            Icon(
+              Icons.verified_user_outlined,
+              size: 13.5,
+              color: theme.accent,
             ),
-            child: Text(
-              '隐私暗室',
-              textAlign: TextAlign.center,
-              maxLines: 1,
-              overflow: TextOverflow.ellipsis,
-              style: ThemeTypography.sectionHeadingStyle(
-                color: titleColor,
-                fontSize: compact ? 16.5 : 17.5,
-                letterSpacing: pack.titleLetterSpacing,
-              ).copyWith(shadows: _glassTextShadows(theme)),
-            ),
-          ),
-          if (showLocalBadge)
-            Align(
-              alignment: Alignment.centerRight,
-              child: OpticalRimOverlay(
-                theme: theme,
-                borderRadius: 999,
-                strokeWidth: 0.65,
-                child: Container(
-                  key: const Key('vault_gate_local_only_badge'),
-                  constraints: const BoxConstraints(maxWidth: 144),
-                  padding: const EdgeInsets.symmetric(
-                    horizontal: 11,
-                    vertical: 6.5,
-                  ),
-                  decoration: BoxDecoration(
-                    color: _glassPillFill(theme),
-                    borderRadius: BorderRadius.circular(999),
-                    border: Border.all(
-                      color: _glassPillBorder(theme),
-                      width: 0.7,
-                    ),
-                  ),
-                  child: Row(
-                    mainAxisSize: MainAxisSize.min,
-                    children: <Widget>[
-                      Icon(
-                        Icons.verified_user_outlined,
-                        size: 13.5,
-                        color: theme.accent,
-                      ),
-                      const SizedBox(width: 5),
-                      Flexible(
-                        child: Text(
-                          '仅本地 · 0 同步',
-                          maxLines: 1,
-                          overflow: TextOverflow.ellipsis,
-                          style: ThemeTypography.editorialCaptionStyle(
-                            color: badgeInk,
-                            fontSize: 11.2,
-                            fontWeight: FontWeight.w500,
-                          ),
-                        ),
-                      ),
-                    ],
-                  ),
+            const SizedBox(width: 5),
+            Flexible(
+              child: Text(
+                '仅本地 · 0 同步',
+                maxLines: 1,
+                overflow: TextOverflow.ellipsis,
+                style: ThemeTypography.editorialCaptionStyle(
+                  color: badgeInk,
+                  fontSize: 11.2,
+                  fontWeight: FontWeight.w500,
                 ),
               ),
             ),
+          ],
+        ),
+      ),
+    );
+
+    return SizedBox(
+      height: compact ? 48 : 52,
+      child: Row(
+        crossAxisAlignment: CrossAxisAlignment.center,
+        children: <Widget>[
+          _buildGlassBackButton(theme),
+          if (!showLocalBadge) ...<Widget>[
+            const SizedBox(width: 6),
+            Expanded(child: titleWidget),
+            const SizedBox(width: 54),
+          ] else if (centerTitleWithBadge) ...<Widget>[
+            const SizedBox(width: 96),
+            Expanded(child: titleWidget),
+            SizedBox(
+              width: 144,
+              child: Align(
+                alignment: Alignment.centerRight,
+                child: localBadge,
+              ),
+            ),
+          ] else ...<Widget>[
+            const SizedBox(width: 6),
+            Expanded(child: titleWidget),
+            const SizedBox(width: 8),
+            localBadge,
+          ],
         ],
       ),
     );
@@ -867,7 +1022,10 @@ class _VaultGatePageState extends State<VaultGatePage>
             ),
             const SizedBox(height: 16),
             SpringPressable(
-              onTap: () => Navigator.of(context).maybePop(),
+              onTap: () {
+                if (ModalRoute.of(context)?.isCurrent != true) return;
+                Navigator.of(context).maybePop();
+              },
               borderRadius: theme.photoRadius,
               rippleColor: theme.accent,
               child: Container(
@@ -953,7 +1111,7 @@ class _VaultGatePageState extends State<VaultGatePage>
   OtpCapsulePhase _currentPinCapsulePhase() {
     if (_unlockSucceeded) return OtpCapsulePhase.verified;
     if (_verifying) return OtpCapsulePhase.verifying;
-    if (_showErrorFlash && _enteredPin.isEmpty) return OtpCapsulePhase.error;
+    if (_showErrorCapsule && _enteredPin.isEmpty) return OtpCapsulePhase.error;
     return OtpCapsulePhase.input;
   }
 
@@ -1002,13 +1160,13 @@ class _VaultGatePageState extends State<VaultGatePage>
   }) {
     final double radius = diameter * 0.5;
     final Color fillColor = theme.isLight
-        ? Colors.white.withValues(alpha: disabled ? 0.28 : 0.52)
-        : Colors.white.withValues(alpha: disabled ? 0.035 : 0.08);
+        ? theme.onScrim.withValues(alpha: disabled ? 0.28 : 0.52)
+        : theme.onScrim.withValues(alpha: disabled ? 0.035 : 0.08);
     final Color borderColor = _glassPillBorder(theme, disabled: disabled);
     final Color textColor = disabled
         ? (theme.isLight
               ? theme.textSecondary.withValues(alpha: 0.40)
-              : Colors.white.withValues(alpha: 0.30))
+              : theme.onScrim.withValues(alpha: 0.30))
         : theme.textPrimary;
 
     return Semantics(
@@ -1072,7 +1230,7 @@ class _VaultGatePageState extends State<VaultGatePage>
     if (disabled) {
       fgColor = theme.isLight
           ? theme.textSecondary.withValues(alpha: 0.34)
-          : Colors.white.withValues(alpha: 0.26);
+          : theme.onScrim.withValues(alpha: 0.26);
     } else if (accentHighlight) {
       fgColor = theme.accent;
     } else {
@@ -1083,18 +1241,18 @@ class _VaultGatePageState extends State<VaultGatePage>
     final Color borderColor;
     if (accentHighlight && !disabled) {
       fillColor = theme.isLight
-          ? Colors.white.withValues(alpha: 0.62)
+          ? theme.onScrim.withValues(alpha: 0.62)
           : theme.accent.withValues(alpha: 0.16);
       borderColor = theme.isLight
           ? theme.accent.withValues(alpha: 0.34)
           : theme.accent.withValues(alpha: 0.38);
     } else {
       fillColor = theme.isLight
-          ? Colors.white.withValues(alpha: disabled ? 0.22 : 0.38)
-          : Colors.white.withValues(alpha: disabled ? 0.025 : 0.055);
+          ? theme.onScrim.withValues(alpha: disabled ? 0.22 : 0.38)
+          : theme.onScrim.withValues(alpha: disabled ? 0.025 : 0.055);
       borderColor = theme.isLight
           ? theme.textPrimary.withValues(alpha: disabled ? 0.05 : 0.10)
-          : Colors.white.withValues(alpha: disabled ? 0.06 : 0.12);
+          : theme.onScrim.withValues(alpha: disabled ? 0.06 : 0.12);
     }
 
     Widget buttonBody = OpticalRimOverlay(
@@ -1166,7 +1324,7 @@ class _VaultGatePageState extends State<VaultGatePage>
         ? 10.0
         : (useSplitLayout ? 18.0 : (tight ? 14.0 : 20.0));
     final double submitGap = compactSplit ? 8.0 : (tight ? 10.0 : 18.0);
-    final double submitMinHeight = compactSplit ? 34.0 : (tight ? 42.0 : 48.0);
+    final double submitMinHeight = compactSplit ? 40.0 : (tight ? 42.0 : 48.0);
     final double legacyReserve = compactSplit ? 26.0 : 34.0;
 
     final double splitOuterVertPad = compactSplit ? 8.0 : 28.0;
@@ -1197,7 +1355,7 @@ class _VaultGatePageState extends State<VaultGatePage>
     final double keyDiameter = math
         .min(maxDiameterByH, maxDiameterByW)
         .clamp(
-          compactSplit ? 34.0 : (tight ? 44.0 : 58.0),
+          compactSplit ? 40.0 : (tight ? 44.0 : 58.0),
           compactSplit
               ? 50.0
               : (useSplitLayout ? 64.0 : (tight ? 54.0 : 68.0)),
@@ -1220,7 +1378,7 @@ class _VaultGatePageState extends State<VaultGatePage>
     final Color glassPrimaryInk = theme.textPrimary;
     final Color glassSecondaryInk = theme.isLight
         ? theme.textSecondary
-        : Colors.white.withValues(alpha: 0.72);
+        : theme.onScrim.withValues(alpha: 0.72);
     final List<Shadow> textShadows = _glassTextShadows(theme);
 
     final String statusText;
@@ -1270,18 +1428,18 @@ class _VaultGatePageState extends State<VaultGatePage>
                 ? theme.controlActiveBg
                 : theme.controlActiveBg.withValues(alpha: 0.92))
           : (theme.isLight
-                ? Colors.white.withValues(alpha: 0.42)
-                : Colors.white.withValues(alpha: 0.08));
+                ? theme.onScrim.withValues(alpha: 0.42)
+                : theme.onScrim.withValues(alpha: 0.08));
       final Color ctaBorder = ctaHighlighted
           ? (theme.isLight
                 ? theme.controlActiveBg
-                : Colors.white.withValues(alpha: 0.36))
+                : theme.onScrim.withValues(alpha: 0.36))
           : _glassPillBorder(theme, disabled: true);
       final Color ctaFg = ctaHighlighted
           ? theme.controlActiveFg
           : (theme.isLight
                 ? theme.textSecondary.withValues(alpha: 0.65)
-                : Colors.white.withValues(alpha: 0.56));
+                : theme.onScrim.withValues(alpha: 0.56));
       final double submitPillWidth = math.min(
         keypadStageW,
         math.max(keypadGridWidth, compactSplit ? 168.0 : 216.0),
@@ -1735,14 +1893,17 @@ class _VaultGatePageState extends State<VaultGatePage>
     final bool veilDismissed =
         _veilDismissed || (store != null && store.isUnlocked);
 
-    return AnnotatedRegion<SystemUiOverlayStyle>(
-      value: SystemUiOverlayStyle(
-        statusBarColor: Colors.transparent,
-        statusBarIconBrightness: theme.statusBarIconBrightness,
-        systemNavigationBarColor: theme.canvasBase,
-        systemNavigationBarIconBrightness: theme.statusBarIconBrightness,
-      ),
-      child: Scaffold(
+    return PopScope(
+      canPop: !_verifying && !_submittingInitialSetup,
+      child: AnnotatedRegion<SystemUiOverlayStyle>(
+        value: SystemUiOverlayStyle(
+          statusBarColor: Colors.transparent,
+          statusBarIconBrightness: theme.statusBarIconBrightness,
+          statusBarBrightness: theme.isLight ? Brightness.light : Brightness.dark,
+          systemNavigationBarColor: theme.canvasBase,
+          systemNavigationBarIconBrightness: theme.statusBarIconBrightness,
+        ),
+        child: Scaffold(
         key: const Key('vault_gate_page'),
         backgroundColor: theme.canvasBase,
         body: Stack(
@@ -1817,6 +1978,7 @@ class _VaultGatePageState extends State<VaultGatePage>
             ),
           ],
         ),
+      ),
       ),
     );
   }

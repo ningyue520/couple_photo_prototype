@@ -55,16 +55,21 @@ CoViewDanmakuBandGeometry computeCoViewDanmakuBandGeometry({
   final double bandMaxBottom = vh * 0.38;
   final double pinOffset = avoidTopPinBanner ? 40.0 : 0.0;
 
+  final double baseMinTop = math.max(safeTop + 6.0, bandMinTop);
+  final double minTopWithPinBanner = baseMinTop + pinOffset;
   double top = math.max(safeTop + 10.0, bandMinTop) + pinOffset;
   final bool compactVertical = vh < 500.0;
   double trackHeight = compactVertical ? 32.0 : 34.0;
   double trackSpacing = compactVertical ? 6.0 : 8.0;
 
   double availableH = bandMaxBottom - top;
-  // 若激活避让条且高度较紧，略微收敛与顶栏间距，尽可能保留在 38% 红线之上
-  if (availableH < trackHeight * 2 + trackSpacing && top > bandMinTop) {
-    final double floorTop = math.max(safeTop + 6.0, bandMinTop);
-    top = math.max(floorTop, bandMaxBottom - (trackHeight * 2 + trackSpacing));
+  // 若高度较紧，略微收敛间距并严守 minTopWithPinBanner，宁缩为 1 轨也绝不盖住顶部贴批注提示条
+  if (availableH < trackHeight * 2 + trackSpacing &&
+      top > minTopWithPinBanner) {
+    top = math.max(
+      minTopWithPinBanner,
+      bandMaxBottom - (trackHeight * 2 + trackSpacing),
+    );
     availableH = bandMaxBottom - top;
   }
 
@@ -120,6 +125,7 @@ class _FlyingDanmakuEntry {
     required this.startX,
     required this.endX,
     required this.controller,
+    required this.opacityAnimation,
     required this.isMine,
     required this.reducedMotionStatic,
   });
@@ -130,6 +136,7 @@ class _FlyingDanmakuEntry {
   final double startX;
   final double endX;
   final AnimationController controller;
+  final Animation<double> opacityAnimation;
   final bool isMine;
   final bool reducedMotionStatic;
 }
@@ -167,8 +174,9 @@ class CoViewDanmakuStage extends StatefulWidget {
 }
 
 class _CoViewDanmakuStageState extends State<CoViewDanmakuStage>
-    with TickerProviderStateMixin {
+    with TickerProviderStateMixin, WidgetsBindingObserver {
   static const int _maxSeenIds = 128;
+  static const double _maxTextScaleFactor = 1.25;
 
   final LinkedHashSet<String> _dispatchedIds = LinkedHashSet<String>();
   final ListQueue<CoViewDanmaku> _pendingQueue = ListQueue<CoViewDanmaku>();
@@ -181,6 +189,8 @@ class _CoViewDanmakuStageState extends State<CoViewDanmakuStage>
   Timer? _retryDispatchTimer;
   Size _lastViewportSize = Size.zero;
   bool _lastReduceMotion = false;
+  TextScaler _lastTextScaler = TextScaler.noScaling;
+  bool _isForeground = true;
   int _nextTrackCursor = 0;
 
   int _nowMs() =>
@@ -189,12 +199,40 @@ class _CoViewDanmakuStageState extends State<CoViewDanmakuStage>
   @override
   void initState() {
     super.initState();
+    WidgetsBinding.instance.addObserver(this);
     widget.store.addListener(_onStoreChanged);
     WidgetsBinding.instance.addPostFrameCallback((_) {
       if (mounted) {
         _ingestStoreDanmaku();
       }
     });
+  }
+
+  @override
+  void didChangeAppLifecycleState(AppLifecycleState state) {
+    final bool nextForeground = state == AppLifecycleState.resumed;
+    if (_isForeground == nextForeground) return;
+    _isForeground = nextForeground;
+    if (!nextForeground) {
+      _retryDispatchTimer?.cancel();
+      _retryDispatchTimer = null;
+      for (final entry in _activeEntries) {
+        if (entry.controller.isAnimating) {
+          entry.controller.stop(canceled: false);
+        }
+      }
+    } else {
+      for (final entry in _activeEntries) {
+        if (!entry.controller.isAnimating &&
+            entry.controller.status != AnimationStatus.completed) {
+          unawaited(entry.controller.forward());
+        }
+      }
+      if (mounted) {
+        _ingestStoreDanmaku();
+        _drainQueue();
+      }
+    }
   }
 
   @override
@@ -216,6 +254,7 @@ class _CoViewDanmakuStageState extends State<CoViewDanmakuStage>
 
   @override
   void dispose() {
+    WidgetsBinding.instance.removeObserver(this);
     widget.store.removeListener(_onStoreChanged);
     _retryDispatchTimer?.cancel();
     _retryDispatchTimer = null;
@@ -301,15 +340,21 @@ class _CoViewDanmakuStageState extends State<CoViewDanmakuStage>
   }
 
   double _measurePillWidth(CoViewDanmaku item, double maxPillWidth) {
+    final String trimmed = item.text.trim();
     final bool isHeartOnly =
-        item.text.trim() == CoViewDanmakuStage.heartToken ||
-        (item.styleTag == 'heart' && item.text.trim().length <= 2);
+        trimmed == CoViewDanmakuStage.heartToken ||
+        (item.styleTag == 'heart' && trimmed.length <= 2);
     if (isHeartOnly) {
       return 66.0;
     }
+    final bool hasHeartPrefix =
+        item.styleTag == 'heart' &&
+        trimmed != CoViewDanmakuStage.heartToken &&
+        trimmed.isNotEmpty;
+    final double extraWidth = hasHeartPrefix ? 54.0 : 36.0;
     final TextPainter painter = TextPainter(
       text: TextSpan(
-        text: item.text,
+        text: trimmed,
         style: ThemeTypography.bodyStyle(
           color: widget.theme.textPrimary,
           fontSize: 12.8,
@@ -319,13 +364,63 @@ class _CoViewDanmakuStageState extends State<CoViewDanmakuStage>
       ),
       maxLines: 1,
       textDirection: TextDirection.ltr,
-    )..layout(maxWidth: math.max(60.0, maxPillWidth - 36.0));
-    final double rawW = painter.width + 36.0; // 6dp 色点 + 6dp 间距 + 24dp 左右留白
-    return rawW.clamp(64.0, maxPillWidth);
+      textScaler: _lastTextScaler,
+    );
+    try {
+      painter.layout(maxWidth: math.max(60.0, maxPillWidth - extraWidth));
+      final double rawW = painter.width + extraWidth; // 6dp 色点 + 6dp 间距 + 24dp 左右留白(+心形前缀)
+      return rawW.clamp(64.0, maxPillWidth);
+    } finally {
+      painter.dispose();
+    }
+  }
+
+  Animation<double> _buildOpacityAnimation(
+    AnimationController controller, {
+    required bool reducedMotionStatic,
+  }) {
+    if (reducedMotionStatic) {
+      // 120ms/3300ms ≈ 3.6% 淡入，末 180ms/3300ms ≈ 5.5% 淡出
+      return TweenSequence<double>(<TweenSequenceItem<double>>[
+        TweenSequenceItem<double>(
+          tween: Tween<double>(begin: 0.0, end: 1.0),
+          weight: 3.6,
+        ),
+        TweenSequenceItem<double>(
+          tween: ConstantTween<double>(1.0),
+          weight: 90.9,
+        ),
+        TweenSequenceItem<double>(
+          tween: Tween<double>(begin: 1.0, end: 0.0),
+          weight: 5.5,
+        ),
+      ]).animate(controller);
+    }
+    // 头 8% 柔淡入、尾 12% 柔淡出（纯合成层驱动，无 Opacity 离屏 saveLayer）
+    return TweenSequence<double>(<TweenSequenceItem<double>>[
+      TweenSequenceItem<double>(
+        tween: Tween<double>(
+          begin: 0.0,
+          end: 1.0,
+        ).chain(CurveTween(curve: Curves.easeOut)),
+        weight: 8.0,
+      ),
+      TweenSequenceItem<double>(
+        tween: ConstantTween<double>(1.0),
+        weight: 80.0,
+      ),
+      TweenSequenceItem<double>(
+        tween: Tween<double>(
+          begin: 1.0,
+          end: 0.0,
+        ).chain(CurveTween(curve: Curves.easeIn)),
+        weight: 12.0,
+      ),
+    ]).animate(controller);
   }
 
   void _drainQueue() {
-    if (!mounted || _pendingQueue.isEmpty) return;
+    if (!mounted || !_isForeground || _pendingQueue.isEmpty) return;
     if (_lastViewportSize.isEmpty) return;
 
     final CoViewDanmakuBandGeometry band = computeCoViewDanmakuBandGeometry(
@@ -360,6 +455,10 @@ class _CoViewDanmakuStageState extends State<CoViewDanmakuStage>
           startX: 0,
           endX: 0,
           controller: ctrl,
+          opacityAnimation: _buildOpacityAnimation(
+            ctrl,
+            reducedMotionStatic: true,
+          ),
           isMine: item.senderMemberId == widget.store.myMemberId,
           reducedMotionStatic: true,
         );
@@ -437,6 +536,10 @@ class _CoViewDanmakuStageState extends State<CoViewDanmakuStage>
         startX: startX,
         endX: endX,
         controller: ctrl,
+        opacityAnimation: _buildOpacityAnimation(
+          ctrl,
+          reducedMotionStatic: false,
+        ),
         isMine: item.senderMemberId == widget.store.myMemberId,
         reducedMotionStatic: false,
       );
@@ -484,47 +587,55 @@ class _CoViewDanmakuStageState extends State<CoViewDanmakuStage>
   @override
   Widget build(BuildContext context) {
     final bool reduceMotion = AppMotion.reduceMotionOf(context);
-    return IgnorePointer(
-      key: const Key('co_view_danmaku_stage'),
-      ignoring: true,
-      child: LayoutBuilder(
-        builder: (context, constraints) {
-          final Size viewport = constraints.biggest;
-          final bool needDrain =
-              (_lastViewportSize != viewport ||
-                  _lastReduceMotion != reduceMotion) &&
-              !viewport.isEmpty;
-          _lastViewportSize = viewport;
-          _lastReduceMotion = reduceMotion;
-          if (needDrain) {
-            WidgetsBinding.instance.addPostFrameCallback((_) {
-              if (mounted) {
-                _ingestStoreDanmaku();
-                _drainQueue();
-              }
-            });
-          }
+    final TextScaler clampedScaler = MediaQuery.textScalerOf(
+      context,
+    ).clamp(maxScaleFactor: _maxTextScaleFactor);
+    return MediaQuery.withClampedTextScaling(
+      maxScaleFactor: _maxTextScaleFactor,
+      child: IgnorePointer(
+        key: const Key('co_view_danmaku_stage'),
+        ignoring: true,
+        child: LayoutBuilder(
+          builder: (context, constraints) {
+            final Size viewport = constraints.biggest;
+            final bool needDrain =
+                (_lastViewportSize != viewport ||
+                    _lastReduceMotion != reduceMotion ||
+                    _lastTextScaler != clampedScaler) &&
+                !viewport.isEmpty;
+            _lastViewportSize = viewport;
+            _lastReduceMotion = reduceMotion;
+            _lastTextScaler = clampedScaler;
+            if (needDrain) {
+              WidgetsBinding.instance.addPostFrameCallback((_) {
+                if (mounted) {
+                  _ingestStoreDanmaku();
+                  _drainQueue();
+                }
+              });
+            }
 
-          if (viewport.isEmpty || _activeEntries.isEmpty) {
-            return const SizedBox.expand();
-          }
+            if (viewport.isEmpty || _activeEntries.isEmpty) {
+              return const SizedBox.expand();
+            }
 
-          final CoViewDanmakuBandGeometry band =
-              computeCoViewDanmakuBandGeometry(
-                viewport: viewport,
-                topSafeInset: widget.topSafeInset,
-                avoidTopPinBanner: widget.avoidTopPinBanner,
-              );
+            final CoViewDanmakuBandGeometry band =
+                computeCoViewDanmakuBandGeometry(
+                  viewport: viewport,
+                  topSafeInset: widget.topSafeInset,
+                  avoidTopPinBanner: widget.avoidTopPinBanner,
+                );
 
-          return Stack(
-            clipBehavior: Clip.hardEdge,
-            fit: StackFit.expand,
-            children: <Widget>[
-              for (final entry in _activeEntries)
-                _buildDanmakuItem(entry, band, viewport),
-            ],
-          );
-        },
+            return Stack(
+              clipBehavior: Clip.hardEdge,
+              fit: StackFit.expand,
+              children: <Widget>[
+                for (final entry in _activeEntries)
+                  _buildDanmakuItem(entry, band, viewport),
+              ],
+            );
+          },
+        ),
       ),
     );
   }
@@ -559,24 +670,9 @@ class _CoViewDanmakuStageState extends State<CoViewDanmakuStage>
         left: 16,
         right: 16,
         child: Center(
-          child: RepaintBoundary(
-            child: AnimatedBuilder(
-              animation: entry.controller,
-              child: pill,
-              builder: (context, child) {
-                final double t = entry.controller.value.clamp(0.0, 1.0);
-                // 120ms/3300ms ≈ 0.036 淡入，末 180ms/3300ms ≈ 0.055 淡出
-                final double opacity;
-                if (t < 0.036) {
-                  opacity = (t / 0.036).clamp(0.0, 1.0);
-                } else if (t > 0.945) {
-                  opacity = ((1.0 - t) / 0.055).clamp(0.0, 1.0);
-                } else {
-                  opacity = 1.0;
-                }
-                return Opacity(opacity: opacity, child: child);
-              },
-            ),
+          child: FadeTransition(
+            opacity: entry.opacityAnimation,
+            child: RepaintBoundary(child: pill),
           ),
         ),
       );
@@ -586,27 +682,17 @@ class _CoViewDanmakuStageState extends State<CoViewDanmakuStage>
       key: ValueKey<String>('danmaku_item_${entry.danmaku.danmakuId}'),
       top: top,
       left: 0,
-      child: RepaintBoundary(
+      child: FadeTransition(
+        opacity: entry.opacityAnimation,
         child: AnimatedBuilder(
           animation: entry.controller,
-          child: pill,
+          child: RepaintBoundary(child: pill),
           builder: (context, child) {
             final double t = entry.controller.value.clamp(0.0, 1.0);
             final double dx = ui.lerpDouble(entry.startX, entry.endX, t)!;
-            // 头 8% 柔淡入、尾 12% 柔淡出
-            final double opacity;
-            if (t < 0.08) {
-              opacity = Curves.easeOut.transform((t / 0.08).clamp(0.0, 1.0));
-            } else if (t > 0.88) {
-              opacity = Curves.easeIn.transform(
-                ((1.0 - t) / 0.12).clamp(0.0, 1.0),
-              );
-            } else {
-              opacity = 1.0;
-            }
             return Transform.translate(
               offset: Offset(dx, 0),
-              child: Opacity(opacity: opacity, child: child),
+              child: child,
             );
           },
         ),
@@ -648,8 +734,8 @@ class _DanmakuCapsulePill extends StatelessWidget {
     return ConstrainedBox(
       constraints: BoxConstraints(maxWidth: maxWidth, minHeight: height - 2),
       child: Container(
-        height: height - 2,
-        padding: const EdgeInsets.symmetric(horizontal: 11),
+        constraints: BoxConstraints(minHeight: height - 2),
+        padding: const EdgeInsets.symmetric(horizontal: 11, vertical: 4),
         decoration: BoxDecoration(
           color: fill,
           borderRadius: BorderRadius.circular(999),
@@ -736,7 +822,7 @@ class CoViewDanmakuInputBar extends StatefulWidget {
     required this.onQuickLabelTap,
     required this.onSendDanmaku,
     this.showQuickLabels = true,
-    this.enableBackdropBlur = true,
+    this.enableBackdropBlur = false,
   });
 
   final AdaptivePhotoTheme theme;
@@ -761,31 +847,25 @@ class _CoViewDanmakuInputBarState extends State<CoViewDanmakuInputBar> {
   @override
   void initState() {
     super.initState();
-    widget.focusNode.addListener(_onInputVisualStateChanged);
-    widget.controller.addListener(_onInputVisualStateChanged);
+    widget.focusNode.addListener(_onFocusChanged);
   }
 
   @override
   void didUpdateWidget(covariant CoViewDanmakuInputBar oldWidget) {
     super.didUpdateWidget(oldWidget);
     if (!identical(oldWidget.focusNode, widget.focusNode)) {
-      oldWidget.focusNode.removeListener(_onInputVisualStateChanged);
-      widget.focusNode.addListener(_onInputVisualStateChanged);
-    }
-    if (!identical(oldWidget.controller, widget.controller)) {
-      oldWidget.controller.removeListener(_onInputVisualStateChanged);
-      widget.controller.addListener(_onInputVisualStateChanged);
+      oldWidget.focusNode.removeListener(_onFocusChanged);
+      widget.focusNode.addListener(_onFocusChanged);
     }
   }
 
   @override
   void dispose() {
-    widget.focusNode.removeListener(_onInputVisualStateChanged);
-    widget.controller.removeListener(_onInputVisualStateChanged);
+    widget.focusNode.removeListener(_onFocusChanged);
     super.dispose();
   }
 
-  void _onInputVisualStateChanged() {
+  void _onFocusChanged() {
     if (mounted) {
       setState(() {});
     }
@@ -826,14 +906,14 @@ class _CoViewDanmakuInputBarState extends State<CoViewDanmakuInputBar> {
     final AdaptivePhotoTheme theme = widget.theme;
     final bool isLight = theme.isLight;
     final bool reduceMotion = AppMotion.reduceMotionOf(context);
-    final int runeLen = widget.controller.text.trim().runes.length;
-    final bool hasText = runeLen > 0;
     final bool isFocused = widget.focusNode.hasFocus;
-    final bool expandedInputMode = isFocused || hasText;
+    final bool applyBlur = widget.enableBackdropBlur && !reduceMotion;
 
-    final Color barFill = isLight
-        ? theme.paperFrameBg.withValues(alpha: 0.86)
-        : theme.glassFill.withValues(alpha: 0.74);
+    final Color barFill = applyBlur
+        ? (isLight
+              ? theme.paperFrameBg.withValues(alpha: 0.86)
+              : theme.glassFill.withValues(alpha: 0.74))
+        : theme.glassFillElevated;
     final Color barBorder = isFocused
         ? theme.accent.withValues(alpha: isLight ? 0.42 : 0.50)
         : (isLight
@@ -848,7 +928,7 @@ class _CoViewDanmakuInputBarState extends State<CoViewDanmakuInputBar> {
           padding: EdgeInsets.fromLTRB(
             ultraCompact ? 10 : 12,
             0,
-            expandedInputMode ? 4 : (ultraCompact ? 5 : 6),
+            4,
             0,
           ),
           decoration: BoxDecoration(
@@ -899,104 +979,137 @@ class _CoViewDanmakuInputBarState extends State<CoViewDanmakuInputBar> {
                   ),
                 ),
               ),
-              if (expandedInputMode) ...<Widget>[
-                if (runeLen >= 32) ...<Widget>[
-                  const SizedBox(width: 6),
-                  Text(
-                    '$runeLen/${CoViewDanmaku.maxTextLength}',
-                    key: const Key('co_view_danmaku_counter'),
-                    style: ThemeTypography.numeralStyle(
-                      fontSize: 10.6,
-                      color: runeLen >= 38
-                          ? theme.accent
-                          : theme.textSecondary,
-                    ),
-                  ),
-                ],
-                const SizedBox(width: 4),
-                Semantics(
-                  button: true,
-                  enabled: hasText && !_sending,
-                  label: '发送弹幕',
-                  child: SpringPressable(
-                    key: const Key('co_view_danmaku_send_btn'),
-                    onTap: (hasText && !_sending)
-                        ? () => unawaited(_handleSubmit())
-                        : null,
-                    borderRadius: 999,
-                    rippleColor: theme.accent,
-                    child: SizedBox(
-                      width: 40,
-                      height: 40,
-                      child: Center(
-                        child: AnimatedContainer(
-                          duration: reduceMotion
-                              ? Duration.zero
-                              : AppMotion.quickSwitch,
-                          width: 30,
-                          height: 30,
-                          decoration: BoxDecoration(
-                            shape: BoxShape.circle,
-                            color: hasText
-                                ? theme.accent
-                                : theme.surfaceSecondary.withValues(
-                                    alpha: isLight ? 0.80 : 0.60,
-                                  ),
+              ValueListenableBuilder<TextEditingValue>(
+                valueListenable: widget.controller,
+                builder: (context, textValue, _) {
+                  final int runeLen = textValue.text.trim().runes.length;
+                  final bool hasText = runeLen > 0;
+                  final bool expandedInputMode = isFocused || hasText;
+
+                  if (expandedInputMode) {
+                    return Row(
+                      mainAxisSize: MainAxisSize.min,
+                      crossAxisAlignment: CrossAxisAlignment.center,
+                      children: <Widget>[
+                        if (runeLen >= 32) ...<Widget>[
+                          const SizedBox(width: 6),
+                          Text(
+                            '$runeLen/${CoViewDanmaku.maxTextLength}',
+                            key: const Key('co_view_danmaku_counter'),
+                            style: ThemeTypography.numeralStyle(
+                              fontSize: 10.6,
+                              color: runeLen >= 38
+                                  ? theme.accent
+                                  : theme.textSecondary,
+                            ),
                           ),
-                          child: Icon(
-                            Icons.arrow_upward_rounded,
-                            size: 16.5,
-                            color: hasText
-                                ? theme.onAccent
-                                : theme.textSecondary.withValues(alpha: 0.65),
+                        ],
+                        const SizedBox(width: 4),
+                        Semantics(
+                          button: true,
+                          enabled: hasText && !_sending,
+                          label: '发送弹幕',
+                          child: SpringPressable(
+                            key: const Key('co_view_danmaku_send_btn'),
+                            onTap: (hasText && !_sending)
+                                ? () => unawaited(_handleSubmit())
+                                : null,
+                            borderRadius: 999,
+                            rippleColor: theme.accent,
+                            child: SizedBox(
+                              width: 40,
+                              height: 40,
+                              child: Center(
+                                child: AnimatedContainer(
+                                  duration: reduceMotion
+                                      ? Duration.zero
+                                      : AppMotion.quickSwitch,
+                                  width: 30,
+                                  height: 30,
+                                  decoration: BoxDecoration(
+                                    shape: BoxShape.circle,
+                                    color: hasText
+                                        ? theme.accent
+                                        : theme.surfaceSecondary.withValues(
+                                            alpha: isLight ? 0.80 : 0.60,
+                                          ),
+                                  ),
+                                  child: Icon(
+                                    Icons.arrow_upward_rounded,
+                                    size: 16.5,
+                                    color: hasText
+                                        ? theme.onAccent
+                                        : theme.textSecondary.withValues(
+                                            alpha: 0.65,
+                                          ),
+                                  ),
+                                ),
+                              ),
+                            ),
                           ),
                         ),
-                      ),
-                    ),
-                  ),
-                ),
-              ] else if (widget.showQuickLabels &&
-                  widget.quickLabels.isNotEmpty) ...<Widget>[
-                const SizedBox(width: 6),
-                Container(
-                  width: 0.6,
-                  height: 16,
-                  color: theme.dividerColor,
-                ),
-                const SizedBox(width: 6),
-                GestureDetector(
-                  key: const Key('co_view_micro_reaction_bar'),
-                  behavior: HitTestBehavior.opaque,
-                  onTap: () {},
-                  child: SizedBox(
-                    height: 30,
-                    child: Row(
-                      mainAxisSize: MainAxisSize.min,
-                      children: <Widget>[
-                        for (var i = 0;
-                            i < widget.quickLabels.length;
-                            i++) ...<Widget>[
-                          _buildQuickChip(
-                            index: i,
-                            label: widget.quickLabels[i],
-                            ultraCompact: ultraCompact,
-                          ),
-                          if (i < widget.quickLabels.length - 1)
-                            SizedBox(width: ultraCompact ? 3 : 4),
-                        ],
                       ],
-                    ),
-                  ),
-                ),
-              ],
+                    );
+                  }
+
+                  if (widget.showQuickLabels && widget.quickLabels.isNotEmpty) {
+                    return Row(
+                      mainAxisSize: MainAxisSize.min,
+                      crossAxisAlignment: CrossAxisAlignment.center,
+                      children: <Widget>[
+                        const SizedBox(width: 6),
+                        Container(
+                          width: 0.6,
+                          height: 16,
+                          color: theme.dividerColor,
+                        ),
+                        const SizedBox(width: 6),
+                        Stack(
+                          alignment: Alignment.center,
+                          children: <Widget>[
+                            const Positioned(
+                              left: 0,
+                              right: 0,
+                              height: 30,
+                              child: IgnorePointer(
+                                child: SizedBox(
+                                  key: Key('co_view_micro_reaction_bar'),
+                                ),
+                              ),
+                            ),
+                            Row(
+                              mainAxisSize: MainAxisSize.min,
+                              children: <Widget>[
+                                for (
+                                  var i = 0;
+                                  i < widget.quickLabels.length;
+                                  i++
+                                ) ...<Widget>[
+                                  _buildQuickChip(
+                                    index: i,
+                                    label: widget.quickLabels[i],
+                                    ultraCompact: ultraCompact,
+                                  ),
+                                  if (i < widget.quickLabels.length - 1)
+                                    SizedBox(width: ultraCompact ? 2 : 3),
+                                ],
+                              ],
+                            ),
+                          ],
+                        ),
+                        SizedBox(width: ultraCompact ? 1 : 2),
+                      ],
+                    );
+                  }
+
+                  return const SizedBox.shrink();
+                },
+              ),
             ],
           ),
         );
       },
     );
-
-    final bool applyBlur =
-        widget.enableBackdropBlur && !reduceMotion && barFill.a < 0.94;
 
     return MediaQuery.withClampedTextScaling(
       maxScaleFactor: 1.15,
@@ -1054,43 +1167,53 @@ class _CoViewDanmakuInputBarState extends State<CoViewDanmakuInputBar> {
         },
         borderRadius: 999,
         rippleColor: activeTint,
-        child: Container(
-          height: 28,
-          constraints: BoxConstraints(minWidth: isHeart ? 32 : 40),
-          padding: EdgeInsets.symmetric(
-            horizontal: isHeart ? 8 : (ultraCompact ? 7 : 9),
-          ),
-          alignment: Alignment.center,
-          decoration: BoxDecoration(
-            color: selected
-                ? activeTint.withValues(alpha: isLight ? 0.15 : 0.22)
-                : theme.surfaceSecondary.withValues(
-                    alpha: isLight ? 0.45 : 0.34,
-                  ),
-            borderRadius: BorderRadius.circular(999),
-            border: Border.all(
-              color: selected
-                  ? activeTint.withValues(alpha: 0.48)
-                  : Colors.transparent,
-              width: 0.65,
-            ),
-          ),
-          child: isHeart
-              ? Icon(
-                  Icons.favorite_rounded,
-                  size: 13.5,
-                  color: theme.roseInk,
-                )
-              : Text(
-                  label,
-                  maxLines: 1,
-                  overflow: TextOverflow.ellipsis,
-                  style: ThemeTypography.editorialCaptionStyle(
-                    color: selected ? activeTint : theme.textPrimary,
-                    fontSize: 11.4,
-                    fontWeight: selected ? FontWeight.w600 : FontWeight.w500,
+        child: MetaData(
+          behavior: HitTestBehavior.opaque,
+          child: ConstrainedBox(
+            constraints: const BoxConstraints(minWidth: 40, minHeight: 40),
+            child: Center(
+              child: Container(
+                height: 28,
+                constraints: BoxConstraints(minWidth: isHeart ? 32 : 40),
+                padding: EdgeInsets.symmetric(
+                  horizontal: isHeart ? 8 : (ultraCompact ? 7 : 9),
+                ),
+                alignment: Alignment.center,
+                decoration: BoxDecoration(
+                  color: selected
+                      ? activeTint.withValues(alpha: isLight ? 0.15 : 0.22)
+                      : theme.surfaceSecondary.withValues(
+                          alpha: isLight ? 0.45 : 0.34,
+                        ),
+                  borderRadius: BorderRadius.circular(999),
+                  border: Border.all(
+                    color: selected
+                        ? activeTint.withValues(alpha: 0.48)
+                        : Colors.transparent,
+                    width: 0.65,
                   ),
                 ),
+                child: isHeart
+                    ? Icon(
+                        Icons.favorite_rounded,
+                        size: 13.5,
+                        color: theme.roseInk,
+                      )
+                    : Text(
+                        label,
+                        maxLines: 1,
+                        overflow: TextOverflow.ellipsis,
+                        style: ThemeTypography.editorialCaptionStyle(
+                          color: selected ? activeTint : theme.textPrimary,
+                          fontSize: 11.4,
+                          fontWeight: selected
+                              ? FontWeight.w600
+                              : FontWeight.w500,
+                        ),
+                      ),
+              ),
+            ),
+          ),
         ),
       ),
     );

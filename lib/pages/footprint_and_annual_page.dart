@@ -10,6 +10,7 @@ import 'package:material_ui/material_ui.dart';
 import '../data/offline_geo_catalog.dart';
 import '../models/album_model.dart';
 import '../services/album_library_store.dart';
+import '../services/diagnostic_log_service.dart';
 import '../services/media_import_service.dart';
 import '../services/memory_interaction_store.dart';
 import '../services/rituals_store.dart';
@@ -117,10 +118,13 @@ class _FootprintAndAnnualPageState extends State<FootprintAndAnnualPage> {
   int? _selectedYear;
   bool _backfillingGps = false;
   bool _exportingPoster = false;
+  bool _assignCitySheetOpen = false;
   bool _tabletAnnualMode = false;
+  int _coupleRevision = 0;
 
-  // 按 libraryRevision / interactionRevision 记忆化足迹索引与年度汇总，避免点选交互全库重扫。
+  // 按 libraryRevision / interactionRevision / coupleRevision 记忆化足迹索引与年度汇总，避免点选交互全库重扫。
   int _cachedLibRev = -1;
+  int _cachedCoupleRev = -1;
   List<_PublicPhotoFootprint> _cachedAllEntries =
       const <_PublicPhotoFootprint>[];
   Map<String, int> _cachedProvinceCounts = const <String, int>{};
@@ -135,6 +139,7 @@ class _FootprintAndAnnualPageState extends State<FootprintAndAnnualPage> {
   int _cachedAnnualYear = -1;
   int _cachedAnnualLibRev = -1;
   int _cachedAnnualInterRev = -1;
+  int _cachedAnnualCoupleRev = -1;
   _AnnualSummaryData? _cachedAnnualData;
 
   AdaptivePhotoTheme get _liveTheme => AdaptivePhotoTheme.fromGalleryTheme(
@@ -147,6 +152,7 @@ class _FootprintAndAnnualPageState extends State<FootprintAndAnnualPage> {
     super.initState();
     widget.libraryStore.addListener(_onStoreChanged);
     widget.interactionStore.addListener(_onStoreChanged);
+    widget.coupleSpaceStore?.addListener(_onCoupleChanged);
   }
 
   @override
@@ -163,12 +169,20 @@ class _FootprintAndAnnualPageState extends State<FootprintAndAnnualPage> {
       widget.interactionStore.addListener(_onStoreChanged);
       _cachedAnnualInterRev = -1;
     }
+    if (oldWidget.coupleSpaceStore != widget.coupleSpaceStore) {
+      oldWidget.coupleSpaceStore?.removeListener(_onCoupleChanged);
+      widget.coupleSpaceStore?.addListener(_onCoupleChanged);
+      _coupleRevision++;
+      _cachedCoupleRev = -1;
+      _cachedAnnualCoupleRev = -1;
+    }
   }
 
   @override
   void dispose() {
     widget.libraryStore.removeListener(_onStoreChanged);
     widget.interactionStore.removeListener(_onStoreChanged);
+    widget.coupleSpaceStore?.removeListener(_onCoupleChanged);
     _scrollController.dispose();
     super.dispose();
   }
@@ -177,9 +191,23 @@ class _FootprintAndAnnualPageState extends State<FootprintAndAnnualPage> {
     if (mounted) setState(() {});
   }
 
+  void _onCoupleChanged() {
+    _coupleRevision++;
+    if (mounted) setState(() {});
+  }
+
+  bool _isPhotoHiddenForMe(String photoId) {
+    final CoupleSpaceStore? coupleStore = widget.coupleSpaceStore;
+    if (coupleStore == null || !coupleStore.isPaired) return false;
+    final canonical = coupleStore.mergeEngine.resolveCanonicalPhotoId(photoId);
+    final rec = coupleStore.mergeEngine.photos[canonical];
+    return rec != null &&
+        rec.hiddenByMemberIds.contains(coupleStore.myMemberId);
+  }
+
   void _ensureFootprintsMemoized() {
     final int libRev = widget.libraryStore.libraryRevision;
-    if (libRev == _cachedLibRev) return;
+    if (libRev == _cachedLibRev && _coupleRevision == _cachedCoupleRev) return;
 
     final allEntries = List<_PublicPhotoFootprint>.unmodifiable(
       _collectPublicFootprints(),
@@ -213,6 +241,7 @@ class _FootprintAndAnnualPageState extends State<FootprintAndAnnualPage> {
     if (years.isEmpty) years.add(DateTime.now().year);
 
     _cachedLibRev = libRev;
+    _cachedCoupleRev = _coupleRevision;
     _cachedAllEntries = allEntries;
     _cachedProvinceCounts = Map<String, int>.unmodifiable(provinceCounts);
     _cachedCityCounts = Map<String, int>.unmodifiable(cityCounts);
@@ -235,13 +264,15 @@ class _FootprintAndAnnualPageState extends State<FootprintAndAnnualPage> {
     if (_cachedAnnualData != null &&
         _cachedAnnualYear == year &&
         _cachedAnnualLibRev == libRev &&
-        _cachedAnnualInterRev == interRev) {
+        _cachedAnnualInterRev == interRev &&
+        _cachedAnnualCoupleRev == _coupleRevision) {
       return _cachedAnnualData!;
     }
     final data = _buildAnnualSummary(year, _cachedAllEntries);
     _cachedAnnualYear = year;
     _cachedAnnualLibRev = libRev;
     _cachedAnnualInterRev = interRev;
+    _cachedAnnualCoupleRev = _coupleRevision;
     _cachedAnnualData = data;
     return data;
   }
@@ -265,6 +296,7 @@ class _FootprintAndAnnualPageState extends State<FootprintAndAnnualPage> {
     for (final album in widget.libraryStore.albums) {
       for (final photo in album.photos) {
         if (trashedIds.contains(photo.id)) continue;
+        if (_isPhotoHiddenForMe(photo.id)) continue;
         if (!_isPublicSafePath(photo.assetPath)) continue;
         entries.add(
           _PublicPhotoFootprint(
@@ -400,39 +432,65 @@ class _FootprintAndAnnualPageState extends State<FootprintAndAnnualPage> {
             ? Icons.travel_explore_rounded
             : Icons.info_outline_rounded,
       );
+    } catch (error) {
+      DiagnosticLogService.instance.record(
+        module: 'footprint_annual',
+        action: 'backfill_gps',
+        code: error is PlatformException ? error.code : 'io_error',
+      );
+      if (mounted) {
+        GlassToast.show(
+          context,
+          error is PlatformException
+              ? DiagnosticLogService.describeStructuredError(error.code)
+              : '补读旧照位置信息未能完成，请稍后重试',
+          theme: _liveTheme,
+          icon: Icons.error_outline_rounded,
+        );
+      }
     } finally {
       if (mounted) setState(() => _backfillingGps = false);
     }
   }
 
   Future<void> _openAssignCitySheet(_PublicPhotoFootprint entry) async {
+    if (_assignCitySheetOpen || _exportingPoster) return;
+    _assignCitySheetOpen = true;
     V3HapticsBridge.trigger('light_tap');
-    final picked = await showGalleryModalSheet<OfflineGeoCity>(
-      context: context,
-      theme: _liveTheme,
-      sheetKey: const Key('footprint_city_picker_sheet'),
-      title: '为这张回忆补选城市',
-      maxHeightFactor: 0.72,
-      contentPadding: EdgeInsets.zero,
-      builder: (sheetCtx) => _CityPickerBottomSheet(theme: _liveTheme),
-    );
-    if (picked == null || !mounted) return;
-    final ok = widget.libraryStore.updatePhotoResolvedCity(
-      albumId: entry.album.albumId,
-      photoId: entry.photo.id,
-      city: picked.name,
-      province: picked.province,
-      latitude: picked.latitude,
-      longitude: picked.longitude,
-    );
-    if (!mounted) return;
-    if (ok) {
-      GlassToast.show(
-        context,
-        '已点亮「${picked.displayLabel}」',
+    try {
+      final picked = await showGalleryModalSheet<OfflineGeoCity>(
+        context: context,
         theme: _liveTheme,
-        icon: Icons.location_on_rounded,
+        sheetKey: const Key('footprint_city_picker_sheet'),
+        title: '为这张回忆补选城市',
+        maxHeightFactor: 0.72,
+        contentPadding: EdgeInsets.zero,
+        themeListenable: widget.libraryStore,
+        themeResolver: () => _liveTheme,
+        builder: (sheetCtx) => _CityPickerBottomSheet(
+          theme: GalleryModalSheetScope.themeOf(sheetCtx) ?? _liveTheme,
+        ),
       );
+      if (picked == null || !mounted) return;
+      final ok = widget.libraryStore.updatePhotoResolvedCity(
+        albumId: entry.album.albumId,
+        photoId: entry.photo.id,
+        city: picked.name,
+        province: picked.province,
+        latitude: picked.latitude,
+        longitude: picked.longitude,
+      );
+      if (!mounted) return;
+      if (ok) {
+        GlassToast.show(
+          context,
+          '已点亮「${picked.displayLabel}」',
+          theme: _liveTheme,
+          icon: Icons.location_on_rounded,
+        );
+      }
+    } finally {
+      _assignCitySheetOpen = false;
     }
   }
 
@@ -449,7 +507,10 @@ class _FootprintAndAnnualPageState extends State<FootprintAndAnnualPage> {
       final boundary =
           _posterBoundaryKey.currentContext?.findRenderObject()
               as RenderRepaintBoundary?;
-      if (boundary == null) {
+      if (boundary == null ||
+          !boundary.attached ||
+          !boundary.hasSize ||
+          boundary.size.isEmpty) {
         if (mounted) {
           GlassToast.show(
             context,
@@ -511,12 +572,29 @@ class _FootprintAndAnnualPageState extends State<FootprintAndAnnualPage> {
         context,
         result.ok
             ? (share ? '已调起系统分享年度画报' : '年度画报已保存至系统相册')
-            : '导出未完成（${result.errorCode ?? '请重试'}）',
+            : DiagnosticLogService.describeStructuredError(result.errorCode),
         theme: _liveTheme,
         icon: result.ok
             ? Icons.check_circle_outline_rounded
             : Icons.error_outline_rounded,
       );
+    } catch (error) {
+      handedToShare = false;
+      DiagnosticLogService.instance.record(
+        module: 'footprint_annual',
+        action: share ? 'share_poster' : 'save_poster',
+        code: error is PlatformException ? error.code : 'io_error',
+      );
+      if (mounted) {
+        GlassToast.show(
+          context,
+          error is PlatformException
+              ? DiagnosticLogService.describeStructuredError(error.code)
+              : '年度画报导出未能完成，请稍后重试',
+          theme: _liveTheme,
+          icon: Icons.error_outline_rounded,
+        );
+      }
     } finally {
       if (!handedToShare && tempPath != null) {
         try {
@@ -544,13 +622,28 @@ class _FootprintAndAnnualPageState extends State<FootprintAndAnnualPage> {
   }
 
   void _openPhotoDetail(_PublicPhotoFootprint entry) {
-    final index = entry.album.photos.indexWhere((p) => p.id == entry.photo.id);
+    if (_isPhotoHiddenForMe(entry.photo.id)) return;
+    final latestAlbum =
+        widget.libraryStore.albumById(entry.album.albumId) ?? entry.album;
+    final trashedIds = widget.libraryStore.trashItems
+        .expand((item) => item.allPhotos)
+        .map((p) => p.id)
+        .toSet();
+    final visiblePhotos = latestAlbum.photos
+        .where(
+          (p) =>
+              !trashedIds.contains(p.id) &&
+              !_isPhotoHiddenForMe(p.id) &&
+              _isPublicSafePath(p.assetPath),
+        )
+        .toList(growable: false);
+    final index = visiblePhotos.indexWhere((p) => p.id == entry.photo.id);
     if (index < 0) return;
     final screenWidth = MediaQuery.sizeOf(context).width;
     final dpr = MediaQuery.devicePixelRatioOf(context);
     final double thumbDecodeWidth = math.min(screenWidth / 3.0, 240.0);
-    final viewerEntries = entry.album.photos
-        .map((p) => LibraryPhotoEntry(album: entry.album, photo: p))
+    final viewerEntries = visiblePhotos
+        .map((p) => LibraryPhotoEntry(album: latestAlbum, photo: p))
         .toList(growable: false);
     final thumbProviders = <String, ImageProvider>{
       for (final item in viewerEntries)
@@ -951,23 +1044,26 @@ class _FootprintAndAnnualPageState extends State<FootprintAndAnnualPage> {
         systemNavigationBarColor: pack.canvasBase,
         systemNavigationBarIconBrightness: theme.statusBarIconBrightness,
       ),
-      child: Scaffold(
-        key: const Key('footprint_and_annual_page'),
-        backgroundColor: pack.canvasBase,
-        body: SafeArea(
-        child: Column(
-          children: <Widget>[
-            _buildTopBar(
-              context,
-              pack,
-              theme,
-              windowSpec: windowSpec,
-              showTabletModeSwitcher: isSplitLandscape,
+      child: PopScope(
+        canPop: !_exportingPoster,
+        child: Scaffold(
+          key: const Key('footprint_and_annual_page'),
+          backgroundColor: pack.canvasBase,
+          body: SafeArea(
+            child: Column(
+              children: <Widget>[
+                _buildTopBar(
+                  context,
+                  pack,
+                  theme,
+                  windowSpec: windowSpec,
+                  showTabletModeSwitcher: isSplitLandscape,
+                ),
+                Expanded(child: buildBodyContent()),
+              ],
             ),
-            Expanded(child: buildBodyContent()),
-          ],
+          ),
         ),
-      ),
       ),
     );
   }
@@ -1021,7 +1117,9 @@ class _FootprintAndAnnualPageState extends State<FootprintAndAnnualPage> {
             GalleryBackButton(
               key: const Key('footprint_back_btn'),
               theme: theme,
+              enabled: !_exportingPoster,
               onTap: () {
+                if (_exportingPoster) return;
                 if (ModalRoute.of(context)?.isCurrent == true) {
                   Navigator.of(context).pop();
                 }
@@ -1058,82 +1156,100 @@ class _FootprintAndAnnualPageState extends State<FootprintAndAnnualPage> {
             ),
             if (showTabletModeSwitcher) ...<Widget>[
               const SizedBox(width: 8),
-              Container(
-                padding: const EdgeInsets.all(2.5),
-                decoration: BoxDecoration(
-                  color: pack.cardSurface,
-                  borderRadius: BorderRadius.circular(999),
-                  border: Border.all(color: pack.cardBorder, width: 0.6),
-                ),
-                child: Row(
-                  mainAxisSize: MainAxisSize.min,
-                  children: <Widget>[
-                    _buildTabletModeChip(
-                      key: const Key('footprint_tablet_mode_map'),
-                      label: '足迹地图',
-                      active: !_tabletAnnualMode,
-                      pack: pack,
-                      onTap: _exportingPoster
-                          ? null
-                          : () {
-                              if (!_tabletAnnualMode) return;
-                              V3HapticsBridge.trigger('light_tap');
-                              setState(() => _tabletAnnualMode = false);
-                            },
-                    ),
-                    _buildTabletModeChip(
-                      key: const Key('footprint_tablet_mode_annual'),
-                      label: '年度画报',
-                      active: _tabletAnnualMode,
-                      pack: pack,
-                      onTap: _exportingPoster
-                          ? null
-                          : () {
-                              if (_tabletAnnualMode) return;
-                              V3HapticsBridge.trigger('light_tap');
-                              setState(() => _tabletAnnualMode = true);
-                            },
-                    ),
-                  ],
+              MediaQuery.withClampedTextScaling(
+                maxScaleFactor: 1.15,
+                child: Container(
+                  padding: const EdgeInsets.all(2.5),
+                  decoration: BoxDecoration(
+                    color: pack.cardSurface,
+                    borderRadius: BorderRadius.circular(999),
+                    border: Border.all(color: pack.cardBorder, width: 0.6),
+                  ),
+                  child: Row(
+                    mainAxisSize: MainAxisSize.min,
+                    children: <Widget>[
+                      _buildTabletModeChip(
+                        key: const Key('footprint_tablet_mode_map'),
+                        label: '足迹地图',
+                        active: !_tabletAnnualMode,
+                        pack: pack,
+                        onTap: _exportingPoster
+                            ? null
+                            : () {
+                                if (!_tabletAnnualMode) return;
+                                V3HapticsBridge.trigger('light_tap');
+                                setState(() => _tabletAnnualMode = false);
+                              },
+                      ),
+                      _buildTabletModeChip(
+                        key: const Key('footprint_tablet_mode_annual'),
+                        label: '年度画报',
+                        active: _tabletAnnualMode,
+                        pack: pack,
+                        onTap: _exportingPoster
+                            ? null
+                            : () {
+                                if (_tabletAnnualMode) return;
+                                V3HapticsBridge.trigger('light_tap');
+                                setState(() => _tabletAnnualMode = true);
+                              },
+                      ),
+                    ],
+                  ),
                 ),
               ),
             ],
             const SizedBox(width: 8),
-            SpringPressable(
-              key: const Key('footprint_backfill_gps_btn'),
-              onTap: _backfillingGps ? null : _triggerGpsBackfill,
-              borderRadius: 999,
-              rippleColor: pack.accent,
-            child: Container(
-              padding: const EdgeInsets.symmetric(horizontal: 11, vertical: 7),
-              decoration: BoxDecoration(
-                color: pack.cardSurface,
-                borderRadius: BorderRadius.circular(999),
-                border: Border.all(color: pack.cardBorder, width: 0.6),
-              ),
-              child: Row(
-                mainAxisSize: MainAxisSize.min,
-                children: <Widget>[
-                  Icon(
-                    _backfillingGps
-                        ? Icons.sync_rounded
-                        : Icons.my_location_rounded,
-                    size: 13,
-                    color: pack.accent,
-                  ),
-                  const SizedBox(width: 4),
-                  Text(
-                    _backfillingGps ? '补读中…' : '补全足迹',
-                    maxLines: 1,
-                    softWrap: false,
-                    style: ThemeTypography.metaStyle(
-                      color: pack.textPrimary,
-                      fontSize: 11,
-                      fontWeight: FontWeight.w600,
+            MediaQuery.withClampedTextScaling(
+              maxScaleFactor: 1.15,
+              child: Semantics(
+                button: true,
+                enabled: !_backfillingGps,
+                excludeSemantics: true,
+                label: _backfillingGps ? '补读位置信息中' : '补全足迹',
+                child: Opacity(
+                  opacity: _backfillingGps ? 0.52 : 1.0,
+                  child: SpringPressable(
+                    key: const Key('footprint_backfill_gps_btn'),
+                    onTap: _backfillingGps ? null : _triggerGpsBackfill,
+                    borderRadius: 999,
+                    rippleColor: pack.accent,
+                    child: Container(
+                      padding: const EdgeInsets.symmetric(
+                        horizontal: 11,
+                        vertical: 7,
+                      ),
+                      decoration: BoxDecoration(
+                        color: pack.cardSurface,
+                        borderRadius: BorderRadius.circular(999),
+                        border: Border.all(color: pack.cardBorder, width: 0.6),
+                      ),
+                      child: Row(
+                        mainAxisSize: MainAxisSize.min,
+                        children: <Widget>[
+                          Icon(
+                            _backfillingGps
+                                ? Icons.sync_rounded
+                                : Icons.my_location_rounded,
+                            size: 13,
+                            color: pack.accent,
+                          ),
+                          const SizedBox(width: 4),
+                          Text(
+                            _backfillingGps ? '补读中…' : '补全足迹',
+                            maxLines: 1,
+                            softWrap: false,
+                            style: ThemeTypography.metaStyle(
+                              color: pack.textPrimary,
+                              fontSize: 11,
+                              fontWeight: FontWeight.w600,
+                            ),
+                          ),
+                        ],
+                      ),
                     ),
                   ),
-                ],
-              ),
+                ),
               ),
             ),
           ],
@@ -2008,9 +2124,10 @@ class _FootprintAndAnnualPageState extends State<FootprintAndAnnualPage> {
                   label: '点亮城市',
                   pack: pack,
                 );
+                final bool isPaired = widget.coupleSpaceStore?.isPaired == true;
                 final Widget box3 = _PosterMetricBox(
                   value: '${data.coupleCount}',
-                  label: '双人同框',
+                  label: isPaired ? '双人同框' : '人物合照',
                   pack: pack,
                 );
                 final Widget box4 = _PosterMetricBox(
@@ -2543,7 +2660,9 @@ class _CityPickerBottomSheetState extends State<_CityPickerBottomSheet> {
 
   @override
   Widget build(BuildContext context) {
-    final pack = widget.theme.pack;
+    final AdaptivePhotoTheme activeTheme =
+        GalleryModalSheetScope.themeOf(context) ?? widget.theme;
+    final pack = activeTheme.pack;
     final matches = OfflineGeoCatalog.searchCities(_query, limit: 30);
     final bool isDesktopModal = GalleryModalSheetScope.isDesktopModalOf(
       context,
@@ -2555,7 +2674,7 @@ class _CityPickerBottomSheetState extends State<_CityPickerBottomSheet> {
         Padding(
           padding: const EdgeInsets.fromLTRB(16, 2, 16, 10),
           child: OpticalSurfaceCard(
-            theme: widget.theme,
+            theme: activeTheme,
             borderRadius: 12,
             elevation: 0.15,
             color: pack.canvasBase,
@@ -2650,7 +2769,7 @@ class _CityPickerBottomSheetState extends State<_CityPickerBottomSheet> {
       return content;
     }
     return KeyboardAwareSheetWrapper(
-      theme: widget.theme,
+      theme: activeTheme,
       child: content,
     );
   }

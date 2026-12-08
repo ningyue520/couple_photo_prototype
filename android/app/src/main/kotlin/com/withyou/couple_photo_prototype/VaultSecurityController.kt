@@ -44,6 +44,7 @@ import java.security.MessageDigest
 import java.security.UnrecoverableKeyException
 import java.util.Arrays
 import java.util.UUID
+import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.Executors
 import java.util.concurrent.ThreadFactory
 import java.util.concurrent.atomic.AtomicBoolean
@@ -400,6 +401,7 @@ class VaultSecurityController(
          * 同步落盘一次性异机迁移标志（供冷启崩溃恢复阶段在控制器实例化前调用）：
          * 避免进程被杀或冷启恢复替换暗室文件后因 `apply()` 异步丢失导致异机重签被拒。
          */
+        @JvmStatic
         fun markCrossDeviceMigrationPending(context: Context) {
             val editor = context.applicationContext
                 .getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
@@ -492,6 +494,8 @@ class VaultSecurityController(
     private var onVaultLockedListener: (() -> Unit)? = null
     @Volatile
     private var lastAppliedScreenSecureFlag: Boolean? = null
+    private val transientSecureLock = Any()
+    private val transientSecureTokens = ConcurrentHashMap<String, Int>()
     @Volatile
     private var cachedStatusSnapshot: Map<String, Any>? = null
     private val pendingScreenSecureSyncRunnable = Runnable {
@@ -572,6 +576,9 @@ class VaultSecurityController(
         disposed = true
         hostForeground = false
         backgroundEpoch.incrementAndGet()
+        synchronized(transientSecureLock) {
+            transientSecureTokens.clear()
+        }
         mainHandler.removeCallbacks(pendingScreenSecureSyncRunnable)
         clearInMemoryKeyAndLock()
         try { onVaultLockedListener?.invoke() } catch (_: Exception) {}
@@ -648,9 +655,39 @@ class VaultSecurityController(
             "setScreenSecure" -> {
                 val enabled = call.argument<Boolean>("enabled") ?: false
                 prefs.edit().putBoolean(PREF_SCREEN_SECURE, enabled).apply()
-                scheduleScreenSecureSyncAfterAnimation()
+                if (enabled) {
+                    // R1-S-19: 开启全局防截屏立即同步施加 FLAG_SECURE，消除 190ms 截屏/录屏竞态窗口
+                    syncScreenSecureFlagOnMainThread()
+                } else {
+                    // 仅关闭放宽保护时保留 190ms 延迟，避免打断 Flutter 滑块退出动画
+                    scheduleScreenSecureSyncAfterAnimation()
+                }
                 ErrorClassifier.DiagnosticRing.record("vault", "screen_secure", "ok")
                 result.success(buildLightweightScreenSecureStatusMap(enabled))
+            }
+            "acquireTransientScreenSecure" -> {
+                val token = call.argument<String>("token")?.trim().orEmpty().ifEmpty { "default" }
+                val applied = acquireTransientScreenSecure(token)
+                result.success(
+                    mapOf(
+                        "ok" to true,
+                        "token" to token,
+                        "activeCount" to activeTransientScreenSecureCount(),
+                        "screenSecureApplied" to applied,
+                    ),
+                )
+            }
+            "releaseTransientScreenSecure" -> {
+                val token = call.argument<String>("token")?.trim().orEmpty().ifEmpty { "default" }
+                val applied = releaseTransientScreenSecure(token)
+                result.success(
+                    mapOf(
+                        "ok" to true,
+                        "token" to token,
+                        "activeCount" to activeTransientScreenSecureCount(),
+                        "screenSecureApplied" to applied,
+                    ),
+                )
             }
             "readVaultState" -> submitVaultTask(result, "read_state") {
                 handleReadVaultState()
@@ -2916,8 +2953,44 @@ class VaultSecurityController(
         Triple(dek.copyOf(), mode, sessionEpoch.get())
     }
 
+    internal fun acquireTransientScreenSecure(token: String): Boolean {
+        val clean = token.trim().ifEmpty { "default" }.take(96)
+        synchronized(transientSecureLock) {
+            val current = transientSecureTokens[clean] ?: 0
+            if (current > 0 || transientSecureTokens.size < 64) {
+                transientSecureTokens[clean] = (current + 1).coerceAtMost(64)
+            }
+        }
+        val applied = shouldApplyScreenSecureFlag()
+        syncScreenSecureFlagOnMainThread()
+        return applied
+    }
+
+    internal fun releaseTransientScreenSecure(token: String): Boolean {
+        val clean = token.trim().ifEmpty { "default" }.take(96)
+        synchronized(transientSecureLock) {
+            val current = transientSecureTokens[clean] ?: 0
+            if (current <= 1) {
+                transientSecureTokens.remove(clean)
+            } else {
+                transientSecureTokens[clean] = current - 1
+            }
+        }
+        val applied = shouldApplyScreenSecureFlag()
+        syncScreenSecureFlagOnMainThread()
+        return applied
+    }
+
+    internal fun activeTransientScreenSecureCount(): Int = synchronized(transientSecureLock) {
+        var total = 0
+        for (count in transientSecureTokens.values) {
+            if (count > 0) total += count
+        }
+        total
+    }
+
     internal fun shouldApplyScreenSecureFlag(): Boolean =
-        isScreenSecureEnabled() || isVaultUnlocked()
+        isScreenSecureEnabled() || isVaultUnlocked() || synchronized(transientSecureLock) { transientSecureTokens.isNotEmpty() }
 
     private fun syncScreenSecureFlagOnMainThread() {
         mainHandler.removeCallbacks(pendingScreenSecureSyncRunnable)

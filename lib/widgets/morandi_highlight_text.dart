@@ -37,9 +37,31 @@ class MorandiHighlightScopeController extends ChangeNotifier {
   int? get activeClauseIndex => _activeClauseIndex;
   String? get lastMarkedItemId => _lastMarkedItemId;
   int? get lastMarkedClauseIndex => _lastMarkedClauseIndex;
+  bool get isDisposed => _disposed;
 
   /// 滚动或跳转到目标段完成后的轻量化重定位信号（仅刷新浮条定位，不重建段落）。
   ValueListenable<int> get repositionListenable => _repositionSignal;
+
+  /// 安全注册/注销监听：防止宿主在 `dispose` 中早于子组件释放外部 `scopeController` 时抛断言。
+  void addListenerSafe(VoidCallback listener) {
+    if (_disposed) return;
+    addListener(listener);
+  }
+
+  void removeListenerSafe(VoidCallback listener) {
+    if (_disposed) return;
+    removeListener(listener);
+  }
+
+  void addRepositionListenerSafe(VoidCallback listener) {
+    if (_disposed) return;
+    _repositionSignal.addListener(listener);
+  }
+
+  void removeRepositionListenerSafe(VoidCallback listener) {
+    if (_disposed) return;
+    _repositionSignal.removeListener(listener);
+  }
 
   bool get isFocusing => _activeItemId != null;
 
@@ -84,10 +106,12 @@ class MorandiHighlightScopeController extends ChangeNotifier {
 
   /// 注册段落锚点 Key，供「↗ 跳至上次标记」平滑滚动到位。
   void registerItemKey(String itemId, GlobalKey key) {
+    if (_disposed) return;
     _itemKeys[itemId] = key;
   }
 
   void unregisterItemKey(String itemId, GlobalKey key) {
+    if (_disposed) return;
     if (identical(_itemKeys[itemId], key)) {
       _itemKeys.remove(itemId);
     }
@@ -293,7 +317,7 @@ class MorandiHighlightScopeController extends ChangeNotifier {
   }
 }
 
-/// 顶栏「完成」收起按钮（聚焦莫兰迪高亮时出现，呼应 `mockup_10` 右上角完成交互，热区 `>= 38×44dp`）。
+/// 顶栏「完成」收起按钮（聚焦莫兰迪高亮时出现，呼应 `mockup_10` 右上角完成交互，热区 `>= 44×44dp`）。
 class MorandiHighlightDoneButton extends StatelessWidget {
   const MorandiHighlightDoneButton({
     super.key,
@@ -308,13 +332,16 @@ class MorandiHighlightDoneButton extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
-    if (hidden) return const SizedBox.shrink();
+    if (hidden || controller.isDisposed) return const SizedBox.shrink();
     return AnimatedBuilder(
       animation: controller,
       builder: (context, _) {
-        if (!controller.isFocusing) return const SizedBox.shrink();
+        if (controller.isDisposed || !controller.isFocusing) {
+          return const SizedBox.shrink();
+        }
         return Semantics(
           button: true,
+          excludeSemantics: true,
           label: '完成莫兰迪高亮标记',
           child: GestureDetector(
             key: const Key('morandi_highlight_done_btn'),
@@ -326,7 +353,7 @@ class MorandiHighlightDoneButton extends StatelessWidget {
             child: ConstrainedBox(
               constraints: const BoxConstraints(
                 minWidth: 44.0,
-                minHeight: 38.0,
+                minHeight: 44.0,
               ),
               child: Center(
                 widthFactor: 1.0,
@@ -416,7 +443,51 @@ class MorandiHighlightText extends StatefulWidget {
   State<MorandiHighlightText> createState() => _MorandiHighlightTextState();
 }
 
-class _MorandiHighlightTextState extends State<MorandiHighlightText> {
+@immutable
+class _CachedHighlightSegment {
+  const _CachedHighlightSegment({
+    required this.text,
+    required this.color,
+  });
+
+  final String text;
+  final MorandiHighlightColor? color;
+}
+
+@immutable
+class _CachedSpanBoxes {
+  const _CachedSpanBoxes({
+    required this.span,
+    required this.boxes,
+    required this.overlapsFocus,
+  });
+
+  final TextHighlightSpan span;
+  final List<TextBox> boxes;
+  final bool overlapsFocus;
+}
+
+@immutable
+class _CachedBackdropGeometry {
+  const _CachedBackdropGeometry({
+    required this.layoutVersion,
+    required this.highlights,
+    required this.focusedStart,
+    required this.focusedEnd,
+    required this.focusBoxes,
+    required this.spanBoxes,
+  });
+
+  final int layoutVersion;
+  final List<TextHighlightSpan> highlights;
+  final int? focusedStart;
+  final int? focusedEnd;
+  final List<TextBox> focusBoxes;
+  final List<_CachedSpanBoxes> spanBoxes;
+}
+
+class _MorandiHighlightTextState extends State<MorandiHighlightText>
+    with WidgetsBindingObserver {
   final GlobalKey _itemAnchorKey = GlobalKey();
   final GlobalKey _textPaintKey = GlobalKey();
   final LayerLink _layerLink = LayerLink();
@@ -429,6 +500,8 @@ class _MorandiHighlightTextState extends State<MorandiHighlightText> {
 
   late List<({int start, int end, String text})> _clauses;
   late List<TextHighlightSpan> _normalizedHighlights;
+  late List<_CachedHighlightSegment> _cachedSegments;
+  _CachedBackdropGeometry? _cachedBackdropGeometry;
 
   // 缓存单个 TextPainter（按排版度量键复用，点击/测量/绘制三处共享，0 重复全量排版）
   TextPainter? _cachedTextPainter;
@@ -464,7 +537,9 @@ class _MorandiHighlightTextState extends State<MorandiHighlightText> {
       _clauses.isNotEmpty;
 
   bool get _isThisItemFocused =>
-      _isEditingEnabled && _controller.isItemFocused(_resolvedItemId);
+      _isEditingEnabled &&
+      !_controller.isDisposed &&
+      _controller.isItemFocused(_resolvedItemId);
 
   int? get _validActiveClauseIndex {
     if (!_isThisItemFocused) return null;
@@ -476,6 +551,7 @@ class _MorandiHighlightTextState extends State<MorandiHighlightText> {
   @override
   void initState() {
     super.initState();
+    WidgetsBinding.instance.addObserver(this);
     _recomputeClauses();
     _recomputeNormalizedHighlights();
     _attachController(_controller);
@@ -483,8 +559,8 @@ class _MorandiHighlightTextState extends State<MorandiHighlightText> {
   }
 
   void _attachController(MorandiHighlightScopeController ctrl) {
-    ctrl.addListener(_onScopeChanged);
-    ctrl.repositionListenable.addListener(_onScopeRepositionSignal);
+    ctrl.addListenerSafe(_onScopeChanged);
+    ctrl.addRepositionListenerSafe(_onScopeRepositionSignal);
     ctrl.registerItemKey(_resolvedItemId, _itemAnchorKey);
   }
 
@@ -492,10 +568,22 @@ class _MorandiHighlightTextState extends State<MorandiHighlightText> {
     MorandiHighlightScopeController? ctrl,
     String itemId,
   ) {
-    if (ctrl == null) return;
-    ctrl.removeListener(_onScopeChanged);
-    ctrl.repositionListenable.removeListener(_onScopeRepositionSignal);
+    if (ctrl == null || ctrl.isDisposed) return;
+    ctrl.removeListenerSafe(_onScopeChanged);
+    ctrl.removeRepositionListenerSafe(_onScopeRepositionSignal);
     ctrl.unregisterItemKey(itemId, _itemAnchorKey);
+  }
+
+  @override
+  void didChangeAppLifecycleState(AppLifecycleState state) {
+    if (!mounted) return;
+    if (state != AppLifecycleState.resumed && _isThisItemFocused) {
+      _controller.clearFocus();
+      if (_portalController.isShowing) {
+        _portalController.hide();
+        _paletteLayoutNotifier.value = null;
+      }
+    }
   }
 
   @override
@@ -524,13 +612,35 @@ class _MorandiHighlightTextState extends State<MorandiHighlightText> {
     _lastViewportSize = viewportSize;
     _lastViewportPadding = viewportPadding;
 
+    // 切走 Tab（TickerMode=false）或页面退至非顶层路由时自动收起浮条，避免跨 Tab/跨页残留僵尸浮条
+    final bool tickerEnabled = TickerMode.valuesOf(context).enabled;
+    final bool routeCurrent = ModalRoute.of(context)?.isCurrent ?? true;
+    if ((!tickerEnabled || !routeCurrent) &&
+        (_isThisItemFocused || _portalController.isShowing)) {
+      WidgetsBinding.instance.addPostFrameCallback((_) {
+        if (!mounted) return;
+        final bool stillInactive =
+            !TickerMode.valuesOf(context).enabled ||
+            !(ModalRoute.of(context)?.isCurrent ?? true);
+        if (stillInactive) {
+          if (_isThisItemFocused) {
+            _controller.clearFocus();
+          }
+          if (_portalController.isShowing) {
+            _portalController.hide();
+            _paletteLayoutNotifier.value = null;
+          }
+        }
+      });
+    }
+
     // 软键盘弹出时立即收起聚光灯与调色浮条，绝不与输入框抢焦或遮挡输入栏
     final double viewInsetBottom = MediaQuery.viewInsetsOf(context).bottom;
     if (viewInsetBottom > 0 && _isThisItemFocused) {
       WidgetsBinding.instance.addPostFrameCallback((_) {
         if (!mounted) return;
         if (MediaQuery.viewInsetsOf(context).bottom > 0 &&
-            _controller.isItemFocused(_resolvedItemId)) {
+            _isThisItemFocused) {
           _controller.clearFocus();
         }
       });
@@ -595,14 +705,16 @@ class _MorandiHighlightTextState extends State<MorandiHighlightText> {
 
   @override
   void dispose() {
+    WidgetsBinding.instance.removeObserver(this);
     _scrollPosition?.removeListener(_onAncestorScroll);
     _scrollPosition?.isScrollingNotifier.removeListener(
       _onAncestorScrollActivityChanged,
     );
     _scrollPosition = null;
-    _detachController(_controller, _resolvedItemId);
+    _detachController(widget.scopeController ?? _ownedController, _resolvedItemId);
     _ownedController?.dispose();
     _ownedController = null;
+    _cachedBackdropGeometry = null;
     _cachedTextPainter?.dispose();
     _cachedTextPainter = null;
     _paletteLayoutNotifier.dispose();
@@ -618,6 +730,112 @@ class _MorandiHighlightTextState extends State<MorandiHighlightText> {
       widget.highlights,
       widget.text,
     );
+    _rebuildCachedSegments();
+    _cachedBackdropGeometry = null;
+  }
+
+  void _rebuildCachedSegments() {
+    final String text = widget.text;
+    if (text.isEmpty || _normalizedHighlights.isEmpty) {
+      _cachedSegments = const <_CachedHighlightSegment>[];
+      return;
+    }
+    final boundaries = <int>{0, text.length};
+    for (final span in _normalizedHighlights) {
+      boundaries.add(
+        TextHighlightSpan.snapOffsetToGraphemeBoundary(
+          text,
+          span.start,
+          roundUp: false,
+        ),
+      );
+      boundaries.add(
+        TextHighlightSpan.snapOffsetToGraphemeBoundary(
+          text,
+          span.end,
+          roundUp: true,
+        ),
+      );
+    }
+    final sortedBounds = boundaries.toList()..sort();
+    final segments = <_CachedHighlightSegment>[];
+    for (var i = 0; i < sortedBounds.length - 1; i++) {
+      final segStart = sortedBounds[i];
+      final segEnd = sortedBounds[i + 1];
+      if (segEnd <= segStart) continue;
+      MorandiHighlightColor? hitColor;
+      for (final span in _normalizedHighlights) {
+        if (span.start <= segStart && span.end >= segEnd) {
+          hitColor = span.color;
+          break;
+        }
+      }
+      segments.add(
+        _CachedHighlightSegment(
+          text: text.substring(segStart, segEnd),
+          color: hitColor,
+        ),
+      );
+    }
+    _cachedSegments = segments;
+  }
+
+  _CachedBackdropGeometry _obtainBackdropGeometry({
+    required TextPainter textPainter,
+    required int layoutVersion,
+    required int? focusedStart,
+    required int? focusedEnd,
+  }) {
+    final existing = _cachedBackdropGeometry;
+    if (existing != null &&
+        existing.layoutVersion == layoutVersion &&
+        identical(existing.highlights, _normalizedHighlights) &&
+        existing.focusedStart == focusedStart &&
+        existing.focusedEnd == focusedEnd) {
+      return existing;
+    }
+    final bool hasFocus =
+        focusedStart != null &&
+        focusedEnd != null &&
+        focusedEnd > focusedStart;
+    final bool focusAlreadyColored =
+        hasFocus &&
+        _normalizedHighlights.any(
+          (s) => s.start < focusedEnd && s.end > focusedStart,
+        );
+    final List<TextBox> focusBoxes = (hasFocus && !focusAlreadyColored)
+        ? textPainter.getBoxesForSelection(
+            TextSelection(baseOffset: focusedStart, extentOffset: focusedEnd),
+          )
+        : const <TextBox>[];
+
+    final List<_CachedSpanBoxes> spanBoxes = <_CachedSpanBoxes>[];
+    for (final span in _normalizedHighlights) {
+      if (span.color == null) continue;
+      final boxes = textPainter.getBoxesForSelection(
+        TextSelection(baseOffset: span.start, extentOffset: span.end),
+      );
+      if (boxes.isEmpty) continue;
+      final bool overlapsFocus =
+          hasFocus && span.start < focusedEnd && span.end > focusedStart;
+      spanBoxes.add(
+        _CachedSpanBoxes(
+          span: span,
+          boxes: boxes,
+          overlapsFocus: overlapsFocus,
+        ),
+      );
+    }
+    final created = _CachedBackdropGeometry(
+      layoutVersion: layoutVersion,
+      highlights: _normalizedHighlights,
+      focusedStart: focusedStart,
+      focusedEnd: focusedEnd,
+      focusBoxes: focusBoxes,
+      spanBoxes: spanBoxes,
+    );
+    _cachedBackdropGeometry = created;
+    return created;
   }
 
   TextPainter _obtainLayoutTextPainter({
@@ -762,8 +980,12 @@ class _MorandiHighlightTextState extends State<MorandiHighlightText> {
 
   void _syncPortalVisibility() {
     if (!mounted) return;
+    final bool tickerEnabled = TickerMode.valuesOf(context).enabled;
+    final bool routeCurrent = ModalRoute.of(context)?.isCurrent ?? true;
     final bool shouldShow =
         _hasOverlay &&
+        tickerEnabled &&
+        routeCurrent &&
         _validActiveClauseIndex != null &&
         MediaQuery.viewInsetsOf(context).bottom <= 0;
     if (shouldShow && !_portalController.isShowing) {
@@ -886,6 +1108,8 @@ class _MorandiHighlightTextState extends State<MorandiHighlightText> {
     );
     unawaited(HapticsService.instance.trigger(HapticCue.lightTap));
     _normalizedHighlights = next;
+    _rebuildCachedSegments();
+    _cachedBackdropGeometry = null;
     if (colorId != null) {
       _controller.recordMarked(_resolvedItemId, clauseIdx, updatedAtMs: nowMs);
     } else {
@@ -923,59 +1147,25 @@ class _MorandiHighlightTextState extends State<MorandiHighlightText> {
             color: _scaleColorAlpha(baseColor, opacityFactor),
           );
 
-    if (text.isEmpty || _normalizedHighlights.isEmpty) {
+    if (text.isEmpty || _cachedSegments.isEmpty) {
       return TextSpan(text: text, style: resolvedBaseStyle);
     }
 
-    final boundaries = <int>{0, text.length};
-    for (final span in _normalizedHighlights) {
-      boundaries.add(
-        TextHighlightSpan.snapOffsetToGraphemeBoundary(
-          text,
-          span.start,
-          roundUp: false,
-        ),
-      );
-      boundaries.add(
-        TextHighlightSpan.snapOffsetToGraphemeBoundary(
-          text,
-          span.end,
-          roundUp: true,
-        ),
-      );
-    }
-    final sortedBounds = boundaries.toList()..sort();
-
-    final children = <InlineSpan>[];
-    for (var i = 0; i < sortedBounds.length - 1; i++) {
-      final segStart = sortedBounds[i];
-      final segEnd = sortedBounds[i + 1];
-      if (segEnd <= segStart) continue;
-
-      MorandiHighlightColor? hitColor;
-      for (final span in _normalizedHighlights) {
-        if (span.start <= segStart && span.end >= segEnd) {
-          hitColor = span.color;
-          break;
-        }
-      }
-      final segmentText = text.substring(segStart, segEnd);
+    final bool isLight = widget.theme.isLight;
+    final children = List<InlineSpan>.generate(_cachedSegments.length, (i) {
+      final seg = _cachedSegments[i];
+      final hitColor = seg.color;
       if (hitColor == null) {
-        children.add(TextSpan(text: segmentText));
-      } else {
-        final highlightTextColor = hitColor.textFor(
-          isLight: widget.theme.isLight,
-        );
-        children.add(
-          TextSpan(
-            text: segmentText,
-            style: TextStyle(
-              color: _scaleColorAlpha(highlightTextColor, opacityFactor),
-            ),
-          ),
-        );
+        return TextSpan(text: seg.text);
       }
-    }
+      final highlightTextColor = hitColor.textFor(isLight: isLight);
+      return TextSpan(
+        text: seg.text,
+        style: TextStyle(
+          color: _scaleColorAlpha(highlightTextColor, opacityFactor),
+        ),
+      );
+    }, growable: false);
 
     return TextSpan(style: resolvedBaseStyle, children: children);
   }
@@ -1076,8 +1266,7 @@ class _MorandiHighlightTextState extends State<MorandiHighlightText> {
   _PaletteAnchorLayout? _computePaletteLayout(BuildContext overlayContext) {
     final clauseIdx = _validActiveClauseIndex;
     if (!mounted || clauseIdx == null) return null;
-    final media = MediaQuery.of(overlayContext);
-    if (media.viewInsets.bottom > 0) return null;
+    if (MediaQuery.viewInsetsOf(overlayContext).bottom > 0) return null;
     final textBox =
         _textPaintKey.currentContext?.findRenderObject() as RenderBox?;
     if (textBox == null || !textBox.hasSize || !textBox.attached) {
@@ -1109,17 +1298,19 @@ class _MorandiHighlightTextState extends State<MorandiHighlightText> {
           tapLocalPosition: _lastTapLocalPosition,
         );
 
-    final double screenW = media.size.width;
-    final double screenH = media.size.height;
-    final double safeLeft = media.padding.left + 8.0;
+    final Size screenSize = MediaQuery.sizeOf(overlayContext);
+    final EdgeInsets mediaPadding = MediaQuery.paddingOf(overlayContext);
+    final double screenW = screenSize.width;
+    final double screenH = screenSize.height;
+    final double safeLeft = mediaPadding.left + 8.0;
     final double safeRight = math.max(
       safeLeft + 180.0,
-      screenW - media.padding.right - 8.0,
+      screenW - mediaPadding.right - 8.0,
     );
-    final double safeTop = media.padding.top + 8.0;
+    final double safeTop = mediaPadding.top + 8.0;
     final double safeBottom = math.max(
       safeTop + 60.0,
-      screenH - media.padding.bottom - 8.0,
+      screenH - mediaPadding.bottom - 8.0,
     );
 
     final double clauseTop = origin.dy + localRect.top;
@@ -1136,8 +1327,11 @@ class _MorandiHighlightTextState extends State<MorandiHighlightText> {
     }
 
     final double availableW = math.max(180.0, safeRight - safeLeft);
-    final bool compactBar = availableW < 360.0;
-    final double idealWidth = compactBar ? 304.0 : 352.0;
+    // >= 384dp 展示完整「跳至上次标记」且 6 色点均满 44×44dp；
+    // 344..384dp 展示紧凑「上次」且 6 色点仍满 44×44dp；
+    // < 344dp（如 320dp 极窄屏）由内部均分色点宽度，零溢出且不靠 FittedBox 压扁高度。
+    final bool compactBar = availableW < 384.0;
+    final double idealWidth = compactBar ? 344.0 : 392.0;
     final double barWidth = math.min(idealWidth, availableW);
     const double bodyHeight = 44.0;
     const double arrowHeight = 7.0;
@@ -1263,84 +1457,96 @@ class _MorandiHighlightTextState extends State<MorandiHighlightText> {
       context,
     ).style.merge(widget.style);
 
-    Widget textLayer = TweenAnimationBuilder<double>(
-      tween: Tween<double>(end: targetOpacity),
-      duration: dimDuration,
-      curve: Curves.easeOutCubic,
-      builder: (context, animatedOpacity, _) {
-        final double effectiveOpacity = !widget.interactive
-            ? 1.0
-            : animatedOpacity.clamp(0.0, 1.0);
-        final rootSpan = _buildRichTextSpan(
-          effectiveStyle,
-          opacityFactor: effectiveOpacity,
-        );
+    // 将 LayoutBuilder 上提至 TweenAnimationBuilder 外层，
+    // 120Hz 聚光灯退暗动画期间零 LayoutBuilder/TextPainter 重排、零 getBoxesForSelection 重复计算，
+    // 并外包 RepaintBoundary 将整段文本重绘隔离在局部合成层。
+    Widget textLayer = RepaintBoundary(
+      child: LayoutBuilder(
+        builder: (context, constraints) {
+          final double maxWidth =
+              constraints.maxWidth.isFinite && constraints.maxWidth > 0
+              ? constraints.maxWidth
+              : MediaQuery.sizeOf(context).width;
+          final bool widthChanged = (maxWidth - _lastMaxWidth).abs() > 0.5;
+          _lastMaxWidth = maxWidth;
 
-        return LayoutBuilder(
-          builder: (context, constraints) {
-            final double maxWidth =
-                constraints.maxWidth.isFinite && constraints.maxWidth > 0
-                ? constraints.maxWidth
-                : MediaQuery.sizeOf(context).width;
-            final bool widthChanged = (maxWidth - _lastMaxWidth).abs() > 0.5;
-            _lastMaxWidth = maxWidth;
+          final cachedTp = _obtainLayoutTextPainter(
+            layoutStyle: effectiveStyle,
+            textDirection: textDirection,
+            textScaler: textScaler,
+            maxWidth: maxWidth,
+          );
 
-            final cachedTp = _obtainLayoutTextPainter(
-              layoutStyle: effectiveStyle,
-              textDirection: textDirection,
-              textScaler: textScaler,
-              maxWidth: maxWidth,
-            );
-
-            if (activeClause != null) {
-              if (_activeClauseLocalRect == null || widthChanged) {
-                _activeClauseLocalRect = _measureClauseRect(
-                  textPainter: cachedTp,
-                  clause: activeClause,
-                  maxWidth: maxWidth,
-                  tapLocalPosition: _lastTapLocalPosition,
-                );
-                _scheduleRecalculatePaletteLayout();
-              }
-            } else {
-              _activeClauseLocalRect = null;
+          if (activeClause != null) {
+            if (_activeClauseLocalRect == null || widthChanged) {
+              _activeClauseLocalRect = _measureClauseRect(
+                textPainter: cachedTp,
+                clause: activeClause,
+                maxWidth: maxWidth,
+                tapLocalPosition: _lastTapLocalPosition,
+              );
+              _scheduleRecalculatePaletteLayout();
             }
+          } else {
+            _activeClauseLocalRect = null;
+          }
 
-            final Widget paintedText = CompositedTransformTarget(
-              link: _layerLink,
-              child: CustomPaint(
-                key: _textPaintKey,
-                painter: _MorandiHighlightBackdropPainter(
-                  textPainter: cachedTp,
-                  layoutVersion: _cachedTpVersion,
-                  highlights: _normalizedHighlights,
-                  isLight: widget.theme.isLight,
-                  focusedStart: activeClause?.start,
-                  focusedEnd: activeClause?.end,
-                  focusAccentColor: widget.theme.accent,
-                  opacityFactor: effectiveOpacity,
+          final _CachedBackdropGeometry backdropGeometry =
+              _obtainBackdropGeometry(
+                textPainter: cachedTp,
+                layoutVersion: _cachedTpVersion,
+                focusedStart: activeClause?.start,
+                focusedEnd: activeClause?.end,
+              );
+
+          final Widget animatedText = TweenAnimationBuilder<double>(
+            tween: Tween<double>(end: targetOpacity),
+            duration: dimDuration,
+            curve: Curves.easeOutCubic,
+            builder: (context, animatedOpacity, _) {
+              final double effectiveOpacity = !widget.interactive
+                  ? 1.0
+                  : animatedOpacity.clamp(0.0, 1.0);
+              final rootSpan = _buildRichTextSpan(
+                effectiveStyle,
+                opacityFactor: effectiveOpacity,
+              );
+              return CompositedTransformTarget(
+                link: _layerLink,
+                child: CustomPaint(
+                  key: _textPaintKey,
+                  painter: _MorandiHighlightBackdropPainter(
+                    geometry: backdropGeometry,
+                    isLight: widget.theme.isLight,
+                    focusAccentColor: widget.theme.accent,
+                    opacityFactor: effectiveOpacity,
+                  ),
+                  child: Text.rich(
+                    rootSpan,
+                    textAlign: widget.textAlign,
+                    textDirection: textDirection,
+                    textScaler: textScaler,
+                  ),
                 ),
-                child: Text.rich(
-                  rootSpan,
-                  textAlign: widget.textAlign,
-                  textDirection: textDirection,
-                  textScaler: textScaler,
-                ),
-              ),
-            );
+              );
+            },
+          );
 
-            if (!_isEditingEnabled) {
-              return paintedText;
-            }
+          if (!_isEditingEnabled) {
+            return animatedText;
+          }
 
-            return GestureDetector(
+          return Semantics(
+            button: true,
+            hint: '轻点句子进行莫兰迪高亮标记',
+            child: GestureDetector(
               behavior: HitTestBehavior.opaque,
               onTapUp: (details) => _handleTextTapUp(details, _lastMaxWidth),
-              child: paintedText,
-            );
-          },
-        );
-      },
+              child: animatedText,
+            ),
+          );
+        },
+      ),
     );
 
     if (_hasOverlay) {
@@ -1403,95 +1609,65 @@ class _MorandiHighlightTextState extends State<MorandiHighlightText> {
 
 /// 在 `RichText` 底层精准绘制跨行圆角莫兰迪荧光笔底色片与聚焦态微边。
 ///
-/// 复用宿主缓存的单一 [TextPainter]，绘制阶段零重复排版、零分配与释放。
+/// 直接消费按 `layoutVersion` 预缓存的 [_CachedBackdropGeometry]，120Hz 退暗动画期间
+/// 零 `getBoxesForSelection`、复用单一填充/描边 `Paint` 对象。
 class _MorandiHighlightBackdropPainter extends CustomPainter {
   const _MorandiHighlightBackdropPainter({
-    required this.textPainter,
-    required this.layoutVersion,
-    required this.highlights,
+    required this.geometry,
     required this.isLight,
-    required this.focusedStart,
-    required this.focusedEnd,
     required this.focusAccentColor,
     required this.opacityFactor,
   });
 
-  final TextPainter textPainter;
-  final int layoutVersion;
-  final List<TextHighlightSpan> highlights;
+  final _CachedBackdropGeometry geometry;
   final bool isLight;
-  final int? focusedStart;
-  final int? focusedEnd;
   final Color focusAccentColor;
   final double opacityFactor;
 
   @override
   void paint(Canvas canvas, Size size) {
     if (size.isEmpty || opacityFactor <= 0.001) return;
-    final bool hasFocus =
-        focusedStart != null &&
-        focusedEnd != null &&
-        focusedEnd! > focusedStart!;
-    if (highlights.isEmpty && !hasFocus) return;
+    if (geometry.focusBoxes.isEmpty && geometry.spanBoxes.isEmpty) return;
+
+    final Paint fillPaint = Paint();
+    final Paint strokePaint = Paint()..style = PaintingStyle.stroke;
 
     // 1. 若当前聚焦分句尚未上色，先铺一层克制的聚光灯柔底，直观反馈已选中分句
-    if (hasFocus) {
-      final bool focusAlreadyColored = highlights.any(
-        (s) => s.start < focusedEnd! && s.end > focusedStart!,
+    if (geometry.focusBoxes.isNotEmpty) {
+      fillPaint.color = focusAccentColor.withValues(
+        alpha: ((isLight ? 0.13 : 0.22) * opacityFactor).clamp(0.0, 1.0),
       );
-      if (!focusAlreadyColored) {
-        final focusBoxes = textPainter.getBoxesForSelection(
-          TextSelection(baseOffset: focusedStart!, extentOffset: focusedEnd!),
+      strokePaint
+        ..strokeWidth = 0.75
+        ..color = focusAccentColor.withValues(
+          alpha: ((isLight ? 0.34 : 0.45) * opacityFactor).clamp(0.0, 1.0),
         );
-        final fillPaint = Paint()
-          ..color = focusAccentColor.withValues(
-            alpha: ((isLight ? 0.13 : 0.22) * opacityFactor).clamp(0.0, 1.0),
-          );
-        final strokePaint = Paint()
-          ..style = PaintingStyle.stroke
-          ..strokeWidth = 0.75
-          ..color = focusAccentColor.withValues(
-            alpha: ((isLight ? 0.34 : 0.45) * opacityFactor).clamp(0.0, 1.0),
-          );
-        for (final box in focusBoxes) {
-          final rrect = _boxToHighlightRRect(box, size.width);
-          canvas.drawRRect(rrect, fillPaint);
-          canvas.drawRRect(rrect, strokePaint);
-        }
+      for (final box in geometry.focusBoxes) {
+        final rrect = _boxToHighlightRRect(box, size.width);
+        canvas.drawRRect(rrect, fillPaint);
+        canvas.drawRRect(rrect, strokePaint);
       }
     }
 
     // 2. 逐段绘制莫兰迪荧光笔圆角底色（天然支持跨行独立圆角色片，颜色 alpha 直接响应退暗）
-    for (final span in highlights) {
-      final color = span.color;
+    strokePaint.strokeWidth = 0.85;
+    for (final entry in geometry.spanBoxes) {
+      final color = entry.span.color;
       if (color == null) continue;
-      final boxes = textPainter.getBoxesForSelection(
-        TextSelection(baseOffset: span.start, extentOffset: span.end),
-      );
-      if (boxes.isEmpty) continue;
       final baseFill = color.fillFor(isLight: isLight);
-      final fillPaint = Paint()
-        ..color = baseFill.withValues(
-          alpha: (baseFill.a * opacityFactor).clamp(0.0, 1.0),
+      fillPaint.color = baseFill.withValues(
+        alpha: (baseFill.a * opacityFactor).clamp(0.0, 1.0),
+      );
+      if (entry.overlapsFocus) {
+        final border = color.borderFor(isLight: isLight);
+        strokePaint.color = border.withValues(
+          alpha: (border.a * opacityFactor).clamp(0.0, 1.0),
         );
-      final bool overlapsFocus =
-          hasFocus && span.start < focusedEnd! && span.end > focusedStart!;
-      final Paint? strokePaint = overlapsFocus
-          ? (() {
-              final border = color.borderFor(isLight: isLight);
-              return Paint()
-                ..style = PaintingStyle.stroke
-                ..strokeWidth = 0.85
-                ..color = border.withValues(
-                  alpha: (border.a * opacityFactor).clamp(0.0, 1.0),
-                );
-            })()
-          : null;
-
-      for (final box in boxes) {
+      }
+      for (final box in entry.boxes) {
         final rrect = _boxToHighlightRRect(box, size.width);
         canvas.drawRRect(rrect, fillPaint);
-        if (strokePaint != null) {
+        if (entry.overlapsFocus) {
           canvas.drawRRect(rrect, strokePaint);
         }
       }
@@ -1511,13 +1687,8 @@ class _MorandiHighlightBackdropPainter extends CustomPainter {
 
   @override
   bool shouldRepaint(covariant _MorandiHighlightBackdropPainter oldDelegate) {
-    return oldDelegate.layoutVersion != layoutVersion ||
-        !identical(oldDelegate.textPainter, textPainter) ||
-        (!identical(oldDelegate.highlights, highlights) &&
-            !listEquals(oldDelegate.highlights, highlights)) ||
+    return !identical(oldDelegate.geometry, geometry) ||
         oldDelegate.isLight != isLight ||
-        oldDelegate.focusedStart != focusedStart ||
-        oldDelegate.focusedEnd != focusedEnd ||
         oldDelegate.focusAccentColor != focusAccentColor ||
         (oldDelegate.opacityFactor - opacityFactor).abs() > 0.001;
   }
@@ -1580,89 +1751,113 @@ class _MorandiHighlightPaletteBar extends StatelessWidget {
         theme: theme,
         borderRadius: 21.3,
         strokeWidth: 0.65,
-        child: Padding(
-          padding: const EdgeInsets.symmetric(horizontal: 6.0),
-          child: FittedBox(
-            fit: BoxFit.scaleDown,
-            alignment: Alignment.center,
-            child: Row(
-              mainAxisSize: MainAxisSize.min,
-              crossAxisAlignment: CrossAxisAlignment.center,
-              children: <Widget>[
-                // 1. 清除高亮圆钮（暖纸白 + 柔和细斜线清除语义，透明热区 36×42dp）
-                _ClearHighlightDot(
-                  theme: theme,
-                  selected: activeColorId == null,
-                  reduceMotion: reduceMotion,
-                  onTap: onClear,
-                ),
-                // 2. 五枚 V11 莫兰迪圆点（透明热区 36×42dp）
-                for (final color in MorandiHighlightColor.values)
-                  _MorandiColorDot(
-                    color: color,
-                    theme: theme,
-                    selected: activeColorId == color.id,
-                    reduceMotion: reduceMotion,
-                    onTap: () => onSelectColor(color),
-                  ),
-                const SizedBox(width: 2.0),
-                // 3. 柔和竖线分隔
-                Container(
-                  width: 0.8,
-                  height: 18.0,
-                  color: theme.dividerColor,
-                ),
-                const SizedBox(width: 2.0),
-                // 4. ↗ 跳至上次标记（窄宽自动缩为 ↗ 上次；无其他标记时仍可点并给清晰轻提示）
-                Semantics(
-                  button: true,
-                  label: canJumpToLastMarked ? '跳至上次标记' : '查看上次标记状态',
-                  child: GestureDetector(
-                    key: const Key('morandi_highlight_jump_last_btn'),
-                    behavior: HitTestBehavior.opaque,
-                    onTap: onJumpToLast,
-                    child: ConstrainedBox(
-                      constraints: const BoxConstraints(
-                        minWidth: 40.0,
-                        minHeight: 40.0,
+        child: MediaQuery.withClampedTextScaling(
+          maxScaleFactor: 1.15,
+          child: LayoutBuilder(
+            builder: (context, constraints) {
+              final double availW = constraints.maxWidth.isFinite
+                  ? constraints.maxWidth
+                  : (compactLabel ? 344.0 : 392.0);
+              final double hPad = availW >= 340.0 ? 5.0 : 3.0;
+              final double reservedRightW = compactLabel ? 58.0 : 106.0;
+              final double dotWidth =
+                  ((availW - hPad * 2 - reservedRightW - 4.8) / 6.0).clamp(
+                    30.0,
+                    44.0,
+                  );
+
+              // 无外层 FittedBox 压扁 6 枚色点：360dp+ 全线色点严格 44×44dp，
+              // 极窄屏等比均分水平热区并维持 44dp 完整高度与 24dp 圆盘视觉尺寸。
+              return Padding(
+                padding: EdgeInsets.symmetric(horizontal: hPad),
+                child: Row(
+                  mainAxisSize: MainAxisSize.max,
+                  crossAxisAlignment: CrossAxisAlignment.center,
+                  children: <Widget>[
+                    // 1. 清除高亮圆钮（暖纸白 + 高对比斜线）
+                    _ClearHighlightDot(
+                      theme: theme,
+                      selected: activeColorId == null,
+                      reduceMotion: reduceMotion,
+                      hitWidth: dotWidth,
+                      onTap: onClear,
+                    ),
+                    // 2. 五枚 V11 莫兰迪圆点
+                    for (final color in MorandiHighlightColor.values)
+                      _MorandiColorDot(
+                        color: color,
+                        theme: theme,
+                        selected: activeColorId == color.id,
+                        reduceMotion: reduceMotion,
+                        hitWidth: dotWidth,
+                        onTap: () => onSelectColor(color),
                       ),
-                      child: Padding(
-                        padding: const EdgeInsets.symmetric(
-                          horizontal: 6.0,
-                          vertical: 8.0,
-                        ),
-                        child: Row(
-                          mainAxisSize: MainAxisSize.min,
-                          children: <Widget>[
-                            Icon(
-                              Icons.north_east_rounded,
-                              size: 13.0,
-                              color: canJumpToLastMarked
-                                  ? theme.textPrimary
-                                  : theme.textSecondary.withValues(alpha: 0.56),
+                    const SizedBox(width: 2.0),
+                    // 3. 柔和竖线分隔
+                    Container(
+                      width: 0.8,
+                      height: 18.0,
+                      color: theme.dividerColor,
+                    ),
+                    const SizedBox(width: 2.0),
+                    // 4. ↗ 跳至上次标记（全 6 主题满足 WCAG AA >= 4.5:1，热区 >= 44×44dp）
+                    Expanded(
+                      child: Semantics(
+                        button: true,
+                        excludeSemantics: true,
+                        label: canJumpToLastMarked ? '跳至上次标记' : '查看上次标记状态',
+                        child: GestureDetector(
+                          key: const Key('morandi_highlight_jump_last_btn'),
+                          behavior: HitTestBehavior.opaque,
+                          onTap: onJumpToLast,
+                          child: ConstrainedBox(
+                            constraints: const BoxConstraints(
+                              minWidth: 44.0,
+                              minHeight: 44.0,
                             ),
-                            const SizedBox(width: 3.0),
-                            Text(
-                              compactLabel ? '上次' : '跳至上次标记',
-                              maxLines: 1,
-                              style: ThemeTypography.metaStyle(
-                                color: canJumpToLastMarked
-                                    ? theme.textPrimary
-                                    : theme.textSecondary.withValues(
-                                        alpha: 0.56,
+                            child: Center(
+                              child: Padding(
+                                padding: const EdgeInsets.symmetric(
+                                  horizontal: 4.0,
+                                ),
+                                child: FittedBox(
+                                  fit: BoxFit.scaleDown,
+                                  child: Row(
+                                    mainAxisSize: MainAxisSize.min,
+                                    children: <Widget>[
+                                      Icon(
+                                        Icons.north_east_rounded,
+                                        size: 13.0,
+                                        color: canJumpToLastMarked
+                                            ? theme.textPrimary
+                                            : theme.textSecondary,
                                       ),
-                                fontSize: 11.4,
-                                fontWeight: FontWeight.w500,
+                                      const SizedBox(width: 2.5),
+                                      Text(
+                                        compactLabel ? '上次' : '跳至上次标记',
+                                        maxLines: 1,
+                                        softWrap: false,
+                                        style: ThemeTypography.metaStyle(
+                                          color: canJumpToLastMarked
+                                              ? theme.textPrimary
+                                              : theme.textSecondary,
+                                          fontSize: 11.4,
+                                          fontWeight: FontWeight.w500,
+                                        ),
+                                      ),
+                                    ],
+                                  ),
+                                ),
                               ),
                             ),
-                          ],
+                          ),
                         ),
                       ),
                     ),
-                  ),
+                  ],
                 ),
-              ],
-            ),
+              );
+            },
           ),
         ),
       ),
@@ -1689,12 +1884,14 @@ class _ClearHighlightDot extends StatelessWidget {
     required this.theme,
     required this.selected,
     required this.reduceMotion,
+    required this.hitWidth,
     required this.onTap,
   });
 
   final AdaptivePhotoTheme theme;
   final bool selected;
   final bool reduceMotion;
+  final double hitWidth;
   final VoidCallback onTap;
 
   @override
@@ -1705,13 +1902,15 @@ class _ClearHighlightDot extends StatelessWidget {
     final Color paperFill = theme.isLight
         ? const Color(0xFFFAF6EE)
         : const Color(0xFFEEE7DC);
+    // 实色斜线确保在暖纸底上非文本对比度 >= 5.5:1（远超 WCAG 1.4.11 3.0:1 下限）
     final Color slashColor = theme.isLight
-        ? const Color(0x886B635C)
-        : const Color(0x88574F49);
+        ? const Color(0xFF6B635C)
+        : const Color(0xFF574F49);
 
     return Semantics(
       button: true,
       selected: selected,
+      excludeSemantics: true,
       label: '清除高亮',
       child: Tooltip(
         message: '清除高亮',
@@ -1720,8 +1919,8 @@ class _ClearHighlightDot extends StatelessWidget {
           behavior: HitTestBehavior.opaque,
           onTap: onTap,
           child: SizedBox(
-            width: 36.0,
-            height: 42.0,
+            width: hitWidth,
+            height: 44.0,
             child: Center(
               child: AnimatedScale(
                 scale: selected ? 1.06 : 1.0,
@@ -1806,6 +2005,7 @@ class _MorandiColorDot extends StatelessWidget {
     required this.theme,
     required this.selected,
     required this.reduceMotion,
+    required this.hitWidth,
     required this.onTap,
   });
 
@@ -1813,6 +2013,7 @@ class _MorandiColorDot extends StatelessWidget {
   final AdaptivePhotoTheme theme;
   final bool selected;
   final bool reduceMotion;
+  final double hitWidth;
   final VoidCallback onTap;
 
   @override
@@ -1824,6 +2025,7 @@ class _MorandiColorDot extends StatelessWidget {
     return Semantics(
       button: true,
       selected: selected,
+      excludeSemantics: true,
       label: '莫兰迪色板 · ${color.label}',
       child: Tooltip(
         message: color.label,
@@ -1832,8 +2034,8 @@ class _MorandiColorDot extends StatelessWidget {
           behavior: HitTestBehavior.opaque,
           onTap: onTap,
           child: SizedBox(
-            width: 36.0,
-            height: 42.0,
+            width: hitWidth,
+            height: 44.0,
             child: Center(
               child: AnimatedScale(
                 scale: selected ? 1.12 : 1.0,

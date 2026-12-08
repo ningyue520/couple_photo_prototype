@@ -12,6 +12,8 @@ $webDavSource = Join-Path $kotlinDir 'WebDavSyncController.kt'
 $errorClassifierSource = Join-Path $kotlinDir 'ErrorClassifier.kt'
 $storageGateSource = Join-Path $kotlinDir 'StorageMaintenanceGate.kt'
 $qrScannerSource = Join-Path $kotlinDir 'QrScannerController.kt'
+$backupCtrlSource = Join-Path $kotlinDir 'BackupArchiveController.kt'
+$waxCtrlSource = Join-Path $kotlinDir 'WaxEnvelopeController.kt'
 
 foreach ($src in @(
     $cryptoSource,
@@ -23,7 +25,9 @@ foreach ($src in @(
     $webDavSource,
     $errorClassifierSource,
     $storageGateSource,
-    $qrScannerSource
+    $qrScannerSource,
+    $backupCtrlSource,
+    $waxCtrlSource
 )) {
     if (!(Test-Path $src)) {
         throw "Required Kotlin source not found at $src"
@@ -36,6 +40,20 @@ if (-not $qrSpecMatch.Success) {
     throw 'Could not extract QrScannerSpec from QrScannerController.kt'
 }
 $extractedQrScannerSpec = $qrSpecMatch.Value.Trim()
+
+$backupCtrlRaw = Get-Content -Raw -Encoding UTF8 $backupCtrlSource
+$backupThrottleMatch = [regex]::Match($backupCtrlRaw, '(?ms)internal object BackupPassphraseThrottleStore \{.*?\r?\n\}')
+if (-not $backupThrottleMatch.Success) {
+    throw 'Could not extract BackupPassphraseThrottleStore from BackupArchiveController.kt'
+}
+$extractedBackupThrottle = $backupThrottleMatch.Value.Trim()
+
+$waxCtrlRaw = Get-Content -Raw -Encoding UTF8 $waxCtrlSource
+$waxThrottleMatch = [regex]::Match($waxCtrlRaw, '(?ms)internal object WaxPassphraseThrottleStore \{.*?\r?\n\}')
+if (-not $waxThrottleMatch.Success) {
+    throw 'Could not extract WaxPassphraseThrottleStore from WaxEnvelopeController.kt'
+}
+$extractedWaxThrottle = $waxThrottleMatch.Value.Trim()
 
 $cache = Join-Path $env:USERPROFILE '.gradle/caches/modules-2/files-2.1'
 function Find-Jar($group, $name, $version) {
@@ -116,8 +134,59 @@ import kotlin.math.roundToInt
 $extractedQrScannerSpec
 "@
     [IO.File]::WriteAllText($extractedQrSpecKt, $extractedQrSpecSource, [Text.UTF8Encoding]::new($false))
+    $extractedThrottleStoresKt = Join-Path $temp 'ExtractedPassphraseThrottleStores.kt'
+    $extractedThrottleStoresSource = @"
+package com.withyou.couple_photo_prototype
+
+import android.app.Activity
+import java.io.File
+import java.io.FileOutputStream
+import java.nio.charset.StandardCharsets
+import java.security.KeyStore
+import java.security.MessageDigest
+import java.security.SecureRandom
+import java.util.Arrays
+import java.util.Locale
+import java.util.UUID
+import javax.crypto.KeyGenerator
+import javax.crypto.Mac
+import javax.crypto.SecretKey
+import javax.crypto.spec.SecretKeySpec
+
+internal object Wye1CryptoStream {
+    class Wye1HeaderInfo(
+        val salt: ByteArray,
+        val baseNonce: ByteArray,
+        val keyCheckCiphertext: ByteArray,
+    )
+    fun isWye1File(@Suppress("UNUSED_PARAMETER") file: File): Boolean = false
+    fun readHeader(@Suppress("UNUSED_PARAMETER") file: File): Wye1HeaderInfo {
+        throw UnsupportedOperationException("Stub header reader")
+    }
+}
+
+object WaxEnvelopeCrypto {
+    class EnvelopeHeaderInfo(
+        val salt: ByteArray,
+        val baseNonce: ByteArray,
+        val keyCheckCiphertext: ByteArray,
+    )
+}
+
+$extractedBackupThrottle
+
+$extractedWaxThrottle
+"@
+    [IO.File]::WriteAllText($extractedThrottleStoresKt, $extractedThrottleStoresSource, [Text.UTF8Encoding]::new($false))
     $stubFiles = @()
     $stubMap = @{
+        'StubAndroidApp.kt' = @'
+package android.app
+import android.content.ContentResolver
+open class Activity {
+    open val contentResolver: ContentResolver = ContentResolver()
+}
+'@
         'StubAndroidCore.kt' = @'
 package android
 object Manifest {
@@ -568,6 +637,7 @@ interface EventChannel {
     $testKt = Join-Path $temp 'V11CoreNativeTest.kt'
     $testSource = @'
 import android.content.Context
+import com.withyou.couple_photo_prototype.BackupPassphraseThrottleStore
 import com.withyou.couple_photo_prototype.CoupleCryptoEngine
 import com.withyou.couple_photo_prototype.CoupleSyncChannelController
 import com.withyou.couple_photo_prototype.CoupleSyncChannelSpec
@@ -579,6 +649,9 @@ import com.withyou.couple_photo_prototype.QrScannerSpec
 import com.withyou.couple_photo_prototype.SyncSecurityGuard
 import com.withyou.couple_photo_prototype.ThumbPyramidCache
 import com.withyou.couple_photo_prototype.ThumbPyramidSpec
+import com.withyou.couple_photo_prototype.WaxEnvelopeCrypto
+import com.withyou.couple_photo_prototype.WaxPassphraseThrottleStore
+import com.withyou.couple_photo_prototype.Wye1CryptoStream
 import com.withyou.couple_photo_prototype.X25519Pure
 import com.google.zxing.BarcodeFormat
 import com.google.zxing.EncodeHintType
@@ -1257,7 +1330,13 @@ object V11CoreNativeTest {
                 val srvMap = startSrvRes as? Map<*, *>
                 val srvHost = srvMap?.get("host") as? String
                 val srvPort = (srvMap?.get("port") as? Number)?.toInt() ?: 0
-                if (startSrvErr == null && !srvHost.isNullOrBlank() && srvPort in 1024..65535) {
+                assertTrue(
+                    "Host LAN server starts cleanly with RFC1918 IP for connectLanPeer 410 regression (no silent skip)",
+                    startSrvErr == null && !srvHost.isNullOrBlank() && srvPort in 1024..65535,
+                    "startSrvErr=$startSrvErr, srvHost=$srvHost, srvPort=$srvPort",
+                )
+                run {
+                    val safeSrvHost = srvHost!!
                     val clientSandbox = File(sandboxDir, "ctrl_client_410").apply { mkdirs() }
                     val clientCtrl = CoupleSyncChannelController(Context(clientSandbox))
                     val events = java.util.Collections.synchronizedList(ArrayList<Map<*, *>>())
@@ -1289,7 +1368,7 @@ object V11CoreNativeTest {
                         MethodCall(
                             "connectLanPeer",
                             mapOf(
-                                "host" to srvHost,
+                                "host" to safeSrvHost,
                                 "port" to srvPort,
                                 "localPeerId" to "peer_tomb_cli",
                                 "spaceId" to verifiedSpaceId,
@@ -1312,7 +1391,7 @@ object V11CoreNativeTest {
                         MethodCall(
                             "connectLanPeer",
                             mapOf(
-                                "host" to srvHost,
+                                "host" to safeSrvHost,
                                 "port" to srvPort,
                                 "localPeerId" to "peer_tomb_cli64",
                                 "spaceIdHash" to explicitHash64,
@@ -1684,9 +1763,9 @@ object V11CoreNativeTest {
                 CoupleCryptoEngine.deriveLogicalBlobSha256("vault/secret.m4a")
             }
 
-            // buildSyncMediaBytes：放行沙盒内 original/voice，硬拒 private_vault / .wyv / 路径穿越 / 沙盒外文件
+            // buildSyncMediaBytes：放行真实业务语音目录 user_voice（V112-P0-12）与照片目录 user_photos，硬拒 private_vault / .wyv / 路径穿越 / 反斜杠
             val photosDir = File(v111Ctx.filesDir, "user_photos").apply { mkdirs() }
-            val voiceDir = File(v111Ctx.filesDir, "user_audio").apply { mkdirs() }
+            val voiceDir = File(v111Ctx.filesDir, "user_voice").apply { mkdirs() }
             val privateVaultDir = File(v111Ctx.filesDir, "private_vault").apply { mkdirs() }
             val sampleJpgBytes = byteArrayOf(0xFF.toByte(), 0xD8.toByte(), 0xFF.toByte(), 0xE0.toByte(), 0x11, 0x22)
             val sampleJpg = File(photosDir, "sample.photo").apply { writeBytes(sampleJpgBytes) }
@@ -1783,7 +1862,818 @@ object V11CoreNativeTest {
             ctrl.dispose()
         }
 
-        println("ALL $passed V11.1 CORE NATIVE TESTS PASSED")
+        // =====================================================================
+        // 9. V11.2/V11.7 分级 CAS、配对回执 MAC、云端解绑证明、硬件排他锁、加密墓碑与原生安全基座全量回归
+        // =====================================================================
+        run {
+            val v112Sandbox = File(sandboxDir, "v112_channel_security").apply { mkdirs() }
+            val v112Ctx = Context(v112Sandbox)
+            val v112Ctrl = CoupleSyncChannelController(v112Ctx)
+
+            fun callV112(ctrlInstance: CoupleSyncChannelController, method: String, args: Map<String, Any?>? = null): Pair<Any?, String?> {
+                val latch = CountDownLatch(1)
+                val outVal = AtomicReference<Any?>(null)
+                val outErr = AtomicReference<String?>(null)
+                ctrlInstance.onMethodCall(
+                    MethodCall(method, args),
+                    object : MethodChannel.Result {
+                        override fun success(result: Any?) { outVal.set(result); latch.countDown() }
+                        override fun error(errorCode: String, errorMessage: String?, errorDetails: Any?) {
+                            outErr.set("$errorCode:$errorMessage"); latch.countDown()
+                        }
+                        override fun notImplemented() { outErr.set("NOT_IMPLEMENTED"); latch.countDown() }
+                    },
+                )
+                if (!latch.await(10, TimeUnit.SECONDS)) throw AssertionError("Timeout calling $method")
+                return outVal.get() to outErr.get()
+            }
+
+            fun independentHmacHex(keyBytes: ByteArray, message: String): String {
+                val mac = javax.crypto.Mac.getInstance("HmacSHA256")
+                mac.init(javax.crypto.spec.SecretKeySpec(keyBytes, "HmacSHA256"))
+                val digest = mac.doFinal(message.toByteArray(StandardCharsets.UTF_8))
+                val hex = "0123456789abcdef"
+                val chars = CharArray(digest.size * 2)
+                for (i in digest.indices) {
+                    val v = digest[i].toInt() and 0xFF
+                    chars[i * 2] = hex[v ushr 4]
+                    chars[i * 2 + 1] = hex[v and 0x0F]
+                }
+                return String(chars)
+            }
+
+            // 9.1 getCapabilities 暴露 V11.2 + V11.7 双向鉴权能力位
+            val (caps112Res, caps112Err) = callV112(v112Ctrl, "getCapabilities")
+            val caps112Map = caps112Res as? Map<*, *>
+            assertTrue(
+                "getCapabilities advertises pairingReceiptMac, cloudUnbindProof, exclusiveBindingLock, verifiedLanUnbind, lanMutualAuth & lanAuthenticatedUdpDiscovery",
+                caps112Err == null &&
+                    caps112Map?.get("pairingReceiptMac") == true &&
+                    caps112Map["cloudUnbindProof"] == true &&
+                    caps112Map["exclusiveBindingLock"] == true &&
+                    caps112Map["verifiedLanUnbind"] == true &&
+                    caps112Map["lanMutualAuth"] == true &&
+                    caps112Map["lanAuthenticatedUdpDiscovery"] == true,
+                "caps112=$caps112Map",
+            )
+
+            // 9.2 writeSyncBlob 分级 CAS（V112-P0-02 / 契约 A + V11.5 缩略图魔数）
+            val origJpgBytes = byteArrayOf(0xFF.toByte(), 0xD8.toByte(), 0xFF.toByte(), 0xE0.toByte(), 0x10, 0x20, 0x30, 0x40)
+            val origJpgSha = CoupleCryptoEngine.sha256Hex(origJpgBytes)
+            val tamperedJpgBytes = origJpgBytes.copyOf().apply { this[lastIndex] = 0x99.toByte() }
+            val thumbWebpBytes = byteArrayOf(
+                0x52, 0x49, 0x46, 0x46, 0x10, 0x00, 0x00, 0x00,
+                0x57, 0x45, 0x42, 0x50, 0x56, 0x50, 0x38, 0x20,
+            )
+            val thumbWebpSha = CoupleCryptoEngine.sha256Hex(thumbWebpBytes)
+            val thumbPngBytes = byteArrayOf(0x89.toByte(), 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A)
+            val nonImagePoisonBytes = "<html>malicious payload</html>".toByteArray(StandardCharsets.UTF_8)
+            val fakeRiffNotWebp = byteArrayOf(
+                0x52, 0x49, 0x46, 0x46, 0x10, 0x00, 0x00, 0x00,
+                0x41, 0x56, 0x49, 0x20, 0x00, 0x00,
+            )
+            val voiceOggBytes = byteArrayOf(0x4F, 0x67, 0x67, 0x53, 0x00, 0x02, 0x00, 0x00)
+            val voiceOggSha = CoupleCryptoEngine.sha256Hex(voiceOggBytes)
+            val badVoiceBytes = "plain-text-not-audio".toByteArray(StandardCharsets.UTF_8)
+
+            val (_, thumbLogicalKeyErr) = callV112(
+                v112Ctrl,
+                "writeSyncBlob",
+                mapOf("blobHash" to origJpgSha, "tier" to "thumb", "bytes" to thumbWebpBytes),
+            )
+            val origPngLogicalSha = CoupleCryptoEngine.sha256Hex("logical-orig-png-photo".toByteArray(StandardCharsets.UTF_8))
+            val (_, thumbPngWithShaErr) = callV112(
+                v112Ctrl,
+                "writeSyncBlob",
+                mapOf(
+                    "blobHash" to origPngLogicalSha,
+                    "tier" to "thumb",
+                    "bytes" to thumbPngBytes,
+                    "contentSha256" to CoupleCryptoEngine.sha256Hex(thumbPngBytes),
+                ),
+            )
+            val (_, thumbBadContentShaErr) = callV112(
+                v112Ctrl,
+                "writeSyncBlob",
+                mapOf(
+                    "blobHash" to origJpgSha,
+                    "tier" to "thumb",
+                    "bytes" to thumbWebpBytes,
+                    "contentSha256" to "0".repeat(64),
+                ),
+            )
+            val (_, thumbNonImageErr) = callV112(
+                v112Ctrl,
+                "writeSyncBlob",
+                mapOf("blobHash" to origJpgSha, "tier" to "thumb", "bytes" to nonImagePoisonBytes),
+            )
+            val (_, thumbFakeRiffErr) = callV112(
+                v112Ctrl,
+                "writeSyncBlob",
+                mapOf("blobHash" to origJpgSha, "tier" to "thumb", "bytes" to fakeRiffNotWebp),
+            )
+            val (_, origOkErr) = callV112(
+                v112Ctrl,
+                "writeSyncBlob",
+                mapOf("blobHash" to origJpgSha, "tier" to "original", "bytes" to origJpgBytes),
+            )
+            val (_, origTamperedErr) = callV112(
+                v112Ctrl,
+                "writeSyncBlob",
+                mapOf("blobHash" to origJpgSha, "tier" to "original", "bytes" to tamperedJpgBytes),
+            )
+            val (_, malformedContentShaErr) = callV112(
+                v112Ctrl,
+                "writeSyncBlob",
+                mapOf(
+                    "blobHash" to origJpgSha,
+                    "tier" to "thumb",
+                    "bytes" to thumbWebpBytes,
+                    "contentSha256" to "not_a_sha256",
+                ),
+            )
+            val (_, voiceOkErr) = callV112(
+                v112Ctrl,
+                "writeSyncBlob",
+                mapOf("blobHash" to voiceOggSha, "tier" to "voice", "bytes" to voiceOggBytes, "contentSha256" to voiceOggSha),
+            )
+            val (_, voiceBadMagicErr) = callV112(
+                v112Ctrl,
+                "writeSyncBlob",
+                mapOf("blobHash" to voiceOggSha, "tier" to "voice", "bytes" to badVoiceBytes),
+            )
+            val (_, voiceTamperedShaErr) = callV112(
+                v112Ctrl,
+                "writeSyncBlob",
+                mapOf("blobHash" to voiceOggSha, "tier" to "voice", "bytes" to voiceOggBytes, "contentSha256" to thumbWebpSha),
+            )
+            assertTrue(
+                "writeSyncBlob tiered CAS allows thumb under original logical key with valid image magic, blocks non-image/tampered contentSha256/tampered original/bad voice",
+                thumbLogicalKeyErr == null &&
+                    thumbPngWithShaErr == null &&
+                    thumbBadContentShaErr?.startsWith("SECURITY_BLOCKED:") == true &&
+                    thumbNonImageErr?.startsWith("SECURITY_BLOCKED:") == true &&
+                    thumbFakeRiffErr?.startsWith("SECURITY_BLOCKED:") == true &&
+                    origOkErr == null &&
+                    origTamperedErr?.startsWith("SECURITY_BLOCKED:") == true &&
+                    malformedContentShaErr?.startsWith("SECURITY_BLOCKED:") == true &&
+                    voiceOkErr == null &&
+                    voiceBadMagicErr?.startsWith("SECURITY_BLOCKED:") == true &&
+                    voiceTamperedShaErr?.startsWith("SECURITY_BLOCKED:") == true,
+                "thumbKey=$thumbLogicalKeyErr, thumbPng=$thumbPngWithShaErr, badSha=$thumbBadContentShaErr, nonImg=$thumbNonImageErr, fakeRiff=$thumbFakeRiffErr, origOk=$origOkErr, origTamper=$origTamperedErr, badFmt=$malformedContentShaErr, voiceOk=$voiceOkErr, voiceBad=$voiceBadMagicErr, voiceTamper=$voiceTamperedShaErr",
+            )
+
+            // 9.3 compute/verifyPairingReceiptMac + compute/verifyCloudUnbindProof + sealExclusiveBindingPartner（契约 B & C）
+            val lockSpaceId = "sp_v112_exclusive_01"
+            val lockSpaceHash = CoupleCryptoEngine.sha256Hex(lockSpaceId.toByteArray(StandardCharsets.UTF_8)).take(32)
+            val masterBytes = ByteArray(32) { (it * 7 + 3).toByte() }
+            val masterB64 = CoupleCryptoEngine.encodeBase64(masterBytes)
+            val masterB64UrlPad = masterB64.replace('+', '-').replace('/', '_')
+            val expectedFingerprint = CoupleCryptoEngine.sha256Hex("fp:$lockSpaceId:$masterB64UrlPad".toByteArray(StandardCharsets.UTF_8)).take(16)
+
+            val (storeLockRes, storeLockErr) = callV112(
+                v112Ctrl,
+                "storeSpaceMasterKey",
+                mapOf("spaceId" to lockSpaceId, "spaceKeyB64" to masterB64),
+            )
+            val storeLockMap = storeLockRes as? Map<*, *>
+
+            val challengeCode = "chal_2026_v112"
+            val partnerId = "member_bob_01"
+            val partnerPubB64 = CoupleCryptoEngine.encodeBase64(ByteArray(32) { (it + 41).toByte() })
+            val expectedAckMac = independentHmacHex(
+                masterBytes,
+                "withyou:v11.2:pair_ack|$lockSpaceId|$challengeCode|$partnerId|$partnerPubB64",
+            )
+            val legacyAckMac = independentHmacHex(
+                masterB64UrlPad.toByteArray(StandardCharsets.UTF_8),
+                "withyou:v11.2:pair_ack|$lockSpaceId|$challengeCode|$partnerId|$partnerPubB64",
+            )
+            val tamperedAckMac = (if (expectedAckMac[0] == 'a') 'b' else 'a') + expectedAckMac.substring(1)
+            val (ackCompRes, ackCompErr) = callV112(
+                v112Ctrl,
+                "computePairingReceiptMac",
+                mapOf(
+                    "spaceId" to lockSpaceId,
+                    "challengeCode" to challengeCode,
+                    "partnerMemberId" to partnerId,
+                    "partnerPublicKeyB64" to partnerPubB64,
+                ),
+            )
+            val (ackVerOkRes, ackVerOkErr) = callV112(
+                v112Ctrl,
+                "verifyPairingReceiptMac",
+                mapOf(
+                    "spaceId" to lockSpaceId,
+                    "challengeCode" to challengeCode,
+                    "partnerMemberId" to partnerId,
+                    "partnerPublicKeyB64" to partnerPubB64,
+                    "ackMac" to expectedAckMac,
+                ),
+            )
+            val (ackVerLegacyRes, ackVerLegacyErr) = callV112(
+                v112Ctrl,
+                "verifyPairingReceiptMac",
+                mapOf(
+                    "spaceId" to lockSpaceId,
+                    "challengeCode" to challengeCode,
+                    "partnerMemberId" to partnerId,
+                    "partnerPublicKeyB64" to partnerPubB64,
+                    "ackMac" to legacyAckMac,
+                ),
+            )
+            val (ackVerTamperedRes, _) = callV112(
+                v112Ctrl,
+                "verifyPairingReceiptMac",
+                mapOf(
+                    "spaceId" to lockSpaceId,
+                    "challengeCode" to challengeCode,
+                    "partnerMemberId" to partnerId,
+                    "partnerPublicKeyB64" to partnerPubB64,
+                    "ackMac" to tamperedAckMac,
+                ),
+            )
+            val (ackVerWrongChalRes, _) = callV112(
+                v112Ctrl,
+                "verifyPairingReceiptMac",
+                mapOf(
+                    "spaceId" to lockSpaceId,
+                    "challengeCode" to "chal_tampered",
+                    "partnerMemberId" to partnerId,
+                    "partnerPublicKeyB64" to partnerPubB64,
+                    "ackMac" to expectedAckMac,
+                ),
+            )
+            val (_, ackVaultSpaceErr) = callV112(
+                v112Ctrl,
+                "computePairingReceiptMac",
+                mapOf(
+                    "spaceId" to "private_vault_sp",
+                    "challengeCode" to challengeCode,
+                    "partnerMemberId" to partnerId,
+                    "partnerPublicKeyB64" to partnerPubB64,
+                ),
+            )
+            assertTrue(
+                "compute/verifyPairingReceiptMac matches canonical HMAC-SHA256, supports legacy b64Url key fallback, and rejects tampered/vault calls",
+                storeLockErr == null &&
+                    storeLockMap?.get("spaceKeyFingerprint") == expectedFingerprint &&
+                    ackCompErr == null &&
+                    (ackCompRes as? Map<*, *>)?.get("ackMac") == expectedAckMac &&
+                    ackVerOkErr == null &&
+                    (ackVerOkRes as? Map<*, *>)?.get("verified") == true &&
+                    ackVerLegacyErr == null &&
+                    (ackVerLegacyRes as? Map<*, *>)?.get("verified") == true &&
+                    (ackVerTamperedRes as? Map<*, *>)?.get("verified") == false &&
+                    (ackVerWrongChalRes as? Map<*, *>)?.get("verified") == false &&
+                    ackVaultSpaceErr?.startsWith("SECURITY_BLOCKED:") == true,
+                "fp=${storeLockMap?.get("spaceKeyFingerprint")}, ackComp=$ackCompRes, ok=$ackVerOkRes, legacy=$ackVerLegacyRes, tamper=$ackVerTamperedRes",
+            )
+
+            // 9.4 compute/verifyCloudUnbindProof（契约 B）
+            val unbindAtMs = 1770008888000L
+            val expectedCloudProof = independentHmacHex(
+                masterBytes,
+                "withyou:v11.2:cloud_unbind|$lockSpaceId|$partnerId|$unbindAtMs",
+            )
+            val tamperedCloudProof = (if (expectedCloudProof[0] == '0') '1' else '0') + expectedCloudProof.substring(1)
+            val (cloudCompRes, cloudCompErr) = callV112(
+                v112Ctrl,
+                "computeCloudUnbindProof",
+                mapOf("spaceId" to lockSpaceId, "unboundByMemberId" to partnerId, "unboundAtMs" to unbindAtMs),
+            )
+            val (cloudVerOkRes, cloudVerOkErr) = callV112(
+                v112Ctrl,
+                "verifyCloudUnbindProof",
+                mapOf(
+                    "spaceId" to lockSpaceId,
+                    "unboundByMemberId" to partnerId,
+                    "unboundAtMs" to unbindAtMs,
+                    "unbindProof" to expectedCloudProof,
+                ),
+            )
+            val (cloudVerTamperRes, _) = callV112(
+                v112Ctrl,
+                "verifyCloudUnbindProof",
+                mapOf(
+                    "spaceId" to lockSpaceId,
+                    "unboundByMemberId" to partnerId,
+                    "unboundAtMs" to unbindAtMs,
+                    "unbindProof" to tamperedCloudProof,
+                ),
+            )
+            val (cloudVerTimeSkewRes, _) = callV112(
+                v112Ctrl,
+                "verifyCloudUnbindProof",
+                mapOf(
+                    "spaceId" to lockSpaceId,
+                    "unboundByMemberId" to partnerId,
+                    "unboundAtMs" to (unbindAtMs + 1L),
+                    "unbindProof" to expectedCloudProof,
+                ),
+            )
+            val (_, cloudVaultErr) = callV112(
+                v112Ctrl,
+                "verifyCloudUnbindProof",
+                mapOf(
+                    "spaceId" to "vault_space",
+                    "unboundByMemberId" to partnerId,
+                    "unboundAtMs" to unbindAtMs,
+                    "unbindProof" to expectedCloudProof,
+                ),
+            )
+            assertTrue(
+                "compute/verifyCloudUnbindProof matches canonical HMAC-SHA256 and blocks tampered proofs, mismatched timestamps & vault spaceId",
+                cloudCompErr == null &&
+                    (cloudCompRes as? Map<*, *>)?.get("unbindProof") == expectedCloudProof &&
+                    cloudVerOkErr == null &&
+                    (cloudVerOkRes as? Map<*, *>)?.get("verified") == true &&
+                    (cloudVerTamperRes as? Map<*, *>)?.get("verified") == false &&
+                    (cloudVerTimeSkewRes as? Map<*, *>)?.get("verified") == false &&
+                    cloudVaultErr?.startsWith("SECURITY_BLOCKED:") == true,
+                "cloudComp=$cloudCompRes, ok=$cloudVerOkRes, tamper=$cloudVerTamperRes, skew=$cloudVerTimeSkewRes",
+            )
+
+            // 9.5 sealExclusiveBindingPartner + 无明文原地补锁 + 防双绑 + 非法 partnerMemberIdHash 拒收
+            val expectedPartnerHash = CoupleCryptoEngine.sha256Hex(partnerId.toByteArray(StandardCharsets.UTF_8)).take(32)
+            val (sealRes, sealErr) = callV112(
+                v112Ctrl,
+                "sealExclusiveBindingPartner",
+                mapOf("spaceId" to lockSpaceId, "partnerMemberId" to partnerId, "lockedAtMs" to 1770002222000L),
+            )
+            val (inPlaceRes, inPlaceErr) = callV112(
+                v112Ctrl,
+                "storeSpaceMasterKey",
+                mapOf("spaceId" to lockSpaceId, "partnerMemberId" to partnerId),
+            )
+            val (lockStateRes, lockStateErr) = callV112(v112Ctrl, "getExclusiveBindingLock")
+            val lockStateMap = lockStateRes as? Map<*, *>
+            val (_, doubleBindStoreErr) = callV112(
+                v112Ctrl,
+                "storeSpaceMasterKey",
+                mapOf("spaceId" to "sp_second_intruder", "spaceKeyB64" to CoupleCryptoEngine.encodeBase64(ByteArray(32) { 9 })),
+            )
+            val (_, doubleBindSealErr) = callV112(
+                v112Ctrl,
+                "sealExclusiveBindingPartner",
+                mapOf("spaceId" to "sp_second_intruder", "partnerMemberId" to "member_other"),
+            )
+            val (_, badPartnerHashErr) = callV112(
+                v112Ctrl,
+                "sealExclusiveBindingPartner",
+                mapOf("spaceId" to lockSpaceId, "partnerMemberIdHash" to "not-valid-hex-hash"),
+            )
+            val (_, vaultPartnerHashErr) = callV112(
+                v112Ctrl,
+                "sealExclusiveBindingPartner",
+                mapOf("spaceId" to lockSpaceId, "partnerMemberIdHash" to "vault_0123456789abcdef0123456789"),
+            )
+            assertTrue(
+                "sealExclusiveBindingPartner & in-place storeSpaceMasterKey seal partner hash + fingerprint, block 2nd space double-binding & malformed/vault hashes",
+                sealErr == null &&
+                    (sealRes as? Map<*, *>)?.get("partnerMemberIdHash") == expectedPartnerHash &&
+                    sealRes["spaceKeyFingerprint"] == expectedFingerprint &&
+                    inPlaceErr == null &&
+                    (inPlaceRes as? Map<*, *>)?.get("spaceKeyFingerprint") == expectedFingerprint &&
+                    lockStateErr == null &&
+                    lockStateMap?.get("locked") == true &&
+                    lockStateMap["spaceIdHash"] == lockSpaceHash &&
+                    lockStateMap["partnerMemberIdHash"] == expectedPartnerHash &&
+                    doubleBindStoreErr?.startsWith("EXCLUSIVE_BINDING_LOCKED:") == true &&
+                    doubleBindSealErr?.startsWith("EXCLUSIVE_BINDING_LOCKED:") == true &&
+                    badPartnerHashErr?.startsWith("SECURITY_BLOCKED:") == true &&
+                    vaultPartnerHashErr?.startsWith("SECURITY_BLOCKED:") == true,
+                "seal=$sealRes, lock=$lockStateMap, dblStore=$doubleBindStoreErr, dblSeal=$doubleBindSealErr, badHash=$badPartnerHashErr",
+            )
+
+            // 9.6 墓碑 Keystore 加密包装（tombstone_key_wrap_<hash> 零明文）& 仅传 spaceIdHash 反查主密钥（V112-P0-04 / P1-N2-03）
+            val (tombByHashRes, tombByHashErr) = callV112(
+                v112Ctrl,
+                "markSpaceUnboundTombstone",
+                mapOf("spaceIdHash" to lockSpaceHash, "recordedAtMs" to 1770009999000L),
+            )
+            val tombByHashMap = tombByHashRes as? Map<*, *>
+            val tombPrefsAll = v112Ctx.getSharedPreferences("withyou_unbound_tombstones_v1", 0).getAll()
+            val expectedRawUnbindKeyB64 = CoupleCryptoEngine.encodeBase64(
+                com.withyou.couple_photo_prototype.LanSyncProtocolSpec.deriveUnbindTombstoneKey(masterBytes),
+            )
+            val tombPrefsDump = tombPrefsAll.values.joinToString("|") { it?.toString().orEmpty() }
+            val (_, clearUnboundKeyErr) = callV112(
+                v112Ctrl,
+                "clearSpaceMasterKey",
+                mapOf("spaceId" to lockSpaceId),
+            )
+            val (lockAfterUnbindRes, _) = callV112(v112Ctrl, "getExclusiveBindingLock")
+            v112Ctrl.dispose()
+            val reloadedCtrl = CoupleSyncChannelController(v112Ctx)
+            val (_, rebindTombstonedErr) = callV112(
+                reloadedCtrl,
+                "storeSpaceMasterKey",
+                mapOf("spaceId" to lockSpaceId, "spaceKeyB64" to masterB64),
+            )
+            val (bindFreshRes, bindFreshErr) = callV112(
+                reloadedCtrl,
+                "storeSpaceMasterKey",
+                mapOf("spaceId" to "sp_v112_fresh_after_unbind", "spaceKeyB64" to CoupleCryptoEngine.encodeBase64(ByteArray(32) { 13 })),
+            )
+            reloadedCtrl.dispose()
+            assertTrue(
+                "markSpaceUnboundTombstone resolves master key by spaceIdHash, persists wrapped tombstone_key_wrap_<hash> with zero plaintext, releases lock after key clear & blocks old space rebind while allowing fresh space",
+                tombByHashErr == null &&
+                    tombByHashMap?.get("hasUnbindProofKey") == true &&
+                    tombPrefsAll.containsKey("tombstone_key_wrap_$lockSpaceHash") &&
+                    !tombPrefsAll.containsKey("tombstone_key_$lockSpaceHash") &&
+                    !tombPrefsDump.contains(expectedRawUnbindKeyB64) &&
+                    clearUnboundKeyErr == null &&
+                    (lockAfterUnbindRes as? Map<*, *>)?.get("locked") == false &&
+                    rebindTombstonedErr?.startsWith("EXCLUSIVE_BINDING_LOCKED:") == true &&
+                    bindFreshErr == null &&
+                    (bindFreshRes as? Map<*, *>)?.get("ok") == true,
+                "tomb=$tombByHashMap, keys=${tombPrefsAll.keys}, clearErr=$clearUnboundKeyErr, lockAfter=$lockAfterUnbindRes, rebind=$rebindTombstonedErr, fresh=$bindFreshErr",
+            )
+
+            // 9.7 V11.0/V11.1 老升级设备硬件排他锁自动推导
+            val legacySandbox = File(sandboxDir, "v112_legacy_lock_upgrade").apply { mkdirs() }
+            val legacyCtx = Context(legacySandbox)
+            val legacyCtrl = CoupleSyncChannelController(legacyCtx)
+            val legacySpaceId = "sp_legacy_v110_couple"
+            val legacySpaceHash = CoupleCryptoEngine.sha256Hex(legacySpaceId.toByteArray(StandardCharsets.UTF_8)).take(32)
+            callV112(
+                legacyCtrl,
+                "storeSpaceMasterKey",
+                mapOf("spaceId" to legacySpaceId, "spaceKeyB64" to CoupleCryptoEngine.encodeBase64(ByteArray(32) { 5 })),
+            )
+            legacyCtx.getSharedPreferences("withyou_couple_space_keys_v1", 0).edit()
+                .remove("exclusive_binding_lock_space_id_hash")
+                .remove("exclusive_binding_lock_partner_member_id_hash")
+                .remove("exclusive_binding_lock_locked_at_ms")
+                .commit()
+            val (legacyLockRes, legacyLockErr) = callV112(legacyCtrl, "getExclusiveBindingLock")
+            val legacyLockMap = legacyLockRes as? Map<*, *>
+            val (_, legacySecondSpaceErr) = callV112(
+                legacyCtrl,
+                "storeSpaceMasterKey",
+                mapOf("spaceId" to "sp_new_second_space", "spaceKeyB64" to CoupleCryptoEngine.encodeBase64(ByteArray(32) { 8 })),
+            )
+            legacyCtrl.dispose()
+            assertTrue(
+                "Legacy V11.0/V11.1 devices without explicit lock prefs auto-derive exclusive lock from sk_*_ct and block 2nd space binding",
+                legacyLockErr == null &&
+                    legacyLockMap?.get("locked") == true &&
+                    legacyLockMap["spaceIdHash"] == legacySpaceHash &&
+                    legacySecondSpaceErr?.startsWith("EXCLUSIVE_BINDING_LOCKED:") == true,
+                "legacyLock=$legacyLockMap, secondSpaceErr=$legacySecondSpaceErr",
+            )
+
+            // 9.8 R1-D-01 / R1-S-11 / R1-S-12 / R1-S-19 / R1-S-04 原生安全基座源码与 ProGuard 守卫校验
+            val mainSrc = File(repoRoot, "android/app/src/main/kotlin/com/withyou/couple_photo_prototype/MainActivity.kt").readText(StandardCharsets.UTF_8)
+            val vaultSrc = File(repoRoot, "android/app/src/main/kotlin/com/withyou/couple_photo_prototype/VaultSecurityController.kt").readText(StandardCharsets.UTF_8)
+            val pgSrc = File(repoRoot, "android/app/proguard-rules.pro").readText(StandardCharsets.UTF_8)
+            val syncCtrlSrc = File(repoRoot, "android/app/src/main/kotlin/com/withyou/couple_photo_prototype/CoupleSyncChannelController.kt").readText(StandardCharsets.UTF_8)
+            assertTrue(
+                "Native security hardening anchors present: ProGuard Companion keeps, MainActivity waxEnvelope lifecycle, Vault transient FLAG_SECURE & EventChannel 32MiB cap",
+                pgSrc.contains("VaultSecurityController\$**") &&
+                    pgSrc.contains("LibraryStateDb\$**") &&
+                    mainSrc.contains("waxEnvelopeInitialized") &&
+                    mainSrc.contains("waxEnvelope.onHostResumed()") &&
+                    mainSrc.contains("waxEnvelope.onHostPaused()") &&
+                    mainSrc.contains("waxEnvelope.onHostWindowFocusGained()") &&
+                    mainSrc.contains("waxEnvelope.onAppBackgrounded()") &&
+                    vaultSrc.contains("\"acquireTransientScreenSecure\"") &&
+                    vaultSrc.contains("\"releaseTransientScreenSecure\"") &&
+                    vaultSrc.contains("ConcurrentHashMap<String, Int>()") &&
+                    vaultSrc.contains("transientSecureTokens.isNotEmpty()") &&
+                    syncCtrlSrc.contains("MAX_INFLIGHT_EVENT_BYTES"),
+            )
+            // R2-NS-06: BackupArchiveController 主线程入口不执行同步读盘/冷却预检
+            val backupSrc = File(repoRoot, "android/app/src/main/kotlin/com/withyou/couple_photo_prototype/BackupArchiveController.kt").readText(StandardCharsets.UTF_8)
+            assertTrue(
+                "R2-NS-06 BackupArchiveController removes redundant main-thread header IO and throttle pre-checks from unlockInspectBackup & commitRestore",
+                !backupSrc.contains("val initialFingerprint = resolveThrottleFingerprint") &&
+                    !backupSrc.contains("val initialCommitFp ="),
+            )
+        }
+
+        // =====================================================================
+        // 10. R1-S-17 加密备份与火漆信封持久化错口令防爆破冷却（重选文件/重开会话/回拨挂钟/磁盘篡改 Fail-Closed）
+        // =====================================================================
+        run {
+            val backupThrottleDir = File(sandboxDir, "r1_s17_backup_throttle").apply { mkdirs() }
+            val headerA = Wye1CryptoStream.Wye1HeaderInfo(
+                salt = ByteArray(16) { (it + 1).toByte() },
+                baseNonce = ByteArray(12) { (it + 11).toByte() },
+                keyCheckCiphertext = ByteArray(32) { (it + 21).toByte() },
+            )
+            val headerB = Wye1CryptoStream.Wye1HeaderInfo(
+                salt = ByteArray(16) { (it + 51).toByte() },
+                baseNonce = ByteArray(12) { (it + 61).toByte() },
+                keyCheckCiphertext = ByteArray(32) { (it + 71).toByte() },
+            )
+            val fpA = BackupPassphraseThrottleStore.computeHeaderFingerprint(headerA)
+            val fpB = BackupPassphraseThrottleStore.computeHeaderFingerprint(headerB)
+            BackupPassphraseThrottleStore.clearInMemoryForTestsOnly()
+
+            val t0Wall = 1_770_000_100_000L
+            val t0Mono = 500_000L
+            val boot7 = 7
+            val bFail1 = BackupPassphraseThrottleStore.recordFailure(backupThrottleDir, fpA, t0Wall, t0Mono, boot7)
+            val bFail2 = BackupPassphraseThrottleStore.recordFailure(backupThrottleDir, fpA, t0Wall + 100L, t0Mono + 100L, boot7)
+            val bFail3 = BackupPassphraseThrottleStore.recordFailure(backupThrottleDir, fpA, t0Wall + 200L, t0Mono + 200L, boot7)
+            val bFail4 = BackupPassphraseThrottleStore.recordFailure(backupThrottleDir, fpA, t0Wall + 300L, t0Mono + 300L, boot7)
+            // 模拟取消恢复并重选同一加密文件 / 重启 App（清空内存缓存）
+            BackupPassphraseThrottleStore.clearInMemoryForTestsOnly()
+            val remAfterReopen = BackupPassphraseThrottleStore.checkCooldownRemainingMs(
+                backupThrottleDir,
+                fpA,
+                nowWallMs = t0Wall + 800L,
+                nowMonoMs = t0Mono + 800L,
+                currentBootCount = boot7,
+            )
+            // 再错 1 次（第 5 次）：按持久化失败次数递增至 4000ms，绝不归零
+            val bFail5 = BackupPassphraseThrottleStore.recordFailure(backupThrottleDir, fpA, t0Wall + 3_000L, t0Mono + 3_000L, boot7)
+            // 挂钟回拨攻击（同一 boot 周期内回拨 60 秒 & 跨 boot=8 重启回拨 60 秒）均不可绕过冷却
+            BackupPassphraseThrottleStore.clearInMemoryForTestsOnly()
+            val remSameBootRollback = BackupPassphraseThrottleStore.checkCooldownRemainingMs(
+                backupThrottleDir,
+                fpA,
+                nowWallMs = t0Wall - 60_000L,
+                nowMonoMs = t0Mono + 3_500L,
+                currentBootCount = boot7,
+            )
+            val remRebootRollback = BackupPassphraseThrottleStore.checkCooldownRemainingMs(
+                backupThrottleDir,
+                fpA,
+                nowWallMs = t0Wall - 60_000L,
+                nowMonoMs = 1_000L,
+                currentBootCount = boot7 + 1,
+            )
+            // 另一不同盐指纹文件 B 不受 A 冷却干扰
+            val remOtherFile = BackupPassphraseThrottleStore.checkCooldownRemainingMs(
+                backupThrottleDir,
+                fpB,
+                nowWallMs = t0Wall + 3_100L,
+                nowMonoMs = t0Mono + 3_100L,
+                currentBootCount = boot7,
+            )
+            // 篡改磁盘状态文件 1 字节 -> HMAC 验签失败立即 Fail-Closed 施加 >= 10s 惩罚冷却
+            val backupStoreFile = File(backupThrottleDir, ".withyou_backup_passphrase_throttle_v1.dat")
+            val rawBackupStoreBytes = backupStoreFile.readBytes()
+            val tamperedBackupStoreBytes = rawBackupStoreBytes.copyOf().apply {
+                this[3] = (this[3].toInt() xor 0x01).toByte()
+            }
+            backupStoreFile.writeBytes(tamperedBackupStoreBytes)
+            BackupPassphraseThrottleStore.clearInMemoryForTestsOnly()
+            val remAfterTamper = BackupPassphraseThrottleStore.checkCooldownRemainingMs(
+                backupThrottleDir,
+                fpA,
+                nowWallMs = t0Wall + 1_000_000L,
+                nowMonoMs = t0Mono + 1_000_000L,
+                currentBootCount = boot7,
+            )
+            // 解锁成功后清除并重写合法 MAC，冷却归零
+            BackupPassphraseThrottleStore.clearOnSuccess(backupThrottleDir, fpA)
+            BackupPassphraseThrottleStore.clearInMemoryForTestsOnly()
+            val remAfterSuccess = BackupPassphraseThrottleStore.checkCooldownRemainingMs(
+                backupThrottleDir,
+                fpA,
+                nowWallMs = t0Wall + 1_000_100L,
+                nowMonoMs = t0Mono + 1_000_100L,
+                currentBootCount = boot7,
+            )
+            assertTrue(
+                "R1-S-17 BackupPassphraseThrottleStore persists cooldown across session reopen/app restart, blocks clock rollback, fails closed on disk tamper, and clears on unlock success",
+                fpA.length == 64 &&
+                    fpB.length == 64 &&
+                    fpA != fpB &&
+                    bFail1 == 0L &&
+                    bFail2 == 0L &&
+                    bFail3 == 0L &&
+                    bFail4 == 2_000L &&
+                    remAfterReopen in 1_000L..2_000L &&
+                    bFail5 == 4_000L &&
+                    remSameBootRollback >= 3_500L &&
+                    remRebootRollback >= 4_000L &&
+                    remOtherFile == 0L &&
+                    remAfterTamper >= 10_000L &&
+                    remAfterSuccess == 0L,
+                "fails=($bFail1,$bFail2,$bFail3,$bFail4,$bFail5), reopen=$remAfterReopen, sameBootRb=$remSameBootRollback, rebootRb=$remRebootRollback, other=$remOtherFile, tamper=$remAfterTamper, afterOk=$remAfterSuccess",
+            )
+
+            // 10.2 WaxPassphraseThrottleStore 同构全闭环红队校验
+            val waxThrottleDir = File(sandboxDir, "r1_s17_wax_throttle").apply { mkdirs() }
+            val waxHeaderA = WaxEnvelopeCrypto.EnvelopeHeaderInfo(
+                salt = ByteArray(16) { (it + 3).toByte() },
+                baseNonce = ByteArray(12) { (it + 13).toByte() },
+                keyCheckCiphertext = ByteArray(32) { (it + 23).toByte() },
+            )
+            val waxHeaderB = WaxEnvelopeCrypto.EnvelopeHeaderInfo(
+                salt = ByteArray(16) { (it + 93).toByte() },
+                baseNonce = ByteArray(12) { (it + 103).toByte() },
+                keyCheckCiphertext = ByteArray(32) { (it + 113).toByte() },
+            )
+            val waxFpA = WaxPassphraseThrottleStore.computeHeaderFingerprint(waxHeaderA)
+            val waxFpB = WaxPassphraseThrottleStore.computeHeaderFingerprint(waxHeaderB)
+            WaxPassphraseThrottleStore.clearInMemoryForTestsOnly()
+
+            val wFail1 = WaxPassphraseThrottleStore.recordFailure(waxThrottleDir, waxFpA, t0Wall, t0Mono, boot7)
+            val wFail2 = WaxPassphraseThrottleStore.recordFailure(waxThrottleDir, waxFpA, t0Wall + 100L, t0Mono + 100L, boot7)
+            val wFail3 = WaxPassphraseThrottleStore.recordFailure(waxThrottleDir, waxFpA, t0Wall + 200L, t0Mono + 200L, boot7)
+            val wFail4 = WaxPassphraseThrottleStore.recordFailure(waxThrottleDir, waxFpA, t0Wall + 300L, t0Mono + 300L, boot7)
+            WaxPassphraseThrottleStore.clearInMemoryForTestsOnly()
+            val waxRemReopen = WaxPassphraseThrottleStore.checkCooldownRemainingMs(
+                waxThrottleDir,
+                waxFpA,
+                nowWallMs = t0Wall + 600L,
+                nowMonoMs = t0Mono + 600L,
+                currentBootCount = boot7,
+            )
+            val wFail5 = WaxPassphraseThrottleStore.recordFailure(waxThrottleDir, waxFpA, t0Wall + 2_500L, t0Mono + 2_500L, boot7)
+            WaxPassphraseThrottleStore.clearInMemoryForTestsOnly()
+            val waxRemRollback = WaxPassphraseThrottleStore.checkCooldownRemainingMs(
+                waxThrottleDir,
+                waxFpA,
+                nowWallMs = t0Wall - 120_000L,
+                nowMonoMs = t0Mono + 2_600L,
+                currentBootCount = boot7,
+            )
+            val waxStoreFile = File(waxThrottleDir, ".withyou_wax_passphrase_throttle_v1.dat")
+            val waxBytes = waxStoreFile.readBytes()
+            waxBytes[waxBytes.lastIndex - 2] = (waxBytes[waxBytes.lastIndex - 2].toInt() xor 0x01).toByte()
+            waxStoreFile.writeBytes(waxBytes)
+            WaxPassphraseThrottleStore.clearInMemoryForTestsOnly()
+            val waxRemTamper = WaxPassphraseThrottleStore.checkCooldownRemainingMs(
+                waxThrottleDir,
+                waxFpA,
+                nowWallMs = t0Wall + 1_000_000L,
+                nowMonoMs = t0Mono + 1_000_000L,
+                currentBootCount = boot7,
+            )
+            WaxPassphraseThrottleStore.clearOnSuccess(waxThrottleDir, waxFpA)
+            WaxPassphraseThrottleStore.clearInMemoryForTestsOnly()
+            val waxRemAfterSuccess = WaxPassphraseThrottleStore.checkCooldownRemainingMs(
+                waxThrottleDir,
+                waxFpA,
+                nowWallMs = t0Wall + 1_000_200L,
+                nowMonoMs = t0Mono + 1_000_200L,
+                currentBootCount = boot7,
+            )
+            assertTrue(
+                "R1-S-17 WaxPassphraseThrottleStore persists cooldown by envelope header fingerprint, blocks reopen & rollback bypass, fails closed on tamper & clears on success",
+                waxFpA.length == 64 &&
+                    waxFpB.length == 64 &&
+                    waxFpA != waxFpB &&
+                    wFail1 == 0L &&
+                    wFail2 == 0L &&
+                    wFail3 == 0L &&
+                    wFail4 == 2_000L &&
+                    waxRemReopen in 1_000L..2_000L &&
+                    wFail5 == 4_000L &&
+                    waxRemRollback >= 3_900L &&
+                    waxRemTamper >= 10_000L &&
+                    waxRemAfterSuccess == 0L,
+                "fails=($wFail1,$wFail2,$wFail3,$wFail4,$wFail5), reopen=$waxRemReopen, rb=$waxRemRollback, tamper=$waxRemTamper, afterOk=$waxRemAfterSuccess",
+            )
+
+            // 10.3 R2-NS-02: 显式签名后端头（V1|ks / V1|fb）、旧 V1 头兼容、Keystore 瞬态异常不误判篡改、真篡改 10s 惩罚落盘自愈消灭 Permanent DoS
+            val healDir = File(sandboxDir, "r2_ns02_self_heal").apply { mkdirs() }
+            val healWall0 = 1_770_005_000_000L
+            val healMono0 = 900_000L
+            val boot9 = 9
+            // 1) Backup & Wax 均写入显式 V1|fb 头，篡改 1 字节触发 10s 惩罚并重写合法记录，4s 后倒计时推进，10s 后归零自愈
+            BackupPassphraseThrottleStore.clearInMemoryForTestsOnly()
+            BackupPassphraseThrottleStore.recordFailure(healDir, fpA, healWall0, healMono0, boot9)
+            val bFile = File(healDir, ".withyou_backup_passphrase_throttle_v1.dat")
+            val bInitialHeader = bFile.readLines(StandardCharsets.UTF_8).firstOrNull().orEmpty()
+            val bCorrupted = bFile.readBytes().also { it[it.lastIndex - 3] = (it[it.lastIndex - 3].toInt() xor 0xFF).toByte() }
+            bFile.writeBytes(bCorrupted)
+            BackupPassphraseThrottleStore.clearInMemoryForTestsOnly()
+            val bTamperT0 = BackupPassphraseThrottleStore.checkCooldownRemainingMs(healDir, fpA, healWall0 + 1_000L, healMono0 + 1_000L, boot9)
+            BackupPassphraseThrottleStore.clearInMemoryForTestsOnly()
+            val bTamperT4 = BackupPassphraseThrottleStore.checkCooldownRemainingMs(healDir, fpA, healWall0 + 5_000L, healMono0 + 5_000L, boot9)
+            BackupPassphraseThrottleStore.clearInMemoryForTestsOnly()
+            val bTamperT11 = BackupPassphraseThrottleStore.checkCooldownRemainingMs(healDir, fpA, healWall0 + 12_000L, healMono0 + 12_000L, boot9)
+
+            WaxPassphraseThrottleStore.clearInMemoryForTestsOnly()
+            WaxPassphraseThrottleStore.recordFailure(healDir, waxFpA, healWall0, healMono0, boot9)
+            val wFile = File(healDir, ".withyou_wax_passphrase_throttle_v1.dat")
+            val wInitialHeader = wFile.readLines(StandardCharsets.UTF_8).firstOrNull().orEmpty()
+            wFile.writeText("CORRUPT_TRUNCATED_BY_POWER_LOSS", StandardCharsets.UTF_8)
+            WaxPassphraseThrottleStore.clearInMemoryForTestsOnly()
+            val wTamperT0 = WaxPassphraseThrottleStore.checkCooldownRemainingMs(healDir, waxFpA, healWall0 + 1_000L, healMono0 + 1_000L, boot9)
+            WaxPassphraseThrottleStore.clearInMemoryForTestsOnly()
+            val wTamperT4 = WaxPassphraseThrottleStore.checkCooldownRemainingMs(healDir, waxFpA, healWall0 + 5_000L, healMono0 + 5_000L, boot9)
+            WaxPassphraseThrottleStore.clearInMemoryForTestsOnly()
+            val wTamperT11 = WaxPassphraseThrottleStore.checkCooldownRemainingMs(healDir, waxFpA, healWall0 + 12_000L, healMono0 + 12_000L, boot9)
+
+            // 2) 模拟 Keystore 后端 V1|ks：Keystore 瞬态不可用不切 fallback 误判篡改、不覆盖 V1|ks 原文件；恢复后验签通过；别名永久丢失才触发 10s 惩罚并自愈
+            val ksDir = File(sandboxDir, "r2_ns02_ks_transient").apply { mkdirs() }
+            val mockKsKey = javax.crypto.spec.SecretKeySpec(ByteArray(32) { (it * 7 + 3).toByte() }, "HmacSHA256")
+            var ksHeaderWritten = ""
+            var ksTransientRemNoCooldown = -1L
+            var ksHeaderAfterTransient = ""
+            var ksTransientRemActiveCooldown = -1L
+            var ksRecoveredRem = -1L
+            var ksMissingT0 = -1L
+            var ksMissingT11 = -1L
+            try {
+                BackupPassphraseThrottleStore.keystoreLookupHookForTests = {
+                    BackupPassphraseThrottleStore.KeystoreKeyLookup(
+                        BackupPassphraseThrottleStore.KeystoreLookupStatus.AVAILABLE,
+                        mockKsKey,
+                    )
+                }
+                BackupPassphraseThrottleStore.clearInMemoryForTestsOnly()
+                // 失败 1 次（无冷却），签发 V1|ks
+                BackupPassphraseThrottleStore.recordFailure(ksDir, fpA, healWall0, healMono0, boot9)
+                val ksFile = File(ksDir, ".withyou_backup_passphrase_throttle_v1.dat")
+                ksHeaderWritten = ksFile.readLines(StandardCharsets.UTF_8).firstOrNull().orEmpty()
+                // 模拟 AndroidKeyStore 瞬态 Binder/TEE 异常：绝不切 fallback 误判篡改导致 10s 锁死
+                BackupPassphraseThrottleStore.keystoreLookupHookForTests = {
+                    BackupPassphraseThrottleStore.KeystoreKeyLookup(
+                        BackupPassphraseThrottleStore.KeystoreLookupStatus.TRANSIENT_UNAVAILABLE,
+                        null,
+                    )
+                }
+                BackupPassphraseThrottleStore.clearInMemoryForTestsOnly()
+                ksTransientRemNoCooldown = BackupPassphraseThrottleStore.checkCooldownRemainingMs(ksDir, fpA, healWall0 + 500L, healMono0 + 500L, boot9)
+                ksHeaderAfterTransient = ksFile.readLines(StandardCharsets.UTF_8).firstOrNull().orEmpty()
+                // 恢复 Keystore，累计至 4 次失败触发 2000ms 冷却，再遇瞬态异常仍保留真实冷却（不放行、不放大成 10s 篡改死锁）
+                BackupPassphraseThrottleStore.keystoreLookupHookForTests = {
+                    BackupPassphraseThrottleStore.KeystoreKeyLookup(
+                        BackupPassphraseThrottleStore.KeystoreLookupStatus.AVAILABLE,
+                        mockKsKey,
+                    )
+                }
+                BackupPassphraseThrottleStore.recordFailure(ksDir, fpA, healWall0 + 600L, healMono0 + 600L, boot9)
+                BackupPassphraseThrottleStore.recordFailure(ksDir, fpA, healWall0 + 700L, healMono0 + 700L, boot9)
+                BackupPassphraseThrottleStore.recordFailure(ksDir, fpA, healWall0 + 800L, healMono0 + 800L, boot9)
+                BackupPassphraseThrottleStore.keystoreLookupHookForTests = {
+                    BackupPassphraseThrottleStore.KeystoreKeyLookup(
+                        BackupPassphraseThrottleStore.KeystoreLookupStatus.TRANSIENT_UNAVAILABLE,
+                        null,
+                    )
+                }
+                BackupPassphraseThrottleStore.clearInMemoryForTestsOnly()
+                ksTransientRemActiveCooldown = BackupPassphraseThrottleStore.checkCooldownRemainingMs(ksDir, fpA, healWall0 + 1_300L, healMono0 + 1_300L, boot9)
+                BackupPassphraseThrottleStore.keystoreLookupHookForTests = {
+                    BackupPassphraseThrottleStore.KeystoreKeyLookup(
+                        BackupPassphraseThrottleStore.KeystoreLookupStatus.AVAILABLE,
+                        mockKsKey,
+                    )
+                }
+                BackupPassphraseThrottleStore.clearInMemoryForTestsOnly()
+                ksRecoveredRem = BackupPassphraseThrottleStore.checkCooldownRemainingMs(ksDir, fpA, healWall0 + 1_500L, healMono0 + 1_500L, boot9)
+                // 模拟系统重置后 Keystore 别名永久丢失（KEY_MISSING）：触发 10s 惩罚并以可用后端重写自愈，10s 后归零
+                BackupPassphraseThrottleStore.keystoreLookupHookForTests = {
+                    BackupPassphraseThrottleStore.KeystoreKeyLookup(
+                        BackupPassphraseThrottleStore.KeystoreLookupStatus.KEY_MISSING,
+                        null,
+                    )
+                }
+                BackupPassphraseThrottleStore.clearInMemoryForTestsOnly()
+                ksMissingT0 = BackupPassphraseThrottleStore.checkCooldownRemainingMs(ksDir, fpA, healWall0 + 20_000L, healMono0 + 20_000L, boot9)
+                BackupPassphraseThrottleStore.clearInMemoryForTestsOnly()
+                ksMissingT11 = BackupPassphraseThrottleStore.checkCooldownRemainingMs(ksDir, fpA, healWall0 + 31_000L, healMono0 + 31_000L, boot9)
+            } finally {
+                BackupPassphraseThrottleStore.keystoreLookupHookForTests = null
+            }
+
+            // 3) 向下兼容旧 V1（无 ks/fb 标识）状态文件
+            val legacyV1Dir = File(sandboxDir, "r2_ns02_legacy_v1").apply { mkdirs() }
+            val legacySeed = ByteArray(32) { (it + 42).toByte() }
+            File(legacyV1Dir, ".withyou_backup_throttle_seed.bin").writeBytes(legacySeed)
+            val legacyBody = "V1\n$fpA|4|${healWall0 + 5_000L}|$healWall0|${healMono0 + 5_000L}|$boot9|5000\n"
+            val legacyMac = javax.crypto.Mac.getInstance("HmacSHA256").run {
+                init(javax.crypto.spec.SecretKeySpec(legacySeed, "HmacSHA256"))
+                doFinal(legacyBody.toByteArray(StandardCharsets.UTF_8)).joinToString("") { "%02x".format(it) }
+            }
+            File(legacyV1Dir, ".withyou_backup_passphrase_throttle_v1.dat").writeText("${legacyBody}MAC|$legacyMac\n", StandardCharsets.UTF_8)
+            BackupPassphraseThrottleStore.clearInMemoryForTestsOnly()
+            val legacyV1Rem = BackupPassphraseThrottleStore.checkCooldownRemainingMs(legacyV1Dir, fpA, healWall0 + 2_000L, healMono0 + 2_000L, boot9)
+
+            assertTrue(
+                "R2-NS-02 persists V1|ks & V1|fb backend headers, stays backward-compatible with legacy V1, avoids false tamper on transient Keystore error, and self-heals tamper penalty to 0ms after 10s",
+                bInitialHeader == "V1|fb" &&
+                    bTamperT0 == 10_000L &&
+                    bTamperT4 == 6_000L &&
+                    bTamperT11 == 0L &&
+                    wInitialHeader == "V1|fb" &&
+                    wTamperT0 == 10_000L &&
+                    wTamperT4 == 6_000L &&
+                    wTamperT11 == 0L &&
+                    ksHeaderWritten == "V1|ks" &&
+                    ksTransientRemNoCooldown == 0L &&
+                    ksHeaderAfterTransient == "V1|ks" &&
+                    ksTransientRemActiveCooldown in 1_000L..2_000L &&
+                    ksRecoveredRem in 1_000L..1_500L &&
+                    ksMissingT0 == 10_000L &&
+                    ksMissingT11 == 0L &&
+                    legacyV1Rem == 3_000L,
+                "b=($bInitialHeader,$bTamperT0,$bTamperT4,$bTamperT11), w=($wInitialHeader,$wTamperT0,$wTamperT4,$wTamperT11), ks=($ksHeaderWritten,$ksTransientRemNoCooldown,$ksHeaderAfterTransient,$ksTransientRemActiveCooldown,$ksRecoveredRem,$ksMissingT0,$ksMissingT11), legacy=$legacyV1Rem",
+            )
+        }
+
+        println("ALL $passed V11.7 CORE NATIVE TESTS PASSED")
     }
 }
 '@
@@ -1804,6 +2694,7 @@ object V11CoreNativeTest {
         $webDavSource,
         $channelSource,
         $extractedQrSpecKt,
+        $extractedThrottleStoresKt,
         $testKt
     ) + $stubFiles
 

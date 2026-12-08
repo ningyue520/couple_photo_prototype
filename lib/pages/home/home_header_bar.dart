@@ -368,19 +368,24 @@ class HomeMagazineHeader extends StatelessWidget {
         maxScaleFactor: 1.2,
         child: Padding(
           key: const Key('home_compact_landscape_header'),
-          padding: EdgeInsets.fromLTRB(hPad, 12.0, hPad, 0.0),
+          padding: EdgeInsets.fromLTRB(hPad, 8.0, hPad, 0.0),
           child: ConstrainedBox(
-            constraints: const BoxConstraints(minHeight: 40.0),
+            constraints: const BoxConstraints(minHeight: 44.0),
             child: Row(
+              mainAxisAlignment: MainAxisAlignment.spaceBetween,
               crossAxisAlignment: CrossAxisAlignment.center,
               children: <Widget>[
-                Expanded(
+                Flexible(
+                  flex: 5,
+                  fit: FlexFit.loose,
                   child: Row(
+                    mainAxisSize: MainAxisSize.min,
                     crossAxisAlignment: CrossAxisAlignment.center,
                     children: <Widget>[
                       Semantics(
                         header: true,
                         button: onHeaderTap != null,
+                        excludeSemantics: true,
                         label: '与你同框，轻点返回顶部',
                         child: GestureDetector(
                           behavior: HitTestBehavior.opaque,
@@ -414,21 +419,29 @@ class HomeMagazineHeader extends StatelessWidget {
                         ),
                       ),
                       const SizedBox(width: 12),
-                      Text(
-                        '$albumCount 本 · $totalPhotoCount 帧',
-                        maxLines: 1,
-                        softWrap: false,
-                        style: ThemeTypography.monoMetaStyle(
-                          fontSize: 11.8,
-                          letterSpacing: 0.22,
-                          fontWeight: FontWeight.w500,
-                          color: theme.textSecondary,
+                      Flexible(
+                        flex: 2,
+                        fit: FlexFit.loose,
+                        child: Text(
+                          '$albumCount 本 · $totalPhotoCount 帧',
+                          maxLines: 1,
+                          softWrap: false,
+                          overflow: TextOverflow.ellipsis,
+                          style: ThemeTypography.monoMetaStyle(
+                            fontSize: 11.8,
+                            letterSpacing: 0.22,
+                            fontWeight: FontWeight.w500,
+                            color: theme.textSecondary,
+                          ),
                         ),
                       ),
                       const SizedBox(width: 10),
                       Flexible(
+                        flex: 3,
+                        fit: FlexFit.loose,
                         child: Semantics(
                           button: true,
+                          excludeSemantics: true,
                           label: togetherDays != null
                               ? '$coupleLabel，相伴 $togetherDays 天，点按编辑纪念档案'
                               : '$coupleLabel，点按编辑纪念档案',
@@ -437,7 +450,7 @@ class HomeMagazineHeader extends StatelessWidget {
                             borderRadius: actionRadius,
                             rippleColor: theme.accent,
                             child: ConstrainedBox(
-                              constraints: const BoxConstraints(minHeight: 40.0),
+                              constraints: const BoxConstraints(minHeight: 44.0),
                               child: Align(
                                 alignment: Alignment.centerLeft,
                                 widthFactor: 1.0,
@@ -509,16 +522,20 @@ class HomeMagazineHeader extends StatelessWidget {
                 ),
                 if (couplePresenceSlot != null) ...<Widget>[
                   const SizedBox(width: 12),
-                  ConstrainedBox(
-                    key: const Key('home_header_couple_presence_right_slot'),
-                    constraints: const BoxConstraints(
-                      minHeight: 36.0,
-                      maxHeight: 40.0,
-                    ),
-                    child: Align(
-                      alignment: Alignment.centerRight,
-                      widthFactor: 1.0,
-                      child: couplePresenceSlot!,
+                  Flexible(
+                    flex: 3,
+                    fit: FlexFit.loose,
+                    child: ConstrainedBox(
+                      key: const Key('home_header_couple_presence_right_slot'),
+                      constraints: const BoxConstraints(
+                        minHeight: 36.0,
+                        maxHeight: 40.0,
+                      ),
+                      child: Align(
+                        alignment: Alignment.centerRight,
+                        widthFactor: 1.0,
+                        child: couplePresenceSlot!,
+                      ),
                     ),
                   ),
                 ],
@@ -554,6 +571,7 @@ class _HeaderCapsuleAction extends StatelessWidget {
   Widget build(BuildContext context) {
     return Semantics(
       button: true,
+      excludeSemantics: true,
       label: semanticLabel,
       child: SpringPressable(
         key: buttonKey,
@@ -561,7 +579,7 @@ class _HeaderCapsuleAction extends StatelessWidget {
         borderRadius: actionRadius,
         rippleColor: theme.accent,
         child: ConstrainedBox(
-          constraints: const BoxConstraints(minWidth: 40, minHeight: 40),
+          constraints: const BoxConstraints(minWidth: 44, minHeight: 44),
           child: Center(
             widthFactor: 1.0,
             heightFactor: 1.0,
@@ -651,6 +669,9 @@ class _HomeCategoryTabBarState extends State<HomeCategoryTabBar> {
     final double hPad = windowSpec.isTabletDevice
         ? windowSpec.horizontalPadding
         : 20.0;
+    final EdgeInsets mediaPad = MediaQuery.paddingOf(context);
+    final double safeLeft = windowSpec.useLeftNavRail ? 0.0 : mediaPad.left;
+    final double safeRight = mediaPad.right;
 
     final Widget tabList = SizedBox(
       height: barHeight,
@@ -658,7 +679,10 @@ class _HomeCategoryTabBarState extends State<HomeCategoryTabBar> {
         key: const PageStorageKey<String>('home_category_tab_bar_scroll'),
         scrollDirection: Axis.horizontal,
         physics: const BouncingScrollPhysics(),
-        padding: EdgeInsets.symmetric(horizontal: hPad),
+        padding: EdgeInsets.only(
+          left: hPad + safeLeft,
+          right: hPad + safeRight,
+        ),
         children: <Widget>[
           for (int i = 0; i < widget.tabs.length; i++)
             _CategoryTabItem(
@@ -679,6 +703,7 @@ class _HomeCategoryTabBarState extends State<HomeCategoryTabBar> {
             ),
           Semantics(
             button: true,
+            excludeSemantics: true,
             label: '管理分类',
             child: SpringPressable(
               key: const Key('category_manage_btn'),

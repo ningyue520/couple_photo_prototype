@@ -1,4 +1,5 @@
 import 'dart:async';
+import 'dart:math' as math;
 
 import 'package:material_ui/material_ui.dart';
 
@@ -10,6 +11,7 @@ import '../theme/app_motion.dart';
 import '../theme/app_theme.dart';
 import '../theme/theme_typography.dart';
 import 'gallery_modal_sheet.dart';
+import 'glass_toast.dart';
 import 'optical_surface_card.dart';
 import 'spring_pressable.dart';
 
@@ -190,6 +192,7 @@ Future<void> showViewerExifDarkroomSheet(
     theme: theme,
     sheetKey: const Key('viewer_exif_darkroom_sheet'),
     maxHeightFactor: 0.86,
+    showFloatingClose: false,
     contentPadding: const EdgeInsets.fromLTRB(16, 0, 16, 14),
     builder: (sheetCtx) {
       return ViewerExifDarkroomSheet(
@@ -201,18 +204,21 @@ Future<void> showViewerExifDarkroomSheet(
         embeddedInModalShell: true,
         onCalibrateTakenAt: onCalibrateTakenAt,
         onColorSwatchTap: (swatch) {
+          if (ModalRoute.of(sheetCtx)?.isCurrent != true) return;
           Navigator.of(sheetCtx).pop();
           onColorSwatchTap?.call(swatch);
         },
         onOpenAlbumTap: onOpenAlbumTap == null
             ? null
             : () {
+                if (ModalRoute.of(sheetCtx)?.isCurrent != true) return;
                 Navigator.of(sheetCtx).pop();
                 onOpenAlbumTap();
               },
         onFlipToPostcardTap: onFlipToPostcardTap == null
             ? null
             : () {
+                if (ModalRoute.of(sheetCtx)?.isCurrent != true) return;
                 Navigator.of(sheetCtx).pop();
                 onFlipToPostcardTap();
               },
@@ -271,13 +277,26 @@ class _ViewerExifDarkroomSheetState extends State<ViewerExifDarkroomSheet> {
     _syncTimeFieldsFromPhoto(widget.entry.photo);
   }
 
+  static final DateTime _minCalendarDate = DateTime(1990, 1, 1);
+  static final DateTime _maxCalendarDate = DateTime(2100, 12, 31);
+
+  static DateTime _clampCalendarDate(DateTime dt) {
+    if (dt.isBefore(_minCalendarDate)) return _minCalendarDate;
+    if (dt.isAfter(_maxCalendarDate)) return _maxCalendarDate;
+    return dt;
+  }
+
   @override
   void didUpdateWidget(covariant ViewerExifDarkroomSheet oldWidget) {
     super.didUpdateWidget(oldWidget);
-    if (oldWidget.entry.photo.id != widget.entry.photo.id ||
-        oldWidget.entry.photo.effectiveTakenAtMs !=
-            widget.entry.photo.effectiveTakenAtMs) {
-      _syncTimeFieldsFromPhoto(widget.entry.photo);
+    final PhotoItem oldPhoto = oldWidget.entry.photo;
+    final PhotoItem nextPhoto = widget.entry.photo;
+    if (oldPhoto.id != nextPhoto.id ||
+        oldPhoto.effectiveTakenAtMs != nextPhoto.effectiveTakenAtMs ||
+        oldPhoto.dateLabel != nextPhoto.dateLabel ||
+        oldPhoto.timeLabel != nextPhoto.timeLabel ||
+        oldPhoto.takenTimeSource != nextPhoto.takenTimeSource) {
+      _syncTimeFieldsFromPhoto(nextPhoto);
     }
   }
 
@@ -306,10 +325,13 @@ class _ViewerExifDarkroomSheetState extends State<ViewerExifDarkroomSheet> {
     final tParts = timeLabel.split(':');
     final int hh = tParts.isNotEmpty ? (int.tryParse(tParts[0]) ?? 12) : 12;
     final int mm = tParts.length > 1 ? (int.tryParse(tParts[1]) ?? 0) : 0;
+    final int safeYear = y.clamp(1990, 2100);
+    final int safeMonth = m.clamp(1, 12);
+    final int maxDayInMonth = DateTime(safeYear, safeMonth + 1, 0).day;
     return DateTime(
-      y.clamp(1990, 2100),
-      m.clamp(1, 12),
-      d.clamp(1, 28),
+      safeYear,
+      safeMonth,
+      d.clamp(1, maxDayInMonth),
       hh.clamp(0, 23),
       mm.clamp(0, 59),
     );
@@ -325,41 +347,58 @@ class _ViewerExifDarkroomSheetState extends State<ViewerExifDarkroomSheet> {
       '${dt.minute.toString().padLeft(2, '0')}';
 
   Future<void> _handleCalibrateTime() async {
-    if (_calibrating || widget.onCalibrateTakenAt == null) return;
+    final onCalibrate = widget.onCalibrateTakenAt;
+    if (_calibrating || onCalibrate == null) return;
+    final String targetPhotoId = widget.entry.photo.id;
+    final DateTime initialDateTime = _displayedDateTime;
+    final DateTime clampedInitialDate = _clampCalendarDate(initialDateTime);
     V3HapticsBridge.trigger('light_tap');
-    final DateTime? pickedDate = await showDatePicker(
-      context: context,
-      initialDate: _displayedDateTime,
-      firstDate: DateTime(1990, 1, 1),
-      lastDate: DateTime(2100, 12, 31),
-      confirmText: '下一步',
-      cancelText: '取消',
-    );
-    if (!mounted || pickedDate == null) return;
-    final TimeOfDay? pickedTime = await showTimePicker(
-      context: context,
-      initialTime: TimeOfDay.fromDateTime(_displayedDateTime),
-      confirmText: '校准保存',
-      cancelText: '跳过时间',
-    );
-    if (!mounted) return;
-    final DateTime nextDt = DateTime(
-      pickedDate.year,
-      pickedDate.month,
-      pickedDate.day,
-      pickedTime?.hour ?? _displayedDateTime.hour,
-      pickedTime?.minute ?? _displayedDateTime.minute,
-    );
     setState(() => _calibrating = true);
     try {
-      await widget.onCalibrateTakenAt!(nextDt);
-      if (!mounted) return;
+      final DateTime? pickedDate = await showDatePicker(
+        context: context,
+        initialDate: clampedInitialDate,
+        firstDate: _minCalendarDate,
+        lastDate: _maxCalendarDate,
+        confirmText: '下一步',
+        cancelText: '取消',
+      );
+      if (!mounted ||
+          pickedDate == null ||
+          widget.entry.photo.id != targetPhotoId) {
+        return;
+      }
+      final TimeOfDay? pickedTime = await showTimePicker(
+        context: context,
+        initialTime: TimeOfDay.fromDateTime(initialDateTime),
+        confirmText: '校准保存',
+        cancelText: '跳过时间',
+      );
+      if (!mounted || widget.entry.photo.id != targetPhotoId) return;
+      final DateTime nextDt = DateTime(
+        pickedDate.year,
+        pickedDate.month,
+        pickedDate.day,
+        pickedTime?.hour ?? initialDateTime.hour,
+        pickedTime?.minute ?? initialDateTime.minute,
+      );
+      await onCalibrate(nextDt);
+      if (!mounted || widget.entry.photo.id != targetPhotoId) return;
       setState(() {
         _displayedDateTime = nextDt;
         _displayedDateLabel = _formatDate(nextDt);
         _displayedTimeLabel = _formatTime(nextDt);
         _displayedTimeSource = 'manual';
       });
+    } catch (_) {
+      if (mounted) {
+        GlassToast.show(
+          context,
+          '校准拍摄时间失败，请稍后重试',
+          theme: widget.theme,
+          icon: Icons.error_outline_rounded,
+        );
+      }
     } finally {
       if (mounted) {
         setState(() => _calibrating = false);
@@ -447,14 +486,21 @@ class _ViewerExifDarkroomSheetState extends State<ViewerExifDarkroomSheet> {
     final theme = widget.theme;
     final photo = widget.entry.photo;
     final album = widget.entry.album;
-    final media = MediaQuery.of(context);
-    final bool compact = media.size.width <= 350;
+    final Size screenSize = MediaQuery.sizeOf(context);
+    final double bottomPadding = MediaQuery.paddingOf(context).bottom;
+    final bool compact = screenSize.width <= 350;
     final bool spreadEmbedded = widget.embeddedSpreadMode;
     final bool hideDragHandle = widget.embeddedInModalShell || spreadEmbedded;
     final Color blockSurface = spreadEmbedded
         ? theme.surfaceSecondary.withValues(alpha: theme.isLight ? 0.68 : 0.72)
         : theme.cardSurfaceBg;
-    final double maxH = (media.size.height * 0.84).clamp(320.0, 680.0);
+    final double availableH = math.max(
+      180.0,
+      screenSize.height - bottomPadding - 24.0,
+    );
+    final double upperH = math.min(680.0, availableH);
+    final double lowerH = math.min(320.0, upperH);
+    final double maxH = (screenSize.height * 0.84).clamp(lowerH, upperH);
     final List<DarkroomColorSwatch> swatches =
         DarkroomPaletteHelper.extractFiveSwatches(photo);
 
@@ -466,7 +512,7 @@ class _ViewerExifDarkroomSheetState extends State<ViewerExifDarkroomSheet> {
     final Widget scrollContent = SingleChildScrollView(
       physics: const BouncingScrollPhysics(),
       padding: spreadEmbedded
-          ? EdgeInsets.fromLTRB(18, 12, 18, media.padding.bottom + 24)
+          ? EdgeInsets.fromLTRB(18, 12, 18, bottomPadding + 24)
           : EdgeInsets.zero,
       child: Column(
         mainAxisSize: MainAxisSize.min,
@@ -588,7 +634,9 @@ class _ViewerExifDarkroomSheetState extends State<ViewerExifDarkroomSheet> {
                       const SizedBox(width: 8),
                       Semantics(
                         button: true,
-                        label: '校准拍摄时间',
+                        enabled: !_calibrating,
+                        excludeSemantics: true,
+                        label: _calibrating ? '正在校准拍摄时间' : '校准拍摄时间',
                         child: SpringPressable(
                           key: const Key('darkroom_calibrate_time_btn'),
                           onTap: _calibrating
@@ -597,33 +645,39 @@ class _ViewerExifDarkroomSheetState extends State<ViewerExifDarkroomSheet> {
                           borderRadius: 999,
                           rippleColor: theme.accent,
                           child: ConstrainedBox(
-                            constraints: const BoxConstraints(minHeight: 32),
-                            child: Container(
-                              alignment: Alignment.center,
-                              padding: const EdgeInsets.symmetric(
-                                horizontal: 10,
-                                vertical: 5,
-                              ),
-                              decoration: BoxDecoration(
-                                borderRadius: BorderRadius.circular(999),
-                                color: theme.accent.withValues(
-                                  alpha: theme.isLight ? 0.12 : 0.22,
+                            constraints: const BoxConstraints(
+                              minWidth: 44,
+                              minHeight: 44,
+                            ),
+                            child: Center(
+                              widthFactor: 1.0,
+                              child: Container(
+                                alignment: Alignment.center,
+                                padding: const EdgeInsets.symmetric(
+                                  horizontal: 10,
+                                  vertical: 6,
                                 ),
-                                border: Border.all(
-                                  color: theme.accent.withValues(alpha: 0.35),
-                                  width: 0.65,
+                                decoration: BoxDecoration(
+                                  borderRadius: BorderRadius.circular(999),
+                                  color: theme.accent.withValues(
+                                    alpha: theme.isLight ? 0.12 : 0.22,
+                                  ),
+                                  border: Border.all(
+                                    color: theme.accent.withValues(alpha: 0.35),
+                                    width: 0.65,
+                                  ),
                                 ),
-                              ),
-                              child: Text(
-                                _calibrating
-                                    ? '保存中…'
-                                    : (narrowTimeBar ? '校准' : '校准时间'),
-                                maxLines: 1,
-                                softWrap: false,
-                                style: ThemeTypography.metaStyle(
-                                  color: theme.accent,
-                                  fontSize: 11.2,
-                                  fontWeight: FontWeight.w600,
+                                child: Text(
+                                  _calibrating
+                                      ? '保存中…'
+                                      : (narrowTimeBar ? '校准' : '校准时间'),
+                                  maxLines: 1,
+                                  softWrap: false,
+                                  style: ThemeTypography.metaStyle(
+                                    color: theme.accent,
+                                    fontSize: 11.2,
+                                    fontWeight: FontWeight.w600,
+                                  ),
                                 ),
                               ),
                             ),
@@ -742,57 +796,76 @@ class _ViewerExifDarkroomSheetState extends State<ViewerExifDarkroomSheet> {
               Flexible(
                 child: Semantics(
                   button: widget.onOpenAlbumTap != null,
-                  label: '所属相册：${album.title}',
+                  enabled: widget.onOpenAlbumTap != null,
+                  excludeSemantics: true,
+                  label: album.category.trim().isNotEmpty
+                      ? '所属相册：${album.title}，分类 ${album.category.trim()}'
+                      : '所属相册：${album.title}',
                   child: GestureDetector(
                     key: const Key('darkroom_album_chip'),
+                    behavior: HitTestBehavior.opaque,
                     onTap: widget.onOpenAlbumTap,
-                    child: Container(
-                      padding: const EdgeInsets.symmetric(
-                        horizontal: 11,
-                        vertical: 7,
+                    child: ConstrainedBox(
+                      constraints: const BoxConstraints(
+                        minWidth: 44,
+                        minHeight: 44,
                       ),
-                      decoration: BoxDecoration(
-                        borderRadius: BorderRadius.circular(999),
-                        color: blockSurface,
-                        border: Border.all(
-                          color: theme.cardBorderColor,
-                          width: theme.cardBorderWidth,
+                      child: Align(
+                        alignment: Alignment.centerLeft,
+                        widthFactor: 1.0,
+                        child: Container(
+                          padding: const EdgeInsets.symmetric(
+                            horizontal: 11,
+                            vertical: 7,
+                          ),
+                          decoration: BoxDecoration(
+                            borderRadius: BorderRadius.circular(999),
+                            color: blockSurface,
+                            border: Border.all(
+                              color: theme.cardBorderColor,
+                              width: theme.cardBorderWidth,
+                            ),
+                          ),
+                          child: Row(
+                            mainAxisSize: MainAxisSize.min,
+                            children: <Widget>[
+                              Icon(
+                                Icons.photo_album_outlined,
+                                size: 14,
+                                color: theme.accent,
+                              ),
+                              const SizedBox(width: 6),
+                              Flexible(
+                                flex: 3,
+                                child: Text(
+                                  album.title,
+                                  maxLines: 1,
+                                  overflow: TextOverflow.ellipsis,
+                                  style: ThemeTypography.metaStyle(
+                                    color: theme.textPrimary,
+                                    fontSize: 12,
+                                    fontWeight: FontWeight.w500,
+                                  ),
+                                ),
+                              ),
+                              if (album.category.trim().isNotEmpty) ...<Widget>[
+                                const SizedBox(width: 5),
+                                Flexible(
+                                  flex: 2,
+                                  child: Text(
+                                    '· ${album.category.trim()}',
+                                    maxLines: 1,
+                                    overflow: TextOverflow.ellipsis,
+                                    style: ThemeTypography.metaStyle(
+                                      color: theme.textSecondary,
+                                      fontSize: 11,
+                                    ),
+                                  ),
+                                ),
+                              ],
+                            ],
+                          ),
                         ),
-                      ),
-                      child: Row(
-                        mainAxisSize: MainAxisSize.min,
-                        children: <Widget>[
-                          Icon(
-                            Icons.photo_album_outlined,
-                            size: 14,
-                            color: theme.accent,
-                          ),
-                          const SizedBox(width: 6),
-                          Flexible(
-                            child: Text(
-                              album.title,
-                              maxLines: 1,
-                              overflow: TextOverflow.ellipsis,
-                              style: ThemeTypography.metaStyle(
-                                color: theme.textPrimary,
-                                fontSize: 12,
-                                fontWeight: FontWeight.w500,
-                              ),
-                            ),
-                          ),
-                          if (album.category.trim().isNotEmpty) ...<Widget>[
-                            const SizedBox(width: 5),
-                            Text(
-                              '· ${album.category.trim()}',
-                              maxLines: 1,
-                              overflow: TextOverflow.ellipsis,
-                              style: ThemeTypography.metaStyle(
-                                color: theme.textSecondary,
-                                fontSize: 11,
-                              ),
-                            ),
-                          ],
-                        ],
                       ),
                     ),
                   ),
@@ -884,26 +957,41 @@ class _ViewerExifDarkroomSheetState extends State<ViewerExifDarkroomSheet> {
                   ),
                   if (widget.onFlipToPostcardTap != null) ...<Widget>[
                     const SizedBox(width: 8),
-                    SpringPressable(
-                      key: const Key('darkroom_flip_postcard_btn'),
-                      onTap: widget.onFlipToPostcardTap,
-                      borderRadius: 999,
-                      rippleColor: theme.accent,
-                      child: Container(
-                        padding: const EdgeInsets.symmetric(
-                          horizontal: 11,
-                          vertical: 7,
-                        ),
-                        decoration: BoxDecoration(
-                          borderRadius: BorderRadius.circular(999),
-                          color: theme.controlActiveBg,
-                        ),
-                        child: Text(
-                          '翻面',
-                          style: ThemeTypography.metaStyle(
-                            color: theme.controlActiveFg,
-                            fontSize: 11.5,
-                            fontWeight: FontWeight.w600,
+                    Semantics(
+                      button: true,
+                      enabled: true,
+                      excludeSemantics: true,
+                      label: '翻至明信片背面',
+                      child: SpringPressable(
+                        key: const Key('darkroom_flip_postcard_btn'),
+                        onTap: widget.onFlipToPostcardTap,
+                        borderRadius: 999,
+                        rippleColor: theme.accent,
+                        child: ConstrainedBox(
+                          constraints: const BoxConstraints(
+                            minWidth: 44,
+                            minHeight: 44,
+                          ),
+                          child: Center(
+                            widthFactor: 1.0,
+                            child: Container(
+                              padding: const EdgeInsets.symmetric(
+                                horizontal: 11,
+                                vertical: 7,
+                              ),
+                              decoration: BoxDecoration(
+                                borderRadius: BorderRadius.circular(999),
+                                color: theme.controlActiveBg,
+                              ),
+                              child: Text(
+                                '翻面',
+                                style: ThemeTypography.metaStyle(
+                                  color: theme.controlActiveFg,
+                                  fontSize: 11.5,
+                                  fontWeight: FontWeight.w600,
+                                ),
+                              ),
+                            ),
                           ),
                         ),
                       ),
@@ -942,7 +1030,7 @@ class _ViewerExifDarkroomSheetState extends State<ViewerExifDarkroomSheet> {
           compact ? 10 : 14,
           0,
           compact ? 10 : 14,
-          media.padding.bottom + 10,
+          bottomPadding + 10,
         ),
         child: ConstrainedBox(
           constraints: BoxConstraints(maxHeight: maxH, maxWidth: 540),

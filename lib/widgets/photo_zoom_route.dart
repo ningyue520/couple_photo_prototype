@@ -31,6 +31,10 @@ class PhotoZoomHandle {
   Rect? departureVisualRect;
   Offset? departureVelocity;
   double? activeAspectRatio;
+
+  /// 当前看图器实际生效的舞台内边距（平板旋转或开关对开 EXIF 侧栏时动态更新，
+  /// 彻底避免退场飞行仍沿用入场时固化的 `targetStageInsets` 导致起点错位瞬移）。
+  EdgeInsets? activeStageInsets;
 }
 
 /// 单图层源位动态视口裁切展开/归位看图路由（V11.2 120Hz 零 Reparenting 引擎）：
@@ -47,6 +51,7 @@ class PhotoZoomRoute extends PageRoute<void> {
     required this.hiddenPhotoIdNotifier,
     required this.pageBuilder,
     this.targetStageInsets = EdgeInsets.zero,
+    this.resolveStageInsets,
   });
 
   final PhotoZoomHandle handle;
@@ -58,6 +63,7 @@ class PhotoZoomRoute extends PageRoute<void> {
     ValueNotifier<bool> hideViewerPhotoNotifier,
   ) pageBuilder;
   final EdgeInsets targetStageInsets;
+  final EdgeInsets Function(Size screenSize)? resolveStageInsets;
 
   final ValueNotifier<bool> _hideViewerPhoto = ValueNotifier<bool>(true);
   bool _disposed = false;
@@ -285,14 +291,18 @@ class PhotoZoomRoute extends PageRoute<void> {
     double screenWidth,
     double dpr,
   ) {
-    final key = '${photo.id}::${photo.assetPath}::${screenWidth.round()}::$dpr';
+    final key =
+        '${photo.id}::${photo.assetPath}::${photo.sha256 ?? ''}::${screenWidth.round()}::$dpr';
     if (_cachedStillFlightKey == key && _cachedStillFlightProvider != null) {
       return _cachedStillFlightProvider!;
     }
-    final provider = PhotoImageProviders.stillFullScreen(
+    final provider = PhotoImageProviders.stillForTier(
       photo.assetPath,
+      tier: PhotoDecodeTier.viewerFit,
       logicalScreenWidth: screenWidth,
       devicePixelRatio: dpr,
+      isAnimated: true,
+      sha256: photo.sha256,
     );
     _cachedStillFlightKey = key;
     _cachedStillFlightProvider = provider;
@@ -403,11 +413,15 @@ class PhotoZoomRoute extends PageRoute<void> {
       aspectOverride: handle.activeAspectRatio,
     );
 
+    final EdgeInsets effectiveStageInsets =
+        handle.activeStageInsets ??
+        resolveStageInsets?.call(screenSize) ??
+        targetStageInsets;
     final Rect screenTargetRect = computeContainedPhotoRect(
       screenSize: screenSize,
       photo: handle.activePhoto,
       aspectOverride: photoAspect,
-      stageInsets: targetStageInsets,
+      stageInsets: effectiveStageInsets,
     );
 
     final Rect fallbackCenterRect =

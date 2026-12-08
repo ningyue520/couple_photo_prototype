@@ -418,6 +418,7 @@ class AlbumLibraryStore extends ChangeNotifier {
   bool _loadFailed = false;
   bool _storageFrozen = false;
   bool _nativeFreezeHeld = false;
+  String? _nativeFreezeLeaseId;
   bool _pendingWriteWhileFrozen = false;
   bool _disposed = false;
 
@@ -545,6 +546,11 @@ class AlbumLibraryStore extends ChangeNotifier {
   bool get viewerDoubleTapZooms => _prefs.viewerDoubleTapZooms;
   bool get privacyRecentsBlurEnabled => _prefs.privacyRecentsBlurEnabled;
   bool get vaultFaceDownLockEnabled => _prefs.vaultFaceDownLockEnabled;
+  String get clockFaceStyleId => _prefs.clockFaceStyleId;
+  bool get clockShowSeconds => _prefs.clockShowSeconds;
+  bool get clockAvoidFaceEnabled => _prefs.clockAvoidFaceEnabled;
+  int get clockSlideIntervalSeconds => _prefs.clockSlideIntervalSeconds;
+  String? get clockAlbumFilterId => _prefs.clockAlbumFilterId;
   String? get recentlyAddedAlbumId => _recentlyAddedAlbumId;
 
   /// 判断今天是否命中纪念日且当日尚未展示过开场仪式。
@@ -619,6 +625,51 @@ class AlbumLibraryStore extends ChangeNotifier {
     _scheduleWrite();
   }
 
+  void setClockFaceStyleId(String styleId) {
+    final normalized = LibraryThemePreferences.normalizeClockFaceStyleId(
+      styleId,
+    );
+    if (_prefs.clockFaceStyleId == normalized) return;
+    _prefs = _prefs.copyWith(clockFaceStyleId: normalized);
+    _notifyPreferencesChanged();
+    _scheduleWrite();
+  }
+
+  void setClockShowSeconds(bool enabled) {
+    if (_prefs.clockShowSeconds == enabled) return;
+    _prefs = _prefs.copyWith(clockShowSeconds: enabled);
+    _notifyPreferencesChanged();
+    _scheduleWrite();
+  }
+
+  void setClockAvoidFaceEnabled(bool enabled) {
+    if (_prefs.clockAvoidFaceEnabled == enabled) return;
+    _prefs = _prefs.copyWith(clockAvoidFaceEnabled: enabled);
+    _notifyPreferencesChanged();
+    _scheduleWrite();
+  }
+
+  void setClockSlideIntervalSeconds(int seconds) {
+    final normalized =
+        LibraryThemePreferences.normalizeClockSlideIntervalSeconds(seconds);
+    if (_prefs.clockSlideIntervalSeconds == normalized) return;
+    _prefs = _prefs.copyWith(clockSlideIntervalSeconds: normalized);
+    _notifyPreferencesChanged();
+    _scheduleWrite();
+  }
+
+  void setClockAlbumFilterId(String? filterId) {
+    final normalized = LibraryThemePreferences.normalizeClockAlbumFilterId(
+      filterId,
+    );
+    if (_prefs.clockAlbumFilterId == normalized) return;
+    _prefs = normalized == null
+        ? _prefs.copyWith(clearClockAlbumFilterId: true)
+        : _prefs.copyWith(clockAlbumFilterId: normalized);
+    _notifyPreferencesChanged();
+    _scheduleWrite();
+  }
+
   void clearPersistenceError() {
     if (!_disposed) {
       lastPersistenceErrorNotifier.value = null;
@@ -668,8 +719,11 @@ class AlbumLibraryStore extends ChangeNotifier {
   }
 
   /// 计算从纪念日起至今的相伴天数（含当天，至少 1 天）；若未设置或格式无效则返回 null。
-  int? get togetherDays {
-    return civilDayCount(_anniversaryDate, DateTime.now());
+  int? get togetherDays => togetherDaysOn(DateTime.now());
+
+  /// 计算截至指定日期 [now] 的相伴天数（含当天，至少 1 天），供全屏时钟跨午夜实时刷新。
+  int? togetherDaysOn(DateTime now) {
+    return civilDayCount(_anniversaryDate, now);
   }
 
   static int? civilDayCount(String date, DateTime now) =>
@@ -742,9 +796,18 @@ class AlbumLibraryStore extends ChangeNotifier {
 
   Future<void> _releaseNativeFreezeIfHeld() async {
     if (!_nativeFreezeHeld) return;
+    final leaseId = _nativeFreezeLeaseId;
     _nativeFreezeHeld = false;
+    _nativeFreezeLeaseId = null;
     try {
-      await _channel.invokeMethod<Object?>('exitStorageFreeze');
+      if (leaseId != null && leaseId.isNotEmpty) {
+        await _channel.invokeMethod<Object?>(
+          'exitStorageFreeze',
+          <String, Object?>{'leaseId': leaseId},
+        );
+      } else {
+        await _channel.invokeMethod<Object?>('exitStorageFreeze');
+      }
     } on MissingPluginException {
       // Safe no-op in pure Dart / test environments.
     } on PlatformException {
@@ -755,6 +818,7 @@ class AlbumLibraryStore extends ChangeNotifier {
   /// 同步恢复本地冻结标记、后台取色及待写快照调度（严禁在进入冻结 Future 内 await 自身造成死锁）。
   void _restoreLocalFreezeStateSync() {
     _nativeFreezeHeld = false;
+    _nativeFreezeLeaseId = null;
     if (!_storageFrozen) return;
     _storageFrozen = false;
     PhotoPaletteExtractor.setPaused(false);
@@ -811,8 +875,31 @@ class AlbumLibraryStore extends ChangeNotifier {
     }
     if (_nativeFreezeHeld) return;
     try {
-      final result = await _channel.invokeMethod<Object?>('enterStorageFreeze');
-      if (result == true) {
+      Object? result;
+      var fellBackToLegacy = false;
+      try {
+        result = await _channel.invokeMethod<Object?>(
+          'enterStorageFreezeLease',
+          const <String, Object?>{'reason': 'library_store_exclusive_freeze'},
+        );
+      } on MissingPluginException {
+        fellBackToLegacy = true;
+      }
+      if (fellBackToLegacy || result == null) {
+        result = await _channel.invokeMethod<Object?>('enterStorageFreeze');
+      }
+      if (result is Map) {
+        if (result['ok'] == true) {
+          final rawLease = result['leaseId'];
+          _nativeFreezeLeaseId =
+              rawLease is String && rawLease.trim().isNotEmpty
+              ? rawLease.trim()
+              : null;
+          _nativeFreezeHeld = true;
+          return;
+        }
+      } else if (result == true) {
+        _nativeFreezeLeaseId = null;
         _nativeFreezeHeld = true;
         return;
       }
@@ -1241,6 +1328,13 @@ class AlbumLibraryStore extends ChangeNotifier {
         decoded,
         preserveHasSeenIntro: _prefs.hasSeenIntro,
       );
+      final String? loadedClockFilter = _prefs.clockAlbumFilterId;
+      if (loadedClockFilter != null &&
+          loadedClockFilter != LibraryThemePreferences.clockFavoritesFilterId &&
+          !_albums.any((a) => a.albumId == loadedClockFilter)) {
+        _prefs = _prefs.copyWith(clearClockAlbumFilterId: true);
+        cleanedLegacyDemo = true;
+      }
     } else if (_albums.isEmpty && initialSeedAlbum != null) {
       _coupleLabel = initialSeedAlbum.coupleLabel.trim().isNotEmpty
           ? initialSeedAlbum.coupleLabel
@@ -3290,6 +3384,9 @@ class AlbumLibraryStore extends ChangeNotifier {
     final idx = _albums.indexWhere((a) => a.albumId == albumId);
     if (idx < 0) return;
     final removed = _albums.removeAt(idx);
+    if (_prefs.clockAlbumFilterId == albumId) {
+      _prefs = _prefs.copyWith(clearClockAlbumFilterId: true);
+    }
     _scheduleWrite();
     if (deleteLocalFiles &&
         removed.hasCustomBgm &&
@@ -3341,6 +3438,9 @@ class AlbumLibraryStore extends ChangeNotifier {
     final removed = _albums.removeAt(idx);
     if (_recentlyAddedAlbumId == albumId) {
       _recentlyAddedAlbumId = null;
+    }
+    if (_prefs.clockAlbumFilterId == albumId) {
+      _prefs = _prefs.copyWith(clearClockAlbumFilterId: true);
     }
     for (final p in removed.photos) {
       _recentlyAddedPhotoIds.remove(p.id);
@@ -4072,7 +4172,12 @@ class AlbumLibraryStore extends ChangeNotifier {
     }
     final idx = _albums.indexWhere((a) => a.albumId == albumId);
     if (idx < 0) return null;
+    final previousClockFilterId = _prefs.clockAlbumFilterId;
+    final clearedClockFilter = previousClockFilterId == albumId;
     final removed = _albums.removeAt(idx);
+    if (clearedClockFilter) {
+      _prefs = _prefs.copyWith(clearClockAlbumFilterId: true);
+    }
     final current = now ?? DateTime.now();
     final nowMs = current.millisecondsSinceEpoch;
     final batchId = 'trash_batch_${nowMs}_${_idSeq++}';
@@ -4103,6 +4208,9 @@ class AlbumLibraryStore extends ChangeNotifier {
         if (!_albums.any((a) => a.albumId == removed.albumId)) {
           final insertAt = idx.clamp(0, _albums.length);
           _albums.insert(insertAt, removed);
+        }
+        if (clearedClockFilter && _prefs.clockAlbumFilterId == null) {
+          _prefs = _prefs.copyWith(clockAlbumFilterId: previousClockFilterId);
         }
         _rollbackUncommittedVersion(
           previousVersion: previousVersion,
@@ -4962,7 +5070,11 @@ class AlbumLibraryStore extends ChangeNotifier {
     final idx = _albums.indexWhere((a) => a.albumId == albumId);
     if (idx < 0) return null;
     final previousAlbums = List<AlbumModel>.of(_albums);
+    final previousPrefs = _prefs;
     final removed = _albums.removeAt(idx);
+    if (_prefs.clockAlbumFilterId == albumId) {
+      _prefs = _prefs.copyWith(clearClockAlbumFilterId: true);
+    }
     _notifyLibraryDataChanged();
     _scheduleWrite();
     try {
@@ -4971,6 +5083,7 @@ class AlbumLibraryStore extends ChangeNotifier {
       _albums
         ..clear()
         ..addAll(previousAlbums);
+      _prefs = previousPrefs;
       _notifyLibraryDataChanged();
       rethrow;
     }

@@ -51,8 +51,9 @@ R2_BUCKET_NAME = "withyou-encrypted-blobs"
 R2_REGION = "auto"
 
 # Durable Objects：
-# - CoupleRoomDO：单空间强一致 OpLog 单调游标、按设备限流、Refresh Token 吊销表、R2 预留配额 Alarm 对账与 WebSocket 实时房间
+# - CoupleRoomDO：单空间强一致 OpLog 单调游标、按设备限流、Refresh Token 吊销表、单设备吊销、R2 预留配额 Alarm 对账与 WebSocket 实时房间
 # - PairingRoomDO：一次性火漆配对房间（10 分钟强一致 TTL、防并发双花核销、补偿回滚、加盐哈希 IP 限流自动销毁）
+# - MemberBindingRegistryDO：全局成员级 1v1 单偶制排他绑定锁（带内部 HKDF 鉴权、claimToken 租约与不可变 partnerMemberId 校验）
 [[durable_objects.bindings]]
 name = "COUPLE_ROOMS"
 class_name = "CoupleRoomDO"
@@ -61,9 +62,17 @@ class_name = "CoupleRoomDO"
 name = "PAIRING_ROOMS"
 class_name = "PairingRoomDO"
 
+[[durable_objects.bindings]]
+name = "MEMBER_BINDINGS"
+class_name = "MemberBindingRegistryDO"
+
 [[migrations]]
 tag = "v1"
 new_sqlite_classes = ["CoupleRoomDO", "PairingRoomDO"]
+
+[[migrations]]
+tag = "v2"
+new_sqlite_classes = ["MemberBindingRegistryDO"]
 
 # R2 零出口流量费对象存储（严禁存明文，Key 强制为 spaces/<spaceId>/blobs/<sha256>.enc）
 # ⚠️ 同步警告：bucket_name 必须与上方 [vars].R2_BUCKET_NAME 保持完全一致！
@@ -123,6 +132,10 @@ class_name = "CoupleRoomDO"
 [[env.dev.durable_objects.bindings]]
 name = "PAIRING_ROOMS"
 class_name = "PairingRoomDO"
+
+[[env.dev.durable_objects.bindings]]
+name = "MEMBER_BINDINGS"
+class_name = "MemberBindingRegistryDO"
 
 [[env.dev.r2_buckets]]
 binding = "BLOB_BUCKET"

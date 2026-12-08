@@ -128,26 +128,91 @@ Future<DateTime?> showAnniversaryDatePickerDialog(
       if (reduceMotion) {
         return FadeTransition(opacity: animation, child: child);
       }
-      final curved = CurvedAnimation(
-        parent: animation,
-        curve: Curves.easeOutCubic,
-        reverseCurve: Curves.easeInCubic,
-      );
-      return FadeTransition(
-        opacity: curved,
-        child: SlideTransition(
-          position: Tween<Offset>(
-            begin: const Offset(0, 0.045),
-            end: Offset.zero,
-          ).animate(curved),
-          child: ScaleTransition(
-            scale: Tween<double>(begin: 0.96, end: 1.0).animate(curved),
-            child: child,
-          ),
-        ),
+      return _AnniversaryDatePickerDialogTransition(
+        animation: animation,
+        child: child,
       );
     },
   );
+}
+
+/// 独立有状态过渡包装器：在整个纪念日选择弹窗生命周期内只创建 1 个 `CurvedAnimation`
+/// 并在卸载时释放，彻底消除 `transitionBuilder` 每帧重建导致的监听泄漏。
+class _AnniversaryDatePickerDialogTransition extends StatefulWidget {
+  const _AnniversaryDatePickerDialogTransition({
+    required this.animation,
+    required this.child,
+  });
+
+  final Animation<double> animation;
+  final Widget child;
+
+  @override
+  State<_AnniversaryDatePickerDialogTransition> createState() =>
+      _AnniversaryDatePickerDialogTransitionState();
+}
+
+class _AnniversaryDatePickerDialogTransitionState
+    extends State<_AnniversaryDatePickerDialogTransition> {
+  static final Animatable<Offset> _slideTween = Tween<Offset>(
+    begin: const Offset(0, 0.045),
+    end: Offset.zero,
+  );
+  static final Animatable<double> _scaleTween = Tween<double>(
+    begin: 0.96,
+    end: 1.0,
+  );
+
+  late CurvedAnimation _curved;
+  late Animation<Offset> _slideAnimation;
+  late Animation<double> _scaleAnimation;
+
+  void _initAnimations(Animation<double> parent) {
+    _curved = CurvedAnimation(
+      parent: parent,
+      curve: Curves.easeOutCubic,
+      reverseCurve: Curves.easeInCubic,
+    );
+    _slideAnimation = _slideTween.animate(_curved);
+    _scaleAnimation = _scaleTween.animate(_curved);
+  }
+
+  @override
+  void initState() {
+    super.initState();
+    _initAnimations(widget.animation);
+  }
+
+  @override
+  void didUpdateWidget(
+    covariant _AnniversaryDatePickerDialogTransition oldWidget,
+  ) {
+    super.didUpdateWidget(oldWidget);
+    if (oldWidget.animation != widget.animation) {
+      _curved.dispose();
+      _initAnimations(widget.animation);
+    }
+  }
+
+  @override
+  void dispose() {
+    _curved.dispose();
+    super.dispose();
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    return FadeTransition(
+      opacity: _curved,
+      child: SlideTransition(
+        position: _slideAnimation,
+        child: ScaleTransition(
+          scale: _scaleAnimation,
+          child: widget.child,
+        ),
+      ),
+    );
+  }
 }
 
 class _AnniversaryDatePickerDialog extends StatefulWidget {

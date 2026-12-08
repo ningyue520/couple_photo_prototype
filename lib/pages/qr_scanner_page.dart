@@ -94,6 +94,9 @@ class _QrScannerPageState extends State<QrScannerPage>
   bool _pickingImage = false;
   bool _manualSheetOpen = false;
   bool _bootstrapping = false;
+  bool _pendingRestart = false;
+  bool _pendingRestartResetUiState = false;
+  bool _pendingRestartRequestIfNeeded = true;
   bool _completed = false;
   bool _pausedForLifecycle = false;
   bool _pausedForOverlay = false;
@@ -133,8 +136,10 @@ class _QrScannerPageState extends State<QrScannerPage>
     if (_completed) return;
     if (state == AppLifecycleState.paused ||
         state == AppLifecycleState.inactive) {
-      if (_stage == _ScannerStage.scanning && !_pausedForLifecycle) {
+      if ((_stage == _ScannerStage.scanning || _bootstrapping) &&
+          !_pausedForLifecycle) {
         _pausedForLifecycle = true;
+        _pendingRestart = false;
         _scanLineCtrl.stop();
         unawaited(_stopNativeScanner());
       }
@@ -228,10 +233,18 @@ class _QrScannerPageState extends State<QrScannerPage>
   }) async {
     if (!mounted ||
         _completed ||
-        _bootstrapping ||
+        _pausedForLifecycle ||
         _pausedForOverlay ||
         _manualSheetOpen ||
         _pickingImage) {
+      return;
+    }
+    if (_bootstrapping) {
+      _pendingRestart = true;
+      _pendingRestartResetUiState =
+          _pendingRestartResetUiState || resetUiState;
+      _pendingRestartRequestIfNeeded =
+          _pendingRestartRequestIfNeeded || requestIfNeeded;
       return;
     }
     _bootstrapping = true;
@@ -274,7 +287,10 @@ class _QrScannerPageState extends State<QrScannerPage>
       final startRaw = await _methodChannel
           .invokeMethod<Object?>('startScanner')
           .timeout(const Duration(seconds: 8));
-      if (!mounted || _completed || gen != _sessionGen) return;
+      if (!mounted || _completed || gen != _sessionGen) {
+        unawaited(_stopNativeScanner(updateState: false));
+        return;
+      }
 
       int? textureId;
       double aspect = 3 / 4;
@@ -283,6 +299,7 @@ class _QrScannerPageState extends State<QrScannerPage>
         textureId = startRaw;
       } else if (startRaw is Map) {
         if (startRaw['ok'] == false) {
+          unawaited(_stopNativeScanner(updateState: false));
           final String errCode =
               startRaw['error']?.toString().toLowerCase() ?? '';
           final bool isPermErr =
@@ -343,7 +360,7 @@ class _QrScannerPageState extends State<QrScannerPage>
         _scanLineCtrl.repeat(reverse: true);
       }
     } on MissingPluginException {
-      _nativeScannerStarted = false;
+      unawaited(_stopNativeScanner(updateState: false));
       if (!mounted || _completed || gen != _sessionGen) return;
       setState(() {
         _textureId = null;
@@ -352,7 +369,8 @@ class _QrScannerPageState extends State<QrScannerPage>
         _statusMessage = '当前设备未启用原生相机通道，可直接从相册识别二维码或手动粘贴信物码';
       });
     } on TimeoutException {
-      if (!mounted || _completed || gen != _sessionGen) return;
+      unawaited(_stopNativeScanner(updateState: false));
+      if (!mounted || _completed) return;
       setState(() {
         _textureId = null;
         _stage = _ScannerStage.unavailable;
@@ -360,8 +378,8 @@ class _QrScannerPageState extends State<QrScannerPage>
         _statusMessage = '相机初始化超时，请重试或改用相册识别 / 手动粘贴';
       });
     } on PlatformException catch (error) {
-      _nativeScannerStarted = false;
-      if (!mounted || _completed || gen != _sessionGen) return;
+      unawaited(_stopNativeScanner(updateState: false));
+      if (!mounted || _completed) return;
       final isDenied =
           error.code.toLowerCase().contains('permission') ||
           error.code.toLowerCase().contains('denied');
@@ -379,8 +397,8 @@ class _QrScannerPageState extends State<QrScannerPage>
                   : '相机启动未成功，可改用相册识别或手动粘贴');
       });
     } catch (_) {
-      _nativeScannerStarted = false;
-      if (!mounted || _completed || gen != _sessionGen) return;
+      unawaited(_stopNativeScanner(updateState: false));
+      if (!mounted || _completed) return;
       setState(() {
         _textureId = null;
         _stage = _ScannerStage.unavailable;
@@ -389,6 +407,26 @@ class _QrScannerPageState extends State<QrScannerPage>
       });
     } finally {
       _bootstrapping = false;
+      if (_pendingRestart) {
+        final bool nextReset = _pendingRestartResetUiState;
+        final bool nextRequest = _pendingRestartRequestIfNeeded;
+        _pendingRestart = false;
+        _pendingRestartResetUiState = false;
+        _pendingRestartRequestIfNeeded = true;
+        if (mounted &&
+            !_completed &&
+            !_pausedForLifecycle &&
+            !_pausedForOverlay &&
+            !_manualSheetOpen &&
+            !_pickingImage) {
+          unawaited(
+            _bootstrapScanner(
+              resetUiState: nextReset,
+              requestIfNeeded: nextRequest,
+            ),
+          );
+        }
+      }
     }
   }
 
@@ -869,6 +907,11 @@ class _QrScannerPageState extends State<QrScannerPage>
       spec.width * (compact ? 0.74 : 0.68),
       usableH * 0.62,
     ).clamp(140.0, 280.0);
+    final double textScale = MediaQuery.textScalerOf(context).scale(1.0);
+    final bool externalFallbackDetails =
+        _stage != _ScannerStage.scanning &&
+        _stage != _ScannerStage.initializing &&
+        (frameSize < 210.0 || textScale >= 1.35 || spec.isCompactHeight);
 
     return Column(
       crossAxisAlignment: CrossAxisAlignment.stretch,
@@ -892,8 +935,21 @@ class _QrScannerPageState extends State<QrScannerPage>
                   _buildScannerViewfinderBox(
                     theme: theme,
                     frameSize: frameSize,
+                    compactFallback: externalFallbackDetails,
                   ),
-                  const SizedBox(height: 18),
+                  if (externalFallbackDetails) ...<Widget>[
+                    const SizedBox(height: 12),
+                    ConstrainedBox(
+                      constraints: const BoxConstraints(maxWidth: 360),
+                      child: _buildStatusNoticeChip(
+                        _statusMessage ?? '相机暂不可用，可使用下方相册识别或手动粘贴',
+                        messageKey: const Key('qr_scanner_fallback_message'),
+                      ),
+                    ),
+                    const SizedBox(height: 10),
+                    _buildFallbackRetryButton(theme),
+                  ],
+                  const SizedBox(height: 14),
                   ConstrainedBox(
                     constraints: const BoxConstraints(maxWidth: 320),
                     child: Text(
@@ -994,6 +1050,7 @@ class _QrScannerPageState extends State<QrScannerPage>
                                 child: _buildScannerViewfinderBox(
                                   theme: theme,
                                   frameSize: frameSize,
+                                  compactFallback: true,
                                 ),
                               ),
                             ),
@@ -1029,9 +1086,22 @@ class _QrScannerPageState extends State<QrScannerPage>
                                     height: compactH ? 1.4 : 1.55,
                                   ),
                                 ),
-                                if (_statusMessage != null) ...<Widget>[
+                                if (_stage == _ScannerStage.permissionDenied ||
+                                    _stage ==
+                                        _ScannerStage.unavailable) ...<Widget>[
                                   SizedBox(height: compactH ? 8 : 14),
-                                  _buildStatusNoticeChip(_statusMessage!),
+                                  _buildStatusNoticeChip(
+                                    _statusMessage ??
+                                        '相机暂不可用，可使用下方相册识别或手动粘贴',
+                                    messageKey: const Key(
+                                      'qr_scanner_fallback_message',
+                                    ),
+                                  ),
+                                  SizedBox(height: compactH ? 8 : 12),
+                                  _buildFallbackRetryButton(
+                                    theme,
+                                    compactHeight: compactH,
+                                  ),
                                 ],
                                 SizedBox(height: compactH ? 12 : 24),
                                 _buildActionPillButton(
@@ -1057,7 +1127,9 @@ class _QrScannerPageState extends State<QrScannerPage>
                                   primary: false,
                                   theme: theme,
                                   compactHeight: compactH,
-                                  onTap: _openManualPasteSheet,
+                                  onTap: (_pickingImage || _manualSheetOpen)
+                                      ? null
+                                      : _openManualPasteSheet,
                                 ),
                               ],
                             ),
@@ -1075,9 +1147,69 @@ class _QrScannerPageState extends State<QrScannerPage>
     );
   }
 
+  Widget _buildFallbackRetryButton(
+    AdaptivePhotoTheme theme, {
+    bool compactHeight = false,
+  }) {
+    final Color frameAccent = theme.accent;
+    final bool isPerm = _stage == _ScannerStage.permissionDenied;
+    final String label = isPerm
+        ? (_permanentlyDenied ? '重新检测权限' : '重新授予相机权限')
+        : '重试启动相机';
+    final Key buttonKey = isPerm
+        ? const Key('qr_scanner_retry_permission_btn')
+        : const Key('qr_scanner_retry_camera_btn');
+    return Semantics(
+      button: true,
+      enabled: !_pickingImage,
+      label: label,
+      child: SpringPressable(
+        key: buttonKey,
+        onTap: _pickingImage
+            ? null
+            : () => unawaited(
+                _bootstrapScanner(
+                  requestIfNeeded: isPerm ? !_permanentlyDenied : true,
+                ),
+              ),
+        borderRadius: 999,
+        rippleColor: frameAccent,
+        child: Container(
+          constraints: const BoxConstraints(minHeight: 44),
+          padding: EdgeInsets.symmetric(
+            horizontal: 16,
+            vertical: compactHeight ? 8 : 10,
+          ),
+          alignment: Alignment.center,
+          decoration: BoxDecoration(
+            borderRadius: BorderRadius.circular(999),
+            color: frameAccent.withValues(alpha: _pickingImage ? 0.12 : 0.22),
+            border: Border.all(
+              color: frameAccent.withValues(alpha: _pickingImage ? 0.35 : 0.7),
+              width: 0.7,
+            ),
+          ),
+          child: Text(
+            label,
+            maxLines: 1,
+            overflow: TextOverflow.ellipsis,
+            style: ThemeTypography.metaStyle(
+              color: const Color(0xFFF6F1EA).withValues(
+                alpha: _pickingImage ? 0.5 : 1.0,
+              ),
+              fontSize: 12.2,
+              fontWeight: FontWeight.w500,
+            ),
+          ),
+        ),
+      ),
+    );
+  }
+
   Widget _buildScannerViewfinderBox({
     required AdaptivePhotoTheme theme,
     required double frameSize,
+    bool compactFallback = false,
   }) {
     final bool scanning = _stage == _ScannerStage.scanning;
     final bool reduceMotion = AppMotion.reduceMotionOf(context);
@@ -1177,6 +1309,28 @@ class _QrScannerPageState extends State<QrScannerPage>
                             fontSize: 12.5,
                           ),
                         ),
+                      ] else if (compactFallback) ...<Widget>[
+                        Icon(
+                          _stage == _ScannerStage.permissionDenied
+                              ? Icons.no_photography_outlined
+                              : Icons.qr_code_scanner_rounded,
+                          size: 28,
+                          color: const Color(0xFFD6CFC6).withValues(alpha: 0.85),
+                        ),
+                        const SizedBox(height: 8),
+                        Text(
+                          _stage == _ScannerStage.permissionDenied
+                              ? '需要相机权限'
+                              : '相机暂不可用',
+                          maxLines: 2,
+                          overflow: TextOverflow.ellipsis,
+                          textAlign: TextAlign.center,
+                          style: ThemeTypography.metaStyle(
+                            color: const Color(0xFFD6CFC6),
+                            fontSize: 12.2,
+                            fontWeight: FontWeight.w500,
+                          ),
+                        ),
                       ] else ...<Widget>[
                         Icon(
                           _stage == _ScannerStage.permissionDenied
@@ -1197,50 +1351,10 @@ class _QrScannerPageState extends State<QrScannerPage>
                             height: 1.45,
                           ),
                         ),
-                        if (_stage == _ScannerStage.permissionDenied) ...<Widget>[
+                        if (_stage == _ScannerStage.permissionDenied ||
+                            _stage == _ScannerStage.unavailable) ...<Widget>[
                           const SizedBox(height: 12),
-                          Semantics(
-                            button: true,
-                            label: _permanentlyDenied ? '重新检测权限' : '重新授予相机权限',
-                            child: SpringPressable(
-                              key: const Key('qr_scanner_retry_permission_btn'),
-                              onTap: () => unawaited(
-                                _bootstrapScanner(
-                                  requestIfNeeded: !_permanentlyDenied,
-                                ),
-                              ),
-                              borderRadius: 999,
-                              rippleColor: frameAccent,
-                              child: Container(
-                                constraints: const BoxConstraints(
-                                  minHeight: 44,
-                                ),
-                                padding: const EdgeInsets.symmetric(
-                                  horizontal: 16,
-                                  vertical: 10,
-                                ),
-                                alignment: Alignment.center,
-                                decoration: BoxDecoration(
-                                  borderRadius: BorderRadius.circular(999),
-                                  color: frameAccent.withValues(alpha: 0.22),
-                                  border: Border.all(
-                                    color: frameAccent.withValues(alpha: 0.7),
-                                    width: 0.7,
-                                  ),
-                                ),
-                                child: Text(
-                                  _permanentlyDenied ? '重新检测权限' : '重新授予相机权限',
-                                  maxLines: 1,
-                                  overflow: TextOverflow.ellipsis,
-                                  style: ThemeTypography.metaStyle(
-                                    color: const Color(0xFFF6F1EA),
-                                    fontSize: 12.2,
-                                    fontWeight: FontWeight.w500,
-                                  ),
-                                ),
-                              ),
-                            ),
-                          ),
+                          _buildFallbackRetryButton(theme),
                         ],
                       ],
                     ],
@@ -1253,7 +1367,7 @@ class _QrScannerPageState extends State<QrScannerPage>
     );
   }
 
-  Widget _buildStatusNoticeChip(String message) {
+  Widget _buildStatusNoticeChip(String message, {Key? messageKey}) {
     return Container(
       padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 9),
       decoration: BoxDecoration(
@@ -1266,6 +1380,7 @@ class _QrScannerPageState extends State<QrScannerPage>
       ),
       child: Text(
         message,
+        key: messageKey,
         style: ThemeTypography.metaStyle(
           color: const Color(0xFFD6CFC6),
           fontSize: 12.0,
@@ -1301,7 +1416,9 @@ class _QrScannerPageState extends State<QrScannerPage>
             label: compact ? '手动粘贴' : '手动粘贴/输入',
             primary: false,
             theme: theme,
-            onTap: _openManualPasteSheet,
+            onTap: (_pickingImage || _manualSheetOpen)
+                ? null
+                : _openManualPasteSheet,
           ),
         ),
       ],
@@ -1317,9 +1434,12 @@ class _QrScannerPageState extends State<QrScannerPage>
     required VoidCallback? onTap,
     bool compactHeight = false,
   }) {
+    final bool enabled = onTap != null;
+    final Color fgColor = (primary ? theme.onAccent : const Color(0xFFF6F1EA))
+        .withValues(alpha: enabled ? 1.0 : 0.48);
     return Semantics(
       button: true,
-      enabled: onTap != null,
+      enabled: enabled,
       label: label,
       child: SpringPressable(
         key: buttonKey,
@@ -1335,23 +1455,21 @@ class _QrScannerPageState extends State<QrScannerPage>
           decoration: BoxDecoration(
             borderRadius: BorderRadius.circular(999),
             color: primary
-                ? theme.accent
-                : Colors.white.withValues(alpha: 0.12),
+                ? theme.accent.withValues(alpha: enabled ? 1.0 : 0.45)
+                : Colors.white.withValues(alpha: enabled ? 0.12 : 0.06),
             border: primary
                 ? null
                 : Border.all(
-                    color: Colors.white.withValues(alpha: 0.20),
+                    color: Colors.white.withValues(
+                      alpha: enabled ? 0.20 : 0.10,
+                    ),
                     width: 0.6,
                   ),
           ),
           child: Row(
             mainAxisAlignment: MainAxisAlignment.center,
             children: <Widget>[
-              Icon(
-                icon,
-                size: 17,
-                color: primary ? theme.onAccent : const Color(0xFFF6F1EA),
-              ),
+              Icon(icon, size: 17, color: fgColor),
               const SizedBox(width: 6),
               Flexible(
                 child: Text(
@@ -1359,7 +1477,7 @@ class _QrScannerPageState extends State<QrScannerPage>
                   maxLines: 1,
                   overflow: TextOverflow.ellipsis,
                   style: ThemeTypography.metaStyle(
-                    color: primary ? theme.onAccent : const Color(0xFFF6F1EA),
+                    color: fgColor,
                     fontSize: 13.0,
                     fontWeight: FontWeight.w600,
                   ),

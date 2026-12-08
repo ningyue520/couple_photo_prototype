@@ -55,6 +55,16 @@ enum InlinePhraseMoment {
   final String label;
   final IconData icon;
   final IconData activeIcon;
+
+  /// 根据是否处于双人配对态返回自然语义文案（默认 `isPaired: true` 100% 向后兼容）。
+  String labelFor({bool isPaired = true}) {
+    if (isPaired) return label;
+    return switch (this) {
+      InlinePhraseMoment.mutualLove => '心动精选',
+      InlinePhraseMoment.couplePhoto => '合照瞬间',
+      _ => label,
+    };
+  }
 }
 
 /// 自然语活字筛选句的 3 枚可点选词槽标识。
@@ -154,6 +164,7 @@ class InlinePhraseCatalog {
     required this.yearOptions,
     required this.locationOptions,
     required this.totalPublicPhotoCount,
+    this.isPaired = true,
   });
 
   static const InlinePhraseCatalog empty = InlinePhraseCatalog(
@@ -171,6 +182,15 @@ class InlinePhraseCatalog {
   final List<InlinePhraseOption<int?>> yearOptions;
   final List<InlinePhraseOption<String?>> locationOptions;
   final int totalPublicPhotoCount;
+
+  /// 是否处于双人配对态；为 `false` 时将「双人挚爱 / 双人合照」温和切换为「心动精选 / 合照瞬间」。
+  final bool isPaired;
+
+  /// 解析瞬间维度在双人/单人态下的自然语义展示文案。
+  static String momentLabel(
+    InlinePhraseMoment moment, {
+    bool isPaired = true,
+  }) => moment.labelFor(isPaired: isPaired);
 
   /// 解析照片所属年份（优先使用可信拍摄日期，次选 dateLabel 四位年份与拍摄时间戳）。
   static int? resolvePhotoYear(PhotoItem photo) {
@@ -208,6 +228,7 @@ class InlinePhraseCatalog {
   factory InlinePhraseCatalog.extract({
     required Iterable<LibraryPhotoEntry> orderedEntries,
     Set<String> trashedPhotoIds = const <String>{},
+    bool isPaired = true,
   }) {
     var total = 0;
     final yearCounts = <int, int>{};
@@ -279,6 +300,7 @@ class InlinePhraseCatalog {
         ],
       ),
       totalPublicPhotoCount: total,
+      isPaired: isPaired,
     );
   }
 
@@ -332,6 +354,7 @@ class InlinePhraseFilterBar extends StatefulWidget {
     this.momentCounts,
     this.isTabletWide = false,
     this.hasExternalFilter = false,
+    this.isPaired = true,
     this.onResetAll,
   });
 
@@ -343,6 +366,9 @@ class InlinePhraseFilterBar extends StatefulWidget {
   final Map<InlinePhraseMoment, int>? momentCounts;
   final bool isTabletWide;
   final bool hasExternalFilter;
+
+  /// 是否处于双人配对态（默认 `true` 向后兼容；单人态设为 `false` 自动切换温和单人语义文案）。
+  final bool isPaired;
   final VoidCallback? onResetAll;
 
   @override
@@ -445,6 +471,8 @@ class _InlinePhraseFilterBarState extends State<InlinePhraseFilterBar> {
             ? '全部地点'
             : widget.value.location!.trim();
         final InlinePhraseMoment moment = widget.value.moment;
+        final bool effectivePaired = widget.isPaired && widget.catalog.isPaired;
+        final String momentLabel = moment.labelFor(isPaired: effectivePaired);
 
         final Color momentIconColor = moment == InlinePhraseMoment.mutualLove
             ? theme.roseInk
@@ -468,7 +496,7 @@ class _InlinePhraseFilterBarState extends State<InlinePhraseFilterBar> {
                   alignment: WrapAlignment.center,
                   crossAxisAlignment: WrapCrossAlignment.center,
                   spacing: isWide ? 8 : (isCompactScreen ? 4 : 6),
-                  runSpacing: isWide ? 10 : (isCompactScreen ? 5 : 8),
+                  runSpacing: isWide ? 4 : (isCompactScreen ? 1 : 2),
                   children: <Widget>[
                     Text('翻看', style: phraseWordStyle),
                     _InlineMorphPhraseChip(
@@ -533,9 +561,10 @@ class _InlinePhraseFilterBarState extends State<InlinePhraseFilterBar> {
                               pickerTriggerKey: const Key(
                                 'inline_phrase_picker_trigger_moment',
                               ),
-                              semanticLabel: '瞬间筛选：${moment.label}，轻点展开选择列表',
+                              semanticLabel:
+                                  '瞬间筛选：$momentLabel，轻点展开选择列表',
                               theme: theme,
-                              label: moment.label,
+                              label: momentLabel,
                               icon: moment == InlinePhraseMoment.all
                                   ? moment.icon
                                   : moment.activeIcon,
@@ -652,38 +681,50 @@ class _InlinePhraseFilterBarState extends State<InlinePhraseFilterBar> {
             Semantics(
               button: true,
               label: '清空活字与筛选条件',
-              child: SpringPressable(
-                key: const Key('inline_phrase_reset_btn'),
-                onTap: () {
-                  V3HapticsBridge.trigger('light_tap');
-                  setState(() => _expandedSlot = null);
-                  if (widget.onResetAll != null) {
-                    widget.onResetAll!();
-                  } else {
-                    widget.onChanged(InlinePhraseFilter.empty);
-                  }
-                },
-                borderRadius: 999,
-                rippleColor: theme.accent,
-                child: Container(
-                  padding: const EdgeInsets.symmetric(
-                    horizontal: 8,
-                    vertical: 2.5,
-                  ),
-                  decoration: BoxDecoration(
-                    borderRadius: BorderRadius.circular(999),
-                    color: theme.surfaceSecondary,
-                    border: Border.all(
-                      color: theme.cardBorderColor,
-                      width: 0.6,
+              child: Listener(
+                behavior: HitTestBehavior.opaque,
+                child: SpringPressable(
+                  key: const Key('inline_phrase_reset_btn'),
+                  onTap: () {
+                    V3HapticsBridge.trigger('light_tap');
+                    setState(() => _expandedSlot = null);
+                    if (widget.onResetAll != null) {
+                      widget.onResetAll!();
+                    } else {
+                      widget.onChanged(InlinePhraseFilter.empty);
+                    }
+                  },
+                  borderRadius: 999,
+                  rippleColor: theme.accent,
+                  child: ConstrainedBox(
+                    constraints: const BoxConstraints(
+                      minWidth: 44,
+                      minHeight: 44,
                     ),
-                  ),
-                  child: Text(
-                    '清空筛选',
-                    style: ThemeTypography.metaStyle(
-                      color: theme.textSecondary,
-                      fontSize: isWide ? 11.5 : 10.8,
-                      fontWeight: FontWeight.w500,
+                    child: Center(
+                      widthFactor: 1.0,
+                      child: Container(
+                        padding: const EdgeInsets.symmetric(
+                          horizontal: 8,
+                          vertical: 2.5,
+                        ),
+                        decoration: BoxDecoration(
+                          borderRadius: BorderRadius.circular(999),
+                          color: theme.surfaceSecondary,
+                          border: Border.all(
+                            color: theme.cardBorderColor,
+                            width: 0.6,
+                          ),
+                        ),
+                        child: Text(
+                          '清空筛选',
+                          style: ThemeTypography.metaStyle(
+                            color: theme.textSecondary,
+                            fontSize: isWide ? 11.5 : 10.8,
+                            fontWeight: FontWeight.w500,
+                          ),
+                        ),
+                      ),
                     ),
                   ),
                 ),
@@ -748,13 +789,14 @@ class _InlinePhraseFilterBarState extends State<InlinePhraseFilterBar> {
         ];
       case InlinePhraseSlot.moment:
         const moments = InlinePhraseMoment.values;
+        final bool effectivePaired = widget.isPaired && widget.catalog.isPaired;
         optionCount = moments.length;
         optionChips = <Widget>[
           for (final m in moments)
             _AnchoredOptionPill(
               key: ValueKey<String>('inline_phrase_option_moment_${m.storageKey}'),
               theme: theme,
-              label: m.label,
+              label: m.labelFor(isPaired: effectivePaired),
               icon: widget.value.moment == m ? m.activeIcon : m.icon,
               count: widget.momentCounts?[m],
               selected: widget.value.moment == m,
@@ -780,8 +822,8 @@ class _InlinePhraseFilterBarState extends State<InlinePhraseFilterBar> {
           color: theme.pack.glassFillElevated,
           padding: EdgeInsets.fromLTRB(
             isWide ? 14 : 11,
-            9,
-            isWide ? 12 : 9,
+            2,
+            isWide ? 4 : 2,
             11,
           ),
           child: Column(
@@ -825,19 +867,22 @@ class _InlinePhraseFilterBarState extends State<InlinePhraseFilterBar> {
                         V3HapticsBridge.trigger('light_tap');
                         setState(() => _expandedSlot = null);
                       },
-                      child: Padding(
-                        padding: const EdgeInsets.all(4),
-                        child: Icon(
-                          Icons.close_rounded,
-                          size: 15,
-                          color: theme.textSecondary,
+                      child: SizedBox(
+                        width: 44,
+                        height: 44,
+                        child: Center(
+                          child: Icon(
+                            Icons.close_rounded,
+                            size: 15,
+                            color: theme.textSecondary,
+                          ),
                         ),
                       ),
                     ),
                   ),
                 ],
               ),
-              const SizedBox(height: 8),
+              const SizedBox(height: 2),
               ConstrainedBox(
                 constraints: const BoxConstraints(maxHeight: 132),
                 child: SingleChildScrollView(
@@ -945,122 +990,144 @@ class _InlineMorphPhraseChip extends StatelessWidget {
             letterSpacing: 0.15,
           );
 
+    final double hitMinHeight = isWide ? 44.0 : (isCompact ? 40.0 : 42.0);
+    final double visualMinHeight = isWide ? 38.0 : (isCompact ? 32.0 : 36.0);
+
     return ConstrainedBox(
       constraints: BoxConstraints(
         maxWidth: maxWidth,
-        minHeight: isWide ? 38.0 : (isCompact ? 32.0 : 36.0),
+        minHeight: hitMinHeight,
       ),
       child: Semantics(
         button: true,
         selected: isActive,
         expanded: isExpanded,
         label: semanticLabel,
-        child: SpringPressable(
-          key: slotKey,
-          onTap: onTap,
-          borderRadius: 999,
-          rippleColor: theme.accent,
-          child: AnimatedContainer(
-            duration: switchDuration,
-            curve: dampedCurve,
-            decoration: BoxDecoration(
-              borderRadius: BorderRadius.circular(999),
-              color: chipBg,
-              border: Border.all(color: chipBorder, width: borderWidth),
-              boxShadow: (isActive || isExpanded)
-                  ? theme.pack.opticalCardShadows(
-                      compact: true,
-                      elevation: 0.45,
-                    )
-                  : const <BoxShadow>[],
-            ),
-            child: OpticalRimOverlay(
-              theme: theme,
-              borderRadius: 999,
-              strokeWidth: 0.65,
-              child: Padding(
-                padding: EdgeInsets.fromLTRB(
-                  isWide ? 13 : (isCompact ? 8.5 : 10.5),
-                  isWide ? 7.5 : (isCompact ? 4.5 : 6),
-                  isWide ? 10 : (isCompact ? 7 : 8.5),
-                  isWide ? 7.5 : (isCompact ? 4.5 : 6),
-                ),
-                child: Row(
-                  mainAxisSize: MainAxisSize.min,
-                  crossAxisAlignment: CrossAxisAlignment.center,
-                  children: <Widget>[
-                    Flexible(
-                      child: _buildMaybeAnimatedSize(
-                        reduceMotion: reduceMotion,
-                        duration: sizeDuration,
-                        curve: dampedCurve,
-                        alignment: Alignment.center,
-                        child: AnimatedSwitcher(
-                          duration: switchDuration,
-                          reverseDuration: reduceMotion
-                              ? Duration.zero
-                              : const Duration(milliseconds: 150),
-                          switchInCurve: dampedCurve,
-                          switchOutCurve: Curves.easeOut,
-                          layoutBuilder: (currentChild, previousChildren) {
-                            return Stack(
+        child: Listener(
+          behavior: HitTestBehavior.opaque,
+          child: SpringPressable(
+            key: slotKey,
+            onTap: onTap,
+            borderRadius: 999,
+            rippleColor: theme.accent,
+            child: ConstrainedBox(
+              constraints: BoxConstraints(
+                maxWidth: maxWidth,
+                minHeight: hitMinHeight,
+              ),
+              child: Center(
+                widthFactor: 1.0,
+                child: AnimatedContainer(
+                  constraints: BoxConstraints(
+                    maxWidth: maxWidth,
+                    minHeight: visualMinHeight,
+                  ),
+                  duration: switchDuration,
+                  curve: dampedCurve,
+                  decoration: BoxDecoration(
+                    borderRadius: BorderRadius.circular(999),
+                    color: chipBg,
+                    border: Border.all(color: chipBorder, width: borderWidth),
+                    boxShadow: (isActive || isExpanded)
+                        ? theme.pack.opticalCardShadows(
+                            compact: true,
+                            elevation: 0.45,
+                          )
+                        : const <BoxShadow>[],
+                  ),
+                  child: OpticalRimOverlay(
+                    theme: theme,
+                    borderRadius: 999,
+                    strokeWidth: 0.65,
+                    child: Padding(
+                      padding: EdgeInsets.fromLTRB(
+                        isWide ? 13 : (isCompact ? 8.5 : 10.5),
+                        isWide ? 7.5 : (isCompact ? 4.5 : 6),
+                        isWide ? 10 : (isCompact ? 7 : 8.5),
+                        isWide ? 7.5 : (isCompact ? 4.5 : 6),
+                      ),
+                      child: Row(
+                        mainAxisSize: MainAxisSize.min,
+                        crossAxisAlignment: CrossAxisAlignment.center,
+                        children: <Widget>[
+                          Flexible(
+                            child: _buildMaybeAnimatedSize(
+                              reduceMotion: reduceMotion,
+                              duration: sizeDuration,
+                              curve: dampedCurve,
                               alignment: Alignment.center,
-                              children: <Widget>[
-                                ...previousChildren,
-                                ?currentChild,
-                              ],
-                            );
-                          },
-                          transitionBuilder: (child, animation) {
-                            if (reduceMotion) return child;
-                            final slide = Tween<Offset>(
-                              begin: const Offset(0.0, 0.16),
-                              end: Offset.zero,
-                            ).animate(animation);
-                            return FadeTransition(
-                              opacity: animation,
-                              child: SlideTransition(
-                                position: slide,
-                                child: child,
-                              ),
-                            );
-                          },
-                          child: Row(
-                            key: ValueKey<String>('$label|$isActive'),
-                            mainAxisSize: MainAxisSize.min,
-                            children: <Widget>[
-                              Icon(icon, size: iconSize, color: iconColor),
-                              SizedBox(width: isWide ? 6 : 4.5),
-                              Flexible(
-                                child: Text(
-                                  label,
-                                  maxLines: 1,
-                                  overflow: TextOverflow.ellipsis,
-                                  style: labelStyle,
+                              child: AnimatedSwitcher(
+                                duration: switchDuration,
+                                reverseDuration: reduceMotion
+                                    ? Duration.zero
+                                    : const Duration(milliseconds: 150),
+                                switchInCurve: dampedCurve,
+                                switchOutCurve: Curves.easeOut,
+                                layoutBuilder:
+                                    (currentChild, previousChildren) {
+                                      return Stack(
+                                        alignment: Alignment.center,
+                                        children: <Widget>[
+                                          ...previousChildren,
+                                          ?currentChild,
+                                        ],
+                                      );
+                                    },
+                                transitionBuilder: (child, animation) {
+                                  if (reduceMotion) return child;
+                                  final slide = Tween<Offset>(
+                                    begin: const Offset(0.0, 0.16),
+                                    end: Offset.zero,
+                                  ).animate(animation);
+                                  return FadeTransition(
+                                    opacity: animation,
+                                    child: SlideTransition(
+                                      position: slide,
+                                      child: child,
+                                    ),
+                                  );
+                                },
+                                child: Row(
+                                  key: ValueKey<String>('$label|$isActive'),
+                                  mainAxisSize: MainAxisSize.min,
+                                  children: <Widget>[
+                                    Icon(icon, size: iconSize, color: iconColor),
+                                    SizedBox(width: isWide ? 6 : 4.5),
+                                    Flexible(
+                                      child: Text(
+                                        label,
+                                        maxLines: 1,
+                                        overflow: TextOverflow.ellipsis,
+                                        style: labelStyle,
+                                      ),
+                                    ),
+                                  ],
                                 ),
                               ),
-                            ],
+                            ),
                           ),
-                        ),
+                          SizedBox(width: isWide ? 4.5 : 3),
+                          KeyedSubtree(
+                            key: pickerTriggerKey,
+                            child: AnimatedRotation(
+                              turns: isExpanded ? 0.5 : 0.0,
+                              duration: switchDuration,
+                              curve: dampedCurve,
+                              child: Icon(
+                                Icons.keyboard_arrow_down_rounded,
+                                size: isWide ? 16.5 : 14.5,
+                                color: isExpanded
+                                    ? theme.accent
+                                    : theme.textSecondary.withValues(
+                                        alpha: 0.82,
+                                      ),
+                              ),
+                            ),
+                          ),
+                        ],
                       ),
                     ),
-                    SizedBox(width: isWide ? 4.5 : 3),
-                    KeyedSubtree(
-                      key: pickerTriggerKey,
-                      child: AnimatedRotation(
-                        turns: isExpanded ? 0.5 : 0.0,
-                        duration: switchDuration,
-                        curve: dampedCurve,
-                        child: Icon(
-                          Icons.keyboard_arrow_down_rounded,
-                          size: isWide ? 16.5 : 14.5,
-                          color: isExpanded
-                              ? theme.accent
-                              : theme.textSecondary.withValues(alpha: 0.82),
-                        ),
-                      ),
-                    ),
-                  ],
+                  ),
                 ),
               ),
             ),

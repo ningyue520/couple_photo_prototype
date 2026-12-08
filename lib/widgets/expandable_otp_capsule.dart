@@ -197,6 +197,10 @@ class _ExpandableOtpCapsuleState extends State<ExpandableOtpCapsule>
   late final AnimationController _collapseController;
   late final AnimationController _shakeController;
   late final AnimationController _spinnerController;
+  late final Listenable _capsuleListenable;
+  late final CurvedAnimation _slotsOpacityCurve;
+  late final Animation<double> _slotsOpacityAnimation;
+  late final CurvedAnimation _statusOpacityAnimation;
 
   TextEditingController? _ownedController;
   FocusNode? _ownedFocusNode;
@@ -253,6 +257,22 @@ class _ExpandableOtpCapsuleState extends State<ExpandableOtpCapsule>
     _spinnerController = AnimationController(
       vsync: this,
       duration: const Duration(milliseconds: 920),
+    );
+    _capsuleListenable = Listenable.merge(<Listenable>[
+      _collapseController,
+      _shakeController,
+    ]);
+    _slotsOpacityCurve = CurvedAnimation(
+      parent: _collapseController,
+      curve: const Interval(0.0, 1.0 / 1.85),
+    );
+    _slotsOpacityAnimation = Tween<double>(
+      begin: 1.0,
+      end: 0.0,
+    ).animate(_slotsOpacityCurve);
+    _statusOpacityAnimation = CurvedAnimation(
+      parent: _collapseController,
+      curve: const Interval(0.35, 1.0),
     );
 
     if (!widget.readOnly) {
@@ -348,6 +368,8 @@ class _ExpandableOtpCapsuleState extends State<ExpandableOtpCapsule>
     _ownedFocusNode = null;
     _ownedController?.dispose();
     _ownedController = null;
+    _statusOpacityAnimation.dispose();
+    _slotsOpacityCurve.dispose();
     _spinnerController.dispose();
     _shakeController.dispose();
     _collapseController.dispose();
@@ -942,14 +964,103 @@ class _ExpandableOtpCapsuleState extends State<ExpandableOtpCapsule>
         : (widget.compact ? 42.0 : (narrowViewport ? 44.0 : 50.0));
     final double shellHeight = slotHeight + outerPadV * 2 + extraTextH;
 
+    final Widget slotsContent = Padding(
+      padding: EdgeInsets.symmetric(
+        horizontal: outerPadH,
+        vertical: outerPadV,
+      ),
+      child: Center(
+        child: isDots
+            ? _buildDotSlots(
+                theme: theme,
+                code: code,
+                reduceMotion: reduceMotion,
+              )
+            : _buildBoxSlots(
+                theme: theme,
+                code: code,
+                height: slotHeight,
+                reduceMotion: reduceMotion,
+              ),
+      ),
+    );
+
+    final Widget? statusLayerContent = phase == OtpCapsulePhase.input
+        ? null
+        : Padding(
+            padding: const EdgeInsets.symmetric(horizontal: 5, vertical: 2),
+            child: Center(
+              child: _buildStatusContent(
+                theme: theme,
+                phase: phase,
+                reduceMotion: reduceMotion,
+              ),
+            ),
+          );
+
+    final Widget? hiddenInputLayer =
+        (!widget.readOnly && phase == OtpCapsulePhase.input)
+        ? Positioned.fill(
+            child: GestureDetector(
+              behavior: HitTestBehavior.translucent,
+              onTap: _focusInputField,
+              child: Opacity(
+                opacity: 0.0,
+                child: TextField(
+                  key:
+                      widget.inputFieldKey ??
+                      const Key('otp_capsule_text_field'),
+                  controller: _effectiveController,
+                  focusNode: _effectiveFocusNode,
+                  enabled: widget.enabled,
+                  autofocus: widget.autofocus,
+                  obscureText: widget.obscureText,
+                  autocorrect: false,
+                  enableSuggestions: false,
+                  enableIMEPersonalizedLearning: false,
+                  enableInteractiveSelection: false,
+                  contextMenuBuilder: null,
+                  maxLines: 1,
+                  showCursor: false,
+                  keyboardType: widget.digitsOnly
+                      ? TextInputType.number
+                      : TextInputType.visiblePassword,
+                  textCapitalization: TextCapitalization.characters,
+                  autofillHints: widget.obscureText
+                      ? null
+                      : const <String>[AutofillHints.oneTimeCode],
+                  inputFormatters: <TextInputFormatter>[
+                    _OtpCodeTextInputFormatter(
+                      maxLength: widget.length,
+                      digitsOnly: widget.digitsOnly,
+                    ),
+                  ],
+                  style: const TextStyle(
+                    fontSize: 12,
+                    height: 1.0,
+                    color: Colors.transparent,
+                  ),
+                  decoration: const InputDecoration(
+                    border: InputBorder.none,
+                    enabledBorder: InputBorder.none,
+                    focusedBorder: InputBorder.none,
+                    isDense: true,
+                    contentPadding: EdgeInsets.zero,
+                    counterText: '',
+                  ),
+                  onChanged: _handleTextChanged,
+                ),
+              ),
+            ),
+          )
+        : null;
+
     final Widget capsule = ConstrainedBox(
       constraints: BoxConstraints(maxWidth: expandedMaxW),
       child: AnimatedBuilder(
-        animation: Listenable.merge(<Listenable>[
-          _collapseController,
-          _shakeController,
-        ]),
-        builder: (context, _) {
+        animation: _capsuleListenable,
+        child: slotsContent,
+        builder: (context, slotsChild) {
           final double t = _collapseController.value.clamp(0.0, 1.0);
           final double widthFactor = lerpDouble(
             1.0,
@@ -966,15 +1077,15 @@ class _ExpandableOtpCapsuleState extends State<ExpandableOtpCapsule>
               ? 0.0
               : math.sin(shakeT * math.pi * 5.0) * (1.0 - shakeT) * 8.5;
 
-          final double slotsOpacity = (1.0 - t * 1.85).clamp(0.0, 1.0);
+          final double slotsOpacity = _slotsOpacityAnimation.value;
           final double slotsScale = reduceMotion
               ? 1.0
               : lerpDouble(1.0, 0.90, t)!;
-          final double statusOpacity = ((t - 0.35) / 0.65).clamp(0.0, 1.0);
+          final double statusOpacity = _statusOpacityAnimation.value;
           final bool showSlotsLayer =
               phase == OtpCapsulePhase.input || slotsOpacity > 0.02;
           final bool showStatusLayer =
-              phase != OtpCapsulePhase.input && statusOpacity > 0.02;
+              statusLayerContent != null && statusOpacity > 0.02;
 
           final Color shellBg = _capsuleOuterBg(
             theme,
@@ -1025,100 +1136,20 @@ class _ExpandableOtpCapsuleState extends State<ExpandableOtpCapsule>
                     if (showSlotsLayer)
                       IgnorePointer(
                         ignoring: phase != OtpCapsulePhase.input,
-                        child: Opacity(
-                          opacity: slotsOpacity,
+                        child: FadeTransition(
+                          opacity: _slotsOpacityAnimation,
                           child: Transform.scale(
                             scale: slotsScale,
-                            child: Padding(
-                              padding: EdgeInsets.symmetric(
-                                horizontal: outerPadH,
-                                vertical: outerPadV,
-                              ),
-                              child: Center(
-                                child: isDots
-                                    ? _buildDotSlots(
-                                        theme: theme,
-                                        code: code,
-                                        reduceMotion: reduceMotion,
-                                      )
-                                    : _buildBoxSlots(
-                                        theme: theme,
-                                        code: code,
-                                        height: slotHeight,
-                                        reduceMotion: reduceMotion,
-                                      ),
-                              ),
-                            ),
+                            child: slotsChild,
                           ),
                         ),
                       ),
                     if (showStatusLayer)
-                      Opacity(
-                        opacity: statusOpacity,
-                        child: Padding(
-                          padding: const EdgeInsets.symmetric(
-                            horizontal: 5,
-                            vertical: 2,
-                          ),
-                          child: Center(
-                            child: _buildStatusContent(
-                              theme: theme,
-                              phase: phase,
-                              reduceMotion: reduceMotion,
-                            ),
-                          ),
-                        ),
+                      FadeTransition(
+                        opacity: _statusOpacityAnimation,
+                        child: statusLayerContent,
                       ),
-                    if (!widget.readOnly && phase == OtpCapsulePhase.input)
-                      Positioned.fill(
-                        child: GestureDetector(
-                          behavior: HitTestBehavior.translucent,
-                          onTap: _focusInputField,
-                          child: Opacity(
-                            opacity: 0.0,
-                            child: TextField(
-                              key:
-                                  widget.inputFieldKey ??
-                                  const Key('otp_capsule_text_field'),
-                              controller: _effectiveController,
-                              focusNode: _effectiveFocusNode,
-                              enabled: widget.enabled,
-                              autofocus: widget.autofocus,
-                              autocorrect: false,
-                              enableSuggestions: false,
-                              maxLines: 1,
-                              showCursor: false,
-                              keyboardType: widget.digitsOnly
-                                  ? TextInputType.number
-                                  : TextInputType.visiblePassword,
-                              textCapitalization: TextCapitalization.characters,
-                              autofillHints: const <String>[
-                                AutofillHints.oneTimeCode,
-                              ],
-                              inputFormatters: <TextInputFormatter>[
-                                _OtpCodeTextInputFormatter(
-                                  maxLength: widget.length,
-                                  digitsOnly: widget.digitsOnly,
-                                ),
-                              ],
-                              style: const TextStyle(
-                                fontSize: 12,
-                                height: 1.0,
-                                color: Colors.transparent,
-                              ),
-                              decoration: const InputDecoration(
-                                border: InputBorder.none,
-                                enabledBorder: InputBorder.none,
-                                focusedBorder: InputBorder.none,
-                                isDense: true,
-                                contentPadding: EdgeInsets.zero,
-                                counterText: '',
-                              ),
-                              onChanged: _handleTextChanged,
-                            ),
-                          ),
-                        ),
-                      ),
+                    ?hiddenInputLayer,
                   ],
                 ),
               ),

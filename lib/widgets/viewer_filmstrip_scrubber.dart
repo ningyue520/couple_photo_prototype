@@ -1,6 +1,7 @@
 import 'dart:math' as math;
 
 import 'package:flutter/foundation.dart';
+import 'package:flutter/scheduler.dart';
 import 'package:material_ui/material_ui.dart';
 
 import '../models/album_model.dart';
@@ -77,6 +78,7 @@ class _ViewerFilmstripScrubberState extends State<ViewerFilmstripScrubber> {
 
   bool _isScrubbing = false;
   bool _isSyncingFromPage = false;
+  int _syncAnimGen = 0;
   int _activeTouchPointers = 0;
   int _lastReportedIndex = -1;
   int _lastHapticMs = 0;
@@ -102,6 +104,12 @@ class _ViewerFilmstripScrubberState extends State<ViewerFilmstripScrubber> {
       oldWidget.pageListenable?.removeListener(_onPageListenableTick);
       widget.pageListenable?.addListener(_onPageListenableTick);
     }
+    final bool nowHiddenByCount =
+        widget.entries.isEmpty ||
+        (!widget.showForSinglePhoto && widget.entries.length <= 1);
+    if (nowHiddenByCount || (!widget.visible && oldWidget.visible)) {
+      _resetInteractionState(notifyParent: true);
+    }
     if (!_isScrubbing &&
         (oldWidget.currentIndex != widget.currentIndex ||
             oldWidget.entries.length != widget.entries.length)) {
@@ -115,12 +123,26 @@ class _ViewerFilmstripScrubberState extends State<ViewerFilmstripScrubber> {
     }
   }
 
-  @override
-  void dispose() {
+  void _resetInteractionState({required bool notifyParent}) {
+    _syncAnimGen++;
+    _isSyncingFromPage = false;
+    if (_isScrubbing) {
+      _isScrubbing = false;
+      if (notifyParent) {
+        widget.onScrubStateChanged?.call(false);
+      }
+    }
     if (_activeTouchPointers > 0) {
       _activeTouchPointers = 0;
-      widget.onPointerTouchChanged?.call(false);
+      if (notifyParent) {
+        widget.onPointerTouchChanged?.call(false);
+      }
     }
+  }
+
+  @override
+  void dispose() {
+    _resetInteractionState(notifyParent: true);
     widget.pageListenable?.removeListener(_onPageListenableTick);
     _scrollController.dispose();
     _focusCoordinator.dispose();
@@ -169,12 +191,33 @@ class _ViewerFilmstripScrubberState extends State<ViewerFilmstripScrubber> {
     if ((_scrollController.offset - targetOffset).abs() < 0.35) {
       return;
     }
+    _syncAnimGen++;
     _isSyncingFromPage = true;
     try {
       _scrollController.jumpTo(targetOffset);
     } finally {
       _isSyncingFromPage = false;
     }
+  }
+
+  void _animateStripToOffset(double targetOffset, {required Duration duration}) {
+    if (!_scrollController.hasClients ||
+        !_scrollController.position.haveDimensions) {
+      return;
+    }
+    final int animGen = ++_syncAnimGen;
+    _isSyncingFromPage = true;
+    _scrollController
+        .animateTo(
+          targetOffset,
+          duration: duration,
+          curve: AppMotion.switchCurve,
+        )
+        .whenComplete(() {
+          if (animGen == _syncAnimGen) {
+            _isSyncingFromPage = false;
+          }
+        });
   }
 
   void _emitCrownTick(int targetIndex) {
@@ -189,15 +232,23 @@ class _ViewerFilmstripScrubberState extends State<ViewerFilmstripScrubber> {
   }
 
   bool _handleScrollNotification(ScrollNotification notification) {
-    if (_isSyncingFromPage || widget.entries.isEmpty) return false;
+    if (widget.entries.isEmpty) return false;
 
     if (notification is ScrollStartNotification &&
         notification.dragDetails != null) {
+      // 用户主动拖拽时立即取消任何程序驱动动画令牌，防止 _isSyncingFromPage 吞掉滑扫。
+      _syncAnimGen++;
+      _isSyncingFromPage = false;
       if (!_isScrubbing) {
         _isScrubbing = true;
         widget.onScrubStateChanged?.call(true);
       }
-    } else if (notification is ScrollUpdateNotification && _isScrubbing) {
+      return false;
+    }
+
+    if (_isSyncingFromPage) return false;
+
+    if (notification is ScrollUpdateNotification && _isScrubbing) {
       final double exactPage =
           (notification.metrics.pixels / ViewerFilmstripScrubber.itemExtent)
               .clamp(0.0, (widget.entries.length - 1).toDouble());
@@ -238,18 +289,12 @@ class _ViewerFilmstripScrubberState extends State<ViewerFilmstripScrubber> {
                 _scrollController.position.maxScrollExtent,
               );
           if ((_scrollController.offset - snapOffset).abs() > 0.5) {
-            _isSyncingFromPage = true;
-            _scrollController
-                .animateTo(
-                  snapOffset,
-                  duration: AppMotion.reduceMotionOf(context)
-                      ? Duration.zero
-                      : const Duration(milliseconds: 140),
-                  curve: AppMotion.switchCurve,
-                )
-                .whenComplete(() {
-                  _isSyncingFromPage = false;
-                });
+            _animateStripToOffset(
+              snapOffset,
+              duration: AppMotion.reduceMotionOf(context)
+                  ? Duration.zero
+                  : const Duration(milliseconds: 140),
+            );
           }
         }
       });
@@ -273,16 +318,7 @@ class _ViewerFilmstripScrubberState extends State<ViewerFilmstripScrubber> {
       if (AppMotion.reduceMotionOf(context)) {
         _jumpStripToPage(index.toDouble());
       } else {
-        _isSyncingFromPage = true;
-        _scrollController
-            .animateTo(
-              target,
-              duration: AppMotion.quickSwitch,
-              curve: AppMotion.switchCurve,
-            )
-            .whenComplete(() {
-              _isSyncingFromPage = false;
-            });
+        _animateStripToOffset(target, duration: AppMotion.quickSwitch);
       }
     }
   }
@@ -326,6 +362,7 @@ class _ViewerFilmstripScrubberState extends State<ViewerFilmstripScrubber> {
                     (viewportW - ViewerFilmstripScrubber.itemExtent) * 0.5,
                   );
 
+                  final Color edgeFadeColor = theme.canvasBase;
                   return Listener(
                     behavior: HitTestBehavior.translucent,
                     onPointerDown: _handlePointerDown,
@@ -333,53 +370,81 @@ class _ViewerFilmstripScrubberState extends State<ViewerFilmstripScrubber> {
                     onPointerCancel: _handlePointerUpOrCancel,
                     child: NotificationListener<ScrollNotification>(
                       onNotification: _handleScrollNotification,
-                      child: ShaderMask(
-                        blendMode: BlendMode.dstIn,
-                        shaderCallback: (Rect bounds) {
-                          final double edge = (24.0 /
-                                  math.max(48.0, bounds.width))
-                              .clamp(0.02, 0.25);
-                          return LinearGradient(
-                            begin: Alignment.centerLeft,
-                            end: Alignment.centerRight,
-                            colors: const <Color>[
-                              Colors.transparent,
-                              Colors.white,
-                              Colors.white,
-                              Colors.transparent,
-                            ],
-                            stops: <double>[0.0, edge, 1.0 - edge, 1.0],
-                          ).createShader(bounds);
-                        },
-                        child: ListView.builder(
-                          key: const Key('viewer_filmstrip_list'),
-                          controller: _scrollController,
-                          scrollDirection: Axis.horizontal,
-                          physics: const BouncingScrollPhysics(
-                            parent: AlwaysScrollableScrollPhysics(),
+                      child: Stack(
+                        fit: StackFit.expand,
+                        children: <Widget>[
+                          ListView.builder(
+                            key: const Key('viewer_filmstrip_list'),
+                            controller: _scrollController,
+                            scrollDirection: Axis.horizontal,
+                            physics: const BouncingScrollPhysics(
+                              parent: AlwaysScrollableScrollPhysics(),
+                            ),
+                            padding: EdgeInsets.symmetric(horizontal: sidePad),
+                            itemExtent: ViewerFilmstripScrubber.itemExtent,
+                            itemCount: widget.entries.length,
+                            scrollCacheExtent: const ScrollCacheExtent.pixels(
+                              ViewerFilmstripScrubber.itemExtent * 12,
+                            ),
+                            itemBuilder: (context, index) {
+                              final photo = widget.entries[index].photo;
+                              return _FilmstripFrameCell(
+                                key: ValueKey<String>(
+                                  'filmstrip_frame_${photo.id}',
+                                ),
+                                index: index,
+                                totalCount: widget.entries.length,
+                                isSelected: index == widget.currentIndex,
+                                photo: photo,
+                                theme: theme,
+                                dpr: dpr,
+                                proximityListenable:
+                                    _focusCoordinator.listenableFor(index),
+                                onTap: () => _handleFrameTap(index),
+                              );
+                            },
                           ),
-                          padding: EdgeInsets.symmetric(horizontal: sidePad),
-                          itemExtent: ViewerFilmstripScrubber.itemExtent,
-                          itemCount: widget.entries.length,
-                          scrollCacheExtent: const ScrollCacheExtent.pixels(
-                            ViewerFilmstripScrubber.itemExtent * 12,
-                          ),
-                          itemBuilder: (context, index) {
-                            final photo = widget.entries[index].photo;
-                            return _FilmstripFrameCell(
-                              key: ValueKey<String>(
-                                'filmstrip_frame_${photo.id}',
+                          Positioned(
+                            left: 0,
+                            top: 0,
+                            bottom: 0,
+                            width: 24,
+                            child: IgnorePointer(
+                              child: DecoratedBox(
+                                decoration: BoxDecoration(
+                                  gradient: LinearGradient(
+                                    begin: Alignment.centerLeft,
+                                    end: Alignment.centerRight,
+                                    colors: <Color>[
+                                      edgeFadeColor.withValues(alpha: 0.88),
+                                      edgeFadeColor.withValues(alpha: 0.0),
+                                    ],
+                                  ),
+                                ),
                               ),
-                              index: index,
-                              photo: photo,
-                              theme: theme,
-                              dpr: dpr,
-                              proximityListenable:
-                                  _focusCoordinator.listenableFor(index),
-                              onTap: () => _handleFrameTap(index),
-                            );
-                          },
-                        ),
+                            ),
+                          ),
+                          Positioned(
+                            right: 0,
+                            top: 0,
+                            bottom: 0,
+                            width: 24,
+                            child: IgnorePointer(
+                              child: DecoratedBox(
+                                decoration: BoxDecoration(
+                                  gradient: LinearGradient(
+                                    begin: Alignment.centerLeft,
+                                    end: Alignment.centerRight,
+                                    colors: <Color>[
+                                      edgeFadeColor.withValues(alpha: 0.0),
+                                      edgeFadeColor.withValues(alpha: 0.88),
+                                    ],
+                                  ),
+                                ),
+                              ),
+                            ),
+                          ),
+                        ],
                       ),
                     ),
                   );
@@ -494,6 +559,8 @@ class _FilmstripFrameCell extends StatelessWidget {
   const _FilmstripFrameCell({
     super.key,
     required this.index,
+    required this.totalCount,
+    required this.isSelected,
     required this.photo,
     required this.theme,
     required this.dpr,
@@ -505,6 +572,8 @@ class _FilmstripFrameCell extends StatelessWidget {
   static const double _fixedFrameHeight = 30.0;
 
   final int index;
+  final int totalCount;
+  final bool isSelected;
   final PhotoItem photo;
   final AdaptivePhotoTheme theme;
   final double dpr;
@@ -558,67 +627,79 @@ class _FilmstripFrameCell extends StatelessWidget {
         ? theme.canvasBase
         : Colors.black;
 
-    return GestureDetector(
-      behavior: HitTestBehavior.opaque,
-      onTap: onTap,
-      child: Center(
-        child: ValueListenableBuilder<double>(
-          valueListenable: proximityListenable,
-          child: thumbImage,
-          builder: (context, proximity, child) {
-            final double eased = Curves.easeOutCubic.transform(
-              proximity.clamp(0.0, 1.0),
-            );
-            // 固定外框 + 等比微缩（0.86 -> 1.00），去除 16% 横向拉胖防变形与撞邻帧，每帧 0 layout
-            final double uniformScale = 0.86 + 0.14 * eased;
-            final double dimAlpha = (1.0 - eased) * (theme.isLight ? 0.22 : 0.30);
+    final String trimmedCaption = photo.caption.trim();
+    final String frameSemanticLabel = trimmedCaption.isNotEmpty
+        ? '第 ${index + 1} 张，共 $totalCount 张，$trimmedCaption'
+        : '第 ${index + 1} 张，共 $totalCount 张';
 
-            return Transform.scale(
-              scale: uniformScale,
-              child: SizedBox(
-                width: _fixedFrameWidth,
-                height: _fixedFrameHeight,
-                child: DecoratedBox(
-                  decoration: BoxDecoration(
-                    borderRadius: BorderRadius.circular(5.5),
-                    color: theme.surfaceSecondary,
-                    border: Border.all(
-                      color: eased > 0.35
-                          ? theme.accent
-                          : theme.cardBorderColor.withValues(alpha: 0.78),
-                      width: eased > 0.35 ? 1.4 : 0.6,
+    return Semantics(
+      button: true,
+      selected: isSelected,
+      excludeSemantics: true,
+      label: frameSemanticLabel,
+      child: GestureDetector(
+        behavior: HitTestBehavior.opaque,
+        onTap: onTap,
+        child: Center(
+          child: ValueListenableBuilder<double>(
+            valueListenable: proximityListenable,
+            child: thumbImage,
+            builder: (context, proximity, child) {
+              final double eased = Curves.easeOutCubic.transform(
+                proximity.clamp(0.0, 1.0),
+              );
+              // 固定外框 + 等比微缩（0.86 -> 1.00），去除 16% 横向拉胖防变形与撞邻帧，每帧 0 layout
+              final double uniformScale = 0.86 + 0.14 * eased;
+              final double dimAlpha =
+                  (1.0 - eased) * (theme.isLight ? 0.22 : 0.30);
+
+              return Transform.scale(
+                scale: uniformScale,
+                child: SizedBox(
+                  width: _fixedFrameWidth,
+                  height: _fixedFrameHeight,
+                  child: DecoratedBox(
+                    decoration: BoxDecoration(
+                      borderRadius: BorderRadius.circular(5.5),
+                      color: theme.surfaceSecondary,
+                      border: Border.all(
+                        color: eased > 0.35
+                            ? theme.accent
+                            : theme.cardBorderColor.withValues(alpha: 0.78),
+                        width: eased > 0.35 ? 1.4 : 0.6,
+                      ),
+                      boxShadow: eased > 0.45
+                          ? <BoxShadow>[
+                              BoxShadow(
+                                color: theme.subtleShadowColor,
+                                blurRadius: 6.0,
+                                offset: const Offset(0, 2),
+                              ),
+                            ]
+                          : null,
                     ),
-                    boxShadow: eased > 0.45
-                        ? <BoxShadow>[
-                            BoxShadow(
-                              color: theme.subtleShadowColor,
-                              blurRadius: 6.0,
-                              offset: const Offset(0, 2),
-                            ),
-                          ]
-                        : null,
-                  ),
-                  child: ClipRRect(
-                    borderRadius: BorderRadius.circular(5.0),
-                    child: Stack(
-                      fit: StackFit.expand,
-                      children: <Widget>[
-                        child!,
-                        if (dimAlpha > 0.01)
-                          IgnorePointer(
-                            child: ColoredBox(
-                              color: inactiveVeilColor.withValues(
-                                alpha: dimAlpha,
+                    child: ClipRRect(
+                      borderRadius: BorderRadius.circular(5.0),
+                      child: Stack(
+                        fit: StackFit.expand,
+                        children: <Widget>[
+                          child!,
+                          if (dimAlpha > 0.01)
+                            IgnorePointer(
+                              child: ColoredBox(
+                                color: inactiveVeilColor.withValues(
+                                  alpha: dimAlpha,
+                                ),
                               ),
                             ),
-                          ),
-                      ],
+                        ],
+                      ),
                     ),
                   ),
                 ),
-              ),
-            );
-          },
+              );
+            },
+          ),
         ),
       ),
     );
@@ -644,8 +725,11 @@ class _SafeFirstFrameThumb extends StatefulWidget {
 class _SafeFirstFrameThumbState extends State<_SafeFirstFrameThumb> {
   ImageStream? _stream;
   ImageStreamListener? _listener;
+  ImageStreamCompleterHandle? _keepAliveHandle;
   ImageInfo? _imageInfo;
   bool _failed = false;
+  bool _resolvingStream = false;
+  int _resolveGen = 0;
 
   @override
   void initState() {
@@ -663,25 +747,53 @@ class _SafeFirstFrameThumbState extends State<_SafeFirstFrameThumb> {
     }
   }
 
+  void _releaseKeepAlive() {
+    _keepAliveHandle?.dispose();
+    _keepAliveHandle = null;
+  }
+
+  void _safeMarkFailed(int gen) {
+    if (!mounted || gen != _resolveGen) return;
+    if (_resolvingStream) {
+      _failed = true;
+      return;
+    }
+    final phase = SchedulerBinding.instance.schedulerPhase;
+    if (phase == SchedulerPhase.persistentCallbacks ||
+        phase == SchedulerPhase.midFrameMicrotasks) {
+      WidgetsBinding.instance.addPostFrameCallback((_) {
+        if (!mounted || gen != _resolveGen) return;
+        setState(() {
+          _failed = true;
+        });
+      });
+    } else {
+      setState(() {
+        _failed = true;
+      });
+    }
+  }
+
   void _resolve() {
+    final int gen = ++_resolveGen;
     final stream = widget.provider.resolve(ImageConfiguration.empty);
     _stream = stream;
-    ImageStreamCompleterHandle? keepAliveHandle;
     bool settled = false;
 
-    void releaseKeepAlive() {
+    void finishKeepAlive() {
       if (settled) return;
       settled = true;
-      keepAliveHandle?.dispose();
-      keepAliveHandle = null;
+      if (gen == _resolveGen) {
+        _releaseKeepAlive();
+      }
     }
 
     final listener = ImageStreamListener(
       (ImageInfo info, bool synchronousCall) {
-        releaseKeepAlive();
-        if (!mounted) return;
+        finishKeepAlive();
+        if (!mounted || gen != _resolveGen) return;
         final cloned = info.clone();
-        if (synchronousCall) {
+        if (synchronousCall || _resolvingStream) {
           _imageInfo?.dispose();
           _imageInfo = cloned;
           _failed = false;
@@ -694,28 +806,31 @@ class _SafeFirstFrameThumbState extends State<_SafeFirstFrameThumb> {
         }
       },
       onError: (_, _) {
-        releaseKeepAlive();
-        if (!mounted) return;
-        setState(() {
-          _failed = true;
-        });
+        finishKeepAlive();
+        _safeMarkFailed(gen);
       },
     );
     _listener = listener;
-    keepAliveHandle = stream.completer?.keepAlive();
-    stream.addListener(listener);
+    _resolvingStream = true;
+    try {
+      _keepAliveHandle = stream.completer?.keepAlive();
+      stream.addListener(listener);
+    } finally {
+      _resolvingStream = false;
+    }
     if (settled) {
-      keepAliveHandle?.dispose();
-      keepAliveHandle = null;
+      _releaseKeepAlive();
     }
   }
 
   void _detach() {
+    _resolveGen++;
     if (_stream != null && _listener != null) {
       _stream!.removeListener(_listener!);
     }
     _stream = null;
     _listener = null;
+    _releaseKeepAlive();
   }
 
   @override

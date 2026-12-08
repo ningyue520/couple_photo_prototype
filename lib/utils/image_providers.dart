@@ -1,3 +1,4 @@
+import 'dart:async';
 import 'dart:io';
 import 'dart:math' as math;
 import 'dart:ui' as ui;
@@ -51,7 +52,7 @@ class FirstFrameImageProvider extends ImageProvider<FirstFrameImageProvider> {
       ];
       return true;
     }());
-    return OneFrameImageStreamCompleter(
+    return _GuardedOneFrameImageStreamCompleter(
       _loadFirstFrame(key),
       informationCollector: collector,
     );
@@ -135,6 +136,24 @@ class FirstFrameImageProvider extends ImageProvider<FirstFrameImageProvider> {
       );
     } catch (_) {
       PaintingBinding.instance.imageCache.evict(key);
+      final blobKey = PhotoImageProviders.extractSyncBlobKey(key.assetPath);
+      final effectivePath = PhotoImageProviders.resolveEffectivePath(
+        key.assetPath,
+        preferOriginal: key.preferOriginal,
+      );
+      if (!effectivePath.startsWith('assets/') &&
+          !effectivePath.startsWith(PhotoImageProviders.syncBlobScheme)) {
+        final evictedSyncKeys = PhotoImageProviders._evictDiskThumbnailAndCollectSyncKeys(
+          sha256: blobKey,
+          thumbPath: effectivePath,
+        );
+        for (final syncKey in evictedSyncKeys) {
+          PhotoImageProviders.notifyMissingSyncBlob(
+            '${PhotoImageProviders.syncBlobScheme}$syncKey',
+            preferOriginal: key.preferOriginal,
+          );
+        }
+      }
       rethrow;
     } finally {
       codec?.dispose();
@@ -164,6 +183,47 @@ class FirstFrameImageProvider extends ImageProvider<FirstFrameImageProvider> {
       '"$assetPath", targetWidth: $targetWidth, '
       'targetHeight: $targetHeight, scale: $scale, '
       'preferOriginal: $preferOriginal)';
+}
+
+/// 具备 `onDisposed` 守卫的单帧图像流完成器：
+/// 彻底防止异步首帧解码完成时流已被提前释放（如胶片条快速滑出视口）触发
+/// Flutter `OneFrameImageStreamCompleter` 的 `Bad state: Stream has been disposed.` 崩溃，
+/// 并同步释放多余的 `ImageInfo` 显存句柄防止泄漏。
+class _GuardedOneFrameImageStreamCompleter extends ImageStreamCompleter {
+  _GuardedOneFrameImageStreamCompleter(
+    Future<ImageInfo> imageFuture, {
+    InformationCollector? informationCollector,
+  }) {
+    unawaited(
+      imageFuture.then<void>(
+        (ImageInfo image) {
+          if (_disposed) {
+            image.dispose();
+            return;
+          }
+          setImage(image);
+        },
+        onError: (Object exception, StackTrace stack) {
+          if (_disposed) return;
+          reportError(
+            context: ErrorDescription('resolving a single-frame image stream'),
+            exception: exception,
+            stack: stack,
+            informationCollector: informationCollector,
+            silent: true,
+          );
+        },
+      ),
+    );
+  }
+
+  bool _disposed = false;
+
+  @override
+  void onDisposed() {
+    _disposed = true;
+    super.onDisposed();
+  }
 }
 
 /// 磁盘缩略图优先解码器：热路径零同步 `File.existsSync()`，
@@ -212,7 +272,8 @@ class _DiskThumbnailImageProvider
         targetHeight: key.targetHeight,
       );
     } catch (_) {
-      PhotoImageProviders.evictDiskThumbnail(
+      final evictedThumbSyncKeys =
+          PhotoImageProviders._evictDiskThumbnailAndCollectSyncKeys(
         sha256: key.sha256,
         thumbPath: key.thumbPath,
       );
@@ -224,6 +285,22 @@ class _DiskThumbnailImageProvider
         );
       } catch (_) {
         PaintingBinding.instance.imageCache.evict(key);
+        final evictedFallbackSyncKeys =
+            PhotoImageProviders._evictDiskThumbnailAndCollectSyncKeys(
+          sha256: key.sha256,
+          thumbPath: key.fallbackPath,
+        );
+        if (!key.fallbackPath.startsWith(PhotoImageProviders.syncBlobScheme)) {
+          final allEvictedSyncKeys = <String>{
+            ...evictedThumbSyncKeys,
+            ...evictedFallbackSyncKeys,
+          };
+          for (final syncKey in allEvictedSyncKeys) {
+            PhotoImageProviders.notifyMissingSyncBlob(
+              '${PhotoImageProviders.syncBlobScheme}$syncKey',
+            );
+          }
+        }
         rethrow;
       }
     }
@@ -485,20 +562,89 @@ class PhotoImageProviders {
     return existing;
   }
 
-  /// 磁盘缩略图读取失败或外部清理时驱逐内存注册表与关联 Provider 缓存，后续自动回退原图。
+  /// 磁盘缩略图或同步缓存图读取失败、外部清理时，同步驱逐磁盘缩略图与同步图路径映射及关联 Provider 缓存，
+  /// 确保本地同步缓存图损坏或被清理后能重新触发 `notifyMissingSyncBlob` 补拉。
   static void evictDiskThumbnail({String? sha256, String? thumbPath}) {
-    final normalizedSha = sha256?.trim().toLowerCase();
+    _evictDiskThumbnailAndCollectSyncKeys(
+      sha256: sha256,
+      thumbPath: thumbPath,
+    );
+  }
+
+  static Set<String> _evictDiskThumbnailAndCollectSyncKeys({
+    String? sha256,
+    String? thumbPath,
+  }) {
+    final evictedSyncKeys = <String>{};
+    final evictedPaths = <String>{};
+    final evictedVirtualUrisLower = <String>{};
+
+    final rawSha = sha256?.trim();
+    final normalizedSha = rawSha != null && rawSha.isNotEmpty
+        ? (extractSyncBlobKey(rawSha) ?? rawSha.toLowerCase())
+        : null;
     if (normalizedSha != null && normalizedSha.isNotEmpty) {
-      _diskThumbPathBySha256.remove(normalizedSha);
+      final removedDisk = _diskThumbPathBySha256.remove(normalizedSha);
+      if (removedDisk != null && removedDisk.isNotEmpty) {
+        evictedPaths.add(removedDisk);
+      }
+      final removedSyncThumb = _syncBlobThumbPathByKey.remove(normalizedSha);
+      if (removedSyncThumb != null && removedSyncThumb.isNotEmpty) {
+        evictedSyncKeys.add(normalizedSha);
+        evictedPaths.add(removedSyncThumb);
+      }
+      final removedSyncOriginal =
+          _syncBlobOriginalPathByKey.remove(normalizedSha);
+      if (removedSyncOriginal != null && removedSyncOriginal.isNotEmpty) {
+        evictedSyncKeys.add(normalizedSha);
+        evictedPaths.add(removedSyncOriginal);
+      }
+      evictedVirtualUrisLower.add('$syncBlobScheme$normalizedSha');
     }
+
     final normalizedPath = thumbPath?.trim();
     if (normalizedPath != null && normalizedPath.isNotEmpty) {
+      evictedPaths.add(normalizedPath);
+      final pathSyncKey = extractSyncBlobKey(normalizedPath);
+      if (pathSyncKey != null && pathSyncKey.isNotEmpty) {
+        evictedVirtualUrisLower.add('$syncBlobScheme$pathSyncKey');
+      }
       _diskThumbPathBySha256.removeWhere((_, path) => path == normalizedPath);
-      _diskThumbProviderCache.removeWhere(
-        (key, _) => key.$1 == normalizedPath,
-      );
-      _cache.removeWhere((key, _) => key.$1 == normalizedPath);
+      _syncBlobThumbPathByKey.removeWhere((key, path) {
+        if (path == normalizedPath) {
+          evictedSyncKeys.add(key);
+          evictedVirtualUrisLower.add('$syncBlobScheme$key');
+          return true;
+        }
+        return false;
+      });
+      _syncBlobOriginalPathByKey.removeWhere((key, path) {
+        if (path == normalizedPath) {
+          evictedSyncKeys.add(key);
+          evictedVirtualUrisLower.add('$syncBlobScheme$key');
+          return true;
+        }
+        return false;
+      });
     }
+
+    if (evictedPaths.isNotEmpty || evictedVirtualUrisLower.isNotEmpty) {
+      bool matchesEvicted(String candidate) {
+        if (evictedPaths.contains(candidate)) return true;
+        if (evictedVirtualUrisLower.isNotEmpty &&
+            evictedVirtualUrisLower.contains(candidate.trim().toLowerCase())) {
+          return true;
+        }
+        return false;
+      }
+
+      _diskThumbProviderCache.removeWhere(
+        (key, _) => matchesEvicted(key.$1) || matchesEvicted(key.$2),
+      );
+      _cache.removeWhere((key, _) => matchesEvicted(key.$1));
+    }
+
+    return evictedSyncKeys;
   }
 
   static ImageProvider<Object> resolveBase(

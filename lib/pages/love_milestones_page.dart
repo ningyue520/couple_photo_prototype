@@ -83,13 +83,16 @@ class _LoveMilestonesPageState extends State<LoveMilestonesPage> {
   final ScrollController _timelineScrollController = ScrollController();
   bool _descending = true;
   int _ritualsRevision = 0;
+  int _coupleRevision = 0;
   int? _selectedYearFilter;
+  bool _opening = false;
 
-  // 按 (libraryRevision, interactionRevision, ritualsVersion) 记忆化节点、年份汇总、邮票精选与过滤行表，
+  // 按 (libraryRevision, interactionRevision, ritualsVersion, coupleVersion) 记忆化节点、年份汇总、邮票精选与过滤行表，
   // 避免栈底被 interactionStore 选色唤醒或切年/排序时重复 O(N) 排序与遍历分配。
   int _cachedLibRev = -1;
   int _cachedInterRev = -1;
   int _cachedRitualsRev = -1;
+  int _cachedCoupleRev = -1;
   Object? _cachedRitualsState;
   String _cachedTodayKey = '';
   List<LoveMilestoneNode> _cachedDescNodes = const <LoveMilestoneNode>[];
@@ -116,6 +119,7 @@ class _LoveMilestonesPageState extends State<LoveMilestonesPage> {
     widget.libraryStore.addListener(_onStoreChanged);
     widget.interactionStore.addListener(_onStoreChanged);
     widget.ritualsStore?.addListener(_onRitualsChanged);
+    widget.coupleSpaceStore?.addListener(_onCoupleChanged);
   }
 
   @override
@@ -125,17 +129,27 @@ class _LoveMilestonesPageState extends State<LoveMilestonesPage> {
       oldWidget.libraryStore.removeListener(_onStoreChanged);
       widget.libraryStore.addListener(_onStoreChanged);
       _cachedLibRev = -1;
+      _cachedViewValid = false;
     }
     if (oldWidget.interactionStore != widget.interactionStore) {
       oldWidget.interactionStore.removeListener(_onStoreChanged);
       widget.interactionStore.addListener(_onStoreChanged);
       _cachedInterRev = -1;
+      _cachedViewValid = false;
     }
     if (oldWidget.ritualsStore != widget.ritualsStore) {
       oldWidget.ritualsStore?.removeListener(_onRitualsChanged);
       widget.ritualsStore?.addListener(_onRitualsChanged);
       _ritualsRevision++;
       _cachedRitualsRev = -1;
+      _cachedViewValid = false;
+    }
+    if (oldWidget.coupleSpaceStore != widget.coupleSpaceStore) {
+      oldWidget.coupleSpaceStore?.removeListener(_onCoupleChanged);
+      widget.coupleSpaceStore?.addListener(_onCoupleChanged);
+      _coupleRevision++;
+      _cachedCoupleRev = -1;
+      _cachedViewValid = false;
     }
   }
 
@@ -145,6 +159,7 @@ class _LoveMilestonesPageState extends State<LoveMilestonesPage> {
     widget.libraryStore.removeListener(_onStoreChanged);
     widget.interactionStore.removeListener(_onStoreChanged);
     widget.ritualsStore?.removeListener(_onRitualsChanged);
+    widget.coupleSpaceStore?.removeListener(_onCoupleChanged);
     super.dispose();
   }
 
@@ -159,6 +174,75 @@ class _LoveMilestonesPageState extends State<LoveMilestonesPage> {
     if (mounted) {
       setState(() {});
     }
+  }
+
+  void _onCoupleChanged() {
+    _coupleRevision++;
+    if (mounted) {
+      setState(() {});
+    }
+  }
+
+  bool _isPhotoHiddenForMe(String photoId) {
+    final CoupleSpaceStore? coupleStore = widget.coupleSpaceStore;
+    if (coupleStore == null || !coupleStore.isPaired) return false;
+    final canonical = coupleStore.mergeEngine.resolveCanonicalPhotoId(photoId);
+    final rec = coupleStore.mergeEngine.photos[canonical];
+    return rec != null &&
+        rec.hiddenByMemberIds.contains(coupleStore.myMemberId);
+  }
+
+  List<LoveMilestoneNode> _filterHiddenMilestones(
+    List<LoveMilestoneNode> rawNodes,
+  ) {
+    final CoupleSpaceStore? coupleStore = widget.coupleSpaceStore;
+    if (coupleStore == null || !coupleStore.isPaired) {
+      return rawNodes;
+    }
+    final filtered = <LoveMilestoneNode>[];
+    for (final node in rawNodes) {
+      final entry = node.photoEntry;
+      if (entry == null || !_isPhotoHiddenForMe(entry.photo.id)) {
+        filtered.add(node);
+        continue;
+      }
+      switch (node.kind) {
+        case MilestoneKind.firstPhoto:
+        case MilestoneKind.photoCountMilestone:
+        case MilestoneKind.firstCouplePhoto:
+        case MilestoneKind.firstFootprintCity:
+        case MilestoneKind.footprintCitiesMilestone:
+        case MilestoneKind.firstVoiceNote:
+          continue;
+        case MilestoneKind.togetherDaysMilestone:
+        case MilestoneKind.anniversaryMoment:
+        case MilestoneKind.firstNewYear:
+        case MilestoneKind.bucketVolume1Complete:
+        case MilestoneKind.firstOpenedCapsule:
+          filtered.add(
+            LoveMilestoneNode(
+              id: node.id,
+              kind: node.kind,
+              date: node.date,
+              dateLabel: node.dateLabel,
+              year: node.year,
+              badgeLabel: node.badgeLabel,
+              title: node.title,
+              subtitle: node.kind == MilestoneKind.bucketVolume1Complete
+                  ? node.subtitle
+                  : '${node.dateLabel} · ${node.kind.categoryLabel}',
+              capsule: node.capsule,
+            ),
+          );
+      }
+    }
+    return List<LoveMilestoneNode>.unmodifiable(filtered);
+  }
+
+  void _scrollTimelineToTop() {
+    if (!_timelineScrollController.hasClients) return;
+    if (_timelineScrollController.offset <= 0.5) return;
+    _timelineScrollController.jumpTo(0.0);
   }
 
   ({
@@ -182,16 +266,19 @@ class _LoveMilestonesPageState extends State<LoveMilestonesPage> {
         libRev != _cachedLibRev ||
         interRev != _cachedInterRev ||
         _ritualsRevision != _cachedRitualsRev ||
+        _coupleRevision != _cachedCoupleRev ||
         !identical(ritualsState, _cachedRitualsState) ||
         todayKey != _cachedTodayKey;
 
     if (storeChanged) {
-      _cachedDescNodes = MilestoneTimelineService.build(
-        libraryStore: widget.libraryStore,
-        interactionStore: widget.interactionStore,
-        ritualsStore: widget.ritualsStore,
-        descending: true,
-        now: now,
+      _cachedDescNodes = _filterHiddenMilestones(
+        MilestoneTimelineService.build(
+          libraryStore: widget.libraryStore,
+          interactionStore: widget.interactionStore,
+          ritualsStore: widget.ritualsStore,
+          descending: true,
+          now: now,
+        ),
       );
       _cachedAscNodes = null;
       _cachedRowsDescending = null;
@@ -239,6 +326,7 @@ class _LoveMilestonesPageState extends State<LoveMilestonesPage> {
       _cachedLibRev = libRev;
       _cachedInterRev = interRev;
       _cachedRitualsRev = _ritualsRevision;
+      _cachedCoupleRev = _coupleRevision;
       _cachedRitualsState = ritualsState;
       _cachedTodayKey = todayKey;
     }
@@ -276,7 +364,9 @@ class _LoveMilestonesPageState extends State<LoveMilestonesPage> {
             );
       final List<LoveMilestoneNode> stampNodes =
           List<LoveMilestoneNode>.unmodifiable(
-            visibleNodes.where((n) => n.hasPhoto).take(8),
+            visibleNodes
+                .where((n) => n.hasPhoto && n.photoEntry != null)
+                .take(8),
           );
       final List<_TimelineSliverRow> visibleRows = effectiveYearFilter == null
           ? _cachedRows
@@ -314,6 +404,7 @@ class _LoveMilestonesPageState extends State<LoveMilestonesPage> {
 
   void _toggleSortOrder() {
     unawaited(HapticsService.instance.trigger(HapticCue.glassSwitch));
+    _scrollTimelineToTop();
     setState(() {
       _descending = !_descending;
     });
@@ -323,59 +414,133 @@ class _LoveMilestonesPageState extends State<LoveMilestonesPage> {
     LoveMilestoneNode node,
     AdaptivePhotoTheme theme,
   ) async {
+    if (_opening || !mounted) return;
+    if (ModalRoute.of(context)?.isCurrent != true) return;
+
     final capsule = node.capsule;
     if (capsule != null && capsule.isOpened) {
-      unawaited(HapticsService.instance.trigger(HapticCue.lightTap));
-      await showTimeCapsuleRevealExperience(
-        context,
-        theme: theme,
-        capsule: capsule,
-        libraryStore: widget.libraryStore,
-        ritualsStore: widget.ritualsStore,
-        isReplay: false,
-        skipEnvelopeToLetter: true,
-        mediaService: widget.mediaService,
-      );
+      final ritualsStore = widget.ritualsStore;
+      TimeCapsuleEntry targetCapsule = capsule;
+      if (ritualsStore != null) {
+        final latestCapsule = ritualsStore.timeCapsuleById(capsule.id);
+        if (latestCapsule == null || !latestCapsule.isOpened) {
+          GlassToast.show(
+            context,
+            '这封时光信已不在当前记录中',
+            theme: theme,
+            icon: Icons.mark_email_unread_outlined,
+          );
+          return;
+        }
+        targetCapsule = latestCapsule;
+      }
+      _opening = true;
+      try {
+        unawaited(HapticsService.instance.trigger(HapticCue.lightTap));
+        await showTimeCapsuleRevealExperience(
+          context,
+          theme: theme,
+          capsule: targetCapsule,
+          libraryStore: widget.libraryStore,
+          ritualsStore: widget.ritualsStore,
+          isReplay: false,
+          skipEnvelopeToLetter: true,
+          mediaService: widget.mediaService,
+        );
+      } finally {
+        _opening = false;
+      }
       return;
     }
 
     final entry = node.photoEntry;
     if (entry != null) {
-      unawaited(HapticsService.instance.trigger(HapticCue.lightTap));
-      _openPhotoEntry(entry);
+      await _openPhotoEntry(entry, theme);
     }
   }
 
-  void _openPhotoEntry(LibraryPhotoEntry entry) {
-    final latestAlbum = widget.libraryStore.albumById(entry.album.albumId);
-    final publicPhotos = latestAlbum == null
-        ? <LibraryPhotoEntry>[entry]
-        : latestAlbum.photos
-              .where(
-                (p) =>
-                    !MilestoneTimelineService.isForbiddenPrivatePath(
-                      p.assetPath,
-                    ) &&
-                    !MilestoneTimelineService.isForbiddenPrivatePath(
-                      p.motionVideoPath,
-                    ),
-              )
-              .map((p) => LibraryPhotoEntry(album: latestAlbum, photo: p))
-              .toList(growable: false);
+  Future<void> _openPhotoEntry(
+    LibraryPhotoEntry entry,
+    AdaptivePhotoTheme theme,
+  ) async {
+    if (_opening || !mounted) return;
+    if (ModalRoute.of(context)?.isCurrent != true) return;
 
-    final viewerEntries = publicPhotos.isNotEmpty
-        ? publicPhotos
-        : <LibraryPhotoEntry>[entry];
-    final targetIdx = viewerEntries.indexWhere(
+    final trashedPhotoIds = <String>{
+      for (final trash in widget.libraryStore.trashItems)
+        for (final p in trash.allPhotos) p.id,
+    };
+    if (trashedPhotoIds.contains(entry.photo.id) ||
+        _isPhotoHiddenForMe(entry.photo.id) ||
+        MilestoneTimelineService.isForbiddenPrivatePath(
+          entry.photo.assetPath,
+        ) ||
+        MilestoneTimelineService.isForbiddenPrivatePath(
+          entry.photo.motionVideoPath,
+        )) {
+      GlassToast.show(
+        context,
+        '该照片已隐藏、移入回收站、私密暗室或已删除',
+        theme: theme,
+        icon: Icons.photo_outlined,
+      );
+      return;
+    }
+
+    // 实时核验目标照片仍在当前公开相册（支持跨相册移动），严禁回退过期快照或错开第 0 张
+    var targetAlbum = widget.libraryStore.albumById(entry.album.albumId);
+    if (targetAlbum == null ||
+        !targetAlbum.photos.any((p) => p.id == entry.photo.id)) {
+      targetAlbum = null;
+      for (final album in widget.libraryStore.albums) {
+        if (album.photos.any((p) => p.id == entry.photo.id)) {
+          targetAlbum = album;
+          break;
+        }
+      }
+    }
+
+    if (targetAlbum == null) {
+      GlassToast.show(
+        context,
+        '该照片已移入回收站、私密暗室或已删除',
+        theme: theme,
+        icon: Icons.photo_outlined,
+      );
+      return;
+    }
+
+    final publicPhotos = targetAlbum.photos
+        .where(
+          (p) =>
+              !trashedPhotoIds.contains(p.id) &&
+              !_isPhotoHiddenForMe(p.id) &&
+              !MilestoneTimelineService.isForbiddenPrivatePath(p.assetPath) &&
+              !MilestoneTimelineService.isForbiddenPrivatePath(
+                p.motionVideoPath,
+              ),
+        )
+        .map((p) => LibraryPhotoEntry(album: targetAlbum!, photo: p))
+        .toList(growable: false);
+
+    final targetIdx = publicPhotos.indexWhere(
       (item) => item.photo.id == entry.photo.id,
     );
-    final initialIndex = targetIdx >= 0 ? targetIdx : 0;
+    if (targetIdx < 0) {
+      GlassToast.show(
+        context,
+        '该照片已隐藏、移入回收站、私密暗室或已删除',
+        theme: theme,
+        icon: Icons.photo_outlined,
+      );
+      return;
+    }
 
     final screenWidth = MediaQuery.sizeOf(context).width;
     final dpr = MediaQuery.devicePixelRatioOf(context);
     final double thumbDecodeWidth = math.min(screenWidth, 240.0);
     final thumbProviders = <String, ImageProvider>{
-      for (final item in viewerEntries)
+      for (final item in publicPhotos)
         item.photo.id: PhotoImageProviders.stillForTier(
           item.photo.assetPath,
           tier: PhotoDecodeTier.microGrid,
@@ -386,25 +551,33 @@ class _LoveMilestonesPageState extends State<LoveMilestonesPage> {
         ),
     };
 
-    Navigator.of(context).push<void>(
-      GalleryPageRoute<void>(
-        builder: (_) => PhotoViewerPage(
-          entries: viewerEntries,
-          initialIndex: initialIndex,
-          libraryStore: widget.libraryStore,
-          interactionStore: widget.interactionStore,
-          thumbnailProviders: thumbProviders,
-          ritualsStore: widget.ritualsStore,
-          coupleSpaceStore: widget.coupleSpaceStore,
+    _opening = true;
+    try {
+      unawaited(HapticsService.instance.trigger(HapticCue.lightTap));
+      await Navigator.of(context).push<void>(
+        GalleryPageRoute<void>(
+          builder: (_) => PhotoViewerPage(
+            entries: publicPhotos,
+            initialIndex: targetIdx,
+            libraryStore: widget.libraryStore,
+            interactionStore: widget.interactionStore,
+            thumbnailProviders: thumbProviders,
+            ritualsStore: widget.ritualsStore,
+            coupleSpaceStore: widget.coupleSpaceStore,
+          ),
         ),
-      ),
-    );
+      );
+    } finally {
+      _opening = false;
+    }
   }
 
   Future<void> _openExportPosterSheet(
     List<LoveMilestoneNode> nodes,
     AdaptivePhotoTheme theme,
   ) async {
+    if (_opening || !mounted) return;
+    if (ModalRoute.of(context)?.isCurrent != true) return;
     unawaited(HapticsService.instance.trigger(HapticCue.lightTap));
     if (nodes.isEmpty) {
       GlassToast.show(
@@ -415,21 +588,27 @@ class _LoveMilestonesPageState extends State<LoveMilestonesPage> {
       );
       return;
     }
-    await showGalleryModalSheet<void>(
-      context: context,
-      theme: theme,
-      showDragHandle: false,
-      contentPadding: EdgeInsets.zero,
-      maxHeightFactor: 0.90,
-      presentation: GallerySheetPresentation.dialog,
-      builder: (_) => _MilestonePosterExportSheet(
-        initialThemeId: widget.libraryStore.effectiveGalleryTheme(),
-        coupleLabel: widget.libraryStore.coupleLabel,
-        togetherDays: widget.libraryStore.togetherDays,
-        nodes: nodes,
-        mediaService: widget.mediaService ?? MediaImportService.instance,
-      ),
-    );
+    _opening = true;
+    try {
+      await showGalleryModalSheet<void>(
+        context: context,
+        theme: theme,
+        showDragHandle: false,
+        showFloatingClose: false,
+        contentPadding: EdgeInsets.zero,
+        maxHeightFactor: 0.90,
+        presentation: GallerySheetPresentation.dialog,
+        builder: (_) => _MilestonePosterExportSheet(
+          initialThemeId: widget.libraryStore.effectiveGalleryTheme(),
+          coupleLabel: widget.libraryStore.coupleLabel,
+          togetherDays: widget.libraryStore.togetherDays,
+          nodes: nodes,
+          mediaService: widget.mediaService ?? MediaImportService.instance,
+        ),
+      );
+    } finally {
+      _opening = false;
+    }
   }
 
   List<_TimelineSliverRow> _buildFlattenedRows(List<LoveMilestoneNode> nodes) {
@@ -556,27 +735,33 @@ class _LoveMilestonesPageState extends State<LoveMilestonesPage> {
               const Spacer(),
             Semantics(
               button: true,
+              excludeSemantics: true,
               label: _descending ? '当前最新在上，点击切换正序' : '当前正序，点击切换最新在上',
               child: SpringPressable(
                 key: const Key('milestones_sort_toggle_btn'),
                 onTap: _toggleSortOrder,
                 borderRadius: 999,
                 rippleColor: theme.accent,
-                child: Container(
-                  width: 36,
-                  height: 36,
-                  decoration: BoxDecoration(
-                    shape: BoxShape.circle,
-                    color: theme.cardSurfaceBg,
-                    border: Border.all(
-                      color: theme.cardBorderColor,
-                      width: theme.cardBorderWidth,
+                child: ConstrainedBox(
+                  constraints: const BoxConstraints(minWidth: 44, minHeight: 44),
+                  child: Center(
+                    child: Container(
+                      width: 36,
+                      height: 36,
+                      decoration: BoxDecoration(
+                        shape: BoxShape.circle,
+                        color: theme.cardSurfaceBg,
+                        border: Border.all(
+                          color: theme.cardBorderColor,
+                          width: theme.cardBorderWidth,
+                        ),
+                      ),
+                      child: Icon(
+                        _descending ? Icons.south_rounded : Icons.north_rounded,
+                        size: 16,
+                        color: theme.textSecondary,
+                      ),
                     ),
-                  ),
-                  child: Icon(
-                    _descending ? Icons.south_rounded : Icons.north_rounded,
-                    size: 16,
-                    color: theme.textSecondary,
                   ),
                 ),
               ),
@@ -670,6 +855,9 @@ class _LoveMilestonesPageState extends State<LoveMilestonesPage> {
                           child: KeyedSubtree(
                             key: const Key('split_left_pane_top'),
                             child: SingleChildScrollView(
+                              key: const PageStorageKey<String>(
+                                'milestones_tablet_left_scroll',
+                              ),
                               physics: const BouncingScrollPhysics(
                                 parent: AlwaysScrollableScrollPhysics(),
                               ),
@@ -724,28 +912,46 @@ class _LoveMilestonesPageState extends State<LoveMilestonesPage> {
                                           crossAxisAlignment:
                                               CrossAxisAlignment.end,
                                           children: <Widget>[
-                                            Text(
-                                              nodes.length
-                                                  .toString()
-                                                  .padLeft(2, '0'),
-                                              style: ThemeTypography
-                                                  .displayNumeralStyle(
-                                                color: theme.accent,
-                                                fontSize: 34,
+                                            Flexible(
+                                              child: FittedBox(
+                                                fit: BoxFit.scaleDown,
+                                                alignment: Alignment.bottomLeft,
+                                                child: Text(
+                                                  nodes.length
+                                                      .toString()
+                                                      .padLeft(2, '0'),
+                                                  maxLines: 1,
+                                                  softWrap: false,
+                                                  style: ThemeTypography
+                                                      .displayNumeralStyle(
+                                                    color: theme.accent,
+                                                    fontSize: 34,
+                                                  ),
+                                                ),
                                               ),
                                             ),
                                             const SizedBox(width: 8),
-                                            Padding(
-                                              padding: const EdgeInsets.only(
-                                                bottom: 5,
-                                              ),
-                                              child: Text(
-                                                'NODES',
-                                                style: ThemeTypography
-                                                    .monoMetaStyle(
-                                                  color: theme.textSecondary,
-                                                  fontSize: 10.5,
-                                                  letterSpacing: 1.1,
+                                            Flexible(
+                                              child: Padding(
+                                                padding: const EdgeInsets.only(
+                                                  bottom: 5,
+                                                ),
+                                                child: FittedBox(
+                                                  fit: BoxFit.scaleDown,
+                                                  alignment:
+                                                      Alignment.bottomLeft,
+                                                  child: Text(
+                                                    'NODES',
+                                                    maxLines: 1,
+                                                    softWrap: false,
+                                                    style: ThemeTypography
+                                                        .monoMetaStyle(
+                                                      color:
+                                                          theme.textSecondary,
+                                                      fontSize: 10.5,
+                                                      letterSpacing: 1.1,
+                                                    ),
+                                                  ),
                                                 ),
                                               ),
                                             ),
@@ -826,6 +1032,13 @@ class _LoveMilestonesPageState extends State<LoveMilestonesPage> {
                                             theme: theme,
                                             onTap: () {
                                               if (_selectedYearFilter != null) {
+                                                unawaited(
+                                                  HapticsService.instance
+                                                      .trigger(
+                                                    HapticCue.lightTap,
+                                                  ),
+                                                );
+                                                _scrollTimelineToTop();
                                                 setState(
                                                   () =>
                                                       _selectedYearFilter = null,
@@ -849,6 +1062,7 @@ class _LoveMilestonesPageState extends State<LoveMilestonesPage> {
                                                     HapticCue.lightTap,
                                                   ),
                                                 );
+                                                _scrollTimelineToTop();
                                                 setState(() {
                                                   _selectedYearFilter =
                                                       effectiveYearFilter ==
@@ -878,7 +1092,7 @@ class _LoveMilestonesPageState extends State<LoveMilestonesPage> {
                             key: const Key('split_right_pane_top'),
                             child: CustomScrollView(
                               key: const PageStorageKey<String>(
-                                'milestones_timeline_scroll',
+                                'milestones_tablet_right_timeline_scroll',
                               ),
                               controller: _timelineScrollController,
                               scrollCacheExtent: spec.scrollCacheExtentSpec,
@@ -899,7 +1113,7 @@ class _LoveMilestonesPageState extends State<LoveMilestonesPage> {
                                         cardWidth: stampCardWidth,
                                         cardHeight: stampCardHeight,
                                         dpr: dpr,
-                                        horizontalPadding: 0,
+                                        horizontalPadding: 6.0,
                                         cardSpacing: 14,
                                         onTapNode: (node) =>
                                             _handleNodeTap(node, theme),
@@ -980,7 +1194,7 @@ class _LoveMilestonesPageState extends State<LoveMilestonesPage> {
               ? buildTabletLandscapeBody()
               : CustomScrollView(
                   key: const PageStorageKey<String>(
-                    'milestones_timeline_scroll',
+                    'milestones_portrait_timeline_scroll',
                   ),
                   controller: _timelineScrollController,
                   scrollCacheExtent: spec.scrollCacheExtentSpec,
@@ -1088,6 +1302,7 @@ class _LoveMilestonesPageState extends State<LoveMilestonesPage> {
                                           HapticCue.lightTap,
                                         ),
                                       );
+                                      _scrollTimelineToTop();
                                       setState(
                                         () => _selectedYearFilter = null,
                                       );
@@ -1106,6 +1321,7 @@ class _LoveMilestonesPageState extends State<LoveMilestonesPage> {
                                             HapticCue.lightTap,
                                           ),
                                         );
+                                        _scrollTimelineToTop();
                                         setState(() {
                                           _selectedYearFilter =
                                               effectiveYearFilter == item.year
@@ -1752,6 +1968,7 @@ class _MilestonePosterExportSheetState
     setState(() => _exporting = true);
     String? tempPath;
     var handedToShare = false;
+    var shouldAutoClose = false;
     try {
       unawaited(HapticsService.instance.trigger(HapticCue.lightTap));
       final rendered = await MilestonePosterRenderer.renderToTempPng(
@@ -1804,7 +2021,7 @@ class _MilestonePosterExportSheetState
           theme: _sheetTheme,
           icon: Icons.check_circle_outline_rounded,
         );
-        Navigator.of(context).maybePop();
+        shouldAutoClose = true;
       } else {
         GlassToast.show(
           context,
@@ -1834,6 +2051,9 @@ class _MilestonePosterExportSheetState
       }
       if (mounted) {
         setState(() => _exporting = false);
+        if (shouldAutoClose && ModalRoute.of(context)?.isCurrent == true) {
+          Navigator.of(context).pop();
+        }
       }
     }
   }
@@ -1850,86 +2070,94 @@ class _MilestonePosterExportSheetState
     final featured = MilestonePosterRenderer.selectFeaturedNodes(widget.nodes);
 
     // 宿主 GalleryModalSheet 已提供圆角外壳、描边、SafeArea 与高度上限，绝不二次套娃或压死矮屏高度。
-    return Container(
-      key: const Key('milestones_export_sheet'),
-      color: theme.canvasBase,
-      padding: EdgeInsets.fromLTRB(
-        isDesktopModal ? 20 : 18,
-        compactHeight ? 10 : (isDesktopModal ? 16 : 12),
-        isDesktopModal ? 20 : 18,
-        isDesktopModal
-            ? 18
-            : (bottomPadding > 0 ? bottomPadding + 10 : (compactHeight ? 12 : 16)),
-      ),
-      child: Material(
-        type: MaterialType.transparency,
-        child: Column(
-          mainAxisSize: MainAxisSize.min,
-          crossAxisAlignment: CrossAxisAlignment.stretch,
-          children: <Widget>[
-            if (!isDesktopModal) ...<Widget>[
-              Center(
-                child: Container(
-                  width: 36,
-                  height: 4,
-                  decoration: BoxDecoration(
-                    borderRadius: BorderRadius.circular(99),
-                    color: theme.textSecondary.withValues(alpha: 0.28),
-                  ),
-                ),
-              ),
-              SizedBox(height: compactHeight ? 8 : 12),
-            ],
-            clampResponsiveTextScale(
-              context: context,
-              maxScale: 1.25,
-              child: Row(
-                children: <Widget>[
-                  Expanded(
-                    child: Text(
-                      '导出纯色纪念长卡',
-                      maxLines: 1,
-                      overflow: TextOverflow.ellipsis,
-                      style: ThemeTypography.sectionHeadingStyle(
-                        color: theme.textPrimary,
-                        fontSize: 15.5,
-                      ),
+    return PopScope(
+      canPop: !_exporting,
+      child: Container(
+        key: const Key('milestones_export_sheet'),
+        color: theme.canvasBase,
+        padding: EdgeInsets.fromLTRB(
+          isDesktopModal ? 20 : 18,
+          compactHeight ? 10 : (isDesktopModal ? 16 : 12),
+          isDesktopModal ? 20 : 18,
+          isDesktopModal
+              ? 18
+              : (bottomPadding > 0 ? bottomPadding + 10 : (compactHeight ? 12 : 16)),
+        ),
+        child: Material(
+          type: MaterialType.transparency,
+          child: Column(
+            mainAxisSize: MainAxisSize.min,
+            crossAxisAlignment: CrossAxisAlignment.stretch,
+            children: <Widget>[
+              if (!isDesktopModal) ...<Widget>[
+                Center(
+                  child: Container(
+                    width: 36,
+                    height: 4,
+                    decoration: BoxDecoration(
+                      borderRadius: BorderRadius.circular(99),
+                      color: theme.textSecondary.withValues(alpha: 0.28),
                     ),
                   ),
-                  Semantics(
-                    button: true,
-                    enabled: !_exporting,
-                    label: '关闭导出面板',
-                    child: SpringPressable(
-                      onTap: _exporting
-                          ? null
-                          : () => Navigator.of(context).maybePop(),
-                      borderRadius: 999,
-                      rippleColor: theme.accent,
-                      child: SizedBox(
-                        width: 44,
-                        height: 44,
-                        child: Center(
-                          child: Container(
-                            width: 28,
-                            height: 28,
-                            decoration: BoxDecoration(
-                              shape: BoxShape.circle,
-                              color: theme.surfaceSecondary,
-                            ),
-                            child: Icon(
-                              Icons.close_rounded,
-                              size: 16,
-                              color: theme.textSecondary,
+                ),
+                SizedBox(height: compactHeight ? 8 : 12),
+              ],
+              clampResponsiveTextScale(
+                context: context,
+                maxScale: 1.25,
+                child: Row(
+                  children: <Widget>[
+                    Expanded(
+                      child: Text(
+                        '导出纯色纪念长卡',
+                        maxLines: 1,
+                        overflow: TextOverflow.ellipsis,
+                        style: ThemeTypography.sectionHeadingStyle(
+                          color: theme.textPrimary,
+                          fontSize: 15.5,
+                        ),
+                      ),
+                    ),
+                    Semantics(
+                      button: true,
+                      enabled: !_exporting,
+                      excludeSemantics: true,
+                      label: '关闭导出面板',
+                      child: SpringPressable(
+                        onTap: _exporting
+                            ? null
+                            : () {
+                                if (ModalRoute.of(context)?.isCurrent != true) {
+                                  return;
+                                }
+                                Navigator.of(context).maybePop();
+                              },
+                        borderRadius: 999,
+                        rippleColor: theme.accent,
+                        child: SizedBox(
+                          width: 44,
+                          height: 44,
+                          child: Center(
+                            child: Container(
+                              width: 28,
+                              height: 28,
+                              decoration: BoxDecoration(
+                                shape: BoxShape.circle,
+                                color: theme.surfaceSecondary,
+                              ),
+                              child: Icon(
+                                Icons.close_rounded,
+                                size: 16,
+                                color: theme.textSecondary,
+                              ),
                             ),
                           ),
                         ),
                       ),
                     ),
-                  ),
-                ],
+                  ],
+                ),
               ),
-            ),
             SizedBox(height: compactHeight ? 6 : 10),
             Flexible(
               child: SingleChildScrollView(
@@ -2150,6 +2378,7 @@ class _MilestonePosterExportSheetState
           ],
         ),
       ),
+    ),
     );
   }
 }

@@ -27,7 +27,7 @@ import 'viewer/viewer_display_controller.dart';
 /// - 根据两张照片平均宽高比自适应默认「上下 / 左右」分屏，支持一键切换；
 /// - 双侧独立 [TransformationController] 支持最高 5x 放大检视细节；
 /// - 同步缩放模式采用布尔重入锁 + Matrix4 相等短路，彻底杜绝双向回调死循环；
-/// - 完整消费五维高定主题与表面材质，全页零全屏 BackdropFilter，窄屏大字零溢出。
+/// - 完整消费五维高定主题与表面材质，全页零全屏实时高斯模糊，窄屏大字零溢出。
 class PhotoComparePage extends StatefulWidget {
   const PhotoComparePage({
     super.key,
@@ -281,14 +281,20 @@ class _PhotoComparePageState extends State<PhotoComparePage> {
 
   Future<void> _handleEliminate(PhotoItem target) async {
     if (_eliminating) return;
-    _eliminating = true;
+    setState(() => _eliminating = true);
     V3HapticsBridge.trigger('light_tap');
+    final NavigatorState nav = Navigator.of(context);
+    final BuildContext stableToastContext =
+        Navigator.of(context, rootNavigator: true).overlay?.context ??
+        nav.context;
     try {
       final callback = widget.onEliminate;
       if (callback != null) {
         await callback(target);
-        if (mounted && Navigator.of(context).canPop()) {
-          Navigator.of(context).pop(target);
+        if (mounted &&
+            ModalRoute.of(context)?.isCurrent == true &&
+            nav.canPop()) {
+          nav.pop(target);
         }
         return;
       }
@@ -311,16 +317,20 @@ class _PhotoComparePageState extends State<PhotoComparePage> {
           return;
         }
         _showTrashUndoToast(
-          hostContext: context,
+          hostContext: stableToastContext.mounted
+              ? stableToastContext
+              : context,
           theme: theme,
           message: '已将淘汰照片移入 30 天回收站',
           batchId: batchId,
         );
-        if (Navigator.of(context).canPop()) {
-          Navigator.of(context).pop(target);
+        if (ModalRoute.of(context)?.isCurrent == true && nav.canPop()) {
+          nav.pop(target);
         }
-      } else if (mounted && Navigator.of(context).canPop()) {
-        Navigator.of(context).pop(target);
+      } else if (mounted &&
+          ModalRoute.of(context)?.isCurrent == true &&
+          nav.canPop()) {
+        nav.pop(target);
       }
     } catch (error) {
       if (!mounted) return;
@@ -334,7 +344,11 @@ class _PhotoComparePageState extends State<PhotoComparePage> {
         icon: Icons.error_outline_rounded,
       );
     } finally {
-      _eliminating = false;
+      if (mounted) {
+        setState(() => _eliminating = false);
+      } else {
+        _eliminating = false;
+      }
     }
   }
 
@@ -374,14 +388,15 @@ class _PhotoComparePageState extends State<PhotoComparePage> {
       animation: widget.libraryStore,
       builder: (context, _) {
         final theme = _resolveTheme();
-        final media = MediaQuery.of(context);
+        final Size mediaSize = MediaQuery.sizeOf(context);
+        final double dpr = MediaQuery.devicePixelRatioOf(context);
         final spec = AppWindowSpec.of(context);
         final bool isTablet = spec.isTabletDevice;
         final bool isCompactHeight = spec.isCompactHeight;
-        final bool compact = media.size.width <= 350;
+        final bool compact = mediaSize.width <= 350;
         final bool isLandscapeViewport =
             isCompactHeight ||
-            (media.size.width > media.size.height && media.size.width >= 540);
+            (mediaSize.width > mediaSize.height && mediaSize.width >= 540);
         final bool effectiveTopBottom = _userChoseLayout
             ? _isTopBottomLayout
             : (isLandscapeViewport ? false : _isTopBottomLayout);
@@ -389,14 +404,14 @@ class _PhotoComparePageState extends State<PhotoComparePage> {
             isCompactHeight && effectiveTopBottom;
         final double stageMaxWidth = (isTablet && spec.contentMaxWidth.isFinite)
             ? spec.contentMaxWidth
-            : media.size.width;
+            : mediaSize.width;
         final double stageHPad = isTablet
             ? spec.horizontalPadding
             : (compact ? 8.0 : 12.0);
         final double stageGap = isTablet ? 12.0 : (compact ? 6.0 : 8.0);
         final double effectiveStageW = math.max(
           200.0,
-          math.min(media.size.width, stageMaxWidth) - stageHPad * 2,
+          math.min(mediaSize.width, stageMaxWidth) - stageHPad * 2,
         );
         final double paneDecodeWidth = effectiveTopBottom
             ? math.max(
@@ -429,128 +444,133 @@ class _PhotoComparePageState extends State<PhotoComparePage> {
                 ? Brightness.dark
                 : Brightness.light,
           ),
-          child: Scaffold(
-            backgroundColor: theme.pack.canvasBase,
-            body: Stack(
-              fit: StackFit.expand,
-              children: <Widget>[
-                Positioned.fill(
-                  child: SurfaceTextureLayer(theme: theme),
-                ),
-                SafeArea(
-                  child: Column(
-                    children: <Widget>[
-                      wrapStage(
-                        _buildTopBar(
-                          theme,
-                          compact: compact,
-                          isCompactHeight: isCompactHeight,
-                          effectiveTopBottom: effectiveTopBottom,
-                          horizontalPadding: isTablet
-                              ? spec.horizontalPadding
-                              : null,
+          child: PopScope(
+            canPop: !_eliminating,
+            child: Scaffold(
+              backgroundColor: theme.pack.canvasBase,
+              body: Stack(
+                fit: StackFit.expand,
+                children: <Widget>[
+                  Positioned.fill(
+                    child: SurfaceTextureLayer(theme: theme),
+                  ),
+                  SafeArea(
+                    child: Column(
+                      children: <Widget>[
+                        wrapStage(
+                          _buildTopBar(
+                            theme,
+                            compact: compact,
+                            isCompactHeight: isCompactHeight,
+                            effectiveTopBottom: effectiveTopBottom,
+                            horizontalPadding: isTablet
+                                ? spec.horizontalPadding
+                                : null,
+                          ),
                         ),
-                      ),
-                      Expanded(
-                        child: wrapStage(
-                          Padding(
-                            padding: EdgeInsets.fromLTRB(
-                              stageHPad,
-                              isCompactHeight ? 2 : 4,
-                              stageHPad,
-                              isCompactHeight
-                                  ? 6
-                                  : (isTablet ? 14 : (compact ? 8 : 12)),
-                            ),
-                            child: SizedBox.expand(
-                              key: const Key('compare_stage'),
-                              child: effectiveTopBottom
-                                  ? Column(
-                                      children: <Widget>[
-                                        Expanded(
-                                          child: _buildComparePane(
-                                            label: 'A',
-                                            photo: widget.photoA,
-                                            controller: _controllerA,
-                                            eliminateKey: const Key(
-                                              'compare_eliminate_a_btn',
+                        Expanded(
+                          child: wrapStage(
+                            Padding(
+                              padding: EdgeInsets.fromLTRB(
+                                stageHPad,
+                                isCompactHeight ? 2 : 4,
+                                stageHPad,
+                                isCompactHeight
+                                    ? 6
+                                    : (isTablet ? 14 : (compact ? 8 : 12)),
+                              ),
+                              child: SizedBox.expand(
+                                key: const Key('compare_stage'),
+                                child: effectiveTopBottom
+                                    ? Column(
+                                        children: <Widget>[
+                                          Expanded(
+                                            child: _buildComparePane(
+                                              label: 'A',
+                                              photo: widget.photoA,
+                                              controller: _controllerA,
+                                              eliminateKey: const Key(
+                                                'compare_eliminate_a_btn',
+                                              ),
+                                              theme: theme,
+                                              compact: compact,
+                                              isTablet: isTablet,
+                                              sideChrome:
+                                                  compactTopBottomSideBar,
+                                              logicalScreenWidth:
+                                                  paneDecodeWidth,
+                                              devicePixelRatio: dpr,
                                             ),
-                                            theme: theme,
-                                            compact: compact,
-                                            isTablet: isTablet,
-                                            sideChrome: compactTopBottomSideBar,
-                                            logicalScreenWidth: paneDecodeWidth,
-                                            devicePixelRatio:
-                                                media.devicePixelRatio,
                                           ),
-                                        ),
-                                        SizedBox(height: stageGap),
-                                        Expanded(
-                                          child: _buildComparePane(
-                                            label: 'B',
-                                            photo: widget.photoB,
-                                            controller: _controllerB,
-                                            eliminateKey: const Key(
-                                              'compare_eliminate_b_btn',
+                                          SizedBox(height: stageGap),
+                                          Expanded(
+                                            child: _buildComparePane(
+                                              label: 'B',
+                                              photo: widget.photoB,
+                                              controller: _controllerB,
+                                              eliminateKey: const Key(
+                                                'compare_eliminate_b_btn',
+                                              ),
+                                              theme: theme,
+                                              compact: compact,
+                                              isTablet: isTablet,
+                                              sideChrome:
+                                                  compactTopBottomSideBar,
+                                              logicalScreenWidth:
+                                                  paneDecodeWidth,
+                                              devicePixelRatio: dpr,
                                             ),
-                                            theme: theme,
-                                            compact: compact,
-                                            isTablet: isTablet,
-                                            sideChrome: compactTopBottomSideBar,
-                                            logicalScreenWidth: paneDecodeWidth,
-                                            devicePixelRatio:
-                                                media.devicePixelRatio,
                                           ),
-                                        ),
-                                      ],
-                                    )
-                                  : Row(
-                                      children: <Widget>[
-                                        Expanded(
-                                          child: _buildComparePane(
-                                            label: 'A',
-                                            photo: widget.photoA,
-                                            controller: _controllerA,
-                                            eliminateKey: const Key(
-                                              'compare_eliminate_a_btn',
+                                        ],
+                                      )
+                                    : Row(
+                                        children: <Widget>[
+                                          Expanded(
+                                            child: _buildComparePane(
+                                              label: 'A',
+                                              photo: widget.photoA,
+                                              controller: _controllerA,
+                                              eliminateKey: const Key(
+                                                'compare_eliminate_a_btn',
+                                              ),
+                                              theme: theme,
+                                              compact: compact,
+                                              isTablet: isTablet,
+                                              sideChrome: false,
+                                              logicalScreenWidth:
+                                                  paneDecodeWidth,
+                                              devicePixelRatio: dpr,
                                             ),
-                                            theme: theme,
-                                            compact: compact,
-                                            isTablet: isTablet,
-                                            sideChrome: false,
-                                            logicalScreenWidth: paneDecodeWidth,
-                                            devicePixelRatio:
-                                                media.devicePixelRatio,
                                           ),
-                                        ),
-                                        SizedBox(width: stageGap),
-                                        Expanded(
-                                          child: _buildComparePane(
-                                            label: 'B',
-                                            photo: widget.photoB,
-                                            controller: _controllerB,
-                                            eliminateKey: const Key(
-                                              'compare_eliminate_b_btn',
+                                          SizedBox(width: stageGap),
+                                          Expanded(
+                                            child: _buildComparePane(
+                                              label: 'B',
+                                              photo: widget.photoB,
+                                              controller: _controllerB,
+                                              eliminateKey: const Key(
+                                                'compare_eliminate_b_btn',
+                                              ),
+                                              theme: theme,
+                                              compact: compact,
+                                              isTablet: isTablet,
+                                              sideChrome: false,
+                                              logicalScreenWidth:
+                                                  paneDecodeWidth,
+                                              devicePixelRatio: dpr,
                                             ),
-                                            theme: theme,
-                                            compact: compact,
-                                            isTablet: isTablet,
-                                            sideChrome: false,
-                                            logicalScreenWidth: paneDecodeWidth,
-                                            devicePixelRatio:
-                                                media.devicePixelRatio,
                                           ),
-                                        ),
-                                      ],
-                                    ),
+                                        ],
+                                      ),
+                              ),
                             ),
                           ),
                         ),
-                      ),
-                    ],
+                      ],
+                    ),
                   ),
-                ),
-              ],
+                ],
+              ),
             ),
           ),
         );
@@ -586,9 +606,12 @@ class _PhotoComparePageState extends State<PhotoComparePage> {
               children: <Widget>[
                 GalleryBackButton(
                   theme: theme,
+                  enabled: !_eliminating,
                   onTap: () {
+                    if (_eliminating) return;
                     V3HapticsBridge.trigger('light_tap');
-                    if (Navigator.of(context).canPop()) {
+                    if (ModalRoute.of(context)?.isCurrent == true &&
+                        Navigator.of(context).canPop()) {
                       Navigator.of(context).pop();
                     }
                   },
@@ -650,6 +673,7 @@ class _PhotoComparePageState extends State<PhotoComparePage> {
                     Semantics(
                       button: true,
                       toggled: _orientationLock.isLocked,
+                      excludeSemantics: true,
                       label: _orientationLock.isLocked
                           ? '${_orientationLock.label}，点按解除方向锁'
                           : '自动旋转，点按锁定当前方向',
@@ -658,123 +682,162 @@ class _PhotoComparePageState extends State<PhotoComparePage> {
                         onTap: () => unawaited(_toggleOrientationLock()),
                         borderRadius: 999,
                         rippleColor: theme.accent,
-                        child: SizedBox(
-                          width: pillHeight,
-                          height: pillHeight,
-                          child: _buildPureSurface(
-                            theme: theme,
-                            borderRadius: 999,
-                            fillColor: _orientationLock.isLocked
-                                ? theme.pack.controlActiveBg
-                                : theme.glassFillElevated,
-                            padding: EdgeInsets.zero,
-                            child: Center(
-                              child: Icon(
-                                _orientationLock.isLocked
-                                    ? Icons.screen_lock_rotation_rounded
-                                    : Icons.screen_rotation_rounded,
-                                size: 15,
-                                color: _orientationLock.isLocked
-                                    ? theme.pack.controlActiveFg
-                                    : theme.textPrimary,
+                        child: ConstrainedBox(
+                          constraints: const BoxConstraints(
+                            minWidth: 44.0,
+                            minHeight: 44.0,
+                          ),
+                          child: Center(
+                            child: SizedBox(
+                              width: pillHeight,
+                              height: pillHeight,
+                              child: _buildPureSurface(
+                                theme: theme,
+                                borderRadius: 999,
+                                fillColor: _orientationLock.isLocked
+                                    ? theme.pack.controlActiveBg
+                                    : theme.glassFillElevated,
+                                padding: EdgeInsets.zero,
+                                child: Center(
+                                  child: Icon(
+                                    _orientationLock.isLocked
+                                        ? Icons.screen_lock_rotation_rounded
+                                        : Icons.screen_rotation_rounded,
+                                    size: 15,
+                                    color: _orientationLock.isLocked
+                                        ? theme.pack.controlActiveFg
+                                        : theme.textPrimary,
+                                  ),
+                                ),
                               ),
                             ),
                           ),
                         ),
                       ),
                     ),
-                    SizedBox(width: compact ? 5 : 7),
-                    SpringPressable(
-                      key: const Key('compare_layout_toggle_btn'),
-                      onTap: _toggleLayout,
-                      borderRadius: 999,
-                      rippleColor: theme.accent,
-                      child: SizedBox(
-                        height: pillHeight,
-                        child: _buildPureSurface(
-                          theme: theme,
-                          borderRadius: 999,
-                          fillColor: theme.glassFillElevated,
-                          padding: EdgeInsets.symmetric(
-                            horizontal: compact ? 9 : 11,
+                    SizedBox(width: compact ? 3 : 5),
+                    Semantics(
+                      button: true,
+                      excludeSemantics: true,
+                      label: effectiveTopBottom
+                          ? '当前上下分屏，点按切换左右分屏'
+                          : '当前左右分屏，点按切换上下分屏',
+                      child: SpringPressable(
+                        key: const Key('compare_layout_toggle_btn'),
+                        onTap: _toggleLayout,
+                        borderRadius: 999,
+                        rippleColor: theme.accent,
+                        child: ConstrainedBox(
+                          constraints: const BoxConstraints(
+                            minWidth: 44.0,
+                            minHeight: 44.0,
                           ),
-                          child: Row(
-                            mainAxisSize: MainAxisSize.min,
-                            children: <Widget>[
-                              Icon(
-                                effectiveTopBottom
-                                    ? Icons.splitscreen_rounded
-                                    : Icons.view_column_rounded,
-                                size: 14.5,
-                                color: theme.textPrimary,
-                              ),
-                              const SizedBox(width: 4),
-                              Text(
-                                effectiveTopBottom ? '上下' : '左右',
-                                style: ThemeTypography.metaStyle(
-                                  fontSize: 11.5,
-                                  color: theme.textPrimary,
-                                  fontWeight: FontWeight.w500,
+                          child: Center(
+                            child: SizedBox(
+                              height: pillHeight,
+                              child: _buildPureSurface(
+                                theme: theme,
+                                borderRadius: 999,
+                                fillColor: theme.glassFillElevated,
+                                padding: EdgeInsets.symmetric(
+                                  horizontal: compact ? 9 : 11,
+                                ),
+                                child: Row(
+                                  mainAxisSize: MainAxisSize.min,
+                                  children: <Widget>[
+                                    Icon(
+                                      effectiveTopBottom
+                                          ? Icons.splitscreen_rounded
+                                          : Icons.view_column_rounded,
+                                      size: 14.5,
+                                      color: theme.textPrimary,
+                                    ),
+                                    const SizedBox(width: 4),
+                                    Text(
+                                      effectiveTopBottom ? '上下' : '左右',
+                                      style: ThemeTypography.metaStyle(
+                                        fontSize: 11.5,
+                                        color: theme.textPrimary,
+                                        fontWeight: FontWeight.w500,
+                                      ),
+                                    ),
+                                  ],
                                 ),
                               ),
-                            ],
+                            ),
                           ),
                         ),
                       ),
                     ),
-                    SizedBox(width: compact ? 5 : 7),
-                    SpringPressable(
-                      key: const Key('compare_sync_toggle_btn'),
-                      onTap: _toggleSyncZoom,
-                      borderRadius: 999,
-                      rippleColor: theme.accent,
-                      child: SizedBox(
-                        height: pillHeight,
-                        child: _buildPureSurface(
-                          theme: theme,
-                          borderRadius: 999,
-                          fillColor: _syncZoom
-                              ? theme.pack.controlActiveBg
-                              : theme.glassFillElevated,
-                          padding: EdgeInsets.symmetric(
-                            horizontal: compact ? 9 : 11,
+                    SizedBox(width: compact ? 3 : 5),
+                    Semantics(
+                      button: true,
+                      toggled: _syncZoom,
+                      excludeSemantics: true,
+                      label: _syncZoom
+                          ? '同步缩放已开启，点按切换独立缩放'
+                          : '独立缩放已开启，点按切换同步缩放',
+                      child: SpringPressable(
+                        key: const Key('compare_sync_toggle_btn'),
+                        onTap: _toggleSyncZoom,
+                        borderRadius: 999,
+                        rippleColor: theme.accent,
+                        child: ConstrainedBox(
+                          constraints: const BoxConstraints(
+                            minWidth: 44.0,
+                            minHeight: 44.0,
                           ),
-                          child: Row(
-                            mainAxisSize: MainAxisSize.min,
-                            children: <Widget>[
-                              Icon(
-                                _syncZoom
-                                    ? Icons.link_rounded
-                                    : Icons.link_off_rounded,
-                                size: 14.5,
-                                color: _syncZoom
-                                    ? theme.pack.controlActiveFg
-                                    : theme.textSecondary,
-                              ),
-                              const SizedBox(width: 4),
-                              Text(
-                                _syncZoom ? '同步缩放' : '独立缩放',
-                                style: ThemeTypography.metaStyle(
-                                  fontSize: 11.5,
-                                  color: _syncZoom
-                                      ? theme.pack.controlActiveFg
-                                      : theme.textPrimary,
-                                  fontWeight: FontWeight.w500,
+                          child: Center(
+                            child: SizedBox(
+                              height: pillHeight,
+                              child: _buildPureSurface(
+                                theme: theme,
+                                borderRadius: 999,
+                                fillColor: _syncZoom
+                                    ? theme.pack.controlActiveBg
+                                    : theme.glassFillElevated,
+                                padding: EdgeInsets.symmetric(
+                                  horizontal: compact ? 9 : 11,
+                                ),
+                                child: Row(
+                                  mainAxisSize: MainAxisSize.min,
+                                  children: <Widget>[
+                                    Icon(
+                                      _syncZoom
+                                          ? Icons.link_rounded
+                                          : Icons.link_off_rounded,
+                                      size: 14.5,
+                                      color: _syncZoom
+                                          ? theme.pack.controlActiveFg
+                                          : theme.textSecondary,
+                                    ),
+                                    const SizedBox(width: 4),
+                                    Text(
+                                      _syncZoom ? '同步缩放' : '独立缩放',
+                                      style: ThemeTypography.metaStyle(
+                                        fontSize: 11.5,
+                                        color: _syncZoom
+                                            ? theme.pack.controlActiveFg
+                                            : theme.textPrimary,
+                                        fontWeight: FontWeight.w500,
+                                      ),
+                                    ),
+                                  ],
                                 ),
                               ),
-                            ],
+                            ),
                           ),
                         ),
                       ),
                     ),
                   ],
                 ),
-              ),
-            ),
-          ],
-        );
-      },
-    ),
+                  ),
+                ),
+              ],
+            );
+          },
+        ),
       ),
     );
   }
@@ -867,47 +930,59 @@ class _PhotoComparePageState extends State<PhotoComparePage> {
     );
 
     Widget buildEliminateChip({bool expand = false}) {
-      return SpringPressable(
-        key: eliminateKey,
-        onTap: () => unawaited(_handleEliminate(photo)),
-        borderRadius: 999,
-        rippleColor: theme.dangerColor,
-        child: Container(
-          padding: EdgeInsets.symmetric(
-            horizontal: compact ? 8 : (isTablet ? 11 : 10),
-            vertical: 5,
-          ),
-          decoration: BoxDecoration(
-            borderRadius: BorderRadius.circular(999),
-            color: theme.dangerColor.withValues(
-              alpha: theme.isLight ? 0.10 : 0.16,
-            ),
-            border: Border.all(
-              color: theme.dangerColor.withValues(alpha: 0.34),
-              width: 0.7,
-            ),
-          ),
-          child: Row(
-            mainAxisSize: expand ? MainAxisSize.max : MainAxisSize.min,
-            mainAxisAlignment: MainAxisAlignment.center,
-            children: <Widget>[
-              Icon(
-                Icons.delete_outline_rounded,
-                size: 13.5,
-                color: theme.dangerColor,
+      return Semantics(
+        button: true,
+        enabled: !_eliminating,
+        excludeSemantics: true,
+        label: _eliminating ? '正在淘汰照片 $label' : '淘汰照片 $label',
+        child: Opacity(
+          opacity: _eliminating ? 0.48 : 1.0,
+          child: SpringPressable(
+            key: eliminateKey,
+            onTap: _eliminating ? null : () => unawaited(_handleEliminate(photo)),
+            borderRadius: 999,
+            rippleColor: theme.dangerColor,
+            child: Container(
+              padding: EdgeInsets.symmetric(
+                horizontal: compact ? 8 : (isTablet ? 11 : 10),
+                vertical: 5,
               ),
-              const SizedBox(width: 3.5),
-              Text(
-                '淘汰此图',
-                maxLines: 1,
-                softWrap: false,
-                style: ThemeTypography.metaStyle(
-                  fontSize: compact ? 11 : 11.5,
-                  color: theme.dangerColor,
-                  fontWeight: FontWeight.w600,
+              decoration: BoxDecoration(
+                borderRadius: BorderRadius.circular(999),
+                color: theme.dangerColor.withValues(
+                  alpha: theme.isLight ? 0.10 : 0.16,
+                ),
+                border: Border.all(
+                  color: theme.dangerColor.withValues(alpha: 0.34),
+                  width: 0.7,
                 ),
               ),
-            ],
+              child: Row(
+                mainAxisSize: expand ? MainAxisSize.max : MainAxisSize.min,
+                mainAxisAlignment: MainAxisAlignment.center,
+                children: <Widget>[
+                  Icon(
+                    Icons.delete_outline_rounded,
+                    size: 13.5,
+                    color: theme.dangerColor,
+                  ),
+                  const SizedBox(width: 3.5),
+                  Flexible(
+                    child: Text(
+                      _eliminating ? '处理中…' : '淘汰此图',
+                      maxLines: 1,
+                      softWrap: false,
+                      overflow: TextOverflow.ellipsis,
+                      style: ThemeTypography.metaStyle(
+                        fontSize: compact ? 11 : 11.5,
+                        color: theme.dangerColor,
+                        fontWeight: FontWeight.w600,
+                      ),
+                    ),
+                  ),
+                ],
+              ),
+            ),
           ),
         ),
       );

@@ -205,6 +205,7 @@ class _CouplePhotoAppState extends State<CouplePhotoApp>
     _libraryStore.attachDurableInteractionCleanup(
       _interactionStore.removePhotoInteractionsDurably,
     );
+    _ritualsStore.setHiddenPhotoIdsProvider(_collectHiddenPhotoIdsForWidget);
     _libraryStore.addListener(_onLibraryChangedForWidgetSync);
     _subscribeLaunchIntents();
 
@@ -601,9 +602,27 @@ class _CouplePhotoAppState extends State<CouplePhotoApp>
     }
   }
 
+  Set<String> _collectHiddenPhotoIdsForWidget() {
+    if (_disposed) return const <String>{};
+    final myMemberId = _coupleSpaceStore.myMemberId.trim();
+    if (myMemberId.isEmpty) return const <String>{};
+    final hidden = <String>{};
+    for (final record in _coupleSpaceStore.mergeEngine.photos.values) {
+      if (record.hiddenByMemberIds.contains(myMemberId)) {
+        if (record.photoId.isNotEmpty) {
+          hidden.add(record.photoId);
+        }
+        hidden.addAll(record.aliasPhotoIds);
+      }
+    }
+    return hidden;
+  }
+
   void _activatePrivacyShieldIfNeeded() {
     final bool shouldShield =
-        _vaultStore.isUnlocked || _libraryStore.privacyRecentsBlurEnabled;
+        _vaultStore.isUnlocked ||
+        _vaultStore.hasTransientScreenSecure ||
+        _libraryStore.privacyRecentsBlurEnabled;
     if (!shouldShield) return;
     if (!_privacyShieldMounted || !_privacyShieldActive) {
       if (mounted) {
@@ -702,6 +721,7 @@ class _CouplePhotoAppState extends State<CouplePhotoApp>
     _widgetSyncDebounceTimer?.cancel();
     _widgetSyncDebounceTimer = null;
     _libraryStore.removeListener(_onLibraryChangedForWidgetSync);
+    _ritualsStore.setHiddenPhotoIdsProvider(null);
     WidgetsBinding.instance.removeObserver(this);
     _coupleLibraryBridge?.dispose();
     _coupleLibraryBridge = null;

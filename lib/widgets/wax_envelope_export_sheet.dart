@@ -28,6 +28,7 @@ Future<WaxEnvelopeExportResult?> showWaxEnvelopeExportSheet(
   required AlbumLibraryStore libraryStore,
   required MemoryInteractionStore interactionStore,
   bool isVaultAlbum = false,
+  bool isPaired = true,
   bool confirmBeforeExport = true,
 }) {
   final ValueNotifier<bool> dismissibleNotifier = ValueNotifier<bool>(true);
@@ -35,9 +36,11 @@ Future<WaxEnvelopeExportResult?> showWaxEnvelopeExportSheet(
     context: context,
     theme: theme,
     showDragHandle: false,
+    showFloatingClose: false,
     contentPadding: EdgeInsets.zero,
     maxHeightFactor: 0.90,
     dismissibleListenable: dismissibleNotifier,
+    ownedNotifiers: <ChangeNotifier>[dismissibleNotifier],
     presentation: GallerySheetPresentation.dialog,
     themeListenable: libraryStore,
     themeResolver: () => AdaptivePhotoTheme.fromGalleryTheme(
@@ -50,10 +53,11 @@ Future<WaxEnvelopeExportResult?> showWaxEnvelopeExportSheet(
       libraryStore: libraryStore,
       interactionStore: interactionStore,
       isVaultAlbum: isVaultAlbum,
+      isPaired: isPaired,
       confirmBeforeExport: confirmBeforeExport,
       dismissibleNotifier: dismissibleNotifier,
     ),
-  ).whenComplete(dismissibleNotifier.dispose);
+  );
 }
 
 class WaxEnvelopeExportSheet extends StatefulWidget {
@@ -64,6 +68,7 @@ class WaxEnvelopeExportSheet extends StatefulWidget {
     required this.libraryStore,
     required this.interactionStore,
     this.isVaultAlbum = false,
+    this.isPaired = true,
     this.confirmBeforeExport = true,
     this.dismissibleNotifier,
   });
@@ -73,6 +78,7 @@ class WaxEnvelopeExportSheet extends StatefulWidget {
   final AlbumLibraryStore libraryStore;
   final MemoryInteractionStore interactionStore;
   final bool isVaultAlbum;
+  final bool isPaired;
   final bool confirmBeforeExport;
   final ValueNotifier<bool>? dismissibleNotifier;
 
@@ -87,6 +93,7 @@ class _WaxEnvelopeExportSheetState extends State<WaxEnvelopeExportSheet> {
 
   late bool _encryptWithPassphrase;
   late bool _compressCopyForShare;
+  bool _obscurePassphrase = true;
   bool _submitting = false;
   String? _errorText;
 
@@ -97,7 +104,9 @@ class _WaxEnvelopeExportSheetState extends State<WaxEnvelopeExportSheet> {
   void initState() {
     super.initState();
     _greetingController = TextEditingController(
-      text: '把《${widget.album.title}》这一册的温柔封好寄给你',
+      text: widget.isPaired
+          ? '把《${widget.album.title}》这一册的温柔封好寄给你'
+          : '把《${widget.album.title}》这一册的光影妥帖封存',
     );
     _senderController = TextEditingController(
       text: CoupleLabelParser.primarySender(widget.libraryStore.coupleLabel),
@@ -141,7 +150,9 @@ class _WaxEnvelopeExportSheetState extends State<WaxEnvelopeExportSheet> {
   void _setSubmitting(bool value) {
     if (_submitting != value) {
       _submitting = value;
-      widget.dismissibleNotifier?.value = !value;
+      if (mounted) {
+        widget.dismissibleNotifier?.value = !value;
+      }
     }
   }
 
@@ -253,7 +264,9 @@ class _WaxEnvelopeExportSheetState extends State<WaxEnvelopeExportSheet> {
       final List<WaxDeliveryDetailRow> details = <WaxDeliveryDetailRow>[
         WaxDeliveryDetailRow(
           label: '收件人',
-          value: isShare ? '$partnerName · 火漆信封' : '本机安全目录',
+          value: isShare
+              ? (widget.isPaired ? '$partnerName · 火漆信封' : '火漆礼封分享')
+              : '本机安全目录',
         ),
         WaxDeliveryDetailRow(
           label: '信封内容',
@@ -267,7 +280,9 @@ class _WaxEnvelopeExportSheetState extends State<WaxEnvelopeExportSheet> {
         ),
         WaxDeliveryDetailRow(
           label: '启封前状态',
-          value: _encryptWithPassphrase ? '需凭封缄口令破蜡查收' : '对方破蜡后即可珍藏',
+          value: _encryptWithPassphrase
+              ? '需凭封缄口令破蜡查收'
+              : (widget.isPaired ? '对方破蜡后即可珍藏' : '破蜡后即可珍藏'),
         ),
       ];
 
@@ -276,9 +291,13 @@ class _WaxEnvelopeExportSheetState extends State<WaxEnvelopeExportSheet> {
       final bool confirmed = await showWaxDeliveryGlowDialog(
         context,
         theme: activeTheme,
-        title: isShare ? '确认封蜡投递' : '确认封蜡另存',
+        title: isShare
+            ? (widget.isPaired ? '确认封蜡投递' : '确认封蜡导出分享')
+            : '确认封蜡另存',
         subtitle: isShare
-            ? '加密封缄后将调起分享送达伴侣'
+            ? (widget.isPaired
+                  ? '加密封缄后将调起分享送达伴侣'
+                  : '封缄打包后将调起系统分享导出')
             : '火漆封缄后将保存至你选择的安全目录',
         heroLabel: '封缄相册日期',
         heroValue: heroDate,
@@ -288,9 +307,15 @@ class _WaxEnvelopeExportSheetState extends State<WaxEnvelopeExportSheet> {
             ? WaxSealStyle.crimsonSea
             : WaxSealStyle.amberHearts,
         details: details,
-        confirmLabel: isShare ? '确认封蜡寄出' : '确认封蜡另存',
-        deliveringHint: isShare ? '正在封蜡加密投递…' : '正在封蜡加密打包…',
-        deliveredHint: isShare ? '已安全封存送达' : '已安全封缄打包',
+        confirmLabel: isShare
+            ? (widget.isPaired ? '确认封蜡寄出' : '确认打包分享')
+            : '确认封蜡另存',
+        deliveringHint: isShare
+            ? (widget.isPaired ? '正在封蜡加密投递…' : '正在封蜡打包分享…')
+            : '正在封蜡加密打包…',
+        deliveredHint: isShare
+            ? (widget.isPaired ? '已安全封存送达' : '已安全封缄导出')
+            : '已安全封缄打包',
         deliveryDuration: const Duration(milliseconds: 780),
         autoConfirm: !widget.confirmBeforeExport,
         onConfirm: () async {
@@ -363,7 +388,7 @@ class _WaxEnvelopeExportSheetState extends State<WaxEnvelopeExportSheet> {
       if (mounted && _submitting) {
         setState(() => _setSubmitting(false));
       } else if (!mounted) {
-        widget.dismissibleNotifier?.value = true;
+        _submitting = false;
       }
     }
   }
@@ -435,7 +460,7 @@ class _WaxEnvelopeExportSheetState extends State<WaxEnvelopeExportSheet> {
                   crossAxisAlignment: CrossAxisAlignment.start,
                   children: <Widget>[
                     Text(
-                      '封缄火漆信封寄给 TA',
+                      widget.isPaired ? '封缄火漆信封寄给 TA' : '火漆信封打包 / 导出分享',
                       maxLines: 1,
                       overflow: TextOverflow.ellipsis,
                       style: ThemeTypography.sectionHeadingStyle(
@@ -508,7 +533,9 @@ class _WaxEnvelopeExportSheetState extends State<WaxEnvelopeExportSheet> {
                 const SizedBox(height: 14),
                 _buildFieldCard(
                   pack: pack,
-                  label: '信封寄语（对方未破蜡前可见）',
+                  label: widget.isPaired
+                      ? '信封寄语（对方未破蜡前可见）'
+                      : '信封寄语（未破蜡前可见）',
                   child: TextField(
                     key: const Key('wax_export_greeting_input'),
                     controller: _greetingController,
@@ -580,7 +607,7 @@ class _WaxEnvelopeExportSheetState extends State<WaxEnvelopeExportSheet> {
                               children: <Widget>[
                                 Text(
                                   widget.isVaultAlbum
-                                      ? '暗室相册 · 建议 6 位口令加密'
+                                      ? '暗室相册 · 强制口令加密'
                                       : '使用 6 位口令封缄加密',
                                   style: ThemeTypography.bodyStyle(
                                     color: pack.textPrimary,
@@ -589,7 +616,9 @@ class _WaxEnvelopeExportSheetState extends State<WaxEnvelopeExportSheet> {
                                   ),
                                 ),
                                 Text(
-                                  '通过微信或隔空传输也不怕被旁人打开',
+                                  widget.isVaultAlbum
+                                      ? '私密暗室相册导出必须设置 4–12 位封缄口令'
+                                      : '通过微信或隔空传输也不怕被旁人打开',
                                   style: ThemeTypography.metaStyle(
                                     color: pack.textSecondary,
                                     fontSize: 11,
@@ -601,25 +630,31 @@ class _WaxEnvelopeExportSheetState extends State<WaxEnvelopeExportSheet> {
                           const SizedBox(width: 8),
                           PureSwitch(
                             switchKey: const Key('wax_export_encrypt_switch'),
-                            value: _encryptWithPassphrase,
+                            value: widget.isVaultAlbum
+                                ? true
+                                : _encryptWithPassphrase,
                             theme: activeTheme,
-                            onChanged: (v) {
-                              setState(() {
-                                _encryptWithPassphrase = v;
-                                _errorText = null;
-                              });
-                            },
+                            onChanged: widget.isVaultAlbum
+                                ? null
+                                : (v) {
+                                    setState(() {
+                                      _encryptWithPassphrase = v;
+                                      _errorText = null;
+                                    });
+                                  },
                           ),
                         ],
                       ),
-                      if (_encryptWithPassphrase) ...<Widget>[
+                      if (widget.isVaultAlbum ||
+                          _encryptWithPassphrase) ...<Widget>[
                         const SizedBox(height: 10),
                         Row(
                           children: <Widget>[
                             Expanded(
                               child: Container(
-                                padding: const EdgeInsets.symmetric(
-                                  horizontal: 10,
+                                padding: const EdgeInsets.only(
+                                  left: 10,
+                                  right: 2,
                                 ),
                                 decoration: BoxDecoration(
                                   color: pack.cardSurface,
@@ -629,27 +664,77 @@ class _WaxEnvelopeExportSheetState extends State<WaxEnvelopeExportSheet> {
                                     width: 0.6,
                                   ),
                                 ),
-                                child: TextField(
-                                  key: const Key('wax_export_passphrase_input'),
-                                  controller: _passphraseController,
-                                  maxLength: 12,
-                                  style: ThemeTypography.bodyStyle(
-                                    color: pack.textPrimary,
-                                    fontSize: 14,
-                                    fontWeight: FontWeight.w600,
-                                  ).copyWith(letterSpacing: 1.5),
-                                  decoration: InputDecoration(
-                                    border: InputBorder.none,
-                                    enabledBorder: InputBorder.none,
-                                    focusedBorder: InputBorder.none,
-                                    disabledBorder: InputBorder.none,
-                                    counterText: '',
-                                    hintText: '输入 6 位口令',
-                                    hintStyle: ThemeTypography.metaStyle(
-                                      color: pack.textSecondary,
-                                      fontSize: 12.5,
+                                child: Row(
+                                  children: <Widget>[
+                                    Expanded(
+                                      child: TextField(
+                                        key: const Key(
+                                          'wax_export_passphrase_input',
+                                        ),
+                                        controller: _passphraseController,
+                                        maxLength: 12,
+                                        obscureText: _obscurePassphrase,
+                                        autocorrect: false,
+                                        enableSuggestions: false,
+                                        enableIMEPersonalizedLearning: false,
+                                        enableInteractiveSelection: false,
+                                        contextMenuBuilder: null,
+                                        autofillHints: null,
+                                        style: ThemeTypography.bodyStyle(
+                                          color: pack.textPrimary,
+                                          fontSize: 14,
+                                          fontWeight: FontWeight.w600,
+                                        ).copyWith(letterSpacing: 1.5),
+                                        decoration: InputDecoration(
+                                          border: InputBorder.none,
+                                          enabledBorder: InputBorder.none,
+                                          focusedBorder: InputBorder.none,
+                                          disabledBorder: InputBorder.none,
+                                          counterText: '',
+                                          hintText: '输入 6 位口令',
+                                          hintStyle: ThemeTypography.metaStyle(
+                                            color: pack.textSecondary,
+                                            fontSize: 12.5,
+                                          ),
+                                        ),
+                                      ),
                                     ),
-                                  ),
+                                    Semantics(
+                                      button: true,
+                                      excludeSemantics: true,
+                                      label: _obscurePassphrase
+                                          ? '显示口令'
+                                          : '隐藏口令',
+                                      child: SpringPressable(
+                                        key: const Key(
+                                          'wax_export_passphrase_visibility_btn',
+                                        ),
+                                        onTap: () {
+                                          V3HapticsBridge.trigger('light_tap');
+                                          setState(
+                                            () => _obscurePassphrase =
+                                                !_obscurePassphrase,
+                                          );
+                                        },
+                                        borderRadius: 999,
+                                        rippleColor: pack.accent,
+                                        child: SizedBox(
+                                          width: 40,
+                                          height: 40,
+                                          child: Center(
+                                            child: Icon(
+                                              _obscurePassphrase
+                                                  ? Icons
+                                                        .visibility_off_outlined
+                                                  : Icons.visibility_outlined,
+                                              size: 17,
+                                              color: pack.textSecondary,
+                                            ),
+                                          ),
+                                        ),
+                                      ),
+                                    ),
+                                  ],
                                 ),
                               ),
                             ),
@@ -794,7 +879,9 @@ class _WaxEnvelopeExportSheetState extends State<WaxEnvelopeExportSheet> {
                           ),
                           alignment: Alignment.center,
                           child: Text(
-                            _submitting ? '封缄中…' : '封缄并寄给 TA',
+                            _submitting
+                                ? '封缄中…'
+                                : (widget.isPaired ? '封缄并寄给 TA' : '火漆导出分享'),
                             maxLines: 1,
                             overflow: TextOverflow.ellipsis,
                             style: ThemeTypography.bodyStyle(

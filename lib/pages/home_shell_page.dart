@@ -68,6 +68,7 @@ import 'motion_moments_page.dart';
 import 'photo_compare_page.dart';
 import 'photo_viewer_page.dart';
 import 'quick_triage_page.dart';
+import 'tablet_clock_album_page.dart';
 import 'time_capsules_page.dart';
 import 'time_frame_camera_page.dart';
 import 'today_capture_scan_page.dart';
@@ -138,10 +139,13 @@ class _HomeShellPageState extends State<HomeShellPage>
   bool _handlingLaunchIntent = false;
   bool _handlingEnvelopeUri = false;
   bool _dueCapsuleDialogOpen = false;
+  bool _openingMomentsDayCapsule = false;
   bool _openingCoupleCenter = false;
   bool _openingAnniversaryHub = false;
   bool _openingPhotoViewer = false;
+  bool _openingCoViewFromPresence = false;
   bool _triageMutationBusy = false;
+  bool _clockAlbumFlowBusy = false;
   final Set<String> _deferredDueCapsuleIds = <String>{};
   final Set<String> _selectedCompositeKeys = <String>{};
 
@@ -296,6 +300,7 @@ class _HomeShellPageState extends State<HomeShellPage>
     _syncedTabs = _categoryTabs(widget.libraryStore);
     widget.libraryStore.addListener(_onLibraryStoreChanged);
     widget.launchIntentListenable?.addListener(_onPendingLaunchIntentChanged);
+    _presencePillController.addListener(_onPresencePillExpandedChanged);
     _syncThemeScheduleTimer();
     WidgetsBinding.instance.addPostFrameCallback((_) {
       if (!mounted) return;
@@ -304,10 +309,22 @@ class _HomeShellPageState extends State<HomeShellPage>
     });
   }
 
+  void _onPresencePillExpandedChanged() {
+    if (_presencePillController.isExpanded && _plusMenuExpanded.value) {
+      _plusMenuExpanded.value = false;
+    }
+  }
+
+  void _collapseTransientHomeOverlays() {
+    _dismissPlusMenu();
+    _presencePillController.collapse();
+  }
+
   void _onPendingLaunchIntentChanged() {
     if (!mounted) return;
     final payload = widget.launchIntentListenable?.value;
     if (payload == null || payload.isEmpty) return;
+    _collapseTransientHomeOverlays();
     widget.onConsumeLaunchIntent?.call();
     unawaited(_handleSystemLaunchIntent(payload));
   }
@@ -618,6 +635,7 @@ class _HomeShellPageState extends State<HomeShellPage>
     _deferredDueCapsuleIds.add(capsule.id);
     _dueCapsuleDialogOpen = true;
     try {
+      _collapseTransientHomeOverlays();
       await openTimeCapsuleWithUnifiedReveal(
         context,
         capsule: capsule,
@@ -697,33 +715,35 @@ class _HomeShellPageState extends State<HomeShellPage>
 
   @override
   void didChangeAppLifecycleState(AppLifecycleState state) {
-    if (state == AppLifecycleState.resumed) {
-      final next = _readPlatformBrightness();
-      final store = widget.libraryStore;
-      final before = store.effectiveGalleryTheme(
-        platformBrightness: _currentPlatformBrightness,
-      );
-      final brightnessChanged = next != _currentPlatformBrightness;
-      _currentPlatformBrightness = next;
-      store.updatePlatformBrightness(next, notify: brightnessChanged);
-      final after = store.effectiveGalleryTheme(platformBrightness: next);
-      if (store.themeScheduleMode == ThemeScheduleMode.schedule &&
-          before != after) {
-        store.notifyThemeScheduleBoundaryChanged();
-      }
-      _syncThemeScheduleTimer();
-      if (mounted &&
-          (brightnessChanged ||
-              before != after ||
-              store.themeScheduleMode == ThemeScheduleMode.schedule)) {
-        setState(() {});
-      }
-      unawaited(
-        _runStartupEntryChecks(
-          dueCapsuleDelay: const Duration(milliseconds: 300),
-        ),
-      );
+    if (state != AppLifecycleState.resumed) {
+      _collapseTransientHomeOverlays();
+      return;
     }
+    final next = _readPlatformBrightness();
+    final store = widget.libraryStore;
+    final before = store.effectiveGalleryTheme(
+      platformBrightness: _currentPlatformBrightness,
+    );
+    final brightnessChanged = next != _currentPlatformBrightness;
+    _currentPlatformBrightness = next;
+    store.updatePlatformBrightness(next, notify: brightnessChanged);
+    final after = store.effectiveGalleryTheme(platformBrightness: next);
+    if (store.themeScheduleMode == ThemeScheduleMode.schedule &&
+        before != after) {
+      store.notifyThemeScheduleBoundaryChanged();
+    }
+    _syncThemeScheduleTimer();
+    if (mounted &&
+        (brightnessChanged ||
+            before != after ||
+            store.themeScheduleMode == ThemeScheduleMode.schedule)) {
+      setState(() {});
+    }
+    unawaited(
+      _runStartupEntryChecks(
+        dueCapsuleDelay: const Duration(milliseconds: 300),
+      ),
+    );
   }
 
   void _onLibraryStoreChanged() {
@@ -761,6 +781,7 @@ class _HomeShellPageState extends State<HomeShellPage>
     widget.launchIntentListenable?.removeListener(
       _onPendingLaunchIntentChanged,
     );
+    _presencePillController.removeListener(_onPresencePillExpandedChanged);
     _dockRestoreTimer?.cancel();
     _visionResumeTimer?.cancel();
     _dueCapsuleTimer?.cancel();
@@ -992,6 +1013,7 @@ class _HomeShellPageState extends State<HomeShellPage>
   }
 
   void _openThemePaletteSheet(AdaptivePhotoTheme theme) {
+    _collapseTransientHomeOverlays();
     showThemePaletteSheet(
       context,
       libraryStore: widget.libraryStore,
@@ -1000,6 +1022,7 @@ class _HomeShellPageState extends State<HomeShellPage>
   }
 
   void _openSearchSheet(AdaptivePhotoTheme theme) {
+    _collapseTransientHomeOverlays();
     showMemorySearchSheet(
       context,
       libraryStore: widget.libraryStore,
@@ -1014,6 +1037,7 @@ class _HomeShellPageState extends State<HomeShellPage>
   }
 
   Future<void> _openAlbum(AlbumModel album) async {
+    _collapseTransientHomeOverlays();
     V3HapticsBridge.trigger('light_tap');
     await Navigator.of(context).push<void>(
       GalleryPageRoute<void>(
@@ -1029,6 +1053,7 @@ class _HomeShellPageState extends State<HomeShellPage>
   }
 
   Future<void> _openMotionMoments() async {
+    _collapseTransientHomeOverlays();
     V3HapticsBridge.trigger('light_tap');
     await Navigator.of(context).push<void>(
       GalleryPageRoute<void>(
@@ -1042,6 +1067,7 @@ class _HomeShellPageState extends State<HomeShellPage>
   }
 
   Future<void> _openTrashBin() async {
+    _collapseTransientHomeOverlays();
     V3HapticsBridge.trigger('light_tap');
     await Navigator.of(context).push<void>(
       GalleryPageRoute<void>(
@@ -1053,10 +1079,34 @@ class _HomeShellPageState extends State<HomeShellPage>
     );
   }
 
+  Future<void> _openTabletClockAlbum(AdaptivePhotoTheme theme) async {
+    if (_clockAlbumFlowBusy || !mounted) return;
+    _clockAlbumFlowBusy = true;
+    _collapseTransientHomeOverlays();
+    V3HapticsBridge.trigger('light_tap');
+    try {
+      await Navigator.of(context).push<void>(
+        GalleryPageRoute<void>(
+          enableSwipeBack: false,
+          builder: (_) => TabletClockAlbumPage(
+            libraryStore: widget.libraryStore,
+            interactionStore: widget.interactionStore,
+            theme: theme,
+            coupleSpaceStore: _activeCoupleSpaceStore,
+            coupleLibraryBridge: widget.coupleLibraryBridge,
+          ),
+        ),
+      );
+    } finally {
+      _clockAlbumFlowBusy = false;
+    }
+  }
+
   Future<void> _openVaultEntry(
     AdaptivePhotoTheme theme, {
     bool popOnUnlock = false,
   }) async {
+    _collapseTransientHomeOverlays();
     final vaultStore = VaultScope.readMaybeOf(context);
     await Navigator.of(context).push<bool>(
       GalleryPageRoute<bool>(
@@ -1074,6 +1124,7 @@ class _HomeShellPageState extends State<HomeShellPage>
     AlbumModel album,
     AdaptivePhotoTheme theme,
   ) async {
+    _collapseTransientHomeOverlays();
     if (album.photos.isEmpty) {
       GlassToast.show(
         context,
@@ -1221,6 +1272,7 @@ class _HomeShellPageState extends State<HomeShellPage>
     required CoupleHubTab initialTab,
   }) async {
     if (!mounted || _openingAnniversaryHub) return;
+    _collapseTransientHomeOverlays();
     _openingAnniversaryHub = true;
     try {
       final coupleStore = _activeCoupleSpaceStore;
@@ -1445,6 +1497,7 @@ class _HomeShellPageState extends State<HomeShellPage>
     CoViewState coView,
     AdaptivePhotoTheme theme,
   ) async {
+    _collapseTransientHomeOverlays();
     V3HapticsBridge.trigger('light_tap');
     await _openPhotoById(
       coView.activePhotoId,
@@ -1577,6 +1630,7 @@ class _HomeShellPageState extends State<HomeShellPage>
     CoupleCoManageTab initialTab = CoupleCoManageTab.space,
   }) async {
     if (!mounted || _openingCoupleCenter) return;
+    _collapseTransientHomeOverlays();
     _openingCoupleCenter = true;
     try {
       final store = _effectiveCoupleSpaceStore;
@@ -1677,6 +1731,8 @@ class _HomeShellPageState extends State<HomeShellPage>
       _openCoupleCoManageCenter(theme, initialTab: CoupleCoManageTab.activity);
 
   Future<void> _openSettingsSheet(AdaptivePhotoTheme theme) async {
+    _collapseTransientHomeOverlays();
+    final bool isTabletDevice = AppWindowSpec.of(context).isTabletDevice;
     await showGallerySettingsSheet(
       context,
       libraryStore: widget.libraryStore,
@@ -1689,6 +1745,9 @@ class _HomeShellPageState extends State<HomeShellPage>
       onOpenTrashBin: _openTrashBin,
       onOpenVault: () => _openVaultEntry(theme),
       onOpenWidgetStudio: () => _openWidgetStudio(theme),
+      onOpenClockAlbum: isTabletDevice
+          ? () => unawaited(_openTabletClockAlbum(theme))
+          : null,
       onOpenWaxEnvelopeUnseal: () => _openWaxEnvelopeUnseal(theme),
       onOpenCoupleSpaceHub: () => _openCoupleSpaceHub(theme),
       onOpenCoupleSyncCenter: () => _openCoupleSyncCenter(theme),
@@ -1711,6 +1770,7 @@ class _HomeShellPageState extends State<HomeShellPage>
     String? initialUri,
   }) async {
     if (!mounted) return;
+    _collapseTransientHomeOverlays();
     final rituals = _effectiveRitualsStore;
     if (!rituals.isLoaded) {
       await rituals.load().catchError((Object _) {});
@@ -1763,6 +1823,7 @@ class _HomeShellPageState extends State<HomeShellPage>
     String? highlightCapsuleId,
   }) async {
     if (!mounted) return;
+    _collapseTransientHomeOverlays();
     final rituals = _effectiveRitualsStore;
     if (!rituals.isLoaded) {
       await rituals.load().catchError((Object _) {});
@@ -1783,6 +1844,7 @@ class _HomeShellPageState extends State<HomeShellPage>
 
   Future<void> _openMilestones() async {
     if (!mounted) return;
+    _collapseTransientHomeOverlays();
     final rituals = _effectiveRitualsStore;
     if (!rituals.isLoaded) {
       await rituals.load().catchError((Object _) {});
@@ -1804,33 +1866,44 @@ class _HomeShellPageState extends State<HomeShellPage>
     AdaptivePhotoTheme theme,
     TimeCapsuleEntry capsule,
   ) async {
-    if (!mounted) return;
+    if (!mounted || _openingMomentsDayCapsule) return;
+    _collapseTransientHomeOverlays();
     final rituals = _effectiveRitualsStore;
     if (capsule.isOpened) {
-      await openTimeCapsuleWithUnifiedReveal(
-        context,
-        capsule: capsule,
-        ritualsStore: rituals,
-        theme: theme,
-        libraryStore: widget.libraryStore,
-        coupleSpaceStore: _activeCoupleSpaceStore,
-        coupleLibraryBridge: widget.coupleLibraryBridge,
-        isReplay: true,
-        skipEnvelopeToLetter: true,
-      );
+      _openingMomentsDayCapsule = true;
+      try {
+        await openTimeCapsuleWithUnifiedReveal(
+          context,
+          capsule: capsule,
+          ritualsStore: rituals,
+          theme: theme,
+          libraryStore: widget.libraryStore,
+          coupleSpaceStore: _activeCoupleSpaceStore,
+          coupleLibraryBridge: widget.coupleLibraryBridge,
+          isReplay: true,
+          skipEnvelopeToLetter: true,
+        );
+      } finally {
+        _openingMomentsDayCapsule = false;
+      }
       return;
     }
     if (capsule.isDueAt(DateTime.now())) {
-      await openTimeCapsuleWithUnifiedReveal(
-        context,
-        capsule: capsule,
-        ritualsStore: rituals,
-        theme: theme,
-        libraryStore: widget.libraryStore,
-        coupleSpaceStore: _activeCoupleSpaceStore,
-        coupleLibraryBridge: widget.coupleLibraryBridge,
-        isReplay: false,
-      );
+      _openingMomentsDayCapsule = true;
+      try {
+        await openTimeCapsuleWithUnifiedReveal(
+          context,
+          capsule: capsule,
+          ritualsStore: rituals,
+          theme: theme,
+          libraryStore: widget.libraryStore,
+          coupleSpaceStore: _activeCoupleSpaceStore,
+          coupleLibraryBridge: widget.coupleLibraryBridge,
+          isReplay: false,
+        );
+      } finally {
+        _openingMomentsDayCapsule = false;
+      }
       return;
     }
     await _openTimeCapsules(
@@ -1842,6 +1915,7 @@ class _HomeShellPageState extends State<HomeShellPage>
 
   Future<void> _openWidgetStudio(AdaptivePhotoTheme theme) async {
     if (!mounted) return;
+    _collapseTransientHomeOverlays();
     final rituals = _effectiveRitualsStore;
     if (!rituals.isLoaded) {
       await rituals.load().catchError((Object _) {});
@@ -1856,6 +1930,7 @@ class _HomeShellPageState extends State<HomeShellPage>
   }
 
   Future<void> _openMomentsTheaterHub(String? initialDateKey) async {
+    _collapseTransientHomeOverlays();
     V3HapticsBridge.trigger('light_tap');
     await Navigator.of(context).push<void>(
       GalleryPageRoute<void>(
@@ -1873,6 +1948,7 @@ class _HomeShellPageState extends State<HomeShellPage>
     List<LibraryPhotoEntry> entries,
   ) async {
     if (entries.isEmpty) return;
+    _collapseTransientHomeOverlays();
     final photos = entries.map((e) => e.photo).toList(growable: false);
     final virtualAlbum = AlbumModel(
       albumId: 'virtual_day_$dateKey',
@@ -1917,6 +1993,7 @@ class _HomeShellPageState extends State<HomeShellPage>
 
   Future<void> _dispatchDeepLinkMap(Map<String, dynamic> link) async {
     if (!mounted) return;
+    _collapseTransientHomeOverlays();
     String? readStringField(Object? raw) {
       if (raw is! String) return null;
       final trimmed = raw.trim();
@@ -1989,6 +2066,7 @@ class _HomeShellPageState extends State<HomeShellPage>
 
   Future<void> _playCapsuleMemory(MemoriesCapsulePayload capsule) async {
     if (capsule.entries.isEmpty) return;
+    _collapseTransientHomeOverlays();
     final photos = capsule.entries.map((e) => e.photo).toList(growable: false);
     final firstPhoto = photos.first;
     final closingLine = switch (capsule.kind) {
@@ -2025,6 +2103,7 @@ class _HomeShellPageState extends State<HomeShellPage>
 
   Future<void> _handleCreateAlbum(AdaptivePhotoTheme theme) async {
     if (_createAlbumBusy) return;
+    _collapseTransientHomeOverlays();
     _createAlbumBusy = true;
     try {
       final String? preselectedCategory =
@@ -2077,6 +2156,7 @@ class _HomeShellPageState extends State<HomeShellPage>
 
   Future<void> _handleQuickImportFromTimeline(AdaptivePhotoTheme theme) async {
     if (_importFlowBusy) return;
+    _collapseTransientHomeOverlays();
     _importFlowBusy = true;
     try {
       await _runLocalPickerImportFlow(theme);
@@ -2338,6 +2418,7 @@ class _HomeShellPageState extends State<HomeShellPage>
       await _handleCreateAlbum(theme);
     } else if (action == 'new_category') {
       final name = await showCategoryNameDialog(context, theme: theme);
+      if (!mounted) return;
       if (name != null && widget.libraryStore.addCategory(name)) {
         WidgetsBinding.instance.addPostFrameCallback((_) {
           if (mounted) _selectCategoryTab(name);
@@ -2363,11 +2444,17 @@ class _HomeShellPageState extends State<HomeShellPage>
     // 平板横屏左轨与平板竖屏保持原有 showGalleryModalSheet 创作弹层零回归。
     if (!AppWindowSpec.of(context).isTabletDevice) {
       V3HapticsBridge.trigger('light_tap');
-      _dockDimmed.value = false;
-      _dockRestoreTimer?.cancel();
-      _plusMenuExpanded.value = !_plusMenuExpanded.value;
+      final bool willExpand = !_plusMenuExpanded.value;
+      if (willExpand) {
+        FocusManager.instance.primaryFocus?.unfocus();
+        _presencePillController.collapse();
+        _dockDimmed.value = false;
+        _dockRestoreTimer?.cancel();
+      }
+      _plusMenuExpanded.value = willExpand;
       return;
     }
+    _collapseTransientHomeOverlays();
     _importFlowBusy = true;
     try {
       V3HapticsBridge.trigger('light_tap');
@@ -2534,6 +2621,7 @@ class _HomeShellPageState extends State<HomeShellPage>
     String category,
     AdaptivePhotoTheme theme,
   ) async {
+    _collapseTransientHomeOverlays();
     V3HapticsBridge.trigger('light_tap');
     final action = await showGalleryModalSheet<String>(
       context: context,
@@ -2619,6 +2707,7 @@ class _HomeShellPageState extends State<HomeShellPage>
     AlbumModel album,
     AdaptivePhotoTheme theme,
   ) async {
+    _collapseTransientHomeOverlays();
     V3HapticsBridge.trigger('light_tap');
     final action = await showGalleryModalSheet<String>(
       context: context,
@@ -2810,6 +2899,7 @@ class _HomeShellPageState extends State<HomeShellPage>
     bool initialCoViewing = false,
   }) async {
     if (entries.isEmpty || index < 0 || index >= entries.length) return;
+    _collapseTransientHomeOverlays();
     final screenWidth = MediaQuery.sizeOf(context).width;
     final dpr = MediaQuery.devicePixelRatioOf(context);
     final int currentGridColumns = _gridColumnsNotifier.value;
@@ -3276,16 +3366,12 @@ class _HomeShellPageState extends State<HomeShellPage>
 
   void _handleSelectHomeTab(HomeTab tab) {
     if (_activeTab == tab) {
-      if (_plusMenuExpanded.value) {
-        _plusMenuExpanded.value = false;
-      }
+      _collapseTransientHomeOverlays();
       return;
     }
     FocusManager.instance.primaryFocus?.unfocus();
     _dockDimmed.value = false;
-    if (_plusMenuExpanded.value) {
-      _plusMenuExpanded.value = false;
-    }
+    _collapseTransientHomeOverlays();
     setState(() {
       _activeTab = tab;
       if (tab != HomeTab.timeline) {
@@ -3301,36 +3387,212 @@ class _HomeShellPageState extends State<HomeShellPage>
   }
 
   Future<void> _handlePresenceCoViewTap(AdaptivePhotoTheme theme) async {
-    final coupleStore = _activeCoupleSpaceStore;
-    final coView = coupleStore?.coViewState;
-    if (coView != null && coView.activePhotoId.isNotEmpty) {
-      await _joinPartnerCoView(coView, theme);
-      return;
+    if (!mounted || _openingCoViewFromPresence || _openingPhotoViewer) return;
+    _openingCoViewFromPresence = true;
+    try {
+      _collapseTransientHomeOverlays();
+      final coupleStore = _activeCoupleSpaceStore;
+      final coView = coupleStore?.coViewState;
+      if (coView != null &&
+          coView.activePhotoId.isNotEmpty &&
+          coView.leaderDeviceId != coupleStore?.myDeviceId) {
+        await _joinPartnerCoView(coView, theme);
+        return;
+      }
+      final preferredAlbumId = _resolvePreferredImportAlbumId();
+      final preferredAlbum = preferredAlbumId == null
+          ? null
+          : widget.libraryStore.albumById(preferredAlbumId);
+      if (preferredAlbum != null && preferredAlbum.photos.isNotEmpty) {
+        await _openPhotoById(
+          preferredAlbum.photos.first.id,
+          theme,
+          initialCoViewing: true,
+          preferredAlbumId: preferredAlbum.albumId,
+        );
+        return;
+      }
+      final all = widget.libraryStore.allPhotoEntries();
+      if (all.isNotEmpty) {
+        _openingPhotoViewer = true;
+        try {
+          await _openPhotoEntriesViewer(
+            all,
+            0,
+            resolveRect: null,
+            initialCoViewing: true,
+          );
+        } finally {
+          _openingPhotoViewer = false;
+        }
+        return;
+      }
+      await _openCoupleSpaceHub(theme);
+    } finally {
+      _openingCoViewFromPresence = false;
     }
-    final preferredAlbumId = _resolvePreferredImportAlbumId();
-    final preferredAlbum = preferredAlbumId == null
-        ? null
-        : widget.libraryStore.albumById(preferredAlbumId);
-    if (preferredAlbum != null && preferredAlbum.photos.isNotEmpty) {
-      await _openPhotoById(
-        preferredAlbum.photos.first.id,
-        theme,
-        initialCoViewing: true,
-        preferredAlbumId: preferredAlbum.albumId,
-      );
-      return;
+  }
+
+  /// 在「照片 / 拾光」Tab 活跃且伴侣发起同屏共看邀请时，于顶部浮现轻量可点击同屏邀请胶囊；
+  /// 在「相册」Tab 时不渲染，避免与 `CouplePresenceBouncyPill` 形成双层重影或重复 Key。
+  Widget _buildNonAlbumCoViewInviteOverlay(
+    AdaptivePhotoTheme theme, {
+    required AppWindowSpec windowSpec,
+    required bool useLeftRail,
+  }) {
+    if (_activeTab != HomeTab.timeline && _activeTab != HomeTab.moments) {
+      return const SizedBox.shrink();
     }
-    final all = widget.libraryStore.allPhotoEntries();
-    if (all.isNotEmpty) {
-      await _openPhotoEntriesViewer(
-        all,
-        0,
-        resolveRect: null,
-        initialCoViewing: true,
-      );
-      return;
-    }
-    await _openCoupleSpaceHub(theme);
+    final EdgeInsets mediaPad = MediaQuery.paddingOf(context);
+    final double topOffset =
+        mediaPad.top + (windowSpec.isCompactHeight ? 6.0 : 10.0);
+    final double leftOffset = (useLeftRail ? 0.0 : mediaPad.left) + 16.0;
+    final double rightOffset = mediaPad.right + 16.0;
+    final pack = theme.pack;
+    final Color surfaceBg = theme.glassFillElevated;
+    final Color primaryFg = theme.textPrimary;
+    final Color ctaBg = theme.controlActiveBg;
+    final Color ctaFg = theme.controlActiveFg;
+    final Color dotColor = theme.successColor;
+    final Color borderColor = theme.cardBorderColor;
+    final List<BoxShadow> shadows = pack.shadowStrength <= 0.01
+        ? const <BoxShadow>[]
+        : theme.opticalCardShadows(compact: true);
+
+    return Positioned(
+      top: topOffset,
+      left: leftOffset,
+      right: rightOffset,
+      child: AnimatedBuilder(
+        animation: _railCoupleListenable,
+        builder: (context, _) {
+          final coupleStore = _activeCoupleSpaceStore;
+          final coView = coupleStore?.coViewState;
+          final bool hasPartnerCoViewInvite =
+              coupleStore != null &&
+              coupleStore.isPaired &&
+              coView != null &&
+              coView.activePhotoId.isNotEmpty &&
+              coView.leaderDeviceId != coupleStore.myDeviceId;
+          if (!hasPartnerCoViewInvite) {
+            return const SizedBox.shrink();
+          }
+          final String rawPartner =
+              coupleStore.space.partner?.displayName.trim() ?? '';
+          final String partnerName = rawPartner.isNotEmpty ? rawPartner : 'Ta';
+          String? albumTitle;
+          if (coView.activeAlbumId.isNotEmpty) {
+            final localTitle = widget.libraryStore
+                .albumById(coView.activeAlbumId)
+                ?.title
+                .trim();
+            if (localTitle != null && localTitle.isNotEmpty) {
+              albumTitle = localTitle;
+            } else {
+              final metaTitle = coupleStore
+                  .space
+                  .albumMetas[coView.activeAlbumId]
+                  ?.title
+                  .trim();
+              if (metaTitle != null && metaTitle.isNotEmpty) {
+                albumTitle = metaTitle;
+              }
+            }
+          }
+          final String inviteText = albumTitle != null
+              ? '$partnerName 邀请你同屏翻看《$albumTitle》'
+              : '$partnerName 邀请你一起翻相册';
+
+          return Align(
+            alignment: Alignment.topCenter,
+            child: ConstrainedBox(
+              constraints: const BoxConstraints(maxWidth: 420.0),
+              child: MediaQuery.withClampedTextScaling(
+                maxScaleFactor: 1.2,
+                child: KeyedSubtree(
+                  key: const Key('home_co_view_invite_banner'),
+                  child: Semantics(
+                    button: true,
+                    excludeSemantics: true,
+                    label: '$inviteText，轻点加入同屏',
+                    child: SpringPressable(
+                      key: const Key('home_co_view_invite_join_btn'),
+                      onTap: () => unawaited(_joinPartnerCoView(coView, theme)),
+                      borderRadius: 999.0,
+                      rippleColor: theme.accent,
+                      child: ConstrainedBox(
+                        constraints: const BoxConstraints(minHeight: 44.0),
+                        child: DecoratedBox(
+                          decoration: BoxDecoration(
+                            borderRadius: BorderRadius.circular(999.0),
+                            color: surfaceBg,
+                            border: Border.all(
+                              color: borderColor,
+                              width: pack.cardBorderWidth,
+                            ),
+                            boxShadow: shadows,
+                          ),
+                          child: Padding(
+                            padding: const EdgeInsets.fromLTRB(14, 7, 8, 7),
+                            child: Row(
+                              mainAxisSize: MainAxisSize.min,
+                              children: <Widget>[
+                                Container(
+                                  width: 8.0,
+                                  height: 8.0,
+                                  decoration: BoxDecoration(
+                                    shape: BoxShape.circle,
+                                    color: dotColor,
+                                  ),
+                                ),
+                                const SizedBox(width: 8),
+                                Flexible(
+                                  child: Text(
+                                    inviteText,
+                                    maxLines: 1,
+                                    overflow: TextOverflow.ellipsis,
+                                    style: ThemeTypography.metaStyle(
+                                      fontSize: 12.2,
+                                      fontWeight: FontWeight.w500,
+                                      color: primaryFg,
+                                    ),
+                                  ),
+                                ),
+                                const SizedBox(width: 10),
+                                Container(
+                                  padding: const EdgeInsets.symmetric(
+                                    horizontal: 10,
+                                    vertical: 5,
+                                  ),
+                                  decoration: BoxDecoration(
+                                    borderRadius: BorderRadius.circular(999.0),
+                                    color: ctaBg,
+                                  ),
+                                  child: Text(
+                                    '加入同屏',
+                                    maxLines: 1,
+                                    softWrap: false,
+                                    style: ThemeTypography.metaStyle(
+                                      fontSize: 11.2,
+                                      fontWeight: FontWeight.w600,
+                                      color: ctaFg,
+                                    ),
+                                  ),
+                                ),
+                              ],
+                            ),
+                          ),
+                        ),
+                      ),
+                    ),
+                  ),
+                ),
+              ),
+            ),
+          );
+        },
+      ),
+    );
   }
 
   Widget? _buildCouplePresencePill(
@@ -3462,6 +3724,7 @@ class _HomeShellPageState extends State<HomeShellPage>
                     onLongPressCategory: (cat) =>
                         _showCategoryContextMenu(cat, theme),
                     onAddCategoryTap: () {
+                      _collapseTransientHomeOverlays();
                       showCategoryManagerSheet(
                         context,
                         libraryStore: store,
@@ -3505,21 +3768,27 @@ class _HomeShellPageState extends State<HomeShellPage>
                     onPlayDayEntries: _playDayMemories,
                     onOpenTheaterHub: _openMomentsTheaterHub,
                     onOpenWidgetStudio: () => _openWidgetStudio(theme),
-                    onOpenBucketList: () => openLoveBucketListPage(
-                      context,
-                      theme: theme,
-                      libraryStore: store,
-                      interactionStore: widget.interactionStore,
-                      ritualsStore: _effectiveRitualsStore,
-                      coupleSpaceStore: _activeCoupleSpaceStore,
-                    ),
-                    onOpenFootprintAndAnnual: () => openFootprintAndAnnualPage(
-                      context,
-                      theme: theme,
-                      libraryStore: store,
-                      interactionStore: widget.interactionStore,
-                      ritualsStore: _effectiveRitualsStore,
-                    ),
+                    onOpenBucketList: () {
+                      _collapseTransientHomeOverlays();
+                      openLoveBucketListPage(
+                        context,
+                        theme: theme,
+                        libraryStore: store,
+                        interactionStore: widget.interactionStore,
+                        ritualsStore: _effectiveRitualsStore,
+                        coupleSpaceStore: _activeCoupleSpaceStore,
+                      );
+                    },
+                    onOpenFootprintAndAnnual: () {
+                      _collapseTransientHomeOverlays();
+                      openFootprintAndAnnualPage(
+                        context,
+                        theme: theme,
+                        libraryStore: store,
+                        interactionStore: widget.interactionStore,
+                        ritualsStore: _effectiveRitualsStore,
+                      );
+                    },
                     onOpenTimeCapsules: () => _openTimeCapsules(theme),
                     onOpenMilestones: _openMilestones,
                     onTapDayCapsule: (capsule) =>
@@ -3671,6 +3940,8 @@ class _HomeShellPageState extends State<HomeShellPage>
                                 onAtmosphereTap: () =>
                                     _openThemePaletteSheet(theme),
                                 onSettingsTap: () => _openSettingsSheet(theme),
+                                onClockAlbumTap: () =>
+                                    _openTabletClockAlbum(theme),
                                 onVaultSecretTrigger: () =>
                                     _openVaultEntry(theme),
                                 onBrandTap: () =>
@@ -3684,8 +3955,9 @@ class _HomeShellPageState extends State<HomeShellPage>
                                                 .partner
                                                 ?.hasAnyOnlineDevice ==
                                             true ||
-                                        coupleStore.syncStatus ==
-                                            CoupleSyncStatus.lanRealtime),
+                                        coupleStore
+                                            .syncStatus
+                                            .isRealtimeConnected),
                                 syncPendingCount:
                                     coupleStore?.pendingOfflineOpCount ?? 0,
                                 hasPartnerUnboundNotice:
@@ -3707,6 +3979,12 @@ class _HomeShellPageState extends State<HomeShellPage>
                           fit: StackFit.expand,
                           children: <Widget>[
                             tabStage,
+                            if (_activeTab != HomeTab.albums)
+                              _buildNonAlbumCoViewInviteOverlay(
+                                theme,
+                                windowSpec: windowSpec,
+                                useLeftRail: true,
+                              ),
                             Positioned(
                               top: 0,
                               left: 0,
@@ -3728,6 +4006,12 @@ class _HomeShellPageState extends State<HomeShellPage>
                   )
                 else ...<Widget>[
                   tabStage,
+                  if (_activeTab != HomeTab.albums)
+                    _buildNonAlbumCoViewInviteOverlay(
+                      theme,
+                      windowSpec: windowSpec,
+                      useLeftRail: false,
+                    ),
                   Positioned(
                     top: 0,
                     left: 0,
@@ -4018,6 +4302,7 @@ class _HomeShellPageState extends State<HomeShellPage>
                               ),
                               Semantics(
                                 button: true,
+                                excludeSemantics: true,
                                 label: '关闭错误提示',
                                 child: GestureDetector(
                                   key: const Key(
@@ -4027,12 +4312,17 @@ class _HomeShellPageState extends State<HomeShellPage>
                                   onTap: widget
                                       .libraryStore
                                       .clearPersistenceError,
-                                  child: Padding(
-                                    padding: const EdgeInsets.all(6),
-                                    child: Icon(
-                                      Icons.close_rounded,
-                                      size: 15,
-                                      color: theme.textSecondary,
+                                  child: ConstrainedBox(
+                                    constraints: const BoxConstraints(
+                                      minWidth: 44,
+                                      minHeight: 44,
+                                    ),
+                                    child: Center(
+                                      child: Icon(
+                                        Icons.close_rounded,
+                                        size: 16,
+                                        color: theme.textSecondary,
+                                      ),
                                     ),
                                   ),
                                 ),

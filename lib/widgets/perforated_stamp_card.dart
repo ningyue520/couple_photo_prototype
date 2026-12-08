@@ -57,7 +57,7 @@ class PerforatedStampStrip extends StatelessWidget {
         height: cardHeight + bottomShadowAllowance,
         child: ListView.builder(
           scrollDirection: Axis.horizontal,
-          clipBehavior: Clip.none,
+          clipBehavior: Clip.hardEdge,
           scrollCacheExtent: ScrollCacheExtent.pixels(cardWidth * 1.5),
           itemExtent: itemStep,
           physics: const BouncingScrollPhysics(
@@ -129,6 +129,7 @@ class _PerforatedStampCardState extends State<PerforatedStampCard>
   );
   late final Listenable _tiltListenable;
 
+  int? _activePointerId;
   Offset? _pointerDownPos;
   bool _isTouching = false;
   bool _cancelledByScroll = false;
@@ -168,6 +169,8 @@ class _PerforatedStampCardState extends State<PerforatedStampCard>
 
   void _handlePointerDown(PointerDownEvent event) {
     if (AppMotion.reduceMotionOf(context)) return;
+    if (_activePointerId != null && _activePointerId != event.pointer) return;
+    _activePointerId = event.pointer;
     _pointerDownPos = event.localPosition;
     _cancelledByScroll = false;
     _isTouching = true;
@@ -180,6 +183,7 @@ class _PerforatedStampCardState extends State<PerforatedStampCard>
   }
 
   void _handlePointerMove(PointerMoveEvent event) {
+    if (_activePointerId != event.pointer) return;
     if (!_isTouching || _cancelledByScroll) return;
     if (AppMotion.reduceMotionOf(context)) {
       _resetPointer();
@@ -198,7 +202,13 @@ class _PerforatedStampCardState extends State<PerforatedStampCard>
     _updateNormalizedPointer(event.localPosition);
   }
 
+  void _handlePointerEnd(int pointerId) {
+    if (_activePointerId != pointerId) return;
+    _resetPointer();
+  }
+
   void _resetPointer() {
+    _activePointerId = null;
     _pointerDownPos = null;
     if (!_isTouching && _pressController.value == 0.0) return;
     _isTouching = false;
@@ -233,9 +243,16 @@ class _PerforatedStampCardState extends State<PerforatedStampCard>
     final bool compactCard = widget.height <= 228.0 || widget.width <= 178.0;
     final bool tightVertical = widget.height <= 224.0;
     final String indexText = widget.displayIndex.toString().padLeft(2, '0');
+    final String metaSubtitle = _resolveMetaSubtitle();
+    final double safeHeight = math.max(0.0, widget.height);
     final double paperRatio = compactCard ? 0.49 : 0.47;
-    final double paperHeight = (widget.height * paperRatio).roundToDouble();
-    final double photoHeight = math.max(48.0, widget.height - paperHeight);
+    final double desiredPaperHeight = (safeHeight * paperRatio).roundToDouble();
+    final double minPhotoFloor = math.min(48.0, safeHeight * 0.52);
+    final double paperHeight = desiredPaperHeight.clamp(
+      0.0,
+      math.max(0.0, safeHeight - minPhotoFloor),
+    );
+    final double photoHeight = math.max(0.0, safeHeight - paperHeight);
     final double paperCornerRadius = theme.pack.cardRadius.clamp(10.0, 14.0);
     final entry = widget.node.photoEntry;
 
@@ -283,7 +300,7 @@ class _PerforatedStampCardState extends State<PerforatedStampCard>
           compactCard: compactCard,
           tightVertical: tightVertical,
           indexText: indexText,
-          metaSubtitle: _resolveMetaSubtitle(),
+          metaSubtitle: metaSubtitle,
         ),
       ),
     );
@@ -326,7 +343,7 @@ class _PerforatedStampCardState extends State<PerforatedStampCard>
                       child: Icon(
                         Icons.photo_outlined,
                         size: 22,
-                        color: theme.textSecondary.withValues(alpha: 0.65),
+                        color: theme.textSecondary,
                       ),
                     ),
                   ),
@@ -368,20 +385,24 @@ class _PerforatedStampCardState extends State<PerforatedStampCard>
             child: staticStampCard,
             builder: (context, cachedCard) {
               final double t = _pressController.value;
-              if (t <= 0.001) {
-                return cachedCard!;
-              }
+              final bool isTilting = t > 0.001;
               final Offset ptr = _pointerNotifier.value;
-              final double tiltX = -ptr.dy * _maxTiltRadians * t;
-              final double tiltY = ptr.dx * _maxTiltRadians * t;
-              final double scale = 1.0 - 0.015 * t;
-              final Matrix4 transform = Matrix4.identity()
-                ..setEntry(3, 2, 0.0014)
-                ..rotateX(tiltX)
-                ..rotateY(tiltY)
-                ..multiply(Matrix4.diagonal3Values(scale, scale, 1.0));
-              final double peakAlpha = (theme.isLight ? 0.16 : 0.09) * t;
+              Matrix4 transform = Matrix4.identity();
+              double peakAlpha = 0.0;
+              if (isTilting) {
+                final double tiltX = -ptr.dy * _maxTiltRadians * t;
+                final double tiltY = ptr.dx * _maxTiltRadians * t;
+                final double scale = 1.0 - 0.015 * t;
+                transform = Matrix4.identity()
+                  ..setEntry(3, 2, 0.0014)
+                  ..rotateX(tiltX)
+                  ..rotateY(tiltY)
+                  ..multiply(Matrix4.diagonal3Values(scale, scale, 1.0));
+                peakAlpha = (theme.isLight ? 0.16 : 0.09) * t;
+              }
 
+              // 保持 Transform -> SizedBox -> Stack 恒定树骨架，杜绝按压起落时
+              // RepaintBoundary 与 Image 状态销毁重建 GPU 纹理。
               return Transform(
                 alignment: Alignment.center,
                 transform: transform,
@@ -392,38 +413,39 @@ class _PerforatedStampCardState extends State<PerforatedStampCard>
                     fit: StackFit.expand,
                     children: <Widget>[
                       cachedCard!,
-                      Positioned.fill(
-                        child: IgnorePointer(
-                          child: ClipPath(
-                            clipper: _StampCardOutlineClipper(
-                              isTopPhoto: isTopPhoto,
-                              photoHeight: photoHeight,
-                              paperCornerRadius: paperCornerRadius,
-                              notchRadius: _notchRadius,
-                            ),
-                            child: DecoratedBox(
-                              decoration: BoxDecoration(
-                                gradient: LinearGradient(
-                                  begin: Alignment(
-                                    -1.0 + ptr.dx * 0.45,
-                                    -1.0 + ptr.dy * 0.35,
+                      if (isTilting)
+                        Positioned.fill(
+                          child: IgnorePointer(
+                            child: ClipPath(
+                              clipper: _StampCardOutlineClipper(
+                                isTopPhoto: isTopPhoto,
+                                photoHeight: photoHeight,
+                                paperCornerRadius: paperCornerRadius,
+                                notchRadius: _notchRadius,
+                              ),
+                              child: DecoratedBox(
+                                decoration: BoxDecoration(
+                                  gradient: LinearGradient(
+                                    begin: Alignment(
+                                      -1.0 + ptr.dx * 0.45,
+                                      -1.0 + ptr.dy * 0.35,
+                                    ),
+                                    end: Alignment(
+                                      1.0 + ptr.dx * 0.45,
+                                      1.0 + ptr.dy * 0.35,
+                                    ),
+                                    colors: <Color>[
+                                      const Color(0x00FFFFFF),
+                                      Colors.white.withValues(alpha: peakAlpha),
+                                      const Color(0x00FFFFFF),
+                                    ],
+                                    stops: const <double>[0.18, 0.50, 0.82],
                                   ),
-                                  end: Alignment(
-                                    1.0 + ptr.dx * 0.45,
-                                    1.0 + ptr.dy * 0.35,
-                                  ),
-                                  colors: <Color>[
-                                    const Color(0x00FFFFFF),
-                                    Colors.white.withValues(alpha: peakAlpha),
-                                    const Color(0x00FFFFFF),
-                                  ],
-                                  stops: const <double>[0.18, 0.50, 0.82],
                                 ),
                               ),
                             ),
                           ),
                         ),
-                      ),
                     ],
                   ),
                 ),
@@ -433,13 +455,14 @@ class _PerforatedStampCardState extends State<PerforatedStampCard>
 
     return Semantics(
       button: true,
-      label: '里程碑邮票 $indexText，${widget.node.title}，${widget.node.dateLabel}',
+      excludeSemantics: true,
+      label: '里程碑邮票 $indexText，${widget.node.title}，$metaSubtitle',
       child: Listener(
         behavior: HitTestBehavior.translucent,
         onPointerDown: _handlePointerDown,
         onPointerMove: _handlePointerMove,
-        onPointerUp: (_) => _resetPointer(),
-        onPointerCancel: (_) => _resetPointer(),
+        onPointerUp: (event) => _handlePointerEnd(event.pointer),
+        onPointerCancel: (event) => _handlePointerEnd(event.pointer),
         child: GestureDetector(
           behavior: HitTestBehavior.opaque,
           onTap: widget.onTap,
@@ -475,7 +498,7 @@ class _PerforatedStampCardState extends State<PerforatedStampCard>
           maxLines: 1,
           softWrap: false,
           style: ThemeTypography.numeralStyle(
-            color: theme.textSecondary.withValues(alpha: 0.88),
+            color: theme.textSecondary,
             fontSize: compactCard ? 15.5 : 18.5,
             fontWeight: FontWeight.w400,
             letterSpacing: 0.4,
@@ -1025,7 +1048,7 @@ class _DoubleFrameGlyphPainter extends CustomPainter {
       ..strokeWidth = 1.2
       ..strokeJoin = StrokeJoin.round;
     final Paint innerStroke = Paint()
-      ..color = strokeColor.withValues(alpha: 0.65)
+      ..color = strokeColor.withValues(alpha: strokeColor.a * 0.65)
       ..style = PaintingStyle.stroke
       ..strokeWidth = 0.85;
     final Paint fill = Paint()

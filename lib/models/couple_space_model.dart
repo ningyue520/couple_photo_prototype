@@ -1,6 +1,65 @@
 import 'package:flutter/foundation.dart';
+import 'package:flutter/widgets.dart' show Characters;
 
 import 'text_highlight_span.dart';
+
+/// V11.7 同步单行文本安全净化器（供同屏弹幕、照片图钉批注与涟漪标签统一复用）：
+/// - 将换行/制表/Unicode 行段落分隔符折叠为单个空格；
+/// - 彻底剥离 ASCII C0 (`U+0000–U+001F`)、DEL/C1 (`U+007F–U+009F`)、
+///   Unicode Bidi 双向覆写与隔离控制符 (`U+202A–U+202E`, `U+2066–U+2069`,
+///   `U+200E–U+200F`, `U+061C`) 以及零宽字符 (`U+200B–U+200D`, `U+FEFF`)；
+/// - 按 Unicode 字素簇（`Characters`）严格截断至 <= [maxGraphemes]，绝不劈断 Emoji 代理对。
+abstract final class SyncTextSanitizer {
+  static bool _isForbiddenControlOrFormatRune(int rune) {
+    if ((rune >= 0x00 && rune <= 0x1F) || (rune >= 0x7F && rune <= 0x9F)) {
+      return true;
+    }
+    if ((rune >= 0x202A && rune <= 0x202E) ||
+        (rune >= 0x2066 && rune <= 0x2069) ||
+        rune == 0x200E ||
+        rune == 0x200F ||
+        rune == 0x061C) {
+      return true;
+    }
+    if ((rune >= 0x200B && rune <= 0x200D) || rune == 0xFEFF) {
+      return true;
+    }
+    return false;
+  }
+
+  static String sanitizeSingleLine(String raw, {required int maxGraphemes}) {
+    if (raw.isEmpty || maxGraphemes <= 0) return '';
+    final buffer = StringBuffer();
+    var lastWasWhitespaceFold = false;
+    for (final rune in raw.runes) {
+      if (rune == 0x20 ||
+          rune == 0x0A ||
+          rune == 0x0D ||
+          rune == 0x09 ||
+          rune == 0x0B ||
+          rune == 0x0C ||
+          rune == 0x85 ||
+          rune == 0x2028 ||
+          rune == 0x2029) {
+        if (!lastWasWhitespaceFold) {
+          buffer.writeCharCode(0x20);
+          lastWasWhitespaceFold = true;
+        }
+        continue;
+      }
+      if (_isForbiddenControlOrFormatRune(rune)) {
+        continue;
+      }
+      lastWasWhitespaceFold = false;
+      buffer.writeCharCode(rune);
+    }
+    final trimmed = buffer.toString().trim();
+    if (trimmed.isEmpty) return '';
+    final chars = Characters(trimmed);
+    if (chars.length <= maxGraphemes) return trimmed;
+    return chars.take(maxGraphemes).toString().trimRight();
+  }
+}
 
 /// 空间成员角色：一个双人空间最多包含 2 位成员（「我」与「Ta」）。
 enum CoupleMemberRole {
@@ -840,10 +899,9 @@ class ExclusiveBindingLock {
 
   factory ExclusiveBindingLock.fromJson(Map<String, dynamic> json) {
     return ExclusiveBindingLock(
-      lockedSpaceId: (json['lockedSpaceId'] as String?)?.trim() ?? '',
-      lockedPartnerMemberId:
-          (json['lockedPartnerMemberId'] as String?)?.trim() ?? '',
-      lockedPartnerName: (json['lockedPartnerName'] as String?)?.trim() ?? '',
+      lockedSpaceId: _parseString(json['lockedSpaceId']).trim(),
+      lockedPartnerMemberId: _parseString(json['lockedPartnerMemberId']).trim(),
+      lockedPartnerName: _parseString(json['lockedPartnerName']).trim(),
       lockedAtMs: _parseInt(json['lockedAtMs']),
       lockVersion: _parseInt(json['lockVersion'], fallback: 1),
     );
@@ -939,16 +997,17 @@ class PendingPairingInviteMeta {
 
   factory PendingPairingInviteMeta.fromJson(Map<String, dynamic> json) {
     return PendingPairingInviteMeta(
-      spaceId: (json['spaceId'] as String?)?.trim() ?? '',
-      spaceName: (json['spaceName'] as String?)?.trim() ?? '',
-      challengeHash: (json['challengeHash'] as String?)?.trim() ?? '',
-      challengeCode: (json['challengeCode'] as String?)?.trim() ?? '',
+      spaceId: _parseString(json['spaceId']).trim(),
+      spaceName: _parseString(json['spaceName']).trim(),
+      challengeHash: _parseString(json['challengeHash']).trim(),
+      challengeCode: _parseString(json['challengeCode']).trim(),
       createdAtMs: _parseInt(json['createdAtMs']),
       expiresAtMs: _parseInt(json['expiresAtMs']),
-      lanHost: (json['lanHost'] as String?)?.trim() ?? '',
+      lanHost: _parseString(json['lanHost']).trim(),
       lanPort: _parseInt(json['lanPort']),
-      sealedPayloadForResume:
-          (json['sealedPayloadForResume'] as String?)?.trim() ?? '',
+      sealedPayloadForResume: _parseString(
+        json['sealedPayloadForResume'],
+      ).trim(),
     );
   }
 
@@ -1588,12 +1647,14 @@ class ExchangeDiaryEntry {
     this.authorDeviceId = '',
     this.text = '',
     this.voiceBlobHash = '',
+    this.voiceCipherSha256 = '',
     this.voiceDurationMs = 0,
     this.waveformBars = const <double>[],
     this.readReceipts = const <String, int>{},
     this.listenedReceipts = const <String, int>{},
     this.highlights = const <TextHighlightSpan>[],
     this.highlightsUpdatedAtMs = 0,
+    this.highlightsHlcRaw = '',
   });
 
   final String entryId;
@@ -1603,6 +1664,9 @@ class ExchangeDiaryEntry {
   final int createdAtMs;
   final String text;
   final String voiceBlobHash;
+
+  /// Cloud CAS 模式下加密语音密文 SHA-256（兼容老数据默认空串）。
+  final String voiceCipherSha256;
   final int voiceDurationMs;
   final List<double> waveformBars;
 
@@ -1615,8 +1679,11 @@ class ExchangeDiaryEntry {
   /// V11.3 莫兰迪选字高亮区间（兼容老数据默认空列表）。
   final List<TextHighlightSpan> highlights;
 
-  /// 高亮最后一次 LWW 更新毫秒时间戳（默认 0）。
+  /// 高亮最后一次更新毫秒时间戳（默认 0）。
   final int highlightsUpdatedAtMs;
+
+  /// 高亮最新获胜 HLC 序列化串（供缺时钟恢复场景严格保持全序交换律，兼容老数据默认空串）。
+  final String highlightsHlcRaw;
 
   bool get hasVoiceNote => voiceBlobHash.isNotEmpty && voiceDurationMs > 0;
 
@@ -1624,10 +1691,12 @@ class ExchangeDiaryEntry {
   bool isListenedBy(String memberId) => listenedReceipts.containsKey(memberId);
 
   ExchangeDiaryEntry copyWith({
+    String? voiceCipherSha256,
     Map<String, int>? readReceipts,
     Map<String, int>? listenedReceipts,
     List<TextHighlightSpan>? highlights,
     int? highlightsUpdatedAtMs,
+    String? highlightsHlcRaw,
   }) {
     return ExchangeDiaryEntry(
       entryId: entryId,
@@ -1637,6 +1706,7 @@ class ExchangeDiaryEntry {
       createdAtMs: createdAtMs,
       text: text,
       voiceBlobHash: voiceBlobHash,
+      voiceCipherSha256: voiceCipherSha256 ?? this.voiceCipherSha256,
       voiceDurationMs: voiceDurationMs,
       waveformBars: waveformBars,
       readReceipts: readReceipts == null
@@ -1647,9 +1717,10 @@ class ExchangeDiaryEntry {
           : Map<String, int>.unmodifiable(listenedReceipts),
       highlights: highlights == null
           ? this.highlights
-          : TextHighlightSpan.normalize(highlights, text.length),
+          : TextHighlightSpan.normalizeForText(highlights, text),
       highlightsUpdatedAtMs:
           highlightsUpdatedAtMs ?? this.highlightsUpdatedAtMs,
+      highlightsHlcRaw: highlightsHlcRaw ?? this.highlightsHlcRaw,
     );
   }
 
@@ -1669,6 +1740,8 @@ class ExchangeDiaryEntry {
       'createdAtMs': createdAtMs,
       'text': text,
       'voiceBlobHash': voiceBlobHash,
+      if (voiceCipherSha256.trim().isNotEmpty)
+        'voiceCipherSha256': voiceCipherSha256.trim().toLowerCase(),
       'voiceDurationMs': voiceDurationMs,
       'waveformBars': List<double>.from(waveformBars),
       'readReceipts': sortedReads,
@@ -1679,6 +1752,8 @@ class ExchangeDiaryEntry {
             .toList(growable: false),
       if (highlightsUpdatedAtMs > 0)
         'highlightsUpdatedAtMs': highlightsUpdatedAtMs,
+      if (highlightsHlcRaw.trim().isNotEmpty)
+        'highlightsHlcRaw': highlightsHlcRaw.trim(),
     };
   }
 
@@ -1701,19 +1776,67 @@ class ExchangeDiaryEntry {
       createdAtMs: _parseNonNegativeInt(json['createdAtMs']),
       text: parsedText,
       voiceBlobHash: _parseString(json['voiceBlobHash']).trim(),
+      voiceCipherSha256: _parseString(
+        json['voiceCipherSha256'],
+      ).trim().toLowerCase(),
       voiceDurationMs: _parseNonNegativeInt(json['voiceDurationMs']),
       waveformBars: List<double>.unmodifiable(bars),
       readReceipts: _parseStringIntMap(json['readReceipts']),
       listenedReceipts: _parseStringIntMap(json['listenedReceipts']),
       highlights: TextHighlightSpan.parseList(
         json['highlights'],
-        textLength: parsedText.length,
+        text: parsedText,
       ),
       highlightsUpdatedAtMs: _parseNonNegativeInt(
         json['highlightsUpdatedAtMs'],
       ),
+      highlightsHlcRaw: _parseString(json['highlightsHlcRaw']).trim(),
     );
   }
+
+  @override
+  bool operator ==(Object other) {
+    return identical(this, other) ||
+        (other is ExchangeDiaryEntry &&
+            other.entryId == entryId &&
+            other.photoId == photoId &&
+            other.authorMemberId == authorMemberId &&
+            other.authorDeviceId == authorDeviceId &&
+            other.createdAtMs == createdAtMs &&
+            other.text == text &&
+            other.voiceBlobHash == voiceBlobHash &&
+            other.voiceCipherSha256 == voiceCipherSha256 &&
+            other.voiceDurationMs == voiceDurationMs &&
+            listEquals(other.waveformBars, waveformBars) &&
+            mapEquals(other.readReceipts, readReceipts) &&
+            mapEquals(other.listenedReceipts, listenedReceipts) &&
+            listEquals(other.highlights, highlights) &&
+            other.highlightsUpdatedAtMs == highlightsUpdatedAtMs &&
+            other.highlightsHlcRaw == highlightsHlcRaw);
+  }
+
+  @override
+  int get hashCode => Object.hash(
+    entryId,
+    photoId,
+    authorMemberId,
+    authorDeviceId,
+    createdAtMs,
+    text,
+    voiceBlobHash,
+    voiceCipherSha256,
+    voiceDurationMs,
+    Object.hashAll(waveformBars),
+    Object.hashAllUnordered(
+      readReceipts.entries.map((e) => Object.hash(e.key, e.value)),
+    ),
+    Object.hashAllUnordered(
+      listenedReceipts.entries.map((e) => Object.hash(e.key, e.value)),
+    ),
+    Object.hashAll(highlights),
+    highlightsUpdatedAtMs,
+    highlightsHlcRaw,
+  );
 }
 
 /// 照片角落归一化微光批注（Pin Note），坐标归一化至 `[0.0, 1.0]` 以适配手机与平板不同屏幕比例。
@@ -1732,6 +1855,13 @@ class PhotoPinNote {
     this.isDeleted = false,
     this.readByMemberIds = const <String>{},
   });
+
+  static const int maxTextLength = 20;
+
+  static String sanitizeText(String raw) => SyncTextSanitizer.sanitizeSingleLine(
+    raw,
+    maxGraphemes: maxTextLength,
+  );
 
   final String noteId;
   final String photoId;
@@ -1763,7 +1893,7 @@ class PhotoPinNote {
       authorMemberId: authorMemberId,
       normalizedX: _clampUnit(normalizedX ?? this.normalizedX),
       normalizedY: _clampUnit(normalizedY ?? this.normalizedY),
-      text: text ?? this.text,
+      text: text == null ? this.text : sanitizeText(text),
       createdAtMs: createdAtMs,
       updatedAtMs: updatedAtMs ?? this.updatedAtMs,
       colorTag: colorTag ?? this.colorTag,
@@ -1782,7 +1912,7 @@ class PhotoPinNote {
       'authorMemberId': authorMemberId,
       'normalizedX': clampedX,
       'normalizedY': clampedY,
-      'text': text,
+      'text': sanitizeText(text),
       'createdAtMs': createdAtMs,
       'updatedAtMs': updatedAtMs,
       'colorTag': colorTag,
@@ -1792,17 +1922,18 @@ class PhotoPinNote {
   }
 
   factory PhotoPinNote.fromJson(Map<String, dynamic> json) {
+    final rawColorTag = _parseString(json['colorTag']).trim();
     return PhotoPinNote(
-      noteId: (json['noteId'] as String?)?.trim() ?? '',
-      photoId: (json['photoId'] as String?)?.trim() ?? '',
-      authorMemberId: (json['authorMemberId'] as String?)?.trim() ?? '',
+      noteId: _parseString(json['noteId']).trim(),
+      photoId: _parseString(json['photoId']).trim(),
+      authorMemberId: _parseString(json['authorMemberId']).trim(),
       normalizedX: _clampUnit(_parseDouble(json['normalizedX'], fallback: 0.5)),
       normalizedY: _clampUnit(_parseDouble(json['normalizedY'], fallback: 0.5)),
-      text: (json['text'] as String?) ?? '',
+      text: sanitizeText(_parseString(json['text'])),
       createdAtMs: _parseInt(json['createdAtMs']),
       updatedAtMs: _parseInt(json['updatedAtMs']),
-      colorTag: (json['colorTag'] as String?)?.trim() ?? 'warm_gold',
-      isDeleted: (json['isDeleted'] as bool?) ?? false,
+      colorTag: rawColorTag.isEmpty ? 'warm_gold' : rawColorTag,
+      isDeleted: _parseBool(json['isDeleted']),
       readByMemberIds: _parseStringSet(json['readByMemberIds']),
     );
   }
@@ -2107,6 +2238,12 @@ class CoViewRipple {
   });
 
   static const int defaultTtlMs = 1400;
+  static const int maxLabelLength = 12;
+
+  static String sanitizeLabel(String raw) => SyncTextSanitizer.sanitizeSingleLine(
+    raw,
+    maxGraphemes: maxLabelLength,
+  );
 
   final String rippleId;
   final String senderMemberId;
@@ -2129,20 +2266,21 @@ class CoViewRipple {
     'normalizedX': clampedX,
     'normalizedY': clampedY,
     'emittedAtMs': emittedAtMs,
-    'ttlMs': ttlMs,
-    'label': label,
+    'ttlMs': ttlMs > 0 ? ttlMs : defaultTtlMs,
+    'label': sanitizeLabel(label),
   };
 
   factory CoViewRipple.fromJson(Map<String, dynamic> json) {
+    final parsedTtl = _parseInt(json['ttlMs'], fallback: defaultTtlMs);
     return CoViewRipple(
-      rippleId: (json['rippleId'] as String?)?.trim() ?? '',
-      senderMemberId: (json['senderMemberId'] as String?)?.trim() ?? '',
-      senderDeviceId: (json['senderDeviceId'] as String?)?.trim() ?? '',
+      rippleId: _parseString(json['rippleId']).trim(),
+      senderMemberId: _parseString(json['senderMemberId']).trim(),
+      senderDeviceId: _parseString(json['senderDeviceId']).trim(),
       normalizedX: _clampUnit(_parseDouble(json['normalizedX'], fallback: 0.5)),
       normalizedY: _clampUnit(_parseDouble(json['normalizedY'], fallback: 0.5)),
-      emittedAtMs: _parseInt(json['emittedAtMs']),
-      ttlMs: _parseInt(json['ttlMs'], fallback: defaultTtlMs),
-      label: (json['label'] as String?) ?? '',
+      emittedAtMs: _parseNonNegativeInt(json['emittedAtMs']),
+      ttlMs: parsedTtl > 0 ? parsedTtl : defaultTtlMs,
+      label: sanitizeLabel(_parseString(json['label'])),
     );
   }
 }
@@ -2178,36 +2316,11 @@ class CoViewDanmaku {
 
   bool isActiveAt(int nowMs) => nowMs < emittedAtMs + ttlMs;
 
-  /// 静态净化弹幕文本：剔除控制字符、将换行/制表折叠为空格、trim，并按 Unicode runes 严格截断至 <= 40 字。
-  static String sanitizeText(String raw) {
-    if (raw.isEmpty) return '';
-    final buffer = StringBuffer();
-    var lastWasWhitespaceFold = false;
-    for (final rune in raw.runes) {
-      if (rune == 0x20 ||
-          rune == 0x0A ||
-          rune == 0x0D ||
-          rune == 0x09 ||
-          rune == 0x2028 ||
-          rune == 0x2029) {
-        if (!lastWasWhitespaceFold) {
-          buffer.writeCharCode(0x20);
-          lastWasWhitespaceFold = true;
-        }
-        continue;
-      }
-      if ((rune >= 0x00 && rune <= 0x1F) || (rune >= 0x7F && rune <= 0x9F)) {
-        continue;
-      }
-      lastWasWhitespaceFold = false;
-      buffer.writeCharCode(rune);
-    }
-    final trimmed = buffer.toString().trim();
-    if (trimmed.isEmpty) return '';
-    final runes = trimmed.runes;
-    if (runes.length <= maxTextLength) return trimmed;
-    return String.fromCharCodes(runes.take(maxTextLength)).trimRight();
-  }
+  /// 静态净化弹幕文本：统一经 [SyncTextSanitizer] 剔除 C0/C1/DEL、换行、Bidi 与零宽控制符，并按字素簇严格截断。
+  static String sanitizeText(String raw) => SyncTextSanitizer.sanitizeSingleLine(
+    raw,
+    maxGraphemes: maxTextLength,
+  );
 
   CoViewDanmaku copyWith({
     String? danmakuId,
@@ -2310,6 +2423,7 @@ class CoViewState {
     this.signalSenderDeviceId,
   });
 
+  static const int maxActiveRipples = 6;
   static const int maxActiveDanmaku = 12;
 
   final String sessionId;
@@ -2416,6 +2530,16 @@ class CoViewState {
     List<CoViewDanmaku>? activeDanmaku,
     String? signalSenderDeviceId,
   }) {
+    List<CoViewRipple> boundedRipples;
+    if (activeRipples == null) {
+      boundedRipples = this.activeRipples;
+    } else if (activeRipples.length > maxActiveRipples) {
+      boundedRipples = List<CoViewRipple>.unmodifiable(
+        activeRipples.sublist(activeRipples.length - maxActiveRipples),
+      );
+    } else {
+      boundedRipples = List<CoViewRipple>.unmodifiable(activeRipples);
+    }
     List<CoViewDanmaku> boundedDanmaku;
     if (activeDanmaku == null) {
       boundedDanmaku = this.activeDanmaku;
@@ -2437,9 +2561,7 @@ class CoViewState {
       normalizedFocusX: _clampUnit(normalizedFocusX ?? this.normalizedFocusX),
       normalizedFocusY: _clampUnit(normalizedFocusY ?? this.normalizedFocusY),
       zoomScale: zoomScale ?? this.zoomScale,
-      activeRipples: activeRipples == null
-          ? this.activeRipples
-          : List<CoViewRipple>.unmodifiable(activeRipples),
+      activeRipples: boundedRipples,
       participantDeviceIds: participantDeviceIds == null
           ? this.participantDeviceIds
           : Set<String>.unmodifiable(participantDeviceIds),
@@ -2450,6 +2572,9 @@ class CoViewState {
 
   Map<String, dynamic> toJson() {
     final sortedParticipants = participantDeviceIds.toList()..sort();
+    final boundedRipples = activeRipples.length > maxActiveRipples
+        ? activeRipples.sublist(activeRipples.length - maxActiveRipples)
+        : activeRipples;
     final boundedDanmaku = activeDanmaku.length > maxActiveDanmaku
         ? activeDanmaku.sublist(activeDanmaku.length - maxActiveDanmaku)
         : activeDanmaku;
@@ -2465,7 +2590,7 @@ class CoViewState {
       'normalizedFocusX': clampedFocusX,
       'normalizedFocusY': clampedFocusY,
       'zoomScale': clampedZoom,
-      'activeRipples': activeRipples
+      'activeRipples': boundedRipples
           .map((r) => r.toJson())
           .toList(growable: false),
       'participantDeviceIds': sortedParticipants,
@@ -2477,16 +2602,29 @@ class CoViewState {
     };
   }
 
-  factory CoViewState.fromJson(Map<String, dynamic> json) {
+  factory CoViewState.fromJson(Map<String, dynamic> json, {int? nowMs}) {
+    final parsedUpdatedAtMs = _parseNonNegativeInt(json['updatedAtMs']);
+    final int? referenceNowMs =
+        nowMs ?? (parsedUpdatedAtMs > 0 ? parsedUpdatedAtMs : null);
     final rawRipples = json['activeRipples'];
     final ripples = <CoViewRipple>[];
     if (rawRipples is List) {
       for (final item in rawRipples) {
         if (item is Map) {
-          ripples.add(
-            CoViewRipple.fromJson(Map<String, dynamic>.from(item)),
+          final parsed = CoViewRipple.fromJson(
+            Map<String, dynamic>.from(item),
           );
+          if (parsed.rippleId.isEmpty) continue;
+          if (referenceNowMs != null &&
+              parsed.emittedAtMs > 0 &&
+              !parsed.isActiveAt(referenceNowMs)) {
+            continue;
+          }
+          ripples.add(parsed);
         }
+      }
+      if (ripples.length > maxActiveRipples) {
+        ripples.removeRange(0, ripples.length - maxActiveRipples);
       }
     }
     final rawDanmaku = json['activeDanmaku'];
@@ -2513,7 +2651,7 @@ class CoViewState {
       activePhotoId: _parseString(json['activePhotoId']).trim(),
       leaderMemberId: _parseString(json['leaderMemberId']).trim(),
       leaderDeviceId: _parseString(json['leaderDeviceId']).trim(),
-      updatedAtMs: _parseNonNegativeInt(json['updatedAtMs']),
+      updatedAtMs: parsedUpdatedAtMs,
       isFollowing: _parseBool(json['isFollowing'], fallback: true),
       normalizedFocusX: _clampUnit(
         _parseDouble(json['normalizedFocusX'], fallback: 0.5),

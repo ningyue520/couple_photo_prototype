@@ -114,6 +114,10 @@ class _AlbumPageState extends State<AlbumPage> {
   List<AlbumDayChapter> _lastChapters = const <AlbumDayChapter>[];
   Timer? _chapterDetectThrottleTimer;
   bool _pendingChapterDetect = false;
+  int _programmaticChapterJumpToken = 0;
+  bool _isProgrammaticChapterJumping = false;
+  Timer? _programmaticChapterJumpUnlockTimer;
+  int? _pinnedEndChapterIndex;
 
   // 记忆化派生列表缓存：避免每次多选、吸顶切换或无关互动刷新全量重扫分章/精选/动态。
   int _cachedLibRev = -1;
@@ -283,6 +287,7 @@ class _AlbumPageState extends State<AlbumPage> {
         _selectedPhotoIds.clear();
         _isSelecting = false;
         _isReordering = false;
+        _releaseProgrammaticChapterJumpLock(clearPinnedEnd: true);
         widget.libraryStore.prioritizeAlbumPalette(widget.albumId);
       }
     }
@@ -293,6 +298,8 @@ class _AlbumPageState extends State<AlbumPage> {
     widget.interactionStore.removeListener(_onInteractionStoreChanged);
     _chapterDetectThrottleTimer?.cancel();
     _chapterDetectThrottleTimer = null;
+    _programmaticChapterJumpUnlockTimer?.cancel();
+    _programmaticChapterJumpUnlockTimer = null;
     _scrollController
       ..removeListener(_onScroll)
       ..dispose();
@@ -335,8 +342,60 @@ class _AlbumPageState extends State<AlbumPage> {
             : _stickyOneRowBarHeight);
   }
 
+  void _beginProgrammaticChapterJump(
+    int targetIdx, {
+    required bool reduceMotion,
+  }) {
+    final int token = ++_programmaticChapterJumpToken;
+    _isProgrammaticChapterJumping = true;
+    _pinnedEndChapterIndex = null;
+    _chapterDetectThrottleTimer?.cancel();
+    _chapterDetectThrottleTimer = null;
+    _pendingChapterDetect = false;
+    _programmaticChapterJumpUnlockTimer?.cancel();
+    _activeChapterIndex.value = targetIdx;
+    // 兜底防锁死保护：即便滚动动画异常中断也必在短时后释放锁。
+    _programmaticChapterJumpUnlockTimer = Timer(
+      reduceMotion
+          ? const Duration(milliseconds: 120)
+          : const Duration(milliseconds: 700),
+      () => _finishProgrammaticChapterJump(token, targetIdx),
+    );
+  }
+
+  void _finishProgrammaticChapterJump(int token, int targetIdx) {
+    if (token != _programmaticChapterJumpToken) return;
+    _programmaticChapterJumpUnlockTimer?.cancel();
+    _programmaticChapterJumpUnlockTimer = null;
+    _isProgrammaticChapterJumping = false;
+    if (!mounted || !_scrollController.hasClients) return;
+    final ScrollPosition pos = _scrollController.position;
+    final bool atBottom =
+        pos.maxScrollExtent <= 0.0 || pos.pixels >= pos.maxScrollExtent - 16.0;
+    if (atBottom && targetIdx >= 0 && targetIdx < _lastChapters.length) {
+      // 末章内容不足整屏、滚动触底时标题无法抵达顶部锚线：锁定目标章直至用户主动滚动，杜绝弹回上一章。
+      _pinnedEndChapterIndex = targetIdx;
+      if (_activeChapterIndex.value != targetIdx) {
+        _activeChapterIndex.value = targetIdx;
+      }
+    }
+  }
+
+  void _releaseProgrammaticChapterJumpLock({required bool clearPinnedEnd}) {
+    if (_isProgrammaticChapterJumping) {
+      _programmaticChapterJumpToken++;
+      _isProgrammaticChapterJumping = false;
+      _programmaticChapterJumpUnlockTimer?.cancel();
+      _programmaticChapterJumpUnlockTimer = null;
+    }
+    if (clearPinnedEnd) {
+      _pinnedEndChapterIndex = null;
+    }
+  }
+
   void _scheduleThrottledChapterDetect() {
     if (!mounted || _lastChapters.length < 2) return;
+    if (_isProgrammaticChapterJumping) return;
     if (_chapterDetectThrottleTimer != null) {
       _pendingChapterDetect = true;
       return;
@@ -345,6 +404,10 @@ class _AlbumPageState extends State<AlbumPage> {
     _chapterDetectThrottleTimer = Timer(const Duration(milliseconds: 60), () {
       _chapterDetectThrottleTimer = null;
       if (!mounted) return;
+      if (_isProgrammaticChapterJumping) {
+        _pendingChapterDetect = false;
+        return;
+      }
       if (_pendingChapterDetect) {
         _pendingChapterDetect = false;
         _updateActiveChapterFromScroll();
@@ -354,7 +417,45 @@ class _AlbumPageState extends State<AlbumPage> {
 
   void _updateActiveChapterFromScroll() {
     if (!mounted || _lastChapters.length < 2) return;
-    final double thresholdY = _currentStickyBarTotalHeight(context) + 16.0;
+    if (_isProgrammaticChapterJumping) return;
+
+    if (_scrollController.hasClients) {
+      final ScrollPosition pos = _scrollController.position;
+      final bool atBottom =
+          pos.maxScrollExtent <= 0.0 ||
+          pos.pixels >= pos.maxScrollExtent - 16.0;
+      if (_pinnedEndChapterIndex != null) {
+        if (atBottom && _pinnedEndChapterIndex! < _lastChapters.length) {
+          if (_activeChapterIndex.value != _pinnedEndChapterIndex) {
+            _activeChapterIndex.value = _pinnedEndChapterIndex!;
+          }
+          return;
+        }
+        _pinnedEndChapterIndex = null;
+      }
+      if (pos.maxScrollExtent > 0.0 &&
+          pos.pixels >= pos.maxScrollExtent - 12.0) {
+        final int lastIdx = _lastChapters.length - 1;
+        final BuildContext? lastCtx =
+            _chapterKeys[_lastChapters[lastIdx].dateKey]?.currentContext;
+        if (lastCtx != null && lastCtx.mounted) {
+          final RenderObject? lastRender = lastCtx.findRenderObject();
+          if (lastRender is RenderBox && lastRender.hasSize) {
+            final double lastTop = lastRender.localToGlobal(Offset.zero).dy;
+            final double screenH = MediaQuery.sizeOf(context).height;
+            if (lastTop >= 0.0 && lastTop <= screenH - 36.0) {
+              if (_activeChapterIndex.value != lastIdx) {
+                _activeChapterIndex.value = lastIdx;
+              }
+              return;
+            }
+          }
+        }
+      }
+    }
+
+    // 相对精准跳转目标（sticky + 8dp）留出 24dp 防回弹容差带，避免 Bouncing 落点差 2~5px 引发来回跳章。
+    final double thresholdY = _currentStickyBarTotalHeight(context) + 32.0;
     int? detectedIndex;
     for (var i = 0; i < _lastChapters.length; i++) {
       final ctx = _chapterKeys[_lastChapters[i].dateKey]?.currentContext;
@@ -437,6 +538,7 @@ class _AlbumPageState extends State<AlbumPage> {
   bool _scrollToChapterExact(
     String dateKey, {
     required Duration duration,
+    VoidCallback? onCompleted,
   }) {
     if (!mounted || !_scrollController.hasClients) return false;
     final ctx = _chapterKeys[dateKey]?.currentContext;
@@ -452,17 +554,24 @@ class _AlbumPageState extends State<AlbumPage> {
         (_scrollController.offset + delta).clamp(0.0, maxExtent);
 
     if ((targetOffset - _scrollController.offset).abs() < 1.0) {
+      onCompleted?.call();
       return true;
     }
     if (duration <= Duration.zero) {
       _scrollController.jumpTo(targetOffset);
+      onCompleted?.call();
     } else {
       unawaited(
-        _scrollController.animateTo(
-          targetOffset,
-          duration: duration,
-          curve: Curves.easeOutCubic,
-        ),
+        _scrollController
+            .animateTo(
+              targetOffset,
+              duration: duration,
+              curve: Curves.easeOutCubic,
+            )
+            .whenComplete(() {
+              if (!mounted) return;
+              onCompleted?.call();
+            }),
       );
     }
     return true;
@@ -471,17 +580,29 @@ class _AlbumPageState extends State<AlbumPage> {
   void _refineChapterJumpPostFrame(
     String dateKey, {
     required Duration duration,
+    required int jumpToken,
+    required int targetIdx,
     int remainingAttempts = 2,
   }) {
     WidgetsBinding.instance.addPostFrameCallback((_) {
-      if (!mounted) return;
-      final aligned = _scrollToChapterExact(dateKey, duration: duration);
-      if (!aligned && remainingAttempts > 1) {
-        _refineChapterJumpPostFrame(
-          dateKey,
-          duration: duration,
-          remainingAttempts: remainingAttempts - 1,
-        );
+      if (!mounted || jumpToken != _programmaticChapterJumpToken) return;
+      final aligned = _scrollToChapterExact(
+        dateKey,
+        duration: duration,
+        onCompleted: () => _finishProgrammaticChapterJump(jumpToken, targetIdx),
+      );
+      if (!aligned) {
+        if (remainingAttempts > 1) {
+          _refineChapterJumpPostFrame(
+            dateKey,
+            duration: duration,
+            jumpToken: jumpToken,
+            targetIdx: targetIdx,
+            remainingAttempts: remainingAttempts - 1,
+          );
+        } else {
+          _finishProgrammaticChapterJump(jumpToken, targetIdx);
+        }
       }
     });
   }
@@ -493,18 +614,26 @@ class _AlbumPageState extends State<AlbumPage> {
   ) {
     final targetIdx = chapters.indexWhere((c) => c.dateKey == target.dateKey);
     if (targetIdx < 0) return;
-    _activeChapterIndex.value = targetIdx;
     final reduceMotion = AppMotion.reduceMotionOf(context);
+    _beginProgrammaticChapterJump(targetIdx, reduceMotion: reduceMotion);
+    final int jumpToken = _programmaticChapterJumpToken;
     final duration = reduceMotion
         ? Duration.zero
         : const Duration(milliseconds: 280);
 
     // 已挂载在视口树内时直接按真实吸顶高度精准滚动，绝不被 120–140dp 吸顶轻栏遮挡。
-    if (_scrollToChapterExact(target.dateKey, duration: duration)) {
+    if (_scrollToChapterExact(
+      target.dateKey,
+      duration: duration,
+      onCompleted: () => _finishProgrammaticChapterJump(jumpToken, targetIdx),
+    )) {
       return;
     }
 
-    if (!_scrollController.hasClients) return;
+    if (!_scrollController.hasClients) {
+      _finishProgrammaticChapterJump(jumpToken, targetIdx);
+      return;
+    }
     int photosBefore = 0;
     for (var i = 0; i < targetIdx; i++) {
       photosBefore += chapters[i].photos.length;
@@ -522,7 +651,12 @@ class _AlbumPageState extends State<AlbumPage> {
     if (reduceMotion) {
       _scrollController.jumpTo(approxOffset);
       // reduceMotion 下同样补跑 post-frame 二次精校，修正横竖图混排导致的估算偏差。
-      _refineChapterJumpPostFrame(target.dateKey, duration: Duration.zero);
+      _refineChapterJumpPostFrame(
+        target.dateKey,
+        duration: Duration.zero,
+        jumpToken: jumpToken,
+        targetIdx: targetIdx,
+      );
     } else {
       unawaited(
         _scrollController
@@ -532,10 +666,14 @@ class _AlbumPageState extends State<AlbumPage> {
               curve: Curves.easeOutCubic,
             )
             .whenComplete(() {
-              if (!mounted) return;
+              if (!mounted || jumpToken != _programmaticChapterJumpToken) {
+                return;
+              }
               _refineChapterJumpPostFrame(
                 target.dateKey,
                 duration: const Duration(milliseconds: 160),
+                jumpToken: jumpToken,
+                targetIdx: targetIdx,
               );
             }),
       );
@@ -944,6 +1082,7 @@ class _AlbumPageState extends State<AlbumPage> {
     AdaptivePhotoTheme theme,
   ) async {
     V3HapticsBridge.trigger('light_tap');
+    final bool isCouplePaired = widget.coupleSpaceStore?.isPaired == true;
     final action = await showGalleryModalSheet<String>(
       context: context,
       theme: theme,
@@ -1056,7 +1195,7 @@ class _AlbumPageState extends State<AlbumPage> {
                   color: theme.accent,
                 ),
                 title: Text(
-                  '封缄寄给 TA（火漆信封）',
+                  isCouplePaired ? '封缄寄给 TA（火漆信封）' : '封缄火漆信封（打包分享）',
                   style: ThemeTypography.bodyStyle(color: theme.textPrimary),
                 ),
                 subtitle: Text(
@@ -1146,7 +1285,9 @@ class _AlbumPageState extends State<AlbumPage> {
       if (latestAlbum.photos.isEmpty) {
         GlassToast.show(
           context,
-          '请先往这本相册里添加照片后再封缄寄出哦',
+          isCouplePaired
+              ? '请先往这本相册里添加照片后再封缄寄出哦'
+              : '请先往这本相册里添加照片后再封缄打包分享哦',
           theme: theme,
           icon: Icons.photo_library_outlined,
         );
@@ -1158,6 +1299,7 @@ class _AlbumPageState extends State<AlbumPage> {
         album: latestAlbum,
         libraryStore: widget.libraryStore,
         interactionStore: widget.interactionStore,
+        isPaired: isCouplePaired,
       );
     } else if (action == 'triage') {
       await _openQuickTriage(album, theme);
@@ -2956,14 +3098,23 @@ class _AlbumPageState extends State<AlbumPage> {
                   }
                 });
               },
-              child: NotificationListener<ScrollMetricsNotification>(
+              child: NotificationListener<ScrollStartNotification>(
                 onNotification: (notification) {
-                  if (notification.metrics.axis == Axis.vertical) {
-                    _scheduleSyncHeaderPinned();
+                  if (notification.metrics.axis == Axis.vertical &&
+                      notification.dragDetails != null) {
+                    // 用户手指主动触摸拖拽列表时立即解除程序化章节跳转锁，恢复 100% 跟手联动。
+                    _releaseProgrammaticChapterJumpLock(clearPinnedEnd: true);
                   }
                   return false;
                 },
-                child: CustomScrollView(
+                child: NotificationListener<ScrollMetricsNotification>(
+                  onNotification: (notification) {
+                    if (notification.metrics.axis == Axis.vertical) {
+                      _scheduleSyncHeaderPinned();
+                    }
+                    return false;
+                  },
+                  child: CustomScrollView(
                   key: PageStorageKey<String>('album_scroll_${album.albumId}'),
                   controller: _scrollController,
                   scrollCacheExtent: windowSpec.scrollCacheExtentSpec,
@@ -3179,6 +3330,7 @@ class _AlbumPageState extends State<AlbumPage> {
                     ],
                   ],
                 ),
+              ),
               ),
             );
           },

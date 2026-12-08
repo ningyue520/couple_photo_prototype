@@ -58,6 +58,7 @@ Future<void> showGallerySettingsSheet(
   VoidCallback? onOpenTrashBin,
   VoidCallback? onOpenVault,
   VoidCallback? onOpenWidgetStudio,
+  VoidCallback? onOpenClockAlbum,
   VoidCallback? onOpenWaxEnvelopeUnseal,
   VoidCallback? onOpenCoupleSpaceHub,
   VoidCallback? onOpenCoupleSyncCenter,
@@ -75,6 +76,7 @@ Future<void> showGallerySettingsSheet(
     contentPadding: const EdgeInsets.fromLTRB(18, 0, 18, 8),
     maxHeightFactor: 0.88,
     presentation: GallerySheetPresentation.auto,
+    showFloatingClose: false,
     themeListenable: libraryStore,
     themeResolver: () => AdaptivePhotoTheme.fromGalleryTheme(
       themeId: libraryStore.effectiveGalleryTheme(),
@@ -96,6 +98,7 @@ Future<void> showGallerySettingsSheet(
         onOpenTrashBin: onOpenTrashBin,
         onOpenVault: onOpenVault,
         onOpenWidgetStudio: onOpenWidgetStudio,
+        onOpenClockAlbum: onOpenClockAlbum,
         onOpenWaxEnvelopeUnseal: onOpenWaxEnvelopeUnseal,
         onOpenCoupleSpaceHub: onOpenCoupleSpaceHub,
         onOpenCoupleSyncCenter: onOpenCoupleSyncCenter,
@@ -121,6 +124,7 @@ class _GallerySettingsSheetContent extends StatefulWidget {
     this.onOpenTrashBin,
     this.onOpenVault,
     this.onOpenWidgetStudio,
+    this.onOpenClockAlbum,
     this.onOpenWaxEnvelopeUnseal,
     this.onOpenCoupleSpaceHub,
     this.onOpenCoupleSyncCenter,
@@ -141,6 +145,7 @@ class _GallerySettingsSheetContent extends StatefulWidget {
   final VoidCallback? onOpenTrashBin;
   final VoidCallback? onOpenVault;
   final VoidCallback? onOpenWidgetStudio;
+  final VoidCallback? onOpenClockAlbum;
   final VoidCallback? onOpenWaxEnvelopeUnseal;
   final VoidCallback? onOpenCoupleSpaceHub;
   final VoidCallback? onOpenCoupleSyncCenter;
@@ -905,6 +910,18 @@ class _GallerySettingsSheetContentState
     }
   }
 
+  Future<void> _handleOpenClockAlbum() async {
+    if (_busy || _popped || !mounted) return;
+    if (ModalRoute.of(context)?.isCurrent != true) return;
+    final callback = widget.onOpenClockAlbum;
+    if (callback == null) return;
+    V3HapticsBridge.trigger('light_tap');
+    final navigator = Navigator.of(context);
+    _popped = true;
+    navigator.pop();
+    callback();
+  }
+
   Future<void> _handleOpenVaultGate() async {
     if (_busy || _popped || !mounted) return;
     if (ModalRoute.of(context)?.isCurrent != true) return;
@@ -976,9 +993,31 @@ class _GallerySettingsSheetContentState
                 : (currentReport.totalBytes - currentReport.vaultBytes)
                     .clamp(0, currentReport.totalBytes);
             final dialogSnapshot = LibraryMaintenanceHelper.buildFromHealthReport(
-              currentReport,
+              StorageHealthReport(
+                orphanCount: currentReport.orphanCount,
+                orphanBytes: currentReport.orphanBytes,
+                reclaimedBytes: currentReport.reclaimedBytes,
+                photoCount: currentReport.photoCount,
+                photoBytes: currentReport.photoBytes,
+                motionBytes: currentReport.motionBytes,
+                audioCount: currentReport.audioCount,
+                audioBytes: currentReport.audioBytes,
+                voiceNoteCount: currentReport.voiceNoteCount,
+                voiceNoteBytes: currentReport.voiceNoteBytes,
+                thumbCacheBytes:
+                    currentReport.thumbCacheBytes +
+                    currentReport.thumbPyramidBytes +
+                    currentReport.syncBlobsBytes,
+                thumbPyramidBytes: currentReport.thumbPyramidBytes,
+                syncBlobsBytes: currentReport.syncBlobsBytes,
+                vaultBytes: currentReport.vaultBytes,
+              ),
               includeVault: showVaultSize,
+              voiceNoteCount: currentReport.voiceNoteCount,
+              voiceNoteBytes: currentReport.voiceNoteBytes,
             );
+            final int totalThumbCacheBytes =
+                currentReport.thumbCacheBytes + currentReport.thumbPyramidBytes;
             return PopScope(
               canPop: !purging,
               child: AlertDialog(
@@ -1026,11 +1065,24 @@ class _GallerySettingsSheetContentState
                       value: _formatBytes(currentReport.audioBytes),
                       theme: theme,
                     ),
+                    if (currentReport.voiceNoteCount > 0 ||
+                        currentReport.voiceNoteBytes > 0)
+                      _buildAuditRow(
+                        label: '明信片留声（${currentReport.voiceNoteCount} 段）',
+                        value: _formatBytes(currentReport.voiceNoteBytes),
+                        theme: theme,
+                      ),
                     _buildAuditRow(
                       label: '缩略图磁盘缓存',
-                      value: _formatBytes(currentReport.thumbCacheBytes),
+                      value: _formatBytes(totalThumbCacheBytes),
                       theme: theme,
                     ),
+                    if (currentReport.syncBlobsBytes > 0)
+                      _buildAuditRow(
+                        label: '双人同步密文缓存',
+                        value: _formatBytes(currentReport.syncBlobsBytes),
+                        theme: theme,
+                      ),
                     if (showVaultSize && currentReport.vaultBytes > 0)
                       _buildAuditRow(
                         label: '隐私暗室加密分舱',
@@ -1506,12 +1558,41 @@ class _GallerySettingsSheetContentState
       0,
       (sum, item) => sum + item.fileSizeBytes,
     );
-    final snapshot = _lastAuditReport != null
+    final StorageHealthReport? auditReport = _lastAuditReport;
+    final int resolvedVoiceCount =
+        auditReport != null &&
+            (auditReport.voiceNoteCount > 0 || auditReport.voiceNoteBytes > 0)
+        ? auditReport.voiceNoteCount
+        : voiceNotes.length;
+    final int resolvedVoiceBytes =
+        auditReport != null &&
+            (auditReport.voiceNoteCount > 0 || auditReport.voiceNoteBytes > 0)
+        ? auditReport.voiceNoteBytes
+        : voiceBytes;
+    final snapshot = auditReport != null
         ? LibraryMaintenanceHelper.buildFromHealthReport(
-            _lastAuditReport!,
+            StorageHealthReport(
+              orphanCount: auditReport.orphanCount,
+              orphanBytes: auditReport.orphanBytes,
+              reclaimedBytes: auditReport.reclaimedBytes,
+              photoCount: auditReport.photoCount,
+              photoBytes: auditReport.photoBytes,
+              motionBytes: auditReport.motionBytes,
+              audioCount: auditReport.audioCount,
+              audioBytes: auditReport.audioBytes,
+              voiceNoteCount: auditReport.voiceNoteCount,
+              voiceNoteBytes: auditReport.voiceNoteBytes,
+              thumbCacheBytes:
+                  auditReport.thumbCacheBytes +
+                  auditReport.thumbPyramidBytes +
+                  auditReport.syncBlobsBytes,
+              thumbPyramidBytes: auditReport.thumbPyramidBytes,
+              syncBlobsBytes: auditReport.syncBlobsBytes,
+              vaultBytes: auditReport.vaultBytes,
+            ),
             includeVault: showVaultSize,
-            voiceNoteCount: voiceNotes.length,
-            voiceNoteBytes: voiceBytes,
+            voiceNoteCount: resolvedVoiceCount,
+            voiceNoteBytes: resolvedVoiceBytes,
           )
         : LibraryMaintenanceHelper.buildLocalEstimate(
             albums: widget.libraryStore.albums,
@@ -1602,11 +1683,15 @@ class _GallerySettingsSheetContentState
                         ),
                       ),
                       const SizedBox(width: 5),
-                      Text(
-                        '${seg.label} ${_formatBytes(seg.bytes)}',
-                        style: ThemeTypography.monoMetaStyle(
-                          color: theme.textSecondary,
-                          fontSize: 11.0,
+                      Flexible(
+                        child: Text(
+                          '${seg.label} ${_formatBytes(seg.bytes)}',
+                          maxLines: 1,
+                          overflow: TextOverflow.ellipsis,
+                          style: ThemeTypography.monoMetaStyle(
+                            color: theme.textSecondary,
+                            fontSize: 11.0,
+                          ),
                         ),
                       ),
                     ],
@@ -1766,6 +1851,18 @@ class _GallerySettingsSheetContentState
                         disabled: _busy,
                         onTap: _handleOpenWidgetStudio,
                       ),
+                      if (widget.onOpenClockAlbum != null) ...<Widget>[
+                        const SizedBox(height: 8),
+                        _buildActionTile(
+                          key: const Key('settings_clock_album_tile'),
+                          icon: Icons.schedule_rounded,
+                          title: '全屏桌面电子时钟',
+                          subtitle: '5 款数字表盘 · 照片慢淡轮播 · 夜间护眼防息屏摆件',
+                          theme: theme,
+                          disabled: _busy,
+                          onTap: _handleOpenClockAlbum,
+                        ),
+                      ],
                       const SizedBox(height: 14),
                       _buildSectionTitle('离线换机与整库备份', theme),
                       const SizedBox(height: 8),
@@ -1899,7 +1996,7 @@ class _GallerySettingsSheetContentState
                       vertical: 6,
                     ),
                     child: Text(
-                      '与你同框 · V11.7',
+                      '与你同框 · V11.8',
                       maxLines: 1,
                       overflow: TextOverflow.ellipsis,
                       style: ThemeTypography.monoMetaStyle(
@@ -1988,39 +2085,46 @@ class _GallerySettingsSheetContentState
                     ? theme.warmGoldInk
                     : theme.textSecondary));
 
-    final List<({String label, VoidCallback? onTap})> summaryChips;
+    final List<({String label, bool interactive, VoidCallback? onTap})>
+    summaryChips;
     if (isPaired) {
-      summaryChips = <({String label, VoidCallback? onTap})>[
+      summaryChips = <({String label, bool interactive, VoidCallback? onTap})>[
         (
           label: '待传 $pendingCount 项',
+          interactive: true,
           onTap: _busy ? null : _handleOpenCoupleSyncQuickEntry,
         ),
         (
           label: '回收站 $sharedTrashCount 项',
+          interactive: true,
           onTap: _busy ? null : _handleOpenCoupleActivityQuickEntry,
         ),
         if (unreadActivities > 0)
           (
             label: '动态待阅 $unreadActivities 条',
+            interactive: true,
             onTap: _busy ? null : _handleOpenCoupleActivityQuickEntry,
           )
         else
           (
             label: '流量 ${_formatAuditBytes(store!.trafficAudit.totalBytes)}',
+            interactive: true,
             onTap: _busy ? null : _handleOpenCoupleSyncQuickEntry,
           ),
       ];
     } else if (unboundNotice != null) {
-      summaryChips = const <({String label, VoidCallback? onTap})>[
-        (label: '本地回忆完整保留', onTap: null),
-        (label: '单人休眠 · 0 B 外联', onTap: null),
-      ];
+      summaryChips =
+          const <({String label, bool interactive, VoidCallback? onTap})>[
+            (label: '本地回忆完整保留', interactive: false, onTap: null),
+            (label: '单人休眠 · 0 B 外联', interactive: false, onTap: null),
+          ];
     } else {
-      summaryChips = const <({String label, VoidCallback? onTap})>[
-        (label: '单人休眠 · 0 B 外联', onTap: null),
-        (label: '火漆扫码配对', onTap: null),
-        (label: '多端同框共管', onTap: null),
-      ];
+      summaryChips =
+          const <({String label, bool interactive, VoidCallback? onTap})>[
+            (label: '单人休眠 · 0 B 外联', interactive: false, onTap: null),
+            (label: '火漆扫码配对', interactive: false, onTap: null),
+            (label: '多端同框共管', interactive: false, onTap: null),
+          ];
     }
 
     return OpticalSurfaceCard(
@@ -2140,10 +2244,15 @@ class _GallerySettingsSheetContentState
               ),
             ),
             Padding(
-              padding: const EdgeInsets.fromLTRB(14, 0, 12, 13),
+              padding: EdgeInsets.fromLTRB(
+                14,
+                0,
+                12,
+                isPaired ? 5 : 13,
+              ),
               child: Wrap(
                 spacing: 6,
-                runSpacing: 6,
+                runSpacing: isPaired ? 0 : 6,
                 children: summaryChips
                     .map((chip) {
                       final Widget pill = Container(
@@ -2163,24 +2272,37 @@ class _GallerySettingsSheetContentState
                         ),
                         child: Text(
                           chip.label,
+                          maxLines: 1,
+                          overflow: TextOverflow.ellipsis,
                           style: ThemeTypography.monoMetaStyle(
                             color: theme.textSecondary,
                             fontSize: 10.6,
                           ),
                         ),
                       );
-                      if (chip.onTap == null) {
+                      if (!chip.interactive) {
                         return pill;
                       }
+                      final bool chipEnabled = !_busy && chip.onTap != null;
                       return Semantics(
                         button: true,
-                        enabled: !_busy,
+                        enabled: chipEnabled,
+                        excludeSemantics: true,
                         label: chip.label,
                         child: SpringPressable(
-                          onTap: chip.onTap,
+                          onTap: chipEnabled ? chip.onTap : null,
                           borderRadius: 999,
                           rippleColor: theme.accent,
-                          child: pill,
+                          child: ConstrainedBox(
+                            constraints: const BoxConstraints(
+                              minWidth: 44,
+                              minHeight: 44,
+                            ),
+                            child: Center(
+                              widthFactor: 1.0,
+                              child: pill,
+                            ),
+                          ),
                         ),
                       );
                     })
@@ -2455,6 +2577,8 @@ class _GallerySettingsSheetContentState
                           alignment: Alignment.centerLeft,
                           child: Semantics(
                             button: true,
+                            enabled: !_busy && enabled,
+                            excludeSemantics: true,
                             label: '一键重建索引',
                             child: GestureDetector(
                               key: const Key('settings_rebuild_vision_index_btn'),
@@ -2476,7 +2600,10 @@ class _GallerySettingsSheetContentState
                                       );
                                     },
                               child: ConstrainedBox(
-                                constraints: const BoxConstraints(minHeight: 40),
+                                constraints: const BoxConstraints(
+                                  minWidth: 44,
+                                  minHeight: 44,
+                                ),
                                 child: Center(
                                   widthFactor: 1.0,
                                   child: Opacity(
@@ -3166,24 +3293,36 @@ class _UnlockBackupPassphraseDialogState
       _verifying = true;
       _errorText = null;
     });
-    final unlocked = await widget.backupService.unlockInspectBackup(
-      widget.targetId,
-      entered,
-    );
-    if (!mounted) return;
-    if (unlocked.status == BackupOpStatus.ready &&
-        !unlocked.requiresPassphrase) {
-      if (ModalRoute.of(context)?.isCurrent == true) {
-        Navigator.of(context).pop((info: unlocked, passphrase: entered));
-      }
-      return;
-    }
-    setState(() {
-      _verifying = false;
-      _errorText = BackupArchiveService.describeError(
-        unlocked.errorCode ?? 'wrong_passphrase',
+    var popped = false;
+    try {
+      final unlocked = await widget.backupService.unlockInspectBackup(
+        widget.targetId,
+        entered,
       );
-    });
+      if (!mounted) return;
+      if (unlocked.status == BackupOpStatus.ready &&
+          !unlocked.requiresPassphrase) {
+        if (ModalRoute.of(context)?.isCurrent == true) {
+          popped = true;
+          Navigator.of(context).pop((info: unlocked, passphrase: entered));
+        }
+        return;
+      }
+      setState(() {
+        _errorText = BackupArchiveService.describeError(
+          unlocked.errorCode ?? 'wrong_passphrase',
+        );
+      });
+    } catch (_) {
+      if (!mounted) return;
+      setState(() {
+        _errorText = '口令校验失败，请检查备份文件后重试';
+      });
+    } finally {
+      if (mounted && !popped && _verifying) {
+        setState(() => _verifying = false);
+      }
+    }
   }
 
   @override

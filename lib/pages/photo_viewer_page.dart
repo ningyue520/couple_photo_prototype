@@ -12,6 +12,7 @@ import 'package:material_ui/material_ui.dart';
 
 import '../models/album_model.dart';
 import '../models/couple_space_model.dart';
+import '../models/time_capsule_model.dart';
 import '../models/voice_note_model.dart';
 import '../services/album_library_store.dart';
 import '../services/diagnostic_log_service.dart';
@@ -49,6 +50,7 @@ import '../widgets/spring_pressable.dart';
 import '../widgets/viewer_exif_darkroom_sheet.dart';
 import '../widgets/viewer_filmstrip_scrubber.dart';
 import 'love_bucket_list_page.dart';
+import 'tablet_clock_album_page.dart';
 import 'time_curtain_compare_page.dart';
 import 'time_frame_camera_page.dart';
 import 'vault_gate_page.dart';
@@ -267,6 +269,7 @@ class _PhotoViewerPageState extends State<PhotoViewerPage>
   final GlobalKey _wideSpreadBackKey = GlobalKey();
   final GlobalKey _moreButtonKey = GlobalKey();
   bool _isMoreMenuOpen = false;
+  bool _openingClockAlbum = false;
   final TextEditingController _whisperController = TextEditingController();
   final FocusNode _whisperFocusNode = FocusNode();
   final TextEditingController _danmakuController = TextEditingController();
@@ -310,14 +313,19 @@ class _PhotoViewerPageState extends State<PhotoViewerPage>
   bool _isTouchingFilmstrip = false;
   bool _darkroomSheetOpen = false;
   bool _wideSpreadSnapshot = false;
+  bool _lastWideSpread = false;
   double _frontStageWidth = 0.0;
   _ViewerSpreadSideTab _spreadSideTab = _ViewerSpreadSideTab.postcard;
+  bool _hasOpenedSpreadExifTab = false;
   bool _spreadSidePaneCollapsed = false;
   bool _coViewingEnabled = false;
   bool _pinNoteModeActive = false;
-  String _selectedCoViewBubble = CoupleCoViewOverlay.microReactionBubbles.first;
+  final ValueNotifier<String> _selectedCoViewBubbleNotifier =
+      ValueNotifier<String>(CoupleCoViewOverlay.microReactionBubbles.first);
   List<LibraryPhotoEntry>? _coViewCrossAlbumEntries;
   String? _waitingSyncCoViewPhotoId;
+  Timer? _coViewSyncWaitTimer;
+  bool _coViewSyncTimedOut = false;
   final Map<String, bool> _localFavoriteIntent = <String, bool>{};
   final Set<String> _togglingFavoritePhotoIds = <String>{};
   bool _deleteFlowBusy = false;
@@ -333,6 +341,7 @@ class _PhotoViewerPageState extends State<PhotoViewerPage>
     ({bool isPaired, bool hasUnboundNotice, String? coViewSessionId})
   >
   _coupleModeNotifier;
+  late final Listenable _bottomDanmakuListenable;
   late Listenable _viewerRootListenable;
   late Listenable _bottomBarInteractionListenable;
   late Listenable _favoriteHeartListenable;
@@ -494,12 +503,17 @@ class _PhotoViewerPageState extends State<PhotoViewerPage>
     _motionOwnerToken = MotionPlayerService.instance.acquireOwnerToken();
     _coViewSessionId =
         'coview_${DateTime.now().millisecondsSinceEpoch}';
-    _coViewingEnabled =
-        widget.initialCoViewing && (widget.coupleSpaceStore?.isPaired ?? false);
     _currentIndex = widget.initialIndex.clamp(
       0,
       math.max(0, widget.entries.length - 1),
     );
+    final LibraryPhotoEntry? initialEntry = widget.entries.isNotEmpty
+        ? widget.entries[_currentIndex]
+        : null;
+    _coViewingEnabled =
+        widget.initialCoViewing &&
+        initialEntry != null &&
+        _isEntryCoViewDeliverable(widget.coupleSpaceStore, initialEntry);
     _followRelocatedEntries = _resolveFollowRelocatedEntries();
     _pageController = ExtendedPageController(initialPage: _currentIndex);
     _activeAuthor = _extractFirstAuthor(widget.libraryStore.coupleLabel);
@@ -530,6 +544,10 @@ class _PhotoViewerPageState extends State<PhotoViewerPage>
       _isZoomedNotifier,
       _isRouteHidingNotifier,
       _isAppResumedNotifier,
+    ]);
+    _bottomDanmakuListenable = Listenable.merge(<Listenable>[
+      _isPullingDownNotifier,
+      _danmakuFocusNode,
     ]);
     _coupleModeNotifier = ValueNotifier<
       ({bool isPaired, bool hasUnboundNotice, String? coViewSessionId})
@@ -656,8 +674,12 @@ class _PhotoViewerPageState extends State<PhotoViewerPage>
       oldWidget.coupleSpaceStore?.removeListener(_onCoupleCoViewUpdated);
       widget.coupleSpaceStore?.addListener(_onCoupleCoViewUpdated);
       needRebuildListenables = true;
+      final prevMode = _coupleModeNotifier.value;
       final nextMode = _readCoupleModeSnapshot();
-      if (_coupleModeNotifier.value != nextMode) {
+      if (prevMode.isPaired != nextMode.isPaired) {
+        _postcardHighlightScope.resetForScope();
+      }
+      if (prevMode != nextMode) {
         _coupleModeNotifier.value = nextMode;
       }
     }
@@ -701,6 +723,9 @@ class _PhotoViewerPageState extends State<PhotoViewerPage>
   @override
   void didChangeAppLifecycleState(AppLifecycleState state) {
     final bool resumed = state == AppLifecycleState.resumed;
+    if (!resumed) {
+      _postcardHighlightScope.clearFocus();
+    }
     if (_isAppResumedNotifier.value == resumed) return;
     _isAppResumedNotifier.value = resumed;
     if (!resumed) {
@@ -715,6 +740,8 @@ class _PhotoViewerPageState extends State<PhotoViewerPage>
     _doubleTapZoomCooldownTimer?.cancel();
     _pureRotationHintTimer?.cancel();
     _pureRotationHintTimer = null;
+    _coViewSyncWaitTimer?.cancel();
+    _coViewSyncWaitTimer = null;
     _motionAutoPlayTimer?.cancel();
     _motionFirstFrameFallbackTimer?.cancel();
     _motionFadeDisposeTimer?.cancel();
@@ -796,6 +823,7 @@ class _PhotoViewerPageState extends State<PhotoViewerPage>
     _livePhotoContentRectNotifier.dispose();
     _postcardHighlightScope.dispose();
     _coupleModeNotifier.dispose();
+    _selectedCoViewBubbleNotifier.dispose();
     _isPullingDownNotifier.dispose();
     _motionState.dispose();
     _isZoomedNotifier.dispose();
@@ -829,10 +857,87 @@ class _PhotoViewerPageState extends State<PhotoViewerPage>
     _followRemoteCoViewTarget(coState, coupleStore);
   }
 
+  bool _isPhotoHiddenForMe(CoupleSpaceStore? coupleStore, String photoId) {
+    if (coupleStore == null || !coupleStore.isPaired) return false;
+    final canonical = coupleStore.mergeEngine.resolveCanonicalPhotoId(photoId);
+    final rec = coupleStore.mergeEngine.photos[canonical];
+    return rec != null && rec.hiddenByMemberIds.contains(coupleStore.myMemberId);
+  }
+
+  bool _isEntryCoViewDeliverable(
+    CoupleSpaceStore? coupleStore,
+    LibraryPhotoEntry entry,
+  ) {
+    if (coupleStore == null || !coupleStore.isPaired) return false;
+    if (TimeCapsuleEntry.isForbiddenVaultPath(entry.photo.assetPath)) {
+      return false;
+    }
+    if (_isPhotoHiddenForMe(coupleStore, entry.photo.id)) {
+      return false;
+    }
+    return coupleStore.isPhotoDeliverableToPartner(
+      photoId: entry.photo.id,
+      albumId: entry.album.albumId,
+    );
+  }
+
+  void _clearCoViewWaitingState({bool updateState = true}) {
+    _coViewSyncWaitTimer?.cancel();
+    _coViewSyncWaitTimer = null;
+    if (_waitingSyncCoViewPhotoId == null && !_coViewSyncTimedOut) return;
+    if (updateState && mounted) {
+      setState(() {
+        _waitingSyncCoViewPhotoId = null;
+        _coViewSyncTimedOut = false;
+      });
+    } else {
+      _waitingSyncCoViewPhotoId = null;
+      _coViewSyncTimedOut = false;
+    }
+  }
+
+  void _startCoViewWaitingForPhoto(String targetId, {bool forceRestart = false}) {
+    if (!mounted) return;
+    if (!forceRestart &&
+        _waitingSyncCoViewPhotoId == targetId &&
+        !_coViewSyncTimedOut &&
+        _coViewSyncWaitTimer != null) {
+      return;
+    }
+    _coViewSyncWaitTimer?.cancel();
+    setState(() {
+      _waitingSyncCoViewPhotoId = targetId;
+      _coViewSyncTimedOut = false;
+    });
+    _coViewSyncWaitTimer = Timer(const Duration(seconds: 8), () {
+      _coViewSyncWaitTimer = null;
+      if (!mounted ||
+          !_coViewingEnabled ||
+          _waitingSyncCoViewPhotoId != targetId) {
+        return;
+      }
+      setState(() => _coViewSyncTimedOut = true);
+    });
+  }
+
+  void _pruneGestureKeysWindow(List<LibraryPhotoEntry> entries, int centerIndex) {
+    if (_gestureKeys.length <= 7 || entries.isEmpty) return;
+    final int minIdx = math.max(0, centerIndex - 3);
+    final int maxIdx = math.min(entries.length - 1, centerIndex + 3);
+    final Set<String> keepIds = <String>{
+      for (int i = minIdx; i <= maxIdx; i++) entries[i].photo.id,
+    };
+    _gestureKeys.removeWhere((id, _) => !keepIds.contains(id));
+  }
+
   void _onCoupleCoViewUpdated() {
     if (!mounted) return;
+    final prevMode = _coupleModeNotifier.value;
     final nextMode = _readCoupleModeSnapshot();
-    if (_coupleModeNotifier.value != nextMode) {
+    if (prevMode.isPaired != nextMode.isPaired) {
+      _postcardHighlightScope.resetForScope();
+    }
+    if (prevMode != nextMode) {
       _coupleModeNotifier.value = nextMode;
     }
     if (!_coViewingEnabled || _isPopping) return;
@@ -842,16 +947,12 @@ class _PhotoViewerPageState extends State<PhotoViewerPage>
     if (coState == null ||
         !coState.isFollowing ||
         coState.activePhotoId.trim().isEmpty) {
-      if (_waitingSyncCoViewPhotoId != null) {
-        setState(() => _waitingSyncCoViewPhotoId = null);
-      }
+      _clearCoViewWaitingState();
       return;
     }
     // 只跟随伴侣发出的翻页信令（不自激回环）
     if (coState.leaderDeviceId == coupleStore.myDeviceId) {
-      if (_waitingSyncCoViewPhotoId != null) {
-        setState(() => _waitingSyncCoViewPhotoId = null);
-      }
+      _clearCoViewWaitingState();
       return;
     }
     _followRemoteCoViewTarget(coState, coupleStore);
@@ -880,22 +981,26 @@ class _PhotoViewerPageState extends State<PhotoViewerPage>
     final targetId = coState.activePhotoId.trim();
     if (targetId.isEmpty) return;
 
+    // 严禁远端跟看信令强行翻出本机「仅对我隐藏」或私享/暗室照片
+    if (_isPhotoHiddenForMe(coupleStore, targetId)) {
+      _clearCoViewWaitingState();
+      return;
+    }
+
     final entries = _liveEntries;
     if (entries.isNotEmpty) {
       final safeIdx = _currentIndex.clamp(0, entries.length - 1);
       if (_matchesCoViewPhotoId(coupleStore, entries[safeIdx].photo.id, targetId)) {
-        if (_waitingSyncCoViewPhotoId != null && mounted) {
-          setState(() => _waitingSyncCoViewPhotoId = null);
-        }
+        _clearCoViewWaitingState();
         return;
       }
       final localIdx = entries.indexWhere(
-        (e) => _matchesCoViewPhotoId(coupleStore, e.photo.id, targetId),
+        (e) =>
+            _matchesCoViewPhotoId(coupleStore, e.photo.id, targetId) &&
+            _isEntryCoViewDeliverable(coupleStore, e),
       );
       if (localIdx >= 0) {
-        if (_waitingSyncCoViewPhotoId != null && mounted) {
-          setState(() => _waitingSyncCoViewPhotoId = null);
-        }
+        _clearCoViewWaitingState();
         if (!_pageController.hasClients) {
           if (_currentIndex != localIdx && mounted) {
             setState(() => _currentIndex = localIdx);
@@ -924,31 +1029,47 @@ class _PhotoViewerPageState extends State<PhotoViewerPage>
       }
     }
 
-    // 当前相册未命中 -> 跨相册扫描全库公开相册，自动定位到伴侣当前正在看的照片
+    // 当前相册未命中 -> 跨相册扫描全库公开共享相册，严格跳过本机已隐藏与 personal 层相册
     LibraryPhotoEntry? crossEntry;
+    bool blockedByLocalIsolation = false;
     if (coState.activeAlbumId.trim().isNotEmpty) {
       final hintedAlbum = widget.libraryStore.albumById(coState.activeAlbumId);
       if (hintedAlbum != null) {
         for (final p in hintedAlbum.photos) {
           if (_matchesCoViewPhotoId(coupleStore, p.id, targetId)) {
-            crossEntry = LibraryPhotoEntry(album: hintedAlbum, photo: p);
+            final candidate = LibraryPhotoEntry(album: hintedAlbum, photo: p);
+            if (_isEntryCoViewDeliverable(coupleStore, candidate)) {
+              crossEntry = candidate;
+            } else {
+              blockedByLocalIsolation = true;
+            }
             break;
           }
         }
       }
     }
-    if (crossEntry == null) {
+    if (crossEntry == null && !blockedByLocalIsolation) {
       for (final candidate in widget.libraryStore.orderedPhotoEntries) {
         if (_matchesCoViewPhotoId(coupleStore, candidate.photo.id, targetId)) {
-          crossEntry = candidate;
+          if (_isEntryCoViewDeliverable(coupleStore, candidate)) {
+            crossEntry = candidate;
+          } else {
+            blockedByLocalIsolation = true;
+          }
           break;
         }
       }
     }
 
+    if (blockedByLocalIsolation) {
+      _clearCoViewWaitingState();
+      return;
+    }
+
     if (crossEntry != null) {
       final targetAlbum = crossEntry.album;
       final nextEntries = targetAlbum.photos
+          .where((p) => !_isPhotoHiddenForMe(coupleStore, p.id))
           .map((p) => LibraryPhotoEntry(album: targetAlbum, photo: p))
           .toList(growable: false);
       final targetIdx = nextEntries.indexWhere(
@@ -958,10 +1079,13 @@ class _PhotoViewerPageState extends State<PhotoViewerPage>
         final targetPhotoId = nextEntries[targetIdx].photo.id;
         _applyingRemoteCoViewPhotoId = targetPhotoId;
         _liveEntriesCacheRev = -1;
+        _coViewSyncWaitTimer?.cancel();
+        _coViewSyncWaitTimer = null;
         setState(() {
           _coViewCrossAlbumEntries = nextEntries;
           _currentIndex = targetIdx;
           _waitingSyncCoViewPhotoId = null;
+          _coViewSyncTimedOut = false;
         });
         WidgetsBinding.instance.addPostFrameCallback((_) {
           if (!mounted) return;
@@ -978,10 +1102,8 @@ class _PhotoViewerPageState extends State<PhotoViewerPage>
       }
     }
 
-    // 伴侣正在看的照片尚未同步落盘到本地 -> 居中给温和进度提示，等待同步到达后自动跳入
-    if (_waitingSyncCoViewPhotoId != targetId && mounted) {
-      setState(() => _waitingSyncCoViewPhotoId = targetId);
-    }
+    // 伴侣正在看的照片尚未同步落盘到本地 -> 居中给温和进度提示（含 8s 超时回退），等待同步到达后自动跳入
+    _startCoViewWaitingForPhoto(targetId);
   }
 
   Rect _estimatePhotoContentRect(Size stageSize, PhotoItem photo) {
@@ -1217,6 +1339,7 @@ class _PhotoViewerPageState extends State<PhotoViewerPage>
 
   void _reconcileEntriesAfterMutation() {
     if (!mounted) return;
+    _postcardHighlightScope.resetForScope();
     final remaining = _liveEntries;
     if (remaining.isEmpty) {
       widget.hiddenSourcePhotoIdNotifier?.value = null;
@@ -1312,7 +1435,8 @@ class _PhotoViewerPageState extends State<PhotoViewerPage>
   }
 
   void _precacheNeighbors(int index) {
-    final media = MediaQuery.of(context);
+    final double logicalWidth = MediaQuery.sizeOf(context).width;
+    final double devicePixelRatio = MediaQuery.devicePixelRatioOf(context);
     final entries = _liveEntries;
     if (entries.isEmpty) return;
 
@@ -1336,13 +1460,13 @@ class _PhotoViewerPageState extends State<PhotoViewerPage>
       final provider = photo.isAnimatedImage
           ? PhotoImageProviders.stillFullScreen(
               photo.assetPath,
-              logicalScreenWidth: media.size.width,
-              devicePixelRatio: media.devicePixelRatio,
+              logicalScreenWidth: logicalWidth,
+              devicePixelRatio: devicePixelRatio,
             )
           : PhotoImageProviders.fullScreen(
               photo.assetPath,
-              logicalScreenWidth: media.size.width,
-              devicePixelRatio: media.devicePixelRatio,
+              logicalScreenWidth: logicalWidth,
+              devicePixelRatio: devicePixelRatio,
             );
       _precacheQueue.add((epoch: _precacheEpoch, provider: provider));
     }
@@ -2020,6 +2144,7 @@ class _PhotoViewerPageState extends State<PhotoViewerPage>
     AdaptivePhotoTheme theme,
   ) {
     if (!mounted) return;
+    _postcardHighlightScope.clearFocus();
     unawaited(
       showMemorySearchSheet(
         context,
@@ -2118,6 +2243,10 @@ class _PhotoViewerPageState extends State<PhotoViewerPage>
       _postcardHighlightScope.clearFocus();
       return KeyEventResult.handled;
     }
+    if (event.logicalKey == LogicalKeyboardKey.escape && _pinNoteModeActive) {
+      setState(() => _pinNoteModeActive = false);
+      return KeyEventResult.handled;
+    }
     if (_isFlipped) {
       if (event.logicalKey == LogicalKeyboardKey.escape) {
         _snapFlipTo(false);
@@ -2181,7 +2310,22 @@ class _PhotoViewerPageState extends State<PhotoViewerPage>
     AdaptivePhotoTheme theme, {
     required bool isWideSpread,
   }) async {
-    if (_darkroomSheetOpen || _isPopping) return;
+    if (_isPopping) return;
+    _postcardHighlightScope.clearFocus();
+    if (isWideSpread) {
+      _stopLivePhotoPlayback();
+      _stopViewerVoiceSession();
+      if (mounted) {
+        setState(() {
+          _showOverlay = true;
+          _spreadSidePaneCollapsed = false;
+          _spreadSideTab = _ViewerSpreadSideTab.exif;
+          _hasOpenedSpreadExifTab = true;
+        });
+      }
+      return;
+    }
+    if (_darkroomSheetOpen) return;
     _darkroomSheetOpen = true;
     _stopLivePhotoPlayback();
     _stopViewerVoiceSession();
@@ -2199,8 +2343,7 @@ class _PhotoViewerPageState extends State<PhotoViewerPage>
             _handleCalibratePhotoTakenAt(entry, theme, calibratedDateTime),
         onColorSwatchTap: (swatch) =>
             _handleDarkroomColorSwatchTap(swatch, theme),
-        onFlipToPostcardTap:
-            (isWideSpread || _isFlipped) ? null : () => _snapFlipTo(true),
+        onFlipToPostcardTap: _isFlipped ? null : () => _snapFlipTo(true),
       );
     } finally {
       _darkroomSheetOpen = false;
@@ -2724,10 +2867,16 @@ class _PhotoViewerPageState extends State<PhotoViewerPage>
 
   DualHeartState _resolveEffectiveFavoriteState(
     PhotoItem photo,
-    CoupleSpaceStore? coupleStore,
-  ) {
+    CoupleSpaceStore? coupleStore, {
+    String? albumId,
+  }) {
     final bool localFav = widget.interactionStore.isFavorite(photo.id);
-    if (coupleStore != null && coupleStore.isPaired) {
+    if (coupleStore != null &&
+        coupleStore.isPaired &&
+        coupleStore.isPhotoDeliverableToPartner(
+          photoId: photo.id,
+          albumId: albumId,
+        )) {
       final DualHeartState coupleState = coupleStore.dualHeartStateOf(photo.id);
       final bool mineLiked =
           _localFavoriteIntent[photo.id] ??
@@ -2745,6 +2894,7 @@ class _PhotoViewerPageState extends State<PhotoViewerPage>
     PhotoItem photo, {
     required AdaptivePhotoTheme theme,
     required DualHeartState currentState,
+    String? albumId,
   }) async {
     if (_togglingFavoritePhotoIds.contains(photo.id)) return;
     _togglingFavoritePhotoIds.add(photo.id);
@@ -2759,7 +2909,12 @@ class _PhotoViewerPageState extends State<PhotoViewerPage>
       // 0 延迟同步落盘本地布尔收藏（单/双人态均立即生效）
       widget.interactionStore.setFavorite(photo.id, nextLiked);
       final coupleStore = widget.coupleSpaceStore;
-      if (coupleStore != null && coupleStore.isPaired) {
+      if (coupleStore != null &&
+          coupleStore.isPaired &&
+          coupleStore.isPhotoDeliverableToPartner(
+            photoId: photo.id,
+            albumId: albumId,
+          )) {
         setState(() => _localFavoriteIntent[photo.id] = nextLiked);
         try {
           await coupleStore.toggleDualHeart(
@@ -2792,6 +2947,7 @@ class _PhotoViewerPageState extends State<PhotoViewerPage>
     required PhotoItem photo,
     required AdaptivePhotoTheme theme,
     required CoupleSpaceStore? coupleStore,
+    String? albumId,
   }) {
     return ListenableBuilder(
       listenable: _favoriteHeartListenable,
@@ -2799,6 +2955,7 @@ class _PhotoViewerPageState extends State<PhotoViewerPage>
         final effectiveState = _resolveEffectiveFavoriteState(
           photo,
           coupleStore,
+          albumId: albumId,
         );
         return DualFavoriteHeartButton(
           key: const Key('viewer_dual_favorite_heart_btn'),
@@ -2810,6 +2967,7 @@ class _PhotoViewerPageState extends State<PhotoViewerPage>
               photo,
               theme: theme,
               currentState: effectiveState,
+              albumId: albumId,
             ),
           ),
         );
@@ -2840,14 +2998,47 @@ class _PhotoViewerPageState extends State<PhotoViewerPage>
     }
   }
 
+  Future<void> _openClockAlbumForPhoto(
+    LibraryPhotoEntry entry,
+    AdaptivePhotoTheme theme,
+  ) async {
+    if (_openingClockAlbum || !mounted) return;
+    _openingClockAlbum = true;
+    try {
+      V3HapticsBridge.trigger('light_tap');
+      _stopLivePhotoPlayback(
+        clearAutoPlayMark: true,
+        resetAnimatedImagePause: true,
+      );
+      _stopViewerVoiceSession();
+      await Navigator.of(context).push<void>(
+        GalleryPageRoute<void>(
+          enableSwipeBack: false,
+          builder: (_) => TabletClockAlbumPage(
+            libraryStore: widget.libraryStore,
+            interactionStore: widget.interactionStore,
+            theme: theme,
+            coupleSpaceStore: widget.coupleSpaceStore,
+            initialPhotoId: entry.photo.id,
+            openDockOnEnter: true,
+          ),
+        ),
+      );
+    } finally {
+      _openingClockAlbum = false;
+    }
+  }
+
   Future<void> _openMoreActions(
     LibraryPhotoEntry entry,
     AdaptivePhotoTheme theme,
   ) async {
     if (_isMoreMenuOpen || _isPopping || !mounted) return;
+    _postcardHighlightScope.clearFocus();
     V3HapticsBridge.trigger('light_tap');
     setState(() => _isMoreMenuOpen = true);
     try {
+      final bool showTabletClockEntry = AppWindowSpec.of(context).useLeftNavRail;
       final CoupleSpaceStore? coupleStore = widget.coupleSpaceStore;
       final int pinCount = coupleStore != null
           ? coupleStore.mergeEngine.pinNotesForPhoto(entry.photo.id).length
@@ -2949,28 +3140,34 @@ class _PhotoViewerPageState extends State<PhotoViewerPage>
               final RitualsStore? externalStore = widget.ritualsStore;
               final RitualsStore store = externalStore ?? RitualsStore();
               try {
+                if (externalStore == null) {
+                  await store.load().catchError((Object _) {});
+                  if (!mounted) return;
+                }
                 await showBucketQuickLightSheet(
                   context,
                   theme: theme,
                   libraryStore: widget.libraryStore,
                   ritualsStore: store,
                   entry: entry,
+                  coupleSpaceStore: widget.coupleSpaceStore,
                 );
               } finally {
                 if (externalStore == null) {
-                  unawaited(
-                    Future<void>.delayed(
-                      const Duration(milliseconds: 500),
-                      store.dispose,
-                    ),
-                  );
+                  try {
+                    await store.flushChanges();
+                  } catch (_) {}
+                  store.dispose();
                 }
               }
             }());
           },
         ),
         // 下方 0.6px 细分隔线收纳其余全部既有动作项
-        if (coupleStore != null && coupleStore.isPaired)
+        if (coupleStore != null &&
+            coupleStore.isPaired &&
+            (_isEntryCoViewDeliverable(coupleStore, entry) ||
+                _coViewingEnabled))
           LiquidPulloutMenuAction(
             key: const Key('viewer_coview_toggle_tile'),
             icon: _coViewingEnabled
@@ -2998,6 +3195,16 @@ class _PhotoViewerPageState extends State<PhotoViewerPage>
             );
           },
         ),
+        if (showTabletClockEntry)
+          LiquidPulloutMenuAction(
+            key: const Key('viewer_clock_album_tile'),
+            icon: Icons.schedule_rounded,
+            label: '以此图开启桌面时钟',
+            onTap: () {
+              if (!mounted) return;
+              unawaited(_openClockAlbumForPhoto(entry, theme));
+            },
+          ),
         LiquidPulloutMenuAction(
           icon: Icons.photo_album_outlined,
           label: '设为「${entry.album.title}」封面',
@@ -3073,6 +3280,7 @@ class _PhotoViewerPageState extends State<PhotoViewerPage>
     AdaptivePhotoTheme theme,
   ) async {
     if (_deletingPhoto || _isTrashBusy) return;
+    _postcardHighlightScope.clearFocus();
     _stopLivePhotoPlayback(
       clearAutoPlayMark: true,
       resetAnimatedImagePause: true,
@@ -3101,6 +3309,9 @@ class _PhotoViewerPageState extends State<PhotoViewerPage>
         ),
       );
       if (!mounted || !vaultStore.isUnlocked) return;
+    }
+    if (_coViewingEnabled) {
+      _exitCoViewing(entry);
     }
     _deletingPhoto = true;
     try {
@@ -3216,6 +3427,7 @@ class _PhotoViewerPageState extends State<PhotoViewerPage>
     AdaptivePhotoTheme theme,
   ) async {
     if (_deleteFlowBusy || _isTrashBusy || _deletingPhoto) return;
+    _postcardHighlightScope.clearFocus();
     _deleteFlowBusy = true;
     try {
       final coupleStore = widget.coupleSpaceStore;
@@ -3236,7 +3448,10 @@ class _PhotoViewerPageState extends State<PhotoViewerPage>
               crossAxisAlignment: CrossAxisAlignment.stretch,
               children: <Widget>[
                 SpringPressable(
-                  onTap: () => Navigator.of(sheetCtx).pop('hide_mine'),
+                  onTap: () {
+                    if (ModalRoute.of(sheetCtx)?.isCurrent != true) return;
+                    Navigator.of(sheetCtx).pop('hide_mine');
+                  },
                   borderRadius: 14,
                   child: Container(
                     padding: const EdgeInsets.symmetric(
@@ -3259,7 +3474,10 @@ class _PhotoViewerPageState extends State<PhotoViewerPage>
                 ),
                 const SizedBox(height: 10),
                 SpringPressable(
-                  onTap: () => Navigator.of(sheetCtx).pop('trash_both'),
+                  onTap: () {
+                    if (ModalRoute.of(sheetCtx)?.isCurrent != true) return;
+                    Navigator.of(sheetCtx).pop('trash_both');
+                  },
                   borderRadius: 14,
                   child: Container(
                     padding: const EdgeInsets.symmetric(
@@ -3285,6 +3503,9 @@ class _PhotoViewerPageState extends State<PhotoViewerPage>
           );
           if (!mounted || action == null) return;
           if (action == 'hide_mine') {
+            if (_coViewingEnabled) {
+              _exitCoViewing(entry);
+            }
             await coupleStore.hidePhotoForMeOnly(
               photoId: entry.photo.id,
               hidden: true,
@@ -3301,6 +3522,9 @@ class _PhotoViewerPageState extends State<PhotoViewerPage>
         }
       }
       if (_isTrashBusy || _deletingPhoto) return;
+      if (_coViewingEnabled) {
+        _exitCoViewing(entry);
+      }
       _isTrashBusy = true;
       _deletingPhoto = true;
       _stopLivePhotoPlayback(
@@ -3423,6 +3647,10 @@ class _PhotoViewerPageState extends State<PhotoViewerPage>
             _postcardHighlightScope.clearFocus();
             return;
           }
+          if (_pinNoteModeActive) {
+            setState(() => _pinNoteModeActive = false);
+            return;
+          }
           _exitViewerWithCurrentRect();
         }
       },
@@ -3502,10 +3730,31 @@ class _PhotoViewerPageState extends State<PhotoViewerPage>
           final CoupleSpaceStore? coupleStore = widget.coupleSpaceStore;
           final bool isCouplePaired =
               coupleStore != null && coupleStore.isPaired;
+          final bool isPhotoSharedWithPartner =
+              isCouplePaired &&
+              coupleStore.isPhotoDeliverableToPartner(
+                photoId: currentPhoto.id,
+                albumId: currentEntry.album.albumId,
+              );
+          final bool canCoViewCurrent = _isEntryCoViewDeliverable(
+            coupleStore,
+            currentEntry,
+          );
           final bool isWideSpread = windowSpec.useLeftNavRail;
           final bool isTabletPortraitCard =
               windowSpec.isTabletDevice && !isWideSpread;
+          final bool wasWideSpread = _lastWideSpread;
+          _lastWideSpread = isWideSpread;
           _wideSpreadSnapshot = isWideSpread;
+          if (wasWideSpread &&
+              !isWideSpread &&
+              _postcardHighlightScope.isFocusing) {
+            WidgetsBinding.instance.addPostFrameCallback((_) {
+              if (mounted) {
+                _postcardHighlightScope.clearFocus();
+              }
+            });
+          }
           final double spreadRightWidth = screenSize.width >= 1024.0
               ? 372.0
               : (screenSize.width * 0.40).clamp(320.0, 368.0);
@@ -3519,6 +3768,11 @@ class _PhotoViewerPageState extends State<PhotoViewerPage>
           _frontStageWidth = showSpreadSidePane
               ? (screenSize.width - spreadRightWidth)
               : screenSize.width;
+          if (widget.zoomHandle != null) {
+            widget.zoomHandle!.activeStageInsets = showSpreadSidePane
+                ? EdgeInsets.only(right: spreadRightWidth)
+                : EdgeInsets.zero;
+          }
           if (isWideSpread && _isFlipped) {
             WidgetsBinding.instance.addPostFrameCallback((_) {
               if (!mounted || !_isFlipped) return;
@@ -3533,23 +3787,26 @@ class _PhotoViewerPageState extends State<PhotoViewerPage>
             return RepaintBoundary(
               child: Builder(
                 builder: (backCtx) {
-                  final media = MediaQuery.of(backCtx);
-                  final double keyboardBottom = media.viewInsets.bottom;
+                  final double keyboardBottom = MediaQuery.viewInsetsOf(
+                    backCtx,
+                  ).bottom;
                   // 始终保持固定不变的 MediaQuery -> Padding -> 卡片树拓扑，
                   // 防止键盘拉起时根节点类型切换触发 TextField 销毁重建导致输入法秒关。
                   final authorOptions = _authorOptions();
                   final effectiveAuthor = _resolvedActiveAuthor(authorOptions);
-                  final bool isPostcardPanelVisible =
-                      !embeddedSpreadMode ||
-                      (_spreadSideTab == _ViewerSpreadSideTab.postcard &&
-                          showSpreadSidePane);
+                  final bool isPostcardPanelVisible = embeddedSpreadMode
+                      ? (_spreadSideTab == _ViewerSpreadSideTab.postcard &&
+                            showSpreadSidePane)
+                      : (_isFlipped &&
+                            !_isDraggingFlipDown &&
+                            !_isDraggingFlipUp);
                   final Widget backCard =
                       widget.customPostcardBackBuilder?.call(
                         backCtx,
                         currentEntry,
                         embeddedSpreadMode,
                       ) ??
-                      (isCouplePaired
+                      (isPhotoSharedWithPartner
                           ? _buildCoupleExchangePostcard(
                               coupleStore: coupleStore,
                               theme: theme,
@@ -3648,10 +3905,9 @@ class _PhotoViewerPageState extends State<PhotoViewerPage>
                           ),
                         )
                       : backCard;
-                  return MediaQuery(
-                    data: keyboardBottom > 0
-                        ? media.removePadding(removeBottom: true)
-                        : media,
+                  return MediaQuery.removePadding(
+                    context: backCtx,
+                    removeBottom: keyboardBottom > 0,
                     child: Padding(
                       padding: EdgeInsets.only(bottom: keyboardBottom),
                       child: boundedBackCard,
@@ -3775,10 +4031,17 @@ class _PhotoViewerPageState extends State<PhotoViewerPage>
                             ),
                           ),
                           if (showBack)
-                            cachedBackCard ??= Transform(
-                              alignment: Alignment.center,
-                              transform: Matrix4.rotationX(math.pi),
-                              child: buildBackPostcard(),
+                            IgnorePointer(
+                              ignoring:
+                                  !_isFlipped ||
+                                  _isDraggingFlipUp ||
+                                  _isDraggingFlipDown ||
+                                  rawV < 0.96,
+                              child: cachedBackCard ??= Transform(
+                                alignment: Alignment.center,
+                                transform: Matrix4.rotationX(math.pi),
+                                child: buildBackPostcard(),
+                              ),
                             ),
                         ],
                       ),
@@ -3793,7 +4056,10 @@ class _PhotoViewerPageState extends State<PhotoViewerPage>
               _coViewingEnabled &&
               !_isPopping &&
               (isWideSpread || !_isFlipped) &&
-              ((isCouplePaired && _showOverlay) ||
+              ((isCouplePaired &&
+                      _showOverlay &&
+                      (canCoViewCurrent ||
+                          _waitingSyncCoViewPhotoId != null)) ||
                   coupleStore.hasUnreadPartnerUnboundNotice);
 
           final Widget mainStageStack = Stack(
@@ -3843,6 +4109,10 @@ class _PhotoViewerPageState extends State<PhotoViewerPage>
                   child: LayoutBuilder(
                     builder: (context, constraints) {
                       final mediaPad = MediaQuery.paddingOf(context);
+                      final double coViewKb =
+                          MediaQuery.viewInsetsOf(context).bottom;
+                      final bool hideTopBarForCompactKb =
+                          screenSize.height < 460.0 && coViewKb > 0.0;
                       final double coViewTopInset = baseOverlayVisible
                           ? mediaPad.top + 54.0
                           : 0.0;
@@ -3853,46 +4123,53 @@ class _PhotoViewerPageState extends State<PhotoViewerPage>
                             constraints.biggest,
                             currentPhoto,
                           );
-                          return CoupleCoViewOverlay(
-                            key: const Key('viewer_couple_co_view_overlay'),
-                            store: coupleStore,
-                            theme: theme,
-                            activeAlbumId: currentEntry.album.albumId,
-                            activePhotoId: currentPhoto.id,
-                            sessionId:
-                                coupleStore.coViewState?.sessionId ??
-                                _coViewSessionId,
-                            contentRect: rect,
-                            topInset: coViewTopInset,
-                            showBottomMicroDock: false,
-                            inlineMicroDockInTopBar: showSpreadSidePane,
-                            avoidTopPinBanner: _pinNoteModeActive,
-                            onBeforeTapRipple: () {
-                              if (_danmakuFocusNode.hasFocus) {
-                                _danmakuFocusNode.unfocus();
-                                return true;
-                              }
-                              return false;
+                          return ValueListenableBuilder<String>(
+                            valueListenable: _selectedCoViewBubbleNotifier,
+                            builder: (context, selectedBubble, _) {
+                              return CoupleCoViewOverlay(
+                                key: const Key('viewer_couple_co_view_overlay'),
+                                store: coupleStore,
+                                theme: theme,
+                                activeAlbumId: currentEntry.album.albumId,
+                                activePhotoId: currentPhoto.id,
+                                sessionId:
+                                    coupleStore.coViewState?.sessionId ??
+                                    _coViewSessionId,
+                                contentRect: rect,
+                                topInset: coViewTopInset,
+                                showTopBar: !hideTopBarForCompactKb,
+                                showBottomMicroDock: false,
+                                inlineMicroDockInTopBar: showSpreadSidePane,
+                                avoidTopPinBanner: _pinNoteModeActive,
+                                onBeforeTapRipple: () {
+                                  if (_danmakuFocusNode.hasFocus) {
+                                    _danmakuFocusNode.unfocus();
+                                    return true;
+                                  }
+                                  return false;
+                                },
+                                onInlineMicroBubbleEmit: (label) => unawaited(
+                                  _emitCoViewDanmaku(
+                                    currentEntry,
+                                    label,
+                                    styleTag:
+                                        label == CoViewDanmakuStage.heartToken
+                                        ? 'heart'
+                                        : CoViewDanmaku.defaultStyleTag,
+                                  ),
+                                ),
+                                selectedMicroBubble: selectedBubble,
+                                onSelectedMicroBubbleChanged: (nextBubble) {
+                                  if (_selectedCoViewBubbleNotifier.value !=
+                                      nextBubble) {
+                                    _selectedCoViewBubbleNotifier.value =
+                                        nextBubble;
+                                  }
+                                },
+                                onExitCoView: () =>
+                                    _exitCoViewing(currentEntry),
+                              );
                             },
-                            onInlineMicroBubbleEmit: (label) => unawaited(
-                              _emitCoViewDanmaku(
-                                currentEntry,
-                                label,
-                                styleTag: label == CoViewDanmakuStage.heartToken
-                                    ? 'heart'
-                                    : CoViewDanmaku.defaultStyleTag,
-                              ),
-                            ),
-                            selectedMicroBubble: _selectedCoViewBubble,
-                            onSelectedMicroBubbleChanged: (nextBubble) {
-                              if (mounted &&
-                                  _selectedCoViewBubble != nextBubble) {
-                                setState(
-                                  () => _selectedCoViewBubble = nextBubble,
-                                );
-                              }
-                            },
-                            onExitCoView: () => _exitCoViewing(currentEntry),
                           );
                         },
                       );
@@ -3919,6 +4196,20 @@ class _PhotoViewerPageState extends State<PhotoViewerPage>
                       final double pinTopHintInset = baseOverlayVisible
                           ? mediaPad.top + (showCoViewOverlay ? 96.0 : 54.0)
                           : mediaPad.top + 8.0;
+                      final double pinTopReserve = baseOverlayVisible
+                          ? mediaPad.top + (showCoViewOverlay ? 98.0 : 58.0)
+                          : mediaPad.top + 12.0;
+                      final double pinBottomReserve = baseOverlayVisible
+                          ? mediaPad.bottom +
+                                (showSpreadSidePane
+                                    ? (entries.length > 1 ? 76.0 : 28.0)
+                                    : (isCompactPhoneLandscape
+                                          ? 68.0
+                                          : (entries.length > 1
+                                                ? 156.0
+                                                : 112.0))) +
+                                (showCoViewOverlay ? 52.0 : 0.0)
+                          : mediaPad.bottom + 16.0;
                       return ValueListenableBuilder<Rect?>(
                         valueListenable: _livePhotoContentRectNotifier,
                         builder: (context, _, _) {
@@ -3942,6 +4233,8 @@ class _PhotoViewerPageState extends State<PhotoViewerPage>
                               }
                             },
                             topHintInset: pinTopHintInset,
+                            topOverlayReserve: pinTopReserve,
+                            bottomOverlayReserve: pinBottomReserve,
                           );
                         },
                       );
@@ -3972,7 +4265,9 @@ class _PhotoViewerPageState extends State<PhotoViewerPage>
                           embeddedInTopBar: isWideSpread,
                           onTap: () => unawaited(_toggleOrientationLock(theme)),
                         ),
-                      if (mountTopExtras && isCouplePaired)
+                      if (mountTopExtras &&
+                          isCouplePaired &&
+                          (canCoViewCurrent || _coViewingEnabled))
                         Semantics(
                           button: true,
                           selected: _coViewingEnabled,
@@ -3986,34 +4281,42 @@ class _PhotoViewerPageState extends State<PhotoViewerPage>
                               borderRadius: 999,
                               rippleColor: theme.accent,
                               hapticCue: 'light_tap',
-                              child: AnimatedContainer(
-                                duration: reduceMotion
-                                    ? Duration.zero
-                                    : AppMotion.quickSwitch,
-                                curve: AppMotion.switchCurve,
-                                width: 36,
-                                height: 36,
-                                alignment: Alignment.center,
-                                decoration: BoxDecoration(
-                                  shape: BoxShape.circle,
-                                  color: _coViewingEnabled
-                                      ? theme.controlActiveBg
-                                      : theme.glassFillElevated,
-                                  border: Border.all(
-                                    color: _coViewingEnabled
-                                        ? theme.controlActiveBg
-                                        : theme.cardBorderColor,
-                                    width: 0.65,
-                                  ),
+                              child: ConstrainedBox(
+                                constraints: const BoxConstraints(
+                                  minWidth: 44,
+                                  minHeight: 44,
                                 ),
-                                child: Icon(
-                                  _coViewingEnabled
-                                      ? Icons.group_rounded
-                                      : Icons.group_outlined,
-                                  size: 17,
-                                  color: _coViewingEnabled
-                                      ? theme.controlActiveFg
-                                      : theme.textPrimary,
+                                child: Center(
+                                  child: AnimatedContainer(
+                                    duration: reduceMotion
+                                        ? Duration.zero
+                                        : AppMotion.quickSwitch,
+                                    curve: AppMotion.switchCurve,
+                                    width: 36,
+                                    height: 36,
+                                    alignment: Alignment.center,
+                                    decoration: BoxDecoration(
+                                      shape: BoxShape.circle,
+                                      color: _coViewingEnabled
+                                          ? theme.controlActiveBg
+                                          : theme.glassFillElevated,
+                                      border: Border.all(
+                                        color: _coViewingEnabled
+                                            ? theme.controlActiveBg
+                                            : theme.cardBorderColor,
+                                        width: 0.65,
+                                      ),
+                                    ),
+                                    child: Icon(
+                                      _coViewingEnabled
+                                          ? Icons.group_rounded
+                                          : Icons.group_outlined,
+                                      size: 17,
+                                      color: _coViewingEnabled
+                                          ? theme.controlActiveFg
+                                          : theme.textPrimary,
+                                    ),
+                                  ),
                                 ),
                               ),
                             ),
@@ -4024,6 +4327,7 @@ class _PhotoViewerPageState extends State<PhotoViewerPage>
                           !_isPopping)
                         Semantics(
                           button: true,
+                          excludeSemantics: true,
                           label: '展开明信片与 EXIF 侧栏',
                           child: SpringPressable(
                             key: const Key('viewer_spread_expand_btn'),
@@ -4035,37 +4339,46 @@ class _PhotoViewerPageState extends State<PhotoViewerPage>
                             },
                             borderRadius: 999,
                             rippleColor: theme.accent,
-                            child: Container(
-                              height: 36,
-                              padding: const EdgeInsets.symmetric(
-                                horizontal: 11,
+                            child: ConstrainedBox(
+                              constraints: const BoxConstraints(
+                                minWidth: 44,
+                                minHeight: 44,
                               ),
-                              decoration: BoxDecoration(
-                                borderRadius: BorderRadius.circular(999),
-                                color: theme.glassFillElevated,
-                                border: Border.all(
-                                  color: theme.cardBorderColor,
-                                  width: theme.cardBorderWidth,
-                                ),
-                              ),
-                              child: Row(
-                                mainAxisSize: MainAxisSize.min,
-                                children: <Widget>[
-                                  Icon(
-                                    Icons.keyboard_double_arrow_left_rounded,
-                                    size: 15,
-                                    color: theme.accent,
+                              child: Center(
+                                child: Container(
+                                  height: 36,
+                                  padding: const EdgeInsets.symmetric(
+                                    horizontal: 11,
                                   ),
-                                  const SizedBox(width: 4),
-                                  Text(
-                                    '侧栏',
-                                    style: ThemeTypography.metaStyle(
-                                      fontSize: 11.5,
-                                      fontWeight: FontWeight.w600,
-                                      color: theme.textPrimary,
+                                  decoration: BoxDecoration(
+                                    borderRadius: BorderRadius.circular(999),
+                                    color: theme.glassFillElevated,
+                                    border: Border.all(
+                                      color: theme.cardBorderColor,
+                                      width: theme.cardBorderWidth,
                                     ),
                                   ),
-                                ],
+                                  child: Row(
+                                    mainAxisSize: MainAxisSize.min,
+                                    children: <Widget>[
+                                      Icon(
+                                        Icons
+                                            .keyboard_double_arrow_left_rounded,
+                                        size: 15,
+                                        color: theme.accent,
+                                      ),
+                                      const SizedBox(width: 4),
+                                      Text(
+                                        '侧栏',
+                                        style: ThemeTypography.metaStyle(
+                                          fontSize: 11.5,
+                                          fontWeight: FontWeight.w600,
+                                          color: theme.textPrimary,
+                                        ),
+                                      ),
+                                    ],
+                                  ),
+                                ),
                               ),
                             ),
                           ),
@@ -4105,11 +4418,10 @@ class _PhotoViewerPageState extends State<PhotoViewerPage>
                   child: Builder(
                     builder: (context) {
                       final double kb = MediaQuery.viewInsetsOf(context).bottom;
+                      final double safeTopPad =
+                          MediaQuery.paddingOf(context).top;
                       return ListenableBuilder(
-                        listenable: Listenable.merge(<Listenable>[
-                          _isPullingDownNotifier,
-                          _danmakuFocusNode,
-                        ]),
+                        listenable: _bottomDanmakuListenable,
                         builder: (context, _) {
                           final bool isPulling = _isPullingDownNotifier.value;
                           final bool overlayVisible =
@@ -4118,23 +4430,33 @@ class _PhotoViewerPageState extends State<PhotoViewerPage>
                               _resolvePublicPairedOrigin(currentPhoto);
                           final bool showDanmakuBar =
                               showCoViewOverlay &&
+                              canCoViewCurrent &&
                               widget.coViewOverlayBuilder == null &&
                               isCouplePaired &&
                               overlayVisible;
                           final bool danmakuKeyboardOpen =
-                              showDanmakuBar &&
-                              _danmakuFocusNode.hasFocus &&
-                              kb > 0.0;
+                              showDanmakuBar && kb > 0.0;
                           final bool hideLowerForKeyboard = danmakuKeyboardOpen;
+                          final double topSafeReserve =
+                              safeTopPad +
+                              (screenSize.height < 460.0 ? 12.0 : 96.0);
+                          const double estimatedInputBarHeight = 56.0;
+                          final double maxBottom = math.max(
+                            0.0,
+                            screenSize.height -
+                                topSafeReserve -
+                                estimatedInputBarHeight,
+                          );
+                          final double targetBottom = danmakuKeyboardOpen
+                              ? math.min(kb + 6.0, maxBottom)
+                              : 0.0;
 
                           return AnimatedPadding(
                             duration: reduceMotion
                                 ? Duration.zero
                                 : const Duration(milliseconds: 140),
                             curve: Curves.easeOutCubic,
-                            padding: EdgeInsets.only(
-                              bottom: danmakuKeyboardOpen ? kb + 6.0 : 0.0,
-                            ),
+                            padding: EdgeInsets.only(bottom: targetBottom),
                             child: Column(
                               mainAxisSize: MainAxisSize.min,
                               children: <Widget>[
@@ -4156,56 +4478,46 @@ class _PhotoViewerPageState extends State<PhotoViewerPage>
                                               )
                                             : 6.0,
                                       ),
-                                      child: showSpreadSidePane
-                                          ? Center(
-                                              child: ConstrainedBox(
-                                                constraints:
-                                                    const BoxConstraints(
-                                                      maxWidth: 440.0,
+                                      child: ValueListenableBuilder<String>(
+                                        valueListenable:
+                                            _selectedCoViewBubbleNotifier,
+                                        builder: (context, selectedBubble, _) {
+                                          final Widget inputBar =
+                                              CoViewDanmakuInputBar(
+                                                theme: theme,
+                                                controller: _danmakuController,
+                                                focusNode: _danmakuFocusNode,
+                                                quickLabels: CoupleCoViewOverlay
+                                                    .microReactionBubbles,
+                                                selectedQuickLabel:
+                                                    selectedBubble,
+                                                showQuickLabels:
+                                                    !showSpreadSidePane,
+                                                enableBackdropBlur: false,
+                                                onQuickLabelTap: (label) =>
+                                                    _handleCoViewQuickReactionTap(
+                                                      currentEntry,
+                                                      label,
                                                     ),
-                                                child: CoViewDanmakuInputBar(
-                                                  theme: theme,
-                                                  controller:
-                                                      _danmakuController,
-                                                  focusNode: _danmakuFocusNode,
-                                                  quickLabels: CoupleCoViewOverlay
-                                                      .microReactionBubbles,
-                                                  selectedQuickLabel:
-                                                      _selectedCoViewBubble,
-                                                  showQuickLabels: false,
-                                                  onQuickLabelTap: (label) =>
-                                                      _handleCoViewQuickReactionTap(
-                                                        currentEntry,
-                                                        label,
-                                                      ),
-                                                  onSendDanmaku: (text) =>
-                                                      _emitCoViewDanmaku(
-                                                        currentEntry,
-                                                        text,
-                                                      ),
-                                                ),
-                                              ),
-                                            )
-                                          : CoViewDanmakuInputBar(
-                                              theme: theme,
-                                              controller: _danmakuController,
-                                              focusNode: _danmakuFocusNode,
-                                              quickLabels: CoupleCoViewOverlay
-                                                  .microReactionBubbles,
-                                              selectedQuickLabel:
-                                                  _selectedCoViewBubble,
-                                              showQuickLabels: true,
-                                              onQuickLabelTap: (label) =>
-                                                  _handleCoViewQuickReactionTap(
-                                                    currentEntry,
-                                                    label,
+                                                onSendDanmaku: (text) =>
+                                                    _emitCoViewDanmaku(
+                                                      currentEntry,
+                                                      text,
+                                                    ),
+                                              );
+                                          return showSpreadSidePane
+                                              ? Center(
+                                                  child: ConstrainedBox(
+                                                    constraints:
+                                                        const BoxConstraints(
+                                                          maxWidth: 440.0,
+                                                        ),
+                                                    child: inputBar,
                                                   ),
-                                              onSendDanmaku: (text) =>
-                                                  _emitCoViewDanmaku(
-                                                    currentEntry,
-                                                    text,
-                                                  ),
-                                            ),
+                                                )
+                                              : inputBar;
+                                        },
+                                      ),
                                     ),
                                   ),
                                 if (!hideLowerForKeyboard &&
@@ -4280,6 +4592,7 @@ class _PhotoViewerPageState extends State<PhotoViewerPage>
                                         onScrubStateChanged: (scrubbing) {
                                           _isScrubbingFilmstrip = scrubbing;
                                           if (scrubbing) {
+                                            _postcardHighlightScope.clearFocus();
                                             _stopLivePhotoPlayback();
                                             _stopViewerVoiceSession();
                                           }
@@ -4321,6 +4634,8 @@ class _PhotoViewerPageState extends State<PhotoViewerPage>
                                               photo: currentPhoto,
                                               theme: theme,
                                               coupleStore: coupleStore,
+                                              albumId:
+                                                  currentEntry.album.albumId,
                                             ),
                                         onInfoCardTap: () => unawaited(
                                           _openExifDarkroomSheet(
@@ -4434,50 +4749,230 @@ class _PhotoViewerPageState extends State<PhotoViewerPage>
                   ),
                 ),
 
-              // 8. 同屏 Follower 等待伴侣照片落盘的温和居中提示
+              // 8. 同屏 Follower 等待伴侣照片落盘的温和居中提示（含 8s 超时回退与手动出口）
               if (_coViewingEnabled &&
                   isCouplePaired &&
                   _waitingSyncCoViewPhotoId != null &&
                   !_isPopping)
                 Positioned.fill(
                   child: IgnorePointer(
+                    ignoring: !_coViewSyncTimedOut,
                     child: Center(
-                      child: Container(
-                        key: const Key('viewer_coview_syncing_hint'),
-                        padding: const EdgeInsets.symmetric(
-                          horizontal: 16,
-                          vertical: 10,
-                        ),
-                        decoration: BoxDecoration(
-                          borderRadius: BorderRadius.circular(999),
-                          color: theme.glassFillElevated,
-                          border: Border.all(
-                            color: theme.cardBorderColor,
-                            width: 0.7,
+                      child: Padding(
+                        padding: const EdgeInsets.symmetric(horizontal: 20),
+                        child: Container(
+                          key: const Key('viewer_coview_syncing_hint'),
+                          padding: _coViewSyncTimedOut
+                              ? const EdgeInsets.fromLTRB(16, 14, 16, 12)
+                              : const EdgeInsets.symmetric(
+                                  horizontal: 16,
+                                  vertical: 10,
+                                ),
+                          decoration: BoxDecoration(
+                            borderRadius: BorderRadius.circular(
+                              _coViewSyncTimedOut ? 20 : 999,
+                            ),
+                            color: theme.glassFillElevated,
+                            border: Border.all(
+                              color: theme.cardBorderColor,
+                              width: 0.7,
+                            ),
+                            boxShadow: theme.opticalCardShadows(compact: true),
                           ),
-                          boxShadow: theme.opticalCardShadows(compact: true),
-                        ),
-                        child: Row(
-                          mainAxisSize: MainAxisSize.min,
-                          children: <Widget>[
-                            SizedBox(
-                              width: 14,
-                              height: 14,
-                              child: CircularProgressIndicator(
-                                strokeWidth: 1.8,
-                                color: theme.accent,
-                              ),
-                            ),
-                            const SizedBox(width: 9),
-                            Text(
-                              '正在同步 Ta 正在看的照片…',
-                              style: ThemeTypography.metaStyle(
-                                color: theme.textPrimary,
-                                fontSize: 12.2,
-                                fontWeight: FontWeight.w500,
-                              ),
-                            ),
-                          ],
+                          child: _coViewSyncTimedOut
+                              ? ConstrainedBox(
+                                  constraints: const BoxConstraints(
+                                    maxWidth: 320,
+                                  ),
+                                  child: Column(
+                                    mainAxisSize: MainAxisSize.min,
+                                    children: <Widget>[
+                                      Row(
+                                        mainAxisSize: MainAxisSize.min,
+                                        children: <Widget>[
+                                          Icon(
+                                            Icons.cloud_off_rounded,
+                                            size: 16,
+                                            color: theme.accent,
+                                          ),
+                                          const SizedBox(width: 8),
+                                          Flexible(
+                                            child: Text(
+                                              '照片传输较慢或伴侣已离线',
+                                              maxLines: 2,
+                                              overflow: TextOverflow.ellipsis,
+                                              style: ThemeTypography.metaStyle(
+                                                color: theme.textPrimary,
+                                                fontSize: 12.6,
+                                                fontWeight: FontWeight.w600,
+                                              ),
+                                            ),
+                                          ),
+                                        ],
+                                      ),
+                                      const SizedBox(height: 10),
+                                      Wrap(
+                                        spacing: 8,
+                                        runSpacing: 6,
+                                        alignment: WrapAlignment.center,
+                                        children: <Widget>[
+                                          Semantics(
+                                            button: true,
+                                            excludeSemantics: true,
+                                            label: '重新同步伴侣照片',
+                                            child: SpringPressable(
+                                              key: const Key(
+                                                'viewer_coview_retry_sync_btn',
+                                              ),
+                                              onTap: () {
+                                                final waitingId =
+                                                    _waitingSyncCoViewPhotoId;
+                                                if (waitingId == null) return;
+                                                _startCoViewWaitingForPhoto(
+                                                  waitingId,
+                                                  forceRestart: true,
+                                                );
+                                                unawaited(
+                                                  coupleStore
+                                                      .syncNow()
+                                                      .catchError(
+                                                        (Object _) =>
+                                                            const CoupleSyncRunSummary(
+                                                              executed: false,
+                                                            ),
+                                                      ),
+                                                );
+                                                final latestCoState =
+                                                    coupleStore.coViewState;
+                                                if (latestCoState != null &&
+                                                    latestCoState.isFollowing &&
+                                                    latestCoState
+                                                            .leaderDeviceId !=
+                                                        coupleStore
+                                                            .myDeviceId) {
+                                                  _followRemoteCoViewTarget(
+                                                    latestCoState,
+                                                    coupleStore,
+                                                  );
+                                                }
+                                              },
+                                              borderRadius: 999,
+                                              rippleColor: theme.accent,
+                                              child: ConstrainedBox(
+                                                constraints:
+                                                    const BoxConstraints(
+                                                      minHeight: 40,
+                                                    ),
+                                                child: Container(
+                                                  alignment: Alignment.center,
+                                                  padding:
+                                                      const EdgeInsets.symmetric(
+                                                        horizontal: 14,
+                                                        vertical: 8,
+                                                      ),
+                                                  decoration: BoxDecoration(
+                                                    borderRadius:
+                                                        BorderRadius.circular(
+                                                          999,
+                                                        ),
+                                                    color:
+                                                        theme.controlActiveBg,
+                                                  ),
+                                                  child: Text(
+                                                    '重新同步',
+                                                    style:
+                                                        ThemeTypography.metaStyle(
+                                                          color: theme
+                                                              .controlActiveFg,
+                                                          fontSize: 12.2,
+                                                          fontWeight:
+                                                              FontWeight.w600,
+                                                        ),
+                                                  ),
+                                                ),
+                                              ),
+                                            ),
+                                          ),
+                                          Semantics(
+                                            button: true,
+                                            excludeSemantics: true,
+                                            label: '退出同屏继续自主浏览',
+                                            child: SpringPressable(
+                                              key: const Key(
+                                                'viewer_coview_continue_solo_btn',
+                                              ),
+                                              onTap: () => _exitCoViewing(
+                                                currentEntry,
+                                              ),
+                                              borderRadius: 999,
+                                              rippleColor: theme.accent,
+                                              child: ConstrainedBox(
+                                                constraints:
+                                                    const BoxConstraints(
+                                                      minHeight: 40,
+                                                    ),
+                                                child: Container(
+                                                  alignment: Alignment.center,
+                                                  padding:
+                                                      const EdgeInsets.symmetric(
+                                                        horizontal: 14,
+                                                        vertical: 8,
+                                                      ),
+                                                  decoration: BoxDecoration(
+                                                    borderRadius:
+                                                        BorderRadius.circular(
+                                                          999,
+                                                        ),
+                                                    color:
+                                                        theme.surfaceSecondary,
+                                                    border: Border.all(
+                                                      color:
+                                                          theme.cardBorderColor,
+                                                      width: 0.7,
+                                                    ),
+                                                  ),
+                                                  child: Text(
+                                                    '继续自主浏览',
+                                                    style:
+                                                        ThemeTypography.metaStyle(
+                                                          color:
+                                                              theme.textPrimary,
+                                                          fontSize: 12.2,
+                                                          fontWeight:
+                                                              FontWeight.w500,
+                                                        ),
+                                                  ),
+                                                ),
+                                              ),
+                                            ),
+                                          ),
+                                        ],
+                                      ),
+                                    ],
+                                  ),
+                                )
+                              : Row(
+                                  mainAxisSize: MainAxisSize.min,
+                                  children: <Widget>[
+                                    SizedBox(
+                                      width: 14,
+                                      height: 14,
+                                      child: CircularProgressIndicator(
+                                        strokeWidth: 1.8,
+                                        color: theme.accent,
+                                      ),
+                                    ),
+                                    const SizedBox(width: 9),
+                                    Text(
+                                      '正在同步 Ta 正在看的照片…',
+                                      style: ThemeTypography.metaStyle(
+                                        color: theme.textPrimary,
+                                        fontSize: 12.2,
+                                        fontWeight: FontWeight.w500,
+                                      ),
+                                    ),
+                                  ],
+                                ),
                         ),
                       ),
                     ),
@@ -4490,6 +4985,9 @@ class _PhotoViewerPageState extends State<PhotoViewerPage>
             value: SystemUiOverlayStyle(
               statusBarColor: Colors.transparent,
               statusBarIconBrightness: theme.statusBarIconBrightness,
+              statusBarBrightness: theme.isLight
+                  ? Brightness.light
+                  : Brightness.dark,
               systemNavigationBarColor: theme.canvasBase,
               systemNavigationBarIconBrightness: theme.statusBarIconBrightness,
             ),
@@ -4659,7 +5157,11 @@ class _PhotoViewerPageState extends State<PhotoViewerPage>
     String styleTag = CoViewDanmaku.defaultStyleTag,
   }) async {
     final coupleStore = widget.coupleSpaceStore;
-    if (coupleStore == null || !coupleStore.isPaired) return false;
+    if (coupleStore == null ||
+        !coupleStore.isPaired ||
+        !_isEntryCoViewDeliverable(coupleStore, entry)) {
+      return false;
+    }
     return coupleStore.emitCoViewDanmaku(
       text: text,
       photoId: entry.photo.id,
@@ -4669,8 +5171,8 @@ class _PhotoViewerPageState extends State<PhotoViewerPage>
   }
 
   void _handleCoViewQuickReactionTap(LibraryPhotoEntry entry, String label) {
-    if (mounted && _selectedCoViewBubble != label) {
-      setState(() => _selectedCoViewBubble = label);
+    if (_selectedCoViewBubbleNotifier.value != label) {
+      _selectedCoViewBubbleNotifier.value = label;
     }
     unawaited(
       _emitCoViewDanmaku(
@@ -4687,6 +5189,7 @@ class _PhotoViewerPageState extends State<PhotoViewerPage>
     if (_danmakuFocusNode.hasFocus) {
       _danmakuFocusNode.unfocus();
     }
+    _clearCoViewWaitingState(updateState: false);
     final coupleStore = widget.coupleSpaceStore;
     if (coupleStore != null && coupleStore.isPaired) {
       unawaited(
@@ -4702,6 +5205,7 @@ class _PhotoViewerPageState extends State<PhotoViewerPage>
       setState(() {
         _coViewingEnabled = false;
         _waitingSyncCoViewPhotoId = null;
+        _coViewSyncTimedOut = false;
       });
     }
   }
@@ -4724,6 +5228,19 @@ class _PhotoViewerPageState extends State<PhotoViewerPage>
         existing.activePhotoId.trim().isNotEmpty &&
         existing.leaderDeviceId.trim().isNotEmpty &&
         existing.leaderDeviceId != coupleStore.myDeviceId;
+
+    if (!partnerHasActiveSession &&
+        !_isEntryCoViewDeliverable(coupleStore, entry)) {
+      if (mounted) {
+        GlassToast.show(
+          context,
+          '私享、暗室或已隐藏照片暂不支持双人同屏',
+          theme: _resolveViewerTheme(entry.photo),
+          icon: Icons.lock_outline_rounded,
+        );
+      }
+      return;
+    }
 
     setState(() {
       _coViewingEnabled = true;
@@ -4754,6 +5271,7 @@ class _PhotoViewerPageState extends State<PhotoViewerPage>
     required CoupleSpaceStore coupleStore,
     required AdaptivePhotoTheme theme,
     required PhotoItem photo,
+    String? albumId,
   }) async {
     if (_exchangeVoiceBusy) return;
     _exchangeVoiceBusy = true;
@@ -4786,6 +5304,7 @@ class _PhotoViewerPageState extends State<PhotoViewerPage>
         _handleSavePhotoVoiceNote(photo, savedNote);
         await coupleStore.appendExchangeDiary(
           photoId: photo.id,
+          albumId: albumId,
           text: '',
           voiceBlobHash: savedNote.voiceFileName,
           voiceDurationMs: savedNote.durationMs,
@@ -4939,7 +5458,7 @@ class _PhotoViewerPageState extends State<PhotoViewerPage>
     }
   }
 
-  /// V11.0 已配对双人明信片交换日记面板容器（单人未配对不调用，保持原明信片零改动）。
+  /// V11.0 已配对双人明信片交换日记面板容器（单人未配对或私享/未揭晓惊喜图不调用，保持原明信片零改动）。
   Widget _buildCoupleExchangePostcard({
     required CoupleSpaceStore coupleStore,
     required AdaptivePhotoTheme theme,
@@ -4967,232 +5486,263 @@ class _PhotoViewerPageState extends State<PhotoViewerPage>
         child: Column(
           crossAxisAlignment: CrossAxisAlignment.stretch,
           children: <Widget>[
-          if (!embeddedSpreadMode)
-            Padding(
-              key: _backTopHandleKey,
-              padding: EdgeInsets.fromLTRB(16, topPad, 16, 6),
-              child: Row(
-                children: <Widget>[
-                  Expanded(
-                    child: Text(
-                      '双人交换明信片',
-                      maxLines: 1,
-                      overflow: TextOverflow.ellipsis,
-                      style: ThemeTypography.sectionHeadingStyle(
-                        color: theme.textPrimary,
-                        fontSize: 15.5,
-                        fontWeight: FontWeight.w600,
+            if (!embeddedSpreadMode)
+              MediaQuery.withClampedTextScaling(
+                maxScaleFactor: 1.25,
+                child: Padding(
+                  key: _backTopHandleKey,
+                  padding: EdgeInsets.fromLTRB(16, topPad, 16, 4),
+                  child: Row(
+                    children: <Widget>[
+                      Expanded(
+                        child: Text(
+                          '双人交换明信片',
+                          maxLines: 1,
+                          overflow: TextOverflow.ellipsis,
+                          style: ThemeTypography.sectionHeadingStyle(
+                            color: theme.textPrimary,
+                            fontSize: 15.5,
+                            fontWeight: FontWeight.w600,
+                          ),
+                        ),
                       ),
-                    ),
-                  ),
-                  const SizedBox(width: 8),
-                  Semantics(
-                    button: true,
-                    label: '导出精装明信片',
-                    child: GestureDetector(
-                      behavior: HitTestBehavior.opaque,
-                      onTap: () {
-                        _postcardHighlightScope.clearFocus();
-                        showPostcardExportSheet(
-                          context,
-                          entry: entry,
-                          libraryStore: widget.libraryStore,
-                          interactionStore: widget.interactionStore,
-                          theme: theme,
-                        );
-                      },
-                      child: ConstrainedBox(
-                        constraints: const BoxConstraints(minHeight: 40),
-                        child: Center(
-                          child: Container(
-                            padding: const EdgeInsets.symmetric(
-                              horizontal: 10,
-                              vertical: 5,
+                      const SizedBox(width: 6),
+                      Semantics(
+                        button: true,
+                        excludeSemantics: true,
+                        label: '导出精装明信片',
+                        child: GestureDetector(
+                          behavior: HitTestBehavior.opaque,
+                          onTap: () {
+                            _postcardHighlightScope.clearFocus();
+                            showPostcardExportSheet(
+                              context,
+                              entry: entry,
+                              libraryStore: widget.libraryStore,
+                              interactionStore: widget.interactionStore,
+                              theme: theme,
+                            );
+                          },
+                          child: ConstrainedBox(
+                            constraints: const BoxConstraints(
+                              minWidth: 44,
+                              minHeight: 44,
                             ),
-                            decoration: BoxDecoration(
-                              borderRadius: BorderRadius.circular(999),
-                              color: theme.cardSurfaceBg,
-                              border: Border.all(
-                                color: theme.cardBorderColor,
-                                width: theme.cardBorderWidth,
-                              ),
-                            ),
-                            child: Text(
-                              '导出明信片',
-                              style: ThemeTypography.metaStyle(
-                                color: theme.accent,
-                                fontSize: 11.5,
-                                fontWeight: FontWeight.w500,
+                            child: Center(
+                              widthFactor: 1.0,
+                              child: Container(
+                                padding: const EdgeInsets.symmetric(
+                                  horizontal: 10,
+                                  vertical: 5,
+                                ),
+                                decoration: BoxDecoration(
+                                  borderRadius: BorderRadius.circular(999),
+                                  color: theme.cardSurfaceBg,
+                                  border: Border.all(
+                                    color: theme.cardBorderColor,
+                                    width: theme.cardBorderWidth,
+                                  ),
+                                ),
+                                child: Text(
+                                  '导出明信片',
+                                  maxLines: 1,
+                                  overflow: TextOverflow.ellipsis,
+                                  style: ThemeTypography.metaStyle(
+                                    color: theme.accent,
+                                    fontSize: 11.5,
+                                    fontWeight: FontWeight.w500,
+                                  ),
+                                ),
                               ),
                             ),
                           ),
                         ),
                       ),
-                    ),
-                  ),
-                  const SizedBox(width: 6),
-                  Semantics(
-                    button: true,
-                    label: '翻回照片正面',
-                    child: GestureDetector(
-                      behavior: HitTestBehavior.opaque,
-                      onTap: () => _snapFlipTo(false),
-                      child: ConstrainedBox(
-                        constraints: const BoxConstraints(minHeight: 40),
-                        child: Center(
-                          child: Container(
-                            padding: const EdgeInsets.symmetric(
-                              horizontal: 10,
-                              vertical: 5,
+                      const SizedBox(width: 4),
+                      Semantics(
+                        button: true,
+                        excludeSemantics: true,
+                        label: '翻回照片正面',
+                        child: GestureDetector(
+                          behavior: HitTestBehavior.opaque,
+                          onTap: () => _snapFlipTo(false),
+                          child: ConstrainedBox(
+                            constraints: const BoxConstraints(
+                              minWidth: 44,
+                              minHeight: 44,
                             ),
-                            decoration: BoxDecoration(
-                              borderRadius: BorderRadius.circular(999),
-                              color: theme.cardSurfaceBg,
-                              border: Border.all(
-                                color: theme.cardBorderColor,
-                                width: theme.cardBorderWidth,
-                              ),
-                            ),
-                            child: Text(
-                              '翻回照片',
-                              style: ThemeTypography.metaStyle(
-                                color: theme.textPrimary,
-                                fontSize: 11.5,
+                            child: Center(
+                              widthFactor: 1.0,
+                              child: Container(
+                                padding: const EdgeInsets.symmetric(
+                                  horizontal: 10,
+                                  vertical: 5,
+                                ),
+                                decoration: BoxDecoration(
+                                  borderRadius: BorderRadius.circular(999),
+                                  color: theme.cardSurfaceBg,
+                                  border: Border.all(
+                                    color: theme.cardBorderColor,
+                                    width: theme.cardBorderWidth,
+                                  ),
+                                ),
+                                child: Text(
+                                  '翻回照片',
+                                  maxLines: 1,
+                                  overflow: TextOverflow.ellipsis,
+                                  style: ThemeTypography.metaStyle(
+                                    color: theme.textPrimary,
+                                    fontSize: 11.5,
+                                  ),
+                                ),
                               ),
                             ),
                           ),
                         ),
                       ),
-                    ),
+                    ],
                   ),
-                ],
+                ),
+              )
+            else
+              MediaQuery.withClampedTextScaling(
+                maxScaleFactor: 1.25,
+                child: Padding(
+                  padding: const EdgeInsets.fromLTRB(14, 6, 14, 0),
+                  child: Row(
+                    children: <Widget>[
+                      const Spacer(),
+                      Semantics(
+                        button: true,
+                        excludeSemantics: true,
+                        label: '导出精装明信片',
+                        child: GestureDetector(
+                          behavior: HitTestBehavior.opaque,
+                          onTap: () {
+                            _postcardHighlightScope.clearFocus();
+                            showPostcardExportSheet(
+                              context,
+                              entry: entry,
+                              libraryStore: widget.libraryStore,
+                              interactionStore: widget.interactionStore,
+                              theme: theme,
+                            );
+                          },
+                          child: ConstrainedBox(
+                            constraints: const BoxConstraints(
+                              minWidth: 44,
+                              minHeight: 44,
+                            ),
+                            child: Center(
+                              widthFactor: 1.0,
+                              child: Container(
+                                padding: const EdgeInsets.symmetric(
+                                  horizontal: 10,
+                                  vertical: 5,
+                                ),
+                                decoration: BoxDecoration(
+                                  borderRadius: BorderRadius.circular(999),
+                                  color: theme.cardSurfaceBg,
+                                  border: Border.all(
+                                    color: theme.cardBorderColor,
+                                    width: theme.cardBorderWidth,
+                                  ),
+                                ),
+                                child: Text(
+                                  '导出明信片',
+                                  maxLines: 1,
+                                  overflow: TextOverflow.ellipsis,
+                                  style: ThemeTypography.metaStyle(
+                                    color: theme.accent,
+                                    fontSize: 11.2,
+                                    fontWeight: FontWeight.w500,
+                                  ),
+                                ),
+                              ),
+                            ),
+                          ),
+                        ),
+                      ),
+                    ],
+                  ),
+                ),
               ),
-            )
-          else
-            Padding(
-              padding: const EdgeInsets.fromLTRB(14, 8, 14, 2),
-              child: Row(
-                children: <Widget>[
-                  const Spacer(),
-                  Semantics(
-                    button: true,
-                    label: '导出精装明信片',
-                    child: GestureDetector(
-                      behavior: HitTestBehavior.opaque,
-                      onTap: () {
-                        _postcardHighlightScope.clearFocus();
-                        showPostcardExportSheet(
-                          context,
-                          entry: entry,
-                          libraryStore: widget.libraryStore,
-                          interactionStore: widget.interactionStore,
-                          theme: theme,
-                        );
-                      },
-                      child: ConstrainedBox(
-                        constraints: const BoxConstraints(minHeight: 36),
-                        child: Center(
-                          child: Container(
-                            padding: const EdgeInsets.symmetric(
-                              horizontal: 10,
-                              vertical: 4,
-                            ),
-                            decoration: BoxDecoration(
-                              borderRadius: BorderRadius.circular(999),
-                              color: theme.cardSurfaceBg,
-                              border: Border.all(
-                                color: theme.cardBorderColor,
-                                width: theme.cardBorderWidth,
-                              ),
-                            ),
-                            child: Text(
-                              '导出明信片',
-                              style: ThemeTypography.metaStyle(
-                                color: theme.accent,
-                                fontSize: 11.2,
-                                fontWeight: FontWeight.w500,
-                              ),
-                            ),
-                          ),
-                        ),
+            Expanded(
+              child: SingleChildScrollView(
+                controller: embeddedSpreadMode ? null : _whisperScrollController,
+                physics: !embeddedSpreadMode && _isDraggingFlipDown
+                    ? const NeverScrollableScrollPhysics()
+                    : const BouncingScrollPhysics(
+                        parent: AlwaysScrollableScrollPhysics(),
                       ),
-                    ),
-                  ),
-                ],
-              ),
-            ),
-          Expanded(
-            child: SingleChildScrollView(
-              controller: embeddedSpreadMode ? null : _whisperScrollController,
-              physics: !embeddedSpreadMode && _isDraggingFlipDown
-                  ? const NeverScrollableScrollPhysics()
-                  : const BouncingScrollPhysics(
-                      parent: AlwaysScrollableScrollPhysics(),
-                    ),
-              padding: embeddedSpreadMode
-                  ? EdgeInsets.only(
-                      bottom: MediaQuery.paddingOf(context).bottom,
-                    )
-                  : EdgeInsets.fromLTRB(
-                      14,
-                      6,
-                      14,
-                      MediaQuery.paddingOf(context).bottom + 20,
-                    ),
-              child: AnimatedBuilder(
-                animation: _exchangePostcardListenable,
-                builder: (context, _) {
-                  final legacyWhispers =
-                      widget.interactionStore.whispersFor(photo);
-                  final legacyVoice =
-                      widget.interactionStore.voiceNoteFor(photo.id);
-                  final pb =
-                      VoiceNoteService.instance.playbackStateNotifier.value;
-                  final rec =
-                      VoiceNoteService.instance.recordStateNotifier.value;
-                  final bool isLegacyPlaying =
-                      legacyVoice != null &&
-                      pb.isPlaying &&
-                      pb.activeTargetKey == legacyVoiceTargetKey &&
-                      pb.playingFileName == legacyVoice.voiceFileName;
-                  final bool isRecordingExchangeVoice =
-                      rec.isRecording && rec.activeTargetKey == recTargetKey;
+                padding: embeddedSpreadMode
+                    ? EdgeInsets.only(
+                        bottom: MediaQuery.paddingOf(context).bottom,
+                      )
+                    : EdgeInsets.fromLTRB(
+                        14,
+                        6,
+                        14,
+                        MediaQuery.paddingOf(context).bottom + 20,
+                      ),
+                child: AnimatedBuilder(
+                  animation: _exchangePostcardListenable,
+                  builder: (context, _) {
+                    final legacyWhispers =
+                        widget.interactionStore.whispersFor(photo);
+                    final legacyVoice =
+                        widget.interactionStore.voiceNoteFor(photo.id);
+                    final pb =
+                        VoiceNoteService.instance.playbackStateNotifier.value;
+                    final rec =
+                        VoiceNoteService.instance.recordStateNotifier.value;
+                    final bool isLegacyPlaying =
+                        legacyVoice != null &&
+                        pb.isPlaying &&
+                        pb.activeTargetKey == legacyVoiceTargetKey &&
+                        pb.playingFileName == legacyVoice.voiceFileName;
+                    final bool isRecordingExchangeVoice =
+                        rec.isRecording && rec.activeTargetKey == recTargetKey;
 
-                  return CouplePostcardExchangePanel(
-                    key: const Key('viewer_couple_exchange_panel'),
-                    store: coupleStore,
-                    theme: theme,
-                    photoId: photo.id,
-                    embeddedSpreadMode: embeddedSpreadMode,
-                    isPanelVisible: isPanelVisible,
-                    highlightScopeController: _postcardHighlightScope,
-                    legacyWhispers: legacyWhispers,
-                    legacyVoiceNote: legacyVoice,
-                    isLegacyVoicePlaying: isLegacyPlaying,
-                    onToggleLegacyVoice: legacyVoice == null
-                        ? null
-                        : () => unawaited(_toggleCurrentPhotoVoice(photo)),
-                    isRecordingVoice: isRecordingExchangeVoice,
-                    useSimulatedPlaybackFallback: false,
-                    onRecordVoice: () => _handleToggleCoupleExchangeVoiceRecord(
-                      coupleStore: coupleStore,
+                    return CouplePostcardExchangePanel(
+                      key: const Key('viewer_couple_exchange_panel'),
+                      store: coupleStore,
                       theme: theme,
-                      photo: photo,
-                    ),
-                    onPlayVoiceEntry: (entry) =>
-                        _handlePlayCoupleExchangeVoiceEntry(
-                          entry: entry,
-                          theme: theme,
-                        ),
-                    onStopVoice: () =>
-                        unawaited(VoiceNoteService.instance.stopPlayback()),
-                  );
-                },
+                      photoId: photo.id,
+                      albumId: entry.album.albumId,
+                      embeddedSpreadMode: embeddedSpreadMode,
+                      isPanelVisible: isPanelVisible,
+                      highlightScopeController: _postcardHighlightScope,
+                      inputBarZoneKey: _backInputZoneKey,
+                      legacyWhispers: legacyWhispers,
+                      legacyVoiceNote: legacyVoice,
+                      isLegacyVoicePlaying: isLegacyPlaying,
+                      onToggleLegacyVoice: legacyVoice == null
+                          ? null
+                          : () => unawaited(_toggleCurrentPhotoVoice(photo)),
+                      isRecordingVoice: isRecordingExchangeVoice,
+                      useSimulatedPlaybackFallback: false,
+                      onRecordVoice: () =>
+                          _handleToggleCoupleExchangeVoiceRecord(
+                            coupleStore: coupleStore,
+                            theme: theme,
+                            photo: photo,
+                            albumId: entry.album.albumId,
+                          ),
+                      onPlayVoiceEntry: (voiceEntry) =>
+                          _handlePlayCoupleExchangeVoiceEntry(
+                            entry: voiceEntry,
+                            theme: theme,
+                          ),
+                      onStopVoice: () =>
+                          unawaited(VoiceNoteService.instance.stopPlayback()),
+                    );
+                  },
+                ),
               ),
             ),
-          ),
-        ],
-      ),
+          ],
+        ),
       ),
     );
   }
@@ -5218,117 +5768,130 @@ class _PhotoViewerPageState extends State<PhotoViewerPage>
       child: Column(
         crossAxisAlignment: CrossAxisAlignment.stretch,
         children: <Widget>[
-          // 原生暗房检查器顶栏：总高 topInset + 54.0 与左侧 ViewerTopOverlayBar 100% 中心齐平，
-          // 去除生硬通宽底边框，靠干净留白与顶部胶囊呼吸区隔。
-          Container(
-            height: topInset + 54.0,
-            padding: EdgeInsets.fromLTRB(18, topInset + 9, 14, 9),
-            color: theme.surfacePrimary,
-            child: Row(
-              crossAxisAlignment: CrossAxisAlignment.center,
-              children: <Widget>[
-                Expanded(
-                  child: SingleChildScrollView(
-                    scrollDirection: Axis.horizontal,
-                    child: Container(
-                      padding: const EdgeInsets.all(2.5),
-                      decoration: BoxDecoration(
-                        borderRadius: BorderRadius.circular(999),
-                        color: theme.cardSurfaceBg,
-                        border: Border.all(
-                          color: theme.cardBorderColor,
-                          width: theme.cardBorderWidth,
-                        ),
-                      ),
-                      child: Row(
-                        mainAxisSize: MainAxisSize.min,
-                        children: <Widget>[
-                          _buildSpreadSideTabChip(
-                            key: const Key('viewer_spread_tab_postcard'),
-                            label: '明信片手记',
-                            active:
-                                _spreadSideTab ==
-                                _ViewerSpreadSideTab.postcard,
-                            theme: theme,
-                            onTap: () {
-                              if (_spreadSideTab ==
-                                  _ViewerSpreadSideTab.postcard) {
-                                return;
-                              }
-                              HapticsService.instance.trigger(
-                                HapticCue.lightTap,
-                              );
-                              setState(
-                                () => _spreadSideTab =
-                                    _ViewerSpreadSideTab.postcard,
-                              );
-                            },
+          // 原生暗房检查器顶栏：最小高度 topInset + 54.0 与左侧 ViewerTopOverlayBar 中心齐平，
+          // 限幅文本缩放并解除死高防止 1.5x–2.0x 大字溢出，收起按钮外热区达标 44×44dp。
+          MediaQuery.withClampedTextScaling(
+            maxScaleFactor: 1.2,
+            child: Container(
+              constraints: BoxConstraints(minHeight: topInset + 54.0),
+              padding: EdgeInsets.fromLTRB(18, topInset + 5, 10, 5),
+              color: theme.surfacePrimary,
+              child: Row(
+                crossAxisAlignment: CrossAxisAlignment.center,
+                children: <Widget>[
+                  Expanded(
+                    child: SingleChildScrollView(
+                      scrollDirection: Axis.horizontal,
+                      child: Container(
+                        padding: const EdgeInsets.all(2.5),
+                        decoration: BoxDecoration(
+                          borderRadius: BorderRadius.circular(999),
+                          color: theme.cardSurfaceBg,
+                          border: Border.all(
+                            color: theme.cardBorderColor,
+                            width: theme.cardBorderWidth,
                           ),
-                          _buildSpreadSideTabChip(
-                            key: const Key('viewer_spread_tab_exif'),
-                            label: 'EXIF 参数',
-                            active:
-                                _spreadSideTab == _ViewerSpreadSideTab.exif,
-                            theme: theme,
-                            onTap: () {
-                              if (_spreadSideTab ==
-                                  _ViewerSpreadSideTab.exif) {
-                                return;
-                              }
-                              _postcardHighlightScope.clearFocus();
-                              HapticsService.instance.trigger(
-                                HapticCue.lightTap,
-                              );
-                              setState(
-                                () => _spreadSideTab =
-                                    _ViewerSpreadSideTab.exif,
-                              );
-                            },
-                          ),
-                        ],
-                      ),
-                    ),
-                  ),
-                ),
-                const SizedBox(width: 6),
-                _buildUnifiedFavoriteHeartButton(
-                  photo: entry.photo,
-                  theme: theme,
-                  coupleStore: widget.coupleSpaceStore,
-                ),
-                const SizedBox(width: 6),
-                Semantics(
-                  button: true,
-                  label: '收起侧栏',
-                  child: SpringPressable(
-                    key: const Key('viewer_spread_collapse_btn'),
-                    onTap: () {
-                      _postcardHighlightScope.clearFocus();
-                      HapticsService.instance.trigger(HapticCue.lightTap);
-                      setState(() => _spreadSidePaneCollapsed = true);
-                    },
-                    borderRadius: 999,
-                    rippleColor: theme.accent,
-                    child: Container(
-                      width: 36,
-                      height: 36,
-                      decoration: BoxDecoration(
-                        shape: BoxShape.circle,
-                        color: theme.surfaceSecondary.withValues(
-                          alpha: theme.isLight ? 0.65 : 0.72,
                         ),
-                      ),
-                      child: Center(
-                        child: Icon(
-                          Icons.keyboard_double_arrow_right_rounded,
-                          size: 18,
-                          color: theme.textSecondary,
+                        child: Row(
+                          mainAxisSize: MainAxisSize.min,
+                          children: <Widget>[
+                            _buildSpreadSideTabChip(
+                              key: const Key('viewer_spread_tab_postcard'),
+                              label: '明信片手记',
+                              active:
+                                  _spreadSideTab ==
+                                  _ViewerSpreadSideTab.postcard,
+                              theme: theme,
+                              onTap: () {
+                                if (_spreadSideTab ==
+                                    _ViewerSpreadSideTab.postcard) {
+                                  return;
+                                }
+                                HapticsService.instance.trigger(
+                                  HapticCue.lightTap,
+                                );
+                                setState(
+                                  () => _spreadSideTab =
+                                      _ViewerSpreadSideTab.postcard,
+                                );
+                              },
+                            ),
+                            _buildSpreadSideTabChip(
+                              key: const Key('viewer_spread_tab_exif'),
+                              label: 'EXIF 参数',
+                              active:
+                                  _spreadSideTab == _ViewerSpreadSideTab.exif,
+                              theme: theme,
+                              onTap: () {
+                                if (_spreadSideTab ==
+                                    _ViewerSpreadSideTab.exif) {
+                                  return;
+                                }
+                                _postcardHighlightScope.clearFocus();
+                                HapticsService.instance.trigger(
+                                  HapticCue.lightTap,
+                                );
+                                setState(() {
+                                  _spreadSideTab = _ViewerSpreadSideTab.exif;
+                                  _hasOpenedSpreadExifTab = true;
+                                });
+                              },
+                            ),
+                          ],
                         ),
                       ),
                     ),
                   ),
-                ),
-              ],
+                  const SizedBox(width: 4),
+                  _buildUnifiedFavoriteHeartButton(
+                    photo: entry.photo,
+                    theme: theme,
+                    coupleStore: widget.coupleSpaceStore,
+                    albumId: entry.album.albumId,
+                  ),
+                  const SizedBox(width: 4),
+                  Semantics(
+                    button: true,
+                    excludeSemantics: true,
+                    label: '收起侧栏',
+                    child: SpringPressable(
+                      key: const Key('viewer_spread_collapse_btn'),
+                      onTap: () {
+                        _postcardHighlightScope.clearFocus();
+                        HapticsService.instance.trigger(HapticCue.lightTap);
+                        setState(() => _spreadSidePaneCollapsed = true);
+                      },
+                      borderRadius: 999,
+                      rippleColor: theme.accent,
+                      child: ConstrainedBox(
+                        constraints: const BoxConstraints(
+                          minWidth: 44,
+                          minHeight: 44,
+                        ),
+                        child: Center(
+                          child: Container(
+                            width: 36,
+                            height: 36,
+                            decoration: BoxDecoration(
+                              shape: BoxShape.circle,
+                              color: theme.surfaceSecondary.withValues(
+                                alpha: theme.isLight ? 0.65 : 0.72,
+                              ),
+                            ),
+                            child: Center(
+                              child: Icon(
+                                Icons.keyboard_double_arrow_right_rounded,
+                                size: 18,
+                                color: theme.textSecondary,
+                              ),
+                            ),
+                          ),
+                        ),
+                      ),
+                    ),
+                  ),
+                ],
+              ),
             ),
           ),
           Expanded(
@@ -5336,36 +5899,41 @@ class _PhotoViewerPageState extends State<PhotoViewerPage>
               index: _spreadSideTab == _ViewerSpreadSideTab.postcard ? 0 : 1,
               children: <Widget>[
                 postcardChild,
-                KeyedSubtree(
-                  key: const Key('viewer_spread_exif_panel'),
-                  child: ListenableBuilder(
-                    listenable: widget.interactionStore,
-                    builder: (context, _) {
-                      return ViewerExifDarkroomSheet(
-                        entry: entry,
-                        theme: theme,
-                        whispers: widget.interactionStore.whispersFor(
-                          entry.photo,
-                        ),
-                        voiceNote: widget.interactionStore.voiceNoteFor(
-                          entry.photo.id,
-                        ),
-                        hdrActive:
-                            ViewerDisplayController.currentColorMode !=
-                            'default',
-                        embeddedSpreadMode: true,
-                        onCalibrateTakenAt: (calibratedDateTime) =>
-                            _handleCalibratePhotoTakenAt(
-                              entry,
-                              theme,
-                              calibratedDateTime,
-                            ),
-                        onColorSwatchTap: (swatch) =>
-                            _handleDarkroomColorSwatchTap(swatch, theme),
-                      );
-                    },
-                  ),
-                ),
+                if (_hasOpenedSpreadExifTab ||
+                    _spreadSideTab == _ViewerSpreadSideTab.exif)
+                  KeyedSubtree(
+                    key: const Key('viewer_spread_exif_panel'),
+                    child: ListenableBuilder(
+                      listenable: widget.interactionStore,
+                      builder: (context, _) {
+                        return ViewerExifDarkroomSheet(
+                          key: ValueKey<String>(entry.photo.id),
+                          entry: entry,
+                          theme: theme,
+                          whispers: widget.interactionStore.whispersFor(
+                            entry.photo,
+                          ),
+                          voiceNote: widget.interactionStore.voiceNoteFor(
+                            entry.photo.id,
+                          ),
+                          hdrActive:
+                              ViewerDisplayController.currentColorMode !=
+                              'default',
+                          embeddedSpreadMode: true,
+                          onCalibrateTakenAt: (calibratedDateTime) =>
+                              _handleCalibratePhotoTakenAt(
+                                entry,
+                                theme,
+                                calibratedDateTime,
+                              ),
+                          onColorSwatchTap: (swatch) =>
+                              _handleDarkroomColorSwatchTap(swatch, theme),
+                        );
+                      },
+                    ),
+                  )
+                else
+                  const SizedBox.shrink(),
               ],
             ),
           ),
@@ -5381,16 +5949,20 @@ class _PhotoViewerPageState extends State<PhotoViewerPage>
     required AdaptivePhotoTheme theme,
     required VoidCallback onTap,
   }) {
+    final bool reduceMotion = AppMotion.reduceMotionOf(context);
     return Semantics(
       button: true,
       selected: active,
+      excludeSemantics: true,
       label: label,
       child: GestureDetector(
         key: key,
         behavior: HitTestBehavior.opaque,
         onTap: onTap,
         child: AnimatedContainer(
-          duration: const Duration(milliseconds: 180),
+          duration: reduceMotion
+              ? Duration.zero
+              : const Duration(milliseconds: 180),
           curve: Curves.easeOutCubic,
           padding: const EdgeInsets.symmetric(horizontal: 11, vertical: 6),
           decoration: BoxDecoration(
@@ -5553,6 +6125,8 @@ class _PhotoViewerPageState extends State<PhotoViewerPage>
           itemCount: entries.length,
           scrollDirection: Axis.horizontal,
           onPageChanged: (index) {
+            _postcardHighlightScope.resetForScope();
+            _pruneGestureKeysWindow(entries, index);
             final delta = index - _currentIndex;
             if (delta != 0) {
               _lastPageDirection = delta > 0 ? 1 : -1;
@@ -5594,7 +6168,7 @@ class _PhotoViewerPageState extends State<PhotoViewerPage>
               final nextEntry = entries[index];
               if (_applyingRemoteCoViewPhotoId == nextEntry.photo.id) {
                 _applyingRemoteCoViewPhotoId = null;
-              } else {
+              } else if (_isEntryCoViewDeliverable(coupleStore, nextEntry)) {
                 final existingCoState = coupleStore.coViewState;
                 final bool isCurrentLeader =
                     existingCoState == null ||
@@ -5627,7 +6201,7 @@ class _PhotoViewerPageState extends State<PhotoViewerPage>
               ImageProvider imageProvider, {
               int replayGen = 0,
               FilterQuality filterQuality = FilterQuality.medium,
-              int syncBlobRev = 0,
+              String syncBlobKey = '',
             }) {
               final bool blobPending =
                   isSyncBlob &&
@@ -5636,9 +6210,9 @@ class _PhotoViewerPageState extends State<PhotoViewerPage>
                   ).startsWith(PhotoImageProviders.syncBlobScheme);
               return ExtendedImage(
                 key: ValueKey<String>(
-                  replayGen == 0 && syncBlobRev == 0
+                  replayGen == 0 && syncBlobKey.isEmpty
                       ? 'viewer_img_${photo.id}'
-                      : 'viewer_img_${photo.id}_${replayGen}_$syncBlobRev',
+                      : 'viewer_img_${photo.id}_${replayGen}_$syncBlobKey',
                 ),
                 extendedImageGestureKey: gestureKey,
                 image: imageProvider,
@@ -5731,7 +6305,7 @@ class _PhotoViewerPageState extends State<PhotoViewerPage>
               );
             }
 
-            Widget buildImageForCurrentRevision(int syncBlobRev) {
+            Widget buildImageForCurrentRevision(String syncBlobKey) {
               if (photo.isAnimatedImage) {
                 return ListenableBuilder(
                   listenable: _motionControlListenable,
@@ -5762,7 +6336,7 @@ class _PhotoViewerPageState extends State<PhotoViewerPage>
                     return buildExtendedImage(
                       provider,
                       replayGen: shouldAnimate ? _animatedImageReplayGen : 0,
-                      syncBlobRev: syncBlobRev,
+                      syncBlobKey: syncBlobKey,
                     );
                   },
                 );
@@ -5788,7 +6362,7 @@ class _PhotoViewerPageState extends State<PhotoViewerPage>
                     filterQuality: useSharpZoom
                         ? FilterQuality.high
                         : FilterQuality.medium,
-                    syncBlobRev: syncBlobRev,
+                    syncBlobKey: syncBlobKey,
                   );
                 },
               );
@@ -5831,10 +6405,17 @@ class _PhotoViewerPageState extends State<PhotoViewerPage>
             final Widget imageWidget = isSyncBlob
                 ? ValueListenableBuilder<int>(
                     valueListenable: PhotoImageProviders.syncBlobRevision,
-                    builder: (context, syncRev, _) {
-                      final bool ready = !PhotoImageProviders.resolveEffectivePath(
-                        photo.assetPath,
-                      ).startsWith(PhotoImageProviders.syncBlobScheme);
+                    builder: (context, _, _) {
+                      final String effectivePath =
+                          PhotoImageProviders.resolveEffectivePath(
+                            photo.assetPath,
+                          );
+                      final bool pendingBlob = effectivePath.startsWith(
+                        PhotoImageProviders.syncBlobScheme,
+                      );
+                      final String stableBlobKey = pendingBlob
+                          ? 'pending'
+                          : effectivePath;
                       return AnimatedSwitcher(
                         duration: reduceMotion
                             ? Duration.zero
@@ -5842,16 +6423,14 @@ class _PhotoViewerPageState extends State<PhotoViewerPage>
                         switchInCurve: Curves.easeOutCubic,
                         child: KeyedSubtree(
                           key: ValueKey<String>(
-                            'viewer_sync_blob_${photo.id}_${ready ? syncRev : 0}',
+                            'viewer_sync_blob_${photo.id}_$stableBlobKey',
                           ),
-                          child: buildImageForCurrentRevision(
-                            ready ? syncRev : 0,
-                          ),
+                          child: buildImageForCurrentRevision(stableBlobKey),
                         ),
                       );
                     },
                   )
-                : buildImageForCurrentRevision(0);
+                : buildImageForCurrentRevision('');
 
             if (reduceMotion) {
               return KeyedSubtree(

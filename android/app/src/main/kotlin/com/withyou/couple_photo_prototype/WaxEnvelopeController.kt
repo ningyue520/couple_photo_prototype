@@ -28,7 +28,9 @@ import java.io.FilterOutputStream
 import java.io.IOException
 import java.io.OutputStream
 import java.nio.charset.StandardCharsets
+import java.security.KeyStore
 import java.security.MessageDigest
+import java.security.SecureRandom
 import java.text.SimpleDateFormat
 import java.util.Arrays
 import java.util.Date
@@ -40,6 +42,10 @@ import java.util.zip.Deflater
 import java.util.zip.ZipEntry
 import java.util.zip.ZipFile
 import java.util.zip.ZipOutputStream
+import javax.crypto.KeyGenerator
+import javax.crypto.Mac
+import javax.crypto.SecretKey
+import javax.crypto.spec.SecretKeySpec
 
 /**
  * 火漆信封 `voice/` 条目白名单校验、体积/魔数防伪与原子解包辅助器（纯 JVM 可测，零 Android UI 依赖）。
@@ -285,8 +291,6 @@ class WaxEnvelopeController(
         private const val COPY_BUF_SIZE = 32 * 1024
         private const val MAX_MANIFEST_JSON_BYTES = 4L * 1024L * 1024L
         private const val MAX_PAYLOAD_JSON_BYTES = 16L * 1024L * 1024L
-        private const val FREE_UNLOCK_ATTEMPTS = 3
-        private const val MAX_UNLOCK_COOLDOWN_MS = 300_000L
         private const val SAF_RESUME_RECLAIM_DELAY_MS = 1200L
         private const val MULTI_WINDOW_RECLAIM_GRACE_MS = 2500L
 
@@ -316,7 +320,7 @@ class WaxEnvelopeController(
         private val activeWorkDirNames = ConcurrentHashMap.newKeySet<String>()
         private val activeExportFileNames = ConcurrentHashMap.newKeySet<String>()
 
-        private fun monotonicNowMs(): Long = System.nanoTime() / 1_000_000L
+        private fun monotonicNowMs(): Long = WaxPassphraseThrottleStore.readMonotonicNowMs()
     }
 
     private class NonClosingOutputStream(delegate: OutputStream) : FilterOutputStream(delegate) {
@@ -366,8 +370,7 @@ class WaxEnvelopeController(
         @Volatile var decryptedZipFile: File?,
         @Volatile var headerInfo: WaxEnvelopeCrypto.EnvelopeHeaderInfo?,
         @Volatile var manifestJson: JSONObject?,
-        var failedUnlockAttempts: Int = 0,
-        var unlockBlockedUntilMonoMs: Long = 0L,
+        val throttleFingerprint: String? = null,
         val createdAtMs: Long = System.currentTimeMillis(),
     )
 
@@ -1651,6 +1654,7 @@ class WaxEnvelopeController(
                                 )
                             }
                         }
+                        val throttleFp = WaxPassphraseThrottleStore.computeHeaderFingerprint(header)
                         val session = EnvelopeSession(
                             sessionId = sessionId,
                             sessionDir = sessionDir,
@@ -1659,10 +1663,16 @@ class WaxEnvelopeController(
                             decryptedZipFile = null,
                             headerInfo = header,
                             manifestJson = null,
+                            throttleFingerprint = throttleFp,
                         )
                         sessions[sessionId] = session
                         keepSession = true
-                        buildInspectPayload(
+                        val activeCooldownMs = WaxPassphraseThrottleStore.checkCooldownRemainingMs(
+                            filesDir = appContext.filesDir,
+                            fingerprint = throttleFp,
+                            currentBootCount = WaxPassphraseThrottleStore.readBootCountReflectively(activity),
+                        )
+                        val inspectResp = buildInspectPayload(
                             status = "needs_passphrase",
                             sessionId = sessionId,
                             encrypted = true,
@@ -1670,7 +1680,11 @@ class WaxEnvelopeController(
                             coverMeta = header.coverMeta,
                             manifest = null,
                             fileBytes = sourceFile.length(),
-                        )
+                        ).toMutableMap()
+                        if (activeCooldownMs > 0L) {
+                            inspectResp["cooldownRemainingMs"] = activeCooldownMs
+                        }
+                        inspectResp
                     }
                     WaxEnvelopeCrypto.ContainerKind.ZIP -> {
                         val manifest = validateAndReadManifestFromZip(sourceFile)
@@ -1734,8 +1748,14 @@ class WaxEnvelopeController(
                 val header = session.headerInfo ?: WaxEnvelopeCrypto.readWye1Header(session.sourceFile).also {
                     session.headerInfo = it
                 }
-                val nowMono = monotonicNowMs()
-                val remainingCooldown = session.unlockBlockedUntilMonoMs - nowMono
+                val throttleFp = session.throttleFingerprint
+                    ?: WaxPassphraseThrottleStore.computeHeaderFingerprint(header)
+                val currentBoot = WaxPassphraseThrottleStore.readBootCountReflectively(activity)
+                val remainingCooldown = WaxPassphraseThrottleStore.checkCooldownRemainingMs(
+                    filesDir = appContext.filesDir,
+                    fingerprint = throttleFp,
+                    currentBootCount = currentBoot,
+                )
                 if (remainingCooldown > 0L) {
                     val cooldownPayload = buildInspectPayload(
                         status = "needs_passphrase",
@@ -1753,8 +1773,7 @@ class WaxEnvelopeController(
                 }
 
                 val key = WaxEnvelopeCrypto.verifyPassphraseFast(header, passphrase)
-                session.failedUnlockAttempts = 0
-                session.unlockBlockedUntilMonoMs = 0L
+                WaxPassphraseThrottleStore.clearOnSuccess(appContext.filesDir, throttleFp)
 
                 session.sessionDir.mkdirs()
                 val usable = session.sessionDir.usableSpace
@@ -1833,18 +1852,18 @@ class WaxEnvelopeController(
                 )
             } catch (error: WaxEnvelopeCrypto.EnvelopeException) {
                 if (error.errorCode == WaxEnvelopeCrypto.ERR_WRONG_PASSPHRASE) {
-                    session.failedUnlockAttempts++
-                    val penaltySteps = (session.failedUnlockAttempts - FREE_UNLOCK_ATTEMPTS).coerceAtLeast(0)
-                    val cooldownMs = if (penaltySteps <= 0) {
-                        0L
-                    } else {
-                        val shift = (penaltySteps - 1).coerceAtMost(8)
-                        minOf(MAX_UNLOCK_COOLDOWN_MS, 2_000L shl shift)
-                    }
-                    if (cooldownMs > 0L) {
-                        session.unlockBlockedUntilMonoMs = monotonicNowMs() + cooldownMs
-                    }
                     val header = session.headerInfo
+                    val throttleFp = session.throttleFingerprint
+                        ?: header?.let { WaxPassphraseThrottleStore.computeHeaderFingerprint(it) }
+                    val cooldownMs = if (throttleFp != null) {
+                        WaxPassphraseThrottleStore.recordFailure(
+                            filesDir = appContext.filesDir,
+                            fingerprint = throttleFp,
+                            currentBootCount = WaxPassphraseThrottleStore.readBootCountReflectively(activity),
+                        )
+                    } else {
+                        0L
+                    }
                     val resp = buildInspectPayload(
                         status = "needs_passphrase",
                         sessionId = sessionId,
@@ -3231,5 +3250,598 @@ class WaxEnvelopeController(
                 }
             }
         }
+    }
+}
+
+/**
+ * R1-S-17: 加密火漆信封（WYE1）错口令防爆破持久化冷却存储（按加密文件头盐/指纹索引）：
+ * - 以 `sha256("wax_throttle_v1|" || salt || baseNonce || keyCheckCiphertext)` 绑定具体加密火漆文件，
+ *   重选同一文件、取消会话或重启应用均无法清零冷却计数器；
+ * - 磁盘状态文件受 HMAC-SHA256 完整性校验保护（AndroidKeyStore 优先，JVM 单测/降级走私有 32B 随机种子），
+ *   检测到篡改立即 Fail-Closed 施加惩罚冷却；
+ * - 结合单调时钟 `elapsedRealtimeMs` 与 `bootCount` 双锚点，阻断系统挂钟回拨绕过冷却。
+ */
+internal object WaxPassphraseThrottleStore {
+    private const val FILE_NAME = ".withyou_wax_passphrase_throttle_v1.dat"
+    private const val SEED_FILE_NAME = ".withyou_wax_throttle_seed.bin"
+    private const val HEADER_V1_LEGACY = "V1"
+    private const val HEADER_V1_KS = "V1|ks"
+    private const val HEADER_V1_FB = "V1|fb"
+    private const val KEYSTORE_PROVIDER = "AndroidKeyStore"
+    private const val KEYSTORE_ALIAS = "withyou_wax_throttle_hmac_v1"
+    private const val HMAC_ALG = "HmacSHA256"
+    private const val MAX_ENTRIES = 64
+    private const val FREE_ATTEMPTS = 3
+    private const val MAX_COOLDOWN_MS = 300_000L
+    private const val TAMPER_PENALTY_COOLDOWN_MS = 10_000L
+    private const val CLOCK_ROLLBACK_GRACE_MS = 5_000L
+    private val HEX_64_REGEX = Regex("^[0-9a-f]{64}$")
+    private val HEX_CHARS = "0123456789abcdef".toCharArray()
+
+    internal enum class KeystoreLookupStatus {
+        AVAILABLE,
+        KEY_MISSING,
+        TRANSIENT_UNAVAILABLE,
+    }
+
+    internal data class KeystoreKeyLookup(
+        val status: KeystoreLookupStatus,
+        val key: SecretKey?,
+    )
+
+    @Volatile
+    internal var keystoreLookupHookForTests: ((createIfMissing: Boolean) -> KeystoreKeyLookup)? = null
+
+    data class ThrottleEntry(
+        val fingerprint: String,
+        val consecutiveFailures: Int,
+        val lockoutUntilWallMs: Long,
+        val lastAttemptWallMs: Long,
+        val monoDeadlineMs: Long,
+        val bootCount: Int,
+        val cooldownDurationMs: Long,
+    )
+
+    private val lock = Any()
+    private val inMemoryCache = LinkedHashMap<String, ThrottleEntry>(16, 0.75f, true)
+    private val secureRandom = SecureRandom()
+
+    fun computeHeaderFingerprint(header: WaxEnvelopeCrypto.EnvelopeHeaderInfo): String {
+        val md = MessageDigest.getInstance("SHA-256")
+        md.update("wax_throttle_v1|".toByteArray(StandardCharsets.UTF_8))
+        md.update(header.salt)
+        md.update('|'.code.toByte())
+        md.update(header.baseNonce)
+        md.update('|'.code.toByte())
+        md.update(header.keyCheckCiphertext)
+        return bytesToLowerHex(md.digest())
+    }
+
+    fun checkCooldownRemainingMs(
+        filesDir: File,
+        fingerprint: String,
+        nowWallMs: Long = System.currentTimeMillis(),
+        nowMonoMs: Long = readMonotonicNowMs(),
+        currentBootCount: Int = -1,
+    ): Long {
+        val fp = normalizeFingerprintOrNull(fingerprint) ?: return 0L
+        synchronized(lock) {
+            val loaded = loadVerifiedEntriesLocked(filesDir)
+            if (loaded.keystoreTransientUnavailable) {
+                val mem = inMemoryCache[fp]
+                val memRem = if (mem != null) {
+                    computeEffectiveRemainingMs(mem, nowWallMs, nowMonoMs, currentBootCount)
+                } else {
+                    0L
+                }
+                val diskEntry = loaded.entries[fp]
+                val diskRem = if (diskEntry != null) {
+                    computeEffectiveRemainingMs(diskEntry, nowWallMs, nowMonoMs, currentBootCount)
+                } else {
+                    0L
+                }
+                return maxOf(memRem, diskRem)
+            }
+            if (loaded.tampered) {
+                val mem = inMemoryCache[fp]
+                val memRem = if (mem != null) {
+                    computeEffectiveRemainingMs(mem, nowWallMs, nowMonoMs, currentBootCount)
+                } else {
+                    0L
+                }
+                val penaltyMs = maxOf(memRem, TAMPER_PENALTY_COOLDOWN_MS).coerceAtMost(MAX_COOLDOWN_MS)
+                val healedFailures = maxOf(mem?.consecutiveFailures ?: 0, FREE_ATTEMPTS)
+                val penaltyEntry = ThrottleEntry(
+                    fingerprint = fp,
+                    consecutiveFailures = healedFailures,
+                    lockoutUntilWallMs = nowWallMs + penaltyMs,
+                    lastAttemptWallMs = nowWallMs,
+                    monoDeadlineMs = nowMonoMs + penaltyMs,
+                    bootCount = currentBootCount,
+                    cooldownDurationMs = penaltyMs,
+                )
+                val healed = LinkedHashMap(inMemoryCache)
+                healed.remove(fp)
+                healed[fp] = penaltyEntry
+                trimToMax(healed)
+                inMemoryCache.clear()
+                inMemoryCache.putAll(healed)
+                persistEntriesLocked(filesDir, healed)
+                return penaltyMs
+            }
+            val merged = mergeEntriesLocked(loaded.entries)
+            val entry = merged[fp] ?: return 0L
+            return computeEffectiveRemainingMs(entry, nowWallMs, nowMonoMs, currentBootCount)
+        }
+    }
+
+    fun recordFailure(
+        filesDir: File,
+        fingerprint: String,
+        nowWallMs: Long = System.currentTimeMillis(),
+        nowMonoMs: Long = readMonotonicNowMs(),
+        currentBootCount: Int = -1,
+    ): Long {
+        val fp = normalizeFingerprintOrNull(fingerprint) ?: return 0L
+        synchronized(lock) {
+            val loaded = loadVerifiedEntriesLocked(filesDir)
+            val merged = if (loaded.tampered) {
+                LinkedHashMap(inMemoryCache)
+            } else {
+                mergeEntriesLocked(loaded.entries)
+            }
+            val prev = merged[fp]
+            val nextFailures = ((prev?.consecutiveFailures ?: if (loaded.tampered) FREE_ATTEMPTS else 0) + 1)
+                .coerceAtMost(1000)
+            val penaltySteps = (nextFailures - FREE_ATTEMPTS).coerceAtLeast(0)
+            val cooldownMs = if (penaltySteps <= 0) {
+                0L
+            } else {
+                val shift = (penaltySteps - 1).coerceAtMost(8)
+                minOf(MAX_COOLDOWN_MS, 2_000L shl shift)
+            }
+            val entry = ThrottleEntry(
+                fingerprint = fp,
+                consecutiveFailures = nextFailures,
+                lockoutUntilWallMs = if (cooldownMs > 0L) nowWallMs + cooldownMs else 0L,
+                lastAttemptWallMs = nowWallMs,
+                monoDeadlineMs = if (cooldownMs > 0L) nowMonoMs + cooldownMs else 0L,
+                bootCount = currentBootCount,
+                cooldownDurationMs = cooldownMs,
+            )
+            merged.remove(fp)
+            merged[fp] = entry
+            trimToMax(merged)
+            inMemoryCache.clear()
+            inMemoryCache.putAll(merged)
+            persistEntriesLocked(filesDir, merged)
+            return cooldownMs
+        }
+    }
+
+    fun clearOnSuccess(filesDir: File, fingerprint: String) {
+        val fp = normalizeFingerprintOrNull(fingerprint) ?: return
+        synchronized(lock) {
+            val loaded = loadVerifiedEntriesLocked(filesDir)
+            val merged = if (loaded.tampered) LinkedHashMap(inMemoryCache) else mergeEntriesLocked(loaded.entries)
+            val removed = merged.remove(fp) != null
+            inMemoryCache.remove(fp)
+            if (removed || loaded.tampered) {
+                persistEntriesLocked(filesDir, merged)
+            }
+        }
+    }
+
+    internal fun clearInMemoryForTestsOnly() {
+        synchronized(lock) {
+            inMemoryCache.clear()
+        }
+    }
+
+    internal fun readMonotonicNowMs(): Long {
+        return try {
+            val cls = Class.forName("android.os.SystemClock")
+            val m = cls.getMethod("elapsedRealtime")
+            val v = m.invoke(null) as? Long
+            if (v != null && v > 0L) v else System.nanoTime() / 1_000_000L
+        } catch (_: Throwable) {
+            System.nanoTime() / 1_000_000L
+        }
+    }
+
+    internal fun readBootCountReflectively(activity: Activity): Int {
+        return try {
+            val resolverCls = Class.forName("android.content.ContentResolver")
+            val globalCls = Class.forName("android.provider.Settings\$Global")
+            val getIntMethod = globalCls.getMethod(
+                "getInt",
+                resolverCls,
+                String::class.java,
+                Int::class.javaPrimitiveType,
+            )
+            val res = getIntMethod.invoke(null, activity.contentResolver, "boot_count", -1) as? Int
+            res ?: -1
+        } catch (_: Throwable) {
+            -1
+        }
+    }
+
+    internal fun computeEffectiveRemainingMs(
+        entry: ThrottleEntry,
+        nowWallMs: Long,
+        nowMonoMs: Long,
+        currentBootCount: Int,
+    ): Long {
+        if (entry.cooldownDurationMs <= 0L) return 0L
+        val wallRemaining = (entry.lockoutUntilWallMs - nowWallMs).coerceIn(0L, MAX_COOLDOWN_MS)
+        val wallRolledBack = entry.lastAttemptWallMs > 0L &&
+            (nowWallMs + CLOCK_ROLLBACK_GRACE_MS < entry.lastAttemptWallMs)
+        val sameBootKnown = entry.bootCount >= 0 && currentBootCount >= 0 && entry.bootCount == currentBootCount
+        val rebooted = entry.bootCount >= 0 && currentBootCount >= 0 && entry.bootCount != currentBootCount
+        val monoRemaining = when {
+            rebooted -> 0L
+            sameBootKnown && entry.monoDeadlineMs > 0L ->
+                (entry.monoDeadlineMs - nowMonoMs).coerceIn(0L, MAX_COOLDOWN_MS)
+            entry.bootCount < 0 && currentBootCount < 0 && entry.monoDeadlineMs > 0L -> {
+                val delta = entry.monoDeadlineMs - nowMonoMs
+                if (delta in 1L..(MAX_COOLDOWN_MS + 60_000L)) delta.coerceAtMost(MAX_COOLDOWN_MS) else 0L
+            }
+            else -> 0L
+        }
+        return when {
+            wallRolledBack -> maxOf(monoRemaining, entry.cooldownDurationMs.coerceAtMost(MAX_COOLDOWN_MS))
+            sameBootKnown -> maxOf(monoRemaining, wallRemaining)
+            else -> maxOf(monoRemaining, wallRemaining)
+        }
+    }
+
+    private data class LoadOutcome(
+        val entries: LinkedHashMap<String, ThrottleEntry>,
+        val tampered: Boolean,
+        val keystoreTransientUnavailable: Boolean = false,
+    )
+
+    private fun normalizeFingerprintOrNull(raw: String?): String? {
+        val clean = raw?.trim()?.lowercase(Locale.US).orEmpty()
+        return if (clean.length == 64 && HEX_64_REGEX.matches(clean)) clean else null
+    }
+
+    private fun mergeEntriesLocked(disk: LinkedHashMap<String, ThrottleEntry>): LinkedHashMap<String, ThrottleEntry> {
+        val merged = LinkedHashMap<String, ThrottleEntry>(disk)
+        for ((fp, memEntry) in inMemoryCache) {
+            val diskEntry = merged[fp]
+            if (diskEntry == null ||
+                memEntry.consecutiveFailures > diskEntry.consecutiveFailures ||
+                memEntry.lockoutUntilWallMs > diskEntry.lockoutUntilWallMs ||
+                memEntry.monoDeadlineMs > diskEntry.monoDeadlineMs
+            ) {
+                merged[fp] = memEntry
+            }
+        }
+        trimToMax(merged)
+        inMemoryCache.clear()
+        inMemoryCache.putAll(merged)
+        return merged
+    }
+
+    private fun trimToMax(map: LinkedHashMap<String, ThrottleEntry>) {
+        while (map.size > MAX_ENTRIES) {
+            val eldest = map.entries.minByOrNull { it.value.lastAttemptWallMs }?.key ?: break
+            map.remove(eldest)
+        }
+    }
+
+    private fun canonicalizeEntries(
+        entries: Map<String, ThrottleEntry>,
+        headerTag: String,
+    ): String {
+        val sb = StringBuilder(256)
+        sb.append(headerTag).append('\n')
+        for (fp in entries.keys.sorted()) {
+            val e = entries[fp] ?: continue
+            sb.append(e.fingerprint).append('|')
+                .append(e.consecutiveFailures).append('|')
+                .append(e.lockoutUntilWallMs).append('|')
+                .append(e.lastAttemptWallMs).append('|')
+                .append(e.monoDeadlineMs).append('|')
+                .append(e.bootCount).append('|')
+                .append(e.cooldownDurationMs).append('\n')
+        }
+        return sb.toString()
+    }
+
+    private fun loadVerifiedEntriesLocked(filesDir: File): LoadOutcome {
+        val file = File(filesDir, FILE_NAME)
+        if (!file.isFile) {
+            return LoadOutcome(LinkedHashMap(), tampered = false)
+        }
+        return try {
+            val text = file.readText(StandardCharsets.UTF_8)
+            val lines = text.split('\n').map { it.trimEnd('\r') }.filter { it.isNotEmpty() }
+            if (lines.size < 2 || !lines.last().startsWith("MAC|")) {
+                return LoadOutcome(LinkedHashMap(), tampered = true)
+            }
+            val headerTag = lines.first()
+            if (headerTag != HEADER_V1_KS && headerTag != HEADER_V1_FB && headerTag != HEADER_V1_LEGACY) {
+                return LoadOutcome(LinkedHashMap(), tampered = true)
+            }
+            val actualMac = lines.last().removePrefix("MAC|").trim().lowercase(Locale.US)
+            if (!HEX_64_REGEX.matches(actualMac)) {
+                return LoadOutcome(LinkedHashMap(), tampered = true)
+            }
+            val parsed = LinkedHashMap<String, ThrottleEntry>()
+            for (i in 1 until lines.size - 1) {
+                val parts = lines[i].split('|')
+                if (parts.size != 7) return LoadOutcome(LinkedHashMap(), tampered = true)
+                val fp = normalizeFingerprintOrNull(parts[0]) ?: return LoadOutcome(LinkedHashMap(), tampered = true)
+                val failures = parts[1].toIntOrNull() ?: return LoadOutcome(LinkedHashMap(), tampered = true)
+                val lockoutUntil = parts[2].toLongOrNull() ?: return LoadOutcome(LinkedHashMap(), tampered = true)
+                val lastAttempt = parts[3].toLongOrNull() ?: return LoadOutcome(LinkedHashMap(), tampered = true)
+                val monoDeadline = parts[4].toLongOrNull() ?: return LoadOutcome(LinkedHashMap(), tampered = true)
+                val bootCount = parts[5].toIntOrNull() ?: return LoadOutcome(LinkedHashMap(), tampered = true)
+                val cooldownDur = parts[6].toLongOrNull() ?: return LoadOutcome(LinkedHashMap(), tampered = true)
+                if (failures < 0 || cooldownDur < 0L) return LoadOutcome(LinkedHashMap(), tampered = true)
+                parsed[fp] = ThrottleEntry(
+                    fingerprint = fp,
+                    consecutiveFailures = failures,
+                    lockoutUntilWallMs = lockoutUntil,
+                    lastAttemptWallMs = lastAttempt,
+                    monoDeadlineMs = monoDeadline,
+                    bootCount = bootCount,
+                    cooldownDurationMs = cooldownDur,
+                )
+            }
+            val payloadBytes = canonicalizeEntries(parsed, headerTag).toByteArray(StandardCharsets.UTF_8)
+            val actualMacBytes = actualMac.toByteArray(StandardCharsets.US_ASCII)
+            when (headerTag) {
+                HEADER_V1_KS -> {
+                    val lookup = lookupKeystoreHmacKey(createIfMissing = false)
+                    when (lookup.status) {
+                        KeystoreLookupStatus.TRANSIENT_UNAVAILABLE ->
+                            LoadOutcome(parsed, tampered = false, keystoreTransientUnavailable = true)
+                        KeystoreLookupStatus.KEY_MISSING ->
+                            LoadOutcome(LinkedHashMap(), tampered = true)
+                        KeystoreLookupStatus.AVAILABLE -> {
+                            val key = lookup.key ?: return LoadOutcome(LinkedHashMap(), tampered = true)
+                            val expectedMac = computeHmacWithKeyOrNull(key, payloadBytes)
+                                ?: return LoadOutcome(parsed, tampered = false, keystoreTransientUnavailable = true)
+                            if (MessageDigest.isEqual(expectedMac.toByteArray(StandardCharsets.US_ASCII), actualMacBytes)) {
+                                LoadOutcome(parsed, tampered = false)
+                            } else {
+                                LoadOutcome(LinkedHashMap(), tampered = true)
+                            }
+                        }
+                    }
+                }
+                HEADER_V1_FB -> {
+                    val expectedMac = computeHmacWithFallbackSeedOrNull(filesDir, payloadBytes, createIfMissing = false)
+                        ?: return LoadOutcome(LinkedHashMap(), tampered = true)
+                    if (MessageDigest.isEqual(expectedMac.toByteArray(StandardCharsets.US_ASCII), actualMacBytes)) {
+                        LoadOutcome(parsed, tampered = false)
+                    } else {
+                        LoadOutcome(LinkedHashMap(), tampered = true)
+                    }
+                }
+                else -> {
+                    val lookup = lookupKeystoreHmacKey(createIfMissing = false)
+                    var ksTransient = false
+                    if (lookup.status == KeystoreLookupStatus.AVAILABLE && lookup.key != null) {
+                        val expectedKs = computeHmacWithKeyOrNull(lookup.key, payloadBytes)
+                        if (expectedKs == null) {
+                            ksTransient = true
+                        } else if (MessageDigest.isEqual(expectedKs.toByteArray(StandardCharsets.US_ASCII), actualMacBytes)) {
+                            return LoadOutcome(parsed, tampered = false)
+                        }
+                    } else if (lookup.status == KeystoreLookupStatus.TRANSIENT_UNAVAILABLE) {
+                        ksTransient = true
+                    }
+                    val expectedFb = computeHmacWithFallbackSeedOrNull(filesDir, payloadBytes, createIfMissing = false)
+                    if (expectedFb != null &&
+                        MessageDigest.isEqual(expectedFb.toByteArray(StandardCharsets.US_ASCII), actualMacBytes)
+                    ) {
+                        LoadOutcome(parsed, tampered = false)
+                    } else if (ksTransient) {
+                        LoadOutcome(parsed, tampered = false, keystoreTransientUnavailable = true)
+                    } else {
+                        LoadOutcome(LinkedHashMap(), tampered = true)
+                    }
+                }
+            }
+        } catch (_: Throwable) {
+            LoadOutcome(LinkedHashMap(), tampered = true)
+        }
+    }
+
+    private fun persistEntriesLocked(filesDir: File, entries: Map<String, ThrottleEntry>) {
+        try {
+            if (!filesDir.exists()) filesDir.mkdirs()
+            val signed = buildSignedPayloadLocked(filesDir, entries) ?: return
+            val fullPayload = signed.toByteArray(StandardCharsets.UTF_8)
+            val target = File(filesDir, FILE_NAME)
+            val tmp = File(filesDir, "$FILE_NAME.${UUID.randomUUID()}.tmp")
+            FileOutputStream(tmp).use { fos ->
+                fos.write(fullPayload)
+                fos.flush()
+                try { fos.fd.sync() } catch (_: Throwable) {}
+            }
+            if (!tmp.renameTo(target)) {
+                if (target.exists()) target.delete()
+                if (!tmp.renameTo(target)) {
+                    FileOutputStream(target).use { fos ->
+                        fos.write(fullPayload)
+                        fos.flush()
+                        try { fos.fd.sync() } catch (_: Throwable) {}
+                    }
+                    tmp.delete()
+                }
+            }
+        } catch (_: Throwable) {
+        }
+    }
+
+    private fun buildSignedPayloadLocked(filesDir: File, entries: Map<String, ThrottleEntry>): String? {
+        val lookup = lookupKeystoreHmacKey(createIfMissing = true)
+        if (lookup.status == KeystoreLookupStatus.AVAILABLE && lookup.key != null) {
+            val canonicalKs = canonicalizeEntries(entries, HEADER_V1_KS)
+            val ksMac = computeHmacWithKeyOrNull(lookup.key, canonicalKs.toByteArray(StandardCharsets.UTF_8))
+            if (ksMac != null) {
+                return "${canonicalKs}MAC|$ksMac\n"
+            }
+        }
+        val canonicalFb = canonicalizeEntries(entries, HEADER_V1_FB)
+        val fbMac = computeHmacWithFallbackSeedOrNull(
+            filesDir,
+            canonicalFb.toByteArray(StandardCharsets.UTF_8),
+            createIfMissing = true,
+        ) ?: return null
+        return "${canonicalFb}MAC|$fbMac\n"
+    }
+
+    private fun computeHmacWithKeyOrNull(key: SecretKey, payload: ByteArray): String? {
+        return try {
+            val mac = Mac.getInstance(HMAC_ALG)
+            mac.init(key)
+            bytesToLowerHex(mac.doFinal(payload))
+        } catch (_: Throwable) {
+            null
+        }
+    }
+
+    private fun computeHmacWithFallbackSeedOrNull(
+        filesDir: File,
+        payload: ByteArray,
+        createIfMissing: Boolean,
+    ): String? {
+        val seed = if (createIfMissing) {
+            getOrCreateFallbackSeedBytes(filesDir)
+        } else {
+            readExistingFallbackSeedBytesOrNull(filesDir) ?: return null
+        }
+        return try {
+            val mac = Mac.getInstance(HMAC_ALG)
+            mac.init(SecretKeySpec(seed, HMAC_ALG))
+            bytesToLowerHex(mac.doFinal(payload))
+        } catch (_: Throwable) {
+            null
+        } finally {
+            Arrays.fill(seed, 0.toByte())
+        }
+    }
+
+    private fun lookupKeystoreHmacKey(createIfMissing: Boolean): KeystoreKeyLookup {
+        keystoreLookupHookForTests?.let { return it(createIfMissing) }
+        val ks = try {
+            KeyStore.getInstance(KEYSTORE_PROVIDER)
+        } catch (_: java.security.KeyStoreException) {
+            return KeystoreKeyLookup(KeystoreLookupStatus.KEY_MISSING, null)
+        } catch (_: Throwable) {
+            return KeystoreKeyLookup(KeystoreLookupStatus.TRANSIENT_UNAVAILABLE, null)
+        }
+        try {
+            ks.load(null)
+        } catch (_: Throwable) {
+            return KeystoreKeyLookup(KeystoreLookupStatus.TRANSIENT_UNAVAILABLE, null)
+        }
+        val hasAlias = try {
+            ks.containsAlias(KEYSTORE_ALIAS)
+        } catch (_: Throwable) {
+            return KeystoreKeyLookup(KeystoreLookupStatus.TRANSIENT_UNAVAILABLE, null)
+        }
+        if (hasAlias) {
+            return try {
+                val existing = ks.getKey(KEYSTORE_ALIAS, null) as? SecretKey
+                if (existing != null) {
+                    KeystoreKeyLookup(KeystoreLookupStatus.AVAILABLE, existing)
+                } else {
+                    KeystoreKeyLookup(KeystoreLookupStatus.KEY_MISSING, null)
+                }
+            } catch (_: java.security.UnrecoverableKeyException) {
+                KeystoreKeyLookup(KeystoreLookupStatus.KEY_MISSING, null)
+            } catch (_: Throwable) {
+                KeystoreKeyLookup(KeystoreLookupStatus.TRANSIENT_UNAVAILABLE, null)
+            }
+        }
+        if (!createIfMissing) {
+            return KeystoreKeyLookup(KeystoreLookupStatus.KEY_MISSING, null)
+        }
+        return try {
+            val specBuilderCls = Class.forName("android.security.keystore.KeyGenParameterSpec\$Builder")
+            val keyPropsCls = Class.forName("android.security.keystore.KeyProperties")
+            val purposeSign = keyPropsCls.getField("PURPOSE_SIGN").getInt(null)
+            val purposeVerify = keyPropsCls.getField("PURPOSE_VERIFY").getInt(null)
+            val digestSha256 = keyPropsCls.getField("DIGEST_SHA256").get(null) as String
+            val builder = specBuilderCls.getConstructor(String::class.java, Int::class.javaPrimitiveType)
+                .newInstance(KEYSTORE_ALIAS, purposeSign or purposeVerify)
+            specBuilderCls.getMethod("setDigests", Array<String>::class.java)
+                .invoke(builder, arrayOf(digestSha256) as Any)
+            val spec = specBuilderCls.getMethod("build").invoke(builder) as java.security.spec.AlgorithmParameterSpec
+            val keyGen = KeyGenerator.getInstance(HMAC_ALG, KEYSTORE_PROVIDER)
+            keyGen.init(spec)
+            val generated = keyGen.generateKey()
+            if (generated != null) {
+                KeystoreKeyLookup(KeystoreLookupStatus.AVAILABLE, generated)
+            } else {
+                KeystoreKeyLookup(KeystoreLookupStatus.TRANSIENT_UNAVAILABLE, null)
+            }
+        } catch (_: ClassNotFoundException) {
+            KeystoreKeyLookup(KeystoreLookupStatus.KEY_MISSING, null)
+        } catch (_: Throwable) {
+            KeystoreKeyLookup(KeystoreLookupStatus.TRANSIENT_UNAVAILABLE, null)
+        }
+    }
+
+    private fun readExistingFallbackSeedBytesOrNull(filesDir: File): ByteArray? {
+        val seedFile = File(filesDir, SEED_FILE_NAME)
+        if (!seedFile.isFile || seedFile.length() != 32L) return null
+        return try {
+            val existing = seedFile.readBytes()
+            if (existing.size == 32) existing else null
+        } catch (_: Throwable) {
+            null
+        }
+    }
+
+    private fun getOrCreateFallbackSeedBytes(filesDir: File): ByteArray {
+        val seedFile = File(filesDir, SEED_FILE_NAME)
+        if (seedFile.isFile && seedFile.length() == 32L) {
+            try {
+                val existing = seedFile.readBytes()
+                if (existing.size == 32) return existing
+            } catch (_: Throwable) {
+            }
+        }
+        val fresh = ByteArray(32).also { secureRandom.nextBytes(it) }
+        try {
+            if (!filesDir.exists()) filesDir.mkdirs()
+            val tmp = File(filesDir, "$SEED_FILE_NAME.${UUID.randomUUID()}.tmp")
+            FileOutputStream(tmp).use { fos ->
+                fos.write(fresh)
+                fos.flush()
+                try { fos.fd.sync() } catch (_: Throwable) {}
+            }
+            if (!tmp.renameTo(seedFile)) {
+                if (seedFile.exists()) seedFile.delete()
+                if (!tmp.renameTo(seedFile)) {
+                    FileOutputStream(seedFile).use { fos ->
+                        fos.write(fresh)
+                        fos.flush()
+                        try { fos.fd.sync() } catch (_: Throwable) {}
+                    }
+                    tmp.delete()
+                }
+            }
+        } catch (_: Throwable) {
+        }
+        return fresh
+    }
+
+    private fun bytesToLowerHex(bytes: ByteArray): String {
+        val out = CharArray(bytes.size * 2)
+        for (i in bytes.indices) {
+            val v = bytes[i].toInt() and 0xFF
+            out[i * 2] = HEX_CHARS[v ushr 4]
+            out[i * 2 + 1] = HEX_CHARS[v and 0x0F]
+        }
+        return String(out)
     }
 }

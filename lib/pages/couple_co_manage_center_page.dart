@@ -9,6 +9,7 @@ import '../services/haptics_service.dart';
 import '../services/sync/couple_library_bridge.dart';
 import '../services/sync/couple_space_store.dart';
 import '../services/sync/couple_sync_protocol.dart';
+import '../services/vault_store.dart';
 import '../theme/app_motion.dart';
 import '../theme/app_theme.dart';
 import '../theme/app_window_spec.dart';
@@ -51,12 +52,19 @@ Future<void> showExclusiveBindingBlockedDialog(
       ? space.spaceName.trim()
       : '我们的记忆空间';
 
+  final bool hasExplicitNonPairedException =
+      exception != null &&
+      exception.code != PairingExclusiveLockCode.alreadyPaired;
   final bool isAlreadyPaired =
-      code == PairingExclusiveLockCode.alreadyPaired || store.isPaired;
+      code == PairingExclusiveLockCode.alreadyPaired ||
+      (!hasExplicitNonPairedException && store.isPaired);
   final bool isPendingLocked =
       !isAlreadyPaired &&
       (code == PairingExclusiveLockCode.pairingPendingLocked ||
-          store.pairingState == CouplePairingState.pairingPending);
+          (!hasExplicitNonPairedException &&
+              store.pairingState == CouplePairingState.pairingPending));
+  final bool isDeviceLimitReached =
+      code == PairingExclusiveLockCode.deviceLimitReached;
 
   final String title = isAlreadyPaired
       ? '当前已处于双人绑定中'
@@ -68,7 +76,8 @@ Future<void> showExclusiveBindingBlockedDialog(
                 PairingExclusiveLockCode.challengeMismatch => '核验口令不匹配',
                 PairingExclusiveLockCode.spaceUnboundTombstone => '该空间已解绑停用',
                 PairingExclusiveLockCode.deviceAuthAlreadyUsed => '该设备授权码已使用',
-                PairingExclusiveLockCode.deviceLimitReached => '已达单成员设备上限',
+                PairingExclusiveLockCode.deviceLimitReached =>
+                  '本账号已绑定满 ${CoupleMember.maxDevicesPerMember} 台设备',
                 _ => '无法完成本次配对操作',
               });
 
@@ -76,14 +85,18 @@ Future<void> showExclusiveBindingBlockedDialog(
       ? '你当前已与「$partnerName」绑定在《$spaceName》双人空间。为守护双人空间的唯一与私密，在解除当前绑定前，无法再与其他人建立配对或加入其他空间。'
       : (isPendingLocked
             ? '你发起的《$spaceName》火漆邀请仍在有效期内。若想扫描加入他人的双人空间，请先取消当前待配对邀请。'
-            : (exception?.message ??
-                  '当前信物校验未通过，为守护双人空间私密性已自动拦截。'));
+            : (isDeviceLimitReached
+                  ? '本账号最多可绑定 ${CoupleMember.maxDevicesPerMember} 台设备。请先在下方「成员与设备」列表中移除一台不再使用的闲置设备，再重新添加新设备。'
+                  : (exception?.message ??
+                        '当前信物校验未通过，为守护双人空间私密性已自动拦截。')));
 
   final IconData iconData = isAlreadyPaired
       ? Icons.favorite_rounded
       : (isPendingLocked
             ? Icons.hourglass_top_rounded
-            : Icons.shield_outlined);
+            : (isDeviceLimitReached
+                  ? Icons.devices_other_rounded
+                  : Icons.shield_outlined));
 
   unawaited(HapticsService.instance.trigger(HapticCue.lightTap));
   await showDialog<void>(
@@ -242,6 +255,7 @@ class CoupleCoManageCenterPage extends StatefulWidget {
     this.nowMsProvider,
     this.themeListenable,
     this.themeResolver,
+    this.vaultStore,
   });
 
   final CoupleSpaceStore store;
@@ -264,6 +278,7 @@ class CoupleCoManageCenterPage extends StatefulWidget {
   final int Function()? nowMsProvider;
   final Listenable? themeListenable;
   final AdaptivePhotoTheme Function()? themeResolver;
+  final VaultStore? vaultStore;
 
   @override
   State<CoupleCoManageCenterPage> createState() =>
@@ -537,7 +552,7 @@ class _CoupleCoManageCenterPageState extends State<CoupleCoManageCenterPage> {
                             theme: sheetTheme,
                             icon: Icons.wifi_off_rounded,
                             text:
-                                '未配对态所有局域网、WebDAV 与中继通道均保持物理休眠，不发任何探测或心跳包。',
+                                '未配对状态下，所有同步通道均保持休眠，不会主动联网，也不发送任何后台连接请求。',
                           ),
                           const SizedBox(height: 10),
                           _ZeroNetworkBullet(
@@ -1462,6 +1477,7 @@ class _CoupleCoManageCenterPageState extends State<CoupleCoManageCenterPage> {
         theme: activeTheme,
         embedded: true,
         coupleLibraryBridge: bridge,
+        vaultStore: widget.vaultStore,
         onOpenSyncCenter: () => _selectTab(CoupleCoManageTab.sync),
         onOpenActivityFeed: () => _selectTab(CoupleCoManageTab.activity),
         onOpenMatchTriage: () => _selectTab(CoupleCoManageTab.triage),

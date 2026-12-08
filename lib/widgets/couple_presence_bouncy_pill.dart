@@ -1,3 +1,4 @@
+import 'dart:async';
 import 'dart:math' as math;
 
 import 'package:flutter/physics.dart';
@@ -14,12 +15,13 @@ import 'optical_surface_card.dart';
 import 'spring_pressable.dart';
 
 /// 成员莫兰迪柔色调色板（与双人空间火漆配对微色点一致，零外部图）。
+/// 全 5 色均经 Python WCAG 2.1 精确验算，配 `#FFFCF8` 白字对比度均 >= 4.84:1（AA 达标）。
 enum MemberMorandiColor {
-  clay('clay', '陶土棕', Color(0xFFA97B6C)),
-  rose('rose', '干枯玫瑰', Color(0xFFB87C87)),
-  sage('sage', '雾松青', Color(0xFF6B8575)),
-  sea('sea', '海盐蓝', Color(0xFF6B8498)),
-  amber('amber', '琥珀麦', Color(0xFFB89660));
+  clay('clay', '陶土棕', Color(0xFF8E5F50)),
+  rose('rose', '干枯玫瑰', Color(0xFF965A66)),
+  sage('sage', '雾松青', Color(0xFF557060)),
+  sea('sea', '海盐蓝', Color(0xFF536D82)),
+  amber('amber', '琥珀麦', Color(0xFF8A6B37));
 
   const MemberMorandiColor(this.id, this.label, this.color);
 
@@ -77,36 +79,46 @@ enum CouplePresencePresentationMode {
   inlineExpand,
 
   /// 手机横屏 / 矮视口：收起态紧凑单行胶囊（限宽 420dp 居中），点击通过 OverlayPortal
-  /// 向下浮出限宽 420dp、限高 220dp（内部可滚）的状态卡，绝不挤压下方相册墙。
+  /// 向下浮出限宽 420dp、按实测底边限高（内部可滚）的状态卡，绝不挤压下方相册墙。
   compactOverlayBelow,
 
   /// 平板横屏：嵌入 40dp 轻顶栏右侧槽位（收起态严格 <= 32dp），点击通过 OverlayPortal
-  /// 在右上角优雅向下浮出 maxWidth 360dp 的双人状态卡，点击外部透明屏障自动收拢。
+  /// 在右上角优雅向下浮出 maxWidth 360dp 的双人状态卡，点击外部屏障自动收拢。
   headerSlotPopover,
 }
 
 /// 双人灵动胶囊可控折叠控制器：
 /// - 供外层 `PopScope` 监听展开态并在系统返回键按下时优先收起双人状态浮卡；
+/// - 按 owner 身份精确解绑，杜绝 tear-off 实例不相等导致解绑失效；
 /// - 处于 build / 布局阶段的状态同步会自动延后至帧末通知，杜绝 build 期 `setState`。
 class CouplePresencePillController extends ChangeNotifier {
   bool _isExpanded = false;
   bool _disposed = false;
+  Object? _owner;
   VoidCallback? _collapseCallback;
 
   bool get isExpanded => _isExpanded;
 
   /// 请求收起当前展开的双人状态卡片。
   void collapse() {
+    if (_disposed) return;
     _collapseCallback?.call();
   }
 
-  void _attach(VoidCallback onCollapse, {required bool expanded}) {
+  void _attach(
+    Object owner,
+    VoidCallback onCollapse, {
+    required bool expanded,
+  }) {
+    if (_disposed) return;
+    _owner = owner;
     _collapseCallback = onCollapse;
     _setExpanded(expanded);
   }
 
-  void _detach(VoidCallback onCollapse) {
-    if (!identical(_collapseCallback, onCollapse)) return;
+  void _detach(Object owner) {
+    if (!identical(_owner, owner)) return;
+    _owner = null;
     _collapseCallback = null;
     _setExpanded(false);
   }
@@ -130,6 +142,7 @@ class CouplePresencePillController extends ChangeNotifier {
   @override
   void dispose() {
     _disposed = true;
+    _owner = null;
     _collapseCallback = null;
     super.dispose();
   }
@@ -154,12 +167,28 @@ class _ClampedOpacityAnimation extends Animation<double>
   }
 }
 
-/// V11.3 双人灵动弹性在线与动态胶囊：
-/// - 单人未配对态严格返回 `SizedBox.shrink()`（0px 零侵入）；
-/// - 100% 绑定 `CoupleSpaceStore` 真实成员、设备、在线态、同屏共看、最新动态与同步通道；
-/// - 亮色主题呈高定「暖炭深墨悬浮岛」，暗色主题呈抬升一层微亮暖/冷灰浮岛，零实时高斯模糊滤镜；
+/// 将单次脉冲动画映射为 `[0.0, 0.45]` 透明度：静止态（0.0 / 1.0）严格为 0.0，避免残留常驻光晕。
+class _PulseHaloOpacityAnimation extends Animation<double>
+    with AnimationWithParentMixin<double> {
+  _PulseHaloOpacityAnimation(this.parent);
+
+  @override
+  final Animation<double> parent;
+
+  @override
+  double get value {
+    final double p = parent.value;
+    if (p <= 0.001 || p >= 0.999) return 0.0;
+    return (1.0 - p) * 0.45;
+  }
+}
+
+/// V11.3~V11.7 双人灵动弹性在线与动态胶囊：
+/// - 单人未配对态由外层轻量守卫直接返回 `SizedBox.shrink()`（0px 零侵入、0 Ticker / 0 AnimationController）；
+/// - 100% 绑定 `CoupleSpaceStore` 真实成员、设备、实时在线态、同屏共看、最新动态与同步通道；
+/// - 亮暗全主题统一消费 `glassFillElevated` 柔光浮卡体系，零实时高斯模糊滤镜；
 /// - 完整覆盖手机竖屏、手机横屏、平板竖屏、平板横屏 4 种响应式落位。
-class CouplePresenceBouncyPill extends StatefulWidget {
+class CouplePresenceBouncyPill extends StatelessWidget {
   const CouplePresenceBouncyPill({
     super.key,
     required this.theme,
@@ -192,18 +221,138 @@ class CouplePresenceBouncyPill extends StatefulWidget {
   final VoidCallback? onOpenCoupleSpace;
 
   @override
-  State<CouplePresenceBouncyPill> createState() =>
-      _CouplePresenceBouncyPillState();
+  Widget build(BuildContext context) {
+    final CoupleSpaceStore? store = coupleSpaceStore;
+    if (store == null) {
+      return const SizedBox.shrink();
+    }
+    return _PairedPresenceGuard(
+      store: store,
+      theme: theme,
+      mode: mode,
+      controller: controller,
+      albumTitleResolver: albumTitleResolver,
+      onCoViewTap: onCoViewTap,
+      onOpenActivityFeed: onOpenActivityFeed,
+      onOpenCoupleSpace: onOpenCoupleSpace,
+    );
+  }
 }
 
-class _CouplePresenceBouncyPillState extends State<CouplePresenceBouncyPill>
-    with TickerProviderStateMixin {
+/// 外层轻量配对守卫：仅监听 `store.isPaired` 布尔切换，单人态绝不分配任何 Ticker / AnimationController，
+/// 且配对态心跳刷新不会引起外层冗余重建。
+class _PairedPresenceGuard extends StatefulWidget {
+  const _PairedPresenceGuard({
+    required this.store,
+    required this.theme,
+    required this.mode,
+    required this.controller,
+    required this.albumTitleResolver,
+    required this.onCoViewTap,
+    required this.onOpenActivityFeed,
+    required this.onOpenCoupleSpace,
+  });
+
+  final CoupleSpaceStore store;
+  final AdaptivePhotoTheme theme;
+  final CouplePresencePresentationMode mode;
+  final CouplePresencePillController? controller;
+  final String? Function(String albumId)? albumTitleResolver;
+  final VoidCallback? onCoViewTap;
+  final VoidCallback? onOpenActivityFeed;
+  final VoidCallback? onOpenCoupleSpace;
+
+  @override
+  State<_PairedPresenceGuard> createState() => _PairedPresenceGuardState();
+}
+
+class _PairedPresenceGuardState extends State<_PairedPresenceGuard> {
+  late bool _isPaired;
+
+  @override
+  void initState() {
+    super.initState();
+    _isPaired = widget.store.isPaired;
+    widget.store.addListener(_onStoreChanged);
+  }
+
+  @override
+  void didUpdateWidget(covariant _PairedPresenceGuard oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    if (!identical(oldWidget.store, widget.store)) {
+      oldWidget.store.removeListener(_onStoreChanged);
+      widget.store.addListener(_onStoreChanged);
+      _isPaired = widget.store.isPaired;
+    }
+  }
+
+  @override
+  void dispose() {
+    widget.store.removeListener(_onStoreChanged);
+    super.dispose();
+  }
+
+  void _onStoreChanged() {
+    if (!mounted) return;
+    final bool nextPaired = widget.store.isPaired;
+    if (nextPaired != _isPaired) {
+      setState(() => _isPaired = nextPaired);
+    }
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    if (!_isPaired) {
+      return const SizedBox.shrink();
+    }
+    return _PairedPresenceBouncyPill(
+      theme: widget.theme,
+      coupleSpaceStore: widget.store,
+      mode: widget.mode,
+      controller: widget.controller,
+      albumTitleResolver: widget.albumTitleResolver,
+      onCoViewTap: widget.onCoViewTap,
+      onOpenActivityFeed: widget.onOpenActivityFeed,
+      onOpenCoupleSpace: widget.onOpenCoupleSpace,
+    );
+  }
+}
+
+class _PairedPresenceBouncyPill extends StatefulWidget {
+  const _PairedPresenceBouncyPill({
+    required this.theme,
+    required this.coupleSpaceStore,
+    required this.mode,
+    required this.controller,
+    required this.albumTitleResolver,
+    required this.onCoViewTap,
+    required this.onOpenActivityFeed,
+    required this.onOpenCoupleSpace,
+  });
+
+  final AdaptivePhotoTheme theme;
+  final CoupleSpaceStore coupleSpaceStore;
+  final CouplePresencePresentationMode mode;
+  final CouplePresencePillController? controller;
+  final String? Function(String albumId)? albumTitleResolver;
+  final VoidCallback? onCoViewTap;
+  final VoidCallback? onOpenActivityFeed;
+  final VoidCallback? onOpenCoupleSpace;
+
+  @override
+  State<_PairedPresenceBouncyPill> createState() =>
+      _PairedPresenceBouncyPillState();
+}
+
+class _PairedPresenceBouncyPillState extends State<_PairedPresenceBouncyPill>
+    with TickerProviderStateMixin, WidgetsBindingObserver {
   // 临界阻尼弹簧（2 * sqrt(360) ≈ 37.95），顺滑干脆且消除 .clamp(0, 1) 尾段过冲空转。
   static const SpringDescription _expandSpring = SpringDescription(
     mass: 1.0,
     stiffness: 360.0,
     damping: 38.0,
   );
+  static const Duration _actionDebounceWindow = Duration(milliseconds: 350);
 
   final GlobalKey _triggerKey = GlobalKey(
     debugLabel: 'couple_presence_pill_trigger',
@@ -214,9 +363,17 @@ class _CouplePresenceBouncyPillState extends State<CouplePresenceBouncyPill>
   late final AnimationController _pulseCtrl;
   late final Animation<double> _inlineFadeAnim;
   late final Animation<double> _popoverFadeAnim;
+  late final Animation<double> _pulseScaleAnim;
+  late final Animation<double> _pulseOpacityAnim;
 
+  late _PresenceSnapshot _snapshot;
   bool _expanded = false;
   bool _lastPartnerOnline = false;
+  bool _reduceMotion = false;
+  double? _cachedTriggerBottomY;
+  bool _actionCooldown = false;
+  Timer? _actionCooldownTimer;
+  String _lastCoViewKey = '';
 
   bool get _usesOverlay =>
       widget.mode != CouplePresencePresentationMode.inlineExpand;
@@ -224,6 +381,7 @@ class _CouplePresenceBouncyPillState extends State<CouplePresenceBouncyPill>
   @override
   void initState() {
     super.initState();
+    WidgetsBinding.instance.addObserver(this);
     _expandCtrl = AnimationController.unbounded(vsync: this, value: 0.0);
     _pulseCtrl = AnimationController(
       vsync: this,
@@ -232,59 +390,139 @@ class _CouplePresenceBouncyPillState extends State<CouplePresenceBouncyPill>
     );
     _inlineFadeAnim = _ClampedOpacityAnimation(_expandCtrl, start: 0.12);
     _popoverFadeAnim = _ClampedOpacityAnimation(_expandCtrl, start: 0.0);
-    widget.controller?._attach(_collapse, expanded: _expanded);
-    widget.coupleSpaceStore?.addListener(_onStoreChanged);
-    _lastPartnerOnline = _computePartnerOnline(widget.coupleSpaceStore);
+    _pulseScaleAnim = Tween<double>(begin: 1.0, end: 1.9).animate(_pulseCtrl);
+    _pulseOpacityAnim = _PulseHaloOpacityAnimation(_pulseCtrl);
+    _snapshot = _buildSnapshot(widget.coupleSpaceStore);
+    _lastPartnerOnline = _snapshot.partnerOnline;
+    _lastCoViewKey = _coViewSignature(widget.coupleSpaceStore.coViewState);
+    widget.controller?._attach(this, _collapse, expanded: _expanded);
+    widget.coupleSpaceStore.addListener(_onStoreChanged);
+  }
+
+  static String _coViewSignature(CoViewState? state) {
+    if (state == null) return '';
+    return '${state.sessionId}|${state.activeAlbumId}|${state.activePhotoId}|${state.leaderDeviceId}';
+  }
+
+  void _resetActionCooldown() {
+    _actionCooldownTimer?.cancel();
+    _actionCooldownTimer = null;
+    _actionCooldown = false;
   }
 
   @override
-  void didUpdateWidget(covariant CouplePresenceBouncyPill oldWidget) {
-    super.didUpdateWidget(oldWidget);
-    if (!identical(oldWidget.controller, widget.controller)) {
-      oldWidget.controller?._detach(_collapse);
-      widget.controller?._attach(_collapse, expanded: _expanded);
+  void didChangeDependencies() {
+    super.didChangeDependencies();
+    final bool nextReduce = AppMotion.reduceMotionOf(context);
+    if (nextReduce != _reduceMotion) {
+      _reduceMotion = nextReduce;
+      if (_reduceMotion) {
+        if (_pulseCtrl.isAnimating || _pulseCtrl.value != 0.0) {
+          _pulseCtrl.stop();
+          _pulseCtrl.value = 0.0;
+        }
+        if (_expandCtrl.isAnimating) {
+          _expandCtrl.stop();
+          _expandCtrl.value = _expanded ? 1.0 : 0.0;
+          if (!_expanded && _overlayCtrl.isShowing) {
+            _hideOverlaySafely();
+          }
+        }
+      }
     }
-    if (!identical(oldWidget.coupleSpaceStore, widget.coupleSpaceStore)) {
-      oldWidget.coupleSpaceStore?.removeListener(_onStoreChanged);
-      widget.coupleSpaceStore?.addListener(_onStoreChanged);
-      _lastPartnerOnline = _computePartnerOnline(widget.coupleSpaceStore);
-    }
-    final bool isPaired = widget.coupleSpaceStore?.isPaired == true;
-    if (!isPaired || oldWidget.mode != widget.mode) {
+    final bool tickerEnabled = TickerMode.valuesOf(context).enabled;
+    final bool routeCurrent = ModalRoute.of(context)?.isCurrent ?? true;
+    if ((!tickerEnabled || !routeCurrent) &&
+        (_expanded || _overlayCtrl.isShowing)) {
       _collapseImmediate(deferOverlayHide: true);
     }
   }
 
   @override
+  void didChangeAppLifecycleState(AppLifecycleState state) {
+    if (!mounted) return;
+    if (state != AppLifecycleState.resumed &&
+        (_expanded || _overlayCtrl.isShowing || _pulseCtrl.isAnimating)) {
+      _collapseImmediate(deferOverlayHide: false);
+    }
+  }
+
+  @override
+  void didUpdateWidget(covariant _PairedPresenceBouncyPill oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    if (!identical(oldWidget.controller, widget.controller)) {
+      oldWidget.controller?._detach(this);
+      widget.controller?._attach(this, _collapse, expanded: _expanded);
+    }
+    if (!identical(oldWidget.coupleSpaceStore, widget.coupleSpaceStore)) {
+      oldWidget.coupleSpaceStore.removeListener(_onStoreChanged);
+      widget.coupleSpaceStore.addListener(_onStoreChanged);
+    }
+    final bool isPaired = widget.coupleSpaceStore.isPaired;
+    if (!isPaired || oldWidget.mode != widget.mode) {
+      _collapseImmediate(deferOverlayHide: true);
+    }
+    _snapshot = _buildSnapshot(widget.coupleSpaceStore);
+    _lastPartnerOnline = _snapshot.partnerOnline;
+    final String nextCoViewKey = _coViewSignature(
+      widget.coupleSpaceStore.coViewState,
+    );
+    if (nextCoViewKey != _lastCoViewKey) {
+      _lastCoViewKey = nextCoViewKey;
+      _resetActionCooldown();
+    }
+  }
+
+  @override
   void dispose() {
-    widget.controller?._detach(_collapse);
-    widget.coupleSpaceStore?.removeListener(_onStoreChanged);
+    _resetActionCooldown();
+    WidgetsBinding.instance.removeObserver(this);
+    widget.controller?._detach(this);
+    widget.coupleSpaceStore.removeListener(_onStoreChanged);
     _expandCtrl.dispose();
     _pulseCtrl.dispose();
     super.dispose();
   }
 
-  bool _computePartnerOnline(CoupleSpaceStore? store) {
-    if (store == null || !store.isPaired) return false;
+  bool _computePartnerOnline(CoupleSpaceStore store) {
+    if (!store.isPaired) return false;
     return store.hasLiveConnectedPeer ||
         store.space.partner?.hasAnyOnlineDevice == true;
   }
 
   void _onStoreChanged() {
     if (!mounted) return;
-    final store = widget.coupleSpaceStore;
-    if (store == null || !store.isPaired) {
-      if (_expanded || _overlayCtrl.isShowing) {
-        _collapseImmediate(deferOverlayHide: true);
-      }
+    final CoupleSpaceStore store = widget.coupleSpaceStore;
+    final String nextCoViewKey = _coViewSignature(store.coViewState);
+    if (nextCoViewKey != _lastCoViewKey) {
+      _lastCoViewKey = nextCoViewKey;
+      _resetActionCooldown();
+    }
+    if (!store.isPaired) {
+      _collapseImmediate(deferOverlayHide: true);
       _lastPartnerOnline = false;
       return;
     }
-    final bool onlineNow = _computePartnerOnline(store);
-    if (onlineNow && !_lastPartnerOnline && !AppMotion.reduceMotionOf(context)) {
+    final _PresenceSnapshot nextSnap = _buildSnapshot(store);
+    final bool onlineNow = nextSnap.partnerOnline;
+    if (onlineNow && !_lastPartnerOnline && !_reduceMotion) {
       _pulseCtrl.forward(from: 0.0);
+    } else if (!onlineNow && (_pulseCtrl.isAnimating || _pulseCtrl.value != 0.0)) {
+      _pulseCtrl.stop();
+      _pulseCtrl.value = 0.0;
     }
     _lastPartnerOnline = onlineNow;
+    if (nextSnap != _snapshot) {
+      setState(() => _snapshot = nextSnap);
+    }
+  }
+
+  double? _measureTriggerBottomY() {
+    final RenderObject? ro = _triggerKey.currentContext?.findRenderObject();
+    if (ro is! RenderBox || !ro.hasSize || !ro.attached) return null;
+    final Offset bottom = ro.localToGlobal(Offset(0.0, ro.size.height));
+    if (!bottom.dy.isFinite) return null;
+    return bottom.dy;
   }
 
   void _toggleExpanded() {
@@ -297,8 +535,9 @@ class _CouplePresenceBouncyPillState extends State<CouplePresenceBouncyPill>
   }
 
   void _expand() {
-    if (_expanded) return;
-    final bool reduceMotion = AppMotion.reduceMotionOf(context);
+    if (!mounted || _expanded) return;
+    _cachedTriggerBottomY = _measureTriggerBottomY();
+    final bool reduceMotion = _reduceMotion;
     setState(() => _expanded = true);
     widget.controller?._setExpanded(true);
     if (_usesOverlay && !_overlayCtrl.isShowing) {
@@ -317,15 +556,12 @@ class _CouplePresenceBouncyPillState extends State<CouplePresenceBouncyPill>
   }
 
   void _collapse() {
+    if (!mounted) return;
     if (!_expanded && !_overlayCtrl.isShowing) return;
-    final bool reduceMotion = AppMotion.reduceMotionOf(context);
-    if (mounted) {
-      setState(() => _expanded = false);
-    } else {
-      _expanded = false;
-    }
+    final bool reduceMotion = _reduceMotion;
+    setState(() => _expanded = false);
     widget.controller?._setExpanded(false);
-    if (reduceMotion) {
+    if (reduceMotion || !TickerMode.valuesOf(context).enabled) {
       _expandCtrl.stop();
       _expandCtrl.value = 0.0;
       _hideOverlaySafely();
@@ -349,6 +585,8 @@ class _CouplePresenceBouncyPillState extends State<CouplePresenceBouncyPill>
     _expanded = false;
     _expandCtrl.stop();
     _expandCtrl.value = 0.0;
+    _pulseCtrl.stop();
+    _pulseCtrl.value = 0.0;
     widget.controller?._setExpanded(false);
     if (_overlayCtrl.isShowing) {
       if (deferOverlayHide) {
@@ -378,48 +616,60 @@ class _CouplePresenceBouncyPillState extends State<CouplePresenceBouncyPill>
     }
   }
 
-  void _runActionAndCollapse(VoidCallback? action) {
-    _collapse();
-    action?.call();
+  void _runActionAndCollapse(
+    VoidCallback? action, {
+    required bool requireExpanded,
+  }) {
+    if (!mounted || action == null) return;
+    if (requireExpanded && !_expanded) return;
+    if (_actionCooldown) return;
+    _actionCooldown = true;
+    _actionCooldownTimer?.cancel();
+    _actionCooldownTimer = Timer(_actionDebounceWindow, () {
+      _actionCooldown = false;
+      _actionCooldownTimer = null;
+    });
+    if (_usesOverlay) {
+      _collapseImmediate(deferOverlayHide: false);
+    } else if (_expanded) {
+      _collapse();
+    }
+    action.call();
   }
 
   @override
   Widget build(BuildContext context) {
-    final CoupleSpaceStore? store = widget.coupleSpaceStore;
-    if (store == null) {
+    if (!widget.coupleSpaceStore.isPaired) {
       return const SizedBox.shrink();
     }
-    return AnimatedBuilder(
-      animation: store,
-      builder: (context, _) {
-        if (!store.isPaired) {
-          return const SizedBox.shrink();
-        }
-        final _PresenceSnapshot snap = _buildSnapshot(store);
-        final _IslandPalette palette = _IslandPalette.fromTheme(widget.theme);
-        final AppWindowSpec windowSpec = AppWindowSpec.of(context);
+    final _PresenceSnapshot snap = _snapshot;
+    final _IslandPalette palette = _IslandPalette.fromTheme(widget.theme);
+    final AppWindowSpec windowSpec = AppWindowSpec.of(context);
 
-        return switch (widget.mode) {
-          CouplePresencePresentationMode.inlineExpand => _buildInlinePill(
-            context: context,
-            snap: snap,
-            palette: palette,
-            windowSpec: windowSpec,
-          ),
-          CouplePresencePresentationMode.compactOverlayBelow =>
-            _buildCompactOverlayTrigger(
-              context: context,
-              snap: snap,
-              palette: palette,
-            ),
-          CouplePresencePresentationMode.headerSlotPopover =>
-            _buildHeaderSlotTrigger(
-              context: context,
-              snap: snap,
-              palette: palette,
-            ),
-        };
-      },
+    final Widget body = switch (widget.mode) {
+      CouplePresencePresentationMode.inlineExpand => _buildInlinePill(
+        context: context,
+        snap: snap,
+        palette: palette,
+        windowSpec: windowSpec,
+      ),
+      CouplePresencePresentationMode.compactOverlayBelow =>
+        _buildCompactOverlayTrigger(
+          context: context,
+          snap: snap,
+          palette: palette,
+        ),
+      CouplePresencePresentationMode.headerSlotPopover =>
+        _buildHeaderSlotTrigger(
+          context: context,
+          snap: snap,
+          palette: palette,
+        ),
+    };
+
+    return MediaQuery.withClampedTextScaling(
+      maxScaleFactor: 1.35,
+      child: body,
     );
   }
 
@@ -660,14 +910,14 @@ class _CouplePresenceBouncyPillState extends State<CouplePresenceBouncyPill>
     required _IslandPalette palette,
     required AppWindowSpec windowSpec,
   }) {
-    final double hPad = windowSpec.isTabletDevice
-        ? windowSpec.horizontalPadding
-        : 20.0;
+    final double hPad = windowSpec.horizontalPadding;
     final double radius = widget.theme.pack.dockRadius.clamp(22.0, 26.0);
 
     Widget island = _wrapIslandSurface(
       radius: radius,
       palette: palette,
+      // inlineExpand 展开动画期高度每帧变化，采用轻量化顶部高光边，避免 OpticalRimOverlay 每帧新建 Path/Shader。
+      useOpticalRim: false,
       child: Column(
         mainAxisSize: MainAxisSize.min,
         crossAxisAlignment: CrossAxisAlignment.stretch,
@@ -688,7 +938,10 @@ class _CouplePresenceBouncyPillState extends State<CouplePresenceBouncyPill>
                 child: Align(
                   alignment: Alignment.topCenter,
                   heightFactor: factor,
-                  child: child,
+                  child: IgnorePointer(
+                    ignoring: !_expanded,
+                    child: child,
+                  ),
                 ),
               );
             },
@@ -733,15 +986,17 @@ class _CouplePresenceBouncyPillState extends State<CouplePresenceBouncyPill>
     );
   }
 
-  /// 手机横屏 / 矮视口：收起态超紧凑单行居中胶囊，点击通过 OverlayPortal 向下浮出限宽 420dp、限高 220dp 状态卡。
+  /// 手机横屏 / 矮视口：收起态超紧凑单行居中胶囊，点击通过 OverlayPortal 向下浮出限宽 420dp 状态卡，
+  /// 高度按触发器真实底边位置与底部安全区实时计算，绝不裁出屏外。
   Widget _buildCompactOverlayTrigger({
     required BuildContext context,
     required _PresenceSnapshot snap,
     required _IslandPalette palette,
   }) {
     final Size screenSize = MediaQuery.sizeOf(context);
-    final double maxTriggerWidth = math.min(420.0, screenSize.width - 40.0);
-    final double radius = 20.0;
+    final double bottomSafe = MediaQuery.paddingOf(context).bottom;
+    final double maxTriggerWidth = math.min(420.0, screenSize.width - 32.0);
+    const double radius = 20.0;
 
     Widget triggerBody = _wrapIslandSurface(
       radius: radius,
@@ -752,7 +1007,7 @@ class _CouplePresenceBouncyPillState extends State<CouplePresenceBouncyPill>
         child: _buildCompactSingleLineHeader(
           snap: snap,
           palette: palette,
-          height: 36.0,
+          minHeight: 44.0,
         ),
       ),
     );
@@ -766,7 +1021,7 @@ class _CouplePresenceBouncyPillState extends State<CouplePresenceBouncyPill>
 
     return Padding(
       key: const Key('couple_presence_bouncy_pill'),
-      padding: const EdgeInsets.fromLTRB(20, 1, 20, 4),
+      padding: const EdgeInsets.fromLTRB(16, 0, 16, 2),
       child: Center(
         child: ConstrainedBox(
           constraints: BoxConstraints(maxWidth: maxTriggerWidth),
@@ -779,15 +1034,15 @@ class _CouplePresenceBouncyPillState extends State<CouplePresenceBouncyPill>
               targetAnchor: Alignment.bottomCenter,
               followerAnchor: Alignment.topCenter,
               maxWidth: math.min(420.0, screenSize.width - 32.0),
-              maxHeight: math.min(220.0, math.max(140.0, screenSize.height - 92.0)),
+              nominalMaxHeight: 220.0,
+              screenSize: screenSize,
+              bottomSafe: bottomSafe,
               compactBody: true,
             ),
             child: CompositedTransformTarget(
+              key: _triggerKey,
               link: _layerLink,
-              child: RepaintBoundary(
-                key: _triggerKey,
-                child: triggerBody,
-              ),
+              child: RepaintBoundary(child: triggerBody),
             ),
           ),
         ),
@@ -803,37 +1058,41 @@ class _CouplePresenceBouncyPillState extends State<CouplePresenceBouncyPill>
     required _IslandPalette palette,
   }) {
     final Size screenSize = MediaQuery.sizeOf(context);
-    Widget triggerBody = ConstrainedBox(
-      constraints: const BoxConstraints(
-        minHeight: 40.0,
-        maxHeight: 40.0,
-        maxWidth: 220.0,
-      ),
-      child: Stack(
-        alignment: Alignment.center,
-        children: <Widget>[
-          Positioned(
-            left: 0,
-            right: 0,
-            top: 5.0,
-            bottom: 5.0,
-            child: IgnorePointer(
-              child: KeyedSubtree(
-                key: const Key('couple_presence_bouncy_pill'),
-                child: _wrapIslandSurface(
-                  radius: 999.0,
-                  palette: palette,
-                  compactShadow: true,
-                  child: const SizedBox.expand(),
+    final double bottomSafe = MediaQuery.paddingOf(context).bottom;
+    Widget triggerBody = MediaQuery.withClampedTextScaling(
+      maxScaleFactor: 1.2,
+      child: ConstrainedBox(
+        constraints: const BoxConstraints(
+          minHeight: 40.0,
+          maxHeight: 40.0,
+          maxWidth: 220.0,
+        ),
+        child: Stack(
+          alignment: Alignment.center,
+          children: <Widget>[
+            Positioned(
+              left: 0,
+              right: 0,
+              top: 5.0,
+              bottom: 5.0,
+              child: IgnorePointer(
+                child: KeyedSubtree(
+                  key: const Key('couple_presence_bouncy_pill'),
+                  child: _wrapIslandSurface(
+                    radius: 999.0,
+                    palette: palette,
+                    compactShadow: true,
+                    child: const SizedBox.expand(),
+                  ),
                 ),
               ),
             ),
-          ),
-          Padding(
-            padding: const EdgeInsets.symmetric(horizontal: 8.0),
-            child: _buildHeaderChipContent(snap: snap, palette: palette),
-          ),
-        ],
+            Padding(
+              padding: const EdgeInsets.symmetric(horizontal: 8.0),
+              child: _buildHeaderChipContent(snap: snap, palette: palette),
+            ),
+          ],
+        ),
       ),
     );
 
@@ -853,16 +1112,16 @@ class _CouplePresenceBouncyPillState extends State<CouplePresenceBouncyPill>
         targetAnchor: Alignment.bottomRight,
         followerAnchor: Alignment.topRight,
         maxWidth: math.min(360.0, screenSize.width - 32.0),
-        maxHeight: math.min(340.0, math.max(180.0, screenSize.height - 96.0)),
+        nominalMaxHeight: 340.0,
+        screenSize: screenSize,
+        bottomSafe: bottomSafe,
         compactBody: false,
         verticalOffset: 3.0,
       ),
       child: CompositedTransformTarget(
+        key: _triggerKey,
         link: _layerLink,
-        child: RepaintBoundary(
-          key: _triggerKey,
-          child: triggerBody,
-        ),
+        child: RepaintBoundary(child: triggerBody),
       ),
     );
   }
@@ -874,7 +1133,9 @@ class _CouplePresenceBouncyPillState extends State<CouplePresenceBouncyPill>
     required Alignment targetAnchor,
     required Alignment followerAnchor,
     required double maxWidth,
-    required double maxHeight,
+    required double nominalMaxHeight,
+    required Size screenSize,
+    required double bottomSafe,
     required bool compactBody,
     double verticalOffset = 8.0,
   }) {
@@ -885,7 +1146,6 @@ class _CouplePresenceBouncyPillState extends State<CouplePresenceBouncyPill>
     final Alignment scaleAlignment = targetAnchor == Alignment.bottomRight
         ? Alignment.topRight
         : Alignment.topCenter;
-    final Size screenSize = MediaQuery.sizeOf(context);
     final AppWindowSpec spec = AppWindowSpec.of(context);
     final double minSafeLeft =
         (spec.useLeftNavRail &&
@@ -898,10 +1158,15 @@ class _CouplePresenceBouncyPillState extends State<CouplePresenceBouncyPill>
       math.min(maxWidth, maxSafeRight - minSafeLeft),
     );
     double horizontalShift = 0.0;
+    double? anchorBottom = _cachedTriggerBottomY;
     final RenderObject? triggerObj = _triggerKey.currentContext
         ?.findRenderObject();
     if (triggerObj is RenderBox && triggerObj.hasSize && triggerObj.attached) {
       final Offset triggerOrigin = triggerObj.localToGlobal(Offset.zero);
+      final double measuredBottom = triggerOrigin.dy + triggerObj.size.height;
+      if (measuredBottom.isFinite) {
+        anchorBottom = measuredBottom;
+      }
       final double triggerLeft = triggerOrigin.dx;
       final double triggerRight = triggerOrigin.dx + triggerObj.size.width;
       final double triggerCenter = triggerOrigin.dx + triggerObj.size.width / 2;
@@ -925,68 +1190,93 @@ class _CouplePresenceBouncyPillState extends State<CouplePresenceBouncyPill>
       }
     }
 
-    return Stack(
-      children: <Widget>[
-        Positioned.fill(
-          child: GestureDetector(
-            key: const Key('presence_pill_overlay_barrier'),
-            behavior: HitTestBehavior.translucent,
-            onTap: _collapse,
-            child: const SizedBox.expand(),
+    final double maxHeight = anchorBottom != null
+        ? math.min(
+            nominalMaxHeight,
+            math.max(
+              96.0,
+              screenSize.height - bottomSafe - anchorBottom - verticalOffset - 10.0,
+            ),
+          )
+        : math.min(
+            nominalMaxHeight,
+            math.max(120.0, screenSize.height - bottomSafe - 96.0),
+          );
+
+    return MediaQuery.withClampedTextScaling(
+      maxScaleFactor: 1.35,
+      child: Stack(
+        children: <Widget>[
+          Positioned.fill(
+            child: Semantics(
+              button: true,
+              excludeSemantics: true,
+              label: '关闭双人状态浮卡',
+              child: GestureDetector(
+                key: const Key('presence_pill_overlay_barrier'),
+                behavior: HitTestBehavior.opaque,
+                onTap: _collapse,
+                child: const SizedBox.expand(),
+              ),
+            ),
           ),
-        ),
-        CompositedTransformFollower(
-          link: _layerLink,
-          showWhenUnlinked: false,
-          targetAnchor: targetAnchor,
-          followerAnchor: followerAnchor,
-          offset: Offset(horizontalShift, verticalOffset),
-          child: Material(
-            type: MaterialType.transparency,
-            child: FadeTransition(
-              opacity: _popoverFadeAnim,
-              child: AnimatedBuilder(
-                animation: _expandCtrl,
-                builder: (context, child) {
-                  final double t = _expandCtrl.value.clamp(0.0, 1.0);
-                  final double scale = 0.92 + 0.08 * t;
-                  final double dy = (1.0 - t) * -8.0;
-                  final Matrix4 matrix = Matrix4.translationValues(0.0, dy, 0.0)
-                    ..multiply(Matrix4.diagonal3Values(scale, scale, 1.0));
-                  return Transform(
-                    alignment: scaleAlignment,
-                    transform: matrix,
-                    child: child,
-                  );
-                },
-                child: RepaintBoundary(
-                  child: ConstrainedBox(
-                    key: const Key('couple_presence_expanded_card'),
-                    constraints: BoxConstraints(
-                      maxWidth: clampedMaxWidth,
-                      maxHeight: maxHeight,
-                    ),
-                    child: _wrapIslandSurface(
-                      radius: radius,
-                      palette: palette,
-                      child: SingleChildScrollView(
-                        physics: const BouncingScrollPhysics(),
-                        child: Column(
-                          mainAxisSize: MainAxisSize.min,
-                          crossAxisAlignment: CrossAxisAlignment.stretch,
-                          children: <Widget>[
-                            _buildFullHeaderRow(
-                              snap: snap,
-                              palette: palette,
-                              compactHeader: compactBody,
-                              isInsidePopover: true,
+          CompositedTransformFollower(
+            link: _layerLink,
+            showWhenUnlinked: false,
+            targetAnchor: targetAnchor,
+            followerAnchor: followerAnchor,
+            offset: Offset(horizontalShift, verticalOffset),
+            child: IgnorePointer(
+              ignoring: !_expanded,
+              child: Material(
+                type: MaterialType.transparency,
+                child: FadeTransition(
+                  opacity: _popoverFadeAnim,
+                  child: AnimatedBuilder(
+                    animation: _expandCtrl,
+                    builder: (context, child) {
+                      final double t = _expandCtrl.value.clamp(0.0, 1.0);
+                      final double scale = 0.92 + 0.08 * t;
+                      final double dy = (1.0 - t) * -8.0;
+                      final Matrix4 matrix =
+                          Matrix4.diagonal3Values(scale, scale, 1.0)
+                            ..setTranslationRaw(0.0, dy, 0.0);
+                      return Transform(
+                        alignment: scaleAlignment,
+                        transform: matrix,
+                        child: child,
+                      );
+                    },
+                    child: RepaintBoundary(
+                      child: ConstrainedBox(
+                        key: const Key('couple_presence_expanded_card'),
+                        constraints: BoxConstraints(
+                          maxWidth: clampedMaxWidth,
+                          maxHeight: maxHeight,
+                        ),
+                        child: _wrapIslandSurface(
+                          radius: radius,
+                          palette: palette,
+                          child: SingleChildScrollView(
+                            physics: const BouncingScrollPhysics(),
+                            child: Column(
+                              mainAxisSize: MainAxisSize.min,
+                              crossAxisAlignment: CrossAxisAlignment.stretch,
+                              children: <Widget>[
+                                _buildFullHeaderRow(
+                                  snap: snap,
+                                  palette: palette,
+                                  compactHeader: compactBody,
+                                  isInsidePopover: true,
+                                ),
+                                _buildExpandedBody(
+                                  snap: snap,
+                                  palette: palette,
+                                  compact: compactBody,
+                                ),
+                              ],
                             ),
-                            _buildExpandedBody(
-                              snap: snap,
-                              palette: palette,
-                              compact: compactBody,
-                            ),
-                          ],
+                          ),
                         ),
                       ),
                     ),
@@ -995,8 +1285,8 @@ class _CouplePresenceBouncyPillState extends State<CouplePresenceBouncyPill>
               ),
             ),
           ),
-        ),
-      ],
+        ],
+      ),
     );
   }
 
@@ -1005,6 +1295,7 @@ class _CouplePresenceBouncyPillState extends State<CouplePresenceBouncyPill>
     required _IslandPalette palette,
     required Widget child,
     bool compactShadow = false,
+    bool useOpticalRim = true,
   }) {
     final pack = widget.theme.pack;
     final List<BoxShadow> shadows = pack.shadowStrength <= 0.01
@@ -1013,26 +1304,57 @@ class _CouplePresenceBouncyPillState extends State<CouplePresenceBouncyPill>
             compact: compactShadow,
             elevation: compactShadow ? 0.85 : 1.15,
           );
+    final Widget surface = DecoratedBox(
+      decoration: BoxDecoration(
+        borderRadius: BorderRadius.circular(radius),
+        color: palette.background,
+        border: Border.all(
+          color: palette.borderColor,
+          width: 0.7,
+        ),
+        boxShadow: shadows,
+      ),
+      child: ClipRRect(
+        borderRadius: BorderRadius.circular(radius),
+        child: useOpticalRim
+            ? child
+            : Stack(
+                children: <Widget>[
+                  child,
+                  Positioned(
+                    left: radius * 0.45,
+                    right: radius * 0.45,
+                    top: 0.7,
+                    height: 0.65,
+                    child: IgnorePointer(
+                      child: DecoratedBox(
+                        decoration: BoxDecoration(
+                          gradient: LinearGradient(
+                            colors: <Color>[
+                              const Color(0x00FFFFFF),
+                              Colors.white.withValues(
+                                alpha: widget.theme.isLight ? 0.14 : 0.12,
+                              ),
+                              const Color(0x00FFFFFF),
+                            ],
+                          ),
+                        ),
+                      ),
+                    ),
+                  ),
+                ],
+              ),
+      ),
+    );
+    if (!useOpticalRim) {
+      return surface;
+    }
     return OpticalRimOverlay(
       theme: widget.theme,
       borderRadius: radius,
       inset: 0.7,
       strokeWidth: 0.65,
-      child: DecoratedBox(
-        decoration: BoxDecoration(
-          borderRadius: BorderRadius.circular(radius),
-          color: palette.background,
-          border: Border.all(
-            color: palette.borderColor,
-            width: 0.7,
-          ),
-          boxShadow: shadows,
-        ),
-        child: ClipRRect(
-          borderRadius: BorderRadius.circular(radius),
-          child: child,
-        ),
-      ),
+      child: surface,
     );
   }
 
@@ -1047,7 +1369,11 @@ class _CouplePresenceBouncyPillState extends State<CouplePresenceBouncyPill>
         Flexible(
           child: Semantics(
             button: true,
-            label: '双人在线状态，${snap.headerChipText}，轻点展开详情',
+            expanded: _expanded,
+            excludeSemantics: true,
+            label: _expanded
+                ? '双人在线状态，${snap.headerChipText}，轻点收起详情'
+                : '双人在线状态，${snap.headerChipText}，轻点展开详情',
             child: GestureDetector(
               key: const Key('presence_pill_toggle_btn'),
               behavior: HitTestBehavior.opaque,
@@ -1092,6 +1418,7 @@ class _CouplePresenceBouncyPillState extends State<CouplePresenceBouncyPill>
             palette: palette,
             compact: true,
             minHitHeight: 40.0,
+            minHitWidth: 44.0,
           ),
         ],
       ],
@@ -1101,23 +1428,27 @@ class _CouplePresenceBouncyPillState extends State<CouplePresenceBouncyPill>
   Widget _buildCompactSingleLineHeader({
     required _PresenceSnapshot snap,
     required _IslandPalette palette,
-    required double height,
+    required double minHeight,
   }) {
-    return SizedBox(
-      height: height,
+    return ConstrainedBox(
+      constraints: BoxConstraints(minHeight: minHeight),
       child: Row(
         crossAxisAlignment: CrossAxisAlignment.center,
         children: <Widget>[
           Expanded(
             child: Semantics(
               button: true,
-              label: '${snap.headline}，轻点展开双人动态',
+              expanded: _expanded,
+              excludeSemantics: true,
+              label: _expanded
+                  ? '${snap.headline}，轻点收起双人动态'
+                  : '${snap.headline}，轻点展开双人动态',
               child: GestureDetector(
                 key: const Key('presence_pill_toggle_btn'),
                 behavior: HitTestBehavior.opaque,
                 onTap: _toggleExpanded,
                 child: ConstrainedBox(
-                  constraints: BoxConstraints(minHeight: height),
+                  constraints: BoxConstraints(minHeight: minHeight),
                   child: Row(
                     crossAxisAlignment: CrossAxisAlignment.center,
                     children: <Widget>[
@@ -1154,7 +1485,8 @@ class _CouplePresenceBouncyPillState extends State<CouplePresenceBouncyPill>
             _buildInlineJoinCoViewPill(
               palette: palette,
               compact: true,
-              minHitHeight: height,
+              minHitHeight: minHeight,
+              minHitWidth: 44.0,
             ),
           ],
         ],
@@ -1172,9 +1504,9 @@ class _CouplePresenceBouncyPillState extends State<CouplePresenceBouncyPill>
     return Padding(
       padding: EdgeInsets.fromLTRB(
         compactHeader ? 12 : 14,
-        compactHeader ? 7 : 9,
-        compactHeader ? 8 : 10,
-        compactHeader ? 7 : 9,
+        compactHeader ? 4 : 6,
+        compactHeader ? 6 : 8,
+        compactHeader ? 4 : 6,
       ),
       child: Row(
         crossAxisAlignment: CrossAxisAlignment.center,
@@ -1183,55 +1515,59 @@ class _CouplePresenceBouncyPillState extends State<CouplePresenceBouncyPill>
             child: Semantics(
               button: true,
               expanded: expandedVisual,
+              excludeSemantics: true,
               label: '${snap.headline}，${snap.subline}',
               child: GestureDetector(
                 key: isInsidePopover ? null : const Key('presence_pill_toggle_btn'),
                 behavior: HitTestBehavior.opaque,
                 onTap: isInsidePopover ? _collapse : _toggleExpanded,
-                child: Padding(
-                  padding: const EdgeInsets.symmetric(vertical: 2.0),
-                  child: Row(
-                    crossAxisAlignment: CrossAxisAlignment.center,
-                    children: <Widget>[
-                      _buildDualAvatarBadge(
-                        snap: snap,
-                        palette: palette,
-                        avatarSize: compactHeader ? 26.0 : 30.0,
-                        overlap: compactHeader ? 8.0 : 9.0,
-                        dotSize: compactHeader ? 7.5 : 8.5,
-                      ),
-                      const SizedBox(width: 10),
-                      Expanded(
-                        child: Column(
-                          mainAxisSize: MainAxisSize.min,
-                          crossAxisAlignment: CrossAxisAlignment.start,
-                          children: <Widget>[
-                            Text(
-                              snap.headline,
-                              maxLines: 1,
-                              overflow: TextOverflow.ellipsis,
-                              style: ThemeTypography.bodyStyle(
-                                fontSize: compactHeader ? 13.0 : 13.8,
-                                height: 1.25,
-                                fontWeight: FontWeight.w600,
-                                color: palette.primaryText,
-                              ),
-                            ),
-                            const SizedBox(height: 2),
-                            Text(
-                              snap.subline,
-                              maxLines: 1,
-                              overflow: TextOverflow.ellipsis,
-                              style: ThemeTypography.metaStyle(
-                                fontSize: compactHeader ? 11.0 : 11.5,
-                                height: 1.25,
-                                color: palette.secondaryText,
-                              ),
-                            ),
-                          ],
+                child: ConstrainedBox(
+                  constraints: const BoxConstraints(minHeight: 44.0),
+                  child: Padding(
+                    padding: const EdgeInsets.symmetric(vertical: 2.0),
+                    child: Row(
+                      crossAxisAlignment: CrossAxisAlignment.center,
+                      children: <Widget>[
+                        _buildDualAvatarBadge(
+                          snap: snap,
+                          palette: palette,
+                          avatarSize: compactHeader ? 26.0 : 30.0,
+                          overlap: compactHeader ? 8.0 : 9.0,
+                          dotSize: compactHeader ? 7.5 : 8.5,
                         ),
-                      ),
-                    ],
+                        const SizedBox(width: 10),
+                        Expanded(
+                          child: Column(
+                            mainAxisSize: MainAxisSize.min,
+                            crossAxisAlignment: CrossAxisAlignment.start,
+                            children: <Widget>[
+                              Text(
+                                snap.headline,
+                                maxLines: 1,
+                                overflow: TextOverflow.ellipsis,
+                                style: ThemeTypography.bodyStyle(
+                                  fontSize: compactHeader ? 13.0 : 13.8,
+                                  height: 1.25,
+                                  fontWeight: FontWeight.w600,
+                                  color: palette.primaryText,
+                                ),
+                              ),
+                              const SizedBox(height: 2),
+                              Text(
+                                snap.subline,
+                                maxLines: 1,
+                                overflow: TextOverflow.ellipsis,
+                                style: ThemeTypography.metaStyle(
+                                  fontSize: compactHeader ? 11.0 : 11.5,
+                                  height: 1.25,
+                                  color: palette.secondaryText,
+                                ),
+                              ),
+                            ],
+                          ),
+                        ),
+                      ],
+                    ),
                   ),
                 ),
               ),
@@ -1244,12 +1580,15 @@ class _CouplePresenceBouncyPillState extends State<CouplePresenceBouncyPill>
             _buildInlineJoinCoViewPill(
               palette: palette,
               compact: false,
-              minHitHeight: 38.0,
+              minHitHeight: 44.0,
+              minHitWidth: 44.0,
             ),
           ],
           const SizedBox(width: 2),
           Semantics(
             button: true,
+            expanded: expandedVisual,
+            excludeSemantics: true,
             label: expandedVisual ? '收起双人动态卡片' : '展开双人动态卡片',
             child: GestureDetector(
               key: const Key('presence_pill_collapse_btn'),
@@ -1257,8 +1596,8 @@ class _CouplePresenceBouncyPillState extends State<CouplePresenceBouncyPill>
               onTap: isInsidePopover ? _collapse : _toggleExpanded,
               child: ConstrainedBox(
                 constraints: const BoxConstraints(
-                  minWidth: 38.0,
-                  minHeight: 38.0,
+                  minWidth: 44.0,
+                  minHeight: 44.0,
                 ),
                 child: Center(
                   widthFactor: 1.0,
@@ -1280,18 +1619,30 @@ class _CouplePresenceBouncyPillState extends State<CouplePresenceBouncyPill>
   Widget _buildInlineJoinCoViewPill({
     required _IslandPalette palette,
     required bool compact,
-    double minHitHeight = 36.0,
+    double minHitHeight = 44.0,
+    double minHitWidth = 44.0,
   }) {
     return Semantics(
       button: true,
+      enabled: widget.onCoViewTap != null,
+      excludeSemantics: true,
       label: '加入同屏',
       child: SpringPressable(
         key: const Key('home_co_view_invite_join_btn'),
-        onTap: () => _runActionAndCollapse(widget.onCoViewTap),
+        onTap: widget.onCoViewTap == null
+            ? null
+            : () => _runActionAndCollapse(
+                widget.onCoViewTap,
+                requireExpanded: false,
+              ),
         borderRadius: 999,
         rippleColor: widget.theme.accent,
         child: ConstrainedBox(
-          constraints: BoxConstraints(minHeight: minHitHeight),
+          constraints: BoxConstraints(
+            minWidth: minHitWidth,
+            minHeight: minHitHeight,
+            maxWidth: compact ? 84.0 : 96.0,
+          ),
           child: Center(
             widthFactor: 1.0,
             heightFactor: 1.0,
@@ -1304,14 +1655,17 @@ class _CouplePresenceBouncyPillState extends State<CouplePresenceBouncyPill>
                 borderRadius: BorderRadius.circular(999),
                 color: palette.ctaBg,
               ),
-              child: Text(
-                '加入同屏',
-                maxLines: 1,
-                softWrap: false,
-                style: ThemeTypography.metaStyle(
-                  fontSize: compact ? 10.5 : 11.2,
-                  fontWeight: FontWeight.w600,
-                  color: palette.ctaFg,
+              child: FittedBox(
+                fit: BoxFit.scaleDown,
+                child: Text(
+                  '加入同屏',
+                  maxLines: 1,
+                  softWrap: false,
+                  style: ThemeTypography.metaStyle(
+                    fontSize: compact ? 10.5 : 11.2,
+                    fontWeight: FontWeight.w600,
+                    color: palette.ctaFg,
+                  ),
                 ),
               ),
             ),
@@ -1333,34 +1687,43 @@ class _CouplePresenceBouncyPillState extends State<CouplePresenceBouncyPill>
     final double rowGap = compact ? 8.0 : 12.0;
 
     return Padding(
-      padding: EdgeInsets.fromLTRB(hPad, 0, hPad, compact ? 11 : 14),
+      padding: EdgeInsets.fromLTRB(hPad, 0, hPad, compact ? 8 : 11),
       child: Column(
         mainAxisSize: MainAxisSize.min,
         crossAxisAlignment: CrossAxisAlignment.stretch,
         children: <Widget>[
           Container(height: 0.65, color: palette.dividerColor),
-          SizedBox(height: compact ? 9 : 12),
+          SizedBox(height: compact ? 8 : 11),
           _buildDeviceStatusRow(
             icon: _iconForFormFactor(snap.partnerDeviceFormFactor),
             title: snap.partnerDeviceTitle,
             status: snap.partnerDeviceStatus,
             onlineDotColor: snap.partnerOnline
                 ? palette.onlineDotColor
-                : palette.secondaryText.withValues(alpha: 0.45),
+                : palette.offlineDotColor,
             showStatusDot: true,
             palette: palette,
             compact: compact,
             trailing: showCoViewBtn
                 ? Semantics(
                     button: true,
+                    enabled: widget.onCoViewTap != null,
+                    excludeSemantics: true,
                     label: '同屏共看',
                     child: SpringPressable(
                       key: const Key('presence_pill_coview_btn'),
-                      onTap: () => _runActionAndCollapse(widget.onCoViewTap),
+                      onTap: () => _runActionAndCollapse(
+                        widget.onCoViewTap,
+                        requireExpanded: true,
+                      ),
                       borderRadius: 999,
                       rippleColor: widget.theme.accent,
                       child: ConstrainedBox(
-                        constraints: const BoxConstraints(minHeight: 36.0),
+                        constraints: const BoxConstraints(
+                          minWidth: 44.0,
+                          minHeight: 44.0,
+                          maxWidth: 108.0,
+                        ),
                         child: Center(
                           widthFactor: 1.0,
                           heightFactor: 1.0,
@@ -1373,14 +1736,17 @@ class _CouplePresenceBouncyPillState extends State<CouplePresenceBouncyPill>
                               borderRadius: BorderRadius.circular(999),
                               color: palette.ctaBg,
                             ),
-                            child: Text(
-                              '同屏共看',
-                              maxLines: 1,
-                              softWrap: false,
-                              style: ThemeTypography.metaStyle(
-                                fontSize: compact ? 11.5 : 12.2,
-                                fontWeight: FontWeight.w600,
-                                color: palette.ctaFg,
+                            child: FittedBox(
+                              fit: BoxFit.scaleDown,
+                              child: Text(
+                                '同屏共看',
+                                maxLines: 1,
+                                softWrap: false,
+                                style: ThemeTypography.metaStyle(
+                                  fontSize: compact ? 11.5 : 12.2,
+                                  fontWeight: FontWeight.w600,
+                                  color: palette.ctaFg,
+                                ),
                               ),
                             ),
                           ),
@@ -1400,7 +1766,7 @@ class _CouplePresenceBouncyPillState extends State<CouplePresenceBouncyPill>
             palette: palette,
             compact: compact,
           ),
-          SizedBox(height: compact ? 10 : 14),
+          SizedBox(height: compact ? 6 : 10),
           Row(
             children: <Widget>[
               Expanded(
@@ -1411,7 +1777,12 @@ class _CouplePresenceBouncyPillState extends State<CouplePresenceBouncyPill>
                       : '查看同框动态',
                   palette: palette,
                   compact: compact,
-                  onTap: () => _runActionAndCollapse(widget.onOpenActivityFeed),
+                  onTap: widget.onOpenActivityFeed == null
+                      ? null
+                      : () => _runActionAndCollapse(
+                          widget.onOpenActivityFeed,
+                          requireExpanded: true,
+                        ),
                 ),
               ),
               const SizedBox(width: 9),
@@ -1421,7 +1792,12 @@ class _CouplePresenceBouncyPillState extends State<CouplePresenceBouncyPill>
                   label: '进入双人空间',
                   palette: palette,
                   compact: compact,
-                  onTap: () => _runActionAndCollapse(widget.onOpenCoupleSpace),
+                  onTap: widget.onOpenCoupleSpace == null
+                      ? null
+                      : () => _runActionAndCollapse(
+                          widget.onOpenCoupleSpace,
+                          requireExpanded: true,
+                        ),
                 ),
               ),
             ],
@@ -1515,38 +1891,47 @@ class _CouplePresenceBouncyPillState extends State<CouplePresenceBouncyPill>
     required String label,
     required _IslandPalette palette,
     required bool compact,
-    required VoidCallback onTap,
+    required VoidCallback? onTap,
   }) {
+    final bool enabled = onTap != null;
     return Semantics(
       button: true,
+      enabled: enabled,
+      excludeSemantics: true,
       label: label,
       child: SpringPressable(
         key: buttonKey,
         onTap: onTap,
         borderRadius: 999,
         rippleColor: widget.theme.accent,
-        child: Container(
-          constraints: BoxConstraints(minHeight: compact ? 34.0 : 38.0),
-          alignment: Alignment.center,
-          padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 6),
-          decoration: BoxDecoration(
-            borderRadius: BorderRadius.circular(999),
-            color: palette.secondaryButtonBg,
-            border: Border.all(
-              color: palette.secondaryButtonBorder,
-              width: 0.7,
-            ),
-          ),
-          child: FittedBox(
-            fit: BoxFit.scaleDown,
-            child: Text(
-              label,
-              maxLines: 1,
-              softWrap: false,
-              style: ThemeTypography.metaStyle(
-                fontSize: compact ? 11.8 : 12.6,
-                fontWeight: FontWeight.w500,
-                color: palette.primaryText,
+        child: ConstrainedBox(
+          constraints: const BoxConstraints(minHeight: 44.0),
+          child: Center(
+            heightFactor: 1.0,
+            child: Container(
+              constraints: BoxConstraints(minHeight: compact ? 34.0 : 38.0),
+              alignment: Alignment.center,
+              padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 6),
+              decoration: BoxDecoration(
+                borderRadius: BorderRadius.circular(999),
+                color: palette.secondaryButtonBg,
+                border: Border.all(
+                  color: palette.secondaryButtonBorder,
+                  width: 0.7,
+                ),
+              ),
+              child: FittedBox(
+                fit: BoxFit.scaleDown,
+                child: Text(
+                  label,
+                  maxLines: 1,
+                  softWrap: false,
+                  style: ThemeTypography.metaStyle(
+                    fontSize: compact ? 11.8 : 12.6,
+                    fontWeight: FontWeight.w500,
+                    color: enabled ? palette.primaryText : palette.secondaryText,
+                  ),
+                ),
               ),
             ),
           ),
@@ -1595,51 +1980,41 @@ class _CouplePresenceBouncyPillState extends State<CouplePresenceBouncyPill>
           Positioned(
             right: -1.0,
             bottom: -1.0,
-            child: AnimatedBuilder(
-              animation: _pulseCtrl,
-              builder: (context, child) {
-                final double p = _pulseCtrl.value;
-                final double haloScale = snap.partnerOnline && p > 0 && p < 1
-                    ? 1.0 + p * 0.9
-                    : 1.0;
-                final double haloAlpha = snap.partnerOnline && p > 0 && p < 1
-                    ? (1.0 - p) * 0.45
-                    : 0.0;
-                return Stack(
-                  alignment: Alignment.center,
-                  clipBehavior: Clip.none,
-                  children: <Widget>[
-                    if (haloAlpha > 0.01)
-                      Transform.scale(
-                        scale: haloScale,
+            child: RepaintBoundary(
+              child: Stack(
+                alignment: Alignment.center,
+                clipBehavior: Clip.none,
+                children: <Widget>[
+                  if (snap.partnerOnline)
+                    FadeTransition(
+                      opacity: _pulseOpacityAnim,
+                      child: ScaleTransition(
+                        scale: _pulseScaleAnim,
                         child: Container(
                           width: dotSize,
                           height: dotSize,
                           decoration: BoxDecoration(
                             shape: BoxShape.circle,
-                            color: palette.onlineDotColor.withValues(
-                              alpha: haloAlpha,
-                            ),
+                            color: palette.onlineDotColor,
                           ),
                         ),
                       ),
-                    child!,
-                  ],
-                );
-              },
-              child: Container(
-                width: dotSize,
-                height: dotSize,
-                decoration: BoxDecoration(
-                  shape: BoxShape.circle,
-                  color: snap.partnerOnline
-                      ? palette.onlineDotColor
-                      : palette.secondaryText.withValues(alpha: 0.50),
-                  border: Border.all(
-                    color: palette.background,
-                    width: 1.5,
+                    ),
+                  Container(
+                    width: dotSize,
+                    height: dotSize,
+                    decoration: BoxDecoration(
+                      shape: BoxShape.circle,
+                      color: snap.partnerOnline
+                          ? palette.onlineDotColor
+                          : palette.offlineDotColor,
+                      border: Border.all(
+                        color: palette.background,
+                        width: 1.5,
+                      ),
+                    ),
                   ),
-                ),
+                ],
               ),
             ),
           ),
@@ -1660,16 +2035,18 @@ class _CouplePresenceBouncyPillState extends State<CouplePresenceBouncyPill>
         color: palette.secondaryText,
       );
     }
-    return AnimatedBuilder(
-      animation: _expandCtrl,
-      builder: (context, child) {
-        final double turns = _expandCtrl.value.clamp(0.0, 1.0) * math.pi;
-        return Transform.rotate(angle: turns, child: child);
-      },
-      child: Icon(
-        Icons.keyboard_arrow_down_rounded,
-        size: size,
-        color: palette.secondaryText,
+    return RepaintBoundary(
+      child: AnimatedBuilder(
+        animation: _expandCtrl,
+        builder: (context, child) {
+          final double turns = _expandCtrl.value.clamp(0.0, 1.0) * math.pi;
+          return Transform.rotate(angle: turns, child: child);
+        },
+        child: Icon(
+          Icons.keyboard_arrow_down_rounded,
+          size: size,
+          color: palette.secondaryText,
+        ),
       ),
     );
   }
@@ -1718,6 +2095,7 @@ class _MonogramCircle extends StatelessWidget {
             glyph,
             maxLines: 1,
             softWrap: false,
+            textScaler: TextScaler.noScaling,
             style: ThemeTypography.metaStyle(
               fontSize: fontSize,
               height: 1.0,
@@ -1744,6 +2122,7 @@ class _IslandPalette {
     required this.secondaryButtonBg,
     required this.secondaryButtonBorder,
     required this.onlineDotColor,
+    required this.offlineDotColor,
   });
 
   final Color background;
@@ -1756,24 +2135,12 @@ class _IslandPalette {
   final Color secondaryButtonBg;
   final Color secondaryButtonBorder;
   final Color onlineDotColor;
+  final Color offlineDotColor;
 
   /// 6 套 `GalleryThemePack` 亮暗全适配：
-  /// - 亮色与暗色主题统一消费 `glassFillElevated` 柔光浮卡体系，告别奶白画布上生硬重黑块。
+  /// - 亮色与暗色主题统一消费 `glassFillElevated` 柔光浮卡体系，告别奶白画布上生硬重黑块；
+  /// - 离线圆点采用 `textSecondary(0.78)`，确保全主题 WCAG 非文本对比度清晰可辨。
   factory _IslandPalette.fromTheme(AdaptivePhotoTheme theme) {
-    if (theme.isLight) {
-      return _IslandPalette(
-        background: theme.glassFillElevated,
-        primaryText: theme.textPrimary,
-        secondaryText: theme.textSecondary,
-        borderColor: theme.cardBorderColor,
-        dividerColor: theme.dividerColor,
-        ctaBg: theme.controlActiveBg,
-        ctaFg: theme.controlActiveFg,
-        secondaryButtonBg: theme.surfaceSecondary.withValues(alpha: 0.88),
-        secondaryButtonBorder: theme.cardBorderColor,
-        onlineDotColor: theme.successColor,
-      );
-    }
     return _IslandPalette(
       background: theme.glassFillElevated,
       primaryText: theme.textPrimary,
@@ -1785,6 +2152,7 @@ class _IslandPalette {
       secondaryButtonBg: theme.surfaceSecondary.withValues(alpha: 0.88),
       secondaryButtonBorder: theme.cardBorderColor,
       onlineDotColor: theme.successColor,
+      offlineDotColor: theme.textSecondary.withValues(alpha: 0.78),
     );
   }
 }
@@ -1832,4 +2200,51 @@ class _PresenceSnapshot {
   final String myDeviceStatus;
   final int unreadActivities;
   final int pendingOps;
+
+  @override
+  bool operator ==(Object other) =>
+      identical(this, other) ||
+      (other is _PresenceSnapshot &&
+          other.myInitial == myInitial &&
+          other.partnerInitial == partnerInitial &&
+          other.myColor == myColor &&
+          other.partnerColor == partnerColor &&
+          other.partnerName == partnerName &&
+          other.partnerOnline == partnerOnline &&
+          other.hasActiveCoView == hasActiveCoView &&
+          other.hasPartnerCoViewInvite == hasPartnerCoViewInvite &&
+          other.headline == headline &&
+          other.subline == subline &&
+          other.headerChipText == headerChipText &&
+          other.partnerDeviceTitle == partnerDeviceTitle &&
+          other.partnerDeviceFormFactor == partnerDeviceFormFactor &&
+          other.partnerDeviceStatus == partnerDeviceStatus &&
+          other.myDeviceTitle == myDeviceTitle &&
+          other.myDeviceFormFactor == myDeviceFormFactor &&
+          other.myDeviceStatus == myDeviceStatus &&
+          other.unreadActivities == unreadActivities &&
+          other.pendingOps == pendingOps);
+
+  @override
+  int get hashCode => Object.hash(
+    myInitial,
+    partnerInitial,
+    myColor,
+    partnerColor,
+    partnerName,
+    partnerOnline,
+    hasActiveCoView,
+    hasPartnerCoViewInvite,
+    headline,
+    subline,
+    headerChipText,
+    partnerDeviceTitle,
+    partnerDeviceFormFactor,
+    partnerDeviceStatus,
+    myDeviceTitle,
+    myDeviceFormFactor,
+    myDeviceStatus,
+    unreadActivities,
+    pendingOps,
+  );
 }

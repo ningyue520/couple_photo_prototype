@@ -52,23 +52,25 @@ enum CoupleCapsuleDeliveryStatus {
   failed,
 }
 
+final RegExp _kCapsuleSyncBlobHex64Regex = RegExp(r'^[0-9a-f]{64}$');
+
 bool _isSafeCapsulePublicPath(String rawPath) {
-  final lower = rawPath.trim().replaceAll('\\', '/').toLowerCase();
-  if (lower.isEmpty || lower.contains('..')) return false;
-  return !lower.contains('/private_vault/') &&
-      !lower.contains('/vault_media/') &&
-      !lower.contains('/vault_thumbs/') &&
-      !lower.contains('/vault_staging/') &&
+  final trimmed = rawPath.trim();
+  if (trimmed.isEmpty) return false;
+  if (TimeCapsuleEntry.isForbiddenVaultPath(trimmed)) return false;
+  final lower = trimmed.replaceAll('\\', '/').toLowerCase();
+  if (lower.contains('..') || lower.contains('\u0000')) return false;
+  return !lower.contains('/vault_staging/') &&
       !lower.contains('/restore_tx/') &&
-      !lower.endsWith('.wyv') &&
-      !lower.endsWith('.wyvm');
+      !lower.contains('/envelope_sessions/');
 }
 
-/// 统一解密时光胶囊密文载荷（支持 `v2_enc:` 端到端加密、历史 base64Url JSON 及明文兜底）。
+/// 统一解密时光胶囊密文载荷（新协议强制 `v2_enc:` AEAD 密文，默认禁止无前缀明文 Base64 降级）。
 Future<Map<String, Object?>?> decodeSealedTimeCapsulePayload({
   required String capsuleId,
   required String rawSealed,
   CoupleSpaceStore? coupleSpaceStore,
+  bool allowLegacyPlaintext = false,
 }) async {
   final trimmed = rawSealed.trim();
   if (trimmed.isEmpty) return null;
@@ -90,20 +92,16 @@ Future<Map<String, Object?>?> decodeSealedTimeCapsulePayload({
       }
       return null;
     }
+    if (!allowLegacyPlaintext) {
+      return null;
+    }
     final normalized = base64Url.normalize(trimmed);
     final decodedText = utf8.decode(base64Url.decode(normalized));
     final parsed = jsonDecode(decodedText);
     if (parsed is Map) {
       return parsed.map((k, v) => MapEntry(k.toString(), v));
     }
-  } catch (_) {
-    try {
-      final decodedText = utf8.decode(base64.decode(trimmed));
-      if (decodedText.trim().isNotEmpty && !decodedText.contains('\u0000')) {
-        return <String, Object?>{'body': decodedText.trim()};
-      }
-    } catch (_) {}
-  }
+  } catch (_) {}
   return null;
 }
 
@@ -124,7 +122,23 @@ List<String> _resolveDecodedCapsulePhotoPaths(
   final resolved = <String>[];
   final seen = <String>{};
 
-  void addPath(String? candidate) {
+  final publicById = <String, String>{};
+  final publicBySha = <String, String>{};
+  final publicAssetPaths = <String>{};
+  if (libraryStore != null) {
+    for (final entry in libraryStore.allPhotoEntries()) {
+      final path = entry.photo.assetPath.trim();
+      if (!_isSafeCapsulePublicPath(path)) continue;
+      publicById[entry.photo.id] = path;
+      publicAssetPaths.add(path);
+      final sha = entry.photo.sha256?.trim().toLowerCase();
+      if (sha != null && sha.isNotEmpty) {
+        publicBySha[sha] = path;
+      }
+    }
+  }
+
+  void addWhitelistedPath(String? candidate) {
     final p = candidate?.trim() ?? '';
     if (p.isEmpty || !_isSafeCapsulePublicPath(p)) return;
     if (seen.add(p)) {
@@ -132,17 +146,40 @@ List<String> _resolveDecodedCapsulePhotoPaths(
     }
   }
 
-  final publicById = <String, String>{};
-  final publicBySha = <String, String>{};
-  if (libraryStore != null) {
-    for (final entry in libraryStore.allPhotoEntries()) {
-      final path = entry.photo.assetPath.trim();
-      if (!_isSafeCapsulePublicPath(path)) continue;
-      publicById[entry.photo.id] = path;
-      final sha = entry.photo.sha256?.trim().toLowerCase();
-      if (sha != null && sha.isNotEmpty) {
-        publicBySha[sha] = path;
-      }
+  String? tryResolveSafeSyncBlobUri(String rawUri) {
+    final clean = rawUri.trim();
+    if (!clean.startsWith(PhotoImageProviders.syncBlobScheme)) return null;
+    final blobKey = PhotoImageProviders.extractSyncBlobKey(clean)?.toLowerCase();
+    if (blobKey == null || !_kCapsuleSyncBlobHex64Regex.hasMatch(blobKey)) {
+      return null;
+    }
+    if (publicBySha.containsKey(blobKey)) {
+      return publicBySha[blobKey];
+    }
+    if (coupleLibraryBridge != null) {
+      unawaited(
+        coupleLibraryBridge
+            .ensureSyncedPhotoBlobLocal(
+              blobKey: blobKey,
+              tier: SyncBlobTier.thumbnail,
+            )
+            .catchError((Object _) => null),
+      );
+    }
+    return '${PhotoImageProviders.syncBlobScheme}$blobKey';
+  }
+
+  // 严格白名单：仅允许匹配本机公开库、内置 assets/ 资源或 sync://blob/<64-hex>，丢弃任意外部绝对本地路径。
+  void tryAddRemoteCandidate(String rawPath) {
+    final p = rawPath.trim();
+    if (p.isEmpty || !_isSafeCapsulePublicPath(p)) return;
+    final syncResolved = tryResolveSafeSyncBlobUri(p);
+    if (syncResolved != null) {
+      addWhitelistedPath(syncResolved);
+      return;
+    }
+    if (p.startsWith('assets/') || publicAssetPaths.contains(p)) {
+      addWhitelistedPath(p);
     }
   }
 
@@ -155,29 +192,28 @@ List<String> _resolveDecodedCapsulePhotoPaths(
       final syncUri = item['syncBlobUri']?.toString().trim() ?? '';
       final fallbackPath = item['assetPath']?.toString().trim() ?? '';
       if (photoId.isNotEmpty && publicById.containsKey(photoId)) {
-        addPath(publicById[photoId]);
+        addWhitelistedPath(publicById[photoId]);
         continue;
       }
       if (sha.isNotEmpty && publicBySha.containsKey(sha)) {
-        addPath(publicBySha[sha]);
+        addWhitelistedPath(publicBySha[sha]);
         continue;
       }
-      if (syncUri.startsWith(PhotoImageProviders.syncBlobScheme)) {
-        final blobKey = PhotoImageProviders.extractSyncBlobKey(syncUri);
-        if (blobKey != null && coupleLibraryBridge != null) {
-          unawaited(
-            coupleLibraryBridge
-                .ensureSyncedPhotoBlobLocal(
-                  blobKey: blobKey,
-                  tier: SyncBlobTier.thumbnail,
-                )
-                .catchError((Object _) => null),
-          );
+      final resolvedSync = tryResolveSafeSyncBlobUri(syncUri);
+      if (resolvedSync != null) {
+        addWhitelistedPath(resolvedSync);
+        continue;
+      }
+      if (sha.isNotEmpty && _kCapsuleSyncBlobHex64Regex.hasMatch(sha)) {
+        final synthesized = tryResolveSafeSyncBlobUri(
+          '${PhotoImageProviders.syncBlobScheme}$sha',
+        );
+        if (synthesized != null) {
+          addWhitelistedPath(synthesized);
+          continue;
         }
-        addPath(syncUri);
-        continue;
       }
-      addPath(fallbackPath);
+      tryAddRemoteCandidate(fallbackPath);
     }
   }
 
@@ -185,24 +221,7 @@ List<String> _resolveDecodedCapsulePhotoPaths(
   if (rawPaths is List) {
     for (final item in rawPaths) {
       final p = item?.toString().trim() ?? '';
-      if (p.startsWith(PhotoImageProviders.syncBlobScheme)) {
-        final blobKey = PhotoImageProviders.extractSyncBlobKey(p);
-        if (blobKey != null && publicBySha.containsKey(blobKey)) {
-          addPath(publicBySha[blobKey]);
-          continue;
-        }
-        if (blobKey != null && coupleLibraryBridge != null) {
-          unawaited(
-            coupleLibraryBridge
-                .ensureSyncedPhotoBlobLocal(
-                  blobKey: blobKey,
-                  tier: SyncBlobTier.thumbnail,
-                )
-                .catchError((Object _) => null),
-          );
-        }
-      }
-      addPath(p);
+      tryAddRemoteCandidate(p);
     }
   }
 
@@ -214,6 +233,7 @@ TimeCapsuleEntry _applyDecodedPayloadToCapsule(
   Map<String, Object?> parsed, {
   AlbumLibraryStore? libraryStore,
   CoupleLibraryBridge? coupleLibraryBridge,
+  bool clearSealedForReveal = false,
 }) {
   final decodedBody = (parsed['body'] as String?)?.trim() ?? '';
   final decodedSender = (parsed['senderLabel'] as String?)?.trim() ?? '';
@@ -249,6 +269,7 @@ TimeCapsuleEntry _applyDecodedPayloadToCapsule(
     voiceNote: base.voiceNote == null && decodedVoice != null
         ? decodedVoice
         : null,
+    clearSealedCiphertext: clearSealedForReveal && decodedBody.isNotEmpty,
   );
 }
 
@@ -429,6 +450,7 @@ Future<bool> openTimeCapsuleWithUnifiedReveal(
         decodedPayload,
         libraryStore: libraryStore,
         coupleLibraryBridge: coupleLibraryBridge,
+        clearSealedForReveal: true,
       );
     }
   }
@@ -515,6 +537,14 @@ Future<bool> openTimeCapsuleWithUnifiedReveal(
     }
   }
 
+  Future<void>? openPersistenceFuture;
+  Future<void> ensureOpenedPersisted() {
+    if (alreadyOpenedLocal || isReplay) {
+      return Future<void>.value();
+    }
+    return openPersistenceFuture ??= commitOpenOnce();
+  }
+
   final opened = await showTimeCapsuleRevealExperience(
     context,
     theme: theme,
@@ -529,13 +559,11 @@ Future<bool> openTimeCapsuleWithUnifiedReveal(
     pairedSelfName: effectiveSelfName,
     pairedPartnerName: effectivePartnerName,
     onLater: onLater,
-    onOpened: () {
-      unawaited(commitOpenOnce());
-    },
+    onOpenedAsync: ensureOpenedPersisted,
   );
 
-  if (opened && !committed && !alreadyOpenedLocal && !isReplay) {
-    await commitOpenOnce();
+  if (opened && !alreadyOpenedLocal && !isReplay) {
+    await ensureOpenedPersisted();
   }
   return opened;
 }
@@ -619,7 +647,8 @@ void _safePopCapsuleRoute<T>(BuildContext ctx, [T? result]) {
   }
 }
 
-class _TimeCapsulesPageState extends State<TimeCapsulesPage> {
+class _TimeCapsulesPageState extends State<TimeCapsulesPage>
+    with WidgetsBindingObserver {
   static const MethodChannel _storageChannel = MethodChannel(
     'couple_photo_prototype/storage',
   );
@@ -631,8 +660,12 @@ class _TimeCapsulesPageState extends State<TimeCapsulesPage> {
 
   late int _tabIndex; // 0 = 待启封, 1 = 已启封珍藏
   late Listenable _mergedListenable;
+  late final ValueNotifier<DateTime> _countdownNowNotifier;
   Timer? _countdownTicker;
   Duration? _activeTickerInterval;
+  bool _isAppForeground = true;
+  bool _isTickerVisible = true;
+  Set<String> _lastDueCapsuleIds = <String>{};
   bool _openingCapsule = false;
   bool _composingCapsule = false;
   bool _sendingCapsule = false;
@@ -783,9 +816,11 @@ class _TimeCapsulesPageState extends State<TimeCapsulesPage> {
   @override
   void initState() {
     super.initState();
+    WidgetsBinding.instance.addObserver(this);
     _tabIndex = widget.initialTabIndex == 1 ? 1 : 0;
     _wasPaired = _isCouplePaired;
     _lastSpaceId = widget.coupleSpaceStore?.space.spaceId.trim();
+    _countdownNowNotifier = ValueNotifier<DateTime>(_now);
     _mergedListenable = _buildMergedListenable();
     widget.ritualsStore.addListener(_syncCountdownTicker);
     widget.coupleSpaceStore?.addListener(_handleCoupleSpaceChanged);
@@ -800,6 +835,46 @@ class _TimeCapsulesPageState extends State<TimeCapsulesPage> {
     if (widget.highlightCapsuleId != null) {
       unawaited(_openHighlightedCapsuleAfterLoad(loadFuture));
     }
+  }
+
+  @override
+  void didChangeDependencies() {
+    super.didChangeDependencies();
+    final bool tickerVisible = TickerMode.valuesOf(context).enabled;
+    if (_isTickerVisible != tickerVisible) {
+      _isTickerVisible = tickerVisible;
+      if (!tickerVisible) {
+        _cancelCountdownTicker();
+      } else {
+        _countdownNowNotifier.value = _now;
+        _syncCountdownTicker();
+      }
+    }
+  }
+
+  @override
+  void didChangeAppLifecycleState(AppLifecycleState state) {
+    if (state == AppLifecycleState.resumed) {
+      if (!_isAppForeground) {
+        _isAppForeground = true;
+        if (mounted) {
+          _countdownNowNotifier.value = _now;
+          _syncCountdownTicker();
+        }
+      }
+    } else if (state == AppLifecycleState.inactive ||
+        state == AppLifecycleState.paused ||
+        state == AppLifecycleState.hidden ||
+        state == AppLifecycleState.detached) {
+      _isAppForeground = false;
+      _cancelCountdownTicker();
+    }
+  }
+
+  void _cancelCountdownTicker() {
+    _countdownTicker?.cancel();
+    _countdownTicker = null;
+    _activeTickerInterval = null;
   }
 
   Future<void> _openHighlightedCapsuleAfterLoad(
@@ -862,18 +937,39 @@ class _TimeCapsulesPageState extends State<TimeCapsulesPage> {
 
   @override
   void dispose() {
+    WidgetsBinding.instance.removeObserver(this);
     widget.ritualsStore.removeListener(_syncCountdownTicker);
     widget.coupleSpaceStore?.removeListener(_handleCoupleSpaceChanged);
-    _countdownTicker?.cancel();
-    _countdownTicker = null;
-    _activeTickerInterval = null;
+    _cancelCountdownTicker();
+    _countdownNowNotifier.dispose();
     super.dispose();
   }
 
-  /// 仅当存在 24 小时内未到期胶囊（含本地与远端伴侣投递）时开启轻量自动刷新定时器。
+  Set<String> _collectDueCapsuleIds(DateTime now) {
+    final ids = <String>{};
+    final sealedLocal = widget.ritualsStore.sealedTimeCapsules;
+    for (final c in sealedLocal) {
+      if (c.isDueAt(now)) ids.add('local:${c.id}');
+    }
+    final localIds = <String>{
+      ...sealedLocal.map((c) => c.id),
+      ...widget.ritualsStore.openedTimeCapsules.map((c) => c.id),
+    };
+    final nowMs = now.millisecondsSinceEpoch;
+    for (final rc in _dedupedRemoteCapsules(opened: false, localIds: localIds)) {
+      if (rc.canOpenAt(nowMs)) ids.add('remote:${rc.capsuleId}');
+    }
+    return ids;
+  }
+
+  /// 仅当页面前台可见且存在 24 小时内未到期胶囊时开启局部倒计时定时器，避免后台/不可见期整页重建。
   void _syncCountdownTicker() {
-    if (!mounted) return;
+    if (!mounted || !_isAppForeground || !_isTickerVisible) {
+      _cancelCountdownTicker();
+      return;
+    }
     final now = _now;
+    _lastDueCapsuleIds = _collectDueCapsuleIds(now);
     Duration? shortest;
     final sealedLocal = widget.ritualsStore.sealedTimeCapsules;
     for (final c in sealedLocal) {
@@ -910,13 +1006,24 @@ class _TimeCapsulesPageState extends State<TimeCapsulesPage> {
               : const Duration(seconds: 15));
 
     if (desiredInterval == _activeTickerInterval) return;
-    _countdownTicker?.cancel();
-    _countdownTicker = null;
+    _cancelCountdownTicker();
     _activeTickerInterval = desiredInterval;
     if (desiredInterval != null) {
       _countdownTicker = Timer.periodic(desiredInterval, (_) {
-        if (!mounted) return;
-        setState(() {});
+        if (!mounted || !_isAppForeground || !_isTickerVisible) {
+          _cancelCountdownTicker();
+          return;
+        }
+        final tickNow = _now;
+        final nextDueIds = _collectDueCapsuleIds(tickNow);
+        final bool dueChanged =
+            nextDueIds.length != _lastDueCapsuleIds.length ||
+            !nextDueIds.every(_lastDueCapsuleIds.contains);
+        _lastDueCapsuleIds = nextDueIds;
+        _countdownNowNotifier.value = tickNow;
+        if (dueChanged) {
+          setState(() {});
+        }
         _syncCountdownTicker();
       });
     }
@@ -1247,6 +1354,7 @@ class _TimeCapsulesPageState extends State<TimeCapsulesPage> {
 
   Future<void> _confirmAndOpenEarly(TimeCapsuleEntry capsule) async {
     if (_openingCapsule || !mounted) return;
+    if (capsule.isFromPartner && capsule.hasSealedCiphertext) return;
     V3HapticsBridge.trigger('light_tap');
     final theme = _activeTheme;
     final confirmed = await showDialog<bool>(
@@ -1410,11 +1518,15 @@ class _TimeCapsulesPageState extends State<TimeCapsulesPage> {
       final theme = _activeTheme;
       final mode = await showDialog<({WaxEnvelopeDeliveryMode mode, String pass})>(
         context: context,
-        builder: (_) => _SendCapsulePartnerDialog(theme: theme),
+        builder: (_) => _SendCapsulePartnerDialog(
+          theme: theme,
+          isPaired: _isCouplePaired,
+        ),
       );
       if (!mounted || mode == null) return;
 
       final bool isShare = mode.mode == WaxEnvelopeDeliveryMode.share;
+      final bool paired = _isCouplePaired;
       final List<String> resolvedPhotos = _resolvePackableCapsulePhotoPaths(
         capsule,
       );
@@ -1443,9 +1555,13 @@ class _TimeCapsulesPageState extends State<TimeCapsulesPage> {
       final bool confirmed = await showWaxDeliveryGlowDialog(
         context,
         theme: _activeTheme,
-        title: isShare ? '确认封蜡寄出' : '确认封蜡另存',
+        title: isShare
+            ? (paired ? '确认封蜡寄出' : '确认封蜡分享')
+            : '确认封蜡另存',
         subtitle: isShare
-            ? '封缄后将调起分享寄给 TA，对方导入后仍保持火漆锁定'
+            ? (paired
+                  ? '封缄后将调起分享寄给 TA，对方导入后仍保持火漆锁定'
+                  : '封缄后将调起系统分享导出，导入后仍保持火漆锁定')
             : '火漆封缄后将保存至你选择的目录，静待启封日',
         heroLabel: '时光胶囊启封日',
         heroValue: TimeCapsuleEntry.formatDotDate(capsule.unlockAtMs),
@@ -1465,8 +1581,12 @@ class _TimeCapsulesPageState extends State<TimeCapsulesPage> {
             value: mode.pass.isNotEmpty ? '已设拆信口令保护' : '火漆礼封封装（免口令）',
           ),
         ],
-        confirmLabel: isShare ? '确认封蜡寄出' : '确认封蜡另存',
-        deliveringHint: isShare ? '正在封蜡打包寄出…' : '正在封蜡打包保存…',
+        confirmLabel: isShare
+            ? (paired ? '确认封蜡寄出' : '确认封蜡导出')
+            : '确认封蜡另存',
+        deliveringHint: isShare
+            ? (paired ? '正在封蜡打包寄出…' : '正在封蜡打包分享…')
+            : '正在封蜡打包保存…',
         deliveredHint: isShare ? '已安全封缄就绪' : '已安全保存火漆文件',
         onConfirm: () async {
           try {
@@ -1506,7 +1626,9 @@ class _TimeCapsulesPageState extends State<TimeCapsulesPage> {
         V3HapticsBridge.trigger('heart_bloom');
         GlassToast.show(
           context,
-          isShare ? '火漆时光胶囊已准备就绪，请发送给 TA' : '已保存时光胶囊火漆信文件',
+          isShare
+              ? (paired ? '火漆时光胶囊已准备就绪，请发送给 TA' : '火漆时光胶囊已准备就绪，可自由分享')
+              : '已保存时光胶囊火漆信文件',
           theme: _activeTheme,
           icon: Icons.check_circle_outline_rounded,
         );
@@ -2120,6 +2242,7 @@ class _TimeCapsulesPageState extends State<TimeCapsulesPage> {
   Widget _buildLazyMultiColumnSliver({
     required int itemCount,
     required int columns,
+    required double mainAxisExtent,
     required Widget Function(int index) itemBuilder,
   }) {
     if (columns <= 1) {
@@ -2131,30 +2254,15 @@ class _TimeCapsulesPageState extends State<TimeCapsulesPage> {
         ),
       );
     }
-    final int rowCount = (itemCount + columns - 1) ~/ columns;
-    return SliverList.builder(
-      itemCount: rowCount,
-      itemBuilder: (context, rowIdx) {
-        final int base = rowIdx * columns;
-        return Padding(
-          padding: EdgeInsets.only(bottom: rowIdx == rowCount - 1 ? 0 : 12),
-          child: IntrinsicHeight(
-            child: Row(
-              crossAxisAlignment: CrossAxisAlignment.stretch,
-              children: <Widget>[
-                for (int c = 0; c < columns; c++) ...<Widget>[
-                  if (c > 0) const SizedBox(width: 12),
-                  Expanded(
-                    child: (base + c) < itemCount
-                        ? itemBuilder(base + c)
-                        : const SizedBox.shrink(),
-                  ),
-                ],
-              ],
-            ),
-          ),
-        );
-      },
+    return SliverGrid.builder(
+      itemCount: itemCount,
+      gridDelegate: SliverGridDelegateWithFixedCrossAxisCount(
+        crossAxisCount: columns,
+        mainAxisSpacing: 12,
+        crossAxisSpacing: 12,
+        mainAxisExtent: mainAxisExtent,
+      ),
+      itemBuilder: (context, idx) => itemBuilder(idx),
     );
   }
 
@@ -2179,7 +2287,9 @@ class _TimeCapsulesPageState extends State<TimeCapsulesPage> {
         theme: theme,
         icon: Icons.mark_email_unread_outlined,
         title: '还没有封存中的时光胶囊信',
-        subtitle: '写一封信寄给明年的今天或下一个纪念日，让时光替你们保存这份心动',
+        subtitle: isCouplePaired
+            ? '写一封信寄给明年的今天或下一个纪念日，让时光替你们保存这份心动'
+            : '写一封信寄给明年的今天或下一个纪念日，让时光替你保存这份心动',
         ctaLabel: '写下第一封时光胶囊信',
         onCta: _composeNewCapsule,
         compactHeight: compactHeight,
@@ -2224,6 +2334,15 @@ class _TimeCapsulesPageState extends State<TimeCapsulesPage> {
         ),
       );
     }
+
+    final double textScale = MediaQuery.textScalerOf(context).scale(1.0).clamp(
+      1.0,
+      2.0,
+    );
+    final double remoteCardExtent =
+        (232.0 + (textScale - 1.0) * 116.0).roundToDouble();
+    final double sealedCardExtent =
+        (240.0 + (textScale - 1.0) * 135.0).roundToDouble();
 
     final int remoteCount = isCouplePaired ? remoteCapsules.length : 0;
     final double resolvedLeft = leftPadding ?? hPad;
@@ -2291,22 +2410,28 @@ class _TimeCapsulesPageState extends State<TimeCapsulesPage> {
             sliver: _buildLazyMultiColumnSliver(
               itemCount: remoteCount,
               columns: remoteCols,
+              mainAxisExtent: remoteCardExtent,
               itemBuilder: (idx) {
                 final rc = remoteCapsules[idx];
-                return RemoteTimeCapsuleDeliveryCard(
-                  key: ValueKey<String>(
-                    'capsule_remote_delivery_${rc.capsuleId}',
-                  ),
-                  store: coupleStore!,
-                  theme: theme,
-                  capsule: rc,
-                  nowMsProvider: () => _now.millisecondsSinceEpoch,
-                  onOpened: () => unawaited(
-                    _openRemoteCapsuleExperience(rc, isJustOpened: true),
-                  ),
-                  onTapRead: () => unawaited(
-                    _openRemoteCapsuleExperience(rc, isJustOpened: false),
-                  ),
+                return ValueListenableBuilder<DateTime>(
+                  valueListenable: _countdownNowNotifier,
+                  builder: (context, tickNow, _) {
+                    return RemoteTimeCapsuleDeliveryCard(
+                      key: ValueKey<String>(
+                        'capsule_remote_delivery_${rc.capsuleId}',
+                      ),
+                      store: coupleStore!,
+                      theme: theme,
+                      capsule: rc,
+                      nowMsProvider: () => tickNow.millisecondsSinceEpoch,
+                      onOpened: () => unawaited(
+                        _openRemoteCapsuleExperience(rc, isJustOpened: true),
+                      ),
+                      onTapRead: () => unawaited(
+                        _openRemoteCapsuleExperience(rc, isJustOpened: false),
+                      ),
+                    );
+                  },
                 );
               },
             ),
@@ -2352,6 +2477,7 @@ class _TimeCapsulesPageState extends State<TimeCapsulesPage> {
             sliver: _buildLazyMultiColumnSliver(
               itemCount: list.length,
               columns: localCols,
+              mainAxisExtent: sealedCardExtent,
               itemBuilder: (idx) => buildSealedCard(list[idx]),
             ),
           ),
@@ -2368,106 +2494,130 @@ class _TimeCapsulesPageState extends State<TimeCapsulesPage> {
     AdaptivePhotoTheme theme,
     bool compact,
   ) {
-    return Column(
-            mainAxisAlignment: MainAxisAlignment.spaceBetween,
-            crossAxisAlignment: CrossAxisAlignment.stretch,
+    final Widget headerBody = Row(
+      crossAxisAlignment: CrossAxisAlignment.center,
+      children: <Widget>[
+        WaxSealMedallionWidget(style: style, size: 46),
+        const SizedBox(width: 12),
+        Expanded(
+          child: Column(
+            crossAxisAlignment: CrossAxisAlignment.start,
+            mainAxisSize: MainAxisSize.min,
             children: <Widget>[
-              Row(
-                crossAxisAlignment: CrossAxisAlignment.center,
+              Wrap(
+                spacing: 6,
+                runSpacing: 4,
                 children: <Widget>[
-                  WaxSealMedallionWidget(style: style, size: 46),
-                  const SizedBox(width: 12),
-                  Expanded(
-                    child: Column(
-                      crossAxisAlignment: CrossAxisAlignment.start,
-                      children: <Widget>[
-                        Wrap(
-                          spacing: 6,
-                          runSpacing: 4,
-                          children: <Widget>[
-                            Container(
-                              padding: const EdgeInsets.symmetric(
-                                horizontal: 7,
-                                vertical: 2,
-                              ),
-                                decoration: BoxDecoration(
-                                  borderRadius: BorderRadius.circular(999),
-                                  color: isDue
-                                      ? style.waxColor.withValues(
-                                          alpha: theme.isLight ? 0.14 : 0.28,
-                                        )
-                                      : theme.surfaceSecondary,
-                                ),
-                                child: Text(
-                                  countdownText,
-                                  key: ValueKey<String>(
-                                    'capsule_countdown_${c.id}',
-                                  ),
-                                  style: ThemeTypography.metaStyle(
-                                    color: isDue
-                                        ? (theme.isLight
-                                              ? style.waxShadow
-                                              : style.emblemColor)
-                                        : theme.textSecondary,
-                                    fontSize: 10.4,
-                                    fontWeight: FontWeight.w600,
-                                  ).copyWith(
-                                    fontFeatures:
-                                        ThemeTypography.tabularFigures,
-                                  ),
-                                ),
-                            ),
-                            if (c.isFromPartner)
-                              Container(
-                                padding: const EdgeInsets.symmetric(
-                                  horizontal: 7,
-                                  vertical: 2,
-                                ),
-                                decoration: BoxDecoration(
-                                  borderRadius: BorderRadius.circular(999),
-                                  color: theme.accent.withValues(alpha: 0.14),
-                                ),
-                                child: Text(
-                                  '来自 TA',
-                                  style: ThemeTypography.metaStyle(
-                                    color: theme.accent,
-                                    fontSize: 10.4,
-                                    fontWeight: FontWeight.w600,
-                                  ),
-                                ),
-                              ),
-                          ],
+                  ValueListenableBuilder<DateTime>(
+                    valueListenable: _countdownNowNotifier,
+                    builder: (context, tickNow, _) {
+                      final liveDue = isDue || c.isDueAt(tickNow);
+                      final liveCountdown = c.countdownLabelAt(tickNow);
+                      return Container(
+                        padding: const EdgeInsets.symmetric(
+                          horizontal: 7,
+                          vertical: 2,
                         ),
-                        const SizedBox(height: 5),
-                        Text(
-                          c.title,
-                          maxLines: 2,
-                          overflow: TextOverflow.ellipsis,
-                          style: AppTheme.albumTitleStyle.copyWith(
-                            fontSize: compact ? 16 : 17.5,
-                            color: theme.textPrimary,
+                        decoration: BoxDecoration(
+                          borderRadius: BorderRadius.circular(999),
+                          color: liveDue
+                              ? style.waxColor.withValues(
+                                  alpha: theme.isLight ? 0.14 : 0.28,
+                                )
+                              : theme.surfaceSecondary,
+                        ),
+                        child: Text(
+                          liveCountdown,
+                          key: ValueKey<String>(
+                            'capsule_countdown_${c.id}',
                           ),
-                        ),
-                        const SizedBox(height: 3),
-                        Text(
-                          '封存于 ${TimeCapsuleEntry.formatDotDate(c.createdAtMs)} · 解封 ${TimeCapsuleEntry.formatDotDateTime(c.unlockAtMs)}'
-                          '${c.linkedAnniversaryTitle != null ? ' · ${c.linkedAnniversaryTitle}' : ''}',
-                          maxLines: 2,
-                          overflow: TextOverflow.ellipsis,
                           style: ThemeTypography.metaStyle(
-                            color: theme.textSecondary,
-                            fontSize: 11,
+                            color: liveDue
+                                ? (theme.isLight
+                                      ? style.waxShadow
+                                      : style.emblemColor)
+                                : theme.textSecondary,
+                            fontSize: 10.4,
+                            fontWeight: FontWeight.w600,
                           ).copyWith(
                             fontFeatures: ThemeTypography.tabularFigures,
                           ),
                         ),
-                      ],
-                    ),
+                      );
+                    },
                   ),
+                  if (c.isFromPartner)
+                    Container(
+                      padding: const EdgeInsets.symmetric(
+                        horizontal: 7,
+                        vertical: 2,
+                      ),
+                      decoration: BoxDecoration(
+                        borderRadius: BorderRadius.circular(999),
+                        color: theme.accent.withValues(alpha: 0.14),
+                      ),
+                      child: Text(
+                        '来自 TA',
+                        style: ThemeTypography.metaStyle(
+                          color: theme.accent,
+                          fontSize: 10.4,
+                          fontWeight: FontWeight.w600,
+                        ),
+                      ),
+                    ),
                 ],
               ),
-              const SizedBox(height: 12),
-              Wrap(
+              const SizedBox(height: 5),
+              Text(
+                c.title,
+                maxLines: 2,
+                overflow: TextOverflow.ellipsis,
+                style: AppTheme.albumTitleStyle.copyWith(
+                  fontSize: compact ? 16 : 17.5,
+                  color: theme.textPrimary,
+                ),
+              ),
+              const SizedBox(height: 3),
+              Text(
+                '封存于 ${TimeCapsuleEntry.formatDotDate(c.createdAtMs)} · 解封 ${TimeCapsuleEntry.formatDotDateTime(c.unlockAtMs)}'
+                '${c.linkedAnniversaryTitle != null ? ' · ${c.linkedAnniversaryTitle}' : ''}',
+                maxLines: 2,
+                overflow: TextOverflow.ellipsis,
+                style: ThemeTypography.metaStyle(
+                  color: theme.textSecondary,
+                  fontSize: 11,
+                ).copyWith(
+                  fontFeatures: ThemeTypography.tabularFigures,
+                ),
+              ),
+            ],
+          ),
+        ),
+      ],
+    );
+    return LayoutBuilder(
+      builder: (_, constraints) {
+        final bool bounded = constraints.hasBoundedHeight;
+        return Column(
+          mainAxisAlignment: MainAxisAlignment.spaceBetween,
+          crossAxisAlignment: CrossAxisAlignment.stretch,
+          mainAxisSize: bounded ? MainAxisSize.max : MainAxisSize.min,
+          children: <Widget>[
+            if (bounded)
+              Flexible(
+                child: Align(
+                  alignment: Alignment.topLeft,
+                  child: SingleChildScrollView(
+                    primary: false,
+                    physics: const NeverScrollableScrollPhysics(),
+                    child: headerBody,
+                  ),
+                ),
+              )
+            else
+              headerBody,
+            const SizedBox(height: 12),
+            Wrap(
                 spacing: 8,
                 runSpacing: 8,
                 alignment: WrapAlignment.end,
@@ -2544,34 +2694,35 @@ class _TimeCapsulesPageState extends State<TimeCapsulesPage> {
                           ),
                         ),
                       ),
-                    SpringPressable(
-                      key: ValueKey<String>('capsule_early_open_${c.id}'),
-                      onTap: () => _confirmAndOpenEarly(c),
-                      borderRadius: 999,
-                      rippleColor: theme.dangerColor,
-                      child: Container(
-                        padding: const EdgeInsets.symmetric(
-                          horizontal: 11,
-                          vertical: 6.5,
-                        ),
-                        decoration: BoxDecoration(
-                          borderRadius: BorderRadius.circular(999),
-                          color: theme.surfaceSecondary,
-                          border: Border.all(
-                            color: theme.cardBorderColor,
-                            width: theme.cardBorderWidth,
+                    if (!(c.isFromPartner && c.hasSealedCiphertext))
+                      SpringPressable(
+                        key: ValueKey<String>('capsule_early_open_${c.id}'),
+                        onTap: () => _confirmAndOpenEarly(c),
+                        borderRadius: 999,
+                        rippleColor: theme.dangerColor,
+                        child: Container(
+                          padding: const EdgeInsets.symmetric(
+                            horizontal: 11,
+                            vertical: 6.5,
                           ),
-                        ),
-                        child: Text(
-                          '紧急提前启封',
-                          style: ThemeTypography.metaStyle(
-                            color: theme.textSecondary,
-                            fontSize: 11.2,
-                            fontWeight: FontWeight.w500,
+                          decoration: BoxDecoration(
+                            borderRadius: BorderRadius.circular(999),
+                            color: theme.surfaceSecondary,
+                            border: Border.all(
+                              color: theme.cardBorderColor,
+                              width: theme.cardBorderWidth,
+                            ),
+                          ),
+                          child: Text(
+                            '紧急提前启封',
+                            style: ThemeTypography.metaStyle(
+                              color: theme.textSecondary,
+                              fontSize: 11.2,
+                              fontWeight: FontWeight.w500,
+                            ),
                           ),
                         ),
                       ),
-                    ),
                   ],
                   if (!c.isFromPartner &&
                       (!_isCouplePaired ||
@@ -2605,7 +2756,7 @@ class _TimeCapsulesPageState extends State<TimeCapsulesPage> {
                             ),
                             const SizedBox(width: 4),
                             Text(
-                              '寄给 TA',
+                              _isCouplePaired ? '寄给 TA' : '导出火漆信',
                               style: ThemeTypography.metaStyle(
                                 color: theme.textPrimary,
                                 fontSize: 11.4,
@@ -2644,6 +2795,8 @@ class _TimeCapsulesPageState extends State<TimeCapsulesPage> {
               ),
             ],
           );
+      },
+    );
   }
 
   /// 「已启封珍藏」：按年份排成「时光信笺陈列架」，支持随时重读、一键重播 4 阶开封动效、导出长信图。
@@ -2698,6 +2851,14 @@ class _TimeCapsulesPageState extends State<TimeCapsulesPage> {
         isCouplePaired && remoteOpenedCapsules.isNotEmpty;
     final double resolvedLeft = leftPadding ?? hPad;
     final double resolvedTop = topPadding ?? 2;
+    final double textScale = MediaQuery.textScalerOf(context).scale(1.0).clamp(
+      1.0,
+      2.0,
+    );
+    final double remoteOpenedExtent =
+        (220.0 + (textScale - 1.0) * 112.0).roundToDouble();
+    final double openedShelfExtent =
+        (252.0 + (textScale - 1.0) * 145.0).roundToDouble();
 
     return KeyedSubtree(
       key: const Key('capsules_archive_shelf_list'),
@@ -2747,6 +2908,7 @@ class _TimeCapsulesPageState extends State<TimeCapsulesPage> {
               sliver: _buildLazyMultiColumnSliver(
                 itemCount: remoteOpenedCapsules.length,
                 columns: columns,
+                mainAxisExtent: remoteOpenedExtent,
                 itemBuilder: (idx) {
                   final rc = remoteOpenedCapsules[idx];
                   return RemoteTimeCapsuleDeliveryCard(
@@ -2810,6 +2972,7 @@ class _TimeCapsulesPageState extends State<TimeCapsulesPage> {
               sliver: _buildLazyMultiColumnSliver(
                 itemCount: byYear[years[yearIdx]]!.length,
                 columns: columns,
+                mainAxisExtent: openedShelfExtent,
                 itemBuilder: (idx) => _buildOpenedShelfCard(
                   byYear[years[yearIdx]]![idx],
                   theme,
@@ -2862,11 +3025,10 @@ class _TimeCapsulesPageState extends State<TimeCapsulesPage> {
                 ),
               ),
             ),
-            Column(
-              mainAxisAlignment: MainAxisAlignment.spaceBetween,
-              crossAxisAlignment: CrossAxisAlignment.stretch,
-              children: <Widget>[
-                Column(
+            LayoutBuilder(
+              builder: (_, constraints) {
+                final bool bounded = constraints.hasBoundedHeight;
+                final Widget bodySection = Column(
                   crossAxisAlignment: CrossAxisAlignment.stretch,
                   mainAxisSize: MainAxisSize.min,
                   children: <Widget>[
@@ -2878,6 +3040,8 @@ class _TimeCapsulesPageState extends State<TimeCapsulesPage> {
                         children: <Widget>[
                           Text(
                             '封存于 ${TimeCapsuleEntry.formatDotDate(c.createdAtMs)} · 启封于 ${TimeCapsuleEntry.formatDotDate(openedMs)} · 跨越 $daysSpanned 天',
+                            maxLines: 2,
+                            overflow: TextOverflow.ellipsis,
                             style: ThemeTypography.metaStyle(
                               color: theme.textSecondary,
                               fontSize: 10.6,
@@ -2935,9 +3099,27 @@ class _TimeCapsulesPageState extends State<TimeCapsulesPage> {
                       ),
                     ),
                   ],
-                ),
-                const SizedBox(height: 11),
-                Wrap(
+                );
+                return Column(
+                  mainAxisAlignment: MainAxisAlignment.spaceBetween,
+                  crossAxisAlignment: CrossAxisAlignment.stretch,
+                  mainAxisSize: bounded ? MainAxisSize.max : MainAxisSize.min,
+                  children: <Widget>[
+                    if (bounded)
+                      Flexible(
+                        child: Align(
+                          alignment: Alignment.topLeft,
+                          child: SingleChildScrollView(
+                            primary: false,
+                            physics: const NeverScrollableScrollPhysics(),
+                            child: bodySection,
+                          ),
+                        ),
+                      )
+                    else
+                      bodySection,
+                    const SizedBox(height: 11),
+                    Wrap(
                   spacing: 8,
                   runSpacing: 8,
                   crossAxisAlignment: WrapCrossAlignment.center,
@@ -3040,6 +3222,8 @@ class _TimeCapsulesPageState extends State<TimeCapsulesPage> {
                   ],
                 ),
               ],
+            );
+              },
             ),
           ],
         ),
@@ -3151,9 +3335,13 @@ class _TimeCapsulesPageState extends State<TimeCapsulesPage> {
 }
 
 class _SendCapsulePartnerDialog extends StatefulWidget {
-  const _SendCapsulePartnerDialog({required this.theme});
+  const _SendCapsulePartnerDialog({
+    required this.theme,
+    this.isPaired = true,
+  });
 
   final AdaptivePhotoTheme theme;
+  final bool isPaired;
 
   @override
   State<_SendCapsulePartnerDialog> createState() =>
@@ -3162,6 +3350,7 @@ class _SendCapsulePartnerDialog extends StatefulWidget {
 
 class _SendCapsulePartnerDialogState extends State<_SendCapsulePartnerDialog> {
   late final TextEditingController _passCtrl;
+  bool _obscurePassphrase = true;
   String? _errorText;
 
   @override
@@ -3207,7 +3396,7 @@ class _SendCapsulePartnerDialogState extends State<_SendCapsulePartnerDialog> {
         ),
       ),
       title: Text(
-        '寄出火漆时光胶囊',
+        widget.isPaired ? '寄出火漆时光胶囊' : '导出火漆时光胶囊',
         style: ThemeTypography.sectionHeadingStyle(
           color: theme.textPrimary,
           fontSize: 16,
@@ -3220,7 +3409,9 @@ class _SendCapsulePartnerDialogState extends State<_SendCapsulePartnerDialog> {
           crossAxisAlignment: CrossAxisAlignment.stretch,
           children: <Widget>[
             Text(
-              '生成专属火漆信包寄给 TA，对方导入后同样保持火漆锁定，静待解封日。',
+              widget.isPaired
+                  ? '生成专属火漆信包寄给 TA，对方导入后同样保持火漆锁定，静待解封日。'
+                  : '生成专属火漆信包用于备份或分享，导入后同样保持火漆锁定，静待解封日。',
               style: AppTheme.bodyStyle.copyWith(
                 color: theme.textSecondary,
                 fontSize: 13,
@@ -3229,7 +3420,7 @@ class _SendCapsulePartnerDialogState extends State<_SendCapsulePartnerDialog> {
             ),
             const SizedBox(height: 12),
             Container(
-              padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 6),
+              padding: const EdgeInsets.only(left: 12, right: 4, top: 2, bottom: 2),
               decoration: BoxDecoration(
                 color: theme.cardSurfaceBg,
                 borderRadius: BorderRadius.circular(12),
@@ -3240,30 +3431,72 @@ class _SendCapsulePartnerDialogState extends State<_SendCapsulePartnerDialog> {
                   width: theme.cardBorderWidth,
                 ),
               ),
-              child: TextField(
-                key: const Key('capsule_send_partner_pass_input'),
-                controller: _passCtrl,
-                maxLength: 12,
-                cursorColor: theme.accent,
-                onChanged: (_) {
-                  if (_errorText != null) {
-                    setState(() => _errorText = null);
-                  }
-                },
-                style: TextStyle(color: theme.textPrimary, fontSize: 13.5),
-                decoration: InputDecoration(
-                  isDense: true,
-                  counterText: '',
-                  border: InputBorder.none,
-                  enabledBorder: InputBorder.none,
-                  focusedBorder: InputBorder.none,
-                  disabledBorder: InputBorder.none,
-                  hintText: '可选 4–12 位拆信口令（留空则无需口令直接封存）',
-                  hintStyle: ThemeTypography.metaStyle(
-                    color: theme.textSecondary,
-                    fontSize: 12,
+              child: Row(
+                children: <Widget>[
+                  Expanded(
+                    child: TextField(
+                      key: const Key('capsule_send_partner_pass_input'),
+                      controller: _passCtrl,
+                      maxLength: 12,
+                      obscureText: _obscurePassphrase,
+                      autocorrect: false,
+                      enableSuggestions: false,
+                      enableIMEPersonalizedLearning: false,
+                      enableInteractiveSelection: false,
+                      contextMenuBuilder: null,
+                      autofillHints: null,
+                      cursorColor: theme.accent,
+                      onChanged: (_) {
+                        if (_errorText != null) {
+                          setState(() => _errorText = null);
+                        }
+                      },
+                      style: TextStyle(color: theme.textPrimary, fontSize: 13.5),
+                      decoration: InputDecoration(
+                        isDense: true,
+                        counterText: '',
+                        border: InputBorder.none,
+                        enabledBorder: InputBorder.none,
+                        focusedBorder: InputBorder.none,
+                        disabledBorder: InputBorder.none,
+                        hintText: '可选 4–12 位拆信口令（留空则无需口令直接封存）',
+                        hintStyle: ThemeTypography.metaStyle(
+                          color: theme.textSecondary,
+                          fontSize: 12,
+                        ),
+                      ),
+                    ),
                   ),
-                ),
+                  Semantics(
+                    button: true,
+                    excludeSemantics: true,
+                    label: _obscurePassphrase ? '显示口令' : '隐藏口令',
+                    child: SpringPressable(
+                      key: const Key('capsule_send_passphrase_visibility_btn'),
+                      onTap: () {
+                        V3HapticsBridge.trigger('light_tap');
+                        setState(
+                          () => _obscurePassphrase = !_obscurePassphrase,
+                        );
+                      },
+                      borderRadius: 999,
+                      rippleColor: theme.accent,
+                      child: SizedBox(
+                        width: 40,
+                        height: 40,
+                        child: Center(
+                          child: Icon(
+                            _obscurePassphrase
+                                ? Icons.visibility_off_outlined
+                                : Icons.visibility_outlined,
+                            size: 17,
+                            color: theme.textSecondary,
+                          ),
+                        ),
+                      ),
+                    ),
+                  ),
+                ],
               ),
             ),
             if (_errorText != null) ...<Widget>[
@@ -3302,7 +3535,7 @@ class _SendCapsulePartnerDialogState extends State<_SendCapsulePartnerDialog> {
                   key: const Key('capsule_send_share_btn'),
                   onPressed: () => _submit(WaxEnvelopeDeliveryMode.share),
                   child: Text(
-                    '立即分享给 TA',
+                    widget.isPaired ? '立即分享给 TA' : '立即导出分享',
                     style: TextStyle(
                       color: theme.accent,
                       fontWeight: FontWeight.w600,

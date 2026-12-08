@@ -43,6 +43,7 @@ import java.util.concurrent.atomic.AtomicInteger
 import java.util.concurrent.atomic.AtomicLong
 import javax.crypto.Mac
 import javax.crypto.spec.SecretKeySpec
+import kotlin.math.abs
 
 /**
  * V11.0 局域网毫秒级实时传输纯协议规范（零 Android 依赖，兼容 minSdk 24 与纯 JVM 单测）。
@@ -65,6 +66,11 @@ object LanSyncProtocolSpec {
     const val UDP_DISCOVERY_PORT = 48721
     const val UDP_BEACON_TYPE_PROBE: Byte = 0x50 // 'P'
     const val UDP_BEACON_TYPE_PONG: Byte = 0x41 // 'A'
+    const val UDP_BEACON_TYPE_AUTH_PROBE: Byte = 0x70 // 'p' (V11.7 时间轮转认证 Probe，零静态 spaceIdHash)
+    const val UDP_BEACON_TYPE_AUTH_PONG: Byte = 0x61 // 'a' (V11.7 时间轮转认证 Pong，零静态 spaceIdHash)
+    const val UDP_AUTH_TAG_BYTES = 16
+    const val UDP_EPOCH_BUCKET_MS = 60_000L
+    const val UDP_EPOCH_SKEW_BUCKETS = 5L
     const val MAX_UDP_DISCOVERY_PACKET_BYTES = 256
 
     const val HTTP_STATUS_SWITCHING_PROTOCOLS = 101
@@ -74,6 +80,14 @@ object LanSyncProtocolSpec {
     const val HEADER_WITHYOU_STATUS = "X-WithYou-Status"
     const val HEADER_UNBIND_PROOF = "X-WithYou-Unbind-Proof"
     const val HEADER_PAIRING_TOKEN = "X-WithYou-Pairing-Token"
+    const val HEADER_AUTH_TS = "X-WithYou-Auth-Ts"
+    const val HEADER_AUTH_NONCE = "X-WithYou-Auth-Nonce"
+    const val HEADER_AUTH_MAC = "X-WithYou-Auth-Mac"
+    const val HEADER_SERVER_MAC = "X-WithYou-Server-Mac"
+    const val HEADER_AUTH_ERROR = "X-WithYou-Auth-Error"
+    const val AUTH_ERROR_CLOCK_SKEW = "CLOCK_SKEW"
+    const val AUTH_REPLAY_WINDOW_MS = 300_000L
+    const val MAX_SEEN_AUTH_NONCES = 2048
     const val STATUS_SPACE_UNBOUND = "SPACE_UNBOUND"
     const val MAX_UNBOUND_TOMBSTONES = 256
 
@@ -123,6 +137,8 @@ object LanSyncProtocolSpec {
     private val HEX_CHARS = "0123456789abcdef".toCharArray()
     private val UNBIND_HKDF_SALT = "withyou:v11:unbind-salt".toByteArray(StandardCharsets.UTF_8)
     private val UNBIND_HKDF_INFO = "withyou:v11:unbind-tombstone".toByteArray(StandardCharsets.UTF_8)
+    private val LAN_AUTH_HKDF_SALT = "withyou:v11.7:lan-ws-auth-salt".toByteArray(StandardCharsets.UTF_8)
+    private val LAN_DISC_HKDF_SALT = "withyou:v11.7:lan-udp-disc-salt".toByteArray(StandardCharsets.UTF_8)
     private const val HMAC_SHA256_ALG = "HmacSHA256"
 
     private val FORBIDDEN_VAULT_KEYWORDS = listOf(
@@ -142,6 +158,9 @@ object LanSyncProtocolSpec {
         "x-withyou-peer",
         "x-withyou-space",
         "x-withyou-pairing-token",
+        "x-withyou-auth-ts",
+        "x-withyou-auth-nonce",
+        "x-withyou-auth-mac",
     )
 
     private val SINGLE_VALUE_RESPONSE_HEADERS = setOf(
@@ -151,6 +170,7 @@ object LanSyncProtocolSpec {
         "x-withyou-peer",
         "x-withyou-status",
         "x-withyou-unbind-proof",
+        "x-withyou-server-mac",
     )
 
     data class WebSocketHandshakeRequest(
@@ -161,6 +181,9 @@ object LanSyncProtocolSpec {
         val peerId: String,
         val spaceIdHash: String = "",
         val pairingToken: String = "",
+        val authTsMs: Long = 0L,
+        val authNonce: String = "",
+        val authMac: String = "",
     )
 
     enum class HandshakeAuthDecision {
@@ -169,12 +192,21 @@ object LanSyncProtocolSpec {
         FORBIDDEN_403,
     }
 
+    enum class ClientHandshakeMacCheckResult {
+        VALID,
+        CLOCK_SKEW,
+        INVALID,
+    }
+
     data class HandshakeResponseStatus(
         val accepted: Boolean,
         val statusCode: Int,
         val spaceUnbound: Boolean,
         val withYouStatus: String,
         val unbindProof: String? = null,
+        val serverMac: String? = null,
+        val serverPeerId: String = "",
+        val authError: String? = null,
     )
 
     /** 客户端握手遇到对端返回 `HTTP/1.1 410 Gone` + `X-WithYou-Status: SPACE_UNBOUND` 时抛出的结构化异常。 */
@@ -376,6 +408,9 @@ object LanSyncProtocolSpec {
         peerId: String,
         spaceIdHash: String = "",
         pairingToken: String = "",
+        authTsMs: Long = 0L,
+        authNonce: String = "",
+        authMac: String = "",
     ): String {
         require(isSafeHeaderToken(hostHeader)) { "Unsafe Host header" }
         require(SAFE_PATH_REGEX.matches(path) && !path.contains("..")) { "Unsafe WebSocket path" }
@@ -387,7 +422,14 @@ object LanSyncProtocolSpec {
         if (pairingToken.isNotEmpty()) {
             require(isSafePeerId(pairingToken)) { "Unsafe pairingToken" }
         }
-        val sb = StringBuilder(256)
+        val cleanAuthNonce = authNonce.trim()
+        val cleanAuthMac = authMac.trim().lowercase(Locale.ROOT)
+        if (cleanAuthNonce.isNotEmpty() || cleanAuthMac.isNotEmpty() || authTsMs > 0L) {
+            require(authTsMs > 0L) { "Invalid authTsMs" }
+            require(isSafePeerId(cleanAuthNonce)) { "Unsafe authNonce" }
+            require(HEX_64_REGEX.matches(cleanAuthMac)) { "Invalid authMac" }
+        }
+        val sb = StringBuilder(384)
         sb.append("GET ").append(path).append(" HTTP/1.1\r\n")
         sb.append("Host: ").append(hostHeader).append("\r\n")
         sb.append("Upgrade: websocket\r\n")
@@ -401,6 +443,11 @@ object LanSyncProtocolSpec {
         if (pairingToken.isNotEmpty()) {
             sb.append(HEADER_PAIRING_TOKEN).append(": ").append(pairingToken).append("\r\n")
         }
+        if (authTsMs > 0L && cleanAuthNonce.isNotEmpty() && cleanAuthMac.isNotEmpty()) {
+            sb.append(HEADER_AUTH_TS).append(": ").append(authTsMs).append("\r\n")
+            sb.append(HEADER_AUTH_NONCE).append(": ").append(cleanAuthNonce).append("\r\n")
+            sb.append(HEADER_AUTH_MAC).append(": ").append(cleanAuthMac).append("\r\n")
+        }
         sb.append("\r\n")
         return sb.toString()
     }
@@ -408,18 +455,26 @@ object LanSyncProtocolSpec {
     fun buildServerHandshakeResponse(
         secWebSocketKey: String,
         serverPeerId: String = "",
+        serverMac: String = "",
     ): String {
         val acceptKey = computeWebSocketAcceptKey(secWebSocketKey)
         if (serverPeerId.isNotEmpty()) {
             require(isSafePeerId(serverPeerId)) { "Unsafe serverPeerId" }
         }
-        val sb = StringBuilder(256)
+        val cleanServerMac = serverMac.trim().lowercase(Locale.ROOT)
+        if (cleanServerMac.isNotEmpty()) {
+            require(HEX_64_REGEX.matches(cleanServerMac)) { "Invalid serverMac" }
+        }
+        val sb = StringBuilder(320)
         sb.append("HTTP/1.1 101 Switching Protocols\r\n")
         sb.append("Upgrade: websocket\r\n")
         sb.append("Connection: Upgrade\r\n")
         sb.append("Sec-WebSocket-Accept: ").append(acceptKey).append("\r\n")
         if (serverPeerId.isNotEmpty()) {
             sb.append("X-WithYou-Peer: ").append(serverPeerId).append("\r\n")
+        }
+        if (cleanServerMac.isNotEmpty()) {
+            sb.append(HEADER_SERVER_MAC).append(": ").append(cleanServerMac).append("\r\n")
         }
         sb.append("\r\n")
         return sb.toString()
@@ -488,6 +543,16 @@ object LanSyncProtocolSpec {
         if (rawSpaceHash.isNotEmpty() && !isSafePeerId(rawSpaceHash)) return null
         val rawPairingToken = headers[HEADER_PAIRING_TOKEN.lowercase(Locale.ROOT)]?.trim().orEmpty()
         if (rawPairingToken.isNotEmpty() && !isSafePeerId(rawPairingToken)) return null
+        val rawAuthTs = headers[HEADER_AUTH_TS.lowercase(Locale.ROOT)]?.trim().orEmpty()
+        val rawAuthNonce = headers[HEADER_AUTH_NONCE.lowercase(Locale.ROOT)]?.trim().orEmpty()
+        val rawAuthMac = headers[HEADER_AUTH_MAC.lowercase(Locale.ROOT)]?.trim()?.lowercase(Locale.ROOT).orEmpty()
+        var parsedAuthTs = 0L
+        if (rawAuthTs.isNotEmpty() || rawAuthNonce.isNotEmpty() || rawAuthMac.isNotEmpty()) {
+            parsedAuthTs = rawAuthTs.toLongOrNull() ?: return null
+            if (parsedAuthTs <= 0L) return null
+            if (rawAuthNonce.isEmpty() || !isSafePeerId(rawAuthNonce)) return null
+            if (rawAuthMac.length != 64 || !HEX_64_REGEX.matches(rawAuthMac)) return null
+        }
         return WebSocketHandshakeRequest(
             method = method,
             path = path,
@@ -496,6 +561,200 @@ object LanSyncProtocolSpec {
             peerId = peerId,
             spaceIdHash = rawSpaceHash,
             pairingToken = rawPairingToken,
+            authTsMs = parsedAuthTs,
+            authNonce = rawAuthNonce,
+            authMac = rawAuthMac,
+        )
+    }
+
+    /** 基于空间主密钥派生 32 字节局域网 WS 双向握手鉴权密钥（HKDF-SHA256，与 spaceIdHash 域分离）。 */
+    fun deriveLanAuthKey(spaceMasterKey: ByteArray, spaceIdHash: String = ""): ByteArray {
+        require(spaceMasterKey.isNotEmpty()) { "spaceMasterKey must not be empty" }
+        val cleanHash = spaceIdHash.trim()
+        val infoStr = if (cleanHash.isNotEmpty()) {
+            "withyou:v11.7:lan-ws-auth-v1|$cleanHash"
+        } else {
+            "withyou:v11.7:lan-ws-auth-v1"
+        }
+        return hkdfSha256(
+            ikm = spaceMasterKey,
+            salt = LAN_AUTH_HKDF_SALT,
+            info = infoStr.toByteArray(StandardCharsets.UTF_8),
+            outputLen = 32,
+        )
+    }
+
+    /** 基于空间主密钥派生 32 字节局域网 UDP 时间轮转发现标签密钥（HKDF-SHA256，绝不广播静态 spaceIdHash）。 */
+    fun deriveLanDiscoveryKey(spaceMasterKey: ByteArray, spaceIdHash: String = ""): ByteArray {
+        require(spaceMasterKey.isNotEmpty()) { "spaceMasterKey must not be empty" }
+        val cleanHash = spaceIdHash.trim()
+        val infoStr = if (cleanHash.isNotEmpty()) {
+            "withyou:v11.7:lan-udp-disc-v1|$cleanHash"
+        } else {
+            "withyou:v11.7:lan-udp-disc-v1"
+        }
+        return hkdfSha256(
+            ikm = spaceMasterKey,
+            salt = LAN_DISC_HKDF_SALT,
+            info = infoStr.toByteArray(StandardCharsets.UTF_8),
+            outputLen = 32,
+        )
+    }
+
+    fun generateAuthNonceHex(random: SecureRandom = SecureRandom()): String {
+        val raw = ByteArray(16)
+        random.nextBytes(raw)
+        return bytesToLowerHex(raw)
+    }
+
+    /** 计算客户端 WS 握手 HMAC 证明（绑定 spaceIdHash / peerId / clientKey / authTsMs / authNonce）。 */
+    fun computeClientHandshakeMacHex(
+        lanAuthKey: ByteArray,
+        spaceIdHash: String,
+        peerId: String,
+        clientKey: String,
+        authTsMs: Long,
+        authNonce: String,
+    ): String {
+        require(lanAuthKey.isNotEmpty()) { "lanAuthKey must not be empty" }
+        val cleanSpace = spaceIdHash.trim()
+        val cleanPeer = peerId.trim()
+        val cleanKey = clientKey.trim()
+        val cleanNonce = authNonce.trim()
+        require(cleanSpace.isNotEmpty() && isSafePeerId(cleanSpace)) { "Unsafe spaceIdHash" }
+        require(cleanPeer.isNotEmpty() && isSafePeerId(cleanPeer)) { "Unsafe peerId" }
+        require(isValidWebSocketClientKey(cleanKey)) { "Invalid clientKey" }
+        require(authTsMs > 0L) { "Invalid authTsMs" }
+        require(cleanNonce.isNotEmpty() && isSafePeerId(cleanNonce)) { "Unsafe authNonce" }
+        val mac = Mac.getInstance(HMAC_SHA256_ALG)
+        mac.init(SecretKeySpec(lanAuthKey, HMAC_SHA256_ALG))
+        val msg = "withyou:v11.7:ws_client_auth|$cleanSpace|$cleanPeer|$cleanKey|$authTsMs|$cleanNonce"
+            .toByteArray(StandardCharsets.UTF_8)
+        return bytesToLowerHex(mac.doFinal(msg))
+    }
+
+    /**
+     * 细粒度常时校验客户端 WS 握手认证头与防重放时间窗（±5 分钟）：
+     * - 仅当 MAC 密码学完全匹配但时间偏移超过 `maxSkewMs` 时返回 [ClientHandshakeMacCheckResult.CLOCK_SKEW]，
+     *   绝不向未持密钥的第三方泄露本机时钟状态；
+     * - 其余失败一律返回 [ClientHandshakeMacCheckResult.INVALID]。
+     */
+    fun evaluateClientHandshakeMac(
+        lanAuthKey: ByteArray?,
+        spaceIdHash: String,
+        peerId: String,
+        clientKey: String,
+        authTsMs: Long,
+        authNonce: String,
+        actualMacHex: String?,
+        nowMs: Long = System.currentTimeMillis(),
+        maxSkewMs: Long = AUTH_REPLAY_WINDOW_MS,
+    ): ClientHandshakeMacCheckResult {
+        if (lanAuthKey == null || lanAuthKey.isEmpty()) return ClientHandshakeMacCheckResult.INVALID
+        if (authTsMs <= 0L) return ClientHandshakeMacCheckResult.INVALID
+        val cleanNonce = authNonce.trim()
+        val cleanActual = actualMacHex?.trim()?.lowercase(Locale.ROOT).orEmpty()
+        if (cleanNonce.isEmpty() || !isSafePeerId(cleanNonce)) return ClientHandshakeMacCheckResult.INVALID
+        if (cleanActual.length != 64 || !HEX_64_REGEX.matches(cleanActual)) return ClientHandshakeMacCheckResult.INVALID
+        val expected = try {
+            computeClientHandshakeMacHex(lanAuthKey, spaceIdHash, peerId, clientKey, authTsMs, cleanNonce)
+        } catch (_: Throwable) {
+            return ClientHandshakeMacCheckResult.INVALID
+        }
+        val macMatched = MessageDigest.isEqual(
+            expected.toByteArray(StandardCharsets.US_ASCII),
+            cleanActual.toByteArray(StandardCharsets.US_ASCII),
+        )
+        if (!macMatched) return ClientHandshakeMacCheckResult.INVALID
+        return if (abs(nowMs - authTsMs) > maxSkewMs) {
+            ClientHandshakeMacCheckResult.CLOCK_SKEW
+        } else {
+            ClientHandshakeMacCheckResult.VALID
+        }
+    }
+
+    /** 常时校验客户端 WS 握手认证头与防重放时间窗（±5 分钟）。 */
+    fun verifyClientHandshakeMac(
+        lanAuthKey: ByteArray?,
+        spaceIdHash: String,
+        peerId: String,
+        clientKey: String,
+        authTsMs: Long,
+        authNonce: String,
+        actualMacHex: String?,
+        nowMs: Long = System.currentTimeMillis(),
+        maxSkewMs: Long = AUTH_REPLAY_WINDOW_MS,
+    ): Boolean = evaluateClientHandshakeMac(
+        lanAuthKey = lanAuthKey,
+        spaceIdHash = spaceIdHash,
+        peerId = peerId,
+        clientKey = clientKey,
+        authTsMs = authTsMs,
+        authNonce = authNonce,
+        actualMacHex = actualMacHex,
+        nowMs = nowMs,
+        maxSkewMs = maxSkewMs,
+    ) == ClientHandshakeMacCheckResult.VALID
+
+    /** 计算服务端 101 响应双向认证 HMAC 证明（向客户端证明服务端同样持有 spaceMasterKey）。 */
+    fun computeServerHandshakeMacHex(
+        lanAuthKey: ByteArray,
+        spaceIdHash: String,
+        serverPeerId: String,
+        clientPeerId: String,
+        clientKey: String,
+        authTsMs: Long,
+        authNonce: String,
+    ): String {
+        require(lanAuthKey.isNotEmpty()) { "lanAuthKey must not be empty" }
+        val cleanSpace = spaceIdHash.trim()
+        val cleanSrvPeer = serverPeerId.trim()
+        val cleanCliPeer = clientPeerId.trim()
+        val cleanKey = clientKey.trim()
+        val cleanNonce = authNonce.trim()
+        require(cleanSpace.isNotEmpty() && isSafePeerId(cleanSpace)) { "Unsafe spaceIdHash" }
+        require(cleanSrvPeer.isEmpty() || isSafePeerId(cleanSrvPeer)) { "Unsafe serverPeerId" }
+        require(cleanCliPeer.isNotEmpty() && isSafePeerId(cleanCliPeer)) { "Unsafe clientPeerId" }
+        require(isValidWebSocketClientKey(cleanKey)) { "Invalid clientKey" }
+        require(authTsMs > 0L) { "Invalid authTsMs" }
+        require(cleanNonce.isNotEmpty() && isSafePeerId(cleanNonce)) { "Unsafe authNonce" }
+        val mac = Mac.getInstance(HMAC_SHA256_ALG)
+        mac.init(SecretKeySpec(lanAuthKey, HMAC_SHA256_ALG))
+        val msg = "withyou:v11.7:ws_server_auth|$cleanSpace|$cleanSrvPeer|$cleanCliPeer|$cleanKey|$authTsMs|$cleanNonce"
+            .toByteArray(StandardCharsets.UTF_8)
+        return bytesToLowerHex(mac.doFinal(msg))
+    }
+
+    /** 常时校验服务端 101 响应携带的 `X-WithYou-Server-Mac`。 */
+    fun verifyServerHandshakeMac(
+        lanAuthKey: ByteArray?,
+        spaceIdHash: String,
+        serverPeerId: String,
+        clientPeerId: String,
+        clientKey: String,
+        authTsMs: Long,
+        authNonce: String,
+        actualServerMacHex: String?,
+    ): Boolean {
+        if (lanAuthKey == null || lanAuthKey.isEmpty()) return false
+        val cleanActual = actualServerMacHex?.trim()?.lowercase(Locale.ROOT).orEmpty()
+        if (cleanActual.length != 64 || !HEX_64_REGEX.matches(cleanActual)) return false
+        val expected = try {
+            computeServerHandshakeMacHex(
+                lanAuthKey = lanAuthKey,
+                spaceIdHash = spaceIdHash,
+                serverPeerId = serverPeerId,
+                clientPeerId = clientPeerId,
+                clientKey = clientKey,
+                authTsMs = authTsMs,
+                authNonce = authNonce,
+            )
+        } catch (_: Throwable) {
+            return false
+        }
+        return MessageDigest.isEqual(
+            expected.toByteArray(StandardCharsets.US_ASCII),
+            cleanActual.toByteArray(StandardCharsets.US_ASCII),
         )
     }
 
@@ -680,9 +939,17 @@ object LanSyncProtocolSpec {
         return sb.toString()
     }
 
-    fun buildForbiddenHandshakeResponse(): String =
-        "HTTP/1.1 $HTTP_STATUS_FORBIDDEN Forbidden\r\n" +
-            "Connection: close\r\n\r\n"
+    fun buildForbiddenHandshakeResponse(authError: String? = null): String {
+        val sb = StringBuilder(96)
+        sb.append("HTTP/1.1 ").append(HTTP_STATUS_FORBIDDEN).append(" Forbidden\r\n")
+        val cleanErr = authError?.trim().orEmpty()
+        if (cleanErr.isNotEmpty()) {
+            require(isSafeHeaderToken(cleanErr)) { "Unsafe $HEADER_AUTH_ERROR header" }
+            sb.append(HEADER_AUTH_ERROR).append(": ").append(cleanErr).append("\r\n")
+        }
+        sb.append("Connection: close\r\n\r\n")
+        return sb.toString()
+    }
 
     fun buildConflictHandshakeResponse(): String =
         "HTTP/1.1 $HTTP_STATUS_CONFLICT Conflict\r\n" +
@@ -733,6 +1000,9 @@ object LanSyncProtocolSpec {
         }
         val withYouStatus = headers[HEADER_WITHYOU_STATUS.lowercase(Locale.ROOT)].orEmpty()
         val unbindProof = headers[HEADER_UNBIND_PROOF.lowercase(Locale.ROOT)]?.takeIf { it.isNotEmpty() }
+        val serverMac = headers[HEADER_SERVER_MAC.lowercase(Locale.ROOT)]?.trim()?.lowercase(Locale.ROOT)?.takeIf { it.isNotEmpty() }
+        val serverPeerId = headers["x-withyou-peer"]?.trim().orEmpty()
+        val authError = headers[HEADER_AUTH_ERROR.lowercase(Locale.ROOT)]?.trim()?.takeIf { it.isNotEmpty() }
         val isUnbound = statusCode == HTTP_STATUS_GONE &&
             withYouStatus.equals(STATUS_SPACE_UNBOUND, ignoreCase = true)
         val accepted = statusCode == HTTP_STATUS_SWITCHING_PROTOCOLS &&
@@ -743,6 +1013,9 @@ object LanSyncProtocolSpec {
             spaceUnbound = isUnbound,
             withYouStatus = withYouStatus,
             unbindProof = unbindProof,
+            serverMac = serverMac,
+            serverPeerId = serverPeerId,
+            authError = authError,
         )
     }
 
@@ -1555,6 +1828,141 @@ object LanSyncProtocolSpec {
         )
     }
 
+    /**
+     * V11.7 时间轮转认证型 UDP 发现包：不携带静态 `spaceIdHash`，仅广播 16 字节截断 HMAC 标签与分钟级轮转桶。
+     * 布局：`[4B "WYL1"][1B type 'p'/'a'][2B wsPort][8B epochMinute][1B tagLen=16][16B authTag][1B peerLen][peerId]`
+     */
+    data class AuthenticatedUdpDiscoveryPacket(
+        val isProbe: Boolean,
+        val epochMinute: Long,
+        val authTag: ByteArray,
+        val peerId: String,
+        val wsPort: Int,
+    ) {
+        override fun equals(other: Any?): Boolean {
+            if (this === other) return true
+            if (other !is AuthenticatedUdpDiscoveryPacket) return false
+            return isProbe == other.isProbe &&
+                epochMinute == other.epochMinute &&
+                wsPort == other.wsPort &&
+                peerId == other.peerId &&
+                authTag.contentEquals(other.authTag)
+        }
+
+        override fun hashCode(): Int {
+            var result = isProbe.hashCode()
+            result = 31 * result + epochMinute.hashCode()
+            result = 31 * result + wsPort
+            result = 31 * result + peerId.hashCode()
+            result = 31 * result + authTag.contentHashCode()
+            return result
+        }
+    }
+
+    fun computeUdpDiscoveryTag16(
+        discoveryKey: ByteArray,
+        isProbe: Boolean,
+        epochMinute: Long,
+        peerId: String,
+        wsPort: Int,
+    ): ByteArray {
+        require(discoveryKey.isNotEmpty()) { "discoveryKey must not be empty" }
+        val cleanPeer = peerId.trim()
+        require(cleanPeer.isNotEmpty() && isSafePeerId(cleanPeer)) { "Unsafe peerId for UDP auth tag" }
+        require(wsPort in 1024..65535) { "UDP discovery wsPort out of range: $wsPort" }
+        val kind = if (isProbe) "P" else "A"
+        val mac = Mac.getInstance(HMAC_SHA256_ALG)
+        mac.init(SecretKeySpec(discoveryKey, HMAC_SHA256_ALG))
+        val full = mac.doFinal("withyou:v11.7:udp_disc|$kind|$epochMinute|$cleanPeer|$wsPort".toByteArray(StandardCharsets.UTF_8))
+        return full.copyOf(UDP_AUTH_TAG_BYTES)
+    }
+
+    fun encodeAuthenticatedUdpDiscoveryPacket(
+        isProbe: Boolean,
+        discoveryKey: ByteArray,
+        peerId: String,
+        wsPort: Int,
+        epochMinute: Long = System.currentTimeMillis() / UDP_EPOCH_BUCKET_MS,
+    ): ByteArray {
+        val cleanPeer = peerId.trim()
+        require(wsPort in 1024..65535) { "UDP discovery wsPort out of range: $wsPort" }
+        require(cleanPeer.isNotEmpty() && isSafePeerId(cleanPeer)) { "Unsafe peerId for UDP discovery" }
+        val peerBytes = cleanPeer.toByteArray(StandardCharsets.US_ASCII)
+        require(peerBytes.size <= 64) { "UDP discovery peerId too long" }
+        val tag16 = computeUdpDiscoveryTag16(discoveryKey, isProbe, epochMinute, cleanPeer, wsPort)
+        val totalSize = 4 + 1 + 2 + 8 + 1 + UDP_AUTH_TAG_BYTES + 1 + peerBytes.size
+        require(totalSize <= MAX_UDP_DISCOVERY_PACKET_BYTES) { "Authenticated UDP discovery packet too large" }
+        val buf = ByteBuffer.allocate(totalSize).order(ByteOrder.BIG_ENDIAN)
+        buf.put(PACKET_MAGIC)
+        buf.put(if (isProbe) UDP_BEACON_TYPE_AUTH_PROBE else UDP_BEACON_TYPE_AUTH_PONG)
+        buf.putShort(wsPort.toShort())
+        buf.putLong(epochMinute)
+        buf.put(UDP_AUTH_TAG_BYTES.toByte())
+        buf.put(tag16)
+        buf.put(peerBytes.size.toByte())
+        buf.put(peerBytes)
+        return buf.array()
+    }
+
+    fun decodeAuthenticatedUdpDiscoveryPacket(
+        bytes: ByteArray,
+        length: Int = bytes.size,
+    ): AuthenticatedUdpDiscoveryPacket? {
+        val minSize = 4 + 1 + 2 + 8 + 1 + UDP_AUTH_TAG_BYTES + 1 + 1
+        if (length < minSize || length > MAX_UDP_DISCOVERY_PACKET_BYTES || length > bytes.size) return null
+        if (!hasPacketMagic(bytes)) return null
+        val isProbe = when (bytes[4]) {
+            UDP_BEACON_TYPE_AUTH_PROBE -> true
+            UDP_BEACON_TYPE_AUTH_PONG -> false
+            else -> return null
+        }
+        val buf = ByteBuffer.wrap(bytes, 5, length - 5).order(ByteOrder.BIG_ENDIAN)
+        val wsPort = buf.short.toInt() and 0xFFFF
+        if (wsPort !in 1024..65535) return null
+        val epochMinute = buf.long
+        if (epochMinute <= 0L) return null
+        val tagLen = buf.get().toInt() and 0xFF
+        if (tagLen != UDP_AUTH_TAG_BYTES || buf.remaining() < tagLen + 2) return null
+        val authTag = ByteArray(tagLen)
+        buf.get(authTag)
+        val peerLen = buf.get().toInt() and 0xFF
+        if (peerLen <= 0 || peerLen > 64 || buf.remaining() != peerLen) return null
+        val peerBytes = ByteArray(peerLen)
+        buf.get(peerBytes)
+        val peerStr = String(peerBytes, StandardCharsets.US_ASCII)
+        if (!isSafePeerId(peerStr)) return null
+        return AuthenticatedUdpDiscoveryPacket(
+            isProbe = isProbe,
+            epochMinute = epochMinute,
+            authTag = authTag,
+            peerId = peerStr,
+            wsPort = wsPort,
+        )
+    }
+
+    fun verifyAuthenticatedUdpDiscoveryPacket(
+        packet: AuthenticatedUdpDiscoveryPacket,
+        discoveryKey: ByteArray?,
+        nowMs: Long = System.currentTimeMillis(),
+    ): Boolean {
+        if (discoveryKey == null || discoveryKey.isEmpty()) return false
+        if (packet.authTag.size != UDP_AUTH_TAG_BYTES) return false
+        val currentBucket = nowMs / UDP_EPOCH_BUCKET_MS
+        if (abs(packet.epochMinute - currentBucket) > UDP_EPOCH_SKEW_BUCKETS) return false
+        val expected = try {
+            computeUdpDiscoveryTag16(
+                discoveryKey = discoveryKey,
+                isProbe = packet.isProbe,
+                epochMinute = packet.epochMinute,
+                peerId = packet.peerId,
+                wsPort = packet.wsPort,
+            )
+        } catch (_: Throwable) {
+            return false
+        }
+        return MessageDigest.isEqual(expected, packet.authTag)
+    }
+
     fun isLikelyEmulatorNat(localIps: List<String>, gateway: String?): Boolean {
         val cleanGw = gateway?.trim().orEmpty()
         val hasEmulatorIp = localIps.any { ip ->
@@ -1625,6 +2033,7 @@ class LanSyncServerController(
         val socket: Socket,
         val output: OutputStream,
         val isClientRole: Boolean,
+        val authenticated: Boolean = false,
         val connectedAtMs: Long = System.currentTimeMillis(),
     ) {
         val writeLock = Any()
@@ -1697,6 +2106,12 @@ class LanSyncServerController(
     @Volatile
     private var gatewayFallbackUnbindKey: ByteArray? = null
 
+    @Volatile
+    private var expectedLanAuthKey: ByteArray? = null
+
+    @Volatile
+    private var expectedLanDiscoveryKey: ByteArray? = null
+
     private val udpDiscoveryRunning = AtomicBoolean(false)
     private val rescanNonce = AtomicInteger(0)
     private val lastGatewayDirectProbeMs = AtomicLong(0L)
@@ -1722,10 +2137,27 @@ class LanSyncServerController(
     private val unboundLock = Any()
     private val ackOffsetsLock = Any()
     private val discoveredPeersLock = Any()
+    private val udpRateLimitLock = Any()
+
+    private class UdpPeerRateBucket(
+        var windowStartMs: Long,
+        var packetCount: Int,
+        var lastPongAtMs: Long,
+    )
 
     // Key 为 "$peerId#in#$connId" 或 "$peerId#out#$connId"，防双端互连互踢及未验证重复 peerId 顶替真伴侣
     private val sessions = ConcurrentHashMap<String, PeerSession>()
     private val pendingNsdResolves = ConcurrentHashMap.newKeySet<String>()
+
+    private val seenAuthNonces = object : LinkedHashMap<String, Long>(64, 0.75f, true) {
+        override fun removeEldestEntry(eldest: MutableMap.MutableEntry<String, Long>?): Boolean =
+            size > LanSyncProtocolSpec.MAX_SEEN_AUTH_NONCES
+    }
+
+    private val udpRateLimitByIp = object : LinkedHashMap<String, UdpPeerRateBucket>(32, 0.75f, true) {
+        override fun removeEldestEntry(eldest: MutableMap.MutableEntry<String, UdpPeerRateBucket>?): Boolean =
+            size > MAX_UDP_RATE_LIMIT_IPS
+    }
 
     private val discoveredPeers = object : LinkedHashMap<String, DiscoveredPeer>(32, 0.75f, true) {
         override fun removeEldestEntry(eldest: MutableMap.MutableEntry<String, DiscoveredPeer>?): Boolean =
@@ -1748,6 +2180,24 @@ class LanSyncServerController(
     }
 
     private val threadSeq = AtomicInteger(0)
+    private val daemonLoopSeq = AtomicInteger(0)
+    // 独立常驻后台循环执行器（专供 acceptLoop / udpReceiveLoop / udpBeaconLoop），与连接读写 ioExecutor 严格物理隔离
+    private val daemonLoopExecutor: ThreadPoolExecutor = ThreadPoolExecutor(
+        DAEMON_LOOP_POOL_SIZE,
+        DAEMON_LOOP_POOL_SIZE,
+        IO_KEEP_ALIVE_SECONDS,
+        TimeUnit.SECONDS,
+        ArrayBlockingQueue(8),
+        ThreadFactory { runnable ->
+            Thread(runnable, "withyou-lan-loop-${daemonLoopSeq.incrementAndGet()}").apply {
+                isDaemon = true
+            }
+        },
+        ThreadPoolExecutor.AbortPolicy(),
+    ).apply {
+        allowCoreThreadTimeOut(true)
+    }
+
     private val ioExecutor: ThreadPoolExecutor = ThreadPoolExecutor(
         IO_CORE_POOL_SIZE,
         IO_MAX_POOL_SIZE,
@@ -1817,6 +2267,11 @@ class LanSyncServerController(
         val evictExpected = synchronized(lifecycleLock) {
             if (constantTimeAsciiEquals(expectedSpaceIdHash, clean)) {
                 expectedSpaceIdHash = ""
+                expectedPairingToken = ""
+                replaceGatewayFallbackUnbindKeyLocked(null)
+                replaceLanAuthKeyLocked(null)
+                replaceLanDiscoveryKeyLocked(null)
+                seenAuthNonces.clear()
                 true
             } else {
                 false
@@ -1836,6 +2291,7 @@ class LanSyncServerController(
 
     fun setUnboundSpaceHashes(hashes: Collection<String>) {
         val preservedKeys = HashMap<String, ByteArray>()
+        val activeTombstones = HashSet<String>()
         synchronized(unboundLock) {
             for ((k, v) in unboundTombstones) {
                 if (v != null && v.isNotEmpty()) {
@@ -1848,21 +2304,62 @@ class LanSyncServerController(
                 if (!LanSyncProtocolSpec.isSafePeerId(clean)) continue
                 val existingKey = preservedKeys.remove(clean)
                 unboundTombstones[clean] = existingKey
+                activeTombstones.add(clean)
             }
         }
         for (leftover in preservedKeys.values) {
             Arrays.fill(leftover, 0.toByte())
         }
+        if (activeTombstones.isNotEmpty()) {
+            evictSessionsMatchingTombstones(activeTombstones)
+        }
     }
 
     fun setUnboundSpaceTombstones(tombstones: Map<String, ByteArray?>) {
+        val activeTombstones = HashSet<String>()
         synchronized(unboundLock) {
             clearUnboundTombstonesLocked()
             for ((rawHash, rawKey) in tombstones) {
                 val clean = rawHash.trim()
                 if (!LanSyncProtocolSpec.isSafePeerId(clean)) continue
                 unboundTombstones[clean] = rawKey?.takeIf { it.isNotEmpty() }?.copyOf()
+                activeTombstones.add(clean)
             }
+        }
+        if (activeTombstones.isNotEmpty()) {
+            evictSessionsMatchingTombstones(activeTombstones)
+        }
+    }
+
+    private fun evictSessionsMatchingTombstones(tombstoneHashes: Set<String>) {
+        if (tombstoneHashes.isEmpty()) return
+        val evictExpected = synchronized(lifecycleLock) {
+            val currentExpected = expectedSpaceIdHash
+            if (currentExpected.isNotEmpty() &&
+                tombstoneHashes.any { constantTimeAsciiEquals(currentExpected, it) }
+            ) {
+                expectedSpaceIdHash = ""
+                expectedPairingToken = ""
+                replaceGatewayFallbackUnbindKeyLocked(null)
+                replaceLanAuthKeyLocked(null)
+                replaceLanDiscoveryKeyLocked(null)
+                seenAuthNonces.clear()
+                true
+            } else {
+                false
+            }
+        }
+        val toClose = ArrayList<PeerSession>()
+        for (session in sessions.values) {
+            if (evictExpected ||
+                (session.spaceIdHash.isNotEmpty() &&
+                    tombstoneHashes.any { constantTimeAsciiEquals(session.spaceIdHash, it) })
+            ) {
+                toClose.add(session)
+            }
+        }
+        for (session in toClose) {
+            removeAndNotifyDisconnect(session)
         }
     }
 
@@ -1893,6 +2390,8 @@ class LanSyncServerController(
         expectedSpaceIdHash: String = "",
         expectedPairingToken: String = "",
         gatewayUnbindKey: ByteArray? = null,
+        lanAuthKey: ByteArray? = null,
+        lanDiscoveryKey: ByteArray? = null,
     ): Int {
         require(LanSyncProtocolSpec.isSafePeerId(localPeerId)) { "Unsafe localPeerId: $localPeerId" }
         require(preferredPort == 0 || preferredPort in 1024..65535) {
@@ -1912,15 +2411,30 @@ class LanSyncServerController(
             if (closed.get()) {
                 throw IOException("LanSyncServerController has been closed")
             }
+            val prevAuthKeyCopy = expectedLanAuthKey?.copyOf()
+            val hadLanAuthKey = prevAuthKeyCopy != null && prevAuthKeyCopy.isNotEmpty()
+            val hasNewLanAuthKey = lanAuthKey != null && lanAuthKey.isNotEmpty()
+            val authKeyUpgraded = !hadLanAuthKey && hasNewLanAuthKey
+            val authKeyRotated = hadLanAuthKey && hasNewLanAuthKey &&
+                !MessageDigest.isEqual(prevAuthKeyCopy, lanAuthKey)
+            prevAuthKeyCopy?.let { Arrays.fill(it, 0.toByte()) }
+
             replaceGatewayFallbackUnbindKeyLocked(gatewayUnbindKey)
+            replaceLanAuthKeyLocked(lanAuthKey)
+            replaceLanDiscoveryKeyLocked(lanDiscoveryKey)
             if (running.get()) {
                 val prevSpaceHash = this.expectedSpaceIdHash
                 this.localPeerId = localPeerId
                 this.expectedSpaceIdHash = cleanSpaceHash
                 this.expectedPairingToken = cleanPairingToken
-                if (prevSpaceHash != cleanSpaceHash) {
+                val spaceChanged = prevSpaceHash != cleanSpaceHash
+                if (spaceChanged || authKeyUpgraded || authKeyRotated) {
+                    seenAuthNonces.clear()
                     for (session in sessions.values) {
-                        if (!constantTimeAsciiEquals(session.spaceIdHash, cleanSpaceHash)) {
+                        val kickForSpace = spaceChanged && !constantTimeAsciiEquals(session.spaceIdHash, cleanSpaceHash)
+                        val kickForAuthUpgrade = hasNewLanAuthKey && !session.authenticated
+                        val kickForAuthRotation = authKeyRotated
+                        if (kickForSpace || kickForAuthUpgrade || kickForAuthRotation) {
                             staleSessionsToKick.add(session)
                         }
                     }
@@ -1933,6 +2447,7 @@ class LanSyncServerController(
                 this.localPeerId = localPeerId
                 this.expectedSpaceIdHash = cleanSpaceHash
                 this.expectedPairingToken = cleanPairingToken
+                seenAuthNonces.clear()
                 var createdSocket: ServerSocket? = null
                 try {
                     val detectedLanIp = findLocalLanIpAddress()
@@ -1957,8 +2472,8 @@ class LanSyncServerController(
                     boundPort = socket.localPort
                     running.set(true)
 
-                    if (!executeIoSafely { acceptLoop(socket) }) {
-                        throw IOException("Failed to schedule LAN acceptLoop on bounded IO executor")
+                    if (!executeDaemonLoopSafely { acceptLoop(socket) }) {
+                        throw IOException("Failed to schedule LAN acceptLoop on bounded daemon loop executor")
                     }
                     if (advertiseNsd) {
                         registerNsdServiceSafe(localPeerId, boundPort)
@@ -2138,6 +2653,8 @@ class LanSyncServerController(
         remotePeerIdHint: String? = null,
         spaceIdHash: String = "",
         unbindKey: ByteArray? = null,
+        pairingToken: String = "",
+        lanAuthKey: ByteArray? = null,
     ): String {
         if (closed.get()) {
             throw IOException("LanSyncServerController has been closed")
@@ -2150,11 +2667,25 @@ class LanSyncServerController(
         if (remotePeerIdHint != null) {
             require(LanSyncProtocolSpec.isSafePeerId(remotePeerIdHint)) { "Unsafe remotePeerIdHint" }
         }
+        val cleanPairingToken = pairingToken.trim()
+        if (cleanPairingToken.isNotEmpty()) {
+            require(LanSyncProtocolSpec.isSafePeerId(cleanPairingToken)) { "Unsafe pairingToken" }
+        }
 
         val cleanHost = host.trim().removePrefix("[").removeSuffix("]")
+        val currentBoundPort = boundPort
+        if (running.get() &&
+            currentBoundPort in 1024..65535 &&
+            port == currentBoundPort &&
+            isSelfLocalAddress(cleanHost)
+        ) {
+            throw IllegalArgumentException("Blocked self-connection to local LAN server ($cleanHost:$port)")
+        }
+
         val hostHeader = if (cleanHost.contains(':')) "[$cleanHost]:$port" else "$cleanHost:$port"
         val socket = Socket()
         var registeredSession: PeerSession? = null
+        val effectiveAuthKey = lanAuthKey?.takeIf { it.isNotEmpty() }
         try {
             socket.tcpNoDelay = true
             socket.connect(InetSocketAddress(InetAddress.getByName(cleanHost), port), CONNECT_TIMEOUT_MS)
@@ -2162,13 +2693,32 @@ class LanSyncServerController(
             socket.soTimeout = HANDSHAKE_TIMEOUT_MS
 
             val clientKey = LanSyncProtocolSpec.generateWebSocketClientKey(secureRandom)
+            val cleanSpaceHash = spaceIdHash.trim()
+            var authTsMs = 0L
+            var authNonce = ""
+            var authMac = ""
+            if (effectiveAuthKey != null && cleanSpaceHash.isNotEmpty()) {
+                authTsMs = System.currentTimeMillis()
+                authNonce = LanSyncProtocolSpec.generateAuthNonceHex(secureRandom)
+                authMac = LanSyncProtocolSpec.computeClientHandshakeMacHex(
+                    lanAuthKey = effectiveAuthKey,
+                    spaceIdHash = cleanSpaceHash,
+                    peerId = localPeerId,
+                    clientKey = clientKey,
+                    authTsMs = authTsMs,
+                    authNonce = authNonce,
+                )
+            }
             val requestText = LanSyncProtocolSpec.buildClientHandshakeRequest(
                 hostHeader = hostHeader,
                 path = "/sync/v1",
                 clientKey = clientKey,
                 peerId = localPeerId,
-                spaceIdHash = spaceIdHash,
-                pairingToken = expectedPairingToken,
+                spaceIdHash = cleanSpaceHash,
+                pairingToken = cleanPairingToken,
+                authTsMs = authTsMs,
+                authNonce = authNonce,
+                authMac = authMac,
             )
             val requestBytes = requestText.toByteArray(StandardCharsets.US_ASCII)
             val output = socket.getOutputStream()
@@ -2184,32 +2734,50 @@ class LanSyncServerController(
             if (responseStatus.spaceUnbound) {
                 val proofVerified = LanSyncProtocolSpec.verifyUnbindProof(
                     unbindKey = unbindKey,
-                    spaceIdHash = spaceIdHash,
+                    spaceIdHash = cleanSpaceHash,
                     clientSecWebSocketKey = clientKey,
                     proofHeader = responseStatus.unbindProof,
                 )
                 if (proofVerified) {
                     runCatching {
-                        onSpaceUnboundListener?.invoke(cleanHost, port, spaceIdHash, responseStatus.statusCode)
+                        onSpaceUnboundListener?.invoke(cleanHost, port, cleanSpaceHash, responseStatus.statusCode)
                     }
                     throw LanSyncProtocolSpec.SpaceUnboundException(
                         host = cleanHost,
                         port = port,
-                        spaceIdHash = spaceIdHash,
+                        spaceIdHash = cleanSpaceHash,
                         statusCode = responseStatus.statusCode,
                     )
                 } else {
                     Log.w(TAG, "Rejected unverified 410 SPACE_UNBOUND handshake response on port $port")
-                    throw UnverifiedSpaceUnboundException(spaceIdHash)
+                    throw UnverifiedSpaceUnboundException(cleanSpaceHash)
                 }
             }
             if (!responseStatus.accepted) {
+                val errSuffix = responseStatus.authError?.let { ", $it" }.orEmpty()
                 throw SecurityException(
-                    "Invalid RFC 6455 server handshake response (HTTP ${responseStatus.statusCode})",
+                    "Invalid RFC 6455 server handshake response (HTTP ${responseStatus.statusCode}$errSuffix)",
                 )
             }
 
-            val peerId = extractPeerIdFromHeaders(responseHeaders)
+            if (effectiveAuthKey != null && cleanSpaceHash.isNotEmpty()) {
+                val serverMacValid = LanSyncProtocolSpec.verifyServerHandshakeMac(
+                    lanAuthKey = effectiveAuthKey,
+                    spaceIdHash = cleanSpaceHash,
+                    serverPeerId = responseStatus.serverPeerId,
+                    clientPeerId = localPeerId,
+                    clientKey = clientKey,
+                    authTsMs = authTsMs,
+                    authNonce = authNonce,
+                    actualServerMacHex = responseStatus.serverMac,
+                )
+                if (!serverMacValid) {
+                    throw SecurityException("LAN server failed mutual challenge-response authentication")
+                }
+            }
+
+            val peerId = responseStatus.serverPeerId.takeIf { it.isNotEmpty() }
+                ?: extractPeerIdFromHeaders(responseHeaders)
                 ?: remotePeerIdHint
                 ?: "lan_${cleanHost.replace(':', '_').replace('.', '_')}_$port"
             val safePeerId = if (LanSyncProtocolSpec.isSafePeerId(peerId)) peerId else "lan-peer-$port"
@@ -2223,6 +2791,7 @@ class LanSyncServerController(
                 socket = socket,
                 output = output,
                 isClientRole = true,
+                authenticated = effectiveAuthKey != null && cleanSpaceHash.isNotEmpty(),
             )
             if (!registerSession(session)) {
                 throw IOException("LanSyncServerController stopped or closed during connectToPeer")
@@ -2418,6 +2987,7 @@ class LanSyncServerController(
         synchronized(unboundLock) {
             clearUnboundTombstonesLocked()
         }
+        runCatching { daemonLoopExecutor.shutdownNow() }
         runCatching { ioExecutor.shutdownNow() }
     }
 
@@ -2429,10 +2999,14 @@ class LanSyncServerController(
             stopDiscoveryLocked()
             unregisterNsdServiceSafe()
             replaceGatewayFallbackUnbindKeyLocked(null)
+            replaceLanAuthKeyLocked(null)
+            replaceLanDiscoveryKeyLocked(null)
+            seenAuthNonces.clear()
             srv = serverSocket
             serverSocket = null
             boundHost = null
             boundPort = 0
+            expectedPairingToken = ""
             active = ArrayList(sessions.values)
             sessions.clear()
             pendingNsdResolves.clear()
@@ -2441,6 +3015,9 @@ class LanSyncServerController(
             }
             synchronized(ackOffsetsLock) {
                 lastAckedOffsets.clear()
+            }
+            synchronized(udpRateLimitLock) {
+                udpRateLimitByIp.clear()
             }
         }
 
@@ -2504,6 +3081,18 @@ class LanSyncServerController(
     // 内部网络循环与辅助逻辑
     // =========================================================================
 
+    private fun executeDaemonLoopSafely(task: () -> Unit): Boolean {
+        if (closed.get() || daemonLoopExecutor.isShutdown) return false
+        return try {
+            daemonLoopExecutor.execute(task)
+            true
+        } catch (_: RejectedExecutionException) {
+            false
+        } catch (_: Throwable) {
+            false
+        }
+    }
+
     private fun executeIoSafely(task: () -> Unit): Boolean {
         if (closed.get() || ioExecutor.isShutdown) return false
         return try {
@@ -2528,6 +3117,8 @@ class LanSyncServerController(
         while (running.get() && !closed.get() && !srv.isClosed) {
             try {
                 val clientSocket = srv.accept()
+                // R1-S-04: 接管 Socket 第一时间设置握手读超时，杜绝排队慢连接无超时挂死
+                runCatching { clientSocket.soTimeout = HANDSHAKE_TIMEOUT_MS }
                 if (!running.get() || closed.get()) {
                     runCatching { clientSocket.close() }
                     break
@@ -2537,7 +3128,7 @@ class LanSyncServerController(
                     runCatching { clientSocket.close() }
                     continue
                 }
-                if (sessions.size >= MAX_CONCURRENT_PEERS * 2) {
+                if (sessions.size >= MAX_CONCURRENT_PEERS * 2 || ioExecutor.activeCount >= IO_MAX_POOL_SIZE) {
                     runCatching { clientSocket.close() }
                     continue
                 }
@@ -2557,6 +3148,24 @@ class LanSyncServerController(
                 if (!running.get() || closed.get()) break
             }
         }
+    }
+
+    private fun recordAndCheckAuthNonceLocked(nonce: String, nowMs: Long): Boolean {
+        val expireBefore = nowMs - LanSyncProtocolSpec.AUTH_REPLAY_WINDOW_MS * 2L
+        val it = seenAuthNonces.entries.iterator()
+        while (it.hasNext()) {
+            val entry = it.next()
+            if (entry.value < expireBefore) {
+                it.remove()
+            } else {
+                break
+            }
+        }
+        if (seenAuthNonces.containsKey(nonce)) {
+            return false
+        }
+        seenAuthNonces[nonce] = nowMs
+        return true
     }
 
     private fun handleInboundClient(socket: Socket, preAuthAcquired: Boolean) {
@@ -2596,17 +3205,119 @@ class LanSyncServerController(
                 return
             }
 
+            // R1-D-32 & R1-S-02: 在 lifecycleLock 内原子完成空间/墓碑复检 + WS 双向 Challenge-Response 验签 +
+            // 防重放 nonce 登记 + 仅认证通过后的 V11.7 切网热替换收集与新会话占位，杜绝未认证踢线与 TOCTOU 竞态。
+            val output = socket.getOutputStream()
             val tombstoneHashesSnapshot = getUnboundSpaceHashesSnapshot()
-            when (
-                LanSyncProtocolSpec.evaluateInboundSpaceAuthorization(
-                    expectedSpaceIdHash = expectedSpaceIdHash,
-                    actualSpaceIdHash = handshake.spaceIdHash,
-                    unboundSpaceHashes = tombstoneHashesSnapshot,
-                    requireExpectedSpaceHash = true,
-                    expectedPairingToken = expectedPairingToken,
-                    actualPairingToken = handshake.pairingToken,
-                )
-            ) {
+            var authOutcome = LanSyncProtocolSpec.HandshakeAuthDecision.FORBIDDEN_403
+            var forbiddenAuthError: String? = null
+            var serverStopped = false
+            var registeredSession: PeerSession? = null
+            var serverMacHex = ""
+            var responseLocalPeerId = ""
+            val staleSessionsToKick = ArrayList<PeerSession>()
+
+            synchronized(lifecycleLock) {
+                if (!running.get() || closed.get()) {
+                    serverStopped = true
+                } else {
+                    authOutcome = LanSyncProtocolSpec.evaluateInboundSpaceAuthorization(
+                        expectedSpaceIdHash = expectedSpaceIdHash,
+                        actualSpaceIdHash = handshake.spaceIdHash,
+                        unboundSpaceHashes = tombstoneHashesSnapshot,
+                        requireExpectedSpaceHash = true,
+                        expectedPairingToken = expectedPairingToken,
+                        actualPairingToken = handshake.pairingToken,
+                    )
+                    var sessionAuthenticated = false
+                    if (authOutcome == LanSyncProtocolSpec.HandshakeAuthDecision.AUTHORIZED) {
+                        val activeAuthKey = expectedLanAuthKey
+                        if (activeAuthKey != null && activeAuthKey.isNotEmpty()) {
+                            val nowMs = System.currentTimeMillis()
+                            when (
+                                LanSyncProtocolSpec.evaluateClientHandshakeMac(
+                                    lanAuthKey = activeAuthKey,
+                                    spaceIdHash = handshake.spaceIdHash,
+                                    peerId = handshake.peerId,
+                                    clientKey = handshake.clientKey,
+                                    authTsMs = handshake.authTsMs,
+                                    authNonce = handshake.authNonce,
+                                    actualMacHex = handshake.authMac,
+                                    nowMs = nowMs,
+                                )
+                            ) {
+                                LanSyncProtocolSpec.ClientHandshakeMacCheckResult.VALID -> {
+                                    val nonceFresh = recordAndCheckAuthNonceLocked(handshake.authNonce, nowMs)
+                                    if (!nonceFresh) {
+                                        authOutcome = LanSyncProtocolSpec.HandshakeAuthDecision.FORBIDDEN_403
+                                    } else {
+                                        sessionAuthenticated = true
+                                        serverMacHex = LanSyncProtocolSpec.computeServerHandshakeMacHex(
+                                            lanAuthKey = activeAuthKey,
+                                            spaceIdHash = handshake.spaceIdHash,
+                                            serverPeerId = localPeerId,
+                                            clientPeerId = handshake.peerId,
+                                            clientKey = handshake.clientKey,
+                                            authTsMs = handshake.authTsMs,
+                                            authNonce = handshake.authNonce,
+                                        )
+                                    }
+                                }
+                                LanSyncProtocolSpec.ClientHandshakeMacCheckResult.CLOCK_SKEW -> {
+                                    authOutcome = LanSyncProtocolSpec.HandshakeAuthDecision.FORBIDDEN_403
+                                    forbiddenAuthError = LanSyncProtocolSpec.AUTH_ERROR_CLOCK_SKEW
+                                }
+                                LanSyncProtocolSpec.ClientHandshakeMacCheckResult.INVALID -> {
+                                    authOutcome = LanSyncProtocolSpec.HandshakeAuthDecision.FORBIDDEN_403
+                                }
+                            }
+                        }
+                    }
+                    if (authOutcome == LanSyncProtocolSpec.HandshakeAuthDecision.AUTHORIZED) {
+                        responseLocalPeerId = localPeerId
+                        val candidateSession = PeerSession(
+                            sessionKey = buildSessionKey(handshake.peerId, isClientRole = false),
+                            peerId = handshake.peerId,
+                            remoteHost = remoteHost!!,
+                            spaceIdHash = handshake.spaceIdHash,
+                            socket = socket,
+                            output = output,
+                            isClientRole = false,
+                            authenticated = sessionAuthenticated,
+                        )
+                        // 仅在密码学/令牌鉴权通过后，才允许 V11.7 切网热替换旧入站会话，绝不让未认证连接触碰现有伴侣会话
+                        val existingSamePeerInbound = sessions.values.filter {
+                            it.peerId == handshake.peerId && !it.isClientRole && it.isAlive()
+                        }
+                        for (stale in existingSamePeerInbound) {
+                            if (stale.remoteHost != remoteHost) {
+                                staleSessionsToKick.add(stale)
+                            }
+                        }
+                        val remainingSameHost = existingSamePeerInbound
+                            .filter { it.remoteHost == remoteHost }
+                            .sortedBy { it.lastActiveAtMs.get() }
+                        if (remainingSameHost.size >= MAX_INBOUND_PER_PEER) {
+                            val excessCount = remainingSameHost.size - MAX_INBOUND_PER_PEER + 1
+                            for (idx in 0 until excessCount) {
+                                staleSessionsToKick.add(remainingSameHost[idx])
+                            }
+                        }
+                        val previous = sessions.put(candidateSession.sessionKey, candidateSession)
+                        if (previous != null && previous !== candidateSession) {
+                            staleSessionsToKick.add(previous)
+                        }
+                        registeredSession = candidateSession
+                    }
+                }
+            }
+
+            if (serverStopped) {
+                runCatching { socket.close() }
+                return
+            }
+
+            when (authOutcome) {
                 LanSyncProtocolSpec.HandshakeAuthDecision.SPACE_UNBOUND_410 -> {
                     val unbindKey = findUnboundTombstoneKeyCopy(handshake.spaceIdHash)
                     val proofHex = try {
@@ -2625,19 +3336,19 @@ class LanSyncServerController(
                     val gone = LanSyncProtocolSpec.buildSpaceUnboundHandshakeResponse(proofHex)
                         .toByteArray(StandardCharsets.US_ASCII)
                     runCatching {
-                        socket.getOutputStream().write(gone)
-                        socket.getOutputStream().flush()
+                        output.write(gone)
+                        output.flush()
                         recordTraffic(sent = gone.size.toLong(), received = 0L)
                     }
                     runCatching { socket.close() }
                     return
                 }
                 LanSyncProtocolSpec.HandshakeAuthDecision.FORBIDDEN_403 -> {
-                    val forbidden = LanSyncProtocolSpec.buildForbiddenHandshakeResponse()
+                    val forbidden = LanSyncProtocolSpec.buildForbiddenHandshakeResponse(forbiddenAuthError)
                         .toByteArray(StandardCharsets.US_ASCII)
                     runCatching {
-                        socket.getOutputStream().write(forbidden)
-                        socket.getOutputStream().flush()
+                        output.write(forbidden)
+                        output.flush()
                         recordTraffic(sent = forbidden.size.toLong(), received = 0L)
                     }
                     runCatching { socket.close() }
@@ -2646,54 +3357,35 @@ class LanSyncServerController(
                 LanSyncProtocolSpec.HandshakeAuthDecision.AUTHORIZED -> Unit
             }
 
-            // V11.7 切网热替换：当前入站已通过 expectedSpaceIdHash（及可选 pairingToken）强鉴权，
-            // 若同 peerId 来自新 remoteHost（如伴侣从 Wi-Fi 切至手机热点换了 IP），
-            // 主动踢掉旧半开入站会话并放行新会话，彻底解除 90s 409 Conflict 误杀；
-            // 同源超额入站亦仅清理最旧会话后放行最新有效连接。
-            val existingSamePeerInbound = sessions.values.filter {
-                it.peerId == handshake.peerId && !it.isClientRole && it.isAlive()
-            }
-            val staleDifferentHost = existingSamePeerInbound.filter { it.remoteHost != remoteHost }
-            if (staleDifferentHost.isNotEmpty()) {
-                for (stale in staleDifferentHost) {
-                    removeAndNotifyDisconnect(stale)
-                }
-            }
-            val remainingSameHost = existingSamePeerInbound
-                .filter { it.remoteHost == remoteHost && it.isAlive() }
-                .sortedBy { it.lastActiveAtMs.get() }
-            if (remainingSameHost.size >= MAX_INBOUND_PER_PEER) {
-                val excessCount = remainingSameHost.size - MAX_INBOUND_PER_PEER + 1
-                for (idx in 0 until excessCount) {
-                    removeAndNotifyDisconnect(remainingSameHost[idx])
-                }
-            }
-
-            val responseBytes = LanSyncProtocolSpec.buildServerHandshakeResponse(
-                secWebSocketKey = handshake.clientKey,
-                serverPeerId = localPeerId,
-            ).toByteArray(StandardCharsets.US_ASCII)
-            val output = socket.getOutputStream()
-            output.write(responseBytes)
-            output.flush()
-            recordTraffic(sent = responseBytes.size.toLong(), received = 0L)
-
-            socket.soTimeout = IDLE_READ_TIMEOUT_MS
-            val session = PeerSession(
-                sessionKey = buildSessionKey(handshake.peerId, isClientRole = false),
-                peerId = handshake.peerId,
-                remoteHost = remoteHost!!,
-                spaceIdHash = handshake.spaceIdHash,
-                socket = socket,
-                output = output,
-                isClientRole = false,
-            )
-            if (!registerSession(session)) {
+            val candidateSession = registeredSession ?: run {
+                runCatching { socket.close() }
                 return
             }
+
+            try {
+                val responseBytes = LanSyncProtocolSpec.buildServerHandshakeResponse(
+                    secWebSocketKey = handshake.clientKey,
+                    serverPeerId = responseLocalPeerId,
+                    serverMac = serverMacHex,
+                ).toByteArray(StandardCharsets.US_ASCII)
+                output.write(responseBytes)
+                output.flush()
+                recordTraffic(sent = responseBytes.size.toLong(), received = 0L)
+                socket.soTimeout = IDLE_READ_TIMEOUT_MS
+            } catch (writeErr: Throwable) {
+                sessions.remove(candidateSession.sessionKey, candidateSession)
+                candidateSession.closeQuietly()
+                throw writeErr
+            }
+
+            // 101 握手已成功落网后，在锁外平滑关闭被热替换的旧会话（此时 candidateSession 已在线，避免 UI 假断连闪烁）
+            for (stale in staleSessionsToKick) {
+                removeAndNotifyDisconnect(stale)
+            }
+
             releasePreAuthSlot()
-            runCatching { onPeerConnectedListener?.invoke(session.peerId, session.remoteHost, true) }
-            readFrameLoop(session, bufferedInput)
+            runCatching { onPeerConnectedListener?.invoke(candidateSession.peerId, candidateSession.remoteHost, true) }
+            readFrameLoop(candidateSession, bufferedInput)
         } catch (_: Throwable) {
             runCatching { socket.close() }
         } finally {
@@ -2899,10 +3591,8 @@ class LanSyncServerController(
                     exact.add(session)
                 }
             }
-            if (exact.isNotEmpty()) {
-                exact.sortWith(byRecent)
-                return exact
-            }
+            exact.sortWith(byRecent)
+            return exact
         }
         val inboundFallbacks = ArrayList<PeerSession>(4)
         val outboundFallbacks = ArrayList<PeerSession>(4)
@@ -3096,6 +3786,9 @@ class LanSyncServerController(
     private fun isSelfLocalAddress(candidateIp: String): Boolean {
         val clean = candidateIp.trim().removePrefix("[").removeSuffix("]").substringBefore('%')
         if (clean.isEmpty()) return false
+        if (clean == "127.0.0.1" || clean == "::1" || clean == "0:0:0:0:0:0:0:1") {
+            return true
+        }
         val currentBound = boundHost?.trim()
         if (!currentBound.isNullOrEmpty() && currentBound.equals(clean, ignoreCase = true)) {
             return true
@@ -3227,6 +3920,61 @@ class LanSyncServerController(
         gatewayFallbackUnbindKey?.copyOf()
     }
 
+    private fun replaceLanAuthKeyLocked(newKey: ByteArray?) {
+        val old = expectedLanAuthKey
+        expectedLanAuthKey = newKey?.takeIf { it.isNotEmpty() }?.copyOf()
+        if (old != null) {
+            Arrays.fill(old, 0.toByte())
+        }
+    }
+
+    private fun copyLanAuthKey(): ByteArray? = synchronized(lifecycleLock) {
+        expectedLanAuthKey?.copyOf()
+    }
+
+    private fun replaceLanDiscoveryKeyLocked(newKey: ByteArray?) {
+        val old = expectedLanDiscoveryKey
+        expectedLanDiscoveryKey = newKey?.takeIf { it.isNotEmpty() }?.copyOf()
+        if (old != null) {
+            Arrays.fill(old, 0.toByte())
+        }
+    }
+
+    private fun copyLanDiscoveryKey(): ByteArray? = synchronized(lifecycleLock) {
+        expectedLanDiscoveryKey?.copyOf()
+    }
+
+    private fun allowUdpPacketFromIp(senderIp: String, nowMs: Long): Boolean = synchronized(udpRateLimitLock) {
+        val bucket = udpRateLimitByIp[senderIp]
+        if (bucket == null || nowMs - bucket.windowStartMs >= UDP_RATE_LIMIT_WINDOW_MS) {
+            udpRateLimitByIp[senderIp] = UdpPeerRateBucket(
+                windowStartMs = nowMs,
+                packetCount = 1,
+                lastPongAtMs = bucket?.lastPongAtMs ?: 0L,
+            )
+            true
+        } else if (bucket.packetCount < UDP_MAX_PACKETS_PER_IP_PER_WINDOW) {
+            bucket.packetCount++
+            true
+        } else {
+            false
+        }
+    }
+
+    private fun allowUdpPongToIp(senderIp: String, nowMs: Long): Boolean = synchronized(udpRateLimitLock) {
+        val bucket = udpRateLimitByIp[senderIp] ?: UdpPeerRateBucket(
+            windowStartMs = nowMs,
+            packetCount = 1,
+            lastPongAtMs = 0L,
+        ).also { udpRateLimitByIp[senderIp] = it }
+        if (nowMs - bucket.lastPongAtMs < UDP_PONG_COOLDOWN_MS) {
+            false
+        } else {
+            bucket.lastPongAtMs = nowMs
+            true
+        }
+    }
+
     private fun startUdpDiscoveryLocked(): Boolean {
         if (!running.get() || closed.get()) return false
         if (expectedSpaceIdHash.isEmpty() || boundPort !in 1024..65535) return false
@@ -3250,8 +3998,8 @@ class LanSyncServerController(
 
         udpSocket = sock
         udpDiscoveryRunning.set(true)
-        val recvScheduled = executeIoSafely { udpReceiveLoop(sock) }
-        val beaconScheduled = executeIoSafely { udpBeaconLoop(sock) }
+        val recvScheduled = executeDaemonLoopSafely { udpReceiveLoop(sock) }
+        val beaconScheduled = executeDaemonLoopSafely { udpBeaconLoop(sock) }
         if (!recvScheduled || !beaconScheduled) {
             udpDiscoveryRunning.set(false)
             udpSocket = null
@@ -3281,47 +4029,104 @@ class LanSyncServerController(
                 }
                 val senderIp = datagram.address?.hostAddress?.substringBefore('%') ?: continue
                 if (!LanSyncProtocolSpec.isAllowedLanAddress(senderIp)) continue
-                val packet = LanSyncProtocolSpec.decodeUdpDiscoveryPacket(datagram.data, datagram.length) ?: continue
-                val expectedHash = expectedSpaceIdHash
-                if (expectedHash.isEmpty() || !constantTimeAsciiEquals(packet.spaceIdHash, expectedHash)) {
-                    continue
-                }
-                if (packet.peerId == localPeerId) continue
-                if (packet.wsPort == boundPort && isSelfLocalAddress(senderIp)) continue
+                val nowMs = System.currentTimeMillis()
+                if (!allowUdpPacketFromIp(senderIp, nowMs)) continue
 
-                val svcKey = "udp:${packet.peerId}"
-                val peer = DiscoveredPeer(
-                    serviceName = "${LanSyncProtocolSpec.SERVICE_NAME_PREFIX}${packet.peerId}",
-                    host = senderIp,
-                    port = packet.wsPort,
-                    peerId = packet.peerId,
-                    discoveredAtMs = System.currentTimeMillis(),
-                )
-                synchronized(discoveredPeersLock) {
-                    discoveredPeers[svcKey] = peer
-                }
-                runCatching { onPeerDiscoveredListener?.invoke(peer) }
-
-                // 收到 PROBE 立即向来源 IP:Port 单播 PONG（热点主机收到客户端 Probe 后 200ms 内完成双向互发现）
-                if (packet.isProbe && boundPort in 1024..65535) {
-                    val pongBytes = runCatching {
-                        LanSyncProtocolSpec.encodeUdpDiscoveryPacket(
-                            isProbe = false,
-                            spaceIdHash = expectedHash,
-                            peerId = localPeerId,
-                            wsPort = boundPort,
-                        )
-                    }.getOrNull()
-                    if (pongBytes != null) {
-                        val replyPort = if (datagram.port in 1..65535) {
-                            datagram.port
-                        } else {
-                            LanSyncProtocolSpec.UDP_DISCOVERY_PORT
+                val discKey = copyLanDiscoveryKey()
+                try {
+                    val isProbe: Boolean
+                    val remotePeerId: String
+                    val remoteWsPort: Int
+                    val packetAuthenticated: Boolean
+                    if (discKey != null && discKey.isNotEmpty()) {
+                        // R1-S-02: 持有 lanDiscoveryKey 时强制只接受并验签时间轮转认证包，拒收任何明文静态包
+                        val authPacket = LanSyncProtocolSpec.decodeAuthenticatedUdpDiscoveryPacket(
+                            datagram.data,
+                            datagram.length,
+                        ) ?: continue
+                        if (!LanSyncProtocolSpec.verifyAuthenticatedUdpDiscoveryPacket(authPacket, discKey, nowMs)) {
+                            continue
                         }
-                        runCatching {
-                            sock.send(DatagramPacket(pongBytes, pongBytes.size, datagram.address, replyPort))
+                        isProbe = authPacket.isProbe
+                        remotePeerId = authPacket.peerId
+                        remoteWsPort = authPacket.wsPort
+                        packetAuthenticated = true
+                    } else {
+                        val packet = LanSyncProtocolSpec.decodeUdpDiscoveryPacket(datagram.data, datagram.length) ?: continue
+                        val expectedHash = expectedSpaceIdHash
+                        if (expectedHash.isEmpty() || !constantTimeAsciiEquals(packet.spaceIdHash, expectedHash)) {
+                            continue
+                        }
+                        isProbe = packet.isProbe
+                        remotePeerId = packet.peerId
+                        remoteWsPort = packet.wsPort
+                        packetAuthenticated = false
+                    }
+
+                    if (remotePeerId == localPeerId) continue
+                    if (remoteWsPort == boundPort && isSelfLocalAddress(senderIp)) continue
+
+                    // R1-S-16: 严禁未认证 UDP 包覆盖已连接活跃伴侣 Peer 的端点地址，防范 udp:<peerId> 劫持
+                    if (!packetAuthenticated) {
+                        val connectedDifferentHost = sessions.values.any {
+                            it.isAlive() && it.peerId == remotePeerId && it.remoteHost != senderIp
+                        }
+                        if (connectedDifferentHost) continue
+                    }
+
+                    val svcKey = "udp:$remotePeerId"
+                    val peer = DiscoveredPeer(
+                        serviceName = "${LanSyncProtocolSpec.SERVICE_NAME_PREFIX}$remotePeerId",
+                        host = senderIp,
+                        port = remoteWsPort,
+                        peerId = remotePeerId,
+                        discoveredAtMs = nowMs,
+                    )
+                    synchronized(discoveredPeersLock) {
+                        discoveredPeers[svcKey] = peer
+                    }
+                    runCatching { onPeerDiscoveredListener?.invoke(peer) }
+
+                    // 收到 PROBE 且未触及单源回复限频时向来源 IP:Port 单播 PONG（防 UDP 反射放大）
+                    if (isProbe && boundPort in 1024..65535 && allowUdpPongToIp(senderIp, nowMs)) {
+                        val pongBytes = if (discKey != null && discKey.isNotEmpty()) {
+                            runCatching {
+                                LanSyncProtocolSpec.encodeAuthenticatedUdpDiscoveryPacket(
+                                    isProbe = false,
+                                    discoveryKey = discKey,
+                                    peerId = localPeerId,
+                                    wsPort = boundPort,
+                                    epochMinute = nowMs / LanSyncProtocolSpec.UDP_EPOCH_BUCKET_MS,
+                                )
+                            }.getOrNull()
+                        } else {
+                            val expectedHash = expectedSpaceIdHash
+                            if (expectedHash.isNotEmpty()) {
+                                runCatching {
+                                    LanSyncProtocolSpec.encodeUdpDiscoveryPacket(
+                                        isProbe = false,
+                                        spaceIdHash = expectedHash,
+                                        peerId = localPeerId,
+                                        wsPort = boundPort,
+                                    )
+                                }.getOrNull()
+                            } else {
+                                null
+                            }
+                        }
+                        if (pongBytes != null) {
+                            val replyPort = if (datagram.port in 1..65535) {
+                                datagram.port
+                            } else {
+                                LanSyncProtocolSpec.UDP_DISCOVERY_PORT
+                            }
+                            runCatching {
+                                sock.send(DatagramPacket(pongBytes, pongBytes.size, datagram.address, replyPort))
+                            }
                         }
                     }
+                } finally {
+                    discKey?.let { Arrays.fill(it, 0.toByte()) }
                 }
             } catch (_: SocketTimeoutException) {
                 // 正常超时轮询退出条件
@@ -3399,14 +4204,32 @@ class LanSyncServerController(
         val peerId = localPeerId
         val wsPort = boundPort
         if (spaceHash.isEmpty() || wsPort !in 1024..65535) return
-        val probeBytes = runCatching {
-            LanSyncProtocolSpec.encodeUdpDiscoveryPacket(
-                isProbe = true,
-                spaceIdHash = spaceHash,
-                peerId = peerId,
-                wsPort = wsPort,
-            )
-        }.getOrNull() ?: return
+        val discKey = copyLanDiscoveryKey()
+        val probeBytes = try {
+            if (discKey != null && discKey.isNotEmpty()) {
+                // R1-S-02: 仅发时间轮转认证标签包，严禁在广播中暴露静态 spaceIdHash
+                runCatching {
+                    LanSyncProtocolSpec.encodeAuthenticatedUdpDiscoveryPacket(
+                        isProbe = true,
+                        discoveryKey = discKey,
+                        peerId = peerId,
+                        wsPort = wsPort,
+                        epochMinute = System.currentTimeMillis() / LanSyncProtocolSpec.UDP_EPOCH_BUCKET_MS,
+                    )
+                }.getOrNull()
+            } else {
+                runCatching {
+                    LanSyncProtocolSpec.encodeUdpDiscoveryPacket(
+                        isProbe = true,
+                        spaceIdHash = spaceHash,
+                        peerId = peerId,
+                        wsPort = wsPort,
+                    )
+                }.getOrNull()
+            }
+        } finally {
+            discKey?.let { Arrays.fill(it, 0.toByte()) }
+        } ?: return
 
         val targets = LinkedHashSet<InetAddress>()
         for (bcast in findLocalBroadcastAddresses()) {
@@ -3452,6 +4275,7 @@ class LanSyncServerController(
 
         executeIoSafely {
             val unbindKey = copyGatewayFallbackUnbindKey()
+            val authKey = copyLanAuthKey()
             try {
                 if (!running.get() || closed.get() || sessions.values.any { it.isAlive() }) return@executeIoSafely
                 val connectedPeer = connectToPeer(
@@ -3460,6 +4284,7 @@ class LanSyncServerController(
                     localPeerId = localPeerId,
                     spaceIdHash = spaceHash,
                     unbindKey = unbindKey,
+                    lanAuthKey = authKey,
                 )
                 val peer = DiscoveredPeer(
                     serviceName = "${LanSyncProtocolSpec.SERVICE_NAME_PREFIX}$connectedPeer",
@@ -3477,6 +4302,9 @@ class LanSyncServerController(
             } finally {
                 if (unbindKey != null) {
                     Arrays.fill(unbindKey, 0.toByte())
+                }
+                if (authKey != null) {
+                    Arrays.fill(authKey, 0.toByte())
                 }
             }
         }
@@ -3535,15 +4363,19 @@ class LanSyncServerController(
         private const val IO_BUFFER_BYTES = 16 * 1024
         private const val INITIAL_FRAGMENT_BUFFER_BYTES = 4 * 1024
         private const val FRAGMENT_BUFFER_SHRINK_THRESHOLD_BYTES = 256 * 1024
-        // 与 allowCoreThreadTimeOut(true) 配合，使 acceptLoop / readFrameLoop 等长驻阻塞任务
-        // 不会占满 core 线程而把新入站 handleInboundClient 饿死在有界队列中，同时严守 12 线程上限。
-        private const val IO_MAX_POOL_SIZE = 16
+        private const val DAEMON_LOOP_POOL_SIZE = 4
+        // 对齐并发连接读写与短任务上限（独立于常驻循环 daemonLoopExecutor），配合 allowCoreThreadTimeOut(true) 空闲零线程
+        private const val IO_MAX_POOL_SIZE = 32
         private const val IO_CORE_POOL_SIZE = IO_MAX_POOL_SIZE
         private const val IO_KEEP_ALIVE_SECONDS = 30L
-        private const val IO_QUEUE_CAPACITY = 64
+        private const val IO_QUEUE_CAPACITY = 32
         private const val UDP_RECV_POLL_TIMEOUT_MS = 1_000
         private const val UDP_BEACON_INTERVAL_MS = 2_500L
         private const val UDP_BEACON_SLEEP_SLICE_MS = 250L
+        private const val UDP_RATE_LIMIT_WINDOW_MS = 1_000L
+        private const val UDP_MAX_PACKETS_PER_IP_PER_WINDOW = 8
+        private const val UDP_PONG_COOLDOWN_MS = 400L
+        private const val MAX_UDP_RATE_LIMIT_IPS = 128
         private const val GATEWAY_DIRECT_FALLBACK_DELAY_MS = 3_000L
         private const val GATEWAY_DIRECT_RETRY_COOLDOWN_MS = 12_000L
         private const val MAX_CONCURRENT_PEERS = 8

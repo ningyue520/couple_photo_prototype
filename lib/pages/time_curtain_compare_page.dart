@@ -59,14 +59,40 @@ class TimeCurtainComparePage extends StatefulWidget {
 
 class _TimeCurtainComparePageState extends State<TimeCurtainComparePage> {
   final GlobalKey _exportPosterKey = GlobalKey();
+  final ValueNotifier<double> _splitRatioNotifier = ValueNotifier<double>(0.5);
+  final Set<String> _failedPhotoIds = <String>{};
 
-  double _splitRatio = 0.5;
   bool _wasSnappedCenter = true;
   bool _swapped = false;
   bool _exporting = false;
   bool _isCapturingExport = false;
   ViewerOrientationLockMode _orientationLock =
       ViewerOrientationLockMode.unlocked;
+
+  bool get _hasMissingPhoto =>
+      widget.currentPhoto.assetPath.trim().isEmpty ||
+      widget.originPhoto.assetPath.trim().isEmpty ||
+      _failedPhotoIds.contains(widget.currentPhoto.id) ||
+      _failedPhotoIds.contains(widget.originPhoto.id);
+
+  void _markPhotoLoadFailed(String photoId) {
+    if (_failedPhotoIds.contains(photoId)) return;
+    _failedPhotoIds.add(photoId);
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      if (mounted) setState(() {});
+    });
+  }
+
+  @override
+  void didUpdateWidget(covariant TimeCurtainComparePage oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    if (oldWidget.currentPhoto.id != widget.currentPhoto.id ||
+        oldWidget.currentPhoto.assetPath != widget.currentPhoto.assetPath ||
+        oldWidget.originPhoto.id != widget.originPhoto.id ||
+        oldWidget.originPhoto.assetPath != widget.originPhoto.assetPath) {
+      _failedPhotoIds.clear();
+    }
+  }
 
   @override
   void initState() {
@@ -78,6 +104,7 @@ class _TimeCurtainComparePageState extends State<TimeCurtainComparePage> {
 
   @override
   void dispose() {
+    _splitRatioNotifier.dispose();
     unawaited(ViewerDisplayController.releaseLandscapeSupport());
     unawaited(ViewerDisplayController.releaseHdrColorMode());
     super.dispose();
@@ -128,6 +155,7 @@ class _TimeCurtainComparePageState extends State<TimeCurtainComparePage> {
   }
 
   void _updateSplit(double nextRaw) {
+    if (_exporting) return;
     final clamped = nextRaw.clamp(0.06, 0.94);
     const snapTolerance = 0.018;
     final nearCenter = (clamped - 0.5).abs() <= snapTolerance;
@@ -136,13 +164,22 @@ class _TimeCurtainComparePageState extends State<TimeCurtainComparePage> {
       V3HapticsBridge.trigger('light_tap');
     }
     _wasSnappedCenter = nearCenter;
-    if ((snapped - _splitRatio).abs() > 0.0005) {
-      setState(() => _splitRatio = snapped);
+    if ((snapped - _splitRatioNotifier.value).abs() > 0.0005) {
+      _splitRatioNotifier.value = snapped;
     }
   }
 
   Future<void> _exportComparisonCard({required bool share}) async {
     if (_exporting) return;
+    if (_hasMissingPhoto) {
+      GlassToast.show(
+        context,
+        '部分对比照片文件缺失，暂无法导出对比长卡',
+        theme: widget.theme,
+        icon: Icons.info_outline_rounded,
+      );
+      return;
+    }
     V3HapticsBridge.trigger('glass_switch');
     setState(() {
       _exporting = true;
@@ -155,7 +192,10 @@ class _TimeCurtainComparePageState extends State<TimeCurtainComparePage> {
       final boundary =
           _exportPosterKey.currentContext?.findRenderObject()
               as RenderRepaintBoundary?;
-      if (boundary == null) {
+      if (boundary == null ||
+          !boundary.attached ||
+          !boundary.hasSize ||
+          boundary.size.isEmpty) {
         if (mounted) {
           GlassToast.show(
             context,
@@ -292,9 +332,7 @@ class _TimeCurtainComparePageState extends State<TimeCurtainComparePage> {
       _rightPhoto,
       fallback: _swapped ? '昔日' : '今朝',
     );
-    final percentLeft = (_splitRatio * 100).round();
-    final bool hideLeftBadge = _splitRatio < 0.22;
-    final bool hideRightBadge = _splitRatio > 0.78;
+    final bool exportDisabled = _exporting || _hasMissingPhoto;
 
     Widget wrapTopBar(Widget bar) {
       if (!isTablet || !spec.contentMaxWidth.isFinite) return bar;
@@ -307,201 +345,249 @@ class _TimeCurtainComparePageState extends State<TimeCurtainComparePage> {
     }
 
     // 外层展示卡片承担圆角与柔和阴影，RepaintBoundary 仅包裹实底纯色画框，消除导出透明缺角
-    final Widget posterCard = OpticalSurfaceCard(
-      theme: theme,
-      color: pack.cardSurface,
-      borderRadius: 22,
-      borderColor: pack.cardBorder,
-      borderWidth: 0.6,
-      padding: EdgeInsets.zero,
-      child: RepaintBoundary(
-        key: _exportPosterKey,
-        child: ColoredBox(
-          color: pack.cardSurface,
-          child: Padding(
-            padding: EdgeInsets.all(isCompactLandscape ? 8 : 10),
-            child: Column(
-              crossAxisAlignment: CrossAxisAlignment.stretch,
-              children: <Widget>[
-                Expanded(
-                  child: ClipRRect(
-                    borderRadius: BorderRadius.circular(14),
-                    child: LayoutBuilder(
-                      builder: (context, constraints) {
-                        final double w = math.max(0.0, constraints.maxWidth);
-                        final double h = math.max(0.0, constraints.maxHeight);
-                        final double dividerX = w * _splitRatio;
-                        final double dividerLeft = (dividerX - 0.8).clamp(
-                          0.0,
-                          math.max(0.0, w - 1.6),
-                        );
-                        final double handleLeft = (dividerX - 18.0).clamp(
-                          4.0,
-                          math.max(4.0, w - 40.0),
-                        );
-                        final double handleTop = (h / 2.0 - 18.0).clamp(
-                          4.0,
-                          math.max(4.0, h - 40.0),
-                        );
+    final Widget posterCard = MediaQuery.withClampedTextScaling(
+      maxScaleFactor: 1.15,
+      child: OpticalSurfaceCard(
+        theme: theme,
+        color: pack.cardSurface,
+        borderRadius: 22,
+        borderColor: pack.cardBorder,
+        borderWidth: 0.6,
+        padding: EdgeInsets.zero,
+        child: RepaintBoundary(
+          key: _exportPosterKey,
+          child: ColoredBox(
+            color: pack.cardSurface,
+            child: Padding(
+              padding: EdgeInsets.all(isCompactLandscape ? 8 : 10),
+              child: Column(
+                crossAxisAlignment: CrossAxisAlignment.stretch,
+                children: <Widget>[
+                  Expanded(
+                    child: ClipRRect(
+                      borderRadius: BorderRadius.circular(14),
+                      child: LayoutBuilder(
+                        builder: (context, constraints) {
+                          final double w = math.max(0.0, constraints.maxWidth);
+                          final double h = math.max(0.0, constraints.maxHeight);
+                          final double badgeMaxW = math.max(
+                            60.0,
+                            (w - 30.0) * 0.44,
+                          );
+                          // 窄框（如 844×390 横屏竖照 260dp）收紧避让阈值，杜绝双铭牌碰撞与遮挡
+                          final double badgeHideMargin = w < 300.0
+                              ? math.min(w * 0.44, math.max(96.0, w * 0.36))
+                              : math.min(w * 0.36, math.max(88.0, w * 0.24));
 
-                        return GestureDetector(
-                          key: const Key('time_curtain_drag_surface'),
-                          behavior: HitTestBehavior.opaque,
-                          onHorizontalDragUpdate: (details) {
-                            if (w <= 0) return;
-                            _updateSplit(_splitRatio + details.delta.dx / w);
-                          },
-                          onTapDown: (details) {
-                            if (w <= 0) return;
-                            _updateSplit(details.localPosition.dx / w);
-                          },
-                          child: Stack(
-                            fit: StackFit.expand,
-                            children: <Widget>[
-                              // 底层：右侧照片（今朝）
-                              _buildPhotoLayer(_rightPhoto, pack),
-                              // 顶层：左侧照片（昔日），按拉帘比例裁剪
-                              ClipRect(
-                                clipper: _CurtainLeftClipper(
-                                  fraction: _splitRatio,
-                                ),
-                                child: _buildPhotoLayer(_leftPhoto, pack),
-                              ),
-                              // 左上角年份铭牌（拉帘靠近左缘时智能避让淡出）
-                              Positioned(
-                                left: 10,
-                                top: 10,
-                                child: IgnorePointer(
-                                  ignoring: hideLeftBadge,
-                                  child: AnimatedOpacity(
-                                    duration: reduceMotion
-                                        ? Duration.zero
-                                        : AppMotion.quickSwitch,
-                                    opacity: hideLeftBadge ? 0.0 : 1.0,
-                                    child: _YearPlateBadge(
-                                      badgeKey: const Key(
-                                        'time_curtain_left_badge',
+                          return ValueListenableBuilder<double>(
+                            valueListenable: _splitRatioNotifier,
+                            builder: (context, splitRatio, _) {
+                              final double dividerX = w * splitRatio;
+                              final double dividerLeft = (dividerX - 0.8).clamp(
+                                0.0,
+                                math.max(0.0, w - 1.6),
+                              );
+                              final double handleLeft = (dividerX - 18.0).clamp(
+                                4.0,
+                                math.max(4.0, w - 40.0),
+                              );
+                              final double handleTop = (h / 2.0 - 18.0).clamp(
+                                4.0,
+                                math.max(4.0, h - 40.0),
+                              );
+                              final bool hideLeftBadge =
+                                  dividerX < badgeHideMargin;
+                              final bool hideRightBadge =
+                                  (w - dividerX) < badgeHideMargin;
+
+                              return GestureDetector(
+                                key: const Key('time_curtain_drag_surface'),
+                                behavior: HitTestBehavior.opaque,
+                                onHorizontalDragUpdate: _exporting
+                                    ? null
+                                    : (details) {
+                                        if (w <= 0) return;
+                                        _updateSplit(
+                                          _splitRatioNotifier.value +
+                                              details.delta.dx / w,
+                                        );
+                                      },
+                                onTapDown: _exporting
+                                    ? null
+                                    : (details) {
+                                        if (w <= 0) return;
+                                        _updateSplit(
+                                          details.localPosition.dx / w,
+                                        );
+                                      },
+                                child: Stack(
+                                  fit: StackFit.expand,
+                                  children: <Widget>[
+                                    // 底层：右侧照片（今朝）
+                                    _buildPhotoLayer(_rightPhoto, pack),
+                                    // 顶层：左侧照片（昔日），按拉帘比例裁剪
+                                    ClipRect(
+                                      clipper: _CurtainLeftClipper(
+                                        fraction: splitRatio,
                                       ),
-                                      label: leftLabel,
+                                      child: _buildPhotoLayer(_leftPhoto, pack),
                                     ),
-                                  ),
-                                ),
-                              ),
-                              // 右上角年份铭牌（拉帘靠近右缘时智能避让淡出）
-                              Positioned(
-                                right: 10,
-                                top: 10,
-                                child: IgnorePointer(
-                                  ignoring: hideRightBadge,
-                                  child: AnimatedOpacity(
-                                    duration: reduceMotion
-                                        ? Duration.zero
-                                        : AppMotion.quickSwitch,
-                                    opacity: hideRightBadge ? 0.0 : 1.0,
-                                    child: _YearPlateBadge(
-                                      badgeKey: const Key(
-                                        'time_curtain_right_badge',
-                                      ),
-                                      label: rightLabel,
-                                    ),
-                                  ),
-                                ),
-                              ),
-                              // 垂直发丝中轴线（双侧柔和微影确保亮景可见）
-                              Positioned(
-                                left: dividerLeft,
-                                top: 0,
-                                bottom: 0,
-                                child: Container(
-                                  width: 1.6,
-                                  decoration: const BoxDecoration(
-                                    color: Color(0xEBFFFFFF),
-                                    boxShadow: <BoxShadow>[
-                                      BoxShadow(
-                                        color: Color(0x55000000),
-                                        blurRadius: 4,
-                                      ),
-                                    ],
-                                  ),
-                                ),
-                              ),
-                              // 中心圆形拉帘手柄（导出瞬间自动隐藏防穿帮）
-                              if (!_isCapturingExport)
-                                Positioned(
-                                  left: handleLeft,
-                                  top: handleTop,
-                                  child: Container(
-                                    key: const Key('time_curtain_handle'),
-                                    width: 36,
-                                    height: 36,
-                                    decoration: BoxDecoration(
-                                      color: pack.cardSurface.withValues(
-                                        alpha: 0.94,
-                                      ),
-                                      shape: BoxShape.circle,
-                                      border: Border.all(
-                                        color: pack.cardBorder,
-                                        width: 0.8,
-                                      ),
-                                      boxShadow: const <BoxShadow>[
-                                        BoxShadow(
-                                          color: Color(0x33171615),
-                                          blurRadius: 10,
-                                          offset: Offset(0, 2),
+                                    // 左上角年份铭牌（拉帘靠近左缘时智能避让淡出）
+                                    Positioned(
+                                      left: 10,
+                                      top: 10,
+                                      child: IgnorePointer(
+                                        ignoring: hideLeftBadge,
+                                        child: AnimatedOpacity(
+                                          duration: reduceMotion
+                                              ? Duration.zero
+                                              : AppMotion.quickSwitch,
+                                          opacity: hideLeftBadge ? 0.0 : 1.0,
+                                          child: _YearPlateBadge(
+                                            badgeKey: const Key(
+                                              'time_curtain_left_badge',
+                                            ),
+                                            label: leftLabel,
+                                            maxWidth: badgeMaxW,
+                                          ),
                                         ),
-                                      ],
-                                    ),
-                                    child: Transform.rotate(
-                                      angle: math.pi / 2,
-                                      child: Icon(
-                                        Icons.unfold_more_rounded,
-                                        size: 19,
-                                        color: pack.textPrimary,
                                       ),
                                     ),
+                                    // 右上角年份铭牌（拉帘靠近右缘时智能避让淡出）
+                                    Positioned(
+                                      right: 10,
+                                      top: 10,
+                                      child: IgnorePointer(
+                                        ignoring: hideRightBadge,
+                                        child: AnimatedOpacity(
+                                          duration: reduceMotion
+                                              ? Duration.zero
+                                              : AppMotion.quickSwitch,
+                                          opacity: hideRightBadge ? 0.0 : 1.0,
+                                          child: _YearPlateBadge(
+                                            badgeKey: const Key(
+                                              'time_curtain_right_badge',
+                                            ),
+                                            label: rightLabel,
+                                            maxWidth: badgeMaxW,
+                                          ),
+                                        ),
+                                      ),
+                                    ),
+                                    // 垂直发丝中轴线（双侧柔和微影确保亮景可见）
+                                    Positioned(
+                                      left: dividerLeft,
+                                      top: 0,
+                                      bottom: 0,
+                                      child: Container(
+                                        width: 1.6,
+                                        decoration: const BoxDecoration(
+                                          color: Color(0xEBFFFFFF),
+                                          boxShadow: <BoxShadow>[
+                                            BoxShadow(
+                                              color: Color(0x55000000),
+                                              blurRadius: 4,
+                                            ),
+                                          ],
+                                        ),
+                                      ),
+                                    ),
+                                    // 中心圆形拉帘手柄（导出瞬间自动隐藏防穿帮）
+                                    if (!_isCapturingExport)
+                                      Positioned(
+                                        left: handleLeft,
+                                        top: handleTop,
+                                        child: Container(
+                                          key: const Key('time_curtain_handle'),
+                                          width: 36,
+                                          height: 36,
+                                          decoration: BoxDecoration(
+                                            color: pack.cardSurface.withValues(
+                                              alpha: 0.94,
+                                            ),
+                                            shape: BoxShape.circle,
+                                            border: Border.all(
+                                              color: pack.cardBorder,
+                                              width: 0.8,
+                                            ),
+                                            boxShadow: const <BoxShadow>[
+                                              BoxShadow(
+                                                color: Color(0x33171615),
+                                                blurRadius: 10,
+                                                offset: Offset(0, 2),
+                                              ),
+                                            ],
+                                          ),
+                                          child: Transform.rotate(
+                                            angle: math.pi / 2,
+                                            child: Icon(
+                                              Icons.unfold_more_rounded,
+                                              size: 19,
+                                              color: pack.textPrimary,
+                                            ),
+                                          ),
+                                        ),
+                                      ),
+                                  ],
+                                ),
+                              );
+                            },
+                          );
+                        },
+                      ),
+                    ),
+                  ),
+                  SizedBox(height: isCompactLandscape ? 6 : 10),
+                  // 阳光桌面纯色装裱铭牌底栏（导出时隐藏实时百分比改印静谧落款）
+                  Padding(
+                    padding: const EdgeInsets.symmetric(horizontal: 4),
+                    child: ValueListenableBuilder<double>(
+                      valueListenable: _splitRatioNotifier,
+                      builder: (context, splitRatio, _) {
+                        final int percentLeft = (splitRatio * 100).round();
+                        return Row(
+                          children: <Widget>[
+                            Expanded(
+                              child: Text(
+                                '$leftLabel  /  $rightLabel',
+                                maxLines: 1,
+                                overflow: TextOverflow.ellipsis,
+                                style: ThemeTypography.metaStyle(
+                                  color: pack.textPrimary,
+                                  fontSize: isCompactLandscape ? 11.5 : 12,
+                                  fontWeight: FontWeight.w500,
+                                ),
+                              ),
+                            ),
+                            const SizedBox(width: 8),
+                            Flexible(
+                              flex: 0,
+                              child: ConstrainedBox(
+                                constraints: BoxConstraints(
+                                  maxWidth: isCompactLandscape ? 118.0 : 148.0,
+                                ),
+                                child: Text(
+                                  _isCapturingExport
+                                      ? '昔日今朝 · 与你同框'
+                                      : '$percentLeft% · 与你同框',
+                                  maxLines: 1,
+                                  softWrap: false,
+                                  overflow: TextOverflow.ellipsis,
+                                  textAlign: TextAlign.end,
+                                  style: ThemeTypography.numeralStyle(
+                                    color: pack.textSecondary,
+                                    fontSize: isCompactLandscape ? 11 : 11.5,
                                   ),
                                 ),
-                            ],
-                          ),
+                              ),
+                            ),
+                          ],
                         );
                       },
                     ),
                   ),
-                ),
-                SizedBox(height: isCompactLandscape ? 6 : 10),
-                // 阳光桌面纯色装裱铭牌底栏（导出时隐藏实时百分比改印静谧落款）
-                Padding(
-                  padding: const EdgeInsets.symmetric(horizontal: 4),
-                  child: Row(
-                    children: <Widget>[
-                      Expanded(
-                        child: Text(
-                          '$leftLabel  /  $rightLabel',
-                          maxLines: 1,
-                          overflow: TextOverflow.ellipsis,
-                          style: ThemeTypography.metaStyle(
-                            color: pack.textPrimary,
-                            fontSize: isCompactLandscape ? 11.5 : 12,
-                            fontWeight: FontWeight.w500,
-                          ),
-                        ),
-                      ),
-                      const SizedBox(width: 8),
-                      Text(
-                        _isCapturingExport
-                            ? '昔日今朝 · 与你同框'
-                            : '$percentLeft% · 与你同框',
-                        maxLines: 1,
-                        softWrap: false,
-                        style: ThemeTypography.numeralStyle(
-                          color: pack.textSecondary,
-                          fontSize: isCompactLandscape ? 11 : 11.5,
-                        ),
-                      ),
-                    ],
-                  ),
-                ),
-              ],
+                ],
+              ),
             ),
           ),
         ),
@@ -549,33 +635,46 @@ class _TimeCurtainComparePageState extends State<TimeCurtainComparePage> {
           );
 
     Widget buildSaveButton({bool compact = false}) {
-      return SpringPressable(
-        key: const Key('time_curtain_save_card_btn'),
-        onTap: _exporting
-            ? null
-            : () => unawaited(_exportComparisonCard(share: false)),
-        borderRadius: 999,
-        rippleColor: pack.accent,
-        child: AnimatedContainer(
-          duration: reduceMotion ? Duration.zero : AppMotion.quickSwitch,
-          curve: AppMotion.switchCurve,
-          padding: EdgeInsets.symmetric(
-            horizontal: compact ? 14 : 16,
-            vertical: compact ? 9.5 : 11,
-          ),
-          decoration: BoxDecoration(
-            color: pack.controlActiveBg,
-            borderRadius: BorderRadius.circular(999),
-          ),
-          alignment: Alignment.center,
-          child: Text(
-            _exporting ? '正在生成…' : '保存对比长卡',
-            maxLines: 1,
-            overflow: TextOverflow.ellipsis,
-            style: ThemeTypography.bodyStyle(
-              color: pack.controlActiveFg,
-              fontSize: compact ? 12.5 : 13.5,
-              fontWeight: FontWeight.w600,
+      return Semantics(
+        button: true,
+        enabled: !exportDisabled,
+        excludeSemantics: true,
+        label: _hasMissingPhoto
+            ? '照片缺失无法保存'
+            : (_exporting ? '正在生成对比长卡' : '保存对比长卡'),
+        child: Opacity(
+          opacity: exportDisabled ? 0.48 : 1.0,
+          child: SpringPressable(
+            key: const Key('time_curtain_save_card_btn'),
+            onTap: exportDisabled
+                ? null
+                : () => unawaited(_exportComparisonCard(share: false)),
+            borderRadius: 999,
+            rippleColor: pack.accent,
+            child: AnimatedContainer(
+              duration: reduceMotion ? Duration.zero : AppMotion.quickSwitch,
+              curve: AppMotion.switchCurve,
+              padding: EdgeInsets.symmetric(
+                horizontal: compact ? 14 : 16,
+                vertical: compact ? 9.5 : 11,
+              ),
+              decoration: BoxDecoration(
+                color: pack.controlActiveBg,
+                borderRadius: BorderRadius.circular(999),
+              ),
+              alignment: Alignment.center,
+              child: Text(
+                _hasMissingPhoto
+                    ? '原图缺失'
+                    : (_exporting ? '正在生成…' : '保存对比长卡'),
+                maxLines: 1,
+                overflow: TextOverflow.ellipsis,
+                style: ThemeTypography.bodyStyle(
+                  color: pack.controlActiveFg,
+                  fontSize: compact ? 12.5 : 13.5,
+                  fontWeight: FontWeight.w600,
+                ),
+              ),
             ),
           ),
         ),
@@ -583,33 +682,44 @@ class _TimeCurtainComparePageState extends State<TimeCurtainComparePage> {
     }
 
     Widget buildShareButton({bool compact = false}) {
-      return SpringPressable(
-        key: const Key('time_curtain_share_card_btn'),
-        onTap: _exporting
-            ? null
-            : () => unawaited(_exportComparisonCard(share: true)),
-        borderRadius: 999,
-        rippleColor: pack.accent,
-        child: Container(
-          padding: EdgeInsets.symmetric(
-            horizontal: compact ? 14 : 18,
-            vertical: compact ? 9.5 : 11,
-          ),
-          decoration: BoxDecoration(
-            color: pack.cardSurface,
-            borderRadius: BorderRadius.circular(999),
-            border: Border.all(
-              color: pack.cardBorder,
-              width: 0.6,
-            ),
-          ),
-          alignment: Alignment.center,
-          child: Text(
-            '分享',
-            style: ThemeTypography.bodyStyle(
-              color: pack.textPrimary,
-              fontSize: compact ? 12.5 : 13.5,
-              fontWeight: FontWeight.w500,
+      return Semantics(
+        button: true,
+        enabled: !exportDisabled,
+        excludeSemantics: true,
+        label: _hasMissingPhoto ? '照片缺失无法分享' : '分享对比长卡',
+        child: Opacity(
+          opacity: exportDisabled ? 0.48 : 1.0,
+          child: SpringPressable(
+            key: const Key('time_curtain_share_card_btn'),
+            onTap: exportDisabled
+                ? null
+                : () => unawaited(_exportComparisonCard(share: true)),
+            borderRadius: 999,
+            rippleColor: pack.accent,
+            child: Container(
+              padding: EdgeInsets.symmetric(
+                horizontal: compact ? 14 : 18,
+                vertical: compact ? 9.5 : 11,
+              ),
+              decoration: BoxDecoration(
+                color: pack.cardSurface,
+                borderRadius: BorderRadius.circular(999),
+                border: Border.all(
+                  color: pack.cardBorder,
+                  width: 0.6,
+                ),
+              ),
+              alignment: Alignment.center,
+              child: Text(
+                '分享',
+                maxLines: 1,
+                overflow: TextOverflow.ellipsis,
+                style: ThemeTypography.bodyStyle(
+                  color: pack.textPrimary,
+                  fontSize: compact ? 12.5 : 13.5,
+                  fontWeight: FontWeight.w500,
+                ),
+              ),
             ),
           ),
         ),
@@ -617,46 +727,62 @@ class _TimeCurtainComparePageState extends State<TimeCurtainComparePage> {
     }
 
     Widget buildSwapButton({bool expand = false}) {
-      return SpringPressable(
-        key: const Key('time_curtain_swap_btn'),
-        onTap: () {
-          V3HapticsBridge.trigger('light_tap');
-          setState(() => _swapped = !_swapped);
-        },
-        borderRadius: 999,
-        rippleColor: pack.accent,
-        child: Container(
-          padding: EdgeInsets.symmetric(
-            horizontal: 12,
-            vertical: expand ? 9.5 : 6.5,
-          ),
-          decoration: BoxDecoration(
-            color: pack.cardSurface,
-            borderRadius: BorderRadius.circular(999),
-            border: Border.all(
-              color: pack.cardBorder,
-              width: 0.6,
-            ),
-          ),
-          child: Row(
-            mainAxisSize: expand ? MainAxisSize.max : MainAxisSize.min,
-            mainAxisAlignment: MainAxisAlignment.center,
-            children: <Widget>[
-              Icon(
-                Icons.swap_horiz_rounded,
-                size: 16,
-                color: pack.textPrimary,
+      return Semantics(
+        button: true,
+        enabled: !_exporting,
+        excludeSemantics: true,
+        label: '互换左右照片',
+        child: Opacity(
+          opacity: _exporting ? 0.48 : 1.0,
+          child: SpringPressable(
+            key: const Key('time_curtain_swap_btn'),
+            onTap: _exporting
+                ? null
+                : () {
+                    V3HapticsBridge.trigger('light_tap');
+                    setState(() => _swapped = !_swapped);
+                  },
+            borderRadius: 999,
+            rippleColor: pack.accent,
+            child: Container(
+              padding: EdgeInsets.symmetric(
+                horizontal: 12,
+                vertical: expand ? 9.5 : 6.5,
               ),
-              const SizedBox(width: 4),
-              Text(
-                '互换',
-                style: ThemeTypography.metaStyle(
-                  color: pack.textPrimary,
-                  fontSize: 12.5,
-                  fontWeight: FontWeight.w500,
+              decoration: BoxDecoration(
+                color: pack.cardSurface,
+                borderRadius: BorderRadius.circular(999),
+                border: Border.all(
+                  color: pack.cardBorder,
+                  width: 0.6,
                 ),
               ),
-            ],
+              child: Row(
+                mainAxisSize: expand ? MainAxisSize.max : MainAxisSize.min,
+                mainAxisAlignment: MainAxisAlignment.center,
+                children: <Widget>[
+                  Icon(
+                    Icons.swap_horiz_rounded,
+                    size: 16,
+                    color: pack.textPrimary,
+                  ),
+                  const SizedBox(width: 4),
+                  Flexible(
+                    child: Text(
+                      '互换',
+                      maxLines: 1,
+                      softWrap: false,
+                      overflow: TextOverflow.ellipsis,
+                      style: ThemeTypography.metaStyle(
+                        color: pack.textPrimary,
+                        fontSize: 12.5,
+                        fontWeight: FontWeight.w500,
+                      ),
+                    ),
+                  ),
+                ],
+              ),
+            ),
           ),
         ),
       );
@@ -670,128 +796,151 @@ class _TimeCurtainComparePageState extends State<TimeCurtainComparePage> {
         systemNavigationBarColor: pack.canvasBase,
         systemNavigationBarIconBrightness: theme.statusBarIconBrightness,
       ),
-      child: Scaffold(
-        key: const Key('time_curtain_compare_page'),
-        backgroundColor: pack.canvasBase,
-        body: SafeArea(
-          child: Column(
-            crossAxisAlignment: CrossAxisAlignment.stretch,
-            children: <Widget>[
-              // 极净顶栏
-              wrapTopBar(
-                Padding(
-                  padding: EdgeInsets.fromLTRB(
-                    isTablet ? spec.horizontalPadding - 8 : 8,
-                    isCompactLandscape ? 2 : 6,
-                    isTablet ? spec.horizontalPadding : 12,
-                    isCompactLandscape ? 2 : 8,
-                  ),
-                  child: Row(
-                    children: <Widget>[
-                      GalleryBackButton(
-                        key: const Key('time_curtain_close_btn'),
-                        theme: theme,
-                        onTap: () => Navigator.of(context).pop(),
-                      ),
-                      const SizedBox(width: 4),
-                      Expanded(
-                        child: Text(
-                          '昔日今朝',
-                          maxLines: 1,
-                          overflow: TextOverflow.ellipsis,
-                          style: ThemeTypography.sectionHeadingStyle(
-                            color: pack.textPrimary,
-                            fontSize: isCompactLandscape ? 15.5 : 17,
-                            fontWeight: FontWeight.w600,
-                          ),
-                        ),
-                      ),
-                      Semantics(
-                        button: true,
-                        toggled: _orientationLock.isLocked,
-                        label: _orientationLock.isLocked
-                            ? '${_orientationLock.label}，点按解锁横屏'
-                            : '锁定当前屏幕方向',
-                        child: IconButton(
-                          key: const Key('time_curtain_orientation_lock_btn'),
-                          tooltip: _orientationLock.label,
-                          onPressed: () {
-                            V3HapticsBridge.trigger('light_tap');
-                            unawaited(_toggleOrientationLock());
+      child: PopScope(
+        canPop: !_exporting,
+        child: Scaffold(
+          key: const Key('time_curtain_compare_page'),
+          backgroundColor: pack.canvasBase,
+          body: SafeArea(
+            child: Column(
+              crossAxisAlignment: CrossAxisAlignment.stretch,
+              children: <Widget>[
+                // 极净顶栏
+                wrapTopBar(
+                  Padding(
+                    padding: EdgeInsets.fromLTRB(
+                      isTablet ? spec.horizontalPadding - 8 : 8,
+                      isCompactLandscape ? 2 : 6,
+                      isTablet ? spec.horizontalPadding : 12,
+                      isCompactLandscape ? 2 : 8,
+                    ),
+                    child: Row(
+                      children: <Widget>[
+                        GalleryBackButton(
+                          key: const Key('time_curtain_close_btn'),
+                          theme: theme,
+                          enabled: !_exporting,
+                          onTap: () {
+                            if (_exporting) return;
+                            if (ModalRoute.of(context)?.isCurrent == true) {
+                              Navigator.of(context).pop();
+                            }
                           },
-                          icon: Icon(
-                            _orientationLock.isLocked
-                                ? Icons.screen_lock_rotation_rounded
-                                : Icons.screen_rotation_rounded,
-                            size: 18,
-                            color: _orientationLock.isLocked
-                                ? pack.accent
-                                : pack.textSecondary,
-                          ),
                         ),
-                      ),
-                      if (!isCompactLandscape) buildSwapButton(),
-                    ],
-                  ),
-                ),
-              ),
-              if (isCompactLandscape)
-                // 矮横屏（844×390 / 915×412）：左全高拉帘画布 + 右紧凑动作轨，释放全部垂直高度
-                Expanded(
-                  child: Row(
-                    crossAxisAlignment: CrossAxisAlignment.stretch,
-                    children: <Widget>[
-                      Expanded(child: stageBody),
-                      SizedBox(
-                        width: math.min(200.0, spec.width * 0.28),
-                        child: Center(
-                          child: SingleChildScrollView(
-                            padding: const EdgeInsets.fromLTRB(4, 4, 14, 8),
-                            child: Column(
-                              mainAxisSize: MainAxisSize.min,
-                              crossAxisAlignment: CrossAxisAlignment.stretch,
-                              children: <Widget>[
-                                buildSwapButton(expand: true),
-                                const SizedBox(height: 10),
-                                buildSaveButton(compact: true),
-                                const SizedBox(height: 10),
-                                buildShareButton(compact: true),
-                              ],
+                        const SizedBox(width: 4),
+                        Expanded(
+                          child: Text(
+                            '昔日今朝',
+                            maxLines: 1,
+                            overflow: TextOverflow.ellipsis,
+                            style: ThemeTypography.sectionHeadingStyle(
+                              color: pack.textPrimary,
+                              fontSize: isCompactLandscape ? 15.5 : 17,
+                              fontWeight: FontWeight.w600,
                             ),
                           ),
                         ),
-                      ),
-                    ],
-                  ),
-                )
-              else ...<Widget>[
-                // 中央可拖动时光拉帘画布（同时作为高清对比卡片导出源）
-                Expanded(child: stageBody),
-                // 底部导出栏
-                Padding(
-                  padding: EdgeInsets.fromLTRB(
-                    isTablet ? spec.horizontalPadding : 16,
-                    2,
-                    isTablet ? spec.horizontalPadding : 16,
-                    spec.isCompactHeight ? 8 : 14,
-                  ),
-                  child: Center(
-                    child: ConstrainedBox(
-                      constraints: BoxConstraints(
-                        maxWidth: protectAspectFrame ? 520.0 : double.infinity,
-                      ),
-                      child: Row(
-                        children: <Widget>[
-                          Expanded(child: buildSaveButton()),
-                          const SizedBox(width: 10),
-                          buildShareButton(),
-                        ],
-                      ),
+                        Semantics(
+                          button: true,
+                          toggled: _orientationLock.isLocked,
+                          label: _orientationLock.isLocked
+                              ? '${_orientationLock.label}，点按解锁横屏'
+                              : '锁定当前屏幕方向',
+                          child: IconButton(
+                            key: const Key('time_curtain_orientation_lock_btn'),
+                            tooltip: _orientationLock.label,
+                            onPressed: _exporting
+                                ? null
+                                : () {
+                                    V3HapticsBridge.trigger('light_tap');
+                                    unawaited(_toggleOrientationLock());
+                                  },
+                            icon: Icon(
+                              _orientationLock.isLocked
+                                  ? Icons.screen_lock_rotation_rounded
+                                  : Icons.screen_rotation_rounded,
+                              size: 18,
+                              color: _orientationLock.isLocked
+                                  ? pack.accent
+                                  : pack.textSecondary,
+                            ),
+                          ),
+                        ),
+                        if (!isCompactLandscape)
+                          MediaQuery.withClampedTextScaling(
+                            maxScaleFactor: 1.15,
+                            child: buildSwapButton(),
+                          ),
+                      ],
                     ),
                   ),
                 ),
+                if (isCompactLandscape)
+                  // 矮横屏（844×390 / 915×412）：左全高拉帘画布 + 右紧凑动作轨，释放全部垂直高度
+                  Expanded(
+                    child: Row(
+                      crossAxisAlignment: CrossAxisAlignment.stretch,
+                      children: <Widget>[
+                        Expanded(child: stageBody),
+                        MediaQuery.withClampedTextScaling(
+                          maxScaleFactor: 1.15,
+                          child: SizedBox(
+                            width: math.min(200.0, spec.width * 0.28),
+                            child: Center(
+                              child: SingleChildScrollView(
+                                padding: const EdgeInsets.fromLTRB(4, 4, 14, 8),
+                                child: Column(
+                                  mainAxisSize: MainAxisSize.min,
+                                  crossAxisAlignment:
+                                      CrossAxisAlignment.stretch,
+                                  children: <Widget>[
+                                    buildSwapButton(expand: true),
+                                    const SizedBox(height: 10),
+                                    buildSaveButton(compact: true),
+                                    const SizedBox(height: 10),
+                                    buildShareButton(compact: true),
+                                  ],
+                                ),
+                              ),
+                            ),
+                          ),
+                        ),
+                      ],
+                    ),
+                  )
+                else ...<Widget>[
+                  // 中央可拖动时光拉帘画布（同时作为高清对比卡片导出源）
+                  Expanded(child: stageBody),
+                  // 底部导出栏
+                  MediaQuery.withClampedTextScaling(
+                    maxScaleFactor: 1.15,
+                    child: Padding(
+                      padding: EdgeInsets.fromLTRB(
+                        isTablet ? spec.horizontalPadding : 16,
+                        2,
+                        isTablet ? spec.horizontalPadding : 16,
+                        spec.isCompactHeight ? 8 : 14,
+                      ),
+                      child: Center(
+                        child: ConstrainedBox(
+                          constraints: BoxConstraints(
+                            maxWidth:
+                                protectAspectFrame ? 520.0 : double.infinity,
+                          ),
+                          child: Row(
+                            children: <Widget>[
+                              Expanded(child: buildSaveButton()),
+                              const SizedBox(width: 10),
+                              buildShareButton(),
+                            ],
+                          ),
+                        ),
+                      ),
+                    ),
+                  ),
+                ],
               ],
-            ],
+            ),
           ),
         ),
       ),
@@ -799,6 +948,40 @@ class _TimeCurtainComparePageState extends State<TimeCurtainComparePage> {
   }
 
   Widget _buildPhotoLayer(PhotoItem photo, GalleryThemePack pack) {
+    Widget buildMissingPlaceholder() {
+      return Center(
+        child: Padding(
+          padding: const EdgeInsets.symmetric(horizontal: 12),
+          child: Column(
+            mainAxisSize: MainAxisSize.min,
+            children: <Widget>[
+              Icon(
+                Icons.broken_image_outlined,
+                size: 32,
+                color: pack.textSecondary.withValues(alpha: 0.55),
+              ),
+              const SizedBox(height: 6),
+              Text(
+                '原图暂不可用',
+                maxLines: 1,
+                overflow: TextOverflow.ellipsis,
+                style: ThemeTypography.metaStyle(
+                  color: pack.textSecondary,
+                  fontSize: 11.5,
+                ),
+              ),
+            ],
+          ),
+        ),
+      );
+    }
+
+    if (photo.assetPath.trim().isEmpty) {
+      return ColoredBox(
+        color: pack.surfaceSecondary,
+        child: buildMissingPlaceholder(),
+      );
+    }
     final ImageProvider provider = PhotoImageProviders.cover(
       photo.assetPath,
       cacheWidth: 1200,
@@ -809,13 +992,10 @@ class _TimeCurtainComparePageState extends State<TimeCurtainComparePage> {
         image: provider,
         fit: BoxFit.cover,
         alignment: photo.smartAlignment,
-        errorBuilder: (_, _, _) => Center(
-          child: Icon(
-            Icons.photo_outlined,
-            size: 36,
-            color: pack.textSecondary.withValues(alpha: 0.45),
-          ),
-        ),
+        errorBuilder: (_, _, _) {
+          _markPhotoLoadFailed(photo.id);
+          return buildMissingPlaceholder();
+        },
       ),
     );
   }
@@ -839,15 +1019,20 @@ class _YearPlateBadge extends StatelessWidget {
   const _YearPlateBadge({
     required this.badgeKey,
     required this.label,
+    this.maxWidth,
   });
 
   final Key badgeKey;
   final String label;
+  final double? maxWidth;
 
   @override
   Widget build(BuildContext context) {
     return Container(
       key: badgeKey,
+      constraints: maxWidth != null
+          ? BoxConstraints(maxWidth: maxWidth!)
+          : null,
       padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 4.5),
       decoration: BoxDecoration(
         color: const Color(0xA6171615),
@@ -858,6 +1043,7 @@ class _YearPlateBadge extends StatelessWidget {
         label,
         maxLines: 1,
         softWrap: false,
+        overflow: TextOverflow.ellipsis,
         style: ThemeTypography.numeralStyle(
           color: const Color(0xFFFAF8F5),
           fontSize: 11.5,

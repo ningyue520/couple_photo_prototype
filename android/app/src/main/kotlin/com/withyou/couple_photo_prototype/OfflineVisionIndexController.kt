@@ -41,6 +41,7 @@ import java.util.concurrent.atomic.AtomicBoolean
  */
 class OfflineVisionIndexController(
     private val activity: Activity,
+    private val storageGate: StorageMaintenanceGate? = null,
 ) {
     companion object {
         const val METHOD_CHANNEL = "couple_photo_prototype/vision_index"
@@ -156,6 +157,11 @@ class OfflineVisionIndexController(
     private fun isPausedOrStopped(): Boolean =
         disposed.get() || userPaused.get() || hostPaused.get()
 
+    private fun <T> withStorageReadAccess(block: () -> T): T {
+        val gate = storageGate ?: return block()
+        return gate.withSharedAccess(block)
+    }
+
     private fun handleAnalyzeBatch(call: MethodCall, result: MethodChannel.Result) {
         val rawItems = call.argument<List<*>>("items") ?: emptyList<Any?>()
         val parsed = ArrayList<AnalyzeItemInput>(minOf(rawItems.size, MAX_BATCH_SIZE))
@@ -218,7 +224,7 @@ class OfflineVisionIndexController(
 
         val results = ArrayList<Map<String, Any>>(items.size)
         for ((index, item) in items.withIndex()) {
-            if (isPausedOrStopped() || isBatteryTooLowForInference()) {
+            if (isPausedOrStopped() || storageGate?.isExclusiveActive == true || isBatteryTooLowForInference()) {
                 results.add(skippedPayload(item.photoId))
                 continue
             }
@@ -278,7 +284,11 @@ class OfflineVisionIndexController(
             return skippedPayload(item.photoId)
         }
 
-        val decoded = decodeSampledBitmapForVision(item.path) ?: return emptyTaggedPayload(item.photoId)
+        val decoded = try {
+            decodeSampledBitmapForVision(item.path)
+        } catch (_: StorageFrozenException) {
+            return skippedPayload(item.photoId)
+        } ?: return emptyTaggedPayload(item.photoId)
         val bitmap = decoded.bitmap
         try {
             val inputImage = InputImage.fromBitmap(bitmap, decoded.rotationDegrees)
@@ -374,62 +384,66 @@ class OfflineVisionIndexController(
      */
     private fun decodeSampledBitmapForVision(path: String): DecodedVisionBitmap? {
         return try {
-            val openStream: () -> InputStream? = when {
+            when {
                 VisionLabelMapper.isContentUri(path) -> {
                     val uri = Uri.parse(path)
-                    fun(): InputStream? = appContext.contentResolver.openInputStream(uri)
+                    decodeSampledBitmapFromOpener { appContext.contentResolver.openInputStream(uri) }
                 }
                 VisionLabelMapper.isFlutterAssetPath(path) -> {
                     val lookupKey = FlutterInjector.instance().flutterLoader().getLookupKeyForAsset(path)
-                    fun(): InputStream? = appContext.assets.open(lookupKey)
+                    decodeSampledBitmapFromOpener { appContext.assets.open(lookupKey) }
                 }
-                else -> {
-                    val safeFile = resolveSafeLocalFile(path) ?: return null
-                    fun(): InputStream? = FileInputStream(safeFile)
+                else -> withStorageReadAccess {
+                    val safeFile = resolveSafeLocalFile(path) ?: return@withStorageReadAccess null
+                    decodeSampledBitmapFromOpener { FileInputStream(safeFile) }
                 }
             }
-
-            // 第一趟仅读宽高尺寸
-            val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
-            openStream()?.use { stream ->
-                BitmapFactory.decodeStream(stream, null, bounds)
-            } ?: return null
-
-            if (bounds.outWidth <= 0 || bounds.outHeight <= 0) return null
-
-            var inSampleSize = 1
-            val maxDim = maxOf(bounds.outWidth, bounds.outHeight)
-            while (maxDim / (inSampleSize * 2) >= MAX_DECODE_EDGE) {
-                inSampleSize *= 2
-            }
-
-            // 第二趟按 RGB_565 下采样解码（GIF/WebP/APNG/MotionPhoto 仅解静态首帧）
-            val decodeOpts = BitmapFactory.Options().apply {
-                this.inSampleSize = inSampleSize
-                inPreferredConfig = Bitmap.Config.RGB_565
-            }
-            val bitmap = openStream()?.use { stream ->
-                BitmapFactory.decodeStream(stream, null, decodeOpts)
-            } ?: return null
-
-            // 读取 EXIF 旋转角并交给 InputImage，避免额外创建旋转 Bitmap 拷贝
-            val rotationDegrees = try {
-                openStream()?.use { stream ->
-                    exifOrientationToDegrees(
-                        ExifInterface(stream).getAttributeInt(
-                            ExifInterface.TAG_ORIENTATION,
-                            ExifInterface.ORIENTATION_NORMAL,
-                        ),
-                    )
-                } ?: 0
-            } catch (_: Throwable) {
-                0
-            }
-
-            DecodedVisionBitmap(bitmap = bitmap, rotationDegrees = rotationDegrees)
+        } catch (frozen: StorageFrozenException) {
+            throw frozen
         } catch (_: Throwable) {
             null
         }
+    }
+
+    private fun decodeSampledBitmapFromOpener(openStream: () -> InputStream?): DecodedVisionBitmap? {
+        // 第一趟仅读宽高尺寸
+        val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
+        openStream()?.use { stream ->
+            BitmapFactory.decodeStream(stream, null, bounds)
+        } ?: return null
+
+        if (bounds.outWidth <= 0 || bounds.outHeight <= 0) return null
+
+        var inSampleSize = 1
+        val maxDim = maxOf(bounds.outWidth, bounds.outHeight)
+        while (maxDim / (inSampleSize * 2) >= MAX_DECODE_EDGE) {
+            inSampleSize *= 2
+        }
+
+        // 第二趟按 RGB_565 下采样解码（GIF/WebP/APNG/MotionPhoto 仅解静态首帧）
+        val decodeOpts = BitmapFactory.Options().apply {
+            this.inSampleSize = inSampleSize
+            inPreferredConfig = Bitmap.Config.RGB_565
+        }
+        val bitmap = openStream()?.use { stream ->
+            BitmapFactory.decodeStream(stream, null, decodeOpts)
+        } ?: return null
+
+        // 读取 EXIF 旋转角并交给 InputImage，避免额外创建旋转 Bitmap 拷贝
+        val rotationDegrees = try {
+            openStream()?.use { stream ->
+                exifOrientationToDegrees(
+                    ExifInterface(stream).getAttributeInt(
+                        ExifInterface.TAG_ORIENTATION,
+                        ExifInterface.ORIENTATION_NORMAL,
+                    ),
+                )
+            } ?: 0
+        } catch (_: Throwable) {
+            0
+        }
+
+        return DecodedVisionBitmap(bitmap = bitmap, rotationDegrees = rotationDegrees)
     }
 
     private fun resolveSafeLocalFile(path: String): File? {
@@ -544,7 +558,9 @@ class OfflineVisionIndexController(
 
         indexDbExecutor.execute {
             val payload = try {
-                val res = searchIndexDb.syncSearchIndex(upserts, removeIds, rebuildAll)
+                val res = withStorageReadAccess {
+                    searchIndexDb.syncSearchIndex(upserts, removeIds, rebuildAll)
+                }
                 mapOf(
                     "ok" to res.ok,
                     "indexedCount" to res.indexedCount,
@@ -577,7 +593,9 @@ class OfflineVisionIndexController(
 
         indexDbExecutor.execute {
             val payload = try {
-                val res = searchIndexDb.querySearchIndex(query, limit)
+                val res = withStorageReadAccess {
+                    searchIndexDb.querySearchIndex(query, limit)
+                }
                 mapOf(
                     "matches" to res.matches.map {
                         mapOf(

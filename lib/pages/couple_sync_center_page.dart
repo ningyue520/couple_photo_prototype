@@ -2,6 +2,7 @@ import 'dart:async';
 import 'dart:convert';
 import 'dart:math' as math;
 
+import 'package:flutter/foundation.dart' show kDebugMode;
 import 'package:flutter/services.dart';
 import 'package:material_ui/material_ui.dart';
 
@@ -92,6 +93,9 @@ class _CoupleSyncCenterPageState extends State<CoupleSyncCenterPage> {
   String? _lanError;
   String? _webdavError;
   String? _cloudError;
+  static const Duration _lanOpTimeout = Duration(seconds: 15);
+  static const Duration _remoteOpTimeout = Duration(seconds: 25);
+
   bool _connecting = false;
   bool _disconnecting = false;
   bool _syncingNow = false;
@@ -102,8 +106,10 @@ class _CoupleSyncCenterPageState extends State<CoupleSyncCenterPage> {
   int _localLanPort = 0;
   bool _localLanServerRunning = false;
   String _localLanGateway = '';
-  List<String> _localLanIps = const <String>[];
   bool _isLikelyEmulatorNat = false;
+  late bool _wasPaired;
+  int _opSeq = 0;
+  CoupleSyncTransport? _inFlightCreatedTransport;
   String? _lastConsistencyReport;
   bool _advancedExpanded = false;
 
@@ -122,8 +128,62 @@ class _CoupleSyncCenterPageState extends State<CoupleSyncCenterPage> {
     _cloudTokenCtrl = TextEditingController();
 
     _advancedExpanded = widget.initiallyExpandAdvanced;
+    _wasPaired = widget.store.isPaired;
     _hydratingFormFromStore();
+    widget.store.addListener(_onStoreChanged);
     unawaited(_refreshLocalLanAddress());
+  }
+
+  void _onStoreChanged() {
+    if (!mounted) return;
+    final bool nowPaired = widget.store.isPaired;
+    if (_wasPaired && !nowPaired) {
+      _wasPaired = false;
+      setState(() {
+        _localLanServerRunning = false;
+        _localLanPort = 0;
+        _localLanGateway = '';
+        _isLikelyEmulatorNat = false;
+      });
+      unawaited(_refreshLocalLanAddress());
+    } else if (!_wasPaired && nowPaired) {
+      _wasPaired = true;
+      unawaited(_refreshLocalLanAddress());
+    }
+  }
+
+  void _cancelActiveOperation() {
+    if (!_connecting && !_syncingNow) return;
+    final bool wasConnecting = _connecting;
+    _opSeq++;
+    final pendingTransport = _inFlightCreatedTransport;
+    _inFlightCreatedTransport = null;
+    if (pendingTransport != null) {
+      unawaited(pendingTransport.dispose().catchError((Object _) {}));
+    }
+    if (wasConnecting && widget.store.activeTransport == null) {
+      unawaited(
+        widget.store
+            .disconnectTransport(
+              disposeTransport: false,
+              preserveSavedTransportKind: true,
+            )
+            .catchError((Object _) {}),
+      );
+    }
+    unawaited(HapticsService.instance.trigger(HapticCue.lightTap));
+    if (mounted) {
+      setState(() {
+        _connecting = false;
+        _syncingNow = false;
+      });
+      GlassToast.show(
+        context,
+        wasConnecting ? '已取消当前连接尝试' : '已停止本次同步等待',
+        theme: widget.theme,
+        icon: Icons.cancel_outlined,
+      );
+    }
   }
 
   void _hydratingFormFromStore() {
@@ -189,6 +249,17 @@ class _CoupleSyncCenterPageState extends State<CoupleSyncCenterPage> {
         oldWidget.localLanHostHint != widget.localLanHostHint ||
         oldWidget.localLanPortHint != widget.localLanPortHint;
     if (storeChanged) {
+      oldWidget.store.removeListener(_onStoreChanged);
+      widget.store.addListener(_onStoreChanged);
+      _wasPaired = widget.store.isPaired;
+      _opSeq++;
+      final pendingTransport = _inFlightCreatedTransport;
+      _inFlightCreatedTransport = null;
+      if (pendingTransport != null) {
+        unawaited(pendingTransport.dispose().catchError((Object _) {}));
+      }
+      _connecting = false;
+      _syncingNow = false;
       _lanError = null;
       _webdavError = null;
       _cloudError = null;
@@ -213,14 +284,14 @@ class _CoupleSyncCenterPageState extends State<CoupleSyncCenterPage> {
     _loadingLocalLan = true;
     try {
       final info = await widget.store.queryLocalLanDiagnostics();
+      final bool isPaired = widget.store.isPaired;
       final active = widget.store.activeTransport;
       String resolvedHost = info.host.trim();
-      int resolvedPort = info.port;
-      bool running = info.serverRunning;
-      String resolvedGateway = info.gateway.trim();
-      List<String> resolvedIps = info.allLanIps;
-      bool emulatorNat = info.isLikelyEmulatorNat;
-      if (active is LanRealtimeTransport) {
+      int resolvedPort = isPaired ? info.port : 0;
+      bool running = isPaired && info.serverRunning;
+      String resolvedGateway = isPaired ? info.gateway.trim() : '';
+      bool emulatorNat = isPaired && info.isLikelyEmulatorNat;
+      if (isPaired && active is LanRealtimeTransport) {
         if (resolvedHost.isEmpty &&
             (active.boundHost?.trim().isNotEmpty ?? false)) {
           resolvedHost = active.boundHost!.trim();
@@ -233,15 +304,14 @@ class _CoupleSyncCenterPageState extends State<CoupleSyncCenterPage> {
             (active.lastGateway?.trim().isNotEmpty ?? false)) {
           resolvedGateway = active.lastGateway!.trim();
         }
-        if (resolvedIps.isEmpty && active.localLanIps.isNotEmpty) {
-          resolvedIps = active.localLanIps;
-        }
         emulatorNat = emulatorNat || active.isLikelyEmulatorNat;
+      } else if (isPaired && active != null) {
+        running = false;
       }
       if (resolvedHost.isEmpty && widget.localLanHostHint.trim().isNotEmpty) {
         resolvedHost = widget.localLanHostHint.trim();
       }
-      if (resolvedPort <= 0 && widget.localLanPortHint >= 1024) {
+      if (isPaired && resolvedPort <= 0 && widget.localLanPortHint >= 1024) {
         resolvedPort = widget.localLanPortHint;
       }
       if (!mounted) return;
@@ -250,7 +320,6 @@ class _CoupleSyncCenterPageState extends State<CoupleSyncCenterPage> {
         _localLanPort = resolvedPort;
         _localLanServerRunning = running;
         _localLanGateway = resolvedGateway;
-        _localLanIps = resolvedIps;
         _isLikelyEmulatorNat = emulatorNat;
       });
     } catch (_) {
@@ -271,6 +340,7 @@ class _CoupleSyncCenterPageState extends State<CoupleSyncCenterPage> {
       );
       return;
     }
+    final int seq = ++_opSeq;
     setState(() {
       _connecting = true;
       _lanError = null;
@@ -278,45 +348,77 @@ class _CoupleSyncCenterPageState extends State<CoupleSyncCenterPage> {
     unawaited(HapticsService.instance.trigger(HapticCue.magneticSnap));
     LanRealtimeTransport? createdTransport;
     try {
-      await widget.store.disconnectTransport(
-        disposeTransport: true,
-        preserveSavedTransportKind: true,
-      );
+      await widget.store
+          .disconnectTransport(
+            disposeTransport: true,
+            preserveSavedTransportKind: true,
+          )
+          .timeout(_lanOpTimeout);
+      if (!mounted || seq != _opSeq) return;
       createdTransport = LanRealtimeTransport.live();
-      final ok = await widget.store.connectTransport(
-        createdTransport,
-        configOverride: SyncTransportConfig(
-          spaceId: widget.store.space.spaceId,
-          memberId: widget.store.myMemberId,
-          deviceId: widget.store.myDeviceId,
-          bandwidthPolicy: widget.store.space.bandwidthPolicy,
-        ),
-      );
+      _inFlightCreatedTransport = createdTransport;
+      final ok = await widget.store
+          .connectTransport(
+            createdTransport,
+            configOverride: SyncTransportConfig(
+              spaceId: widget.store.space.spaceId,
+              memberId: widget.store.myMemberId,
+              deviceId: widget.store.myDeviceId,
+              bandwidthPolicy: widget.store.space.bandwidthPolicy,
+            ),
+          )
+          .timeout(_lanOpTimeout);
+      if (identical(_inFlightCreatedTransport, createdTransport)) {
+        _inFlightCreatedTransport = null;
+      }
+      if (!mounted || seq != _opSeq) {
+        if (!ok || seq != _opSeq) {
+          unawaited(createdTransport.dispose().catchError((Object _) {}));
+        }
+        return;
+      }
       if (!ok) {
         unawaited(createdTransport.dispose().catchError((Object _) {}));
       } else {
         await _refreshLocalLanAddress();
       }
-      if (!mounted) return;
+      if (!mounted || seq != _opSeq) return;
       GlassToast.show(
         context,
-        ok ? '本机局域网加密监听已启动，伴侣可扫码直连' : '本机局域网监听启动失败，请确认已接入 Wi-Fi',
+        ok ? '面对面加密快传已开启，伴侣扫码即可直连' : '开启面对面快传失败，请确认已连上 Wi-Fi 或手机热点',
         theme: widget.theme,
         icon: ok ? Icons.wifi_tethering_rounded : Icons.wifi_off_rounded,
       );
-    } catch (_) {
+    } on TimeoutException {
       if (createdTransport != null) {
+        if (identical(_inFlightCreatedTransport, createdTransport)) {
+          _inFlightCreatedTransport = null;
+        }
         unawaited(createdTransport.dispose().catchError((Object _) {}));
       }
-      if (!mounted) return;
+      if (!mounted || seq != _opSeq) return;
       GlassToast.show(
         context,
-        '启动局域网监听时发生异常，请检查网络后重试',
+        '开启面对面快传超时，请检查 Wi-Fi 或热点后重试',
+        theme: widget.theme,
+        icon: Icons.schedule_rounded,
+      );
+    } catch (_) {
+      if (createdTransport != null) {
+        if (identical(_inFlightCreatedTransport, createdTransport)) {
+          _inFlightCreatedTransport = null;
+        }
+        unawaited(createdTransport.dispose().catchError((Object _) {}));
+      }
+      if (!mounted || seq != _opSeq) return;
+      GlassToast.show(
+        context,
+        '开启面对面快传时发生异常，请检查网络后重试',
         theme: widget.theme,
         icon: Icons.error_outline_rounded,
       );
     } finally {
-      if (mounted) setState(() => _connecting = false);
+      if (mounted && seq == _opSeq) setState(() => _connecting = false);
     }
   }
 
@@ -345,16 +447,23 @@ class _CoupleSyncCenterPageState extends State<CoupleSyncCenterPage> {
         final qrSpaceId = uri.pathSegments.isNotEmpty
             ? uri.pathSegments.first.trim()
             : '';
-        if (isPaired &&
-            qrSpaceId.isNotEmpty &&
-            currentSpaceId.isNotEmpty &&
-            qrSpaceId != currentSpaceId) {
-          return (
-            host: '',
-            port: 0,
-            blockedByExclusiveLock: true,
-            blockedReason: '该局域网连接码属于其他双人空间，已触发 1v1 排他绑定保护拦截',
-          );
+        if (isPaired) {
+          if (qrSpaceId.isEmpty) {
+            return (
+              host: '',
+              port: 0,
+              blockedByExclusiveLock: true,
+              blockedReason: '该面对面连接码缺少双人空间标识，为守护当前绑定安全已拒绝连接',
+            );
+          }
+          if (currentSpaceId.isNotEmpty && qrSpaceId != currentSpaceId) {
+            return (
+              host: '',
+              port: 0,
+              blockedByExclusiveLock: true,
+              blockedReason: '该连接码属于其他双人空间，已触发 1v1 排他绑定保护拦截',
+            );
+          }
         }
         return (
           host: host,
@@ -431,6 +540,7 @@ class _CoupleSyncCenterPageState extends State<CoupleSyncCenterPage> {
       if (host.isNotEmpty &&
           receipt.lanPort >= 1024 &&
           receipt.lanPort <= 65535 &&
+          isPaired &&
           LanAddressGuard.isAllowedLanAddress(host)) {
         return (
           host: host,
@@ -442,7 +552,7 @@ class _CoupleSyncCenterPageState extends State<CoupleSyncCenterPage> {
       return null;
     }
 
-    // 3. 兼容直接 host:port 格式
+    // 3. 兼容直接 host:port 格式（已配对态缺少 spaceId 校验，严禁覆盖当前伴侣通道）
     final colonIdx = trimmed.lastIndexOf(':');
     if (colonIdx > 0 && colonIdx < trimmed.length - 1) {
       final candidateHost = trimmed.substring(0, colonIdx).trim();
@@ -451,6 +561,14 @@ class _CoupleSyncCenterPageState extends State<CoupleSyncCenterPage> {
           candidatePort >= 1024 &&
           candidatePort <= 65535 &&
           LanAddressGuard.isAllowedLanAddress(candidateHost)) {
+        if (isPaired) {
+          return (
+            host: '',
+            port: 0,
+            blockedByExclusiveLock: true,
+            blockedReason: '已配对状态下请扫描携带当前空间标识的伴侣直连二维码，已拒绝未验证空间的裸地址覆盖',
+          );
+        }
         return (
           host: candidateHost,
           port: candidatePort,
@@ -501,11 +619,11 @@ class _CoupleSyncCenterPageState extends State<CoupleSyncCenterPage> {
     final parsed = _parseLanQrPayload(scanned);
     if (parsed == null) {
       setState(
-        () => _lanError = '未识别到合法的局域网私网连接码（仅允许同网段私网 IP 与 1024–65535 端口）',
+        () => _lanError = '未识别到有效的面对面连接码，请确认双方在同一 Wi-Fi 或热点下重试',
       );
       GlassToast.show(
         context,
-        '未识别到有效的局域网连接码，请核对后重试',
+        '未识别到有效的直连二维码，请核对后重试',
         theme: widget.theme,
         icon: Icons.qr_code_scanner_rounded,
       );
@@ -531,6 +649,13 @@ class _CoupleSyncCenterPageState extends State<CoupleSyncCenterPage> {
 
   @override
   void dispose() {
+    _opSeq++;
+    final pendingTransport = _inFlightCreatedTransport;
+    _inFlightCreatedTransport = null;
+    if (pendingTransport != null) {
+      unawaited(pendingTransport.dispose().catchError((Object _) {}));
+    }
+    widget.store.removeListener(_onStoreChanged);
     _lanHostCtrl.dispose();
     _lanPortCtrl.dispose();
     _webdavUrlCtrl.dispose();
@@ -574,7 +699,7 @@ class _CoupleSyncCenterPageState extends State<CoupleSyncCenterPage> {
   void _validateWebDavUrlLive(String value) {
     final trimmed = value.trim();
     if (trimmed.isEmpty) {
-      setState(() => _webdavError = '请输入以 https:// 开头的 WebDAV 服务器地址');
+      setState(() => _webdavError = '请输入安全加密的网盘服务器地址');
       return;
     }
     if (trimmed.toLowerCase().startsWith('http://')) {
@@ -604,18 +729,18 @@ class _CoupleSyncCenterPageState extends State<CoupleSyncCenterPage> {
 
     if (!LanAddressGuard.isAllowedLanAddress(host)) {
       setState(
-        () => _lanError = '仅放行局域网私网 IP（如 192.168.x.x / 10.x.x.x），已拦截非私网地址',
+        () => _lanError = '请输入同一 Wi-Fi 或热点下的局域网设备地址，已自动拦截外部地址',
       );
       GlassToast.show(
         context,
-        '局域网地址校验未通过，仅允许私网 IP',
+        '请填写同一 Wi-Fi 下的有效设备地址后重试',
         theme: widget.theme,
         icon: Icons.gpp_maybe_outlined,
       );
       return;
     }
     if (port < 1024 || port > 65535) {
-      setState(() => _lanError = '端口须位于 1024–65535 之间');
+      setState(() => _lanError = '请输入有效的连接端口号');
       return;
     }
     setState(() => _lanError = null);
@@ -623,41 +748,52 @@ class _CoupleSyncCenterPageState extends State<CoupleSyncCenterPage> {
     if (!widget.store.isPaired) {
       GlassToast.show(
         context,
-        '当前为单人未配对 0 外联模式，请先完成火漆配对后再启用局域网直连',
+        '当前为单人未配对 0 外联模式，请先完成火漆配对后再启用面对面直连',
         theme: widget.theme,
         icon: Icons.lock_outline_rounded,
       );
       return;
     }
 
+    final int seq = ++_opSeq;
     setState(() => _connecting = true);
     unawaited(HapticsService.instance.trigger(HapticCue.magneticSnap));
     LanRealtimeTransport? createdTransport;
     try {
       bool ok = false;
       if (widget.onConnectLan != null) {
-        ok = await widget.onConnectLan!(host, port);
+        ok = await widget.onConnectLan!(host, port).timeout(_lanOpTimeout);
       } else {
-        await widget.store.disconnectTransport(
-          disposeTransport: true,
-          preserveSavedTransportKind: true,
-        );
+        await widget.store
+            .disconnectTransport(
+              disposeTransport: true,
+              preserveSavedTransportKind: true,
+            )
+            .timeout(_lanOpTimeout);
+        if (!mounted || seq != _opSeq) return;
         createdTransport = LanRealtimeTransport.live();
-        ok = await widget.store.connectTransport(
-          createdTransport,
-          configOverride: SyncTransportConfig(
-            spaceId: widget.store.space.spaceId,
-            memberId: widget.store.myMemberId,
-            deviceId: widget.store.myDeviceId,
-            lanHost: host,
-            lanPort: port,
-            bandwidthPolicy: widget.store.space.bandwidthPolicy,
-          ),
-        );
-        if (!ok) {
+        _inFlightCreatedTransport = createdTransport;
+        ok = await widget.store
+            .connectTransport(
+              createdTransport,
+              configOverride: SyncTransportConfig(
+                spaceId: widget.store.space.spaceId,
+                memberId: widget.store.myMemberId,
+                deviceId: widget.store.myDeviceId,
+                lanHost: host,
+                lanPort: port,
+                bandwidthPolicy: widget.store.space.bandwidthPolicy,
+              ),
+            )
+            .timeout(_lanOpTimeout);
+        if (identical(_inFlightCreatedTransport, createdTransport)) {
+          _inFlightCreatedTransport = null;
+        }
+        if (!ok || seq != _opSeq) {
           unawaited(createdTransport.dispose().catchError((Object _) {}));
         }
       }
+      if (!mounted || seq != _opSeq) return;
       if (ok) {
         _mergeAndRememberTransportMeta(<String, dynamic>{
           'lanHost': host,
@@ -665,26 +801,42 @@ class _CoupleSyncCenterPageState extends State<CoupleSyncCenterPage> {
         });
         unawaited(_refreshLocalLanAddress());
       }
-      if (!mounted) return;
       GlassToast.show(
         context,
-        ok ? '局域网加密直连已建立 ($host:$port)' : '暂未联通局域网对端，操作将安全缓存在本地队列',
+        ok ? '面对面加密直连已建立' : '暂未连上伴侣设备，请确认双方在同一 Wi-Fi 或热点下',
         theme: widget.theme,
         icon: ok ? Icons.wifi_tethering_rounded : Icons.wifi_off_rounded,
       );
-    } catch (_) {
+    } on TimeoutException {
       if (createdTransport != null) {
+        if (identical(_inFlightCreatedTransport, createdTransport)) {
+          _inFlightCreatedTransport = null;
+        }
         unawaited(createdTransport.dispose().catchError((Object _) {}));
       }
-      if (!mounted) return;
+      if (!mounted || seq != _opSeq) return;
       GlassToast.show(
         context,
-        '局域网连接出现异常，请确认双方在同一 Wi-Fi 后重试',
+        '面对面直连超时，请开启同一热点或 Wi-Fi 后重试',
+        theme: widget.theme,
+        icon: Icons.schedule_rounded,
+      );
+    } catch (_) {
+      if (createdTransport != null) {
+        if (identical(_inFlightCreatedTransport, createdTransport)) {
+          _inFlightCreatedTransport = null;
+        }
+        unawaited(createdTransport.dispose().catchError((Object _) {}));
+      }
+      if (!mounted || seq != _opSeq) return;
+      GlassToast.show(
+        context,
+        '面对面连接出现异常，请确认双方在同一 Wi-Fi 后重试',
         theme: widget.theme,
         icon: Icons.error_outline_rounded,
       );
     } finally {
-      if (mounted) setState(() => _connecting = false);
+      if (mounted && seq == _opSeq) setState(() => _connecting = false);
     }
   }
 
@@ -742,7 +894,7 @@ class _CoupleSyncCenterPageState extends State<CoupleSyncCenterPage> {
     if (!widget.store.isPaired) {
       GlassToast.show(
         context,
-        'HTTPS 校验通过 · 单人未配对态保持 0 外联，完成火漆配对后自动启用',
+        '安全加密地址校验通过 · 单人未配对态保持纯离线，完成火漆配对后自动启用',
         theme: widget.theme,
         icon: Icons.verified_user_outlined,
       );
@@ -771,27 +923,35 @@ class _CoupleSyncCenterPageState extends State<CoupleSyncCenterPage> {
       },
     );
 
+    final int seq = ++_opSeq;
     setState(() => _connecting = true);
     unawaited(HapticsService.instance.trigger(HapticCue.magneticSnap));
     WebDavSyncTransport? createdTransport;
     try {
       bool ok = false;
       if (widget.onConnectWebDav != null) {
-        ok = await widget.onConnectWebDav!(config);
+        ok = await widget.onConnectWebDav!(config).timeout(_remoteOpTimeout);
       } else {
-        await widget.store.disconnectTransport(
-          disposeTransport: true,
-          preserveSavedTransportKind: true,
-        );
+        await widget.store
+            .disconnectTransport(
+              disposeTransport: true,
+              preserveSavedTransportKind: true,
+            )
+            .timeout(_remoteOpTimeout);
+        if (!mounted || seq != _opSeq) return;
         createdTransport = WebDavSyncTransport();
-        ok = await widget.store.connectTransport(
-          createdTransport,
-          configOverride: config,
-        );
-        if (!ok) {
+        _inFlightCreatedTransport = createdTransport;
+        ok = await widget.store
+            .connectTransport(createdTransport, configOverride: config)
+            .timeout(_remoteOpTimeout);
+        if (identical(_inFlightCreatedTransport, createdTransport)) {
+          _inFlightCreatedTransport = null;
+        }
+        if (!ok || seq != _opSeq) {
           unawaited(createdTransport.dispose().catchError((Object _) {}));
         }
       }
+      if (!mounted || seq != _opSeq) return;
       if (ok) {
         _mergeAndRememberTransportMeta(<String, dynamic>{
           'webdavUrl': validated.toString(),
@@ -801,26 +961,42 @@ class _CoupleSyncCenterPageState extends State<CoupleSyncCenterPage> {
           'allowPrivateLanHttps': _allowPrivateLanWebDav,
         });
       }
-      if (!mounted) return;
       GlassToast.show(
         context,
-        ok ? 'WebDAV 加密同步通道已就绪（全程密文）' : 'WebDAV 连通测试未通过，请检查账号或应用专用密码',
+        ok ? '网盘加密同步通道已就绪（全程密文）' : '网盘连通测试未通过，请检查账号或应用专用密码',
         theme: widget.theme,
         icon: ok ? Icons.cloud_done_outlined : Icons.cloud_off_rounded,
       );
-    } catch (_) {
+    } on TimeoutException {
       if (createdTransport != null) {
+        if (identical(_inFlightCreatedTransport, createdTransport)) {
+          _inFlightCreatedTransport = null;
+        }
         unawaited(createdTransport.dispose().catchError((Object _) {}));
       }
-      if (!mounted) return;
+      if (!mounted || seq != _opSeq) return;
       GlassToast.show(
         context,
-        'WebDAV 连接时发生异常，请检查网络或配置后重试',
+        '网盘连接超时，请检查网络与网盘服务状态后重试',
+        theme: widget.theme,
+        icon: Icons.schedule_rounded,
+      );
+    } catch (_) {
+      if (createdTransport != null) {
+        if (identical(_inFlightCreatedTransport, createdTransport)) {
+          _inFlightCreatedTransport = null;
+        }
+        unawaited(createdTransport.dispose().catchError((Object _) {}));
+      }
+      if (!mounted || seq != _opSeq) return;
+      GlassToast.show(
+        context,
+        '网盘连接时发生异常，请检查网络或配置后重试',
         theme: widget.theme,
         icon: Icons.error_outline_rounded,
       );
     } finally {
-      if (mounted) setState(() => _connecting = false);
+      if (mounted && seq == _opSeq) setState(() => _connecting = false);
     }
   }
 
@@ -829,7 +1005,7 @@ class _CoupleSyncCenterPageState extends State<CoupleSyncCenterPage> {
     final rawUrl = _cloudUrlCtrl.text.trim();
     final validated = CloudEndpointValidator.validateBaseUrl(rawUrl);
     if (validated == null) {
-      const msg = '云端服务地址必须为安全加密的公网 https:// 网址（不支持非加密连接与内网地址）';
+      const msg = '云端服务地址必须为安全加密的公网网址（不支持非加密连接与内网地址）';
       setState(() => _cloudError = msg);
       GlassToast.show(
         context,
@@ -844,7 +1020,7 @@ class _CoupleSyncCenterPageState extends State<CoupleSyncCenterPage> {
     if (!widget.store.isPaired) {
       GlassToast.show(
         context,
-        '云端 HTTPS 配置已验证 · 单人未配对态保持 0 外联不发请求',
+        '云端安全地址已验证 · 单人未配对态保持纯离线不发请求',
         theme: widget.theme,
         icon: Icons.shield_outlined,
       );
@@ -861,44 +1037,68 @@ class _CoupleSyncCenterPageState extends State<CoupleSyncCenterPage> {
           : _cloudTokenCtrl.text.trim(),
       bandwidthPolicy: widget.store.space.bandwidthPolicy,
     );
+    final int seq = ++_opSeq;
     setState(() => _connecting = true);
     unawaited(HapticsService.instance.trigger(HapticCue.magneticSnap));
     CloudSyncTransport? createdTransport;
     try {
       bool ok = false;
       if (widget.onConnectCloud != null) {
-        ok = await widget.onConnectCloud!(config);
+        ok = await widget.onConnectCloud!(config).timeout(_remoteOpTimeout);
       } else {
-        await widget.store.disconnectTransport(
-          disposeTransport: true,
-          preserveSavedTransportKind: true,
-        );
+        await widget.store
+            .disconnectTransport(
+              disposeTransport: true,
+              preserveSavedTransportKind: true,
+            )
+            .timeout(_remoteOpTimeout);
+        if (!mounted || seq != _opSeq) return;
         createdTransport = CloudSyncTransport();
-        ok = await widget.store.connectTransport(
-          createdTransport,
-          configOverride: config,
-        );
-        if (!ok) {
+        _inFlightCreatedTransport = createdTransport;
+        ok = await widget.store
+            .connectTransport(createdTransport, configOverride: config)
+            .timeout(_remoteOpTimeout);
+        if (identical(_inFlightCreatedTransport, createdTransport)) {
+          _inFlightCreatedTransport = null;
+        }
+        if (!ok || seq != _opSeq) {
           unawaited(createdTransport.dispose().catchError((Object _) {}));
         }
       }
+      if (!mounted || seq != _opSeq) return;
       if (ok) {
         _mergeAndRememberTransportMeta(<String, dynamic>{
           'cloudUrl': validated.toString(),
         });
       }
-      if (!mounted) return;
       GlassToast.show(
         context,
         ok ? '云端加密通道已连接' : '云端服务暂不可达，已保持离线待发队列保护',
         theme: widget.theme,
         icon: ok ? Icons.cloud_done_outlined : Icons.cloud_queue_rounded,
       );
-    } catch (_) {
+    } on TimeoutException {
       if (createdTransport != null) {
+        if (identical(_inFlightCreatedTransport, createdTransport)) {
+          _inFlightCreatedTransport = null;
+        }
         unawaited(createdTransport.dispose().catchError((Object _) {}));
       }
-      if (!mounted) return;
+      if (!mounted || seq != _opSeq) return;
+      GlassToast.show(
+        context,
+        '云端通道连接超时，待传记录已安全保存在本地，请稍后重试',
+        theme: widget.theme,
+        icon: Icons.schedule_rounded,
+      );
+    } catch (_) {
+      if (createdTransport != null) {
+        if (identical(_inFlightCreatedTransport, createdTransport)) {
+          _inFlightCreatedTransport = null;
+        }
+        unawaited(createdTransport.dispose().catchError((Object _) {}));
+      }
+      if (!mounted || seq != _opSeq) return;
       GlassToast.show(
         context,
         '云端通道连接出现异常，待传操作已安全留在本地队列',
@@ -906,7 +1106,7 @@ class _CoupleSyncCenterPageState extends State<CoupleSyncCenterPage> {
         icon: Icons.error_outline_rounded,
       );
     } finally {
-      if (mounted) setState(() => _connecting = false);
+      if (mounted && seq == _opSeq) setState(() => _connecting = false);
     }
   }
 
@@ -961,6 +1161,15 @@ class _CoupleSyncCenterPageState extends State<CoupleSyncCenterPage> {
     unawaited(HapticsService.instance.trigger(HapticCue.magneticSnap));
     try {
       final bool unbound = await widget.store.confirmPendingUnverifiedUnbind();
+      if (unbound && mounted) {
+        setState(() {
+          _localLanServerRunning = false;
+          _localLanPort = 0;
+          _localLanGateway = '';
+          _isLikelyEmulatorNat = false;
+        });
+      }
+      await _refreshLocalLanAddress();
       if (!mounted) return;
       GlassToast.show(
         context,
@@ -984,10 +1193,11 @@ class _CoupleSyncCenterPageState extends State<CoupleSyncCenterPage> {
   String _friendlySkippedReason(String? reason) {
     return switch (reason) {
       'solo_offline_zero_network' => '单人 0 外联休眠中',
-      'no_transport_attached' => '尚未挂载同步通道',
+      'no_transport_attached' => '尚未开启同步通道',
       'partner_unbound' => '对方已解除双人绑定',
+      'unverified_unbind_signal' => '对方可能已解除配对，同步已暂停待核对',
       'sync_in_progress' => '上一轮同步仍在进行',
-      _ => '未挂载可用通道',
+      _ => '尚未连上可用通道',
     };
   }
 
@@ -1002,29 +1212,44 @@ class _CoupleSyncCenterPageState extends State<CoupleSyncCenterPage> {
       );
       return;
     }
+    final int seq = ++_opSeq;
+    final SyncTransportKind activeKind =
+        widget.store.activeTransport?.kind ?? widget.store.space.transportKind;
+    final Duration timeout =
+        (activeKind == SyncTransportKind.webdav ||
+            activeKind == SyncTransportKind.cloud)
+        ? _remoteOpTimeout
+        : _lanOpTimeout;
     setState(() => _syncingNow = true);
     try {
       unawaited(HapticsService.instance.trigger(HapticCue.lightTap));
       if (!widget.store.hasLiveConnectedPeer) {
-        await widget.store.ensureLanListeningOrRescan();
+        await widget.store.ensureLanListeningOrRescan().timeout(timeout);
+        if (!mounted || seq != _opSeq) return;
         unawaited(_refreshLocalLanAddress());
       }
       if (widget.coupleLibraryBridge != null) {
-        await widget.coupleLibraryBridge!.triggerInitialBackfillIfNeeded();
+        await widget.coupleLibraryBridge!
+            .triggerInitialBackfillIfNeeded()
+            .timeout(timeout);
       } else {
         widget.store.onRequestBackfill?.call();
       }
-      final summary = await widget.store.syncNow();
-      if (!mounted) return;
+      if (!mounted || seq != _opSeq) return;
+      final summary = await widget.store.syncNow().timeout(timeout);
+      if (!mounted || seq != _opSeq) return;
       final String text;
       final IconData icon;
       final int pendingOps = widget.store.pendingOfflineOpCount;
       if (summary.skippedReason == 'partner_unbound') {
         text = '检测到伴侣已解除双人绑定，全部本地回忆已完整保留';
         icon = Icons.favorite_border_rounded;
+      } else if (summary.skippedReason == 'unverified_unbind_signal') {
+        text = '对方可能已解除配对，同步已暂停，请先在上方提示卡核对状态';
+        icon = Icons.gpp_maybe_outlined;
       } else if (summary.errorMessage != null &&
           summary.errorMessage!.trim().isNotEmpty) {
-        text = '同步暂未成功：通道或网络不可达，待发记录已安全缓存';
+        text = '同步暂未成功，请确认双方在同一热点或 Wi-Fi 后重试';
         icon = Icons.cloud_off_rounded;
       } else if (summary.executed && widget.store.hasLiveConnectedPeer) {
         text =
@@ -1036,7 +1261,7 @@ class _CoupleSyncCenterPageState extends State<CoupleSyncCenterPage> {
             '同步完成：推送 ${summary.pushedOpCount} 项 · 合入 ${summary.appliedRemoteOpCount} 项';
         icon = Icons.sync_rounded;
       } else if (pendingOps > 0) {
-        text = '已整理 $pendingOps 项待同步，本机正在局域网与热点自动搜寻伴侣';
+        text = '已整理 $pendingOps 项待同步，本机正在附近网络自动寻找伴侣';
         icon = Icons.wifi_find_rounded;
       } else {
         text = '已保持待机（${_friendlySkippedReason(summary.skippedReason)}）';
@@ -1048,8 +1273,16 @@ class _CoupleSyncCenterPageState extends State<CoupleSyncCenterPage> {
         theme: widget.theme,
         icon: icon,
       );
+    } on TimeoutException {
+      if (!mounted || seq != _opSeq) return;
+      GlassToast.show(
+        context,
+        '同步等待超时，待传记录已安全缓存，请确认网络畅通后重试',
+        theme: widget.theme,
+        icon: Icons.schedule_rounded,
+      );
     } catch (_) {
-      if (!mounted) return;
+      if (!mounted || seq != _opSeq) return;
       GlassToast.show(
         context,
         '同步请求异常，待传操作已安全留在本地离线队列',
@@ -1057,7 +1290,7 @@ class _CoupleSyncCenterPageState extends State<CoupleSyncCenterPage> {
         icon: Icons.error_outline_rounded,
       );
     } finally {
-      if (mounted) setState(() => _syncingNow = false);
+      if (mounted && seq == _opSeq) setState(() => _syncingNow = false);
     }
   }
 
@@ -1153,64 +1386,64 @@ class _CoupleSyncCenterPageState extends State<CoupleSyncCenterPage> {
     );
   }
 
-  Widget _buildSyncNowPill({required double fontSize}) {
+  Widget _buildSyncNowPill({
+    required double fontSize,
+    double maxWidth = 148,
+  }) {
     final space = widget.store.space;
     final bool busy = _isChannelBusy;
     final String label = space.isPaired
         ? (_syncingNow ? '同步中' : (_connecting ? '连接中' : '立即同步'))
         : '0 外联休眠';
-    return Flexible(
-      flex: 0,
-      child: ConstrainedBox(
-        constraints: const BoxConstraints(minHeight: 44, maxWidth: 148),
-        child: Semantics(
-          button: true,
-          enabled: !busy,
-          label: space.isPaired ? '立即执行双向同步' : '单人 0 外联休眠状态',
-          child: SpringPressable(
-            key: const Key('sync_center_sync_now_btn'),
-            onTap: busy ? null : _handleSyncNow,
-            borderRadius: 999,
-            child: Container(
-              constraints: const BoxConstraints(minHeight: 44),
-              padding: const EdgeInsets.symmetric(horizontal: 13, vertical: 9),
-              decoration: BoxDecoration(
-                color: space.isPaired
-                    ? widget.theme.controlActiveBg.withValues(
-                        alpha: busy ? 0.55 : 1.0,
-                      )
-                    : widget.theme.surfaceSecondary,
-                borderRadius: BorderRadius.circular(999),
-              ),
-              child: Row(
-                mainAxisSize: MainAxisSize.min,
-                children: <Widget>[
-                  Icon(
-                    space.isPaired
-                        ? Icons.sync_rounded
-                        : Icons.wifi_off_rounded,
-                    size: 14.5,
-                    color: space.isPaired
-                        ? widget.theme.controlActiveFg
-                        : widget.theme.textSecondary,
-                  ),
-                  const SizedBox(width: 5),
-                  Flexible(
-                    child: Text(
-                      label,
-                      maxLines: 1,
-                      overflow: TextOverflow.ellipsis,
-                      style: ThemeTypography.editorialCaptionStyle(
-                        color: space.isPaired
-                            ? widget.theme.controlActiveFg
-                            : widget.theme.textSecondary,
-                        fontSize: fontSize,
-                        fontWeight: FontWeight.w600,
-                      ),
+    return ConstrainedBox(
+      constraints: BoxConstraints(minHeight: 44, maxWidth: maxWidth),
+      child: Semantics(
+        button: true,
+        enabled: !busy,
+        label: space.isPaired ? '立即执行双向同步' : '单人 0 外联休眠状态',
+        child: SpringPressable(
+          key: const Key('sync_center_sync_now_btn'),
+          onTap: busy ? null : _handleSyncNow,
+          borderRadius: 999,
+          child: Container(
+            constraints: const BoxConstraints(minHeight: 44),
+            padding: const EdgeInsets.symmetric(horizontal: 13, vertical: 9),
+            decoration: BoxDecoration(
+              color: space.isPaired
+                  ? widget.theme.controlActiveBg.withValues(
+                      alpha: busy ? 0.55 : 1.0,
+                    )
+                  : widget.theme.surfaceSecondary,
+              borderRadius: BorderRadius.circular(999),
+            ),
+            child: Row(
+              mainAxisSize: MainAxisSize.min,
+              children: <Widget>[
+                Icon(
+                  space.isPaired
+                      ? Icons.sync_rounded
+                      : Icons.wifi_off_rounded,
+                  size: 14.5,
+                  color: space.isPaired
+                      ? widget.theme.controlActiveFg
+                      : widget.theme.textSecondary,
+                ),
+                const SizedBox(width: 5),
+                Flexible(
+                  child: Text(
+                    label,
+                    maxLines: 1,
+                    overflow: TextOverflow.ellipsis,
+                    style: ThemeTypography.editorialCaptionStyle(
+                      color: space.isPaired
+                          ? widget.theme.controlActiveFg
+                          : widget.theme.textSecondary,
+                      fontSize: fontSize,
+                      fontWeight: FontWeight.w600,
                     ),
                   ),
-                ],
-              ),
+                ),
+              ],
             ),
           ),
         ),
@@ -1225,27 +1458,61 @@ class _CoupleSyncCenterPageState extends State<CoupleSyncCenterPage> {
         : (liveConnected ? '已连线伴侣 · 同 Wi-Fi 自动加密同步' : '等待同 Wi-Fi 连线 · 隐私暗室永不上传');
     return Padding(
       padding: const EdgeInsets.fromLTRB(0, 0, 0, 8),
-      child: Row(
-        children: <Widget>[
-          Expanded(
-            child: Text(
-              summaryText,
-              maxLines: 1,
-              overflow: TextOverflow.ellipsis,
-              style: ThemeTypography.editorialCaptionStyle(
-                color: widget.theme.textSecondary,
-                fontSize: 12,
+      child: LayoutBuilder(
+        builder: (hdrCtx, hdrConstraints) {
+          final double textScale = MediaQuery.textScalerOf(hdrCtx).scale(1.0);
+          final bool stackPill =
+              hdrConstraints.maxWidth < 310.0 ||
+              (hdrConstraints.maxWidth < 360.0 && textScale >= 1.35);
+          if (stackPill) {
+            return Column(
+              crossAxisAlignment: CrossAxisAlignment.stretch,
+              children: <Widget>[
+                Text(
+                  summaryText,
+                  maxLines: 2,
+                  overflow: TextOverflow.ellipsis,
+                  style: ThemeTypography.editorialCaptionStyle(
+                    color: widget.theme.textSecondary,
+                    fontSize: 12,
+                  ),
+                ),
+                const SizedBox(height: 6),
+                Align(
+                  alignment: Alignment.centerRight,
+                  child: _buildSyncNowPill(
+                    fontSize: 11.8,
+                    maxWidth: double.infinity,
+                  ),
+                ),
+              ],
+            );
+          }
+          return Row(
+            children: <Widget>[
+              Expanded(
+                child: Text(
+                  summaryText,
+                  maxLines: 1,
+                  overflow: TextOverflow.ellipsis,
+                  style: ThemeTypography.editorialCaptionStyle(
+                    color: widget.theme.textSecondary,
+                    fontSize: 12,
+                  ),
+                ),
               ),
-            ),
-          ),
-          const SizedBox(width: 8),
-          _buildSyncNowPill(fontSize: 11.8),
-        ],
+              const SizedBox(width: 8),
+              Flexible(flex: 0, child: _buildSyncNowPill(fontSize: 11.8)),
+            ],
+          );
+        },
       ),
     );
   }
 
   Widget _buildTopBar(BuildContext context, AppWindowSpec spec) {
+    final double textScale = MediaQuery.textScalerOf(context).scale(1.0);
+    final bool stackActionBelow = spec.width <= 360.0 && textScale >= 1.35;
     final double topMaxW = spec.isPhoneLandscape
         ? math.min(720.0, spec.contentMaxWidth)
         : spec.contentMaxWidth;
@@ -1254,39 +1521,57 @@ class _CoupleSyncCenterPageState extends State<CoupleSyncCenterPage> {
       maxWidth: topMaxW,
       topPadding: 10,
       bottomPadding: 8,
-      child: Row(
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.stretch,
+        mainAxisSize: MainAxisSize.min,
         children: <Widget>[
-          if (Navigator.of(context).canPop()) ...<Widget>[
-            GalleryBackButton(theme: widget.theme),
-            const SizedBox(width: 8),
-          ],
-          Expanded(
-            child: Column(
-              crossAxisAlignment: CrossAxisAlignment.start,
-              children: <Widget>[
-                Text(
-                  '同步与备份',
-                  maxLines: 1,
-                  overflow: TextOverflow.ellipsis,
-                  style: ThemeTypography.titleStyle(
-                    color: widget.theme.textPrimary,
-                    fontSize: 21,
-                  ),
-                ),
-                Text(
-                  '端到端加密 · 隐私暗室永不上传',
-                  maxLines: 1,
-                  overflow: TextOverflow.ellipsis,
-                  style: ThemeTypography.editorialCaptionStyle(
-                    color: widget.theme.textSecondary,
-                    fontSize: 12,
-                  ),
-                ),
+          Row(
+            children: <Widget>[
+              if (Navigator.of(context).canPop()) ...<Widget>[
+                GalleryBackButton(theme: widget.theme),
+                const SizedBox(width: 8),
               ],
-            ),
+              Expanded(
+                child: Column(
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  children: <Widget>[
+                    Text(
+                      '同步与备份',
+                      maxLines: textScale >= 1.35 ? 2 : 1,
+                      overflow: TextOverflow.ellipsis,
+                      style: ThemeTypography.titleStyle(
+                        color: widget.theme.textPrimary,
+                        fontSize: 21,
+                      ),
+                    ),
+                    Text(
+                      '端到端加密 · 隐私暗室永不上传',
+                      maxLines: textScale >= 1.35 ? 2 : 1,
+                      overflow: TextOverflow.ellipsis,
+                      style: ThemeTypography.editorialCaptionStyle(
+                        color: widget.theme.textSecondary,
+                        fontSize: 12,
+                      ),
+                    ),
+                  ],
+                ),
+              ),
+              if (!stackActionBelow) ...<Widget>[
+                const SizedBox(width: 8),
+                Flexible(flex: 0, child: _buildSyncNowPill(fontSize: 12)),
+              ],
+            ],
           ),
-          const SizedBox(width: 8),
-          _buildSyncNowPill(fontSize: 12),
+          if (stackActionBelow) ...<Widget>[
+            const SizedBox(height: 8),
+            Align(
+              alignment: Alignment.centerRight,
+              child: _buildSyncNowPill(
+                fontSize: 12,
+                maxWidth: double.infinity,
+              ),
+            ),
+          ],
         ],
       ),
     );
@@ -1457,6 +1742,35 @@ class _CoupleSyncCenterPageState extends State<CoupleSyncCenterPage> {
                         ? null
                         : _handleScanPartnerLanQr,
                   );
+                  final Widget? cancelBtn = (_connecting || _syncingNow)
+                      ? _SyncSubmitButton(
+                          key: const Key('sync_cancel_active_op_btn'),
+                          theme: widget.theme,
+                          label: _connecting ? '取消连接' : '取消同步',
+                          icon: Icons.close_rounded,
+                          secondary: true,
+                          onTap: _cancelActiveOperation,
+                        )
+                      : null;
+                  if (cancelBtn != null) {
+                    if (stackBtns) {
+                      return Column(
+                        crossAxisAlignment: CrossAxisAlignment.stretch,
+                        children: <Widget>[
+                          syncBtn,
+                          const SizedBox(height: 8),
+                          cancelBtn,
+                        ],
+                      );
+                    }
+                    return Row(
+                      children: <Widget>[
+                        Expanded(child: syncBtn),
+                        const SizedBox(width: 10),
+                        Expanded(child: cancelBtn),
+                      ],
+                    );
+                  }
                   if (stackBtns) {
                     return Column(
                       crossAxisAlignment: CrossAxisAlignment.stretch,
@@ -1492,48 +1806,50 @@ class _CoupleSyncCenterPageState extends State<CoupleSyncCenterPage> {
     );
   }
 
-  /// V11.7 主卡本机局域网直显状态条 + 模拟器桥接/端口转发温和引导（无需翻入折叠高级区）。
+  /// 主卡本机面对面快传状态条（温和自然中文，不在主卡直曝内网 IP/端口或开发者命令）。
   Widget _buildMainCardLanStatusStrip() {
     final active = widget.store.activeTransport;
+    final bool isPaired = widget.store.isPaired;
     final bool running =
-        _localLanServerRunning ||
-        (active is LanRealtimeTransport && active.isServerRunning);
+        isPaired &&
+        (_localLanServerRunning ||
+            (active is LanRealtimeTransport && active.isServerRunning));
     final String host = _localLanHost.isNotEmpty
         ? _localLanHost
         : (active is LanRealtimeTransport ? (active.boundHost ?? '') : '');
     final int port = _localLanPort >= 1024
         ? _localLanPort
         : (active is LanRealtimeTransport ? active.boundPort : 0);
-    final bool hasEndpoint = host.isNotEmpty && port >= 1024;
+    final bool hasEndpoint = isPaired && host.isNotEmpty && port >= 1024;
     final int peerCount = widget.store.discoveredPeers.length;
-    final String addrDisplay = hasEndpoint
-        ? '$host:$port'
-        : (host.isNotEmpty ? host : '待接入 Wi-Fi 或手机热点');
-    final String stateDisplay = running
-        ? '监听中 · 已发现 $peerCount 台'
-        : '监听待唤醒 · 已发现 $peerCount 台';
-    final bool showEmulatorTip =
-        _isLikelyEmulatorNat ||
-        (active is LanRealtimeTransport && active.isLikelyEmulatorNat);
-    final String gwHint = _localLanGateway.isNotEmpty
-        ? _localLanGateway
-        : '10.0.2.2';
+    final String primaryText = running
+        ? '已开启面对面快传，打开伴侣手机靠近即可自动连线'
+        : '两台设备连上同一 Wi-Fi 或手机热点即可自动连线';
+    final String stateDisplay = peerCount > 0
+        ? '已发现 $peerCount 台附近设备'
+        : (running ? '面对面快传就绪 · 正在轻柔感知伴侣设备' : '等待开启面对面快传');
 
-    return Column(
-      crossAxisAlignment: CrossAxisAlignment.stretch,
-      children: <Widget>[
-        Container(
-          key: const Key('sync_main_lan_status_strip'),
-          padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 10),
-          decoration: BoxDecoration(
-            color: widget.theme.surfaceSecondary.withValues(alpha: 0.48),
-            borderRadius: BorderRadius.circular(12),
-            border: Border.all(
-              color: widget.theme.cardBorderColor,
-              width: 0.6,
-            ),
-          ),
-          child: Row(
+    return Container(
+      key: const Key('sync_main_lan_status_strip'),
+      padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 10),
+      decoration: BoxDecoration(
+        color: widget.theme.surfaceSecondary.withValues(alpha: 0.48),
+        borderRadius: BorderRadius.circular(12),
+        border: Border.all(
+          color: widget.theme.cardBorderColor,
+          width: 0.6,
+        ),
+      ),
+      child: LayoutBuilder(
+        builder: (stripCtx, stripConstraints) {
+          final double textScale = MediaQuery.textScalerOf(
+            stripCtx,
+          ).scale(1.0);
+          final bool stackCopyBtn =
+              hasEndpoint &&
+              (stripConstraints.maxWidth < 300.0 ||
+                  (stripConstraints.maxWidth < 360.0 && textScale >= 1.3));
+          final Widget infoRow = Row(
             children: <Widget>[
               Icon(
                 running ? Icons.sensors_rounded : Icons.sensors_off_rounded,
@@ -1548,21 +1864,19 @@ class _CoupleSyncCenterPageState extends State<CoupleSyncCenterPage> {
                   crossAxisAlignment: CrossAxisAlignment.start,
                   children: <Widget>[
                     Text(
-                      '本机地址：$addrDisplay',
-                      maxLines: 1,
+                      primaryText,
+                      maxLines: 2,
                       overflow: TextOverflow.ellipsis,
-                      style: ThemeTypography.monoMetaStyle(
+                      style: ThemeTypography.bodyStyle(
                         color: widget.theme.textPrimary,
-                        fontSize: 11.8,
+                        fontSize: 12.2,
                         fontWeight: FontWeight.w500,
                       ),
                     ),
                     const SizedBox(height: 2),
                     Text(
-                      _localLanIps.length > 1
-                          ? '$stateDisplay · 多网卡就绪（热点/Wi-Fi）'
-                          : stateDisplay,
-                      maxLines: 1,
+                      stateDisplay,
+                      maxLines: 2,
                       overflow: TextOverflow.ellipsis,
                       style: ThemeTypography.editorialCaptionStyle(
                         color: widget.theme.textSecondary,
@@ -1572,30 +1886,37 @@ class _CoupleSyncCenterPageState extends State<CoupleSyncCenterPage> {
                   ],
                 ),
               ),
-              const SizedBox(width: 6),
-              if (hasEndpoint)
-                Semantics(
+            ],
+          );
+          final Widget? copyBtn = hasEndpoint
+              ? Semantics(
                   button: true,
-                  label: '复制本机地址',
+                  label: '复制本机面对面直连口令',
                   child: SpringPressable(
                     key: const Key('sync_main_copy_lan_btn'),
                     onTap: () {
                       final copyText =
                           'lan://$host:$port/${widget.store.space.spaceId}';
-                      unawaited(Clipboard.setData(ClipboardData(text: copyText)));
+                      unawaited(
+                        Clipboard.setData(ClipboardData(text: copyText)),
+                      );
                       GlassToast.show(
                         context,
-                        '已复制本机直连地址 $host:$port',
+                        '已复制本机直连口令，可发给伴侣扫码或粘贴直连',
                         theme: widget.theme,
                         icon: Icons.copy_rounded,
                       );
                     },
                     borderRadius: 999,
                     child: Container(
-                      constraints: const BoxConstraints(minHeight: 36),
+                      constraints: const BoxConstraints(
+                        minWidth: 44,
+                        minHeight: 44,
+                      ),
+                      alignment: Alignment.center,
                       padding: const EdgeInsets.symmetric(
-                        horizontal: 10,
-                        vertical: 6,
+                        horizontal: 12,
+                        vertical: 9,
                       ),
                       decoration: BoxDecoration(
                         color: widget.theme.cardSurfaceBg,
@@ -1606,59 +1927,39 @@ class _CoupleSyncCenterPageState extends State<CoupleSyncCenterPage> {
                         ),
                       ),
                       child: Text(
-                        '复制地址',
+                        '复制口令',
+                        maxLines: 1,
+                        overflow: TextOverflow.ellipsis,
                         style: ThemeTypography.editorialCaptionStyle(
                           color: widget.theme.accent,
-                          fontSize: 11.2,
+                          fontSize: 11.4,
                           fontWeight: FontWeight.w600,
                         ),
                       ),
                     ),
                   ),
-                ),
-            ],
-          ),
-        ),
-        if (showEmulatorTip) ...<Widget>[
-          const SizedBox(height: 8),
-          Container(
-            key: const Key('sync_emulator_nat_guide'),
-            padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 9),
-            decoration: BoxDecoration(
-              color: widget.theme.warmGoldInk.withValues(alpha: 0.10),
-              borderRadius: BorderRadius.circular(12),
-              border: Border.all(
-                color: widget.theme.warmGoldInk.withValues(alpha: 0.30),
-                width: 0.6,
-              ),
-            ),
-            child: Row(
-              crossAxisAlignment: CrossAxisAlignment.start,
+                )
+              : null;
+          if (copyBtn == null) return infoRow;
+          if (stackCopyBtn) {
+            return Column(
+              crossAxisAlignment: CrossAxisAlignment.stretch,
               children: <Widget>[
-                Padding(
-                  padding: const EdgeInsets.only(top: 1),
-                  child: Icon(
-                    Icons.devices_rounded,
-                    size: 15,
-                    color: widget.theme.warmGoldInk,
-                  ),
-                ),
-                const SizedBox(width: 8),
-                Expanded(
-                  child: Text(
-                    '检测到虚拟机独立网络：开启模拟器「网络桥接」即可零配置自动连线；或在宿主机执行 adb forward tcp:48720 tcp:48720 后直连 $gwHint:48720。',
-                    style: ThemeTypography.editorialCaptionStyle(
-                      color: widget.theme.textPrimary,
-                      fontSize: 11.4,
-                      height: 1.45,
-                    ),
-                  ),
-                ),
+                infoRow,
+                const SizedBox(height: 8),
+                Align(alignment: Alignment.centerRight, child: copyBtn),
               ],
-            ),
-          ),
-        ],
-      ],
+            );
+          }
+          return Row(
+            children: <Widget>[
+              Expanded(child: infoRow),
+              const SizedBox(width: 8),
+              copyBtn,
+            ],
+          );
+        },
+      ),
     );
   }
 
@@ -1845,7 +2146,7 @@ class _CoupleSyncCenterPageState extends State<CoupleSyncCenterPage> {
                           ),
                           const SizedBox(height: 2),
                           Text(
-                            '自定义网盘 (WebDAV) · 云中继 · IP/端口 · 流量审计与自检',
+                            '自定义网盘 · 异地云同步 · 手动连接 · 流量与安全自检',
                             maxLines: 2,
                             overflow: TextOverflow.ellipsis,
                             style: ThemeTypography.editorialCaptionStyle(
@@ -2049,7 +2350,7 @@ class _CoupleSyncCenterPageState extends State<CoupleSyncCenterPage> {
                   crossAxisAlignment: CrossAxisAlignment.start,
                   children: <Widget>[
                     Text(
-                      '收到未验签的远端解绑信号（HTTP ${signal.statusCode}）',
+                      '对方可能已解除配对，请核对同步状态',
                       style: ThemeTypography.sectionHeadingStyle(
                         color: widget.theme.textPrimary,
                         fontSize: 14.8,
@@ -2200,27 +2501,38 @@ class _CoupleSyncCenterPageState extends State<CoupleSyncCenterPage> {
             ),
           ),
           const SizedBox(height: 14),
-          Row(
-            children: <Widget>[
-              Icon(
-                Icons.verified_user_outlined,
-                size: 14,
-                color: widget.theme.textSecondary,
-              ),
-              const SizedBox(width: 6),
-              Expanded(
-                child: Text(
-                  '旧通道已断开 · 已恢复单人 0 字节外联',
-                  maxLines: 1,
-                  overflow: TextOverflow.ellipsis,
-                  style: ThemeTypography.editorialCaptionStyle(
+          LayoutBuilder(
+            builder: (footCtx, footConstraints) {
+              final double textScale = MediaQuery.textScalerOf(
+                footCtx,
+              ).scale(1.0);
+              final bool stackFooter =
+                  footConstraints.maxWidth < 300.0 ||
+                  (footConstraints.maxWidth < 360.0 && textScale >= 1.35);
+
+              final Widget statusRow = Row(
+                children: <Widget>[
+                  Icon(
+                    Icons.verified_user_outlined,
+                    size: 14,
                     color: widget.theme.textSecondary,
-                    fontSize: 11.4,
                   ),
-                ),
-              ),
-              const SizedBox(width: 10),
-              Semantics(
+                  const SizedBox(width: 6),
+                  Expanded(
+                    child: Text(
+                      '旧通道已断开 · 已恢复单人 0 字节外联',
+                      maxLines: stackFooter ? 2 : 1,
+                      overflow: TextOverflow.ellipsis,
+                      style: ThemeTypography.editorialCaptionStyle(
+                        color: widget.theme.textSecondary,
+                        fontSize: 11.4,
+                      ),
+                    ),
+                  ),
+                ],
+              );
+
+              final Widget ackBtn = Semantics(
                 button: true,
                 label: '确认已知晓对方解除双人绑定',
                 child: SpringPressable(
@@ -2248,6 +2560,8 @@ class _CoupleSyncCenterPageState extends State<CoupleSyncCenterPage> {
                     ),
                     child: Text(
                       '知道了',
+                      maxLines: 1,
+                      overflow: TextOverflow.ellipsis,
                       style: ThemeTypography.editorialCaptionStyle(
                         color: widget.theme.controlActiveFg,
                         fontSize: 12,
@@ -2256,8 +2570,26 @@ class _CoupleSyncCenterPageState extends State<CoupleSyncCenterPage> {
                     ),
                   ),
                 ),
-              ),
-            ],
+              );
+
+              if (stackFooter) {
+                return Column(
+                  crossAxisAlignment: CrossAxisAlignment.stretch,
+                  children: <Widget>[
+                    statusRow,
+                    const SizedBox(height: 10),
+                    Align(alignment: Alignment.centerRight, child: ackBtn),
+                  ],
+                );
+              }
+              return Row(
+                children: <Widget>[
+                  Expanded(child: statusRow),
+                  const SizedBox(width: 10),
+                  ackBtn,
+                ],
+              );
+            },
           ),
         ],
       ),
@@ -2733,17 +3065,33 @@ class _CoupleSyncCenterPageState extends State<CoupleSyncCenterPage> {
     final bool hasLocalHost =
         _localLanHost.isNotEmpty &&
         LanAddressGuard.isAllowedLanAddress(_localLanHost);
-    // 未真实监听时绝不强拼假端口 48720；仅当监听运行且拿到有效端口（或显式注入端口提示）才展示直连码
+    final activeTransport = widget.store.activeTransport;
+    final bool liveLanServerActive =
+        (activeTransport is LanRealtimeTransport
+            ? (activeTransport.isServerRunning || _localLanServerRunning)
+            : (activeTransport == null && _localLanServerRunning)) ||
+        widget.localLanPortHint >= 1024;
+    // 未配对或未真实监听时绝不强拼假端口或残留旧端口；仅已配对且监听活跃（或显式注入端口提示）才展示直连码
     final bool hasLiveLocalLanEndpoint =
+        widget.store.isPaired &&
         hasLocalHost &&
         _localLanPort >= 1024 &&
-        (_localLanServerRunning || widget.localLanPortHint >= 1024);
+        liveLanServerActive;
     final String localLanEndpoint = hasLiveLocalLanEndpoint
         ? '$_localLanHost:$_localLanPort'
         : '';
     final String localLanQrData = hasLiveLocalLanEndpoint
         ? 'lan://$_localLanHost:$_localLanPort/${widget.store.space.spaceId}'
         : '';
+    final bool showEmulatorTip =
+        kDebugMode &&
+        widget.store.isPaired &&
+        (_isLikelyEmulatorNat ||
+            (activeTransport is LanRealtimeTransport &&
+                activeTransport.isLikelyEmulatorNat));
+    final String gwHint = _localLanGateway.isNotEmpty
+        ? _localLanGateway
+        : '10.0.2.2';
 
     return Column(
       crossAxisAlignment: CrossAxisAlignment.stretch,
@@ -3005,7 +3353,7 @@ class _CoupleSyncCenterPageState extends State<CoupleSyncCenterPage> {
                         ? '$localLanEndpoint · 监听中'
                         : (hasLocalHost
                               ? '$_localLanHost · 尚未开启局域网监听'
-                              : '未检测到局域网私网 IP，请确认已接入同 Wi-Fi 后刷新'),
+                              : '未检测到同一局域网设备地址，请确认已接入同一 Wi-Fi 后刷新'),
                     key: const Key('local_lan_address_text'),
                     style: ThemeTypography.monoMetaStyle(
                       color: hasLiveLocalLanEndpoint
@@ -3253,44 +3601,62 @@ class _CoupleSyncCenterPageState extends State<CoupleSyncCenterPage> {
                 ],
               ),
               const SizedBox(height: 10),
-              Row(
-                children: <Widget>[
-                  Expanded(
-                    flex: 3,
-                    child: TextField(
-                      key: const Key('lan_host_field'),
-                      controller: _lanHostCtrl,
-                      autocorrect: false,
-                      enableSuggestions: false,
-                      onChanged: (_) => setState(() => _lanError = null),
-                      style: ThemeTypography.monoMetaStyle(
-                        color: widget.theme.textPrimary,
-                        fontSize: 13,
-                      ),
-                      decoration: _compactInput(
-                        '伴侣私网 IP',
-                        hintText: '例如：192.168.1.20',
-                      ),
+              LayoutBuilder(
+                builder: (inputCtx, inputConstraints) {
+                  final double textScale = MediaQuery.textScalerOf(
+                    inputCtx,
+                  ).scale(1.0);
+                  final double viewportW = MediaQuery.sizeOf(inputCtx).width;
+                  final bool stackInputs =
+                      viewportW < 360.0 ||
+                      inputConstraints.maxWidth < 300.0 ||
+                      textScale >= 1.3;
+                  final Widget hostField = TextField(
+                    key: const Key('lan_host_field'),
+                    controller: _lanHostCtrl,
+                    autocorrect: false,
+                    enableSuggestions: false,
+                    onChanged: (_) => setState(() => _lanError = null),
+                    style: ThemeTypography.monoMetaStyle(
+                      color: widget.theme.textPrimary,
+                      fontSize: 13,
                     ),
-                  ),
-                  const SizedBox(width: 8),
-                  Expanded(
-                    flex: 2,
-                    child: TextField(
-                      key: const Key('lan_port_field'),
-                      controller: _lanPortCtrl,
-                      keyboardType: TextInputType.number,
-                      autocorrect: false,
-                      enableSuggestions: false,
-                      onChanged: (_) => setState(() => _lanError = null),
-                      style: ThemeTypography.monoMetaStyle(
-                        color: widget.theme.textPrimary,
-                        fontSize: 13,
-                      ),
-                      decoration: _compactInput('端口', hintText: '48720'),
+                    decoration: _compactInput(
+                      '伴侣局域网地址',
+                      hintText: '例如：192.168.1.20',
                     ),
-                  ),
-                ],
+                  );
+                  final Widget portField = TextField(
+                    key: const Key('lan_port_field'),
+                    controller: _lanPortCtrl,
+                    keyboardType: TextInputType.number,
+                    autocorrect: false,
+                    enableSuggestions: false,
+                    onChanged: (_) => setState(() => _lanError = null),
+                    style: ThemeTypography.monoMetaStyle(
+                      color: widget.theme.textPrimary,
+                      fontSize: 13,
+                    ),
+                    decoration: _compactInput('连接端口', hintText: '48720'),
+                  );
+                  if (stackInputs) {
+                    return Column(
+                      crossAxisAlignment: CrossAxisAlignment.stretch,
+                      children: <Widget>[
+                        hostField,
+                        const SizedBox(height: 8),
+                        portField,
+                      ],
+                    );
+                  }
+                  return Row(
+                    children: <Widget>[
+                      Expanded(flex: 3, child: hostField),
+                      const SizedBox(width: 8),
+                      Expanded(flex: 2, child: portField),
+                    ],
+                  );
+                },
               ),
             ],
           ),
@@ -3310,10 +3676,60 @@ class _CoupleSyncCenterPageState extends State<CoupleSyncCenterPage> {
         _SyncSubmitButton(
           key: const Key('lan_connect_submit_btn'),
           theme: widget.theme,
-          label: _connecting ? '正在连接局域网通道…' : '连接局域网加密通道',
+          label: _connecting ? '正在建立面对面直连…' : '连接局域网加密通道',
           icon: Icons.wifi_tethering_rounded,
           onTap: _isChannelBusy ? null : () => _handleLanConnect(),
         ),
+        if (_connecting) ...<Widget>[
+          const SizedBox(height: 8),
+          _SyncSubmitButton(
+            key: const Key('sync_lan_cancel_btn'),
+            theme: widget.theme,
+            label: '取消连接',
+            icon: Icons.close_rounded,
+            secondary: true,
+            onTap: _cancelActiveOperation,
+          ),
+        ],
+        if (showEmulatorTip) ...<Widget>[
+          const SizedBox(height: 10),
+          Container(
+            key: const Key('sync_emulator_nat_guide'),
+            padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 9),
+            decoration: BoxDecoration(
+              color: widget.theme.warmGoldInk.withValues(alpha: 0.10),
+              borderRadius: BorderRadius.circular(12),
+              border: Border.all(
+                color: widget.theme.warmGoldInk.withValues(alpha: 0.30),
+                width: 0.6,
+              ),
+            ),
+            child: Row(
+              crossAxisAlignment: CrossAxisAlignment.start,
+              children: <Widget>[
+                Padding(
+                  padding: const EdgeInsets.only(top: 1),
+                  child: Icon(
+                    Icons.devices_rounded,
+                    size: 15,
+                    color: widget.theme.warmGoldInk,
+                  ),
+                ),
+                const SizedBox(width: 8),
+                Expanded(
+                  child: Text(
+                    '开发者调试提示：检测到虚拟机独立网络，可开启模拟器「网络桥接」或配置端口转发后连接 $gwHint:48720。',
+                    style: ThemeTypography.editorialCaptionStyle(
+                      color: widget.theme.textPrimary,
+                      fontSize: 11.4,
+                      height: 1.45,
+                    ),
+                  ),
+                ),
+              ],
+            ),
+          ),
+        ],
       ],
     );
   }
@@ -3492,10 +3908,21 @@ class _CoupleSyncCenterPageState extends State<CoupleSyncCenterPage> {
         _SyncSubmitButton(
           key: const Key('webdav_connect_submit_btn'),
           theme: widget.theme,
-          label: _connecting ? '正在校验并连接 WebDAV…' : '校验 HTTPS 并启用 WebDAV 加密同步',
+          label: _connecting ? '正在验证并连接网盘…' : '验证安全地址并启用加密网盘同步',
           icon: Icons.cloud_sync_outlined,
           onTap: _isChannelBusy ? null : _handleWebDavConnect,
         ),
+        if (_connecting) ...<Widget>[
+          const SizedBox(height: 8),
+          _SyncSubmitButton(
+            key: const Key('sync_webdav_cancel_btn'),
+            theme: widget.theme,
+            label: '取消连接',
+            icon: Icons.close_rounded,
+            secondary: true,
+            onTap: _cancelActiveOperation,
+          ),
+        ],
       ],
     );
   }
@@ -3591,10 +4018,21 @@ class _CoupleSyncCenterPageState extends State<CoupleSyncCenterPage> {
         _SyncSubmitButton(
           key: const Key('cloud_connect_submit_btn'),
           theme: widget.theme,
-          label: _connecting ? '正在连接自建中继…' : '检测安全连接并启用云端同步',
+          label: _connecting ? '正在连接云端通道…' : '检测安全连接并启用云端同步',
           icon: Icons.bolt_rounded,
           onTap: _isChannelBusy ? null : _handleCloudConnect,
         ),
+        if (_connecting) ...<Widget>[
+          const SizedBox(height: 8),
+          _SyncSubmitButton(
+            key: const Key('sync_cloud_cancel_btn'),
+            theme: widget.theme,
+            label: '取消连接',
+            icon: Icons.close_rounded,
+            secondary: true,
+            onTap: _cancelActiveOperation,
+          ),
+        ],
       ],
     );
   }
@@ -3880,12 +4318,12 @@ class _CoupleSyncCenterPageState extends State<CoupleSyncCenterPage> {
               ),
               _MiniChannelCounter(
                 theme: widget.theme,
-                label: 'WebDAV',
+                label: '网盘同步',
                 bytesText: _formatBytes(audit.webdavTotalBytes),
               ),
               _MiniChannelCounter(
                 theme: widget.theme,
-                label: 'CloudSync',
+                label: '云端同步',
                 bytesText: _formatBytes(audit.cloudTotalBytes),
               ),
             ],
@@ -3953,7 +4391,7 @@ class _CoupleSyncCenterPageState extends State<CoupleSyncCenterPage> {
                                 ),
                               ),
                               Text(
-                                '${_formatTimeHm(entry.timestampMs)} · ${entry.endpointSummary.isEmpty ? 'encrypted' : entry.endpointSummary}',
+                                '${_formatTimeHm(entry.timestampMs)} · ${entry.endpointSummary.isEmpty ? '已加密传输' : entry.endpointSummary}',
                                 maxLines: 1,
                                 overflow: TextOverflow.ellipsis,
                                 style: ThemeTypography.monoMetaStyle(
@@ -4026,11 +4464,39 @@ class _CoupleSyncCenterPageState extends State<CoupleSyncCenterPage> {
             ],
           ),
           const SizedBox(height: 8),
-          _TrafficStatPill(
+          Container(
             key: const Key('deterministic_digest_pill'),
-            theme: widget.theme,
-            label: '空间校验码',
-            value: shortDigest,
+            padding: const EdgeInsets.symmetric(horizontal: 11, vertical: 9),
+            decoration: BoxDecoration(
+              color: widget.theme.surfaceSecondary.withValues(alpha: 0.45),
+              borderRadius: BorderRadius.circular(12),
+            ),
+            child: Column(
+              crossAxisAlignment: CrossAxisAlignment.start,
+              children: <Widget>[
+                Text(
+                  '空间校验码（12 位全量核验）',
+                  maxLines: 2,
+                  overflow: TextOverflow.ellipsis,
+                  style: ThemeTypography.editorialCaptionStyle(
+                    color: widget.theme.textSecondary,
+                    fontSize: 11,
+                  ),
+                ),
+                const SizedBox(height: 3),
+                Text(
+                  shortDigest,
+                  maxLines: 2,
+                  softWrap: true,
+                  style: ThemeTypography.monoMetaStyle(
+                    color: widget.theme.textPrimary,
+                    fontSize: 13.2,
+                    fontWeight: FontWeight.w600,
+                    letterSpacing: 0.6,
+                  ),
+                ),
+              ],
+            ),
           ),
           if (_lastConsistencyReport != null) ...<Widget>[
             const SizedBox(height: 10),

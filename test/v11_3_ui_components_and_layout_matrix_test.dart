@@ -24,6 +24,7 @@ import 'package:couple_photo_prototype/services/vault_store.dart';
 import 'package:couple_photo_prototype/theme/app_theme.dart';
 import 'package:couple_photo_prototype/theme/app_window_spec.dart';
 import 'package:couple_photo_prototype/theme/gallery_theme_pack.dart';
+import 'package:couple_photo_prototype/widgets/couple_presence_bouncy_pill.dart';
 import 'package:couple_photo_prototype/widgets/elastic_photo_accordion.dart';
 import 'package:couple_photo_prototype/widgets/glass_toast.dart';
 import 'package:couple_photo_prototype/widgets/perforated_stamp_card.dart';
@@ -2478,6 +2479,402 @@ void main() {
         findsOneWidget,
         reason: '同屏目标照片在回收站时必须弹出精准的回收站温柔提示',
       );
+
+      await _cleanupTree(tester);
+    });
+  });
+
+  group('模块 8 · Wave 3 UI 红队回归（P0-01 返回键防崩 / P1-09 切 Tab 收起 / P1-18 108dp 零溢出 / P1-20 单人 0 Ticker 与 2.0x / 44dp 热区）', () {
+    testWidgets('10) V113-P0-01：平板横屏展开双人胶囊后伴侣解绑卸载，按系统返回键零崩溃且不再锁死 PopScope', (
+      tester,
+    ) async {
+      final f = await _buildFixture();
+      addTearDown(() {
+        tester.view.resetPhysicalSize();
+        tester.view.resetDevicePixelRatio();
+        _disposeFixture(f);
+      });
+
+      const tabletLandscape = _ViewportCase(
+        label: '主流横屏平板 1280×800',
+        size: Size(1280, 800),
+        padding: EdgeInsets.fromLTRB(0, 24, 0, 20),
+      );
+      final errors = await _pumpViewport(
+        tester,
+        vp: tabletLandscape,
+        vaultStore: f.vaultStore,
+        child: HomeShellPage(
+          libraryStore: f.libraryStore,
+          interactionStore: f.interactionStore,
+          ritualsStore: f.ritualsStore,
+          coupleSpaceStore: f.pairedMeStore,
+        ),
+      );
+      _assertNoErrors(errors, 'P0-01 平板横屏首页渲染');
+
+      // 展开轻顶栏双人灵动胶囊，验证 PopScope 已接管返回键
+      await tester.tap(find.byKey(const Key('presence_pill_toggle_btn')));
+      await _pumpFrames(tester, 360);
+      expect(
+        find.byKey(const Key('couple_presence_expanded_card')),
+        findsOneWidget,
+      );
+      final popScopeFinder = find
+          .byWidgetPredicate((w) => w is PopScope)
+          .first;
+      expect((tester.widget(popScopeFinder) as PopScope).canPop, isFalse);
+
+      // 展开态下执行解绑，平板横屏胶囊直接卸载，controller 必须正常 detach 并释放 PopScope 锁
+      await tester.runAsync(
+        () => f.pairedMeStore.gracefulUnbind(reason: 'v113_p0_01_regression'),
+      );
+      await _pumpFrames(tester, 360);
+
+      expect(
+        find.byKey(const Key('couple_presence_bouncy_pill')),
+        findsNothing,
+      );
+      expect(
+        find.byKey(const Key('couple_presence_expanded_card')),
+        findsNothing,
+      );
+      expect(
+        (tester.widget(popScopeFinder) as PopScope).canPop,
+        isTrue,
+        reason: '卸载胶囊后 CouplePresencePillController 必须成功 detach 并解锁首页 PopScope',
+      );
+
+      // 模拟用户按下系统返回键：绝不回调已 dispose State 的 _collapse() 导致崩溃
+      await tester.binding.handlePopRoute();
+      await _pumpFrames(tester, 240);
+      _assertNoErrors(errors, 'P0-01 解绑卸载胶囊后按返回键');
+
+      await _cleanupTree(tester);
+    });
+
+    testWidgets('11) V113-P1-09：展开双人胶囊后切换首页 Tab 立即自动收起浮卡且零全屏僵尸遮罩', (
+      tester,
+    ) async {
+      final f = await _buildFixture();
+      addTearDown(() {
+        tester.view.resetPhysicalSize();
+        tester.view.resetDevicePixelRatio();
+        _disposeFixture(f);
+      });
+
+      // 场景 A：手机竖屏展开双人胶囊 -> 点击底部 Tab 切到拾光 -> 胶囊自动收起，切回首页无残留
+      const phonePortrait = _ViewportCase(
+        label: '手机竖屏 390×844',
+        size: Size(390, 844),
+        padding: EdgeInsets.fromLTRB(0, 44, 0, 34),
+      );
+      var errors = await _pumpViewport(
+        tester,
+        vp: phonePortrait,
+        vaultStore: f.vaultStore,
+        child: HomeShellPage(
+          libraryStore: f.libraryStore,
+          interactionStore: f.interactionStore,
+          ritualsStore: f.ritualsStore,
+          coupleSpaceStore: f.pairedMeStore,
+        ),
+      );
+      _assertNoErrors(errors, 'P1-09 手机竖屏渲染');
+
+      await tester.tap(find.byKey(const Key('presence_pill_toggle_btn')));
+      await _pumpFrames(tester, 360);
+      expect(
+        find.byKey(const Key('couple_presence_expanded_card')),
+        findsOneWidget,
+      );
+
+      await tester.tap(find.byKey(const Key('dock_tab_moments')));
+      await _pumpFrames(tester, 360);
+      expect(
+        find.byKey(const Key('couple_presence_expanded_card')),
+        findsNothing,
+        reason: '切换首页 Tab 时必须立即收起双人胶囊浮卡',
+      );
+      expect(
+        find.byKey(const Key('presence_pill_overlay_barrier')),
+        findsNothing,
+        reason: '切 Tab 后严禁残留全局透明屏障遮罩',
+      );
+
+      await tester.tap(find.byKey(const Key('dock_tab_albums')));
+      await _pumpFrames(tester, 360);
+      expect(
+        find.byKey(const Key('couple_presence_expanded_card')),
+        findsNothing,
+      );
+      _assertNoErrors(errors, 'P1-09 手机竖屏切 Tab 自动收起');
+
+      // 场景 B：手机横屏 OverlayPortal 展开后点击外部屏障立即收起且可正常点击底栏切 Tab
+      const phoneLandscape = _ViewportCase(
+        label: '手机横屏 844×390',
+        size: Size(844, 390),
+        padding: EdgeInsets.fromLTRB(44, 0, 44, 21),
+      );
+      errors = await _pumpViewport(
+        tester,
+        vp: phoneLandscape,
+        vaultStore: f.vaultStore,
+        child: HomeShellPage(
+          libraryStore: f.libraryStore,
+          interactionStore: f.interactionStore,
+          ritualsStore: f.ritualsStore,
+          coupleSpaceStore: f.pairedMeStore,
+        ),
+      );
+      _assertNoErrors(errors, 'P1-09 手机横屏渲染');
+
+      await tester.tap(find.byKey(const Key('presence_pill_toggle_btn')));
+      await _pumpFrames(tester, 360);
+      expect(
+        find.byKey(const Key('couple_presence_expanded_card')),
+        findsOneWidget,
+      );
+      expect(
+        find.byKey(const Key('presence_pill_overlay_barrier')),
+        findsOneWidget,
+      );
+
+      // 点击屏障边角收起浮卡
+      await tester.tapAt(const Offset(16, 16));
+      await _pumpFrames(tester, 360);
+      expect(
+        find.byKey(const Key('couple_presence_expanded_card')),
+        findsNothing,
+      );
+      expect(
+        find.byKey(const Key('presence_pill_overlay_barrier')),
+        findsNothing,
+      );
+      _assertNoErrors(errors, 'P1-09 手机横屏 OverlayPortal 屏障收起');
+
+      await _cleanupTree(tester);
+    });
+
+    testWidgets('12) V113-P1-18：108dp 极窄约束下 3 枚带图标 StackedMetadataPills 0 RenderFlex 溢出且满足 >= 44×44dp 热区', (
+      tester,
+    ) async {
+      final theme = AdaptivePhotoTheme.fromGalleryTheme(
+        themeId: GalleryThemeId.warmPaper,
+        ambientTintEnabled: false,
+      );
+      const threeIconPills = <MetadataPillSpec>[
+        MetadataPillSpec(
+          label: '大理洱海环湖',
+          icon: Icons.place_outlined,
+        ),
+        MetadataPillSpec(
+          label: '2026.06.15',
+          icon: Icons.calendar_today_outlined,
+        ),
+        MetadataPillSpec(
+          label: '双人同赴',
+          icon: Icons.favorite_rounded,
+          highlighted: true,
+        ),
+      ];
+
+      for (final compact in const <bool>[false, true]) {
+        for (final scale in const <double>[1.0, 2.0]) {
+          var expanded = false;
+          final errors = await _runCapturingErrors(() async {
+            await tester.pumpWidget(
+              MaterialApp(
+                debugShowCheckedModeBanner: false,
+                theme: AppTheme.buildTheme(pack: GalleryThemePack.warmPaper),
+                home: MediaQuery(
+                  data: MediaQueryData(
+                    size: const Size(320, 568),
+                    textScaler: TextScaler.linear(scale),
+                  ),
+                  child: Scaffold(
+                    body: Center(
+                      child: StatefulBuilder(
+                        builder: (ctx, setState) {
+                          return SizedBox(
+                            width: 108,
+                            child: Align(
+                              alignment: Alignment.centerRight,
+                              child: StackedMetadataPills(
+                                pills: threeIconPills,
+                                expanded: expanded,
+                                compact: compact,
+                                maxWidth: 108,
+                                theme: theme,
+                                onToggle: () =>
+                                    setState(() => expanded = !expanded),
+                              ),
+                            ),
+                          );
+                        },
+                      ),
+                    ),
+                  ),
+                ),
+              ),
+            );
+            await _pumpFrames(tester, 220);
+          });
+          _assertNoErrors(
+            errors,
+            'P1-18 108dp 宽 + 3 带图标胶囊渲染 (compact=$compact, scale=$scale)',
+          );
+
+          final pillFinder = find.byType(StackedMetadataPills);
+          expect(pillFinder, findsOneWidget);
+          final size = tester.getSize(pillFinder);
+          expect(
+            size.width,
+            greaterThanOrEqualTo(44.0),
+            reason:
+                'StackedMetadataPills 触控宽度必须 >= 44dp (compact=$compact, scale=$scale)',
+          );
+          expect(
+            size.height,
+            greaterThanOrEqualTo(44.0),
+            reason:
+                'StackedMetadataPills 触控高度必须 >= 44dp (compact=$compact, scale=$scale)',
+          );
+
+          final tapErrors = await _runCapturingErrors(() async {
+            await tester.tap(pillFinder);
+            await _pumpFrames(tester, 260);
+            await tester.tap(pillFinder);
+            await _pumpFrames(tester, 260);
+          });
+          _assertNoErrors(
+            tapErrors,
+            'P1-18 108dp 宽 + 3 带图标胶囊展开收拢 (compact=$compact, scale=$scale)',
+          );
+        }
+      }
+
+      await _cleanupTree(tester);
+    });
+
+    testWidgets('13) V113-P1-20：单人未配对态严格 0px / 0 Ticker + 已配对 2.0x 大字零溢出与 >= 44dp 热区', (
+      tester,
+    ) async {
+      final f = await _buildFixture();
+      addTearDown(() {
+        tester.view.resetPhysicalSize();
+        tester.view.resetDevicePixelRatio();
+        _disposeFixture(f);
+      });
+
+      final theme = AdaptivePhotoTheme.fromGalleryTheme(
+        themeId: GalleryThemeId.warmPaper,
+        ambientTintEnabled: false,
+      );
+
+      // A. 单人未配对态 3 种模式均严格 0px 占位、0 Ticker / 0 AnimationController
+      for (final mode in CouplePresencePresentationMode.values) {
+        final errors = await _runCapturingErrors(() async {
+          await tester.pumpWidget(
+            MaterialApp(
+              debugShowCheckedModeBanner: false,
+              theme: AppTheme.buildTheme(pack: GalleryThemePack.warmPaper),
+              home: Scaffold(
+                body: Center(
+                  child: CouplePresenceBouncyPill(
+                    theme: theme,
+                    coupleSpaceStore: f.unpairedStore,
+                    mode: mode,
+                  ),
+                ),
+              ),
+            ),
+          );
+          await tester.pump();
+        });
+        _assertNoErrors(errors, 'P1-20 单人 0px/0 Ticker @ $mode');
+        expect(
+          tester.getSize(find.byType(CouplePresenceBouncyPill)),
+          Size.zero,
+          reason: '单人未配对态 $mode 必须严格 0px 占位',
+        );
+        expect(
+          find.byKey(const Key('couple_presence_bouncy_pill')),
+          findsNothing,
+        );
+        expect(
+          tester.binding.transientCallbackCount,
+          0,
+          reason: '单人未配对态 $mode 严禁创建或激活任何 Ticker',
+        );
+        final hasTickerProvider = find.descendant(
+          of: find.byType(CouplePresenceBouncyPill),
+          matching: find.byWidgetPredicate(
+            (w) => w is AnimatedWidget && w is! AnimatedBuilder,
+          ),
+        );
+        expect(hasTickerProvider, findsNothing);
+      }
+
+      // B. 已配对态 2.0x 大字号（手机竖屏 390×844 与手机横屏 844×390）0 溢出且关键按钮热区 >= 44dp
+      final bigFontCases = const <_ViewportCase>[
+        _ViewportCase(
+          label: '手机竖屏 390×844 @2.0x',
+          size: Size(390, 844),
+          padding: EdgeInsets.fromLTRB(0, 44, 0, 34),
+          textScale: 2.0,
+        ),
+        _ViewportCase(
+          label: '手机横屏 844×390 @2.0x',
+          size: Size(844, 390),
+          padding: EdgeInsets.fromLTRB(44, 0, 44, 21),
+          textScale: 2.0,
+        ),
+      ];
+      for (final vp in bigFontCases) {
+        final errors = await _pumpViewport(
+          tester,
+          vp: vp,
+          vaultStore: f.vaultStore,
+          child: HomeShellPage(
+            libraryStore: f.libraryStore,
+            interactionStore: f.interactionStore,
+            ritualsStore: f.ritualsStore,
+            coupleSpaceStore: f.pairedMeStore,
+          ),
+        );
+        _assertNoErrors(errors, 'P1-20 2.0x 首页渲染 @ ${vp.label}');
+
+        final toggleFinder = find.byKey(const Key('presence_pill_toggle_btn'));
+        expect(toggleFinder, findsOneWidget);
+        expect(
+          tester.getSize(toggleFinder).height,
+          greaterThanOrEqualTo(44.0),
+          reason: '${vp.label} 双人胶囊触发按钮高度必须 >= 44dp',
+        );
+
+        await tester.tap(toggleFinder);
+        await _pumpFrames(tester, 360);
+        expect(
+          find.byKey(const Key('couple_presence_expanded_card')),
+          findsOneWidget,
+        );
+
+        final collapseBtn = find.byKey(const Key('presence_pill_collapse_btn'));
+        expect(collapseBtn, findsOneWidget);
+        final collapseSize = tester.getSize(collapseBtn);
+        expect(
+          collapseSize.width,
+          greaterThanOrEqualTo(44.0),
+          reason: '${vp.label} 折叠按钮宽度必须 >= 44dp',
+        );
+        expect(
+          collapseSize.height,
+          greaterThanOrEqualTo(44.0),
+          reason: '${vp.label} 折叠按钮高度必须 >= 44dp',
+        );
+        _assertNoErrors(errors, 'P1-20 2.0x 展开双人胶囊零溢出 @ ${vp.label}');
+      }
 
       await _cleanupTree(tester);
     });

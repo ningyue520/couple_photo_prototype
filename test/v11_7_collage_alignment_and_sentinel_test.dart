@@ -82,20 +82,18 @@ Widget _wrapViewport({
   bool disableAnimations = false,
   required Widget child,
 }) {
+  final MediaQueryData mediaData = MediaQueryData(
+    size: size,
+    devicePixelRatio: 1.0,
+    textScaler: TextScaler.linear(textScale),
+    disableAnimations: disableAnimations,
+  );
   return MediaQuery(
-    data: MediaQueryData(
-      size: size,
-      devicePixelRatio: 1.0,
-      textScaler: TextScaler.linear(textScale),
-      disableAnimations: disableAnimations,
-    ),
+    data: mediaData,
     child: MaterialApp(
       theme: AppTheme.buildTheme(),
       builder: (context, inner) => MediaQuery(
-        data: MediaQuery.of(context).copyWith(
-          textScaler: TextScaler.linear(textScale),
-          disableAnimations: disableAnimations,
-        ),
+        data: mediaData,
         child: inner ?? const SizedBox.shrink(),
       ),
       home: child,
@@ -378,11 +376,11 @@ void main() {
       );
     });
 
-    test('设置页版本号 V11.7 且无 FTS5 / 补读GPS / 扫码黑话残留', () {
+    test('设置页版本号 V11.8 且无 FTS5 / 补读GPS / 扫码黑话残留', () {
       final settingsSrc = _stripDartComments(
         File('lib/widgets/gallery_settings_sheet.dart').readAsStringSync(),
       );
-      expect(settingsSrc, contains('与你同框 · V11.7'));
+      expect(settingsSrc, contains('与你同框 · V11.8'));
       expect(settingsSrc.contains('progress.searchEngine.toUpperCase()'), isFalse);
 
       final qrSrc = _stripDartComments(

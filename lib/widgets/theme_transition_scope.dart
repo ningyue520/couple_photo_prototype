@@ -62,7 +62,10 @@ class _AdaptiveThemeTransitionState extends State<AdaptiveThemeTransition>
   late final AnimationController _controller;
   late CurvedAnimation _curved;
   late Animation<double> _overlayOpacity;
-  ui.Image? _snapshotImage;
+  final ValueNotifier<ui.Image?> _snapshotNotifier = ValueNotifier<ui.Image?>(
+    null,
+  );
+  Size? _snapshotLogicalSize;
   final List<ui.Image> _pendingDisposeImages = <ui.Image>[];
   bool _isTransitioning = false;
 
@@ -85,19 +88,26 @@ class _AdaptiveThemeTransitionState extends State<AdaptiveThemeTransition>
     _overlayOpacity = Tween<double>(begin: 1.0, end: 0.0).animate(_curved);
   }
 
+  void _retireCurrentSnapshot({bool stopController = false}) {
+    if (stopController) {
+      _controller.stop();
+      _controller.value = 1.0;
+    }
+    final ui.Image? retiring = _snapshotNotifier.value;
+    _isTransitioning = false;
+    _snapshotLogicalSize = null;
+    if (retiring != null) {
+      // 仅更新局部 ValueNotifier 卸载顶层快照，绝不触发外层 setState 二次整树重建。
+      _snapshotNotifier.value = null;
+      _disposeImageSafelyAfterFrame(retiring);
+    }
+  }
+
   void _handleAnimationStatus(AnimationStatus status) {
     if (status == AnimationStatus.completed ||
         status == AnimationStatus.dismissed) {
-      if (_snapshotImage != null || _isTransitioning) {
-        final ui.Image? retiring = _snapshotImage;
-        _snapshotImage = null;
-        _isTransitioning = false;
-        if (mounted) {
-          setState(() {});
-        }
-        if (retiring != null) {
-          _disposeImageSafelyAfterFrame(retiring);
-        }
+      if (_snapshotNotifier.value != null || _isTransitioning) {
+        _retireCurrentSnapshot();
       }
     }
   }
@@ -121,14 +131,7 @@ class _AdaptiveThemeTransitionState extends State<AdaptiveThemeTransition>
     }
   }
 
-  bool _shouldAnimateBetween(AdaptivePhotoTheme a, AdaptivePhotoTheme b) {
-    return a.pack.id != b.pack.id ||
-        a.pack.canvasBase != b.pack.canvasBase ||
-        a.pack.cardSurface != b.pack.cardSurface ||
-        a.accent != b.accent;
-  }
-
-  ui.Image? _tryCaptureCurrentSnapshot() {
+  ({ui.Image image, Size logicalSize})? _tryCaptureCurrentSnapshot() {
     final RenderObject? renderObject =
         _captureKey.currentContext?.findRenderObject();
     if (renderObject is! RenderRepaintBoundary) {
@@ -142,7 +145,8 @@ class _AdaptiveThemeTransitionState extends State<AdaptiveThemeTransition>
     try {
       final double dpr = MediaQuery.maybeDevicePixelRatioOf(context) ?? 1.0;
       final double pixelRatio = dpr.clamp(1.0, 1.5);
-      return renderObject.toImageSync(pixelRatio: pixelRatio);
+      final ui.Image image = renderObject.toImageSync(pixelRatio: pixelRatio);
+      return (image: image, logicalSize: renderObject.size);
     } catch (_) {
       return null;
     }
@@ -160,46 +164,31 @@ class _AdaptiveThemeTransitionState extends State<AdaptiveThemeTransition>
       _controller.duration = _effectiveDuration;
     }
 
-    if (!_shouldAnimateBetween(oldWidget.theme, widget.theme)) {
+    // 严格仅当主题包 ID 真正切换时才触发单帧 GPU 快照交叉淡化，
+    // 防止过渡期间封面异步取色引起的 accent 微变二次重截闪跳。
+    final bool isPackChanged = oldWidget.theme.pack.id != widget.theme.pack.id;
+    if (!isPackChanged) {
       return;
     }
 
     final bool reduceMotion = AppMotion.reduceMotionOf(context);
     final Duration duration = _effectiveDuration;
     if (reduceMotion || duration <= Duration.zero) {
-      _controller.stop();
-      _controller.value = 1.0;
-      final ui.Image? retiring = _snapshotImage;
-      _snapshotImage = null;
-      _isTransitioning = false;
-      if (retiring != null) {
-        _disposeImageSafelyAfterFrame(retiring);
-      }
+      _retireCurrentSnapshot(stopController: true);
       return;
     }
 
-    // 仅当切换主题包（或正在过渡中被连续点击新主题）时才抓取 GPU 快照交叉淡化。
-    final bool isPackChanged = oldWidget.theme.pack.id != widget.theme.pack.id;
-    if (!isPackChanged && !_isTransitioning) {
-      return;
-    }
-
-    final ui.Image? captured = _tryCaptureCurrentSnapshot();
-    final ui.Image? previousSnapshot = _snapshotImage;
+    final captured = _tryCaptureCurrentSnapshot();
+    final ui.Image? previousSnapshot = _snapshotNotifier.value;
     if (captured == null) {
       // 测试环境或未完成首次绘制时安全降级为一步直接切换，零异常不卡顿。
-      _controller.stop();
-      _controller.value = 1.0;
-      _snapshotImage = null;
-      _isTransitioning = false;
-      if (previousSnapshot != null) {
-        _disposeImageSafelyAfterFrame(previousSnapshot);
-      }
+      _retireCurrentSnapshot(stopController: true);
       return;
     }
 
-    _snapshotImage = captured;
+    _snapshotLogicalSize = captured.logicalSize;
     _isTransitioning = true;
+    _snapshotNotifier.value = captured.image;
     if (previousSnapshot != null) {
       _disposeImageSafelyAfterFrame(previousSnapshot);
     }
@@ -213,8 +202,8 @@ class _AdaptiveThemeTransitionState extends State<AdaptiveThemeTransition>
     _controller.removeStatusListener(_handleAnimationStatus);
     _curved.dispose();
     _controller.dispose();
-    final ui.Image? snapshot = _snapshotImage;
-    _snapshotImage = null;
+    final ui.Image? snapshot = _snapshotNotifier.value;
+    _snapshotNotifier.dispose();
     try {
       snapshot?.dispose();
     } catch (_) {}
@@ -230,9 +219,9 @@ class _AdaptiveThemeTransitionState extends State<AdaptiveThemeTransition>
 
   @override
   Widget build(BuildContext context) {
-    final ui.Image? snapshot = _snapshotImage;
+    final bool reduceMotion = AppMotion.reduceMotionOf(context);
     return _ThemeTransitionStatusScope(
-      isTransitioning: _isTransitioning,
+      isTransitioning: _isTransitioning && !reduceMotion,
       child: Stack(
         fit: StackFit.passthrough,
         children: <Widget>[
@@ -240,18 +229,49 @@ class _AdaptiveThemeTransitionState extends State<AdaptiveThemeTransition>
             key: _captureKey,
             child: widget.builder(context, widget.theme),
           ),
-          if (snapshot != null)
-            Positioned.fill(
-              child: IgnorePointer(
-                child: FadeTransition(
-                  opacity: _overlayOpacity,
-                  child: RawImage(
-                    image: snapshot,
-                    fit: BoxFit.fill,
-                    filterQuality: FilterQuality.low,
+          if (!reduceMotion)
+            ValueListenableBuilder<ui.Image?>(
+              valueListenable: _snapshotNotifier,
+              builder: (context, snapshot, _) {
+                if (snapshot == null) {
+                  return const SizedBox.shrink();
+                }
+                return Positioned.fill(
+                  child: LayoutBuilder(
+                    builder: (context, constraints) {
+                      final Size? snapSize = _snapshotLogicalSize;
+                      if (snapSize != null &&
+                          ((constraints.maxWidth - snapSize.width).abs() >
+                                  2.0 ||
+                              (constraints.maxHeight - snapSize.height).abs() >
+                                  2.0)) {
+                        // 过渡期发生横竖屏旋转或分屏拖拽：立即弃用旧比例快照，杜绝拉扁残影。
+                        SchedulerBinding.instance.addPostFrameCallback((_) {
+                          if (mounted &&
+                              identical(_snapshotNotifier.value, snapshot)) {
+                            _retireCurrentSnapshot(stopController: true);
+                          }
+                        });
+                        return const SizedBox.shrink();
+                      }
+                      return ExcludeSemantics(
+                        child: IgnorePointer(
+                          child: RepaintBoundary(
+                            child: FadeTransition(
+                              opacity: _overlayOpacity,
+                              child: RawImage(
+                                image: snapshot,
+                                fit: BoxFit.fill,
+                                filterQuality: FilterQuality.low,
+                              ),
+                            ),
+                          ),
+                        ),
+                      );
+                    },
                   ),
-                ),
-              ),
+                );
+              },
             ),
         ],
       ),

@@ -740,19 +740,38 @@ void main() {
             lessThanOrEqualTo(1.5),
             reason: '平板 $size 下协作浮窗应水平居中，实测 center=${rect.center.dx}',
           );
-          expect(find.byType(BackdropFilter), findsOneWidget);
+          expect(
+            find.byType(BackdropFilter),
+            findsNothing,
+            reason: 'R1-U-26 已将协作浮窗升级为 120Hz 静态柔罩 FadeTransition，不再使用全屏实时 BackdropFilter',
+          );
+          final scrimFinder = find.byWidgetPredicate(
+            (widget) =>
+                widget is DecoratedBox &&
+                widget.decoration is BoxDecoration &&
+                (widget.decoration as BoxDecoration).gradient is RadialGradient,
+          );
+          expect(scrimFinder, findsOneWidget, reason: '全屏静态柔罩层必须正常渲染');
           expect(
             find.ancestor(
-              of: find.byType(BackdropFilter),
+              of: scrimFinder,
+              matching: find.byType(FadeTransition),
+            ),
+            findsWidgets,
+            reason: '静态柔罩层应通过 FadeTransition 渐显过渡',
+          );
+          expect(
+            find.ancestor(
+              of: scrimFinder,
               matching: find.byType(ScaleTransition),
             ),
             findsNothing,
-            reason: '全屏 BackdropFilter 必须位于 ScaleTransition 之外以避免入场缩放硬边缝隙',
+            reason: '全屏静态柔罩必须位于 ScaleTransition 之外以避免入场缩放硬边缝隙',
           );
           expect(
-            tester.getSize(find.byType(BackdropFilter)),
+            tester.getSize(scrimFinder),
             size,
-            reason: '全屏 BackdropFilter 应始终铺满整个视口',
+            reason: '全屏静态柔罩层应始终铺满整个视口',
           );
           expect(
             find.ancestor(

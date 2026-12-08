@@ -1,3 +1,4 @@
+import 'package:flutter/foundation.dart';
 import 'package:material_ui/material_ui.dart';
 
 import 'text_highlight_span.dart';
@@ -53,6 +54,7 @@ class AuraPalette {
 }
 
 /// 背面相纸上的单条双人悄悄话模型。
+@immutable
 class WhisperNote {
   const WhisperNote({
     required this.author,
@@ -60,6 +62,7 @@ class WhisperNote {
     required this.timeLabel,
     this.isUserCreated = false,
     this.highlights = const <TextHighlightSpan>[],
+    this.noteId = '',
   });
 
   final String author;
@@ -68,36 +71,55 @@ class WhisperNote {
   final bool isUserCreated;
   final List<TextHighlightSpan> highlights;
 
+  /// V11.3 稳定唯一键（新建悄悄话自动赋唯一 ID 防同分钟重名碰撞，老数据默认空串向后兼容）。
+  final String noteId;
+
   WhisperNote copyWith({
     String? author,
     String? text,
     String? timeLabel,
     bool? isUserCreated,
     List<TextHighlightSpan>? highlights,
+    String? noteId,
   }) {
     final nextText = text ?? this.text;
+    final List<TextHighlightSpan> nextHighlights;
+    if (highlights != null) {
+      nextHighlights = TextHighlightSpan.normalizeForText(highlights, nextText);
+    } else if (text != null && text != this.text) {
+      nextHighlights = TextHighlightSpan.normalizeForText(
+        this.highlights,
+        nextText,
+      );
+    } else {
+      nextHighlights = this.highlights;
+    }
     return WhisperNote(
       author: author ?? this.author,
       text: nextText,
       timeLabel: timeLabel ?? this.timeLabel,
       isUserCreated: isUserCreated ?? this.isUserCreated,
-      highlights: highlights == null
-          ? this.highlights
-          : TextHighlightSpan.normalize(highlights, nextText.length),
+      highlights: nextHighlights,
+      noteId: noteId ?? this.noteId,
     );
   }
 
   factory WhisperNote.fromJson(Map<String, dynamic> json) {
-    final parsedText = (json['text'] as String?) ?? '';
+    final rawAuthor = json['author'];
+    final rawText = json['text'];
+    final rawTimeLabel = json['timeLabel'];
+    final rawNoteId = json['noteId'];
+    final parsedText = rawText is String ? rawText : '';
     return WhisperNote(
-      author: (json['author'] as String?) ?? '我',
+      author: rawAuthor is String ? rawAuthor : '我',
       text: parsedText,
-      timeLabel: (json['timeLabel'] as String?) ?? '',
-      isUserCreated: (json['isUserCreated'] as bool?) ?? false,
+      timeLabel: rawTimeLabel is String ? rawTimeLabel : '',
+      isUserCreated: json['isUserCreated'] == true,
       highlights: TextHighlightSpan.parseList(
         json['highlights'],
-        textLength: parsedText.length,
+        text: parsedText,
       ),
+      noteId: rawNoteId is String ? rawNoteId.trim() : '',
     );
   }
 
@@ -106,9 +128,32 @@ class WhisperNote {
     'text': text,
     'timeLabel': timeLabel,
     'isUserCreated': isUserCreated,
+    if (noteId.trim().isNotEmpty) 'noteId': noteId.trim(),
     if (highlights.isNotEmpty)
       'highlights': highlights.map((h) => h.toJson()).toList(growable: false),
   };
+
+  @override
+  bool operator ==(Object other) {
+    return identical(this, other) ||
+        (other is WhisperNote &&
+            other.author == author &&
+            other.text == text &&
+            other.timeLabel == timeLabel &&
+            other.isUserCreated == isUserCreated &&
+            other.noteId == noteId &&
+            listEquals(other.highlights, highlights));
+  }
+
+  @override
+  int get hashCode => Object.hash(
+    author,
+    text,
+    timeLabel,
+    isUserCreated,
+    noteId,
+    Object.hashAll(highlights),
+  );
 }
 
 /// 照片媒体类型（兼容静态照片、实况动态照片与多帧动图）。

@@ -157,6 +157,7 @@ class MediaThumbnailResult {
       return MediaThumbnailResult(thumbPath: raw.trim());
     }
     if (raw is! Map) return null;
+    if (raw['ok'] == false) return null;
     final rawThumb = raw['thumbPath'];
     final rawDHash = raw['dHash'];
     final rawSha = raw['sha256'];
@@ -169,7 +170,8 @@ class MediaThumbnailResult {
     final sha256 = rawSha is String && rawSha.trim().isNotEmpty
         ? rawSha.trim()
         : null;
-    if (thumbPath == null && dHash == null && sha256 == null) return null;
+    // 原生拒收路径可能仅回填传入的 sha256；必须存在有效 thumbPath 或 dHash 才视作成功结果。
+    if (thumbPath == null && dHash == null) return null;
     return MediaThumbnailResult(
       thumbPath: thumbPath,
       dHash: dHash,
@@ -230,7 +232,11 @@ class StorageHealthReport {
     this.motionBytes = 0,
     this.audioCount = 0,
     this.audioBytes = 0,
+    this.voiceNoteCount = 0,
+    this.voiceNoteBytes = 0,
     this.thumbCacheBytes = 0,
+    this.thumbPyramidBytes = 0,
+    this.syncBlobsBytes = 0,
     this.vaultBytes = 0,
   });
 
@@ -244,11 +250,22 @@ class StorageHealthReport {
   final int motionBytes;
   final int audioCount;
   final int audioBytes;
+  final int voiceNoteCount;
+  final int voiceNoteBytes;
   final int thumbCacheBytes;
+  final int thumbPyramidBytes;
+  final int syncBlobsBytes;
   final int vaultBytes;
 
   int get totalBytes =>
-      photoBytes + motionBytes + audioBytes + thumbCacheBytes + vaultBytes;
+      photoBytes +
+      motionBytes +
+      audioBytes +
+      voiceNoteBytes +
+      thumbCacheBytes +
+      thumbPyramidBytes +
+      syncBlobsBytes +
+      vaultBytes;
 
   factory StorageHealthReport.fromMap(Map<Object?, Object?> raw) {
     return StorageHealthReport(
@@ -260,7 +277,11 @@ class StorageHealthReport {
       motionBytes: _nonNegativeInt(raw['motionBytes']),
       audioCount: _nonNegativeInt(raw['audioCount']),
       audioBytes: _nonNegativeInt(raw['audioBytes']),
+      voiceNoteCount: _nonNegativeInt(raw['voiceNoteCount']),
+      voiceNoteBytes: _nonNegativeInt(raw['voiceNoteBytes']),
       thumbCacheBytes: _nonNegativeInt(raw['thumbCacheBytes']),
+      thumbPyramidBytes: _nonNegativeInt(raw['thumbPyramidBytes']),
+      syncBlobsBytes: _nonNegativeInt(raw['syncBlobsBytes']),
       vaultBytes: _nonNegativeInt(raw['vaultBytes']),
     );
   }
@@ -570,13 +591,20 @@ class MediaImportService {
     }
   }
 
+  static bool _isVirtualOrNonLocalPath(String rawPath) {
+    final trimmed = rawPath.trim();
+    if (trimmed.isEmpty) return true;
+    final lower = trimmed.toLowerCase();
+    return lower.startsWith('assets/') || lower.startsWith('sync://');
+  }
+
   /// 获取或按需生成 480px WebP 磁盘二级缩略图（并可选返回 `dHash`/`sha256`）。
   Future<MediaThumbnailResult?> getOrBuildThumbnail(
     String filePath,
     String sha256, {
     int maxEdge = 480,
   }) async {
-    if (filePath.trim().isEmpty || filePath.startsWith('assets/')) return null;
+    if (_isVirtualOrNonLocalPath(filePath)) return null;
     try {
       final raw = await _channel.invokeMethod<Object?>(
         'getOrBuildThumbnail',
@@ -795,15 +823,73 @@ class MediaImportService {
     return DeviceMemoryTierInfo.fromRaw(raw);
   }
 
-  /// 通知原生 `StorageMaintenanceGate` 进入排他存储冻结态（用于离线恢复并发隔离）。
+  /// 通知原生 `StorageMaintenanceGate` 进入排他存储冻结态（用于离线恢复并发隔离，保留旧签名兼容）。
   Future<bool> enterStorageFreeze() async {
     final raw = await _invokeWithStorageFallback('enterStorageFreeze');
+    if (raw is Map) {
+      return raw['ok'] == true;
+    }
     return raw == true;
   }
 
-  /// 通知原生 `StorageMaintenanceGate` 释放排他存储冻结态。
-  Future<bool> exitStorageFreeze() async {
-    final raw = await _invokeWithStorageFallback('exitStorageFreeze');
+  /// 通知原生 `StorageMaintenanceGate` 申请独立租约 ID 的排他存储冻结态，避免并发场景下误解冻他人租约。
+  /// 优先调用原生 `enterStorageFreezeLease` 获取 `leaseId`；
+  /// 若遇 `MissingPluginException`（旧通道或单测环境），安全回退旧 `enterStorageFreeze` 并返回 `null`。
+  Future<String?> enterStorageFreezeLease({required String reason}) async {
+    final cleanReason = reason.trim();
+    final args = <String, dynamic>{
+      if (cleanReason.isNotEmpty) 'reason': cleanReason,
+    };
+    Object? raw;
+    var fellBackToLegacy = false;
+    try {
+      raw = await _storageChannel.invokeMethod<Object?>(
+        'enterStorageFreezeLease',
+        args.isEmpty ? null : args,
+      );
+    } on MissingPluginException {
+      try {
+        raw = await _channel.invokeMethod<Object?>(
+          'enterStorageFreezeLease',
+          args.isEmpty ? null : args,
+        );
+      } on MissingPluginException {
+        fellBackToLegacy = true;
+      } on PlatformException {
+        return null;
+      } on TypeError {
+        return null;
+      }
+    } on PlatformException {
+      return null;
+    } on TypeError {
+      return null;
+    }
+
+    if (fellBackToLegacy || raw == null) {
+      await enterStorageFreeze();
+      return null;
+    }
+    if (raw is Map) {
+      if (raw['ok'] != true) return null;
+      final leaseId = raw['leaseId'];
+      if (leaseId is String && leaseId.trim().isNotEmpty) {
+        return leaseId.trim();
+      }
+      return null;
+    }
+    return null;
+  }
+
+  /// 通知原生 `StorageMaintenanceGate` 释放排他存储冻结态（支持按独立 `leaseId` 精准释放）。
+  Future<bool> exitStorageFreeze({String? leaseId}) async {
+    final cleanLeaseId = leaseId?.trim();
+    final raw = await _invokeWithStorageFallback(
+      'exitStorageFreeze',
+      arguments: cleanLeaseId != null && cleanLeaseId.isNotEmpty
+          ? <String, dynamic>{'leaseId': cleanLeaseId}
+          : null,
+    );
     return raw == true;
   }
 
@@ -1024,9 +1110,9 @@ class MediaImportService {
     }
   }
 
-  /// 安全删除应用私有媒体文件（原生白名单校验 `user_photos/` 与 `user_audio/` 目录）。
+  /// 安全删除应用私有媒体文件（原生白名单校验 `user_photos/` 与 `user_audio/` 目录，前置短路 `assets/` 与 `sync://`）。
   Future<bool> deleteLocalFile(String path) async {
-    if (path.startsWith('assets/') || path.isEmpty) return false;
+    if (_isVirtualOrNonLocalPath(path)) return false;
     try {
       final deleted = await _channel.invokeMethod<bool>(
         'deletePhotoFile',
@@ -1123,32 +1209,86 @@ class MediaImportService {
       return false;
     }
   }
-  /// 获取原生应用沙盒导出缓存目录（Android 走 `MainActivity.kt` 的 `getExportCacheDir` 返回 `cacheDir/shared_postcards`，
-  /// 单元测试无原生插件时安全回退至测试临时子目录，零 `Directory.systemTemp` 裸依赖）。
-  Future<Directory> resolveExportCacheDirectory() async {
+  /// 获取原生应用沙盒导出缓存目录（Android 走 `MainActivity.kt` 的 `getExportCacheDir`；
+  /// Android 生产环境遇 `PlatformException` / `null` / 空串 / 根路径 100% 严格 Fail-Closed 抛异常，绝不回退宿主机环境变量或 `/`；
+  /// 仅在非 Android 测试环境捕获 `MissingPluginException` 或默认未 mock 通道返回 `null` 时安全回退测试临时子目录，
+  /// 非 Android 下显式 `PlatformException` / 空串 `""` / 根路径 `"/"` 依然严格 Fail-Closed，零 `Directory.systemTemp` 裸依赖）。
+  Future<Directory> resolveExportCacheDirectory({bool forShare = false}) async {
     String? nativePath;
+    var missingPlugin = false;
+    var rawWasNull = false;
     try {
-      final raw = await _channel.invokeMethod<Object?>('getExportCacheDir');
-      if (raw is String && raw.trim().isNotEmpty) {
+      final raw = forShare
+          ? await _channel.invokeMethod<Object?>(
+              'getExportCacheDir',
+              const <String, Object?>{'forShare': true},
+            )
+          : await _channel.invokeMethod<Object?>('getExportCacheDir');
+      if (raw == null) {
+        rawWasNull = true;
+      } else if (raw is String && raw.trim().isNotEmpty) {
         nativePath = raw.trim();
       }
     } on MissingPluginException {
-      nativePath = null;
-    } on PlatformException {
-      nativePath = null;
+      missingPlugin = true;
+    } on PlatformException catch (error) {
+      final code = DiagnosticLogService.sanitizeToken(
+        error.code,
+        fallback: 'io_error',
+      );
+      DiagnosticLogService.instance.record(
+        module: 'media',
+        action: 'resolve_export_dir',
+        code: code,
+      );
+      throw FileSystemException(
+        'Native export cache directory unavailable ($code)',
+      );
     }
+
     final Directory dir;
     if (nativePath != null) {
+      if (nativePath == '/' || nativePath == r'\') {
+        DiagnosticLogService.instance.record(
+          module: 'media',
+          action: 'resolve_export_dir',
+          code: 'invalid_path',
+        );
+        throw FileSystemException(
+          'Invalid native export cache directory',
+          nativePath,
+        );
+      }
       dir = Directory(nativePath);
-    } else {
+    } else if (!Platform.isAndroid && (missingPlugin || rawWasNull)) {
+      // 仅限非 Android 单元测试环境无原生插件或测试 mock 未注册该通道返回 null 时的安全临时目录回退
       final env = Platform.environment;
-      final base =
-          env['TMP'] ??
-          env['TEMP'] ??
-          env['TMPDIR'] ??
-          Directory.current.path;
+      String? testBase;
+      for (final key in const <String>['TMP', 'TEMP', 'TMPDIR']) {
+        final candidate = env[key]?.trim();
+        if (candidate != null &&
+            candidate.isNotEmpty &&
+            candidate != '/' &&
+            candidate != r'\') {
+          testBase = candidate;
+          break;
+        }
+      }
+      final base = testBase ?? Directory.current.path;
+      final leaf = forShare ? 'shared_exports' : 'shared_postcards';
       dir = Directory(
-        '$base${Platform.pathSeparator}withyou_export_cache${Platform.pathSeparator}shared_postcards',
+        '$base${Platform.pathSeparator}withyou_export_cache${Platform.pathSeparator}$leaf',
+      );
+    } else {
+      DiagnosticLogService.instance.record(
+        module: 'media',
+        action: 'resolve_export_dir',
+        code: missingPlugin ? 'unsupported' : 'io_error',
+      );
+      throw FileSystemException(
+        missingPlugin
+            ? 'Export cache directory channel missing on Android'
+            : 'Native export cache directory returned empty path',
       );
     }
     if (!await dir.exists()) {
@@ -1157,12 +1297,12 @@ class MediaImportService {
     return dir;
   }
 
-  /// 低优批量仅读 EXIF 头补全历史旧照经纬度（原生层拦截暗室与路径穿越）。
+  /// 低优批量仅读 EXIF 头补全历史旧照经纬度（前置短路 `assets/` 与 `sync://`，原生层拦截暗室与路径穿越）。
   Future<Map<String, ({double latitude, double longitude})>>
   backfillPhotoGpsBatch(List<String> paths) async {
     final cleaned = paths
         .map((p) => p.trim())
-        .where((p) => p.isNotEmpty && !p.startsWith('assets/'))
+        .where((p) => !_isVirtualOrNonLocalPath(p))
         .toSet()
         .toList(growable: false);
     if (cleaned.isEmpty) {

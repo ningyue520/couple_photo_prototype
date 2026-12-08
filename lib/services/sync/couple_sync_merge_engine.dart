@@ -180,13 +180,20 @@ abstract final class SyncSecurityGuard {
       if (!res.isAllowed) return res;
     }
 
-    final payloadCheck = _scanObject(op.payload, 'payload', depth: 0);
+    final visited = <int>[0];
+    final payloadCheck = _scanObject(
+      op.payload,
+      'payload',
+      depth: 0,
+      visitedNodes: visited,
+    );
     if (!payloadCheck.isAllowed) return payloadCheck;
 
     final unknownCheck = _scanObject(
       op.unknownFields,
       'unknownFields',
       depth: 0,
+      visitedNodes: visited,
     );
     if (!unknownCheck.isAllowed) return unknownCheck;
 
@@ -273,10 +280,14 @@ abstract final class SyncSecurityGuard {
     return true;
   }
 
+  static const int _maxCollectionLength = 1024;
+  static const int _maxTotalScannedNodes = 4096;
+
   static SyncSecurityCheckResult _scanObject(
     Object? value,
     String path, {
     required int depth,
+    required List<int> visitedNodes,
   }) {
     if (depth > 16) {
       return SyncSecurityCheckResult.blocked(
@@ -285,11 +296,26 @@ abstract final class SyncSecurityGuard {
         offendingField: path,
       );
     }
+    visitedNodes[0] += 1;
+    if (visitedNodes[0] > _maxTotalScannedNodes) {
+      return SyncSecurityCheckResult.blocked(
+        violationCode: 'payload_too_large',
+        reason: '同步载荷递归节点总数超过安全上限',
+        offendingField: path,
+      );
+    }
     if (value == null) return const SyncSecurityCheckResult.ok();
     if (value is String) {
       return validateTextValue(value, fieldPath: path);
     }
     if (value is Map) {
+      if (value.length > _maxCollectionLength) {
+        return SyncSecurityCheckResult.blocked(
+          violationCode: 'payload_collection_too_large',
+          reason: '同步载荷映射表项数超过安全上限',
+          offendingField: path,
+        );
+      }
       for (final entry in value.entries) {
         final keyStr = entry.key.toString();
         final keyCheck = validateTextValue(keyStr, fieldPath: '$path.$keyStr');
@@ -298,6 +324,7 @@ abstract final class SyncSecurityGuard {
           entry.value,
           '$path.$keyStr',
           depth: depth + 1,
+          visitedNodes: visitedNodes,
         );
         if (!valCheck.isAllowed) return valCheck;
       }
@@ -306,7 +333,19 @@ abstract final class SyncSecurityGuard {
     if (value is Iterable) {
       var idx = 0;
       for (final item in value) {
-        final itemCheck = _scanObject(item, '$path[$idx]', depth: depth + 1);
+        if (idx >= _maxCollectionLength) {
+          return SyncSecurityCheckResult.blocked(
+            violationCode: 'payload_collection_too_large',
+            reason: '同步载荷列表长度超过安全上限',
+            offendingField: path,
+          );
+        }
+        final itemCheck = _scanObject(
+          item,
+          '$path[$idx]',
+          depth: depth + 1,
+          visitedNodes: visitedNodes,
+        );
         if (!itemCheck.isAllowed) return itemCheck;
         idx += 1;
       }
@@ -473,25 +512,121 @@ class _PendingDiaryReceipts {
   }
 }
 
-class _PendingDiaryHighlightSlot {
-  const _PendingDiaryHighlightSlot({
+/// 单个成员对某条交换日记的最新莫兰迪高亮槽位（暂存未预合并的合法原始 spans，支持离线并发区间并集与因果取代）。
+class _DiaryMemberHighlightSlot {
+  const _DiaryMemberHighlightSlot({
+    required this.memberId,
     required this.spans,
     required this.hlc,
+    this.baseHlc,
   });
 
+  final String memberId;
   final List<TextHighlightSpan> spans;
   final HlcTimestamp hlc;
+  final HlcTimestamp? baseHlc;
 
   Map<String, dynamic> toJson() => <String, dynamic>{
+    'memberId': memberId,
     'spans': spans.map((s) => s.toJson()).toList(growable: false),
     'hlc': hlc.toJson(),
+    if (baseHlc != null) 'baseHlc': baseHlc!.toJson(),
   };
 
-  factory _PendingDiaryHighlightSlot.fromJson(Map<String, dynamic> json) {
-    return _PendingDiaryHighlightSlot(
-      spans: TextHighlightSpan.parseList(json['spans']),
-      hlc: HlcTimestamp.fromJson(json['hlc']),
-    );
+  static _DiaryMemberHighlightSlot? tryFromJson(
+    Object? raw, {
+    String fallbackMemberId = '',
+  }) {
+    if (raw is! Map) return null;
+    try {
+      final hlc = HlcTimestamp.fromJson(raw['hlc']);
+      HlcTimestamp? parsedBase;
+      if (raw['baseHlc'] != null) {
+        try {
+          parsedBase = HlcTimestamp.fromJson(raw['baseHlc']);
+        } catch (_) {
+          parsedBase = null;
+        }
+      }
+      final rawMember = raw['memberId'];
+      final memberId = rawMember is String && rawMember.trim().isNotEmpty
+          ? rawMember.trim()
+          : fallbackMemberId;
+      return _DiaryMemberHighlightSlot(
+        memberId: memberId,
+        spans: TextHighlightSpan.parseUnmergedRaw(raw['spans']),
+        hlc: hlc,
+        baseHlc: parsedBase,
+      );
+    } catch (_) {
+      return null;
+    }
+  }
+}
+
+/// 乱序先到的高亮暂存容器（保留未预合并的成员槽位，待 `diaryAppend` 到达拿到正文后再统一按字素簇对齐合并，100% 严守交换律）。
+class _PendingDiaryHighlightSlot {
+  const _PendingDiaryHighlightSlot({
+    required this.memberSlots,
+    required this.latestHlc,
+  });
+
+  final Map<String, _DiaryMemberHighlightSlot> memberSlots;
+  final HlcTimestamp latestHlc;
+
+  Map<String, dynamic> toJson() => <String, dynamic>{
+    'latestHlc': latestHlc.toJson(),
+    'memberSlots': <String, dynamic>{
+      for (final k in (memberSlots.keys.toList()..sort()))
+        k: memberSlots[k]!.toJson(),
+    },
+  };
+
+  static _PendingDiaryHighlightSlot? tryFromJson(Object? raw) {
+    if (raw is! Map) return null;
+    try {
+      // 兼容新格式（memberSlots）与旧测试/快照格式（spans + hlc）
+      final rawSlots = raw['memberSlots'];
+      if (rawSlots is Map) {
+        final parsedSlots = <String, _DiaryMemberHighlightSlot>{};
+        HlcTimestamp? maxHlc;
+        for (final entry in rawSlots.entries) {
+          final key = entry.key.toString();
+          final slot = _DiaryMemberHighlightSlot.tryFromJson(
+            entry.value,
+            fallbackMemberId: key,
+          );
+          if (slot != null) {
+            parsedSlots[key] = slot;
+            if (maxHlc == null || slot.hlc > maxHlc) {
+              maxHlc = slot.hlc;
+            }
+          }
+        }
+        if (parsedSlots.isEmpty) return null;
+        final declaredLatest = raw['latestHlc'] != null
+            ? HlcTimestamp.fromJson(raw['latestHlc'])
+            : maxHlc!;
+        return _PendingDiaryHighlightSlot(
+          memberSlots: parsedSlots,
+          latestHlc: declaredLatest > maxHlc! ? declaredLatest : maxHlc,
+        );
+      }
+      final hlc = HlcTimestamp.fromJson(raw['hlc']);
+      final spans = TextHighlightSpan.parseUnmergedRaw(raw['spans']);
+      return _PendingDiaryHighlightSlot(
+        memberSlots: <String, _DiaryMemberHighlightSlot>{
+          '_legacy': _DiaryMemberHighlightSlot(
+            memberId: '_legacy',
+            spans: spans,
+            hlc: hlc,
+          ),
+        },
+        latestHlc: hlc,
+      );
+    } catch (_) {
+      return null;
+    }
   }
 }
 
@@ -548,13 +683,26 @@ class CoupleSyncMergeEngine {
   final Map<String, _PendingDiaryReceipts> _pendingDiaryReceipts =
       <String, _PendingDiaryReceipts>{};
 
-  /// 交换日记莫兰迪选字高亮 LWW 时钟（`entryId -> HlcTimestamp`）。
+  /// 交换日记隔离层归属记录（`entryId -> SpaceIsolationLayer`，用于入站/出站跨层安全守卫）。
+  final Map<String, SpaceIsolationLayer> _diaryLayers =
+      <String, SpaceIsolationLayer>{};
+
+  /// 交换日记莫兰迪高亮全局最新时钟（`entryId -> HlcTimestamp`）。
   final Map<String, HlcTimestamp> _diaryHighlightClocks =
       <String, HlcTimestamp>{};
 
-  /// 乱序先到的交换日记高亮暂存区（`entryId -> _PendingDiaryHighlightSlot`）。
+  /// 交换日记按成员分槽的莫兰迪高亮状态（`entryId -> { memberId -> _DiaryMemberHighlightSlot }`），支撑离线并发并集与因果取代。
+  final Map<String, Map<String, _DiaryMemberHighlightSlot>>
+  _diaryHighlightMemberSlots =
+      <String, Map<String, _DiaryMemberHighlightSlot>>{};
+
+  /// 乱序先到的交换日记高亮暂存池（有界上限 256，防止随机伪造 entryId 灌爆 8MB 原生快照）。
+  static const int maxPendingDiaryHighlightEntries = 256;
   final Map<String, _PendingDiaryHighlightSlot> _pendingDiaryHighlights =
       <String, _PendingDiaryHighlightSlot>{};
+
+  /// 单张照片允许的活跃角落图钉硬上限（防远端刷屏 DoS）。
+  static const int maxPinNotesPerPhoto = 32;
 
   /// 照片角落微光批注（`noteId -> PhotoPinNote`）。
   final Map<String, PhotoPinNote> _pinNotes = <String, PhotoPinNote>{};
@@ -590,6 +738,9 @@ class CoupleSyncMergeEngine {
       <String, Map<String, HlcTimestamp>>{};
   final Map<String, Map<String, HlcTimestamp>> _revokedDeviceClocks =
       <String, Map<String, HlcTimestamp>>{};
+  /// 仅用于单成员 5 设备上限精确计数（不参与 CRDT 规范化摘要，确保双机本地初始设备时间差不破坏确定性哈希收敛）。
+  final Map<String, Set<String>> _seededMemberDeviceIds =
+      <String, Set<String>>{};
 
   PartnerUnboundNotice? _recordedUnbindNotice;
   HlcTimestamp? _unbindClock;
@@ -628,7 +779,9 @@ class CoupleSyncMergeEngine {
     _trashBin.clear();
     _diaryById.clear();
     _pendingDiaryReceipts.clear();
+    _diaryLayers.clear();
     _diaryHighlightClocks.clear();
+    _diaryHighlightMemberSlots.clear();
     _pendingDiaryHighlights.clear();
     _pinNotes.clear();
     _pinNoteClocks.clear();
@@ -641,6 +794,7 @@ class CoupleSyncMergeEngine {
     _memberDevices.clear();
     _memberDeviceClocks.clear();
     _revokedDeviceClocks.clear();
+    _seededMemberDeviceIds.clear();
     _recordedUnbindNotice = null;
     _unbindClock = null;
     _spaceMetaClock = null;
@@ -696,6 +850,52 @@ class CoupleSyncMergeEngine {
         return a.deviceId.compareTo(b.deviceId);
       });
     return List<SyncDevice>.unmodifiable(list);
+  }
+
+  /// 查询某设备是否已被永久吊销（跨成员或指定成员维度）。
+  bool isDeviceRevoked(String deviceId, {String? memberId}) {
+    final cleanDev = deviceId.trim();
+    if (cleanDev.isEmpty) return false;
+    final cleanMember = memberId?.trim();
+    if (cleanMember != null && cleanMember.isNotEmpty) {
+      return _revokedDeviceClocks[cleanMember]?.containsKey(cleanDev) == true;
+    }
+    for (final map in _revokedDeviceClocks.values) {
+      if (map.containsKey(cleanDev)) return true;
+    }
+    return false;
+  }
+
+  /// 返回指定成员的永久吊销设备 ID 集合（用于冷启恢复与成员列表同步）。
+  Set<String> revokedDeviceIdsForMember(String memberId) {
+    final map = _revokedDeviceClocks[memberId.trim()];
+    if (map == null || map.isEmpty) return const <String>{};
+    return Set<String>.unmodifiable(map.keys);
+  }
+
+  /// 返回全空间已永久吊销的全部设备 ID 集合。
+  Set<String> get allRevokedDeviceIds {
+    if (_revokedDeviceClocks.isEmpty) return const <String>{};
+    final all = <String>{};
+    for (final map in _revokedDeviceClocks.values) {
+      all.addAll(map.keys);
+    }
+    return Set<String>.unmodifiable(all);
+  }
+
+  /// 登记成员初始主设备或已知合法设备 ID，仅用于引擎侧单成员 5 设备上限精确计数，不污染双机规范化 CRDT 摘要。
+  void seedMemberDevice(SyncDevice device) {
+    final memberId = device.memberId.trim();
+    final deviceId = device.deviceId.trim();
+    if (memberId.isEmpty || deviceId.isEmpty) return;
+    if (isDeviceRevoked(deviceId)) return;
+    final seeded = _seededMemberDeviceIds.putIfAbsent(
+      memberId,
+      () => <String>{},
+    );
+    if (seeded.length < CoupleMember.maxDevicesPerMember) {
+      seeded.add(deviceId);
+    }
   }
 
   PartnerUnboundNotice? get recordedUnbindNotice => _recordedUnbindNotice;
@@ -775,6 +975,38 @@ class CoupleSyncMergeEngine {
     final clean = entryId.trim();
     if (clean.isEmpty) return null;
     return _diaryById[clean];
+  }
+
+  /// 按语音留声文件名反查已持久化的 Cloud CAS `voiceCipherSha256`（冷启重拉兜底）。
+  String? findVoiceCipherSha256ByFileName(String voiceFileName) {
+    final clean = voiceFileName.trim();
+    if (clean.isEmpty) return null;
+    for (final entry in _diaryById.values) {
+      if (entry.voiceBlobHash == clean &&
+          _isValidSha256Hex64(entry.voiceCipherSha256)) {
+        return entry.voiceCipherSha256;
+      }
+    }
+    return null;
+  }
+
+  /// 查询某条交换日记记录的隔离层（不存在时返回 `null`）。
+  SpaceIsolationLayer? diaryLayerById(String entryId) =>
+      _diaryLayers[entryId.trim()];
+
+  /// 查询某条交换日记当前已知的最新高亮 HLC（供出站 `updateExchangeDiaryHighlights` 携带 `baseHlc` 因果前驱）。
+  HlcTimestamp? latestDiaryHighlightClock(String entryId) {
+    final cleanId = entryId.trim();
+    if (cleanId.isEmpty) return null;
+    final fromMap = _diaryHighlightClocks[cleanId];
+    if (fromMap != null) return fromMap;
+    final raw = _diaryById[cleanId]?.highlightsHlcRaw ?? '';
+    if (raw.isNotEmpty) {
+      try {
+        return HlcTimestamp.parse(raw);
+      } catch (_) {}
+    }
+    return null;
   }
 
   /// 获取某张照片的有效（未删除）角落微光批注列表。
@@ -894,11 +1126,13 @@ class CoupleSyncMergeEngine {
   }
 
   /// 创建检查点压缩快照：折叠历史状态并仅保留最近 [keepRecentOpIdCount] 条防重放 ID。
+  /// 当 [mutateInMemoryState] 为 `false` 时，仅裁剪导出快照中的去重列表，不破坏内存态热去重集合。
   SyncCheckpoint createCheckpoint({
     required String spaceId,
     required int nowMs,
     String? checkpointId,
     int keepRecentOpIdCount = 256,
+    bool mutateInMemoryState = true,
   }) {
     final watermark =
         _watermarkHlc ??
@@ -912,13 +1146,15 @@ class CoupleSyncMergeEngine {
 
     final compactedTotal =
         _compactedOpCount + (_appliedOpOrder.length - keptIds.length);
-    _compactedOpCount = compactedTotal;
-    _appliedOpOrder
-      ..clear()
-      ..addAll(keptIds);
-    _appliedOpIds
-      ..clear()
-      ..addAll(keptIds);
+    if (mutateInMemoryState) {
+      _compactedOpCount = compactedTotal;
+      _appliedOpOrder
+        ..clear()
+        ..addAll(keptIds);
+      _appliedOpIds
+        ..clear()
+        ..addAll(keptIds);
+    }
 
     return SyncCheckpoint(
       checkpointId: checkpointId ?? 'chk_${nowMs}_$compactedTotal',
@@ -978,7 +1214,9 @@ class CoupleSyncMergeEngine {
     _trashBin.clear();
     _diaryById.clear();
     _pendingDiaryReceipts.clear();
+    _diaryLayers.clear();
     _diaryHighlightClocks.clear();
+    _diaryHighlightMemberSlots.clear();
     _pendingDiaryHighlights.clear();
     _pinNotes.clear();
     _pinNoteClocks.clear();
@@ -991,6 +1229,7 @@ class CoupleSyncMergeEngine {
     _memberDevices.clear();
     _memberDeviceClocks.clear();
     _revokedDeviceClocks.clear();
+    _seededMemberDeviceIds.clear();
     _recordedUnbindNotice = null;
     _unbindClock = null;
     _spaceMetaClock = null;
@@ -1133,21 +1372,59 @@ class CoupleSyncMergeEngine {
       }
     }
 
+    final rawDiaryLayers = snapshot['diaryLayers'];
+    if (rawDiaryLayers is Map) {
+      for (final e in rawDiaryLayers.entries) {
+        final rawLayer = e.value;
+        if (rawLayer is String) {
+          _diaryLayers[e.key.toString()] = SpaceIsolationLayer.fromStorage(
+            rawLayer,
+          );
+        }
+      }
+    }
+
     final rawDiaryHighlightClocks = snapshot['diaryHighlightClocks'];
     if (rawDiaryHighlightClocks is Map) {
       for (final e in rawDiaryHighlightClocks.entries) {
-        _diaryHighlightClocks[e.key.toString()] = HlcTimestamp.fromJson(e.value);
+        try {
+          _diaryHighlightClocks[e.key.toString()] = HlcTimestamp.fromJson(
+            e.value,
+          );
+        } catch (_) {}
+      }
+    }
+
+    final rawMemberSlots = snapshot['diaryHighlightMemberSlots'];
+    if (rawMemberSlots is Map) {
+      for (final e in rawMemberSlots.entries) {
+        if (e.value is Map) {
+          final inner = <String, _DiaryMemberHighlightSlot>{};
+          for (final me in (e.value as Map).entries) {
+            final slot = _DiaryMemberHighlightSlot.tryFromJson(
+              me.value,
+              fallbackMemberId: me.key.toString(),
+            );
+            if (slot != null) {
+              inner[me.key.toString()] = slot;
+            }
+          }
+          if (inner.isNotEmpty) {
+            _diaryHighlightMemberSlots[e.key.toString()] = inner;
+          }
+        }
       }
     }
 
     final rawPendingHighlights = snapshot['pendingDiaryHighlights'];
     if (rawPendingHighlights is Map) {
       for (final e in rawPendingHighlights.entries) {
-        if (e.value is Map) {
-          _pendingDiaryHighlights[e.key.toString()] =
-              _PendingDiaryHighlightSlot.fromJson(
-                Map<String, dynamic>.from(e.value as Map),
-              );
+        if (_pendingDiaryHighlights.length >= maxPendingDiaryHighlightEntries) {
+          break;
+        }
+        final slot = _PendingDiaryHighlightSlot.tryFromJson(e.value);
+        if (slot != null) {
+          _pendingDiaryHighlights[e.key.toString()] = slot;
         }
       }
     }
@@ -1448,7 +1725,10 @@ class CoupleSyncMergeEngine {
       albumId: albumId,
       title: (op.payload['title'] as String?) ?? existing?.title ?? '',
       layer: alreadyRevealed ? SpaceIsolationLayer.shared : layer,
-      collabMode: mode,
+      // R1-S-15：已揭晓的惊喜盲盒相册锁定协作模式，严禁被后续重放草稿 albumMetaUpdate 倒退覆写回 surpriseBox。
+      collabMode: (alreadyRevealed && mode == AlbumCollabMode.surpriseBox)
+          ? AlbumCollabMode.equal
+          : mode,
       curatorMemberId:
           (op.payload['curatorMemberId'] as String?) ??
           existing?.curatorMemberId ??
@@ -1951,15 +2231,57 @@ class CoupleSyncMergeEngine {
     final readReceipts = <String, int>{...?pending?.read};
     final listenedReceipts = <String, int>{...?pending?.listened};
     final parsedText = (op.payload['text'] as String?) ?? '';
+
+    final photoForLayer = _photos[canonicalPhotoId];
+    final albumIdFromPayload = (op.payload['albumId'] as String?)?.trim() ?? '';
+    final resolvedAlbumId = photoForLayer?.albumId.isNotEmpty == true
+        ? photoForLayer!.albumId
+        : albumIdFromPayload;
+    final albumForLayer = resolvedAlbumId.isNotEmpty
+        ? _albums[resolvedAlbumId]
+        : null;
+    final effectiveLayer = _resolveDiaryEffectiveLayer(
+      opLayer: op.layer,
+      photo: photoForLayer,
+      album: albumForLayer,
+    );
+    _diaryLayers[entryId] = effectiveLayer;
+
     final pendingHighlight = _pendingDiaryHighlights.remove(entryId);
-    final initialHighlights = pendingHighlight != null
-        ? TextHighlightSpan.normalize(
-            pendingHighlight.spans,
-            parsedText.length,
-            maxCount: TextHighlightSpan.maxSpansPerEntry,
-          )
-        : const <TextHighlightSpan>[];
-    final initialHighlightUpdatedAtMs = pendingHighlight?.hlc.physicalMs ?? 0;
+    var initialHighlights = const <TextHighlightSpan>[];
+    var initialHighlightUpdatedAtMs = 0;
+    var initialHighlightHlcRaw = '';
+    if (pendingHighlight != null && pendingHighlight.memberSlots.isNotEmpty) {
+      // 将乱序先到的成员槽位纳入成员状态表，并过滤跨层越权成员槽位后按真实正文统一字素对齐合并。
+      final allowedSlots = <String, _DiaryMemberHighlightSlot>{};
+      for (final slotEntry in pendingHighlight.memberSlots.entries) {
+        final slot = slotEntry.value;
+        final isCrossLayerBlocked =
+            effectiveLayer != SpaceIsolationLayer.shared &&
+            slot.memberId != op.authorMemberId &&
+            slot.memberId != '_legacy';
+        if (isCrossLayerBlocked) continue;
+        allowedSlots[slotEntry.key] = slot;
+      }
+      if (allowedSlots.isNotEmpty) {
+        _diaryHighlightMemberSlots[entryId] = allowedSlots;
+        final resolved = _computeMergedDiaryHighlights(
+          allowedSlots,
+          text: parsedText,
+        );
+        initialHighlights = resolved.spans;
+        initialHighlightUpdatedAtMs = resolved.latestHlc.physicalMs;
+        initialHighlightHlcRaw = resolved.latestHlc.serialize();
+        _diaryHighlightClocks[entryId] = resolved.latestHlc;
+      }
+    }
+
+    final rawVoiceCipherSha =
+        (op.payload['voiceCipherSha256'] as String?)?.trim().toLowerCase() ??
+        '';
+    final validVoiceCipherSha = _isValidSha256Hex64(rawVoiceCipherSha)
+        ? rawVoiceCipherSha
+        : '';
 
     _diaryById[entryId] = ExchangeDiaryEntry(
       entryId: entryId,
@@ -1970,12 +2292,14 @@ class CoupleSyncMergeEngine {
           (op.payload['createdAtMs'] as num?)?.toInt() ?? op.hlc.physicalMs,
       text: parsedText,
       voiceBlobHash: (op.payload['voiceBlobHash'] as String?)?.trim() ?? '',
+      voiceCipherSha256: validVoiceCipherSha,
       voiceDurationMs: (op.payload['voiceDurationMs'] as num?)?.toInt() ?? 0,
       waveformBars: List<double>.unmodifiable(bars),
       readReceipts: Map<String, int>.unmodifiable(readReceipts),
       listenedReceipts: Map<String, int>.unmodifiable(listenedReceipts),
       highlights: initialHighlights,
       highlightsUpdatedAtMs: initialHighlightUpdatedAtMs,
+      highlightsHlcRaw: initialHighlightHlcRaw,
     );
 
     return MergeApplyResult(
@@ -1985,7 +2309,318 @@ class CoupleSyncMergeEngine {
     );
   }
 
-  /// 合入双人交换日记的莫兰迪选字高亮（严格校验 entryId、钳制越界区间、上限 32 段，按 HLC LWW 晚者胜）。
+  SpaceIsolationLayer _resolveDiaryEffectiveLayer({
+    required SpaceIsolationLayer opLayer,
+    SyncPhotoRecord? photo,
+    SharedAlbumMeta? album,
+  }) {
+    if (opLayer == SpaceIsolationLayer.personal ||
+        photo?.layer == SpaceIsolationLayer.personal ||
+        album?.layer == SpaceIsolationLayer.personal) {
+      return SpaceIsolationLayer.personal;
+    }
+    if (opLayer == SpaceIsolationLayer.surpriseDraft ||
+        photo?.layer == SpaceIsolationLayer.surpriseDraft ||
+        (album != null && album.isSealedSurprise)) {
+      return SpaceIsolationLayer.surpriseDraft;
+    }
+    return SpaceIsolationLayer.shared;
+  }
+
+  /// 校验入站/本地 `diaryHighlightUpdate` 是否跨越私享层或未揭晓惊喜盲盒隔离边界。
+  bool _isDiaryHighlightCrossLayerBlocked(
+    SyncOp op, {
+    ExchangeDiaryEntry? existing,
+  }) {
+    final cleanPhotoId = existing != null && existing.photoId.isNotEmpty
+        ? resolveCanonicalPhotoId(existing.photoId)
+        : resolveCanonicalPhotoId(
+            (op.payload['photoId'] as String?)?.trim() ?? '',
+          );
+    final photo = cleanPhotoId.isNotEmpty ? _photos[cleanPhotoId] : null;
+    final payloadAlbumId = (op.payload['albumId'] as String?)?.trim() ?? '';
+    final targetAlbumId = photo != null && photo.albumId.isNotEmpty
+        ? photo.albumId
+        : payloadAlbumId;
+    final album = targetAlbumId.isNotEmpty ? _albums[targetAlbumId] : null;
+    final recordedLayer = _diaryLayers[op.entityId.trim()];
+
+    final isNonSharedPhoto =
+        photo != null && photo.layer != SpaceIsolationLayer.shared;
+    if (isNonSharedPhoto &&
+        photo.addedByMemberId.isNotEmpty &&
+        op.authorMemberId != photo.addedByMemberId) {
+      return true;
+    }
+
+    final isNonSharedAlbum =
+        album != null &&
+        (album.layer == SpaceIsolationLayer.personal || album.isSealedSurprise);
+    if (isNonSharedAlbum &&
+        album.curatorMemberId.isNotEmpty &&
+        op.authorMemberId != album.curatorMemberId) {
+      return true;
+    }
+
+    if (recordedLayer != null &&
+        recordedLayer != SpaceIsolationLayer.shared &&
+        existing != null &&
+        existing.authorMemberId.isNotEmpty &&
+        op.authorMemberId != existing.authorMemberId) {
+      return true;
+    }
+
+    return false;
+  }
+
+  /// 纯确定性合并函数：基于各成员最新槽位计算最终高亮列表与最新 HLC（100% 满足交换律、结合律与字素簇对齐）。
+  ({List<TextHighlightSpan> spans, HlcTimestamp latestHlc})
+  _computeMergedDiaryHighlights(
+    Map<String, _DiaryMemberHighlightSlot> memberSlots, {
+    String? text,
+  }) {
+    final sortedMemberKeys = memberSlots.keys.toList()..sort();
+    HlcTimestamp? latestHlc;
+    for (final k in sortedMemberKeys) {
+      final slot = memberSlots[k]!;
+      if (latestHlc == null || slot.hlc > latestHlc) {
+        latestHlc = slot.hlc;
+      }
+    }
+    final effectiveLatest =
+        latestHlc ??
+        const HlcTimestamp(physicalMs: 0, logicalCounter: 0, deviceId: 'none');
+
+    // 过滤被更新的因果后继（baseHlc）或更新的显式全空清空所取代的旧槽位
+    final survivingSlots = <_DiaryMemberHighlightSlot>[];
+    for (final k in sortedMemberKeys) {
+      final slot = memberSlots[k]!;
+      var superseded = false;
+      for (final ok in sortedMemberKeys) {
+        if (ok == k) continue;
+        final other = memberSlots[ok]!;
+        if (other.baseHlc != null && slot.hlc <= other.baseHlc!) {
+          superseded = true;
+          break;
+        }
+        if (other.spans.isEmpty && slot.hlc < other.hlc) {
+          superseded = true;
+          break;
+        }
+      }
+      if (!superseded && slot.spans.isNotEmpty) {
+        survivingSlots.add(slot);
+      }
+    }
+
+    if (survivingSlots.isEmpty) {
+      return (spans: const <TextHighlightSpan>[], latestHlc: effectiveLatest);
+    }
+
+    survivingSlots.sort((a, b) => a.hlc.compareTo(b.hlc));
+
+    final entries =
+        <({TextHighlightSpan span, HlcTimestamp slotHlc, int order})>[];
+    var orderCounter = 0;
+    for (final slot in survivingSlots) {
+      for (final s in slot.spans) {
+        entries.add((span: s, slotHlc: slot.hlc, order: orderCounter++));
+      }
+    }
+
+    final merged = _mergeSlotsSweepLine(
+      entries,
+      text: text,
+      maxCount: TextHighlightSpan.maxSpansPerEntry,
+    );
+    return (spans: merged, latestHlc: effectiveLatest);
+  }
+
+  /// 对多成员槽位的 spans 执行 O(N log N) 扫描线叠层（优先级严格按 `(slotHlc, span.updatedAtMs, order)` 全序裁决，输出保留原 `updatedAtMs`）。
+  static List<TextHighlightSpan> _mergeSlotsSweepLine(
+    List<({TextHighlightSpan span, HlcTimestamp slotHlc, int order})> rawEntries, {
+    String? text,
+    required int maxCount,
+  }) {
+    if (rawEntries.isEmpty) return const <TextHighlightSpan>[];
+    final textLength = text?.length;
+    if (textLength != null && textLength <= 0) {
+      return const <TextHighlightSpan>[];
+    }
+
+    final aligned =
+        <({TextHighlightSpan span, HlcTimestamp slotHlc, int order})>[];
+    for (final item in rawEntries) {
+      final s = item.span;
+      final resolved = s.color;
+      if (resolved == null) continue;
+      if (text != null) {
+        final len = text.length;
+        final clampedStart = s.start < 0 ? 0 : (s.start > len ? len : s.start);
+        final clampedEnd = s.end < 0 ? 0 : (s.end > len ? len : s.end);
+        if (clampedEnd <= clampedStart) continue;
+        final alignedStart = TextHighlightSpan.snapOffsetToGraphemeBoundary(
+          text,
+          clampedStart,
+          roundUp: false,
+        );
+        final alignedEnd = TextHighlightSpan.snapOffsetToGraphemeBoundary(
+          text,
+          clampedEnd,
+          roundUp: true,
+        );
+        if (alignedEnd <= alignedStart) continue;
+        aligned.add((
+          span: TextHighlightSpan(
+            start: alignedStart,
+            end: alignedEnd,
+            colorId: resolved.id,
+            updatedAtMs: s.updatedAtMs < 0 ? 0 : s.updatedAtMs,
+          ),
+          slotHlc: item.slotHlc,
+          order: item.order,
+        ));
+      } else {
+        if (!s.isValid || s.end > TextHighlightSpan.maxSupportedTextOffset) {
+          continue;
+        }
+        aligned.add((
+          span: TextHighlightSpan(
+            start: s.start,
+            end: s.end,
+            colorId: resolved.id,
+            updatedAtMs: s.updatedAtMs < 0 ? 0 : s.updatedAtMs,
+          ),
+          slotHlc: item.slotHlc,
+          order: item.order,
+        ));
+      }
+    }
+    if (aligned.isEmpty) return const <TextHighlightSpan>[];
+
+    aligned.sort((a, b) {
+      final byHlc = a.slotHlc.compareTo(b.slotHlc);
+      if (byHlc != 0) return byHlc;
+      final byTs = a.span.updatedAtMs.compareTo(b.span.updatedAtMs);
+      if (byTs != 0) return byTs;
+      return a.order.compareTo(b.order);
+    });
+
+    final int m = aligned.length;
+    final events = <({int pos, int priority, bool isStart})>[];
+    for (var p = 0; p < m; p++) {
+      final s = aligned[p].span;
+      events.add((pos: s.start, priority: p, isStart: true));
+      events.add((pos: s.end, priority: p, isStart: false));
+    }
+    events.sort((a, b) => a.pos.compareTo(b.pos));
+
+    final ended = List<bool>.filled(m, false);
+    final activePriorities = <int>[];
+    final merged = <TextHighlightSpan>[];
+    var idx = 0;
+    var prevPos = events[0].pos;
+
+    int? topActivePriority() {
+      while (activePriorities.isNotEmpty && ended[activePriorities.last]) {
+        activePriorities.removeLast();
+      }
+      return activePriorities.isEmpty ? null : activePriorities.last;
+    }
+
+    void insertPriority(int p) {
+      var pos = activePriorities.length;
+      while (pos > 0 && activePriorities[pos - 1] > p) {
+        pos--;
+      }
+      activePriorities.insert(pos, p);
+    }
+
+    while (idx < events.length) {
+      final pos = events[idx].pos;
+      if (pos > prevPos) {
+        final top = topActivePriority();
+        if (top != null) {
+          final winner = aligned[top].span;
+          if (merged.isNotEmpty &&
+              merged.last.end == prevPos &&
+              merged.last.colorId == winner.colorId) {
+            final prev = merged.last;
+            merged[merged.length - 1] = prev.copyWith(
+              end: pos,
+              updatedAtMs: winner.updatedAtMs > prev.updatedAtMs
+                  ? winner.updatedAtMs
+                  : prev.updatedAtMs,
+            );
+          } else {
+            merged.add(
+              TextHighlightSpan(
+                start: prevPos,
+                end: pos,
+                colorId: winner.colorId,
+                updatedAtMs: winner.updatedAtMs,
+              ),
+            );
+          }
+        }
+      }
+      while (idx < events.length && events[idx].pos == pos) {
+        final ev = events[idx];
+        if (ev.isStart) {
+          insertPriority(ev.priority);
+        } else {
+          ended[ev.priority] = true;
+        }
+        idx++;
+      }
+      prevPos = pos;
+    }
+
+    final safeCap = maxCount <= 0 ? TextHighlightSpan.maxSpansPerEntry : maxCount;
+    if (merged.length <= safeCap) {
+      return List<TextHighlightSpan>.unmodifiable(merged);
+    }
+    final ranked = List<TextHighlightSpan>.of(merged)
+      ..sort((a, b) {
+        final byTs = b.updatedAtMs.compareTo(a.updatedAtMs);
+        if (byTs != 0) return byTs;
+        return a.start.compareTo(b.start);
+      });
+    final kept = ranked.sublist(0, safeCap)
+      ..sort((a, b) {
+        final byStart = a.start.compareTo(b.start);
+        if (byStart != 0) return byStart;
+        return a.end.compareTo(b.end);
+      });
+    return List<TextHighlightSpan>.unmodifiable(kept);
+  }
+
+  void _evictOldestPendingDiaryHighlightIfNeeded(String incomingEntryId) {
+    if (_pendingDiaryHighlights.containsKey(incomingEntryId) ||
+        _pendingDiaryHighlights.length < maxPendingDiaryHighlightEntries) {
+      return;
+    }
+    String? oldestKey;
+    HlcTimestamp? oldestHlc;
+    for (final entry in _pendingDiaryHighlights.entries) {
+      if (oldestHlc == null || entry.value.latestHlc < oldestHlc) {
+        oldestHlc = entry.value.latestHlc;
+        oldestKey = entry.key;
+      }
+    }
+    if (oldestKey != null) {
+      _pendingDiaryHighlights.remove(oldestKey);
+      if (!_diaryById.containsKey(oldestKey)) {
+        _diaryHighlightClocks.remove(oldestKey);
+        _diaryHighlightMemberSlots.remove(oldestKey);
+      }
+    }
+  }
+
+  /// 合入双人交换日记的莫兰迪选字高亮：
+  /// 1. 强拦截已吊销设备与非 `shared` 隔离层跨层越权操作；
+  /// 2. 乱序先到时仅暂存未预合并的原始合法 spans（有界容量 256），待正文落位再统一字素对齐，严守 CRDT 交换律；
+  /// 3. 按成员分槽支持离线并发无冲突并集 + 重叠按 `(HLC, updatedAtMs)` 裁决 + `baseHlc`/显式清空精确取代。
   MergeApplyResult _applyDiaryHighlightUpdate(SyncOp op) {
     final entryId = op.entityId.trim();
     if (entryId.isEmpty) {
@@ -1996,20 +2631,132 @@ class CoupleSyncMergeEngine {
       );
     }
 
-    final prevClock = _diaryHighlightClocks[entryId];
-    if (prevClock != null && op.hlc <= prevClock) {
+    if (isDeviceRevoked(op.deviceId)) {
+      _securityBlockedCount += 1;
       return MergeApplyResult(
         opId: op.opId,
-        outcome: MergeApplyOutcome.staleIgnored,
+        outcome: MergeApplyOutcome.blockedBySecurityGuard,
         canonicalEntityId: entryId,
+        message: '已拦截来自已吊销设备的交换日记高亮更新',
       );
     }
 
     final existing = _diaryById[entryId];
-    if (existing != null &&
-        prevClock == null &&
-        existing.highlightsUpdatedAtMs > 0 &&
-        op.hlc.physicalMs < existing.highlightsUpdatedAtMs) {
+    if (_isDiaryHighlightCrossLayerBlocked(op, existing: existing)) {
+      _securityBlockedCount += 1;
+      return MergeApplyResult(
+        opId: op.opId,
+        outcome: MergeApplyOutcome.blockedBySecurityGuard,
+        canonicalEntityId: entryId,
+        message: '严禁跨私享或未揭晓惊喜盲盒隔离层修改交换日记高亮',
+      );
+    }
+
+    final memberKey = op.authorMemberId.trim().isNotEmpty
+        ? op.authorMemberId.trim()
+        : op.deviceId.trim();
+
+    HlcTimestamp? prevGlobalClock = _diaryHighlightClocks[entryId];
+    if (prevGlobalClock == null && existing != null) {
+      if (existing.highlightsHlcRaw.isNotEmpty) {
+        try {
+          prevGlobalClock = HlcTimestamp.parse(existing.highlightsHlcRaw);
+        } catch (_) {}
+      }
+      if (prevGlobalClock == null && existing.highlightsUpdatedAtMs > 0) {
+        if (op.hlc.physicalMs < existing.highlightsUpdatedAtMs) {
+          return MergeApplyResult(
+            opId: op.opId,
+            outcome: MergeApplyOutcome.staleIgnored,
+            canonicalEntityId: entryId,
+          );
+        }
+      }
+    }
+
+    final rawSpans = TextHighlightSpan.parseUnmergedRaw(
+      op.payload['highlights'],
+    );
+    HlcTimestamp? parsedBaseHlc;
+    final rawBaseHlc = op.payload['baseHlc'];
+    if (rawBaseHlc != null) {
+      try {
+        parsedBaseHlc = HlcTimestamp.fromJson(rawBaseHlc);
+      } catch (_) {
+        parsedBaseHlc = null;
+      }
+    }
+
+    final incomingSlot = _DiaryMemberHighlightSlot(
+      memberId: memberKey,
+      spans: rawSpans,
+      hlc: op.hlc,
+      baseHlc: parsedBaseHlc,
+    );
+
+    if (existing == null) {
+      _evictOldestPendingDiaryHighlightIfNeeded(entryId);
+      final prevPending = _pendingDiaryHighlights[entryId];
+      final nextSlots = Map<String, _DiaryMemberHighlightSlot>.from(
+        prevPending?.memberSlots ?? const <String, _DiaryMemberHighlightSlot>{},
+      );
+      final prevMemberSlot = nextSlots[memberKey];
+      if (prevMemberSlot != null && op.hlc <= prevMemberSlot.hlc) {
+        return MergeApplyResult(
+          opId: op.opId,
+          outcome: MergeApplyOutcome.staleIgnored,
+          canonicalEntityId: entryId,
+        );
+      }
+      final beforeEffective = prevPending != null
+          ? _computeMergedDiaryHighlights(prevPending.memberSlots)
+          : null;
+      nextSlots[memberKey] = incomingSlot;
+      final afterEffective = _computeMergedDiaryHighlights(nextSlots);
+
+      _pendingDiaryHighlights[entryId] = _PendingDiaryHighlightSlot(
+        memberSlots: nextSlots,
+        latestHlc: afterEffective.latestHlc,
+      );
+      _diaryHighlightClocks[entryId] = afterEffective.latestHlc;
+
+      final unchangedOldOp =
+          prevGlobalClock != null &&
+          op.hlc <= prevGlobalClock &&
+          beforeEffective != null &&
+          listEquals(beforeEffective.spans, afterEffective.spans);
+      return MergeApplyResult(
+        opId: op.opId,
+        outcome: unchangedOldOp
+            ? MergeApplyOutcome.staleIgnored
+            : MergeApplyOutcome.applied,
+        canonicalEntityId: entryId,
+      );
+    }
+
+    final memberSlots = _diaryHighlightMemberSlots.putIfAbsent(
+      entryId,
+      () => <String, _DiaryMemberHighlightSlot>{},
+    );
+    if (memberSlots.isEmpty && existing.highlights.isNotEmpty) {
+      final seedHlc =
+          prevGlobalClock ??
+          HlcTimestamp(
+            physicalMs: existing.highlightsUpdatedAtMs,
+            logicalCounter: 0,
+            deviceId: existing.authorDeviceId.isNotEmpty
+                ? existing.authorDeviceId
+                : 'legacy',
+          );
+      memberSlots['_legacy'] = _DiaryMemberHighlightSlot(
+        memberId: '_legacy',
+        spans: existing.highlights,
+        hlc: seedHlc,
+      );
+    }
+
+    final prevMemberSlot = memberSlots[memberKey];
+    if (prevMemberSlot != null && op.hlc <= prevMemberSlot.hlc) {
       return MergeApplyResult(
         opId: op.opId,
         outcome: MergeApplyOutcome.staleIgnored,
@@ -2017,35 +2764,33 @@ class CoupleSyncMergeEngine {
       );
     }
 
-    final rawHighlights = op.payload['highlights'];
-    if (existing == null) {
-      // 乱序容错：高亮更新先于 diaryAppend 到达时先按上限 32 段暂存，待日记正文落位后规范化合入。
-      final parsed = TextHighlightSpan.parseList(
-        rawHighlights,
-        maxCount: TextHighlightSpan.maxSpansPerEntry,
-      );
-      _diaryHighlightClocks[entryId] = op.hlc;
-      _pendingDiaryHighlights[entryId] = _PendingDiaryHighlightSlot(
-        spans: parsed,
-        hlc: op.hlc,
-      );
+    final beforeSpans = existing.highlights;
+    memberSlots[memberKey] = incomingSlot;
+    final merged = _computeMergedDiaryHighlights(
+      memberSlots,
+      text: existing.text,
+    );
+
+    _diaryHighlightClocks[entryId] = merged.latestHlc;
+    final nextUpdatedMs = merged.latestHlc.physicalMs;
+    final nextHlcRaw = merged.latestHlc.serialize();
+    final spansChanged = !listEquals(beforeSpans, merged.spans);
+    final clockAdvanced =
+        prevGlobalClock == null || merged.latestHlc > prevGlobalClock;
+
+    _diaryById[entryId] = existing.copyWith(
+      highlights: merged.spans,
+      highlightsUpdatedAtMs: nextUpdatedMs,
+      highlightsHlcRaw: nextHlcRaw,
+    );
+
+    if (!spansChanged && !clockAdvanced) {
       return MergeApplyResult(
         opId: op.opId,
-        outcome: MergeApplyOutcome.applied,
+        outcome: MergeApplyOutcome.staleIgnored,
         canonicalEntityId: entryId,
       );
     }
-
-    final normalized = TextHighlightSpan.parseList(
-      rawHighlights,
-      textLength: existing.text.length,
-      maxCount: TextHighlightSpan.maxSpansPerEntry,
-    );
-    _diaryHighlightClocks[entryId] = op.hlc;
-    _diaryById[entryId] = existing.copyWith(
-      highlights: normalized,
-      highlightsUpdatedAtMs: op.hlc.physicalMs,
-    );
 
     return MergeApplyResult(
       opId: op.opId,
@@ -2107,6 +2852,23 @@ class CoupleSyncMergeEngine {
 
   MergeApplyResult _applyPinNoteUpsert(SyncOp op) {
     final noteId = op.entityId.trim();
+    if (noteId.isEmpty) {
+      return MergeApplyResult(
+        opId: op.opId,
+        outcome: MergeApplyOutcome.staleIgnored,
+        canonicalEntityId: noteId,
+      );
+    }
+    if (isDeviceRevoked(op.deviceId)) {
+      _securityBlockedCount += 1;
+      return MergeApplyResult(
+        opId: op.opId,
+        outcome: MergeApplyOutcome.blockedBySecurityGuard,
+        canonicalEntityId: noteId,
+        message: '已拦截来自已吊销设备的图钉批注操作',
+      );
+    }
+
     final prevClock = _pinNoteClocks[noteId];
     final existing = _pinNotes[noteId];
 
@@ -2116,6 +2878,57 @@ class CoupleSyncMergeEngine {
       if (op.payload['readByMemberId'] is String)
         (op.payload['readByMemberId'] as String).trim(),
     }..removeWhere((s) => s.isEmpty);
+
+    // R1-S-10：强校验作者归属，严禁跨作者篡改已有图钉正文或位置（仅放行纯已阅回执并集）。
+    if (existing != null &&
+        existing.authorMemberId.isNotEmpty &&
+        op.authorMemberId.trim() != existing.authorMemberId) {
+      final hasReadReceipt =
+          op.payload['readByMemberId'] is String &&
+          (op.payload['readByMemberId'] as String).trim().isNotEmpty;
+      final incomingRawText = op.payload['text'] as String?;
+      final sanitizedIncoming = incomingRawText == null
+          ? null
+          : SyncTextSanitizer.sanitizeSingleLine(
+              incomingRawText,
+              maxGraphemes: PhotoPinNote.maxTextLength,
+            );
+      final triesToMutateText =
+          sanitizedIncoming != null && sanitizedIncoming != existing.text;
+      final triesToMutatePos =
+          (op.payload['normalizedX'] is num &&
+              ((op.payload['normalizedX'] as num).toDouble().clamp(0.0, 1.0) -
+                          existing.clampedX)
+                      .abs() >
+                  1e-6) ||
+          (op.payload['normalizedY'] is num &&
+              ((op.payload['normalizedY'] as num).toDouble().clamp(0.0, 1.0) -
+                          existing.clampedY)
+                      .abs() >
+                  1e-6);
+      if (triesToMutateText || triesToMutatePos || !hasReadReceipt) {
+        _securityBlockedCount += 1;
+        return MergeApplyResult(
+          opId: op.opId,
+          outcome: MergeApplyOutcome.blockedBySecurityGuard,
+          canonicalEntityId: noteId,
+          message: '严禁跨作者篡改伴侣署名的图钉批注',
+        );
+      }
+      if (mergedReaders.length != existing.readByMemberIds.length) {
+        _pinNotes[noteId] = existing.copyWith(readByMemberIds: mergedReaders);
+        return MergeApplyResult(
+          opId: op.opId,
+          outcome: MergeApplyOutcome.applied,
+          canonicalEntityId: noteId,
+        );
+      }
+      return MergeApplyResult(
+        opId: op.opId,
+        outcome: MergeApplyOutcome.staleIgnored,
+        canonicalEntityId: noteId,
+      );
+    }
 
     if (prevClock != null && op.hlc <= prevClock) {
       if (existing != null &&
@@ -2131,6 +2944,41 @@ class CoupleSyncMergeEngine {
 
     final rawPhotoId =
         (op.payload['photoId'] as String?)?.trim() ?? existing?.photoId ?? '';
+    final canonicalPhotoId = resolveCanonicalPhotoId(rawPhotoId);
+
+    // R1-S-10：单张照片活跃图钉硬上限 32 枚，防止远端无限刷屏 DoS。
+    if (existing == null || existing.isDeleted) {
+      var activeCount = 0;
+      for (final n in _pinNotes.values) {
+        if (!n.isDeleted &&
+            resolveCanonicalPhotoId(n.photoId) == canonicalPhotoId) {
+          activeCount += 1;
+        }
+      }
+      if (activeCount >= maxPinNotesPerPhoto) {
+        _securityBlockedCount += 1;
+        return MergeApplyResult(
+          opId: op.opId,
+          outcome: MergeApplyOutcome.blockedBySecurityGuard,
+          canonicalEntityId: noteId,
+          message: '单张照片图钉批注已达 $maxPinNotesPerPhoto 枚安全上限',
+        );
+      }
+    }
+
+    final rawText = (op.payload['text'] as String?) ?? existing?.text ?? '';
+    final sanitizedText = SyncTextSanitizer.sanitizeSingleLine(
+      rawText,
+      maxGraphemes: PhotoPinNote.maxTextLength,
+    );
+    if (existing == null && sanitizedText.isEmpty) {
+      return MergeApplyResult(
+        opId: op.opId,
+        outcome: MergeApplyOutcome.staleIgnored,
+        canonicalEntityId: noteId,
+      );
+    }
+
     final nx = (op.payload['normalizedX'] as num?)?.toDouble() ??
         existing?.normalizedX ??
         0.5;
@@ -2140,13 +2988,13 @@ class CoupleSyncMergeEngine {
 
     _pinNotes[noteId] = PhotoPinNote(
       noteId: noteId,
-      photoId: resolveCanonicalPhotoId(rawPhotoId),
+      photoId: canonicalPhotoId,
       authorMemberId: existing?.authorMemberId.isNotEmpty == true
           ? existing!.authorMemberId
           : op.authorMemberId,
       normalizedX: nx.isFinite ? nx.clamp(0.0, 1.0).toDouble() : 0.5,
       normalizedY: ny.isFinite ? ny.clamp(0.0, 1.0).toDouble() : 0.5,
-      text: (op.payload['text'] as String?) ?? existing?.text ?? '',
+      text: sanitizedText,
       createdAtMs:
           existing?.createdAtMs ??
           ((op.payload['createdAtMs'] as num?)?.toInt() ?? op.hlc.physicalMs),
@@ -2169,6 +3017,36 @@ class CoupleSyncMergeEngine {
 
   MergeApplyResult _applyPinNoteDelete(SyncOp op) {
     final noteId = op.entityId.trim();
+    if (noteId.isEmpty) {
+      return MergeApplyResult(
+        opId: op.opId,
+        outcome: MergeApplyOutcome.staleIgnored,
+        canonicalEntityId: noteId,
+      );
+    }
+    if (isDeviceRevoked(op.deviceId)) {
+      _securityBlockedCount += 1;
+      return MergeApplyResult(
+        opId: op.opId,
+        outcome: MergeApplyOutcome.blockedBySecurityGuard,
+        canonicalEntityId: noteId,
+        message: '已拦截来自已吊销设备的图钉删除操作',
+      );
+    }
+    final existing = _pinNotes[noteId];
+    // R1-S-10：禁止跨作者擅自删除伴侣署名的图钉批注。
+    if (existing != null &&
+        existing.authorMemberId.isNotEmpty &&
+        op.authorMemberId.trim().isNotEmpty &&
+        op.authorMemberId.trim() != existing.authorMemberId) {
+      _securityBlockedCount += 1;
+      return MergeApplyResult(
+        opId: op.opId,
+        outcome: MergeApplyOutcome.blockedBySecurityGuard,
+        canonicalEntityId: noteId,
+        message: '严禁跨作者删除伴侣署名的图钉批注',
+      );
+    }
     final prevClock = _pinNoteClocks[noteId];
     if (prevClock != null && op.hlc <= prevClock) {
       return MergeApplyResult(
@@ -2178,7 +3056,6 @@ class CoupleSyncMergeEngine {
       );
     }
 
-    final existing = _pinNotes[noteId];
     _pinNotes[noteId] = PhotoPinNote(
       noteId: noteId,
       photoId: existing?.photoId ??
@@ -2366,10 +3243,16 @@ class CoupleSyncMergeEngine {
     if (prevClock == null || op.hlc > prevClock) {
       clocks[memberId] = op.hlc;
       if (noteText.isNotEmpty || moodTag.isNotEmpty) {
+        final rawNoteUpdatedAt =
+            (op.payload['noteUpdatedAtMs'] as num?)?.toInt();
+        final noteUpdatedAtMs =
+            (rawNoteUpdatedAt != null && rawNoteUpdatedAt > 0)
+            ? rawNoteUpdatedAt
+            : op.hlc.physicalMs;
         nextNotes[memberId] = BucketMemberNote(
           memberId: memberId,
           note: noteText,
-          updatedAtMs: op.hlc.physicalMs,
+          updatedAtMs: noteUpdatedAtMs,
           moodTag: moodTag,
         );
       }
@@ -2533,13 +3416,26 @@ class CoupleSyncMergeEngine {
       );
     }
 
-    final revokedClock = _revokedDeviceClocks[memberId]?[deviceId];
-    if (revokedClock != null && op.hlc <= revokedClock) {
+    // V11.2 吊销永久不可逆墓碑：禁止已吊销设备借递增 HLC 重新 deviceAnnounce 复活。
+    if (isDeviceRevoked(deviceId)) {
       return MergeApplyResult(
         opId: op.opId,
-        outcome: MergeApplyOutcome.staleIgnored,
+        outcome: MergeApplyOutcome.blockedBySecurityGuard,
         canonicalEntityId: deviceId,
+        message: '该设备已被永久吊销，禁止重新公告复活',
       );
+    }
+
+    // 防止跨成员 deviceId 冲突抢注。
+    for (final entry in _memberDevices.entries) {
+      if (entry.key != memberId && entry.value.containsKey(deviceId)) {
+        return MergeApplyResult(
+          opId: op.opId,
+          outcome: MergeApplyOutcome.blockedBySecurityGuard,
+          canonicalEntityId: deviceId,
+          message: '设备标识已归属其他成员，禁止跨成员抢注',
+        );
+      }
     }
 
     final devClocks = _memberDeviceClocks.putIfAbsent(
@@ -2559,8 +3455,14 @@ class CoupleSyncMergeEngine {
       memberId,
       () => <String, SyncDevice>{},
     );
-    if (!devicesMap.containsKey(deviceId) &&
-        devicesMap.length >= CoupleMember.maxDevicesPerMember) {
+    final seededIds = _seededMemberDeviceIds[memberId] ?? const <String>{};
+    final activeDeviceIds = <String>{
+      ...devicesMap.keys,
+      for (final id in seededIds)
+        if (!isDeviceRevoked(id)) id,
+    };
+    if (!activeDeviceIds.contains(deviceId) &&
+        activeDeviceIds.length >= CoupleMember.maxDevicesPerMember) {
       return MergeApplyResult(
         opId: op.opId,
         outcome: MergeApplyOutcome.staleIgnored,
@@ -2626,21 +3528,14 @@ class CoupleSyncMergeEngine {
       );
     }
 
-    final prevAnnounce = _memberDeviceClocks[memberId]?[deviceId];
-    if (prevAnnounce != null && op.hlc <= prevAnnounce) {
-      return MergeApplyResult(
-        opId: op.opId,
-        outcome: MergeApplyOutcome.staleIgnored,
-        canonicalEntityId: deviceId,
-      );
-    }
-
     final revokeClocks = _revokedDeviceClocks.putIfAbsent(
       memberId,
       () => <String, HlcTimestamp>{},
     );
     final prevRevoke = revokeClocks[deviceId];
     if (prevRevoke != null && op.hlc <= prevRevoke) {
+      // 确保已被移除且不因失窃设备时钟超前而失效。
+      _memberDevices[memberId]?.remove(deviceId);
       return MergeApplyResult(
         opId: op.opId,
         outcome: MergeApplyOutcome.staleIgnored,
@@ -2648,6 +3543,7 @@ class CoupleSyncMergeEngine {
       );
     }
 
+    // 安全优先：合法吊销永久胜过任何时钟超前的 deviceAnnounce。
     revokeClocks[deviceId] = op.hlc;
     _memberDevices[memberId]?.remove(deviceId);
 
@@ -2922,12 +3818,14 @@ class CoupleSyncMergeEngine {
           createdAtMs: entry.value.createdAtMs,
           text: entry.value.text,
           voiceBlobHash: entry.value.voiceBlobHash,
+          voiceCipherSha256: entry.value.voiceCipherSha256,
           voiceDurationMs: entry.value.voiceDurationMs,
           waveformBars: entry.value.waveformBars,
           readReceipts: entry.value.readReceipts,
           listenedReceipts: entry.value.listenedReceipts,
           highlights: entry.value.highlights,
           highlightsUpdatedAtMs: entry.value.highlightsUpdatedAtMs,
+          highlightsHlcRaw: entry.value.highlightsHlcRaw,
         );
       }
     }
@@ -3062,6 +3960,11 @@ class CoupleSyncMergeEngine {
     return a.photoId.compareTo(b.photoId);
   }
 
+  static final RegExp _sha256Hex64Regex = RegExp(r'^[0-9a-f]{64}$');
+
+  static bool _isValidSha256Hex64(String value) =>
+      value.length == 64 && _sha256Hex64Regex.hasMatch(value);
+
   static int _minNonZero(int a, int b) {
     if (a <= 0) return b;
     if (b <= 0) return a;
@@ -3169,10 +4072,19 @@ class CoupleSyncMergeEngine {
         _pendingDiaryReceipts,
         (v) => v.toJson(),
       );
+      if (_diaryLayers.isNotEmpty) {
+        result['diaryLayers'] = sortedMap(_diaryLayers, (v) => v.storageValue);
+      }
       if (_diaryHighlightClocks.isNotEmpty) {
         result['diaryHighlightClocks'] = sortedMap(
           _diaryHighlightClocks,
           (v) => v.toJson(),
+        );
+      }
+      if (_diaryHighlightMemberSlots.isNotEmpty) {
+        result['diaryHighlightMemberSlots'] = sortedMap(
+          _diaryHighlightMemberSlots,
+          (inner) => sortedMap(inner, (v) => v.toJson()),
         );
       }
       if (_pendingDiaryHighlights.isNotEmpty) {

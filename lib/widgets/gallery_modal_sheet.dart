@@ -148,6 +148,8 @@ Future<T?> showGalleryModalSheet<T>({
   GallerySheetPresentation presentation = GallerySheetPresentation.auto,
   Listenable? themeListenable,
   AdaptivePhotoTheme Function()? themeResolver,
+  bool showFloatingClose = true,
+  List<ChangeNotifier>? ownedNotifiers,
 }) {
   final AppWindowSpec spec = AppWindowSpec.of(context);
   final bool reduceMotion = AppMotion.reduceMotionOf(context);
@@ -161,30 +163,52 @@ Future<T?> showGalleryModalSheet<T>({
   final Color barrierColor = theme.pack.opticalShadowInk.withValues(
     alpha: theme.isLight ? 0.32 : 0.48,
   );
+  final _ModalNotifierOwner? notifierOwner =
+      (ownedNotifiers != null && ownedNotifiers.isNotEmpty)
+          ? _ModalNotifierOwner(List<ChangeNotifier>.of(ownedNotifiers))
+          : null;
+
+  Widget wrapOwnedNotifiers(Widget child) {
+    if (notifierOwner == null) return child;
+    return _OwnedModalNotifiersHost(owner: notifierOwner, child: child);
+  }
+
+  Future<T?> attachNotifierFallback(Future<T?> routeFuture) {
+    if (notifierOwner == null) return routeFuture;
+    return routeFuture.whenComplete(() {
+      if (!notifierOwner.attached) {
+        notifierOwner.disposeAll();
+      }
+    });
+  }
 
   Widget wrapLiveTheme(
     BuildContext modalCtx,
     Widget Function(AdaptivePhotoTheme activeTheme) buildShell,
   ) {
     if (themeListenable == null || themeResolver == null) {
-      return GalleryModalSheetScope(
-        presentation: resolved,
-        theme: theme,
-        hasHostHeader: hasHostHeader,
-        child: buildShell(theme),
+      return wrapOwnedNotifiers(
+        GalleryModalSheetScope(
+          presentation: resolved,
+          theme: theme,
+          hasHostHeader: hasHostHeader,
+          child: buildShell(theme),
+        ),
       );
     }
-    return AnimatedBuilder(
-      animation: themeListenable,
-      builder: (ctx, _) {
-        final AdaptivePhotoTheme activeTheme = themeResolver();
-        return GalleryModalSheetScope(
-          presentation: resolved,
-          theme: activeTheme,
-          hasHostHeader: hasHostHeader,
-          child: buildShell(activeTheme),
-        );
-      },
+    return wrapOwnedNotifiers(
+      AnimatedBuilder(
+        animation: themeListenable,
+        builder: (ctx, _) {
+          final AdaptivePhotoTheme activeTheme = themeResolver();
+          return GalleryModalSheetScope(
+            presentation: resolved,
+            theme: activeTheme,
+            hasHostHeader: hasHostHeader,
+            child: buildShell(activeTheme),
+          );
+        },
+      ),
     );
   }
 
@@ -201,31 +225,34 @@ Future<T?> showGalleryModalSheet<T>({
             duration: AppMotion.quickSwitch,
             reverseDuration: Duration(milliseconds: 210),
           );
-    return showModalBottomSheet<T>(
-      context: context,
-      isScrollControlled: isScrollControlled,
-      isDismissible: isDismissible,
-      enableDrag: enableDrag,
-      useSafeArea: useSafeArea,
-      useRootNavigator: useRootNavigator,
-      constraints: sheetConstraints,
-      backgroundColor: Colors.transparent,
-      barrierColor: barrierColor,
-      sheetAnimationStyle: sheetAnimStyle,
-      builder: (sheetCtx) => wrapLiveTheme(
-        sheetCtx,
-        (activeTheme) => GalleryModalSheet(
-          key: sheetKey,
-          theme: activeTheme,
-          title: title,
-          subtitle: subtitle,
-          trailing: trailing,
-          showDragHandle: showDragHandle,
-          showCloseButton: showCloseButton && isDismissible,
-          dismissibleListenable: dismissibleListenable,
-          contentPadding: contentPadding,
-          maxHeightFactor: maxHeightFactor,
-          child: builder(sheetCtx),
+    return attachNotifierFallback(
+      showModalBottomSheet<T>(
+        context: context,
+        isScrollControlled: isScrollControlled,
+        isDismissible: isDismissible,
+        enableDrag: enableDrag && isDismissible,
+        useSafeArea: useSafeArea,
+        useRootNavigator: useRootNavigator,
+        constraints: sheetConstraints,
+        backgroundColor: Colors.transparent,
+        barrierColor: barrierColor,
+        sheetAnimationStyle: sheetAnimStyle,
+        builder: (sheetCtx) => wrapLiveTheme(
+          sheetCtx,
+          (activeTheme) => GalleryModalSheet(
+            key: sheetKey,
+            theme: activeTheme,
+            title: title,
+            subtitle: subtitle,
+            trailing: trailing,
+            showDragHandle: showDragHandle,
+            showCloseButton: showCloseButton && isDismissible,
+            isDismissible: isDismissible,
+            dismissibleListenable: dismissibleListenable,
+            contentPadding: contentPadding,
+            maxHeightFactor: maxHeightFactor,
+            child: builder(sheetCtx),
+          ),
         ),
       ),
     );
@@ -237,18 +264,35 @@ Future<T?> showGalleryModalSheet<T>({
             ? const Duration(milliseconds: 260)
             : AppMotion.quickSwitch);
 
-  return showGeneralDialog<T>(
-    context: context,
-    useRootNavigator: useRootNavigator,
-    barrierDismissible: isDismissible,
-    barrierLabel: title ?? (resolved == GallerySheetPresentation.sideDrawer ? '右侧面板' : '弹窗'),
-    barrierColor: barrierColor,
-    transitionDuration: transitionDuration,
-    pageBuilder: (dialogCtx, _, _) {
-      if (resolved == GallerySheetPresentation.sideDrawer) {
+  return attachNotifierFallback(
+    showGeneralDialog<T>(
+      context: context,
+      useRootNavigator: useRootNavigator,
+      barrierDismissible: isDismissible,
+      barrierLabel: title ?? (resolved == GallerySheetPresentation.sideDrawer ? '右侧面板' : '弹窗'),
+      barrierColor: barrierColor,
+      transitionDuration: transitionDuration,
+      pageBuilder: (dialogCtx, _, _) {
+        if (resolved == GallerySheetPresentation.sideDrawer) {
+          return wrapLiveTheme(
+            dialogCtx,
+            (activeTheme) => _GallerySideDrawerContainer(
+              key: sheetKey,
+              theme: activeTheme,
+              title: title,
+              subtitle: subtitle,
+              trailing: trailing,
+              isDismissible: isDismissible,
+              dismissibleListenable: dismissibleListenable,
+              showFloatingClose: showFloatingClose,
+              contentPadding: contentPadding,
+              child: builder(dialogCtx),
+            ),
+          );
+        }
         return wrapLiveTheme(
           dialogCtx,
-          (activeTheme) => _GallerySideDrawerContainer(
+          (activeTheme) => _GalleryCenteredDialogContainer(
             key: sheetKey,
             theme: activeTheme,
             title: title,
@@ -256,36 +300,73 @@ Future<T?> showGalleryModalSheet<T>({
             trailing: trailing,
             isDismissible: isDismissible,
             dismissibleListenable: dismissibleListenable,
+            showFloatingClose: showFloatingClose,
             contentPadding: contentPadding,
+            maxHeightFactor: maxHeightFactor,
             child: builder(dialogCtx),
           ),
         );
-      }
-      return wrapLiveTheme(
-        dialogCtx,
-        (activeTheme) => _GalleryCenteredDialogContainer(
-          key: sheetKey,
-          theme: activeTheme,
-          title: title,
-          subtitle: subtitle,
-          trailing: trailing,
-          isDismissible: isDismissible,
-          dismissibleListenable: dismissibleListenable,
-          contentPadding: contentPadding,
-          maxHeightFactor: maxHeightFactor,
-          child: builder(dialogCtx),
-        ),
-      );
-    },
-    transitionBuilder: (ctx, animation, _, child) {
-      if (reduceMotion) return child;
-      return _GalleryModalDialogTransition(
-        animation: animation,
-        isSideDrawer: resolved == GallerySheetPresentation.sideDrawer,
-        child: child,
-      );
-    },
+      },
+      transitionBuilder: (ctx, animation, _, child) {
+        if (reduceMotion) return child;
+        return _GalleryModalDialogTransition(
+          animation: animation,
+          isSideDrawer: resolved == GallerySheetPresentation.sideDrawer,
+          child: child,
+        );
+      },
+    ),
   );
+}
+
+class _ModalNotifierOwner {
+  _ModalNotifierOwner(this.notifiers);
+
+  final List<ChangeNotifier> notifiers;
+  bool attached = false;
+  bool _disposed = false;
+
+  void disposeAll() {
+    if (_disposed) return;
+    _disposed = true;
+    for (final notifier in notifiers) {
+      notifier.dispose();
+    }
+  }
+}
+
+/// 将弹窗独占 `ChangeNotifier`（如 `dismissibleNotifier` / `themeIdNotifier`）的释放时机
+/// 严格绑定到路由退场动画彻底结束、整棵弹窗子树后序卸载完毕的 `dispose()` 阶段，
+/// 彻底消除 `route.popped` 提前 dispose 导致的 Use-After-Dispose 崩溃。
+class _OwnedModalNotifiersHost extends StatefulWidget {
+  const _OwnedModalNotifiersHost({
+    required this.owner,
+    required this.child,
+  });
+
+  final _ModalNotifierOwner owner;
+  final Widget child;
+
+  @override
+  State<_OwnedModalNotifiersHost> createState() =>
+      _OwnedModalNotifiersHostState();
+}
+
+class _OwnedModalNotifiersHostState extends State<_OwnedModalNotifiersHost> {
+  @override
+  void initState() {
+    super.initState();
+    widget.owner.attached = true;
+  }
+
+  @override
+  void dispose() {
+    widget.owner.disposeAll();
+    super.dispose();
+  }
+
+  @override
+  Widget build(BuildContext context) => widget.child;
 }
 
 /// 独立有状态过渡包装器：在整个弹窗生命周期内只创建 1 个 `CurvedAnimation` 并在卸载时释放，
@@ -370,6 +451,64 @@ class _GalleryModalDialogTransitionState
   }
 }
 
+void _noopModalBarrierTap() {}
+
+/// 统一响应静态 [isDismissible] 与动态 [dismissibleListenable] 的弹层可关闭守卫：
+/// - 统一在外层包裹 `PopScope(canPop: currentDismissible)` 拦截返回键与遮罩 `maybePop`；
+/// - 保持 [child] 槽位稳定，动态切换 `dismissibleListenable` 时绝不重建子表单状态。
+class _DismissibleModalScope extends StatelessWidget {
+  const _DismissibleModalScope({
+    required this.isDismissible,
+    required this.dismissibleListenable,
+    required this.child,
+    this.blockBarrierOutside = false,
+  });
+
+  final bool isDismissible;
+  final ValueListenable<bool>? dismissibleListenable;
+  final Widget child;
+  final bool blockBarrierOutside;
+
+  Widget _wrap(bool currentDismissible, Widget stableChild) {
+    final Widget body = blockBarrierOutside
+        ? Stack(
+            fit: StackFit.expand,
+            children: <Widget>[
+              Positioned.fill(
+                child: IgnorePointer(
+                  ignoring: currentDismissible,
+                  child: ExcludeSemantics(
+                    child: GestureDetector(
+                      behavior: HitTestBehavior.opaque,
+                      onTap: _noopModalBarrierTap,
+                    ),
+                  ),
+                ),
+              ),
+              stableChild,
+            ],
+          )
+        : stableChild;
+    return PopScope(canPop: currentDismissible, child: body);
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final ValueListenable<bool>? listenable = dismissibleListenable;
+    if (listenable == null) {
+      return _wrap(isDismissible, child);
+    }
+    return ValueListenableBuilder<bool>(
+      valueListenable: listenable,
+      child: child,
+      builder: (_, dynamicDismissible, stableChild) {
+        final bool currentDismissible = isDismissible && dynamicDismissible;
+        return _wrap(currentDismissible, stableChild!);
+      },
+    );
+  }
+}
+
 class _GalleryCenteredDialogContainer extends StatelessWidget {
   const _GalleryCenteredDialogContainer({
     super.key,
@@ -380,6 +519,7 @@ class _GalleryCenteredDialogContainer extends StatelessWidget {
     this.trailing,
     required this.isDismissible,
     this.dismissibleListenable,
+    this.showFloatingClose = true,
     this.contentPadding,
     this.maxHeightFactor,
   });
@@ -391,6 +531,7 @@ class _GalleryCenteredDialogContainer extends StatelessWidget {
   final Widget? trailing;
   final bool isDismissible;
   final ValueListenable<bool>? dismissibleListenable;
+  final bool showFloatingClose;
   final EdgeInsetsGeometry? contentPadding;
   final double? maxHeightFactor;
 
@@ -417,8 +558,11 @@ class _GalleryCenteredDialogContainer extends StatelessWidget {
     final double radius = GalleryModalSheet.topCornerRadius;
     final bool hasHeader =
         title != null || subtitle != null || trailing != null;
-    final bool showFloatingClose =
-        !hasHeader && isDismissible && contentPadding != EdgeInsets.zero;
+    final bool effectiveFloatingClose =
+        showFloatingClose &&
+        !hasHeader &&
+        isDismissible &&
+        contentPadding != EdgeInsets.zero;
 
     final Widget bodyColumn = Column(
       mainAxisSize: MainAxisSize.min,
@@ -446,7 +590,7 @@ class _GalleryCenteredDialogContainer extends StatelessWidget {
       ],
     );
 
-    return Semantics(
+    final Widget dialogHost = Semantics(
       scopesRoute: true,
       namesRoute: true,
       explicitChildNodes: true,
@@ -480,7 +624,7 @@ class _GalleryCenteredDialogContainer extends StatelessWidget {
                       strokeWidth: 0.65,
                       child: Material(
                         type: MaterialType.transparency,
-                        child: showFloatingClose
+                        child: effectiveFloatingClose
                             ? Stack(
                                 children: <Widget>[
                                   bodyColumn,
@@ -510,6 +654,13 @@ class _GalleryCenteredDialogContainer extends StatelessWidget {
         ),
       ),
     );
+
+    return _DismissibleModalScope(
+      isDismissible: isDismissible,
+      dismissibleListenable: dismissibleListenable,
+      blockBarrierOutside: true,
+      child: dialogHost,
+    );
   }
 }
 
@@ -523,6 +674,7 @@ class _GallerySideDrawerContainer extends StatefulWidget {
     this.trailing,
     required this.isDismissible,
     this.dismissibleListenable,
+    this.showFloatingClose = true,
     this.contentPadding,
   });
 
@@ -533,6 +685,7 @@ class _GallerySideDrawerContainer extends StatefulWidget {
   final Widget? trailing;
   final bool isDismissible;
   final ValueListenable<bool>? dismissibleListenable;
+  final bool showFloatingClose;
   final EdgeInsetsGeometry? contentPadding;
 
   @override
@@ -551,6 +704,7 @@ class _GallerySideDrawerContainerState
 
   late final AnimationController _dragOffsetController;
   bool _dismissing = false;
+  late bool _dynamicDismissible;
 
   @override
   void initState() {
@@ -559,19 +713,53 @@ class _GallerySideDrawerContainerState
       vsync: this,
       value: 0.0,
     );
+    _dynamicDismissible = widget.dismissibleListenable?.value ?? true;
+    widget.dismissibleListenable?.addListener(_handleDismissibleChanged);
+  }
+
+  @override
+  void didUpdateWidget(covariant _GallerySideDrawerContainer oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    if (!identical(
+      oldWidget.dismissibleListenable,
+      widget.dismissibleListenable,
+    )) {
+      oldWidget.dismissibleListenable?.removeListener(
+        _handleDismissibleChanged,
+      );
+      _dynamicDismissible = widget.dismissibleListenable?.value ?? true;
+      widget.dismissibleListenable?.addListener(_handleDismissibleChanged);
+    }
+    if (!_canDismissNow && !_dismissing && _dragOffsetController.value > 0.0) {
+      _animateDragBack();
+    }
   }
 
   @override
   void dispose() {
+    widget.dismissibleListenable?.removeListener(_handleDismissibleChanged);
     _dragOffsetController.dispose();
     super.dispose();
   }
 
-  bool get _canDismissNow =>
-      widget.isDismissible && (widget.dismissibleListenable?.value ?? true);
+  bool get _canDismissNow => widget.isDismissible && _dynamicDismissible;
+
+  void _handleDismissibleChanged() {
+    final bool next = widget.dismissibleListenable?.value ?? true;
+    if (next == _dynamicDismissible) return;
+    if (!mounted) {
+      _dynamicDismissible = next;
+      return;
+    }
+    setState(() => _dynamicDismissible = next);
+    if (!_canDismissNow && !_dismissing && _dragOffsetController.value > 0.0) {
+      _animateDragBack();
+    }
+  }
 
   void _handleHorizontalDragStart(DragStartDetails details) {
     if (!_canDismissNow || _dismissing) return;
+    if (ModalRoute.of(context)?.isCurrent != true) return;
     if (_dragOffsetController.isAnimating) {
       _dragOffsetController.stop();
     }
@@ -582,38 +770,49 @@ class _GallerySideDrawerContainerState
     double drawerWidth,
   ) {
     if (!_canDismissNow || _dismissing || drawerWidth <= 1.0) return;
+    if (ModalRoute.of(context)?.isCurrent != true) return;
     final double current = _dragOffsetController.value;
     final double dx = details.delta.dx;
     if (current <= 0.0 && dx <= 0.0) return;
     _dragOffsetController.value = (current + dx).clamp(0.0, drawerWidth);
   }
 
-  void _handleHorizontalDragEnd(
+  Future<void> _handleHorizontalDragEnd(
     DragEndDetails details,
     double drawerWidth,
-  ) {
+  ) async {
     if (!_canDismissNow || _dismissing) return;
     final double offset = _dragOffsetController.value;
     if (offset <= 0.0) return;
+    if (ModalRoute.of(context)?.isCurrent != true) {
+      _animateDragBack();
+      return;
+    }
     final double vx = details.velocity.pixelsPerSecond.dx;
     final bool shouldDismiss =
         (offset >= drawerWidth * 0.28 || vx > 480.0) && vx > -200.0;
     if (shouldDismiss) {
+      final ModalRoute<dynamic>? route = ModalRoute.of(context);
+      if (route?.isCurrent != true) return;
       _dismissing = true;
-      Navigator.of(context).maybePop();
+      final bool popped = await Navigator.of(context).maybePop();
+      if (mounted && (!popped || (route != null && route.isCurrent))) {
+        _dismissing = false;
+        _animateDragBack();
+      }
       return;
     }
-    _animateSnapBack(vx);
+    _animateDragBack(vx);
   }
 
   void _handleHorizontalDragCancel() {
     if (!_canDismissNow || _dismissing) return;
     if (_dragOffsetController.value > 0.0) {
-      _animateSnapBack(0.0);
+      _animateDragBack();
     }
   }
 
-  void _animateSnapBack(double velocityPxPerSec) {
+  void _animateDragBack([double velocityPxPerSec = 0.0]) {
     if (!mounted) return;
     if (AppMotion.reduceMotionOf(context)) {
       _dragOffsetController.value = 0.0;
@@ -644,10 +843,12 @@ class _GallerySideDrawerContainerState
         widget.title != null ||
         widget.subtitle != null ||
         widget.trailing != null;
-    final bool showFloatingClose =
+    final bool effectiveFloatingClose =
+        widget.showFloatingClose &&
         !hasHeader &&
         widget.isDismissible &&
         widget.contentPadding != EdgeInsets.zero;
+    final bool currentDismissible = _canDismissNow;
 
     final Widget drawerBody = Column(
       crossAxisAlignment: CrossAxisAlignment.stretch,
@@ -709,7 +910,7 @@ class _GallerySideDrawerContainerState
                 removeBottom: true,
                 child: Material(
                   type: MaterialType.transparency,
-                  child: showFloatingClose
+                  child: effectiveFloatingClose
                       ? Stack(
                           children: <Widget>[
                             drawerBody,
@@ -737,7 +938,7 @@ class _GallerySideDrawerContainerState
       ),
     );
 
-    return Semantics(
+    final Widget drawerHost = Semantics(
       scopesRoute: true,
       namesRoute: true,
       explicitChildNodes: true,
@@ -747,15 +948,15 @@ class _GallerySideDrawerContainerState
         child: GestureDetector(
           behavior: HitTestBehavior.translucent,
           onHorizontalDragStart:
-              widget.isDismissible ? _handleHorizontalDragStart : null,
-          onHorizontalDragUpdate: widget.isDismissible
+              currentDismissible ? _handleHorizontalDragStart : null,
+          onHorizontalDragUpdate: currentDismissible
               ? (details) => _handleHorizontalDragUpdate(details, drawerWidth)
               : null,
-          onHorizontalDragEnd: widget.isDismissible
+          onHorizontalDragEnd: currentDismissible
               ? (details) => _handleHorizontalDragEnd(details, drawerWidth)
               : null,
           onHorizontalDragCancel:
-              widget.isDismissible ? _handleHorizontalDragCancel : null,
+              currentDismissible ? _handleHorizontalDragCancel : null,
           child: AnimatedBuilder(
             animation: _dragOffsetController,
             builder: (context, child) {
@@ -775,6 +976,27 @@ class _GallerySideDrawerContainerState
             ),
           ),
         ),
+      ),
+    );
+
+    return PopScope(
+      canPop: currentDismissible,
+      child: Stack(
+        fit: StackFit.expand,
+        children: <Widget>[
+          Positioned.fill(
+            child: IgnorePointer(
+              ignoring: currentDismissible,
+              child: ExcludeSemantics(
+                child: GestureDetector(
+                  behavior: HitTestBehavior.opaque,
+                  onTap: _noopModalBarrierTap,
+                ),
+              ),
+            ),
+          ),
+          drawerHost,
+        ],
       ),
     );
   }
@@ -874,7 +1096,12 @@ class _ModalCloseCircleButton extends StatelessWidget {
       excludeSemantics: true,
       label: '关闭面板',
       child: SpringPressable(
-        onTap: enabled ? () => Navigator.of(context).maybePop() : null,
+        onTap: enabled
+            ? () {
+                if (ModalRoute.of(context)?.isCurrent != true) return;
+                Navigator.of(context).maybePop();
+              }
+            : null,
         borderRadius: 999,
         rippleColor: theme.accent,
         child: SizedBox(
@@ -930,6 +1157,7 @@ class GalleryModalSheet extends StatelessWidget {
     this.trailing,
     this.showDragHandle = true,
     this.showCloseButton = false,
+    this.isDismissible = true,
     this.dismissibleListenable,
     this.contentPadding,
     this.maxHeightFactor,
@@ -946,6 +1174,7 @@ class GalleryModalSheet extends StatelessWidget {
   final Widget? trailing;
   final bool showDragHandle;
   final bool showCloseButton;
+  final bool isDismissible;
   final ValueListenable<bool>? dismissibleListenable;
   final EdgeInsetsGeometry? contentPadding;
   final double? maxHeightFactor;
@@ -1041,7 +1270,7 @@ class GalleryModalSheet extends StatelessWidget {
       ],
     );
 
-    return Padding(
+    final Widget sheetHost = Padding(
       padding: EdgeInsets.only(bottom: keyboardInset),
       // 宿主单次消费 viewInsets.bottom 后立即剥离，彻底杜绝子表单与搜索面板双扣键盘溢出。
       child: MediaQuery.removeViewInsets(
@@ -1099,6 +1328,12 @@ class GalleryModalSheet extends StatelessWidget {
           ),
         ),
       ),
+    );
+
+    return _DismissibleModalScope(
+      isDismissible: isDismissible,
+      dismissibleListenable: dismissibleListenable,
+      child: sheetHost,
     );
   }
 }

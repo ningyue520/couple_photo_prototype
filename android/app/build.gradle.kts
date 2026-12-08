@@ -84,6 +84,20 @@ android {
             )
         }
     }
+
+    packaging {
+        jniLibs {
+            useLegacyPackaging = true
+        }
+        resources {
+            excludes += setOf(
+                "kotlin/**/*.kotlin_builtins",
+                "DebugProbesKt.bin",
+                "kotlin-tooling-metadata.json",
+                "META-INF/*.version",
+            )
+        }
+    }
 }
 
 dependencies {

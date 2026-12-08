@@ -1,6 +1,7 @@
 import 'dart:async';
 import 'dart:math' as math;
 
+import 'package:flutter/gestures.dart';
 import 'package:material_ui/material_ui.dart';
 
 import '../models/couple_space_model.dart';
@@ -32,12 +33,30 @@ class PhotoPinNotesOverlay extends StatefulWidget {
     this.onPinModeChanged,
     this.topHintInset = 0,
     this.bottomInset = 0,
+    this.topOverlayReserve = 0.0,
+    this.bottomOverlayReserve = 0.0,
     this.themeListenable,
     this.themeResolver,
     this.child,
   });
 
   static const int maxNoteLength = 20;
+
+  static final RegExp _unsafeNoteCharsPattern = RegExp(
+    r'[\r\n\u0000-\u001F\u007F-\u009F\u061C\u200B-\u200F\u2028\u2029\u202A-\u202E\u2066-\u2069\uFEFF]',
+  );
+
+  /// 净化角落批注文本：剥离换行、C0/C1/DEL、Unicode Bidi 控制符（\u202A-\u202E,
+  /// \u2066-\u2069, \u200E-\u200F, \u061C）与零宽字符（\u200B-\u200D, \uFEFF），
+  /// 并按字素簇严格限长 [maxNoteLength]。
+  static String sanitizeNoteText(String raw) {
+    if (raw.isEmpty) return '';
+    final String cleaned = raw.replaceAll(_unsafeNoteCharsPattern, '').trim();
+    if (cleaned.isEmpty) return '';
+    final Characters chars = cleaned.characters;
+    if (chars.length <= maxNoteLength) return cleaned;
+    return chars.take(maxNoteLength).toString().trimRight();
+  }
 
   final CoupleSpaceStore store;
   final AdaptivePhotoTheme theme;
@@ -60,6 +79,11 @@ class PhotoPinNotesOverlay extends StatefulWidget {
   /// 无右下浮动开关时，激活态顶部单行轻提示的顶部偏移。
   final double topHintInset;
   final double bottomInset;
+
+  /// 顶部/底部浮层保留区高度（用于钳制批注展开气泡，防止钻入顶栏或底栏）。
+  /// 默认 0.0，未传时按安全区与提示条自动推算合理保留区。
+  final double topOverlayReserve;
+  final double bottomOverlayReserve;
   final Listenable? themeListenable;
   final AdaptivePhotoTheme Function()? themeResolver;
   final Widget? child;
@@ -86,7 +110,56 @@ class _PhotoPinNotesOverlayState extends State<PhotoPinNotesOverlay> {
   bool _pinModeActive = false;
   bool _editorOpen = false;
 
+  CoupleSpaceStore? _cachedStore;
+  String _cachedPhotoId = '';
+  int _cachedStateRevision = -1;
+  int _cachedNotesDigest = 0;
+  List<PhotoPinNote> _cachedNotes = const <PhotoPinNote>[];
+
   bool get _effectivePinModeActive => widget.pinModeActive ?? _pinModeActive;
+
+  int _computeNotesDigest(List<PhotoPinNote> notes) {
+    if (notes.isEmpty) return 0;
+    return Object.hashAll(
+      notes.map(
+        (n) => Object.hash(
+          n.noteId,
+          n.photoId,
+          n.authorMemberId,
+          n.clampedX,
+          n.clampedY,
+          n.text,
+          n.colorTag,
+          n.updatedAtMs,
+        ),
+      ),
+    );
+  }
+
+  List<PhotoPinNote> _resolveCachedPinNotes() {
+    final int revision = widget.store.mergeEngine.stateRevision;
+    if (identical(_cachedStore, widget.store) &&
+        _cachedPhotoId == widget.photoId &&
+        _cachedStateRevision == revision) {
+      return _cachedNotes;
+    }
+    final List<PhotoPinNote> nextNotes = widget.store.mergeEngine
+        .pinNotesForPhoto(widget.photoId);
+    final int nextDigest = _computeNotesDigest(nextNotes);
+    final bool sameList =
+        identical(_cachedStore, widget.store) &&
+        _cachedPhotoId == widget.photoId &&
+        nextNotes.length == _cachedNotes.length &&
+        nextDigest == _cachedNotesDigest;
+    _cachedStore = widget.store;
+    _cachedPhotoId = widget.photoId;
+    _cachedStateRevision = revision;
+    if (!sameList) {
+      _cachedNotesDigest = nextDigest;
+      _cachedNotes = nextNotes;
+    }
+    return _cachedNotes;
+  }
 
   void _setPinModeActive(bool next) {
     if (_effectivePinModeActive == next) return;
@@ -236,15 +309,16 @@ class _PhotoPinNotesOverlayState extends State<PhotoPinNotesOverlay> {
 
   @override
   Widget build(BuildContext context) {
-    // 纯净赏图态：100% 隐藏，绝不渲染微光点或气泡，也不拦截手势。
-    if (!widget.isChromeVisible) {
-      return widget.child ?? const SizedBox.shrink();
-    }
-
+    final EdgeInsets mediaPadding = MediaQuery.paddingOf(context);
+    // 保持稳定树拓扑（始终为 AnimatedBuilder -> LayoutBuilder -> Stack -> child），
+    // 切换纯净赏图态（isChromeVisible）绝不引起底层 widget.child 重建。
     return AnimatedBuilder(
       animation: widget.store,
-      builder: (context, _) {
-        final notes = widget.store.mergeEngine.pinNotesForPhoto(widget.photoId);
+      child: widget.child,
+      builder: (context, child) {
+        final List<PhotoPinNote> notes = widget.isChromeVisible
+            ? _resolveCachedPinNotes()
+            : const <PhotoPinNote>[];
 
         return LayoutBuilder(
           builder: (context, constraints) {
@@ -254,66 +328,100 @@ class _PhotoPinNotesOverlayState extends State<PhotoPinNotesOverlay> {
                 Rect.fromLTWH(0, 0, fullSize.width, fullSize.height);
 
             return Stack(
-              key: const Key('pin_notes_overlay_active'),
               fit: StackFit.expand,
               children: <Widget>[
-                if (widget.child != null) widget.child!,
-                if (!widget.requireExplicitPinMode &&
-                    widget.allowCreateByLongPress)
+                ?child,
+                if (widget.isChromeVisible)
                   Positioned.fill(
-                    child: GestureDetector(
-                      key: const Key('pin_notes_long_press_canvas'),
-                      behavior: HitTestBehavior.translucent,
-                      onLongPressStart: (details) =>
-                          _triggerPinAt(details.localPosition, contentRect),
-                      child: const SizedBox.expand(),
-                    ),
-                  ),
-                if (widget.requireExplicitPinMode && _effectivePinModeActive)
-                  Positioned.fill(
-                    child: GestureDetector(
-                      key: const Key('pin_notes_explicit_capture_canvas'),
-                      behavior: HitTestBehavior.opaque,
-                      onTapUp: (details) =>
-                          _triggerPinAt(details.localPosition, contentRect),
-                      onLongPressStart: (details) =>
-                          _triggerPinAt(details.localPosition, contentRect),
-                      child: const SizedBox.expand(),
-                    ),
-                  ),
-                for (final note in notes)
-                  ..._buildProjectedPinNote(note, contentRect, fullSize),
-                if (widget.requireExplicitPinMode &&
-                    widget.showFloatingTogglePill)
-                  Positioned(
-                    left: 14,
-                    right: 14,
-                    bottom: widget.bottomInset > 0 ? widget.bottomInset : 16,
-                    child: SafeArea(
-                      top: false,
-                      bottom: widget.bottomInset <= 0,
-                      child: Align(
-                        alignment: Alignment.bottomRight,
-                        child: _buildPinModeTogglePill(),
-                      ),
-                    ),
-                  )
-                else if (widget.requireExplicitPinMode &&
-                    !widget.showFloatingTogglePill &&
-                    _effectivePinModeActive)
-                  Positioned(
-                    top: widget.topHintInset,
-                    left: 14,
-                    right: 14,
-                    child: SafeArea(
-                      top: widget.topHintInset <= 0,
-                      bottom: false,
-                      child: Padding(
-                        padding: EdgeInsets.only(
-                          top: widget.topHintInset > 0 ? 4 : 8,
-                        ),
-                        child: Center(child: _buildActiveTopPinBanner()),
-                      ),
+                    key: const Key('pin_notes_overlay_active'),
+                    child: Stack(
+                      fit: StackFit.expand,
+                      children: <Widget>[
+                        if (!widget.requireExplicitPinMode &&
+                            widget.allowCreateByLongPress)
+                          Positioned.fill(
+                            child: GestureDetector(
+                              key: const Key('pin_notes_long_press_canvas'),
+                              behavior: HitTestBehavior.translucent,
+                              onLongPressStart: (details) => _triggerPinAt(
+                                details.localPosition,
+                                contentRect,
+                              ),
+                              child: const SizedBox.expand(),
+                            ),
+                          ),
+                        // 贴批注落点层采用 translucent + 仅即时单击，绝不锁死底层双指缩放与左右翻页。
+                        if (widget.requireExplicitPinMode &&
+                            _effectivePinModeActive)
+                          Positioned.fill(
+                            child: RawGestureDetector(
+                              key: const Key(
+                                'pin_notes_explicit_capture_canvas',
+                              ),
+                              behavior: HitTestBehavior.translucent,
+                              gestures: <Type, GestureRecognizerFactory>{
+                                _ImmediatePinTapGestureRecognizer:
+                                    GestureRecognizerFactoryWithHandlers<
+                                      _ImmediatePinTapGestureRecognizer
+                                    >(
+                                      _ImmediatePinTapGestureRecognizer.new,
+                                      (instance) {
+                                        instance.onTapUp = (details) =>
+                                            _triggerPinAt(
+                                              details.localPosition,
+                                              contentRect,
+                                            );
+                                      },
+                                    ),
+                              },
+                              child: const SizedBox.expand(),
+                            ),
+                          ),
+                        for (final note in notes)
+                          ..._buildProjectedPinNote(
+                            note,
+                            contentRect,
+                            fullSize,
+                            mediaPadding,
+                          ),
+                        if (widget.requireExplicitPinMode &&
+                            widget.showFloatingTogglePill)
+                          Positioned(
+                            left: 14,
+                            right: 14,
+                            bottom: widget.bottomInset > 0
+                                ? widget.bottomInset
+                                : 16,
+                            child: SafeArea(
+                              top: false,
+                              bottom: widget.bottomInset <= 0,
+                              child: Align(
+                                alignment: Alignment.bottomRight,
+                                child: _buildPinModeTogglePill(),
+                              ),
+                            ),
+                          )
+                        else if (widget.requireExplicitPinMode &&
+                            !widget.showFloatingTogglePill &&
+                            _effectivePinModeActive)
+                          Positioned(
+                            top: widget.topHintInset,
+                            left: 14,
+                            right: 14,
+                            child: SafeArea(
+                              top: widget.topHintInset <= 0,
+                              bottom: false,
+                              child: Padding(
+                                padding: EdgeInsets.only(
+                                  top: widget.topHintInset > 0 ? 1 : 5,
+                                ),
+                                child: Center(
+                                  child: _buildActiveTopPinBanner(),
+                                ),
+                              ),
+                            ),
+                          ),
+                      ],
                     ),
                   ),
               ],
@@ -325,78 +433,103 @@ class _PhotoPinNotesOverlayState extends State<PhotoPinNotesOverlay> {
   }
 
   Widget _buildActiveTopPinBanner() {
-    return GestureDetector(
-      behavior: HitTestBehavior.opaque,
-      onTap: () {},
-      child: Container(
-        key: const Key('pin_note_active_banner'),
-        constraints: const BoxConstraints(minHeight: 34),
-        padding: const EdgeInsets.fromLTRB(12, 3, 4, 3),
-        decoration: BoxDecoration(
-          color: widget.theme.cardSurfaceBg.withValues(
-            alpha: widget.theme.isLight ? 0.94 : 0.90,
-          ),
-          borderRadius: BorderRadius.circular(999),
-          border: Border.all(
-            color: widget.theme.accent.withValues(alpha: 0.45),
-            width: 0.7,
-          ),
-          boxShadow: widget.theme.opticalCardShadows(compact: true),
-        ),
-        child: Row(
-          mainAxisSize: MainAxisSize.min,
-          children: <Widget>[
-            Icon(
-              Icons.push_pin_rounded,
-              size: 14,
-              color: widget.theme.accent,
-            ),
-            const SizedBox(width: 6),
-            Flexible(
-              child: Text(
-                '轻点照片任意角落贴批注',
-                maxLines: 1,
-                overflow: TextOverflow.ellipsis,
-                style: ThemeTypography.editorialCaptionStyle(
-                  color: widget.theme.textPrimary,
-                  fontSize: 11.6,
-                  fontWeight: FontWeight.w500,
+    return Stack(
+      alignment: Alignment.center,
+      children: <Widget>[
+        Positioned(
+          left: 0,
+          right: 0,
+          child: GestureDetector(
+            behavior: HitTestBehavior.opaque,
+            onTap: () {},
+            child: Container(
+              key: const Key('pin_note_active_banner'),
+              height: 34,
+              decoration: BoxDecoration(
+                color: widget.theme.cardSurfaceBg.withValues(
+                  alpha: widget.theme.isLight ? 0.94 : 0.90,
                 ),
+                borderRadius: BorderRadius.circular(999),
+                border: Border.all(
+                  color: widget.theme.accent.withValues(alpha: 0.45),
+                  width: 0.7,
+                ),
+                boxShadow: widget.theme.opticalCardShadows(compact: true),
               ),
             ),
-            const SizedBox(width: 8),
-            Semantics(
-              button: true,
-              label: '退出贴批注模式',
-              child: SpringPressable(
-                key: const Key('pin_note_mode_toggle_btn'),
-                onTap: () {
-                  unawaited(HapticsService.instance.trigger(HapticCue.lightTap));
-                  _setPinModeActive(false);
-                },
-                borderRadius: 999,
-                child: Container(
-                  height: 26,
-                  padding: const EdgeInsets.symmetric(horizontal: 10),
-                  alignment: Alignment.center,
-                  decoration: BoxDecoration(
-                    color: widget.theme.controlActiveBg,
-                    borderRadius: BorderRadius.circular(999),
-                  ),
+          ),
+        ),
+        ConstrainedBox(
+          constraints: const BoxConstraints(minHeight: 40),
+          child: Padding(
+            padding: const EdgeInsets.only(left: 12, right: 2),
+            child: Row(
+              mainAxisSize: MainAxisSize.min,
+              crossAxisAlignment: CrossAxisAlignment.center,
+              children: <Widget>[
+                Icon(
+                  Icons.push_pin_rounded,
+                  size: 14,
+                  color: widget.theme.accent,
+                ),
+                const SizedBox(width: 6),
+                Flexible(
                   child: Text(
-                    '取消',
+                    '轻点照片任意角落贴批注',
+                    maxLines: 1,
+                    overflow: TextOverflow.ellipsis,
                     style: ThemeTypography.editorialCaptionStyle(
-                      color: widget.theme.controlActiveFg,
-                      fontSize: 11.2,
-                      fontWeight: FontWeight.w600,
+                      color: widget.theme.textPrimary,
+                      fontSize: 11.6,
+                      fontWeight: FontWeight.w500,
                     ),
                   ),
                 ),
-              ),
+                const SizedBox(width: 6),
+                Semantics(
+                  button: true,
+                  label: '退出贴批注模式',
+                  child: SpringPressable(
+                    key: const Key('pin_note_mode_toggle_btn'),
+                    onTap: () {
+                      unawaited(
+                        HapticsService.instance.trigger(HapticCue.lightTap),
+                      );
+                      _setPinModeActive(false);
+                    },
+                    borderRadius: 999,
+                    child: ConstrainedBox(
+                      constraints: const BoxConstraints(
+                        minWidth: 44,
+                        minHeight: 40,
+                      ),
+                      child: Center(
+                        child: Container(
+                          height: 26,
+                          padding: const EdgeInsets.symmetric(horizontal: 10),
+                          alignment: Alignment.center,
+                          decoration: BoxDecoration(
+                            color: widget.theme.controlActiveBg,
+                            borderRadius: BorderRadius.circular(999),
+                          ),
+                          child: Text(
+                            '取消',
+                            style: ThemeTypography.editorialCaptionStyle(
+                              color: widget.theme.controlActiveFg,
+                              fontSize: 11.2,
+                              fontWeight: FontWeight.w600,
+                            ),
+                          ),
+                        ),
+                      ),
+                    ),
+                  ),
+                ),
+              ],
             ),
-          ],
+          ),
         ),
-      ),
+      ],
     );
   }
 
@@ -505,6 +638,7 @@ class _PhotoPinNotesOverlayState extends State<PhotoPinNotesOverlay> {
     PhotoPinNote note,
     Rect contentRect,
     Size viewport,
+    EdgeInsets mediaPadding,
   ) {
     final pos = CoViewState.normalizedToScreen(
       nx: note.clampedX,
@@ -518,9 +652,7 @@ class _PhotoPinNotesOverlayState extends State<PhotoPinNotesOverlay> {
     final expanded = _isBubbleExpanded(note.noteId);
     final canDelete = note.authorMemberId == widget.store.myMemberId;
     final bool isDeleting = _deletingNoteIds.contains(note.noteId);
-    final clippedText = String.fromCharCodes(
-      note.text.runes.take(PhotoPinNotesOverlay.maxNoteLength),
-    );
+    final clippedText = PhotoPinNotesOverlay.sanitizeNoteText(note.text);
 
     final dotX = pos.x.clamp(22.0, math.max(22.0, viewport.width - 22.0));
     final dotY = pos.y.clamp(22.0, math.max(22.0, viewport.height - 22.0));
@@ -533,10 +665,34 @@ class _PhotoPinNotesOverlayState extends State<PhotoPinNotesOverlay> {
       12.0,
       math.max(12.0, viewport.width - bubbleMaxWidth - 12.0),
     );
-    final bool placeAbove = dotY > 78.0;
-    final double bubbleTop = placeAbove
-        ? math.max(10.0, dotY - 58.0)
-        : math.min(math.max(10.0, viewport.height - 62.0), dotY + 20.0);
+    final double defaultTopReserve = widget.topHintInset > 0
+        ? widget.topHintInset +
+              ((widget.requireExplicitPinMode &&
+                      !widget.showFloatingTogglePill &&
+                      _effectivePinModeActive)
+                  ? 44.0
+                  : 0.0)
+        : mediaPadding.top;
+    final double safeTopReserve = widget.topOverlayReserve > 0
+        ? widget.topOverlayReserve
+        : defaultTopReserve;
+    final double defaultBottomReserve = widget.bottomInset > 0
+        ? widget.bottomInset
+        : mediaPadding.bottom;
+    final double safeBottomReserve = widget.bottomOverlayReserve > 0
+        ? widget.bottomOverlayReserve
+        : defaultBottomReserve;
+    const double bubbleH = 62.0;
+    final double minBubbleTop = safeTopReserve + 8.0;
+    final double maxBubbleTop = math.max(
+      minBubbleTop,
+      viewport.height - safeBottomReserve - bubbleH - 8.0,
+    );
+    final double aboveTop = dotY - bubbleH - 10.0;
+    final double belowTop = dotY + 20.0;
+    final double rawBubbleTop =
+        aboveTop >= minBubbleTop ? aboveTop : belowTop;
+    final double bubbleTop = rawBubbleTop.clamp(minBubbleTop, maxBubbleTop);
 
     return <Widget>[
       Positioned(
@@ -688,6 +844,16 @@ class _PhotoPinNotesOverlayState extends State<PhotoPinNotesOverlay> {
   }
 }
 
+class _ImmediatePinTapGestureRecognizer extends TapGestureRecognizer {
+  @override
+  void handlePrimaryPointer(PointerEvent event) {
+    super.handlePrimaryPointer(event);
+    if (event is PointerUpEvent && state == GestureRecognizerState.possible) {
+      resolve(GestureDisposition.accepted);
+    }
+  }
+}
+
 class _PinNoteEditorSheetBody extends StatefulWidget {
   const _PinNoteEditorSheetBody({
     required this.store,
@@ -733,8 +899,8 @@ class _PinNoteEditorSheetBodyState extends State<_PinNoteEditorSheetBody> {
 
   Future<void> _submit(AdaptivePhotoTheme activeTheme) async {
     if (_submitting) return;
-    final trimmed = _textCtrl.text.trim();
-    if (trimmed.isEmpty) {
+    final clipped = PhotoPinNotesOverlay.sanitizeNoteText(_textCtrl.text);
+    if (clipped.isEmpty) {
       GlassToast.show(
         context,
         '请先写一句简短的微光批注',
@@ -744,9 +910,6 @@ class _PinNoteEditorSheetBodyState extends State<_PinNoteEditorSheetBody> {
       return;
     }
     setState(() => _submitting = true);
-    final clipped = String.fromCharCodes(
-      trimmed.runes.take(PhotoPinNotesOverlay.maxNoteLength),
-    );
     _noteIdSeq += 1;
     final noteId =
         'pin_${DateTime.now().millisecondsSinceEpoch}_${_noteIdSeq}_${(widget.nx * 100).round()}';
@@ -791,7 +954,9 @@ class _PinNoteEditorSheetBodyState extends State<_PinNoteEditorSheetBody> {
   Widget build(BuildContext context) {
     final activeTheme = GalleryModalSheetScope.themeOf(context) ?? widget.theme;
     final glowOptions = widget.glowOptionsBuilder(activeTheme);
-    final currentLen = _textCtrl.text.runes.length;
+    final currentLen = PhotoPinNotesOverlay.sanitizeNoteText(
+      _textCtrl.text,
+    ).characters.length;
     return SingleChildScrollView(
       child: KeyboardAwareSheetWrapper(
         theme: activeTheme,

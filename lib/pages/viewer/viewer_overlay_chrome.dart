@@ -49,13 +49,15 @@ class ViewerTopOverlayBar extends StatelessWidget {
       child: AnimatedOpacity(
         key: const Key('viewer_top_overlay_bar'),
         opacity: visible ? 1.0 : 0.0,
-        duration: const Duration(milliseconds: 180),
+        duration: reduceMotion
+            ? Duration.zero
+            : const Duration(milliseconds: 180),
         child: SafeArea(
           bottom: false,
           child: Padding(
-            padding: const EdgeInsets.fromLTRB(14, 9, 14, 9),
-            child: SizedBox(
-              height: 36,
+            padding: const EdgeInsets.fromLTRB(10, 5, 10, 5),
+            child: ConstrainedBox(
+              constraints: const BoxConstraints(minHeight: 44),
               child: Row(
                 crossAxisAlignment: CrossAxisAlignment.center,
                 children: <Widget>[
@@ -69,20 +71,28 @@ class ViewerTopOverlayBar extends StatelessWidget {
                         onTap: onBackTap,
                         borderRadius: 999,
                         rippleColor: theme.accent,
-                        child: LiquidGlassContainer(
-                          borderRadius: 999,
-                          blurSigma: 0,
-                          enableBlur: false,
-                          fillColor: theme.glassFillElevated,
-                          theme: theme,
-                          child: SizedBox(
-                            width: 36,
-                            height: 36,
-                            child: Center(
-                              child: Icon(
-                                Icons.arrow_back_ios_new_rounded,
-                                size: 17,
-                                color: theme.textPrimary,
+                        child: ConstrainedBox(
+                          constraints: const BoxConstraints(
+                            minWidth: 44,
+                            minHeight: 44,
+                          ),
+                          child: Center(
+                            child: LiquidGlassContainer(
+                              borderRadius: 999,
+                              blurSigma: 0,
+                              enableBlur: false,
+                              fillColor: theme.glassFillElevated,
+                              theme: theme,
+                              child: SizedBox(
+                                width: 36,
+                                height: 36,
+                                child: Center(
+                                  child: Icon(
+                                    Icons.arrow_back_ios_new_rounded,
+                                    size: 17,
+                                    color: theme.textPrimary,
+                                  ),
+                                ),
                               ),
                             ),
                           ),
@@ -91,7 +101,7 @@ class ViewerTopOverlayBar extends StatelessWidget {
                     ),
                   ),
                   if (!isFlipped) ...<Widget>[
-                    const SizedBox(width: 8),
+                    const SizedBox(width: 6),
                     Expanded(
                       child: Align(
                         alignment: Alignment.centerRight,
@@ -125,32 +135,40 @@ class ViewerTopOverlayBar extends StatelessWidget {
                                 ),
                               ),
                               if (onDarkroomInfoTap != null) ...<Widget>[
-                                const SizedBox(width: 6),
-                                SpringPressable(
-                                  key: const Key('viewer_darkroom_info_btn'),
-                                  onTap: onDarkroomInfoTap,
-                                  borderRadius: 999,
-                                  rippleColor: theme.accent,
-                                  child: Semantics(
-                                    button: true,
-                                    excludeSemantics: true,
-                                    label: '查看照片暗房参数与色票',
-                                    child: Tooltip(
-                                      message: '暗房参数',
-                                      child: LiquidGlassContainer(
-                                        borderRadius: 999,
-                                        blurSigma: 0,
-                                        enableBlur: false,
-                                        fillColor: theme.glassFillElevated,
-                                        theme: theme,
-                                        child: SizedBox(
-                                          width: 36,
-                                          height: 36,
-                                          child: Center(
-                                            child: Icon(
-                                              Icons.info_outline_rounded,
-                                              size: 17.5,
-                                              color: theme.textPrimary,
+                                const SizedBox(width: 4),
+                                Semantics(
+                                  button: true,
+                                  excludeSemantics: true,
+                                  label: '查看照片暗房参数与色票',
+                                  child: Tooltip(
+                                    message: '暗房参数',
+                                    child: SpringPressable(
+                                      key: const Key('viewer_darkroom_info_btn'),
+                                      onTap: onDarkroomInfoTap,
+                                      borderRadius: 999,
+                                      rippleColor: theme.accent,
+                                      child: ConstrainedBox(
+                                        constraints: const BoxConstraints(
+                                          minWidth: 44,
+                                          minHeight: 44,
+                                        ),
+                                        child: Center(
+                                          child: LiquidGlassContainer(
+                                            borderRadius: 999,
+                                            blurSigma: 0,
+                                            enableBlur: false,
+                                            fillColor: theme.glassFillElevated,
+                                            theme: theme,
+                                            child: SizedBox(
+                                              width: 36,
+                                              height: 36,
+                                              child: Center(
+                                                child: Icon(
+                                                  Icons.info_outline_rounded,
+                                                  size: 17.5,
+                                                  color: theme.textPrimary,
+                                                ),
+                                              ),
                                             ),
                                           ),
                                         ),
@@ -160,89 +178,124 @@ class ViewerTopOverlayBar extends StatelessWidget {
                                 ),
                               ],
                               for (final action in extraTrailingActions) ...<Widget>[
-                                const SizedBox(width: 6),
+                                const SizedBox(width: 4),
                                 action,
                               ],
-                              const SizedBox(width: 6),
-                              SpringPressable(
-                                onTap: onMoreTap,
-                                borderRadius: 999,
-                                rippleColor: theme.accent,
-                                child: Semantics(
-                                  button: true,
-                                  excludeSemantics: true,
-                                  label: isMoreMenuOpen ? '关闭更多操作' : '更多操作',
-                                  child: Tooltip(
-                                    message: isMoreMenuOpen ? '关闭更多操作' : '更多操作',
-                                    child: LiquidGlassContainer(
-                                      key: moreButtonKey,
-                                      borderRadius: 999,
-                                      blurSigma: 0,
-                                      enableBlur: false,
-                                      fillColor: isMoreMenuOpen
-                                          ? (theme.isLight
-                                                ? theme.paperFrameBg
-                                                : theme.glassFillElevated)
-                                          : theme.glassFillElevated,
-                                      theme: theme,
-                                      child: SizedBox(
-                                        width: 36,
-                                        height: 36,
-                                        child: Center(
-                                          child: AnimatedSwitcher(
-                                            duration: reduceMotion
-                                                ? Duration.zero
-                                                : const Duration(
-                                                    milliseconds: 220,
-                                                  ),
-                                            switchInCurve: Curves.easeOutCubic,
-                                            switchOutCurve: Curves.easeInCubic,
-                                            transitionBuilder:
-                                                (child, animation) {
-                                                  if (reduceMotion) {
-                                                    return child;
-                                                  }
-                                                  final bool isCloseChild =
-                                                      child.key ==
-                                                      const ValueKey<String>(
-                                                        'viewer_more_icon_close',
-                                                      );
-                                                  return FadeTransition(
-                                                    opacity: animation,
-                                                    child: RotationTransition(
-                                                      turns: Tween<double>(
-                                                        begin: isCloseChild
-                                                            ? -0.25
-                                                            : 0.25,
-                                                        end: 0.0,
-                                                      ).animate(animation),
-                                                      child: ScaleTransition(
-                                                        scale: Tween<double>(
-                                                          begin: 0.72,
-                                                          end: 1.0,
-                                                        ).animate(animation),
-                                                        child: child,
+                              const SizedBox(width: 4),
+                              Semantics(
+                                button: true,
+                                excludeSemantics: true,
+                                label: isMoreMenuOpen ? '关闭更多操作' : '更多操作',
+                                child: Tooltip(
+                                  message: isMoreMenuOpen ? '关闭更多操作' : '更多操作',
+                                  child: SpringPressable(
+                                    onTap: onMoreTap,
+                                    borderRadius: 999,
+                                    rippleColor: theme.accent,
+                                    child: ConstrainedBox(
+                                      constraints: const BoxConstraints(
+                                        minWidth: 44,
+                                        minHeight: 44,
+                                      ),
+                                      child: Center(
+                                        child: LiquidGlassContainer(
+                                          key: moreButtonKey,
+                                          borderRadius: 999,
+                                          blurSigma: 0,
+                                          enableBlur: false,
+                                          fillColor: isMoreMenuOpen
+                                              ? (theme.isLight
+                                                    ? theme.paperFrameBg
+                                                    : theme.glassFillElevated)
+                                              : theme.glassFillElevated,
+                                          theme: theme,
+                                          child: SizedBox(
+                                            width: 36,
+                                            height: 36,
+                                            child: Center(
+                                              child: AnimatedSwitcher(
+                                                duration: reduceMotion
+                                                    ? Duration.zero
+                                                    : const Duration(
+                                                        milliseconds: 220,
                                                       ),
-                                                    ),
-                                                  );
-                                                },
-                                            child: isMoreMenuOpen
-                                                ? Icon(
-                                                    Icons.close_rounded,
-                                                    key: const ValueKey<String>(
-                                                      'viewer_more_icon_close',
-                                                    ),
-                                                    size: 18.0,
-                                                    color: theme.textPrimary,
-                                                  )
-                                                : Icon(
-                                                    Icons.more_horiz_rounded,
-                                                    key: const ValueKey<String>(
-                                                      'viewer_more_icon_more',
-                                                    ),
-                                                    size: 18.5,
-                                                    color: theme.textPrimary,
-                                                  ),
+                                                switchInCurve:
+                                                    Curves.easeOutCubic,
+                                                switchOutCurve:
+                                                    Curves.easeInCubic,
+                                                transitionBuilder:
+                                                    (child, animation) {
+                                                      if (reduceMotion) {
+                                                        return child;
+                                                      }
+                                                      final bool isCloseChild =
+                                                          child.key ==
+                                                          const ValueKey<
+                                                            String
+                                                          >(
+                                                            'viewer_more_icon_close',
+                                                          );
+                                                      return FadeTransition(
+                                                        opacity: animation,
+                                                        child:
+                                                            RotationTransition(
+                                                              turns:
+                                                                  Tween<double>(
+                                                                    begin:
+                                                                        isCloseChild
+                                                                        ? -0.25
+                                                                        : 0.25,
+                                                                    end: 0.0,
+                                                                  ).animate(
+                                                                    animation,
+                                                                  ),
+                                                              child:
+                                                                  ScaleTransition(
+                                                                    scale:
+                                                                        Tween<
+                                                                          double
+                                                                        >(
+                                                                          begin:
+                                                                              0.72,
+                                                                          end:
+                                                                              1.0,
+                                                                        ).animate(
+                                                                          animation,
+                                                                        ),
+                                                                    child:
+                                                                        child,
+                                                                  ),
+                                                            ),
+                                                      );
+                                                    },
+                                                child: isMoreMenuOpen
+                                                    ? Icon(
+                                                        Icons.close_rounded,
+                                                        key:
+                                                            const ValueKey<
+                                                              String
+                                                            >(
+                                                              'viewer_more_icon_close',
+                                                            ),
+                                                        size: 18.0,
+                                                        color:
+                                                            theme.textPrimary,
+                                                      )
+                                                    : Icon(
+                                                        Icons
+                                                            .more_horiz_rounded,
+                                                        key:
+                                                            const ValueKey<
+                                                              String
+                                                            >(
+                                                              'viewer_more_icon_more',
+                                                            ),
+                                                        size: 18.5,
+                                                        color:
+                                                            theme.textPrimary,
+                                                      ),
+                                              ),
+                                            ),
                                           ),
                                         ),
                                       ),
@@ -309,6 +362,8 @@ class ViewerBottomOverlayBar extends StatelessWidget {
   /// 手机矮横屏紧凑单行模式（隐藏副标题与上滑翻面底缘，保持 >70% 照片净空）。
   final bool compactLandscape;
 
+  static void _absorbOverlayTap() {}
+
   @override
   Widget build(BuildContext context) {
     final String primaryLine = <String>[
@@ -320,13 +375,16 @@ class ViewerBottomOverlayBar extends StatelessWidget {
       if (photo.weatherTag.trim().isNotEmpty) photo.weatherTag.trim(),
     ].join(' · ');
     final bool renderFlipEdge = showFlipHint && !compactLandscape;
+    final bool reduceMotion = AppMotion.reduceMotionOf(context);
 
     return IgnorePointer(
       ignoring: !visible,
       child: AnimatedOpacity(
         key: const Key('viewer_bottom_overlay_bar'),
         opacity: visible ? 1.0 : 0.0,
-        duration: const Duration(milliseconds: 180),
+        duration: reduceMotion
+            ? Duration.zero
+            : const Duration(milliseconds: 180),
         child: SafeArea(
           top: false,
           child: Padding(
@@ -335,7 +393,7 @@ class ViewerBottomOverlayBar extends StatelessWidget {
                 : const EdgeInsets.fromLTRB(16, 4, 16, 8),
             child: GestureDetector(
               behavior: HitTestBehavior.opaque,
-              onTap: () {},
+              onTap: _absorbOverlayTap,
               child: LiquidGlassContainer(
                 theme: theme,
                 borderRadius: compactLandscape ? 16 : 20,
@@ -883,12 +941,14 @@ class ViewerPureCornerBeacon extends StatefulWidget {
 }
 
 class _ViewerPureCornerBeaconState extends State<ViewerPureCornerBeacon>
-    with SingleTickerProviderStateMixin {
+    with SingleTickerProviderStateMixin, WidgetsBindingObserver {
   late final AnimationController _breathCtrl;
+  bool _appForeground = true;
 
   @override
   void initState() {
     super.initState();
+    WidgetsBinding.instance.addObserver(this);
     _breathCtrl = AnimationController(
       vsync: this,
       duration: const Duration(milliseconds: 1800),
@@ -907,10 +967,23 @@ class _ViewerPureCornerBeaconState extends State<ViewerPureCornerBeacon>
     _syncBreath();
   }
 
+  @override
+  void didChangeAppLifecycleState(AppLifecycleState state) {
+    final bool nextForeground = state == AppLifecycleState.resumed;
+    if (nextForeground == _appForeground) return;
+    _appForeground = nextForeground;
+    _syncBreath();
+  }
+
   void _syncBreath() {
+    if (!mounted) return;
     final reduceMotion = AppMotion.reduceMotionOf(context);
+    final tickerEnabled = TickerMode.valuesOf(context).enabled;
     final bool shouldBreath =
-        !reduceMotion && !(widget.isActive && widget.showMiniBarsWhenActive);
+        _appForeground &&
+        tickerEnabled &&
+        !reduceMotion &&
+        !(widget.isActive && widget.showMiniBarsWhenActive);
     if (shouldBreath) {
       if (!_breathCtrl.isAnimating) {
         _breathCtrl.repeat(reverse: true);
@@ -923,6 +996,7 @@ class _ViewerPureCornerBeaconState extends State<ViewerPureCornerBeacon>
 
   @override
   void dispose() {
+    WidgetsBinding.instance.removeObserver(this);
     _breathCtrl.dispose();
     super.dispose();
   }

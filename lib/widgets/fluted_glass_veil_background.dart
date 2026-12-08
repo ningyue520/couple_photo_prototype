@@ -2,6 +2,8 @@ import 'dart:async';
 import 'dart:math' as math;
 import 'dart:ui' as ui;
 
+import 'package:flutter/foundation.dart' show kReleaseMode;
+import 'package:flutter/scheduler.dart';
 import 'package:material_ui/material_ui.dart';
 
 import '../theme/app_motion.dart';
@@ -56,85 +58,27 @@ class FlutedGlassVeilPalette {
 
   bool get isLight => lightFactor >= 0.5;
 
+  /// 从 `GalleryThemePack` 收口色板令牌构建 [FlutedGlassVeilPalette]。
+  factory FlutedGlassVeilPalette.fromTokens(GalleryFlutedVeilColors tokens) {
+    return FlutedGlassVeilPalette(
+      baseColor: tokens.baseColor,
+      amberGlow: tokens.amberGlow,
+      seaSaltMist: tokens.seaSaltMist,
+      grooveInk: tokens.grooveInk,
+      specularColor: tokens.specularColor,
+      lightFactor: tokens.lightFactor,
+    );
+  }
+
   /// 为指定 [GalleryThemeId] 解析精心调校的低饱和长虹锁幕色板（保障前景主次文字 WCAG AA 可读性）。
-  factory FlutedGlassVeilPalette.forThemeId(GalleryThemeId id) => switch (id) {
-    // 晨光奶白：高明度暖白晨雾 + 温润浅暖琥珀 + 轻冷海盐雾气
-    GalleryThemeId.warmPaper => const FlutedGlassVeilPalette(
-      baseColor: Color(0xFFF6F3ED),
-      amberGlow: Color(0xFFDFCCB7),
-      seaSaltMist: Color(0xFFD4DFE7),
-      grooveInk: Color(0xFFAAA096),
-      specularColor: Color(0xFFFFFFFF),
-      lightFactor: 1.0,
-    ),
-    // 海盐云白：冰雾清透长虹玻璃 + 柔和海盐蓝灰 + 晨光暖琥珀
-    GalleryThemeId.seaSalt => const FlutedGlassVeilPalette(
-      baseColor: Color(0xFFF0F4F7),
-      amberGlow: Color(0xFFE3D5C3),
-      seaSaltMist: Color(0xFFD0DCE5),
-      grooveInk: Color(0xFF93A3B0),
-      specularColor: Color(0xFFFFFFFF),
-      lightFactor: 1.0,
-    ),
-    // 青瓷浅雾：浅竹清透雾底 + 清润青瓷海盐 + 轻茶暖琥珀
-    GalleryThemeId.teaHerb => const FlutedGlassVeilPalette(
-      baseColor: Color(0xFFF1F4EF),
-      amberGlow: Color(0xFFE2D4BE),
-      seaSaltMist: Color(0xFFD1E0DA),
-      grooveInk: Color(0xFF96A59A),
-      specularColor: Color(0xFFFFFFFF),
-      lightFactor: 1.0,
-    ),
-    // 月光冷灰：美术馆极简冷灰长虹隔断 + 柔和海盐冷雾 + 暖米琥珀
-    GalleryThemeId.porcelain => const FlutedGlassVeilPalette(
-      baseColor: Color(0xFFF1F2F4),
-      amberGlow: Color(0xFFE2D6CA),
-      seaSaltMist: Color(0xFFD3DBE6),
-      grooveInk: Color(0xFF989BA5),
-      specularColor: Color(0xFFFFFFFF),
-      lightFactor: 1.0,
-    ),
-    // 静夜暖炭：深暖炭静谧暗室基底 + 温润焦糖暖琥珀 + 沉静海盐蓝灰雾气
-    GalleryThemeId.eveningCinema => const FlutedGlassVeilPalette(
-      baseColor: Color(0xFF171514),
-      amberGlow: Color(0xFF8F6540),
-      seaSaltMist: Color(0xFF4F606E),
-      grooveInk: Color(0xFF0C0B0A),
-      specularColor: Color(0xFFEDE6DC),
-      lightFactor: 0.0,
-    ),
-    // 石墨深灰：中性暗房哑灰基底 + 冷润海盐蓝灰 + 温润暖灰琥珀
-    GalleryThemeId.graphiteSlate => const FlutedGlassVeilPalette(
-      baseColor: Color(0xFF151618),
-      amberGlow: Color(0xFF7A634E),
-      seaSaltMist: Color(0xFF4A5A6A),
-      grooveInk: Color(0xFF0A0B0D),
-      specularColor: Color(0xFFE8EBF2),
-      lightFactor: 0.0,
-    ),
-  };
+  factory FlutedGlassVeilPalette.forThemeId(GalleryThemeId id) =>
+      FlutedGlassVeilPalette.fromTokens(
+        GalleryThemePack.of(id).flutedVeilColors,
+      );
 
   /// 从 [AdaptivePhotoTheme] 解析当前长虹毛玻璃色板，兼容 6 套主题与明暗连续插值中间态。
-  factory FlutedGlassVeilPalette.fromTheme(AdaptivePhotoTheme theme) {
-    final GalleryThemePack pack = theme.pack;
-    final double lf = theme.lightFactor.isFinite
-        ? theme.lightFactor.clamp(0.0, 1.0)
-        : (theme.isLight ? 1.0 : 0.0);
-
-    // 常规整套主题（非跨明暗中间态）直接命中该套主题专属精细色板
-    if ((lf >= 0.999 && !pack.isDark) || (lf <= 0.001 && pack.isDark)) {
-      return FlutedGlassVeilPalette.forThemeId(pack.id);
-    }
-
-    // 跨明暗连续过渡中平滑插值，彻底避免 0.5 处跳色闪烁
-    final FlutedGlassVeilPalette lightPalette = !pack.isDark
-        ? FlutedGlassVeilPalette.forThemeId(pack.id)
-        : FlutedGlassVeilPalette.forThemeId(GalleryThemeId.warmPaper);
-    final FlutedGlassVeilPalette darkPalette = pack.isDark
-        ? FlutedGlassVeilPalette.forThemeId(pack.id)
-        : FlutedGlassVeilPalette.forThemeId(GalleryThemeId.eveningCinema);
-    return FlutedGlassVeilPalette.lerp(darkPalette, lightPalette, lf);
-  }
+  factory FlutedGlassVeilPalette.fromTheme(AdaptivePhotoTheme theme) =>
+      FlutedGlassVeilPalette.fromTokens(theme.flutedVeilColors);
 
   static FlutedGlassVeilPalette lerp(
     FlutedGlassVeilPalette a,
@@ -218,6 +162,7 @@ class FlutedGlassVeilBackground extends StatefulWidget {
   @visibleForTesting
   static void resetShaderCacheForTesting() {
     _FlutedGlassVeilBackgroundState._cachedProgram = null;
+    _FlutedGlassVeilBackgroundState._inFlightLoad = null;
     _FlutedGlassVeilBackgroundState._globalLoadFailed = false;
   }
 
@@ -261,12 +206,29 @@ class FlutedGlassVeilBackground extends StatefulWidget {
 class _FlutedGlassVeilBackgroundState extends State<FlutedGlassVeilBackground>
     with TickerProviderStateMixin, WidgetsBindingObserver {
   static ui.FragmentProgram? _cachedProgram;
+  static Future<ui.FragmentProgram>? _inFlightLoad;
   static bool _globalLoadFailed = false;
 
-  late final AnimationController _flowController;
+  /// 18 秒极慢底晕节流步进（~25fps / 40ms），相比 120Hz 满帧可降 GPU 负载 ~79%，视觉零差异。
+  static const int _flowThrottleStepMs = 40;
+
+  /// 缓存测试 Binding 探测结果：Release 模式常量短路为 `false`（100% 免疫 `-Pobfuscate` 且零热路径分配）。
+  static final bool _isFlutterTestBinding = kReleaseMode
+      ? false
+      : WidgetsBinding.instance.runtimeType.toString().contains(
+          'TestWidgetsFlutterBinding',
+        );
+
+  late final Ticker _flowTicker;
   late final AnimationController _veilOpacityController;
+  final ValueNotifier<double> _flowPhaseNotifier = ValueNotifier<double>(0.0);
   final ValueNotifier<int> _paintSyncNotifier = ValueNotifier<int>(0);
   late final Listenable _paintRepaint;
+  final Paint _reusablePaint = Paint();
+
+  Duration? _lastTickElapsed;
+  double _accumulatedFlowMs = 0.0;
+  double _sinceLastRepaintMs = 0.0;
 
   ui.FragmentShader? _shader;
   bool _shaderFailed = false;
@@ -277,12 +239,6 @@ class _FlutedGlassVeilBackgroundState extends State<FlutedGlassVeilBackground>
   late FlutedGlassVeilPalette _palette;
   FlutedGlassVeilRenderMode? _lastReportedMode;
   bool? _lastReportedFlowRunning;
-
-  /// 是否运行于 `flutter_test` 渲染器环境（真机 `WidgetsFlutterBinding` 返回 `false`）。
-  static bool _isFlutterTestBinding() {
-    final String bindingType = WidgetsBinding.instance.runtimeType.toString();
-    return bindingType.contains('TestWidgetsFlutterBinding');
-  }
 
   /// 是否强制走静态长虹竖纹降级：
   /// - 显式传入 [widget.forceFallbackForTest] 时严格以调用方为准；
@@ -296,7 +252,7 @@ class _FlutedGlassVeilBackgroundState extends State<FlutedGlassVeilBackground>
     if (widget.shaderProgramLoader != null) {
       return false;
     }
-    return _isFlutterTestBinding();
+    return _isFlutterTestBinding;
   }
 
   bool get _usesGlobalCache =>
@@ -308,10 +264,7 @@ class _FlutedGlassVeilBackgroundState extends State<FlutedGlassVeilBackground>
     WidgetsBinding.instance.addObserver(this);
     _palette = FlutedGlassVeilPalette.fromTheme(widget.theme);
 
-    _flowController = AnimationController(
-      vsync: this,
-      duration: FlutedGlassVeilBackground.defaultFlowCycleDuration,
-    );
+    _flowTicker = createTicker(_onFlowTick);
     _veilOpacityController = AnimationController(
       vsync: this,
       duration: widget.fadeOutDuration,
@@ -319,7 +272,7 @@ class _FlutedGlassVeilBackgroundState extends State<FlutedGlassVeilBackground>
     )..addStatusListener(_onVeilOpacityStatus);
 
     _paintRepaint = Listenable.merge(<Listenable>[
-      _flowController,
+      _flowPhaseNotifier,
       _veilOpacityController,
       _paintSyncNotifier,
     ]);
@@ -340,6 +293,33 @@ class _FlutedGlassVeilBackgroundState extends State<FlutedGlassVeilBackground>
       } else {
         unawaited(_loadShader());
       }
+    }
+  }
+
+  void _onFlowTick(Duration elapsed) {
+    if (_disposed) {
+      return;
+    }
+    final Duration? prev = _lastTickElapsed;
+    _lastTickElapsed = elapsed;
+    if (prev == null) {
+      return;
+    }
+    final double deltaMs =
+        (elapsed - prev).inMicroseconds / Duration.microsecondsPerMillisecond;
+    if (deltaMs <= 0.0 || !deltaMs.isFinite) {
+      return;
+    }
+    final double clampedDeltaMs = deltaMs.clamp(0.0, 250.0);
+    final double cycleMs = FlutedGlassVeilBackground
+        .defaultFlowCycleDuration
+        .inMilliseconds
+        .toDouble();
+    _accumulatedFlowMs = (_accumulatedFlowMs + clampedDeltaMs) % cycleMs;
+    _sinceLastRepaintMs += clampedDeltaMs;
+    if (_sinceLastRepaintMs >= _flowThrottleStepMs) {
+      _sinceLastRepaintMs = 0.0;
+      _flowPhaseNotifier.value = (_accumulatedFlowMs / cycleMs) * math.pi * 2.0;
     }
   }
 
@@ -374,16 +354,20 @@ class _FlutedGlassVeilBackgroundState extends State<FlutedGlassVeilBackground>
       final ui.FragmentProgram program;
       if (_usesGlobalCache && _cachedProgram != null) {
         program = _cachedProgram!;
+      } else if (_usesGlobalCache) {
+        final Future<ui.FragmentProgram> inFlight = _inFlightLoad ??=
+            ui.FragmentProgram.fromAsset(
+              FlutedGlassVeilBackground.shaderAssetPath,
+            ).whenComplete(() {
+              _inFlightLoad = null;
+            });
+        final ui.FragmentProgram loaded = await inFlight;
+        _cachedProgram = loaded;
+        program = loaded;
       } else {
         final FlutedGlassProgramLoader loader =
             widget.shaderProgramLoader ?? ui.FragmentProgram.fromAsset;
-        final ui.FragmentProgram loaded = await loader(
-          FlutedGlassVeilBackground.shaderAssetPath,
-        );
-        if (_usesGlobalCache) {
-          _cachedProgram = loaded;
-        }
-        program = loaded;
+        program = await loader(FlutedGlassVeilBackground.shaderAssetPath);
       }
 
       if (_disposed || !mounted || _shouldForceFallback) {
@@ -544,16 +528,19 @@ class _FlutedGlassVeilBackgroundState extends State<FlutedGlassVeilBackground>
         mode == FlutedGlassVeilRenderMode.glslFlutedShader;
 
     if (shouldRunFlow) {
-      if (!_flowController.isAnimating) {
-        unawaited(_flowController.repeat());
+      if (!_flowTicker.isActive) {
+        _lastTickElapsed = null;
+        _sinceLastRepaintMs = 0.0;
+        _flowTicker.start();
       }
     } else {
-      if (_flowController.isAnimating) {
-        _flowController.stop(canceled: false);
+      if (_flowTicker.isActive) {
+        _flowTicker.stop(canceled: false);
       }
+      _lastTickElapsed = null;
     }
 
-    _notifyFlowRunningIfNeeded(_flowController.isAnimating);
+    _notifyFlowRunningIfNeeded(_flowTicker.isActive);
   }
 
   void _notifyRenderModeIfNeeded(FlutedGlassVeilRenderMode mode) {
@@ -594,17 +581,16 @@ class _FlutedGlassVeilBackgroundState extends State<FlutedGlassVeilBackground>
     return Curves.easeOutCubic.transform(raw);
   }
 
-  double _readFlowPhase() {
-    return _flowController.value * math.pi * 2.0;
-  }
+  double _readFlowPhase() => _flowPhaseNotifier.value;
 
   @override
   void dispose() {
     _disposed = true;
     WidgetsBinding.instance.removeObserver(this);
     _veilOpacityController.removeStatusListener(_onVeilOpacityStatus);
-    _flowController.dispose();
+    _flowTicker.dispose();
     _veilOpacityController.dispose();
+    _flowPhaseNotifier.dispose();
     _paintSyncNotifier.dispose();
     _disposeShader();
     super.dispose();
@@ -637,6 +623,7 @@ class _FlutedGlassVeilBackgroundState extends State<FlutedGlassVeilBackground>
                     ? _FlutedGlassShaderPainter(
                         repaint: _paintRepaint,
                         shader: _shader!,
+                        paintBuffer: _reusablePaint,
                         readPalette: () => _palette,
                         readPhase: _readFlowPhase,
                         readOpacity: _readVeilOpacity,
@@ -645,6 +632,7 @@ class _FlutedGlassVeilBackgroundState extends State<FlutedGlassVeilBackground>
                       )
                     : _FlutedGlassFallbackPainter(
                         repaint: _paintRepaint,
+                        paintBuffer: _reusablePaint,
                         readPalette: () => _palette,
                         readOpacity: _readVeilOpacity,
                         targetPalette: _palette,
@@ -673,6 +661,7 @@ class _FlutedGlassShaderPainter extends CustomPainter {
   _FlutedGlassShaderPainter({
     required Listenable repaint,
     required this.shader,
+    required this.paintBuffer,
     required this.readPalette,
     required this.readPhase,
     required this.readOpacity,
@@ -681,6 +670,7 @@ class _FlutedGlassShaderPainter extends CustomPainter {
   }) : super(repaint: repaint);
 
   final ui.FragmentShader shader;
+  final Paint paintBuffer;
   final FlutedGlassVeilPalette Function() readPalette;
   final double Function() readPhase;
   final double Function() readOpacity;
@@ -719,7 +709,10 @@ class _FlutedGlassShaderPainter extends CustomPainter {
         ..setFloat(15, palette.specularColor.g)
         ..setFloat(16, palette.specularColor.b);
 
-      canvas.drawRect(Offset.zero & size, Paint()..shader = shader);
+      paintBuffer
+        ..shader = shader
+        ..color = Colors.white;
+      canvas.drawRect(Offset.zero & size, paintBuffer);
     } catch (_) {
       onRuntimeError();
       _paintStaticFlutedVeil(
@@ -727,6 +720,7 @@ class _FlutedGlassShaderPainter extends CustomPainter {
         size: size,
         palette: palette,
         opacity: opacity,
+        paintBuffer: paintBuffer,
       );
     }
   }
@@ -741,11 +735,13 @@ class _FlutedGlassShaderPainter extends CustomPainter {
 class _FlutedGlassFallbackPainter extends CustomPainter {
   _FlutedGlassFallbackPainter({
     required Listenable repaint,
+    required this.paintBuffer,
     required this.readPalette,
     required this.readOpacity,
     required this.targetPalette,
   }) : super(repaint: repaint);
 
+  final Paint paintBuffer;
   final FlutedGlassVeilPalette Function() readPalette;
   final double Function() readOpacity;
   final FlutedGlassVeilPalette targetPalette;
@@ -764,6 +760,7 @@ class _FlutedGlassFallbackPainter extends CustomPainter {
       size: size,
       palette: readPalette(),
       opacity: opacity,
+      paintBuffer: paintBuffer,
     );
   }
 
@@ -781,6 +778,7 @@ void _paintStaticFlutedVeil({
   required Size size,
   required FlutedGlassVeilPalette palette,
   required double opacity,
+  required Paint paintBuffer,
 }) {
   final Rect bounds = Offset.zero & size;
   final double alpha = opacity.clamp(0.0, 1.0);
@@ -791,91 +789,81 @@ void _paintStaticFlutedVeil({
   final double lf = palette.lightFactor.clamp(0.0, 1.0);
 
   // 1. 基底画布
-  canvas.drawRect(
-    bounds,
-    Paint()..color = palette.baseColor.withValues(alpha: alpha),
-  );
+  paintBuffer
+    ..shader = null
+    ..color = palette.baseColor.withValues(alpha: alpha);
+  canvas.drawRect(bounds, paintBuffer);
 
   // 2. 上部海盐蓝灰薄雾底晕
   final Offset seaCenter = Offset(size.width * 0.56, size.height * 0.18);
   final double seaRadius = math.max(size.width, size.height) * 0.84;
   final double seaAlpha = (ui.lerpDouble(0.68, 0.62, lf) ?? 0.65) * alpha;
-  canvas.drawRect(
-    bounds,
-    Paint()
-      ..shader = RadialGradient(
-        center: Alignment(
-          (seaCenter.dx / size.width) * 2.0 - 1.0,
-          (seaCenter.dy / size.height) * 2.0 - 1.0,
-        ),
-        radius: seaRadius / math.max(size.shortestSide, 1.0),
-        colors: <Color>[
-          palette.seaSaltMist.withValues(alpha: seaAlpha),
-          palette.seaSaltMist.withValues(alpha: seaAlpha * 0.40),
-          palette.seaSaltMist.withValues(alpha: 0.0),
-        ],
-        stops: const <double>[0.0, 0.50, 1.0],
-      ).createShader(bounds),
-  );
+  paintBuffer
+    ..color = Colors.white
+    ..shader = RadialGradient(
+      center: Alignment(
+        (seaCenter.dx / size.width) * 2.0 - 1.0,
+        (seaCenter.dy / size.height) * 2.0 - 1.0,
+      ),
+      radius: seaRadius / math.max(size.shortestSide, 1.0),
+      colors: <Color>[
+        palette.seaSaltMist.withValues(alpha: seaAlpha),
+        palette.seaSaltMist.withValues(alpha: seaAlpha * 0.40),
+        palette.seaSaltMist.withValues(alpha: 0.0),
+      ],
+      stops: const <double>[0.0, 0.50, 1.0],
+    ).createShader(bounds);
+  canvas.drawRect(bounds, paintBuffer);
 
   // 2.5 右侧平衡海盐柔雾（兼顾平板横屏键盘底侧通透折射感）
   final Offset sideCenter = Offset(size.width * 0.84, size.height * 0.46);
   final double sideRadius = math.max(size.width, size.height) * 0.68;
   final double sideAlpha = (ui.lerpDouble(0.38, 0.34, lf) ?? 0.36) * alpha;
-  canvas.drawRect(
-    bounds,
-    Paint()
-      ..shader = RadialGradient(
-        center: Alignment(
-          (sideCenter.dx / size.width) * 2.0 - 1.0,
-          (sideCenter.dy / size.height) * 2.0 - 1.0,
-        ),
-        radius: sideRadius / math.max(size.shortestSide, 1.0),
-        colors: <Color>[
-          palette.seaSaltMist.withValues(alpha: sideAlpha),
-          palette.seaSaltMist.withValues(alpha: 0.0),
-        ],
-        stops: const <double>[0.0, 1.0],
-      ).createShader(bounds),
-  );
+  paintBuffer.shader = RadialGradient(
+    center: Alignment(
+      (sideCenter.dx / size.width) * 2.0 - 1.0,
+      (sideCenter.dy / size.height) * 2.0 - 1.0,
+    ),
+    radius: sideRadius / math.max(size.shortestSide, 1.0),
+    colors: <Color>[
+      palette.seaSaltMist.withValues(alpha: sideAlpha),
+      palette.seaSaltMist.withValues(alpha: 0.0),
+    ],
+    stops: const <double>[0.0, 1.0],
+  ).createShader(bounds);
+  canvas.drawRect(bounds, paintBuffer);
 
   // 3. 中下偏左温润暖琥珀底晕
   final Offset amberCenter = Offset(size.width * 0.32, size.height * 0.56);
   final double amberRadius = math.max(size.width, size.height) * 0.78;
   final double amberAlpha = (ui.lerpDouble(0.66, 0.60, lf) ?? 0.63) * alpha;
-  canvas.drawRect(
-    bounds,
-    Paint()
-      ..shader = RadialGradient(
-        center: Alignment(
-          (amberCenter.dx / size.width) * 2.0 - 1.0,
-          (amberCenter.dy / size.height) * 2.0 - 1.0,
-        ),
-        radius: amberRadius / math.max(size.shortestSide, 1.0),
-        colors: <Color>[
-          palette.amberGlow.withValues(alpha: amberAlpha),
-          palette.amberGlow.withValues(alpha: amberAlpha * 0.38),
-          palette.amberGlow.withValues(alpha: 0.0),
-        ],
-        stops: const <double>[0.0, 0.52, 1.0],
-      ).createShader(bounds),
-  );
+  paintBuffer.shader = RadialGradient(
+    center: Alignment(
+      (amberCenter.dx / size.width) * 2.0 - 1.0,
+      (amberCenter.dy / size.height) * 2.0 - 1.0,
+    ),
+    radius: amberRadius / math.max(size.shortestSide, 1.0),
+    colors: <Color>[
+      palette.amberGlow.withValues(alpha: amberAlpha),
+      palette.amberGlow.withValues(alpha: amberAlpha * 0.38),
+      palette.amberGlow.withValues(alpha: 0.0),
+    ],
+    stops: const <double>[0.0, 0.52, 1.0],
+  ).createShader(bounds);
+  canvas.drawRect(bounds, paintBuffer);
 
   // 4. 克制底部柔和锚定渐变（保留暖琥珀光晕，绝不压成死黑）
   final double bottomAlpha = (ui.lerpDouble(0.28, 0.18, lf) ?? 0.23) * alpha;
-  canvas.drawRect(
-    bounds,
-    Paint()
-      ..shader = LinearGradient(
-        begin: Alignment.topCenter,
-        end: Alignment.bottomCenter,
-        colors: <Color>[
-          palette.baseColor.withValues(alpha: 0.0),
-          palette.baseColor.withValues(alpha: bottomAlpha),
-        ],
-        stops: const <double>[0.66, 1.0],
-      ).createShader(bounds),
-  );
+  paintBuffer.shader = LinearGradient(
+    begin: Alignment.topCenter,
+    end: Alignment.bottomCenter,
+    colors: <Color>[
+      palette.baseColor.withValues(alpha: 0.0),
+      palette.baseColor.withValues(alpha: bottomAlpha),
+    ],
+    stops: const <double>[0.66, 1.0],
+  ).createShader(bounds);
+  canvas.drawRect(bounds, paintBuffer);
 
   // 5. 竖向长虹压花玻璃棱纹（单次 TileMode.repeated 柔光剖面，与 Shader 14..28dp 舒展棱宽严格同步）
   final double ribWidth = (size.width / 28.0).clamp(14.0, 28.0);
@@ -884,36 +872,32 @@ void _paintStaticFlutedVeil({
   final double midShadeAlpha = (ui.lerpDouble(0.025, 0.020, lf) ?? 0.022) * alpha;
 
   final Rect singleRibRect = Rect.fromLTWH(0, 0, ribWidth, size.height);
-  final Paint flutePaint = Paint()
-    ..shader = LinearGradient(
-      begin: Alignment.centerLeft,
-      end: Alignment.centerRight,
-      tileMode: TileMode.repeated,
-      colors: <Color>[
-        palette.grooveInk.withValues(alpha: grooveAlpha),
-        Colors.transparent,
-        palette.specularColor.withValues(alpha: specAlpha),
-        palette.specularColor.withValues(alpha: specAlpha * 0.26),
-        palette.grooveInk.withValues(alpha: midShadeAlpha),
-        palette.grooveInk.withValues(alpha: grooveAlpha),
-      ],
-      stops: const <double>[0.0, 0.14, 0.28, 0.54, 0.82, 1.0],
-    ).createShader(singleRibRect);
-  canvas.drawRect(bounds, flutePaint);
+  paintBuffer.shader = LinearGradient(
+    begin: Alignment.centerLeft,
+    end: Alignment.centerRight,
+    tileMode: TileMode.repeated,
+    colors: <Color>[
+      palette.grooveInk.withValues(alpha: grooveAlpha),
+      Colors.transparent,
+      palette.specularColor.withValues(alpha: specAlpha),
+      palette.specularColor.withValues(alpha: specAlpha * 0.26),
+      palette.grooveInk.withValues(alpha: midShadeAlpha),
+      palette.grooveInk.withValues(alpha: grooveAlpha),
+    ],
+    stops: const <double>[0.0, 0.14, 0.28, 0.54, 0.82, 1.0],
+  ).createShader(singleRibRect);
+  canvas.drawRect(bounds, paintBuffer);
 
   // 6. 极淡顶部受光漫射，收束整体通透纵深
   final double topWashAlpha = (ui.lerpDouble(0.030, 0.050, lf) ?? 0.040) * alpha;
-  canvas.drawRect(
-    bounds,
-    Paint()
-      ..shader = LinearGradient(
-        begin: Alignment.topCenter,
-        end: Alignment.bottomCenter,
-        colors: <Color>[
-          palette.specularColor.withValues(alpha: topWashAlpha),
-          Colors.transparent,
-        ],
-        stops: const <double>[0.0, 0.30],
-      ).createShader(bounds),
-  );
+  paintBuffer.shader = LinearGradient(
+    begin: Alignment.topCenter,
+    end: Alignment.bottomCenter,
+    colors: <Color>[
+      palette.specularColor.withValues(alpha: topWashAlpha),
+      Colors.transparent,
+    ],
+    stops: const <double>[0.0, 0.30],
+  ).createShader(bounds);
+  canvas.drawRect(bounds, paintBuffer);
 }

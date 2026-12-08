@@ -107,10 +107,11 @@ class GalleryPhotoCard extends StatelessWidget {
 
     Widget imageCore;
     if (isSyncBlob) {
-      final media = MediaQuery.of(context);
+      final double logicalScreenWidth = MediaQuery.sizeOf(context).width;
+      final double devicePixelRatio = MediaQuery.devicePixelRatioOf(context);
       imageCore = ValueListenableBuilder<int>(
         valueListenable: PhotoImageProviders.syncBlobRevision,
-        builder: (context, syncRev, _) {
+        builder: (context, _, _) {
           final String effectivePath = PhotoImageProviders.resolveEffectivePath(
             photo.assetPath,
           );
@@ -123,8 +124,8 @@ class GalleryPhotoCard extends StatelessWidget {
               ? provider
               : PhotoImageProviders.sharedGridTile(
                   photo.assetPath,
-                  logicalScreenWidth: media.size.width,
-                  devicePixelRatio: media.devicePixelRatio,
+                  logicalScreenWidth: logicalScreenWidth,
+                  devicePixelRatio: devicePixelRatio,
                   isAnimated: photo.isAnimatedImage,
                   sha256: photo.sha256,
                 );
@@ -143,7 +144,7 @@ class GalleryPhotoCard extends StatelessWidget {
             ),
             child: KeyedSubtree(
               key: ValueKey<String>(
-                'gallery_card_sync_${photo.id}_${pendingBlob ? 'pending' : syncRev}',
+                'gallery_card_sync_${photo.id}_${pendingBlob ? 'pending' : effectivePath}',
               ),
               child: buildStaticImage(
                 resolvedProvider,
@@ -360,6 +361,7 @@ class GalleryPhotoCard extends StatelessWidget {
       child: Semantics(
         button: true,
         selected: selectionMode ? isSelected : null,
+        excludeSemantics: true,
         label: semanticDesc,
         child: AnimatedScale(
           scale: selectionMode && isSelected ? 0.94 : 1.0,

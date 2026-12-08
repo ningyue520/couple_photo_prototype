@@ -58,9 +58,28 @@ abstract final class CloudApiRoutes {
   static String spaceWsPath(String spaceId) => '/v1/spaces/$spaceId/ws';
   static String spaceBlobsPresignPath(String spaceId) =>
       '/v1/spaces/$spaceId/blobs/presign';
+  static String spaceBlobsCommitPath(String spaceId) =>
+      '/v1/spaces/$spaceId/blobs/commit';
   static String spaceQuotaPath(String spaceId) => '/v1/spaces/$spaceId/quota';
   static String spaceUnbindPath(String spaceId) => '/v1/spaces/$spaceId/unbind';
+  static String spaceDeviceRevokePath(String spaceId, String targetDeviceId) =>
+      '/v1/spaces/$spaceId/devices/$targetDeviceId/revoke';
 }
+
+/// 云端解绑证明端到端生成回调（密钥驻留上层或原生 Keystore，绝不向传输层传递明文主密钥）。
+typedef CloudUnbindProofProvider = Future<String?> Function({
+  required String spaceId,
+  required String unboundByMemberId,
+  required int unboundAtMs,
+});
+
+/// 云端解绑证明端到端验签回调（禁止盲信服务端布尔值）。
+typedef CloudUnbindProofVerifier = Future<bool> Function({
+  required String spaceId,
+  required String unboundByMemberId,
+  required int unboundAtMs,
+  required String unbindProof,
+});
 
 /// 云端 HTTP 响应抽象模型。
 @immutable
@@ -508,13 +527,17 @@ class CloudSyncTransport
     implements
         CoupleSyncTransport,
         CoupleSyncUnbindSignaling,
-        CoupleSyncUnbindPublisher {
+        CoupleSyncUnbindPublisher,
+        CoupleSyncDeviceRevocationPublisher,
+        CoupleSyncAuthenticatedCoViewSignaling {
   CloudSyncTransport({
     CloudHttpClient? httpClient,
     CloudWebSocketConnector? webSocketConnector,
     MethodChannel? cryptoChannel,
     this.coViewEncryptor,
     this.coViewDecryptor,
+    this.unbindProofProvider,
+    this.unbindProofVerifier,
     int Function()? nowMsProvider,
     this.baseReconnectDelay = const Duration(milliseconds: 500),
     this.maxReconnectDelay = const Duration(seconds: 30),
@@ -534,6 +557,8 @@ class CloudSyncTransport
   final MethodChannel _cryptoChannel;
   final CoViewSignalEncryptor? coViewEncryptor;
   final CoViewSignalDecryptor? coViewDecryptor;
+  final CloudUnbindProofProvider? unbindProofProvider;
+  final CloudUnbindProofVerifier? unbindProofVerifier;
   final int Function() _nowMsProvider;
   final Duration baseReconnectDelay;
   final Duration maxReconnectDelay;
@@ -546,6 +571,9 @@ class CloudSyncTransport
       StreamController<SyncEnvelopeV1>.broadcast();
   final StreamController<CoViewState> _inboundCoViewController =
       StreamController<CoViewState>.broadcast();
+  final StreamController<AuthenticatedCoViewSignal>
+  _authenticatedCoViewController =
+      StreamController<AuthenticatedCoViewSignal>.broadcast();
   final StreamController<SyncTransportTrafficEvent> _trafficController =
       StreamController<SyncTransportTrafficEvent>.broadcast();
   final StreamController<List<SyncPeerPresence>> _peersController =
@@ -689,45 +717,171 @@ class CloudSyncTransport
   Stream<RemoteUnbindSignal> get remoteUnbindSignals =>
       _remoteUnbindController.stream;
 
-  bool _handlePossibleSpaceUnboundResponse(CloudHttpResponse resp) {
+  @override
+  Stream<AuthenticatedCoViewSignal> get authenticatedInboundCoViewSignals =>
+      _authenticatedCoViewController.stream;
+
+  /// 本地回调/原生 Keystore 端到端验签云端解绑证明（严禁盲信服务端返回的任何 `verifiedCryptographically` 布尔值，亦绝不在传输层接触明文主密钥）。
+  Future<bool> _verifyRemoteUnbindProof({
+    required String spaceId,
+    required String unboundByMemberId,
+    required int unboundAtMs,
+    required String unbindProof,
+  }) async {
+    final cleanSpaceId = spaceId.trim();
+    final cleanInitiator = unboundByMemberId.trim();
+    final cleanProof = unbindProof.trim().toLowerCase();
+    if (cleanSpaceId.isEmpty ||
+        cleanInitiator.isEmpty ||
+        unboundAtMs <= 0 ||
+        !LanAddressGuard.isValidBlobHash(cleanProof)) {
+      return false;
+    }
+    final customVerifier = unbindProofVerifier;
+    if (customVerifier != null) {
+      try {
+        return await customVerifier(
+          spaceId: cleanSpaceId,
+          unboundByMemberId: cleanInitiator,
+          unboundAtMs: unboundAtMs,
+          unbindProof: cleanProof,
+        );
+      } catch (_) {
+        return false;
+      }
+    }
+    try {
+      final raw = await _cryptoChannel.invokeMapMethod<Object?, Object?>(
+        'verifyCloudUnbindProof',
+        <String, Object?>{
+          'spaceId': cleanSpaceId,
+          'unboundByMemberId': cleanInitiator,
+          'unboundAtMs': unboundAtMs,
+          'unbindProof': cleanProof,
+        },
+      );
+      return _cloudBool(raw?['verified']);
+    } on MissingPluginException {
+      return false;
+    } on PlatformException {
+      return false;
+    } catch (_) {
+      return false;
+    }
+  }
+
+  Future<String> _resolveOutboundUnbindProof({
+    required String spaceId,
+    required String initiatorMemberId,
+    required int unboundAtMs,
+    required String explicitProof,
+  }) async {
+    final cleanExplicit = explicitProof.trim().toLowerCase();
+    if (LanAddressGuard.isValidBlobHash(cleanExplicit)) {
+      return cleanExplicit;
+    }
+    final customProvider = unbindProofProvider;
+    if (customProvider != null) {
+      try {
+        final provided = (await customProvider(
+          spaceId: spaceId,
+          unboundByMemberId: initiatorMemberId,
+          unboundAtMs: unboundAtMs,
+        ))?.trim().toLowerCase();
+        if (provided != null && LanAddressGuard.isValidBlobHash(provided)) {
+          return provided;
+        }
+      } catch (_) {
+        // 回调异常回退原生通道
+      }
+    }
+    try {
+      final raw = await _cryptoChannel.invokeMapMethod<Object?, Object?>(
+        'computeCloudUnbindProof',
+        <String, Object?>{
+          'spaceId': spaceId,
+          'unboundByMemberId': initiatorMemberId,
+          'unboundAtMs': unboundAtMs,
+        },
+      );
+      final nativeProof = _cloudNullableTrimmedString(
+        raw?['unbindProof'],
+      )?.toLowerCase();
+      if (nativeProof != null && LanAddressGuard.isValidBlobHash(nativeProof)) {
+        return nativeProof;
+      }
+    } on MissingPluginException {
+      // 无原生插件时回退空串（保持纯测试沙箱兼容）
+    } on PlatformException {
+      // 原生异常不阻塞体面解绑上行通知
+    } catch (_) {
+      // 忽略异常
+    }
+    return '';
+  }
+
+  Future<void> _emitVerifiedOrUnverifiedRemoteUnbind({
+    required String spaceId,
+    required String unboundByMemberId,
+    required int rawUnboundAtMs,
+    required String unbindProof,
+    required bool viaOfflineTombstone,
+  }) async {
+    final verified = await _verifyRemoteUnbindProof(
+      spaceId: spaceId,
+      unboundByMemberId: unboundByMemberId,
+      unboundAtMs: rawUnboundAtMs,
+      unbindProof: unbindProof,
+    );
+    if (_disposed) return;
+    _remoteUnbindController.add(
+      RemoteUnbindSignal(
+        spaceId: spaceId,
+        initiatorMemberId: unboundByMemberId,
+        unboundAtMs: rawUnboundAtMs > 0 ? rawUnboundAtMs : _nowMsProvider(),
+        viaOfflineTombstone: viaOfflineTombstone,
+        statusCode: RemoteUnbindSignal.httpStatusGone,
+        sourceTransport: SyncTransportKind.cloud,
+        reason: RemoteUnbindSignal.errorCodeSpaceUnbound,
+        verifiedCryptographically: verified,
+      ),
+    );
+  }
+
+  Future<bool> _handlePossibleSpaceUnboundResponse(
+    CloudHttpResponse resp,
+  ) async {
     final json = resp.tryDecodeJsonObject();
     final errCode = _cloudNullableTrimmedString(json?['error'])?.toUpperCase();
     final isGone =
         resp.statusCode == RemoteUnbindSignal.httpStatusGone ||
         errCode == RemoteUnbindSignal.errorCodeSpaceUnbound;
     if (!isGone) return false;
-    final verified =
-        _cloudBool(json?['verifiedCryptographically']) ||
-        _cloudBool(json?['unbindProofVerified']);
+    final targetSpaceId = _config != null
+        ? (_cloudNullableTrimmedString(json?['spaceId']) ?? _config!.spaceId)
+        : null;
+    final unboundByMemberId = _cloudTrimmedString(json?['unboundByMemberId']);
+    final rawUnboundAtMs = _cloudFiniteInt(json?['unboundAtMs']);
+    final unbindProof = _cloudTrimmedString(json?['unbindProof']);
     _manualDisconnect = true;
     _connected = false;
     _cancelReconnectTimer();
     unawaited(_closeWebSocket());
-    if (!_disposed && _config != null) {
-      final respSpaceId = _cloudNullableTrimmedString(json?['spaceId']);
-      final targetSpaceId = respSpaceId ?? _config!.spaceId;
-      _remoteUnbindController.add(
-        RemoteUnbindSignal(
-          spaceId: targetSpaceId,
-          initiatorMemberId: _cloudTrimmedString(json?['unboundByMemberId']),
-          unboundAtMs: _cloudFiniteInt(
-            json?['unboundAtMs'],
-            fallback: _nowMsProvider(),
-          ),
-          viaOfflineTombstone: true,
-          statusCode: RemoteUnbindSignal.httpStatusGone,
-          sourceTransport: SyncTransportKind.cloud,
-          reason: RemoteUnbindSignal.errorCodeSpaceUnbound,
-          verifiedCryptographically: verified,
-        ),
+    _setState(SyncTransportConnectionState.disconnected);
+    if (!_disposed && targetSpaceId != null && targetSpaceId.isNotEmpty) {
+      await _emitVerifiedOrUnverifiedRemoteUnbind(
+        spaceId: targetSpaceId,
+        unboundByMemberId: unboundByMemberId,
+        rawUnboundAtMs: rawUnboundAtMs,
+        unbindProof: unbindProof,
+        viaOfflineTombstone: true,
       );
     }
-    _setState(SyncTransportConnectionState.disconnected);
     return true;
   }
 
   /// 上行通知云端执行体面解绑（`POST /v1/spaces/{spaceId}/unbind`）：
-  /// 持久化 `410 SPACE_UNBOUND` 墓碑并由 Durable Object 广播 `space_unbound` 给在线伴侣；
+  /// 持久化 `410 SPACE_UNBOUND` 墓碑与端到端 `unbindProof`，并由 Durable Object 广播 `space_unbound` 给在线伴侣；
   /// 未配置后端 URL 时物理 0 外联，直接返回 `false`。
   @override
   Future<bool> notifySpaceUnbound({
@@ -736,6 +890,8 @@ class CloudSyncTransport
     String initiatorDisplayName = '',
     required int unboundAtMs,
     String reason = '',
+    String unbindProof = '',
+    Uint8List? encryptedTombstoneBytes,
   }) async {
     if (_disposed || !isConfigured || _baseUri == null || _config == null) {
       return false;
@@ -749,12 +905,77 @@ class CloudSyncTransport
         LanAddressGuard.containsVaultOrTraversal(cleanReason)) {
       return false;
     }
+    final effectiveUnboundAtMs = unboundAtMs > 0
+        ? unboundAtMs
+        : _nowMsProvider();
+    final effectiveInitiator = initiatorMemberId.trim().isNotEmpty
+        ? initiatorMemberId.trim()
+        : _config!.memberId;
+    final effectiveProof = await _resolveOutboundUnbindProof(
+      spaceId: _config!.spaceId,
+      initiatorMemberId: effectiveInitiator,
+      unboundAtMs: effectiveUnboundAtMs,
+      explicitProof: unbindProof,
+    );
     final uri = CloudEndpointValidator.buildApiUri(
       _baseUri!,
       CloudApiRoutes.spaceUnbindPath(_config!.spaceId),
     );
     final payload = <String, Object?>{
       'keepCompleteLocalCopy': true,
+      if (cleanReason.isNotEmpty)
+        'reason': cleanReason.length > 120
+            ? cleanReason.substring(0, 120)
+            : cleanReason,
+      if (effectiveProof.isNotEmpty) ...<String, Object?>{
+        'unbindProof': effectiveProof,
+        'unboundAtMs': effectiveUnboundAtMs,
+      },
+    };
+    final bodyBytes = Uint8List.fromList(utf8.encode(jsonEncode(payload)));
+    try {
+      final resp = await _sendAuthenticatedJson(
+        method: 'POST',
+        uri: uri,
+        bodyBytes: bodyBytes,
+        category: TrafficCategory.handshake,
+      );
+      if (resp == null) return false;
+      if (resp.statusCode == 200) return true;
+      if (resp.statusCode == RemoteUnbindSignal.httpStatusGone) return true;
+      return false;
+    } catch (_) {
+      return false;
+    }
+  }
+
+  /// 上行通知云端立即吊销指定同成员设备会话与 Token（`POST /v1/spaces/{spaceId}/devices/{targetDeviceId}/revoke`）。
+  @override
+  Future<bool> revokeRemoteDevice({
+    required String spaceId,
+    required String targetDeviceId,
+    String reason = '',
+  }) async {
+    if (_disposed || !isConfigured || _baseUri == null || _config == null) {
+      return false;
+    }
+    final cleanSpaceId = spaceId.trim();
+    final cleanTargetDeviceId = targetDeviceId.trim();
+    if (!LanAddressGuard.isSafeIdentifier(cleanSpaceId) ||
+        cleanSpaceId != _config!.spaceId ||
+        !LanAddressGuard.isSafeIdentifier(cleanTargetDeviceId)) {
+      return false;
+    }
+    final cleanReason = reason.trim();
+    if (cleanReason.isNotEmpty &&
+        LanAddressGuard.containsVaultOrTraversal(cleanReason)) {
+      return false;
+    }
+    final uri = CloudEndpointValidator.buildApiUri(
+      _baseUri!,
+      CloudApiRoutes.spaceDeviceRevokePath(cleanSpaceId, cleanTargetDeviceId),
+    );
+    final payload = <String, Object?>{
       if (cleanReason.isNotEmpty)
         'reason': cleanReason.length > 120
             ? cleanReason.substring(0, 120)
@@ -769,9 +990,18 @@ class CloudSyncTransport
         category: TrafficCategory.handshake,
       );
       if (resp == null) return false;
-      if (resp.statusCode == 200) return true;
-      if (resp.statusCode == RemoteUnbindSignal.httpStatusGone) return true;
-      return false;
+      if (await _handlePossibleSpaceUnboundResponse(resp)) return false;
+      if (resp.statusCode == 429) {
+        _recordRateLimitBackoff(resp.headers);
+        return false;
+      }
+      final ok = resp.statusCode == 200 || resp.statusCode == 204;
+      if (ok && _onlinePeers.remove(cleanTargetDeviceId) != null && !_disposed) {
+        _peersController.add(
+          List<SyncPeerPresence>.unmodifiable(_onlinePeers.values),
+        );
+      }
+      return ok;
     } catch (_) {
       return false;
     }
@@ -993,17 +1223,27 @@ class CloudSyncTransport
     );
   }
 
-  /// 接口 2/7（join）：`POST /v1/pairing/rooms` 凭 8 位短码加入火漆配对房间。
+  /// 接口 2/7（join）：`POST /v1/pairing/rooms` 凭 8 位短码加入火漆配对房间（支持 `partner` / `same_member_device`）。
   Future<CloudPairingResult> joinPairingRoom({
     required String roomCode,
     required String identityPublicKeyB64,
     required String handshakeCiphertextB64,
     required String securityEmblemHash,
+    String? joinMode,
   }) async {
     if (_disposed || _baseUri == null || _config == null) {
       return CloudPairingResult.failure(
         errorCode: 'unconfigured',
         errorMessage: '云端后端未配置，未发起任何公网请求',
+      );
+    }
+    final cleanJoinMode = joinMode?.trim();
+    if (cleanJoinMode != null &&
+        cleanJoinMode.isNotEmpty &&
+        !LanAddressGuard.isSafeIdentifier(cleanJoinMode)) {
+      return CloudPairingResult.failure(
+        errorCode: 'invalid_join_mode',
+        errorMessage: '非法的配对加入模式标识',
       );
     }
     final payload = <String, Object?>{
@@ -1014,6 +1254,8 @@ class CloudSyncTransport
       'identityPublicKeyB64': identityPublicKeyB64.trim(),
       'handshakeCiphertextB64': handshakeCiphertextB64.trim(),
       'securityEmblemHash': securityEmblemHash.trim().toLowerCase(),
+      if (cleanJoinMode != null && cleanJoinMode.isNotEmpty)
+        'joinMode': cleanJoinMode,
     };
     return _postPairingAction(
       payload,
@@ -1197,7 +1439,7 @@ class CloudSyncTransport
         _recordRateLimitBackoff(resp.headers);
       }
       if (resp.statusCode != 200) {
-        _handlePossibleSpaceUnboundResponse(resp);
+        await _handlePossibleSpaceUnboundResponse(resp);
         return null;
       }
       final json = resp.tryDecodeJsonObject();
@@ -1310,7 +1552,7 @@ class CloudSyncTransport
             errorMessage: '缺少有效访问令牌',
           );
         }
-        if (_handlePossibleSpaceUnboundResponse(resp)) {
+        if (await _handlePossibleSpaceUnboundResponse(resp)) {
           return SyncPushResult.failure(
             errorCode: RemoteUnbindSignal.errorCodeSpaceUnbound,
             errorMessage: '对方已解除双人绑定',
@@ -1426,7 +1668,7 @@ class CloudSyncTransport
           errorMessage: '缺少有效访问令牌',
         );
       }
-      if (_handlePossibleSpaceUnboundResponse(resp)) {
+      if (await _handlePossibleSpaceUnboundResponse(resp)) {
         return SyncPullResult.failure(
           errorCode: RemoteUnbindSignal.errorCodeSpaceUnbound,
           errorMessage: '对方已解除双人绑定',
@@ -1489,7 +1731,44 @@ class CloudSyncTransport
       }
 
       final nextCursor = json['nextCursor']?.toString() ?? sinceCursor;
-      final hasMore = _cloudBool(json['hasMore']);
+      final rawHasMore = _cloudBool(json['hasMore']);
+      final isSpaceUnbound = _cloudBool(json['spaceUnbound']);
+
+      // R2-NS-01: 宽限期 GET /ops 200 带 spaceUnbound: true 时，若本页仍有待合入信封或还有后续分页，
+      // 严禁提前向 _remoteUnbindController 发射信号（防止 Dart 微任务 FIFO 抢跑切 isPaired=false 吞掉最终 OpLog）。
+      // 将返回 hasMore 置 true 让 CoupleSpaceStore.syncNow() 先完整合入本页并拉平后续分页，
+      // 直到 envelopes.isEmpty && !rawHasMore（或下一页 Worker 自然返回 410 SPACE_UNBOUND）才发射解绑信号。
+      final deferUnbindSignal =
+          isSpaceUnbound && (envelopes.isNotEmpty || rawHasMore);
+      if (isSpaceUnbound && !deferUnbindSignal) {
+        final proof = _cloudTrimmedString(json['unbindProof']);
+        if (proof.isNotEmpty) {
+          final unboundBy = _cloudTrimmedString(json['unboundByMemberId']);
+          final rawUnboundAt = _cloudFiniteInt(json['unboundAtMs']);
+          final verified = await _verifyRemoteUnbindProof(
+            spaceId: _config!.spaceId,
+            unboundByMemberId: unboundBy,
+            unboundAtMs: rawUnboundAt,
+            unbindProof: proof,
+          );
+          if (verified && !_disposed) {
+            _remoteUnbindController.add(
+              RemoteUnbindSignal(
+                spaceId: _config!.spaceId,
+                initiatorMemberId: unboundBy,
+                unboundAtMs: rawUnboundAt > 0
+                    ? rawUnboundAt
+                    : _nowMsProvider(),
+                viaOfflineTombstone: true,
+                statusCode: RemoteUnbindSignal.httpStatusGone,
+                sourceTransport: SyncTransportKind.cloud,
+                reason: RemoteUnbindSignal.errorCodeSpaceUnbound,
+                verifiedCryptographically: true,
+              ),
+            );
+          }
+        }
+      }
 
       if (_connected) {
         _setState(SyncTransportConnectionState.connected);
@@ -1497,7 +1776,7 @@ class CloudSyncTransport
       return SyncPullResult(
         envelopes: List<SyncEnvelopeV1>.unmodifiable(envelopes),
         nextCursor: nextCursor,
-        hasMore: hasMore,
+        hasMore: rawHasMore || deferUnbindSignal,
         bytesSent: 64,
         bytesReceived: resp.bodyBytes.length,
       );
@@ -1607,7 +1886,7 @@ class CloudSyncTransport
           errorCode: 'unauthorized',
         );
       }
-      if (_handlePossibleSpaceUnboundResponse(presignResp)) {
+      if (await _handlePossibleSpaceUnboundResponse(presignResp)) {
         return SyncBlobTransferResult.failure(
           blobHash: normalizedHash,
           tier: tier,
@@ -1677,11 +1956,24 @@ class CloudSyncTransport
         category: tier.trafficCategory,
         bytes: encryptedBytes.length,
       );
-      if (putResp.statusCode < 200 || putResp.statusCode >= 300) {
+      // BE-P2-05：R2 If-None-Match: * CAS 并发命中返回 412 Precondition Failed，视为幂等上传成功。
+      final isPreconditionHit = putResp.statusCode == 412;
+      if (!isPreconditionHit &&
+          (putResp.statusCode < 200 || putResp.statusCode >= 300)) {
         return SyncBlobTransferResult.failure(
           blobHash: normalizedHash,
           tier: tier,
           errorCode: 'r2_put_${putResp.statusCode}',
+        );
+      }
+
+      // 显式调用 POST /v1/spaces/{spaceId}/blobs/commit 转正 R2 配额（失败容错不回滚，由 Worker Alarm 兜底）。
+      final presignMode = _cloudTrimmedString(presignJson['mode']);
+      if (presignMode != 'worker_signed_relay') {
+        await _commitUploadedBlob(
+          spaceId: _config!.spaceId,
+          sha256: normalizedHash,
+          tier: tier,
         );
       }
 
@@ -1690,7 +1982,7 @@ class CloudSyncTransport
         ok: true,
         blobHash: normalizedHash,
         tier: tier,
-        bytesTransferred: encryptedBytes.length,
+        bytesTransferred: isPreconditionHit ? 0 : encryptedBytes.length,
       );
     } catch (e) {
       return SyncBlobTransferResult.failure(
@@ -1699,6 +1991,36 @@ class CloudSyncTransport
         errorCode: 'network_error',
         errorMessage: _redactError(e.toString()),
       );
+    }
+  }
+
+  Future<void> _commitUploadedBlob({
+    required String spaceId,
+    required String sha256,
+    required SyncBlobTier tier,
+  }) async {
+    if (_disposed || _baseUri == null) return;
+    final commitUri = CloudEndpointValidator.buildApiUri(
+      _baseUri!,
+      CloudApiRoutes.spaceBlobsCommitPath(spaceId),
+    );
+    final commitBody = Uint8List.fromList(
+      utf8.encode(
+        jsonEncode(<String, Object?>{
+          'sha256': sha256,
+          'tier': tier.nativeWireTier,
+        }),
+      ),
+    );
+    try {
+      await _sendAuthenticatedJson(
+        method: 'POST',
+        uri: commitUri,
+        bodyBytes: commitBody,
+        category: TrafficCategory.handshake,
+      );
+    } catch (_) {
+      // 转正失败不回滚已成功上传的 R2 CAS 对象，由 Worker 5 分钟 Alarm 兜底对账
     }
   }
 
@@ -1762,7 +2084,7 @@ class CloudSyncTransport
           errorCode: 'unauthorized',
         );
       }
-      if (_handlePossibleSpaceUnboundResponse(presignResp)) {
+      if (await _handlePossibleSpaceUnboundResponse(presignResp)) {
         return SyncBlobTransferResult.failure(
           blobHash: normalizedHash,
           tier: tier,
@@ -1859,7 +2181,7 @@ class CloudSyncTransport
         category: TrafficCategory.handshake,
       );
       if (resp == null) return null;
-      if (_handlePossibleSpaceUnboundResponse(resp)) return null;
+      if (await _handlePossibleSpaceUnboundResponse(resp)) return null;
       if (resp.statusCode != 200) return null;
       final json = resp.tryDecodeJsonObject();
       if (json == null) return null;
@@ -1978,6 +2300,11 @@ class CloudSyncTransport
         text.contains(RemoteUnbindSignal.errorCodeSpaceUnbound);
   }
 
+  bool _isDeviceRevokedHandshakeError(Object error) {
+    final text = error.toString().toLowerCase();
+    return text.contains('403') || text.contains('device_revoked');
+  }
+
   Future<void> _openWebSocket() async {
     if (_disposed ||
         _manualDisconnect ||
@@ -2058,6 +2385,13 @@ class CloudSyncTransport
         _setState(SyncTransportConnectionState.disconnected);
         return;
       }
+      if (_isDeviceRevokedHandshakeError(e)) {
+        _manualDisconnect = true;
+        _connected = false;
+        _cancelReconnectTimer();
+        _setState(SyncTransportConnectionState.error);
+        return;
+      }
       if (_isAuthHandshakeError(e) &&
           !_wsAuthRefreshedInCycle &&
           _refreshToken != null &&
@@ -2096,22 +2430,73 @@ class CloudSyncTransport
         case 'op_ack':
           return;
         case 'pairing_joined':
+          final devId =
+              _cloudNullableTrimmedString(frame['guestDeviceId']) ??
+              _cloudTrimmedString(frame['deviceId']);
+          final memId =
+              _cloudNullableTrimmedString(frame['guestMemberId']) ??
+              _cloudTrimmedString(frame['memberId'], fallback: 'partner');
+          if (LanAddressGuard.isSafeIdentifier(devId)) {
+            _onlinePeers[devId] = SyncPeerPresence(
+              deviceId: devId,
+              memberId: memId,
+              deviceName:
+                  _cloudNullableTrimmedString(frame['guestDeviceName']) ??
+                  _cloudTrimmedString(frame['deviceName'], fallback: devId),
+              discoveredAtMs: _cloudFiniteInt(
+                frame['serverTimeMs'],
+                fallback: _nowMsProvider(),
+              ),
+              isOnline: true,
+            );
+            _peersController.add(
+              List<SyncPeerPresence>.unmodifiable(_onlinePeers.values),
+            );
+          }
+        case 'device_registered':
+          final frameSpaceId = _cloudNullableTrimmedString(frame['spaceId']);
+          if (frameSpaceId != null && frameSpaceId != _config!.spaceId) return;
           final devId = _cloudTrimmedString(frame['deviceId']);
           final memId = _cloudTrimmedString(
             frame['memberId'],
             fallback: 'partner',
           );
-          if (LanAddressGuard.isSafeIdentifier(devId)) {
+          if (LanAddressGuard.isSafeIdentifier(devId) &&
+              devId != _config!.deviceId) {
+            final rawName = _cloudNullableTrimmedString(frame['deviceName']);
+            final formFactor = _cloudNullableTrimmedString(frame['formFactor']);
+            final displayName = rawName ??
+                (formFactor != null && formFactor.isNotEmpty
+                    ? '$devId ($formFactor)'
+                    : devId);
             _onlinePeers[devId] = SyncPeerPresence(
               deviceId: devId,
               memberId: memId,
-              deviceName: _cloudTrimmedString(
-                frame['deviceName'],
-                fallback: devId,
+              deviceName: displayName,
+              discoveredAtMs: _cloudFiniteInt(
+                frame['serverTimeMs'],
+                fallback: _nowMsProvider(),
               ),
-              discoveredAtMs: _nowMsProvider(),
               isOnline: true,
             );
+            _peersController.add(
+              List<SyncPeerPresence>.unmodifiable(_onlinePeers.values),
+            );
+          }
+        case 'device_revoked':
+          final frameSpaceId = _cloudNullableTrimmedString(frame['spaceId']);
+          if (frameSpaceId != null && frameSpaceId != _config!.spaceId) return;
+          final revokedDevId =
+              _cloudNullableTrimmedString(frame['revokedDeviceId']) ??
+              _cloudTrimmedString(frame['deviceId']);
+          if (revokedDevId == _config!.deviceId) {
+            _manualDisconnect = true;
+            _connected = false;
+            _cancelReconnectTimer();
+            unawaited(_closeWebSocket());
+            _setState(SyncTransportConnectionState.error);
+          } else if (revokedDevId.isNotEmpty &&
+              _onlinePeers.remove(revokedDevId) != null) {
             _peersController.add(
               List<SyncPeerPresence>.unmodifiable(_onlinePeers.values),
             );
@@ -2129,31 +2514,22 @@ class CloudSyncTransport
                 _cloudNullableTrimmedString(frame['spaceId']) ??
                 _config!.spaceId;
             if (frameSpaceId != _config!.spaceId) return;
-            final verified =
-                _cloudBool(frame['verifiedCryptographically']) ||
-                _cloudBool(frame['unbindProofVerified']);
             _manualDisconnect = true;
             _connected = false;
             _cancelReconnectTimer();
             unawaited(_closeWebSocket());
-            _remoteUnbindController.add(
-              RemoteUnbindSignal(
+            _setState(SyncTransportConnectionState.disconnected);
+            unawaited(
+              _emitVerifiedOrUnverifiedRemoteUnbind(
                 spaceId: frameSpaceId,
-                initiatorMemberId: _cloudTrimmedString(
+                unboundByMemberId: _cloudTrimmedString(
                   frame['unboundByMemberId'],
                 ),
-                unboundAtMs: _cloudFiniteInt(
-                  frame['unboundAtMs'],
-                  fallback: _nowMsProvider(),
-                ),
+                rawUnboundAtMs: _cloudFiniteInt(frame['unboundAtMs']),
+                unbindProof: _cloudTrimmedString(frame['unbindProof']),
                 viaOfflineTombstone: false,
-                statusCode: RemoteUnbindSignal.httpStatusGone,
-                sourceTransport: SyncTransportKind.cloud,
-                reason: RemoteUnbindSignal.errorCodeSpaceUnbound,
-                verifiedCryptographically: verified,
               ),
             );
-            _setState(SyncTransportConnectionState.disconnected);
           } else if (errCode == 'DEVICE_REVOKED' ||
               errCode == 'TOKEN_REUSE_DETECTED' ||
               statusCode == 403) {
@@ -2196,12 +2572,16 @@ class CloudSyncTransport
         case 'co_view_signal':
           final envelope = EncryptedCoViewEnvelope.tryFromJson(frame);
           if (envelope == null) return;
+          final frameSentAtMs = _cloudFiniteInt(frame['sentAtMs']);
+          final effectiveSentAtMs = frameSentAtMs > 0
+              ? frameSentAtMs
+              : _cloudFiniteInt(frame['serverTimeMs']);
           unawaited(
             _decryptAndEmitCoViewSignal(
               envelope: envelope,
               wireBytes: utf8.encode(rawText).length,
               signalId: _cloudNullableTrimmedString(frame['signalId']),
-              sentAtMs: _cloudFiniteInt(frame['sentAtMs']),
+              sentAtMs: effectiveSentAtMs,
               ttlMs: _cloudFiniteInt(frame['ttlMs']),
             ),
           );
@@ -2209,31 +2589,22 @@ class CloudSyncTransport
           final frameSpaceId =
               _cloudNullableTrimmedString(frame['spaceId']) ?? _config!.spaceId;
           if (frameSpaceId != _config!.spaceId) return;
-          final verified =
-              _cloudBool(frame['verifiedCryptographically']) ||
-              _cloudBool(frame['unbindProofVerified']);
           _manualDisconnect = true;
           _connected = false;
           _cancelReconnectTimer();
           unawaited(_closeWebSocket());
-          _remoteUnbindController.add(
-            RemoteUnbindSignal(
+          _setState(SyncTransportConnectionState.disconnected);
+          unawaited(
+            _emitVerifiedOrUnverifiedRemoteUnbind(
               spaceId: frameSpaceId,
-              initiatorMemberId: _cloudTrimmedString(
+              unboundByMemberId: _cloudTrimmedString(
                 frame['unboundByMemberId'],
               ),
-              unboundAtMs: _cloudFiniteInt(
-                frame['unboundAtMs'],
-                fallback: _nowMsProvider(),
-              ),
+              rawUnboundAtMs: _cloudFiniteInt(frame['unboundAtMs']),
+              unbindProof: _cloudTrimmedString(frame['unbindProof']),
               viaOfflineTombstone: false,
-              statusCode: RemoteUnbindSignal.httpStatusGone,
-              sourceTransport: SyncTransportKind.cloud,
-              reason: RemoteUnbindSignal.errorCodeSpaceUnbound,
-              verifiedCryptographically: verified,
             ),
           );
-          _setState(SyncTransportConnectionState.disconnected);
         case 'presence':
           final event = _cloudTrimmedString(frame['event']);
           final devId = _cloudTrimmedString(frame['deviceId']);
@@ -2263,33 +2634,48 @@ class CloudSyncTransport
   }
 
   bool _recordAndCheckCoViewReplay({
-    String? signalId,
-    int? sentAtMs,
+    required String authenticatedEnvelopeId,
+    required String authenticatedCipherFingerprint,
+    required int authenticatedSentAtMs,
+    required bool requirePositiveSentAtMs,
     int? ttlMs,
     required CoViewState state,
   }) {
-    final nowMs = _nowMsProvider();
-    if (sentAtMs != null && sentAtMs > 0 && ttlMs != null && ttlMs > 0) {
-      final maxWindowMs = max(ttlMs * 5, 60000);
-      if (nowMs - sentAtMs > maxWindowMs) {
+    final cleanFingerprint = authenticatedCipherFingerprint.trim();
+    final cleanSignalId = authenticatedEnvelopeId.trim();
+    if (cleanFingerprint.isEmpty) {
+      return false;
+    }
+    if (requirePositiveSentAtMs &&
+        (cleanSignalId.isEmpty || authenticatedSentAtMs <= 0)) {
+      return false;
+    }
+    final cipherReplayKey = 'c:$cleanFingerprint';
+    if (authenticatedSentAtMs > 0) {
+      final nowMs = _nowMsProvider();
+      final safeTtl = (ttlMs != null && ttlMs > 0) ? ttlMs : 60000;
+      final maxWindowMs = max(safeTtl * 5, 60000);
+      if (nowMs - authenticatedSentAtMs > maxWindowMs) {
         return false;
       }
     }
-    final cleanSignalId = signalId?.trim() ?? '';
-    if (cleanSignalId.isNotEmpty) {
-      if (_seenCoViewSignalIds.contains(cleanSignalId)) {
-        return false;
-      }
-      _seenCoViewSignalIds.add(cleanSignalId);
-      while (_seenCoViewSignalIds.length > _maxSeenCoViewSignals) {
-        _seenCoViewSignalIds.remove(_seenCoViewSignalIds.first);
-      }
+    if (_seenCoViewSignalIds.contains(cipherReplayKey) ||
+        (cleanSignalId.isNotEmpty &&
+            _seenCoViewSignalIds.contains('id:$cleanSignalId'))) {
+      return false;
     }
     final effectiveSender = state.effectiveSenderDeviceId;
     final leaderKey = '$effectiveSender|${state.sessionId}';
     final lastTs = _lastCoViewUpdatedAtByLeader[leaderKey];
     if (lastTs != null && state.updatedAtMs < lastTs) {
       return false;
+    }
+    _seenCoViewSignalIds.add(cipherReplayKey);
+    if (cleanSignalId.isNotEmpty) {
+      _seenCoViewSignalIds.add('id:$cleanSignalId');
+    }
+    while (_seenCoViewSignalIds.length > _maxSeenCoViewSignals) {
+      _seenCoViewSignalIds.remove(_seenCoViewSignalIds.first);
     }
     _lastCoViewUpdatedAtByLeader.remove(leaderKey);
     _lastCoViewUpdatedAtByLeader[leaderKey] = state.updatedAtMs;
@@ -2307,15 +2693,37 @@ class CloudSyncTransport
     int? ttlMs,
   }) async {
     if (_disposed || _config == null || !envelope.isValidAesGcm) return;
+    final resolvedEnvelopeId = envelope.envelopeId.trim().isNotEmpty
+        ? envelope.envelopeId.trim()
+        : (signalId?.trim() ?? '');
+    final resolvedSentAtMs = envelope.sentAtMs > 0
+        ? envelope.sentAtMs
+        : (sentAtMs ?? 0);
+    final effectiveEnvelope =
+        (resolvedEnvelopeId == envelope.envelopeId &&
+            resolvedSentAtMs == envelope.sentAtMs)
+        ? envelope
+        : EncryptedCoViewEnvelope(
+            keyVersion: envelope.keyVersion,
+            nonceB64: envelope.nonceB64,
+            ciphertextB64: envelope.ciphertextB64,
+            authTagB64: envelope.authTagB64,
+            aadB64: envelope.aadB64,
+            senderMemberId: envelope.senderMemberId,
+            senderDeviceId: envelope.senderDeviceId,
+            envelopeId: resolvedEnvelopeId,
+            sentAtMs: resolvedSentAtMs,
+            algorithm: envelope.algorithm,
+          );
     final plainJson = coViewDecryptor != null
         ? await coViewDecryptor!(
             spaceId: _config!.spaceId,
-            envelope: envelope,
+            envelope: effectiveEnvelope,
           )
         : await NativeAesGcmCoViewCipher.decryptViaChannel(
             _cryptoChannel,
             spaceId: _config!.spaceId,
-            envelope: envelope,
+            envelope: effectiveEnvelope,
           );
     if (_disposed || plainJson == null || plainJson.isEmpty) return;
     try {
@@ -2337,12 +2745,25 @@ class CloudSyncTransport
                 !LanAddressGuard.containsVaultOrTraversal(d.photoId),
           )
           .toList(growable: false);
-      final safeState = sanitizedDanmaku.length == state.activeDanmaku.length
+      final authSenderDev = effectiveEnvelope.senderDeviceId.trim();
+      final authSenderMem = effectiveEnvelope.senderMemberId.trim();
+      var safeState = sanitizedDanmaku.length == state.activeDanmaku.length
           ? state
           : state.copyWith(activeDanmaku: sanitizedDanmaku);
+      if (authSenderDev.isNotEmpty &&
+          safeState.signalSenderDeviceId?.trim() != authSenderDev) {
+        safeState = safeState.copyWith(signalSenderDeviceId: authSenderDev);
+      }
+      // R1-S-05 / R1-S-10：防重放严格绑定经过 AEAD 验签的密文指纹 + envelopeId 与认证时间戳
+      // （原生通道强验 sentAtMs > 0 与 AAD 绑定；密文指纹确保篡改外层 signalId/sentAtMs 亦绝无法重放）。
+      final cipherFingerprint = SyncCryptoHelper.sha256Hex(
+        '$authSenderDev|${effectiveEnvelope.nonceB64}|${effectiveEnvelope.authTagB64}|${effectiveEnvelope.ciphertextB64}',
+      );
       if (!_recordAndCheckCoViewReplay(
-        signalId: signalId,
-        sentAtMs: sentAtMs,
+        authenticatedEnvelopeId: effectiveEnvelope.envelopeId,
+        authenticatedCipherFingerprint: cipherFingerprint,
+        authenticatedSentAtMs: effectiveEnvelope.sentAtMs,
+        requirePositiveSentAtMs: coViewDecryptor == null,
         ttlMs: ttlMs,
         state: safeState,
       )) {
@@ -2354,6 +2775,17 @@ class CloudSyncTransport
         bytes: wireBytes,
       );
       _inboundCoViewController.add(safeState);
+      _authenticatedCoViewController.add(
+        AuthenticatedCoViewSignal(
+          state: safeState,
+          authenticatedSenderMemberId: authSenderMem,
+          authenticatedSenderDeviceId: authSenderDev,
+          envelopeId: effectiveEnvelope.envelopeId,
+          sentAtMs: effectiveEnvelope.sentAtMs > 0
+              ? effectiveEnvelope.sentAtMs
+              : safeState.updatedAtMs,
+        ),
+      );
     } catch (_) {
       // 密文验签或结构异常静默丢弃
     }
@@ -2471,9 +2903,11 @@ class CloudSyncTransport
   }
 
   Map<String, Object?> _toCloudEnvelopeJson(SyncEnvelopeV1 env) {
-    final opId = env.envelopeId.length >= 8
-        ? env.envelopeId
-        : 'op_${env.envelopeId.padLeft(8, '0')}';
+    // BE-P2-05：严禁改写短 envelopeId 以免破坏原生 v2 AAD 绑定，仅在为空时兜底生成。
+    final trimmedId = env.envelopeId.trim();
+    final opId = trimmedId.isNotEmpty
+        ? trimmedId
+        : 'op_${env.sentAtMs}_${SyncCryptoHelper.randomHex(6)}';
     final hlc =
         '${env.sentAtMs.toString().padLeft(15, '0')}:000000:${env.senderDeviceId}';
     return <String, Object?>{
@@ -2541,6 +2975,7 @@ class CloudSyncTransport
     await _stateController.close();
     await _inboundEnvelopeController.close();
     await _inboundCoViewController.close();
+    await _authenticatedCoViewController.close();
     await _trafficController.close();
     await _peersController.close();
     await _remoteUnbindController.close();

@@ -331,7 +331,11 @@ class _CoupleActivityFeedPageState extends State<CoupleActivityFeedPage> {
     unawaited(HapticsService.instance.trigger(HapticCue.lightTap));
     try {
       final theme = widget.theme;
-      final photo = widget.store.mergeEngine.photos[entry.photoId];
+      final String canonicalPhotoId = widget.store.mergeEngine
+          .resolveCanonicalPhotoId(entry.photoId);
+      final photo =
+          widget.store.mergeEngine.photos[canonicalPhotoId] ??
+          widget.store.mergeEngine.photos[entry.photoId];
       final title = photo?.caption.trim().isNotEmpty == true
           ? photo!.caption
           : '照片 ${entry.photoId}';
@@ -616,94 +620,111 @@ class _CoupleActivityFeedPageState extends State<CoupleActivityFeedPage> {
   }) {
     final bool isNarrow = spec.width < 360.0;
     final double topMaxW = spec.isPhoneLandscape ? 560.0 : spec.contentMaxWidth;
+    final double textScale = MediaQuery.textScalerOf(context).scale(1.0);
+    final bool hasMarkAllBtn =
+        _section == CoupleSafetyNetSection.activityFeed && unreadCount > 0;
+    final bool stackActionBelow =
+        hasMarkAllBtn && (spec.width <= 360.0 && textScale >= 1.35);
+
+    Widget buildMarkAllReadBtn() {
+      return clampResponsiveTextScale(
+        context: context,
+        maxScale: 1.15,
+        child: Semantics(
+          button: true,
+          label: '将全部 $unreadCount 条动态标为已阅',
+          child: SpringPressable(
+            key: const Key('activity_mark_all_read_btn'),
+            onTap: () {
+              unawaited(HapticsService.instance.trigger(HapticCue.lightTap));
+              widget.store.markAllActivitiesRead();
+              GlassToast.show(
+                context,
+                '已将 $unreadCount 条动态标为已阅',
+                theme: widget.theme,
+                icon: Icons.done_all_rounded,
+              );
+            },
+            borderRadius: 999,
+            child: Container(
+              constraints: const BoxConstraints(minHeight: 44),
+              alignment: Alignment.center,
+              padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 9),
+              decoration: BoxDecoration(
+                color: widget.theme.cardSurfaceBg,
+                borderRadius: BorderRadius.circular(999),
+                border: Border.all(
+                  color: widget.theme.cardBorderColor,
+                  width: 0.6,
+                ),
+              ),
+              child: Text(
+                '全部已阅',
+                maxLines: 1,
+                overflow: TextOverflow.ellipsis,
+                style: ThemeTypography.editorialCaptionStyle(
+                  color: widget.theme.textPrimary,
+                  fontSize: 11.8,
+                  fontWeight: FontWeight.w500,
+                ),
+              ),
+            ),
+          ),
+        ),
+      );
+    }
+
     return AppResponsiveStage(
       spec: spec,
       maxWidth: topMaxW,
       topPadding: spec.isCompactHeight ? 6 : 10,
       bottomPadding: spec.isCompactHeight ? 4 : 8,
-      child: Row(
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.stretch,
+        mainAxisSize: MainAxisSize.min,
         children: <Widget>[
-          if (Navigator.of(context).canPop()) ...<Widget>[
-            GalleryBackButton(theme: widget.theme),
-            const SizedBox(width: 8),
-          ],
-          Expanded(
-            child: Column(
-              crossAxisAlignment: CrossAxisAlignment.start,
-              children: <Widget>[
-                Text(
-                  '同框动态与共管安全网',
-                  maxLines: 1,
-                  overflow: TextOverflow.ellipsis,
-                  style: ThemeTypography.titleStyle(
-                    color: widget.theme.textPrimary,
-                    fontSize: isNarrow ? 18.0 : 20.5,
-                  ),
-                ),
-                Text(
-                  '5 分钟智能折叠不刷屏 · 30 天回收站防误删',
-                  maxLines: 1,
-                  overflow: TextOverflow.ellipsis,
-                  style: ThemeTypography.editorialCaptionStyle(
-                    color: widget.theme.textSecondary,
-                    fontSize: isNarrow ? 11.2 : 12,
-                  ),
-                ),
+          Row(
+            children: <Widget>[
+              if (Navigator.of(context).canPop()) ...<Widget>[
+                GalleryBackButton(theme: widget.theme),
+                const SizedBox(width: 8),
               ],
-            ),
-          ),
-          if (_section == CoupleSafetyNetSection.activityFeed &&
-              unreadCount > 0) ...<Widget>[
-            const SizedBox(width: 8),
-            clampResponsiveTextScale(
-              context: context,
-              maxScale: 1.15,
-              child: Semantics(
-                button: true,
-                label: '将全部 $unreadCount 条动态标为已阅',
-                child: SpringPressable(
-                  key: const Key('activity_mark_all_read_btn'),
-                  onTap: () {
-                    unawaited(
-                      HapticsService.instance.trigger(HapticCue.lightTap),
-                    );
-                    widget.store.markAllActivitiesRead();
-                    GlassToast.show(
-                      context,
-                      '已将 $unreadCount 条动态标为已阅',
-                      theme: widget.theme,
-                      icon: Icons.done_all_rounded,
-                    );
-                  },
-                  borderRadius: 999,
-                  child: Container(
-                    constraints: const BoxConstraints(minHeight: 44),
-                    alignment: Alignment.center,
-                    padding: const EdgeInsets.symmetric(
-                      horizontal: 12,
-                      vertical: 9,
-                    ),
-                    decoration: BoxDecoration(
-                      color: widget.theme.cardSurfaceBg,
-                      borderRadius: BorderRadius.circular(999),
-                      border: Border.all(
-                        color: widget.theme.cardBorderColor,
-                        width: 0.6,
+              Expanded(
+                child: Column(
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  children: <Widget>[
+                    Text(
+                      '同框动态与共管安全网',
+                      maxLines: textScale >= 1.35 ? 2 : 1,
+                      overflow: TextOverflow.ellipsis,
+                      style: ThemeTypography.titleStyle(
+                        color: widget.theme.textPrimary,
+                        fontSize: isNarrow ? 18.0 : 20.5,
                       ),
                     ),
-                    child: Text(
-                      '全部已阅',
-                      maxLines: 1,
+                    Text(
+                      '5 分钟智能折叠不刷屏 · 30 天回收站防误删',
+                      maxLines: textScale >= 1.35 ? 2 : 1,
                       overflow: TextOverflow.ellipsis,
                       style: ThemeTypography.editorialCaptionStyle(
-                        color: widget.theme.textPrimary,
-                        fontSize: 11.8,
-                        fontWeight: FontWeight.w500,
+                        color: widget.theme.textSecondary,
+                        fontSize: isNarrow ? 11.2 : 12,
                       ),
                     ),
-                  ),
+                  ],
                 ),
               ),
+              if (hasMarkAllBtn && !stackActionBelow) ...<Widget>[
+                const SizedBox(width: 8),
+                Flexible(flex: 0, child: buildMarkAllReadBtn()),
+              ],
+            ],
+          ),
+          if (stackActionBelow) ...<Widget>[
+            const SizedBox(height: 8),
+            Align(
+              alignment: Alignment.centerRight,
+              child: buildMarkAllReadBtn(),
             ),
           ],
         ],
@@ -731,11 +752,16 @@ class _CoupleActivityFeedPageState extends State<CoupleActivityFeedPage> {
                   horizontal: spec.horizontalPadding,
                   vertical: 6,
                 ),
-          child: clampResponsiveTextScale(
-            context: context,
-            maxScale: 1.15,
-            child: Row(
-              children: CoupleSafetyNetSection.values.map((sec) {
+          child: LayoutBuilder(
+            builder: (tabCtx, tabConstraints) {
+              final double textScale = MediaQuery.textScalerOf(
+                tabCtx,
+              ).scale(1.0);
+              final bool wrapTabs =
+                  (tabConstraints.maxWidth < 360.0 && textScale >= 1.35) ||
+                  (tabConstraints.maxWidth < 420.0 && textScale >= 1.65);
+
+              Widget buildSectionTab(CoupleSafetyNetSection sec) {
                 final selected = _section == sec;
                 final count = _countForSection(
                   sec,
@@ -746,87 +772,110 @@ class _CoupleActivityFeedPageState extends State<CoupleActivityFeedPage> {
                 final label = count > 0
                     ? '${_shortSectionLabel(sec)} $count'
                     : _shortSectionLabel(sec);
-                return Expanded(
-                  child: Padding(
-                    padding: EdgeInsets.only(
-                      right: sec == CoupleSafetyNetSection.values.last
-                          ? 0
-                          : (spec.width < 360 ? 6 : 8),
-                    ),
-                    child: Semantics(
-                      button: true,
-                      selected: selected,
-                      label: '${sec.label}，$count 项',
-                      child: SpringPressable(
-                        key: Key('safety_tab_${sec.keyName}'),
-                        onTap: () {
-                          unawaited(
-                            HapticsService.instance.trigger(
-                              HapticCue.glassSwitch,
-                            ),
-                          );
-                          setState(() => _section = sec);
-                        },
-                        borderRadius: widget.embedded ? 10 : 12,
-                        child: Container(
-                          constraints: const BoxConstraints(minHeight: 44),
-                          alignment: Alignment.center,
-                          padding: const EdgeInsets.symmetric(
-                            horizontal: 4,
-                            vertical: 8,
+                return clampResponsiveTextScale(
+                  context: tabCtx,
+                  maxScale: 1.15,
+                  child: Semantics(
+                    button: true,
+                    selected: selected,
+                    label: '${sec.label}，$count 项',
+                    child: SpringPressable(
+                      key: Key('safety_tab_${sec.keyName}'),
+                      onTap: () {
+                        unawaited(
+                          HapticsService.instance.trigger(
+                            HapticCue.glassSwitch,
                           ),
-                          decoration: widget.embedded
-                              ? BoxDecoration(
-                                  color: selected
-                                      ? widget.theme.accentSoft
-                                      : Colors.transparent,
-                                  borderRadius: BorderRadius.circular(10),
-                                  border: Border(
-                                    bottom: BorderSide(
-                                      color: selected
-                                          ? widget.theme.accent
-                                          : widget.theme.cardBorderColor,
-                                      width: selected ? 1.8 : 0.6,
-                                    ),
-                                  ),
-                                )
-                              : BoxDecoration(
-                                  color: selected
-                                      ? widget.theme.controlActiveBg
-                                      : widget.theme.cardSurfaceBg,
-                                  borderRadius: BorderRadius.circular(12),
-                                  border: Border.all(
+                        );
+                        setState(() => _section = sec);
+                      },
+                      borderRadius: widget.embedded ? 10 : 12,
+                      child: Container(
+                        constraints: const BoxConstraints(minHeight: 44),
+                        alignment: Alignment.center,
+                        padding: EdgeInsets.symmetric(
+                          horizontal: wrapTabs ? 12 : 4,
+                          vertical: 8,
+                        ),
+                        decoration: widget.embedded
+                            ? BoxDecoration(
+                                color: selected
+                                    ? widget.theme.accentSoft
+                                    : Colors.transparent,
+                                borderRadius: BorderRadius.circular(10),
+                                border: Border(
+                                  bottom: BorderSide(
                                     color: selected
-                                        ? Colors.transparent
+                                        ? widget.theme.accent
                                         : widget.theme.cardBorderColor,
-                                    width: 0.6,
+                                    width: selected ? 1.8 : 0.6,
                                   ),
                                 ),
-                          child: Text(
-                            label,
-                            maxLines: 1,
-                            overflow: TextOverflow.ellipsis,
-                            style: ThemeTypography.editorialCaptionStyle(
-                              color: widget.embedded
-                                  ? (selected
-                                        ? widget.theme.accent
-                                        : widget.theme.textSecondary)
-                                  : (selected
-                                        ? widget.theme.controlActiveFg
-                                        : widget.theme.textPrimary),
-                              fontSize: 12,
-                              fontWeight: selected
-                                  ? FontWeight.w600
-                                  : FontWeight.w500,
-                            ),
+                              )
+                            : BoxDecoration(
+                                color: selected
+                                    ? widget.theme.controlActiveBg
+                                    : widget.theme.cardSurfaceBg,
+                                borderRadius: BorderRadius.circular(12),
+                                border: Border.all(
+                                  color: selected
+                                      ? Colors.transparent
+                                      : widget.theme.cardBorderColor,
+                                  width: 0.6,
+                                ),
+                              ),
+                        child: Text(
+                          label,
+                          maxLines: 1,
+                          overflow: TextOverflow.ellipsis,
+                          style: ThemeTypography.editorialCaptionStyle(
+                            color: widget.embedded
+                                ? (selected
+                                      ? widget.theme.accent
+                                      : widget.theme.textSecondary)
+                                : (selected
+                                      ? widget.theme.controlActiveFg
+                                      : widget.theme.textPrimary),
+                            fontSize: 12,
+                            fontWeight: selected
+                                ? FontWeight.w600
+                                : FontWeight.w500,
                           ),
                         ),
                       ),
                     ),
                   ),
                 );
-              }).toList(growable: false),
-            ),
+              }
+
+              if (wrapTabs) {
+                return Align(
+                  alignment: Alignment.centerLeft,
+                  child: Wrap(
+                    spacing: 8,
+                    runSpacing: 6,
+                    children: CoupleSafetyNetSection.values
+                        .map(buildSectionTab)
+                        .toList(growable: false),
+                  ),
+                );
+              }
+
+              return Row(
+                children: CoupleSafetyNetSection.values.map((sec) {
+                  return Expanded(
+                    child: Padding(
+                      padding: EdgeInsets.only(
+                        right: sec == CoupleSafetyNetSection.values.last
+                            ? 0
+                            : (spec.width < 360 ? 6 : 8),
+                      ),
+                      child: buildSectionTab(sec),
+                    ),
+                  );
+                }).toList(growable: false),
+              );
+            },
           ),
         ),
         Expanded(
@@ -1338,59 +1387,111 @@ class _CoupleActivityFeedPageState extends State<CoupleActivityFeedPage> {
       child: Column(
         crossAxisAlignment: CrossAxisAlignment.start,
         children: <Widget>[
-          Row(
-            children: <Widget>[
-              Container(
-                width: 9,
-                height: 9,
-                decoration: BoxDecoration(
-                  shape: BoxShape.circle,
-                  color: isMine ? widget.theme.roseInk : widget.theme.accent,
-                ),
-              ),
-              const SizedBox(width: 8),
-              Expanded(
-                child: Text(
-                  '$actor · ${event.kind.label}',
-                  maxLines: 1,
-                  overflow: TextOverflow.ellipsis,
-                  style: ThemeTypography.sectionHeadingStyle(
-                    color: widget.theme.textPrimary,
-                    fontSize: 14.5,
-                  ),
-                ),
-              ),
-              if (event.mergedCount > 1) ...<Widget>[
-                const SizedBox(width: 6),
-                Container(
-                  key: Key('activity_merged_badge_${event.eventId}'),
-                  padding: const EdgeInsets.symmetric(
-                    horizontal: 8,
-                    vertical: 3,
-                  ),
-                  decoration: BoxDecoration(
-                    color: widget.theme.accentSoft,
-                    borderRadius: BorderRadius.circular(999),
-                  ),
-                  child: Text(
-                    '×${event.mergedCount}',
-                    style: ThemeTypography.monoMetaStyle(
-                      color: widget.theme.accent,
-                      fontSize: 11.2,
-                      fontWeight: FontWeight.w600,
+          LayoutBuilder(
+            builder: (headerCtx, headerConstraints) {
+              final double textScale = MediaQuery.textScalerOf(
+                headerCtx,
+              ).scale(1.0);
+              final bool wrapHeaderMeta =
+                  (headerConstraints.maxWidth < 320.0 && textScale >= 1.35) ||
+                  (headerConstraints.maxWidth < 380.0 && textScale >= 1.65);
+
+              final Widget titleRow = Row(
+                children: <Widget>[
+                  Container(
+                    width: 9,
+                    height: 9,
+                    decoration: BoxDecoration(
+                      shape: BoxShape.circle,
+                      color: isMine
+                          ? widget.theme.roseInk
+                          : widget.theme.accent,
                     ),
                   ),
-                ),
-                const SizedBox(width: 8),
-              ],
-              Text(
+                  const SizedBox(width: 8),
+                  Expanded(
+                    child: Text(
+                      '$actor · ${event.kind.label}',
+                      maxLines: wrapHeaderMeta ? 2 : 1,
+                      overflow: TextOverflow.ellipsis,
+                      style: ThemeTypography.sectionHeadingStyle(
+                        color: widget.theme.textPrimary,
+                        fontSize: 14.5,
+                      ),
+                    ),
+                  ),
+                ],
+              );
+
+              final Widget? mergedBadge = event.mergedCount > 1
+                  ? Container(
+                      key: Key('activity_merged_badge_${event.eventId}'),
+                      padding: const EdgeInsets.symmetric(
+                        horizontal: 8,
+                        vertical: 3,
+                      ),
+                      decoration: BoxDecoration(
+                        color: widget.theme.accentSoft,
+                        borderRadius: BorderRadius.circular(999),
+                      ),
+                      child: Text(
+                        '×${event.mergedCount}',
+                        maxLines: 1,
+                        overflow: TextOverflow.ellipsis,
+                        style: ThemeTypography.monoMetaStyle(
+                          color: widget.theme.accent,
+                          fontSize: 11.2,
+                          fontWeight: FontWeight.w600,
+                        ),
+                      ),
+                    )
+                  : null;
+
+              final Widget timeLabel = Text(
                 _formatRelativeTime(event.lastAtMs, nowMs),
+                maxLines: 1,
+                overflow: TextOverflow.ellipsis,
                 style: ThemeTypography.monoMetaStyle(
                   color: widget.theme.textSecondary,
                   fontSize: 11,
                 ),
-              ),
-            ],
+              );
+
+              if (wrapHeaderMeta) {
+                return Column(
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  children: <Widget>[
+                    titleRow,
+                    const SizedBox(height: 4),
+                    Padding(
+                      padding: const EdgeInsets.only(left: 17),
+                      child: Wrap(
+                        spacing: 8,
+                        runSpacing: 4,
+                        crossAxisAlignment: WrapCrossAlignment.center,
+                        children: <Widget>[
+                          ?mergedBadge,
+                          timeLabel,
+                        ],
+                      ),
+                    ),
+                  ],
+                );
+              }
+
+              return Row(
+                children: <Widget>[
+                  Expanded(child: titleRow),
+                  if (mergedBadge != null) ...<Widget>[
+                    const SizedBox(width: 6),
+                    mergedBadge,
+                    const SizedBox(width: 8),
+                  ] else
+                    const SizedBox(width: 8),
+                  Flexible(flex: 0, child: timeLabel),
+                ],
+              );
+            },
           ),
           const SizedBox(height: 6),
           Text(
@@ -1566,7 +1667,11 @@ class _CoupleActivityFeedPageState extends State<CoupleActivityFeedPage> {
     bool stretchHeight = false,
     double cardInnerWidth = 320.0,
   }) {
-    final photo = widget.store.mergeEngine.photos[entry.photoId];
+    final String canonicalPhotoId = widget.store.mergeEngine
+        .resolveCanonicalPhotoId(entry.photoId);
+    final photo =
+        widget.store.mergeEngine.photos[canonicalPhotoId] ??
+        widget.store.mergeEngine.photos[entry.photoId];
     final actor = _memberDisplayName(entry.deletedByMemberId);
     final remainDays = entry.remainingDaysAt(nowMs);
     final bool isBusy = _busyPhotoIds.contains(entry.photoId);
@@ -1835,14 +1940,18 @@ class _CoupleActivityFeedPageState extends State<CoupleActivityFeedPage> {
                         ),
                       ),
                       const SizedBox(width: 4),
-                      Text(
-                        '彻底删除',
-                        style: ThemeTypography.editorialCaptionStyle(
-                          color: widget.theme.dangerColor.withValues(
-                            alpha: isBusy ? 0.45 : 1.0,
+                      Flexible(
+                        child: Text(
+                          '彻底删除',
+                          maxLines: 1,
+                          overflow: TextOverflow.ellipsis,
+                          style: ThemeTypography.editorialCaptionStyle(
+                            color: widget.theme.dangerColor.withValues(
+                              alpha: isBusy ? 0.45 : 1.0,
+                            ),
+                            fontSize: 11.8,
+                            fontWeight: FontWeight.w600,
                           ),
-                          fontSize: 11.8,
-                          fontWeight: FontWeight.w600,
                         ),
                       ),
                     ],
@@ -2019,7 +2128,7 @@ class _CoupleActivityFeedPageState extends State<CoupleActivityFeedPage> {
         builder: (context) {
           final double textScale = MediaQuery.textScalerOf(context).scale(1.0);
           final bool stackUnhide =
-              cardInnerWidth < 280.0 || textScale >= 1.35;
+              cardInnerWidth < 300.0 || textScale >= 1.35;
           final Widget infoRow = Row(
             children: <Widget>[
               Semantics(
@@ -2043,7 +2152,7 @@ class _CoupleActivityFeedPageState extends State<CoupleActivityFeedPage> {
                       photo.caption.trim().isNotEmpty
                           ? photo.caption
                           : '照片 ${photo.photoId}',
-                      maxLines: 1,
+                      maxLines: stackUnhide ? 2 : 1,
                       overflow: TextOverflow.ellipsis,
                       style: ThemeTypography.sectionHeadingStyle(
                         color: widget.theme.textPrimary,
@@ -2055,7 +2164,7 @@ class _CoupleActivityFeedPageState extends State<CoupleActivityFeedPage> {
                       photo.dateLabel.isNotEmpty
                           ? '${photo.dateLabel} · 伴侣端正常可见'
                           : '伴侣端 100% 正常可见',
-                      maxLines: 1,
+                      maxLines: stackUnhide ? 2 : 1,
                       overflow: TextOverflow.ellipsis,
                       style: ThemeTypography.editorialCaptionStyle(
                         color: widget.theme.textSecondary,
@@ -2102,7 +2211,11 @@ class _CoupleActivityFeedPageState extends State<CoupleActivityFeedPage> {
         ),
       );
     }
-    final photo = widget.store.mergeEngine.photos[photoId];
+    final String canonicalPhotoId = widget.store.mergeEngine
+        .resolveCanonicalPhotoId(photoId);
+    final photo =
+        widget.store.mergeEngine.photos[canonicalPhotoId] ??
+        widget.store.mergeEngine.photos[photoId];
     final hash = photoId.codeUnits.fold<int>(0, (acc, c) => acc + c);
     const tones = <Color>[
       Color(0xFFD9CFC5),

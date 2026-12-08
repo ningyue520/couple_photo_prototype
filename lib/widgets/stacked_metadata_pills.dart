@@ -41,8 +41,8 @@ class MetadataPillSpec {
 ///   `SpringSimulation(1, 360, 29)` 驱动 3 枚胶囊在右对齐固定槽位内纯 `paint` 阶段平滑
 ///   向左弹性舒展为完整独立间距 `5dp`，120Hz 动画全程零 `markNeedsLayout()` 冒泡重排整行；
 /// - 开启 `reduceMotion` 下无过冲直达；触感 `light_tap`；
-/// - 极端窄屏（如 `320×568 @1.5x`）下按最小缩放下限优先收紧单枚文本省略，避免缩成蚂蚁字且零溢出；
-/// - 外包 `minHeight: 38dp` 透明舒适热区与 `RepaintBoundary`，零实时高斯模糊。
+/// - 极端窄屏（如 `320×568 @1.5x`）下按安全最小骨架宽优先收紧单枚文本省略，避免溢出与缩成蚂蚁字；
+/// - 外包 `44×44dp` 透明舒适热区与 `RepaintBoundary`，零实时高斯模糊。
 class StackedMetadataPills extends StatefulWidget {
   const StackedMetadataPills({
     super.key,
@@ -78,14 +78,18 @@ class _StackedMetadataPillsState extends State<StackedMetadataPills>
 
   late final AnimationController _controller;
   bool _hovered = false;
+  bool _suppressHoverUntilExit = false;
   bool _slotExpanded = false;
+  bool _lastEffectiveExpanded = false;
 
-  bool get _effectiveExpanded => widget.expanded || _hovered;
+  bool get _effectiveExpanded =>
+      widget.expanded || (_hovered && !_suppressHoverUntilExit);
 
   @override
   void initState() {
     super.initState();
     _slotExpanded = widget.expanded;
+    _lastEffectiveExpanded = _effectiveExpanded;
     _controller = AnimationController.unbounded(
       vsync: this,
       value: widget.expanded ? 1.0 : 0.0,
@@ -95,11 +99,20 @@ class _StackedMetadataPillsState extends State<StackedMetadataPills>
   @override
   void didUpdateWidget(covariant StackedMetadataPills oldWidget) {
     super.didUpdateWidget(oldWidget);
-    final bool prevExpanded = oldWidget.expanded || _hovered;
-    final bool nextExpanded = _effectiveExpanded;
-    if (prevExpanded != nextExpanded) {
-      _animateTo(nextExpanded);
+    if (widget.pills.isEmpty) {
+      _controller.stop();
+      _hovered = false;
+      _suppressHoverUntilExit = false;
+      _slotExpanded = false;
+      _lastEffectiveExpanded = false;
+      return;
     }
+    if (oldWidget.expanded && !widget.expanded && _hovered) {
+      _suppressHoverUntilExit = true;
+    } else if (widget.expanded) {
+      _suppressHoverUntilExit = false;
+    }
+    _syncEffectiveExpanded();
   }
 
   @override
@@ -121,14 +134,19 @@ class _StackedMetadataPillsState extends State<StackedMetadataPills>
     }
   }
 
-  void _setHovered(bool nextHovered) {
-    if (_hovered == nextHovered) return;
-    final bool prevEffective = _effectiveExpanded;
-    _hovered = nextHovered;
+  void _syncEffectiveExpanded() {
     final bool nextEffective = _effectiveExpanded;
-    if (prevEffective != nextEffective) {
+    if (_lastEffectiveExpanded != nextEffective) {
+      _lastEffectiveExpanded = nextEffective;
       _animateTo(nextEffective);
     }
+  }
+
+  void _setHovered(bool nextHovered) {
+    if (_hovered == nextHovered) return;
+    _hovered = nextHovered;
+    _suppressHoverUntilExit = false;
+    _syncEffectiveExpanded();
   }
 
   void _animateTo(bool expand) {
@@ -157,6 +175,11 @@ class _StackedMetadataPillsState extends State<StackedMetadataPills>
 
   void _handleTap() {
     V3HapticsBridge.trigger('light_tap');
+    if (widget.expanded && _hovered) {
+      _suppressHoverUntilExit = true;
+    } else if (!widget.expanded) {
+      _suppressHoverUntilExit = false;
+    }
     widget.onToggle();
   }
 
@@ -189,10 +212,28 @@ class _StackedMetadataPillsState extends State<StackedMetadataPills>
       alpha: theme.isLight ? 0.72 : 0.84,
     );
     final Color highlightBg = Color.alphaBlend(
-      theme.roseInk.withValues(alpha: theme.isLight ? 0.13 : 0.25),
+      theme.roseInk.withValues(alpha: theme.isLight ? 0.13 : 0.15),
       cutBorderColor,
     );
     final Color highlightFg = theme.roseInk;
+    final double pillHorizontalPad = compact ? 6.5 : 8.5;
+    final double pillIconSize = compact ? 10.5 : 11.5;
+    const double pillBorderWidth = 1.4;
+    const double pillIconGap = 2.5;
+
+    final List<double> minPillWidths = List<double>.generate(
+      visiblePills.length,
+      (index) {
+        final bool hasIcon = visiblePills[index].icon != null;
+        final double skeletonW =
+            pillBorderWidth * 2.0 +
+            pillHorizontalPad * 2.0 +
+            (hasIcon ? (pillIconSize + pillIconGap) : 0.0);
+        // 至少保留骨架宽 + 2dp 供 Flexible(Text) 优雅省略，彻底杜绝 RenderFlex overflow
+        return math.max(28.0, skeletonW + 2.0);
+      },
+      growable: false,
+    );
 
     final List<Widget> pillWidgets = List<Widget>.generate(
       visiblePills.length,
@@ -206,7 +247,7 @@ class _StackedMetadataPillsState extends State<StackedMetadataPills>
             minHeight: compact ? 24.0 : 26.0,
           ),
           padding: EdgeInsets.symmetric(
-            horizontal: compact ? 6.5 : 8.5,
+            horizontal: pillHorizontalPad,
             vertical: compact ? 3.5 : 4.2,
           ),
           decoration: BoxDecoration(
@@ -214,7 +255,7 @@ class _StackedMetadataPillsState extends State<StackedMetadataPills>
             color: fill,
             border: Border.all(
               color: cutBorderColor,
-              width: 1.4,
+              width: pillBorderWidth,
             ),
           ),
           child: Row(
@@ -224,10 +265,10 @@ class _StackedMetadataPillsState extends State<StackedMetadataPills>
               if (spec.icon != null) ...<Widget>[
                 Icon(
                   spec.icon,
-                  size: compact ? 10.5 : 11.5,
-                  color: fg.withValues(alpha: 0.9),
+                  size: pillIconSize,
+                  color: fg.withValues(alpha: fg.a * 0.9),
                 ),
-                const SizedBox(width: 2.5),
+                const SizedBox(width: pillIconGap),
               ],
               Flexible(
                 child: Text(
@@ -260,6 +301,7 @@ class _StackedMetadataPillsState extends State<StackedMetadataPills>
       expandedGap: 5.0,
       targetOverlap: targetOverlap,
       minScale: _minReadableScale,
+      minPillWidths: minPillWidths,
       children: pillWidgets,
     );
 
@@ -278,6 +320,8 @@ class _StackedMetadataPillsState extends State<StackedMetadataPills>
         child: Semantics(
           button: true,
           toggled: widget.expanded,
+          expanded: widget.expanded,
+          excludeSemantics: true,
           label: widget.expanded
               ? '已展开元信息标签：$semanticsSummary，轻点收拢'
               : '叠放元信息标签：$semanticsSummary，轻点展开',
@@ -289,7 +333,10 @@ class _StackedMetadataPillsState extends State<StackedMetadataPills>
               behavior: HitTestBehavior.opaque,
               onTap: _handleTap,
               child: ConstrainedBox(
-                constraints: const BoxConstraints(minHeight: 38.0),
+                constraints: const BoxConstraints(
+                  minWidth: 44.0,
+                  minHeight: 44.0,
+                ),
                 child: Align(
                   alignment: Alignment.centerRight,
                   widthFactor: 1.0,
@@ -315,6 +362,7 @@ class _StackedPillsLayout extends MultiChildRenderObjectWidget {
     required this.expandedGap,
     required this.targetOverlap,
     required this.minScale,
+    required this.minPillWidths,
     required super.children,
   });
 
@@ -323,6 +371,7 @@ class _StackedPillsLayout extends MultiChildRenderObjectWidget {
   final double expandedGap;
   final double targetOverlap;
   final double minScale;
+  final List<double> minPillWidths;
 
   @override
   _RenderStackedPillsLayout createRenderObject(BuildContext context) {
@@ -332,6 +381,7 @@ class _StackedPillsLayout extends MultiChildRenderObjectWidget {
       expandedGap,
       targetOverlap,
       minScale,
+      minPillWidths,
     );
   }
 
@@ -345,7 +395,8 @@ class _StackedPillsLayout extends MultiChildRenderObjectWidget {
       ..slotExpanded = slotExpanded
       ..expandedGap = expandedGap
       ..targetOverlap = targetOverlap
-      ..minScale = minScale;
+      ..minScale = minScale
+      ..minPillWidths = minPillWidths;
   }
 }
 
@@ -366,6 +417,7 @@ class _RenderStackedPillsLayout extends RenderBox
     this._expandedGap,
     this._targetOverlap,
     this._minScale,
+    this._minPillWidths,
   );
 
   Animation<double> _progressListenable;
@@ -414,8 +466,27 @@ class _RenderStackedPillsLayout extends RenderBox
     markNeedsLayout();
   }
 
+  List<double> _minPillWidths;
+  List<double> get minPillWidths => _minPillWidths;
+  set minPillWidths(List<double> value) {
+    if (_listDoubleEquals(_minPillWidths, value)) return;
+    _minPillWidths = value;
+    markNeedsLayout();
+  }
+
+  static bool _listDoubleEquals(List<double> a, List<double> b) {
+    if (identical(a, b)) return true;
+    if (a.length != b.length) return false;
+    for (int i = 0; i < a.length; i++) {
+      if ((a[i] - b[i]).abs() > 0.001) return false;
+    }
+    return true;
+  }
+
   final LayerHandle<TransformLayer> _transformLayer =
       LayerHandle<TransformLayer>();
+  final LayerHandle<ClipRectLayer> _clipRectLayer =
+      LayerHandle<ClipRectLayer>();
 
   List<RenderBox> _cachedChildren = const <RenderBox>[];
   List<Size> _cachedSizes = const <Size>[];
@@ -440,8 +511,104 @@ class _RenderStackedPillsLayout extends RenderBox
 
   @override
   void dispose() {
+    _clipRectLayer.layer = null;
     _transformLayer.layer = null;
     super.dispose();
+  }
+
+  double _safeMinWidthForIndex(int index) {
+    if (index >= 0 && index < _minPillWidths.length) {
+      return _minPillWidths[index];
+    }
+    return 28.0;
+  }
+
+  double _computeTrackTotalWidth(List<double> widths, {required bool expanded}) {
+    final int n = widths.length;
+    if (n == 0) return 0.0;
+    double cur = 0.0;
+    double total = 0.0;
+    for (int i = 0; i < n; i++) {
+      final double w = widths[i];
+      if (i > 0) {
+        final double prevW = widths[i - 1];
+        if (expanded) {
+          cur = cur + prevW + _expandedGap;
+        } else {
+          final double minVisible = math.min(prevW * 0.56, 28.0);
+          final double effectiveOverlap = math.min(
+            _targetOverlap,
+            math.max(6.0, prevW - minVisible),
+          );
+          cur = math.max(
+            cur + 8.0,
+            cur + prevW - effectiveOverlap,
+          );
+        }
+      }
+      if (cur + w > total) total = cur + w;
+    }
+    return total;
+  }
+
+  @override
+  double computeMinIntrinsicWidth(double height) {
+    if (childCount == 0) return 0.0;
+    final List<double> widths = <double>[];
+    RenderBox? child = firstChild;
+    int idx = 0;
+    while (child != null) {
+      final double naturalW = child.getMaxIntrinsicWidth(height);
+      final double floorW = _safeMinWidthForIndex(idx);
+      widths.add(math.min(naturalW, floorW));
+      final _StackedPillsParentData pd =
+          child.parentData! as _StackedPillsParentData;
+      child = pd.nextSibling;
+      idx += 1;
+    }
+    return _computeTrackTotalWidth(widths, expanded: _slotExpanded);
+  }
+
+  @override
+  double computeMaxIntrinsicWidth(double height) {
+    if (childCount == 0) return 0.0;
+    final List<double> widths = <double>[];
+    RenderBox? child = firstChild;
+    while (child != null) {
+      widths.add(child.getMaxIntrinsicWidth(height));
+      final _StackedPillsParentData pd =
+          child.parentData! as _StackedPillsParentData;
+      child = pd.nextSibling;
+    }
+    return _computeTrackTotalWidth(widths, expanded: _slotExpanded);
+  }
+
+  @override
+  double computeMinIntrinsicHeight(double width) {
+    double maxH = 0.0;
+    RenderBox? child = firstChild;
+    while (child != null) {
+      final double h = child.getMinIntrinsicHeight(double.infinity);
+      if (h > maxH) maxH = h;
+      final _StackedPillsParentData pd =
+          child.parentData! as _StackedPillsParentData;
+      child = pd.nextSibling;
+    }
+    return maxH;
+  }
+
+  @override
+  double computeMaxIntrinsicHeight(double width) {
+    double maxH = 0.0;
+    RenderBox? child = firstChild;
+    while (child != null) {
+      final double h = child.getMaxIntrinsicHeight(double.infinity);
+      if (h > maxH) maxH = h;
+      final _StackedPillsParentData pd =
+          child.parentData! as _StackedPillsParentData;
+      child = pd.nextSibling;
+    }
+    return maxH;
   }
 
   @override
@@ -512,9 +679,10 @@ class _RenderStackedPillsLayout extends RenderBox
 
     final double maxConstraintW = constraints.maxWidth;
     final double maxConstraintH = constraints.maxHeight;
+    // 首轮测量使用无界宽（单枚胶囊自身已设 singlePillMaxW），避免极窄父约束直接把带图标胶囊压爆 Row。
     final BoxConstraints childConstraints = BoxConstraints(
       minWidth: 0.0,
-      maxWidth: maxConstraintW.isFinite ? maxConstraintW : double.infinity,
+      maxWidth: double.infinity,
       minHeight: 0.0,
       maxHeight: maxConstraintH.isFinite ? maxConstraintH : double.infinity,
     );
@@ -541,8 +709,8 @@ class _RenderStackedPillsLayout extends RenderBox
     _maxChildHeight = maxHeight;
     _computeLayoutTracks();
 
-    // 窄屏防蚂蚁字：当自然宽度需要缩放低于 minScale 时，按虚拟可读预算优先收紧单枚胶囊上限
-    // （触发单枚文本优雅省略号截断，保持清晰字号不缩成蚂蚁字）。
+    // 窄屏防蚂蚁字与零溢出：当自然宽度需要缩放低于 minScale 时，按虚拟可读预算优先收紧单枚胶囊上限
+    // （每枚胶囊严格保底 >= 其骨架安全最小宽，确保带图标胶囊 0 RenderFlex overflow）。
     double naturalW = _slotExpanded
         ? _expandedTotalWidth
         : _collapsedTotalWidth;
@@ -555,19 +723,25 @@ class _RenderStackedPillsLayout extends RenderBox
       final double gaps = _slotExpanded
           ? (children.length - 1) * _expandedGap
           : 0.0;
-      final double availablePillSum = math.max(
-        children.length * 30.0,
-        virtualMaxW - gaps,
+      final List<double> floorWidths = List<double>.generate(
+        children.length,
+        (i) => math.min(sizes[i].width, _safeMinWidthForIndex(i)),
+        growable: false,
       );
-      double rawPillSum = 0.0;
-      for (final Size s in sizes) {
-        rawPillSum += s.width;
+      double minSum = 0.0;
+      double rawFlexSum = 0.0;
+      for (int i = 0; i < children.length; i++) {
+        minSum += floorWidths[i];
+        rawFlexSum += math.max(0.0, sizes[i].width - floorWidths[i]);
       }
-      if (rawPillSum > availablePillSum) {
-        final double shrinkRatio = availablePillSum / rawPillSum;
+      final double availablePillSum = math.max(minSum, virtualMaxW - gaps);
+      final double flexBudget = math.max(0.0, availablePillSum - minSum);
+      if (rawFlexSum > flexBudget && rawFlexSum > 0.001) {
+        final double flexRatio = flexBudget / rawFlexSum;
         double updatedMaxH = 0.0;
         for (int i = 0; i < children.length; i++) {
-          final double capW = math.max(28.0, sizes[i].width * shrinkRatio);
+          final double extraW = math.max(0.0, sizes[i].width - floorWidths[i]);
+          final double capW = floorWidths[i] + extraW * flexRatio;
           children[i].layout(
             BoxConstraints(
               minWidth: 0.0,
@@ -593,7 +767,7 @@ class _RenderStackedPillsLayout extends RenderBox
     if (maxConstraintW.isFinite &&
         maxConstraintW > 0.0 &&
         naturalW > maxConstraintW) {
-      _paintScale = (maxConstraintW / naturalW).clamp(0.76, 1.0);
+      _paintScale = (maxConstraintW / naturalW).clamp(0.01, 1.0);
     } else {
       _paintScale = 1.0;
     }
@@ -632,15 +806,16 @@ class _RenderStackedPillsLayout extends RenderBox
     if (_cachedChildren.isEmpty) return false;
     final double scale = _paintScale > 0.001 ? _paintScale : 1.0;
     final double progress = _progressListenable.value.clamp(-0.08, 1.08);
-    final Offset virtualPos = position / scale;
     for (int i = _cachedChildren.length - 1; i >= 0; i--) {
       final RenderBox child = _cachedChildren[i];
       final Offset childPos = _childVirtualOffset(i, progress);
-      final bool isHit = result.addWithPaintOffset(
-        offset: childPos * scale,
+      final Matrix4 transform = Matrix4.diagonal3Values(scale, scale, 1.0)
+        ..setTranslationRaw(childPos.dx * scale, childPos.dy * scale, 0.0);
+      final bool isHit = result.addWithPaintTransform(
+        transform: transform,
         position: position,
         hitTest: (BoxHitTestResult result, Offset transformed) {
-          return child.hitTest(result, position: virtualPos - childPos);
+          return child.hitTest(result, position: transformed);
         },
       );
       if (isHit) return true;
@@ -650,8 +825,24 @@ class _RenderStackedPillsLayout extends RenderBox
 
   @override
   void paint(PaintingContext context, Offset offset) {
-    if (_cachedChildren.isEmpty) return;
+    if (_cachedChildren.isEmpty) {
+      _clipRectLayer.layer = null;
+      _transformLayer.layer = null;
+      return;
+    }
     final double progress = _progressListenable.value.clamp(-0.08, 1.08);
+    final double scale = _paintScale > 0.001 ? _paintScale : 1.0;
+    final double virtualW = size.width / scale;
+
+    double minLeft = double.infinity;
+    double maxRight = double.negativeInfinity;
+    for (int i = 0; i < _cachedChildren.length; i++) {
+      final Offset childPos = _childVirtualOffset(i, progress);
+      final double right = childPos.dx + _cachedSizes[i].width;
+      if (childPos.dx < minLeft) minLeft = childPos.dx;
+      if (right > maxRight) maxRight = right;
+    }
+    final bool needsClip = minLeft < -0.01 || maxRight > virtualW + 0.01;
 
     void paintChildrenInVirtualSpace(
       PaintingContext innerContext,
@@ -663,23 +854,38 @@ class _RenderStackedPillsLayout extends RenderBox
       }
     }
 
-    if (_paintScale >= 0.999) {
-      _transformLayer.layer = null;
-      paintChildrenInVirtualSpace(context, offset);
-      return;
+    void paintScaled(PaintingContext innerContext, Offset innerOffset) {
+      if (_paintScale >= 0.999) {
+        _transformLayer.layer = null;
+        paintChildrenInVirtualSpace(innerContext, innerOffset);
+        return;
+      }
+
+      final Matrix4 scaleMatrix = Matrix4.diagonal3Values(
+        _paintScale,
+        _paintScale,
+        1.0,
+      );
+      _transformLayer.layer = innerContext.pushTransform(
+        needsCompositing,
+        innerOffset,
+        scaleMatrix,
+        paintChildrenInVirtualSpace,
+        oldLayer: _transformLayer.layer,
+      );
     }
 
-    final Matrix4 scaleMatrix = Matrix4.diagonal3Values(
-      _paintScale,
-      _paintScale,
-      1.0,
-    );
-    _transformLayer.layer = context.pushTransform(
-      needsCompositing,
-      offset,
-      scaleMatrix,
-      paintChildrenInVirtualSpace,
-      oldLayer: _transformLayer.layer,
-    );
+    if (needsClip) {
+      _clipRectLayer.layer = context.pushClipRect(
+        needsCompositing,
+        offset,
+        Offset.zero & size,
+        paintScaled,
+        oldLayer: _clipRectLayer.layer,
+      );
+    } else {
+      _clipRectLayer.layer = null;
+      paintScaled(context, offset);
+    }
   }
 }

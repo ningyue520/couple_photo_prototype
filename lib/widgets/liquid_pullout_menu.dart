@@ -1,3 +1,4 @@
+import 'dart:async';
 import 'dart:math' as math;
 import 'dart:ui' as ui;
 
@@ -201,6 +202,9 @@ LiquidPulloutMenuGeometry computeLiquidPulloutMenuGeometry({
 }
 
 /// 构造圆钮、粘连液滴桥接弧线与 22dp 圆角浮卡的一体化无缝液态轮廓路径。
+///
+/// 全程采用单一闭合平滑外轮廓 `arcTo` + `cubicTo` 一笔绘成，零 `Path.combine` 布尔运算开销，
+/// 保障 120Hz 弹开/吸回全帧顺滑。
 Path buildLiquidPulloutUnifiedPath({
   required Offset knobCenter,
   required double knobRadius,
@@ -220,12 +224,8 @@ Path buildLiquidPulloutUnifiedPath({
     0.0,
     math.min(cardRect.width * 0.5, cardRect.height * 0.5),
   );
-  final Path cardPath = Path()
-    ..addRRect(
-      RRect.fromRectAndRadius(cardRect, Radius.circular(safeRadius)),
-    );
 
-  // 当浮卡与圆钮处于垂直衔接态且水平范围相近时，构造柔滑凹腰液滴桥接路径做布尔并集融合。
+  // 当浮卡与圆钮处于垂直衔接态且水平范围相近时，构造单一闭合平滑液滴外轮廓。
   final bool horizontalAligned =
       knobCenter.dx >= cardRect.left - knobRadius * 0.5 &&
       knobCenter.dx <= cardRect.right + knobRadius * 0.5;
@@ -234,106 +234,253 @@ Path buildLiquidPulloutUnifiedPath({
       : cardRect.top - (knobCenter.dy + knobRadius);
 
   if (!horizontalAligned || verticalGap > 48.0 || unitP < 0.10) {
-    return Path.combine(PathOperation.union, knobPath, cardPath);
+    return Path()
+      ..addOval(Rect.fromCircle(center: knobCenter, radius: knobRadius))
+      ..addRRect(
+        RRect.fromRectAndRadius(cardRect, Radius.circular(safeRadius)),
+      );
+  }
+
+  final double cx = knobCenter.dx;
+  final double cy = knobCenter.dy;
+  final double r = knobRadius;
+  final double left = cardRect.left;
+  final double right = cardRect.right;
+  final double top = cardRect.top;
+  final double bottom = cardRect.bottom;
+
+  final bool flushRight = (cx + r) >= (right - safeRadius - 2.0);
+  final bool flushLeft = (cx - r) <= (left + safeRadius + 2.0);
+  final double alphaL = flushLeft ? 0.90 : 0.62;
+  final double alphaR = flushRight ? 0.90 : 0.62;
+  final double maxCosAlpha = math.max(math.cos(alphaL), math.cos(alphaR));
+
+  // 动画早期卡片边缘尚未离开圆钮接点外侧（cy ± r*0.90 且距接点 >= 1.5dp）或宽度过窄时，
+  // 用单一连续平滑圆角外包络过渡，彻底避免颈部贝塞尔曲线倒折自交（零 PathOps）。
+  final bool deeplyOverlapped = !opensAbove
+      ? top < math.max(cy + r * 0.90, cy + r * maxCosAlpha + 1.5)
+      : bottom > math.min(cy - r * 0.90, cy - r * maxCosAlpha - 1.5);
+  if (deeplyOverlapped || cardRect.width < r * 2.1 || cardRect.height < safeRadius * 2.0 + 2.0) {
+    final Rect envelope = Rect.fromLTRB(
+      math.min(left, cx - r),
+      math.min(top, cy - r),
+      math.max(right, cx + r),
+      math.max(bottom, cy + r),
+    );
+    final double envR = math.min(
+      math.max(r, safeRadius),
+      math.min(envelope.width * 0.5, envelope.height * 0.5),
+    );
+    return Path()
+      ..addRRect(RRect.fromRectAndRadius(envelope, Radius.circular(envR)));
   }
 
   final double neckJoinStrength = ((unitP - 0.10) / 0.90).clamp(0.0, 1.0);
-  final double knobHalfSpread = knobRadius * (0.58 + 0.08 * neckJoinStrength);
-  final double topLeftX = knobCenter.dx - knobHalfSpread;
-  final double topRightX = knobCenter.dx + knobHalfSpread;
+  final double leftAvailable = math.max(6.0, cx - left);
+  final double rightAvailable = math.max(6.0, right - cx);
+  final double leftShoulder = math.min(24.0, leftAvailable * 0.45);
+  final double rightShoulder = math.min(24.0, rightAvailable * 0.45);
+  final double waistHalf = r * (0.34 + 0.14 * (1.0 - neckJoinStrength));
 
-  // 左侧留更宽润的液滴肩弧、右侧顺滑接续右上圆角弧线，贴合实机效果图的高定比例。
-  final double leftAvailable = math.max(8.0, knobCenter.dx - cardRect.left);
-  final double rightAvailable = math.max(6.0, cardRect.right - knobCenter.dx);
-  final double leftShoulder = math.min(28.0, leftAvailable * 0.34);
-  final double rightShoulder = math.min(18.0, rightAvailable * 0.78);
-  final double baseLeftMin =
-      cardRect.left + math.min(safeRadius * 0.55, cardRect.width * 0.25);
-  final double baseLeftMax = math.max(baseLeftMin, cardRect.right - 10.0);
-  final double baseLeftX = (knobCenter.dx - leftShoulder).clamp(
-    baseLeftMin,
-    baseLeftMax,
+  final double baseLeftX = (cx - leftShoulder).clamp(
+    left + safeRadius,
+    math.max(left + safeRadius, cx - r * 0.45),
   );
-  final double baseRightMin = math.min(baseLeftX + 8.0, cardRect.right - 2.0);
-  final double baseRightMax = math.max(baseRightMin, cardRect.right - 2.0);
-  final double baseRightX = (knobCenter.dx + rightShoulder).clamp(
-    baseRightMin,
-    baseRightMax,
+  final double baseRightX = (cx + rightShoulder).clamp(
+    math.min(cx + r * 0.45, right - safeRadius),
+    right - safeRadius,
   );
-
-  // 凹腰收缩控制点，随拉展进度自然收束成丝滑水滴细腰（严格保障上下界不倒挂）。
-  final double waistHalf = knobRadius * (0.34 + 0.14 * (1.0 - neckJoinStrength));
-  final double waistLeftMin = math.min(baseLeftX, knobCenter.dx - 2.0);
-  final double waistLeftMax = math.max(baseLeftX, knobCenter.dx - 2.0);
-  final double waistLeftX = (knobCenter.dx - waistHalf).clamp(
-    waistLeftMin,
-    waistLeftMax,
+  final double waistLeftX = (cx - waistHalf).clamp(
+    math.min(baseLeftX, cx - 2.0),
+    math.max(baseLeftX, cx - 2.0),
   );
-  final double waistRightMin = math.min(knobCenter.dx + 2.0, baseRightX);
-  final double waistRightMax = math.max(knobCenter.dx + 2.0, baseRightX);
-  final double waistRightX = (knobCenter.dx + waistHalf).clamp(
-    waistRightMin,
-    waistRightMax,
+  final double waistRightX = (cx + waistHalf).clamp(
+    math.min(cx + 2.0, baseRightX),
+    math.max(cx + 2.0, baseRightX),
   );
 
-  final Path bridgePath = Path();
+  final Path path = Path();
+  final Rect knobBounds = Rect.fromCircle(center: knobCenter, radius: r);
+
   if (!opensAbove) {
-    // 顶部嵌进圆钮下弧内 4dp，底部嵌进浮卡顶缘内 6dp，保证 union 后绝对 0 接缝。
-    final double bridgeTopY = knobCenter.dy + knobRadius * 0.48;
-    final double bridgeBotY = math.max(bridgeTopY + 2.0, cardRect.top + 6.0);
-    final double spanY = bridgeBotY - bridgeTopY;
-    bridgePath
-      ..moveTo(topLeftX, bridgeTopY)
-      ..cubicTo(
-        waistLeftX,
-        bridgeTopY + spanY * 0.44,
-        waistLeftX,
-        bridgeBotY - spanY * 0.24,
-        baseLeftX,
-        bridgeBotY,
-      )
-      ..lineTo(baseRightX, bridgeBotY)
-      ..cubicTo(
-        waistRightX,
-        bridgeBotY - spanY * 0.24,
-        waistRightX,
-        bridgeTopY + spanY * 0.44,
-        topRightX,
-        bridgeTopY,
-      )
-      ..close();
-  } else {
-    final double bridgeBotY = knobCenter.dy - knobRadius * 0.48;
-    final double bridgeTopY = math.min(bridgeBotY - 2.0, cardRect.bottom - 6.0);
-    final double spanY = bridgeBotY - bridgeTopY;
-    bridgePath
-      ..moveTo(topLeftX, bridgeBotY)
-      ..cubicTo(
-        waistLeftX,
-        bridgeBotY - spanY * 0.44,
-        waistLeftX,
-        bridgeTopY + spanY * 0.24,
-        baseLeftX,
-        bridgeTopY,
-      )
-      ..lineTo(baseRightX, bridgeTopY)
-      ..cubicTo(
-        waistRightX,
-        bridgeTopY + spanY * 0.24,
-        waistRightX,
-        bridgeBotY - spanY * 0.44,
-        topRightX,
-        bridgeBotY,
-      )
-      ..close();
-  }
+    // 向下展开：顺时针一笔画完 圆钮优弧 → 右凹腰 → 浮卡右/下/左/左上 → 左凹腰 → 闭环
+    final double aL = math.pi * 0.5 + alphaL;
+    final double aR = math.pi * 0.5 - alphaR;
+    final double knobLX = cx + r * math.cos(aL);
+    final double knobLY = cy + r * math.sin(aL);
+    final double knobRX = cx + r * math.cos(aR);
+    final double knobRY = cy + r * math.sin(aR);
 
-  final Path knobWithBridge = Path.combine(
-    PathOperation.union,
-    knobPath,
-    bridgePath,
-  );
-  return Path.combine(PathOperation.union, knobWithBridge, cardPath);
+    path
+      ..moveTo(knobLX, knobLY)
+      ..arcTo(knobBounds, aL, 2.0 * math.pi - alphaL - alphaR, false);
+
+    if (flushRight) {
+      final double targetY = top + safeRadius;
+      final double spanY = math.max(2.0, targetY - knobRY);
+      final double pinchX = math.min(right, knobRX + (right - knobRX) * 0.16);
+      path.cubicTo(
+        pinchX,
+        knobRY + spanY * 0.42,
+        right,
+        knobRY + spanY * 0.68,
+        right,
+        targetY,
+      );
+    } else {
+      final double spanY = math.max(2.0, top - knobRY);
+      path
+        ..cubicTo(
+          waistRightX,
+          knobRY + spanY * 0.44,
+          waistRightX,
+          top - spanY * 0.16,
+          baseRightX,
+          top,
+        )
+        ..lineTo(right - safeRadius, top)
+        ..arcToPoint(
+          Offset(right, top + safeRadius),
+          radius: Radius.circular(safeRadius),
+        );
+    }
+
+    path
+      ..lineTo(right, bottom - safeRadius)
+      ..arcToPoint(
+        Offset(right - safeRadius, bottom),
+        radius: Radius.circular(safeRadius),
+      )
+      ..lineTo(left + safeRadius, bottom)
+      ..arcToPoint(
+        Offset(left, bottom - safeRadius),
+        radius: Radius.circular(safeRadius),
+      )
+      ..lineTo(left, top + safeRadius);
+
+    if (flushLeft) {
+      final double startY = top + safeRadius;
+      final double spanY = math.max(2.0, startY - knobLY);
+      final double pinchX = math.max(left, knobLX - (knobLX - left) * 0.16);
+      path.cubicTo(
+        left,
+        knobLY + spanY * 0.68,
+        pinchX,
+        knobLY + spanY * 0.42,
+        knobLX,
+        knobLY,
+      );
+    } else {
+      final double spanY = math.max(2.0, top - knobLY);
+      path.arcToPoint(
+        Offset(left + safeRadius, top),
+        radius: Radius.circular(safeRadius),
+      );
+      if (baseLeftX > left + safeRadius + 0.5) {
+        path.lineTo(baseLeftX, top);
+      }
+      path.cubicTo(
+        waistLeftX,
+        top - spanY * 0.16,
+        waistLeftX,
+        knobLY + spanY * 0.44,
+        knobLX,
+        knobLY,
+      );
+    }
+
+    path.close();
+    return path;
+  } else {
+    // 向上展开（圆钮在浮卡下方）：顺时针一笔画完 圆钮下优弧 → 左凹腰 → 浮卡左/上/右/右下 → 右凹腰 → 闭环
+    final double aR = -math.pi * 0.5 + alphaR;
+    final double aL = -math.pi * 0.5 - alphaL;
+    final double knobRX = cx + r * math.cos(aR);
+    final double knobRY = cy + r * math.sin(aR);
+    final double knobLX = cx + r * math.cos(aL);
+    final double knobLY = cy + r * math.sin(aL);
+
+    path
+      ..moveTo(knobRX, knobRY)
+      ..arcTo(knobBounds, aR, 2.0 * math.pi - alphaL - alphaR, false);
+
+    if (flushLeft) {
+      final double targetY = bottom - safeRadius;
+      final double spanY = math.max(2.0, knobLY - targetY);
+      final double pinchX = math.max(left, knobLX - (knobLX - left) * 0.16);
+      path.cubicTo(
+        pinchX,
+        knobLY - spanY * 0.42,
+        left,
+        knobLY - spanY * 0.68,
+        left,
+        targetY,
+      );
+    } else {
+      final double spanY = math.max(2.0, knobLY - bottom);
+      path
+        ..cubicTo(
+          waistLeftX,
+          knobLY - spanY * 0.44,
+          waistLeftX,
+          bottom + spanY * 0.16,
+          baseLeftX,
+          bottom,
+        )
+        ..lineTo(left + safeRadius, bottom)
+        ..arcToPoint(
+          Offset(left, bottom - safeRadius),
+          radius: Radius.circular(safeRadius),
+        );
+    }
+
+    path
+      ..lineTo(left, top + safeRadius)
+      ..arcToPoint(
+        Offset(left + safeRadius, top),
+        radius: Radius.circular(safeRadius),
+      )
+      ..lineTo(right - safeRadius, top)
+      ..arcToPoint(
+        Offset(right, top + safeRadius),
+        radius: Radius.circular(safeRadius),
+      )
+      ..lineTo(right, bottom - safeRadius);
+
+    if (flushRight) {
+      final double startY = bottom - safeRadius;
+      final double spanY = math.max(2.0, knobRY - startY);
+      final double pinchX = math.min(right, knobRX + (right - knobRX) * 0.16);
+      path.cubicTo(
+        right,
+        knobRY - spanY * 0.68,
+        pinchX,
+        knobRY - spanY * 0.42,
+        knobRX,
+        knobRY,
+      );
+    } else {
+      final double spanY = math.max(2.0, knobRY - bottom);
+      path.arcToPoint(
+        Offset(right - safeRadius, bottom),
+        radius: Radius.circular(safeRadius),
+      );
+      if (baseRightX < right - safeRadius - 0.5) {
+        path.lineTo(baseRightX, bottom);
+      }
+      path.cubicTo(
+        waistRightX,
+        bottom + spanY * 0.16,
+        waistRightX,
+        knobRY - spanY * 0.44,
+        knobRX,
+        knobRY,
+      );
+    }
+
+    path.close();
+    return path;
+  }
 }
 
 /// 在全屏看图页右上角「更多操作」圆钮处原地拉出磨砂液态吸附轻菜单。
@@ -349,7 +496,7 @@ Future<T?> showLiquidPulloutMenu<T>({
   GlobalKey? anchorKey,
   Rect? anchorRect,
   bool dismissOnViewportResize = true,
-  bool enableBlur = true,
+  bool enableBlur = false,
   bool useRootNavigator = false,
   String semanticRouteLabel = '更多操作菜单',
   int maxPrimaryActions = 4,
@@ -469,7 +616,7 @@ class LiquidPulloutMenu extends StatefulWidget {
     this.anchorKey,
     this.initialAnchorRect,
     this.dismissOnViewportResize = true,
-    this.enableBlur = true,
+    this.enableBlur = false,
     this.semanticRouteLabel = '更多操作菜单',
     this.maxPrimaryActions = 4,
   });
@@ -503,6 +650,11 @@ class _LiquidPulloutMenuState extends State<LiquidPulloutMenu> {
   static const _SuctionReverseCurve _reverseCurve = _SuctionReverseCurve();
   final ScrollController _scrollController = ScrollController();
   final GlobalKey _measuredContentKey = GlobalKey();
+  final ValueNotifier<double> _contentOpacityNotifier = ValueNotifier<double>(
+    1.0,
+  );
+  late final Animation<double> _contentOpacityAnimation =
+      Animation<double>.fromValueListenable(_contentOpacityNotifier);
   double? _measuredCardHeight;
   bool _showBottomScrollFade = false;
   Size? _initialViewportSize;
@@ -520,6 +672,7 @@ class _LiquidPulloutMenuState extends State<LiquidPulloutMenu> {
   void dispose() {
     _scrollController.removeListener(_updateBottomScrollFade);
     _scrollController.dispose();
+    _contentOpacityNotifier.dispose();
     super.dispose();
   }
 
@@ -589,7 +742,8 @@ class _LiquidPulloutMenuState extends State<LiquidPulloutMenu> {
     _actionDispatched = true;
     HapticsService.instance.trigger(HapticCue.lightTap);
     widget.onRequestDismiss();
-    action.onTap();
+    // 退场后通过微任务调度动作回调，避免与当前弹出路由 pop 产生同步焦点/路由栈竞态。
+    unawaited(Future<void>.microtask(action.onTap));
   }
 
   double _evaluatePulloutProgress(double raw, bool isReversing, bool reduce) {
@@ -606,9 +760,11 @@ class _LiquidPulloutMenuState extends State<LiquidPulloutMenu> {
 
   Color _resolveSurfaceFill(AdaptivePhotoTheme theme) {
     // 完整适配 6 套 GalleryThemePack 主题与暗房看图氛围：
-    // 浅色系采用高透奶白/冰雾/青瓷/冷灰磨砂浮卡，深色系采用静谧暖炭/石墨暗房玻璃。
+    // 默认采用高定半透玻璃填色（零实时 BackdropFilter，保证看图/弹幕 120Hz 满帧）。
     final Color base = theme.isLight ? theme.paperFrameBg : theme.glassFillElevated;
-    final double alpha = theme.isLight ? 0.91 : 0.90;
+    final double alpha = widget.enableBlur
+        ? (theme.isLight ? 0.91 : 0.90)
+        : (theme.isLight ? 0.95 : 0.94);
     return base.withValues(alpha: alpha);
   }
 
@@ -621,7 +777,14 @@ class _LiquidPulloutMenuState extends State<LiquidPulloutMenu> {
   @override
   Widget build(BuildContext context) {
     final Size screenSize = MediaQuery.sizeOf(context);
-    final EdgeInsets safePadding = MediaQuery.paddingOf(context);
+    final EdgeInsets rawSafePadding = MediaQuery.paddingOf(context);
+    final double keyboardBottom = MediaQuery.viewInsetsOf(context).bottom;
+    final EdgeInsets safePadding = rawSafePadding.copyWith(
+      bottom: math.max(rawSafePadding.bottom, keyboardBottom),
+    );
+    final double textScale = MediaQuery.textScalerOf(context)
+        .scale(1.0)
+        .clamp(1.0, 2.0);
     final bool reduceMotion = AppMotion.reduceMotionOf(context);
     _checkViewportResize(screenSize);
 
@@ -658,12 +821,14 @@ class _LiquidPulloutMenuState extends State<LiquidPulloutMenu> {
     final Color surfaceFill = _resolveSurfaceFill(theme);
     final Color barrierColor = _resolveBarrierColor(theme);
 
-    // 预估首帧卡片高度（首帧后立刻替换为精准实测高度，零跳动）。
+    // 预估首帧卡片高度按有效 textScale 缩放，消除 1.5x 大字号首帧背景框偏矮突跳。
+    final double estPrimaryRowH = math.max(44.0, 38.0 * textScale);
+    final double estSecondaryRowH = math.max(42.0, 35.0 * textScale);
     final double estimatedHeight =
         12.0 +
-        primaryActions.length * 38.0 +
+        primaryActions.length * estPrimaryRowH +
         (primaryActions.isNotEmpty && secondaryActions.isNotEmpty ? 9.0 : 0.0) +
-        secondaryActions.length * 35.0;
+        secondaryActions.length * estSecondaryRowH;
     final double targetCardHeight =
         (_measuredCardHeight ?? estimatedHeight).clamp(56.0, geo.maxCardHeight);
     final double actualCardTop = geo.opensAbove
@@ -833,6 +998,7 @@ class _LiquidPulloutMenuState extends State<LiquidPulloutMenu> {
           final double contentOpacity = reduceMotion
               ? unitP
               : ((unitP - 0.18) / 0.64).clamp(0.0, 1.0);
+          _contentOpacityNotifier.value = contentOpacity;
 
           // 微弱透视缩放弹簧矩阵（仅非 reduceMotion 时附加，增强液态拉展空间感）。
           final double contentScaleX = reduceMotion
@@ -861,8 +1027,30 @@ class _LiquidPulloutMenuState extends State<LiquidPulloutMenu> {
             geo.opensAbove ? 1.0 : -1.0,
           );
 
+          // 仅在显式开启 enableBlur 且展开静止后启用适度轻量模糊，动画期与默认态 0 模糊保 120Hz。
           final bool shouldBlur =
-              widget.enableBlur && !reduceMotion && surfaceFill.a < 0.95;
+              widget.enableBlur &&
+              !reduceMotion &&
+              widget.animation.status == AnimationStatus.completed &&
+              surfaceFill.a < 0.95;
+
+          // 收紧渲染层至锚点+浮卡最小包围盒（外扩 18dp 容阴影），避免全屏绘制与全屏离屏层。
+          final Rect rawPathBounds = unifiedPath.getBounds();
+          final Rect screenBounds = Offset.zero & screenSize;
+          final Rect surfaceBounds = rawPathBounds
+              .inflate(18.0)
+              .intersect(screenBounds);
+          final Rect safeSurfaceBounds =
+              (surfaceBounds.width > 1.0 && surfaceBounds.height > 1.0)
+              ? surfaceBounds
+              : screenBounds;
+          final Path localUnifiedPath = unifiedPath.shift(
+            -safeSurfaceBounds.topLeft,
+          );
+          final double effectiveSurfaceIntensity = unitP * surfaceOpacity;
+          final Color effectiveSurfaceFill = surfaceFill.withValues(
+            alpha: (surfaceFill.a * surfaceOpacity).clamp(0.0, 1.0),
+          );
 
           return Stack(
             key: const Key('liquid_pullout_menu_overlay'),
@@ -882,53 +1070,53 @@ class _LiquidPulloutMenuState extends State<LiquidPulloutMenu> {
                 ),
               ),
 
-              // 一体化液态轮廓层：柔光双层影 + 磨砂玻璃 + 统一发丝描边（圆钮/液桥/浮卡 0 接缝）。
-              Positioned.fill(
+              // 一体化液态轮廓层：收紧至最小包围盒，无全屏 Opacity saveLayer、无大半径实时模糊。
+              Positioned.fromRect(
+                rect: safeSurfaceBounds,
                 child: IgnorePointer(
-                  child: Opacity(
-                    opacity: surfaceOpacity,
-                    child: Stack(
-                      fit: StackFit.expand,
-                      children: <Widget>[
-                        CustomPaint(
-                          painter: _LiquidPulloutShadowPainter(
-                            path: unifiedPath,
-                            theme: theme,
-                            intensity: unitP,
-                          ),
+                  child: Stack(
+                    fit: StackFit.expand,
+                    children: <Widget>[
+                      CustomPaint(
+                        painter: _LiquidPulloutShadowPainter(
+                          path: localUnifiedPath,
+                          theme: theme,
+                          intensity: effectiveSurfaceIntensity,
                         ),
-                        ClipPath(
-                          clipper: _UnifiedLiquidPathClipper(unifiedPath),
-                          child: shouldBlur
-                              ? BackdropFilter(
-                                  filter: ui.ImageFilter.blur(
-                                    sigmaX: 16.0,
-                                    sigmaY: 16.0,
-                                  ),
-                                  child: _LiquidSurfaceFillLayer(
-                                    surfaceFill: surfaceFill,
-                                    theme: theme,
-                                  ),
-                                )
-                              : _LiquidSurfaceFillLayer(
-                                  surfaceFill: surfaceFill,
+                      ),
+                      ClipPath(
+                        clipper: _UnifiedLiquidPathClipper(localUnifiedPath),
+                        child: shouldBlur
+                            ? BackdropFilter(
+                                filter: ui.ImageFilter.blur(
+                                  sigmaX: 10.0,
+                                  sigmaY: 10.0,
+                                ),
+                                child: _LiquidSurfaceFillLayer(
+                                  surfaceFill: effectiveSurfaceFill,
+                                  opacity: surfaceOpacity,
                                   theme: theme,
                                 ),
+                              )
+                            : _LiquidSurfaceFillLayer(
+                                surfaceFill: effectiveSurfaceFill,
+                                opacity: surfaceOpacity,
+                                theme: theme,
+                              ),
+                      ),
+                      CustomPaint(
+                        painter: _LiquidPulloutBorderPainter(
+                          path: localUnifiedPath,
+                          theme: theme,
+                          intensity: effectiveSurfaceIntensity,
                         ),
-                        CustomPaint(
-                          painter: _LiquidPulloutBorderPainter(
-                            path: unifiedPath,
-                            theme: theme,
-                            intensity: unitP,
-                          ),
-                        ),
-                      ],
-                    ),
+                      ),
+                    ],
                   ),
                 ),
               ),
 
-              // 浮卡本体区：含 OpticalRimOverlay 顶缘微距高光与内部顺滑滚动列表。
+              // 浮卡本体区：含 OpticalRimOverlay 顶缘微距高光与纯合成层 FadeTransition 淡入。
               Positioned(
                 left: fullCardRect.left,
                 top: fullCardRect.top,
@@ -938,8 +1126,8 @@ class _LiquidPulloutMenuState extends State<LiquidPulloutMenu> {
                   child: Transform(
                     alignment: contentTransformAlign,
                     transform: contentTransform,
-                    child: Opacity(
-                      opacity: contentOpacity,
+                    child: FadeTransition(
+                      opacity: _contentOpacityAnimation,
                       child: ClipRRect(
                         key: const Key('liquid_pullout_menu_card'),
                         borderRadius: BorderRadius.circular(
@@ -1005,42 +1193,51 @@ class _LiquidPulloutMenuState extends State<LiquidPulloutMenu> {
     final double curW = fullCardRect.width * sx;
     final double curH = fullCardRect.height * sy;
 
-    final double anchorRatioX =
+    final double rawAnchorRatio =
         ((knobCenter.dx - fullCardRect.left) /
                 math.max(1.0, fullCardRect.width))
-            .clamp(0.15, 0.90);
-    final double targetLeft = knobCenter.dx - curW * anchorRatioX;
-    final double clampedLeft = ui.lerpDouble(
-      targetLeft,
-      fullCardRect.left,
-      p.clamp(0.0, 1.0),
-    )!;
+            .clamp(0.0, 1.0);
+    final double curLeft = knobCenter.dx - curW * rawAnchorRatio;
 
-    final double startY = opensAbove
-        ? knobCenter.dy - curH
-        : knobCenter.dy - knobRadius * 0.2;
-    final double curTop = ui.lerpDouble(startY, fullCardRect.top, p)!;
-    return Rect.fromLTWH(clampedLeft, curTop, curW, curH);
+    final double curTop;
+    if (opensAbove) {
+      final double curBottom = ui.lerpDouble(
+        knobCenter.dy + knobRadius * 0.2,
+        fullCardRect.bottom,
+        p,
+      )!;
+      curTop = curBottom - curH;
+    } else {
+      curTop = ui.lerpDouble(
+        knobCenter.dy - knobRadius * 0.2,
+        fullCardRect.top,
+        p,
+      )!;
+    }
+    return Rect.fromLTWH(curLeft, curTop, curW, curH);
   }
 }
 
 class _LiquidSurfaceFillLayer extends StatelessWidget {
   const _LiquidSurfaceFillLayer({
     required this.surfaceFill,
+    required this.opacity,
     required this.theme,
   });
 
   final Color surfaceFill;
+  final double opacity;
   final AdaptivePhotoTheme theme;
 
   @override
   Widget build(BuildContext context) {
+    final double op = opacity.clamp(0.0, 1.0);
     final Color topTint = theme.isLight
-        ? Colors.white.withValues(alpha: 0.24)
-        : Colors.white.withValues(alpha: 0.05);
+        ? Colors.white.withValues(alpha: 0.24 * op)
+        : Colors.white.withValues(alpha: 0.05 * op);
     final Color bottomTint = theme.isLight
-        ? theme.surfaceSecondary.withValues(alpha: 0.16)
-        : Colors.black.withValues(alpha: 0.08);
+        ? theme.surfaceSecondary.withValues(alpha: 0.16 * op)
+        : Colors.black.withValues(alpha: 0.08 * op);
     return DecoratedBox(
       decoration: BoxDecoration(
         color: surfaceFill,
@@ -1081,32 +1278,26 @@ class _LiquidMorphCloseIcon extends StatelessWidget {
       alignment: Alignment.center,
       children: <Widget>[
         if (moreAlpha > 0.01)
-          Opacity(
-            opacity: moreAlpha,
-            child: Transform.rotate(
-              angle: p * math.pi * 0.5,
-              child: Transform.scale(
-                scale: 1.0 - 0.25 * p,
-                child: Icon(
-                  Icons.more_horiz_rounded,
-                  size: 18.5,
-                  color: color,
-                ),
+          Transform.rotate(
+            angle: p * math.pi * 0.5,
+            child: Transform.scale(
+              scale: 1.0 - 0.25 * p,
+              child: Icon(
+                Icons.more_horiz_rounded,
+                size: 18.5,
+                color: color.withValues(alpha: (color.a * moreAlpha).clamp(0.0, 1.0)),
               ),
             ),
           ),
         if (closeAlpha > 0.01)
-          Opacity(
-            opacity: closeAlpha,
-            child: Transform.rotate(
-              angle: (p - 1.0) * math.pi * 0.5,
-              child: Transform.scale(
-                scale: 0.72 + 0.28 * p,
-                child: Icon(
-                  Icons.close_rounded,
-                  size: 18.0,
-                  color: color,
-                ),
+          Transform.rotate(
+            angle: (p - 1.0) * math.pi * 0.5,
+            child: Transform.scale(
+              scale: 0.72 + 0.28 * p,
+              child: Icon(
+                Icons.close_rounded,
+                size: 18.0,
+                color: color.withValues(alpha: (color.a * closeAlpha).clamp(0.0, 1.0)),
               ),
             ),
           ),
@@ -1155,59 +1346,65 @@ class _LiquidMenuActionRow extends StatelessWidget {
           borderRadius: BorderRadius.circular(13.0),
           splashColor: splashColor,
           highlightColor: splashColor,
-          child: Padding(
-            padding: EdgeInsets.symmetric(
-              horizontal: 10.0,
-              vertical: compact ? 8.0 : 9.5,
-            ),
-            child: Row(
-              children: <Widget>[
-                Icon(
-                  action.icon,
-                  size: compact ? 17.0 : 18.5,
-                  color: iconColor,
-                ),
-                const SizedBox(width: 11.0),
-                Expanded(
-                  child: Text(
-                    action.label,
-                    maxLines: 1,
-                    overflow: TextOverflow.ellipsis,
-                    style: ThemeTypography.bodyStyle(
-                      color: textColor,
-                      fontSize: compact ? 13.5 : 14.0,
-                      height: 1.25,
-                      fontWeight: compact ? FontWeight.w400 : FontWeight.w500,
-                    ),
+          child: ConstrainedBox(
+            constraints: BoxConstraints(minHeight: compact ? 42.0 : 44.0),
+            child: Padding(
+              padding: EdgeInsets.symmetric(
+                horizontal: 10.0,
+                vertical: compact ? 7.5 : 9.0,
+              ),
+              child: Row(
+                children: <Widget>[
+                  Icon(
+                    action.icon,
+                    size: compact ? 17.0 : 18.5,
+                    color: iconColor,
                   ),
-                ),
-                if (action.trailingBadge != null &&
-                    action.trailingBadge!.trim().isNotEmpty) ...<Widget>[
-                  const SizedBox(width: 6.0),
-                  Container(
-                    padding: const EdgeInsets.symmetric(
-                      horizontal: 6.0,
-                      vertical: 2.0,
-                    ),
-                    decoration: BoxDecoration(
-                      borderRadius: BorderRadius.circular(999.0),
-                      color: theme.surfaceSecondary.withValues(
-                        alpha: theme.isLight ? 0.85 : 0.72,
-                      ),
-                    ),
+                  const SizedBox(width: 11.0),
+                  Expanded(
                     child: Text(
-                      action.trailingBadge!,
+                      action.label,
                       maxLines: 1,
                       overflow: TextOverflow.ellipsis,
-                      style: ThemeTypography.monoMetaStyle(
-                        color: theme.textSecondary,
-                        fontSize: 10.0,
-                        letterSpacing: 0.4,
+                      style: ThemeTypography.bodyStyle(
+                        color: textColor,
+                        fontSize: compact ? 13.5 : 14.0,
+                        height: 1.25,
+                        fontWeight: compact ? FontWeight.w400 : FontWeight.w500,
                       ),
                     ),
                   ),
+                  if (action.trailingBadge != null &&
+                      action.trailingBadge!.trim().isNotEmpty) ...<Widget>[
+                    const SizedBox(width: 6.0),
+                    ConstrainedBox(
+                      constraints: const BoxConstraints(maxWidth: 88.0),
+                      child: Container(
+                        padding: const EdgeInsets.symmetric(
+                          horizontal: 6.0,
+                          vertical: 2.0,
+                        ),
+                        decoration: BoxDecoration(
+                          borderRadius: BorderRadius.circular(999.0),
+                          color: theme.surfaceSecondary.withValues(
+                            alpha: theme.isLight ? 0.85 : 0.72,
+                          ),
+                        ),
+                        child: Text(
+                          action.trailingBadge!,
+                          maxLines: 1,
+                          overflow: TextOverflow.ellipsis,
+                          style: ThemeTypography.monoMetaStyle(
+                            color: theme.textSecondary,
+                            fontSize: 10.0,
+                            letterSpacing: 0.4,
+                          ),
+                        ),
+                      ),
+                    ),
+                  ],
                 ],
-              ],
+              ),
             ),
           ),
         ),
@@ -1249,28 +1446,43 @@ class _LiquidPulloutShadowPainter extends CustomPainter {
     final Color ink = theme.pack.opticalShadowInk;
     final double strength = (theme.shadowStrength * intensity).clamp(0.0, 1.4);
 
-    final double contactAlpha = ((theme.isLight ? 0.08 : 0.24) * strength)
-        .clamp(0.0, 0.42);
-    final double ambientAlpha = ((theme.isLight ? 0.13 : 0.34) * strength)
-        .clamp(0.0, 0.52);
+    // 零 MaskFilter.blur 的多层轻量柔光扩散影（120Hz GPU 零高斯模糊开销，兼顾层次纵深）
+    final double outerAlpha = ((theme.isLight ? 0.032 : 0.085) * strength)
+        .clamp(0.0, 0.16);
+    final double midAlpha = ((theme.isLight ? 0.052 : 0.135) * strength)
+        .clamp(0.0, 0.24);
+    final double contactAlpha = ((theme.isLight ? 0.075 : 0.19) * strength)
+        .clamp(0.0, 0.34);
+
+    final Paint shadowStroke = Paint()
+      ..style = PaintingStyle.stroke
+      ..strokeJoin = StrokeJoin.round
+      ..isAntiAlias = true;
 
     canvas.save();
-    canvas.translate(0.0, 2.5);
-    canvas.drawPath(
-      path,
-      Paint()
-        ..color = ink.withValues(alpha: contactAlpha)
-        ..maskFilter = const ui.MaskFilter.blur(ui.BlurStyle.normal, 5.5),
-    );
+    canvas.translate(0.0, 8.0);
+    shadowStroke
+      ..strokeWidth = 14.0
+      ..color = ink.withValues(alpha: outerAlpha);
+    canvas.drawPath(path, shadowStroke);
     canvas.restore();
 
     canvas.save();
-    canvas.translate(0.0, 9.0);
+    canvas.translate(0.0, 4.5);
+    shadowStroke
+      ..strokeWidth = 7.0
+      ..color = ink.withValues(alpha: midAlpha);
+    canvas.drawPath(path, shadowStroke);
+    canvas.restore();
+
+    canvas.save();
+    canvas.translate(0.0, 2.0);
     canvas.drawPath(
       path,
       Paint()
-        ..color = ink.withValues(alpha: ambientAlpha)
-        ..maskFilter = const ui.MaskFilter.blur(ui.BlurStyle.normal, 18.0),
+        ..style = PaintingStyle.fill
+        ..isAntiAlias = true
+        ..color = ink.withValues(alpha: contactAlpha),
     );
     canvas.restore();
   }
