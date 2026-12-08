@@ -109,6 +109,7 @@ class _CoupleAnniversarySheetState extends State<_CoupleAnniversarySheet>
   bool _editorOpen = false;
   bool _popped = false;
   bool _notificationPermissionDenied = false;
+  bool _reminderScheduleFailed = false;
   bool _openingNotificationSettings = false;
   int _listPermissionCheckSeq = 0;
   String? _profileError;
@@ -153,7 +154,7 @@ class _CoupleAnniversarySheetState extends State<_CoupleAnniversarySheet>
     _sigCtrl.addListener(_onProfileFieldChanged);
     if (widget.ritualsStore != null && _hasAnyReminderEnabled) {
       unawaited(
-        _refreshListNotificationPermission(rescheduleOnRestore: false),
+        _refreshListNotificationPermission(rescheduleOnRestore: true, forceRetry: true),
       );
     }
   }
@@ -181,6 +182,7 @@ class _CoupleAnniversarySheetState extends State<_CoupleAnniversarySheet>
 
   Future<void> _refreshListNotificationPermission({
     required bool rescheduleOnRestore,
+    bool forceRetry = false,
   }) async {
     final ritualsStore = widget.ritualsStore;
     if (ritualsStore == null) return;
@@ -204,12 +206,18 @@ class _CoupleAnniversarySheetState extends State<_CoupleAnniversarySheet>
     if (_notificationPermissionDenied != nextDenied) {
       setState(() => _notificationPermissionDenied = nextDenied);
     }
-    if (rescheduleOnRestore && wasDenied && granted) {
-      await ritualsStore.syncFromLibrary(widget.libraryStore);
+    if (rescheduleOnRestore &&
+        (forceRetry || wasDenied || _reminderScheduleFailed) &&
+        granted) {
+      final scheduled = await ritualsStore.syncFromLibraryWithResult(
+        widget.libraryStore,
+      );
       if (!mounted) return;
+      setState(() => _reminderScheduleFailed = !scheduled);
+      if (forceRetry && scheduled && !wasDenied) return;
       GlassToast.show(
         context,
-        '系统通知已开启，已重新调度纪念日提醒',
+        scheduled ? '系统通知已开启，已重新调度纪念日提醒' : '提醒规则已保存，调度失败，切回应用时会重试',
         theme: GalleryModalSheetScope.themeOf(context) ?? widget.theme,
         icon: Icons.notifications_active_outlined,
       );
@@ -344,6 +352,8 @@ class _CoupleAnniversarySheetState extends State<_CoupleAnniversarySheet>
         );
       }
       if (result == null) return;
+      _reminderScheduleFailed =
+          result.reminderEnabled && result.reminderScheduleFailed;
       final bool savedWithDeniedNotif =
           result.outcome != _AnniversaryEditorOutcome.deleted &&
           result.reminderEnabled &&
@@ -351,25 +361,29 @@ class _CoupleAnniversarySheetState extends State<_CoupleAnniversarySheet>
       final bool savedWithActiveReminder =
           result.outcome != _AnniversaryEditorOutcome.deleted &&
           result.reminderEnabled &&
-          !result.notificationPermissionDenied;
+          !result.notificationPermissionDenied &&
+          !result.reminderScheduleFailed;
       final String message = switch (result.outcome) {
         _AnniversaryEditorOutcome.deleted => '已删除纪念日',
-        _AnniversaryEditorOutcome.added ||
-        _AnniversaryEditorOutcome.updated when savedWithDeniedNotif =>
+        _AnniversaryEditorOutcome.added || _AnniversaryEditorOutcome.updated
+            when savedWithDeniedNotif =>
           '纪念日与提醒规则已保存，但系统通知未开启，前往系统设置开启后生效',
-        _AnniversaryEditorOutcome.added ||
-        _AnniversaryEditorOutcome.updated when savedWithActiveReminder =>
+        _AnniversaryEditorOutcome.added || _AnniversaryEditorOutcome.updated
+            when result.reminderScheduleFailed =>
+          '纪念日与提醒规则已保存，但提醒调度失败，切回应用时会重试',
+        _AnniversaryEditorOutcome.added || _AnniversaryEditorOutcome.updated
+            when savedWithActiveReminder =>
           '已保存并开启到期提醒',
         _AnniversaryEditorOutcome.added => '已添加纪念日',
         _AnniversaryEditorOutcome.updated => '已更新纪念日',
       };
       final IconData toastIcon = switch (result.outcome) {
         _AnniversaryEditorOutcome.deleted => Icons.delete_outline_rounded,
-        _AnniversaryEditorOutcome.added ||
-        _AnniversaryEditorOutcome.updated when savedWithDeniedNotif =>
+        _AnniversaryEditorOutcome.added || _AnniversaryEditorOutcome.updated
+            when savedWithDeniedNotif =>
           Icons.notifications_off_outlined,
-        _AnniversaryEditorOutcome.added ||
-        _AnniversaryEditorOutcome.updated when savedWithActiveReminder =>
+        _AnniversaryEditorOutcome.added || _AnniversaryEditorOutcome.updated
+            when savedWithActiveReminder =>
           Icons.notifications_active_outlined,
         _ => Icons.check_circle_outline_rounded,
       };
@@ -2007,11 +2021,13 @@ class _AnniversaryEditorResult {
     required this.outcome,
     this.reminderEnabled = false,
     this.notificationPermissionDenied = false,
+    this.reminderScheduleFailed = false,
   });
 
   final _AnniversaryEditorOutcome outcome;
   final bool reminderEnabled;
   final bool notificationPermissionDenied;
+  final bool reminderScheduleFailed;
 }
 
 class _AnniversaryEditorSheet extends StatefulWidget {
@@ -2173,13 +2189,17 @@ class _AnniversaryEditorSheetState extends State<_AnniversaryEditorSheet>
       final bool hasSavedRecord =
           _isEditing ||
           widget.libraryStore.anniversaries.any((item) => item.reminderEnabled);
-      if (hasSavedRecord) {
-        await ritualsStore.syncFromLibrary(widget.libraryStore);
-      }
+      final scheduled =
+          !hasSavedRecord ||
+          await ritualsStore.syncFromLibraryWithResult(widget.libraryStore);
       if (!mounted) return;
       GlassToast.show(
         context,
-        hasSavedRecord ? '系统通知已开启，已重新调度纪念日提醒' : '系统通知已开启，保存后到期提醒将按时弹出',
+        !scheduled
+            ? '提醒规则已保存，但提醒调度失败，请重试'
+            : hasSavedRecord
+            ? '系统通知已开启，已重新调度纪念日提醒'
+            : '系统通知已开启，保存后到期提醒将按时弹出',
         theme: GalleryModalSheetScope.themeOf(context) ?? widget.theme,
         icon: Icons.notifications_active_outlined,
       );
@@ -2476,12 +2496,18 @@ class _AnniversaryEditorSheetState extends State<_AnniversaryEditorSheet>
           });
         }
       }
-      if (widget.ritualsStore != null) {
-        unawaited(
-          widget.ritualsStore!
-              .syncFromLibrary(store)
-              .catchError((Object _) {}),
-        );
+      bool scheduleSucceeded = false;
+      final ritualsStore = widget.ritualsStore;
+      if (ritualsStore != null) {
+        if (_reminderEnabled) {
+          try {
+            scheduleSucceeded = await ritualsStore.syncFromLibraryWithResult(store);
+          } catch (_) {
+            scheduleSucceeded = false;
+          }
+        } else {
+          unawaited(ritualsStore.syncFromLibrary(store).catchError((Object _) {}));
+        }
       }
       if (!mounted) return;
       _safePop(
@@ -2491,6 +2517,7 @@ class _AnniversaryEditorSheetState extends State<_AnniversaryEditorSheet>
               : _AnniversaryEditorOutcome.added,
           reminderEnabled: _reminderEnabled,
           notificationPermissionDenied: _reminderEnabled && effectiveDenied,
+          reminderScheduleFailed: _reminderEnabled && !scheduleSucceeded,
         ),
       );
     } on FormatException {

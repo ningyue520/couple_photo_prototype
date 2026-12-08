@@ -5429,6 +5429,11 @@ class _PhotoViewerPageState extends State<PhotoViewerPage>
           albumId: albumId,
           opId: savedOpId,
           isVoice: true,
+          voiceUploadPending:
+              coupleStore.onIsVoiceUploadPending?.call(
+                savedNote.voiceFileName,
+              ) ??
+              true,
         );
         GlassToast.show(
           context,

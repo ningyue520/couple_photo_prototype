@@ -102,12 +102,16 @@ class CoupleLibraryBridge {
     this.defaultNewAlbumLayer = SpaceIsolationLayer.shared,
   }) {
     libraryStore.addLocalMutationListener(_onLocalLibraryMutation);
-    libraryStore.addPhotosTransferredToVaultListener(_onPhotosTransferredToVault);
+    libraryStore.addPhotosTransferredToVaultListener(
+      _onPhotosTransferredToVault,
+    );
     libraryStore.addListener(_onLibraryStoreChanged);
     coupleSpaceStore.addRemoteOpsAppliedListener(_onRemoteOpsApplied);
     coupleSpaceStore.addPartnerUnboundListener(_onPartnerUnbound);
     coupleSpaceStore.addListener(_onCoupleSpaceChanged);
     coupleSpaceStore.onRequestBackfill = _handleStoreRequestedBackfill;
+    coupleSpaceStore.onIsVoiceUploadPending = isVoiceUploadPending;
+    coupleSpaceStore.onPersistRemoteProjections = _persistRemoteProjections;
     coupleSpaceStore.onRevealSurpriseAlbum = revealSurpriseAlbumAndSync;
     coupleSpaceStore.onAttachVoiceNoteAndSync = _handleStoreAttachVoiceNote;
     coupleSpaceStore.onEnsureSyncedVoiceNoteLocal = ensureSyncedVoiceNoteLocal;
@@ -138,6 +142,7 @@ class CoupleLibraryBridge {
 
   final Map<String, SpaceIsolationLayer> _albumLayers =
       <String, SpaceIsolationLayer>{};
+
   /// 用户主动显式设为「仅自己私享」的相册集合（即使重新配对也严禁自动改为共享）。
   final Set<String> _explicitPersonalAlbumIds = <String>{};
 
@@ -199,6 +204,9 @@ class CoupleLibraryBridge {
           })
         >
       >{};
+  Timer? _mediaRetryTimer;
+  int _mediaRetryAttempts = 0;
+  static const int _maxMediaRetryAttempts = 5;
   bool _photoMediaRetryQueued = false;
   bool _photoMediaRetryQueuedScanMissing = false;
   String _lastAutoPhotoMediaRetryTriggerKey = '';
@@ -225,6 +233,9 @@ class CoupleLibraryBridge {
   ValueListenable<CoupleSyncProgress> get syncProgressListenable =>
       _syncProgressNotifier;
 
+  bool isVoiceUploadPending(String voiceFileName) =>
+      _pendingVoiceUploadFileNames.contains(voiceFileName.trim());
+
   /// 将 Dart [SyncBlobTier] 映射到 Android 原生通道契约 1 约定的 wire 值（`thumb`/`original`/`voice`）。
   static String _nativeWireTier(SyncBlobTier tier) => tier.nativeWireTier;
 
@@ -246,7 +257,8 @@ class CoupleLibraryBridge {
       'appliedRemoteDiaryIds': _appliedRemoteDiaryIds.toList(growable: false),
       if (_backfilledSpaceIds.isNotEmpty)
         'backfilledSpaceIds': _backfilledSpaceIds.toList(growable: false),
-      if (_lastPairedSpaceId.isNotEmpty) 'lastPairedSpaceId': _lastPairedSpaceId,
+      if (_lastPairedSpaceId.isNotEmpty)
+        'lastPairedSpaceId': _lastPairedSpaceId,
       if (_voiceCipherShaByFileName.isNotEmpty)
         'voiceCipherShaByFileName': Map<String, String>.from(
           _voiceCipherShaByFileName,
@@ -401,7 +413,8 @@ class CoupleLibraryBridge {
     }
     final rawLastPairedSpaceId =
         (data['lastPairedSpaceId'] as String?)?.trim() ?? '';
-    if (rawLastPairedSpaceId.isNotEmpty && !_isUnsafeText(rawLastPairedSpaceId)) {
+    if (rawLastPairedSpaceId.isNotEmpty &&
+        !_isUnsafeText(rawLastPairedSpaceId)) {
       _lastPairedSpaceId = rawLastPairedSpaceId;
     } else if (coupleSpaceStore.isPaired) {
       // R3-P1-APP-02: 兼容老快照缺失 lastPairedSpaceId 字段，直接锚定当前已配对空间，
@@ -449,6 +462,30 @@ class CoupleLibraryBridge {
     if (libraryStore.isLoaded &&
         !_backfilledSpaceIds.contains(coupleSpaceStore.space.spaceId)) {
       unawaited(triggerInitialBackfillIfNeeded());
+    }
+  }
+
+  Future<bool> _persistRemoteProjections() async {
+    if (!coupleSpaceStore.enableDiskPersistence) return true;
+    if (_disposed ||
+        libraryStore.isStorageFrozen ||
+        (interactionStore?.isStorageFrozen ?? false) ||
+        (ritualsStore?.isStorageFrozen ?? false)) {
+      return false;
+    }
+    try {
+      await libraryStore.flushChanges();
+      await interactionStore?.flush();
+      await ritualsStore?.flushChanges();
+      return !_disposed &&
+          !libraryStore.isStorageFrozen &&
+          !libraryStore.hasUnpersistedChanges &&
+          !(interactionStore?.isStorageFrozen ?? false) &&
+          !(interactionStore?.hasUnpersistedChanges ?? false) &&
+          !(ritualsStore?.isStorageFrozen ?? false) &&
+          !(ritualsStore?.hasUnpersistedChanges ?? false);
+    } catch (_) {
+      return false;
     }
   }
 
@@ -531,7 +568,9 @@ class CoupleLibraryBridge {
   String _canonicalPhotoIdForMedia(String photoId) {
     final clean = photoId.trim();
     if (clean.isEmpty) return '';
-    final resolved = coupleSpaceStore.mergeEngine.resolveCanonicalPhotoId(clean);
+    final resolved = coupleSpaceStore.mergeEngine.resolveCanonicalPhotoId(
+      clean,
+    );
     return resolved.isNotEmpty ? resolved : clean;
   }
 
@@ -566,11 +605,8 @@ class CoupleLibraryBridge {
   }) {
     final canonicalId = _canonicalPhotoIdForMedia(photoId);
     if (canonicalId.isNotEmpty) {
-      final hit = _photoMediaUploads[_photoMediaUploadKey(
-        spaceId,
-        canonicalId,
-        tier,
-      )];
+      final hit =
+          _photoMediaUploads[_photoMediaUploadKey(spaceId, canonicalId, tier)];
       if (hit != null) return hit;
     }
     final clean = photoId.trim();
@@ -594,6 +630,10 @@ class CoupleLibraryBridge {
     );
     if (state == null || !state.isUploaded) return false;
     if (state.transportKind != transportKind) return false;
+    final repositoryId = coupleSpaceStore.activeSyncRepositoryId;
+    if (repositoryId == null || state.repositoryId != repositoryId) {
+      return false;
+    }
     if (state.failedPublishedHash.isNotEmpty) return false;
     if (state.confirmedHash.isEmpty) return false;
 
@@ -657,7 +697,8 @@ class CoupleLibraryBridge {
       for (final photo in album.photos) {
         if (!_isSafePhotoForSync(photo)) continue;
         final path = photo.assetPath.trim();
-        if (path.isEmpty || path.startsWith(PhotoImageProviders.syncBlobScheme)) {
+        if (path.isEmpty ||
+            path.startsWith(PhotoImageProviders.syncBlobScheme)) {
           continue;
         }
         if (!_isPhotoTransferStillAuthorized(
@@ -694,7 +735,8 @@ class CoupleLibraryBridge {
     if (coupleSpaceStore.space.spaceId != spaceId) return;
 
     final eligibleAlbums = <AlbumModel>[];
-    final workItems = <({AlbumModel album, SpaceIsolationLayer layer, PhotoItem photo})>[];
+    final workItems =
+        <({AlbumModel album, SpaceIsolationLayer layer, PhotoItem photo})>[];
 
     for (final album in libraryStore.albums) {
       if (_isUnsafeText(album.albumId) || _isUnsafeText(album.title)) {
@@ -799,9 +841,8 @@ class CoupleLibraryBridge {
             ? photo.copyWith(sha256: resolvedSha)
             : photo;
 
-        final canonicalId = coupleSpaceStore.mergeEngine.resolveCanonicalPhotoId(
-          effectivePhoto.id,
-        );
+        final canonicalId = coupleSpaceStore.mergeEngine
+            .resolveCanonicalPhotoId(effectivePhoto.id);
         final existingRecord = coupleSpaceStore.mergeEngine.photos[canonicalId];
         final effectiveSha = resolvedSha.isNotEmpty
             ? resolvedSha
@@ -826,9 +867,9 @@ class CoupleLibraryBridge {
         final eligibleTiers = _eligiblePhotoMediaTiersForPolicy(policy);
         final hasLocalSource =
             effectivePhoto.assetPath.trim().isNotEmpty &&
-            !effectivePhoto.assetPath
-                .trim()
-                .startsWith(PhotoImageProviders.syncBlobScheme);
+            !effectivePhoto.assetPath.trim().startsWith(
+              PhotoImageProviders.syncBlobScheme,
+            );
 
         if (isCloudTransport && item.layer == SpaceIsolationLayer.shared) {
           final needsCloudMedia =
@@ -1201,6 +1242,10 @@ class CoupleLibraryBridge {
       unawaited(_lanBlobSub?.cancel());
       _lanBlobSub = null;
       _attachedTransportRef = active;
+      _mediaRetryTimer?.cancel();
+      _mediaRetryTimer = null;
+      _mediaRetryAttempts = 0;
+      _uploadedVoiceBlobKeys.clear();
       if (active is LanRealtimeTransport) {
         active.onResolveLocalEncryptedBlob = _resolveLocalEncryptedBlobForPeer;
         _lanBlobSub = active.inboundBlobs.listen((packet) {
@@ -1233,12 +1278,18 @@ class CoupleLibraryBridge {
         }
       }
       if (spaceId.isNotEmpty &&
-          (restoredFromUnbindFreeze || !_backfilledSpaceIds.contains(spaceId)) &&
+          (restoredFromUnbindFreeze ||
+              !_backfilledSpaceIds.contains(spaceId)) &&
           (libraryStore.isLoaded || libraryStore.albums.isNotEmpty)) {
         unawaited(
           triggerInitialBackfillIfNeeded(force: restoredFromUnbindFreeze),
         );
       } else {
+        if (active != null && _isTransportReadyForMediaUpload(active)) {
+          unawaited(
+            _backfillPendingSharedVoiceBlobs(scanAllSharedVoices: true),
+          );
+        }
         if (_pendingVoiceUploadFileNames.isNotEmpty &&
             active != null &&
             (active is! LanRealtimeTransport ||
@@ -1255,6 +1306,7 @@ class CoupleLibraryBridge {
           final triggerKey =
               '$spaceId|${active?.kind.storageValue ?? ''}|'
               '${identityHashCode(active)}|'
+              '${coupleSpaceStore.activeSyncRepositoryId}|'
               '${coupleSpaceStore.space.bandwidthPolicy.storageValue}|'
               '${coupleSpaceStore.isCloudAuthenticated}|'
               '${coupleSpaceStore.hasLiveConnectedPeer}';
@@ -1272,10 +1324,9 @@ class CoupleLibraryBridge {
       }
       final selfName = coupleSpaceStore.space.me?.displayName.trim() ?? '';
       final partner = coupleSpaceStore.space.partner;
-      final partnerDeviceName =
-          partner != null && partner.devices.isNotEmpty
-              ? partner.devices.first.deviceName.trim()
-              : '';
+      final partnerDeviceName = partner != null && partner.devices.isNotEmpty
+          ? partner.devices.first.deviceName.trim()
+          : '';
       var partnerName = partner?.displayName.trim() ?? '';
       if (partnerName.isEmpty ||
           (partnerName == '我' && (selfName.isEmpty || selfName == '我'))) {
@@ -1290,10 +1341,10 @@ class CoupleLibraryBridge {
         };
         partnerName =
             (partnerDeviceName.isNotEmpty &&
-                    partnerDeviceName != selfName &&
-                    !genericDeviceNames.contains(partnerDeviceName))
-                ? partnerDeviceName
-                : 'Ta';
+                partnerDeviceName != selfName &&
+                !genericDeviceNames.contains(partnerDeviceName))
+            ? partnerDeviceName
+            : 'Ta';
       }
       final sig = '$selfName|$partnerName|$partnerDeviceName';
       if (selfName.isNotEmpty &&
@@ -1379,7 +1430,9 @@ class CoupleLibraryBridge {
     if (_disposed || !coupleSpaceStore.isPaired) return;
     final cleanKey = blobKey.trim().toLowerCase();
     if (cleanKey.isEmpty || _isUnsafeText(cleanKey)) return;
-    final tier = preferOriginal ? SyncBlobTier.original : SyncBlobTier.thumbnail;
+    final tier = preferOriginal
+        ? SyncBlobTier.original
+        : SyncBlobTier.thumbnail;
     final dedupKey = '$cleanKey:${tier.storageValue}';
     if (!_inFlightBlobDownloads.add(dedupKey)) return;
     unawaited(
@@ -1401,11 +1454,12 @@ class CoupleLibraryBridge {
     }
     final bool validHash = packet.tier == SyncBlobTier.voiceNote
         ? (VoiceNoteAttachment.isValidFileName(cleanHash) ||
-            LanAddressGuard.isValidBlobHash(cleanHash.toLowerCase()))
+              LanAddressGuard.isValidBlobHash(cleanHash.toLowerCase()))
         : LanAddressGuard.isValidBlobHash(cleanHash);
     if (!validHash) return;
 
-    final String effectiveDecryptHash = packet.tier == SyncBlobTier.voiceNote &&
+    final String effectiveDecryptHash =
+        packet.tier == SyncBlobTier.voiceNote &&
             LanAddressGuard.isValidBlobHash(cleanHash.toLowerCase())
         ? cleanHash.toLowerCase()
         : cleanHash;
@@ -1448,16 +1502,13 @@ class CoupleLibraryBridge {
     }
     try {
       final raw = await coupleSpaceStore.syncChannel
-          .invokeMapMethod<Object?, Object?>(
-        'writeSyncBlob',
-        <String, Object?>{
-          'spaceId': coupleSpaceStore.space.spaceId,
-          'blobHash': normalizedBlobHash,
-          'tier': _nativeWireTier(packet.tier),
-          'contentSha256': contentSha256,
-          'bytes': plain,
-        },
-      );
+          .invokeMapMethod<Object?, Object?>('writeSyncBlob', <String, Object?>{
+            'spaceId': coupleSpaceStore.space.spaceId,
+            'blobHash': normalizedBlobHash,
+            'tier': _nativeWireTier(packet.tier),
+            'contentSha256': contentSha256,
+            'bytes': plain,
+          });
       final localPath = (raw?['path'] as String?)?.trim() ?? '';
       if (localPath.isNotEmpty) {
         PhotoImageProviders.registerSyncBlobFile(
@@ -1605,7 +1656,9 @@ class CoupleLibraryBridge {
     if (_pendingEncryptedVoiceBlobs.length >=
             _maxPendingEncryptedVoiceCacheEntries &&
         !_pendingEncryptedVoiceBlobs.containsKey(voiceFileName)) {
-      _pendingEncryptedVoiceBlobs.remove(_pendingEncryptedVoiceBlobs.keys.first);
+      _pendingEncryptedVoiceBlobs.remove(
+        _pendingEncryptedVoiceBlobs.keys.first,
+      );
     }
     _pendingEncryptedVoiceBlobs[voiceFileName] = encryptedBytes;
   }
@@ -1616,6 +1669,7 @@ class CoupleLibraryBridge {
     required String voiceCipherSha256,
     required Uint8List encryptedVoice,
   }) async {
+    final sourceSpaceId = coupleSpaceStore.space.spaceId;
     final transport = coupleSpaceStore.activeTransport;
     final canUploadNow =
         transport != null &&
@@ -1637,7 +1691,8 @@ class CoupleLibraryBridge {
       tier: SyncBlobTier.voiceNote,
       encryptedBytes: encryptedVoice,
     );
-    if (res.ok) {
+    if (!_isCurrentSpace(sourceSpaceId)) return;
+    if (res.ok && !res.skippedByPolicy && identical(transport, coupleSpaceStore.activeTransport)) {
       _pendingVoiceUploadFileNames.remove(voiceFileName);
       _pendingEncryptedVoiceBlobs.remove(voiceFileName);
       _uploadedVoiceBlobKeys.add(voiceFileName);
@@ -1646,6 +1701,7 @@ class CoupleLibraryBridge {
       _pendingVoiceUploadFileNames.add(voiceFileName);
       _cachePendingEncryptedVoice(voiceFileName, encryptedVoice);
       coupleSpaceStore.requestPersist();
+      if (!res.skippedByPolicy) _scheduleMediaRetry();
     }
   }
 
@@ -1779,7 +1835,11 @@ class CoupleLibraryBridge {
         tier: SyncBlobTier.voiceNote,
         encryptedBytes: encryptedVoice,
       );
-      if (res.ok) {
+      if (res.ok &&
+          !res.skippedByPolicy &&
+          _isCurrentSpace(sourceSpaceId) &&
+          identical(transport, coupleSpaceStore.activeTransport) &&
+          _isVoiceNoteAllowedForPeer(voiceFileName)) {
         if (_pendingVoiceUploadFileNames.remove(voiceFileName)) {
           persistedDirty = true;
         }
@@ -1790,6 +1850,7 @@ class CoupleLibraryBridge {
           persistedDirty = true;
         }
         _cachePendingEncryptedVoice(voiceFileName, encryptedVoice);
+        if (!res.skippedByPolicy) _scheduleMediaRetry();
       }
     }
     if (persistedDirty && !_disposed) {
@@ -1820,9 +1881,8 @@ class CoupleLibraryBridge {
         return null;
       }
       if (voiceBytes != null && voiceBytes.isNotEmpty) {
-        final effectiveKey = LanAddressGuard.isValidBlobHash(
-          rawHash.toLowerCase(),
-        )
+        final effectiveKey =
+            LanAddressGuard.isValidBlobHash(rawHash.toLowerCase())
             ? voiceRemoteBlobHashForFileName(voiceFileName)
             : voiceFileName;
         final encrypted = await coupleSpaceStore.encryptMediaBlob(
@@ -1847,13 +1907,10 @@ class CoupleLibraryBridge {
     // 1. 先查同步缓存目录
     try {
       final cached = await coupleSpaceStore.syncChannel
-          .invokeMapMethod<Object?, Object?>(
-        'readSyncBlob',
-        <String, Object?>{
-          'blobHash': cleanHash,
-          'tier': _nativeWireTier(tier),
-        },
-      );
+          .invokeMapMethod<Object?, Object?>('readSyncBlob', <String, Object?>{
+            'blobHash': cleanHash,
+            'tier': _nativeWireTier(tier),
+          });
       final rawBytes = cached?['bytes'];
       final plain = rawBytes is Uint8List
           ? rawBytes
@@ -1922,14 +1979,14 @@ class CoupleLibraryBridge {
     try {
       final raw = await coupleSpaceStore.syncChannel
           .invokeMapMethod<Object?, Object?>(
-        'buildSyncMediaBytes',
-        <String, Object?>{
-          'path': cleanPath,
-          'tier': _nativeWireTier(tier),
-          'maxEdge': tier == SyncBlobTier.thumbnail ? 256 : 0,
-          'quality': 78,
-        },
-      );
+            'buildSyncMediaBytes',
+            <String, Object?>{
+              'path': cleanPath,
+              'tier': _nativeWireTier(tier),
+              'maxEdge': tier == SyncBlobTier.thumbnail ? 256 : 0,
+              'quality': 78,
+            },
+          );
       if ((raw?['ok'] as bool?) != true) return null;
       final bytesRaw = raw?['bytes'];
       if (bytesRaw is Uint8List && bytesRaw.isNotEmpty) return bytesRaw;
@@ -1967,6 +2024,11 @@ class CoupleLibraryBridge {
       tier: tier,
     );
     if (state == null || !state.isUploaded) return false;
+    final repositoryId = coupleSpaceStore.activeSyncRepositoryId;
+    if (repositoryId != null && state.repositoryId != repositoryId) return false;
+    if (repositoryId == null && (transportKind == null || state.repositoryId.isEmpty)) {
+      return false;
+    }
     final expectedTransport =
         (transportKind ?? coupleSpaceStore.activeTransport?.kind)?.storageValue;
     if (expectedTransport != null &&
@@ -2249,6 +2311,8 @@ class CoupleLibraryBridge {
       if (existing != null &&
           existing.isUploaded &&
           existing.transportKind == transportKind &&
+          coupleSpaceStore.activeSyncRepositoryId != null &&
+          existing.repositoryId == coupleSpaceStore.activeSyncRepositoryId &&
           existing.failedPublishedHash.isEmpty) {
         continue;
       }
@@ -2260,6 +2324,7 @@ class CoupleLibraryBridge {
           tier: tier,
           status: _PhotoTierUploadState.statusPending,
           transportKind: transportKind,
+          repositoryId: coupleSpaceStore.activeSyncRepositoryId ?? '',
           confirmedHash: '',
           pendingCipherHash: existing?.pendingCipherHash ?? '',
           failedPublishedHash: existing?.failedPublishedHash ?? '',
@@ -2307,8 +2372,10 @@ class CoupleLibraryBridge {
             photoId: canonicalId,
             tier: SyncBlobTier.original,
           );
-    final thumbFailed = thumbState?.failedPublishedHash.trim().toLowerCase() ?? '';
-    final origFailed = origState?.failedPublishedHash.trim().toLowerCase() ?? '';
+    final thumbFailed =
+        thumbState?.failedPublishedHash.trim().toLowerCase() ?? '';
+    final origFailed =
+        origState?.failedPublishedHash.trim().toLowerCase() ?? '';
 
     final healthyThumb =
         rawThumb.isNotEmpty &&
@@ -2379,7 +2446,9 @@ class CoupleLibraryBridge {
         failedPublishedHash: '',
       ));
     }
-    final inFlightKey = _photoMediaUploadKey(spaceId, canonicalId, tier);
+    final inFlightKey =
+        '${_photoMediaUploadKey(spaceId, canonicalId, tier)}|'
+        '${identityHashCode(transport)}|${coupleSpaceStore.activeSyncRepositoryId}';
     final existingFuture = _inFlightPhotoTierUploads[inFlightKey];
     if (existingFuture != null) {
       return existingFuture;
@@ -2423,6 +2492,15 @@ class CoupleLibraryBridge {
     required CoupleSyncTransport transport,
     bool forceReupload = false,
   }) async {
+    final repositoryId = coupleSpaceStore.activeSyncRepositoryId;
+    bool authorized() =>
+        repositoryId == coupleSpaceStore.activeSyncRepositoryId &&
+        _isPhotoTransferStillAuthorized(
+          spaceId: spaceId,
+          albumId: albumId,
+          photoId: photo.id,
+          transport: transport,
+        );
 
     ({
       bool uploaded,
@@ -2464,12 +2542,7 @@ class CoupleLibraryBridge {
       );
     }
 
-    if (!_isPhotoTransferStillAuthorized(
-      spaceId: spaceId,
-      albumId: albumId,
-      photoId: photo.id,
-      transport: transport,
-    )) {
+    if (!authorized()) {
       return buildAbortResult();
     }
 
@@ -2550,24 +2623,14 @@ class CoupleLibraryBridge {
           failedPublishedHash: failedPublishedHash,
         );
       }
-      if (!_isPhotoTransferStillAuthorized(
-        spaceId: spaceId,
-        albumId: albumId,
-        photoId: photo.id,
-        transport: transport,
-      )) {
+      if (!authorized()) {
         return buildAbortResult();
       }
       final plainBytes = await _readLocalMediaBytesForSync(
         sourcePath,
         tier: tier,
       );
-      if (!_isPhotoTransferStillAuthorized(
-        spaceId: spaceId,
-        albumId: albumId,
-        photoId: photo.id,
-        transport: transport,
-      )) {
+      if (!authorized()) {
         return buildAbortResult();
       }
       if (plainBytes == null || plainBytes.isEmpty) {
@@ -2585,12 +2648,7 @@ class CoupleLibraryBridge {
         blobHash: logicalBlobKey,
         plainBytes: plainBytes,
       );
-      if (!_isPhotoTransferStillAuthorized(
-        spaceId: spaceId,
-        albumId: albumId,
-        photoId: photo.id,
-        transport: transport,
-      )) {
+      if (!authorized()) {
         return buildAbortResult();
       }
       if (encryptedBytes == null || encryptedBytes.length < 28) {
@@ -2601,6 +2659,7 @@ class CoupleLibraryBridge {
           tier: tier,
           status: _PhotoTierUploadState.statusPending,
           transportKind: transportKind,
+          repositoryId: repositoryId ?? '',
           confirmedHash: '',
           pendingCipherHash: '',
           failedPublishedHash: failedPublishedHash,
@@ -2631,6 +2690,7 @@ class CoupleLibraryBridge {
       tier: tier,
       status: _PhotoTierUploadState.statusPending,
       transportKind: transportKind,
+      repositoryId: repositoryId ?? '',
       confirmedHash: '',
       pendingCipherHash: cipherSha,
       failedPublishedHash: failedPublishedHash,
@@ -2639,12 +2699,7 @@ class CoupleLibraryBridge {
     _cachePendingEncryptedPhotoBlob(key, encryptedBytes);
     coupleSpaceStore.requestPersist();
 
-    if (!_isPhotoTransferStillAuthorized(
-      spaceId: spaceId,
-      albumId: albumId,
-      photoId: photo.id,
-      transport: transport,
-    )) {
+    if (!authorized()) {
       return buildAbortResult();
     }
 
@@ -2654,12 +2709,7 @@ class CoupleLibraryBridge {
       encryptedBytes: encryptedBytes,
     );
 
-    if (!_isPhotoTransferStillAuthorized(
-      spaceId: spaceId,
-      albumId: albumId,
-      photoId: photo.id,
-      transport: transport,
-    )) {
+    if (!authorized()) {
       return buildAbortResult();
     }
 
@@ -2671,6 +2721,7 @@ class CoupleLibraryBridge {
         tier: tier,
         status: _PhotoTierUploadState.statusUploaded,
         transportKind: transportKind,
+        repositoryId: repositoryId ?? '',
         confirmedHash: uploadHash,
         pendingCipherHash: '',
         failedPublishedHash: '',
@@ -2714,11 +2765,13 @@ class CoupleLibraryBridge {
       tier: tier,
       status: _PhotoTierUploadState.statusPending,
       transportKind: transportKind,
+      repositoryId: repositoryId ?? '',
       confirmedHash: '',
       pendingCipherHash: cipherSha,
       failedPublishedHash: failedPublishedHash,
       updatedAtMs: coupleSpaceStore.currentNowMs(),
     );
+    if (!res.skippedByPolicy) _scheduleMediaRetry();
     if (res.skippedByPolicy) {
       _removePendingEncryptedPhotoBlob(key);
     } else {
@@ -2800,7 +2853,9 @@ class CoupleLibraryBridge {
     var thumbEpoch = preserved.thumbBlobEpoch;
     var origEpoch = preserved.originalBlobEpoch;
     final replacesThumb = <String>{
-      ...coupleSpaceStore.mergeEngine.invalidatedThumbBlobHashesFor(canonicalId),
+      ...coupleSpaceStore.mergeEngine.invalidatedThumbBlobHashesFor(
+        canonicalId,
+      ),
     };
     final replacesOrig = <String>{
       ...coupleSpaceStore.mergeEngine.invalidatedOriginalBlobHashesFor(
@@ -3122,6 +3177,7 @@ class CoupleLibraryBridge {
       tier: tier,
       status: _PhotoTierUploadState.statusPending,
       transportKind: coupleSpaceStore.activeTransport?.kind.storageValue ?? '',
+      repositoryId: coupleSpaceStore.activeSyncRepositoryId ?? '',
       confirmedHash: '',
       pendingCipherHash: '',
       failedPublishedHash: cleanFailed,
@@ -3149,6 +3205,30 @@ class CoupleLibraryBridge {
   /// 扫描全部 `pending` 条目及（当 [scanMissingShared] 为 `true` 时）共享相册缺失的
   /// `thumbnail` / `original`（`wifiFullMirror` 下），每条发送前均执行 [_isPhotoTransferStillAuthorized]；
   /// Cloud 通道成功上传后原子回写 `coupleSpaceStore.addPhoto`（含递增 `epoch` 与 `replaces*BlobHashes`）。
+  void _scheduleMediaRetry() {
+    if (_disposed ||
+        _mediaRetryTimer != null ||
+        _mediaRetryAttempts >= _maxMediaRetryAttempts ||
+        !_isTransportReadyForMediaUpload(coupleSpaceStore.activeTransport)) {
+      return;
+    }
+    final transport = coupleSpaceStore.activeTransport;
+    final spaceId = coupleSpaceStore.space.spaceId;
+    final delay = Duration(seconds: 1 << _mediaRetryAttempts);
+    _mediaRetryAttempts++;
+    _mediaRetryTimer = Timer(delay, () {
+      _mediaRetryTimer = null;
+      if (_disposed ||
+          !_isCurrentSpace(spaceId) ||
+          !identical(transport, coupleSpaceStore.activeTransport) ||
+          !_isTransportReadyForMediaUpload(transport)) {
+        return;
+      }
+      unawaited(retryPendingPhotoMediaUploads(scanMissingShared: true));
+      unawaited(_backfillPendingSharedVoiceBlobs());
+    });
+  }
+
   Future<void> retryPendingPhotoMediaUploads({bool scanMissingShared = true}) {
     if (_disposed || !coupleSpaceStore.isPaired) {
       return Future<void>.value();
@@ -3183,11 +3263,20 @@ class CoupleLibraryBridge {
       passCount += 1;
       _photoMediaRetryQueued = false;
       _photoMediaRetryQueuedScanMissing = false;
+      final transport = coupleSpaceStore.activeTransport;
+      final repositoryId = coupleSpaceStore.activeSyncRepositoryId;
       final madeProgress = await _runRetryPendingPhotoMediaUploadsOnce(
         scanMissingShared: scanMissing,
       );
-      // 若本轮无任何 tier 上传成功进展（全失败/超时），绝不 0ms 空转自旋，交由下一次网络/通道跃迁或显式调用触发。
-      if (!madeProgress || !_photoMediaRetryQueued || _disposed) {
+      final repositoryChanged =
+          !identical(transport, coupleSpaceStore.activeTransport) ||
+          repositoryId != coupleSpaceStore.activeSyncRepositoryId;
+      // A replacement repository gets its queued scan even if the old
+      // session stopped without progress. Failures on the same connection
+      // remain subject to the normal delayed retry.
+      if ((!madeProgress && !repositoryChanged) ||
+          !_photoMediaRetryQueued ||
+          _disposed) {
         break;
       }
       scanMissing = _photoMediaRetryQueuedScanMissing;
@@ -3212,7 +3301,10 @@ class CoupleLibraryBridge {
 
     // 1. 收集待处理的 (albumId, photoId, tier) 队列，并立即清理已失权的 pending 条目。
     final workByPhoto =
-        <String, ({String albumId, PhotoItem photo, Set<SyncBlobTier> tiers})>{};
+        <
+          String,
+          ({String albumId, PhotoItem photo, Set<SyncBlobTier> tiers})
+        >{};
 
     final pendingSnapshot = _photoMediaUploads.values
         .where((s) => s.spaceId == spaceId && s.isPending)
@@ -3271,7 +3363,10 @@ class CoupleLibraryBridge {
             continue;
           }
           final canonicalId = _canonicalPhotoIdForMedia(photo.id);
-          final logicalKey = _thumbBlobTrackingKey(photo.sha256 ?? '', photo.id);
+          final logicalKey = _thumbBlobTrackingKey(
+            photo.sha256 ?? '',
+            photo.id,
+          );
           for (final tier in eligibleTiers) {
             if (_isTierConfirmedUploaded(
               spaceId: spaceId,
@@ -3330,7 +3425,10 @@ class CoupleLibraryBridge {
       final effectiveSha = (activePhoto.sha256?.trim().isNotEmpty == true)
           ? activePhoto.sha256!.trim()
           : (existingRecord?.sha256.trim() ?? '');
-      final logicalBlobKey = _thumbBlobTrackingKey(effectiveSha, activePhoto.id);
+      final logicalBlobKey = _thumbBlobTrackingKey(
+        effectiveSha,
+        activePhoto.id,
+      );
       if (logicalBlobKey.isEmpty) continue;
 
       final orderedTiers = <SyncBlobTier>[
@@ -3470,12 +3568,12 @@ class CoupleLibraryBridge {
     try {
       final resolved = await coupleSpaceStore.syncChannel
           .invokeMapMethod<Object?, Object?>(
-        'resolveSyncBlobPath',
-        <String, Object?>{
-          'blobHash': cleanKey,
-          'tier': _nativeWireTier(tier),
-        },
-      );
+            'resolveSyncBlobPath',
+            <String, Object?>{
+              'blobHash': cleanKey,
+              'tier': _nativeWireTier(tier),
+            },
+          );
       if ((resolved?['exists'] as bool?) == true) {
         final path = (resolved?['path'] as String?)?.trim() ?? '';
         if (path.isNotEmpty) {
@@ -3491,7 +3589,8 @@ class CoupleLibraryBridge {
     } catch (_) {}
 
     // 2. 通过活跃同步通道拉取加密 Blob -> 解密 -> 写盘
-    if (!coupleSpaceStore.isPaired || coupleSpaceStore.activeTransport == null) {
+    if (!coupleSpaceStore.isPaired ||
+        coupleSpaceStore.activeTransport == null) {
       return null;
     }
     final remoteBlobHash = _resolveRemoteDownloadBlobHash(cleanKey, tier);
@@ -3499,7 +3598,9 @@ class CoupleLibraryBridge {
       blobHash: remoteBlobHash,
       tier: tier,
     );
-    if (!res.ok || res.encryptedBytes == null || res.encryptedBytes!.length < 28) {
+    if (!res.ok ||
+        res.encryptedBytes == null ||
+        res.encryptedBytes!.length < 28) {
       if (!res.ok &&
           _isExplicitBlobNotFoundError(res.errorCode) &&
           (tier == SyncBlobTier.thumbnail || tier == SyncBlobTier.original) &&
@@ -3517,7 +3618,9 @@ class CoupleLibraryBridge {
               albumId: record.albumId,
             );
             if (marked) {
-              unawaited(retryPendingPhotoMediaUploads(scanMissingShared: false));
+              unawaited(
+                retryPendingPhotoMediaUploads(scanMissingShared: false),
+              );
             }
           }
         }
@@ -3535,16 +3638,13 @@ class CoupleLibraryBridge {
     }
     try {
       final written = await coupleSpaceStore.syncChannel
-          .invokeMapMethod<Object?, Object?>(
-        'writeSyncBlob',
-        <String, Object?>{
-          'spaceId': coupleSpaceStore.space.spaceId,
-          'blobHash': cleanKey,
-          'tier': _nativeWireTier(tier),
-          'contentSha256': contentSha256,
-          'bytes': plain,
-        },
-      );
+          .invokeMapMethod<Object?, Object?>('writeSyncBlob', <String, Object?>{
+            'spaceId': coupleSpaceStore.space.spaceId,
+            'blobHash': cleanKey,
+            'tier': _nativeWireTier(tier),
+            'contentSha256': contentSha256,
+            'bytes': plain,
+          });
       final path = (written?['path'] as String?)?.trim() ?? '';
       if (path.isNotEmpty) {
         PhotoImageProviders.registerSyncBlobFile(
@@ -3730,7 +3830,9 @@ class CoupleLibraryBridge {
             res.outcome == MergeApplyOutcome.blockedByCuratorGuard ||
             res.outcome == MergeApplyOutcome.blockedBySecurityGuard;
         if (!blocked &&
-            (res.didMutateState || !coupleSpaceStore.isPaired || !existsInEngine)) {
+            (res.didMutateState ||
+                !coupleSpaceStore.isPaired ||
+                !existsInEngine)) {
           allowedIds.add(pid);
         }
       }
@@ -3957,7 +4059,8 @@ class CoupleLibraryBridge {
       }
     }
     return res.didMutateState ||
-        coupleSpaceStore.mergeEngine.albums[albumId]?.isSurpriseRevealed == true;
+        coupleSpaceStore.mergeEngine.albums[albumId]?.isSurpriseRevealed ==
+            true;
   }
 
   /// 等待全部已排队的本地变更同步编码任务完成（测试与退出前刷盘用）。
@@ -5042,7 +5145,8 @@ class CoupleLibraryBridge {
         final blobKey = _thumbBlobTrackingKey(effectiveSha, photo.id);
         final isCloud =
             coupleSpaceStore.activeTransport?.kind == SyncTransportKind.cloud;
-        final cloudOutcome = (targetLayer == SpaceIsolationLayer.shared && isCloud)
+        final cloudOutcome =
+            (targetLayer == SpaceIsolationLayer.shared && isCloud)
             ? await _uploadConfirmedCloudBlobsForPhoto(
                 photo,
                 blobKey,
@@ -5132,7 +5236,8 @@ class CoupleLibraryBridge {
         layer: layer,
       );
       for (final photo in album.photos) {
-        if (!_isCurrentSpace(spaceId) || layerForAlbum(album.albumId) != layer) {
+        if (!_isCurrentSpace(spaceId) ||
+            layerForAlbum(album.albumId) != layer) {
           return;
         }
         if (!_isSafePhotoForSync(photo)) {
@@ -5177,7 +5282,8 @@ class CoupleLibraryBridge {
           fileSizeBytes: photo.fileSizeBytes ?? 0,
           layerOverride: layer,
         );
-        if (!_isCurrentSpace(spaceId) || layerForAlbum(album.albumId) != layer) {
+        if (!_isCurrentSpace(spaceId) ||
+            layerForAlbum(album.albumId) != layer) {
           return;
         }
         if (layer == SpaceIsolationLayer.shared &&
@@ -5287,7 +5393,8 @@ class CoupleLibraryBridge {
           fileSizeBytes: photo.fileSizeBytes ?? 0,
           layerOverride: layer,
         );
-        if (!_isCurrentSpace(spaceId) || layerForAlbum(event.albumId) != layer) {
+        if (!_isCurrentSpace(spaceId) ||
+            layerForAlbum(event.albumId) != layer) {
           return;
         }
         if (layer == SpaceIsolationLayer.shared &&
@@ -5347,7 +5454,8 @@ class CoupleLibraryBridge {
     _enqueueOutbound((spaceId) async {
       for (final photoId in safePhotoIds) {
         for (final entry in updates.entries) {
-          if (!_isCurrentSpace(spaceId) || !_isAlbumDeliverable(event.albumId)) {
+          if (!_isCurrentSpace(spaceId) ||
+              !_isAlbumDeliverable(event.albumId)) {
             return;
           }
           _outboundMutationCount += 1;
@@ -5436,7 +5544,8 @@ class CoupleLibraryBridge {
           jitterSeed: coupleSpaceStore.myDeviceId,
         );
         for (var i = 0; i < orderedIds.length; i++) {
-          if (!_isCurrentSpace(spaceId) || !_isAlbumDeliverable(event.albumId)) {
+          if (!_isCurrentSpace(spaceId) ||
+              !_isAlbumDeliverable(event.albumId)) {
             return;
           }
           _outboundMutationCount += 1;
@@ -5685,7 +5794,9 @@ class CoupleLibraryBridge {
 
       if (ritualsStore != null) {
         bucketIdsToMaterialize.addAll(diff.affectedBucketIds.toList()..sort());
-        capsuleIdsToMaterialize.addAll(diff.affectedCapsuleIds.toList()..sort());
+        capsuleIdsToMaterialize.addAll(
+          diff.affectedCapsuleIds.toList()..sort(),
+        );
       }
     } finally {
       _applyingRemoteDepth -= 1;
@@ -5764,7 +5875,9 @@ class CoupleLibraryBridge {
     if (targetAlbum != null) {
       for (final p in targetAlbum.photos) {
         if (!matchesPhoto(p, targetAlbum.albumId)) continue;
-        if (!p.assetPath.trim().startsWith(PhotoImageProviders.syncBlobScheme) &&
+        if (!p.assetPath.trim().startsWith(
+              PhotoImageProviders.syncBlobScheme,
+            ) &&
             !_isVaultPath(p.assetPath)) {
           return p;
         }
@@ -5777,7 +5890,9 @@ class CoupleLibraryBridge {
       if (album.albumId == albumId) continue;
       for (final p in album.photos) {
         if (!matchesPhoto(p, album.albumId)) continue;
-        if (!p.assetPath.trim().startsWith(PhotoImageProviders.syncBlobScheme) &&
+        if (!p.assetPath.trim().startsWith(
+              PhotoImageProviders.syncBlobScheme,
+            ) &&
             !_isVaultPath(p.assetPath)) {
           return p;
         }
@@ -6226,8 +6341,7 @@ class CoupleLibraryBridge {
         }
       }
     }
-    final effectiveNote =
-        (existing != null && existing.note.trim().isNotEmpty)
+    final effectiveNote = (existing != null && existing.note.trim().isNotEmpty)
         ? existing.note
         : remoteNote;
     String? remoteLinkedPhoto;
@@ -6288,7 +6402,8 @@ class CoupleLibraryBridge {
               .findMember(notice.senderMemberId)
               ?.displayName ??
           'Ta';
-      final isFromPartner = notice.senderMemberId != coupleSpaceStore.myMemberId;
+      final isFromPartner =
+          notice.senderMemberId != coupleSpaceStore.myMemberId;
       // 安全红线：未启封火漆胶囊仅落密文封装，绝不提前解密明文正文落盘。
       await store.importPartnerCapsule(
         TimeCapsuleEntry(
@@ -6309,8 +6424,7 @@ class CoupleLibraryBridge {
     }
 
     if (notice.isOpened && existing != null && !existing.isOpened) {
-      final openedAtMs =
-          (notice.openedAtMs != null && notice.openedAtMs! > 0)
+      final openedAtMs = (notice.openedAtMs != null && notice.openedAtMs! > 0)
           ? notice.openedAtMs!
           : coupleSpaceStore.currentNowMs();
       final openedAt = DateTime.fromMillisecondsSinceEpoch(openedAtMs);
@@ -6396,7 +6510,8 @@ class CoupleLibraryBridge {
           _purgePendingPhotoMediaForAlbum(meta.albumId);
         }
         coupleSpaceStore.requestPersist();
-        if (meta.layer == SpaceIsolationLayer.shared && !meta.isSealedSurprise) {
+        if (meta.layer == SpaceIsolationLayer.shared &&
+            !meta.isSealedSurprise) {
           libraryStore.applySyncedAlbumMutation(
             SyncedAlbumMutation(
               kind: SyncedAlbumMutationKind.upsertAlbum,
@@ -6416,9 +6531,8 @@ class CoupleLibraryBridge {
       case SyncOpType.photoReorder:
       case SyncOpType.photoSoftTrash:
       case SyncOpType.photoRestore:
-        final canonicalId = coupleSpaceStore.mergeEngine.resolveCanonicalPhotoId(
-          op.entityId,
-        );
+        final canonicalId = coupleSpaceStore.mergeEngine
+            .resolveCanonicalPhotoId(op.entityId);
         if (canonicalId.isNotEmpty) {
           affectedPhotoIds.add(canonicalId);
         }
@@ -6445,9 +6559,8 @@ class CoupleLibraryBridge {
         }
 
       case SyncOpType.dualHeartToggle:
-        final canonicalId = coupleSpaceStore.mergeEngine.resolveCanonicalPhotoId(
-          op.entityId,
-        );
+        final canonicalId = coupleSpaceStore.mergeEngine
+            .resolveCanonicalPhotoId(op.entityId);
         if (canonicalId.isNotEmpty) {
           affectedPhotoIds.add(canonicalId);
         }
@@ -6549,7 +6662,8 @@ class CoupleLibraryBridge {
               ? existing.note
               : note;
           final effectivePhotoId =
-              (existing != null && (existing.photoId?.trim().isNotEmpty ?? false))
+              (existing != null &&
+                  (existing.photoId?.trim().isNotEmpty ?? false))
               ? existing.photoId
               : (linkedPhoto.isEmpty ? null : linkedPhoto);
           unawaited(
@@ -6606,8 +6720,9 @@ class CoupleLibraryBridge {
                 unlockAtMs: unlockAtMs,
                 isFromPartner: true,
                 linkedAnniversaryTitle: safeLinkedAnniv,
-                sealedCiphertextB64:
-                    validSealed.isNotEmpty ? validSealed : null,
+                sealedCiphertextB64: validSealed.isNotEmpty
+                    ? validSealed
+                    : null,
               ),
               libraryStore: libraryStore,
             ),
@@ -6629,9 +6744,8 @@ class CoupleLibraryBridge {
                 existing.unlockAtMs > 0 &&
                 openedAt.millisecondsSinceEpoch < existing.unlockAtMs;
             unawaited(() async {
-              final decrypted = await _resolveAndHydratePartnerCapsuleBeforeOpen(
-                existing,
-              );
+              final decrypted =
+                  await _resolveAndHydratePartnerCapsuleBeforeOpen(existing);
               if (_disposed || ritualsStore == null) return;
               await ritualsStore!.openTimeCapsule(
                 existing.id,
@@ -6697,7 +6811,10 @@ class CoupleLibraryBridge {
   }
 
   static bool _isUnsafeText(String value) =>
-      !SyncSecurityGuard.validateTextValue(value, fieldPath: 'bridge').isAllowed;
+      !SyncSecurityGuard.validateTextValue(
+        value,
+        fieldPath: 'bridge',
+      ).isAllowed;
 
   static void _assertNotVaultText(String value, String fieldPath) {
     SyncSecurityGuard.assertSafeText(value, fieldPath: fieldPath);
@@ -6809,7 +6926,8 @@ class CoupleLibraryBridge {
     _clearSpaceScopedVoiceAndDiaryCaches();
     // Retain all former shared albums as personal local copies.
     for (final album in libraryStore.albums) {
-      final curLayer = _albumLayers[album.albumId] ??
+      final curLayer =
+          _albumLayers[album.albumId] ??
           coupleSpaceStore.mergeEngine.albums[album.albumId]?.layer;
       if (!_explicitPersonalAlbumIds.contains(album.albumId) &&
           (curLayer == null || curLayer != SpaceIsolationLayer.personal)) {
@@ -6830,16 +6948,26 @@ class CoupleLibraryBridge {
   void dispose() {
     if (_disposed) return;
     _disposed = true;
+    _mediaRetryTimer?.cancel();
+    _mediaRetryTimer = null;
     unawaited(_lanBlobSub?.cancel());
     _lanBlobSub = null;
     if (_attachedTransportRef is LanRealtimeTransport) {
       (_attachedTransportRef as LanRealtimeTransport)
-          .onResolveLocalEncryptedBlob = null;
+              .onResolveLocalEncryptedBlob =
+          null;
     }
     _attachedTransportRef = null;
     if (PhotoImageProviders.onMissingSyncBlobRequestedWithTier ==
         _handleMissingSyncBlobWithTier) {
       PhotoImageProviders.onMissingSyncBlobRequestedWithTier = null;
+    }
+    if (coupleSpaceStore.onIsVoiceUploadPending == isVoiceUploadPending) {
+      coupleSpaceStore.onIsVoiceUploadPending = null;
+    }
+    if (coupleSpaceStore.onPersistRemoteProjections ==
+        _persistRemoteProjections) {
+      coupleSpaceStore.onPersistRemoteProjections = null;
     }
     if (coupleSpaceStore.onRequestBackfill == _handleStoreRequestedBackfill) {
       coupleSpaceStore.onRequestBackfill = null;
@@ -6896,6 +7024,7 @@ class _PhotoTierUploadState {
     required this.tier,
     required this.status,
     this.transportKind = '',
+    this.repositoryId = '',
     this.confirmedHash = '',
     this.pendingCipherHash = '',
     this.failedPublishedHash = '',
@@ -6911,6 +7040,7 @@ class _PhotoTierUploadState {
   final SyncBlobTier tier;
   final String status;
   final String transportKind;
+  final String repositoryId;
   final String confirmedHash;
   final String pendingCipherHash;
   final String failedPublishedHash;
@@ -6926,6 +7056,7 @@ class _PhotoTierUploadState {
     'tier': tier.nativeWireTier,
     'status': status,
     if (transportKind.isNotEmpty) 'transportKind': transportKind,
+    if (repositoryId.isNotEmpty) 'repositoryId': repositoryId,
     if (confirmedHash.isNotEmpty) 'confirmedHash': confirmedHash,
     if (pendingCipherHash.isNotEmpty) 'pendingCipherHash': pendingCipherHash,
     if (failedPublishedHash.isNotEmpty)
@@ -6953,6 +7084,7 @@ class _PhotoTierUploadState {
     final rawStatus = (raw['status'] as String?)?.trim().toLowerCase() ?? '';
     final status = rawStatus == statusUploaded ? statusUploaded : statusPending;
     final transportKind = (raw['transportKind'] as String?)?.trim() ?? '';
+    final repositoryId = (raw['repositoryId'] as String?)?.trim() ?? '';
     final confirmedHash =
         (raw['confirmedHash'] as String?)?.trim().toLowerCase() ?? '';
     final pendingCipherHash =
@@ -6967,6 +7099,7 @@ class _PhotoTierUploadState {
       tier: tier,
       status: status,
       transportKind: transportKind,
+      repositoryId: repositoryId,
       confirmedHash: confirmedHash,
       pendingCipherHash: pendingCipherHash,
       failedPublishedHash: failedPublishedHash,

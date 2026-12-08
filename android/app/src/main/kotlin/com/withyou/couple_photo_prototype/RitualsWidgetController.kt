@@ -2,6 +2,7 @@ package com.withyou.couple_photo_prototype
 
 import android.Manifest
 import android.app.Activity
+import android.app.NotificationManager
 import android.appwidget.AppWidgetManager
 import android.content.ComponentName
 import android.content.Context
@@ -188,10 +189,10 @@ class RitualsWidgetController(
                     writeFileAtomic(targetFile, rawJson.toString())
                 }
                 val snapshot = WithYouWidgetRenderer.readSnapshotFromDisk(appContext)
-                RitualReminderWorker.schedulePeriodic(appContext, snapshot.refreshHours)
+                val periodicScheduled = RitualReminderWorker.schedulePeriodic(appContext, snapshot.refreshHours, confirm = true)
                 RitualReminderWorker.scheduleThemeBoundaryIfNeeded(appContext, snapshot)
-                RitualReminderWorker.enqueueImmediate(appContext)
-                true
+                val immediateScheduled = RitualReminderWorker.enqueueImmediate(appContext, confirm = true)
+                periodicScheduled && immediateScheduled
             } catch (error: Exception) {
                 ErrorClassifier.DiagnosticRing.record(
                     "rituals_widget",
@@ -242,6 +243,11 @@ class RitualsWidgetController(
         }
         if (!systemEnabled) {
             return false
+        }
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+            val manager = context.getSystemService(Context.NOTIFICATION_SERVICE) as? NotificationManager ?: return false
+            val channel = manager.getNotificationChannel(RitualReminderWorker.NOTIFICATION_CHANNEL_ID)
+            if (channel != null && channel.importance == NotificationManager.IMPORTANCE_NONE) return false
         }
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
             return ContextCompat.checkSelfPermission(

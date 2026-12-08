@@ -2778,12 +2778,20 @@ class LanRealtimeTransport
   }
 
   @override
-  Future<SyncPushResult> pushEnvelopes(List<SyncEnvelopeV1> envelopes) async {
+  Future<SyncPushResult> pushEnvelopes(
+    List<SyncEnvelopeV1> envelopes, {
+    String? targetPeerId,
+  }) async {
     if (_disposed || (!_connected && !_serverRunning) || _config == null) {
       return SyncPushResult.failure(
         errorCode: 'not_connected',
         errorMessage: '局域网实时通道尚未连接',
       );
+    }
+    final target = targetPeerId?.trim();
+    // A directed history response must never fall back to another peer.
+    if (target != null && !_connectedPeerIds.contains(target)) {
+      return SyncPushResult.failure(errorCode: 'lan_target_disconnected');
     }
     if (listenNativeEventChannel && !hasConnectedPeer) {
       return SyncPushResult.failure(
@@ -2823,12 +2831,12 @@ class LanRealtimeTransport
 
     _setState(SyncTransportConnectionState.syncing);
     try {
-      final singlePeerId = _singleConnectedPeerIdOrNull;
+      final peerId = target ?? _singleConnectedPeerIdOrNull;
       final raw = await _channel.invokeMapMethod<Object?, Object?>(
         'sendLanFrame',
         <String, Object?>{
           'spaceId': _config!.spaceId,
-          'peerId': ?singlePeerId,
+          'peerId': ?peerId,
           'frameKind': 'envelopes',
           'payloadBytes': wireBytes,
           'envelopeCount': envelopes.length,
@@ -2904,7 +2912,10 @@ class LanRealtimeTransport
 
       return SyncPushResult(
         accepted: true,
-        acceptedCount: _asInt(raw?['acceptedCount'], fallback: envelopes.length),
+        acceptedCount: _asInt(
+          raw?['acceptedCount'],
+          fallback: envelopes.length,
+        ),
         newCursor: newCursor,
         bytesSent: sentBytes,
         bytesReceived: recvBytes,

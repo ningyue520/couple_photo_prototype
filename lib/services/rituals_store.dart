@@ -64,6 +64,10 @@ class RitualsStore extends ChangeNotifier {
   bool get isLoadCorrupted => _loadCorrupted;
   bool get isStorageFrozen => _storageFrozen;
   RitualsState get state => _state;
+
+  bool get hasUnpersistedChanges =>
+      !_loaded || _disposed || _loadCorrupted || _storageFrozen ||
+      _persistedVersion < _version;
   WidgetPreference get widgetPreference => _state.widgetPreference;
   BucketListState get bucketList => _state.parsedBucketList;
 
@@ -1359,6 +1363,16 @@ class RitualsStore extends ChangeNotifier {
     AlbumLibraryStore libraryStore, {
     Set<String>? hiddenPhotoIds,
   }) async {
+    await syncFromLibraryWithResult(
+      libraryStore,
+      hiddenPhotoIds: hiddenPhotoIds,
+    );
+  }
+
+  Future<bool> syncFromLibraryWithResult(
+    AlbumLibraryStore libraryStore, {
+    Set<String>? hiddenPhotoIds,
+  }) async {
     final snapshot = buildWidgetSnapshot(
       libraryStore,
       hiddenPhotoIds: hiddenPhotoIds,
@@ -1386,14 +1400,15 @@ class RitualsStore extends ChangeNotifier {
     }
 
     try {
-      await _widgetChannel.invokeMethod<Object?>(
+      final result = await _widgetChannel.invokeMethod<Object?>(
         'scheduleReminders',
         reminders,
       );
+      return result == true;
     } on MissingPluginException {
-      // 纯 Dart / 桌面测试安全忽略
+      return false;
     } on TypeError {
-      // 防御异常返回类型
+      return false;
     } on PlatformException catch (error) {
       DiagnosticLogService.instance.record(
         module: 'rituals_widget',
@@ -1403,6 +1418,7 @@ class RitualsStore extends ChangeNotifier {
           fallback: 'io_error',
         ),
       );
+      return false;
     }
   }
 

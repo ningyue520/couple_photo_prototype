@@ -628,8 +628,7 @@ enum CloudReadinessState {
       this == CloudReadinessState.authenticatedHttpOnly ||
       this == CloudReadinessState.authenticatedRealtime;
 
-  bool get isRealtimeLive =>
-      this == CloudReadinessState.authenticatedRealtime;
+  bool get isRealtimeLive => this == CloudReadinessState.authenticatedRealtime;
 }
 
 /// 云端连接分层诊断快照（明确分离网络连通性、登录鉴权态与 WebSocket 实时链路态）。
@@ -1024,6 +1023,18 @@ class CloudSyncTransport
   int _reconnectAttempt = 0;
   bool _openingWs = false;
   int _wsGeneration = 0;
+  int _sessionGeneration = 0;
+  Future<void> _credentialBarrier = Future<void>.value();
+
+  Future<void> _runCredentialMutation(Future<void> Function() action) {
+    final operation = _credentialBarrier.then((_) => action());
+    _credentialBarrier = operation.then<void>(
+      (_) {},
+      onError: (Object error, StackTrace stackTrace) {},
+    );
+    return operation;
+  }
+
   bool _wsAuthRefreshedInCycle = false;
   int _lastWsPongAtMs = 0;
   int _rateLimitedUntilMs = 0;
@@ -1232,9 +1243,8 @@ class CloudSyncTransport
           'unboundAtMs': unboundAtMs,
         },
       );
-      final nativeProof = _cloudNullableTrimmedString(
-        raw?['unbindProof'],
-      )?.toLowerCase();
+      final nativeProof = _cloudNullableTrimmedString(raw?['unbindProof'])
+          ?.toLowerCase();
       if (nativeProof != null && LanAddressGuard.isValidBlobHash(nativeProof)) {
         return nativeProof;
       }
@@ -1434,7 +1444,9 @@ class CloudSyncTransport
         return false;
       }
       final ok = resp.statusCode == 200 || resp.statusCode == 204;
-      if (ok && _onlinePeers.remove(cleanTargetDeviceId) != null && !_disposed) {
+      if (ok &&
+          _onlinePeers.remove(cleanTargetDeviceId) != null &&
+          !_disposed) {
         _peersController.add(
           List<SyncPeerPresence>.unmodifiable(_onlinePeers.values),
         );
@@ -1523,20 +1535,22 @@ class CloudSyncTransport
     final normalizedUrl =
         SyncRepositoryIdentityHelper.normalizeEndpointUrl(uri.toString()) ??
         uri.toString();
-    await _credentialStore.save(
-      CloudStoredSession(
-        spaceId: cleanSpaceId,
-        memberId: tokens.memberId.trim().isNotEmpty
-            ? tokens.memberId.trim()
-            : cfg.memberId,
-        deviceId: tokens.deviceId.trim().isNotEmpty
-            ? tokens.deviceId.trim()
-            : cfg.deviceId,
-        baseUrl: normalizedUrl,
-        accessToken: cleanAccess,
-        refreshToken: cleanRefresh,
-        accessTokenExpiresAtMs: tokens.accessTokenExpiresAtMs,
-        refreshTokenExpiresAtMs: tokens.refreshTokenExpiresAtMs,
+    await _runCredentialMutation(
+      () => _credentialStore.save(
+        CloudStoredSession(
+          spaceId: cleanSpaceId,
+          memberId: tokens.memberId.trim().isNotEmpty
+              ? tokens.memberId.trim()
+              : cfg.memberId,
+          deviceId: tokens.deviceId.trim().isNotEmpty
+              ? tokens.deviceId.trim()
+              : cfg.deviceId,
+          baseUrl: normalizedUrl,
+          accessToken: cleanAccess,
+          refreshToken: cleanRefresh,
+          accessTokenExpiresAtMs: tokens.accessTokenExpiresAtMs,
+          refreshTokenExpiresAtMs: tokens.refreshTokenExpiresAtMs,
+        ),
       ),
     );
   }
@@ -1564,6 +1578,7 @@ class CloudSyncTransport
     String errorCode = 'DEVICE_REVOKED',
     String? errorMessage,
   }) async {
+    final generation = _sessionGeneration;
     _manualDisconnect = true;
     _connected = false;
     _accessToken = null;
@@ -1573,9 +1588,13 @@ class CloudSyncTransport
     _inFlightRefresh = null;
     _cancelReconnectTimer();
     await _closeWebSocket();
+    if (_disposed || generation != _sessionGeneration) return;
     final cleanSpaceId = spaceId.trim();
     if (cleanSpaceId.isNotEmpty) {
-      await _credentialStore.clear(spaceId: cleanSpaceId);
+      await _runCredentialMutation(
+        () => _credentialStore.clear(spaceId: cleanSpaceId),
+      );
+      if (_disposed || generation != _sessionGeneration) return;
     }
     _updateDiagnostics(
       readiness: CloudReadinessState.deviceRevoked,
@@ -1596,6 +1615,7 @@ class CloudSyncTransport
     String errorCode = 'TOKEN_EXPIRED',
     String? errorMessage,
   }) async {
+    final generation = _sessionGeneration;
     _manualDisconnect = true;
     _connected = false;
     _accessToken = null;
@@ -1605,11 +1625,15 @@ class CloudSyncTransport
       _refreshTokenExpiresAtMs = 0;
       final cleanSpaceId = spaceId.trim();
       if (cleanSpaceId.isNotEmpty) {
-        await _credentialStore.clear(spaceId: cleanSpaceId);
+        await _runCredentialMutation(
+          () => _credentialStore.clear(spaceId: cleanSpaceId),
+        );
+        if (_disposed || generation != _sessionGeneration) return;
       }
     }
     _cancelReconnectTimer();
     await _closeWebSocket();
+    if (_disposed || generation != _sessionGeneration) return;
     _updateDiagnostics(
       readiness: CloudReadinessState.sessionExpired,
       backendReachable: true,
@@ -1627,6 +1651,7 @@ class CloudSyncTransport
   Future<void> clearPersistedSession({String? spaceId}) async {
     final targetSpaceId = (spaceId ?? _config?.spaceId ?? '').trim();
     if (targetSpaceId.isEmpty || targetSpaceId == _config?.spaceId) {
+      _sessionGeneration++;
       _accessToken = null;
       _refreshToken = null;
       _accessTokenExpiresAtMs = 0;
@@ -1634,7 +1659,9 @@ class CloudSyncTransport
       _inFlightRefresh = null;
     }
     if (targetSpaceId.isNotEmpty) {
-      await _credentialStore.clear(spaceId: targetSpaceId);
+      await _runCredentialMutation(
+        () => _credentialStore.clear(spaceId: targetSpaceId),
+      );
     }
   }
 
@@ -1663,6 +1690,8 @@ class CloudSyncTransport
     int? accessTokenExpiresAtMs,
     int? refreshTokenExpiresAtMs,
   }) {
+    _sessionGeneration++;
+    _inFlightRefresh = null;
     _accessToken = accessToken.trim().isEmpty ? null : accessToken.trim();
     if (refreshToken != null) {
       _refreshToken = refreshToken.trim().isEmpty ? null : refreshToken.trim();
@@ -1678,6 +1707,10 @@ class CloudSyncTransport
   @override
   Future<bool> connect(SyncTransportConfig config) async {
     if (_disposed) return false;
+    final generation = ++_sessionGeneration;
+    _inFlightRefresh = null;
+    await _credentialBarrier;
+    if (_disposed || generation != _sessionGeneration) return false;
     _manualDisconnect = false;
     _cancelReconnectTimer();
 
@@ -1736,15 +1769,20 @@ class CloudSyncTransport
         ) ??
         validated.toString();
     final previousSpaceId = _config?.spaceId;
+    final previousMemberId = _config?.memberId;
+    final previousDeviceId = _config?.deviceId;
     final previousNormalizedUrl = _baseUri == null
         ? null
         : SyncRepositoryIdentityHelper.normalizeEndpointUrl(
             _baseUri!.toString(),
           );
     if ((previousSpaceId != null && previousSpaceId != config.spaceId) ||
+        (previousMemberId != null && previousMemberId != config.memberId) ||
+        (previousDeviceId != null && previousDeviceId != config.deviceId) ||
         (previousNormalizedUrl != null &&
             previousNormalizedUrl != normalizedUrl)) {
       await _closeWebSocket();
+      if (_disposed || generation != _sessionGeneration) return false;
       _knownRemoteBlobs.clear();
       _onlinePeers.clear();
       _seenCoViewSignalIds.clear();
@@ -1795,7 +1833,9 @@ class CloudSyncTransport
         baseUrl: normalizedUrl,
         deviceId: config.deviceId,
       );
-      if (restored != null) {
+      if (_disposed || generation != _sessionGeneration) return false;
+      if (restored != null &&
+          (restored.memberId.isEmpty || restored.memberId == config.memberId)) {
         if (restored.accessToken.isNotEmpty) {
           _accessToken = restored.accessToken;
           _accessTokenExpiresAtMs = restored.accessTokenExpiresAtMs;
@@ -1811,6 +1851,7 @@ class CloudSyncTransport
 
     // 第 2 步：探测公开 GET /v1/health
     final health = await _probeHealthEndpointDetailed(validated);
+    if (_disposed || generation != _sessionGeneration) return false;
     if (!health.ok) {
       _connected = false;
       _updateDiagnostics(
@@ -1848,6 +1889,7 @@ class CloudSyncTransport
 
     if ((!hasAccess || _isAccessTokenNearExpiry()) && hasRefresh) {
       final preRefresh = await _refreshSessionDetailed();
+      if (_disposed || generation != _sessionGeneration) return false;
       switch (preRefresh.outcome) {
         case _CloudRefreshOutcome.refreshed:
           break;
@@ -1880,8 +1922,9 @@ class CloudSyncTransport
       validated,
       spaceId: config.spaceId,
       persistIfValid: configHasTokens,
+      generation: generation,
     );
-    if (!quotaVerified || _disposed) {
+    if (!quotaVerified || _disposed || generation != _sessionGeneration) {
       return false;
     }
 
@@ -1904,7 +1947,7 @@ class CloudSyncTransport
     }
 
     final wsOutcome = await _openWebSocket();
-    if (_disposed) return false;
+    if (_disposed || generation != _sessionGeneration) return false;
     switch (wsOutcome) {
       case _WsOpenOutcome.connected:
         _connected = true;
@@ -1943,6 +1986,7 @@ class CloudSyncTransport
     Uri baseUri, {
     required String spaceId,
     required bool persistIfValid,
+    required int generation,
   }) async {
     final quotaUri = CloudEndpointValidator.buildApiUri(
       baseUri,
@@ -1974,7 +2018,9 @@ class CloudSyncTransport
     CloudHttpResponse resp;
     try {
       resp = await sendOnce();
+      if (_disposed || generation != _sessionGeneration) return false;
     } catch (e) {
+      if (_disposed || generation != _sessionGeneration) return false;
       _connected = false;
       _updateDiagnostics(
         readiness: CloudReadinessState.endpointUnreachable,
@@ -2006,11 +2052,14 @@ class CloudSyncTransport
 
       if (_refreshToken != null && _refreshToken!.isNotEmpty) {
         final refreshRes = await _refreshSessionDetailed();
+        if (_disposed || generation != _sessionGeneration) return false;
         switch (refreshRes.outcome) {
           case _CloudRefreshOutcome.refreshed:
             try {
               resp = await sendOnce();
+              if (_disposed || generation != _sessionGeneration) return false;
             } catch (e) {
+              if (_disposed || generation != _sessionGeneration) return false;
               _connected = false;
               _updateDiagnostics(
                 readiness: CloudReadinessState.endpointUnreachable,
@@ -2125,6 +2174,8 @@ class CloudSyncTransport
 
   @override
   Future<void> disconnect() async {
+    final generation = ++_sessionGeneration;
+    _inFlightRefresh = null;
     _manualDisconnect = true;
     _connected = false;
     _wsGeneration += 1;
@@ -2132,6 +2183,7 @@ class CloudSyncTransport
     _wsAuthRefreshedInCycle = false;
     _cancelReconnectTimer();
     await _closeWebSocket();
+    if (_disposed || generation != _sessionGeneration) return;
     // 仅清理内存会话引用，绝不破坏安全存储中的持久化会话令牌（便于退后台后冷启恢复）。
     _accessToken = null;
     _refreshToken = null;
@@ -2318,6 +2370,7 @@ class CloudSyncTransport
         errorMessage: '拦截到违反暗室或零明文约束的配对请求',
       );
     }
+    final generation = _sessionGeneration;
     final uri = CloudEndpointValidator.buildApiUri(
       _baseUri!,
       CloudApiRoutes.pairingRoomsPath,
@@ -2336,6 +2389,9 @@ class CloudSyncTransport
         headers: headers,
         bodyBytes: bodyBytes,
       );
+      if (_disposed || generation != _sessionGeneration) {
+        return CloudPairingResult.failure(errorCode: 'session_changed');
+      }
       _emitTraffic(
         direction: TrafficDirection.upload,
         category: TrafficCategory.handshake,
@@ -2363,7 +2419,18 @@ class CloudSyncTransport
       if (json['accessToken'] is String && json['refreshToken'] is String) {
         tokens = CloudSessionTokens.fromJson(json);
         if (tokens.accessToken.isNotEmpty && tokens.refreshToken.isNotEmpty) {
+          final cfg = _config!;
+          if ((tokens.spaceId.isNotEmpty && tokens.spaceId != cfg.spaceId) ||
+              (tokens.memberId.isNotEmpty && tokens.memberId != cfg.memberId) ||
+              (tokens.deviceId.isNotEmpty && tokens.deviceId != cfg.deviceId)) {
+            return CloudPairingResult.failure(
+              errorCode: 'session_identity_mismatch',
+            );
+          }
           await _persistSessionTokens(tokens);
+          if (_disposed || generation != _sessionGeneration) {
+            return CloudPairingResult.failure(errorCode: 'session_changed');
+          }
           _accessToken = tokens.accessToken;
           _refreshToken = tokens.refreshToken;
           _accessTokenExpiresAtMs = tokens.accessTokenExpiresAtMs;
@@ -2447,7 +2514,9 @@ class CloudSyncTransport
       );
     }
 
-    final targetSpaceId = _config!.spaceId;
+    final generation = _sessionGeneration;
+    final targetConfig = _config!;
+    final targetSpaceId = targetConfig.spaceId;
     final uri = CloudEndpointValidator.buildApiUri(
       _baseUri!,
       CloudApiRoutes.sessionRefreshPath,
@@ -2472,6 +2541,12 @@ class CloudSyncTransport
         },
         bodyBytes: bodyBytes,
       );
+      if (_disposed || generation != _sessionGeneration) {
+        return const _RefreshSessionResult(
+          outcome: _CloudRefreshOutcome.networkOrServerError,
+          errorCode: 'session_changed',
+        );
+      }
       _emitTraffic(
         direction: TrafficDirection.upload,
         category: TrafficCategory.handshake,
@@ -2550,7 +2625,14 @@ class CloudSyncTransport
           errorCode: 'empty_refresh_tokens',
         );
       }
-      if (_disposed || _config?.spaceId != targetSpaceId) {
+      if (_disposed ||
+          generation != _sessionGeneration ||
+          (tokens.spaceId.isNotEmpty &&
+              tokens.spaceId != targetConfig.spaceId) ||
+          (tokens.memberId.isNotEmpty &&
+              tokens.memberId != targetConfig.memberId) ||
+          (tokens.deviceId.isNotEmpty &&
+              tokens.deviceId != targetConfig.deviceId)) {
         return const _RefreshSessionResult(
           outcome: _CloudRefreshOutcome.networkOrServerError,
           errorCode: 'space_switched_during_refresh',
@@ -2559,7 +2641,7 @@ class CloudSyncTransport
 
       // 原子先落盘：必须先 await 安全存储落盘，再更新内存令牌，严防崩溃后重放旧 refresh jti 触发 TOKEN_REUSE_DETECTED！
       await _persistSessionTokens(tokens);
-      if (_disposed || _config?.spaceId != targetSpaceId) {
+      if (_disposed || generation != _sessionGeneration) {
         return const _RefreshSessionResult(
           outcome: _CloudRefreshOutcome.networkOrServerError,
           errorCode: 'space_switched_during_refresh',
@@ -2645,6 +2727,7 @@ class CloudSyncTransport
     );
     final batches = _partitionWireEnvelopes(wireEnvelopes);
 
+    final generation = _sessionGeneration;
     _setState(SyncTransportConnectionState.syncing);
     var totalAccepted = 0;
     var totalSent = 0;
@@ -2669,7 +2752,9 @@ class CloudSyncTransport
           category: TrafficCategory.opLog,
         );
         if (resp == null) {
-          _setState(SyncTransportConnectionState.error);
+          if (generation == _sessionGeneration) {
+            _setState(SyncTransportConnectionState.error);
+          }
           return SyncPushResult.failure(
             errorCode: 'unauthorized',
             errorMessage: '缺少有效访问令牌',
@@ -2773,7 +2858,9 @@ class CloudSyncTransport
         bytesReceived: totalRecv,
       );
     } catch (e) {
-      _setState(SyncTransportConnectionState.error);
+      if (generation == _sessionGeneration) {
+        _setState(SyncTransportConnectionState.error);
+      }
       return SyncPushResult.failure(
         errorCode: 'network_error',
         errorMessage: _redactError(e.toString()),
@@ -2811,6 +2898,7 @@ class CloudSyncTransport
       },
     );
 
+    final generation = _sessionGeneration;
     _setState(SyncTransportConnectionState.syncing);
     try {
       final resp = await _sendAuthenticatedJson(
@@ -2819,7 +2907,9 @@ class CloudSyncTransport
         category: TrafficCategory.opLog,
       );
       if (resp == null) {
-        _setState(SyncTransportConnectionState.error);
+        if (generation == _sessionGeneration) {
+          _setState(SyncTransportConnectionState.error);
+        }
         return SyncPullResult.failure(
           errorCode: 'unauthorized',
           errorMessage: '缺少有效访问令牌',
@@ -2853,10 +2943,7 @@ class CloudSyncTransport
           errorCode: errCode,
           errorMessage: errMsg,
         );
-        return SyncPullResult.failure(
-          errorCode: errCode,
-          errorMessage: errMsg,
-        );
+        return SyncPullResult.failure(errorCode: errCode, errorMessage: errMsg);
       }
       if (resp.statusCode == 401) {
         final errCode =
@@ -2947,9 +3034,7 @@ class CloudSyncTransport
               RemoteUnbindSignal(
                 spaceId: _config!.spaceId,
                 initiatorMemberId: unboundBy,
-                unboundAtMs: rawUnboundAt > 0
-                    ? rawUnboundAt
-                    : _nowMsProvider(),
+                unboundAtMs: rawUnboundAt > 0 ? rawUnboundAt : _nowMsProvider(),
                 viaOfflineTombstone: true,
                 statusCode: RemoteUnbindSignal.httpStatusGone,
                 sourceTransport: SyncTransportKind.cloud,
@@ -2972,7 +3057,9 @@ class CloudSyncTransport
         bytesReceived: resp.bodyBytes.length,
       );
     } catch (e) {
-      _setState(SyncTransportConnectionState.error);
+      if (generation == _sessionGeneration) {
+        _setState(SyncTransportConnectionState.error);
+      }
       return SyncPullResult.failure(
         errorCode: 'network_error',
         errorMessage: _redactError(e.toString()),
@@ -3003,6 +3090,7 @@ class CloudSyncTransport
       );
     }
 
+    final generation = _sessionGeneration;
     final normalizedHash = blobHash.trim().toLowerCase();
     if (!LanAddressGuard.isValidBlobHash(normalizedHash)) {
       return SyncBlobTransferResult.failure(
@@ -3159,6 +3247,13 @@ class CloudSyncTransport
         headers: headers,
         bodyBytes: encryptedBytes,
       );
+      if (_disposed || generation != _sessionGeneration) {
+        return SyncBlobTransferResult.failure(
+          blobHash: normalizedHash,
+          tier: tier,
+          errorCode: 'session_changed',
+        );
+      }
       _emitTraffic(
         direction: TrafficDirection.upload,
         category: tier.trafficCategory,
@@ -3185,6 +3280,13 @@ class CloudSyncTransport
         );
       }
 
+      if (_disposed || generation != _sessionGeneration) {
+        return SyncBlobTransferResult.failure(
+          blobHash: normalizedHash,
+          tier: tier,
+          errorCode: 'session_changed',
+        );
+      }
       _recordKnownRemoteBlob(casKey);
       return SyncBlobTransferResult(
         ok: true,
@@ -3254,6 +3356,7 @@ class CloudSyncTransport
       );
     }
 
+    final generation = _sessionGeneration;
     final normalizedHash = blobHash.trim().toLowerCase();
     if (!LanAddressGuard.isValidBlobHash(normalizedHash)) {
       return SyncBlobTransferResult.failure(
@@ -3342,10 +3445,14 @@ class CloudSyncTransport
         );
       }
 
-      final getResp = await _httpClient.send(
-        method: 'GET',
-        uri: signedUri,
-      );
+      final getResp = await _httpClient.send(method: 'GET', uri: signedUri);
+      if (_disposed || generation != _sessionGeneration) {
+        return SyncBlobTransferResult.failure(
+          blobHash: normalizedHash,
+          tier: tier,
+          errorCode: 'session_changed',
+        );
+      }
       if (getResp.statusCode != 200 || getResp.bodyBytes.isEmpty) {
         return SyncBlobTransferResult.failure(
           blobHash: normalizedHash,
@@ -3520,7 +3627,9 @@ class CloudSyncTransport
     final capped = min(baseMs, maxReconnectDelay.inMilliseconds);
     final jitterFactor = 0.8 + _jitterRandom.nextDouble() * 0.4;
     final jittered = max(1, (capped * jitterFactor).round());
-    return Duration(milliseconds: min(jittered, maxReconnectDelay.inMilliseconds));
+    return Duration(
+      milliseconds: min(jittered, maxReconnectDelay.inMilliseconds),
+    );
   }
 
   bool _isAuthHandshakeError(Object error) {
@@ -3754,8 +3863,7 @@ class CloudSyncTransport
       final decoded = jsonDecode(rawText);
       if (decoded is! Map) return;
       final frame = <String, dynamic>{
-        for (final entry in decoded.entries)
-          entry.key.toString(): entry.value,
+        for (final entry in decoded.entries) entry.key.toString(): entry.value,
       };
 
       final type = _cloudTrimmedString(frame['type']);
@@ -3800,7 +3908,8 @@ class CloudSyncTransport
               devId != _config!.deviceId) {
             final rawName = _cloudNullableTrimmedString(frame['deviceName']);
             final formFactor = _cloudNullableTrimmedString(frame['formFactor']);
-            final displayName = rawName ??
+            final displayName =
+                rawName ??
                 (formFactor != null && formFactor.isNotEmpty
                     ? '$devId ($formFactor)'
                     : devId);
@@ -4051,7 +4160,9 @@ class CloudSyncTransport
         }
       }
       while (_coViewClockOffsetBySender.length > _maxCoViewLeaders) {
-        _coViewClockOffsetBySender.remove(_coViewClockOffsetBySender.keys.first);
+        _coViewClockOffsetBySender.remove(
+          _coViewClockOffsetBySender.keys.first,
+        );
       }
     }
     _seenCoViewSignalIds.add(cipherReplayKey);
@@ -4064,7 +4175,9 @@ class CloudSyncTransport
     _lastCoViewUpdatedAtByLeader.remove(leaderKey);
     _lastCoViewUpdatedAtByLeader[leaderKey] = state.updatedAtMs;
     while (_lastCoViewUpdatedAtByLeader.length > _maxCoViewLeaders) {
-      _lastCoViewUpdatedAtByLeader.remove(_lastCoViewUpdatedAtByLeader.keys.first);
+      _lastCoViewUpdatedAtByLeader.remove(
+        _lastCoViewUpdatedAtByLeader.keys.first,
+      );
     }
     return true;
   }
@@ -4114,8 +4227,7 @@ class CloudSyncTransport
       final decoded = jsonDecode(plainJson);
       if (decoded is! Map) return;
       final state = CoViewState.fromJson(<String, dynamic>{
-        for (final entry in decoded.entries)
-          entry.key.toString(): entry.value,
+        for (final entry in decoded.entries) entry.key.toString(): entry.value,
       });
       if (LanAddressGuard.containsVaultOrTraversal(state.activeAlbumId) ||
           LanAddressGuard.containsVaultOrTraversal(state.activePhotoId) ||
@@ -4176,7 +4288,10 @@ class CloudSyncTransport
   }
 
   void _scheduleReconnect() {
-    if (_disposed || _manualDisconnect || !_connected || !enableRealtimeWebSocket) {
+    if (_disposed ||
+        _manualDisconnect ||
+        !_connected ||
+        !enableRealtimeWebSocket) {
       return;
     }
     if (_reconnectTimer != null) return;
@@ -4232,10 +4347,10 @@ class CloudSyncTransport
       _wsGeneration += 1;
     }
     final sub = _wsMessageSub;
-    _wsMessageSub = null;
-    await sub?.cancel();
     final conn = _wsConnection;
+    _wsMessageSub = null;
     _wsConnection = null;
+    await sub?.cancel();
     if (conn != null) {
       try {
         await conn.close(1000, 'client_disconnect');
@@ -4251,9 +4366,12 @@ class CloudSyncTransport
     Uint8List? bodyBytes,
     required TrafficCategory category,
   }) async {
+    final generation = _sessionGeneration;
     if (_accessToken == null || _accessToken!.isEmpty) {
       final refreshed = await refreshSession();
-      if (refreshed == null) return null;
+      if (_disposed || generation != _sessionGeneration || refreshed == null) {
+        return null;
+      }
     }
 
     Future<CloudHttpResponse> exec() async {
@@ -4281,6 +4399,7 @@ class CloudSyncTransport
     }
 
     final first = await exec();
+    if (_disposed || generation != _sessionGeneration) return null;
     if (first.statusCode == 401 && _refreshToken != null) {
       final firstJson = first.tryDecodeJsonObject();
       if (_isRevocationErrorCode(
@@ -4289,8 +4408,10 @@ class CloudSyncTransport
         return first;
       }
       final rotated = await refreshSession();
+      if (_disposed || generation != _sessionGeneration) return null;
       if (rotated != null) {
-        return exec();
+        final retry = await exec();
+        return _disposed || generation != _sessionGeneration ? null : retry;
       }
     }
     return first;

@@ -163,6 +163,7 @@ class _CoupleSpaceHubPageState extends State<CoupleSpaceHubPage>
   bool _emblemMismatchFlagged = false;
   final Set<int> _checkedEmblemIndices = <int>{};
   BoundSafetyEmblemSeal? _activeSafetySeal;
+  bool _identityOnlyVerification = false;
   String _safetySealCacheKey = '';
   bool _resolvingSafetySeal = false;
   int _safetySealLoadGen = 0;
@@ -185,8 +186,10 @@ class _CoupleSpaceHubPageState extends State<CoupleSpaceHubPage>
 
   bool get _isUiBusy => _busy || _applyingReceipt || _openingJoinSource;
 
-  static String _pairingEndpointCacheKey(String spaceId, String challengeCode) =>
-      '${spaceId.trim()}|${challengeCode.trim()}';
+  static String _pairingEndpointCacheKey(
+    String spaceId,
+    String challengeCode,
+  ) => '${spaceId.trim()}|${challengeCode.trim()}';
 
   static void _rememberCachedPairingEndpoint({
     required String spaceId,
@@ -267,8 +270,7 @@ class _CoupleSpaceHubPageState extends State<CoupleSpaceHubPage>
     });
   }
 
-  int _nowMs() =>
-      widget.nowMsProvider?.call() ?? widget.store.currentNowMs();
+  int _nowMs() => widget.nowMsProvider?.call() ?? widget.store.currentNowMs();
 
   _MorandiSwatch get _selectedSwatch => _morandiSwatches.firstWhere(
     (s) => s.id == _selectedSwatchId,
@@ -310,12 +312,10 @@ class _CoupleSpaceHubPageState extends State<CoupleSpaceHubPage>
     _pendingOtpCtrl = TextEditingController();
     _syncProfileControllersFromStore();
 
-    _sealHoldCtrl = AnimationController(
-      vsync: this,
-      duration: _sealHoldDuration,
-    )
-      ..addListener(_onSealHoldTick)
-      ..addStatusListener(_onSealHoldStatus);
+    _sealHoldCtrl =
+        AnimationController(vsync: this, duration: _sealHoldDuration)
+          ..addListener(_onSealHoldTick)
+          ..addStatusListener(_onSealHoldStatus);
 
     _restorePendingInviteIfNeeded();
     WidgetsBinding.instance.addObserver(this);
@@ -458,7 +458,9 @@ class _CoupleSpaceHubPageState extends State<CoupleSpaceHubPage>
             ? '已刷新局域网/热点地址（${hosts.first}:${updated.lanPort}），二维码已同步更新'
             : '暂未检测到可用 Wi-Fi 或个人热点地址，开启热点后再点此刷新即可直连',
         theme: widget.theme,
-        icon: hosts.isNotEmpty ? Icons.wifi_tethering_rounded : Icons.wifi_off_rounded,
+        icon: hosts.isNotEmpty
+            ? Icons.wifi_tethering_rounded
+            : Icons.wifi_off_rounded,
       );
     } catch (_) {
       if (!mounted) return;
@@ -487,9 +489,7 @@ class _CoupleSpaceHubPageState extends State<CoupleSpaceHubPage>
       setState(() {});
       GlassToast.show(
         context,
-        cleared
-            ? '已清除异常残留的绑定锁，现在可以正常发起邀请或扫码加入'
-            : '未能释放硬件残留锁，请稍后重试或重启应用后再试',
+        cleared ? '已清除异常残留的绑定锁，现在可以正常发起邀请或扫码加入' : '未能释放硬件残留锁，请稍后重试或重启应用后再试',
         theme: widget.theme,
         icon: cleared ? Icons.lock_open_rounded : Icons.error_outline_rounded,
       );
@@ -727,8 +727,9 @@ class _CoupleSpaceHubPageState extends State<CoupleSpaceHubPage>
             LanAddressGuard.isAllowedLanAddress(peer.host!.trim())
         ? peer.host!.trim()
         : null;
-    final int? validPort =
-        (peer.port != null && peer.port! >= 1024) ? peer.port : null;
+    final int? validPort = (peer.port != null && peer.port! >= 1024)
+        ? peer.port
+        : null;
     if (validHost == null || validPort == null) {
       GlassToast.show(
         context,
@@ -810,8 +811,9 @@ class _CoupleSpaceHubPageState extends State<CoupleSpaceHubPage>
             LanAddressGuard.isAllowedLanAddress(peerHost.trim())
         ? peerHost.trim()
         : null;
-    final int? validPort =
-        (peerPort != null && peerPort >= 1024) ? peerPort : null;
+    final int? validPort = (peerPort != null && peerPort >= 1024)
+        ? peerPort
+        : null;
     try {
       await widget.store.autoConnectLanAfterPairing(
         peerHost: validHost,
@@ -956,7 +958,10 @@ class _CoupleSpaceHubPageState extends State<CoupleSpaceHubPage>
           lanHost: effectiveHost,
           lanPort: active.boundPort,
         );
-        return invite.copyWith(lanHost: effectiveHost, lanPort: active.boundPort);
+        return invite.copyWith(
+          lanHost: effectiveHost,
+          lanPort: active.boundPort,
+        );
       }
       return invite;
     }
@@ -1106,7 +1111,8 @@ class _CoupleSpaceHubPageState extends State<CoupleSpaceHubPage>
         _stopPairingLanTransport();
       }
     }
-    if (!widget.store.isPaired && (_isHoldingSeal || _activeSealPointer != null)) {
+    if (!widget.store.isPaired &&
+        (_isHoldingSeal || _activeSealPointer != null)) {
       _sealHoldCtrl.stop();
       _sealHoldCtrl.reset();
       _isHoldingSeal = false;
@@ -1171,6 +1177,7 @@ class _CoupleSpaceHubPageState extends State<CoupleSpaceHubPage>
     }
     _safetySealCacheKey = nextKey;
     if (keyChanged) {
+      _identityOnlyVerification = false;
       _activeSafetySeal = null;
       _emblemsConfirmedByUser = false;
       _emblemMismatchFlagged = false;
@@ -1263,7 +1270,9 @@ class _CoupleSpaceHubPageState extends State<CoupleSpaceHubPage>
   }
 
   List<SafetySealEmblem> _resolveDisplayedSafetyEmblems(CoupleSpace space) {
-    final activeSeal = _validActiveSafetySeal;
+    final activeSeal = _identityOnlyVerification
+        ? null
+        : _validActiveSafetySeal;
     if (activeSeal != null) {
       return activeSeal.emblems;
     }
@@ -2118,10 +2127,7 @@ class _CoupleSpaceHubPageState extends State<CoupleSpaceHubPage>
       final myName = _myNicknameCtrl.text.trim().isEmpty
           ? '我'
           : _myNicknameCtrl.text.trim();
-      await widget.store.acceptWaxPairingInvite(
-        invite,
-        myDisplayName: myName,
-      );
+      await widget.store.acceptWaxPairingInvite(invite, myDisplayName: myName);
       _countdownTimer?.cancel();
       _countdownTimer = null;
       final existingLan = _takeOverPairingLanTransport();
@@ -2558,7 +2564,9 @@ class _CoupleSpaceHubPageState extends State<CoupleSpaceHubPage>
 
   void _startSealHold(int pointer) {
     final space = widget.store.space;
-    final activeSeal = _validActiveSafetySeal;
+    final activeSeal = _identityOnlyVerification
+        ? null
+        : _validActiveSafetySeal;
     final displayState = _resolveSafetyVerificationDisplayState(space);
     if (_isSealStampedLocked(displayState, activeSeal)) return;
     if (_resolvingSafetySeal && activeSeal == null) {
@@ -2582,7 +2590,8 @@ class _CoupleSpaceHubPageState extends State<CoupleSpaceHubPage>
       );
       return;
     }
-    if (widget.requireExplicitEmblemCheckbox && !_emblemsConfirmedByUser) {
+    if ((widget.requireExplicitEmblemCheckbox || _identityOnlyVerification) &&
+        !_emblemsConfirmedByUser) {
       GlassToast.show(
         context,
         activeSeal != null
@@ -2610,7 +2619,8 @@ class _CoupleSpaceHubPageState extends State<CoupleSpaceHubPage>
     setState(() => _isHoldingSeal = false);
     if (!wasCompleted) {
       _sealHoldCtrl.reverse();
-      final hasV2Seal = _validActiveSafetySeal != null;
+      final hasV2Seal =
+          !_identityOnlyVerification && _validActiveSafetySeal != null;
       GlassToast.show(
         context,
         hasV2Seal
@@ -2624,7 +2634,9 @@ class _CoupleSpaceHubPageState extends State<CoupleSpaceHubPage>
 
   void _completeWaxSealVerification() {
     final space = widget.store.space;
-    final activeSeal = _validActiveSafetySeal;
+    final activeSeal = _identityOnlyVerification
+        ? null
+        : _validActiveSafetySeal;
     final emblems = _resolveDisplayedSafetyEmblems(space);
     if (!space.isPaired || emblems.length != 4 || _emblemMismatchFlagged) {
       return;
@@ -2825,9 +2837,7 @@ class _CoupleSpaceHubPageState extends State<CoupleSpaceHubPage>
       if (!mounted) return;
       GlassToast.show(
         context,
-        removed
-            ? '已移除「${device.deviceName}」并同步告知伴侣'
-            : '未能移除该设备（可能已移除或为当前本机）',
+        removed ? '已移除「${device.deviceName}」并同步告知伴侣' : '未能移除该设备（可能已移除或为当前本机）',
         theme: widget.theme,
         icon: removed
             ? Icons.check_circle_outline_rounded
@@ -2888,8 +2898,7 @@ class _CoupleSpaceHubPageState extends State<CoupleSpaceHubPage>
                             _PromiseBullet(
                               theme: widget.theme,
                               icon: Icons.photo_library_outlined,
-                              text:
-                                  '双方均会 100% 完整保留本地全部照片、悄悄话、语音留声与 100 事副本，互不抹除对方回忆。',
+                              text: '双方均会 100% 完整保留本地全部照片、悄悄话、语音留声与 100 事副本，互不抹除对方回忆。',
                             ),
                             const SizedBox(height: 10),
                             _PromiseBullet(
@@ -2974,8 +2983,7 @@ class _CoupleSpaceHubPageState extends State<CoupleSpaceHubPage>
                             btnCtx,
                           ).scale(1.0);
                           final bool stackUnbindBtns =
-                              btnConstraints.maxWidth < 290 ||
-                              btnScale >= 1.25;
+                              btnConstraints.maxWidth < 290 || btnScale >= 1.25;
                           final Widget cancelBtn = _SecondaryActionButton(
                             theme: widget.theme,
                             label: '再想想',
@@ -3018,9 +3026,8 @@ class _CoupleSpaceHubPageState extends State<CoupleSpaceHubPage>
                                       _resetTransientStateAfterUnbind();
                                       if (sheetCtx.mounted) {
                                         dismissibleNotifier.value = true;
-                                        if (ModalRoute.of(
-                                              sheetCtx,
-                                            )?.isCurrent ==
+                                        if (ModalRoute.of(sheetCtx)
+                                                ?.isCurrent ==
                                             true) {
                                           Navigator.of(sheetCtx).pop();
                                         }
@@ -3036,9 +3043,7 @@ class _CoupleSpaceHubPageState extends State<CoupleSpaceHubPage>
                                     } catch (_) {
                                       if (sheetCtx.mounted) {
                                         dismissibleNotifier.value = true;
-                                        setModalState(
-                                          () => unbinding = false,
-                                        );
+                                        setModalState(() => unbinding = false);
                                       }
                                       if (mounted) {
                                         GlassToast.show(
@@ -3290,8 +3295,9 @@ class _CoupleSpaceHubPageState extends State<CoupleSpaceHubPage>
     AppWindowSpec spec,
     CoupleSpace space,
   ) {
-    final RemoteUnbindSignal? unverifiedSignal =
-        space.isPaired ? widget.store.unverifiedRemoteUnbindSignal : null;
+    final RemoteUnbindSignal? unverifiedSignal = space.isPaired
+        ? widget.store.unverifiedRemoteUnbindSignal
+        : null;
     final bool showOrphanLockRecovery =
         !space.isPaired && widget.store.hasOrphanNativeBindingLock;
     final double maxW = widget.embedded
@@ -3312,9 +3318,7 @@ class _CoupleSpaceHubPageState extends State<CoupleSpaceHubPage>
         ],
         if (widget.store.hasUnreadPartnerUnboundNotice &&
             widget.store.partnerUnboundNotice != null) ...<Widget>[
-          _buildPartnerUnboundNoticeCard(
-            widget.store.partnerUnboundNotice!,
-          ),
+          _buildPartnerUnboundNoticeCard(widget.store.partnerUnboundNotice!),
           const SizedBox(height: 16),
         ],
         _buildOverviewCard(space),
@@ -3355,12 +3359,12 @@ class _CoupleSpaceHubPageState extends State<CoupleSpaceHubPage>
     CoupleSpace space, {
     required double availableWidth,
   }) {
-    final RemoteUnbindSignal? unverifiedSignal =
-        space.isPaired ? widget.store.unverifiedRemoteUnbindSignal : null;
+    final RemoteUnbindSignal? unverifiedSignal = space.isPaired
+        ? widget.store.unverifiedRemoteUnbindSignal
+        : null;
     final bool showOrphanLockRecovery =
         !space.isPaired && widget.store.hasOrphanNativeBindingLock;
-    final double effectiveWidth =
-        availableWidth.isFinite && availableWidth > 0
+    final double effectiveWidth = availableWidth.isFinite && availableWidth > 0
         ? availableWidth
         : spec.width;
     final double stageMaxWidth = widget.embedded
@@ -3405,7 +3409,8 @@ class _CoupleSpaceHubPageState extends State<CoupleSpaceHubPage>
                         const SizedBox(height: 16),
                       ],
                       if (widget.store.hasUnreadPartnerUnboundNotice &&
-                          widget.store.partnerUnboundNotice != null) ...<Widget>[
+                          widget.store.partnerUnboundNotice !=
+                              null) ...<Widget>[
                         _buildPartnerUnboundNoticeCard(
                           widget.store.partnerUnboundNotice!,
                         ),
@@ -3416,7 +3421,8 @@ class _CoupleSpaceHubPageState extends State<CoupleSpaceHubPage>
                         const SizedBox(height: 16),
                         _buildMembersDevicesCard(space),
                       ],
-                      if (!widget.embedded && _hasAnyQuickNavAction) ...<Widget>[
+                      if (!widget.embedded &&
+                          _hasAnyQuickNavAction) ...<Widget>[
                         const SizedBox(height: 16),
                         _buildQuickFeatureNavCard(),
                       ],
@@ -3623,9 +3629,7 @@ class _CoupleSpaceHubPageState extends State<CoupleSpaceHubPage>
                     borderRadius: BorderRadius.circular(999),
                   ),
                   child: Text(
-                    _confirmingUnverifiedUnbind
-                        ? '正在安全收口…'
-                        : '确认对方已解绑并断开',
+                    _confirmingUnverifiedUnbind ? '正在安全收口…' : '确认对方已解绑并断开',
                     maxLines: 2,
                     textAlign: TextAlign.center,
                     overflow: TextOverflow.ellipsis,
@@ -3737,9 +3741,8 @@ class _CoupleSpaceHubPageState extends State<CoupleSpaceHubPage>
           const SizedBox(height: 14),
           LayoutBuilder(
             builder: (footCtx, footConstraints) {
-              final double textScale = MediaQuery.textScalerOf(
-                footCtx,
-              ).scale(1.0);
+              final double textScale = MediaQuery.textScalerOf(footCtx)
+                  .scale(1.0);
               final bool stackFooter =
                   footConstraints.maxWidth < 300.0 ||
                   (footConstraints.maxWidth < 360.0 && textScale >= 1.35);
@@ -3840,7 +3843,8 @@ class _CoupleSpaceHubPageState extends State<CoupleSpaceHubPage>
     final deviceCount = space.deviceCount;
     final safetyDisplayState = _resolveSafetyVerificationDisplayState(space);
     final Widget? overviewSafetyBadge = switch (safetyDisplayState) {
-      _SafetyVerificationDisplayState.verifiedSpaceKeyV2 => _buildOverviewSafetyPill(
+      _SafetyVerificationDisplayState.verifiedSpaceKeyV2 =>
+        _buildOverviewSafetyPill(
           badgeKey: const Key('hub_safety_verified_badge'),
           icon: Icons.verified_rounded,
           label: '密钥与身份已核验（v${space.spaceKeyVersion}）',
@@ -3981,7 +3985,9 @@ class _CoupleSpaceHubPageState extends State<CoupleSpaceHubPage>
                       overflow: TextOverflow.ellipsis,
                       style: ThemeTypography.editorialCaptionStyle(
                         color:
-                            widget.store.lastTransportDiagnosticMessage
+                            widget
+                                    .store
+                                    .lastTransportDiagnosticMessage
                                     ?.isNotEmpty ==
                                 true
                             ? widget.theme.dangerColor
@@ -4055,7 +4061,9 @@ class _CoupleSpaceHubPageState extends State<CoupleSpaceHubPage>
                     vertical: 10,
                   ),
                   decoration: BoxDecoration(
-                    color: widget.theme.surfaceSecondary.withValues(alpha: 0.55),
+                    color: widget.theme.surfaceSecondary.withValues(
+                      alpha: 0.55,
+                    ),
                     borderRadius: BorderRadius.circular(14),
                   ),
                   child: Column(
@@ -4156,29 +4164,30 @@ class _CoupleSpaceHubPageState extends State<CoupleSpaceHubPage>
   }
 
   Widget _buildQuickFeatureNavCard() {
-    final items = <({String keyId, String label, IconData icon, VoidCallback? onTap})>[
-      if (widget.onOpenSyncCenter != null)
-        (
-          keyId: 'hub_quick_nav_sync',
-          label: '同步与流量审计',
-          icon: Icons.sync_lock_rounded,
-          onTap: widget.onOpenSyncCenter,
-        ),
-      if (widget.onOpenActivityFeed != null)
-        (
-          keyId: 'hub_quick_nav_feed',
-          label: '同框动态与回收站',
-          icon: Icons.inbox_outlined,
-          onTap: widget.onOpenActivityFeed,
-        ),
-      if (widget.onOpenMatchTriage != null)
-        (
-          keyId: 'hub_quick_nav_triage',
-          label: '双人默契挑图',
-          icon: Icons.style_outlined,
-          onTap: widget.onOpenMatchTriage,
-        ),
-    ];
+    final items =
+        <({String keyId, String label, IconData icon, VoidCallback? onTap})>[
+          if (widget.onOpenSyncCenter != null)
+            (
+              keyId: 'hub_quick_nav_sync',
+              label: '同步与流量审计',
+              icon: Icons.sync_lock_rounded,
+              onTap: widget.onOpenSyncCenter,
+            ),
+          if (widget.onOpenActivityFeed != null)
+            (
+              keyId: 'hub_quick_nav_feed',
+              label: '同框动态与回收站',
+              icon: Icons.inbox_outlined,
+              onTap: widget.onOpenActivityFeed,
+            ),
+          if (widget.onOpenMatchTriage != null)
+            (
+              keyId: 'hub_quick_nav_triage',
+              label: '双人默契挑图',
+              icon: Icons.style_outlined,
+              onTap: widget.onOpenMatchTriage,
+            ),
+        ];
     if (items.isEmpty) return const SizedBox.shrink();
     return OpticalSurfaceCard(
       key: const Key('hub_quick_feature_nav_card'),
@@ -4210,7 +4219,9 @@ class _CoupleSpaceHubPageState extends State<CoupleSpaceHubPage>
                     vertical: 11,
                   ),
                   decoration: BoxDecoration(
-                    color: widget.theme.surfaceSecondary.withValues(alpha: 0.45),
+                    color: widget.theme.surfaceSecondary.withValues(
+                      alpha: 0.45,
+                    ),
                     borderRadius: BorderRadius.circular(14),
                   ),
                   child: Row(
@@ -4547,95 +4558,96 @@ class _CoupleSpaceHubPageState extends State<CoupleSpaceHubPage>
                 Wrap(
                   spacing: 8,
                   runSpacing: 6,
-                  children: _morandiSwatches.map((swatch) {
-                    final selected = swatch.id == _selectedSwatchId;
-                    return Semantics(
-                      button: true,
-                      selected: selected,
-                      enabled: !_isUiBusy,
-                      label: '选择微色点：${swatch.label}',
-                      child: SpringPressable(
-                        key: Key('morandi_swatch_${swatch.id}'),
-                        onTap: _isUiBusy
-                            ? null
-                            : () {
-                                unawaited(
-                                  HapticsService.instance.trigger(
-                                    HapticCue.lightTap,
-                                  ),
-                                );
-                                setState(
-                                  () => _selectedSwatchId = swatch.id,
-                                );
-                                _mergeAndRememberTransportMeta(
-                                  <String, dynamic>{
-                                    'myMorandiSwatchId': swatch.id,
-                                  },
-                                );
-                              },
-                        borderRadius: 999,
-                        child: ConstrainedBox(
-                          constraints: const BoxConstraints(
-                            minWidth: 44,
-                            minHeight: 44,
-                          ),
-                          child: Align(
-                            widthFactor: 1.0,
-                            alignment: Alignment.center,
-                            child: Container(
-                              padding: const EdgeInsets.symmetric(
-                                horizontal: 11,
-                                vertical: 8,
-                              ),
-                              decoration: BoxDecoration(
-                                color: selected
-                                    ? swatch.color.withValues(alpha: 0.16)
-                                    : widget.theme.surfaceSecondary.withValues(
-                                        alpha: 0.45,
+                  children: _morandiSwatches
+                      .map((swatch) {
+                        final selected = swatch.id == _selectedSwatchId;
+                        return Semantics(
+                          button: true,
+                          selected: selected,
+                          enabled: !_isUiBusy,
+                          label: '选择微色点：${swatch.label}',
+                          child: SpringPressable(
+                            key: Key('morandi_swatch_${swatch.id}'),
+                            onTap: _isUiBusy
+                                ? null
+                                : () {
+                                    unawaited(
+                                      HapticsService.instance.trigger(
+                                        HapticCue.lightTap,
                                       ),
-                                borderRadius: BorderRadius.circular(999),
-                                border: Border.all(
-                                  color: selected
-                                      ? swatch.color
-                                      : widget.theme.cardBorderColor,
-                                  width: selected ? 1.0 : 0.6,
-                                ),
+                                    );
+                                    setState(
+                                      () => _selectedSwatchId = swatch.id,
+                                    );
+                                    _mergeAndRememberTransportMeta(
+                                      <String, dynamic>{
+                                        'myMorandiSwatchId': swatch.id,
+                                      },
+                                    );
+                                  },
+                            borderRadius: 999,
+                            child: ConstrainedBox(
+                              constraints: const BoxConstraints(
+                                minWidth: 44,
+                                minHeight: 44,
                               ),
-                              child: Row(
-                                mainAxisSize: MainAxisSize.min,
-                                children: <Widget>[
-                                  Container(
-                                    width: 12,
-                                    height: 12,
-                                    decoration: BoxDecoration(
-                                      shape: BoxShape.circle,
-                                      color: swatch.color,
+                              child: Align(
+                                widthFactor: 1.0,
+                                alignment: Alignment.center,
+                                child: Container(
+                                  padding: const EdgeInsets.symmetric(
+                                    horizontal: 11,
+                                    vertical: 8,
+                                  ),
+                                  decoration: BoxDecoration(
+                                    color: selected
+                                        ? swatch.color.withValues(alpha: 0.16)
+                                        : widget.theme.surfaceSecondary
+                                              .withValues(alpha: 0.45),
+                                    borderRadius: BorderRadius.circular(999),
+                                    border: Border.all(
+                                      color: selected
+                                          ? swatch.color
+                                          : widget.theme.cardBorderColor,
+                                      width: selected ? 1.0 : 0.6,
                                     ),
                                   ),
-                                  const SizedBox(width: 6),
-                                  Flexible(
-                                    child: Text(
-                                      swatch.label,
-                                      maxLines: 1,
-                                      overflow: TextOverflow.ellipsis,
-                                      style:
-                                          ThemeTypography.editorialCaptionStyle(
-                                            color: widget.theme.textPrimary,
-                                            fontSize: 12,
-                                            fontWeight: selected
-                                                ? FontWeight.w600
-                                                : FontWeight.w400,
-                                          ),
-                                    ),
+                                  child: Row(
+                                    mainAxisSize: MainAxisSize.min,
+                                    children: <Widget>[
+                                      Container(
+                                        width: 12,
+                                        height: 12,
+                                        decoration: BoxDecoration(
+                                          shape: BoxShape.circle,
+                                          color: swatch.color,
+                                        ),
+                                      ),
+                                      const SizedBox(width: 6),
+                                      Flexible(
+                                        child: Text(
+                                          swatch.label,
+                                          maxLines: 1,
+                                          overflow: TextOverflow.ellipsis,
+                                          style:
+                                              ThemeTypography.editorialCaptionStyle(
+                                                color: widget.theme.textPrimary,
+                                                fontSize: 12,
+                                                fontWeight: selected
+                                                    ? FontWeight.w600
+                                                    : FontWeight.w400,
+                                              ),
+                                        ),
+                                      ),
+                                    ],
                                   ),
-                                ],
+                                ),
                               ),
                             ),
                           ),
-                        ),
-                      ),
-                    );
-                  }).toList(growable: false),
+                        );
+                      })
+                      .toList(growable: false),
                 ),
               ],
             ),
@@ -4656,9 +4668,7 @@ class _CoupleSpaceHubPageState extends State<CoupleSpaceHubPage>
               label: '邀请另一半',
               icon: Icons.qr_code_2_rounded,
               selected: !_joinMode,
-              onTap: _isUiBusy
-                  ? null
-                  : () => setState(() => _joinMode = false),
+              onTap: _isUiBusy ? null : () => setState(() => _joinMode = false),
             );
             final Widget joinBtn = _ChoiceCapsule(
               key: const Key('ritual_mode_join'),
@@ -4986,10 +4996,7 @@ class _CoupleSpaceHubPageState extends State<CoupleSpaceHubPage>
               color: widget.theme.textPrimary,
               fontSize: 12.8,
             ),
-            decoration: _inputDecoration(
-              '或手动粘贴邀请码 / 设备授权码',
-              '粘贴伴侣分享的邀请内容',
-            ),
+            decoration: _inputDecoration('或手动粘贴邀请码 / 设备授权码', '粘贴伴侣分享的邀请内容'),
           ),
           const SizedBox(height: 12),
           _PrimaryActionButton(
@@ -5150,10 +5157,7 @@ class _CoupleSpaceHubPageState extends State<CoupleSpaceHubPage>
       decoration: BoxDecoration(
         color: widget.theme.surfaceSecondary.withValues(alpha: 0.45),
         borderRadius: BorderRadius.circular(18),
-        border: Border.all(
-          color: widget.theme.cardBorderColor,
-          width: 0.6,
-        ),
+        border: Border.all(color: widget.theme.cardBorderColor, width: 0.6),
       ),
       child: Column(
         children: <Widget>[
@@ -5417,11 +5421,12 @@ class _CoupleSpaceHubPageState extends State<CoupleSpaceHubPage>
                                           : '刷新热点/Wi-Fi 地址',
                                       maxLines: 1,
                                       overflow: TextOverflow.ellipsis,
-                                      style: ThemeTypography.editorialCaptionStyle(
-                                        color: widget.theme.textPrimary,
-                                        fontSize: 11.6,
-                                        fontWeight: FontWeight.w500,
-                                      ),
+                                      style:
+                                          ThemeTypography.editorialCaptionStyle(
+                                            color: widget.theme.textPrimary,
+                                            fontSize: 11.6,
+                                            fontWeight: FontWeight.w500,
+                                          ),
                                     ),
                                   ),
                                 ],
@@ -5446,10 +5451,7 @@ class _CoupleSpaceHubPageState extends State<CoupleSpaceHubPage>
       decoration: BoxDecoration(
         color: widget.theme.surfaceSecondary.withValues(alpha: 0.42),
         borderRadius: BorderRadius.circular(18),
-        border: Border.all(
-          color: widget.theme.cardBorderColor,
-          width: 0.6,
-        ),
+        border: Border.all(color: widget.theme.cardBorderColor, width: 0.6),
       ),
       child: Column(
         mainAxisSize: MainAxisSize.min,
@@ -5866,8 +5868,11 @@ class _CoupleSpaceHubPageState extends State<CoupleSpaceHubPage>
                       ),
                       FractionallySizedBox(
                         alignment: Alignment.centerLeft,
-                        widthFactor: (progress.syncedCount / progress.totalCount)
-                            .clamp(0.05, 1.0),
+                        widthFactor:
+                            (progress.syncedCount / progress.totalCount).clamp(
+                              0.05,
+                              1.0,
+                            ),
                         child: ColoredBox(color: widget.theme.successColor),
                       ),
                     ],
@@ -5891,7 +5896,9 @@ class _CoupleSpaceHubPageState extends State<CoupleSpaceHubPage>
   }
 
   Widget _buildRitualStep3(CoupleSpace space) {
-    final activeSeal = _validActiveSafetySeal;
+    final activeSeal = _identityOnlyVerification
+        ? null
+        : _validActiveSafetySeal;
     final hasV2Seal = activeSeal != null;
     final displayState = _resolveSafetyVerificationDisplayState(space);
     final sealLocked = _isSealStampedLocked(displayState, activeSeal);
@@ -5922,17 +5929,18 @@ class _CoupleSpaceHubPageState extends State<CoupleSpaceHubPage>
             label: '空间密钥已变更（当前 v${space.spaceKeyVersion}）',
             color: widget.theme.dangerColor,
           ),
-          _SafetyVerificationDisplayState.unverified => hasV2Seal
-              ? (
-                  icon: Icons.shield_outlined,
-                  label: '未核验 · 身份与空间密钥（v${activeSeal.keyVersion}）',
-                  color: widget.theme.accent,
-                )
-              : (
-                  icon: Icons.badge_outlined,
-                  label: '未核验 · 仅双方身份公钥（未绑密钥）',
-                  color: widget.theme.warmGoldInk,
-                ),
+          _SafetyVerificationDisplayState.unverified =>
+            hasV2Seal
+                ? (
+                    icon: Icons.shield_outlined,
+                    label: '未核验 · 身份与空间密钥（v${activeSeal.keyVersion}）',
+                    color: widget.theme.accent,
+                  )
+                : (
+                    icon: Icons.badge_outlined,
+                    label: '未核验 · 仅双方身份公钥（未绑密钥）',
+                    color: widget.theme.warmGoldInk,
+                  ),
         };
 
     final ({String message, Color color, IconData icon})? reverifyHintMeta;
@@ -5968,8 +5976,7 @@ class _CoupleSpaceHubPageState extends State<CoupleSpaceHubPage>
       descriptionText =
           '4 枚身份公钥纹章已核对落印。以下 4 枚纹章仅基于双方身份公钥与空间 ID 派生，用于核对身份归属，不代表已验证当前会话加密密钥。';
     } else {
-      descriptionText =
-          '以下 4 枚纹章仅基于双方身份公钥与空间 ID 派生，用于核对身份归属，不代表已验证当前会话加密密钥。';
+      descriptionText = '以下 4 枚纹章仅基于双方身份公钥与空间 ID 派生，可与旧版核对身份；不代表已验证当前空间密钥。';
     }
 
     final String confirmCheckboxLabel = hasV2Seal
@@ -5978,8 +5985,7 @@ class _CoupleSpaceHubPageState extends State<CoupleSpaceHubPage>
 
     final String sealSemanticsLabel;
     if (displayState == _SafetyVerificationDisplayState.verifiedSpaceKeyV2) {
-      sealSemanticsLabel =
-          '火漆已落印，密钥与身份已核验（v${space.spaceKeyVersion}）';
+      sealSemanticsLabel = '火漆已落印，密钥与身份已核验（v${space.spaceKeyVersion}）';
     } else if (sealLocked) {
       sealSemanticsLabel = '火漆已落印，双方身份公钥已核验（未绑密钥）';
     } else if (_emblemMismatchFlagged) {
@@ -6097,9 +6103,7 @@ class _CoupleSpaceHubPageState extends State<CoupleSpaceHubPage>
                                   );
                                 } finally {
                                   if (mounted) {
-                                    setState(
-                                      () => _generatingReceipt = false,
-                                    );
+                                    setState(() => _generatingReceipt = false);
                                   }
                                 }
                               },
@@ -6313,12 +6317,33 @@ class _CoupleSpaceHubPageState extends State<CoupleSpaceHubPage>
                     fontSize: 12.8,
                   ),
                 ),
+                if (_validActiveSafetySeal != null &&
+                    displayState !=
+                        _SafetyVerificationDisplayState.verifiedSpaceKeyV2)
+                  TextButton(
+                    key: const Key('safety_verification_scope_toggle'),
+                    onPressed: () {
+                      setState(() {
+                        _identityOnlyVerification = !_identityOnlyVerification;
+                        _emblemsConfirmedByUser = false;
+                        _emblemMismatchFlagged = false;
+                        _checkedEmblemIndices.clear();
+                        _isHoldingSeal = false;
+                        _activeSealPointer = null;
+                        _sealHoldCtrl.reset();
+                      });
+                    },
+                    child: Text(
+                      _identityOnlyVerification
+                          ? '切换为身份与空间密钥核验'
+                          : '对方使用旧版？切换为仅身份核验',
+                    ),
+                  ),
                 const SizedBox(height: 12),
                 LayoutBuilder(
                   builder: (context, constraints) {
-                    final double textScale = MediaQuery.textScalerOf(
-                      context,
-                    ).scale(1.0);
+                    final double textScale = MediaQuery.textScalerOf(context)
+                        .scale(1.0);
                     final useTwoByTwo =
                         (constraints.maxWidth < 330 || textScale >= 1.25) &&
                         emblems.length == 4;
@@ -6691,10 +6716,7 @@ class _CoupleSpaceHubPageState extends State<CoupleSpaceHubPage>
           decoration: BoxDecoration(
             color: widget.theme.surfaceSecondary.withValues(alpha: 0.36),
             borderRadius: BorderRadius.circular(16),
-            border: Border.all(
-              color: widget.theme.cardBorderColor,
-              width: 0.6,
-            ),
+            border: Border.all(color: widget.theme.cardBorderColor, width: 0.6),
           ),
           padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 6),
           child: Column(
@@ -6952,7 +6974,8 @@ class _CoupleSpaceHubPageState extends State<CoupleSpaceHubPage>
               event.kind == CoupleActivityKind.deviceJoined &&
               event.actorMemberId != myId &&
               (!event.isRead ||
-                  (event.lastAtMs > 0 && nowMs - event.lastAtMs <= sevenDaysMs)),
+                  (event.lastAtMs > 0 &&
+                      nowMs - event.lastAtMs <= sevenDaysMs)),
         )
         .toList(growable: false);
   }
@@ -7663,17 +7686,11 @@ class _CoupleSpaceHubPageState extends State<CoupleSpaceHubPage>
       contentPadding: const EdgeInsets.symmetric(horizontal: 14, vertical: 12),
       border: OutlineInputBorder(
         borderRadius: BorderRadius.circular(14),
-        borderSide: BorderSide(
-          color: widget.theme.cardBorderColor,
-          width: 0.6,
-        ),
+        borderSide: BorderSide(color: widget.theme.cardBorderColor, width: 0.6),
       ),
       enabledBorder: OutlineInputBorder(
         borderRadius: BorderRadius.circular(14),
-        borderSide: BorderSide(
-          color: widget.theme.cardBorderColor,
-          width: 0.6,
-        ),
+        borderSide: BorderSide(color: widget.theme.cardBorderColor, width: 0.6),
       ),
       focusedBorder: OutlineInputBorder(
         borderRadius: BorderRadius.circular(14),
@@ -8251,7 +8268,9 @@ class _PartnerReceiptInputSheetBodyState
                 labelText: '或手动粘贴加密回执',
                 hintText: '粘贴伴侣发来的完整加密回执…',
                 filled: true,
-                fillColor: widget.theme.surfaceSecondary.withValues(alpha: 0.45),
+                fillColor: widget.theme.surfaceSecondary.withValues(
+                  alpha: 0.45,
+                ),
                 border: OutlineInputBorder(
                   borderRadius: BorderRadius.circular(14),
                   borderSide: BorderSide(
@@ -8268,7 +8287,10 @@ class _PartnerReceiptInputSheetBodyState
                 ),
                 focusedBorder: OutlineInputBorder(
                   borderRadius: BorderRadius.circular(14),
-                  borderSide: BorderSide(color: widget.theme.accent, width: 1.0),
+                  borderSide: BorderSide(
+                    color: widget.theme.accent,
+                    width: 1.0,
+                  ),
                 ),
               ),
             ),
@@ -8622,43 +8644,46 @@ class _AddDeviceSheetBodyState extends State<_AddDeviceSheetBody> {
             Wrap(
               spacing: 8,
               runSpacing: 8,
-              children: <DeviceFormFactor>[
-                DeviceFormFactor.tablet,
-                DeviceFormFactor.phone,
-                DeviceFormFactor.foldable,
-              ].map((factor) {
-                final selected = _selectedFactor == factor;
-                return _ChoiceCapsule(
-                  key: Key('device_factor_${factor.storageValue}'),
-                  theme: widget.theme,
-                  label: factor.label,
-                  icon: widget.iconForFormFactor(factor),
-                  selected: selected,
-                  onTap: _submitting
-                      ? null
-                      : () {
-                          unawaited(
-                            HapticsService.instance.trigger(
-                              HapticCue.glassSwitch,
-                            ),
-                          );
-                          setState(() {
-                            _selectedFactor = factor;
-                            if (_nameCtrl.text.trim().isEmpty ||
-                                _nameCtrl.text == '我的横屏平板' ||
-                                _nameCtrl.text == '我的备用手机' ||
-                                _nameCtrl.text == '我的折叠屏') {
-                              _nameCtrl.text = switch (factor) {
-                                DeviceFormFactor.tablet => '我的横屏平板',
-                                DeviceFormFactor.phone => '我的备用手机',
-                                DeviceFormFactor.foldable => '我的折叠屏',
-                                _ => '我的新设备',
-                              };
-                            }
-                          });
-                        },
-                );
-              }).toList(growable: false),
+              children:
+                  <DeviceFormFactor>[
+                        DeviceFormFactor.tablet,
+                        DeviceFormFactor.phone,
+                        DeviceFormFactor.foldable,
+                      ]
+                      .map((factor) {
+                        final selected = _selectedFactor == factor;
+                        return _ChoiceCapsule(
+                          key: Key('device_factor_${factor.storageValue}'),
+                          theme: widget.theme,
+                          label: factor.label,
+                          icon: widget.iconForFormFactor(factor),
+                          selected: selected,
+                          onTap: _submitting
+                              ? null
+                              : () {
+                                  unawaited(
+                                    HapticsService.instance.trigger(
+                                      HapticCue.glassSwitch,
+                                    ),
+                                  );
+                                  setState(() {
+                                    _selectedFactor = factor;
+                                    if (_nameCtrl.text.trim().isEmpty ||
+                                        _nameCtrl.text == '我的横屏平板' ||
+                                        _nameCtrl.text == '我的备用手机' ||
+                                        _nameCtrl.text == '我的折叠屏') {
+                                      _nameCtrl.text = switch (factor) {
+                                        DeviceFormFactor.tablet => '我的横屏平板',
+                                        DeviceFormFactor.phone => '我的备用手机',
+                                        DeviceFormFactor.foldable => '我的折叠屏',
+                                        _ => '我的新设备',
+                                      };
+                                    }
+                                  });
+                                },
+                        );
+                      })
+                      .toList(growable: false),
             ),
             const SizedBox(height: 14),
             TextField(
@@ -8689,7 +8714,10 @@ class _AddDeviceSheetBodyState extends State<_AddDeviceSheetBody> {
                 ),
                 focusedBorder: OutlineInputBorder(
                   borderRadius: BorderRadius.circular(14),
-                  borderSide: BorderSide(color: widget.theme.accent, width: 1.0),
+                  borderSide: BorderSide(
+                    color: widget.theme.accent,
+                    width: 1.0,
+                  ),
                 ),
               ),
             ),

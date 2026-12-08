@@ -2332,6 +2332,16 @@ void main() {
         addTearDown(paired.bob.dispose);
         expect(paired.alice.activeTransport, isNull);
         expect(paired.alice.hasLiveConnectedPeer, isFalse);
+        expect(
+          resolveExchangeDiarySaveNotice(
+            store: paired.alice,
+            photoId: 'ph_r10_off',
+            albumId: 'alb_r10_off',
+            isVoice: true,
+            voiceUploadPending: true,
+          ),
+          contains('音频待同步'),
+        );
 
         _setLogicalScreenSize(tester, const Size(412, 915));
 
@@ -2791,6 +2801,7 @@ void main() {
         );
 
         var notificationGranted = false;
+        var scheduleSucceeds = true;
         var requestPermCalls = 0;
         var checkPermCalls = 0;
         var openSettingsCalls = 0;
@@ -2840,7 +2851,7 @@ void main() {
                     }
                   }
                   scheduledBatches.add(batch);
-                  return true;
+                  return scheduleSucceeds;
                 case 'syncWidgetSnapshot':
                   return true;
                 default:
@@ -2957,6 +2968,7 @@ void main() {
 
         // 3) 用户在系统设置中打开通知权限后切回前台 -> 派发 AppLifecycleState.resumed
         notificationGranted = true;
+        scheduleSucceeds = false;
         final checkBeforeResume = checkPermCalls;
         final scheduleCountBeforeResume = scheduledBatches.length;
 
@@ -2971,6 +2983,13 @@ void main() {
           findsNothing,
         );
         expect(scheduledBatches.length, greaterThan(scheduleCountBeforeResume));
+        expect(find.textContaining('调度失败'), findsOneWidget);
+        scheduleSucceeds = true;
+        final failedScheduleCount = scheduledBatches.length;
+        tester.binding.handleAppLifecycleStateChanged(AppLifecycleState.resumed);
+        await _pumpUi(tester);
+        expect(scheduledBatches.length, greaterThan(failedScheduleCount));
+        expect(find.textContaining('已重新调度纪念日提醒'), findsOneWidget);
         final latestScheduled = scheduledBatches.last;
         expect(latestScheduled, isNotEmpty);
         expect(

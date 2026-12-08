@@ -75,6 +75,13 @@ class MemoryInteractionStore extends ChangeNotifier {
 
   bool get hasDiscoveredFlip => _hasDiscoveredFlip;
   bool get isStorageFrozen => _storageFrozen;
+
+  /// A dependent checkpoint can commit only after this snapshot is durable.
+  bool get hasUnpersistedChanges =>
+      _disposed ||
+      _loadFailed ||
+      _storageFrozen ||
+      _persistedVersion < _version;
   int get revision => _revision;
   int get interactionRevision => _revision;
   String? get lastPersistenceError => lastPersistenceErrorNotifier.value;

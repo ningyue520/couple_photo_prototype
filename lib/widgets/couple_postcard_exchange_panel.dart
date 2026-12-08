@@ -53,6 +53,7 @@ String resolveExchangeDiarySaveNotice({
   String? albumId,
   String? opId,
   bool isVoice = false,
+  bool voiceUploadPending = false,
 }) {
   final String subject = isVoice ? '语音留声' : '交换日记';
   final bool deliverable =
@@ -61,7 +62,13 @@ String resolveExchangeDiarySaveNotice({
   if (!deliverable) {
     return '$subject已保存到本地';
   }
+  if (isVoice && voiceUploadPending) {
+    return '语音已保存到本地，音频待同步；日记信息将单独同步';
+  }
   final String cleanOpId = (opId ?? '').trim();
+  if (isVoice && cleanOpId.isEmpty) {
+    return '语音已保存，日记信息与音频的同步状态待确认';
+  }
   final bool pendingOutbound =
       (cleanOpId.isNotEmpty && store.isOpPendingOutbound(cleanOpId)) ||
       store.syncStatus == CoupleSyncStatus.pendingOfflineQueue ||

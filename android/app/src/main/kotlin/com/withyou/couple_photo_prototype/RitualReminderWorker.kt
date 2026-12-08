@@ -127,8 +127,8 @@ class RitualReminderWorker(
         }
 
         /** 按小时注册/更新 WorkManager 周期刷新与每日提醒检查（最小间隔 1 小时，显式零联网约束）。 */
-        fun schedulePeriodic(context: Context, refreshHours: Int = 6) {
-            try {
+        fun schedulePeriodic(context: Context, refreshHours: Int = 6, confirm: Boolean = false): Boolean {
+            return try {
                 val intervalHours = refreshHours.coerceIn(1, 24).toLong()
                 val request = PeriodicWorkRequestBuilder<RitualReminderWorker>(
                     intervalHours,
@@ -136,27 +136,33 @@ class RitualReminderWorker(
                 )
                     .setConstraints(Constraints.NONE)
                     .build()
-                WorkManager.getInstance(context.applicationContext).enqueueUniquePeriodicWork(
+                val operation = WorkManager.getInstance(context.applicationContext).enqueueUniquePeriodicWork(
                     PERIODIC_WORK_NAME,
                     ExistingPeriodicWorkPolicy.UPDATE,
                     request,
                 )
-            } catch (_: Throwable) {
+                if (confirm) operation.result.get(15, TimeUnit.SECONDS)
+                true
+            } catch (_: Exception) {
+                false
             }
         }
 
         /** 触发一次即时离线检查与小组件刷新（显式零联网约束）。 */
-        fun enqueueImmediate(context: Context) {
-            try {
+        fun enqueueImmediate(context: Context, confirm: Boolean = false): Boolean {
+            return try {
                 val request = OneTimeWorkRequestBuilder<RitualReminderWorker>()
                     .setConstraints(Constraints.NONE)
                     .build()
-                WorkManager.getInstance(context.applicationContext).enqueueUniqueWork(
+                val operation = WorkManager.getInstance(context.applicationContext).enqueueUniqueWork(
                     IMMEDIATE_WORK_NAME,
                     ExistingWorkPolicy.REPLACE,
                     request,
                 )
-            } catch (_: Throwable) {
+                if (confirm) operation.result.get(15, TimeUnit.SECONDS)
+                true
+            } catch (_: Exception) {
+                false
             }
         }
 
@@ -211,6 +217,8 @@ class RitualReminderWorker(
 
         val manager = context.getSystemService(Context.NOTIFICATION_SERVICE) as? NotificationManager ?: return
         ensureNotificationChannel(manager)
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O &&
+            (manager.getNotificationChannel(NOTIFICATION_CHANNEL_ID)?.importance ?: NotificationManager.IMPORTANCE_NONE) == NotificationManager.IMPORTANCE_NONE) return
 
         val prefs = context.getSharedPreferences(DEDUP_PREFS_NAME, Context.MODE_PRIVATE)
         val sentKeys = prefs.getStringSet("sent_keys", emptySet())?.toMutableSet() ?: mutableSetOf()

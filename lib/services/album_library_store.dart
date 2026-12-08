@@ -440,6 +440,13 @@ class AlbumLibraryStore extends ChangeNotifier {
 
   bool get isLoaded => _loaded;
   bool get isStorageFrozen => _storageFrozen;
+
+  /// A dependent checkpoint can commit only after this snapshot is durable.
+  bool get hasUnpersistedChanges =>
+      _disposed ||
+      _loadFailed ||
+      _storageFrozen ||
+      _persistedVersion < _version;
   bool get hasPendingFileDeletions => _pendingFileDeletions.isNotEmpty;
   int get pendingFileDeletionCount => _pendingFileDeletions.length;
   bool get hasUnheldPendingFileDeletions => _hasUnheldPendingFileDeletions;

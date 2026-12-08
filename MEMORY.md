@@ -16,3 +16,5 @@
 
 - Keep former shared albums private after unbinding and require explicit per-album sharing in the next relationship. Queued edits are scoped to their original space, while network work must also revalidate its transport and relevant album visibility. Report local preparation separately from remote delivery.
 - Select the Android versionCode using the highest installed or archived artifact in the upgrade path. A build-number override can differ from pubspec.yaml. Check the signed artifact before testing an in-place upgrade.
+
+- LAN history replies are scoped to the requesting authenticated device. Media confirmations use the same repository identity as pull cursors. Persist remote projections before saving the merge engine's deduplication state or confirming a pulled cursor.

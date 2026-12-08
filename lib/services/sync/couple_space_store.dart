@@ -813,6 +813,13 @@ class CoupleSpaceStore extends ChangeNotifier {
 
   /// 轻量解耦钩子（由 `CoupleLibraryBridge` 自动绑定，避免 UI 层强耦合 Bridge 实例）。
   VoidCallback? onRequestBackfill;
+
+  Future<bool> Function()? onPersistRemoteProjections;
+  int _remoteProjectionRevision = 0;
+  int _persistedRemoteProjectionRevision = 0;
+  int _remoteProjectionBuildsInFlight = 0;
+  Future<bool>? _remoteProjectionWriteInFlight;
+  bool Function(String voiceFileName)? onIsVoiceUploadPending;
   Future<bool> Function(String albumId)? onRevealSurpriseAlbum;
   Future<void> Function({
     required String albumId,
@@ -1983,6 +1990,37 @@ class CoupleSpaceStore extends ChangeNotifier {
     }
   }
 
+  bool get _hasPendingRemoteProjections =>
+      _remoteProjectionBuildsInFlight > 0 ||
+      _remoteProjectionRevision != _persistedRemoteProjectionRevision;
+
+  Future<bool> _ensureRemoteProjectionsPersisted() {
+    if (_remoteProjectionBuildsInFlight > 0) return Future.value(false);
+    final persist = onPersistRemoteProjections;
+    final revision = _remoteProjectionRevision;
+    if (revision == _persistedRemoteProjectionRevision) {
+      return Future.value(true);
+    }
+    if (persist == null) return Future.value(false);
+    final existing = _remoteProjectionWriteInFlight;
+    if (existing != null) return existing;
+    return _remoteProjectionWriteInFlight = Future<bool>.sync(persist)
+        .then((saved) {
+          if (!saved ||
+              _disposed ||
+              !identical(persist, onPersistRemoteProjections) ||
+              revision != _remoteProjectionRevision ||
+              _remoteProjectionBuildsInFlight > 0) {
+            return false;
+          }
+          _persistedRemoteProjectionRevision = revision;
+          return true;
+        }, onError: (Object _, StackTrace _) => false)
+        .whenComplete(() {
+          _remoteProjectionWriteInFlight = null;
+        });
+  }
+
   /// 立即将当前非敏感双人空间快照原子落盘。
   Future<bool> flushChanges() async {
     _persistDebounceTimer?.cancel();
@@ -1991,6 +2029,15 @@ class CoupleSpaceStore extends ChangeNotifier {
     if (_storageFrozen) {
       _pendingPersistWhileFrozen = true;
       return false;
+    }
+    if (_hasPendingRemoteProjections) {
+      if (!await _ensureRemoteProjectionsPersisted() ||
+          _disposed ||
+          _loadFailed ||
+          _storageFrozen ||
+          _hasPendingRemoteProjections) {
+        return false;
+      }
     }
     try {
       final payloadJson = jsonEncode(exportPersistenceSnapshot());
@@ -6607,6 +6654,14 @@ class CoupleSpaceStore extends ChangeNotifier {
     }
   }
 
+  /// Media receipts use the same logical repository scope as the pull cursor.
+  String? get activeSyncRepositoryId {
+    final transport = _transport;
+    return transport == null
+        ? null
+        : _resolveCursorBucketKey(transport, _space.spaceId);
+  }
+
   String _resolveCursorBucketKey(
     CoupleSyncTransport transport,
     String spaceId,
@@ -6807,6 +6862,18 @@ class CoupleSpaceStore extends ChangeNotifier {
           blockedSecurityOpCount: blockedSecurity,
           skippedReason: 'partner_unbound',
         );
+      }
+
+      if (_hasPendingRemoteProjections) {
+        final projectionsSaved = await _ensureRemoteProjectionsPersisted();
+        if (!_isCurrentSyncSession(spaceId, transport, sessionGen)) {
+          return interrupted();
+        }
+        if (!projectionsSaved || _hasPendingRemoteProjections) {
+          hasPendingRemoteWork = true;
+          pullErrorMessage = '本地同步记录暂未保存，请重试';
+          break;
+        }
       }
 
       var quarantinedAdded = false;
@@ -8691,7 +8758,8 @@ class CoupleSpaceStore extends ChangeNotifier {
       return;
     }
     final cleanPeerId = event.peerId.trim();
-    if (cleanPeerId.isEmpty || cleanPeerId == _myDeviceId) {
+    if (cleanPeerId == _myDeviceId ||
+        !transport.connectedPeerIds.contains(cleanPeerId)) {
       return;
     }
     if (_mergeEngine.isDeviceRevoked(cleanPeerId) ||
@@ -8707,20 +8775,6 @@ class CoupleSpaceStore extends ChangeNotifier {
         _mergeEngine
             .devicesForMember(_myMemberId)
             .any((d) => d.deviceId == cleanPeerId);
-    final isKnownPartnerDevice =
-        partner.devices.any((d) => d.deviceId == cleanPeerId) ||
-        _mergeEngine
-            .devicesForMember(partner.memberId)
-            .any((d) => d.deviceId == cleanPeerId);
-    final isLiveAuthenticatedLanPeer =
-        transport.connectedPeerId == cleanPeerId ||
-        transport.connectedPeerIds.contains(cleanPeerId);
-    if (!isSameMemberDevice &&
-        !isKnownPartnerDevice &&
-        !isLiveAuthenticatedLanPeer) {
-      return;
-    }
-
     final localDigest = _mergeEngine.computeDeterministicDigest();
     if (event.stateDigest != null &&
         event.stateDigest!.trim().isNotEmpty &&
@@ -8730,12 +8784,17 @@ class CoupleSpaceStore extends ChangeNotifier {
 
     final spaceId = _space.spaceId;
     final sessionGen = _transportSessionGeneration;
+    bool canSend() =>
+        _isCurrentSyncSession(spaceId, transport, sessionGen) &&
+        transport.connectedPeerIds.contains(cleanPeerId) &&
+        !_mergeEngine.isDeviceRevoked(cleanPeerId) &&
+        !_blockedReplayDeviceIds.contains(cleanPeerId);
 
+    final filtered = _mergeEngine.exportFilteredSnapshotForPeer(
+      isSameMemberDevice: isSameMemberDevice,
+      myMemberId: _myMemberId,
+    );
     if (event.supportsFilteredCheckpoint) {
-      final filtered = _mergeEngine.exportFilteredSnapshotForPeer(
-        isSameMemberDevice: isSameMemberDevice,
-        myMemberId: _myMemberId,
-      );
       final chunks = _splitFilteredSnapshotChunks(filtered);
       final now = _nowMsProvider();
       for (var i = 0; i < chunks.length; i++) {
@@ -8755,15 +8814,15 @@ class CoupleSpaceStore extends ChangeNotifier {
             'chunkTotal': chunks.length,
           },
         );
-        if (!SyncSecurityGuard.validateOp(chunkOp).isAllowed) {
-          continue;
+        if (!_fitsFilteredCheckpointBudget(chunks[i]) ||
+            !SyncSecurityGuard.validateOp(chunkOp).isAllowed) {
+          if (canSend()) _setAttention('局域网历史补传未完成：部分历史记录超出同步限制');
+          return;
         }
-        try {
-          final env = await _sealEnvelope(<SyncOp>[chunkOp]);
-          if (!_isCurrentSyncSession(spaceId, transport, sessionGen)) return;
-          await transport.pushEnvelopes(<SyncEnvelopeV1>[env]);
-        } catch (_) {
-          break;
+        if (!await _sendLanHistoryBatch(transport, cleanPeerId, [
+          chunkOp,
+        ], canSend)) {
+          return;
         }
       }
       return;
@@ -8771,6 +8830,16 @@ class CoupleSpaceStore extends ChangeNotifier {
 
     // 兼容老版本对端：先发 archive 差集，再无条件按合并引擎完整持久化状态合成幂等全实体补推。
     final peerKnownOpIds = event.knownOpIds;
+    final historyRevision = SyncCryptoHelper.digestHex(jsonEncode(filtered));
+    String legacyReplayId(String kind, String entityId) {
+      // A changed checkpoint must be eligible for replay after the old ID
+      // was acknowledged. Hash the ID to stay within legacy frame limits.
+      final stamp = SyncCryptoHelper.digestHex(
+        '$kind|$_myDeviceId|$entityId|$historyRevision',
+      );
+      return 'sync_hello_${kind}_$stamp';
+    }
+
     final opsToSend = <SyncOp>[];
     final queuedOpIds = <String>{};
 
@@ -8799,7 +8868,7 @@ class CoupleSpaceStore extends ChangeNotifier {
         continue;
       }
       allowedAlbumIds.add(meta.albumId);
-      final synthId = 'sync_hello_album_${_myDeviceId}_${meta.albumId}';
+      final synthId = legacyReplayId('album', meta.albumId);
       tryEnqueue(
         SyncOp(
           opId: synthId,
@@ -8837,7 +8906,7 @@ class CoupleSpaceStore extends ChangeNotifier {
       final origEpoch = _mergeEngine.originalBlobEpochFor(photo.photoId);
       tryEnqueue(
         SyncOp(
-          opId: 'sync_hello_photo_${_myDeviceId}_${photo.photoId}',
+          opId: legacyReplayId('photo', photo.photoId),
           spaceId: spaceId,
           authorMemberId: _myMemberId,
           deviceId: _myDeviceId,
@@ -8867,7 +8936,7 @@ class CoupleSpaceStore extends ChangeNotifier {
         final trashEntry = _mergeEngine.trashBin[photo.photoId];
         tryEnqueue(
           SyncOp(
-            opId: 'sync_hello_trash_${_myDeviceId}_${photo.photoId}',
+            opId: legacyReplayId('trash', photo.photoId),
             spaceId: spaceId,
             authorMemberId: _myMemberId,
             deviceId: _myDeviceId,
@@ -8886,7 +8955,7 @@ class CoupleSpaceStore extends ChangeNotifier {
       if (photo.likedByMemberIds.contains(_myMemberId)) {
         tryEnqueue(
           SyncOp(
-            opId: 'sync_hello_heart_${_myDeviceId}_${photo.photoId}',
+            opId: legacyReplayId('heart', photo.photoId),
             spaceId: spaceId,
             authorMemberId: _myMemberId,
             deviceId: _myDeviceId,
@@ -8920,7 +8989,7 @@ class CoupleSpaceStore extends ChangeNotifier {
       final albumId = _mergeEngine.photos[canonicalPhotoId]?.albumId ?? '';
       tryEnqueue(
         SyncOp(
-          opId: 'sync_hello_diary_${_myDeviceId}_${diary.entryId}',
+          opId: legacyReplayId('diary', diary.entryId),
           spaceId: spaceId,
           authorMemberId: _myMemberId,
           deviceId: _myDeviceId,
@@ -8955,7 +9024,7 @@ class CoupleSpaceStore extends ChangeNotifier {
       final albumId = _mergeEngine.photos[canonicalPhotoId]?.albumId ?? '';
       tryEnqueue(
         SyncOp(
-          opId: 'sync_hello_pin_${_myDeviceId}_${pin.noteId}',
+          opId: legacyReplayId('pin', pin.noteId),
           spaceId: spaceId,
           authorMemberId: _myMemberId,
           deviceId: _myDeviceId,
@@ -8982,7 +9051,7 @@ class CoupleSpaceStore extends ChangeNotifier {
       if (myNote == null && !completedByMe) continue;
       tryEnqueue(
         SyncOp(
-          opId: 'sync_hello_bucket_${_myDeviceId}_${bucket.bucketItemId}',
+          opId: legacyReplayId('bucket', bucket.bucketItemId),
           spaceId: spaceId,
           authorMemberId: _myMemberId,
           deviceId: _myDeviceId,
@@ -9008,7 +9077,7 @@ class CoupleSpaceStore extends ChangeNotifier {
       if (cap.senderMemberId != _myMemberId) continue;
       tryEnqueue(
         SyncOp(
-          opId: 'sync_hello_capsule_${_myDeviceId}_${cap.capsuleId}',
+          opId: legacyReplayId('capsule', cap.capsuleId),
           spaceId: spaceId,
           authorMemberId: _myMemberId,
           deviceId: _myDeviceId,
@@ -9028,10 +9097,11 @@ class CoupleSpaceStore extends ChangeNotifier {
 
     final annivs = _mergeEngine.anniversariesSnapshot;
     final primaryAnniv = _mergeEngine.primaryAnniversaryDateSnapshot;
-    if (annivs.isNotEmpty || (primaryAnniv != null && primaryAnniv.isNotEmpty)) {
+    if (annivs.isNotEmpty ||
+        (primaryAnniv != null && primaryAnniv.isNotEmpty)) {
       tryEnqueue(
         SyncOp(
-          opId: 'sync_hello_anniversaries_${_myDeviceId}_$localDigest',
+          opId: legacyReplayId('anniversaries', spaceId),
           spaceId: spaceId,
           authorMemberId: _myMemberId,
           deviceId: _myDeviceId,
@@ -9057,14 +9127,37 @@ class CoupleSpaceStore extends ChangeNotifier {
           ? i + batchSize
           : opsToSend.length;
       final slice = opsToSend.sublist(i, end);
-      try {
-        final env = await _sealEnvelope(slice);
-        if (!_isCurrentSyncSession(spaceId, transport, sessionGen)) return;
-        await transport.pushEnvelopes(<SyncEnvelopeV1>[env]);
-      } catch (_) {
-        break;
+      if (!await _sendLanHistoryBatch(transport, cleanPeerId, slice, canSend)) {
+        return;
       }
     }
+  }
+
+  Future<bool> _sendLanHistoryBatch(
+    LanRealtimeTransport transport,
+    String peerId,
+    List<SyncOp> batch,
+    bool Function() canSend,
+  ) async {
+    if (!canSend()) return false;
+    try {
+      final envelope = await _sealEnvelope(batch);
+      for (var attempt = 0; attempt < 3 && canSend(); attempt++) {
+        final result = await transport.pushEnvelopes([
+          envelope,
+        ], targetPeerId: peerId);
+        if (result.accepted && result.acceptedCount == 1) return true;
+        if (attempt < 2 && canSend()) {
+          await Future<void>.delayed(
+            Duration(milliseconds: 200 * (attempt + 1)),
+          );
+        }
+      }
+    } catch (_) {
+      // Keep the existing history available for the next exchange.
+    }
+    if (canSend()) _setAttention('局域网历史补传未完成，请重新连线后重试');
+    return false;
   }
 
   static const int _maxFilteredCheckpointChunkBytes = 240 * 1024;
@@ -10104,24 +10197,33 @@ class CoupleSpaceStore extends ChangeNotifier {
           _space = _space.copyWith(members: updatedMembers);
         }
       }
-      if (_remoteOpsAppliedListeners.isNotEmpty && appliedOps.isNotEmpty) {
-        final listeners = List<RemoteOpsAppliedCallback>.of(
-          _remoteOpsAppliedListeners,
-        );
-        final unmodifiableOps = List<SyncOp>.unmodifiable(appliedOps);
-        for (final listener in listeners) {
-          listener(unmodifiableOps);
-        }
+      final trackProjection = onPersistRemoteProjections != null;
+      if (trackProjection) {
+        _remoteProjectionRevision++;
+        _remoteProjectionBuildsInFlight++;
       }
-      _notify();
-      if (filteredCheckpointDiffs.isNotEmpty) {
-        final mergedDiff = filteredCheckpointDiffs.length == 1
-            ? filteredCheckpointDiffs.single
-            : _combineFilteredMergeResults(filteredCheckpointDiffs);
-        final cpHandler = onRemoteFilteredCheckpointMerged;
-        if (cpHandler != null) {
-          await cpHandler(mergedDiff);
+      try {
+        if (_remoteOpsAppliedListeners.isNotEmpty && appliedOps.isNotEmpty) {
+          final listeners = List<RemoteOpsAppliedCallback>.of(
+            _remoteOpsAppliedListeners,
+          );
+          final unmodifiableOps = List<SyncOp>.unmodifiable(appliedOps);
+          for (final listener in listeners) {
+            listener(unmodifiableOps);
+          }
         }
+        if (filteredCheckpointDiffs.isNotEmpty) {
+          final mergedDiff = filteredCheckpointDiffs.length == 1
+              ? filteredCheckpointDiffs.single
+              : _combineFilteredMergeResults(filteredCheckpointDiffs);
+          final cpHandler = onRemoteFilteredCheckpointMerged;
+          if (cpHandler != null) {
+            await cpHandler(mergedDiff);
+          }
+        }
+      } finally {
+        if (trackProjection) _remoteProjectionBuildsInFlight--;
+        _notify();
       }
     }
 
@@ -11451,6 +11553,8 @@ class CoupleSpaceStore extends ChangeNotifier {
     onEnsureSyncedVoiceNoteLocal = null;
     onDeliverTimeCapsuleViaBridge = null;
     onRemoteFilteredCheckpointMerged = null;
+    onPersistRemoteProjections = null;
+    onIsVoiceUploadPending = null;
     _remoteOpsAppliedListeners.clear();
     _partnerUnboundListeners.clear();
     super.dispose();
