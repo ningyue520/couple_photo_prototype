@@ -231,6 +231,30 @@ class PhotoItem {
   static const int currentPaletteVersion = 2;
   static const String pairKindTimeRevisit = 'time_revisit';
   static const String pairKindRemoteComposite = 'remote_composite';
+  static const String takenTimeSourceSynced = 'synced';
+
+  static String resolveSyncedTimeLabel({
+    required String? storedLabel,
+    required int? takenAtMs,
+    required int createdAtMs,
+  }) {
+    // Older remote projections used "00:00" even when the capture time was known.
+    if (storedLabel != null &&
+        storedLabel.trim().isNotEmpty &&
+        storedLabel != '00:00') {
+      return storedLabel;
+    }
+    const maxEpochMs = 8640000000000000;
+    final capture = takenAtMs ?? 0;
+    final epochMs = capture > 0 && capture <= maxEpochMs
+        ? capture
+        : createdAtMs;
+    if (epochMs <= 0 || epochMs > maxEpochMs) return '00:00';
+    final localTime = DateTime.fromMillisecondsSinceEpoch(epochMs);
+    final hour = localTime.hour.toString().padLeft(2, '0');
+    final minute = localTime.minute.toString().padLeft(2, '0');
+    return '$hour:$minute';
+  }
 
   final String id;
   final String assetPath;
@@ -569,6 +593,11 @@ class PhotoItem {
   };
 
   factory PhotoItem.fromJson(Map<String, dynamic> json) {
+    final assetPath = json['assetPath'] as String;
+    final storedTimeLabel = json['timeLabel'] as String?;
+    final takenTimeSource = json['takenTimeSource'] as String?;
+    final createdAtMs = (json['createdAtMs'] as num?)?.toInt() ?? 0;
+    final takenAtMs = (json['takenAtMs'] as num?)?.toInt();
     final rawWhispers = json['presetWhispers'] as List<dynamic>?;
     final hasStoredPalette = const [
       'primaryAuraHex',
@@ -580,8 +609,14 @@ class PhotoItem {
     });
     return PhotoItem(
       id: json['id'] as String,
-      assetPath: json['assetPath'] as String,
-      timeLabel: (json['timeLabel'] as String?) ?? '12:00',
+      assetPath: assetPath,
+      timeLabel: assetPath.startsWith('sync://') && takenTimeSource == null
+          ? resolveSyncedTimeLabel(
+              storedLabel: storedTimeLabel,
+              takenAtMs: takenAtMs,
+              createdAtMs: createdAtMs,
+            )
+          : storedTimeLabel ?? '12:00',
       caption: (json['caption'] as String?) ?? '',
       aspectHint: (json['aspectHint'] as String?) ?? 'landscape',
       chapterIndex: (json['chapterIndex'] as num?)?.toInt() ?? 0,
@@ -603,9 +638,9 @@ class PhotoItem {
                 )
                 .toList(growable: false),
       dateLabel: (json['dateLabel'] as String?) ?? '',
-      createdAtMs: (json['createdAtMs'] as num?)?.toInt() ?? 0,
-      takenAtMs: (json['takenAtMs'] as num?)?.toInt(),
-      takenTimeSource: json['takenTimeSource'] as String?,
+      createdAtMs: createdAtMs,
+      takenAtMs: takenAtMs,
+      takenTimeSource: takenTimeSource,
       exifSummary: json['exifSummary'] as String?,
       isLightTone: hasStoredPalette ? json['isLightTone'] as bool? : null,
       mediaType: json['mediaType'] is String

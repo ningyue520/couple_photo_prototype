@@ -258,6 +258,89 @@ void main() {
   });
 
   group('2. 双机端到端实时同步（建册/导图/悄悄话/留声/拖拽排序/百事志/胶囊/无回放死循环）', () {
+    test('remote photo projection preserves the source clock time', () async {
+      final pair = await _createPairedBridgeNodes();
+      addTearDown(pair.alice.dispose);
+      addTearDown(pair.bob.dispose);
+      final album = pair.alice.library.createAlbum(
+        title: 'Photo time',
+        initialPhotos: [
+          _makePhoto('remote_photo_time').copyWith(
+            timeLabel: '15:57',
+            createdAtMs: DateTime(2026, 12, 9, 16, 10).millisecondsSinceEpoch,
+            takenAtMs: DateTime(2026, 12, 9, 17, 57).millisecondsSinceEpoch,
+          ),
+        ],
+      );
+
+      await pair.alice.bridge.flushPendingBridgeTasks();
+      await pair.alice.space.syncNow();
+      await pair.bob.space.syncNow();
+      expect(
+        pair.bob.library.albumById(album.albumId)!.photos.single.timeLabel,
+        '15:57',
+      );
+      final record = pair.bob.space.mergeEngine.photos['remote_photo_time']!;
+      expect(SyncPhotoRecord.fromJson(record.toJson()).timeLabel, '15:57');
+      final peerSnapshot = pair.alice.space.mergeEngine.exportFilteredSnapshotForPeer(
+        isSameMemberDevice: false,
+        myMemberId: pair.alice.space.myMemberId,
+      );
+      final recovered = CoupleSyncMergeEngine();
+      recovered.mergeFilteredSnapshot(
+        peerSnapshot,
+        senderMemberId: pair.alice.space.myMemberId,
+        myMemberId: pair.bob.space.myMemberId,
+        allowedMemberIds: {pair.alice.space.myMemberId, pair.bob.space.myMemberId},
+      );
+      expect(recovered.photos['remote_photo_time']?.timeLabel, '15:57');
+
+      pair.alice.library.updatePhotoMeta(
+        albumId: album.albumId,
+        photoId: 'remote_photo_time',
+        timeLabel: '00:00',
+      );
+      await pair.alice.bridge.flushPendingBridgeTasks();
+      await pair.alice.space.syncNow();
+      await pair.bob.space.syncNow();
+      final updated = pair.bob.library.albumById(album.albumId)!.photos.single;
+      expect(updated.timeLabel, '00:00');
+      expect(PhotoItem.fromJson(updated.toJson()).timeLabel, '00:00');
+    });
+
+    test('old remote snapshots recover the time and retain local labels', () {
+      final photo = _makePhoto(
+        'old_remote_photo',
+        assetPath: 'sync://blob/old_remote_photo',
+        takenAtMs: DateTime(2026, 12, 9, 9, 7).millisecondsSinceEpoch,
+      ).copyWith(timeLabel: '00:00');
+      final snapshot = photo.toJson()..remove('takenTimeSource');
+
+      expect(PhotoItem.fromJson(snapshot).timeLabel, '09:07');
+      expect(
+        PhotoItem.fromJson({...snapshot, 'takenAtMs': null}).timeLabel,
+        '09:07',
+      );
+      expect(
+        PhotoItem.fromJson({...snapshot, 'timeLabel': '20:15'}).timeLabel,
+        '20:15',
+      );
+      expect(
+        PhotoItem.fromJson({
+          ...snapshot,
+          'assetPath': '/test/local.jpg',
+        }).timeLabel,
+        '00:00',
+      );
+      expect(
+        PhotoItem.fromJson({
+          ...snapshot,
+          'takenAtMs': DateTime(2026, 12, 9).millisecondsSinceEpoch,
+        }).timeLabel,
+        '00:00',
+      );
+    });
+
     test('Android app data paths sync ordinary imports and reject private files', () async {
       final pair = await _createPairedBridgeNodes();
       addTearDown(pair.alice.dispose);

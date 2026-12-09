@@ -100,6 +100,7 @@ class CoupleLibraryBridge {
     this.interactionStore,
     this.ritualsStore,
     this.defaultNewAlbumLayer = SpaceIsolationLayer.shared,
+    this.pendingCoupleStateLoad,
   }) {
     libraryStore.addLocalMutationListener(_onLocalLibraryMutation);
     libraryStore.addPhotosTransferredToVaultListener(
@@ -138,6 +139,7 @@ class CoupleLibraryBridge {
   final CoupleSpaceStore coupleSpaceStore;
   final MemoryInteractionStore? interactionStore;
   final RitualsStore? ritualsStore;
+  final Future<void>? Function()? pendingCoupleStateLoad;
   final SpaceIsolationLayer defaultNewAlbumLayer;
 
   final Map<String, SpaceIsolationLayer> _albumLayers =
@@ -156,6 +158,7 @@ class CoupleLibraryBridge {
   final Set<String> _appliedRemoteDiaryIds = <String>{};
   final Set<String> _hiddenForMePhotoIds = <String>{};
   final Set<String> _inFlightBlobDownloads = <String>{};
+  final _inFlightPhotoBlobDownloads = <String, Future<void>>{};
   final Set<String> _inFlightShaBackfillKeys = <String>{};
   final Set<String> _pendingConfirmedTrashIds = <String>{};
   final Set<String> _backfilledSpaceIds = <String>{};
@@ -255,6 +258,7 @@ class CoupleLibraryBridge {
         'unbindFrozenAlbumIds': _unbindFrozenAlbumIds.toList(growable: false),
       'hiddenForMePhotoIds': _hiddenForMePhotoIds.toList(growable: false),
       'appliedRemoteDiaryIds': _appliedRemoteDiaryIds.toList(growable: false),
+      'photoTimeLabelBackfillVersion': 1,
       if (_backfilledSpaceIds.isNotEmpty)
         'backfilledSpaceIds': _backfilledSpaceIds.toList(growable: false),
       if (_lastPairedSpaceId.isNotEmpty)
@@ -346,15 +350,14 @@ class CoupleLibraryBridge {
         );
     }
     final rawBackfilled = data['backfilledSpaceIds'];
-    if (rawBackfilled is List) {
-      _backfilledSpaceIds
-        ..clear()
-        ..addAll(
-          rawBackfilled
-              .whereType<String>()
-              .map((s) => s.trim())
-              .where((s) => s.isNotEmpty && !_isUnsafeText(s)),
-        );
+    _backfilledSpaceIds.clear();
+    if (rawBackfilled is List && data['photoTimeLabelBackfillVersion'] == 1) {
+      _backfilledSpaceIds.addAll(
+        rawBackfilled
+            .whereType<String>()
+            .map((s) => s.trim())
+            .where((s) => s.isNotEmpty && !_isUnsafeText(s)),
+      );
     }
     final rawVoiceCipherMap = data['voiceCipherShaByFileName'];
     if (rawVoiceCipherMap is Map) {
@@ -439,6 +442,7 @@ class CoupleLibraryBridge {
     _appliedRemoteDiaryIds.clear();
     _hiddenForMePhotoIds.clear();
     _inFlightBlobDownloads.clear();
+    _inFlightPhotoBlobDownloads.clear();
     _inFlightShaBackfillKeys.clear();
     _pendingConfirmedTrashIds.clear();
     _backfilledSpaceIds.clear();
@@ -848,6 +852,7 @@ class CoupleLibraryBridge {
             ? resolvedSha
             : (effectivePhoto.sha256?.trim().toLowerCase() ?? '');
         final existingSha = existingRecord?.sha256.trim().toLowerCase() ?? '';
+        final sourceTimeLabel = _sourcePhotoTimeLabel(effectivePhoto);
         final needsUpsert =
             existingRecord == null ||
             existingRecord.albumId != item.album.albumId ||
@@ -856,6 +861,7 @@ class CoupleLibraryBridge {
             existingRecord.caption != effectivePhoto.caption ||
             existingRecord.location != effectivePhoto.location ||
             existingRecord.dateLabel != effectivePhoto.dateLabel ||
+            (sourceTimeLabel.isNotEmpty && existingRecord.timeLabel.isEmpty) ||
             existingRecord.weatherTag != effectivePhoto.weatherTag;
 
         final blobKey = _thumbBlobTrackingKey(resolvedSha, effectivePhoto.id);
@@ -910,6 +916,7 @@ class CoupleLibraryBridge {
                 caption: effectivePhoto.caption,
                 location: effectivePhoto.location,
                 dateLabel: effectivePhoto.dateLabel,
+                timeLabel: sourceTimeLabel,
                 weatherTag: effectivePhoto.weatherTag,
                 orderKey: existingRecord?.orderKey,
                 takenAtMs: effectivePhoto.effectiveTakenAtMs,
@@ -941,6 +948,7 @@ class CoupleLibraryBridge {
               caption: effectivePhoto.caption,
               location: effectivePhoto.location,
               dateLabel: effectivePhoto.dateLabel,
+              timeLabel: sourceTimeLabel,
               weatherTag: effectivePhoto.weatherTag,
               orderKey: existingRecord?.orderKey,
               takenAtMs: effectivePhoto.effectiveTakenAtMs,
@@ -1201,6 +1209,7 @@ class CoupleLibraryBridge {
         caption: currentPhoto.caption,
         location: currentPhoto.location,
         dateLabel: currentPhoto.dateLabel,
+        timeLabel: _sourcePhotoTimeLabel(currentPhoto),
         weatherTag: currentPhoto.weatherTag,
         takenAtMs: currentPhoto.effectiveTakenAtMs,
         thumbBlobHash: preservedCloud.thumbBlobHash,
@@ -1426,7 +1435,12 @@ class CoupleLibraryBridge {
     return raw;
   }
 
-  void _handleMissingSyncBlobWithTier(String blobKey, bool preferOriginal) {
+  Future<void> _handleMissingSyncBlobWithTier(
+    String blobKey,
+    bool preferOriginal,
+  ) async {
+    if (_disposed) return;
+    if (!coupleSpaceStore.isLoaded) await pendingCoupleStateLoad?.call();
     if (_disposed || !coupleSpaceStore.isPaired) return;
     final cleanKey = blobKey.trim().toLowerCase();
     if (cleanKey.isEmpty || _isUnsafeText(cleanKey)) return;
@@ -1434,14 +1448,21 @@ class CoupleLibraryBridge {
         ? SyncBlobTier.original
         : SyncBlobTier.thumbnail;
     final dedupKey = '$cleanKey:${tier.storageValue}';
-    if (!_inFlightBlobDownloads.add(dedupKey)) return;
-    unawaited(
-      ensureSyncedPhotoBlobLocal(blobKey: cleanKey, tier: tier).whenComplete(
-        () {
-          _inFlightBlobDownloads.remove(dedupKey);
-        },
-      ),
+    final pending = _inFlightPhotoBlobDownloads.putIfAbsent(
+      dedupKey,
+      () async {
+        await ensureSyncedPhotoBlobLocal(blobKey: cleanKey, tier: tier);
+      },
     );
+    try {
+      await pending;
+    } catch (_) {
+      // The image remains unavailable and can be requested again.
+    } finally {
+      if (identical(_inFlightPhotoBlobDownloads[dedupKey], pending)) {
+        _inFlightPhotoBlobDownloads.remove(dedupKey);
+      }
+    }
   }
 
   Future<void> _persistInboundEncryptedBlob(InboundLanBlobPacket packet) async {
@@ -3083,6 +3104,7 @@ class CoupleLibraryBridge {
       caption: activePhoto.caption,
       location: activePhoto.location,
       dateLabel: activePhoto.dateLabel,
+      timeLabel: _sourcePhotoTimeLabel(activePhoto),
       weatherTag: activePhoto.weatherTag,
       orderKey: existingRecord?.orderKey,
       takenAtMs: activePhoto.effectiveTakenAtMs,
@@ -3565,29 +3587,34 @@ class CoupleLibraryBridge {
           );
     if (already != null && already.isNotEmpty) return already;
 
-    // 1. 先检查原生磁盘缓存是否已有
-    try {
-      final resolved = await coupleSpaceStore.syncChannel
-          .invokeMapMethod<Object?, Object?>(
-            'resolveSyncBlobPath',
-            <String, Object?>{
-              'blobHash': cleanKey,
-              'tier': _nativeWireTier(tier),
-            },
-          );
-      if ((resolved?['exists'] as bool?) == true) {
-        final path = (resolved?['path'] as String?)?.trim() ?? '';
-        if (path.isNotEmpty) {
-          PhotoImageProviders.registerSyncBlobFile(
-            cleanKey,
-            path,
-            isOriginal: tier == SyncBlobTier.original,
-          );
-          libraryStore.notifySyncedMediaUpdated();
-          return path;
+    // A cached original can render a thumbnail offline without another download.
+    for (final cacheTier in <SyncBlobTier>[
+      tier,
+      if (tier == SyncBlobTier.thumbnail) SyncBlobTier.original,
+    ]) {
+      try {
+        final resolved = await coupleSpaceStore.syncChannel
+            .invokeMapMethod<Object?, Object?>(
+              'resolveSyncBlobPath',
+              <String, Object?>{
+                'blobHash': cleanKey,
+                'tier': _nativeWireTier(cacheTier),
+              },
+            );
+        if ((resolved?['exists'] as bool?) == true) {
+          final path = (resolved?['path'] as String?)?.trim() ?? '';
+          if (path.isNotEmpty) {
+            PhotoImageProviders.registerSyncBlobFile(
+              cleanKey,
+              path,
+              isOriginal: cacheTier == SyncBlobTier.original,
+            );
+            libraryStore.notifySyncedMediaUpdated();
+            return path;
+          }
         }
-      }
-    } catch (_) {}
+      } catch (_) {}
+    }
 
     // 2. 通过活跃同步通道拉取加密 Blob -> 解密 -> 写盘
     if (!coupleSpaceStore.isPaired ||
@@ -4014,6 +4041,7 @@ class CoupleLibraryBridge {
                 caption: photo.caption,
                 location: photo.location,
                 dateLabel: photo.dateLabel,
+                timeLabel: _sourcePhotoTimeLabel(photo),
                 weatherTag: photo.weatherTag,
                 takenAtMs: photo.effectiveTakenAtMs,
                 thumbBlobHash: cloudOutcome.thumbBlobHash,
@@ -4036,6 +4064,7 @@ class CoupleLibraryBridge {
                 caption: photo.caption,
                 location: photo.location,
                 dateLabel: photo.dateLabel,
+                timeLabel: _sourcePhotoTimeLabel(photo),
                 weatherTag: photo.weatherTag,
                 takenAtMs: photo.effectiveTakenAtMs,
                 fileSizeBytes: photo.fileSizeBytes ?? 0,
@@ -5170,6 +5199,7 @@ class CoupleLibraryBridge {
           caption: photo.caption,
           location: photo.location,
           dateLabel: photo.dateLabel,
+          timeLabel: _sourcePhotoTimeLabel(photo),
           weatherTag: photo.weatherTag,
           takenAtMs: photo.effectiveTakenAtMs,
           thumbBlobHash: cloudOutcome.thumbBlobHash,
@@ -5272,6 +5302,7 @@ class CoupleLibraryBridge {
           caption: photo.caption,
           location: photo.location,
           dateLabel: photo.dateLabel,
+          timeLabel: _sourcePhotoTimeLabel(photo),
           weatherTag: photo.weatherTag,
           takenAtMs: photo.effectiveTakenAtMs,
           thumbBlobHash: cloudOutcome.thumbBlobHash,
@@ -5383,6 +5414,7 @@ class CoupleLibraryBridge {
           caption: photo.caption,
           location: photo.location,
           dateLabel: photo.dateLabel,
+          timeLabel: _sourcePhotoTimeLabel(photo),
           weatherTag: photo.weatherTag,
           takenAtMs: photo.effectiveTakenAtMs,
           thumbBlobHash: cloudOutcome.thumbBlobHash,
@@ -5439,6 +5471,7 @@ class CoupleLibraryBridge {
       'caption',
       'location',
       'dateLabel',
+      'timeLabel',
       'weatherTag',
     ]) {
       final raw = event.payload[field];
@@ -6046,13 +6079,31 @@ class CoupleLibraryBridge {
               record.takenAtMs > 0 ? record.takenAtMs : record.createdAtMs,
             ),
           );
+    final existingTimeLabel = existingLocal?.timeLabel ?? '';
+    final isRemotePhoto =
+        resolvedAssetPath.startsWith(PhotoImageProviders.syncBlobScheme);
+    final sourceTimeLabel = record.timeLabel;
+    final String resolvedTimeLabel;
+    if (sourceTimeLabel.isNotEmpty) {
+      resolvedTimeLabel = sourceTimeLabel;
+    } else if (isRemotePhoto && existingLocal?.takenTimeSource == null) {
+      resolvedTimeLabel = PhotoItem.resolveSyncedTimeLabel(
+        storedLabel: existingTimeLabel,
+        takenAtMs: record.takenAtMs,
+        createdAtMs: record.createdAtMs,
+      );
+    } else {
+      resolvedTimeLabel =
+          existingTimeLabel.isNotEmpty ? existingTimeLabel : '00:00';
+    }
 
     final syncPhoto = PhotoItem(
       id: record.photoId,
       assetPath: resolvedAssetPath,
-      timeLabel: (existingLocal != null && existingLocal.timeLabel.isNotEmpty)
-          ? existingLocal.timeLabel
-          : '00:00',
+      timeLabel: resolvedTimeLabel,
+      takenTimeSource: isRemotePhoto && sourceTimeLabel.isNotEmpty
+          ? PhotoItem.takenTimeSourceSynced
+          : existingLocal?.takenTimeSource,
       dateLabel: resolvedDateLabel,
       caption: record.caption,
       aspectHint: (existingLocal != null && existingLocal.aspectHint.isNotEmpty)
@@ -6151,6 +6202,10 @@ class CoupleLibraryBridge {
           'caption': record.caption,
           'location': record.location,
           'dateLabel': resolvedDateLabel,
+          if (isRemotePhoto || sourceTimeLabel.isNotEmpty)
+            'timeLabel': resolvedTimeLabel,
+          if (isRemotePhoto && sourceTimeLabel.isNotEmpty)
+            'takenTimeSource': PhotoItem.takenTimeSourceSynced,
           'weatherTag': record.weatherTag,
         },
       ),
@@ -6797,6 +6852,10 @@ class CoupleLibraryBridge {
 
   bool _isAlbumDeliverable(String albumId) =>
       layerForAlbum(albumId) != SpaceIsolationLayer.personal;
+
+  static String _sourcePhotoTimeLabel(PhotoItem photo) => photo.isSyncedRemoteBlob
+      ? ''
+      : SyncPhotoRecord.normalizeTimeLabel(photo.timeLabel);
 
   bool _isSafePhotoForSync(PhotoItem photo) {
     if (_isUnsafeText(photo.id)) return false;

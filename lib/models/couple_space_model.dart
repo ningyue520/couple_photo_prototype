@@ -1548,6 +1548,7 @@ class SyncPhotoRecord {
     this.caption = '',
     this.location = '',
     this.dateLabel = '',
+    this.timeLabel = '',
     this.weatherTag = '',
     this.orderKey = 'V',
     this.takenAtMs = 0,
@@ -1569,6 +1570,7 @@ class SyncPhotoRecord {
   final String caption;
   final String location;
   final String dateLabel;
+  final String timeLabel;
   final String weatherTag;
   final String orderKey;
   final int takenAtMs;
@@ -1582,6 +1584,15 @@ class SyncPhotoRecord {
   final Set<String> hiddenByMemberIds;
   final Set<String> aliasPhotoIds;
   final bool isTrashed;
+
+  static final RegExp _clockTimePattern = RegExp(
+    r'^(?:[01][0-9]|2[0-3]):[0-5][0-9]$',
+  );
+
+  static String normalizeTimeLabel(Object? raw) {
+    final value = raw is String ? raw.trim() : '';
+    return _clockTimePattern.hasMatch(value) ? value : '';
+  }
 
   /// 解析当前成员视角下的三态双心状态。
   DualHeartState dualHeartStateFor({
@@ -1614,6 +1625,7 @@ class SyncPhotoRecord {
     String? caption,
     String? location,
     String? dateLabel,
+    String? timeLabel,
     String? weatherTag,
     String? orderKey,
     int? takenAtMs,
@@ -1635,6 +1647,7 @@ class SyncPhotoRecord {
       caption: caption ?? this.caption,
       location: location ?? this.location,
       dateLabel: dateLabel ?? this.dateLabel,
+      timeLabel: timeLabel ?? this.timeLabel,
       weatherTag: weatherTag ?? this.weatherTag,
       orderKey: orderKey ?? this.orderKey,
       takenAtMs: takenAtMs ?? this.takenAtMs,
@@ -1668,6 +1681,7 @@ class SyncPhotoRecord {
       'caption': caption,
       'location': location,
       'dateLabel': dateLabel,
+      if (timeLabel.isNotEmpty) 'timeLabel': timeLabel,
       'weatherTag': weatherTag,
       'orderKey': orderKey,
       'takenAtMs': takenAtMs,
@@ -1692,6 +1706,7 @@ class SyncPhotoRecord {
       caption: (json['caption'] as String?) ?? '',
       location: (json['location'] as String?) ?? '',
       dateLabel: (json['dateLabel'] as String?) ?? '',
+      timeLabel: normalizeTimeLabel(json['timeLabel']),
       weatherTag: (json['weatherTag'] as String?) ?? '',
       orderKey: (json['orderKey'] as String?)?.trim().isNotEmpty == true
           ? (json['orderKey'] as String).trim()

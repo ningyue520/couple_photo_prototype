@@ -36,4 +36,20 @@ Hide mirrored exchange notes from the pre-pairing memory section by matching the
 - A imported one 1373 × 911 JPEG into a shared album. B displayed the photo and downloaded the original. The 42,489-byte original in B's cache matched the test input byte for byte and by SHA-256.
 - B sent a new exchange note from that photo. The note appeared once on A. A also marked an earlier note as read, and B showed the remote read receipt.
 - The final changes passed 974 Flutter tests and static analysis. The Android source gate passed compilation, all 15 native suites, and both merged manifest checks. The transport suite includes 84 checks. A local Debug build was used for this run.
-- The separate MuMu NAT adapters could not establish automatic discovery. A physical hotspot, a signed release upgrade, and live WebDAV and cloud service connections require separate device or environment tests. The imported photo's visible time was 15:57 on A and 00:00 on B. The synchronized photo projection still falls back to 00:00 for a remote photo without an existing local time label.
+- The separate MuMu NAT adapters could not establish automatic discovery. A physical hotspot, a signed release upgrade, and live WebDAV and cloud service connections require separate device or environment tests. This run discovered the time mismatch addressed below: the imported photo showed 15:57 on A and 00:00 on B.
+
+## Synchronized photo time follow-up
+
+Preserve the origin's clock time as an optional validated `HH:mm` photo field in encrypted operations and filtered checkpoints. This keeps the clock time from embedded EXIF offsets while preserving the existing operation and checkpoint formats. Revisit previously shared local images once on upgrade to fill missing labels. For older remote snapshots, recover the time offline from the existing capture timestamp or creation timestamp in the device's local time zone. Preserve explicit labels, including a true midnight that came from the origin.
+
+Verify projection of a newly received photo and upgrade of an already synchronized photo on the two MuMu guests. Repeat original file integrity, new note delivery, and the read receipt after reconnection.
+
+### Follow-up device results
+
+- Both Android 12 MuMu guests retained their pairing and albums after updating in place. Before restoring the test network, B displayed the previously synchronized photo at 15:57, matching A.
+- A added a photo while disconnected. B received its album and photo after restoring the manual LAN connection, and both displayed the same import time.
+- A then imported a 1219 × 883 JPEG with EXIF timestamp `00:00` and UTC+02:00 offset. Both guests preserved `00:00` with their system time zone set to UTC+08:00. The 44,530-byte original on B matched the test input byte for byte.
+- During offline cold startup the home cover previously attempted to load the `sync://` reference as a file. The image provider now waits for the in-flight local couple-state load, then resolves the cached thumbnail or original before decoding. Unavailable media produces a placeholder and its dimensions are excluded from clock backdrop aspect-ratio measurements. With the forwarding rule removed, B displayed the cached cover and the verified midnight label.
+- On the final Debug build, B wrote a note while disconnected. It appeared once on A after manual LAN reconnection. A's read receipt reached B. The temporary forwarding rule was removed afterward.
+- Final source verification passed static analysis, all 976 Flutter tests, all 15 Android native suites, and both merged manifest checks at versionCode 3183. Two earlier timing checks exceeded their thresholds while other validation was running. The complete rerun used two Flutter test workers with the original thresholds.
+- This run used two independent MuMu NAT guests and a temporary loopback-only forwarding rule. It verified authenticated transport and offline cache recovery. Physical phone hotspots, automatic discovery on a shared physical network, mixed-version devices, live cloud services, and signed release upgrades remain separate acceptance checks.

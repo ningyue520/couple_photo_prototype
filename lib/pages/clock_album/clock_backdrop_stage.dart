@@ -573,6 +573,10 @@ class _AlignedClockPhotoLayerState extends State<_AlignedClockPhotoLayer> {
             info.dispose();
             return;
           }
+          if (info.debugLabel == PhotoImageProviders.pendingSyncImageLabel) {
+            info.dispose();
+            return;
+          }
           final int width = info.image.width;
           final int height = info.image.height;
           final double ratio = (width > 0 && height > 0)

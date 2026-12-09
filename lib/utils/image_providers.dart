@@ -64,10 +64,35 @@ class FirstFrameImageProvider extends ImageProvider<FirstFrameImageProvider> {
     ui.Codec? codec;
     try {
       final blobKey = PhotoImageProviders.extractSyncBlobKey(key.assetPath);
-      final effectivePath = PhotoImageProviders.resolveEffectivePath(
+      var effectivePath = PhotoImageProviders.resolveEffectivePath(
         key.assetPath,
         preferOriginal: key.preferOriginal,
       );
+      if (effectivePath.startsWith(PhotoImageProviders.syncBlobScheme)) {
+        await PhotoImageProviders.notifyMissingSyncBlob(
+          effectivePath,
+          preferOriginal: key.preferOriginal,
+        );
+        effectivePath = PhotoImageProviders.resolveEffectivePath(
+          key.assetPath,
+          preferOriginal: key.preferOriginal,
+        );
+        if (effectivePath.startsWith(PhotoImageProviders.syncBlobScheme)) {
+          PaintingBinding.instance.imageCache.evict(key);
+          final recorder = ui.PictureRecorder();
+          ui.Canvas(recorder);
+          final picture = recorder.endRecording();
+          try {
+            return ImageInfo(
+              image: await picture.toImage(1, 1),
+              scale: key.scale,
+              debugLabel: PhotoImageProviders.pendingSyncImageLabel,
+            );
+          } finally {
+            picture.dispose();
+          }
+        }
+      }
       if (effectivePath.startsWith('assets/')) {
         try {
           buffer = await ui.ImmutableBuffer.fromAsset(effectivePath);
@@ -80,13 +105,6 @@ class FirstFrameImageProvider extends ImageProvider<FirstFrameImageProvider> {
           buffer = await ui.ImmutableBuffer.fromUint8List(bytes);
         }
       } else {
-        if (effectivePath.startsWith(PhotoImageProviders.syncBlobScheme)) {
-          PhotoImageProviders.notifyMissingSyncBlob(
-            effectivePath,
-            preferOriginal: key.preferOriginal,
-          );
-          throw StateError('Sync media blob pending download: $effectivePath');
-        }
         if (key.preferOriginal &&
             blobKey != null &&
             !PhotoImageProviders.hasCachedSyncBlobOriginal(blobKey)) {
@@ -415,6 +433,7 @@ class PhotoImageProviders {
   static const int _maximumProviders = 256;
   static const int _maximumThumbEntries = 4096;
   static const String syncBlobScheme = 'sync://blob/';
+  static const String pendingSyncImageLabel = 'Sync media pending';
   static final _cache = <(String, int, bool), ImageProvider>{};
   static final _diskThumbProviderCache = <(String, String, int), ImageProvider>{};
   static final Map<String, String> _diskThumbPathBySha256 = <String, String>{};
@@ -429,7 +448,7 @@ class PhotoImageProviders {
   static void Function(String blobKey)? onMissingSyncBlobRequested;
 
   /// 外部桥接层可注册带档位信息的缺失同步媒体按需补拉钩子（`preferOriginal == true` 时请求原图）。
-  static void Function(String blobKey, bool preferOriginal)?
+  static Future<void> Function(String blobKey, bool preferOriginal)?
       onMissingSyncBlobRequestedWithTier;
 
   static String? extractSyncBlobKey(String path) {
@@ -531,14 +550,14 @@ class PhotoImageProviders {
     return (resolved != null && resolved.isNotEmpty) ? resolved : rawPath;
   }
 
-  static void notifyMissingSyncBlob(
+  static Future<void> notifyMissingSyncBlob(
     String virtualUri, {
     bool preferOriginal = false,
-  }) {
+  }) async {
     final key = extractSyncBlobKey(virtualUri);
     if (key == null) return;
-    onMissingSyncBlobRequestedWithTier?.call(key, preferOriginal);
     onMissingSyncBlobRequested?.call(key);
+    await onMissingSyncBlobRequestedWithTier?.call(key, preferOriginal);
   }
 
   static void registerDiskThumbnail(String sha256, String thumbPath) {
@@ -660,8 +679,9 @@ class PhotoImageProviders {
       return AssetImage(effective);
     }
     if (effective.startsWith(syncBlobScheme)) {
-      notifyMissingSyncBlob(effective, preferOriginal: preferOriginal);
-    } else if (preferOriginal &&
+      return FirstFrameImageProvider(effective, preferOriginal: preferOriginal);
+    }
+    if (preferOriginal &&
         blobKey != null &&
         !hasCachedSyncBlobOriginal(blobKey)) {
       notifyMissingSyncBlob(path, preferOriginal: true);
@@ -753,22 +773,13 @@ class PhotoImageProviders {
       assetPath,
       preferOriginal: preferOriginal,
     );
-    // 未落盘的 sync://blob/<key> 严禁写入 _cache，避免坏 FileImage 锁死缓存导致断网恢复后不再触发补拉。
+    // Resolve pending blobs before opening a file and leave them out of the LRU.
     if (effectivePath.startsWith(syncBlobScheme)) {
-      if (firstFrameOnly) {
-        notifyMissingSyncBlob(effectivePath, preferOriginal: preferOriginal);
-        return FirstFrameImageProvider(
-          effectivePath,
-          targetWidth: width,
-          targetHeight: width * 2,
-          preferOriginal: preferOriginal,
-        );
-      }
-      return ResizeImage(
-        resolveBase(effectivePath, preferOriginal: preferOriginal),
-        width: width,
-        height: width * 2,
-        policy: ResizeImagePolicy.fit,
+      return FirstFrameImageProvider(
+        effectivePath,
+        targetWidth: width,
+        targetHeight: width * 2,
+        preferOriginal: preferOriginal,
       );
     }
     if (preferOriginal &&

@@ -200,6 +200,7 @@ class _CouplePhotoAppState extends State<CouplePhotoApp>
       coupleSpaceStore: _coupleSpaceStore,
       interactionStore: _interactionStore,
       ritualsStore: _ritualsStore,
+      pendingCoupleStateLoad: () => _coupleSpaceLoadFuture,
     );
     _interactionStore.externalReferencedVoiceFileNamesProvider = () => <String>{
       ..._ritualsStore.allCapsuleVoiceFileNames,

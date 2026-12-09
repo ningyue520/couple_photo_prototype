@@ -7147,6 +7147,7 @@ class CoupleSpaceStore extends ChangeNotifier {
     String caption = '',
     String location = '',
     String dateLabel = '',
+    String timeLabel = '',
     String weatherTag = '',
     String? orderKey,
     int? takenAtMs,
@@ -7185,6 +7186,7 @@ class CoupleSpaceStore extends ChangeNotifier {
 
     final cleanThumbEpoch = thumbBlobEpoch < 0 ? 0 : thumbBlobEpoch;
     final cleanOrigEpoch = originalBlobEpoch < 0 ? 0 : originalBlobEpoch;
+    final cleanTimeLabel = SyncPhotoRecord.normalizeTimeLabel(timeLabel);
     final cleanReplacesThumb = replacesThumbBlobHashes
         .map((h) => h.trim())
         .where((h) => h.isNotEmpty)
@@ -7209,6 +7211,7 @@ class CoupleSpaceStore extends ChangeNotifier {
         'caption': caption,
         'location': location,
         'dateLabel': dateLabel,
+        if (cleanTimeLabel.isNotEmpty) 'timeLabel': cleanTimeLabel,
         'weatherTag': weatherTag,
         'orderKey': resolvedOrderKey,
         'takenAtMs': takenAtMs ?? now,
@@ -8920,6 +8923,7 @@ class CoupleSpaceStore extends ChangeNotifier {
             'caption': photo.caption,
             'location': photo.location,
             'dateLabel': photo.dateLabel,
+            if (photo.timeLabel.isNotEmpty) 'timeLabel': photo.timeLabel,
             'weatherTag': photo.weatherTag,
             'orderKey': photo.orderKey,
             'takenAtMs': photo.takenAtMs,

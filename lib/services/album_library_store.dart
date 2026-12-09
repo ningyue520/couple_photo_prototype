@@ -3817,6 +3817,7 @@ class AlbumLibraryStore extends ChangeNotifier {
           'caption': ?caption?.trim(),
           'location': ?location?.trim(),
           'dateLabel': ?nextDate,
+          if (timeChanged) 'timeLabel': nextTime,
         },
       ),
     );
@@ -3853,7 +3854,10 @@ class AlbumLibraryStore extends ChangeNotifier {
         albumId: albumId,
         photoIds: <String>[photoId],
         photos: <PhotoItem>[photos[pi]],
-        payload: <String, Object?>{'dateLabel': nextDateLabel},
+        payload: <String, Object?>{
+          'dateLabel': nextDateLabel,
+          'timeLabel': nextTimeLabel,
+        },
       ),
     );
     return true;
@@ -6210,6 +6214,7 @@ class AlbumLibraryStore extends ChangeNotifier {
       chapterNote: nextNote,
       chapterTag: nextChapterTag,
       timeLabel: nextTime,
+      takenTimeSource: fields['takenTimeSource'],
       autoTags: nextAutoTags,
     );
   }
@@ -6222,6 +6227,7 @@ class AlbumLibraryStore extends ChangeNotifier {
       a.dateLabel == b.dateLabel &&
       a.weatherTag == b.weatherTag &&
       a.timeLabel == b.timeLabel &&
+      a.takenTimeSource == b.takenTimeSource &&
       a.chapterNote == b.chapterNote &&
       a.chapterTag == b.chapterTag &&
       _normalizePhotoSha256(a.sha256) == _normalizePhotoSha256(b.sha256) &&

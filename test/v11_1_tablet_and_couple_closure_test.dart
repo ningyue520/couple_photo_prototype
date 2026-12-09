@@ -1146,6 +1146,10 @@ void main() {
       // 尚未落盘时返回原 URI 并通知按需补拉
       expect(PhotoImageProviders.extractSyncBlobKey(virtualUri), key);
       expect(PhotoImageProviders.resolveEffectivePath(virtualUri), virtualUri);
+      expect(
+        PhotoImageProviders.resolveBase(virtualUri),
+        isA<FirstFrameImageProvider>(),
+      );
       PhotoImageProviders.notifyMissingSyncBlob(virtualUri);
       expect(requestedKeys, <String>[key]);
 

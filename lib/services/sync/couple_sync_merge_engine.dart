@@ -2466,12 +2466,14 @@ class CoupleSyncMergeEngine {
             'caption',
             'location',
             'dateLabel',
+            'timeLabel',
             'weatherTag',
             'orderKey',
           ]) {
             final rClock = remoteFields[field];
             if (rClock != null && isClockRevoked(rClock)) continue;
             final val = _readPhotoField(incoming, field);
+            if (field == 'timeLabel' && val.isEmpty) continue;
             if (val.isNotEmpty) {
               created = _writePhotoField(created, field, val);
             }
@@ -2521,6 +2523,7 @@ class CoupleSyncMergeEngine {
             'caption',
             'location',
             'dateLabel',
+            'timeLabel',
             'weatherTag',
             'orderKey',
           ]) {
@@ -2532,6 +2535,7 @@ class CoupleSyncMergeEngine {
             if (rClock != null && isClockRevoked(rClock)) continue;
             final lClock = localFields[field];
             final rVal = _readPhotoField(incoming, field);
+            if (field == 'timeLabel' && rVal.isEmpty) continue;
             final lVal = _readPhotoField(merged, field);
             if (rClock != null) {
               if (lClock == null || rClock > lClock) {
@@ -4839,6 +4843,7 @@ class CoupleSyncMergeEngine {
       'caption',
       'location',
       'dateLabel',
+      'timeLabel',
       'weatherTag',
       'orderKey',
     ]) {
@@ -6512,6 +6517,11 @@ class CoupleSyncMergeEngine {
     required HlcTimestamp hlc,
     required String actorMemberId,
   }) {
+    if (fieldName == 'timeLabel' &&
+        (newValue.isEmpty ||
+            SyncPhotoRecord.normalizeTimeLabel(newValue) != newValue)) {
+      return false;
+    }
     final record = _photos[canonicalId];
     if (record == null) return false;
 
@@ -6935,6 +6945,7 @@ class CoupleSyncMergeEngine {
       'caption' => record.caption,
       'location' => record.location,
       'dateLabel' => record.dateLabel,
+      'timeLabel' => record.timeLabel,
       'weatherTag' => record.weatherTag,
       'orderKey' => record.orderKey,
       _ => '',
@@ -6951,6 +6962,7 @@ class CoupleSyncMergeEngine {
       'caption' => record.copyWith(caption: value),
       'location' => record.copyWith(location: value),
       'dateLabel' => record.copyWith(dateLabel: value),
+      'timeLabel' => record.copyWith(timeLabel: value),
       'weatherTag' => record.copyWith(weatherTag: value),
       'orderKey' => record.copyWith(orderKey: value),
       _ => record,
@@ -7248,6 +7260,7 @@ class CoupleSyncMergeEngine {
         !_isSafeText(p.caption, 'photo.caption') ||
         !_isSafeText(p.location, 'photo.location') ||
         !_isSafeText(p.dateLabel, 'photo.dateLabel') ||
+        SyncPhotoRecord.normalizeTimeLabel(p.timeLabel) != p.timeLabel ||
         !_isSafeText(p.weatherTag, 'photo.weatherTag') ||
         !_isSafeText(p.orderKey, 'photo.orderKey') ||
         !_isSafeText(p.addedByMemberId, 'photo.addedByMemberId') ||
@@ -7354,6 +7367,7 @@ class CoupleSyncMergeEngine {
       a.caption == b.caption &&
       a.location == b.location &&
       a.dateLabel == b.dateLabel &&
+      a.timeLabel == b.timeLabel &&
       a.weatherTag == b.weatherTag &&
       a.orderKey == b.orderKey &&
       a.takenAtMs == b.takenAtMs &&
