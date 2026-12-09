@@ -121,7 +121,8 @@ void main() {
           initialPhotos: [
             PhotoItem(
               id: 'photo_cloud_retry',
-              assetPath: '/test/photo.jpg',
+              assetPath:
+                  '/data/user/0/com.withyou.couple_photo_prototype/files/user_photos/photo.jpg',
               timeLabel: '00:00',
               dateLabel: '2026.12.08',
               caption: 'sample',

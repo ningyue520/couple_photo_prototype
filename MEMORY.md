@@ -18,3 +18,4 @@
 - Select the Android versionCode using the highest installed or archived artifact in the upgrade path. A build-number override can differ from pubspec.yaml. Check the signed artifact before testing an in-place upgrade.
 
 - LAN history replies are scoped to the requesting authenticated device. Media confirmations use the same repository identity as pull cursors. Persist remote projections before saving the merge engine's deduplication state or confirming a pulled cursor.
+- For Android LAN acceptance, test with stored identities and a photo imported through the production picker. Verify an authenticated session, the receiving device's original file hash, and a reverse exchange note. Separate MuMu NAT adapters may reuse the same guest IP. A loopback-forwarded manual connection can verify content transfer, while hotspot discovery requires a physical device check.

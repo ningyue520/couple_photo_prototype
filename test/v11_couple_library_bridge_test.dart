@@ -258,6 +258,27 @@ void main() {
   });
 
   group('2. 双机端到端实时同步（建册/导图/悄悄话/留声/拖拽排序/百事志/胶囊/无回放死循环）', () {
+    test('Android app data paths sync ordinary imports and reject private files', () async {
+      final pair = await _createPairedBridgeNodes();
+      addTearDown(pair.alice.dispose);
+      addTearDown(pair.bob.dispose);
+      const root = '/data/user/0/com.withyou.couple_photo_prototype/files';
+      pair.alice.library.createAlbum(
+        title: 'Local Android imports',
+        initialPhotos: [
+          _makePhoto('ordinary_import', assetPath: '$root/user_photos/photo.jpg'),
+          _makePhoto('vault_import', assetPath: '$root/vault/photo.wyv'),
+          _makePhoto('backup_import', assetPath: '$root/user_photos/photo.withyou'),
+          _makePhoto('traversal_import', assetPath: '$root/user_photos/../photo.jpg'),
+        ],
+      );
+
+      await pair.alice.bridge.flushPendingBridgeTasks();
+      await pair.alice.space.syncNow();
+      await pair.bob.space.syncNow();
+      expect(pair.bob.space.mergeEngine.photos.keys, ['ordinary_import']);
+    });
+
     test('Alice 写入完整流程经 MockDualDeviceTransport 实时同步至 Bob 三大仓库且无回放环路', () async {
       final pair = await _createPairedBridgeNodes();
       final alice = pair.alice;

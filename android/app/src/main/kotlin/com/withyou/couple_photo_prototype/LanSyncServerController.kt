@@ -132,6 +132,7 @@ object LanSyncProtocolSpec {
     }
 
     private val SAFE_ID_REGEX = Regex("""^[A-Za-z0-9._-]{1,64}$""")
+    private val LEGACY_DEVICE_ID_REGEX = Regex("""^dev_[A-Za-z0-9_-]{10}[AEIMQUYcgkosw048]=$""")
     private val SAFE_TRANSFER_ID_REGEX = Regex("""^[A-Za-z0-9._-]{1,96}$""")
     private val SAFE_PATH_REGEX = Regex("""^/[A-Za-z0-9/_\-.]{0,128}$""")
     private val IPV4_SEGMENT_REGEX = Regex("""^(0|[1-9][0-9]{0,2})$""")
@@ -359,10 +360,14 @@ object LanSyncProtocolSpec {
         return FORBIDDEN_VAULT_KEYWORDS.any { lower.contains(it) }
     }
 
+    fun isSafeProtocolId(id: String): Boolean =
+        !id.contains("..") && !containsForbiddenVaultKeyword(id) && SAFE_ID_REGEX.matches(id)
+
     fun isSafePeerId(peerId: String): Boolean {
         if (peerId.isEmpty() || peerId.contains("..")) return false
         if (containsForbiddenVaultKeyword(peerId)) return false
-        return SAFE_ID_REGEX.matches(peerId)
+        // Existing device IDs must match exactly across discovery and the HMAC handshake.
+        return SAFE_ID_REGEX.matches(peerId) || LEGACY_DEVICE_ID_REGEX.matches(peerId)
     }
 
     fun isSafeTransferId(transferId: String): Boolean {
@@ -424,16 +429,16 @@ object LanSyncProtocolSpec {
         require(isValidWebSocketClientKey(clientKey)) { "Invalid RFC 6455 client key" }
         require(isSafePeerId(peerId)) { "Unsafe peerId" }
         if (spaceIdHash.isNotEmpty()) {
-            require(isSafePeerId(spaceIdHash)) { "Unsafe spaceIdHash" }
+            require(isSafeProtocolId(spaceIdHash)) { "Unsafe spaceIdHash" }
         }
         if (pairingToken.isNotEmpty()) {
-            require(isSafePeerId(pairingToken)) { "Unsafe pairingToken" }
+            require(isSafeProtocolId(pairingToken)) { "Unsafe pairingToken" }
         }
         val cleanAuthNonce = authNonce.trim()
         val cleanAuthMac = authMac.trim().lowercase(Locale.ROOT)
         if (cleanAuthNonce.isNotEmpty() || cleanAuthMac.isNotEmpty() || authTsMs > 0L) {
             require(authTsMs > 0L) { "Invalid authTsMs" }
-            require(isSafePeerId(cleanAuthNonce)) { "Unsafe authNonce" }
+            require(isSafeProtocolId(cleanAuthNonce)) { "Unsafe authNonce" }
             require(HEX_64_REGEX.matches(cleanAuthMac)) { "Invalid authMac" }
         }
         val sb = StringBuilder(384)
@@ -547,9 +552,9 @@ object LanSyncProtocolSpec {
             "lan-peer"
         }
         val rawSpaceHash = headers["x-withyou-space"]?.trim().orEmpty()
-        if (rawSpaceHash.isNotEmpty() && !isSafePeerId(rawSpaceHash)) return null
+        if (rawSpaceHash.isNotEmpty() && !isSafeProtocolId(rawSpaceHash)) return null
         val rawPairingToken = headers[HEADER_PAIRING_TOKEN.lowercase(Locale.ROOT)]?.trim().orEmpty()
-        if (rawPairingToken.isNotEmpty() && !isSafePeerId(rawPairingToken)) return null
+        if (rawPairingToken.isNotEmpty() && !isSafeProtocolId(rawPairingToken)) return null
         val rawAuthTs = headers[HEADER_AUTH_TS.lowercase(Locale.ROOT)]?.trim().orEmpty()
         val rawAuthNonce = headers[HEADER_AUTH_NONCE.lowercase(Locale.ROOT)]?.trim().orEmpty()
         val rawAuthMac = headers[HEADER_AUTH_MAC.lowercase(Locale.ROOT)]?.trim()?.lowercase(Locale.ROOT).orEmpty()
@@ -557,7 +562,7 @@ object LanSyncProtocolSpec {
         if (rawAuthTs.isNotEmpty() || rawAuthNonce.isNotEmpty() || rawAuthMac.isNotEmpty()) {
             parsedAuthTs = rawAuthTs.toLongOrNull() ?: return null
             if (parsedAuthTs <= 0L) return null
-            if (rawAuthNonce.isEmpty() || !isSafePeerId(rawAuthNonce)) return null
+            if (rawAuthNonce.isEmpty() || !isSafeProtocolId(rawAuthNonce)) return null
             if (rawAuthMac.length != 64 || !HEX_64_REGEX.matches(rawAuthMac)) return null
         }
         return WebSocketHandshakeRequest(
@@ -628,11 +633,11 @@ object LanSyncProtocolSpec {
         val cleanPeer = peerId.trim()
         val cleanKey = clientKey.trim()
         val cleanNonce = authNonce.trim()
-        require(cleanSpace.isNotEmpty() && isSafePeerId(cleanSpace)) { "Unsafe spaceIdHash" }
+        require(cleanSpace.isNotEmpty() && isSafeProtocolId(cleanSpace)) { "Unsafe spaceIdHash" }
         require(cleanPeer.isNotEmpty() && isSafePeerId(cleanPeer)) { "Unsafe peerId" }
         require(isValidWebSocketClientKey(cleanKey)) { "Invalid clientKey" }
         require(authTsMs > 0L) { "Invalid authTsMs" }
-        require(cleanNonce.isNotEmpty() && isSafePeerId(cleanNonce)) { "Unsafe authNonce" }
+        require(cleanNonce.isNotEmpty() && isSafeProtocolId(cleanNonce)) { "Unsafe authNonce" }
         val mac = Mac.getInstance(HMAC_SHA256_ALG)
         mac.init(SecretKeySpec(lanAuthKey, HMAC_SHA256_ALG))
         val msg = "withyou:v11.7:ws_client_auth|$cleanSpace|$cleanPeer|$cleanKey|$authTsMs|$cleanNonce"
@@ -661,7 +666,7 @@ object LanSyncProtocolSpec {
         if (authTsMs <= 0L) return ClientHandshakeMacCheckResult.INVALID
         val cleanNonce = authNonce.trim()
         val cleanActual = actualMacHex?.trim()?.lowercase(Locale.ROOT).orEmpty()
-        if (cleanNonce.isEmpty() || !isSafePeerId(cleanNonce)) return ClientHandshakeMacCheckResult.INVALID
+        if (cleanNonce.isEmpty() || !isSafeProtocolId(cleanNonce)) return ClientHandshakeMacCheckResult.INVALID
         if (cleanActual.length != 64 || !HEX_64_REGEX.matches(cleanActual)) return ClientHandshakeMacCheckResult.INVALID
         val expected = try {
             computeClientHandshakeMacHex(lanAuthKey, spaceIdHash, peerId, clientKey, authTsMs, cleanNonce)
@@ -719,12 +724,12 @@ object LanSyncProtocolSpec {
         val cleanCliPeer = clientPeerId.trim()
         val cleanKey = clientKey.trim()
         val cleanNonce = authNonce.trim()
-        require(cleanSpace.isNotEmpty() && isSafePeerId(cleanSpace)) { "Unsafe spaceIdHash" }
+        require(cleanSpace.isNotEmpty() && isSafeProtocolId(cleanSpace)) { "Unsafe spaceIdHash" }
         require(cleanSrvPeer.isEmpty() || isSafePeerId(cleanSrvPeer)) { "Unsafe serverPeerId" }
         require(cleanCliPeer.isNotEmpty() && isSafePeerId(cleanCliPeer)) { "Unsafe clientPeerId" }
         require(isValidWebSocketClientKey(cleanKey)) { "Invalid clientKey" }
         require(authTsMs > 0L) { "Invalid authTsMs" }
-        require(cleanNonce.isNotEmpty() && isSafePeerId(cleanNonce)) { "Unsafe authNonce" }
+        require(cleanNonce.isNotEmpty() && isSafeProtocolId(cleanNonce)) { "Unsafe authNonce" }
         val mac = Mac.getInstance(HMAC_SHA256_ALG)
         mac.init(SecretKeySpec(lanAuthKey, HMAC_SHA256_ALG))
         val msg = "withyou:v11.7:ws_server_auth|$cleanSpace|$cleanSrvPeer|$cleanCliPeer|$cleanKey|$authTsMs|$cleanNonce"
@@ -785,12 +790,12 @@ object LanSyncProtocolSpec {
         val cleanCliPeer = clientPeerId.trim()
         val cleanKey = clientKey.trim()
         val cleanNonce = authNonce.trim()
-        require(cleanSpace.isNotEmpty() && isSafePeerId(cleanSpace)) { "Unsafe spaceIdHash" }
+        require(cleanSpace.isNotEmpty() && isSafeProtocolId(cleanSpace)) { "Unsafe spaceIdHash" }
         require(cleanSrvPeer.isNotEmpty() && isSafePeerId(cleanSrvPeer)) { "Unsafe serverPeerId" }
         require(cleanCliPeer.isNotEmpty() && isSafePeerId(cleanCliPeer)) { "Unsafe clientPeerId" }
         require(isValidWebSocketClientKey(cleanKey)) { "Invalid clientKey" }
         require(authTsMs > 0L && serverTsMs > 0L) { "Invalid timestamps" }
-        require(cleanNonce.isNotEmpty() && isSafePeerId(cleanNonce)) { "Unsafe authNonce" }
+        require(cleanNonce.isNotEmpty() && isSafeProtocolId(cleanNonce)) { "Unsafe authNonce" }
         val mac = Mac.getInstance(HMAC_SHA256_ALG)
         mac.init(SecretKeySpec(lanAuthKey, HMAC_SHA256_ALG))
         val msg = "withyou:v11.7:ws_clock_skew|$cleanSpace|$cleanSrvPeer|$cleanCliPeer|$cleanKey|$authTsMs|$cleanNonce|$serverTsMs"
@@ -1690,12 +1695,12 @@ object LanSyncProtocolSpec {
 
     fun encodePairingQrJson(payload: PairingQrPayload): String {
         require(payload.version == PAIRING_QR_VERSION) { "Unsupported pairing QR version: ${payload.version}" }
-        require(isSafePeerId(payload.spaceId)) { "Unsafe spaceId in pairing QR" }
+        require(isSafeProtocolId(payload.spaceId)) { "Unsafe spaceId in pairing QR" }
         require(isAllowedLanAddress(payload.host)) { "Pairing QR host must be a valid LAN IP" }
         require(payload.port in 1024..65535) { "Pairing QR port out of range: ${payload.port}" }
         val pubKeyBytes = decodeBase64OrNull(payload.ephemeralPubKeyBase64)
         require(pubKeyBytes != null && pubKeyBytes.size in 16..64) { "Invalid ephemeralPubKeyBase64" }
-        require(isSafePeerId(payload.pairingToken)) { "Unsafe pairingToken" }
+        require(isSafeProtocolId(payload.pairingToken)) { "Unsafe pairingToken" }
         require(payload.deviceName.isNotBlank() && payload.deviceName.length <= 64) { "Invalid deviceName" }
         require(payload.issuedAtMs > 0L && payload.expiresAtMs > payload.issuedAtMs) { "Invalid pairing timestamps" }
         require(payload.expiresAtMs - payload.issuedAtMs <= PAIRING_QR_TTL_MS) {
@@ -1745,12 +1750,12 @@ object LanSyncProtocolSpec {
         val issuedAtMs = map["issuedAtMs"] as? Long ?: return null
         val expiresAtMs = map["expiresAtMs"] as? Long ?: return null
 
-        if (!isSafePeerId(spaceId)) return null
+        if (!isSafeProtocolId(spaceId)) return null
         if (!isAllowedLanAddress(host)) return null
         if (port !in 1024..65535) return null
         val pubKeyBytes = decodeBase64OrNull(pubKey) ?: return null
         if (pubKeyBytes.size !in 16..64) return null
-        if (!isSafePeerId(token)) return null
+        if (!isSafeProtocolId(token)) return null
         if (deviceName.isBlank() || deviceName.length > 64) return null
         if (issuedAtMs <= 0L || expiresAtMs <= issuedAtMs) return null
         if (expiresAtMs - issuedAtMs > PAIRING_QR_TTL_MS) return null
@@ -1961,7 +1966,7 @@ object LanSyncProtocolSpec {
         val cleanHash = spaceIdHash.trim()
         val cleanPeer = peerId.trim()
         require(wsPort in 1024..65535) { "UDP discovery wsPort out of range: $wsPort" }
-        require(cleanHash.isNotEmpty() && isSafePeerId(cleanHash)) { "Unsafe spaceIdHash for UDP discovery" }
+        require(cleanHash.isNotEmpty() && isSafeProtocolId(cleanHash)) { "Unsafe spaceIdHash for UDP discovery" }
         require(cleanPeer.isNotEmpty() && isSafePeerId(cleanPeer)) { "Unsafe peerId for UDP discovery" }
         val hashBytes = cleanHash.toByteArray(StandardCharsets.US_ASCII)
         val peerBytes = cleanPeer.toByteArray(StandardCharsets.US_ASCII)
@@ -1997,7 +2002,7 @@ object LanSyncProtocolSpec {
         val peerLen = bytes[peerLenOffset].toInt() and 0xFF
         if (peerLen <= 0 || peerLen > 64 || peerLenOffset + 1 + peerLen != length) return null
         val peerStr = String(bytes, peerLenOffset + 1, peerLen, StandardCharsets.US_ASCII)
-        if (!isSafePeerId(hashStr) || !isSafePeerId(peerStr)) return null
+        if (!isSafeProtocolId(hashStr) || !isSafePeerId(peerStr)) return null
         return UdpDiscoveryPacket(
             isProbe = isProbe,
             spaceIdHash = hashStr,
@@ -2470,7 +2475,7 @@ class LanSyncServerController(
         unbindKey: ByteArray? = null,
     ): Boolean {
         val clean = spaceIdHash.trim()
-        if (!LanSyncProtocolSpec.isSafePeerId(clean)) return false
+        if (!LanSyncProtocolSpec.isSafeProtocolId(clean)) return false
         val keyCopy = unbindKey?.takeIf { it.isNotEmpty() }?.copyOf()
         synchronized(unboundLock) {
             val previousKey = unboundTombstones[clean]
@@ -2521,7 +2526,7 @@ class LanSyncServerController(
             clearUnboundTombstonesLocked()
             for (raw in hashes) {
                 val clean = raw.trim()
-                if (!LanSyncProtocolSpec.isSafePeerId(clean)) continue
+                if (!LanSyncProtocolSpec.isSafeProtocolId(clean)) continue
                 val existingKey = preservedKeys.remove(clean)
                 unboundTombstones[clean] = existingKey
                 activeTombstones.add(clean)
@@ -2547,7 +2552,7 @@ class LanSyncServerController(
             clearUnboundTombstonesLocked()
             for ((rawHash, rawKey) in tombstones) {
                 val clean = rawHash.trim()
-                if (!LanSyncProtocolSpec.isSafePeerId(clean)) continue
+                if (!LanSyncProtocolSpec.isSafeProtocolId(clean)) continue
                 val existingPreserved = preservedKeys.remove(clean)
                 val effectiveKey = rawKey?.takeIf { it.isNotEmpty() }?.copyOf() ?: existingPreserved
                 if (effectiveKey !== existingPreserved && existingPreserved != null) {
@@ -2634,11 +2639,11 @@ class LanSyncServerController(
         }
         val cleanSpaceHash = expectedSpaceIdHash.trim()
         if (cleanSpaceHash.isNotEmpty()) {
-            require(LanSyncProtocolSpec.isSafePeerId(cleanSpaceHash)) { "Unsafe expectedSpaceIdHash" }
+            require(LanSyncProtocolSpec.isSafeProtocolId(cleanSpaceHash)) { "Unsafe expectedSpaceIdHash" }
         }
         val cleanPairingToken = expectedPairingToken.trim()
         if (cleanPairingToken.isNotEmpty()) {
-            require(LanSyncProtocolSpec.isSafePeerId(cleanPairingToken)) { "Unsafe expectedPairingToken" }
+            require(LanSyncProtocolSpec.isSafeProtocolId(cleanPairingToken)) { "Unsafe expectedPairingToken" }
         }
 
         val staleSessionsToKick = ArrayList<PeerSession>()
@@ -2929,7 +2934,7 @@ class LanSyncServerController(
         }
         val cleanPairingToken = pairingToken.trim()
         if (cleanPairingToken.isNotEmpty()) {
-            require(LanSyncProtocolSpec.isSafePeerId(cleanPairingToken)) { "Unsafe pairingToken" }
+            require(LanSyncProtocolSpec.isSafeProtocolId(cleanPairingToken)) { "Unsafe pairingToken" }
         }
 
         val cleanHost = host.trim().removePrefix("[").removeSuffix("]")

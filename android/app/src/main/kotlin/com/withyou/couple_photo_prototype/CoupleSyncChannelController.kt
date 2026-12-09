@@ -3120,7 +3120,7 @@ class CoupleSyncChannelController(
                 // P1-R3-01: 严格排除元数据键（tombstone_wrap_backend_pin_v1）与证明密钥键（tombstone_key_* / tombstone_key_wrap_*）
                 if (!isTombstoneTimestampKey(key)) continue
                 val hash = key.removePrefix(UNBOUND_TOMBSTONE_KEY_PREFIX)
-                if (!LanSyncProtocolSpec.isSafePeerId(hash)) continue
+                if (!LanSyncProtocolSpec.isSafeProtocolId(hash)) continue
                 val ts = (rawVal as? String)?.toLongOrNull() ?: 0L
                 entries.add(hash to ts)
             }
@@ -3162,7 +3162,7 @@ class CoupleSyncChannelController(
                 // P1-R3-01: 严格仅载入真实墓碑时间戳键，防止 pin 键与密文证明键污染内存墓碑表
                 if (!isTombstoneTimestampKey(key)) continue
                 val hash = key.removePrefix(UNBOUND_TOMBSTONE_KEY_PREFIX)
-                if (!LanSyncProtocolSpec.isSafePeerId(hash)) continue
+                if (!LanSyncProtocolSpec.isSafeProtocolId(hash)) continue
                 orderedHashes.add(hash)
                 val wrappedRaw = all[UNBOUND_TOMBSTONE_PROOF_WRAPPED_PREFIX + hash] as? String
                 val parsedWrapped = decodeWrappedSecretCompactOrNull(wrappedRaw)
@@ -3283,7 +3283,7 @@ class CoupleSyncChannelController(
         if (LanSyncProtocolSpec.containsForbiddenVaultKeyword(clean) || clean.contains("..")) {
             throw SecurityException("Unsafe spaceIdHash rejected")
         }
-        require(LanSyncProtocolSpec.isSafePeerId(clean)) { "Unsafe spaceIdHash" }
+        require(LanSyncProtocolSpec.isSafeProtocolId(clean)) { "Unsafe spaceIdHash" }
         return clean
     }
 

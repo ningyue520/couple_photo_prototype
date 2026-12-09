@@ -240,6 +240,9 @@ abstract final class NativeAesGcmCoViewCipher {
 /// 局域网直连私网 IP 与暗室硬隔离安全守卫（与 Android 原生 `LanSyncProtocolSpec` 对齐）。
 abstract final class LanAddressGuard {
   static final RegExp _safeIdRegex = RegExp(r'^[A-Za-z0-9._-]{1,64}$');
+  static final RegExp _legacyIdentityRegex = RegExp(
+    r'^(?:mem_|dev_)[A-Za-z0-9_-]{10}[AEIMQUYcgkosw048]=$',
+  );
   static final RegExp _sha256HexRegex = RegExp(r'^[0-9a-fA-F]{64}$');
   /// `sync_hello` 协商帧 `stateDigest` 允许的最大长度（兼容 64-hex SHA-256、带算法/版本前缀摘要及 128-hex SHA-512）。
   static const int maxStateDigestLength = 128;
@@ -329,6 +332,15 @@ abstract final class LanAddressGuard {
     return _safeIdRegex.hasMatch(trimmed);
   }
 
+  /// Persisted member and device IDs include the Base64URL padding in their identity.
+  static bool isSafeIdentity(String? id) {
+    if (id == null) return false;
+    final trimmed = id.trim();
+    if (containsVaultOrTraversal(trimmed)) return false;
+    return _safeIdRegex.hasMatch(trimmed) ||
+        _legacyIdentityRegex.hasMatch(trimmed);
+  }
+
   /// 校验 CAS 密文块 SHA-256 十六进制摘要。
   static bool isValidBlobHash(String? hash) {
     if (hash == null) return false;
@@ -411,8 +423,8 @@ abstract final class LanAddressGuard {
   /// 校验 [SyncEnvelopeV1] 合法性：必须为密文信封且绝不含暗室或路径穿越标识。
   static bool isSafeEnvelope(SyncEnvelopeV1 envelope) {
     if (!isSafeIdentifier(envelope.spaceId) ||
-        !isSafeIdentifier(envelope.senderMemberId) ||
-        !isSafeIdentifier(envelope.senderDeviceId)) {
+        !isSafeIdentity(envelope.senderMemberId) ||
+        !isSafeIdentity(envelope.senderDeviceId)) {
       return false;
     }
     if (envelope.envelopeId.trim().isEmpty ||
@@ -1411,7 +1423,7 @@ class LanRealtimeTransport
     final activeIds = <String>{};
     for (final item in rawConnected) {
       final pid = _lanNullableTrimmedString(item);
-      if (pid != null && LanAddressGuard.isSafeIdentifier(pid)) {
+      if (pid != null && LanAddressGuard.isSafeIdentity(pid)) {
         activeIds.add(pid);
       }
     }
@@ -1875,8 +1887,8 @@ class LanRealtimeTransport
     if (_disposed || _disposing) return false;
 
     if (!LanAddressGuard.isSafeIdentifier(config.spaceId) ||
-        !LanAddressGuard.isSafeIdentifier(config.memberId) ||
-        !LanAddressGuard.isSafeIdentifier(config.deviceId)) {
+        !LanAddressGuard.isSafeIdentity(config.memberId) ||
+        !LanAddressGuard.isSafeIdentity(config.deviceId)) {
       _setState(SyncTransportConnectionState.error);
       return false;
     }
@@ -2470,7 +2482,7 @@ class LanRealtimeTransport
       return false;
     }
     if (port < 1024 || port > 65535) return false;
-    if (peerIdHint != null && !LanAddressGuard.isSafeIdentifier(peerIdHint)) {
+    if (peerIdHint != null && !LanAddressGuard.isSafeIdentity(peerIdHint)) {
       return false;
     }
     final hostsToTry = <String>[];
@@ -5397,7 +5409,7 @@ class LanRealtimeTransport
           _lanNullableTrimmedString(item['deviceId']) ??
           _lanNullableTrimmedString(item['peerId']) ??
           '';
-      if (!LanAddressGuard.isSafeIdentifier(deviceId)) continue;
+      if (!LanAddressGuard.isSafeIdentity(deviceId)) continue;
       safePeers.add(
         SyncPeerPresence(
           deviceId: deviceId,

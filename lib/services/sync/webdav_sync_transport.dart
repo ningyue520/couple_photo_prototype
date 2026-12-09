@@ -1218,7 +1218,7 @@ class WebDavSyncTransport
 
     if (!LanAddressGuard.isSafeIdentifier(config.spaceId) ||
         !WebDavPathSpec.isValidMemberId(config.memberId) ||
-        !LanAddressGuard.isSafeIdentifier(config.deviceId)) {
+        !LanAddressGuard.isSafeIdentity(config.deviceId)) {
       _validatedEndpoint = null;
       _connected = false;
       _setState(SyncTransportConnectionState.error);

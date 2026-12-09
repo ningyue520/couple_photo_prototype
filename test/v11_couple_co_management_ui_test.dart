@@ -956,6 +956,7 @@ void main() {
       await pair.partner.toggleDualHeart(photoId: 'card_p1', liked: true);
       await pair.partner.appendExchangeDiary(
         photoId: 'card_p1',
+        entryId: 'mirrored_diary_entry',
         text: '这张夕阳我好喜欢',
         voiceBlobHash: 'voice_ta_01',
         voiceDurationMs: 6000,
@@ -1016,6 +1017,19 @@ void main() {
                     store: pair.me,
                     theme: _makeTheme(),
                     photoId: 'card_p1',
+                    legacyWhispers: const [
+                      WhisperNote(
+                        author: 'Ta',
+                        text: '这张夕阳我好喜欢',
+                        timeLabel: '16:08',
+                        noteId: 'mirrored_diary_entry',
+                      ),
+                      WhisperNote(
+                        author: '我',
+                        text: '真正的配对前留言',
+                        timeLabel: '10:00',
+                      ),
+                    ],
                   ),
                   const SizedBox(height: 12),
                   RemoteTimeCapsuleDeliveryCard(
@@ -1043,6 +1057,10 @@ void main() {
         buildShowcase(),
         size: _kPhoneSize,
       );
+
+      expect(find.text('配对前单人记忆'), findsOneWidget);
+      expect(find.text('真正的配对前留言'), findsOneWidget);
+      expect(find.text('这张夕阳我好喜欢'), findsOneWidget);
 
       // 1. 三态双心：从「Ta 偷偷喜欢」点亮为「金色双人挚爱」
       expect(find.text('Ta 偷偷喜欢'), findsOneWidget);

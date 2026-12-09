@@ -347,11 +347,12 @@ object V11TransportNativeTest {
                     !LanSyncProtocolSpec.isValidWebSocketClientKey("$officialKey\r\nEvil: 1"),
             )
 
+            val legacyPeerId = "dev_AAAAAAAAAAA="
             val reqText = LanSyncProtocolSpec.buildClientHandshakeRequest(
                 hostHeader = "192.168.1.25:42100",
                 path = "/sync/v1",
                 clientKey = officialKey,
-                peerId = "phone_alice_01",
+                peerId = legacyPeerId,
                 spaceIdHash = "sp_a1b2c3",
             )
             val parsedReq = LanSyncProtocolSpec.parseClientHandshakeRequest(reqText)
@@ -361,7 +362,7 @@ object V11TransportNativeTest {
                     parsedReq.method == "GET" &&
                     parsedReq.path == "/sync/v1" &&
                     parsedReq.clientKey == officialKey &&
-                    parsedReq.peerId == "phone_alice_01" &&
+                    parsedReq.peerId == legacyPeerId &&
                     parsedReq.spaceIdHash == "sp_a1b2c3" &&
                     LanSyncProtocolSpec.isSpaceHashAuthorized("sp_a1b2c3", parsedReq.spaceIdHash) &&
                     !LanSyncProtocolSpec.isSpaceHashAuthorized("sp_a1b2c3", "sp_other") &&
@@ -373,14 +374,16 @@ object V11TransportNativeTest {
             val badVersionReq = reqText.replace("Sec-WebSocket-Version: 13", "Sec-WebSocket-Version: 8")
             val badUpgradeReq = reqText.replace("Upgrade: websocket", "Upgrade: h2c")
             val badPathReq = reqText.replace("/sync/v1", "/sync/../secret")
-            val badVaultPeerReq = reqText.replace("phone_alice_01", "private_vault_peer")
+            val badVaultPeerReq = reqText.replace(legacyPeerId, "private_vault_peer")
+            val badSpaceReq = reqText.replace("sp_a1b2c3", legacyPeerId)
             assertTrue(
-                "parseClientHandshakeRequest rejects POST, wrong version/upgrade, path traversal & vault peerId",
+                "parseClientHandshakeRequest rejects POST, wrong version/upgrade, path traversal and invalid identifiers",
                 LanSyncProtocolSpec.parseClientHandshakeRequest(badMethodReq) == null &&
                     LanSyncProtocolSpec.parseClientHandshakeRequest(badVersionReq) == null &&
                     LanSyncProtocolSpec.parseClientHandshakeRequest(badUpgradeReq) == null &&
                     LanSyncProtocolSpec.parseClientHandshakeRequest(badPathReq) == null &&
-                    LanSyncProtocolSpec.parseClientHandshakeRequest(badVaultPeerReq) == null,
+                    LanSyncProtocolSpec.parseClientHandshakeRequest(badVaultPeerReq) == null &&
+                    LanSyncProtocolSpec.parseClientHandshakeRequest(badSpaceReq) == null,
             )
 
             assertThrows("buildClientHandshakeRequest blocks CRLF header injection") {

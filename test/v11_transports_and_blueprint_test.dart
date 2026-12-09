@@ -518,6 +518,31 @@ void main() {
       expect(LanAddressGuard.containsVaultOrTraversal('decoy_vault_01'), isTrue);
     });
 
+    test('default persisted identities reach the native LAN listener', () async {
+      final store = CoupleSpaceStore();
+      addTearDown(store.dispose);
+      final transport = LanRealtimeTransport(channel: channel);
+      addTearDown(transport.dispose);
+
+      expect(store.myMemberId, endsWith('='));
+      expect(store.myDeviceId, endsWith('='));
+      expect(
+        await transport.connect(
+          SyncTransportConfig(
+            spaceId: 'space_0001',
+            memberId: store.myMemberId,
+            deviceId: store.myDeviceId,
+          ),
+        ),
+        isTrue,
+      );
+      expect(
+        methodCalls.map((call) => call.method),
+        contains('startLanDiscoveryAndServer'),
+      );
+      expect(LanAddressGuard.isSafeIdentifier(store.myDeviceId), isFalse);
+    });
+
     test('未连接时物理 0 次通道调用，非法公网 host 或 vault 空间立即拦截', () async {
       final transport = LanRealtimeTransport(channel: channel);
       addTearDown(transport.dispose);

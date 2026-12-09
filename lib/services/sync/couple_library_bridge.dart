@@ -1958,9 +1958,10 @@ class CoupleLibraryBridge {
     required SyncBlobTier tier,
   }) async {
     final cleanPath = assetPath.trim();
+    // Android validates the canonical file against its public-media roots.
     if (cleanPath.isEmpty ||
         cleanPath.startsWith(PhotoImageProviders.syncBlobScheme) ||
-        _isUnsafeText(cleanPath)) {
+        _isVaultPath(cleanPath)) {
       return null;
     }
     if (cleanPath.startsWith('assets/')) {
@@ -6820,6 +6821,11 @@ class CoupleLibraryBridge {
     SyncSecurityGuard.assertSafeText(value, fieldPath: fieldPath);
   }
 
+  // The Android package segment contains the same marker as the backup extension.
+  static final RegExp _androidAppDataPrefix = RegExp(
+    r'^/data/(?:data|user(?:_de)?/[0-9]+)/com\.withyou\.couple_photo_prototype(?=/)',
+  );
+
   static bool _isVaultPath(String rawPath) {
     if (rawPath.isEmpty) return false;
     if (rawPath.contains('\u0000')) return true;
@@ -6848,7 +6854,7 @@ class CoupleLibraryBridge {
     return lower.contains('vault') ||
         lower.contains('.wyvm') ||
         lower.contains('.wyv') ||
-        lower.contains('.withyou') ||
+        lower.replaceFirst(_androidAppDataPrefix, '').contains('.withyou') ||
         lower.contains('vault_staging') ||
         lower.contains('restore_tx') ||
         lower.contains('decoy') ||

@@ -1411,7 +1411,7 @@ class CloudSyncTransport
     final cleanTargetDeviceId = targetDeviceId.trim();
     if (!LanAddressGuard.isSafeIdentifier(cleanSpaceId) ||
         cleanSpaceId != _config!.spaceId ||
-        !LanAddressGuard.isSafeIdentifier(cleanTargetDeviceId)) {
+        !LanAddressGuard.isSafeIdentity(cleanTargetDeviceId)) {
       return false;
     }
     final cleanReason = reason.trim();
@@ -1731,8 +1731,8 @@ class CloudSyncTransport
     }
 
     if (!LanAddressGuard.isSafeIdentifier(config.spaceId) ||
-        !LanAddressGuard.isSafeIdentifier(config.memberId) ||
-        !LanAddressGuard.isSafeIdentifier(config.deviceId)) {
+        !LanAddressGuard.isSafeIdentity(config.memberId) ||
+        !LanAddressGuard.isSafeIdentity(config.deviceId)) {
       _baseUri = null;
       _connected = false;
       _updateDiagnostics(
@@ -3879,7 +3879,7 @@ class CloudSyncTransport
           final memId =
               _cloudNullableTrimmedString(frame['guestMemberId']) ??
               _cloudTrimmedString(frame['memberId'], fallback: 'partner');
-          if (LanAddressGuard.isSafeIdentifier(devId)) {
+          if (LanAddressGuard.isSafeIdentity(devId)) {
             _onlinePeers[devId] = SyncPeerPresence(
               deviceId: devId,
               memberId: memId,
@@ -3904,7 +3904,7 @@ class CloudSyncTransport
             frame['memberId'],
             fallback: 'partner',
           );
-          if (LanAddressGuard.isSafeIdentifier(devId) &&
+          if (LanAddressGuard.isSafeIdentity(devId) &&
               devId != _config!.deviceId) {
             final rawName = _cloudNullableTrimmedString(frame['deviceName']);
             final formFactor = _cloudNullableTrimmedString(frame['formFactor']);
@@ -4084,7 +4084,7 @@ class CloudSyncTransport
             frame['memberId'],
             fallback: 'partner',
           );
-          if (!LanAddressGuard.isSafeIdentifier(devId)) return;
+          if (!LanAddressGuard.isSafeIdentity(devId)) return;
           if (event == 'disconnected') {
             _onlinePeers.remove(devId);
           } else {

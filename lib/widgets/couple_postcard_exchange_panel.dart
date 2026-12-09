@@ -676,6 +676,10 @@ class _CouplePostcardExchangePanelState
         final entries = widget.store.mergeEngine.diaryEntriesForPhoto(
           widget.photoId,
         );
+        final exchangeEntryIds = entries.map((entry) => entry.entryId).toSet();
+        final legacyWhispers = widget.legacyWhispers
+            .where((note) => !exchangeEntryIds.contains(note.noteId))
+            .toList(growable: false);
         final voiceEntries = entries
             .where((e) => e.hasVoiceNote)
             .toList(growable: false);
@@ -837,9 +841,9 @@ class _CouplePostcardExchangePanelState
                 ),
               ),
               const SizedBox(height: 12),
-              if (widget.legacyWhispers.isNotEmpty ||
+              if (legacyWhispers.isNotEmpty ||
                   widget.legacyVoiceNote != null) ...<Widget>[
-                _buildLegacySoloMemorySection(),
+                _buildLegacySoloMemorySection(legacyWhispers),
                 const SizedBox(height: 12),
               ],
               if (entries.isEmpty)
@@ -1129,9 +1133,9 @@ class _CouplePostcardExchangePanelState
     );
   }
 
-  Widget _buildLegacySoloMemorySection() {
+  Widget _buildLegacySoloMemorySection(List<WhisperNote> legacyWhispers) {
     final legacyVoice = widget.legacyVoiceNote;
-    final int totalWhispers = widget.legacyWhispers.length;
+    final int totalWhispers = legacyWhispers.length;
     final bool canCollapse = totalWhispers > _collapsedLegacyWhisperLimit;
     final int visibleCount = (!canCollapse || _legacyExpanded)
         ? totalWhispers
@@ -1180,7 +1184,7 @@ class _CouplePostcardExchangePanelState
               ),
             ],
           ),
-          if (widget.legacyWhispers.isNotEmpty) ...<Widget>[
+          if (legacyWhispers.isNotEmpty) ...<Widget>[
             const SizedBox(height: 8),
             for (var i = 0; i < visibleCount; i++) ...<Widget>[
               if (i > 0) const SizedBox(height: 6),
@@ -1201,7 +1205,7 @@ class _CouplePostcardExchangePanelState
                       children: <Widget>[
                         Expanded(
                           child: Text(
-                            widget.legacyWhispers[i].author,
+                            legacyWhispers[i].author,
                             maxLines: 1,
                             overflow: TextOverflow.ellipsis,
                             style: ThemeTypography.editorialCaptionStyle(
@@ -1211,14 +1215,14 @@ class _CouplePostcardExchangePanelState
                             ),
                           ),
                         ),
-                        if (widget.legacyWhispers[i].timeLabel.isNotEmpty) ...<
+                        if (legacyWhispers[i].timeLabel.isNotEmpty) ...<
                           Widget
                         >[
                           const SizedBox(width: 8),
                           Flexible(
                             flex: 0,
                             child: Text(
-                              widget.legacyWhispers[i].timeLabel,
+                              legacyWhispers[i].timeLabel,
                               maxLines: 1,
                               overflow: TextOverflow.ellipsis,
                               style: ThemeTypography.monoMetaStyle(
@@ -1235,14 +1239,14 @@ class _CouplePostcardExchangePanelState
                       key: ValueKey<String>(
                         'postcard_legacy_whisper_highlight_${widget.photoId}_$i',
                       ),
-                      text: widget.legacyWhispers[i].text,
+                      text: legacyWhispers[i].text,
                       style: ThemeTypography.bodyStyle(
                         color: widget.theme.textPrimary,
                         fontSize: 13,
                         height: 1.4,
                       ),
                       theme: widget.theme,
-                      highlights: widget.legacyWhispers[i].highlights,
+                      highlights: legacyWhispers[i].highlights,
                       interactive: false,
                     ),
                   ],
