@@ -102,87 +102,91 @@ internal object Wye1CryptoStream {
         }
     }
 
+    private fun readHeaderFrom(input: InputStream): Wye1HeaderInfo {
+        val magic = ByteArray(4)
+        readExact(input, magic)
+        if (!magic.contentEquals(MAGIC)) {
+            throw BackupArchiveEngine.BackupException("corrupt_archive", "Invalid WYE1 magic header")
+        }
+        val headerLen = readIntBE(input)
+        if (headerLen < 2 || headerLen > MAX_HEADER_BYTES) {
+            throw BackupArchiveEngine.BackupException("corrupt_archive", "Invalid WYE1 header length")
+        }
+        val headerBytes = ByteArray(headerLen)
+        readExact(input, headerBytes)
+        val headerJson = try {
+            JSONObject(String(headerBytes, StandardCharsets.UTF_8))
+        } catch (_: Exception) {
+            throw BackupArchiveEngine.BackupException("corrupt_archive", "Malformed WYE1 header JSON")
+        }
+
+        val version = headerJson.optInt("version", -1)
+        if (version != FORMAT_VERSION) {
+            throw BackupArchiveEngine.BackupException(
+                ErrorClassifier.CODE_UNSUPPORTED_VERSION,
+                "Unsupported WYE1 container version: $version",
+            )
+        }
+        val chunkSize = headerJson.optInt("chunkSize", 0)
+        if (chunkSize < 1024 || chunkSize > 4 * 1024 * 1024) {
+            throw BackupArchiveEngine.BackupException("corrupt_archive", "Unsupported WYE1 chunkSize: $chunkSize")
+        }
+        val kdf = headerJson.optString("kdf", "")
+        if (kdf != KDF_NAME) {
+            throw BackupArchiveEngine.BackupException(
+                ErrorClassifier.CODE_UNSUPPORTED_VERSION,
+                "Unsupported WYE1 KDF: $kdf",
+            )
+        }
+        val iterations = headerJson.optInt("iterations", 0)
+        if (iterations !in 10_000..2_000_000) {
+            throw BackupArchiveEngine.BackupException("corrupt_archive", "Invalid WYE1 KDF iterations")
+        }
+        val salt = try {
+            base64Decode(headerJson.optString("saltBase64", ""))
+        } catch (_: Exception) {
+            throw BackupArchiveEngine.BackupException("corrupt_archive", "Malformed WYE1 salt")
+        }
+        val baseNonce = try {
+            base64Decode(headerJson.optString("baseNonce12Base64", ""))
+        } catch (_: Exception) {
+            throw BackupArchiveEngine.BackupException("corrupt_archive", "Malformed WYE1 nonce")
+        }
+        if (salt.size != SALT_BYTES || baseNonce.size != NONCE_BYTES) {
+            throw BackupArchiveEngine.BackupException("corrupt_archive", "Invalid WYE1 salt or nonce size")
+        }
+
+        val keyCheckSize = KEY_CHECK_PLAINTEXT.size + GCM_TAG_BYTES
+        val keyCheckCiphertext = ByteArray(keyCheckSize)
+        readExact(input, keyCheckCiphertext)
+
+        val dataStartOffset = 8L + headerLen.toLong() + keyCheckSize.toLong()
+        return Wye1HeaderInfo(
+            version = version,
+            packageType = headerJson.optString("packageType", PACKAGE_TYPE_FULL_BACKUP),
+            chunkSize = chunkSize,
+            kdf = kdf,
+            iterations = iterations,
+            salt = salt,
+            baseNonce = baseNonce,
+            hasVault = jsonOptBoolean(headerJson, "hasVault", false),
+            vaultItemCount = headerJson.optInt("vaultItemCount", 0).coerceAtLeast(0),
+            vaultAlbumCount = headerJson.optInt("vaultAlbumCount", 0).coerceAtLeast(0),
+            trashCount = headerJson.optInt("trashCount", 0).coerceAtLeast(0),
+            schemaVersion = headerJson.optInt("schemaVersion", BackupArchiveEngine.SCHEMA_VERSION),
+            headerBytes = headerBytes,
+            keyCheckCiphertext = keyCheckCiphertext,
+            dataStartOffset = dataStartOffset,
+        )
+    }
+
     fun readHeader(file: File): Wye1HeaderInfo {
         if (!file.isFile || file.length() < 40L) {
             throw BackupArchiveEngine.BackupException("corrupt_archive", "Encrypted backup file is truncated")
         }
         return try {
             BufferedInputStream(FileInputStream(file), 8192).use { input ->
-                val magic = ByteArray(4)
-                readExact(input, magic)
-                if (!magic.contentEquals(MAGIC)) {
-                    throw BackupArchiveEngine.BackupException("corrupt_archive", "Invalid WYE1 magic header")
-                }
-                val headerLen = readIntBE(input)
-                if (headerLen < 2 || headerLen > MAX_HEADER_BYTES) {
-                    throw BackupArchiveEngine.BackupException("corrupt_archive", "Invalid WYE1 header length")
-                }
-                val headerBytes = ByteArray(headerLen)
-                readExact(input, headerBytes)
-                val headerJson = try {
-                    JSONObject(String(headerBytes, StandardCharsets.UTF_8))
-                } catch (_: Exception) {
-                    throw BackupArchiveEngine.BackupException("corrupt_archive", "Malformed WYE1 header JSON")
-                }
-
-                val version = headerJson.optInt("version", -1)
-                if (version != FORMAT_VERSION) {
-                    throw BackupArchiveEngine.BackupException(
-                        ErrorClassifier.CODE_UNSUPPORTED_VERSION,
-                        "Unsupported WYE1 container version: $version",
-                    )
-                }
-                val chunkSize = headerJson.optInt("chunkSize", 0)
-                if (chunkSize < 1024 || chunkSize > 4 * 1024 * 1024) {
-                    throw BackupArchiveEngine.BackupException("corrupt_archive", "Unsupported WYE1 chunkSize: $chunkSize")
-                }
-                val kdf = headerJson.optString("kdf", "")
-                if (kdf != KDF_NAME) {
-                    throw BackupArchiveEngine.BackupException(
-                        ErrorClassifier.CODE_UNSUPPORTED_VERSION,
-                        "Unsupported WYE1 KDF: $kdf",
-                    )
-                }
-                val iterations = headerJson.optInt("iterations", 0)
-                if (iterations !in 10_000..2_000_000) {
-                    throw BackupArchiveEngine.BackupException("corrupt_archive", "Invalid WYE1 KDF iterations")
-                }
-                val salt = try {
-                    base64Decode(headerJson.optString("saltBase64", ""))
-                } catch (_: Exception) {
-                    throw BackupArchiveEngine.BackupException("corrupt_archive", "Malformed WYE1 salt")
-                }
-                val baseNonce = try {
-                    base64Decode(headerJson.optString("baseNonce12Base64", ""))
-                } catch (_: Exception) {
-                    throw BackupArchiveEngine.BackupException("corrupt_archive", "Malformed WYE1 nonce")
-                }
-                if (salt.size != SALT_BYTES || baseNonce.size != NONCE_BYTES) {
-                    throw BackupArchiveEngine.BackupException("corrupt_archive", "Invalid WYE1 salt or nonce size")
-                }
-
-                val keyCheckSize = KEY_CHECK_PLAINTEXT.size + GCM_TAG_BYTES
-                val keyCheckCiphertext = ByteArray(keyCheckSize)
-                readExact(input, keyCheckCiphertext)
-
-                val dataStartOffset = 8L + headerLen.toLong() + keyCheckSize.toLong()
-                Wye1HeaderInfo(
-                    version = version,
-                    packageType = headerJson.optString("packageType", PACKAGE_TYPE_FULL_BACKUP),
-                    chunkSize = chunkSize,
-                    kdf = kdf,
-                    iterations = iterations,
-                    salt = salt,
-                    baseNonce = baseNonce,
-                    hasVault = jsonOptBoolean(headerJson, "hasVault", false),
-                    vaultItemCount = headerJson.optInt("vaultItemCount", 0).coerceAtLeast(0),
-                    vaultAlbumCount = headerJson.optInt("vaultAlbumCount", 0).coerceAtLeast(0),
-                    trashCount = headerJson.optInt("trashCount", 0).coerceAtLeast(0),
-                    schemaVersion = headerJson.optInt("schemaVersion", BackupArchiveEngine.SCHEMA_VERSION),
-                    headerBytes = headerBytes,
-                    keyCheckCiphertext = keyCheckCiphertext,
-                    dataStartOffset = dataStartOffset,
-                )
+                readHeaderFrom(input)
             }
         } catch (error: BackupArchiveEngine.BackupException) {
             throw error
@@ -376,90 +380,33 @@ internal object Wye1CryptoStream {
         if (maxOutputBytes < 0L) {
             throw BackupArchiveEngine.BackupException("insufficient_space", "Insufficient space to decrypt backup")
         }
-        val header = readHeader(encryptedFile)
-        val key = verifyPassphraseFast(header, passphrase)
-
         var succeeded = false
         plainOutputFile.parentFile?.mkdirs()
         try {
-            BufferedInputStream(FileInputStream(encryptedFile), 32 * 1024).use { input ->
-                skipExact(input, header.dataStartOffset)
-                FileOutputStream(plainOutputFile).use { out ->
-                    var chunkIndex = 1
-                    var totalPlainBytes = 0L
-                    var sawFinal = false
-                    val chunkHeader = ByteArray(5)
-
-                    while (!sawFinal) {
-                        readExact(input, chunkHeader)
-                        val plainLen = bytesToIntBE(chunkHeader, 0)
-                        val finalFlag = chunkHeader[4].toInt() and 0xFF
-                        if (plainLen < 0 || plainLen > header.chunkSize) {
-                            throw BackupArchiveEngine.BackupException("corrupt_archive", "Invalid WYE1 chunk length")
-                        }
-                        if (finalFlag != 0 && finalFlag != 1) {
-                            throw BackupArchiveEngine.BackupException("corrupt_archive", "Invalid WYE1 final flag")
-                        }
-                        if (finalFlag == 0 && plainLen == 0) {
-                            throw BackupArchiveEngine.BackupException("corrupt_archive", "Empty non-final WYE1 chunk")
-                        }
-                        if (totalPlainBytes > maxOutputBytes - plainLen.toLong()) {
-                            throw BackupArchiveEngine.BackupException("insufficient_space", "Decrypted backup exceeds available space")
-                        }
-
-                        val cipherBuf = ByteArray(plainLen + GCM_TAG_BYTES)
-                        readExact(input, cipherBuf)
-
-                        val plainBytes = try {
-                            val cipher = Cipher.getInstance("AES/GCM/NoPadding")
-                            val nonce = deriveChunkNonce(header.baseNonce, chunkIndex)
-                            cipher.init(Cipher.DECRYPT_MODE, key, GCMParameterSpec(GCM_TAG_BITS, nonce))
-                            cipher.updateAAD(header.headerBytes)
-                            cipher.updateAAD(buildChunkAadSuffix(chunkIndex, finalFlag))
-                            cipher.doFinal(cipherBuf)
-                        } catch (_: AEADBadTagException) {
-                            throw BackupArchiveEngine.BackupException("corrupt_archive", "WYE1 chunk authentication failed at #$chunkIndex")
-                        } catch (_: GeneralSecurityException) {
-                            throw BackupArchiveEngine.BackupException("corrupt_archive", "WYE1 chunk decryption error at #$chunkIndex")
-                        } finally {
-                            Arrays.fill(cipherBuf, 0.toByte())
-                        }
+            FileInputStream(encryptedFile).use { input ->
+                val (header, decrypted) = openDecryptingInputStream(input, passphrase, maxOutputBytes)
+                decrypted.use {
+                    FileOutputStream(plainOutputFile).use { out ->
+                        val buffer = ByteArray(header.chunkSize)
+                        var total = 0L
                         try {
-                            if (plainBytes.size != plainLen) {
-                                throw BackupArchiveEngine.BackupException("corrupt_archive", "WYE1 decoded chunk length mismatch")
-                            }
-                            if (plainBytes.isNotEmpty()) {
-                                out.write(plainBytes)
-                                totalPlainBytes += plainBytes.size.toLong()
+                            while (true) {
+                                val length = decrypted.read(buffer)
+                                if (length == -1) break
+                                out.write(buffer, 0, length)
+                                total += length
+                                onChunkDecrypted(total)
                             }
                         } finally {
-                            Arrays.fill(plainBytes, 0.toByte())
+                            buffer.fill(0)
                         }
-                        onChunkDecrypted(totalPlainBytes)
-                        if (finalFlag == 1) {
-                            sawFinal = true
-                        } else {
-                            if (chunkIndex == Int.MAX_VALUE) {
-                                throw BackupArchiveEngine.BackupException("corrupt_archive", "WYE1 chunk counter overflow")
-                            }
-                            chunkIndex++
-                        }
-                    }
-
-                    // 严格防御尾部额外字节注入
-                    if (input.read() != -1) {
-                        throw BackupArchiveEngine.BackupException("corrupt_archive", "Unexpected trailing bytes after WYE1 final chunk")
-                    }
-
-                    out.flush()
-                    try {
-                        out.fd.sync()
-                    } catch (_: Exception) {
+                        out.flush()
+                        try { out.fd.sync() } catch (_: Exception) {}
                     }
                 }
+                succeeded = true
+                return header
             }
-            succeeded = true
-            return header
         } catch (error: BackupArchiveEngine.BackupException) {
             throw error
         } catch (_: EOFException) {
@@ -468,10 +415,93 @@ internal object Wye1CryptoStream {
             val code = ErrorClassifier.classify(error, ErrorClassifier.CODE_IO_ERROR)
             throw BackupArchiveEngine.BackupException(code, error.message ?: "Failed to decrypt backup archive")
         } finally {
-            if (!succeeded) {
-                plainOutputFile.delete()
+            if (!succeeded) plainOutputFile.delete()
+        }
+    }
+
+    internal fun openDecryptingInputStream(
+        delegate: InputStream,
+        passphrase: String,
+        maxOutputBytes: Long,
+    ): Pair<Wye1HeaderInfo, InputStream> {
+        val input = BufferedInputStream(delegate, 32 * 1024)
+        val header = readHeaderFrom(input)
+        val key = verifyPassphraseFast(header, passphrase)
+        val stream = object : InputStream() {
+            private var buffer = ByteArray(0)
+            private var offset = 0
+            private var chunkIndex = 1
+            private var totalBytes = 0L
+            private var finalChunk = false
+
+            override fun read(): Int {
+                if (!loadChunk()) return -1
+                return buffer[offset++].toInt() and 0xff
+            }
+
+            override fun read(destination: ByteArray, start: Int, length: Int): Int {
+                require(start >= 0 && length >= 0 && start <= destination.size - length)
+                if (length == 0) return 0
+                if (!loadChunk()) return -1
+                val count = minOf(length, buffer.size - offset)
+                buffer.copyInto(destination, start, offset, offset + count)
+                offset += count
+                return count
+            }
+
+            private fun loadChunk(): Boolean {
+                if (offset < buffer.size) return true
+                buffer.fill(0)
+                if (finalChunk) return false
+
+                val framing = ByteArray(5)
+                readExact(input, framing)
+                val size = bytesToIntBE(framing, 0)
+                val flag = framing[4].toInt() and 0xff
+                if (size !in 0..header.chunkSize || flag !in 0..1 || (flag == 0 && size == 0)) {
+                    throw BackupArchiveEngine.BackupException("corrupt_archive", "Invalid WYE1 chunk framing")
+                }
+                if (flag == 0 && chunkIndex == Int.MAX_VALUE) {
+                    throw BackupArchiveEngine.BackupException("corrupt_archive", "WYE1 chunk counter overflow")
+                }
+                if (totalBytes > maxOutputBytes - size) {
+                    throw BackupArchiveEngine.BackupException("insufficient_space", "Decrypted backup exceeds available space")
+                }
+
+                val encrypted = ByteArray(size + GCM_TAG_BYTES)
+                readExact(input, encrypted)
+                buffer = try {
+                    val cipher = Cipher.getInstance("AES/GCM/NoPadding")
+                    cipher.init(Cipher.DECRYPT_MODE, key, GCMParameterSpec(
+                        GCM_TAG_BITS, deriveChunkNonce(header.baseNonce, chunkIndex),
+                    ))
+                    cipher.updateAAD(header.headerBytes)
+                    cipher.updateAAD(buildChunkAadSuffix(chunkIndex, flag))
+                    cipher.doFinal(encrypted)
+                } catch (_: GeneralSecurityException) {
+                    throw BackupArchiveEngine.BackupException("corrupt_archive", "WYE1 chunk authentication failed")
+                } finally {
+                    encrypted.fill(0)
+                }
+                totalBytes += size
+                offset = 0
+                finalChunk = flag == 1
+                if (finalChunk) {
+                    if (input.read() != -1) {
+                        throw BackupArchiveEngine.BackupException("corrupt_archive", "Unexpected bytes after WYE1 final chunk")
+                    }
+                } else {
+                    chunkIndex++
+                }
+                return buffer.isNotEmpty()
+            }
+
+            override fun close() {
+                buffer.fill(0)
+                input.close()
             }
         }
+        return header to stream
     }
 
     private class ChunkEncryptingOutputStream(

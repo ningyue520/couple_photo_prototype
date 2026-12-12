@@ -2790,10 +2790,10 @@ void main() {
         expect(vaultKt.contains('Arrays.fill(keyBytes, 0.toByte())'), isTrue);
         expect(vaultKt.contains('Arrays.fill(probe, 0.toByte())'), isTrue);
         expect(vaultKt.contains('var pendingPlayResult: MethodChannel.Result?'), isTrue);
-        // WYE1 plainBytes/cipherBuf 归零与 chunkIndex 溢出防护
-        expect(backupKt.contains('Arrays.fill(plainBytes, 0.toByte())'), isTrue);
-        expect(backupKt.contains('Arrays.fill(cipherBuf, 0.toByte())'), isTrue);
-        expect(backupKt.contains('if (chunkIndex == Int.MAX_VALUE)'), isTrue);
+        // The shared WYE1 stream clears both chunk buffers and bounds the nonce counter.
+        expect(backupKt.contains('buffer.fill(0)'), isTrue);
+        expect(backupKt.contains('encrypted.fill(0)'), isTrue);
+        expect(backupKt.contains('flag == 0 && chunkIndex == Int.MAX_VALUE'), isTrue);
       },
     );
   });
