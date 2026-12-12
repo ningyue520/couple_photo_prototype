@@ -1729,6 +1729,20 @@ class SyncPhotoRecord {
 /// 不可变 Append-Only 双人明信片交换日记与语音留声连播条目（带温柔已阅/已听回执与莫兰迪选字高亮）。
 @immutable
 class ExchangeDiaryEntry {
+  static const int maxWidgetNoteLength = 15;
+
+  static List<ExchangeDiaryEntry> parseHistory(Object? raw) {
+    if (raw is! List) return const <ExchangeDiaryEntry>[];
+    final entries = <String, ExchangeDiaryEntry>{};
+    for (final item in raw.whereType<Map<String, dynamic>>()) {
+      final entry = ExchangeDiaryEntry.fromJson(item);
+      if (entry.photoId.isNotEmpty && entry.entryId.isNotEmpty) {
+        entries[entry.entryId] = entry;
+      }
+    }
+    return List<ExchangeDiaryEntry>.unmodifiable(entries.values);
+  }
+
   const ExchangeDiaryEntry({
     required this.entryId,
     required this.photoId,
@@ -1736,6 +1750,7 @@ class ExchangeDiaryEntry {
     required this.createdAtMs,
     this.authorDeviceId = '',
     this.text = '',
+    this.widgetDelivery = false,
     this.voiceBlobHash = '',
     this.voiceCipherSha256 = '',
     this.voiceDurationMs = 0,
@@ -1753,6 +1768,7 @@ class ExchangeDiaryEntry {
   final String authorDeviceId;
   final int createdAtMs;
   final String text;
+  final bool widgetDelivery;
   final String voiceBlobHash;
 
   /// Cloud CAS 模式下加密语音密文 SHA-256（兼容老数据默认空串）。
@@ -1795,6 +1811,7 @@ class ExchangeDiaryEntry {
       authorDeviceId: authorDeviceId,
       createdAtMs: createdAtMs,
       text: text,
+      widgetDelivery: widgetDelivery,
       voiceBlobHash: voiceBlobHash,
       voiceCipherSha256: voiceCipherSha256 ?? this.voiceCipherSha256,
       voiceDurationMs: voiceDurationMs,
@@ -1829,6 +1846,7 @@ class ExchangeDiaryEntry {
       'authorDeviceId': authorDeviceId,
       'createdAtMs': createdAtMs,
       'text': text,
+      if (widgetDelivery) 'widgetDelivery': true,
       'voiceBlobHash': voiceBlobHash,
       if (voiceCipherSha256.trim().isNotEmpty)
         'voiceCipherSha256': voiceCipherSha256.trim().toLowerCase(),
@@ -1865,6 +1883,11 @@ class ExchangeDiaryEntry {
       authorDeviceId: _parseString(json['authorDeviceId']).trim(),
       createdAtMs: _parseNonNegativeInt(json['createdAtMs']),
       text: parsedText,
+      widgetDelivery: json['widgetDelivery'] == true &&
+          parsedText == SyncTextSanitizer.sanitizeSingleLine(
+            parsedText,
+            maxGraphemes: maxWidgetNoteLength,
+          ),
       voiceBlobHash: _parseString(json['voiceBlobHash']).trim(),
       voiceCipherSha256: _parseString(
         json['voiceCipherSha256'],
@@ -1894,6 +1917,7 @@ class ExchangeDiaryEntry {
             other.authorDeviceId == authorDeviceId &&
             other.createdAtMs == createdAtMs &&
             other.text == text &&
+            other.widgetDelivery == widgetDelivery &&
             other.voiceBlobHash == voiceBlobHash &&
             other.voiceCipherSha256 == voiceCipherSha256 &&
             other.voiceDurationMs == voiceDurationMs &&
@@ -1913,6 +1937,7 @@ class ExchangeDiaryEntry {
     authorDeviceId,
     createdAtMs,
     text,
+    widgetDelivery,
     voiceBlobHash,
     voiceCipherSha256,
     voiceDurationMs,

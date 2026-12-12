@@ -3,6 +3,7 @@ import 'dart:convert';
 import 'package:flutter/foundation.dart';
 
 import 'album_model.dart';
+import 'couple_space_model.dart';
 
 /// 隐私暗室解锁模式。
 enum VaultMode {
@@ -437,6 +438,7 @@ class VaultPhotoItem {
     this.takenDate = '',
     this.isHearted = false,
     this.whispers = const <WhisperNote>[],
+    this.archivedExchangeDiary = const <ExchangeDiaryEntry>[],
     this.width = 0,
     this.height = 0,
     this.isLivePhoto = false,
@@ -479,6 +481,7 @@ class VaultPhotoItem {
   final String takenDate;
   final bool isHearted;
   final List<WhisperNote> whispers;
+  final List<ExchangeDiaryEntry> archivedExchangeDiary;
   final int width;
   final int height;
   final bool isLivePhoto;
@@ -592,6 +595,7 @@ class VaultPhotoItem {
       whispers: whispers != null
           ? List<WhisperNote>.unmodifiable(whispers)
           : this.whispers,
+      archivedExchangeDiary: archivedExchangeDiary,
       width: width ?? this.width,
       height: height ?? this.height,
       isLivePhoto: isLivePhoto ?? this.isLivePhoto,
@@ -638,6 +642,8 @@ class VaultPhotoItem {
     'takenDate': takenDate,
     'isHearted': isHearted,
     'whispers': whispers.map((w) => w.toJson()).toList(growable: false),
+    if (archivedExchangeDiary.isNotEmpty)
+      'archivedExchangeDiary': archivedExchangeDiary.map((entry) => entry.toJson()).toList(growable: false),
     'width': width,
     'height': height,
     'isLivePhoto': isLivePhoto,
@@ -689,6 +695,7 @@ class VaultPhotoItem {
       takenDate: (json['takenDate'] as String?) ?? '',
       isHearted: isHearted,
       whispers: List<WhisperNote>.unmodifiable(whispers),
+      archivedExchangeDiary: ExchangeDiaryEntry.parseHistory(json['archivedExchangeDiary']),
       width: _nonNegativeInt(json['width']) ?? 0,
       height: _nonNegativeInt(json['height']) ?? 0,
       isLivePhoto: json['isLivePhoto'] == true,
@@ -738,6 +745,7 @@ class VaultPhotoItem {
         other.takenDate == takenDate &&
         other.isHearted == isHearted &&
         _whisperListEquals(other.whispers, whispers) &&
+        listEquals(other.archivedExchangeDiary, archivedExchangeDiary) &&
         other.width == width &&
         other.height == height &&
         other.isLivePhoto == isLivePhoto &&
@@ -761,6 +769,7 @@ class VaultPhotoItem {
     takenDate,
     isHearted,
     whispers.length,
+    Object.hashAll(archivedExchangeDiary),
     width,
     height,
     isLivePhoto,
