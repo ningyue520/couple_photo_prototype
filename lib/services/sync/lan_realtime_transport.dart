@@ -9,6 +9,7 @@ import 'package:flutter/services.dart';
 import '../../models/couple_space_model.dart';
 import '../../utils/sync_worker_isolate.dart';
 import 'couple_sync_protocol.dart';
+import 'lan_persistent_resume_store.dart';
 
 String _lanTrimmedString(Object? raw, {String fallback = ''}) {
   if (raw is String) {
@@ -1131,6 +1132,7 @@ class LanRealtimeTransport
     this.chunkSizeBytes = 64 * 1024,
     this.listenNativeEventChannel = false,
     bool? autoConnectDiscoveredPeers,
+    this.persistentResume = false,
     this.verifyBlobHashAsCipherSha256 = false,
     this.unbindFrameFlushDelay = const Duration(milliseconds: 220),
     this.stopLanServiceTimeout = const Duration(milliseconds: 2500),
@@ -1183,6 +1185,7 @@ class LanRealtimeTransport
       coViewDecryptor: coViewDecryptor,
       unbindProofVerifier: unbindProofVerifier,
       onAuthDiagnostic: onAuthDiagnostic,
+      persistentResume: LanPersistentResumeStore.enabled,
       listenNativeEventChannel: true,
       autoConnectDiscoveredPeers: true,
       verifyBlobHashAsCipherSha256: verifyBlobHashAsCipherSha256,
@@ -1220,6 +1223,14 @@ class LanRealtimeTransport
     int totalBytes,
     int resumedFromBytes,
   )? onBlobUploadProgress;
+  final bool persistentResume;
+  late final _disk = LanPersistentResumeStore(_channel);
+  Future<void> _stagingTail = Future<void>.value();
+  final _resumeOffsets = <String, int>{};
+  final _retried = <String>{};
+  ({String scope, Uint8List bytes})? _lastServedOriginal;
+  void Function(String, SyncBlobTier, int, int, int)? onBlobDownloadProgress;
+
   final String serviceType;
   final int chunkSizeBytes;
   final bool listenNativeEventChannel;
@@ -3142,6 +3153,9 @@ class LanRealtimeTransport
     _clockSkewBlockedPeerIds.clear();
     _peerReconnectAttempts.clear();
     _peerNextConnectAllowedAtMs.clear();
+    _lastServedOriginal = null;
+    _resumeOffsets.clear();
+    _retried.clear();
     _resumableBlobUploads.clear();
     _clearAllConnectedPeers();
     _completeAllPendingBlobDownloads();
@@ -3661,19 +3675,22 @@ class LanRealtimeTransport
     final prevResume = _resumableBlobUploads.remove(resumeKey);
     var startPartIndex = 0;
     var resumedFromBytes = 0;
-    if (prevResume != null &&
-        targetPeerId != null &&
+    final disk = persistentResume && tier != SyncBlobTier.voiceNote && LanAddressGuard.isValidBlobHash(blobHash);
+    final compatible = prevResume != null &&
         prevResume.peerId == targetPeerId &&
         prevResume.cipherSha256 == cipherSha256 &&
         prevResume.totalParts == totalParts &&
-        prevResume.safeChunkLen == safeChunkLen) {
+        prevResume.safeChunkLen == safeChunkLen;
+    if (targetPeerId != null && (compatible || disk)) {
+      if (compatible) transferId = prevResume.transferId;
       startPartIndex = await _requestBlobResumePart(
-        targetPeerId,
-        prevResume.transferId,
-        cipherSha256,
+        targetPeerId, transferId, cipherSha256,
+        ifDisk: disk ? {
+          'blobHash': blobHash, 'tier': tier.storageValue, 'chunkBytes': safeChunkLen,
+          'totalParts': totalParts, 'totalBytes': totalBytes,
+        } : const {},
       );
       if (startPartIndex > 0 && startPartIndex <= totalParts) {
-        transferId = prevResume.transferId;
         resumedFromBytes = min(startPartIndex * safeChunkLen, totalBytes);
       } else {
         startPartIndex = 0;
@@ -3702,7 +3719,8 @@ class LanRealtimeTransport
             'blobHash': blobHash,
             'tier': tier.storageValue,
             'partIndex': partIndex,
-            'totalParts': totalParts,
+            if (disk) 'chunkBytes': safeChunkLen,
+          'totalParts': totalParts,
             'totalBytes': totalBytes,
             'cipherSha256': cipherSha256,
             'chunkB64': base64Encode(slice),
@@ -3805,6 +3823,7 @@ class LanRealtimeTransport
           'transferId': transferId,
           'blobHash': blobHash,
           'tier': tier.storageValue,
+          if (disk) 'chunkBytes': safeChunkLen,
           'totalParts': totalParts,
           'totalBytes': totalBytes,
           'cipherSha256': cipherSha256,
@@ -3887,11 +3906,12 @@ class LanRealtimeTransport
     );
   }
 
-  Future<int> _requestBlobResumePart(String peerId, String transferId, String cipherSha) async {
+  Future<int> _requestBlobResumePart(String peerId, String transferId, String cipherSha, {required Map<String,Object?> ifDisk}) async {
     final response = Completer<int>();
     _resumeReplies[transferId] = (peerId: peerId, response: response);
     try {
       await _sendBlobResumeFrame(peerId, 'blob_resume_query', transferId, <String, Object?>{
+        ...ifDisk,
         'cipherSha256': cipherSha,
       });
       return await response.future.timeout(const Duration(milliseconds: 900), onTimeout: () => 0);
@@ -3921,6 +3941,71 @@ class LanRealtimeTransport
         ...body,
       }))),
     });
+  }
+
+  void _stageFrame(String peer, String kind, Map<Object?, Object?> frame) {
+    final cfg = _config;
+    final id = _lanTrimmedString(frame['transferId']);
+    if (cfg == null || frame['spaceId'] != cfg.spaceId ||
+        !_connectedPeerIds.contains(peer) || !LanAddressGuard.isSafeIdentifier(id)) return;
+    final query = kind == 'blob_resume_query';
+    final finish = kind == 'blob_chunk_end';
+    final hash = _lanTrimmedString(frame['blobHash']);
+    final tier = SyncBlobTier.fromStorage(_lanNullableTrimmedString(frame['tier']));
+    final key = '${tier.storageValue}:$hash';
+    bool current() => !_disposed && identical(cfg, _config);
+    _stagingTail = _stagingTail.then((_) async {
+      if (!current()) return;
+      var next = 0;
+      try {
+        final result = await _disk.process(peer, frame, append: !query && !finish, finish: finish);
+        if (!current()) return;
+        final total = frame['totalBytes'] as int;
+        final width = frame['chunkBytes'] as int;
+        if (query) {
+          next = (result.bytes + width - 1) ~/ width;
+          if (_resumeOffsets.length >= 64) _resumeOffsets.remove(_resumeOffsets.keys.first);
+          _resumeOffsets[id] = result.bytes;
+        } else if (finish) {
+          _resumeOffsets.remove(id);
+          final data = result.data;
+          if (data == null || data.length != total ||
+              (verifyBlobHashAsCipherSha256 && frame['cipherSha256'] != hash)) {
+            throw const FormatException('Incomplete staged blob');
+          }
+          _deliverVerifiedInboundBlob(blobHash: hash, tier: tier, rawBytes: data);
+        } else {
+          _lastBlobChunkActivityAtMsByCacheKey[key] = _nowMsProvider();
+          if (frame['partIndex'] == 0) _resumeOffsets.remove(id);
+          onBlobDownloadProgress?.call(hash, tier, result.bytes, total, _resumeOffsets[id] ?? 0);
+        }
+      } catch (_) {
+        if (finish && current() && LanAddressGuard.isValidBlobHash(hash)) {
+          await retryInvalidStagedBlob(hash, tier, peer: peer);
+        }
+      }
+      if (query && current()) {
+        await _sendBlobResumeFrame(peer, 'blob_resume_reply', id, {'nextPart': next});
+      }
+    }).catchError((Object _) {
+      // A disconnected peer must not poison the serial append chain.
+    });
+  }
+
+  Future<void> retryInvalidStagedBlob(String hash, SyncBlobTier tier, {String? peer}) async {
+    final target = peer ?? _singleConnectedPeerIdOrNull;
+    if (!persistentResume || target == null || _disposed || tier == SyncBlobTier.voiceNote) return;
+    final key = '${tier.storageValue}:$hash';
+    if (_retried.length >= 64) _retried.remove(_retried.first);
+    if (!_retried.add(key)) return;
+    _receivedBlobCacheBytes -= _receivedBlobCache.remove(key)?.length ?? 0;
+    try {
+      await _sendBlobResumeFrame(target, 'blob_get', 'retry_${++_blobTransferSeq}', {
+        'blobHash': hash, 'tier': tier.storageValue, 'fresh': true,
+      });
+    } on PlatformException {
+      // The queue retains its explicit retry action after disconnect.
+    }
   }
 
   Future<void> _answerBlobResumeQuery(String peerId, String transferId, String cipherSha) async {
@@ -4941,6 +5026,11 @@ class LanRealtimeTransport
         );
         return;
       }
+      if (persistentResume && sourcePeerId != null && decoded['chunkBytes'] != null &&
+          (kind == 'blob_chunk_part' || kind == 'blob_chunk_end' || kind == 'blob_resume_query')) {
+        _stageFrame(sourcePeerId, kind, decoded);
+        return;
+      }
       if (kind == 'blob_chunk_part') {
         _ingestInboundBlobChunkPart(decoded, sourcePeerId);
         return;
@@ -4986,6 +5076,7 @@ class LanRealtimeTransport
               hash,
               tier,
               targetPeerId: sourcePeerId,
+              fresh: decoded['fresh'] == true,
             ),
           );
         }
@@ -5510,12 +5601,20 @@ class LanRealtimeTransport
     String blobHash,
     SyncBlobTier tier, {
     String? targetPeerId,
+    bool fresh = false,
   }) async {
     if (_disposed || _config == null) return;
     final resolver = onResolveLocalEncryptedBlob;
     Uint8List? encrypted;
     if (resolver != null) {
+      final scope = jsonEncode([_config!.spaceId, targetPeerId, blobHash]);
       encrypted = await resolver(blobHash, tier);
+      if (persistentResume && tier == SyncBlobTier.original) {
+        // Always reauthorize the source. A new AEAD nonce would invalidate every saved part.
+        if (encrypted == null || _config == null || _disposed) return;
+        if (!fresh && _lastServedOriginal?.scope == scope) encrypted = _lastServedOriginal!.bytes;
+        _lastServedOriginal = encrypted.length > maxSingleFrameBlobBytes ? (scope: scope, bytes: encrypted) : null;
+      }
     }
     encrypted ??= _getReceivedBlobCache('${tier.storageValue}:$blobHash');
     if (encrypted == null ||
@@ -6141,6 +6240,9 @@ class LanRealtimeTransport
     _expectedPairingAckGuard = null;
     _lastUnverifiedUnbindSignal = null;
     onBlobUploadProgress = null;
+    _lastServedOriginal = null;
+    _resumeOffsets.clear();
+    _retried.clear();
     _resumableBlobUploads.clear();
     _disposed = true;
     await _stateController.close();

@@ -118,7 +118,16 @@ extension CoupleLibraryBridgePart02 on CoupleLibraryBridge {
         }
       }
     }
-    if (plain == null || plain.isEmpty) return;
+    Future<void> retryInvalid() async {
+      final transport = coupleSpaceStore.activeTransport;
+      if (!_disposed && transport is LanRealtimeTransport && packet.spaceId == coupleSpaceStore.space.spaceId) {
+        await transport.retryInvalidStagedBlob(cleanHash, packet.tier);
+      }
+    }
+    if (plain == null || plain.isEmpty) {
+      await retryInvalid();
+      return;
+    }
 
     if (packet.tier == SyncBlobTier.voiceNote) {
       if (mappedVoiceFileName != null &&
@@ -135,6 +144,7 @@ extension CoupleLibraryBridgePart02 on CoupleLibraryBridge {
     final contentSha256 = SyncCryptoHelper.sha256BytesHex(plain);
     if (packet.tier == SyncBlobTier.original &&
         contentSha256 != normalizedBlobHash) {
+      await retryInvalid();
       return;
     }
     try {

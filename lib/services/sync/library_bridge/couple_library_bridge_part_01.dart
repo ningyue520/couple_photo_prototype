@@ -951,6 +951,7 @@ extension CoupleLibraryBridgePart01 on CoupleLibraryBridge {
     final active = coupleSpaceStore.activeTransport;
     if (!identical(active, _attachedTransportRef)) {
       if (_attachedTransportRef is LanRealtimeTransport) {
+        (_attachedTransportRef as LanRealtimeTransport).onBlobDownloadProgress = null;
         (_attachedTransportRef as LanRealtimeTransport).onBlobUploadProgress =
             null;
       }
@@ -963,6 +964,7 @@ extension CoupleLibraryBridgePart01 on CoupleLibraryBridge {
       _uploadedVoiceBlobKeys.clear();
       if (active is LanRealtimeTransport) {
         active.onResolveLocalEncryptedBlob = _resolveLocalEncryptedBlobForPeer;
+        active.onBlobDownloadProgress = _handleTransportBlobDownloadProgress;
         active.onBlobUploadProgress = _handleTransportBlobUploadProgress;
         _lanBlobSub = active.inboundBlobs.listen((packet) {
           unawaited(_persistInboundEncryptedBlob(packet));

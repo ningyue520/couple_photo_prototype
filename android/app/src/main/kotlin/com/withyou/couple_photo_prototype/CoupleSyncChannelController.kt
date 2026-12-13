@@ -330,6 +330,14 @@ class CoupleSyncChannelController(
     internal fun markDisposedFlag(): Boolean = disposed.compareAndSet(false, true)
     internal fun isLanInitialized(): Boolean = lanInitialized.get()
     internal fun requireLanController(): LanSyncServerController = lanController
+    internal val stagingPool by lazy {
+        SyncStagingPool(java.io.File(appContext.cacheDir, CoupleSyncChannelSpec.SYNC_ENCRYPTED_STAGING_DIR_NAME))
+    }
+
+    init {
+        ioExecutor.execute { runCatching { stagingPool.prune() } }
+    }
+
     internal fun ioExecutorRef(): ExecutorService = ioExecutor
     internal fun lanControlExecutorRef(): ExecutorService = lanControlExecutor
 
@@ -525,6 +533,8 @@ class CoupleSyncChannelController(
             "saveCoupleSpaceSnapshot" -> runAsync(snapshotExecutor, result) { handleSaveCoupleSpaceSnapshot(call) }
             "loadCoupleSpaceSnapshot" -> runAsync(snapshotExecutor, result) { handleLoadCoupleSpaceSnapshot() }
             "clearCoupleSpaceSnapshot" -> runAsync(snapshotExecutor, result) { handleClearCoupleSpaceSnapshot() }
+            "appendSyncStagingChunk", "querySyncStagingContiguousBytes", "pruneExpiredSyncStaging" ->
+                runAsync(ioExecutor, result) { handleSyncStaging(call) }
             "writeSyncBlob" -> runAsync(ioExecutor, result) { handleWriteSyncBlob(call) }
             "readSyncBlob" -> runAsync(ioExecutor, result) { handleReadSyncBlob(call) }
             "resolveSyncBlobPath" -> runAsync(ioExecutor, result) { handleResolveSyncBlobPath(call) }

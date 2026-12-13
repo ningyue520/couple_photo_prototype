@@ -338,7 +338,7 @@ class _SyncTransferQueueBodyState extends State<_SyncTransferQueueBody> {
         ? '${SyncTransferQueueTracker.formatBytes(item.transferredBytes)} / ${SyncTransferQueueTracker.formatBytes(item.totalBytes)}'
         : (isCompleted ? '已完成' : '准备中');
     final resumeBadge = item.isResumed
-        ? ' · 断点续传(已续 ${SyncTransferQueueTracker.formatBytes(item.resumedFromBytes)})'
+        ? ' · 断点续传 · ${item.resumeLabel}'
         : '';
 
     return OpticalSurfaceCard(

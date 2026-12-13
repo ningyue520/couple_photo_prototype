@@ -1126,3 +1126,17 @@ internal fun CoupleSyncChannelController.writeBytesAtomically(
         }
     }
 }
+
+internal fun CoupleSyncChannelController.handleSyncStaging(call: MethodCall): Any = withGateShared {
+    if (call.method == "pruneExpiredSyncStaging") return@withGateShared stagingPool.prune()
+    val append = call.method == "appendSyncStagingChunk"
+    stagingPool.process(
+        key = requireNotNull(call.argument<String>("key")),
+        total = requireNotNull(call.argument<Int>("totalBytes")),
+        width = requireNotNull(call.argument<Int>("chunkBytes")),
+        cipher = requireNotNull(call.argument<String>("cipherSha256")),
+        index = if (append) requireNotNull(call.argument<Int>("partIndex")) else null,
+        chunk = if (append) requireNotNull(call.argument<ByteArray>("data")) else null,
+        finish = !append && call.argument<Boolean>("finish") == true,
+    )
+}

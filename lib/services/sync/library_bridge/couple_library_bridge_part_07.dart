@@ -100,6 +100,7 @@ extension CoupleLibraryBridgePart07 on CoupleLibraryBridge {
     if (_attachedTransportRef is LanRealtimeTransport) {
       final lan = _attachedTransportRef as LanRealtimeTransport;
       lan.onResolveLocalEncryptedBlob = null;
+      lan.onBlobDownloadProgress = null;
       lan.onBlobUploadProgress = null;
     }
     _attachedTransportRef = null;

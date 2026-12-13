@@ -22,6 +22,8 @@ object CoupleSyncChannelSpec {
     const val COUPLE_SPACE_SNAPSHOT_FILE_NAME = "couple_space_state.json"
     const val MAX_COUPLE_SPACE_SNAPSHOT_BYTES = 8 * 1024 * 1024
     const val SYNC_BLOBS_DIR_NAME = "sync_blobs"
+    const val STAGING_BUDGET = 128L * 1024 * 1024
+    const val STAGING_TTL_MS = 24L * 60 * 60 * 1000
     const val SYNC_ENCRYPTED_STAGING_DIR_NAME = "sync_staging"
     const val MAX_SYNC_BLOB_BYTES = 32 * 1024 * 1024
     const val MAX_ENCRYPTED_SYNC_BLOB_FILE_BYTES = MAX_SYNC_BLOB_BYTES.toLong() + (2L * 1024L * 1024L)

@@ -53,6 +53,16 @@ extension CoupleLibraryBridgePart08 on CoupleLibraryBridge {
     _activeTransferKeyByBlob.remove('$cleanHash|${tier.storageValue}');
   }
 
+  void _handleTransportBlobDownloadProgress(
+    String hash, SyncBlobTier tier, int transferred, int total, int resumed,
+  ) {
+    if (_disposed) return;
+    _transferQueueTracker.updateByteProgress(
+      itemKey: 'dl:$hash|${tier.storageValue}',
+      transferredBytes: transferred, totalBytes: total, resumedFromBytes: resumed,
+    );
+  }
+
   void _handleTransportBlobUploadProgress(
     String blobHash,
     SyncBlobTier tier,

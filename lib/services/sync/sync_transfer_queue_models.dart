@@ -45,6 +45,8 @@ class SyncTransferQueueItem {
   final int updatedAtMs;
 
   bool get isResumed => resumedFromBytes > 0;
+  String get resumeLabel =>
+      '已跨会话续传 ${(resumedFromBytes / 1048576).toStringAsFixed(1)} MB / ${(totalBytes / 1048576).toStringAsFixed(1)} MB';
 
   double get progressRatio {
     if (status == SyncTransferItemStatus.completed) return 1.0;
