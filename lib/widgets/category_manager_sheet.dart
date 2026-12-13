@@ -144,15 +144,8 @@ class _CategoryManagerSheetBodyState extends State<_CategoryManagerSheetBody> {
     try {
       final confirmed = await showDialog<bool>(
         context: context,
-        builder: (dCtx) => AlertDialog(
-          backgroundColor: theme.paperFrameBg,
-          shape: RoundedRectangleBorder(
-            borderRadius: BorderRadius.circular(theme.cardRadius),
-            side: BorderSide(
-              color: theme.cardBorderColor,
-              width: theme.pack.cardBorderWidth,
-            ),
-          ),
+        builder: (dCtx) => GalleryActionDialog(
+          theme: theme,
           title: Text(
             '删除「$category」？',
             style: ThemeTypography.sectionHeadingStyle(
@@ -167,22 +160,20 @@ class _CategoryManagerSheetBodyState extends State<_CategoryManagerSheetBody> {
               fontSize: 13.5,
             ),
           ),
-          actions: <Widget>[
-            TextButton(
-              onPressed: () {
-                if (ModalRoute.of(dCtx)?.isCurrent != true) return;
-                Navigator.of(dCtx).pop(false);
-              },
-              child: Text('取消', style: TextStyle(color: theme.textSecondary)),
-            ),
-            TextButton(
-              onPressed: () {
-                if (ModalRoute.of(dCtx)?.isCurrent != true) return;
-                Navigator.of(dCtx).pop(true);
-              },
-              child: Text('确认删除', style: TextStyle(color: theme.dangerColor)),
-            ),
-          ],
+          actions: GalleryModalActionRow(
+            theme: theme,
+            destructive: true,
+            secondaryLabel: '取消',
+            primaryLabel: '确认删除',
+            onSecondary: () {
+              if (ModalRoute.of(dCtx)?.isCurrent != true) return;
+              Navigator.of(dCtx).pop(false);
+            },
+            onPrimary: () {
+              if (ModalRoute.of(dCtx)?.isCurrent != true) return;
+              Navigator.of(dCtx).pop(true);
+            },
+          ),
         ),
       );
       if (confirmed == true && mounted) {

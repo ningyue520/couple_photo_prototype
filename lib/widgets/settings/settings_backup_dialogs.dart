@@ -39,31 +39,29 @@ class _LanMigrationCodeDialogState extends State<_LanMigrationCodeDialog> {
           'failure:migration_missing_voice' => BackupArchiveService.describeError('migration_missing_voice'),
           _ => '未收到新手机的完成确认，请检查新机结果。',
         };
-        return AlertDialog(
+        return GalleryActionDialog(
           title: const Text('面对面换机'),
-          content: SingleChildScrollView(
-            child: Column(
-              mainAxisSize: MainAxisSize.min,
-              children: <Widget>[
-                if (waiting)
-                  StandardQrCodeView(
-                    data: widget.invitation,
-                    size: 192,
-                    borderColor: widget.theme.cardBorderColor,
-                    semanticsLabel: '一次性换机码',
-                  ),
-                if (sending) const LinearProgressIndicator(),
-                const SizedBox(height: 12),
-                Text(message),
-              ],
-            ),
+          theme: widget.theme,
+          content: Column(
+            mainAxisSize: MainAxisSize.min,
+            children: <Widget>[
+              if (waiting)
+                StandardQrCodeView(
+                  data: widget.invitation,
+                  size: 192,
+                  borderColor: widget.theme.cardBorderColor,
+                  semanticsLabel: '一次性换机码',
+                ),
+              if (sending) const LinearProgressIndicator(),
+              const SizedBox(height: 12),
+              Text(message),
+            ],
           ),
-          actions: <Widget>[
-            TextButton(
-              onPressed: () => Navigator.pop(context),
-              child: Text(waiting || sending ? '取消' : '完成'),
-            ),
-          ],
+          actions: GalleryModalActionRow(
+            theme: widget.theme,
+            primaryLabel: waiting || sending ? '取消' : '完成',
+            onPrimary: () => Navigator.pop(context),
+          ),
         );
       },
     );
@@ -146,19 +144,10 @@ class _BackupExportDialogState extends State<_BackupExportDialog> {
   Widget build(BuildContext context) {
     final theme = widget.theme;
     final needPassphrase = _encrypt || _includeVault;
-    return AlertDialog(
+    return GalleryActionDialog(
       key: const Key('backup_export_passphrase_dialog'),
-      scrollable: true,
+      theme: theme,
       insetPadding: _adaptiveSettingsDialogInsetPadding(context),
-      actionsPadding: const EdgeInsets.fromLTRB(16, 0, 16, 14),
-      backgroundColor: theme.paperFrameBg,
-      shape: RoundedRectangleBorder(
-        borderRadius: BorderRadius.circular(22),
-        side: BorderSide(
-          color: theme.cardBorderColor,
-          width: theme.cardBorderWidth,
-        ),
-      ),
       title: Text(
         '导出整库备份',
         style: ThemeTypography.titleStyle(
@@ -359,19 +348,17 @@ class _BackupExportDialogState extends State<_BackupExportDialog> {
           ],
         ],
       ),
-      actions: <Widget>[
-        GalleryModalActionRow(
-          theme: theme,
-          secondaryLabel: '取消',
-          onSecondary: () {
-            if (ModalRoute.of(context)?.isCurrent != true) return;
-            Navigator.of(context).pop(null);
-          },
-          primaryKey: const Key('backup_export_passphrase_confirm_btn'),
-          primaryLabel: needPassphrase ? '加密导出' : '开始导出',
-          onPrimary: _handleConfirm,
-        ),
-      ],
+      actions: GalleryModalActionRow(
+        theme: theme,
+        secondaryLabel: '取消',
+        onSecondary: () {
+          if (ModalRoute.of(context)?.isCurrent != true) return;
+          Navigator.of(context).pop(null);
+        },
+        primaryKey: const Key('backup_export_passphrase_confirm_btn'),
+        primaryLabel: needPassphrase ? '加密导出' : '开始导出',
+        onPrimary: _handleConfirm,
+      ),
     );
   }
 }
@@ -460,19 +447,10 @@ class _UnlockBackupPassphraseDialogState
     final theme = widget.theme;
     return PopScope(
       canPop: !_verifying,
-      child: AlertDialog(
+      child: GalleryActionDialog(
         key: const Key('backup_unlock_passphrase_dialog'),
-        scrollable: true,
+        theme: theme,
         insetPadding: _adaptiveSettingsDialogInsetPadding(context),
-        actionsPadding: const EdgeInsets.fromLTRB(16, 0, 16, 14),
-        backgroundColor: theme.paperFrameBg,
-        shape: RoundedRectangleBorder(
-          borderRadius: BorderRadius.circular(22),
-          side: BorderSide(
-            color: theme.cardBorderColor,
-            width: theme.cardBorderWidth,
-          ),
-        ),
         title: Text(
           '输入备份密码',
           style: ThemeTypography.titleStyle(
@@ -537,21 +515,19 @@ class _UnlockBackupPassphraseDialogState
             ],
           ],
         ),
-        actions: <Widget>[
-          GalleryModalActionRow(
-            theme: theme,
-            secondaryLabel: '取消',
-            onSecondary: _verifying
-                ? null
-                : () {
-                    if (ModalRoute.of(context)?.isCurrent != true) return;
-                    Navigator.of(context).pop(null);
-                  },
-            primaryKey: const Key('backup_unlock_submit_btn'),
-            primaryLabel: _verifying ? '校验中…' : '解锁预览',
-            onPrimary: _verifying ? null : () => unawaited(_submit()),
-          ),
-        ],
+        actions: GalleryModalActionRow(
+          theme: theme,
+          secondaryLabel: '取消',
+          onSecondary: _verifying
+              ? null
+              : () {
+                  if (ModalRoute.of(context)?.isCurrent != true) return;
+                  Navigator.of(context).pop(null);
+                },
+          primaryKey: const Key('backup_unlock_submit_btn'),
+          primaryLabel: _verifying ? '校验中…' : '解锁预览',
+          onPrimary: _verifying ? null : () => unawaited(_submit()),
+        ),
       ),
     );
   }

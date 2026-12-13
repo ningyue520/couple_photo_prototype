@@ -595,13 +595,19 @@ class _GallerySettingsSheetContentState
     }
     final confirmed = await showDialog<bool>(
       context: context,
-      builder: (dialogContext) => AlertDialog(
+      builder: (dialogContext) => GalleryActionDialog(
         title: const Text('接收旧手机图库？'),
-        content: const Text('校验通过后，旧机的图库和暗室将替换新机数据。交换日记与历史留声可在照片背面查看和连播。双人绑定需要在新机重新建立，暗室仍使用旧机密码。'),
-        actions: <Widget>[
-          TextButton(onPressed: () => Navigator.pop(dialogContext, false), child: const Text('取消')),
-          FilledButton(onPressed: () => Navigator.pop(dialogContext, true), child: const Text('开始接收')),
-        ],
+        content: const Text(
+          '校验通过后，旧机的图库和暗室将替换新机数据。交换日记与历史留声可在照片背面查看和连播。双人绑定需要在新机重新建立，暗室仍使用旧机密码。',
+        ),
+        theme: _liveTheme,
+        actions: GalleryModalActionRow(
+          theme: _liveTheme,
+          primaryLabel: '开始接收',
+          secondaryLabel: '取消',
+          onPrimary: () => Navigator.pop(dialogContext, true),
+          onSecondary: () => Navigator.pop(dialogContext, false),
+        ),
       ),
     );
     if (!mounted || confirmed != true) return;
@@ -1168,18 +1174,10 @@ class _GallerySettingsSheetContentState
                 currentReport.thumbCacheBytes + currentReport.thumbPyramidBytes;
             return PopScope(
               canPop: !purging,
-              child: AlertDialog(
+              child: GalleryActionDialog(
                 key: const Key('storage_audit_dialog'),
-                scrollable: true,
+                theme: theme,
                 insetPadding: _adaptiveSettingsDialogInsetPadding(dCtx),
-                backgroundColor: theme.paperFrameBg,
-                shape: RoundedRectangleBorder(
-                  borderRadius: BorderRadius.circular(22),
-                  side: BorderSide(
-                    color: theme.cardBorderColor,
-                    width: theme.cardBorderWidth,
-                  ),
-                ),
                 title: Text(
                   '存储占用与残留清理',
                   style: ThemeTypography.titleStyle(
@@ -1274,92 +1272,82 @@ class _GallerySettingsSheetContentState
                     ),
                   ],
                 ),
-                actions: <Widget>[
-                  TextButton(
-                    onPressed: purging
-                        ? null
-                        : () {
-                            if (ModalRoute.of(dCtx)?.isCurrent != true) return;
-                            Navigator.of(dCtx).pop();
-                          },
-                    child: Text(
-                      '关闭',
-                      style: TextStyle(color: theme.textSecondary),
-                    ),
-                  ),
-                  if (canPurge)
-                    TextButton(
-                      key: const Key('storage_audit_purge_btn'),
-                      onPressed: purging
-                          ? null
-                          : () async {
-                              if (purging || _busy) return;
-                              setDialogState(() => purging = true);
-                              if (mounted) {
-                                setState(() {
-                                  _busy = true;
-                                  _activePhaseLabel = '正在清理残留文件…';
-                                  _progress = null;
-                                });
-                                _syncDismissible();
-                              }
-                              try {
-                                final latestActive =
-                                    await _collectAllReferencedMediaPaths();
-                                final purgedReport = await widget.mediaService
-                                    .purgeOrphanMedia(
-                                      latestActive,
-                                      dryRun: false,
-                                    );
-                                final refreshedReport = await widget.mediaService
-                                    .runStorageHealthAudit(
-                                      activePaths: latestActive,
-                                      dryRun: true,
-                                    );
-                                if (mounted) {
-                                  setState(() {
-                                    _lastAuditReport = refreshedReport;
-                                  });
-                                }
-                                if (dCtx.mounted) {
-                                  setDialogState(() {
-                                    currentReport = refreshedReport;
-                                    purging = false;
-                                  });
-                                }
-                                V3HapticsBridge.trigger('heart_bloom');
-                                _showToast(
-                                  '已清理残留文件，释放 ${_formatBytes(purgedReport.reclaimedBytes)}',
-                                  icon: Icons.cleaning_services_outlined,
+                actions: GalleryModalActionRow(
+                  theme: theme,
+                  primaryLabel: canPurge
+                      ? (purging ? '清理中…' : '一键清理残留文件')
+                      : '关闭',
+                  primaryKey: canPurge
+                      ? const Key('storage_audit_purge_btn')
+                      : null,
+                  secondaryLabel: canPurge ? '关闭' : null,
+                  onSecondary: purging
+                      ? null
+                      : () {
+                          if (ModalRoute.of(dCtx)?.isCurrent != true) return;
+                          Navigator.of(dCtx).pop();
+                        },
+                  onPrimary: !canPurge
+                      ? () => Navigator.of(dCtx).pop()
+                      : purging
+                      ? null
+                      : () async {
+                          if (purging || _busy) return;
+                          setDialogState(() => purging = true);
+                          if (mounted) {
+                            setState(() {
+                              _busy = true;
+                              _activePhaseLabel = '正在清理残留文件…';
+                              _progress = null;
+                            });
+                            _syncDismissible();
+                          }
+                          try {
+                            final latestActive =
+                                await _collectAllReferencedMediaPaths();
+                            final purgedReport = await widget.mediaService
+                                .purgeOrphanMedia(latestActive, dryRun: false);
+                            final refreshedReport = await widget.mediaService
+                                .runStorageHealthAudit(
+                                  activePaths: latestActive,
+                                  dryRun: true,
                                 );
-                              } catch (_) {
-                                if (dCtx.mounted) {
-                                  setDialogState(() => purging = false);
-                                }
-                                _showToast(
-                                  '清理残留文件失败，请稍后重试',
-                                  icon: Icons.error_outline_rounded,
-                                );
-                              } finally {
-                                if (mounted) {
-                                  setState(() {
-                                    _busy = false;
-                                    _activePhaseLabel = null;
-                                    _progress = null;
-                                  });
-                                  _syncDismissible();
-                                }
-                              }
-                            },
-                      child: Text(
-                        purging ? '清理中…' : '一键清理残留文件',
-                        style: TextStyle(
-                          color: theme.accent,
-                          fontWeight: FontWeight.w600,
-                        ),
-                      ),
-                    ),
-                ],
+                            if (mounted) {
+                              setState(() {
+                                _lastAuditReport = refreshedReport;
+                              });
+                            }
+                            if (dCtx.mounted) {
+                              setDialogState(() {
+                                currentReport = refreshedReport;
+                                purging = false;
+                              });
+                            }
+                            V3HapticsBridge.trigger('heart_bloom');
+                            _showToast(
+                              '已清理残留文件，释放 ${_formatBytes(purgedReport.reclaimedBytes)}',
+                              icon: Icons.cleaning_services_outlined,
+                            );
+                          } catch (_) {
+                            if (dCtx.mounted) {
+                              setDialogState(() => purging = false);
+                            }
+                            _showToast(
+                              '清理残留文件失败，请稍后重试',
+                              icon: Icons.error_outline_rounded,
+                            );
+                          } finally {
+                            if (mounted) {
+                              setState(() {
+                                _busy = false;
+                                _activePhaseLabel = null;
+                                _progress = null;
+                              });
+                              _syncDismissible();
+                            }
+                          }
+                        },
+                ),
               ),
             );
           },
@@ -1475,18 +1463,10 @@ class _GallerySettingsSheetContentState
       builder: (dCtx) {
         return StatefulBuilder(
           builder: (dCtx, setDialogState) {
-            return AlertDialog(
+            return GalleryActionDialog(
               key: const Key('backup_restore_preview_dialog'),
-              scrollable: true,
+              theme: theme,
               insetPadding: _adaptiveSettingsDialogInsetPadding(dCtx),
-              backgroundColor: theme.paperFrameBg,
-              shape: RoundedRectangleBorder(
-                borderRadius: BorderRadius.circular(22),
-                side: BorderSide(
-                  color: theme.cardBorderColor,
-                  width: theme.cardBorderWidth,
-                ),
-              ),
               title: Text(
                 '确认从备份恢复画廊？',
                 style: AppTheme.chapterQuoteStyle.copyWith(
@@ -1601,37 +1581,24 @@ class _GallerySettingsSheetContentState
                   ),
                 ],
               ),
-              actions: <Widget>[
-                TextButton(
-                  onPressed: () {
-                    if (ModalRoute.of(dCtx)?.isCurrent != true) return;
-                    Navigator.of(
-                      dCtx,
-                    ).pop((confirmed: false, replaceLocalVault: false));
-                  },
-                  child: Text(
-                    '取消',
-                    style: TextStyle(color: theme.textSecondary),
-                  ),
-                ),
-                TextButton(
-                  key: const Key('backup_restore_confirm_btn'),
-                  onPressed: () {
-                    if (ModalRoute.of(dCtx)?.isCurrent != true) return;
-                    Navigator.of(dCtx).pop((
-                      confirmed: true,
-                      replaceLocalVault: replaceLocalVault,
-                    ));
-                  },
-                  child: Text(
-                    '确认恢复',
-                    style: TextStyle(
-                      color: theme.accent,
-                      fontWeight: FontWeight.w600,
-                    ),
-                  ),
-                ),
-              ],
+              actions: GalleryModalActionRow(
+                theme: theme,
+                secondaryLabel: '取消',
+                primaryLabel: '确认恢复',
+                primaryKey: const Key('backup_restore_confirm_btn'),
+                onSecondary: () {
+                  if (ModalRoute.of(dCtx)?.isCurrent != true) return;
+                  Navigator.of(dCtx)
+                      .pop((confirmed: false, replaceLocalVault: false));
+                },
+                onPrimary: () {
+                  if (ModalRoute.of(dCtx)?.isCurrent != true) return;
+                  Navigator.of(dCtx).pop((
+                    confirmed: true,
+                    replaceLocalVault: replaceLocalVault,
+                  ));
+                },
+              ),
             );
           },
         );

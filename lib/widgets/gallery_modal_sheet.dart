@@ -1608,16 +1608,9 @@ class GalleryEmptyState extends StatelessWidget {
                     V3HapticsBridge.trigger('light_tap');
                     showDialog<void>(
                       context: context,
-                      builder: (dialogCtx) => AlertDialog(
+                      builder: (dialogCtx) => GalleryActionDialog(
                         key: const Key('empty_state_privacy_dialog'),
-                        backgroundColor: theme.paperFrameBg,
-                        shape: RoundedRectangleBorder(
-                          borderRadius: BorderRadius.circular(20),
-                          side: BorderSide(
-                            color: theme.cardBorderColor,
-                            width: theme.cardBorderWidth,
-                          ),
-                        ),
+                        theme: theme,
                         title: Row(
                           children: <Widget>[
                             Icon(
@@ -1646,18 +1639,11 @@ class GalleryEmptyState extends StatelessWidget {
                             height: 1.5,
                           ),
                         ),
-                        actions: <Widget>[
-                          TextButton(
-                            onPressed: () => Navigator.of(dialogCtx).pop(),
-                            child: Text(
-                              '知道了',
-                              style: TextStyle(
-                                color: theme.accent,
-                                fontWeight: FontWeight.w600,
-                              ),
-                            ),
-                          ),
-                        ],
+                        actions: GalleryModalActionRow(
+                          theme: theme,
+                          primaryLabel: '知道了',
+                          onPrimary: () => Navigator.of(dialogCtx).pop(),
+                        ),
                       ),
                     );
                   },
@@ -1997,3 +1983,86 @@ class GalleryModalActionRow extends StatelessWidget {
   }
 }
 
+class GalleryActionDialog extends StatelessWidget {
+  const GalleryActionDialog({
+    super.key,
+    required this.theme,
+    required this.title,
+    required this.content,
+    required this.actions,
+    this.insetPadding = const EdgeInsets.symmetric(
+      horizontal: 20,
+      vertical: 16,
+    ),
+  });
+
+  final AdaptivePhotoTheme theme;
+  final Widget title;
+  final Widget content;
+  final GalleryModalActionRow actions;
+  final EdgeInsets insetPadding;
+
+  @override
+  Widget build(BuildContext context) {
+    return Dialog(
+      backgroundColor: Colors.transparent,
+      elevation: 0,
+      insetPadding: insetPadding,
+      child: ConstrainedBox(
+        constraints: const BoxConstraints(maxWidth: 460),
+        child: OpticalSurfaceCard(
+          theme: theme,
+          borderRadius: 22,
+          color: theme.paperFrameBg,
+          clipBehavior: Clip.antiAlias,
+          child: LayoutBuilder(
+            builder: (context, bounds) {
+              final pinActions = bounds.maxHeight >= 218;
+              final body = SingleChildScrollView(
+                padding: const EdgeInsets.fromLTRB(18, 20, 18, 16),
+                child: Column(
+                  mainAxisSize: MainAxisSize.min,
+                  crossAxisAlignment: CrossAxisAlignment.stretch,
+                  children: [
+                    Semantics(
+                      namesRoute: true,
+                      header: true,
+                      child: DefaultTextStyle(
+                        style: ThemeTypography.sectionHeadingStyle(
+                          color: theme.textPrimary,
+                          fontSize: 17,
+                        ),
+                        child: title,
+                      ),
+                    ),
+                    const SizedBox(height: 14),
+                    DefaultTextStyle(
+                      style: ThemeTypography.bodyStyle(
+                        color: theme.textSecondary,
+                        fontSize: 14,
+                      ),
+                      child: content,
+                    ),
+                    const SizedBox(height: 18),
+                    if (!pinActions) actions,
+                  ],
+                ),
+              );
+              if (!pinActions) return body;
+              return Column(
+                mainAxisSize: MainAxisSize.min,
+                children: [
+                  Flexible(child: body),
+                  Padding(
+                    padding: const EdgeInsets.fromLTRB(16, 0, 16, 14),
+                    child: actions,
+                  ),
+                ],
+              );
+            },
+          ),
+        ),
+      ),
+    );
+  }
+}
