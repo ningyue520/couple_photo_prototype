@@ -11,6 +11,7 @@ import 'package:couple_photo_prototype/services/sync/couple_library_bridge.dart'
 import 'package:couple_photo_prototype/services/sync/couple_space_store.dart';
 import 'package:couple_photo_prototype/services/sync/couple_sync_merge_engine.dart';
 import 'package:couple_photo_prototype/services/sync/couple_sync_protocol.dart';
+import 'package:couple_photo_prototype/services/sync/lan_realtime_transport.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
 
@@ -1133,6 +1134,76 @@ void main() {
 
       await alice.dispose();
       await bob.dispose();
+    });
+
+    test('含冒号 photoId 且初始无 sha256 的新照片跨端同步生成规范 64-hex sync://blob/ 键并可正常拉取解密缩略图', () async {
+      TestWidgetsFlutterBinding.ensureInitialized();
+      final pair = await _createPairedBridgeNodes();
+      addTearDown(pair.alice.dispose);
+      addTearDown(pair.bob.dispose);
+
+      const importedId = 'import:op_5188_mumu:0';
+      final expectedHexKey = CoupleSpaceStore.canonicalChunkBlobHash(importedId);
+      expect(LanAddressGuard.isValidBlobHash(expectedHexKey), isTrue);
+
+      final recordedResolveHashes = <String>[];
+      final recordedWriteHashes = <String>[];
+      final writtenBlobs = <String, List<int>>{};
+      final dummyThumbBytes = <int>[0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A, 1, 2, 3, 4];
+
+      final messenger = TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger;
+      messenger.setMockMethodCallHandler(pair.bob.space.syncChannel, (call) async {
+        final args = Map<String, dynamic>.from(call.arguments as Map? ?? const {});
+        final hash = args['blobHash']?.toString() ?? '';
+        if (call.method == 'buildSyncMediaBytes') {
+          return <String, Object?>{
+            'ok': true,
+            'bytes': Uint8List.fromList(dummyThumbBytes),
+          };
+        }
+        if (call.method == 'resolveSyncBlobPath') {
+          recordedResolveHashes.add(hash);
+          expect(RegExp(r'^[a-z0-9_-]{8,128}$').hasMatch(hash), isTrue);
+          return <String, Object?>{'exists': false};
+        }
+        if (call.method == 'writeSyncBlob') {
+          recordedWriteHashes.add(hash);
+          expect(RegExp(r'^[a-z0-9_-]{8,128}$').hasMatch(hash), isTrue);
+          writtenBlobs[hash] = (args['bytes'] as List).cast<int>();
+          return <String, Object?>{
+            'ok': true,
+            'path': '/mock/sync_blobs/thumb/$hash.bin',
+          };
+        }
+        return null;
+      });
+      addTearDown(() {
+        messenger.setMockMethodCallHandler(pair.bob.space.syncChannel, null);
+      });
+
+      final album = pair.alice.library.createAlbum(
+        title: '新建含冒号图',
+        initialPhotos: <PhotoItem>[
+          _makePhoto(importedId, assetPath: '/sdcard/Pictures/demo.png', sha256: null),
+        ],
+      );
+      await pair.alice.bridge.flushPendingBridgeTasks();
+      await pair.alice.space.syncNow();
+      await pair.bob.space.syncNow();
+      await Future<void>.delayed(const Duration(milliseconds: 50));
+
+      final syncedPhoto = pair.bob.library.albumById(album.albumId)!.photos.single;
+      expect(syncedPhoto.assetPath, 'sync://blob/$expectedHexKey');
+
+      // 再模拟兼容 5187 遗留含冒号旧虚拟路径，ensureSyncedPhotoBlobLocal 也应自动规整为 64-hex 后查写盘
+      final resolved = await pair.bob.bridge.ensureSyncedPhotoBlobLocal(
+        blobKey: importedId,
+        tier: SyncBlobTier.thumbnail,
+      );
+      expect(resolved, isNotNull);
+      expect(recordedResolveHashes, everyElement(expectedHexKey));
+      expect(recordedWriteHashes, contains(expectedHexKey));
+      expect(writtenBlobs[expectedHexKey], equals(dummyThumbBytes));
     });
   });
 }

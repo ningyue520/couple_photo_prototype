@@ -1458,6 +1458,9 @@ class GalleryEmptyState extends StatelessWidget {
     this.actionLabel,
     this.onAction,
     this.actionKey,
+    this.privacyBadgeLabel,
+    this.privacyBadgeTitle,
+    this.privacyBadgeDetail,
     this.padding = const EdgeInsets.symmetric(horizontal: 28, vertical: 24),
   });
 
@@ -1469,6 +1472,9 @@ class GalleryEmptyState extends StatelessWidget {
   final String? actionLabel;
   final VoidCallback? onAction;
   final Key? actionKey;
+  final String? privacyBadgeLabel;
+  final String? privacyBadgeTitle;
+  final String? privacyBadgeDetail;
   final EdgeInsetsGeometry padding;
 
   @override
@@ -1583,6 +1589,113 @@ class GalleryEmptyState extends StatelessWidget {
                           fontSize: 13.5,
                           fontWeight: FontWeight.w500,
                         ),
+                      ),
+                    ),
+                  ),
+                ),
+              ),
+            ],
+            if (privacyBadgeLabel != null &&
+                privacyBadgeLabel!.trim().isNotEmpty) ...<Widget>[
+              SizedBox(height: compact ? 6.0 : 10.0),
+              Semantics(
+                button: true,
+                excludeSemantics: true,
+                label: privacyBadgeLabel!,
+                child: SpringPressable(
+                  key: const Key('empty_state_privacy_badge'),
+                  onTap: () {
+                    V3HapticsBridge.trigger('light_tap');
+                    showDialog<void>(
+                      context: context,
+                      builder: (dialogCtx) => AlertDialog(
+                        key: const Key('empty_state_privacy_dialog'),
+                        backgroundColor: theme.paperFrameBg,
+                        shape: RoundedRectangleBorder(
+                          borderRadius: BorderRadius.circular(20),
+                          side: BorderSide(
+                            color: theme.cardBorderColor,
+                            width: theme.cardBorderWidth,
+                          ),
+                        ),
+                        title: Row(
+                          children: <Widget>[
+                            Icon(
+                              Icons.lock_outline_rounded,
+                              size: 18,
+                              color: theme.accent,
+                            ),
+                            const SizedBox(width: 8),
+                            Expanded(
+                              child: Text(
+                                privacyBadgeTitle ?? '本地隐私保护',
+                                style: ThemeTypography.sectionHeadingStyle(
+                                  color: theme.textPrimary,
+                                  fontSize: 15.5,
+                                ),
+                              ),
+                            ),
+                          ],
+                        ),
+                        content: Text(
+                          privacyBadgeDetail ??
+                              '照片与回忆均安全保存在你的本机设备空间中，不经过任何第三方服务器。',
+                          style: ThemeTypography.editorialCaptionStyle(
+                            color: theme.textSecondary,
+                            fontSize: 13.0,
+                            height: 1.5,
+                          ),
+                        ),
+                        actions: <Widget>[
+                          TextButton(
+                            onPressed: () => Navigator.of(dialogCtx).pop(),
+                            child: Text(
+                              '知道了',
+                              style: TextStyle(
+                                color: theme.accent,
+                                fontWeight: FontWeight.w600,
+                              ),
+                            ),
+                          ),
+                        ],
+                      ),
+                    );
+                  },
+                  borderRadius: 999,
+                  rippleColor: theme.accent,
+                  child: ConstrainedBox(
+                    constraints: const BoxConstraints(
+                      minWidth: 44.0,
+                      minHeight: 44.0,
+                    ),
+                    child: Padding(
+                      padding: const EdgeInsets.symmetric(
+                        horizontal: 12,
+                        vertical: 8,
+                      ),
+                      child: Row(
+                        mainAxisSize: MainAxisSize.min,
+                        mainAxisAlignment: MainAxisAlignment.center,
+                        children: <Widget>[
+                          Icon(
+                            Icons.lock_outline_rounded,
+                            size: 13.5,
+                            color: theme.textSecondary,
+                          ),
+                          const SizedBox(width: 5),
+                          Flexible(
+                            child: Text(
+                              privacyBadgeLabel!,
+                              maxLines: 2,
+                              overflow: TextOverflow.ellipsis,
+                              textAlign: TextAlign.center,
+                              style: ThemeTypography.metaStyle(
+                                color: theme.textSecondary,
+                                fontSize: 11.6,
+                              ),
+                            ),
+                          ),
+                        ],
                       ),
                     ),
                   ),
@@ -1738,3 +1851,149 @@ class _MinimalGeometryEmptyPainter extends CustomPainter {
         oldDelegate.accentColor != accentColor;
   }
 }
+
+/// V12.0 U-10：全站统一弹窗/抽屉底部操作按钮排（左次 / 右主规范；窄屏或大字号自动双行防挤压）。
+class GalleryModalActionRow extends StatelessWidget {
+  const GalleryModalActionRow({
+    super.key,
+    required this.theme,
+    required this.primaryLabel,
+    required this.onPrimary,
+    this.primaryKey,
+    this.secondaryLabel,
+    this.onSecondary,
+    this.secondaryKey,
+    this.destructive = false,
+  });
+
+  final AdaptivePhotoTheme theme;
+  final String primaryLabel;
+  final VoidCallback? onPrimary;
+  final Key? primaryKey;
+  final String? secondaryLabel;
+  final VoidCallback? onSecondary;
+  final Key? secondaryKey;
+  final bool destructive;
+
+  @override
+  Widget build(BuildContext context) {
+    final double textScale = MediaQuery.textScalerOf(context).scale(1.0);
+    // 避开 LayoutBuilder 以兼容 AlertDialog 等 IntrinsicWidth 测量场景：按视口宽度估算弹窗操作排可用宽度。
+    final double estAvailWidth = math.max(
+      0.0,
+      MediaQuery.sizeOf(context).width - 64.0,
+    );
+    final bool stackVertically = estAvailWidth < 290.0 || textScale >= 1.3;
+    final Color primaryBg = destructive
+        ? theme.dangerColor
+        : theme.controlActiveBg;
+    final Color primaryFg = destructive
+        ? theme.onDanger
+        : theme.controlActiveFg;
+
+    final Widget primaryBtn = Semantics(
+      button: true,
+      excludeSemantics: true,
+      label: primaryLabel,
+      child: SpringPressable(
+        key: primaryKey,
+        onTap: onPrimary,
+        borderRadius: 999,
+        rippleColor: theme.accent,
+        child: ConstrainedBox(
+          constraints: const BoxConstraints(minHeight: 44.0, minWidth: 44.0),
+          child: Container(
+            padding: const EdgeInsets.symmetric(
+              horizontal: 18,
+              vertical: 11,
+            ),
+            alignment: Alignment.center,
+            decoration: BoxDecoration(
+              borderRadius: BorderRadius.circular(999),
+              color: onPrimary != null
+                  ? primaryBg
+                  : primaryBg.withValues(alpha: 0.4),
+            ),
+            child: Text(
+              primaryLabel,
+              maxLines: 2,
+              overflow: TextOverflow.ellipsis,
+              textAlign: TextAlign.center,
+              style: ThemeTypography.metaStyle(
+                color: primaryFg,
+                fontSize: 13.5,
+                fontWeight: FontWeight.w600,
+              ),
+            ),
+          ),
+        ),
+      ),
+    );
+
+    if (secondaryLabel == null) {
+      return SizedBox(width: double.infinity, child: primaryBtn);
+    }
+
+    final Widget secondaryBtn = Semantics(
+      button: true,
+      excludeSemantics: true,
+      label: secondaryLabel!,
+      child: SpringPressable(
+        key: secondaryKey,
+        onTap: onSecondary,
+        borderRadius: 999,
+        rippleColor: theme.accent,
+        child: ConstrainedBox(
+          constraints: const BoxConstraints(minHeight: 44.0, minWidth: 44.0),
+          child: Container(
+            padding: const EdgeInsets.symmetric(
+              horizontal: 16,
+              vertical: 11,
+            ),
+            alignment: Alignment.center,
+            decoration: BoxDecoration(
+              borderRadius: BorderRadius.circular(999),
+              color: theme.surfaceSecondary,
+              border: Border.all(
+                color: theme.cardBorderColor,
+                width: theme.cardBorderWidth,
+              ),
+            ),
+            child: Text(
+              secondaryLabel!,
+              maxLines: 2,
+              overflow: TextOverflow.ellipsis,
+              textAlign: TextAlign.center,
+              style: ThemeTypography.metaStyle(
+                color: theme.textPrimary,
+                fontSize: 13.5,
+                fontWeight: FontWeight.w500,
+              ),
+            ),
+          ),
+        ),
+      ),
+    );
+
+    if (stackVertically) {
+      return Column(
+        crossAxisAlignment: CrossAxisAlignment.stretch,
+        mainAxisSize: MainAxisSize.min,
+        children: <Widget>[
+          primaryBtn,
+          const SizedBox(height: 8),
+          secondaryBtn,
+        ],
+      );
+    }
+
+    return Row(
+      children: <Widget>[
+        Expanded(child: secondaryBtn),
+        const SizedBox(width: 10),
+        Expanded(child: primaryBtn),
+      ],
+    );
+  }
+}
+

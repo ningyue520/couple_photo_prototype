@@ -11,6 +11,7 @@ import '../services/sync/couple_space_store.dart';
 import '../theme/app_motion.dart';
 import '../theme/app_theme.dart';
 import '../theme/theme_typography.dart';
+import '../utils/ambient_repeat_guard.dart';
 import 'co_view_danmaku_stage.dart';
 import 'glass_toast.dart';
 import 'spring_pressable.dart';
@@ -295,6 +296,14 @@ class _CoupleCoViewOverlayState extends State<CoupleCoViewOverlay>
       duration: const Duration(milliseconds: 1800),
       value: 0.4,
     );
+    _breathGuard = AmbientRepeatGuard(
+      idleTimeout: const Duration(seconds: 5),
+      onPlaybackAllowedChanged: (allowed) {
+        if (!mounted || _breathAllowed == allowed) return;
+        _breathAllowed = allowed;
+        _syncBreathAnimation();
+      },
+    );
     widget.store.addListener(_onStoreChanged);
     _syncRippleCleanupFromStore();
     WidgetsBinding.instance.addPostFrameCallback((_) {
@@ -304,9 +313,16 @@ class _CoupleCoViewOverlayState extends State<CoupleCoViewOverlay>
     });
   }
 
+  late final AmbientRepeatGuard _breathGuard;
+  bool _breathAllowed = false;
+
   @override
   void didChangeDependencies() {
     super.didChangeDependencies();
+    _breathGuard.updateFromContext(
+      context,
+      externalEnabled: widget.showTopBar && widget.enableBreathPulse,
+    );
     _syncBreathAnimation();
   }
 
@@ -338,6 +354,11 @@ class _CoupleCoViewOverlayState extends State<CoupleCoViewOverlay>
     }
     if (oldWidget.enableBreathPulse != widget.enableBreathPulse ||
         oldWidget.showTopBar != widget.showTopBar) {
+      final bool enabled = widget.showTopBar && widget.enableBreathPulse;
+      _breathGuard.setExternalEnabled(enabled);
+      if (enabled) {
+        _breathGuard.poke();
+      }
       _syncBreathAnimation();
     }
   }
@@ -407,7 +428,8 @@ class _CoupleCoViewOverlayState extends State<CoupleCoViewOverlay>
         !reduceMotion &&
         !_handledPartnerUnbound &&
         widget.store.isPaired &&
-        _isForeground;
+        _isForeground &&
+        _breathAllowed;
     if (shouldAnimate) {
       if (!_breathCtrl.isAnimating) {
         _breathCtrl.repeat(reverse: true);
@@ -451,6 +473,7 @@ class _CoupleCoViewOverlayState extends State<CoupleCoViewOverlay>
 
   @override
   void dispose() {
+    _breathGuard.dispose();
     WidgetsBinding.instance.removeObserver(this);
     _rippleCleanupTimer?.cancel();
     _rippleCleanupTimer = null;

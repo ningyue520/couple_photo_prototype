@@ -3,9 +3,18 @@ $root = Split-Path -Parent $PSScriptRoot
 $kotlinDir = Join-Path $root 'android/app/src/main/kotlin/com/withyou/couple_photo_prototype'
 
 $lanSource = Join-Path $kotlinDir 'LanSyncServerController.kt'
+$lanExtSources = @(
+    (Join-Path $kotlinDir 'LanSyncProtocolSpec.kt'),
+    (Join-Path $kotlinDir 'LanSyncProtocolCodec.kt'),
+    (Join-Path $kotlinDir 'LanSyncProtocolDiscovery.kt'),
+    (Join-Path $kotlinDir 'LanSyncServerSessionExt.kt'),
+    (Join-Path $kotlinDir 'LanSyncServerInboundExt.kt'),
+    (Join-Path $kotlinDir 'LanSyncServerDiscoveryExt.kt'),
+    (Join-Path $kotlinDir 'LanSyncNetworkHelpers.kt')
+)
 $webDavSource = Join-Path $kotlinDir 'WebDavSyncController.kt'
 
-foreach ($src in @($lanSource, $webDavSource)) {
+foreach ($src in (@($lanSource, $webDavSource) + $lanExtSources)) {
     if (!(Test-Path $src)) {
         throw "Required Kotlin source not found at $src"
     }
@@ -2365,6 +2374,395 @@ object V11TransportNativeTest {
                     davSrcText.contains("fun listOpsMemberDirectories()"),
                 "unconf=$unconfiguredMembersRes, extractedMembers=$extractedMembers",
             )
+
+            // 14.1 V11.8-5185 P1-1: networkWatchLoop 捕获 Wi-Fi 断开(非空->全空)、恢复 Wi-Fi 与切个人热点，
+            // 立即清空 boundHost 防幽灵地址、派发 onLocalNetworkChangedListener 并触发 UDP 刷新
+            val netWatchCtx = Context(File(sandboxDir, "p1_1_lan_watch").apply { mkdirs() })
+            val netWatchSrv = LanSyncServerController(netWatchCtx, { _, _ -> }, { _, _ -> })
+            try {
+                val simulatedIps = java.util.concurrent.atomic.AtomicReference<List<String>>(listOf("192.168.1.20"))
+                val simulatedGw = java.util.concurrent.atomic.AtomicReference<String?>("192.168.1.1")
+                netWatchSrv.localLanIpsProvider = { simulatedIps.get() }
+                netWatchSrv.defaultGatewayProvider = { simulatedGw.get() }
+                netWatchSrv.networkWatchIntervalMs = 40L
+
+                val events = java.util.concurrent.CopyOnWriteArrayList<LanSyncServerController.LocalLanDiagnostics>()
+                val disconnectLatch = java.util.concurrent.CountDownLatch(1)
+                val reconnectLatch = java.util.concurrent.CountDownLatch(1)
+                val hotspotLatch = java.util.concurrent.CountDownLatch(1)
+                netWatchSrv.setOnLocalNetworkChangedListener { diag ->
+                    events.add(diag)
+                    when {
+                        !diag.hasReachableLanIp && diag.host == null && diag.allLanIps.isEmpty() -> disconnectLatch.countDown()
+                        diag.hasReachableLanIp && diag.host == "192.168.1.20" && disconnectLatch.count == 0L -> reconnectLatch.countDown()
+                        diag.hasReachableLanIp && diag.host == "192.168.43.1" -> hotspotLatch.countDown()
+                    }
+                }
+                val watchPort = netWatchSrv.startServer(
+                    localPeerId = "peer_p1_watch",
+                    preferredPort = 0,
+                    advertiseNsd = false,
+                    expectedSpaceIdHash = "sp_hash_p1_watch_001",
+                )
+                netWatchSrv.startDiscovery()
+                val initDiag = netWatchSrv.getLocalLanDiagnostics()
+
+                // 模拟关闭 Wi-Fi：所有非蜂窝 LAN IPv4 消失
+                simulatedIps.set(emptyList())
+                simulatedGw.set(null)
+                val gotDisconnect = disconnectLatch.await(3, java.util.concurrent.TimeUnit.SECONDS)
+                val offlineDiag = netWatchSrv.getLocalLanDiagnostics()
+                val offlineStatus = netWatchSrv.getStatus()
+
+                // 模拟恢复同一 Wi-Fi：重新获得可达 IPv4 + 触发 UDP 刷新
+                val udpBeforeReconnect = netWatchSrv.udpRefreshTriggerCount.get()
+                simulatedIps.set(listOf("192.168.1.20"))
+                simulatedGw.set("192.168.1.1")
+                val gotReconnect = reconnectLatch.await(3, java.util.concurrent.TimeUnit.SECONDS)
+                val udpAfterReconnect = netWatchSrv.udpRefreshTriggerCount.get()
+
+                // 模拟从 Wi-Fi 切换至个人热点
+                simulatedIps.set(listOf("192.168.43.1"))
+                simulatedGw.set(null)
+                val gotHotspot = hotspotLatch.await(3, java.util.concurrent.TimeUnit.SECONDS)
+                val hotspotDiag = netWatchSrv.getLocalLanDiagnostics()
+                val udpAfterHotspot = netWatchSrv.udpRefreshTriggerCount.get()
+
+                assertTrue(
+                    "V11.8-P1-1 networkWatchLoop captures Wi-Fi off (empty IPs without ghost boundHost), Wi-Fi restore, and hotspot switch with UDP refresh",
+                    watchPort in 1024..65535 &&
+                        initDiag.host == "192.168.1.20" &&
+                        initDiag.hasReachableLanIp &&
+                        gotDisconnect &&
+                        offlineDiag.host == null &&
+                        offlineDiag.allLanIps.isEmpty() &&
+                        !offlineDiag.hasReachableLanIp &&
+                        offlineDiag.gateway == null &&
+                        offlineStatus.boundHost == null &&
+                        gotReconnect &&
+                        udpAfterReconnect > udpBeforeReconnect &&
+                        gotHotspot &&
+                        hotspotDiag.host == "192.168.43.1" &&
+                        hotspotDiag.allLanIps == listOf("192.168.43.1") &&
+                        hotspotDiag.hasReachableLanIp &&
+                        udpAfterHotspot > udpAfterReconnect,
+                    "init=$initDiag, gotOff=$gotDisconnect, offDiag=$offlineDiag, offStatus=$offlineStatus, gotRec=$gotReconnect, udp=$udpBeforeReconnect->$udpAfterReconnect->$udpAfterHotspot, gotHotspot=$gotHotspot, hotspot=$hotspotDiag, events=$events",
+                )
+            } finally {
+                netWatchSrv.close()
+            }
+
+            // 14.2 V11.8-5185 P1-3(a): WebDAV 缺失本地凭据返回 WEBDAV_CREDENTIALS_MISSING，DNS/TLS/Timeout/5xx/401/403 精准区分绝不误标
+            val missingCredDav = WebDavSyncController(
+                context = Context(File(sandboxDir, "p1_3_missing_cred").apply { mkdirs() }),
+                onTraffic = { _, _ -> },
+            )
+            val missingResults = listOf(
+                missingCredDav.testConnection(),
+                missingCredDav.ensureRemoteDirectories("member_a"),
+                missingCredDav.mkcol("ops/"),
+                missingCredDav.propfind("ops/"),
+                missingCredDav.listOpsMemberDirectories(),
+                missingCredDav.putOpLog("member_a", "000000000000001_a", byteArrayOf(1, 2, 3)),
+                missingCredDav.getOpLog("member_a", "000000000000001_a"),
+                missingCredDav.deleteResource("ops/member_a/000000000000001_a.enc"),
+            )
+            val allMissingTagged = missingResults.all { r ->
+                !r.ok &&
+                    r.statusCode == 0 &&
+                    r.errorMessage == "WebDAV not configured" &&
+                    r.errorCode == WebDavSyncSpec.ERROR_CODE_CREDENTIALS_MISSING
+            }
+            val dnsCode = WebDavSyncSpec.classifyTransportThrowableErrorCode(java.net.UnknownHostException("dav.missing.invalid"))
+            val wrappedDnsCode = WebDavSyncSpec.classifyTransportThrowableErrorCode(
+                java.io.IOException("connect wrap", java.net.UnknownHostException("dav.missing.invalid")),
+            )
+            val tlsCode = WebDavSyncSpec.classifyTransportThrowableErrorCode(javax.net.ssl.SSLHandshakeException("cert expired"))
+            val wrappedTlsCode = WebDavSyncSpec.classifyTransportThrowableErrorCode(
+                java.io.IOException("Pinned TLS connect failed", javax.net.ssl.SSLPeerUnverifiedException("hostname mismatch")),
+            )
+            val certCode = WebDavSyncSpec.classifyTransportThrowableErrorCode(java.security.cert.CertificateException("bad cert"))
+            val timeoutCode = WebDavSyncSpec.classifyTransportThrowableErrorCode(java.net.SocketTimeoutException("read timed out"))
+            val netCode = WebDavSyncSpec.classifyTransportThrowableErrorCode(java.net.ConnectException("connection refused"))
+            val http401 = WebDavSyncSpec.classifyHttpStatusErrorCode(401)
+            val http403 = WebDavSyncSpec.classifyHttpStatusErrorCode(403)
+            val http503 = WebDavSyncSpec.classifyHttpStatusErrorCode(503)
+            val http207 = WebDavSyncSpec.classifyHttpStatusErrorCode(207)
+            assertTrue(
+                "V11.8-P1-3(a) unconfigured WebDAV returns WEBDAV_CREDENTIALS_MISSING while DNS/TLS/timeout/network/HTTP errors are distinctly classified",
+                allMissingTagged &&
+                    dnsCode == WebDavSyncSpec.ERROR_CODE_DNS &&
+                    wrappedDnsCode == WebDavSyncSpec.ERROR_CODE_DNS &&
+                    tlsCode == WebDavSyncSpec.ERROR_CODE_TLS &&
+                    wrappedTlsCode == WebDavSyncSpec.ERROR_CODE_TLS &&
+                    certCode == WebDavSyncSpec.ERROR_CODE_TLS &&
+                    timeoutCode == WebDavSyncSpec.ERROR_CODE_TIMEOUT &&
+                    netCode == WebDavSyncSpec.ERROR_CODE_NETWORK_UNREACHABLE &&
+                    http401 == "http_401" &&
+                    http403 == "http_403" &&
+                    http503 == "http_503" &&
+                    http207 == null &&
+                    listOf(dnsCode, tlsCode, timeoutCode, netCode, http401, http403, http503).none {
+                        it == WebDavSyncSpec.ERROR_CODE_CREDENTIALS_MISSING
+                    },
+                "allMissing=$allMissingTagged, dns=$dnsCode/$wrappedDnsCode, tls=$tlsCode/$wrappedTlsCode/$certCode, timeout=$timeoutCode, net=$netCode, http=$http401/$http403/$http503/$http207",
+            )
+
+            // 14.3 V11.8-5185 P1-3(b): WebDavSyncController.probeConnection 仅在内存验证临时凭据，绝不覆盖/污染既有持久化凭据
+            val probeCtx = Context(File(sandboxDir, "p1_3_probe_only").apply { mkdirs() })
+            val probeDav = WebDavSyncController(context = probeCtx, onTraffic = { _, _ -> })
+            probeDav.saveConfig(
+                endpointUrl = "https://old.example.com/dav/",
+                rootFolder = "OldRoot",
+                username = "old_alice",
+                password = "OldPassword#111",
+                presetId = "custom",
+            )
+            val prefsBefore = HashMap(probeCtx.inspectPreferences("withyou_webdav_secure_prefs"))
+            val observedSnapshots = ArrayList<WebDavSyncController.RequestExecutionSnapshot>()
+            var nextProbeAction: ((WebDavSyncController.RequestExecutionSnapshot) -> WebDavSyncController.WebDavOperationResult<ByteArray>)? = null
+            probeDav.requestExecutorForTest = { snap ->
+                observedSnapshots.add(snap)
+                nextProbeAction?.invoke(snap) ?: WebDavSyncController.WebDavOperationResult(
+                    ok = true,
+                    statusCode = 207,
+                    data = ByteArray(0),
+                    sentBytes = 128L,
+                    receivedBytes = 64L,
+                )
+            }
+            // 1) 临时凭据探针成功 (207)
+            val probeOkRes = probeDav.probeConnection(
+                endpointUrl = "https://new.example.com/dav/",
+                username = "new_bob",
+                password = "NewPassword#222",
+                rootFolder = "NewRoot",
+            )
+            // 2) 临时凭据探针 401
+            nextProbeAction = {
+                WebDavSyncController.WebDavOperationResult(ok = false, statusCode = 401, errorMessage = "HTTP 401")
+            }
+            val probe401Res = probeDav.probeConnection(
+                endpointUrl = "https://new.example.com/dav/",
+                username = "new_bob",
+                password = "WrongPassword#333",
+                rootFolder = "NewRoot",
+            )
+            // 3) 临时凭据探针 DNS / TLS / Timeout
+            nextProbeAction = { throw java.net.UnknownHostException("dns.fail.invalid") }
+            val probeDnsRes = probeDav.probeConnection("https://new.example.com/dav/", "new_bob", "NewPassword#222")
+            nextProbeAction = { throw javax.net.ssl.SSLHandshakeException("tls untrusted") }
+            val probeTlsRes = probeDav.probeConnection("https://new.example.com/dav/", "new_bob", "NewPassword#222")
+            nextProbeAction = { throw java.net.SocketTimeoutException("probe timeout") }
+            val probeTimeoutRes = probeDav.probeConnection("https://new.example.com/dav/", "new_bob", "NewPassword#222")
+            // 4) 明文 HTTP 仍严格拦截，0 网络调用
+            val countBeforeHttpReject = observedSnapshots.size
+            val probeHttpReject = probeDav.probeConnection("http://insecure.example.com/dav/", "new_bob", "NewPassword#222")
+            val countAfterHttpReject = observedSnapshots.size
+
+            // 校验持久化旧凭据 100% 零改动
+            val prefsAfter = HashMap(probeCtx.inspectPreferences("withyou_webdav_secure_prefs"))
+            val loadedAfterProbe = probeDav.loadConfig()
+            // 随后调用无参 testConnection() 必须依然使用旧持久化凭据
+            nextProbeAction = null
+            val persistedTestRes = probeDav.testConnection()
+            val lastSnap = observedSnapshots.lastOrNull()
+            assertTrue(
+                "V11.8-P1-3(b) probeConnection verifies temporary credentials in memory without touching persisted SharedPreferences credentials",
+                probeOkRes.ok &&
+                    probeOkRes.statusCode == 207 &&
+                    probeOkRes.errorCode == null &&
+                    observedSnapshots.firstOrNull()?.username == "new_bob" &&
+                    observedSnapshots.firstOrNull()?.password == "NewPassword#222" &&
+                    observedSnapshots.firstOrNull()?.targetUrl == "https://new.example.com/dav/" &&
+                    !probe401Res.ok &&
+                    probe401Res.statusCode == 401 &&
+                    probe401Res.errorCode == "http_401" &&
+                    probeDnsRes.errorCode == WebDavSyncSpec.ERROR_CODE_DNS &&
+                    probeTlsRes.errorCode == WebDavSyncSpec.ERROR_CODE_TLS &&
+                    probeTimeoutRes.errorCode == WebDavSyncSpec.ERROR_CODE_TIMEOUT &&
+                    !probeHttpReject.ok &&
+                    probeHttpReject.errorCode == WebDavSyncSpec.ERROR_CODE_INVALID_ENDPOINT &&
+                    countBeforeHttpReject == countAfterHttpReject &&
+                    prefsBefore == prefsAfter &&
+                    loadedAfterProbe?.username == "old_alice" &&
+                    loadedAfterProbe.endpointUrl == "https://old.example.com/dav/" &&
+                    loadedAfterProbe.rootFolder == "OldRoot" &&
+                    persistedTestRes.ok &&
+                    lastSnap?.username == "old_alice" &&
+                    lastSnap.password == "OldPassword#111" &&
+                    lastSnap.targetUrl == "https://old.example.com/dav/",
+                "probeOk=$probeOkRes, 401=$probe401Res, dns=$probeDnsRes, tls=$probeTlsRes, timeout=$probeTimeoutRes, httpReject=$probeHttpReject, prefsSame=${prefsBefore == prefsAfter}, loaded=$loadedAfterProbe, lastSnap=$lastSnap",
+            )
+        }
+
+        // 14.4 V11.8-5187 P1-2 & P2: WebDavSyncController.saveConfigGuarded 代际/修订号保护、并发防覆写与全链路结构化 errorCode
+        run {
+            val guardCtx = Context(File(sandboxDir, "p1_2_commit_guard").apply { mkdirs() })
+            val guardDav = WebDavSyncController(context = guardCtx, onTraffic = { _, _ -> })
+            // 旧 saveConfig 兼容
+            guardDav.saveConfig(
+                endpointUrl = "https://init.example.com/dav/",
+                rootFolder = "InitRoot",
+                username = "init_user",
+                password = "InitPassword#1",
+            )
+            val (genAfterInit, revAfterInit) = guardDav.getCommitState()
+            // gen=5 + expectedRevision 校验
+            val badRev = guardDav.saveConfigGuarded(
+                endpointUrl = "https://badrev.example.com/dav/",
+                username = "bad_rev_user",
+                password = "BadRevPassword#2",
+                commitGeneration = 5L,
+                expectedRevision = revAfterInit + 99L,
+            )
+            val goodGen5 = guardDav.saveConfigGuarded(
+                endpointUrl = "https://gen5.example.com/dav/",
+                username = "gen5_user",
+                password = "Gen5Password#5",
+                commitGeneration = 5L,
+                expectedRevision = revAfterInit,
+            )
+            val staleGen4 = guardDav.saveConfigGuarded(
+                endpointUrl = "https://gen4.example.com/dav/",
+                username = "stale_gen4",
+                password = "StalePassword#4",
+                commitGeneration = 4L,
+            )
+            val (advGen, _) = guardDav.advanceCommitGeneration(8L)
+            val staleGen8 = guardDav.saveConfigGuarded(
+                endpointUrl = "https://gen8.example.com/dav/",
+                username = "stale_gen8",
+                password = "StalePassword#8",
+                commitGeneration = 8L,
+            )
+            val loadedAfterGuards = guardDav.loadConfig()
+
+            // P2 补齐核查：路径非法与 InterruptedIOException 超时均带结构化 errorCode，绝不误标 WEBDAV_CREDENTIALS_MISSING
+            val badListOps = guardDav.listOpLogs("../vault")
+            val badPutOp = guardDav.putOpLog("member_a", "../bad", byteArrayOf(1))
+            val badGetOp = guardDav.getOpLog("../bad", "cursor_1")
+            val badPutBlob = guardDav.putBlob("not-a-sha256", byteArrayOf(1))
+            val badGetBlob = guardDav.getBlob("vault_secret")
+            val ioTimeoutCode = WebDavSyncSpec.classifyTransportThrowableErrorCode(
+                java.io.InterruptedIOException("read timeout"),
+            )
+
+            // 清空带 minCommitGeneration=10 后，gen=10 绝不能复活凭据
+            guardDav.clearConfig(minCommitGeneration = 10L)
+            val reviveGen10 = guardDav.saveConfigGuarded(
+                endpointUrl = "https://revive10.example.com/dav/",
+                username = "revive_gen10",
+                password = "RevivePassword#10",
+                commitGeneration = 10L,
+            )
+            val afterClearLoaded = guardDav.loadConfig()
+
+            assertTrue(
+                "V11.8-P1-2 & P2 saveConfigGuarded enforces monotonic commitGeneration/expectedRevision, prevents clear revival, and classifies path/timeout errorCodes",
+                genAfterInit == 0L &&
+                    revAfterInit == 1L &&
+                    !badRev.ok &&
+                    badRev.staleCommit &&
+                    badRev.errorCode == WebDavSyncSpec.ERROR_CODE_STALE_COMMIT &&
+                    goodGen5.ok &&
+                    !goodGen5.staleCommit &&
+                    goodGen5.committedGeneration == 5L &&
+                    goodGen5.configRevision == 2L &&
+                    !staleGen4.ok &&
+                    staleGen4.staleCommit &&
+                    staleGen4.committedGeneration == 5L &&
+                    advGen == 8L &&
+                    !staleGen8.ok &&
+                    staleGen8.staleCommit &&
+                    loadedAfterGuards?.username == "gen5_user" &&
+                    !badListOps.ok &&
+                    !badListOps.errorCode.isNullOrBlank() &&
+                    badListOps.errorCode != WebDavSyncSpec.ERROR_CODE_CREDENTIALS_MISSING &&
+                    !badPutOp.ok &&
+                    !badPutOp.errorCode.isNullOrBlank() &&
+                    !badGetOp.ok &&
+                    !badGetOp.errorCode.isNullOrBlank() &&
+                    !badPutBlob.ok &&
+                    !badPutBlob.errorCode.isNullOrBlank() &&
+                    !badGetBlob.ok &&
+                    !badGetBlob.errorCode.isNullOrBlank() &&
+                    ioTimeoutCode == WebDavSyncSpec.ERROR_CODE_TIMEOUT &&
+                    !reviveGen10.ok &&
+                    reviveGen10.staleCommit &&
+                    afterClearLoaded == null,
+                "badRev=$badRev, goodGen5=$goodGen5, staleGen4=$staleGen4, staleGen8=$staleGen8, loaded=$loadedAfterGuards, pathCodes=[${badListOps.errorCode},${badPutOp.errorCode},${badGetOp.errorCode},${badPutBlob.errorCode},${badGetBlob.errorCode}], ioTimeout=$ioTimeoutCode, revive10=$reviveGen10",
+            )
+        }
+
+        // 14.5 V11.8-5187 P1-3: LanSyncServerController 固定“变化 -> 热更新 -> 轮询”顺序覆盖断网、恢复与直切热点
+        run {
+            val lanCtx = Context(File(sandboxDir, "p1_3_lan_hot_start").apply { mkdirs() })
+            val lan = LanSyncServerController(
+                context = lanCtx,
+                onTraffic = { _, _ -> },
+                onInboundFrame = { _, _ -> },
+            )
+            try {
+                val ips = java.util.concurrent.atomic.AtomicReference<List<String>>(listOf("192.168.50.10"))
+                val gw = java.util.concurrent.atomic.AtomicReference<String?>("192.168.50.1")
+                lan.localLanIpsProvider = { ips.get() }
+                lan.defaultGatewayProvider = { gw.get() }
+                lan.networkWatchIntervalMs = 60000L
+
+                val diags = java.util.Collections.synchronizedList(ArrayList<LanSyncServerController.LocalLanDiagnostics>())
+                lan.setOnLocalNetworkChangedListener { diags.add(it) }
+
+                lan.startServer(localPeerId = "peer_hot_order", preferredPort = 0, advertiseNsd = false)
+                val initialCount = diags.size
+
+                // 断网 -> 热更新 -> 轮询
+                ips.set(emptyList())
+                gw.set(null)
+                lan.startServer(localPeerId = "peer_hot_order", preferredPort = 0, advertiseNsd = false)
+                val poll1 = lan.pollLocalNetworkChangeNow()
+                val afterOfflineCount = diags.size
+                val offlineDiag = diags.lastOrNull()
+
+                // 恢复 -> 热更新 -> 轮询
+                ips.set(listOf("192.168.50.22"))
+                gw.set("192.168.50.1")
+                lan.startServer(localPeerId = "peer_hot_order", preferredPort = 0, advertiseNsd = false)
+                val poll2 = lan.pollLocalNetworkChangeNow()
+                val afterRestoreCount = diags.size
+                val restoreDiag = diags.lastOrNull()
+
+                // 直切热点 -> 热更新 -> 轮询
+                ips.set(listOf("192.168.43.1"))
+                gw.set(null)
+                lan.startServer(localPeerId = "peer_hot_order", preferredPort = 0, advertiseNsd = false)
+                val poll3 = lan.pollLocalNetworkChangeNow()
+                val afterHotspotCount = diags.size
+                val hotspotDiag = diags.lastOrNull()
+
+                assertTrue(
+                    "V11.8-P1-3 LanSyncServerController hot startServer preserves and dispatches network changes across offline, restore, and direct hotspot transitions",
+                    initialCount == 0 &&
+                        (poll1 || afterOfflineCount == 1) &&
+                        afterOfflineCount == 1 &&
+                        offlineDiag != null &&
+                        !offlineDiag.hasReachableLanIp &&
+                        offlineDiag.host == null &&
+                        (poll2 || afterRestoreCount == 2) &&
+                        afterRestoreCount == 2 &&
+                        restoreDiag != null &&
+                        restoreDiag.hasReachableLanIp &&
+                        restoreDiag.host == "192.168.50.22" &&
+                        (poll3 || afterHotspotCount == 3) &&
+                        afterHotspotCount == 3 &&
+                        hotspotDiag != null &&
+                        hotspotDiag.hasReachableLanIp &&
+                        hotspotDiag.host == "192.168.43.1",
+                    "counts=[$initialCount,$afterOfflineCount,$afterRestoreCount,$afterHotspotCount], polls=[$poll1,$poll2,$poll3], diags=$diags",
+                )
+            } finally {
+                lan.close()
+            }
         }
 
         println("ALL $passed V11.7 NATIVE TRANSPORT TESTS PASSED")
@@ -2378,7 +2776,8 @@ object V11TransportNativeTest {
     New-Item -ItemType Directory $sandboxDir | Out-Null
 
     $sources = @(
-        $lanSource,
+        $lanSource
+    ) + $lanExtSources + @(
         $webDavSource,
         $testKt
     ) + $stubFiles

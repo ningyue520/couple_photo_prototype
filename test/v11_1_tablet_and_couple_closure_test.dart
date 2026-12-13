@@ -1070,22 +1070,27 @@ void main() {
       expect(thirdDevice.space.me?.devices.length, 1);
       expect(thirdDevice.space.me?.devices.single.deviceName, '林晚的备用手机');
 
-      // 4) 切换到同步与流量审计 Tab：展开二级高级设置后校验真 ISO 局域网 QR 码（真实私网 IP，零 192.168.1.108 硬编码）
+      // 4) 切换到同步与备份 Tab：旧臃肿高级设置已彻底移除，点击「出示我的连线码」弹窗校验真 ISO 局域网 QR 码（真实私网 IP，零 192.168.1.108 硬编码）
       await tester.tap(find.byKey(const Key('co_manage_nav_sync')));
       await _pumpFrames(tester, 350);
       expect(find.byType(CoupleSyncCenterPage), findsOneWidget);
-      final syncAdvToggle = find.byKey(
-        const Key('sync_advanced_section_toggle'),
+      expect(
+        find.byKey(const Key('sync_advanced_section_toggle')),
+        findsNothing,
       );
-      await tester.ensureVisible(syncAdvToggle);
-      await tester.tap(syncAdvToggle);
+      final showQrBtn = find.byKey(const Key('sync_show_my_lan_qr_btn'));
+      await tester.ensureVisible(showQrBtn);
+      await tester.tap(showQrBtn);
       await _pumpFrames(tester, 300);
-      expect(find.byKey(const Key('local_lan_address_card')), findsOneWidget);
+      expect(find.byKey(const Key('sync_my_lan_qr_dialog')), findsOneWidget);
       final lanQr = tester.widget<StandardQrCodeView>(
         find.byKey(const Key('lan_fallback_qr_card')),
       );
       expect(lanQr.data, startsWith('lan://192.168.31.88:48712/'));
       expect(find.textContaining('192.168.1.108'), findsNothing);
+      expect(find.textContaining('192.168.31.88:48712'), findsNothing);
+      await tester.tap(find.byKey(const Key('sync_qr_dialog_close_btn')));
+      await _pumpFrames(tester, 250);
 
       // 切换到动态与回收站、默契挑图 Tab 均零异常
       await tester.tap(find.byKey(const Key('co_manage_nav_activity')));

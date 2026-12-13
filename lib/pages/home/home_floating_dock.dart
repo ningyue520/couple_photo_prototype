@@ -149,10 +149,10 @@ class _HomeFloatingDockState extends State<HomeFloatingDock>
       value: _effectiveDimmed ? 1.0 : 0.0,
       duration: const Duration(milliseconds: 220),
     );
-    _dockOpacityAnim = Tween<double>(begin: 1.0, end: 0.34).animate(_dimCtrl);
+    _dockOpacityAnim = Tween<double>(begin: 1.0, end: 0.86).animate(_dimCtrl);
     _dockScaleAnim = Tween<double>(
       begin: 1.0,
-      end: 0.93,
+      end: 0.985,
     ).chain(CurveTween(curve: Curves.easeOutCubic)).animate(_dimCtrl);
   }
 

@@ -359,6 +359,7 @@ class _MemoryPlayerPageState extends State<MemoryPlayerPage>
   int? _wakelockToken;
   int? _motionOwnerToken;
   bool _wasMutedBeforeTheater = false;
+  ImageConfiguration _cachedImageConfig = ImageConfiguration.empty;
 
   /// R1-P-08 / R1-D-105：暂停、后台、空相册或片尾回忆墙期间真正静音并停掉主 Ticker，实现静态 0fps 零耗电。
   void _syncPlaybackTicker() {
@@ -462,6 +463,7 @@ class _MemoryPlayerPageState extends State<MemoryPlayerPage>
   @override
   void didChangeDependencies() {
     super.didChangeDependencies();
+    _cachedImageConfig = createLocalImageConfiguration(context);
     if (AppMotion.reduceMotionOf(context)) {
       _stopLivePhotoPlayback();
     }
@@ -498,6 +500,15 @@ class _MemoryPlayerPageState extends State<MemoryPlayerPage>
         ),
       );
       TiltSensorService.instance.detach();
+      final theaterAssets = <String>{
+        for (final photo in (_persistedAlbum ?? widget.album).photos)
+          photo.assetPath,
+        for (final photo in widget.album.photos) photo.assetPath,
+      };
+      PhotoImageProviders.releaseHighResViewerCache(
+        assetPaths: theaterAssets,
+        configuration: _cachedImageConfig,
+      );
       if (isAmbientOwner &&
           !_wasMutedBeforeTheater &&
           SoundService.instance.isMuted.value) {

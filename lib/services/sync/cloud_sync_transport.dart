@@ -9,6 +9,7 @@ import 'package:flutter/foundation.dart';
 import 'package:flutter/services.dart';
 
 import '../../models/couple_space_model.dart';
+import '../../utils/sync_worker_isolate.dart';
 import 'couple_sync_protocol.dart';
 import 'lan_realtime_transport.dart';
 import 'webdav_sync_transport.dart';
@@ -2728,6 +2729,8 @@ class CloudSyncTransport
     final batches = _partitionWireEnvelopes(wireEnvelopes);
 
     final generation = _sessionGeneration;
+    final expectedSpaceId = _config!.spaceId;
+    final expectedDeviceId = _config!.deviceId;
     _setState(SyncTransportConnectionState.syncing);
     var totalAccepted = 0;
     var totalSent = 0;
@@ -2736,15 +2739,26 @@ class CloudSyncTransport
 
     try {
       for (final batch in batches) {
-        final bodyBytes = Uint8List.fromList(
-          utf8.encode(
-            jsonEncode(<String, Object?>{
-              'protocolVersion': kCoupleSyncProtocolVersion,
-              'deviceId': _config!.deviceId,
-              'envelopes': batch,
-            }),
-          ),
+        final batchJson = await SyncWorkerIsolate.instance.encodeJson(
+          <String, Object?>{
+            'protocolVersion': kCoupleSyncProtocolVersion,
+            'deviceId': expectedDeviceId,
+            'envelopes': batch,
+          },
+          complexityHint: batch.length * 8,
         );
+        if (_disposed ||
+            generation != _sessionGeneration ||
+            !_connected ||
+            _config == null ||
+            _config!.spaceId != expectedSpaceId ||
+            _config!.deviceId != expectedDeviceId) {
+          return SyncPushResult.failure(
+            errorCode: 'session_changed',
+            errorMessage: '云端同步会话已断开或切换，已取消旧批次发送',
+          );
+        }
+        final bodyBytes = Uint8List.fromList(utf8.encode(batchJson));
         final resp = await _sendAuthenticatedJson(
           method: 'POST',
           uri: uri,
@@ -4224,7 +4238,7 @@ class CloudSyncTransport
           );
     if (_disposed || plainJson == null || plainJson.isEmpty) return;
     try {
-      final decoded = jsonDecode(plainJson);
+      final decoded = await SyncWorkerIsolate.instance.decodeJson(plainJson);
       if (decoded is! Map) return;
       final state = CoViewState.fromJson(<String, dynamic>{
         for (final entry in decoded.entries) entry.key.toString(): entry.value,

@@ -1347,6 +1347,9 @@ class _CoupleActivityFeedPageState extends State<CoupleActivityFeedPage> {
                               subtitle: isFilterEmpty
                                   ? '其他分类下共有 ${allEvents.length} 条记录，点击下方可一键回到全部视图'
                                   : '双方的新照片、交换日记与整理动态会在 5 分钟窗口内智能折叠汇总于此',
+                              privacyBadgeLabel: widget.store.isPaired
+                                  ? '双人端到端加密 · 仅你们可见'
+                                  : '仅存本机 · 未配对',
                             ),
                             if (isFilterEmpty) ...<Widget>[
                               const SizedBox(height: 14),
@@ -1637,6 +1640,9 @@ class _CoupleActivityFeedPageState extends State<CoupleActivityFeedPage> {
             illustration: GalleryEmptyIllustration.vaultShield,
             title: '30 天共同回收站为空',
             subtitle: '双方移除的共管照片都会在此温和暂存 30 天，标明移入人并可随时一键救回',
+            privacyBadgeLabel: widget.store.isPaired
+                ? '双人端到端加密 · 仅你们可见'
+                : '仅存本机 · 未配对',
           ),
         ),
       );
@@ -2077,6 +2083,9 @@ class _CoupleActivityFeedPageState extends State<CoupleActivityFeedPage> {
                       illustration: GalleryEmptyIllustration.albumFrame,
                       title: '暂无「仅在我这里隐藏」的照片',
                       subtitle: '遇到伴侣很喜欢但自己暂时不想看到的照片时，可选择仅在自己视角隐藏',
+                      privacyBadgeLabel: widget.store.isPaired
+                          ? '仅在本机隐藏 · 伴侣视图不受影响'
+                          : '仅存本机安全区',
                     ),
                   ),
                 ),

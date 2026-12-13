@@ -1,6 +1,10 @@
 import java.io.File
 import java.io.FileInputStream
+import java.security.KeyStore
+import java.security.MessageDigest
+import java.util.Locale
 import java.util.Properties
+import org.gradle.api.GradleException
 
 plugins {
     id("com.android.application")
@@ -26,6 +30,13 @@ val releaseStoreFilePath = resolveSigningValue("storeFile", "WITHYOU_KEYSTORE_PA
 val releaseStorePassword = resolveSigningValue("storePassword", "WITHYOU_KEYSTORE_PASSWORD")
 val releaseKeyAlias = resolveSigningValue("keyAlias", "WITHYOU_KEY_ALIAS")
 val releaseKeyPassword = resolveSigningValue("keyPassword", "WITHYOU_KEY_PASSWORD")
+val expectedReleaseCertSha256 = resolveSigningValue("storeCertSha256", "WITHYOU_EXPECTED_CERT_SHA256")
+    ?.replace(":", "")
+    ?.replace(" ", "")
+    ?.lowercase(Locale.US)
+val allowDebugSignedRelease =
+    (findProperty("allowDebugSignedRelease")?.toString()?.trim()?.equals("true", ignoreCase = true) == true) ||
+        (System.getenv("WITHYOU_ALLOW_DEBUG_SIGNED_RELEASE")?.trim()?.equals("true", ignoreCase = true) == true)
 val resolvedReleaseStoreFile: File? = releaseStoreFilePath?.let { rawPath ->
     val direct = File(rawPath)
     if (direct.isAbsolute) direct else rootProject.file(rawPath)
@@ -34,6 +45,27 @@ val hasReleaseSigningConfig = resolvedReleaseStoreFile != null &&
     !releaseStorePassword.isNullOrEmpty() &&
     !releaseKeyAlias.isNullOrEmpty() &&
     !releaseKeyPassword.isNullOrEmpty()
+
+fun verifyReleaseKeystoreFingerprintIfConfigured() {
+    val expected = expectedReleaseCertSha256
+    if (expected.isNullOrEmpty()) return
+    val storeFile = resolvedReleaseStoreFile
+        ?: throw GradleException("Production release signing config missing keystore file.")
+    val ks = KeyStore.getInstance(KeyStore.getDefaultType())
+    FileInputStream(storeFile).use { fis ->
+        ks.load(fis, releaseStorePassword!!.toCharArray())
+    }
+    val cert = ks.getCertificate(releaseKeyAlias)
+        ?: throw GradleException("Keystore alias '$releaseKeyAlias' not found in production keystore.")
+    val actualHex = MessageDigest.getInstance("SHA-256")
+        .digest(cert.encoded)
+        .joinToString("") { b -> "%02x".format(b) }
+    if (actualHex != expected) {
+        throw GradleException(
+            "Production release signing certificate SHA-256 mismatch: expected=$expected actual=$actualHex",
+        )
+    }
+}
 
 android {
     namespace = "com.withyou.couple_photo_prototype"
@@ -70,12 +102,12 @@ android {
     buildTypes {
         configureEach { vcsInfo.include = false }
         release {
-            // 配置 android/key.properties 或环境变量时使用正式 Release Keystore；
-            // 未配置时平滑回退 debug 签名，确保老实机覆盖安装 100% 兼容。
-            signingConfig = if (hasReleaseSigningConfig) {
-                signingConfigs.getByName("release")
-            } else {
-                signingConfigs.getByName("debug")
+            // V12.0 M1 (B-01): 正式 release 严禁静默回退 debug 测试签名；仅在显式传入
+            // allowDebugSignedRelease=true 时才允许绑定 debug 签名，日常 R8 内测请使用 qaRelease。
+            if (hasReleaseSigningConfig) {
+                signingConfig = signingConfigs.getByName("release")
+            } else if (allowDebugSignedRelease) {
+                signingConfig = signingConfigs.getByName("debug")
             }
             isMinifyEnabled = true
             isShrinkResources = true
@@ -83,6 +115,11 @@ android {
                 getDefaultProguardFile("proguard-android-optimize.txt"),
                 "proguard-rules.pro",
             )
+        }
+        create("qaRelease") {
+            initWith(getByName("release"))
+            signingConfig = signingConfigs.getByName("debug")
+            matchingFallbacks += listOf("release")
         }
     }
 
@@ -107,6 +144,9 @@ android {
                 "META-INF/*.version",
             )
         }
+    }
+    testOptions {
+        unitTests.isReturnDefaultValues = true
     }
 }
 
@@ -155,6 +195,7 @@ dependencies {
     implementation("com.google.zxing:core:3.5.3")
     implementation("com.google.mlkit:image-labeling:17.0.9")
     implementation("com.google.mlkit:face-detection:16.1.7")
+    testImplementation("junit:junit:4.13.2")
 }
 
 kotlin {
@@ -165,4 +206,28 @@ kotlin {
 
 flutter {
     source = "../.."
+}
+
+val verifyProductionReleaseSigning = tasks.register("verifyProductionReleaseSigning") {
+    doLast {
+        if (!hasReleaseSigningConfig && !allowDebugSignedRelease) {
+            throw GradleException(
+                "Production release signing config missing: configure android/key.properties " +
+                    "(or WITHYOU_KEYSTORE_* env vars), or use assembleQaRelease / -PallowDebugSignedRelease=true for local QA.",
+            )
+        }
+        if (hasReleaseSigningConfig) {
+            verifyReleaseKeystoreFingerprintIfConfigured()
+        }
+    }
+}
+
+tasks.matching { task ->
+    task.name == "assembleRelease" ||
+        task.name == "packageRelease" ||
+        task.name == "bundleRelease" ||
+        task.name == "packageReleaseBundle" ||
+        task.name == "signReleaseBundle"
+}.configureEach {
+    dependsOn(verifyProductionReleaseSigning)
 }

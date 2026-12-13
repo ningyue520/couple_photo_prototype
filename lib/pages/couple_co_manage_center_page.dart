@@ -9,6 +9,7 @@ import '../services/haptics_service.dart';
 import '../services/sync/couple_library_bridge.dart';
 import '../services/sync/couple_space_store.dart';
 import '../services/sync/couple_sync_protocol.dart';
+import '../services/sync/sync_transfer_queue_models.dart';
 import '../services/vault_store.dart';
 import '../theme/app_motion.dart';
 import '../theme/app_theme.dart';
@@ -20,6 +21,7 @@ import '../widgets/glass_toast.dart';
 import '../widgets/optical_surface_card.dart';
 import '../widgets/spring_pressable.dart';
 import '../widgets/surface_texture_layer.dart';
+import '../widgets/sync_transfer_queue_sheet.dart';
 import 'couple_activity_feed_page.dart';
 import 'couple_match_triage_page.dart';
 import 'couple_space_hub_page.dart';
@@ -349,6 +351,8 @@ class CoupleCoManageCenterPage extends StatefulWidget {
     this.onConnectLanWithCandidates,
     this.onConnectWebDav,
     this.onConnectCloud,
+    this.webDavTransportFactory,
+    this.cloudTransportFactory,
     this.albumId = 'album_default',
     this.albumTitle = '双人默契挑图',
     this.candidatePhotoIds,
@@ -378,6 +382,8 @@ class CoupleCoManageCenterPage extends StatefulWidget {
   onConnectLanWithCandidates;
   final Future<bool> Function(SyncTransportConfig config)? onConnectWebDav;
   final Future<bool> Function(SyncTransportConfig config)? onConnectCloud;
+  final CoupleSyncTransport Function()? webDavTransportFactory;
+  final CoupleSyncTransport Function()? cloudTransportFactory;
   final String albumId;
   final String albumTitle;
   final List<String>? candidatePhotoIds;
@@ -543,8 +549,8 @@ class _CoupleCoManageCenterPageState extends State<CoupleCoManageCenterPage> {
         theme: _activeTheme,
         themeListenable: widget.themeListenable,
         themeResolver: widget.themeResolver,
-        title: '单人 0 字节外联公示',
-        subtitle: '未完成火漆配对前，应用严守纯离线零网络唤醒红线',
+        title: '仅保存在本机',
+        subtitle: '未配对伴侣前，照片与回忆全部留在当前设备，不会主动联网',
         sheetKey: const Key('solo_zero_network_audit_sheet'),
         builder: (sheetCtx) {
           return AnimatedBuilder(
@@ -595,7 +601,7 @@ class _CoupleCoManageCenterPageState extends State<CoupleCoManageCenterPage> {
                                   mainAxisSize: MainAxisSize.min,
                                   children: <Widget>[
                                     Text(
-                                      '当前会话累计外联流量',
+                                      '当前联网同步流量',
                                       maxLines: 2,
                                       overflow: TextOverflow.ellipsis,
                                       style:
@@ -632,7 +638,7 @@ class _CoupleCoManageCenterPageState extends State<CoupleCoManageCenterPage> {
                               borderRadius: BorderRadius.circular(999),
                             ),
                             child: Text(
-                              '暗室隔离 100%',
+                              '隐私暗室永不上传',
                               maxLines: 1,
                               overflow: TextOverflow.ellipsis,
                               style: ThemeTypography.monoMetaStyle(
@@ -661,21 +667,21 @@ class _CoupleCoManageCenterPageState extends State<CoupleCoManageCenterPage> {
                             theme: sheetTheme,
                             icon: Icons.wifi_off_rounded,
                             text:
-                                '未配对状态下，所有同步通道均保持休眠，不会主动联网，也不发送任何后台连接请求。',
+                                '未配对状态下不会主动联网，照片、留言与回忆全部只保存在本机。',
                           ),
                           const SizedBox(height: 10),
                           _ZeroNetworkBullet(
                             theme: sheetTheme,
                             icon: Icons.lock_outline_rounded,
                             text:
-                                '完成火漆扫码双向握手后，才允许按你手动选择的通道同步，隐私暗室永远 0% 接入。',
+                                '配对完成后，两台设备连上同一 Wi-Fi 或个人热点即会自动同步；隐私暗室永远只留在本机。',
                           ),
                           const SizedBox(height: 10),
                           _ZeroNetworkBullet(
                             theme: sheetTheme,
                             icon: Icons.receipt_long_outlined,
                             text:
-                                '已记录外联事件：${audit.recentEntries.length} 条（↑ ${_formatBytes(audit.totalBytesSent)} · ↓ ${_formatBytes(audit.totalBytesReceived)}）。',
+                                '当前同步记录：${audit.recentEntries.length} 条（上传 ${_formatBytes(audit.totalBytesSent)} · 下载 ${_formatBytes(audit.totalBytesReceived)}）。',
                           ),
                         ],
                       ),
@@ -692,7 +698,7 @@ class _CoupleCoManageCenterPageState extends State<CoupleCoManageCenterPage> {
                                 textScale >= 1.35);
                         final Widget previewBtn = Semantics(
                           button: true,
-                          label: '查看同步与审计详情',
+                          label: '查看同步设置',
                           child: SpringPressable(
                             key: const Key('solo_preview_sync_audit_btn'),
                             onTap: () {
@@ -725,7 +731,7 @@ class _CoupleCoManageCenterPageState extends State<CoupleCoManageCenterPage> {
                                 ),
                               ),
                               child: Text(
-                                '查看同步与审计详情',
+                                '查看同步设置',
                                 maxLines: 1,
                                 overflow: TextOverflow.ellipsis,
                                 style: ThemeTypography.bodyStyle(
@@ -739,7 +745,7 @@ class _CoupleCoManageCenterPageState extends State<CoupleCoManageCenterPage> {
                         );
                         final Widget ackBtn = Semantics(
                           button: true,
-                          label: '关闭单人零外联公示',
+                          label: '关闭本机隐私说明',
                           child: SpringPressable(
                             onTap: () {
                               if (ModalRoute.of(sheetCtx)?.isCurrent == true) {
@@ -892,13 +898,13 @@ class _CoupleCoManageCenterPageState extends State<CoupleCoManageCenterPage> {
               : '已与 $partnerName 共管 · ${space.spaceName}')
         : (widget.store.hasUnreadPartnerUnboundNotice
               ? '对方已解除双人绑定 · 本地回忆完整保留'
-              : '单人离线保护中 · 物理 0 字节外联');
+              : '仅保存在本机 · 连线后自动同步');
     final double maxPillWidth = spec.width <= 340.0
         ? 96.0
         : math.max(108.0, spec.width * 0.34);
     final String statusPillText = isPaired
-        ? (liveConnected ? '已连线' : '等待同 Wi-Fi')
-        : (spec.width <= 340.0 ? '0 外联' : '0 外联公示');
+        ? (liveConnected ? '已连线' : '等待连线')
+        : (spec.width <= 340.0 ? '仅本机' : '仅本机保存');
 
     return Center(
       child: ConstrainedBox(
@@ -954,71 +960,104 @@ class _CoupleCoManageCenterPageState extends State<CoupleCoManageCenterPage> {
                     minHeight: compactBar ? 38 : 44,
                     maxWidth: maxPillWidth,
                   ),
-                  child: Semantics(
-                    button: true,
-                    label: isPaired
-                        ? '连接状态：$statusPillText，点击查看同步与备份'
-                        : '查看单人 0 字节外联公示',
-                    child: SpringPressable(
-                      key: const Key('co_manage_status_pill'),
-                      onTap: isPaired
-                          ? () => _selectTab(CoupleCoManageTab.sync)
-                          : _openSoloZeroNetworkSheet,
-                      borderRadius: 999,
-                      child: Center(
-                        widthFactor: 1,
-                        child: Container(
-                          constraints: BoxConstraints(
-                            minHeight: compactBar ? 38 : 44,
-                          ),
-                          padding: EdgeInsets.symmetric(
-                            horizontal: spec.width <= 340.0 ? 9 : 12,
-                            vertical: compactBar ? 6 : 9,
-                          ),
-                          decoration: BoxDecoration(
-                            color: activeTheme.cardSurfaceBg,
-                            borderRadius: BorderRadius.circular(999),
-                            border: Border.all(
-                              color: activeTheme.cardBorderColor,
-                              width: 0.6,
+                  child: ValueListenableBuilder<SyncTransferQueueSnapshot>(
+                    valueListenable: widget.store.transferQueueListenable,
+                    builder: (pillCtx, queueSnap, _) {
+                      final bool showQueueStatus =
+                          isPaired &&
+                          (queueSnap.isActive || queueSnap.hasFailures);
+                      final String pillLabel = showQueueStatus
+                          ? (queueSnap.isActive
+                                ? '传图 ${queueSnap.formattedProgressLabel}'
+                                : '${queueSnap.failedCount} 失败')
+                          : statusPillText;
+                      return Semantics(
+                        button: true,
+                        label: showQueueStatus
+                            ? '当前进度：$pillLabel，点击查看传输队列明细'
+                            : (isPaired
+                                  ? '连接状态：$pillLabel，点击查看同步与备份'
+                                  : '查看本机保存与同步说明'),
+                        child: SpringPressable(
+                          key: const Key('co_manage_status_pill'),
+                          onTap: showQueueStatus
+                              ? () => unawaited(
+                                  showSyncTransferQueueSheet(
+                                    context,
+                                    store: widget.store,
+                                    theme: activeTheme,
+                                  ),
+                                )
+                              : (isPaired
+                                    ? () => _selectTab(CoupleCoManageTab.sync)
+                                    : _openSoloZeroNetworkSheet),
+                          borderRadius: 999,
+                          child: Center(
+                            widthFactor: 1,
+                            child: Container(
+                              constraints: BoxConstraints(
+                                minHeight: compactBar ? 38 : 44,
+                              ),
+                              padding: EdgeInsets.symmetric(
+                                horizontal: spec.width <= 340.0 ? 9 : 12,
+                                vertical: compactBar ? 6 : 9,
+                              ),
+                              decoration: BoxDecoration(
+                                color: activeTheme.cardSurfaceBg,
+                                borderRadius: BorderRadius.circular(999),
+                                border: Border.all(
+                                  color: showQueueStatus && queueSnap.hasFailures
+                                      ? activeTheme.accent.withValues(alpha: 0.45)
+                                      : activeTheme.cardBorderColor,
+                                  width: 0.6,
+                                ),
+                              ),
+                              child: Row(
+                                mainAxisSize: MainAxisSize.min,
+                                children: <Widget>[
+                                  Container(
+                                    width: 7,
+                                    height: 7,
+                                    decoration: BoxDecoration(
+                                      shape: BoxShape.circle,
+                                      color: showQueueStatus
+                                          ? (queueSnap.isActive
+                                                ? activeTheme.successColor
+                                                : activeTheme.accent)
+                                          : (isPaired
+                                                ? (liveConnected
+                                                      ? activeTheme.successColor
+                                                      : activeTheme.textSecondary
+                                                            .withValues(
+                                                              alpha: 0.55,
+                                                            ))
+                                                : activeTheme.successColor
+                                                      .withValues(
+                                                        alpha: 0.72,
+                                                      )),
+                                    ),
+                                  ),
+                                  const SizedBox(width: 6),
+                                  Flexible(
+                                    child: Text(
+                                      pillLabel,
+                                      maxLines: 1,
+                                      overflow: TextOverflow.ellipsis,
+                                      style:
+                                          ThemeTypography.editorialCaptionStyle(
+                                            color: activeTheme.textPrimary,
+                                            fontSize: 11.6,
+                                            fontWeight: FontWeight.w500,
+                                          ),
+                                    ),
+                                  ),
+                                ],
+                              ),
                             ),
                           ),
-                          child: Row(
-                            mainAxisSize: MainAxisSize.min,
-                            children: <Widget>[
-                              Container(
-                                width: 7,
-                                height: 7,
-                                decoration: BoxDecoration(
-                                  shape: BoxShape.circle,
-                                  color: isPaired
-                                      ? (liveConnected
-                                            ? activeTheme.successColor
-                                            : activeTheme.textSecondary
-                                                  .withValues(alpha: 0.55))
-                                      : activeTheme.successColor.withValues(
-                                          alpha: 0.72,
-                                        ),
-                                ),
-                              ),
-                              const SizedBox(width: 6),
-                              Flexible(
-                                child: Text(
-                                  statusPillText,
-                                  maxLines: 1,
-                                  overflow: TextOverflow.ellipsis,
-                                  style: ThemeTypography.editorialCaptionStyle(
-                                    color: activeTheme.textPrimary,
-                                    fontSize: 11.6,
-                                    fontWeight: FontWeight.w500,
-                                  ),
-                                ),
-                              ),
-                            ],
-                          ),
                         ),
-                      ),
-                    ),
+                      );
+                    },
                   ),
                 ),
               ),
@@ -1118,7 +1157,7 @@ class _CoupleCoManageCenterPageState extends State<CoupleCoManageCenterPage> {
                           const SizedBox(width: 10),
                           Expanded(
                             child: Text(
-                              '当前单人未配对 · 正在查看 0 外联与同步详情',
+                              '当前仅保存在本机 · 正在查看同步设置',
                               maxLines: 2,
                               overflow: TextOverflow.ellipsis,
                               style: ThemeTypography.editorialCaptionStyle(
@@ -1417,7 +1456,7 @@ class _CoupleCoManageCenterPageState extends State<CoupleCoManageCenterPage> {
                 const SizedBox(width: 6),
                 Expanded(
                   child: Text(
-                    '端到端加密 · 暗室 0% 入队',
+                    '隐私暗室永不上传',
                     maxLines: 1,
                     overflow: TextOverflow.ellipsis,
                     style: ThemeTypography.monoMetaStyle(
@@ -1602,6 +1641,8 @@ class _CoupleCoManageCenterPageState extends State<CoupleCoManageCenterPage> {
         onConnectLanWithCandidates: widget.onConnectLanWithCandidates,
         onConnectWebDav: widget.onConnectWebDav,
         onConnectCloud: widget.onConnectCloud,
+        webDavTransportFactory: widget.webDavTransportFactory,
+        cloudTransportFactory: widget.cloudTransportFactory,
         onOpenPairingHub: () => _selectTab(CoupleCoManageTab.space),
         onAddMyDevice: () => _selectTab(CoupleCoManageTab.space),
       ),

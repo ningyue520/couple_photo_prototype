@@ -9,6 +9,7 @@ import 'package:material_ui/material_ui.dart';
 import '../theme/app_motion.dart';
 import '../theme/app_theme.dart';
 import '../theme/gallery_theme_pack.dart';
+import '../utils/shader_warmup_service.dart';
 
 /// 长虹毛玻璃竖纹暗室锁幕的实际渲染路径。
 enum FlutedGlassVeilRenderMode {
@@ -162,7 +163,6 @@ class FlutedGlassVeilBackground extends StatefulWidget {
   @visibleForTesting
   static void resetShaderCacheForTesting() {
     _FlutedGlassVeilBackgroundState._cachedProgram = null;
-    _FlutedGlassVeilBackgroundState._inFlightLoad = null;
     _FlutedGlassVeilBackgroundState._globalLoadFailed = false;
   }
 
@@ -206,7 +206,6 @@ class FlutedGlassVeilBackground extends StatefulWidget {
 class _FlutedGlassVeilBackgroundState extends State<FlutedGlassVeilBackground>
     with TickerProviderStateMixin, WidgetsBindingObserver {
   static ui.FragmentProgram? _cachedProgram;
-  static Future<ui.FragmentProgram>? _inFlightLoad;
   static bool _globalLoadFailed = false;
 
   /// 18 秒极慢底晕节流步进（~25fps / 40ms），相比 120Hz 满帧可降 GPU 负载 ~79%，视觉零差异。
@@ -355,13 +354,24 @@ class _FlutedGlassVeilBackgroundState extends State<FlutedGlassVeilBackground>
       if (_usesGlobalCache && _cachedProgram != null) {
         program = _cachedProgram!;
       } else if (_usesGlobalCache) {
-        final Future<ui.FragmentProgram> inFlight = _inFlightLoad ??=
-            ui.FragmentProgram.fromAsset(
+        final ui.FragmentProgram? loaded =
+            ShaderWarmupService.cachedProgram(
               FlutedGlassVeilBackground.shaderAssetPath,
-            ).whenComplete(() {
-              _inFlightLoad = null;
+            ) ??
+            await ShaderWarmupService.loadOrGet(
+              FlutedGlassVeilBackground.shaderAssetPath,
+            );
+        if (loaded == null) {
+          _globalLoadFailed = true;
+          if (!_disposed && mounted) {
+            setState(() {
+              _shaderFailed = true;
+              _disposeShader();
             });
-        final ui.FragmentProgram loaded = await inFlight;
+            _syncFlowAnimation();
+          }
+          return;
+        }
         _cachedProgram = loaded;
         program = loaded;
       } else {

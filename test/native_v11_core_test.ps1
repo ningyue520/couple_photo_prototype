@@ -8,6 +8,21 @@ $thumbCacheSource = Join-Path $kotlinDir 'ThumbPyramidCache.kt'
 $hapticSource = Join-Path $kotlinDir 'HapticCompositionEngine.kt'
 $channelSource = Join-Path $kotlinDir 'CoupleSyncChannelController.kt'
 $lanSource = Join-Path $kotlinDir 'LanSyncServerController.kt'
+$splitSyncSources = @(
+    (Join-Path $kotlinDir 'CoupleSyncChannelSpec.kt'),
+    (Join-Path $kotlinDir 'CoupleSyncChannelCryptoExt.kt'),
+    (Join-Path $kotlinDir 'CoupleSyncChannelSecurityExt.kt'),
+    (Join-Path $kotlinDir 'CoupleSyncChannelDbAndMediaExt.kt'),
+    (Join-Path $kotlinDir 'CoupleSyncChannelLanExt.kt'),
+    (Join-Path $kotlinDir 'CoupleSyncChannelWebDavAndEventsExt.kt'),
+    (Join-Path $kotlinDir 'LanSyncProtocolSpec.kt'),
+    (Join-Path $kotlinDir 'LanSyncProtocolCodec.kt'),
+    (Join-Path $kotlinDir 'LanSyncProtocolDiscovery.kt'),
+    (Join-Path $kotlinDir 'LanSyncServerSessionExt.kt'),
+    (Join-Path $kotlinDir 'LanSyncServerInboundExt.kt'),
+    (Join-Path $kotlinDir 'LanSyncServerDiscoveryExt.kt'),
+    (Join-Path $kotlinDir 'LanSyncNetworkHelpers.kt')
+)
 $webDavSource = Join-Path $kotlinDir 'WebDavSyncController.kt'
 $errorClassifierSource = Join-Path $kotlinDir 'ErrorClassifier.kt'
 $storageGateSource = Join-Path $kotlinDir 'StorageMaintenanceGate.kt'
@@ -15,7 +30,7 @@ $qrScannerSource = Join-Path $kotlinDir 'QrScannerController.kt'
 $backupCtrlSource = Join-Path $kotlinDir 'BackupArchiveController.kt'
 $waxCtrlSource = Join-Path $kotlinDir 'WaxEnvelopeController.kt'
 
-foreach ($src in @(
+foreach ($src in (@(
     $cryptoSource,
     $relationalDbSource,
     $thumbCacheSource,
@@ -28,7 +43,7 @@ foreach ($src in @(
     $qrScannerSource,
     $backupCtrlSource,
     $waxCtrlSource
-)) {
+) + $splitSyncSources)) {
     if (!(Test-Path $src)) {
         throw "Required Kotlin source not found at $src"
     }
@@ -1524,7 +1539,17 @@ object V11CoreNativeTest {
                     QrScannerSpec.isForbiddenImagePath("/data/files/user_photos/secret.wyv") &&
                     QrScannerSpec.isForbiddenImagePath("/data/files/vault_media/a.wyvm") &&
                     QrScannerSpec.isForbiddenImagePath("../escape/qr.png") &&
-                    !QrScannerSpec.isForbiddenImagePath("/data/files/user_photos/invite_qr.png"),
+                    !QrScannerSpec.isForbiddenImagePath("/data/files/user_photos/invite_qr.png") &&
+                    !QrScannerSpec.isForbiddenPickedContentUri("content://com.android.externalstorage.documents/document/primary%3APictures%2Finvite_qr_pixel_A.png") &&
+                    !QrScannerSpec.isForbiddenPickedContentUri("content://com.android.externalstorage.documents/document/primary%3APictures%2Finvite..png") &&
+                    !QrScannerSpec.isForbiddenPickedContentUri("content://com.android.externalstorage.documents/document/primary%3APictures%2Finvite%2e%2epng") &&
+                    !QrScannerSpec.isForbiddenPickedContentUri("content://com.android.providers.media.documents/document/image%3A98765") &&
+                    QrScannerSpec.isForbiddenPickedContentUri("content://com.android.externalstorage.documents/document/primary%3A..%2Fsecret.png") &&
+                    QrScannerSpec.isForbiddenPickedContentUri("content://com.android.externalstorage.documents/document/primary%3APictures%2F..%2Fsecret.png") &&
+                    QrScannerSpec.isForbiddenPickedContentUri("content://com.android.externalstorage.documents/document/primary%3APictures%2F%25252e%25252e%2Fsecret.png") &&
+                    QrScannerSpec.isForbiddenPickedContentUri("content://com.android.externalstorage.documents/document/primary%3A..%2Fprivate_vault%2Fqr.png") &&
+                    QrScannerSpec.isForbiddenPickedContentUri("content://com.android.externalstorage.documents/document/primary%3APictures%2F%25252e%25252e%2Fsecret.png") &&
+                    QrScannerSpec.isForbiddenPickedContentUri("content://com.withyou.couple_photo_prototype.fileprovider/root/files/vault.png"),
             )
             gate.reset()
             assertTrue("ScanDebounceGate.reset allows immediate re-emission", gate.shouldEmit("withyou:pair:002", nowMs = 2206L))
@@ -2692,7 +2717,8 @@ object V11CoreNativeTest {
         $hapticSource,
         $lanSource,
         $webDavSource,
-        $channelSource,
+        $channelSource
+    ) + $splitSyncSources + @(
         $extractedQrSpecKt,
         $extractedThrottleStoresKt,
         $testKt

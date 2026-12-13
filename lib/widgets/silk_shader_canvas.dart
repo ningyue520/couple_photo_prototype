@@ -6,6 +6,7 @@ import 'package:flutter/scheduler.dart';
 import 'package:material_ui/material_ui.dart';
 
 import '../theme/app_theme.dart';
+import '../utils/shader_warmup_service.dart';
 import 'theme_transition_scope.dart';
 
 /// Apple Music 级 GPU 片元着色器（GLSL）自适应流光丝绸画布：
@@ -108,9 +109,13 @@ class _SilkShaderCanvasState extends State<SilkShaderCanvas>
       return;
     }
     try {
-      _cachedProgram ??= await ui.FragmentProgram.fromAsset(
-        'shaders/silk_aura.frag',
-      );
+      _cachedProgram ??=
+          ShaderWarmupService.cachedProgram('shaders/silk_aura.frag') ??
+          await ShaderWarmupService.loadOrGet('shaders/silk_aura.frag');
+      if (_cachedProgram == null) {
+        _loadFailed = true;
+        return;
+      }
       if (!mounted) {
         return;
       }

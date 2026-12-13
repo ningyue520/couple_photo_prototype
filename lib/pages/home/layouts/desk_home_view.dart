@@ -130,6 +130,7 @@ class DeskHomeCategoryPage extends StatefulWidget {
   const DeskHomeCategoryPage({
     super.key,
     required this.category,
+    this.libraryStore,
     required this.filteredAlbums,
     required this.theme,
     required this.themeId,
@@ -146,6 +147,7 @@ class DeskHomeCategoryPage extends StatefulWidget {
     required this.capsule,
     required this.capsuleDismissed,
     required this.capsuleWidget,
+    this.smartSuggestionWidget,
     required this.motionEntries,
     this.motionEntryWidget,
     required this.onOpenAlbum,
@@ -167,6 +169,7 @@ class DeskHomeCategoryPage extends StatefulWidget {
   });
 
   final String category;
+  final AlbumLibraryStore? libraryStore;
   final List<AlbumModel> filteredAlbums;
   final AdaptivePhotoTheme theme;
   final GalleryThemeId themeId;
@@ -183,6 +186,7 @@ class DeskHomeCategoryPage extends StatefulWidget {
   final MemoriesCapsulePayload? capsule;
   final bool capsuleDismissed;
   final Widget? capsuleWidget;
+  final Widget? smartSuggestionWidget;
   final List<LibraryPhotoEntry> motionEntries;
   final Widget? motionEntryWidget;
   final ValueChanged<AlbumModel> onOpenAlbum;
@@ -574,6 +578,7 @@ class _DeskHomeCategoryPageState extends State<DeskHomeCategoryPage> {
               // 下半区：2–3 列精装分册网格 + 末尾虚线新建卡位
               _DeskSubcategoryAlbumsGridSliver(
                 category: widget.category,
+                libraryStore: widget.libraryStore,
                 albums: albums,
                 theme: theme,
                 themeId: widget.themeId,
@@ -598,6 +603,15 @@ class _DeskHomeCategoryPageState extends State<DeskHomeCategoryPage> {
                   Padding(
                     padding: EdgeInsets.fromLTRB(hPad, 6, hPad, 12),
                     child: widget.capsuleWidget!,
+                  ),
+                ),
+              ),
+            if (widget.smartSuggestionWidget != null)
+              SliverToBoxAdapter(
+                child: constrainStage(
+                  Padding(
+                    padding: EdgeInsets.fromLTRB(hPad, 2, hPad, 12),
+                    child: widget.smartSuggestionWidget!,
                   ),
                 ),
               ),
@@ -644,6 +658,15 @@ class _DeskHomeCategoryPageState extends State<DeskHomeCategoryPage> {
                   Padding(
                     padding: EdgeInsets.fromLTRB(hPad, 0, hPad, sectionGap),
                     child: widget.capsuleWidget!,
+                  ),
+                ),
+              ),
+            if (widget.smartSuggestionWidget != null)
+              SliverToBoxAdapter(
+                child: constrainMainFrameStage(
+                  Padding(
+                    padding: EdgeInsets.fromLTRB(hPad, 0, hPad, sectionGap),
+                    child: widget.smartSuggestionWidget!,
                   ),
                 ),
               ),
@@ -975,11 +998,26 @@ class _DeskHomeCategoryPageState extends State<DeskHomeCategoryPage> {
                     child: widget.capsuleWidget!,
                   ),
                 ),
+              if (widget.smartSuggestionWidget != null)
+                SliverToBoxAdapter(
+                  child: Padding(
+                    padding: EdgeInsets.fromLTRB(
+                      0,
+                      widget.capsuleWidget != null ? 0 : 6,
+                      0,
+                      14,
+                    ),
+                    child: widget.smartSuggestionWidget!,
+                  ),
+                ),
               SliverToBoxAdapter(
                 child: Padding(
                   padding: EdgeInsets.fromLTRB(
                     0,
-                    widget.capsuleWidget != null ? 2 : 6,
+                    (widget.capsuleWidget != null ||
+                            widget.smartSuggestionWidget != null)
+                        ? 2
+                        : 6,
                     0,
                     12,
                   ),
@@ -1120,6 +1158,9 @@ class _DeskHomeCategoryPageState extends State<DeskHomeCategoryPage> {
     );
     return _DeskSubcategoryAlbumGridCard(
       album: album,
+      libraryStore: widget.libraryStore,
+      themeId: widget.themeId,
+      ambientTintEnabled: widget.ambientTintEnabled,
       pageTheme: theme,
       albumTheme: albumTheme,
       screenWidth: paneWidth,
@@ -1264,6 +1305,9 @@ class _DeskHomeCategoryPageState extends State<DeskHomeCategoryPage> {
                     );
                     return _DeskSubcategoryAlbumGridCard(
                       album: album,
+                      libraryStore: widget.libraryStore,
+                      themeId: widget.themeId,
+                      ambientTintEnabled: widget.ambientTintEnabled,
                       pageTheme: theme,
                       albumTheme: albumTheme,
                       screenWidth: cellW * 2.0,
@@ -1450,6 +1494,7 @@ class _DeskHomeCategoryPageState extends State<DeskHomeCategoryPage> {
                       const SliverToBoxAdapter(child: SizedBox(height: 6)),
                       _DeskSubcategoryAlbumsGridSliver(
                         category: widget.category,
+                        libraryStore: widget.libraryStore,
                         albums: albums,
                         theme: theme,
                         themeId: widget.themeId,
@@ -2555,6 +2600,7 @@ class _DeskSubcategoryOverviewCardState
 class _DeskSubcategoryAlbumsGridSliver extends StatelessWidget {
   const _DeskSubcategoryAlbumsGridSliver({
     required this.category,
+    this.libraryStore,
     required this.albums,
     required this.theme,
     required this.themeId,
@@ -2571,6 +2617,7 @@ class _DeskSubcategoryAlbumsGridSliver extends StatelessWidget {
   });
 
   final String category;
+  final AlbumLibraryStore? libraryStore;
   final List<AlbumModel> albums;
   final AdaptivePhotoTheme theme;
   final GalleryThemeId themeId;
@@ -2627,6 +2674,9 @@ class _DeskSubcategoryAlbumsGridSliver extends StatelessWidget {
       );
       return _DeskSubcategoryAlbumGridCard(
         album: album,
+        libraryStore: libraryStore,
+        themeId: themeId,
+        ambientTintEnabled: ambientTintEnabled,
         pageTheme: theme,
         albumTheme: albumTheme,
         screenWidth: screenWidth,
@@ -2727,6 +2777,9 @@ class _DeskSubcategoryAlbumsGridSliver extends StatelessWidget {
 class _DeskSubcategoryAlbumGridCard extends StatelessWidget {
   const _DeskSubcategoryAlbumGridCard({
     required this.album,
+    this.libraryStore,
+    this.themeId,
+    this.ambientTintEnabled = false,
     required this.pageTheme,
     required this.albumTheme,
     required this.screenWidth,
@@ -2738,6 +2791,9 @@ class _DeskSubcategoryAlbumGridCard extends StatelessWidget {
   });
 
   final AlbumModel album;
+  final AlbumLibraryStore? libraryStore;
+  final GalleryThemeId? themeId;
+  final bool ambientTintEnabled;
   final AdaptivePhotoTheme pageTheme;
   final AdaptivePhotoTheme albumTheme;
   final double screenWidth;
@@ -2758,6 +2814,31 @@ class _DeskSubcategoryAlbumGridCard extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
+    final store = libraryStore;
+    if (store == null) {
+      return _buildCard(context, album, albumTheme);
+    }
+    return ValueListenableBuilder<int>(
+      valueListenable: store.albumRevisionListenable(album.albumId),
+      builder: (context, _, _) {
+        final effectiveAlbum = store.albumById(album.albumId) ?? album;
+        final effectiveAlbumTheme = themeId != null
+            ? AdaptivePhotoTheme.fromAlbumWithPack(
+                effectiveAlbum,
+                themeId: themeId!,
+                ambientTintEnabled: ambientTintEnabled,
+              )
+            : albumTheme;
+        return _buildCard(context, effectiveAlbum, effectiveAlbumTheme);
+      },
+    );
+  }
+
+  Widget _buildCard(
+    BuildContext context,
+    AlbumModel album,
+    AdaptivePhotoTheme albumTheme,
+  ) {
     final pack = pageTheme.pack;
     final cover = album.coverPhotoOrNull;
     final double cardRadius = (pack.cardRadius * 0.84).clamp(16.0, 20.0);

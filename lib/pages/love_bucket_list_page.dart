@@ -23,6 +23,7 @@ import '../theme/app_motion.dart';
 import '../theme/app_theme.dart';
 import '../theme/app_window_spec.dart';
 import '../theme/theme_typography.dart';
+import '../utils/ambient_repeat_guard.dart';
 import '../utils/image_providers.dart';
 import '../widgets/app_responsive_stage.dart';
 import '../widgets/bucket_photo_picker_sheet.dart';
@@ -4332,6 +4333,8 @@ class _Volume2HiddenCeremonyOverlayState
     with TickerProviderStateMixin {
   late final AnimationController _crackCtrl;
   late final AnimationController _ambientCtrl;
+  late final AmbientRepeatGuard _ambientGuard;
+  bool _ambientAllowed = false;
   late final List<WaxBurstParticle> _particles;
   bool _crackingStarted = false;
   bool _revealed = false;
@@ -4350,22 +4353,39 @@ class _Volume2HiddenCeremonyOverlayState
       vsync: this,
       duration: const Duration(milliseconds: 3200),
     );
+    _ambientGuard = AmbientRepeatGuard(
+      idleTimeout: const Duration(seconds: 5),
+      onPlaybackAllowedChanged: (allowed) {
+        if (!mounted || _ambientAllowed == allowed) return;
+        _ambientAllowed = allowed;
+        _syncAmbient();
+      },
+    );
     _particles = WaxBurstParticle.generate(20260520, count: 42);
   }
 
   @override
   void didChangeDependencies() {
     super.didChangeDependencies();
+    _ambientGuard.updateFromContext(context, externalEnabled: !_crackingStarted);
+    _syncAmbient();
+  }
+
+  void _syncAmbient() {
+    if (!mounted) return;
     final reduceMotion = AppMotion.reduceMotionOf(context);
-    if (!reduceMotion && !_crackingStarted && !_ambientCtrl.isAnimating) {
-      _ambientCtrl.repeat();
-    } else if (reduceMotion && _ambientCtrl.isAnimating) {
+    if (!reduceMotion && !_crackingStarted && _ambientAllowed) {
+      if (!_ambientCtrl.isAnimating) {
+        _ambientCtrl.repeat();
+      }
+    } else if (_ambientCtrl.isAnimating) {
       _ambientCtrl.stop();
     }
   }
 
   @override
   void dispose() {
+    _ambientGuard.dispose();
     _crackHapticTimer?.cancel();
     _sparkleHapticTimer?.cancel();
     _crackCtrl.removeStatusListener(_onCrackStatus);
@@ -4384,6 +4404,7 @@ class _Volume2HiddenCeremonyOverlayState
     if (_crackingStarted) return;
     final reduceMotion = AppMotion.reduceMotionOf(context);
     setState(() => _crackingStarted = true);
+    _ambientGuard.setExternalEnabled(false);
     _ambientCtrl.stop();
 
     unawaited(HapticsService.instance.trigger(HapticCue.lightTap));

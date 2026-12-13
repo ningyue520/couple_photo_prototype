@@ -351,6 +351,7 @@ class _VisionClusterPageState extends State<VisionClusterPage> {
                           theme: liveTheme,
                           icon: widget.category.icon,
                           title: '「${widget.category.label}」暂无公开照片',
+                          privacyBadgeLabel: '本机离线识图 · 零云端分析',
                           padding: spec.isCompactHeight
                               ? const EdgeInsets.symmetric(
                                   horizontal: 24,

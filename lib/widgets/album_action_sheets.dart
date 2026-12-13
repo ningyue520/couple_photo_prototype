@@ -1317,6 +1317,7 @@ Future<String?> showMovePhotosSheet(
                 illustration: GalleryEmptyIllustration.albumFrame,
                 title: '还没有其他相册',
                 subtitle: '点右上角新建一个吧',
+                privacyBadgeLabel: '相册仅存本机安全区',
               ),
             )
           else

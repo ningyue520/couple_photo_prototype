@@ -96,6 +96,13 @@ class LocalMediaPickerPage extends StatefulWidget {
   final BackgroundImportCoordinator? importCoordinator;
   final LocalMediaGalleryService? galleryService;
 
+  /// 仅当本次后台导入确有成功入库照片且图库快照已持久化成功时才允许播放成功庆祝触感。
+  static bool shouldTriggerImportSuccessHaptic(
+    BackgroundImportSummary summary,
+  ) {
+    return summary.succeededCount > 0 && !summary.persistenceFailed;
+  }
+
   @override
   State<LocalMediaPickerPage> createState() => _LocalMediaPickerPageState();
 }
@@ -545,13 +552,10 @@ class _LocalMediaPickerPageState extends State<LocalMediaPickerPage>
         spaceSaver: widget.libraryStore.spaceSaverEnabled,
         libraryStore: widget.libraryStore,
         onCompleted: (summary) async {
-          try {
-            await widget.libraryStore.flushChanges();
-          } catch (_) {
-            // 后台落盘异常交由用户重试或下次启动自愈，不阻断主线程。
-          }
-          if (summary.succeededCount > 0) {
+          if (LocalMediaPickerPage.shouldTriggerImportSuccessHaptic(summary)) {
             V3HapticsBridge.trigger('heart_bloom');
+          } else if (summary.persistenceFailed) {
+            V3HapticsBridge.trigger('error_tick');
           }
         },
       );
@@ -1721,6 +1725,7 @@ class _LocalMediaPickerPageState extends State<LocalMediaPickerPage>
             illustration: GalleryEmptyIllustration.albumFrame,
             title: '当前目录照片已全部收录',
             subtitle: '已自动隐藏重复项，可随时显示已收录照片。',
+            privacyBadgeLabel: '本机挑选 · 不上传原图',
             actionLabel: '显示已收录照片',
             actionKey: const Key('picker_show_imported_empty_btn'),
             onAction: () {
@@ -1739,6 +1744,7 @@ class _LocalMediaPickerPageState extends State<LocalMediaPickerPage>
           title: _filter == _PickerMediaFilter.animatedOnly
               ? '当前分类暂未发现实况或动图'
               : '这个相册目录里还没有照片',
+          privacyBadgeLabel: '本机挑选 · 不上传原图',
           actionLabel: (_filter == _PickerMediaFilter.animatedOnly && _hasMore)
               ? '继续扫描更多照片'
               : null,

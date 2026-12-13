@@ -14,12 +14,11 @@ import 'services/memory_interaction_store.dart';
 import 'services/offline_vision_service.dart';
 import 'services/photo_warmup_service.dart';
 import 'services/rituals_store.dart';
-import 'services/sync/cloud_sync_transport.dart';
+import 'services/startup_digest_service.dart';
 import 'services/sync/couple_library_bridge.dart';
 import 'services/sync/couple_space_store.dart';
 import 'services/sync/couple_sync_protocol.dart';
 import 'services/sync/lan_realtime_transport.dart';
-import 'services/sync/webdav_sync_transport.dart';
 import 'services/vault_store.dart';
 import 'services/voice_note_service.dart';
 import 'theme/app_motion.dart';
@@ -27,6 +26,10 @@ import 'theme/app_theme.dart';
 import 'theme/app_window_spec.dart';
 import 'theme/gallery_theme_pack.dart';
 import 'theme/theme_typography.dart';
+import 'utils/image_providers.dart';
+import 'utils/render_perf_governor.dart';
+import 'utils/scroll_aware_io_scheduler.dart';
+import 'utils/shader_warmup_service.dart';
 import 'widgets/intro_ritual_overlay.dart';
 
 /// V10.0 日夜自适应冷启动占位底色（与原生 styles.xml / values-night/styles.xml 100% 一致，消灭冷启动黑闪）。
@@ -151,13 +154,20 @@ class _CouplePhotoAppState extends State<CouplePhotoApp>
   bool _disposed = false;
   int _lastSyncedLibraryRevision = -1;
   int _lastSyncedPreferencesRevision = -1;
-  bool _pendingWidgetSyncLibraryChanged = false;
+  String? _lastWidgetDeliveryPath;
+  int _dirtyVisionLibraryRevision = -1;
+  int _indexedVisionLibraryRevision = -1;
+  bool get _shouldPersistStartupDigest =>
+      widget.libraryStoreOverride == null && widget.albumOverride == null;
 
   /// 顶层多任务栏实时模糊防窥遮罩显隐态：
   /// `_privacyShieldActive` 控制不透明度（inactive/paused 时 1.0，resumed 时丝滑淡出至 0.0）；
   /// `_privacyShieldMounted` 控制节点挂载（常态 0 GPU/BackdropFilter 开销）。
   bool _privacyShieldActive = false;
   bool _privacyShieldMounted = false;
+  StartupHomeDigest? _startupDigest;
+  final RenderPerfTransitionObserver _transitionPerfObserver =
+      RenderPerfTransitionObserver();
 
   @override
   void initState() {
@@ -183,16 +193,12 @@ class _CouplePhotoAppState extends State<CouplePhotoApp>
               : DeviceFormFactor.phone,
           initialDeviceName: isTabletDevice ? '我的平板' : '我的手机',
         );
-    // 三档可插拔同步通道惰性工厂注册：严守单人未配对 0 外联红线，
-    // 绝不在启动期自动实例化或连接任何 LAN / WebDAV / Cloud 通道。
+    // 仅注册局域网直连同步通道惰性工厂：严守单人未配对 0 外联红线，
+    // 绝不在启动期自动实例化或连接网络传输，已移除网盘/云端同步入口。
     _syncTransportFactories =
         Map<SyncTransportKind, CoupleSyncTransport Function()>.unmodifiable(
           <SyncTransportKind, CoupleSyncTransport Function()>{
             SyncTransportKind.lan: LanRealtimeTransport.live,
-            SyncTransportKind.webdav: WebDavSyncTransport.new,
-            SyncTransportKind.cloud: () => CloudSyncTransport(
-              credentialStore: _coupleSpaceStore.cloudCredentialStore,
-            ),
           },
         );
     _coupleLibraryBridge = CoupleLibraryBridge(
@@ -214,13 +220,17 @@ class _CouplePhotoAppState extends State<CouplePhotoApp>
       _interactionStore.removePhotoInteractionsDurably,
     );
     _ritualsStore.setHiddenPhotoIdsProvider(_collectHiddenPhotoIdsForWidget);
+    _ritualsStore.widgetDeliveryProvider = _resolveWidgetDelivery;
+    _coupleSpaceStore.addListener(_onWidgetDeliveryChanged);
     _libraryStore.addListener(_onLibraryChangedForWidgetSync);
+    _interactionStore.addListener(_onSearchInteractionsChanged);
     _subscribeLaunchIntents();
 
     _initFuture = _loadStores();
     WidgetsBinding.instance.addPostFrameCallback((_) {
       if (_disposed || !mounted) return;
       _syncDeviceOrientationsFromView();
+      unawaited(ShaderWarmupService.warmupAll());
     });
   }
 
@@ -282,7 +292,12 @@ class _CouplePhotoAppState extends State<CouplePhotoApp>
     if (_disposed) return;
     final parsed = _normalizeLaunchIntentPayload(rawEvent);
     if (parsed == null) return;
-    _pendingLaunchIntent.value = parsed;
+    unawaited(_publishLaunchIntent(parsed));
+  }
+
+  Future<void> _publishLaunchIntent(Map<String, dynamic> intent) async {
+    if (intent['tab'] == 'photo_back') await _coupleSpaceLoadFuture;
+    if (!_disposed) _pendingLaunchIntent.value = intent;
   }
 
   Future<void> _consumeInitialLaunchIntent() async {
@@ -291,7 +306,7 @@ class _CouplePhotoAppState extends State<CouplePhotoApp>
     if (override != null) {
       final parsed = _normalizeLaunchIntentPayload(override);
       if (parsed != null) {
-        _pendingLaunchIntent.value = parsed;
+        await _publishLaunchIntent(parsed);
       }
       return;
     }
@@ -302,7 +317,7 @@ class _CouplePhotoAppState extends State<CouplePhotoApp>
       if (_disposed) return;
       final parsed = _normalizeLaunchIntentPayload(raw);
       if (parsed != null) {
-        _pendingLaunchIntent.value = parsed;
+        await _publishLaunchIntent(parsed);
       }
     } on MissingPluginException {
       // 测试或非 Android 宿主无该通道时静默忽略。
@@ -316,40 +331,197 @@ class _CouplePhotoAppState extends State<CouplePhotoApp>
     _pendingLaunchIntent.value = null;
   }
 
+  Future<void> _runWidgetAndDigestSync() async {
+    if (_disposed || _isStorageFrozen) return;
+    await _ritualsStore.syncFromLibrary(_libraryStore).catchError((Object _) {});
+    if (_shouldPersistStartupDigest && !_disposed && !_isStorageFrozen) {
+      await StartupDigestService.save(
+        _libraryStore.buildStartupDigest(),
+      ).catchError((Object _) => false);
+    }
+  }
+
+  Future<void> _runOfflineVisionIndexSync() async {
+    if (_disposed || _isStorageFrozen) return;
+    if (_dirtyVisionLibraryRevision <= _indexedVisionLibraryRevision) return;
+    final int targetRev = _dirtyVisionLibraryRevision;
+    final res = await OfflineVisionService.instance
+        .syncSearchIndex(
+          _libraryStore,
+          _interactionStore,
+          coupleSpaceStore: _coupleSpaceStore,
+        )
+        .catchError(
+          (Object _) => (ok: false, indexedCount: 0, engine: 'plain'),
+        );
+    if (res.ok) {
+      if (targetRev > _indexedVisionLibraryRevision) {
+        _indexedVisionLibraryRevision = targetRev;
+      }
+      return;
+    }
+    throw StateError('OfflineVisionService.syncSearchIndex failed');
+  }
+
+  void _scheduleOrRunDeferredIo(
+    String key,
+    Future<void> Function() task, {
+    bool retryOnFailure = false,
+  }) {
+    if (!ScrollAwareIoScheduler.instance.isBusy) {
+      ScrollAwareIoScheduler.instance.cancel(key);
+      if (retryOnFailure) {
+        unawaited(
+          task().catchError((Object _) {
+            if (_disposed || _isStorageFrozen) return;
+            ScrollAwareIoScheduler.instance.scheduleDeferred(
+              key,
+              task,
+              settleDelay: const Duration(milliseconds: 250),
+              retryOnFailure: true,
+            );
+          }),
+        );
+      } else {
+        unawaited(task());
+      }
+      return;
+    }
+    ScrollAwareIoScheduler.instance.scheduleDeferred(
+      key,
+      task,
+      settleDelay: const Duration(milliseconds: 250),
+      retryOnFailure: retryOnFailure,
+    );
+  }
+
   void _onLibraryChangedForWidgetSync() {
     if (_disposed || !_storesLoaded || _isStorageFrozen) return;
     final int curLibRev = _libraryStore.libraryRevision;
     final int curPrefRev = _libraryStore.preferencesRevision;
     final bool libraryChanged = curLibRev != _lastSyncedLibraryRevision;
     final bool prefsChanged = curPrefRev != _lastSyncedPreferencesRevision;
-    if (!libraryChanged && !prefsChanged) return;
+    final delivery = _resolveWidgetDelivery();
+    final album = delivery == null ? null : _libraryStore.albumById(delivery.albumId);
+    String? deliveryPath;
+    if (delivery != null && album != null) {
+      for (final photo in album.photos) {
+        if (!delivery.photoIds.contains(photo.id)) continue;
+        deliveryPath = PhotoImageProviders.resolveEffectivePath(photo.assetPath);
+        break;
+      }
+    }
+    final deliveryMediaChanged = deliveryPath != _lastWidgetDeliveryPath;
+    _lastWidgetDeliveryPath = deliveryPath;
+    if (!libraryChanged && !prefsChanged && !deliveryMediaChanged) return;
     _lastSyncedLibraryRevision = curLibRev;
     _lastSyncedPreferencesRevision = curPrefRev;
     if (libraryChanged) {
-      _pendingWidgetSyncLibraryChanged = true;
+      _dirtyVisionLibraryRevision++;
     }
     _widgetSyncDebounceTimer?.cancel();
     _widgetSyncDebounceTimer = Timer(const Duration(milliseconds: 600), () {
       _widgetSyncDebounceTimer = null;
       if (_disposed || _isStorageFrozen) return;
-      final bool shouldSyncVision = _pendingWidgetSyncLibraryChanged;
-      _pendingWidgetSyncLibraryChanged = false;
-      unawaited(
-        _ritualsStore.syncFromLibrary(_libraryStore).catchError((Object _) {}),
+      _scheduleOrRunDeferredIo(
+        'widget_and_digest_sync',
+        _runWidgetAndDigestSync,
       );
-      if (shouldSyncVision) {
-        unawaited(
-          OfflineVisionService.instance
-              .syncSearchIndex(_libraryStore, _interactionStore)
-              .catchError(
-                (Object _) => (ok: false, indexedCount: 0, engine: 'plain'),
-              ),
+      if (_dirtyVisionLibraryRevision > _indexedVisionLibraryRevision) {
+        _scheduleOrRunDeferredIo(
+          'offline_vision_index_sync',
+          _runOfflineVisionIndexSync,
+          retryOnFailure: true,
         );
       }
     });
   }
 
+  void _onSearchInteractionsChanged() {
+    if (_disposed || !_storesLoaded || _isStorageFrozen) return;
+    _dirtyVisionLibraryRevision++;
+    ScrollAwareIoScheduler.instance.scheduleDeferred(
+      'offline_vision_index_sync',
+      _runOfflineVisionIndexSync,
+      settleDelay: const Duration(milliseconds: 600),
+      retryOnFailure: true,
+    );
+  }
+
+  bool _isStartupDigestEqual(StartupHomeDigest a, StartupHomeDigest b) {
+    if (a.schemaVersion != b.schemaVersion ||
+        a.themePackId != b.themePackId ||
+        a.isDark != b.isDark ||
+        a.coupleLabel != b.coupleLabel ||
+        a.anniversaryDate != b.anniversaryDate ||
+        a.albumCount != b.albumCount ||
+        a.photoCount != b.photoCount ||
+        a.cards.length != b.cards.length) {
+      return false;
+    }
+    for (var i = 0; i < a.cards.length; i++) {
+      final ca = a.cards[i];
+      final cb = b.cards[i];
+      if (ca.albumId != cb.albumId ||
+          ca.title != cb.title ||
+          ca.coverPath != cb.coverPath ||
+          ca.sha256 != cb.sha256 ||
+          ca.diskThumbPath != cb.diskThumbPath ||
+          ca.photoCount != cb.photoCount) {
+        return false;
+      }
+    }
+    return true;
+  }
+
+  Future<void> _ensureStartupDigestUpToDate(
+    Future<StartupHomeDigest?> initialDigestFuture,
+  ) async {
+    if (_disposed ||
+        !_storesLoaded ||
+        _isStorageFrozen ||
+        !_shouldPersistStartupDigest ||
+        _libraryStore.loadFailed) {
+      return;
+    }
+    final StartupHomeDigest? loaded = await initialDigestFuture;
+    if (_disposed || _isStorageFrozen || _libraryStore.loadFailed) return;
+    final StartupHomeDigest current = _libraryStore.buildStartupDigest();
+    if (loaded != null && _isStartupDigestEqual(loaded, current)) {
+      return;
+    }
+    Future<void> writeBootstrap() async {
+      if (_disposed || _isStorageFrozen || _libraryStore.loadFailed) return;
+      await StartupDigestService.save(
+        _libraryStore.buildStartupDigest(),
+      ).catchError((Object _) => false);
+    }
+
+    _scheduleOrRunDeferredIo('startup_digest_bootstrap', writeBootstrap);
+  }
+
   Future<void> _loadStores() async {
+    final Future<StartupHomeDigest?> initialDigestFuture =
+        _shouldPersistStartupDigest
+        ? StartupDigestService.load().then((digest) {
+            if (_disposed || !mounted || _storesLoaded || digest == null) {
+              return digest;
+            }
+            for (final card in digest.cards) {
+              final sha = card.sha256;
+              final thumb = card.diskThumbPath;
+              if (sha != null &&
+                  sha.isNotEmpty &&
+                  thumb != null &&
+                  thumb.isNotEmpty) {
+                PhotoImageProviders.registerDiskThumbnail(sha, thumb);
+              }
+            }
+            setState(() => _startupDigest = digest);
+            return digest;
+          }).catchError((Object _) => null)
+        : Future<StartupHomeDigest?>.value(null);
+    unawaited(initialDigestFuture);
     unawaited(
       _vaultStore.refreshStatus().then<void>((_) {}).catchError((Object _) {}),
     );
@@ -384,6 +556,16 @@ class _CouplePhotoAppState extends State<CouplePhotoApp>
             unawaited(
               _coupleSpaceStore
                   .autoReconnectFromSavedMeta(_syncTransportFactories)
+                  .then((ok) async {
+                    if (!ok &&
+                        !_disposed &&
+                        _coupleSpaceStore.isPaired &&
+                        !_coupleSpaceStore.isOutboundSyncBlocked &&
+                        _coupleSpaceStore.activeTransport == null) {
+                      await _coupleSpaceStore.ensureLanListeningOrRescan();
+                    }
+                    return ok;
+                  })
                   .catchError((Object _) => false),
             );
           }
@@ -396,6 +578,7 @@ class _CouplePhotoAppState extends State<CouplePhotoApp>
       unawaited(
         _ritualsStore.syncFromLibrary(_libraryStore).catchError((Object _) {}),
       );
+      unawaited(_ensureStartupDigestUpToDate(initialDigestFuture));
       unawaited(_consumeInitialLaunchIntent());
     });
     _vaultReconcileFuture = _vaultStore
@@ -639,6 +822,38 @@ class _CouplePhotoAppState extends State<CouplePhotoApp>
     return hidden;
   }
 
+  ExchangeDiaryEntry? _lastWidgetDelivery;
+
+  ExchangeDiaryEntry? _latestWidgetDelivery() {
+    final partner = _coupleSpaceStore.space.partner;
+    if (!_coupleSpaceStore.isPaired || partner == null) return null;
+    return _coupleSpaceStore.mergeEngine.latestWidgetDelivery(
+      fromMemberId: partner.memberId,
+      viewerMemberId: _coupleSpaceStore.myMemberId,
+    );
+  }
+
+  ({String albumId, Set<String> photoIds, String note})? _resolveWidgetDelivery() {
+    final delivery = _latestWidgetDelivery();
+    if (delivery == null) return null;
+    final engine = _coupleSpaceStore.mergeEngine;
+    final photo = engine.photos[engine.resolveCanonicalPhotoId(delivery.photoId)];
+    if (photo == null) return null;
+    return (
+      albumId: photo.albumId,
+      photoIds: <String>{photo.photoId, ...photo.aliasPhotoIds},
+      note: delivery.text,
+    );
+  }
+
+  void _onWidgetDeliveryChanged() {
+    if (_disposed || !_storesLoaded || _isStorageFrozen) return;
+    final latest = _latestWidgetDelivery();
+    if (latest?.entryId == _lastWidgetDelivery?.entryId) return;
+    _lastWidgetDelivery = latest;
+    _scheduleOrRunDeferredIo('widget_and_digest_sync', _runWidgetAndDigestSync);
+  }
+
   void _activatePrivacyShieldIfNeeded() {
     final bool shouldShield =
         _vaultStore.isUnlocked ||
@@ -673,19 +888,26 @@ class _CouplePhotoAppState extends State<CouplePhotoApp>
 
   @override
   void didChangeAppLifecycleState(AppLifecycleState state) {
+    RenderPerfGovernor.instance.setAppInForeground(
+      state == AppLifecycleState.resumed,
+    );
     switch (state) {
       case AppLifecycleState.inactive:
-        // 多任务卡片/控制中心拉起瞬间立即覆膜防窥（暗室未锁定强制覆盖，普通态随开关生效）。
+        // 多任务卡片/控制中心拉起瞬间立即覆膜防窥（暗室未锁定强制覆盖，普通态随开关生效），并提前发起幂等刷盘。
         _activatePrivacyShieldIfNeeded();
+        _savePendingState();
+        unawaited(ScrollAwareIoScheduler.instance.flushPendingNow());
       case AppLifecycleState.hidden:
         // 过渡隐藏态保持防窥覆膜并刷盘，但等待真正退至后台 paused/detached 再锁暗室以对齐原生 onStop。
         _activatePrivacyShieldIfNeeded();
         _savePendingState();
+        unawaited(ScrollAwareIoScheduler.instance.flushPendingNow());
       case AppLifecycleState.paused:
       case AppLifecycleState.detached:
         // 先激活防窥遮罩再暂停同步传输与暗室上锁，确保最近任务截帧不泄明文且退后台不空耗 LAN/WS。
         _activatePrivacyShieldIfNeeded();
         _savePendingState();
+        unawaited(ScrollAwareIoScheduler.instance.flushPendingNow());
         unawaited(
           _coupleSpaceStore
               .pauseTransportForBackground()
@@ -697,6 +919,15 @@ class _CouplePhotoAppState extends State<CouplePhotoApp>
         _releasePrivacyShield();
         unawaited(OfflineVisionService.instance.resume());
         unawaited(_consumeInitialLaunchIntent());
+        if (_storesLoaded &&
+            !_isStorageFrozen &&
+            _dirtyVisionLibraryRevision > _indexedVisionLibraryRevision) {
+          _scheduleOrRunDeferredIo(
+            'offline_vision_index_sync',
+            _runOfflineVisionIndexSync,
+            retryOnFailure: true,
+          );
+        }
         if (_storesLoaded && !_maintenanceCompleted && !_maintenanceRunning) {
           _scheduleStartupMaintenance();
         }
@@ -704,6 +935,16 @@ class _CouplePhotoAppState extends State<CouplePhotoApp>
           unawaited(
             _coupleSpaceStore
                 .resumeTransportForForeground(_syncTransportFactories)
+                .then((ok) async {
+                  if (!ok &&
+                      !_disposed &&
+                      _coupleSpaceStore.isPaired &&
+                      !_coupleSpaceStore.isOutboundSyncBlocked &&
+                      _coupleSpaceStore.activeTransport == null) {
+                    await _coupleSpaceStore.ensureLanListeningOrRescan();
+                  }
+                  return ok;
+                })
                 .catchError((Object _) => false),
           );
         }
@@ -733,8 +974,15 @@ class _CouplePhotoAppState extends State<CouplePhotoApp>
     _maintenanceTimer = null;
     _widgetSyncDebounceTimer?.cancel();
     _widgetSyncDebounceTimer = null;
+    _transitionPerfObserver.dispose();
+    ScrollAwareIoScheduler.instance.cancel('widget_and_digest_sync');
+    ScrollAwareIoScheduler.instance.cancel('offline_vision_index_sync');
+    ScrollAwareIoScheduler.instance.cancel('startup_digest_bootstrap');
     _libraryStore.removeListener(_onLibraryChangedForWidgetSync);
+    _interactionStore.removeListener(_onSearchInteractionsChanged);
     _ritualsStore.setHiddenPhotoIdsProvider(null);
+    _ritualsStore.widgetDeliveryProvider = null;
+    _coupleSpaceStore.removeListener(_onWidgetDeliveryChanged);
     _interactionStore.externalReferencedVoiceFileNamesProvider = null;
     WidgetsBinding.instance.removeObserver(this);
     _coupleLibraryBridge?.dispose();
@@ -771,6 +1019,72 @@ class _CouplePhotoAppState extends State<CouplePhotoApp>
       future: _initFuture,
       builder: (context, snapshot) {
         if (snapshot.connectionState != ConnectionState.done) {
+          final digest = _startupDigest;
+          if (digest != null) {
+            final digestThemeId = GalleryThemeId.values.firstWhere(
+              (id) => id.name == digest.themePackId,
+              orElse: () => GalleryThemeId.warmPaper,
+            );
+            final digestPack = GalleryThemePack.of(digestThemeId);
+            return Scaffold(
+              key: const Key('cold_launch_digest_preview'),
+              backgroundColor: digestPack.canvasBase,
+              body: SafeArea(
+                child: Padding(
+                  padding: const EdgeInsets.fromLTRB(20, 18, 20, 24),
+                  child: Column(
+                    crossAxisAlignment: CrossAxisAlignment.start,
+                    children: <Widget>[
+                      Text(
+                        '与你同框',
+                        style: ThemeTypography.titleStyle(
+                          color: digestPack.textPrimary,
+                          fontSize: 22,
+                        ),
+                      ),
+                      const SizedBox(height: 4),
+                      Text(
+                        digest.coupleLabel,
+                        style: ThemeTypography.metaStyle(
+                          color: digestPack.textSecondary,
+                          fontSize: 12.5,
+                        ),
+                      ),
+                      const SizedBox(height: 16),
+                      if (digest.cards.isNotEmpty)
+                        Expanded(
+                          child: ClipRRect(
+                            borderRadius: BorderRadius.circular(22),
+                            child: ColoredBox(
+                              color: digestPack.cardSurface,
+                              child: Image(
+                                image: PhotoImageProviders.stillForTier(
+                                  digest.cards.first.coverPath,
+                                  tier: PhotoDecodeTier.editorialCard,
+                                  logicalScreenWidth: MediaQuery.sizeOf(
+                                    context,
+                                  ).width,
+                                  devicePixelRatio: MediaQuery.devicePixelRatioOf(
+                                    context,
+                                  ),
+                                  diskThumbnailPath:
+                                      digest.cards.first.diskThumbPath,
+                                  sha256: digest.cards.first.sha256,
+                                ),
+                                fit: BoxFit.cover,
+                                width: double.infinity,
+                                errorBuilder: (context, error, stackTrace) =>
+                                    const SizedBox.shrink(),
+                              ),
+                            ),
+                          ),
+                        ),
+                    ],
+                  ),
+                ),
+              ),
+            );
+          }
           return Scaffold(
             key: const Key('cold_launch_placeholder'),
             backgroundColor: coldSplashBg,
@@ -891,6 +1205,7 @@ class _CouplePhotoAppState extends State<CouplePhotoApp>
             title: '与你同框',
             debugShowCheckedModeBanner: false,
             themeAnimationDuration: Duration.zero,
+            navigatorObservers: <NavigatorObserver>[_transitionPerfObserver],
             locale: const Locale('zh', 'CN'),
             supportedLocales: const <Locale>[
               Locale('zh', 'CN'),

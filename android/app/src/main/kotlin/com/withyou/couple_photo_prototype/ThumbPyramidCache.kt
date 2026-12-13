@@ -24,16 +24,18 @@ import kotlin.math.roundToInt
  */
 object ThumbPyramidSpec {
     const val CACHE_DIR_NAME = "thumb_pyramid_v11"
+    const val SCRUB_EDGE_PX = 120
     const val MICRO_EDGE_PX = 256
     const val PREVIEW_EDGE_PX = 720
     const val DEFAULT_MAX_BYTES = 96L * 1024L * 1024L
     const val LRU_TARGET_PERCENT = 85L
+    const val SCRUB_WEBP_QUALITY = 72
     const val MICRO_WEBP_QUALITY = 78
     const val PREVIEW_WEBP_QUALITY = 84
     const val MAX_SOURCE_PIXELS = 100_000_000L
 
     private val SHA256_REGEX = Regex("^[0-9a-f]{64}$")
-    private val THUMB_FILE_REGEX = Regex("^([0-9a-f]{64})_(256|720)\\.webp$")
+    private val THUMB_FILE_REGEX = Regex("^([0-9a-f]{64})_(120|256|720)\\.webp$")
 
     private val FORBIDDEN_SOURCE_FRAGMENTS = listOf(
         "vault_media",
@@ -65,11 +67,13 @@ object ThumbPyramidSpec {
         val edgePx: Int,
         val webpQuality: Int,
     ) {
+        SCRUB("scrub", SCRUB_EDGE_PX, SCRUB_WEBP_QUALITY),
         MICRO("micro", MICRO_EDGE_PX, MICRO_WEBP_QUALITY),
         PREVIEW("preview", PREVIEW_EDGE_PX, PREVIEW_WEBP_QUALITY);
 
         companion object {
             fun fromWireName(raw: String?): ThumbTier? = when (raw?.trim()?.lowercase(Locale.US)) {
+                "scrub", "120" -> SCRUB
                 "micro", "256" -> MICRO
                 "preview", "720" -> PREVIEW
                 else -> null
@@ -89,12 +93,14 @@ object ThumbPyramidSpec {
         val previewCount: Int,
         val totalBytes: Long,
         val maxBytes: Long,
+        val scrubCount: Int = 0,
     ) {
         val utilizationRatio: Double
             get() = if (maxBytes <= 0L) 0.0 else totalBytes.toDouble() / maxBytes.toDouble()
 
         fun toMap(): Map<String, Any> = mapOf(
             "fileCount" to fileCount,
+            "scrubCount" to scrubCount,
             "microCount" to microCount,
             "previewCount" to previewCount,
             "totalBytes" to totalBytes,
@@ -659,12 +665,15 @@ class ThumbPyramidCache(
                 )
             }
             val managed = listManagedThumbFiles()
+            var scrub = 0
             var micro = 0
             var preview = 0
             var totalBytes = 0L
             for (file in managed) {
                 totalBytes += file.length().coerceAtLeast(0L)
-                if (file.name.endsWith("_${ThumbPyramidSpec.MICRO_EDGE_PX}.webp")) {
+                if (file.name.endsWith("_${ThumbPyramidSpec.SCRUB_EDGE_PX}.webp")) {
+                    scrub++
+                } else if (file.name.endsWith("_${ThumbPyramidSpec.MICRO_EDGE_PX}.webp")) {
                     micro++
                 } else if (file.name.endsWith("_${ThumbPyramidSpec.PREVIEW_EDGE_PX}.webp")) {
                     preview++
@@ -677,6 +686,7 @@ class ThumbPyramidCache(
                 previewCount = preview,
                 totalBytes = totalBytes,
                 maxBytes = maxBytes,
+                scrubCount = scrub,
             )
         }
     }
@@ -856,6 +866,7 @@ class ThumbPyramidCache(
                 }
                 var removed = 0
                 val targetNames = listOf(
+                    "${sha64}_${ThumbPyramidSpec.SCRUB_EDGE_PX}.webp",
                     "${sha64}_${ThumbPyramidSpec.MICRO_EDGE_PX}.webp",
                     "${sha64}_${ThumbPyramidSpec.PREVIEW_EDGE_PX}.webp",
                 )

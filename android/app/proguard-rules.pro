@@ -81,24 +81,30 @@
 -keep class com.withyou.couple_photo_prototype.ThumbPyramidCache { *; }
 -keep,allowshrinking,allowoptimization class com.withyou.couple_photo_prototype.LanSyncProtocolSpec { *; }
 -keep,allowshrinking,allowoptimization class com.withyou.couple_photo_prototype.LanSyncProtocolSpec$** { *; }
+-keep class com.withyou.couple_photo_prototype.LanSyncProtocolCodec { *; }
+-keep class com.withyou.couple_photo_prototype.LanSyncProtocolDiscovery { *; }
 -keep class com.withyou.couple_photo_prototype.LanSyncServerController { *; }
 -keep class com.withyou.couple_photo_prototype.LanSyncServerController$** { *; }
+-keep,allowshrinking,allowoptimization class com.withyou.couple_photo_prototype.LanSyncServerSessionExtKt { *; }
+-keep,allowshrinking,allowoptimization class com.withyou.couple_photo_prototype.LanSyncServerInboundExtKt { *; }
+-keep,allowshrinking,allowoptimization class com.withyou.couple_photo_prototype.LanSyncServerDiscoveryExtKt { *; }
+-keep class com.withyou.couple_photo_prototype.LanSyncNetworkHelpers { *; }
 -keep,allowshrinking,allowoptimization class com.withyou.couple_photo_prototype.WebDavSyncSpec { *; }
 -keep,allowshrinking,allowoptimization class com.withyou.couple_photo_prototype.WebDavSyncSpec$** { *; }
 -keep class com.withyou.couple_photo_prototype.WebDavSyncController { *; }
 -keep class com.withyou.couple_photo_prototype.WebDavSyncController$** { *; }
 -keep,allowshrinking,allowoptimization class com.withyou.couple_photo_prototype.CoupleSyncChannelSpec { *; }
--keep class com.withyou.couple_photo_prototype.CoupleSyncChannelController { *; }
-
--keep,allowshrinking,allowoptimization class com.withyou.couple_photo_prototype.LanSyncServerSessionExtKt { *; }
--keep,allowshrinking,allowoptimization class com.withyou.couple_photo_prototype.LanSyncServerInboundExtKt { *; }
--keep,allowshrinking,allowoptimization class com.withyou.couple_photo_prototype.LanSyncServerDiscoveryExtKt { *; }
 -keep,allowshrinking,allowoptimization class com.withyou.couple_photo_prototype.CoupleSyncChannelSpec$** { *; }
+-keep class com.withyou.couple_photo_prototype.EventChannelSubscriptionGate { *; }
+-keep class com.withyou.couple_photo_prototype.EventChannelSubscriptionGate$** { *; }
+-keep class com.withyou.couple_photo_prototype.CoupleSyncChannelController { *; }
+-keep class com.withyou.couple_photo_prototype.CoupleSyncChannelController$** { *; }
 -keep,allowshrinking,allowoptimization class com.withyou.couple_photo_prototype.CoupleSyncChannelCryptoExtKt { *; }
 -keep,allowshrinking,allowoptimization class com.withyou.couple_photo_prototype.CoupleSyncChannelSecurityExtKt { *; }
 -keep,allowshrinking,allowoptimization class com.withyou.couple_photo_prototype.CoupleSyncChannelDbAndMediaExtKt { *; }
 -keep,allowshrinking,allowoptimization class com.withyou.couple_photo_prototype.CoupleSyncChannelLanExtKt { *; }
 -keep,allowshrinking,allowoptimization class com.withyou.couple_photo_prototype.CoupleSyncChannelWebDavAndEventsExtKt { *; }
+
 # V11.1 纯离线轻量 ZXing Core 扫码引擎保活（仅保留扫码解码核心与被引用的 qrcode 路径，allowshrinking 让 R8 彻底剔除未用的 Encoder/1D/PDF417/Aztec/DataMatrix）
 -keep class com.withyou.couple_photo_prototype.QrScannerController { *; }
 -keep class com.withyou.couple_photo_prototype.QrScannerController$** { *; }

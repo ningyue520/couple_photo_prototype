@@ -2,6 +2,7 @@ import 'dart:async';
 import 'dart:collection';
 
 import 'package:flutter/foundation.dart';
+import 'package:flutter/scheduler.dart' show SchedulerBinding, SchedulerPhase;
 import 'package:flutter/services.dart';
 import 'package:material_ui/material_ui.dart';
 
@@ -15,6 +16,7 @@ import '../services/media_import_service.dart';
 import '../services/memory_interaction_store.dart';
 import '../services/offline_vision_service.dart';
 import '../services/rituals_store.dart';
+import '../services/smart_trip_cluster_service.dart';
 import '../services/sync/couple_library_bridge.dart';
 import '../services/sync/couple_space_store.dart';
 import '../services/sync/couple_sync_protocol.dart';
@@ -39,9 +41,11 @@ import '../widgets/gallery_modal_sheet.dart';
 import '../widgets/gallery_page_route.dart';
 import '../widgets/gallery_settings_sheet.dart';
 import '../widgets/glass_toast.dart';
+import '../widgets/top_dynamic_status_slot.dart';
 import '../widgets/keep_alive_tab_stage.dart';
 import '../widgets/memory_search_sheet.dart';
 import '../widgets/photo_zoom_route.dart';
+import '../widgets/smart_album_suggestion_card.dart';
 import '../widgets/spring_pressable.dart';
 import '../widgets/surface_texture_layer.dart';
 import '../widgets/theme_palette_sheet.dart';
@@ -106,6 +110,129 @@ class HomeShellPage extends StatefulWidget {
   final ValueListenable<Map<String, dynamic>?>? launchIntentListenable;
   final VoidCallback? onConsumeLaunchIntent;
 
+  /// 生产环境统一同步通道连接回调构造器：
+  /// 集中收敛撤权门控、LAN 复用、WebDAV 重授权令牌校验与失败自动 dispose，
+  /// 供主壳页面与回归测试共用同一份生产接线逻辑。
+  static ({
+    Future<bool> Function(String host, int port)? onConnectLan,
+    Future<bool> Function(
+      String host,
+      int port,
+      List<String> candidateHosts,
+    )?
+    onConnectLanWithCandidates,
+    Future<bool> Function(SyncTransportConfig config)? onConnectWebDav,
+    Future<bool> Function(SyncTransportConfig config)? onConnectCloud,
+    CoupleSyncTransport Function()? webDavTransportFactory,
+    CoupleSyncTransport Function()? cloudTransportFactory,
+  })
+  buildCoupleSyncConnectionCallbacks({
+    required CoupleSpaceStore store,
+    required Map<SyncTransportKind, CoupleSyncTransport Function()>? factories,
+  }) {
+    return (
+      onConnectLan: factories?[SyncTransportKind.lan] == null
+          ? null
+          : (host, port) async {
+              if (!store.isPaired || store.isOutboundSyncBlocked) {
+                return false;
+              }
+              // P2-3: 优先复用既有 LanRealtimeTransport，避免手动直连前销毁正在监听的端口。
+              final active = store.activeTransport;
+              final bool reusedActive = active is LanRealtimeTransport;
+              final transport = reusedActive
+                  ? active
+                  : factories![SyncTransportKind.lan]!();
+              final ok = await store.connectTransport(
+                transport,
+                configOverride: SyncTransportConfig(
+                  spaceId: store.space.spaceId,
+                  memberId: store.myMemberId,
+                  deviceId: store.myDeviceId,
+                  lanHost: host,
+                  lanPort: port,
+                  bandwidthPolicy: store.space.bandwidthPolicy,
+                ),
+              );
+              if (!ok &&
+                  !reusedActive &&
+                  !identical(store.activeTransport, transport)) {
+                unawaited(transport.dispose().catchError((Object _) {}));
+              }
+              return ok;
+            },
+      onConnectLanWithCandidates: factories?[SyncTransportKind.lan] == null
+          ? null
+          : (host, port, candidateHosts) async {
+              if (!store.isPaired || store.isOutboundSyncBlocked) {
+                return false;
+              }
+              final active = store.activeTransport;
+              final bool reusedActive = active is LanRealtimeTransport;
+              final transport = reusedActive
+                  ? active
+                  : factories![SyncTransportKind.lan]!();
+              final ok = await store.connectTransport(
+                transport,
+                configOverride: SyncTransportConfig(
+                  spaceId: store.space.spaceId,
+                  memberId: store.myMemberId,
+                  deviceId: store.myDeviceId,
+                  lanHost: host,
+                  lanPort: port,
+                  lanCandidateHosts: candidateHosts,
+                  bandwidthPolicy: store.space.bandwidthPolicy,
+                ),
+              );
+              if (!ok &&
+                  !reusedActive &&
+                  !identical(store.activeTransport, transport)) {
+                unawaited(transport.dispose().catchError((Object _) {}));
+              }
+              return ok;
+            },
+      onConnectWebDav: factories?[SyncTransportKind.webdav] == null
+          ? null
+          : (config) async {
+              if (!store.isPaired || store.isOutboundSyncBlocked) {
+                return false;
+              }
+              final Object? rawToken =
+                  config.extra[CoupleSpaceStore.webDavReauthTokenExtraKey];
+              if (rawToken is int && !store.isWebDavReauthActive(rawToken)) {
+                return false;
+              }
+              final transport = factories![SyncTransportKind.webdav]!();
+              final ok = await store.connectTransport(
+                transport,
+                configOverride: config,
+              );
+              if (!ok && !identical(store.activeTransport, transport)) {
+                unawaited(transport.dispose().catchError((Object _) {}));
+              }
+              return ok;
+            },
+      webDavTransportFactory: factories?[SyncTransportKind.webdav],
+      cloudTransportFactory: factories?[SyncTransportKind.cloud],
+      onConnectCloud: factories?[SyncTransportKind.cloud] == null
+          ? null
+          : (config) async {
+              if (!store.canVerifyCloudAuthorization) {
+                return false;
+              }
+              final transport = factories![SyncTransportKind.cloud]!();
+              final ok = await store.connectTransport(
+                transport,
+                configOverride: config,
+              );
+              if (!ok && !identical(store.activeTransport, transport)) {
+                unawaited(transport.dispose().catchError((Object _) {}));
+              }
+              return ok;
+            },
+    );
+  }
+
   @override
   State<HomeShellPage> createState() => _HomeShellPageState();
 }
@@ -144,6 +271,7 @@ class _HomeShellPageState extends State<HomeShellPage>
   bool _openingMomentsDayCapsule = false;
   bool _openingCoupleCenter = false;
   bool _openingAnniversaryHub = false;
+  bool _milestonesPageOpen = false;
   bool _openingPhotoViewer = false;
   bool _openingCoViewFromPresence = false;
   bool _triageMutationBusy = false;
@@ -153,6 +281,7 @@ class _HomeShellPageState extends State<HomeShellPage>
 
   RitualsStore? _ownedRitualsStore;
   CoupleSpaceStore? _ownedCoupleSpaceStore;
+  Listenable? _boundCoViewStatusListenable;
   Timer? _dockRestoreTimer;
   Timer? _visionResumeTimer;
   Timer? _dueCapsuleTimer;
@@ -164,6 +293,7 @@ class _HomeShellPageState extends State<HomeShellPage>
   late Listenable _shellBaseListenable;
   late Listenable _shellCombinedListenable;
   late Listenable _railCoupleListenable;
+  late Listenable _coViewCoupleListenable;
   late Listenable _plusPopoverListenable;
   late final Listenable _dockStateListenable = Listenable.merge(<Listenable>[
     _dockDimmed,
@@ -183,11 +313,48 @@ class _HomeShellPageState extends State<HomeShellPage>
       widget.libraryStore,
       widget.interactionStore,
     ]);
-    _railCoupleListenable = activeCouple ?? _inertListenable;
+    _railCoupleListenable = activeCouple != null
+        ? Listenable.merge(<Listenable>[
+            activeCouple.connectionStateListenable,
+            activeCouple.syncProgressListenable,
+          ])
+        : _inertListenable;
+    _coViewCoupleListenable = Listenable.merge(<Listenable>[
+      ?activeCouple,
+      TopDynamicStatusCoordinator.instance.activeKindListenable,
+      GlassToast.isVisibleNotifier,
+      BackgroundImportCoordinator.instance.stateListenable,
+    ]);
     _plusPopoverListenable = Listenable.merge(<Listenable>[
       _plusMenuExpanded,
       _railCoupleListenable,
     ]);
+    _boundCoViewStatusListenable?.removeListener(_syncTopCoViewInvite);
+    _boundCoViewStatusListenable = _coViewCoupleListenable;
+    _boundCoViewStatusListenable!.addListener(_syncTopCoViewInvite);
+    if (SchedulerBinding.instance.schedulerPhase ==
+        SchedulerPhase.persistentCallbacks) {
+      WidgetsBinding.instance.addPostFrameCallback((_) {
+        if (mounted) {
+          _syncTopCoViewInvite();
+        }
+      });
+    } else {
+      _syncTopCoViewInvite();
+    }
+  }
+
+  void _syncTopCoViewInvite() {
+    final coupleStore = _activeCoupleSpaceStore;
+    final coView = coupleStore?.coViewState;
+    final bool hasInvite =
+        coupleStore != null &&
+        coupleStore.isPaired &&
+        coView != null &&
+        coView.isFollowing &&
+        coView.activePhotoId.isNotEmpty &&
+        coView.leaderDeviceId != coupleStore.myDeviceId;
+    TopDynamicStatusCoordinator.instance.setCoViewInvitePending(hasInvite);
   }
 
   int _timelineCacheLibRev = -1;
@@ -784,6 +951,9 @@ class _HomeShellPageState extends State<HomeShellPage>
       _onPendingLaunchIntentChanged,
     );
     _presencePillController.removeListener(_onPresencePillExpandedChanged);
+    _boundCoViewStatusListenable?.removeListener(_syncTopCoViewInvite);
+    _boundCoViewStatusListenable = null;
+    TopDynamicStatusCoordinator.instance.setCoViewInvitePending(false);
     _dockRestoreTimer?.cancel();
     _visionResumeTimer?.cancel();
     _dueCapsuleTimer?.cancel();
@@ -1280,6 +1450,7 @@ class _HomeShellPageState extends State<HomeShellPage>
   Future<void> _openCoupleAnniversaryHub(
     AdaptivePhotoTheme theme, {
     required CoupleHubTab initialTab,
+    bool openedFromMilestones = false,
   }) async {
     if (!mounted || _openingAnniversaryHub) return;
     _collapseTransientHomeOverlays();
@@ -1287,6 +1458,8 @@ class _HomeShellPageState extends State<HomeShellPage>
     try {
       final coupleStore = _activeCoupleSpaceStore;
       final bool isPaired = coupleStore?.isPaired == true;
+      final bool disallowPushMilestones =
+          openedFromMilestones || _milestonesPageOpen;
       await showCoupleAnniversarySheet(
         context,
         libraryStore: widget.libraryStore,
@@ -1297,6 +1470,9 @@ class _HomeShellPageState extends State<HomeShellPage>
         pairedSelfName: isPaired ? _pairedSelfDisplayName : null,
         pairedPartnerName: isPaired ? _pairedPartnerDisplayName : null,
         onOpenCoupleSpace: () => _openCoupleSpaceHub(theme),
+        onOpenMilestones: disallowPushMilestones
+            ? () {}
+            : () => unawaited(_openMilestones()),
         onProfileSaved: (selfName, partnerName) {
           final activeStore = _activeCoupleSpaceStore;
           if (activeStore == null || !activeStore.isPaired) return;
@@ -1630,6 +1806,10 @@ class _HomeShellPageState extends State<HomeShellPage>
     try {
       final store = _effectiveCoupleSpaceStore;
       final factories = widget.syncTransportFactories;
+      final syncBindings = HomeShellPage.buildCoupleSyncConnectionCallbacks(
+        store: store,
+        factories: factories,
+      );
       final albums = widget.libraryStore.albums;
       final AlbumModel? focusedById = _focusedAlbumId == null
           ? null
@@ -1659,68 +1839,8 @@ class _HomeShellPageState extends State<HomeShellPage>
               tier: PhotoDecodeTier.editorialCard,
             ),
             onOpenPhoto: (photoId) => unawaited(_openPhotoById(photoId, theme)),
-            onConnectLan: factories?[SyncTransportKind.lan] == null
-                ? null
-                : (host, port) async {
-                    if (!store.isPaired) return false;
-                    // P2-3: 优先复用既有 LanRealtimeTransport，避免手动直连前销毁正在监听的端口。
-                    final active = store.activeTransport;
-                    final transport = active is LanRealtimeTransport
-                        ? active
-                        : factories![SyncTransportKind.lan]!();
-                    return store.connectTransport(
-                      transport,
-                      configOverride: SyncTransportConfig(
-                        spaceId: store.space.spaceId,
-                        memberId: store.myMemberId,
-                        deviceId: store.myDeviceId,
-                        lanHost: host,
-                        lanPort: port,
-                        bandwidthPolicy: store.space.bandwidthPolicy,
-                      ),
-                    );
-                  },
-            onConnectLanWithCandidates: factories?[SyncTransportKind.lan] == null
-                ? null
-                : (host, port, candidateHosts) async {
-                    if (!store.isPaired) return false;
-                    final active = store.activeTransport;
-                    final transport = active is LanRealtimeTransport
-                        ? active
-                        : factories![SyncTransportKind.lan]!();
-                    return store.connectTransport(
-                      transport,
-                      configOverride: SyncTransportConfig(
-                        spaceId: store.space.spaceId,
-                        memberId: store.myMemberId,
-                        deviceId: store.myDeviceId,
-                        lanHost: host,
-                        lanPort: port,
-                        lanCandidateHosts: candidateHosts,
-                        bandwidthPolicy: store.space.bandwidthPolicy,
-                      ),
-                    );
-                  },
-            onConnectWebDav: factories?[SyncTransportKind.webdav] == null
-                ? null
-                : (config) async {
-                    if (!store.isPaired) return false;
-                    final transport = factories![SyncTransportKind.webdav]!();
-                    return store.connectTransport(
-                      transport,
-                      configOverride: config,
-                    );
-                  },
-            onConnectCloud: factories?[SyncTransportKind.cloud] == null
-                ? null
-                : (config) async {
-                    if (!store.isPaired) return false;
-                    final transport = factories![SyncTransportKind.cloud]!();
-                    return store.connectTransport(
-                      transport,
-                      configOverride: config,
-                    );
-                  },
+            onConnectLan: syncBindings.onConnectLan,
+            onConnectLanWithCandidates: syncBindings.onConnectLanWithCandidates,
             albumId: albumId,
             albumTitle: albumTitle,
             // P1-4: 存在 coupleLibraryBridge 时由挑图页实时监听 libraryStore 动态刷新候选池，告别静态快照滞后。
@@ -1862,23 +1982,39 @@ class _HomeShellPageState extends State<HomeShellPage>
   }
 
   Future<void> _openMilestones() async {
-    if (!mounted) return;
+    if (!mounted || _milestonesPageOpen) return;
     _collapseTransientHomeOverlays();
-    final rituals = _effectiveRitualsStore;
-    if (!rituals.isLoaded) {
-      await rituals.load().catchError((Object _) {});
-      if (!mounted) return;
-    }
-    await Navigator.of(context).push<void>(
-      GalleryPageRoute<void>(
-        builder: (_) => LoveMilestonesPage(
-          libraryStore: widget.libraryStore,
-          interactionStore: widget.interactionStore,
-          ritualsStore: rituals,
-          coupleSpaceStore: _activeCoupleSpaceStore,
+    _milestonesPageOpen = true;
+    try {
+      final rituals = _effectiveRitualsStore;
+      if (!rituals.isLoaded) {
+        await rituals.load().catchError((Object _) {});
+        if (!mounted) return;
+      }
+      final AdaptivePhotoTheme theme = AdaptivePhotoTheme.fromGalleryTheme(
+        themeId: widget.libraryStore.effectiveGalleryTheme(),
+        ambientTintEnabled: widget.libraryStore.ambientTintEnabled,
+      );
+      await Navigator.of(context).push<void>(
+        GalleryPageRoute<void>(
+          builder: (_) => LoveMilestonesPage(
+            libraryStore: widget.libraryStore,
+            interactionStore: widget.interactionStore,
+            ritualsStore: rituals,
+            coupleSpaceStore: _activeCoupleSpaceStore,
+            onOpenAnniversaries: () => unawaited(
+              _openCoupleAnniversaryHub(
+                theme,
+                initialTab: CoupleHubTab.anniversaries,
+                openedFromMilestones: true,
+              ),
+            ),
+          ),
         ),
-      ),
-    );
+      );
+    } finally {
+      _milestonesPageOpen = false;
+    }
   }
 
   Future<void> _handleTapMomentsDayCapsule(
@@ -2022,7 +2158,20 @@ class _HomeShellPageState extends State<HomeShellPage>
     final String? tab = readStringField(link['tab']);
     final String? albumId = readStringField(link['albumId']);
     final String? photoId = readStringField(link['photoId']);
+    final bool openPhotoBack = tab == 'photo_back';
     final bool requireVault = link['requireVaultUnlock'] == true;
+    if (openPhotoBack) {
+      final space = _activeCoupleSpaceStore;
+      if (space == null || !space.isPaired || photoId == null || albumId == null) return;
+      final engine = space.mergeEngine;
+      final record = engine.photos[engine.resolveCanonicalPhotoId(photoId)];
+      if (record == null || record.albumId != albumId ||
+          !record.isVisibleTo(space.myMemberId) ||
+          record.layer != SpaceIsolationLayer.shared ||
+          engine.albums[albumId]?.layer != SpaceIsolationLayer.shared) {
+        return;
+      }
+    }
 
     // 若全局隐私保护锁开启，先经过 VaultGatePage 验证通过后再进入目标页
     final vaultStore = VaultScope.readMaybeOf(context);
@@ -2060,12 +2209,19 @@ class _HomeShellPageState extends State<HomeShellPage>
       final album = widget.libraryStore.albumById(albumId);
       if (album != null) {
         if (photoId != null && photoId.isNotEmpty) {
-          final idx = album.photos.indexWhere((p) => p.id == photoId);
+          final hiddenIds = openPhotoBack ? _collectHiddenPhotoIdsForSmartSuggestions() : const <String>{};
+          final photos = album.photos.where((photo) => !hiddenIds.contains(photo.id)).toList(growable: false);
+          final idx = photos.indexWhere((p) => p.id == photoId);
           if (idx >= 0) {
-            final entries = album.photos
+            final entries = photos
                 .map((p) => LibraryPhotoEntry(album: album, photo: p))
                 .toList(growable: false);
-            await _openPhotoEntriesViewer(entries, idx, resolveRect: null);
+            await _openPhotoEntriesViewer(
+              entries,
+              idx,
+              resolveRect: null,
+              initialPhotoBack: openPhotoBack,
+            );
             return;
           }
         }
@@ -2074,7 +2230,7 @@ class _HomeShellPageState extends State<HomeShellPage>
       }
     }
 
-    if (photoId != null && photoId.isNotEmpty) {
+    if (!openPhotoBack && photoId != null && photoId.isNotEmpty) {
       final all = widget.libraryStore.allPhotoEntries();
       final idx = all.indexWhere((e) => e.photo.id == photoId);
       if (idx >= 0) {
@@ -2306,7 +2462,11 @@ class _HomeShellPageState extends State<HomeShellPage>
         V3HapticsBridge.trigger('heart_bloom');
         unawaited(
           OfflineVisionService.instance
-              .syncSearchIndex(store, widget.interactionStore)
+              .syncSearchIndex(
+                store,
+                widget.interactionStore,
+                coupleSpaceStore: _activeCoupleSpaceStore,
+              )
               .catchError((Object _) => (ok: false, indexedCount: 0, engine: 'plain')),
         );
       }
@@ -2916,6 +3076,7 @@ class _HomeShellPageState extends State<HomeShellPage>
     required Rect? Function(String photoId)? resolveRect,
     ImageProvider? initialProvider,
     bool initialCoViewing = false,
+    bool initialPhotoBack = false,
   }) async {
     if (entries.isEmpty || index < 0 || index >= entries.length) return;
     _collapseTransientHomeOverlays();
@@ -2984,6 +3145,7 @@ class _HomeShellPageState extends State<HomeShellPage>
             ritualsStore: _effectiveRitualsStore,
             coupleSpaceStore: _activeCoupleSpaceStore,
             initialCoViewing: initialCoViewing,
+            initialPhotoBack: initialPhotoBack,
             zoomHandle: handle,
             hideViewerPhotoNotifier: hideViewerPhotoNotifier,
             hiddenSourcePhotoIdNotifier: _hiddenSourcePhotoId,
@@ -3484,7 +3646,7 @@ class _HomeShellPageState extends State<HomeShellPage>
       left: leftOffset,
       right: rightOffset,
       child: AnimatedBuilder(
-        animation: _railCoupleListenable,
+        animation: _coViewCoupleListenable,
         builder: (context, _) {
           final coupleStore = _activeCoupleSpaceStore;
           final coView = coupleStore?.coViewState;
@@ -3495,7 +3657,14 @@ class _HomeShellPageState extends State<HomeShellPage>
               coView.isFollowing &&
               coView.activePhotoId.isNotEmpty &&
               coView.leaderDeviceId != coupleStore.myDeviceId;
-          if (!hasPartnerCoViewInvite) {
+          final bool canRenderCoViewInvite =
+              TopDynamicStatusCoordinator.canShowCoViewInvite(
+                toastVisible: GlassToast.isVisibleNotifier.value,
+                importVisible:
+                    BackgroundImportCoordinator.instance.state.isVisible,
+                hasInvite: hasPartnerCoViewInvite,
+              );
+          if (!canRenderCoViewInvite || coupleStore == null || coView == null) {
             return const SizedBox.shrink();
           }
           final String rawPartner =
@@ -4484,6 +4653,7 @@ class _HomeShellPageState extends State<HomeShellPage>
             ),
             gridColumns: gridColumns,
             pinchSoundEnabled: widget.libraryStore.pinchDetentSoundEnabled,
+            isCouplePaired: _activeCoupleSpaceStore?.isPaired == true,
             timelineFilter: _timelineFilter,
             isSelecting: effectiveSelecting,
             selectedCompositeKeys: _selectedCompositeKeys,
@@ -4569,6 +4739,86 @@ class _HomeShellPageState extends State<HomeShellPage>
     );
   }
 
+  Set<String> _collectHiddenPhotoIdsForSmartSuggestions() {
+    final CoupleSpaceStore? space = _activeCoupleSpaceStore;
+    if (space == null) return const <String>{};
+    final String myId = space.myMemberId.trim();
+    if (myId.isEmpty) return const <String>{};
+    final hidden = <String>{};
+    for (final record in space.mergeEngine.photos.values) {
+      if (record.hiddenByMemberIds.contains(myId)) {
+        if (record.photoId.isNotEmpty) {
+          hidden.add(record.photoId);
+        }
+        hidden.addAll(record.aliasPhotoIds);
+      }
+    }
+    return hidden;
+  }
+
+  Future<void> _handleAcceptSmartAlbumSuggestion(
+    SmartAlbumSuggestion suggestion,
+    bool shareWithPartner,
+    AdaptivePhotoTheme theme,
+  ) async {
+    if (_createAlbumBusy) return;
+    _createAlbumBusy = true;
+    try {
+      final freshSuggestion = SmartTripClusterService.detectTopSuggestion(
+        libraryStore: widget.libraryStore,
+        dismissedClusterIds: widget.libraryStore.dismissedSmartClusterIds,
+        hiddenPhotoIds: _collectHiddenPhotoIdsForSmartSuggestions(),
+      );
+      if (freshSuggestion?.clusterId != suggestion.clusterId) return;
+      final clonedPhotos = SmartTripClusterService.buildClonedPhotosForNewAlbum(
+        freshSuggestion!.entries,
+        albumSeed: suggestion.clusterId,
+      );
+      if (clonedPhotos.isEmpty) return;
+      final isPaired = _isCouplePaired;
+      final bridge = widget.coupleLibraryBridge;
+      final shouldShare = isPaired && bridge != null && shareWithPartner;
+      final created = await widget.libraryStore.createAlbumAndFlush(
+        title: suggestion.title,
+        subtitle: suggestion.subtitle,
+        category: suggestion.suggestedCategory,
+        initialPhotos: clonedPhotos,
+        emitSyncEvent: !isPaired,
+      );
+      widget.libraryStore.dismissSmartCluster(suggestion.clusterId);
+      if (isPaired) {
+        if (bridge != null) {
+          await bridge.setAlbumIsolation(
+            albumId: created.albumId,
+            layer: shouldShare
+                ? SpaceIsolationLayer.shared
+                : SpaceIsolationLayer.personal,
+          );
+        }
+      }
+      if (!mounted) return;
+      V3HapticsBridge.trigger('heart_bloom');
+      GlassToast.show(
+        context,
+        shouldShare
+            ? '已一键建好《${created.title}》（${created.photos.length} 张）并共享给 TA'
+            : '已一键建好《${created.title}》（${created.photos.length} 张）',
+        theme: theme,
+        icon: Icons.auto_stories_rounded,
+      );
+    } catch (_) {
+      if (!mounted) return;
+      GlassToast.show(
+        context,
+        '智能建册保存失败，请检查存储空间后重试',
+        theme: theme,
+        icon: Icons.error_outline_rounded,
+      );
+    } finally {
+      _createAlbumBusy = false;
+    }
+  }
+
   Widget _buildCategoryGalleryPage(
     BuildContext context, {
     required String category,
@@ -4595,6 +4845,34 @@ class _HomeShellPageState extends State<HomeShellPage>
         : const <LibraryPhotoEntry>[];
     final screenWidth = MediaQuery.sizeOf(context).width;
     final dpr = MediaQuery.devicePixelRatioOf(context);
+    final SmartAlbumSuggestion? smartSuggestion = category == '全部'
+        ? SmartTripClusterService.detectTopSuggestion(
+            libraryStore: store,
+            dismissedClusterIds: store.dismissedSmartClusterIds,
+            hiddenPhotoIds: _collectHiddenPhotoIdsForSmartSuggestions(),
+          )
+        : null;
+    final Widget? smartSuggestionWidget = smartSuggestion == null
+        ? null
+        : SmartAlbumSuggestionCard(
+            suggestion: smartSuggestion,
+            theme: theme,
+            isPaired: _isCouplePaired,
+            dpr: dpr,
+            onDismiss: () {
+              V3HapticsBridge.trigger('light_tap');
+              store.dismissSmartCluster(smartSuggestion.clusterId);
+            },
+            onCreateAlbum: (suggestion, shareWithPartner) {
+              unawaited(
+                _handleAcceptSmartAlbumSuggestion(
+                  suggestion,
+                  shareWithPartner,
+                  theme,
+                ),
+              );
+            },
+          );
 
     final Widget? capsuleWidget = capsule == null
         ? null
@@ -4622,6 +4900,7 @@ class _HomeShellPageState extends State<HomeShellPage>
 
     return DeskHomeCategoryPage(
       category: category,
+      libraryStore: store,
       filteredAlbums: filteredAlbums,
       availableCategories: store.categories,
       isPageActive:
@@ -4641,6 +4920,7 @@ class _HomeShellPageState extends State<HomeShellPage>
       capsule: capsule,
       capsuleDismissed: capsuleDismissed,
       capsuleWidget: capsuleWidget,
+      smartSuggestionWidget: smartSuggestionWidget,
       motionEntries: motionEntries,
       onOpenAlbum: _openAlbum,
       onLongPressAlbum: _showAlbumContextMenu,

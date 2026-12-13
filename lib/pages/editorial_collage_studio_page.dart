@@ -12,6 +12,7 @@ import 'package:material_ui/material_ui.dart';
 import '../models/album_model.dart';
 import '../models/collage_template_model.dart';
 import '../services/album_library_store.dart';
+import '../services/diagnostic_log_service.dart';
 import '../services/haptics_service.dart';
 import '../services/media_import_service.dart';
 import '../services/overlay_camera_service.dart';
@@ -184,6 +185,29 @@ Future<void> openEditorialCollageStudioPage(
 /// - 全模板消费 5 套 [GalleryThemePack] 极净纯色底色，支持一键换底色、编辑标题/日期地点水印/短句
 /// - 内置公开相册选图器（严格仅读取公开活跃相册，绝不露出暗室或回收站照片）
 /// - 高清渲染落盘 `cacheDir/shared_postcards/` 走 `saveFileToGallery` / `shareFile` 文件路径导出，零大 ByteArray OOM
+/// 拼图工坊导出生命周期可观测事件（供测试与诊断精准跟踪各导出阶段耗时及落盘状态）。
+@immutable
+class CollageExportEvent {
+  const CollageExportEvent({
+    required this.phase,
+    this.ok = true,
+    this.tempPath,
+    this.width,
+    this.height,
+    this.fileSizeBytes,
+    this.errorCode,
+  });
+
+  /// `'started' | 'frame_settled' | 'png_captured' | 'temp_file_written' | 'gallery_saved' | 'shared' | 'failed'`
+  final String phase;
+  final bool ok;
+  final String? tempPath;
+  final int? width;
+  final int? height;
+  final int? fileSizeBytes;
+  final String? errorCode;
+}
+
 class EditorialCollageStudioPage extends StatefulWidget {
   const EditorialCollageStudioPage({
     super.key,
@@ -193,6 +217,7 @@ class EditorialCollageStudioPage extends StatefulWidget {
     this.initialTemplate,
     this.cameraService,
     this.mediaService,
+    this.onExportEvent,
   });
 
   final AdaptivePhotoTheme theme;
@@ -201,6 +226,56 @@ class EditorialCollageStudioPage extends StatefulWidget {
   final CollageTemplateKind? initialTemplate;
   final OverlayCameraService? cameraService;
   final MediaImportService? mediaService;
+  final ValueChanged<CollageExportEvent>? onExportEvent;
+
+  static bool isVaultDirectoryPath(String dirPath) {
+    final normalized = dirPath.trim().replaceAll('\\', '/').toLowerCase();
+    return normalized.contains('/private_vault') ||
+        normalized.contains('/vault_media') ||
+        normalized.contains('/vault_thumbs') ||
+        normalized.endsWith('/vault');
+  }
+
+  /// 解析拼图同框成品入库的可写私有相册目录：
+  /// 1. 优先复用左右选图任一本机照片所在公开目录；
+  /// 2. 若左右两张均为伴侣同步照片（`sync://`），回查当前公开图库任一本机照片所在目录；
+  /// 3. 若整库均无本机文件（全为 `sync://` 或内置资源），调用原生 `getUserPhotosDir` 解析 `filesDir/user_photos`。
+  static Future<Directory?> resolveWritablePhotoLibraryDir({
+    required PhotoItem left,
+    required PhotoItem right,
+    required AlbumLibraryStore libraryStore,
+    required MediaImportService mediaService,
+  }) async {
+    Future<Directory?> checkCandidatePhoto(PhotoItem photo) async {
+      if (!photo.isLocalFile) return null;
+      final parent = File(photo.assetPath.trim()).parent;
+      if (isVaultDirectoryPath(parent.path)) return null;
+      try {
+        if (await parent.exists()) {
+          return parent;
+        }
+      } catch (_) {}
+      return null;
+    }
+
+    for (final photo in <PhotoItem>[left, right]) {
+      final hit = await checkCandidatePhoto(photo);
+      if (hit != null) return hit;
+    }
+
+    for (final album in libraryStore.albums) {
+      for (final photo in album.photos) {
+        final hit = await checkCandidatePhoto(photo);
+        if (hit != null) return hit;
+      }
+    }
+
+    final nativeDir = await mediaService.resolveUserPhotosDirectory();
+    if (nativeDir != null && !isVaultDirectoryPath(nativeDir.path)) {
+      return nativeDir;
+    }
+    return null;
+  }
 
   @override
   State<EditorialCollageStudioPage> createState() =>
@@ -219,6 +294,8 @@ class _EditorialCollageStudioPageState
   final ValueNotifier<bool> _bboxDragLockedNotifier = ValueNotifier<bool>(
     false,
   );
+  final Set<String> _touchedAssetPaths = <String>{};
+  ImageConfiguration _cachedImageConfig = ImageConfiguration.empty;
   bool _exporting = false;
   bool _sheetOpen = false;
   bool _remoteDraggingLeft = false;
@@ -272,7 +349,17 @@ class _EditorialCollageStudioPageState
     }
     _slotTransformNotifiers.clear();
     _bboxDragLockedNotifier.dispose();
+    PhotoImageProviders.releaseHighResViewerCache(
+      assetPaths: _touchedAssetPaths,
+      configuration: _cachedImageConfig,
+    );
     super.dispose();
+  }
+
+  @override
+  void didChangeDependencies() {
+    super.didChangeDependencies();
+    _cachedImageConfig = createLocalImageConfiguration(context);
   }
 
   double _slotAspectFor({
@@ -523,6 +610,9 @@ class _EditorialCollageStudioPageState
   void initState() {
     super.initState();
     _selectedEntries = widget.initialEntries.take(6).toList();
+    for (final entry in _selectedEntries) {
+      _touchedAssetPaths.add(entry.photo.assetPath);
+    }
     final initialTemplate = widget.initialTemplate ??
         CollageTemplateKind.recommendedForCount(_selectedEntries.length);
     _config = CollageStudioConfig(
@@ -624,6 +714,9 @@ class _EditorialCollageStudioPageState
       _activeSlotSnappedX = false;
       _activeSlotSnappedY = false;
       _selectedEntries = picked!.take(6).toList();
+      for (final entry in _selectedEntries) {
+        _touchedAssetPaths.add(entry.photo.assetPath);
+      }
       if (!_config.template.supportsCount(_selectedEntries.length)) {
         _config = _config.copyWith(
           template: CollageTemplateKind.recommendedForCount(
@@ -735,13 +828,35 @@ class _EditorialCollageStudioPageState
       image.dispose();
     }
     if (bytes == null || bytes.isEmpty) return null;
+    widget.onExportEvent?.call(
+      CollageExportEvent(
+        phase: 'png_captured',
+        ok: true,
+        width: outWidth,
+        height: outHeight,
+        fileSizeBytes: bytes.length,
+      ),
+    );
 
-    final dir = await MediaImportService.instance.resolveExportCacheDirectory();
+    final dir = await _mediaService.resolveExportCacheDirectory();
+    if (!await dir.exists()) {
+      await dir.create(recursive: true);
+    }
     unawaited(_pruneStaleSharedExports(dir));
     final ts = DateTime.now().millisecondsSinceEpoch;
     final fileName = 'withyou_${_config.template.id}_$ts.png';
     final outFile = File('${dir.path}${Platform.pathSeparator}$fileName');
     await outFile.writeAsBytes(bytes, flush: true);
+    widget.onExportEvent?.call(
+      CollageExportEvent(
+        phase: 'temp_file_written',
+        ok: true,
+        tempPath: outFile.path,
+        width: outWidth,
+        height: outHeight,
+        fileSizeBytes: bytes.length,
+      ),
+    );
     return (
       path: outFile.path,
       width: outWidth,
@@ -797,29 +912,15 @@ class _EditorialCollageStudioPageState
         (rightScale - 1.0).abs() < 0.01;
   }
 
-  static bool _isVaultDirectoryPath(String dirPath) {
-    final normalized = dirPath.trim().replaceAll('\\', '/').toLowerCase();
-    return normalized.contains('/private_vault') ||
-        normalized.contains('/vault_media') ||
-        normalized.contains('/vault_thumbs');
-  }
-
   Future<Directory?> _resolveWritablePhotoLibraryDir(
     PhotoItem left,
     PhotoItem right,
-  ) async {
-    for (final photo in <PhotoItem>[left, right]) {
-      if (!photo.isLocalFile) continue;
-      final parent = File(photo.assetPath.trim()).parent;
-      if (_isVaultDirectoryPath(parent.path)) continue;
-      try {
-        if (await parent.exists()) {
-          return parent;
-        }
-      } catch (_) {}
-    }
-    return null;
-  }
+  ) => EditorialCollageStudioPage.resolveWritablePhotoLibraryDir(
+    left: left,
+    right: right,
+    libraryStore: widget.libraryStore,
+    mediaService: _mediaService,
+  );
 
   Future<void> _handleSaveCompositeToLibrary() async {
     if (_exporting) return;
@@ -1016,12 +1117,16 @@ class _EditorialCollageStudioPageState
       _activeSlotSnappedX = false;
       _activeSlotSnappedY = false;
     });
+    widget.onExportEvent?.call(const CollageExportEvent(phase: 'started'));
     String? tempPath;
     bool ownsTempFile = false;
     try {
       V3HapticsBridge.trigger('light_tap');
       await WidgetsBinding.instance.endOfFrame;
       if (!mounted) return;
+      widget.onExportEvent?.call(
+        const CollageExportEvent(phase: 'frame_settled'),
+      );
       if (_canUseNativeRemoteCompose) {
         final leftEntry = _selectedEntries[0];
         final rightEntry = _selectedEntries[1];
@@ -1050,6 +1155,13 @@ class _EditorialCollageStudioPageState
 
       if (!mounted) return;
       if (tempPath == null || tempPath.isEmpty) {
+        widget.onExportEvent?.call(
+          const CollageExportEvent(
+            phase: 'failed',
+            ok: false,
+            errorCode: 'empty_temp_png',
+          ),
+        );
         GlassToast.show(
           context,
           '生成高清排片失败，请重试',
@@ -1077,6 +1189,14 @@ class _EditorialCollageStudioPageState
             );
 
       if (!mounted) return;
+      widget.onExportEvent?.call(
+        CollageExportEvent(
+          phase: share ? 'shared' : 'gallery_saved',
+          ok: result.ok,
+          tempPath: tempPath,
+          errorCode: result.ok ? null : (result.errorCode ?? 'save_failed'),
+        ),
+      );
       if (result.ok) {
         V3HapticsBridge.trigger('heart_bloom');
         GlassToast.show(
@@ -1095,7 +1215,20 @@ class _EditorialCollageStudioPageState
           icon: Icons.error_outline_rounded,
         );
       }
-    } catch (_) {
+    } catch (error) {
+      DiagnosticLogService.instance.record(
+        module: 'collage',
+        action: share ? 'share' : 'save_gallery',
+        code: error.runtimeType.toString(),
+      );
+      widget.onExportEvent?.call(
+        CollageExportEvent(
+          phase: 'failed',
+          ok: false,
+          tempPath: tempPath,
+          errorCode: error.runtimeType.toString(),
+        ),
+      );
       if (mounted) {
         GlassToast.show(
           context,

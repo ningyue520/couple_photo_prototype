@@ -848,6 +848,8 @@ void main() {
         expect(libB.albumById(personalAlbum.albumId), isNull);
         expect(libB.albumById(surpriseAlbum.albumId), isNull);
         expect(progressHistory, isNotEmpty);
+        // A transport notification can start another backfill while syncNow is running.
+        await bridgeA.triggerInitialBackfillIfNeeded();
         expect(bridgeA.syncProgressListenable.value.isSyncing, isFalse);
         expect(bridgeA.syncProgressListenable.value.syncedCount, greaterThanOrEqualTo(1));
 
@@ -1831,6 +1833,8 @@ void main() {
         late LanRealtimeTransport lanA;
         late LanRealtimeTransport lanB;
         final sentFrameKinds = <String>[];
+        final sentPartIndices = <int>[];
+        var failOnPartTwo = false;
 
         Future<Object?> handleMock(
           MethodCall call, {
@@ -1862,6 +1866,13 @@ void main() {
               };
             case 'sendLanFrame':
               final fk = (args['frameKind'] as String?) ?? '';
+              if (fk == 'blob_chunk_part') {
+                final index = args['partIndex']! as int;
+                if (failOnPartTwo && index == 2) {
+                  return <String, Object?>{'ok': false, 'errorCode': 'disconnected'};
+                }
+                sentPartIndices.add(index);
+              }
               sentFrameKinds.add(fk);
               final payload = args['payloadBytes'] as Uint8List;
               if (!(dropBlobGet && fk == 'blob_get')) {
@@ -2020,6 +2031,35 @@ void main() {
         );
         expect(timeoutRes.ok, isFalse);
         expect(timeoutRes.errorCode, 'download_timeout');
+
+        final interrupted = Uint8List.fromList(bigCipher.reversed.toList());
+        final interruptedHash = SyncCryptoHelper.sha256BytesHex(interrupted);
+        sentPartIndices.clear();
+        failOnPartTwo = true;
+        final firstAttempt = await lanA.uploadBlob(
+          blobHash: interruptedHash,
+          tier: SyncBlobTier.original,
+          encryptedBytes: interrupted,
+        );
+        expect(firstAttempt.ok, isFalse);
+        expect(sentPartIndices, <int>[0, 1]);
+        lanB.handleNativeEvent(<String, Object?>{
+          'type': 'lan_peer_disconnected', 'peerId': 'dev_phone_a',
+        });
+        lanB.handleNativeEvent(<String, Object?>{
+          'type': 'lan_peer_connected', 'peerId': 'dev_phone_a',
+        });
+        failOnPartTwo = false;
+        sentPartIndices.clear();
+        final resumedBlob = lanB.inboundBlobs.firstWhere((blob) => blob.blobHash == interruptedHash);
+        final retry = await lanA.uploadBlob(
+          blobHash: interruptedHash,
+          tier: SyncBlobTier.original,
+          encryptedBytes: interrupted,
+        );
+        expect(retry.ok, isTrue);
+        expect(sentPartIndices, <int>[2, 3, 4]);
+        expect((await resumedBlob.timeout(const Duration(seconds: 2))).encryptedBytes, orderedEquals(interrupted));
       },
     );
 

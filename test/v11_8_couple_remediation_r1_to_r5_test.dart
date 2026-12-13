@@ -1984,7 +1984,7 @@ void main() {
     });
 
     testWidgets(
-      'R2-D：CoupleSyncCenterPage 精确展示四态徽章与错误横幅，绝不出现“云端加密中继已就绪”假连接提示',
+      'R2-D：CoupleSyncCenterPage 保持底层鉴权诊断与撤权锁定，UI 不暴露云端徽章/横幅且绝不出现“云端加密中继已就绪”',
       (tester) async {
         tester.view.physicalSize = const Size(1280, 1100);
         tester.view.devicePixelRatio = 1.0;
@@ -2020,6 +2020,9 @@ void main() {
               return _healthyCloudResponse(clock.nowMs);
             }
             if (call.uri.path == CloudApiRoutes.spaceQuotaPath(pair.spaceId)) {
+              if (uiScenario == 'bootstrap_valid') {
+                return _validQuotaResponse(pair.spaceId, clock.nowMs);
+              }
               if (uiScenario == 'expired') {
                 return _jsonResp(401, const <String, Object?>{
                   'error': 'TOKEN_EXPIRED',
@@ -2032,6 +2035,19 @@ void main() {
                   'message': 'Device revoked',
                 });
               }
+            }
+            if (uiScenario == 'bootstrap_valid' &&
+                call.method == 'GET' &&
+                call.uri.path == CloudApiRoutes.spaceOpsPath(pair.spaceId)) {
+              return _jsonResp(200, <String, Object?>{
+                'spaceId': pair.spaceId,
+                'sinceCursor': 0,
+                'nextCursor': 0,
+                'latestCursor': 0,
+                'hasMore': false,
+                'items': const <Object?>[],
+                'serverTimeMs': clock.nowMs,
+              });
             }
             if (call.method == 'POST' &&
                 call.uri.path == CloudApiRoutes.sessionRefreshPath) {
@@ -2058,130 +2074,145 @@ void main() {
             home: CoupleSyncCenterPage(
               store: pair.alice,
               theme: _testTheme(),
-              initiallyExpandAdvanced: true,
               cloudTransportFactory: createCloudTransport,
             ),
           ),
         );
         await tester.pump(const Duration(milliseconds: 250));
 
-        // 切到“云中继”标签页（1280x1100 宽屏模式使用右栏 sync_center_right_scroll 滚动）
-        final rightScroll = find.descendant(
-          of: find.byKey(const PageStorageKey<String>('sync_center_right_scroll')),
-          matching: find.byType(Scrollable),
-        ).first;
-        final cloudTab = find.byKey(const Key('transport_tab_cloud'));
-        await tester.scrollUntilVisible(
-          cloudTab,
-          200,
-          scrollable: rightScroll,
-        );
-        await tester.tap(cloudTab);
-        await tester.pump(const Duration(milliseconds: 200));
-
+        // 极简同步页不再堆砌云中继配置表单，而是在历史 Cloud 态主卡精准展示四态徽章与错误横幅
         Future<void> triggerCloudConnect({
           required String scenarioName,
           String token = '',
         }) async {
-          uiScenario = scenarioName;
-          final urlField = find.byKey(const Key('cloud_url_field'));
-          await tester.ensureVisible(urlField);
-          await tester.pump();
-          await tester.enterText(urlField, 'https://relay-r2d.example.com');
-          await tester.pump();
-          final tokenField = find.byKey(const Key('cloud_token_field'));
-          await tester.ensureVisible(tokenField);
-          await tester.pump();
-          await tester.enterText(tokenField, token);
-          await tester.pump();
-          final submitBtn = find.byKey(const Key('cloud_connect_submit_btn'));
-          await tester.ensureVisible(submitBtn);
-          await tester.pump();
-          await tester.tap(submitBtn);
-          await tester.pump();
-          await tester.runAsync(
-            () => Future<void>.delayed(const Duration(milliseconds: 30)),
-          );
-          await tester.pump(const Duration(milliseconds: 300));
-          await tester.pump(const Duration(milliseconds: 300));
+          await tester.runAsync(() async {
+            final transport = createCloudTransport();
+            // 先挂接活跃 CloudSyncTransport 建立历史云端同步上下文，再模拟该会话切入目标诊断场景
+            uiScenario = 'bootstrap_valid';
+            await pair.alice.connectTransport(
+              transport,
+              configOverride: SyncTransportConfig(
+                spaceId: pair.spaceId,
+                memberId: pair.alice.myMemberId,
+                deviceId: pair.alice.myDeviceId,
+                endpointUrl: 'https://relay-r2d.example.com',
+                cloudBaseUrl: 'https://relay-r2d.example.com',
+                sessionToken: 'bootstrap_tok',
+                bandwidthPolicy: pair.alice.space.bandwidthPolicy,
+              ),
+            );
+            await credStore.clear(spaceId: pair.spaceId);
+            if (token.isEmpty) {
+              await transport.clearPersistedSession(spaceId: pair.spaceId);
+            }
+            uiScenario = scenarioName;
+            await pair.alice.connectTransport(
+              transport,
+              configOverride: SyncTransportConfig(
+                spaceId: pair.spaceId,
+                memberId: pair.alice.myMemberId,
+                deviceId: pair.alice.myDeviceId,
+                endpointUrl: 'https://relay-r2d.example.com',
+                cloudBaseUrl: 'https://relay-r2d.example.com',
+                sessionToken: token.isEmpty ? null : token,
+                bandwidthPolicy: pair.alice.space.bandwidthPolicy,
+              ),
+            );
+          });
+          await tester.pump(const Duration(milliseconds: 250));
         }
 
-        // 1) 健康无会话
+        // 1) 健康无会话：底层保留未认证门控，UI 仅局域网（不暴露云端徽章与横幅）
         await triggerCloudConnect(scenarioName: 'healthy_no_session');
-        final badgeFinder = find.byKey(const Key('cloud_readiness_status_badge'));
-        expect(badgeFinder, findsOneWidget);
         expect(
-          find.descendant(
-            of: badgeFinder,
-            matching: find.textContaining('服务可达 · 未完成设备授权'),
-          ),
-          findsOneWidget,
+          pair.alice.cloudReadinessState,
+          CloudReadinessState.backendReachableUnauthenticated,
         );
-        expect(find.byKey(const Key('cloud_auth_error_banner')), findsOneWidget);
+        expect(
+          find.byKey(const Key('cloud_readiness_status_badge')),
+          findsNothing,
+        );
+        expect(find.byKey(const Key('cloud_auth_error_banner')), findsNothing);
         expect(
           find.byKey(const Key('cloud_network_error_banner')),
           findsNothing,
         );
+        expect(find.byKey(const Key('sync_show_my_lan_qr_btn')), findsOneWidget);
+        expect(find.byKey(const Key('scan_lan_qr_btn')), findsOneWidget);
         expect(find.textContaining('云端加密中继已就绪'), findsNothing);
 
-        // 2) 会话过期
+        // 2) 会话过期：底层准确识别过期，UI 仍保留局域网出码/扫码能力且无云端入口
         await triggerCloudConnect(
           scenarioName: 'expired',
           token: 'expired_manual_tok',
         );
-        expect(badgeFinder, findsOneWidget);
         expect(
-          find.descendant(
-            of: badgeFinder,
-            matching: find.textContaining('鉴权失败 · 会话已过期'),
-          ),
-          findsOneWidget,
+          pair.alice.cloudReadinessState,
+          CloudReadinessState.sessionExpired,
         );
-        expect(find.byKey(const Key('cloud_auth_error_banner')), findsOneWidget);
+        expect(
+          find.byKey(const Key('cloud_readiness_status_badge')),
+          findsNothing,
+        );
+        expect(find.byKey(const Key('cloud_auth_error_banner')), findsNothing);
         expect(
           find.byKey(const Key('cloud_network_error_banner')),
           findsNothing,
         );
+        expect(find.byKey(const Key('sync_show_my_lan_qr_btn')), findsOneWidget);
+        expect(find.byKey(const Key('scan_lan_qr_btn')), findsOneWidget);
         expect(find.textContaining('云端加密中继已就绪'), findsNothing);
 
-        // 3) 设备已吊销
-        await triggerCloudConnect(
-          scenarioName: 'revoked',
-          token: 'revoked_manual_tok',
-        );
-        expect(badgeFinder, findsOneWidget);
-        expect(
-          find.descendant(
-            of: badgeFinder,
-            matching: find.textContaining('设备已吊销 · 凭据已清除'),
-          ),
-          findsOneWidget,
-        );
-        expect(find.byKey(const Key('cloud_auth_error_banner')), findsOneWidget);
-        expect(
-          find.byKey(const Key('cloud_network_error_banner')),
-          findsNothing,
-        );
-        expect(find.textContaining('云端加密中继已就绪'), findsNothing);
-
-        // 4) 网络不可达
+        // 3) 网络不可达（置于终态撤权前检验，因已吊销设备严禁通过普通 connectTransport 洗白）
         await triggerCloudConnect(
           scenarioName: 'unreachable',
           token: 'valid_manual_tok',
         );
-        expect(badgeFinder, findsOneWidget);
         expect(
-          find.descendant(
-            of: badgeFinder,
-            matching: find.textContaining('网络错误 · 中继不可达'),
-          ),
-          findsOneWidget,
+          pair.alice.cloudReadinessState,
+          CloudReadinessState.endpointUnreachable,
+        );
+        expect(
+          find.byKey(const Key('cloud_readiness_status_badge')),
+          findsNothing,
         );
         expect(
           find.byKey(const Key('cloud_network_error_banner')),
-          findsOneWidget,
+          findsNothing,
         );
         expect(find.byKey(const Key('cloud_auth_error_banner')), findsNothing);
+        expect(find.byKey(const Key('sync_show_my_lan_qr_btn')), findsOneWidget);
+        expect(find.textContaining('云端加密中继已就绪'), findsNothing);
+
+        // 4) 设备已吊销（不可洗白终态）：UI 严格禁止 LAN 出码/扫码，并展示撤权横幅与本地退场按钮
+        await triggerCloudConnect(
+          scenarioName: 'revoked',
+          token: 'revoked_manual_tok',
+        );
+        expect(
+          pair.alice.cloudReadinessState,
+          CloudReadinessState.deviceRevoked,
+        );
+        expect(
+          find.byKey(const Key('cloud_readiness_status_badge')),
+          findsNothing,
+        );
+        expect(find.byKey(const Key('cloud_auth_error_banner')), findsNothing);
+        expect(
+          find.byKey(const Key('device_revoked_notice_banner')),
+          findsOneWidget,
+        );
+        expect(find.textContaining('此设备的同步授权已移除'), findsWidgets);
+        expect(
+          find.byKey(const Key('sync_revoked_local_exit_btn')),
+          findsOneWidget,
+        );
+        expect(find.byKey(const Key('sync_show_my_lan_qr_btn')), findsNothing);
+        expect(find.byKey(const Key('scan_lan_qr_btn')), findsNothing);
+        expect(
+          find.byKey(const Key('cloud_network_error_banner')),
+          findsNothing,
+        );
         expect(find.textContaining('云端加密中继已就绪'), findsNothing);
 
         // 卸载页面并排干 Toast 定时器，保证 0 挂起 Timer

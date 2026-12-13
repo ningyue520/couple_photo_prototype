@@ -7,6 +7,7 @@ import 'package:flutter/foundation.dart';
 import 'package:flutter/services.dart';
 
 import '../../models/couple_space_model.dart';
+import '../../utils/sync_worker_isolate.dart';
 import 'couple_sync_protocol.dart';
 
 String _lanTrimmedString(Object? raw, {String fallback = ''}) {
@@ -495,6 +496,81 @@ abstract final class LanAddressGuard {
     return false;
   }
 
+  static const Set<String> _likelyProxyTunDefaults = <String>{
+    '172.19.0.1',
+    '172.19.0.2',
+    '10.0.0.1',
+    '10.0.0.2',
+    '10.8.0.1',
+    '10.8.0.2',
+  };
+
+  /// B-07：过滤非法/Fake-IP（如 `198.18.0.0/15`、`100.64.0.0/10`）并按与本机活跃局域网段亲和度排序候选主机：
+  /// 同 `/24` 子网 > 同 `/16` 子网 > 常规私网 IP > 疑似代理 TUN 默认网关 > `169.254.*` 链路本地地址。
+  static List<String> rankCandidateHosts(
+    Iterable<String> hosts, {
+    Iterable<String> localLanIps = const <String>[],
+  }) {
+    final localOctets = <List<int>>[];
+    for (final rawLocal in localLanIps) {
+      final cleanLocal = rawLocal.trim();
+      if (!isAllowedLanAddress(cleanLocal)) continue;
+      final parsed = _parseStrictIpv4(cleanLocal);
+      if (parsed != null) {
+        localOctets.add(parsed);
+      }
+    }
+
+    final deduped = <String>[];
+    for (final raw in hosts) {
+      final clean = raw.trim();
+      if (clean.isEmpty || !isAllowedLanAddress(clean)) continue;
+      if (!deduped.contains(clean)) {
+        deduped.add(clean);
+      }
+    }
+    if (deduped.length <= 1) return deduped;
+
+    int priorityOf(String host) {
+      final unwrapped = host.startsWith('[') && host.endsWith(']')
+          ? host.substring(1, host.length - 1)
+          : host;
+      final octets = _parseStrictIpv4(unwrapped);
+      if (octets == null) {
+        return 2; // 合法 IPv6 Link-Local / ULA
+      }
+      if (octets[0] == 169 && octets[1] == 254) {
+        return 4;
+      }
+      for (final local in localOctets) {
+        if (local[0] == octets[0] &&
+            local[1] == octets[1] &&
+            local[2] == octets[2]) {
+          return 0; // 同 /24 子网最高优先
+        }
+      }
+      for (final local in localOctets) {
+        if (local[0] == octets[0] && local[1] == octets[1]) {
+          return 1; // 同 /16 子网次优先
+        }
+      }
+      if (_likelyProxyTunDefaults.contains(unwrapped)) {
+        return 3;
+      }
+      return 2;
+    }
+
+    final indexed = <({String host, int priority, int order})>[
+      for (var i = 0; i < deduped.length; i++)
+        (host: deduped[i], priority: priorityOf(deduped[i]), order: i),
+    ];
+    indexed.sort((a, b) {
+      final cmp = a.priority.compareTo(b.priority);
+      return cmp != 0 ? cmp : a.order.compareTo(b.order);
+    });
+    return <String>[for (final entry in indexed) entry.host];
+  }
+
   static List<int>? _parseStrictIpv4(String raw) {
     final parts = raw.split('.');
     if (parts.length != 4) return null;
@@ -603,6 +679,30 @@ class LanPeerConnectionEvent {
   final String peerId;
   final bool connected;
   final int timestampMs;
+}
+
+/// 局域网本地网卡/监听端点变化事件（断网无 IPv4、Wi-Fi 恢复、切换个人热点或停服时实时派发）。
+@immutable
+class LanNetworkChangedEvent {
+  const LanNetworkChangedEvent({
+    required this.host,
+    required this.port,
+    required this.candidateHosts,
+    required this.gatewayIp,
+    required this.serverRunning,
+    required this.hasReachableLanIp,
+    required this.timestampMs,
+    this.reason,
+  });
+
+  final String host;
+  final int port;
+  final List<String> candidateHosts;
+  final String? gatewayIp;
+  final bool serverRunning;
+  final bool hasReachableLanIp;
+  final int timestampMs;
+  final String? reason;
 }
 
 /// 局域网对端发来的 `sync_hello` 互拉与能力协商事件（100% 向后兼容旧节点未携带扩展字段）。
@@ -926,6 +1026,7 @@ class _InboundBlobChunkAssembly {
     required this.totalBytes,
     required this.cipherSha256,
     required this.createdAtMs,
+    required this.sourcePeerId,
   }) : lastUpdatedAtMs = createdAtMs;
 
   final String transferId;
@@ -936,6 +1037,7 @@ class _InboundBlobChunkAssembly {
   final int totalBytes;
   final String cipherSha256;
   final int createdAtMs;
+  final String? sourcePeerId;
   int lastUpdatedAtMs;
   final Map<int, Uint8List> parts = <int, Uint8List>{};
   int receivedBytes = 0;
@@ -950,6 +1052,35 @@ class _InboundBlobChunkAssembly {
 /// - `startLanDiscoveryAndServer` / `stopLanService` / `getLocalLanAddress`
 /// - `connectLanPeer` / `sendLanFrame` / `listDiscoveredPeers` / `buildPairingQrPayload`
 /// - 事件通道 `couple_photo_prototype/couple_sync_events`（生产 `LanRealtimeTransport.live()` 默认启用）。
+String pairedLanShortCode(String spaceId, String deviceId, int port) {
+  final digest = SyncCryptoHelper.sha256Hex('withyou:lan:code:v1|$spaceId|$deviceId|$port');
+  return (int.parse(digest.substring(0, 8), radix: 16) % 1000000)
+      .toString()
+      .padLeft(6, '0');
+}
+
+SyncPeerPresence? resolvePairedLanShortCode({
+  required String code,
+  required String spaceId,
+  required String localDeviceId,
+  required Iterable<SyncPeerPresence> peers,
+}) {
+  if (spaceId.isEmpty || !RegExp(r'^\d{6}$').hasMatch(code)) return null;
+  SyncPeerPresence? match;
+  for (final peer in peers) {
+    final port = peer.port;
+    if (!peer.isOnline || peer.deviceId.isEmpty || peer.deviceId == localDeviceId ||
+        port == null || port < 1024 || port > 65535 ||
+        !LanAddressGuard.isAllowedLanAddress(peer.host) ||
+        pairedLanShortCode(spaceId, peer.deviceId, port) != code) {
+      continue;
+    }
+    if (match != null) return null;
+    match = peer;
+  }
+  return match;
+}
+
 class LanRealtimeTransport
     implements
         CoupleSyncTransport,
@@ -1011,6 +1142,7 @@ class LanRealtimeTransport
     this.maxChunkedBlobBytes = defaultMaxChunkedBlobBytes,
     this.blobChunkPacingDelay = const Duration(milliseconds: 12),
     this.blobChunkPacingIntervalParts = 4,
+    this.candidateRaceStaggerDelay = const Duration(milliseconds: 220),
   }) : _channel =
            channel ?? const MethodChannel(kCoupleSyncMethodChannelName),
        _eventChannel =
@@ -1040,6 +1172,7 @@ class LanRealtimeTransport
     int maxChunkedBlobBytes = defaultMaxChunkedBlobBytes,
     Duration blobChunkPacingDelay = const Duration(milliseconds: 12),
     int blobChunkPacingIntervalParts = 4,
+    Duration candidateRaceStaggerDelay = const Duration(milliseconds: 220),
   }) {
     return LanRealtimeTransport(
       channel: channel,
@@ -1063,6 +1196,7 @@ class LanRealtimeTransport
       maxChunkedBlobBytes: maxChunkedBlobBytes,
       blobChunkPacingDelay: blobChunkPacingDelay,
       blobChunkPacingIntervalParts: blobChunkPacingIntervalParts,
+      candidateRaceStaggerDelay: candidateRaceStaggerDelay,
     );
   }
 
@@ -1079,6 +1213,13 @@ class LanRealtimeTransport
   final CoViewSignalDecryptor? coViewDecryptor;
   final LanUnbindProofVerifier? unbindProofVerifier;
   final void Function(LanAuthDiagnosticEvent event)? onAuthDiagnostic;
+  void Function(
+    String blobHash,
+    SyncBlobTier tier,
+    int sentBytes,
+    int totalBytes,
+    int resumedFromBytes,
+  )? onBlobUploadProgress;
   final String serviceType;
   final int chunkSizeBytes;
   final bool listenNativeEventChannel;
@@ -1094,6 +1235,7 @@ class LanRealtimeTransport
   final int maxChunkedBlobBytes;
   final Duration blobChunkPacingDelay;
   final int blobChunkPacingIntervalParts;
+  final Duration candidateRaceStaggerDelay;
 
   final StreamController<SyncTransportConnectionState> _stateController =
       StreamController<SyncTransportConnectionState>.broadcast();
@@ -1120,6 +1262,8 @@ class LanRealtimeTransport
       StreamController<Map<String, dynamic>>.broadcast();
   final StreamController<LanPeerConnectionEvent> _peerConnectionController =
       StreamController<LanPeerConnectionEvent>.broadcast();
+  final StreamController<LanNetworkChangedEvent> _networkChangedController =
+      StreamController<LanNetworkChangedEvent>.broadcast();
   final StreamController<LanSyncHelloEvent> _syncHelloController =
       StreamController<LanSyncHelloEvent>.broadcast();
 
@@ -1143,6 +1287,29 @@ class LanRealtimeTransport
   int _coViewSignalSeq = 0;
   int _blobTransferSeq = 0;
   String? _lastConnectError;
+  final LinkedHashMap<
+    String,
+    ({
+      String cipherSha256,
+      String transferId,
+      String peerId,
+      int totalParts,
+      int safeChunkLen,
+    })
+  >
+  _resumableBlobUploads =
+      LinkedHashMap<
+        String,
+        ({
+          String cipherSha256,
+          String transferId,
+          String peerId,
+          int totalParts,
+          int safeChunkLen,
+        })
+      >();
+  final _resumeReplies = <String, ({String peerId, Completer<int> response})>{};
+  static const int _maxResumableBlobUploads = 64;
   String? _lastGateway;
   List<String> _localLanIps = const <String>[];
   List<String> _candidateHosts = const <String>[];
@@ -1281,6 +1448,10 @@ class LanRealtimeTransport
       _inboundPairingAckController.stream;
   Stream<LanPeerConnectionEvent> get peerConnectionEvents =>
       _peerConnectionController.stream;
+
+  /// 本地局域网网卡变化或监听端点失效事件流（供 Store/UI 实时撤除旧二维码并触发刷新）。
+  Stream<LanNetworkChangedEvent> get networkChangedEvents =>
+      _networkChangedController.stream;
 
   /// 局域网对端入站 `sync_hello` 协商事件流（携带 `knownOpIds`、可选 `stateDigest` 与 `supportsFilteredCheckpoint`）。
   Stream<LanSyncHelloEvent> get syncHelloStream => _syncHelloController.stream;
@@ -1455,6 +1626,7 @@ class LanRealtimeTransport
     _serverRunning = false;
     _connected = false;
     _boundPairingToken = null;
+    _boundHost = null;
     _boundPort = 0;
     _inFlightPeerConnectIds.clear();
     _clockSkewBlockedPeerIds.clear();
@@ -1467,6 +1639,22 @@ class LanRealtimeTransport
       _lastConnectError = reason.trim();
     }
     _setState(SyncTransportConnectionState.disconnected);
+    if (!_disposed && !_networkChangedController.isClosed) {
+      _networkChangedController.add(
+        LanNetworkChangedEvent(
+          host: '',
+          port: 0,
+          candidateHosts: const <String>[],
+          gatewayIp: _lastGateway,
+          serverRunning: false,
+          hasReachableLanIp: false,
+          timestampMs: _nowMsProvider(),
+          reason: reason?.trim().isNotEmpty == true
+              ? reason!.trim()
+              : 'lan_server_stopped',
+        ),
+      );
+    }
   }
 
   void _completeAllPendingBlobDownloads() {
@@ -2024,17 +2212,74 @@ class LanRealtimeTransport
           _setState(SyncTransportConnectionState.error);
           return false;
         }
+        final prevServerRunning = _serverRunning;
+        final prevBoundHost = _boundHost ?? '';
+        final prevBoundPort = _boundPort;
+        final prevCandidateKey = _candidateHosts.join(',');
+        final hadPreviousEndpoint =
+            prevServerRunning ||
+            prevBoundHost.isNotEmpty ||
+            prevBoundPort > 0 ||
+            prevCandidateKey.isNotEmpty;
         _nativeListenerOwner = listenerOwner;
         _boundPort = _asInt(serverRaw?['port'], fallback: 0);
         _serverRunning = true;
         _boundPairingToken = pairingToken;
-        _ingestLocalNetworkDiagnosticsFromMap(serverRaw);
+        _ingestLocalNetworkDiagnosticsFromMap(
+          serverRaw,
+          authoritativeSnapshot: serverRaw != null &&
+              (serverRaw.containsKey('hasReachableLanIp') ||
+                  serverRaw.containsKey('allLanIps') ||
+                  serverRaw.containsKey('candidateHosts')),
+        );
+        final bool explicitUnreachable =
+            serverRaw?['hasReachableLanIp'] is bool &&
+            serverRaw?['hasReachableLanIp'] == false;
         final rawBoundHost =
             _lanNullableTrimmedString(serverRaw?['host']) ??
             _lanNullableTrimmedString(serverRaw?['boundHost']);
-        if (rawBoundHost != null &&
+        if (explicitUnreachable) {
+          _boundHost = null;
+        } else if (rawBoundHost != null &&
             LanAddressGuard.isAllowedLanAddress(rawBoundHost)) {
           _boundHost = rawBoundHost;
+        } else if (serverRaw != null &&
+            (serverRaw.containsKey('host') ||
+                serverRaw.containsKey('boundHost') ||
+                serverRaw.containsKey('allLanIps') ||
+                serverRaw.containsKey('candidateHosts'))) {
+          _boundHost = _candidateHosts.isNotEmpty ? _candidateHosts.first : null;
+        }
+        final nextBoundHost = _boundHost ?? '';
+        final nextCandidateKey = _candidateHosts.join(',');
+        final bool endpointFingerprintChanged =
+            hadPreviousEndpoint &&
+            (prevBoundHost != nextBoundHost ||
+                prevBoundPort != _boundPort ||
+                prevCandidateKey != nextCandidateKey);
+        final bool nativeReportedNetworkChange = _lanBool(
+          serverRaw?['networkChanged'],
+        );
+        if ((endpointFingerprintChanged || nativeReportedNetworkChange) &&
+            !_disposed &&
+            !_disposing &&
+            !_networkChangedController.isClosed) {
+          _networkChangedController.add(
+            LanNetworkChangedEvent(
+              host: nextBoundHost,
+              port: _boundPort,
+              candidateHosts: _candidateHosts,
+              gatewayIp: _lastGateway,
+              serverRunning: _serverRunning,
+              hasReachableLanIp:
+                  !explicitUnreachable &&
+                  (nextBoundHost.isNotEmpty || _candidateHosts.isNotEmpty),
+              timestampMs: _nowMsProvider(),
+              reason:
+                  _lanNullableTrimmedString(serverRaw?['networkChangeReason']) ??
+                  'lan_hot_start_endpoint_changed',
+            ),
+          );
         }
       }
 
@@ -2347,7 +2592,10 @@ class LanRealtimeTransport
     return _peers;
   }
 
-  void _ingestLocalNetworkDiagnosticsFromMap(Map<Object?, Object?>? raw) {
+  void _ingestLocalNetworkDiagnosticsFromMap(
+    Map<Object?, Object?>? raw, {
+    bool authoritativeSnapshot = false,
+  }) {
     if (raw == null) return;
     final hasGatewayKey =
         raw.containsKey('gatewayIp') || raw.containsKey('gateway');
@@ -2356,7 +2604,7 @@ class LanRealtimeTransport
         _lanNullableTrimmedString(raw['gateway']);
     if (gw != null && LanAddressGuard.isAllowedLanAddress(gw)) {
       _lastGateway = gw;
-    } else if (hasGatewayKey) {
+    } else if (hasGatewayKey || authoritativeSnapshot) {
       _lastGateway = null;
     }
 
@@ -2371,8 +2619,10 @@ class LanRealtimeTransport
       }
     }
 
+    final bool explicitUnreachable =
+        raw['hasReachableLanIp'] is bool && raw['hasReachableLanIp'] == false;
     final hasCandidateHosts = raw['candidateHosts'] is List;
-    if (hasCandidateHosts) {
+    if (hasCandidateHosts && !explicitUnreachable) {
       for (final item in raw['candidateHosts'] as List) {
         addSafeIp(_lanNullableTrimmedString(item));
       }
@@ -2381,27 +2631,38 @@ class LanRealtimeTransport
     final rawIps = raw['allLanIps'];
     if (rawIps is List) {
       final ips = <String>[];
-      for (final item in rawIps) {
-        final ip = _lanNullableTrimmedString(item);
-        if (ip != null &&
-            LanAddressGuard.isAllowedLanAddress(ip) &&
-            !ips.contains(ip)) {
-          ips.add(ip);
-          addSafeIp(ip);
+      if (!explicitUnreachable) {
+        for (final item in rawIps) {
+          final ip = _lanNullableTrimmedString(item);
+          if (ip != null &&
+              LanAddressGuard.isAllowedLanAddress(ip) &&
+              !ips.contains(ip)) {
+            ips.add(ip);
+            addSafeIp(ip);
+          }
         }
       }
       _localLanIps = List<String>.unmodifiable(ips);
     }
 
-    if (hasCandidateHosts || rawIps is List) {
+    final bool hasHostKey =
+        raw.containsKey('host') ||
+        raw.containsKey('boundHost') ||
+        raw.containsKey('localHost');
+    if (explicitUnreachable) {
+      _candidateHosts = const <String>[];
+      _localLanIps = const <String>[];
+    } else if (hasCandidateHosts ||
+        rawIps is List ||
+        authoritativeSnapshot) {
       addSafeIp(_lanNullableTrimmedString(raw['host']));
       addSafeIp(_lanNullableTrimmedString(raw['boundHost']));
       addSafeIp(_lanNullableTrimmedString(raw['localHost']));
       _candidateHosts = List<String>.unmodifiable(mergedCandidates);
-      if (rawIps is! List && mergedCandidates.isNotEmpty) {
+      if (rawIps is! List) {
         _localLanIps = _candidateHosts;
       }
-    } else {
+    } else if (hasHostKey) {
       final singleHost =
           _lanNullableTrimmedString(raw['host']) ??
           _lanNullableTrimmedString(raw['boundHost']) ??
@@ -2423,7 +2684,9 @@ class LanRealtimeTransport
 
   Future<void> _attachNativeEventChannel(int generation) {
     return _enqueueEventChannelLifecycle(() async {
-      if (_disposed || generation != _connectionGeneration) return;
+      if (_disposed || _disposing || generation != _connectionGeneration) {
+        return;
+      }
       final overrideStream = eventStreamOverride;
       if (overrideStream != null) {
         final prevSub = _eventSubscription;
@@ -2431,9 +2694,12 @@ class LanRealtimeTransport
         if (prevSub != null) {
           await prevSub.cancel().catchError((Object _) {});
         }
-        if (_disposed || generation != _connectionGeneration) return;
+        if (_disposed || _disposing || generation != _connectionGeneration) {
+          return;
+        }
         _eventSubscription = overrideStream.listen(
           (Object? event) {
+            if (_disposed || _disposing) return;
             if (event is Map) {
               handleNativeEvent(<String, Object?>{
                 for (final entry in event.entries)
@@ -2461,12 +2727,22 @@ class LanRealtimeTransport
       }
       final router = _NativeLanEventRouter.instanceFor(_eventChannel);
       void onEvent(Map<String, Object?> normalized) {
+        if (_disposed || _disposing) return;
         handleNativeEvent(normalized);
       }
 
       _attachedRouter = router;
       _routerListener = onEvent;
       await router.addListener(_eventChannel, onEvent);
+      // 二次校验：若订阅挂接期间触发了 disconnect / dispose / 换代，立即摘除监听杜绝泄漏。
+      if (_disposed || _disposing || generation != _connectionGeneration) {
+        if (identical(_attachedRouter, router) &&
+            identical(_routerListener, onEvent)) {
+          _attachedRouter = null;
+          _routerListener = null;
+        }
+        await router.removeListener(onEvent);
+      }
     });
   }
 
@@ -2485,18 +2761,10 @@ class LanRealtimeTransport
     if (peerIdHint != null && !LanAddressGuard.isSafeIdentity(peerIdHint)) {
       return false;
     }
-    final hostsToTry = <String>[];
-    if (LanAddressGuard.isAllowedLanAddress(host)) {
-      hostsToTry.add(host.trim());
-    }
-    for (final candidate in candidateHosts) {
-      final clean = candidate.trim();
-      if (clean.isNotEmpty &&
-          LanAddressGuard.isAllowedLanAddress(clean) &&
-          !hostsToTry.contains(clean)) {
-        hostsToTry.add(clean);
-      }
-    }
+    final hostsToTry = LanAddressGuard.rankCandidateHosts(
+      <String>[host, ...candidateHosts],
+      localLanIps: _localLanIps,
+    );
     if (hostsToTry.isEmpty) return false;
 
     final effectivePairingToken =
@@ -2506,26 +2774,34 @@ class LanRealtimeTransport
       return false;
     }
 
-    final spaceIdHash = SyncCryptoHelper.lanSpaceIdHash(_config!.spaceId);
+    final activeSpaceId = _config!.spaceId;
+    final activeDeviceId = _config!.deviceId;
+    final spaceIdHash = SyncCryptoHelper.lanSpaceIdHash(activeSpaceId);
     LanClockSkewException? pendingClockSkew;
+    var settled = false;
 
-    for (final targetHost in hostsToTry) {
+    Future<({bool connected, bool terminalAbort})> attemptSingleHost(
+      String targetHost,
+    ) async {
       try {
         final peerRaw = await _channel.invokeMapMethod<Object?, Object?>(
           'connectLanPeer',
           <String, Object?>{
-            'spaceId': _config!.spaceId,
+            'spaceId': activeSpaceId,
             'spaceIdHash': spaceIdHash,
-            'localDeviceId': _config!.deviceId,
+            'localDeviceId': activeDeviceId,
             'host': targetHost,
             'port': port,
             'peerIdHint': ?peerIdHint,
             'pairingToken': ?effectivePairingToken,
           },
         );
+        if (settled || _disposed) {
+          return (connected: false, terminalAbort: false);
+        }
         if (_isUnverifiedSpaceUnboundMap(peerRaw)) {
           _recordUnverifiedUnbind(
-            spaceId: _config!.spaceId,
+            spaceId: activeSpaceId,
             unboundAtMs: _asInt(
               peerRaw?['detectedAtMs'],
               fallback: _nowMsProvider(),
@@ -2535,11 +2811,11 @@ class LanRealtimeTransport
               fallback: RemoteUnbindSignal.httpStatusGone,
             ),
           );
-          continue;
+          return (connected: false, terminalAbort: false);
         }
         if (_isSpaceUnboundMap(peerRaw)) {
           _emitRemoteUnbindSignal(
-            spaceId: _config!.spaceId,
+            spaceId: activeSpaceId,
             unboundAtMs: _asInt(
               peerRaw?['detectedAtMs'],
               fallback: _nowMsProvider(),
@@ -2551,7 +2827,7 @@ class LanRealtimeTransport
             ),
             verifiedCryptographically: _isUnbindProofVerified(peerRaw),
           );
-          return false;
+          return (connected: false, terminalAbort: true);
         }
         final skew = _extractClockSkewInfo(map: peerRaw);
         if (skew.isClockSkew) {
@@ -2566,7 +2842,7 @@ class LanRealtimeTransport
             serverTsMs: skew.serverTsMs,
             localTsMs: _nowMsProvider(),
           );
-          continue;
+          return (connected: false, terminalAbort: false);
         }
         final ok = _lanBool(peerRaw?['ok']);
         if (ok) {
@@ -2597,15 +2873,19 @@ class LanRealtimeTransport
               endpointSummary: 'lan://$targetHost:$port',
             );
           }
-          return true;
+          return (connected: true, terminalAbort: false);
         }
         _lastConnectError =
             _lanNullableTrimmedString(peerRaw?['errorMessage']) ??
             _lanNullableTrimmedString(peerRaw?['errorCode']) ??
             '连接 $targetHost:$port 失败';
+        return (connected: false, terminalAbort: false);
       } on MissingPluginException {
-        return false;
+        return (connected: false, terminalAbort: true);
       } on PlatformException catch (e) {
+        if (settled || _disposed) {
+          return (connected: false, terminalAbort: false);
+        }
         final detailsMap = e.details is Map
             ? Map<Object?, Object?>.from(e.details as Map)
             : null;
@@ -2613,7 +2893,7 @@ class LanRealtimeTransport
         if (upperCode == 'UNVERIFIED_SPACE_UNBOUND' ||
             _isUnverifiedSpaceUnboundMap(detailsMap)) {
           _recordUnverifiedUnbind(
-            spaceId: _config!.spaceId,
+            spaceId: activeSpaceId,
             unboundAtMs: _asInt(
               detailsMap?['detectedAtMs'],
               fallback: _nowMsProvider(),
@@ -2623,12 +2903,12 @@ class LanRealtimeTransport
               fallback: RemoteUnbindSignal.httpStatusGone,
             ),
           );
-          continue;
+          return (connected: false, terminalAbort: false);
         }
         if (upperCode == RemoteUnbindSignal.errorCodeSpaceUnbound ||
             _isSpaceUnboundMap(detailsMap)) {
           _emitRemoteUnbindSignal(
-            spaceId: _config!.spaceId,
+            spaceId: activeSpaceId,
             unboundAtMs: _asInt(
               detailsMap?['detectedAtMs'],
               fallback: _nowMsProvider(),
@@ -2640,7 +2920,7 @@ class LanRealtimeTransport
             ),
             verifiedCryptographically: _isUnbindProofVerified(detailsMap),
           );
-          return false;
+          return (connected: false, terminalAbort: true);
         }
         final skew = _extractClockSkewInfo(exception: e, map: detailsMap);
         if (skew.isClockSkew) {
@@ -2655,18 +2935,100 @@ class LanRealtimeTransport
             serverTsMs: skew.serverTsMs,
             localTsMs: _nowMsProvider(),
           );
-          continue;
+          return (connected: false, terminalAbort: false);
         }
         _lastConnectError = e.message?.trim().isNotEmpty == true
             ? e.message!.trim()
             : e.code;
+        return (connected: false, terminalAbort: false);
       }
     }
 
-    if (pendingClockSkew != null) {
-      throw pendingClockSkew;
+    if (hostsToTry.length == 1) {
+      final single = await attemptSingleHost(hostsToTry.first);
+      if (single.connected) return true;
+      if (single.terminalAbort) return false;
+      if (pendingClockSkew != null) throw pendingClockSkew!;
+      return false;
     }
-    return false;
+
+    // B-07 Happy-Eyeballs 阶梯并发竞速：首候选立即发起，若超过 candidateRaceStaggerDelay 未响应则并发拉起下一候选，
+    // 任一候选握手成功立即返回，杜绝失效网卡 5s TCP 超时拖死局域网秒连。
+    final raceCompleter = Completer<bool>();
+    final staggerTimers = <Timer>[];
+    var pendingCount = hostsToTry.length;
+
+    void cancelPendingTimers() {
+      for (final t in staggerTimers) {
+        t.cancel();
+      }
+      staggerTimers.clear();
+    }
+
+    void launchCandidate(String targetHost) {
+      if (settled || _disposed) {
+        pendingCount -= 1;
+        if (pendingCount <= 0 && !raceCompleter.isCompleted) {
+          raceCompleter.complete(false);
+        }
+        return;
+      }
+      unawaited(
+        attemptSingleHost(targetHost).then((outcome) {
+          pendingCount -= 1;
+          if (settled) return;
+          if (outcome.connected) {
+            settled = true;
+            cancelPendingTimers();
+            if (!raceCompleter.isCompleted) {
+              raceCompleter.complete(true);
+            }
+            return;
+          }
+          if (outcome.terminalAbort) {
+            settled = true;
+            cancelPendingTimers();
+            if (!raceCompleter.isCompleted) {
+              raceCompleter.complete(false);
+            }
+            return;
+          }
+          if (pendingCount <= 0 && !raceCompleter.isCompleted) {
+            settled = true;
+            cancelPendingTimers();
+            if (pendingClockSkew != null) {
+              raceCompleter.completeError(pendingClockSkew!);
+            } else {
+              raceCompleter.complete(false);
+            }
+          }
+        }),
+      );
+    }
+
+    launchCandidate(hostsToTry.first);
+    for (var i = 1; i < hostsToTry.length; i++) {
+      final candidate = hostsToTry[i];
+      final delay = candidateRaceStaggerDelay * i;
+      if (delay <= Duration.zero) {
+        launchCandidate(candidate);
+      } else {
+        staggerTimers.add(
+          Timer(delay, () {
+            if (settled || _disposed) {
+              pendingCount -= 1;
+              if (pendingCount <= 0 && !raceCompleter.isCompleted) {
+                raceCompleter.complete(false);
+              }
+              return;
+            }
+            launchCandidate(candidate);
+          }),
+        );
+      }
+    }
+
+    return raceCompleter.future;
   }
 
   /// 向局域网已连上的伴侣发送 `sync_hello` 互拉与能力协商帧
@@ -2774,11 +3136,13 @@ class LanRealtimeTransport
     _connected = false;
     _serverRunning = false;
     _boundPairingToken = null;
+    _boundHost = null;
     _boundPort = 0;
     _inFlightPeerConnectIds.clear();
     _clockSkewBlockedPeerIds.clear();
     _peerReconnectAttempts.clear();
     _peerNextConnectAllowedAtMs.clear();
+    _resumableBlobUploads.clear();
     _clearAllConnectedPeers();
     _completeAllPendingBlobDownloads();
     _clearInboundBlobChunkAssemblies();
@@ -2815,8 +3179,13 @@ class LanRealtimeTransport
       return const SyncPushResult(accepted: true, acceptedCount: 0);
     }
 
+    final int generation = _connectionGeneration;
+    final SyncTransportConfig snapshotConfig = _config!;
+    final String expectedSpaceId = snapshotConfig.spaceId;
+    final String expectedDeviceId = snapshotConfig.deviceId;
+
     for (final env in envelopes) {
-      if (env.spaceId != _config!.spaceId ||
+      if (env.spaceId != expectedSpaceId ||
           !LanAddressGuard.isSafeEnvelope(env)) {
         return SyncPushResult.failure(
           errorCode: 'vault_or_invalid_envelope',
@@ -2825,13 +3194,36 @@ class LanRealtimeTransport
       }
     }
 
-    final payloadJson = jsonEncode(<String, Object?>{
-      'protocolVersion': kCoupleSyncProtocolVersion,
-      'frameKind': 'envelopes',
-      'spaceId': _config!.spaceId,
-      'senderDeviceId': _config!.deviceId,
-      'envelopes': envelopes.map((e) => e.toJson()).toList(growable: false),
-    });
+    final payloadJson = await SyncWorkerIsolate.instance.encodeJson(
+      <String, Object?>{
+        'protocolVersion': kCoupleSyncProtocolVersion,
+        'frameKind': 'envelopes',
+        'spaceId': expectedSpaceId,
+        'senderDeviceId': expectedDeviceId,
+        'envelopes': envelopes.map((e) => e.toJson()).toList(growable: false),
+      },
+      complexityHint: envelopes.length * 8,
+    );
+    if (_disposed ||
+        generation != _connectionGeneration ||
+        (!_connected && !_serverRunning) ||
+        _config == null ||
+        _config!.spaceId != expectedSpaceId ||
+        _config!.deviceId != expectedDeviceId) {
+      return SyncPushResult.failure(
+        errorCode: 'session_changed',
+        errorMessage: '局域网会话已断开或切换，已取消旧批次发送',
+      );
+    }
+    if (target != null && !_connectedPeerIds.contains(target)) {
+      return SyncPushResult.failure(errorCode: 'lan_target_disconnected');
+    }
+    if (listenNativeEventChannel && !hasConnectedPeer) {
+      return SyncPushResult.failure(
+        errorCode: 'no_connected_peer',
+        errorMessage: '等待伴侣在同一 Wi-Fi 下连线',
+      );
+    }
     final wireBytes = Uint8List.fromList(utf8.encode(payloadJson));
     if (wireBytes.length > maxSingleFramePayloadBytes) {
       return SyncPushResult.failure(
@@ -2847,13 +3239,19 @@ class LanRealtimeTransport
       final raw = await _channel.invokeMapMethod<Object?, Object?>(
         'sendLanFrame',
         <String, Object?>{
-          'spaceId': _config!.spaceId,
+          'spaceId': expectedSpaceId,
           'peerId': ?peerId,
           'frameKind': 'envelopes',
           'payloadBytes': wireBytes,
           'envelopeCount': envelopes.length,
         },
       );
+      if (_disposed || generation != _connectionGeneration) {
+        return SyncPushResult.failure(
+          errorCode: 'session_changed',
+          errorMessage: '局域网会话已断开或切换，已忽略过期发送回包',
+        );
+      }
       _setState(
         hasConnectedPeer
             ? SyncTransportConnectionState.connected
@@ -2863,7 +3261,7 @@ class LanRealtimeTransport
       final ok = _lanBool(raw?['ok']);
       if (_isUnverifiedSpaceUnboundMap(raw)) {
         _recordUnverifiedUnbind(
-          spaceId: _config!.spaceId,
+          spaceId: expectedSpaceId,
           statusCode: _asInt(
             raw?['statusCode'],
             fallback: RemoteUnbindSignal.httpStatusGone,
@@ -2876,7 +3274,7 @@ class LanRealtimeTransport
       }
       if (_isSpaceUnboundMap(raw)) {
         _emitRemoteUnbindSignal(
-          spaceId: _config!.spaceId,
+          spaceId: expectedSpaceId,
           viaOfflineTombstone: true,
           statusCode: _asInt(
             raw?['statusCode'],
@@ -3197,6 +3595,13 @@ class LanRealtimeTransport
           bytes: sent,
         );
       }
+      onBlobUploadProgress?.call(
+        normalizedHash,
+        tier,
+        sent > 0 ? sent : encryptedBytes.length,
+        encryptedBytes.length,
+        0,
+      );
       return SyncBlobTransferResult(
         ok: true,
         blobHash: normalizedHash,
@@ -3251,10 +3656,32 @@ class LanRealtimeTransport
     }
     final transferSeq = ++_blobTransferSeq;
     final devDigest = SyncCryptoHelper.sha256Hex(cfg.deviceId).substring(0, 8);
-    final transferId = 'bt_${_nowMsProvider()}_${transferSeq}_$devDigest';
-    var totalWireSent = 0;
+    var transferId = 'bt_${_nowMsProvider()}_${transferSeq}_$devDigest';
+    final resumeKey = '${cfg.spaceId}|$blobHash|${tier.storageValue}';
+    final prevResume = _resumableBlobUploads.remove(resumeKey);
+    var startPartIndex = 0;
+    var resumedFromBytes = 0;
+    if (prevResume != null &&
+        targetPeerId != null &&
+        prevResume.peerId == targetPeerId &&
+        prevResume.cipherSha256 == cipherSha256 &&
+        prevResume.totalParts == totalParts &&
+        prevResume.safeChunkLen == safeChunkLen) {
+      startPartIndex = await _requestBlobResumePart(
+        targetPeerId,
+        prevResume.transferId,
+        cipherSha256,
+      );
+      if (startPartIndex > 0 && startPartIndex <= totalParts) {
+        transferId = prevResume.transferId;
+        resumedFromBytes = min(startPartIndex * safeChunkLen, totalBytes);
+      } else {
+        startPartIndex = 0;
+      }
+    }
+    onBlobUploadProgress?.call(blobHash, tier, resumedFromBytes, totalBytes, resumedFromBytes);
 
-    for (var partIndex = 0; partIndex < totalParts; partIndex++) {
+    for (var partIndex = startPartIndex; partIndex < totalParts; partIndex++) {
       if (_disposed) {
         return SyncBlobTransferResult.failure(
           blobHash: blobHash,
@@ -3341,7 +3768,26 @@ class LanRealtimeTransport
               '局域网大文件分片 ${partIndex + 1}/$totalParts 发送失败',
         );
       }
-      totalWireSent += _asInt(raw?['bytesSent'], fallback: slice.length);
+      if (targetPeerId != null) {
+        _resumableBlobUploads.remove(resumeKey);
+        if (_resumableBlobUploads.length >= _maxResumableBlobUploads) {
+          _resumableBlobUploads.remove(_resumableBlobUploads.keys.first);
+        }
+        _resumableBlobUploads[resumeKey] = (
+          cipherSha256: cipherSha256,
+          transferId: transferId,
+          peerId: targetPeerId,
+          totalParts: totalParts,
+          safeChunkLen: safeChunkLen,
+        );
+      }
+      onBlobUploadProgress?.call(
+        blobHash,
+        tier,
+        end,
+        totalBytes,
+        resumedFromBytes,
+      );
       if (blobChunkPacingDelay > Duration.zero &&
           blobChunkPacingIntervalParts > 0 &&
           partIndex + 1 < totalParts &&
@@ -3424,12 +3870,75 @@ class LanRealtimeTransport
       );
     }
 
+    _resumableBlobUploads.remove(resumeKey);
+    onBlobUploadProgress?.call(
+      blobHash,
+      tier,
+      totalBytes,
+      totalBytes,
+      resumedFromBytes,
+    );
+
     return SyncBlobTransferResult(
       ok: true,
       blobHash: blobHash,
       tier: tier,
-      bytesTransferred: totalWireSent > 0 ? totalWireSent : encryptedBytes.length,
+      bytesTransferred: totalBytes - resumedFromBytes,
     );
+  }
+
+  Future<int> _requestBlobResumePart(String peerId, String transferId, String cipherSha) async {
+    final response = Completer<int>();
+    _resumeReplies[transferId] = (peerId: peerId, response: response);
+    try {
+      await _sendBlobResumeFrame(peerId, 'blob_resume_query', transferId, <String, Object?>{
+        'cipherSha256': cipherSha,
+      });
+      return await response.future.timeout(const Duration(milliseconds: 900), onTimeout: () => 0);
+    } on PlatformException {
+      return 0;
+    } finally {
+      _resumeReplies.remove(transferId);
+    }
+  }
+
+  Future<void> _sendBlobResumeFrame(
+    String peerId,
+    String kind,
+    String transferId,
+    Map<String, Object?> body,
+  ) async {
+    final spaceId = _config?.spaceId;
+    if (spaceId == null || !_connectedPeerIds.contains(peerId)) return;
+    await _channel.invokeMapMethod<Object?, Object?>('sendLanFrame', <String, Object?>{
+      'spaceId': spaceId,
+      'peerId': peerId,
+      'frameKind': kind,
+      'payloadBytes': Uint8List.fromList(utf8.encode(jsonEncode(<String, Object?>{
+        'frameKind': kind,
+        'spaceId': spaceId,
+        'transferId': transferId,
+        ...body,
+      }))),
+    });
+  }
+
+  Future<void> _answerBlobResumeQuery(String peerId, String transferId, String cipherSha) async {
+    _evictStaleBlobChunkAssemblies(_nowMsProvider());
+    final assembly = _inboundBlobChunks[transferId];
+    var nextPart = 0;
+    if (assembly != null && assembly.sourcePeerId == peerId && assembly.cipherSha256 == cipherSha) {
+      while (assembly.parts.containsKey(nextPart)) {
+        nextPart++;
+      }
+    }
+    try {
+      await _sendBlobResumeFrame(peerId, 'blob_resume_reply', transferId, <String, Object?>{
+        'nextPart': nextPart,
+      });
+    } on PlatformException {
+      // The sender can retry from zero when its probe times out.
+    }
   }
 
   /// 等待异步局域网密文块回传（默认 15s，且在持续收到大原图分片时按窗口自动续期，零泄露 Timer）。
@@ -4024,8 +4533,9 @@ class LanRealtimeTransport
 
   /// 处理来自 `EventChannel('couple_photo_prototype/couple_sync_events')` 或上层分发器的局域网事件。
   void handleNativeEvent(Map<String, Object?> event) {
-    if (_disposed || _config == null) return;
+    if (_disposed || _disposing || _config == null) return;
     final type = _lanTrimmedString(event['type']);
+    final lowerType = type.toLowerCase();
     if (type == 'lan_server_stopped') {
       final stopReason =
           _lanNullableTrimmedString(event['reason']) ??
@@ -4150,22 +4660,67 @@ class LanRealtimeTransport
       }
       return;
     }
+    if (lowerType == 'lan_network_changed') {
+      _ingestLocalNetworkDiagnosticsFromMap(
+        event,
+        authoritativeSnapshot: true,
+      );
+      final bool explicitUnreachable =
+          event['hasReachableLanIp'] is bool &&
+          event['hasReachableLanIp'] == false;
+      final nextHost =
+          _lanNullableTrimmedString(event['host']) ??
+          _lanNullableTrimmedString(event['boundHost']) ??
+          _lanNullableTrimmedString(event['localHost']);
+      if (explicitUnreachable) {
+        _boundHost = null;
+      } else if (nextHost != null &&
+          LanAddressGuard.isAllowedLanAddress(nextHost)) {
+        _boundHost = nextHost;
+      } else if (_candidateHosts.isNotEmpty) {
+        _boundHost = _candidateHosts.first;
+      } else {
+        _boundHost = null;
+      }
+      if (event['serverRunning'] is bool) {
+        _serverRunning = event['serverRunning'] as bool;
+      }
+      final nextPort = _asInt(
+        event['port'],
+        fallback: _asInt(event['localPort']),
+      );
+      if (nextPort >= 1024 && nextPort <= 65535) {
+        _boundPort = nextPort;
+      } else if (!_serverRunning &&
+          (event.containsKey('port') || event.containsKey('localPort'))) {
+        _boundPort = 0;
+      }
+      final resolvedHost = _boundHost ?? '';
+      final hasReachable =
+          !explicitUnreachable &&
+          (resolvedHost.isNotEmpty || _candidateHosts.isNotEmpty);
+      if (!_disposed && !_disposing && !_networkChangedController.isClosed) {
+        _networkChangedController.add(
+          LanNetworkChangedEvent(
+            host: resolvedHost,
+            port: _boundPort,
+            candidateHosts: _candidateHosts,
+            gatewayIp: _lastGateway,
+            serverRunning: _serverRunning,
+            hasReachableLanIp: hasReachable,
+            timestampMs: _asInt(
+              event['changedAtMs'],
+              fallback: _nowMsProvider(),
+            ),
+            reason: _lanNullableTrimmedString(event['reason']),
+          ),
+        );
+      }
+      return;
+    }
     if (!_connected && !_serverRunning) return;
 
     switch (type) {
-      case 'lan_network_changed':
-        _ingestLocalNetworkDiagnosticsFromMap(event);
-        final nextHost =
-            _lanNullableTrimmedString(event['host']) ??
-            _lanNullableTrimmedString(event['boundHost']) ??
-            _lanNullableTrimmedString(event['localHost']);
-        if (nextHost != null && LanAddressGuard.isAllowedLanAddress(nextHost)) {
-          _boundHost = nextHost;
-        }
-        final nextPort = _asInt(event['port'], fallback: _asInt(event['localPort']));
-        if (nextPort >= 1024 && nextPort <= 65535) {
-          _boundPort = nextPort;
-        }
       case 'lan_peer_connected':
         final remotePeerId = _lanNullableTrimmedString(event['peerId']);
         final effectivePeerId = remotePeerId ?? 'lan_peer_remote';
@@ -4183,8 +4738,8 @@ class LanRealtimeTransport
         }
         if (_connectedPeerIds.isEmpty) {
           _connected = false;
-          // R2-P1-NET-03：全部对端断连时立即清理未完成分片并失败唤醒挂起下载，避免堆内存滞留与调用方干等 15s 超时。
-          _clearInboundBlobChunkAssemblies();
+          // Keep bounded, authenticated partial assemblies until their idle deadline.
+          _evictStaleBlobChunkAssemblies(_nowMsProvider());
           _completeAllPendingBlobDownloads();
           _setState(
             _serverRunning
@@ -4387,11 +4942,29 @@ class LanRealtimeTransport
         return;
       }
       if (kind == 'blob_chunk_part') {
-        _ingestInboundBlobChunkPart(decoded);
+        _ingestInboundBlobChunkPart(decoded, sourcePeerId);
         return;
       }
       if (kind == 'blob_chunk_end') {
-        _ingestInboundBlobChunkEnd(decoded);
+        _ingestInboundBlobChunkEnd(decoded, sourcePeerId);
+        return;
+      }
+      if (kind == 'blob_resume_query' || kind == 'blob_resume_reply') {
+        final peer = sourcePeerId;
+        final transferId = _lanTrimmedString(decoded['transferId']);
+        if (peer == null || !_connectedPeerIds.contains(peer) ||
+            decoded['spaceId'] != _config?.spaceId ||
+            !LanAddressGuard.isSafeIdentifier(transferId)) {
+          return;
+        }
+        if (kind == 'blob_resume_query') {
+          unawaited(_answerBlobResumeQuery(peer, transferId, _lanTrimmedString(decoded['cipherSha256'])));
+        } else {
+          final pending = _resumeReplies[transferId];
+          if (pending != null && pending.peerId == peer && !pending.response.isCompleted) {
+            pending.response.complete(_asInt(decoded['nextPart']));
+          }
+        }
         return;
       }
       if (kind == 'blob_get' && decoded['blobHash'] is String) {
@@ -4722,7 +5295,7 @@ class LanRealtimeTransport
     return true;
   }
 
-  void _ingestInboundBlobChunkPart(Map<Object?, Object?> decoded) {
+  void _ingestInboundBlobChunkPart(Map<Object?, Object?> decoded, String? sourcePeerId) {
     final cfg = _config;
     if (_disposed || cfg == null) return;
     final spaceId = _lanTrimmedString(decoded['spaceId']);
@@ -4777,10 +5350,12 @@ class LanRealtimeTransport
         totalBytes: totalBytes,
         cipherSha256: cipherSha,
         createdAtMs: nowMs,
+        sourcePeerId: sourcePeerId,
       );
       _inboundBlobChunks[transferId] = assembly;
     } else {
-      if (assembly.blobHash != hash ||
+      if (assembly.sourcePeerId != sourcePeerId ||
+          assembly.blobHash != hash ||
           assembly.tier != tier ||
           assembly.totalParts != totalParts ||
           assembly.totalBytes != totalBytes ||
@@ -4825,7 +5400,7 @@ class LanRealtimeTransport
     }
   }
 
-  void _ingestInboundBlobChunkEnd(Map<Object?, Object?> decoded) {
+  void _ingestInboundBlobChunkEnd(Map<Object?, Object?> decoded, String? sourcePeerId) {
     final cfg = _config;
     if (_disposed || cfg == null) return;
     final spaceId = _lanTrimmedString(decoded['spaceId']);
@@ -4868,12 +5443,14 @@ class LanRealtimeTransport
         totalBytes: totalBytes,
         cipherSha256: cipherSha,
         createdAtMs: nowMs,
+        sourcePeerId: sourcePeerId,
       )..endReceived = true;
       _inboundBlobChunks[transferId] = assembly;
       _lastBlobChunkActivityAtMsByCacheKey[assembly.cacheKey] = nowMs;
       return;
     }
-    if (cipherSha != assembly.cipherSha256 ||
+    if (sourcePeerId != assembly.sourcePeerId ||
+        cipherSha != assembly.cipherSha256 ||
         totalParts != assembly.totalParts ||
         totalBytes != assembly.totalBytes) {
       return;
@@ -5013,18 +5590,10 @@ class LanRealtimeTransport
         port > 65535) {
       return false;
     }
-    final hostsToTry = <String>[];
-    if (LanAddressGuard.isAllowedLanAddress(host)) {
-      hostsToTry.add(host.trim());
-    }
-    for (final candidate in candidateHosts) {
-      final clean = candidate.trim();
-      if (clean.isNotEmpty &&
-          LanAddressGuard.isAllowedLanAddress(clean) &&
-          !hostsToTry.contains(clean)) {
-        hostsToTry.add(clean);
-      }
-    }
+    final hostsToTry = LanAddressGuard.rankCandidateHosts(
+      <String>[host, ...candidateHosts],
+      localLanIps: _localLanIps,
+    );
     if (hostsToTry.isEmpty) return false;
 
     final effectivePairingToken =
@@ -5571,6 +6140,8 @@ class LanRealtimeTransport
     _coViewClockOffsetBySender.clear();
     _expectedPairingAckGuard = null;
     _lastUnverifiedUnbindSignal = null;
+    onBlobUploadProgress = null;
+    _resumableBlobUploads.clear();
     _disposed = true;
     await _stateController.close();
     await _inboundEnvelopeController.close();
@@ -5584,6 +6155,7 @@ class LanRealtimeTransport
     await _inboundBlobController.close();
     await _inboundPairingAckController.close();
     await _peerConnectionController.close();
+    await _networkChangedController.close();
     await _syncHelloController.close();
   }
 

@@ -1,4 +1,5 @@
 import 'dart:async';
+import 'dart:convert';
 
 import 'package:flutter/services.dart';
 import 'package:material_ui/material_ui.dart';
@@ -6,6 +7,7 @@ import 'package:material_ui/material_ui.dart';
 import '../models/album_model.dart';
 import '../models/couple_space_model.dart';
 import '../pages/couple_co_manage_center_page.dart';
+import '../pages/qr_scanner_page.dart';
 import '../pages/trash_bin_page.dart';
 import '../pages/vault_gate_page.dart';
 import '../pages/wax_envelope_unseal_page.dart';
@@ -23,13 +25,17 @@ import '../theme/app_motion.dart';
 import '../theme/app_theme.dart';
 import '../theme/theme_typography.dart';
 import '../utils/image_providers.dart';
+import '../utils/qr_code_encoder.dart';
 import 'gallery_modal_sheet.dart';
 import 'gallery_page_route.dart';
 import 'glass_toast.dart';
 import 'optical_surface_card.dart';
 import 'pure_switch.dart';
+import 'settings/settings_quick_hub.dart';
 import 'spring_pressable.dart';
 import 'widget_studio_sheet.dart';
+
+part 'settings/settings_backup_dialogs.dart';
 
 EdgeInsets _adaptiveSettingsDialogInsetPadding(BuildContext context) {
   final Size size = MediaQuery.sizeOf(context);
@@ -165,6 +171,7 @@ class _GallerySettingsSheetContentState
   bool _encryptExport = false;
   bool _includeVaultInExport = false;
   bool _auditingStorage = false;
+  bool _storageDetailsExpanded = false;
   bool _advancedMaintenanceExpanded = false;
   StorageHealthReport? _lastAuditReport;
   int _versionTapCount = 0;
@@ -173,6 +180,35 @@ class _GallerySettingsSheetContentState
   bool _popped = false;
   VaultStore? _cachedVaultStore;
   Listenable? _mergedListenable;
+  String _activeAnchorId = 'experience';
+  final GlobalKey _experienceSectionKey = GlobalKey();
+  final GlobalKey _backupSectionKey = GlobalKey();
+  final GlobalKey _privacySectionKey = GlobalKey();
+  final GlobalKey _storageSectionKey = GlobalKey();
+
+  void _scrollToSection(String anchorId) {
+    if (!mounted) return;
+    setState(() => _activeAnchorId = anchorId);
+    final GlobalKey targetKey = switch (anchorId) {
+      'experience' => _experienceSectionKey,
+      'backup' => _backupSectionKey,
+      'privacy' => _privacySectionKey,
+      'storage' => _storageSectionKey,
+      _ => _experienceSectionKey,
+    };
+    final BuildContext? ctx = targetKey.currentContext;
+    if (ctx == null) return;
+    unawaited(
+      Scrollable.ensureVisible(
+        ctx,
+        duration: AppMotion.reduceMotionOf(context)
+            ? Duration.zero
+            : const Duration(milliseconds: 240),
+        curve: Curves.easeOutCubic,
+        alignment: 0.04,
+      ),
+    );
+  }
 
   void _syncDismissible() {
     widget.canDismissNotifier?.value = !_busy;
@@ -357,7 +393,7 @@ class _GallerySettingsSheetContentState
         label: needPassphrase ? '正在加密导出整库备份…' : '正在导出整库备份…',
         action: () async {
           await widget.libraryStore.flushChanges();
-          await widget.interactionStore.flush();
+          await widget.interactionStore.flushForBackupOrThrow();
           await widget.ritualsStore?.flushChanges();
           return widget.backupService.exportBackup(
             passphrase: passphrase,
@@ -464,6 +500,125 @@ class _GallerySettingsSheetContentState
       return;
     }
 
+    await _restoreGallery(
+      action: () => widget.backupService.commitRestore(
+        sessionId,
+        passphrase: unlockedPassphrase,
+        replaceLocalVault: previewDecision.replaceLocalVault,
+      ),
+      onFreezeFailure: () => widget.backupService.cancelRestore(sessionId),
+      successMessage: '已恢复 ${info.albumCount} 本相册 · ${info.photoCount} 张照片（含 ${info.motionPhotoCount} 张动态）'
+          '${info.customAudioCount > 0 ? ' · 含 ${info.customAudioCount} 首专属配乐' : ''}',
+    );
+  }
+
+  Future<void> _handleLanMigrationSend() async {
+    if (_busy) return;
+    final couple = widget.coupleSpaceStore;
+    if (couple != null && (!couple.isLoaded || couple.loadFailed)) {
+      _showToast('双人历史尚未完整读取，请稍后重试换机', icon: Icons.error_outline_rounded);
+      return;
+    }
+    final service = widget.backupService;
+    try {
+      await _runWithBackupProgress<void>(
+        phase: 'export',
+        label: '正在准备面对面换机…',
+        action: () async {
+          await widget.libraryStore.flushChanges();
+          await widget.interactionStore.flushForBackupOrThrow();
+          await widget.ritualsStore?.flushChanges();
+          if (!mounted) return;
+          final reply = await service.startLanMigration(exchangeHistoryJson: _migrationExchangeHistory());
+          final invitation = reply.invitation;
+          if (invitation == null) {
+            _showToast(BackupArchiveService.describeError(reply.errorCode), icon: Icons.error_outline_rounded);
+            return;
+          }
+          try {
+            if (!mounted) return;
+            await showDialog<void>(
+              context: context,
+              barrierDismissible: false,
+              builder: (dialogContext) => _LanMigrationCodeDialog(
+                invitation: invitation,
+                service: service,
+                theme: _liveTheme,
+              ),
+            );
+          } finally {
+            await service.cancelLanMigration();
+          }
+        },
+      );
+    } catch (_) {
+      _showToast('换机码暂时无法生成，请检查 Wi-Fi 或热点', icon: Icons.error_outline_rounded);
+    }
+  }
+
+  String? _migrationExchangeHistory() {
+    final engine = widget.coupleSpaceStore?.mergeEngine;
+    if (engine == null) return null;
+    final photoIds = <String, String>{};
+    for (final entry in widget.libraryStore.orderedPhotoEntries) {
+      photoIds[engine.resolveCanonicalPhotoId(entry.photo.id)] = entry.photo.id;
+    }
+    for (final item in widget.libraryStore.trashItems) {
+      for (final photo in item.allPhotos) {
+        photoIds.putIfAbsent(engine.resolveCanonicalPhotoId(photo.id), () => photo.id);
+      }
+    }
+    final entries = <Map<String, dynamic>>[];
+    for (final diary in engine.allDiaryEntries) {
+      final id = photoIds[engine.resolveCanonicalPhotoId(diary.photoId)];
+      if (id == null) continue;
+      entries.add(diary.toJson()..['photoId'] = id);
+    }
+    return entries.isEmpty ? null : jsonEncode({'entries': entries});
+  }
+
+  Future<void> _handleLanMigrationReceive() async {
+    if (_busy) return;
+    final invitation = await Navigator.of(context).push<String>(
+      GalleryPageRoute<String>(
+        builder: (_) => QrScannerPage(
+          theme: _liveTheme,
+          title: '扫描旧手机的换机码',
+          hint: '先让两台手机连到同一个 Wi-Fi 或热点',
+        ),
+      ),
+    );
+    if (!mounted || invitation == null) return;
+    if (!invitation.startsWith('wym1:')) {
+      _showToast('请扫描旧手机设置页的换机码', icon: Icons.error_outline_rounded);
+      return;
+    }
+    final confirmed = await showDialog<bool>(
+      context: context,
+      builder: (dialogContext) => AlertDialog(
+        title: const Text('接收旧手机图库？'),
+        content: const Text('校验通过后，旧机的图库和暗室将替换新机数据。交换日记与历史留声可在照片背面查看和连播。双人绑定需要在新机重新建立，暗室仍使用旧机密码。'),
+        actions: <Widget>[
+          TextButton(onPressed: () => Navigator.pop(dialogContext, false), child: const Text('取消')),
+          FilledButton(onPressed: () => Navigator.pop(dialogContext, true), child: const Text('开始接收')),
+        ],
+      ),
+    );
+    if (!mounted || confirmed != true) return;
+    await _restoreGallery(
+      action: () => widget.backupService.receiveLanMigration(invitation),
+      progressLabel: '正在接收并逐项校验旧手机的图库…',
+      successMessage: '换机完成，已校验并恢复旧手机图库',
+    );
+  }
+
+  Future<void> _restoreGallery({
+    required Future<BackupRestoreResult> Function() action,
+    Future<Object?> Function()? onFreezeFailure,
+    String progressLabel = '正在原子恢复画廊…',
+    required String successMessage,
+  }) async {
+    final vaultStore = _resolveVaultStore(listen: false);
     // 项 2（排他冻结强校验）：先中止在途留声录音/播放，再依次冻结三套 Store（含 RitualsStore）；
     // 任一冻结失败即刻中止恢复，finally 严格逆序释放本次已成功获得的冻结，待原生冻结完全释放后再并发热重载。
     final voiceService = VoiceNoteService.instance;
@@ -530,12 +685,8 @@ class _GallerySettingsSheetContentState
       if (freezeFailureMessage == null) {
         restoreRes = await _runWithBackupProgress<BackupRestoreResult>(
           phase: 'restore',
-          label: '正在原子恢复画廊…',
-          action: () => widget.backupService.commitRestore(
-            sessionId,
-            passphrase: unlockedPassphrase,
-            replaceLocalVault: previewDecision.replaceLocalVault,
-          ),
+          label: progressLabel,
+          action: action,
         );
       }
     } finally {
@@ -563,7 +714,7 @@ class _GallerySettingsSheetContentState
     }
 
     if (freezeFailureMessage != null) {
-      await widget.backupService.cancelRestore(sessionId);
+      await onFreezeFailure?.call();
       _showToast(
         freezeFailureMessage,
         icon: Icons.error_outline_rounded,
@@ -634,11 +785,8 @@ class _GallerySettingsSheetContentState
       _popped = true;
       Navigator.of(context).pop();
     }
-    final audioSuffix = info.customAudioCount > 0
-        ? ' · 含 ${info.customAudioCount} 首专属配乐'
-        : '';
     _showToast(
-      '已恢复 ${info.albumCount} 本相册 · ${info.photoCount} 张照片（含 ${info.motionPhotoCount} 张动态）$audioSuffix',
+      successMessage,
       icon: Icons.check_circle_outline_rounded,
     );
   }
@@ -1667,38 +1815,129 @@ class _GallerySettingsSheetContentState
           ),
           const SizedBox(height: 10),
           Wrap(
-            spacing: 12,
+            spacing: 8,
             runSpacing: 6,
-            children: snapshot.segments
-                .map((seg) {
-                  return Row(
+            alignment: WrapAlignment.spaceBetween,
+            crossAxisAlignment: WrapCrossAlignment.center,
+            children: <Widget>[
+              SpringPressable(
+                key: const Key('settings_storage_quick_clean_btn'),
+                onTap: (_busy || _auditingStorage)
+                    ? null
+                    : _handleStorageHealthAudit,
+                borderRadius: 999,
+                rippleColor: theme.accent,
+                child: Container(
+                  padding: const EdgeInsets.symmetric(
+                    horizontal: 10,
+                    vertical: 5,
+                  ),
+                  decoration: BoxDecoration(
+                    borderRadius: BorderRadius.circular(999),
+                    color: theme.accent.withValues(
+                      alpha: theme.isLight ? 0.12 : 0.22,
+                    ),
+                  ),
+                  child: Row(
                     mainAxisSize: MainAxisSize.min,
                     children: <Widget>[
-                      Container(
-                        width: 7.5,
-                        height: 7.5,
-                        decoration: BoxDecoration(
-                          shape: BoxShape.circle,
-                          color: _segmentColorFor(seg.kind, theme),
-                        ),
+                      Icon(
+                        Icons.cleaning_services_outlined,
+                        size: 13.5,
+                        color: theme.accent,
                       ),
-                      const SizedBox(width: 5),
-                      Flexible(
-                        child: Text(
-                          '${seg.label} ${_formatBytes(seg.bytes)}',
-                          maxLines: 1,
-                          overflow: TextOverflow.ellipsis,
-                          style: ThemeTypography.monoMetaStyle(
-                            color: theme.textSecondary,
-                            fontSize: 11.0,
-                          ),
+                      const SizedBox(width: 4),
+                      Text(
+                        _auditingStorage ? '体检中…' : '一键清理',
+                        style: ThemeTypography.metaStyle(
+                          color: theme.accent,
+                          fontSize: 11.2,
+                          fontWeight: FontWeight.w600,
                         ),
                       ),
                     ],
+                  ),
+                ),
+              ),
+              SpringPressable(
+                key: const Key('settings_storage_details_toggle'),
+                onTap: () {
+                  V3HapticsBridge.trigger('light_tap');
+                  setState(
+                    () => _storageDetailsExpanded = !_storageDetailsExpanded,
                   );
-                })
-                .toList(growable: false),
+                },
+                borderRadius: 999,
+                rippleColor: theme.accent,
+                child: Padding(
+                  padding: const EdgeInsets.symmetric(
+                    horizontal: 6,
+                    vertical: 5,
+                  ),
+                  child: Row(
+                    mainAxisSize: MainAxisSize.min,
+                    children: <Widget>[
+                      Text(
+                        _storageDetailsExpanded
+                            ? '收起 5 舱明细'
+                            : '展开 5 舱明细',
+                        style: ThemeTypography.metaStyle(
+                          color: theme.textSecondary,
+                          fontSize: 11.2,
+                          fontWeight: FontWeight.w500,
+                        ),
+                      ),
+                      const SizedBox(width: 2),
+                      Icon(
+                        _storageDetailsExpanded
+                            ? Icons.expand_less_rounded
+                            : Icons.expand_more_rounded,
+                        size: 16,
+                        color: theme.textSecondary,
+                      ),
+                    ],
+                  ),
+                ),
+              ),
+            ],
           ),
+          if (_storageDetailsExpanded) ...<Widget>[
+            const SizedBox(height: 10),
+            Wrap(
+              key: const Key('settings_storage_segments_detail'),
+              spacing: 12,
+              runSpacing: 6,
+              children: snapshot.segments
+                  .map((seg) {
+                    return Row(
+                      mainAxisSize: MainAxisSize.min,
+                      children: <Widget>[
+                        Container(
+                          width: 7.5,
+                          height: 7.5,
+                          decoration: BoxDecoration(
+                            shape: BoxShape.circle,
+                            color: _segmentColorFor(seg.kind, theme),
+                          ),
+                        ),
+                        const SizedBox(width: 5),
+                        Flexible(
+                          child: Text(
+                            '${seg.label} ${_formatBytes(seg.bytes)}',
+                            maxLines: 1,
+                            overflow: TextOverflow.ellipsis,
+                            style: ThemeTypography.monoMetaStyle(
+                              color: theme.textSecondary,
+                              fontSize: 11.0,
+                            ),
+                          ),
+                        ),
+                      ],
+                    );
+                  })
+                  .toList(growable: false),
+            ),
+          ],
         ],
       ),
     );
@@ -1823,9 +2062,31 @@ class _GallerySettingsSheetContentState
                         const SizedBox(height: 12),
                       ],
                       _buildLibraryOverviewBar(theme),
-                      const SizedBox(height: 14),
+                      const SizedBox(height: 6),
+                      SettingsQuickHubGrid(
+                        theme: theme,
+                        trashCount: trashCount,
+                        vaultSubtitle: vaultSubtitle,
+                        busy: _busy,
+                        onOpenTrashBin: _handleOpenTrashBin,
+                        onOpenVault: _handleOpenVaultGate,
+                        onOpenWidgetStudio: _handleOpenWidgetStudio,
+                        onOpenClockAlbum: widget.onOpenClockAlbum != null
+                            ? _handleOpenClockAlbum
+                            : null,
+                        onQuickBackup: widget.onOpenClockAlbum == null
+                            ? () => _scrollToSection('backup')
+                            : null,
+                      ),
+                      const SizedBox(height: 4),
+                      SettingsAnchorBar(
+                        theme: theme,
+                        activeAnchorId: _activeAnchorId,
+                        onSelectAnchor: _scrollToSection,
+                      ),
+                      const SizedBox(height: 6),
                       _buildSectionTitle('存储优化', theme),
-                      const SizedBox(height: 8),
+                      const SizedBox(height: 6),
                       _buildSwitchTile(
                         switchKey: const Key('settings_space_saver_switch'),
                         icon: Icons.photo_size_select_large_rounded,
@@ -1840,138 +2101,142 @@ class _GallerySettingsSheetContentState
                         },
                       ),
                       const SizedBox(height: 14),
-                      _buildSectionTitle('桌面与小组件', theme),
-                      const SizedBox(height: 8),
-                      _buildActionTile(
-                        key: const Key('settings_widget_studio_tile'),
-                        icon: Icons.widgets_outlined,
-                        title: '桌面杂志小组件',
-                        subtitle: '2×2 / 4×2 / 4×4 纯色皮肤预览、防窥纯字与一键添桌',
-                        theme: theme,
-                        disabled: _busy,
-                        onTap: _handleOpenWidgetStudio,
-                      ),
-                      if (widget.onOpenClockAlbum != null) ...<Widget>[
-                        const SizedBox(height: 8),
-                        _buildActionTile(
-                          key: const Key('settings_clock_album_tile'),
-                          icon: Icons.schedule_rounded,
-                          title: '全屏桌面电子时钟',
-                          subtitle: '5 款数字表盘 · 照片慢淡轮播 · 夜间护眼防息屏摆件',
-                          theme: theme,
-                          disabled: _busy,
-                          onTap: _handleOpenClockAlbum,
+                      KeyedSubtree(
+                        key: _backupSectionKey,
+                        child: Column(
+                          crossAxisAlignment: CrossAxisAlignment.stretch,
+                          mainAxisSize: MainAxisSize.min,
+                          children: <Widget>[
+                            _buildSectionTitle('离线换机与整库备份', theme),
+                            const SizedBox(height: 8),
+                            _buildActionTile(
+                              key: const Key('settings_export_backup_btn'),
+                              icon: Icons.archive_outlined,
+                              title: '导出整库备份',
+                              subtitle: '将相册与照片打包导出，支持密码加密保护',
+                              theme: theme,
+                              disabled: _busy,
+                              onTap: _handleExportBackup,
+                            ),
+                            const SizedBox(height: 8),
+                            _buildActionTile(
+                              key: const Key('settings_restore_backup_btn'),
+                              icon: Icons.restore_page_outlined,
+                              title: '从备份恢复',
+                              subtitle: '选择备份文件还原，支持密码加密备份解锁与失败回滚',
+                              theme: theme,
+                              disabled: _busy,
+                              onTap: _handleRestoreBackup,
+                            ),
+                            const SizedBox(height: 8),
+                            _buildActionTile(
+                              key: const Key('settings_unseal_envelope_btn'),
+                              icon: Icons.mark_email_read_outlined,
+                              title: '打开好友发来的相册 / 时光信',
+                              subtitle: '选择好友发来的相册或时光信文件并导入画廊',
+                              theme: theme,
+                              disabled: _busy,
+                              onTap: _handleOpenWaxEnvelopeUnseal,
+                            ),
+                            const SizedBox(height: 8),
+                            _buildActionTile(
+                              key: const Key('settings_lan_migration_send'),
+                              icon: Icons.qr_code_rounded,
+                              title: '旧手机 · 生成换机码',
+                              subtitle: '通过同一个 Wi-Fi 或热点直传整库',
+                              theme: theme,
+                              disabled: _busy,
+                              onTap: _handleLanMigrationSend,
+                            ),
+                            const SizedBox(height: 8),
+                            _buildActionTile(
+                              key: const Key('settings_lan_migration_receive'),
+                              icon: Icons.qr_code_scanner_rounded,
+                              title: '新手机 · 扫码接收',
+                              subtitle: '接收并逐项校验照片、留声和暗室数据',
+                              theme: theme,
+                              disabled: _busy,
+                              onTap: _handleLanMigrationReceive,
+                            ),
+                          ],
                         ),
-                      ],
-                      const SizedBox(height: 14),
-                      _buildSectionTitle('离线换机与整库备份', theme),
-                      const SizedBox(height: 8),
-                      _buildActionTile(
-                        key: const Key('settings_export_backup_btn'),
-                        icon: Icons.archive_outlined,
-                        title: '导出整库备份',
-                        subtitle: '将相册与照片打包导出，支持密码加密保护',
-                        theme: theme,
-                        disabled: _busy,
-                        onTap: _handleExportBackup,
-                      ),
-                      const SizedBox(height: 8),
-                      _buildActionTile(
-                        key: const Key('settings_restore_backup_btn'),
-                        icon: Icons.restore_page_outlined,
-                        title: '从备份恢复',
-                        subtitle: '选择备份文件还原，支持密码加密备份解锁与失败回滚',
-                        theme: theme,
-                        disabled: _busy,
-                        onTap: _handleRestoreBackup,
-                      ),
-                      const SizedBox(height: 8),
-                      _buildActionTile(
-                        key: const Key('settings_unseal_envelope_btn'),
-                        icon: Icons.mark_email_read_outlined,
-                        title: '打开好友发来的相册 / 时光信',
-                        subtitle: '选择好友发来的相册或时光信文件并导入画廊',
-                        theme: theme,
-                        disabled: _busy,
-                        onTap: _handleOpenWaxEnvelopeUnseal,
                       ),
                       const SizedBox(height: 14),
                       _buildSectionTitle('双人同框共管', theme),
                       const SizedBox(height: 8),
                       _buildCoupleCoManagementSection(theme),
                       const SizedBox(height: 14),
-                      _buildSectionTitle('体验精修与隐私防窥', theme),
-                      const SizedBox(height: 8),
-                      _buildV10ExperienceSection(theme),
+                      KeyedSubtree(
+                        key: _experienceSectionKey,
+                        child: Column(
+                          crossAxisAlignment: CrossAxisAlignment.stretch,
+                          mainAxisSize: MainAxisSize.min,
+                          children: <Widget>[
+                            _buildSectionTitle('体验精修与隐私防窥', theme),
+                            const SizedBox(height: 8),
+                            _buildV10ExperienceSection(theme),
+                          ],
+                        ),
+                      ),
                       const SizedBox(height: 14),
                       _buildSectionTitle('离线智能识图', theme),
                       const SizedBox(height: 8),
                       _buildOfflineVisionCard(theme, visionService),
                       const SizedBox(height: 14),
-                      _buildSectionTitle('存储与隐私', theme),
-                      const SizedBox(height: 8),
-                      _buildStorageDashboardCard(
-                        theme,
-                        vaultStore,
-                        reduceMotion: reduceMotion,
-                      ),
-                      const SizedBox(height: 8),
-                      _buildActionTile(
-                        key: const Key('settings_trash_tile'),
-                        icon: Icons.auto_delete_outlined,
-                        title: '最近删除（30 天回收站）',
-                        subtitle: trashCount > 0
-                            ? '已暂存 $trashCount 张回忆，可随时恢复或彻底清理'
-                            : '删除的照片和相册会在此保留 30 天',
-                        trailingBadge: trashCount > 0 ? '$trashCount' : null,
-                        theme: theme,
-                        disabled: _busy,
-                        onTap: _handleOpenTrashBin,
-                      ),
-                      const SizedBox(height: 8),
-                      _buildActionTile(
-                        key: const Key('settings_vault_tile'),
-                        icon: Icons.lock_outline_rounded,
-                        title: '隐私暗室',
-                        subtitle: vaultSubtitle,
-                        theme: theme,
-                        disabled: _busy,
-                        onTap: _handleOpenVaultGate,
-                      ),
-                      if (vaultStore != null) ...<Widget>[
-                        const SizedBox(height: 8),
-                        _buildSwitchTile(
-                          switchKey: const Key(
-                            'settings_screen_secure_switch',
-                          ),
-                          icon: Icons.phonelink_lock_outlined,
-                          title: '防截屏保护',
-                          subtitle: '禁止系统截屏与多任务预览泄露私密画面',
-                          value: screenSecure,
-                          theme: theme,
-                          disabled: _busy,
-                          onChanged: (enabled) {
-                            V3HapticsBridge.trigger('light_tap');
-                            unawaited(
-                              vaultStore
-                                  .setScreenSecure(enabled)
-                                  .then<void>((_) {})
-                                  .catchError((Object _) {}),
-                            );
-                          },
+                      KeyedSubtree(
+                        key: _storageSectionKey,
+                        child: Column(
+                          crossAxisAlignment: CrossAxisAlignment.stretch,
+                          mainAxisSize: MainAxisSize.min,
+                          children: <Widget>[
+                            _buildSectionTitle('存储与隐私', theme),
+                            const SizedBox(height: 8),
+                            _buildStorageDashboardCard(
+                              theme,
+                              vaultStore,
+                              reduceMotion: reduceMotion,
+                            ),
+                            if (vaultStore != null) ...<Widget>[
+                              const SizedBox(height: 8),
+                              KeyedSubtree(
+                                key: _privacySectionKey,
+                                child: _buildSwitchTile(
+                                  switchKey: const Key(
+                                    'settings_screen_secure_switch',
+                                  ),
+                                  icon: Icons.phonelink_lock_outlined,
+                                  title: '防截屏保护',
+                                  subtitle: '禁止系统截屏与多任务预览泄露私密画面',
+                                  value: screenSecure,
+                                  theme: theme,
+                                  disabled: _busy,
+                                  onChanged: (enabled) {
+                                    V3HapticsBridge.trigger('light_tap');
+                                    unawaited(
+                                      vaultStore
+                                          .setScreenSecure(enabled)
+                                          .then<void>((_) {})
+                                          .catchError((Object _) {}),
+                                    );
+                                  },
+                                ),
+                              ),
+                            ] else
+                              SizedBox(key: _privacySectionKey, height: 0),
+                            const SizedBox(height: 8),
+                            _buildActionTile(
+                              key: const Key('settings_storage_audit_tile'),
+                              icon: Icons.cleaning_services_outlined,
+                              title: '清理多余缓存与残留文件',
+                              subtitle: _auditingStorage
+                                  ? '正在统计相册占用与残留文件…'
+                                  : '统计照片、实况与缓存占用，清理不再使用的残留文件',
+                              theme: theme,
+                              disabled: _busy || _auditingStorage,
+                              onTap: _handleStorageHealthAudit,
+                            ),
+                          ],
                         ),
-                      ],
-                      const SizedBox(height: 8),
-                      _buildActionTile(
-                        key: const Key('settings_storage_audit_tile'),
-                        icon: Icons.cleaning_services_outlined,
-                        title: '清理多余缓存与残留文件',
-                        subtitle: _auditingStorage
-                            ? '正在统计相册占用与残留文件…'
-                            : '统计照片、实况与缓存占用，清理不再使用的残留文件',
-                        theme: theme,
-                        disabled: _busy || _auditingStorage,
-                        onTap: _handleStorageHealthAudit,
                       ),
                       const SizedBox(height: 14),
                       _buildAdvancedMaintenanceSection(
@@ -2931,507 +3196,4 @@ class _GallerySettingsSheetContentState
   }
 }
 
-/// 独立生命周期管理的「导出整库备份选项与密码」二合一轻量弹窗：
-/// 将「备份加密」与「包含隐私暗室」从主设置列表收纳至导出瞬间，去除生硬技术术语，
-/// 且确保输入口令原样透传（绝不 `.trim()`）。
-class _BackupExportDialog extends StatefulWidget {
-  const _BackupExportDialog({
-    required this.theme,
-    required this.vaultInitialized,
-    required this.initialEncrypt,
-    required this.initialIncludeVault,
-  });
 
-  final AdaptivePhotoTheme theme;
-  final bool vaultInitialized;
-  final bool initialEncrypt;
-  final bool initialIncludeVault;
-
-  @override
-  State<_BackupExportDialog> createState() => _BackupExportDialogState();
-}
-
-class _BackupExportDialogState extends State<_BackupExportDialog> {
-  late final TextEditingController _passCtrl;
-  late final TextEditingController _confirmCtrl;
-  late bool _encrypt;
-  late bool _includeVault;
-  bool _obscure = true;
-  String? _errorText;
-
-  @override
-  void initState() {
-    super.initState();
-    _passCtrl = TextEditingController();
-    _confirmCtrl = TextEditingController();
-    _encrypt = widget.initialEncrypt || widget.initialIncludeVault;
-    _includeVault = widget.vaultInitialized && widget.initialIncludeVault;
-  }
-
-  @override
-  void dispose() {
-    _passCtrl.dispose();
-    _confirmCtrl.dispose();
-    super.dispose();
-  }
-
-  void _handleConfirm() {
-    if (ModalRoute.of(context)?.isCurrent != true) return;
-    final needPassphrase = _encrypt || _includeVault;
-    if (!needPassphrase) {
-      Navigator.of(context).pop((
-        confirmed: true,
-        passphrase: null,
-        includeVault: false,
-      ));
-      return;
-    }
-    final p1 = _passCtrl.text;
-    final p2 = _confirmCtrl.text;
-    if (p1.length < 4) {
-      setState(() => _errorText = '密码至少需要 4 个字符');
-      return;
-    }
-    if (p1 != p2) {
-      setState(() => _errorText = '两次输入的密码不一致，请核对');
-      return;
-    }
-    Navigator.of(context).pop((
-      confirmed: true,
-      passphrase: p1,
-      includeVault: _includeVault,
-    ));
-  }
-
-  @override
-  Widget build(BuildContext context) {
-    final theme = widget.theme;
-    final needPassphrase = _encrypt || _includeVault;
-    return AlertDialog(
-      key: const Key('backup_export_passphrase_dialog'),
-      scrollable: true,
-      insetPadding: _adaptiveSettingsDialogInsetPadding(context),
-      backgroundColor: theme.paperFrameBg,
-      shape: RoundedRectangleBorder(
-        borderRadius: BorderRadius.circular(22),
-        side: BorderSide(
-          color: theme.cardBorderColor,
-          width: theme.cardBorderWidth,
-        ),
-      ),
-      title: Text(
-        '导出整库备份',
-        style: ThemeTypography.titleStyle(
-          color: theme.textPrimary,
-          fontSize: 17,
-          letterSpacing: theme.pack.titleLetterSpacing * 0.6,
-        ),
-      ),
-      content: Column(
-        mainAxisSize: MainAxisSize.min,
-        crossAxisAlignment: CrossAxisAlignment.stretch,
-        children: <Widget>[
-            Container(
-              padding: const EdgeInsets.fromLTRB(12, 8, 8, 8),
-              decoration: BoxDecoration(
-                borderRadius: BorderRadius.circular(14),
-                color: theme.cardSurfaceBg,
-                border: Border.all(
-                  color: theme.cardBorderColor,
-                  width: theme.cardBorderWidth,
-                ),
-              ),
-              child: Column(
-                mainAxisSize: MainAxisSize.min,
-                children: <Widget>[
-                  Row(
-                    children: <Widget>[
-                      Expanded(
-                        child: Column(
-                          crossAxisAlignment: CrossAxisAlignment.start,
-                          children: <Widget>[
-                            Text(
-                              '为备份设置密码',
-                              style: AppTheme.bodyStyle.copyWith(
-                                fontSize: 13.2,
-                                fontWeight: FontWeight.w500,
-                                color: theme.textPrimary,
-                              ),
-                            ),
-                            Text(
-                              '防止他人打开导出的备份文件',
-                              style: AppTheme.secondaryMetaStyle.copyWith(
-                                fontSize: 11.2,
-                                color: theme.textSecondary,
-                              ),
-                            ),
-                          ],
-                        ),
-                      ),
-                      PureSwitch(
-                        switchKey: const Key('backup_export_encrypt_switch'),
-                        value: _encrypt,
-                        theme: theme,
-                        onChanged: (enabled) {
-                          V3HapticsBridge.trigger('light_tap');
-                          setState(() {
-                            _encrypt = enabled;
-                            if (!enabled) {
-                              _includeVault = false;
-                            }
-                            _errorText = null;
-                          });
-                        },
-                      ),
-                    ],
-                  ),
-                  if (widget.vaultInitialized) ...<Widget>[
-                    Divider(height: 12, color: theme.dividerColor),
-                    Row(
-                      children: <Widget>[
-                        Expanded(
-                          child: Column(
-                            crossAxisAlignment: CrossAxisAlignment.start,
-                            children: <Widget>[
-                              Text(
-                                '同时备份隐私暗室',
-                                style: AppTheme.bodyStyle.copyWith(
-                                  fontSize: 13.2,
-                                  fontWeight: FontWeight.w500,
-                                  color: theme.textPrimary,
-                                ),
-                              ),
-                              Text(
-                                '将自动开启备份密码保护',
-                                style: AppTheme.secondaryMetaStyle.copyWith(
-                                  fontSize: 11.2,
-                                  color: theme.textSecondary,
-                                ),
-                              ),
-                            ],
-                          ),
-                        ),
-                        PureSwitch(
-                          switchKey:
-                              const Key('backup_export_include_vault_switch'),
-                          value: _includeVault,
-                          theme: theme,
-                          onChanged: (enabled) {
-                            V3HapticsBridge.trigger('light_tap');
-                            setState(() {
-                              _includeVault = enabled;
-                              if (enabled) {
-                                _encrypt = true;
-                              }
-                              _errorText = null;
-                            });
-                          },
-                        ),
-                      ],
-                    ),
-                  ],
-                ],
-              ),
-            ),
-            if (needPassphrase) ...<Widget>[
-              const SizedBox(height: 12),
-              Text(
-                _includeVault
-                    ? '本次备份将包含隐私暗室照片，恢复时需输入下方密码。请务必牢记，遗忘无法找回。'
-                    : '备份文件将加密保存，恢复时需输入此密码。请务必牢记。',
-                style: AppTheme.secondaryMetaStyle.copyWith(
-                  fontSize: 11.8,
-                  height: 1.45,
-                  color: theme.textSecondary,
-                ),
-              ),
-              const SizedBox(height: 10),
-              TextField(
-                key: const Key('backup_export_passphrase_field'),
-                controller: _passCtrl,
-                obscureText: _obscure,
-                cursorColor: theme.accent,
-                style: TextStyle(color: theme.textPrimary),
-                decoration: InputDecoration(
-                  labelText: '备份密码（至少 4 位）',
-                  labelStyle: TextStyle(color: theme.textSecondary),
-                  enabledBorder: OutlineInputBorder(
-                    borderRadius: BorderRadius.circular(14),
-                    borderSide: BorderSide(color: theme.cardBorderColor),
-                  ),
-                  focusedBorder: OutlineInputBorder(
-                    borderRadius: BorderRadius.circular(14),
-                    borderSide: BorderSide(color: theme.accent),
-                  ),
-                  suffixIcon: IconButton(
-                    onPressed: () => setState(() => _obscure = !_obscure),
-                    icon: Icon(
-                      _obscure
-                          ? Icons.visibility_outlined
-                          : Icons.visibility_off_outlined,
-                      size: 18,
-                      color: theme.textSecondary,
-                    ),
-                  ),
-                ),
-              ),
-              const SizedBox(height: 10),
-              TextField(
-                key: const Key('backup_export_passphrase_confirm_field'),
-                controller: _confirmCtrl,
-                obscureText: _obscure,
-                cursorColor: theme.accent,
-                onSubmitted: (_) => _handleConfirm(),
-                style: TextStyle(color: theme.textPrimary),
-                decoration: InputDecoration(
-                  labelText: '再次输入确认密码',
-                  labelStyle: TextStyle(color: theme.textSecondary),
-                  enabledBorder: OutlineInputBorder(
-                    borderRadius: BorderRadius.circular(14),
-                    borderSide: BorderSide(color: theme.cardBorderColor),
-                  ),
-                  focusedBorder: OutlineInputBorder(
-                    borderRadius: BorderRadius.circular(14),
-                    borderSide: BorderSide(color: theme.accent),
-                  ),
-                ),
-              ),
-            ] else ...<Widget>[
-              const SizedBox(height: 10),
-              Text(
-                '备份文件包含相册与照片，将保存到你指定的设备文件夹中。',
-                style: AppTheme.secondaryMetaStyle.copyWith(
-                  fontSize: 11.8,
-                  height: 1.45,
-                  color: theme.textSecondary,
-                ),
-              ),
-            ],
-            if (_errorText != null) ...<Widget>[
-              const SizedBox(height: 8),
-              Text(
-                _errorText!,
-                style: AppTheme.secondaryMetaStyle.copyWith(
-                  fontSize: 12,
-                  color: theme.dangerColor,
-                ),
-              ),
-            ],
-          ],
-      ),
-      actions: <Widget>[
-        TextButton(
-          onPressed: () {
-            if (ModalRoute.of(context)?.isCurrent != true) return;
-            Navigator.of(context).pop(null);
-          },
-          child: Text(
-            '取消',
-            style: TextStyle(color: theme.textSecondary),
-          ),
-        ),
-        TextButton(
-          key: const Key('backup_export_passphrase_confirm_btn'),
-          onPressed: _handleConfirm,
-          child: Text(
-            needPassphrase ? '加密导出' : '开始导出',
-            style: TextStyle(
-              color: theme.accent,
-              fontWeight: FontWeight.w600,
-            ),
-          ),
-        ),
-      ],
-    );
-  }
-}
-
-/// 独立生命周期管理的「解锁加密备份口令」弹窗，确保 TextEditingController 随弹窗彻底退场后再释放。
-class _UnlockBackupPassphraseDialog extends StatefulWidget {
-  const _UnlockBackupPassphraseDialog({
-    required this.theme,
-    required this.backupService,
-    required this.targetId,
-  });
-
-  final AdaptivePhotoTheme theme;
-  final BackupArchiveService backupService;
-  final String targetId;
-
-  @override
-  State<_UnlockBackupPassphraseDialog> createState() =>
-      _UnlockBackupPassphraseDialogState();
-}
-
-class _UnlockBackupPassphraseDialogState
-    extends State<_UnlockBackupPassphraseDialog> {
-  late final TextEditingController _passCtrl;
-  bool _obscure = true;
-  bool _verifying = false;
-  String? _errorText;
-
-  @override
-  void initState() {
-    super.initState();
-    _passCtrl = TextEditingController();
-  }
-
-  @override
-  void dispose() {
-    _passCtrl.dispose();
-    super.dispose();
-  }
-
-  Future<void> _submit() async {
-    if (_verifying) return;
-    final entered = _passCtrl.text;
-    if (entered.isEmpty) {
-      setState(() => _errorText = '请输入备份加密口令');
-      return;
-    }
-    setState(() {
-      _verifying = true;
-      _errorText = null;
-    });
-    var popped = false;
-    try {
-      final unlocked = await widget.backupService.unlockInspectBackup(
-        widget.targetId,
-        entered,
-      );
-      if (!mounted) return;
-      if (unlocked.status == BackupOpStatus.ready &&
-          !unlocked.requiresPassphrase) {
-        if (ModalRoute.of(context)?.isCurrent == true) {
-          popped = true;
-          Navigator.of(context).pop((info: unlocked, passphrase: entered));
-        }
-        return;
-      }
-      setState(() {
-        _errorText = BackupArchiveService.describeError(
-          unlocked.errorCode ?? 'wrong_passphrase',
-        );
-      });
-    } catch (_) {
-      if (!mounted) return;
-      setState(() {
-        _errorText = '口令校验失败，请检查备份文件后重试';
-      });
-    } finally {
-      if (mounted && !popped && _verifying) {
-        setState(() => _verifying = false);
-      }
-    }
-  }
-
-  @override
-  Widget build(BuildContext context) {
-    final theme = widget.theme;
-    return PopScope(
-      canPop: !_verifying,
-      child: AlertDialog(
-        key: const Key('backup_unlock_passphrase_dialog'),
-        scrollable: true,
-        insetPadding: _adaptiveSettingsDialogInsetPadding(context),
-        backgroundColor: theme.paperFrameBg,
-        shape: RoundedRectangleBorder(
-          borderRadius: BorderRadius.circular(22),
-          side: BorderSide(
-            color: theme.cardBorderColor,
-            width: theme.cardBorderWidth,
-          ),
-        ),
-        title: Text(
-          '输入备份密码',
-          style: ThemeTypography.titleStyle(
-            color: theme.textPrimary,
-            fontSize: 17,
-            letterSpacing: theme.pack.titleLetterSpacing * 0.6,
-          ),
-        ),
-        content: Column(
-          mainAxisSize: MainAxisSize.min,
-          crossAxisAlignment: CrossAxisAlignment.stretch,
-          children: <Widget>[
-            Text(
-              '该备份文件已设置密码保护，输入正确密码后即可预览内容并确认恢复。',
-              style: AppTheme.secondaryMetaStyle.copyWith(
-                fontSize: 12,
-                height: 1.45,
-                color: theme.textSecondary,
-              ),
-            ),
-            const SizedBox(height: 12),
-            TextField(
-              key: const Key('backup_unlock_passphrase_field'),
-              controller: _passCtrl,
-              obscureText: _obscure,
-              enabled: !_verifying,
-              cursorColor: theme.accent,
-              onSubmitted: (_) => unawaited(_submit()),
-              style: TextStyle(color: theme.textPrimary),
-              decoration: InputDecoration(
-                labelText: '备份密码',
-                labelStyle: TextStyle(color: theme.textSecondary),
-                enabledBorder: OutlineInputBorder(
-                  borderRadius: BorderRadius.circular(14),
-                  borderSide: BorderSide(color: theme.cardBorderColor),
-                ),
-                focusedBorder: OutlineInputBorder(
-                  borderRadius: BorderRadius.circular(14),
-                  borderSide: BorderSide(color: theme.accent),
-                ),
-                suffixIcon: IconButton(
-                  onPressed: () => setState(() => _obscure = !_obscure),
-                  icon: Icon(
-                    _obscure
-                        ? Icons.visibility_outlined
-                        : Icons.visibility_off_outlined,
-                    size: 18,
-                    color: theme.textSecondary,
-                  ),
-                ),
-              ),
-            ),
-            if (_errorText != null) ...<Widget>[
-              const SizedBox(height: 8),
-              Text(
-                _errorText!,
-                style: AppTheme.secondaryMetaStyle.copyWith(
-                  fontSize: 12,
-                  color: theme.dangerColor,
-                ),
-              ),
-            ],
-          ],
-        ),
-        actions: <Widget>[
-        TextButton(
-          onPressed: _verifying
-              ? null
-              : () {
-                  if (ModalRoute.of(context)?.isCurrent != true) return;
-                  Navigator.of(context).pop(null);
-                },
-          child: Text(
-            '取消',
-            style: TextStyle(color: theme.textSecondary),
-          ),
-        ),
-        TextButton(
-          key: const Key('backup_unlock_submit_btn'),
-          onPressed: _verifying ? null : () => unawaited(_submit()),
-          child: Text(
-            _verifying ? '校验中…' : '解锁预览',
-            style: TextStyle(
-              color: theme.accent,
-              fontWeight: FontWeight.w600,
-            ),
-          ),
-        ),
-      ],
-      ),
-    );
-  }
-}

@@ -5,14 +5,17 @@ import 'package:flutter/services.dart';
 import 'package:flutter/widgets.dart';
 
 import '../models/album_model.dart';
+import '../models/couple_space_model.dart';
 import '../models/text_highlight_span.dart';
 import '../models/vault_model.dart';
 import '../models/voice_note_model.dart';
 import '../utils/image_providers.dart';
 import '../utils/vault_image_provider.dart';
 import 'album_library_store.dart';
+import 'diagnostic_log_service.dart';
 import 'media_import_service.dart';
 import 'memory_interaction_store.dart';
+import 'sync/couple_sync_protocol.dart' show SyncCryptoHelper;
 import 'vault_service.dart';
 import 'voice_note_service.dart';
 
@@ -703,6 +706,7 @@ class VaultStore extends ChangeNotifier {
                 takenDate: photo.dateLabel,
                 isHearted: extraHearts > 0,
                 whispers: userWhispers,
+                archivedExchangeDiary: interactionStore.archivedExchangeDiaryFor(photo.id),
                 width: width,
                 height: height,
                 isLivePhoto: photo.isLivePhoto,
@@ -1384,16 +1388,14 @@ class VaultStore extends ChangeNotifier {
               await _mediaService.deleteLocalFile(path);
             } catch (_) {}
           }
-          try {
-            await _service.completeTransferJournal(entry.opId);
-          } catch (_) {
+          final completed = await _tryCompleteJournalPersistently(entry.opId);
+          if (!completed.ok) {
             remaining.add(entry);
           }
         } else {
           // 移入未提交：暂存已清理，完结公开日志（下次解锁对应暗室时会自动清除暗室里的过期 pendingTransfer）。
-          try {
-            await _service.completeTransferJournal(entry.opId);
-          } catch (_) {
+          final completed = await _tryCompleteJournalPersistently(entry.opId);
+          if (!completed.ok) {
             remaining.add(entry);
           }
         }
@@ -1411,9 +1413,9 @@ class VaultStore extends ChangeNotifier {
           if (entry.phase == 'completed') {
             // 暗室正式索引已确认发布，仅剩独享源明文清理：解除本 opId 的 hold 并冲刷，全清则安全完结日志。
             var cleanupDone =
-                entry.cleanupPaths.isEmpty ||
+                entry.cleanupPaths.isEmpty &&
                 !libraryStore.hasPendingFileDeletions;
-            if (!cleanupDone && libraryStore.hasPendingFileDeletions) {
+            if (!cleanupDone) {
               try {
                 cleanupDone = await libraryStore.flushPendingFileDeletionsNow(
                   releaseVaultOpId: entry.opId,
@@ -1423,10 +1425,12 @@ class VaultStore extends ChangeNotifier {
               }
             }
             if (cleanupDone) {
-              try {
-                await _service.completeTransferJournal(entry.opId);
+              final completed = await _tryCompleteJournalPersistently(
+                entry.opId,
+              );
+              if (completed.ok) {
                 continue;
-              } catch (_) {}
+              }
             }
           } else {
             // 暗室正式索引尚未发布：严格等待对应暗室解锁并完成索引发布后再解除 hold 清独享源明文，绝不提前删源图。
@@ -1590,9 +1594,11 @@ class VaultStore extends ChangeNotifier {
       if (!isPublicCommitted) {
         try {
           await _service.cleanupStagedTransferFiles(entry.opId);
-          await _service.completeTransferJournal(entry.opId);
         } catch (_) {}
-        _removeLocalJournal(entry.opId);
+        final completed = await _tryCompleteJournalPersistently(entry.opId);
+        if (completed.ok) {
+          _removeLocalJournal(entry.opId);
+        }
         continue;
       }
 
@@ -1604,20 +1610,63 @@ class VaultStore extends ChangeNotifier {
           (id) => _items.any((item) => item.id == id),
         );
         if (entry.phase == 'completed' || allItemsPublished) {
+          if (entry.phase != 'completed') {
+            final marked = await _tryMarkJournalPhasePersistently(
+              opId: entry.opId,
+              phase: 'completed',
+              cleanupPaths: entry.cleanupPaths,
+            );
+            if (!marked.ok) {
+              _lastTransferResult = VaultTransferResult(
+                status: VaultTransferOutcomeStatus.inProgress,
+                direction: VaultTransferDirection.toVault,
+                count: entry.itemIds.length,
+                opId: entry.opId,
+                message: '已加密移入暗室，事务日志同步尚在处理中',
+                pendingPlaintextCleanup: true,
+                errorCode: marked.errorCode,
+              );
+              continue;
+            }
+            _upsertLocalJournal(
+              VaultTransferJournalEntry(
+                opId: entry.opId,
+                direction: VaultTransferDirection.toVault,
+                mode: entry.mode,
+                phase: 'completed',
+                itemIds: entry.itemIds,
+                cleanupPaths: entry.cleanupPaths,
+                createdAtMs: entry.createdAtMs,
+                updatedAtMs: DateTime.now().millisecondsSinceEpoch,
+              ),
+            );
+          }
           final allDeleted = await libraryStore.flushPendingFileDeletionsNow(
             releaseVaultOpId: entry.opId,
           );
-          if (entry.cleanupPaths.isEmpty || allDeleted) {
-            await _service.completeTransferJournal(entry.opId);
-            _removeLocalJournal(entry.opId);
-            _lastTransferResult = VaultTransferResult(
-              status: VaultTransferOutcomeStatus.completed,
-              direction: VaultTransferDirection.toVault,
-              count: entry.itemIds.length,
-              opId: entry.opId,
-              message: '已移入隐私暗室并完成原文件清理',
-              pendingPlaintextCleanup: false,
-            );
+          if (allDeleted) {
+            final completed = await _tryCompleteJournalPersistently(entry.opId);
+            if (completed.ok) {
+              _removeLocalJournal(entry.opId);
+              _lastTransferResult = VaultTransferResult(
+                status: VaultTransferOutcomeStatus.completed,
+                direction: VaultTransferDirection.toVault,
+                count: entry.itemIds.length,
+                opId: entry.opId,
+                message: '已移入隐私暗室并完成原文件清理',
+                pendingPlaintextCleanup: false,
+              );
+            } else {
+              _lastTransferResult = VaultTransferResult(
+                status: VaultTransferOutcomeStatus.inProgress,
+                direction: VaultTransferDirection.toVault,
+                count: entry.itemIds.length,
+                opId: entry.opId,
+                message: '已加密移入暗室，事务收尾尚在处理中',
+                pendingPlaintextCleanup: false,
+                errorCode: completed.errorCode,
+              );
+            }
           } else {
             _lastTransferResult = VaultTransferResult(
               status: VaultTransferOutcomeStatus.inProgress,
@@ -1630,19 +1679,60 @@ class VaultStore extends ChangeNotifier {
           }
         }
       } else {
+        if (entry.phase != 'completed') {
+          final marked = await _tryMarkJournalPhasePersistently(
+            opId: entry.opId,
+            phase: 'completed',
+            cleanupPaths: entry.cleanupPaths,
+          );
+          if (!marked.ok) {
+            _lastTransferResult = VaultTransferResult(
+              status: VaultTransferOutcomeStatus.inProgress,
+              direction: VaultTransferDirection.fromVault,
+              count: entry.itemIds.length,
+              opId: entry.opId,
+              message: '已移出暗室，事务日志同步尚在处理中',
+              errorCode: marked.errorCode,
+            );
+            continue;
+          }
+          _upsertLocalJournal(
+            VaultTransferJournalEntry(
+              opId: entry.opId,
+              direction: VaultTransferDirection.fromVault,
+              mode: entry.mode,
+              phase: 'completed',
+              itemIds: entry.itemIds,
+              cleanupPaths: entry.cleanupPaths,
+              createdAtMs: entry.createdAtMs,
+              updatedAtMs: DateTime.now().millisecondsSinceEpoch,
+            ),
+          );
+        }
         final cleanup = await _flushPendingVaultMediaDeletions(
           opEpoch: opEpoch,
         );
         if (cleanup.allCleared) {
-          await _service.completeTransferJournal(entry.opId);
-          _removeLocalJournal(entry.opId);
-          _lastTransferResult = VaultTransferResult(
-            status: VaultTransferOutcomeStatus.completed,
-            direction: VaultTransferDirection.fromVault,
-            count: entry.itemIds.length,
-            opId: entry.opId,
-            message: '已移出暗室并完成原加密文件清理',
-          );
+          final completed = await _tryCompleteJournalPersistently(entry.opId);
+          if (completed.ok) {
+            _removeLocalJournal(entry.opId);
+            _lastTransferResult = VaultTransferResult(
+              status: VaultTransferOutcomeStatus.completed,
+              direction: VaultTransferDirection.fromVault,
+              count: entry.itemIds.length,
+              opId: entry.opId,
+              message: '已移出暗室并完成原加密文件清理',
+            );
+          } else {
+            _lastTransferResult = VaultTransferResult(
+              status: VaultTransferOutcomeStatus.inProgress,
+              direction: VaultTransferDirection.fromVault,
+              count: entry.itemIds.length,
+              opId: entry.opId,
+              message: '已移出暗室，事务收尾尚在处理中',
+              errorCode: completed.errorCode,
+            );
+          }
         } else {
           _lastTransferResult = VaultTransferResult(
             status: VaultTransferOutcomeStatus.inProgress,
@@ -1657,8 +1747,16 @@ class VaultStore extends ChangeNotifier {
     }
 
     // 3. 兜底冲刷当前模式的待回收原 `.wyvm` 队列与公开库遗留待删明文队列
-    // （公开待删明文仅当所有模式均无未发布暗室索引的移入事务时安全执行，避免跨模式提前删源图）。
-    if (_pendingVaultMediaDeletions.isNotEmpty) {
+    // （公开待删明文仅当所有模式均无未发布暗室索引的移入事务时安全执行；
+    //   暗室原密文仅当当前模式无尚未确认 phase='completed' 的移出日志时安全执行）。
+    final hasAnyUnconfirmedFromVault = _journalEntries.any(
+      (entry) =>
+          entry.direction == VaultTransferDirection.fromVault &&
+          entry.phase != 'completed' &&
+          (entry.mode == VaultMode.none || entry.mode == currentMode) &&
+          libraryStore.hasCommittedVaultTransferOp(entry.opId),
+    );
+    if (!hasAnyUnconfirmedFromVault && _pendingVaultMediaDeletions.isNotEmpty) {
       await _flushPendingVaultMediaDeletions(opEpoch: opEpoch);
     }
     final hasAnyUnpublishedToVault = _journalEntries.any(
@@ -1771,14 +1869,24 @@ class VaultStore extends ChangeNotifier {
     }
     _evictAllImageCaches();
 
-    // 暗室正式索引已落盘确认：将公开日志阶段推进至原生标准阶段 'completed'，后续即便清理源明文受阻亦可安全收敛。
-    try {
-      await _service.updateTransferJournal(
+    // 暗室正式索引已落盘确认：必须先将公开日志阶段原子推进至原生标准阶段 'completed'，
+    // 确认落盘成功后才允许更新内存阶段与释放源明文删除锁，严禁吞错导致内存与磁盘分叉。
+    final phaseUpdate = await _tryMarkJournalPhasePersistently(
+      opId: tx.opId,
+      phase: 'completed',
+      cleanupPaths: tx.sourcePlaintextPaths,
+    );
+    if (!phaseUpdate.ok) {
+      return VaultTransferResult(
+        status: VaultTransferOutcomeStatus.inProgress,
+        direction: VaultTransferDirection.toVault,
+        count: tx.stagedItems.length,
         opId: tx.opId,
-        phase: 'completed',
-        cleanupPaths: tx.sourcePlaintextPaths,
+        message: '已移入隐私暗室，原文件清理尚在处理中',
+        pendingPlaintextCleanup: tx.sourcePlaintextPaths.isNotEmpty,
+        errorCode: phaseUpdate.errorCode,
       );
-    } catch (_) {}
+    }
     _upsertLocalJournal(
       VaultTransferJournalEntry(
         opId: tx.opId,
@@ -1795,9 +1903,18 @@ class VaultStore extends ChangeNotifier {
     // Step 6: 通过持久化 `_pendingFileDeletions` 队列清理独享源明文（删除前复核公开/回收站引用）。
     if (tx.sourcePlaintextPaths.isEmpty) {
       // 本次移入的媒体全部存在其他公开/回收站共享引用，无须删除任何源文件。
-      try {
-        await _service.completeTransferJournal(tx.opId);
-      } catch (_) {}
+      final completed = await _tryCompleteJournalPersistently(tx.opId);
+      if (!completed.ok) {
+        return VaultTransferResult(
+          status: VaultTransferOutcomeStatus.inProgress,
+          direction: VaultTransferDirection.toVault,
+          count: tx.stagedItems.length,
+          opId: tx.opId,
+          message: '已移入隐私暗室，事务日志收尾尚在处理中',
+          pendingPlaintextCleanup: false,
+          errorCode: completed.errorCode,
+        );
+      }
       _removeLocalJournal(tx.opId);
       return VaultTransferResult(
         status: VaultTransferOutcomeStatus.completed,
@@ -1813,9 +1930,18 @@ class VaultStore extends ChangeNotifier {
       releaseVaultOpId: tx.opId,
     );
     if (allDeleted) {
-      try {
-        await _service.completeTransferJournal(tx.opId);
-      } catch (_) {}
+      final completed = await _tryCompleteJournalPersistently(tx.opId);
+      if (!completed.ok) {
+        return VaultTransferResult(
+          status: VaultTransferOutcomeStatus.inProgress,
+          direction: VaultTransferDirection.toVault,
+          count: tx.stagedItems.length,
+          opId: tx.opId,
+          message: '已移入隐私暗室，事务日志收尾尚在处理中',
+          pendingPlaintextCleanup: false,
+          errorCode: completed.errorCode,
+        );
+      }
       _removeLocalJournal(tx.opId);
       return VaultTransferResult(
         status: VaultTransferOutcomeStatus.completed,
@@ -1893,7 +2019,7 @@ class VaultStore extends ChangeNotifier {
         .where((item) => !migratedIds.contains(item.id))
         .toList(growable: false);
     final remainingVoiceNotes = Map<String, VoiceNoteAttachment>.of(_voiceNotes)
-      ..removeWhere((key, _) => migratedIds.contains(key));
+      ..removeWhere((key, _) => migratedIds.contains(key) || restoringVoiceNotes.containsKey(key));
     final remainingPendingWithoutTx = _pendingTransfers
         .where((item) => item.opId != tx.opId)
         .toList(growable: false);
@@ -1938,18 +2064,22 @@ class VaultStore extends ChangeNotifier {
         nextPendingDeletions,
       );
     }
-    for (final vaultId in decryptedVoiceVaultIds) {
-      if (!remainingVoiceNotes.containsKey(vaultId)) {
-        await _deleteVaultVoiceBestEffort(vaultId);
-      }
-    }
-
-    try {
-      await _service.updateTransferJournal(
+    // R-05 (B-02)：必须先确认事务日志 phase='completed' 落盘成功，再执行原 `.wyvm` 密文与暗室语音回收；
+    // 若日志持久化失败，保留全部原密文在持久化待删队列中并返回 inProgress 待下次解锁/重启幂等重放。
+    final phaseUpdate = await _tryMarkJournalPhasePersistently(
+      opId: tx.opId,
+      phase: 'completed',
+    );
+    if (!phaseUpdate.ok) {
+      return VaultTransferResult(
+        status: VaultTransferOutcomeStatus.inProgress,
+        direction: VaultTransferDirection.fromVault,
+        count: tx.stagedItems.length,
         opId: tx.opId,
-        phase: 'completed',
+        message: '已移出暗室，事务日志同步尚在处理中',
+        errorCode: phaseUpdate.errorCode ?? 'transfer_in_progress',
       );
-    } catch (_) {}
+    }
     _upsertLocalJournal(
       VaultTransferJournalEntry(
         opId: tx.opId,
@@ -1961,8 +2091,13 @@ class VaultStore extends ChangeNotifier {
         updatedAtMs: DateTime.now().millisecondsSinceEpoch,
       ),
     );
+    for (final vaultId in decryptedVoiceVaultIds) {
+      if (!remainingVoiceNotes.containsKey(vaultId)) {
+        await _deleteVaultVoiceBestEffort(vaultId);
+      }
+    }
 
-    // Step 6: 双方状态均确认落盘后，按持久化队列回收原 .wyvm 密文；任一失败保留队列与日志返 inProgress 待重放。
+    // Step 6: 双方状态与 completed 日志均确认落盘后，按持久化队列回收原 .wyvm 密文；任一失败保留队列与日志返 inProgress 待重放。
     final cleanup = await _flushPendingVaultMediaDeletions(opEpoch: opEpoch);
     if (!cleanup.allCleared) {
       return VaultTransferResult(
@@ -1975,9 +2110,17 @@ class VaultStore extends ChangeNotifier {
       );
     }
 
-    try {
-      await _service.completeTransferJournal(tx.opId);
-    } catch (_) {}
+    final completed = await _tryCompleteJournalPersistently(tx.opId);
+    if (!completed.ok) {
+      return VaultTransferResult(
+        status: VaultTransferOutcomeStatus.inProgress,
+        direction: VaultTransferDirection.fromVault,
+        count: tx.stagedItems.length,
+        opId: tx.opId,
+        message: '已移出暗室，事务日志收尾尚在处理中',
+        errorCode: completed.errorCode,
+      );
+    }
     _removeLocalJournal(tx.opId);
 
     return VaultTransferResult(
@@ -1987,6 +2130,70 @@ class VaultStore extends ChangeNotifier {
       opId: tx.opId,
       message: '已移出暗室并还原至相册',
     );
+  }
+
+  Future<({bool ok, String? errorCode})> _tryMarkJournalPhasePersistently({
+    required String opId,
+    required String phase,
+    List<String>? stagingPaths,
+    List<String>? cleanupPaths,
+  }) async {
+    try {
+      final ok = await _service.updateTransferJournal(
+        opId: opId,
+        phase: phase,
+        stagingPaths: stagingPaths,
+        cleanupPaths: cleanupPaths,
+      );
+      if (!ok) {
+        DiagnosticLogService.instance.record(
+          module: 'vault_store',
+          action: 'update_transfer_journal',
+          code: 'io_error',
+        );
+        return (ok: false, errorCode: 'io_error');
+      }
+      return (ok: true, errorCode: null);
+    } catch (error) {
+      final code = DiagnosticLogService.sanitizeToken(
+        _extractErrorCode(error) ?? 'io_error',
+        fallback: 'io_error',
+      );
+      DiagnosticLogService.instance.record(
+        module: 'vault_store',
+        action: 'update_transfer_journal',
+        code: code,
+      );
+      return (ok: false, errorCode: code);
+    }
+  }
+
+  Future<({bool ok, String? errorCode})> _tryCompleteJournalPersistently(
+    String opId,
+  ) async {
+    try {
+      final ok = await _service.completeTransferJournal(opId);
+      if (!ok) {
+        DiagnosticLogService.instance.record(
+          module: 'vault_store',
+          action: 'complete_transfer_journal',
+          code: 'io_error',
+        );
+        return (ok: false, errorCode: 'io_error');
+      }
+      return (ok: true, errorCode: null);
+    } catch (error) {
+      final code = DiagnosticLogService.sanitizeToken(
+        _extractErrorCode(error) ?? 'io_error',
+        fallback: 'io_error',
+      );
+      DiagnosticLogService.instance.record(
+        module: 'vault_store',
+        action: 'complete_transfer_journal',
+        code: code,
+      );
+      return (ok: false, errorCode: code);
+    }
   }
 
   /// 冲刷持久化 `pendingVaultMediaDeletions` 队列：
@@ -2470,9 +2677,12 @@ class VaultStore extends ChangeNotifier {
       final removedVoiceIds = <String>[
         for (final item in removed)
           if (_voiceNotes.containsKey(item.id)) item.id,
+        for (final item in removed)
+          for (final entry in item.archivedExchangeDiary)
+            if (entry.hasVoiceNote) _archivedVaultVoiceId(entry),
       ];
       final remainingVoiceNotes = Map<String, VoiceNoteAttachment>.of(_voiceNotes)
-        ..removeWhere((key, _) => idSet.contains(key));
+        ..removeWhere((key, _) => removedVoiceIds.contains(key));
       final persisted = await _service.writeVaultState(
         _encodeVaultStateJson(
           items: remaining,
@@ -2931,7 +3141,9 @@ Map<String, dynamic> _buildRestoreInteractionsSnapshot(
   final whisperHighlights =
       <String, Map<String, List<Map<String, dynamic>>>>{};
   final restoredVoices = <String, Map<String, dynamic>>{};
+  final archivedExchangeDiary = <Map<String, dynamic>>[];
   for (final item in targets) {
+    archivedExchangeDiary.addAll(item.archivedExchangeDiary.map((entry) => entry.toJson()));
     final heartsCount = item.extraHearts > 0
         ? item.extraHearts
         : (item.isHearted ? 1 : 0);
@@ -2973,7 +3185,7 @@ Map<String, dynamic> _buildRestoreInteractionsSnapshot(
   if (hearts.isEmpty &&
       whispers.isEmpty &&
       whisperHighlights.isEmpty &&
-      restoredVoices.isEmpty) {
+      restoredVoices.isEmpty && archivedExchangeDiary.isEmpty) {
     return const <String, dynamic>{};
   }
   return <String, dynamic>{
@@ -2981,6 +3193,7 @@ Map<String, dynamic> _buildRestoreInteractionsSnapshot(
     'whispers': whispers,
     if (whisperHighlights.isNotEmpty) 'whisperHighlights': whisperHighlights,
     if (restoredVoices.isNotEmpty) 'voiceNotes': restoredVoices,
+    if (archivedExchangeDiary.isNotEmpty) 'archivedExchangeDiary': archivedExchangeDiary,
   };
 }
 
@@ -3065,11 +3278,8 @@ Map<String, VoiceNoteAttachment> _extractVoiceNotesFromSnapshot(
   Map<String, dynamic> snapshot,
 ) {
   final rawVoiceNotes = snapshot['voiceNotes'];
-  if (rawVoiceNotes is! Map || rawVoiceNotes.isEmpty) {
-    return const <String, VoiceNoteAttachment>{};
-  }
   final parsed = <String, VoiceNoteAttachment>{};
-  for (final entry in rawVoiceNotes.entries) {
+  for (final entry in (rawVoiceNotes is Map ? rawVoiceNotes : const {}).entries) {
     final id = entry.key?.toString().trim() ?? '';
     if (id.isEmpty) continue;
     final VoiceNoteAttachment? note = entry.value is VoiceNoteAttachment
@@ -3079,10 +3289,22 @@ Map<String, VoiceNoteAttachment> _extractVoiceNotesFromSnapshot(
       parsed[id] = note;
     }
   }
+  for (final entry in ExchangeDiaryEntry.parseHistory(snapshot['archivedExchangeDiary'])) {
+    if (!entry.hasVoiceNote) continue;
+    parsed[_archivedVaultVoiceId(entry)] = VoiceNoteAttachment(
+      voiceFileName: entry.voiceBlobHash,
+      durationMs: entry.voiceDurationMs,
+      waveformBars: entry.waveformBars,
+      recordedAtMs: entry.createdAtMs,
+    );
+  }
   return parsed.isEmpty
       ? const <String, VoiceNoteAttachment>{}
       : Map<String, VoiceNoteAttachment>.unmodifiable(parsed);
 }
+
+String _archivedVaultVoiceId(ExchangeDiaryEntry entry) =>
+    'hist_${SyncCryptoHelper.sha256Hex('${entry.photoId}\u0000${entry.entryId}').substring(0, 32)}';
 
 String? _extractErrorCode(Object error) {
   if (error is VaultException) return error.code;

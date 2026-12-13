@@ -11,6 +11,7 @@ import 'package:couple_photo_prototype/services/album_library_store.dart';
 import 'package:couple_photo_prototype/services/rituals_store.dart';
 import 'package:couple_photo_prototype/services/sync/couple_space_store.dart';
 import 'package:couple_photo_prototype/services/sync/couple_sync_protocol.dart';
+import 'package:couple_photo_prototype/services/sync/webdav_sync_transport.dart';
 import 'package:couple_photo_prototype/services/vault_store.dart';
 import 'package:couple_photo_prototype/theme/app_theme.dart';
 import 'package:couple_photo_prototype/theme/gallery_theme_pack.dart';
@@ -275,7 +276,8 @@ void main() {
       );
 
       expect(find.byKey(const Key('couple_hub_phone_scroll')), findsOneWidget);
-      expect(find.textContaining('0 字节外联'), findsWidgets);
+      expect(find.textContaining('仅保存在本机'), findsWidgets);
+      expect(store.trafficAudit.totalBytes, 0);
 
       // 步骤 1：展开可选自定义选项选择莫兰迪色点并生成 10 分钟火漆信物
       final customizeToggle = find.byKey(const Key('pairing_customize_toggle'));
@@ -419,7 +421,13 @@ void main() {
       expect(store.space.deviceCount, 3);
       expect(find.text('我的横屏平板'), findsOneWidget);
 
-      // 体面解除绑定：二次确认并完整保留本地照片副本
+      // 体面解除绑定（收在底部安全操作折叠栏中，默认折叠防误触，展开后二次确认并完整保留本地照片副本）
+      final safetyToggle = find.byKey(const Key('couple_safety_actions_toggle'));
+      await tester.ensureVisible(safetyToggle);
+      await tester.pump();
+      await tester.tap(safetyToggle);
+      await tester.pump(const Duration(milliseconds: 300));
+
       final unbindBtn = find.byKey(const Key('open_graceful_unbind_btn'));
       await tester.ensureVisible(unbindBtn);
       await tester.pump();
@@ -477,8 +485,8 @@ void main() {
     });
   });
 
-  group('2. CoupleSyncCenterPage · 单人 0 流量公示 / 6 态 / WebDAV HTTPS / 压缩自检', () {
-    testWidgets('手机 390×844 单人 0 字节外联公示、WebDAV 强制拦截 HTTP 与检查点自检', (
+  group('2. CoupleSyncCenterPage · 极简本机保存 / 同步习惯 / 底层安全不降级', () {
+    testWidgets('手机 390×844 本机保存轻说明、同步习惯切换、移除旧高级板块与底层 WebDAV HTTPS / 检查点校验', (
       tester,
     ) async {
       final store = CoupleSpaceStore();
@@ -490,12 +498,13 @@ void main() {
         size: _kPhoneSize,
       );
 
-      // 单人未配对 0 外联休眠公示 + 主屏大白话连线状态卡
+      // 单人未配对本机保存轻说明 + 主屏大白话连线状态卡 + 底部暗室安心脚注
       expect(find.byKey(const Key('solo_zero_network_banner')), findsOneWidget);
       expect(find.byKey(const Key('sync_simple_connection_card')), findsOneWidget);
+      expect(find.byKey(const Key('sync_privacy_vault_footnote')), findsOneWidget);
       expect(store.trafficAudit.totalBytes, 0);
 
-      // 切换 3 档省流策略（主屏直接可见）
+      // 切换 3 档同步习惯（主屏直接可见）
       final mirrorOpt = find.byKey(
         const Key('bandwidth_policy_wifi_full_mirror'),
       );
@@ -507,54 +516,32 @@ void main() {
         SyncBandwidthPolicy.wifiFullMirror,
       );
 
-      // 展开二级「高级同步与安全审计」验证 0 B 流量审计表、WebDAV HTTPS 拦截与检查点自检
-      final advToggle = find.byKey(const Key('sync_advanced_section_toggle'));
-      await tester.ensureVisible(advToggle);
-      await tester.tap(advToggle);
-      await tester.pump();
-      await tester.pump(const Duration(milliseconds: 250));
-      expect(find.text('0 B'), findsWidgets);
+      // 旧臃肿「高级同步与安全审计」及 4 大专业面板已彻底移除不渲染
+      expect(find.byKey(const Key('sync_advanced_section_toggle')), findsNothing);
+      expect(find.byKey(const Key('sync_six_status_card')), findsNothing);
+      expect(find.byKey(const Key('sync_transport_config_card')), findsNothing);
+      expect(find.byKey(const Key('traffic_audit_table_card')), findsNothing);
+      expect(find.byKey(const Key('checkpoint_consistency_card')), findsNothing);
 
-      // 切换到 WebDAV 面板，输入明文 http:// 强制拦截
-      final webdavTab = find.byKey(const Key('transport_tab_webdav'));
-      await tester.ensureVisible(webdavTab);
-      await tester.tap(webdavTab);
-      await tester.pump(const Duration(milliseconds: 150));
-
-      await tester.enterText(
-        find.byKey(const Key('webdav_url_field')),
-        'http://dav.example.com/dav/',
-      );
-      await tester.pump(const Duration(milliseconds: 100));
-      expect(find.byKey(const Key('webdav_https_error_text')), findsOneWidget);
-
-      await tester.tap(find.byKey(const Key('webdav_connect_submit_btn')));
-      await tester.pump(const Duration(milliseconds: 150));
-      expect(store.trafficAudit.totalBytes, 0);
-
-      // 切换回坚果云预设（合法 HTTPS），错误提示消失
-      await tester.tap(find.byKey(const Key('webdav_preset_jianguoyun')));
-      await tester.pump(const Duration(milliseconds: 150));
-      expect(find.byKey(const Key('webdav_https_error_text')), findsNothing);
-
-      // 检查点压缩与一致性自检
-      final compactBtn = find.byKey(const Key('compact_checkpoint_btn'));
-      await tester.ensureVisible(compactBtn);
-      await tester.tap(compactBtn);
-      await tester.pump(const Duration(milliseconds: 150));
-      expect(store.latestCheckpoint, isNotNull);
-
-      final checkBtn = find.byKey(const Key('consistency_self_check_btn'));
-      await tester.ensureVisible(checkBtn);
-      await tester.tap(checkBtn);
-      await tester.pump(const Duration(milliseconds: 150));
+      // 底层安全能力 100% 保留：WebDAV 明文 HTTP 硬拦截、合法 HTTPS 放行、检查点压缩与一致性摘要
       expect(
-        find.byKey(const Key('consistency_report_banner')),
-        findsOneWidget,
+        WebDavPathSpec.validateHttpsEndpoint('http://dav.example.com/dav/'),
+        isNull,
       );
+      expect(
+        WebDavPathSpec.validateHttpsEndpoint(
+          WebDavPathSpec.presets.first.defaultEndpointUrl,
+        ),
+        isNotNull,
+      );
+      expect(store.trafficAudit.totalBytes, 0);
+      final checkpoint = store.compactCheckpoint(force: true);
+      expect(checkpoint, isNotNull);
+      expect(store.latestCheckpoint, isNotNull);
+      expect(store.computeDeterministicDigest(), isNotEmpty);
     });
 
-    testWidgets('平板横屏 1280×800 双栏同步与流量审计零溢出', (tester) async {
+    testWidgets('平板横屏 1280×800 双栏极简均衡布局零溢出', (tester) async {
       final pair = await _createPairedStores();
       addTearDown(() {
         pair.me.dispose();
@@ -572,13 +559,11 @@ void main() {
         find.byKey(const Key('sync_center_tablet_two_pane')),
         findsOneWidget,
       );
-      // 展开二级高级审计面板核验流量审计表
-      final advToggle = find.byKey(const Key('sync_advanced_section_toggle'));
-      await tester.ensureVisible(advToggle);
-      await tester.tap(advToggle);
-      await tester.pump();
-      await tester.pump(const Duration(milliseconds: 250));
-      expect(find.byKey(const Key('traffic_audit_table_card')), findsOneWidget);
+      expect(find.byKey(const Key('sync_simple_connection_card')), findsOneWidget);
+      expect(find.byKey(const Key('bandwidth_policy_card')), findsOneWidget);
+      expect(find.byKey(const Key('sync_privacy_vault_footnote')), findsOneWidget);
+      expect(find.byKey(const Key('sync_advanced_section_toggle')), findsNothing);
+      expect(find.byKey(const Key('traffic_audit_table_card')), findsNothing);
       expect(pair.me.trafficAudit.totalBytes, greaterThan(0));
     });
   });

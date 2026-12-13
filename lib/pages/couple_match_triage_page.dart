@@ -22,6 +22,7 @@ import '../widgets/glass_toast.dart';
 import '../widgets/optical_surface_card.dart';
 import '../widgets/spring_pressable.dart';
 import '../widgets/surface_texture_layer.dart';
+import '../widgets/triage_deck_controls.dart';
 
 /// 默契挑图一键新建精选相册的结构化写盘结果契约。
 @immutable
@@ -84,11 +85,8 @@ class CoupleMatchTriagePage extends StatefulWidget {
 
 class _CoupleMatchTriagePageState extends State<CoupleMatchTriagePage>
     with TickerProviderStateMixin {
-  static const SpringDescription _cardSpring = SpringDescription(
-    mass: 1.0,
-    stiffness: 320.0,
-    damping: 24.0,
-  );
+  static const SpringDescription _cardSpring =
+      TriageSwipePhysics.cardReturnSpring;
 
   String? _activeSessionId;
   int _selectedTargetCount = 10;
@@ -104,6 +102,9 @@ class _CoupleMatchTriagePageState extends State<CoupleMatchTriagePage>
   bool _starringMatched = false;
   final Set<String> _hidingConflictPhotoIds = <String>{};
   final Set<String> _createdAlbumSessionIds = <String>{};
+  final List<({String sessionId, String photoId})> _voteUndoStack =
+      <({String sessionId, String photoId})>[];
+  final List<String> _revisitPhotoIds = <String>[];
 
   late final AnimationController _springBackCtrl;
   late final AnimationController _flyOutCtrl;
@@ -428,6 +429,13 @@ class _CoupleMatchTriagePageState extends State<CoupleMatchTriagePage>
   }
 
   String? _nextUnvotedPhotoId(CoTriageSession session) {
+    while (_revisitPhotoIds.isNotEmpty) {
+      final candidate = _revisitPhotoIds.first;
+      if (session.photoIds.contains(candidate) && !_isPhotoTrashed(candidate)) {
+        return candidate;
+      }
+      _revisitPhotoIds.removeAt(0);
+    }
     for (final pid in session.photoIds) {
       if (session.votes[pid]?.containsKey(_myMemberId) != true) {
         return pid;
@@ -447,7 +455,8 @@ class _CoupleMatchTriagePageState extends State<CoupleMatchTriagePage>
         continue;
       }
       if (passedCurrent &&
-          session.votes[pid]?.containsKey(_myMemberId) != true) {
+          (session.votes[pid]?.containsKey(_myMemberId) != true ||
+              _revisitPhotoIds.contains(pid))) {
         return pid;
       }
     }
@@ -455,6 +464,7 @@ class _CoupleMatchTriagePageState extends State<CoupleMatchTriagePage>
   }
 
   bool _isSessionReadyForReveal(CoTriageSession session, List<String> pair) {
+    if (_revisitPhotoIds.isNotEmpty) return false;
     if (session.isClosed) return true;
     if (pair.length < 2) {
       return _votedCountFor(session, _myMemberId) >= session.photoIds.length;
@@ -491,6 +501,8 @@ class _CoupleMatchTriagePageState extends State<CoupleMatchTriagePage>
       if (!mounted) return;
       _springBackCtrl.stop();
       _dragOffsetNotifier.value = Offset.zero;
+      _voteUndoStack.clear();
+      _revisitPhotoIds.clear();
       setState(() {
         _activeSessionId = sessionId;
         _exitingCard = null;
@@ -573,6 +585,11 @@ class _CoupleMatchTriagePageState extends State<CoupleMatchTriagePage>
         vote: vote,
         albumId: session.albumId,
       );
+      _revisitPhotoIds.remove(currentPhotoId);
+      if (_voteUndoStack.length >= 24) {
+        _voteUndoStack.removeAt(0);
+      }
+      _voteUndoStack.add((sessionId: session.sessionId, photoId: currentPhotoId));
     } on SyncSecurityViolationException {
       if (mounted) {
         GlassToast.show(
@@ -643,28 +660,74 @@ class _CoupleMatchTriagePageState extends State<CoupleMatchTriagePage>
     _springBackToCenter();
   }
 
+  Future<void> _undoLastVote(CoTriageSession session) async {
+    if (_submittingVote || _closingSession) return;
+    final int idx = _voteUndoStack.lastIndexWhere(
+      (item) => item.sessionId == session.sessionId,
+    );
+    if (idx < 0) return;
+    final item = _voteUndoStack.removeAt(idx);
+    if (!session.photoIds.contains(item.photoId) ||
+        _isPhotoTrashed(item.photoId)) {
+      return;
+    }
+    unawaited(HapticsService.instance.trigger(HapticCue.lightTap));
+    _springBackCtrl.stop();
+    _dragOffsetNotifier.value = Offset.zero;
+    setState(() {
+      _submittingVote = true;
+    });
+    try {
+      await widget.store.retractCoTriageVote(
+        sessionId: session.sessionId,
+        photoId: item.photoId,
+        albumId: session.albumId,
+      );
+      if (!mounted) return;
+      setState(() {
+        _revisitPhotoIds.remove(item.photoId);
+        _revisitPhotoIds.insert(0, item.photoId);
+        _exitingCard = null;
+      });
+    } catch (_) {
+      if (_voteUndoStack.length >= 24) {
+        _voteUndoStack.removeAt(0);
+      }
+      _voteUndoStack.add(item);
+      if (mounted) {
+        GlassToast.show(
+          context,
+          '撤回上一张失败，请重试',
+          theme: widget.theme,
+          icon: Icons.error_outline_rounded,
+        );
+      }
+    } finally {
+      if (mounted) {
+        setState(() => _submittingVote = false);
+      }
+    }
+  }
+
   void _onCardPanEnd(DragEndDetails details) {
     if (_submittingVote || _closingSession) {
       _dragOffsetNotifier.value = Offset.zero;
       return;
     }
-    final offset = _dragOffsetNotifier.value;
-    final vx = details.velocity.pixelsPerSecond.dx;
-    final vy = details.velocity.pixelsPerSecond.dy;
-
-    if (offset.dy < -68 || vy < -680) {
-      unawaited(_castVote(CoTriageVote.superLike));
-      return;
+    final TriageSwipeIntent? intent = TriageSwipePhysics.evaluateSwipeIntent(
+      offset: _dragOffsetNotifier.value,
+      velocity: details.velocity.pixelsPerSecond,
+    );
+    switch (intent) {
+      case TriageSwipeIntent.superLike:
+        unawaited(_castVote(CoTriageVote.superLike));
+      case TriageSwipeIntent.keep:
+        unawaited(_castVote(CoTriageVote.keep));
+      case TriageSwipeIntent.discard:
+        unawaited(_castVote(CoTriageVote.discard));
+      case null:
+        _springBackToCenter(velocity: details.velocity.pixelsPerSecond);
     }
-    if (offset.dx > 72 || vx > 620) {
-      unawaited(_castVote(CoTriageVote.keep));
-      return;
-    }
-    if (offset.dx < -72 || vx < -620) {
-      unawaited(_castVote(CoTriageVote.discard));
-      return;
-    }
-    _springBackToCenter(velocity: details.velocity.pixelsPerSecond);
   }
 
   Future<void> _trashAllEliminated(
@@ -1442,6 +1505,9 @@ class _CoupleMatchTriagePageState extends State<CoupleMatchTriagePage>
               theme: widget.theme,
               title: '相册还没有候选照片',
               subtitle: '先向共管相册添加几张照片，再来一起背靠背划卡挑图吧',
+              privacyBadgeLabel: _isSoloOfflineMode
+                  ? '单人离线整理 · 仅存本机'
+                  : '双人端到端加密 · 仅你们可见',
               padding: const EdgeInsets.symmetric(vertical: 16),
             )
           else ...<Widget>[
@@ -2262,6 +2328,18 @@ class _CoupleMatchTriagePageState extends State<CoupleMatchTriagePage>
       onTap: canInteract ? () => _castVote(CoTriageVote.keep) : null,
     );
 
+    final bool canUndoVote =
+        canInteract &&
+        _voteUndoStack.any((item) => item.sessionId == session.sessionId);
+    final Widget undoBtn = TriageUndoPillButton(
+      buttonKey: const Key('match_triage_undo_btn'),
+      theme: widget.theme,
+      enabled: canUndoVote,
+      label: '撤回上一张',
+      compact: compact,
+      onTap: canUndoVote ? () => unawaited(_undoLastVote(session)) : null,
+    );
+
     // 手机横屏等矮屏改为「左照片卡 + 右竖排 3 紧凑圆钮」，释放底部约 125dp 给主照片舞台。
     if (compact) {
       return Row(
@@ -2282,6 +2360,8 @@ class _CoupleMatchTriagePageState extends State<CoupleMatchTriagePage>
                     superBtn,
                     const SizedBox(height: 10),
                     discardBtn,
+                    const SizedBox(height: 10),
+                    undoBtn,
                   ],
                 ),
               ),
@@ -2297,18 +2377,27 @@ class _CoupleMatchTriagePageState extends State<CoupleMatchTriagePage>
         Expanded(child: cardStack),
         Padding(
           padding: const EdgeInsets.fromLTRB(16, 4, 16, 18),
-          child: FittedBox(
-            fit: BoxFit.scaleDown,
-            child: Row(
-              mainAxisAlignment: MainAxisAlignment.center,
-              children: <Widget>[
-                discardBtn,
-                const SizedBox(width: 18),
-                superBtn,
-                const SizedBox(width: 18),
-                keepBtn,
+          child: Column(
+            mainAxisSize: MainAxisSize.min,
+            children: <Widget>[
+              FittedBox(
+                fit: BoxFit.scaleDown,
+                child: Row(
+                  mainAxisAlignment: MainAxisAlignment.center,
+                  children: <Widget>[
+                    discardBtn,
+                    const SizedBox(width: 18),
+                    superBtn,
+                    const SizedBox(width: 18),
+                    keepBtn,
+                  ],
+                ),
+              ),
+              if (canUndoVote) ...<Widget>[
+                const SizedBox(height: 8),
+                undoBtn,
               ],
-            ),
+            ],
           ),
         ),
       ],
@@ -2537,6 +2626,23 @@ class _CoupleMatchTriagePageState extends State<CoupleMatchTriagePage>
                     ),
                   ),
                 ),
+                if (!session.isClosed &&
+                    _voteUndoStack.any(
+                      (item) => item.sessionId == session.sessionId,
+                    )) ...<Widget>[
+                  const SizedBox(height: 10),
+                  Center(
+                    child: TriageUndoPillButton(
+                      buttonKey: const Key('match_triage_undo_btn'),
+                      theme: widget.theme,
+                      enabled: !_submittingVote && !_closingSession,
+                      label: '撤回上一张',
+                      onTap: (!_submittingVote && !_closingSession)
+                          ? () => unawaited(_undoLastVote(session))
+                          : null,
+                    ),
+                  ),
+                ],
               ],
             ),
           ),
@@ -2612,6 +2718,9 @@ class _CoupleMatchTriagePageState extends State<CoupleMatchTriagePage>
                 illustration: GalleryEmptyIllustration.albumFrame,
                 title: '本轮挑图暂无可汇总照片',
                 subtitle: '当前会话不包含有效候选照片，可重选张数发起新一轮挑图',
+                privacyBadgeLabel: _isSoloOfflineMode
+                    ? '单人离线整理 · 仅存本机'
+                    : '双人端到端加密 · 仅你们可见',
               ),
               const SizedBox(height: 14),
               Semantics(
@@ -2668,13 +2777,34 @@ class _CoupleMatchTriagePageState extends State<CoupleMatchTriagePage>
                   ),
                 ),
                 const SizedBox(height: 6),
-                Text(
-                  scoreLabel,
-                  key: const Key('triage_tacitness_score'),
-                  style: ThemeTypography.displayNumeralStyle(
-                    color: widget.theme.warmGoldInk,
-                    fontSize: isTrueSolo ? 34 : 44,
-                  ),
+                Wrap(
+                  alignment: WrapAlignment.center,
+                  crossAxisAlignment: WrapCrossAlignment.center,
+                  spacing: 12,
+                  runSpacing: 8,
+                  children: <Widget>[
+                    Text(
+                      scoreLabel,
+                      key: const Key('triage_tacitness_score'),
+                      style: ThemeTypography.displayNumeralStyle(
+                        color: widget.theme.warmGoldInk,
+                        fontSize: isTrueSolo ? 34 : 44,
+                      ),
+                    ),
+                    if (!session.isClosed &&
+                        _voteUndoStack.any(
+                          (item) => item.sessionId == session.sessionId,
+                        ))
+                      TriageUndoPillButton(
+                        buttonKey: const Key('match_triage_undo_btn'),
+                        theme: widget.theme,
+                        enabled: !_submittingVote && !_closingSession,
+                        label: '撤回上一张',
+                        onTap: (!_submittingVote && !_closingSession)
+                            ? () => unawaited(_undoLastVote(session))
+                            : null,
+                      ),
+                  ],
                 ),
                 if (isTrueSolo) ...<Widget>[
                   const SizedBox(height: 4),

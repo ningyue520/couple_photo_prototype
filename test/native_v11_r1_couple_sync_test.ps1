@@ -7,7 +7,20 @@ $sources = @(
     (Join-Path $kotlinDir 'LibraryRelationalDb.kt'),
     (Join-Path $kotlinDir 'ThumbPyramidCache.kt'),
     (Join-Path $kotlinDir 'CoupleSyncChannelController.kt'),
+    (Join-Path $kotlinDir 'CoupleSyncChannelSpec.kt'),
+    (Join-Path $kotlinDir 'CoupleSyncChannelCryptoExt.kt'),
+    (Join-Path $kotlinDir 'CoupleSyncChannelSecurityExt.kt'),
+    (Join-Path $kotlinDir 'CoupleSyncChannelDbAndMediaExt.kt'),
+    (Join-Path $kotlinDir 'CoupleSyncChannelLanExt.kt'),
+    (Join-Path $kotlinDir 'CoupleSyncChannelWebDavAndEventsExt.kt'),
     (Join-Path $kotlinDir 'LanSyncServerController.kt'),
+    (Join-Path $kotlinDir 'LanSyncProtocolSpec.kt'),
+    (Join-Path $kotlinDir 'LanSyncProtocolCodec.kt'),
+    (Join-Path $kotlinDir 'LanSyncProtocolDiscovery.kt'),
+    (Join-Path $kotlinDir 'LanSyncServerSessionExt.kt'),
+    (Join-Path $kotlinDir 'LanSyncServerInboundExt.kt'),
+    (Join-Path $kotlinDir 'LanSyncServerDiscoveryExt.kt'),
+    (Join-Path $kotlinDir 'LanSyncNetworkHelpers.kt'),
     (Join-Path $kotlinDir 'WebDavSyncController.kt'),
     (Join-Path $kotlinDir 'ErrorClassifier.kt'),
     (Join-Path $kotlinDir 'StorageMaintenanceGate.kt')
@@ -2316,6 +2329,783 @@ fun main() {
                 vecFpSwapped == vecFp,
             "got emblems=${vecFp.emblemIds}, checkCode=${vecFp.checkCode}, commitment=${vecFp.commitmentHex}",
         )
+    }
+
+    // V11.8-5185 P1-1 #49: CoupleSyncChannelController EventChannel 派发断网空 lan_network_changed + getLocalLanAddress 绝不返回旧幽灵 boundHost
+    run {
+        val p11Dir = File(sandbox, "v118_p1_1_channel_lan_net").apply { mkdirs() }
+        val ctrl = CoupleSyncChannelController(Context(p11Dir))
+        try {
+            val lanCtrl = ctrl.getLanControllerForTest()
+            val simulatedIps = AtomicReference<List<String>>(listOf("192.168.10.8"))
+            val simulatedGw = AtomicReference<String?>("192.168.10.1")
+            lanCtrl.localLanIpsProvider = { simulatedIps.get() }
+            lanCtrl.defaultGatewayProvider = { simulatedGw.get() }
+            lanCtrl.networkWatchIntervalMs = 40L
+
+            val emittedEvents = Collections.synchronizedList(ArrayList<Map<*, *>>())
+            val offlineEventLatch = CountDownLatch(1)
+            val hotspotEventLatch = CountDownLatch(1)
+            ctrl.setEventSink(
+                object : EventChannel.EventSink {
+                    override fun success(event: Any?) {
+                        val map = event as? Map<*, *> ?: return
+                        if (map["type"] == "lan_network_changed") {
+                            emittedEvents.add(map)
+                            if (map["hasReachableLanIp"] == false && map["host"] == "") {
+                                offlineEventLatch.countDown()
+                            } else if (map["hasReachableLanIp"] == true && map["host"] == "192.168.43.1") {
+                                hotspotEventLatch.countDown()
+                            }
+                        }
+                    }
+                    override fun error(errorCode: String, errorMessage: String?, errorDetails: Any?) {}
+                    override fun endOfStream() {}
+                },
+                token = 101L,
+            )
+
+            val startOut = callMethod(
+                ctrl,
+                "lanStartServer",
+                mapOf(
+                    "peerId" to "peer_p1_1_ch",
+                    "localPeerId" to "peer_p1_1_ch",
+                    "preferredPort" to 0,
+                    "advertiseNsd" to false,
+                    "spaceId" to "sp_p1_1_ch",
+                ),
+            )
+            val beforeAddr = callMethod(ctrl, "getLocalLanAddress").value as? Map<*, *>
+
+            // 模拟关闭 Wi-Fi：全部非蜂窝 LAN IPv4 消失
+            simulatedIps.set(emptyList())
+            simulatedGw.set(null)
+            val gotOfflineEvent = offlineEventLatch.await(3, TimeUnit.SECONDS)
+            val offlineAddr = callMethod(ctrl, "getLocalLanAddress").value as? Map<*, *>
+
+            // 模拟切换到个人热点
+            simulatedIps.set(listOf("192.168.43.1"))
+            simulatedGw.set(null)
+            val gotHotspotEvent = hotspotEventLatch.await(3, TimeUnit.SECONDS)
+            val hotspotAddr = callMethod(ctrl, "getLocalLanAddress").value as? Map<*, *>
+
+            val offlineEvent = emittedEvents.firstOrNull { it["hasReachableLanIp"] == false }
+            val hotspotEvent = emittedEvents.lastOrNull { it["host"] == "192.168.43.1" }
+            check(
+                "V11.8-P1-1 E2E channel emits empty lan_network_changed on Wi-Fi off, returns empty host (no ghost boundHost) on getLocalLanAddress, and recovers on hotspot switch",
+                startOut.errCode == null &&
+                    beforeAddr?.get("host") == "192.168.10.8" &&
+                    beforeAddr["hasReachableLanIp"] == true &&
+                    gotOfflineEvent &&
+                    offlineEvent != null &&
+                    offlineEvent["host"] == "" &&
+                    (offlineEvent["candidateHosts"] as? List<*>)?.isEmpty() == true &&
+                    (offlineEvent["allLanIps"] as? List<*>)?.isEmpty() == true &&
+                    offlineEvent["hasReachableLanIp"] == false &&
+                    offlineAddr?.get("ok") == true &&
+                    offlineAddr["host"] == "" &&
+                    (offlineAddr["allLanIps"] as? List<*>)?.isEmpty() == true &&
+                    (offlineAddr["candidateHosts"] as? List<*>)?.isEmpty() == true &&
+                    offlineAddr["hasReachableLanIp"] == false &&
+                    gotHotspotEvent &&
+                    hotspotEvent != null &&
+                    hotspotEvent["host"] == "192.168.43.1" &&
+                    hotspotEvent["candidateHosts"] == listOf("192.168.43.1") &&
+                    hotspotEvent["hasReachableLanIp"] == true &&
+                    hotspotAddr?.get("host") == "192.168.43.1" &&
+                    hotspotAddr["hasReachableLanIp"] == true,
+                "before=$beforeAddr, offEvt=$offlineEvent, offAddr=$offlineAddr, hotspotEvt=$hotspotEvent, hotspotAddr=$hotspotAddr",
+            )
+        } finally {
+            ctrl.dispose()
+        }
+    }
+
+    // V11.8-5185 P1-3(a) #50: MethodChannel 全量 WebDAV 路由缺失凭据返回 WEBDAV_CREDENTIALS_MISSING，DNS/TLS/Timeout/5xx/401/403 精准区分
+    run {
+        val p13aDir = File(sandbox, "v118_p1_3a_channel_errors").apply { mkdirs() }
+        val ctrl = CoupleSyncChannelController(Context(p13aDir))
+        try {
+            val testMissing = callMethod(ctrl, "testWebDavConnection").value as? Map<*, *>
+            val testEnsureMissing = callMethod(
+                ctrl,
+                "testWebDavConnection",
+                mapOf("ensureDirs" to true, "memberId" to "member_a"),
+            ).value as? Map<*, *>
+            val ensureMissing = callMethod(ctrl, "webDavEnsureDirs", mapOf("memberId" to "member_a")).value as? Map<*, *>
+            val listMissing = callMethod(ctrl, "webDavListOps", mapOf("memberId" to "member_a")).value as? Map<*, *>
+            val putMissing = callMethod(
+                ctrl,
+                "webDavPutEncrypted",
+                mapOf(
+                    "memberId" to "member_a",
+                    "cursor" to "000000000000001_a",
+                    "encryptedBytes" to byteArrayOf(1, 2, 3),
+                ),
+            ).value as? Map<*, *>
+            val getMissing = callMethod(
+                ctrl,
+                "webDavGetEncrypted",
+                mapOf("memberId" to "member_a", "cursor" to "000000000000001_a"),
+            ).value as? Map<*, *>
+            val delMissing = callMethod(
+                ctrl,
+                "webDavDelete",
+                mapOf("memberId" to "member_a", "cursor" to "000000000000001_a"),
+            ).value as? Map<*, *>
+
+            val missingAllOk = listOf(testMissing, testEnsureMissing, ensureMissing, listMissing, putMissing, getMissing, delMissing)
+                .all { m ->
+                    m != null &&
+                        m["ok"] == false &&
+                        (m["statusCode"] as? Number)?.toInt() == 0 &&
+                        m["errorMessage"] == "WebDAV not configured" &&
+                        m["errorCode"] == WebDavSyncSpec.ERROR_CODE_CREDENTIALS_MISSING
+                }
+
+            // 保存有效配置后，验证 DNS / TLS / Timeout / 503 / 401 / 403 均不误标为 WEBDAV_CREDENTIALS_MISSING
+            callMethod(
+                ctrl,
+                "saveWebDavConfig",
+                mapOf(
+                    "endpointUrl" to "https://dav.example.com/dav/",
+                    "rootFolder" to "WithYouSync",
+                    "username" to "alice_err",
+                    "password" to "SecretPass#99",
+                ),
+            )
+            val davCtrl = ctrl.getWebDavControllerForTest()
+            fun runWithFakeExecutor(
+                exec: (WebDavSyncController.RequestExecutionSnapshot) -> WebDavSyncController.WebDavOperationResult<ByteArray>,
+            ): Map<*, *>? {
+                davCtrl.requestExecutorForTest = exec
+                return callMethod(ctrl, "testWebDavConnection").value as? Map<*, *>
+            }
+            val dnsMap = runWithFakeExecutor { throw java.net.UnknownHostException("no-such-host.invalid") }
+            val tlsMap = runWithFakeExecutor { throw javax.net.ssl.SSLHandshakeException("untrusted cert") }
+            val timeoutMap = runWithFakeExecutor { throw java.net.SocketTimeoutException("connect timed out") }
+            val s503Map = runWithFakeExecutor { WebDavSyncController.WebDavOperationResult(ok = false, statusCode = 503, errorMessage = "HTTP 503") }
+            val s401Map = runWithFakeExecutor { WebDavSyncController.WebDavOperationResult(ok = false, statusCode = 401, errorMessage = "HTTP 401") }
+            val s403Map = runWithFakeExecutor { WebDavSyncController.WebDavOperationResult(ok = false, statusCode = 403, errorMessage = "HTTP 403") }
+
+            check(
+                "V11.8-P1-3(a) E2E WebDAV channel reports WEBDAV_CREDENTIALS_MISSING only when unconfigured and preserves distinct DNS/TLS/timeout/5xx/401/403 codes",
+                missingAllOk &&
+                    dnsMap?.get("errorCode") == WebDavSyncSpec.ERROR_CODE_DNS &&
+                    tlsMap?.get("errorCode") == WebDavSyncSpec.ERROR_CODE_TLS &&
+                    timeoutMap?.get("errorCode") == WebDavSyncSpec.ERROR_CODE_TIMEOUT &&
+                    s503Map?.get("errorCode") == "http_503" &&
+                    s401Map?.get("errorCode") == "http_401" &&
+                    s403Map?.get("errorCode") == "http_403",
+                "missingAllOk=$missingAllOk, dns=$dnsMap, tls=$tlsMap, timeout=$timeoutMap, 503=$s503Map, 401=$s401Map, 403=$s403Map",
+            )
+        } finally {
+            ctrl.dispose()
+        }
+    }
+
+    // V11.8-5185 P1-3(b) #51: MethodChannel probeWebDavCredentials & testWebDavConnection(probeOnly=true) 原子先验后存零污染旧凭据
+    run {
+        val p13bDir = File(sandbox, "v118_p1_3b_channel_probe").apply { mkdirs() }
+        val ctx = Context(p13bDir)
+        val ctrl = CoupleSyncChannelController(ctx)
+        try {
+            val saveOld = callMethod(
+                ctrl,
+                "saveWebDavConfig",
+                mapOf(
+                    "endpointUrl" to "https://old-dav.example.com/dav/",
+                    "rootFolder" to "OldRoot",
+                    "username" to "old_user",
+                    "password" to "OldSecret@1",
+                ),
+            )
+            val prefsBefore = HashMap(ctx.getSharedPreferences("withyou_webdav_secure_prefs", 0).getAll())
+
+            val seen = Collections.synchronizedList(ArrayList<WebDavSyncController.RequestExecutionSnapshot>())
+            val davCtrl = ctrl.getWebDavControllerForTest()
+            davCtrl.requestExecutorForTest = { snap ->
+                seen.add(snap)
+                if (snap.password == "WrongSecret@0") {
+                    WebDavSyncController.WebDavOperationResult(ok = false, statusCode = 401, errorMessage = "HTTP 401")
+                } else {
+                    WebDavSyncController.WebDavOperationResult(ok = true, statusCode = 207, data = ByteArray(0), sentBytes = 96L, receivedBytes = 48L)
+                }
+            }
+
+            // 方式 A：testWebDavConnection(probeOnly=true, ...)
+            val probeViaTestOk = callMethod(
+                ctrl,
+                "testWebDavConnection",
+                mapOf(
+                    "probeOnly" to true,
+                    "endpointUrl" to "https://new-dav.example.com/dav/",
+                    "username" to "new_user",
+                    "password" to "NewSecret@2",
+                    "remoteBasePath" to "NewRoot",
+                ),
+            ).value as? Map<*, *>
+
+            // 方式 B：probeWebDavCredentials(...) 测 401 失败与明文 HTTP 拒绝
+            val probeViaMethod401 = callMethod(
+                ctrl,
+                "probeWebDavCredentials",
+                mapOf(
+                    "endpointUrl" to "https://new-dav.example.com/dav/",
+                    "username" to "new_user",
+                    "password" to "WrongSecret@0",
+                    "remoteBasePath" to "NewRoot",
+                ),
+            ).value as? Map<*, *>
+            val probeHttpBlocked = callMethod(
+                ctrl,
+                "probeWebDavCredentials",
+                mapOf(
+                    "endpointUrl" to "http://plain.example.com/dav/",
+                    "username" to "new_user",
+                    "password" to "NewSecret@2",
+                ),
+            ).value as? Map<*, *>
+
+            val prefsAfterProbes = HashMap(ctx.getSharedPreferences("withyou_webdav_secure_prefs", 0).getAll())
+
+            // 无参 testWebDavConnection 必须仍使用旧凭据（模拟用户在重授权期间点取消/遮罩/超时未调用 saveWebDavConfig）
+            val persistedStillOld = callMethod(ctrl, "testWebDavConnection").value as? Map<*, *>
+            val snapBeforeCommit = seen.lastOrNull()
+
+            // 仅当 Dart 确认未取消后原子提交 saveWebDavConfig（兼容 remoteBasePath）才切到新凭据
+            val saveNew = callMethod(
+                ctrl,
+                "saveWebDavConfig",
+                mapOf(
+                    "endpointUrl" to "https://new-dav.example.com/dav/",
+                    "remoteBasePath" to "NewRoot",
+                    "username" to "new_user",
+                    "password" to "NewSecret@2",
+                ),
+            )
+            val persistedNowNew = callMethod(ctrl, "testWebDavConnection").value as? Map<*, *>
+            val snapAfterCommit = seen.lastOrNull()
+
+            check(
+                "V11.8-P1-3(b) E2E testWebDavConnection(probeOnly=true) and probeWebDavCredentials never overwrite persisted credentials until explicit saveWebDavConfig",
+                saveOld.errCode == null &&
+                    probeViaTestOk?.get("ok") == true &&
+                    probeViaTestOk["probeOnly"] == true &&
+                    (probeViaTestOk["statusCode"] as? Number)?.toInt() == 207 &&
+                    probeViaTestOk["errorCode"] == null &&
+                    probeViaMethod401?.get("ok") == false &&
+                    probeViaMethod401["probeOnly"] == true &&
+                    (probeViaMethod401["statusCode"] as? Number)?.toInt() == 401 &&
+                    probeViaMethod401["errorCode"] == "http_401" &&
+                    probeHttpBlocked?.get("ok") == false &&
+                    probeHttpBlocked["errorCode"] == WebDavSyncSpec.ERROR_CODE_INVALID_ENDPOINT &&
+                    prefsBefore == prefsAfterProbes &&
+                    persistedStillOld?.get("ok") == true &&
+                    snapBeforeCommit?.username == "old_user" &&
+                    snapBeforeCommit.password == "OldSecret@1" &&
+                    snapBeforeCommit.targetUrl == "https://old-dav.example.com/dav/" &&
+                    saveNew.errCode == null &&
+                    persistedNowNew?.get("ok") == true &&
+                    snapAfterCommit?.username == "new_user" &&
+                    snapAfterCommit.password == "NewSecret@2" &&
+                    snapAfterCommit.targetUrl == "https://new-dav.example.com/dav/",
+                "probeOk=$probeViaTestOk, probe401=$probeViaMethod401, httpBlocked=$probeHttpBlocked, prefsUnchanged=${prefsBefore == prefsAfterProbes}, beforeCommit=$snapBeforeCommit, afterCommit=$snapAfterCommit",
+            )
+        } finally {
+            ctrl.dispose()
+        }
+    }
+
+    // V11.8-5187 P1-3 #52: 固定“网络变化 -> 热更新(lanStartServer) -> 轮询(pollLocalNetworkChangeNow)”顺序，全覆盖断网、恢复、直切热点
+    run {
+        val p13HotDir = File(sandbox, "v118_p1_3_hot_start_order").apply { mkdirs() }
+        val ctrl = CoupleSyncChannelController(Context(p13HotDir))
+        try {
+            val lanCtrl = ctrl.getLanControllerForTest()
+            val simulatedIps = AtomicReference<List<String>>(listOf("192.168.10.8"))
+            val simulatedGw = AtomicReference<String?>("192.168.10.1")
+            lanCtrl.localLanIpsProvider = { simulatedIps.get() }
+            lanCtrl.defaultGatewayProvider = { simulatedGw.get() }
+            // 冻结后台周期轮询，确保严格按“网络变化 -> 热更新 -> 显式轮询”的确定性顺序验证
+            lanCtrl.networkWatchIntervalMs = 60000L
+
+            val emittedEvents = Collections.synchronizedList(ArrayList<Map<*, *>>())
+            ctrl.setEventSink(
+                object : EventChannel.EventSink {
+                    override fun success(event: Any?) {
+                        val map = event as? Map<*, *> ?: return
+                        if (map["type"] == "lan_network_changed") {
+                            emittedEvents.add(map)
+                        }
+                    }
+                    override fun error(errorCode: String, errorMessage: String?, errorDetails: Any?) {}
+                    override fun endOfStream() {}
+                },
+                token = 5201L,
+            )
+
+            val hotStartArgs = mapOf(
+                "peerId" to "peer_p1_3_hot",
+                "localPeerId" to "peer_p1_3_hot",
+                "preferredPort" to 0,
+                "advertiseNsd" to false,
+                "spaceId" to "sp_p1_3_hot",
+            )
+            val initStart = callMethod(ctrl, "lanStartServer", hotStartArgs)
+            val initAddr = callMethod(ctrl, "getLocalLanAddress").value as? Map<*, *>
+            val eventsAfterInit = emittedEvents.size
+
+            // 1) 断网 -> 热更新 -> 轮询
+            simulatedIps.set(emptyList())
+            simulatedGw.set(null)
+            val hotOffline = callMethod(ctrl, "lanStartServer", hotStartArgs)
+            val pollOffline = lanCtrl.pollLocalNetworkChangeNow()
+            val pollOfflineRepeat = lanCtrl.pollLocalNetworkChangeNow()
+            val countAfterOffline = emittedEvents.size
+            val evtOffline = emittedEvents.lastOrNull()
+            val addrAfterOffline = callMethod(ctrl, "getLocalLanAddress").value as? Map<*, *>
+
+            // 2) 恢复 Wi-Fi -> 热更新 -> 轮询
+            simulatedIps.set(listOf("192.168.10.9"))
+            simulatedGw.set("192.168.10.1")
+            val hotRestore = callMethod(ctrl, "lanStartServer", hotStartArgs)
+            val pollRestore = lanCtrl.pollLocalNetworkChangeNow()
+            val pollRestoreRepeat = lanCtrl.pollLocalNetworkChangeNow()
+            val countAfterRestore = emittedEvents.size
+            val evtRestore = emittedEvents.lastOrNull()
+            val addrAfterRestore = callMethod(ctrl, "getLocalLanAddress").value as? Map<*, *>
+
+            // 3) 直切个人热点 -> 热更新 -> 轮询
+            simulatedIps.set(listOf("192.168.43.1"))
+            simulatedGw.set(null)
+            val hotHotspot = callMethod(ctrl, "lanStartServer", hotStartArgs)
+            val pollHotspot = lanCtrl.pollLocalNetworkChangeNow()
+            val pollHotspotRepeat = lanCtrl.pollLocalNetworkChangeNow()
+            val countAfterHotspot = emittedEvents.size
+            val evtHotspot = emittedEvents.lastOrNull()
+            val addrAfterHotspot = callMethod(ctrl, "getLocalLanAddress").value as? Map<*, *>
+
+            // 4) 无网络变化时热更新 + 轮询不得误发多余事件
+            val hotNoChange = callMethod(ctrl, "lanStartServer", hotStartArgs)
+            val pollNoChange = lanCtrl.pollLocalNetworkChangeNow()
+            val countAfterNoChange = emittedEvents.size
+
+            check(
+                "V11.8-P1-3 E2E hot startServer never consumes pending LAN network change across offline, restore, and direct hotspot switch",
+                initStart.errCode == null &&
+                    initAddr?.get("host") == "192.168.10.8" &&
+                    eventsAfterInit == 0 &&
+                    hotOffline.errCode == null &&
+                    (pollOffline || countAfterOffline == 1) &&
+                    countAfterOffline == 1 &&
+                    !pollOfflineRepeat &&
+                    evtOffline?.get("host") == "" &&
+                    evtOffline["hasReachableLanIp"] == false &&
+                    (evtOffline["candidateHosts"] as? List<*>)?.isEmpty() == true &&
+                    addrAfterOffline?.get("host") == "" &&
+                    addrAfterOffline["hasReachableLanIp"] == false &&
+                    hotRestore.errCode == null &&
+                    (pollRestore || countAfterRestore == 2) &&
+                    countAfterRestore == 2 &&
+                    !pollRestoreRepeat &&
+                    evtRestore?.get("host") == "192.168.10.9" &&
+                    evtRestore["gateway"] == "192.168.10.1" &&
+                    evtRestore["hasReachableLanIp"] == true &&
+                    evtRestore["candidateHosts"] == listOf("192.168.10.9") &&
+                    addrAfterRestore?.get("host") == "192.168.10.9" &&
+                    hotHotspot.errCode == null &&
+                    (pollHotspot || countAfterHotspot == 3) &&
+                    countAfterHotspot == 3 &&
+                    !pollHotspotRepeat &&
+                    evtHotspot?.get("host") == "192.168.43.1" &&
+                    evtHotspot["gateway"] == "" &&
+                    evtHotspot["hasReachableLanIp"] == true &&
+                    evtHotspot["candidateHosts"] == listOf("192.168.43.1") &&
+                    addrAfterHotspot?.get("host") == "192.168.43.1" &&
+                    hotNoChange.errCode == null &&
+                    !pollNoChange &&
+                    countAfterNoChange == 3,
+                "events=$emittedEvents, counts=[$eventsAfterInit,$countAfterOffline,$countAfterRestore,$countAfterHotspot,$countAfterNoChange], polls=[$pollOffline,$pollRestore,$pollHotspot,$pollNoChange], addrs=[$addrAfterOffline,$addrAfterRestore,$addrAfterHotspot]",
+            )
+        } finally {
+            ctrl.dispose()
+        }
+    }
+
+    // V11.8-5187 P1-2 #53: MethodChannel saveWebDavConfig 单调代际保护、并发交错防覆写、作废/清空推进水位与旧调用兼容
+    run {
+        val p12Dir = File(sandbox, "v118_p1_2_channel_commit_guard").apply { mkdirs() }
+        val ctx = Context(p12Dir)
+        val ctrl = CoupleSyncChannelController(ctx)
+        try {
+            // 1) getCapabilities 在 solo 态宣告 webDavCommitGenerationGuard=true 且不唤醒 LAN
+            val caps = callMethod(ctrl, "getCapabilities").value as? Map<*, *>
+            val lanInitField = CoupleSyncChannelController::class.java.getDeclaredField("lanInitialized")
+            lanInitField.isAccessible = true
+            val lanWokenOnCaps = (lanInitField.get(ctrl) as java.util.concurrent.atomic.AtomicBoolean).get()
+
+            // 2) 不传 commitGeneration 的旧调用 100% 向后兼容
+            val legacySave = callMethod(
+                ctrl,
+                "saveWebDavConfig",
+                mapOf(
+                    "endpointUrl" to "https://legacy-dav.example.com/dav/",
+                    "rootFolder" to "LegacyRoot",
+                    "username" to "legacy_user",
+                    "password" to "LegacyPwd@0",
+                ),
+            )
+            val legacyMap = legacySave.value as? Map<*, *>
+
+            val seen = Collections.synchronizedList(ArrayList<WebDavSyncController.RequestExecutionSnapshot>())
+            val davCtrl = ctrl.getWebDavControllerForTest()
+            davCtrl.requestExecutorForTest = { snap ->
+                seen.add(snap)
+                WebDavSyncController.WebDavOperationResult(
+                    ok = true,
+                    statusCode = 207,
+                    data = ByteArray(0),
+                    sentBytes = 64L,
+                    receivedBytes = 32L,
+                )
+            }
+
+            // 3) 模拟交错提交：旧提交(gen=2) 与新提交(gen=3) 都先经过 probeOnly=true, ensureDirs=true 验证
+            val probeStale = callMethod(
+                ctrl,
+                "testWebDavConnection",
+                mapOf(
+                    "probeOnly" to true,
+                    "ensureDirs" to true,
+                    "memberId" to "member_a",
+                    "endpointUrl" to "https://stale-dav.example.com/dav/",
+                    "remoteBasePath" to "StaleRoot",
+                    "username" to "stale_fail_user",
+                    "password" to "StalePwd@2",
+                ),
+            ).value as? Map<*, *>
+            val probeFresh = callMethod(
+                ctrl,
+                "testWebDavConnection",
+                mapOf(
+                    "probeOnly" to true,
+                    "ensureDirs" to true,
+                    "memberId" to "member_a",
+                    "endpointUrl" to "https://fresh-dav.example.com/dav/",
+                    "remoteBasePath" to "FreshRoot",
+                    "username" to "alice_fresh_2",
+                    "password" to "FreshPwd@3",
+                ),
+            ).value as? Map<*, *>
+
+            // 新提交 gen=3 先落盘成功
+            val saveFresh = callMethod(
+                ctrl,
+                "saveWebDavConfig",
+                mapOf(
+                    "endpointUrl" to "https://fresh-dav.example.com/dav/",
+                    "remoteBasePath" to "FreshRoot",
+                    "username" to "alice_fresh_2",
+                    "password" to "FreshPwd@3",
+                    "commitGeneration" to 3,
+                ),
+            ).value as? Map<*, *>
+            val prefsAfterFresh = HashMap(ctx.getSharedPreferences("withyou_webdav_secure_prefs", 0).getAll())
+
+            // 滞后的旧提交 gen=2 晚到 -> 必须安全拒绝且绝不覆写新凭据
+            val lateStaleSave = callMethod(
+                ctrl,
+                "saveWebDavConfig",
+                mapOf(
+                    "endpointUrl" to "https://stale-dav.example.com/dav/",
+                    "remoteBasePath" to "StaleRoot",
+                    "username" to "stale_fail_user",
+                    "password" to "StalePwd@2",
+                    "commitGeneration" to 2,
+                ),
+            ).value as? Map<*, *>
+            val duplicateGenSave = callMethod(
+                ctrl,
+                "saveWebDavConfig",
+                mapOf(
+                    "endpointUrl" to "https://stale-dav.example.com/dav/",
+                    "remoteBasePath" to "StaleRoot",
+                    "username" to "dup_user",
+                    "password" to "DupPwd@3",
+                    "commitGeneration" to 3,
+                ),
+            ).value as? Map<*, *>
+            val zeroGenSave = callMethod(
+                ctrl,
+                "saveWebDavConfig",
+                mapOf(
+                    "endpointUrl" to "https://stale-dav.example.com/dav/",
+                    "remoteBasePath" to "StaleRoot",
+                    "username" to "zero_user",
+                    "password" to "ZeroPwd@0",
+                    "commitGeneration" to 0,
+                ),
+            ).value as? Map<*, *>
+            val prefsAfterStaleRejected = HashMap(ctx.getSharedPreferences("withyou_webdav_secure_prefs", 0).getAll())
+
+            callMethod(ctrl, "testWebDavConnection")
+            val activeAfterStale = seen.lastOrNull()
+
+            // 4) invalidateWebDavCommitGeneration 推进水位至 4（不改当前凭据），拦截晚到 saveEpoch=4，放行 gen=5
+            val invalidated = callMethod(
+                ctrl,
+                "invalidateWebDavCommitGeneration",
+                mapOf("commitGeneration" to 4),
+            ).value as? Map<*, *>
+            val rejectedGen4 = callMethod(
+                ctrl,
+                "saveWebDavConfig",
+                mapOf(
+                    "endpointUrl" to "https://stale-dav.example.com/dav/",
+                    "username" to "cancelled_gen4",
+                    "password" to "CancelledPwd@4",
+                    "saveEpoch" to 4,
+                ),
+            ).value as? Map<*, *>
+            val prefsAfterGen4Rejected = HashMap(ctx.getSharedPreferences("withyou_webdav_secure_prefs", 0).getAll())
+
+            val acceptedGen5 = callMethod(
+                ctrl,
+                "saveWebDavConfig",
+                mapOf(
+                    "endpointUrl" to "https://gen5-dav.example.com/dav/",
+                    "username" to "alice_gen5",
+                    "password" to "Gen5Pwd@5",
+                    "commitGeneration" to 5,
+                ),
+            ).value as? Map<*, *>
+
+            // 5) 明文 HTTP 依然强拒且不推进水位线
+            val httpRejected = callMethod(
+                ctrl,
+                "saveWebDavConfig",
+                mapOf(
+                    "endpointUrl" to "http://plain-dav.example.com/dav/",
+                    "username" to "http_user",
+                    "password" to "HttpPwd@6",
+                    "commitGeneration" to 6,
+                ),
+            )
+
+            // 6) clearWebDavConfig(commitGeneration=6) 清空凭据并推进水位线，晚到 gen=6 不可复活凭据
+            val clearedGen6 = callMethod(
+                ctrl,
+                "clearWebDavConfig",
+                mapOf("commitGeneration" to 6),
+            ).value as? Map<*, *>
+            val reviveGen6 = callMethod(
+                ctrl,
+                "saveWebDavConfig",
+                mapOf(
+                    "endpointUrl" to "https://revive-dav.example.com/dav/",
+                    "username" to "revive_user",
+                    "password" to "RevivePwd@6",
+                    "commitGeneration" to 6,
+                ),
+            ).value as? Map<*, *>
+            val afterClearTest = callMethod(ctrl, "testWebDavConnection").value as? Map<*, *>
+
+            // 7) 多线程并发交错提交 gen=10..25，最终落盘凭据必须严格对应最高代际 gen=25
+            val concurrentGens = listOf(18, 12, 25, 10, 21, 14, 24, 11, 19, 16, 22, 13, 20, 15, 23, 17)
+            val startGate = CountDownLatch(1)
+            val doneLatch = CountDownLatch(concurrentGens.size)
+            val acceptedMaxGen = java.util.concurrent.atomic.AtomicLong(0L)
+            val pool = java.util.concurrent.Executors.newFixedThreadPool(6)
+            try {
+                for (gen in concurrentGens) {
+                    pool.execute {
+                        try {
+                            startGate.await(5, TimeUnit.SECONDS)
+                            val out = callMethod(
+                                ctrl,
+                                "saveWebDavConfig",
+                                mapOf(
+                                    "endpointUrl" to "https://dav-gen$gen.example.com/dav/",
+                                    "username" to "concurrent_$gen",
+                                    "password" to "ConcurrentPwd@$gen",
+                                    "commitGeneration" to gen,
+                                ),
+                            ).value as? Map<*, *>
+                            if (out?.get("ok") == true) {
+                                acceptedMaxGen.accumulateAndGet(gen.toLong()) { a, b -> maxOf(a, b) }
+                            }
+                        } finally {
+                            doneLatch.countDown()
+                        }
+                    }
+                }
+                startGate.countDown()
+                doneLatch.await(15, TimeUnit.SECONDS)
+            } finally {
+                pool.shutdownNow()
+            }
+            callMethod(ctrl, "testWebDavConnection")
+            val finalConcurrentSnap = seen.lastOrNull()
+            val expectedMaxUser = "concurrent_${acceptedMaxGen.get()}"
+
+            check(
+                "V11.8-P1-2 E2E saveWebDavConfig commitGeneration guard blocks stale/concurrent overwrites, keeps legacy calls compatible, and enforces HTTPS",
+                caps?.get("webDavCommitGenerationGuard") == true &&
+                    !lanWokenOnCaps &&
+                    legacySave.errCode == null &&
+                    legacyMap?.get("ok") == true &&
+                    legacyMap["staleCommit"] == false &&
+                    probeStale?.get("ok") == true &&
+                    probeFresh?.get("ok") == true &&
+                    saveFresh?.get("ok") == true &&
+                    saveFresh["staleCommit"] == false &&
+                    (saveFresh["committedGeneration"] as? Number)?.toLong() == 3L &&
+                    lateStaleSave?.get("ok") == false &&
+                    lateStaleSave["staleCommit"] == true &&
+                    lateStaleSave["errorCode"] == WebDavSyncSpec.ERROR_CODE_STALE_COMMIT &&
+                    (lateStaleSave["commitGeneration"] as? Number)?.toLong() == 2L &&
+                    (lateStaleSave["committedGeneration"] as? Number)?.toLong() == 3L &&
+                    duplicateGenSave?.get("ok") == false &&
+                    duplicateGenSave["staleCommit"] == true &&
+                    zeroGenSave?.get("ok") == false &&
+                    zeroGenSave["staleCommit"] == true &&
+                    prefsAfterFresh == prefsAfterStaleRejected &&
+                    activeAfterStale?.username == "alice_fresh_2" &&
+                    activeAfterStale.password == "FreshPwd@3" &&
+                    invalidated?.get("ok") == true &&
+                    (invalidated["committedGeneration"] as? Number)?.toLong() == 4L &&
+                    rejectedGen4?.get("ok") == false &&
+                    rejectedGen4["staleCommit"] == true &&
+                    prefsAfterFresh == prefsAfterGen4Rejected &&
+                    acceptedGen5?.get("ok") == true &&
+                    (acceptedGen5["committedGeneration"] as? Number)?.toLong() == 5L &&
+                    httpRejected.errCode != null &&
+                    clearedGen6?.get("ok") == true &&
+                    (clearedGen6["committedGeneration"] as? Number)?.toLong() == 6L &&
+                    reviveGen6?.get("ok") == false &&
+                    reviveGen6["staleCommit"] == true &&
+                    afterClearTest?.get("ok") == false &&
+                    afterClearTest["errorCode"] == WebDavSyncSpec.ERROR_CODE_CREDENTIALS_MISSING &&
+                    acceptedMaxGen.get() == 25L &&
+                    finalConcurrentSnap?.username == expectedMaxUser &&
+                    finalConcurrentSnap.password == "ConcurrentPwd@25",
+                "legacy=$legacyMap, saveFresh=$saveFresh, lateStale=$lateStaleSave, dup=$duplicateGenSave, zero=$zeroGenSave, active=$activeAfterStale, inv=$invalidated, rej4=$rejectedGen4, acc5=$acceptedGen5, http=$httpRejected, clr6=$clearedGen6, rev6=$reviveGen6, afterClr=$afterClearTest, finalSnap=$finalConcurrentSnap",
+            )
+        } finally {
+            ctrl.dispose()
+        }
+    }
+
+    // V11.8-5187 P1-1 #54: 独立持久化撤权围栏（绕开存储冻结门控同步落盘、跨冷启保持、支持精准过滤与 clearAllForRestore 清空）
+    run {
+        val p11RevDir = File(sandbox, "v118_p1_1_revocation_marker").apply { mkdirs() }
+        val ctx = Context(p11RevDir)
+        // 即使 sharedStorageGuard 处于冻结抛异常状态，独立撤权围栏依然必须同步落盘与读取
+        val frozenGuard: ((() -> Any?) -> Any?) = {
+            throw IllegalStateException("storage frozen for restore")
+        }
+        val ctrl1 = CoupleSyncChannelController(ctx, sharedStorageGuard = frozenGuard)
+        try {
+            val caps = callMethod(ctrl1, "getCapabilities").value as? Map<*, *>
+            val save1 = callMethod(
+                ctrl1,
+                "saveDeviceRevocationMarker",
+                mapOf(
+                    "spaceId" to "sp_rev_1",
+                    "deviceId" to "dev_rev_a",
+                    "reason" to "DEVICE_REVOKED",
+                    "revokedAtMs" to 1776235000001L,
+                ),
+            ).value as? Map<*, *>
+            val save2 = callMethod(
+                ctrl1,
+                "saveDeviceRevocationMarker",
+                mapOf(
+                    "spaceId" to "sp_rev_2",
+                    "deviceId" to "dev_rev_a",
+                    "reason" to "PARTNER_KICKED",
+                    "revokedAtMs" to 1776235000009L,
+                ),
+            ).value as? Map<*, *>
+            val vaultBlocked = callMethod(
+                ctrl1,
+                "saveDeviceRevocationMarker",
+                mapOf(
+                    "spaceId" to "vault_sp",
+                    "deviceId" to "dev_rev_a",
+                ),
+            )
+            // 模拟强停后冷启全新控制器，读取同一持久化目录
+            ctrl1.dispose()
+
+            val ctrl2 = CoupleSyncChannelController(ctx, sharedStorageGuard = frozenGuard)
+            try {
+                val loadExact = callMethod(
+                    ctrl2,
+                    "loadDeviceRevocationMarker",
+                    mapOf("spaceId" to "sp_rev_1", "deviceId" to "dev_rev_a"),
+                ).value as? Map<*, *>
+                val loadOtherDev = callMethod(
+                    ctrl2,
+                    "loadDeviceRevocationMarker",
+                    mapOf("spaceId" to "sp_rev_1", "deviceId" to "dev_other"),
+                ).value as? Map<*, *>
+                val loadByDevice = callMethod(
+                    ctrl2,
+                    "loadDeviceRevocationMarker",
+                    mapOf("deviceId" to "dev_rev_a"),
+                ).value as? Map<*, *>
+
+                val clearOne = callMethod(
+                    ctrl2,
+                    "clearDeviceRevocationMarker",
+                    mapOf("spaceId" to "sp_rev_1", "deviceId" to "dev_rev_a"),
+                ).value as? Map<*, *>
+                val afterClearOne = callMethod(
+                    ctrl2,
+                    "loadDeviceRevocationMarker",
+                    mapOf("spaceId" to "sp_rev_1", "deviceId" to "dev_rev_a"),
+                ).value as? Map<*, *>
+                val sp2StillRevoked = callMethod(
+                    ctrl2,
+                    "loadDeviceRevocationMarker",
+                    mapOf("spaceId" to "sp_rev_2", "deviceId" to "dev_rev_a"),
+                ).value as? Map<*, *>
+
+                callMethod(ctrl2, "clearAllForRestore", mapOf("clearCredentials" to true))
+                val afterRestoreAll = callMethod(ctrl2, "loadDeviceRevocationMarker").value as? Map<*, *>
+
+                val byDeviceSpaces = (loadByDevice?.get("revokedSpaceIds") as? List<*>)?.toSet().orEmpty()
+                check(
+                    "V11.8-P1-1 E2E device revocation marker persists bypass-frozen synchronously across cold restart and clears cleanly",
+                    caps?.get("deviceRevocationMarker") == true &&
+                        save1?.get("ok") == true &&
+                        save2?.get("ok") == true &&
+                        vaultBlocked.errCode == "SECURITY_BLOCKED" &&
+                        loadExact?.get("ok") == true &&
+                        loadExact["revoked"] == true &&
+                        loadExact["reason"] == "DEVICE_REVOKED" &&
+                        loadExact["revokedSpaceIds"] == listOf("sp_rev_1") &&
+                        loadOtherDev?.get("revoked") == false &&
+                        loadByDevice?.get("revoked") == true &&
+                        byDeviceSpaces == setOf("sp_rev_1", "sp_rev_2") &&
+                        loadByDevice["reason"] == "PARTNER_KICKED" &&
+                        clearOne?.get("ok") == true &&
+                        (clearOne["clearedCount"] as? Number)?.toInt() == 1 &&
+                        afterClearOne?.get("revoked") == false &&
+                        sp2StillRevoked?.get("revoked") == true &&
+                        afterRestoreAll?.get("revoked") == false &&
+                        (afterRestoreAll["revokedSpaceIds"] as? List<*>)?.isEmpty() == true,
+                    "save1=$save1, loadExact=$loadExact, loadOther=$loadOtherDev, loadByDev=$loadByDevice, clearOne=$clearOne, afterClearOne=$afterClearOne, sp2=$sp2StillRevoked, afterRestore=$afterRestoreAll, vault=$vaultBlocked",
+                )
+            } finally {
+                ctrl2.dispose()
+            }
+        } finally {
+            ctrl1.dispose()
+        }
     }
 
     println("ALL $passed V11.8 ROUND-1/2/3 COUPLE SYNC NATIVE TESTS PASSED")

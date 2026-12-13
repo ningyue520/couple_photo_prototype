@@ -1,3 +1,4 @@
+import 'dart:async';
 import 'dart:io';
 
 import 'package:couple_photo_prototype/models/album_model.dart';
@@ -382,6 +383,10 @@ void main() {
           themeId: GalleryThemeId.warmPaper,
         );
 
+        final exportEvents = <CollageExportEvent>[];
+        Completer<CollageExportEvent> exportDoneCompleter =
+            Completer<CollageExportEvent>();
+
         await tester.pumpWidget(
           _wrapViewport(
             size: tabletLandscape,
@@ -389,6 +394,14 @@ void main() {
               theme: theme,
               libraryStore: f.lib,
               initialEntries: f.entries.take(2).toList(),
+              onExportEvent: (event) {
+                exportEvents.add(event);
+                if ((event.phase == 'gallery_saved' ||
+                        event.phase == 'failed') &&
+                    !exportDoneCompleter.isCompleted) {
+                  exportDoneCompleter.complete(event);
+                }
+              },
             ),
           ),
         );
@@ -542,13 +555,39 @@ void main() {
           findsNothing,
           reason: '点击导出保存前应立刻自动隐藏选框，保证成片与预览 0 遮挡',
         );
-        for (var i = 0; i < 10; i++) {
-          if (mediaCalls.any((c) => c.method == 'saveFileToGallery')) break;
-          await tester.pump(const Duration(milliseconds: 50));
+        final deadline = DateTime.now().add(const Duration(seconds: 10));
+        while (!exportDoneCompleter.isCompleted &&
+            DateTime.now().isBefore(deadline)) {
+          await tester.pump(const Duration(milliseconds: 30));
           await tester.runAsync(
-            () => Future<void>.delayed(const Duration(milliseconds: 40)),
+            () => Future<void>.delayed(const Duration(milliseconds: 30)),
           );
         }
+        expect(
+          exportDoneCompleter.isCompleted,
+          isTrue,
+          reason:
+              '导出应在有界时间内到达完成事件，已观测阶段: ${exportEvents.map((e) => e.phase).toList()}',
+        );
+        final terminalEvent = await exportDoneCompleter.future;
+        expect(terminalEvent.phase, equals('gallery_saved'));
+        expect(terminalEvent.ok, isTrue);
+        expect(
+          exportEvents.map((e) => e.phase),
+          containsAllInOrder(<String>[
+            'started',
+            'frame_settled',
+            'png_captured',
+            'temp_file_written',
+            'gallery_saved',
+          ]),
+        );
+        final pngEvent = exportEvents.firstWhere(
+          (e) => e.phase == 'png_captured',
+        );
+        expect(pngEvent.width, greaterThan(0));
+        expect(pngEvent.height, greaterThan(0));
+        expect(pngEvent.fileSizeBytes, greaterThan(0));
         await _pumpFrames(tester, 200);
         expect(mediaCalls.any((c) => c.method == 'saveFileToGallery'), isTrue);
 

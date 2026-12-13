@@ -953,34 +953,35 @@ void main() {
           find.byKey(const Key('sync_main_lan_status_strip')),
           findsOneWidget,
         );
-        // 主卡遵循零技术黑话规范：展示温和面对面快传引导，不直曝裸 IP/端口或 adb 命令
-        expect(find.textContaining('面对面快传'), findsWidgets);
+        expect(
+          find.byKey(const Key('sync_nearby_refresh_btn')),
+          findsOneWidget,
+        );
+        // 极简页面遵循零技术黑话规范：不直曝裸 IP/端口、adb 命令、模拟器调试提示或高级折叠面板
         expect(find.textContaining('10.0.2.15:48720'), findsNothing);
         expect(find.textContaining('adb forward'), findsNothing);
         expect(
           find.byKey(const Key('sync_emulator_nat_guide')),
           findsNothing,
         );
+        expect(
+          find.byKey(const Key('sync_advanced_section_toggle')),
+          findsNothing,
+        );
+        expect(find.byKey(const Key('local_lan_address_text')), findsNothing);
 
-        // 展开「高级同步与安全审计」区后可见本机直连地址与模拟器调试提示
-        final advToggle = find.byKey(const Key('sync_advanced_section_toggle'));
-        expect(advToggle, findsOneWidget);
-        await tester.ensureVisible(advToggle);
-        await tester.pump(const Duration(milliseconds: 120));
-        await tester.tap(advToggle);
+        // 点开「出示我的连线码」弹窗：展示纯净二维码且绝不暴露裸 IP/端口与开发者命令
+        final showQrBtn = find.byKey(const Key('sync_show_my_lan_qr_btn'));
+        expect(showQrBtn, findsOneWidget);
+        await tester.ensureVisible(showQrBtn);
+        await tester.tap(showQrBtn);
         await tester.pump(const Duration(milliseconds: 300));
+        expect(find.byKey(const Key('sync_my_lan_qr_dialog')), findsOneWidget);
+        expect(find.byKey(const Key('lan_fallback_qr_card')), findsOneWidget);
+        expect(find.textContaining('10.0.2.15:48720'), findsNothing);
+        expect(find.textContaining('10.0.2.2:48720'), findsNothing);
+        await tester.tap(find.byKey(const Key('sync_qr_dialog_close_btn')));
         await tester.pump(const Duration(milliseconds: 200));
-
-        expect(
-          find.byKey(const Key('local_lan_address_text')),
-          findsOneWidget,
-        );
-        expect(find.textContaining('10.0.2.15:48720'), findsOneWidget);
-        expect(
-          find.byKey(const Key('sync_emulator_nat_guide')),
-          findsOneWidget,
-        );
-        expect(find.textContaining('10.0.2.2:48720'), findsOneWidget);
         expect(tester.takeException(), isNull);
 
         // 2. CoupleCoManageCenterPage 320×640 & 360×780 窄屏零溢出，4 个 Tab 标签全部完整可见

@@ -83,6 +83,7 @@ class MainActivity : FlutterFragmentActivity() {
     private val backupArchive by lazy {
         BackupArchiveController(
             activity = this,
+            migration = LanDeviceMigration(applicationContext),
             storageExecutor = storageExecutor,
             sharedStorageGuard = { block -> storageGate.withSharedAccess(block) },
             exclusiveStorageGuard = { block -> storageGate.withExclusiveAccess(block) },
@@ -101,8 +102,9 @@ class MainActivity : FlutterFragmentActivity() {
                 }
             },
             onInvalidateStateWal = {
-                // P1-N2-07: 运行在排他事务锁内、删 txFile 之前，同步清净 WAL 与 V11 同步态（保持幂等、零 UI 线程操作）
+                // P1-N2-07: 运行在排他事务锁内、删 txFile 之前，同步清净 WAL、增量 delta 与 V11 同步态（保持幂等、零 UI 线程操作）
                 try { LibraryStateDb.clearAllForContext(applicationContext) } catch (_: Throwable) {}
+                try { File(filesDir, "memories_state.delta.ndjson").delete() } catch (_: Throwable) {}
                 try { clearV11SyncArtifactsForRestore(applicationContext, filesDir, cacheDir) } catch (_: Throwable) {}
             },
         )
@@ -266,16 +268,32 @@ class MainActivity : FlutterFragmentActivity() {
         applyPreferredHighRefreshRate()
     }
 
+    private data class RefreshApplyResult(
+        val applied: Boolean,
+        val appliedRefreshRate: Float?,
+        val reason: String? = null,
+    )
+
+    private var displayRefreshPreference = RefreshPreferenceMode.HIGH
+
     /**
-     * 全生命周期高刷协商（V11.2）：
-     * 筛选与当前物理分辨率一致的最高刷新率显示模式，同步写入
-     * `preferredDisplayModeId` 与 `preferredRefreshRate`，并在 Android 15+ 声明高帧率类别，
-     * 防止平板横竖屏旋转、后台切回或窗口重附着后跌回 60Hz。
+     * 全生命周期高刷协商（V11.2 / V12.0 M2 `P-08`）：
+     * 筛选与当前物理分辨率一致的目标刷新率显示模式（日常锁定最高 120Hz+，时钟静止摆件切至 30–60Hz 省电），
+     * 同步写入 `preferredDisplayModeId` 与 `preferredRefreshRate`，并在 Android 15+ 声明对应帧率类别。
      */
-    private fun applyPreferredHighRefreshRate() {
+    private fun applyPreferredHighRefreshRate(): RefreshApplyResult {
+        var frameCategoryApplied = false
+        var modeApplied = false
+        var appliedRate: Float? = null
         try {
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.VANILLA_ICE_CREAM) {
-                window.decorView.setRequestedFrameRate(View.REQUESTED_FRAME_RATE_CATEGORY_HIGH)
+                val category = if (displayRefreshPreference == RefreshPreferenceMode.AMBIENT_LOW_POWER) {
+                    View.REQUESTED_FRAME_RATE_CATEGORY_LOW
+                } else {
+                    View.REQUESTED_FRAME_RATE_CATEGORY_HIGH
+                }
+                window.decorView.setRequestedFrameRate(category)
+                frameCategoryApplied = true
             }
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
                 @Suppress("DEPRECATION")
@@ -286,10 +304,20 @@ class MainActivity : FlutterFragmentActivity() {
                 }
                 if (screen != null) {
                     val current = screen.mode
-                    val best = screen.supportedModes.filter {
-                        it.physicalWidth == current.physicalWidth &&
-                            it.physicalHeight == current.physicalHeight
-                    }.maxByOrNull { it.refreshRate }
+                    val candidates = screen.supportedModes.map {
+                        RefreshModeCandidate(
+                            modeId = it.modeId,
+                            physicalWidth = it.physicalWidth,
+                            physicalHeight = it.physicalHeight,
+                            refreshRate = it.refreshRate,
+                        )
+                    }
+                    val best = DisplayRefreshModeSelector.selectPreferredMode(
+                        candidates = candidates,
+                        currentWidth = current.physicalWidth,
+                        currentHeight = current.physicalHeight,
+                        preference = displayRefreshPreference,
+                    )
                     if (best != null) {
                         val attrs = window.attributes
                         val needsUpdate = attrs.preferredDisplayModeId != best.modeId ||
@@ -299,11 +327,30 @@ class MainActivity : FlutterFragmentActivity() {
                             attrs.preferredRefreshRate = best.refreshRate
                             window.attributes = attrs
                         }
+                        modeApplied = true
+                        appliedRate = best.refreshRate
                     }
                 }
             }
-        } catch (_: Throwable) {
-            // 部分定制系统或虚拟显示屏不支持刷新率查询时安全降级。
+            return if (frameCategoryApplied || modeApplied) {
+                RefreshApplyResult(
+                    applied = true,
+                    appliedRefreshRate = appliedRate,
+                )
+            } else {
+                RefreshApplyResult(
+                    applied = false,
+                    appliedRefreshRate = null,
+                    reason = "unsupported_or_no_matching_mode",
+                )
+            }
+        } catch (err: Throwable) {
+            // 部分定制系统或虚拟显示屏不支持刷新率查询时安全降级并诚实汇报未应用。
+            return RefreshApplyResult(
+                applied = false,
+                appliedRefreshRate = null,
+                reason = err.javaClass.simpleName,
+            )
         }
     }
 
@@ -451,6 +498,7 @@ class MainActivity : FlutterFragmentActivity() {
                         result.success(
                             mapOf(
                                 "ok" to false,
+                                "exists" to false,
                                 "errorCode" to ErrorClassifier.CODE_INVALID_FILE_NAME,
                                 "recoveredFromBackup" to false,
                             ),
@@ -464,34 +512,25 @@ class MainActivity : FlutterFragmentActivity() {
                             val outcome = storageGate.withSharedAccess {
                                 readStateWithWalAndBackup(fileName, file, backup)
                             }
+                            if (outcome.hasError || outcome.errorCode != null) {
+                                val resolvedCode = outcome.errorCode ?: ErrorClassifier.CODE_IO_ERROR
+                                lastStorageError = resolvedCode
+                                ErrorClassifier.DiagnosticRing.record("storage", "read_detailed", resolvedCode)
+                            }
+                            val payload = LibraryStateWalSpec.buildReadDetailedPayload(outcome)
                             runOnUiThread {
-                                if (outcome.hasError) {
-                                    result.success(
-                                        mapOf(
-                                            "ok" to false,
-                                            "errorCode" to ErrorClassifier.CODE_CORRUPT_STATE,
-                                            "recoveredFromBackup" to false,
-                                        ),
-                                    )
-                                } else {
-                                    val payload = mutableMapOf<String, Any?>(
-                                        "ok" to true,
-                                        "recoveredFromBackup" to outcome.recoveredFromBackup,
-                                    )
-                                    if (outcome.content != null) {
-                                        payload["content"] = outcome.content
-                                    }
-                                    result.success(payload)
-                                }
+                                result.success(payload)
                             }
                         } catch (error: Throwable) {
                             val code = ErrorClassifier.classify(error, ErrorClassifier.CODE_IO_ERROR)
                             lastStorageError = code
                             ErrorClassifier.DiagnosticRing.record("storage", "read_detailed", code)
+                            val existsNow = file.exists() || backup.exists()
                             runOnUiThread {
                                 result.success(
                                     mapOf(
                                         "ok" to false,
+                                        "exists" to existsNow,
                                         "errorCode" to code,
                                         "recoveredFromBackup" to false,
                                     ),
@@ -536,6 +575,46 @@ class MainActivity : FlutterFragmentActivity() {
                                 result.success(mapOf("ok" to true))
                             } else {
                                 result.success(mapOf("ok" to false, "errorCode" to errorCode))
+                            }
+                        }
+                    }
+                }
+                "appendMemoryDelta" -> {
+                    val fileName = sanitizeStorageFileName(call.argument<String>("fileName"))
+                    if (fileName != "memories_state.json") {
+                        ErrorClassifier.DiagnosticRing.record("storage", "append_delta", ErrorClassifier.CODE_INVALID_FILE_NAME)
+                        result.success(mapOf("ok" to false, "errorCode" to ErrorClassifier.CODE_INVALID_FILE_NAME))
+                        return@setMethodCallHandler
+                    }
+                    val entryJson = call.argument<String>("entryJson")?.trim()
+                    if (entryJson.isNullOrEmpty() || entryJson.length > 64 * 1024 || entryJson.contains('\n') || entryJson.contains('\r')) {
+                        result.success(mapOf("ok" to false, "errorCode" to ErrorClassifier.CODE_IO_ERROR))
+                        return@setMethodCallHandler
+                    }
+                    storageExecutor.execute {
+                        val errorCode = appendMemoryDeltaLine(entryJson)
+                        runOnUiThread {
+                            if (errorCode == null) {
+                                result.success(mapOf("ok" to true))
+                            } else {
+                                result.success(mapOf("ok" to false, "errorCode" to errorCode))
+                            }
+                        }
+                    }
+                }
+                "readMemoryDeltas" -> {
+                    val fileName = sanitizeStorageFileName(call.argument<String>("fileName"))
+                    if (fileName != "memories_state.json") {
+                        result.success(mapOf("ok" to false, "errorCode" to ErrorClassifier.CODE_INVALID_FILE_NAME))
+                        return@setMethodCallHandler
+                    }
+                    storageExecutor.execute {
+                        val lines = readMemoryDeltaLines()
+                        runOnUiThread {
+                            if (lines != null) {
+                                result.success(mapOf("ok" to true, "lines" to lines))
+                            } else {
+                                result.success(mapOf("ok" to false, "errorCode" to ErrorClassifier.CODE_IO_ERROR))
                             }
                         }
                     }
@@ -652,6 +731,11 @@ class MainActivity : FlutterFragmentActivity() {
                     shareText = call.argument<String>("text"),
                     result = result,
                 )
+                "shareFiles" -> postcardExport.shareFiles(
+                    tempFilePaths = call.argument<List<*>>("filePaths")?.mapNotNull { it as? String },
+                    shareText = call.argument<String>("text"),
+                    result = result,
+                )
                 "getOrBuildThumbnail" -> mediaImport.getOrBuildThumbnail(
                     path = call.argument<String>("path"),
                     sha256 = call.argument<String>("sha256"),
@@ -686,6 +770,35 @@ class MainActivity : FlutterFragmentActivity() {
                             runOnUiThread {
                                 try {
                                     result.error(code, "Could not prepare export cache directory.", null)
+                                } catch (_: Throwable) {
+                                }
+                            }
+                        }
+                    }
+                }
+                "getUserPhotosDir" -> {
+                    val appContext = applicationContext
+                    storageExecutor.execute {
+                        try {
+                            val dir = storageGate.withSharedAccess {
+                                val target = File(appContext.filesDir, "user_photos")
+                                if (!target.isDirectory && !target.mkdirs() && !target.isDirectory) {
+                                    throw IOException("Failed to create user_photos directory")
+                                }
+                                target
+                            }
+                            runOnUiThread {
+                                try {
+                                    result.success(dir.absolutePath)
+                                } catch (_: Throwable) {
+                                }
+                            }
+                        } catch (error: Throwable) {
+                            val code = ErrorClassifier.classify(error, ErrorClassifier.CODE_IO_ERROR)
+                            ErrorClassifier.DiagnosticRing.record("media", "get_user_photos_dir", code)
+                            runOnUiThread {
+                                try {
+                                    result.error(code, "Could not prepare user_photos directory.", null)
                                 } catch (_: Throwable) {
                                 }
                             }
@@ -733,6 +846,19 @@ class MainActivity : FlutterFragmentActivity() {
                 "setPreferredColorMode" -> {
                     val requested = call.argument<String>("mode")
                     result.success(applyPreferredColorMode(requested))
+                }
+                "setDisplayRefreshMode" -> {
+                    val requested = call.argument<String>("mode")
+                    displayRefreshPreference = RefreshPreferenceMode.fromWire(requested)
+                    val applyResult = applyPreferredHighRefreshRate()
+                    result.success(
+                        mapOf(
+                            "ok" to applyResult.applied,
+                            "mode" to displayRefreshPreference.wireName,
+                            "appliedRefreshRate" to applyResult.appliedRefreshRate,
+                            "reason" to applyResult.reason,
+                        ),
+                    )
                 }
                 "consumePendingLaunchIntent" -> {
                     val consumed = consumePendingLaunchIntent()
@@ -1073,6 +1199,12 @@ class MainActivity : FlutterFragmentActivity() {
                     }
                 }
                 Os.rename(temporary.absolutePath, file.absolutePath)
+                if (fileName == "memories_state.json") {
+                    try {
+                        val deltaFile = File(filesDir, "memories_state.delta.ndjson")
+                        if (deltaFile.exists()) deltaFile.delete()
+                    } catch (_: Throwable) {}
+                }
                 libraryStateDb.upsertDocument(fileName, content, System.currentTimeMillis())
                 lastStorageError = null
             }
@@ -1089,6 +1221,45 @@ class MainActivity : FlutterFragmentActivity() {
             lastStorageError = code
             ErrorClassifier.DiagnosticRing.record("storage", "write", code)
             code
+        }
+    }
+
+    /** B-12：向 `memories_state.delta.ndjson` 追加单行轻量增量 WAL 记录并 fsync，避免高频点赞触发全量重写大 JSON。 */
+    private fun appendMemoryDeltaLine(entryJson: String): String? {
+        val deltaFile = File(filesDir, "memories_state.delta.ndjson")
+        return try {
+            storageGate.withSharedAccess {
+                java.io.FileOutputStream(deltaFile, true).use { stream ->
+                    stream.write((entryJson + "\n").toByteArray(Charsets.UTF_8))
+                    stream.flush()
+                    stream.fd.sync()
+                }
+            }
+            null
+        } catch (error: Throwable) {
+            val code = ErrorClassifier.classify(error, ErrorClassifier.CODE_IO_ERROR)
+            ErrorClassifier.DiagnosticRing.record("storage", "append_delta", code)
+            code
+        }
+    }
+
+    /** B-12：读取尚未合并进 Checkpoint 的 `memories_state.delta.ndjson` 增量行列表。 */
+    private fun readMemoryDeltaLines(): List<String>? {
+        val deltaFile = File(filesDir, "memories_state.delta.ndjson")
+        return try {
+            storageGate.withSharedAccess {
+                if (!deltaFile.isFile || deltaFile.length() <= 0L) {
+                    emptyList()
+                } else {
+                    deltaFile.readLines(Charsets.UTF_8)
+                        .map { it.trim() }
+                        .filter { it.isNotEmpty() }
+                }
+            }
+        } catch (error: Throwable) {
+            val code = ErrorClassifier.classify(error, ErrorClassifier.CODE_IO_ERROR)
+            ErrorClassifier.DiagnosticRing.record("storage", "read_delta", code)
+            null
         }
     }
 
@@ -1117,12 +1288,6 @@ class MainActivity : FlutterFragmentActivity() {
         }
     }
 
-    private data class ReadOutcome(
-        val content: String?,
-        val hasError: Boolean,
-        val recoveredFromBackup: Boolean = false,
-    )
-
     private fun isValidJsonObject(raw: String): Boolean {
         val trimmed = raw.trim()
         if (trimmed.isEmpty()) return false
@@ -1134,38 +1299,8 @@ class MainActivity : FlutterFragmentActivity() {
         }
     }
 
-    private fun readStateWithBackup(file: File, backup: File): ReadOutcome {
-        var primaryText: String? = null
-        var primaryReadFailed = false
-        if (file.exists()) {
-            try {
-                primaryText = file.readText(Charsets.UTF_8)
-                if (isValidJsonObject(primaryText)) {
-                    return ReadOutcome(content = primaryText, hasError = false, recoveredFromBackup = false)
-                }
-            } catch (_: Exception) {
-                primaryReadFailed = true
-            }
-        }
-        val backupExists = backup.exists()
-        if (backupExists) {
-            try {
-                val backupText = backup.readText(Charsets.UTF_8)
-                if (isValidJsonObject(backupText)) {
-                    return ReadOutcome(content = backupText, hasError = false, recoveredFromBackup = true)
-                }
-            } catch (_: Exception) {
-            }
-        }
-        if (primaryText != null) {
-            // Return unreadable primary text so Dart throws FormatException and blocks overwrite.
-            return ReadOutcome(content = primaryText, hasError = false, recoveredFromBackup = false)
-        }
-        if (primaryReadFailed || backupExists) {
-            return ReadOutcome(content = null, hasError = true, recoveredFromBackup = false)
-        }
-        return ReadOutcome(content = null, hasError = false, recoveredFromBackup = false)
-    }
+    private fun readStateWithBackup(file: File, backup: File): LibraryStateWalSpec.DiskStateReadOutcome =
+        LibraryStateWalSpec.evaluateDiskStateWithBackup(file, backup, ::isValidJsonObject)
 
     private fun sanitizeStorageFileName(raw: String?): String? = validateStorageFileName(raw)
 
@@ -1174,7 +1309,11 @@ class MainActivity : FlutterFragmentActivity() {
      * - 优先命中 SHA-256 校验完整的 WAL 镜像（零大文件全量读盘）；
      * - 若磁盘 JSON 被外部/整库恢复更新、或 WAL 缺失/受损，自动降级调用 [readStateWithBackup] 并将健康文档回灌 WAL。
      */
-    private fun readStateWithWalAndBackup(fileName: String, file: File, backup: File): ReadOutcome {
+    private fun readStateWithWalAndBackup(
+        fileName: String,
+        file: File,
+        backup: File,
+    ): LibraryStateWalSpec.DiskStateReadOutcome {
         val walDoc = libraryStateDb.readDocument(fileName)
         val fileExists = file.isFile
         if (walDoc != null && fileExists) {
@@ -1184,9 +1323,11 @@ class MainActivity : FlutterFragmentActivity() {
                 file.length() == walDoc.byteLength.toLong()
             ) {
                 libraryStateDb.recordWalHit()
-                return ReadOutcome(
+                return LibraryStateWalSpec.DiskStateReadOutcome(
                     content = walDoc.content,
+                    exists = true,
                     hasError = false,
+                    errorCode = null,
                     recoveredFromBackup = false,
                 )
             }
@@ -1194,6 +1335,7 @@ class MainActivity : FlutterFragmentActivity() {
 
         val diskOutcome = readStateWithBackup(file, backup)
         val diskValid = !diskOutcome.hasError &&
+            diskOutcome.errorCode == null &&
             diskOutcome.content != null &&
             isValidJsonObject(diskOutcome.content)
         val decision = LibraryStateWalSpec.selectPreferredContent(
@@ -1203,15 +1345,17 @@ class MainActivity : FlutterFragmentActivity() {
             jsonContent = diskOutcome.content,
             jsonValid = diskValid,
             jsonLastModifiedMs = if (file.isFile) file.lastModified() else 0L,
-            jsonFileExists = file.isFile || backup.isFile,
+            jsonFileExists = file.exists() || backup.exists(),
         )
 
         return when (decision.source) {
             LibraryStateWalSpec.ReadSource.SQLITE_WAL -> {
                 libraryStateDb.recordWalHit()
-                ReadOutcome(
+                LibraryStateWalSpec.DiskStateReadOutcome(
                     content = decision.content,
+                    exists = true,
                     hasError = false,
+                    errorCode = null,
                     recoveredFromBackup = false,
                 )
             }

@@ -3,10 +3,12 @@ import 'dart:math' as math;
 
 import 'package:flutter/foundation.dart';
 import 'package:flutter/scheduler.dart';
+import 'package:flutter/services.dart' show MethodChannel;
 import 'package:flutter/widgets.dart';
 
 import '../models/album_model.dart';
 import '../utils/image_providers.dart';
+import 'media_import_service.dart';
 
 /// 列表滚动速度分层（用于自适应控制预热节奏，消除高速甩滑解码抢占）。
 enum ScrollVelocityTier {
@@ -79,6 +81,9 @@ class PhotoWarmupService {
 
     if (next != current) {
       _velocityTierNotifier.value = next;
+      PhotoImageProviders.setFastFlingDecodeLimit(
+        next == ScrollVelocityTier.fastFling,
+      );
     }
   }
 
@@ -87,6 +92,7 @@ class PhotoWarmupService {
     _lastVelocityPxPerSec = 0.0;
     _lastVelocityUpdateMs = 0;
     _velocityTierNotifier.value = ScrollVelocityTier.idle;
+    PhotoImageProviders.setFastFlingDecodeLimit(false);
   }
 
   /// 等待脱离高速甩滑态；若上下文销毁或任务失效则立即结束。
@@ -127,6 +133,42 @@ class PhotoWarmupService {
     return context.mounted && (isCurrent?.call() ?? true);
   }
 
+  /// 在列表空闲/低速期批量为本地公开图预生成 120px `scrub` 磁盘缩略图并注册到 [PhotoImageProviders]，
+  /// 高速甩滑期间立刻跳过，确保甩滑时直接命中 120px 磁盘小图而非读取原图。
+  static Future<int> prebuildScrubMicroThumbs(
+    Iterable<PhotoItem> photos, {
+    int maxBatch = 8,
+    MethodChannel? coupleSyncChannelOverride,
+  }) async {
+    if (currentScrollVelocityTier == ScrollVelocityTier.fastFling) {
+      return 0;
+    }
+    var built = 0;
+    for (final photo in photos) {
+      if (built >= maxBatch) break;
+      if (currentScrollVelocityTier == ScrollVelocityTier.fastFling) break;
+      final sha = photo.sha256?.trim().toLowerCase() ?? '';
+      if (sha.isEmpty || !photo.isLocalFile) continue;
+      if (PhotoImageProviders.cachedDiskThumbnailPath(
+            sha,
+            tier: PhotoDecodeTier.scrubMicro,
+          ) !=
+          null) {
+        continue;
+      }
+      final outPath = await MediaImportService.instance.getOrBuildPyramidThumb(
+        sourcePath: photo.assetPath,
+        sha256: sha,
+        tier: 'scrub',
+        coupleSyncChannelOverride: coupleSyncChannelOverride,
+      );
+      if (outPath != null && outPath.isNotEmpty) {
+        built++;
+      }
+    }
+    return built;
+  }
+
   static void configureImageCache() {
     final cache = PaintingBinding.instance.imageCache;
     cache.maximumSize = 120;
@@ -141,6 +183,9 @@ class PhotoWarmupService {
       case 'low':
         cache.maximumSize = 80;
         cache.maximumSizeBytes = 96 << 20;
+      case 'ultra':
+        cache.maximumSize = 200;
+        cache.maximumSizeBytes = 260 << 20;
       case 'high':
         cache.maximumSize = 150;
         cache.maximumSizeBytes = 220 << 20;
@@ -227,6 +272,25 @@ class PhotoWarmupService {
         }
       }
       final photo = photos[i];
+      if (tier == PhotoDecodeTier.microGrid ||
+          tier == PhotoDecodeTier.scrubMicro) {
+        final sha = photo.sha256?.trim().toLowerCase() ?? '';
+        if (sha.isNotEmpty &&
+            photo.isLocalFile &&
+            PhotoImageProviders.cachedDiskThumbnailPath(
+                  sha,
+                  tier: PhotoDecodeTier.scrubMicro,
+                ) ==
+                null) {
+          unawaited(
+            MediaImportService.instance.getOrBuildPyramidThumb(
+              sourcePath: photo.assetPath,
+              sha256: sha,
+              tier: 'scrub',
+            ),
+          );
+        }
+      }
       final provider = stillForAnimated
           ? PhotoImageProviders.stillForTier(
               photo.assetPath,

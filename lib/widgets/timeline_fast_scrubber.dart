@@ -7,6 +7,7 @@ import '../services/haptics_service.dart';
 import '../theme/app_motion.dart';
 import '../theme/app_theme.dart';
 import '../theme/theme_typography.dart';
+import '../utils/timeline_virtual_index.dart';
 
 /// 按日时间流右侧秒跳月份滑块的单个月份锚点（O(1) 预计算偏移）。
 @immutable
@@ -42,6 +43,7 @@ class TimelineFastScrubber extends StatefulWidget {
     required this.scrollController,
     required this.stops,
     required this.totalPhotoCount,
+    this.sectionIndex,
     this.enabled = true,
     this.topInset = 10.0,
     this.bottomInset = 108.0,
@@ -55,6 +57,7 @@ class TimelineFastScrubber extends StatefulWidget {
   final ScrollController scrollController;
   final List<TimelineScrubberStop> stops;
   final int totalPhotoCount;
+  final TimelineSectionOffsetIndex? sectionIndex;
   final bool enabled;
   final double topInset;
   final double bottomInset;
@@ -177,6 +180,19 @@ class _TimelineFastScrubberState extends State<TimelineFastScrubber> {
   TimelineScrubberStop _stopForScrollPixels(double pixels, double progress) {
     final stops = widget.stops;
     if (stops.length == 1) return stops.first;
+    if (pixels <= 2.0 && progress <= 0.01) {
+      return stops.first;
+    }
+    final index = widget.sectionIndex;
+    if (index != null && index.sectionCount > 0) {
+      final secIdx = index.sectionIndexForOffset(pixels + 18.0);
+      final monthKey = index.sections[secIdx].monthKey;
+      for (final stop in stops) {
+        if (stop.monthKey == monthKey) {
+          return stop;
+        }
+      }
+    }
     // 二分查找最后一个 estimatedOffset <= pixels + 18 的月份节点，O(log M)
     int lo = 0;
     int hi = stops.length - 1;
@@ -189,9 +205,6 @@ class _TimelineFastScrubberState extends State<TimelineFastScrubber> {
       } else {
         hi = mid - 1;
       }
-    }
-    if (pixels <= 2.0 && progress <= 0.01) {
-      return stops.first;
     }
     return stops[best];
   }
@@ -277,7 +290,26 @@ class _TimelineFastScrubberState extends State<TimelineFastScrubber> {
       widget.scrollController.jumpTo(targetPixels);
     }
     if (isStart || monthChanged) {
-      widget.onJumpToStop?.call(stop);
+      final directOffset = widget.sectionIndex?.offsetForMonthKey(
+        stop.monthKey,
+      );
+      if (directOffset != null &&
+          widget.scrollController.hasClients &&
+          widget.scrollController.positions.length == 1 &&
+          maxExtent > 0.0 &&
+          (isStart || monthChanged) &&
+          widget.onJumpToStop != null) {
+        widget.onJumpToStop!(
+          TimelineScrubberStop(
+            monthKey: stop.monthKey,
+            displayLabel: stop.displayLabel,
+            estimatedOffset: directOffset.clamp(0.0, maxExtent),
+            fraction: stop.fraction,
+          ),
+        );
+      } else {
+        widget.onJumpToStop?.call(stop);
+      }
     }
   }
 

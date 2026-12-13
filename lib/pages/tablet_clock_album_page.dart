@@ -29,6 +29,7 @@ import 'clock_album/faces/frosted_flip_clock_face.dart';
 import 'clock_album/faces/liquid_whisper_clock_face.dart';
 import 'clock_album/faces/stacked_editorial_clock_face.dart';
 import 'clock_album/system_second_clock_controller.dart';
+import 'viewer/viewer_display_controller.dart';
 
 /// V11.8 平板全屏「桌面电子时钟相册」主页面。
 ///
@@ -184,6 +185,24 @@ class _TabletClockAlbumPageState extends State<TabletClockAlbumPage>
 
     _clockController.start();
     _resetSlideshowTimer();
+    _syncDisplayRefreshRate();
+  }
+
+  void _syncDisplayRefreshRate() {
+    final bool shouldLowPower =
+        mounted &&
+        !_exiting &&
+        _isRouteActive &&
+        !_isInBackground &&
+        !_dockVisible &&
+        !_showSeconds &&
+        !_sourcePickerOpen &&
+        !_dockInteractionHeld;
+    unawaited(
+      ViewerDisplayController.setDisplayRefreshMode(
+        lowPowerAmbient: shouldLowPower,
+      ),
+    );
   }
 
   @override
@@ -276,6 +295,9 @@ class _TabletClockAlbumPageState extends State<TabletClockAlbumPage>
     }
 
     _restoreSystemUi();
+    unawaited(
+      ViewerDisplayController.setDisplayRefreshMode(lowPowerAmbient: false),
+    );
     super.dispose();
   }
 
@@ -313,6 +335,7 @@ class _TabletClockAlbumPageState extends State<TabletClockAlbumPage>
       }
     }
     unawaited(WakelockService.disable(sessionToken: _wakelockToken));
+    _syncDisplayRefreshRate();
     if (releaseSystemUi && _activeImmersiveSessionToken == _immersiveToken) {
       try {
         unawaited(SystemChrome.setEnabledSystemUIMode(SystemUiMode.edgeToEdge));
@@ -341,6 +364,7 @@ class _TabletClockAlbumPageState extends State<TabletClockAlbumPage>
     if (_dockVisible && !_sourcePickerOpen && !_dockInteractionHeld) {
       _scheduleDockAutoHide();
     }
+    _syncDisplayRefreshRate();
     if (wasSuspended && _ambientSoundEnabled && _ambientPausedByLifecycle) {
       _ambientPausedByLifecycle = false;
       final int? token = _ambientSessionToken;
@@ -427,6 +451,7 @@ class _TabletClockAlbumPageState extends State<TabletClockAlbumPage>
 
     if (nextShowSeconds != prevShowSeconds) {
       _clockController.setPerSecond(nextShowSeconds);
+      _syncDisplayRefreshRate();
     }
 
     if (photoDataChanged || filterChanged || intervalChanged) {
@@ -862,6 +887,7 @@ class _TabletClockAlbumPageState extends State<TabletClockAlbumPage>
     _dockAutoHideTimer = Timer(_dockAutoHideDuration, () {
       if (!mounted || _sourcePickerOpen || _dockInteractionHeld) return;
       setState(() => _dockVisible = false);
+      _syncDisplayRefreshRate();
     });
   }
 
@@ -893,6 +919,7 @@ class _TabletClockAlbumPageState extends State<TabletClockAlbumPage>
       setState(() => _dockVisible = true);
       _scheduleDockAutoHide();
     }
+    _syncDisplayRefreshRate();
   }
 
   void _closeSourcePicker() {
@@ -901,6 +928,7 @@ class _TabletClockAlbumPageState extends State<TabletClockAlbumPage>
     if (_dockVisible) {
       _scheduleDockAutoHide();
     }
+    _syncDisplayRefreshRate();
   }
 
   void _handleSourcePickerOpenChanged(bool open) {
@@ -914,6 +942,7 @@ class _TabletClockAlbumPageState extends State<TabletClockAlbumPage>
     } else if (_dockVisible) {
       _scheduleDockAutoHide();
     }
+    _syncDisplayRefreshRate();
   }
 
   void _handleDockInteractionHoldChanged(bool holding) {
@@ -924,6 +953,7 @@ class _TabletClockAlbumPageState extends State<TabletClockAlbumPage>
     } else if (_dockVisible && !_sourcePickerOpen) {
       _scheduleDockAutoHide();
     }
+    _syncDisplayRefreshRate();
   }
 
   void _selectFaceStyle(ClockFaceStyle nextStyle, {required bool showToast}) {
@@ -964,6 +994,7 @@ class _TabletClockAlbumPageState extends State<TabletClockAlbumPage>
     final bool next = !_showSeconds;
     setState(() => _showSeconds = next);
     _clockController.setPerSecond(next);
+    _syncDisplayRefreshRate();
     _writeClockPreference(() => widget.libraryStore.setClockShowSeconds(next));
   }
 

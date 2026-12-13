@@ -18,6 +18,7 @@ import '../theme/gallery_theme_pack.dart';
 import '../utils/couple_label_parser.dart';
 import '../utils/image_providers.dart';
 import '../utils/offline_pinyin_helper.dart';
+import '../utils/scroll_aware_io_scheduler.dart';
 import 'album_crud_helper.dart';
 import 'diagnostic_log_service.dart';
 import 'library_query_selector.dart';
@@ -25,6 +26,7 @@ import 'library_theme_preferences.dart';
 import 'media_import_service.dart';
 import 'memory_interaction_store.dart';
 import 'photo_palette_extractor.dart';
+import 'startup_digest_service.dart';
 
 export '../models/anniversary_item.dart';
 export 'album_crud_helper.dart'
@@ -55,6 +57,25 @@ export 'library_query_selector.dart'
         PhotoColorTone,
         PhotoSearchFilter;
 export 'library_theme_preferences.dart' show LibraryThemePreferences;
+
+/// 原生 `readDetailed` 状态读取异常（向下兼容 [FormatException] 拦截契约，同时精确暴露
+/// `io_error` / `restore_in_progress` 等瞬时读取错误与真实 `corrupt_state` 数据损坏）。
+class StorageReadException extends FormatException {
+  const StorageReadException({
+    required this.errorCode,
+    String? message,
+  }) : super(message ?? 'Native readDetailed failed: $errorCode');
+
+  final String errorCode;
+
+  bool get isCorruptState =>
+      errorCode == 'corrupt_state' ||
+      errorCode == 'corrupted_archive' ||
+      errorCode == 'corrupt_archive' ||
+      errorCode == 'invalid_manifest';
+
+  bool get isTransientIoOrBusy => !isCorruptState;
+}
 
 /// 暗室批量原子移出至公开图库的单条恢复描述（含目标相册与可选专属 BGM）。
 class VaultRestorePhotoEntry {
@@ -170,6 +191,14 @@ class AlbumLibraryStore extends ChangeNotifier {
   final ValueNotifier<List<String>> pendingImportFilesNotifier =
       ValueNotifier<List<String>>(const <String>[]);
   final ValueNotifier<int> _themeSelectionNotifier = ValueNotifier<int>(0);
+  final ValueNotifier<int> _libraryRevisionNotifier = ValueNotifier<int>(0);
+  final ValueNotifier<int> _preferencesRevisionNotifier = ValueNotifier<int>(0);
+  final ValueNotifier<int> _albumListStructureRevisionNotifier =
+      ValueNotifier<int>(0);
+  int _lastAlbumListStructureSignature = 0;
+  final Map<String, ValueNotifier<int>> _albumRevisionNotifiers =
+      <String, ValueNotifier<int>>{};
+  final Map<String, int> _albumTrackedSignatures = <String, int>{};
   final Map<String, int> _pendingFileDeletions = <String, int>{};
   final Map<String, ({String path, bool isLocal, int version})>
   _pendingInteractionCleanups =
@@ -215,6 +244,8 @@ class AlbumLibraryStore extends ChangeNotifier {
   final List<AlbumModel> _albums = <AlbumModel>[];
   final List<TrashItemModel> _trashItems = <TrashItemModel>[];
   final List<String> _committedVaultTransferOpIds = <String>[];
+  final List<String> _dismissedSmartClusterIds = <String>[];
+  static const int _maxTrackedSmartClusterIds = 200;
   final Map<String, List<String>> _heldVaultDeletions =
       <String, List<String>>{};
   List<LibraryPhotoEntry>? _orderedPhotoEntries;
@@ -439,6 +470,7 @@ class AlbumLibraryStore extends ChangeNotifier {
   String? _priorityAlbumId;
 
   bool get isLoaded => _loaded;
+  bool get loadFailed => _loadFailed;
   bool get isStorageFrozen => _storageFrozen;
 
   /// A dependent checkpoint can commit only after this snapshot is durable.
@@ -453,6 +485,135 @@ class AlbumLibraryStore extends ChangeNotifier {
   int get preferencesRevision => _preferencesRevision;
   int get libraryRevision => _libraryRevision;
   ValueListenable<int> get themeSelectionNotifier => _themeSelectionNotifier;
+  ValueListenable<int> get libraryRevisionListenable => _libraryRevisionNotifier;
+  ValueListenable<int> get preferencesRevisionListenable =>
+      _preferencesRevisionNotifier;
+  ValueListenable<int> get albumListStructureRevisionListenable =>
+      _albumListStructureRevisionNotifier;
+
+  @visibleForTesting
+  int get debugTrackedAlbumNotifierCount => _albumRevisionNotifiers.length;
+
+  /// 按相册 ID 订阅局部变更（V12.0 M2 `P-02`）：修改 A 相册时绝不唤醒 B 相册监听者；
+  /// 采用按需挂载代理，查询或无效 ID 不建项，监听者全部卸载后自动回收，防止长生命周期泄漏。
+  ValueListenable<int> albumRevisionListenable(String albumId) {
+    final normalized = albumId.trim();
+    return _ScopedLibraryIntValueListenable(
+      () => _disposed,
+      () {
+        final existing = _albumRevisionNotifiers[normalized];
+        if (existing != null) {
+          return existing;
+        }
+        final notifier = ValueNotifier<int>(0);
+        _albumRevisionNotifiers[normalized] = notifier;
+        _albumTrackedSignatures[normalized] = _computeAlbumRevisionSignature(
+          normalized,
+        );
+        return notifier;
+      },
+      () {
+        if (_disposed) return;
+        final notifier = _albumRevisionNotifiers[normalized];
+        if (notifier != null && !notifier.hasListeners) {
+          _albumRevisionNotifiers.remove(normalized);
+          _albumTrackedSignatures.remove(normalized);
+          notifier.dispose();
+        }
+      },
+      () => _albumRevisionNotifiers[normalized]?.value ?? 0,
+    );
+  }
+
+  int _computeAlbumRevisionSignature(String albumId) {
+    final album = albumById(albumId);
+    if (album == null) return -1;
+    final firstPhotoId = album.photos.isEmpty ? '' : album.photos.first.id;
+    final lastPhotoId = album.photos.isEmpty ? '' : album.photos.last.id;
+    var photoTouchHash = 0;
+    for (var i = 0; i < album.photos.length; i++) {
+      final p = album.photos[i];
+      photoTouchHash = Object.hash(
+        photoTouchHash,
+        p.id,
+        p.assetPath,
+        p.primaryAuraHex,
+        p.paletteVersion,
+      );
+    }
+    return Object.hash(
+      album.albumId,
+      album.title,
+      album.category,
+      album.date,
+      album.coverPhotoId,
+      album.coverAlignmentX,
+      album.coverAlignmentY,
+      album.coverScale,
+      album.photos.length,
+      firstPhotoId,
+      lastPhotoId,
+      photoTouchHash,
+    );
+  }
+
+  void _syncAlbumListStructureNotifier() {
+    if (_disposed) return;
+    final sig = Object.hashAll(_albums.map((a) => a.albumId));
+    if (sig != _lastAlbumListStructureSignature) {
+      _lastAlbumListStructureSignature = sig;
+      _albumListStructureRevisionNotifier.value =
+          _albumListStructureRevisionNotifier.value + 1;
+    }
+  }
+
+  void _releaseAlbumNotifierIfIdle(String albumId) {
+    final normalized = albumId.trim();
+    if (normalized.isEmpty) return;
+    final notifier = _albumRevisionNotifiers[normalized];
+    if (notifier != null && !notifier.hasListeners) {
+      _albumRevisionNotifiers.remove(normalized);
+      _albumTrackedSignatures.remove(normalized);
+      notifier.dispose();
+    }
+  }
+
+  void _syncAlbumRevisionNotifiers({String? onlyAlbumId}) {
+    if (_disposed) return;
+    _syncAlbumListStructureNotifier();
+    if (_albumRevisionNotifiers.isEmpty) return;
+    if (onlyAlbumId != null) {
+      final normalized = onlyAlbumId.trim();
+      final notifier = _albumRevisionNotifiers[normalized];
+      if (notifier == null) return;
+      if (!notifier.hasListeners) {
+        _releaseAlbumNotifierIfIdle(normalized);
+        return;
+      }
+      final nextSig = _computeAlbumRevisionSignature(normalized);
+      final prevSig = _albumTrackedSignatures[normalized];
+      if (prevSig != nextSig) {
+        _albumTrackedSignatures[normalized] = nextSig;
+        notifier.value = notifier.value + 1;
+      }
+      return;
+    }
+    final keys = _albumRevisionNotifiers.keys.toList(growable: false);
+    for (final albumId in keys) {
+      final notifier = _albumRevisionNotifiers[albumId];
+      if (notifier == null) continue;
+      if (!notifier.hasListeners) {
+        _releaseAlbumNotifierIfIdle(albumId);
+        continue;
+      }
+      final nextSig = _computeAlbumRevisionSignature(albumId);
+      final prevSig = _albumTrackedSignatures[albumId];
+      if (prevSig != nextSig) {
+        _albumTrackedSignatures[albumId] = nextSig;
+        notifier.value = notifier.value + 1;
+      }
+    }
+  }
 
   Set<String> _collectHeldVaultDeletionPaths() {
     if (_heldVaultDeletions.isEmpty) return const <String>{};
@@ -495,6 +656,32 @@ class AlbumLibraryStore extends ChangeNotifier {
     if (!_storageFrozen) {
       await flushChanges();
     }
+  }
+
+  /// F-03 已划走或已一键建册的智能聚类 ID 集合（只读不可变视图）。
+  Set<String> get dismissedSmartClusterIds =>
+      Set<String>.unmodifiable(_dismissedSmartClusterIds);
+
+  void _recordDismissedSmartClusterId(String clusterId) {
+    final trimmed = clusterId.trim();
+    if (trimmed.isEmpty) return;
+    _dismissedSmartClusterIds.remove(trimmed);
+    _dismissedSmartClusterIds.add(trimmed);
+    while (_dismissedSmartClusterIds.length > _maxTrackedSmartClusterIds) {
+      _dismissedSmartClusterIds.removeAt(0);
+    }
+  }
+
+  /// F-03 持久化记录已被用户划走或采纳建册的智能成册建议，防止再次弹出。
+  void dismissSmartCluster(String clusterId) {
+    if (_disposed || _storageFrozen) return;
+    final trimmed = clusterId.trim();
+    if (trimmed.isEmpty || _dismissedSmartClusterIds.contains(trimmed)) {
+      return;
+    }
+    _recordDismissedSmartClusterId(trimmed);
+    _notifyLibraryDataChanged();
+    _scheduleWrite();
   }
   String? get lastPersistenceError => lastPersistenceErrorNotifier.value;
   String get coupleLabel => _coupleLabel;
@@ -699,6 +886,7 @@ class AlbumLibraryStore extends ChangeNotifier {
   void _notifyPreferencesChanged() {
     _preferencesRevision++;
     if (!_disposed) {
+      _preferencesRevisionNotifier.value = _preferencesRevision;
       super.notifyListeners();
       _notifySnapshotSyncListeners();
     }
@@ -709,6 +897,7 @@ class AlbumLibraryStore extends ChangeNotifier {
   void _notifyThemeSelectionChanged() {
     _preferencesRevision++;
     if (!_disposed) {
+      _preferencesRevisionNotifier.value = _preferencesRevision;
       _themeSelectionNotifier.value = _themeSelectionNotifier.value + 1;
       super.notifyListeners();
       _notifySnapshotSyncListeners();
@@ -720,6 +909,8 @@ class AlbumLibraryStore extends ChangeNotifier {
     _libraryRevision++;
     _invalidateQueryCaches();
     if (!_disposed) {
+      _libraryRevisionNotifier.value = _libraryRevision;
+      _syncAlbumRevisionNotifiers();
       super.notifyListeners();
       _notifySnapshotSyncListeners();
     }
@@ -1018,6 +1209,7 @@ class AlbumLibraryStore extends ChangeNotifier {
     _albums.clear();
     _trashItems.clear();
     _committedVaultTransferOpIds.clear();
+    _dismissedSmartClusterIds.clear();
     _heldVaultDeletions.clear();
     _categories
       ..clear()
@@ -1086,7 +1278,7 @@ class AlbumLibraryStore extends ChangeNotifier {
                 ? errorCode
                 : 'io_error';
             _recordPersistenceError(action: 'read', code: resolvedCode);
-            throw FormatException('Native readDetailed failed: $resolvedCode');
+            throw StorageReadException(errorCode: resolvedCode);
           }
           if (exists == false) {
             return null;
@@ -1241,6 +1433,13 @@ class AlbumLibraryStore extends ChangeNotifier {
       if (committedVaultOps is List) {
         for (final op in committedVaultOps.cast<String>()) {
           _recordCommittedVaultTransferOpId(op);
+        }
+      }
+      _dismissedSmartClusterIds.clear();
+      final dismissedClusters = decoded['dismissedSmartClusterIds'];
+      if (dismissedClusters is List) {
+        for (final id in dismissedClusters.whereType<String>()) {
+          _recordDismissedSmartClusterId(id);
         }
       }
       _heldVaultDeletions.clear();
@@ -1531,6 +1730,7 @@ class AlbumLibraryStore extends ChangeNotifier {
         _motionPhotoEntriesCache = List<LibraryPhotoEntry>.unmodifiable(copy);
       }
     }
+    _syncAlbumRevisionNotifiers(onlyAlbumId: albumId);
   }
 
   /// 批量原地回填端侧离线识图结果（节流落盘且绝不清空排序缓存与胶囊缓存）。
@@ -3066,55 +3266,171 @@ class AlbumLibraryStore extends ChangeNotifier {
         .toList(growable: false);
   }
 
-  /// 全局搜索匹配的照片瞬间与悄悄话，返回照片条目及命中原因摘要（支持全拼/首字母/中英混合）。
+  /// 全局搜索匹配的照片瞬间与悄悄话，返回照片条目及命中原因摘要（支持全拼/首字母/中英混合及多词空格组合 AND 检索）。
   List<({LibraryPhotoEntry entry, String matchHint})> searchPhotos(
     String query, {
     Map<String, List<WhisperNote>>? userWhispersByPhotoId,
     Iterable<WhisperNote> Function(PhotoItem photo)? userWhispersFor,
+    bool Function(PhotoItem photo)? hasVoiceFor,
+    bool Function(PhotoItem photo)? isMutualHeartFor,
+    String? Function(PhotoItem photo)? resolvedCityFor,
   }) {
     final trimmed = query.trim();
     final q = trimmed.toLowerCase();
     if (q.isEmpty) {
       return const <({LibraryPhotoEntry entry, String matchHint})>[];
     }
+    final terms = trimmed
+        .split(RegExp(r'\s+'))
+        .map((t) => t.trim())
+        .where((t) => t.isNotEmpty)
+        .take(8)
+        .toList(growable: false);
+    if (terms.isEmpty) {
+      return const <({LibraryPhotoEntry entry, String matchHint})>[];
+    }
+
+    String? matchSingleTerm(
+      LibraryPhotoEntry entry,
+      String term, {
+      required List<WhisperNote> Function() loadWhispers,
+      required bool hasVoice,
+      required bool isMutualHeart,
+      required String resolvedCity,
+    }) {
+      final p = entry.photo;
+      final tLower = term.toLowerCase();
+      if (OfflinePinyinHelper.matches(p.caption, term)) {
+        return p.caption;
+      }
+      if (OfflinePinyinHelper.matches(p.location, term)) {
+        return '地点 · ${p.location}';
+      }
+      if (resolvedCity.isNotEmpty &&
+          OfflinePinyinHelper.matches(resolvedCity, term)) {
+        return '城市 · $resolvedCity';
+      }
+      if (OfflinePinyinHelper.matches(p.dateLabel, term)) {
+        return '日期 · ${p.dateLabel}';
+      }
+      final takenMs = p.takenAtMs ?? p.capturedAtEpochMs;
+      if (takenMs != null && takenMs > 0) {
+        final dt = DateTime.fromMillisecondsSinceEpoch(takenMs);
+        final yearText = '${dt.year}';
+        if (yearText.contains(tLower) ||
+            '${dt.year}.${dt.month.toString().padLeft(2, '0')}'.contains(
+              tLower,
+            )) {
+          return '日期 · ${p.dateLabel.isNotEmpty ? p.dateLabel : yearText}';
+        }
+      }
+      if (OfflinePinyinHelper.matches(p.weatherTag, term)) {
+        return '天气 · ${p.weatherTag}';
+      }
+      if (p.isLivePhoto && _matchesLiveSearch(tLower)) {
+        return '动态照片 · LIVE';
+      }
+      if (p.isAnimatedImage && _matchesAnimatedImageSearch(tLower)) {
+        return '动态照片 · GIF';
+      }
+      for (final rawTag in p.effectiveAutoTags) {
+        if (OfflinePinyinHelper.matches(rawTag, term)) {
+          return '画面 · $rawTag';
+        }
+      }
+      for (final cat in VisionCategory.values) {
+        if (p.matchesVisionCategory(cat) &&
+            (OfflinePinyinHelper.matches(cat.label, term) ||
+                cat.keywords.any(
+                  (kw) => OfflinePinyinHelper.matches(kw, term),
+                ))) {
+          return '画面 · ${cat.label}';
+        }
+      }
+      final allWhispers = loadWhispers();
+      for (final w in allWhispers) {
+        if (OfflinePinyinHelper.matches(w.text, term) ||
+            OfflinePinyinHelper.matches(w.author, term)) {
+          return '悄悄话 · ${w.author}：${w.text}';
+        }
+      }
+      if (allWhispers.isNotEmpty && _matchesWhisperFacetKeyword(tLower)) {
+        return '有悄悄话 · ${allWhispers.first.text}';
+      }
+      if (hasVoice && _matchesVoiceFacetKeyword(tLower)) {
+        return '有留声';
+      }
+      if (isMutualHeart && _matchesMutualHeartFacetKeyword(tLower)) {
+        return '双方比心';
+      }
+      return null;
+    }
+
     final results = <({LibraryPhotoEntry entry, String matchHint})>[];
     for (final entry in orderedPhotoEntries) {
       final p = entry.photo;
-      String? hint;
-      if (OfflinePinyinHelper.matches(p.caption, trimmed)) {
-        hint = p.caption;
-      } else if (OfflinePinyinHelper.matches(p.location, trimmed)) {
-        hint = '地点 · ${p.location}';
-      } else if (p.resolvedCity != null &&
-          OfflinePinyinHelper.matches(p.resolvedCity!, trimmed)) {
-        hint = '城市 · ${p.resolvedCity!}';
-      } else if (OfflinePinyinHelper.matches(p.dateLabel, trimmed)) {
-        hint = '日期 · ${p.dateLabel}';
-      } else if (OfflinePinyinHelper.matches(p.weatherTag, trimmed)) {
-        hint = '天气 · ${p.weatherTag}';
-      } else if (p.isLivePhoto && _matchesLiveSearch(q)) {
-        hint = '动态照片 · LIVE';
-      } else if (p.isAnimatedImage && _matchesAnimatedImageSearch(q)) {
-        hint = '动态照片 · GIF';
-      } else {
-        final allWhispers = _searchableWhispers(
-          p.presetWhispers,
-          userWhispersFor?.call(p) ?? userWhispersByPhotoId?[p.id],
+      List<WhisperNote>? cachedWhispers;
+      List<WhisperNote> loadWhispers() => cachedWhispers ??= _searchableWhispers(
+        p.presetWhispers,
+        userWhispersFor?.call(p) ?? userWhispersByPhotoId?[p.id],
+      ).toList(growable: false);
+      final hasVoice = hasVoiceFor?.call(p) ?? false;
+      final isMutual = isMutualHeartFor?.call(p) ?? false;
+      final resolvedCity =
+          resolvedCityFor?.call(p)?.trim() ??
+          OfflineGeoCatalog.resolvePhoto(p)?.city.trim() ??
+          p.resolvedCity?.trim() ??
+          '';
+
+      if (terms.length == 1) {
+        final hint = matchSingleTerm(
+          entry,
+          terms.first,
+          loadWhispers: loadWhispers,
+          hasVoice: hasVoice,
+          isMutualHeart: isMutual,
+          resolvedCity: resolvedCity,
         );
-        for (final w in allWhispers) {
-          if (OfflinePinyinHelper.matches(w.text, trimmed) ||
-              OfflinePinyinHelper.matches(w.author, trimmed)) {
-            hint = '悄悄话 · ${w.author}：${w.text}';
-            break;
-          }
+        if (hint != null) {
+          results.add((entry: entry, matchHint: hint));
+        }
+        continue;
+      }
+
+      final hints = <String>[];
+      var allMatched = true;
+      for (final term in terms) {
+        final hint = matchSingleTerm(
+          entry,
+          term,
+          loadWhispers: loadWhispers,
+          hasVoice: hasVoice,
+          isMutualHeart: isMutual,
+          resolvedCity: resolvedCity,
+        );
+        if (hint == null) {
+          allMatched = false;
+          break;
+        }
+        if (!hints.contains(hint)) {
+          hints.add(hint);
         }
       }
-      if (hint != null) {
-        results.add((entry: entry, matchHint: hint));
+      if (allMatched) {
+        results.add((entry: entry, matchHint: hints.take(2).join(' · ')));
       }
     }
     return results;
   }
+
+  static bool _matchesWhisperFacetKeyword(String q) =>
+      q == '悄悄话' || q == '有悄悄话' || q == '留言' || q == 'qqh' || q == 'qiaoqiaohua';
+
+  static bool _matchesVoiceFacetKeyword(String q) =>
+      q == '留声' || q == '有留声' || q == '语音' || q == 'ls' || q == 'liusheng';
+
+  static bool _matchesMutualHeartFacetKeyword(String q) =>
+      q == '比心' || q == '双方比心' || q == '挚爱' || q == '双人挚爱' || q == 'bx';
 
   Iterable<WhisperNote> _searchableWhispers(
     List<WhisperNote> preset,
@@ -3562,6 +3878,7 @@ class AlbumLibraryStore extends ChangeNotifier {
       }
     }
     notifyListeners();
+    _releaseAlbumNotifierIfIdle(albumId);
     var deletionCommitted = false;
     try {
       await _finishDeletion();
@@ -5232,6 +5549,7 @@ class AlbumLibraryStore extends ChangeNotifier {
       _prefs = _prefs.copyWith(clearClockAlbumFilterId: true);
     }
     _notifyLibraryDataChanged();
+    _releaseAlbumNotifierIfIdle(albumId);
     _scheduleWrite();
     try {
       await flushChanges();
@@ -5714,6 +6032,50 @@ class AlbumLibraryStore extends ChangeNotifier {
     return '$y.$m.$d';
   }
 
+  /// 生成 `< 20KB` 首屏极速启动摘要（V12.0 M2 `P-05`），严格排除任何暗室与不可公开路径。
+  StartupHomeDigest buildStartupDigest() {
+    final activePack = activeThemePack;
+    var totalPhotoCount = 0;
+    final cards = <StartupDigestAlbumCard>[];
+    for (final album in _albums) {
+      totalPhotoCount += album.photos.length;
+      if (cards.length >= StartupDigestService.maxCards) {
+        continue;
+      }
+      final coverPhoto = album.coverPhotoOrNull;
+      if (coverPhoto == null) continue;
+      final coverPath = coverPhoto.assetPath.trim();
+      if (!StartupDigestService.isSafePublicCoverPath(coverPath)) {
+        continue;
+      }
+      final sha = coverPhoto.sha256?.trim().toLowerCase();
+      final thumbPath = PhotoImageProviders.cachedDiskThumbnailPath(sha);
+      cards.add(
+        StartupDigestAlbumCard(
+          albumId: album.albumId,
+          title: album.title,
+          coverPath: coverPath,
+          sha256: sha,
+          diskThumbPath:
+              (thumbPath != null &&
+                  StartupDigestService.isSafePublicCoverPath(thumbPath))
+              ? thumbPath
+              : null,
+          photoCount: album.photos.length,
+        ),
+      );
+    }
+    return StartupHomeDigest(
+      themePackId: activePack.id.name,
+      isDark: activePack.isDark,
+      coupleLabel: _coupleLabel,
+      anniversaryDate: _anniversaryDate,
+      albumCount: _albums.length,
+      photoCount: totalPhotoCount,
+      cards: List<StartupDigestAlbumCard>.unmodifiable(cards),
+    );
+  }
+
   void _scheduleWrite({
     bool bumpVersion = true,
     Duration delay = const Duration(milliseconds: 350),
@@ -5729,6 +6091,14 @@ class AlbumLibraryStore extends ChangeNotifier {
     }
     _debounce = Timer(delay, () {
       _debounce = null;
+      if (_disposed || _storageFrozen) return;
+      if (ScrollAwareIoScheduler.instance.isBusy) {
+        ScrollAwareIoScheduler.instance.scheduleDeferred(
+          'library_store_write',
+          () => _persist().catchError((Object _) {}),
+        );
+        return;
+      }
       unawaited(_persist().catchError((Object _) {}));
     });
   }
@@ -5737,6 +6107,7 @@ class AlbumLibraryStore extends ChangeNotifier {
   Future<void> flushChanges() async {
     _debounce?.cancel();
     _debounce = null;
+    ScrollAwareIoScheduler.instance.cancel('library_store_write');
     if (_storageFrozen) {
       if (_persistedVersion < _version) {
         _pendingWriteWhileFrozen = true;
@@ -5816,6 +6187,10 @@ class AlbumLibraryStore extends ChangeNotifier {
       if (_committedVaultTransferOpIds.isNotEmpty)
         'committedVaultTransferOpIds': List<String>.of(
           _committedVaultTransferOpIds,
+        ),
+      if (_dismissedSmartClusterIds.isNotEmpty)
+        'dismissedSmartClusterIds': List<String>.of(
+          _dismissedSmartClusterIds,
         ),
       if (_heldVaultDeletions.isNotEmpty)
         'heldVaultDeletions': _heldVaultDeletions.map(
@@ -6816,6 +7191,8 @@ class AlbumLibraryStore extends ChangeNotifier {
   void notifyListeners() {
     _libraryRevision++;
     _invalidateQueryCaches();
+    _libraryRevisionNotifier.value = _libraryRevision;
+    _syncAlbumRevisionNotifiers();
     super.notifyListeners();
     _notifySnapshotSyncListeners();
   }
@@ -6828,11 +7205,74 @@ class AlbumLibraryStore extends ChangeNotifier {
     onPhotosTransferredToVault = null;
     _vaultTransferListeners.clear();
     _snapshotSyncListeners.clear();
+    _debounce?.cancel();
+    _debounce = null;
+    ScrollAwareIoScheduler.instance.cancel('library_store_write');
     unawaited(flush().catchError((Object _) {}));
     lastPersistenceErrorNotifier.dispose();
     pendingImportFilesNotifier.dispose();
     _themeSelectionNotifier.dispose();
+    _libraryRevisionNotifier.dispose();
+    _preferencesRevisionNotifier.dispose();
+    _albumListStructureRevisionNotifier.dispose();
+    for (final notifier in _albumRevisionNotifiers.values) {
+      notifier.dispose();
+    }
+    _albumRevisionNotifiers.clear();
+    _albumTrackedSignatures.clear();
     super.dispose();
+  }
+}
+
+class _ScopedLibraryIntValueListenable implements ValueListenable<int> {
+  _ScopedLibraryIntValueListenable(
+    this._isStoreDisposed,
+    this._acquire,
+    this._releaseIfUnused,
+    this._readCurrent,
+  );
+
+  final bool Function() _isStoreDisposed;
+  final ValueNotifier<int> Function() _acquire;
+  final void Function() _releaseIfUnused;
+  final int Function() _readCurrent;
+  final List<VoidCallback> _listeners = <VoidCallback>[];
+  ValueNotifier<int>? _backing;
+
+  @override
+  int get value => _backing?.value ?? _readCurrent();
+
+  void _onBackingChanged() {
+    final snapshot = List<VoidCallback>.of(_listeners);
+    for (final cb in snapshot) {
+      cb();
+    }
+  }
+
+  @override
+  void addListener(VoidCallback listener) {
+    if (_isStoreDisposed()) return;
+    if (_listeners.isEmpty) {
+      final backing = _acquire();
+      _backing = backing;
+      backing.addListener(_onBackingChanged);
+    }
+    _listeners.add(listener);
+  }
+
+  @override
+  void removeListener(VoidCallback listener) {
+    _listeners.remove(listener);
+    if (_listeners.isEmpty) {
+      final backing = _backing;
+      _backing = null;
+      if (backing != null && !_isStoreDisposed()) {
+        try {
+          backing.removeListener(_onBackingChanged);
+        } catch (_) {}
+      }
+      _releaseIfUnused();
+    }
   }
 }
 

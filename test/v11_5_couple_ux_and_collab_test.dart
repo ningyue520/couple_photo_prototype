@@ -513,7 +513,7 @@ void main() {
     );
 
     testWidgets(
-      '同步中心大白话主屏 + 高级区二级折叠（6 格对称矩阵、指纹 2+1 独占满行）+ 320×568@1.5x 与共管中心 1024×768 零溢出',
+      '同步中心开箱即用极简主屏（彻底移除臃肿高级板块）+ 320×568@1.5x 与共管中心 1024×768 零溢出',
       (tester) async {
         final pair = await _createPairedStores();
         addTearDown(() {
@@ -522,7 +522,7 @@ void main() {
         });
         await pair.me.addPhoto(photoId: 'sc_p1', albumId: 'alb_sc');
 
-        // 1. 极端窄屏大字 320×568 @1.5x 验证主屏大白话 + 展开二级高级审计零溢出
+        // 1. 极端窄屏大字 320×568 @1.5x 验证极简主屏与连线码弹窗零溢出
         final narrowErrors = await _pumpWithErrorCapture(
           tester,
           CoupleSyncCenterPage(
@@ -539,48 +539,56 @@ void main() {
           findsOneWidget,
         );
         expect(
+          find.byKey(const Key('sync_simple_sync_now_btn')),
+          findsOneWidget,
+        );
+        expect(find.byKey(const Key('scan_lan_qr_btn')), findsOneWidget);
+        expect(
+          find.byKey(const Key('sync_show_my_lan_qr_btn')),
+          findsOneWidget,
+        );
+        expect(find.byKey(const Key('bandwidth_policy_card')), findsOneWidget);
+        expect(
           find.byKey(const Key('sync_center_add_device_btn')),
           findsOneWidget,
         );
-        // 高级区默认折叠，WebDAV/云中继/流量审计不堆砌主屏
         expect(
-          find.byKey(const Key('sync_advanced_section_panel')),
-          findsNothing,
-        );
-
-        final advToggle = find.byKey(const Key('sync_advanced_section_toggle'));
-        await tester.ensureVisible(advToggle);
-        await tester.tap(advToggle);
-        await tester.pump();
-        await tester.pump(const Duration(milliseconds: 280));
-        expect(
-          find.byKey(const Key('sync_advanced_section_panel')),
+          find.byKey(const Key('sync_privacy_vault_footnote')),
           findsOneWidget,
         );
-        // 验证 6 格对称状态矩阵（无 attentionNeeded 第 7 质数孤格）
-        for (final status in const <CoupleSyncStatus>[
-          CoupleSyncStatus.soloOffline,
-          CoupleSyncStatus.pairedIdle,
-          CoupleSyncStatus.lanRealtime,
-          CoupleSyncStatus.webdavSyncing,
-          CoupleSyncStatus.cloudRealtime,
-          CoupleSyncStatus.pendingOfflineQueue,
-        ]) {
-          expect(
-            find.byKey(Key('sync_status_tile_${status.storageValue}')),
-            findsOneWidget,
-          );
-        }
+        // 旧臃肿专业极客板块已彻底移除
         expect(
-          find.byKey(
-            Key(
-              'sync_status_tile_${CoupleSyncStatus.attentionNeeded.storageValue}',
-            ),
-          ),
+          find.byKey(const Key('sync_advanced_section_panel')),
+          findsNothing,
+        );
+        expect(
+          find.byKey(const Key('sync_advanced_section_toggle')),
+          findsNothing,
+        );
+        expect(find.byKey(const Key('sync_six_status_card')), findsNothing);
+        expect(
+          find.byKey(const Key('sync_transport_config_card')),
+          findsNothing,
+        );
+        expect(find.byKey(const Key('traffic_audit_table_card')), findsNothing);
+        expect(
+          find.byKey(const Key('checkpoint_consistency_card')),
           findsNothing,
         );
 
-        // 2. 共管中心 1024×768 零三栏挤压且 4 Tab 与单人 0 外联弹层均零溢出
+        // 极窄屏大字下点开「出示我的连线码」纯净弹窗同样零溢出
+        final qrBtn = find.byKey(const Key('sync_show_my_lan_qr_btn'));
+        await tester.ensureVisible(qrBtn);
+        await tester.tap(qrBtn);
+        await tester.pump();
+        await tester.pump(const Duration(milliseconds: 280));
+        expect(find.byKey(const Key('sync_my_lan_qr_dialog')), findsOneWidget);
+        expect(tester.takeException(), isNull);
+        await tester.tap(find.byKey(const Key('sync_qr_dialog_close_btn')));
+        await tester.pump();
+        await tester.pump(const Duration(milliseconds: 200));
+
+        // 2. 共管中心 1024×768 零三栏挤压且 4 Tab 与本机隐私说明弹层均零溢出
         final soloStore = CoupleSpaceStore();
         addTearDown(soloStore.dispose);
         final coManageErrors = await _pumpWithErrorCapture(

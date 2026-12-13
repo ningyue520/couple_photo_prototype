@@ -805,7 +805,7 @@ class MediaImportController(
                 if (!isAnimated) {
                     val embedded = MotionPhotoParser.findEmbeddedVideoCandidates(temporary)
                     precomputedCandidates = embedded
-                    if (embedded.isEmpty()) {
+                    if (!MotionPhotoParser.shouldSkipSpaceSaverTranscode(temporary, embedded)) {
                         val reencoded = transcodeHighResStillIfNeeded(
                             id = id,
                             index = index,
@@ -1137,17 +1137,13 @@ class MediaImportController(
                 ExifInterface.TAG_ORIENTATION,
                 ExifInterface.ORIENTATION_NORMAL,
             )
-            if (orientation in listOf(
-                    ExifInterface.ORIENTATION_ROTATE_90,
-                    ExifInterface.ORIENTATION_ROTATE_270,
-                    ExifInterface.ORIENTATION_TRANSPOSE,
-                    ExifInterface.ORIENTATION_TRANSVERSE,
-                )
-            ) {
-                val previous = width
-                width = height
-                height = previous
-            }
+            val (normalizedW, normalizedH) = MotionPhotoParser.normalizeExifDimensions(
+                width,
+                height,
+                orientation,
+            )
+            width = normalizedW
+            height = normalizedH
         }
         val createdAtMs = file.lastModified().takeIf { it > 0 } ?: System.currentTimeMillis()
         val taken = resolveTakenTime(exif, mediaStoreTakenMs, createdAtMs)

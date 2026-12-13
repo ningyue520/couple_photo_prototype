@@ -72,6 +72,261 @@ object LibraryStateWalSpec {
         val walCorrupted: Boolean,
     )
 
+    data class DiskStateReadOutcome(
+        val content: String?,
+        val exists: Boolean,
+        val hasError: Boolean,
+        val errorCode: String? = null,
+        val recoveredFromBackup: Boolean = false,
+    )
+
+    /**
+     * 轻量纯 Kotlin RFC-8259 JSON 对象语法校验器（零 Android `org.json` 桩依赖，JVM 与 ART 表现 100% 一致）。
+     */
+    fun isStrictJsonObject(raw: String?): Boolean {
+        if (raw == null) return false
+        val s = raw.trim()
+        if (s.length < 2 || s.first() != '{' || s.last() != '}') return false
+        var i = 0
+        val n = s.length
+
+        fun skipWs() {
+            while (i < n && (s[i] == ' ' || s[i] == '\n' || s[i] == '\r' || s[i] == '\t')) i++
+        }
+
+        fun parseString(): Boolean {
+            if (i >= n || s[i] != '"') return false
+            i++
+            while (i < n) {
+                val c = s[i++]
+                if (c == '"') return true
+                if (c.code < 0x20) return false
+                if (c == '\\') {
+                    if (i >= n) return false
+                    val esc = s[i++]
+                    if (esc == 'u') {
+                        if (i + 4 > n) return false
+                        for (k in 0 until 4) {
+                            val h = s[i++]
+                            val ok = (h in '0'..'9') || (h in 'a'..'f') || (h in 'A'..'F')
+                            if (!ok) return false
+                        }
+                    } else if (esc !in "\"\\/bfnrt") {
+                        return false
+                    }
+                }
+            }
+            return false
+        }
+
+        fun parseNumber(): Boolean {
+            if (i < n && s[i] == '-') i++
+            if (i >= n || s[i] !in '0'..'9') return false
+            if (s[i] == '0') {
+                i++
+            } else {
+                while (i < n && s[i] in '0'..'9') i++
+            }
+            if (i < n && s[i] == '.') {
+                i++
+                if (i >= n || s[i] !in '0'..'9') return false
+                while (i < n && s[i] in '0'..'9') i++
+            }
+            if (i < n && (s[i] == 'e' || s[i] == 'E')) {
+                i++
+                if (i < n && (s[i] == '+' || s[i] == '-')) i++
+                if (i >= n || s[i] !in '0'..'9') return false
+                while (i < n && s[i] in '0'..'9') i++
+            }
+            return true
+        }
+
+        fun parseLiteral(lit: String): Boolean {
+            if (!s.regionMatches(i, lit, 0, lit.length)) return false
+            i += lit.length
+            return true
+        }
+
+        fun parseValue(depth: Int): Boolean {
+            if (depth > 64) return false
+            skipWs()
+            if (i >= n) return false
+            return when (s[i]) {
+                '"' -> parseString()
+                '{' -> {
+                    i++
+                    skipWs()
+                    if (i < n && s[i] == '}') {
+                        i++
+                        true
+                    } else {
+                        while (true) {
+                            skipWs()
+                            if (!parseString()) return false
+                            skipWs()
+                            if (i >= n || s[i] != ':') return false
+                            i++
+                            if (!parseValue(depth + 1)) return false
+                            skipWs()
+                            if (i >= n) return false
+                            if (s[i] == '}') {
+                                i++
+                                return true
+                            }
+                            if (s[i] != ',') return false
+                            i++
+                        }
+                        false
+                    }
+                }
+                '[' -> {
+                    i++
+                    skipWs()
+                    if (i < n && s[i] == ']') {
+                        i++
+                        true
+                    } else {
+                        while (true) {
+                            if (!parseValue(depth + 1)) return false
+                            skipWs()
+                            if (i >= n) return false
+                            if (s[i] == ']') {
+                                i++
+                                return true
+                            }
+                            if (s[i] != ',') return false
+                            i++
+                        }
+                        false
+                    }
+                }
+                't' -> parseLiteral("true")
+                'f' -> parseLiteral("false")
+                'n' -> parseLiteral("null")
+                '-', in '0'..'9' -> parseNumber()
+                else -> false
+            }
+        }
+
+        if (!parseValue(0)) return false
+        skipWs()
+        return i == n
+    }
+
+    /**
+     * 精确区分「首次安装文件不存在」、「底层瞬时 I/O 读取异常」与「真实 JSON 损坏」：
+     * - 主备均不存在 -> `exists = false, hasError = false, content = null`
+     * - 主文件或备份可读且为合法 JSON 对象 -> `exists = true, hasError = false, content = ...`
+     * - 主文件可读但非合法 JSON，且备份未能挽救 -> 返回原损坏文本供旧 `read` 通道触发 `FormatException`，
+     *   同时通过 `errorCode = CODE_CORRUPT_STATE` 让 `readDetailed` 精确上报损坏码；
+     * - 主/备读取抛出 I/O 异常且无任何可读损坏文本 -> `hasError = true, errorCode = classifiedIoCode`（绝不伪装为 `corrupt_state`）。
+     */
+    fun evaluateDiskStateWithBackup(
+        file: File,
+        backup: File,
+        jsonValidator: (String) -> Boolean = ::isStrictJsonObject,
+    ): DiskStateReadOutcome {
+        val primaryExists = file.exists()
+        val backupExists = backup.exists()
+        if (!primaryExists && !backupExists) {
+            return DiskStateReadOutcome(
+                content = null,
+                exists = false,
+                hasError = false,
+                errorCode = null,
+                recoveredFromBackup = false,
+            )
+        }
+        var primaryText: String? = null
+        var primaryIoCode: String? = null
+        if (primaryExists) {
+            try {
+                if (!file.isFile) {
+                    primaryIoCode = ErrorClassifier.CODE_IO_ERROR
+                } else {
+                    primaryText = file.readText(Charsets.UTF_8)
+                    if (jsonValidator(primaryText)) {
+                        return DiskStateReadOutcome(
+                            content = primaryText,
+                            exists = true,
+                            hasError = false,
+                            errorCode = null,
+                            recoveredFromBackup = false,
+                        )
+                    }
+                }
+            } catch (error: Exception) {
+                primaryIoCode = ErrorClassifier.classify(error, ErrorClassifier.CODE_IO_ERROR)
+            }
+        }
+
+        var backupIoCode: String? = null
+        var backupCorrupt = false
+        if (backupExists) {
+            try {
+                if (!backup.isFile) {
+                    backupIoCode = ErrorClassifier.CODE_IO_ERROR
+                } else {
+                    val backupText = backup.readText(Charsets.UTF_8)
+                    if (jsonValidator(backupText)) {
+                        return DiskStateReadOutcome(
+                            content = backupText,
+                            exists = true,
+                            hasError = false,
+                            errorCode = null,
+                            recoveredFromBackup = true,
+                        )
+                    }
+                    backupCorrupt = true
+                }
+            } catch (error: Exception) {
+                backupIoCode = ErrorClassifier.classify(error, ErrorClassifier.CODE_IO_ERROR)
+            }
+        }
+
+        if (primaryText != null) {
+            // Preserve unreadable primary text for legacy `read` callers while marking corrupt_state for `readDetailed`.
+            return DiskStateReadOutcome(
+                content = primaryText,
+                exists = true,
+                hasError = false,
+                errorCode = ErrorClassifier.CODE_CORRUPT_STATE,
+                recoveredFromBackup = false,
+            )
+        }
+
+        val resolvedError = primaryIoCode
+            ?: backupIoCode
+            ?: if (backupCorrupt) ErrorClassifier.CODE_CORRUPT_STATE else ErrorClassifier.CODE_IO_ERROR
+        return DiskStateReadOutcome(
+            content = null,
+            exists = true,
+            hasError = true,
+            errorCode = resolvedError,
+            recoveredFromBackup = false,
+        )
+    }
+
+    fun buildReadDetailedPayload(outcome: DiskStateReadOutcome): Map<String, Any?> {
+        if (outcome.hasError || outcome.errorCode != null) {
+            return mapOf(
+                "ok" to false,
+                "exists" to outcome.exists,
+                "errorCode" to (outcome.errorCode ?: ErrorClassifier.CODE_IO_ERROR),
+                "recoveredFromBackup" to false,
+            )
+        }
+        val payload = mutableMapOf<String, Any?>(
+            "ok" to true,
+            "exists" to outcome.exists,
+            "recoveredFromBackup" to outcome.recoveredFromBackup,
+        )
+        if (outcome.content != null) {
+            payload["content"] = outcome.content
+        }
+        return payload
+    }
+
     fun createDocumentsTableSql(): String =
         """
         CREATE TABLE IF NOT EXISTS $TABLE_DOCUMENTS (

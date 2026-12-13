@@ -251,6 +251,8 @@ class PhotoSearchFilter {
     this.onlyWithVoice = false,
     this.onlyWithWhisper = false,
     this.onlyFeatured = false,
+    this.onlyMutualHeart = false,
+    this.city,
     this.colorTone,
   });
 
@@ -261,7 +263,14 @@ class PhotoSearchFilter {
   final bool onlyWithVoice;
   final bool onlyWithWhisper;
   final bool onlyFeatured;
+  final bool onlyMutualHeart;
+  final String? city;
   final PhotoColorTone? colorTone;
+
+  String? get normalizedCity {
+    final trimmed = city?.trim();
+    return (trimmed == null || trimmed.isEmpty) ? null : trimmed;
+  }
 
   bool get isEmpty =>
       !onlyCouple &&
@@ -269,6 +278,8 @@ class PhotoSearchFilter {
       !onlyWithVoice &&
       !onlyWithWhisper &&
       !onlyFeatured &&
+      !onlyMutualHeart &&
+      normalizedCity == null &&
       colorTone == null;
 
   bool get isNotEmpty => !isEmpty;
@@ -280,6 +291,8 @@ class PhotoSearchFilter {
     if (onlyWithVoice) count++;
     if (onlyWithWhisper) count++;
     if (onlyFeatured) count++;
+    if (onlyMutualHeart) count++;
+    if (normalizedCity != null) count++;
     if (colorTone != null) count++;
     return count;
   }
@@ -290,15 +303,23 @@ class PhotoSearchFilter {
     bool? onlyWithVoice,
     bool? onlyWithWhisper,
     bool? onlyFeatured,
+    bool? onlyMutualHeart,
+    String? city,
+    bool clearCity = false,
     PhotoColorTone? colorTone,
     bool clearColorTone = false,
   }) {
+    final nextCity = clearCity ? null : (city ?? this.city);
+    final normalizedNextCity =
+        (nextCity == null || nextCity.trim().isEmpty) ? null : nextCity.trim();
     return PhotoSearchFilter(
       onlyCouple: onlyCouple ?? this.onlyCouple,
       onlyMotion: onlyMotion ?? this.onlyMotion,
       onlyWithVoice: onlyWithVoice ?? this.onlyWithVoice,
       onlyWithWhisper: onlyWithWhisper ?? this.onlyWithWhisper,
       onlyFeatured: onlyFeatured ?? this.onlyFeatured,
+      onlyMutualHeart: onlyMutualHeart ?? this.onlyMutualHeart,
+      city: normalizedNextCity,
       colorTone: clearColorTone ? null : (colorTone ?? this.colorTone),
     );
   }
@@ -489,9 +510,11 @@ class LibraryQuerySelector {
     required bool Function(PhotoItem photo) hasVoice,
     required bool Function(PhotoItem photo) hasWhisper,
     required bool Function(PhotoItem photo) isFeatured,
+    bool Function(PhotoItem photo)? isMutualHeart,
     Set<String> trashedPhotoIds = const <String>{},
   }) {
     if (entries.isEmpty) return const <LibraryPhotoEntry>[];
+    final targetCity = filter.normalizedCity;
     final matched = <LibraryPhotoEntry>[];
     for (final entry in entries) {
       final photo = entry.photo;
@@ -502,6 +525,20 @@ class LibraryQuerySelector {
       if (filter.onlyWithVoice && !hasVoice(photo)) continue;
       if (filter.onlyWithWhisper && !hasWhisper(photo)) continue;
       if (filter.onlyFeatured && !isFeatured(photo)) continue;
+      if (filter.onlyMutualHeart &&
+          !(isMutualHeart ?? isFeatured)(photo)) {
+        continue;
+      }
+      if (targetCity != null) {
+        final resolved = OfflineGeoCatalog.resolvePhoto(photo)?.city.trim() ?? '';
+        final rawCity = photo.resolvedCity?.trim() ?? '';
+        final rawLoc = photo.location.trim();
+        if (resolved != targetCity &&
+            rawCity != targetCity &&
+            !rawLoc.contains(targetCity)) {
+          continue;
+        }
+      }
       if (filter.colorTone != null &&
           !PhotoColorTone.tonesForPhoto(photo).contains(filter.colorTone)) {
         continue;

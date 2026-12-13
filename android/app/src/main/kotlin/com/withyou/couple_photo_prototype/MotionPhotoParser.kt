@@ -66,25 +66,64 @@ object MotionPhotoParser {
     private val QUICK_OEM_MARKERS = listOf(
         "MotionPhoto_Data",
         "MotionPhoto",
+        "MotionPhotoVideo",
+        "MotionPhotoPresentationTimestampUs",
         "MicroVideo",
         "LivePhoto",
+        "LivePhotoVideo",
         "Live_Photo",
         "MiCamera",
+        "MiLivePhoto",
+        "HyperOS",
         "OpCamera",
         "Oplus",
+        "OplusLivePhoto",
+        "ColorOS",
         "HwCamera",
+        "Honor",
+        "MagicOS",
         "Meizu",
         "Flyme",
         "vivo",
+        "OriginOS",
         "SEFT",
         "LIVE_",
     )
 
+    /**
+     * R-04 (B-13)：仅匹配明确的“实况照片专用”结构化厂商标记，绝不包含普通静态照 EXIF 中常见的
+     * 品牌名/系统名/相机名（如 Honor/vivo/Xiaomi/OPPO/Oplus/Huawei/Meizu/HyperOS/ColorOS/OriginOS/MagicOS/Flyme/MiCamera/OpCamera/HwCamera）。
+     */
+    private val STRICT_LIVE_OEM_MARKERS = listOf(
+        "MotionPhoto_Data",
+        "MotionPhotoVideo",
+        "MotionPhotoPresentationTimestampUs",
+        "LivePhotoVideo",
+        "OplusLivePhoto",
+        "OplusMotionPhotoOffset",
+        "MiLivePhoto",
+        "MiMotionPhotoOffset",
+        "HwLivePhoto",
+        "HwLivePhotoOffset",
+        "HonorLivePhoto",
+        "HonorMotionPhotoOffset",
+        "VivoLivePhoto",
+        "Live_Photo",
+    )
+
+    private val STRUCTURED_LIVE_TRAILER_REGEX = Regex(
+        """(?i)\bLIVE_(?:PHOTO|\d{4,})\b""",
+    )
+
+    private val VIDEO_MIME_OR_SEMANTIC_REGEX = Regex(
+        """(?i)(?:MotionPhoto(?:Video)?|LivePhotoVideo|video/(?:mp4|hevc|x-m4v|quicktime))""",
+    )
+
     private val KNOWN_VIDEO_BRANDS = setOf(
         "isom", "iso2", "iso3", "iso4", "iso5", "iso6",
-        "mp41", "mp42", "mp71", "avc1", "m4v ", "M4V ",
-        "qt  ", "3gp4", "3gp5", "3gp6", "3g2a", "f4v ",
-        "mmp4", "dash", "msnv", "nvr1", "ndmp",
+        "mp41", "mp42", "mp71", "mp4v", "avc1", "hvc1", "hev1", "av01",
+        "m4v ", "M4V ", "qt  ", "3gp4", "3gp5", "3gp6", "3gp7", "3gp8", "3gp9",
+        "3g2a", "f4v ", "mmp4", "dash", "msnv", "nvr1", "ndmp",
     )
 
     private val PURE_STILL_IMAGE_BRANDS = setOf(
@@ -99,13 +138,13 @@ object MotionPhotoParser {
     )
 
     private val MOTION_PHOTO_FLAG_REGEX = Regex(
-        """(?i)(?:[A-Za-z0-9_-]+:)?(?:MotionPhoto|LivePhoto|IsLivePhoto)\s*=\s*["'](?:1|true)["']|<[A-Za-z0-9_-]*:?(?:MotionPhoto|LivePhoto|IsLivePhoto)>\s*(?:1|true)\s*</[A-Za-z0-9_-]*:?(?:MotionPhoto|LivePhoto|IsLivePhoto)>""",
+        """(?i)(?:[A-Za-z0-9_-]+:)?(?:MotionPhoto|LivePhoto|IsLivePhoto)\s*=\s*["'](?:1|true)["']|(?:[A-Za-z0-9_-]+:)?MotionPhotoPresentationTimestampUs\s*=\s*["'][1-9]\d*["']|<[A-Za-z0-9_-]*:?(?:MotionPhoto|LivePhoto|IsLivePhoto)>\s*(?:1|true)\s*</[A-Za-z0-9_-]*:?(?:MotionPhoto|LivePhoto|IsLivePhoto)>""",
     )
     private val MICRO_VIDEO_FLAG_REGEX = Regex(
         """(?i)(?:[A-Za-z0-9_-]+:)?(?:MicroVideo|LivePhoto|IsLivePhoto)\s*=\s*["'](?:1|true)["']|<[A-Za-z0-9_-]*:?(?:MicroVideo|LivePhoto|IsLivePhoto)>\s*(?:1|true)\s*</[A-Za-z0-9_-]*:?(?:MicroVideo|LivePhoto|IsLivePhoto)>""",
     )
     private val MICRO_VIDEO_OFFSET_REGEX = Regex(
-        """(?i)(?:[A-Za-z0-9_-]+:)?(?:MicroVideoOffset|MotionPhotoOffset|LivePhotoOffset|VideoOffset)\s*=\s*["'](\d+)["']|<[A-Za-z0-9_-]*:?(?:MicroVideoOffset|MotionPhotoOffset|LivePhotoOffset|VideoOffset)>\s*(\d+)\s*</[A-Za-z0-9_-]*:?(?:MicroVideoOffset|MotionPhotoOffset|LivePhotoOffset|VideoOffset)>""",
+        """(?i)(?:[A-Za-z0-9_-]+:)?(?:MicroVideoOffset|MotionPhotoOffset|LivePhotoOffset|VideoOffset|OplusMotionPhotoOffset|MiMotionPhotoOffset|HwLivePhotoOffset|HonorMotionPhotoOffset)\s*=\s*["'](\d+)["']|<[A-Za-z0-9_-]*:?(?:MicroVideoOffset|MotionPhotoOffset|LivePhotoOffset|VideoOffset|OplusMotionPhotoOffset|MiMotionPhotoOffset|HwLivePhotoOffset|HonorMotionPhotoOffset)>\s*(\d+)\s*</[A-Za-z0-9_-]*:?(?:MicroVideoOffset|MotionPhotoOffset|LivePhotoOffset|VideoOffset|OplusMotionPhotoOffset|MiMotionPhotoOffset|HwLivePhotoOffset|HonorMotionPhotoOffset)>""",
     )
     private val DIRECTORY_BLOCK_REGEX = Regex(
         """(?is)<(?:[A-Za-z0-9_-]+:)?Directory\b[^>]*>.*?</(?:[A-Za-z0-9_-]+:)?Directory>""",
@@ -340,6 +379,53 @@ object MotionPhotoParser {
     }
 
     /**
+     * R-04 (B-13)：严格判断文件是否包含“结构化实况照片元数据”证据（供省空间模式跳过重编码防裁断伴生视频轨）：
+     * - 绝不把 EXIF 普通厂商名（Honor/vivo/Xiaomi/OPPO/Huawei/Meizu）或普通内嵌缩略图（FF D8 FF）或 UltraHDR GainMap Directory 误判为实况；
+     * - 仅在检测到明确的结构化 XMP 实况标记（`MotionPhoto="1"` / `MicroVideo="1"` / 正值视频偏移 / 含视频项的 `Container:Directory`）
+     *   或明确的实况专用厂商标记（`MotionPhoto_Data` / `OplusLivePhoto` / `MiLivePhoto` / `LIVE_<digits>` 等）时返回 `true`。
+     */
+    fun hasMotionPhotoHint(photoFile: File): Boolean {
+        if (!photoFile.isFile || photoFile.length() < 16L || photoFile.length() > MAX_MOTION_SCAN_FILE_BYTES) {
+            return false
+        }
+        return try {
+            RandomAccessFile(photoFile, "r").use { raf ->
+                hasStructuredMotionPhotoEvidence(raf, raf.length())
+            }
+        } catch (_: Exception) {
+            false
+        }
+    }
+
+    /**
+     * B-13：省空间模式重编码保护守卫——动图（GIF/WebP/APNG）及实况照片（含国产 Android 14-16 OEM 实况标记）
+     * 一律跳过有损重压，严防静默截断内嵌伴生视频轨。
+     */
+    fun shouldSkipSpaceSaverTranscode(
+        photoFile: File,
+        precomputedCandidates: List<EmbeddedVideoRange>? = null,
+    ): Boolean {
+        if (!photoFile.isFile || photoFile.length() < 12L) return false
+        if (isAnimatedGif(photoFile) || isAnimatedWebp(photoFile) || isAnimatedPng(photoFile)) {
+            return true
+        }
+        val candidates = precomputedCandidates ?: findEmbeddedVideoCandidates(photoFile)
+        if (candidates.isNotEmpty()) return true
+        return hasMotionPhotoHint(photoFile)
+    }
+
+    /**
+     * B-13：统一 EXIF 8 种方向标签的显示宽高归一化（纯函数，覆盖导入与导出管线）：
+     * EXIF 5(TRANSPOSE) / 6(ROTATE_90) / 7(TRANSVERSE) / 8(ROTATE_270) 交换宽高，其余保持原顺序。
+     */
+    fun normalizeExifDimensions(rawWidth: Int, rawHeight: Int, exifOrientation: Int): Pair<Int, Int> {
+        return when (exifOrientation) {
+            5, 6, 7, 8 -> rawHeight to rawWidth
+            else -> rawWidth to rawHeight
+        }
+    }
+
+    /**
      * 只读极速探测本地图片动态类型（不提取伴生视频，供内置选图器批量识别角标复用）。
      */
     fun probeMediaKind(file: File): String {
@@ -494,6 +580,57 @@ object MotionPhotoParser {
     private fun containsQuickOemHint(latin: String): Boolean {
         for (marker in QUICK_OEM_MARKERS) {
             if (latin.contains(marker, ignoreCase = true)) return true
+        }
+        return false
+    }
+
+    private fun hasStructuredMotionPhotoEvidence(raf: RandomAccessFile, fileSize: Long): Boolean {
+        val headerXmp = mutableListOf<String>()
+        extractJpegApp1Xmp(raf, fileSize, headerXmp)
+        if (headerXmp.any { hasStructuredMotionXmpEvidence(it) }) {
+            return true
+        }
+        val headScanLen = minOf(fileSize, 32L * 1024L).toInt()
+        if (headScanLen > 16) {
+            val headBytes = ByteArray(headScanLen)
+            raf.seek(0L)
+            raf.readFully(headBytes)
+            val headLatin = String(headBytes, StandardCharsets.ISO_8859_1)
+            if (containsStrictLiveOemMarker(headLatin)) {
+                return true
+            }
+        }
+        if (fileSize > 64L) {
+            val tailScanLen = minOf(fileSize, MAX_QUICK_EOI_TAIL_SCAN_BYTES.toLong()).toInt()
+            val tailBytes = ByteArray(tailScanLen)
+            raf.seek(fileSize - tailScanLen.toLong())
+            raf.readFully(tailBytes)
+            val tailLatin = String(tailBytes, StandardCharsets.ISO_8859_1)
+            if (containsStrictLiveOemMarker(tailLatin)) {
+                return true
+            }
+        }
+        return false
+    }
+
+    private fun containsStrictLiveOemMarker(latin: String): Boolean {
+        for (marker in STRICT_LIVE_OEM_MARKERS) {
+            if (latin.contains(marker, ignoreCase = true)) return true
+        }
+        return STRUCTURED_LIVE_TRAILER_REGEX.containsMatchIn(latin)
+    }
+
+    private fun hasStructuredMotionXmpEvidence(xml: String): Boolean {
+        if (MOTION_PHOTO_FLAG_REGEX.containsMatchIn(xml)) return true
+        if (MICRO_VIDEO_FLAG_REGEX.containsMatchIn(xml)) return true
+        val offsetMatch = MICRO_VIDEO_OFFSET_REGEX.find(xml)
+        if (offsetMatch != null) {
+            val rawNum = offsetMatch.groupValues.drop(1).firstOrNull { it.isNotEmpty() }
+            if ((rawNum?.toLongOrNull() ?: 0L) > 0L) return true
+        }
+        val directoryBlocks = DIRECTORY_BLOCK_REGEX.findAll(xml).map { it.value }.toList()
+        for (block in directoryBlocks) {
+            if (VIDEO_MIME_OR_SEMANTIC_REGEX.containsMatchIn(block)) return true
         }
         return false
     }
@@ -853,6 +990,8 @@ object MotionPhotoParser {
             xml.contains("Live_Photo", ignoreCase = true) ||
             xml.contains("Directory", ignoreCase = true) ||
             xml.contains("video/mp4", ignoreCase = true) ||
+            xml.contains("video/hevc", ignoreCase = true) ||
+            xml.contains("video/x-m4v", ignoreCase = true) ||
             xml.contains("video/quicktime", ignoreCase = true)
 
     private fun parseMotionPhotoV2Hints(xmp: String, fileSize: Long): List<CandidateHint> {
@@ -880,8 +1019,12 @@ object MotionPhotoParser {
                 val item = items[i]
                 if (item.length <= 0L) continue
                 val isVideoSemantic = item.semantic.equals("MotionPhoto", ignoreCase = true) ||
+                    item.semantic.equals("MotionPhotoVideo", ignoreCase = true) ||
                     item.semantic.equals("MicroVideo", ignoreCase = true) ||
                     item.semantic.equals("LivePhoto", ignoreCase = true) ||
+                    item.semantic.equals("LivePhotoVideo", ignoreCase = true) ||
+                    item.semantic.equals("OplusMotionPhoto", ignoreCase = true) ||
+                    item.semantic.equals("MiMotionPhoto", ignoreCase = true) ||
                     item.semantic.equals("Video", ignoreCase = true) ||
                     item.semantic.equals("EmbeddedVideo", ignoreCase = true)
                 val isVideoMime = item.mime?.startsWith("video/", ignoreCase = true) == true
@@ -1149,6 +1292,9 @@ object MotionPhotoParser {
             lower.startsWith("iso") ||
             lower.startsWith("3gp") ||
             lower.startsWith("m4v") ||
+            lower == "hvc1" ||
+            lower == "hev1" ||
+            lower == "av01" ||
             lower == "qt  "
     }
 

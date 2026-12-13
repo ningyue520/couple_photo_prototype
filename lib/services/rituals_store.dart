@@ -10,6 +10,7 @@ import '../models/text_highlight_span.dart';
 import '../models/time_capsule_model.dart';
 import '../models/voice_note_model.dart';
 import '../utils/background_json_codec.dart';
+import '../utils/image_providers.dart';
 import 'album_library_store.dart';
 import 'diagnostic_log_service.dart';
 import 'voice_note_service.dart';
@@ -53,6 +54,8 @@ class RitualsStore extends ChangeNotifier {
   Future<void>? _enterFreezeFuture;
   Timer? _debounce;
   Set<String> Function()? _hiddenPhotoIdsProvider;
+  ({String albumId, Set<String> photoIds, String note})? Function()?
+      widgetDeliveryProvider;
   bool? _lastKnownNotificationPermissionGranted;
 
   /// 注册「仅对我隐藏」照片 ID 提供者（供桌面小组件快照自动过滤隐藏照片，向后兼容）。
@@ -1239,6 +1242,34 @@ class RitualsStore extends ChangeNotifier {
     if (!pref.privacyTextOnly) {
       final candidates = _collectPublicActiveCandidates(libraryStore, pref);
       final seenIds = <String>{};
+      final delivery = widgetDeliveryProvider?.call();
+      final album = delivery == null ? null : libraryStore.albumById(delivery.albumId);
+      if (delivery != null && album != null) {
+        for (final photo in album.photos) {
+          if (!delivery.photoIds.contains(photo.id) ||
+              trashedPhotoIds.contains(photo.id) ||
+              effectiveHiddenPhotoIds.contains(photo.id) ||
+              trashedPaths.contains(photo.assetPath) ||
+              !_isPublicSafePhotoPath(photo.assetPath)) {
+            continue;
+          }
+          final path = PhotoImageProviders.resolveEffectivePath(photo.assetPath);
+          if (path.startsWith(PhotoImageProviders.syncBlobScheme) ||
+              !_isPublicSafePhotoPath(path)) {
+            break;
+          }
+          seenIds.add(photo.id);
+          photos.add(<String, dynamic>{
+            'id': photo.id,
+            'albumId': album.albumId,
+            'path': path,
+            'caption': delivery.note,
+            'dateLabel': photo.dateLabel,
+            'widgetDelivery': true,
+          });
+          break;
+        }
+      }
       for (final entry in candidates) {
         if (photos.length >= maxSnapshotPhotos) break;
         final photo = entry.photo;

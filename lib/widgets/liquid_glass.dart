@@ -5,6 +5,8 @@ import 'package:material_ui/material_ui.dart';
 
 import '../theme/app_motion.dart';
 import '../theme/app_theme.dart';
+import '../utils/ambient_repeat_guard.dart';
+import '../utils/render_perf_governor.dart';
 import 'spring_pressable.dart';
 
 /// iOS Liquid Glass 液态光学玻璃容器：
@@ -55,13 +57,23 @@ class LiquidGlassContainer extends StatelessWidget {
       ),
     );
 
-    // 仅在真正半透明且未开启减弱动效时启用离屏模糊；高不透明面板（alpha >= 0.94）跳过无效 GPU 模糊开销。
+    // 仅在真正半透明且未开启减弱动效、且当前非高速滚动/转场期时启用离屏模糊；高不透明面板（alpha >= 0.94）跳过无效 GPU 模糊开销。
     final bool reduceMotion = AppMotion.reduceMotionOf(context);
     if (enableBlur && blurSigma > 0 && !reduceMotion && baseFill.a < 0.94) {
       final double sigma = blurSigma.clamp(0.0, 14.0);
-      body = BackdropFilter(
-        filter: ImageFilter.blur(sigmaX: sigma, sigmaY: sigma),
-        child: body,
+      final Widget unblurredBody = body;
+      body = ValueListenableBuilder<bool>(
+        valueListenable: RenderPerfGovernor.instance.suppressHeavyBlurListenable,
+        builder: (context, suppressBlur, child) {
+          if (suppressBlur) {
+            return child!;
+          }
+          return BackdropFilter(
+            filter: ImageFilter.blur(sigmaX: sigma, sigmaY: sigma),
+            child: child,
+          );
+        },
+        child: unblurredBody,
       );
     }
 
@@ -261,9 +273,11 @@ class ShimmerSweep extends StatefulWidget {
 class _ShimmerSweepState extends State<ShimmerSweep>
     with SingleTickerProviderStateMixin {
   late final AnimationController _controller;
+  late final AmbientRepeatGuard _repeatGuard;
   int _completedLoops = 0;
   bool _finishedFiniteLoops = false;
   bool _didInitPlayback = false;
+  bool _ambientAllowed = false;
 
   @override
   void initState() {
@@ -272,6 +286,16 @@ class _ShimmerSweepState extends State<ShimmerSweep>
       vsync: this,
       duration: const Duration(milliseconds: 3400),
     )..addStatusListener(_onAnimationStatus);
+    _repeatGuard = AmbientRepeatGuard(
+      idleTimeout: widget.repeatCount == null
+          ? const Duration(seconds: 5)
+          : null,
+      onPlaybackAllowedChanged: (allowed) {
+        if (!mounted || _ambientAllowed == allowed) return;
+        _ambientAllowed = allowed;
+        _syncPlayback(resetLoops: false);
+      },
+    );
   }
 
   @override
@@ -279,6 +303,7 @@ class _ShimmerSweepState extends State<ShimmerSweep>
     super.didChangeDependencies();
     final bool firstInit = !_didInitPlayback;
     _didInitPlayback = true;
+    _repeatGuard.updateFromContext(context, externalEnabled: widget.enabled);
     _syncPlayback(resetLoops: firstInit);
   }
 
@@ -294,7 +319,10 @@ class _ShimmerSweepState extends State<ShimmerSweep>
       }
       return;
     }
-    if (widget.enabled && mounted && !MediaQuery.disableAnimationsOf(context)) {
+    if (widget.enabled &&
+        _ambientAllowed &&
+        mounted &&
+        !MediaQuery.disableAnimationsOf(context)) {
       _controller.forward(from: 0.0);
     }
   }
@@ -308,6 +336,7 @@ class _ShimmerSweepState extends State<ShimmerSweep>
     }
     if (reduceMotion ||
         !widget.enabled ||
+        !_ambientAllowed ||
         _finishedFiniteLoops ||
         (maxLoops != null && maxLoops <= 0)) {
       if (_controller.isAnimating) {
@@ -329,12 +358,17 @@ class _ShimmerSweepState extends State<ShimmerSweep>
     super.didUpdateWidget(oldWidget);
     if (widget.enabled != oldWidget.enabled ||
         widget.repeatCount != oldWidget.repeatCount) {
+      _repeatGuard.setExternalEnabled(widget.enabled);
+      if (widget.enabled) {
+        _repeatGuard.poke();
+      }
       _syncPlayback(resetLoops: true);
     }
   }
 
   @override
   void dispose() {
+    _repeatGuard.dispose();
     _controller.removeStatusListener(_onAnimationStatus);
     _controller.dispose();
     super.dispose();

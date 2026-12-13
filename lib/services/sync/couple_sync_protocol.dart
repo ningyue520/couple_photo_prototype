@@ -6,6 +6,7 @@ import 'dart:typed_data';
 import 'package:flutter/foundation.dart';
 
 import '../../models/couple_space_model.dart';
+import '../../utils/sync_worker_isolate.dart';
 
 /// V11.0 同步协议当前版本号。
 const int kCoupleSyncProtocolVersion = 1;
@@ -211,6 +212,7 @@ class HlcClock {
     required this.deviceId,
     int Function()? nowMsProvider,
     this.maxFutureDriftMs = defaultMaxFutureDriftMs,
+    this.maxLocalRollbackRebaseMs = defaultMaxLocalRollbackRebaseMs,
     HlcTimestamp? initialTimestamp,
   }) : assert(deviceId.isNotEmpty),
        _nowMsProvider = nowMsProvider ?? _systemNowMs,
@@ -219,19 +221,76 @@ class HlcClock {
            HlcTimestamp(physicalMs: 0, logicalCounter: 0, deviceId: deviceId);
 
   static const int defaultMaxFutureDriftMs = 60 * 1000;
+  static const int defaultMaxLocalRollbackRebaseMs = 15 * 60 * 1000;
+  static const int quarantinedFuturePhysicalMs = 1;
   static const int maxLogicalCounter = 999999;
 
   final String deviceId;
   final int maxFutureDriftMs;
+  final int maxLocalRollbackRebaseMs;
   final int Function() _nowMsProvider;
   HlcTimestamp _last;
+  bool _clockSkewDetected = false;
 
   HlcTimestamp get current => _last;
+  bool get hasClockSkewDetected => _clockSkewDetected;
 
-  /// 为本机新操作推进一个严格单调递增的 HLC。
+  void clearClockSkewFlag() {
+    _clockSkewDetected = false;
+  }
+
+  /// R-02 (B-08)：当本机系统时钟曾被调快超过 [maxLocalRollbackRebaseMs] 后又调回正常时间，
+  /// 在重连/同步/接收远端操作前自动将本机 HLC 水位回落重锚至当前墙钟，
+  /// 返回 `true` 表示确实发生了未来时钟回拨重锚（调用方应同步重锚合并引擎中的被污染未来字段时钟）。
+  bool rebaseIfLocalClockRolledBack() {
+    final wall = _nowMsProvider();
+    final safeWall = wall < 0 ? 0 : wall;
+    if (_last.physicalMs > safeWall + maxLocalRollbackRebaseMs) {
+      _clockSkewDetected = true;
+      _last = HlcTimestamp(
+        physicalMs: safeWall,
+        logicalCounter: 0,
+        deviceId: deviceId,
+      );
+      return true;
+    }
+    return false;
+  }
+
+  /// 对远端传入的操作 HLC 执行未来时间漂移钳制：
+  /// - 漂移在 `now + maxFutureDriftMs` 以内的正常操作原样放行，保留正常双机 LWW 序；
+  /// - 超出容忍上限的异常未来时间戳一律降级到确定性常值基线 [quarantinedFuturePhysicalMs]（=1），
+  ///   保证空字段可落盘、重复投递/检查点重放绝对幂等、且绝不会随本地墙钟推进倒压合法实时编辑。
+  HlcTimestamp clampRemoteTimestamp(HlcTimestamp remote) {
+    final wall = _nowMsProvider();
+    final safeWall = wall < 0 ? 0 : wall;
+    final ceiling = safeWall + maxFutureDriftMs;
+    if (remote.physicalMs <= ceiling) {
+      return remote;
+    }
+    _clockSkewDetected = true;
+    return HlcTimestamp(
+      physicalMs: quarantinedFuturePhysicalMs,
+      logicalCounter: remote.logicalCounter,
+      deviceId: remote.deviceId,
+    );
+  }
+
+  /// 为本机新操作推进一个严格单调递增的 HLC；
+  /// 若检测到本机历史最高水位领先当前墙钟超过 [maxLocalRollbackRebaseMs]（例如曾手动把系统日期调至未来后调回），
+  /// 自动回落重锚至 `safeWall` 并标记偏差，防止本机长期锁死在未来压制伴侣正常编辑。
   HlcTimestamp nextLocal() {
     final wall = _nowMsProvider();
     final safeWall = wall < 0 ? 0 : wall;
+    if (_last.physicalMs > safeWall + maxLocalRollbackRebaseMs) {
+      _clockSkewDetected = true;
+      _last = HlcTimestamp(
+        physicalMs: safeWall,
+        logicalCounter: 0,
+        deviceId: deviceId,
+      );
+      return _last;
+    }
     if (safeWall > _last.physicalMs) {
       _last = HlcTimestamp(
         physicalMs: safeWall,
@@ -261,9 +320,11 @@ class HlcClock {
   HlcTimestamp receiveRemote(HlcTimestamp remote) {
     final wall = _nowMsProvider();
     final safeWall = wall < 0 ? 0 : wall;
-    final cappedRemoteMs = remote.physicalMs > safeWall + maxFutureDriftMs
-        ? safeWall + maxFutureDriftMs
-        : remote.physicalMs;
+    final exceedsDrift = remote.physicalMs > safeWall + maxFutureDriftMs;
+    if (exceedsDrift) {
+      _clockSkewDetected = true;
+    }
+    final cappedRemoteMs = exceedsDrift ? safeWall : remote.physicalMs;
 
     final maxPhysical = max(safeWall, max(_last.physicalMs, cappedRemoteMs));
     int nextCounter;
@@ -556,6 +617,40 @@ class SyncOp {
 
   String get effectiveWireType =>
       rawType.isNotEmpty ? rawType : type.wireName;
+
+  SyncOp withClampedHlc(HlcClock clock) {
+    final clamped = clock.clampRemoteTimestamp(hlc);
+    var nextPayload = payload;
+    final rawBaseHlc = payload['baseHlc'];
+    if (rawBaseHlc != null) {
+      try {
+        final parsedBase = HlcTimestamp.fromJson(rawBaseHlc);
+        final clampedBase = clock.clampRemoteTimestamp(parsedBase);
+        if (clampedBase != parsedBase) {
+          nextPayload = Map<String, Object?>.of(payload);
+          nextPayload['baseHlc'] = clampedBase.toJson();
+        }
+      } catch (_) {}
+    }
+    if ((identical(clamped, hlc) || clamped == hlc) &&
+        identical(nextPayload, payload)) {
+      return this;
+    }
+    return SyncOp(
+      opId: opId,
+      spaceId: spaceId,
+      authorMemberId: authorMemberId,
+      deviceId: deviceId,
+      hlc: clamped,
+      type: type,
+      entityId: entityId,
+      protocolVersion: protocolVersion,
+      rawType: rawType,
+      layer: layer,
+      payload: nextPayload,
+      unknownFields: unknownFields,
+    );
+  }
 
   Map<String, dynamic> toJson() {
     final result = <String, dynamic>{
@@ -1617,6 +1712,27 @@ abstract final class SyncCryptoHelper {
       opCount: ops.length,
       contentDigest: contentDigest,
     );
+  }
+
+  /// 在常驻后台 Isolate 将同步操作列表序列化为 JSON（大批量时免阻塞 UI 主线程）；
+  /// 短小定长字段（12-32B nonce / authTag / aad）保留同步 Base64URL 编码以规避跨 Isolate 负收益。
+  static Future<String> encodeOpsListAsync(List<SyncOp> ops) {
+    return SyncWorkerIsolate.instance.encodeJson(
+      ops.map((e) => e.toJson()).toList(growable: false),
+      complexityHint: ops.length * 4,
+    );
+  }
+
+  /// 在常驻后台 Isolate 反序列化同步操作列表 JSON。
+  static Future<List<SyncOp>> decodeOpsListAsync(String raw) async {
+    final decoded = await SyncWorkerIsolate.instance.decodeJson(raw);
+    if (decoded is! List) {
+      throw const SyncEnvelopeAuthException('解密载荷非操作列表');
+    }
+    return decoded
+        .whereType<Map>()
+        .map((m) => SyncOp.fromJson(Map<String, dynamic>.from(m)))
+        .toList(growable: false);
   }
 
   /// 验签并解密 [SyncEnvelopeV1]，还原出原始 [SyncOp] 列表。

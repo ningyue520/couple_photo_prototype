@@ -43,6 +43,7 @@ import '../widgets/grid_drag_select_controller.dart';
 import '../widgets/liquid_glass.dart';
 import '../widgets/optical_surface_card.dart';
 import '../widgets/photo_zoom_route.dart';
+import '../widgets/postcard_export_sheet.dart';
 import '../widgets/silk_shader_canvas.dart';
 import '../widgets/spring_pressable.dart';
 import '../widgets/surface_texture_layer.dart';
@@ -215,6 +216,21 @@ class _AlbumPageState extends State<AlbumPage> {
       return _gridColumns.clamp(3, 5);
     }
     return _gridColumns.clamp(2, 4);
+  }
+
+  void _cycleGridColumns(AppWindowSpec spec) {
+    final detents = _gridDetentsFor(spec);
+    if (detents.isEmpty) return;
+    final int current = _resolveEffectiveGridColumns(spec);
+    final int idx = detents.indexWhere((d) => d.value == current);
+    final int nextCols = detents[(idx + 1) % detents.length].value;
+    V3HapticsBridge.trigger('light_tap');
+    setState(() {
+      if (_layoutMode != AlbumLayoutMode.grid) {
+        _layoutMode = AlbumLayoutMode.grid;
+      }
+      _gridColumns = nextCols;
+    });
   }
 
   AlbumLayoutMode _layoutMode = AlbumLayoutMode.editorial;
@@ -3169,6 +3185,9 @@ class _AlbumPageState extends State<AlbumPage> {
                           motionCount: motionCount,
                           featuredCount: featuredCount,
                           chapterByDayEnabled: chapterByDayEnabled,
+                          gridColumns: effectiveGridCols,
+                          onCycleGridColumns: () =>
+                              _cycleGridColumns(windowSpec),
                           dayChapters: dayChapters,
                           activeChapterIndexNotifier: _activeChapterIndex,
                           interactionStore: widget.interactionStore,
@@ -3381,6 +3400,8 @@ class _AlbumPageState extends State<AlbumPage> {
                     motionCount: motionCount,
                     featuredCount: featuredCount,
                     chapterByDayEnabled: chapterByDayEnabled,
+                    gridColumns: effectiveGridCols,
+                    onCycleGridColumns: () => _cycleGridColumns(windowSpec),
                     dayChapters: railDayChapters,
                     activeChapterIndexNotifier: _activeChapterIndex,
                     isSelecting: _isSelecting && displayPhotos.isNotEmpty,
@@ -3472,7 +3493,11 @@ class _AlbumPageState extends State<AlbumPage> {
                                 constraints: const BoxConstraints(
                                   maxWidth: 540.0,
                                 ),
-                                child: _buildSelectionBottomBar(album, theme),
+                                child: _buildSelectionBottomBar(
+                                  album,
+                                  theme,
+                                  displayPhotos: displayPhotos,
+                                ),
                               ),
                             ),
                           ),
@@ -3517,10 +3542,18 @@ class _AlbumPageState extends State<AlbumPage> {
                               constraints: const BoxConstraints(
                                 maxWidth: 540.0,
                               ),
-                              child: _buildSelectionBottomBar(album, theme),
+                              child: _buildSelectionBottomBar(
+                                album,
+                                theme,
+                                displayPhotos: displayPhotos,
+                              ),
                             ),
                           )
-                        : _buildSelectionBottomBar(album, theme),
+                        : _buildSelectionBottomBar(
+                            album,
+                            theme,
+                            displayPhotos: displayPhotos,
+                          ),
                   ),
               ],
             ),
@@ -4067,48 +4100,61 @@ class _AlbumPageState extends State<AlbumPage> {
       final isCover = photo.id == album.coverPhotoId;
 
       Widget buildCard({required bool withSourceKey}) {
-        return GalleryPhotoCard(
-          photo: photo,
-          provider: provider,
-          theme: theme,
-          lightweight: true,
-          imageAlignment: photo.smartAlignment,
-          sourceKey: withSourceKey ? _keyForPhoto(photo.id) : null,
-          hiddenPhotoIdListenable: withSourceKey ? _hiddenSourcePhotoId : null,
-          borderRadius: 11,
-          selectionMode: _isSelecting,
-          isSelected: _selectedPhotoIds.contains(photo.id),
-          badgeText: isCover ? '封面' : null,
-          onTap: withSourceKey
-              ? () {
-                  if (_dragSelectController.shouldSuppressTap) return;
-                  if (_isReordering) return;
-                  if (_isSelecting) {
+        Widget buildTileWidget(int syncBadgeTick) {
+          return GalleryPhotoCard(
+            photo: photo,
+            provider: provider,
+            theme: theme,
+            lightweight: true,
+            imageAlignment: photo.smartAlignment,
+            sourceKey: withSourceKey ? _keyForPhoto(photo.id) : null,
+            hiddenPhotoIdListenable: withSourceKey ? _hiddenSourcePhotoId : null,
+            borderRadius: 11,
+            selectionMode: _isSelecting,
+            isSelected: _selectedPhotoIds.contains(photo.id),
+            badgeText: isCover
+                ? '封面'
+                : (syncBadgeTick > 0 ? '已同步' : null),
+            onTap: withSourceKey
+                ? () {
+                    if (_dragSelectController.shouldSuppressTap) return;
+                    if (_isReordering) return;
+                    if (_isSelecting) {
+                      V3HapticsBridge.trigger('light_tap');
+                      setState(() {
+                        if (!_selectedPhotoIds.remove(photo.id)) {
+                          _selectedPhotoIds.add(photo.id);
+                        }
+                      });
+                    } else {
+                      _openViewer(
+                        album,
+                        photos,
+                        globalIndex,
+                        initialProvider: provider,
+                      );
+                    }
+                  }
+                : () {},
+            onLongPress: (!withSourceKey || _isReordering)
+                ? null
+                : () {
                     V3HapticsBridge.trigger('light_tap');
                     setState(() {
-                      if (!_selectedPhotoIds.remove(photo.id)) {
-                        _selectedPhotoIds.add(photo.id);
-                      }
+                      _isSelecting = true;
+                      _selectedPhotoIds.add(photo.id);
                     });
-                  } else {
-                    _openViewer(
-                      album,
-                      photos,
-                      globalIndex,
-                      initialProvider: provider,
-                    );
-                  }
-                }
-              : () {},
-          onLongPress: (!withSourceKey || _isReordering)
-              ? null
-              : () {
-                  V3HapticsBridge.trigger('light_tap');
-                  setState(() {
-                    _isSelecting = true;
-                    _selectedPhotoIds.add(photo.id);
-                  });
-                },
+                  },
+          );
+        }
+
+        final coupleStore = widget.coupleSpaceStore;
+        if (!withSourceKey || coupleStore == null || !coupleStore.isPaired) {
+          return buildTileWidget(0);
+        }
+        return ValueListenableBuilder<int>(
+          valueListenable: coupleStore.photoSyncBadgeListenable(photo.id),
+          builder: (context, syncBadgeTick, _) => buildTileWidget(syncBadgeTick),
         );
       }
 
@@ -4822,17 +4868,176 @@ class _AlbumPageState extends State<AlbumPage> {
     );
   }
 
-  Widget _buildSelectionBottomBar(
+  void _selectAllForCurrentDay(
+    AlbumModel album,
+    List<PhotoItem> displayPhotos,
+  ) {
+    if (displayPhotos.isEmpty) return;
+    PhotoItem? anchor;
+    if (_selectedPhotoIds.isNotEmpty) {
+      final String lastId = _selectedPhotoIds.last;
+      anchor = displayPhotos.where((p) => p.id == lastId).firstOrNull;
+    }
+    anchor ??= displayPhotos.first;
+    final String dayKey = AlbumDayChapterBuilder.resolvePhotoSelectionDateKey(
+      anchor,
+    );
+    final List<PhotoItem> dayPhotos = displayPhotos
+        .where(
+          (p) =>
+              AlbumDayChapterBuilder.resolvePhotoSelectionDateKey(p) == dayKey,
+        )
+        .toList(growable: false);
+    if (dayPhotos.isEmpty) return;
+    final bool allSelected = dayPhotos.every(
+      (p) => _selectedPhotoIds.contains(p.id),
+    );
+    V3HapticsBridge.trigger('light_tap');
+    setState(() {
+      if (allSelected) {
+        for (final p in dayPhotos) {
+          _selectedPhotoIds.remove(p.id);
+        }
+      } else {
+        for (final p in dayPhotos) {
+          _selectedPhotoIds.add(p.id);
+        }
+      }
+    });
+  }
+
+  Future<void> _shareSelectedPhotos(
     AlbumModel album,
     AdaptivePhotoTheme theme,
-  ) {
+  ) async {
+    final List<PhotoItem> selected = <PhotoItem>[
+      for (final String id in _selectedPhotoIds)
+        if (_findPhotoForTriage(album, id) case final PhotoItem item) item,
+    ];
+    if (selected.isEmpty) return;
+
+    final List<String> localPaths = <String>[];
+    for (final PhotoItem item in selected) {
+      final String p = item.assetPath.trim();
+      if (p.isNotEmpty &&
+          !p.startsWith('sync://') &&
+          !p.startsWith('assets/') &&
+          !p.startsWith('asset:')) {
+        localPaths.add(p);
+      }
+    }
+
+    if (localPaths.isEmpty) {
+      if (selected.length == 1) {
+        await showPostcardExportSheet(
+          context,
+          entry: LibraryPhotoEntry(album: album, photo: selected.first),
+          libraryStore: widget.libraryStore,
+          interactionStore: widget.interactionStore,
+          theme: theme,
+        );
+        return;
+      }
+      if (!mounted) return;
+      GlassToast.show(
+        context,
+        '当前选中照片尚未落盘到本机，可勾选 2~6 张使用「拼图」导出',
+        theme: theme,
+        icon: Icons.ios_share_rounded,
+      );
+      return;
+    }
+
+    final res = localPaths.length == 1
+        ? await MediaImportService.instance.shareFile(
+            localPaths.first,
+            text: album.title,
+          )
+        : await MediaImportService.instance.shareFiles(
+            localPaths,
+            text: album.title,
+          );
+    if (!mounted || res.ok) return;
+    GlassToast.show(
+      context,
+      '拉起系统分享失败，请重试',
+      theme: theme,
+      icon: Icons.error_outline_rounded,
+    );
+  }
+
+  Widget _buildSelectionBottomBar(
+    AlbumModel album,
+    AdaptivePhotoTheme theme, {
+    required List<PhotoItem> displayPhotos,
+  }) {
     final count = _selectedPhotoIds.length;
     final canCollage = count >= 2 && count <= 6;
     final compact = MediaQuery.sizeOf(context).width <= 350;
-    final buttonHPad = compact ? 9.5 : 12.0;
-    final buttonFontSize = compact ? 11.8 : 12.5;
+    final buttonHPad = compact ? 9.0 : 11.5;
+    final buttonFontSize = compact ? 11.6 : 12.2;
     final buttonGap = compact ? 5.0 : 7.0;
     final Color shadowInk = theme.pack.opticalShadowInk;
+
+    Widget buildQuickIconChip({
+      required Key chipKey,
+      required IconData icon,
+      required String label,
+      required bool enabled,
+      required VoidCallback onTap,
+    }) {
+      return Semantics(
+        button: true,
+        enabled: enabled,
+        label: label,
+        child: Opacity(
+          opacity: enabled ? 1.0 : 0.45,
+          child: SpringPressable(
+            key: chipKey,
+            onTap: enabled ? onTap : null,
+            borderRadius: 999,
+            rippleColor: theme.accent,
+            child: ConstrainedBox(
+              constraints: const BoxConstraints(minWidth: 44, minHeight: 44),
+              child: Center(
+                widthFactor: 1.0,
+                child: Container(
+                  padding: const EdgeInsets.symmetric(
+                    horizontal: 9,
+                    vertical: 6,
+                  ),
+                  decoration: BoxDecoration(
+                    borderRadius: BorderRadius.circular(999),
+                    color: theme.surfaceSecondary,
+                    border: Border.all(
+                      color: theme.cardBorderColor,
+                      width: theme.cardBorderWidth,
+                    ),
+                  ),
+                  child: Row(
+                    mainAxisSize: MainAxisSize.min,
+                    children: <Widget>[
+                      Icon(icon, size: 13.5, color: theme.accent),
+                      const SizedBox(width: 4),
+                      Text(
+                        label,
+                        maxLines: 1,
+                        softWrap: false,
+                        style: ThemeTypography.metaStyle(
+                          fontSize: 11.2,
+                          fontWeight: FontWeight.w500,
+                          color: theme.textPrimary,
+                        ),
+                      ),
+                    ],
+                  ),
+                ),
+              ),
+            ),
+          ),
+        ),
+      );
+    }
 
     return MediaQuery.withClampedTextScaling(
       maxScaleFactor: 1.15,
@@ -4840,10 +5045,10 @@ class _AlbumPageState extends State<AlbumPage> {
         key: const Key('album_selection_bottom_bar'),
         padding: EdgeInsets.symmetric(
           horizontal: compact ? 12 : 14,
-          vertical: 8,
+          vertical: 9,
         ),
         decoration: BoxDecoration(
-          borderRadius: BorderRadius.circular(999),
+          borderRadius: BorderRadius.circular(22),
           color: theme.glassFillElevated,
           border: Border.all(
             color: theme.cardBorderColor,
@@ -4859,196 +5064,230 @@ class _AlbumPageState extends State<AlbumPage> {
         ),
         child: Material(
           type: MaterialType.transparency,
-          child: Row(
+          child: Column(
+            mainAxisSize: MainAxisSize.min,
+            crossAxisAlignment: CrossAxisAlignment.stretch,
             children: <Widget>[
-              Text(
-                '已选 $count 帧',
-                maxLines: 1,
-                overflow: TextOverflow.ellipsis,
-                style: TextStyle(
-                  fontSize: compact ? 11.8 : 12.5,
-                  fontWeight: FontWeight.w500,
-                  color: theme.textPrimary,
-                  fontFeatures: ThemeTypography.tabularFigures,
-                ),
-              ),
-              SizedBox(width: compact ? 6 : 8),
-              Expanded(
-                child: Align(
-                  alignment: Alignment.centerRight,
-                  child: FittedBox(
-                    fit: BoxFit.scaleDown,
-                    alignment: Alignment.centerRight,
-                    child: Row(
-                      mainAxisSize: MainAxisSize.min,
-                      children: <Widget>[
-                        if (canCollage) ...<Widget>[
-                          Semantics(
-                            button: true,
-                            label: '拼图',
-                            child: Tooltip(
-                              message: '高定出片拼图',
-                              child: SpringPressable(
-                                key: const Key('album_selection_collage_btn'),
-                                onTap: () =>
-                                    _openCollageForSelected(album, theme),
-                                borderRadius: 999,
-                                rippleColor: theme.accent,
-                                child: Container(
-                                  padding: EdgeInsets.symmetric(
-                                    horizontal: compact ? 8.5 : 10.5,
-                                    vertical: 7,
-                                  ),
-                                  decoration: BoxDecoration(
-                                    borderRadius: BorderRadius.circular(999),
-                                    color: theme.accent.withValues(
-                                      alpha: theme.isLight ? 0.14 : 0.24,
-                                    ),
-                                    border: Border.all(
-                                      color: theme.accent.withValues(alpha: 0.4),
-                                      width: theme.cardBorderWidth,
-                                    ),
-                                  ),
-                                  child: Text(
-                                    '拼图',
-                                    style: TextStyle(
-                                      fontSize: buttonFontSize,
-                                      fontWeight: FontWeight.w600,
-                                      color: theme.accent,
-                                    ),
-                                  ),
-                                ),
-                              ),
-                            ),
-                          ),
-                          SizedBox(width: buttonGap),
-                        ],
-                        Semantics(
-                          button: true,
-                          label: '移入相册',
-                          child: Tooltip(
-                            message: '移入相册',
-                            child: SpringPressable(
-                              key: const Key('album_selection_move_btn'),
-                              onTap: count == 0
-                                  ? () {}
-                                  : () => _moveSelectedPhotos(album, theme),
-                              borderRadius: 999,
-                              rippleColor: theme.accent,
-                              child: Container(
-                                padding: EdgeInsets.symmetric(
-                                  horizontal: buttonHPad,
-                                  vertical: 7,
-                                ),
-                                decoration: BoxDecoration(
-                                  borderRadius: BorderRadius.circular(999),
-                                  color: count == 0
-                                      ? theme.controlActiveBg
-                                          .withValues(alpha: 0.35)
-                                      : theme.controlActiveBg,
-                                ),
-                                child: Text(
-                                  '移入相册',
-                                  style: TextStyle(
-                                    fontSize: buttonFontSize,
-                                    fontWeight: FontWeight.w600,
-                                    color: theme.controlActiveFg,
-                                  ),
-                                ),
-                              ),
-                            ),
-                          ),
-                        ),
-                        SizedBox(width: buttonGap),
-                        Semantics(
-                          button: true,
-                          label: '删除',
-                          child: Tooltip(
-                            message: '删除所选照片',
-                            child: SpringPressable(
-                              key: const Key('album_selection_delete_btn'),
-                              onTap: count == 0
-                                  ? () {}
-                                  : () => _deleteSelectedPhotos(album, theme),
-                              borderRadius: 999,
-                              rippleColor: theme.dangerColor,
-                              child: Container(
-                                padding: EdgeInsets.symmetric(
-                                  horizontal: buttonHPad,
-                                  vertical: 7,
-                                ),
-                                decoration: BoxDecoration(
-                                  borderRadius: BorderRadius.circular(999),
-                                  color: theme.dangerColor.withValues(
-                                    alpha: count == 0 ? 0.10 : 0.16,
-                                  ),
-                                ),
-                                child: Text(
-                                  '删除',
-                                  style: TextStyle(
-                                    fontSize: buttonFontSize,
-                                    fontWeight: FontWeight.w500,
-                                    color: count == 0
-                                        ? theme.textSecondary
-                                        : theme.dangerColor,
-                                  ),
-                                ),
-                              ),
-                            ),
-                          ),
-                        ),
-                        SizedBox(width: buttonGap),
-                        Semantics(
-                          button: true,
-                          label: '更多操作',
-                          child: Tooltip(
-                            message: '更多操作',
-                            child: SpringPressable(
-                              key: const Key('album_selection_more_btn'),
-                              onTap: () =>
-                                  _openSelectionMoreMenu(album, theme),
-                              borderRadius: 999,
-                              rippleColor: theme.accent,
-                              child: Container(
-                                padding: EdgeInsets.symmetric(
-                                  horizontal: compact ? 9 : 11,
-                                  vertical: 7,
-                                ),
-                                decoration: BoxDecoration(
-                                  borderRadius: BorderRadius.circular(999),
-                                  color: theme.cardSurfaceBg,
-                                  border: Border.all(
-                                    color: theme.cardBorderColor,
-                                    width: theme.cardBorderWidth,
-                                  ),
-                                ),
-                                child: Row(
-                                  mainAxisSize: MainAxisSize.min,
-                                  children: <Widget>[
-                                    Text(
-                                      '更多',
-                                      style: TextStyle(
-                                        fontSize: buttonFontSize,
-                                        fontWeight: FontWeight.w500,
-                                        color: theme.textPrimary,
-                                      ),
-                                    ),
-                                    const SizedBox(width: 2),
-                                    Icon(
-                                      Icons.more_horiz_rounded,
-                                      size: compact ? 14 : 15,
-                                      color: theme.textPrimary,
-                                    ),
-                                  ],
-                                ),
-                              ),
-                            ),
-                          ),
-                        ),
-                      ],
+              Row(
+                children: <Widget>[
+                  Text(
+                    '已选 $count 帧',
+                    maxLines: 1,
+                    overflow: TextOverflow.ellipsis,
+                    style: TextStyle(
+                      fontSize: compact ? 11.8 : 12.5,
+                      fontWeight: FontWeight.w600,
+                      color: theme.textPrimary,
+                      fontFeatures: ThemeTypography.tabularFigures,
                     ),
                   ),
-                ),
+                  const SizedBox(width: 8),
+                  Expanded(
+                    child: Align(
+                      alignment: Alignment.centerRight,
+                      child: SingleChildScrollView(
+                        scrollDirection: Axis.horizontal,
+                        physics: const BouncingScrollPhysics(),
+                        child: Row(
+                          mainAxisSize: MainAxisSize.min,
+                          children: <Widget>[
+                            buildQuickIconChip(
+                              chipKey:
+                                  const Key('album_selection_select_day_btn'),
+                              icon: Icons.select_all_rounded,
+                              label: '全选当天',
+                              enabled: displayPhotos.isNotEmpty,
+                              onTap: () =>
+                                  _selectAllForCurrentDay(album, displayPhotos),
+                            ),
+                            const SizedBox(width: 6),
+                            buildQuickIconChip(
+                              chipKey: const Key('album_selection_vault_btn'),
+                              icon: Icons.lock_outline_rounded,
+                              label: '移入暗室',
+                              enabled: count > 0,
+                              onTap: () =>
+                                  unawaited(_moveSelectedPhotosToVault(album, theme)),
+                            ),
+                            const SizedBox(width: 6),
+                            buildQuickIconChip(
+                              chipKey: const Key('album_selection_share_btn'),
+                              icon: Icons.ios_share_rounded,
+                              label: '分享',
+                              enabled: count > 0,
+                              onTap: () =>
+                                  unawaited(_shareSelectedPhotos(album, theme)),
+                            ),
+                          ],
+                        ),
+                      ),
+                    ),
+                  ),
+                ],
+              ),
+              const SizedBox(height: 8),
+              Wrap(
+                spacing: buttonGap,
+                runSpacing: 6,
+                alignment: WrapAlignment.end,
+                children: <Widget>[
+                  if (canCollage)
+                    Semantics(
+                      button: true,
+                      label: '拼图',
+                      child: Tooltip(
+                        message: '高定出片拼图',
+                        child: SpringPressable(
+                          key: const Key('album_selection_collage_btn'),
+                          onTap: () => _openCollageForSelected(album, theme),
+                          borderRadius: 999,
+                          rippleColor: theme.accent,
+                          child: Container(
+                            padding: EdgeInsets.symmetric(
+                              horizontal: compact ? 8.5 : 10.5,
+                              vertical: 7,
+                            ),
+                            decoration: BoxDecoration(
+                              borderRadius: BorderRadius.circular(999),
+                              color: theme.accent.withValues(
+                                alpha: theme.isLight ? 0.14 : 0.24,
+                              ),
+                              border: Border.all(
+                                color: theme.accent.withValues(alpha: 0.4),
+                                width: theme.cardBorderWidth,
+                              ),
+                            ),
+                            child: Text(
+                              '拼图',
+                              style: TextStyle(
+                                fontSize: buttonFontSize,
+                                fontWeight: FontWeight.w600,
+                                color: theme.accent,
+                              ),
+                            ),
+                          ),
+                        ),
+                      ),
+                    ),
+                  Semantics(
+                    button: true,
+                    label: '移入相册',
+                    child: Tooltip(
+                      message: '移入相册',
+                      child: SpringPressable(
+                        key: const Key('album_selection_move_btn'),
+                        onTap: count == 0
+                            ? () {}
+                            : () => _moveSelectedPhotos(album, theme),
+                        borderRadius: 999,
+                        rippleColor: theme.accent,
+                        child: Container(
+                          padding: EdgeInsets.symmetric(
+                            horizontal: buttonHPad,
+                            vertical: 7,
+                          ),
+                          decoration: BoxDecoration(
+                            borderRadius: BorderRadius.circular(999),
+                            color: count == 0
+                                ? theme.controlActiveBg.withValues(alpha: 0.35)
+                                : theme.controlActiveBg,
+                          ),
+                          child: Text(
+                            '移入相册',
+                            style: TextStyle(
+                              fontSize: buttonFontSize,
+                              fontWeight: FontWeight.w600,
+                              color: theme.controlActiveFg,
+                            ),
+                          ),
+                        ),
+                      ),
+                    ),
+                  ),
+                  Semantics(
+                    button: true,
+                    label: '删除',
+                    child: Tooltip(
+                      message: '删除所选照片',
+                      child: SpringPressable(
+                        key: const Key('album_selection_delete_btn'),
+                        onTap: count == 0
+                            ? () {}
+                            : () => _deleteSelectedPhotos(album, theme),
+                        borderRadius: 999,
+                        rippleColor: theme.dangerColor,
+                        child: Container(
+                          padding: EdgeInsets.symmetric(
+                            horizontal: buttonHPad,
+                            vertical: 7,
+                          ),
+                          decoration: BoxDecoration(
+                            borderRadius: BorderRadius.circular(999),
+                            color: theme.dangerColor.withValues(
+                              alpha: count == 0 ? 0.10 : 0.16,
+                            ),
+                          ),
+                          child: Text(
+                            '删除',
+                            style: TextStyle(
+                              fontSize: buttonFontSize,
+                              fontWeight: FontWeight.w500,
+                              color: count == 0
+                                  ? theme.textSecondary
+                                  : theme.dangerColor,
+                            ),
+                          ),
+                        ),
+                      ),
+                    ),
+                  ),
+                  Semantics(
+                    button: true,
+                    label: '更多操作',
+                    child: Tooltip(
+                      message: '更多操作',
+                      child: SpringPressable(
+                        key: const Key('album_selection_more_btn'),
+                        onTap: () => _openSelectionMoreMenu(album, theme),
+                        borderRadius: 999,
+                        rippleColor: theme.accent,
+                        child: Container(
+                          padding: EdgeInsets.symmetric(
+                            horizontal: compact ? 9 : 11,
+                            vertical: 7,
+                          ),
+                          decoration: BoxDecoration(
+                            borderRadius: BorderRadius.circular(999),
+                            color: theme.cardSurfaceBg,
+                            border: Border.all(
+                              color: theme.cardBorderColor,
+                              width: theme.cardBorderWidth,
+                            ),
+                          ),
+                          child: Row(
+                            mainAxisSize: MainAxisSize.min,
+                            children: <Widget>[
+                              Text(
+                                '更多',
+                                style: TextStyle(
+                                  fontSize: buttonFontSize,
+                                  fontWeight: FontWeight.w500,
+                                  color: theme.textPrimary,
+                                ),
+                              ),
+                              const SizedBox(width: 2),
+                              Icon(
+                                Icons.more_horiz_rounded,
+                                size: compact ? 14 : 15,
+                                color: theme.textPrimary,
+                              ),
+                            ],
+                          ),
+                        ),
+                      ),
+                    ),
+                  ),
+                ],
               ),
             ],
           ),

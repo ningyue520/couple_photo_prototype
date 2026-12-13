@@ -26,6 +26,7 @@ import '../widgets/grid_drag_select_controller.dart';
 import '../widgets/lazy_layout_helpers.dart';
 import '../widgets/optical_surface_card.dart';
 import '../widgets/spring_pressable.dart';
+import '../widgets/triage_deck_controls.dart';
 
 /// 「扫描今日拍摄」智能分类选图导入返回结果（携带端侧预计算 AI 标签，入库零重复推理）。
 @immutable
@@ -126,6 +127,43 @@ class _TodayCaptureScanPageState extends State<TodayCaptureScanPage>
   final List<String> _selectedIds = <String>[];
   final Map<String, LocalMediaAsset> _selectedAssetsById =
       <String, LocalMediaAsset>{};
+  final List<List<String>> _selectionUndoStack = <List<String>>[];
+  bool _dragUndoSnapshotCaptured = false;
+
+  void _onDragSelectChanged() {
+    if (!_dragSelectController.isDragging) {
+      _dragUndoSnapshotCaptured = false;
+    }
+  }
+
+  void _pushSelectionSnapshot() {
+    if (_selectionUndoStack.length >= 24) {
+      _selectionUndoStack.removeAt(0);
+    }
+    _selectionUndoStack.add(List<String>.of(_selectedIds));
+  }
+
+  void _undoLastSelection() {
+    if (_importing || _selectionUndoStack.isEmpty) return;
+    V3HapticsBridge.trigger('light_tap');
+    final List<String> prevIds = _selectionUndoStack.removeLast();
+    final Map<String, LocalMediaAsset> byId = <String, LocalMediaAsset>{
+      for (final LocalMediaAsset asset in _assets) asset.id: asset,
+    };
+    setState(() {
+      _selectedIds
+        ..clear()
+        ..addAll(prevIds.where(byId.containsKey));
+      _selectedAssetsById
+        ..clear()
+        ..addEntries(
+          _selectedIds
+              .map((id) => byId[id])
+              .whereType<LocalMediaAsset>()
+              .map((a) => MapEntry<String, LocalMediaAsset>(a.id, a)),
+        );
+    });
+  }
 
   String? _targetAlbumId;
   MediaImportProgress? _importProgress;
@@ -135,6 +173,7 @@ class _TodayCaptureScanPageState extends State<TodayCaptureScanPage>
   void initState() {
     super.initState();
     WidgetsBinding.instance.addObserver(this);
+    _dragSelectController.addListener(_onDragSelectChanged);
     _gallery = widget.galleryService ?? LocalMediaGalleryService.instance;
     _vision = widget.visionService ?? OfflineVisionService.instance;
     _targetAlbumId = _resolveInitialAlbumId();
@@ -146,6 +185,7 @@ class _TodayCaptureScanPageState extends State<TodayCaptureScanPage>
     WidgetsBinding.instance.removeObserver(this);
     _scanEpoch++;
     _progressSub?.cancel();
+    _dragSelectController.removeListener(_onDragSelectChanged);
     _dragSelectController.dispose();
     _gridScrollController.dispose();
     super.dispose();
@@ -247,6 +287,7 @@ class _TodayCaptureScanPageState extends State<TodayCaptureScanPage>
       _analyzedAssetIds.clear();
       _selectedIds.clear();
       _selectedAssetsById.clear();
+      _selectionUndoStack.clear();
     });
 
     final result = await _gallery.listMediaInRange(
@@ -434,6 +475,7 @@ class _TodayCaptureScanPageState extends State<TodayCaptureScanPage>
     final idx = _selectedIds.indexOf(asset.id);
     if (idx >= 0) {
       V3HapticsBridge.trigger('light_tap');
+      _pushSelectionSnapshot();
       setState(() {
         _selectedIds.removeAt(idx);
         _selectedAssetsById.remove(asset.id);
@@ -450,6 +492,7 @@ class _TodayCaptureScanPageState extends State<TodayCaptureScanPage>
       return;
     }
     V3HapticsBridge.trigger('light_tap');
+    _pushSelectionSnapshot();
     setState(() {
       _selectedIds.add(asset.id);
       _selectedAssetsById[asset.id] = asset;
@@ -463,11 +506,23 @@ class _TodayCaptureScanPageState extends State<TodayCaptureScanPage>
       if (_selectedIds.length >= MediaImportService.maxImportBatchSize) return;
       final asset = _assets.where((e) => e.id == assetId).firstOrNull;
       if (asset == null) return;
+      if (!_dragUndoSnapshotCaptured) {
+        _pushSelectionSnapshot();
+        if (_dragSelectController.isDragging) {
+          _dragUndoSnapshotCaptured = true;
+        }
+      }
       setState(() {
         _selectedIds.add(assetId);
         _selectedAssetsById[assetId] = asset;
       });
     } else if (idx >= 0) {
+      if (!_dragUndoSnapshotCaptured) {
+        _pushSelectionSnapshot();
+        if (_dragSelectController.isDragging) {
+          _dragUndoSnapshotCaptured = true;
+        }
+      }
       setState(() {
         _selectedIds.removeAt(idx);
         _selectedAssetsById.remove(assetId);
@@ -479,6 +534,7 @@ class _TodayCaptureScanPageState extends State<TodayCaptureScanPage>
     final visible = _visibleAssets;
     if (visible.isEmpty) return;
     V3HapticsBridge.trigger('light_tap');
+    _pushSelectionSnapshot();
     final allSelected = visible.every(
       (asset) => _selectedAssetsById.containsKey(asset.id),
     );
@@ -1423,6 +1479,7 @@ class _TodayCaptureScanPageState extends State<TodayCaptureScanPage>
       title: _rangeMode == _ScanRangeMode.today
           ? '今天还没有新拍的照片'
           : '近 3 天暂未找到匹配照片',
+      privacyBadgeLabel: '仅扫描本机相册 · 零上传',
       actionLabel: _rangeMode == _ScanRangeMode.today ? '试试扫描近 3 天拍摄' : null,
       actionKey: const Key('today_scan_empty_switch_3days'),
       onAction: _rangeMode == _ScanRangeMode.today
@@ -1727,7 +1784,15 @@ class _TodayCaptureScanPageState extends State<TodayCaptureScanPage>
               ),
             ),
           ),
-          const SizedBox(width: 10),
+          const SizedBox(width: 8),
+          TriageUndoPillButton(
+            buttonKey: const Key('today_scan_undo_btn'),
+            theme: widget.theme,
+            enabled: !_importing && _selectionUndoStack.isNotEmpty,
+            compact: compactBar || MediaQuery.sizeOf(context).width <= 360.0,
+            onTap: _undoLastSelection,
+          ),
+          const SizedBox(width: 8),
           Semantics(
             button: true,
             enabled: canImport,

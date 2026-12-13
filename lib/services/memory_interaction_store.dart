@@ -1,10 +1,12 @@
 import 'dart:async';
+import 'dart:convert';
 import 'dart:io' show Platform;
 
 import 'package:flutter/foundation.dart';
 import 'package:flutter/services.dart';
 
 import '../models/album_model.dart';
+import '../models/couple_space_model.dart';
 import '../models/text_highlight_span.dart';
 import '../models/voice_note_model.dart';
 import '../utils/background_json_codec.dart';
@@ -13,11 +15,14 @@ import 'voice_note_service.dart';
 
 /// Stores per-photo interactions and persists them through the native channel.
 class MemoryInteractionStore extends ChangeNotifier {
-  MemoryInteractionStore({bool? useDetailedStorage})
-    : _useDetailedStorage =
-          useDetailedStorage ?? _resolveDefaultDetailedStorage();
+  MemoryInteractionStore({
+    bool? useDetailedStorage,
+    this.deltaCheckpointThreshold = defaultDeltaCheckpointThreshold,
+  }) : _useDetailedStorage =
+           useDetailedStorage ?? _resolveDefaultDetailedStorage();
 
   static const int currentSchemaVersion = 3;
+  static const int defaultDeltaCheckpointThreshold = 16;
   static const String _storageFileName = 'memories_state.json';
   static const int _maxHeartNotifierEntries = 256;
   static const int _maxTrackedVaultTransferOpIds = 64;
@@ -36,8 +41,18 @@ class MemoryInteractionStore extends ChangeNotifier {
   }
 
   final bool _useDetailedStorage;
+  final int deltaCheckpointThreshold;
+  final List<Map<String, Object?>> _pendingDeltas = <Map<String, Object?>>[];
+  int _uncompactedDeltaCount = 0;
+  bool _requiresFullCheckpoint = false;
+  bool _deltaWalUnsupported = false;
+
+  int get uncompactedDeltaCount => _uncompactedDeltaCount;
+  bool get hasUncompactedDeltas =>
+      _uncompactedDeltaCount > 0 || _pendingDeltas.isNotEmpty;
   final Map<String, int> _hearts = <String, int>{};
   final Set<String> _favoritePhotoIds = <String>{};
+  final Map<String, List<ExchangeDiaryEntry>> _archivedExchangeDiary = {};
   final Map<String, List<WhisperNote>> _userWhispers =
       <String, List<WhisperNote>>{};
   final Map<String, Map<String, List<TextHighlightSpan>>> _whisperHighlights =
@@ -268,12 +283,16 @@ class MemoryInteractionStore extends ChangeNotifier {
     _pendingWriteWhileFrozen = false;
     _hearts.clear();
     _favoritePhotoIds.clear();
+    _archivedExchangeDiary.clear();
     _userWhispers.clear();
     _whisperHighlights.clear();
     _clearedWhisperHighlightKeys.clear();
     _normalizedWhisperHighlightsCache.clear();
     _voiceNotes.clear();
     _appliedVaultTransferOpIds.clear();
+    _pendingDeltas.clear();
+    _uncompactedDeltaCount = 0;
+    _requiresFullCheckpoint = false;
     _hasDiscoveredFlip = false;
     _version = 0;
     _persistedVersion = 0;
@@ -346,7 +365,7 @@ class MemoryInteractionStore extends ChangeNotifier {
   Future<void> _read() async {
     try {
       var raw = await _invokeReadRaw();
-      if (raw == null) return;
+      if (raw != null) {
       var decoded = await BackgroundJsonCodec.decode(raw);
       // 兼容少数早期单测仅对无参 read 返回 memories_state、对带参 read 返回 library_state 的桩实现。
       if (decoded is Map<String, dynamic> &&
@@ -561,8 +580,13 @@ class MemoryInteractionStore extends ChangeNotifier {
           ..clear()
           ..addAll(mergedOps);
       }
+      for (final entry in ExchangeDiaryEntry.parseHistory(decoded['archivedExchangeDiary'])) {
+        _archivedExchangeDiary.putIfAbsent(entry.photoId, () => []).add(entry);
+      }
       _hasDiscoveredFlip =
           _hasDiscoveredFlip || decoded['hasDiscoveredFlip'] == true;
+      }
+      await _replayPersistedDeltasOnLoad();
       _revision++;
       if (!_disposed) {
         lastPersistenceErrorNotifier.value = null;
@@ -822,8 +846,16 @@ class MemoryInteractionStore extends ChangeNotifier {
       Map<String, VoiceNoteAttachment>.unmodifiable(_voiceNotes);
 
   Set<String> get allVoiceFileNames => Set<String>.unmodifiable(
-    _voiceNotes.values.map((note) => note.voiceFileName),
+    <String>{
+      ..._voiceNotes.values.map((note) => note.voiceFileName),
+      for (final entries in _archivedExchangeDiary.values)
+        for (final entry in entries)
+          if (entry.hasVoiceNote) entry.voiceBlobHash,
+    },
   );
+
+  List<ExchangeDiaryEntry> archivedExchangeDiaryFor(String photoId) =>
+      List.unmodifiable(_archivedExchangeDiary[photoId] ?? const <ExchangeDiaryEntry>[]);
 
   /// 本地持久化布尔收藏集合只读快照。
   Set<String> get favoritePhotoIds => Set<String>.unmodifiable(_favoritePhotoIds);
@@ -847,7 +879,8 @@ class MemoryInteractionStore extends ChangeNotifier {
     if (!_disposed) {
       notifyListeners();
     }
-    _scheduleWrite();
+    _enqueueDelta(<String, Object?>{'op': 'fav', 'p': cleanId, 'v': liked});
+    _scheduleWrite(deltaOnly: true);
   }
 
   /// 切换指定照片的本地持久化布尔收藏状态，返回切换后的最新状态。
@@ -945,11 +978,13 @@ class MemoryInteractionStore extends ChangeNotifier {
 
   void addHearts(String photoId, {int count = 1}) {
     if (count <= 0) return;
-    _hearts[photoId] = extraHeartsFor(photoId) + count;
-    _heartNotifiers[photoId]?.value = extraHeartsFor(photoId);
+    final nextVal = extraHeartsFor(photoId) + count;
+    _hearts[photoId] = nextVal;
+    _heartNotifiers[photoId]?.value = nextVal;
     _bumpPhotoInteractionNotifier(photoId);
     _updateTotal();
-    _scheduleWrite();
+    _enqueueDelta(<String, Object?>{'op': 'heart', 'p': photoId, 'v': nextVal});
+    _scheduleWrite(deltaOnly: true);
   }
 
   /// 按确定性目标值同步照片额外心动数（用于双人 `dualHeartToggle` 幂等回放与取消心动，绝不虚增）。
@@ -970,14 +1005,16 @@ class MemoryInteractionStore extends ChangeNotifier {
     if (!_disposed) {
       notifyListeners();
     }
-    _scheduleWrite();
+    _enqueueDelta(<String, Object?>{'op': 'heart', 'p': cleanId, 'v': clamped});
+    _scheduleWrite(deltaOnly: true);
   }
 
   void markFlipDiscovered() {
     if (_hasDiscoveredFlip) return;
     _hasDiscoveredFlip = true;
     notifyListeners();
-    _scheduleWrite();
+    _enqueueDelta(const <String, Object?>{'op': 'flip', 'v': true});
+    _scheduleWrite(deltaOnly: true);
   }
 
   void addWhisper({
@@ -1060,6 +1097,11 @@ class MemoryInteractionStore extends ChangeNotifier {
         changed = true;
         removedVoiceFileNames.add(removedVoice.voiceFileName);
       }
+      final removedHistory = _archivedExchangeDiary.remove(photoId);
+      if (removedHistory != null) {
+        changed = true;
+        removedVoiceFileNames.addAll(removedHistory.where((entry) => entry.hasVoiceNote).map((entry) => entry.voiceBlobHash));
+      }
       final notifier = _heartNotifiers.remove(photoId);
       if (notifier != null) {
         notifier.value = 0;
@@ -1106,6 +1148,7 @@ class MemoryInteractionStore extends ChangeNotifier {
     if (idList.isEmpty) return const <String>{};
     final removedVoiceNames = <String>{};
     for (final id in idList) {
+      removedVoiceNames.addAll(archivedExchangeDiaryFor(id).where((entry) => entry.hasVoiceNote).map((entry) => entry.voiceBlobHash));
       final voice = _voiceNotes[id];
       if (voice != null) {
         removedVoiceNames.add(voice.voiceFileName);
@@ -1138,6 +1181,8 @@ class MemoryInteractionStore extends ChangeNotifier {
       if (!validPhotoIds.contains(id)) id,
     for (final id in _voiceNotes.keys)
       if (!validPhotoIds.contains(id)) id,
+    for (final id in _archivedExchangeDiary.keys)
+      if (!validPhotoIds.contains(id)) id,
   };
 
   /// 冷启动对账：依据包含公开图库与 30 天回收站的 [validPhotoIds] 清理孤儿互动并落盘。
@@ -1166,7 +1211,9 @@ class MemoryInteractionStore extends ChangeNotifier {
     final exportedWhisperHighlights =
         <String, Map<String, List<Map<String, dynamic>>>>{};
     final exportedVoiceNotes = <String, Map<String, dynamic>>{};
+    final exportedExchangeHistory = <Map<String, dynamic>>[];
     for (final id in uniqueIds) {
+      exportedExchangeHistory.addAll(archivedExchangeDiaryFor(id).map((entry) => entry.toJson()));
       final count = _hearts[id];
       if (count != null && count > 0) {
         exportedHearts[id] = count;
@@ -1206,6 +1253,7 @@ class MemoryInteractionStore extends ChangeNotifier {
       if (exportedWhisperHighlights.isNotEmpty)
         'whisperHighlights': exportedWhisperHighlights,
       if (exportedVoiceNotes.isNotEmpty) 'voiceNotes': exportedVoiceNotes,
+      if (exportedExchangeHistory.isNotEmpty) 'archivedExchangeDiary': exportedExchangeHistory,
     };
   }
 
@@ -1217,6 +1265,9 @@ class MemoryInteractionStore extends ChangeNotifier {
   }) async {
     if (photoIds.isEmpty) return;
     final uniqueIds = photoIds.toSet();
+    final backupExchangeHistory = <String, List<ExchangeDiaryEntry>>{
+      for (final id in uniqueIds) id: ?_archivedExchangeDiary[id],
+    };
     final backupHearts = <String, int>{};
     final backupFavorites = <String>{};
     final backupWhispers = <String, List<WhisperNote>>{};
@@ -1257,6 +1308,7 @@ class MemoryInteractionStore extends ChangeNotifier {
         backupWhispers.isEmpty &&
         backupWhisperHighlights.isEmpty &&
         backupClearedKeys.isEmpty &&
+        backupExchangeHistory.isEmpty &&
         backupVoiceNotes.isEmpty) {
       return;
     }
@@ -1271,6 +1323,7 @@ class MemoryInteractionStore extends ChangeNotifier {
     final targetVersion = _version;
     await flush();
     if (_persistedVersion < targetVersion) {
+      _archivedExchangeDiary.addAll(backupExchangeHistory);
       for (final entry in backupHearts.entries) {
         _hearts[entry.key] = entry.value;
         _heartNotifiers[entry.key]?.value = entry.value;
@@ -1347,9 +1400,17 @@ class MemoryInteractionStore extends ChangeNotifier {
         entry.key: Set<String>.of(entry.value),
     };
     final backupVoiceNotes = Map<String, VoiceNoteAttachment>.of(_voiceNotes);
+    final backupExchangeHistory = Map<String, List<ExchangeDiaryEntry>>.of(_archivedExchangeDiary);
     final backupAppliedOps = List<String>.of(_appliedVaultTransferOpIds);
     final touchedPhotoIds = <String>{};
     var changed = false;
+    for (final entry in ExchangeDiaryEntry.parseHistory(snapshot['archivedExchangeDiary'])) {
+      final previous = archivedExchangeDiaryFor(entry.photoId);
+      if (previous.any((item) => item.entryId == entry.entryId)) continue;
+      _archivedExchangeDiary[entry.photoId] = [...previous, entry];
+      touchedPhotoIds.add(entry.photoId);
+      changed = true;
+    }
 
     final rawHearts = snapshot['hearts'];
     if (rawHearts is Map) {
@@ -1495,6 +1556,9 @@ class MemoryInteractionStore extends ChangeNotifier {
       final targetVersion = _version;
       await flush();
       if (hasOpId && _persistedVersion < targetVersion) {
+        _archivedExchangeDiary
+          ..clear()
+          ..addAll(backupExchangeHistory);
         _hearts
           ..clear()
           ..addAll(backupHearts);
@@ -1533,7 +1597,95 @@ class MemoryInteractionStore extends ChangeNotifier {
     }
   }
 
-  void _scheduleWrite({bool bumpVersion = true}) {
+  void _enqueueDelta(Map<String, Object?> entry) {
+    if (_deltaWalUnsupported || deltaCheckpointThreshold <= 1) {
+      _requiresFullCheckpoint = true;
+      return;
+    }
+    _pendingDeltas.add(entry);
+  }
+
+  Future<void> _replayPersistedDeltasOnLoad() async {
+    if (!_useDetailedStorage || _deltaWalUnsupported) return;
+    try {
+      final raw = await _channel.invokeMethod<Object?>(
+        'readMemoryDeltas',
+        const <String, Object?>{'fileName': _storageFileName},
+      );
+      if (raw is! Map || raw['ok'] != true) return;
+      final lines = raw['lines'];
+      if (lines is! List || lines.isEmpty) {
+        _uncompactedDeltaCount = 0;
+        return;
+      }
+      var replayed = 0;
+      for (final item in lines) {
+        if (item is! String || item.trim().isEmpty) continue;
+        try {
+          final parsed = jsonDecode(item);
+          if (parsed is Map) {
+            final opsRaw = parsed['ops'];
+            if (opsRaw is List) {
+              for (final op in opsRaw) {
+                if (op is Map && _applySingleDelta(op)) {
+                  replayed += 1;
+                }
+              }
+            } else if (_applySingleDelta(parsed)) {
+              replayed += 1;
+            }
+          }
+        } catch (_) {
+          // 忽略尾部半截损坏行，保持已落盘状态可恢复
+        }
+      }
+      _uncompactedDeltaCount = replayed;
+    } on MissingPluginException {
+      _deltaWalUnsupported = true;
+    } on PlatformException {
+      // 忽略增量通道读取异常，保留基础快照
+    }
+  }
+
+  bool _applySingleDelta(Map<Object?, Object?> opMap) {
+    final op = (opMap['op'] as String?)?.trim() ?? '';
+    switch (op) {
+      case 'heart':
+        final photoId = (opMap['p'] as String?)?.trim() ?? '';
+        final rawVal = opMap['v'];
+        if (photoId.isEmpty || rawVal is! num || !rawVal.isFinite) return false;
+        final val = rawVal.toInt();
+        if (val <= 0) {
+          _hearts.remove(photoId);
+        } else {
+          _hearts[photoId] = val;
+        }
+        return true;
+      case 'fav':
+        final photoId = (opMap['p'] as String?)?.trim() ?? '';
+        final val = opMap['v'];
+        if (photoId.isEmpty || val is! bool) return false;
+        if (val) {
+          _favoritePhotoIds.add(photoId);
+        } else {
+          _favoritePhotoIds.remove(photoId);
+        }
+        return true;
+      case 'flip':
+        if (opMap['v'] == true) {
+          _hasDiscoveredFlip = true;
+          return true;
+        }
+        return false;
+      default:
+        return false;
+    }
+  }
+
+  void _scheduleWrite({bool bumpVersion = true, bool deltaOnly = false}) {
+    if (!deltaOnly) {
+      _requiresFullCheckpoint = true;
+    }
     if (bumpVersion) {
       _version++;
       _revision++;
@@ -1551,16 +1703,48 @@ class MemoryInteractionStore extends ChangeNotifier {
   }
 
   /// Saves all revisions pending at the time of this call.
-  Future<void> flush() {
+  /// When [forceFullCheckpoint] is `true`, any uncompacted Delta WAL entries are
+  /// also compacted into `memories_state.json` even if `_version == _persistedVersion`.
+  Future<void> flush({bool forceFullCheckpoint = false}) {
     _debounce?.cancel();
     _debounce = null;
+    if (forceFullCheckpoint) {
+      _requiresFullCheckpoint = true;
+    }
     if (_storageFrozen) {
-      if (_persistedVersion < _version) {
+      if (_persistedVersion < _version || hasUncompactedDeltas) {
         _pendingWriteWhileFrozen = true;
       }
       return Future<void>.value();
     }
-    return _persist(flushVersion: _version);
+    return _persist(
+      flushVersion: _version,
+      forceFullCheckpoint: forceFullCheckpoint,
+    );
+  }
+
+  /// R-01 (B-12): 离线备份导出前强一致性刷盘门禁——强制合并内存改动与已落盘但尚未合并的
+  /// Delta WAL 至主快照 `memories_state.json`；若落盘失败则抛出 [StateError] 阻断导出，
+  /// 严防备份归档遗漏近期点赞/收藏。
+  Future<void> flushForBackupOrThrow() async {
+    if (_disposed) {
+      throw StateError('Interaction store is closed');
+    }
+    if (_loadFailed) {
+      throw StateError('Interaction store failed to load');
+    }
+    if (_storageFrozen) {
+      throw StateError('Interaction store is frozen');
+    }
+    await flush(forceFullCheckpoint: true);
+    if (_loadFailed ||
+        _storageFrozen ||
+        lastPersistenceError != null ||
+        hasUncompactedDeltas) {
+      throw StateError(
+        'Unable to compact interaction checkpoint before backup (${lastPersistenceError ?? "uncompacted_delta"})',
+      );
+    }
   }
 
   Future<void> removePhotoInteractionsDurably(Set<String> photoIds) async {
@@ -1568,16 +1752,25 @@ class MemoryInteractionStore extends ChangeNotifier {
     if (_disposed) throw StateError('Interaction store is closed');
     removePhotoInteractions(photoIds);
     final targetVersion = _version;
-    await flush();
-    if (_persistedVersion < targetVersion) {
+    await flush(forceFullCheckpoint: true);
+    if (_persistedVersion < targetVersion || hasUncompactedDeltas) {
       throw StateError('Unable to persist interaction cleanup');
     }
   }
 
-  Future<void> _persist({int? flushVersion}) async {
+  Future<void> _persist({
+    int? flushVersion,
+    bool forceFullCheckpoint = false,
+  }) async {
     final reloadEpoch = _reloadEpoch;
     if (_storageFrozen) return;
-    if (_version == _persistedVersion) return;
+    if (forceFullCheckpoint) {
+      _requiresFullCheckpoint = true;
+    }
+    final bool needsCheckpoint =
+        (forceFullCheckpoint || _requiresFullCheckpoint) &&
+        hasUncompactedDeltas;
+    if (_version == _persistedVersion && !needsCheckpoint) return;
     if (_loadFailed) return;
     try {
       await load();
@@ -1586,17 +1779,77 @@ class MemoryInteractionStore extends ChangeNotifier {
       return;
     }
     if (reloadEpoch != _reloadEpoch || _storageFrozen) return;
-    while (_persistedVersion < _version) {
+    while (_persistedVersion < _version ||
+        ((forceFullCheckpoint || _requiresFullCheckpoint) &&
+            hasUncompactedDeltas)) {
       if (reloadEpoch != _reloadEpoch || _storageFrozen) return;
-      if (_debounce != null &&
+      final bool pendingCompaction =
+          (forceFullCheckpoint || _requiresFullCheckpoint) &&
+          hasUncompactedDeltas;
+      if (!pendingCompaction &&
+          _debounce != null &&
           (flushVersion == null || _persistedVersion >= flushVersion)) {
         return;
       }
-      final current = _writeFuture ??= _writeSnapshot();
+      final canAppendDelta =
+          !forceFullCheckpoint &&
+          !_requiresFullCheckpoint &&
+          !_deltaWalUnsupported &&
+          _useDetailedStorage &&
+          _pendingDeltas.isNotEmpty &&
+          (_uncompactedDeltaCount + _pendingDeltas.length <
+              deltaCheckpointThreshold);
+      final current = _writeFuture ??= canAppendDelta
+          ? _writeDeltaBatch()
+          : _writeSnapshot();
       final succeeded = await current;
       if (identical(_writeFuture, current)) _writeFuture = null;
       if (reloadEpoch != _reloadEpoch || _storageFrozen) return;
       if (!succeeded) return;
+    }
+  }
+
+  Future<bool> _writeDeltaBatch() async {
+    final version = _version;
+    final reloadEpoch = _reloadEpoch;
+    if (_storageFrozen || _pendingDeltas.isEmpty) return false;
+    final batch = List<Map<String, Object?>>.of(_pendingDeltas);
+    final entryJson = jsonEncode(<String, Object?>{'v': 1, 'ops': batch});
+    try {
+      final result = await _channel.invokeMethod<Object?>(
+        'appendMemoryDelta',
+        <String, Object?>{
+          'fileName': _storageFileName,
+          'entryJson': entryJson,
+        },
+      );
+      if (reloadEpoch != _reloadEpoch) return false;
+      if (result is Map && result['ok'] == true) {
+        if (_pendingDeltas.length >= batch.length) {
+          _pendingDeltas.removeRange(0, batch.length);
+        } else {
+          _pendingDeltas.clear();
+        }
+        _uncompactedDeltaCount += batch.length;
+        _persistedVersion = version;
+        if (!_disposed) {
+          lastPersistenceErrorNotifier.value = null;
+        }
+        return true;
+      }
+      // 原生 mock 未返回 ok 时降级至完整 Checkpoint 快照写盘
+      _requiresFullCheckpoint = true;
+      return await _writeSnapshot();
+    } on MissingPluginException {
+      _deltaWalUnsupported = true;
+      _requiresFullCheckpoint = true;
+      return await _writeSnapshot();
+    } on PlatformException catch (error) {
+      _recordPersistenceError(
+        action: 'append_delta',
+        code: error.code.isNotEmpty ? error.code : 'io_error',
+      );
+      return false;
     }
   }
 
@@ -1622,6 +1875,11 @@ class MemoryInteractionStore extends ChangeNotifier {
     final payload = <String, dynamic>{
       'schemaVersion': currentSchemaVersion,
       'hearts': Map<String, int>.of(_hearts),
+      if (_archivedExchangeDiary.isNotEmpty)
+        'archivedExchangeDiary': [
+          for (final entries in _archivedExchangeDiary.values)
+            for (final entry in entries) entry.toJson(),
+        ],
       if (_favoritePhotoIds.isNotEmpty)
         'favoritePhotoIds': _favoritePhotoIds.toList(growable: false),
       'whispers': _userWhispers.map(
@@ -1693,6 +1951,9 @@ class MemoryInteractionStore extends ChangeNotifier {
           _recordPersistenceError(action: 'write', code: errorCode);
           return false;
         }
+        _pendingDeltas.clear();
+        _uncompactedDeltaCount = 0;
+        _requiresFullCheckpoint = false;
         _persistedVersion = version;
         if (!_disposed) {
           lastPersistenceErrorNotifier.value = null;
@@ -1703,6 +1964,9 @@ class MemoryInteractionStore extends ChangeNotifier {
         _recordPersistenceError(action: 'write', code: 'io_error');
         return false;
       }
+      _pendingDeltas.clear();
+      _uncompactedDeltaCount = 0;
+      _requiresFullCheckpoint = false;
       _persistedVersion = version;
       if (!_disposed) {
         lastPersistenceErrorNotifier.value = null;

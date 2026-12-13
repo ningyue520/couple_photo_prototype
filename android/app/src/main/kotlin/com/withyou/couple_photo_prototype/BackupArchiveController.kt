@@ -647,6 +647,17 @@ internal object BackupPassphraseThrottleStore {
  * - 支持暗室分舱导出与受保护恢复（恢复无暗室老包默认不触碰本机暗室）；
  * - 接入 `StorageMaintenanceGate` 共享/独占写盘闸门与 `restore_tx.json` 两阶段事务崩溃自愈。
  */
+internal interface MigrationChannels {
+    data class Offer(
+        val server: java.net.ServerSocket,
+        val invitation: String,
+        val send: ((java.net.Socket) -> Unit, (java.io.OutputStream, String) -> Unit) -> Unit,
+    )
+
+    fun listen(): Offer
+    fun receive(invitation: String, onSocket: (java.net.Socket) -> Unit, install: (java.io.InputStream, String) -> Unit)
+}
+
 internal class BackupArchiveController(
     private val activity: Activity,
     private val storageExecutor: ExecutorService,
@@ -656,7 +667,13 @@ internal class BackupArchiveController(
     private val onVaultReplaced: () -> Unit = {},
     private val onInvalidateStateWal: () -> Unit = {},
     private val stateReader: ((String) -> ByteArray?)? = null,
+    private val migration: MigrationChannels? = null,
 ) {
+    @Volatile private var migrationServer: java.net.ServerSocket? = null
+    @Volatile private var migrationSocket: java.net.Socket? = null
+    @Volatile private var migrationSendStatus = "idle"
+    @Volatile private var migrationSendCancelled = false
+
     companion object {
         const val METHOD_CHANNEL = "couple_photo_prototype/backup"
         const val EVENT_CHANNEL = "couple_photo_prototype/backup_progress"
@@ -868,6 +885,13 @@ internal class BackupArchiveController(
 
     fun onMethodCall(call: MethodCall, result: MethodChannel.Result) {
         when (call.method) {
+            "startLanMigration" -> startLanMigration(call.argument<String>("exchangeHistoryJson"), result)
+            "getLanMigrationStatus" -> result.success(migrationSendStatus)
+            "cancelLanMigration" -> {
+                stopLanMigration()
+                result.success(true)
+            }
+            "receiveLanMigration" -> receiveLanMigration(call.argument<String>("invitation"), result)
             "exportBackup" -> {
                 val passphrase = call.argument<String>("passphrase")?.takeIf { it.isNotEmpty() }
                 val includeVault = call.argument<Boolean>("includeVault") ?: false
@@ -906,6 +930,176 @@ internal class BackupArchiveController(
                 cancelRestore(rawSessionId, result)
             }
             else -> result.notImplemented()
+        }
+    }
+
+    private fun stopLanMigration() {
+        migrationSendCancelled = true
+        runCatching { migrationServer?.close() }
+        runCatching { migrationSocket?.close() }
+    }
+
+    private fun startLanMigration(exchangeHistoryJson: String?, result: MethodChannel.Result) {
+        val transport = migration ?: run {
+            result.notImplemented()
+            return
+        }
+        if (!busy.compareAndSet(false, true)) {
+            result.success(mapOf("status" to "failure", "errorCode" to "busy"))
+            return
+        }
+        runningInBackground = true
+        migrationSendCancelled = false
+        migrationSendStatus = "waiting"
+        try {
+            backupExecutor.execute {
+                var offered = false
+                try {
+                    val history = BackupArchiveEngine.mergeMigrationExchangeHistory(null, exchangeHistoryJson)
+                    BackupArchiveEngine.requireArchivedVoiceFiles(history, File(filesDir, "user_voice"))
+                    val (server, invitation, send) = transport.listen()
+                    migrationServer = server
+                    server.use {
+                        if (migrationSendCancelled) return@use
+                        postResult(result, mapOf("status" to "ready", "invitation" to invitation))
+                        offered = true
+                        send({ socket ->
+                            migrationSocket = socket
+                            if (migrationSendCancelled) socket.close()
+                        }) { output, passphrase ->
+                            migrationSendStatus = "sending"
+                            val encrypted = Wye1CryptoStream.openEncryptingOutputStream(
+                                delegate = output,
+                                passphrase = passphrase,
+                                schemaVersion = BackupArchiveEngine.SCHEMA_VERSION,
+                            )
+                            var finished = false
+                            try {
+                                BackupArchiveEngine.exportLibrarySnapshotToTempFile(
+                                    filesDir = filesDir,
+                                    tempArchiveFile = File(filesDir, "backup_export_tmp/${UUID.randomUUID()}.migration"),
+                                    includeVault = true,
+                                    onProgress = { done, total -> emitProgress("export", done, total) },
+                                    runExclusiveSnapshot = exclusiveStorageGuard,
+                                    stateReader = stateReader,
+                                    streamOutput = encrypted,
+                                    exchangeHistoryJson = exchangeHistoryJson,
+                                )
+                                Wye1CryptoStream.finishEncryptingStreamWithoutClosingUnderlying(encrypted)
+                                finished = true
+                            } finally {
+                                if (!finished) Wye1CryptoStream.abortEncryptingStreamQuietly(encrypted)
+                            }
+                        }
+                        migrationSendStatus = "success"
+                    }
+                    if (!offered) postResult(result, mapOf("status" to "cancelled"))
+                } catch (error: Exception) {
+                    val code = (error as? BackupArchiveEngine.BackupException)?.errorCode ?: "io_error"
+                    migrationSendStatus = if (migrationSendCancelled) "cancelled" else "failure:$code"
+                    if (!offered) {
+                        postResult(result, mapOf("status" to if (migrationSendCancelled) "cancelled" else "failure", "errorCode" to code))
+                    }
+                } finally {
+                    migrationServer = null
+                    migrationSocket = null
+                    runningInBackground = false
+                    busy.set(false)
+                }
+            }
+        } catch (_: RejectedExecutionException) {
+            migrationSendStatus = "failure"
+            runningInBackground = false
+            busy.set(false)
+            result.success(mapOf("status" to "failure", "errorCode" to "busy"))
+        }
+    }
+
+    private fun receiveLanMigration(raw: String?, result: MethodChannel.Result) {
+        val transport = migration ?: run {
+            result.notImplemented()
+            return
+        }
+        if (raw.isNullOrEmpty() || raw.length >= 128) {
+            result.success(mapOf("status" to "failure", "errorCode" to "migration_invalid_code"))
+            return
+        }
+        if (!busy.compareAndSet(false, true)) {
+            result.success(mapOf("status" to "failure", "errorCode" to "busy"))
+            return
+        }
+        runningInBackground = true
+        migrationSendCancelled = false
+        try {
+            backupExecutor.execute {
+                val sessionId = UUID.randomUUID().toString()
+                try {
+                    transport.receive(raw, { socket ->
+                        migrationSocket = socket
+                        if (migrationSendCancelled) socket.close()
+                    }) { input, passphrase ->
+                        val (_, archive) = Wye1CryptoStream.openDecryptingInputStream(input, passphrase, filesDir.usableSpace)
+                        archive.use {
+                            BackupArchiveEngine.commitRestoreArchive(
+                                archiveFile = null,
+                                archiveInput = archive,
+                                filesDir = filesDir,
+                                sandboxDir = File(restoreTmpRoot, sessionId),
+                                rollbackDir = File(rollbackTmpRoot, sessionId),
+                                availableSpaceBytes = filesDir.usableSpace,
+                                imageValidator = ::isDecodableImageFile,
+                                runExclusiveSwap = { swap ->
+                                    storageExecutor.submit {
+                                        exclusiveStorageGuard {
+                                            if (migrationSendCancelled) throw java.io.IOException("Migration cancelled")
+                                            swap()
+                                        }
+                                    }.get()
+                                },
+                                onProgress = { done, total -> emitProgress("restore", done, total) },
+                                replaceLocalVault = true,
+                                sessionId = sessionId,
+                                onVaultReplaced = {
+                                    invokeContextHookReflectively(
+                                        "com.withyou.couple_photo_prototype.VaultSecurityController",
+                                        "markCrossDeviceMigrationPending",
+                                    )
+                                    onVaultReplaced()
+                                },
+                                onInvalidateStateWal = {
+                                    try {
+                                        invokeContextHookReflectively(
+                                            "com.withyou.couple_photo_prototype.LibraryStateDb",
+                                            "clearAllForContext",
+                                        )
+                                    } finally {
+                                        onInvalidateStateWal()
+                                    }
+                                },
+                            )
+                        }
+                    }
+                    runCatching { onClearThumbCache() }
+                    postResult(result, mapOf("status" to "success"))
+                } catch (error: Exception) {
+                    val cause = error.cause as? BackupArchiveEngine.BackupException
+                        ?: error as? BackupArchiveEngine.BackupException
+                    val code = cause?.errorCode ?: ErrorClassifier.classify(error, "io_error")
+                    postResult(result, mapOf(
+                        "status" to if (migrationSendCancelled) "cancelled" else "failure",
+                        "errorCode" to code,
+                        "rollbackIncomplete" to (code == ErrorClassifier.CODE_ROLLBACK_INCOMPLETE),
+                    ))
+                } finally {
+                    migrationSocket = null
+                    runningInBackground = false
+                    busy.set(false)
+                }
+            }
+        } catch (_: RejectedExecutionException) {
+            runningInBackground = false
+            busy.set(false)
+            result.success(mapOf("status" to "failure", "errorCode" to "busy"))
         }
     }
 
@@ -965,6 +1159,7 @@ internal class BackupArchiveController(
     }
 
     fun dispose() {
+        stopLanMigration()
         disposed = true
         onHostPaused()
         progressSink = null

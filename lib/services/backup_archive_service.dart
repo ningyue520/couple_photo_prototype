@@ -302,6 +302,44 @@ class BackupArchiveService {
   static final BackupArchiveService instance = BackupArchiveService();
 
   final MethodChannel _channel;
+
+  Future<({String? invitation, String? errorCode})> startLanMigration({String? exchangeHistoryJson}) async {
+    try {
+      final raw = await _channel.invokeMapMethod<String, Object?>('startLanMigration', <String, Object?>{
+        'exchangeHistoryJson': ?exchangeHistoryJson,
+      });
+      return (
+        invitation: raw?['invitation'] as String?,
+        errorCode: raw?['errorCode'] as String?,
+      );
+    } on PlatformException catch (error) {
+      return (invitation: null, errorCode: error.code);
+    } on MissingPluginException {
+      return (invitation: null, errorCode: 'unsupported_platform');
+    }
+  }
+
+  Future<String> lanMigrationStatus() async {
+    return await _channel.invokeMethod<String>('getLanMigrationStatus') ?? 'failure';
+  }
+
+  Future<void> cancelLanMigration() async {
+    await _channel.invokeMethod<bool>('cancelLanMigration');
+  }
+
+  Future<BackupRestoreResult> receiveLanMigration(String invitation) async {
+    try {
+      final raw = await _channel.invokeMethod<Object?>(
+        'receiveLanMigration',
+        <String, Object?>{'invitation': invitation},
+      );
+      return BackupRestoreResult.fromRaw(raw);
+    } on PlatformException catch (error) {
+      return BackupRestoreResult(status: BackupOpStatus.failure, errorCode: error.code);
+    } on MissingPluginException {
+      return const BackupRestoreResult(status: BackupOpStatus.failure, errorCode: 'unsupported_platform');
+    }
+  }
   final EventChannel _progressChannel;
   int _progressStreamToken = 0;
 
@@ -587,8 +625,14 @@ class BackupArchiveService {
   }
 
   /// 将错误码映射为面向用户的友好中文提示，绝不暴露任何私有文件路径。
-  static String describeError(String? errorCode) =>
-      DiagnosticLogService.describeStructuredError(errorCode);
+  static String describeError(String? errorCode) => switch (errorCode) {
+    'migration_no_wifi' => '请让两台手机连到同一个 Wi-Fi 或热点',
+    'migration_invalid_code' => '换机码无效，请在旧手机重新生成',
+    'migration_missing_originals' => '旧手机有伴侣照片尚未下载原图，请同步原图后重试',
+    'migration_missing_voice' => '旧手机有交换日记的留声尚未下载，请同步这些留声后重试',
+    'archive_entry_limit' => '可迁移文件或日记记录过多，当前上限为 25 万个归档条目',
+    _ => DiagnosticLogService.describeStructuredError(errorCode),
+  };
 }
 
 int? _nonNegativeInt(Object? raw) {

@@ -16,20 +16,29 @@ import java.io.File
 import java.io.FileOutputStream
 import java.io.IOException
 import java.io.InputStream
+import java.io.InterruptedIOException
 import java.io.RandomAccessFile
+import java.net.ConnectException
 import java.net.HttpURLConnection
 import java.net.InetAddress
 import java.net.InetSocketAddress
+import java.net.NoRouteToHostException
 import java.net.Proxy
 import java.net.Socket
+import java.net.SocketException
+import java.net.SocketTimeoutException
 import java.net.URI
+import java.net.UnknownHostException
 import java.nio.charset.StandardCharsets
+import java.security.GeneralSecurityException
 import java.security.KeyStore
 import java.security.SecureRandom
+import java.security.cert.CertificateException
 import java.util.Arrays
 import java.util.Collections
 import java.util.IdentityHashMap
 import java.util.Locale
+import java.util.concurrent.TimeoutException
 import java.util.concurrent.atomic.AtomicLong
 import javax.crypto.Cipher
 import javax.crypto.KeyGenerator
@@ -40,6 +49,7 @@ import javax.crypto.spec.PBEKeySpec
 import javax.crypto.spec.SecretKeySpec
 import javax.net.ssl.HttpsURLConnection
 import javax.net.ssl.SNIHostName
+import javax.net.ssl.SSLException
 import javax.net.ssl.SSLPeerUnverifiedException
 import javax.net.ssl.SSLSocket
 import javax.net.ssl.SSLSocketFactory
@@ -60,6 +70,18 @@ object WebDavSyncSpec {
     const val BLOBS_DIR = "blobs"
     const val ENC_EXTENSION = ".enc"
     const val DEFAULT_ROOT_FOLDER = "WithYouSync"
+
+    const val ERROR_CODE_CREDENTIALS_MISSING = "WEBDAV_CREDENTIALS_MISSING"
+    const val ERROR_CODE_DNS = "dns_error"
+    const val ERROR_CODE_TLS = "tls_error"
+    const val ERROR_CODE_TIMEOUT = "timeout"
+    const val ERROR_CODE_NETWORK_UNREACHABLE = "network_unreachable"
+    const val ERROR_CODE_INVALID_ENDPOINT = "invalid_https_endpoint"
+    const val ERROR_CODE_INVALID_CREDENTIALS = "invalid_credentials"
+    const val ERROR_CODE_INVALID_ROOT_FOLDER = "invalid_root_folder"
+    const val ERROR_CODE_INVALID_REQUEST = "invalid_request"
+    const val ERROR_CODE_SECURITY_BLOCKED = "security_blocked"
+    const val ERROR_CODE_STALE_COMMIT = "stale_webdav_commit"
 
     const val MAX_PROPFIND_XML_BYTES = 4 * 1024 * 1024
     const val MAX_PROPFIND_ENTRIES = 4096
@@ -1144,6 +1166,64 @@ object WebDavSyncSpec {
         return String(out.toByteArray(), StandardCharsets.UTF_8)
     }
 
+    /**
+     * 将 HTTP 响应状态码映射为结构化错误码：
+     * - 2xx 返回 `null`；
+     * - 401/403/404/409/410/429/5xx 等映射为 `http_<statusCode>`；
+     * - 绝不映射为 [ERROR_CODE_CREDENTIALS_MISSING]。
+     */
+    fun classifyHttpStatusErrorCode(statusCode: Int): String? = when {
+        statusCode in 200..299 -> null
+        statusCode >= 300 -> "http_$statusCode"
+        else -> null
+    }
+
+    /**
+     * 将底层网络/TLS/DNS/超时异常精确分类为结构化错误码：
+     * 沿 cause 链深查最多 6 层，确保外层 IOException 不会掩盖内层 TLS/DNS/Timeout，
+     * 且严格保证任何传输层异常绝不会误标为 [ERROR_CODE_CREDENTIALS_MISSING]。
+     */
+    fun classifyTransportThrowableErrorCode(throwable: Throwable): String {
+        var cur: Throwable? = throwable
+        var depth = 0
+        var sawSecurity = false
+        var sawInvalidArg = false
+        var sawNetwork = false
+        while (cur != null && depth < 6) {
+            when (cur) {
+                is SSLException, is CertificateException, is GeneralSecurityException -> return ERROR_CODE_TLS
+                is UnknownHostException -> return ERROR_CODE_DNS
+                is SocketTimeoutException, is TimeoutException -> return ERROR_CODE_TIMEOUT
+                else -> {
+                    if (cur.javaClass.simpleName == "GaiException") return ERROR_CODE_DNS
+                    when (cur) {
+                        is SecurityException -> sawSecurity = true
+                        is IllegalArgumentException -> sawInvalidArg = true
+                        is InterruptedIOException -> {
+                            if (cur.message?.contains("timeout", ignoreCase = true) == true) {
+                                return ERROR_CODE_TIMEOUT
+                            }
+                            sawNetwork = true
+                        }
+                        is ConnectException, is NoRouteToHostException, is SocketException, is EOFException, is IOException -> {
+                            sawNetwork = true
+                        }
+                    }
+                }
+            }
+            val next = cur.cause
+            if (next === cur) break
+            cur = next
+            depth++
+        }
+        return when {
+            sawSecurity -> ERROR_CODE_SECURITY_BLOCKED
+            sawInvalidArg -> ERROR_CODE_INVALID_REQUEST
+            sawNetwork -> ERROR_CODE_NETWORK_UNREACHABLE
+            else -> ERROR_CODE_NETWORK_UNREACHABLE
+        }
+    }
+
     private fun hexDigit(ch: Char): Int = when (ch) {
         in '0'..'9' -> ch.code - '0'.code
         in 'a'..'f' -> ch.code - 'a'.code + 10
@@ -1176,6 +1256,16 @@ class WebDavSyncController(
         val allowPrivateLanHttps: Boolean,
     )
 
+    data class SaveConfigResult(
+        val ok: Boolean,
+        val staleCommit: Boolean = false,
+        val errorCode: String? = null,
+        val errorMessage: String? = null,
+        val commitGeneration: Long? = null,
+        val committedGeneration: Long = 0L,
+        val configRevision: Long = 0L,
+    )
+
     data class WebDavOperationResult<T>(
         val ok: Boolean,
         val statusCode: Int,
@@ -1183,6 +1273,20 @@ class WebDavSyncController(
         val errorMessage: String? = null,
         val sentBytes: Long = 0L,
         val receivedBytes: Long = 0L,
+        val errorCode: String? = null,
+    )
+
+    internal data class RequestExecutionSnapshot(
+        val method: String,
+        val targetUrl: String,
+        val endpointHost: String,
+        val rootFolder: String,
+        val username: String,
+        val password: String,
+        val allowPrivateLanHttps: Boolean,
+        val extraHeaders: Map<String, String>,
+        val requestBody: ByteArray?,
+        val maxResponseBytes: Int,
     )
 
     private data class ResolvedCredentials(
@@ -1290,11 +1394,18 @@ class WebDavSyncController(
     private val totalSentBytes = AtomicLong(0L)
     private val totalReceivedBytes = AtomicLong(0L)
 
+    // 均受 credLock 严密保护：单调提交代际水位线与本地凭据修订号，
+    // 防止已派发但延迟到达的旧 saveWebDavConfig 在并发交错或取消后覆写更新的凭据。
+    private var lastCommittedGeneration: Long = 0L
+    private var configRevision: Long = 0L
+
     @Volatile
     private var inMemoryFallbackSeed: ByteArray? = null
 
+    internal var requestExecutorForTest: ((RequestExecutionSnapshot) -> WebDavOperationResult<ByteArray>)? = null
+
     // =========================================================================
-    // 1. 凭据安全存储（后端模式强绑定 + 全量锁内加解密 + 原子落盘 + 同步 commit）
+    // 1. 凭据安全存储（后端模式强绑定 + 全量锁内加解密 + 原子落盘 + 单调代际门控）
     // =========================================================================
 
     fun saveConfig(
@@ -1305,6 +1416,35 @@ class WebDavSyncController(
         presetId: String = WebDavSyncSpec.WebDavPresetId.CUSTOM.wireValue,
         allowPrivateLanHttps: Boolean = false,
     ) {
+        saveConfigGuarded(
+            endpointUrl = endpointUrl,
+            rootFolder = rootFolder,
+            username = username,
+            password = password,
+            presetId = presetId,
+            allowPrivateLanHttps = allowPrivateLanHttps,
+            commitGeneration = null,
+            expectedRevision = null,
+        )
+    }
+
+    /**
+     * 带可选单调代际（[commitGeneration]）与乐观锁修订号（[expectedRevision]）保护的串行凭据保存：
+     * - 依然强制 HTTPS 端点与账密合法性校验；
+     * - 全程在 [credLock] 内序列化校验、加密、同步落盘并推进水位线；
+     * - 收到小于等于已提交代际（或 <= 0）的滞后提交时安全拒绝，绝不覆盖现有凭据，返回 `ok=false, staleCommit=true`；
+     * - 不传 [commitGeneration] 与 [expectedRevision] 的旧调用保持 100% 向后兼容且不回退既有水位线。
+     */
+    fun saveConfigGuarded(
+        endpointUrl: String,
+        rootFolder: String = WebDavSyncSpec.DEFAULT_ROOT_FOLDER,
+        username: String,
+        password: String,
+        presetId: String = WebDavSyncSpec.WebDavPresetId.CUSTOM.wireValue,
+        allowPrivateLanHttps: Boolean = false,
+        commitGeneration: Long? = null,
+        expectedRevision: Long? = null,
+    ): SaveConfigResult {
         val validatedEndpoint = WebDavSyncSpec.validateHttpsEndpoint(endpointUrl, allowPrivateLanHttps)
         val cleanRoot = WebDavSyncSpec.sanitizeRootFolder(rootFolder)
         val cleanUser = username.trim()
@@ -1312,6 +1452,30 @@ class WebDavSyncController(
         WebDavSyncSpec.buildBasicAuthHeader(cleanUser, password)
 
         synchronized(credLock) {
+            if (commitGeneration != null &&
+                (commitGeneration <= 0L || commitGeneration <= lastCommittedGeneration)
+            ) {
+                return SaveConfigResult(
+                    ok = false,
+                    staleCommit = true,
+                    errorCode = WebDavSyncSpec.ERROR_CODE_STALE_COMMIT,
+                    errorMessage = "Ignored stale WebDAV config commit (generation $commitGeneration <= committed $lastCommittedGeneration)",
+                    commitGeneration = commitGeneration,
+                    committedGeneration = lastCommittedGeneration,
+                    configRevision = configRevision,
+                )
+            }
+            if (expectedRevision != null && expectedRevision != configRevision) {
+                return SaveConfigResult(
+                    ok = false,
+                    staleCommit = true,
+                    errorCode = WebDavSyncSpec.ERROR_CODE_STALE_COMMIT,
+                    errorMessage = "Ignored stale WebDAV config commit (expectedRevision $expectedRevision != current $configRevision)",
+                    commitGeneration = commitGeneration,
+                    committedGeneration = lastCommittedGeneration,
+                    configRevision = configRevision,
+                )
+            }
             val encrypted = encryptPasswordSafeLocked(password)
             val committed = prefs.edit()
                 .putString(KEY_PRESET_ID, WebDavSyncSpec.WebDavPresetId.fromWire(presetId).wireValue)
@@ -1328,6 +1492,35 @@ class WebDavSyncController(
             if (!committed) {
                 throw IOException("Failed to synchronously commit WebDAV credentials")
             }
+            if (commitGeneration != null && commitGeneration > lastCommittedGeneration) {
+                lastCommittedGeneration = commitGeneration
+            }
+            configRevision += 1L
+            return SaveConfigResult(
+                ok = true,
+                staleCommit = false,
+                commitGeneration = commitGeneration,
+                committedGeneration = lastCommittedGeneration,
+                configRevision = configRevision,
+            )
+        }
+    }
+
+    fun getCommitState(): Pair<Long, Long> = synchronized(credLock) {
+        lastCommittedGeneration to configRevision
+    }
+
+    /**
+     * 仅在 [credLock] 内单调推进代际水位线而不修改已保存凭据，
+     * 供调用方显式作废滞后或已取消的旧提交代际。
+     */
+    fun advanceCommitGeneration(minCommitGeneration: Long): Pair<Long, Long> {
+        require(minCommitGeneration > 0L) { "commitGeneration must be positive" }
+        return synchronized(credLock) {
+            if (minCommitGeneration > lastCommittedGeneration) {
+                lastCommittedGeneration = minCommitGeneration
+            }
+            lastCommittedGeneration to configRevision
         }
     }
 
@@ -1351,8 +1544,12 @@ class WebDavSyncController(
 
     fun isConfigured(): Boolean = loadConfig()?.hasPassword == true
 
-    fun clearConfig() {
+    fun clearConfig(minCommitGeneration: Long? = null) {
         synchronized(credLock) {
+            if (minCommitGeneration != null && minCommitGeneration > lastCommittedGeneration) {
+                lastCommittedGeneration = minCommitGeneration
+            }
+            configRevision += 1L
             runCatching { prefs.edit().clear().commit() }
             runCatching {
                 val ks = KeyStore.getInstance(ANDROID_KEYSTORE_PROVIDER)
@@ -1382,12 +1579,95 @@ class WebDavSyncController(
     fun getTotalTraffic(): Pair<Long, Long> = totalSentBytes.get() to totalReceivedBytes.get()
 
     // =========================================================================
-    // 2. WebDAV 核心同步操作（PROPFIND / MKCOL / PUT / GET / DELETE）
+    // 2. WebDAV 核心同步操作（PROPFIND / MKCOL / PUT / GET / DELETE + 纯内存探针）
     // =========================================================================
 
+    private fun <T> credentialsMissingResult(): WebDavOperationResult<T> = WebDavOperationResult(
+        ok = false,
+        statusCode = 0,
+        errorMessage = "WebDAV not configured",
+        errorCode = WebDavSyncSpec.ERROR_CODE_CREDENTIALS_MISSING,
+    )
+
+    /**
+     * 纯内存探针验证临时 WebDAV 凭据（先验证后落盘）：
+     * - 严格校验 HTTPS 端点、目录路径与 Basic Auth 凭据合法性；
+     * - 仅在内存构造临时凭据执行远端 PROPFIND（或显式请求时执行目录校验）；
+     * - 绝不写入、覆写或触碰 `SharedPreferences` / AndroidKeyStore 中的原持久化凭据！
+     */
+    fun probeConnection(
+        endpointUrl: String,
+        username: String,
+        password: String,
+        rootFolder: String = WebDavSyncSpec.DEFAULT_ROOT_FOLDER,
+        allowPrivateLanHttps: Boolean = false,
+        ensureDirs: Boolean = false,
+        memberId: String = "",
+    ): WebDavOperationResult<Boolean> {
+        val validatedEndpoint = try {
+            WebDavSyncSpec.validateHttpsEndpoint(endpointUrl, allowPrivateLanHttps)
+        } catch (t: Throwable) {
+            return WebDavOperationResult(
+                ok = false,
+                statusCode = 0,
+                data = false,
+                errorMessage = WebDavSyncSpec.redactForLog(
+                    t.message.orEmpty().ifBlank { "Invalid HTTPS WebDAV endpoint" },
+                    secretPassword = password,
+                ),
+                errorCode = WebDavSyncSpec.ERROR_CODE_INVALID_ENDPOINT,
+            )
+        }
+        val cleanRoot = try {
+            WebDavSyncSpec.sanitizeRootFolder(rootFolder)
+        } catch (t: Throwable) {
+            return WebDavOperationResult(
+                ok = false,
+                statusCode = 0,
+                data = false,
+                errorMessage = WebDavSyncSpec.redactForLog(
+                    t.message.orEmpty().ifBlank { "Invalid WebDAV rootFolder" },
+                    secretPassword = password,
+                ),
+                errorCode = WebDavSyncSpec.ERROR_CODE_INVALID_ROOT_FOLDER,
+            )
+        }
+        val cleanUser = username.trim()
+        try {
+            WebDavSyncSpec.buildBasicAuthHeader(cleanUser, password)
+        } catch (t: Throwable) {
+            return WebDavOperationResult(
+                ok = false,
+                statusCode = 0,
+                data = false,
+                errorMessage = WebDavSyncSpec.redactForLog(
+                    t.message.orEmpty().ifBlank { "Invalid WebDAV credentials" },
+                    secretPassword = password,
+                ),
+                errorCode = WebDavSyncSpec.ERROR_CODE_INVALID_CREDENTIALS,
+            )
+        }
+        val tempCreds = ResolvedCredentials(
+            endpoint = validatedEndpoint,
+            rootFolder = cleanRoot,
+            username = cleanUser,
+            password = password,
+            allowPrivateLanHttps = allowPrivateLanHttps,
+        )
+        val cleanMemberId = memberId.trim()
+        return if (ensureDirs && cleanMemberId.isNotEmpty()) {
+            ensureRemoteDirectoriesWithCredentials(cleanMemberId, tempCreds)
+        } else {
+            testConnectionWithCredentials(tempCreds)
+        }
+    }
+
     fun testConnection(): WebDavOperationResult<Boolean> {
-        val creds = loadResolvedCredentialsOrNull()
-            ?: return WebDavOperationResult(ok = false, statusCode = 0, errorMessage = "WebDAV not configured")
+        val creds = loadResolvedCredentialsOrNull() ?: return credentialsMissingResult()
+        return testConnectionWithCredentials(creds)
+    }
+
+    private fun testConnectionWithCredentials(creds: ResolvedCredentials): WebDavOperationResult<Boolean> {
         val targetUrl = WebDavSyncSpec.resolveRemoteUrl(creds.endpoint, "", "")
         val res = executeHttpsRequest(
             method = "PROPFIND",
@@ -1408,16 +1688,36 @@ class WebDavSyncController(
             errorMessage = if (ok) null else (res.errorMessage ?: "HTTP ${res.statusCode}"),
             sentBytes = res.sentBytes,
             receivedBytes = res.receivedBytes,
+            errorCode = if (ok) null else (res.errorCode ?: WebDavSyncSpec.classifyHttpStatusErrorCode(res.statusCode)),
         )
     }
 
     /** 幂等创建远端无锁目录结构：`<root>/` -> `ops/` -> `ops/<memberId>/` -> `blobs/`。 */
     fun ensureRemoteDirectories(memberId: String): WebDavOperationResult<Boolean> {
         if (!WebDavSyncSpec.isValidMemberId(memberId)) {
-            return WebDavOperationResult(ok = false, statusCode = 0, errorMessage = "Invalid memberId")
+            return WebDavOperationResult(
+                ok = false,
+                statusCode = 0,
+                errorMessage = "Invalid memberId",
+                errorCode = WebDavSyncSpec.ERROR_CODE_INVALID_REQUEST,
+            )
         }
-        val creds = loadResolvedCredentialsOrNull()
-            ?: return WebDavOperationResult(ok = false, statusCode = 0, errorMessage = "WebDAV not configured")
+        val creds = loadResolvedCredentialsOrNull() ?: return credentialsMissingResult()
+        return ensureRemoteDirectoriesWithCredentials(memberId, creds)
+    }
+
+    private fun ensureRemoteDirectoriesWithCredentials(
+        memberId: String,
+        creds: ResolvedCredentials,
+    ): WebDavOperationResult<Boolean> {
+        if (!WebDavSyncSpec.isValidMemberId(memberId)) {
+            return WebDavOperationResult(
+                ok = false,
+                statusCode = 0,
+                errorMessage = "Invalid memberId",
+                errorCode = WebDavSyncSpec.ERROR_CODE_INVALID_REQUEST,
+            )
+        }
 
         var totalSent = 0L
         var totalRecv = 0L
@@ -1454,6 +1754,7 @@ class WebDavSyncController(
                     errorMessage = redactCredentialsError(t, creds),
                     sentBytes = totalSent,
                     receivedBytes = totalRecv,
+                    errorCode = WebDavSyncSpec.classifyTransportThrowableErrorCode(t),
                 )
             }
             val r = ensureCollectionUrl(targetUrl, creds)
@@ -1473,20 +1774,29 @@ class WebDavSyncController(
     }
 
     fun mkcol(relativeDirPath: String): WebDavOperationResult<Boolean> {
-        val creds = loadResolvedCredentialsOrNull()
-            ?: return WebDavOperationResult(ok = false, statusCode = 0, errorMessage = "WebDAV not configured")
+        val creds = loadResolvedCredentialsOrNull() ?: return credentialsMissingResult()
         val normalized = if (relativeDirPath.isEmpty() || relativeDirPath.endsWith("/")) {
             relativeDirPath
         } else {
             "$relativeDirPath/"
         }
         if (!WebDavSyncSpec.isSafeRelativeDirPath(normalized)) {
-            return WebDavOperationResult(ok = false, statusCode = 0, errorMessage = "Blocked unsafe MKCOL directory path")
+            return WebDavOperationResult(
+                ok = false,
+                statusCode = 0,
+                errorMessage = "Blocked unsafe MKCOL directory path",
+                errorCode = WebDavSyncSpec.ERROR_CODE_SECURITY_BLOCKED,
+            )
         }
         val targetUrl = try {
             WebDavSyncSpec.resolveRemoteUrl(creds.endpoint, creds.rootFolder, normalized)
         } catch (t: Throwable) {
-            return WebDavOperationResult(ok = false, statusCode = 0, errorMessage = redactCredentialsError(t, creds))
+            return WebDavOperationResult(
+                ok = false,
+                statusCode = 0,
+                errorMessage = redactCredentialsError(t, creds),
+                errorCode = WebDavSyncSpec.classifyTransportThrowableErrorCode(t),
+            )
         }
         return ensureCollectionUrl(targetUrl, creds)
     }
@@ -1495,12 +1805,16 @@ class WebDavSyncController(
         relativeDirPath: String,
         depth: Int = 1,
     ): WebDavOperationResult<List<WebDavSyncSpec.WebDavResourceEntry>> {
-        val creds = loadResolvedCredentialsOrNull()
-            ?: return WebDavOperationResult(ok = false, statusCode = 0, errorMessage = "WebDAV not configured")
+        val creds = loadResolvedCredentialsOrNull() ?: return credentialsMissingResult()
         val targetUrl = try {
             WebDavSyncSpec.resolveRemoteUrl(creds.endpoint, creds.rootFolder, relativeDirPath)
         } catch (t: Throwable) {
-            return WebDavOperationResult(ok = false, statusCode = 0, errorMessage = redactCredentialsError(t, creds))
+            return WebDavOperationResult(
+                ok = false,
+                statusCode = 0,
+                errorMessage = redactCredentialsError(t, creds),
+                errorCode = WebDavSyncSpec.classifyTransportThrowableErrorCode(t),
+            )
         }
         val safeDepth = if (depth <= 0) "0" else "1"
         val res = executeHttpsRequest(
@@ -1530,6 +1844,7 @@ class WebDavSyncController(
                 errorMessage = res.errorMessage ?: "PROPFIND failed with HTTP ${res.statusCode}",
                 sentBytes = res.sentBytes,
                 receivedBytes = res.receivedBytes,
+                errorCode = res.errorCode ?: WebDavSyncSpec.classifyHttpStatusErrorCode(res.statusCode),
             )
         }
         return try {
@@ -1556,6 +1871,7 @@ class WebDavSyncController(
                 errorMessage = safeError,
                 sentBytes = res.sentBytes,
                 receivedBytes = res.receivedBytes,
+                errorCode = "propfind_parse_error",
             )
         }
     }
@@ -1580,6 +1896,7 @@ class WebDavSyncController(
                 errorMessage = res.errorMessage,
                 sentBytes = res.sentBytes,
                 receivedBytes = res.receivedBytes,
+                errorCode = res.errorCode ?: WebDavSyncSpec.classifyHttpStatusErrorCode(res.statusCode),
             )
         }
         val members = LinkedHashSet<String>()
@@ -1603,7 +1920,12 @@ class WebDavSyncController(
         val dirPath = try {
             WebDavSyncSpec.buildMemberOpsDirPath(memberId)
         } catch (t: Throwable) {
-            return WebDavOperationResult(ok = false, statusCode = 0, errorMessage = WebDavSyncSpec.redactForLog(t.message.orEmpty()))
+            return WebDavOperationResult(
+                ok = false,
+                statusCode = 0,
+                errorMessage = WebDavSyncSpec.redactForLog(t.message.orEmpty()),
+                errorCode = WebDavSyncSpec.classifyTransportThrowableErrorCode(t),
+            )
         }
         val res = propfind(dirPath, depth = 1)
         if (!res.ok || res.data == null) return res
@@ -1635,7 +1957,12 @@ class WebDavSyncController(
         val relPath = try {
             WebDavSyncSpec.buildOpLogRelativePath(memberId, cursor)
         } catch (t: Throwable) {
-            return WebDavOperationResult(ok = false, statusCode = 0, errorMessage = WebDavSyncSpec.redactForLog(t.message.orEmpty()))
+            return WebDavOperationResult(
+                ok = false,
+                statusCode = 0,
+                errorMessage = WebDavSyncSpec.redactForLog(t.message.orEmpty()),
+                errorCode = WebDavSyncSpec.classifyTransportThrowableErrorCode(t),
+            )
         }
         return putEncryptedObject(relPath, encryptedBytes)
     }
@@ -1645,7 +1972,12 @@ class WebDavSyncController(
         val relPath = try {
             WebDavSyncSpec.buildOpLogRelativePath(memberId, cursor)
         } catch (t: Throwable) {
-            return WebDavOperationResult(ok = false, statusCode = 0, errorMessage = WebDavSyncSpec.redactForLog(t.message.orEmpty()))
+            return WebDavOperationResult(
+                ok = false,
+                statusCode = 0,
+                errorMessage = WebDavSyncSpec.redactForLog(t.message.orEmpty()),
+                errorCode = WebDavSyncSpec.classifyTransportThrowableErrorCode(t),
+            )
         }
         return getEncryptedObject(relPath)
     }
@@ -1655,7 +1987,12 @@ class WebDavSyncController(
         val relPath = try {
             WebDavSyncSpec.buildBlobRelativePath(sha256)
         } catch (t: Throwable) {
-            return WebDavOperationResult(ok = false, statusCode = 0, errorMessage = WebDavSyncSpec.redactForLog(t.message.orEmpty()))
+            return WebDavOperationResult(
+                ok = false,
+                statusCode = 0,
+                errorMessage = WebDavSyncSpec.redactForLog(t.message.orEmpty()),
+                errorCode = WebDavSyncSpec.classifyTransportThrowableErrorCode(t),
+            )
         }
         return putEncryptedObject(relPath, encryptedBytes)
     }
@@ -1665,26 +2002,36 @@ class WebDavSyncController(
         val relPath = try {
             WebDavSyncSpec.buildBlobRelativePath(sha256)
         } catch (t: Throwable) {
-            return WebDavOperationResult(ok = false, statusCode = 0, errorMessage = WebDavSyncSpec.redactForLog(t.message.orEmpty()))
+            return WebDavOperationResult(
+                ok = false,
+                statusCode = 0,
+                errorMessage = WebDavSyncSpec.redactForLog(t.message.orEmpty()),
+                errorCode = WebDavSyncSpec.classifyTransportThrowableErrorCode(t),
+            )
         }
         return getEncryptedObject(relPath)
     }
 
     /** 删除单个远端 `.enc` 密文对象（严格禁止删除目录 `ops/` / `ops/<member>/` / `blobs/` / `""`）。 */
     fun deleteResource(relativePath: String): WebDavOperationResult<Boolean> {
-        val creds = loadResolvedCredentialsOrNull()
-            ?: return WebDavOperationResult(ok = false, statusCode = 0, errorMessage = "WebDAV not configured")
+        val creds = loadResolvedCredentialsOrNull() ?: return credentialsMissingResult()
         if (!WebDavSyncSpec.isSafeRelativeFilePath(relativePath)) {
             return WebDavOperationResult(
                 ok = false,
                 statusCode = 0,
                 errorMessage = "Blocked unsafe or directory delete path (only single .enc files allowed)",
+                errorCode = WebDavSyncSpec.ERROR_CODE_SECURITY_BLOCKED,
             )
         }
         val targetUrl = try {
             WebDavSyncSpec.resolveRemoteUrl(creds.endpoint, creds.rootFolder, relativePath)
         } catch (t: Throwable) {
-            return WebDavOperationResult(ok = false, statusCode = 0, errorMessage = redactCredentialsError(t, creds))
+            return WebDavOperationResult(
+                ok = false,
+                statusCode = 0,
+                errorMessage = redactCredentialsError(t, creds),
+                errorCode = WebDavSyncSpec.classifyTransportThrowableErrorCode(t),
+            )
         }
         val res = executeHttpsRequest(
             method = "DELETE",
@@ -1702,6 +2049,7 @@ class WebDavSyncController(
             errorMessage = if (ok) null else (res.errorMessage ?: "DELETE failed with HTTP ${res.statusCode}"),
             sentBytes = res.sentBytes,
             receivedBytes = res.receivedBytes,
+            errorCode = if (ok) null else (res.errorCode ?: WebDavSyncSpec.classifyHttpStatusErrorCode(res.statusCode)),
         )
     }
 
@@ -1718,14 +2066,19 @@ class WebDavSyncController(
                 ok = false,
                 statusCode = 0,
                 errorMessage = "Encrypted payload exceeds ${WebDavSyncSpec.MAX_BLOB_TRANSFER_BYTES} bytes limit",
+                errorCode = WebDavSyncSpec.ERROR_CODE_INVALID_REQUEST,
             )
         }
-        val creds = loadResolvedCredentialsOrNull()
-            ?: return WebDavOperationResult(ok = false, statusCode = 0, errorMessage = "WebDAV not configured")
+        val creds = loadResolvedCredentialsOrNull() ?: return credentialsMissingResult()
         val targetUrl = try {
             WebDavSyncSpec.resolveRemoteUrl(creds.endpoint, creds.rootFolder, relativePath)
         } catch (t: Throwable) {
-            return WebDavOperationResult(ok = false, statusCode = 0, errorMessage = redactCredentialsError(t, creds))
+            return WebDavOperationResult(
+                ok = false,
+                statusCode = 0,
+                errorMessage = redactCredentialsError(t, creds),
+                errorCode = WebDavSyncSpec.classifyTransportThrowableErrorCode(t),
+            )
         }
         val res = executeHttpsRequest(
             method = "PUT",
@@ -1743,16 +2096,21 @@ class WebDavSyncController(
             errorMessage = if (ok) null else (res.errorMessage ?: "PUT failed with HTTP ${res.statusCode}"),
             sentBytes = res.sentBytes,
             receivedBytes = res.receivedBytes,
+            errorCode = if (ok) null else (res.errorCode ?: WebDavSyncSpec.classifyHttpStatusErrorCode(res.statusCode)),
         )
     }
 
     private fun getEncryptedObject(relativePath: String): WebDavOperationResult<ByteArray> {
-        val creds = loadResolvedCredentialsOrNull()
-            ?: return WebDavOperationResult(ok = false, statusCode = 0, errorMessage = "WebDAV not configured")
+        val creds = loadResolvedCredentialsOrNull() ?: return credentialsMissingResult()
         val targetUrl = try {
             WebDavSyncSpec.resolveRemoteUrl(creds.endpoint, creds.rootFolder, relativePath)
         } catch (t: Throwable) {
-            return WebDavOperationResult(ok = false, statusCode = 0, errorMessage = redactCredentialsError(t, creds))
+            return WebDavOperationResult(
+                ok = false,
+                statusCode = 0,
+                errorMessage = redactCredentialsError(t, creds),
+                errorCode = WebDavSyncSpec.classifyTransportThrowableErrorCode(t),
+            )
         }
         val res = executeHttpsRequest(
             method = "GET",
@@ -1770,6 +2128,7 @@ class WebDavSyncController(
             errorMessage = if (ok) null else (res.errorMessage ?: "GET failed with HTTP ${res.statusCode}"),
             sentBytes = res.sentBytes,
             receivedBytes = res.receivedBytes,
+            errorCode = if (ok) null else (res.errorCode ?: WebDavSyncSpec.classifyHttpStatusErrorCode(res.statusCode)),
         )
     }
 
@@ -1807,6 +2166,7 @@ class WebDavSyncController(
                 errorMessage = "Remote path exists but is not a WebDAV collection",
                 sentBytes = probe.sentBytes,
                 receivedBytes = probe.receivedBytes,
+                errorCode = WebDavSyncSpec.classifyHttpStatusErrorCode(409),
             )
         }
         if (probe.statusCode != 404) {
@@ -1817,6 +2177,7 @@ class WebDavSyncController(
                 errorMessage = probe.errorMessage ?: "PROPFIND collection probe failed with HTTP ${probe.statusCode}",
                 sentBytes = probe.sentBytes,
                 receivedBytes = probe.receivedBytes,
+                errorCode = probe.errorCode ?: WebDavSyncSpec.classifyHttpStatusErrorCode(probe.statusCode),
             )
         }
 
@@ -1874,6 +2235,7 @@ class WebDavSyncController(
             errorMessage = if (ok) null else (res.errorMessage ?: "MKCOL failed with HTTP ${res.statusCode}"),
             sentBytes = res.sentBytes,
             receivedBytes = res.receivedBytes,
+            errorCode = if (ok) null else (res.errorCode ?: WebDavSyncSpec.classifyHttpStatusErrorCode(res.statusCode)),
         )
     }
 
@@ -1890,7 +2252,50 @@ class WebDavSyncController(
                 ok = false,
                 statusCode = 0,
                 errorMessage = "Refused non-HTTPS WebDAV request",
+                errorCode = WebDavSyncSpec.ERROR_CODE_INVALID_ENDPOINT,
             )
+        }
+        val testExecutor = requestExecutorForTest
+        if (testExecutor != null) {
+            val authHeader = WebDavSyncSpec.buildBasicAuthHeader(creds.username, creds.password)
+            val snapshot = RequestExecutionSnapshot(
+                method = method,
+                targetUrl = targetUrl,
+                endpointHost = creds.endpoint.host,
+                rootFolder = creds.rootFolder,
+                username = creds.username,
+                password = creds.password,
+                allowPrivateLanHttps = creds.allowPrivateLanHttps,
+                extraHeaders = extraHeaders,
+                requestBody = requestBody,
+                maxResponseBytes = maxResponseBytes,
+            )
+            val rawResult = try {
+                testExecutor(snapshot)
+            } catch (t: Throwable) {
+                val safeError = WebDavSyncSpec.redactForLog(
+                    "${t.javaClass.simpleName}: ${t.message.orEmpty()}",
+                    secretPassword = creds.password,
+                    authHeader = authHeader,
+                )
+                WebDavOperationResult(
+                    ok = false,
+                    statusCode = 0,
+                    errorMessage = safeError,
+                    errorCode = WebDavSyncSpec.classifyTransportThrowableErrorCode(t),
+                )
+            }
+            recordTraffic(rawResult.sentBytes, rawResult.receivedBytes)
+            val normalizedCode = if (rawResult.ok) {
+                null
+            } else {
+                rawResult.errorCode ?: WebDavSyncSpec.classifyHttpStatusErrorCode(rawResult.statusCode)
+            }
+            return if (normalizedCode == rawResult.errorCode) {
+                rawResult
+            } else {
+                rawResult.copy(errorCode = normalizedCode)
+            }
         }
         // 非标准 WebDAV 动词（PROPFIND / MKCOL）直走纯 TLS SSLSocket HTTP/1.1 通道，
         // 彻底根除 Android 9+ 隐藏 API 反射静默失败并被篡改为 GET/POST 的问题。
@@ -1981,6 +2386,7 @@ class WebDavSyncController(
                 errorMessage = if (ok) null else "HTTP $statusCode",
                 sentBytes = sentBytes,
                 receivedBytes = receivedBytes,
+                errorCode = if (ok) null else WebDavSyncSpec.classifyHttpStatusErrorCode(statusCode),
             )
         } catch (t: Throwable) {
             val safeError = WebDavSyncSpec.redactForLog(
@@ -1995,6 +2401,7 @@ class WebDavSyncController(
                 errorMessage = safeError,
                 sentBytes = sentBytes,
                 receivedBytes = receivedBytes,
+                errorCode = WebDavSyncSpec.classifyTransportThrowableErrorCode(t),
             )
         } finally {
             runCatching { conn?.disconnect() }
@@ -2126,6 +2533,7 @@ class WebDavSyncController(
                 errorMessage = if (ok) null else "HTTP $statusCode",
                 sentBytes = sentBytes,
                 receivedBytes = receivedBytes,
+                errorCode = if (ok) null else WebDavSyncSpec.classifyHttpStatusErrorCode(statusCode),
             )
         } catch (t: Throwable) {
             val safeError = WebDavSyncSpec.redactForLog(
@@ -2140,6 +2548,7 @@ class WebDavSyncController(
                 errorMessage = safeError,
                 sentBytes = sentBytes,
                 receivedBytes = receivedBytes,
+                errorCode = WebDavSyncSpec.classifyTransportThrowableErrorCode(t),
             )
         } finally {
             runCatching { sslSocket?.close() }

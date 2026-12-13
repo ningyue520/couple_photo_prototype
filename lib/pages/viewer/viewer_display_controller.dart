@@ -61,6 +61,9 @@ class ViewerDisplayController {
   static int _hdrRefCount = 0;
   static int _landscapeRefCount = 0;
   static String _currentColorMode = 'default';
+  static bool? _confirmedLowPowerAmbientRefresh;
+  static bool _requestedLowPowerAmbientRefresh = false;
+  static int _refreshModeRequestEpoch = 0;
   static ViewerOrientationLockMode _lockMode =
       ViewerOrientationLockMode.unlocked;
   static final ValueNotifier<ViewerOrientationLockMode>
@@ -84,6 +87,10 @@ class ViewerDisplayController {
 
   /// 当前激活的窗口色彩模式（便于单测与调试断言）。
   static String get currentColorMode => _currentColorMode;
+
+  /// 当前窗口是否处于电子时钟静态低刷省电模式（仅在原生确认成功后反映，便于单测断言）。
+  static bool get isLowPowerAmbientRefresh =>
+      _confirmedLowPowerAmbientRefresh ?? false;
 
   /// 当前方向锁状态。
   static ViewerOrientationLockMode get orientationLockMode => _lockMode;
@@ -243,11 +250,64 @@ class ViewerDisplayController {
     }
   }
 
+  /// V12.0 M2 (`P-08`) 动态协商窗口显示刷新率：
+  /// `lowPowerAmbient = true` 时切换至 30/60Hz 省电态；交互或退出时瞬切回最高 120Hz+。
+  /// 严格区分已获原生确认的状态与最新请求意图，失败绝不误缓存，同值重试必调原生通道。
+  static Future<bool> setDisplayRefreshMode({
+    required bool lowPowerAmbient,
+  }) async {
+    if (_confirmedLowPowerAmbientRefresh == lowPowerAmbient &&
+        _requestedLowPowerAmbientRefresh == lowPowerAmbient) {
+      return true;
+    }
+    _requestedLowPowerAmbientRefresh = lowPowerAmbient;
+    final int epoch = ++_refreshModeRequestEpoch;
+    try {
+      final raw = await _systemUxChannel.invokeMapMethod<Object?, Object?>(
+        'setDisplayRefreshMode',
+        <String, Object>{
+          'mode': lowPowerAmbient ? 'ambient_low_power' : 'high',
+        },
+      );
+      final bool applied = raw?['ok'] == true;
+      if (epoch != _refreshModeRequestEpoch) {
+        return false;
+      }
+      if (applied) {
+        _confirmedLowPowerAmbientRefresh = lowPowerAmbient;
+      } else if (_confirmedLowPowerAmbientRefresh == lowPowerAmbient) {
+        _confirmedLowPowerAmbientRefresh = null;
+      }
+      return applied;
+    } on MissingPluginException {
+      if (epoch == _refreshModeRequestEpoch &&
+          _confirmedLowPowerAmbientRefresh == lowPowerAmbient) {
+        _confirmedLowPowerAmbientRefresh = null;
+      }
+      return false;
+    } on PlatformException {
+      if (epoch == _refreshModeRequestEpoch &&
+          _confirmedLowPowerAmbientRefresh == lowPowerAmbient) {
+        _confirmedLowPowerAmbientRefresh = null;
+      }
+      return false;
+    } catch (_) {
+      if (epoch == _refreshModeRequestEpoch &&
+          _confirmedLowPowerAmbientRefresh == lowPowerAmbient) {
+        _confirmedLowPowerAmbientRefresh = null;
+      }
+      return false;
+    }
+  }
+
   /// 测试环境重置引用计数与方向状态。
   static void resetForTesting() {
     _hdrRefCount = 0;
     _landscapeRefCount = 0;
     _currentColorMode = 'default';
+    _confirmedLowPowerAmbientRefresh = null;
+    _requestedLowPowerAmbientRefresh = false;
+    _refreshModeRequestEpoch = 0;
     _setLockMode(ViewerOrientationLockMode.unlocked);
     _isTabletDevice = false;
     _isTabletDeviceOverride = null;

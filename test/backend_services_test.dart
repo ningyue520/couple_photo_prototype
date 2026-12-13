@@ -236,7 +236,7 @@ void main() {
 
   test('each image tier enforces its decode limit and pools providers', () {
     const asset = 'assets/photos/example.jpg';
-    const limits = [480, 1080, 960, 1440, 1600, 2600];
+    const limits = [120, 480, 1080, 960, 1440, 1600, 2600];
     for (final tier in PhotoDecodeTier.values) {
       ImageProvider provider() => PhotoImageProviders.forTier(
         asset,

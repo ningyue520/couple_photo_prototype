@@ -6,13 +6,18 @@ import 'package:flutter/scheduler.dart';
 import 'package:material_ui/material_ui.dart';
 
 import '../models/couple_space_model.dart';
+import '../services/background_import_coordinator.dart';
 import '../services/sync/couple_space_store.dart';
+import '../services/sync/sync_transfer_queue_models.dart';
 import '../theme/app_motion.dart';
 import '../theme/app_theme.dart';
 import '../theme/app_window_spec.dart';
 import '../theme/theme_typography.dart';
+import 'glass_toast.dart';
 import 'optical_surface_card.dart';
 import 'spring_pressable.dart';
+import 'sync_transfer_queue_sheet.dart';
+import 'top_dynamic_status_slot.dart';
 
 /// 成员莫兰迪柔色调色板（与双人空间火漆配对微色点一致，零外部图）。
 /// 全 5 色均经 Python WCAG 2.1 精确验算，配 `#FFFCF8` 白字对比度均 >= 4.84:1（AA 达标）。
@@ -397,6 +402,18 @@ class _PairedPresenceBouncyPillState extends State<_PairedPresenceBouncyPill>
     _lastCoViewKey = _coViewSignature(widget.coupleSpaceStore.coViewState);
     widget.controller?._attach(this, _collapse, expanded: _expanded);
     widget.coupleSpaceStore.addListener(_onStoreChanged);
+    widget.coupleSpaceStore.transferQueueListenable.addListener(_onStoreChanged);
+    TopDynamicStatusCoordinator.instance.activeKindListenable.addListener(
+      _onTopDynamicStatusChanged,
+    );
+  }
+
+  void _onTopDynamicStatusChanged() {
+    if (!mounted || !widget.coupleSpaceStore.isPaired) return;
+    final _PresenceSnapshot nextSnap = _buildSnapshot(widget.coupleSpaceStore);
+    if (nextSnap != _snapshot) {
+      setState(() => _snapshot = nextSnap);
+    }
   }
 
   static String _coViewSignature(CoViewState? state) {
@@ -456,7 +473,13 @@ class _PairedPresenceBouncyPillState extends State<_PairedPresenceBouncyPill>
     }
     if (!identical(oldWidget.coupleSpaceStore, widget.coupleSpaceStore)) {
       oldWidget.coupleSpaceStore.removeListener(_onStoreChanged);
+      oldWidget.coupleSpaceStore.transferQueueListenable.removeListener(
+        _onStoreChanged,
+      );
       widget.coupleSpaceStore.addListener(_onStoreChanged);
+      widget.coupleSpaceStore.transferQueueListenable.addListener(
+        _onStoreChanged,
+      );
     }
     final bool isPaired = widget.coupleSpaceStore.isPaired;
     if (!isPaired || oldWidget.mode != widget.mode) {
@@ -477,7 +500,13 @@ class _PairedPresenceBouncyPillState extends State<_PairedPresenceBouncyPill>
   void dispose() {
     _resetActionCooldown();
     WidgetsBinding.instance.removeObserver(this);
+    TopDynamicStatusCoordinator.instance.activeKindListenable.removeListener(
+      _onTopDynamicStatusChanged,
+    );
     widget.controller?._detach(this);
+    widget.coupleSpaceStore.transferQueueListenable.removeListener(
+      _onStoreChanged,
+    );
     widget.coupleSpaceStore.removeListener(_onStoreChanged);
     _expandCtrl.dispose();
     _pulseCtrl.dispose();
@@ -699,8 +728,14 @@ class _PairedPresenceBouncyPillState extends State<_PairedPresenceBouncyPill>
         coView != null &&
         coView.isFollowing &&
         coView.activePhotoId.isNotEmpty;
-    final bool hasPartnerCoViewInvite =
+    final bool rawPartnerCoViewInvite =
         hasActiveCoView && coView.leaderDeviceId != store.myDeviceId;
+    final bool hasPartnerCoViewInvite =
+        TopDynamicStatusCoordinator.canShowCoViewInvite(
+          toastVisible: GlassToast.isVisibleNotifier.value,
+          importVisible: BackgroundImportCoordinator.instance.state.isVisible,
+          hasInvite: rawPartnerCoViewInvite,
+        );
 
     String? coViewAlbumTitle;
     if (hasActiveCoView && coView.activeAlbumId.isNotEmpty) {
@@ -727,7 +762,6 @@ class _PairedPresenceBouncyPillState extends State<_PairedPresenceBouncyPill>
 
     final int pendingOps = store.pendingOfflineOpCount;
     final int unreadActivities = store.unreadActivityCount;
-    final CoupleSyncStatus syncStatus = store.syncStatus;
 
     final String headline;
     if (hasPartnerCoViewInvite) {
@@ -749,17 +783,23 @@ class _PairedPresenceBouncyPillState extends State<_PairedPresenceBouncyPill>
       headline = '$partnerName · 双人共管空间';
     }
 
+    final SyncTransferQueueSnapshot transferQueue =
+        store.transferQueueListenable.value;
+
     final String subline;
-    if (pendingOps > 0) {
+    if (transferQueue.isActive) {
+      final speed = transferQueue.formattedSpeedLabel;
+      subline = speed.isNotEmpty
+          ? '传图中 ${transferQueue.formattedProgressLabel} · $speed'
+          : '正在传图 ${transferQueue.formattedProgressLabel}';
+    } else if (transferQueue.hasFailures) {
+      subline = '${transferQueue.failedCount} 张传输失败 · 点右侧重试';
+    } else if (pendingOps > 0) {
       subline = partnerOnline
           ? '已连线 · 正在同步 $pendingOps 项'
           : '待同步 $pendingOps 项 · 连同 Wi-Fi 自动传';
     } else if (partnerOnline) {
       subline = '已连线 · 自动加密同步';
-    } else if (syncStatus == CoupleSyncStatus.webdavSyncing) {
-      subline = '网盘同步 · 端到端加密';
-    } else if (syncStatus == CoupleSyncStatus.cloudRealtime) {
-      subline = '云端同步 · 端到端加密';
     } else {
       subline = '等待同 Wi-Fi 自动连线';
     }
@@ -816,6 +856,10 @@ class _PairedPresenceBouncyPillState extends State<_PairedPresenceBouncyPill>
     final String headerChipText;
     if (hasPartnerCoViewInvite) {
       headerChipText = '$partnerName · 邀你同屏';
+    } else if (transferQueue.isActive) {
+      headerChipText = '传图 ${transferQueue.formattedProgressLabel}';
+    } else if (transferQueue.hasFailures) {
+      headerChipText = '${transferQueue.failedCount} 失败';
     } else if (partnerOnline) {
       headerChipText = '$partnerName 在线';
     } else if (pendingOps > 0) {
@@ -846,6 +890,7 @@ class _PairedPresenceBouncyPillState extends State<_PairedPresenceBouncyPill>
       myDeviceStatus: myDeviceStatus,
       unreadActivities: unreadActivities,
       pendingOps: pendingOps,
+      transferQueue: transferQueue,
     );
   }
 
@@ -1422,6 +1467,16 @@ class _PairedPresenceBouncyPillState extends State<_PairedPresenceBouncyPill>
             minHitHeight: 40.0,
             minHitWidth: 44.0,
           ),
+        ] else if (snap.transferQueue.isActive ||
+            snap.transferQueue.hasFailures) ...<Widget>[
+          const SizedBox(width: 4),
+          _buildInlineTransferQueuePill(
+            snap: snap,
+            palette: palette,
+            compact: true,
+            minHitHeight: 40.0,
+            minHitWidth: 44.0,
+          ),
         ],
       ],
     );
@@ -1485,6 +1540,16 @@ class _PairedPresenceBouncyPillState extends State<_PairedPresenceBouncyPill>
           if (snap.hasPartnerCoViewInvite && widget.onCoViewTap != null) ...<Widget>[
             const SizedBox(width: 8),
             _buildInlineJoinCoViewPill(
+              palette: palette,
+              compact: true,
+              minHitHeight: minHeight,
+              minHitWidth: 44.0,
+            ),
+          ] else if (snap.transferQueue.isActive ||
+              snap.transferQueue.hasFailures) ...<Widget>[
+            const SizedBox(width: 6),
+            _buildInlineTransferQueuePill(
+              snap: snap,
               palette: palette,
               compact: true,
               minHitHeight: minHeight,
@@ -1585,6 +1650,17 @@ class _PairedPresenceBouncyPillState extends State<_PairedPresenceBouncyPill>
               minHitHeight: 44.0,
               minHitWidth: 44.0,
             ),
+          ] else if (!expandedVisual &&
+              (snap.transferQueue.isActive ||
+                  snap.transferQueue.hasFailures)) ...<Widget>[
+            const SizedBox(width: 6),
+            _buildInlineTransferQueuePill(
+              snap: snap,
+              palette: palette,
+              compact: false,
+              minHitHeight: 44.0,
+              minHitWidth: 44.0,
+            ),
           ],
           const SizedBox(width: 2),
           Semantics(
@@ -1667,6 +1743,88 @@ class _PairedPresenceBouncyPillState extends State<_PairedPresenceBouncyPill>
                     fontSize: compact ? 10.5 : 11.2,
                     fontWeight: FontWeight.w600,
                     color: palette.ctaFg,
+                  ),
+                ),
+              ),
+            ),
+          ),
+        ),
+      ),
+    );
+  }
+
+  void _openTransferQueueSheet() {
+    unawaited(
+      showSyncTransferQueueSheet(
+        context,
+        store: widget.coupleSpaceStore,
+        theme: widget.theme,
+      ),
+    );
+  }
+
+  Widget _buildInlineTransferQueuePill({
+    required _PresenceSnapshot snap,
+    required _IslandPalette palette,
+    required bool compact,
+    double minHitHeight = 44.0,
+    double minHitWidth = 44.0,
+  }) {
+    final queue = snap.transferQueue;
+    final isFailureOnly = !queue.isActive && queue.hasFailures;
+    final labelText = isFailureOnly ? '重试' : '明细';
+    final semanticLabel = isFailureOnly
+        ? '有 ${queue.failedCount} 张传输失败，点此打开传输队列重试'
+        : '正在传图 ${queue.formattedProgressLabel}，点此打开传输队列明细';
+    final Color chipBg = isFailureOnly
+        ? widget.theme.accent.withValues(alpha: 0.16)
+        : palette.secondaryButtonBg;
+    final Color chipFg = isFailureOnly
+        ? widget.theme.accent
+        : palette.primaryText;
+    return Semantics(
+      button: true,
+      excludeSemantics: true,
+      label: semanticLabel,
+      child: SpringPressable(
+        key: const Key('presence_pill_transfer_queue_btn'),
+        onTap: _openTransferQueueSheet,
+        borderRadius: 999,
+        rippleColor: widget.theme.accent,
+        child: ConstrainedBox(
+          constraints: BoxConstraints(
+            minWidth: minHitWidth,
+            minHeight: minHitHeight,
+            maxWidth: compact ? 76.0 : 88.0,
+          ),
+          child: Center(
+            widthFactor: 1.0,
+            heightFactor: 1.0,
+            child: Container(
+              padding: EdgeInsets.symmetric(
+                horizontal: compact ? 8.0 : 10.0,
+                vertical: compact ? 3.0 : 5.0,
+              ),
+              decoration: BoxDecoration(
+                borderRadius: BorderRadius.circular(999),
+                color: chipBg,
+                border: Border.all(
+                  color: isFailureOnly
+                      ? widget.theme.accent.withValues(alpha: 0.35)
+                      : palette.secondaryButtonBorder,
+                  width: 0.7,
+                ),
+              ),
+              child: FittedBox(
+                fit: BoxFit.scaleDown,
+                child: Text(
+                  labelText,
+                  maxLines: 1,
+                  softWrap: false,
+                  style: ThemeTypography.metaStyle(
+                    fontSize: compact ? 10.5 : 11.2,
+                    fontWeight: FontWeight.w600,
+                    color: chipFg,
                   ),
                 ),
               ),
@@ -1804,6 +1962,23 @@ class _PairedPresenceBouncyPillState extends State<_PairedPresenceBouncyPill>
               ),
             ],
           ),
+          if (snap.transferQueue.hasItems) ...<Widget>[
+            SizedBox(height: compact ? 6 : 8),
+            _buildFooterActionButton(
+              buttonKey: const Key('presence_pill_expanded_queue_btn'),
+              label: snap.transferQueue.isActive
+                  ? '查看传图队列 (${snap.transferQueue.formattedProgressLabel})'
+                  : (snap.transferQueue.hasFailures
+                        ? '重传失败照片 (${snap.transferQueue.failedCount})'
+                        : '查看传输记录 (${snap.transferQueue.formattedProgressLabel})'),
+              palette: palette,
+              compact: compact,
+              onTap: () => _runActionAndCollapse(
+                _openTransferQueueSheet,
+                requireExpanded: true,
+              ),
+            ),
+          ],
         ],
       ),
     );
@@ -2181,6 +2356,7 @@ class _PresenceSnapshot {
     required this.myDeviceStatus,
     required this.unreadActivities,
     required this.pendingOps,
+    required this.transferQueue,
   });
 
   final String myInitial;
@@ -2202,6 +2378,7 @@ class _PresenceSnapshot {
   final String myDeviceStatus;
   final int unreadActivities;
   final int pendingOps;
+  final SyncTransferQueueSnapshot transferQueue;
 
   @override
   bool operator ==(Object other) =>
@@ -2225,7 +2402,8 @@ class _PresenceSnapshot {
           other.myDeviceFormFactor == myDeviceFormFactor &&
           other.myDeviceStatus == myDeviceStatus &&
           other.unreadActivities == unreadActivities &&
-          other.pendingOps == pendingOps);
+          other.pendingOps == pendingOps &&
+          other.transferQueue == transferQueue);
 
   @override
   int get hashCode => Object.hash(
@@ -2248,5 +2426,6 @@ class _PresenceSnapshot {
     myDeviceStatus,
     unreadActivities,
     pendingOps,
+    transferQueue,
   );
 }

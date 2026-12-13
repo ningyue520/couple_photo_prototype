@@ -6,6 +6,7 @@ import android.database.sqlite.SQLiteDatabase
 import android.database.sqlite.SQLiteOpenHelper
 import com.withyou.couple_photo_prototype.SearchIndexTokenizer.SearchDocumentInput
 import com.withyou.couple_photo_prototype.SearchIndexTokenizer.SearchEngine
+import com.withyou.couple_photo_prototype.SearchIndexTokenizer.SearchFacetFilter
 
 /**
  * 原生 SQLite WAL + FTS5/FTS4/普通表三档无感降级中文检索引擎（`withyou_index.db`）。
@@ -23,7 +24,7 @@ class LibrarySearchIndexDb(context: Context) : SQLiteOpenHelper(
 ) {
     companion object {
         const val DB_NAME = "withyou_index.db"
-        private const val DB_VERSION = 2
+        private const val DB_VERSION = 3
         private const val META_ENGINE_KEY = "active_engine"
     }
 
@@ -218,8 +219,10 @@ class LibrarySearchIndexDb(context: Context) : SQLiteOpenHelper(
                     INSERT OR REPLACE INTO ${SearchIndexTokenizer.TABLE_PHOTOS}(
                         photo_id, album_id, date_label, taken_at_ms,
                         caption, location, weather_tag, whispers_text,
-                        auto_tags_text, face_count, sha256, d_hash, search_blob
-                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                        auto_tags_text, face_count, sha256, d_hash,
+                        has_whisper, has_voice, is_mutual_heart, is_motion,
+                        resolved_city, search_blob
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                     """.trimIndent(),
                 )
                 val ftsDeleteStmt = ftsTable?.let {
@@ -256,7 +259,12 @@ class LibrarySearchIndexDb(context: Context) : SQLiteOpenHelper(
                         upsertStmt.bindLong(10, doc.faceCount.toLong().coerceAtLeast(0L))
                         upsertStmt.bindString(11, doc.sha256)
                         upsertStmt.bindString(12, doc.dHash)
-                        upsertStmt.bindString(13, SearchIndexTokenizer.buildSearchBlob(doc))
+                        upsertStmt.bindLong(13, if (doc.hasWhisper || doc.whispersText.isNotBlank()) 1L else 0L)
+                        upsertStmt.bindLong(14, if (doc.hasVoice) 1L else 0L)
+                        upsertStmt.bindLong(15, if (doc.isMutualHeart) 1L else 0L)
+                        upsertStmt.bindLong(16, if (doc.isMotion) 1L else 0L)
+                        upsertStmt.bindString(17, doc.resolvedCity)
+                        upsertStmt.bindString(18, SearchIndexTokenizer.buildSearchBlob(doc))
                         upsertStmt.executeInsert()
 
                         if (ftsDeleteStmt != null && ftsInsertStmt != null) {
@@ -265,14 +273,21 @@ class LibrarySearchIndexDb(context: Context) : SQLiteOpenHelper(
                                 ftsDeleteStmt.bindString(1, safePhotoId)
                                 ftsDeleteStmt.executeUpdateDelete()
                             }
+                            val locationWithCity = listOf(doc.location, doc.resolvedCity)
+                                .filter { it.isNotBlank() }
+                                .joinToString(" ")
+                            val autoTagsWithFacets = listOf(
+                                doc.autoTagsText,
+                                SearchIndexTokenizer.buildFacetSemanticText(doc),
+                            ).filter { it.isNotBlank() }.joinToString(" ")
                             ftsInsertStmt.clearBindings()
                             ftsInsertStmt.bindString(1, safePhotoId)
                             ftsInsertStmt.bindString(2, safeAlbumId)
                             ftsInsertStmt.bindString(3, SearchIndexTokenizer.tokenizeForIndexWithPinyin(doc.caption))
-                            ftsInsertStmt.bindString(4, SearchIndexTokenizer.tokenizeForIndexWithPinyin(doc.location))
+                            ftsInsertStmt.bindString(4, SearchIndexTokenizer.tokenizeForIndexWithPinyin(locationWithCity))
                             ftsInsertStmt.bindString(5, SearchIndexTokenizer.tokenizeForIndexWithPinyin(doc.weatherTag))
                             ftsInsertStmt.bindString(6, SearchIndexTokenizer.tokenizeForIndexWithPinyin(doc.whispersText))
-                            ftsInsertStmt.bindString(7, SearchIndexTokenizer.tokenizeForIndexWithPinyin(doc.autoTagsText))
+                            ftsInsertStmt.bindString(7, SearchIndexTokenizer.tokenizeForIndexWithPinyin(autoTagsWithFacets))
                             ftsInsertStmt.bindString(8, SearchIndexTokenizer.tokenizeForIndexWithPinyin(doc.dateLabel))
                             ftsInsertStmt.executeInsert()
                         }
@@ -295,30 +310,76 @@ class LibrarySearchIndexDb(context: Context) : SQLiteOpenHelper(
     }
 
     @Synchronized
-    fun querySearchIndex(rawQuery: String, limit: Int): QueryResult {
+    fun querySearchIndex(
+        rawQuery: String,
+        limit: Int,
+        facets: SearchFacetFilter = SearchFacetFilter.EMPTY,
+    ): QueryResult {
         val safeLimit = limit.coerceIn(1, 200)
-        val db = readableDatabase
+        val db = writableDatabase
         val engine = resolvedEngine ?: readStoredOrDetectEngine(db)
+        if (rawQuery.isBlank()) {
+            if (facets.isEmpty) {
+                return QueryResult(matches = emptyList(), engine = engine)
+            }
+            return QueryResult(
+                matches = queryViaFacetsOnly(db, facets, safeLimit),
+                engine = engine,
+            )
+        }
         val plan = SearchIndexTokenizer.buildQueryPlan(rawQuery, engine)
             ?: return QueryResult(matches = emptyList(), engine = engine)
 
         val ftsTable = SearchIndexTokenizer.ftsTableName(engine)
         if (!plan.useLikeOnly && ftsTable != null && plan.ftsMatchExpression != null) {
             try {
-                val ftsMatches = queryViaFts(db, engine, plan.ftsMatchExpression, rawQuery, safeLimit)
+                val ftsMatches = queryViaFts(db, engine, plan.ftsMatchExpression, rawQuery, safeLimit, facets)
                 if (ftsMatches.isNotEmpty()) {
                     return QueryResult(matches = ftsMatches, engine = engine)
                 }
                 // 2-gram 偶发词边界未命中时，无缝补充主表 LIKE 兜底，确保 0 漏召回
-                val fallbackMatches = queryViaLike(db, plan.likePatterns, rawQuery, safeLimit)
+                val fallbackMatches = queryViaLike(db, plan.likePatterns, rawQuery, safeLimit, facets)
                 return QueryResult(matches = fallbackMatches, engine = engine)
             } catch (_: Exception) {
                 // FTS 异常时平滑退化到主表 LIKE
             }
         }
 
-        val likeMatches = queryViaLike(db, plan.likePatterns, rawQuery, safeLimit)
+        val likeMatches = queryViaLike(db, plan.likePatterns, rawQuery, safeLimit, facets)
         return QueryResult(matches = likeMatches, engine = engine)
+    }
+
+    private fun queryViaFacetsOnly(
+        db: SQLiteDatabase,
+        facets: SearchFacetFilter,
+        limit: Int,
+    ): List<SearchMatch> {
+        val (facetWhere, facetArgs) = SearchIndexTokenizer.buildFacetWhereClause(facets, tableAlias = "p")
+        if (facetWhere.isBlank()) return emptyList()
+        val sql =
+            """
+            SELECT p.photo_id, p.album_id
+            FROM ${SearchIndexTokenizer.TABLE_PHOTOS} p
+            WHERE $facetWhere
+            ORDER BY p.taken_at_ms DESC
+            LIMIT ?
+            """.trimIndent()
+        val args = facetArgs + limit.toString()
+        val fieldHint = when {
+            facets.normalizedCity != null -> SearchIndexTokenizer.FIELD_LOCATION
+            facets.hasWhisper -> SearchIndexTokenizer.FIELD_WHISPERS
+            facets.hasVoice || facets.isMutualHeart || facets.isMotion -> SearchIndexTokenizer.FIELD_AUTO_TAGS
+            else -> SearchIndexTokenizer.FIELD_CAPTION
+        }
+        val out = mutableListOf<SearchMatch>()
+        db.rawQuery(sql, args.toTypedArray()).use { cursor ->
+            while (cursor.moveToNext()) {
+                val photoId = cursor.getString(0) ?: continue
+                val albumId = cursor.getString(1) ?: ""
+                out.add(SearchMatch(photoId = photoId, albumId = albumId, matchedField = fieldHint))
+            }
+        }
+        return out
     }
 
     private fun queryViaFts(
@@ -327,12 +388,19 @@ class LibrarySearchIndexDb(context: Context) : SQLiteOpenHelper(
         matchExpr: String,
         rawQuery: String,
         limit: Int,
+        facets: SearchFacetFilter = SearchFacetFilter.EMPTY,
     ): List<SearchMatch> {
-        val sql = SearchIndexTokenizer.buildFtsJoinQuerySql(engine) ?: return emptyList()
+        val (facetWhere, facetArgs) = SearchIndexTokenizer.buildFacetWhereClause(facets, tableAlias = "p")
+        val sql = SearchIndexTokenizer.buildFtsJoinQuerySql(engine, facetWhere) ?: return emptyList()
 
         val out = mutableListOf<SearchMatch>()
         val seen = HashSet<String>()
-        db.rawQuery(sql, arrayOf(matchExpr, limit.toString())).use { cursor ->
+        val args = buildList {
+            add(matchExpr)
+            addAll(facetArgs)
+            add(limit.toString())
+        }
+        db.rawQuery(sql, args.toTypedArray()).use { cursor ->
             while (cursor.moveToNext()) {
                 val photoId = cursor.getString(0) ?: continue
                 if (!seen.add(photoId)) continue
@@ -357,16 +425,19 @@ class LibrarySearchIndexDb(context: Context) : SQLiteOpenHelper(
         likePatterns: List<String>,
         rawQuery: String,
         limit: Int,
+        facets: SearchFacetFilter = SearchFacetFilter.EMPTY,
     ): List<SearchMatch> {
         if (likePatterns.isEmpty()) return emptyList()
-        val whereClause = likePatterns.joinToString(" AND ") { "search_blob LIKE ? ESCAPE '\\'" }
-        val args = likePatterns + limit.toString()
+        val (facetWhere, facetArgs) = SearchIndexTokenizer.buildFacetWhereClause(facets, tableAlias = "p")
+        val likeClause = likePatterns.joinToString(" AND ") { "p.search_blob LIKE ? ESCAPE '\\'" }
+        val whereClause = if (facetWhere.isBlank()) likeClause else "$likeClause AND $facetWhere"
+        val args = likePatterns + facetArgs + limit.toString()
         val sql =
             """
-            SELECT photo_id, album_id, caption, location, weather_tag, whispers_text, auto_tags_text, date_label
-            FROM ${SearchIndexTokenizer.TABLE_PHOTOS}
+            SELECT p.photo_id, p.album_id, p.caption, p.location, p.weather_tag, p.whispers_text, p.auto_tags_text, p.date_label
+            FROM ${SearchIndexTokenizer.TABLE_PHOTOS} p
             WHERE $whereClause
-            ORDER BY taken_at_ms DESC
+            ORDER BY p.taken_at_ms DESC
             LIMIT ?
             """.trimIndent()
 

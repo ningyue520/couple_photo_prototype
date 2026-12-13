@@ -34,6 +34,7 @@ internal class PostcardExportController(private val activity: MainActivity) {
         private const val SHARE_GRACE_MS = 24 * 60 * 60 * 1000L
         private const val MAX_SHARE_CACHE_BYTES = 100L * 1024L * 1024L
         private const val SHARE_SPACE_MARGIN_BYTES = 4L * 1024L * 1024L
+        private const val MAX_MULTI_SHARE_FILES = 50
         private val worker = ThreadPoolExecutor(1, 1, 0, TimeUnit.SECONDS, ArrayBlockingQueue(6))
         private val mainHandler = Handler(Looper.getMainLooper())
         private val pngSignature = byteArrayOf(-119, 80, 78, 71, 13, 10, 26, 10)
@@ -168,6 +169,30 @@ internal class PostcardExportController(private val activity: MainActivity) {
         return "${base.ifEmpty { "withyou_export" }}_${UUID.randomUUID()}.$cleanExt"
     }
 
+    private fun sniffPhotoExtensionAndMime(sourceFile: File): Pair<String, String>? {
+        return try {
+            val head = ByteArray(12)
+            val read = FileInputStream(sourceFile).use { it.read(head) }
+            if (read >= 3 && head[0] == 0xFF.toByte() && head[1] == 0xD8.toByte() && head[2] == 0xFF.toByte()) {
+                return "image/jpeg" to "jpg"
+            }
+            if (read >= 8 && pngSignature.indices.all { head[it] == pngSignature[it] }) {
+                return "image/png" to "png"
+            }
+            if (read >= 12 &&
+                head[0] == 'R'.code.toByte() && head[1] == 'I'.code.toByte() &&
+                head[2] == 'F'.code.toByte() && head[3] == 'F'.code.toByte() &&
+                head[8] == 'W'.code.toByte() && head[9] == 'E'.code.toByte() &&
+                head[10] == 'B'.code.toByte() && head[11] == 'P'.code.toByte()
+            ) {
+                return "image/webp" to "webp"
+            }
+            null
+        } catch (_: Throwable) {
+            null
+        }
+    }
+
     private fun resolveMimeAndExtension(rawMime: String?, rawName: String?, sourceFile: File): Pair<String, String> {
         val normalizedMime = rawMime?.substringBefore(';')?.trim()?.lowercase()
         val extFromName = (rawName ?: sourceFile.name)
@@ -188,7 +213,8 @@ internal class PostcardExportController(private val activity: MainActivity) {
             extFromName == "webp" -> "image/webp" to "webp"
             extFromName == "mp4" -> "video/mp4" to "mp4"
             extFromName == "pdf" -> "application/pdf" to "pdf"
-            else -> "image/png" to "png"
+            extFromName == "png" -> "image/png" to "png"
+            else -> sniffPhotoExtensionAndMime(sourceFile) ?: ("image/jpeg" to "jpg")
         }
     }
 
@@ -653,6 +679,131 @@ internal class PostcardExportController(private val activity: MainActivity) {
             fail(result, ErrorClassifier.CODE_BUSY, "share_file")
         } catch (t: Throwable) {
             fail(result, ErrorClassifier.classify(t, ErrorClassifier.CODE_IO_ERROR), "share_file")
+        }
+    }
+
+    /**
+     * 多图流式分享：逐张通过应用沙盒与暗室隔离校验，拷贝至 `cacheDir/shared_exports/` 并拉起系统多图分享面板。
+     */
+    fun shareFiles(
+        tempFilePaths: List<String>?,
+        shareText: String?,
+        result: MethodChannel.Result,
+    ) {
+        if (disposed) {
+            return fail(result, ErrorClassifier.CODE_CANCELLED, "share_files")
+        }
+        val cleanPaths = tempFilePaths
+            ?.mapNotNull { it.trim().takeIf { p -> p.isNotEmpty() } }
+            ?.distinct()
+            ?.take(MAX_MULTI_SHARE_FILES)
+            ?: emptyList()
+        if (cleanPaths.isEmpty()) {
+            return fail(result, "invalid_argument", "share_files")
+        }
+        val sources = mutableListOf<File>()
+        for (raw in cleanPaths) {
+            val validated = validateAppOwnedSourceFile(raw)
+            if (validated == null) {
+                return fail(result, ErrorClassifier.CODE_PERMISSION_DENIED, "share_files")
+            }
+            sources.add(validated)
+        }
+        if (sources.size == 1) {
+            return shareFile(sources.first().absolutePath, null, null, shareText, result)
+        }
+        try {
+            worker.execute {
+                val createdCopies = mutableListOf<File>()
+                try {
+                    val dir = File(activity.cacheDir, "shared_exports")
+                    if (!dir.isDirectory && !dir.mkdirs()) throw IOException("Could not create shared_exports directory")
+                    val canonicalShareDir = dir.canonicalFile
+                    cleanupShareCacheDir(dir, protectedFile = null)
+                    var totalNeededBytes = 0L
+                    for (src in sources) {
+                        val reused = src.parentFile == canonicalShareDir && src.isFile && src.canRead()
+                        if (!reused) {
+                            totalNeededBytes += src.length().coerceAtLeast(0L)
+                        }
+                    }
+                    if (totalNeededBytes > 0L && dir.usableSpace < totalNeededBytes + SHARE_SPACE_MARGIN_BYTES) {
+                        throw IOException("ENOSPC: No space left on device")
+                    }
+
+                    val exportTargets = mutableListOf<File>()
+                    val buffer = ByteArray(COPY_BUFFER_SIZE)
+                    for ((index, src) in sources.withIndex()) {
+                        val reusedInPlace = src.parentFile == canonicalShareDir && src.isFile && src.canRead()
+                        if (reusedInPlace) {
+                            exportTargets.add(src)
+                            continue
+                        }
+                        val (_, ext) = resolveMimeAndExtension(null, null, src)
+                        val exportName = sanitizeExportFileName("withyou_share_${index + 1}", ext)
+                        val copyTarget = File(dir, exportName)
+                        createdCopies.add(copyTarget)
+                        BufferedInputStream(FileInputStream(src), COPY_BUFFER_SIZE).use { input ->
+                            copyTarget.outputStream().use { out ->
+                                while (true) {
+                                    val read = input.read(buffer)
+                                    if (read <= 0) break
+                                    out.write(buffer, 0, read)
+                                }
+                                out.flush()
+                                try { out.fd.sync() } catch (_: Exception) {}
+                            }
+                        }
+                        exportTargets.add(copyTarget)
+                    }
+
+                    mainHandler.post {
+                        if (disposed || activity.isFinishing || activity.isDestroyed) {
+                            createdCopies.forEach { it.delete() }
+                            return@post
+                        }
+                        try {
+                            val uris = ArrayList<Uri>(exportTargets.size)
+                            var combinedClip: ClipData? = null
+                            for (target in exportTargets) {
+                                val uri = FileProvider.getUriForFile(activity, "${activity.packageName}.fileprovider", target)
+                                uris.add(uri)
+                                if (combinedClip == null) {
+                                    combinedClip = ClipData.newRawUri("export", uri)
+                                } else {
+                                    combinedClip.addItem(ClipData.Item(uri))
+                                }
+                            }
+                            val intent = Intent(Intent.ACTION_SEND_MULTIPLE).apply {
+                                type = "image/*"
+                                putParcelableArrayListExtra(Intent.EXTRA_STREAM, uris)
+                                if (!shareText.isNullOrBlank()) putExtra(Intent.EXTRA_TEXT, shareText.take(4096))
+                                if (combinedClip != null) clipData = combinedClip
+                                addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+                            }
+                            activity.startActivity(Intent.createChooser(intent, "分享 ${uris.size} 张回忆"))
+                            safeSuccess(result, mapOf("ok" to true))
+                        } catch (t: Throwable) {
+                            createdCopies.forEach { it.delete() }
+                            val code = ErrorClassifier.classify(t, ErrorClassifier.CODE_IO_ERROR)
+                            fail(result, code, "share_files")
+                        }
+                    }
+                } catch (t: Throwable) {
+                    val code = ErrorClassifier.classify(t, ErrorClassifier.CODE_IO_ERROR)
+                    ErrorClassifier.DiagnosticRing.record("postcard", "share_files", code)
+                    createdCopies.forEach { it.delete() }
+                    mainHandler.post {
+                        if (!disposed) {
+                            safeSuccess(result, mapOf("ok" to false, "errorCode" to code))
+                        }
+                    }
+                }
+            }
+        } catch (_: RejectedExecutionException) {
+            fail(result, ErrorClassifier.CODE_BUSY, "share_files")
+        } catch (t: Throwable) {
+            fail(result, ErrorClassifier.classify(t, ErrorClassifier.CODE_IO_ERROR), "share_files")
         }
     }
 }

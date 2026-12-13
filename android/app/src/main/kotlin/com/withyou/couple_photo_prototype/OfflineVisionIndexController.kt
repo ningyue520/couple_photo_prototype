@@ -546,6 +546,11 @@ class OfflineVisionIndexController(
                     faceCount = (map["faceCount"] as? Number)?.toInt() ?: 0,
                     sha256 = map["sha256"]?.toString() ?: "",
                     dHash = map["dHash"]?.toString() ?: "",
+                    hasWhisper = map["hasWhisper"] == true,
+                    hasVoice = map["hasVoice"] == true,
+                    isMutualHeart = map["isMutualHeart"] == true,
+                    isMotion = map["isMotion"] == true,
+                    resolvedCity = map["resolvedCity"]?.toString()?.trim() ?: "",
                 ),
             )
         }
@@ -585,8 +590,16 @@ class OfflineVisionIndexController(
     private fun handleQuerySearchIndex(call: MethodCall, result: MethodChannel.Result) {
         val query = call.argument<String>("query") ?: ""
         val limit = (call.argument<Number>("limit")?.toInt() ?: 60).coerceIn(1, 200)
+        val rawFacets = call.argument<Map<*, *>>("facets")
+        val facets = SearchIndexTokenizer.SearchFacetFilter(
+            hasWhisper = (rawFacets?.get("hasWhisper") ?: call.argument<Boolean>("hasWhisper")) == true,
+            hasVoice = (rawFacets?.get("hasVoice") ?: call.argument<Boolean>("hasVoice")) == true,
+            isMutualHeart = (rawFacets?.get("isMutualHeart") ?: call.argument<Boolean>("isMutualHeart")) == true,
+            isMotion = (rawFacets?.get("isMotion") ?: call.argument<Boolean>("isMotion")) == true,
+            city = (rawFacets?.get("city") ?: call.argument<String>("city"))?.toString()?.trim(),
+        )
 
-        if (disposed.get() || query.isBlank()) {
+        if (disposed.get() || (query.isBlank() && facets.isEmpty)) {
             result.success(mapOf("matches" to emptyList<Any>(), "engine" to "plain"))
             return
         }
@@ -594,7 +607,7 @@ class OfflineVisionIndexController(
         indexDbExecutor.execute {
             val payload = try {
                 val res = withStorageReadAccess {
-                    searchIndexDb.querySearchIndex(query, limit)
+                    searchIndexDb.querySearchIndex(query, limit, facets)
                 }
                 mapOf(
                     "matches" to res.matches.map {

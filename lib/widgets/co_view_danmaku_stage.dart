@@ -11,6 +11,7 @@ import '../services/sync/couple_space_store.dart';
 import '../theme/app_motion.dart';
 import '../theme/app_theme.dart';
 import '../theme/theme_typography.dart';
+import '../utils/render_perf_governor.dart';
 import 'glass_toast.dart';
 import 'spring_pressable.dart';
 
@@ -1133,8 +1134,18 @@ class _CoViewDanmakuInputBarState extends State<CoViewDanmakuInputBar> {
           child: ClipRRect(
             borderRadius: BorderRadius.circular(999),
             child: applyBlur
-                ? BackdropFilter(
-                    filter: ui.ImageFilter.blur(sigmaX: 12.0, sigmaY: 12.0),
+                ? ValueListenableBuilder<bool>(
+                    valueListenable:
+                        RenderPerfGovernor.instance.suppressHeavyBlurListenable,
+                    builder: (context, suppressBlur, child) {
+                      if (suppressBlur) {
+                        return child!;
+                      }
+                      return BackdropFilter(
+                        filter: ui.ImageFilter.blur(sigmaX: 12.0, sigmaY: 12.0),
+                        child: child,
+                      );
+                    },
                     child: innerContent,
                   )
                 : innerContent,

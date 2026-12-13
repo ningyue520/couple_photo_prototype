@@ -3,7 +3,9 @@ import 'dart:io';
 import 'package:flutter/foundation.dart';
 import 'package:flutter/services.dart';
 
+import '../utils/image_providers.dart';
 import 'diagnostic_log_service.dart';
+import 'startup_digest_service.dart';
 
 /// 兼容 V7 命名别名，指向统一的媒体导入记录模型。
 typedef ImportedMediaAsset = ImportedPhotoRecord;
@@ -473,9 +475,16 @@ class MediaImportService {
   static const MethodChannel _storageChannel = MethodChannel(
     'couple_photo_prototype/storage',
   );
+  static const MethodChannel _coupleSyncChannel = MethodChannel(
+    'couple_photo_prototype/couple_sync',
+  );
   static const EventChannel _progressChannel = EventChannel(
     'couple_photo_prototype/media_progress',
   );
+  static final RegExp _sha256Hex64Pattern = RegExp(r'^[0-9a-f]{64}$');
+  final Map<String, Future<String?>> _inFlightPyramidThumbs =
+      <String, Future<String?>>{};
+  bool _coupleSyncThumbChannelMissing = false;
   int _progressStreamToken = 0;
 
   /// Watches optional progress without delaying import completion.
@@ -596,6 +605,86 @@ class MediaImportService {
     if (trimmed.isEmpty) return true;
     final lower = trimmed.toLowerCase();
     return lower.startsWith('assets/') || lower.startsWith('sync://');
+  }
+
+  /// 通过金字塔缩略图通道按档位（`scrub`=120px / `micro`=256px / `preview`=720px）生成或命中 WebP 磁盘缓存，
+  /// 严守暗室隔离红线，仅允许公开媒体路径，并在生成后立即注册到 [PhotoImageProviders]。
+  Future<String?> getOrBuildPyramidThumb({
+    required String sourcePath,
+    required String sha256,
+    String tier = 'scrub',
+    MethodChannel? coupleSyncChannelOverride,
+  }) {
+    final cleanPath = sourcePath.trim();
+    final cleanSha = sha256.trim().toLowerCase();
+    final cleanTier = tier.trim().toLowerCase();
+    if (_isVirtualOrNonLocalPath(cleanPath) ||
+        !_sha256Hex64Pattern.hasMatch(cleanSha) ||
+        !StartupDigestService.isSafePublicCoverPath(cleanPath)) {
+      return Future<String?>.value(null);
+    }
+    if (coupleSyncChannelOverride == null && _coupleSyncThumbChannelMissing) {
+      return Future<String?>.value(null);
+    }
+    final decodeTier = cleanTier == 'scrub'
+        ? PhotoDecodeTier.scrubMicro
+        : PhotoDecodeTier.microGrid;
+    final cached = PhotoImageProviders.cachedDiskThumbnailPath(
+      cleanSha,
+      tier: decodeTier,
+    );
+    if (cached != null && cached.isNotEmpty) {
+      return Future<String?>.value(cached);
+    }
+    final dedupKey = '$cleanSha::$cleanTier';
+    final inFlight = _inFlightPyramidThumbs[dedupKey];
+    if (inFlight != null) {
+      return inFlight;
+    }
+    final channel = coupleSyncChannelOverride ?? _coupleSyncChannel;
+    final future = () async {
+      try {
+        final raw = await channel.invokeMapMethod<Object?, Object?>(
+          'getOrBuildThumb',
+          <String, Object?>{
+            'sourcePath': cleanPath,
+            'sha256': cleanSha,
+            'tier': cleanTier,
+          },
+        );
+        if (raw == null || raw['ok'] != true) return null;
+        final outPath = (raw['path'] as String?)?.trim() ?? '';
+        if (outPath.isEmpty ||
+            !StartupDigestService.isSafePublicCoverPath(outPath)) {
+          return null;
+        }
+        PhotoImageProviders.registerDiskThumbnail(
+          cleanSha,
+          outPath,
+          tier: decodeTier,
+        );
+        return outPath;
+      } on MissingPluginException {
+        if (coupleSyncChannelOverride == null) {
+          _coupleSyncThumbChannelMissing = true;
+        }
+        return null;
+      } on PlatformException {
+        return null;
+      } catch (_) {
+        return null;
+      } finally {
+        _inFlightPyramidThumbs.remove(dedupKey);
+      }
+    }();
+    _inFlightPyramidThumbs[dedupKey] = future;
+    return future;
+  }
+
+  @visibleForTesting
+  void resetPyramidThumbStateForTesting() {
+    _coupleSyncThumbChannelMissing = false;
+    _inFlightPyramidThumbs.clear();
   }
 
   /// 获取或按需生成 480px WebP 磁盘二级缩略图（并可选返回 `dHash`/`sha256`）。
@@ -723,6 +812,59 @@ class MediaImportService {
       DiagnosticLogService.instance.record(
         module: 'media',
         action: 'share_file',
+        code: code,
+      );
+      return MediaFileActionResult(ok: false, errorCode: code);
+    } on TypeError {
+      return const MediaFileActionResult(ok: false, errorCode: 'io_error');
+    }
+  }
+
+  /// 批量通过本地文件路径列表调起系统原生多图分享面板。
+  Future<MediaFileActionResult> shareFiles(
+    List<String> filePaths, {
+    String? text,
+  }) async {
+    final List<String> cleanPaths = filePaths
+        .map((e) => e.trim())
+        .where((e) => e.isNotEmpty)
+        .toList(growable: false);
+    if (cleanPaths.isEmpty) {
+      return const MediaFileActionResult(
+        ok: false,
+        errorCode: 'invalid_argument',
+      );
+    }
+    if (cleanPaths.length == 1) {
+      return shareFile(cleanPaths.first, text: text);
+    }
+    try {
+      final raw = await _channel.invokeMethod<Object?>(
+        'shareFiles',
+        <String, dynamic>{
+          'filePaths': cleanPaths,
+          if (text != null && text.isNotEmpty) 'text': text,
+        },
+      );
+      final result = MediaFileActionResult.fromRaw(raw);
+      if (!result.ok) {
+        DiagnosticLogService.instance.record(
+          module: 'media',
+          action: 'share_files',
+          code: result.errorCode ?? 'io_error',
+        );
+      }
+      return result;
+    } on MissingPluginException {
+      return const MediaFileActionResult(ok: false, errorCode: 'unsupported');
+    } on PlatformException catch (error) {
+      final code = DiagnosticLogService.sanitizeToken(
+        error.code,
+        fallback: 'io_error',
+      );
+      DiagnosticLogService.instance.record(
+        module: 'media',
+        action: 'share_files',
         code: code,
       );
       return MediaFileActionResult(ok: false, errorCode: code);
@@ -1209,6 +1351,54 @@ class MediaImportService {
       return false;
     }
   }
+  /// 解析应用私有 `user_photos` 可写媒体目录（供异地同步 `sync://` 双图同框合成入库兜底使用）；
+  /// 严格拒绝根路径与任何暗室路径，平台不支持或抛错时返回 `null` 并记入脱敏诊断。
+  Future<Directory?> resolveUserPhotosDirectory() async {
+    try {
+      final raw = await _channel.invokeMethod<Object?>('getUserPhotosDir');
+      if (raw is! String) return null;
+      final clean = raw.trim();
+      if (clean.isEmpty || clean == '/' || clean == r'\') return null;
+      final normalized = clean.replaceAll('\\', '/').toLowerCase();
+      if (normalized.contains('/private_vault') ||
+          normalized.contains('/vault_media') ||
+          normalized.contains('/vault_thumbs') ||
+          normalized.endsWith('/vault')) {
+        DiagnosticLogService.instance.record(
+          module: 'media',
+          action: 'resolve_user_photos_dir',
+          code: 'invalid_path',
+        );
+        return null;
+      }
+      final dir = Directory(clean);
+      if (!await dir.exists()) {
+        await dir.create(recursive: true);
+      }
+      return dir;
+    } on MissingPluginException {
+      return null;
+    } on PlatformException catch (error) {
+      final code = DiagnosticLogService.sanitizeToken(
+        error.code,
+        fallback: 'io_error',
+      );
+      DiagnosticLogService.instance.record(
+        module: 'media',
+        action: 'resolve_user_photos_dir',
+        code: code,
+      );
+      return null;
+    } catch (_) {
+      DiagnosticLogService.instance.record(
+        module: 'media',
+        action: 'resolve_user_photos_dir',
+        code: 'io_error',
+      );
+      return null;
+    }
+  }
+
   /// 获取原生应用沙盒导出缓存目录（Android 走 `MainActivity.kt` 的 `getExportCacheDir`；
   /// Android 生产环境遇 `PlatformException` / `null` / 空串 / 根路径 100% 严格 Fail-Closed 抛异常，绝不回退宿主机环境变量或 `/`；
   /// 仅在非 Android 测试环境捕获 `MissingPluginException` 或默认未 mock 通道返回 `null` 时安全回退测试临时子目录，

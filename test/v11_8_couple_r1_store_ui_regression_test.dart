@@ -482,26 +482,38 @@ void main() {
           home: CoupleSyncCenterPage(
             store: pair.alice,
             theme: theme,
-            initiallyExpandAdvanced: true,
             onConnectLan: (host, port) async => true,
           ),
         ),
       );
       await tester.pump(const Duration(milliseconds: 250));
 
-      final hostField = find.byKey(const Key('lan_host_field'));
-      await tester.scrollUntilVisible(hostField, 200, scrollable: find.byType(Scrollable).last);
-      await tester.enterText(hostField, '192.168.43.1');
-      await tester.enterText(find.byKey(const Key('lan_port_field')), '48720');
-      final connectBtn = find.byKey(const Key('lan_connect_submit_btn'));
-      await tester.scrollUntilVisible(connectBtn, 200, scrollable: find.byType(Scrollable).last);
+      // 通过主卡「扫码连线」输入同空间连线码触发连接，当本机仅监听成功但尚未连上对端时绝不误报已连上
+      final scanLanBtn = find.byKey(const Key('scan_lan_qr_btn'));
+      await tester.ensureVisible(scanLanBtn);
       await tester.pump();
-      await tester.tap(connectBtn);
-      await tester.pump(const Duration(milliseconds: 300));
+      await tester.tap(scanLanBtn);
+      await tester.pump();
+      await tester.pump(const Duration(milliseconds: 350));
+      final manualBtn = find.byKey(const Key('qr_scanner_manual_btn'));
+      expect(manualBtn, findsOneWidget);
+      await tester.tap(manualBtn);
+      await tester.pump();
+      await tester.pump(const Duration(milliseconds: 250));
+      await tester.enterText(
+        find.byKey(const Key('qr_scanner_manual_input')),
+        'lan://192.168.43.1:48720/${pair.alice.space.spaceId}',
+      );
+      await tester.pump(const Duration(milliseconds: 120));
+      await tester.tap(find.byKey(const Key('qr_scanner_manual_confirm_btn')));
+      await tester.pump();
+      await tester.pump(const Duration(milliseconds: 350));
       await tester.pump(const Duration(milliseconds: 300));
 
+      expect(find.textContaining('已连上伴侣'), findsNothing);
       expect(find.textContaining('面对面加密直连已建立'), findsNothing);
-      expect(find.textContaining('尚未连上对方'), findsWidgets);
+      expect(find.byKey(const Key('sync_inline_error_banner')), findsOneWidget);
+      expect(find.textContaining('暂时还没连上对方'), findsWidgets);
       await tester.pumpWidget(const SizedBox.shrink());
       await tester.pump(const Duration(seconds: 4));
     });
@@ -550,7 +562,10 @@ void main() {
       );
       await tester.pump(const Duration(milliseconds: 300));
 
-      expect(find.byKey(const Key('overview_quick_unbind_btn')), findsOneWidget);
+      expect(
+        find.byKey(const Key('couple_safety_actions_accordion')),
+        findsOneWidget,
+      );
       expect(find.byKey(const Key('open_graceful_unbind_btn')), findsOneWidget);
       expect(
         find.byKey(const Key('hub_unverified_remote_unbind_banner')),
@@ -1410,7 +1425,11 @@ void main() {
         find.byKey(const Key('hub_confirm_unverified_unbind_btn')),
         findsOneWidget,
       );
-      expect(find.byKey(const Key('overview_quick_unbind_btn')), findsOneWidget);
+      expect(
+        find.byKey(const Key('couple_safety_actions_accordion')),
+        findsOneWidget,
+      );
+      expect(find.byKey(const Key('open_graceful_unbind_btn')), findsOneWidget);
       await tester.pumpWidget(const SizedBox.shrink());
       await tester.pump(const Duration(seconds: 4));
     });

@@ -31,6 +31,7 @@ Future<void> showCoupleAnniversarySheet(
   String? pairedSelfName,
   String? pairedPartnerName,
   VoidCallback? onOpenCoupleSpace,
+  VoidCallback? onOpenMilestones,
   void Function(String selfName, String? partnerName)? onProfileSaved,
 }) {
   return showGalleryModalSheet<void>(
@@ -54,6 +55,7 @@ Future<void> showCoupleAnniversarySheet(
       pairedSelfName: pairedSelfName,
       pairedPartnerName: pairedPartnerName,
       onOpenCoupleSpace: onOpenCoupleSpace,
+      onOpenMilestones: onOpenMilestones,
       onProfileSaved: onProfileSaved,
     ),
   );
@@ -69,6 +71,7 @@ class _CoupleAnniversarySheet extends StatefulWidget {
     this.pairedSelfName,
     this.pairedPartnerName,
     this.onOpenCoupleSpace,
+    this.onOpenMilestones,
     this.onProfileSaved,
   });
 
@@ -80,6 +83,7 @@ class _CoupleAnniversarySheet extends StatefulWidget {
   final String? pairedSelfName;
   final String? pairedPartnerName;
   final VoidCallback? onOpenCoupleSpace;
+  final VoidCallback? onOpenMilestones;
   final void Function(String selfName, String? partnerName)? onProfileSaved;
 
   @override
@@ -725,6 +729,10 @@ class _CoupleAnniversarySheetState extends State<_CoupleAnniversarySheet>
                 ),
               ),
             ),
+            if (widget.onOpenMilestones != null) ...<Widget>[
+              const SizedBox(height: 14),
+              _buildMilestonesShortcutButton(theme),
+            ],
           ],
         ),
       );
@@ -791,7 +799,76 @@ class _CoupleAnniversarySheetState extends State<_CoupleAnniversarySheet>
             ),
           ),
         ),
+        if (widget.onOpenMilestones != null) ...<Widget>[
+          const SizedBox(height: 14),
+          _buildMilestonesShortcutButton(theme),
+        ],
       ],
+    );
+  }
+
+  Widget _buildMilestonesShortcutButton(AdaptivePhotoTheme theme) {
+    return Semantics(
+      button: true,
+      excludeSemantics: true,
+      label: '查看完整里程碑时光轴',
+      child: SpringPressable(
+        key: const Key('anniversary_open_milestones_btn'),
+        onTap: () {
+          V3HapticsBridge.trigger('light_tap');
+          final VoidCallback callback = widget.onOpenMilestones!;
+          Navigator.of(context).pop();
+          callback();
+        },
+        borderRadius: 999,
+        rippleColor: theme.accent,
+        child: ConstrainedBox(
+          constraints: const BoxConstraints(minHeight: 44),
+          child: Container(
+            padding: const EdgeInsets.symmetric(
+              horizontal: 16,
+              vertical: 10,
+            ),
+            decoration: BoxDecoration(
+              borderRadius: BorderRadius.circular(999),
+              color: theme.surfaceSecondary,
+              border: Border.all(
+                color: theme.cardBorderColor,
+                width: theme.cardBorderWidth,
+              ),
+            ),
+            child: Row(
+              mainAxisAlignment: MainAxisAlignment.center,
+              children: <Widget>[
+                Icon(
+                  Icons.timeline_rounded,
+                  size: 16.5,
+                  color: theme.accent,
+                ),
+                const SizedBox(width: 6),
+                Flexible(
+                  child: Text(
+                    '查看完整里程碑时光轴',
+                    maxLines: 1,
+                    overflow: TextOverflow.ellipsis,
+                    style: ThemeTypography.metaStyle(
+                      color: theme.textPrimary,
+                      fontSize: 12.6,
+                      fontWeight: FontWeight.w500,
+                    ),
+                  ),
+                ),
+                const SizedBox(width: 4),
+                Icon(
+                  Icons.arrow_forward_rounded,
+                  size: 15,
+                  color: theme.accent,
+                ),
+              ],
+            ),
+          ),
+        ),
+      ),
     );
   }
 

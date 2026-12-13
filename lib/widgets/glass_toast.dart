@@ -16,25 +16,53 @@ class GlassToast {
   GlassToast._();
 
   static OverlayEntry? _activeEntry;
+  static int _activeToken = 0;
 
   /// 对外暴露当前是否有顶部轻提示正在显示，供 `FloatingImportProgressPill` 错位避让。
   static final ValueNotifier<bool> isVisibleNotifier = ValueNotifier<bool>(
     false,
   );
 
+  static bool get _isBuildOrLayoutPhase {
+    final phase = SchedulerBinding.instance.schedulerPhase;
+    return phase == SchedulerPhase.persistentCallbacks ||
+        phase == SchedulerPhase.midFrameMicrotasks;
+  }
+
+  static void _setVisibleSafe(bool visible, int expectedToken) {
+    if (isVisibleNotifier.value == visible) return;
+    if (!_isBuildOrLayoutPhase) {
+      if (_activeToken == expectedToken) {
+        isVisibleNotifier.value = visible;
+      }
+      return;
+    }
+    SchedulerBinding.instance.addPostFrameCallback((_) {
+      if (_activeToken == expectedToken && isVisibleNotifier.value != visible) {
+        isVisibleNotifier.value = visible;
+      }
+    });
+  }
+
+  static void _safeDisposeEntry(OverlayEntry entry) {
+    try {
+      if (entry.mounted) {
+        entry.remove();
+      }
+    } catch (_) {}
+    try {
+      entry.dispose();
+    } catch (_) {}
+  }
+
   static void dismiss() {
+    _activeToken += 1;
+    final token = _activeToken;
     final entry = _activeEntry;
     _activeEntry = null;
-    if (isVisibleNotifier.value) {
-      isVisibleNotifier.value = false;
-    }
+    _setVisibleSafe(false, token);
     if (entry != null) {
-      try {
-        entry.remove();
-      } catch (_) {}
-      try {
-        entry.dispose();
-      } catch (_) {}
+      _safeDisposeEntry(entry);
     }
   }
 
@@ -51,14 +79,21 @@ class GlassToast {
     Key? toastKey,
     Key? actionKey,
   }) {
-    final overlay =
-        Overlay.maybeOf(context, rootOverlay: true) ??
-        (context is StatefulElement && context.state is OverlayState
-            ? context.state as OverlayState
-            : null);
+    if (!context.mounted) return;
+    OverlayState? overlay;
+    try {
+      overlay =
+          Overlay.maybeOf(context, rootOverlay: true) ??
+          (context is StatefulElement && context.state is OverlayState
+              ? context.state as OverlayState
+              : null);
+    } catch (_) {
+      return;
+    }
     if (overlay == null || !overlay.mounted) return;
 
     dismiss();
+    final int myToken = _activeToken;
 
     final bool hasAction =
         actionLabel != null && actionLabel.trim().isNotEmpty && onAction != null;
@@ -85,41 +120,50 @@ class GlassToast {
         showProgressBar: effectiveProgressBar,
         interactive: effectiveInteractive,
         onDisposed: () {
-          if (identical(_activeEntry, entry)) {
+          if (_activeToken == myToken && identical(_activeEntry, entry)) {
             _activeEntry = null;
-            if (isVisibleNotifier.value) {
-              if (SchedulerBinding.instance.schedulerPhase ==
-                  SchedulerPhase.idle) {
-                isVisibleNotifier.value = false;
-              } else {
-                scheduleMicrotask(() {
-                  if (_activeEntry == null && isVisibleNotifier.value) {
-                    isVisibleNotifier.value = false;
-                  }
-                });
-              }
-            }
+            _setVisibleSafe(false, myToken);
           }
         },
         onFinished: () {
-          if (identical(_activeEntry, entry)) {
+          if (_activeToken == myToken && identical(_activeEntry, entry)) {
             _activeEntry = null;
-            if (isVisibleNotifier.value) {
-              isVisibleNotifier.value = false;
-            }
+            _setVisibleSafe(false, myToken);
           }
-          try {
-            entry.remove();
-          } catch (_) {}
-          try {
-            entry.dispose();
-          } catch (_) {}
+          _safeDisposeEntry(entry);
         },
       ),
     );
     _activeEntry = entry;
-    isVisibleNotifier.value = true;
-    overlay.insert(entry);
+
+    void insertNow() {
+      if (_activeToken != myToken || !identical(_activeEntry, entry)) {
+        _safeDisposeEntry(entry);
+        return;
+      }
+      if (!overlay!.mounted) {
+        _activeEntry = null;
+        _setVisibleSafe(false, myToken);
+        _safeDisposeEntry(entry);
+        return;
+      }
+      _setVisibleSafe(true, myToken);
+      try {
+        overlay.insert(entry);
+      } catch (_) {
+        if (_activeToken == myToken && identical(_activeEntry, entry)) {
+          _activeEntry = null;
+          _setVisibleSafe(false, myToken);
+        }
+        _safeDisposeEntry(entry);
+      }
+    }
+
+    if (_isBuildOrLayoutPhase) {
+      SchedulerBinding.instance.addPostFrameCallback((_) => insertNow());
+    } else {
+      insertNow();
+    }
   }
 }
 

@@ -7,6 +7,7 @@ import '../../models/album_model.dart';
 import '../../theme/app_motion.dart';
 import '../../theme/app_theme.dart';
 import '../../theme/theme_typography.dart';
+import '../../utils/ambient_repeat_guard.dart';
 import '../../widgets/liquid_glass.dart';
 import '../../widgets/spring_pressable.dart';
 
@@ -531,6 +532,7 @@ class ViewerBottomOverlayBar extends StatelessWidget {
                         excludeSemantics: true,
                         label: '上滑翻面查看悄悄话',
                         child: GestureDetector(
+                          key: const Key('viewer_flip_edge_handle'),
                           behavior: HitTestBehavior.opaque,
                           onTap: onFlipToBackTap,
                           child: AnimatedBuilder(
@@ -543,6 +545,45 @@ class ViewerBottomOverlayBar extends StatelessWidget {
                                     0.0,
                                     1.0,
                                   );
+                              if (whisperCount <= 0) {
+                                return Transform.translate(
+                                  offset: Offset(0, -2.5 * hint),
+                                  child: Padding(
+                                    padding: const EdgeInsets.symmetric(
+                                      horizontal: 14,
+                                      vertical: 7,
+                                    ),
+                                    child: Center(
+                                      child: Container(
+                                        width: 30 + 6 * hint,
+                                        height: 2.6 + 0.4 * hint,
+                                        decoration: BoxDecoration(
+                                          borderRadius: BorderRadius.circular(
+                                            99,
+                                          ),
+                                          color: theme.accent.withValues(
+                                            alpha: (0.68 + 0.28 * hint).clamp(
+                                              0.0,
+                                              1.0,
+                                            ),
+                                          ),
+                                          boxShadow: hint > 0.02
+                                              ? <BoxShadow>[
+                                                  BoxShadow(
+                                                    color: theme.accent
+                                                        .withValues(
+                                                          alpha: 0.42 * hint,
+                                                        ),
+                                                    blurRadius: 8 * hint,
+                                                  ),
+                                                ]
+                                              : null,
+                                        ),
+                                      ),
+                                    ),
+                                  ),
+                                );
+                              }
                               return Transform.translate(
                                 offset: Offset(0, -2.5 * hint),
                                 child: Padding(
@@ -829,6 +870,8 @@ class MiniVoiceBarsIndicator extends StatefulWidget {
 class _MiniVoiceBarsIndicatorState extends State<MiniVoiceBarsIndicator>
     with SingleTickerProviderStateMixin {
   late final AnimationController _ctrl;
+  late final AmbientRepeatGuard _repeatGuard;
+  bool _ambientAllowed = false;
 
   @override
   void initState() {
@@ -837,13 +880,27 @@ class _MiniVoiceBarsIndicatorState extends State<MiniVoiceBarsIndicator>
       vsync: this,
       duration: const Duration(milliseconds: 900),
     );
+    _repeatGuard = AmbientRepeatGuard(
+      idleTimeout: null,
+      onPlaybackAllowedChanged: (allowed) {
+        if (!mounted || _ambientAllowed == allowed) return;
+        _ambientAllowed = allowed;
+        _syncPlayback();
+      },
+    );
   }
 
   @override
   void didChangeDependencies() {
     super.didChangeDependencies();
+    _repeatGuard.updateFromContext(context);
+    _syncPlayback();
+  }
+
+  void _syncPlayback() {
+    if (!mounted) return;
     final reduceMotion = AppMotion.reduceMotionOf(context);
-    if (reduceMotion) {
+    if (reduceMotion || !_ambientAllowed) {
       if (_ctrl.isAnimating) _ctrl.stop();
       _ctrl.value = 0.25;
     } else if (!_ctrl.isAnimating) {
@@ -853,6 +910,7 @@ class _MiniVoiceBarsIndicatorState extends State<MiniVoiceBarsIndicator>
 
   @override
   void dispose() {
+    _repeatGuard.dispose();
     _ctrl.dispose();
     super.dispose();
   }
@@ -941,37 +999,46 @@ class ViewerPureCornerBeacon extends StatefulWidget {
 }
 
 class _ViewerPureCornerBeaconState extends State<ViewerPureCornerBeacon>
-    with SingleTickerProviderStateMixin, WidgetsBindingObserver {
+    with SingleTickerProviderStateMixin {
   late final AnimationController _breathCtrl;
-  bool _appForeground = true;
+  late final AmbientRepeatGuard _repeatGuard;
+  bool _ambientAllowed = false;
 
   @override
   void initState() {
     super.initState();
-    WidgetsBinding.instance.addObserver(this);
     _breathCtrl = AnimationController(
       vsync: this,
       duration: const Duration(milliseconds: 1800),
+    );
+    _repeatGuard = AmbientRepeatGuard(
+      idleTimeout: const Duration(seconds: 5),
+      onPlaybackAllowedChanged: (allowed) {
+        if (!mounted || _ambientAllowed == allowed) return;
+        _ambientAllowed = allowed;
+        _syncBreath();
+      },
     );
   }
 
   @override
   void didChangeDependencies() {
     super.didChangeDependencies();
+    _repeatGuard.updateFromContext(
+      context,
+      externalEnabled: !(widget.isActive && widget.showMiniBarsWhenActive),
+    );
     _syncBreath();
   }
 
   @override
   void didUpdateWidget(covariant ViewerPureCornerBeacon oldWidget) {
     super.didUpdateWidget(oldWidget);
-    _syncBreath();
-  }
-
-  @override
-  void didChangeAppLifecycleState(AppLifecycleState state) {
-    final bool nextForeground = state == AppLifecycleState.resumed;
-    if (nextForeground == _appForeground) return;
-    _appForeground = nextForeground;
+    final bool shouldBreath = !(widget.isActive && widget.showMiniBarsWhenActive);
+    _repeatGuard.setExternalEnabled(shouldBreath);
+    if (widget.isActive != oldWidget.isActive && shouldBreath) {
+      _repeatGuard.poke();
+    }
     _syncBreath();
   }
 
@@ -980,7 +1047,7 @@ class _ViewerPureCornerBeaconState extends State<ViewerPureCornerBeacon>
     final reduceMotion = AppMotion.reduceMotionOf(context);
     final tickerEnabled = TickerMode.valuesOf(context).enabled;
     final bool shouldBreath =
-        _appForeground &&
+        _ambientAllowed &&
         tickerEnabled &&
         !reduceMotion &&
         !(widget.isActive && widget.showMiniBarsWhenActive);
@@ -996,7 +1063,7 @@ class _ViewerPureCornerBeaconState extends State<ViewerPureCornerBeacon>
 
   @override
   void dispose() {
-    WidgetsBinding.instance.removeObserver(this);
+    _repeatGuard.dispose();
     _breathCtrl.dispose();
     super.dispose();
   }

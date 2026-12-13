@@ -6,6 +6,7 @@ import 'package:flutter/foundation.dart';
 import 'package:flutter/services.dart';
 
 import '../../models/couple_space_model.dart';
+import '../../utils/sync_worker_isolate.dart';
 import 'couple_sync_protocol.dart';
 import 'lan_realtime_transport.dart';
 
@@ -552,6 +553,27 @@ abstract final class WebDavPathSpec {
   }
 }
 
+/// WebDAV 五类可区分故障归因（与 `WebDavConnectionHealthState` 配合，供 UI/诊断精准提示）。
+enum WebDavFailureCategory {
+  /// 当前无故障或已恢复健康。
+  none,
+
+  /// 本地安全存储缺少 WebDAV 凭据（含 `WEBDAV_CREDENTIALS_MISSING` 与旧 `"WebDAV not configured"`）。
+  credentialsMissing,
+
+  /// 远端明确返回 HTTP 401/403 或结构化鉴权失败码。
+  authUnauthorized,
+
+  /// 域名解析失败（DNS 错误）。
+  dnsError,
+
+  /// TLS/SSL 证书或握手失败。
+  tlsError,
+
+  /// 服务端 5xx、超时、断网或连接不可达。
+  serverOrNetworkError,
+}
+
 /// ¥0 异地无服务器加密 WebDAV 同步适配器（桥接原生 `couple_photo_prototype/couple_sync` 通道）。
 ///
 /// 原生通道方法对齐 `CoupleSyncChannelController`：
@@ -599,6 +621,15 @@ class WebDavSyncTransport
   bool _disposed = false;
   int _pushSequence = 0;
   int _lastPushedTimestampMs = 0;
+  int _connectionGeneration = 0;
+  int? _lastStatusCode;
+  bool _lastStatusCodeWasZero = false;
+  String? _lastErrorCode;
+  String? _lastErrorMessage;
+
+  static int _nextCommitGeneration = 0;
+  static final Map<String, int> _lastCommittedGenerationByChannel =
+      <String, int>{};
 
   static const int _maxKnownRemoteBlobs = 4096;
   static const int _maxPulledOpPaths = 4096;
@@ -609,11 +640,63 @@ class WebDavSyncTransport
   static final RegExp _opCursorDeviceRegex = RegExp(
     r'^(\d{15})_(\d{6})_(.+?)(?:_r[0-9a-f]{6})?$',
   );
+  /// 可选的提交前门控回调键（由重授权事务注入）：返回 `false` 时严禁保存新凭据或接管连接态。
+  static const String commitGateExtraKey = '__webdavCommitGate';
+
+  /// 可选的单调提交代际序号键（严格正整数，对齐原生 `saveWebDavConfig.commitGeneration` 防滞后覆盖）。
+  static const String commitGenerationExtraKey = '__webdavCommitGeneration';
+
+  /// 可选的提交阶段状态回调键（`void Function(String phase)`：`probing`/`committing`/`saved`/`failed`）。
+  static const String commitPhaseCallbackExtraKey = '__webdavCommitPhaseCallback';
+
+  /// 分配进程级严格单调递增的 WebDAV 提交代际序号（>= 1，换 Store 绝不倒退）。
+  static int allocateCommitGeneration() {
+    _nextCommitGeneration += 1;
+    return _nextCommitGeneration;
+  }
+
+  static int _lastCommittedGenerationForChannel(MethodChannel channel) =>
+      _lastCommittedGenerationByChannel[channel.name] ?? 0;
+
+  static void _advanceCommittedGenerationForChannel(
+    MethodChannel channel,
+    int commitGeneration,
+  ) {
+    if (commitGeneration <= 0) return;
+    final current = _lastCommittedGenerationByChannel[channel.name] ?? 0;
+    if (commitGeneration > current) {
+      _lastCommittedGenerationByChannel[channel.name] = commitGeneration;
+    }
+  }
+
+  /// 在取消/超时/作废未提交重授权事务时单调推进 Dart 与原生水位线，阻断滞后 `saveWebDavConfig` 晚到覆盖凭据。
+  static Future<void> invalidateCommitGenerationOnChannel(
+    MethodChannel channel,
+    int commitGeneration,
+  ) async {
+    if (commitGeneration <= 0) return;
+    _advanceCommittedGenerationForChannel(channel, commitGeneration);
+    try {
+      await channel.invokeMapMethod<Object?, Object?>(
+        'invalidateWebDavCommitGeneration',
+        <String, Object?>{'commitGeneration': commitGeneration},
+      );
+    } on MissingPluginException {
+      // 旧原生实现或测试 mock 未注册该方法时静默降级
+    } on PlatformException {
+      // 水位线推进失败不抛出未捕获异常
+    }
+  }
+
   static const Set<String> _sensitiveExtraKeys = <String>{
     'webdavpassword',
     'password',
     'passwd',
     'pwd',
+    '__webdavcommitgate',
+    '__webdavcommitgeneration',
+    '__webdavcommitphasecallback',
+    '__webdavreauthtoken',
   };
 
   final LinkedHashSet<String> _knownRemoteBlobs = LinkedHashSet<String>();
@@ -625,6 +708,291 @@ class WebDavSyncTransport
 
   String? get activeEndpointUrl => _validatedEndpoint?.toString();
   String get sanitizedRootFolder => _sanitizedRootFolder;
+  int? get lastStatusCode => _lastStatusCode;
+  bool get lastStatusCodeWasZero => _lastStatusCodeWasZero;
+  String? get lastErrorCode => _lastErrorCode;
+  String? get lastErrorMessage => _lastErrorMessage;
+  int? get _effectiveFailureStatusCode =>
+      _lastStatusCode ?? (_lastStatusCodeWasZero ? 0 : null);
+  WebDavFailureCategory get failureCategory {
+    if (_lastStatusCode == null &&
+        !_lastStatusCodeWasZero &&
+        _lastErrorCode == null &&
+        _lastErrorMessage == null) {
+      return WebDavFailureCategory.none;
+    }
+    return classifyFailureCategory(
+      statusCode: _effectiveFailureStatusCode,
+      errorCode: _lastErrorCode,
+      errorMessage: _lastErrorMessage,
+    );
+  }
+
+  bool get hasMissingCredentialsError =>
+      failureCategory == WebDavFailureCategory.credentialsMissing;
+  bool get hasCredentialError =>
+      failureCategory == WebDavFailureCategory.authUnauthorized;
+
+  static const Set<String> _structuredAuthErrorCodes = <String>{
+    'http_401',
+    'http_403',
+    'unauthorized',
+    'forbidden',
+    'auth_failed',
+    'invalid_auth',
+    'invalid_credentials',
+    'credentials_invalid',
+    'webdav_auth_failed',
+    'webdav_unauthorized',
+    'webdav_forbidden',
+  };
+
+  static const Set<String> _structuredDnsErrorCodes = <String>{
+    'dns_error',
+    'unknown_host',
+    'host_lookup_failed',
+    'dns_failed',
+  };
+
+  static const Set<String> _structuredTlsErrorCodes = <String>{
+    'tls_error',
+    'ssl_error',
+    'certificate_error',
+    'handshake_error',
+    'tls_handshake_failed',
+  };
+
+  static const Set<String> _genericFallbackErrorCodes = <String>{
+    '',
+    'webdav_connect_failed',
+    'webdav_connect_exception',
+    'webdav_pull_failed',
+    'webdav_put_failed',
+    'webdav_get_failed',
+    'webdav_delete_failed',
+    'webdav_save_config_failed',
+    'webdav_list_failed',
+    'webdav_ensure_dirs_failed',
+  };
+
+  static bool _looksLikeDnsMessage(String lowerMsg) {
+    if (lowerMsg.isEmpty) return false;
+    return lowerMsg.contains('dns') ||
+        lowerMsg.contains('unknownhost') ||
+        lowerMsg.contains('unknown host') ||
+        lowerMsg.contains('unable to resolve host') ||
+        lowerMsg.contains('no address associated with hostname') ||
+        lowerMsg.contains('nodename nor servname') ||
+        lowerMsg.contains('name or service not known') ||
+        lowerMsg.contains('getaddrinfo') ||
+        lowerMsg.contains('域名解析');
+  }
+
+  static bool _looksLikeTlsMessage(String lowerMsg) {
+    if (lowerMsg.isEmpty) return false;
+    return lowerMsg.contains('tls') ||
+        lowerMsg.contains('ssl') ||
+        lowerMsg.contains('handshake') ||
+        lowerMsg.contains('certificate') ||
+        lowerMsg.contains('x509') ||
+        lowerMsg.contains('certpath') ||
+        lowerMsg.contains('trust anchor') ||
+        lowerMsg.contains('证书');
+  }
+
+  static bool _looksLikeNetworkOrServerMessage(String lowerMsg) {
+    if (lowerMsg.isEmpty) return false;
+    return lowerMsg.contains('timeout') ||
+        lowerMsg.contains('timed out') ||
+        lowerMsg.contains('socket') ||
+        lowerMsg.contains('connectexception') ||
+        lowerMsg.contains('connection refused') ||
+        lowerMsg.contains('connection reset') ||
+        lowerMsg.contains('network is unreachable') ||
+        lowerMsg.contains('no route to host') ||
+        lowerMsg.contains('eofexception') ||
+        lowerMsg.contains('broken pipe') ||
+        lowerMsg.contains('bad gateway') ||
+        lowerMsg.contains('service unavailable') ||
+        lowerMsg.contains('gateway timeout') ||
+        lowerMsg.contains('internal server error');
+  }
+
+  /// 精准识别本地安全存储缺少 WebDAV 凭据（与 401/403 鉴权失效及 DNS/TLS/5xx 服务不可达严格互斥）。
+  static bool isMissingCredentialsFailureCode({
+    int? statusCode,
+    String? errorCode,
+    String? errorMessage,
+  }) {
+    final lowerCode = errorCode?.trim().toLowerCase() ?? '';
+    if (lowerCode == 'webdav_credentials_missing' ||
+        lowerCode == 'webdav_not_configured' ||
+        lowerCode == 'credentials_missing' ||
+        lowerCode == 'missing_credentials') {
+      return true;
+    }
+    final bool isZeroOrUnsetStatus = statusCode == null || statusCode == 0;
+    if (isZeroOrUnsetStatus &&
+        !_structuredDnsErrorCodes.contains(lowerCode) &&
+        !_structuredTlsErrorCodes.contains(lowerCode) &&
+        !_structuredAuthErrorCodes.contains(lowerCode)) {
+      final lowerMsg = errorMessage?.trim().toLowerCase() ?? '';
+      if (lowerMsg.contains('webdav not configured') ||
+          lowerMsg.contains('credentials missing') ||
+          lowerMsg.contains('missing credentials') ||
+          lowerMsg.contains('未配置加密网盘凭据') ||
+          lowerMsg.contains('网盘凭据缺失') ||
+          lowerMsg.contains('缺少加密网盘凭据')) {
+        return true;
+      }
+    }
+    return false;
+  }
+
+  /// 将 WebDAV 失败响应精准归入五类故障：结构化错误码与真实 HTTP 状态码优先，
+  /// 文本中的 401/403（如主机名 `dav-401.example.com`）绝不构成授权失败。
+  static WebDavFailureCategory classifyFailureCategory({
+    int? statusCode,
+    String? errorCode,
+    String? errorMessage,
+  }) {
+    final cleanCode = errorCode?.trim() ?? '';
+    final cleanMsg = errorMessage?.trim() ?? '';
+    if (statusCode == null && cleanCode.isEmpty && cleanMsg.isEmpty) {
+      return WebDavFailureCategory.none;
+    }
+    if (isMissingCredentialsFailureCode(
+      statusCode: statusCode,
+      errorCode: cleanCode,
+      errorMessage: cleanMsg,
+    )) {
+      return WebDavFailureCategory.credentialsMissing;
+    }
+    // 1. 真实 HTTP 状态码优先
+    if (statusCode == 401 || statusCode == 403) {
+      return WebDavFailureCategory.authUnauthorized;
+    }
+    if (statusCode != null && statusCode > 0) {
+      return WebDavFailureCategory.serverOrNetworkError;
+    }
+
+    // 2. 结构化错误码优先
+    final lowerCode = cleanCode.toLowerCase();
+    if (_structuredDnsErrorCodes.contains(lowerCode)) {
+      return WebDavFailureCategory.dnsError;
+    }
+    if (_structuredTlsErrorCodes.contains(lowerCode)) {
+      return WebDavFailureCategory.tlsError;
+    }
+    if (_structuredAuthErrorCodes.contains(lowerCode)) {
+      return WebDavFailureCategory.authUnauthorized;
+    }
+    const Set<String> structuredServerOrNetworkCodes = <String>{
+      'timeout',
+      'network_unreachable',
+      'connection_refused',
+      'io_error',
+      'stale_webdav_commit',
+      'invalid_https_endpoint',
+      'invalid_root_folder',
+      'security_blocked',
+      'native_plugin_unavailable',
+      'webdav_unconfigured',
+      'invalid_identity',
+      'space_unbound',
+      'http_404',
+      'http_408',
+      'http_409',
+      'http_410',
+      'http_429',
+      'http_5xx',
+    };
+    if (structuredServerOrNetworkCodes.contains(lowerCode) ||
+        lowerCode.startsWith('http_5') ||
+        lowerCode.startsWith('http_4')) {
+      return WebDavFailureCategory.serverOrNetworkError;
+    }
+
+    // 3. 旧格式无真实 HTTP 状态码（statusCode == 0 或 null）且无具体结构化错误码时分析错误文本：
+    //    绝不通过数字正则匹配文本中的 401/403，优先识别 DNS / TLS / 网络故障。
+    final lowerMsg = cleanMsg.toLowerCase();
+    if (_looksLikeDnsMessage(lowerMsg)) {
+      return WebDavFailureCategory.dnsError;
+    }
+    if (_looksLikeTlsMessage(lowerMsg)) {
+      return WebDavFailureCategory.tlsError;
+    }
+    if (_looksLikeNetworkOrServerMessage(lowerMsg)) {
+      return WebDavFailureCategory.serverOrNetworkError;
+    }
+    // 明确 statusCode == 0 说明底层未收到 HTTP 响应，无结构化鉴权码时绝不误判为授权失败
+    if (statusCode == 0) {
+      return WebDavFailureCategory.serverOrNetworkError;
+    }
+    // 仅兼容纯文本（statusCode == null 且非明确非鉴权错误码）传入明确鉴权失败文案的场景
+    if (_genericFallbackErrorCodes.contains(lowerCode) &&
+        (lowerMsg.contains('unauthorized') ||
+            lowerMsg.contains('forbidden') ||
+            lowerMsg.contains('密码错误') ||
+            lowerMsg.contains('授权失效') ||
+            lowerMsg.contains('授权已失效') ||
+            lowerMsg.contains('认证失败') ||
+            lowerMsg.contains('鉴权失败'))) {
+      return WebDavFailureCategory.authUnauthorized;
+    }
+    return WebDavFailureCategory.serverOrNetworkError;
+  }
+
+  static bool isCredentialFailureCode({
+    int? statusCode,
+    String? errorCode,
+    String? errorMessage,
+  }) {
+    return classifyFailureCategory(
+          statusCode: statusCode,
+          errorCode: errorCode,
+          errorMessage: errorMessage,
+        ) ==
+        WebDavFailureCategory.authUnauthorized;
+  }
+
+  /// 是否需要重新授权（本地凭据缺失或 401/403 凭据失效）。
+  static bool isReauthRequiredFailureCode({
+    int? statusCode,
+    String? errorCode,
+    String? errorMessage,
+  }) {
+    final category = classifyFailureCategory(
+      statusCode: statusCode,
+      errorCode: errorCode,
+      errorMessage: errorMessage,
+    );
+    return category == WebDavFailureCategory.credentialsMissing ||
+        category == WebDavFailureCategory.authUnauthorized;
+  }
+
+  void _clearLastFailure() {
+    _lastStatusCode = null;
+    _lastStatusCodeWasZero = false;
+    _lastErrorCode = null;
+    _lastErrorMessage = null;
+  }
+
+  void _recordLastFailure({
+    int? statusCode,
+    String? errorCode,
+    String? errorMessage,
+  }) {
+    _lastStatusCode = (statusCode != null && statusCode > 0) ? statusCode : null;
+    _lastStatusCodeWasZero = statusCode == 0;
+    _lastErrorCode = errorCode?.trim().isNotEmpty == true
+        ? errorCode!.trim()
+        : null;
+    final cleanMsg = errorMessage?.trim() ?? '';
+    _lastErrorMessage = cleanMsg.isNotEmpty
+        ? WebDavPathSpec.redactSecrets(cleanMsg)
+        : null;
+  }
 
   @override
   String? get activeRepositoryIdentity =>
@@ -756,6 +1124,13 @@ class WebDavSyncTransport
     final explicit = _davNullableTrimmedString(raw?['errorCode']);
     if (explicit != null) return explicit;
     final statusCode = _davFiniteInt(raw?['statusCode']);
+    final rawMsg = _davNullableTrimmedString(raw?['errorMessage']);
+    if (isMissingCredentialsFailureCode(
+      statusCode: statusCode,
+      errorMessage: rawMsg,
+    )) {
+      return 'WEBDAV_CREDENTIALS_MISSING';
+    }
     if (statusCode == RemoteUnbindSignal.httpStatusGone) {
       return RemoteUnbindSignal.errorCodeSpaceUnbound;
     }
@@ -764,7 +1139,19 @@ class WebDavSyncTransport
     if (statusCode == 404) return 'http_404';
     if (statusCode == 429) return 'http_429';
     if (statusCode == 507) return 'http_507';
+    if (statusCode >= 500) return 'http_5xx';
     if (statusCode >= 400) return 'http_$statusCode';
+    if (statusCode == 0 && rawMsg != null && rawMsg.isNotEmpty) {
+      final lowerMsg = rawMsg.toLowerCase();
+      if (_looksLikeDnsMessage(lowerMsg)) return 'dns_error';
+      if (_looksLikeTlsMessage(lowerMsg)) return 'tls_error';
+      if (lowerMsg.contains('timeout') || lowerMsg.contains('timed out')) {
+        return 'timeout';
+      }
+      if (_looksLikeNetworkOrServerMessage(lowerMsg)) {
+        return 'network_unreachable';
+      }
+    }
     return fallback;
   }
 
@@ -1210,6 +1597,10 @@ class WebDavSyncTransport
                 _davNullableTrimmedString(config.extra['webdavUrl']))
             ?.trim();
     if (rawUrl == null || rawUrl.isEmpty) {
+      _recordLastFailure(
+        errorCode: 'webdav_unconfigured',
+        errorMessage: '未配置加密网盘地址',
+      );
       _validatedEndpoint = null;
       _connected = false;
       _setState(SyncTransportConnectionState.unconfigured);
@@ -1219,6 +1610,10 @@ class WebDavSyncTransport
     if (!LanAddressGuard.isSafeIdentifier(config.spaceId) ||
         !WebDavPathSpec.isValidMemberId(config.memberId) ||
         !LanAddressGuard.isSafeIdentity(config.deviceId)) {
+      _recordLastFailure(
+        errorCode: 'invalid_identity',
+        errorMessage: '空间或成员标识不符合安全规范',
+      );
       _validatedEndpoint = null;
       _connected = false;
       _setState(SyncTransportConnectionState.error);
@@ -1231,6 +1626,10 @@ class WebDavSyncTransport
       allowPrivateLanHttps: allowPrivateLan,
     );
     if (validated == null) {
+      _recordLastFailure(
+        errorCode: 'invalid_https_endpoint',
+        errorMessage: '加密网盘地址仅支持合法 HTTPS 链接，请核对配置',
+      );
       _validatedEndpoint = null;
       _connected = false;
       _setState(SyncTransportConnectionState.error);
@@ -1239,6 +1638,10 @@ class WebDavSyncTransport
 
     final cleanRoot = WebDavPathSpec.sanitizeRootFolder(config.webdavRootPath);
     if (cleanRoot == null) {
+      _recordLastFailure(
+        errorCode: 'invalid_root_folder',
+        errorMessage: '加密网盘同步目录不符合安全规范',
+      );
       _validatedEndpoint = null;
       _connected = false;
       _setState(SyncTransportConnectionState.error);
@@ -1272,38 +1675,47 @@ class WebDavSyncTransport
       config.extra['webdavPresetId'],
       fallback: 'custom',
     );
+    final bool Function()? commitGate =
+        config.extra[commitGateExtraKey] is bool Function()
+        ? config.extra[commitGateExtraKey] as bool Function()
+        : null;
+    final Object? rawCommitGeneration = config.extra[commitGenerationExtraKey];
+    final int? providedCommitGeneration =
+        rawCommitGeneration is int && rawCommitGeneration > 0
+        ? rawCommitGeneration
+        : null;
+    final void Function(String phase)? commitPhaseCallback =
+        config.extra[commitPhaseCallbackExtraKey] is void Function(String)
+        ? config.extra[commitPhaseCallbackExtraKey] as void Function(String)
+        : null;
+    if (commitGate != null && !commitGate()) {
+      return false;
+    }
     final sanitizedConfig = _stripSensitiveConfigSecrets(config);
 
-    // 绝不将明文 webdavPassword 长期驻留在 _config 堆内存中。
+    // 绝不将明文 webdavPassword 或运行时门控闭包长期驻留在 _config 堆内存中。
+    _connectionGeneration += 1;
     _config = sanitizedConfig;
     _validatedEndpoint = validated;
     _sanitizedRootFolder = cleanRoot;
     _activeUsername = nextUsername;
+    _clearLastFailure();
     _setState(SyncTransportConnectionState.connecting);
 
-    try {
-      if (password != null &&
-          password.isNotEmpty &&
-          config.webdavUsername != null &&
-          config.webdavUsername!.trim().isNotEmpty) {
-        final cfgRaw = await _channel.invokeMapMethod<Object?, Object?>(
-          'saveWebDavConfig',
-          <String, Object?>{
-            'presetId': presetId,
-            'endpointUrl': validated.toString(),
-            'rootFolder': _sanitizedRootFolder,
-            'username': config.webdavUsername!.trim(),
-            'password': password,
-            'allowPrivateLanHttps': allowPrivateLan,
-          },
-        );
-        if (cfgRaw != null && !_davBool(cfgRaw['ok'], fallback: true)) {
-          _connected = false;
-          _setState(SyncTransportConnectionState.error);
-          return false;
-        }
-      }
+    final bool hasNewCredentials =
+        password != null &&
+        password.isNotEmpty &&
+        nextUsername != null &&
+        nextUsername.isNotEmpty;
+    final int? effectiveCommitGeneration = hasNewCredentials
+        ? (providedCommitGeneration ?? allocateCommitGeneration())
+        : null;
 
+    var enteredCommitPhase = false;
+    try {
+      commitPhaseCallback?.call('probing');
+      // P1-3 原子 Validate-Before-Commit：携带新凭据时先在纯内存完成远端鉴权与目录探针校验，
+      // 严禁在全部远端网络往返通过且门控放行前覆写原生安全存储里的旧凭据。
       final testRaw = await _channel.invokeMapMethod<Object?, Object?>(
         'testWebDavConnection',
         <String, Object?>{
@@ -1311,12 +1723,25 @@ class WebDavSyncTransport
           'memberId': sanitizedConfig.memberId,
           'endpointUrl': validated.toString(),
           'rootFolder': _sanitizedRootFolder,
+          'remoteBasePath': _sanitizedRootFolder,
+          'allowPrivateLanHttps': allowPrivateLan,
           'ensureDirs': true,
+          if (hasNewCredentials) ...<String, Object?>{
+            'probeOnly': true,
+            'username': nextUsername,
+            'password': password,
+          },
         },
       );
       final ok = _davBool(testRaw?['ok']);
-      final sent = _asInt(testRaw?['bytesSent']);
-      final recv = _asInt(testRaw?['bytesReceived']);
+      final sent = _asInt(
+        testRaw?['bytesSent'],
+        fallback: _asInt(testRaw?['sentBytes']),
+      );
+      final recv = _asInt(
+        testRaw?['bytesReceived'],
+        fallback: _asInt(testRaw?['receivedBytes']),
+      );
       if (sent > 0) {
         _emitTraffic(
           direction: TrafficDirection.upload,
@@ -1332,28 +1757,155 @@ class WebDavSyncTransport
         );
       }
 
-      if (!ok) {
+      if (_disposed || (commitGate != null && !commitGate())) {
         _connected = false;
-        _setState(SyncTransportConnectionState.error);
+        if (!_disposed) {
+          _setState(SyncTransportConnectionState.disconnected);
+        }
+        commitPhaseCallback?.call('failed');
         return false;
       }
 
+      if (!ok) {
+        final statusCode = _davFiniteInt(testRaw?['statusCode']);
+        final errCode = _resolveWebDavErrorCode(
+          testRaw,
+          fallback: 'webdav_connect_failed',
+        );
+        final errMsg = _davTrimmedString(
+          testRaw?['errorMessage'],
+          fallback: isMissingCredentialsFailureCode(
+            statusCode: statusCode,
+            errorCode: errCode,
+          )
+              ? '本机缺少加密网盘凭据，请重新登录验证'
+              : (isCredentialFailureCode(
+                    statusCode: statusCode,
+                    errorCode: errCode,
+                  )
+                  ? 'WebDAV 授权校验失败（$errCode）'
+                  : '无法连接加密网盘服务'),
+        );
+        _recordLastFailure(
+          statusCode: statusCode,
+          errorCode: errCode,
+          errorMessage: errMsg,
+        );
+        _connected = false;
+        _setState(SyncTransportConnectionState.error);
+        commitPhaseCallback?.call('failed');
+        return false;
+      }
+
+      if (hasNewCredentials) {
+        final int commitGen = effectiveCommitGeneration!;
+        if (_disposed ||
+            (commitGate != null && !commitGate()) ||
+            commitGen <= _lastCommittedGenerationForChannel(_channel)) {
+          _connected = false;
+          if (!_disposed) {
+            _setState(SyncTransportConnectionState.disconnected);
+          }
+          commitPhaseCallback?.call('failed');
+          return false;
+        }
+        enteredCommitPhase = true;
+        commitPhaseCallback?.call('committing');
+        final cfgRaw = await _channel.invokeMapMethod<Object?, Object?>(
+          'saveWebDavConfig',
+          <String, Object?>{
+            'spaceId': sanitizedConfig.spaceId,
+            'presetId': presetId,
+            'endpointUrl': validated.toString(),
+            'rootFolder': _sanitizedRootFolder,
+            'remoteBasePath': _sanitizedRootFolder,
+            'username': nextUsername,
+            'password': password,
+            'allowPrivateLanHttps': allowPrivateLan,
+            'commitGeneration': commitGen,
+          },
+        );
+        final bool staleCommit =
+            _davBool(cfgRaw?['staleCommit']) ||
+            _davNullableTrimmedString(cfgRaw?['errorCode'])?.toLowerCase() ==
+                'stale_webdav_commit';
+        final int nativeCommittedGen = _davFiniteInt(
+          cfgRaw?['committedGeneration'],
+        );
+        if (nativeCommittedGen > 0) {
+          _advanceCommittedGenerationForChannel(_channel, nativeCommittedGen);
+        }
+        if (staleCommit ||
+            _disposed ||
+            (commitGate != null && !commitGate()) ||
+            commitGen < _lastCommittedGenerationForChannel(_channel)) {
+          _connected = false;
+          if (!_disposed) {
+            _setState(SyncTransportConnectionState.disconnected);
+          }
+          commitPhaseCallback?.call('failed');
+          return false;
+        }
+        if (cfgRaw != null && !_davBool(cfgRaw['ok'], fallback: true)) {
+          _recordLastFailure(
+            statusCode: _davFiniteInt(cfgRaw['statusCode']),
+            errorCode: _resolveWebDavErrorCode(
+              cfgRaw,
+              fallback: 'webdav_save_config_failed',
+            ),
+            errorMessage: _davTrimmedString(
+              cfgRaw['errorMessage'],
+              fallback: '保存加密网盘配置失败',
+            ),
+          );
+          _connected = false;
+          _setState(SyncTransportConnectionState.error);
+          commitPhaseCallback?.call('failed');
+          return false;
+        }
+        _advanceCommittedGenerationForChannel(_channel, commitGen);
+      }
+
+      _clearLastFailure();
       _connected = true;
       _setState(SyncTransportConnectionState.connected);
+      commitPhaseCallback?.call('saved');
       return true;
     } on MissingPluginException {
+      if (_disposed || (commitGate != null && !commitGate())) {
+        _connected = false;
+        if (enteredCommitPhase) commitPhaseCallback?.call('failed');
+        return false;
+      }
+      _recordLastFailure(
+        errorCode: 'native_plugin_unavailable',
+        errorMessage: 'WebDAV 原生通道不可用',
+      );
       _connected = false;
       _setState(SyncTransportConnectionState.disconnected);
+      commitPhaseCallback?.call('failed');
       return false;
-    } on PlatformException {
+    } on PlatformException catch (e) {
+      if (_disposed || (commitGate != null && !commitGate())) {
+        _connected = false;
+        if (enteredCommitPhase) commitPhaseCallback?.call('failed');
+        return false;
+      }
+      _recordLastFailure(
+        errorCode: e.code,
+        errorMessage: e.message ?? 'WebDAV 连接异常',
+      );
       _connected = false;
       _setState(SyncTransportConnectionState.error);
+      commitPhaseCallback?.call('failed');
       return false;
     }
   }
 
   /// 清除原生侧保存的 WebDAV 加密凭据并断开连接。
   Future<void> clearSavedConfig() async {
+    final clearGen = allocateCommitGeneration();
+    _advanceCommittedGenerationForChannel(_channel, clearGen);
     await disconnect();
     _resetSpaceCaches();
     _validatedEndpoint = null;
@@ -1361,7 +1913,10 @@ class WebDavSyncTransport
     _config = null;
     _setState(SyncTransportConnectionState.unconfigured);
     try {
-      await _channel.invokeMethod<Object?>('clearWebDavConfig');
+      await _channel.invokeMethod<Object?>(
+        'clearWebDavConfig',
+        <String, Object?>{'commitGeneration': clearGen},
+      );
     } on MissingPluginException {
       // 无插件环境静默收尾
     } on PlatformException {
@@ -1393,6 +1948,7 @@ class WebDavSyncTransport
 
   @override
   Future<void> disconnect() async {
+    _connectionGeneration += 1;
     _connected = false;
     _config = null;
     _pendingPullSourcesById.clear();
@@ -1432,6 +1988,13 @@ class WebDavSyncTransport
       }
     }
 
+    final int generation = _connectionGeneration;
+    final SyncTransportConfig snapshotConfig = _config!;
+    final String expectedSpaceId = snapshotConfig.spaceId;
+    final String expectedMemberId = snapshotConfig.memberId;
+    final Uri? expectedEndpoint = _validatedEndpoint;
+    final String expectedRoot = _sanitizedRootFolder;
+
     _pushSequence += 1;
     // BE-P2-04：维护单调递增时间戳下界，防止设备系统时钟回调生成小于对端基线的文件名导致漏拉。
     final wallNowMs = _nowMsProvider();
@@ -1439,42 +2002,61 @@ class WebDavSyncTransport
         ? wallNowMs
         : _lastPushedTimestampMs;
     _lastPushedTimestampMs = monotonicNowMs;
-    final safeDevice = _safeDeviceSegment(_config!.deviceId);
+    final safeDevice = _safeDeviceSegment(snapshotConfig.deviceId);
     final rand6 = SyncCryptoHelper.randomHex(6);
     final cursor =
         '${monotonicNowMs.toString().padLeft(15, '0')}_${_pushSequence.toString().padLeft(6, '0')}_${safeDevice}_r$rand6';
     final relativePath = WebDavPathSpec.buildOpLogRelativePath(
-      _config!.memberId,
+      expectedMemberId,
       cursor,
     );
 
     final stamped = envelopes
         .map((e) => e.copyWith(cursor: cursor))
         .toList(growable: false);
-    final payloadBytes = Uint8List.fromList(
-      utf8.encode(
-        jsonEncode(<String, Object?>{
-          'protocolVersion': kCoupleSyncProtocolVersion,
-          'spaceId': _config!.spaceId,
-          'cursor': cursor,
-          'envelopes': stamped.map((e) => e.toJson()).toList(growable: false),
-        }),
-      ),
+    final payloadJson = await SyncWorkerIsolate.instance.encodeJson(
+      <String, Object?>{
+        'protocolVersion': kCoupleSyncProtocolVersion,
+        'spaceId': expectedSpaceId,
+        'cursor': cursor,
+        'envelopes': stamped.map((e) => e.toJson()).toList(growable: false),
+      },
+      complexityHint: stamped.length * 8,
     );
+    if (_disposed ||
+        generation != _connectionGeneration ||
+        !_connected ||
+        _config == null ||
+        _config!.spaceId != expectedSpaceId ||
+        _config!.memberId != expectedMemberId ||
+        _validatedEndpoint != expectedEndpoint ||
+        _sanitizedRootFolder != expectedRoot) {
+      return SyncPushResult.failure(
+        errorCode: 'session_changed',
+        errorMessage: 'WebDAV 会话已断开或切换，已取消旧批次发送',
+      );
+    }
+    final payloadBytes = Uint8List.fromList(utf8.encode(payloadJson));
 
     _setState(SyncTransportConnectionState.syncing);
     try {
       final raw = await _channel.invokeMapMethod<Object?, Object?>(
         'webDavPutEncrypted',
         <String, Object?>{
-          'spaceId': _config!.spaceId,
+          'spaceId': expectedSpaceId,
           'kind': 'op_log',
-          'memberId': _config!.memberId,
+          'memberId': expectedMemberId,
           'cursor': cursor,
           'relativePath': relativePath,
           'encryptedBytes': payloadBytes,
         },
       );
+      if (_disposed || generation != _connectionGeneration) {
+        return SyncPushResult.failure(
+          errorCode: 'session_changed',
+          errorMessage: 'WebDAV 会话已断开或切换，已忽略过期发送回包',
+        );
+      }
 
       final ok = _davBool(raw?['ok']);
       if (_checkAndEmitSpaceUnbound(raw)) {
@@ -1484,19 +2066,37 @@ class WebDavSyncTransport
           errorMessage: '对方已解除双人绑定',
         );
       }
-      _setState(SyncTransportConnectionState.connected);
       if (!ok) {
+        final statusCode = _davFiniteInt(raw?['statusCode']);
+        final errCode = _resolveWebDavErrorCode(
+          raw,
+          fallback: 'webdav_put_failed',
+        );
         final safeMsg = WebDavPathSpec.redactSecrets(
           _davTrimmedString(raw?['errorMessage'], fallback: 'WebDAV 密文写入失败'),
         );
+        _recordLastFailure(
+          statusCode: statusCode,
+          errorCode: errCode,
+          errorMessage: safeMsg,
+        );
+        if (isReauthRequiredFailureCode(
+          statusCode: statusCode,
+          errorCode: errCode,
+          errorMessage: safeMsg,
+        )) {
+          _connected = false;
+          _setState(SyncTransportConnectionState.error);
+        } else {
+          _setState(SyncTransportConnectionState.connected);
+        }
         return SyncPushResult.failure(
-          errorCode: _resolveWebDavErrorCode(
-            raw,
-            fallback: 'webdav_put_failed',
-          ),
+          errorCode: errCode,
           errorMessage: safeMsg,
         );
       }
+      _clearLastFailure();
+      _setState(SyncTransportConnectionState.connected);
 
       final sent = _asInt(raw?['bytesSent'], fallback: payloadBytes.length);
       final recv = _asInt(raw?['bytesReceived']);
@@ -1521,18 +2121,29 @@ class WebDavSyncTransport
         bytesReceived: recv,
       );
     } on MissingPluginException {
+      _recordLastFailure(
+        errorCode: 'native_plugin_unavailable',
+        errorMessage: 'WebDAV 原生通道不可用',
+      );
       _setState(SyncTransportConnectionState.connected);
       return SyncPushResult.failure(
         errorCode: 'native_plugin_unavailable',
         errorMessage: 'WebDAV 原生通道不可用',
       );
     } on PlatformException catch (e) {
-      _setState(SyncTransportConnectionState.connected);
+      final safeMsg = WebDavPathSpec.redactSecrets(
+        e.message ?? 'WebDAV 异常',
+      );
+      _recordLastFailure(errorCode: e.code, errorMessage: safeMsg);
+      if (isReauthRequiredFailureCode(errorCode: e.code, errorMessage: safeMsg)) {
+        _connected = false;
+        _setState(SyncTransportConnectionState.error);
+      } else {
+        _setState(SyncTransportConnectionState.connected);
+      }
       return SyncPushResult.failure(
         errorCode: e.code,
-        errorMessage: WebDavPathSpec.redactSecrets(
-          e.message ?? 'WebDAV 异常',
-        ),
+        errorMessage: safeMsg,
       );
     }
   }
@@ -1602,18 +2213,35 @@ class WebDavSyncTransport
         );
       }
       if (!listOk) {
-        _setState(SyncTransportConnectionState.connected);
+        final statusCode = _davFiniteInt(listRaw?['statusCode']);
+        final errCode = _resolveWebDavErrorCode(
+          listRaw,
+          fallback: 'webdav_list_failed',
+        );
+        final safeMsg = WebDavPathSpec.redactSecrets(
+          _davTrimmedString(
+            listRaw?['errorMessage'],
+            fallback: 'WebDAV 目录枚举失败',
+          ),
+        );
+        _recordLastFailure(
+          statusCode: statusCode,
+          errorCode: errCode,
+          errorMessage: safeMsg,
+        );
+        if (isReauthRequiredFailureCode(
+          statusCode: statusCode,
+          errorCode: errCode,
+          errorMessage: safeMsg,
+        )) {
+          _connected = false;
+          _setState(SyncTransportConnectionState.error);
+        } else {
+          _setState(SyncTransportConnectionState.connected);
+        }
         return SyncPullResult.failure(
-          errorCode: _resolveWebDavErrorCode(
-            listRaw,
-            fallback: 'webdav_list_failed',
-          ),
-          errorMessage: WebDavPathSpec.redactSecrets(
-            _davTrimmedString(
-              listRaw?['errorMessage'],
-              fallback: 'WebDAV 目录枚举失败',
-            ),
-          ),
+          errorCode: errCode,
+          errorMessage: safeMsg,
         );
       }
 
@@ -2008,10 +2636,21 @@ class WebDavSyncTransport
       if (allEnvelopes.isEmpty &&
           failedSourceCount > 0 &&
           !hasAdvanceableSelfEcho) {
-        _setState(SyncTransportConnectionState.connected);
+        final errCode = firstErrorCode ?? 'webdav_pull_failed';
+        final errMsg = firstErrorMessage ?? 'WebDAV 文件拉取失败';
+        _recordLastFailure(errorCode: errCode, errorMessage: errMsg);
+        if (isReauthRequiredFailureCode(
+          errorCode: errCode,
+          errorMessage: errMsg,
+        )) {
+          _connected = false;
+          _setState(SyncTransportConnectionState.error);
+        } else {
+          _setState(SyncTransportConnectionState.connected);
+        }
         return SyncPullResult.failure(
-          errorCode: firstErrorCode ?? 'webdav_pull_failed',
-          errorMessage: firstErrorMessage ?? 'WebDAV 文件拉取失败',
+          errorCode: errCode,
+          errorMessage: errMsg,
           failedSourceCount: failedSourceCount,
         );
       }
@@ -2021,8 +2660,19 @@ class WebDavSyncTransport
         fallback: sinceCursor,
       );
 
-      _setState(SyncTransportConnectionState.connected);
       if (failedSourceCount > 0) {
+        final errCode = firstErrorCode ?? 'webdav_pull_failed';
+        final errMsg = firstErrorMessage ?? '部分 WebDAV 文件拉取失败';
+        _recordLastFailure(errorCode: errCode, errorMessage: errMsg);
+        if (isReauthRequiredFailureCode(
+          errorCode: errCode,
+          errorMessage: errMsg,
+        )) {
+          _connected = false;
+          _setState(SyncTransportConnectionState.error);
+        } else {
+          _setState(SyncTransportConnectionState.connected);
+        }
         return SyncPullResult(
           envelopes: List<SyncEnvelopeV1>.unmodifiable(allEnvelopes),
           nextCursor: safePreviewCursor,
@@ -2031,12 +2681,14 @@ class WebDavSyncTransport
           bytesReceived: totalRecv,
           partialFailure: true,
           failedSourceCount: failedSourceCount,
-          partialErrorCode: firstErrorCode ?? 'webdav_pull_failed',
-          partialErrorMessage: firstErrorMessage ?? '部分 WebDAV 文件拉取失败',
+          partialErrorCode: errCode,
+          partialErrorMessage: errMsg,
           pulledSources: List<SyncPulledSourceItem>.unmodifiable(pulledSources),
         );
       }
 
+      _clearLastFailure();
+      _setState(SyncTransportConnectionState.connected);
       return SyncPullResult(
         envelopes: List<SyncEnvelopeV1>.unmodifiable(allEnvelopes),
         nextCursor: safePreviewCursor,
@@ -2046,18 +2698,29 @@ class WebDavSyncTransport
         pulledSources: List<SyncPulledSourceItem>.unmodifiable(pulledSources),
       );
     } on MissingPluginException {
+      _recordLastFailure(
+        errorCode: 'native_plugin_unavailable',
+        errorMessage: 'WebDAV 原生通道不可用',
+      );
       _setState(SyncTransportConnectionState.connected);
       return SyncPullResult.failure(
         errorCode: 'native_plugin_unavailable',
         errorMessage: 'WebDAV 原生通道不可用',
       );
     } on PlatformException catch (e) {
-      _setState(SyncTransportConnectionState.connected);
+      final safeMsg = WebDavPathSpec.redactSecrets(
+        e.message ?? 'WebDAV 拉取异常',
+      );
+      _recordLastFailure(errorCode: e.code, errorMessage: safeMsg);
+      if (isReauthRequiredFailureCode(errorCode: e.code, errorMessage: safeMsg)) {
+        _connected = false;
+        _setState(SyncTransportConnectionState.error);
+      } else {
+        _setState(SyncTransportConnectionState.connected);
+      }
       return SyncPullResult.failure(
         errorCode: e.code,
-        errorMessage: WebDavPathSpec.redactSecrets(
-          e.message ?? 'WebDAV 拉取异常',
-        ),
+        errorMessage: safeMsg,
       );
     }
   }
@@ -2204,19 +2867,35 @@ class WebDavSyncTransport
         );
       }
       if (!ok) {
+        final statusCode = _davFiniteInt(raw?['statusCode']);
+        final errCode = _resolveWebDavErrorCode(
+          raw,
+          fallback: 'webdav_put_blob_failed',
+        );
+        final safeMsg = WebDavPathSpec.redactSecrets(
+          _davTrimmedString(
+            raw?['errorMessage'],
+            fallback: 'WebDAV 密文块上传失败',
+          ),
+        );
+        if (isReauthRequiredFailureCode(
+          statusCode: statusCode,
+          errorCode: errCode,
+          errorMessage: safeMsg,
+        )) {
+          _recordLastFailure(
+            statusCode: statusCode,
+            errorCode: errCode,
+            errorMessage: safeMsg,
+          );
+          _connected = false;
+          _setState(SyncTransportConnectionState.error);
+        }
         return SyncBlobTransferResult.failure(
           blobHash: normalizedHash,
           tier: tier,
-          errorCode: _resolveWebDavErrorCode(
-            raw,
-            fallback: 'webdav_put_blob_failed',
-          ),
-          errorMessage: WebDavPathSpec.redactSecrets(
-            _davTrimmedString(
-              raw?['errorMessage'],
-              fallback: 'WebDAV 密文块上传失败',
-            ),
-          ),
+          errorCode: errCode,
+          errorMessage: safeMsg,
         );
       }
 
@@ -2242,13 +2921,19 @@ class WebDavSyncTransport
         errorCode: 'native_plugin_unavailable',
       );
     } on PlatformException catch (e) {
+      final safeMsg = WebDavPathSpec.redactSecrets(
+        e.message ?? 'WebDAV 上传异常',
+      );
+      if (isReauthRequiredFailureCode(errorCode: e.code, errorMessage: safeMsg)) {
+        _recordLastFailure(errorCode: e.code, errorMessage: safeMsg);
+        _connected = false;
+        _setState(SyncTransportConnectionState.error);
+      }
       return SyncBlobTransferResult.failure(
         blobHash: normalizedHash,
         tier: tier,
         errorCode: e.code,
-        errorMessage: WebDavPathSpec.redactSecrets(
-          e.message ?? 'WebDAV 上传异常',
-        ),
+        errorMessage: safeMsg,
       );
     }
   }
@@ -2348,13 +3033,29 @@ class WebDavSyncTransport
         }
       }
       if (!ok || data == null || data.isEmpty) {
+        final statusCode = _davFiniteInt(raw?['statusCode']);
+        final errCode = _resolveWebDavErrorCode(raw, fallback: 'not_found');
+        final safeMsg = WebDavPathSpec.redactSecrets(
+          _davTrimmedString(raw?['errorMessage'], fallback: '远端密文块不存在'),
+        );
+        if (isReauthRequiredFailureCode(
+          statusCode: statusCode,
+          errorCode: errCode,
+          errorMessage: safeMsg,
+        )) {
+          _recordLastFailure(
+            statusCode: statusCode,
+            errorCode: errCode,
+            errorMessage: safeMsg,
+          );
+          _connected = false;
+          _setState(SyncTransportConnectionState.error);
+        }
         return SyncBlobTransferResult.failure(
           blobHash: normalizedHash,
           tier: tier,
-          errorCode: _resolveWebDavErrorCode(raw, fallback: 'not_found'),
-          errorMessage: WebDavPathSpec.redactSecrets(
-            _davTrimmedString(raw?['errorMessage'], fallback: '远端密文块不存在'),
-          ),
+          errorCode: errCode,
+          errorMessage: safeMsg,
         );
       }
       if (data.length < 28) {
@@ -2417,13 +3118,19 @@ class WebDavSyncTransport
         errorCode: 'native_plugin_unavailable',
       );
     } on PlatformException catch (e) {
+      final safeMsg = WebDavPathSpec.redactSecrets(
+        e.message ?? 'WebDAV 下载异常',
+      );
+      if (isReauthRequiredFailureCode(errorCode: e.code, errorMessage: safeMsg)) {
+        _recordLastFailure(errorCode: e.code, errorMessage: safeMsg);
+        _connected = false;
+        _setState(SyncTransportConnectionState.error);
+      }
       return SyncBlobTransferResult.failure(
         blobHash: normalizedHash,
         tier: tier,
         errorCode: e.code,
-        errorMessage: WebDavPathSpec.redactSecrets(
-          e.message ?? 'WebDAV 下载异常',
-        ),
+        errorMessage: safeMsg,
       );
     }
   }
@@ -2472,6 +3179,7 @@ class WebDavSyncTransport
   @override
   Future<void> dispose() async {
     if (_disposed) return;
+    _connectionGeneration += 1;
     await disconnect();
     _resetSpaceCaches();
     _validatedEndpoint = null;

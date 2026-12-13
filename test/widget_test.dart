@@ -576,7 +576,7 @@ void main() {
     );
     await pumpFrames(tester, 500);
     expect(find.text('下拉翻回正面'), findsNothing);
-    expect(find.textContaining('上滑翻面'), findsOneWidget);
+    expect(find.bySemanticsLabel('上滑翻面查看悄悄话'), findsOneWidget);
     expect(tester.takeException(), isNull);
   });
 

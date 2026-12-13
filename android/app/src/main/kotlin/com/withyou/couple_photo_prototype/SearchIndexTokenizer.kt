@@ -55,7 +55,30 @@ object SearchIndexTokenizer {
         val faceCount: Int,
         val sha256: String,
         val dHash: String,
+        val hasWhisper: Boolean = false,
+        val hasVoice: Boolean = false,
+        val isMutualHeart: Boolean = false,
+        val isMotion: Boolean = false,
+        val resolvedCity: String = "",
     )
+
+    data class SearchFacetFilter(
+        val hasWhisper: Boolean = false,
+        val hasVoice: Boolean = false,
+        val isMutualHeart: Boolean = false,
+        val isMotion: Boolean = false,
+        val city: String? = null,
+    ) {
+        val normalizedCity: String?
+            get() = city?.trim()?.takeIf { it.isNotEmpty() }
+
+        val isEmpty: Boolean
+            get() = !hasWhisper && !hasVoice && !isMutualHeart && !isMotion && normalizedCity == null
+
+        companion object {
+            val EMPTY = SearchFacetFilter()
+        }
+    }
 
     data class QueryPlan(
         val normalizedQuery: String,
@@ -87,6 +110,11 @@ object SearchIndexTokenizer {
             face_count INTEGER NOT NULL DEFAULT 0,
             sha256 TEXT NOT NULL DEFAULT '',
             d_hash TEXT NOT NULL DEFAULT '',
+            has_whisper INTEGER NOT NULL DEFAULT 0,
+            has_voice INTEGER NOT NULL DEFAULT 0,
+            is_mutual_heart INTEGER NOT NULL DEFAULT 0,
+            is_motion INTEGER NOT NULL DEFAULT 0,
+            resolved_city TEXT NOT NULL DEFAULT '',
             search_blob TEXT NOT NULL DEFAULT ''
         )
         """.trimIndent()
@@ -94,6 +122,8 @@ object SearchIndexTokenizer {
     fun createPrimaryIndexesSql(): List<String> = listOf(
         "CREATE INDEX IF NOT EXISTS idx_photo_search_album ON $TABLE_PHOTOS(album_id)",
         "CREATE INDEX IF NOT EXISTS idx_photo_search_taken ON $TABLE_PHOTOS(taken_at_ms DESC)",
+        "CREATE INDEX IF NOT EXISTS idx_photo_search_city ON $TABLE_PHOTOS(resolved_city)",
+        "CREATE INDEX IF NOT EXISTS idx_photo_search_facets ON $TABLE_PHOTOS(has_whisper, has_voice, is_mutual_heart, is_motion)",
     )
 
     fun createFtsTableSql(engine: SearchEngine): String? = when (engine) {
@@ -156,21 +186,57 @@ object SearchIndexTokenizer {
     /**
      * 构造 FTS5/FTS4 关联主表查询 SQL：不对 FTS 虚表起冲突别名，统一以虚表原名引用 `MATCH` 与 `bm25()`。
      */
-    fun buildFtsJoinQuerySql(engine: SearchEngine): String? {
+    fun buildFtsJoinQuerySql(engine: SearchEngine): String? =
+        buildFtsJoinQuerySql(engine, extraWhereClause = "")
+
+    fun buildFtsJoinQuerySql(engine: SearchEngine, extraWhereClause: String): String? {
         val ftsTable = ftsTableName(engine) ?: return null
         val orderClause = if (engine == SearchEngine.FTS5) {
             "bm25($ftsTable), p.taken_at_ms DESC"
         } else {
             "p.taken_at_ms DESC"
         }
+        val extraWhere = if (extraWhereClause.isBlank()) "" else " AND ($extraWhereClause)"
         return """
             SELECT p.photo_id, p.album_id, p.caption, p.location, p.weather_tag, p.whispers_text, p.auto_tags_text, p.date_label
             FROM $ftsTable
             INNER JOIN $TABLE_PHOTOS p ON p.photo_id = $ftsTable.photo_id
-            WHERE $ftsTable MATCH ?
+            WHERE $ftsTable MATCH ?$extraWhere
             ORDER BY $orderClause
             LIMIT ?
         """.trimIndent()
+    }
+
+    /**
+     * F-04 毫秒级离线多维胶囊参数化 WHERE 子句构造（防 SQL 注入）。
+     */
+    fun buildFacetWhereClause(
+        facets: SearchFacetFilter,
+        tableAlias: String = "p",
+    ): Pair<String, List<String>> {
+        if (facets.isEmpty) return "" to emptyList()
+        val prefix = if (tableAlias.isBlank()) "" else "$tableAlias."
+        val clauses = ArrayList<String>(5)
+        val args = ArrayList<String>(2)
+        if (facets.hasWhisper) {
+            clauses.add("${prefix}has_whisper = 1")
+        }
+        if (facets.hasVoice) {
+            clauses.add("${prefix}has_voice = 1")
+        }
+        if (facets.isMutualHeart) {
+            clauses.add("${prefix}is_mutual_heart = 1")
+        }
+        if (facets.isMotion) {
+            clauses.add("${prefix}is_motion = 1")
+        }
+        val cleanCity = facets.normalizedCity
+        if (cleanCity != null) {
+            clauses.add("(${prefix}resolved_city = ? OR ${prefix}location LIKE ? ESCAPE '\\')")
+            args.add(cleanCity)
+            args.add("%${escapeLikeTerm(cleanCity)}%")
+        }
+        return clauses.joinToString(" AND ") to args
     }
 
     /**
@@ -398,16 +464,36 @@ object SearchIndexTokenizer {
         }
     }
 
+    fun buildFacetSemanticText(doc: SearchDocumentInput): String {
+        val parts = ArrayList<String>(4)
+        if (doc.hasWhisper || doc.whispersText.isNotBlank()) {
+            parts.add("悄悄话 whisper 留言")
+        }
+        if (doc.hasVoice) {
+            parts.add("留声 语音 voice")
+        }
+        if (doc.isMutualHeart) {
+            parts.add("双方比心 双人挚爱 比心 mutual")
+        }
+        if (doc.isMotion) {
+            parts.add("实况 live 动图 motion")
+        }
+        return parts.joinToString(" ")
+    }
+
     /**
      * 拼装主表统一小写检索冗余字段，供单字 `LIKE` 兜底、`PLAIN` 降级模式与拼音前缀毫秒级扫描。
      */
     fun buildSearchBlob(doc: SearchDocumentInput): String {
+        val facetText = buildFacetSemanticText(doc)
         val rawParts = listOf(
             doc.caption,
             doc.location,
+            doc.resolvedCity,
             doc.weatherTag,
             doc.whispersText,
             doc.autoTagsText,
+            facetText,
             doc.dateLabel,
         ).mapNotNull { normalizeText(it).takeIf { s -> s.isNotEmpty() } }
         val baseBlob = rawParts.joinToString(" ")

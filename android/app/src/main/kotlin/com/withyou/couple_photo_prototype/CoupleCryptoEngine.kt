@@ -1,5 +1,14 @@
 package com.withyou.couple_photo_prototype
 
+import java.io.BufferedInputStream
+import java.io.BufferedOutputStream
+import java.io.DataInputStream
+import java.io.DataOutputStream
+import java.io.EOFException
+import java.io.File
+import java.io.FileInputStream
+import java.io.FileOutputStream
+import java.io.IOException
 import java.math.BigInteger
 import java.nio.charset.StandardCharsets
 import java.security.MessageDigest
@@ -601,6 +610,361 @@ object CoupleCryptoEngine {
     ): ByteArray {
         val aad = buildChunkAad(blobSha256, chunkIndex, extraAad, isFinal = isFinal, totalChunks = totalChunks)
         return decryptEnvelope(key32, encryptedChunk, aad)
+    }
+
+    data class StreamedFileStats(
+        val plaintextBytes: Long,
+        val encryptedBytes: Long,
+        val chunkCount: Int,
+        val plaintextSha256: String,
+    )
+
+    private const val STREAMED_MAGIC_0: Byte = 'W'.code.toByte()
+    private const val STREAMED_MAGIC_1: Byte = 'Y'.code.toByte()
+    private const val STREAMED_MAGIC_2: Byte = 'S'.code.toByte()
+    private const val STREAMED_MAGIC_3: Byte = 'F'.code.toByte()
+    private const val STREAMED_FORMAT_VERSION: Int = 1
+    const val DEFAULT_STREAM_CHUNK_PLAIN_BYTES: Int = 256 * 1024
+    private const val MIN_STREAM_CHUNK_PLAIN_BYTES: Int = 4 * 1024
+    private const val MAX_STREAM_CHUNK_PLAIN_BYTES: Int = 2 * 1024 * 1024
+    private const val MAX_STREAMED_TOTAL_CHUNKS: Int = 16_384
+
+    fun isStreamedCipherHeader(prefix: ByteArray, length: Int = prefix.size): Boolean {
+        return length >= 5 &&
+            prefix[0] == STREAMED_MAGIC_0 &&
+            prefix[1] == STREAMED_MAGIC_1 &&
+            prefix[2] == STREAMED_MAGIC_2 &&
+            prefix[3] == STREAMED_MAGIC_3 &&
+            (prefix[4].toInt() and 0xFF) == STREAMED_FORMAT_VERSION
+    }
+
+    /**
+     * B-03：原生文件到文件零峰值内存流式分块 AES-256-GCM 加密（`WYSF` v1 格式）。
+     * - 恒定单块缓冲（默认 256 KiB），避免 20~32MB 大原图跨 JNI / 内存产生多份全量拷贝；
+     * - 每块独立 CSPRNG 12B IV + 16B GCM Tag，AAD 强绑定 `blobSha256 + chunkIndex + isFinal + totalChunks`，
+     *   防块重排、跨文件拼接与尾部截断；
+     * - 先写同目录 `.tmp` 并 `fd.sync()`，成功后原子重命名至 `destFile`，任何异常立即清理残留临时文件。
+     */
+    fun encryptFileToStreamedFile(
+        key32: ByteArray,
+        blobSha256: String,
+        sourceFile: File,
+        destFile: File,
+        chunkPlainBytes: Int = DEFAULT_STREAM_CHUNK_PLAIN_BYTES,
+        extraAad: ByteArray? = null,
+    ): StreamedFileStats {
+        require(key32.size == KEY_SIZE_BYTES) { "AES-256 key must be 32 bytes" }
+        require(sourceFile.isFile && sourceFile.canRead()) { "Source file missing or unreadable: ${sourceFile.path}" }
+        val fileLen = sourceFile.length()
+        require(fileLen > 0L) { "Source file must not be empty" }
+        val safeChunkSize = chunkPlainBytes.coerceIn(MIN_STREAM_CHUNK_PLAIN_BYTES, MAX_STREAM_CHUNK_PLAIN_BYTES)
+        val totalChunksLong = (fileLen + safeChunkSize - 1L) / safeChunkSize.toLong()
+        require(totalChunksLong in 1L..MAX_STREAMED_TOTAL_CHUNKS.toLong()) {
+            "Streamed chunk count out of bounds: $totalChunksLong"
+        }
+        val totalChunks = totalChunksLong.toInt()
+        val canonicalBlobSha = deriveLogicalBlobSha256(blobSha256)
+
+        val parent = destFile.parentFile
+        if (parent != null && !parent.exists() && !parent.mkdirs() && !parent.exists()) {
+            throw IOException("Unable to create parent directory for ${destFile.path}")
+        }
+        val tmpFile = File(
+            parent ?: File("."),
+            "${destFile.name}.tmp.${System.nanoTime()}",
+        )
+        val readBuffer = ByteArray(safeChunkSize)
+        val shaDigest = MessageDigest.getInstance("SHA-256")
+        var totalPlainRead = 0L
+        var chunksWritten = 0
+
+        try {
+            FileInputStream(sourceFile).use { fis ->
+                BufferedInputStream(fis, 64 * 1024).use { bis ->
+                    FileOutputStream(tmpFile).use { fos ->
+                        val dos = DataOutputStream(BufferedOutputStream(fos, 64 * 1024))
+                        dos.writeByte(STREAMED_MAGIC_0.toInt())
+                        dos.writeByte(STREAMED_MAGIC_1.toInt())
+                        dos.writeByte(STREAMED_MAGIC_2.toInt())
+                        dos.writeByte(STREAMED_MAGIC_3.toInt())
+                        dos.writeByte(STREAMED_FORMAT_VERSION)
+                        dos.writeInt(totalChunks)
+                        dos.writeInt(safeChunkSize)
+
+                        while (chunksWritten < totalChunks) {
+                            var filled = 0
+                            while (filled < safeChunkSize) {
+                                val n = bis.read(readBuffer, filled, safeChunkSize - filled)
+                                if (n < 0) break
+                                filled += n
+                            }
+                            if (filled <= 0) {
+                                throw IOException("Source file size shrank concurrently during streaming encrypt")
+                            }
+                            shaDigest.update(readBuffer, 0, filled)
+                            totalPlainRead += filled.toLong()
+                            val chunkSlice = if (filled == readBuffer.size) {
+                                readBuffer
+                            } else {
+                                readBuffer.copyOf(filled)
+                            }
+                            val isFinal = (chunksWritten == totalChunks - 1)
+                            val encryptedFrame = try {
+                                encryptChunk(
+                                    key32 = key32,
+                                    blobSha256 = canonicalBlobSha,
+                                    chunkIndex = chunksWritten,
+                                    plaintextChunk = chunkSlice,
+                                    extraAad = extraAad,
+                                    isFinal = isFinal,
+                                    totalChunks = totalChunks,
+                                )
+                            } finally {
+                                if (chunkSlice !== readBuffer) {
+                                    zeroize(chunkSlice)
+                                }
+                            }
+                            dos.writeInt(encryptedFrame.size)
+                            dos.write(encryptedFrame)
+                            chunksWritten += 1
+                        }
+                        if (bis.read() != -1 || chunksWritten != totalChunks || totalPlainRead != fileLen) {
+                            throw IOException("Source file mutated concurrently during streaming encrypt")
+                        }
+                        dos.flush()
+                        runCatching { fos.fd.sync() }
+                    }
+                }
+            }
+            zeroize(readBuffer)
+            if (destFile.exists() && !tmpFile.renameTo(destFile)) {
+                if (!destFile.delete() || !tmpFile.renameTo(destFile)) {
+                    throw IOException("Atomic rename failed for ${destFile.path}")
+                }
+            } else if (!destFile.exists() && !tmpFile.renameTo(destFile)) {
+                throw IOException("Atomic rename failed for ${destFile.path}")
+            }
+            return StreamedFileStats(
+                plaintextBytes = totalPlainRead,
+                encryptedBytes = destFile.length(),
+                chunkCount = chunksWritten,
+                plaintextSha256 = toHex(shaDigest.digest()),
+            )
+        } catch (t: Throwable) {
+            zeroize(readBuffer)
+            runCatching { if (tmpFile.exists()) tmpFile.delete() }
+            throw t
+        }
+    }
+
+    /**
+     * B-03 / R-03：原生文件到文件流式解密（自动兼容 `WYSF` v1 多分块流与 V11.x 单块 AES-256-GCM 信封）：
+     * - 校验全部块 AAD（`chunkIndex`、`isFinal`、`totalChunks`）、无截断、无尾随脏字节、明文上限 [maxPlaintextBytes]；
+     * - 仅在常量栈缓冲（64B）采集明文首部交由 [headerValidator] 做魔数强校验，保持大图流式 O(1) 内存占用；
+     * - 全部校验（AEAD / 长度 / SHA-256 / 魔数）全部通过后才原子替换 [destFile]，任何失败立即清理临时文件并完好保留既有健康目标文件。
+     */
+    fun decryptStreamedOrSingleFileToFile(
+        key32: ByteArray,
+        blobSha256: String,
+        sourceFile: File,
+        destFile: File,
+        expectedPlainSha256: String? = null,
+        extraAad: ByteArray? = null,
+        maxPlaintextBytes: Long = 32L * 1024L * 1024L,
+        headerValidator: ((ByteArray) -> Unit)? = null,
+    ): StreamedFileStats {
+        require(key32.size == KEY_SIZE_BYTES) { "AES-256 key must be 32 bytes" }
+        require(maxPlaintextBytes > 0L) { "maxPlaintextBytes must be positive" }
+        require(sourceFile.isFile && sourceFile.canRead()) { "Encrypted source file missing: ${sourceFile.path}" }
+        val encLen = sourceFile.length()
+        require(encLen >= (1 + GCM_IV_BYTES + GCM_TAG_BYTES).toLong()) { "Encrypted file too short" }
+        val canonicalBlobSha = deriveLogicalBlobSha256(blobSha256)
+        val normalizedExpectedSha = expectedPlainSha256?.trim()?.lowercase(Locale.ROOT)?.takeIf { it.isNotEmpty() }
+
+        val headerProbe = ByteArray(5)
+        val probeRead = FileInputStream(sourceFile).use { it.read(headerProbe) }
+        val isStreamed = isStreamedCipherHeader(headerProbe, probeRead)
+
+        val parent = destFile.parentFile
+        if (parent != null && !parent.exists() && !parent.mkdirs() && !parent.exists()) {
+            throw IOException("Unable to create parent directory for ${destFile.path}")
+        }
+        val tmpFile = File(
+            parent ?: File("."),
+            "${destFile.name}.dec.tmp.${System.nanoTime()}",
+        )
+        val shaDigest = MessageDigest.getInstance("SHA-256")
+        val headerSample = ByteArray(64)
+        var headerSampleLen = 0
+        var totalPlainWritten = 0L
+        var chunkCount = 0
+
+        try {
+            if (isStreamed) {
+                FileInputStream(sourceFile).use { fis ->
+                    val dis = DataInputStream(BufferedInputStream(fis, 64 * 1024))
+                    val m0 = dis.readByte()
+                    val m1 = dis.readByte()
+                    val m2 = dis.readByte()
+                    val m3 = dis.readByte()
+                    val ver = dis.readUnsignedByte()
+                    if (m0 != STREAMED_MAGIC_0 || m1 != STREAMED_MAGIC_1 ||
+                        m2 != STREAMED_MAGIC_2 || m3 != STREAMED_MAGIC_3 ||
+                        ver != STREAMED_FORMAT_VERSION
+                    ) {
+                        throw SecurityException("Malformed WYSF streamed cipher header")
+                    }
+                    val totalChunks = dis.readInt()
+                    val declaredChunkPlainSize = dis.readInt()
+                    if (totalChunks !in 1..MAX_STREAMED_TOTAL_CHUNKS ||
+                        declaredChunkPlainSize !in MIN_STREAM_CHUNK_PLAIN_BYTES..MAX_STREAM_CHUNK_PLAIN_BYTES
+                    ) {
+                        throw SecurityException("Out-of-bounds WYSF streamed header parameters")
+                    }
+                    val maxEncryptedFrameSize = declaredChunkPlainSize + 1 + GCM_IV_BYTES + GCM_TAG_BYTES + 64
+                    FileOutputStream(tmpFile).use { fos ->
+                        BufferedOutputStream(fos, 64 * 1024).use { bos ->
+                            for (idx in 0 until totalChunks) {
+                                val frameLen = try {
+                                    dis.readInt()
+                                } catch (eof: EOFException) {
+                                    throw SecurityException("Truncated WYSF stream before chunk $idx/$totalChunks", eof)
+                                }
+                                if (frameLen < (1 + GCM_IV_BYTES + GCM_TAG_BYTES) || frameLen > maxEncryptedFrameSize) {
+                                    throw SecurityException("Invalid WYSF frame length $frameLen at chunk $idx")
+                                }
+                                val encFrame = ByteArray(frameLen)
+                                try {
+                                    dis.readFully(encFrame)
+                                } catch (eof: EOFException) {
+                                    throw SecurityException("Truncated WYSF frame body at chunk $idx", eof)
+                                }
+                                val isFinal = (idx == totalChunks - 1)
+                                val plainChunk = decryptChunk(
+                                    key32 = key32,
+                                    blobSha256 = canonicalBlobSha,
+                                    chunkIndex = idx,
+                                    encryptedChunk = encFrame,
+                                    extraAad = extraAad,
+                                    isFinal = isFinal,
+                                    totalChunks = totalChunks,
+                                )
+                                try {
+                                    val nextTotal = totalPlainWritten + plainChunk.size.toLong()
+                                    if (nextTotal > maxPlaintextBytes) {
+                                        throw IllegalArgumentException(
+                                            "Decrypted sync blob exceeds $maxPlaintextBytes bytes",
+                                        )
+                                    }
+                                    if (headerSampleLen < headerSample.size && plainChunk.isNotEmpty()) {
+                                        val copyCount = minOf(headerSample.size - headerSampleLen, plainChunk.size)
+                                        System.arraycopy(plainChunk, 0, headerSample, headerSampleLen, copyCount)
+                                        headerSampleLen += copyCount
+                                    }
+                                    shaDigest.update(plainChunk)
+                                    bos.write(plainChunk)
+                                    totalPlainWritten = nextTotal
+                                    chunkCount += 1
+                                } finally {
+                                    zeroize(plainChunk)
+                                }
+                            }
+                            if (dis.read() != -1) {
+                                throw SecurityException("Unexpected trailing bytes after final WYSF chunk")
+                            }
+                            bos.flush()
+                            runCatching { fos.fd.sync() }
+                        }
+                    }
+                }
+            } else {
+                if (encLen > maxPlaintextBytes + 4096L) {
+                    throw IllegalArgumentException("Encrypted single-envelope blob exceeds $maxPlaintextBytes bytes limit")
+                }
+                val encBytes = sourceFile.readBytes()
+                val plainBytes = decryptChunk(
+                    key32 = key32,
+                    blobSha256 = canonicalBlobSha,
+                    chunkIndex = 0,
+                    encryptedChunk = encBytes,
+                    extraAad = extraAad,
+                )
+                try {
+                    if (plainBytes.size.toLong() > maxPlaintextBytes) {
+                        throw IllegalArgumentException("Decrypted sync blob exceeds $maxPlaintextBytes bytes")
+                    }
+                    if (plainBytes.isNotEmpty()) {
+                        headerSampleLen = minOf(headerSample.size, plainBytes.size)
+                        System.arraycopy(plainBytes, 0, headerSample, 0, headerSampleLen)
+                    }
+                    shaDigest.update(plainBytes)
+                    FileOutputStream(tmpFile).use { fos ->
+                        fos.write(plainBytes)
+                        fos.flush()
+                        runCatching { fos.fd.sync() }
+                    }
+                    totalPlainWritten = plainBytes.size.toLong()
+                    chunkCount = 1
+                } finally {
+                    zeroize(plainBytes)
+                }
+            }
+
+            if (totalPlainWritten <= 0L) {
+                throw SecurityException("Decrypted media payload is empty")
+            }
+            val actualSha = toHex(shaDigest.digest())
+            if (normalizedExpectedSha != null && !constantTimeEqualsHex(actualSha, normalizedExpectedSha)) {
+                throw SecurityException("Decrypted file SHA-256 mismatch")
+            }
+            if (headerValidator != null) {
+                val sampleCopy = headerSample.copyOf(headerSampleLen)
+                try {
+                    headerValidator.invoke(sampleCopy)
+                } finally {
+                    zeroize(sampleCopy)
+                }
+            }
+            // 安全原子发布：优先同目录 rename(2)；在 Windows/不支持覆盖 rename 的文件系统上先备份旧健康文件再切换，失败自动回滚。
+            if (!tmpFile.renameTo(destFile)) {
+                if (destFile.exists()) {
+                    val prevBackup = File(
+                        parent ?: File("."),
+                        "${destFile.name}.prev.tmp.${System.nanoTime()}",
+                    )
+                    if (!destFile.renameTo(prevBackup)) {
+                        throw IOException("Failed to stage existing destination before replace: ${destFile.path}")
+                    }
+                    if (!tmpFile.renameTo(destFile)) {
+                        runCatching { prevBackup.renameTo(destFile) }
+                        throw IOException("Atomic rename failed for ${destFile.path}")
+                    }
+                    runCatching { prevBackup.delete() }
+                } else {
+                    throw IOException("Atomic rename failed for ${destFile.path}")
+                }
+            }
+            return StreamedFileStats(
+                plaintextBytes = totalPlainWritten,
+                encryptedBytes = encLen,
+                chunkCount = chunkCount,
+                plaintextSha256 = actualSha,
+            )
+        } catch (t: Throwable) {
+            runCatching { if (tmpFile.exists()) tmpFile.delete() }
+            throw t
+        } finally {
+            zeroize(headerSample)
+        }
+    }
+
+    private fun constantTimeEqualsHex(a: String, b: String): Boolean {
+        if (a.length != b.length) return false
+        var diff = 0
+        for (i in a.indices) {
+            diff = diff or (a[i].code xor b[i].code)
+        }
+        return diff == 0
     }
 
     /**

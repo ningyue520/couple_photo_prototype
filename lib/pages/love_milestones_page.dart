@@ -21,6 +21,7 @@ import '../theme/gallery_theme_pack.dart';
 import '../theme/theme_typography.dart';
 import '../utils/image_providers.dart';
 import '../widgets/app_responsive_stage.dart';
+import '../widgets/couple_anniversary_sheet.dart';
 import '../widgets/gallery_back_button.dart';
 import '../widgets/gallery_modal_sheet.dart';
 import '../widgets/gallery_page_route.dart';
@@ -39,6 +40,7 @@ Future<void> openLoveMilestonesPage(
   RitualsStore? ritualsStore,
   MediaImportService? mediaService,
   CoupleSpaceStore? coupleSpaceStore,
+  VoidCallback? onOpenAnniversaries,
 }) {
   return Navigator.of(context).push<void>(
     GalleryPageRoute<void>(
@@ -48,6 +50,7 @@ Future<void> openLoveMilestonesPage(
         ritualsStore: ritualsStore,
         mediaService: mediaService,
         coupleSpaceStore: coupleSpaceStore,
+        onOpenAnniversaries: onOpenAnniversaries,
       ),
     ),
   );
@@ -67,6 +70,7 @@ class LoveMilestonesPage extends StatefulWidget {
     this.ritualsStore,
     this.mediaService,
     this.coupleSpaceStore,
+    this.onOpenAnniversaries,
   });
 
   final AlbumLibraryStore libraryStore;
@@ -74,6 +78,7 @@ class LoveMilestonesPage extends StatefulWidget {
   final RitualsStore? ritualsStore;
   final MediaImportService? mediaService;
   final CoupleSpaceStore? coupleSpaceStore;
+  final VoidCallback? onOpenAnniversaries;
 
   @override
   State<LoveMilestonesPage> createState() => _LoveMilestonesPageState();
@@ -766,7 +771,62 @@ class _LoveMilestonesPageState extends State<LoveMilestonesPage> {
                 ),
               ),
             ),
-            const SizedBox(width: 8),
+            const SizedBox(width: 6),
+            Semantics(
+              button: true,
+              excludeSemantics: true,
+              label: '管理纪念日',
+              child: Tooltip(
+                message: '管理纪念日',
+                child: SpringPressable(
+                  key: const Key('milestones_manage_anniversaries_btn'),
+                  onTap: () {
+                    V3HapticsBridge.trigger('light_tap');
+                    if (widget.onOpenAnniversaries != null) {
+                      widget.onOpenAnniversaries!();
+                    } else {
+                      unawaited(
+                        showCoupleAnniversarySheet(
+                          context,
+                          libraryStore: widget.libraryStore,
+                          theme: theme,
+                          ritualsStore: widget.ritualsStore,
+                          onOpenMilestones: () {},
+                        ),
+                      );
+                    }
+                  },
+                  borderRadius: 999,
+                  rippleColor: theme.accent,
+                  child: ConstrainedBox(
+                    constraints: const BoxConstraints(
+                      minWidth: 44,
+                      minHeight: 44,
+                    ),
+                    child: Center(
+                      child: Container(
+                        width: 36,
+                        height: 36,
+                        decoration: BoxDecoration(
+                          shape: BoxShape.circle,
+                          color: theme.cardSurfaceBg,
+                          border: Border.all(
+                            color: theme.cardBorderColor,
+                            width: theme.cardBorderWidth,
+                          ),
+                        ),
+                        child: Icon(
+                          Icons.cake_outlined,
+                          size: 16,
+                          color: theme.accent,
+                        ),
+                      ),
+                    ),
+                  ),
+                ),
+              ),
+            ),
+            const SizedBox(width: 6),
             ConstrainedBox(
               constraints: BoxConstraints(maxWidth: isCompact ? 132 : 168),
               child: Semantics(

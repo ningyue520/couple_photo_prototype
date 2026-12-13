@@ -19,6 +19,7 @@ import '../services/voice_note_service.dart';
 import '../theme/app_motion.dart';
 import '../theme/app_theme.dart';
 import '../theme/theme_typography.dart';
+import '../utils/ambient_repeat_guard.dart';
 import '../utils/couple_label_parser.dart';
 import '../utils/image_providers.dart';
 import 'glass_toast.dart';
@@ -457,6 +458,8 @@ class _WaxEnvelopeRevealOverlayState extends State<_WaxEnvelopeRevealOverlay>
   Timer? _flapHapticTimer;
 
   late final List<WaxBurstParticle> _particles;
+  late final AmbientRepeatGuard _ambientGuard;
+  bool _ambientAllowed = false;
 
   @override
   void initState() {
@@ -468,6 +471,14 @@ class _WaxEnvelopeRevealOverlayState extends State<_WaxEnvelopeRevealOverlay>
     _ambientCtrl = AnimationController(
       vsync: this,
       duration: const Duration(milliseconds: 3400),
+    );
+    _ambientGuard = AmbientRepeatGuard(
+      idleTimeout: const Duration(seconds: 5),
+      onPlaybackAllowedChanged: (allowed) {
+        if (!mounted || _ambientAllowed == allowed) return;
+        _ambientAllowed = allowed;
+        _syncAmbient();
+      },
     );
     _stageAnimation = Listenable.merge(<Listenable>[
       _revealCtrl,
@@ -521,16 +532,25 @@ class _WaxEnvelopeRevealOverlayState extends State<_WaxEnvelopeRevealOverlay>
   @override
   void didChangeDependencies() {
     super.didChangeDependencies();
+    _ambientGuard.updateFromContext(context, externalEnabled: !_startedReveal);
+    _syncAmbient();
+  }
+
+  void _syncAmbient() {
+    if (!mounted) return;
     final reduceMotion = AppMotion.reduceMotionOf(context);
-    if (!reduceMotion && !_startedReveal && !_ambientCtrl.isAnimating) {
-      _ambientCtrl.repeat();
-    } else if (reduceMotion && _ambientCtrl.isAnimating) {
+    if (!reduceMotion && !_startedReveal && _ambientAllowed) {
+      if (!_ambientCtrl.isAnimating) {
+        _ambientCtrl.repeat();
+      }
+    } else if (_ambientCtrl.isAnimating) {
       _ambientCtrl.stop();
     }
   }
 
   @override
   void dispose() {
+    _ambientGuard.dispose();
     unawaited(VoiceNoteService.instance.stopPlayback());
     _crackHapticTimer?.cancel();
     _flapHapticTimer?.cancel();
@@ -583,6 +603,7 @@ class _WaxEnvelopeRevealOverlayState extends State<_WaxEnvelopeRevealOverlay>
     if (_startedReveal) return;
     final reduceMotion = AppMotion.reduceMotionOf(context);
     setState(() => _startedReveal = true);
+    _ambientGuard.setExternalEnabled(false);
     _ambientCtrl.stop();
     // 破蜡一经触发立即持久化，杜绝动效未满 2150ms 时按返回键漏调 onOpened
     _notifyOpenedOnce();

@@ -39,6 +39,7 @@ class FloatingCrystalPostcard extends StatefulWidget {
     required this.onSubmit,
     required this.onFlipBack,
     required this.onExportPostcard,
+    this.onOpenExchangeHistory,
     this.onDarkroomInfoTap,
     this.voiceNote,
     this.voiceTargetKey,
@@ -70,6 +71,7 @@ class FloatingCrystalPostcard extends StatefulWidget {
   final VoidCallback onSubmit;
   final VoidCallback onFlipBack;
   final VoidCallback onExportPostcard;
+  final VoidCallback? onOpenExchangeHistory;
   final VoidCallback? onDarkroomInfoTap;
   final VoiceNoteAttachment? voiceNote;
   final String? voiceTargetKey;
@@ -758,6 +760,13 @@ class _FloatingCrystalPostcardState extends State<FloatingCrystalPostcard>
                                     ),
                                     const SizedBox(width: 2),
                                   ],
+                                  if (widget.onOpenExchangeHistory != null)
+                                    IconButton(
+                                      key: const Key('postcard_open_exchange_history'),
+                                      tooltip: '历史交换日记与留声',
+                                      onPressed: widget.onOpenExchangeHistory,
+                                      icon: const Icon(Icons.history_rounded),
+                                    ),
                                   Semantics(
                                     button: true,
                                     excludeSemantics: true,

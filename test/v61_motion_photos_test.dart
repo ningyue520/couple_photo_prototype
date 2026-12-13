@@ -1501,7 +1501,7 @@ void main() {
       );
 
       // 3. 点击底部翻面进入 3D 背面 -> 立即停播并释放纹理 202
-      await tester.tap(find.textContaining('上滑翻面'));
+      await tester.tap(find.bySemanticsLabel('上滑翻面查看悄悄话'));
       await tester.pump();
       await tester.pump(const Duration(milliseconds: 300));
       expect(find.byType(Texture), findsNothing);

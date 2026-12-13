@@ -207,6 +207,80 @@ object QrScannerSpec {
         return false
     }
 
+    /**
+     * SAF 相册/文档选图 `content://`（及极少数 `file://`）URI 安全校验：
+     * - 允许系统文件选择器（如 `ExternalStorageProvider` / `MediaDocumentsProvider`）对合法单重 URL 编码的 `/`（`%2F`）与 `:`（`%3A`）；
+     * - 严禁本应用自身包名 `authority` 访问私有沙箱，严禁空 URI/控制字符/反斜杠/路径穿越 `..`、任何暗室密文关键字与 >=5 重深度嵌套编码绕过。
+     */
+    fun isForbiddenPickedContentUri(
+        rawUri: String?,
+        appPackageName: String = "com.withyou.couple_photo_prototype",
+    ): Boolean {
+        if (rawUri.isNullOrBlank()) return true
+        for (ch in rawUri) {
+            if (ch.code < 0x20 || ch.code == 0x7F) return true
+        }
+        val trimmed = rawUri.trim()
+        val rawLower = trimmed.lowercase(Locale.US)
+        if (rawLower.contains('\\') || rawLower.contains("%00") || rawLower.contains("%2500")) {
+            return true
+        }
+        if (rawLower.startsWith("file://")) {
+            val filePath = trimmed.substring("file://".length)
+            return isForbiddenImagePath(filePath)
+        }
+        if (!rawLower.startsWith("content://")) {
+            return true
+        }
+        val afterScheme = trimmed.substring("content://".length)
+        val authEnd = afterScheme.indexOfAny(charArrayOf('/', '?', '#')).let { idx ->
+            if (idx >= 0) idx else afterScheme.length
+        }
+        val authority = afterScheme.substring(0, authEnd).trim().lowercase(Locale.US)
+        val normalizedPkg = appPackageName.trim().lowercase(Locale.US)
+        if (authority.isEmpty() || (normalizedPkg.isNotEmpty() && authority.contains(normalizedPkg))) {
+            return true
+        }
+
+        var candidate = trimmed
+        for (round in 0..4) {
+            for (ch in candidate) {
+                if (ch.code < 0x20 || ch.code == 0x7F) return true
+            }
+            val normalized = candidate.trim().replace('\\', '/').lowercase(Locale.US)
+            if (normalized.isEmpty()) return true
+            if (normalized.split('/', ':', '?', '#').any { it == ".." } ||
+                normalized.contains("/data/data/") ||
+                normalized.contains("/data/user/") ||
+                normalized.contains("/android/data/") ||
+                normalized.contains("/android/obb/") ||
+                normalized.endsWith("/vault") ||
+                normalized == "vault" ||
+                normalized.endsWith(".wyv") ||
+                normalized.contains(".wyv/") ||
+                normalized.contains(".wyv.") ||
+                FORBIDDEN_IMAGE_PATH_FRAGMENTS.any { normalized.contains(it) }
+            ) {
+                return true
+            }
+            if (round == 4) {
+                if (normalized.contains("%2e") ||
+                    normalized.contains("%2f") ||
+                    normalized.contains("%5c") ||
+                    normalized.contains("%00") ||
+                    normalized.contains("%25")
+                ) {
+                    return true
+                }
+                break
+            }
+            val decoded = decodePercentOnce(candidate)
+            if (decoded == candidate) break
+            candidate = decoded
+        }
+        return false
+    }
+
     private fun decodePercentOnce(raw: String): String {
         if (!raw.contains('%')) return raw
         val sb = StringBuilder(raw.length)
@@ -763,7 +837,7 @@ class QrScannerController(
         }
         val uri = data.data!!
         val rawUriStr = uri.toString()
-        if (QrScannerSpec.isForbiddenImagePath(rawUriStr)) {
+        if (QrScannerSpec.isForbiddenPickedContentUri(rawUriStr, activity.packageName)) {
             safeReply(
                 pending,
                 mapOf(
@@ -774,6 +848,24 @@ class QrScannerController(
                 ),
             )
             return true
+        }
+        if (uri.scheme.equals("file", ignoreCase = true)) {
+            val pickedFile = uri.path?.let { File(it) }?.let { runCatching { it.canonicalFile }.getOrNull() }
+            if (pickedFile == null ||
+                QrScannerSpec.isForbiddenImagePath(pickedFile.path) ||
+                !isAllowedPublicImageFile(activity.applicationContext, pickedFile)
+            ) {
+                safeReply(
+                    pending,
+                    mapOf(
+                        "ok" to false,
+                        "cancelled" to false,
+                        "text" to null,
+                        "error" to "forbidden_path",
+                    ),
+                )
+                return true
+            }
         }
         val appContext = activity.applicationContext
         executeIoSafely(

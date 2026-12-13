@@ -9,6 +9,7 @@ import '../theme/app_theme.dart';
 import '../theme/theme_typography.dart';
 import 'glass_toast.dart';
 import 'optical_surface_card.dart';
+import 'top_dynamic_status_slot.dart';
 
 /// V10.0 极净顶部后台导入呼吸进度胶囊：
 /// - 挂载于首页壳层或相册页顶部安全区下方，后台静默导入时柔和浮现；
@@ -21,12 +22,14 @@ class FloatingImportProgressPill extends StatefulWidget {
     this.coordinator,
     this.topPadding,
     this.onTap,
+    this.coordinateWithTopSlot = true,
   });
 
   final AdaptivePhotoTheme theme;
   final BackgroundImportCoordinator? coordinator;
   final double? topPadding;
   final VoidCallback? onTap;
+  final bool coordinateWithTopSlot;
 
   @override
   State<FloatingImportProgressPill> createState() =>
@@ -110,8 +113,14 @@ class _FloatingImportProgressPillState extends State<FloatingImportProgressPill>
         return ValueListenableBuilder<BackgroundImportState>(
           valueListenable: _coordinator.stateListenable,
           builder: (context, state, _) {
+            final bool visibleInSlot = widget.coordinateWithTopSlot
+                ? TopDynamicStatusCoordinator.canShowImportProgress(
+                    toastVisible: toastVisible,
+                    importVisible: state.isVisible,
+                  )
+                : state.isVisible;
             return IgnorePointer(
-              ignoring: !state.isVisible,
+              ignoring: !visibleInSlot,
               child: Padding(
                 padding: EdgeInsets.fromLTRB(16, resolvedTop, 16, 0),
                 child: Align(
@@ -122,7 +131,7 @@ class _FloatingImportProgressPillState extends State<FloatingImportProgressPill>
                         : const Duration(milliseconds: 220),
                     switchInCurve: AppMotion.switchCurve,
                     switchOutCurve: Curves.easeInCubic,
-                    child: state.isVisible
+                    child: visibleInSlot
                         ? _buildPill(context, state, reduceMotion)
                         : const SizedBox.shrink(
                             key: ValueKey<String>(

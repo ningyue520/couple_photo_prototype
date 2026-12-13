@@ -920,7 +920,7 @@ void main() {
       );
       expect(bucketRect.height, closeTo(footprintRect.height, 0.5));
 
-      // 2) 840×600 平板横屏：右侧 4 枚指标自动转 2×2 防挤断
+      // 2) 840×600 平板横屏：消除顶部重复 4 格指标，纪念日融于主卡、计数直接做进功能卡右上角徽标
       _setViewport(tester, const Size(840, 600));
       await tester.pumpWidget(
         MaterialApp(
@@ -943,9 +943,15 @@ void main() {
       );
       await _pumpFrames(tester, 250);
       expect(
-        find.byKey(const Key('moments_tablet_metrics_2x2')),
+        find.byKey(const Key('moments_tablet_countdown_card')),
         findsOneWidget,
       );
+      expect(
+        find.byKey(const Key('moments_tablet_metrics_2x2')),
+        findsNothing,
+      );
+      expect(find.text('0/100'), findsOneWidget);
+      expect(find.text('1 城'), findsOneWidget);
 
       // 3) 平板横屏折叠月历后：左栏下方自动呈现轻精选卡防 550dp 空洞
       await tester.tap(find.byKey(const Key('moments_calendar_drawer_handle')));

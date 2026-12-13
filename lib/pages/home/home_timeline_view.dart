@@ -5,6 +5,7 @@ import 'package:flutter/foundation.dart';
 import 'package:flutter/physics.dart';
 import 'package:material_ui/material_ui.dart';
 
+import '../../models/album_model.dart';
 import '../../services/album_library_store.dart';
 import '../../services/haptics_service.dart';
 import '../../services/memory_interaction_store.dart';
@@ -14,6 +15,7 @@ import '../../theme/app_theme.dart';
 import '../../theme/app_window_spec.dart';
 import '../../theme/theme_typography.dart';
 import '../../utils/image_providers.dart';
+import '../../utils/timeline_virtual_index.dart';
 import '../../widgets/app_responsive_stage.dart';
 import '../../widgets/detent_pinch_zoom_stage.dart';
 import '../../widgets/gallery_modal_sheet.dart';
@@ -181,6 +183,7 @@ class HomeTimelineView extends StatefulWidget {
     this.initialZoomLevel = TimelineZoomLevel.day,
     this.onZoomLevelChanged,
     this.pinchSoundEnabled = true,
+    this.isCouplePaired = false,
     this.onSetSelectEntry,
     this.onPinchHapticCue,
   });
@@ -223,6 +226,7 @@ class HomeTimelineView extends StatefulWidget {
   final TimelineZoomLevel initialZoomLevel;
   final ValueChanged<TimelineZoomLevel>? onZoomLevelChanged;
   final bool pinchSoundEnabled;
+  final bool isCouplePaired;
   final void Function(String compositeKey, bool targetSelected)? onSetSelectEntry;
   final ValueChanged<HapticCue>? onPinchHapticCue;
 
@@ -256,6 +260,11 @@ class _HomeTimelineViewState extends State<HomeTimelineView> {
   int _programmaticAnimToken = 0;
   double _lastVerticalPixels = 0.0;
   int _lastScrollUpdateMs = 0;
+  final ValueNotifier<bool> _scrubMicroTierNotifier = ValueNotifier<bool>(false);
+  Timer? _scrubRecoverTimer;
+  Timer? _scrubPrebuildTimer;
+  final Set<String> _scrubPrebuildQueuedShas = <String>{};
+  final List<PhotoItem> _scrubPrebuildCandidates = <PhotoItem>[];
 
   // 按筛选栏目分别缓存日期分组、索引表与按月/按年聚合结果，确保切换零卡顿。
   final Map<TimelineFilter, _MemoizedTimelinePage> _pageCache =
@@ -311,6 +320,31 @@ class _HomeTimelineViewState extends State<HomeTimelineView> {
     _filterPageCtrl = PageController(initialPage: initialIdx);
     _filterPageValue = ValueNotifier<double>(initialIdx.toDouble());
     _filterPageCtrl.addListener(_onFilterPageScroll);
+    PhotoWarmupService.scrollVelocityTierListenable.addListener(
+      _onTimelineScrollVelocityChanged,
+    );
+  }
+
+  void _onTimelineScrollVelocityChanged() {
+    if (!mounted) return;
+    final tier = PhotoWarmupService.scrollVelocityTierListenable.value;
+    if (tier == ScrollVelocityTier.fastFling) {
+      _scrubRecoverTimer?.cancel();
+      _scrubRecoverTimer = null;
+      if (!_scrubMicroTierNotifier.value) {
+        _scrubMicroTierNotifier.value = true;
+      }
+    } else if (_scrubMicroTierNotifier.value) {
+      _scrubRecoverTimer?.cancel();
+      _scrubRecoverTimer = Timer(const Duration(milliseconds: 120), () {
+        _scrubRecoverTimer = null;
+        if (mounted &&
+            PhotoWarmupService.currentScrollVelocityTier !=
+                ScrollVelocityTier.fastFling) {
+          _scrubMicroTierNotifier.value = false;
+        }
+      });
+    }
   }
 
   @override
@@ -363,8 +397,53 @@ class _HomeTimelineViewState extends State<HomeTimelineView> {
     }
   }
 
+  void _enqueueScrubPrebuildIfEligible(PhotoItem photo) {
+    if (!photo.isLocalFile) return;
+    final sha = photo.sha256?.trim().toLowerCase() ?? '';
+    if (sha.isEmpty || _scrubPrebuildQueuedShas.contains(sha)) return;
+    if (PhotoImageProviders.cachedDiskThumbnailPath(
+          sha,
+          tier: PhotoDecodeTier.scrubMicro,
+        ) !=
+        null) {
+      _scrubPrebuildQueuedShas.add(sha);
+      return;
+    }
+    _scrubPrebuildQueuedShas.add(sha);
+    if (_scrubPrebuildQueuedShas.length > 4096) {
+      _scrubPrebuildQueuedShas.clear();
+      _scrubPrebuildQueuedShas.add(sha);
+    }
+    _scrubPrebuildCandidates.add(photo);
+    if (_scrubPrebuildTimer == null &&
+        PhotoWarmupService.currentScrollVelocityTier !=
+            ScrollVelocityTier.fastFling) {
+      _scrubPrebuildTimer = Timer(const Duration(milliseconds: 160), () {
+        _scrubPrebuildTimer = null;
+        if (!mounted || _scrubPrebuildCandidates.isEmpty) return;
+        final batch = List<PhotoItem>.of(_scrubPrebuildCandidates);
+        _scrubPrebuildCandidates.clear();
+        unawaited(
+          PhotoWarmupService.prebuildScrubMicroThumbs(
+            batch,
+            maxBatch: 8,
+          ),
+        );
+      });
+    }
+  }
+
   @override
   void dispose() {
+    _scrubRecoverTimer?.cancel();
+    _scrubRecoverTimer = null;
+    _scrubPrebuildTimer?.cancel();
+    _scrubPrebuildTimer = null;
+    _scrubPrebuildCandidates.clear();
+    PhotoWarmupService.scrollVelocityTierListenable.removeListener(
+      _onTimelineScrollVelocityChanged,
+    );
+    _scrubMicroTierNotifier.dispose();
     PhotoWarmupService.reportScrollVelocity(0.0);
     _filterPageCtrl
       ..removeListener(_onFilterPageScroll)
@@ -547,7 +626,7 @@ class _HomeTimelineViewState extends State<HomeTimelineView> {
           : _dayDetentTier == 2;
       final double gridHPad = isPhone ? 16.0 : spec.horizontalPadding;
       final double gridSpacing = isDenseDetent ? 5.0 : (isPhone ? 8.0 : 9.0);
-      final stops = _scrubberStopsFor(
+      final index = _sectionIndexFor(
         memo,
         screenWidth: math.max(240.0, screenWidth - spec.navRailWidth),
         gridColumns: effectiveCols,
@@ -557,16 +636,10 @@ class _HomeTimelineViewState extends State<HomeTimelineView> {
         gridSpacing: gridSpacing,
         textScale: textScale,
       );
-      TimelineScrubberStop? match;
-      for (final s in stops) {
-        if (s.monthKey == monthKey) {
-          match = s;
-          break;
-        }
-      }
-      if (match == null) return;
+      final double? directOffset = index.offsetForMonthKey(monthKey);
+      if (directOffset == null) return;
       final maxExtent = ctrl.position.maxScrollExtent;
-      final target = match.estimatedOffset.clamp(0.0, maxExtent);
+      final target = directOffset.clamp(0.0, maxExtent);
       if (AppMotion.reduceMotionOf(context)) {
         ctrl.jumpTo(target);
       } else {
@@ -854,7 +927,7 @@ class _HomeTimelineViewState extends State<HomeTimelineView> {
     return _cachedYears;
   }
 
-  List<TimelineScrubberStop> _scrubberStopsFor(
+  TimelineSectionOffsetIndex _sectionIndexFor(
     _MemoizedTimelinePage memo, {
     required double screenWidth,
     required int gridColumns,
@@ -868,9 +941,9 @@ class _HomeTimelineViewState extends State<HomeTimelineView> {
         '${screenWidth.round()}_${gridColumns}_${coarseDetent}_${denseDetent}_'
         '${horizontalPadding.round()}_${gridSpacing.round()}_'
         '${textScale.clamp(1.0, 2.0).toStringAsFixed(2)}';
-    final cached = memo.stopsCache[cacheKey];
+    final cached = memo.sectionIndexCache[cacheKey];
     if (cached != null) return cached;
-    final built = _buildScrubberStops(
+    final built = _buildSectionOffsetIndex(
       memo.groups,
       screenWidth: screenWidth,
       gridColumns: gridColumns,
@@ -880,11 +953,11 @@ class _HomeTimelineViewState extends State<HomeTimelineView> {
       gridSpacing: gridSpacing,
       textScale: textScale,
     );
-    memo.stopsCache[cacheKey] = built;
+    memo.sectionIndexCache[cacheKey] = built;
     return built;
   }
 
-  List<TimelineScrubberStop> _buildScrubberStops(
+  TimelineSectionOffsetIndex _buildSectionOffsetIndex(
     List<({String dateLabel, List<LibraryPhotoEntry> entries})> groups, {
     required double screenWidth,
     required int gridColumns,
@@ -894,7 +967,15 @@ class _HomeTimelineViewState extends State<HomeTimelineView> {
     double? gridSpacing,
     double textScale = 1.0,
   }) {
-    if (groups.isEmpty) return const <TimelineScrubberStop>[];
+    if (groups.isEmpty) {
+      return TimelineSectionOffsetIndex(
+        sections: const <TimelineSectionSpec>[],
+        columns: gridColumns,
+        itemHeight: 120.0,
+        headerHeight: 42.0,
+        spacing: 8.0,
+      );
+    }
     final double spacing = gridSpacing ?? (denseDetent ? 5.0 : 8.0);
     final double aspect = coarseDetent ? 0.84 : 1.0;
     final double gridW = math.max(
@@ -905,42 +986,33 @@ class _HomeTimelineViewState extends State<HomeTimelineView> {
     final double itemH = itemW / aspect;
     final double headerH = 42.0 + (textScale.clamp(1.0, 1.8) - 1.0) * 14.0;
 
-    final rawStops = <({String key, String label, double offset})>[];
-    final seenMonths = <String>{};
-    double cursor = 0.0;
-
-    for (final group in groups) {
-      if (group.entries.isNotEmpty) {
-        final ym = TimelinePeriodAggregator.resolveYearMonth(
-          group.entries.first,
+    final specs = List<TimelineSectionSpec>.generate(groups.length, (i) {
+      final group = groups[i];
+      if (group.entries.isEmpty) {
+        return const TimelineSectionSpec(
+          monthKey: '',
+          displayMonthLabel: '',
+          itemCount: 0,
         );
-        final monthKey = TimelinePeriodAggregator.monthKeyOf(ym.year, ym.month);
-        if (seenMonths.add(monthKey)) {
-          rawStops.add((
-            key: monthKey,
-            label: TimelinePeriodAggregator.displayMonthOf(ym.year, ym.month),
-            offset: cursor,
-          ));
-        }
       }
-      final rows = (group.entries.length + gridColumns - 1) ~/ gridColumns;
-      cursor += headerH + rows * itemH + math.max(0, rows - 1) * spacing;
-    }
-
-    if (rawStops.isEmpty) return const <TimelineScrubberStop>[];
-    final double totalEst = math.max(1.0, cursor);
-    return List<TimelineScrubberStop>.generate(rawStops.length, (i) {
-      final item = rawStops[i];
-      final double frac = rawStops.length == 1
-          ? 0.0
-          : (item.offset / totalEst).clamp(0.0, 1.0);
-      return TimelineScrubberStop(
-        monthKey: item.key,
-        displayLabel: item.label,
-        estimatedOffset: item.offset,
-        fraction: frac,
+      final ym = TimelinePeriodAggregator.resolveYearMonth(group.entries.first);
+      return TimelineSectionSpec(
+        monthKey: TimelinePeriodAggregator.monthKeyOf(ym.year, ym.month),
+        displayMonthLabel: TimelinePeriodAggregator.displayMonthOf(
+          ym.year,
+          ym.month,
+        ),
+        itemCount: group.entries.length,
       );
     }, growable: false);
+
+    return TimelineSectionOffsetIndex(
+      sections: specs.where((s) => s.monthKey.isNotEmpty).toList(growable: false),
+      columns: gridColumns,
+      itemHeight: itemH,
+      headerHeight: headerH,
+      spacing: spacing,
+    );
   }
 
   bool _handleVerticalScrollNotification(
@@ -1563,6 +1635,9 @@ class _HomeTimelineViewState extends State<HomeTimelineView> {
               ? '还没有收入照片'
               : '暂无符合「${pageFilter.label}」的照片',
           subtitle: subtitle,
+          privacyBadgeLabel: widget.isCouplePaired
+              ? '双人端到端加密 · 仅你们可见'
+              : '仅存本机 · 离线守护',
           actionLabel: pageFilter == TimelineFilter.all ? '导入第一张照片' : '查看全部照片',
           onAction: widget.onEmptyActionTap,
         ),
@@ -1611,8 +1686,8 @@ class _HomeTimelineViewState extends State<HomeTimelineView> {
         !isSelecting &&
         pageFilter == widget.timelineFilter &&
         entries.length >= TimelineFastScrubber.minPhotoThreshold;
-    final stops = scrubberEnabled
-        ? _scrubberStopsFor(
+    final TimelineSectionOffsetIndex? sectionIndex = scrubberEnabled
+        ? _sectionIndexFor(
             memo,
             screenWidth: contentWidth,
             gridColumns: gridColumns,
@@ -1622,7 +1697,9 @@ class _HomeTimelineViewState extends State<HomeTimelineView> {
             gridSpacing: gridSpacing,
             textScale: textScale,
           )
-        : const <TimelineScrubberStop>[];
+        : null;
+    final stops = sectionIndex?.buildScrubberStops() ??
+        const <TimelineScrubberStop>[];
 
     final ScrollPhysics dayListPhysics = LockableBouncingScrollPhysics(
       lockedListenable: scrollLockListenable,
@@ -1673,8 +1750,10 @@ class _HomeTimelineViewState extends State<HomeTimelineView> {
                       final cKey = widget.compositeKeyFor(entry);
                       final fullIdx = indexMap[cKey] ?? 0;
                       final selected = selectedCompositeKeys.contains(cKey);
-                      // V10.0 共享标准网格离散解码桶：传入真实列数防止平板 6/8 列高密度网格爆内存
-                      final provider = PhotoImageProviders.sharedGridTile(
+                      _enqueueScrubPrebuildIfEligible(entry.photo);
+                      // V10.0 共享标准网格离散解码桶：传入真实列数防止平板 6/8 列高密度网格爆内存；
+                      // V12.0 M2 (`P-04`)：高速甩滑期间切至 120px 极速微缩层，停稳 120ms 恢复标准清晰网格层，Hero 始终复用标准底图。
+                      final standardProvider = PhotoImageProviders.sharedGridTile(
                         entry.photo.assetPath,
                         logicalScreenWidth: contentWidth,
                         devicePixelRatio: dpr,
@@ -1686,55 +1765,76 @@ class _HomeTimelineViewState extends State<HomeTimelineView> {
                       final photoCard = Stack(
                         fit: StackFit.expand,
                         children: <Widget>[
-                          GalleryPhotoCard(
-                            photo: entry.photo,
-                            provider: provider,
-                            theme: theme,
-                            lightweight: true,
-                            imageAlignment: entry.photo.smartAlignment,
-                            sourceKey: _keyForPhoto(
-                              pageFilter,
-                              entry.photo.id,
-                            ),
-                            hiddenPhotoIdListenable: widget.hiddenSourcePhotoId,
-                            borderRadius: isDenseDetent
-                                ? 8
-                                : (isCoarseDetent ? 10 : 11),
-                            selectionMode: isSelecting,
-                            isSelected: selected,
-                            onTap: () {
-                              if (_dragSelectController.shouldSuppressTap) {
-                                return;
-                              }
-                              if (isSelecting) {
-                                V3HapticsBridge.trigger('light_tap');
-                                widget.onToggleSelectEntry(cKey, selected);
-                              } else {
-                                if (widget.onOpenPhotoWithProvider != null) {
-                                  widget.onOpenPhotoWithProvider!(
-                                    entries,
-                                    fullIdx,
-                                    _resolvePhotoRect,
-                                    provider,
-                                  );
-                                } else if (widget.onOpenPhotoWithRect != null) {
-                                  widget.onOpenPhotoWithRect!(
-                                    entries,
-                                    fullIdx,
-                                    _resolvePhotoRect,
-                                  );
-                                } else {
-                                  widget.onOpenPhoto?.call(entries, fullIdx);
-                                }
-                              }
-                            },
-                            onLongPress: isSelecting
-                                ? null
-                                : () {
-                                    if (_pinchController.isScrollLocked) return;
+                          ValueListenableBuilder<bool>(
+                            valueListenable: _scrubMicroTierNotifier,
+                            builder: (context, useScrubMicro, _) {
+                              final tileProvider = useScrubMicro
+                                  ? PhotoImageProviders.scrubMicroTile(
+                                      entry.photo.assetPath,
+                                      logicalScreenWidth: contentWidth,
+                                      devicePixelRatio: dpr,
+                                      isAnimated: entry.photo.isAnimatedImage,
+                                      sha256: entry.photo.sha256,
+                                    )
+                                  : standardProvider;
+                              return GalleryPhotoCard(
+                                photo: entry.photo,
+                                provider: tileProvider,
+                                theme: theme,
+                                lightweight: true,
+                                imageAlignment: entry.photo.smartAlignment,
+                                sourceKey: _keyForPhoto(
+                                  pageFilter,
+                                  entry.photo.id,
+                                ),
+                                hiddenPhotoIdListenable:
+                                    widget.hiddenSourcePhotoId,
+                                borderRadius: isDenseDetent
+                                    ? 8
+                                    : (isCoarseDetent ? 10 : 11),
+                                selectionMode: isSelecting,
+                                isSelected: selected,
+                                onTap: () {
+                                  if (_dragSelectController.shouldSuppressTap) {
+                                    return;
+                                  }
+                                  if (isSelecting) {
                                     V3HapticsBridge.trigger('light_tap');
-                                    widget.onStartSelectEntry(cKey);
-                                  },
+                                    widget.onToggleSelectEntry(cKey, selected);
+                                  } else {
+                                    if (widget.onOpenPhotoWithProvider != null) {
+                                      widget.onOpenPhotoWithProvider!(
+                                        entries,
+                                        fullIdx,
+                                        _resolvePhotoRect,
+                                        standardProvider,
+                                      );
+                                    } else if (widget.onOpenPhotoWithRect !=
+                                        null) {
+                                      widget.onOpenPhotoWithRect!(
+                                        entries,
+                                        fullIdx,
+                                        _resolvePhotoRect,
+                                      );
+                                    } else {
+                                      widget.onOpenPhoto?.call(
+                                        entries,
+                                        fullIdx,
+                                      );
+                                    }
+                                  }
+                                },
+                                onLongPress: isSelecting
+                                    ? null
+                                    : () {
+                                        if (_pinchController.isScrollLocked) {
+                                          return;
+                                        }
+                                        V3HapticsBridge.trigger('light_tap');
+                                        widget.onStartSelectEntry(cKey);
+                                      },
+                              );
+                            },
                           ),
                           if (!isDenseDetent && !isSelecting)
                             Positioned(
@@ -1922,6 +2022,7 @@ class _HomeTimelineViewState extends State<HomeTimelineView> {
                   theme: theme,
                   scrollController: scrollCtrl,
                   stops: stops,
+                  sectionIndex: sectionIndex,
                   totalPhotoCount: entries.length,
                   enabled: scrubberEnabled,
                   topInset: 8,
@@ -1949,8 +2050,8 @@ class _MemoizedTimelinePage {
   final List<({String dateLabel, List<LibraryPhotoEntry> entries})> groups;
   final Map<String, int> indexMap;
   final List<String> orderedKeys;
-  final Map<String, List<TimelineScrubberStop>> stopsCache =
-      <String, List<TimelineScrubberStop>>{};
+  final Map<String, TimelineSectionOffsetIndex> sectionIndexCache =
+      <String, TimelineSectionOffsetIndex>{};
 }
 
 /// 顶部极克制「日 / 月 / 年」三档切换（`<= 345dp` 窄屏自动收敛为单枚循环切换胶囊防溢出，

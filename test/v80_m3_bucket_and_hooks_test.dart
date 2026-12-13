@@ -797,7 +797,7 @@ void main() {
         expect(stores.rit.bucketList.isCompleted('bucket_001'), isTrue);
 
         // 5. #53 P0 回归：翻到明信片背面点击输入框 -> 动态弹起 320px 键盘 -> 全程不丢焦点且可输入提交悄悄话
-        await tester.tap(find.textContaining('上滑翻面'));
+        await tester.tap(find.bySemanticsLabel('上滑翻面查看悄悄话'));
         await _pumpFrames(tester, 520);
         final inputFinder = find.byKey(const Key('viewer_whisper_input'));
         expect(inputFinder, findsOneWidget);

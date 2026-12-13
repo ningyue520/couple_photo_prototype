@@ -22,6 +22,7 @@ import java.util.zip.ZipEntry
 import java.util.zip.ZipException
 import java.util.zip.ZipFile
 import java.util.zip.ZipOutputStream
+import java.util.zip.ZipInputStream
 
 /**
  * 离线整库 `.withyou` 备份与预览原子恢复引擎（纯 JVM 逻辑层，便于独立单测验证）。
@@ -43,6 +44,304 @@ internal object BackupArchiveEngine {
     const val USER_VOICE_PREFIX = BackupArchivePolicy.USER_VOICE_PREFIX
     const val MAX_VOICE_FILE_BYTES = BackupArchivePolicy.MAX_VOICE_FILE_BYTES
     const val VAULT_MEDIA_PREFIX = BackupArchivePolicy.VAULT_MEDIA_PREFIX
+
+    /**
+     * R-01 (B-12) 离线备份原生兜底合并（纯 Kotlin JSON 实现，零 Android stub 依赖，支持 JVM 单测）：
+     * 若 `memories_state.delta.ndjson` 在导出快照时仍有未合并的增量互动行，
+     * 将其确定性重放进 `memories_state.json` 归档字节，彻底杜绝归档遗漏近期点赞/收藏。
+     */
+    fun mergeMemoriesDeltaFileIntoBytes(baseBytes: ByteArray?, deltaFile: File): ByteArray? {
+        if (!deltaFile.isFile || deltaFile.length() <= 0L) return baseBytes
+        val lines = try {
+            deltaFile.readLines(StandardCharsets.UTF_8)
+                .map { it.trim() }
+                .filter { it.isNotEmpty() }
+        } catch (_: Exception) {
+            return baseBytes
+        }
+        if (lines.isEmpty()) return baseBytes
+
+        val rootObj: MutableMap<String, Any?> = if (baseBytes != null && baseBytes.isNotEmpty()) {
+            val parsed = parsePureJson(String(baseBytes, StandardCharsets.UTF_8))
+            if (parsed is Map<*, *>) {
+                val copy = LinkedHashMap<String, Any?>()
+                for ((k, v) in parsed) {
+                    if (k is String) copy[k] = v
+                }
+                copy
+            } else {
+                throw BackupException(
+                    ErrorClassifier.CODE_CORRUPT_STATE,
+                    "Invalid base memories_state.json while merging delta WAL",
+                )
+            }
+        } else {
+            linkedMapOf(
+                "schemaVersion" to 3L,
+                "hearts" to LinkedHashMap<String, Any?>(),
+                "whispers" to LinkedHashMap<String, Any?>(),
+                "hasDiscoveredFlip" to false,
+            )
+        }
+
+        val heartsMap = LinkedHashMap<String, Any?>().apply {
+            val existing = rootObj["hearts"] as? Map<*, *>
+            if (existing != null) {
+                for ((k, v) in existing) {
+                    if (k is String && v is Number) put(k, v.toLong())
+                }
+            }
+        }
+        val favSet = LinkedHashSet<String>().apply {
+            val existing = rootObj["favoritePhotoIds"] as? List<*>
+            if (existing != null) {
+                for (item in existing) {
+                    if (item is String && item.trim().isNotEmpty()) add(item.trim())
+                }
+            }
+        }
+        var hasDiscoveredFlip = rootObj["hasDiscoveredFlip"] == true
+        var appliedAny = false
+
+        fun applyOp(opMap: Map<*, *>) {
+            val op = (opMap["op"] as? String)?.trim().orEmpty()
+            when (op) {
+                "heart" -> {
+                    val photoId = (opMap["p"] as? String)?.trim().orEmpty()
+                    val v = (opMap["v"] as? Number)?.toLong()
+                    if (photoId.isNotEmpty() && v != null) {
+                        if (v <= 0L) heartsMap.remove(photoId) else heartsMap[photoId] = v
+                        appliedAny = true
+                    }
+                }
+                "fav" -> {
+                    val photoId = (opMap["p"] as? String)?.trim().orEmpty()
+                    val v = opMap["v"] as? Boolean
+                    if (photoId.isNotEmpty() && v != null) {
+                        if (v) favSet.add(photoId) else favSet.remove(photoId)
+                        appliedAny = true
+                    }
+                }
+                "flip" -> {
+                    if (opMap["v"] == true) {
+                        hasDiscoveredFlip = true
+                        appliedAny = true
+                    }
+                }
+            }
+        }
+
+        for (line in lines) {
+            val parsed = try {
+                parsePureJson(line)
+            } catch (_: Exception) {
+                null
+            } ?: continue
+            if (parsed is Map<*, *>) {
+                val ops = parsed["ops"] as? List<*>
+                if (ops != null) {
+                    for (entry in ops) {
+                        if (entry is Map<*, *>) applyOp(entry)
+                    }
+                } else {
+                    applyOp(parsed)
+                }
+            }
+        }
+        if (!appliedAny) return baseBytes
+
+        rootObj["hearts"] = heartsMap
+        if (favSet.isNotEmpty()) {
+            rootObj["favoritePhotoIds"] = favSet.toList()
+        } else {
+            rootObj.remove("favoritePhotoIds")
+        }
+        rootObj["hasDiscoveredFlip"] = hasDiscoveredFlip
+        return encodePureJson(rootObj).toByteArray(StandardCharsets.UTF_8)
+    }
+
+    private fun parsePureJson(raw: String): Any? {
+        var idx = 0
+        val len = raw.length
+        fun skipWs() {
+            while (idx < len && raw[idx] <= ' ') idx++
+        }
+        fun parseString(): String {
+            if (idx >= len || raw[idx] != '"') throw IllegalArgumentException("Expected '\"'")
+            idx++
+            val sb = StringBuilder()
+            while (idx < len) {
+                val c = raw[idx++]
+                if (c == '"') return sb.toString()
+                if (c == '\\') {
+                    if (idx >= len) throw IllegalArgumentException("Unterminated escape")
+                    when (val e = raw[idx++]) {
+                        '"', '\\', '/' -> sb.append(e)
+                        'b' -> sb.append('\b')
+                        'f' -> sb.append('\u000C')
+                        'n' -> sb.append('\n')
+                        'r' -> sb.append('\r')
+                        't' -> sb.append('\t')
+                        'u' -> {
+                            if (idx + 4 > len) throw IllegalArgumentException("Short unicode escape")
+                            sb.append(raw.substring(idx, idx + 4).toInt(16).toChar())
+                            idx += 4
+                        }
+                        else -> throw IllegalArgumentException("Bad escape: $e")
+                    }
+                } else {
+                    sb.append(c)
+                }
+            }
+            throw IllegalArgumentException("Unterminated string")
+        }
+        fun parseValue(): Any? {
+            skipWs()
+            if (idx >= len) throw IllegalArgumentException("Unexpected EOF")
+            return when (val c = raw[idx]) {
+                '{' -> {
+                    idx++
+                    val map = LinkedHashMap<String, Any?>()
+                    skipWs()
+                    if (idx < len && raw[idx] == '}') {
+                        idx++
+                        return map
+                    }
+                    while (true) {
+                        skipWs()
+                        val key = parseString()
+                        skipWs()
+                        if (idx >= len || raw[idx] != ':') throw IllegalArgumentException("Expected ':'")
+                        idx++
+                        map[key] = parseValue()
+                        skipWs()
+                        if (idx < len && raw[idx] == ',') {
+                            idx++
+                        } else if (idx < len && raw[idx] == '}') {
+                            idx++
+                            break
+                        } else {
+                            throw IllegalArgumentException("Expected ',' or '}'")
+                        }
+                    }
+                    map
+                }
+                '[' -> {
+                    idx++
+                    val list = ArrayList<Any?>()
+                    skipWs()
+                    if (idx < len && raw[idx] == ']') {
+                        idx++
+                        return list
+                    }
+                    while (true) {
+                        list.add(parseValue())
+                        skipWs()
+                        if (idx < len && raw[idx] == ',') {
+                            idx++
+                        } else if (idx < len && raw[idx] == ']') {
+                            idx++
+                            break
+                        } else {
+                            throw IllegalArgumentException("Expected ',' or ']'")
+                        }
+                    }
+                    list
+                }
+                '"' -> parseString()
+                't' -> {
+                    if (!raw.startsWith("true", idx)) throw IllegalArgumentException("Invalid token")
+                    idx += 4
+                    true
+                }
+                'f' -> {
+                    if (!raw.startsWith("false", idx)) throw IllegalArgumentException("Invalid token")
+                    idx += 5
+                    false
+                }
+                'n' -> {
+                    if (!raw.startsWith("null", idx)) throw IllegalArgumentException("Invalid token")
+                    idx += 4
+                    null
+                }
+                else -> {
+                    val start = idx
+                    if (c == '-') idx++
+                    while (idx < len && (raw[idx].isDigit() || raw[idx] == '.' || raw[idx] == 'e' || raw[idx] == 'E' || raw[idx] == '+' || raw[idx] == '-')) {
+                        idx++
+                    }
+                    val token = raw.substring(start, idx)
+                    if (token.contains('.') || token.contains('e') || token.contains('E')) {
+                        token.toDouble()
+                    } else {
+                        token.toLong()
+                    }
+                }
+            }
+        }
+        val out = parseValue()
+        skipWs()
+        if (idx != len) throw IllegalArgumentException("Trailing JSON content")
+        return out
+    }
+
+    private fun encodePureJson(value: Any?): String {
+        val sb = StringBuilder()
+        fun appendEscaped(s: String) {
+            sb.append('"')
+            for (ch in s) {
+                when (ch) {
+                    '"' -> sb.append("\\\"")
+                    '\\' -> sb.append("\\\\")
+                    '\b' -> sb.append("\\b")
+                    '\u000C' -> sb.append("\\f")
+                    '\n' -> sb.append("\\n")
+                    '\r' -> sb.append("\\r")
+                    '\t' -> sb.append("\\t")
+                    else -> if (ch.code < 0x20) {
+                        sb.append(String.format(Locale.US, "\\u%04x", ch.code))
+                    } else {
+                        sb.append(ch)
+                    }
+                }
+            }
+            sb.append('"')
+        }
+        fun writeVal(v: Any?) {
+            when (v) {
+                null -> sb.append("null")
+                is Boolean -> sb.append(if (v) "true" else "false")
+                is Number -> sb.append(v.toString())
+                is String -> appendEscaped(v)
+                is Map<*, *> -> {
+                    sb.append('{')
+                    var first = true
+                    for ((k, item) in v) {
+                        if (k !is String) continue
+                        if (!first) sb.append(',')
+                        first = false
+                        appendEscaped(k)
+                        sb.append(':')
+                        writeVal(item)
+                    }
+                    sb.append('}')
+                }
+                is Iterable<*> -> {
+                    sb.append('[')
+                    var first = true
+                    for (item in v) {
+                        if (!first) sb.append(',')
+                        first = false
+                        writeVal(item)
+                    }
+                    sb.append(']')
+                }
+                else -> appendEscaped(v.toString())
+            }
+        }
+        writeVal(value)
+        return sb.toString()
+    }
     const val VAULT_MEDIA_PRIMARY_PREFIX = BackupArchivePolicy.VAULT_MEDIA_PRIMARY_PREFIX
     const val VAULT_MEDIA_DECOY_PREFIX = BackupArchivePolicy.VAULT_MEDIA_DECOY_PREFIX
     const val RESTORE_TX_FILE_NAME = "restore_tx.json"
@@ -73,7 +372,7 @@ internal object BackupArchiveEngine {
     }
 
     private const val IO_BUFFER_SIZE = 32 * 1024
-    private const val MAX_ARCHIVE_ENTRIES = 50_000
+    internal const val MAX_ARCHIVE_ENTRIES = 250_000
     private const val MAX_VAULT_HEADER_BYTES = 1L * 1024L * 1024L
     private const val MAX_VAULT_STATE_BYTES = 32L * 1024L * 1024L
     private const val MIN_VAULT_STATE_BYTES = 36L
@@ -495,6 +794,7 @@ internal object BackupArchiveEngine {
             try {
                 val mem = JSONObject(String(memoriesBytes, StandardCharsets.UTF_8))
                 scanNestedVoiceFields(mem, depth = 0)
+                archivedVoiceNames(mem).forEach(::addName)
             } catch (_: Exception) {
             }
         }
@@ -613,6 +913,9 @@ internal object BackupArchiveEngine {
             (if (vaultFiles?.primaryStateBytes != null) 1 else 0) +
             (if (vaultFiles?.decoyStateBytes != null) 1 else 0) +
             validMedia.size + validAudio.size + validVoice.size + validVaultPrimary.size + validVaultDecoy.size + 1
+        if (totalUnits > MAX_ARCHIVE_ENTRIES) {
+            throw BackupException("archive_entry_limit", "Backup exceeds the supported archive entry count")
+        }
         var processed = 0
         var customAudioBytes = 0L
         var voiceNoteBytes = 0L
@@ -767,6 +1070,8 @@ internal object BackupArchiveEngine {
         afterIndexCollectedHook: (() -> Unit)? = null,
         runExclusiveSnapshot: (() -> Unit) -> Unit = { it() },
         stateReader: ((String) -> ByteArray?)? = null,
+        streamOutput: OutputStream? = null,
+        exchangeHistoryJson: String? = null,
     ): ExportSummary {
         var summaryRef: ExportSummary? = null
         var succeeded = false
@@ -813,6 +1118,8 @@ internal object BackupArchiveEngine {
             return readHealthyStateBytesStrict(filesDir, fileName)
         }
 
+        val migrationOriginals = linkedMapOf<String, File>()
+
         fun tryHardLinkSnapshot(
             mediaFiles: List<File>,
             audioFiles: List<File>,
@@ -822,7 +1129,11 @@ internal object BackupArchiveEngine {
             if (osLinkMethod == null) return null
             val snapRoot = File(filesDir, ".backup_export_snap_${UUID.randomUUID().toString().take(8)}")
             try {
-                fun linkList(srcList: List<File>, subDirName: String): List<File> {
+                fun linkList(
+                    srcList: List<File>,
+                    subDirName: String,
+                    namesBySource: Map<File, String> = emptyMap(),
+                ): List<File> {
                     if (srcList.isEmpty()) return emptyList()
                     val subDir = File(snapRoot, subDirName)
                     if (!subDir.isDirectory && !subDir.mkdirs()) {
@@ -830,7 +1141,7 @@ internal object BackupArchiveEngine {
                     }
                     val linked = ArrayList<File>(srcList.size)
                     for (src in srcList) {
-                        val dst = File(subDir, src.name)
+                        val dst = File(subDir, namesBySource[src] ?: src.name)
                         if (!tryHardLinkFile(src, dst)) {
                             throw IOException("Hardlink unsupported for ${src.name}")
                         }
@@ -839,7 +1150,7 @@ internal object BackupArchiveEngine {
                     return linked
                 }
 
-                val snapMedia = linkList(mediaFiles, "user_photos")
+                val snapMedia = linkList(mediaFiles, "user_photos", migrationOriginals.entries.associate { (name, file) -> file to name })
                 val snapAudio = linkList(audioFiles, "user_audio")
                 val snapVoice = linkList(voiceFiles, "user_voice")
                 val snapVault = if (vaultFiles != null) {
@@ -859,7 +1170,25 @@ internal object BackupArchiveEngine {
             }
         }
 
+        fun writeSnapshot(bundle: SnapshotExportBundle, targetOut: OutputStream): ExportSummary =
+            exportArchive(
+                libraryBytes = bundle.libraryBytes,
+                memoriesBytes = bundle.memoriesBytes,
+                ritualsBytes = bundle.ritualsBytes,
+                photoFiles = bundle.mediaFiles,
+                audioFiles = bundle.audioFiles,
+                voiceFiles = bundle.voiceFiles,
+                vaultFiles = bundle.vaultFiles,
+                outputStream = targetOut,
+                exportedAtMs = exportedAtMs,
+                onProgress = onProgress,
+                requiredPhotoNames = bundle.requiredPhotos,
+                requiredAudioNames = bundle.requiredAudio,
+                requiredVoiceNames = bundle.referencedVoices,
+            )
+
         fun writeSnapshotArchiveToTemp(bundle: SnapshotExportBundle): ExportSummary {
+            if (streamOutput != null) return writeSnapshot(bundle, streamOutput)
             val isEncrypted = !passphrase.isNullOrEmpty()
             var builtSummary: ExportSummary? = null
             FileOutputStream(tempArchiveFile).use { rawOut ->
@@ -874,22 +1203,7 @@ internal object BackupArchiveEngine {
                 }
                 var writeOk = false
                 try {
-                    builtSummary = exportArchive(
-                        libraryBytes = bundle.libraryBytes,
-                        memoriesBytes = bundle.memoriesBytes,
-                        ritualsBytes = bundle.ritualsBytes,
-                        photoFiles = bundle.mediaFiles,
-                        audioFiles = bundle.audioFiles,
-                        voiceFiles = bundle.voiceFiles,
-                        vaultFiles = bundle.vaultFiles,
-                        outputStream = targetOut,
-                        exportedAtMs = exportedAtMs,
-                        onProgress = onProgress,
-                        requiredPhotoNames = bundle.requiredPhotos,
-                        requiredAudioNames = bundle.requiredAudio,
-                        requiredVoiceNames = bundle.referencedVoices,
-                        afterIndexCollectedHook = null,
-                    )
+                    builtSummary = writeSnapshot(bundle, targetOut)
                     if (isEncrypted) {
                         Wye1CryptoStream.finishEncryptingStreamWithoutClosingUnderlying(targetOut)
                         rawOut.flush()
@@ -921,9 +1235,18 @@ internal object BackupArchiveEngine {
                 val audioDir = File(filesDir, "user_audio")
                 val voiceDir = File(filesDir, "user_voice")
 
-                val libraryBytes = readStateBytesUnified(ENTRY_LIBRARY)
-                val memoriesBytes = readStateBytesUnified(ENTRY_MEMORIES)
-                val ritualsBytes = readStateBytesUnified(ENTRY_RITUALS)
+                var libraryBytes = readStateBytesUnified(ENTRY_LIBRARY)
+                var memoriesBytes = mergeMemoriesDeltaFileIntoBytes(
+                    readStateBytesUnified(ENTRY_MEMORIES),
+                    File(filesDir, "memories_state.delta.ndjson"),
+                )
+                var ritualsBytes = readStateBytesUnified(ENTRY_RITUALS)
+                if (streamOutput != null) {
+                    libraryBytes = materializeMigrationPaths(libraryBytes, filesDir, migrationOriginals)
+                    ritualsBytes = materializeMigrationPaths(ritualsBytes, filesDir, migrationOriginals)
+                    memoriesBytes = mergeMigrationExchangeHistory(memoriesBytes, exchangeHistoryJson)
+                    requireArchivedVoiceFiles(memoriesBytes, voiceDir)
+                }
 
                 val refPair = collectReferencedMediaAndAudioNames(libraryBytes, ritualsBytes)
                 val mediaFiles: List<File>
@@ -936,7 +1259,7 @@ internal object BackupArchiveEngine {
                     requiredAudio = refPair.second
                     val resolvedPhotos = mutableListOf<File>()
                     for (name in refPair.first.sorted()) {
-                        val f = File(photosDir, name)
+                        val f = migrationOriginals[name] ?: File(photosDir, name)
                         if (!f.isFile || !f.canRead()) {
                             throw BackupException(
                                 ErrorClassifier.CODE_MISSING_MEDIA_FILE,
@@ -996,7 +1319,7 @@ internal object BackupArchiveEngine {
                     voiceFiles = voiceFiles,
                     vaultFiles = vaultFiles,
                 )
-                if (!BackupArchivePolicy.hasSufficientRestoreSpace(availableSpaceBytes, estimatedPayloadBytes)) {
+                if (streamOutput == null && !BackupArchivePolicy.hasSufficientRestoreSpace(availableSpaceBytes, estimatedPayloadBytes)) {
                     throw BackupException("insufficient_space", "Insufficient space to stage private export archive")
                 }
 
@@ -1035,6 +1358,9 @@ internal object BackupArchiveEngine {
                         referencedVoices = referencedVoices,
                         snapshotTempDir = null,
                     )
+                    if (streamOutput != null) {
+                        throw BackupException("io_error", "Could not pin media files for device migration")
+                    }
                     summaryRef = writeSnapshotArchiveToTemp(inlineBundle)
                 }
             }
@@ -1052,6 +1378,110 @@ internal object BackupArchiveEngine {
                 try { tempArchiveFile.delete() } catch (_: Exception) {}
             }
         }
+    }
+
+    internal fun mergeMigrationExchangeHistory(memories: ByteArray?, historyJson: String?): ByteArray? {
+        if (historyJson.isNullOrEmpty()) return memories
+        val jsonByteLimit = 64 * 1024 * 1024
+        if (historyJson.length > jsonByteLimit) throw BackupException("archive_entry_limit", "Exchange history is too large")
+        val incoming = JSONObject(historyJson).optJSONArray("entries")
+            ?: throw BackupException("corrupt_archive", "Invalid exchange history snapshot")
+        val root = memories?.let { JSONObject(String(it, StandardCharsets.UTF_8)) } ?: JSONObject()
+        val entriesById = linkedMapOf<String, JSONObject>()
+        for (array in listOfNotNull(root.optJSONArray("archivedExchangeDiary"), incoming)) {
+            for (i in 0 until array.length()) {
+                val entry = array.optJSONObject(i)
+                    ?: throw BackupException("corrupt_archive", "Malformed exchange history entry")
+                val id = entry.optString("entryId", "")
+                if (id.isBlank() || entry.optString("photoId", "").isBlank()) {
+                    throw BackupException("corrupt_archive", "Exchange history entry lacks a photo or entry identifier")
+                }
+                entriesById[id] = entry
+            }
+        }
+        val entries = JSONArray()
+        entriesById.values.forEach { entries.put(it) }
+        root.put("archivedExchangeDiary", entries)
+        val bytes = root.toString().toByteArray(StandardCharsets.UTF_8)
+        if (bytes.size > jsonByteLimit) throw BackupException("archive_entry_limit", "Exchange history is too large")
+        return bytes
+    }
+
+    private fun archivedVoiceNames(memories: JSONObject): Set<String> {
+        val entries = memories.optJSONArray("archivedExchangeDiary") ?: return emptySet()
+        val names = linkedSetOf<String>()
+        for (i in 0 until entries.length()) {
+            val entry = entries.optJSONObject(i) ?: continue
+            if (entry.optLong("voiceDurationMs", 0L) <= 0L) continue
+            val voice = entry.optString("voiceBlobHash", "")
+            if (!isAllowedVoiceFileName(voice)) {
+                throw BackupException("migration_missing_voice", "Exchange history contains a voice clip without a local filename")
+            }
+            names.add(voice)
+        }
+        return names
+    }
+
+    internal fun requireArchivedVoiceFiles(memories: ByteArray?, voiceDir: File) {
+        if (memories == null) return
+        for (name in archivedVoiceNames(JSONObject(String(memories, StandardCharsets.UTF_8)))) {
+            val file = File(voiceDir, name)
+            if (!file.isFile || !file.canRead() || file.length() !in 1L..MAX_VOICE_FILE_BYTES.toLong()) {
+                throw BackupException("migration_missing_voice", "An exchange history voice clip is unavailable")
+            }
+        }
+    }
+
+    internal fun materializeMigrationPaths(
+        bytes: ByteArray?,
+        filesDir: File,
+        originals: MutableMap<String, File>,
+    ): ByteArray? {
+        if (bytes == null) return null
+        val root = JSONObject(String(bytes, StandardCharsets.UTF_8))
+        val originalDirectory = File(filesDir, "sync_blobs/original").canonicalFile
+
+        fun normalize(path: String, photoHash: String = ""): String {
+            if (!path.startsWith("sync://blob/")) return path
+            val uriKey = path.removePrefix("sync://blob/").lowercase(Locale.US)
+            val hash = photoHash.lowercase(Locale.US).takeIf(SHA256_HEX_REGEX::matches) ?: uriKey
+            if (!SHA256_HEX_REGEX.matches(hash)) {
+                throw BackupException("migration_missing_originals", "Unknown original for a synchronized image")
+            }
+            val source = File(originalDirectory, "$hash.bin").canonicalFile
+            if (source.parentFile != originalDirectory || !source.isFile || source.length() <= 0L) {
+                throw BackupException("migration_missing_originals", "A synchronized image original has not been downloaded")
+            }
+            val name = "m4_$hash.photo"
+            originals[name] = source
+            return "$USER_PHOTOS_PREFIX$name"
+        }
+
+        fun walk(value: Any, depth: Int) {
+            if (depth > 64) throw BackupException("corrupt_archive", "Migration metadata exceeds nesting limit")
+            when (value) {
+                is JSONObject -> {
+                    for (field in listOf("assetPath", "photoPathSnapshot")) {
+                        val original = value.optString(field, "")
+                        val updated = normalize(original, if (field == "assetPath") value.optString("sha256", "") else "")
+                        if (updated != original) value.put(field, updated)
+                    }
+                    value.optJSONArray("attachedPhotoPaths")?.let { attached ->
+                        val rewritten = JSONArray()
+                        for (i in 0 until attached.length()) rewritten.put(normalize(attached.optString(i, "")))
+                        value.put("attachedPhotoPaths", rewritten)
+                    }
+                    val keys = value.keys()
+                    while (keys.hasNext()) {
+                        val key = keys.next()
+                        (value.optJSONObject(key) ?: value.optJSONArray(key))?.let { walk(it, depth + 1) }
+                    }
+                }
+                is JSONArray -> for (i in 0 until value.length()) value.optJSONObject(i)?.let { walk(it, depth + 1) }
+            }
+        }
+        walk(root, 0)
+        return root.toString().toByteArray(StandardCharsets.UTF_8)
     }
 
     internal fun collectVaultExportFilesFromDir(filesDir: File): VaultExportFiles? {
@@ -1413,7 +1843,7 @@ internal object BackupArchiveEngine {
     }
 
     fun commitRestoreArchive(
-        archiveFile: File,
+        archiveFile: File?,
         filesDir: File,
         sandboxDir: File,
         rollbackDir: File,
@@ -1433,10 +1863,11 @@ internal object BackupArchiveEngine {
         simulateCrashAfterRolledBackMarker: Boolean = false,
         voiceValidator: (File) -> Boolean = ::isReadableVoiceFile,
         onInvalidateStateWal: () -> Unit = {},
+        archiveInput: InputStream? = null,
     ) {
         // 先复用全量包体、白名单路径、manifest 与空间校验。
-        inspectArchive(
-            archiveFile = archiveFile,
+        if (archiveInput == null) inspectArchive(
+            archiveFile = requireNotNull(archiveFile),
             availableSpaceBytes = availableSpaceBytes,
             onProgress = { p, t ->
                 if (t > 0) {
@@ -1457,263 +1888,264 @@ internal object BackupArchiveEngine {
         }
 
         try {
-            val sandboxCanonicalPrefix = sandboxDir.canonicalPath + File.separator
-            val zip = try {
-                ZipFile(archiveFile)
-            } catch (_: Exception) {
-                throw BackupException("corrupt_archive", "Could not reopen staged backup archive")
-            }
-
-            zip.use { zf ->
-                val manifestEntry = zf.getEntry(ENTRY_MANIFEST)
-                    ?: throw BackupException("invalid_manifest", "Missing manifest.json")
-                val manifest = try {
-                    JSONObject(readEntryUtf8(zf, manifestEntry, "invalid_manifest"))
+            if (archiveInput != null) {
+                extractStreamingBackup(archiveInput, sandboxDir, availableSpaceBytes, onProgress)
+            } else {
+                val sandboxCanonicalPrefix = sandboxDir.canonicalPath + File.separator
+                val zip = try {
+                    ZipFile(requireNotNull(archiveFile))
                 } catch (_: Exception) {
-                    throw BackupException("invalid_manifest", "Malformed manifest.json")
+                    throw BackupException("corrupt_archive", "Could not reopen staged backup archive")
                 }
-                val schemaVersion = manifest.optInt("schemaVersion", -1)
-                if (schemaVersion !in 1..SCHEMA_VERSION) {
-                    throw BackupException("invalid_manifest", "Unsupported backup schemaVersion: $schemaVersion")
-                }
-                val expectedFiles = parseExpectedFiles(manifest, schemaVersion)
 
-                val dataEntries = mutableListOf<ZipEntry>()
-                val seenDataNames = LinkedHashSet<String>()
-                val enumeration = zf.entries()
-                var entryCount = 0
-                while (enumeration.hasMoreElements()) {
-                    entryCount++
-                    if (entryCount > MAX_ARCHIVE_ENTRIES) {
-                        throw BackupException("corrupt_archive", "Backup archive exceeds maximum allowed entries")
+                zip.use { zf ->
+                    val manifestEntry = zf.getEntry(ENTRY_MANIFEST)
+                        ?: throw BackupException("invalid_manifest", "Missing manifest.json")
+                    val manifest = try {
+                        JSONObject(readEntryUtf8(zf, manifestEntry, "invalid_manifest"))
+                    } catch (_: Exception) {
+                        throw BackupException("invalid_manifest", "Malformed manifest.json")
                     }
-                    val entry = enumeration.nextElement()
-                    if (entry.isDirectory) {
-                        if (!isSafeArchiveDirectoryPath(entry.name)) {
-                            throw BackupException("corrupt_archive", "Unsafe directory entry")
+                    val schemaVersion = manifest.optInt("schemaVersion", -1)
+                    if (schemaVersion !in 1..SCHEMA_VERSION) {
+                        throw BackupException("invalid_manifest", "Unsupported backup schemaVersion: $schemaVersion")
+                    }
+                    val expectedFiles = parseExpectedFiles(manifest, schemaVersion)
+
+                    val dataEntries = mutableListOf<ZipEntry>()
+                    val seenDataNames = LinkedHashSet<String>()
+                    val enumeration = zf.entries()
+                    var entryCount = 0
+                    while (enumeration.hasMoreElements()) {
+                        entryCount++
+                        if (entryCount > MAX_ARCHIVE_ENTRIES) {
+                            throw BackupException("corrupt_archive", "Backup archive exceeds maximum allowed entries")
                         }
-                        continue
-                    }
-                    if (!isSafeArchiveEntryPath(entry.name)) {
-                        throw BackupException("corrupt_archive", "Unsafe archive entry path")
-                    }
-                    if (entry.name != ENTRY_MANIFEST) {
-                        if (!seenDataNames.add(entry.name)) {
-                            throw BackupException("corrupt_archive", "Duplicate entry in archive")
+                        val entry = enumeration.nextElement()
+                        if (entry.isDirectory) {
+                            if (!isSafeArchiveDirectoryPath(entry.name)) {
+                                throw BackupException("corrupt_archive", "Unsafe directory entry")
+                            }
+                            continue
                         }
-                        dataEntries.add(entry)
-                    }
-                }
-                if (schemaVersion >= 2 && seenDataNames != expectedFiles.keys) {
-                    throw BackupException("corrupt_archive", "Archive entries do not match manifest files")
-                }
-
-                val totalSteps = (dataEntries.size + 2).coerceAtLeast(1)
-                var processed = 0
-                var totalExtractedBytes = 0L
-                val maxExtractableBytes = (availableSpaceBytes - SPACE_SAFETY_MARGIN_BYTES).coerceAtLeast(0L)
-                val emitRestoreStep = { step: Int ->
-                    onProgress((10 + (step * 90 / totalSteps)).coerceIn(10, 100), 100)
-                }
-                emitRestoreStep(0)
-
-                for (entry in dataEntries) {
-                    val outFile = File(sandboxDir, entry.name)
-                    if (!outFile.canonicalPath.startsWith(sandboxCanonicalPrefix)) {
-                        throw BackupException("corrupt_archive", "Zip Slip blocked during extraction")
-                    }
-                    outFile.parentFile?.mkdirs()
-
-                    val (written, actualSha256) = extractEntryAndHash(
-                        zf = zf,
-                        entry = entry,
-                        destFile = outFile,
-                        remainingBudget = maxExtractableBytes - totalExtractedBytes,
-                    )
-                    totalExtractedBytes += written
-
-                    val expected = expectedFiles[entry.name]
-                    if (schemaVersion >= 2 && expected == null) {
-                        throw BackupException("corrupt_archive", "Undeclared archive entry: ${entry.name}")
-                    }
-                    if (expected != null) {
-                        if (expected.size != null && expected.size >= 0L && written != expected.size) {
-                            throw BackupException("checksum_mismatch", "File size mismatch for ${entry.name}")
+                        if (!isSafeArchiveEntryPath(entry.name)) {
+                            throw BackupException("corrupt_archive", "Unsafe archive entry path")
                         }
-                        if (!expected.sha256.isNullOrBlank() &&
-                            !actualSha256.equals(expected.sha256, ignoreCase = true)
-                        ) {
-                            throw BackupException("checksum_mismatch", "SHA-256 mismatch for ${entry.name}")
+                        if (entry.name != ENTRY_MANIFEST) {
+                            if (!seenDataNames.add(entry.name)) {
+                                throw BackupException("corrupt_archive", "Duplicate entry in archive")
+                            }
+                            dataEntries.add(entry)
                         }
                     }
+                    if (schemaVersion >= 2 && seenDataNames != expectedFiles.keys) {
+                        throw BackupException("corrupt_archive", "Archive entries do not match manifest files")
+                    }
 
-                    processed++
-                    emitRestoreStep(processed)
-                }
+                    val totalSteps = (dataEntries.size + 2).coerceAtLeast(1)
+                    var totalExtractedBytes = 0L
+                    val maxExtractableBytes = (availableSpaceBytes - SPACE_SAFETY_MARGIN_BYTES).coerceAtLeast(0L)
+            var processed = 0
 
-                // 校验所有解压后的 JSON 与媒体文件可读性
-                val sandboxLibrary = File(sandboxDir, ENTRY_LIBRARY)
-                val sandboxMemories = File(sandboxDir, ENTRY_MEMORIES)
-                val sandboxRituals = File(sandboxDir, ENTRY_RITUALS)
-                val sandboxVaultHeader = File(sandboxDir, ENTRY_VAULT_HEADER)
-                val sandboxVaultPrimaryState = File(sandboxDir, ENTRY_VAULT_STATE_PRIMARY)
-                val sandboxVaultDecoyState = File(sandboxDir, ENTRY_VAULT_STATE_DECOY)
-                val sandboxVaultMedia = File(sandboxDir, "vault_media")
+                    for (entry in dataEntries) {
+                        val outFile = File(sandboxDir, entry.name)
+                        if (!outFile.canonicalPath.startsWith(sandboxCanonicalPrefix)) {
+                            throw BackupException("corrupt_archive", "Zip Slip blocked during extraction")
+                        }
+                        outFile.parentFile?.mkdirs()
 
-                if (sandboxLibrary.isFile) {
-                    val rawLib = sandboxLibrary.readText(StandardCharsets.UTF_8)
-                    val remapped = try {
-                        remapLibraryStateJson(
-                            rawJson = rawLib,
-                            targetPhotosDir = File(filesDir, "user_photos"),
-                            sandboxPhotosDir = sandboxPhotosDir,
-                            targetAudioDir = File(filesDir, "user_audio"),
-                            sandboxAudioDir = sandboxAudioDir,
+                        val (written, actualSha256) = extractEntryAndHash(
+                            zf = zf,
+                            entry = entry,
+                            destFile = outFile,
+                            remainingBudget = maxExtractableBytes - totalExtractedBytes,
                         )
-                    } catch (_: Exception) {
-                        throw BackupException("corrupt_archive", "Invalid library_state.json")
-                    }
-                    writeTextSynced(sandboxLibrary, remapped)
-                    try {
-                        JSONObject(sandboxLibrary.readText(StandardCharsets.UTF_8))
-                    } catch (_: Exception) {
-                        throw BackupException("corrupt_archive", "Remapped library_state.json failed validation")
-                    }
-                }
-                if (sandboxMemories.isFile) {
-                    try {
-                        JSONObject(sandboxMemories.readText(StandardCharsets.UTF_8))
-                    } catch (_: Exception) {
-                        throw BackupException("corrupt_archive", "Invalid memories_state.json")
-                    }
-                }
-                if (sandboxRituals.isFile) {
-                    val rawRituals = sandboxRituals.readText(StandardCharsets.UTF_8)
-                    val remappedRituals = try {
-                        remapRitualsStateJson(
-                            rawJson = rawRituals,
-                            targetPhotosDir = File(filesDir, "user_photos"),
-                            sandboxPhotosDir = sandboxPhotosDir,
-                        )
-                    } catch (_: Exception) {
-                        throw BackupException("corrupt_archive", "Invalid rituals_state.json")
-                    }
-                    writeTextSynced(sandboxRituals, remappedRituals)
-                    try {
-                        JSONObject(sandboxRituals.readText(StandardCharsets.UTF_8))
-                    } catch (_: Exception) {
-                        throw BackupException("corrupt_archive", "Remapped rituals_state.json failed validation")
-                    }
-                }
-                if (sandboxVaultHeader.isFile) {
-                    try {
-                        JSONObject(sandboxVaultHeader.readText(StandardCharsets.UTF_8))
-                    } catch (_: Exception) {
-                        throw BackupException("corrupt_archive", "Invalid vault_header.json")
-                    }
-                }
+                        totalExtractedBytes += written
 
-                val extractedMedia = sandboxPhotosDir.listFiles()?.filter { it.isFile } ?: emptyList()
-                for (media in extractedMedia) {
-                    when {
-                        media.name.endsWith(".photo") -> {
-                            if (!imageValidator(media)) {
-                                throw BackupException("unreadable_media", "Unreadable photo in archive: ${media.name}")
+                        val expected = expectedFiles[entry.name]
+                        if (schemaVersion >= 2 && expected == null) {
+                            throw BackupException("corrupt_archive", "Undeclared archive entry: ${entry.name}")
+                        }
+                        if (expected != null) {
+                            if (expected.size != null && expected.size >= 0L && written != expected.size) {
+                                throw BackupException("checksum_mismatch", "File size mismatch for ${entry.name}")
+                            }
+                            if (!expected.sha256.isNullOrBlank() &&
+                                !actualSha256.equals(expected.sha256, ignoreCase = true)
+                            ) {
+                                throw BackupException("checksum_mismatch", "SHA-256 mismatch for ${entry.name}")
                             }
                         }
-                        media.name.endsWith(".motion.mp4") -> {
-                            if (!videoValidator(media)) {
-                                throw BackupException("unreadable_media", "Unreadable motion video in archive: ${media.name}")
-                            }
-                        }
-                        else -> throw BackupException("corrupt_archive", "Unexpected media file: ${media.name}")
+
+                        processed++
+                        onProgress(10 + processed * 80 / totalSteps, 100)
                     }
                 }
-                val extractedAudio = sandboxAudioDir.listFiles()?.filter { it.isFile } ?: emptyList()
-                for (audio in extractedAudio) {
-                    if (!isAllowedAudioFileName(audio.name)) {
-                        throw BackupException("corrupt_archive", "Unexpected audio file: ${audio.name}")
-                    }
-                    if (!audioValidator(audio)) {
-                        throw BackupException("unreadable_media", "Unreadable audio in archive: ${audio.name}")
-                    }
-                }
-                val extractedVoice = sandboxVoiceDir.listFiles()?.filter { it.isFile } ?: emptyList()
-                for (voice in extractedVoice) {
-                    if (!isAllowedVoiceFileName(voice.name)) {
-                        throw BackupException("corrupt_archive", "Unexpected voice file: ${voice.name}")
-                    }
-                    if (!voiceValidator(voice)) {
-                        throw BackupException("unreadable_media", "Unreadable voice note in archive: ${voice.name}")
-                    }
-                }
-
-                val sandboxHasVault = sandboxVaultHeader.isFile ||
-                    sandboxVaultPrimaryState.isFile ||
-                    sandboxVaultDecoyState.isFile ||
-                    (sandboxVaultMedia.isDirectory &&
-                        sandboxVaultMedia.walkTopDown().any { it.isFile })
-                if (sandboxHasVault && replaceLocalVault) {
-                    if (!sandboxVaultHeader.isFile) {
-                        throw BackupException("corrupt_archive", "Vault archive is missing vault_header.json")
-                    }
-                    try {
-                        val headerJson = JSONObject(sandboxVaultHeader.readText(StandardCharsets.UTF_8))
-                        if (headerJson.optInt("version", -1) < 1) {
-                            throw BackupException("corrupt_archive", "Invalid vault_header.json version")
-                        }
-                    } catch (e: BackupException) {
-                        throw e
-                    } catch (_: Exception) {
-                        throw BackupException("corrupt_archive", "Invalid vault_header.json")
-                    }
-                    if (sandboxVaultPrimaryState.isFile && !isReadableVaultStateFile(sandboxVaultPrimaryState)) {
-                        throw BackupException("corrupt_archive", "Invalid WYVS header in vault_state_primary.enc")
-                    }
-                    if (sandboxVaultDecoyState.isFile && !isReadableVaultStateFile(sandboxVaultDecoyState)) {
-                        throw BackupException("corrupt_archive", "Invalid WYVS header in vault_state_decoy.enc")
-                    }
-                    for (subName in listOf("primary", "decoy")) {
-                        val subDir = File(sandboxVaultMedia, subName)
-                        if (subDir.isDirectory) {
-                            subDir.listFiles()?.filter { it.isFile }?.forEach { wyvm ->
-                                if (!isAllowedVaultMediaFileName(wyvm.name)) {
-                                    throw BackupException("corrupt_archive", "Unexpected vault file: ${wyvm.name}")
-                                }
-                                if (!vaultMediaValidator(wyvm)) {
-                                    throw BackupException("unreadable_media", "Unreadable vault media: ${wyvm.name}")
-                                }
-                            }
-                        }
-                    }
-                }
-
-                processed++
-                emitRestoreStep(processed)
-
-                // 仅当调用方显式同意替换且归档确实包含完整合法暗室数据时才覆盖本机暗室，恢复无暗室老包绝不误删本机暗室！
-                val effectiveReplaceVault = replaceLocalVault && sandboxHasVault
-
-                // 最终两阶段事务日志切换：先排空写盘队列再拿独占锁，WAL 失效与暗室重置严格同步在独占写锁内部完成
-                runExclusiveSwap {
-                    performAtomicSwapWithTxLog(
-                        filesDir = filesDir,
-                        sandboxDir = sandboxDir,
-                        rollbackDir = rollbackDir,
-                        sessionId = sessionId,
-                        replaceVault = effectiveReplaceVault,
-                        onBeforeFinalizeSwap = onBeforeFinalizeSwap,
-                        simulateCrashBeforeCommit = simulateCrashBeforeCommit,
-                        rollbackItemFailureHook = rollbackItemFailureHook,
-                        simulateCrashAfterRolledBackMarker = simulateCrashAfterRolledBackMarker,
-                        onVaultReplaced = onVaultReplaced,
-                        onInvalidateStateWal = onInvalidateStateWal,
-                    )
-                }
-
-                processed++
-                emitRestoreStep(processed)
             }
+
+            // 校验所有解压后的 JSON 与媒体文件可读性
+            val sandboxLibrary = File(sandboxDir, ENTRY_LIBRARY)
+            val sandboxMemories = File(sandboxDir, ENTRY_MEMORIES)
+            val sandboxRituals = File(sandboxDir, ENTRY_RITUALS)
+            val sandboxVaultHeader = File(sandboxDir, ENTRY_VAULT_HEADER)
+            val sandboxVaultPrimaryState = File(sandboxDir, ENTRY_VAULT_STATE_PRIMARY)
+            val sandboxVaultDecoyState = File(sandboxDir, ENTRY_VAULT_STATE_DECOY)
+            val sandboxVaultMedia = File(sandboxDir, "vault_media")
+
+            if (sandboxLibrary.isFile) {
+                val rawLib = sandboxLibrary.readText(StandardCharsets.UTF_8)
+                val remapped = try {
+                    remapLibraryStateJson(
+                        rawJson = rawLib,
+                        targetPhotosDir = File(filesDir, "user_photos"),
+                        sandboxPhotosDir = sandboxPhotosDir,
+                        targetAudioDir = File(filesDir, "user_audio"),
+                        sandboxAudioDir = sandboxAudioDir,
+                    )
+                } catch (_: Exception) {
+                    throw BackupException("corrupt_archive", "Invalid library_state.json")
+                }
+                writeTextSynced(sandboxLibrary, remapped)
+                try {
+                    JSONObject(sandboxLibrary.readText(StandardCharsets.UTF_8))
+                } catch (_: Exception) {
+                    throw BackupException("corrupt_archive", "Remapped library_state.json failed validation")
+                }
+            }
+            if (sandboxMemories.isFile) {
+                try {
+                    JSONObject(sandboxMemories.readText(StandardCharsets.UTF_8))
+                } catch (_: Exception) {
+                    throw BackupException("corrupt_archive", "Invalid memories_state.json")
+                }
+                if (archiveInput != null) {
+                    requireArchivedVoiceFiles(sandboxMemories.readBytes(), sandboxVoiceDir)
+                }
+            }
+            if (sandboxRituals.isFile) {
+                val rawRituals = sandboxRituals.readText(StandardCharsets.UTF_8)
+                val remappedRituals = try {
+                    remapRitualsStateJson(
+                        rawJson = rawRituals,
+                        targetPhotosDir = File(filesDir, "user_photos"),
+                        sandboxPhotosDir = sandboxPhotosDir,
+                    )
+                } catch (_: Exception) {
+                    throw BackupException("corrupt_archive", "Invalid rituals_state.json")
+                }
+                writeTextSynced(sandboxRituals, remappedRituals)
+                try {
+                    JSONObject(sandboxRituals.readText(StandardCharsets.UTF_8))
+                } catch (_: Exception) {
+                    throw BackupException("corrupt_archive", "Remapped rituals_state.json failed validation")
+                }
+            }
+            if (sandboxVaultHeader.isFile) {
+                try {
+                    JSONObject(sandboxVaultHeader.readText(StandardCharsets.UTF_8))
+                } catch (_: Exception) {
+                    throw BackupException("corrupt_archive", "Invalid vault_header.json")
+                }
+            }
+
+            val extractedMedia = sandboxPhotosDir.listFiles()?.filter { it.isFile } ?: emptyList()
+            for (media in extractedMedia) {
+                when {
+                    media.name.endsWith(".photo") -> {
+                        if (!imageValidator(media)) {
+                            throw BackupException("unreadable_media", "Unreadable photo in archive: ${media.name}")
+                        }
+                    }
+                    media.name.endsWith(".motion.mp4") -> {
+                        if (!videoValidator(media)) {
+                            throw BackupException("unreadable_media", "Unreadable motion video in archive: ${media.name}")
+                        }
+                    }
+                    else -> throw BackupException("corrupt_archive", "Unexpected media file: ${media.name}")
+                }
+            }
+            val extractedAudio = sandboxAudioDir.listFiles()?.filter { it.isFile } ?: emptyList()
+            for (audio in extractedAudio) {
+                if (!isAllowedAudioFileName(audio.name)) {
+                    throw BackupException("corrupt_archive", "Unexpected audio file: ${audio.name}")
+                }
+                if (!audioValidator(audio)) {
+                    throw BackupException("unreadable_media", "Unreadable audio in archive: ${audio.name}")
+                }
+            }
+            val extractedVoice = sandboxVoiceDir.listFiles()?.filter { it.isFile } ?: emptyList()
+            for (voice in extractedVoice) {
+                if (!isAllowedVoiceFileName(voice.name)) {
+                    throw BackupException("corrupt_archive", "Unexpected voice file: ${voice.name}")
+                }
+                if (!voiceValidator(voice)) {
+                    throw BackupException("unreadable_media", "Unreadable voice note in archive: ${voice.name}")
+                }
+            }
+
+            val sandboxHasVault = sandboxVaultHeader.isFile ||
+                sandboxVaultPrimaryState.isFile ||
+                sandboxVaultDecoyState.isFile ||
+                (sandboxVaultMedia.isDirectory &&
+                    sandboxVaultMedia.walkTopDown().any { it.isFile })
+            if (sandboxHasVault && replaceLocalVault) {
+                if (!sandboxVaultHeader.isFile) {
+                    throw BackupException("corrupt_archive", "Vault archive is missing vault_header.json")
+                }
+                try {
+                    val headerJson = JSONObject(sandboxVaultHeader.readText(StandardCharsets.UTF_8))
+                    if (headerJson.optInt("version", -1) < 1) {
+                        throw BackupException("corrupt_archive", "Invalid vault_header.json version")
+                    }
+                } catch (e: BackupException) {
+                    throw e
+                } catch (_: Exception) {
+                    throw BackupException("corrupt_archive", "Invalid vault_header.json")
+                }
+                if (sandboxVaultPrimaryState.isFile && !isReadableVaultStateFile(sandboxVaultPrimaryState)) {
+                    throw BackupException("corrupt_archive", "Invalid WYVS header in vault_state_primary.enc")
+                }
+                if (sandboxVaultDecoyState.isFile && !isReadableVaultStateFile(sandboxVaultDecoyState)) {
+                    throw BackupException("corrupt_archive", "Invalid WYVS header in vault_state_decoy.enc")
+                }
+                for (subName in listOf("primary", "decoy")) {
+                    val subDir = File(sandboxVaultMedia, subName)
+                    if (subDir.isDirectory) {
+                        subDir.listFiles()?.filter { it.isFile }?.forEach { wyvm ->
+                            if (!isAllowedVaultMediaFileName(wyvm.name)) {
+                                throw BackupException("corrupt_archive", "Unexpected vault file: ${wyvm.name}")
+                            }
+                            if (!vaultMediaValidator(wyvm)) {
+                                throw BackupException("unreadable_media", "Unreadable vault media: ${wyvm.name}")
+                            }
+                        }
+                    }
+                }
+            }
+
+            onProgress(95, 100)
+
+            // 仅当调用方显式同意替换且归档确实包含完整合法暗室数据时才覆盖本机暗室，恢复无暗室老包绝不误删本机暗室！
+            val effectiveReplaceVault = replaceLocalVault && sandboxHasVault
+
+            // 最终两阶段事务日志切换：先排空写盘队列再拿独占锁，WAL 失效与暗室重置严格同步在独占写锁内部完成
+            runExclusiveSwap {
+                performAtomicSwapWithTxLog(
+                    filesDir = filesDir,
+                    sandboxDir = sandboxDir,
+                    rollbackDir = rollbackDir,
+                    sessionId = sessionId,
+                    replaceVault = effectiveReplaceVault,
+                    onBeforeFinalizeSwap = onBeforeFinalizeSwap,
+                    simulateCrashBeforeCommit = simulateCrashBeforeCommit,
+                    rollbackItemFailureHook = rollbackItemFailureHook,
+                    simulateCrashAfterRolledBackMarker = simulateCrashAfterRolledBackMarker,
+                    onVaultReplaced = onVaultReplaced,
+                    onInvalidateStateWal = onInvalidateStateWal,
+                )
+            }
+
+            onProgress(100, 100)
         } finally {
             sandboxDir.deleteRecursively()
         }
@@ -2893,32 +3325,88 @@ internal object BackupArchiveEngine {
         )
     }
 
+    private fun extractStreamingBackup(
+        archiveInput: InputStream,
+        sandboxDir: File,
+        availableSpaceBytes: Long,
+        onProgress: (Int, Int) -> Unit,
+    ) {
+        val received = linkedMapOf<String, Pair<Long, String>>()
+        var manifest: JSONObject? = null
+        var remaining = (availableSpaceBytes - SPACE_SAFETY_MARGIN_BYTES).coerceAtLeast(0L)
+        val jsonLimit = 64L * 1024L * 1024L
+        val manifestFile = File(sandboxDir, ENTRY_MANIFEST)
+        ZipInputStream(archiveInput).use { zip ->
+            while (true) {
+                val entry = zip.nextEntry ?: break
+                val name = entry.name
+                if (manifest != null || received.size >= MAX_ARCHIVE_ENTRIES ||
+                    entry.isDirectory || !isSafeArchiveEntryPath(name) || name in received) {
+                    throw BackupException("corrupt_archive", "Unexpected device migration entry")
+                }
+                if (name == ENTRY_MANIFEST) {
+                    extractAndHash(zip, manifestFile, minOf(remaining, jsonLimit))
+                    manifest = JSONObject(manifestFile.readText(StandardCharsets.UTF_8))
+                    if (!manifestFile.delete()) throw BackupException("io_error", "Could not clear migration manifest")
+                } else {
+                    val destination = File(sandboxDir, name)
+                    destination.parentFile?.mkdirs()
+                    val limit = if (name.endsWith(".json")) minOf(remaining, jsonLimit) else remaining
+                    val record = extractAndHash(zip, destination, limit)
+                    received[name] = record
+                    remaining -= record.first
+                    onProgress(received.size, 0)
+                }
+            }
+            // The ZIP parser stops at the central directory. Read through the authenticated final chunk.
+            val buffer = ByteArray(IO_BUFFER_SIZE)
+            while (archiveInput.read(buffer) != -1) { /* bounded by the decrypting stream */ }
+        }
+        val index = manifest ?: throw BackupException("invalid_manifest", "Missing migration manifest")
+        val version = index.optInt("schemaVersion", -1)
+        if (version != SCHEMA_VERSION || (ENTRY_LIBRARY !in received && ENTRY_MEMORIES !in received)) {
+            throw BackupException("invalid_manifest", "Unsupported or incomplete migration snapshot")
+        }
+        val expected = parseExpectedFiles(index, version)
+        if (expected.keys != received.keys || expected.any { (name, record) ->
+                received[name] != (record.size to record.sha256)
+            }) {
+            throw BackupException("checksum_mismatch", "Migration snapshot checksum mismatch")
+        }
+    }
+
     private fun extractEntryAndHash(
         zf: ZipFile,
         entry: ZipEntry,
+        destFile: File,
+        remainingBudget: Long,
+    ): Pair<Long, String> = zf.getInputStream(entry).use { input ->
+        extractAndHash(input, destFile, remainingBudget)
+    }
+
+    private fun extractAndHash(
+        input: InputStream,
         destFile: File,
         remainingBudget: Long,
     ): Pair<Long, String> {
         val digest = MessageDigest.getInstance("SHA-256")
         val buffer = ByteArray(IO_BUFFER_SIZE)
         var written = 0L
-        zf.getInputStream(entry).use { input ->
-            FileOutputStream(destFile).use { out ->
-                while (true) {
-                    val read = input.read(buffer)
-                    if (read <= 0) break
-                    written += read.toLong()
-                    if (written > remainingBudget) {
-                        throw BackupException("insufficient_space", "Archive extraction exceeded available storage budget")
-                    }
-                    out.write(buffer, 0, read)
-                    digest.update(buffer, 0, read)
+        FileOutputStream(destFile).use { out ->
+            while (true) {
+                val read = input.read(buffer)
+                if (read <= 0) break
+                written += read.toLong()
+                if (written > remainingBudget) {
+                    throw BackupException("insufficient_space", "Archive extraction exceeded available storage budget")
                 }
-                out.flush()
-                try {
-                    out.fd.sync()
-                } catch (_: Exception) {
-                }
+                out.write(buffer, 0, read)
+                digest.update(buffer, 0, read)
+            }
+            out.flush()
+            try {
+                out.fd.sync()
+            } catch (_: Exception) {
             }
         }
         return written to toHex(digest.digest())

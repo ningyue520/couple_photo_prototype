@@ -10,6 +10,7 @@ import '../services/photo_palette_extractor.dart';
 import '../theme/app_motion.dart';
 import '../theme/app_theme.dart';
 import '../theme/gallery_theme_pack.dart';
+import '../utils/shader_warmup_service.dart';
 import 'optical_surface_card.dart';
 import 'spring_pressable.dart';
 
@@ -137,7 +138,6 @@ class InkSpreadPhotoFrame extends StatefulWidget {
   @visibleForTesting
   static void resetShaderCacheForTesting() {
     _InkSpreadPhotoFrameState._cachedProgram = null;
-    _InkSpreadPhotoFrameState._inFlightLoad = null;
     _InkSpreadPhotoFrameState._loadFailed = false;
   }
 
@@ -171,7 +171,6 @@ class InkSpreadPhotoFrame extends StatefulWidget {
 class _InkSpreadPhotoFrameState extends State<InkSpreadPhotoFrame>
     with SingleTickerProviderStateMixin, WidgetsBindingObserver {
   static ui.FragmentProgram? _cachedProgram;
-  static Future<ui.FragmentProgram>? _inFlightLoad;
   static bool _loadFailed = false;
 
   static const Curve _inkSpreadCurve = Cubic(0.22, 0.86, 0.32, 1.0);
@@ -273,13 +272,22 @@ class _InkSpreadPhotoFrameState extends State<InkSpreadPhotoFrame>
       if (_usesGlobalCache && _cachedProgram != null) {
         program = _cachedProgram!;
       } else if (_usesGlobalCache) {
-        final Future<ui.FragmentProgram> inFlight = _inFlightLoad ??=
-            ui.FragmentProgram.fromAsset(
+        final ui.FragmentProgram? loaded =
+            ShaderWarmupService.cachedProgram(
               InkSpreadPhotoFrame.shaderAssetPath,
-            ).whenComplete(() {
-              _inFlightLoad = null;
+            ) ??
+            await ShaderWarmupService.loadOrGet(
+              InkSpreadPhotoFrame.shaderAssetPath,
+            );
+        if (loaded == null) {
+          _loadFailed = true;
+          if (mounted && !_disposed) {
+            setState(() {
+              _shaderRuntimeFailed = true;
             });
-        final ui.FragmentProgram loaded = await inFlight;
+          }
+          return;
+        }
         _cachedProgram = loaded;
         program = loaded;
       } else {

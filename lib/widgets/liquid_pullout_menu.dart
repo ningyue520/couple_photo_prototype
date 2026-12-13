@@ -922,6 +922,8 @@ Future<T?> showLiquidPulloutMenu<T>({
   required BuildContext context,
   required AdaptivePhotoTheme theme,
   required List<LiquidPulloutMenuAction> actions,
+  List<LiquidPulloutMenuAction> topQuickActions = const <LiquidPulloutMenuAction>[],
+  List<LiquidPulloutMenuAction> bottomSplitActions = const <LiquidPulloutMenuAction>[],
   GlobalKey? anchorKey,
   Rect? anchorRect,
   bool dismissOnViewportResize = true,
@@ -935,7 +937,7 @@ Future<T?> showLiquidPulloutMenu<T>({
   LiquidGlassBackdropMetrics? canvasBlendBackdrop,
   double canvasBlendWeight = 0.0,
 }) {
-  if (actions.isEmpty) {
+  if (actions.isEmpty && topQuickActions.isEmpty && bottomSplitActions.isEmpty) {
     return Future<T?>.value(null);
   }
   final Rect? resolvedAnchorRect = _resolveGlobalRect(anchorKey) ?? anchorRect;
@@ -944,6 +946,8 @@ Future<T?> showLiquidPulloutMenu<T>({
     _LiquidPulloutMenuRoute<T>(
       theme: theme,
       actions: actions,
+      topQuickActions: topQuickActions,
+      bottomSplitActions: bottomSplitActions,
       anchorKey: anchorKey,
       initialAnchorRect: resolvedAnchorRect,
       reduceMotion: reduceMotion,
@@ -981,6 +985,8 @@ class _LiquidPulloutMenuRoute<T> extends PopupRoute<T> {
   _LiquidPulloutMenuRoute({
     required this.theme,
     required this.actions,
+    required this.topQuickActions,
+    required this.bottomSplitActions,
     required this.anchorKey,
     required this.initialAnchorRect,
     required this.reduceMotion,
@@ -997,6 +1003,8 @@ class _LiquidPulloutMenuRoute<T> extends PopupRoute<T> {
 
   final AdaptivePhotoTheme theme;
   final List<LiquidPulloutMenuAction> actions;
+  final List<LiquidPulloutMenuAction> topQuickActions;
+  final List<LiquidPulloutMenuAction> bottomSplitActions;
   final GlobalKey? anchorKey;
   final Rect? initialAnchorRect;
   final bool reduceMotion;
@@ -1038,6 +1046,8 @@ class _LiquidPulloutMenuRoute<T> extends PopupRoute<T> {
     return LiquidPulloutMenu(
       theme: theme,
       actions: actions,
+      topQuickActions: topQuickActions,
+      bottomSplitActions: bottomSplitActions,
       animation: animation,
       anchorKey: anchorKey,
       initialAnchorRect: initialAnchorRect,
@@ -1065,6 +1075,8 @@ class LiquidPulloutMenu extends StatefulWidget {
     super.key,
     required this.theme,
     required this.actions,
+    this.topQuickActions = const <LiquidPulloutMenuAction>[],
+    this.bottomSplitActions = const <LiquidPulloutMenuAction>[],
     required this.animation,
     required this.onRequestDismiss,
     this.anchorKey,
@@ -1082,6 +1094,8 @@ class LiquidPulloutMenu extends StatefulWidget {
 
   final AdaptivePhotoTheme theme;
   final List<LiquidPulloutMenuAction> actions;
+  final List<LiquidPulloutMenuAction> topQuickActions;
+  final List<LiquidPulloutMenuAction> bottomSplitActions;
   final Animation<double> animation;
   final VoidCallback onRequestDismiss;
   final GlobalKey? anchorKey;
@@ -1196,7 +1210,10 @@ class _LiquidPulloutMenuState extends State<LiquidPulloutMenu> {
   @override
   void didUpdateWidget(covariant LiquidPulloutMenu oldWidget) {
     super.didUpdateWidget(oldWidget);
-    if (oldWidget.actions.length != widget.actions.length) {
+    if (oldWidget.actions.length != widget.actions.length ||
+        oldWidget.topQuickActions.length != widget.topQuickActions.length ||
+        oldWidget.bottomSplitActions.length !=
+            widget.bottomSplitActions.length) {
       _scheduleMeasureContentHeight();
     }
   }
@@ -1327,13 +1344,29 @@ class _LiquidPulloutMenuState extends State<LiquidPulloutMenu> {
     final Color barrierColor = steadyGlass.barrierColor;
 
     // 预估首帧卡片高度按有效 textScale 缩放，消除 1.5x 大字号首帧背景框偏矮突跳。
+    final List<LiquidPulloutMenuAction> topQuick = widget.topQuickActions;
+    final List<LiquidPulloutMenuAction> bottomSplit = widget.bottomSplitActions;
+    final bool compactSpacing =
+        topQuick.isNotEmpty || bottomSplit.isNotEmpty;
+    final double estQuickRowH = topQuick.isNotEmpty
+        ? math.max(44.0, 38.0 * textScale) +
+              (widget.actions.isNotEmpty || bottomSplit.isNotEmpty ? 4.0 : 0.0)
+        : 0.0;
     final double estPrimaryRowH = math.max(44.0, 38.0 * textScale);
-    final double estSecondaryRowH = math.max(42.0, 35.0 * textScale);
+    final double estSecondaryRowH = math.max(44.0, 36.0 * textScale);
+    final double estBottomSplitH = bottomSplit.isNotEmpty
+        ? math.max(44.0, 38.0 * textScale) +
+              (widget.actions.isNotEmpty ? 4.0 : 0.0)
+        : 0.0;
     final double estimatedHeight =
-        12.0 +
+        (compactSpacing ? 4.0 : 12.0) +
+        estQuickRowH +
         primaryActions.length * estPrimaryRowH +
-        (primaryActions.isNotEmpty && secondaryActions.isNotEmpty ? 9.0 : 0.0) +
-        secondaryActions.length * estSecondaryRowH;
+        (primaryActions.isNotEmpty && secondaryActions.isNotEmpty
+            ? (compactSpacing ? 3.0 : 9.0)
+            : 0.0) +
+        secondaryActions.length * estSecondaryRowH +
+        estBottomSplitH;
     final double targetCardHeight =
         (_measuredCardHeight ?? estimatedHeight).clamp(56.0, geo.maxCardHeight);
     final double actualCardTop = geo.opensAbove
@@ -1378,26 +1411,61 @@ class _LiquidPulloutMenuState extends State<LiquidPulloutMenu> {
                 ),
                 child: Padding(
                   key: _measuredContentKey,
-                  padding: const EdgeInsets.symmetric(vertical: 6.0),
+                  padding: EdgeInsets.symmetric(
+                    vertical: compactSpacing ? 2.0 : 6.0,
+                  ),
                   child: Column(
                     mainAxisSize: MainAxisSize.min,
                     crossAxisAlignment: CrossAxisAlignment.stretch,
                     children: <Widget>[
+                      if (topQuick.isNotEmpty) ...<Widget>[
+                        Padding(
+                          key: const Key('liquid_menu_top_quick_row'),
+                          padding: const EdgeInsets.fromLTRB(6.0, 0.0, 6.0, 1.0),
+                          child: Row(
+                            children: <Widget>[
+                              for (int i = 0; i < topQuick.length; i++) ...<Widget>[
+                                if (i > 0) const SizedBox(width: 4.0),
+                                Expanded(
+                                  child: _LiquidQuickTileButton(
+                                    action: topQuick[i],
+                                    glass: steadyGlass,
+                                    onPressed: () =>
+                                        _handleActionTap(topQuick[i]),
+                                  ),
+                                ),
+                              ],
+                            ],
+                          ),
+                        ),
+                        if (widget.actions.isNotEmpty || bottomSplit.isNotEmpty)
+                          Padding(
+                            padding: const EdgeInsets.symmetric(
+                              horizontal: 14.0,
+                              vertical: 1.0,
+                            ),
+                            child: Container(
+                              height: 0.6,
+                              color: steadyGlass.dividerColor,
+                            ),
+                          ),
+                      ],
                       for (final LiquidPulloutMenuAction action
                           in primaryActions)
                         _LiquidMenuActionRow(
                           action: action,
                           glass: steadyGlass,
                           compact: false,
+                          dense: compactSpacing,
                           onPressed: () => _handleActionTap(action),
                         ),
                       if (primaryActions.isNotEmpty &&
                           secondaryActions.isNotEmpty) ...<Widget>[
                         Padding(
                           key: const Key('liquid_pullout_menu_divider'),
-                          padding: const EdgeInsets.symmetric(
+                          padding: EdgeInsets.symmetric(
                             horizontal: 14.0,
-                            vertical: 4.0,
+                            vertical: compactSpacing ? 1.0 : 4.0,
                           ),
                           child: Container(
                             height: 0.6,
@@ -1411,8 +1479,41 @@ class _LiquidPulloutMenuState extends State<LiquidPulloutMenu> {
                           action: action,
                           glass: steadyGlass,
                           compact: true,
+                          dense: compactSpacing,
                           onPressed: () => _handleActionTap(action),
                         ),
+                      if (bottomSplit.isNotEmpty) ...<Widget>[
+                        if (widget.actions.isNotEmpty)
+                          Padding(
+                            padding: const EdgeInsets.symmetric(
+                              horizontal: 14.0,
+                              vertical: 1.0,
+                            ),
+                            child: Container(
+                              height: 0.6,
+                              color: steadyGlass.dividerColor,
+                            ),
+                          ),
+                        Padding(
+                          key: const Key('liquid_menu_bottom_split_row'),
+                          padding: const EdgeInsets.fromLTRB(5.0, 1.0, 5.0, 0.0),
+                          child: Row(
+                            children: <Widget>[
+                              for (int i = 0; i < bottomSplit.length; i++) ...<Widget>[
+                                if (i > 0) const SizedBox(width: 4.0),
+                                Expanded(
+                                  child: _LiquidSplitBottomButton(
+                                    action: bottomSplit[i],
+                                    glass: steadyGlass,
+                                    onPressed: () =>
+                                        _handleActionTap(bottomSplit[i]),
+                                  ),
+                                ),
+                              ],
+                            ],
+                          ),
+                        ),
+                      ],
                     ],
                   ),
                 ),
@@ -1820,12 +1921,14 @@ class _LiquidMenuActionRow extends StatelessWidget {
     required this.action,
     required this.glass,
     required this.compact,
+    this.dense = false,
     required this.onPressed,
   });
 
   final LiquidPulloutMenuAction action;
   final AdaptiveLiquidGlassStyle glass;
   final bool compact;
+  final bool dense;
   final VoidCallback onPressed;
 
   @override
@@ -1839,6 +1942,14 @@ class _LiquidMenuActionRow extends StatelessWidget {
     final Color splashColor = action.isDestructive
         ? glass.destructiveSplashColor
         : glass.splashColor;
+    final double minRowHeight = dense ? 44.0 : (compact ? 42.0 : 44.0);
+    final double vPadding = dense ? 5.0 : (compact ? 7.5 : 9.0);
+    final double iconSize = dense
+        ? (compact ? 16.5 : 18.0)
+        : (compact ? 17.0 : 18.5);
+    final double fontSize = dense
+        ? (compact ? 13.2 : 13.6)
+        : (compact ? 13.5 : 14.0);
 
     return Semantics(
       button: true,
@@ -1853,17 +1964,17 @@ class _LiquidMenuActionRow extends StatelessWidget {
           splashColor: splashColor,
           highlightColor: splashColor,
           child: ConstrainedBox(
-            constraints: BoxConstraints(minHeight: compact ? 42.0 : 44.0),
+            constraints: BoxConstraints(minWidth: 44.0, minHeight: minRowHeight),
             child: Padding(
               padding: EdgeInsets.symmetric(
                 horizontal: 10.0,
-                vertical: compact ? 7.5 : 9.0,
+                vertical: vPadding,
               ),
               child: Row(
                 children: <Widget>[
                   Icon(
                     action.icon,
-                    size: compact ? 17.0 : 18.5,
+                    size: iconSize,
                     color: iconColor,
                   ),
                   const SizedBox(width: 11.0),
@@ -1874,8 +1985,8 @@ class _LiquidMenuActionRow extends StatelessWidget {
                       overflow: TextOverflow.ellipsis,
                       style: ThemeTypography.bodyStyle(
                         color: textColor,
-                        fontSize: compact ? 13.5 : 14.0,
-                        height: 1.25,
+                        fontSize: fontSize,
+                        height: dense ? 1.2 : 1.25,
                         fontWeight: compact ? FontWeight.w400 : FontWeight.w500,
                       ),
                     ),
@@ -1909,6 +2020,129 @@ class _LiquidMenuActionRow extends StatelessWidget {
                   ],
                 ],
               ),
+            ),
+          ),
+        ),
+      ),
+    );
+  }
+}
+
+class _LiquidQuickTileButton extends StatelessWidget {
+  const _LiquidQuickTileButton({
+    required this.action,
+    required this.glass,
+    required this.onPressed,
+  });
+
+  final LiquidPulloutMenuAction action;
+  final AdaptiveLiquidGlassStyle glass;
+  final VoidCallback onPressed;
+
+  @override
+  Widget build(BuildContext context) {
+    final Color fgColor = action.isDestructive
+        ? glass.dangerColor
+        : (action.accentTint ? glass.accentColor : glass.iconColor);
+    final Color splashColor = action.isDestructive
+        ? glass.destructiveSplashColor
+        : glass.splashColor;
+    return Semantics(
+      button: true,
+      excludeSemantics: true,
+      label: action.semanticLabel ?? action.label,
+      child: InkWell(
+        key: action.key,
+        onTap: onPressed,
+        borderRadius: BorderRadius.circular(12.0),
+        splashColor: splashColor,
+        highlightColor: splashColor,
+        child: ConstrainedBox(
+          constraints: const BoxConstraints(minWidth: 44.0, minHeight: 44.0),
+          child: Padding(
+            padding: const EdgeInsets.symmetric(horizontal: 2.0, vertical: 3.0),
+            child: Column(
+              mainAxisSize: MainAxisSize.min,
+              mainAxisAlignment: MainAxisAlignment.center,
+              children: <Widget>[
+                Icon(action.icon, size: 17.0, color: fgColor),
+                const SizedBox(height: 2.0),
+                Text(
+                  action.label,
+                  maxLines: 1,
+                  overflow: TextOverflow.ellipsis,
+                  textAlign: TextAlign.center,
+                  style: ThemeTypography.metaStyle(
+                    color: glass.textPrimary,
+                    fontSize: 10.2,
+                    height: 1.15,
+                    fontWeight: FontWeight.w500,
+                  ),
+                ),
+              ],
+            ),
+          ),
+        ),
+      ),
+    );
+  }
+}
+
+class _LiquidSplitBottomButton extends StatelessWidget {
+  const _LiquidSplitBottomButton({
+    required this.action,
+    required this.glass,
+    required this.onPressed,
+  });
+
+  final LiquidPulloutMenuAction action;
+  final AdaptiveLiquidGlassStyle glass;
+  final VoidCallback onPressed;
+
+  @override
+  Widget build(BuildContext context) {
+    final Color textColor = action.isDestructive
+        ? glass.dangerColor
+        : glass.textPrimary;
+    final Color iconColor = action.isDestructive
+        ? glass.dangerColor
+        : (action.accentTint ? glass.accentColor : glass.iconColor);
+    final Color splashColor = action.isDestructive
+        ? glass.destructiveSplashColor
+        : glass.splashColor;
+    return Semantics(
+      button: true,
+      excludeSemantics: true,
+      label: action.semanticLabel ?? action.label,
+      child: InkWell(
+        key: action.key,
+        onTap: onPressed,
+        borderRadius: BorderRadius.circular(12.0),
+        splashColor: splashColor,
+        highlightColor: splashColor,
+        child: ConstrainedBox(
+          constraints: const BoxConstraints(minWidth: 44.0, minHeight: 44.0),
+          child: Padding(
+            padding: const EdgeInsets.symmetric(horizontal: 6.0, vertical: 5.0),
+            child: Row(
+              mainAxisAlignment: MainAxisAlignment.center,
+              children: <Widget>[
+                Icon(action.icon, size: 15.5, color: iconColor),
+                const SizedBox(width: 4.0),
+                Flexible(
+                  child: Text(
+                    action.label,
+                    maxLines: 1,
+                    overflow: TextOverflow.ellipsis,
+                    style: ThemeTypography.bodyStyle(
+                      color: textColor,
+                      fontSize: 12.2,
+                      height: 1.18,
+                      fontWeight: FontWeight.w500,
+                    ),
+                  ),
+                ),
+              ],
             ),
           ),
         ),

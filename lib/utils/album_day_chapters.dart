@@ -121,6 +121,19 @@ class AlbumDayChapterBuilder {
     return List<AlbumDayChapter>.unmodifiable(chapters);
   }
 
+  /// 解析单张照片用于「全选当天」的归属日期键（`YYYY-MM-DD`，无有效日期返回 [undatedDateKey]）。
+  ///
+  /// 优先采用显式合法的 `dateLabel`（兼顾用户批量修订后的显示日期）；
+  /// 若 `dateLabel` 为空或非日期文本，则按真实拍摄/创建时间（`takenAtMs > capturedAtEpochMs > createdAtMs`）回退，
+  /// 避免空日期误匹配全部日期照片。
+  static String resolvePhotoSelectionDateKey(PhotoItem photo) {
+    final fromLabel = _parseDateLabelKey(photo.dateLabel);
+    if (fromLabel != null) {
+      return fromLabel;
+    }
+    return resolvePhotoDateKey(photo);
+  }
+
   /// 解析单张照片所属自然日键（`YYYY-MM-DD`，无有效日期返回 [undatedDateKey]）。
   static String resolvePhotoDateKey(PhotoItem photo) {
     final taken = photo.takenAtMs;

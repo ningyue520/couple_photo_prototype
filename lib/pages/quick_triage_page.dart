@@ -23,6 +23,7 @@ import '../widgets/glass_toast.dart';
 import '../widgets/optical_surface_card.dart';
 import '../widgets/spring_pressable.dart';
 import '../widgets/surface_texture_layer.dart';
+import '../widgets/triage_deck_controls.dart';
 import 'photo_compare_page.dart';
 
 /// 闪电滑卡筛图退出结果：用于在调用方（如 [AlbumPage]）仍在树上的上下文展示 5 秒撤销条。
@@ -84,8 +85,7 @@ class QuickTriagePage extends StatefulWidget {
 
 class _QuickTriagePageState extends State<QuickTriagePage>
     with SingleTickerProviderStateMixin {
-  static const double _swipeThreshold = 86.0;
-  static const double _velocityThreshold = 620.0;
+  static const double _swipeThreshold = TriageSwipePhysics.horizontalThreshold;
 
   final ValueNotifier<Offset> _dragOffset = ValueNotifier<Offset>(Offset.zero);
   late final AnimationController _cardAnimCtrl;
@@ -352,27 +352,19 @@ class _QuickTriagePageState extends State<QuickTriagePage>
 
   void _handlePanEnd(DragEndDetails details) {
     if (_isAnimatingOut || _currentIndex >= _photos.length) return;
-    final offset = _dragOffset.value;
-    final velocity = details.velocity.pixelsPerSecond;
-
-    final bool swipeUpHeart =
-        (offset.dy < -_swipeThreshold &&
-            offset.dy.abs() >= offset.dx.abs() * 0.85) ||
-        (velocity.dy < -_velocityThreshold &&
-            velocity.dy.abs() >= velocity.dx.abs());
-    final bool swipeRightKeep =
-        offset.dx > _swipeThreshold || velocity.dx > _velocityThreshold;
-    final bool swipeLeftDelete =
-        offset.dx < -_swipeThreshold || velocity.dx < -_velocityThreshold;
-
-    if (swipeUpHeart) {
-      _triggerAction(_TriageAction.heart);
-    } else if (swipeRightKeep) {
-      _triggerAction(_TriageAction.keep);
-    } else if (swipeLeftDelete) {
-      _triggerAction(_TriageAction.delete);
-    } else {
-      _springBackToCenter();
+    final TriageSwipeIntent? intent = TriageSwipePhysics.evaluateSwipeIntent(
+      offset: _dragOffset.value,
+      velocity: details.velocity.pixelsPerSecond,
+    );
+    switch (intent) {
+      case TriageSwipeIntent.superLike:
+        _triggerAction(_TriageAction.heart);
+      case TriageSwipeIntent.keep:
+        _triggerAction(_TriageAction.keep);
+      case TriageSwipeIntent.discard:
+        _triggerAction(_TriageAction.delete);
+      case null:
+        _springBackToCenter();
     }
   }
 

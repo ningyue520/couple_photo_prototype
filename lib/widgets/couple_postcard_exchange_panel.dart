@@ -76,17 +76,8 @@ String resolveExchangeDiarySaveNotice({
   if (pendingOutbound) {
     return '$subject已本地保存，待连接后同步';
   }
-  final SyncTransportKind? transportKind = store.activeTransport?.kind;
-  if (transportKind == SyncTransportKind.webdav &&
-      !store.hasLiveConnectedPeer) {
-    return '$subject已上传至云端网盘，待伴侣拉取';
-  }
   if (store.hasLiveConnectedPeer) {
     return isVoice ? '语音留声已贴上明信片并同步' : '交换日记已落纸同步';
-  }
-  if (transportKind == SyncTransportKind.cloud &&
-      store.activeTransport!.connectionState.isReadyForTransfer) {
-    return '$subject已上传至云端，待伴侣上线同步';
   }
   return '$subject已本地保存，待连接后同步';
 }
@@ -103,6 +94,8 @@ class CouplePostcardExchangePanel extends StatefulWidget {
     this.onStopVoice,
     this.onRecordVoice,
     this.legacyWhispers = const <WhisperNote>[],
+    this.archivedEntries = const <ExchangeDiaryEntry>[],
+    this.historyOnly = false,
     this.legacyVoiceNote,
     this.onToggleLegacyVoice,
     this.isLegacyVoicePlaying = false,
@@ -126,6 +119,8 @@ class CouplePostcardExchangePanel extends StatefulWidget {
   final VoidCallback? onStopVoice;
   final Future<void> Function()? onRecordVoice;
   final List<WhisperNote> legacyWhispers;
+  final List<ExchangeDiaryEntry> archivedEntries;
+  final bool historyOnly;
   final VoiceNoteAttachment? legacyVoiceNote;
   final VoidCallback? onToggleLegacyVoice;
   final bool isLegacyVoicePlaying;
@@ -546,6 +541,7 @@ class _CouplePostcardExchangePanelState
     int sessionToken,
   ) async {
     if (!mounted || sessionToken != _playbackSessionToken) return;
+    if (_isLocalHistory(entry)) return;
     final ExchangeDiaryEntry latestEntry =
         widget.store.mergeEngine.diaryEntryById(entry.entryId) ?? entry;
     final bool shouldAckListened =
@@ -673,9 +669,16 @@ class _CouplePostcardExchangePanelState
     return AnimatedBuilder(
       animation: widget.store,
       builder: (context, _) {
-        final entries = widget.store.mergeEngine.diaryEntriesForPhoto(
-          widget.photoId,
-        );
+        final byId = <String, ExchangeDiaryEntry>{
+          for (final entry in widget.archivedEntries) entry.entryId: entry,
+          if (!widget.historyOnly)
+            for (final entry in widget.store.mergeEngine.diaryEntriesForPhoto(widget.photoId))
+              entry.entryId: entry,
+        };
+        final entries = byId.values.toList()..sort((a, b) {
+          final byTime = a.createdAtMs.compareTo(b.createdAtMs);
+          return byTime != 0 ? byTime : a.entryId.compareTo(b.entryId);
+        });
         final exchangeEntryIds = entries.map((entry) => entry.entryId).toSet();
         final legacyWhispers = widget.legacyWhispers
             .where((note) => !exchangeEntryIds.contains(note.noteId))
@@ -704,7 +707,7 @@ class _CouplePostcardExchangePanelState
                       crossAxisAlignment: CrossAxisAlignment.start,
                       children: <Widget>[
                         Text(
-                          '明信片背面 · 双人交换日记',
+                          widget.historyOnly ? '历史交换日记' : '明信片背面 · 双人交换日记',
                           maxLines: 2,
                           overflow: TextOverflow.ellipsis,
                           style: ThemeTypography.sectionHeadingStyle(
@@ -969,7 +972,7 @@ class _CouplePostcardExchangePanelState
                 ),
               ],
               const SizedBox(height: 8),
-              Row(
+              if (!widget.historyOnly) Row(
                 key: widget.inputBarZoneKey,
                 crossAxisAlignment: CrossAxisAlignment.center,
                 children: <Widget>[
@@ -1391,6 +1394,10 @@ class _CouplePostcardExchangePanelState
     );
   }
 
+  bool _isLocalHistory(ExchangeDiaryEntry entry) => widget.historyOnly ||
+      (widget.archivedEntries.any((saved) => saved.entryId == entry.entryId) &&
+          widget.store.mergeEngine.diaryEntryById(entry.entryId) == null);
+
   Widget _buildDiaryEntryCard(ExchangeDiaryEntry entry) {
     final isMine = entry.authorMemberId == widget.store.myMemberId;
     final author = _memberName(entry.authorMemberId);
@@ -1462,7 +1469,9 @@ class _CouplePostcardExchangePanelState
                 ),
               ),
               const SizedBox(width: 6),
-              if (postmarkLabel != null)
+              if (_isLocalHistory(entry))
+                const Text('历史')
+              else if (postmarkLabel != null)
                 _GentlePostmarkStamp(
                   key: Key('diary_postmark_${entry.entryId}'),
                   theme: widget.theme,
@@ -1520,7 +1529,7 @@ class _CouplePostcardExchangePanelState
             Builder(
               builder: (context) {
                 final int rollbackRev = _highlightRollbackRev[entry.entryId] ?? 0;
-                final bool canEditHighlight = _canEditDiaryHighlights;
+                final bool canEditHighlight = !_isLocalHistory(entry) && _canEditDiaryHighlights;
                 return MorandiHighlightText(
                   key: ValueKey<String>(
                     rollbackRev == 0
@@ -2637,16 +2646,6 @@ class _AlbumCollabModeSheetContentState
     }
     if (store.hasLiveConnectedPeer) {
       return '已连线 · 自动加密同步';
-    }
-    final SyncTransportKind kind = store.space.transportKind;
-    final CoupleSyncStatus status = store.syncStatus;
-    if (kind == SyncTransportKind.webdav ||
-        status == CoupleSyncStatus.webdavSyncing) {
-      return '网盘加密同步';
-    }
-    if (kind == SyncTransportKind.cloud ||
-        status == CoupleSyncStatus.cloudRealtime) {
-      return '云端加密同步';
     }
     if (store.hasPendingOfflineQueue) {
       return '待同步 ${store.pendingOfflineOpCount} 项 · 连同 Wi-Fi 自动传';

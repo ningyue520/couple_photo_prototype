@@ -3,11 +3,14 @@ import 'dart:async';
 import 'package:flutter/foundation.dart';
 import 'package:flutter/services.dart';
 
+import '../data/offline_geo_catalog.dart';
 import '../models/album_model.dart';
+import '../models/couple_space_model.dart';
 import '../models/vision_cluster_model.dart';
 import 'album_library_store.dart';
 import 'diagnostic_log_service.dart';
 import 'memory_interaction_store.dart';
+import 'sync/couple_space_store.dart';
 
 /// 100% 离线端侧智能识图（ML Kit Bundled）与原生 SQLite WAL/FTS 中文检索桥接服务。
 ///
@@ -17,6 +20,23 @@ import 'memory_interaction_store.dart';
 /// - `syncSearchIndex({upserts, removePhotoIds, rebuildAll})` -> `{ok, indexedCount, engine}`
 /// - `querySearchIndex({query, limit})` -> `{matches, engine}`
 class OfflineVisionService {
+  static Map<String, List<ExchangeDiaryEntry>> searchableSharedDiary(CoupleSpaceStore? space) {
+    if (space == null || !space.isPaired) return const {};
+    final engine = space.mergeEngine;
+    final entries = <String, List<ExchangeDiaryEntry>>{};
+    for (final entry in engine.allDiaryEntries) {
+      final canonical = engine.resolveCanonicalPhotoId(entry.photoId);
+      final photo = engine.photos[canonical];
+      if (photo == null || !photo.isVisibleTo(space.myMemberId) ||
+          photo.layer != SpaceIsolationLayer.shared ||
+          engine.albums[photo.albumId]?.layer != SpaceIsolationLayer.shared ||
+          engine.diaryLayerById(entry.entryId) != SpaceIsolationLayer.shared) {
+        continue;
+      }
+      entries.putIfAbsent(canonical, () => <ExchangeDiaryEntry>[]).add(entry);
+    }
+    return entries;
+  }
   OfflineVisionService({MethodChannel? channel})
     : _channel = channel ?? _defaultChannel;
 
@@ -282,18 +302,35 @@ class OfflineVisionService {
   Future<({bool ok, int indexedCount, String engine})> syncSearchIndex(
     AlbumLibraryStore libraryStore,
     MemoryInteractionStore interactionStore, {
+    CoupleSpaceStore? coupleSpaceStore,
     bool rebuildAll = false,
     Iterable<String> removePhotoIds = const <String>[],
   }) async {
     final entries = _collectPublicActiveEntries(libraryStore);
     final upserts = <Map<String, dynamic>>[];
+    final isPaired = coupleSpaceStore?.isPaired ?? false;
+    final diary = searchableSharedDiary(coupleSpaceStore);
     for (final entry in entries) {
       final p = entry.photo;
       final whispers = interactionStore.whispersFor(p);
-      final whispersText = whispers
-          .map((w) => w.text.trim())
+      final canonical = coupleSpaceStore?.mergeEngine.resolveCanonicalPhotoId(p.id) ?? p.id;
+      final sharedDiary = <ExchangeDiaryEntry>[
+        ...?diary[canonical],
+        ...interactionStore.archivedExchangeDiaryFor(p.id),
+      ];
+      final whispersText = <String>[
+        ...whispers.map((w) => w.text.trim()),
+        ...sharedDiary.map((e) => e.text.trim()),
+      ]
           .where((t) => t.isNotEmpty)
           .join(' ');
+      final hasWhisper = whispers.isNotEmpty || sharedDiary.any((e) => e.text.trim().isNotEmpty);
+      final hasVoice = interactionStore.hasVoiceNote(p.id) || sharedDiary.any((e) => e.hasVoiceNote);
+      final isMutualHeart = isPaired && coupleSpaceStore!.dualHeartStateOf(p.id).isMutual;
+      final resolvedCity =
+          OfflineGeoCatalog.resolvePhoto(p)?.city.trim() ??
+          p.resolvedCity?.trim() ??
+          '';
       final autoTagsText = _buildSearchableAutoTagsText(p);
       upserts.add(<String, dynamic>{
         'photoId': p.id,
@@ -306,6 +343,11 @@ class OfflineVisionService {
         'whispersText': whispersText,
         'autoTagsText': autoTagsText,
         'faceCount': p.faceCount ?? 0,
+        'hasWhisper': hasWhisper,
+        'hasVoice': hasVoice,
+        'isMutualHeart': isMutualHeart,
+        'isMotion': p.isMotion,
+        if (resolvedCity.isNotEmpty) 'resolvedCity': resolvedCity,
         if (p.sha256 != null && p.sha256!.isNotEmpty) 'sha256': p.sha256,
         if (p.dHash != null && p.dHash!.isNotEmpty) 'dHash': p.dHash,
       });
@@ -379,19 +421,39 @@ class OfflineVisionService {
     }
   }
 
-  /// 调用原生 SQLite WAL + FTS5/FTS4/普通表中文 2-gram 毫秒级检索。
+  /// 调用原生 SQLite WAL + FTS5/FTS4/普通表中文 2-gram 毫秒级检索（支持不打字纯胶囊直筛）。
   Future<List<SearchIndexMatch>> querySearchIndex(
     String query, {
     int limit = 60,
+    bool onlyWithWhisper = false,
+    bool onlyWithVoice = false,
+    bool onlyMutualHeart = false,
+    bool onlyMotion = false,
+    String? city,
   }) async {
     final cleanQuery = query.trim();
-    if (cleanQuery.isEmpty) return const <SearchIndexMatch>[];
+    final cleanCity = city?.trim();
+    final hasFacets =
+        onlyWithWhisper ||
+        onlyWithVoice ||
+        onlyMutualHeart ||
+        onlyMotion ||
+        (cleanCity != null && cleanCity.isNotEmpty);
+    if (cleanQuery.isEmpty && !hasFacets) return const <SearchIndexMatch>[];
     try {
       final raw = await _channel.invokeMethod<Object?>(
         'querySearchIndex',
         <String, dynamic>{
           'query': cleanQuery,
           'limit': limit.clamp(1, 200),
+          if (hasFacets)
+            'facets': <String, dynamic>{
+              if (onlyWithWhisper) 'hasWhisper': true,
+              if (onlyWithVoice) 'hasVoice': true,
+              if (onlyMutualHeart) 'isMutualHeart': true,
+              if (onlyMotion) 'isMotion': true,
+              if (cleanCity != null && cleanCity.isNotEmpty) 'city': cleanCity,
+            },
         },
       );
       if (raw is! Map) return const <SearchIndexMatch>[];

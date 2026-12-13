@@ -493,6 +493,8 @@ class TabletAlbumSplitView extends StatelessWidget {
     this.onOpenCoView,
     this.headerExtraBadge,
     this.couplePaired = false,
+    this.gridColumns,
+    this.onCycleGridColumns,
     required this.rightStage,
   });
 
@@ -526,6 +528,8 @@ class TabletAlbumSplitView extends StatelessWidget {
   final VoidCallback? onOpenCoView;
   final Widget? headerExtraBadge;
   final bool couplePaired;
+  final int? gridColumns;
+  final VoidCallback? onCycleGridColumns;
   final Widget rightStage;
 
   @override
@@ -847,6 +851,7 @@ class TabletAlbumSplitView extends StatelessWidget {
                                 label: featuredCount > 0
                                     ? '精选 $featuredCount'
                                     : '精选',
+                                leadingIcon: Icons.favorite_rounded,
                                 active:
                                     photoFilter == AlbumPhotoFilter.featured,
                                 theme: theme,
@@ -904,6 +909,16 @@ class TabletAlbumSplitView extends StatelessWidget {
                                 theme: theme,
                                 onTap: onToggleChapterByDay,
                               ),
+                              if (gridColumns != null &&
+                                  onCycleGridColumns != null)
+                                _RailFilterChip(
+                                  key: const Key('album_column_count_toggle'),
+                                  label: '${gridColumns!}列',
+                                  leadingIcon: Icons.grid_view_rounded,
+                                  active: layoutMode == AlbumLayoutMode.grid,
+                                  theme: theme,
+                                  onTap: onCycleGridColumns!,
+                                ),
                               if (onToggleReorder != null)
                                 _RailFilterChip(
                                   key: const Key('album_sort_mode_chip'),
@@ -1163,12 +1178,14 @@ class _RailFilterChip extends StatelessWidget {
   const _RailFilterChip({
     super.key,
     required this.label,
+    this.leadingIcon,
     required this.active,
     required this.theme,
     required this.onTap,
   });
 
   final String label;
+  final IconData? leadingIcon;
   final bool active;
   final AdaptivePhotoTheme theme;
   final VoidCallback onTap;
@@ -1196,15 +1213,28 @@ class _RailFilterChip extends StatelessWidget {
               width: 0.6,
             ),
           ),
-          child: Text(
-            label,
-            maxLines: 1,
-            softWrap: false,
-            style: ThemeTypography.metaStyle(
-              fontSize: 11.4,
-              fontWeight: active ? FontWeight.w600 : FontWeight.w500,
-              color: active ? theme.controlActiveFg : theme.textPrimary,
-            ),
+          child: Row(
+            mainAxisSize: MainAxisSize.min,
+            children: <Widget>[
+              if (leadingIcon != null) ...<Widget>[
+                Icon(
+                  leadingIcon,
+                  size: 11.5,
+                  color: active ? theme.controlActiveFg : theme.accent,
+                ),
+                const SizedBox(width: 3),
+              ],
+              Text(
+                label,
+                maxLines: 1,
+                softWrap: false,
+                style: ThemeTypography.metaStyle(
+                  fontSize: 11.4,
+                  fontWeight: active ? FontWeight.w600 : FontWeight.w500,
+                  color: active ? theme.controlActiveFg : theme.textPrimary,
+                ),
+              ),
+            ],
           ),
         ),
       ),
@@ -1243,6 +1273,8 @@ class AlbumModeHeaderDelegate extends SliverPersistentHeaderDelegate {
     this.coupleCollabBadge,
     this.onOpenCoupleTriage,
     this.onOpenCoView,
+    this.gridColumns,
+    this.onCycleGridColumns,
   });
 
   final AlbumModel album;
@@ -1273,6 +1305,8 @@ class AlbumModeHeaderDelegate extends SliverPersistentHeaderDelegate {
   final Widget? coupleCollabBadge;
   final VoidCallback? onOpenCoupleTriage;
   final VoidCallback? onOpenCoView;
+  final int? gridColumns;
+  final VoidCallback? onCycleGridColumns;
 
   bool get _showSecondaryBar => album.photos.isNotEmpty;
 
@@ -1323,7 +1357,7 @@ class AlbumModeHeaderDelegate extends SliverPersistentHeaderDelegate {
       blurSigma: 0,
       enableBlur: false,
       fillColor: theme.glassFillElevated,
-      padding: const EdgeInsets.all(2.5),
+      padding: EdgeInsets.all(compact ? 1.5 : 2.5),
       child: Row(
         mainAxisSize: MainAxisSize.min,
         children: <Widget>[
@@ -1338,6 +1372,7 @@ class AlbumModeHeaderDelegate extends SliverPersistentHeaderDelegate {
             key: const Key('album_filter_featured'),
             label: featuredCount > 0 ? '精选 $featuredCount' : '精选',
             active: photoFilter == AlbumPhotoFilter.featured,
+            leadingIcon: Icons.favorite_rounded,
             compact: compact,
             onTap: () => onFilterChanged(AlbumPhotoFilter.featured),
           ),
@@ -1445,7 +1480,7 @@ class AlbumModeHeaderDelegate extends SliverPersistentHeaderDelegate {
         windowSpec.isTabletDevice && !windowSpec.useLeftNavRail;
     final double hPad = isTabletPortraitStage
         ? windowSpec.horizontalPadding
-        : (compact ? 12.0 : 16.0);
+        : (compact ? 10.0 : 16.0);
     final Widget bar = MediaQuery.withClampedTextScaling(
       maxScaleFactor: 1.15,
       child: Container(
@@ -1653,6 +1688,85 @@ class AlbumModeHeaderDelegate extends SliverPersistentHeaderDelegate {
                             filterToggle,
                             const SizedBox(width: 8),
                             chapterToggle,
+                            if (gridColumns != null &&
+                                onCycleGridColumns != null) ...<Widget>[
+                              const SizedBox(width: 8),
+                              Semantics(
+                                button: true,
+                                label: '切换网格列数，当前${gridColumns!}列',
+                                child: SpringPressable(
+                                  key: const Key('album_column_count_toggle'),
+                                  onTap: onCycleGridColumns!,
+                                  borderRadius: 999,
+                                  rippleColor: theme.accent,
+                                  child: ConstrainedBox(
+                                    constraints: const BoxConstraints(
+                                      minHeight: 40,
+                                    ),
+                                    child: Center(
+                                      widthFactor: 1.0,
+                                      child: Container(
+                                        padding: EdgeInsets.symmetric(
+                                          horizontal: compact ? 8.5 : 10.5,
+                                          vertical: 5.0,
+                                        ),
+                                        decoration: BoxDecoration(
+                                          borderRadius:
+                                              BorderRadius.circular(999),
+                                          color:
+                                              layoutMode == AlbumLayoutMode.grid
+                                              ? theme.accent.withValues(
+                                                  alpha: theme.isLight
+                                                      ? 0.14
+                                                      : 0.24,
+                                                )
+                                              : theme.cardSurfaceBg,
+                                          border: Border.all(
+                                            color:
+                                                layoutMode ==
+                                                    AlbumLayoutMode.grid
+                                                ? theme.accent.withValues(
+                                                    alpha: 0.42,
+                                                  )
+                                                : theme.cardBorderColor,
+                                            width: theme.cardBorderWidth,
+                                          ),
+                                        ),
+                                        child: Row(
+                                          mainAxisSize: MainAxisSize.min,
+                                          children: <Widget>[
+                                            Icon(
+                                              Icons.grid_view_rounded,
+                                              size: 12,
+                                              color:
+                                                  layoutMode ==
+                                                      AlbumLayoutMode.grid
+                                                  ? theme.accent
+                                                  : theme.textSecondary,
+                                            ),
+                                            const SizedBox(width: 4),
+                                            Text(
+                                              '${gridColumns!}列',
+                                              maxLines: 1,
+                                              softWrap: false,
+                                              style: ThemeTypography.metaStyle(
+                                                fontSize: compact ? 11.0 : 11.5,
+                                                fontWeight: FontWeight.w600,
+                                                color:
+                                                    layoutMode ==
+                                                        AlbumLayoutMode.grid
+                                                    ? theme.accent
+                                                    : theme.textPrimary,
+                                              ),
+                                            ),
+                                          ],
+                                        ),
+                                      ),
+                                    ),
+                                  ),
+                                ),
+                              ),
+                            ],
                             if (onToggleReorder != null) ...<Widget>[
                               const SizedBox(width: 8),
                               Semantics(
@@ -1787,7 +1901,7 @@ class AlbumModeHeaderDelegate extends SliverPersistentHeaderDelegate {
                                 widthFactor: 1.0,
                                 child: Container(
                                   padding: EdgeInsets.symmetric(
-                                    horizontal: compact ? 8.5 : 10,
+                                    horizontal: compact ? 6.5 : 10,
                                     vertical: 5.0,
                                   ),
                                   decoration: BoxDecoration(
@@ -1804,7 +1918,7 @@ class AlbumModeHeaderDelegate extends SliverPersistentHeaderDelegate {
                                     softWrap: false,
                                     style: ThemeTypography.monoMetaStyle(
                                       color: theme.accent,
-                                      fontSize: compact ? 10.8 : 11.4,
+                                      fontSize: compact ? 10.2 : 11.4,
                                       fontWeight: FontWeight.w600,
                                       letterSpacing: 0.4,
                                     ),
@@ -1827,7 +1941,6 @@ class AlbumModeHeaderDelegate extends SliverPersistentHeaderDelegate {
         ),
       ),
     );
-    if (!pinned) return bar;
     return RepaintBoundary(child: bar);
   }
 
@@ -1882,7 +1995,10 @@ class AlbumModeHeaderDelegate extends SliverPersistentHeaderDelegate {
     required VoidCallback onTap,
     required bool compact,
     bool showMotionIcon = false,
+    IconData? leadingIcon,
   }) {
+    final IconData? resolvedIcon =
+        leadingIcon ?? (showMotionIcon ? Icons.motion_photos_on_rounded : null);
     return Builder(
       builder: (context) {
         final bool reduceMotion = AppMotion.reduceMotionOf(context);
@@ -1900,7 +2016,7 @@ class AlbumModeHeaderDelegate extends SliverPersistentHeaderDelegate {
                   : const Duration(milliseconds: 220),
               curve: Curves.easeOutCubic,
               padding: EdgeInsets.symmetric(
-                horizontal: compact ? 7.0 : 9.5,
+                horizontal: compact ? 5.0 : 9.5,
                 vertical: 6.0,
               ),
               decoration: BoxDecoration(
@@ -1910,18 +2026,18 @@ class AlbumModeHeaderDelegate extends SliverPersistentHeaderDelegate {
               child: Row(
                 mainAxisSize: MainAxisSize.min,
                 children: <Widget>[
-                  if (showMotionIcon) ...<Widget>[
+                  if (resolvedIcon != null) ...<Widget>[
                     Icon(
-                      Icons.motion_photos_on_rounded,
-                      size: compact ? 10.5 : 11.5,
+                      resolvedIcon,
+                      size: compact ? 9.5 : 11.5,
                       color: active ? theme.controlActiveFg : theme.accent,
                     ),
-                    SizedBox(width: compact ? 2 : 3),
+                    SizedBox(width: compact ? 1.5 : 3),
                   ],
                   Text(
                     label,
                     style: TextStyle(
-                      fontSize: compact ? 11.0 : 11.8,
+                      fontSize: compact ? 10.2 : 11.8,
                       fontWeight: active ? FontWeight.w600 : FontWeight.w400,
                       color: active
                           ? theme.controlActiveFg
@@ -1950,6 +2066,7 @@ class AlbumModeHeaderDelegate extends SliverPersistentHeaderDelegate {
         oldDelegate.motionCount != motionCount ||
         oldDelegate.featuredCount != featuredCount ||
         oldDelegate.chapterByDayEnabled != chapterByDayEnabled ||
+        oldDelegate.gridColumns != gridColumns ||
         oldDelegate.couplePaired != couplePaired ||
         oldDelegate.coupleCollabBadge != coupleCollabBadge ||
         (oldDelegate.onOpenCoupleTriage == null) !=

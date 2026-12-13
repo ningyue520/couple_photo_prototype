@@ -576,6 +576,8 @@ class _HomeMomentsTabState extends State<HomeMomentsTab> {
         windowSpec.isTabletDevice && !isTabletLandscape;
     final bool isPhoneLandscape = windowSpec.isPhoneLandscape;
     final bool isTabletWide = windowSpec.isTabletDevice;
+    final double screenHeight = MediaQuery.sizeOf(context).height;
+    final bool compactHeight = !isTabletWide && screenHeight < 680.0;
     final bool isWide = screenWidth >= 520;
     final double hPad = windowSpec.isTabletDevice
         ? windowSpec.horizontalPadding
@@ -638,14 +640,19 @@ class _HomeMomentsTabState extends State<HomeMomentsTab> {
     final bucketSummary = _resolveBucketSummaryMemoized(rituals);
     final int totalBucket = bucketSummary.total;
     final int doneBucket = bucketSummary.done;
+    final sealed = rituals?.sealedTimeCapsules ?? const <TimeCapsuleEntry>[];
+    final int readyCapsules = sealed.where((c) => c.isDueAt(now)).length;
+    final int sealedCapsules = sealed.length - readyCapsules;
 
     final Widget bucketTile = _MomentsFeatureTile(
       tileKey: const Key('moments_card_bucket_list'),
       icon: Icons.checklist_rounded,
       title: '恋爱 100 件小事',
       subtitle: '已点亮 $doneBucket / $totalBucket · 成就墙',
+      topRightBadge: '$doneBucket/$totalBucket',
       theme: theme,
       isPreview: false,
+      compactHeight: compactHeight,
       onTap: () {
         V3HapticsBridge.trigger('light_tap');
         widget.onOpenBucketList?.call();
@@ -658,8 +665,10 @@ class _HomeMomentsTabState extends State<HomeMomentsTab> {
       subtitle: litCityCount > 0
           ? '已点亮 $litCityCount 城 · 年度画报'
           : '已点亮 0 城 · 离线地图',
+      topRightBadge: '$litCityCount 城',
       theme: theme,
       isPreview: false,
+      compactHeight: compactHeight,
       onTap: () {
         V3HapticsBridge.trigger('light_tap');
         widget.onOpenFootprintAndAnnual?.call();
@@ -670,8 +679,10 @@ class _HomeMomentsTabState extends State<HomeMomentsTab> {
       icon: Icons.mail_outline_rounded,
       title: '时光胶囊信',
       subtitle: _formatCapsuleCardSubtitle(rituals, now),
+      topRightBadge: readyCapsules > 0 ? '$readyCapsules 封可启' : null,
       theme: theme,
       isPreview: false,
+      compactHeight: compactHeight,
       onTap: () {
         V3HapticsBridge.trigger('light_tap');
         widget.onOpenTimeCapsules?.call();
@@ -686,6 +697,7 @@ class _HomeMomentsTabState extends State<HomeMomentsTab> {
           : '${store.albums.length} 本影集 · 配乐重温',
       theme: theme,
       isPreview: false,
+      compactHeight: compactHeight,
       onTap: () {
         V3HapticsBridge.trigger('light_tap');
         widget.onOpenTheaterHub(
@@ -700,6 +712,7 @@ class _HomeMomentsTabState extends State<HomeMomentsTab> {
       subtitle: '时光纵轴 · 自动收录重要时刻',
       theme: theme,
       isPreview: false,
+      compactHeight: compactHeight,
       onTap: () {
         V3HapticsBridge.trigger('light_tap');
         widget.onOpenMilestones?.call();
@@ -712,6 +725,7 @@ class _HomeMomentsTabState extends State<HomeMomentsTab> {
       subtitle: '纯色皮肤预览与一键添桌',
       theme: theme,
       isPreview: false,
+      compactHeight: compactHeight,
       onTap: () {
         V3HapticsBridge.trigger('light_tap');
         widget.onOpenWidgetStudio();
@@ -727,15 +741,12 @@ class _HomeMomentsTabState extends State<HomeMomentsTab> {
         milestonesSquareTile,
         widgetStudioSquareTile,
       ];
-      final double clampedTextScale = MediaQuery.textScalerOf(
-        context,
-      ).scale(1.0).clamp(1.0, 1.2);
-      final double tileHeight = 108.0 + (clampedTextScale - 1.0) * 44.0;
+      final double rowGap = compactHeight ? 6 : 9;
       final List<Widget> rows = <Widget>[];
       for (int i = 0; i < tiles.length; i += columns) {
         final List<Widget> rowChildren = <Widget>[];
         for (int c = 0; c < columns; c++) {
-          if (c > 0) rowChildren.add(const SizedBox(width: 10));
+          if (c > 0) rowChildren.add(const SizedBox(width: 9));
           final int idx = i + c;
           rowChildren.add(
             Expanded(
@@ -745,10 +756,9 @@ class _HomeMomentsTabState extends State<HomeMomentsTab> {
             ),
           );
         }
-        if (rows.isNotEmpty) rows.add(const SizedBox(height: 10));
+        if (rows.isNotEmpty) rows.add(SizedBox(height: rowGap));
         rows.add(
-          SizedBox(
-            height: tileHeight,
+          IntrinsicHeight(
             child: Row(
               crossAxisAlignment: CrossAxisAlignment.stretch,
               children: rowChildren,
@@ -795,68 +805,94 @@ class _HomeMomentsTabState extends State<HomeMomentsTab> {
       );
     }
 
-    Widget buildTabletCountdownStrip({required double rightPaneWidth}) {
-      final sealed = rituals?.sealedTimeCapsules ?? const <TimeCapsuleEntry>[];
-      final int readyCapsules = sealed.where((c) => c.isDueAt(now)).length;
-      final int sealedCapsules = sealed.length - readyCapsules;
+    Widget buildTabletCountdownStrip() {
       final int totalFrames = allEntries.length;
-      final bool useTwoByTwoMetrics = rightPaneWidth < 430.0;
       return OpticalSurfaceCard(
         key: const Key('moments_tablet_countdown_card'),
         theme: theme,
         borderRadius: theme.cardRadius,
         color: theme.cardSurfaceBg,
         compact: true,
-        padding: const EdgeInsets.fromLTRB(18, 16, 18, 16),
-        child: Column(
-          crossAxisAlignment: CrossAxisAlignment.stretch,
-          mainAxisSize: MainAxisSize.min,
+        padding: const EdgeInsets.fromLTRB(18, 15, 18, 15),
+        child: Row(
+          crossAxisAlignment: CrossAxisAlignment.center,
           children: <Widget>[
-            Row(
-              crossAxisAlignment: CrossAxisAlignment.center,
+            Expanded(
+              child: Column(
+                crossAxisAlignment: CrossAxisAlignment.start,
+                mainAxisSize: MainAxisSize.min,
+                children: <Widget>[
+                  buildCoupleAwareWidget(
+                    (isCouplePaired) => Text(
+                      store.togetherDays != null
+                          ? (isCouplePaired
+                                ? '并肩相伴第 ${store.togetherDays} 天'
+                                : '记录时光第 ${store.togetherDays} 天')
+                          : '光影手账总览',
+                      maxLines: 2,
+                      overflow: TextOverflow.ellipsis,
+                      style: ThemeTypography.titleStyle(
+                        color: theme.textPrimary,
+                        fontSize: 18,
+                      ),
+                    ),
+                  ),
+                  const SizedBox(height: 4),
+                  Text(
+                    readyCapsules > 0
+                        ? '$readyCapsules 封时光胶囊已到期可启封 · 共 ${store.anniversaries.length} 个纪念日'
+                        : sealedCapsules > 0
+                            ? '$sealedCapsules 封胶囊静待启封 · 把温柔按日收藏'
+                            : (monthPhotoDayCount > 0
+                                  ? '本月已点亮 $monthPhotoDayCount 个光影瞬间 · 累计 $totalFrames 帧'
+                                  : '在左侧轻点任意一天，或记录一个值得记住的纪念日'),
+                    maxLines: 2,
+                    overflow: TextOverflow.ellipsis,
+                    style: ThemeTypography.metaStyle(
+                      color: theme.textSecondary,
+                      fontSize: 12,
+                    ),
+                  ),
+                ],
+              ),
+            ),
+            const SizedBox(width: 10),
+            Wrap(
+              spacing: 8,
+              runSpacing: 6,
+              alignment: WrapAlignment.end,
               children: <Widget>[
-                Expanded(
-                  child: Column(
-                    crossAxisAlignment: CrossAxisAlignment.start,
-                    mainAxisSize: MainAxisSize.min,
-                    children: <Widget>[
-                      buildCoupleAwareWidget(
-                        (isCouplePaired) => Text(
-                          store.togetherDays != null
-                              ? (isCouplePaired
-                                    ? '并肩相伴第 ${store.togetherDays} 天'
-                                    : '记录时光第 ${store.togetherDays} 天')
-                              : '光影手账总览',
-                          maxLines: 1,
-                          overflow: TextOverflow.ellipsis,
-                          style: ThemeTypography.titleStyle(
-                            color: theme.textPrimary,
-                            fontSize: 18,
-                          ),
-                        ),
+                SpringPressable(
+                  key: const Key('moments_countdown_anniversary_pill'),
+                  onTap: widget.onOpenAnniversaries,
+                  borderRadius: 999,
+                  rippleColor: theme.accent,
+                  child: Container(
+                    padding: const EdgeInsets.symmetric(
+                      horizontal: 11,
+                      vertical: 6,
+                    ),
+                    decoration: BoxDecoration(
+                      borderRadius: BorderRadius.circular(999),
+                      color: theme.accent.withValues(
+                        alpha: theme.isLight ? 0.10 : 0.18,
                       ),
-                      const SizedBox(height: 4),
-                      Text(
-                        readyCapsules > 0
-                            ? '$readyCapsules 封时光胶囊已到期可启封 · 共 ${store.anniversaries.length} 个纪念日'
-                            : sealedCapsules > 0
-                                ? '$sealedCapsules 封胶囊静待启封 · 把温柔按日收藏'
-                                : (monthPhotoDayCount > 0
-                                      ? '本月已点亮 $monthPhotoDayCount 个光影瞬间 · 累计 $totalFrames 帧'
-                                      : '在左侧月历轻点任意一天，或记录一个值得记住的纪念日'),
-                        maxLines: 1,
-                        overflow: TextOverflow.ellipsis,
-                        style: ThemeTypography.metaStyle(
-                          color: theme.textSecondary,
-                          fontSize: 12,
-                        ),
+                      border: Border.all(
+                        color: theme.cardBorderColor,
+                        width: theme.cardBorderWidth,
                       ),
-                    ],
+                    ),
+                    child: Text(
+                      '${store.anniversaries.length} 个纪念日',
+                      style: ThemeTypography.metaStyle(
+                        color: theme.accent,
+                        fontSize: 11.5,
+                        fontWeight: FontWeight.w600,
+                      ),
+                    ),
                   ),
                 ),
-                if (latestPhotoDate != null &&
-                    selectedDayEntries.isEmpty) ...<Widget>[
-                  const SizedBox(width: 10),
+                if (latestPhotoDate != null && selectedDayEntries.isEmpty)
                   SpringPressable(
                     onTap: () => _jumpToDate(latestPhotoDate),
                     borderRadius: 999,
@@ -884,101 +920,8 @@ class _HomeMomentsTabState extends State<HomeMomentsTab> {
                       ),
                     ),
                   ),
-                ],
               ],
             ),
-            const SizedBox(height: 12),
-            if (useTwoByTwoMetrics)
-              Column(
-                key: const Key('moments_tablet_metrics_2x2'),
-                crossAxisAlignment: CrossAxisAlignment.stretch,
-                children: <Widget>[
-                  IntrinsicHeight(
-                    child: Row(
-                      crossAxisAlignment: CrossAxisAlignment.stretch,
-                      children: <Widget>[
-                        Expanded(
-                          child: _TabletMomentsMetricChip(
-                            theme: theme,
-                            label: '本月瞬间',
-                            value: '$monthPhotoFrameCount 帧',
-                          ),
-                        ),
-                        const SizedBox(width: 8),
-                        Expanded(
-                          child: _TabletMomentsMetricChip(
-                            theme: theme,
-                            label: '纪念日',
-                            value: '${store.anniversaries.length} 个',
-                          ),
-                        ),
-                      ],
-                    ),
-                  ),
-                  const SizedBox(height: 8),
-                  IntrinsicHeight(
-                    child: Row(
-                      crossAxisAlignment: CrossAxisAlignment.stretch,
-                      children: <Widget>[
-                        Expanded(
-                          child: _TabletMomentsMetricChip(
-                            theme: theme,
-                            label: '百事志',
-                            value: '$doneBucket / $totalBucket',
-                          ),
-                        ),
-                        const SizedBox(width: 8),
-                        Expanded(
-                          child: _TabletMomentsMetricChip(
-                            theme: theme,
-                            label: '点亮城市',
-                            value: '$litCityCount 城',
-                          ),
-                        ),
-                      ],
-                    ),
-                  ),
-                ],
-              )
-            else
-              IntrinsicHeight(
-                child: Row(
-                  crossAxisAlignment: CrossAxisAlignment.stretch,
-                  children: <Widget>[
-                    Expanded(
-                      child: _TabletMomentsMetricChip(
-                        theme: theme,
-                        label: '本月瞬间',
-                        value: '$monthPhotoFrameCount 帧',
-                      ),
-                    ),
-                    const SizedBox(width: 8),
-                    Expanded(
-                      child: _TabletMomentsMetricChip(
-                        theme: theme,
-                        label: '纪念日',
-                        value: '${store.anniversaries.length} 个',
-                      ),
-                    ),
-                    const SizedBox(width: 8),
-                    Expanded(
-                      child: _TabletMomentsMetricChip(
-                        theme: theme,
-                        label: '百事志',
-                        value: '$doneBucket / $totalBucket',
-                      ),
-                    ),
-                    const SizedBox(width: 8),
-                    Expanded(
-                      child: _TabletMomentsMetricChip(
-                        theme: theme,
-                        label: '点亮城市',
-                        value: '$litCityCount 城',
-                      ),
-                    ),
-                  ],
-                ),
-              ),
           ],
         ),
       );
@@ -987,9 +930,9 @@ class _HomeMomentsTabState extends State<HomeMomentsTab> {
     final Widget headerRow = Padding(
       padding: EdgeInsets.fromLTRB(
         hPad,
-        isTabletLandscape ? 12 : 10,
+        isTabletLandscape ? 12 : (compactHeight ? 4 : 10),
         hPad,
-        10,
+        compactHeight ? 5 : 10,
       ),
       child: Row(
         crossAxisAlignment: CrossAxisAlignment.end,
@@ -1015,11 +958,11 @@ class _HomeMomentsTabState extends State<HomeMomentsTab> {
                       overflow: TextOverflow.ellipsis,
                       style: ThemeTypography.titleStyle(
                         color: theme.textPrimary,
-                        fontSize: 24,
+                        fontSize: compactHeight ? 19.5 : 24,
                         letterSpacing: theme.pack.titleLetterSpacing * 0.8,
                       ),
                     ),
-                    const SizedBox(height: 2),
+                    SizedBox(height: compactHeight ? 1 : 2),
                     buildCoupleAwareWidget((isCouplePaired) {
                       final String ownerLabel = resolveMomentsOwnerLabel(
                         isCouplePaired,
@@ -1032,7 +975,7 @@ class _HomeMomentsTabState extends State<HomeMomentsTab> {
                         overflow: TextOverflow.ellipsis,
                         style: ThemeTypography.metaStyle(
                           color: theme.textSecondary,
-                          fontSize: 12,
+                          fontSize: compactHeight ? 11 : 12,
                         ).copyWith(
                           fontFeatures: ThemeTypography.tabularFigures,
                         ),
@@ -1216,9 +1159,7 @@ class _HomeMomentsTabState extends State<HomeMomentsTab> {
                             child: Column(
                               crossAxisAlignment: CrossAxisAlignment.stretch,
                               children: <Widget>[
-                                buildTabletCountdownStrip(
-                                  rightPaneWidth: rightPaneWidth,
-                                ),
+                                buildTabletCountdownStrip(),
                                 const SizedBox(height: 12),
                                 ?tabletCoupleFeedSlot,
                                 if (onThisDayEntries.isNotEmpty) ...<Widget>[
@@ -1318,7 +1259,12 @@ class _HomeMomentsTabState extends State<HomeMomentsTab> {
             SliverToBoxAdapter(
               child: constrainStage(
                 Padding(
-                  padding: EdgeInsets.fromLTRB(hPad, 0, hPad, 12),
+                  padding: EdgeInsets.fromLTRB(
+                    hPad,
+                    0,
+                    hPad,
+                    compactHeight ? 8 : 12,
+                  ),
                   child: _buildJournalCalendarCard(
                     context: context,
                     theme: theme,
@@ -1338,6 +1284,7 @@ class _HomeMomentsTabState extends State<HomeMomentsTab> {
                     monthPhotoFrameCount: monthPhotoFrameCount,
                     weekPhotoDayCount: weekPhotoDayCount,
                     latestPhotoDate: latestPhotoDate,
+                    compactHeight: compactHeight,
                   ),
                 ),
               ),
@@ -1353,232 +1300,16 @@ class _HomeMomentsTabState extends State<HomeMomentsTab> {
                   ),
                 ),
               )
-            else ...<Widget>[
-              // 2. 中部：2×2 极净纯色四宫格轻卡（补齐 IntrinsicHeight + stretch 保证同行卡片严格等高）
+            else
               SliverToBoxAdapter(
                 child: constrainStage(
                   Padding(
-                    padding: EdgeInsets.fromLTRB(hPad, 0, hPad, 12),
-                    child: Column(
-                      children: <Widget>[
-                        IntrinsicHeight(
-                          child: Row(
-                            crossAxisAlignment: CrossAxisAlignment.stretch,
-                            children: <Widget>[
-                              Expanded(child: bucketTile),
-                              const SizedBox(width: 10),
-                              Expanded(child: footprintTile),
-                            ],
-                          ),
-                        ),
-                        const SizedBox(height: 10),
-                        IntrinsicHeight(
-                          child: Row(
-                            crossAxisAlignment: CrossAxisAlignment.stretch,
-                            children: <Widget>[
-                              Expanded(child: capsuleTile),
-                              const SizedBox(width: 10),
-                              Expanded(child: theaterTile),
-                            ],
-                          ),
-                        ),
-                      ],
-                    ),
-                  ),
-                ),
-              ),
-
-              // 3. 底部极简入口区：我们的里程碑 + 桌面杂志小组件（零红点、零数字徽章）
-              SliverToBoxAdapter(
-                child: constrainStage(
-                  Padding(
+                    key: const Key('moments_phone_six_entry_grid'),
                     padding: EdgeInsets.fromLTRB(hPad, 0, hPad, 0),
-                    child: Builder(
-                      builder: (context) {
-                        final milestonesTile = Semantics(
-                          button: true,
-                          label: '我们的里程碑，时光纵轴，自动收录重要时刻',
-                          child: SpringPressable(
-                            key: const Key('moments_milestones_entry'),
-                            onTap: () {
-                              V3HapticsBridge.trigger('light_tap');
-                              widget.onOpenMilestones?.call();
-                            },
-                            borderRadius: theme.cardRadius - 4,
-                            pressedScale: 0.985,
-                            rippleColor: theme.accent,
-                            child: OpticalSurfaceCard(
-                              theme: theme,
-                              borderRadius: theme.cardRadius - 4,
-                              color: theme.cardSurfaceBg,
-                              compact: true,
-                              padding: const EdgeInsets.fromLTRB(
-                                14,
-                                12,
-                                12,
-                                12,
-                              ),
-                              child: Row(
-                                children: <Widget>[
-                                  Container(
-                                    width: 34,
-                                    height: 34,
-                                    decoration: BoxDecoration(
-                                      shape: BoxShape.circle,
-                                      color: theme.accent.withValues(
-                                        alpha: theme.isLight ? 0.12 : 0.22,
-                                      ),
-                                    ),
-                                    child: Icon(
-                                      Icons.timeline_rounded,
-                                      size: 18,
-                                      color: theme.accent,
-                                    ),
-                                  ),
-                                  const SizedBox(width: 11),
-                                  Expanded(
-                                    child: Column(
-                                      crossAxisAlignment:
-                                          CrossAxisAlignment.start,
-                                      mainAxisSize: MainAxisSize.min,
-                                      children: <Widget>[
-                                        Text(
-                                          '我们的里程碑',
-                                          maxLines: 1,
-                                          overflow: TextOverflow.ellipsis,
-                                          style: ThemeTypography.bodyStyle(
-                                            color: theme.textPrimary,
-                                            fontSize: 14,
-                                            fontWeight: FontWeight.w600,
-                                          ),
-                                        ),
-                                        const SizedBox(height: 1.5),
-                                        Text(
-                                          '时光纵轴 · 自动收录重要时刻',
-                                          maxLines: 1,
-                                          overflow: TextOverflow.ellipsis,
-                                          style: ThemeTypography.metaStyle(
-                                            color: theme.textSecondary,
-                                            fontSize: 11.4,
-                                          ),
-                                        ),
-                                      ],
-                                    ),
-                                  ),
-                                  const SizedBox(width: 6),
-                                  Icon(
-                                    Icons.chevron_right_rounded,
-                                    size: 19,
-                                    color: theme.textSecondary,
-                                  ),
-                                ],
-                              ),
-                            ),
-                          ),
-                        );
-                        final widgetStudioTile = Semantics(
-                          button: true,
-                          label: '桌面杂志小组件，纯色皮肤预览与一键添桌',
-                          child: SpringPressable(
-                            key: const Key('moments_widget_studio_entry'),
-                            onTap: () {
-                              V3HapticsBridge.trigger('light_tap');
-                              widget.onOpenWidgetStudio();
-                            },
-                            borderRadius: theme.cardRadius - 4,
-                            pressedScale: 0.985,
-                            rippleColor: theme.accent,
-                            child: OpticalSurfaceCard(
-                              theme: theme,
-                              borderRadius: theme.cardRadius - 4,
-                              color: theme.cardSurfaceBg,
-                              compact: true,
-                              padding: const EdgeInsets.fromLTRB(
-                                14,
-                                12,
-                                12,
-                                12,
-                              ),
-                              child: Row(
-                                children: <Widget>[
-                                  Container(
-                                    width: 34,
-                                    height: 34,
-                                    decoration: BoxDecoration(
-                                      shape: BoxShape.circle,
-                                      color: theme.accent.withValues(
-                                        alpha: theme.isLight ? 0.12 : 0.22,
-                                      ),
-                                    ),
-                                    child: Icon(
-                                      Icons.widgets_outlined,
-                                      size: 18,
-                                      color: theme.accent,
-                                    ),
-                                  ),
-                                  const SizedBox(width: 11),
-                                  Expanded(
-                                    child: Column(
-                                      crossAxisAlignment:
-                                          CrossAxisAlignment.start,
-                                      mainAxisSize: MainAxisSize.min,
-                                      children: <Widget>[
-                                        Text(
-                                          '桌面杂志小组件',
-                                          maxLines: 1,
-                                          overflow: TextOverflow.ellipsis,
-                                          style: ThemeTypography.bodyStyle(
-                                            color: theme.textPrimary,
-                                            fontSize: 14,
-                                            fontWeight: FontWeight.w600,
-                                          ),
-                                        ),
-                                        const SizedBox(height: 1.5),
-                                        Text(
-                                          '2×2 / 4×2 / 4×4 纯色皮肤预览与一键添桌',
-                                          maxLines: 1,
-                                          overflow: TextOverflow.ellipsis,
-                                          style: ThemeTypography.metaStyle(
-                                            color: theme.textSecondary,
-                                            fontSize: 11.4,
-                                          ),
-                                        ),
-                                      ],
-                                    ),
-                                  ),
-                                  const SizedBox(width: 6),
-                                  Icon(
-                                    Icons.chevron_right_rounded,
-                                    size: 19,
-                                    color: theme.textSecondary,
-                                  ),
-                                ],
-                              ),
-                            ),
-                          ),
-                        );
-                        if (isTabletWide) {
-                          return Row(
-                            children: <Widget>[
-                              Expanded(child: milestonesTile),
-                              const SizedBox(width: 12),
-                              Expanded(child: widgetStudioTile),
-                            ],
-                          );
-                        }
-                        return Column(
-                          children: <Widget>[
-                            milestonesTile,
-                            const SizedBox(height: 10),
-                            widgetStudioTile,
-                          ],
-                        );
-                      },
-                    ),
+                    child: buildSixEntryGrid(columns: 2),
                   ),
                 ),
               ),
-            ],
 
             SliverToBoxAdapter(
               child: SizedBox(height: widget.safeBottom + 108),
@@ -2171,9 +1902,11 @@ class _HomeMomentsTabState extends State<HomeMomentsTab> {
     required int monthPhotoFrameCount,
     required int weekPhotoDayCount,
     required DateTime? latestPhotoDate,
+    bool compactHeight = false,
   }) {
     final bool reduceMotion = AppMotion.reduceMotionOf(context);
     final bool compact = screenWidth <= 345;
+    final double cardVPad = compactHeight ? 8 : 13;
     final bool isSelectedToday =
         _selectedDate.year == now.year &&
         _selectedDate.month == now.month &&
@@ -2193,9 +1926,9 @@ class _HomeMomentsTabState extends State<HomeMomentsTab> {
         key: const Key('moments_calendar_card'),
       padding: EdgeInsets.fromLTRB(
         compact ? 11 : 14,
-        13,
+        cardVPad,
         compact ? 11 : 14,
-        13,
+        cardVPad,
       ),
       decoration: BoxDecoration(
         borderRadius: BorderRadius.circular(theme.cardRadius),
@@ -2431,7 +2164,7 @@ class _HomeMomentsTabState extends State<HomeMomentsTab> {
               ),
             ],
           ),
-          const SizedBox(height: 6),
+          SizedBox(height: compactHeight ? 3 : 6),
 
           // 星期表头
           Row(
@@ -2452,7 +2185,7 @@ class _HomeMomentsTabState extends State<HomeMomentsTab> {
                 )
                 .toList(growable: false),
           ),
-          const SizedBox(height: 6),
+          SizedBox(height: compactHeight ? 3 : 6),
 
           // 方案 C：默认周日历单行 <-> 完整月视图平滑展开/收起
           AnimatedSize(
@@ -2480,6 +2213,7 @@ class _HomeMomentsTabState extends State<HomeMomentsTab> {
                     entriesByDate: entriesByDate,
                     visibleAnniversaries: visibleAnniversaries,
                     selectedKey: selectedKey,
+                    childAspectRatio: compactHeight ? 1.32 : 0.96,
                   ),
           ),
 
@@ -2527,7 +2261,7 @@ class _HomeMomentsTabState extends State<HomeMomentsTab> {
           ],
 
           // 极细拉手 / 展开收起切换区
-          const SizedBox(height: 7),
+          SizedBox(height: compactHeight ? 3 : 7),
           Semantics(
             button: true,
             label: _calendarExpanded ? '收起为周日历' : '展开完整月历',
@@ -2536,7 +2270,7 @@ class _HomeMomentsTabState extends State<HomeMomentsTab> {
               behavior: HitTestBehavior.opaque,
               onTap: _toggleCalendarExpanded,
               child: Padding(
-                padding: const EdgeInsets.symmetric(vertical: 4),
+                padding: EdgeInsets.symmetric(vertical: compactHeight ? 1.5 : 4),
                 child: Row(
                   mainAxisAlignment: MainAxisAlignment.center,
                   children: <Widget>[
@@ -2562,9 +2296,9 @@ class _HomeMomentsTabState extends State<HomeMomentsTab> {
             ),
           ),
 
-          const SizedBox(height: 4),
+          SizedBox(height: compactHeight ? 2 : 4),
           Divider(height: 1, color: theme.dividerColor),
-          const SizedBox(height: 10),
+          SizedBox(height: compactHeight ? 5 : 10),
 
           // 选中日期下方展开：当天照片胶片横带 / 弹性手风琴横栏 + 胶囊重温轻条 + 轻胶囊「放映这一天」
           _buildSelectedDayStrip(
@@ -2593,13 +2327,14 @@ class _HomeMomentsTabState extends State<HomeMomentsTab> {
     required Map<String, List<LibraryPhotoEntry>> entriesByDate,
     required Map<String, List<String>> visibleAnniversaries,
     required String selectedKey,
+    double childAspectRatio = 0.96,
   }) {
     return StaticMatrixGrid(
       key: const Key('moments_calendar_week_grid'),
       crossAxisCount: 7,
       crossAxisSpacing: 4.5,
       mainAxisSpacing: 5,
-      childAspectRatio: 0.96,
+      childAspectRatio: childAspectRatio,
       children: List<Widget>.generate(weekDays.length, (index) {
         final date = weekDays[index];
         return _buildDayGridItem(
@@ -3736,8 +3471,10 @@ class _MomentsFeatureTile extends StatelessWidget {
     required this.icon,
     required this.title,
     required this.subtitle,
+    this.topRightBadge,
     required this.theme,
     required this.isPreview,
+    this.compactHeight = false,
     required this.onTap,
   });
 
@@ -3745,14 +3482,17 @@ class _MomentsFeatureTile extends StatelessWidget {
   final IconData icon;
   final String title;
   final String subtitle;
+  final String? topRightBadge;
   final AdaptivePhotoTheme theme;
   final bool isPreview;
+  final bool compactHeight;
   final VoidCallback onTap;
 
   @override
   Widget build(BuildContext context) {
     final double cardRadius = theme.cardRadius - 4;
     final bool compact = MediaQuery.sizeOf(context).width <= 345;
+    final badgeText = topRightBadge?.trim();
     return MediaQuery.withClampedTextScaling(
       maxScaleFactor: 1.2,
       child: SpringPressable(
@@ -3766,12 +3506,17 @@ class _MomentsFeatureTile extends StatelessWidget {
           borderRadius: cardRadius,
           inset: theme.cardBorderWidth,
           child: Container(
-            padding: EdgeInsets.fromLTRB(
-              compact ? 11 : 13,
-              12,
-              compact ? 11 : 13,
-              12,
-            ),
+            constraints: compactHeight
+                ? const BoxConstraints(minHeight: 46)
+                : null,
+            padding: compactHeight
+                ? const EdgeInsets.fromLTRB(9, 6, 9, 6)
+                : EdgeInsets.fromLTRB(
+                    compact ? 11 : 12,
+                    10,
+                    compact ? 11 : 12,
+                    10,
+                  ),
             decoration: BoxDecoration(
               borderRadius: BorderRadius.circular(cardRadius),
               color: theme.cardSurfaceBg,
@@ -3781,15 +3526,106 @@ class _MomentsFeatureTile extends StatelessWidget {
               ),
               boxShadow: theme.opticalCardShadows(compact: true),
             ),
-            child: Column(
+            child: compactHeight
+                ? Column(
+                    crossAxisAlignment: CrossAxisAlignment.start,
+                    mainAxisSize: MainAxisSize.min,
+                    mainAxisAlignment: MainAxisAlignment.center,
+                    children: <Widget>[
+                      Row(
+                        children: <Widget>[
+                          Container(
+                            width: 22,
+                            height: 22,
+                            decoration: BoxDecoration(
+                              shape: BoxShape.circle,
+                              color: theme.accent.withValues(
+                                alpha: isPreview
+                                    ? (theme.isLight ? 0.08 : 0.14)
+                                    : (theme.isLight ? 0.14 : 0.24),
+                              ),
+                            ),
+                            child: Icon(
+                              icon,
+                              size: 13.0,
+                              color:
+                                  isPreview ? theme.textSecondary : theme.accent,
+                            ),
+                          ),
+                          const SizedBox(width: 5),
+                          Expanded(
+                            child: Text(
+                              title,
+                              maxLines: 1,
+                              overflow: TextOverflow.ellipsis,
+                              style: ThemeTypography.bodyStyle(
+                                color: theme.textPrimary,
+                                fontSize: 12.0,
+                                fontWeight: FontWeight.w600,
+                              ),
+                            ),
+                          ),
+                          if (!isPreview)
+                            Icon(
+                              Icons.chevron_right_rounded,
+                              size: 14.5,
+                              color: theme.accent,
+                            ),
+                        ],
+                      ),
+                      const SizedBox(height: 3),
+                      Row(
+                        children: <Widget>[
+                          Expanded(
+                            child: Text(
+                              subtitle,
+                              maxLines: 1,
+                              overflow: TextOverflow.ellipsis,
+                              style: ThemeTypography.metaStyle(
+                                color: theme.textSecondary,
+                                fontSize: 9.8,
+                              ),
+                            ),
+                          ),
+                          if (badgeText != null && badgeText.isNotEmpty)
+                            Container(
+                              margin: const EdgeInsets.only(left: 4),
+                              padding: const EdgeInsets.symmetric(
+                                horizontal: 5,
+                                vertical: 1,
+                              ),
+                              decoration: BoxDecoration(
+                                borderRadius: BorderRadius.circular(999),
+                                color: theme.accent.withValues(
+                                  alpha: theme.isLight ? 0.11 : 0.20,
+                                ),
+                              ),
+                              child: Text(
+                                badgeText,
+                                maxLines: 1,
+                                overflow: TextOverflow.ellipsis,
+                                style: ThemeTypography.metaStyle(
+                                  color: theme.accent,
+                                  fontSize: 9.5,
+                                  fontWeight: FontWeight.w600,
+                                ).copyWith(
+                                  fontFeatures: ThemeTypography.tabularFigures,
+                                ),
+                              ),
+                            ),
+                        ],
+                      ),
+                    ],
+                  )
+                : Column(
               crossAxisAlignment: CrossAxisAlignment.start,
               mainAxisSize: MainAxisSize.min,
               children: <Widget>[
                 Row(
                   children: <Widget>[
                     Container(
-                      width: 32,
-                      height: 32,
+                      width: 30,
+                      height: 30,
                       decoration: BoxDecoration(
                         shape: BoxShape.circle,
                         color: theme.accent.withValues(
@@ -3800,103 +3636,73 @@ class _MomentsFeatureTile extends StatelessWidget {
                       ),
                       child: Icon(
                         icon,
-                        size: 17,
+                        size: 16.5,
                         color: isPreview ? theme.textSecondary : theme.accent,
                       ),
                     ),
+                    const SizedBox(width: 6),
                     const Spacer(),
+                    if (badgeText != null && badgeText.isNotEmpty)
+                      Flexible(
+                        child: Container(
+                          margin: const EdgeInsets.only(right: 4),
+                          padding: const EdgeInsets.symmetric(
+                            horizontal: 7,
+                            vertical: 2,
+                          ),
+                          decoration: BoxDecoration(
+                            borderRadius: BorderRadius.circular(999),
+                            color: theme.accent.withValues(
+                              alpha: theme.isLight ? 0.11 : 0.20,
+                            ),
+                          ),
+                          child: Text(
+                            badgeText,
+                            maxLines: 1,
+                            overflow: TextOverflow.ellipsis,
+                            style: ThemeTypography.metaStyle(
+                              color: theme.accent,
+                              fontSize: 10.5,
+                              fontWeight: FontWeight.w600,
+                            ).copyWith(
+                              fontFeatures: ThemeTypography.tabularFigures,
+                            ),
+                          ),
+                        ),
+                      ),
                     if (!isPreview)
                       Icon(
                         Icons.chevron_right_rounded,
-                        size: 17,
+                        size: 16.5,
                         color: theme.accent,
                       ),
                   ],
                 ),
-                const SizedBox(height: 10),
-                FittedBox(
-                  fit: BoxFit.scaleDown,
-                  alignment: Alignment.centerLeft,
-                  child: Text(
-                    title,
-                    maxLines: 1,
-                    softWrap: false,
-                    style: ThemeTypography.bodyStyle(
-                      color: theme.textPrimary,
-                      fontSize: 13.8,
-                      fontWeight: FontWeight.w600,
-                    ),
+                const SizedBox(height: 8),
+                Text(
+                  title,
+                  maxLines: 2,
+                  overflow: TextOverflow.ellipsis,
+                  style: ThemeTypography.bodyStyle(
+                    color: theme.textPrimary,
+                    fontSize: 13.5,
+                    fontWeight: FontWeight.w600,
                   ),
                 ),
-                const SizedBox(height: 2.5),
+                const SizedBox(height: 2),
                 Text(
                   subtitle,
-                  maxLines: 1,
+                  maxLines: 2,
                   overflow: TextOverflow.ellipsis,
                   style: ThemeTypography.metaStyle(
                     color: theme.textSecondary,
-                    fontSize: 11.0,
+                    fontSize: 10.8,
                   ),
                 ),
               ],
             ),
           ),
         ),
-      ),
-    );
-  }
-}
-
-class _TabletMomentsMetricChip extends StatelessWidget {
-  const _TabletMomentsMetricChip({
-    required this.theme,
-    required this.label,
-    required this.value,
-  });
-
-  final AdaptivePhotoTheme theme;
-  final String label;
-  final String value;
-
-  @override
-  Widget build(BuildContext context) {
-    return Container(
-      padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 8),
-      decoration: BoxDecoration(
-        borderRadius: BorderRadius.circular(12),
-        color: theme.surfaceSecondary.withValues(
-          alpha: theme.isLight ? 0.62 : 0.48,
-        ),
-        border: Border.all(
-          color: theme.cardBorderColor,
-          width: theme.cardBorderWidth,
-        ),
-      ),
-      child: Column(
-        crossAxisAlignment: CrossAxisAlignment.start,
-        mainAxisSize: MainAxisSize.min,
-        children: <Widget>[
-          Text(
-            value,
-            maxLines: 1,
-            overflow: TextOverflow.ellipsis,
-            style: ThemeTypography.bodyStyle(
-              color: theme.textPrimary,
-              fontSize: 13.5,
-              fontWeight: FontWeight.w600,
-            ).copyWith(fontFeatures: ThemeTypography.tabularFigures),
-          ),
-          const SizedBox(height: 2),
-          Text(
-            label,
-            maxLines: 1,
-            overflow: TextOverflow.ellipsis,
-            style: ThemeTypography.metaStyle(
-              color: theme.textSecondary,
-              fontSize: 10.8,
-            ),
-          ),
-        ],
       ),
     );
   }

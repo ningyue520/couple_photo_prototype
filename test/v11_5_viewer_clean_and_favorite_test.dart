@@ -386,7 +386,7 @@ void main() {
         expect(ViewerFilmstripScrubber.stripHeight, 36.0);
         expect(microDockRect.bottom, lessThanOrEqualTo(filmstripRect.top + 0.5));
         expect(filmstripRect.bottom, lessThanOrEqualTo(bottomBarRect.top + 0.5));
-        expect(find.textContaining('上滑翻面'), findsOneWidget);
+        expect(find.byKey(const Key('viewer_flip_edge_handle')), findsOneWidget);
         expect(find.bySemanticsLabel('上滑翻面查看悄悄话'), findsOneWidget);
 
         // 5) 顶部同屏钮 & 底部红心钮均存在且可点击

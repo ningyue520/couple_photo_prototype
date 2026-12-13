@@ -496,6 +496,7 @@ interface EventChannel {
     $testKt = Join-Path $temp 'BackupArchiveTest.kt'
     $testSource = @'
 import com.withyou.couple_photo_prototype.BackupArchiveEngine
+import com.withyou.couple_photo_prototype.Wye1CryptoStream
 import org.json.JSONObject
 import java.io.ByteArrayOutputStream
 import java.io.File
@@ -1050,6 +1051,136 @@ object BackupArchiveTest {
                     File(legacyTargetDir, "user_audio").isDirectory,
             )
         }
+
+        val migrationBytes = java.io.ByteArrayOutputStream()
+        val migrationPassphrase = "local-migration-test-key"
+        Wye1CryptoStream.encryptStream(archiveFile.inputStream(), migrationBytes, migrationPassphrase)
+        val sealedBytes = migrationBytes.toByteArray()
+        val migrationTarget = File(rootDir, "stream_migration_target").apply { mkdirs() }
+        val targetState = File(migrationTarget, "library_state.json")
+        targetState.writeText("{}")
+
+        fun restoreFromNetworkStream(bytes: ByteArray) {
+            val (_, archive) = Wye1CryptoStream.openDecryptingInputStream(
+                bytes.inputStream(), migrationPassphrase, 512L * 1024 * 1024,
+            )
+            archive.use {
+                BackupArchiveEngine.commitRestoreArchive(
+                    archiveFile = null,
+                    archiveInput = archive,
+                    filesDir = migrationTarget,
+                    sandboxDir = File(migrationTarget, "incoming"),
+                    rollbackDir = File(migrationTarget, "rollback"),
+                    availableSpaceBytes = 512L * 1024 * 1024,
+                    imageValidator = ::isValidFakePhoto,
+                    audioValidator = { it.length() > 0L },
+                    voiceValidator = { it.length() > 0L },
+                )
+            }
+        }
+
+        val truncated = runCatching { restoreFromNetworkStream(sealedBytes.copyOf(sealedBytes.size - 1)) }
+        assertTrue("M4 migration rejects a truncated final chunk and keeps the old library",
+            truncated.isFailure && targetState.readText() == "{}" && !File(migrationTarget, "incoming").exists())
+
+        val rewrittenArchive = File(rootDir, "migration_bad_hash.zip")
+        val alteredEntries = ZipFile(archiveFile).use { zip ->
+            zip.entries().asSequence().map { entry ->
+                val bytes = zip.getInputStream(entry).use { it.readBytes() }
+                if (entry.name == "user_photos/op1.0.photo") bytes[bytes.lastIndex] = (bytes.last().toInt() xor 1).toByte()
+                entry.name to bytes
+            }.toList()
+        }
+        writeCustomZip(rewrittenArchive, alteredEntries)
+        val sealedBadHash = java.io.ByteArrayOutputStream()
+        Wye1CryptoStream.encryptStream(rewrittenArchive.inputStream(), sealedBadHash, migrationPassphrase)
+        val badHash = runCatching { restoreFromNetworkStream(sealedBadHash.toByteArray()) }.exceptionOrNull()
+        assertTrue("M4 migration rejects an authenticated entry with a wrong SHA-256",
+            (badHash as? BackupArchiveEngine.BackupException)?.errorCode == "checksum_mismatch" &&
+                targetState.readText() == "{}")
+
+        restoreFromNetworkStream(sealedBytes)
+        assertTrue("M4 encrypted migration installs original media with no intermediate archive in the receiver",
+            File(migrationTarget, "user_photos/op1.0.photo").readBytes().contentEquals(photo1.readBytes()) &&
+                File(migrationTarget, "user_photos/op1.1.motion.mp4").readBytes().contentEquals(motionMp4.readBytes()) &&
+                File(migrationTarget, "user_audio/bgm-001.m4a").readBytes().contentEquals(bgmTrack.readBytes()) &&
+                !File(migrationTarget, "incoming").exists())
+
+        val syncOriginalDir = File(rootDir, "sync_blobs/original").apply { mkdirs() }
+        val syncHash = "ab".repeat(32)
+        val cachedOriginal = File(syncOriginalDir, "$syncHash.bin").apply { writeBytes(photo1.readBytes()) }
+        val sourceState = """{"albums":[{"photos":[{"assetPath":"sync://blob/$syncHash"}]}]}"""
+        val originals = linkedMapOf<String, File>()
+        val rewritten = BackupArchiveEngine.materializeMigrationPaths(sourceState.toByteArray(), rootDir, originals)
+        assertTrue("M4 migration converts a cached shared original to a portable local photo path",
+            originals["m4_$syncHash.photo"] == cachedOriginal.canonicalFile &&
+                rewritten?.toString(StandardCharsets.UTF_8)?.contains("user_photos/m4_$syncHash.photo") == true)
+        cachedOriginal.delete()
+        val missingOriginal = runCatching {
+            BackupArchiveEngine.materializeMigrationPaths(sourceState.toByteArray(), rootDir, linkedMapOf())
+        }.exceptionOrNull()
+        assertTrue("M4 migration blocks a shared photo whose lossless original is unavailable",
+            (missingOriginal as? BackupArchiveEngine.BackupException)?.errorCode == "migration_missing_originals")
+
+        val originalHistory = """{"entries":[
+            {"entryId":"text1","photoId":"op1","text":"Old text"},
+            {"entryId":"voice1","photoId":"op1","voiceBlobHash":"vn_history_1.m4a","voiceDurationMs":1000}
+        ]}"""
+        val laterHistory = """{"entries":[
+            {"entryId":"voice1","photoId":"op1","voiceBlobHash":"vn_history_1.m4a","voiceDurationMs":1000},
+            {"entryId":"voice2","photoId":"op1","voiceBlobHash":"vn_history_2.m4a","voiceDurationMs":2000}
+        ]}"""
+        val historySnapshot = BackupArchiveEngine.mergeMigrationExchangeHistory(
+            BackupArchiveEngine.mergeMigrationExchangeHistory("{}".toByteArray(), originalHistory), laterHistory,
+        )!!
+        val userVoice = File(rootDir, "migration_voice").apply { mkdirs() }
+        val voiceOne = File(userVoice, "vn_history_1.m4a").apply { writeBytes(byteArrayOf(1, 2, 3)) }
+        val voiceTwo = File(userVoice, "vn_history_2.m4a")
+        val missingVoice = runCatching { BackupArchiveEngine.requireArchivedVoiceFiles(historySnapshot, userVoice) }.exceptionOrNull()
+        assertTrue("M4 refuses migration readiness with a missing historical clip",
+            (missingVoice as? BackupArchiveEngine.BackupException)?.errorCode == "migration_missing_voice")
+        voiceTwo.writeBytes(byteArrayOf(4, 5, 6, 7))
+        BackupArchiveEngine.requireArchivedVoiceFiles(historySnapshot, userVoice)
+        val historyZip = ByteArrayOutputStream()
+        BackupArchiveEngine.exportArchive(
+            libraryBytes = "{}".toByteArray(), memoriesBytes = historySnapshot,
+            photoFiles = emptyList(), voiceFiles = listOf(voiceOne, voiceTwo), outputStream = historyZip,
+        )
+        val historyCipher = ByteArrayOutputStream()
+        Wye1CryptoStream.encryptStream(historyZip.toByteArray().inputStream(), historyCipher, migrationPassphrase)
+        restoreFromNetworkStream(historyCipher.toByteArray())
+        val restoredHistory = JSONObject(File(migrationTarget, "memories_state.json").readText())
+            .optJSONArray("archivedExchangeDiary")!!
+        assertTrue("M4 migrates historical text and two independently stored voice clips without duplicating earlier entries",
+            restoredHistory.length() == 3 &&
+            restoredHistory.optJSONObject(0)?.optString("text") == "Old text" &&
+            File(migrationTarget, "user_voice/vn_history_1.m4a").readBytes().contentEquals(voiceOne.readBytes()) &&
+            File(migrationTarget, "user_voice/vn_history_2.m4a").readBytes().contentEquals(voiceTwo.readBytes()))
+
+        val largeArchive = File(rootDir, "over_fifty_thousand_entries.zip")
+        val emptySha = "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+        ZipOutputStream(FileOutputStream(largeArchive)).use { zip ->
+            val json = StringBuilder("""{"schemaVersion":3,"files":[""")
+            val state = "{}".toByteArray()
+            zip.putNextEntry(ZipEntry("library_state.json"))
+            zip.write(state)
+            zip.closeEntry()
+            val stateSha = java.security.MessageDigest.getInstance("SHA-256").digest(state)
+                .joinToString("") { "%02x".format(it) }
+            json.append("""{"path":"library_state.json","size":2,"sha256":"$stateSha"}""")
+            repeat(50_001) { i ->
+                val name = "user_photos/$i.photo"
+                zip.putNextEntry(ZipEntry(name))
+                zip.closeEntry()
+                json.append(""",{"path":"$name","size":0,"sha256":"$emptySha"}""")
+            }
+            json.append("]}")
+            zip.putNextEntry(ZipEntry("manifest.json"))
+            zip.write(json.toString().toByteArray())
+            zip.closeEntry()
+        }
+        BackupArchiveEngine.inspectArchive(largeArchive, 512L * 1024 * 1024)
+        assertTrue("M4 validates a real archive whose entry count exceeds 50,000", BackupArchiveEngine.MAX_ARCHIVE_ENTRIES > 50_003)
 
         println("Backup archive matrix passed ($passed assertions)")
     }

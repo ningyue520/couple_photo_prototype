@@ -19,6 +19,7 @@ import '../widgets/glass_toast.dart';
 import '../widgets/optical_surface_card.dart';
 import '../widgets/spring_pressable.dart';
 import '../widgets/surface_texture_layer.dart';
+import 'compare/unified_photo_compare_stage.dart';
 import 'viewer/viewer_display_controller.dart';
 
 /// V7.0 双图同步 5x 放大对比页。
@@ -60,6 +61,7 @@ class _PhotoComparePageState extends State<PhotoComparePage> {
   bool _syncZoom = true;
   bool _isSyncingTransform = false;
   bool _eliminating = false;
+  PhotoCompareStageMode _stageMode = PhotoCompareStageMode.sideBySide;
   ViewerOrientationLockMode _orientationLock =
       ViewerOrientationLockMode.unlocked;
 
@@ -468,6 +470,28 @@ class _PhotoComparePageState extends State<PhotoComparePage> {
                                 : null,
                           ),
                         ),
+                        wrapStage(
+                          Padding(
+                            padding: EdgeInsets.fromLTRB(
+                              stageHPad,
+                              isCompactHeight ? 0 : 2,
+                              stageHPad,
+                              isCompactHeight ? 2 : 6,
+                            ),
+                            child: Align(
+                              alignment: Alignment.center,
+                              child: PhotoCompareModeSwitcher(
+                                mode: _stageMode,
+                                theme: theme,
+                                onChanged: (nextMode) {
+                                  if (nextMode != _stageMode) {
+                                    setState(() => _stageMode = nextMode);
+                                  }
+                                },
+                              ),
+                            ),
+                          ),
+                        ),
                         Expanded(
                           child: wrapStage(
                             Padding(
@@ -479,9 +503,15 @@ class _PhotoComparePageState extends State<PhotoComparePage> {
                                     ? 6
                                     : (isTablet ? 14 : (compact ? 8 : 12)),
                               ),
-                              child: SizedBox.expand(
-                                key: const Key('compare_stage'),
-                                child: effectiveTopBottom
+                              child: _stageMode == PhotoCompareStageMode.timeCurtain
+                                  ? InlineTimeCurtainCanvas(
+                                      theme: theme,
+                                      photoA: widget.photoA,
+                                      photoB: widget.photoB,
+                                    )
+                                  : SizedBox.expand(
+                                      key: const Key('compare_stage'),
+                                      child: effectiveTopBottom
                                     ? Column(
                                         children: <Widget>[
                                           Expanded(
@@ -562,7 +592,7 @@ class _PhotoComparePageState extends State<PhotoComparePage> {
                                           ),
                                         ],
                                       ),
-                              ),
+                                    ),
                             ),
                           ),
                         ),

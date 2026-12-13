@@ -21,6 +21,7 @@ import '../widgets/gallery_page_route.dart';
 import '../widgets/glass_toast.dart';
 import '../widgets/optical_surface_card.dart';
 import '../widgets/spring_pressable.dart';
+import 'compare/unified_photo_compare_stage.dart';
 import 'viewer/viewer_display_controller.dart';
 
 /// 打开全屏「昔日今朝」时光拉帘对比页。
@@ -66,6 +67,7 @@ class _TimeCurtainComparePageState extends State<TimeCurtainComparePage> {
   bool _swapped = false;
   bool _exporting = false;
   bool _isCapturingExport = false;
+  PhotoCompareStageMode _stageMode = PhotoCompareStageMode.timeCurtain;
   ViewerOrientationLockMode _orientationLock =
       ViewerOrientationLockMode.unlocked;
 
@@ -866,7 +868,8 @@ class _TimeCurtainComparePageState extends State<TimeCurtainComparePage> {
                             ),
                           ),
                         ),
-                        if (!isCompactLandscape)
+                        if (!isCompactLandscape &&
+                            _stageMode == PhotoCompareStageMode.timeCurtain)
                           MediaQuery.withClampedTextScaling(
                             maxScaleFactor: 1.15,
                             child: buildSwapButton(),
@@ -875,7 +878,49 @@ class _TimeCurtainComparePageState extends State<TimeCurtainComparePage> {
                     ),
                   ),
                 ),
-                if (isCompactLandscape)
+                wrapTopBar(
+                  Padding(
+                    padding: EdgeInsets.fromLTRB(
+                      isTablet ? spec.horizontalPadding : 12,
+                      0,
+                      isTablet ? spec.horizontalPadding : 12,
+                      isCompactLandscape ? 2 : 4,
+                    ),
+                    child: Align(
+                      alignment: Alignment.center,
+                      child: PhotoCompareModeSwitcher(
+                        mode: _stageMode,
+                        theme: theme,
+                        onChanged: (nextMode) {
+                          if (nextMode != _stageMode) {
+                            setState(() => _stageMode = nextMode);
+                          }
+                        },
+                      ),
+                    ),
+                  ),
+                ),
+                if (_stageMode == PhotoCompareStageMode.sideBySide)
+                  Expanded(
+                    child: wrapTopBar(
+                      Padding(
+                        padding: EdgeInsets.fromLTRB(
+                          isTablet ? spec.horizontalPadding : 12,
+                          4,
+                          isTablet ? spec.horizontalPadding : 12,
+                          isCompactLandscape ? 6 : 12,
+                        ),
+                        child: InlineSideBySideCompareCanvas(
+                          theme: theme,
+                          photoA: _leftPhoto,
+                          photoB: _rightPhoto,
+                          labelA: leftLabel,
+                          labelB: rightLabel,
+                        ),
+                      ),
+                    ),
+                  )
+                else if (isCompactLandscape)
                   // 矮横屏（844×390 / 915×412）：左全高拉帘画布 + 右紧凑动作轨，释放全部垂直高度
                   Expanded(
                     child: Row(

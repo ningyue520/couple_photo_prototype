@@ -68,6 +68,7 @@ object WidgetSnapshotSupport {
         val dateLabel: String,
         val focusX: Float? = null,
         val focusY: Float? = null,
+        val widgetDelivery: Boolean = false,
     )
 
     /**
@@ -357,6 +358,7 @@ object WidgetSnapshotSupport {
                         put("path", path)
                         put("caption", item.optString("caption", "").trim().take(80))
                         put("dateLabel", item.optString("dateLabel", "").trim().take(24))
+                        if (item.optBoolean("widgetDelivery")) put("widgetDelivery", true)
                     }
                     optClampedFocus(item, "focusX")?.let { cleanItem.put("focusX", it.toDouble()) }
                     optClampedFocus(item, "focusY")?.let { cleanItem.put("focusY", it.toDouble()) }
@@ -435,6 +437,7 @@ object WidgetSnapshotSupport {
                         dateLabel = obj.optString("dateLabel", "").trim(),
                         focusX = optClampedFocus(obj, "focusX"),
                         focusY = optClampedFocus(obj, "focusY"),
+                        widgetDelivery = obj.optBoolean("widgetDelivery"),
                     ),
                 )
             }

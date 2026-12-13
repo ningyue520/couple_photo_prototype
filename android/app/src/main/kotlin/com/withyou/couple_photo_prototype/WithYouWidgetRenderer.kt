@@ -201,7 +201,11 @@ object WithYouWidgetRenderer {
         val hasPhotoTarget = !snapshot.privacyTextOnly && selectedPhoto != null && selectedPhoto.albumId.isNotEmpty()
         return RenderedWidget(
             bitmap = output,
-            tab = if (hasPhotoTarget) "albums" else "moments",
+            tab = when {
+                hasPhotoTarget && selectedPhoto.widgetDelivery -> "photo_back"
+                hasPhotoTarget -> "albums"
+                else -> "moments"
+            },
             albumId = if (hasPhotoTarget) selectedPhoto.albumId else null,
             photoId = if (hasPhotoTarget) selectedPhoto.id else null,
         )
@@ -271,7 +275,8 @@ object WithYouWidgetRenderer {
             )
 
             val primaryText = buildPrimaryBadgeText(snapshot)
-            val secondaryText = photoEntry?.dateLabel?.takeIf { it.isNotEmpty() }
+            val secondaryText = photoEntry?.takeIf { it.widgetDelivery }?.caption?.takeIf { it.isNotEmpty() }
+                ?: photoEntry?.dateLabel?.takeIf { it.isNotEmpty() }
                 ?: buildAnniversarySubtitle(snapshot)
                 ?: snapshot.coupleLabel
 
@@ -319,7 +324,8 @@ object WithYouWidgetRenderer {
             val heroText = buildPrimaryBadgeText(snapshot)
             canvas.drawText(ellipsize(heroText, bigNumberPaint, textWidth), textLeft, card.top + 102f, bigNumberPaint)
 
-            val annivLine = buildAnniversarySubtitle(snapshot) ?: photoEntry?.caption?.takeIf { it.isNotEmpty() } ?: "留住温柔的每一帧"
+            val annivLine = photoEntry?.takeIf { it.widgetDelivery }?.caption?.takeIf { it.isNotEmpty() }
+                ?: buildAnniversarySubtitle(snapshot) ?: photoEntry?.caption?.takeIf { it.isNotEmpty() } ?: "留住温柔的每一帧"
             canvas.drawText(ellipsize(annivLine, subPaint, textWidth), textLeft, card.top + 144f, subPaint)
 
             val dateText = photoEntry?.dateLabel?.takeIf { it.isNotEmpty() } ?: snapshot.nearestAnniversaryDate ?: ""
@@ -566,6 +572,7 @@ object WithYouWidgetRenderer {
         widgetId: Int,
     ): WidgetSnapshotSupport.WidgetPhotoEntry? {
         if (snapshot.privacyTextOnly || snapshot.photos.isEmpty()) return null
+        snapshot.photos.firstOrNull { it.widgetDelivery }?.let { return it }
         val intervalMs = snapshot.refreshHours.coerceIn(1, 24) * 3_600_000L
         val slot = (System.currentTimeMillis() / intervalMs).toInt()
         val index = Math.floorMod(slot + widgetId, snapshot.photos.size)

@@ -3,7 +3,9 @@ import 'dart:math' as math;
 
 import 'package:material_ui/material_ui.dart';
 
+import '../data/offline_geo_catalog.dart';
 import '../models/album_model.dart';
+import '../models/couple_space_model.dart';
 import '../models/vision_cluster_model.dart';
 import '../pages/motion_moments_page.dart';
 import '../pages/vision_cluster_page.dart';
@@ -289,9 +291,11 @@ class _MemorySearchSheetBodyState extends State<_MemorySearchSheetBody> {
   Timer? _queryDebounce;
   String _query = '';
   int _nativeQueryGen = 0;
+  String _nativeMatchesForQuery = '';
   List<SearchIndexMatch> _nativeMatches = const <SearchIndexMatch>[];
   late PhotoSearchFilter _filter;
   InlinePhraseFilter _phraseFilter = InlinePhraseFilter.empty;
+  Map<String, List<ExchangeDiaryEntry>> _sharedSearchDiary = const {};
 
   // 按 libraryRevision / 配对态 / 本机隐藏集缓存单遍公开照片、自然语目录、视觉聚落、快捷标签、动态照片与主色调计数，避免键盘弹出期间重复扫描。
   int _cachedLibRev = -1;
@@ -306,6 +310,9 @@ class _MemorySearchSheetBodyState extends State<_MemorySearchSheetBody> {
   _cachedNonEmptyClusters =
       const <({VisionCategory category, List<LibraryPhotoEntry> entries})>[];
   List<String> _cachedQuickTags = const <String>[];
+  List<({String city, int count})> _cachedCities =
+      const <({String city, int count})>[];
+  bool _cityPickerExpanded = false;
   List<LibraryPhotoEntry> _cachedMotionEntries = const <LibraryPhotoEntry>[];
   Map<PhotoColorTone, int> _cachedColorToneCounts =
       const <PhotoColorTone, int>{};
@@ -364,11 +371,22 @@ class _MemorySearchSheetBodyState extends State<_MemorySearchSheetBody> {
     final initialTone = PhotoColorTone.fromKey(widget.initialColorToneKey);
     _filter = PhotoSearchFilter(colorTone: initialTone);
     widget.coupleSpaceStore?.addListener(_onCoupleSpaceChanged);
+    widget.libraryStore.addListener(_onCoupleSpaceChanged);
+    widget.interactionStore.addListener(_onCoupleSpaceChanged);
   }
 
   @override
   void didUpdateWidget(covariant _MemorySearchSheetBody oldWidget) {
     super.didUpdateWidget(oldWidget);
+    if (oldWidget.libraryStore != widget.libraryStore) {
+      oldWidget.libraryStore.removeListener(_onCoupleSpaceChanged);
+      widget.libraryStore.addListener(_onCoupleSpaceChanged);
+      _cachedLibRev = -1;
+    }
+    if (oldWidget.interactionStore != widget.interactionStore) {
+      oldWidget.interactionStore.removeListener(_onCoupleSpaceChanged);
+      widget.interactionStore.addListener(_onCoupleSpaceChanged);
+    }
     if (oldWidget.coupleSpaceStore != widget.coupleSpaceStore) {
       oldWidget.coupleSpaceStore?.removeListener(_onCoupleSpaceChanged);
       widget.coupleSpaceStore?.addListener(_onCoupleSpaceChanged);
@@ -387,6 +405,7 @@ class _MemorySearchSheetBodyState extends State<_MemorySearchSheetBody> {
     }
     _cachedLibRev = libRev;
     _cachedIsPaired = isPaired;
+    _sharedSearchDiary = OfflineVisionService.searchableSharedDiary(widget.coupleSpaceStore);
     _cachedHiddenIds = Set<String>.unmodifiable(hiddenIds);
     final trashedIds = widget.libraryStore.trashItems
         .expand((item) => item.allPhotos)
@@ -429,6 +448,7 @@ class _MemorySearchSheetBodyState extends State<_MemorySearchSheetBody> {
       ],
     );
     _cachedQuickTags = _buildQuickTags(_cachedPublicEntries);
+    _cachedCities = _buildCityOptions(_cachedPublicEntries);
     _cachedMotionEntries = widget.libraryStore.motionPhotoCount > 0
         ? widget.libraryStore
               .allMotionPhotoEntries()
@@ -453,6 +473,8 @@ class _MemorySearchSheetBodyState extends State<_MemorySearchSheetBody> {
   @override
   void dispose() {
     widget.coupleSpaceStore?.removeListener(_onCoupleSpaceChanged);
+    widget.libraryStore.removeListener(_onCoupleSpaceChanged);
+    widget.interactionStore.removeListener(_onCoupleSpaceChanged);
     _queryDebounce?.cancel();
     _queryCtrl.dispose();
     super.dispose();
@@ -461,7 +483,13 @@ class _MemorySearchSheetBodyState extends State<_MemorySearchSheetBody> {
   Future<void> _runNativeSearch(String rawQuery) async {
     final trimmed = rawQuery.trim();
     final gen = ++_nativeQueryGen;
-    if (trimmed.isEmpty) {
+    final hasNativeFacets =
+        _filter.onlyWithWhisper ||
+        _filter.onlyWithVoice ||
+        _filter.onlyMutualHeart ||
+        _filter.onlyMotion ||
+        _filter.normalizedCity != null;
+    if (trimmed.isEmpty && !hasNativeFacets) {
       if (mounted && _nativeMatches.isNotEmpty) {
         setState(() => _nativeMatches = const <SearchIndexMatch>[]);
       }
@@ -470,9 +498,17 @@ class _MemorySearchSheetBodyState extends State<_MemorySearchSheetBody> {
     final matches = await OfflineVisionService.instance.querySearchIndex(
       trimmed,
       limit: 60,
+      onlyWithWhisper: _filter.onlyWithWhisper,
+      onlyWithVoice: _filter.onlyWithVoice,
+      onlyMutualHeart: _filter.onlyMutualHeart,
+      onlyMotion: _filter.onlyMotion,
+      city: _filter.normalizedCity,
     );
     if (!mounted || gen != _nativeQueryGen) return;
-    setState(() => _nativeMatches = matches);
+    setState(() {
+      _nativeMatches = matches;
+      _nativeMatchesForQuery = trimmed;
+    });
   }
 
   List<VisionCategory> _matchVisionCategories(String query) {
@@ -493,14 +529,29 @@ class _MemorySearchSheetBodyState extends State<_MemorySearchSheetBody> {
     return matched.toList(growable: false);
   }
 
+  List<ExchangeDiaryEntry> _sharedDiaryFor(PhotoItem photo) {
+    final canonical = widget.coupleSpaceStore?.mergeEngine.resolveCanonicalPhotoId(photo.id);
+    return [
+      ...?_sharedSearchDiary[canonical],
+      ...widget.interactionStore.archivedExchangeDiaryFor(photo.id),
+    ];
+  }
+
   bool _photoHasWhisper(PhotoItem photo) =>
-      widget.interactionStore.whispersFor(photo).isNotEmpty;
+      widget.interactionStore.whispersFor(photo).isNotEmpty ||
+      _sharedDiaryFor(photo).any((entry) => entry.text.trim().isNotEmpty);
 
   bool _photoHasVoice(PhotoItem photo) =>
-      widget.interactionStore.hasVoiceNote(photo.id);
+      widget.interactionStore.hasVoiceNote(photo.id) ||
+      _sharedDiaryFor(photo).any((entry) => entry.hasVoiceNote);
 
   bool _photoIsFeatured(PhotoItem photo) =>
       widget.interactionStore.isFeaturedPhoto(photo.id);
+
+  bool _photoHasMutualHeart(PhotoItem photo) {
+    final space = widget.coupleSpaceStore;
+    return space != null && space.isPaired && space.dualHeartStateOf(photo.id).isMutual;
+  }
 
   /// 「双人挚爱」真实判定：已配对双人空间按金色双向点心，单机模式优雅回落至单机精选。
   bool _photoIsMutualFavorite(PhotoItem photo) {
@@ -518,6 +569,19 @@ class _MemorySearchSheetBodyState extends State<_MemorySearchSheetBody> {
     if (_filter.onlyWithVoice && !_photoHasVoice(photo)) return false;
     if (_filter.onlyWithWhisper && !_photoHasWhisper(photo)) return false;
     if (_filter.onlyFeatured && !_photoIsFeatured(photo)) return false;
+    if (_filter.onlyMutualHeart && !_photoHasMutualHeart(photo)) return false;
+    final targetCity = _filter.normalizedCity;
+    if (targetCity != null) {
+      final resolvedCity =
+          OfflineGeoCatalog.resolvePhoto(photo)?.city.trim() ?? '';
+      final rawCity = photo.resolvedCity?.trim() ?? '';
+      final rawLoc = photo.location.trim();
+      if (resolvedCity != targetCity &&
+          rawCity != targetCity &&
+          !rawLoc.contains(targetCity)) {
+        return false;
+      }
+    }
     if (_filter.colorTone != null &&
         !PhotoColorTone.tonesForPhoto(photo).contains(_filter.colorTone)) {
       return false;
@@ -596,7 +660,11 @@ class _MemorySearchSheetBodyState extends State<_MemorySearchSheetBody> {
     if (_filter.colorTone != null) {
       tags.add(_filter.colorTone!.label);
     }
+    if (_filter.normalizedCity != null) {
+      tags.add(_filter.normalizedCity!);
+    }
     if (_filter.onlyCouple) tags.add(_isPaired ? '双人合照' : '合照瞬间');
+    if (_filter.onlyMutualHeart) tags.add('双方比心');
     if (_filter.onlyMotion && _phraseFilter.moment != InlinePhraseMoment.motion) {
       tags.add(photo.motionBadgeLabel ?? '实况');
     }
@@ -624,6 +692,9 @@ class _MemorySearchSheetBodyState extends State<_MemorySearchSheetBody> {
   ) {
     _ensureCatalogMemoized();
     final trashedIds = _cachedTrashedIds;
+    final nativeMatches = _nativeMatchesForQuery == trimmed
+        ? _nativeMatches
+        : const <SearchIndexMatch>[];
 
     // 仅激活自然语活字、多维轻胶囊或主色调筛选、未输入文字时：直接单遍筛选公开活跃照片
     if (trimmed.isEmpty) {
@@ -631,7 +702,16 @@ class _MemorySearchSheetBodyState extends State<_MemorySearchSheetBody> {
         return const <({LibraryPhotoEntry entry, String matchHint})>[];
       }
       final matched = <({LibraryPhotoEntry entry, String matchHint})>[];
-      for (final entry in _cachedPublicEntries) {
+      final byId = <String, LibraryPhotoEntry>{
+        for (final entry in _cachedPublicEntries) entry.photo.id: entry,
+      };
+      final seen = <String>{};
+      for (final entry in <LibraryPhotoEntry>[
+        for (final match in nativeMatches)
+          ?byId[match.photoId],
+        ..._cachedPublicEntries,
+      ]) {
+        if (!seen.add(entry.photo.id)) continue;
         if (!_matchesAllFilters(entry.photo)) continue;
         matched.add((entry: entry, matchHint: _buildFacetHint(entry)));
       }
@@ -640,8 +720,16 @@ class _MemorySearchSheetBodyState extends State<_MemorySearchSheetBody> {
 
     final local = widget.libraryStore.searchPhotos(
       trimmed,
-      userWhispersFor: (photo) =>
-          widget.interactionStore.userWhispersFor(photo.id),
+      userWhispersFor: (photo) => <WhisperNote>[
+        ...widget.interactionStore.userWhispersFor(photo.id),
+        for (final diary in _sharedDiaryFor(photo))
+          if (diary.text.trim().isNotEmpty)
+            WhisperNote(author: '', text: diary.text, timeLabel: ''),
+      ],
+      hasVoiceFor: _photoHasVoice,
+      isMutualHeartFor: _photoHasMutualHeart,
+      resolvedCityFor: (photo) =>
+          OfflineGeoCatalog.resolvePhoto(photo)?.city ?? photo.resolvedCity,
     );
     final publicById = <String, LibraryPhotoEntry>{
       for (final entry in _cachedPublicEntries) entry.photo.id: entry,
@@ -651,7 +739,9 @@ class _MemorySearchSheetBodyState extends State<_MemorySearchSheetBody> {
     final seenIds = <String>{};
 
     // 1. 优先纳入口径一致的原生 SQLite WAL/FTS 毫秒级命中（严格限定公开活跃相册）
-    for (final m in _nativeMatches) {
+    final currentMatches = local.map((hit) => hit.entry.photo.id).toSet();
+    for (final m in nativeMatches) {
+      if (!currentMatches.contains(m.photoId)) continue;
       final entry = publicById[m.photoId];
       if (entry == null || !_matchesAllFilters(entry.photo)) continue;
       if (!seenIds.add(entry.photo.id)) continue;
@@ -686,19 +776,46 @@ class _MemorySearchSheetBodyState extends State<_MemorySearchSheetBody> {
       }
     }
 
-    // 3. 结合 VisionCategory 自然词与拼音关键词匹配离线 autoTags（复用单遍聚落缓存）
-    final matchedCats = _matchVisionCategories(trimmed);
-    for (final cat in matchedCats) {
-      final catEntries =
-          _cachedClusterMap[cat] ?? const <LibraryPhotoEntry>[];
-      for (final entry in catEntries) {
-        if (!_matchesAllFilters(entry.photo)) continue;
-        if (seenIds.add(entry.photo.id)) {
-          merged.add((entry: entry, matchHint: '智能聚落 · ${cat.label}'));
+    // 3. 单词查询结合 VisionCategory 自然词与拼音关键词补全离线 autoTags（多词查询严守 AND 交集不越界）
+    final isSingleTerm = !trimmed.contains(RegExp(r'\s+'));
+    if (isSingleTerm) {
+      final matchedCats = _matchVisionCategories(trimmed);
+      for (final cat in matchedCats) {
+        final catEntries =
+            _cachedClusterMap[cat] ?? const <LibraryPhotoEntry>[];
+        for (final entry in catEntries) {
+          if (!_matchesAllFilters(entry.photo)) continue;
+          if (seenIds.add(entry.photo.id)) {
+            merged.add((entry: entry, matchHint: '画面 · ${cat.label}'));
+          }
         }
       }
     }
     return merged;
+  }
+
+  List<({String city, int count})> _buildCityOptions(
+    List<LibraryPhotoEntry> publicEntries,
+  ) {
+    final counts = <String, int>{};
+    for (final entry in publicEntries) {
+      final photo = entry.photo;
+      final resolved =
+          OfflineGeoCatalog.resolvePhoto(photo)?.city.trim() ??
+          photo.resolvedCity?.trim() ??
+          '';
+      if (resolved.isNotEmpty) {
+        counts[resolved] = (counts[resolved] ?? 0) + 1;
+      }
+    }
+    final sorted = counts.entries.toList(growable: false)
+      ..sort((a, b) {
+        final cmp = b.value.compareTo(a.value);
+        return cmp != 0 ? cmp : a.key.compareTo(b.key);
+      });
+    return List<({String city, int count})>.unmodifiable(
+      sorted.map((e) => (city: e.key, count: e.value)),
+    );
   }
 
   List<({VisionCategory category, List<LibraryPhotoEntry> entries})>
@@ -755,12 +872,22 @@ class _MemorySearchSheetBodyState extends State<_MemorySearchSheetBody> {
     });
   }
 
+  void _updateFacetFilter(PhotoSearchFilter next) {
+    V3HapticsBridge.trigger('light_tap');
+    setState(() {
+      _filter = next;
+    });
+    unawaited(_runNativeSearch(_query));
+  }
+
   void _clearAllFilters() {
     V3HapticsBridge.trigger('light_tap');
     setState(() {
       _filter = PhotoSearchFilter.empty;
       _phraseFilter = InlinePhraseFilter.empty;
+      _cityPickerExpanded = false;
     });
+    unawaited(_runNativeSearch(_query));
   }
 
   @override
@@ -823,6 +950,19 @@ class _MemorySearchSheetBodyState extends State<_MemorySearchSheetBody> {
             child: CustomScrollView(
               physics: const BouncingScrollPhysics(),
               slivers: <Widget>[
+                SliverToBoxAdapter(
+                  child: Padding(
+                    padding: EdgeInsets.only(
+                      bottom: isWide ? 8 : (isCompactPhone ? 4 : 6),
+                    ),
+                    child: _buildQuickFacetsStrip(
+                      theme,
+                      reduceMotion,
+                      isWide: isWide,
+                      isCompactPhone: isCompactPhone,
+                    ),
+                  ),
+                ),
                 SliverToBoxAdapter(
                   child: Padding(
                     padding: EdgeInsets.only(
@@ -946,11 +1086,7 @@ class _MemorySearchSheetBodyState extends State<_MemorySearchSheetBody> {
                   behavior: HitTestBehavior.opaque,
                   onTap: () {
                     _queryCtrl.clear();
-                    _nativeQueryGen++;
-                    setState(() {
-                      _query = '';
-                      _nativeMatches = const <SearchIndexMatch>[];
-                    });
+                    _changeQuery('', immediately: true);
                   },
                   child: Padding(
                     padding: const EdgeInsets.all(4),
@@ -1128,6 +1264,9 @@ class _MemorySearchSheetBodyState extends State<_MemorySearchSheetBody> {
             subtitle: hasAnyFilter
                 ? '试试放宽年份、地点、瞬间条件或换一种色调'
                 : '支持中文、全拼（如 dali）与首字母（如 dl）快速找图',
+            privacyBadgeLabel: (widget.coupleSpaceStore?.isPaired == true)
+                ? '本机离线检索 · 已同步内容端到端加密'
+                : '本机离线检索 · 零上传',
             actionLabel: hasAnyFilter ? '清空筛选条件' : null,
             actionKey: const Key('search_clear_filters_empty_btn'),
             onAction: hasAnyFilter ? _clearAllFilters : null,
@@ -1321,6 +1460,284 @@ class _MemorySearchSheetBodyState extends State<_MemorySearchSheetBody> {
           ),
         );
       },
+    );
+  }
+
+  Widget _buildQuickFacetsStrip(
+    AdaptivePhotoTheme theme,
+    bool reduceMotion, {
+    required bool isWide,
+    required bool isCompactPhone,
+  }) {
+    final duration = reduceMotion ? Duration.zero : AppMotion.quickSwitch;
+    final selectedCity = _filter.normalizedCity;
+    final cities = _cachedCities;
+
+    Widget buildChip({
+      required Key chipKey,
+      required IconData icon,
+      required String label,
+      required bool selected,
+      required VoidCallback onTap,
+    }) {
+      return Semantics(
+        button: true,
+        selected: selected,
+        label: label,
+        child: SpringPressable(
+          key: chipKey,
+          onTap: onTap,
+          borderRadius: 999,
+          rippleColor: theme.accent,
+          child: ConstrainedBox(
+            constraints: const BoxConstraints(minHeight: 44, minWidth: 44),
+            child: Center(
+              widthFactor: 1.0,
+              heightFactor: 1.0,
+              child: AnimatedContainer(
+                duration: duration,
+                curve: AppMotion.switchCurve,
+                padding: EdgeInsets.symmetric(
+                  horizontal: isCompactPhone ? 10 : 12,
+                  vertical: 6.5,
+                ),
+                decoration: BoxDecoration(
+                  borderRadius: BorderRadius.circular(999),
+                  color: selected
+                      ? theme.controlActiveBg
+                      : (isWide
+                            ? theme.pack.glassFillElevated
+                            : theme.surfaceSecondary),
+                  border: Border.all(
+                    color: selected ? theme.accent : theme.cardBorderColor,
+                    width: selected ? 1.0 : theme.cardBorderWidth,
+                  ),
+                ),
+                child: Row(
+                  mainAxisSize: MainAxisSize.min,
+                  children: <Widget>[
+                    Icon(
+                      icon,
+                      size: 14,
+                      color: selected
+                          ? theme.controlActiveFg
+                          : theme.textSecondary,
+                    ),
+                    const SizedBox(width: 5),
+                    Text(
+                      label,
+                      maxLines: 1,
+                      softWrap: false,
+                      style: ThemeTypography.metaStyle(
+                        fontSize: isCompactPhone ? 11.5 : 12.2,
+                        fontWeight: selected
+                            ? FontWeight.w600
+                            : FontWeight.w500,
+                        color: selected
+                            ? theme.controlActiveFg
+                            : theme.textPrimary,
+                      ),
+                    ),
+                  ],
+                ),
+              ),
+            ),
+          ),
+        ),
+      );
+    }
+
+    final chips = <Widget>[
+      buildChip(
+        chipKey: const Key('search_facet_whisper_chip'),
+        icon: Icons.chat_bubble_outline_rounded,
+        label: '有悄悄话',
+        selected: _filter.onlyWithWhisper,
+        onTap: () => _updateFacetFilter(
+          _filter.copyWith(onlyWithWhisper: !_filter.onlyWithWhisper),
+        ),
+      ),
+      buildChip(
+        chipKey: const Key('search_facet_voice_chip'),
+        icon: Icons.graphic_eq_rounded,
+        label: '有留声',
+        selected: _filter.onlyWithVoice,
+        onTap: () => _updateFacetFilter(
+          _filter.copyWith(onlyWithVoice: !_filter.onlyWithVoice),
+        ),
+      ),
+      buildChip(
+        chipKey: const Key('search_facet_mutual_heart_chip'),
+        icon: Icons.favorite_outline_rounded,
+        label: '双方比心',
+        selected: _filter.onlyMutualHeart,
+        onTap: () => _updateFacetFilter(
+          _filter.copyWith(onlyMutualHeart: !_filter.onlyMutualHeart),
+        ),
+      ),
+      buildChip(
+        chipKey: const Key('search_facet_motion_chip'),
+        icon: Icons.motion_photos_on_outlined,
+        label: '实况',
+        selected: _filter.onlyMotion,
+        onTap: () => _updateFacetFilter(
+          _filter.copyWith(onlyMotion: !_filter.onlyMotion),
+        ),
+      ),
+      buildChip(
+        chipKey: const Key('search_facet_city_chip'),
+        icon: Icons.location_on_outlined,
+        label: selectedCity != null ? '城市 · $selectedCity' : '城市',
+        selected: selectedCity != null || _cityPickerExpanded,
+        onTap: () {
+          V3HapticsBridge.trigger('light_tap');
+          if (selectedCity != null && !_cityPickerExpanded) {
+            setState(() => _cityPickerExpanded = true);
+          } else if (cities.isNotEmpty) {
+            setState(() => _cityPickerExpanded = !_cityPickerExpanded);
+          } else if (selectedCity != null) {
+            _updateFacetFilter(_filter.copyWith(clearCity: true));
+          }
+        },
+      ),
+    ];
+
+    return Column(
+      mainAxisSize: MainAxisSize.min,
+      crossAxisAlignment: CrossAxisAlignment.stretch,
+      children: <Widget>[
+        SingleChildScrollView(
+          key: const Key('search_quick_facets_bar'),
+          scrollDirection: Axis.horizontal,
+          physics: const BouncingScrollPhysics(),
+          child: Row(
+            children: <Widget>[
+              for (var i = 0; i < chips.length; i++) ...<Widget>[
+                if (i > 0) const SizedBox(width: 7),
+                chips[i],
+              ],
+            ],
+          ),
+        ),
+        if (_cityPickerExpanded) ...<Widget>[
+          const SizedBox(height: 6),
+          if (cities.isEmpty)
+            Text(
+              '暂无已解析的城市坐标，可在看图页为照片补充地点',
+              style: ThemeTypography.editorialCaptionStyle(
+                color: theme.textSecondary,
+                fontSize: 11.5,
+              ),
+            )
+          else
+            SingleChildScrollView(
+              key: const Key('search_facet_city_picker_row'),
+              scrollDirection: Axis.horizontal,
+              physics: const BouncingScrollPhysics(),
+              child: Row(
+                children: <Widget>[
+                  if (selectedCity != null) ...<Widget>[
+                    SpringPressable(
+                      key: const Key('search_facet_city_clear_btn'),
+                      onTap: () {
+                        setState(() => _cityPickerExpanded = false);
+                        _updateFacetFilter(_filter.copyWith(clearCity: true));
+                      },
+                      borderRadius: 999,
+                      rippleColor: theme.accent,
+                      child: ConstrainedBox(
+                        constraints: const BoxConstraints(minHeight: 44),
+                        child: Center(
+                          child: Container(
+                            padding: const EdgeInsets.symmetric(
+                              horizontal: 11,
+                              vertical: 6,
+                            ),
+                            decoration: BoxDecoration(
+                              borderRadius: BorderRadius.circular(999),
+                              color: theme.surfaceSecondary,
+                              border: Border.all(
+                                color: theme.cardBorderColor,
+                                width: theme.cardBorderWidth,
+                              ),
+                            ),
+                            child: Text(
+                              '全部城市',
+                              style: ThemeTypography.metaStyle(
+                                fontSize: 11.8,
+                                color: theme.textSecondary,
+                              ),
+                            ),
+                          ),
+                        ),
+                      ),
+                    ),
+                    const SizedBox(width: 6),
+                  ],
+                  for (var i = 0; i < cities.length; i++) ...<Widget>[
+                    if (i > 0) const SizedBox(width: 6),
+                    SpringPressable(
+                      key: ValueKey<String>(
+                        'search_facet_city_option_${cities[i].city}',
+                      ),
+                      onTap: () {
+                        final cityName = cities[i].city;
+                        final isSame = selectedCity == cityName;
+                        setState(() => _cityPickerExpanded = false);
+                        _updateFacetFilter(
+                          isSame
+                              ? _filter.copyWith(clearCity: true)
+                              : _filter.copyWith(city: cityName),
+                        );
+                      },
+                      borderRadius: 999,
+                      rippleColor: theme.accent,
+                      child: ConstrainedBox(
+                        constraints: const BoxConstraints(minHeight: 44),
+                        child: Center(
+                          child: Container(
+                            padding: const EdgeInsets.symmetric(
+                              horizontal: 11,
+                              vertical: 6,
+                            ),
+                            decoration: BoxDecoration(
+                              borderRadius: BorderRadius.circular(999),
+                              color: selectedCity == cities[i].city
+                                  ? theme.accent.withValues(alpha: 0.16)
+                                  : theme.surfaceSecondary.withValues(
+                                      alpha: 0.72,
+                                    ),
+                              border: Border.all(
+                                color: selectedCity == cities[i].city
+                                    ? theme.accent
+                                    : theme.cardBorderColor,
+                                width: selectedCity == cities[i].city
+                                    ? 1.0
+                                    : theme.cardBorderWidth,
+                              ),
+                            ),
+                            child: Text(
+                              '${cities[i].city} (${cities[i].count})',
+                              style: ThemeTypography.metaStyle(
+                                fontSize: 11.8,
+                                fontWeight: selectedCity == cities[i].city
+                                    ? FontWeight.w600
+                                    : FontWeight.w500,
+                                color: selectedCity == cities[i].city
+                                    ? theme.accent
+                                    : theme.textPrimary,
+                              ),
+                            ),
+                          ),
+                        ),
+                      ),
+                    ),
+                  ],
+                ],
+              ),
+            ),
+        ],
+      ],
     );
   }
 

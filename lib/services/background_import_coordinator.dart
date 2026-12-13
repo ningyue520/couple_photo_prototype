@@ -30,6 +30,8 @@ class BackgroundImportSummary {
     required this.failedCount,
     required this.cancelled,
     required this.importedRecords,
+    this.persistenceFailed = false,
+    this.persistenceErrorCode,
   });
 
   final String taskId;
@@ -40,6 +42,8 @@ class BackgroundImportSummary {
   final int failedCount;
   final bool cancelled;
   final List<ImportedPhotoRecord> importedRecords;
+  final bool persistenceFailed;
+  final String? persistenceErrorCode;
 }
 
 /// 后台队列实时不可变状态快照（驱动顶部 [FloatingImportProgressPill] 进度胶囊）。
@@ -92,8 +96,14 @@ class BackgroundImportState {
       case BackgroundImportStatus.cancelling:
         return '正在停止收入 $processed/$total';
       case BackgroundImportStatus.completed:
+        if (lastSummary?.persistenceFailed == true) {
+          return '已收入 $succeeded 张，存储异常待保存';
+        }
         return '已收入 $succeeded 张照片';
       case BackgroundImportStatus.partial:
+        if (lastSummary?.persistenceFailed == true) {
+          return '已收入 $succeeded 张，存储异常待保存';
+        }
         return '已收入 $succeeded 张，跳过 $failed 张';
       case BackgroundImportStatus.cancelled:
         return succeeded > 0 ? '已停止，保留已收入 $succeeded 张' : '已取消本次导入';
@@ -370,6 +380,7 @@ class BackgroundImportCoordinator {
     var succeeded = 0;
     var failed = 0;
     final allImported = <ImportedPhotoRecord>[];
+    final deferredAckOpIds = <String>[];
 
     _emit(
       BackgroundImportState(
@@ -462,7 +473,11 @@ class BackgroundImportCoordinator {
           }
           final opId = result.operationId;
           if (opId != null && opId.isNotEmpty) {
-            unawaited(_acknowledgeImporter(opId));
+            if (task.libraryStore != null) {
+              deferredAckOpIds.add(opId);
+            } else {
+              unawaited(_acknowledgeImporter(opId));
+            }
           }
         }
 
@@ -494,6 +509,31 @@ class BackgroundImportCoordinator {
       _nativeProgressSub = null;
     }
 
+    var persistenceFailed = false;
+    String? persistenceErrorCode;
+    if (allImported.isNotEmpty && task.libraryStore != null) {
+      try {
+        await task.libraryStore!.flushChanges();
+        for (final opId in deferredAckOpIds) {
+          unawaited(_acknowledgeImporter(opId));
+        }
+      } catch (error) {
+        persistenceFailed = true;
+        final recordedCode = task.libraryStore!.lastPersistenceErrorNotifier.value;
+        persistenceErrorCode = DiagnosticLogService.sanitizeToken(
+          (recordedCode != null && recordedCode.isNotEmpty)
+              ? recordedCode
+              : 'io_error',
+          fallback: 'io_error',
+        );
+        DiagnosticLogService.instance.record(
+          module: 'bg_import',
+          action: 'flush_library',
+          code: persistenceErrorCode,
+        );
+      }
+    }
+
     final summary = BackgroundImportSummary(
       taskId: task.taskId,
       targetAlbumId: task.targetAlbumId,
@@ -503,6 +543,8 @@ class BackgroundImportCoordinator {
       failedCount: failed,
       cancelled: task.cancelled,
       importedRecords: List<ImportedPhotoRecord>.unmodifiable(allImported),
+      persistenceFailed: persistenceFailed,
+      persistenceErrorCode: persistenceErrorCode,
     );
 
     if (task.onCompleted != null) {
@@ -520,6 +562,8 @@ class BackgroundImportCoordinator {
     final BackgroundImportStatus finalStatus;
     if (task.cancelled) {
       finalStatus = BackgroundImportStatus.cancelled;
+    } else if (persistenceFailed && succeeded > 0) {
+      finalStatus = BackgroundImportStatus.partial;
     } else if (succeeded > 0 && failed == 0) {
       finalStatus = BackgroundImportStatus.completed;
     } else if (succeeded > 0 && failed > 0) {
