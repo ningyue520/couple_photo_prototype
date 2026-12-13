@@ -1,3 +1,7 @@
+import 'package:couple_photo_prototype/models/couple_space_model.dart';
+import 'package:couple_photo_prototype/pages/editorial_collage_studio_page.dart';
+import 'package:couple_photo_prototype/services/sync/couple_space_store.dart';
+import 'package:couple_photo_prototype/services/sync/couple_sync_protocol.dart';
 import 'package:couple_photo_prototype/models/album_model.dart';
 import 'package:couple_photo_prototype/services/album_library_store.dart';
 import 'package:couple_photo_prototype/services/media_import_service.dart';
@@ -70,6 +74,7 @@ void main() {
   Future<Future<void> Function(Finder)> openSearch(
     WidgetTester tester, {
     VoidCallback? onOpen,
+    CoupleSpaceStore? space,
   }) async {
     await tester.pumpWidget(
       MaterialApp(
@@ -80,6 +85,7 @@ void main() {
                 context,
                 libraryStore: library,
                 interactionStore: memory,
+                coupleSpaceStore: space,
                 theme: theme,
                 onOpenAlbum: (_) {},
                 onOpenPhoto: (_, _) => onOpen?.call(),
@@ -115,6 +121,169 @@ void main() {
       expect(suggestions(), hasLength(3));
       final entries = smartPreviewEntries(library, original.first, {'a00'});
       expect(entries.any((entry) => entry.photo.id == 'a00'), isFalse);
+    },
+  );
+
+  test(
+    'F-03 restart reloads the dismissed cluster and keeps both neighbors',
+    () async {
+      await seed();
+      final files = <String, String>{};
+      messenger.setMockMethodCallHandler(storage, (call) async {
+        final name = call.arguments['fileName'] as String;
+        if (call.method == 'read') return files[name];
+        if (call.method == 'write') {
+          files[name] = call.arguments['content'] as String;
+          return true;
+        }
+        throw MissingPluginException();
+      });
+      final before = suggestions().map((item) => item.clusterId).toList();
+      library.dismissSmartCluster(before[1]);
+      await library.flushChanges();
+      expect(files['library_state.json'], contains(before[1]));
+      library.dispose();
+      library = AlbumLibraryStore();
+      await library.load();
+      expect(library.dismissedSmartClusterIds, {before[1]});
+      final after = suggestions().map((item) => item.clusterId).toList();
+      expect(after, hasLength(3));
+      expect(after.take(2), [before.first, before.last]);
+      expect(after, isNot(contains(before[1])));
+    },
+  );
+
+  testWidgets(
+    'F-04 海边 2025 matches both terms and opens the collage canvas with exactly those two photos',
+    (tester) async {
+      await seed();
+      PhotoItem trip(String id, String caption, int year) => PhotoItem(
+        id: id,
+        assetPath: '/data/files/user_photos/$id.photo',
+        caption: caption,
+        location: '杭州',
+        dateLabel: '$year.05.03',
+        timeLabel: '10:30',
+        takenAtMs: DateTime(year, 5, 3, 10, 30).millisecondsSinceEpoch,
+        aspectHint: 'portrait',
+      );
+      library.createAlbum(
+        title: '旅行',
+        initialPhotos: [
+          trip('sea_a', '海边日出', 2025),
+          trip('sea_b', '海边日落', 2025),
+          trip('wrong_year', '海边日落', 2024),
+          trip('wrong_scene', '山间日出', 2025),
+        ],
+      );
+      final tap = await openSearch(tester);
+      await tester.enterText(
+        find.byKey(const Key('memory_search_input')),
+        '海边 2025',
+      );
+      await tester.testTextInput.receiveAction(TextInputAction.done);
+      await tester.pumpAndSettle();
+      expect(RecentMemorySearches.terms.value, ['海边 2025']);
+      Finder hit(String id) => find.byKey(ValueKey('search_result_$id'));
+      expect(hit('sea_a'), findsOneWidget);
+      expect(hit('sea_b'), findsOneWidget);
+      expect(hit('wrong_scene'), findsNothing);
+      expect(hit('wrong_year'), findsNothing);
+      await tester.ensureVisible(hit('sea_a'));
+      await tester.longPress(hit('sea_a'));
+      await tester.pumpAndSettle();
+      await tap(find.text('全选结果'));
+      await tap(find.text('去拼图'));
+      final studio = tester.widget<EditorialCollageStudioPage>(
+        find.byType(EditorialCollageStudioPage),
+      );
+      expect(
+        studio.initialEntries.map((e) => e.photo.id),
+        unorderedEquals(['sea_a', 'sea_b']),
+      );
+      expect(
+        find.byKey(const Key('collage_canvas_stage')).hitTestable(),
+        findsOneWidget,
+      );
+      await tap(find.byKey(const Key('collage_back_btn')));
+      expect(find.byType(EditorialCollageStudioPage), findsNothing);
+      expect(find.text('取消全选'), findsOneWidget);
+    },
+  );
+
+  testWidgets(
+    'F-04 paired 双方比心 without typing selects only mutual photos and drops a withdrawn heart',
+    (tester) async {
+      await seed();
+      final me = CoupleSpaceStore(
+        initialMemberId: 'mem_a',
+        initialDeviceId: 'dev_a',
+        initialDisplayName: '甲',
+      );
+      final peer = CoupleSpaceStore(
+        initialMemberId: 'mem_b',
+        initialDeviceId: 'dev_b',
+        initialDisplayName: '乙',
+      );
+      addTearDown(me.dispose);
+      addTearDown(peer.dispose);
+      await tester.runAsync(() async {
+        final hub = MockSyncRelayHub();
+        final invite = await me.createWaxPairingInvite(
+          customSpaceId: 'spc_c05',
+        );
+        await peer.acceptWaxPairingInvite(invite, myDisplayName: '乙');
+        me.completePairingWithPartner(
+          partnerMemberId: peer.myMemberId,
+          partnerDisplayName: '乙',
+          partnerDeviceId: peer.myDeviceId,
+          partnerPublicKeyB64: peer.myPublicKeyB64,
+        );
+        await me.connectTransport(hub.attachDevice(deviceId: me.myDeviceId));
+        await peer.connectTransport(
+          hub.attachDevice(deviceId: peer.myDeviceId),
+        );
+        for (final id in ['a00', 'b00', 'a01']) {
+          await me.toggleDualHeart(photoId: id, liked: true);
+        }
+        await me.syncNow();
+        await peer.syncNow();
+        for (final id in ['a00', 'b00', 'b01']) {
+          await peer.toggleDualHeart(photoId: id, liked: true);
+        }
+        await peer.syncNow();
+        await me.syncNow();
+      });
+      expect(me.dualHeartStateOf('a00'), DualHeartState.mutual);
+      expect(me.dualHeartStateOf('a01'), DualHeartState.mineOnly);
+      expect(me.dualHeartStateOf('b01'), DualHeartState.partnerOnly);
+      final tap = await openSearch(tester, space: me);
+      await tap(find.byKey(const Key('search_facet_mutual_heart_chip')));
+      Finder hit(String id) => find.byKey(ValueKey('search_result_$id'));
+      expect(hit('a00'), findsOneWidget);
+      expect(hit('b00'), findsOneWidget);
+      expect(hit('a01'), findsNothing);
+      expect(hit('b01'), findsNothing);
+      await tester.ensureVisible(hit('a00'));
+      await tester.longPress(hit('a00'));
+      await tester.pumpAndSettle();
+      await tap(find.text('全选结果'));
+      expect(find.text('2 张'), findsOneWidget);
+      await tester.runAsync(() async {
+        await peer.toggleDualHeart(photoId: 'a00', liked: false);
+        await peer.syncNow();
+        await me.syncNow();
+      });
+      await tester.pumpAndSettle();
+      expect(hit('a00'), findsNothing);
+      expect(find.text('1 张'), findsOneWidget);
+      expect(
+        tester
+            .widget<TextButton>(find.widgetWithText(TextButton, '去拼图'))
+            .onPressed,
+        isNull,
+      );
+      expect(RecentMemorySearches.terms.value, isEmpty);
     },
   );
 
