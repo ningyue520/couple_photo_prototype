@@ -51,6 +51,7 @@ class FloatingCrystalPostcard extends StatefulWidget {
     this.cardContainerKey,
     this.topHandleZoneKey,
     this.header,
+    this.voiceSyncBar,
     this.voiceBarZoneKey,
     this.inputBarZoneKey,
     this.embeddedSpreadMode = false,
@@ -61,6 +62,7 @@ class FloatingCrystalPostcard extends StatefulWidget {
   });
 
   final Widget? header;
+  final Widget? voiceSyncBar;
   final PhotoItem photo;
   final List<WhisperNote> whispers;
   final String activeAuthor;
@@ -566,6 +568,7 @@ class _FloatingCrystalPostcardState extends State<FloatingCrystalPostcard>
                             ? const NeverScrollableScrollPhysics()
                             : const BouncingScrollPhysics(),
                         slivers: <Widget>[
+                        if (widget.voiceSyncBar != null) SliverToBoxAdapter(child: widget.voiceSyncBar),
                         if (widget.header != null) SliverToBoxAdapter(child: widget.header),
                         SliverToBoxAdapter(
                           child: Column(

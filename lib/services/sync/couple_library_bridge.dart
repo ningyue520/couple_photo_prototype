@@ -135,8 +135,18 @@ class CoupleLibraryBridge {
       final path = await ensureSyncedPhotoBlobLocal(
         blobKey: hash, tier: SyncBlobTier.original, checkDisk: true,
       );
-      if (path != null && path.isNotEmpty) progress(++done);
+      if (path != null && path.isNotEmpty) {
+        // Migration snapshots must see the companion before the next preflight.
+        final pending = _pendingMotion.entries
+            .where((e) => e.key.contains(':$hash:'))
+            .map((e) => e.value).toList();
+        if (pending.isNotEmpty) {
+          await Future.wait(pending);
+        }
+        progress(++done);
+      }
     }
+    if (done > 0 && _isCurrentSpace(space)) await libraryStore.flushChanges();
   }
 
   CoupleLibraryBridge({
@@ -294,7 +304,7 @@ class CoupleLibraryBridge {
 
   Future<void> _outboundTaskQueue = Future<void>.value();
   int _applyingRemoteDepth = 0;
-  final _pendingMotion = <String>{};
+  final _pendingMotion = <String, Future<void>>{};
   static const independentMotion = bool.fromEnvironment('WITHYOU_MOTION_SYNC', defaultValue: true);
   bool _disposed = false;
 

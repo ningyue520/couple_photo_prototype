@@ -89,6 +89,7 @@ extension _PhotoViewerPart04 on _PhotoViewerPageState {
                         return CoupleCoViewOverlay(
                           key: const Key('viewer_couple_co_view_overlay'),
                           store: coupleStore!,
+                          voiceBar: _voiceSyncBar(theme,compact:true),
                           theme: theme,
                           activeAlbumId: currentEntry.album.albumId,
                           activePhotoId: currentPhoto.id,
@@ -779,6 +780,7 @@ extension _PhotoViewerPart04 on _PhotoViewerPageState {
                             .whispersFor(currentPhoto);
                         final history = widget.interactionStore.archivedExchangeDiaryFor(currentPhoto.id);
                         return FloatingCrystalPostcard(
+                          voiceSyncBar: _coViewingEnabled && !embeddedSpreadMode ? _voiceSyncBar(theme) : null,
                           header: widget.coupleSpaceStore == null ? null : ViewerDeliveryPostmarkCard(
                             library:widget.libraryStore, store:widget.coupleSpaceStore!,rituals:widget.ritualsStore,
                             photoId:currentPhoto.id, theme:theme, letterId:widget.deliveryLetterId),

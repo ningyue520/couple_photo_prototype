@@ -61,7 +61,7 @@ extension CoupleLibraryBridgePart04 on CoupleLibraryBridge {
               );
             }
             libraryStore.notifySyncedMediaUpdated();
-            if (tier == SyncBlobTier.original) _originalReady(safeBlobHash);
+            if (cacheTier == SyncBlobTier.original) _originalReady(safeBlobHash);
             return path;
           }
         }
@@ -199,6 +199,7 @@ extension CoupleLibraryBridgePart04 on CoupleLibraryBridge {
             );
           }
           libraryStore.notifySyncedMediaUpdated();
+          if (tier == SyncBlobTier.original) _originalReady(safeBlobHash);
           dlCompleted = true;
           _transferQueueTracker.markCompleted(
             itemKey: dlQueueKey,

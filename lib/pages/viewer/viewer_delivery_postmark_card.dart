@@ -198,7 +198,7 @@ class ViewerDeliveryPostmarkCard extends StatelessWidget {
           crossAxisAlignment: CrossAxisAlignment.start,
           children: [
             Text(
-              '✉  TA 的传情邮戳 · ${letterDate(letter.note)}',
+              'TA 的传情邮戳 · ${letterDate(letter.note)}',
               style: TextStyle(color: theme.accent, fontSize: 12),
             ),
             if (letter.note.text.isNotEmpty)

@@ -144,7 +144,25 @@ void main() {
     await tester.tap(find.text('回投一张给 TA'));
     await tester.pumpAndSettle();
     expect(find.text('选一张共享照片回投'), findsOneWidget);
-    await tester.tap(find.text('取消'));
+    await tester.tap(
+      find
+          .descendant(of: find.byType(GridView), matching: find.byType(InkWell))
+          .first,
+    );
+    await tester.pumpAndSettle();
+    await tester.enterText(find.byType(TextField), '收到啦');
+    await tester.tap(find.text('投递'));
+    await tester.pumpAndSettle();
+    await tester.pump(const Duration(seconds: 3));
+    expect(
+      local.mergeEngine
+          .latestWidgetDelivery(
+            fromMemberId: local.myMemberId,
+            viewerMemberId: peer.myMemberId,
+          )
+          ?.text,
+      '收到啦',
+    );
     await tester.pumpAndSettle();
     await tester.runAsync(() => local.hidePhotoForMeOnly(photoId: 'photo2'));
     await tester.pump();

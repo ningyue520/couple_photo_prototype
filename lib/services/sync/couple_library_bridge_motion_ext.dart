@@ -93,10 +93,20 @@ extension CoupleLibraryBridgeMotion on CoupleLibraryBridge {
     }
   }
 
-  Future<void> _hydrateMotion(SyncPhotoRecord record) async {
+  Future<void> _hydrateMotion(SyncPhotoRecord record) {
+    final key =
+        '${coupleSpaceStore.space.spaceId}:${record.photoId}:${record.sha256}:${record.motionBlobHash}';
+    return _pendingMotion.putIfAbsent(
+      key,
+      () => _resolveMotion(record).whenComplete(() {
+        _pendingMotion.remove(key);
+      }),
+    );
+  }
+
+  Future<void> _resolveMotion(SyncPhotoRecord record) async {
     final space = coupleSpaceStore.space;
     final hash = record.sha256;
-    final key = '${space.spaceId}:${record.photoId}:$hash';
     bool valid() {
       final current = coupleSpaceStore.mergeEngine.photos[record.photoId];
       return _isCurrentSpace(space.spaceId) &&
@@ -115,7 +125,7 @@ extension CoupleLibraryBridgeMotion on CoupleLibraryBridge {
               false);
     }
 
-    if (!valid() || !_pendingMotion.add(key)) {
+    if (!valid()) {
       return;
     }
     try {
@@ -133,12 +143,13 @@ extension CoupleLibraryBridgeMotion on CoupleLibraryBridge {
       }
       if (meta?['motionVideoPath'] == null &&
           !PhotoImageProviders.hasCachedSyncBlobOriginal(hash)) {
+        final lan = coupleSpaceStore.activeTransport;
         if (!record.isMotionPhoto ||
-            space.bandwidthPolicy != SyncBandwidthPolicy.wifiFullMirror) {
-          if (!PhotoImageProviders.hasCachedSyncBlobOriginal(hash)) {
-            return;
-          }
-        } else if (await ensureSyncedPhotoBlobLocal(
+            lan is! LanRealtimeTransport ||
+            !lan.autoMirrorOriginals) {
+          return;
+        }
+        if (await ensureSyncedPhotoBlobLocal(
               blobKey: hash,
               tier: SyncBlobTier.original,
             ) ==
@@ -191,8 +202,6 @@ extension CoupleLibraryBridgeMotion on CoupleLibraryBridge {
       }
     } catch (_) {
       // Optional motion failures leave the original and its thumbnail intact.
-    } finally {
-      _pendingMotion.remove(key);
     }
   }
 }

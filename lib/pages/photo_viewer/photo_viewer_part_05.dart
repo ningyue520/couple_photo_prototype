@@ -493,6 +493,7 @@ extension _PhotoViewerPart05 on _PhotoViewerPageState {
     }
     if (mounted) {
       _applyState(() {
+        _resetCueSession();
         _coViewingEnabled = false;
         _waitingSyncCoViewPhotoId = null;
         _coViewSyncTimedOut = false;
@@ -881,7 +882,7 @@ extension _PhotoViewerPart05 on _PhotoViewerPageState {
           listenedQualified = true;
         }
       }
-      if (!mounted || !pb.isPlaying || !isSameSession) {
+      if (!mounted || (!pb.isPlaying && !_coViewingEnabled) || !isSameSession) {
         completeOnce(!terminatedWithError && listenedQualified);
       }
     }

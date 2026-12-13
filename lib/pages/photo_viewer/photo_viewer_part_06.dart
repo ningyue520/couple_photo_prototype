@@ -35,7 +35,8 @@ extension _PhotoViewerPart06 on _PhotoViewerPageState {
                 maxScaleFactor: 1.25,
                 child: Padding(
                   key: _backTopHandleKey,
-                  padding: EdgeInsets.fromLTRB(16, topPad, 16, 4),
+                  // Keep the separate 44 dp viewer back button clear of the title.
+                  padding: EdgeInsets.fromLTRB(60, topPad, 16, 4),
                   child: Row(
                     children: <Widget>[
                       Expanded(
@@ -234,7 +235,16 @@ extension _PhotoViewerPart06 on _PhotoViewerPageState {
                             14,
                             MediaQuery.paddingOf(context).bottom + 20,
                           ),
-                    child: scrollBody!,
+                    child: Column(
+                      crossAxisAlignment: CrossAxisAlignment.stretch,
+                      children: [
+                        if (_coViewingEnabled && !embeddedSpreadMode) _voiceSyncBar(theme),
+                        ViewerDeliveryPostmarkCard(
+                          library: widget.libraryStore, store: coupleStore, rituals: widget.ritualsStore,
+                          photoId: photo.id, theme: theme, letterId: widget.deliveryLetterId),
+                        scrollBody!,
+                      ],
+                    ),
                   );
                 },
                 child: AnimatedBuilder(

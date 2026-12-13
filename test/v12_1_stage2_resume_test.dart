@@ -9,8 +9,9 @@ import 'package:flutter_test/flutter_test.dart';
 
 void main() {
   TestWidgetsFlutterBinding.ensureInitialized();
+  for (final tier in [SyncBlobTier.original, SyncBlobTier.motion]) {
   test(
-    'C02 restart resumes only parts 10 to 16 with identical SHA256',
+    'C02 ${tier.name} restart resumes only parts 10 to 16 with identical SHA256',
     () async {
       final dir = await Directory.systemTemp.createTemp('s2');
       addTearDown(() => dir.delete(recursive: true));
@@ -177,7 +178,7 @@ void main() {
       final hash = SyncCryptoHelper.sha256BytesHex(bytes);
       Future<SyncBlobTransferResult> send() => lanA.uploadBlob(
         blobHash: hash,
-        tier: SyncBlobTier.original,
+        tier: tier,
         encryptedBytes: bytes,
       );
       expect((await send()).ok, isFalse);
@@ -209,8 +210,21 @@ void main() {
       expect(sentPartIndices, [9, 10, 11, 12, 13, 14, 15]);
       expect(SyncCryptoHelper.sha256BytesHex(packet.encryptedBytes), hash);
       stdout.writeln(
-        '24 MiB restart, remaining indices $sentPartIndices SHA256=$hash',
+        '${tier.name} 24 MiB restart, remaining indices $sentPartIndices SHA256=$hash',
       );
+      expect(packet.tier,tier);
+      if (tier == SyncBlobTier.motion) {
+        partial.deleteSync();
+        sentPartIndices.clear();
+        final short = Uint8List(64000);
+        final next = lanB.inboundBlobs.first;
+        expect((await lanA.uploadBlob(
+          blobHash:SyncCryptoHelper.sha256BytesHex(short),
+          tier:tier,encryptedBytes:short)).ok,isTrue);
+        expect((await next.timeout(const Duration(seconds:8))).encryptedBytes,short);
+        expect(sentPartIndices,[0]);
+        return;
+      }
       legacy = true;
       sentPartIndices.clear();
       await lanB.dispose();
@@ -248,4 +262,5 @@ void main() {
       );
     },
   );
+}
 }

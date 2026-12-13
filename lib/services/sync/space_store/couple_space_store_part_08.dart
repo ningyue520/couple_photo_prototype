@@ -636,6 +636,19 @@ extension CoupleSpaceStorePart08 on CoupleSpaceStore {
 
   // ==================== 跨手机/平板归一化坐标同屏与指尖涟漪 ====================
 
+  Future<bool> sendBackCue(CoViewBackCue cue) async {
+    final state=_coViewState;
+    final transport=_transport;
+    if (_disposed || state==null || !state.isFollowing || state.leaderDeviceId!=_myDeviceId ||
+        state.activePhotoId!=cue.photoId || transport is! LanRealtimeTransport ||
+        !_canSendRealtimeCoViewSignal(transport) ||
+        !_isPhotoSafeForCoViewBroadcast(photoId:cue.photoId,albumId:state.activeAlbumId)) { return false; }
+    try {
+      return await transport.sendCoViewSignal(state.copyWith(
+        updatedAtMs:_nowMsProvider(), signalSenderDeviceId:_myDeviceId, backCue:cue));
+    } catch (_) { return false; }
+  }
+
   /// 广播当前同屏翻相册视口焦点（单人未配对态严格 0 外联；私享/暗室/未揭晓盲盒/仅我隐藏照严格 Fail-Closed 禁发）。
   Future<bool> broadcastCoViewState({
     required String sessionId,

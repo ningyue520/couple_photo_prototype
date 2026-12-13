@@ -1,3 +1,4 @@
+import '../services/sync/lan_coview_back_cue_codec.dart';
 import 'dart:async';
 import 'dart:math' as math;
 import 'dart:ui' as ui;
@@ -22,6 +23,8 @@ import '../services/motion_player_service.dart';
 import '../services/rituals_store.dart';
 import '../services/sound_service.dart';
 import '../services/sync/couple_space_store.dart';
+import '../services/sync/couple_sync_protocol.dart';
+import '../widgets/co_view_voice_sync_bar.dart';
 import '../services/tilt_sensor_service.dart';
 import '../services/vault_service.dart';
 import '../services/vault_store.dart';
@@ -59,6 +62,7 @@ import 'viewer/viewer_postcard_back.dart';
 import 'viewer/viewer_delivery_postmark_card.dart';
 
 part 'photo_viewer/photo_viewer_models_part.dart';
+part 'photo_viewer/photo_viewer_back_cues.dart';
 part 'photo_viewer/photo_viewer_part_01.dart';
 part 'photo_viewer/photo_viewer_part_02.dart';
 part 'photo_viewer/photo_viewer_part_03.dart';
@@ -249,6 +253,14 @@ class _PhotoViewerPageState extends State<PhotoViewerPage>
   bool _hasOpenedSpreadExifTab = false;
   bool _spreadSidePaneCollapsed = false;
   bool _coViewingEnabled = false;
+  bool _coViewMuted = false;
+  late final bool Function(String) _muteCallback = _shouldMute;
+  String? _cueSession;
+  String? _lastCueId;
+  String? _sentVoiceId;
+  bool _sentPlaying = false;
+  String? _remoteVoiceFile;
+  final _sharedVoicePlaying = ValueNotifier<bool?>(null);
   bool _pinNoteModeActive = false;
   final ValueNotifier<String> _selectedCoViewBubbleNotifier =
       ValueNotifier<String>(CoupleCoViewOverlay.microReactionBubbles.first);
@@ -618,6 +630,8 @@ class _PhotoViewerPageState extends State<PhotoViewerPage>
     _livePhotoContentRectNotifier.dispose();
     _postcardHighlightScope.dispose();
     _coupleModeNotifier.dispose();
+    _resetCueSession();
+    _sharedVoicePlaying.dispose();
     _selectedCoViewBubbleNotifier.dispose();
     _isPullingDownNotifier.dispose();
     _isDraggingFlipUpNotifier.dispose();

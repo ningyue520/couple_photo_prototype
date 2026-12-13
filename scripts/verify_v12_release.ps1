@@ -61,6 +61,22 @@ def manifest(variant, code):
     print(variant, '17 permissions, manifest OK')
     return app
 
+parts = {p for p in (root/'lib').rglob('*.dart') if re.search(r'^part of ', p.read_text('utf-8-sig')[:200], re.M)}
+for pattern in ('lib/pages/viewer/*.dart', 'lib/pages/photo_viewer_page.dart',
+                'lib/widgets/widget_delivery_history_section.dart', 'lib/widgets/co_view_voice_sync_bar.dart',
+                'lib/widgets/couple_co_view_overlay.dart', 'lib/widgets/widget_studio_sheet.dart',
+                'lib/services/sync/lan_coview_back_cue_codec.dart', 'lib/services/sync/couple_library_bridge.dart',
+                'lib/services/sync/couple_space_store.dart', 'lib/services/sync/couple_sync_merge_engine.dart',
+                'android/app/src/main/kotlin/**/CoupleSyncChannel*.kt'):
+    matched = set(root.glob(pattern))
+    check(matched, 'missing family '+pattern)
+    parts.update(matched)
+lengths = {p:len(p.read_text('utf-8-sig').splitlines()) for p in parts}
+for p, lines in lengths.items():
+    limit = 1300 if p.suffix=='.kt' else 1400 if p.name=='viewer_postcard_back.dart' else 1500
+    check(lines <= limit, f'{p.name} {lines} > {limit}')
+print('A-02',len(parts),'files, max',max(lengths.values()),'postcard',lengths[root/'lib/pages/viewer/viewer_postcard_back.dart'])
+
 for variant in ('debug', 'release'):
     manifest(variant, number)
 if manifests_only == 'True':

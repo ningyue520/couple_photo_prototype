@@ -249,6 +249,19 @@ class VoiceNoteService {
   }) : _methodChannel = methodChannel ?? _defaultMethodChannel,
        _eventChannel = eventChannel ?? _defaultEventChannel;
 
+  bool Function(String file)? muteSharedVoice;
+
+  Future<void> muteCoViewVoice(String file, bool muted) async {
+    if (!VoiceNoteAttachment.isValidFileName(file)) return;
+    try {
+      await _methodChannel.invokeMethod<bool>('muteCoViewVoice', {'voiceFileName':file,'muted':muted});
+    } on MissingPluginException {
+      return;
+    } on PlatformException catch (error) {
+      _recordError('muteCoViewVoice',error.code);
+    }
+  }
+
   static const String methodChannelName = 'couple_photo_prototype/voice_note';
   static const String eventChannelName =
       'couple_photo_prototype/voice_note_events';
@@ -679,6 +692,7 @@ class VoiceNoteService {
         <String, dynamic>{
           'voiceFileName': note.voiceFileName,
           'positionMs': positionMs,
+          if (!isVault && muteSharedVoice?.call(note.voiceFileName) == true) 'coViewMuted':true,
           'isVault': isVault,
           if (cleanVaultId != null && cleanVaultId.isNotEmpty)
             'vaultId': cleanVaultId,

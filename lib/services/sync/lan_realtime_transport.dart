@@ -1,3 +1,4 @@
+import 'lan_coview_back_cue_codec.dart';
 import 'dart:async';
 import 'dart:collection';
 import 'dart:convert';
@@ -1245,6 +1246,11 @@ class LanRealtimeTransport
   final Duration maxPeerReconnectDelay;
   final int maxSingleFrameBlobBytes;
   final int blobChunkRawBytes;
+  bool get autoMirrorOriginals {
+    final cfg = _config;
+    return cfg != null && cfg.bandwidthPolicy.shouldAutoTransferOriginal(onWifi: cfg.onWifi);
+  }
+
   final int maxChunkedBlobBytes;
   int _cipherLimit(SyncBlobTier tier) => maxChunkedBlobBytes +
       (tier == SyncBlobTier.motion ? 1024 * 1024 : 0);
@@ -3511,7 +3517,7 @@ class LanRealtimeTransport
     try {
       final cipherSha256 = SyncCryptoHelper.sha256BytesHex(encryptedBytes);
       final singlePeerId = _singleConnectedPeerIdOrNull;
-      final shouldChunk = encryptedBytes.length > maxSingleFrameBlobBytes;
+      final shouldChunk = tier == SyncBlobTier.motion || encryptedBytes.length > maxSingleFrameBlobBytes;
       if (shouldChunk) {
         final chunkRes = await _sendChunkedBlobFrames(
           blobHash: normalizedHash,
@@ -3664,7 +3670,7 @@ class LanRealtimeTransport
     }
     final safeChunkLen = max(
       1,
-      min(blobChunkRawBytes, maxSingleFrameBlobBytes),
+      min(encryptedBytes.length, min(blobChunkRawBytes, maxSingleFrameBlobBytes)),
     );
     final totalBytes = encryptedBytes.length;
     final totalParts = (totalBytes + safeChunkLen - 1) ~/ safeChunkLen;
@@ -4349,7 +4355,8 @@ class LanRealtimeTransport
     final signalId = rawSignalId.length <= 64
         ? rawSignalId
         : 'lan_cv_${nowMs}_${seq}_${SyncCryptoHelper.sha256Hex(_config!.deviceId).substring(0, 12)}';
-    final plaintextJson = jsonEncode(state.toJson());
+    final cueConfig = _config;
+    final plaintextJson = jsonEncode({...state.toJson(), ...?state.backCue?.encode()});
 
     // 强制使用标准 AES-256-GCM 加密同屏信令（严禁在非 TLS 局域网中发送明文坐标/相册/照片 ID）
     final encrypted = coViewEncryptor != null
@@ -4370,7 +4377,7 @@ class LanRealtimeTransport
             plaintextJson: plaintextJson,
             sentAtMs: nowMs,
           );
-    if (encrypted == null || !encrypted.isValidAesGcm) {
+    if (_disposed || !identical(cueConfig, _config) || encrypted == null || !encrypted.isValidAesGcm) {
       return false;
     }
     final boundEnvelope = EncryptedCoViewEnvelope(
@@ -5640,7 +5647,7 @@ class LanRealtimeTransport
         // Always reauthorize the source. A new AEAD nonce would invalidate every saved part.
         if (encrypted == null || !identical(source, _config) || _disposed) return;
         if (!fresh && _lastServedOriginal?.scope == scope) encrypted = _lastServedOriginal!.bytes;
-        _lastServedOriginal = encrypted.length > maxSingleFrameBlobBytes ? (scope: scope, bytes: encrypted) : null;
+        _lastServedOriginal = (tier == SyncBlobTier.motion || encrypted.length > maxSingleFrameBlobBytes) ? (scope: scope, bytes: encrypted) : null;
       }
     }
     if (tier == SyncBlobTier.motion && encrypted == null) return;
@@ -5990,6 +5997,7 @@ class LanRealtimeTransport
             sentAtMs: resolvedSentAtMs,
             algorithm: envelope.algorithm,
           );
+    final sourceConfig = _config;
     final plainJson = coViewDecryptor != null
         ? await coViewDecryptor!(
             spaceId: _config!.spaceId,
@@ -6000,7 +6008,7 @@ class LanRealtimeTransport
             spaceId: _config!.spaceId,
             envelope: effectiveEnvelope,
           );
-    if (_disposed || plainJson == null || plainJson.isEmpty) return;
+    if (_disposed || !identical(sourceConfig, _config) || plainJson == null || plainJson.isEmpty) return;
     try {
       final decoded = jsonDecode(plainJson);
       if (decoded is! Map) return;
@@ -6027,6 +6035,16 @@ class LanRealtimeTransport
         state: state,
       )) {
         return;
+      }
+      if (decoded.containsKey('flip_state') || decoded.containsKey('flip_face') ||
+          decoded.containsKey('voice_cue')) {
+        final offset = _coViewClockOffsetBySender[authSenderDev] ?? 0;
+        final cue = CoViewBackCue.decode(decoded, activePhotoId: state.activePhotoId,
+          signalId: effectiveEnvelope.envelopeId, ageMs: _nowMsProvider() - effectiveEnvelope.sentAtMs - offset);
+        if (cue == null || !state.isFollowing || authSenderDev != state.leaderDeviceId ||
+            authSenderMem != state.leaderMemberId || authSenderDev.isEmpty || authSenderMem.isEmpty ||
+            (state.updatedAtMs - effectiveEnvelope.sentAtMs).abs() > CoViewBackCue.ttlMs) { return; }
+        state = state.copyWith(backCue: cue);
       }
       _ingestCoView(
         state,
@@ -6063,7 +6081,7 @@ class LanRealtimeTransport
         .toList(growable: false);
     final safeState = sanitizedDanmaku.length == state.activeDanmaku.length
         ? state
-        : state.copyWith(activeDanmaku: sanitizedDanmaku);
+        : state.copyWith(activeDanmaku: sanitizedDanmaku, backCue: state.backCue);
     final bytes = utf8.encode(jsonEncode(safeState.toJson())).length;
     _emitTraffic(
       direction: TrafficDirection.download,

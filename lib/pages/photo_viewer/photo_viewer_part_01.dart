@@ -337,6 +337,7 @@ extension _PhotoViewerPart01 on _PhotoViewerPageState {
     if (!_coViewingEnabled || _isPopping) return;
     final coupleStore = widget.coupleSpaceStore;
     if (coupleStore == null || !coupleStore.isPaired) {
+      _resetCueSession();
       // R2-P1-APP-04: 看图同屏期间遭遇主动或伴侣解绑，立即安全复位同屏态、停计时器并失焦弹幕输入。
       if (_danmakuFocusNode.hasFocus) {
         _danmakuFocusNode.unfocus();
@@ -350,6 +351,10 @@ extension _PhotoViewerPart01 on _PhotoViewerPageState {
       return;
     }
     final coState = coupleStore.coViewState;
+    if (coState == null || !coState.isFollowing || coState.sessionId != _cueSession) {
+      _resetCueSession();
+      _cueSession = coState?.sessionId;
+    }
     if (coState == null ||
         !coState.isFollowing ||
         coState.activePhotoId.trim().isEmpty) {
@@ -359,6 +364,10 @@ extension _PhotoViewerPart01 on _PhotoViewerPageState {
     // 只跟随伴侣发出的翻页信令（不自激回环）
     if (coState.leaderDeviceId == coupleStore.myDeviceId) {
       _clearCoViewWaitingState();
+      return;
+    }
+    if (coState.backCue != null) {
+      _receiveBackCue(coState.backCue!);
       return;
     }
     _followRemoteCoViewTarget(coState, coupleStore);
@@ -638,6 +647,7 @@ extension _PhotoViewerPart01 on _PhotoViewerPageState {
 
   void _syncCurrentVoicePlaying() {
     if (!mounted) return;
+    if (_coViewingEnabled) _syncVoiceCue();
     final photo = _currentPhotoOrNull();
     bool playing = false;
     if (photo != null) {

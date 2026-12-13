@@ -624,7 +624,11 @@ extension _PhotoViewerPart02 on _PhotoViewerPageState {
     }
   }
 
-  void _snapFlipTo(bool flipToBack, {double velocityY = 0.0}) {
+  void _snapFlipTo(bool flipToBack, {double velocityY = 0.0}) =>
+      _setFlippedState(flipToBack,velocityY:velocityY);
+
+  void _setFlippedState(bool flipToBack, {double velocityY = 0.0, bool remote = false}) {
+    if (!remote && _isFlipped != flipToBack) _broadcastFlip(flipToBack);
     _stopViewerVoiceSession();
     if (!flipToBack) {
       _postcardHighlightScope.clearFocus();

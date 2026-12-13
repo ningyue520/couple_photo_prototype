@@ -64,6 +64,17 @@ extension CoupleSpaceStorePart11 on CoupleSpaceStore {
     senderTimestamps.add(now);
 
     final current = _coViewState;
+    if (incoming.backCue != null) {
+      if (current == null || !current.isFollowing || !incoming.isFollowing ||
+          authDeviceId.isEmpty || rawAuthMember != partner.memberId ||
+          current.leaderDeviceId != authDeviceId || incoming.leaderDeviceId != authDeviceId ||
+          incoming.sessionId != current.sessionId || incoming.activePhotoId != current.activePhotoId ||
+          incoming.activeAlbumId != current.activeAlbumId || incoming.backCue!.photoId != current.activePhotoId ||
+          incoming.backCue!.signalId.isEmpty) { return; }
+      _coViewState = current.copyWith(backCue:incoming.backCue, signalSenderDeviceId:authDeviceId);
+      _notifyStoreChanged();
+      return;
+    }
     final isFollowerFeedbackToMeAsLeader =
         current != null &&
         incoming.leaderDeviceId.trim() == _myDeviceId &&

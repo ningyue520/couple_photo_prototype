@@ -141,6 +141,7 @@ class VoiceNoteController(
     private var playbackVaultId: String? = null
     @Volatile
     private var playbackIsVault = false
+    private var coViewMuted = false
     private var playbackDurationMs = 0
     private var playbackVaultTempFile: File? = null
     private var playbackFocusRequest: Any? = null
@@ -155,13 +156,13 @@ class VoiceNoteController(
                 }
                 AudioManager.AUDIOFOCUS_LOSS_TRANSIENT_CAN_DUCK -> {
                     try {
-                        mp.setVolume(0.25f, 0.25f)
+                        if (!coViewMuted) mp.setVolume(0.25f, 0.25f)
                     } catch (_: Exception) {
                     }
                 }
                 AudioManager.AUDIOFOCUS_GAIN -> {
                     try {
-                        mp.setVolume(1.0f, 1.0f)
+                        if (!coViewMuted) mp.setVolume(1.0f, 1.0f)
                     } catch (_: Exception) {
                     }
                 }
@@ -230,12 +231,23 @@ class VoiceNoteController(
                 val isVault = call.argument<Boolean>("isVault") ?: false
                 val vaultId = call.argument<String>("vaultId")
                 handlePlay(
+                    muted = !isVault && call.argument<Boolean>("coViewMuted") == true,
                     voiceFileName = voiceFileName,
                     positionMs = explicitPositionMs?.coerceAtLeast(0),
                     isVault = isVault,
                     vaultId = vaultId,
                     result = result,
                 )
+            }
+            "muteCoViewVoice" -> {
+                val matches = !playbackIsVault && playbackLogicalName != null &&
+                    playbackLogicalName == call.argument<String>("voiceFileName")
+                if (matches) {
+                    coViewMuted = call.argument<Boolean>("muted") == true
+                    val level = if (coViewMuted) 0f else 1f
+                    mediaPlayer?.setVolume(level, level)
+                }
+                result.success(matches)
             }
             "pause" -> {
                 result.success(handlePause())
@@ -820,6 +832,7 @@ class VoiceNoteController(
     // =========================================================================
 
     private fun handlePlay(
+        muted: Boolean,
         voiceFileName: String?,
         positionMs: Int?,
         isVault: Boolean,
@@ -851,7 +864,9 @@ class VoiceNoteController(
                     val targetPos = if (dur > 0) positionMs.coerceIn(0, dur) else positionMs.coerceAtLeast(0)
                     existingMp.seekTo(targetPos)
                 }
-                existingMp.setVolume(1.0f, 1.0f)
+                coViewMuted = muted
+                val level = if (muted) 0f else 1f
+                existingMp.setVolume(level, level)
                 existingMp.start()
                 val dur = playbackDurationMs.coerceAtLeast(safeDuration(existingMp))
                 playbackDurationMs = dur
@@ -1023,7 +1038,9 @@ class VoiceNoteController(
                         val target = if (durationMs > 0) requestedStartPos.coerceIn(0, durationMs) else requestedStartPos
                         readyPlayer.seekTo(target)
                     }
-                    readyPlayer.setVolume(1.0f, 1.0f)
+                    coViewMuted = muted
+                    val level = if (muted) 0f else 1f
+                    readyPlayer.setVolume(level, level)
                     readyPlayer.start()
                     emitEvent(
                         mapOf(
@@ -1108,6 +1125,7 @@ class VoiceNoteController(
 
         mediaPlayer = null
         playbackPrepared = false
+        coViewMuted = false
         playbackLogicalName = null
         playbackVaultId = null
         playbackIsVault = false

@@ -1,3 +1,4 @@
+import '../services/sync/lan_coview_back_cue_codec.dart';
 import 'package:flutter/foundation.dart';
 import 'package:flutter/widgets.dart' show Characters;
 
@@ -2548,6 +2549,7 @@ class CoViewState {
     this.participantDeviceIds = const <String>{},
     this.activeDanmaku = const <CoViewDanmaku>[],
     this.signalSenderDeviceId,
+    this.backCue,
   });
 
   static const int maxActiveRipples = 6;
@@ -2567,6 +2569,7 @@ class CoViewState {
   final Set<String> participantDeviceIds;
   final List<CoViewDanmaku> activeDanmaku;
   final String? signalSenderDeviceId;
+  final CoViewBackCue? backCue;
 
   /// 当前同屏信令帧的真实发件设备 ID（旧版协议无该字段时回退 `leaderDeviceId`）。
   String get effectiveSenderDeviceId {
@@ -2656,6 +2659,7 @@ class CoViewState {
     Set<String>? participantDeviceIds,
     List<CoViewDanmaku>? activeDanmaku,
     String? signalSenderDeviceId,
+    CoViewBackCue? backCue,
   }) {
     List<CoViewRipple> boundedRipples;
     if (activeRipples == null) {
@@ -2694,6 +2698,7 @@ class CoViewState {
           : Set<String>.unmodifiable(participantDeviceIds),
       activeDanmaku: boundedDanmaku,
       signalSenderDeviceId: signalSenderDeviceId ?? this.signalSenderDeviceId,
+      backCue: backCue,
     );
   }
 

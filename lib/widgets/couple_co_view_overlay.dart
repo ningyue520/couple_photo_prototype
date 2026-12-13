@@ -205,6 +205,7 @@ class CoupleCoViewOverlay extends StatefulWidget {
     this.topInset = 0,
     this.bottomInset = 0,
     this.showTopBar = true,
+    this.voiceBar,
     this.showBottomMicroDock = true,
     this.inlineMicroDockInTopBar = false,
     this.avoidTopPinBanner = false,
@@ -235,6 +236,7 @@ class CoupleCoViewOverlay extends StatefulWidget {
   final double topInset;
   final double bottomInset;
   final bool showTopBar;
+  final Widget? voiceBar;
 
   /// 是否在浮层内渲染底部悬浮微意象条（默认 `true` 保单测兼容；看图页传 `false` 改由底部流式 Column 或顶条承接）。
   final bool showBottomMicroDock;
@@ -762,6 +764,7 @@ class _CoupleCoViewOverlayState extends State<CoupleCoViewOverlay>
                     ),
                   ),
                 ),
+                ?widget.voiceBar,
                 if (!isLeader) ...<Widget>[
                   const SizedBox(width: 6),
                   Semantics(
