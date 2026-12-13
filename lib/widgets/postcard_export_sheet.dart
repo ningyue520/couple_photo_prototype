@@ -105,6 +105,7 @@ class _PostcardExportSheetBodyState extends State<_PostcardExportSheetBody> {
   bool _includeWhispers = false;
   bool _includeVoiceStamp = false;
   PostcardVoiceStampData? _voiceStampData;
+  int _voiceSyncGeneration = 0;
   bool _exporting = false;
   bool _imageFailed = false;
   bool _popped = false;
@@ -112,29 +113,143 @@ class _PostcardExportSheetBodyState extends State<_PostcardExportSheetBody> {
   @override
   void initState() {
     super.initState();
-    _syncAvailableVoiceStamp();
+    widget.interactionStore.addListener(_handleVoiceSourceChanged);
+    widget.coupleSpaceStore?.addListener(_handleVoiceSourceChanged);
+    _syncAvailableVoiceStamp(notifyUi: false);
   }
 
-  void _syncAvailableVoiceStamp() {
+  @override
+  void didUpdateWidget(covariant _PostcardExportSheetBody oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    if (oldWidget.interactionStore != widget.interactionStore) {
+      oldWidget.interactionStore.removeListener(_handleVoiceSourceChanged);
+      widget.interactionStore.addListener(_handleVoiceSourceChanged);
+    }
+    if (oldWidget.coupleSpaceStore != widget.coupleSpaceStore) {
+      oldWidget.coupleSpaceStore?.removeListener(_handleVoiceSourceChanged);
+      widget.coupleSpaceStore?.addListener(_handleVoiceSourceChanged);
+    }
+    if (oldWidget.interactionStore != widget.interactionStore ||
+        oldWidget.coupleSpaceStore != widget.coupleSpaceStore ||
+        oldWidget.entry.photo.id != widget.entry.photo.id) {
+      _syncAvailableVoiceStamp(notifyUi: true);
+    }
+  }
+
+  @override
+  void dispose() {
+    widget.interactionStore.removeListener(_handleVoiceSourceChanged);
+    widget.coupleSpaceStore?.removeListener(_handleVoiceSourceChanged);
+    _voiceSyncGeneration += 1;
+    super.dispose();
+  }
+
+  void _handleVoiceSourceChanged() {
+    if (!mounted) return;
+    _syncAvailableVoiceStamp(notifyUi: true);
+  }
+
+  bool _isSameVoiceIdentity(
+    PostcardVoiceStampData? a,
+    PostcardVoiceStampData? b,
+  ) {
+    if (identical(a, b)) return true;
+    if (a == null || b == null) return false;
+    return a.voiceFileName == b.voiceFileName &&
+        a.durationMs == b.durationMs &&
+        a.recordedAtMs == b.recordedAtMs &&
+        a.voiceCipherSha256 == b.voiceCipherSha256;
+  }
+
+  /// 同步重算当前照片的有效留声状态；若录音已删除、撤回或双人空间解绑，立即收回过时印章。
+  /// 返回 `true` 表示本次状态发生变化（需重绘画布）。
+  bool _syncAvailableVoiceStamp({required bool notifyUi}) {
     final resolved = PostcardVoiceStampResolver.resolveForEntry(
       entry: widget.entry,
       interactionStore: widget.interactionStore,
       coupleSpaceStore: widget.coupleSpaceStore,
     );
-    _voiceStampData = resolved;
-    if (resolved != null) {
-      unawaited(_refineVoiceWaveform(resolved));
+    final previous = _voiceStampData;
+    final previousInclude = _includeVoiceStamp;
+
+    if (resolved == null) {
+      final changed = previous != null || previousInclude;
+      _voiceSyncGeneration += 1;
+      if (changed) {
+        if (notifyUi && mounted) {
+          setState(() {
+            _voiceStampData = null;
+            _includeVoiceStamp = false;
+          });
+        } else {
+          _voiceStampData = null;
+          _includeVoiceStamp = false;
+        }
+      }
+      return changed;
     }
+
+    if (_isSameVoiceIdentity(previous, resolved) &&
+        (previous?.isFromNativeSample == true || !resolved.isFromNativeSample)) {
+      // 同一份留声且无需覆盖已精修包络；若尚未精修则补一次异步采样
+      if (previous != null && !previous.isFromNativeSample) {
+        final gen = ++_voiceSyncGeneration;
+        unawaited(_refineVoiceWaveform(previous, gen));
+      }
+      return false;
+    }
+
+    final gen = ++_voiceSyncGeneration;
+    if (notifyUi && mounted) {
+      setState(() => _voiceStampData = resolved);
+    } else {
+      _voiceStampData = resolved;
+    }
+    if (!resolved.isFromNativeSample) {
+      unawaited(_refineVoiceWaveform(resolved, gen));
+    }
+    return true;
   }
 
-  Future<void> _refineVoiceWaveform(PostcardVoiceStampData initial) async {
+  Future<void> _refineVoiceWaveform(
+    PostcardVoiceStampData initial,
+    int generation,
+  ) async {
     final refined = await PostcardVoiceStampResolver.refineWithNativeExtractor(
       initial,
       coupleSpaceStore: widget.coupleSpaceStore,
     );
-    if (!mounted) return;
-    if (_voiceStampData?.voiceFileName == refined.voiceFileName) {
+    if (!mounted || generation != _voiceSyncGeneration) return;
+    // 异步采样完成后再次核验录音仍处于有效公开状态，防止竞态写回已撤回声纹
+    final stillValid = PostcardVoiceStampResolver.resolveForEntry(
+      entry: widget.entry,
+      interactionStore: widget.interactionStore,
+      coupleSpaceStore: widget.coupleSpaceStore,
+    );
+    if (stillValid == null || !_isSameVoiceIdentity(stillValid, refined)) {
+      _syncAvailableVoiceStamp(notifyUi: true);
+      return;
+    }
+    if (_isSameVoiceIdentity(_voiceStampData, refined)) {
       setState(() => _voiceStampData = refined);
+    }
+  }
+
+  /// 导出前再次强校验录音/配对状态，若在弹窗开启后录音被撤回或解绑则先同步刷新画布，杜绝过时声纹落盘。
+  Future<void> _revalidateVoiceStampBeforeExport() async {
+    final hadStampEnabled = _includeVoiceStamp && _voiceStampData != null;
+    final changed = _syncAvailableVoiceStamp(notifyUi: true);
+    if (changed && mounted) {
+      if (hadStampEnabled && _voiceStampData == null) {
+        GlassToast.show(
+          context,
+          '关联留声已移除，已按最新状态更新明信片画布',
+          theme: widget.theme,
+          icon: Icons.info_outline_rounded,
+        );
+      }
+      WidgetsBinding.instance.scheduleFrame();
+      await WidgetsBinding.instance.endOfFrame;
     }
   }
 
@@ -173,6 +288,8 @@ class _PostcardExportSheetBodyState extends State<_PostcardExportSheetBody> {
   }
 
   Future<Uint8List?> _renderPngBytes() async {
+    await _revalidateVoiceStampBeforeExport();
+    if (!mounted) return null;
     final double logicalWidth = MediaQuery.sizeOf(context).width;
     final double dpr = MediaQuery.devicePixelRatioOf(context);
     final photo = widget.entry.photo;
@@ -727,15 +844,22 @@ class _PolaroidPostcardCanvas extends StatelessWidget {
       if (togetherDays != null) '相伴 $togetherDays 天' else entry.album.title,
     ].map((s) => s.trim()).where((s) => s.isNotEmpty).join(' · ');
 
+    final bool hasBothWhisperAndVoice =
+        featuredWhisper != null && voiceStamp != null;
+
     return ColoredBox(
       color: const Color(0xFFFCF9F4),
       child: Padding(
-        padding: const EdgeInsets.fromLTRB(16, 16, 16, 14),
+        padding: EdgeInsets.fromLTRB(
+          16,
+          hasBothWhisperAndVoice ? 12 : 16,
+          16,
+          hasBothWhisperAndVoice ? 10 : 14,
+        ),
         child: Column(
           crossAxisAlignment: CrossAxisAlignment.stretch,
           children: <Widget>[
             Expanded(
-              flex: 11,
               child: ClipRRect(
                 borderRadius: BorderRadius.circular(10),
                 child: Stack(
@@ -787,55 +911,59 @@ class _PolaroidPostcardCanvas extends StatelessWidget {
                 ),
               ),
             ),
-          SizedBox(height: voiceStamp != null ? 8 : 12),
-          Text(
-            photo.caption,
-            maxLines: (voiceStamp != null && featuredWhisper != null) ? 1 : 2,
-            overflow: TextOverflow.ellipsis,
-            style: AppTheme.chapterQuoteStyle.copyWith(
-              fontSize: 14.5,
-              height: 1.4,
-              color: const Color(0xFF241F1B),
-            ),
-          ),
-          if (featuredWhisper != null) ...<Widget>[
-            const SizedBox(height: 6),
+            SizedBox(height: hasBothWhisperAndVoice ? 6 : (voiceStamp != null ? 8 : 12)),
             Text(
-              '“${featuredWhisper.text}” — ${featuredWhisper.author}',
-              maxLines: voiceStamp != null ? 1 : 2,
+              photo.caption,
+              key: const Key('postcard_polaroid_caption_text'),
+              maxLines: 2,
               overflow: TextOverflow.ellipsis,
-              style: const TextStyle(
-                fontSize: 10.5,
-                height: 1.38,
-                color: Color(0xFF6B6158),
-                fontStyle: FontStyle.italic,
+              style: AppTheme.chapterQuoteStyle.copyWith(
+                fontSize: 14.5,
+                height: hasBothWhisperAndVoice ? 1.3 : 1.4,
+                color: const Color(0xFF241F1B),
               ),
             ),
-            if (whispers.length > 1 && voiceStamp == null) ...<Widget>[
-              const SizedBox(height: 2),
+            if (featuredWhisper != null) ...<Widget>[
+              SizedBox(height: hasBothWhisperAndVoice ? 4 : 6),
               Text(
-                '等 ${whispers.length} 条悄悄话',
-                maxLines: 1,
+                '“${featuredWhisper.text}” — ${featuredWhisper.author}',
+                key: const Key('postcard_polaroid_whisper_text'),
+                maxLines: 2,
                 overflow: TextOverflow.ellipsis,
-                style: const TextStyle(
-                  fontSize: 9.5,
-                  height: 1.25,
-                  color: Color(0xFF8C8177),
-                  letterSpacing: 0.3,
+                style: TextStyle(
+                  fontSize: 10.5,
+                  height: hasBothWhisperAndVoice ? 1.28 : 1.38,
+                  color: const Color(0xFF6B6158),
+                  fontStyle: FontStyle.italic,
                 ),
               ),
+              if (whispers.length > 1) ...<Widget>[
+                const SizedBox(height: 2),
+                Text(
+                  '等 ${whispers.length} 条悄悄话',
+                  key: const Key('postcard_polaroid_whisper_count_text'),
+                  maxLines: 1,
+                  overflow: TextOverflow.ellipsis,
+                  style: const TextStyle(
+                    fontSize: 9.5,
+                    height: 1.25,
+                    color: Color(0xFF8C8177),
+                    letterSpacing: 0.3,
+                  ),
+                ),
+              ],
             ],
-          ],
-          if (voiceStamp != null) ...<Widget>[
-            const SizedBox(height: 7),
-            PostcardVoiceWaveformStamp(
-              data: voiceStamp!,
-              accentColor: theme.accent,
-            ),
-          ],
-          const Spacer(),
-          Container(height: 0.6, color: const Color(0x18241F1B)),
-          const SizedBox(height: 7),
+            if (voiceStamp != null) ...<Widget>[
+              SizedBox(height: hasBothWhisperAndVoice ? 5 : 7),
+              PostcardVoiceWaveformStamp(
+                data: voiceStamp!,
+                accentColor: theme.accent,
+                compact: featuredWhisper != null,
+              ),
+            ],
+            SizedBox(height: hasBothWhisperAndVoice ? 6 : 10),
+            Container(height: 0.6, color: const Color(0x18241F1B)),
+            SizedBox(height: hasBothWhisperAndVoice ? 5 : 7),
           Row(
             children: <Widget>[
               Icon(Icons.favorite_rounded, size: 11, color: theme.accent),
@@ -907,10 +1035,18 @@ class _EditorialFilmPostcardCanvas extends StatelessWidget {
       if (togetherDays != null) '$togetherDays 天',
     ].map((s) => s.trim()).where((s) => s.isNotEmpty).join(' · ');
 
+    final bool hasBothWhisperAndVoice =
+        firstWhisper != null && voiceStamp != null;
+
     return ColoredBox(
       color: const Color(0xFF161513),
       child: Padding(
-        padding: const EdgeInsets.fromLTRB(14, 14, 14, 14),
+        padding: EdgeInsets.fromLTRB(
+          14,
+          hasBothWhisperAndVoice ? 11 : 14,
+          14,
+          hasBothWhisperAndVoice ? 11 : 14,
+        ),
         child: Column(
           crossAxisAlignment: CrossAxisAlignment.stretch,
           children: <Widget>[
@@ -945,9 +1081,8 @@ class _EditorialFilmPostcardCanvas extends StatelessWidget {
               ),
             ],
           ),
-          const SizedBox(height: 10),
+          SizedBox(height: hasBothWhisperAndVoice ? 7 : 10),
           Expanded(
-            flex: 11,
             child: Row(
               crossAxisAlignment: CrossAxisAlignment.stretch,
               children: <Widget>[
@@ -985,48 +1120,54 @@ class _EditorialFilmPostcardCanvas extends StatelessWidget {
               ],
             ),
           ),
-          SizedBox(height: voiceStamp != null ? 8 : 10),
+          SizedBox(height: hasBothWhisperAndVoice ? 6 : (voiceStamp != null ? 8 : 10)),
           Text(
             photo.caption,
-            maxLines: (voiceStamp != null && firstWhisper != null) ? 1 : 2,
+            key: const Key('postcard_film_caption_text'),
+            maxLines: 2,
             overflow: TextOverflow.ellipsis,
             textAlign: TextAlign.center,
             style: AppTheme.captionLightStyle.copyWith(
               fontSize: 14,
-              height: 1.38,
+              height: hasBothWhisperAndVoice ? 1.28 : 1.38,
               color: const Color(0xFFFAF5F2),
             ),
           ),
           if (firstWhisper != null) ...<Widget>[
-            const SizedBox(height: 6),
+            SizedBox(height: hasBothWhisperAndVoice ? 4 : 6),
             Container(
-              padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 6),
+              padding: EdgeInsets.symmetric(
+                horizontal: 10,
+                vertical: hasBothWhisperAndVoice ? 4 : 6,
+              ),
               decoration: BoxDecoration(
                 borderRadius: BorderRadius.circular(10),
                 color: Colors.white.withValues(alpha: 0.06),
               ),
               child: Text(
                 '${firstWhisper.author}：${firstWhisper.text}',
-                maxLines: voiceStamp != null ? 1 : 2,
+                key: const Key('postcard_film_whisper_text'),
+                maxLines: 2,
                 overflow: TextOverflow.ellipsis,
                 textAlign: TextAlign.center,
-                style: const TextStyle(
+                style: TextStyle(
                   fontSize: 10.5,
-                  height: 1.38,
-                  color: Color(0xFFD8D0C6),
+                  height: hasBothWhisperAndVoice ? 1.28 : 1.38,
+                  color: const Color(0xFFD8D0C6),
                 ),
               ),
             ),
           ],
           if (voiceStamp != null) ...<Widget>[
-            const SizedBox(height: 6),
+            SizedBox(height: hasBothWhisperAndVoice ? 5 : 6),
             PostcardVoiceWaveformStamp(
               data: voiceStamp!,
               accentColor: theme.accent,
               darkFilmStyle: true,
+              compact: firstWhisper != null,
             ),
           ],
-          const Spacer(),
+          SizedBox(height: hasBothWhisperAndVoice ? 6 : 10),
           Row(
             children: <Widget>[
               Expanded(

@@ -128,21 +128,28 @@ class PostcardVoiceStampResolver {
       );
     }
 
-    // 2. 读取双人空间已同步交换日记留声（仅已配对共享层，按最新录制时间优先）
+    // 2. 读取双人空间已同步交换日记留声（仅已配对共享层且照片当前可见，按最新录制时间优先）
     ExchangeDiaryEntry? latestSharedVoice;
     if (coupleSpaceStore != null && coupleSpaceStore.isPaired) {
       final mergeEngine = coupleSpaceStore.mergeEngine;
-      final diaryEntries = mergeEngine.diaryEntriesForPhoto(photo.id);
-      for (final diary in diaryEntries) {
-        if (!diary.hasVoiceNote ||
-            mergeEngine.diaryLayerById(diary.entryId) !=
-                SpaceIsolationLayer.shared ||
-            !VoiceNoteAttachment.isValidFileName(diary.voiceBlobHash)) {
-          continue;
-        }
-        if (latestSharedVoice == null ||
-            diary.createdAtMs >= latestSharedVoice.createdAtMs) {
-          latestSharedVoice = diary;
+      final canonicalPhotoId = mergeEngine.resolveCanonicalPhotoId(photo.id);
+      final syncedPhoto = mergeEngine.photos[canonicalPhotoId];
+      final photoVisibleInSpace =
+          syncedPhoto == null ||
+          syncedPhoto.isVisibleTo(coupleSpaceStore.myMemberId);
+      if (photoVisibleInSpace) {
+        final diaryEntries = mergeEngine.diaryEntriesForPhoto(photo.id);
+        for (final diary in diaryEntries) {
+          if (!diary.hasVoiceNote ||
+              mergeEngine.diaryLayerById(diary.entryId) !=
+                  SpaceIsolationLayer.shared ||
+              !VoiceNoteAttachment.isValidFileName(diary.voiceBlobHash)) {
+            continue;
+          }
+          if (latestSharedVoice == null ||
+              diary.createdAtMs >= latestSharedVoice.createdAtMs) {
+            latestSharedVoice = diary;
+          }
         }
       }
     }
@@ -438,11 +445,13 @@ class PostcardVoiceWaveformStamp extends StatelessWidget {
     required this.data,
     required this.accentColor,
     this.darkFilmStyle = false,
+    this.compact = false,
   });
 
   final PostcardVoiceStampData data;
   final Color accentColor;
   final bool darkFilmStyle;
+  final bool compact;
 
   @override
   Widget build(BuildContext context) {
@@ -464,7 +473,10 @@ class PostcardVoiceWaveformStamp extends StatelessWidget {
 
     return Container(
       key: const Key('postcard_voice_waveform_stamp'),
-      padding: const EdgeInsets.symmetric(horizontal: 9, vertical: 6),
+      padding: EdgeInsets.symmetric(
+        horizontal: compact ? 8 : 9,
+        vertical: compact ? 4 : 6,
+      ),
       decoration: BoxDecoration(
         borderRadius: BorderRadius.circular(10),
         color: bgColor,
@@ -484,7 +496,7 @@ class PostcardVoiceWaveformStamp extends StatelessWidget {
               const SizedBox(width: 6),
               Expanded(
                 child: SizedBox(
-                  height: 17,
+                  height: compact ? 15 : 17,
                   child: CustomPaint(
                     key: const Key('postcard_voice_waveform_custom_paint'),
                     painter: VoiceWaveformStampPainter(
@@ -500,9 +512,9 @@ class PostcardVoiceWaveformStamp extends StatelessWidget {
               const SizedBox(width: 7),
               Container(
                 key: const Key('postcard_voice_duration_plaque'),
-                padding: const EdgeInsets.symmetric(
+                padding: EdgeInsets.symmetric(
                   horizontal: 6,
-                  vertical: 2,
+                  vertical: compact ? 1.5 : 2,
                 ),
                 decoration: BoxDecoration(
                   borderRadius: BorderRadius.circular(999),
@@ -520,7 +532,7 @@ class PostcardVoiceWaveformStamp extends StatelessWidget {
               ),
             ],
           ),
-          const SizedBox(height: 3),
+          SizedBox(height: compact ? 2 : 3),
           Row(
             children: <Widget>[
               Expanded(

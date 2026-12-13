@@ -87,8 +87,9 @@ class _PostcardBatchPrintSheetBodyState
 
   late final List<LibraryPhotoEntry> _effectiveEntries;
   late final bool _wasTrimmedToCap;
-  late final int _voiceCapableCount;
+  int _voiceCapableCount = 0;
   PostcardVoiceStampData? _previewVoiceStamp;
+  int _previewVoiceGeneration = 0;
 
   @override
   void initState() {
@@ -107,6 +108,34 @@ class _PostcardBatchPrintSheetBodyState
       _wasTrimmedToCap = false;
     }
 
+    widget.interactionStore.addListener(_handleVoiceSourceChanged);
+    widget.coupleSpaceStore?.addListener(_handleVoiceSourceChanged);
+    _syncVoicePreviewState(notifyUi: false);
+  }
+
+  @override
+  void didUpdateWidget(covariant _PostcardBatchPrintSheetBody oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    if (oldWidget.interactionStore != widget.interactionStore) {
+      oldWidget.interactionStore.removeListener(_handleVoiceSourceChanged);
+      widget.interactionStore.addListener(_handleVoiceSourceChanged);
+    }
+    if (oldWidget.coupleSpaceStore != widget.coupleSpaceStore) {
+      oldWidget.coupleSpaceStore?.removeListener(_handleVoiceSourceChanged);
+      widget.coupleSpaceStore?.addListener(_handleVoiceSourceChanged);
+    }
+    if (oldWidget.interactionStore != widget.interactionStore ||
+        oldWidget.coupleSpaceStore != widget.coupleSpaceStore) {
+      _syncVoicePreviewState(notifyUi: true);
+    }
+  }
+
+  void _handleVoiceSourceChanged() {
+    if (!mounted || _running) return;
+    _syncVoicePreviewState(notifyUi: true);
+  }
+
+  void _syncVoicePreviewState({required bool notifyUi}) {
     var voiceCount = 0;
     PostcardVoiceStampData? firstStamp;
     for (final entry in _effectiveEntries) {
@@ -120,24 +149,43 @@ class _PostcardBatchPrintSheetBodyState
         firstStamp ??= resolved;
       }
     }
-    _voiceCapableCount = voiceCount;
-    _previewVoiceStamp = firstStamp;
-    if (firstStamp != null) {
-      unawaited(_refinePreviewVoice(firstStamp));
+    final gen = ++_previewVoiceGeneration;
+    if (notifyUi && mounted) {
+      setState(() {
+        _voiceCapableCount = voiceCount;
+        _previewVoiceStamp = firstStamp;
+        if (voiceCount == 0) {
+          _includeVoiceStamp = false;
+        }
+      });
+    } else {
+      _voiceCapableCount = voiceCount;
+      _previewVoiceStamp = firstStamp;
+    }
+    if (firstStamp != null && !firstStamp.isFromNativeSample) {
+      unawaited(_refinePreviewVoice(firstStamp, gen));
     }
   }
 
-  Future<void> _refinePreviewVoice(PostcardVoiceStampData initial) async {
+  Future<void> _refinePreviewVoice(
+    PostcardVoiceStampData initial,
+    int generation,
+  ) async {
     final refined = await PostcardVoiceStampResolver.refineWithNativeExtractor(
       initial,
       coupleSpaceStore: widget.coupleSpaceStore,
     );
-    if (!mounted) return;
-    setState(() => _previewVoiceStamp = refined);
+    if (!mounted || generation != _previewVoiceGeneration) return;
+    if (_previewVoiceStamp?.voiceFileName == refined.voiceFileName) {
+      setState(() => _previewVoiceStamp = refined);
+    }
   }
 
   @override
   void dispose() {
+    widget.interactionStore.removeListener(_handleVoiceSourceChanged);
+    widget.coupleSpaceStore?.removeListener(_handleVoiceSourceChanged);
+    _previewVoiceGeneration += 1;
     _cancelToken?.cancel();
     super.dispose();
   }

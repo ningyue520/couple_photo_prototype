@@ -11,6 +11,8 @@ import 'package:couple_photo_prototype/services/album_library_store.dart';
 import 'package:couple_photo_prototype/services/media_import_service.dart';
 import 'package:couple_photo_prototype/services/memory_interaction_store.dart';
 import 'package:couple_photo_prototype/services/postcard_batch_print_renderer.dart';
+import 'package:couple_photo_prototype/services/sync/couple_space_store.dart';
+import 'package:couple_photo_prototype/services/sync/couple_sync_protocol.dart';
 import 'package:couple_photo_prototype/theme/app_theme.dart';
 import 'package:couple_photo_prototype/utils/image_providers.dart';
 import 'package:couple_photo_prototype/widgets/gallery_photo_card.dart';
@@ -144,13 +146,23 @@ void main() {
         assetPath: photoPath,
         timeLabel: '18:05',
         dateLabel: '2026.10.02',
-        caption: '落日时录下海浪和你笑出声的十四秒',
+        caption: '落日时录下海浪和你笑出声的十四秒，把整片金黄海岸与晚风一起收进相纸里',
         aspectHint: 'portrait',
         presetWhispers: const <WhisperNote>[
           WhisperNote(
             author: '小满',
-            text: '要把这一秒的声音印在相纸上收进手账里',
+            text: '要把这一秒的海风和你的笑声一起印在实体相纸上，以后每次翻开手账都能听见',
             timeLabel: '18:06',
+          ),
+          WhisperNote(
+            author: '阿泽',
+            text: '那天潮水退得很慢，我们一直坐到路灯亮起来',
+            timeLabel: '18:08',
+          ),
+          WhisperNote(
+            author: '小满',
+            text: '明年秋天还要再回这片礁石看日落',
+            timeLabel: '18:10',
           ),
         ],
       );
@@ -329,7 +341,22 @@ void main() {
       expect(painter.bars.length, 36);
       expect(painter.bars.every((b) => b >= 0.12 && b <= 1.0), isTrue);
 
-      // 切换到杂志胶片卡同样正常渲染且零溢出
+      // 同开悄悄话与声纹时不得截短为 1 行，也不得隐藏「等 3 条悄悄话」计数
+      final polaroidCaption = tester.widget<Text>(
+        find.byKey(const Key('postcard_polaroid_caption_text')),
+      );
+      final polaroidWhisper = tester.widget<Text>(
+        find.byKey(const Key('postcard_polaroid_whisper_text')),
+      );
+      expect(polaroidCaption.maxLines, 2);
+      expect(polaroidWhisper.maxLines, 2);
+      expect(
+        find.byKey(const Key('postcard_polaroid_whisper_count_text')),
+        findsOneWidget,
+      );
+      expect(find.text('等 3 条悄悄话'), findsOneWidget);
+
+      // 切换到杂志胶片卡同样完整保留 2 行标题与 2 行悄悄话，且零溢出
       await tester.tap(find.text('杂志胶片卡'));
       await tester.pumpAndSettle();
       expect(tester.takeException(), isNull);
@@ -337,6 +364,14 @@ void main() {
         find.byKey(const Key('postcard_voice_waveform_stamp')),
         findsOneWidget,
       );
+      final filmCaption = tester.widget<Text>(
+        find.byKey(const Key('postcard_film_caption_text')),
+      );
+      final filmWhisper = tester.widget<Text>(
+        find.byKey(const Key('postcard_film_whisper_text')),
+      );
+      expect(filmCaption.maxLines, 2);
+      expect(filmWhisper.maxLines, 2);
       await tester.tap(find.byTooltip('关闭'));
       await tester.pumpAndSettle();
 
@@ -833,6 +868,451 @@ void main() {
       );
       await tester.pump(const Duration(milliseconds: 350));
       expect(find.byKey(const Key('batch_print_cap_notice')), findsOneWidget);
+    },
+  );
+
+  testWidgets(
+    'C-08-6: 已配对共享留声 320x568@1.5x 渲染36段声波/日期/00:14；弹窗打开期间隐藏、解绑、收回本地录音与导出前复验均实时清除过时印章',
+    (tester) async {
+      final tempDir = (await tester.runAsync(
+        () => Directory.systemTemp.createTemp('c08_paired_recall_'),
+      ))!;
+      addTearDown(() async {
+        if (await tempDir.exists()) {
+          await tempDir.delete(recursive: true);
+        }
+      });
+
+      final photoPath = (await tester.runAsync(
+        () => writeTempTestPhoto(tempDir, fileName: 'paired.png'),
+      ))!;
+
+      const mediaChannel = MethodChannel('couple_photo_prototype/media');
+      var savePostcardCalls = 0;
+      Uint8List? savedPngBytes;
+      binding.defaultBinaryMessenger.setMockMethodCallHandler(mediaChannel, (
+        call,
+      ) async {
+        if (call.method == 'saveImageToGallery') {
+          savePostcardCalls += 1;
+          if (call.arguments is Map &&
+              (call.arguments as Map)['bytes'] is Uint8List) {
+            savedPngBytes = (call.arguments as Map)['bytes'] as Uint8List;
+          }
+          return <String, Object?>{
+            'ok': true,
+            'label': 'Pictures/WithYou',
+          };
+        }
+        return null;
+      });
+      addTearDown(
+        () => binding.defaultBinaryMessenger.setMockMethodCallHandler(
+          mediaChannel,
+          null,
+        ),
+      );
+
+      final sharedBars = List<double>.generate(
+        36,
+        (i) => (0.16 + ((i * 5) % 11) * 0.075).clamp(0.12, 1.0),
+      );
+      var ensureLocalCalls = 0;
+      var nativeExtractAttempts = 0;
+      binding.defaultBinaryMessenger.setMockMethodCallHandler(voiceChannel, (
+        call,
+      ) async {
+        if (call.method == 'extractWaveform') {
+          nativeExtractAttempts += 1;
+          // 首次返回未落盘触发伴侣共享留声补拉回调，补拉后返回 36 段真实包络
+          if (call.arguments is Map &&
+              (call.arguments as Map)['voiceFileName'] ==
+                  'vn_paired_shared_014s.m4a' &&
+              ensureLocalCalls == 0) {
+            return <String, Object?>{
+              'ok': false,
+              'errorCode': 'missing_media_file',
+            };
+          }
+          return <String, Object?>{
+            'ok': true,
+            'bars': sharedBars,
+            'usedFallback': false,
+            'timedOut': false,
+            'sourceFormat': 'm4a',
+          };
+        }
+        return null;
+      });
+
+      final sharedVoiceMs = DateTime(2026, 10, 3, 20, 15).millisecondsSinceEpoch;
+      var fakeClockMs = sharedVoiceMs;
+      final localSpace = CoupleSpaceStore(
+        initialDeviceId: 'phone_a',
+        initialMemberId: 'member_a',
+        initialDisplayName: '小满',
+        nowMsProvider: () => fakeClockMs,
+      );
+      final peerSpace = CoupleSpaceStore(
+        initialDeviceId: 'phone_b',
+        initialMemberId: 'member_b',
+        initialDisplayName: '阿泽',
+        nowMsProvider: () => fakeClockMs,
+      );
+      addTearDown(localSpace.dispose);
+      addTearDown(peerSpace.dispose);
+
+      await tester.runAsync(() async {
+        final invite = await localSpace.createWaxPairingInvite(
+          customSpaceId: 'space_c08_shared',
+        );
+        await peerSpace.acceptWaxPairingInvite(invite, myDisplayName: '阿泽');
+        localSpace.completePairingWithPartner(
+          partnerMemberId: peerSpace.myMemberId,
+          partnerDisplayName: '阿泽',
+          partnerDeviceId: peerSpace.myDeviceId,
+          partnerPublicKeyB64: peerSpace.myPublicKeyB64,
+        );
+      });
+      expect(localSpace.isPaired, isTrue);
+
+      localSpace.onEnsureSyncedVoiceNoteLocal = ({
+        required String voiceFileName,
+        String? voiceCipherSha256,
+      }) async {
+        if (voiceFileName == 'vn_paired_shared_014s.m4a') {
+          ensureLocalCalls += 1;
+          return true;
+        }
+        return false;
+      };
+
+      final sharedPhoto = PhotoItem(
+        id: 'photo_paired_shared',
+        assetPath: photoPath,
+        timeLabel: '20:15',
+        dateLabel: '2026.10.03',
+        caption: '双人共享相册里的海边晚风与十四秒留声记录',
+        aspectHint: 'portrait',
+        presetWhispers: const <WhisperNote>[
+          WhisperNote(
+            author: '阿泽',
+            text: '这句晚安从我的手机同步到了你的相册里',
+            timeLabel: '20:16',
+          ),
+          WhisperNote(
+            author: '小满',
+            text: '听完这一段决定印成实体明信片夹进手账',
+            timeLabel: '20:18',
+          ),
+        ],
+      );
+      final surprisePhoto = PhotoItem(
+        id: 'photo_surprise_draft',
+        assetPath: photoPath,
+        timeLabel: '21:00',
+        dateLabel: '2026.10.03',
+        caption: '未揭晓惊喜草稿',
+        aspectHint: 'portrait',
+      );
+      final localRecalledPhoto = PhotoItem(
+        id: 'photo_local_recalled',
+        assetPath: photoPath,
+        timeLabel: '21:30',
+        dateLabel: '2026.10.04',
+        caption: '即将收回的本地十四秒留声',
+        aspectHint: 'portrait',
+      );
+      final album = AlbumModel(
+        albumId: 'alb_c08_shared',
+        title: '双人海岸',
+        date: '2026.10.03',
+        subtitle: '',
+        coupleLabel: '小满 & 阿泽',
+        coverPhotoId: sharedPhoto.id,
+        closingLine: '',
+        photos: <PhotoItem>[sharedPhoto, surprisePhoto, localRecalledPhoto],
+      );
+
+      // 先通过同步操作将共享相册与共享照片写入 mergeEngine，再仅写入已配对共享层的 14 秒交换日记留声
+      // （无本地 voiceNotes、无 archivedExchangeDiary）
+      await tester.runAsync(() async {
+        var seq = 1;
+        void applySharedOp(
+          SyncOpType type,
+          String entityId,
+          Map<String, Object?> payload,
+        ) {
+          localSpace.mergeEngine.applyOp(
+            SyncOp(
+              opId: 'c08_op_${seq++}',
+              spaceId: localSpace.space.spaceId,
+              layer: SpaceIsolationLayer.shared,
+              authorMemberId: peerSpace.myMemberId,
+              deviceId: peerSpace.myDeviceId,
+              hlc: HlcTimestamp(
+                physicalMs: sharedVoiceMs - 5000 + seq,
+                logicalCounter: 0,
+                deviceId: peerSpace.myDeviceId,
+              ),
+              type: type,
+              entityId: entityId,
+              payload: <String, Object?>{'albumId': album.albumId, ...payload},
+            ),
+          );
+        }
+
+        applySharedOp(SyncOpType.albumMetaUpdate, album.albumId, {
+          'title': album.title,
+        });
+        applySharedOp(SyncOpType.photoUpsert, sharedPhoto.id, {
+          'photoId': sharedPhoto.id,
+        });
+
+        await localSpace.appendExchangeDiary(
+          photoId: sharedPhoto.id,
+          albumId: album.albumId,
+          layerOverride: SpaceIsolationLayer.shared,
+          text: '海风里的十四秒',
+          voiceBlobHash: 'vn_paired_shared_014s.m4a',
+          voiceDurationMs: 14400,
+          waveformBars: List<double>.filled(28, 0.4),
+        );
+        // 写入未揭晓惊喜草稿层的留声，验证不会误展示在公开明信片上
+        await localSpace.appendExchangeDiary(
+          photoId: surprisePhoto.id,
+          albumId: album.albumId,
+          layerOverride: SpaceIsolationLayer.surpriseDraft,
+          text: '惊喜留声',
+          voiceBlobHash: 'vn_surprise_secret_14s.m4a',
+          voiceDurationMs: 14400,
+        );
+      });
+
+      final library = AlbumLibraryStore(useDetailedStorage: false);
+      final interactions = MemoryInteractionStore(useDetailedStorage: false);
+      addTearDown(library.dispose);
+      addTearDown(interactions.dispose);
+
+      // 验证惊喜草稿层留声绝不被解析
+      expect(
+        PostcardVoiceStampResolver.resolveForEntry(
+          entry: LibraryPhotoEntry(album: album, photo: surprisePhoto),
+          interactionStore: interactions,
+          coupleSpaceStore: localSpace,
+        ),
+        isNull,
+      );
+
+      tester.view.physicalSize = const Size(320, 568);
+      tester.view.devicePixelRatio = 1.0;
+      addTearDown(tester.view.resetPhysicalSize);
+      addTearDown(tester.view.resetDevicePixelRatio);
+
+      late BuildContext hostContext;
+      await tester.pumpWidget(
+        MaterialApp(
+          builder: (context, child) => MediaQuery(
+            data: MediaQuery.of(
+              context,
+            ).copyWith(textScaler: const TextScaler.linear(1.5)),
+            child: child!,
+          ),
+          home: Scaffold(
+            body: Builder(
+              builder: (ctx) {
+                hostContext = ctx;
+                return const SizedBox.expand();
+              },
+            ),
+          ),
+        ),
+      );
+
+      // 1) 打开共享留声照片的明信片导出面板：320x568@1.5x 渲染 36 段声波、日期 2026.10.03、00:14 铭牌且保留 2 行文字与悄悄话计数
+      unawaited(
+        showPostcardExportSheet(
+          hostContext,
+          entry: LibraryPhotoEntry(album: album, photo: sharedPhoto),
+          libraryStore: library,
+          interactionStore: interactions,
+          coupleSpaceStore: localSpace,
+          theme: AdaptivePhotoTheme.fallbackDark,
+        ),
+      );
+      await tester.pumpAndSettle();
+
+      expect(ensureLocalCalls, 1);
+      expect(nativeExtractAttempts, greaterThanOrEqualTo(2));
+      expect(
+        find.byKey(const Key('postcard_voice_stamp_switch')),
+        findsOneWidget,
+      );
+
+      await tester.tap(find.text('悄悄话'));
+      await tester.pumpAndSettle();
+      await tester.tap(find.byKey(const Key('postcard_voice_stamp_switch')));
+      await tester.pumpAndSettle();
+
+      expect(tester.takeException(), isNull);
+      expect(
+        find.byKey(const Key('postcard_voice_waveform_stamp')),
+        findsOneWidget,
+      );
+      expect(
+        find.descendant(
+          of: find.byKey(const Key('postcard_voice_duration_plaque')),
+          matching: find.text('00:14'),
+        ),
+        findsOneWidget,
+      );
+      expect(
+        find.descendant(
+          of: find.byKey(const Key('postcard_voice_waveform_stamp')),
+          matching: find.text('2026.10.03'),
+        ),
+        findsOneWidget,
+      );
+      expect(find.text('等 2 条悄悄话'), findsOneWidget);
+      final sharedPainter =
+          tester
+                  .widget<CustomPaint>(
+                    find.byKey(
+                      const Key('postcard_voice_waveform_custom_paint'),
+                    ),
+                  )
+                  .painter!
+              as VoiceWaveformStampPainter;
+      expect(sharedPainter.bars.length, 36);
+      expect(sharedPainter.bars.every((b) => b >= 0.12 && b <= 1.0), isTrue);
+
+      // 2) 弹窗保持打开期间：仅在我这里隐藏照片 -> 共享声纹开关与印章实时收回
+      fakeClockMs += 1000;
+      await tester.runAsync(
+        () => localSpace.hidePhotoForMeOnly(
+          photoId: sharedPhoto.id,
+          hidden: true,
+        ),
+      );
+      await tester.pumpAndSettle();
+      expect(
+        find.byKey(const Key('postcard_voice_waveform_stamp')),
+        findsNothing,
+      );
+      expect(
+        find.byKey(const Key('postcard_voice_stamp_switch')),
+        findsNothing,
+      );
+
+      // 取消隐藏恢复后重新勾选声纹印章，再执行体面解绑 -> 共享声纹印章与开关实时收回
+      fakeClockMs += 1000;
+      await tester.runAsync(
+        () => localSpace.hidePhotoForMeOnly(
+          photoId: sharedPhoto.id,
+          hidden: false,
+        ),
+      );
+      await tester.pumpAndSettle();
+      expect(
+        find.byKey(const Key('postcard_voice_stamp_switch')),
+        findsOneWidget,
+      );
+      await tester.tap(find.byKey(const Key('postcard_voice_stamp_switch')));
+      await tester.pumpAndSettle();
+      expect(
+        find.byKey(const Key('postcard_voice_waveform_stamp')),
+        findsOneWidget,
+      );
+
+      fakeClockMs += 1000;
+      await tester.runAsync(
+        () => localSpace.gracefulUnbind(
+          notifyTimeout: const Duration(milliseconds: 50),
+        ),
+      );
+      await tester.pumpAndSettle();
+      expect(localSpace.isPaired, isFalse);
+      expect(
+        find.byKey(const Key('postcard_voice_waveform_stamp')),
+        findsNothing,
+      );
+      expect(
+        find.byKey(const Key('postcard_voice_stamp_switch')),
+        findsNothing,
+      );
+
+      await tester.tap(find.byTooltip('关闭'));
+      await tester.pumpAndSettle();
+
+      // 3) 本地 14 秒留声在弹窗打开并开启声纹期间被实际收回 -> 实时清除且后续导出零残留过时印章
+      interactions.setVoiceNote(
+        localRecalledPhoto.id,
+        VoiceNoteAttachment(
+          voiceFileName: 'vn_local_recalled_14s.m4a',
+          durationMs: 14400,
+          waveformBars: List<double>.filled(28, 0.5),
+          recordedAtMs: DateTime(2026, 10, 4, 21, 30).millisecondsSinceEpoch,
+          authorLabel: '小满',
+        ),
+      );
+
+      unawaited(
+        showPostcardExportSheet(
+          hostContext,
+          entry: LibraryPhotoEntry(album: album, photo: localRecalledPhoto),
+          libraryStore: library,
+          interactionStore: interactions,
+          theme: AdaptivePhotoTheme.fallbackDark,
+        ),
+      );
+      await tester.pumpAndSettle();
+      await tester.tap(find.byKey(const Key('postcard_voice_stamp_switch')));
+      await tester.pumpAndSettle();
+      expect(
+        find.byKey(const Key('postcard_voice_waveform_stamp')),
+        findsOneWidget,
+      );
+      expect(
+        find.descendant(
+          of: find.byKey(const Key('postcard_voice_duration_plaque')),
+          matching: find.text('00:14'),
+        ),
+        findsOneWidget,
+      );
+
+      // 实际收回本地留声
+      final removed = interactions.removeVoiceNote(localRecalledPhoto.id);
+      expect(removed, isNotNull);
+      await tester.pumpAndSettle();
+      expect(
+        find.byKey(const Key('postcard_voice_waveform_stamp')),
+        findsNothing,
+      );
+      expect(
+        find.byKey(const Key('postcard_voice_stamp_switch')),
+        findsNothing,
+      );
+
+      // 点击「保存到相册」验证收回后导出正常且不包含声纹印章
+      await tester.tap(find.text('保存到相册'));
+      await tester.pump(const Duration(milliseconds: 300));
+      for (var i = 0; i < 20 && savePostcardCalls == 0; i++) {
+        await tester.runAsync(
+          () => Future<void>.delayed(const Duration(milliseconds: 20)),
+        );
+        await tester.pump(const Duration(milliseconds: 100));
+      }
+      expect(savePostcardCalls, 1);
+      expect(savedPngBytes, isNotNull);
+      expect(savedPngBytes!.length, greaterThan(64));
+      expect(
+        find.byKey(const Key('postcard_voice_waveform_stamp')),
+        findsNothing,
+      );
+      expect(tester.takeException(), isNull);
+
+      await tester.tap(find.byTooltip('关闭'));
+      await tester.pumpAndSettle();
     },
   );
 }
