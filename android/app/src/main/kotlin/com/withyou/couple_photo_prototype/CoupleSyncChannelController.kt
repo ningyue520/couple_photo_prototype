@@ -65,6 +65,7 @@ class CoupleSyncChannelController(
     internal val snapshotLock = Any()
     internal val syncBlobLocks = ConcurrentHashMap<String, Any>()
     internal val syncBlobEvictLock = Any()
+    internal var migrationOriginals = emptySet<String>()
     internal val tempFileSeq = AtomicLong(0L)
 
     @Volatile
@@ -331,7 +332,14 @@ class CoupleSyncChannelController(
     internal fun isLanInitialized(): Boolean = lanInitialized.get()
     internal fun requireLanController(): LanSyncServerController = lanController
     internal val stagingPool by lazy {
-        SyncStagingPool(java.io.File(appContext.cacheDir, CoupleSyncChannelSpec.SYNC_ENCRYPTED_STAGING_DIR_NAME))
+        SyncStagingPool(java.io.File(appContext.cacheDir, CoupleSyncChannelSpec.SYNC_ENCRYPTED_STAGING_DIR_NAME)) { file ->
+            try {
+                android.system.OsConstants.S_ISLNK(android.system.Os.lstat(file.path).st_mode)
+            } catch (error: android.system.ErrnoException) {
+                if (error.errno != android.system.OsConstants.ENOENT) throw error
+                false
+            }
+        }
     }
 
     init {
@@ -535,6 +543,7 @@ class CoupleSyncChannelController(
             "clearCoupleSpaceSnapshot" -> runAsync(snapshotExecutor, result) { handleClearCoupleSpaceSnapshot() }
             "appendSyncStagingChunk", "querySyncStagingContiguousBytes", "pruneExpiredSyncStaging" ->
                 runAsync(ioExecutor, result) { handleSyncStaging(call) }
+            "pinMigrationOriginals" -> runAsync(ioExecutor, result) { handleMigrationPins(call) }
             "writeSyncBlob" -> runAsync(ioExecutor, result) { handleWriteSyncBlob(call) }
             "readSyncBlob" -> runAsync(ioExecutor, result) { handleReadSyncBlob(call) }
             "resolveSyncBlobPath" -> runAsync(ioExecutor, result) { handleResolveSyncBlobPath(call) }

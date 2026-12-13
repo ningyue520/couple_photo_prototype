@@ -642,6 +642,19 @@ internal fun CoupleSyncChannelController.handleClearSyncBlobs(): Map<String, Any
     mapOf("ok" to true, "deletedFiles" to deleted)
 }
 
+/** Temporary exemption from LRU only. Explicit deletion and unbinding still win. */
+internal fun CoupleSyncChannelController.handleMigrationPins(call: MethodCall): Boolean = withGateShared {
+    val hashes = requireNotNull(call.argument<List<String>>("originals"))
+    val names = hashes.mapTo(mutableSetOf()) {
+        requireNotNull(ThumbPyramidSpec.normalizeSha256OrNull(it)) + ".bin"
+    }
+    synchronized(syncBlobEvictLock) {
+        migrationOriginals = names
+        if (names.isEmpty()) evictSyncBlobsIfOverBudget(null)
+    }
+    true
+}
+
 internal fun CoupleSyncChannelController.evictSyncBlobsIfOverBudget(excludeCanonicalPath: String?) {
     synchronized(syncBlobEvictLock) {
         val rootDir = File(appContext.filesDir, CoupleSyncChannelSpec.SYNC_BLOBS_DIR_NAME)
@@ -656,6 +669,7 @@ internal fun CoupleSyncChannelController.evictSyncBlobsIfOverBudget(excludeCanon
                 return@forEach
             }
             if (f.name.endsWith(".bin")) {
+                if (f.parentFile?.name == "original" && f.name in migrationOriginals) return@forEach
                 files.add(f)
                 totalBytes += f.length().coerceAtLeast(0L)
             }

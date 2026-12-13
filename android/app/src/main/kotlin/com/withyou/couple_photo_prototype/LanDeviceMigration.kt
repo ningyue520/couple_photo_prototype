@@ -43,6 +43,8 @@ internal class LanDeviceMigration(private val context: Context) : MigrationChann
         }
     }
 
+    override fun elapsedRealtime(): Long = android.os.SystemClock.elapsedRealtime()
+
     override fun listen(): MigrationChannels.Offer {
         val (server, invitation) = openListener()
         return MigrationChannels.Offer(server, invitation.encode()) { onSocket, writeArchive ->

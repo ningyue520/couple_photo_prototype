@@ -5,21 +5,28 @@ import java.io.RandomAccessFile
 import java.security.MessageDigest
 
 /** Only app-generated leaf names are accepted. Every index record commits one durable chunk. */
-internal class SyncStagingPool(private val root: File) {
+internal class SyncStagingPool(
+    private val root: File,
+    private val isLink: (File) -> Boolean = { it != it.canonicalFile },
+) {
     private val namePattern = Regex("[a-f0-9]{64}_[a-f0-9]{64}_(original|thumbnail|preview|thumb)")
     private val limit = CoupleSyncChannelSpec.STAGING_BUDGET
+    // A dangling link may have the same canonical path as its own name.
+    private fun regularPath(file: File): Boolean =
+        !isLink(file) && file == file.canonicalFile && (file.exists() || file.parentFile?.list()?.contains(file.name) == false)
+
     private fun checked(name: String): File {
         val dir = File(root.parentFile.canonicalFile, root.name)
-        check(dir == dir.canonicalFile && (dir.isDirectory || dir.mkdirs()))
+        check(regularPath(dir) && (dir.isDirectory || dir.mkdirs()))
         val file = File(dir, name)
-        require(file == file.canonicalFile && (!file.exists() || file.isFile))
+        require(regularPath(file) && (!file.exists() || file.isFile))
         return file
     }
 
     @Synchronized
     fun prune(needed: Long = 0, keep: String = ""): Boolean {
         val dir = checked("probe").parentFile!!
-        val files = checkNotNull(dir.listFiles()).filter { it == it.canonicalFile && it.isFile }
+        val files = checkNotNull(dir.listFiles()).filter { regularPath(it) && it.isFile }
         var used = files.sumOf { it.length() }
         val cutoff = System.currentTimeMillis() - CoupleSyncChannelSpec.STAGING_TTL_MS
         val groups = files.filter {
@@ -55,6 +62,7 @@ internal class SyncStagingPool(private val root: File) {
         prune(if (chunk == null) 0 else chunk.size + 32L, key)
         val sha = MessageDigest.getInstance("SHA-256")
         if (index == null && !data.exists()) return mapOf("bytes" to 0)
+        if (index != null && index > 0) require(data.isFile && journal.isFile)
         if (index == 0) {
             check(!data.exists() || data.delete())
             check(!journal.exists() || journal.delete())

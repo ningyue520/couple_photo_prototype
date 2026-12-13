@@ -53,6 +53,10 @@ class StageTwoStagingTest {
             for (bad in listOf("../$name", "vault", ".wyvm", "/tmp/blob")) {
                 assertTrue(runCatching { pool.process(bad, 128, 32, hash) }.isFailure)
             }
+            for (link in listOf(dir, File(dir, "$name.part"), File(dir, "$name.idx"))) {
+                val linked = SyncStagingPool(dir) { it == link }
+                assertTrue(runCatching { linked.process(name, 128, 32, hash, 0, ByteArray(32)) }.isFailure)
+            }
             assertTrue(runCatching { pool.prune(128L * 1024 * 1024 + 1) }.isFailure)
             repeat(3) { pool.process(name, 128, 32, hash, it, ByteArray(32)) }
             val part = File(dir, "$name.part")
@@ -64,5 +68,41 @@ class StageTwoStagingTest {
             pool.prune()
             assertFalse(part.exists())
         } finally { dir.deleteRecursively() }
+    }
+
+    @Test fun quotaEvictsLeastRecentlyUpdatedPairAndDigestFailureClearsBothFiles() {
+        val dir = Files.createTempDirectory("pool").toFile()
+        try {
+            val pool = SyncStagingPool(dir)
+            val hash = "0".repeat(64)
+            val newer = "c" + name.drop(1)
+            pool.process(name, 64, 32, hash, 0, ByteArray(32))
+            dir.listFiles()!!.forEach { it.setLastModified(System.currentTimeMillis() - 10000) }
+            pool.process(newer, 64, 32, hash, 0, ByteArray(32))
+            pool.prune(CoupleSyncChannelSpec.STAGING_BUDGET - 64)
+            assertFalse(File(dir, "$name.part").exists())
+            assertTrue(File(dir, "$newer.part").exists())
+            pool.process(newer, 64, 32, hash, 1, ByteArray(32))
+            assertTrue(runCatching { pool.process(newer, 64, 32, hash, finish = true) }.isFailure)
+            assertEquals(0, dir.listFiles()!!.size)
+        } finally { dir.deleteRecursively() }
+    }
+
+    @Test fun progressIsThrottledAndReportsTheFinalRemainder() {
+        var time = 0L
+        val events = mutableListOf<Map<String, Long>>()
+        val meter = LanMigrationProgress({ time }) { events.add(it) }
+        meter.totals(1, 220)
+        repeat(199) { time++; meter.advance(1) }
+        assertTrue(events.isEmpty())
+        time++
+        meter.advance(1)
+        assertEquals(1000L, events.single()["bytesPerSec"])
+        meter.advance(20)
+        meter.item()
+        meter.advance(0, terminal = true)
+        assertEquals(2, events.size)
+        assertEquals(220L, events.last()["transferredBytes"])
+        assertEquals(1L, events.last()["transferredFiles"])
     }
 }

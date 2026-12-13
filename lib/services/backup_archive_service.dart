@@ -32,13 +32,20 @@ class BackupProgress {
     required this.phase,
     required this.processed,
     required this.total,
+    this.transferredBytes = 0,
+    this.totalBytes = 0,
+    this.bytesPerSec = 0,
   });
 
   final String phase;
   final int processed;
   final int total;
+  final int transferredBytes;
+  final int totalBytes;
+  final int bytesPerSec;
 
   double get fraction =>
+      totalBytes > 0 ? (transferredBytes / totalBytes).clamp(0.0, 1.0) :
       total <= 0 ? 0.0 : (processed / total).clamp(0.0, 1.0);
 
   static BackupProgress? fromEvent(Object? raw) {
@@ -56,6 +63,9 @@ class BackupProgress {
       phase: phase,
       processed: processed.toInt(),
       total: total.toInt(),
+      transferredBytes: (raw['transferredBytes'] as num?)?.toInt() ?? 0,
+      totalBytes: (raw['totalBytes'] as num?)?.toInt() ?? 0,
+      bytesPerSec: (raw['bytesPerSec'] as num?)?.toInt() ?? 0,
     );
   }
 
@@ -65,11 +75,13 @@ class BackupProgress {
     return other is BackupProgress &&
         other.phase == phase &&
         other.processed == processed &&
-        other.total == total;
+        other.total == total &&
+        other.transferredBytes == transferredBytes &&
+        other.totalBytes == totalBytes && other.bytesPerSec == bytesPerSec;
   }
 
   @override
-  int get hashCode => Object.hash(phase, processed, total);
+  int get hashCode => Object.hash(phase, processed, total, transferredBytes, totalBytes, bytesPerSec);
 
   @override
   String toString() =>
@@ -284,6 +296,25 @@ class BackupRestoreResult {
   }
 }
 
+class MigrationPreflight {
+  MigrationPreflight(Map<String, Object?> raw)
+      : albums = raw['albums'] as int,
+        originals = raw['originals'] as int,
+        motion = raw['motion'] as int,
+        voice = raw['voice'] as int,
+        vault = raw['vault'] as int,
+        totalBytes = raw['totalBytes'] as int,
+        available = (raw['available'] as List? ?? const []).cast<String>(),
+        missing = (raw['missing'] as List).cast<String>().toSet().toList() {
+    if (missing.any((key) => !RegExp(r'^[a-f0-9]{64}$').hasMatch(key))) {
+      throw const FormatException('Invalid original identity');
+    }
+  }
+
+  final int albums, originals, motion, voice, vault, totalBytes;
+  final List<String> missing, available;
+}
+
 /// 离线整库 `.withyou` 备份（含可选 `WYE1` 分块口令加密与暗室分舱）、预览校验与原子恢复服务。
 class BackupArchiveService {
   BackupArchiveService({
@@ -302,6 +333,16 @@ class BackupArchiveService {
   static final BackupArchiveService instance = BackupArchiveService();
 
   final MethodChannel _channel;
+
+  Future<MigrationPreflight> preflightLanMigration({String? exchangeHistoryJson}) async {
+    final raw = await _channel.invokeMapMethod<String, Object?>(
+      'preflightLanMigration', {'exchangeHistoryJson': ?exchangeHistoryJson},
+    );
+    if (raw == null || raw['errorCode'] != null) {
+      throw PlatformException(code: raw?['errorCode'] as String? ?? 'io_error');
+    }
+    return MigrationPreflight(raw);
+  }
 
   Future<({String? invitation, String? errorCode})> startLanMigration({String? exchangeHistoryJson}) async {
     try {

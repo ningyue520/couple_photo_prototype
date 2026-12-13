@@ -1830,6 +1830,7 @@ class _HomeShellPageState extends State<HomeShellPage>
     final bool isTabletDevice = AppWindowSpec.of(context).isTabletDevice;
     await showGallerySettingsSheet(
       context,
+      coupleLibraryBridge: widget.coupleLibraryBridge,
       libraryStore: widget.libraryStore,
       interactionStore: widget.interactionStore,
       theme: theme,

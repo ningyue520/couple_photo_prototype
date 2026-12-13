@@ -20,6 +20,8 @@ import 'settings/settings_vision_health_tile.dart';
 import '../services/offline_vision_service.dart';
 import '../services/rituals_store.dart';
 import '../services/sync/couple_space_store.dart';
+import '../services/sync/couple_library_bridge.dart';
+import '../services/wakelock_service.dart';
 import '../services/vault_store.dart';
 import '../services/voice_note_service.dart';
 import '../theme/app_motion.dart';
@@ -37,6 +39,7 @@ import 'spring_pressable.dart';
 import 'widget_studio_sheet.dart';
 
 part 'settings/settings_backup_dialogs.dart';
+part 'settings/settings_lan_migration_sheet.dart';
 
 EdgeInsets _adaptiveSettingsDialogInsetPadding(BuildContext context) {
   final Size size = MediaQuery.sizeOf(context);
@@ -61,6 +64,7 @@ Future<void> showGallerySettingsSheet(
   VaultStore? vaultStore,
   RitualsStore? ritualsStore,
   CoupleSpaceStore? coupleSpaceStore,
+  CoupleLibraryBridge? coupleLibraryBridge,
   MediaImportService? mediaService,
   VoidCallback? onOpenTrashBin,
   VoidCallback? onOpenVault,
@@ -101,6 +105,7 @@ Future<void> showGallerySettingsSheet(
         vaultStore: vaultStore,
         ritualsStore: ritualsStore,
         coupleSpaceStore: coupleSpaceStore,
+        coupleLibraryBridge: coupleLibraryBridge,
         mediaService: mediaService ?? MediaImportService.instance,
         onOpenTrashBin: onOpenTrashBin,
         onOpenVault: onOpenVault,
@@ -128,6 +133,7 @@ class _GallerySettingsSheetContent extends StatefulWidget {
     this.vaultStore,
     this.ritualsStore,
     this.coupleSpaceStore,
+    this.coupleLibraryBridge,
     this.onOpenTrashBin,
     this.onOpenVault,
     this.onOpenWidgetStudio,
@@ -149,6 +155,7 @@ class _GallerySettingsSheetContent extends StatefulWidget {
   final VaultStore? vaultStore;
   final RitualsStore? ritualsStore;
   final CoupleSpaceStore? coupleSpaceStore;
+  final CoupleLibraryBridge? coupleLibraryBridge;
   final VoidCallback? onOpenTrashBin;
   final VoidCallback? onOpenVault;
   final VoidCallback? onOpenWidgetStudio;
@@ -167,6 +174,9 @@ class _GallerySettingsSheetContentState
     extends State<_GallerySettingsSheetContent> {
   StreamSubscription<BackupProgress>? _progressSub;
   BackupProgress? _progress;
+  final _migrationProgress = ValueNotifier<BackupProgress?>(null);
+  final _migrationLease = MigrationScreenLease();
+  bool _migrating = false;
   String? _activePhaseLabel;
   bool _busy = false;
   bool _encryptExport = false;
@@ -282,6 +292,9 @@ class _GallerySettingsSheetContentState
   @override
   void dispose() {
     _cancelProgressSubscription();
+    if (_migrating) unawaited(widget.backupService.cancelLanMigration());
+    unawaited(_migrationLease.release());
+    _migrationProgress.dispose();
     super.dispose();
   }
 
@@ -332,6 +345,7 @@ class _GallerySettingsSheetContentState
       if (event.phase == phase || event.phase.isEmpty) {
         setState(() {
           _progress = event;
+          if (_migrating) _migrationProgress.value = event;
         });
       }
     });
@@ -530,30 +544,73 @@ class _GallerySettingsSheetContentState
           await widget.interactionStore.flushForBackupOrThrow();
           await widget.ritualsStore?.flushChanges();
           if (!mounted) return;
-          final reply = await service.startLanMigration(exchangeHistoryJson: _migrationExchangeHistory());
-          final invitation = reply.invitation;
-          if (invitation == null) {
-            _showToast(BackupArchiveService.describeError(reply.errorCode), icon: Icons.error_outline_rounded);
-            return;
+          final bridge = widget.coupleLibraryBridge;
+          Future<MigrationPreflight> inspect() {
+            final history = _migrationExchangeHistory();
+            return bridge?.inspectMissingPartnerOriginalsForMigration(service, history) ??
+                service.preflightLanMigration(exchangeHistoryJson: history);
           }
+          final snapshot = await inspect();
+          if (!mounted) return;
+          final reserve = bridge != null && (snapshot.missing.isNotEmpty || snapshot.available.isNotEmpty);
           try {
-            if (!mounted) return;
-            await showDialog<void>(
+            if (reserve) {
+              await bridge.pinMigrationOriginals([...snapshot.available, ...snapshot.missing]);
+              if (!mounted) return;
+            }
+            final ready = await showDialog<bool>(
               context: context,
               barrierDismissible: false,
-              builder: (dialogContext) => _LanMigrationCodeDialog(
-                invitation: invitation,
-                service: service,
-                theme: _liveTheme,
+              builder: (_) => LanMigrationPreflightDialog(
+                theme: _liveTheme, initial: snapshot, inspect: inspect,
+                fetch: (keys, progress, cancelled) async {
+                  await bridge?.prefetchMissingPartnerOriginals(keys, progress, cancelled);
+                },
               ),
             );
+            if (!mounted || ready != true) return;
+            _migrationProgress.value = null;
+            _migrating = true;
+            try {
+              await _migrationLease.run(() async {
+                final reply = await service.startLanMigration(exchangeHistoryJson: _migrationExchangeHistory());
+                final invitation = reply.invitation;
+                if (invitation == null) {
+                  _showToast(BackupArchiveService.describeError(reply.errorCode), icon: Icons.error_outline_rounded);
+                  return;
+                }
+                try {
+                  if (!mounted) return;
+                  await showDialog<void>(
+                    context: context,
+                    barrierDismissible: false,
+                    builder: (dialogContext) => _LanMigrationCodeDialog(
+                      invitation: invitation,
+                      progress: _migrationProgress,
+                      lease: _migrationLease,
+                      service: service,
+                      theme: _liveTheme,
+                    ),
+                  );
+                } finally {
+                  await _migrationLease.release();
+                  await service.cancelLanMigration();
+                }
+              });
+            } finally {
+              _migrating = false;
+            }
           } finally {
-            await service.cancelLanMigration();
+            if (reserve) await bridge.pinMigrationOriginals(const []);
           }
         },
       );
+    } on PlatformException catch (error) {
+      if (mounted) {
+        _showToast(BackupArchiveService.describeError(error.code), icon: Icons.error_outline_rounded);
+      }
     } catch (_) {
-      _showToast('换机码暂时无法生成，请检查 Wi-Fi 或热点', icon: Icons.error_outline_rounded);
+      if (mounted) _showToast('换机码暂时无法生成，请检查 Wi-Fi 或热点', icon: Icons.error_outline_rounded);
     }
   }
 
@@ -613,7 +670,35 @@ class _GallerySettingsSheetContentState
     );
     if (!mounted || confirmed != true) return;
     await _restoreGallery(
-      action: () => widget.backupService.receiveLanMigration(invitation),
+      action: () async {
+        if (!mounted) return const BackupRestoreResult(status: BackupOpStatus.cancelled);
+        final nav = Navigator.of(context, rootNavigator: true);
+        _migrationProgress.value = null;
+        _migrating = true;
+        final route = DialogRoute<void>(
+          context: context, barrierDismissible: false,
+          builder: (_) => PopScope(
+            canPop: false,
+            child: GalleryActionDialog(
+              theme: _liveTheme, title: const Text('正在接收旧手机图库'),
+              content: _MigrationMeter(progress: _migrationProgress),
+              actions: GalleryModalActionRow(theme: _liveTheme, primaryLabel: '取消接收',
+                onPrimary: () async {
+                  await _migrationLease.release();
+                  await widget.backupService.cancelLanMigration();
+                },
+              ),
+            ),
+          ),
+        );
+        unawaited(nav.push(route));
+        try {
+          return await _migrationLease.run(() => widget.backupService.receiveLanMigration(invitation));
+        } finally {
+          _migrating = false;
+          if (route.isActive) nav.removeRoute(route);
+        }
+      },
       progressLabel: '正在接收并逐项校验旧手机的图库…',
       successMessage: '换机完成，已校验并恢复旧手机图库',
     );

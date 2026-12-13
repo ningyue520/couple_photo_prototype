@@ -821,7 +821,7 @@ object V80LunarAndWidgetTest {
     $classesDir = Join-Path $temp 'classes'
     $compileArgs = @(
         '-no-stdlib', '-no-reflect', '-classpath', $stdlib, '-d', $classesDir
-    ) + $stubFiles + @($lunarSource, $widgetSupportSource, $errorClassifierSource, $parserSource, $backupPolicySource, $wye1CryptoSource, $backupEngineSource, $backupSource, $testKt)
+    ) + $stubFiles + @($lunarSource, $widgetSupportSource, $errorClassifierSource, $parserSource, $backupPolicySource, $wye1CryptoSource, $backupEngineSource, (Join-Path (Split-Path $backupEngineSource) 'LanMigrationProgress.kt'), $backupSource, $testKt)
     & java -cp $compiler org.jetbrains.kotlin.cli.jvm.K2JVMCompiler @compileArgs
     if ($LASTEXITCODE -ne 0) { throw 'Kotlin compilation failed' }
 

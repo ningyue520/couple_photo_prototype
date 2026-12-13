@@ -7,6 +7,19 @@ class WakelockService {
   static const MethodChannel _channel = MethodChannel(
     'couple_photo_prototype/wakelock',
   );
+  static int _leases = 0;
+  static bool get wakelockActive => _leases > 0 || _activeSessionToken != null;
+
+  static Future<void> _toggle(bool active) async {
+    try {
+      await _channel.invokeMethod<void>(active ? 'enable' : 'disable');
+    } on MissingPluginException {
+      // Unsupported platforms do not expose a window flag.
+    } on PlatformException {
+      // Keep transfers usable if the activity is being recreated.
+    }
+  }
+
   static int _sessionSeq = 0;
   static int? _activeSessionToken;
 
@@ -18,13 +31,7 @@ class WakelockService {
 
   static Future<void> enable({int? sessionToken}) async {
     _activeSessionToken = sessionToken ?? ++_sessionSeq;
-    try {
-      await _channel.invokeMethod<void>('enable');
-    } on MissingPluginException {
-      // 桌面端或测试环境未注册通道时静默忽略
-    } on PlatformException {
-      // 忽略异常以保证放映流程不中断
-    }
+    await _toggle(true);
   }
 
   static Future<void> disable({int? sessionToken}) async {
@@ -32,12 +39,32 @@ class WakelockService {
       return;
     }
     _activeSessionToken = null;
+    if (_leases == 0) await _toggle(false);
+  }
+}
+
+/// A window lease can be ended by either route disposal or operation completion.
+class MigrationScreenLease {
+  bool _active = false;
+
+  Future<T> run<T>(Future<T> Function() work) async {
+    if (_active) throw StateError('Migration already active');
+    _active = true;
     try {
-      await _channel.invokeMethod<void>('disable');
-    } on MissingPluginException {
-      // 桌面端或测试环境未注册通道时静默忽略
-    } on PlatformException {
-      // 忽略异常以保证退出流程不中断
+      if (++WakelockService._leases == 1) await WakelockService._toggle(true);
+      if (!_active) throw StateError('Migration cancelled');
+      return await work();
+    } finally {
+      await release();
+    }
+  }
+
+  Future<void> release() async {
+    if (!_active) return;
+    _active = false;
+    if (--WakelockService._leases == 0 &&
+        WakelockService._activeSessionToken == null) {
+      await WakelockService._toggle(false);
     }
   }
 }

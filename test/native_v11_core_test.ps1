@@ -10,6 +10,7 @@ $channelSource = Join-Path $kotlinDir 'CoupleSyncChannelController.kt'
 $lanSource = Join-Path $kotlinDir 'LanSyncServerController.kt'
 $splitSyncSources = @(
     (Join-Path $kotlinDir 'CoupleSyncChannelSpec.kt'),
+    (Join-Path $kotlinDir 'SyncStagingPool.kt'),
     (Join-Path $kotlinDir 'CoupleSyncChannelCryptoExt.kt'),
     (Join-Path $kotlinDir 'CoupleSyncChannelSecurityExt.kt'),
     (Join-Path $kotlinDir 'CoupleSyncChannelDbAndMediaExt.kt'),
@@ -211,7 +212,14 @@ object Manifest {
         'StubAndroidSystem.kt' = @'
 package android.system
 import java.io.File
+data class StructStat(val st_mode: Int)
 object Os {
+    fun lstat(path: String): StructStat {
+        val file = java.io.File(path).toPath()
+        if (java.nio.file.Files.isSymbolicLink(file)) return StructStat(0xa000)
+        if (!java.nio.file.Files.exists(file)) throw ErrnoException("lstat", OsConstants.ENOENT)
+        return StructStat(0)
+    }
     fun rename(oldPath: String, newPath: String) {
         val src = File(oldPath)
         val dst = File(newPath)
@@ -222,6 +230,8 @@ object Os {
     }
 }
 object OsConstants {
+    const val ENOENT = 2
+    fun S_ISLNK(mode: Int) = mode == 0xa000
     const val ENOSPC = 28
     const val EACCES = 13
     const val EPERM = 1

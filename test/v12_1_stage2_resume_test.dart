@@ -20,9 +20,9 @@ void main() {
       const chB = MethodChannel('test/r1_p1_03_chunk_b');
       late LanRealtimeTransport lanA;
       late LanRealtimeTransport lanB;
-      final sentFrameKinds = <String>[];
+      var legacy = false;
       final sentPartIndices = <int>[];
-      var failOnPartTwo = true;
+      var interruptAfterNine = true;
 
       Future<Object?> handleMock(
         MethodCall call, {
@@ -69,7 +69,7 @@ void main() {
             final fk = (args['frameKind'] as String?) ?? '';
             if (fk == 'blob_chunk_part') {
               final index = args['partIndex']! as int;
-              if (failOnPartTwo && index == 9) {
+              if (interruptAfterNine && index == 9) {
                 return <String, Object?>{
                   'ok': false,
                   'errorCode': 'disconnected',
@@ -77,7 +77,7 @@ void main() {
               }
               sentPartIndices.add(index);
             }
-            sentFrameKinds.add(fk);
+            if (legacy && fk == 'blob_resume_query') return {'ok': false};
             final payload = args['payloadBytes'] as Uint8List;
             if (!(dropBlobGet && fk == 'blob_get')) {
               Future<void>.microtask(() {
@@ -202,13 +202,50 @@ void main() {
         ),
       );
       sentPartIndices.clear();
-      failOnPartTwo = false;
+      interruptAfterNine = false;
       final received = lanB.inboundBlobs.first;
       expect((await send()).ok, isTrue);
       final packet = await received.timeout(const Duration(seconds: 8));
       expect(sentPartIndices, [9, 10, 11, 12, 13, 14, 15]);
       expect(SyncCryptoHelper.sha256BytesHex(packet.encryptedBytes), hash);
-      print('24 MiB restart, remaining indices $sentPartIndices SHA256=$hash');
+      stdout.writeln(
+        '24 MiB restart, remaining indices $sentPartIndices SHA256=$hash',
+      );
+      legacy = true;
+      sentPartIndices.clear();
+      await lanB.dispose();
+      lanB = LanRealtimeTransport(
+        channel: chB,
+        listenNativeEventChannel: true,
+        eventStreamOverride: streamB.stream,
+        autoConnectDiscoveredPeers: false,
+      );
+      addTearDown(lanB.dispose);
+      await lanB.connect(
+        const SyncTransportConfig(
+          spaceId: 'spc_r1_chunk',
+          memberId: 'mem_b',
+          deviceId: 'dev_pad_b',
+          bandwidthPolicy: SyncBandwidthPolicy.wifiFullMirror,
+          onWifi: true,
+        ),
+      );
+      final oldReceived = lanB.inboundBlobs.first;
+      final oldBytes = Uint8List(3 * 1024 * 1024);
+      final oldHash = SyncCryptoHelper.sha256BytesHex(oldBytes);
+      expect(
+        (await lanA.uploadBlob(
+          blobHash: oldHash,
+          tier: SyncBlobTier.original,
+          encryptedBytes: oldBytes,
+        )).ok,
+        isTrue,
+      );
+      expect(sentPartIndices, [0, 1]);
+      expect(
+        SyncCryptoHelper.sha256BytesHex((await oldReceived).encryptedBytes),
+        oldHash,
+      );
     },
   );
 }

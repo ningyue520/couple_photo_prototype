@@ -496,6 +496,8 @@ interface EventChannel {
     $testKt = Join-Path $temp 'BackupArchiveTest.kt'
     $testSource = @'
 import com.withyou.couple_photo_prototype.BackupArchiveEngine
+import com.withyou.couple_photo_prototype.LanMigrationProgress
+import com.withyou.couple_photo_prototype.preflightLanMigration
 import com.withyou.couple_photo_prototype.Wye1CryptoStream
 import org.json.JSONObject
 import java.io.ByteArrayOutputStream
@@ -1060,6 +1062,7 @@ object BackupArchiveTest {
         val targetState = File(migrationTarget, "library_state.json")
         targetState.writeText("{}")
 
+        var receivedMeter = emptyMap<String, Long>()
         fun restoreFromNetworkStream(bytes: ByteArray) {
             val (_, archive) = Wye1CryptoStream.openDecryptingInputStream(
                 bytes.inputStream(), migrationPassphrase, 512L * 1024 * 1024,
@@ -1068,6 +1071,7 @@ object BackupArchiveTest {
                 BackupArchiveEngine.commitRestoreArchive(
                     archiveFile = null,
                     archiveInput = archive,
+                migrationProgress = LanMigrationProgress({ 0L }) { receivedMeter = it },
                     filesDir = migrationTarget,
                     sandboxDir = File(migrationTarget, "incoming"),
                     rollbackDir = File(migrationTarget, "rollback"),
@@ -1122,6 +1126,15 @@ object BackupArchiveTest {
         assertTrue("M4 migration blocks a shared photo whose lossless original is unavailable",
             (missingOriginal as? BackupArchiveEngine.BackupException)?.errorCode == "migration_missing_originals")
 
+        val probeRoot = File(rootDir, "preflight").apply { mkdirs() }
+        fun probe() = BackupArchiveEngine.preflightLanMigration(probeRoot, {
+            if (it == BackupArchiveEngine.ENTRY_LIBRARY) sourceState.toByteArray() else null
+        }, null)
+        assertTrue("C04 preflight blocks absent original before code", probe()["missing"] == listOf(syncHash))
+        File(probeRoot, "sync_blobs/original").mkdirs()
+        File(probeRoot, "sync_blobs/original/$syncHash.bin").writeBytes(photo1.readBytes())
+        assertTrue("C04 recheck sees fetched original", probe()["missing"] == emptyList<String>() && probe()["albums"] == 1)
+
         val originalHistory = """{"entries":[
             {"entryId":"text1","photoId":"op1","text":"Old text"},
             {"entryId":"voice1","photoId":"op1","voiceBlobHash":"vn_history_1.m4a","voiceDurationMs":1000}
@@ -1141,14 +1154,19 @@ object BackupArchiveTest {
             (missingVoice as? BackupArchiveEngine.BackupException)?.errorCode == "migration_missing_voice")
         voiceTwo.writeBytes(byteArrayOf(4, 5, 6, 7))
         BackupArchiveEngine.requireArchivedVoiceFiles(historySnapshot, userVoice)
+        var sentMeter = emptyMap<String, Long>()
         val historyZip = ByteArrayOutputStream()
         BackupArchiveEngine.exportArchive(
             libraryBytes = "{}".toByteArray(), memoriesBytes = historySnapshot,
             photoFiles = emptyList(), voiceFiles = listOf(voiceOne, voiceTwo), outputStream = historyZip,
+            migrationProgress = LanMigrationProgress({ 0L }) { sentMeter = it },
         )
         val historyCipher = ByteArrayOutputStream()
         Wye1CryptoStream.encryptStream(historyZip.toByteArray().inputStream(), historyCipher, migrationPassphrase)
         restoreFromNetworkStream(historyCipher.toByteArray())
+        assertTrue("C04 sender and receiver agree on all payload bytes and file counts",
+            sentMeter == receivedMeter && sentMeter["transferredFiles"] == 4L &&
+            sentMeter["totalBytes"] == sentMeter["transferredBytes"] && sentMeter["totalBytes"]!! > 7L)
         val restoredHistory = JSONObject(File(migrationTarget, "memories_state.json").readText())
             .optJSONArray("archivedExchangeDiary")!!
         assertTrue("M4 migrates historical text and two independently stored voice clips without duplicating earlier entries",
@@ -1189,7 +1207,7 @@ object BackupArchiveTest {
     [IO.File]::WriteAllText($testKt, $testSource, [Text.UTF8Encoding]::new($false))
 
     $classesDir = Join-Path $temp 'classes'
-    $compileArgs = @('-cp', $compiler, 'org.jetbrains.kotlin.cli.jvm.K2JVMCompiler', '-no-stdlib', '-no-reflect', '-classpath', $stdlib, '-d', $classesDir, $jsonStubKt) + $stubFiles + @($errorClassifierSource, $parserSource, $backupPolicySource, $wye1CryptoSource, $backupEngineSource, $backupSource, $testKt)
+    $compileArgs = @('-cp', $compiler, 'org.jetbrains.kotlin.cli.jvm.K2JVMCompiler', '-no-stdlib', '-no-reflect', '-classpath', $stdlib, '-d', $classesDir, $jsonStubKt) + $stubFiles + @($errorClassifierSource, $parserSource, $backupPolicySource, $wye1CryptoSource, $backupEngineSource, (Join-Path (Split-Path $backupEngineSource) 'LanMigrationProgress.kt'), $backupSource, $testKt)
     & java @compileArgs
     if ($LASTEXITCODE -ne 0) { throw 'Kotlin compilation failed' }
 

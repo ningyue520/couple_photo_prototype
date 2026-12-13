@@ -1226,6 +1226,8 @@ class LanRealtimeTransport
   final bool persistentResume;
   late final _disk = LanPersistentResumeStore(_channel);
   Future<void> _stagingTail = Future<void>.value();
+  int _pendingStageChars = 0;
+  int _pendingStageFrames = 0;
   final _resumeOffsets = <String, int>{};
   final _retried = <String>{};
   ({String scope, Uint8List bytes})? _lastServedOriginal;
@@ -1680,6 +1682,10 @@ class LanRealtimeTransport
   }
 
   void _resetSpaceScopedState() {
+    _lastServedOriginal = null;
+    _resumeOffsets.clear();
+    _retried.clear();
+    _resumableBlobUploads.clear();
     _cancelAllPeerReconnectTimers();
     _inboundBuffer.clear();
     _inboundBufferBytes = 0;
@@ -3699,7 +3705,7 @@ class LanRealtimeTransport
     onBlobUploadProgress?.call(blobHash, tier, resumedFromBytes, totalBytes, resumedFromBytes);
 
     for (var partIndex = startPartIndex; partIndex < totalParts; partIndex++) {
-      if (_disposed) {
+      if (_disposed || !identical(cfg, _config)) {
         return SyncBlobTransferResult.failure(
           blobHash: blobHash,
           tier: tier,
@@ -3947,7 +3953,18 @@ class LanRealtimeTransport
     final cfg = _config;
     final id = _lanTrimmedString(frame['transferId']);
     if (cfg == null || frame['spaceId'] != cfg.spaceId ||
-        !_connectedPeerIds.contains(peer) || !LanAddressGuard.isSafeIdentifier(id)) return;
+        !_connectedPeerIds.contains(peer) || !LanAddressGuard.isSafeIdentifier(id)) {
+      return;
+    }
+    // A stalled disk must not retain an unbounded chain of encoded frames.
+    final payload = frame['chunkB64'];
+    final chars = payload is String ? payload.length : 0;
+    if (_pendingStageFrames >= 256 || _pendingStageChars + chars > 48 * 1024 * 1024 ||
+        _asInt(frame['totalBytes']) > maxChunkedBlobBytes) {
+      return;
+    }
+    _pendingStageChars += chars;
+    _pendingStageFrames++;
     final query = kind == 'blob_resume_query';
     final finish = kind == 'blob_chunk_end';
     final hash = _lanTrimmedString(frame['blobHash']);
@@ -3975,6 +3992,9 @@ class LanRealtimeTransport
           }
           _deliverVerifiedInboundBlob(blobHash: hash, tier: tier, rawBytes: data);
         } else {
+          if (_lastBlobChunkActivityAtMsByCacheKey.length >= 128) {
+            _lastBlobChunkActivityAtMsByCacheKey.remove(_lastBlobChunkActivityAtMsByCacheKey.keys.first);
+          }
           _lastBlobChunkActivityAtMsByCacheKey[key] = _nowMsProvider();
           if (frame['partIndex'] == 0) _resumeOffsets.remove(id);
           onBlobDownloadProgress?.call(hash, tier, result.bytes, total, _resumeOffsets[id] ?? 0);
@@ -3989,6 +4009,9 @@ class LanRealtimeTransport
       }
     }).catchError((Object _) {
       // A disconnected peer must not poison the serial append chain.
+    }).whenComplete(() {
+      _pendingStageFrames--;
+      _pendingStageChars -= chars;
     });
   }
 
@@ -3996,8 +4019,9 @@ class LanRealtimeTransport
     final target = peer ?? _singleConnectedPeerIdOrNull;
     if (!persistentResume || target == null || _disposed || tier == SyncBlobTier.voiceNote) return;
     final key = '${tier.storageValue}:$hash';
+    if (_retried.contains(key)) return;
     if (_retried.length >= 64) _retried.remove(_retried.first);
-    if (!_retried.add(key)) return;
+    _retried.add(key);
     _receivedBlobCacheBytes -= _receivedBlobCache.remove(key)?.length ?? 0;
     try {
       await _sendBlobResumeFrame(target, 'blob_get', 'retry_${++_blobTransferSeq}', {
@@ -5607,11 +5631,12 @@ class LanRealtimeTransport
     final resolver = onResolveLocalEncryptedBlob;
     Uint8List? encrypted;
     if (resolver != null) {
+      final source = _config;
       final scope = jsonEncode([_config!.spaceId, targetPeerId, blobHash]);
       encrypted = await resolver(blobHash, tier);
       if (persistentResume && tier == SyncBlobTier.original) {
         // Always reauthorize the source. A new AEAD nonce would invalidate every saved part.
-        if (encrypted == null || _config == null || _disposed) return;
+        if (encrypted == null || !identical(source, _config) || _disposed) return;
         if (!fresh && _lastServedOriginal?.scope == scope) encrypted = _lastServedOriginal!.bytes;
         _lastServedOriginal = encrypted.length > maxSingleFrameBlobBytes ? (scope: scope, bytes: encrypted) : null;
       }
@@ -6240,6 +6265,7 @@ class LanRealtimeTransport
     _expectedPairingAckGuard = null;
     _lastUnverifiedUnbindSignal = null;
     onBlobUploadProgress = null;
+    onBlobDownloadProgress = null;
     _lastServedOriginal = null;
     _resumeOffsets.clear();
     _retried.clear();

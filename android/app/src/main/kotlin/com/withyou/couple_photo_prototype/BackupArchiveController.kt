@@ -654,6 +654,7 @@ internal interface MigrationChannels {
         val send: ((java.net.Socket) -> Unit, (java.io.OutputStream, String) -> Unit) -> Unit,
     )
 
+    fun elapsedRealtime(): Long = System.nanoTime() / 1_000_000
     fun listen(): Offer
     fun receive(invitation: String, onSocket: (java.net.Socket) -> Unit, install: (java.io.InputStream, String) -> Unit)
 }
@@ -885,6 +886,24 @@ internal class BackupArchiveController(
 
     fun onMethodCall(call: MethodCall, result: MethodChannel.Result) {
         when (call.method) {
+            "preflightLanMigration" -> {
+                val history = call.argument<String>("exchangeHistoryJson")
+                try {
+                    backupExecutor.execute {
+                        try {
+                            var snapshot: Map<String, Any>? = null
+                            exclusiveStorageGuard {
+                                snapshot = BackupArchiveEngine.preflightLanMigration(filesDir, stateReader, history)
+                            }
+                            postResult(result, checkNotNull(snapshot))
+                        } catch (error: Exception) {
+                            postResult(result, mapOf("errorCode" to ((error as? BackupArchiveEngine.BackupException)?.errorCode ?: "io_error")))
+                        }
+                    }
+                } catch (_: RejectedExecutionException) {
+                    result.success(mapOf("errorCode" to "busy"))
+                }
+            }
             "startLanMigration" -> startLanMigration(call.argument<String>("exchangeHistoryJson"), result)
             "getLanMigrationStatus" -> result.success(migrationSendStatus)
             "cancelLanMigration" -> {
@@ -957,6 +976,12 @@ internal class BackupArchiveController(
                 try {
                     val history = BackupArchiveEngine.mergeMigrationExchangeHistory(null, exchangeHistoryJson)
                     BackupArchiveEngine.requireArchivedVoiceFiles(history, File(filesDir, "user_voice"))
+                    exclusiveStorageGuard {
+                        val check = BackupArchiveEngine.preflightLanMigration(filesDir, stateReader, exchangeHistoryJson)
+                        if ((check["missing"] as List<*>).isNotEmpty()) {
+                            throw BackupArchiveEngine.BackupException("migration_missing_originals", "Missing originals")
+                        }
+                    }
                     val (server, invitation, send) = transport.listen()
                     migrationServer = server
                     server.use {
@@ -979,7 +1004,7 @@ internal class BackupArchiveController(
                                     filesDir = filesDir,
                                     tempArchiveFile = File(filesDir, "backup_export_tmp/${UUID.randomUUID()}.migration"),
                                     includeVault = true,
-                                    onProgress = { done, total -> emitProgress("export", done, total) },
+                                    migrationProgress = migrationMeter(transport, "export"),
                                     runExclusiveSnapshot = exclusiveStorageGuard,
                                     stateReader = stateReader,
                                     streamOutput = encrypted,
@@ -1056,7 +1081,7 @@ internal class BackupArchiveController(
                                         }
                                     }.get()
                                 },
-                                onProgress = { done, total -> emitProgress("restore", done, total) },
+                                migrationProgress = migrationMeter(transport, "restore"),
                                 replaceLocalVault = true,
                                 sessionId = sessionId,
                                 onVaultReplaced = {
@@ -1958,6 +1983,12 @@ internal class BackupArchiveController(
     } catch (_: Exception) {
         false
     }
+
+    private fun migrationMeter(transport: MigrationChannels, phase: String) =
+        LanMigrationProgress(transport::elapsedRealtime) { values ->
+            val payload = values + mapOf("phase" to phase, "processed" to values["transferredFiles"], "total" to values["totalFiles"])
+            mainHandler.post { if (!disposed) runCatching { progressSink?.success(payload) } }
+        }
 
     private fun emitProgress(phase: String, processed: Int, total: Int) {
         val payload = mapOf(

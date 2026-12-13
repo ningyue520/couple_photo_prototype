@@ -3492,7 +3492,7 @@ object V70VaultAndTxTest {
         $motionParserSource,
         $backupPolicySource,
         $wye1CryptoSource,
-        $backupEngineSource,
+        $backupEngineSource, (Join-Path (Split-Path $backupEngineSource) 'LanMigrationProgress.kt'),
         $backupSource,
         $fingerprintSource,
         $testKt

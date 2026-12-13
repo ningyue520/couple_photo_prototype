@@ -6,6 +6,7 @@ extension CoupleLibraryBridgePart04 on CoupleLibraryBridge {
   Future<String?> ensureSyncedPhotoBlobLocal({
     required String blobKey,
     SyncBlobTier tier = SyncBlobTier.thumbnail,
+    bool checkDisk = false,
   }) async {
     final cleanKey = blobKey.trim().toLowerCase();
     if (cleanKey.isEmpty || CoupleLibraryBridge._isUnsafeText(cleanKey)) {
@@ -28,7 +29,7 @@ extension CoupleLibraryBridgePart04 on CoupleLibraryBridge {
             cleanKey,
             preferOriginal: false,
           );
-    if (already != null && already.isNotEmpty) return already;
+    if (!checkDisk && already != null && already.isNotEmpty) return already;
 
     // A cached original can render a thumbnail offline without another download.
     for (final cacheTier in <SyncBlobTier>[

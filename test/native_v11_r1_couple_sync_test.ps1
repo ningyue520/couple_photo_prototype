@@ -8,6 +8,7 @@ $sources = @(
     (Join-Path $kotlinDir 'ThumbPyramidCache.kt'),
     (Join-Path $kotlinDir 'CoupleSyncChannelController.kt'),
     (Join-Path $kotlinDir 'CoupleSyncChannelSpec.kt'),
+    (Join-Path $kotlinDir 'SyncStagingPool.kt'),
     (Join-Path $kotlinDir 'CoupleSyncChannelCryptoExt.kt'),
     (Join-Path $kotlinDir 'CoupleSyncChannelSecurityExt.kt'),
     (Join-Path $kotlinDir 'CoupleSyncChannelDbAndMediaExt.kt'),
@@ -410,7 +411,18 @@ abstract class SQLiteOpenHelper(val context: Context, val name: String?, val fac
 '@
         'StubAndroidSystem.kt' = @'
 package android.system
+data class StructStat(val st_mode: Int)
+object Os {
+    fun lstat(path: String): StructStat {
+        val file = java.io.File(path).toPath()
+        if (java.nio.file.Files.isSymbolicLink(file)) return StructStat(0xa000)
+        if (!java.nio.file.Files.exists(file)) throw ErrnoException("lstat", OsConstants.ENOENT)
+        return StructStat(0)
+    }
+}
 object OsConstants {
+    const val ENOENT = 2
+    fun S_ISLNK(mode: Int) = mode == 0xa000
     const val ENOSPC = 28
     const val EACCES = 13
     const val EPERM = 1
@@ -900,6 +912,15 @@ fun main() {
     run {
         val ctx = Context(File(sandbox, "p01_p04").apply { mkdirs() })
         val ctrl = CoupleSyncChannelController(ctx)
+        val migrationHash = "a".repeat(64)
+        val original = File(ctx.filesDir, "sync_blobs/original/$migrationHash.bin")
+        original.parentFile.mkdirs()
+        java.io.RandomAccessFile(original, "rw").use { it.setLength(CoupleSyncChannelSpec.MAX_SYNC_BLOBS_TOTAL_BYTES + 1L) }
+        val pinned = callMethod(ctrl, "pinMigrationOriginals", mapOf("originals" to listOf(migrationHash)))
+        ctrl.evictSyncBlobsIfOverBudget(null)
+        check("C04 migration keeps required originals beyond ordinary LRU", pinned.value == true && original.exists())
+        val released = callMethod(ctrl, "pinMigrationOriginals", mapOf("originals" to emptyList<String>()))
+        check("C04 release restores ordinary LRU", released.value == true && !original.exists())
         val tokenSeq = AtomicLong(0L)
         val gate = EventChannelSubscriptionGate<EventChannel.EventSink> { tokenSeq.incrementAndGet() }
         val sink1Events = Collections.synchronizedList(ArrayList<Map<*, *>>())

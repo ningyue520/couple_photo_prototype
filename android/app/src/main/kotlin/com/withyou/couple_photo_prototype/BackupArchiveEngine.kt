@@ -832,6 +832,7 @@ internal object BackupArchiveEngine {
         afterIndexCollectedHook: (() -> Unit)? = null,
         voiceFiles: List<File> = emptyList(),
         requiredVoiceNames: Set<String>? = null,
+        migrationProgress: LanMigrationProgress? = null,
     ): ExportSummary {
         val validMedia = photoFiles
             .filter { it.isFile && it.canRead() && isAllowedMediaFileName(it.name) }
@@ -923,7 +924,12 @@ internal object BackupArchiveEngine {
 
         onProgress(0, totalUnits)
 
-        val zos = ZipOutputStream(BufferedOutputStream(outputStream, IO_BUFFER_SIZE))
+        val buffered = BufferedOutputStream(outputStream, IO_BUFFER_SIZE)
+        migrationProgress?.totals(totalUnits - 1,
+            (validMedia + validAudio + validVoice + validVaultPrimary + validVaultDecoy).sumOf { it.length() } +
+                listOfNotNull(libraryBytes, memoriesBytes, ritualsBytes, vaultFiles?.headerBytes,
+                    vaultFiles?.primaryStateBytes, vaultFiles?.decoyStateBytes).sumOf { it.size.toLong() })
+        val zos = migrationProgress?.output(buffered) ?: ZipOutputStream(buffered)
         try {
             // JSON 文本条目使用默认压缩，已压缩的媒体/音频/密文条目切 NO_COMPRESSION 节省 CPU 与耗时
             zos.setLevel(Deflater.DEFAULT_COMPRESSION)
@@ -1024,6 +1030,7 @@ internal object BackupArchiveEngine {
             }
             val manifestBytes = manifest.toString().toByteArray(StandardCharsets.UTF_8)
             writeBytesEntry(zos, ENTRY_MANIFEST, manifestBytes)
+            migrationProgress?.advance(0, terminal = true)
             processed++
             onProgress(processed, totalUnits)
             zos.finish()
@@ -1072,6 +1079,7 @@ internal object BackupArchiveEngine {
         stateReader: ((String) -> ByteArray?)? = null,
         streamOutput: OutputStream? = null,
         exchangeHistoryJson: String? = null,
+        migrationProgress: LanMigrationProgress? = null,
     ): ExportSummary {
         var summaryRef: ExportSummary? = null
         var succeeded = false
@@ -1185,6 +1193,7 @@ internal object BackupArchiveEngine {
                 requiredPhotoNames = bundle.requiredPhotos,
                 requiredAudioNames = bundle.requiredAudio,
                 requiredVoiceNames = bundle.referencedVoices,
+                migrationProgress = migrationProgress,
             )
 
         fun writeSnapshotArchiveToTemp(bundle: SnapshotExportBundle): ExportSummary {
@@ -1436,6 +1445,7 @@ internal object BackupArchiveEngine {
         bytes: ByteArray?,
         filesDir: File,
         originals: MutableMap<String, File>,
+        missing: MutableSet<String>? = null,
     ): ByteArray? {
         if (bytes == null) return null
         val root = JSONObject(String(bytes, StandardCharsets.UTF_8))
@@ -1450,6 +1460,10 @@ internal object BackupArchiveEngine {
             }
             val source = File(originalDirectory, "$hash.bin").canonicalFile
             if (source.parentFile != originalDirectory || !source.isFile || source.length() <= 0L) {
+                if (missing != null) {
+                    missing.add(hash)
+                    return path
+                }
                 throw BackupException("migration_missing_originals", "A synchronized image original has not been downloaded")
             }
             val name = "m4_$hash.photo"
@@ -1864,6 +1878,7 @@ internal object BackupArchiveEngine {
         voiceValidator: (File) -> Boolean = ::isReadableVoiceFile,
         onInvalidateStateWal: () -> Unit = {},
         archiveInput: InputStream? = null,
+        migrationProgress: LanMigrationProgress? = null,
     ) {
         // 先复用全量包体、白名单路径、manifest 与空间校验。
         if (archiveInput == null) inspectArchive(
@@ -1889,7 +1904,7 @@ internal object BackupArchiveEngine {
 
         try {
             if (archiveInput != null) {
-                extractStreamingBackup(archiveInput, sandboxDir, availableSpaceBytes, onProgress)
+                extractStreamingBackup(archiveInput, sandboxDir, availableSpaceBytes, onProgress, migrationProgress)
             } else {
                 val sandboxCanonicalPrefix = sandboxDir.canonicalPath + File.separator
                 val zip = try {
@@ -3330,6 +3345,7 @@ internal object BackupArchiveEngine {
         sandboxDir: File,
         availableSpaceBytes: Long,
         onProgress: (Int, Int) -> Unit,
+        migrationProgress: LanMigrationProgress?,
     ) {
         val received = linkedMapOf<String, Pair<Long, String>>()
         var manifest: JSONObject? = null
@@ -3352,7 +3368,9 @@ internal object BackupArchiveEngine {
                     val destination = File(sandboxDir, name)
                     destination.parentFile?.mkdirs()
                     val limit = if (name.endsWith(".json")) minOf(remaining, jsonLimit) else remaining
-                    val record = extractAndHash(zip, destination, limit)
+                    migrationProgress?.readTotals(entry.extra)
+                    val record = extractAndHash(zip, destination, limit, migrationProgress)
+                    migrationProgress?.item()
                     received[name] = record
                     remaining -= record.first
                     onProgress(received.size, 0)
@@ -3362,6 +3380,7 @@ internal object BackupArchiveEngine {
             val buffer = ByteArray(IO_BUFFER_SIZE)
             while (archiveInput.read(buffer) != -1) { /* bounded by the decrypting stream */ }
         }
+        migrationProgress?.advance(0, terminal = true)
         val index = manifest ?: throw BackupException("invalid_manifest", "Missing migration manifest")
         val version = index.optInt("schemaVersion", -1)
         if (version != SCHEMA_VERSION || (ENTRY_LIBRARY !in received && ENTRY_MEMORIES !in received)) {
@@ -3388,6 +3407,7 @@ internal object BackupArchiveEngine {
         input: InputStream,
         destFile: File,
         remainingBudget: Long,
+        migrationProgress: LanMigrationProgress? = null,
     ): Pair<Long, String> {
         val digest = MessageDigest.getInstance("SHA-256")
         val buffer = ByteArray(IO_BUFFER_SIZE)
@@ -3401,6 +3421,7 @@ internal object BackupArchiveEngine {
                     throw BackupException("insufficient_space", "Archive extraction exceeded available storage budget")
                 }
                 out.write(buffer, 0, read)
+                migrationProgress?.advance(read)
                 digest.update(buffer, 0, read)
             }
             out.flush()

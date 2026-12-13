@@ -1537,7 +1537,7 @@ object V90VoiceNoteVaultAndArchiveTest {
         $motionParserSource,
         $backupPolicySource,
         $wye1CryptoSource,
-        $backupEngineSource,
+        $backupEngineSource, (Join-Path (Split-Path $backupEngineSource) 'LanMigrationProgress.kt'),
         $backupSource,
         $waxCryptoSource,
         $voiceSupportSource,

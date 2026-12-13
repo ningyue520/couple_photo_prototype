@@ -15,6 +15,7 @@ import '../../models/trash_item_model.dart';
 import '../../models/voice_note_model.dart';
 import '../../utils/image_providers.dart';
 import '../album_library_store.dart';
+import '../backup_archive_service.dart';
 import '../diagnostic_log_service.dart';
 import '../memory_interaction_store.dart';
 import '../rituals_store.dart';
@@ -105,6 +106,37 @@ class BridgeDeletePhotoResult {
 ///    严禁将远端变更二次外发；
 /// 4. **编年合册 `sha256` 去重**：双端并发导入相同照片时自动融合，不产生重复条目。
 class CoupleLibraryBridge {
+  Future<MigrationPreflight> inspectMissingPartnerOriginalsForMigration(
+    BackupArchiveService backup, String? history,
+  ) => backup.preflightLanMigration(exchangeHistoryJson: history);
+
+  Future<void> pinMigrationOriginals(List<String> originals) async {
+    await coupleSpaceStore.syncChannel.invokeMethod<bool>(
+      'pinMigrationOriginals', {'originals': originals},
+    );
+  }
+
+  Future<void> prefetchMissingPartnerOriginals(
+    List<String> hashes,
+    void Function(int completed) progress,
+    bool Function() cancelled,
+  ) async {
+    final space = coupleSpaceStore.space.spaceId;
+    final transport = coupleSpaceStore.activeTransport;
+    var done = 0;
+    for (final hash in hashes.toSet()) {
+      if (_disposed || cancelled() || !_isCurrentSpace(space) ||
+          transport is! LanRealtimeTransport || !identical(transport, coupleSpaceStore.activeTransport) ||
+          !coupleSpaceStore.hasLiveConnectedPeer || !LanAddressGuard.isValidBlobHash(hash)) {
+        return;
+      }
+      final path = await ensureSyncedPhotoBlobLocal(
+        blobKey: hash, tier: SyncBlobTier.original, checkDisk: true,
+      );
+      if (path != null && path.isNotEmpty) progress(++done);
+    }
+  }
+
   CoupleLibraryBridge({
     required this.libraryStore,
     required this.coupleSpaceStore,
