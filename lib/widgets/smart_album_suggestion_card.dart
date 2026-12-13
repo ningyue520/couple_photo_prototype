@@ -21,6 +21,8 @@ class SmartAlbumSuggestionCard extends StatefulWidget {
     required this.dpr,
     required this.onCreateAlbum,
     required this.onDismiss,
+    this.onPreview,
+    this.multiple = false,
   });
 
   final SmartAlbumSuggestion suggestion;
@@ -30,6 +32,8 @@ class SmartAlbumSuggestionCard extends StatefulWidget {
   final void Function(SmartAlbumSuggestion suggestion, bool shareWithPartner)
   onCreateAlbum;
   final VoidCallback onDismiss;
+  final ValueChanged<bool>? onPreview;
+  final bool multiple;
 
   @override
   State<SmartAlbumSuggestionCard> createState() =>
@@ -37,7 +41,7 @@ class SmartAlbumSuggestionCard extends StatefulWidget {
 }
 
 class _SmartAlbumSuggestionCardState extends State<SmartAlbumSuggestionCard> {
-  bool _shareWithPartner = true;
+  bool _shareWithPartner = false;
 
   @override
   Widget build(BuildContext context) {
@@ -47,7 +51,9 @@ class _SmartAlbumSuggestionCardState extends State<SmartAlbumSuggestionCard> {
 
     return Dismissible(
       key: ValueKey<String>('smart_cluster_dismiss_${suggestion.clusterId}'),
-      direction: DismissDirection.horizontal,
+      direction: widget.multiple
+          ? DismissDirection.up
+          : DismissDirection.horizontal,
       onDismissed: (_) => widget.onDismiss(),
       child: OpticalSurfaceCard(
         key: const Key('smart_album_suggestion_card'),
@@ -63,7 +69,10 @@ class _SmartAlbumSuggestionCardState extends State<SmartAlbumSuggestionCard> {
             Row(
               crossAxisAlignment: CrossAxisAlignment.start,
               children: <Widget>[
-                _buildCoverThumb(theme, suggestion, thumbCacheWidth),
+                GestureDetector(
+                  onTap: () => widget.onPreview?.call(_shareWithPartner),
+                  child: _buildCoverThumb(theme, suggestion, thumbCacheWidth),
+                ),
                 const SizedBox(width: 10),
                 Expanded(
                   child: Column(
@@ -82,7 +91,7 @@ class _SmartAlbumSuggestionCardState extends State<SmartAlbumSuggestionCard> {
                           const SizedBox(width: 4),
                           Expanded(
                             child: Text(
-                              '本机离线智能成册 · 右滑可略过',
+                              widget.multiple ? '智能成册 · 上滑略过' : '智能成册 · 右滑略过',
                               maxLines: 1,
                               overflow: TextOverflow.ellipsis,
                               style: AppTheme.eyebrowStyle.copyWith(
@@ -95,7 +104,7 @@ class _SmartAlbumSuggestionCardState extends State<SmartAlbumSuggestionCard> {
                       ),
                       const SizedBox(height: 3),
                       Text(
-                        suggestion.headline,
+                        '${suggestion.title} · ${suggestion.photoCount} 张',
                         maxLines: 2,
                         overflow: TextOverflow.ellipsis,
                         style: ThemeTypography.bodyStyle(
@@ -157,6 +166,14 @@ class _SmartAlbumSuggestionCardState extends State<SmartAlbumSuggestionCard> {
               alignment: WrapAlignment.spaceBetween,
               crossAxisAlignment: WrapCrossAlignment.center,
               children: <Widget>[
+                if (widget.onPreview != null)
+                  TextButton(
+                    onPressed: () => widget.onPreview!(_shareWithPartner),
+                    child: Text(
+                      '预览选片',
+                      style: TextStyle(color: theme.accent, fontSize: 13),
+                    ),
+                  ),
                 if (widget.isPaired)
                   Semantics(
                     button: true,
@@ -226,9 +243,7 @@ class _SmartAlbumSuggestionCardState extends State<SmartAlbumSuggestionCard> {
                         ),
                       ),
                     ),
-                  )
-                else
-                  const SizedBox.shrink(),
+                  ),
                 Semantics(
                   button: true,
                   label: '一键建册：${suggestion.title}',

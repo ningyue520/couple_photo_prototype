@@ -426,6 +426,7 @@ extension _PhotoViewerPart02 on _PhotoViewerPageState {
         interactionStore: widget.interactionStore,
         theme: theme,
         initialColorToneKey: swatch.toneKey,
+        coupleSpaceStore: widget.coupleSpaceStore,
         onOpenAlbum: (album) {
           if (!mounted) return;
           final latest = widget.libraryStore.albumById(album.albumId) ?? album;

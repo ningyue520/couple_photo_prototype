@@ -200,6 +200,15 @@ class SmartTripClusterService {
     return List<SmartAlbumSuggestion>.unmodifiable(suggestions);
   }
 
+  static List<SmartAlbumSuggestion> recentSuggestions(
+    AlbumLibraryStore store, {
+    required Set<String> hiddenPhotoIds,
+  }) => detectSuggestions(
+    libraryStore: store,
+    dismissedClusterIds: store.dismissedSmartClusterIds,
+    hiddenPhotoIds: hiddenPhotoIds,
+  ).take(3).toList(growable: false);
+
   /// 返回最值得建议成册的顶部推荐卡片（若无返回 `null`）。
   static SmartAlbumSuggestion? detectTopSuggestion({
     required AlbumLibraryStore libraryStore,

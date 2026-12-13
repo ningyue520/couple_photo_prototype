@@ -131,6 +131,14 @@ class _CouplePhotoAppState extends State<CouplePhotoApp>
   late final MemoryInteractionStore _interactionStore;
   late final AlbumLibraryStore _libraryStore;
   late final VaultStore _vaultStore;
+  bool _vaultWasOpen = false;
+
+  void _onVaultPrivacyChange() {
+    final open = _vaultStore.isUnlocked;
+    if (open && !_vaultWasOpen) unawaited(RecentMemorySearches.clear());
+    _vaultWasOpen = open;
+  }
+
   late final RitualsStore _ritualsStore;
   late final CoupleSpaceStore _coupleSpaceStore;
   CoupleLibraryBridge? _coupleLibraryBridge;
@@ -180,6 +188,8 @@ class _CouplePhotoAppState extends State<CouplePhotoApp>
     _libraryStore = widget.libraryStoreOverride ?? AlbumLibraryStore();
     _ownsVaultStore = widget.vaultStoreOverride == null;
     _vaultStore = widget.vaultStoreOverride ?? VaultStore();
+    _vaultStore.addListener(_onVaultPrivacyChange);
+    _onVaultPrivacyChange();
     _ownsRitualsStore = widget.ritualsStoreOverride == null;
     _ritualsStore = widget.ritualsStoreOverride ?? RitualsStore();
     _ownsCoupleSpaceStore = widget.coupleSpaceStoreOverride == null;
@@ -720,7 +730,10 @@ class _CouplePhotoAppState extends State<CouplePhotoApp>
           ..._libraryStore.collectAllActiveMediaPaths(),
           ..._ritualsStore.collectAllReferencedMediaPaths(),
         };
-        await MediaImportService.instance.purgeOrphanMedia(activeMediaPaths);
+        await MediaImportService.instance.purgeOrphanMedia(
+          activeMediaPaths,
+          clearSearchHistory: false,
+        );
       } catch (_) {}
 
       if (!mounted || _disposed || _isStorageFrozen) return;
@@ -1024,6 +1037,7 @@ class _CouplePhotoAppState extends State<CouplePhotoApp>
     if (_ownsLibraryStore) {
       _libraryStore.dispose();
     }
+    _vaultStore.removeListener(_onVaultPrivacyChange);
     if (_ownsVaultStore) {
       _vaultStore.dispose();
     }
