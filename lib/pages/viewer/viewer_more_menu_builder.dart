@@ -93,11 +93,13 @@ Future<void> showViewerMoreActionsMenu({
 
   void openPostcard() {
     if (!context.mounted) return;
+    onStopMediaAndVoice();
     showPostcardExportSheet(
       context,
       entry: entry,
       libraryStore: libraryStore,
       interactionStore: interactionStore,
+      coupleSpaceStore: coupleSpaceStore,
       theme: theme,
     );
   }

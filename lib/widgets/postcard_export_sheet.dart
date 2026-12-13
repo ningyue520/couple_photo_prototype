@@ -9,6 +9,7 @@ import '../models/album_model.dart';
 import '../services/album_library_store.dart';
 import '../services/media_import_service.dart';
 import '../services/memory_interaction_store.dart';
+import '../services/sync/couple_space_store.dart';
 import '../theme/app_motion.dart';
 import '../theme/app_theme.dart';
 import '../theme/theme_typography.dart';
@@ -17,6 +18,7 @@ import '../utils/image_providers.dart';
 import 'app_responsive_stage.dart';
 import 'gallery_modal_sheet.dart';
 import 'glass_toast.dart';
+import 'postcard_voice_waveform_stamp.dart';
 import 'spring_pressable.dart';
 
 /// 胶片明信片导出双版式：经典拍立得留白 / 杂志胶片长卡。
@@ -35,11 +37,17 @@ Future<void> showPostcardExportSheet(
   required AlbumLibraryStore libraryStore,
   required MemoryInteractionStore interactionStore,
   required AdaptivePhotoTheme theme,
+  CoupleSpaceStore? coupleSpaceStore,
   bool isPaired = false,
   String? pairedSelfName,
   String? pairedPartnerName,
 }) {
   V3HapticsBridge.trigger('light_tap');
+  final bool effectivePaired = isPaired || (coupleSpaceStore?.isPaired == true);
+  final String? effectiveSelfName =
+      pairedSelfName ?? coupleSpaceStore?.space.me?.displayName;
+  final String? effectivePartnerName =
+      pairedPartnerName ?? coupleSpaceStore?.space.partner?.displayName;
   return showGalleryModalSheet<void>(
     context: context,
     theme: theme,
@@ -55,10 +63,11 @@ Future<void> showPostcardExportSheet(
         entry: entry,
         libraryStore: libraryStore,
         interactionStore: interactionStore,
+        coupleSpaceStore: coupleSpaceStore,
         theme: theme,
-        isPaired: isPaired,
-        pairedSelfName: pairedSelfName,
-        pairedPartnerName: pairedPartnerName,
+        isPaired: effectivePaired,
+        pairedSelfName: effectiveSelfName,
+        pairedPartnerName: effectivePartnerName,
       );
     },
   );
@@ -71,6 +80,7 @@ class _PostcardExportSheetBody extends StatefulWidget {
     required this.interactionStore,
     required this.theme,
     required this.isPaired,
+    this.coupleSpaceStore,
     this.pairedSelfName,
     this.pairedPartnerName,
   });
@@ -78,6 +88,7 @@ class _PostcardExportSheetBody extends StatefulWidget {
   final LibraryPhotoEntry entry;
   final AlbumLibraryStore libraryStore;
   final MemoryInteractionStore interactionStore;
+  final CoupleSpaceStore? coupleSpaceStore;
   final AdaptivePhotoTheme theme;
   final bool isPaired;
   final String? pairedSelfName;
@@ -92,9 +103,40 @@ class _PostcardExportSheetBodyState extends State<_PostcardExportSheetBody> {
   final GlobalKey _boundaryKey = GlobalKey();
   PostcardStyle _style = PostcardStyle.polaroid;
   bool _includeWhispers = false;
+  bool _includeVoiceStamp = false;
+  PostcardVoiceStampData? _voiceStampData;
   bool _exporting = false;
   bool _imageFailed = false;
   bool _popped = false;
+
+  @override
+  void initState() {
+    super.initState();
+    _syncAvailableVoiceStamp();
+  }
+
+  void _syncAvailableVoiceStamp() {
+    final resolved = PostcardVoiceStampResolver.resolveForEntry(
+      entry: widget.entry,
+      interactionStore: widget.interactionStore,
+      coupleSpaceStore: widget.coupleSpaceStore,
+    );
+    _voiceStampData = resolved;
+    if (resolved != null) {
+      unawaited(_refineVoiceWaveform(resolved));
+    }
+  }
+
+  Future<void> _refineVoiceWaveform(PostcardVoiceStampData initial) async {
+    final refined = await PostcardVoiceStampResolver.refineWithNativeExtractor(
+      initial,
+      coupleSpaceStore: widget.coupleSpaceStore,
+    );
+    if (!mounted) return;
+    if (_voiceStampData?.voiceFileName == refined.voiceFileName) {
+      setState(() => _voiceStampData = refined);
+    }
+  }
 
   String get _effectiveProfileLabel => CoupleLabelParser.displayLabelForMode(
     widget.libraryStore.coupleLabel,
@@ -449,6 +491,20 @@ class _PostcardExportSheetBodyState extends State<_PostcardExportSheetBody> {
                   },
                 ),
               ),
+              if (_voiceStampData != null) ...<Widget>[
+                const SizedBox(height: 10),
+                PostcardVoiceStampSwitchRow(
+                  value: _includeVoiceStamp,
+                  stampData: _voiceStampData!,
+                  theme: theme,
+                  enabled: !_exporting,
+                  onChanged: (next) {
+                    if (_exporting) return;
+                    V3HapticsBridge.trigger('light_tap');
+                    setState(() => _includeVoiceStamp = next);
+                  },
+                ),
+              ],
               const SizedBox(height: 14),
               // 明信片 3:4 画布预览（展示用外阴影/圆角置放于 RepaintBoundary 外部展示台，
               // 导出版采用完整实底色铺满以彻底消除 PNG 四角透明缺角，内部绝不放 BackdropFilter）
@@ -505,6 +561,9 @@ class _PostcardExportSheetBodyState extends State<_PostcardExportSheetBody> {
                                           whispers: _includeWhispers
                                               ? whispers
                                               : const <WhisperNote>[],
+                                          voiceStamp: _includeVoiceStamp
+                                              ? _voiceStampData
+                                              : null,
                                           coupleLabel: _effectiveProfileLabel,
                                           togetherDays: widget.isPaired
                                               ? widget.libraryStore.togetherDays
@@ -521,6 +580,9 @@ class _PostcardExportSheetBodyState extends State<_PostcardExportSheetBody> {
                                           whispers: _includeWhispers
                                               ? whispers
                                               : const <WhisperNote>[],
+                                          voiceStamp: _includeVoiceStamp
+                                              ? _voiceStampData
+                                              : null,
                                           coupleLabel: _effectiveProfileLabel,
                                           togetherDays: widget.isPaired
                                               ? widget.libraryStore.togetherDays
@@ -634,6 +696,7 @@ class _PolaroidPostcardCanvas extends StatelessWidget {
     super.key,
     required this.entry,
     required this.whispers,
+    this.voiceStamp,
     required this.coupleLabel,
     required this.togetherDays,
     required this.theme,
@@ -643,6 +706,7 @@ class _PolaroidPostcardCanvas extends StatelessWidget {
 
   final LibraryPhotoEntry entry;
   final List<WhisperNote> whispers;
+  final PostcardVoiceStampData? voiceStamp;
   final String coupleLabel;
   final int? togetherDays;
   final AdaptivePhotoTheme theme;
@@ -723,10 +787,10 @@ class _PolaroidPostcardCanvas extends StatelessWidget {
                 ),
               ),
             ),
-          const SizedBox(height: 12),
+          SizedBox(height: voiceStamp != null ? 8 : 12),
           Text(
             photo.caption,
-            maxLines: 2,
+            maxLines: (voiceStamp != null && featuredWhisper != null) ? 1 : 2,
             overflow: TextOverflow.ellipsis,
             style: AppTheme.chapterQuoteStyle.copyWith(
               fontSize: 14.5,
@@ -738,7 +802,7 @@ class _PolaroidPostcardCanvas extends StatelessWidget {
             const SizedBox(height: 6),
             Text(
               '“${featuredWhisper.text}” — ${featuredWhisper.author}',
-              maxLines: 2,
+              maxLines: voiceStamp != null ? 1 : 2,
               overflow: TextOverflow.ellipsis,
               style: const TextStyle(
                 fontSize: 10.5,
@@ -747,7 +811,7 @@ class _PolaroidPostcardCanvas extends StatelessWidget {
                 fontStyle: FontStyle.italic,
               ),
             ),
-            if (whispers.length > 1) ...<Widget>[
+            if (whispers.length > 1 && voiceStamp == null) ...<Widget>[
               const SizedBox(height: 2),
               Text(
                 '等 ${whispers.length} 条悄悄话',
@@ -761,6 +825,13 @@ class _PolaroidPostcardCanvas extends StatelessWidget {
                 ),
               ),
             ],
+          ],
+          if (voiceStamp != null) ...<Widget>[
+            const SizedBox(height: 7),
+            PostcardVoiceWaveformStamp(
+              data: voiceStamp!,
+              accentColor: theme.accent,
+            ),
           ],
           const Spacer(),
           Container(height: 0.6, color: const Color(0x18241F1B)),
@@ -802,6 +873,7 @@ class _EditorialFilmPostcardCanvas extends StatelessWidget {
     super.key,
     required this.entry,
     required this.whispers,
+    this.voiceStamp,
     required this.coupleLabel,
     required this.togetherDays,
     required this.theme,
@@ -811,6 +883,7 @@ class _EditorialFilmPostcardCanvas extends StatelessWidget {
 
   final LibraryPhotoEntry entry;
   final List<WhisperNote> whispers;
+  final PostcardVoiceStampData? voiceStamp;
   final String coupleLabel;
   final int? togetherDays;
   final AdaptivePhotoTheme theme;
@@ -912,10 +985,10 @@ class _EditorialFilmPostcardCanvas extends StatelessWidget {
               ],
             ),
           ),
-          const SizedBox(height: 10),
+          SizedBox(height: voiceStamp != null ? 8 : 10),
           Text(
             photo.caption,
-            maxLines: 2,
+            maxLines: (voiceStamp != null && firstWhisper != null) ? 1 : 2,
             overflow: TextOverflow.ellipsis,
             textAlign: TextAlign.center,
             style: AppTheme.captionLightStyle.copyWith(
@@ -934,7 +1007,7 @@ class _EditorialFilmPostcardCanvas extends StatelessWidget {
               ),
               child: Text(
                 '${firstWhisper.author}：${firstWhisper.text}',
-                maxLines: 2,
+                maxLines: voiceStamp != null ? 1 : 2,
                 overflow: TextOverflow.ellipsis,
                 textAlign: TextAlign.center,
                 style: const TextStyle(
@@ -943,6 +1016,14 @@ class _EditorialFilmPostcardCanvas extends StatelessWidget {
                   color: Color(0xFFD8D0C6),
                 ),
               ),
+            ),
+          ],
+          if (voiceStamp != null) ...<Widget>[
+            const SizedBox(height: 6),
+            PostcardVoiceWaveformStamp(
+              data: voiceStamp!,
+              accentColor: theme.accent,
+              darkFilmStyle: true,
             ),
           ],
           const Spacer(),

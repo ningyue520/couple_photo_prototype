@@ -65,6 +65,7 @@ extension _PhotoViewerPart06 on _PhotoViewerPageState {
                               entry: entry,
                               libraryStore: widget.libraryStore,
                               interactionStore: widget.interactionStore,
+                              coupleSpaceStore: widget.coupleSpaceStore,
                               theme: theme,
                             );
                           },
@@ -170,6 +171,7 @@ extension _PhotoViewerPart06 on _PhotoViewerPageState {
                               entry: entry,
                               libraryStore: widget.libraryStore,
                               interactionStore: widget.interactionStore,
+                              coupleSpaceStore: widget.coupleSpaceStore,
                               theme: theme,
                             );
                           },

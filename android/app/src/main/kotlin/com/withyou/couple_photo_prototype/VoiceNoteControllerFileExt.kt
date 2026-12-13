@@ -1,0 +1,226 @@
+package com.withyou.couple_photo_prototype
+
+import android.media.MediaMetadataRetriever
+import android.media.MediaPlayer
+import io.flutter.plugin.common.MethodCall
+import io.flutter.plugin.common.MethodChannel
+import java.io.File
+import java.io.FileOutputStream
+
+/**
+ * V12.1 C-08 `VoiceNoteController` 声纹采样与公开语音文件 I/O 扩展（保持主控制器 `<= 1,300` 行）。
+ */
+internal fun VoiceNoteController.handleExtractWaveform(
+    call: MethodCall,
+    result: MethodChannel.Result,
+) {
+    val rawName = call.argument<String>("voiceFileName")
+        ?: call.argument<String>("path")
+    val barCount = (call.argument<Number>("barCount")?.toInt()
+        ?: VoiceWaveformExtractor.DEFAULT_BAR_COUNT)
+        .coerceIn(VoiceWaveformExtractor.MIN_BAR_COUNT, VoiceWaveformExtractor.MAX_BAR_COUNT)
+    val timeoutMs = (call.argument<Number>("timeoutMs")?.toLong()
+        ?: VoiceWaveformExtractor.DEFAULT_TIMEOUT_MS)
+        .coerceIn(100L, 5_000L)
+
+    if (rawName.isNullOrBlank()) {
+        result.success(
+            mapOf(
+                "ok" to false,
+                "errorCode" to ErrorClassifier.CODE_INVALID_FILE_NAME,
+            ),
+        )
+        return
+    }
+
+    try {
+        ioExecutor.execute {
+            val payload: Map<String, Any> = try {
+                storageGate.withSharedAccess {
+                    val extracted = VoiceWaveformExtractor.extractFromAuthorizedDir(
+                        filesDir = appContext.filesDir,
+                        rawNameOrPath = rawName,
+                        barCount = barCount,
+                        timeoutMs = timeoutMs,
+                    )
+                    if (extracted == null) {
+                        mapOf(
+                            "ok" to false,
+                            "errorCode" to ErrorClassifier.CODE_MISSING_MEDIA_FILE,
+                        )
+                    } else {
+                        mapOf(
+                            "ok" to true,
+                            "bars" to extracted.bars.map { it.toDouble() },
+                            "usedFallback" to extracted.usedFallback,
+                            "timedOut" to extracted.timedOut,
+                            "sourceFormat" to extracted.sourceFormat,
+                        )
+                    }
+                }
+            } catch (error: Throwable) {
+                mapOf(
+                    "ok" to false,
+                    "errorCode" to ErrorClassifier.classify(error, ErrorClassifier.CODE_DECODE_FAILED),
+                )
+            }
+            runOnMainThread { result.success(payload) }
+        }
+    } catch (_: Throwable) {
+        result.success(
+            mapOf(
+                "ok" to false,
+                "errorCode" to ErrorClassifier.CODE_CANCELLED,
+            ),
+        )
+    }
+}
+
+internal fun VoiceNoteController.handleDeleteVoiceFile(
+    voiceFileName: String?,
+    result: MethodChannel.Result,
+) {
+    val clean = voiceFileName?.trim()
+    if (!VoiceNoteSupport.isValidVoiceFileName(clean)) {
+        result.success(false)
+        return
+    }
+    val safeName = clean!!
+    stopPublicPlaybackIfMatching(safeName, reason = "deleted")
+    ioExecutor.execute {
+        val deleted = try {
+            storageGate.withSharedAccess {
+                val target = resolvePublicVoiceFile(safeName)
+                target != null && target.delete()
+            }
+        } catch (_: Throwable) {
+            false
+        }
+        runOnMainThread { result.success(deleted) }
+    }
+}
+
+internal fun VoiceNoteController.handlePruneOrphanVoiceFiles(
+    referencedFileNames: List<String>,
+    result: MethodChannel.Result,
+) {
+    val allowedRefs = referencedFileNames
+        .mapNotNull { VoiceNoteSupport.extractValidVoiceFileName(it) }
+        .toSet()
+    ioExecutor.execute {
+        val removedCount = try {
+            storageGate.withSharedAccess {
+                val dir = voiceDir
+                if (!dir.isDirectory) {
+                    0
+                } else {
+                    val now = System.currentTimeMillis()
+                    val activeTmp = activeRecordingTempName
+                    val playingPublic = activePublicPlaybackLogicalName()
+                    var count = 0
+                    dir.listFiles()?.forEach { file ->
+                        if (!file.isFile) return@forEach
+                        val name = file.name
+                        if (name == activeTmp || name == playingPublic) return@forEach
+                        if (name.endsWith(".tmp")) {
+                            if (now - file.lastModified() > VoiceNoteController.STALE_TMP_AGE_MS && file.delete()) {
+                                count++
+                            }
+                            return@forEach
+                        }
+                        if (VoiceNoteSupport.isValidVoiceFileName(name) && name !in allowedRefs) {
+                            if (file.delete()) {
+                                count++
+                            }
+                        }
+                    }
+                    count
+                }
+            }
+        } catch (_: Throwable) {
+            0
+        }
+        runOnMainThread { result.success(removedCount) }
+    }
+}
+
+internal fun VoiceNoteController.resolvePublicVoiceFile(voiceFileName: String): File? {
+    if (!VoiceNoteSupport.isValidVoiceFileName(voiceFileName)) return null
+    return try {
+        val dirCanon = voiceDir.canonicalFile
+        val target = File(dirCanon, voiceFileName).canonicalFile
+        if (target.parentFile == dirCanon && target.isFile && target.canRead()) {
+            target
+        } else {
+            null
+        }
+    } catch (_: Exception) {
+        null
+    }
+}
+
+internal fun VoiceNoteController.probeDurationMs(file: File): Int {
+    val retriever = MediaMetadataRetriever()
+    return try {
+        retriever.setDataSource(file.absolutePath)
+        retriever.extractMetadata(MediaMetadataRetriever.METADATA_KEY_DURATION)?.toIntOrNull() ?: 0
+    } catch (_: Exception) {
+        0
+    } finally {
+        try {
+            retriever.release()
+        } catch (_: Exception) {
+        }
+    }
+}
+
+internal fun VoiceNoteController.purgeVaultVoiceTempBestEffort() {
+    try {
+        VaultCryptoEngine.purgeVaultVoiceTemp(appContext.cacheDir)
+    } catch (_: Exception) {
+    }
+}
+
+internal fun VoiceNoteController.secureDeleteFile(file: File) {
+    try {
+        if (file.isFile) {
+            val len = file.length().coerceAtMost(VoiceNoteSupport.MAX_VOICE_FILE_BYTES.toLong())
+            if (len > 0L) {
+                val zeros = ByteArray(minOf(len, 16 * 1024L).toInt())
+                FileOutputStream(file).use { out ->
+                    var remaining = len
+                    while (remaining > 0L) {
+                        val chunk = minOf(remaining, zeros.size.toLong()).toInt()
+                        out.write(zeros, 0, chunk)
+                        remaining -= chunk.toLong()
+                    }
+                    out.flush()
+                }
+            }
+            file.delete()
+        }
+    } catch (_: Exception) {
+        try {
+            file.delete()
+        } catch (_: Exception) {
+        }
+    }
+}
+
+internal fun isPlayingSafe(mp: MediaPlayer): Boolean = try {
+    mp.isPlaying
+} catch (_: Exception) {
+    false
+}
+
+internal fun safeCurrentPosition(mp: MediaPlayer): Int = try {
+    mp.currentPosition.coerceAtLeast(0)
+} catch (_: Exception) {
+    0
+}
+
+internal fun safeDuration(mp: MediaPlayer): Int = try {
+    mp.duration.coerceAtLeast(0)
+} catch (_: Exception) {
+    0
+}

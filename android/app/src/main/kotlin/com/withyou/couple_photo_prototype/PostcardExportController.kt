@@ -35,7 +35,8 @@ internal class PostcardExportController(private val activity: MainActivity) {
         private const val MAX_SHARE_CACHE_BYTES = 100L * 1024L * 1024L
         private const val SHARE_SPACE_MARGIN_BYTES = 4L * 1024L * 1024L
         private const val MAX_MULTI_SHARE_FILES = 50
-        private val worker = ThreadPoolExecutor(1, 1, 0, TimeUnit.SECONDS, ArrayBlockingQueue(6))
+        private const val WORKER_QUEUE_CAPACITY = 32
+        private val worker = ThreadPoolExecutor(1, 1, 0, TimeUnit.SECONDS, ArrayBlockingQueue(WORKER_QUEUE_CAPACITY))
         private val mainHandler = Handler(Looper.getMainLooper())
         private val pngSignature = byteArrayOf(-119, 80, 78, 71, 13, 10, 26, 10)
     }

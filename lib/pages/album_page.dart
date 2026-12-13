@@ -13,6 +13,7 @@ import '../services/haptics_service.dart';
 import '../services/media_import_service.dart';
 import '../services/memory_interaction_store.dart';
 import '../services/photo_warmup_service.dart';
+import '../services/postcard_batch_print_renderer.dart';
 import '../services/sync/couple_library_bridge.dart';
 import '../services/sync/couple_space_store.dart';
 import '../services/sync/couple_sync_merge_engine.dart';
@@ -43,6 +44,7 @@ import '../widgets/grid_drag_select_controller.dart';
 import '../widgets/liquid_glass.dart';
 import '../widgets/optical_surface_card.dart';
 import '../widgets/photo_zoom_route.dart';
+import '../widgets/postcard_batch_print_sheet.dart';
 import '../widgets/postcard_export_sheet.dart';
 import '../widgets/silk_shader_canvas.dart';
 import '../widgets/spring_pressable.dart';
@@ -4739,6 +4741,38 @@ class _AlbumPageState extends State<AlbumPage> {
               ),
               Divider(height: 1, color: theme.dividerColor),
               ListTile(
+                key: const Key('album_selection_batch_print_tile'),
+                leading: Icon(
+                  Icons.print_outlined,
+                  color: hasSelection
+                      ? theme.accent
+                      : theme.textSecondary.withValues(alpha: 0.48),
+                ),
+                title: Text(
+                  '批量冲印卡',
+                  style: ThemeTypography.bodyStyle(
+                    color: hasSelection
+                        ? theme.textPrimary
+                        : theme.textSecondary.withValues(alpha: 0.55),
+                  ),
+                ),
+                subtitle: Text(
+                  hasSelection
+                      ? '导出所选 $count 张 4×6 实体冲印卡与声纹拍立得'
+                      : '请先选中至少 1 张照片',
+                  maxLines: 1,
+                  overflow: TextOverflow.ellipsis,
+                  style: ThemeTypography.metaStyle(
+                    fontSize: 12,
+                    color: theme.textSecondary,
+                  ),
+                ),
+                onTap: () => Navigator.of(sheetCtx).pop(
+                  hasSelection ? 'batch_print' : 'none_selected',
+                ),
+              ),
+              Divider(height: 1, color: theme.dividerColor),
+              ListTile(
                 key: const Key('album_selection_triage_tile'),
                 leading: Icon(Icons.bolt_rounded, color: theme.accent),
                 title: Text(
@@ -4826,6 +4860,8 @@ class _AlbumPageState extends State<AlbumPage> {
       );
     } else if (action == 'batch_edit') {
       await _batchEditSelectedPhotos(album, theme);
+    } else if (action == 'batch_print') {
+      await _openBatchPrintForSelected(album, theme);
     } else if (action == 'triage') {
       await _openQuickTriage(album, theme);
     } else if (action == 'vault') {
@@ -4934,6 +4970,7 @@ class _AlbumPageState extends State<AlbumPage> {
           entry: LibraryPhotoEntry(album: album, photo: selected.first),
           libraryStore: widget.libraryStore,
           interactionStore: widget.interactionStore,
+          coupleSpaceStore: widget.coupleSpaceStore,
           theme: theme,
         );
         return;
@@ -4964,6 +5001,52 @@ class _AlbumPageState extends State<AlbumPage> {
       theme: theme,
       icon: Icons.error_outline_rounded,
     );
+  }
+
+  Future<void> _openBatchPrintForSelected(
+    AlbumModel album,
+    AdaptivePhotoTheme theme,
+  ) async {
+    if (_selectedPhotoIds.isEmpty) {
+      GlassToast.show(
+        context,
+        '请先勾选至少 1 张照片',
+        theme: theme,
+        icon: Icons.info_outline_rounded,
+      );
+      return;
+    }
+    final entries = <LibraryPhotoEntry>[
+      for (final photo in album.photos)
+        if (_selectedPhotoIds.contains(photo.id))
+          LibraryPhotoEntry(album: album, photo: photo),
+    ];
+    if (entries.isEmpty) return;
+    if (entries.length > PostcardBatchPrintRenderer.maxBatchCount) {
+      GlassToast.show(
+        context,
+        '单次最多冲印 50 张，已载入前 50 张分批导出',
+        theme: theme,
+        icon: Icons.info_outline_rounded,
+      );
+    }
+    final summary = await showPostcardBatchPrintSheet(
+      context,
+      entries: entries,
+      libraryStore: widget.libraryStore,
+      interactionStore: widget.interactionStore,
+      coupleSpaceStore: widget.coupleSpaceStore,
+      theme: theme,
+    );
+    if (!mounted || summary == null) return;
+    if (!summary.cancelled &&
+        summary.succeededCount > 0 &&
+        summary.failedCount == 0) {
+      setState(() {
+        _selectedPhotoIds.clear();
+        _isSelecting = false;
+      });
+    }
   }
 
   Widget _buildSelectionBottomBar(
@@ -5169,6 +5252,60 @@ class _AlbumPageState extends State<AlbumPage> {
                         ),
                       ),
                     ),
+                  Semantics(
+                    button: true,
+                    enabled: count > 0,
+                    label: '批量冲印卡',
+                    child: Tooltip(
+                      message: '批量导出 4×6 冲印卡',
+                      child: Opacity(
+                        opacity: count > 0 ? 1.0 : 0.45,
+                        child: SpringPressable(
+                          key: const Key('album_selection_batch_print_btn'),
+                          onTap: count == 0
+                              ? null
+                              : () => unawaited(
+                                  _openBatchPrintForSelected(album, theme),
+                                ),
+                          borderRadius: 999,
+                          rippleColor: theme.accent,
+                          child: Container(
+                            padding: EdgeInsets.symmetric(
+                              horizontal: compact ? 8.5 : 10.5,
+                              vertical: 7,
+                            ),
+                            decoration: BoxDecoration(
+                              borderRadius: BorderRadius.circular(999),
+                              color: theme.cardSurfaceBg,
+                              border: Border.all(
+                                color: theme.cardBorderColor,
+                                width: theme.cardBorderWidth,
+                              ),
+                            ),
+                            child: Row(
+                              mainAxisSize: MainAxisSize.min,
+                              children: <Widget>[
+                                Icon(
+                                  Icons.print_outlined,
+                                  size: compact ? 13 : 14,
+                                  color: theme.accent,
+                                ),
+                                const SizedBox(width: 4),
+                                Text(
+                                  '批量冲印卡',
+                                  style: TextStyle(
+                                    fontSize: buttonFontSize,
+                                    fontWeight: FontWeight.w600,
+                                    color: theme.textPrimary,
+                                  ),
+                                ),
+                              ],
+                            ),
+                          ),
+                        ),
+                      ),
+                    ),
+                  ),
                   Semantics(
                     button: true,
                     label: '移入相册',

@@ -902,6 +902,51 @@ class VoiceNoteService {
     }
   }
 
+  /// 纯离线提取指定公开留声文件的归一化振幅包络（默认 36 段 `[0.12..1.0]`，含原生 2 秒超时保护）。
+  Future<List<double>?> extractVoiceWaveform(
+    String voiceFileName, {
+    int barCount = 36,
+    int timeoutMs = 2000,
+  }) async {
+    final cleanName = voiceFileName.trim();
+    if (cleanName.isEmpty ||
+        cleanName.contains('..') ||
+        cleanName.contains('/') ||
+        cleanName.contains('\\')) {
+      return null;
+    }
+    final safeBars = barCount.clamp(8, 64).toInt();
+    final safeTimeout = timeoutMs.clamp(100, 5000).toInt();
+    try {
+      final raw = await _methodChannel.invokeMethod<Object?>(
+        'extractWaveform',
+        <String, dynamic>{
+          'voiceFileName': cleanName,
+          'barCount': safeBars,
+          'timeoutMs': safeTimeout,
+        },
+      );
+      if (raw is! Map || raw['ok'] != true) return null;
+      final rawBars = raw['bars'];
+      if (rawBars is! List || rawBars.isEmpty) return null;
+      final parsed = <double>[];
+      for (final item in rawBars) {
+        if (item is num && item.isFinite) {
+          parsed.add(item.toDouble().clamp(0.12, 1.0).toDouble());
+        }
+      }
+      if (parsed.isEmpty) return null;
+      return List<double>.unmodifiable(parsed);
+    } on MissingPluginException {
+      return null;
+    } on PlatformException catch (error) {
+      _recordError('extract_waveform', error.code);
+      return null;
+    } catch (_) {
+      return null;
+    }
+  }
+
   /// 若 [voiceFileName] 不再被 [referencedFileNames] 引用，则安全删除其本地文件。
   Future<bool> deleteVoiceFileIfUnreferenced(
     String voiceFileName, {

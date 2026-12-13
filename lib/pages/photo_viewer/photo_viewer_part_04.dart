@@ -822,6 +822,7 @@ extension _PhotoViewerPart04 on _PhotoViewerPageState {
                                 libraryStore: widget.libraryStore,
                                 interactionStore:
                                     widget.interactionStore,
+                                coupleSpaceStore: coupleStore,
                                 theme: theme,
                               ),
                           onOpenExchangeHistory: history.isEmpty || coupleStore == null

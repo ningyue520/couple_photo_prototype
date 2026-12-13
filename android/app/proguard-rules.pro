@@ -50,6 +50,8 @@
 -keep class com.withyou.couple_photo_prototype.WaxEnvelopeController { *; }
 -keep class com.withyou.couple_photo_prototype.VoiceNoteController { *; }
 -keep class com.withyou.couple_photo_prototype.VoiceNoteSupport { *; }
+-keep class com.withyou.couple_photo_prototype.VoiceWaveformExtractor { *; }
+-keep,allowshrinking,allowoptimization class com.withyou.couple_photo_prototype.VoiceNoteControllerFileExtKt { *; }
 -keep class com.withyou.couple_photo_prototype.WidgetSnapshotSupport { *; }
 -keep class com.withyou.couple_photo_prototype.WithYouWidgetRenderer { *; }
 -keep class com.withyou.couple_photo_prototype.StorageMaintenanceGate { *; }

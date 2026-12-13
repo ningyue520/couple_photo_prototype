@@ -7,7 +7,6 @@ import android.content.pm.PackageManager
 import android.media.AudioAttributes
 import android.media.AudioFocusRequest
 import android.media.AudioManager
-import android.media.MediaMetadataRetriever
 import android.media.MediaPlayer
 import android.media.MediaRecorder
 import android.os.Build
@@ -39,7 +38,7 @@ import java.util.concurrent.atomic.AtomicLong
 @Keep
 class VoiceNoteController(
     private val activity: Activity,
-    private val storageGate: StorageMaintenanceGate,
+    internal val storageGate: StorageMaintenanceGate,
     private val vaultController: VaultSecurityController,
 ) {
     companion object {
@@ -53,11 +52,11 @@ class VoiceNoteController(
         private const val AMPLITUDE_POLL_INTERVAL_MS = 50L
         private const val PLAYBACK_POLL_INTERVAL_MS = 80L
         private const val MIN_FREE_SPACE_BYTES = 4L * 1024L * 1024L
-        private const val STALE_TMP_AGE_MS = 10L * 60L * 1000L
+        internal const val STALE_TMP_AGE_MS = 10L * 60L * 1000L
     }
 
-    private val appContext: Context = activity.applicationContext
-    private val voiceDir: File by lazy {
+    internal val appContext: Context = activity.applicationContext
+    internal val voiceDir: File by lazy {
         File(appContext.filesDir, VoiceNoteSupport.USER_VOICE_DIR_NAME).apply { mkdirs() }
     }
     private val audioManager: AudioManager by lazy {
@@ -65,7 +64,7 @@ class VoiceNoteController(
     }
     private val mainHandler = Handler(Looper.getMainLooper())
     private val ioSeq = AtomicInteger(1)
-    private val ioExecutor = Executors.newSingleThreadExecutor(
+    internal val ioExecutor = Executors.newSingleThreadExecutor(
         ThreadFactory { runnable ->
             Thread(runnable, "withyou-voice-${ioSeq.getAndIncrement()}").apply { isDaemon = true }
         },
@@ -88,7 +87,7 @@ class VoiceNoteController(
     private val pendingFinalizeCallbacks = ArrayList<(Map<String, Any>) -> Unit>()
     private var recordTempFile: File? = null
     @Volatile
-    private var activeRecordingTempName: String? = null
+    internal var activeRecordingTempName: String? = null
     private var recordTargetFileName: String? = null
     private var recordStartRealtimeMs: Long = 0L
     private var recordMaxDurationMs: Int = VoiceNoteSupport.MAX_DURATION_MS
@@ -269,6 +268,9 @@ class VoiceNoteController(
                     ?.mapNotNull { it as? String }
                     ?: emptyList()
                 handlePruneOrphanVoiceFiles(rawList, result)
+            }
+            "extractWaveform" -> {
+                handleExtractWaveform(call, result)
             }
             else -> result.notImplemented()
         }
@@ -1164,74 +1166,12 @@ class VoiceNoteController(
         mainHandler.postDelayed(playbackPollRunnable, PLAYBACK_POLL_INTERVAL_MS)
     }
 
-    // =========================================================================
-    // 文件删除与孤儿清理
-    // =========================================================================
+    internal fun activePublicPlaybackLogicalName(): String? =
+        if (!playbackIsVault) playbackLogicalName else null
 
-    private fun handleDeleteVoiceFile(voiceFileName: String?, result: MethodChannel.Result) {
-        val clean = voiceFileName?.trim()
-        if (!VoiceNoteSupport.isValidVoiceFileName(clean)) {
-            result.success(false)
-            return
-        }
-        val safeName = clean!!
-        if (!playbackIsVault && playbackLogicalName == safeName) {
-            stopPlaybackInternal(emitCompleted = true, reason = "deleted")
-        }
-        ioExecutor.execute {
-            val deleted = try {
-                storageGate.withSharedAccess {
-                    val target = resolvePublicVoiceFile(safeName)
-                    target != null && target.delete()
-                }
-            } catch (_: Throwable) {
-                false
-            }
-            runOnMainThread { result.success(deleted) }
-        }
-    }
-
-    private fun handlePruneOrphanVoiceFiles(
-        referencedFileNames: List<String>,
-        result: MethodChannel.Result,
-    ) {
-        val allowedRefs = referencedFileNames
-            .mapNotNull { VoiceNoteSupport.extractValidVoiceFileName(it) }
-            .toSet()
-        ioExecutor.execute {
-            val removedCount = try {
-                storageGate.withSharedAccess {
-                    val dir = voiceDir
-                    if (!dir.isDirectory) {
-                        0
-                    } else {
-                        val now = System.currentTimeMillis()
-                        val activeTmp = activeRecordingTempName
-                        val playingPublic = if (!playbackIsVault) playbackLogicalName else null
-                        var count = 0
-                        dir.listFiles()?.forEach { file ->
-                            if (!file.isFile) return@forEach
-                            val name = file.name
-                            if (name == activeTmp || name == playingPublic) return@forEach
-                            if (name.endsWith(".tmp")) {
-                                if (now - file.lastModified() > STALE_TMP_AGE_MS && file.delete()) {
-                                    count++
-                                }
-                                return@forEach
-                            }
-                            if (VoiceNoteSupport.isValidVoiceFileName(name) && name !in allowedRefs) {
-                                if (file.delete()) {
-                                    count++
-                                }
-                            }
-                        }
-                        count
-                    }
-                }
-            } catch (_: Throwable) {
-                0
-            }
-            runOnMainThread { result.success(removedCount) }
+    internal fun stopPublicPlaybackIfMatching(voiceFileName: String, reason: String) {
+        if (!playbackIsVault && playbackLogicalName == voiceFileName) {
+            stopPlaybackInternal(emitCompleted = true, reason = reason)
         }
     }
 
@@ -1325,84 +1265,6 @@ class VoiceNoteController(
         }
     }
 
-    private fun resolvePublicVoiceFile(voiceFileName: String): File? {
-        if (!VoiceNoteSupport.isValidVoiceFileName(voiceFileName)) return null
-        return try {
-            val dirCanon = voiceDir.canonicalFile
-            val target = File(dirCanon, voiceFileName).canonicalFile
-            if (target.parentFile == dirCanon && target.isFile && target.canRead()) {
-                target
-            } else {
-                null
-            }
-        } catch (_: Exception) {
-            null
-        }
-    }
-
-    private fun probeDurationMs(file: File): Int {
-        val retriever = MediaMetadataRetriever()
-        return try {
-            retriever.setDataSource(file.absolutePath)
-            retriever.extractMetadata(MediaMetadataRetriever.METADATA_KEY_DURATION)?.toIntOrNull() ?: 0
-        } catch (_: Exception) {
-            0
-        } finally {
-            try {
-                retriever.release()
-            } catch (_: Exception) {
-            }
-        }
-    }
-
-    private fun purgeVaultVoiceTempBestEffort() {
-        try {
-            VaultCryptoEngine.purgeVaultVoiceTemp(appContext.cacheDir)
-        } catch (_: Exception) {
-        }
-    }
-
-    private fun secureDeleteFile(file: File) {
-        try {
-            if (file.isFile) {
-                val len = file.length().coerceAtMost(VoiceNoteSupport.MAX_VOICE_FILE_BYTES.toLong())
-                if (len > 0L) {
-                    val zeros = ByteArray(minOf(len, 16 * 1024L).toInt())
-                    FileOutputStream(file).use { out ->
-                        var remaining = len
-                        while (remaining > 0L) {
-                            val chunk = minOf(remaining, zeros.size.toLong()).toInt()
-                            out.write(zeros, 0, chunk)
-                            remaining -= chunk.toLong()
-                        }
-                        out.flush()
-                    }
-                }
-                file.delete()
-            }
-        } catch (_: Exception) {
-            try { file.delete() } catch (_: Exception) {}
-        }
-    }
-
-    private fun isPlayingSafe(mp: MediaPlayer): Boolean = try {
-        mp.isPlaying
-    } catch (_: Exception) {
-        false
-    }
-
-    private fun safeCurrentPosition(mp: MediaPlayer): Int = try {
-        mp.currentPosition.coerceAtLeast(0)
-    } catch (_: Exception) {
-        0
-    }
-
-    private fun safeDuration(mp: MediaPlayer): Int = try {
-        mp.duration.coerceAtLeast(0)
-    } catch (_: Exception) {
-        0
-    }
-
     private fun emitEvent(payload: Map<String, Any?>) {
         runOnMainThread {
             if (!disposed) {
@@ -1414,7 +1276,7 @@ class VoiceNoteController(
         }
     }
 
-    private fun runOnMainThread(block: () -> Unit) {
+    internal fun runOnMainThread(block: () -> Unit) {
         if (Looper.myLooper() == Looper.getMainLooper()) {
             block()
         } else {
