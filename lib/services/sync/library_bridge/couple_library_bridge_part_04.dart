@@ -8,8 +8,9 @@ extension CoupleLibraryBridgePart04 on CoupleLibraryBridge {
     SyncBlobTier tier = SyncBlobTier.thumbnail,
   }) async {
     final cleanKey = blobKey.trim().toLowerCase();
-    if (cleanKey.isEmpty || CoupleLibraryBridge._isUnsafeText(cleanKey))
+    if (cleanKey.isEmpty || CoupleLibraryBridge._isUnsafeText(cleanKey)) {
       return null;
+    }
     final String safeBlobHash =
         CoupleLibraryBridge._nativeSafeSyncBlobKeyRegex.hasMatch(cleanKey)
         ? cleanKey
@@ -741,8 +742,9 @@ extension CoupleLibraryBridgePart04 on CoupleLibraryBridge {
   ({String albumId, SpaceIsolationLayer layer, bool isDeliverable})?
   _resolveLocalPhotoLayer(String photoId) {
     final cleanId = photoId.trim();
-    if (cleanId.isEmpty || CoupleLibraryBridge._isUnsafeText(cleanId))
+    if (cleanId.isEmpty || CoupleLibraryBridge._isUnsafeText(cleanId)) {
       return null;
+    }
     final canonical = coupleSpaceStore.mergeEngine.resolveCanonicalPhotoId(
       cleanId,
     );
@@ -786,8 +788,10 @@ extension CoupleLibraryBridgePart04 on CoupleLibraryBridge {
   bool canSyncPhotoToPartner({required String photoId, String? albumId}) {
     if (!isSyncActive) return false;
     final cleanPhotoId = photoId.trim();
-    if (cleanPhotoId.isEmpty || CoupleLibraryBridge._isUnsafeText(cleanPhotoId))
+    if (cleanPhotoId.isEmpty ||
+        CoupleLibraryBridge._isUnsafeText(cleanPhotoId)) {
       return false;
+    }
     final cleanAlbumId = albumId?.trim() ?? '';
     if (cleanAlbumId.isNotEmpty) {
       if (CoupleLibraryBridge._isUnsafeText(cleanAlbumId)) return false;

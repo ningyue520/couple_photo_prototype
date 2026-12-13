@@ -167,8 +167,9 @@ extension CoupleLibraryBridgePart05 on CoupleLibraryBridge {
     final store = ritualsStore;
     if (_disposed ||
         store == null ||
-        CoupleLibraryBridge._isUnsafeText(capsuleId))
+        CoupleLibraryBridge._isUnsafeText(capsuleId)) {
       return null;
+    }
     final target = store.timeCapsuleById(capsuleId);
     if (target == null) return null;
     if (target.isOpened) return target;
@@ -498,8 +499,9 @@ extension CoupleLibraryBridgePart05 on CoupleLibraryBridge {
         (event.payload['targetAlbumId'] as String?)?.trim() ??
         event.albumId.trim();
     if (targetAlbumId.isEmpty ||
-        CoupleLibraryBridge._isUnsafeText(targetAlbumId))
+        CoupleLibraryBridge._isUnsafeText(targetAlbumId)) {
       return;
+    }
     final targetLayer = layerForAlbum(targetAlbumId);
     if (targetLayer == SpaceIsolationLayer.personal) {
       _skippedPrivateMutationCount += 1;
@@ -764,8 +766,9 @@ extension CoupleLibraryBridgePart05 on CoupleLibraryBridge {
 
   void _handleLocalPhotoMetaUpdated(LocalLibraryMutationEvent event) {
     if (CoupleLibraryBridge._isUnsafeText(event.albumId) ||
-        event.photoIds.isEmpty)
+        event.photoIds.isEmpty) {
       return;
+    }
     if (layerForAlbum(event.albumId) == SpaceIsolationLayer.personal) {
       _skippedPrivateMutationCount += 1;
       return;
@@ -909,8 +912,9 @@ extension CoupleLibraryBridgePart05 on CoupleLibraryBridge {
 
   void _handleLocalPhotosTrashed(LocalLibraryMutationEvent event) {
     if (CoupleLibraryBridge._isUnsafeText(event.albumId) ||
-        event.photoIds.isEmpty)
+        event.photoIds.isEmpty) {
       return;
+    }
     final curSpaceId = coupleSpaceStore.space.spaceId.trim();
     if (curSpaceId.isNotEmpty) {
       for (final pid in event.photoIds) {
@@ -942,8 +946,9 @@ extension CoupleLibraryBridgePart05 on CoupleLibraryBridge {
 
   void _handleLocalTrashRestored(LocalLibraryMutationEvent event) {
     if (CoupleLibraryBridge._isUnsafeText(event.albumId) ||
-        event.photoIds.isEmpty)
+        event.photoIds.isEmpty) {
       return;
+    }
     if (layerForAlbum(event.albumId) == SpaceIsolationLayer.personal) {
       _skippedPrivateMutationCount += 1;
       return;

@@ -5,7 +5,6 @@ import 'dart:math' as math;
 import 'package:couple_photo_prototype/models/couple_space_model.dart';
 import 'package:couple_photo_prototype/pages/couple_co_manage_center_page.dart';
 import 'package:couple_photo_prototype/pages/couple_sync_center_page.dart';
-import 'package:couple_photo_prototype/pages/home_shell_page.dart';
 import 'package:couple_photo_prototype/services/sync/couple_space_store.dart';
 import 'package:couple_photo_prototype/services/sync/couple_sync_protocol.dart';
 import 'package:couple_photo_prototype/services/sync/lan_realtime_transport.dart';

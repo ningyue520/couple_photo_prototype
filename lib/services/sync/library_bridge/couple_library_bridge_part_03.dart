@@ -425,8 +425,9 @@ extension CoupleLibraryBridgePart03 on CoupleLibraryBridge {
     if (!LanAddressGuard.isValidBlobHash(cleanFailed)) return false;
 
     final canonicalId = _canonicalPhotoIdForMedia(photoId);
-    if (canonicalId.isEmpty || CoupleLibraryBridge._isUnsafeText(canonicalId))
+    if (canonicalId.isEmpty || CoupleLibraryBridge._isUnsafeText(canonicalId)) {
       return false;
+    }
     final record = coupleSpaceStore.mergeEngine.photos[canonicalId];
 
     String resolvedAlbumId = albumId?.trim() ?? '';

@@ -156,18 +156,31 @@ extension CoupleSpaceStorePart02 on CoupleSpaceStore {
     return true;
   }
 
-  Map<String, dynamic> _lanMeta(Map meta) => Map.unmodifiable({
-    for (final key in const [
-      'lanHost',
-      'lanPort',
-      'lanCandidateHosts',
-      'partnerMemberId',
-      'transportPreferenceSource',
-    ])
-      if (meta.containsKey(key)) key: meta[key],
-    if (meta.containsKey('preferredTransportKind'))
-      'preferredTransportKind': 'lan',
-  });
+  Map<String, dynamic> _lanMeta(Map<Object?, Object?> meta) {
+    // Early LAN snapshots used host/port. Validate both spellings before reconnect.
+    final host = meta['lanHost'] ?? meta['host'];
+    final port = meta['lanPort'] ?? meta['port'];
+    final candidates = CoupleSpaceStore._extractSavedLanCandidateHosts({
+      'lanCandidateHosts': meta['lanCandidateHosts'],
+    });
+    return Map.unmodifiable({
+      if (host is String && LanAddressGuard.isAllowedLanAddress(host.trim())) ...{
+        'lanHost': host.trim(),
+        if (meta.containsKey('host')) 'host': host.trim(),
+      },
+      if (port is int && port >= 1024 && port <= 65535) ...{
+        'lanPort': port,
+        if (meta.containsKey('port')) 'port': port,
+      },
+      if (candidates.isNotEmpty) 'lanCandidateHosts': candidates,
+      if (meta['kind'] == 'lan') 'kind': 'lan',
+      if (meta['partnerMemberId'] is String) 'partnerMemberId': meta['partnerMemberId'],
+      if (meta['transportPreferenceSource'] == 'explicit_user')
+        'transportPreferenceSource': 'explicit_user',
+      if (meta.containsKey('preferredTransportKind')) 'preferredTransportKind': 'lan',
+    });
+  }
+
   void rememberTransportMeta(Map<String, dynamic> meta) {
     _savedTransportMeta = _lanMeta(meta);
     _schedulePersist();

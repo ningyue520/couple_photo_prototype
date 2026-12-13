@@ -58,8 +58,9 @@ extension CoupleLibraryBridgePart01 on CoupleLibraryBridge {
       _albumLayers.clear();
       for (final entry in rawLayers.entries) {
         final albumId = entry.key.toString().trim();
-        if (albumId.isEmpty || CoupleLibraryBridge._isUnsafeText(albumId))
+        if (albumId.isEmpty || CoupleLibraryBridge._isUnsafeText(albumId)) {
           continue;
+        }
         _albumLayers[albumId] = SpaceIsolationLayer.fromStorage(
           entry.value?.toString(),
         );

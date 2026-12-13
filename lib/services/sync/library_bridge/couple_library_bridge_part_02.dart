@@ -527,8 +527,9 @@ extension CoupleLibraryBridgePart02 on CoupleLibraryBridge {
         _isCurrentSpace(sourceSpaceId) &&
         identical(sourceTransport, coupleSpaceStore.activeTransport);
     final rawHash = blobHash.trim();
-    if (rawHash.isEmpty || CoupleLibraryBridge._isUnsafeText(rawHash))
+    if (rawHash.isEmpty || CoupleLibraryBridge._isUnsafeText(rawHash)) {
       return null;
+    }
 
     if (tier == SyncBlobTier.voiceNote) {
       final voiceFileName = _findSharedVoiceFileNameForPeer(rawHash);
@@ -705,8 +706,9 @@ extension CoupleLibraryBridgePart02 on CoupleLibraryBridge {
     );
     if (state == null || !state.isUploaded) return false;
     final repositoryId = coupleSpaceStore.activeSyncRepositoryId;
-    if (repositoryId != null && state.repositoryId != repositoryId)
+    if (repositoryId != null && state.repositoryId != repositoryId) {
       return false;
+    }
     if (repositoryId == null &&
         (transportKind == null || state.repositoryId.isEmpty)) {
       return false;

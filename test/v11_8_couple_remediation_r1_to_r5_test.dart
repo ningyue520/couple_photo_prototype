@@ -389,12 +389,13 @@ class _ScriptedPullTransport implements CoupleSyncTransport {
     required SyncBlobTier tier,
     required Uint8List encryptedBytes,
   }) async {
-    if (reject?.call(tier) == true)
+    if (reject?.call(tier) == true) {
       return SyncBlobTransferResult.failure(
         blobHash: blobHash,
         tier: tier,
         errorCode: 'timeout',
       );
+    }
     return SyncBlobTransferResult(
       ok: true,
       blobHash: blobHash,

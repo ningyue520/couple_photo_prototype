@@ -104,8 +104,9 @@ extension CoupleLibraryBridgePart06 on CoupleLibraryBridge {
           final canonicalId = coupleSpaceStore.mergeEngine
               .resolveCanonicalPhotoId(rawId);
           if (canonicalId.isEmpty ||
-              CoupleLibraryBridge._isUnsafeText(canonicalId))
+              CoupleLibraryBridge._isUnsafeText(canonicalId)) {
             continue;
+          }
           final record = coupleSpaceStore.mergeEngine.photos[canonicalId];
           if (record != null && record.layer != SpaceIsolationLayer.shared) {
             continue;
@@ -580,8 +581,9 @@ extension CoupleLibraryBridgePart06 on CoupleLibraryBridge {
     final store = interactionStore;
     if (store == null) return false;
     final entryId = entry.entryId.trim();
-    if (entryId.isEmpty || CoupleLibraryBridge._isUnsafeText(entryId))
+    if (entryId.isEmpty || CoupleLibraryBridge._isUnsafeText(entryId)) {
       return false;
+    }
 
     final diaryLayer = coupleSpaceStore.mergeEngine.diaryLayerById(entryId);
     if (diaryLayer != null && diaryLayer != SpaceIsolationLayer.shared) {
