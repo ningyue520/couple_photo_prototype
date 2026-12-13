@@ -1546,6 +1546,9 @@ class SyncPhotoRecord {
     this.thumbBlobHash = '',
     this.originalBlobHash = '',
     this.fileSizeBytes = 0,
+    this.isMotionPhoto = false,
+    this.motionBlobHash = '',
+    this.motionDurationMs = 0,
     this.likedByMemberIds = const <String>{},
     this.hiddenByMemberIds = const <String>{},
     this.aliasPhotoIds = const <String>{},
@@ -1568,6 +1571,9 @@ class SyncPhotoRecord {
   final String thumbBlobHash;
   final String originalBlobHash;
   final int fileSizeBytes;
+  final bool isMotionPhoto;
+  final String motionBlobHash;
+  final int motionDurationMs;
   final Set<String> likedByMemberIds;
   final Set<String> hiddenByMemberIds;
   final Set<String> aliasPhotoIds;
@@ -1623,6 +1629,9 @@ class SyncPhotoRecord {
     String? thumbBlobHash,
     String? originalBlobHash,
     int? fileSizeBytes,
+    bool? isMotionPhoto,
+    String? motionBlobHash,
+    int? motionDurationMs,
     Set<String>? likedByMemberIds,
     Set<String>? hiddenByMemberIds,
     Set<String>? aliasPhotoIds,
@@ -1645,6 +1654,9 @@ class SyncPhotoRecord {
       thumbBlobHash: thumbBlobHash ?? this.thumbBlobHash,
       originalBlobHash: originalBlobHash ?? this.originalBlobHash,
       fileSizeBytes: fileSizeBytes ?? this.fileSizeBytes,
+      isMotionPhoto: isMotionPhoto ?? this.isMotionPhoto,
+      motionBlobHash: motionBlobHash ?? this.motionBlobHash,
+      motionDurationMs: motionDurationMs ?? this.motionDurationMs,
       likedByMemberIds: likedByMemberIds == null
           ? this.likedByMemberIds
           : Set<String>.unmodifiable(likedByMemberIds),
@@ -1679,12 +1691,22 @@ class SyncPhotoRecord {
       'thumbBlobHash': thumbBlobHash,
       'originalBlobHash': originalBlobHash,
       'fileSizeBytes': fileSizeBytes,
+      ...motionPayload,
       'likedByMemberIds': sortedLikes,
       'hiddenByMemberIds': sortedHidden,
       'aliasPhotoIds': sortedAliases,
       'isTrashed': isTrashed,
     };
   }
+
+  Map<String, Object> get motionPayload => {
+    if (isMotionPhoto) 'isMotionPhoto': true,
+    if (motionBlobHash.isNotEmpty) 'motionBlobHash': motionBlobHash,
+    if (motionDurationMs > 0) 'motionDurationMs': motionDurationMs,
+  };
+
+  static String validMotionHash(Object? value) =>
+      value is String && RegExp(r'^[a-f0-9]{64}$').hasMatch(value) ? value : '';
 
   factory SyncPhotoRecord.fromJson(Map<String, dynamic> json) {
     return SyncPhotoRecord(
@@ -1706,6 +1728,9 @@ class SyncPhotoRecord {
       thumbBlobHash: (json['thumbBlobHash'] as String?)?.trim() ?? '',
       originalBlobHash: (json['originalBlobHash'] as String?)?.trim() ?? '',
       fileSizeBytes: _parseInt(json['fileSizeBytes']),
+      isMotionPhoto: json['isMotionPhoto'] == true,
+      motionBlobHash: validMotionHash(json['motionBlobHash']),
+      motionDurationMs: _parseInt(json['motionDurationMs']),
       likedByMemberIds: _parseStringSet(json['likedByMemberIds']),
       hiddenByMemberIds: _parseStringSet(json['hiddenByMemberIds']),
       aliasPhotoIds: _parseStringSet(json['aliasPhotoIds']),

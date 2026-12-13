@@ -1,7 +1,7 @@
 param(
     [string]$Apk = "$PSScriptRoot\..\build\app\outputs\apk\qaRelease\app-arm64-v8a-qaRelease.apk",
     [string]$BuildTools = 'D:\Android\Sdk\build-tools\36.0.0',
-    [int]$BuildNumber = 3210,
+    [int]$BuildNumber = 3211,
     [string]$Version = '12.1.0',
     [switch]$ManifestsOnly
 )

@@ -10,6 +10,9 @@ $channelSource = Join-Path $kotlinDir 'CoupleSyncChannelController.kt'
 $lanSource = Join-Path $kotlinDir 'LanSyncServerController.kt'
 $splitSyncSources = @(
     (Join-Path $kotlinDir 'CoupleSyncChannelSpec.kt'),
+    (Join-Path $kotlinDir 'MotionPhotoParser.kt'),
+    (Join-Path $kotlinDir 'CoupleSyncChannelMotionExt.kt'),
+    (Join-Path $PSScriptRoot 'StubSyncMedia.kt'),
     (Join-Path $kotlinDir 'SyncStagingPool.kt'),
     (Join-Path $kotlinDir 'CoupleSyncChannelCryptoExt.kt'),
     (Join-Path $kotlinDir 'CoupleSyncChannelSecurityExt.kt'),

@@ -2986,6 +2986,29 @@ class AlbumLibraryStore extends ChangeNotifier {
     notifyListeners();
   }
 
+  bool attachSyncedMotion(String albumId, String id, String hash, Map<Object?,Object?> meta) {
+    if (_disposed || _storageFrozen) return false;
+    final i = _albums.indexWhere((a) => a.albumId == albumId);
+    if (i < 0) return false;
+    final album = _albums[i];
+    final j = album.photos.indexWhere((p) => p.id == id &&
+        p.sha256 == hash && p.assetPath == 'sync://blob/$hash');
+    if (j < 0) return false;
+    final photos = [...album.photos];
+    final path = meta['motionVideoPath'];
+    if (path is! String || !path.endsWith('/motion/$hash.motion.mp4') ||
+        photos[j].motionVideoPath == path) { return false; }
+    photos[j] = photos[j].copyWith(mediaType:'motion_photo',motionVideoPath:path,
+      motionDurationMs:meta['motionDurationMs'] as int?, hasMotionAudio:meta['hasMotionAudio'] as bool?,
+      motionWidth:meta['motionWidth'] as int?,motionHeight:meta['motionHeight'] as int?,
+      motionRotation:meta['motionRotation'] as int?);
+    _albums[i] = album.copyWith(photos:List.unmodifiable(photos));
+    _invalidateQueryCaches();
+    _scheduleWrite();
+    notifyListeners();
+    return true;
+  }
+
   /// 为缺少或非规范 `sha256` 的本地照片静默回写补算出的 64-hex 摘要（不触发外发回调，防循环）。
   bool backfillPhotoSha256({
     required String albumId,

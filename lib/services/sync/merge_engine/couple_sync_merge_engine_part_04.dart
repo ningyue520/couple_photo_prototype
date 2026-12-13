@@ -772,6 +772,10 @@ extension CoupleSyncMergeEnginePart04 on CoupleSyncMergeEngine {
     final incomingTaken = (op.payload['takenAtMs'] as num?)?.toInt() ?? 0;
     final incomingCreated = (op.payload['createdAtMs'] as num?)?.toInt() ??
         op.hlc.physicalMs;
+    final live = op.payload['isMotionPhoto'] == true;
+    final track = SyncPhotoRecord.validMotionHash(op.payload['motionBlobHash']);
+    final duration = op.payload['motionDurationMs'];
+    final liveMs = duration is int && duration > 0 ? duration : 0;
     final incomingSize = (op.payload['fileSizeBytes'] as num?)?.toInt() ?? 0;
     final incomingThumb = (op.payload['thumbBlobHash'] as String?)?.trim() ?? '';
     final incomingOrig =
@@ -841,6 +845,9 @@ extension CoupleSyncMergeEnginePart04 on CoupleSyncMergeEngine {
             layer: op.layer,
             thumbBlobHash: mergedThumb.hash,
             originalBlobHash: mergedOrig.hash,
+            isMotionPhoto: live,
+            motionBlobHash: track,
+            motionDurationMs: liveMs,
             fileSizeBytes: incomingSize,
             aliasPhotoIds: mergedAliases,
           )
@@ -852,6 +859,9 @@ extension CoupleSyncMergeEnginePart04 on CoupleSyncMergeEngine {
             layer: CoupleSyncMergeEngine._mergeLayer(existing.layer, op.layer),
             thumbBlobHash: mergedThumb.hash,
             originalBlobHash: mergedOrig.hash,
+            isMotionPhoto: existing.isMotionPhoto || live,
+            motionBlobHash: CoupleSyncMergeEngine._minNonEmptyString(existing.motionBlobHash, track),
+            motionDurationMs: existing.motionDurationMs > liveMs ? existing.motionDurationMs : liveMs,
             fileSizeBytes: incomingSize > existing.fileSizeBytes
                 ? incomingSize
                 : existing.fileSizeBytes,

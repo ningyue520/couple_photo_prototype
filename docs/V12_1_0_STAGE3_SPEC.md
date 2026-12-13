@@ -1,0 +1,7 @@
+# Stage 3 contract
+
+Build 12.1.0+3211, QA arm64 5211 only. Preserve the Stage 2 LAN and privacy boundaries. Run G1–G6, compare the existing QA certificate, verify the desktop copy, and record hardware gaps.
+
+1. C-07 adds optional isMotionPhoto, motionBlobHash and motionDurationMs to photo upserts and snapshots. A receiver first probes its own cached original. Only a new peer requests an independent motion tier by content digest. Serve only active shared public sources, revalidate after asynchronous work, use authenticated WYSF and the existing resumable LAN channel. Limit plaintext to 32 MiB and validate ftyp, digest, playable metadata and canonical paths. Ignore failures without changing the original. Reindex a successful attachment and migrate it as a portable companion. Test the existing OEM parser matrix, invalid headers, path isolation and boundary sizes.
+2. C-06 splits the existing postcard back below 1400 lines. Derive delivery history from current diary and visible shared photos, without copied image state. Use the existing viewer and delivery actions. Test removal, hiding and vault exclusion.
+3. C-09 uses only the authenticated co-view envelope, leader role, active photo, replay and age checks. Carry optional flip_state and voice_cue, resolve voice identity locally, never accept a remote path. Keep per-session local mute, route flips through the existing sensor lifecycle, and test flip/return/dispose. New split files stay below 1500 lines.

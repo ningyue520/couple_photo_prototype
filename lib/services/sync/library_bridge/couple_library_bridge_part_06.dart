@@ -423,6 +423,14 @@ extension CoupleLibraryBridgePart06 on CoupleLibraryBridge {
     }
 
     final syncPhoto = PhotoItem(
+      mediaType: existingLocal?.mediaType,
+      motionVideoPath: existingLocal?.motionVideoPath,
+      motionDurationMs: existingLocal?.motionDurationMs,
+      hasMotionAudio: existingLocal?.hasMotionAudio,
+      motionWidth: existingLocal?.motionWidth,
+      motionHeight: existingLocal?.motionHeight,
+      motionRotation: existingLocal?.motionRotation,
+
       id: record.photoId,
       assetPath: resolvedAssetPath,
       timeLabel: resolvedTimeLabel,
@@ -542,6 +550,7 @@ extension CoupleLibraryBridgePart06 on CoupleLibraryBridge {
     if (resolvedAssetPath.startsWith(PhotoImageProviders.syncBlobScheme) &&
         blobKey.isNotEmpty) {
       unawaited(ensureSyncedPhotoBlobLocal(blobKey: blobKey));
+      unawaited(_hydrateMotion(record));
     }
   }
 

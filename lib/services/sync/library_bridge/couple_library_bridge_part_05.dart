@@ -531,9 +531,12 @@ extension CoupleLibraryBridgePart05 on CoupleLibraryBridge {
           return;
         }
         _outboundMutationCount += 1;
+        final motion = await _motionDescriptor(photo, targetAlbumId);
+        if (!_isCurrentSpace(spaceId) || layerForAlbum(targetAlbumId) != targetLayer) return;
         await coupleSpaceStore.addPhoto(
           photoId: photo.id,
           albumId: targetAlbumId,
+          motion: motion,
           sha256: effectiveSha,
           caption: photo.caption,
           location: photo.location,
@@ -622,9 +625,12 @@ extension CoupleLibraryBridgePart05 on CoupleLibraryBridge {
           return;
         }
         _outboundMutationCount += 1;
+        final motion = await _motionDescriptor(photo, album.albumId);
+        if (!_isCurrentSpace(spaceId) || layerForAlbum(album.albumId) != layer) return;
         await coupleSpaceStore.addPhoto(
           photoId: photo.id,
           albumId: album.albumId,
+          motion: motion,
           sha256: effectiveSha,
           caption: photo.caption,
           location: photo.location,
@@ -723,9 +729,12 @@ extension CoupleLibraryBridgePart05 on CoupleLibraryBridge {
           return;
         }
         _outboundMutationCount += 1;
+        final motion = await _motionDescriptor(photo, event.albumId);
+        if (!_isCurrentSpace(spaceId) || layerForAlbum(event.albumId) != layer) return;
         await coupleSpaceStore.addPhoto(
           photoId: photo.id,
           albumId: event.albumId,
+          motion: motion,
           sha256: effectiveSha,
           caption: photo.caption,
           location: photo.location,

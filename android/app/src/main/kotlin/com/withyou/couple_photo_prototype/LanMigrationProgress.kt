@@ -40,7 +40,7 @@ internal fun BackupArchiveEngine.preflightLanMigration(
         "vault" to secretFiles.count { it.name.endsWith(".wyvm") && !it.name.endsWith(".motion.wyvm") && !it.name.endsWith(".voice.wyvm") },
         "totalBytes" to ((media + music + voice + secretFiles).sumOf { it.length() } + state.sumOf { it.size.toLong() }),
         "missing" to missing.toList(),
-        "available" to originals.values.map { it.nameWithoutExtension },
+        "available" to originals.values.filter { it.name.endsWith(".bin") }.map { it.nameWithoutExtension },
     )
 }
 

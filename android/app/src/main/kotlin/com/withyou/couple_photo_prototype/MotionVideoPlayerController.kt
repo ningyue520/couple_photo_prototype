@@ -457,6 +457,10 @@ internal class MotionVideoPlayerController(
         return try {
             val target = File(rawPath).canonicalFile
             val allowedDir = photosDir.canonicalFile
+            val root = File(allowedDir.parentFile, "sync_blobs")
+            val relative = target.relativeToOrNull(root)?.invariantSeparatorsPath.orEmpty()
+            if (Regex("[a-f0-9]{64}/motion/[a-f0-9]{64}[.]motion[.]mp4").matches(relative) &&
+                target.path == rawPath && target.isFile && target.canRead()) return target
             if (target.parentFile == allowedDir && target.isFile && target.canRead()) {
                 target
             } else {

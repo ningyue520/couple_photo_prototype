@@ -2076,6 +2076,7 @@ enum SyncTransportConnectionState {
 enum SyncBlobTier {
   thumbnail('thumbnail'),
   original('original'),
+  motion('motion'),
   voiceNote('voice_note');
 
   const SyncBlobTier(this.storageValue);
@@ -2084,12 +2085,13 @@ enum SyncBlobTier {
   String get nativeWireTier => switch (this) {
     SyncBlobTier.thumbnail => 'thumb',
     SyncBlobTier.original => 'original',
+    SyncBlobTier.motion => 'motion',
     SyncBlobTier.voiceNote => 'voice',
   };
 
   TrafficCategory get trafficCategory => switch (this) {
     SyncBlobTier.thumbnail => TrafficCategory.thumbnail,
-    SyncBlobTier.original => TrafficCategory.originalBlob,
+    SyncBlobTier.original || SyncBlobTier.motion => TrafficCategory.originalBlob,
     SyncBlobTier.voiceNote => TrafficCategory.voiceNote,
   };
 
@@ -2098,6 +2100,7 @@ enum SyncBlobTier {
     return switch (cleaned) {
       'thumb' || 'thumbnail' => SyncBlobTier.thumbnail,
       'original' => SyncBlobTier.original,
+      'motion' || 'motion_video' => SyncBlobTier.motion,
       'voice' || 'voice_note' => SyncBlobTier.voiceNote,
       _ => SyncBlobTier.thumbnail,
     };

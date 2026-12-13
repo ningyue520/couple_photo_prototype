@@ -1119,6 +1119,15 @@ object BackupArchiveTest {
         assertTrue("M4 migration converts a cached shared original to a portable local photo path",
             originals["m4_$syncHash.photo"] == cachedOriginal.canonicalFile &&
                 rewritten?.toString(StandardCharsets.UTF_8)?.contains("user_photos/m4_$syncHash.photo") == true)
+        val motionDir = File(rootDir,"sync_blobs/${"cd".repeat(32)}/motion").apply { mkdirs() }
+        val sharedTrack = File(motionDir, "$syncHash.motion.mp4").apply { writeBytes(motionMp4.readBytes()) }
+        val liveState = JSONObject(sourceState)
+        liveState.optJSONArray("albums")!!.optJSONObject(0)!!.optJSONArray("photos")!!.optJSONObject(0)!!
+            .put("motionVideoPath", sharedTrack.canonicalPath)
+        val liveBytes = BackupArchiveEngine.materializeMigrationPaths(liveState.toString().toByteArray(), rootDir, originals)
+        assertTrue("Shared motion track migrates with its original",
+            originals["m4_$syncHash.motion.mp4"] == sharedTrack.canonicalFile &&
+                liveBytes!!.toString(StandardCharsets.UTF_8).contains("m4_$syncHash.motion.mp4"))
         cachedOriginal.delete()
         val missingOriginal = runCatching {
             BackupArchiveEngine.materializeMigrationPaths(sourceState.toByteArray(), rootDir, linkedMapOf())

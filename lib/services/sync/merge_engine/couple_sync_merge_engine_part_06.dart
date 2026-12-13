@@ -241,7 +241,10 @@ extension CoupleSyncMergeEnginePart06 on CoupleSyncMergeEngine {
           layer: CoupleSyncMergeEngine._mergeLayer(existingNew.layer, oldPhoto.layer),
           thumbBlobHash: mergedThumb.hash,
           originalBlobHash: mergedOrig.hash,
-          fileSizeBytes: oldPhoto.fileSizeBytes > existingNew.fileSizeBytes
+          isMotionPhoto: existingNew.isMotionPhoto || oldPhoto.isMotionPhoto,
+            motionBlobHash: CoupleSyncMergeEngine._minNonEmptyString(existingNew.motionBlobHash, oldPhoto.motionBlobHash),
+            motionDurationMs: existingNew.motionDurationMs > oldPhoto.motionDurationMs ? existingNew.motionDurationMs : oldPhoto.motionDurationMs,
+            fileSizeBytes: oldPhoto.fileSizeBytes > existingNew.fileSizeBytes
               ? oldPhoto.fileSizeBytes
               : existingNew.fileSizeBytes,
           aliasPhotoIds: mergedAliases,

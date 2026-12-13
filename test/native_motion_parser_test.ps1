@@ -316,6 +316,11 @@ object MotionParserTest {
                 "got=$candidates",
             )
             val meta = MotionPhotoParser.inspectAndExtract(photoFile)
+            val sandbox = File(dir, "sync_blobs/${"ab".repeat(32)}/motion").apply { mkdirs() }
+            val target = File(sandbox, "shared.motion.mp4")
+            val extracted = MotionPhotoParser.inspectAndExtract(photoFile, target, File(sandbox, "part.tmp"))
+            assertTrue("C07 shared embedded MP4 intact with audio", extracted.hasMotionAudio == true &&
+                target.readBytes().contentEquals(mp4) && photoFile.readBytes().contentEquals(photoBytes), "shared")
             val companion = MotionPhotoParser.companionVideoFile(photoFile)
             val tempPart = MotionPhotoParser.companionTempFile(photoFile)
             assertTrue(

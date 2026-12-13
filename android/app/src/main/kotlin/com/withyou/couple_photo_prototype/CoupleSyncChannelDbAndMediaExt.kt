@@ -486,6 +486,7 @@ internal fun CoupleSyncChannelController.handleClearCoupleSpaceSnapshot(): Map<S
 internal fun CoupleSyncChannelController.resolveSafeSyncBlobFile(rawBlobHash: String?, rawTier: String?): Pair<String, File> {
     val tier = CoupleSyncChannelSpec.normalizeSyncBlobTierOrNull(rawTier)
         ?: throw SecurityException("Disallowed sync blob tier rejected")
+    require(tier != "motion") { "Use the space-scoped motion channel" }
     val safeHash = CoupleSyncChannelSpec.sanitizeSyncBlobHashOrNull(rawBlobHash)
         ?: throw SecurityException("Unsafe or vault sync blobHash rejected")
     val rootDir = File(appContext.filesDir, CoupleSyncChannelSpec.SYNC_BLOBS_DIR_NAME)
@@ -668,8 +669,9 @@ internal fun CoupleSyncChannelController.evictSyncBlobsIfOverBudget(excludeCanon
                 runCatching { f.delete() }
                 return@forEach
             }
-            if (f.name.endsWith(".bin")) {
+            if (f.name.endsWith(".bin") || (f.parentFile?.name == "motion" && f.name.endsWith(".motion.mp4"))) {
                 if (f.parentFile?.name == "original" && f.name in migrationOriginals) return@forEach
+                if (f.parentFile?.name == "motion" && f.name.removeSuffix(".motion.mp4") + ".bin" in migrationOriginals) return@forEach
                 files.add(f)
                 totalBytes += f.length().coerceAtLeast(0L)
             }
@@ -694,6 +696,7 @@ internal fun CoupleSyncChannelController.handleBuildSyncMediaBytes(call: MethodC
     val rawTier = call.argument<String>("tier")
     val tier = CoupleSyncChannelSpec.normalizeSyncBlobTierOrNull(rawTier)
         ?: throw SecurityException("Disallowed sync media tier rejected")
+    require(tier != "motion")
     val maxEdge = (call.argument<Number>("maxEdge")?.toInt()
         ?: CoupleSyncChannelSpec.DEFAULT_SYNC_THUMB_MAX_EDGE).coerceIn(64, 2048)
     val quality = (call.argument<Number>("quality")?.toInt()
@@ -764,6 +767,7 @@ internal fun CoupleSyncChannelController.handleReadAndEncryptSyncBlob(call: Meth
         ?: throw IllegalArgumentException("Missing blobHash")
     val normalizedTier = CoupleSyncChannelSpec.normalizeSyncBlobTierOrNull(call.argument<String>("tier"))
         ?: throw SecurityException("Disallowed sync media tier rejected")
+    require(normalizedTier != "motion") { "Use the space-scoped motion channel" }
     val canonicalBlobSha = CoupleCryptoEngine.deriveLogicalBlobSha256(rawBlobHash)
     val key = resolveChunkAesKey32(call)
 

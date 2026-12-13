@@ -1246,6 +1246,8 @@ class LanRealtimeTransport
   final int maxSingleFrameBlobBytes;
   final int blobChunkRawBytes;
   final int maxChunkedBlobBytes;
+  int _cipherLimit(SyncBlobTier tier) => maxChunkedBlobBytes +
+      (tier == SyncBlobTier.motion ? 1024 * 1024 : 0);
   final Duration blobChunkPacingDelay;
   final int blobChunkPacingIntervalParts;
   final Duration candidateRaceStaggerDelay;
@@ -3470,7 +3472,7 @@ class LanRealtimeTransport
         tier: tier,
       );
     }
-    if (tier == SyncBlobTier.original &&
+    if ((tier == SyncBlobTier.original || tier == SyncBlobTier.motion) &&
         !policy.shouldAutoTransferOriginal(onWifi: onWifi)) {
       return SyncBlobTransferResult.skipped(
         blobHash: normalizedHash,
@@ -3496,7 +3498,7 @@ class LanRealtimeTransport
         bytesTransferred: 0,
       );
     }
-    if (encryptedBytes.length > maxChunkedBlobBytes) {
+    if (encryptedBytes.length > _cipherLimit(tier)) {
       return SyncBlobTransferResult.failure(
         blobHash: normalizedHash,
         tier: tier,
@@ -3960,7 +3962,7 @@ class LanRealtimeTransport
     final payload = frame['chunkB64'];
     final chars = payload is String ? payload.length : 0;
     if (_pendingStageFrames >= 256 || _pendingStageChars + chars > 48 * 1024 * 1024 ||
-        _asInt(frame['totalBytes']) > maxChunkedBlobBytes) {
+        _asInt(frame['totalBytes']) > _cipherLimit(SyncBlobTier.fromStorage(_lanTrimmedString(frame['tier'])))) {
       return;
     }
     _pendingStageChars += chars;
@@ -5435,7 +5437,7 @@ class LanRealtimeTransport
         partIndex < 0 ||
         partIndex >= totalParts ||
         totalBytes < 28 ||
-        totalBytes > maxChunkedBlobBytes) {
+        totalBytes > _cipherLimit(tier)) {
       return;
     }
     final chunkB64 = _lanTrimmedString(decoded['chunkB64']);
@@ -5543,7 +5545,7 @@ class LanRealtimeTransport
           totalParts <= 0 ||
           totalParts > _maxBlobChunkParts ||
           totalBytes < 28 ||
-          totalBytes > maxChunkedBlobBytes) {
+          totalBytes > _cipherLimit(tier)) {
         return;
       }
       while (_inboundBlobChunks.length >= _maxConcurrentBlobChunkAssemblies) {
@@ -5632,19 +5634,20 @@ class LanRealtimeTransport
     Uint8List? encrypted;
     if (resolver != null) {
       final source = _config;
-      final scope = jsonEncode([_config!.spaceId, targetPeerId, blobHash]);
+      final scope = jsonEncode([_config!.spaceId, targetPeerId, blobHash, tier.storageValue]);
       encrypted = await resolver(blobHash, tier);
-      if (persistentResume && tier == SyncBlobTier.original) {
+      if (persistentResume && (tier == SyncBlobTier.original || tier == SyncBlobTier.motion)) {
         // Always reauthorize the source. A new AEAD nonce would invalidate every saved part.
         if (encrypted == null || !identical(source, _config) || _disposed) return;
         if (!fresh && _lastServedOriginal?.scope == scope) encrypted = _lastServedOriginal!.bytes;
         _lastServedOriginal = encrypted.length > maxSingleFrameBlobBytes ? (scope: scope, bytes: encrypted) : null;
       }
     }
+    if (tier == SyncBlobTier.motion && encrypted == null) return;
     encrypted ??= _getReceivedBlobCache('${tier.storageValue}:$blobHash');
     if (encrypted == null ||
         encrypted.length < 28 ||
-        encrypted.length > maxChunkedBlobBytes) {
+        encrypted.length > _cipherLimit(tier)) {
       return;
     }
     final cipherSha256 = SyncCryptoHelper.sha256BytesHex(encrypted);
@@ -5652,7 +5655,7 @@ class LanRealtimeTransport
         ? targetPeerId
         : _singleConnectedPeerIdOrNull;
 
-    if (encrypted.length > maxSingleFrameBlobBytes) {
+    if (tier == SyncBlobTier.motion || encrypted.length > maxSingleFrameBlobBytes) {
       try {
         await _sendChunkedBlobFrames(
           blobHash: blobHash,

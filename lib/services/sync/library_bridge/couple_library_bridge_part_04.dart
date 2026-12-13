@@ -61,6 +61,7 @@ extension CoupleLibraryBridgePart04 on CoupleLibraryBridge {
               );
             }
             libraryStore.notifySyncedMediaUpdated();
+            if (tier == SyncBlobTier.original) _originalReady(safeBlobHash);
             return path;
           }
         }
@@ -150,6 +151,7 @@ extension CoupleLibraryBridgePart04 on CoupleLibraryBridge {
           );
         }
         libraryStore.notifySyncedMediaUpdated();
+        if (tier == SyncBlobTier.original) _originalReady(safeBlobHash);
         dlCompleted = true;
         _transferQueueTracker.markCompleted(
           itemKey: dlQueueKey,
@@ -579,9 +581,12 @@ extension CoupleLibraryBridgePart04 on CoupleLibraryBridge {
           final canonicalId = coupleSpaceStore.mergeEngine
               .resolveCanonicalPhotoId(photo.id);
           if (!coupleSpaceStore.mergeEngine.photos.containsKey(canonicalId)) {
+            final motion = await _motionDescriptor(photo, albumId);
+            if (!_isCurrentSpace(spaceId) || layerForAlbum(albumId) != SpaceIsolationLayer.shared) return false;
             await coupleSpaceStore.addPhoto(
               photoId: photo.id,
               albumId: albumId,
+              motion: motion,
               sha256: effectiveSha,
               caption: photo.caption,
               location: photo.location,

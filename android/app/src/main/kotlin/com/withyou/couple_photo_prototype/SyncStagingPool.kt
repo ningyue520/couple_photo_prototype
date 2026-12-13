@@ -9,7 +9,7 @@ internal class SyncStagingPool(
     private val root: File,
     private val isLink: (File) -> Boolean = { it != it.canonicalFile },
 ) {
-    private val namePattern = Regex("[a-f0-9]{64}_[a-f0-9]{64}_(original|thumbnail|preview|thumb)")
+    private val namePattern = Regex("[a-f0-9]{64}_[a-f0-9]{64}_(original|thumbnail|preview|thumb|motion)")
     private val limit = CoupleSyncChannelSpec.STAGING_BUDGET
     // A dangling link may have the same canonical path as its own name.
     private fun regularPath(file: File): Boolean =
@@ -51,7 +51,7 @@ internal class SyncStagingPool(
         index: Int? = null, chunk: ByteArray? = null, finish: Boolean = false,
     ): Map<String, Any> {
         require(namePattern.matches(key) && Regex("[a-f0-9]{64}").matches(cipher))
-        require(total in 28..CoupleSyncChannelSpec.MAX_SYNC_BLOB_BYTES && width in 1..total)
+        require(total in 28..(CoupleSyncChannelSpec.MAX_SYNC_BLOB_BYTES + if (key.endsWith("_motion")) 1048576 else 0) && width in 1..total)
         val parts = (total + width - 1) / width
         require(parts in 1..128)
         if (index != null) {

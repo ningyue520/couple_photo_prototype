@@ -617,6 +617,9 @@ class CoupleSyncMergeEngine {
       a.thumbBlobHash == b.thumbBlobHash &&
       a.originalBlobHash == b.originalBlobHash &&
       a.fileSizeBytes == b.fileSizeBytes &&
+      a.isMotionPhoto == b.isMotionPhoto &&
+      a.motionBlobHash == b.motionBlobHash &&
+      a.motionDurationMs == b.motionDurationMs &&
       a.isTrashed == b.isTrashed &&
       setEquals(a.likedByMemberIds, b.likedByMemberIds) &&
       setEquals(a.hiddenByMemberIds, b.hiddenByMemberIds) &&

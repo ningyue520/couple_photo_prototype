@@ -565,6 +565,9 @@ extension CoupleSyncMergeEnginePart02 on CoupleSyncMergeEngine {
             layer: SpaceIsolationLayer.shared,
             thumbBlobHash: mergedThumb.hash,
             originalBlobHash: mergedOrig.hash,
+            isMotionPhoto: incoming.isMotionPhoto,
+            motionBlobHash: incoming.motionBlobHash,
+            motionDurationMs: incoming.motionDurationMs,
             fileSizeBytes: incoming.fileSizeBytes,
             aliasPhotoIds: Set<String>.unmodifiable(safeAliases),
           );
@@ -614,6 +617,9 @@ extension CoupleSyncMergeEnginePart02 on CoupleSyncMergeEngine {
             layer: CoupleSyncMergeEngine._mergeLayer(existing.layer, SpaceIsolationLayer.shared),
             thumbBlobHash: mergedThumb.hash,
             originalBlobHash: mergedOrig.hash,
+            isMotionPhoto: existing.isMotionPhoto || incoming.isMotionPhoto,
+            motionBlobHash: CoupleSyncMergeEngine._minNonEmptyString(existing.motionBlobHash, incoming.motionBlobHash),
+            motionDurationMs: existing.motionDurationMs > incoming.motionDurationMs ? existing.motionDurationMs : incoming.motionDurationMs,
             fileSizeBytes: incoming.fileSizeBytes > existing.fileSizeBytes
                 ? incoming.fileSizeBytes
                 : existing.fileSizeBytes,

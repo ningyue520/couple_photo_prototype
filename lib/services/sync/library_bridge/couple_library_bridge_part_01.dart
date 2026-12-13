@@ -607,6 +607,7 @@ extension CoupleLibraryBridgePart01 on CoupleLibraryBridge {
         );
         final needsUpsert =
             existingRecord == null ||
+            (effectivePhoto.isLivePhoto && !existingRecord.isMotionPhoto) ||
             existingRecord.albumId != item.album.albumId ||
             existingRecord.layer != item.layer ||
             (effectiveSha.isNotEmpty && existingSha != effectiveSha) ||
@@ -633,9 +634,12 @@ extension CoupleLibraryBridgePart01 on CoupleLibraryBridge {
           final preserved = _preserveExistingHealthyHashes(canonicalId);
           if (!_isCurrentSpace(spaceId)) return;
           if (layerForAlbum(item.album.albumId) != item.layer) continue;
+          final motion = await _motionDescriptor(effectivePhoto, item.album.albumId);
+          if (!_isCurrentSpace(spaceId) || layerForAlbum(item.album.albumId) != item.layer) return;
           await coupleSpaceStore.addPhoto(
             photoId: effectivePhoto.id,
             albumId: item.album.albumId,
+            motion: motion,
             sha256: resolvedSha.isNotEmpty
                 ? resolvedSha
                 : (effectivePhoto.sha256 ?? ''),
@@ -906,9 +910,12 @@ extension CoupleLibraryBridgePart01 on CoupleLibraryBridge {
         (existingRecord == null ||
             existingRecord.sha256.trim().toLowerCase() != resolvedSha)) {
       final preserved = _preserveExistingHealthyHashes(canonicalId);
+      final motion = await _motionDescriptor(currentPhoto, albumId);
+      if (!_isCurrentSpace(spaceId) || layerForAlbum(albumId) != currentLayer) return;
       await coupleSpaceStore.addPhoto(
         photoId: currentPhoto.id,
         albumId: albumId,
+        motion: motion,
         sha256: resolvedSha,
         caption: currentPhoto.caption,
         location: currentPhoto.location,

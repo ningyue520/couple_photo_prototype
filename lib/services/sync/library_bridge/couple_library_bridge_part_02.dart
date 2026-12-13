@@ -62,6 +62,7 @@ extension CoupleLibraryBridgePart02 on CoupleLibraryBridge {
 
   Future<void> _persistInboundEncryptedBlob(InboundLanBlobPacket packet) async {
     if (_disposed || !coupleSpaceStore.isPaired) return;
+    if (packet.tier == SyncBlobTier.motion) return;
     final cleanHash = packet.blobHash.trim();
     if (cleanHash.isEmpty ||
         packet.encryptedBytes.length < 28 ||
@@ -91,6 +92,7 @@ extension CoupleLibraryBridgePart02 on CoupleLibraryBridge {
           isOriginal: packet.tier == SyncBlobTier.original,
         );
         libraryStore.notifySyncedMediaUpdated();
+        if (packet.tier == SyncBlobTier.original) _originalReady(normalizedBlobHash);
         return;
       }
     }
@@ -164,6 +166,7 @@ extension CoupleLibraryBridgePart02 on CoupleLibraryBridge {
           isOriginal: packet.tier == SyncBlobTier.original,
         );
         libraryStore.notifySyncedMediaUpdated();
+        if (packet.tier == SyncBlobTier.original) _originalReady(normalizedBlobHash);
       }
     } on MissingPluginException {
       // 纯 Dart 无插件环境安全忽略
@@ -570,6 +573,7 @@ extension CoupleLibraryBridgePart02 on CoupleLibraryBridge {
     final cleanHash = rawHash.toLowerCase();
     if (!LanAddressGuard.isValidBlobHash(cleanHash)) return null;
 
+    if (tier == SyncBlobTier.motion) return _serveMotion(cleanHash, authorized);
     // 三层隔离铁律：先确认该 Blob 属于当前活跃共管（shared）公开照片，绝不通过直读缓存泄露私享/未揭晓盲盒/暗室图！
     final sharedPhoto = _findSharedPhotoForPeerBlob(cleanHash);
     if (sharedPhoto == null) return null;

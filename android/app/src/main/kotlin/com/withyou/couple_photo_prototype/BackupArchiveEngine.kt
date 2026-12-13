@@ -1478,7 +1478,25 @@ internal object BackupArchiveEngine {
                     for (field in listOf("assetPath", "photoPathSnapshot")) {
                         val original = value.optString(field, "")
                         val updated = normalize(original, if (field == "assetPath") value.optString("sha256", "") else "")
-                        if (updated != original) value.put(field, updated)
+                        if (updated != original) {
+                            value.put(field, updated)
+                            val track = value.optString("motionVideoPath", "")
+                            if (field == "assetPath" && track.isNotBlank()) {
+                                val hash = updated.substringAfterLast("m4_").removeSuffix(".photo")
+                                val video = File(track)
+                                val rootDir = File(filesDir.canonicalFile, "sync_blobs")
+                                val relative = video.relativeToOrNull(rootDir)?.invariantSeparatorsPath.orEmpty()
+                                if (!Regex("[a-f0-9]{64}/motion/$hash[.]motion[.]mp4").matches(relative) ||
+                                    video != video.canonicalFile || !video.isFile) {
+                                    if (missing == null) throw BackupException("migration_missing_originals", "Missing motion track")
+                                    missing.add(hash)
+                                } else {
+                                    val name = "m4_$hash.motion.mp4"
+                                    originals[name] = video
+                                    value.put("motionVideoPath", "$USER_PHOTOS_PREFIX$name")
+                                }
+                            }
+                        }
                     }
                     value.optJSONArray("attachedPhotoPaths")?.let { attached ->
                         val rewritten = JSONArray()

@@ -345,6 +345,7 @@ class OfflineVisionService {
     AlbumLibraryStore libraryStore,
     MemoryInteractionStore interactionStore, {
     CoupleSpaceStore? coupleSpaceStore,
+    String? onlyPhotoId,
     bool rebuildAll = false,
     Iterable<String> removePhotoIds = const <String>[],
   }) async {
@@ -354,6 +355,7 @@ class OfflineVisionService {
     final diary = searchableSharedDiary(coupleSpaceStore);
     for (final entry in entries) {
       final p = entry.photo;
+      if (onlyPhotoId != null && p.id != onlyPhotoId) continue;
       final whispers = interactionStore.whispersFor(p);
       final canonical =
           coupleSpaceStore?.mergeEngine.resolveCanonicalPhotoId(p.id) ?? p.id;

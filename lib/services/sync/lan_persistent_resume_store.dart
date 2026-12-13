@@ -34,13 +34,13 @@ class LanPersistentResumeStore {
         width <= 0 ||
         total is! int ||
         total < 28 ||
-        total > 32 * 1024 * 1024 ||
+        total > (tier == 'motion' ? 33 : 32) * 1024 * 1024 ||
         width > total ||
         parts is! int ||
         parts < 1 ||
         parts > 128 ||
         (total + width - 1) ~/ width != parts ||
-        (tier != 'original' && tier != 'thumbnail') ||
+        (tier != 'original' && tier != 'thumbnail' && tier != 'motion') ||
         (append && (index is! int || index < 0 || index >= parts))) {
       throw const FormatException('Invalid staging descriptor');
     }

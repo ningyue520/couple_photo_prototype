@@ -543,6 +543,8 @@ class CoupleSyncChannelController(
             "clearCoupleSpaceSnapshot" -> runAsync(snapshotExecutor, result) { handleClearCoupleSpaceSnapshot() }
             "appendSyncStagingChunk", "querySyncStagingContiguousBytes", "pruneExpiredSyncStaging" ->
                 runAsync(ioExecutor, result) { handleSyncStaging(call) }
+            "describeLocalMotion", "encryptLocalMotion", "resolveSyncedMotion", "commitSyncedMotion" ->
+                runAsync(ioExecutor, result) { handleSyncMotion(call) }
             "pinMigrationOriginals" -> runAsync(ioExecutor, result) { handleMigrationPins(call) }
             "writeSyncBlob" -> runAsync(ioExecutor, result) { handleWriteSyncBlob(call) }
             "readSyncBlob" -> runAsync(ioExecutor, result) { handleReadSyncBlob(call) }

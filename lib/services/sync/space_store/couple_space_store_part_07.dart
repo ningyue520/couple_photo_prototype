@@ -821,6 +821,7 @@ extension CoupleSpaceStorePart07 on CoupleSpaceStore {
     Iterable<String> replacesThumbBlobHashes = const <String>[],
     Iterable<String> replacesOriginalBlobHashes = const <String>[],
     int fileSizeBytes = 0,
+    Map<String, Object> motion = const {},
     SpaceIsolationLayer? layerOverride,
   }) async {
     final albumMeta = _mergeEngine.albums[albumId];
@@ -894,6 +895,12 @@ extension CoupleSpaceStorePart07 on CoupleSpaceStore {
               ? cleanReplacesOrig.single
               : cleanReplacesOrig,
         'fileSizeBytes': fileSizeBytes,
+        if (effectiveLayer == SpaceIsolationLayer.shared && motion['isMotionPhoto'] == true) ...{
+          'isMotionPhoto': true,
+          if (SyncPhotoRecord.validMotionHash(motion['motionBlobHash']).isNotEmpty)
+            'motionBlobHash': motion['motionBlobHash'],
+          if (motion['motionDurationMs'] is int) 'motionDurationMs': motion['motionDurationMs'],
+        },
       },
     );
 

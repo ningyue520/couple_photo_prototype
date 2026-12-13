@@ -33,7 +33,7 @@ object CoupleSyncChannelSpec {
     const val DEFAULT_SYNC_THUMB_MAX_EDGE = 256
     const val DEFAULT_SYNC_THUMB_QUALITY = 78
 
-    val ALLOWED_SYNC_BLOB_TIERS: Set<String> = setOf("thumb", "original", "voice")
+    val ALLOWED_SYNC_BLOB_TIERS: Set<String> = setOf("thumb", "original", "voice", "motion")
 
     private val SAFE_SPACE_ID_REGEX = Regex("^[A-Za-z0-9._-]{1,64}$")
     private val SAFE_SYNC_BLOB_HASH_REGEX = Regex("^[A-Za-z0-9_-]{8,128}$")
@@ -102,6 +102,7 @@ object CoupleSyncChannelSpec {
         return when (rawTier.trim().lowercase(Locale.US)) {
             "thumb", "thumbnail", "thumb256", "thumb720" -> "thumb"
             "original" -> "original"
+            "motion", "motion_video" -> "motion"
             "voice", "voice_note", "voicenote" -> "voice"
             else -> null
         }
@@ -456,6 +457,17 @@ object CoupleSyncChannelSpec {
      */
     fun validateSyncBlobMagicHeader(normalizedTier: String, headerBytes: ByteArray) {
         when (normalizedTier) {
+            "motion" -> {
+                if (headerBytes.size < 16) throw SecurityException("Truncated motion header")
+                val box = java.nio.ByteBuffer.wrap(headerBytes)
+                val size = box.int
+                if (size !in 16..4096 || size % 4 != 0 || box.int != 0x66747970 ||
+                    String(headerBytes, 8, 4, Charsets.US_ASCII) !in setOf(
+                        "isom", "iso2", "iso3", "iso4", "iso5", "iso6", "mp41", "mp42", "avc1",
+                        "hvc1", "hev1", "M4V ", "qt  ", "3gp4", "3gp5", "3gp6", "MSNV", "dash"
+                    )
+                ) throw SecurityException("Invalid MP4 ftyp")
+            }
             "thumb" -> {
                 if (!isValidThumbnailImageMagic(headerBytes)) {
                     throw SecurityException("Sync thumbnail blob has invalid image header magic")

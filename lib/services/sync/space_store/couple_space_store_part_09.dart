@@ -579,6 +579,7 @@ extension CoupleSpaceStorePart09 on CoupleSpaceStore {
             if (thumbEpoch > 0) 'thumbBlobEpoch': thumbEpoch,
             if (origEpoch > 0) 'originalBlobEpoch': origEpoch,
             'fileSizeBytes': photo.fileSizeBytes,
+          ...photo.motionPayload,
           },
         ),
       );

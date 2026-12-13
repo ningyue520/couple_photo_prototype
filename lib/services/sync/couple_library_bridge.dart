@@ -19,6 +19,7 @@ import '../backup_archive_service.dart';
 import '../diagnostic_log_service.dart';
 import '../memory_interaction_store.dart';
 import '../rituals_store.dart';
+import '../offline_vision_service.dart';
 import '../voice_note_service.dart';
 import 'couple_space_store.dart';
 import 'couple_sync_merge_engine.dart';
@@ -26,6 +27,7 @@ import 'couple_sync_protocol.dart';
 import 'lan_realtime_transport.dart';
 import 'sync_transfer_queue_models.dart';
 
+part 'couple_library_bridge_motion_ext.dart';
 part 'library_bridge/couple_library_bridge_part_01.dart';
 part 'library_bridge/couple_library_bridge_part_02.dart';
 part 'library_bridge/couple_library_bridge_part_03.dart';
@@ -292,6 +294,8 @@ class CoupleLibraryBridge {
 
   Future<void> _outboundTaskQueue = Future<void>.value();
   int _applyingRemoteDepth = 0;
+  final _pendingMotion = <String>{};
+  static const independentMotion = bool.fromEnvironment('WITHYOU_MOTION_SYNC', defaultValue: true);
   bool _disposed = false;
 
   int _outboundMutationCount = 0;

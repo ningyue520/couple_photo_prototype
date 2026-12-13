@@ -57,6 +57,7 @@ class SyncTransferQueueItem {
   String get tierLabel => switch (tier) {
     SyncBlobTier.thumbnail => '缩略图',
     SyncBlobTier.original => '高清原图',
+    SyncBlobTier.motion => '实况视频',
     SyncBlobTier.voiceNote => '留声语音',
   };
 
