@@ -101,6 +101,10 @@ void main() {
         return call.method == 'read' ? null : true;
       });
       messenger.setMockMethodCallHandler(mediaChannel, (_) async => null);
+      messenger.setMockMethodCallHandler(
+        const MethodChannel('couple_photo_prototype/motion_player_events'),
+        (_) async => null,
+      );
       messenger.setMockMethodCallHandler(hapticsChannel, (_) async => true);
       messenger.setMockMethodCallHandler(soundChannel, (_) async => true);
       messenger.setMockMethodCallHandler(wakelockChannel, (_) async => true);
@@ -134,7 +138,10 @@ void main() {
         (_) async => {'ok': true, 'host': '192.168.0.1', 'port': 48720},
       );
       final outgoing = <Map<String, dynamic>>[];
+      // Both peers use widget time so host load cannot age a fresh LAN cue.
+      int nowMs() => tester.binding.clock.now().millisecondsSinceEpoch;
       final lan = LanRealtimeTransport(
+        nowMsProvider: nowMs,
         coViewEncryptor:
             ({
               required spaceId,
@@ -200,15 +207,17 @@ void main() {
         const MethodChannel(VoiceNoteService.eventChannelName),
         (_) async => null,
       );
-      final now = DateTime.now().millisecondsSinceEpoch;
+      final sentTimes = <int, int>{};
       Future<void> frame(int seq, [CoViewBackCue? cue]) async {
+        // A replay must retain its original timestamp and ciphertext.
+        final sentAtMs = sentTimes.putIfAbsent(seq, nowMs);
         final state = CoViewState(
           sessionId: 'session',
           activeAlbumId: aid,
           activePhotoId: id,
           leaderMemberId: peer.myMemberId,
           leaderDeviceId: peer.myDeviceId,
-          updatedAtMs: now + seq,
+          updatedAtMs: sentAtMs,
         );
         final json = jsonEncode({...state.toJson(), ...?cue?.encode()});
         lan.handleNativeEvent({
@@ -221,7 +230,7 @@ void main() {
             'senderMemberId': peer.myMemberId,
             'senderDeviceId': peer.myDeviceId,
             'envelopeId': 'sig_$seq',
-            'sentAtMs': now + seq,
+            'sentAtMs': sentAtMs,
           },
         });
         await tester.pump();
@@ -244,7 +253,7 @@ void main() {
         ),
       );
       await tester.pump(const Duration(milliseconds: 300));
-      expect(listenCalls, 0);
+      expect([listenCalls, cancelCalls], [0, 0]);
       await frame(2, CoViewBackCue.flip(id, true));
       expect(local.coViewState?.backCue?.isBack, true);
       expect([listenCalls, cancelCalls], [1, 0]);
@@ -264,7 +273,11 @@ void main() {
       expect(play.arguments['coViewMuted'], true);
       expect(play.arguments['positionMs'], 150);
       await frame(5, CoViewBackCue.voice(id, voiceId, 'pause', 300));
-      expect(calls.any((c) => c.method == 'pause'), isTrue);
+      expect(local.coViewState?.backCue?.signalId, 'sig_5');
+      expect(calls.where((c) => c.method == 'pause'), hasLength(1));
+      final paused = VoiceNoteService.instance.playbackStateNotifier.value;
+      expect(paused.playingFileName, voiceFile);
+      expect(paused.isPlaying, isFalse);
       await frame(6, CoViewBackCue.voice(id, voiceId, 'stop', 300));
       expect(
         VoiceNoteService.instance.playbackStateNotifier.value.playingFileName,
@@ -273,9 +286,11 @@ void main() {
       await frame(7, CoViewBackCue.flip(id, false));
       expect([listenCalls, cancelCalls], [1, 1]);
       await frame(2, CoViewBackCue.flip(id, true));
-      expect(listenCalls, 1);
+      expect(local.coViewState?.backCue?.signalId, 'sig_7');
+      expect([listenCalls, cancelCalls], [1, 1]);
       await frame(8, CoViewBackCue.flip(id, true));
-      expect(listenCalls, 2);
+      expect(local.coViewState?.backCue?.signalId, 'sig_8');
+      expect([listenCalls, cancelCalls], [2, 1]);
       expect(
         outgoing.where(
           (frame) =>
@@ -291,6 +306,7 @@ void main() {
       await tester.pump();
       await tester.tap(find.text('翻回照片'));
       await tester.pump(const Duration(milliseconds: 500));
+      expect([listenCalls, cancelCalls], [2, 2]);
       expect(outgoing.last['flip_state'], {'photoId': id, 'isBack': false});
       await local.sendBackCue(CoViewBackCue.voice(id, voiceId, 'play', 345));
       expect(outgoing.last['voice_cue'], {
@@ -310,11 +326,11 @@ void main() {
       for (var i = 0; i < 6; i++) {
         await tester.pump(const Duration(milliseconds: 100));
       }
-      expect(listenCalls, 3);
+      expect([listenCalls, cancelCalls], [3, 2]);
       expect(outgoing.last['flip_state'], {'photoId': id, 'isBack': true});
       await tester.pumpWidget(const SizedBox.shrink());
       await tester.pump(const Duration(seconds: 2));
-      expect(cancelCalls, 3);
+      expect([listenCalls, cancelCalls], [3, 3]);
       expect(VoiceNoteService.instance.muteSharedVoice, isNull);
       await tester.runAsync(() async {
         await lan.dispose();
