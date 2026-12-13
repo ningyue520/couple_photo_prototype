@@ -115,6 +115,14 @@ required = {
         'Lcom/withyou/couple_photo_prototype/QrScannerSpec;',
         'Lcom/google/zxing/qrcode/QRCodeReader;'
 }
+# Reject stale intermediate manifests even if every old component still exists.
+declared = set()
+for element in re.split(r'(?m)^ +E: ', xml):
+    if element.startswith(('activity ', 'service ', 'provider ', 'receiver ')):
+        match = re.search(r'android:name\([^)]*\)="([^"]+)"', element)
+        check(match, 'component without a name')
+        declared.add(match.group(1))
+check(declared == {e.get(ns+'name') for e in app if e.tag in ('activity','provider','receiver','service')}, 'APK component mismatch')
 for e in app:
     if e.tag not in ('activity','provider','receiver','service'):
         continue
@@ -139,6 +147,9 @@ with zipfile.ZipFile(apk) as z, tempfile.TemporaryDirectory() as tmp:
     stored = {n for n in files if n.endswith(('.ogg','.tflite','.arsc','.prof','.profm'))}
     check({'resources.arsc','assets/dexopt/baseline.prof','assets/dexopt/baseline.profm'} <= stored, 'baseline')
     check(sum(n.endswith('.ogg') for n in stored)==8 and sum(n.endswith('.tflite') for n in stored)>=2, 'audio or FAST models')
+    for model in ['fssd_25_8bit_gray_v2.tflite', 'fssd_25_8bit_v2.tflite']:
+        check('assets/models_bundled/' + model in stored, model)
+    check('assets/mlkit_label_default_model/mobile_ica_8bit_with_metadata_tflite' in files, 'label model')
     for n in stored:
         check(z.getinfo(n).compress_type == zipfile.ZIP_STORED and z.getinfo(n).file_size, 'STORED '+n)
     dex = [n for n in files if re.fullmatch(r'classes\d*\.dex',n)]
