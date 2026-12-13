@@ -27,7 +27,6 @@ import 'package:couple_photo_prototype/services/sync/couple_library_bridge.dart'
 import 'package:couple_photo_prototype/services/sync/couple_space_store.dart';
 import 'package:couple_photo_prototype/services/sync/couple_sync_protocol.dart';
 import 'package:couple_photo_prototype/services/sync/lan_realtime_transport.dart';
-import 'package:couple_photo_prototype/services/sync/webdav_sync_transport.dart';
 import 'package:couple_photo_prototype/theme/app_theme.dart';
 import 'package:couple_photo_prototype/theme/gallery_theme_pack.dart';
 import 'package:couple_photo_prototype/utils/ambient_repeat_guard.dart';
@@ -849,7 +848,7 @@ void main() {
     );
 
     test(
-      'P-01: LAN and WebDAV pushEnvelopes reject cross-session stale batch after async encode',
+      'P-01: LAN pushEnvelopes reject cross-session stale batch after async encode',
       () async {
         await SyncWorkerIsolate.instance.dispose();
         SyncWorkerIsolate.instance.resetStatsForTesting();
@@ -875,7 +874,6 @@ void main() {
         };
 
         var lanSendCalls = 0;
-        var davPutCalls = 0;
         const ch = MethodChannel('couple_photo_prototype/couple_sync_p01_test');
         messenger.setMockMethodCallHandler(ch, (call) async {
           switch (call.method) {
@@ -898,15 +896,6 @@ void main() {
               return <String, Object?>{'ok': true};
             case 'sendLanFrame':
               lanSendCalls++;
-              return <String, Object?>{'ok': true};
-            case 'testWebDavConnection':
-              return <String, Object?>{'ok': true};
-            case 'saveWebDavConfig':
-              return <String, Object?>{'ok': true, 'commitGeneration': 1};
-            case 'webDavPutEncrypted':
-              davPutCalls++;
-              return <String, Object?>{'ok': true};
-            case 'clearWebDavConfig':
               return <String, Object?>{'ok': true};
             default:
               return null;
@@ -953,30 +942,6 @@ void main() {
         expect(lanRes.errorCode, equals('session_changed'));
         expect(lanSendCalls, equals(0));
 
-        // 2) WebDAV 编码途中断开/切换配置，严禁调用 webDavPutEncrypted
-        final dav = WebDavSyncTransport(channel: ch);
-        addTearDown(dav.dispose);
-        expect(
-          await dav.connect(
-            const SyncTransportConfig(
-              spaceId: 'spc_old',
-              memberId: 'mem_a',
-              deviceId: 'dev_a',
-              endpointUrl: 'https://dav.example.com/dav',
-              webdavBaseUrl: 'https://dav.example.com/dav',
-              webdavUsername: 'u',
-              extra: <String, Object?>{'webdavPassword': 'p'},
-            ),
-          ),
-          isTrue,
-        );
-        final davPushFuture = dav.pushEnvelopes(bigEnvelopes);
-        await Future<void>.delayed(const Duration(milliseconds: 10));
-        await dav.disconnect();
-        final davRes = await davPushFuture;
-        expect(davRes.accepted, isFalse);
-        expect(davRes.errorCode, equals('session_changed'));
-        expect(davPutCalls, equals(0));
       },
     );
 
@@ -2314,7 +2279,7 @@ void main() {
         final spaceMap = Map<String, dynamic>.from(
           snapshot['space'] as Map<String, dynamic>,
         );
-        spaceMap['transportKind'] = SyncTransportKind.webdav.name;
+spaceMap['transportKind']='webdav';
         snapshot['space'] = spaceMap;
 
         final coldAlice = CoupleSpaceStore(
@@ -2330,10 +2295,7 @@ void main() {
         );
         expect(coldAlice.activeTransport, isNull);
         expect(coldAlice.pendingOfflineOpCount, greaterThan(0));
-        expect(
-          coldAlice.webDavHealthState,
-          equals(WebDavConnectionHealthState.noActiveTransport),
-        );
+expect(coldAlice.space.transportKind, SyncTransportKind.lan);
 
         final bridge = CoupleLibraryBridge(
           libraryStore: libraryStore,

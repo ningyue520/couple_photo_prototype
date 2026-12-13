@@ -16,7 +16,6 @@ import 'package:couple_photo_prototype/services/album_library_store.dart';
 import 'package:couple_photo_prototype/services/memory_interaction_store.dart';
 import 'package:couple_photo_prototype/services/photo_palette_extractor.dart';
 import 'package:couple_photo_prototype/services/rituals_store.dart';
-import 'package:couple_photo_prototype/services/sync/cloud_sync_transport.dart';
 import 'package:couple_photo_prototype/services/sync/couple_library_bridge.dart';
 import 'package:couple_photo_prototype/services/sync/couple_space_store.dart';
 import 'package:couple_photo_prototype/services/sync/couple_sync_protocol.dart';
@@ -94,49 +93,11 @@ Future<ExtractedPhotoPalette> _stubPalette(String _) async =>
       isLight: true,
     );
 
-class _FakeCloudHttpClient implements CloudHttpClient {
-  _FakeCloudHttpClient(this._handler);
-
-  final Future<CloudHttpResponse> Function(
-    String method,
-    Uri uri,
-    Map<String, String> headers,
-    Uint8List? bodyBytes,
-  )
-  _handler;
-
-  @override
-  Future<CloudHttpResponse> send({
-    required String method,
-    required Uri uri,
-    Map<String, String> headers = const <String, String>{},
-    Uint8List? bodyBytes,
-    Duration timeout = const Duration(seconds: 15),
-  }) {
-    return _handler(method, uri, headers, bodyBytes);
-  }
-
-  @override
-  Future<void> close() async {}
-}
-
-class _NoopCloudWsConnector implements CloudWebSocketConnector {
-  @override
-  Future<CloudWebSocketConnection> connect(
-    Uri uri, {
-    Map<String, String> headers = const <String, String>{},
-    Iterable<String>? protocols,
-  }) {
-    throw StateError('WebSocket disabled in this test');
-  }
-}
-
-/// 可控分批与飞行中挂起/失败/恢复的确定性测试传输层。
 class _ControllablePushTransport
     implements CoupleSyncTransport, CoupleSyncUnbindSignaling {
   _ControllablePushTransport({
     required this.onPush,
-    this.transportKind = SyncTransportKind.cloud,
+    this.transportKind = SyncTransportKind.mock,
   });
 
   final Future<SyncPushResult> Function(List<SyncEnvelopeV1> envelopes) onPush;
@@ -327,20 +288,6 @@ _pairTwoStores({
   return (alice: alice, bob: bob, invite: invite);
 }
 
-Map<String, Object?> _toWireEnvelope(SyncEnvelopeV1 env) => <String, Object?>{
-  'opId': env.envelopeId,
-  'spaceId': env.spaceId,
-  'senderMemberId': env.senderMemberId,
-  'senderDeviceId': env.senderDeviceId,
-  'keyVersion': env.keyVersion,
-  'sentAtMs': env.sentAtMs,
-  'nonceB64': env.nonceB64,
-  'ciphertextB64': env.ciphertextB64,
-  'authTagB64': env.authTagB64,
-  'aadB64': env.aadB64,
-  'opCount': env.opCount,
-  'contentDigest': env.contentDigest,
-};
 
 Future<List<FlutterErrorDetails>> _captureFlutterErrors(
   Future<void> Function() action,
@@ -480,205 +427,6 @@ void main() {
   TestWidgetsFlutterBinding.ensureInitialized();
 
   group('V11.7 双轮深度审计专项防回归套件（10 项核心防线）', () {
-    test(
-      '1. R2-NS-01：Cloud 宽限期 GET /ops 200 带 spaceUnbound+unbindProof 且含多页最终信封时，完整合入全部分页 OpLog 后才触发解绑收口（0 丢 Op）',
-      () async {
-        final clock = _ManualClock(1776010000000);
-        const spaceId = 'space_r2_ns_01';
-        final pair = await _pairTwoStores(clock: clock, spaceId: spaceId);
-        addTearDown(() {
-          pair.alice.dispose();
-          pair.bob.dispose();
-        });
-
-        final spaceKey = pair.invite.sharedSpaceKeyMaterial;
-        const unboundAtMs = 1776010099000;
-        final validProof = SyncCryptoHelper.computeCloudUnbindProof(
-          spaceKeyMaterial: spaceKey,
-          spaceId: spaceId,
-          unboundByMemberId: pair.bob.myMemberId,
-          unboundAtMs: unboundAtMs,
-        );
-
-        SyncEnvelopeV1 makeDiaryEnvelope(String id, String text, int ts) {
-          final op = SyncOp(
-            opId: 'op_$id',
-            spaceId: spaceId,
-            authorMemberId: pair.bob.myMemberId,
-            deviceId: pair.bob.myDeviceId,
-            hlc: HlcTimestamp(
-              physicalMs: ts,
-              logicalCounter: 0,
-              deviceId: pair.bob.myDeviceId,
-            ),
-            type: SyncOpType.diaryAppend,
-            entityId: 'diary_$id',
-            layer: SpaceIsolationLayer.shared,
-            payload: <String, Object?>{
-              'photoId': 'photo_grace_final',
-              'text': text,
-            },
-          );
-          return SyncCryptoHelper.sealOps(
-            envelopeId: 'env_$id',
-            spaceId: spaceId,
-            senderMemberId: pair.bob.myMemberId,
-            senderDeviceId: pair.bob.myDeviceId,
-            keyVersion: 1,
-            spaceKeyMaterial: spaceKey,
-            ops: <SyncOp>[op],
-            sentAtMs: ts,
-          );
-        }
-
-        final env1 = makeDiaryEnvelope('p1_a', '第1页第一句临别留言', 1776010010000);
-        final env2 = makeDiaryEnvelope('p1_b', '第1页第二句临别留言', 1776010020000);
-        final env3 = makeDiaryEnvelope('p2_a', '第2页最后一句临别留言', 1776010030000);
-
-        var pullCalls = 0;
-        CloudHttpResponse jsonResp(int code, Map<String, Object?> body) =>
-            CloudHttpResponse(
-              statusCode: code,
-              bodyBytes: Uint8List.fromList(utf8.encode(jsonEncode(body))),
-            );
-
-        final fakeHttp = _FakeCloudHttpClient((method, uri, _, _) async {
-          if (method == 'GET' && uri.path == '/v1/health') {
-            return jsonResp(200, const <String, Object?>{
-              'status': 'ok',
-              'e2eeRequired': true,
-              'zeroKnowledge': true,
-              'apiVersion': 1,
-              'protocolVersion': 1,
-            });
-          }
-          if (method == 'GET' && uri.path == '/v1/spaces/$spaceId/quota') {
-            return jsonResp(200, <String, Object?>{
-              'spaceId': spaceId,
-              'usedBytes': 0,
-              'quotaBytes': 1073741824,
-              'remainingBytes': 1073741824,
-              'blobCount': 0,
-              'latestCursor': 3,
-            });
-          }
-          if (method == 'GET' && uri.path == '/v1/spaces/$spaceId/ops') {
-            pullCalls += 1;
-            final since = uri.queryParameters['sinceCursor'] ?? '0';
-            if (since == '0') {
-              // 第 1 页：宽限期 200 带 spaceUnbound+unbindProof + 2 条信封 + hasMore=true
-              return jsonResp(200, <String, Object?>{
-                'ok': true,
-                'spaceUnbound': true,
-                'unboundByMemberId': pair.bob.myMemberId,
-                'unboundAtMs': unboundAtMs,
-                'unbindProof': validProof,
-                'nextCursor': '2',
-                'hasMore': true,
-                'items': <Object?>[
-                  <String, Object?>{
-                    'serverCursor': '1',
-                    'envelope': _toWireEnvelope(env1),
-                  },
-                  <String, Object?>{
-                    'serverCursor': '2',
-                    'envelope': _toWireEnvelope(env2),
-                  },
-                ],
-              });
-            }
-            if (since == '2') {
-              // 第 2 页：宽限期 200 带 spaceUnbound+unbindProof + 最后 1 条信封 + hasMore=false
-              // 按 R2-NS-01：因本页非空，仍不提前发射解绑信号，而是把 hasMore 置 true 推动下一页拉平！
-              return jsonResp(200, <String, Object?>{
-                'ok': true,
-                'spaceUnbound': true,
-                'unboundByMemberId': pair.bob.myMemberId,
-                'unboundAtMs': unboundAtMs,
-                'unbindProof': validProof,
-                'nextCursor': '3',
-                'hasMore': false,
-                'items': <Object?>[
-                  <String, Object?>{
-                    'serverCursor': '3',
-                    'envelope': _toWireEnvelope(env3),
-                  },
-                ],
-              });
-            }
-            // 第 3 页：全部 OpLog 已拉平（items 为空且 hasMore=false），此时才真正发射已验签解绑信号
-            return jsonResp(200, <String, Object?>{
-              'ok': true,
-              'spaceUnbound': true,
-              'unboundByMemberId': pair.bob.myMemberId,
-              'unboundAtMs': unboundAtMs,
-              'unbindProof': validProof,
-              'nextCursor': '3',
-              'hasMore': false,
-              'items': const <Object?>[],
-            });
-          }
-          return jsonResp(404, const <String, Object?>{});
-        });
-
-        final cloudTransport = CloudSyncTransport(
-          httpClient: fakeHttp,
-          webSocketConnector: _NoopCloudWsConnector(),
-          enableRealtimeWebSocket: false,
-          nowMsProvider: clock.call,
-          unbindProofVerifier: ({
-            required String spaceId,
-            required String unboundByMemberId,
-            required int unboundAtMs,
-            required String unbindProof,
-          }) async => SyncCryptoHelper.verifyCloudUnbindProof(
-            spaceKeyMaterial: spaceKey,
-            spaceId: spaceId,
-            unboundByMemberId: unboundByMemberId,
-            unboundAtMs: unboundAtMs,
-            actualProof: unbindProof,
-          ),
-        );
-        addTearDown(cloudTransport.dispose);
-
-        final observedSignals = <RemoteUnbindSignal>[];
-        cloudTransport.remoteUnbindSignals.listen(observedSignals.add);
-
-        final connected = await pair.alice.connectTransport(
-          cloudTransport,
-          configOverride: SyncTransportConfig(
-            spaceId: spaceId,
-            memberId: pair.alice.myMemberId,
-            deviceId: pair.alice.myDeviceId,
-            cloudBaseUrl: 'https://sync.example.com',
-            sessionToken: 'tok_r2_ns_01',
-          ),
-        );
-        expect(connected, isTrue);
-
-        // 一次 syncNow 驱动完整分页拉取与延后解绑收口
-        await pair.alice.syncNow();
-        await Future<void>.delayed(const Duration(milliseconds: 30));
-
-        expect(pullCalls, 3, reason: '宽限期必须拉完第 1、2 页信封并在第 3 空页才触发收口');
-        expect(
-          pair.alice.mergeEngine.diaryEntryById('diary_p1_a')?.text,
-          '第1页第一句临别留言',
-        );
-        expect(
-          pair.alice.mergeEngine.diaryEntryById('diary_p1_b')?.text,
-          '第1页第二句临别留言',
-        );
-        expect(
-          pair.alice.mergeEngine.diaryEntryById('diary_p2_a')?.text,
-          '第2页最后一句临别留言',
-        );
-        expect(observedSignals.length, 1);
-        expect(observedSignals.single.verifiedCryptographically, isTrue);
-        expect(pair.alice.isPaired, isFalse);
-        expect(pair.alice.pairingState, CouplePairingState.unboundLocalCopy);
-      },
-    );
 
     test(
       '2. R1-S-05：LAN co_view 篡改外层未认证 signalId/sentAtMs 重放同一密文被拒绝，pair_ack 空 ackMac 或无 guard 严格 Fail-Closed',

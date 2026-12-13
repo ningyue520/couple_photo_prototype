@@ -15,11 +15,11 @@ import 'package:couple_photo_prototype/services/sync/lan_realtime_transport.dart
 import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
 
-class _CloudLikeTransport extends MockDualDeviceTransport {
-  _CloudLikeTransport({required super.hub, required super.deviceId});
+class _LanLikeTransport extends MockDualDeviceTransport {
+  _LanLikeTransport({required super.hub, required super.deviceId});
 
   @override
-  SyncTransportKind get kind => SyncTransportKind.cloud;
+  SyncTransportKind get kind => SyncTransportKind.lan;
 }
 
 class _TestClock {
@@ -756,9 +756,9 @@ void main() {
     () async {
       final pair = await _createPairedBridgeNodes();
       final alice = pair.alice;
-      final transport = _CloudLikeTransport(
+      final transport = _LanLikeTransport(
         hub: pair.hub,
-        deviceId: 'cloud_alice',
+        deviceId: 'lan_alice',
       );
       await alice.space.connectTransport(transport);
       final readStarted = Completer<void>();
@@ -835,9 +835,9 @@ void main() {
     () async {
       final pair = await _createPairedBridgeNodes();
       final alice = pair.alice;
-      final transport = _CloudLikeTransport(
+      final transport = _LanLikeTransport(
         hub: pair.hub,
-        deviceId: 'cloud_alice',
+        deviceId: 'lan_alice',
       );
       final queuedAlbum = alice.library.createAlbum(
         title: 'Queued metadata',
@@ -895,10 +895,9 @@ void main() {
       await alice.bridge.flushPendingBridgeTasks();
       expect(encryptedSpaces, isEmpty);
       expect(alice.bridge.outboundMutationCount, outboundBeforeRelease);
-      expect(
-        alice.space.mergeEngine.photos.containsKey('blocked_old_photo'),
-        isFalse,
-      );
+expect(alice.space.mergeEngine.photos['queued_caption']?.caption, isNot('Must stay local'));
+expect(pair.bob.space.mergeEngine.photos['queued_caption']?.caption, isNot('Must stay local'));
+expect(alice.bridge.layerForAlbum(oldAlbum.albumId), SpaceIsolationLayer.personal);
       await pair.alice.dispose();
       await pair.bob.dispose();
     },
@@ -912,7 +911,7 @@ void main() {
       initialPhotos: [_makePhoto('shared_note', sha256: 'note-sha')],
     );
     await alice.bridge.flushPendingBridgeTasks();
-    final old = _CloudLikeTransport(hub: pair.hub, deviceId: 'old_cloud');
+    final old = _LanLikeTransport(hub: pair.hub, deviceId: 'old_lan');
     await alice.space.connectTransport(old);
 
     final readStarted = Completer<void>();

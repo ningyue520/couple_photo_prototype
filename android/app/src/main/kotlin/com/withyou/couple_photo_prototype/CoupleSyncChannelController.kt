@@ -25,7 +25,7 @@ import java.util.concurrent.atomic.AtomicLong
  * 《与你同框》V11.0 情侣双人共管 Android 原生总控通道控制器。
  *
  * 工程红线与隔离设计：
- * - 在 `MainActivity.kt` 中采用 `by lazy` 延迟实例化，且本类内部对数据库、缩略图金字塔、LAN 与 WebDAV
+ * - 在 `MainActivity.kt` 中采用 `by lazy` 延迟实例化，且本类内部对数据库、缩略图金字塔、LAN
  *   全部实行二次懒加载——单人未配对态 0 网络唤醒、0 `NsdManager` 注册、0 `ServerSocket` 监听；
  * - 所有传入的路径、实体列与同步 OpLog 均强制经 [SyncSecurityGuard] 与 [CoupleSyncChannelSpec] 守卫，
  *   100% 物理拦截暗室（Vault）数据与路径穿越；
@@ -55,11 +55,6 @@ class CoupleSyncChannelController(
         appContext.getSharedPreferences(UNBOUND_TOMBSTONE_PREFS_NAME, Context.MODE_PRIVATE)
     }
 
-    // V11.8 R2: 物理隔离的独立云端会话安全存储（独立 Prefs / Keystore Alias / Fallback Seed / 锁与后端 Pin）
-    internal val cloudSessionLock = Any()
-    internal val cloudSessionPrefs: SharedPreferences by lazy {
-        appContext.getSharedPreferences(CLOUD_SESSION_PREFS_NAME, Context.MODE_PRIVATE)
-    }
 
     // V11.8-5187 P1-1: 独立于主快照文件锁与存储冻结门控的轻量设备撤权围栏（同步 commit 落盘）
     internal val revocationMarkerLock = Any()
@@ -78,8 +73,6 @@ class CoupleSyncChannelController(
     @Volatile
     internal var inMemoryTombstoneFallbackSeed: ByteArray? = null
 
-    @Volatile
-    private var inMemoryCloudSessionFallbackSeed: ByteArray? = null
 
     internal val eventSinkLock = Any()
     internal val internalEventTokenSeq = AtomicLong(1_000_000L)
@@ -115,8 +108,6 @@ class CoupleSyncChannelController(
     internal var lanListenerOwner: String? = null
     @Volatile
     internal var activeLanSpaceId: String? = null
-    @Volatile
-    internal var activeWebDavSpaceId: String? = null
 
     private val lanInitialized = AtomicBoolean(false)
     private val lanController: LanSyncServerController by lazy {
@@ -283,20 +274,9 @@ class CoupleSyncChannelController(
         }
     }
 
-    internal val webDavInitialized = AtomicBoolean(false)
-    internal val webDavController: WebDavSyncController by lazy {
-        webDavInitialized.set(true)
-        WebDavSyncController(
-            context = appContext,
-            onTraffic = { sent, recv ->
-                handleTransportTraffic("webdav", sent, recv)
-            },
-        )
-    }
 
     internal fun getLanControllerForTest(): LanSyncServerController = lanController
 
-    internal fun getWebDavControllerForTest(): WebDavSyncController = webDavController
 
     internal val dbExecutor: ExecutorService = Executors.newSingleThreadExecutor(
         ThreadFactory { runnable ->
@@ -330,7 +310,7 @@ class CoupleSyncChannelController(
 
     internal val lanControlThreadSeq = AtomicInteger(0)
     // P1-05: 独立快速控制执行器（专供 stopLanService / onHostBackgrounded / getLanStatus / rescan），
-    // 与可能阻塞数秒的大图编码、WebDAV 或 TCP 连接 ioExecutor 物理隔离，彻底杜绝停服排队饿死。
+    // 与可能阻塞数秒的大图编码、TCP 连接 ioExecutor 物理隔离，彻底杜绝停服排队饿死。
     private val lanControlExecutor: ExecutorService = ThreadPoolExecutor(
         1,
         2,
@@ -352,8 +332,6 @@ class CoupleSyncChannelController(
     internal fun requireLanController(): LanSyncServerController = lanController
     internal fun ioExecutorRef(): ExecutorService = ioExecutor
     internal fun lanControlExecutorRef(): ExecutorService = lanControlExecutor
-    internal fun readCloudSessionFallbackSeed(): ByteArray? = inMemoryCloudSessionFallbackSeed
-    internal fun writeCloudSessionFallbackSeed(seed: ByteArray?) { inMemoryCloudSessionFallbackSeed = seed }
 
 
     internal class ExclusiveBindingLockedException(message: String) : RuntimeException(message)
@@ -385,20 +363,6 @@ class CoupleSyncChannelController(
     )
 
 
-    // =========================================================================
-    // V11.8 R2: 物理隔离的原生 Keystore 加密云端会话安全存储
-    // =========================================================================
-
-    internal data class CloudSessionTokenRecord(
-        val spaceId: String,
-        val memberId: String,
-        val deviceId: String,
-        val baseUrl: String,
-        val accessToken: String,
-        val refreshToken: String,
-        val accessTokenExpiresAtMs: Long,
-        val refreshTokenExpiresAtMs: Long,
-    )
 
 
     internal class ZeroizableByteArrayOutputStream(size: Int) : ByteArrayOutputStream(size) {
@@ -457,7 +421,6 @@ class CoupleSyncChannelController(
                             "thumbPyramid" to true,
                             "lanTransport" to true,
                             "lanUnbindTombstone" to true,
-                            "webDavTransport" to true,
                             "qrScanner" to true,
                             "coupleSpaceSnapshot" to true,
                             "syncBlobCache" to true,
@@ -466,15 +429,13 @@ class CoupleSyncChannelController(
                             "storageGateGuarded" to (sharedStorageGuard != null),
                             "exclusiveBindingLock" to true,
                             "pairingReceiptMac" to true,
-                            "cloudUnbindProof" to true,
+                            "unbindProof" to true,
                             "lanMutualAuth" to true,
                             "lanAuthenticatedUdpDiscovery" to true,
                             "lanServerStoppedEvent" to true,
                             "lanCandidateHosts" to true,
                             "orphanBindingLockReset" to true,
-                            "cloudSessionSecureStorage" to true,
                             "boundSafetyEmblemsV2" to true,
-                            "webDavCommitGenerationGuard" to true,
                             "deviceRevocationMarker" to true,
                             "protocolVersion" to CoupleCryptoEngine.PROTOCOL_VERSION,
                         ),
@@ -494,8 +455,8 @@ class CoupleSyncChannelController(
             "deriveSafetyEmblems" -> runAsync(ioExecutor, result) { handleDeriveSafetyEmblems(call) }
             "computePairingReceiptMac" -> runAsync(snapshotExecutor, result) { handleComputePairingReceiptMac(call) }
             "verifyPairingReceiptMac" -> runAsync(snapshotExecutor, result) { handleVerifyPairingReceiptMac(call) }
-            "computeCloudUnbindProof" -> runAsync(snapshotExecutor, result) { handleComputeCloudUnbindProof(call) }
-            "verifyCloudUnbindProof" -> runAsync(snapshotExecutor, result) { handleVerifyCloudUnbindProof(call) }
+            "computeUnbindProof" -> runAsync(snapshotExecutor, result) { handleComputeUnbindProof(call) }
+            "verifyUnbindProof" -> runAsync(snapshotExecutor, result) { handleVerifyUnbindProof(call) }
             "sealExclusiveBindingPartner" -> runAsync(snapshotExecutor, result) { handleSealExclusiveBindingPartner(call) }
             "storeSpaceMasterKey" -> runAsync(snapshotExecutor, result) { handleStoreSpaceMasterKey(call) }
             "loadSpaceMasterKey" -> runAsync(snapshotExecutor, result) { handleLoadSpaceMasterKey(call) }
@@ -505,9 +466,6 @@ class CoupleSyncChannelController(
             "clearSpaceMasterKey" -> runAsync(snapshotExecutor, result) { handleClearSpaceMasterKey(call) }
             "forceResetOrphanExclusiveBindingLock" ->
                 runAsync(snapshotExecutor, result) { handleForceResetOrphanExclusiveBindingLock() }
-            "saveCloudSessionTokens" -> runAsync(snapshotExecutor, result) { handleSaveCloudSessionTokens(call) }
-            "loadCloudSessionTokens" -> runAsync(snapshotExecutor, result) { handleLoadCloudSessionTokens(call) }
-            "clearCloudSessionTokens" -> runAsync(snapshotExecutor, result) { handleClearCloudSessionTokens(call) }
             "saveDeviceRevocationMarker" -> runAsync(snapshotExecutor, result) { handleSaveDeviceRevocationMarker(call) }
             "loadDeviceRevocationMarker" -> runAsync(ioExecutor, result) { handleLoadDeviceRevocationMarker(call) }
             "clearDeviceRevocationMarker" -> runAsync(snapshotExecutor, result) { handleClearDeviceRevocationMarker(call) }
@@ -582,20 +540,6 @@ class CoupleSyncChannelController(
             }
 
             // =================================================================
-            // 5. WebDAV 异地零知识加密同步通道（兼容标准名与 Dart 适配器别名）
-            // =================================================================
-            "saveWebDavConfig", "webdavSaveConfig" -> runAsync(ioExecutor, result) { handleSaveWebDavConfig(call) }
-            "webDavEnsureDirs", "webdavEnsureDirs" -> runAsync(ioExecutor, result) { handleWebDavEnsureDirs(call) }
-            "probeWebDavCredentials", "webdavProbeCredentials" -> runAsync(ioExecutor, result) { handleProbeWebDavCredentials(call) }
-            "testWebDavConnection", "webdavTestConnection" -> runAsync(ioExecutor, result) { handleTestWebDavConnection(call) }
-            "webDavListOps", "webdavListOpLogs" -> runAsync(ioExecutor, result) { handleWebDavListOps(call) }
-            "webDavPutEncrypted", "webdavPutOpLog", "webdavPutBlob" ->
-                runAsync(ioExecutor, result) { handleWebDavPutEncrypted(call) }
-            "webDavGetEncrypted", "webdavGetOpLog", "webdavGetBlob" ->
-                runAsync(ioExecutor, result) { handleWebDavGetEncrypted(call) }
-            "webDavDelete", "webdavDelete" -> runAsync(ioExecutor, result) { handleWebDavDelete(call) }
-            "invalidateWebDavCommitGeneration", "webdavInvalidateCommitGeneration" -> runAsync(snapshotExecutor, result) { handleInvalidateWebDavCommitGeneration(call) }
-            "clearWebDavConfig", "webdavClearConfig" -> runAsync(ioExecutor, result) { handleClearWebDavConfig(call) }
 
             else -> mainHandler.post { result.notImplemented() }
         }
@@ -662,9 +606,17 @@ class CoupleSyncChannelController(
                 wipeSeedVariants(appContext.filesDir, TOMBSTONE_FALLBACK_SEED_FILE)
                 deleteKeystoreAliasSafe(TOMBSTONE_KEYSTORE_ALIAS)
             }
-            runCatching { clearAllCloudSessionTokensInternal() }
+            // Wipe legacy material on reset without loading historical transports.
+            for (prefs in listOf("withyou_cloud_session_secure_v1", "withyou_webdav_secure_prefs")) {
+                runCatching { appContext.getSharedPreferences(prefs, Context.MODE_PRIVATE).edit().clear().commit() }
+            }
+            for (seed in listOf(".withyou_cloud_session_seed.bin", ".withyou_webdav_seed.bin")) {
+                runCatching { wipeSeedVariants(appContext.filesDir, seed) }
+            }
+            for (alias in listOf("withyou_cloud_session_wrap_v1", "withyou_webdav_cred_key_v1")) {
+                runCatching { deleteKeystoreAliasSafe(alias) }
+            }
             runCatching { clearDeviceRevocationMarkersInternal(spaceId = "*", deviceId = "") }
-            runCatching { clearWebDavConfigInternal() }
         }
     }
 
@@ -687,7 +639,6 @@ class CoupleSyncChannelController(
         if (!disposed.compareAndSet(false, true)) return
         clearEventSink()
         activeLanSpaceId = null
-        activeWebDavSpaceId = null
         runCatching { dbExecutor.shutdown() }
         runCatching { snapshotExecutor.shutdown() }
         runCatching { lanControlExecutor.shutdown() }
@@ -719,10 +670,6 @@ class CoupleSyncChannelController(
                 synchronized(tombstoneWrapLock) {
                     inMemoryTombstoneFallbackSeed?.let { Arrays.fill(it, 0.toByte()) }
                     inMemoryTombstoneFallbackSeed = null
-                }
-                synchronized(cloudSessionLock) {
-                    inMemoryCloudSessionFallbackSeed?.let { Arrays.fill(it, 0.toByte()) }
-                    inMemoryCloudSessionFallbackSeed = null
                 }
             },
             "withyou-sync-dispose",
@@ -757,18 +704,9 @@ class CoupleSyncChannelController(
         internal const val UNBOUND_TOMBSTONE_PROOF_KEY_PREFIX = "tombstone_key_"
         internal const val UNBOUND_TOMBSTONE_PROOF_WRAPPED_PREFIX = "tombstone_key_wrap_"
         internal const val TOMBSTONE_WRAP_BACKEND_PIN_PREF = "tombstone_wrap_backend_pin_v1"
-        internal const val CLOUD_SESSION_PREFS_NAME = "withyou_cloud_session_secure_v1"
-        internal const val CLOUD_SESSION_KEYSTORE_ALIAS = "withyou_cloud_session_wrap_v1"
-        internal const val CLOUD_SESSION_FALLBACK_SEED_FILE = ".withyou_cloud_session_seed.bin"
-        internal const val CLOUD_SESSION_WRAP_BACKEND_PIN_PREF = "cloud_session_wrap_backend_pin_v1"
-        internal const val CLOUD_SESSION_ENTRY_PREFIX = "cs_"
-        internal const val CLOUD_SESSION_RECORD_FORMAT_VERSION = 1
-        internal const val MAX_CLOUD_SESSION_FIELD_BYTES = 16 * 1024
-        internal const val MAX_CLOUD_SESSION_PAYLOAD_BYTES = 64 * 1024
         internal const val ANDROID_KEYSTORE_PROVIDER = "AndroidKeyStore"
         internal const val KEYSTORE_ALIAS = "withyou_couple_master_wrap_v1"
         internal const val TOMBSTONE_KEYSTORE_ALIAS = "withyou_couple_tombstone_wrap_v1"
-        internal const val WEBDAV_KEYSTORE_ALIAS = "withyou_webdav_cred_key_v1"
         internal const val DEVICE_REVOCATION_PREFS_NAME = "withyou_device_revocation_markers_v1"
         internal const val REVOCATION_MARKER_PREFIX = "rev|"
         internal const val MAX_REVOCATION_MARKERS = 128
@@ -785,8 +723,6 @@ class CoupleSyncChannelController(
         internal const val WRAP_MODE_FALLBACK_PBKDF2 = "pbkdf2_fallback_v1"
         internal const val TOMBSTONE_WRAP_MODE_KEYSTORE_GCM = "tomb_ks_aes_gcm_v1"
         internal const val TOMBSTONE_WRAP_MODE_FALLBACK_PBKDF2 = "tomb_pbkdf2_fb_v1"
-        internal const val CLOUD_SESSION_WRAP_MODE_KEYSTORE_GCM = "cs_ks_aes_gcm_v1"
-        internal const val CLOUD_SESSION_WRAP_MODE_FALLBACK_PBKDF2 = "cs_pbkdf2_fb_v1"
 
         /**
          * P1-R3-01: 严格识别 `tombstonePrefs` 中的真实墓碑时间戳键（`tombstone_<spaceIdHash>`），

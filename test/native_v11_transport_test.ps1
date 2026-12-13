@@ -12,9 +12,8 @@ $lanExtSources = @(
     (Join-Path $kotlinDir 'LanSyncServerDiscoveryExt.kt'),
     (Join-Path $kotlinDir 'LanSyncNetworkHelpers.kt')
 )
-$webDavSource = Join-Path $kotlinDir 'WebDavSyncController.kt'
 
-foreach ($src in (@($lanSource, $webDavSource) + $lanExtSources)) {
+foreach ($src in (@($lanSource) + $lanExtSources)) {
     if (!(Test-Path $src)) {
         throw "Required Kotlin source not found at $src"
     }
@@ -301,8 +300,6 @@ object Log {
 import android.content.Context
 import com.withyou.couple_photo_prototype.LanSyncProtocolSpec
 import com.withyou.couple_photo_prototype.LanSyncServerController
-import com.withyou.couple_photo_prototype.WebDavSyncController
-import com.withyou.couple_photo_prototype.WebDavSyncSpec
 import java.io.ByteArrayInputStream
 import java.io.EOFException
 import java.io.File
@@ -658,12 +655,12 @@ object V11TransportNativeTest {
                 blockedPublicAndSpecialIps.all { !LanSyncProtocolSpec.isAllowedLanAddress(it) },
                 "leaked=${blockedPublicAndSpecialIps.filter { LanSyncProtocolSpec.isAllowedLanAddress(it) }}",
             )
-        }
+
 
         // =====================================================================
         // 5. LAN 配对二维码 JSON 编解码与 10 分钟过期校验
         // =====================================================================
-        run {
+
             val baseTime = 1_770_000_000_000L
             val pubKeyB64 = LanSyncProtocolSpec.encodeBase64(ByteArray(32) { (it + 1).toByte() })
             val payload = LanSyncProtocolSpec.PairingQrPayload(
@@ -678,6 +675,10 @@ object V11TransportNativeTest {
                 expiresAtMs = baseTime + LanSyncProtocolSpec.PAIRING_QR_TTL_MS,
             )
             val encodedJson = LanSyncProtocolSpec.encodePairingQrJson(payload)
+            for (host in blockedPublicAndSpecialIps) {
+                assertTrue("Reject non-LAN host in scanned QR [$host]",
+                    LanSyncProtocolSpec.decodeAndValidatePairingQr(encodedJson.replace(payload.host, host), nowMs = baseTime) == null)
+            }
             val decoded = LanSyncProtocolSpec.decodePairingQrJson(encodedJson)
             assertTrue(
                 "Pairing QR JSON round-trips cleanly including escaped Chinese/quote/backslash deviceName",
@@ -713,274 +714,6 @@ object V11TransportNativeTest {
         }
 
         // =====================================================================
-        // 6. WebDAV 严格 HTTPS 强制校验与防 SSRF
-        // =====================================================================
-        run {
-            val jgy = WebDavSyncSpec.validateHttpsEndpoint("https://dav.jianguoyun.com/dav")
-            val nc = WebDavSyncSpec.validateHttpsEndpoint("https://cloud.withyou.app:8443/remote.php/dav/files/alice/")
-            assertTrue(
-                "validateHttpsEndpoint accepts valid public HTTPS WebDAV URLs and normalizes trailing slash",
-                jgy.normalizedBaseUrl == "https://dav.jianguoyun.com/dav/" &&
-                    jgy.port == 443 &&
-                    nc.normalizedBaseUrl == "https://cloud.withyou.app:8443/remote.php/dav/files/alice/" &&
-                    nc.port == 8443,
-                "jgy=$jgy, nc=$nc",
-            )
-
-            val blockedUrls = listOf(
-                // 明文与非法协议
-                "http://dav.jianguoyun.com/dav/",
-                "HTTP://cloud.example.com/dav/",
-                "file:///etc/passwd",
-                "ftp://dav.example.com/",
-                "ws://dav.example.com/",
-                // 空主机、内嵌凭据、query/fragment、路径穿越
-                "",
-                "https://",
-                "https:///dav/",
-                "https://alice:supersecret@dav.jianguoyun.com/dav/",
-                "https://dav.jianguoyun.com/dav/?foo=bar",
-                "https://dav.jianguoyun.com/dav/#frag",
-                "https://dav.jianguoyun.com/dav/../admin/",
-                "https://dav.jianguoyun.com/dav/%2e%2e/admin/",
-                "https://dav.jianguoyun.com/dav/private_vault/",
-                // SSRF 环回、云元数据、混淆 IP、默认拦截私网 IP
-                "https://127.0.0.1/dav/",
-                "https://localhost/dav/",
-                "https://sub.localhost/dav/",
-                "https://[::1]/dav/",
-                "https://0.0.0.0/dav/",
-                "https://169.254.169.254/latest/meta-data/",
-                "https://metadata.google.internal/computeMetadata/v1/",
-                "https://2130706433/dav/",
-                "https://0x7f000001/dav/",
-                "https://0177.0.0.1/dav/",
-                "https://192.168.1.10/dav/",
-                "https://10.0.0.8/dav/",
-                "https://172.16.0.9/dav/",
-                "https://[fd00::1]/dav/",
-                "https://[fe80::1]/dav/",
-            )
-            assertTrue(
-                "WebDAV strict HTTPS validator rejects cleartext HTTP, embedded creds, traversal, vault & SSRF targets",
-                blockedUrls.all { !WebDavSyncSpec.isValidHttpsEndpoint(it, allowPrivateLanHttps = false) },
-                "leaked=${blockedUrls.filter { WebDavSyncSpec.isValidHttpsEndpoint(it, allowPrivateLanHttps = false) }}",
-            )
-
-            val nasAllowed = WebDavSyncSpec.isValidHttpsEndpoint("https://192.168.1.10:5006/dav/", allowPrivateLanHttps = true) &&
-                WebDavSyncSpec.isValidHttpsEndpoint("https://10.0.0.5/dav/", allowPrivateLanHttps = true) &&
-                WebDavSyncSpec.isValidHttpsEndpoint("https://[fd12:3456::1]:5006/dav/", allowPrivateLanHttps = true)
-            val nasStillBlocksLoopbackAndMetadata =
-                !WebDavSyncSpec.isValidHttpsEndpoint("https://127.0.0.1:5006/dav/", allowPrivateLanHttps = true) &&
-                    !WebDavSyncSpec.isValidHttpsEndpoint("https://localhost:5006/dav/", allowPrivateLanHttps = true) &&
-                    !WebDavSyncSpec.isValidHttpsEndpoint("https://[::1]:5006/dav/", allowPrivateLanHttps = true) &&
-                    !WebDavSyncSpec.isValidHttpsEndpoint("https://169.254.169.254/dav/", allowPrivateLanHttps = true) &&
-                    !WebDavSyncSpec.isValidHttpsEndpoint("http://192.168.1.10:5006/dav/", allowPrivateLanHttps = true)
-            assertTrue(
-                "allowPrivateLanHttps=true permits HTTPS home NAS while permanently blocking loopback, metadata & HTTP",
-                nasAllowed && nasStillBlocksLoopbackAndMetadata,
-            )
-        }
-
-        // =====================================================================
-        // 7. WebDAV 无锁目录路径、路径穿越防线、暗室硬隔离与预设配置
-        // =====================================================================
-        run {
-            val shaUpper = "A1B2C3D4".repeat(8)
-            val opPath = WebDavSyncSpec.buildOpLogRelativePath("member_alice", "000042_hlc_1770000001")
-            val blobPath = WebDavSyncSpec.buildBlobRelativePath(shaUpper)
-            val endpoint = WebDavSyncSpec.validateHttpsEndpoint("https://dav.jianguoyun.com/dav/")
-            val fullOpUrl = WebDavSyncSpec.resolveRemoteUrl(endpoint, "WithYouSync", opPath)
-            val fullBlobUrl = WebDavSyncSpec.resolveRemoteUrl(endpoint, "Apps/WithYouSync", blobPath)
-            assertTrue(
-                "Lock-free paths ops/<memberId>/<cursor>.enc & blobs/<sha256>.enc build and resolve cleanly",
-                opPath == "ops/member_alice/000042_hlc_1770000001.enc" &&
-                    blobPath == "blobs/${shaUpper.lowercase()}.enc" &&
-                    fullOpUrl == "https://dav.jianguoyun.com/dav/WithYouSync/ops/member_alice/000042_hlc_1770000001.enc" &&
-                    fullBlobUrl == "https://dav.jianguoyun.com/dav/Apps/WithYouSync/blobs/${shaUpper.lowercase()}.enc",
-                "fullOpUrl=$fullOpUrl, fullBlobUrl=$fullBlobUrl",
-            )
-
-            val traversalVectors = listOf(
-                "../evil.enc",
-                "ops/../blobs/a.enc",
-                "ops/alice/../../etc/passwd",
-                "ops/alice/%2e%2e/evil.enc",
-                "ops/alice/%252e%252e/evil.enc",
-                "ops/alice/a%5cb.enc",
-                "ops/alice/a\\b.enc",
-                "ops/alice/a\u0000b.enc",
-                "ops/alice/a.enc?x=1",
-                "ops/alice/a.enc#h",
-                "/ops/alice/1.enc",
-                "other/dir/1.enc",
-                "blobs/not_a_sha256.enc",
-                "ops/alice/not_encrypted.json",
-            )
-            assertTrue(
-                "isSafeRelativeSyncPath blocks all 14 path traversal, encoding, null-byte & out-of-namespace vectors",
-                traversalVectors.all { !WebDavSyncSpec.isSafeRelativeSyncPath(it) },
-                "leaked=${traversalVectors.filter { WebDavSyncSpec.isSafeRelativeSyncPath(it) }}",
-            )
-
-            assertThrows("buildOpLogRelativePath blocks '..' in memberId") {
-                WebDavSyncSpec.buildOpLogRelativePath("../alice", "c1")
-            }
-            assertThrows("buildOpLogRelativePath blocks vault memberId (Vault isolation)") {
-                WebDavSyncSpec.buildOpLogRelativePath("vault_secret", "c1")
-            }
-            assertThrows("buildOpLogRelativePath blocks vault cursor (Vault isolation)") {
-                WebDavSyncSpec.buildOpLogRelativePath("member_a", "private_vault_001")
-            }
-            assertThrows("sanitizeRootFolder blocks vault root folder (Vault isolation)") {
-                WebDavSyncSpec.sanitizeRootFolder("WithYou/PrivateVault")
-            }
-            assertThrows("buildBlobRelativePath rejects non-64-hex sha256") {
-                WebDavSyncSpec.buildBlobRelativePath("abc123")
-            }
-
-            val presetIds = WebDavSyncSpec.PRESETS.map { it.id }.toSet()
-            assertTrue(
-                "WebDAV presets cover Jianguoyun, Nextcloud & Custom with valid HTTPS templates",
-                presetIds == setOf(
-                    WebDavSyncSpec.WebDavPresetId.JIANGUOYUN,
-                    WebDavSyncSpec.WebDavPresetId.NEXTCLOUD,
-                    WebDavSyncSpec.WebDavPresetId.CUSTOM,
-                ) &&
-                    WebDavSyncSpec.presetById("jianguoyun").defaultEndpointUrl == "https://dav.jianguoyun.com/dav/" &&
-                    WebDavSyncSpec.presetById("nextcloud").defaultEndpointUrl.startsWith("https://") &&
-                    WebDavSyncSpec.presetById("unknown").id == WebDavSyncSpec.WebDavPresetId.CUSTOM,
-            )
-        }
-
-        // =====================================================================
-        // 8. WebDAV Basic Auth 编码、脱敏日志与 XML PROPFIND 解析（含 XXE 防御）
-        // =====================================================================
-        run {
-            // RFC 7617 §2 官方测试向量: Aladdin:open sesame -> QWxhZGRpbjpvcGVuIHNlc2FtZQ==
-            val rfcHeader = WebDavSyncSpec.buildBasicAuthHeader("Aladdin", "open sesame")
-            val utf8Header = WebDavSyncSpec.buildBasicAuthHeader("alice@example.com", "密码#2026!")
-            val decodedUtf8 = WebDavSyncSpec.decodeBase64OrNull(utf8Header.removePrefix("Basic "))
-                ?.let { String(it, StandardCharsets.UTF_8) }
-            assertTrue(
-                "Basic Auth matches RFC 7617 official vector and encodes UTF-8 credentials losslessly",
-                rfcHeader == "Basic QWxhZGRpbjpvcGVuIHNlc2FtZQ==" &&
-                    decodedUtf8 == "alice@example.com:密码#2026!",
-                "rfcHeader=$rfcHeader, decodedUtf8=$decodedUtf8",
-            )
-
-            assertThrows("buildBasicAuthHeader blocks ':' in username") {
-                WebDavSyncSpec.buildBasicAuthHeader("alice:bob", "pass123")
-            }
-            assertThrows("buildBasicAuthHeader blocks CRLF injection in password") {
-                WebDavSyncSpec.buildBasicAuthHeader("alice", "pass\r\nX-Evil: 1")
-            }
-
-            val secretPwd = "AppPwd_987654321"
-            val auth = WebDavSyncSpec.buildBasicAuthHeader("alice@jianguoyun.com", secretPwd)
-            val rawLog = "Failed req Authorization: $auth url=https://alice:$secretPwd@dav.jianguoyun.com/dav/ password=$secretPwd raw=$auth"
-            val redacted = WebDavSyncSpec.redactForLog(rawLog, secretPassword = secretPwd, authHeader = auth)
-            val maskedUser = WebDavSyncSpec.maskUsernameForLog("alice@jianguoyun.com")
-            assertTrue(
-                "redactForLog strips raw password, Basic/Bearer headers & URL creds; maskUsernameForLog obscures local part",
-                !redacted.contains(secretPwd) &&
-                    !redacted.contains(auth.removePrefix("Basic ")) &&
-                    redacted.contains("[REDACTED]") &&
-                    maskedUser == "al***@jianguoyun.com",
-                "redacted=$redacted, maskedUser=$maskedUser",
-            )
-
-            val jianguoyunXml = """<?xml version="1.0" encoding="utf-8"?>
-<d:multistatus xmlns:d="DAV:">
-  <d:response>
-    <d:href>/dav/WithYouSync/ops/member_a/</d:href>
-    <d:propstat>
-      <d:prop>
-        <d:resourcetype><d:collection/></d:resourcetype>
-      </d:prop>
-      <d:status>HTTP/1.1 200 OK</d:status>
-    </d:propstat>
-  </d:response>
-  <d:response>
-    <d:href>/dav/WithYouSync/ops/member_a/0001_hlc.enc</d:href>
-    <d:propstat>
-      <d:prop>
-        <d:resourcetype/>
-        <d:getcontentlength>4096</d:getcontentlength>
-        <d:getetag>"etag-001"</d:getetag>
-        <d:getlastmodified>Sun, 06 Dec 2026 10:00:00 GMT</d:getlastmodified>
-      </d:prop>
-      <d:status>HTTP/1.1 200 OK</d:status>
-    </d:propstat>
-  </d:response>
-  <d:response>
-    <d:href>/dav/WithYouSync/ops/member_a/0002_%E5%90%8C%E6%A1%86.enc</d:href>
-    <d:propstat>
-      <d:prop>
-        <d:resourcetype/>
-        <d:getcontentlength>8192</d:getcontentlength>
-      </d:prop>
-    </d:propstat>
-  </d:response>
-  <d:response>
-    <d:href>/dav/WithYouSync/ops/member_a/../vault/leak.enc</d:href>
-    <d:propstat><d:prop><d:getcontentlength>99</d:getcontentlength></d:prop></d:propstat>
-  </d:response>
-  <d:response>
-    <d:href>/dav/WithYouSync/ops/member_a/private_vault_01.enc</d:href>
-    <d:propstat><d:prop><d:getcontentlength>99</d:getcontentlength></d:prop></d:propstat>
-  </d:response>
-</d:multistatus>"""
-            val entries = WebDavSyncSpec.parsePropfindResponse(
-                xmlText = jianguoyunXml,
-                baseCollectionPath = "/dav/WithYouSync/ops/member_a/",
-            )
-            assertTrue(
-                "parsePropfindResponse parses Jianguoyun XML, filters self collection, decodes UTF-8 href & drops traversal/vault entries",
-                entries.size == 2 &&
-                    entries[0].normalizedName == "0001_hlc.enc" &&
-                    entries[0].contentLength == 4096L &&
-                    entries[0].etag == "\"etag-001\"" &&
-                    !entries[0].isCollection &&
-                    entries[1].normalizedName == "0002_同框.enc" &&
-                    entries[1].contentLength == 8192L,
-                "entries=$entries",
-            )
-
-            // Nextcloud / Apache 大写前缀 D: + 无前缀兼容性测试
-            val nextcloudXml = """<?xml version="1.0" encoding="utf-8"?>
-<D:multistatus xmlns:D="DAV:">
-  <D:response>
-    <D:href>https://cloud.example.com/remote.php/dav/files/alice/WithYouSync/blobs/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa.enc</D:href>
-    <D:propstat>
-      <D:prop>
-        <D:resourcetype/>
-        <D:getcontentlength>16384</D:getcontentlength>
-      </D:prop>
-    </D:propstat>
-  </D:response>
-</D:multistatus>"""
-            val ncEntries = WebDavSyncSpec.parsePropfindResponse(nextcloudXml)
-            assertTrue(
-                "parsePropfindResponse handles D: namespace prefix and absolute HTTPS href URLs",
-                ncEntries.size == 1 &&
-                    ncEntries[0].normalizedName == "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa.enc" &&
-                    ncEntries[0].contentLength == 16384L,
-                "ncEntries=$ncEntries",
-            )
-
-            val xxeXml = """<?xml version="1.0" encoding="utf-8"?>
-<!DOCTYPE foo [ <!ENTITY xxe SYSTEM "file:///etc/passwd"> ]>
-<d:multistatus xmlns:d="DAV:"><d:response><d:href>&xxe;</d:href></d:response></d:multistatus>"""
-            var xxeBlocked = false
-            try {
-                WebDavSyncSpec.parsePropfindResponse(xxeXml)
-            } catch (_: SecurityException) {
-                xxeBlocked = true
-            }
-            assertTrue("parsePropfindResponse strictly blocks XXE/DOCTYPE XML payloads", xxeBlocked)
-        }
-
         // =====================================================================
         // 9. 运行时控制器零外联/加密存储/SSRF 门禁 + API 24 静态合规核验
         // =====================================================================
@@ -1012,102 +745,6 @@ object V11TransportNativeTest {
             lanController.close()
             assertTrue("LanSyncServerController stop/close are idempotent with zero traffic leaked", lanSent.get() == 0L && lanRecv.get() == 0L)
 
-            val davSent = AtomicLong(0L)
-            val davRecv = AtomicLong(0L)
-            val davController = WebDavSyncController(
-                context = ctx,
-                onTraffic = { s, r ->
-                    davSent.addAndGet(s)
-                    davRecv.addAndGet(r)
-                },
-            )
-            assertTrue(
-                "WebDavSyncController starts unconfigured with 0 network traffic",
-                !davController.isConfigured() &&
-                    davController.loadConfig() == null &&
-                    davSent.get() == 0L &&
-                    davRecv.get() == 0L,
-            )
-            assertThrows("WebDavSyncController.saveConfig rejects cleartext http:// URL") {
-                davController.saveConfig(
-                    endpointUrl = "http://dav.jianguoyun.com/dav/",
-                    username = "alice@example.com",
-                    password = "MySecretAppPassword!42",
-                )
-            }
-            davController.saveConfig(
-                endpointUrl = "https://dav.jianguoyun.com/dav/",
-                rootFolder = "WithYouSync",
-                username = "alice@example.com",
-                password = "MySecretAppPassword!42",
-                presetId = "jianguoyun",
-            )
-            val savedCfg = davController.loadConfig()
-            val rawPrefs = ctx.inspectPreferences("withyou_webdav_secure_prefs")
-            val prefsDump = rawPrefs.values.joinToString("|") { it?.toString().orEmpty() }
-            assertTrue(
-                "WebDavSyncController encrypts password via fallback AES-256-GCM when Keystore unavailable (never plaintext in SharedPreferences)",
-                davController.isConfigured() &&
-                    savedCfg != null &&
-                    savedCfg.hasPassword &&
-                    savedCfg.endpointUrl == "https://dav.jianguoyun.com/dav/" &&
-                    !prefsDump.contains("MySecretAppPassword!42") &&
-                    rawPrefs["password_enc_mode"] == "pbkdf2_fallback_v1" &&
-                    davSent.get() == 0L &&
-                    davRecv.get() == 0L,
-                "savedCfg=$savedCfg, encMode=${rawPrefs["password_enc_mode"]}",
-            )
-            davController.clearConfig()
-            val seedAfterClear = File(sandboxDir, ".withyou_webdav_seed.bin")
-            assertTrue(
-                "WebDavSyncController.clearConfig wipes stored credentials and deletes fallback seed file",
-                !davController.isConfigured() && !seedAfterClear.exists(),
-            )
-
-            // #12-1 回归：DelegatingHttpsURLConnection 双层代理链 method 递归穿透测试
-            open class FakeBaseConn {
-                @Suppress("unused")
-                protected var method: String = "GET"
-                fun inspectMethod(): String = method
-            }
-            class FakeInnerHttpConn : FakeBaseConn()
-            class FakeDelegatingHttpsConn(
-                @Suppress("unused") val delegate: FakeInnerHttpConn,
-            ) : FakeBaseConn()
-
-            val innerConn = FakeInnerHttpConn()
-            val outerConn = FakeDelegatingHttpsConn(innerConn)
-            val propfindApplied = WebDavSyncController.applyWebDavMethodReflectively(outerConn, "PROPFIND")
-            val propfindBothUpdated = outerConn.inspectMethod() == "PROPFIND" && innerConn.inspectMethod() == "PROPFIND"
-            val mkcolApplied = WebDavSyncController.applyWebDavMethodReflectively(outerConn, "MKCOL")
-            val mkcolBothUpdated = outerConn.inspectMethod() == "MKCOL" && innerConn.inspectMethod() == "MKCOL"
-            assertTrue(
-                "WebDavSyncController.applyWebDavMethodReflectively updates BOTH outer wrapper and inner delegate for PROPFIND/MKCOL",
-                propfindApplied && propfindBothUpdated && mkcolApplied && mkcolBothUpdated,
-                "outer=${outerConn.inspectMethod()}, inner=${innerConn.inspectMethod()}",
-            )
-
-            // #12-2 回归：DNS 解析后目标 IP 二次 SSRF 复检（防御 nip.io / localtest.me / DNS Rebinding）
-            val dnsBlockedAlways = listOf(
-                "127.0.0.1", "127.0.0.2", "0.0.0.0", "169.254.169.254", "169.254.10.2",
-                "100.64.0.1", "224.0.0.1", "::1", "::", "fe80::1", "fe80::1%wlan0",
-                "ff02::1", "::ffff:127.0.0.1", "::ffff:7f00:1",
-            )
-            assertTrue(
-                "isResolvedIpAllowedForWebDav blocks all loopback/metadata/CGNAT/link-local/mapped IPs and gates private LAN IPs",
-                WebDavSyncSpec.isResolvedIpAllowedForWebDav("8.8.8.8", allowPrivateLanHttps = false) &&
-                    WebDavSyncSpec.isResolvedIpAllowedForWebDav("2400:3200::1", allowPrivateLanHttps = false) &&
-                    !WebDavSyncSpec.isResolvedIpAllowedForWebDav("192.168.1.10", allowPrivateLanHttps = false) &&
-                    !WebDavSyncSpec.isResolvedIpAllowedForWebDav("10.0.0.5", allowPrivateLanHttps = false) &&
-                    !WebDavSyncSpec.isResolvedIpAllowedForWebDav("fd00::1", allowPrivateLanHttps = false) &&
-                    WebDavSyncSpec.isResolvedIpAllowedForWebDav("192.168.1.10", allowPrivateLanHttps = true) &&
-                    WebDavSyncSpec.isResolvedIpAllowedForWebDav("fd00::1", allowPrivateLanHttps = true) &&
-                    dnsBlockedAlways.all {
-                        !WebDavSyncSpec.isResolvedIpAllowedForWebDav(it, allowPrivateLanHttps = false) &&
-                            !WebDavSyncSpec.isResolvedIpAllowedForWebDav(it, allowPrivateLanHttps = true)
-                    },
-            )
-
             // 静态源码 API 24 & 合规门禁检查（剥离注释后仅校验真实代码行）
             fun stripComments(src: String): String = src.lines()
                 .map { it.trim() }
@@ -1117,17 +754,11 @@ object V11TransportNativeTest {
                 File(repoRoot, "android/app/src/main/kotlin/com/withyou/couple_photo_prototype/LanSyncServerController.kt")
                     .readText(StandardCharsets.UTF_8),
             )
-            val davCode = stripComments(
-                File(repoRoot, "android/app/src/main/kotlin/com/withyou/couple_photo_prototype/WebDavSyncController.kt")
-                    .readText(StandardCharsets.UTF_8),
-            )
             assertTrue(
                 "Native transport sources strictly avoid API 26 java.util.Base64 and stay zero external Gradle deps",
                 !lanCode.contains("java.util.Base64") &&
-                    !davCode.contains("java.util.Base64") &&
                     !lanCode.contains("HttpURLConnection") &&
-                    davCode.contains("HttpsURLConnection") &&
-                    davCode.contains("instanceFollowRedirects = false"),
+                !lanCode.contains("HttpsURLConnection"),
             )
         }
 
@@ -1299,29 +930,6 @@ object V11TransportNativeTest {
                 "staticLanIp=$staticLanIp",
             )
 
-            // WebDAV 同账号多设备目录（手机 + 平板 ops/<selfMemberId>/ 与伴侣 ops/<partnerMemberId>/）解析
-            val selfDirPath = WebDavSyncSpec.buildMemberOpsDirPath("member_alice")
-            val partnerDirPath = WebDavSyncSpec.buildMemberOpsDirPath("member_bob")
-            val selfOpsXml = """<?xml version="1.0" encoding="utf-8"?>
-<d:multistatus xmlns:d="DAV:">
-  <d:response><d:href>/dav/WithYouSync/ops/member_alice/</d:href><d:propstat><d:prop><d:resourcetype><d:collection/></d:resourcetype></d:prop></d:propstat></d:response>
-  <d:response><d:href>/dav/WithYouSync/ops/member_alice/0001_phone_a.enc</d:href><d:propstat><d:prop><d:getcontentlength>1024</d:getcontentlength></d:prop></d:propstat></d:response>
-  <d:response><d:href>/dav/WithYouSync/ops/member_alice/0002_tablet_a.enc</d:href><d:propstat><d:prop><d:getcontentlength>2048</d:getcontentlength></d:prop></d:propstat></d:response>
-</d:multistatus>"""
-            val partnerOpsXml = """<?xml version="1.0" encoding="utf-8"?>
-<d:multistatus xmlns:d="DAV:">
-  <d:response><d:href>/dav/WithYouSync/ops/member_bob/</d:href><d:propstat><d:prop><d:resourcetype><d:collection/></d:resourcetype></d:prop></d:propstat></d:response>
-  <d:response><d:href>/dav/WithYouSync/ops/member_bob/0001_phone_b.enc</d:href><d:propstat><d:prop><d:getcontentlength>1536</d:getcontentlength></d:prop></d:propstat></d:response>
-</d:multistatus>"""
-            val selfEntries = WebDavSyncSpec.parsePropfindResponse(selfOpsXml, "/dav/WithYouSync/ops/member_alice/")
-            val partnerEntries = WebDavSyncSpec.parsePropfindResponse(partnerOpsXml, "/dav/WithYouSync/ops/member_bob/")
-            assertTrue(
-                "WebDAV multi-device directory listing parses both partner and self member ops cleanly",
-                selfDirPath == "ops/member_alice/" &&
-                    partnerDirPath == "ops/member_bob/" &&
-                    selfEntries.map { it.normalizedName } == listOf("0001_phone_a.enc", "0002_tablet_a.enc") &&
-                    partnerEntries.map { it.normalizedName } == listOf("0001_phone_b.enc"),
-            )
 
             // 真实 LAN 双向复用入站连接回发帧 + V112-P0-01 严禁非空 peerId 跨设备回退 + 双端互连防死锁实测（禁止无网卡静默跳过）
             assertTrue(
@@ -2332,48 +1940,6 @@ object V11TransportNativeTest {
                 "boundaryOkDecoded=$boundaryOkDecoded",
             )
 
-            // 13.5 WebDavSyncController.listOpsMemberDirectories 运行时静默与 ops/ 1v1 成员名册审计 + UA WithYouSync/11.7
-            val auditDavSent = AtomicLong(0L)
-            val auditDavRecv = AtomicLong(0L)
-            val auditDavCtrl = WebDavSyncController(
-                context = Context(File(sandboxDir, "dav_audit_members").apply { mkdirs() }),
-                onTraffic = { s, r -> auditDavSent.addAndGet(s); auditDavRecv.addAndGet(r) },
-            )
-            val unconfiguredMembersRes = auditDavCtrl.listOpsMemberDirectories()
-            val opsRootAuditXml = """<?xml version="1.0" encoding="utf-8"?>
-<d:multistatus xmlns:d="DAV:">
-  <d:response><d:href>/dav/WithYouSync/ops/</d:href><d:propstat><d:prop><d:resourcetype><d:collection/></d:resourcetype></d:prop></d:propstat></d:response>
-  <d:response><d:href>/dav/WithYouSync/ops/member_alice/</d:href><d:propstat><d:prop><d:resourcetype><d:collection/></d:resourcetype></d:prop></d:propstat></d:response>
-  <d:response><d:href>/dav/WithYouSync/ops/member_bob/</d:href><d:propstat><d:prop><d:resourcetype><d:collection/></d:resourcetype></d:prop></d:propstat></d:response>
-  <d:response><d:href>/dav/WithYouSync/ops/member_intruder_3/</d:href><d:propstat><d:prop><d:resourcetype><d:collection/></d:resourcetype></d:prop></d:propstat></d:response>
-  <d:response><d:href>/dav/WithYouSync/ops/private_vault/</d:href><d:propstat><d:prop><d:resourcetype><d:collection/></d:resourcetype></d:prop></d:propstat></d:response>
-  <d:response><d:href>/dav/WithYouSync/ops/stray_note.enc</d:href><d:propstat><d:prop><d:resourcetype/></d:prop></d:propstat></d:response>
-  <d:response><d:href>/dav/WithYouSync/ops/../escape/</d:href><d:propstat><d:prop><d:resourcetype><d:collection/></d:resourcetype></d:prop></d:propstat></d:response>
-</d:multistatus>"""
-            val opsRootEntries = WebDavSyncSpec.parsePropfindResponse(
-                xmlText = opsRootAuditXml,
-                baseCollectionPath = "/dav/WithYouSync/ops/",
-                expectedHost = "dav.jianguoyun.com",
-            )
-            val extractedMembers = opsRootEntries
-                .filter { it.isCollection }
-                .map { it.normalizedName.trim().trimEnd('/') }
-                .filter { WebDavSyncSpec.isValidMemberId(it) }
-                .distinct()
-            val davSrcText = File(repoRoot, "android/app/src/main/kotlin/com/withyou/couple_photo_prototype/WebDavSyncController.kt")
-                .readText(StandardCharsets.UTF_8)
-            assertTrue(
-                "WebDavSyncController.listOpsMemberDirectories stays Fail-Closed when unconfigured, extracts valid ops/ member dirs for 3rd-party audit, and uses UA WithYouSync/11.7",
-                !unconfiguredMembersRes.ok &&
-                    unconfiguredMembersRes.statusCode == 0 &&
-                    unconfiguredMembersRes.data == null &&
-                    auditDavSent.get() == 0L &&
-                    auditDavRecv.get() == 0L &&
-                    extractedMembers == listOf("member_alice", "member_bob", "member_intruder_3") &&
-                    davSrcText.contains("WithYouSync/11.7") &&
-                    davSrcText.contains("fun listOpsMemberDirectories()"),
-                "unconf=$unconfiguredMembersRes, extractedMembers=$extractedMembers",
-            )
 
             // 14.1 V11.8-5185 P1-1: networkWatchLoop 捕获 Wi-Fi 断开(非空->全空)、恢复 Wi-Fi 与切个人热点，
             // 立即清空 boundHost 防幽灵地址、派发 onLocalNetworkChangedListener 并触发 UDP 刷新
@@ -2452,247 +2018,6 @@ object V11TransportNativeTest {
                 netWatchSrv.close()
             }
 
-            // 14.2 V11.8-5185 P1-3(a): WebDAV 缺失本地凭据返回 WEBDAV_CREDENTIALS_MISSING，DNS/TLS/Timeout/5xx/401/403 精准区分绝不误标
-            val missingCredDav = WebDavSyncController(
-                context = Context(File(sandboxDir, "p1_3_missing_cred").apply { mkdirs() }),
-                onTraffic = { _, _ -> },
-            )
-            val missingResults = listOf(
-                missingCredDav.testConnection(),
-                missingCredDav.ensureRemoteDirectories("member_a"),
-                missingCredDav.mkcol("ops/"),
-                missingCredDav.propfind("ops/"),
-                missingCredDav.listOpsMemberDirectories(),
-                missingCredDav.putOpLog("member_a", "000000000000001_a", byteArrayOf(1, 2, 3)),
-                missingCredDav.getOpLog("member_a", "000000000000001_a"),
-                missingCredDav.deleteResource("ops/member_a/000000000000001_a.enc"),
-            )
-            val allMissingTagged = missingResults.all { r ->
-                !r.ok &&
-                    r.statusCode == 0 &&
-                    r.errorMessage == "WebDAV not configured" &&
-                    r.errorCode == WebDavSyncSpec.ERROR_CODE_CREDENTIALS_MISSING
-            }
-            val dnsCode = WebDavSyncSpec.classifyTransportThrowableErrorCode(java.net.UnknownHostException("dav.missing.invalid"))
-            val wrappedDnsCode = WebDavSyncSpec.classifyTransportThrowableErrorCode(
-                java.io.IOException("connect wrap", java.net.UnknownHostException("dav.missing.invalid")),
-            )
-            val tlsCode = WebDavSyncSpec.classifyTransportThrowableErrorCode(javax.net.ssl.SSLHandshakeException("cert expired"))
-            val wrappedTlsCode = WebDavSyncSpec.classifyTransportThrowableErrorCode(
-                java.io.IOException("Pinned TLS connect failed", javax.net.ssl.SSLPeerUnverifiedException("hostname mismatch")),
-            )
-            val certCode = WebDavSyncSpec.classifyTransportThrowableErrorCode(java.security.cert.CertificateException("bad cert"))
-            val timeoutCode = WebDavSyncSpec.classifyTransportThrowableErrorCode(java.net.SocketTimeoutException("read timed out"))
-            val netCode = WebDavSyncSpec.classifyTransportThrowableErrorCode(java.net.ConnectException("connection refused"))
-            val http401 = WebDavSyncSpec.classifyHttpStatusErrorCode(401)
-            val http403 = WebDavSyncSpec.classifyHttpStatusErrorCode(403)
-            val http503 = WebDavSyncSpec.classifyHttpStatusErrorCode(503)
-            val http207 = WebDavSyncSpec.classifyHttpStatusErrorCode(207)
-            assertTrue(
-                "V11.8-P1-3(a) unconfigured WebDAV returns WEBDAV_CREDENTIALS_MISSING while DNS/TLS/timeout/network/HTTP errors are distinctly classified",
-                allMissingTagged &&
-                    dnsCode == WebDavSyncSpec.ERROR_CODE_DNS &&
-                    wrappedDnsCode == WebDavSyncSpec.ERROR_CODE_DNS &&
-                    tlsCode == WebDavSyncSpec.ERROR_CODE_TLS &&
-                    wrappedTlsCode == WebDavSyncSpec.ERROR_CODE_TLS &&
-                    certCode == WebDavSyncSpec.ERROR_CODE_TLS &&
-                    timeoutCode == WebDavSyncSpec.ERROR_CODE_TIMEOUT &&
-                    netCode == WebDavSyncSpec.ERROR_CODE_NETWORK_UNREACHABLE &&
-                    http401 == "http_401" &&
-                    http403 == "http_403" &&
-                    http503 == "http_503" &&
-                    http207 == null &&
-                    listOf(dnsCode, tlsCode, timeoutCode, netCode, http401, http403, http503).none {
-                        it == WebDavSyncSpec.ERROR_CODE_CREDENTIALS_MISSING
-                    },
-                "allMissing=$allMissingTagged, dns=$dnsCode/$wrappedDnsCode, tls=$tlsCode/$wrappedTlsCode/$certCode, timeout=$timeoutCode, net=$netCode, http=$http401/$http403/$http503/$http207",
-            )
-
-            // 14.3 V11.8-5185 P1-3(b): WebDavSyncController.probeConnection 仅在内存验证临时凭据，绝不覆盖/污染既有持久化凭据
-            val probeCtx = Context(File(sandboxDir, "p1_3_probe_only").apply { mkdirs() })
-            val probeDav = WebDavSyncController(context = probeCtx, onTraffic = { _, _ -> })
-            probeDav.saveConfig(
-                endpointUrl = "https://old.example.com/dav/",
-                rootFolder = "OldRoot",
-                username = "old_alice",
-                password = "OldPassword#111",
-                presetId = "custom",
-            )
-            val prefsBefore = HashMap(probeCtx.inspectPreferences("withyou_webdav_secure_prefs"))
-            val observedSnapshots = ArrayList<WebDavSyncController.RequestExecutionSnapshot>()
-            var nextProbeAction: ((WebDavSyncController.RequestExecutionSnapshot) -> WebDavSyncController.WebDavOperationResult<ByteArray>)? = null
-            probeDav.requestExecutorForTest = { snap ->
-                observedSnapshots.add(snap)
-                nextProbeAction?.invoke(snap) ?: WebDavSyncController.WebDavOperationResult(
-                    ok = true,
-                    statusCode = 207,
-                    data = ByteArray(0),
-                    sentBytes = 128L,
-                    receivedBytes = 64L,
-                )
-            }
-            // 1) 临时凭据探针成功 (207)
-            val probeOkRes = probeDav.probeConnection(
-                endpointUrl = "https://new.example.com/dav/",
-                username = "new_bob",
-                password = "NewPassword#222",
-                rootFolder = "NewRoot",
-            )
-            // 2) 临时凭据探针 401
-            nextProbeAction = {
-                WebDavSyncController.WebDavOperationResult(ok = false, statusCode = 401, errorMessage = "HTTP 401")
-            }
-            val probe401Res = probeDav.probeConnection(
-                endpointUrl = "https://new.example.com/dav/",
-                username = "new_bob",
-                password = "WrongPassword#333",
-                rootFolder = "NewRoot",
-            )
-            // 3) 临时凭据探针 DNS / TLS / Timeout
-            nextProbeAction = { throw java.net.UnknownHostException("dns.fail.invalid") }
-            val probeDnsRes = probeDav.probeConnection("https://new.example.com/dav/", "new_bob", "NewPassword#222")
-            nextProbeAction = { throw javax.net.ssl.SSLHandshakeException("tls untrusted") }
-            val probeTlsRes = probeDav.probeConnection("https://new.example.com/dav/", "new_bob", "NewPassword#222")
-            nextProbeAction = { throw java.net.SocketTimeoutException("probe timeout") }
-            val probeTimeoutRes = probeDav.probeConnection("https://new.example.com/dav/", "new_bob", "NewPassword#222")
-            // 4) 明文 HTTP 仍严格拦截，0 网络调用
-            val countBeforeHttpReject = observedSnapshots.size
-            val probeHttpReject = probeDav.probeConnection("http://insecure.example.com/dav/", "new_bob", "NewPassword#222")
-            val countAfterHttpReject = observedSnapshots.size
-
-            // 校验持久化旧凭据 100% 零改动
-            val prefsAfter = HashMap(probeCtx.inspectPreferences("withyou_webdav_secure_prefs"))
-            val loadedAfterProbe = probeDav.loadConfig()
-            // 随后调用无参 testConnection() 必须依然使用旧持久化凭据
-            nextProbeAction = null
-            val persistedTestRes = probeDav.testConnection()
-            val lastSnap = observedSnapshots.lastOrNull()
-            assertTrue(
-                "V11.8-P1-3(b) probeConnection verifies temporary credentials in memory without touching persisted SharedPreferences credentials",
-                probeOkRes.ok &&
-                    probeOkRes.statusCode == 207 &&
-                    probeOkRes.errorCode == null &&
-                    observedSnapshots.firstOrNull()?.username == "new_bob" &&
-                    observedSnapshots.firstOrNull()?.password == "NewPassword#222" &&
-                    observedSnapshots.firstOrNull()?.targetUrl == "https://new.example.com/dav/" &&
-                    !probe401Res.ok &&
-                    probe401Res.statusCode == 401 &&
-                    probe401Res.errorCode == "http_401" &&
-                    probeDnsRes.errorCode == WebDavSyncSpec.ERROR_CODE_DNS &&
-                    probeTlsRes.errorCode == WebDavSyncSpec.ERROR_CODE_TLS &&
-                    probeTimeoutRes.errorCode == WebDavSyncSpec.ERROR_CODE_TIMEOUT &&
-                    !probeHttpReject.ok &&
-                    probeHttpReject.errorCode == WebDavSyncSpec.ERROR_CODE_INVALID_ENDPOINT &&
-                    countBeforeHttpReject == countAfterHttpReject &&
-                    prefsBefore == prefsAfter &&
-                    loadedAfterProbe?.username == "old_alice" &&
-                    loadedAfterProbe.endpointUrl == "https://old.example.com/dav/" &&
-                    loadedAfterProbe.rootFolder == "OldRoot" &&
-                    persistedTestRes.ok &&
-                    lastSnap?.username == "old_alice" &&
-                    lastSnap.password == "OldPassword#111" &&
-                    lastSnap.targetUrl == "https://old.example.com/dav/",
-                "probeOk=$probeOkRes, 401=$probe401Res, dns=$probeDnsRes, tls=$probeTlsRes, timeout=$probeTimeoutRes, httpReject=$probeHttpReject, prefsSame=${prefsBefore == prefsAfter}, loaded=$loadedAfterProbe, lastSnap=$lastSnap",
-            )
-        }
-
-        // 14.4 V11.8-5187 P1-2 & P2: WebDavSyncController.saveConfigGuarded 代际/修订号保护、并发防覆写与全链路结构化 errorCode
-        run {
-            val guardCtx = Context(File(sandboxDir, "p1_2_commit_guard").apply { mkdirs() })
-            val guardDav = WebDavSyncController(context = guardCtx, onTraffic = { _, _ -> })
-            // 旧 saveConfig 兼容
-            guardDav.saveConfig(
-                endpointUrl = "https://init.example.com/dav/",
-                rootFolder = "InitRoot",
-                username = "init_user",
-                password = "InitPassword#1",
-            )
-            val (genAfterInit, revAfterInit) = guardDav.getCommitState()
-            // gen=5 + expectedRevision 校验
-            val badRev = guardDav.saveConfigGuarded(
-                endpointUrl = "https://badrev.example.com/dav/",
-                username = "bad_rev_user",
-                password = "BadRevPassword#2",
-                commitGeneration = 5L,
-                expectedRevision = revAfterInit + 99L,
-            )
-            val goodGen5 = guardDav.saveConfigGuarded(
-                endpointUrl = "https://gen5.example.com/dav/",
-                username = "gen5_user",
-                password = "Gen5Password#5",
-                commitGeneration = 5L,
-                expectedRevision = revAfterInit,
-            )
-            val staleGen4 = guardDav.saveConfigGuarded(
-                endpointUrl = "https://gen4.example.com/dav/",
-                username = "stale_gen4",
-                password = "StalePassword#4",
-                commitGeneration = 4L,
-            )
-            val (advGen, _) = guardDav.advanceCommitGeneration(8L)
-            val staleGen8 = guardDav.saveConfigGuarded(
-                endpointUrl = "https://gen8.example.com/dav/",
-                username = "stale_gen8",
-                password = "StalePassword#8",
-                commitGeneration = 8L,
-            )
-            val loadedAfterGuards = guardDav.loadConfig()
-
-            // P2 补齐核查：路径非法与 InterruptedIOException 超时均带结构化 errorCode，绝不误标 WEBDAV_CREDENTIALS_MISSING
-            val badListOps = guardDav.listOpLogs("../vault")
-            val badPutOp = guardDav.putOpLog("member_a", "../bad", byteArrayOf(1))
-            val badGetOp = guardDav.getOpLog("../bad", "cursor_1")
-            val badPutBlob = guardDav.putBlob("not-a-sha256", byteArrayOf(1))
-            val badGetBlob = guardDav.getBlob("vault_secret")
-            val ioTimeoutCode = WebDavSyncSpec.classifyTransportThrowableErrorCode(
-                java.io.InterruptedIOException("read timeout"),
-            )
-
-            // 清空带 minCommitGeneration=10 后，gen=10 绝不能复活凭据
-            guardDav.clearConfig(minCommitGeneration = 10L)
-            val reviveGen10 = guardDav.saveConfigGuarded(
-                endpointUrl = "https://revive10.example.com/dav/",
-                username = "revive_gen10",
-                password = "RevivePassword#10",
-                commitGeneration = 10L,
-            )
-            val afterClearLoaded = guardDav.loadConfig()
-
-            assertTrue(
-                "V11.8-P1-2 & P2 saveConfigGuarded enforces monotonic commitGeneration/expectedRevision, prevents clear revival, and classifies path/timeout errorCodes",
-                genAfterInit == 0L &&
-                    revAfterInit == 1L &&
-                    !badRev.ok &&
-                    badRev.staleCommit &&
-                    badRev.errorCode == WebDavSyncSpec.ERROR_CODE_STALE_COMMIT &&
-                    goodGen5.ok &&
-                    !goodGen5.staleCommit &&
-                    goodGen5.committedGeneration == 5L &&
-                    goodGen5.configRevision == 2L &&
-                    !staleGen4.ok &&
-                    staleGen4.staleCommit &&
-                    staleGen4.committedGeneration == 5L &&
-                    advGen == 8L &&
-                    !staleGen8.ok &&
-                    staleGen8.staleCommit &&
-                    loadedAfterGuards?.username == "gen5_user" &&
-                    !badListOps.ok &&
-                    !badListOps.errorCode.isNullOrBlank() &&
-                    badListOps.errorCode != WebDavSyncSpec.ERROR_CODE_CREDENTIALS_MISSING &&
-                    !badPutOp.ok &&
-                    !badPutOp.errorCode.isNullOrBlank() &&
-                    !badGetOp.ok &&
-                    !badGetOp.errorCode.isNullOrBlank() &&
-                    !badPutBlob.ok &&
-                    !badPutBlob.errorCode.isNullOrBlank() &&
-                    !badGetBlob.ok &&
-                    !badGetBlob.errorCode.isNullOrBlank() &&
-                    ioTimeoutCode == WebDavSyncSpec.ERROR_CODE_TIMEOUT &&
-                    !reviveGen10.ok &&
-                    reviveGen10.staleCommit &&
-                    afterClearLoaded == null,
-                "badRev=$badRev, goodGen5=$goodGen5, staleGen4=$staleGen4, staleGen8=$staleGen8, loaded=$loadedAfterGuards, pathCodes=[${badListOps.errorCode},${badPutOp.errorCode},${badGetOp.errorCode},${badPutBlob.errorCode},${badGetBlob.errorCode}], ioTimeout=$ioTimeoutCode, revive10=$reviveGen10",
-            )
         }
 
         // 14.5 V11.8-5187 P1-3: LanSyncServerController 固定“变化 -> 热更新 -> 轮询”顺序覆盖断网、恢复与直切热点
@@ -2778,7 +2103,6 @@ object V11TransportNativeTest {
     $sources = @(
         $lanSource
     ) + $lanExtSources + @(
-        $webDavSource,
         $testKt
     ) + $stubFiles
 

@@ -513,12 +513,12 @@ internal fun CoupleSyncChannelController.handleVerifyPairingReceiptMac(call: Met
     }
 }
 
-internal fun CoupleSyncChannelController.handleComputeCloudUnbindProof(call: MethodCall): Map<String, Any> = withGateShared {
+internal fun CoupleSyncChannelController.handleComputeUnbindProof(call: MethodCall): Map<String, Any> = withGateShared {
     val spaceId = call.argument<String>("spaceId")?.trim().orEmpty()
     val unboundByMemberId = call.argument<String>("unboundByMemberId")?.trim().orEmpty()
     val unboundAtMs = call.argument<Number>("unboundAtMs")?.toLong() ?: 0L
     if (!CoupleSyncChannelSpec.isSafeSpaceId(spaceId)) {
-        throw SecurityException("Unsafe spaceId in computeCloudUnbindProof")
+        throw SecurityException("Unsafe spaceId in computeUnbindProof")
     }
     if (unboundByMemberId.isEmpty() || unboundAtMs <= 0L) {
         throw IllegalArgumentException("Missing unboundByMemberId or invalid unboundAtMs")
@@ -534,13 +534,13 @@ internal fun CoupleSyncChannelController.handleComputeCloudUnbindProof(call: Met
     }
 }
 
-internal fun CoupleSyncChannelController.handleVerifyCloudUnbindProof(call: MethodCall): Map<String, Any> = withGateShared {
+internal fun CoupleSyncChannelController.handleVerifyUnbindProof(call: MethodCall): Map<String, Any> = withGateShared {
     val spaceId = call.argument<String>("spaceId")?.trim().orEmpty()
     val unboundByMemberId = call.argument<String>("unboundByMemberId")?.trim().orEmpty()
     val unboundAtMs = call.argument<Number>("unboundAtMs")?.toLong() ?: 0L
     val actualProof = call.argument<String>("unbindProof")?.trim()?.lowercase(Locale.US).orEmpty()
     if (!CoupleSyncChannelSpec.isSafeSpaceId(spaceId)) {
-        throw SecurityException("Unsafe spaceId in verifyCloudUnbindProof")
+        throw SecurityException("Unsafe spaceId in verifyUnbindProof")
     }
     if (unboundByMemberId.isEmpty() || unboundAtMs <= 0L || actualProof.length != 64) {
         return@withGateShared mapOf("ok" to true, "verified" to false)

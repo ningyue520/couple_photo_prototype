@@ -43,7 +43,7 @@ AdaptivePhotoTheme _makeTheme([
   ambientTintEnabled: false,
 );
 
-/// 轻量包装既有 [CoupleSyncTransport]，以覆盖真实 LAN / WebDAV 传输种类映射。
+/// 轻量包装既有 [CoupleSyncTransport]，以覆盖真实 LAN / LAN 传输种类映射。
 class _KindOverrideTransport implements CoupleSyncTransport {
   _KindOverrideTransport(this._inner, this.overrideKind);
 
@@ -513,19 +513,19 @@ void main() {
       });
       expect(soloErrors, isEmpty);
 
-      // 2. 已配对 WebDAV 态：底部唯一主钮「立即同步本相册」触发真实同步，不出现串台双钮
-      final webdavPair = await _createPairedStores(
-        transportKindOverride: SyncTransportKind.webdav,
+      // 2. 已配对 LAN 态：底部唯一主钮「立即同步本相册」触发真实同步，不出现串台双钮
+      final lanPair = await _createPairedStores(
+        transportKindOverride: SyncTransportKind.lan,
       );
       addTearDown(() {
-        webdavPair.me.dispose();
-        webdavPair.partner.dispose();
+        lanPair.me.dispose();
+        lanPair.partner.dispose();
       });
 
-      final webdavErrors = await _captureFlutterErrors(() async {
+      final lanErrors = await _captureFlutterErrors(() async {
         await _pumpHostAndOpenSheet(
           tester,
-          store: webdavPair.me,
+          store: lanPair.me,
           size: _kPhoneSize,
           albumTitle: '京都秋日行',
         );
@@ -541,7 +541,7 @@ void main() {
         await tester.pump();
         await tester.pump(const Duration(milliseconds: 300));
       });
-      expect(webdavErrors, isEmpty);
+      expect(lanErrors, isEmpty);
     });
 
     testWidgets('惊喜扩展动效与 reduceMotion 无过冲瞬切验证', (tester) async {

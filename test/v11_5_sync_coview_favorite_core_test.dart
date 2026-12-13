@@ -12,7 +12,6 @@ import 'package:couple_photo_prototype/services/sync/couple_library_bridge.dart'
 import 'package:couple_photo_prototype/services/sync/couple_space_store.dart';
 import 'package:couple_photo_prototype/services/sync/couple_sync_protocol.dart';
 import 'package:couple_photo_prototype/services/sync/lan_realtime_transport.dart';
-import 'package:couple_photo_prototype/services/sync/webdav_sync_transport.dart';
 import 'package:couple_photo_prototype/utils/image_providers.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
@@ -720,7 +719,7 @@ void main() {
     );
   });
 
-  group('3. 存量补推、语音/胶囊 64-hex 派生、WebDAV 分层不覆盖与消除「我 & 我」撞名', () {
+  group('3. 存量补推、语音/胶囊 64-hex 派生、消除「我 & 我」撞名', () {
     test(
       'CoupleLibraryBridge 配对后自动存量补推：跳过私享册、补算本地真实 SHA-256、实时报告 syncProgressListenable、火漆揭晓与 Blob 刷新',
       () async {
@@ -881,12 +880,10 @@ void main() {
     );
 
     test(
-      '语音/时间胶囊统一派生规范 64-hex 传入原生 encryptChunk，WebDAV thumb/original 互不覆盖且冷启补全 partnerMemberId/webdavUrl',
+'语音与时间胶囊原生加密键',
       () async {
-        const ch = MethodChannel('test/v11_5_chunk_and_webdav_channel');
+        const ch = MethodChannel('test/v11_5_chunk_channel');
         final seenChunkShas = <String>[];
-        final remoteBlobs = <String, Uint8List>{};
-        Map<String, Object?>? lastListOpsArgs;
 
         TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger
             .setMockMethodCallHandler(ch, (call) async {
@@ -909,21 +906,6 @@ void main() {
                   final enc = args['encryptedBytes'] as Uint8List;
                   final plain = enc.sublist(12, enc.length - 16);
                   return <String, Object?>{'ok': true, 'plainBytes': plain};
-                case 'testWebDavConnection':
-                  return <String, Object?>{'ok': true};
-                case 'webDavListOps':
-                  lastListOpsArgs = args;
-                  return <String, Object?>{'ok': true, 'entries': const <Object?>[]};
-                case 'webDavPutEncrypted':
-                  remoteBlobs[args['relativePath'] as String] =
-                      Uint8List.fromList(args['encryptedBytes'] as Uint8List);
-                  return <String, Object?>{'ok': true, 'bytesSent': 64};
-                case 'webDavGetEncrypted':
-                  final hit = remoteBlobs[args['relativePath'] as String];
-                  return <String, Object?>{
-                    'ok': hit != null,
-                    'encryptedBytes': hit,
-                  };
                 default:
                   return null;
               }
@@ -974,81 +956,6 @@ void main() {
         );
         expect(utf8.decode(voiceDec!), 'voice-data');
 
-        // 2. WebDAV 区分 blobs/thumb/<sha>.enc 与 blobs/original/<sha>.enc 互不覆盖
-        final dav = WebDavSyncTransport(channel: ch);
-        addTearDown(dav.dispose);
-        expect(
-          await dav.connect(
-            const SyncTransportConfig(
-              spaceId: 'spc_chunk_dav',
-              memberId: 'mem_a',
-              deviceId: 'dev_a',
-              webdavBaseUrl: 'https://dav.jianguoyun.com/dav/',
-              bandwidthPolicy: SyncBandwidthPolicy.wifiFullMirror,
-              onWifi: true,
-              extra: <String, Object?>{'partnerMemberId': 'mem_b'},
-            ),
-          ),
-          isTrue,
-        );
-        final thumbBytes = Uint8List.fromList(List<int>.filled(48, 1));
-        final origBytes = Uint8List.fromList(List<int>.filled(96, 2));
-        expect(
-          (await dav.uploadBlob(
-            blobHash: photoSha,
-            tier: SyncBlobTier.thumbnail,
-            encryptedBytes: thumbBytes,
-          )).ok,
-          isTrue,
-        );
-        expect(
-          (await dav.uploadBlob(
-            blobHash: photoSha,
-            tier: SyncBlobTier.original,
-            encryptedBytes: origBytes,
-          )).ok,
-          isTrue,
-        );
-        expect(remoteBlobs.containsKey('blobs/thumb/$photoSha.enc'), isTrue);
-        expect(remoteBlobs.containsKey('blobs/original/$photoSha.enc'), isTrue);
-        expect(
-          (await dav.downloadBlob(
-            blobHash: photoSha,
-            tier: SyncBlobTier.thumbnail,
-          )).encryptedBytes,
-          equals(thumbBytes),
-        );
-        expect(
-          (await dav.downloadBlob(
-            blobHash: photoSha,
-            tier: SyncBlobTier.original,
-          )).encryptedBytes,
-          equals(origBytes),
-        );
-
-        // 3. autoReconnectFromSavedMeta 兼容旧 webdavUrl 键名并自动补全 partnerMemberId
-        await store.connectTransport(
-          dav,
-          configOverride: const SyncTransportConfig(
-            spaceId: 'spc_chunk_dav',
-            memberId: 'mem_a',
-            deviceId: 'dev_a',
-            webdavBaseUrl: 'https://dav.jianguoyun.com/dav/',
-            extra: <String, Object?>{'partnerMemberId': 'mem_b'},
-          ),
-        );
-        await store.disconnectTransport(preserveSavedTransportKind: true);
-        store.rememberTransportMeta(const <String, dynamic>{
-          'webdavUrl': 'https://dav.jianguoyun.com/dav/',
-          'webdavRoot': 'WithYouSync',
-        });
-        final reconnected = await store.autoReconnectFromSavedMeta(
-          <SyncTransportKind, CoupleSyncTransport Function()>{
-            SyncTransportKind.webdav: () => WebDavSyncTransport(channel: ch),
-          },
-        );
-        expect(reconnected, isTrue);
-        expect(lastListOpsArgs?['partnerMemberId'], 'mem_b');
 
         // 4. LanAddressGuard 对 voiceNote 放行合法语音文件名
         expect(
@@ -1413,7 +1320,7 @@ void main() {
         const spaceId = 'spc_r1_unbind';
         const spaceKey = 'r1-p0-05-space-key-material';
         const unboundAtMs = 1785000001000;
-        final validProof = SyncCryptoHelper.computeCloudUnbindProof(
+        final validProof = SyncCryptoHelper.computeUnbindProof(
           spaceKeyMaterial: spaceKey,
           spaceId: spaceId,
           unboundByMemberId: 'mem_a',
@@ -1461,7 +1368,7 @@ void main() {
             required String unboundByMemberId,
             required int unboundAtMs,
             required String unbindProof,
-          }) async => SyncCryptoHelper.verifyCloudUnbindProof(
+          }) async => SyncCryptoHelper.verifyUnbindProof(
             spaceKeyMaterial: spaceKey,
             spaceId: spaceId,
             unboundByMemberId: unboundByMemberId,
@@ -2387,23 +2294,13 @@ void main() {
         expect(LanAddressGuard.isValidVoiceBlobKey('vn_vault_01.m4a'), isFalse);
         expect(LanAddressGuard.isValidVoiceBlobKey('vn_bad_01.exe'), isFalse);
 
-        // 统一小写规范化（LAN 与 WebDAV 均大小写一致）
+        // 统一小写规范化（LAN大小写一致）
         expect(
           LanAddressGuard.normalizeBlobKeyForTier(
             'VN_MixedCase_01.M4A',
             SyncBlobTier.voiceNote,
           ),
           'vn_mixedcase_01.m4a',
-        );
-        expect(
-          WebDavPathSpec.normalizeBlobSha256(
-            'VN_MixedCase_01.M4A',
-            tier: SyncBlobTier.voiceNote,
-          ),
-          WebDavPathSpec.normalizeBlobSha256(
-            'vn_mixedcase_01.m4a',
-            tier: SyncBlobTier.voiceNote,
-          ),
         );
       },
     );
@@ -2528,49 +2425,10 @@ void main() {
     );
 
     test(
-      '[P2-NET-02 & P2-NET-03 & P2-NET-04] WebDAV 墓碑 ensureDirs=true、历史 lanHost 撞本机仍探热点网关、解绑帧透传 initiatorDisplayName',
+'LAN 热点网关探测与解绑帧',
       () async {
-        // 1. P2-NET-02: WebDAV notifySpaceUnbound 必须传 ensureDirs: true
-        const davCh = MethodChannel('test/r2_p2_webdav_ensure_dirs_ch');
-        Map<Object?, Object?>? putArgs;
         final messenger =
             TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger;
-        messenger.setMockMethodCallHandler(davCh, (call) async {
-          switch (call.method) {
-            case 'saveWebDavConfig':
-            case 'testWebDavConnection':
-              return <String, Object?>{'ok': true};
-            case 'webDavPutEncrypted':
-              putArgs = Map<Object?, Object?>.from(call.arguments as Map);
-              return <String, Object?>{'ok': true, 'bytesSent': 64};
-            default:
-              return null;
-          }
-        });
-        addTearDown(() => messenger.setMockMethodCallHandler(davCh, null));
-
-        final dav = WebDavSyncTransport(channel: davCh);
-        addTearDown(dav.dispose);
-        expect(
-          await dav.connect(
-            const SyncTransportConfig(
-              spaceId: 'spc_r2_dav',
-              memberId: 'mem_a',
-              deviceId: 'dev_a',
-              webdavBaseUrl: 'https://dav.example.com/withyou',
-              webdavUsername: 'alice',
-            ),
-          ),
-          isTrue,
-        );
-        final markedDav = await dav.notifySpaceUnbound(
-          spaceId: 'spc_r2_dav',
-          initiatorMemberId: 'mem_a',
-          unboundAtMs: 1789002000000,
-          encryptedTombstoneBytes: Uint8List.fromList(List<int>.filled(48, 9)),
-        );
-        expect(markedDav, isTrue);
-        expect(putArgs?['ensureDirs'], isTrue);
 
         // 2. P2-NET-03 & P2-NET-04: 历史 lanHost 撞本机 IP 仍探热点网关 + 解绑控制帧透传 initiatorDisplayName
         const lanCh = MethodChannel('test/r2_p2_lan_gw_name_ch');
@@ -2613,7 +2471,7 @@ void main() {
             required String unboundByMemberId,
             required int unboundAtMs,
             required String unbindProof,
-          }) async => SyncCryptoHelper.verifyCloudUnbindProof(
+          }) async => SyncCryptoHelper.verifyUnbindProof(
             spaceKeyMaterial: spaceKey,
             spaceId: spaceId,
             unboundByMemberId: unboundByMemberId,
@@ -2642,7 +2500,7 @@ void main() {
         expect(lan.hasConnectedPeer, isTrue);
 
         const ts = 1789003000000;
-        final proof = SyncCryptoHelper.computeCloudUnbindProof(
+        final proof = SyncCryptoHelper.computeUnbindProof(
           spaceKeyMaterial: spaceKey,
           spaceId: 'spc_r2_p2',
           unboundByMemberId: 'mem_a',

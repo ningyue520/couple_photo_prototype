@@ -159,7 +159,7 @@ class _BlockingLifecycleTransport implements CoupleSyncTransport {
   final String transportId;
 
   @override
-  SyncTransportKind get kind => SyncTransportKind.webdav;
+  SyncTransportKind get kind => SyncTransportKind.lan;
 
   final StreamController<SyncTransportConnectionState> _stateCtrl =
       StreamController<SyncTransportConnectionState>.broadcast();
@@ -1132,8 +1132,6 @@ void main() {
             spaceId: store.space.spaceId,
             memberId: store.myMemberId,
             deviceId: store.myDeviceId,
-            webdavBaseUrl: 'https://dav.example.test/r7',
-            webdavRootPath: '/withyou_sync',
           ),
         );
         expect(connected, isTrue);
@@ -1151,7 +1149,7 @@ void main() {
 
         var factoryCreatedCount = 0;
         final factories = <SyncTransportKind, CoupleSyncTransport Function()>{
-          SyncTransportKind.webdav: () {
+          SyncTransportKind.lan: () {
             factoryCreatedCount += 1;
             return _BlockingLifecycleTransport(
               transportId: 'rebuilt_hook_t$factoryCreatedCount',
@@ -1198,8 +1196,6 @@ void main() {
             spaceId: store.space.spaceId,
             memberId: store.myMemberId,
             deviceId: store.myDeviceId,
-            webdavBaseUrl: 'https://dav.example.test/r7_disconnect',
-            webdavRootPath: '/withyou_sync',
           ),
         );
         expect(connected, isTrue);
@@ -1207,7 +1203,7 @@ void main() {
         late _BlockingLifecycleTransport newTransport;
         var created = 0;
         final factories = <SyncTransportKind, CoupleSyncTransport Function()>{
-          SyncTransportKind.webdav: () {
+          SyncTransportKind.lan: () {
             created += 1;
             newTransport = _BlockingLifecycleTransport(
               transportId: 'fresh_foreground_t$created',
@@ -1261,8 +1257,6 @@ void main() {
             spaceId: store.space.spaceId,
             memberId: store.myMemberId,
             deviceId: store.myDeviceId,
-            webdavBaseUrl: 'https://dav.example.test/r7_reverse',
-            webdavRootPath: '/withyou_sync',
           ),
         );
         await store.pauseTransportForBackground();
@@ -1277,7 +1271,7 @@ void main() {
           ..connectRelease = connectRelease;
 
         final factories = <SyncTransportKind, CoupleSyncTransport Function()>{
-          SyncTransportKind.webdav: () => midConnectTransport,
+          SyncTransportKind.lan: () => midConnectTransport,
         };
 
         final resumeFuture = store.resumeTransportForForeground(factories);

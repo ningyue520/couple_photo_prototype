@@ -1,7 +1,6 @@
 part of '../couple_library_bridge.dart';
 
 extension CoupleLibraryBridgePart01 on CoupleLibraryBridge {
-
   /// 双人同步实时进度通知器（供配对页、同步中心与状态胶囊直接订阅）。
   ValueListenable<CoupleSyncProgress> get syncProgressListenable =>
       _syncProgressNotifier;
@@ -59,7 +58,8 @@ extension CoupleLibraryBridgePart01 on CoupleLibraryBridge {
       _albumLayers.clear();
       for (final entry in rawLayers.entries) {
         final albumId = entry.key.toString().trim();
-        if (albumId.isEmpty || CoupleLibraryBridge._isUnsafeText(albumId)) continue;
+        if (albumId.isEmpty || CoupleLibraryBridge._isUnsafeText(albumId))
+          continue;
         _albumLayers[albumId] = SpaceIsolationLayer.fromStorage(
           entry.value?.toString(),
         );
@@ -73,7 +73,9 @@ extension CoupleLibraryBridgePart01 on CoupleLibraryBridge {
         rawExplicitPersonal
             .whereType<String>()
             .map((s) => s.trim())
-            .where((s) => s.isNotEmpty && !CoupleLibraryBridge._isUnsafeText(s)),
+            .where(
+              (s) => s.isNotEmpty && !CoupleLibraryBridge._isUnsafeText(s),
+            ),
       );
     }
     final rawUnbindFrozen = data['unbindFrozenAlbumIds'];
@@ -83,7 +85,9 @@ extension CoupleLibraryBridgePart01 on CoupleLibraryBridge {
         rawUnbindFrozen
             .whereType<String>()
             .map((s) => s.trim())
-            .where((s) => s.isNotEmpty && !CoupleLibraryBridge._isUnsafeText(s)),
+            .where(
+              (s) => s.isNotEmpty && !CoupleLibraryBridge._isUnsafeText(s),
+            ),
       );
     }
     // 兼容历史老版本：若旧快照缺少 explicitPersonalAlbumIds / unbindFrozenAlbumIds 字段，
@@ -102,7 +106,9 @@ extension CoupleLibraryBridgePart01 on CoupleLibraryBridge {
           rawHidden
               .whereType<String>()
               .map((s) => s.trim())
-              .where((s) => s.isNotEmpty && !CoupleLibraryBridge._isUnsafeText(s)),
+              .where(
+                (s) => s.isNotEmpty && !CoupleLibraryBridge._isUnsafeText(s),
+              ),
         );
     }
     final rawAppliedDiaries = data['appliedRemoteDiaryIds'];
@@ -123,7 +129,9 @@ extension CoupleLibraryBridgePart01 on CoupleLibraryBridge {
         rawBackfilled
             .whereType<String>()
             .map((s) => s.trim())
-            .where((s) => s.isNotEmpty && !CoupleLibraryBridge._isUnsafeText(s)),
+            .where(
+              (s) => s.isNotEmpty && !CoupleLibraryBridge._isUnsafeText(s),
+            ),
       );
     }
     final rawVoiceCipherMap = data['voiceCipherShaByFileName'];
@@ -138,7 +146,9 @@ extension CoupleLibraryBridgePart01 on CoupleLibraryBridge {
           continue;
         }
         _voiceCipherShaByFileName[fileName] = cipherSha;
-        _voiceFileNameByBlobHash[CoupleLibraryBridge.voiceRemoteBlobHashForFileName(fileName)] =
+        _voiceFileNameByBlobHash[CoupleLibraryBridge.voiceRemoteBlobHashForFileName(
+              fileName,
+            )] =
             fileName;
         _voiceFileNameByBlobHash[cipherSha] = fileName;
       }
@@ -153,7 +163,8 @@ extension CoupleLibraryBridgePart01 on CoupleLibraryBridge {
               .map((s) => s.trim())
               .where(
                 (s) =>
-                    VoiceNoteAttachment.isValidFileName(s) && !CoupleLibraryBridge._isUnsafeText(s),
+                    VoiceNoteAttachment.isValidFileName(s) &&
+                    !CoupleLibraryBridge._isUnsafeText(s),
               ),
         );
     }
@@ -362,12 +373,20 @@ extension CoupleLibraryBridgePart01 on CoupleLibraryBridge {
     final canonicalId = _canonicalPhotoIdForMedia(photoId);
     if (canonicalId.isNotEmpty) {
       final hit =
-          _photoMediaUploads[CoupleLibraryBridge._photoMediaUploadKey(spaceId, canonicalId, tier)];
+          _photoMediaUploads[CoupleLibraryBridge._photoMediaUploadKey(
+            spaceId,
+            canonicalId,
+            tier,
+          )];
       if (hit != null) return hit;
     }
     final clean = photoId.trim();
     if (clean.isNotEmpty && clean != canonicalId) {
-      return _photoMediaUploads[CoupleLibraryBridge._photoMediaUploadKey(spaceId, clean, tier)];
+      return _photoMediaUploads[CoupleLibraryBridge._photoMediaUploadKey(
+        spaceId,
+        clean,
+        tier,
+      )];
     }
     return null;
   }
@@ -392,29 +411,6 @@ extension CoupleLibraryBridgePart01 on CoupleLibraryBridge {
     }
     if (state.failedPublishedHash.isNotEmpty) return false;
     if (state.confirmedHash.isEmpty) return false;
-
-    final canonicalId = _canonicalPhotoIdForMedia(photoId);
-    if (transportKind == SyncTransportKind.cloud.storageValue) {
-      if (!LanAddressGuard.isValidBlobHash(state.confirmedHash)) return false;
-      final invalidated = tier == SyncBlobTier.original
-          ? coupleSpaceStore.mergeEngine.invalidatedOriginalBlobHashesFor(
-              canonicalId,
-            )
-          : coupleSpaceStore.mergeEngine.invalidatedThumbBlobHashesFor(
-              canonicalId,
-            );
-      if (invalidated.contains(state.confirmedHash)) return false;
-      final record = coupleSpaceStore.mergeEngine.photos[canonicalId];
-      if (record != null) {
-        final published = tier == SyncBlobTier.original
-            ? record.originalBlobHash.trim().toLowerCase()
-            : record.thumbBlobHash.trim().toLowerCase();
-        if (published.isEmpty || invalidated.contains(published)) {
-          return false;
-        }
-      }
-      return true;
-    }
 
     if (expectedLogicalKey.isNotEmpty &&
         state.confirmedHash != expectedLogicalKey) {
@@ -466,7 +462,10 @@ extension CoupleLibraryBridgePart01 on CoupleLibraryBridge {
         )) {
           continue;
         }
-        final logicalKey = CoupleLibraryBridge._thumbBlobTrackingKey(photo.sha256 ?? '', photo.id);
+        final logicalKey = CoupleLibraryBridge._thumbBlobTrackingKey(
+          photo.sha256 ?? '',
+          photo.id,
+        );
         for (final tier in tiers) {
           if (!_isTierConfirmedUploaded(
             spaceId: spaceId,
@@ -495,7 +494,8 @@ extension CoupleLibraryBridgePart01 on CoupleLibraryBridge {
         <({AlbumModel album, SpaceIsolationLayer layer, PhotoItem photo})>[];
 
     for (final album in libraryStore.albums) {
-      if (CoupleLibraryBridge._isUnsafeText(album.albumId) || CoupleLibraryBridge._isUnsafeText(album.title)) {
+      if (CoupleLibraryBridge._isUnsafeText(album.albumId) ||
+          CoupleLibraryBridge._isUnsafeText(album.title)) {
         _blockedVaultMutationCount += 1;
         continue;
       }
@@ -530,9 +530,6 @@ extension CoupleLibraryBridgePart01 on CoupleLibraryBridge {
     final hasLiveTransport =
         coupleSpaceStore.activeTransport != null &&
         (coupleSpaceStore.hasLiveConnectedPeer ||
-            coupleSpaceStore.activeTransport!.kind ==
-                SyncTransportKind.webdav ||
-            coupleSpaceStore.activeTransport!.kind == SyncTransportKind.cloud ||
             coupleSpaceStore.activeTransport!.kind == SyncTransportKind.mock);
     _emitSyncProgress(
       CoupleSyncProgress(
@@ -604,7 +601,9 @@ extension CoupleLibraryBridgePart01 on CoupleLibraryBridge {
             ? resolvedSha
             : (effectivePhoto.sha256?.trim().toLowerCase() ?? '');
         final existingSha = existingRecord?.sha256.trim().toLowerCase() ?? '';
-        final sourceTimeLabel = CoupleLibraryBridge._sourcePhotoTimeLabel(effectivePhoto);
+        final sourceTimeLabel = CoupleLibraryBridge._sourcePhotoTimeLabel(
+          effectivePhoto,
+        );
         final needsUpsert =
             existingRecord == null ||
             existingRecord.albumId != item.album.albumId ||
@@ -616,11 +615,11 @@ extension CoupleLibraryBridgePart01 on CoupleLibraryBridge {
             (sourceTimeLabel.isNotEmpty && existingRecord.timeLabel.isEmpty) ||
             existingRecord.weatherTag != effectivePhoto.weatherTag;
 
-        final blobKey = CoupleLibraryBridge._thumbBlobTrackingKey(resolvedSha, effectivePhoto.id);
+        final blobKey = CoupleLibraryBridge._thumbBlobTrackingKey(
+          resolvedSha,
+          effectivePhoto.id,
+        );
         final activeTransport = coupleSpaceStore.activeTransport;
-        final isCloudTransport =
-            activeTransport != null &&
-            activeTransport.kind == SyncTransportKind.cloud;
         final policy = coupleSpaceStore.space.bandwidthPolicy;
         final eligibleTiers = _eligiblePhotoMediaTiersForPolicy(policy);
         final hasLocalSource =
@@ -629,128 +628,69 @@ extension CoupleLibraryBridgePart01 on CoupleLibraryBridge {
               PhotoImageProviders.syncBlobScheme,
             );
 
-        if (isCloudTransport && item.layer == SpaceIsolationLayer.shared) {
-          final needsCloudMedia =
-              hasLocalSource &&
-              eligibleTiers.any(
-                (tier) =>
-                    force ||
-                    !_isTierConfirmedUploaded(
-                      spaceId: spaceId,
-                      photoId: effectivePhoto.id,
-                      tier: tier,
-                      transportKind: SyncTransportKind.cloud.storageValue,
-                      expectedLogicalKey: blobKey,
-                    ),
-              );
-          if (needsUpsert || needsCloudMedia) {
-            final cloudOutcome = needsCloudMedia
-                ? await _uploadConfirmedCloudBlobsForPhoto(
-                    effectivePhoto,
-                    blobKey,
-                    spaceId: spaceId,
-                    albumId: item.album.albumId,
-                    forceReupload: force,
-                  )
-                : _preserveExistingHealthyCloudHashes(canonicalId);
-            if (!_isCurrentSpace(spaceId)) return;
-            if (cloudOutcome.abortedByPolicyOrVisibility ||
-                layerForAlbum(item.album.albumId) != item.layer) {
-              continue;
-            }
-            if (needsUpsert || cloudOutcome.hasConfirmedHashUpdate) {
-              await coupleSpaceStore.addPhoto(
-                photoId: effectivePhoto.id,
-                albumId: item.album.albumId,
-                sha256: resolvedSha.isNotEmpty
-                    ? resolvedSha
-                    : (effectivePhoto.sha256 ?? ''),
-                caption: effectivePhoto.caption,
-                location: effectivePhoto.location,
-                dateLabel: effectivePhoto.dateLabel,
-                timeLabel: sourceTimeLabel,
-                weatherTag: effectivePhoto.weatherTag,
-                orderKey: existingRecord?.orderKey,
-                takenAtMs: effectivePhoto.effectiveTakenAtMs,
-                thumbBlobHash: cloudOutcome.thumbBlobHash,
-                originalBlobHash: cloudOutcome.originalBlobHash,
-                thumbBlobEpoch: cloudOutcome.thumbBlobEpoch,
-                originalBlobEpoch: cloudOutcome.originalBlobEpoch,
-                replacesThumbBlobHashes: cloudOutcome.replacesThumbBlobHashes,
-                replacesOriginalBlobHashes:
-                    cloudOutcome.replacesOriginalBlobHashes,
-                fileSizeBytes: effectivePhoto.fileSizeBytes ?? 0,
-                layerOverride: item.layer,
-              );
-            }
-          }
-        } else {
-          if (needsUpsert) {
-            final preservedCloud = _preserveExistingHealthyCloudHashes(
-              canonicalId,
-            );
-            if (!_isCurrentSpace(spaceId)) return;
-            if (layerForAlbum(item.album.albumId) != item.layer) continue;
-            await coupleSpaceStore.addPhoto(
-              photoId: effectivePhoto.id,
-              albumId: item.album.albumId,
-              sha256: resolvedSha.isNotEmpty
-                  ? resolvedSha
-                  : (effectivePhoto.sha256 ?? ''),
-              caption: effectivePhoto.caption,
-              location: effectivePhoto.location,
-              dateLabel: effectivePhoto.dateLabel,
-              timeLabel: sourceTimeLabel,
-              weatherTag: effectivePhoto.weatherTag,
-              orderKey: existingRecord?.orderKey,
-              takenAtMs: effectivePhoto.effectiveTakenAtMs,
-              thumbBlobHash: preservedCloud.thumbBlobHash,
-              originalBlobHash: preservedCloud.originalBlobHash,
-              thumbBlobEpoch: preservedCloud.thumbBlobEpoch,
-              originalBlobEpoch: preservedCloud.originalBlobEpoch,
-              fileSizeBytes: effectivePhoto.fileSizeBytes ?? 0,
-              layerOverride: item.layer,
-            );
-          }
+        if (needsUpsert) {
+          final preserved = _preserveExistingHealthyHashes(canonicalId);
+          if (!_isCurrentSpace(spaceId)) return;
+          if (layerForAlbum(item.album.albumId) != item.layer) continue;
+          await coupleSpaceStore.addPhoto(
+            photoId: effectivePhoto.id,
+            albumId: item.album.albumId,
+            sha256: resolvedSha.isNotEmpty
+                ? resolvedSha
+                : (effectivePhoto.sha256 ?? ''),
+            caption: effectivePhoto.caption,
+            location: effectivePhoto.location,
+            dateLabel: effectivePhoto.dateLabel,
+            timeLabel: sourceTimeLabel,
+            weatherTag: effectivePhoto.weatherTag,
+            orderKey: existingRecord?.orderKey,
+            takenAtMs: effectivePhoto.effectiveTakenAtMs,
+            thumbBlobHash: preserved.thumbBlobHash,
+            originalBlobHash: preserved.originalBlobHash,
+            thumbBlobEpoch: preserved.thumbBlobEpoch,
+            originalBlobEpoch: preserved.originalBlobEpoch,
+            fileSizeBytes: effectivePhoto.fileSizeBytes ?? 0,
+            layerOverride: item.layer,
+          );
+        }
 
-          if (item.layer == SpaceIsolationLayer.shared &&
-              blobKey.isNotEmpty &&
-              hasLocalSource) {
-            if (activeTransport != null && eligibleTiers.isNotEmpty) {
-              final transportKind = activeTransport.kind.storageValue;
-              final needsUpload =
-                  force ||
-                  eligibleTiers.any(
-                    (tier) => !_isTierConfirmedUploaded(
-                      spaceId: spaceId,
-                      photoId: effectivePhoto.id,
-                      tier: tier,
-                      transportKind: transportKind,
-                      expectedLogicalKey: blobKey,
-                    ),
-                  );
-              if (needsUpload) {
-                blobUploadBatch.add(
-                  _uploadPhotoMediaBlobsIfEligible(
-                    effectivePhoto,
-                    blobKey,
+        if (item.layer == SpaceIsolationLayer.shared &&
+            blobKey.isNotEmpty &&
+            hasLocalSource) {
+          if (activeTransport != null && eligibleTiers.isNotEmpty) {
+            final transportKind = activeTransport.kind.storageValue;
+            final needsUpload =
+                force ||
+                eligibleTiers.any(
+                  (tier) => !_isTierConfirmedUploaded(
                     spaceId: spaceId,
-                    albumId: item.album.albumId,
-                    forceReupload: force,
-                  ).then((_) {}),
+                    photoId: effectivePhoto.id,
+                    tier: tier,
+                    transportKind: transportKind,
+                    expectedLogicalKey: blobKey,
+                  ),
                 );
-                if (blobUploadBatch.length >= 4) {
-                  await Future.wait<void>(blobUploadBatch);
-                  blobUploadBatch.clear();
-                }
-              }
-            } else if (activeTransport == null) {
-              _registerPendingPhotoMediaTiersIfEligible(
-                spaceId: spaceId,
-                albumId: item.album.albumId,
-                photo: effectivePhoto,
+            if (needsUpload) {
+              blobUploadBatch.add(
+                _uploadPhotoMediaBlobsIfEligible(
+                  effectivePhoto,
+                  blobKey,
+                  spaceId: spaceId,
+                  albumId: item.album.albumId,
+                  forceReupload: force,
+                ).then((_) {}),
               );
+              if (blobUploadBatch.length >= 4) {
+                await Future.wait<void>(blobUploadBatch);
+                blobUploadBatch.clear();
+              }
             }
+          } else if (activeTransport == null) {
+            _registerPendingPhotoMediaTiersIfEligible(
+              spaceId: spaceId,
+              albumId: item.album.albumId,
+              photo: effectivePhoto,
+            );
           }
         }
 
@@ -860,7 +800,8 @@ extension CoupleLibraryBridgePart01 on CoupleLibraryBridge {
       }
       if (_disposed) return '';
       if (bytes != null && bytes.isNotEmpty) {
-        final computed = bytes.length > CoupleLibraryBridge._isolateHashThresholdBytes
+        final computed =
+            bytes.length > CoupleLibraryBridge._isolateHashThresholdBytes
             ? await compute(_computeSha256BytesHexIsolate, bytes)
             : SyncCryptoHelper.sha256BytesHex(bytes);
         if (_disposed) return '';
@@ -899,8 +840,7 @@ extension CoupleLibraryBridgePart01 on CoupleLibraryBridge {
     final needsMediaUpload =
         allowMediaUpload &&
         layer == SpaceIsolationLayer.shared &&
-        coupleSpaceStore.activeTransport != null &&
-        coupleSpaceStore.activeTransport!.kind != SyncTransportKind.cloud;
+        coupleSpaceStore.activeTransport != null;
     if (!needsBackfill && !needsMediaUpload) return;
 
     final taskKey = '$albumId:${photo.id}';
@@ -964,7 +904,7 @@ extension CoupleLibraryBridgePart01 on CoupleLibraryBridge {
         LanAddressGuard.isValidBlobHash(resolvedSha) &&
         (existingRecord == null ||
             existingRecord.sha256.trim().toLowerCase() != resolvedSha)) {
-      final preservedCloud = _preserveExistingHealthyCloudHashes(canonicalId);
+      final preserved = _preserveExistingHealthyHashes(canonicalId);
       await coupleSpaceStore.addPhoto(
         photoId: currentPhoto.id,
         albumId: albumId,
@@ -975,10 +915,10 @@ extension CoupleLibraryBridgePart01 on CoupleLibraryBridge {
         timeLabel: CoupleLibraryBridge._sourcePhotoTimeLabel(currentPhoto),
         weatherTag: currentPhoto.weatherTag,
         takenAtMs: currentPhoto.effectiveTakenAtMs,
-        thumbBlobHash: preservedCloud.thumbBlobHash,
-        originalBlobHash: preservedCloud.originalBlobHash,
-        thumbBlobEpoch: preservedCloud.thumbBlobEpoch,
-        originalBlobEpoch: preservedCloud.originalBlobEpoch,
+        thumbBlobHash: preserved.thumbBlobHash,
+        originalBlobHash: preserved.originalBlobHash,
+        thumbBlobEpoch: preserved.thumbBlobEpoch,
+        originalBlobEpoch: preserved.originalBlobEpoch,
         fileSizeBytes: currentPhoto.fileSizeBytes ?? 0,
         layerOverride: currentLayer,
       );
@@ -989,19 +929,17 @@ extension CoupleLibraryBridgePart01 on CoupleLibraryBridge {
         isSyncActive &&
         currentLayer == SpaceIsolationLayer.shared) {
       final activeTransport = coupleSpaceStore.activeTransport;
-      final blobKey = CoupleLibraryBridge._thumbBlobTrackingKey(resolvedSha, currentPhoto.id);
-      if (activeTransport != null &&
-          activeTransport.kind != SyncTransportKind.cloud &&
-          blobKey.isNotEmpty) {
+      final blobKey = CoupleLibraryBridge._thumbBlobTrackingKey(
+        resolvedSha,
+        currentPhoto.id,
+      );
+      if (activeTransport != null && blobKey.isNotEmpty) {
         await _uploadPhotoMediaBlobsIfEligible(
           currentPhoto,
           blobKey,
           spaceId: spaceId,
           albumId: albumId,
         );
-      } else if (activeTransport != null &&
-          activeTransport.kind == SyncTransportKind.cloud) {
-        unawaited(retryPendingPhotoMediaUploads(scanMissingShared: false));
       }
     }
   }
@@ -1086,7 +1024,6 @@ extension CoupleLibraryBridgePart01 on CoupleLibraryBridge {
               '${identityHashCode(active)}|'
               '${coupleSpaceStore.activeSyncRepositoryId}|'
               '${coupleSpaceStore.space.bandwidthPolicy.storageValue}|'
-              '${coupleSpaceStore.isCloudAuthenticated}|'
               '${coupleSpaceStore.hasLiveConnectedPeer}';
           if (triggerKey != _lastAutoPhotoMediaRetryTriggerKey &&
               _backfillInFlight == null &&

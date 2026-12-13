@@ -14,7 +14,7 @@ $splitSyncSources = @(
     (Join-Path $kotlinDir 'CoupleSyncChannelSecurityExt.kt'),
     (Join-Path $kotlinDir 'CoupleSyncChannelDbAndMediaExt.kt'),
     (Join-Path $kotlinDir 'CoupleSyncChannelLanExt.kt'),
-    (Join-Path $kotlinDir 'CoupleSyncChannelWebDavAndEventsExt.kt'),
+    (Join-Path $kotlinDir 'CoupleSyncChannelEventsExt.kt'),
     (Join-Path $kotlinDir 'LanSyncProtocolSpec.kt'),
     (Join-Path $kotlinDir 'LanSyncProtocolCodec.kt'),
     (Join-Path $kotlinDir 'LanSyncProtocolDiscovery.kt'),
@@ -23,7 +23,6 @@ $splitSyncSources = @(
     (Join-Path $kotlinDir 'LanSyncServerDiscoveryExt.kt'),
     (Join-Path $kotlinDir 'LanSyncNetworkHelpers.kt')
 )
-$webDavSource = Join-Path $kotlinDir 'WebDavSyncController.kt'
 $errorClassifierSource = Join-Path $kotlinDir 'ErrorClassifier.kt'
 $storageGateSource = Join-Path $kotlinDir 'StorageMaintenanceGate.kt'
 $qrScannerSource = Join-Path $kotlinDir 'QrScannerController.kt'
@@ -37,7 +36,6 @@ foreach ($src in (@(
     $hapticSource,
     $channelSource,
     $lanSource,
-    $webDavSource,
     $errorClassifierSource,
     $storageGateSource,
     $qrScannerSource,
@@ -1198,11 +1196,8 @@ object V11CoreNativeTest {
                 }
 
                 val fakeWebDavSeed = File(ctrlCtx.filesDir, ".withyou_webdav_seed.bin").apply { writeBytes(ByteArray(32) { 7 }) }
-                val (_, clearDavErr) = callSync("clearWebDavConfig")
-                assertTrue(
-                    "Cold clearWebDavConfig wipes .withyou_webdav_seed.bin even when WebDavSyncController is uninitialized",
-                    clearDavErr == null && !fakeWebDavSeed.exists(),
-                )
+            ctrl.clearAllForRestore()
+            assertTrue("Reset clears legacy seed", !fakeWebDavSeed.exists())
 
                 val keyB64 = CoupleCryptoEngine.encodeBase64(CoupleCryptoEngine.randomBytes(32))
                 val (storeRes, storeErr) = callSync(
@@ -1469,7 +1464,7 @@ object V11CoreNativeTest {
                     proguardSrc.contains("LibraryRelationalDb") &&
                     proguardSrc.contains("ThumbPyramidCache") &&
                     proguardSrc.contains("LanSyncServerController") &&
-                    proguardSrc.contains("WebDavSyncController") &&
+                !proguardSrc.contains("WebDavSyncController") &&
                     proguardSrc.contains("CoupleSyncChannelController") &&
                     proguardSrc.contains("QrScannerController") &&
                     proguardSrc.contains("QrScannerSpec") &&
@@ -1763,26 +1758,13 @@ object V11CoreNativeTest {
             val voicePlain = "voice-bytes-test".toByteArray()
             val voiceEnc = CoupleCryptoEngine.encryptChunk(chunkKey32, derivedVoiceKey, 0, voicePlain)
             val voiceDec = CoupleCryptoEngine.decryptChunk(chunkKey32, derivedVoiceKey, 0, voiceEnc)
-            val thumbSlot = CoupleSyncChannelSpec.resolveWebDavBlobStorageSlotSha(originalPhotoSha, "thumbnail")
-            val origSlot = CoupleSyncChannelSpec.resolveWebDavBlobStorageSlotSha(originalPhotoSha, "original")
-            val voiceSlot = CoupleSyncChannelSpec.resolveWebDavBlobStorageSlotSha("voice_20261207_01.m4a", "voice_note")
-            val parsedThumbRel = CoupleSyncChannelSpec.parseWebDavBlobRelativePath("blobs/thumb/$originalPhotoSha.enc")
-            val parsedOrigRel = CoupleSyncChannelSpec.parseWebDavBlobRelativePath("blobs/original/$originalPhotoSha.enc")
             assertTrue(
-                "V11.5 logical blob keys derive deterministic 64-hex and WebDAV thumb/original/voice slots are isolated",
+                "LAN logical blob keys derive deterministic 64-hex",
                 derivedPhotoKey == originalPhotoSha &&
                     derivedVoiceKey.length == 64 &&
                     derivedCapsuleKey.length == 64 &&
                     derivedVoiceKey != derivedCapsuleKey &&
-                    voiceDec.contentEquals(voicePlain) &&
-                    thumbSlot.length == 64 &&
-                    origSlot == originalPhotoSha &&
-                    thumbSlot != origSlot &&
-                    voiceSlot.length == 64 &&
-                    voiceSlot != thumbSlot &&
-                    parsedThumbRel == (originalPhotoSha to "thumb") &&
-                    parsedOrigRel == (originalPhotoSha to "original"),
-                "thumbSlot=$thumbSlot, origSlot=$origSlot, parsedThumb=$parsedThumbRel",
+                voiceDec.contentEquals(voicePlain),
             )
             assertThrows("deriveLogicalBlobSha256 blocks vault logical key") {
                 CoupleCryptoEngine.deriveLogicalBlobSha256("vault/secret.m4a")
@@ -1843,46 +1825,6 @@ object V11CoreNativeTest {
                 "origErr=$origErr, orig=$origMap, voiceErr=$voiceErr, voice=$voiceMap, vaultErr=$vaultMediaErr, wyvErr=$wyvMediaErr",
             )
 
-            // 8.4 WebDAV 同账号多设备目录列举策略（手机+平板互相同步）
-            val multiDeviceDefault = CoupleSyncChannelSpec.resolveWebDavOpListTargetMembers(
-                memberId = "member_alice",
-                selfMemberId = null,
-                partnerMemberId = "member_bob",
-                includeSelfMember = true,
-            )
-            val multiDeviceExplicitSelf = CoupleSyncChannelSpec.resolveWebDavOpListTargetMembers(
-                memberId = "member_old",
-                selfMemberId = "member_alice",
-                partnerMemberId = "member_bob",
-                includeSelfMember = true,
-            )
-            val partnerOnlyOptOut = CoupleSyncChannelSpec.resolveWebDavOpListTargetMembers(
-                memberId = "member_alice",
-                selfMemberId = "member_alice",
-                partnerMemberId = "member_bob",
-                includeSelfMember = false,
-            )
-            val sameIdDedup = CoupleSyncChannelSpec.resolveWebDavOpListTargetMembers(
-                memberId = "member_alice",
-                selfMemberId = "member_alice",
-                partnerMemberId = "member_alice",
-                includeSelfMember = true,
-            )
-            val soloFallback = CoupleSyncChannelSpec.resolveWebDavOpListTargetMembers(
-                memberId = "member_alice",
-                selfMemberId = null,
-                partnerMemberId = "",
-                includeSelfMember = false,
-            )
-            assertTrue(
-                "resolveWebDavOpListTargetMembers includes both partner and self member dirs by default for same-account multi-device sync",
-                multiDeviceDefault == listOf("member_bob", "member_alice") &&
-                    multiDeviceExplicitSelf == listOf("member_bob", "member_alice") &&
-                    partnerOnlyOptOut == listOf("member_bob") &&
-                    sameIdDedup == listOf("member_alice") &&
-                    soloFallback == listOf("member_alice"),
-                "default=$multiDeviceDefault, explicit=$multiDeviceExplicitSelf, optOut=$partnerOnlyOptOut",
-            )
 
             ctrl.dispose()
         }
@@ -1931,10 +1873,10 @@ object V11CoreNativeTest {
             val (caps112Res, caps112Err) = callV112(v112Ctrl, "getCapabilities")
             val caps112Map = caps112Res as? Map<*, *>
             assertTrue(
-                "getCapabilities advertises pairingReceiptMac, cloudUnbindProof, exclusiveBindingLock, verifiedLanUnbind, lanMutualAuth & lanAuthenticatedUdpDiscovery",
+                "getCapabilities advertises pairingReceiptMac, unbindProof, exclusiveBindingLock, verifiedLanUnbind, lanMutualAuth & lanAuthenticatedUdpDiscovery",
                 caps112Err == null &&
                     caps112Map?.get("pairingReceiptMac") == true &&
-                    caps112Map["cloudUnbindProof"] == true &&
+                    caps112Map["unbindProof"] == true &&
                     caps112Map["exclusiveBindingLock"] == true &&
                     caps112Map["verifiedLanUnbind"] == true &&
                     caps112Map["lanMutualAuth"] == true &&
@@ -2048,7 +1990,7 @@ object V11CoreNativeTest {
                 "thumbKey=$thumbLogicalKeyErr, thumbPng=$thumbPngWithShaErr, badSha=$thumbBadContentShaErr, nonImg=$thumbNonImageErr, fakeRiff=$thumbFakeRiffErr, origOk=$origOkErr, origTamper=$origTamperedErr, badFmt=$malformedContentShaErr, voiceOk=$voiceOkErr, voiceBad=$voiceBadMagicErr, voiceTamper=$voiceTamperedShaErr",
             )
 
-            // 9.3 compute/verifyPairingReceiptMac + compute/verifyCloudUnbindProof + sealExclusiveBindingPartner（契约 B & C）
+            // 9.3 compute/verifyPairingReceiptMac + compute/verifyUnbindProof + sealExclusiveBindingPartner（契约 B & C）
             val lockSpaceId = "sp_v112_exclusive_01"
             val lockSpaceHash = CoupleCryptoEngine.sha256Hex(lockSpaceId.toByteArray(StandardCharsets.UTF_8)).take(32)
             val masterBytes = ByteArray(32) { (it * 7 + 3).toByte() }
@@ -2155,7 +2097,7 @@ object V11CoreNativeTest {
                 "fp=${storeLockMap?.get("spaceKeyFingerprint")}, ackComp=$ackCompRes, ok=$ackVerOkRes, legacy=$ackVerLegacyRes, tamper=$ackVerTamperedRes",
             )
 
-            // 9.4 compute/verifyCloudUnbindProof（契约 B）
+            // 9.4 compute/verifyUnbindProof（契约 B）
             val unbindAtMs = 1770008888000L
             val expectedCloudProof = independentHmacHex(
                 masterBytes,
@@ -2164,12 +2106,12 @@ object V11CoreNativeTest {
             val tamperedCloudProof = (if (expectedCloudProof[0] == '0') '1' else '0') + expectedCloudProof.substring(1)
             val (cloudCompRes, cloudCompErr) = callV112(
                 v112Ctrl,
-                "computeCloudUnbindProof",
+                "computeUnbindProof",
                 mapOf("spaceId" to lockSpaceId, "unboundByMemberId" to partnerId, "unboundAtMs" to unbindAtMs),
             )
             val (cloudVerOkRes, cloudVerOkErr) = callV112(
                 v112Ctrl,
-                "verifyCloudUnbindProof",
+                "verifyUnbindProof",
                 mapOf(
                     "spaceId" to lockSpaceId,
                     "unboundByMemberId" to partnerId,
@@ -2179,7 +2121,7 @@ object V11CoreNativeTest {
             )
             val (cloudVerTamperRes, _) = callV112(
                 v112Ctrl,
-                "verifyCloudUnbindProof",
+                "verifyUnbindProof",
                 mapOf(
                     "spaceId" to lockSpaceId,
                     "unboundByMemberId" to partnerId,
@@ -2189,7 +2131,7 @@ object V11CoreNativeTest {
             )
             val (cloudVerTimeSkewRes, _) = callV112(
                 v112Ctrl,
-                "verifyCloudUnbindProof",
+                "verifyUnbindProof",
                 mapOf(
                     "spaceId" to lockSpaceId,
                     "unboundByMemberId" to partnerId,
@@ -2199,7 +2141,7 @@ object V11CoreNativeTest {
             )
             val (_, cloudVaultErr) = callV112(
                 v112Ctrl,
-                "verifyCloudUnbindProof",
+                "verifyUnbindProof",
                 mapOf(
                     "spaceId" to "vault_space",
                     "unboundByMemberId" to partnerId,
@@ -2208,7 +2150,7 @@ object V11CoreNativeTest {
                 ),
             )
             assertTrue(
-                "compute/verifyCloudUnbindProof matches canonical HMAC-SHA256 and blocks tampered proofs, mismatched timestamps & vault spaceId",
+                "compute/verifyUnbindProof matches canonical HMAC-SHA256 and blocks tampered proofs, mismatched timestamps & vault spaceId",
                 cloudCompErr == null &&
                     (cloudCompRes as? Map<*, *>)?.get("unbindProof") == expectedCloudProof &&
                     cloudVerOkErr == null &&
@@ -2716,7 +2658,6 @@ object V11CoreNativeTest {
         $thumbCacheSource,
         $hapticSource,
         $lanSource,
-        $webDavSource,
         $channelSource
     ) + $splitSyncSources + @(
         $extractedQrSpecKt,

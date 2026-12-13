@@ -82,69 +82,11 @@ class CoupleConnectionBadgeSnapshot {
   );
 }
 
-/// WebDAV 重授权生命周期相位（供 UI 在不可中断提交期锁定取消/返回/遮罩/超时）。
-enum WebDavReauthPhase {
-  /// 当前无进行中的 WebDAV 重授权事务。
-  idle,
-
-  /// 远端凭据与目录探针校验期（允许取消、系统返回、遮罩关闭与超时）。
-  probing,
-
-  /// 原生安全存储保存凭据与 Store 原子接管通道期（不可中断，需等待实际结果后再反馈）。
-  committing,
-
-  /// 凭据与通道已提交接管完成，正在执行后续待传队列同步（已退出不可中断期）。
-  syncing,
-}
-
-/// 5185 遗留快照或历史通道首选的云端恢复判定态。
-enum CloudPreferenceRecoveryState {
-  /// 无需恢复（当前已是 Cloud、未配对、非 LAN 或无合法云端配置）。
-  none,
-
-  /// 可确定原首选为 Cloud（如 5185 临时 LAN 回退污染快照），冷启将自动恢复 Cloud 首选。
-  autoRecoverableCloud,
-
-  /// 历史 LAN 快照同时保留合法云端地址但无法确定是否由用户主动切换，不强制改回并提供恢复入口。
-  ambiguousLegacyLanWithCloudMeta,
-
-  /// 明确由用户主动选择 LAN，不强制改回 Cloud。
-  explicitLanSelected,
-}
-
-/// WebDAV 历史通道健康分级状态（供同步中心精准区分健康/断连/不可达/凭据失效/本地凭据缺失五态）。
-enum WebDavConnectionHealthState {
-  /// 当前不处于 WebDAV 同步上下文。
-  notApplicable,
-
-  /// 已建立活跃且健康的 WebDAV 连接。
-  healthy,
-
-  /// 持久化快照保留了 WebDAV 配置，但当前无活动通道或已断开。
-  noActiveTransport,
-
-  /// 网络错误、DNS/TLS 异常、超时或服务端 5xx 等导致的网盘服务暂不可达。
-  serviceUnreachable,
-
-  /// 本机安全存储缺少有效 WebDAV 凭据（如旧快照/重置安全区），需要按需重新授权登录。
-  credentialsMissing,
-
-  /// HTTP 401/403 授权过期或账号/应用密码失效，需要按需重新授权。
-  credentialsInvalid;
-
-  /// 是否需要引导用户打开重新授权弹窗。
-  bool get requiresReauth =>
-      this == WebDavConnectionHealthState.credentialsMissing ||
-      this == WebDavConnectionHealthState.credentialsInvalid;
-}
-
-/// 兼容别名：云端配对房间授权结果类型。
-typedef CloudPairingRoomResult = CloudPairingResult;
-
 /// 本地照片隔离层解析回调（由 [CoupleLibraryBridge] 注入，确保出站日记/高亮/图钉/同屏严格按本地真实隔离层 Fail-Closed）。
 typedef PhotoLayerResolver =
-    ({String albumId, SpaceIsolationLayer layer, bool isDeliverable})?
-    Function(String photoId);
+    ({String albumId, SpaceIsolationLayer layer, bool isDeliverable})? Function(
+      String photoId,
+    );
 
 /// 火漆扫码配对一次性邀请载荷（默认 10 分钟过期，仅线下扫码或私密渠道交换）。
 @immutable
@@ -302,8 +244,7 @@ class WaxPairingInvite {
           inviterPublicKeyB64: (m['p'] as String?)?.trim() ?? '',
           sharedSpaceKeyMaterial: (m['k'] as String?)?.trim() ?? '',
           createdAtMs: created,
-          expiresAtMs:
-              (m['e'] as num?)?.toInt() ?? (created + defaultTtlMs),
+          expiresAtMs: (m['e'] as num?)?.toInt() ?? (created + defaultTtlMs),
           challengeCode: (m['ch'] as String?)?.trim() ?? '',
           lanHost: (m['h'] as String?)?.trim() ?? '',
           lanPort: (m['pt'] as num?)?.toInt() ?? 0,
@@ -369,7 +310,8 @@ class WaxPairingInvite {
       spaceId: (json['spaceId'] as String?)?.trim() ?? '',
       spaceName: (json['spaceName'] as String?)?.trim() ?? '我们的记忆空间',
       inviterMemberId: (json['inviterMemberId'] as String?)?.trim() ?? '',
-      inviterDisplayName: (json['inviterDisplayName'] as String?)?.trim() ?? '我',
+      inviterDisplayName:
+          (json['inviterDisplayName'] as String?)?.trim() ?? '我',
       inviterDeviceId: (json['inviterDeviceId'] as String?)?.trim() ?? '',
       inviterDeviceName:
           (json['inviterDeviceName'] as String?)?.trim() ?? '我的手机',
@@ -712,8 +654,9 @@ class SameAccountDeviceAuthPayload {
         safetyVerificationScope: effectiveSv
             ? rawSvs
             : SafetyVerificationScope.unverified,
-        safetyVerificationKeyVersion:
-            effectiveSv && parsedSvk > 0 ? parsedSvk : 0,
+        safetyVerificationKeyVersion: effectiveSv && parsedSvk > 0
+            ? parsedSvk
+            : 0,
         safetyVerificationCommitmentHex:
             effectiveSv && rawSvc != null && rawSvc.isNotEmpty ? rawSvc : null,
       );

@@ -349,10 +349,6 @@ class CoupleCoManageCenterPage extends StatefulWidget {
     this.onOpenPhoto,
     this.onConnectLan,
     this.onConnectLanWithCandidates,
-    this.onConnectWebDav,
-    this.onConnectCloud,
-    this.webDavTransportFactory,
-    this.cloudTransportFactory,
     this.albumId = 'album_default',
     this.albumTitle = '双人默契挑图',
     this.candidatePhotoIds,
@@ -380,10 +376,6 @@ class CoupleCoManageCenterPage extends StatefulWidget {
     List<String> candidateHosts,
   )?
   onConnectLanWithCandidates;
-  final Future<bool> Function(SyncTransportConfig config)? onConnectWebDav;
-  final Future<bool> Function(SyncTransportConfig config)? onConnectCloud;
-  final CoupleSyncTransport Function()? webDavTransportFactory;
-  final CoupleSyncTransport Function()? cloudTransportFactory;
   final String albumId;
   final String albumTitle;
   final List<String>? candidatePhotoIds;
@@ -1639,10 +1631,6 @@ class _CoupleCoManageCenterPageState extends State<CoupleCoManageCenterPage> {
         coupleLibraryBridge: bridge,
         onConnectLan: widget.onConnectLan,
         onConnectLanWithCandidates: widget.onConnectLanWithCandidates,
-        onConnectWebDav: widget.onConnectWebDav,
-        onConnectCloud: widget.onConnectCloud,
-        webDavTransportFactory: widget.webDavTransportFactory,
-        cloudTransportFactory: widget.cloudTransportFactory,
         onOpenPairingHub: () => _selectTab(CoupleCoManageTab.space),
         onAddMyDevice: () => _selectTab(CoupleCoManageTab.space),
       ),

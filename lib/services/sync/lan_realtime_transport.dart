@@ -4370,7 +4370,7 @@ class LanRealtimeTransport
     try {
       final raw = await _channel
           .invokeMapMethod<Object?, Object?>(
-            'computeCloudUnbindProof',
+            'computeUnbindProof',
             <String, Object?>{
               'spaceId': spaceId,
               'unboundByMemberId': initiatorMemberId,
@@ -4419,7 +4419,7 @@ class LanRealtimeTransport
     try {
       final raw = await _channel
           .invokeMapMethod<Object?, Object?>(
-            'verifyCloudUnbindProof',
+            'verifyUnbindProof',
             <String, Object?>{
               'spaceId': spaceId,
               'unboundByMemberId': cleanInitiator,

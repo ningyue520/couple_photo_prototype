@@ -2194,7 +2194,7 @@ void main() {
         await Future<void>.delayed(const Duration(milliseconds: 20));
 
         expect(lan.onResolveLocalEncryptedBlob, isNotNull);
-        // 模拟原生 LAN / WebDAV 层把 blobHash 全部小写化后回调请求
+        // 模拟原生 LAN 层把 blobHash 全部小写化后回调请求
         final encrypted = await lan.onResolveLocalEncryptedBlob!(
           'vn_mixcase_0001.m4a',
           SyncBlobTier.voiceNote,

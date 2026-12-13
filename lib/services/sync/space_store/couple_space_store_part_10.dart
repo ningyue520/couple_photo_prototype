@@ -1,7 +1,6 @@
 part of '../couple_space_store.dart';
 
 extension CoupleSpaceStorePart10 on CoupleSpaceStore {
-
   Future<({int applied, int blocked, bool authFailed})> _handleInboundEnvelope(
     SyncEnvelopeV1 envelope, {
     required CoupleSyncTransport transport,
@@ -22,9 +21,7 @@ extension CoupleSpaceStorePart10 on CoupleSpaceStore {
     final allowedMembers = <String>{_myMemberId, partner.memberId};
     if (allowedMembers.length != CoupleSpace.maxMembers ||
         !allowedMembers.contains(envelope.senderMemberId)) {
-      _setAttention(
-        '拦截到未知成员(${envelope.senderMemberId})发送的异常同步信封，已拒绝合入',
-      );
+      _setAttention('拦截到未知成员(${envelope.senderMemberId})发送的异常同步信封，已拒绝合入');
       return (applied: 0, blocked: 1, authFailed: false);
     }
     _rebaseLocalPoisonedClocksIfNeeded();
@@ -32,9 +29,7 @@ extension CoupleSpaceStorePart10 on CoupleSpaceStore {
     // V11.2 吊销与重放拉黑设备拦截：已被永久吊销或重放拉黑的设备发送的任何业务 SyncOp 一律硬拒！
     if (_mergeEngine.isDeviceRevoked(envelope.senderDeviceId) ||
         _blockedReplayDeviceIds.contains(envelope.senderDeviceId)) {
-      _setAttention(
-        '已拦截来自已吊销或重放拉黑设备(${envelope.senderDeviceId})的同步信封',
-      );
+      _setAttention('已拦截来自已吊销或重放拉黑设备(${envelope.senderDeviceId})的同步信封');
       return (applied: 0, blocked: 1, authFailed: false);
     }
 
@@ -358,7 +353,9 @@ extension CoupleSpaceStorePart10 on CoupleSpaceStore {
         if (filteredCheckpointDiffs.isNotEmpty) {
           final mergedDiff = filteredCheckpointDiffs.length == 1
               ? filteredCheckpointDiffs.single
-              : CoupleSpaceStore._combineFilteredMergeResults(filteredCheckpointDiffs);
+              : CoupleSpaceStore._combineFilteredMergeResults(
+                  filteredCheckpointDiffs,
+                );
           final cpHandler = onRemoteFilteredCheckpointMerged;
           if (cpHandler != null) {
             await cpHandler(mergedDiff);
@@ -423,7 +420,8 @@ extension CoupleSpaceStorePart10 on CoupleSpaceStore {
         envelope.senderMemberId != partner.memberId) {
       return false;
     }
-    final payloadInitiator = (op.payload['initiatorMemberId'] as String?)?.trim();
+    final payloadInitiator = (op.payload['initiatorMemberId'] as String?)
+        ?.trim();
     if (payloadInitiator != null &&
         payloadInitiator.isNotEmpty &&
         payloadInitiator != partner.memberId) {
@@ -432,7 +430,6 @@ extension CoupleSpaceStorePart10 on CoupleSpaceStore {
     return true;
   }
 
-  /// 处理来自传输层（云端 WS 广播或 LAN/Cloud `410 SPACE_UNBOUND` 墓碑）的远端解绑信号。
   ///
   /// 安全红线（防明文 410 / MITM 恶意拆散）：
   /// 仅当 `signal.verifiedCryptographically == true`（已通过端到端密文或签名凭证验真）时，
@@ -568,7 +565,6 @@ extension CoupleSpaceStorePart10 on CoupleSpaceStore {
     final authDiagnosticSub = _authDiagnosticSub;
     final lanPeerConnSub = _lanPeerConnSub;
     final lanNetworkChangedSub = _lanNetworkChangedSub;
-    final cloudDiagSub = _cloudDiagnosticsSub;
     _envelopeSub = null;
     _coViewSub = null;
     _authCoViewSub = null;
@@ -580,21 +576,16 @@ extension CoupleSpaceStorePart10 on CoupleSpaceStore {
     _authDiagnosticSub = null;
     _lanPeerConnSub = null;
     _lanNetworkChangedSub = null;
-    _cloudDiagnosticsSub = null;
     final prevTransport = _transport;
     if (prevTransport is LanRealtimeTransport) {
       _lanNetworkRevision += 1;
     }
     _transport = null;
     _activeTransportConfig = null;
-    _lastCloudDiagnostics = null;
-    _clearWebDavFailure();
     // 远端解绑同样绝不洗白已记录的历史撤权空间集合与原生独立撤权围栏。
     _revokedDeviceSpaceId = '';
     _revokedDeviceReason = null;
-    _cloudSessionEstablishedSpaceId = '';
-    _unverifiedCloudAuthSpaceId = '';
-    _revokedCloudTransport = null;
+    _unverifiedAuthSpaceId = '';
     if (prevTransport is LanRealtimeTransport) {
       if (prevTransport.onPeerSyncHelloReceived == _handleLanPeerSyncHello) {
         prevTransport.onPeerSyncHelloReceived = null;
@@ -685,14 +676,7 @@ extension CoupleSpaceStorePart10 on CoupleSpaceStore {
     }
     _notify();
 
-    // 异步顺序落盘原生墓碑、清理云端安全存储会话凭据、销毁 Keystore 主密钥与硬件排他锁并立即持久化快照，
     // 最后非阻塞回收旧传输句柄，严防在入站流回调链路内同步 await prevTransport.dispose() 挂起。
-    if (prevTransport is CloudSyncTransport) {
-      try {
-        await prevTransport.clearPersistedSession(spaceId: oldSpaceId);
-      } catch (_) {}
-    }
-    await clearPersistedCloudSession(spaceId: oldSpaceId);
     await _tryNativeMarkSpaceUnboundTombstone(oldSpaceId);
     final clearedKey = await _tryNativeClearSpaceKey(oldSpaceId);
     if (!clearedKey) {
@@ -741,9 +725,6 @@ extension CoupleSpaceStorePart10 on CoupleSpaceStore {
       lanNetworkChangedSub?.cancel().catchError((Object _) {}) ??
           Future<void>.value(),
     );
-    unawaited(
-      cloudDiagSub?.cancel().catchError((Object _) {}) ?? Future<void>.value(),
-    );
     if (prevTransport != null) {
       unawaited(
         prevTransport
@@ -756,7 +737,6 @@ extension CoupleSpaceStorePart10 on CoupleSpaceStore {
   }
 
   /// V11.2 当前设备收到同账号主设备发出的针对自身的 `deviceRevoke` 后，
-  /// 立即断开同步通道、清理云端安全存储凭据、销毁本机空间主密钥与排他锁并安全回落单人离线态。
   Future<void> _handleSelfDeviceRevoked({
     required String initiatorDeviceId,
   }) async {
@@ -774,7 +754,6 @@ extension CoupleSpaceStorePart10 on CoupleSpaceStore {
     final authDiagnosticSub = _authDiagnosticSub;
     final lanPeerConnSub = _lanPeerConnSub;
     final lanNetworkChangedSub = _lanNetworkChangedSub;
-    final cloudDiagSub = _cloudDiagnosticsSub;
     _envelopeSub = null;
     _coViewSub = null;
     _authCoViewSub = null;
@@ -786,24 +765,18 @@ extension CoupleSpaceStorePart10 on CoupleSpaceStore {
     _authDiagnosticSub = null;
     _lanPeerConnSub = null;
     _lanNetworkChangedSub = null;
-    _cloudDiagnosticsSub = null;
     final prevTransport = _transport;
     if (prevTransport is LanRealtimeTransport) {
       _lanNetworkRevision += 1;
     }
     _transport = null;
     _activeTransportConfig = null;
-    _lastCloudDiagnostics = null;
-    _isTemporaryLanFallback = false;
-    _clearWebDavFailure();
     if (oldSpaceId.trim().isNotEmpty) {
       _revokedDeviceSpaceIds.add(oldSpaceId.trim());
     }
     _revokedDeviceSpaceId = '';
     _revokedDeviceReason = null;
-    _cloudSessionEstablishedSpaceId = '';
-    _unverifiedCloudAuthSpaceId = '';
-    _revokedCloudTransport = null;
+    _unverifiedAuthSpaceId = '';
     _revokedPersistenceGeneration += 1;
     final int selfRevokeGen = _revokedPersistenceGeneration;
     _revokedPersistenceDirty = true;
@@ -888,12 +861,6 @@ extension CoupleSpaceStorePart10 on CoupleSpaceStore {
     );
     _notify();
 
-    if (prevTransport is CloudSyncTransport) {
-      try {
-        await prevTransport.clearPersistedSession(spaceId: oldSpaceId);
-      } catch (_) {}
-    }
-    await clearPersistedCloudSession(spaceId: oldSpaceId);
     final clearedSelf = await _tryNativeClearSpaceKey(oldSpaceId);
     if (!clearedSelf) {
       await _tryNativeForceResetOrphanLock(reason: 'self_device_revoked');
@@ -938,9 +905,6 @@ extension CoupleSpaceStorePart10 on CoupleSpaceStore {
     unawaited(
       lanNetworkChangedSub?.cancel().catchError((Object _) {}) ??
           Future<void>.value(),
-    );
-    unawaited(
-      cloudDiagSub?.cancel().catchError((Object _) {}) ?? Future<void>.value(),
     );
     if (prevTransport != null) {
       unawaited(

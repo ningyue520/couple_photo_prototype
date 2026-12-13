@@ -383,7 +383,6 @@ Future<CoupleCapsuleDeliveryStatus> deliverTimeCapsuleToCoupleSpace({
           voiceNote.voiceFileName,
         );
         if (voiceBytes != null && voiceBytes.isNotEmpty) {
-          // P1-2: 统一使用 64-hex voiceRemoteBlobHashForFileName 加密与上传，并写入 voiceCipherSha256 兼容 Cloud CAS / LAN / WebDAV。
           final logicalHash = CoupleLibraryBridge.voiceRemoteBlobHashForFileName(
             voiceNote.voiceFileName,
           );
@@ -395,12 +394,8 @@ Future<CoupleCapsuleDeliveryStatus> deliverTimeCapsuleToCoupleSpace({
             voiceCipherSha256 = SyncCryptoHelper.sha256BytesHex(encryptedVoice);
             final activeTransport = coupleSpaceStore.activeTransport;
             if (activeTransport != null) {
-              final uploadHash =
-                  activeTransport.kind == SyncTransportKind.cloud
-                  ? voiceCipherSha256
-                  : logicalHash;
               await coupleSpaceStore.uploadEncryptedBlob(
-                blobHash: uploadHash,
+                blobHash: logicalHash,
                 tier: SyncBlobTier.voiceNote,
                 encryptedBytes: encryptedVoice,
               );

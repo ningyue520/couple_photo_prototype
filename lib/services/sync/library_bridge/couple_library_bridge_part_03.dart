@@ -1,7 +1,6 @@
 part of '../couple_library_bridge.dart';
 
 extension CoupleLibraryBridgePart03 on CoupleLibraryBridge {
-
   Future<
     ({
       bool uploaded,
@@ -92,7 +91,11 @@ extension CoupleLibraryBridgePart03 on CoupleLibraryBridge {
       );
     }
 
-    final key = CoupleLibraryBridge._photoMediaUploadKey(spaceId, canonicalId, tier);
+    final key = CoupleLibraryBridge._photoMediaUploadKey(
+      spaceId,
+      canonicalId,
+      tier,
+    );
     final transportKind = transport.kind.storageValue;
     final existingState = _lookupPhotoTierState(
       spaceId: spaceId,
@@ -122,7 +125,6 @@ extension CoupleLibraryBridgePart03 on CoupleLibraryBridge {
       );
     }
 
-    final isCloud = transport.kind == SyncTransportKind.cloud;
     Uint8List? encryptedBytes;
     final cachedBytes = _pendingEncryptedPhotoBlobs[key];
     if (cachedBytes != null && cachedBytes.length >= 28) {
@@ -211,7 +213,7 @@ extension CoupleLibraryBridgePart03 on CoupleLibraryBridge {
     }
 
     final cipherSha = SyncCryptoHelper.sha256BytesHex(encryptedBytes);
-    final uploadHash = isCloud ? cipherSha : logicalBlobKey;
+    final uploadHash = logicalBlobKey;
     final nowMs = coupleSpaceStore.currentNowMs();
 
     // 上传前先登记为 pending 并缓存原密文，进程中断或上传失败可无损续传且不提前泄露未确认哈希。
@@ -294,7 +296,11 @@ extension CoupleLibraryBridgePart03 on CoupleLibraryBridge {
       }..remove(canonicalId);
       for (final aliasId in aliasIdsToClean) {
         if (aliasId.isEmpty) continue;
-        final aliasKey = CoupleLibraryBridge._photoMediaUploadKey(spaceId, aliasId, tier);
+        final aliasKey = CoupleLibraryBridge._photoMediaUploadKey(
+          spaceId,
+          aliasId,
+          tier,
+        );
         _photoMediaUploads.remove(aliasKey);
         _removePendingEncryptedPhotoBlob(aliasKey);
       }
@@ -356,171 +362,6 @@ extension CoupleLibraryBridgePart03 on CoupleLibraryBridge {
     );
   }
 
-  /// R3：Cloud R2 CAS 通道的确认式上传协调器：
-  /// 仅在 `await uploadEncryptedBlob` 返回 `ok == true && !skippedByPolicy` 后才返回该 tier 的已确认哈希
-  /// 与递增代次（`epoch >= 1`）及需要替换的失效哈希集合，彻底杜绝提前广播未确认哈希！
-  Future<
-    ({
-      String thumbBlobHash,
-      String originalBlobHash,
-      int thumbBlobEpoch,
-      int originalBlobEpoch,
-      List<String> replacesThumbBlobHashes,
-      List<String> replacesOriginalBlobHashes,
-      bool hasConfirmedHashUpdate,
-      bool abortedByPolicyOrVisibility,
-      bool abortedByTransportChange,
-    })
-  >
-  _uploadConfirmedCloudBlobsForPhoto(
-    PhotoItem photo,
-    String canonicalHashKey, {
-    required String spaceId,
-    required String albumId,
-    bool forceReupload = false,
-  }) async {
-    final canonicalId = _canonicalPhotoIdForMedia(photo.id);
-    final preserved = _preserveExistingHealthyCloudHashes(canonicalId);
-    final transport = coupleSpaceStore.activeTransport;
-    if (transport == null || transport.kind != SyncTransportKind.cloud) {
-      return preserved;
-    }
-    if (!_isPhotoTransferStillAuthorized(
-      spaceId: spaceId,
-      albumId: albumId,
-      photoId: photo.id,
-      transport: transport,
-    )) {
-      return (
-        thumbBlobHash: '',
-        originalBlobHash: '',
-        thumbBlobEpoch: 0,
-        originalBlobEpoch: 0,
-        replacesThumbBlobHashes: const <String>[],
-        replacesOriginalBlobHashes: const <String>[],
-        hasConfirmedHashUpdate: false,
-        abortedByPolicyOrVisibility: true,
-        abortedByTransportChange: false,
-      );
-    }
-    final policy = coupleSpaceStore.space.bandwidthPolicy;
-    final tiers = _eligiblePhotoMediaTiersForPolicy(policy);
-    if (tiers.isEmpty) {
-      return preserved;
-    }
-    final logicalBlobKey = CoupleSpaceStore.canonicalChunkBlobHash(
-      canonicalHashKey,
-    );
-    if (logicalBlobKey.isEmpty) {
-      return preserved;
-    }
-
-    var thumbHash = preserved.thumbBlobHash;
-    var origHash = preserved.originalBlobHash;
-    var thumbEpoch = preserved.thumbBlobEpoch;
-    var origEpoch = preserved.originalBlobEpoch;
-    final replacesThumb = <String>{
-      ...coupleSpaceStore.mergeEngine.invalidatedThumbBlobHashesFor(
-        canonicalId,
-      ),
-    };
-    final replacesOrig = <String>{
-      ...coupleSpaceStore.mergeEngine.invalidatedOriginalBlobHashesFor(
-        canonicalId,
-      ),
-    };
-    var hasUpdate = false;
-
-    for (final tier in tiers) {
-      final res = await _uploadSinglePhotoTierBlob(
-        spaceId: spaceId,
-        albumId: albumId,
-        photo: photo,
-        logicalBlobKey: logicalBlobKey,
-        tier: tier,
-        transport: transport,
-        forceReupload: forceReupload,
-      );
-      if (res.abortedByVisibility) {
-        return (
-          thumbBlobHash: '',
-          originalBlobHash: '',
-          thumbBlobEpoch: 0,
-          originalBlobEpoch: 0,
-          replacesThumbBlobHashes: const <String>[],
-          replacesOriginalBlobHashes: const <String>[],
-          hasConfirmedHashUpdate: false,
-          abortedByPolicyOrVisibility: true,
-          abortedByTransportChange: false,
-        );
-      }
-      if (res.abortedByTransportChange) {
-        return (
-          thumbBlobHash: thumbHash,
-          originalBlobHash: origHash,
-          thumbBlobEpoch: thumbEpoch,
-          originalBlobEpoch: origEpoch,
-          replacesThumbBlobHashes: replacesThumb.toList(growable: false),
-          replacesOriginalBlobHashes: replacesOrig.toList(growable: false),
-          hasConfirmedHashUpdate: hasUpdate,
-          abortedByPolicyOrVisibility: false,
-          abortedByTransportChange: true,
-        );
-      }
-      if (res.uploaded && res.confirmedHash.isNotEmpty) {
-        if (tier == SyncBlobTier.thumbnail) {
-          final changed =
-              res.newlyUploaded ||
-              thumbHash != res.confirmedHash ||
-              thumbEpoch == 0 ||
-              res.failedPublishedHash.isNotEmpty;
-          thumbHash = res.confirmedHash;
-          if (changed) {
-            thumbEpoch = math.max(1, thumbEpoch + 1);
-            hasUpdate = true;
-          }
-          if (res.failedPublishedHash.isNotEmpty &&
-              res.failedPublishedHash != res.confirmedHash) {
-            replacesThumb.add(res.failedPublishedHash);
-            hasUpdate = true;
-          }
-          replacesThumb.remove(res.confirmedHash);
-        } else {
-          final changed =
-              res.newlyUploaded ||
-              origHash != res.confirmedHash ||
-              origEpoch == 0 ||
-              res.failedPublishedHash.isNotEmpty;
-          origHash = res.confirmedHash;
-          if (changed) {
-            origEpoch = math.max(1, origEpoch + 1);
-            hasUpdate = true;
-          }
-          if (res.failedPublishedHash.isNotEmpty &&
-              res.failedPublishedHash != res.confirmedHash) {
-            replacesOrig.add(res.failedPublishedHash);
-            hasUpdate = true;
-          }
-          replacesOrig.remove(res.confirmedHash);
-        }
-      }
-    }
-
-    return (
-      thumbBlobHash: thumbHash,
-      originalBlobHash: origHash,
-      thumbBlobEpoch: thumbEpoch,
-      originalBlobEpoch: origEpoch,
-      replacesThumbBlobHashes: replacesThumb.toList(growable: false),
-      replacesOriginalBlobHashes: replacesOrig.toList(growable: false),
-      hasConfirmedHashUpdate: hasUpdate,
-      abortedByPolicyOrVisibility: false,
-      abortedByTransportChange: false,
-    );
-  }
-
-  /// V11.1 / R3：按当前省流策略将本地共享照片的加密缩略图（及全量模式原图）推向活跃同步通道。
-  /// 分 `(spaceId, canonicalPhotoId, tier)` 独立追踪 `thumbnail` 与 `original` 上传结果，严禁丢弃原图返回值！
   Future<bool> _uploadPhotoMediaBlobsIfEligible(
     PhotoItem photo,
     String canonicalHashKey, {
@@ -547,49 +388,6 @@ extension CoupleLibraryBridgePart03 on CoupleLibraryBridge {
     );
     if (logicalBlobKey.isEmpty) return false;
 
-    if (transport.kind == SyncTransportKind.cloud) {
-      final cloudOutcome = await _uploadConfirmedCloudBlobsForPhoto(
-        photo,
-        logicalBlobKey,
-        spaceId: spaceId,
-        albumId: albumId,
-        forceReupload: forceReupload,
-      );
-      if (cloudOutcome.abortedByPolicyOrVisibility ||
-          cloudOutcome.abortedByTransportChange) {
-        return false;
-      }
-      if (cloudOutcome.hasConfirmedHashUpdate &&
-          _isPhotoTransferStillAuthorized(
-            spaceId: spaceId,
-            albumId: albumId,
-            photoId: photo.id,
-            transport: transport,
-          )) {
-        await _publishConfirmedCloudHashesToStore(
-          spaceId: spaceId,
-          albumId: albumId,
-          photo: photo,
-          transport: transport,
-          thumbBlobHash: cloudOutcome.thumbBlobHash,
-          originalBlobHash: cloudOutcome.originalBlobHash,
-          thumbBlobEpoch: cloudOutcome.thumbBlobEpoch,
-          originalBlobEpoch: cloudOutcome.originalBlobEpoch,
-          replacesThumbBlobHashes: cloudOutcome.replacesThumbBlobHashes,
-          replacesOriginalBlobHashes: cloudOutcome.replacesOriginalBlobHashes,
-        );
-      }
-      return tiers.every(
-        (tier) => _isTierConfirmedUploaded(
-          spaceId: spaceId,
-          photoId: photo.id,
-          tier: tier,
-          transportKind: transport.kind.storageValue,
-          expectedLogicalKey: logicalBlobKey,
-        ),
-      );
-    }
-
     var allEligibleUploaded = true;
     for (final tier in tiers) {
       final outcome = await _uploadSinglePhotoTierBlob(
@@ -611,64 +409,6 @@ extension CoupleLibraryBridgePart03 on CoupleLibraryBridge {
     return allEligibleUploaded;
   }
 
-  Future<bool> _publishConfirmedCloudHashesToStore({
-    required String spaceId,
-    required String albumId,
-    required PhotoItem photo,
-    required CoupleSyncTransport transport,
-    required String thumbBlobHash,
-    required String originalBlobHash,
-    required int thumbBlobEpoch,
-    required int originalBlobEpoch,
-    required List<String> replacesThumbBlobHashes,
-    required List<String> replacesOriginalBlobHashes,
-  }) async {
-    if (!_isPhotoTransferStillAuthorized(
-      spaceId: spaceId,
-      albumId: albumId,
-      photoId: photo.id,
-      transport: transport,
-    )) {
-      return false;
-    }
-    final activePhoto = _findActiveLocalPhoto(
-      albumId: albumId,
-      photoId: photo.id,
-    );
-    if (activePhoto == null) return false;
-    final canonicalId = _canonicalPhotoIdForMedia(activePhoto.id);
-    final existingRecord = coupleSpaceStore.mergeEngine.photos[canonicalId];
-    final effectiveSha = (activePhoto.sha256?.trim().isNotEmpty == true)
-        ? activePhoto.sha256!.trim()
-        : (existingRecord?.sha256 ?? '');
-
-    await coupleSpaceStore.addPhoto(
-      photoId: existingRecord?.photoId ?? activePhoto.id,
-      albumId: albumId,
-      sha256: effectiveSha,
-      caption: activePhoto.caption,
-      location: activePhoto.location,
-      dateLabel: activePhoto.dateLabel,
-      timeLabel: CoupleLibraryBridge._sourcePhotoTimeLabel(activePhoto),
-      weatherTag: activePhoto.weatherTag,
-      orderKey: existingRecord?.orderKey,
-      takenAtMs: activePhoto.effectiveTakenAtMs,
-      thumbBlobHash: thumbBlobHash,
-      originalBlobHash: originalBlobHash,
-      thumbBlobEpoch: thumbBlobEpoch,
-      originalBlobEpoch: originalBlobEpoch,
-      replacesThumbBlobHashes: replacesThumbBlobHashes,
-      replacesOriginalBlobHashes: replacesOriginalBlobHashes,
-      fileSizeBytes: activePhoto.fileSizeBytes ?? 0,
-      layerOverride: SpaceIsolationLayer.shared,
-    );
-    return true;
-  }
-
-  /// R3：将远端证实缺失（404 / `not_found`）的旧版盲写媒体哈希登记为失效并排入 `pending` 替换队列。
-  ///
-  /// 仅当本机仍持有该共享照片的可用本地源图且通过共享可见性校验时登记成功；
-  /// 后续经 [retryPendingPhotoMediaUploads] 重新加密上传并附带 `epoch >= 1` 与 `replaces*BlobHashes` 广播替换。
   bool markPublishedPhotoBlobHashFailed({
     required String photoId,
     required SyncBlobTier tier,
@@ -685,7 +425,8 @@ extension CoupleLibraryBridgePart03 on CoupleLibraryBridge {
     if (!LanAddressGuard.isValidBlobHash(cleanFailed)) return false;
 
     final canonicalId = _canonicalPhotoIdForMedia(photoId);
-    if (canonicalId.isEmpty || CoupleLibraryBridge._isUnsafeText(canonicalId)) return false;
+    if (canonicalId.isEmpty || CoupleLibraryBridge._isUnsafeText(canonicalId))
+      return false;
     final record = coupleSpaceStore.mergeEngine.photos[canonicalId];
 
     String resolvedAlbumId = albumId?.trim() ?? '';
@@ -736,7 +477,11 @@ extension CoupleLibraryBridgePart03 on CoupleLibraryBridge {
       return false;
     }
 
-    final key = CoupleLibraryBridge._photoMediaUploadKey(spaceId, canonicalId, tier);
+    final key = CoupleLibraryBridge._photoMediaUploadKey(
+      spaceId,
+      canonicalId,
+      tier,
+    );
     _removePendingEncryptedPhotoBlob(key);
     _photoMediaUploads[key] = _PhotoTierUploadState(
       spaceId: spaceId,
@@ -759,7 +504,6 @@ extension CoupleLibraryBridgePart03 on CoupleLibraryBridge {
   ///
   /// 扫描全部 `pending` 条目及（当 [scanMissingShared] 为 `true` 时）共享相册缺失的
   /// `thumbnail` / `original`（`wifiFullMirror` 下），每条发送前均执行 [_isPhotoTransferStillAuthorized]；
-  /// Cloud 通道成功上传后原子回写 `coupleSpaceStore.addPhoto`（含递增 `epoch` 与 `replaces*BlobHashes`）。
   void _scheduleMediaRetry() {
     if (_disposed ||
         _mediaRetryTimer != null ||
@@ -851,7 +595,6 @@ extension CoupleLibraryBridgePart03 on CoupleLibraryBridge {
     final eligibleTiers = _eligiblePhotoMediaTiersForPolicy(policy);
     if (eligibleTiers.isEmpty) return false;
     final transportKind = activeTransport.kind.storageValue;
-    final isCloud = activeTransport.kind == SyncTransportKind.cloud;
     var madeProgress = false;
 
     // 1. 收集待处理的 (albumId, photoId, tier) 队列，并立即清理已失权的 pending 条目。
@@ -1038,52 +781,6 @@ extension CoupleLibraryBridgePart03 on CoupleLibraryBridge {
         if (res.uploaded && res.newlyUploaded) {
           madeProgress = true;
         }
-        if (isCloud && res.uploaded && res.confirmedHash.isNotEmpty) {
-          final preserved = _preserveExistingHealthyCloudHashes(canonicalId);
-          final nextThumbHash = tier == SyncBlobTier.thumbnail
-              ? res.confirmedHash
-              : preserved.thumbBlobHash;
-          final nextOrigHash = tier == SyncBlobTier.original
-              ? res.confirmedHash
-              : preserved.originalBlobHash;
-          final nextThumbEpoch = tier == SyncBlobTier.thumbnail
-              ? math.max(1, preserved.thumbBlobEpoch + 1)
-              : preserved.thumbBlobEpoch;
-          final nextOrigEpoch = tier == SyncBlobTier.original
-              ? math.max(1, preserved.originalBlobEpoch + 1)
-              : preserved.originalBlobEpoch;
-          final replacesThumb = <String>{
-            ...coupleSpaceStore.mergeEngine.invalidatedThumbBlobHashesFor(
-              canonicalId,
-            ),
-            if (tier == SyncBlobTier.thumbnail &&
-                res.failedPublishedHash.isNotEmpty &&
-                res.failedPublishedHash != res.confirmedHash)
-              res.failedPublishedHash,
-          }..remove(nextThumbHash);
-          final replacesOrig = <String>{
-            ...coupleSpaceStore.mergeEngine.invalidatedOriginalBlobHashesFor(
-              canonicalId,
-            ),
-            if (tier == SyncBlobTier.original &&
-                res.failedPublishedHash.isNotEmpty &&
-                res.failedPublishedHash != res.confirmedHash)
-              res.failedPublishedHash,
-          }..remove(nextOrigHash);
-
-          await _publishConfirmedCloudHashesToStore(
-            spaceId: spaceId,
-            albumId: item.albumId,
-            photo: activePhoto,
-            transport: activeTransport,
-            thumbBlobHash: nextThumbHash,
-            originalBlobHash: nextOrigHash,
-            thumbBlobEpoch: nextThumbEpoch,
-            originalBlobEpoch: nextOrigEpoch,
-            replacesThumbBlobHashes: replacesThumb.toList(growable: false),
-            replacesOriginalBlobHashes: replacesOrig.toList(growable: false),
-          );
-        }
       }
     }
     return madeProgress;
@@ -1097,31 +794,14 @@ extension CoupleLibraryBridgePart03 on CoupleLibraryBridge {
           record.photoId.trim().toLowerCase() == normalized ||
           record.thumbBlobHash.trim().toLowerCase() == normalized ||
           record.originalBlobHash.trim().toLowerCase() == normalized ||
-          CoupleLibraryBridge._thumbBlobTrackingKey(record.sha256, record.photoId) == normalized) {
+          CoupleLibraryBridge._thumbBlobTrackingKey(
+                record.sha256,
+                record.photoId,
+              ) ==
+              normalized) {
         return record;
       }
     }
     return null;
-  }
-
-  String _resolveRemoteDownloadBlobHash(String cleanKey, SyncBlobTier tier) {
-    final transport = coupleSpaceStore.activeTransport;
-    if (transport == null || transport.kind != SyncTransportKind.cloud) {
-      return cleanKey;
-    }
-    for (final record in coupleSpaceStore.mergeEngine.photos.values) {
-      final matchSha = record.sha256.trim().toLowerCase() == cleanKey;
-      final matchId = record.photoId.trim().toLowerCase() == cleanKey;
-      final matchTrackingKey =
-          CoupleLibraryBridge._thumbBlobTrackingKey(record.sha256, record.photoId) == cleanKey;
-      if (!matchSha && !matchId && !matchTrackingKey) continue;
-      final candidate = tier == SyncBlobTier.original
-          ? record.originalBlobHash.trim().toLowerCase()
-          : record.thumbBlobHash.trim().toLowerCase();
-      if (LanAddressGuard.isValidBlobHash(candidate)) {
-        return candidate;
-      }
-    }
-    return cleanKey;
   }
 }

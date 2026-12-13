@@ -1,7 +1,6 @@
 part of '../couple_space_store.dart';
 
 extension CoupleSpaceStorePart02 on CoupleSpaceStore {
-
   /// 离线整库恢复后重置双人同步仓库内存状态并重新从磁盘装载（单人/已配对均安全）。
   Future<bool> resetForBackupRestore() async {
     _storageFrozen = false;
@@ -39,16 +38,12 @@ extension CoupleSpaceStorePart02 on CoupleSpaceStore {
     _lastPullCursorsByTransport.clear();
     _lastPullCursor = null;
     _quarantinedRemoteSourceIds.clear();
-    _lastCloudDiagnostics = null;
-    _clearWebDavFailure();
     _revokedDeviceSpaceId = '';
     _revokedDeviceReason = null;
     _revokedDeviceSpaceIds.clear();
-    _cloudSessionEstablishedSpaceId = '';
-    _unverifiedCloudAuthSpaceId = '';
+    _unverifiedAuthSpaceId = '';
     _revokedPersistenceDirty = false;
     _nativeRevocationMarkerPersistedGen = 0;
-    _revokedCloudTransport = null;
     if (enableDiskPersistence) {
       await _clearNativeDeviceRevocationMarker();
     }
@@ -82,6 +77,7 @@ extension CoupleSpaceStorePart02 on CoupleSpaceStore {
     }
     return load();
   }
+
   WaxPairingInvite? get activePendingInvite {
     _expireStalePendingPairingIfNeeded(notify: false);
     final inv = _activePendingInvite;
@@ -160,20 +156,20 @@ extension CoupleSpaceStorePart02 on CoupleSpaceStore {
     return true;
   }
 
-  /// 记录非敏感同步通道元配置（如 LAN 对端地址、WebDAV 端点/用户名、Cloud 地址；绝不含密码或主密钥）。
+  Map<String, dynamic> _lanMeta(Map meta) => Map.unmodifiable({
+    for (final key in const [
+      'lanHost',
+      'lanPort',
+      'lanCandidateHosts',
+      'partnerMemberId',
+      'transportPreferenceSource',
+    ])
+      if (meta.containsKey(key)) key: meta[key],
+    if (meta.containsKey('preferredTransportKind'))
+      'preferredTransportKind': 'lan',
+  });
   void rememberTransportMeta(Map<String, dynamic> meta) {
-    final sanitized = <String, dynamic>{};
-    for (final entry in meta.entries) {
-      final key = entry.key.toLowerCase();
-      if (key.contains('password') ||
-          key.contains('secret') ||
-          key.contains('token') ||
-          key.contains('keymaterial')) {
-        continue;
-      }
-      sanitized[entry.key] = entry.value;
-    }
-    _savedTransportMeta = Map<String, dynamic>.unmodifiable(sanitized);
+    _savedTransportMeta = _lanMeta(meta);
     _schedulePersist();
   }
 
@@ -185,7 +181,9 @@ extension CoupleSpaceStorePart02 on CoupleSpaceStore {
     final me = _ensureMeMember();
     if (me.displayName == clean) return;
     final updatedMembers = _space.members
-        .map((m) => m.memberId == me.memberId ? m.copyWith(displayName: clean) : m)
+        .map(
+          (m) => m.memberId == me.memberId ? m.copyWith(displayName: clean) : m,
+        )
         .toList(growable: false);
     _space = _space.copyWith(members: updatedMembers);
     _notify();
@@ -275,9 +273,9 @@ extension CoupleSpaceStorePart02 on CoupleSpaceStore {
         final gateway = explicitUnreachable
             ? ''
             : (((raw['gateway'] as String?) ??
-                        (raw['gatewayIp'] as String?) ??
-                        '')
-                    .trim());
+                      (raw['gatewayIp'] as String?) ??
+                      '')
+                  .trim());
         final allIps = <String>[];
         void addRawIpList(Object? rawList) {
           if (explicitUnreachable || rawList is! List) return;
@@ -288,6 +286,7 @@ extension CoupleSpaceStorePart02 on CoupleSpaceStore {
             }
           }
         }
+
         addRawIpList(raw['candidateHosts']);
         addRawIpList(raw['allLanIps']);
         if (host.isNotEmpty && !allIps.contains(host)) {
@@ -343,11 +342,13 @@ extension CoupleSpaceStorePart02 on CoupleSpaceStore {
           if (!entry.key.startsWith('ephemeral|')) entry.key: entry.value,
       },
       if (_quarantinedRemoteSourceIds.isNotEmpty)
-        'quarantinedRemoteSourceIds':
-            (_quarantinedRemoteSourceIds.toList()..sort()),
+        'quarantinedRemoteSourceIds': (_quarantinedRemoteSourceIds.toList()
+          ..sort()),
       'lastAcceptedChallengeCode': _lastAcceptedChallengeCode,
       'space': _space.toJson(),
-      'activities': _rawActivities.map((e) => e.toJson()).toList(growable: false),
+      'activities': _rawActivities
+          .map((e) => e.toJson())
+          .toList(growable: false),
       'pendingOutboundOps': _pendingOutboundOps
           .map((e) => e.toJson())
           .toList(growable: false),
@@ -364,7 +365,9 @@ extension CoupleSpaceStorePart02 on CoupleSpaceStore {
         'bridgeState': _bridgeStateExporter!()
       else if (_pendingImportedBridgeState != null)
         'bridgeState': _pendingImportedBridgeState,
-      'localUnboundSpaceHashes': _localUnboundSpaceHashes.toList(growable: false),
+      'localUnboundSpaceHashes': _localUnboundSpaceHashes.toList(
+        growable: false,
+      ),
       'consumedInviteHashes': Map<String, int>.from(_consumedInviteHashes),
       'consumedDeviceAuthNonces': Map<String, int>.from(
         _consumedDeviceAuthNonces,
@@ -381,8 +384,6 @@ extension CoupleSpaceStorePart02 on CoupleSpaceStore {
         'revokedDeviceSpaceIds': (_revokedDeviceSpaceIds.toList()..sort()),
       if (_revokedDeviceReason != null && _revokedDeviceReason!.isNotEmpty)
         'revokedDeviceReason': _revokedDeviceReason,
-      if (_cloudSessionEstablishedSpaceId.isNotEmpty)
-        'cloudSessionEstablishedSpaceId': _cloudSessionEstablishedSpaceId,
       'checkpoint': checkpoint.toJson(),
       'transportMeta': _savedTransportMeta,
     };
@@ -483,17 +484,13 @@ extension CoupleSpaceStorePart02 on CoupleSpaceStore {
     // R5：先解析 transportMeta，便于下方对历史裸游标做严格来源校验与确定性迁移。
     final rawTransportMeta = data['transportMeta'];
     if (rawTransportMeta is Map) {
-      _savedTransportMeta = Map<String, dynamic>.unmodifiable(
-        Map<String, dynamic>.from(rawTransportMeta),
-      );
+      _savedTransportMeta = _lanMeta(rawTransportMeta);
     } else {
       _savedTransportMeta = const <String, dynamic>{};
     }
 
     _lastPullCursor = data['lastPullCursor'] as String?;
     _lastPullCursorsByTransport.clear();
-    _lastCloudDiagnostics = null;
-    _clearWebDavFailure();
     final importedRevokedSpaceId =
         (data['revokedDeviceSpaceId'] as String?)?.trim() ?? '';
     final rawRevokedSpaceIds = data['revokedDeviceSpaceIds'];
@@ -508,22 +505,12 @@ extension CoupleSpaceStorePart02 on CoupleSpaceStore {
     if (importedRevokedSpaceId.isNotEmpty) {
       _revokedDeviceSpaceIds.add(importedRevokedSpaceId);
     }
-    final importedRevokedReason =
-        (data['revokedDeviceReason'] as String?)?.trim();
-    final importedCloudSessionSpaceId =
-        (data['cloudSessionEstablishedSpaceId'] as String?)?.trim() ?? '';
+    final importedRevokedReason = (data['revokedDeviceReason'] as String?)
+        ?.trim();
     final effectiveSpaceId =
         (incomingSpace != null && incomingSpace.spaceId.trim().isNotEmpty)
         ? incomingSpace.spaceId.trim()
         : _space.spaceId.trim();
-    if (importedCloudSessionSpaceId.isNotEmpty &&
-        (effectiveSpaceId.isEmpty ||
-            importedCloudSessionSpaceId == effectiveSpaceId)) {
-      _cloudSessionEstablishedSpaceId = importedCloudSessionSpaceId;
-    } else if (effectiveSpaceId.isNotEmpty &&
-        _cloudSessionEstablishedSpaceId != effectiveSpaceId) {
-      _cloudSessionEstablishedSpaceId = '';
-    }
     // 严格防止未含撤权标记的旧快照洗白本机已记录的撤权状态。
     final bool preservedRevokedForSpace =
         effectiveSpaceId.isNotEmpty &&
@@ -533,7 +520,7 @@ extension CoupleSpaceStorePart02 on CoupleSpaceStore {
     if (preservedRevokedForSpace) {
       _revokedDeviceSpaceId = effectiveSpaceId;
       _revokedDeviceSpaceIds.add(effectiveSpaceId);
-      _unverifiedCloudAuthSpaceId = '';
+      _unverifiedAuthSpaceId = '';
       _revokedDeviceReason =
           (importedRevokedReason != null && importedRevokedReason.isNotEmpty)
           ? importedRevokedReason
@@ -555,7 +542,9 @@ extension CoupleSpaceStorePart02 on CoupleSpaceStore {
         final v = entry.value?.toString().trim() ?? '';
         if (k.isEmpty || v.isEmpty) continue;
         if (SyncRepositoryIdentityHelper.isScopedCursorBucketKey(k)) {
-          if (effectiveSpaceId.isNotEmpty && k.startsWith(scopedPrefix)) {
+          if (effectiveSpaceId.isNotEmpty &&
+              (k.startsWith('${scopedPrefix}kind=lan|') ||
+                  k.startsWith('${scopedPrefix}kind=mock|'))) {
             _lastPullCursorsByTransport[k] = v;
           }
         } else {
@@ -588,25 +577,24 @@ extension CoupleSpaceStorePart02 on CoupleSpaceStore {
     } else if (_lastPullCursor != null &&
         _lastPullCursor!.trim().isNotEmpty &&
         incomingSpace != null &&
+        rawSpacePreview is Map &&
+        rawSpacePreview['transportKind'] ==
+            incomingSpace.transportKind.storageValue &&
         incomingSpace.transportKind != SyncTransportKind.none &&
         effectiveSpaceId.isNotEmpty) {
       final legacyVal = _lastPullCursor!.trim();
-      final isShortDigits = RegExp(r'^\d{1,12}$').hasMatch(legacyVal);
-      if (!(incomingSpace.transportKind == SyncTransportKind.webdav &&
-          isShortDigits)) {
-        final provenanceRepoId = _deriveProvenanceRepoIdFromMeta(
-          incomingSpace.transportKind,
-          _savedTransportMeta,
-          incomingTransportKind: incomingSpace.transportKind,
+      final provenanceRepoId = _deriveProvenanceRepoIdFromMeta(
+        incomingSpace.transportKind,
+        _savedTransportMeta,
+        incomingTransportKind: incomingSpace.transportKind,
+      );
+      if (provenanceRepoId != null && provenanceRepoId.isNotEmpty) {
+        final migratedKey = SyncRepositoryIdentityHelper.buildCursorBucketKey(
+          spaceId: effectiveSpaceId,
+          kind: incomingSpace.transportKind,
+          repositoryIdentity: provenanceRepoId,
         );
-        if (provenanceRepoId != null && provenanceRepoId.isNotEmpty) {
-          final migratedKey = SyncRepositoryIdentityHelper.buildCursorBucketKey(
-            spaceId: effectiveSpaceId,
-            kind: incomingSpace.transportKind,
-            repositoryIdentity: provenanceRepoId,
-          );
-          _lastPullCursorsByTransport[migratedKey] = legacyVal;
-        }
+        _lastPullCursorsByTransport[migratedKey] = legacyVal;
       }
     }
     if (_lastPullCursorsByTransport.isEmpty) {
@@ -762,7 +750,9 @@ extension CoupleSpaceStorePart02 on CoupleSpaceStore {
     _hasLocalPartnerAlias = data['hasLocalPartnerAlias'] == true;
     final rawCheckpoint = data['checkpoint'];
     if (rawCheckpoint is Map) {
-      final cp = SyncCheckpoint.fromJson(Map<String, dynamic>.from(rawCheckpoint));
+      final cp = SyncCheckpoint.fromJson(
+        Map<String, dynamic>.from(rawCheckpoint),
+      );
       _mergeEngine.restoreFromCheckpoint(cp);
       _latestCheckpoint = cp;
       _rebaseLocalPoisonedClocksIfNeeded();
@@ -820,19 +810,15 @@ extension CoupleSpaceStorePart02 on CoupleSpaceStore {
           final decoded = await SyncWorkerIsolate.instance.decodeJson(jsonStr);
           if (decoded is Map) {
             importPersistenceSnapshot(Map<String, dynamic>.from(decoded));
-            if (isPaired &&
-                (_cloudSessionEstablishedSpaceId == _space.spaceId.trim() ||
-                    savedCloudEndpointUrl != null)) {
-              _unverifiedCloudAuthSpaceId = _space.spaceId.trim();
-            }
             await _expireStalePendingPairingIfNeededAsync(notify: false);
             if ((_space.isPaired ||
                     _space.pairingState == CouplePairingState.pairingPending) &&
                 _space.spaceId.isNotEmpty) {
-              final keyRaw = await _syncChannel.invokeMapMethod<Object?, Object?>(
-                'loadSpaceMasterKey',
-                <String, Object?>{'spaceId': _space.spaceId},
-              );
+              final keyRaw = await _syncChannel
+                  .invokeMapMethod<Object?, Object?>(
+                    'loadSpaceMasterKey',
+                    <String, Object?>{'spaceId': _space.spaceId},
+                  );
               final hasKey =
                   (keyRaw?['hasKey'] as bool?) == true ||
                   (keyRaw?['found'] as bool?) == true;
@@ -863,7 +849,7 @@ extension CoupleSpaceStorePart02 on CoupleSpaceStore {
                   _revokedDeviceSpaceIds.contains(currentSpaceId)) {
                 _revokedDeviceSpaceId = currentSpaceId;
                 _revokedDeviceSpaceIds.add(currentSpaceId);
-                _unverifiedCloudAuthSpaceId = '';
+                _unverifiedAuthSpaceId = '';
                 _revokedDeviceReason =
                     nativeRevocation.reason ??
                     (_revokedDeviceReason?.trim().isNotEmpty == true
@@ -874,11 +860,9 @@ extension CoupleSpaceStorePart02 on CoupleSpaceStore {
                   syncStatus: CoupleSyncStatus.attentionNeeded,
                 );
               } else if (!isCurrentDeviceRevoked &&
-                  (nativeRevocation.readFailed ||
-                      isCloudAuthorizationUnverified)) {
-                // Readable pre-revocation data cannot authorize a later process.
-                _unverifiedCloudAuthSpaceId = currentSpaceId;
-                _attentionReason = '正在等待云端重新确认设备授权，确认前已暂停同步外发';
+                  nativeRevocation.readFailed) {
+                _unverifiedAuthSpaceId = currentSpaceId;
+                _attentionReason = '无法确认本机授权，已暂停同步，请重启后重试';
                 _space = _space.copyWith(
                   syncStatus: CoupleSyncStatus.attentionNeeded,
                 );
@@ -908,7 +892,9 @@ extension CoupleSpaceStorePart02 on CoupleSpaceStore {
             clearExclusiveBindingLock: true,
             clearPendingInviteMeta: true,
           );
-          await _tryNativeForceResetOrphanLock(reason: 'tombstone_snapshot_load');
+          await _tryNativeForceResetOrphanLock(
+            reason: 'tombstone_snapshot_load',
+          );
         } on FormatException {
           // 损坏 JSON 快照同样降级为单人离线且保持可落盘自愈。
           recoveredFromCorruptOrTombstone = true;
@@ -1131,6 +1117,7 @@ extension CoupleSpaceStorePart02 on CoupleSpaceStore {
     if (cleanId.isEmpty) return false;
     return _pendingOutboundOps.any((op) => op.opId == cleanId);
   }
+
   bool get lastRemoteCapsuleDeliveredLive => _lastRemoteCapsuleDeliveredLive;
   TrafficAuditSnapshot get trafficAudit => _trafficAudit;
   CoViewState? get coViewState => _coViewState;
@@ -1142,7 +1129,6 @@ extension CoupleSpaceStorePart02 on CoupleSpaceStore {
   List<SyncPeerPresence> get discoveredPeers => _discoveredPeers;
   CoupleSyncTransport? get activeTransport => _transport;
   MethodChannel get syncChannel => _syncChannel;
-
 
   /// 全量双人交换日记引用的有效本地语音文件名集合（供冷启 3 秒孤儿语音 GC 与单槽覆写防误删白名单使用）。
   Set<String> get allReferencedExchangeVoiceFileNames {

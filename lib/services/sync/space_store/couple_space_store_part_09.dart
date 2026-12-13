@@ -1,7 +1,6 @@
 part of '../couple_space_store.dart';
 
 extension CoupleSpaceStorePart09 on CoupleSpaceStore {
-
   /// 对同键可合并操作执行无损语义合并（older.hlc <= newer.hlc），严格对齐 `CoupleSyncMergeEngine` 代数律：
   /// - `photoUpsert`：`takenAtMs`/`createdAtMs` 取非零最小值、`fileSizeBytes` 取最大值、
   ///   `sha256`/`thumbBlobHash`/`originalBlobHash` 取非空字典序最小，文本 LWW 字段非空覆盖、空继承；
@@ -24,8 +23,10 @@ extension CoupleSpaceStorePart09 on CoupleSpaceStore {
           (older.payload['sha256'] as String?)?.trim().toLowerCase() ?? '';
       final newerSha =
           (newer.payload['sha256'] as String?)?.trim().toLowerCase() ?? '';
-      final olderThumb = (older.payload['thumbBlobHash'] as String?)?.trim() ?? '';
-      final newerThumb = (newer.payload['thumbBlobHash'] as String?)?.trim() ?? '';
+      final olderThumb =
+          (older.payload['thumbBlobHash'] as String?)?.trim() ?? '';
+      final newerThumb =
+          (newer.payload['thumbBlobHash'] as String?)?.trim() ?? '';
       final olderOrig =
           (older.payload['originalBlobHash'] as String?)?.trim() ?? '';
       final newerOrig =
@@ -85,14 +86,23 @@ extension CoupleSpaceStorePart09 on CoupleSpaceStore {
 
       if (older.payload.containsKey('takenAtMs') ||
           newer.payload.containsKey('takenAtMs')) {
-        merged['takenAtMs'] = CoupleSpaceStore._coalesceMinNonZero(olderTaken, newerTaken);
+        merged['takenAtMs'] = CoupleSpaceStore._coalesceMinNonZero(
+          olderTaken,
+          newerTaken,
+        );
       }
-      merged['createdAtMs'] = CoupleSpaceStore._coalesceMinNonZero(olderCreated, newerCreated);
+      merged['createdAtMs'] = CoupleSpaceStore._coalesceMinNonZero(
+        olderCreated,
+        newerCreated,
+      );
       if (older.payload.containsKey('fileSizeBytes') ||
           newer.payload.containsKey('fileSizeBytes')) {
         merged['fileSizeBytes'] = newerSize > olderSize ? newerSize : olderSize;
       }
-      final mergedSha = CoupleSpaceStore._coalesceMinNonEmptyString(olderSha, newerSha);
+      final mergedSha = CoupleSpaceStore._coalesceMinNonEmptyString(
+        olderSha,
+        newerSha,
+      );
       if (mergedSha.isNotEmpty ||
           older.payload.containsKey('sha256') ||
           newer.payload.containsKey('sha256')) {
@@ -177,10 +187,8 @@ extension CoupleSpaceStorePart09 on CoupleSpaceStore {
       if (newerNote.isNotEmpty || newerMood.isNotEmpty) {
         merged['note'] = newerNote;
         merged['moodTag'] = newerMood;
-        final newerNoteAt =
-            (newer.payload['noteUpdatedAtMs'] as num?)?.toInt();
-        merged['noteUpdatedAtMs'] =
-            (newerNoteAt != null && newerNoteAt > 0)
+        final newerNoteAt = (newer.payload['noteUpdatedAtMs'] as num?)?.toInt();
+        merged['noteUpdatedAtMs'] = (newerNoteAt != null && newerNoteAt > 0)
             ? newerNoteAt
             : newer.hlc.physicalMs;
       } else {
@@ -193,10 +201,9 @@ extension CoupleSpaceStorePart09 on CoupleSpaceStore {
         final olderNote = (older.payload['note'] as String?) ?? '';
         final olderMood = (older.payload['moodTag'] as String?) ?? '';
         if (olderNote.isNotEmpty || olderMood.isNotEmpty) {
-          final olderNoteAt =
-              (older.payload['noteUpdatedAtMs'] as num?)?.toInt();
-          merged['noteUpdatedAtMs'] =
-              (olderNoteAt != null && olderNoteAt > 0)
+          final olderNoteAt = (older.payload['noteUpdatedAtMs'] as num?)
+              ?.toInt();
+          merged['noteUpdatedAtMs'] = (olderNoteAt != null && olderNoteAt > 0)
               ? olderNoteAt
               : older.hlc.physicalMs;
         } else {
@@ -306,7 +313,10 @@ extension CoupleSpaceStorePart09 on CoupleSpaceStore {
     if (op.type != SyncOpType.albumSurpriseReveal &&
         (op.layer == SpaceIsolationLayer.surpriseDraft ||
             (albumMeta != null && albumMeta.isSealedSurprise))) {
-      final bucket = _heldSurpriseDraftOps.putIfAbsent(albumId, () => <SyncOp>[]);
+      final bucket = _heldSurpriseDraftOps.putIfAbsent(
+        albumId,
+        () => <SyncOp>[],
+      );
       _enqueueCoalescedOp(bucket, op);
       return;
     }
@@ -811,21 +821,23 @@ extension CoupleSpaceStorePart09 on CoupleSpaceStore {
     final cleanPeerId = peerId?.trim() ?? '';
     final now = _nowMsProvider();
     var changed = false;
-    final updatedDevices = partner.devices.map((d) {
-      final matchesTarget =
-          cleanPeerId.isEmpty ||
-          d.deviceId == cleanPeerId ||
-          partner.devices.length == 1;
-      if (!matchesTarget) return d;
-      if (d.isOnline == online && (!online || d.lastSeenAtMs >= now)) {
-        return d;
-      }
-      changed = true;
-      return d.copyWith(
-        isOnline: online,
-        lastSeenAtMs: online ? now : d.lastSeenAtMs,
-      );
-    }).toList(growable: false);
+    final updatedDevices = partner.devices
+        .map((d) {
+          final matchesTarget =
+              cleanPeerId.isEmpty ||
+              d.deviceId == cleanPeerId ||
+              partner.devices.length == 1;
+          if (!matchesTarget) return d;
+          if (d.isOnline == online && (!online || d.lastSeenAtMs >= now)) {
+            return d;
+          }
+          changed = true;
+          return d.copyWith(
+            isOnline: online,
+            lastSeenAtMs: online ? now : d.lastSeenAtMs,
+          );
+        })
+        .toList(growable: false);
     if (!changed) return;
     final updatedMembers = _space.members
         .map(
@@ -857,20 +869,20 @@ extension CoupleSpaceStorePart09 on CoupleSpaceStore {
     bool retriedAfterInFlight = false,
   }) {
     if (!isPaired) {
-      return Future<({int pushed, int blocked, String? error})>.value(
-        (pushed: 0, blocked: 0, error: 'solo_offline_zero_network'),
-      );
+      return Future<({int pushed, int blocked, String? error})>.value((
+        pushed: 0,
+        blocked: 0,
+        error: 'solo_offline_zero_network',
+      ));
     }
     if (isOutboundSyncBlocked) {
-      return Future<({int pushed, int blocked, String? error})>.value(
-        (
-          pushed: 0,
-          blocked: 0,
-          error: isCurrentDeviceRevoked
-              ? 'device_revoked'
-              : 'authorization_unverified',
-        ),
-      );
+      return Future<({int pushed, int blocked, String? error})>.value((
+        pushed: 0,
+        blocked: 0,
+        error: isCurrentDeviceRevoked
+            ? 'device_revoked'
+            : 'authorization_unverified',
+      ));
     }
     if (ignoreBackoff) {
       _outboundFlushConsecutiveFailures = 0;
@@ -879,9 +891,11 @@ extension CoupleSpaceStorePart09 on CoupleSpaceStore {
       if (isPaired && _pendingOutboundOps.isNotEmpty) {
         _setSyncStatus(CoupleSyncStatus.pendingOfflineQueue);
       }
-      return Future<({int pushed, int blocked, String? error})>.value(
-        (pushed: 0, blocked: 0, error: 'outbound_backoff_active'),
-      );
+      return Future<({int pushed, int blocked, String? error})>.value((
+        pushed: 0,
+        blocked: 0,
+        error: 'outbound_backoff_active',
+      ));
     }
 
     final inFlight = _outboundFlushInFlight;
@@ -937,8 +951,8 @@ extension CoupleSpaceStorePart09 on CoupleSpaceStore {
   }
 
   void _recordOutboundFlushFailure() {
-    _outboundFlushConsecutiveFailures =
-        (_outboundFlushConsecutiveFailures + 1).clamp(1, 10);
+    _outboundFlushConsecutiveFailures = (_outboundFlushConsecutiveFailures + 1)
+        .clamp(1, 10);
     final shift = (_outboundFlushConsecutiveFailures - 1).clamp(0, 5);
     final delayMs = (1000 << shift).clamp(1000, 30000);
     _outboundFlushBackoffUntilMs = _nowMsProvider() + delayMs;
@@ -967,13 +981,8 @@ extension CoupleSpaceStorePart09 on CoupleSpaceStore {
         break;
       }
 
-      final isCloud = transport.kind == SyncTransportKind.cloud;
-      final maxBatchBytes = isCloud
-          ? CoupleSpaceStore._maxOutboundBatchBytesCloud
-          : CoupleSpaceStore._maxOutboundBatchBytesLocal;
-      final maxSingleOpBytes = isCloud
-          ? CoupleSpaceStore._maxSingleOpBytesCloud
-          : CoupleSpaceStore._maxSingleOpBytesLocal;
+      const maxBatchBytes = CoupleSpaceStore._maxOutboundBatchBytesLocal;
+      const maxSingleOpBytes = CoupleSpaceStore._maxSingleOpBytesLocal;
 
       final snapshot = List<SyncOp>.of(_pendingOutboundOps);
       final batch = <SyncOp>[];
@@ -994,8 +1003,9 @@ extension CoupleSpaceStorePart09 on CoupleSpaceStore {
           // 严防不可外发条目永久滞留毒化 pendingOfflineQueue。
           removeFromPendingIds.add(op.opId);
           final albumId = CoupleSpaceStore._extractAlbumIdFromOp(op);
-          final albumMeta =
-              albumId.isNotEmpty ? _mergeEngine.albums[albumId] : null;
+          final albumMeta = albumId.isNotEmpty
+              ? _mergeEngine.albums[albumId]
+              : null;
           if (op.layer == SpaceIsolationLayer.surpriseDraft ||
               (albumMeta != null && albumMeta.isSealedSurprise)) {
             _heldSurpriseDraftOps
@@ -1014,10 +1024,12 @@ extension CoupleSpaceStorePart09 on CoupleSpaceStore {
           removeFromPendingIds.add(op.opId);
           totalBlocked += 1;
           _deadLetterOutboundOps.add(op);
-          if (_deadLetterOutboundOps.length > CoupleSpaceStore._maxDeadLetterOps) {
+          if (_deadLetterOutboundOps.length >
+              CoupleSpaceStore._maxDeadLetterOps) {
             _deadLetterOutboundOps.removeRange(
               0,
-              _deadLetterOutboundOps.length - CoupleSpaceStore._maxDeadLetterOps,
+              _deadLetterOutboundOps.length -
+                  CoupleSpaceStore._maxDeadLetterOps,
             );
           }
           _setAttention('已隔离单条超限同步操作(${op.type.name})，其余同步不受影响');
@@ -1105,17 +1117,6 @@ extension CoupleSpaceStorePart09 on CoupleSpaceStore {
           );
         }
         _recordOutboundFlushFailure();
-        if (transport.kind == SyncTransportKind.webdav) {
-          _recordWebDavFailure(
-            statusCode: transport is WebDavSyncTransport
-                ? (transport.lastStatusCode ??
-                      (transport.lastStatusCodeWasZero ? 0 : null))
-                : null,
-            errorCode: pushRes.errorCode,
-            errorMessage: pushRes.errorMessage ?? pushRes.errorCode,
-          );
-          _notify();
-        }
         if (isPaired) {
           _setSyncStatus(CoupleSyncStatus.pendingOfflineQueue);
         }

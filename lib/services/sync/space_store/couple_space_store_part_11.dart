@@ -1,7 +1,6 @@
 part of '../couple_space_store.dart';
 
 extension CoupleSpaceStorePart11 on CoupleSpaceStore {
-
   void _applyInboundCoViewSignal(
     CoViewState incoming, {
     String? authenticatedSenderMemberId,
@@ -55,9 +54,11 @@ extension CoupleSpaceStorePart11 on CoupleSpaceStore {
       () => <int>[],
     );
     senderTimestamps.removeWhere(
-      (ts) => ts > now || now - ts >= CoupleSpaceStore._inboundCoViewRateWindowMs,
+      (ts) =>
+          ts > now || now - ts >= CoupleSpaceStore._inboundCoViewRateWindowMs,
     );
-    if (senderTimestamps.length >= CoupleSpaceStore._inboundCoViewRateMaxPerSender) {
+    if (senderTimestamps.length >=
+        CoupleSpaceStore._inboundCoViewRateMaxPerSender) {
       return;
     }
     senderTimestamps.add(now);
@@ -194,128 +195,6 @@ extension CoupleSpaceStorePart11 on CoupleSpaceStore {
     _notify();
   }
 
-  void _handleCloudDiagnosticsEvent(
-    CloudSyncTransport transport,
-    CloudConnectionDiagnostics diag,
-  ) {
-    if (_disposed || !identical(_transport, transport)) return;
-    _lastCloudDiagnostics = diag;
-    final rawMsg = diag.lastErrorMessage?.trim() ?? '';
-    if (diag.readiness == CloudReadinessState.deviceRevoked) {
-      final formatted = rawMsg.isNotEmpty
-          ? CoupleSpaceStore.formatTransportErrorMessage(rawMsg)
-          : '当前设备云端会话已被吊销，请重新配对授权';
-      _markCurrentDeviceRevoked(
-        reason: formatted,
-        sourceTransport: transport,
-        flushImmediately: true,
-      );
-      _lastTransportDiagnosticError = formatted;
-      _attentionReason = formatted;
-      final inFlightConnect = _connectTransportInFlight;
-      if (inFlightConnect == null) {
-        final detachFuture = _detachRevokedCloudTransport(
-          transport,
-          diag,
-          formatted,
-        );
-        _revokedDetachInFlight = detachFuture;
-        unawaited(
-          detachFuture.whenComplete(() {
-            if (identical(_revokedDetachInFlight, detachFuture)) {
-              _revokedDetachInFlight = null;
-            }
-          }),
-        );
-      } else {
-        unawaited(
-          clearPersistedCloudSession(spaceId: _space.spaceId)
-              .catchError((Object _) {})
-              .then((_) {
-                if (!_disposed && identical(_transport, transport)) {
-                  _lastCloudDiagnostics = diag;
-                }
-              }),
-        );
-        unawaited(
-          inFlightConnect
-              .catchError((Object _) => false)
-              .whenComplete(() {
-                if (!_disposed &&
-                    identical(_transport, transport) &&
-                    isCurrentDeviceRevoked) {
-                  unawaited(
-                    _detachRevokedCloudTransport(transport, diag, formatted),
-                  );
-                }
-              }),
-        );
-      }
-    } else if (diag.readiness == CloudReadinessState.sessionExpired ||
-        diag.readiness == CloudReadinessState.backendReachableUnauthenticated) {
-      if (rawMsg.isNotEmpty) {
-        _lastTransportDiagnosticError = CoupleSpaceStore.formatTransportErrorMessage(rawMsg);
-      }
-      if (_unverifiedRemoteUnbindSignal == null && !_orphanNativeLockDetected) {
-        _attentionReason =
-            _lastTransportDiagnosticError ??
-            (diag.readiness == CloudReadinessState.sessionExpired
-                ? '云端登录会话已过期，请重新配对授权'
-                : '云端服务可达，但尚未完成设备登录配对授权');
-      }
-    } else if (diag.readiness == CloudReadinessState.endpointUnreachable) {
-      if (rawMsg.isNotEmpty) {
-        _lastTransportDiagnosticError = CoupleSpaceStore.formatTransportErrorMessage(rawMsg);
-      }
-    } else if (diag.authenticated) {
-      if (identical(transport, _revokedCloudTransport) ||
-          _mergeEngine.isDeviceRevoked(_myDeviceId) ||
-          _isPersistedDeviceRevokedForCurrentSpace) {
-        // 严禁来自已吊销连接实例或任何迟到健康回调洗白撤权（仅显式云端重配入口可清撤权）。
-        return;
-      }
-      _unverifiedCloudAuthSpaceId = '';
-      if (isPaired && _space.spaceId.trim().isNotEmpty) {
-        _cloudSessionEstablishedSpaceId = _space.spaceId.trim();
-      }
-      if (_unverifiedRemoteUnbindSignal == null && !_orphanNativeLockDetected) {
-        _lastTransportDiagnosticError = null;
-        _attentionReason = null;
-      }
-    }
-
-    if (isPaired) {
-      _space = _space.copyWith(syncStatus: _deriveHealthyStatus());
-    }
-    _notify();
-  }
-
-  Future<void> _detachRevokedCloudTransport(
-    CloudSyncTransport transport,
-    CloudConnectionDiagnostics diag,
-    String formattedReason,
-  ) async {
-    final spaceId = _space.spaceId;
-    try {
-      await clearPersistedCloudSession(spaceId: spaceId);
-    } catch (_) {}
-    if (_disposed) return;
-    if (identical(_transport, transport)) {
-      await disconnectTransport(
-        disposeTransport: false,
-        preserveSavedTransportKind: true,
-      );
-    }
-    if (_disposed) return;
-    if (_transport == null && isPaired && isCurrentDeviceRevoked) {
-      _lastCloudDiagnostics = diag;
-      _lastTransportDiagnosticError = formattedReason;
-      _attentionReason = formattedReason;
-      _space = _space.copyWith(syncStatus: _deriveHealthyStatus());
-      _notify();
-    }
-  }
-
   void _handleTransportConnectionState(SyncTransportConnectionState state) {
     if (!isPaired) {
       _setSyncStatus(CoupleSyncStatus.soloOffline);
@@ -325,31 +204,20 @@ extension CoupleSpaceStorePart11 on CoupleSpaceStore {
       case SyncTransportConnectionState.connected:
         if (_transport is! LanRealtimeTransport ||
             (_transport as LanRealtimeTransport).hasConnectedPeer) {
-          if (_transport is! CloudSyncTransport ||
-              (_transport as CloudSyncTransport).isAuthenticated) {
-            _lastTransportDiagnosticError = null;
-            if (_unverifiedRemoteUnbindSignal == null &&
-                !_orphanNativeLockDetected) {
-              _attentionReason = null;
-            }
+          _lastTransportDiagnosticError = null;
+          if (_unverifiedRemoteUnbindSignal == null &&
+              !_orphanNativeLockDetected) {
+            _attentionReason = null;
           }
         }
         _setSyncStatus(_deriveHealthyStatus());
       case SyncTransportConnectionState.syncing:
-        _setSyncStatus(
-          _transport?.kind == SyncTransportKind.webdav
-              ? CoupleSyncStatus.webdavSyncing
-              : _deriveHealthyStatus(),
-        );
+        _setSyncStatus(_deriveHealthyStatus());
       case SyncTransportConnectionState.disconnected:
       case SyncTransportConnectionState.connecting:
       case SyncTransportConnectionState.unconfigured:
         if (_unverifiedRemoteUnbindSignal != null) {
           _setSyncStatus(CoupleSyncStatus.attentionNeeded);
-          return;
-        }
-        if (_transport is CloudSyncTransport) {
-          _setSyncStatus(_deriveHealthyStatus());
           return;
         }
         _setSyncStatus(
@@ -361,12 +229,6 @@ extension CoupleSpaceStorePart11 on CoupleSpaceStore {
         // R3-P1-APP-05: 保留已有未验签解绑提示或精确诊断（如 CLOCK_SKEW），绝不被通用文案覆盖冲毁。
         if (_unverifiedRemoteUnbindSignal != null) {
           _setSyncStatus(CoupleSyncStatus.attentionNeeded);
-          return;
-        }
-        final t = _transport;
-        if (t is CloudSyncTransport &&
-            t.readinessState == CloudReadinessState.endpointUnreachable) {
-          _setSyncStatus(CoupleSyncStatus.pendingOfflineQueue);
           return;
         }
         final existingDiag = _lastTransportDiagnosticError?.trim() ?? '';
@@ -385,34 +247,6 @@ extension CoupleSpaceStorePart11 on CoupleSpaceStore {
     if (!isPaired) return CoupleSyncStatus.soloOffline;
     if (_attentionReason != null) return CoupleSyncStatus.attentionNeeded;
     final t = _transport;
-    if (t is CloudSyncTransport) {
-      if (!t.isAuthenticated) {
-        return switch (t.readinessState) {
-          CloudReadinessState.sessionExpired ||
-          CloudReadinessState.deviceRevoked ||
-          CloudReadinessState.backendReachableUnauthenticated =>
-            CoupleSyncStatus.attentionNeeded,
-          CloudReadinessState.endpointUnreachable =>
-            CoupleSyncStatus.pendingOfflineQueue,
-          CloudReadinessState.spaceUnbound => CoupleSyncStatus.soloOffline,
-          CloudReadinessState.unconfigured ||
-          CloudReadinessState.authenticatedHttpOnly ||
-          CloudReadinessState.authenticatedRealtime =>
-            _pendingOutboundOps.isNotEmpty
-                ? CoupleSyncStatus.pendingOfflineQueue
-                : CoupleSyncStatus.pairedIdle,
-        };
-      }
-      if (_pendingOutboundOps.isNotEmpty) {
-        return CoupleSyncStatus.pendingOfflineQueue;
-      }
-      if (!t.connectionState.isReadyForTransfer) {
-        return CoupleSyncStatus.pairedIdle;
-      }
-      return t.isRealtimeWebSocketLive
-          ? CoupleSyncStatus.cloudRealtime
-          : CoupleSyncStatus.pairedIdle;
-    }
     if (_pendingOutboundOps.isNotEmpty) {
       return CoupleSyncStatus.pendingOfflineQueue;
     }
@@ -423,13 +257,8 @@ extension CoupleSpaceStorePart11 on CoupleSpaceStore {
       return CoupleSyncStatus.pairedIdle;
     }
     return switch (t.kind) {
-      SyncTransportKind.lan || SyncTransportKind.mock =>
-        CoupleSyncStatus.lanRealtime,
-      SyncTransportKind.webdav => CoupleSyncStatus.webdavSyncing,
-      SyncTransportKind.cloud =>
-        isCloudAuthenticated && isCloudRealtimeWebSocketLive
-            ? CoupleSyncStatus.cloudRealtime
-            : CoupleSyncStatus.pairedIdle,
+      SyncTransportKind.lan ||
+      SyncTransportKind.mock => CoupleSyncStatus.lanRealtime,
       SyncTransportKind.none => CoupleSyncStatus.pairedIdle,
     };
   }
@@ -537,7 +366,10 @@ extension CoupleSpaceStorePart11 on CoupleSpaceStore {
 
   void _trimRawActivities() {
     if (_rawActivities.length > CoupleSpaceStore._maxRawActivities) {
-      _rawActivities.removeRange(0, _rawActivities.length - CoupleSpaceStore._maxRawActivities);
+      _rawActivities.removeRange(
+        0,
+        _rawActivities.length - CoupleSpaceStore._maxRawActivities,
+      );
     }
   }
 
@@ -604,9 +436,7 @@ extension CoupleSpaceStorePart11 on CoupleSpaceStore {
               : CoupleActivityKind.diaryEntryAdded,
           actorMemberId: op.authorMemberId,
           albumId: albumId,
-          photoIds: <String>[
-            (op.payload['photoId'] as String?) ?? canonicalId,
-          ],
+          photoIds: <String>[(op.payload['photoId'] as String?) ?? canonicalId],
           summaryText: hasVoice ? 'Ta 留下了一段语音留声' : 'Ta 写下了一条交换日记',
           atMs: atMs,
           opId: op.opId,
@@ -631,9 +461,7 @@ extension CoupleSpaceStorePart11 on CoupleSpaceStore {
           kind: CoupleActivityKind.pinNoteAdded,
           actorMemberId: op.authorMemberId,
           albumId: albumId,
-          photoIds: <String>[
-            (op.payload['photoId'] as String?) ?? canonicalId,
-          ],
+          photoIds: <String>[(op.payload['photoId'] as String?) ?? canonicalId],
           summaryText: 'Ta 贴上了一条照片角落微光批注',
           atMs: atMs,
           opId: op.opId,

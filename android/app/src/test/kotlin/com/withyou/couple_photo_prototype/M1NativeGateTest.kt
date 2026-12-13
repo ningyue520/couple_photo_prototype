@@ -56,12 +56,13 @@ class M1NativeGateTest {
     fun proguardRulesPreserveCriticalNativeControllersForR8() {
         val repoRoot = resolveRepoRoot()
         val rules = File(repoRoot, "android/app/proguard-rules.pro").readText(StandardCharsets.UTF_8)
+        assertTrue(!rules.contains("WebDavSync"))
+        assertTrue(repoRoot.resolve("android/app/src/main").walkTopDown().none { it.name.startsWith("WebDavSync") })
         val requiredKeptClasses = listOf(
             "MainActivity",
             "CoupleCryptoEngine",
             "CoupleSyncChannelController",
             "LanSyncServerController",
-            "WebDavSyncController",
             "VaultSecurityController",
             "VaultTransferJournalEngine",
             "QrScannerController",

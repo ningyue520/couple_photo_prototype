@@ -1,7 +1,6 @@
 part of '../couple_library_bridge.dart';
 
 extension CoupleLibraryBridgePart02 on CoupleLibraryBridge {
-
   Set<String> _collectProtectedExternalVoiceFileNames() {
     final result = <String>{
       ...coupleSpaceStore.allReferencedExchangeVoiceFileNames,
@@ -47,12 +46,9 @@ extension CoupleLibraryBridgePart02 on CoupleLibraryBridge {
         ? SyncBlobTier.original
         : SyncBlobTier.thumbnail;
     final dedupKey = '$cleanKey:${tier.storageValue}';
-    final pending = _inFlightPhotoBlobDownloads.putIfAbsent(
-      dedupKey,
-      () async {
-        await ensureSyncedPhotoBlobLocal(blobKey: cleanKey, tier: tier);
-      },
-    );
+    final pending = _inFlightPhotoBlobDownloads.putIfAbsent(dedupKey, () async {
+      await ensureSyncedPhotoBlobLocal(blobKey: cleanKey, tier: tier);
+    });
     try {
       await pending;
     } catch (_) {
@@ -69,7 +65,8 @@ extension CoupleLibraryBridgePart02 on CoupleLibraryBridge {
     final cleanHash = packet.blobHash.trim();
     if (cleanHash.isEmpty ||
         packet.encryptedBytes.length < 28 ||
-        packet.encryptedBytes.length > CoupleLibraryBridge._maxInboundBlobBytes) {
+        packet.encryptedBytes.length >
+            CoupleLibraryBridge._maxInboundBlobBytes) {
       return;
     }
     final bool validHash = packet.tier == SyncBlobTier.voiceNote
@@ -187,7 +184,11 @@ extension CoupleLibraryBridgePart02 on CoupleLibraryBridge {
       final matchSha = (photo.sha256 ?? '').trim().toLowerCase() == cleanHash;
       final matchId = photo.id.trim().toLowerCase() == cleanHash;
       final matchTrackingKey =
-          CoupleLibraryBridge._thumbBlobTrackingKey(photo.sha256 ?? '', photo.id) == cleanHash;
+          CoupleLibraryBridge._thumbBlobTrackingKey(
+            photo.sha256 ?? '',
+            photo.id,
+          ) ==
+          cleanHash;
       if (matchSha || matchId || matchTrackingKey) {
         return photo;
       }
@@ -267,7 +268,10 @@ extension CoupleLibraryBridgePart02 on CoupleLibraryBridge {
             CoupleLibraryBridge._isUnsafeText(note.voiceFileName)) {
           continue;
         }
-        if (CoupleLibraryBridge.voiceRemoteBlobHashForFileName(note.voiceFileName) == lower ||
+        if (CoupleLibraryBridge.voiceRemoteBlobHashForFileName(
+                  note.voiceFileName,
+                ) ==
+                lower ||
             _voiceCipherShaByFileName[note.voiceFileName] == lower) {
           return note.voiceFileName;
         }
@@ -283,7 +287,10 @@ extension CoupleLibraryBridgePart02 on CoupleLibraryBridge {
             CoupleLibraryBridge._isUnsafeText(note.voiceFileName)) {
           continue;
         }
-        if (CoupleLibraryBridge.voiceRemoteBlobHashForFileName(note.voiceFileName) == lower ||
+        if (CoupleLibraryBridge.voiceRemoteBlobHashForFileName(
+                  note.voiceFileName,
+                ) ==
+                lower ||
             _voiceCipherShaByFileName[note.voiceFileName] == lower) {
           return note.voiceFileName;
         }
@@ -294,7 +301,8 @@ extension CoupleLibraryBridgePart02 on CoupleLibraryBridge {
       final voiceName = _extractDeliverableExchangeDiaryVoiceFileName(diary);
       if (voiceName == null) continue;
       final diaryCipherSha = diary.voiceCipherSha256.trim().toLowerCase();
-      if (CoupleLibraryBridge.voiceRemoteBlobHashForFileName(voiceName) == lower ||
+      if (CoupleLibraryBridge.voiceRemoteBlobHashForFileName(voiceName) ==
+              lower ||
           _voiceCipherShaByFileName[voiceName] == lower ||
           (diaryCipherSha.isNotEmpty && diaryCipherSha == lower)) {
         return voiceName;
@@ -335,18 +343,16 @@ extension CoupleLibraryBridgePart02 on CoupleLibraryBridge {
       coupleSpaceStore.requestPersist();
       return;
     }
-    final uploadBlobHash =
-        transport.kind == SyncTransportKind.cloud &&
-            LanAddressGuard.isValidBlobHash(voiceCipherSha256)
-        ? voiceCipherSha256
-        : logicalHash;
+    final uploadBlobHash = logicalHash;
     final res = await coupleSpaceStore.uploadEncryptedBlob(
       blobHash: uploadBlobHash,
       tier: SyncBlobTier.voiceNote,
       encryptedBytes: encryptedVoice,
     );
     if (!_isCurrentSpace(sourceSpaceId)) return;
-    if (res.ok && !res.skippedByPolicy && identical(transport, coupleSpaceStore.activeTransport)) {
+    if (res.ok &&
+        !res.skippedByPolicy &&
+        identical(transport, coupleSpaceStore.activeTransport)) {
       _pendingVoiceUploadFileNames.remove(voiceFileName);
       _pendingEncryptedVoiceBlobs.remove(voiceFileName);
       _uploadedVoiceBlobKeys.add(voiceFileName);
@@ -443,7 +449,9 @@ extension CoupleLibraryBridgePart02 on CoupleLibraryBridge {
         _pendingEncryptedVoiceBlobs.remove(voiceFileName);
         continue;
       }
-      final logicalHash = CoupleLibraryBridge.voiceRemoteBlobHashForFileName(voiceFileName);
+      final logicalHash = CoupleLibraryBridge.voiceRemoteBlobHashForFileName(
+        voiceFileName,
+      );
       _voiceFileNameByBlobHash[logicalHash] = voiceFileName;
 
       Uint8List? encryptedVoice = _pendingEncryptedVoiceBlobs[voiceFileName];
@@ -479,11 +487,7 @@ extension CoupleLibraryBridgePart02 on CoupleLibraryBridge {
       }
       _voiceFileNameByBlobHash[cipherSha] = voiceFileName;
 
-      final uploadBlobHash =
-          transport.kind == SyncTransportKind.cloud &&
-              LanAddressGuard.isValidBlobHash(cipherSha)
-          ? cipherSha
-          : logicalHash;
+      final uploadBlobHash = logicalHash;
       final res = await coupleSpaceStore.uploadEncryptedBlob(
         blobHash: uploadBlobHash,
         tier: SyncBlobTier.voiceNote,
@@ -523,7 +527,8 @@ extension CoupleLibraryBridgePart02 on CoupleLibraryBridge {
         _isCurrentSpace(sourceSpaceId) &&
         identical(sourceTransport, coupleSpaceStore.activeTransport);
     final rawHash = blobHash.trim();
-    if (rawHash.isEmpty || CoupleLibraryBridge._isUnsafeText(rawHash)) return null;
+    if (rawHash.isEmpty || CoupleLibraryBridge._isUnsafeText(rawHash))
+      return null;
 
     if (tier == SyncBlobTier.voiceNote) {
       final voiceFileName = _findSharedVoiceFileNameForPeer(rawHash);
@@ -700,8 +705,10 @@ extension CoupleLibraryBridgePart02 on CoupleLibraryBridge {
     );
     if (state == null || !state.isUploaded) return false;
     final repositoryId = coupleSpaceStore.activeSyncRepositoryId;
-    if (repositoryId != null && state.repositoryId != repositoryId) return false;
-    if (repositoryId == null && (transportKind == null || state.repositoryId.isEmpty)) {
+    if (repositoryId != null && state.repositoryId != repositoryId)
+      return false;
+    if (repositoryId == null &&
+        (transportKind == null || state.repositoryId.isEmpty)) {
       return false;
     }
     final expectedTransport =
@@ -790,7 +797,11 @@ extension CoupleLibraryBridgePart02 on CoupleLibraryBridge {
         SyncBlobTier.thumbnail,
         SyncBlobTier.original,
       ]) {
-        final key = CoupleLibraryBridge._photoMediaUploadKey(cleanSpace, pid, tier);
+        final key = CoupleLibraryBridge._photoMediaUploadKey(
+          cleanSpace,
+          pid,
+          tier,
+        );
         _removePendingEncryptedPhotoBlob(key);
         final existing = _photoMediaUploads[key];
         if (existing != null && existing.isPending) {
@@ -825,7 +836,11 @@ extension CoupleLibraryBridgePart02 on CoupleLibraryBridge {
             SyncBlobTier.thumbnail,
             SyncBlobTier.original,
           ]) {
-            final key = CoupleLibraryBridge._photoMediaUploadKey(spaceId, pid, tier);
+            final key = CoupleLibraryBridge._photoMediaUploadKey(
+              spaceId,
+              pid,
+              tier,
+            );
             _removePendingEncryptedPhotoBlob(key);
             final st = _photoMediaUploads[key];
             if (st != null && st.isPending && !keysToRemove.contains(key)) {
@@ -981,7 +996,11 @@ extension CoupleLibraryBridgePart02 on CoupleLibraryBridge {
         coupleSpaceStore.activeTransport?.kind.storageValue ?? '';
     var dirty = false;
     for (final tier in tiers) {
-      final key = CoupleLibraryBridge._photoMediaUploadKey(spaceId, canonicalId, tier);
+      final key = CoupleLibraryBridge._photoMediaUploadKey(
+        spaceId,
+        canonicalId,
+        tier,
+      );
       final existing = _photoMediaUploads[key];
       if (existing != null &&
           existing.isUploaded &&
@@ -1024,7 +1043,7 @@ extension CoupleLibraryBridgePart02 on CoupleLibraryBridge {
     bool abortedByPolicyOrVisibility,
     bool abortedByTransportChange,
   })
-  _preserveExistingHealthyCloudHashes(String canonicalId) {
+  _preserveExistingHealthyHashes(String canonicalId) {
     final record = coupleSpaceStore.mergeEngine.photos[canonicalId];
     final invalidThumb = coupleSpaceStore.mergeEngine
         .invalidatedThumbBlobHashesFor(canonicalId);

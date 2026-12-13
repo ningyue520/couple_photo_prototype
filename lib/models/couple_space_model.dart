@@ -217,11 +217,6 @@ enum CoupleSyncStatus {
   /// 同城局域网毫秒级直连同步中。
   lanRealtime('lan_realtime', '局域网实时共管'),
 
-  /// 异地自托管 WebDAV 加密双向同步中。
-  webdavSyncing('webdav_syncing', 'WebDAV 加密同步'),
-
-  /// 商业云端实时同步中。
-  cloudRealtime('cloud_realtime', '云端实时共管'),
 
   /// 断网或通道暂不可用，本地已积压加密待发队列，恢复后自动补发。
   pendingOfflineQueue('pending_offline_queue', '离线待同步队列'),
@@ -237,14 +232,11 @@ enum CoupleSyncStatus {
   bool get allowsNetwork => this != CoupleSyncStatus.soloOffline;
 
   bool get isRealtimeConnected =>
-      this == CoupleSyncStatus.lanRealtime ||
-      this == CoupleSyncStatus.cloudRealtime;
+this == CoupleSyncStatus.lanRealtime;
 
   static CoupleSyncStatus fromStorage(String? raw) => switch (raw?.trim()) {
     'paired_idle' => CoupleSyncStatus.pairedIdle,
     'lan_realtime' => CoupleSyncStatus.lanRealtime,
-    'webdav_syncing' => CoupleSyncStatus.webdavSyncing,
-    'cloud_realtime' => CoupleSyncStatus.cloudRealtime,
     'pending_offline_queue' => CoupleSyncStatus.pendingOfflineQueue,
     'attention_needed' => CoupleSyncStatus.attentionNeeded,
     _ => CoupleSyncStatus.soloOffline,
@@ -295,8 +287,6 @@ enum SyncBandwidthPolicy {
 enum SyncTransportKind {
   none('none', '未启用'),
   lan('lan', '局域网直连'),
-  webdav('webdav', 'WebDAV 网盘'),
-  cloud('cloud', '云端实时'),
   mock('mock', '内存沙箱');
 
   const SyncTransportKind(this.storageValue, this.label);
@@ -306,10 +296,9 @@ enum SyncTransportKind {
 
   static SyncTransportKind fromStorage(String? raw) => switch (raw?.trim()) {
     'lan' => SyncTransportKind.lan,
-    'webdav' => SyncTransportKind.webdav,
-    'cloud' => SyncTransportKind.cloud,
     'mock' => SyncTransportKind.mock,
-    _ => SyncTransportKind.none,
+null || '' || 'none' => SyncTransportKind.none,
+_ => SyncTransportKind.lan,
   };
 }
 
@@ -770,7 +759,6 @@ class PartnerUnboundNotice {
   );
 }
 
-/// 传输层上抛给 [CoupleSpaceStore] 的远端解绑信号（来自云端 WS 广播、LAN/Cloud `410 SPACE_UNBOUND` 墓碑或 WebDAV 墓碑）。
 @immutable
 class RemoteUnbindSignal {
   const RemoteUnbindSignal({
@@ -1771,7 +1759,6 @@ class ExchangeDiaryEntry {
   final bool widgetDelivery;
   final String voiceBlobHash;
 
-  /// Cloud CAS 模式下加密语音密文 SHA-256（兼容老数据默认空串）。
   final String voiceCipherSha256;
   final int voiceDurationMs;
   final List<double> waveformBars;
@@ -3294,10 +3281,6 @@ class TrafficAuditSnapshot {
     this.totalBytesReceived = 0,
     this.lanBytesSent = 0,
     this.lanBytesReceived = 0,
-    this.webdavBytesSent = 0,
-    this.webdavBytesReceived = 0,
-    this.cloudBytesSent = 0,
-    this.cloudBytesReceived = 0,
     this.sessionStartMs = 0,
     this.lastNetworkActivityMs,
     this.soloModeZeroByteGuaranteed = true,
@@ -3310,10 +3293,6 @@ class TrafficAuditSnapshot {
   final int totalBytesReceived;
   final int lanBytesSent;
   final int lanBytesReceived;
-  final int webdavBytesSent;
-  final int webdavBytesReceived;
-  final int cloudBytesSent;
-  final int cloudBytesReceived;
   final int sessionStartMs;
   final int? lastNetworkActivityMs;
   final bool soloModeZeroByteGuaranteed;
@@ -3321,8 +3300,6 @@ class TrafficAuditSnapshot {
 
   int get totalBytes => totalBytesSent + totalBytesReceived;
   int get lanTotalBytes => lanBytesSent + lanBytesReceived;
-  int get webdavTotalBytes => webdavBytesSent + webdavBytesReceived;
-  int get cloudTotalBytes => cloudBytesSent + cloudBytesReceived;
 
   /// 记录一笔流量并返回更新后的不可变审计快照。
   TrafficAuditSnapshot record(
@@ -3336,10 +3313,6 @@ class TrafficAuditSnapshot {
 
     var nextLanSent = lanBytesSent;
     var nextLanRecv = lanBytesReceived;
-    var nextDavSent = webdavBytesSent;
-    var nextDavRecv = webdavBytesReceived;
-    var nextCloudSent = cloudBytesSent;
-    var nextCloudRecv = cloudBytesReceived;
 
     switch (entry.transportKind) {
       case SyncTransportKind.lan:
@@ -3347,18 +3320,6 @@ class TrafficAuditSnapshot {
           nextLanSent += safeBytes;
         } else {
           nextLanRecv += safeBytes;
-        }
-      case SyncTransportKind.webdav:
-        if (isUpload) {
-          nextDavSent += safeBytes;
-        } else {
-          nextDavRecv += safeBytes;
-        }
-      case SyncTransportKind.cloud:
-        if (isUpload) {
-          nextCloudSent += safeBytes;
-        } else {
-          nextCloudRecv += safeBytes;
         }
       case SyncTransportKind.none:
       case SyncTransportKind.mock:
@@ -3378,10 +3339,6 @@ class TrafficAuditSnapshot {
       totalBytesReceived: nextRecv,
       lanBytesSent: nextLanSent,
       lanBytesReceived: nextLanRecv,
-      webdavBytesSent: nextDavSent,
-      webdavBytesReceived: nextDavRecv,
-      cloudBytesSent: nextCloudSent,
-      cloudBytesReceived: nextCloudRecv,
       sessionStartMs: sessionStartMs,
       lastNetworkActivityMs: entry.timestampMs,
       soloModeZeroByteGuaranteed: stillZeroGuaranteed,
@@ -3394,10 +3351,6 @@ class TrafficAuditSnapshot {
     'totalBytesReceived': totalBytesReceived,
     'lanBytesSent': lanBytesSent,
     'lanBytesReceived': lanBytesReceived,
-    'webdavBytesSent': webdavBytesSent,
-    'webdavBytesReceived': webdavBytesReceived,
-    'cloudBytesSent': cloudBytesSent,
-    'cloudBytesReceived': cloudBytesReceived,
     'sessionStartMs': sessionStartMs,
     'lastNetworkActivityMs': ?lastNetworkActivityMs,
     'soloModeZeroByteGuaranteed': soloModeZeroByteGuaranteed,
@@ -3423,10 +3376,6 @@ class TrafficAuditSnapshot {
       totalBytesReceived: _parseNonNegativeInt(json['totalBytesReceived']),
       lanBytesSent: _parseNonNegativeInt(json['lanBytesSent']),
       lanBytesReceived: _parseNonNegativeInt(json['lanBytesReceived']),
-      webdavBytesSent: _parseNonNegativeInt(json['webdavBytesSent']),
-      webdavBytesReceived: _parseNonNegativeInt(json['webdavBytesReceived']),
-      cloudBytesSent: _parseNonNegativeInt(json['cloudBytesSent']),
-      cloudBytesReceived: _parseNonNegativeInt(json['cloudBytesReceived']),
       sessionStartMs: _parseNonNegativeInt(json['sessionStartMs']),
       lastNetworkActivityMs: _parseNullableInt(json['lastNetworkActivityMs']),
       soloModeZeroByteGuaranteed: _parseBool(

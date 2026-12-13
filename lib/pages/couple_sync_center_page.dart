@@ -42,10 +42,6 @@ class CoupleSyncCenterPage extends StatefulWidget {
     this.coupleLibraryBridge,
     this.onConnectLan,
     this.onConnectLanWithCandidates,
-    this.onConnectWebDav,
-    this.onConnectCloud,
-    this.webDavTransportFactory,
-    this.cloudTransportFactory,
     this.onOpenPairingHub,
     this.onAddMyDevice,
     this.localLanHostHint = '',
@@ -64,10 +60,6 @@ class CoupleSyncCenterPage extends StatefulWidget {
     List<String> candidateHosts,
   )?
   onConnectLanWithCandidates;
-  final Future<bool> Function(SyncTransportConfig config)? onConnectWebDav;
-  final Future<bool> Function(SyncTransportConfig config)? onConnectCloud;
-  final CoupleSyncTransport Function()? webDavTransportFactory;
-  final CoupleSyncTransport Function()? cloudTransportFactory;
   final VoidCallback? onOpenPairingHub;
   final VoidCallback? onAddMyDevice;
   final String localLanHostHint;

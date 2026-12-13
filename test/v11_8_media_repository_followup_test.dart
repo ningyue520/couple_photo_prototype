@@ -10,15 +10,15 @@ import 'package:couple_photo_prototype/services/sync/couple_sync_protocol.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
 
-class FlakyCloud extends MockDualDeviceTransport {
-  FlakyCloud({required super.hub, required super.deviceId});
+class FlakyLan extends MockDualDeviceTransport {
+  FlakyLan({required super.hub, required super.deviceId});
   var uploadAttempts = 0;
   var failUploads = true;
   Completer<void>? uploadStarted;
   Completer<void>? releaseUpload;
 
   @override
-  SyncTransportKind get kind => SyncTransportKind.cloud;
+  SyncTransportKind get kind => SyncTransportKind.lan;
 
   @override
   Future<SyncBlobTransferResult> uploadBlob({
@@ -76,14 +76,14 @@ void main() {
           partnerPublicKeyB64: bob.myPublicKeyB64,
         );
         final hub = MockSyncRelayHub();
-        final cloud = FlakyCloud(hub: hub, deviceId: alice.myDeviceId);
+        final lan = FlakyLan(hub: hub, deviceId: alice.myDeviceId);
         await alice.connectTransport(
-          cloud,
+          lan,
           configOverride: SyncTransportConfig(
             spaceId: alice.space.spaceId,
             memberId: alice.myMemberId,
             deviceId: alice.myDeviceId,
-            cloudBaseUrl: 'https://original.example.org',
+lanHost:'192.168.0.2',lanPort:8123,
           ),
         );
         final library = AlbumLibraryStore(useDetailedStorage: false);
@@ -120,7 +120,7 @@ void main() {
           title: 'Album under test',
           initialPhotos: [
             PhotoItem(
-              id: 'photo_cloud_retry',
+              id: 'photo_lan_retry',
               assetPath:
                   '/data/user/0/com.withyou.couple_photo_prototype/files/user_photos/photo.jpg',
               timeLabel: '00:00',
@@ -135,43 +135,44 @@ void main() {
           ],
         );
         await bridge.flushPendingBridgeTasks();
-        final attempts = cloud.uploadAttempts;
+await Future<void>.delayed(Duration.zero);
+final attempts = lan.uploadAttempts;
 
         expect(attempts, greaterThan(0));
         expect(
-          alice.mergeEngine.photos['photo_cloud_retry']?.thumbBlobHash ?? '',
+          alice.mergeEngine.photos['photo_lan_retry']?.thumbBlobHash ?? '',
           isEmpty,
         );
         expect(bridge.pendingPhotoMediaUploadCount, greaterThan(0));
         expect(hub.storedBlobKeys, isEmpty);
-        cloud.failUploads = false;
+        lan.failUploads = false;
         final blockedUpload = Completer<void>();
         addTearDown(() {
           if (!blockedUpload.isCompleted) blockedUpload.complete();
         });
         if (switchWhileRetryPending) {
           final started = Completer<void>();
-          cloud.uploadStarted = started;
-          cloud.releaseUpload = blockedUpload;
+          lan.uploadStarted = started;
+          lan.releaseUpload = blockedUpload;
           unawaited(bridge.retryPendingPhotoMediaUploads());
           await started.future.timeout(const Duration(seconds: 5));
         } else {
           await Future<void>.delayed(const Duration(milliseconds: 1400));
-          expect(cloud.uploadAttempts, greaterThan(attempts));
+          expect(lan.uploadAttempts, greaterThan(attempts));
           expect(hub.storedBlobKeys, isNotEmpty);
         }
 
         final nextHub = MockSyncRelayHub();
-        final nextCloud = FlakyCloud(hub: nextHub, deviceId: alice.myDeviceId)
+        final nextLan = FlakyLan(hub: nextHub, deviceId: alice.myDeviceId)
           ..failUploads = false;
         expect(
           await alice.connectTransport(
-            nextCloud,
+            nextLan,
             configOverride: SyncTransportConfig(
               spaceId: alice.space.spaceId,
               memberId: alice.myMemberId,
               deviceId: alice.myDeviceId,
-              cloudBaseUrl: 'https://replacement.example.org',
+lanHost:'192.168.0.3',lanPort:8123,
             ),
           ),
           isTrue,
@@ -180,7 +181,7 @@ void main() {
         final replacementRetry = bridge.retryPendingPhotoMediaUploads();
         if (!blockedUpload.isCompleted) blockedUpload.complete();
         await replacementRetry;
-        expect(nextCloud.uploadAttempts, greaterThan(0));
+        expect(nextLan.uploadAttempts, greaterThan(0));
         expect(nextHub.storedBlobKeys, isNotEmpty);
       },
     );

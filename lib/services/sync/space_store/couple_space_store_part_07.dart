@@ -1,184 +1,6 @@
 part of '../couple_space_store.dart';
 
 extension CoupleSpaceStorePart07 on CoupleSpaceStore {
-
-  Future<bool> _adoptValidatedWebDavTransport(
-    CoupleSyncTransport transport, {
-    required SyncTransportConfig config,
-    required int reauthToken,
-  }) async {
-    try {
-      if (!isWebDavReauthActive(reauthToken)) {
-        if (!identical(_transport, transport)) {
-          unawaited(transport.dispose().catchError((Object _) {}));
-        }
-        return false;
-      }
-      _setWebDavReauthPhase(WebDavReauthPhase.committing);
-
-      if (!identical(_transport, transport)) {
-        await disconnectTransport(
-          disposeTransport: true,
-          preserveSavedTransportKind: true,
-        );
-      }
-      if (!isWebDavReauthActive(reauthToken)) {
-        if (!identical(_transport, transport)) {
-          unawaited(transport.dispose().catchError((Object _) {}));
-        }
-        return false;
-      }
-
-      _transportSessionGeneration += 1;
-      _transport = transport;
-      _activeTransportConfig = _sanitizeConfigForActiveMeta(config);
-      _unverifiedRemoteUnbindSignal = null;
-      _outboundFlushConsecutiveFailures = 0;
-      _outboundFlushBackoffUntilMs = 0;
-      _lastCloudDiagnostics = null;
-      _isTemporaryLanFallback = false;
-      _clearWebDavFailure();
-      _lastTransportDiagnosticError = null;
-
-      _trafficSub = transport.trafficEvents.listen((event) {
-        _trafficAudit = _trafficAudit.record(
-          event.toAuditEntry(),
-          isSoloMode: !isPaired,
-        );
-        _notify();
-      });
-      _connStateSub = transport.connectionStateStream.listen((state) {
-        _handleTransportConnectionState(state);
-      });
-      _peersSub = transport.discoveredPeers.listen((peers) {
-        _discoveredPeers = List<SyncPeerPresence>.unmodifiable(peers);
-        _notify();
-      });
-      _envelopeSub = transport.inboundEnvelopes.listen((envelope) {
-        unawaited(_handleInboundEnvelope(envelope, transport: transport));
-      });
-      final authCoViewStream = transport.authenticatedInboundCoViewSignalsOrNull;
-      if (authCoViewStream != null) {
-        _authCoViewSub = authCoViewStream.listen((authSignal) {
-          _applyInboundCoViewSignal(
-            authSignal.state,
-            authenticatedSenderMemberId: authSignal.authenticatedSenderMemberId,
-            authenticatedSenderDeviceId: authSignal.authenticatedSenderDeviceId,
-          );
-        });
-      } else {
-        _coViewSub = transport.inboundCoViewSignals.listen((signal) {
-          _applyInboundCoViewSignal(signal);
-        });
-      }
-      _remoteUnbindSub = transport.remoteUnbindSignals.listen((signal) {
-        unawaited(_handleRemoteUnbindSignal(signal));
-      });
-
-      final prevWebdavUrl =
-          ((_savedTransportMeta['webdavUrl'] as String?) ??
-                  (_savedTransportMeta['webdavBaseUrl'] as String?) ??
-                  (_space.transportKind == SyncTransportKind.webdav
-                      ? _savedTransportMeta['endpointUrl'] as String?
-                      : null))
-              ?.trim();
-      final prevCloudUrl =
-          ((_savedTransportMeta['cloudUrl'] as String?) ??
-                  (_savedTransportMeta['cloudBaseUrl'] as String?) ??
-                  (_space.transportKind == SyncTransportKind.cloud
-                      ? _savedTransportMeta['endpointUrl'] as String?
-                      : null))
-              ?.trim();
-      final prevWebdavUser =
-          ((_savedTransportMeta['webdavUser'] as String?) ??
-                  (_savedTransportMeta['webdavUsername'] as String?))
-              ?.trim();
-      final prevWebdavRoot =
-          ((_savedTransportMeta['webdavRootPath'] as String?) ??
-                  (_savedTransportMeta['webdavRoot'] as String?))
-              ?.trim();
-      final savedWebdavUrl =
-          (config.webdavBaseUrl ?? config.endpointUrl ?? prevWebdavUrl)?.trim();
-      final savedWebdavRoot =
-          ((config.extra['webdavRootPath'] as String?) ??
-                  (config.extra['webdavRoot'] as String?) ??
-                  config.webdavRootPath)
-              .trim();
-      final resolvedWebdavRoot = savedWebdavRoot.isNotEmpty
-          ? savedWebdavRoot
-          : (prevWebdavRoot ?? '');
-      final savedWebdavUser =
-          (config.webdavUsername ??
-                  (config.extra['webdavUser'] as String?) ??
-                  prevWebdavUser)
-              ?.trim();
-      final savedWebdavPresetId =
-          (config.extra['webdavPresetId'] as String?) ??
-          (_savedTransportMeta['webdavPresetId'] as String?);
-      final savedAllowPrivateLanHttps =
-          (config.extra['allowPrivateLanHttps'] as bool?) ??
-          (_savedTransportMeta['allowPrivateLanHttps'] as bool?);
-      rememberTransportMeta(<String, dynamic>{
-        if (_savedTransportMeta['lanHost'] is String &&
-            (_savedTransportMeta['lanHost'] as String).trim().isNotEmpty)
-          'lanHost': (_savedTransportMeta['lanHost'] as String).trim(),
-        if (_savedTransportMeta['lanPort'] is num &&
-            (_savedTransportMeta['lanPort'] as num).toInt() >= 1024)
-          'lanPort': (_savedTransportMeta['lanPort'] as num).toInt(),
-        if (CoupleSpaceStore._extractSavedLanCandidateHosts(_savedTransportMeta).isNotEmpty)
-          'lanCandidateHosts': CoupleSpaceStore._extractSavedLanCandidateHosts(
-            _savedTransportMeta,
-          ),
-        if (savedWebdavUrl != null && savedWebdavUrl.isNotEmpty) ...<String, dynamic>{
-          'endpointUrl': savedWebdavUrl,
-          'webdavUrl': savedWebdavUrl,
-          'webdavBaseUrl': savedWebdavUrl,
-        },
-        if (prevCloudUrl != null && prevCloudUrl.isNotEmpty) ...<String, dynamic>{
-          'cloudUrl': prevCloudUrl,
-          'cloudBaseUrl': prevCloudUrl,
-        },
-        if (savedWebdavUser != null && savedWebdavUser.isNotEmpty)
-          'webdavUser': savedWebdavUser,
-        if (resolvedWebdavRoot.isNotEmpty) ...<String, dynamic>{
-          'webdavRoot': resolvedWebdavRoot,
-          'webdavRootPath': resolvedWebdavRoot,
-        },
-        if (savedWebdavPresetId != null && savedWebdavPresetId.isNotEmpty)
-          'webdavPresetId': savedWebdavPresetId,
-        'allowPrivateLanHttps': ?savedAllowPrivateLanHttps,
-        'preferredTransportKind': SyncTransportKind.webdav.storageValue,
-        'transportPreferenceSource': 'explicit_user',
-        if (_space.partner?.memberId.trim().isNotEmpty == true)
-          'partnerMemberId': _space.partner!.memberId.trim(),
-      });
-      _space = _space.copyWith(
-        transportKind: SyncTransportKind.webdav,
-        syncStatus: _deriveHealthyStatus(),
-      );
-      _notify();
-
-      // 原子接管凭据、元数据与活动通道完毕 -> 退出不可中断提交期，独立执行队列同步。
-      if (_activeWebDavReauthToken == reauthToken) {
-        _setWebDavReauthPhase(WebDavReauthPhase.syncing);
-      }
-
-      if (isPaired &&
-          identical(_transport, transport) &&
-          isWebDavReauthActive(reauthToken)) {
-        await syncNow();
-      }
-      return isPaired && identical(_transport, transport);
-    } finally {
-      _webDavCommitGenerationsByToken.remove(reauthToken);
-      if (_activeWebDavReauthToken == reauthToken) {
-        _activeWebDavReauthToken = null;
-        _activeWebDavCommitGeneration = null;
-        _setWebDavReauthPhase(WebDavReauthPhase.idle);
-      }
-    }
-  }
-
   /// R7：应用退后台时递增生命周期代数并通过单活串行 Reconciler 温和暂停活跃同步传输，
   /// 保留已保存的 `transportKind` 与元配置以便切回前台自动收敛续连。
   Future<void> pauseTransportForBackground() async {
@@ -201,9 +23,6 @@ extension CoupleSpaceStorePart07 on CoupleSpaceStore {
     if (_disposed || !_desiredForeground || !isPaired) return false;
     final t = _transport;
     if (t == null) return false;
-    if (t is CloudSyncTransport) {
-      return t.isAuthenticated && t.connectionState.isReadyForTransfer;
-    }
     if (t is LanRealtimeTransport) {
       return t.hasConnectedPeer || t.isServerRunning;
     }
@@ -290,7 +109,6 @@ extension CoupleSpaceStorePart07 on CoupleSpaceStore {
     final authDiagnosticSub = _authDiagnosticSub;
     final lanPeerConnSub = _lanPeerConnSub;
     final lanNetworkChangedSub = _lanNetworkChangedSub;
-    final cloudDiagSub = _cloudDiagnosticsSub;
     _envelopeSub = null;
     _coViewSub = null;
     _authCoViewSub = null;
@@ -302,7 +120,6 @@ extension CoupleSpaceStorePart07 on CoupleSpaceStore {
     _authDiagnosticSub = null;
     _lanPeerConnSub = null;
     _lanNetworkChangedSub = null;
-    _cloudDiagnosticsSub = null;
     _outboundFlushConsecutiveFailures = 0;
     _outboundFlushBackoffUntilMs = 0;
 
@@ -312,9 +129,6 @@ extension CoupleSpaceStorePart07 on CoupleSpaceStore {
     }
     _transport = null;
     _activeTransportConfig = null;
-    _lastCloudDiagnostics = null;
-    _isTemporaryLanFallback = false;
-    _clearWebDavFailure();
     _discoveredPeers = const <SyncPeerPresence>[];
     if (prev is LanRealtimeTransport) {
       if (prev.onPeerSyncHelloReceived == _handleLanPeerSyncHello) {
@@ -328,7 +142,8 @@ extension CoupleSpaceStorePart07 on CoupleSpaceStore {
     await Future.wait<void>(<Future<void>>[
       if (envSub != null) envSub.cancel().catchError((Object _) {}),
       if (coViewSub != null) coViewSub.cancel().catchError((Object _) {}),
-      if (authCoViewSub != null) authCoViewSub.cancel().catchError((Object _) {}),
+      if (authCoViewSub != null)
+        authCoViewSub.cancel().catchError((Object _) {}),
       if (trafficSub != null) trafficSub.cancel().catchError((Object _) {}),
       if (connSub != null) connSub.cancel().catchError((Object _) {}),
       if (peersSub != null) peersSub.cancel().catchError((Object _) {}),
@@ -342,7 +157,6 @@ extension CoupleSpaceStorePart07 on CoupleSpaceStore {
         lanPeerConnSub.cancel().catchError((Object _) {}),
       if (lanNetworkChangedSub != null)
         lanNetworkChangedSub.cancel().catchError((Object _) {}),
-      if (cloudDiagSub != null) cloudDiagSub.cancel().catchError((Object _) {}),
     ]);
 
     if (prev != null) {
@@ -401,10 +215,6 @@ extension CoupleSpaceStorePart07 on CoupleSpaceStore {
       lanHost: config.lanHost,
       lanPort: config.lanPort,
       lanCandidateHosts: config.lanCandidateHosts,
-      webdavBaseUrl: config.webdavBaseUrl,
-      webdavUsername: config.webdavUsername,
-      webdavRootPath: config.webdavRootPath,
-      cloudBaseUrl: config.cloudBaseUrl,
       sessionToken: null,
       bandwidthPolicy: config.bandwidthPolicy,
       onWifi: config.onWifi,
@@ -417,22 +227,6 @@ extension CoupleSpaceStorePart07 on CoupleSpaceStore {
     required SyncTransportConfig? config,
   }) {
     return switch (transport.kind) {
-      SyncTransportKind.cloud => SyncRepositoryIdentityHelper.buildCloudRepoId(
-        config?.cloudBaseUrl ?? config?.endpointUrl,
-      ),
-      SyncTransportKind.webdav =>
-        SyncRepositoryIdentityHelper.buildWebDavRepoId(
-          config?.webdavBaseUrl ?? config?.endpointUrl,
-          rootPath:
-              ((config?.extra['webdavRootPath'] as String?) ??
-                      (config?.extra['webdavRoot'] as String?) ??
-                      config?.webdavRootPath)
-                  ?.trim(),
-          username:
-              (config?.webdavUsername ??
-                      (config?.extra['webdavUser'] as String?))
-                  ?.trim(),
-        ),
       SyncTransportKind.lan => SyncRepositoryIdentityHelper.buildLanRepoId(
         peerDeviceId: transport is LanRealtimeTransport
             ? transport.connectedPeerId
@@ -457,36 +251,6 @@ extension CoupleSpaceStorePart07 on CoupleSpaceStore {
   }) {
     if (meta.isEmpty) return null;
     switch (kind) {
-      case SyncTransportKind.cloud:
-        final cloudUrl =
-            ((meta['cloudUrl'] as String?) ??
-                    (meta['cloudBaseUrl'] as String?) ??
-                    (incomingTransportKind == SyncTransportKind.cloud
-                        ? meta['endpointUrl'] as String?
-                        : null))
-                ?.trim();
-        return SyncRepositoryIdentityHelper.buildCloudRepoId(cloudUrl);
-      case SyncTransportKind.webdav:
-        final webdavUrl =
-            ((meta['webdavUrl'] as String?) ??
-                    (meta['webdavBaseUrl'] as String?) ??
-                    (incomingTransportKind == SyncTransportKind.webdav
-                        ? meta['endpointUrl'] as String?
-                        : null))
-                ?.trim();
-        final webdavRoot =
-            ((meta['webdavRootPath'] as String?) ??
-                    (meta['webdavRoot'] as String?))
-                ?.trim();
-        final webdavUser =
-            ((meta['webdavUsername'] as String?) ??
-                    (meta['webdavUser'] as String?))
-                ?.trim();
-        return SyncRepositoryIdentityHelper.buildWebDavRepoId(
-          webdavUrl,
-          rootPath: webdavRoot,
-          username: webdavUser,
-        );
       case SyncTransportKind.lan:
         final host = (meta['lanHost'] as String?)?.trim();
         final port = (meta['lanPort'] as num?)?.toInt();
@@ -520,10 +284,9 @@ extension CoupleSpaceStorePart07 on CoupleSpaceStore {
     final cleanSpaceId = spaceId.trim();
     String? repoId;
     if (transport is CoupleSyncRepositoryIdentityProvider) {
-      final provided =
-          (transport as CoupleSyncRepositoryIdentityProvider)
-              .activeRepositoryIdentity
-              ?.trim();
+      final provided = (transport as CoupleSyncRepositoryIdentityProvider)
+          .activeRepositoryIdentity
+          ?.trim();
       if (provided != null && provided.isNotEmpty) {
         repoId = provided;
       }
@@ -593,15 +356,15 @@ extension CoupleSpaceStorePart07 on CoupleSpaceStore {
       return await _syncNowCore(transport);
     } finally {
       // 若同步期间收到 DEVICE_REVOKED，返回前确保轻量独立撤权围栏与断连清凭据落完（不等大快照重试）。
-      if (isCurrentDeviceRevoked ||
-          _nativeRevocationMarkerInFlight != null ||
-          _revokedDetachInFlight != null) {
+      if (isCurrentDeviceRevoked || _nativeRevocationMarkerInFlight != null) {
         await _awaitPendingRevocationFastFence();
       }
     }
   }
 
-  Future<CoupleSyncRunSummary> _syncNowCore(CoupleSyncTransport transport) async {
+  Future<CoupleSyncRunSummary> _syncNowCore(
+    CoupleSyncTransport transport,
+  ) async {
     final spaceId = _space.spaceId;
     final sessionGen = _transportSessionGeneration;
     final cursorBucketKey = _resolveCursorBucketKey(transport, spaceId);
@@ -629,9 +392,6 @@ extension CoupleSpaceStorePart07 on CoupleSpaceStore {
     var appliedRemote = 0;
     var blockedSecurity = 0;
 
-    if (transport.kind == SyncTransportKind.webdav) {
-      _setSyncStatus(CoupleSyncStatus.webdavSyncing);
-    }
     final int initialOutboundTotal = _pendingOutboundOps.length;
     if (initialOutboundTotal > 0) {
       updateSyncTransferProgress(
@@ -702,8 +462,9 @@ extension CoupleSpaceStorePart07 on CoupleSpaceStore {
             pulledEnvelopeCount: pulledEnvelopes,
             appliedRemoteOpCount: appliedRemote,
             blockedSecurityOpCount: blockedSecurity,
-            skippedReason:
-                isPaired ? 'unverified_unbind_signal' : 'partner_unbound',
+            skippedReason: isPaired
+                ? 'unverified_unbind_signal'
+                : 'partner_unbound',
           );
         }
         if (!isPaired) {
@@ -720,17 +481,6 @@ extension CoupleSpaceStorePart07 on CoupleSpaceStore {
         final rawErr =
             pullRes.errorMessage ?? pullRes.errorCode ?? 'sync_pull_failed';
         pullErrorMessage = CoupleSpaceStore.formatTransportErrorMessage(rawErr);
-        if (transport.kind == SyncTransportKind.webdav) {
-          _recordWebDavFailure(
-            statusCode: transport is WebDavSyncTransport
-                ? (transport.lastStatusCode ??
-                      (transport.lastStatusCodeWasZero ? 0 : null))
-                : null,
-            errorCode: pullRes.errorCode,
-            errorMessage: pullRes.errorMessage ?? rawErr,
-          );
-          _notify();
-        }
         break;
       }
 
@@ -850,18 +600,9 @@ extension CoupleSpaceStorePart07 on CoupleSpaceStore {
               pullRes.partialErrorMessage ??
               pullRes.partialErrorCode ??
               'partial_pull_failure';
-          pullErrorMessage = CoupleSpaceStore.formatTransportErrorMessage(rawPartial);
-          if (transport.kind == SyncTransportKind.webdav) {
-            _recordWebDavFailure(
-              statusCode: transport is WebDavSyncTransport
-                  ? (transport.lastStatusCode ??
-                        (transport.lastStatusCodeWasZero ? 0 : null))
-                  : null,
-              errorCode: pullRes.partialErrorCode,
-              errorMessage: pullRes.partialErrorMessage ?? rawPartial,
-            );
-            _notify();
-          }
+          pullErrorMessage = CoupleSpaceStore.formatTransportErrorMessage(
+            rawPartial,
+          );
         }
         break;
       }
@@ -913,14 +654,8 @@ extension CoupleSpaceStorePart07 on CoupleSpaceStore {
       );
     }
 
-    if (transport.kind == SyncTransportKind.webdav) {
-      _clearWebDavFailure();
-    }
     if (isPaired) {
       _setSyncStatus(_deriveHealthyStatus());
-    }
-    if (transport.kind == SyncTransportKind.webdav) {
-      _notify();
     }
     updateSyncTransferProgress(
       syncing: false,
@@ -1115,18 +850,20 @@ extension CoupleSpaceStorePart07 on CoupleSpaceStore {
     final cleanThumbEpoch = thumbBlobEpoch < 0 ? 0 : thumbBlobEpoch;
     final cleanOrigEpoch = originalBlobEpoch < 0 ? 0 : originalBlobEpoch;
     final cleanTimeLabel = SyncPhotoRecord.normalizeTimeLabel(timeLabel);
-    final cleanReplacesThumb = replacesThumbBlobHashes
-        .map((h) => h.trim())
-        .where((h) => h.isNotEmpty)
-        .toSet()
-        .toList()
-      ..sort();
-    final cleanReplacesOrig = replacesOriginalBlobHashes
-        .map((h) => h.trim())
-        .where((h) => h.isNotEmpty)
-        .toSet()
-        .toList()
-      ..sort();
+    final cleanReplacesThumb =
+        replacesThumbBlobHashes
+            .map((h) => h.trim())
+            .where((h) => h.isNotEmpty)
+            .toSet()
+            .toList()
+          ..sort();
+    final cleanReplacesOrig =
+        replacesOriginalBlobHashes
+            .map((h) => h.trim())
+            .where((h) => h.isNotEmpty)
+            .toSet()
+            .toList()
+          ..sort();
 
     final now = _nowMsProvider();
     final op = _buildLocalOp(

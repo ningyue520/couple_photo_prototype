@@ -111,7 +111,6 @@ class HomeShellPage extends StatefulWidget {
   final VoidCallback? onConsumeLaunchIntent;
 
   /// 生产环境统一同步通道连接回调构造器：
-  /// 集中收敛撤权门控、LAN 复用、WebDAV 重授权令牌校验与失败自动 dispose，
   /// 供主壳页面与回归测试共用同一份生产接线逻辑。
   static ({
     Future<bool> Function(String host, int port)? onConnectLan,
@@ -121,10 +120,6 @@ class HomeShellPage extends StatefulWidget {
       List<String> candidateHosts,
     )?
     onConnectLanWithCandidates,
-    Future<bool> Function(SyncTransportConfig config)? onConnectWebDav,
-    Future<bool> Function(SyncTransportConfig config)? onConnectCloud,
-    CoupleSyncTransport Function()? webDavTransportFactory,
-    CoupleSyncTransport Function()? cloudTransportFactory,
   })
   buildCoupleSyncConnectionCallbacks({
     required CoupleSpaceStore store,
@@ -187,45 +182,6 @@ class HomeShellPage extends StatefulWidget {
               if (!ok &&
                   !reusedActive &&
                   !identical(store.activeTransport, transport)) {
-                unawaited(transport.dispose().catchError((Object _) {}));
-              }
-              return ok;
-            },
-      onConnectWebDav: factories?[SyncTransportKind.webdav] == null
-          ? null
-          : (config) async {
-              if (!store.isPaired || store.isOutboundSyncBlocked) {
-                return false;
-              }
-              final Object? rawToken =
-                  config.extra[CoupleSpaceStore.webDavReauthTokenExtraKey];
-              if (rawToken is int && !store.isWebDavReauthActive(rawToken)) {
-                return false;
-              }
-              final transport = factories![SyncTransportKind.webdav]!();
-              final ok = await store.connectTransport(
-                transport,
-                configOverride: config,
-              );
-              if (!ok && !identical(store.activeTransport, transport)) {
-                unawaited(transport.dispose().catchError((Object _) {}));
-              }
-              return ok;
-            },
-      webDavTransportFactory: factories?[SyncTransportKind.webdav],
-      cloudTransportFactory: factories?[SyncTransportKind.cloud],
-      onConnectCloud: factories?[SyncTransportKind.cloud] == null
-          ? null
-          : (config) async {
-              if (!store.canVerifyCloudAuthorization) {
-                return false;
-              }
-              final transport = factories![SyncTransportKind.cloud]!();
-              final ok = await store.connectTransport(
-                transport,
-                configOverride: config,
-              );
-              if (!ok && !identical(store.activeTransport, transport)) {
                 unawaited(transport.dispose().catchError((Object _) {}));
               }
               return ok;

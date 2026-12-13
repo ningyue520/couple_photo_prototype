@@ -8,12 +8,10 @@ import '../../models/couple_space_model.dart';
 import '../../models/text_highlight_span.dart';
 import '../../utils/sync_worker_isolate.dart';
 import '../diagnostic_log_service.dart';
-import 'cloud_sync_transport.dart';
 import 'couple_sync_merge_engine.dart';
 import 'couple_sync_protocol.dart';
 import 'lan_realtime_transport.dart';
 import 'sync_transfer_queue_models.dart';
-import 'webdav_sync_transport.dart';
 
 export 'couple_sync_merge_engine.dart'
     show
@@ -23,7 +21,6 @@ export 'couple_sync_merge_engine.dart'
         CoupleSyncMergeEnginePart04,
         CoupleSyncMergeEnginePart05,
         CoupleSyncMergeEnginePart06;
-export 'webdav_sync_transport.dart' show WebDavFailureCategory;
 
 part 'space_store/couple_space_store_models_part.dart';
 part 'space_store/couple_space_store_part_01.dart';
@@ -55,17 +52,11 @@ class CoupleSpaceStore extends ChangeNotifier {
     DeviceFormFactor initialFormFactor = DeviceFormFactor.phone,
     MethodChannel? syncChannel,
     CoupleSyncMergeEngine? mergeEngine,
-    CloudSessionCredentialStore? cloudCredentialStore,
     int Function()? nowMsProvider,
     bool? allowPureMemoryCryptoFallback,
     this.enableDiskPersistence = false,
   }) : _syncChannel = syncChannel ?? defaultSyncChannel,
        _mergeEngine = mergeEngine ?? CoupleSyncMergeEngine(),
-       _cloudCredentialStore =
-           cloudCredentialStore ??
-           NativeCloudSessionCredentialStore(
-             channel: syncChannel ?? defaultSyncChannel,
-           ),
        _nowMsProvider = nowMsProvider ?? _systemNowMs,
        allowPureMemoryCryptoFallback =
            allowPureMemoryCryptoFallback ?? !kReleaseMode {
@@ -128,7 +119,6 @@ class CoupleSpaceStore extends ChangeNotifier {
 
   final MethodChannel _syncChannel;
   final CoupleSyncMergeEngine _mergeEngine;
-  final CloudSessionCredentialStore _cloudCredentialStore;
   final int Function() _nowMsProvider;
   final bool allowPureMemoryCryptoFallback;
   final bool enableDiskPersistence;
@@ -175,32 +165,16 @@ class CoupleSpaceStore extends ChangeNotifier {
   @visibleForTesting
   Duration? debugRevocationPersistRetryDelayOverride;
 
-  /// P1-3：WebDAV 重授权事务单调代次令牌 extra 键（透传于页面、生产 `onConnectWebDav` 与 Store 之间）。
-  static const String webDavReauthTokenExtraKey = '__webdavReauthToken';
-
-  int? _lastWebDavStatusCode;
-  bool _lastWebDavStatusCodeWasZero = false;
-  String? _lastWebDavErrorCode;
-  String? _lastWebDavErrorMessage;
-  bool _lastWebDavSyncFailed = false;
-  int _webDavReauthSeq = 0;
-  int? _activeWebDavReauthToken;
-  int? _activeWebDavCommitGeneration;
-  final Map<int, int> _webDavCommitGenerationsByToken = <int, int>{};
-  WebDavReauthPhase _webDavReauthPhase = WebDavReauthPhase.idle;
 
   /// P0-1 / P1-1：当前空间的本机已吊销持久化标记与冷启授权未确认 fail-closed 门控。
   String _revokedDeviceSpaceId = '';
   String? _revokedDeviceReason;
   final Set<String> _revokedDeviceSpaceIds = <String>{};
-  String _cloudSessionEstablishedSpaceId = '';
-  String _unverifiedCloudAuthSpaceId = '';
+  String _unverifiedAuthSpaceId = '';
   bool _revokedPersistenceDirty = false;
   int _revokedPersistenceGeneration = 0;
   int _nativeRevocationMarkerPersistedGen = 0;
   Future<bool>? _nativeRevocationMarkerInFlight;
-  Future<void>? _revokedDetachInFlight;
-  CloudSyncTransport? _revokedCloudTransport;
   Timer? _revocationPersistRetryTimer;
   int _revocationPersistRetryAttempts = 0;
   Future<bool>? _flushInFlight;
@@ -217,8 +191,6 @@ class CoupleSpaceStore extends ChangeNotifier {
     milliseconds: 8000,
   );
 
-  /// P1-2：当前是否处于 Cloud 首选配置下的临时局域网回退模式（保留持久化 `space.transportKind == cloud`）。
-  bool _isTemporaryLanFallback = false;
 
   String? _attentionReason;
   bool _nativeChannelAvailable = false;
@@ -239,9 +211,7 @@ class CoupleSpaceStore extends ChangeNotifier {
   static const int _maxDeviceAuthTtlMs = 15 * 60 * 1000;
   static const int _maxFutureClockSkewMs = 2 * 60 * 1000;
   static const int _maxOutboundBatchOps = 80;
-  static const int _maxOutboundBatchBytesCloud = 256 * 1024;
   static const int _maxOutboundBatchBytesLocal = 1024 * 1024;
-  static const int _maxSingleOpBytesCloud = 384 * 1024;
   static const int _maxSingleOpBytesLocal = 2 * 1024 * 1024;
   static const int _maxDeadLetterOps = 64;
   static const int _pinRateWindowMs = 10 * 1000;
@@ -366,9 +336,7 @@ class CoupleSpaceStore extends ChangeNotifier {
   StreamSubscription<LanAuthDiagnosticEvent>? _authDiagnosticSub;
   StreamSubscription<LanPeerConnectionEvent>? _lanPeerConnSub;
   StreamSubscription<LanNetworkChangedEvent>? _lanNetworkChangedSub;
-  StreamSubscription<CloudConnectionDiagnostics>? _cloudDiagnosticsSub;
   int _lanNetworkRevision = 0;
-  CloudConnectionDiagnostics? _lastCloudDiagnostics;
   String? _lastTransportDiagnosticError;
   int _pendingPairingGeneration = 0;
   bool _hasLocalPartnerAlias = false;
@@ -937,10 +905,6 @@ class CoupleSpaceStore extends ChangeNotifier {
   @override
   void dispose() {
     _disposed = true;
-    _activeWebDavReauthToken = null;
-    _activeWebDavCommitGeneration = null;
-    _webDavCommitGenerationsByToken.clear();
-    _webDavReauthPhase = WebDavReauthPhase.idle;
     _lifecycleGeneration += 1;
     _desiredForeground = false;
     _transportSessionGeneration += 1;
@@ -958,7 +922,6 @@ class CoupleSpaceStore extends ChangeNotifier {
     final authDiagnosticSub = _authDiagnosticSub;
     final lanPeerConnSub = _lanPeerConnSub;
     final lanNetworkChangedSub = _lanNetworkChangedSub;
-    final cloudDiagSub = _cloudDiagnosticsSub;
     _envelopeSub = null;
     _coViewSub = null;
     _authCoViewSub = null;
@@ -970,7 +933,6 @@ class CoupleSpaceStore extends ChangeNotifier {
     _authDiagnosticSub = null;
     _lanPeerConnSub = null;
     _lanNetworkChangedSub = null;
-    _cloudDiagnosticsSub = null;
     unawaited(envSub?.cancel().catchError((Object _) {}) ?? Future<void>.value());
     unawaited(
       coViewSub?.cancel().catchError((Object _) {}) ?? Future<void>.value(),
@@ -1007,13 +969,9 @@ class CoupleSpaceStore extends ChangeNotifier {
       lanNetworkChangedSub?.cancel().catchError((Object _) {}) ??
           Future<void>.value(),
     );
-    unawaited(
-      cloudDiagSub?.cancel().catchError((Object _) {}) ?? Future<void>.value(),
-    );
     final activeTransport = _transport;
     _transport = null;
     _activeTransportConfig = null;
-    _lastCloudDiagnostics = null;
     if (activeTransport is LanRealtimeTransport) {
       if (activeTransport.onPeerSyncHelloReceived == _handleLanPeerSyncHello) {
         activeTransport.onPeerSyncHelloReceived = null;
@@ -1162,17 +1120,12 @@ class CoupleSpaceStore extends ChangeNotifier {
 
   /// 已配对但通道尚未挂接或局域网暂未连上伴侣时，主动触发一次局域网自动重连或重扫探测。
   /// 单人未配对态与已吊销设备严格拒绝启动局域网监听并返回 `false`。
-  /// 当 Cloud 处于未认证、会话过期或云服务不可达态时，允许安全切起绑定当前 `spaceId` 的临时局域网监听并保留原 Cloud 首选项与元数据。
   Future<bool> ensureLanListeningOrRescan() async {
     if (!isPaired || _disposed || isOutboundSyncBlocked) return false;
-    if (cloudReadinessState == CloudReadinessState.spaceUnbound) return false;
     final t = _transport;
     if (t == null) {
       if (_space.transportKind == SyncTransportKind.none ||
-          _space.transportKind == SyncTransportKind.lan ||
-          _space.transportKind == SyncTransportKind.webdav ||
-          (_space.transportKind == SyncTransportKind.cloud &&
-              canFallbackToLanFromCloud)) {
+_space.transportKind == SyncTransportKind.lan) {
         final savedHost = (_savedTransportMeta['lanHost'] as String?)?.trim();
         final savedPort = (_savedTransportMeta['lanPort'] as num?)?.toInt();
         final savedCandidates = CoupleSpaceStore._extractSavedLanCandidateHosts(
@@ -1182,35 +1135,9 @@ class CoupleSpaceStore extends ChangeNotifier {
           peerHost: savedHost,
           peerPort: savedPort,
           candidateHosts: savedCandidates,
-          isTemporaryFallback:
-              _space.transportKind == SyncTransportKind.cloud,
         );
       }
       return false;
-    }
-    if (t is WebDavSyncTransport) {
-      return autoConnectLanAfterPairing(
-        peerHost: (_savedTransportMeta['lanHost'] as String?)?.trim(),
-        peerPort: (_savedTransportMeta['lanPort'] as num?)?.toInt(),
-        candidateHosts: CoupleSpaceStore._extractSavedLanCandidateHosts(_savedTransportMeta),
-        isTemporaryFallback: false,
-      );
-    }
-    if (t is CloudSyncTransport) {
-      if (canFallbackToLanFromCloud) {
-        final savedHost = (_savedTransportMeta['lanHost'] as String?)?.trim();
-        final savedPort = (_savedTransportMeta['lanPort'] as num?)?.toInt();
-        final savedCandidates = CoupleSpaceStore._extractSavedLanCandidateHosts(
-          _savedTransportMeta,
-        );
-        return autoConnectLanAfterPairing(
-          peerHost: savedHost,
-          peerPort: savedPort,
-          candidateHosts: savedCandidates,
-          isTemporaryFallback: true,
-        );
-      }
-      return t.isAuthenticated && t.connectionState.isReadyForTransfer;
     }
     if (t is LanRealtimeTransport && !t.hasConnectedPeer) {
       final spaceId = _space.spaceId;
@@ -1230,9 +1157,6 @@ class CoupleSpaceStore extends ChangeNotifier {
         peerPort: (_savedTransportMeta['lanPort'] as num?)?.toInt(),
         candidateHosts: CoupleSpaceStore._extractSavedLanCandidateHosts(_savedTransportMeta),
         existingTransport: t,
-        isTemporaryFallback: _isTemporaryLanFallback
-            ? true
-            : (_space.transportKind == SyncTransportKind.cloud ? true : null),
       );
     }
     return t.connectionState.isReadyForTransfer;

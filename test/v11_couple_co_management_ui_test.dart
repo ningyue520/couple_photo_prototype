@@ -11,7 +11,6 @@ import 'package:couple_photo_prototype/services/album_library_store.dart';
 import 'package:couple_photo_prototype/services/rituals_store.dart';
 import 'package:couple_photo_prototype/services/sync/couple_space_store.dart';
 import 'package:couple_photo_prototype/services/sync/couple_sync_protocol.dart';
-import 'package:couple_photo_prototype/services/sync/webdav_sync_transport.dart';
 import 'package:couple_photo_prototype/services/vault_store.dart';
 import 'package:couple_photo_prototype/theme/app_theme.dart';
 import 'package:couple_photo_prototype/theme/gallery_theme_pack.dart';
@@ -486,7 +485,7 @@ void main() {
   });
 
   group('2. CoupleSyncCenterPage · 极简本机保存 / 同步习惯 / 底层安全不降级', () {
-    testWidgets('手机 390×844 本机保存轻说明、同步习惯切换、移除旧高级板块与底层 WebDAV HTTPS / 检查点校验', (
+    testWidgets('手机 390×844 本机保存轻说明、同步习惯切换、移除旧高级板块与底层 检查点校验', (
       tester,
     ) async {
       final store = CoupleSpaceStore();
@@ -523,17 +522,6 @@ void main() {
       expect(find.byKey(const Key('traffic_audit_table_card')), findsNothing);
       expect(find.byKey(const Key('checkpoint_consistency_card')), findsNothing);
 
-      // 底层安全能力 100% 保留：WebDAV 明文 HTTP 硬拦截、合法 HTTPS 放行、检查点压缩与一致性摘要
-      expect(
-        WebDavPathSpec.validateHttpsEndpoint('http://dav.example.com/dav/'),
-        isNull,
-      );
-      expect(
-        WebDavPathSpec.validateHttpsEndpoint(
-          WebDavPathSpec.presets.first.defaultEndpointUrl,
-        ),
-        isNotNull,
-      );
       expect(store.trafficAudit.totalBytes, 0);
       final checkpoint = store.compactCheckpoint(force: true);
       expect(checkpoint, isNotNull);

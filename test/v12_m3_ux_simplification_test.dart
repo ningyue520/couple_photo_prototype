@@ -396,7 +396,7 @@ void main() {
       );
       snap['space'] =
           Map<String, dynamic>.from(snap['space'] as Map<String, dynamic>)
-            ..['transportKind'] = SyncTransportKind.webdav.name;
+            ..['transportKind'] = 'webdav';
       snap['transportMeta'] = <String, dynamic>{
         'webdavUrl': 'https://demo.invalid/dav/',
         'webdavBaseUrl': 'https://demo.invalid/dav/',

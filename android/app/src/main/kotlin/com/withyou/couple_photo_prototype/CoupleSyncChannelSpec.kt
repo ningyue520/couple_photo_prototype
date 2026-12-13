@@ -93,45 +93,6 @@ object CoupleSyncChannelSpec {
         return SAFE_SPACE_ID_REGEX.matches(trimmed)
     }
 
-    /**
-     * 规范化云端会话 `baseUrl`：去除首尾空白与尾随斜杠，scheme 与 host 小写化，并移除默认端口（https:443 / http:80），
-     * 用于会话存取与匹配比对。
-     */
-    fun normalizeCloudSessionBaseUrl(rawBaseUrl: String?): String {
-        val trimmed = rawBaseUrl?.trim().orEmpty()
-        if (trimmed.isEmpty()) return ""
-        val parsed = runCatching { URI(trimmed) }.getOrNull()
-        val scheme = parsed?.scheme?.lowercase(Locale.US)
-        val host = parsed?.host?.lowercase(Locale.US)
-        if (!scheme.isNullOrEmpty() && !host.isNullOrEmpty()) {
-            val normalizedHost = if (host.contains(':') && !host.startsWith('[')) "[$host]" else host
-            val port = parsed.port
-            val portPart = when {
-                port <= 0 -> ""
-                scheme == "https" && port == 443 -> ""
-                scheme == "http" && port == 80 -> ""
-                else -> ":$port"
-            }
-            val pathPart = (parsed.rawPath ?: "").trimEnd('/')
-            val queryPart = parsed.rawQuery?.takeIf { it.isNotEmpty() }?.let { "?$it" }.orEmpty()
-            return "$scheme://$normalizedHost$portPart$pathPart$queryPart"
-        }
-        val stripped = trimmed.trimEnd('/')
-        val schemeIdx = stripped.indexOf("://")
-        if (schemeIdx > 0) {
-            val rawScheme = stripped.substring(0, schemeIdx).lowercase(Locale.US)
-            val rest = stripped.substring(schemeIdx + 3)
-            val slashIdx = rest.indexOf('/')
-            return if (slashIdx >= 0) {
-                val authority = rest.substring(0, slashIdx).lowercase(Locale.US)
-                val path = rest.substring(slashIdx).trimEnd('/')
-                "$rawScheme://$authority$path"
-            } else {
-                "$rawScheme://${rest.lowercase(Locale.US)}"
-            }
-        }
-        return stripped
-    }
 
     /** 校验并归一化同步媒体 Blob 层级白名单：双向兼容 Dart `SyncBlobTier`（`thumbnail`/`voice_note`）与原生短名（`thumb`/`voice`）。 */
     fun normalizeSyncBlobTierOrNull(rawTier: String?): String? {
@@ -172,30 +133,6 @@ object CoupleSyncChannelSpec {
         return ThumbPyramidSpec.normalizeSha256OrNull(trimmed) ?: lower
     }
 
-    /**
-     * 解析 WebDAV OpLog 拉取的目标成员目录清单（纯函数，支持同账号手机+平板多设备互相同步）：
-     * - 当 `includeSelfMember == true`（默认）且 `selfMemberId`/`memberId` 非空且不同于 `partnerMemberId` 时，
-     *   同时返回 `partnerMemberId` 与 `selfMemberId`，避免同账号第二台设备漏拉自己发出的 OpLog；
-     * - 当 `includeSelfMember == false` 且存在 `partnerMemberId` 时，仅返回 `partnerMemberId`。
-     */
-    fun resolveWebDavOpListTargetMembers(
-        memberId: String?,
-        selfMemberId: String?,
-        partnerMemberId: String?,
-        includeSelfMember: Boolean = true,
-    ): List<String> {
-        val resolvedPartner = partnerMemberId?.trim()?.takeIf { it.isNotEmpty() }
-        val resolvedSelf = selfMemberId?.trim()?.takeIf { it.isNotEmpty() }
-            ?: memberId?.trim()?.takeIf { it.isNotEmpty() }
-        val targets = linkedSetOf<String>()
-        if (resolvedPartner != null) {
-            targets.add(resolvedPartner)
-        }
-        if (resolvedSelf != null && (includeSelfMember || targets.isEmpty())) {
-            targets.add(resolvedSelf)
-        }
-        return targets.toList()
-    }
 
     /** 根据层级、扩展名与文件头魔数推断同步媒体字节的 MIME 类型。 */
     fun inferSyncMediaMimeType(tier: String, fileName: String, headerBytes: ByteArray): String {
@@ -563,52 +500,6 @@ object CoupleSyncChannelSpec {
         return candidateCanonical
     }
 
-    /**
-     * 解析 WebDAV 密文块相对路径：
-     * - 分层路径：`blobs/thumb/<sha>.enc`、`blobs/original/<sha>.enc`、`blobs/voice/<sha>.enc`
-     * - 兼容旧路径：`blobs/<sha>.enc`
-     */
-    fun parseWebDavBlobRelativePath(relPath: String): Pair<String, String?>? {
-        val clean = relPath.trim()
-        if (clean.isEmpty() || !clean.startsWith("${WebDavSyncSpec.BLOBS_DIR}/")) return null
-        if (clean.contains("..") || clean.contains('\\') || WebDavSyncSpec.containsForbiddenVaultKeyword(clean)) {
-            throw SecurityException("Blocked unsafe WebDAV blob relativePath")
-        }
-        val parts = clean.split('/')
-        if (parts.size == 2 && parts[0] == WebDavSyncSpec.BLOBS_DIR && parts[1].endsWith(WebDavSyncSpec.ENC_EXTENSION)) {
-            val sha = parts[1].removeSuffix(WebDavSyncSpec.ENC_EXTENSION).lowercase(Locale.US)
-            if (WebDavSyncSpec.isValidSha256Hex(sha)) return sha to null
-        }
-        if (parts.size == 3 &&
-            parts[0] == WebDavSyncSpec.BLOBS_DIR &&
-            parts[1] in setOf("thumb", "original", "voice") &&
-            parts[2].endsWith(WebDavSyncSpec.ENC_EXTENSION)
-        ) {
-            val sha = parts[2].removeSuffix(WebDavSyncSpec.ENC_EXTENSION).lowercase(Locale.US)
-            if (WebDavSyncSpec.isValidSha256Hex(sha)) return sha to parts[1]
-        }
-        return null
-    }
-
-    /**
-     * 将逻辑 `sha256 + tier` 映射为 WebDAV 远端互不覆盖的 64-hex 槽位键：
-     * - `thumb` / `thumbnail` -> `sha256Hex("withyou:v11.5:webdav:thumb:$sha")`
-     * - `voice` / `voice_note` -> `sha256Hex("withyou:v11.5:webdav:voice:$sha")`
-     * - `original` / 未指定 -> `$sha`
-     */
-    fun resolveWebDavBlobStorageSlotSha(rawShaOrKey: String, rawTier: String?): String {
-        val canonicalSha = CoupleCryptoEngine.deriveLogicalBlobSha256(rawShaOrKey)
-        val normalizedTier = rawTier?.trim()?.lowercase(Locale.US).orEmpty()
-        return when (normalizedTier) {
-            "thumb", "thumbnail" -> CoupleCryptoEngine.sha256Hex(
-                "withyou:v11.5:webdav:thumb:$canonicalSha".toByteArray(StandardCharsets.UTF_8),
-            )
-            "voice", "voice_note" -> CoupleCryptoEngine.sha256Hex(
-                "withyou:v11.5:webdav:voice:$canonicalSha".toByteArray(StandardCharsets.UTF_8),
-            )
-            else -> canonicalSha
-        }
-    }
 
     /**
      * 纯逻辑校验并解密高阶 `SyncEnvelopeV1`（供运行时与 JVM 红队单测共享）：

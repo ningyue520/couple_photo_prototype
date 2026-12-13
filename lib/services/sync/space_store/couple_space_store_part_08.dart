@@ -1,7 +1,6 @@
 part of '../couple_space_store.dart';
 
 extension CoupleSpaceStorePart08 on CoupleSpaceStore {
-
   /// 更新照片单个文本字段（字段级 LWW，自动保留 1 步可撤回前值）。
   Future<MergeApplyResult> updatePhotoField({
     required String photoId,
@@ -59,13 +58,14 @@ extension CoupleSpaceStorePart08 on CoupleSpaceStore {
     final canonical = _mergeEngine.resolveCanonicalPhotoId(photoId);
     final photo = _mergeEngine.photos[canonical];
     final nextKey =
-        (explicitOrderKey != null && FractionalIndex.isValidKey(explicitOrderKey))
-            ? explicitOrderKey
-            : FractionalIndex.between(
-                beforeOrderKey,
-                afterOrderKey,
-                jitterSeed: '$_myDeviceId:$canonical:${_localSeq + 1}',
-              );
+        (explicitOrderKey != null &&
+            FractionalIndex.isValidKey(explicitOrderKey))
+        ? explicitOrderKey
+        : FractionalIndex.between(
+            beforeOrderKey,
+            afterOrderKey,
+            jitterSeed: '$_myDeviceId:$canonical:${_localSeq + 1}',
+          );
 
     final op = _buildLocalOp(
       type: SyncOpType.photoReorder,
@@ -215,13 +215,15 @@ extension CoupleSpaceStorePart08 on CoupleSpaceStore {
     if (widgetDelivery &&
         (!isPaired ||
             resolvedCtx.layer != SpaceIsolationLayer.shared ||
-            !isPhotoDeliverableToPartner(photoId: canonical, albumId: albumId))) {
+            !isPhotoDeliverableToPartner(
+              photoId: canonical,
+              albumId: albumId,
+            ))) {
       throw StateError('Photo is not available for widget delivery');
     }
-    final resolvedEntryId =
-        (entryId != null && entryId.trim().isNotEmpty)
-            ? entryId.trim()
-            : 'dia_${_myDeviceId}_${now}_${++_localSeq}';
+    final resolvedEntryId = (entryId != null && entryId.trim().isNotEmpty)
+        ? entryId.trim()
+        : 'dia_${_myDeviceId}_${now}_${++_localSeq}';
 
     final op = _buildLocalOp(
       type: SyncOpType.diaryAppend,
@@ -322,9 +324,7 @@ extension CoupleSpaceStorePart08 on CoupleSpaceStore {
       payload: <String, Object?>{
         'albumId': resolvedCtx.albumId,
         'photoId': canonicalPhotoId,
-        'highlights': normalized
-            .map((s) => s.toJson())
-            .toList(growable: false),
+        'highlights': normalized.map((s) => s.toJson()).toList(growable: false),
         if (baseHlc != null) 'baseHlc': baseHlc.serialize(),
         'updatedAtMs': now,
       },
@@ -371,7 +371,9 @@ extension CoupleSpaceStorePart08 on CoupleSpaceStore {
       canonical,
       () => <int>[],
     );
-    rateBucket.removeWhere((ts) => ts > now || now - ts >= CoupleSpaceStore._pinRateWindowMs);
+    rateBucket.removeWhere(
+      (ts) => ts > now || now - ts >= CoupleSpaceStore._pinRateWindowMs,
+    );
     if (rateBucket.length >= CoupleSpaceStore._pinRateMaxPerPhoto) {
       return MergeApplyResult(
         opId: '',
@@ -609,9 +611,7 @@ extension CoupleSpaceStorePart08 on CoupleSpaceStore {
     final res = await _commitLocalOp(op);
     if (res.didMutateState) {
       _lastRemoteCapsuleDeliveredLive =
-          isPaired &&
-          hasLiveConnectedPeer &&
-          !isOpPendingOutbound(op.opId);
+          isPaired && hasLiveConnectedPeer && !isOpPendingOutbound(op.opId);
       _recordActivity(
         kind: CoupleActivityKind.capsuleDelivered,
         actorMemberId: _myMemberId,
@@ -659,7 +659,8 @@ extension CoupleSpaceStorePart08 on CoupleSpaceStore {
     }
 
     final now = _nowMsProvider();
-    final liveRipples = _coViewState?.liveRipplesAt(now) ?? const <CoViewRipple>[];
+    final liveRipples =
+        _coViewState?.liveRipplesAt(now) ?? const <CoViewRipple>[];
     final liveDanmaku = _mergeLiveDanmaku(
       existing: _coViewState?.activeDanmaku ?? const <CoViewDanmaku>[],
       incoming: const <CoViewDanmaku>[],
@@ -708,7 +709,9 @@ extension CoupleSpaceStorePart08 on CoupleSpaceStore {
       _myDeviceId,
     };
     final ackState = remoteState.copyWith(
-      updatedAtMs: now > remoteState.updatedAtMs ? now : remoteState.updatedAtMs,
+      updatedAtMs: now > remoteState.updatedAtMs
+          ? now
+          : remoteState.updatedAtMs,
       isFollowing: true,
       participantDeviceIds: participants,
       signalSenderDeviceId: _myDeviceId,
@@ -814,7 +817,8 @@ extension CoupleSpaceStorePart08 on CoupleSpaceStore {
     _recentLocalDanmakuTimestamps.removeWhere(
       (ts) => ts > now || now - ts >= CoupleSpaceStore._danmakuRateWindowMs,
     );
-    if (_recentLocalDanmakuTimestamps.length >= CoupleSpaceStore._danmakuRateWindowMax) {
+    if (_recentLocalDanmakuTimestamps.length >=
+        CoupleSpaceStore._danmakuRateWindowMax) {
       return false;
     }
 
@@ -987,9 +991,6 @@ extension CoupleSpaceStorePart08 on CoupleSpaceStore {
 
   bool _canSendRealtimeCoViewSignal(CoupleSyncTransport? transport) {
     if (!isPaired || isOutboundSyncBlocked || transport == null) return false;
-    if (transport is CloudSyncTransport) {
-      return transport.isAuthenticated && transport.isRealtimeWebSocketLive;
-    }
     return true;
   }
 

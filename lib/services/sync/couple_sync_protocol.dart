@@ -710,7 +710,6 @@ class SyncOp {
   }
 }
 
-/// E2EE 加密同步信封（V1）：中继服务器、局域网嗅探或 WebDAV 网盘全程只能看到本密文外壳。
 @immutable
 class SyncEnvelopeV1 {
   const SyncEnvelopeV1({
@@ -1388,8 +1387,7 @@ abstract final class SyncCryptoHelper {
     );
   }
 
-  /// 计算云端解绑 410 / WS `space_unbound` 的端到端解绑证明（64 位小写 hex）。
-  static String computeCloudUnbindProof({
+  static String computeUnbindProof({
     required String spaceKeyMaterial,
     required String spaceId,
     required String unboundByMemberId,
@@ -1402,8 +1400,7 @@ abstract final class SyncCryptoHelper {
     return bytesToHex(hmacSha256Bytes(keyBytes, utf8.encode(canonical)));
   }
 
-  /// 常时校验云端解绑证明（拒绝空串或伪造证明）。
-  static bool verifyCloudUnbindProof({
+  static bool verifyUnbindProof({
     required String spaceKeyMaterial,
     required String spaceId,
     required String unboundByMemberId,
@@ -1414,7 +1411,7 @@ abstract final class SyncCryptoHelper {
     if (cleanProof.length != 64 || spaceKeyMaterial.trim().isEmpty) {
       return false;
     }
-    final expected = computeCloudUnbindProof(
+    final expected = computeUnbindProof(
       spaceKeyMaterial: spaceKeyMaterial,
       spaceId: spaceId,
       unboundByMemberId: unboundByMemberId,
@@ -2084,7 +2081,6 @@ enum SyncBlobTier {
   const SyncBlobTier(this.storageValue);
   final String storageValue;
 
-  /// 与 Android 原生通道及云端接口对齐的短线协议层级标识（`'thumb'` / `'original'` / `'voice'`）。
   String get nativeWireTier => switch (this) {
     SyncBlobTier.thumbnail => 'thumb',
     SyncBlobTier.original => 'original',
@@ -2108,7 +2104,6 @@ enum SyncBlobTier {
   }
 }
 
-/// 统一传输连接配置载体（供 LAN / WebDAV / Cloud / Mock 共用）。
 @immutable
 class SyncTransportConfig {
   const SyncTransportConfig({
@@ -2120,10 +2115,6 @@ class SyncTransportConfig {
     this.lanHost,
     this.lanPort,
     this.lanCandidateHosts = const <String>[],
-    this.webdavBaseUrl,
-    this.webdavUsername,
-    this.webdavRootPath = '/withyou_sync',
-    this.cloudBaseUrl,
     this.sessionToken,
     this.bandwidthPolicy = SyncBandwidthPolicy.fastSaver,
     this.onWifi = true,
@@ -2138,10 +2129,6 @@ class SyncTransportConfig {
   final String? lanHost;
   final int? lanPort;
   final List<String> lanCandidateHosts;
-  final String? webdavBaseUrl;
-  final String? webdavUsername;
-  final String webdavRootPath;
-  final String? cloudBaseUrl;
   final String? sessionToken;
   final SyncBandwidthPolicy bandwidthPolicy;
   final bool onWifi;
@@ -2199,10 +2186,6 @@ class SyncTransportConfig {
     String? lanHost,
     int? lanPort,
     List<String>? lanCandidateHosts,
-    String? webdavBaseUrl,
-    String? webdavUsername,
-    String? webdavRootPath,
-    String? cloudBaseUrl,
     String? sessionToken,
     SyncBandwidthPolicy? bandwidthPolicy,
     bool? onWifi,
@@ -2217,10 +2200,6 @@ class SyncTransportConfig {
       lanHost: lanHost ?? this.lanHost,
       lanPort: lanPort ?? this.lanPort,
       lanCandidateHosts: lanCandidateHosts ?? this.lanCandidateHosts,
-      webdavBaseUrl: webdavBaseUrl ?? this.webdavBaseUrl,
-      webdavUsername: webdavUsername ?? this.webdavUsername,
-      webdavRootPath: webdavRootPath ?? this.webdavRootPath,
-      cloudBaseUrl: cloudBaseUrl ?? this.cloudBaseUrl,
       sessionToken: sessionToken ?? this.sessionToken,
       bandwidthPolicy: bandwidthPolicy ?? this.bandwidthPolicy,
       onWifi: onWifi ?? this.onWifi,
@@ -2262,7 +2241,6 @@ class SyncPushResult {
   }
 }
 
-/// 单条远端拉取源项描述（用于两阶段拉取确认与按组有序游标提交，如 WebDAV 相对路径对象）。
 @immutable
 class SyncPulledSourceItem {
   const SyncPulledSourceItem({
@@ -2442,7 +2420,6 @@ class SyncTransportTrafficEvent {
   );
 }
 
-/// 局域网发现或云端在线伴侣设备状态。
 @immutable
 class SyncPeerPresence {
   const SyncPeerPresence({
@@ -2485,8 +2462,6 @@ class SyncPeerPresence {
 ///
 /// 由以下具体实现复用同一上层 CRDT / E2EE 引擎：
 /// - `LanRealtimeTransport`（¥0 同城局域网 mDNS + WebSocket 毫秒直连）
-/// - `WebDavSyncTransport`（¥0 异地无服务器加密 WebDAV）
-/// - `CloudSyncTransport`（商业 Cloudflare Workers + Durable Objects + R2 适配器）
 /// - `MockDualDeviceTransport`（全内存双机并发加密同步压测沙箱）
 ///
 /// 安全红线：实现方必须仅传输加密密文（[SyncEnvelopeV1] 与密文 Blob），
@@ -2531,7 +2506,6 @@ abstract class CoupleSyncTransport {
   Future<void> dispose();
 }
 
-/// 支持实时/离线解绑墓碑信号（云端 WS 广播、LAN/Cloud `410 SPACE_UNBOUND` 或 WebDAV 墓碑）的下行传输扩展契约。
 ///
 /// - 实现方可通过 `implements CoupleSyncTransport, CoupleSyncUnbindSignaling` 暴露真实流；
 /// - 未实现本扩展的旧传输适配器可通过 [CoupleSyncTransportUnbindExt.remoteUnbindSignals]
@@ -2563,7 +2537,6 @@ abstract class CoupleSyncAuthenticatedCoViewSignaling {
   Stream<AuthenticatedCoViewSignal> get authenticatedInboundCoViewSignals;
 }
 
-/// 支持主动上行通知后端（Cloud `POST /v1/spaces/{spaceId}/unbind`、LAN 墓碑或沙箱）
 /// 持久化 `410 SPACE_UNBOUND` 墓碑与触发服务端 WS 实时解绑广播的扩展契约。
 abstract class CoupleSyncUnbindPublisher {
   Future<bool> notifySpaceUnbound({
@@ -2586,7 +2559,6 @@ abstract class CoupleSyncDeviceRevocationPublisher {
   });
 }
 
-/// 支持两阶段拉取确认与按组有序前缀游标推进的可选扩展接口（如 WebDAV 异步对象存储）。
 abstract interface class CoupleSyncPullAckTransport {
   String? acknowledgePullBatch({
     String? baseCursor,
@@ -2603,7 +2575,6 @@ abstract interface class CoupleSyncRepositoryIdentityProvider {
 
 /// 跨传输通道/跨后端/跨账号游标桶标识规范化纯静态工具。
 abstract final class SyncRepositoryIdentityHelper {
-  static const String defaultWebDavRoot = 'withyou_sync';
 
   /// 规范化端点 URL：仅允许 `https://` 或测试 `http://`，小写 scheme/host、
   /// 剥离默认端口（`:443` / `:80`）并去掉多余尾部 `/`；非法地址返回 `null`。
@@ -2644,58 +2615,6 @@ abstract final class SyncRepositoryIdentityHelper {
     ).toString();
   }
 
-  /// 生成 Cloud 同步仓库唯一标识：`cloud|url=<normalized>`。
-  static String? buildCloudRepoId(String? baseUrl) {
-    final normalized = normalizeEndpointUrl(baseUrl);
-    if (normalized == null) return null;
-    return 'cloud|url=$normalized';
-  }
-
-  /// 生成 WebDAV 同步仓库唯一标识：`webdav|url=<normalized>|root=/<sanitizedRoot>[|u=<sha256_12>]`。
-  ///
-  /// - `rootPath` 清洗首尾斜杠与冗余空段，为空时默认 `'withyou_sync'`；含越界路径段时返回 `null`；
-  /// - 仅在传入非空 `username` 时规范化小写并拼接短 SHA-256 前 12 位，无 `username` 时不拼确保冷启一致。
-  static String? buildWebDavRepoId(
-    String? baseUrl, {
-    String? rootPath,
-    String? username,
-  }) {
-    final normalized = normalizeEndpointUrl(baseUrl);
-    if (normalized == null) return null;
-
-    final sanitizedRoot = _sanitizeWebDavRootPath(rootPath);
-    if (sanitizedRoot == null) return null;
-
-    final cleanUser = username?.trim().toLowerCase() ?? '';
-    final userSuffix = cleanUser.isEmpty
-        ? ''
-        : '|u=${SyncCryptoHelper.sha256Hex(cleanUser).substring(0, 12)}';
-    return 'webdav|url=$normalized|root=/$sanitizedRoot$userSuffix';
-  }
-
-  static String? _sanitizeWebDavRootPath(String? rawRoot) {
-    if (rawRoot == null) return defaultWebDavRoot;
-    final trimmed = rawRoot.trim();
-    if (trimmed.isEmpty) return defaultWebDavRoot;
-    if (trimmed.contains('\\') ||
-        trimmed.contains('?') ||
-        trimmed.contains('#')) {
-      return null;
-    }
-    for (var i = 0; i < trimmed.length; i++) {
-      final code = trimmed.codeUnitAt(i);
-      if (code < 0x20 || code == 0x7F) return null;
-    }
-    final segments = <String>[];
-    for (final rawSeg in trimmed.split('/')) {
-      final seg = rawSeg.trim();
-      if (seg.isEmpty) continue;
-      if (seg == '.' || seg == '..' || seg.contains('..')) return null;
-      segments.add(seg);
-    }
-    if (segments.isEmpty) return defaultWebDavRoot;
-    return segments.join('/');
-  }
 
   /// 生成局域网对端仓库唯一标识：优先 `lan|peer=<peerDeviceId>`，否则 `lan|addr=<host>:<port>`。
   static String? buildLanRepoId({
@@ -2773,7 +2692,6 @@ extension CoupleSyncTransportUnbindExt on CoupleSyncTransport {
     return Future<bool>.value(false);
   }
 
-  /// 通知云端/远端立即吊销目标同成员设备（未实现扩展的传输层平滑返回 `false`）。
   Future<bool> revokeRemoteDevice({
     required String spaceId,
     required String targetDeviceId,
@@ -3083,7 +3001,7 @@ class MockDualDeviceTransport
   String? get activeRepositoryIdentity {
     final cfg = _config;
     if (cfg != null) {
-      final rawUrl = cfg.endpointUrl ?? cfg.cloudBaseUrl ?? cfg.webdavBaseUrl;
+final rawUrl = cfg.endpointUrl;
       final normalized = SyncRepositoryIdentityHelper.normalizeEndpointUrl(
         rawUrl,
       );

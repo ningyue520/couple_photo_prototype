@@ -1,7 +1,6 @@
 part of '../couple_library_bridge.dart';
 
 extension CoupleLibraryBridgePart04 on CoupleLibraryBridge {
-
   /// V11.1 / R3：确保远端同步照片的缩略图/原图 Blob 解密落盘，并注册给 `PhotoImageProviders` 即刻显示。
   /// 当下载命中明确 `not_found`/404 且本机持有可用源图时，自动标记该失效哈希并触发重传替换自愈。
   Future<String?> ensureSyncedPhotoBlobLocal({
@@ -9,8 +8,10 @@ extension CoupleLibraryBridgePart04 on CoupleLibraryBridge {
     SyncBlobTier tier = SyncBlobTier.thumbnail,
   }) async {
     final cleanKey = blobKey.trim().toLowerCase();
-    if (cleanKey.isEmpty || CoupleLibraryBridge._isUnsafeText(cleanKey)) return null;
-    final String safeBlobHash = CoupleLibraryBridge._nativeSafeSyncBlobKeyRegex.hasMatch(cleanKey)
+    if (cleanKey.isEmpty || CoupleLibraryBridge._isUnsafeText(cleanKey))
+      return null;
+    final String safeBlobHash =
+        CoupleLibraryBridge._nativeSafeSyncBlobKeyRegex.hasMatch(cleanKey)
         ? cleanKey
         : CoupleSpaceStore.canonicalChunkBlobHash(cleanKey);
     if (safeBlobHash.isEmpty) return null;
@@ -69,7 +70,7 @@ extension CoupleLibraryBridgePart04 on CoupleLibraryBridge {
         coupleSpaceStore.activeTransport == null) {
       return null;
     }
-    final remoteBlobHash = _resolveRemoteDownloadBlobHash(safeBlobHash, tier);
+    final remoteBlobHash = safeBlobHash;
     final dlQueueKey = 'dl:$safeBlobHash|${tier.storageValue}';
     final linkedRecord = _findSyncedRecordByBlobKey(safeBlobHash);
     final dlTitle = (linkedRecord?.caption.trim().isNotEmpty == true)
@@ -231,7 +232,9 @@ extension CoupleLibraryBridgePart04 on CoupleLibraryBridge {
       return false;
     }
     final cleanCipherSha = voiceCipherSha256?.trim().toLowerCase() ?? '';
-    final logicalHash = CoupleLibraryBridge.voiceRemoteBlobHashForFileName(cleanName);
+    final logicalHash = CoupleLibraryBridge.voiceRemoteBlobHashForFileName(
+      cleanName,
+    );
     _voiceFileNameByBlobHash[logicalHash] = cleanName;
     if (LanAddressGuard.isValidBlobHash(cleanCipherSha)) {
       final changed = _voiceCipherShaByFileName[cleanName] != cleanCipherSha;
@@ -268,13 +271,7 @@ extension CoupleLibraryBridgePart04 on CoupleLibraryBridge {
     String? voiceErrMessage;
     try {
       final transportKind = coupleSpaceStore.activeTransport!.kind;
-      final preferredRemoteHash =
-          transportKind == SyncTransportKind.cloud &&
-              LanAddressGuard.isValidBlobHash(
-                _voiceCipherShaByFileName[cleanName] ?? '',
-              )
-          ? _voiceCipherShaByFileName[cleanName]!
-          : logicalHash;
+      final preferredRemoteHash = logicalHash;
       var res = await coupleSpaceStore.downloadEncryptedBlob(
         blobHash: preferredRemoteHash,
         tier: SyncBlobTier.voiceNote,
@@ -404,7 +401,10 @@ extension CoupleLibraryBridgePart04 on CoupleLibraryBridge {
   }) async {
     if (_disposed || photoIds.isEmpty) return 0;
     final safeIds = photoIds
-        .where((id) => id.trim().isNotEmpty && !CoupleLibraryBridge._isUnsafeText(id))
+        .where(
+          (id) =>
+              id.trim().isNotEmpty && !CoupleLibraryBridge._isUnsafeText(id),
+        )
         .toList(growable: false);
     if (safeIds.isEmpty) return 0;
     final allowedIds = <String>[];
@@ -576,72 +576,33 @@ extension CoupleLibraryBridgePart04 on CoupleLibraryBridge {
           final effectiveSha = (photo.sha256 ?? '').trim();
           final canonicalId = coupleSpaceStore.mergeEngine
               .resolveCanonicalPhotoId(photo.id);
-          final isCloud =
-              coupleSpaceStore.activeTransport?.kind == SyncTransportKind.cloud;
-          final blobKey = CoupleLibraryBridge._thumbBlobTrackingKey(effectiveSha, photo.id);
-          if (isCloud) {
-            final cloudOutcome = await _uploadConfirmedCloudBlobsForPhoto(
-              photo,
-              blobKey,
+          if (!coupleSpaceStore.mergeEngine.photos.containsKey(canonicalId)) {
+            await coupleSpaceStore.addPhoto(
+              photoId: photo.id,
+              albumId: albumId,
+              sha256: effectiveSha,
+              caption: photo.caption,
+              location: photo.location,
+              dateLabel: photo.dateLabel,
+              timeLabel: CoupleLibraryBridge._sourcePhotoTimeLabel(photo),
+              weatherTag: photo.weatherTag,
+              takenAtMs: photo.effectiveTakenAtMs,
+              fileSizeBytes: photo.fileSizeBytes ?? 0,
+              layerOverride: SpaceIsolationLayer.shared,
+            );
+          }
+          if (coupleSpaceStore.activeTransport == null) {
+            _registerPendingPhotoMediaTiersIfEligible(
               spaceId: spaceId,
               albumId: albumId,
+              photo: photo,
             );
-            if (!_isCurrentSpace(spaceId) ||
-                cloudOutcome.abortedByPolicyOrVisibility) {
-              continue;
-            }
-            if (!coupleSpaceStore.mergeEngine.photos.containsKey(canonicalId) ||
-                cloudOutcome.hasConfirmedHashUpdate) {
-              await coupleSpaceStore.addPhoto(
-                photoId: photo.id,
-                albumId: albumId,
-                sha256: effectiveSha,
-                caption: photo.caption,
-                location: photo.location,
-                dateLabel: photo.dateLabel,
-                timeLabel: CoupleLibraryBridge._sourcePhotoTimeLabel(photo),
-                weatherTag: photo.weatherTag,
-                takenAtMs: photo.effectiveTakenAtMs,
-                thumbBlobHash: cloudOutcome.thumbBlobHash,
-                originalBlobHash: cloudOutcome.originalBlobHash,
-                thumbBlobEpoch: cloudOutcome.thumbBlobEpoch,
-                originalBlobEpoch: cloudOutcome.originalBlobEpoch,
-                replacesThumbBlobHashes: cloudOutcome.replacesThumbBlobHashes,
-                replacesOriginalBlobHashes:
-                    cloudOutcome.replacesOriginalBlobHashes,
-                fileSizeBytes: photo.fileSizeBytes ?? 0,
-                layerOverride: SpaceIsolationLayer.shared,
-              );
-            }
-          } else {
-            if (!coupleSpaceStore.mergeEngine.photos.containsKey(canonicalId)) {
-              await coupleSpaceStore.addPhoto(
-                photoId: photo.id,
-                albumId: albumId,
-                sha256: effectiveSha,
-                caption: photo.caption,
-                location: photo.location,
-                dateLabel: photo.dateLabel,
-                timeLabel: CoupleLibraryBridge._sourcePhotoTimeLabel(photo),
-                weatherTag: photo.weatherTag,
-                takenAtMs: photo.effectiveTakenAtMs,
-                fileSizeBytes: photo.fileSizeBytes ?? 0,
-                layerOverride: SpaceIsolationLayer.shared,
-              );
-            }
-            if (coupleSpaceStore.activeTransport == null) {
-              _registerPendingPhotoMediaTiersIfEligible(
-                spaceId: spaceId,
-                albumId: albumId,
-                photo: photo,
-              );
-            }
           }
           _scheduleBackgroundSha256BackfillAndUpload(
             albumId: albumId,
             photo: photo,
             layer: SpaceIsolationLayer.shared,
-            allowMediaUpload: !isCloud,
+            allowMediaUpload: true,
           );
         }
       }
@@ -715,7 +676,8 @@ extension CoupleLibraryBridgePart04 on CoupleLibraryBridge {
     required String photoId,
     bool hidden = true,
   }) async {
-    if (CoupleLibraryBridge._isUnsafeText(albumId) || CoupleLibraryBridge._isUnsafeText(photoId)) {
+    if (CoupleLibraryBridge._isUnsafeText(albumId) ||
+        CoupleLibraryBridge._isUnsafeText(photoId)) {
       _blockedVaultMutationCount += 1;
       return;
     }
@@ -756,7 +718,8 @@ extension CoupleLibraryBridgePart04 on CoupleLibraryBridge {
     required String photoId,
     required bool liked,
   }) async {
-    if (CoupleLibraryBridge._isUnsafeText(albumId) || CoupleLibraryBridge._isUnsafeText(photoId)) {
+    if (CoupleLibraryBridge._isUnsafeText(albumId) ||
+        CoupleLibraryBridge._isUnsafeText(photoId)) {
       _blockedVaultMutationCount += 1;
       return;
     }
@@ -778,7 +741,8 @@ extension CoupleLibraryBridgePart04 on CoupleLibraryBridge {
   ({String albumId, SpaceIsolationLayer layer, bool isDeliverable})?
   _resolveLocalPhotoLayer(String photoId) {
     final cleanId = photoId.trim();
-    if (cleanId.isEmpty || CoupleLibraryBridge._isUnsafeText(cleanId)) return null;
+    if (cleanId.isEmpty || CoupleLibraryBridge._isUnsafeText(cleanId))
+      return null;
     final canonical = coupleSpaceStore.mergeEngine.resolveCanonicalPhotoId(
       cleanId,
     );
@@ -822,7 +786,8 @@ extension CoupleLibraryBridgePart04 on CoupleLibraryBridge {
   bool canSyncPhotoToPartner({required String photoId, String? albumId}) {
     if (!isSyncActive) return false;
     final cleanPhotoId = photoId.trim();
-    if (cleanPhotoId.isEmpty || CoupleLibraryBridge._isUnsafeText(cleanPhotoId)) return false;
+    if (cleanPhotoId.isEmpty || CoupleLibraryBridge._isUnsafeText(cleanPhotoId))
+      return false;
     final cleanAlbumId = albumId?.trim() ?? '';
     if (cleanAlbumId.isNotEmpty) {
       if (CoupleLibraryBridge._isUnsafeText(cleanAlbumId)) return false;
@@ -893,7 +858,8 @@ extension CoupleLibraryBridgePart04 on CoupleLibraryBridge {
     required WhisperNote note,
     required List<TextHighlightSpan> highlights,
   }) async {
-    if (CoupleLibraryBridge._isUnsafeText(albumId) || CoupleLibraryBridge._isUnsafeText(photoId)) {
+    if (CoupleLibraryBridge._isUnsafeText(albumId) ||
+        CoupleLibraryBridge._isUnsafeText(photoId)) {
       _blockedVaultMutationCount += 1;
       return;
     }
@@ -959,7 +925,6 @@ extension CoupleLibraryBridgePart04 on CoupleLibraryBridge {
       );
       _voiceFileNameByBlobHash[logicalHash] = voiceNote.voiceFileName;
       // R2-NS-08: 对共管层（shared）离线态也执行加密计算 voiceCipherSha256 并持久化映射，
-      // 确保离线发出的 diaryAppend 携带完整密文哈希，连线/回补时可精准补传到 Cloud/WebDAV/LAN。
       if (layerForAlbum(albumId) == SpaceIsolationLayer.shared) {
         final voiceBytes = await VoiceNoteService.instance.readVoiceFileBytes(
           voiceNote.voiceFileName,
@@ -1014,7 +979,8 @@ extension CoupleLibraryBridgePart04 on CoupleLibraryBridge {
   }) async {
     if (CoupleLibraryBridge._isUnsafeText(itemId) ||
         CoupleLibraryBridge._isUnsafeText(note) ||
-        (linkedPhotoId != null && CoupleLibraryBridge._isUnsafeText(linkedPhotoId))) {
+        (linkedPhotoId != null &&
+            CoupleLibraryBridge._isUnsafeText(linkedPhotoId))) {
       _blockedVaultMutationCount += 1;
       return;
     }
@@ -1054,14 +1020,17 @@ extension CoupleLibraryBridgePart04 on CoupleLibraryBridge {
     final cleanAnniv = linkedAnniversaryTitle?.trim() ?? '';
     if (CoupleLibraryBridge._isUnsafeText(title) ||
         CoupleLibraryBridge._isUnsafeText(body) ||
-        (cleanAnniv.isNotEmpty && CoupleLibraryBridge._isUnsafeText(cleanAnniv))) {
+        (cleanAnniv.isNotEmpty &&
+            CoupleLibraryBridge._isUnsafeText(cleanAnniv))) {
       _blockedVaultMutationCount += 1;
       return;
     }
     final safePhotos = <String>[];
     for (final raw in attachedPhotoPaths) {
       final p = raw.trim();
-      if (p.isEmpty || CoupleLibraryBridge._isVaultPath(p) || CoupleLibraryBridge._isUnsafeText(p)) {
+      if (p.isEmpty ||
+          CoupleLibraryBridge._isVaultPath(p) ||
+          CoupleLibraryBridge._isUnsafeText(p)) {
         if (p.isNotEmpty) _blockedVaultMutationCount += 1;
         continue;
       }
@@ -1116,14 +1085,17 @@ extension CoupleLibraryBridgePart04 on CoupleLibraryBridge {
     final cleanAnniv = capsule.linkedAnniversaryTitle?.trim() ?? '';
     if (CoupleLibraryBridge._isUnsafeText(capsule.title) ||
         CoupleLibraryBridge._isUnsafeText(capsule.body) ||
-        (cleanAnniv.isNotEmpty && CoupleLibraryBridge._isUnsafeText(cleanAnniv))) {
+        (cleanAnniv.isNotEmpty &&
+            CoupleLibraryBridge._isUnsafeText(cleanAnniv))) {
       _blockedVaultMutationCount += 1;
       return false;
     }
     final safePhotos = <String>[];
     for (final raw in capsule.attachedPhotoPaths) {
       final p = raw.trim();
-      if (p.isEmpty || CoupleLibraryBridge._isVaultPath(p) || CoupleLibraryBridge._isUnsafeText(p)) {
+      if (p.isEmpty ||
+          CoupleLibraryBridge._isVaultPath(p) ||
+          CoupleLibraryBridge._isUnsafeText(p)) {
         if (p.isNotEmpty) _blockedVaultMutationCount += 1;
         continue;
       }
@@ -1165,14 +1137,17 @@ extension CoupleLibraryBridgePart04 on CoupleLibraryBridge {
     final cleanAnniv = linkedAnniversaryTitle?.trim() ?? '';
     if (CoupleLibraryBridge._isUnsafeText(title) ||
         CoupleLibraryBridge._isUnsafeText(body) ||
-        (cleanAnniv.isNotEmpty && CoupleLibraryBridge._isUnsafeText(cleanAnniv))) {
+        (cleanAnniv.isNotEmpty &&
+            CoupleLibraryBridge._isUnsafeText(cleanAnniv))) {
       _blockedVaultMutationCount += 1;
       return false;
     }
     final safePhotos = <String>[];
     for (final raw in attachedPhotoPaths) {
       final p = raw.trim();
-      if (p.isEmpty || CoupleLibraryBridge._isVaultPath(p) || CoupleLibraryBridge._isUnsafeText(p)) {
+      if (p.isEmpty ||
+          CoupleLibraryBridge._isVaultPath(p) ||
+          CoupleLibraryBridge._isUnsafeText(p)) {
         if (p.isNotEmpty) _blockedVaultMutationCount += 1;
         continue;
       }

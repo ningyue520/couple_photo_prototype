@@ -13,7 +13,6 @@ import 'package:couple_photo_prototype/services/album_library_store.dart';
 import 'package:couple_photo_prototype/services/memory_interaction_store.dart';
 import 'package:couple_photo_prototype/services/photo_palette_extractor.dart';
 import 'package:couple_photo_prototype/services/rituals_store.dart';
-import 'package:couple_photo_prototype/services/sync/cloud_sync_transport.dart';
 import 'package:couple_photo_prototype/services/sync/couple_library_bridge.dart';
 import 'package:couple_photo_prototype/services/sync/couple_space_store.dart';
 import 'package:couple_photo_prototype/services/sync/couple_sync_merge_engine.dart';
@@ -62,81 +61,6 @@ PhotoItem _makePhoto(
     takenTimeSource: 'manual',
     sha256: sha256,
   );
-}
-
-class _FakeCloudHttpClient implements CloudHttpClient {
-  @override
-  Future<CloudHttpResponse> send({
-    required String method,
-    required Uri uri,
-    Map<String, String> headers = const <String, String>{},
-    Uint8List? bodyBytes,
-    Duration timeout = const Duration(seconds: 15),
-  }) async {
-    return CloudHttpResponse(
-      statusCode: 200,
-      bodyBytes: Uint8List.fromList(
-        utf8.encode(
-          '{"status":"ok","e2eeRequired":true,"zeroKnowledge":true}',
-        ),
-      ),
-    );
-  }
-
-  @override
-  Future<void> close() async {}
-}
-
-class _FakeCloudWebSocket implements CloudWebSocketConnection {
-  final StreamController<String> _incoming =
-      StreamController<String>.broadcast();
-  final Completer<void> _doneCompleter = Completer<void>();
-  final List<String> sentTexts = <String>[];
-  bool _closed = false;
-
-  @override
-  Stream<String> get messages => _incoming.stream;
-
-  @override
-  Future<void> get done => _doneCompleter.future;
-
-  @override
-  void sendText(String text) {
-    if (!_closed) {
-      sentTexts.add(text);
-    }
-  }
-
-  void pushServerText(String text) {
-    if (!_closed && !_incoming.isClosed) {
-      _incoming.add(text);
-    }
-  }
-
-  @override
-  Future<void> close([int? code, String? reason]) async {
-    if (_closed) return;
-    _closed = true;
-    await _incoming.close();
-    if (!_doneCompleter.isCompleted) {
-      _doneCompleter.complete();
-    }
-  }
-}
-
-class _FakeCloudWsConnector implements CloudWebSocketConnector {
-  final List<_FakeCloudWebSocket> sockets = <_FakeCloudWebSocket>[];
-
-  @override
-  Future<CloudWebSocketConnection> connect(
-    Uri uri, {
-    Map<String, String> headers = const <String, String>{},
-    Iterable<String>? protocols,
-  }) async {
-    final ws = _FakeCloudWebSocket();
-    sockets.add(ws);
-    return ws;
-  }
 }
 
 Future<({CoupleSpaceStore alice, CoupleSpaceStore bob})> _pairTwoStores({
@@ -1255,7 +1179,7 @@ void main() {
     );
 
     test(
-      'LanRealtimeTransport & CloudSyncTransport 同毫秒连发 signalId 不碰撞，且 leaderKey 按真实发件设备隔离',
+      'LanRealtimeTransport 同毫秒连发 signalId 不碰撞，且 leaderKey 按真实发件设备隔离',
       () async {
         const fixedNow = 1775700000000;
 
@@ -1412,85 +1336,6 @@ void main() {
         expect(lanReceived.length, 2);
         expect(lanReceived.last.effectiveSenderDeviceId, 'dev_b');
 
-        // 2. CloudSyncTransport 同样验证同毫秒 seq 不碰撞 + 设备隔离
-        final wsConnector = _FakeCloudWsConnector();
-        final cloudTransport = CloudSyncTransport(
-          httpClient: _FakeCloudHttpClient(),
-          webSocketConnector: wsConnector,
-          nowMsProvider: () => fixedNow,
-          coViewEncryptor: ({
-            required String spaceId,
-            required String memberId,
-            required String deviceId,
-            required String signalId,
-            required int sentAtMs,
-            required String plaintextJson,
-          }) async => EncryptedCoViewEnvelope(
-            envelopeId: 'cenv_$signalId',
-            sentAtMs: sentAtMs,
-            senderMemberId: memberId,
-            senderDeviceId: deviceId,
-            keyVersion: 1,
-            nonceB64: base64Encode(List<int>.filled(12, 5)),
-            ciphertextB64: base64Encode(utf8.encode(plaintextJson)),
-            authTagB64: base64Encode(List<int>.filled(16, 6)),
-          ),
-          coViewDecryptor: ({
-            required String spaceId,
-            required EncryptedCoViewEnvelope envelope,
-          }) async => utf8.decode(base64Decode(envelope.ciphertextB64)),
-        );
-        addTearDown(cloudTransport.dispose);
-
-        await cloudTransport.connect(
-          const SyncTransportConfig(
-            spaceId: 'spc_cloud_seq',
-            memberId: 'mem_a',
-            deviceId: 'dev_a',
-            cloudBaseUrl: 'https://sync.withyou.example',
-            sessionToken: 'tok_test_123456',
-          ),
-        );
-        await cloudTransport.sendCoViewSignal(s0);
-        await cloudTransport.sendCoViewSignal(s0);
-        final ws = wsConnector.sockets.single;
-        final cloudSentIds = ws.sentTexts
-            .map((t) => jsonDecode(t) as Map)
-            .where((m) => m['type'] == 'co_view_signal')
-            .map((m) => m['signalId'] as String)
-            .toList(growable: false);
-        expect(cloudSentIds.length, 2);
-        expect(cloudSentIds[0], isNot(equals(cloudSentIds[1])));
-
-        final cloudReceived = <CoViewState>[];
-        final cloudSub = cloudTransport.inboundCoViewSignals.listen(
-          cloudReceived.add,
-        );
-        addTearDown(cloudSub.cancel);
-
-        String wrapCloudCoView(CoViewState st, String sigId, int sentAt) {
-          return jsonEncode(<String, Object?>{
-            'type': 'co_view_signal',
-            'spaceId': 'spc_cloud_seq',
-            'signalId': sigId,
-            'sentAtMs': sentAt,
-            'ttlMs': 60000,
-            'senderMemberId': st.leaderMemberId,
-            'senderDeviceId': st.effectiveSenderDeviceId,
-            'keyVersion': 1,
-            'nonceB64': base64Encode(List<int>.filled(12, 7)),
-            'ciphertextB64': base64Encode(utf8.encode(jsonEncode(st.toJson()))),
-            'authTagB64': base64Encode(List<int>.filled(16, 8)),
-          });
-        }
-
-        ws.pushServerText(wrapCloudCoView(s0, 'csig_a', fixedNow + 1000));
-        ws.pushServerText(
-          wrapCloudCoView(followerLagging, 'csig_b', fixedNow - 5000),
-        );
-        await Future<void>.delayed(const Duration(milliseconds: 30));
-        expect(cloudReceived.length, 2);
-        expect(cloudReceived.last.effectiveSenderDeviceId, 'dev_b');
       },
     );
   });
@@ -1735,7 +1580,7 @@ void main() {
       const dartProdFiles = <String>[
         'lib/models/couple_space_model.dart',
         'lib/services/sync/lan_realtime_transport.dart',
-        'lib/services/sync/cloud_sync_transport.dart',
+'lib/services/sync/couple_sync_protocol.dart',
         'lib/services/sync/couple_sync_merge_engine.dart',
         'lib/services/sync/couple_space_store.dart',
         'lib/services/sync/couple_library_bridge.dart',

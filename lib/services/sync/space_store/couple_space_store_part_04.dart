@@ -1,7 +1,6 @@
 part of '../couple_space_store.dart';
 
 extension CoupleSpaceStorePart04 on CoupleSpaceStore {
-
   /// 注册伴侣单方面解绑观察者（供 `CoupleLibraryBridge` 与 UI 响应）。
   void addPartnerUnboundListener(PartnerUnboundCallback listener) {
     if (!_partnerUnboundListeners.contains(listener)) {
@@ -17,8 +16,9 @@ extension CoupleSpaceStorePart04 on CoupleSpaceStore {
   /// 5 分钟智能折叠聚合后的动态信箱列表（最新优先，带版本号缓存防高频重建卡顿）。
   List<CoupleActivityEvent> get aggregatedActivities {
     if (_cachedActivitiesRevision != _activitiesRevision) {
-      _cachedAggregatedActivities =
-          CoupleActivityAggregator.aggregate(_rawActivities);
+      _cachedAggregatedActivities = CoupleActivityAggregator.aggregate(
+        _rawActivities,
+      );
       _cachedActivitiesRevision = _activitiesRevision;
     }
     return _cachedAggregatedActivities;
@@ -92,7 +92,6 @@ extension CoupleSpaceStorePart04 on CoupleSpaceStore {
     return const <String, Object?>{
       'nativeCrypto': false,
       'lanNsd': false,
-      'webdav': false,
       'fallbackMode': 'pure_memory',
     };
   }
@@ -113,7 +112,9 @@ extension CoupleSpaceStorePart04 on CoupleSpaceStore {
         return pub;
       }
       if (raw != null) {
-        throw const SyncEnvelopeAuthException('原生 generateKeyPair 返回缺少 publicKeyB64');
+        throw const SyncEnvelopeAuthException(
+          '原生 generateKeyPair 返回缺少 publicKeyB64',
+        );
       }
     } on MissingPluginException {
       if (!_canFallbackToPureMemoryCrypto) {
@@ -189,8 +190,7 @@ extension CoupleSpaceStorePart04 on CoupleSpaceStore {
         }
         throw PairingExclusiveLockException(
           code: PairingExclusiveLockCode.alreadyPaired,
-          message:
-              '硬件级排他锁处于活跃状态，解除当前绑定前不可写入新空间主密钥',
+          message: '硬件级排他锁处于活跃状态，解除当前绑定前不可写入新空间主密钥',
           currentSpaceId: _space.spaceId,
           currentPartnerName: _space.partner?.displayName ?? 'Ta',
         );
@@ -341,9 +341,8 @@ extension CoupleSpaceStorePart04 on CoupleSpaceStore {
         var stillLocked = !cleared;
         if (cleared) {
           try {
-            final recheck = await _syncChannel.invokeMapMethod<Object?, Object?>(
-              'getExclusiveBindingLock',
-            );
+            final recheck = await _syncChannel
+                .invokeMapMethod<Object?, Object?>('getExclusiveBindingLock');
             stillLocked = recheck != null && recheck['locked'] == true;
           } on MissingPluginException {
             stillLocked = false;
@@ -506,14 +505,13 @@ extension CoupleSpaceStorePart04 on CoupleSpaceStore {
     }
   }
 
-  /// 计算云端 410 / WS `space_unbound` 的端到端 HMAC 解绑证明（有内存密钥走纯 Dart，冷启调原生）。
-  Future<String> _computeCloudUnbindProofSafe({
+  Future<String> _computeUnbindProofSafe({
     required String spaceId,
     required String unboundByMemberId,
     required int unboundAtMs,
   }) async {
     if (_spaceKeyMaterial.isNotEmpty) {
-      return SyncCryptoHelper.computeCloudUnbindProof(
+      return SyncCryptoHelper.computeUnbindProof(
         spaceKeyMaterial: _spaceKeyMaterial,
         spaceId: spaceId,
         unboundByMemberId: unboundByMemberId,
@@ -523,7 +521,7 @@ extension CoupleSpaceStorePart04 on CoupleSpaceStore {
     if (!_hasActiveSpaceKey) return '';
     try {
       final raw = await _syncChannel.invokeMapMethod<Object?, Object?>(
-        'computeCloudUnbindProof',
+        'computeUnbindProof',
         <String, Object?>{
           'spaceId': spaceId.trim(),
           'unboundByMemberId': unboundByMemberId.trim(),
@@ -695,9 +693,8 @@ extension CoupleSpaceStorePart04 on CoupleSpaceStore {
   }
 
   /// 异步等待过期待配对空间清理原生密钥并立即落盘，消除过期清密与紧随新建配对之间的硬件锁竞态。
-  Future<bool> expireStalePendingPairingIfNeededAsync({
-    bool notify = true,
-  }) => _expireStalePendingPairingIfNeededAsync(notify: notify);
+  Future<bool> expireStalePendingPairingIfNeededAsync({bool notify = true}) =>
+      _expireStalePendingPairingIfNeededAsync(notify: notify);
 
   Future<bool> _expireStalePendingPairingIfNeededAsync({
     bool notify = true,
@@ -925,7 +922,6 @@ extension CoupleSpaceStorePart04 on CoupleSpaceStore {
     _lastPullCursorsByTransport.clear();
     _lastPullCursor = null;
     _quarantinedRemoteSourceIds.clear();
-    _lastCloudDiagnostics = null;
     _issuedDeviceAuthNonces.clear();
     _blockedReplayDeviceIds.clear();
     _latestCheckpoint = null;

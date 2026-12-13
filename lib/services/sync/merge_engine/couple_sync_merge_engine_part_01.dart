@@ -309,7 +309,6 @@ extension CoupleSyncMergeEnginePart01 on CoupleSyncMergeEngine {
   List<ExchangeDiaryEntry> get allDiaryEntries =>
       List<ExchangeDiaryEntry>.unmodifiable(_diaryById.values);
 
-  /// 按语音留声文件名反查已持久化的 Cloud CAS `voiceCipherSha256`（冷启重拉兜底）。
   String? findVoiceCipherSha256ByFileName(String voiceFileName) {
     final clean = voiceFileName.trim();
     if (clean.isEmpty) return null;

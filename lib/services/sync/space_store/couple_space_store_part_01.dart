@@ -1,10 +1,6 @@
 part of '../couple_space_store.dart';
 
 extension CoupleSpaceStorePart01 on CoupleSpaceStore {
-
-  /// 云端会话凭据安全存储只读访问器（供传输层工厂与测试共享同一安全凭据库）。
-  CloudSessionCredentialStore get cloudCredentialStore => _cloudCredentialStore;
-
   /// 是否检测到本机或伴侣设备存在异常系统时间超前漂移（HLC 已自动钳制保护）。
   bool get hasClockSkewWarning => _hlcClock.hasClockSkewDetected;
 
@@ -60,172 +56,15 @@ extension CoupleSpaceStorePart01 on CoupleSpaceStore {
   bool get hasPendingRevocationPersistence => _revokedPersistenceDirty;
 
   /// Whether a cold-start device must verify its authorization before sending.
-  bool get isCloudAuthorizationUnverified {
+  bool get isAuthorizationUnverified {
     if (!isPaired || isCurrentDeviceRevoked) return false;
     final currentSpaceId = _space.spaceId.trim();
     return currentSpaceId.isNotEmpty &&
-        _unverifiedCloudAuthSpaceId == currentSpaceId;
+        _unverifiedAuthSpaceId == currentSpaceId;
   }
 
-  /// 统一同步外发门控：设备已撤权或冷启授权未获可信确认时，严禁 LAN/WebDAV/同屏/照片与队列外发。
-  /// 注：生产 `onConnectLan*` / `onConnectWebDav` 与业务外发入口请查本属性；
-  /// 生产 `onConnectCloud` 请查 [canVerifyCloudAuthorization]（允许冷启未确认态仅走 Cloud 只读鉴权校验恢复）。
   bool get isOutboundSyncBlocked =>
-      isCurrentDeviceRevoked || isCloudAuthorizationUnverified;
-
-  /// 当前是否允许发起 Cloud 连接以执行只读鉴权校验/会话核验（已明确撤权时为 `false`，冷启授权未确认时为 `true`）。
-  bool get canVerifyCloudAuthorization =>
-      isPaired && !_disposed && !isCurrentDeviceRevoked;
-
-  /// 当前是否处于保留 Cloud 首选配置下的临时局域网直连回退态。
-  bool get isTemporaryLanFallback =>
-      _isTemporaryLanFallback &&
-      _transport?.kind == SyncTransportKind.lan &&
-      _space.transportKind == SyncTransportKind.cloud;
-
-  String? _extractSavedCloudUrl(
-    Map<String, dynamic> meta, {
-    SyncTransportKind? transportKind,
-  }) {
-    final effectiveKind = transportKind ?? _space.transportKind;
-    final raw =
-        ((meta['cloudUrl'] as String?) ??
-                (meta['cloudBaseUrl'] as String?) ??
-                (effectiveKind == SyncTransportKind.cloud
-                    ? meta['endpointUrl'] as String?
-                    : null))
-            ?.trim() ??
-        '';
-    if (raw.isEmpty) return null;
-    final normalized = SyncRepositoryIdentityHelper.normalizeEndpointUrl(raw);
-    return (normalized != null && normalized.isNotEmpty) ? normalized : raw;
-  }
-
-  /// 已保存的合法云端同步地址（不含旧明文 token）。
-  String? get savedCloudEndpointUrl =>
-      _extractSavedCloudUrl(_savedTransportMeta);
-
-  CloudPreferenceRecoveryState _resolveCloudPreferenceRecoveryState({
-    bool hasStoredCloudSession = false,
-  }) {
-    if (!isPaired) return CloudPreferenceRecoveryState.none;
-    final savedCloudUrl = _extractSavedCloudUrl(
-      _savedTransportMeta,
-      transportKind: SyncTransportKind.lan,
-    );
-    if (savedCloudUrl == null || savedCloudUrl.isEmpty) {
-      return CloudPreferenceRecoveryState.none;
-    }
-    if (_space.transportKind != SyncTransportKind.lan) {
-      return CloudPreferenceRecoveryState.none;
-    }
-    final prefKind =
-        (_savedTransportMeta['preferredTransportKind'] as String?)
-            ?.trim()
-            .toLowerCase() ??
-        '';
-    final prefSource =
-        (_savedTransportMeta['transportPreferenceSource'] as String?)
-            ?.trim()
-            .toLowerCase() ??
-        '';
-    if (prefKind == 'lan' || prefSource == 'explicit_lan') {
-      return CloudPreferenceRecoveryState.explicitLanSelected;
-    }
-    if (prefKind == 'cloud') {
-      return CloudPreferenceRecoveryState.autoRecoverableCloud;
-    }
-    final endpointRaw =
-        (_savedTransportMeta['endpointUrl'] as String?)?.trim() ?? '';
-    final normalizedEndpoint = endpointRaw.isNotEmpty
-        ? (SyncRepositoryIdentityHelper.normalizeEndpointUrl(endpointRaw) ??
-              endpointRaw)
-        : '';
-    final savedLanHost =
-        (_savedTransportMeta['lanHost'] as String?)?.trim() ?? '';
-    final savedLanPort = (_savedTransportMeta['lanPort'] as num?)?.toInt() ?? 0;
-    final bool hasSavedLanEndpoint =
-        savedLanHost.isNotEmpty && savedLanPort >= 1024;
-    if (hasStoredCloudSession ||
-        (normalizedEndpoint.isNotEmpty &&
-            normalizedEndpoint == savedCloudUrl) ||
-        !hasSavedLanEndpoint) {
-      return CloudPreferenceRecoveryState.autoRecoverableCloud;
-    }
-    return CloudPreferenceRecoveryState.ambiguousLegacyLanWithCloudMeta;
-  }
-
-  /// 5185 遗留快照或历史配置下的云端首选恢复判定态（严格区分自动恢复、来源不明与主动选 LAN）。
-  CloudPreferenceRecoveryState get cloudPreferenceRecoveryState =>
-      _resolveCloudPreferenceRecoveryState();
-
-  /// 是否存在可恢复的历史 Cloud 首选配置（主动显式选择 LAN 的快照不触发强制恢复）。
-  bool get hasRecoverableCloudPreference {
-    final state = cloudPreferenceRecoveryState;
-    return state == CloudPreferenceRecoveryState.autoRecoverableCloud ||
-        state == CloudPreferenceRecoveryState.ambiguousLegacyLanWithCloudMeta;
-  }
-
-  /// 当前是否允许展示并执行“恢复云同步”入口（已配对、未被撤权/外发门控阻断、存在可恢复云配置且尚未连上云端）。
-  bool get canRestoreSavedCloudPreference {
-    if (!isPaired || _disposed || isOutboundSyncBlocked) return false;
-    if (_transport is CloudSyncTransport &&
-        (_transport as CloudSyncTransport).isAuthenticated) {
-      return false;
-    }
-    return hasRecoverableCloudPreference &&
-        (savedCloudEndpointUrl?.isNotEmpty ?? false);
-  }
-
-  /// 将历史 LAN 快照中的云端首选显式恢复为 `cloud`（完整保留仓库身份、其他元数据与待传队列，可选立即重连）。
-  Future<bool> restoreSavedCloudPreference({
-    CoupleSyncTransport Function()? cloudTransportFactory,
-    bool reconnectNow = true,
-  }) async {
-    if (!isPaired || _disposed || isCurrentDeviceRevoked) return false;
-    final cloudUrl = _extractSavedCloudUrl(
-      _savedTransportMeta,
-      transportKind: SyncTransportKind.lan,
-    );
-    if (cloudUrl == null || cloudUrl.isEmpty) return false;
-    final nextMeta = Map<String, dynamic>.from(_savedTransportMeta);
-    nextMeta['cloudUrl'] = cloudUrl;
-    nextMeta['cloudBaseUrl'] = cloudUrl;
-    nextMeta['endpointUrl'] = cloudUrl;
-    nextMeta['preferredTransportKind'] = SyncTransportKind.cloud.storageValue;
-    nextMeta['transportPreferenceSource'] = 'explicit_user';
-    rememberTransportMeta(nextMeta);
-    _isTemporaryLanFallback = false;
-    _space = _space.copyWith(transportKind: SyncTransportKind.cloud);
-    _notify();
-    if (!reconnectNow || cloudTransportFactory == null) {
-      return true;
-    }
-    return autoReconnectFromSavedMeta(
-      <SyncTransportKind, CoupleSyncTransport Function()>{
-        SyncTransportKind.cloud: cloudTransportFactory,
-      },
-    );
-  }
-
-  bool _hasSavedCloudPreference() {
-    if (_space.transportKind != SyncTransportKind.cloud) return false;
-    final cloudUrl = _extractSavedCloudUrl(_savedTransportMeta);
-    return (cloudUrl != null && cloudUrl.isNotEmpty) ||
-        _lastCloudDiagnostics != null;
-  }
-
-  bool _shouldPreservePreferredCloudKind(
-    CoupleSyncTransport transport, {
-    bool? isTemporaryFallback,
-  }) {
-    if (transport.kind != SyncTransportKind.lan) return false;
-    if (isTemporaryFallback == true) {
-      return _space.transportKind == SyncTransportKind.cloud;
-    }
-    if (isTemporaryFallback == false) return false;
-    return _hasSavedCloudPreference();
-  }
+      isCurrentDeviceRevoked || isAuthorizationUnverified;
 
   Future<bool> _saveNativeDeviceRevocationMarker({
     required String spaceId,
@@ -419,58 +258,7 @@ extension CoupleSpaceStorePart01 on CoupleSpaceStore {
   /// 等待本次撤权触发的轻量独立围栏写盘与断连清凭据完成（绝不等待大快照重试 Timer）。
   Future<void> _awaitPendingRevocationFastFence() async {
     final markerFuture = _nativeRevocationMarkerInFlight;
-    final detachFuture = _revokedDetachInFlight;
-    if (markerFuture == null && detachFuture == null) return;
-    await Future.wait<void>(<Future<void>>[
-      if (markerFuture != null)
-        markerFuture.then((_) {}, onError: (Object _) {}),
-      if (detachFuture != null) detachFuture.catchError((Object _) {}),
-    ]);
-  }
-
-  void _markCurrentDeviceRevoked({
-    String? reason,
-    CloudSyncTransport? sourceTransport,
-    bool flushImmediately = true,
-  }) {
-    final currentSpaceId = _space.spaceId.trim();
-    if (!isPaired || currentSpaceId.isEmpty) return;
-    final cleanReason = reason?.trim();
-    final changed =
-        _revokedDeviceSpaceId != currentSpaceId ||
-        !_revokedDeviceSpaceIds.contains(currentSpaceId) ||
-        (cleanReason != null &&
-            cleanReason.isNotEmpty &&
-            _revokedDeviceReason != cleanReason);
-    _revokedDeviceSpaceId = currentSpaceId;
-    _revokedDeviceSpaceIds.add(currentSpaceId);
-    _unverifiedCloudAuthSpaceId = '';
-    if (sourceTransport != null) {
-      _revokedCloudTransport = sourceTransport;
-    }
-    if (cleanReason != null && cleanReason.isNotEmpty) {
-      _revokedDeviceReason = cleanReason;
-    }
-    _revokedPersistenceGeneration += 1;
-    final int revocationGen = _revokedPersistenceGeneration;
-    _revokedPersistenceDirty = true;
-    if (flushImmediately && enableDiskPersistence) {
-      // 由 _persistRevocationImmediately 统一先单飞落盘独立围栏再串行落盘主快照，避免并发重发两次 IPC。
-      unawaited(_persistRevocationImmediately());
-    } else {
-      if (enableDiskPersistence) {
-        unawaited(
-          _ensureNativeRevocationMarkerPersisted(
-            spaceId: currentSpaceId,
-            reason: _revokedDeviceReason,
-            generation: revocationGen,
-          ),
-        );
-      }
-      if (changed) {
-        _schedulePersist();
-      }
-    }
+    await markerFuture?.catchError((Object _) => false);
   }
 
   void _cancelRevocationPersistRetryTimer() {
@@ -489,8 +277,10 @@ extension CoupleSpaceStorePart01 on CoupleSpaceStore {
     if (_revocationPersistRetryTimer != null) return;
     final delay =
         debugRevocationPersistRetryDelayOverride ??
-        (_revocationPersistRetryAttempts < CoupleSpaceStore._revocationPersistRetryDelays.length
-            ? CoupleSpaceStore._revocationPersistRetryDelays[_revocationPersistRetryAttempts]
+        (_revocationPersistRetryAttempts <
+                CoupleSpaceStore._revocationPersistRetryDelays.length
+            ? CoupleSpaceStore
+                  ._revocationPersistRetryDelays[_revocationPersistRetryAttempts]
             : CoupleSpaceStore._revocationPersistSteadyRetryDelay);
     _revocationPersistRetryAttempts += 1;
     _revocationPersistRetryTimer = Timer(delay, () {
@@ -530,88 +320,11 @@ extension CoupleSpaceStorePart01 on CoupleSpaceStore {
     return saved;
   }
 
-  void _clearPersistedDeviceRevoked({
-    String? spaceId,
-    bool clearNativeMarker = false,
-  }) {
-    final targetSpaceId = (spaceId ?? _space.spaceId).trim();
-    final removedFromSet =
-        targetSpaceId.isNotEmpty &&
-        _revokedDeviceSpaceIds.remove(targetSpaceId);
-    final clearedActive =
-        _revokedDeviceSpaceId.isNotEmpty || _revokedDeviceReason != null;
-    if (targetSpaceId.isEmpty || _unverifiedCloudAuthSpaceId == targetSpaceId) {
-      _unverifiedCloudAuthSpaceId = '';
-    }
-    if (clearNativeMarker && enableDiskPersistence && targetSpaceId.isNotEmpty) {
-      unawaited(_clearNativeDeviceRevocationMarker(spaceId: targetSpaceId));
-    }
-    if (!removedFromSet && !clearedActive) return;
-    if (targetSpaceId.isEmpty || _revokedDeviceSpaceId == targetSpaceId) {
-      _revokedDeviceSpaceId = '';
-      _revokedDeviceReason = null;
-    }
-    _revokedCloudTransport = null;
-    _revokedPersistenceDirty = false;
-    _cancelRevocationPersistRetryTimer();
-    _revocationPersistRetryAttempts = 0;
-    _schedulePersist();
-  }
-
-  /// R2：当前云端分层诊断快照（明确分离后端连通性、登录鉴权态与实时 WS 态）。
-  CloudConnectionDiagnostics? get cloudDiagnostics {
-    final t = _transport;
-    if (t is CloudSyncTransport) return t.diagnostics;
-    if (t == null &&
-        isPaired &&
-        _space.transportKind == SyncTransportKind.cloud) {
-      return _lastCloudDiagnostics;
-    }
-    return null;
-  }
-
-  /// R2：当前云端就绪状态分级（非云端通道或未配对时返回 `unconfigured`）。
-  CloudReadinessState get cloudReadinessState {
-    final diag = cloudDiagnostics;
-    if (_isPersistedDeviceRevokedForCurrentSpace &&
-        (diag == null || !diag.authenticated)) {
-      if (_space.transportKind == SyncTransportKind.cloud || diag != null) {
-        return CloudReadinessState.deviceRevoked;
-      }
-    }
-    return diag?.readiness ?? CloudReadinessState.unconfigured;
-  }
-
-  /// R2：云端后端公开健康检查是否可达（绝不代表已完成设备鉴权）。
-  bool get isCloudBackendReachable =>
-      cloudDiagnostics?.backendReachable ?? false;
-
-  /// R2：当前设备是否已完成云端会话鉴权（通过有效令牌验活）。
-  bool get isCloudAuthenticated => cloudDiagnostics?.authenticated ?? false;
-
-  /// R2：云端实时 WebSocket 链路是否已建立并在线。
-  bool get isCloudRealtimeWebSocketLive =>
-      cloudDiagnostics?.realtimeWebSocketLive ?? false;
-
-  /// 当前设备是否已被吊销授权（综合本地同步引擎吊销、持久化吊销标记与云端 `deviceRevoked` 态）。
   bool get isCurrentDeviceRevoked {
     if (_mergeEngine.isDeviceRevoked(_myDeviceId)) return true;
     if (_isPersistedDeviceRevokedForCurrentSpace) return true;
-    return cloudReadinessState == CloudReadinessState.deviceRevoked;
+    return false;
   }
-
-  /// 当前是否处于允许临时回退至局域网直连的 Cloud 未认证 / 会话过期 / 云服务不可达态（已吊销或冷启授权未确认设备严格返回 `false`）。
-  bool get canFallbackToLanFromCloud {
-    if (!isPaired || _disposed || isOutboundSyncBlocked) return false;
-    final readiness = cloudReadinessState;
-    return readiness == CloudReadinessState.backendReachableUnauthenticated ||
-        readiness == CloudReadinessState.sessionExpired ||
-        readiness == CloudReadinessState.endpointUnreachable;
-  }
-
-  /// 默认 WebDAV 传输工厂（与本 Store 绑定同一原生方法通道）。
-  CoupleSyncTransport Function() get defaultWebDavTransportFactory =>
-      () => WebDavSyncTransport(channel: _syncChannel);
 
   /// 已吊销设备的安全本地退场：严格遵循既有撤权规则，仅清除本机失效云凭据、空间密钥与排他锁，
   /// 安全切回单人本机保存态并完整保留全部本地照片与回忆，绝不向远端广播解绑信号拆散伴侣空间。
@@ -628,11 +341,12 @@ extension CoupleSpaceStorePart01 on CoupleSpaceStore {
       _lanNetworkRevisionNotifier;
   ValueListenable<CoupleSyncProgressSnapshot> get syncProgressListenable =>
       _syncProgressNotifier;
-  ValueListenable<CoupleConnectionBadgeSnapshot> get connectionStateListenable =>
-      _connectionStateNotifier;
+  ValueListenable<CoupleConnectionBadgeSnapshot>
+  get connectionStateListenable => _connectionStateNotifier;
 
   @visibleForTesting
-  int get debugTrackedPhotoBadgeNotifierCount => _photoSyncBadgeNotifiers.length;
+  int get debugTrackedPhotoBadgeNotifierCount =>
+      _photoSyncBadgeNotifiers.length;
 
   void _emitFineGrainedSignals() {
     if (_disposed) return;
@@ -670,201 +384,6 @@ extension CoupleSpaceStorePart01 on CoupleSpaceStore {
       _syncProgressNotifier.value = nextProgress;
     }
     _syncTransferQueueConnectionState();
-  }
-
-  int? get lastWebDavStatusCode => _lastWebDavStatusCode;
-  String? get lastWebDavErrorCode => _lastWebDavErrorCode;
-  String? get lastWebDavErrorMessage => _lastWebDavErrorMessage;
-  int? get _effectiveLastWebDavStatusCode =>
-      _lastWebDavStatusCode ?? (_lastWebDavStatusCodeWasZero ? 0 : null);
-
-  /// 当前 WebDAV 重授权生命周期相位（UI 在 `committing` 期间必须禁止取消、返回、遮罩关闭与提前报超时）。
-  WebDavReauthPhase get webDavReauthPhase => _webDavReauthPhase;
-
-  /// 当前是否处于不可中断的 WebDAV 原生保存与通道提交阶段。
-  bool get isWebDavReauthCommitting =>
-      _webDavReauthPhase == WebDavReauthPhase.committing;
-
-  /// 当前活跃 WebDAV 重授权事务对应的单调提交代际序号（未开始时为 `null`）。
-  int? get activeWebDavCommitGeneration => _activeWebDavCommitGeneration;
-
-  void _setWebDavReauthPhase(WebDavReauthPhase next) {
-    if (_webDavReauthPhase == next) return;
-    _webDavReauthPhase = next;
-    if (!_disposed) {
-      _notifyStoreChanged();
-    }
-  }
-
-  /// 开启一次 WebDAV 重授权生命周期事务，返回单调递增代次令牌并作废先前未提交事务（同时推进提交代际水位线）。
-  int beginWebDavReauth() {
-    final prevGen = _activeWebDavCommitGeneration;
-    if (prevGen != null) {
-      unawaited(
-        WebDavSyncTransport.invalidateCommitGenerationOnChannel(
-          _syncChannel,
-          prevGen,
-        ),
-      );
-    }
-    _webDavReauthSeq += 1;
-    final token = _webDavReauthSeq;
-    final commitGen = WebDavSyncTransport.allocateCommitGeneration();
-    _activeWebDavReauthToken = token;
-    _activeWebDavCommitGeneration = commitGen;
-    _webDavCommitGenerationsByToken[token] = commitGen;
-    if (_webDavCommitGenerationsByToken.length > 16) {
-      final oldestKey = _webDavCommitGenerationsByToken.keys.first;
-      if (oldestKey != token) {
-        _webDavCommitGenerationsByToken.remove(oldestKey);
-      }
-    }
-    _setWebDavReauthPhase(WebDavReauthPhase.idle);
-    return token;
-  }
-
-  /// 判断指定 WebDAV 重授权令牌当前是否仍然有效（未取消、未超时、未被新一次重授权覆盖且未撤权）。
-  bool isWebDavReauthActive(int token) {
-    return !_disposed &&
-        isPaired &&
-        !isOutboundSyncBlocked &&
-        _activeWebDavReauthToken != null &&
-        _activeWebDavReauthToken == token;
-  }
-
-  /// 作废指定（或当前全部）未提交 WebDAV 重授权令牌，并推进原生/Dart 水位线，令迟到保存无法覆盖凭据或接管通道。
-  void cancelWebDavReauth([int? token]) {
-    final int? targetToken = token ?? _activeWebDavReauthToken;
-    final int? invalidatedGen = targetToken != null
-        ? _webDavCommitGenerationsByToken.remove(targetToken)
-        : _activeWebDavCommitGeneration;
-    if (invalidatedGen != null) {
-      unawaited(
-        WebDavSyncTransport.invalidateCommitGenerationOnChannel(
-          _syncChannel,
-          invalidatedGen,
-        ),
-      );
-    }
-    if (token == null || _activeWebDavReauthToken == token) {
-      _activeWebDavReauthToken = null;
-      _activeWebDavCommitGeneration = null;
-      _setWebDavReauthPhase(WebDavReauthPhase.idle);
-    }
-  }
-
-  /// 统一重授权入口：通过共享代次令牌执行先探针验证后原子提交凭据与接管活动通道。
-  Future<bool> reauthorizeWebDav({
-    required int reauthToken,
-    required CoupleSyncTransport transport,
-    required SyncTransportConfig config,
-  }) {
-    final commitGen =
-        _webDavCommitGenerationsByToken[reauthToken] ??
-        _activeWebDavCommitGeneration ??
-        WebDavSyncTransport.allocateCommitGeneration();
-    _webDavCommitGenerationsByToken[reauthToken] = commitGen;
-    final nextExtra = <String, Object?>{
-      ...config.extra,
-      CoupleSpaceStore.webDavReauthTokenExtraKey: reauthToken,
-      WebDavSyncTransport.commitGenerationExtraKey: commitGen,
-    };
-    return connectTransport(
-      transport,
-      configOverride: config.copyWith(extra: nextExtra),
-    );
-  }
-
-  /// 当前 WebDAV 五类精准故障归因（区分为 401/403、DNS、TLS、5xx/网络不可达、本地凭据缺失）。
-  WebDavFailureCategory get webDavFailureCategory {
-    if (!isPaired) return WebDavFailureCategory.none;
-    final t = _transport;
-    final bool inWebDavContext =
-        t?.kind == SyncTransportKind.webdav ||
-        (t == null && _space.transportKind == SyncTransportKind.webdav);
-    if (!inWebDavContext) return WebDavFailureCategory.none;
-    if (t is WebDavSyncTransport &&
-        t.failureCategory != WebDavFailureCategory.none) {
-      return t.failureCategory;
-    }
-    if (_lastWebDavSyncFailed ||
-        _lastWebDavStatusCode != null ||
-        _lastWebDavStatusCodeWasZero ||
-        _lastWebDavErrorCode != null ||
-        _lastWebDavErrorMessage != null) {
-      return WebDavSyncTransport.classifyFailureCategory(
-        statusCode: _effectiveLastWebDavStatusCode,
-        errorCode: _lastWebDavErrorCode,
-        errorMessage: _lastWebDavErrorMessage,
-      );
-    }
-    if (t != null && t.connectionState == SyncTransportConnectionState.error) {
-      return WebDavFailureCategory.serverOrNetworkError;
-    }
-    return WebDavFailureCategory.none;
-  }
-
-  /// 当前 WebDAV 五态健康诊断（非 WebDAV 模式返回 `notApplicable`）。
-  WebDavConnectionHealthState get webDavHealthState {
-    if (!isPaired) return WebDavConnectionHealthState.notApplicable;
-    final t = _transport;
-    final bool inWebDavContext =
-        t?.kind == SyncTransportKind.webdav ||
-        (t == null && _space.transportKind == SyncTransportKind.webdav);
-    if (!inWebDavContext) return WebDavConnectionHealthState.notApplicable;
-    final category = webDavFailureCategory;
-    if (category == WebDavFailureCategory.credentialsMissing) {
-      return WebDavConnectionHealthState.credentialsMissing;
-    }
-    if (category == WebDavFailureCategory.authUnauthorized) {
-      return WebDavConnectionHealthState.credentialsInvalid;
-    }
-    if (category == WebDavFailureCategory.dnsError ||
-        category == WebDavFailureCategory.tlsError ||
-        category == WebDavFailureCategory.serverOrNetworkError ||
-        _lastWebDavSyncFailed ||
-        (t != null && t.connectionState == SyncTransportConnectionState.error)) {
-      return WebDavConnectionHealthState.serviceUnreachable;
-    }
-    if (t == null ||
-        t.kind != SyncTransportKind.webdav ||
-        !t.connectionState.isReadyForTransfer) {
-      return WebDavConnectionHealthState.noActiveTransport;
-    }
-    return WebDavConnectionHealthState.healthy;
-  }
-
-  bool get isWebDavHealthy =>
-      webDavHealthState == WebDavConnectionHealthState.healthy;
-
-  void _clearWebDavFailure() {
-    _lastWebDavStatusCode = null;
-    _lastWebDavStatusCodeWasZero = false;
-    _lastWebDavErrorCode = null;
-    _lastWebDavErrorMessage = null;
-    _lastWebDavSyncFailed = false;
-  }
-
-  void _recordWebDavFailure({
-    int? statusCode,
-    String? errorCode,
-    String? errorMessage,
-  }) {
-    _lastWebDavStatusCode =
-        (statusCode != null && statusCode > 0) ? statusCode : null;
-    _lastWebDavStatusCodeWasZero = statusCode == 0;
-    _lastWebDavErrorCode = errorCode?.trim().isNotEmpty == true
-        ? errorCode!.trim()
-        : null;
-    final cleanMsg = errorMessage?.trim() ?? '';
-    _lastWebDavErrorMessage = cleanMsg.isNotEmpty
-        ? WebDavPathSpec.redactSecrets(cleanMsg)
-        : null;
-    _lastWebDavSyncFailed = true;
-    if (_lastWebDavErrorMessage != null &&
-        _lastWebDavErrorMessage!.isNotEmpty) {
-      _lastTransportDiagnosticError = _lastWebDavErrorMessage;
-    }
   }
 
   /// R6：当前空间是否已完成绑定空间主密钥的 V2 安全纹章验真，且密钥版本匹配当前活跃版本。
@@ -921,10 +440,7 @@ extension CoupleSpaceStorePart01 on CoupleSpaceStore {
   ///
   /// - 若所属相册为 `personal` 私享或未揭晓 `surpriseDraft` 惊喜盲盒，严格返回 `false`；
   /// - 若已挂载 `CoupleLibraryBridge` 但无法在本地图库或同步引擎定位到该公开照片，按 Fail-Closed 返回 `false`。
-  bool isPhotoDeliverableToPartner({
-    required String photoId,
-    String? albumId,
-  }) {
+  bool isPhotoDeliverableToPartner({required String photoId, String? albumId}) {
     final resolved = _resolveDiaryOutboundContext(
       photoId: photoId,
       explicitAlbumId: albumId,
