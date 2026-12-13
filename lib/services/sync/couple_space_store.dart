@@ -1042,6 +1042,15 @@ class CoupleSpaceStore extends ChangeNotifier {
 
   Future<({int pushed, int blocked, String? error})>? _outboundFlushInFlight;
 
+  void _releasePhotoBadgeIfIdle(String id) {
+    if (_disposed) return;
+    final notifier = _photoSyncBadgeNotifiers[id];
+    if (notifier != null && !notifier.hasListeners) {
+      _photoSyncBadgeNotifiers.remove(id);
+      notifier.dispose();
+    }
+  }
+
   ValueListenable<int> photoSyncBadgeListenable(String photoId) {
     final cleanId = photoId.trim();
     return _ScopedCoupleIntValueListenable(
@@ -1055,14 +1064,7 @@ class CoupleSpaceStore extends ChangeNotifier {
           () => ValueNotifier<int>(0),
         );
       },
-      () {
-        if (_disposed || cleanId.isEmpty) return;
-        final notifier = _photoSyncBadgeNotifiers[cleanId];
-        if (notifier != null && !notifier.hasListeners) {
-          _photoSyncBadgeNotifiers.remove(cleanId);
-          notifier.dispose();
-        }
-      },
+      () => _releasePhotoBadgeIfIdle(cleanId),
       () => _photoSyncBadgeNotifiers[cleanId]?.value ?? 0,
     );
   }
@@ -1090,12 +1092,10 @@ class CoupleSpaceStore extends ChangeNotifier {
     if (cleanPhotoId.isNotEmpty) {
       final badge = _photoSyncBadgeNotifiers[cleanPhotoId];
       if (badge != null) {
-        if (!badge.hasListeners) {
-          _photoSyncBadgeNotifiers.remove(cleanPhotoId);
-          badge.dispose();
-        } else {
+        if (badge.hasListeners) {
           badge.value = badge.value + 1;
         }
+        _releasePhotoBadgeIfIdle(cleanPhotoId);
       }
     }
   }

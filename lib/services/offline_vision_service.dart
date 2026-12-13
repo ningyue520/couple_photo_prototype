@@ -20,14 +20,46 @@ import 'sync/couple_space_store.dart';
 /// - `syncSearchIndex({upserts, removePhotoIds, rebuildAll})` -> `{ok, indexedCount, engine}`
 /// - `querySearchIndex({query, limit})` -> `{matches, engine}`
 class OfflineVisionService {
-  static Map<String, List<ExchangeDiaryEntry>> searchableSharedDiary(CoupleSpaceStore? space) {
+  Future<({bool supported, int indexed, int faces, String? error})>
+  getVisionHealthSnapshot() async {
+    try {
+      final raw = await _channel.invokeMapMethod<String, dynamic>(
+        'getVisionHealthSnapshot',
+      );
+      if (raw != null) {
+        return (
+          supported: raw['mlKitSupported'] == true,
+          indexed: raw['indexedCount'] as int,
+          faces: raw['faceCount'] as int,
+          error: raw['errorCode'] as String?,
+        );
+      }
+    } catch (_) {
+      // The host can be absent during an engine restart.
+    }
+    return (supported: false, indexed: 0, faces: 0, error: 'channel');
+  }
+
+  int indexedPhotoCount(AlbumLibraryStore library) =>
+      _collectPublicActiveEntries(library)
+          .where(
+            (e) =>
+                e.photo.isLocalFile &&
+                (e.photo.aiModelVersion ?? 0) >= currentModelVersion,
+          )
+          .length;
+
+  static Map<String, List<ExchangeDiaryEntry>> searchableSharedDiary(
+    CoupleSpaceStore? space,
+  ) {
     if (space == null || !space.isPaired) return const {};
     final engine = space.mergeEngine;
     final entries = <String, List<ExchangeDiaryEntry>>{};
     for (final entry in engine.allDiaryEntries) {
       final canonical = engine.resolveCanonicalPhotoId(entry.photoId);
       final photo = engine.photos[canonical];
-      if (photo == null || !photo.isVisibleTo(space.myMemberId) ||
+      if (photo == null ||
+          !photo.isVisibleTo(space.myMemberId) ||
           photo.layer != SpaceIsolationLayer.shared ||
           engine.albums[photo.albumId]?.layer != SpaceIsolationLayer.shared ||
           engine.diaryLayerById(entry.entryId) != SpaceIsolationLayer.shared) {
@@ -37,6 +69,7 @@ class OfflineVisionService {
     }
     return entries;
   }
+
   OfflineVisionService({MethodChannel? channel})
     : _channel = channel ?? _defaultChannel;
 
@@ -91,6 +124,7 @@ class OfflineVisionService {
   Future<({List<PhotoVisionResult> results, bool supported})> analyzeMediaItems(
     List<({String photoId, String path, bool isAnimated})> items, {
     int modelVersion = currentModelVersion,
+    bool restartAnalysis = false,
   }) async {
     final safePayload = <Map<String, dynamic>>[];
     for (final item in items) {
@@ -114,6 +148,7 @@ class OfflineVisionService {
         <String, dynamic>{
           'items': safePayload,
           'modelVersion': modelVersion,
+          if (restartAnalysis) 'restartAnalysis': true,
         },
       );
       if (raw is! Map) {
@@ -125,7 +160,8 @@ class OfflineVisionService {
       final rawResults = raw['results'];
       final parsed = rawResults is List
           ? rawResults
-                .map(PhotoVisionResult.fromRaw)
+              .where((item) => item is! Map || item['itemError'] != true)
+              .map(PhotoVisionResult.fromRaw)
                 .whereType<PhotoVisionResult>()
                 .toList(growable: false)
           : const <PhotoVisionResult>[];
@@ -156,6 +192,7 @@ class OfflineVisionService {
     AlbumLibraryStore libraryStore,
     MemoryInteractionStore interactionStore, {
     bool forceReindex = false,
+    bool skipEmptySync = false,
   }) async {
     if (!enabledNotifier.value || libraryStore.isStorageFrozen) return;
     if (isRunningNotifier.value && !forceReindex) return;
@@ -171,6 +208,7 @@ class OfflineVisionService {
         })
         .toList(growable: false);
 
+    if (skipEmptySync && pending.isEmpty) return;
     final alreadyDone = candidates.length - pending.length;
     progressNotifier.value = progressNotifier.value.copyWith(
       indexedCount: alreadyDone,
@@ -217,6 +255,7 @@ class OfflineVisionService {
         final response = await analyzeMediaItems(
           batchReq,
           modelVersion: currentModelVersion,
+          restartAnalysis: forceReindex && start == 0,
         );
         if (epoch != _runEpoch) break;
 
@@ -233,7 +272,10 @@ class OfflineVisionService {
           for (final entry in chunk) entry.photo.id: entry.photo.assetPath,
         };
         final updateMap =
-            <String, ({List<String> autoTags, int faceCount, int? modelVersion})>{};
+            <
+              String,
+              ({List<String> autoTags, int faceCount, int? modelVersion})
+            >{};
         final focusByPath = <String, ({double focusX, double focusY})>{};
         var skippedBatch = false;
         for (final item in response.results) {
@@ -313,7 +355,8 @@ class OfflineVisionService {
     for (final entry in entries) {
       final p = entry.photo;
       final whispers = interactionStore.whispersFor(p);
-      final canonical = coupleSpaceStore?.mergeEngine.resolveCanonicalPhotoId(p.id) ?? p.id;
+      final canonical =
+          coupleSpaceStore?.mergeEngine.resolveCanonicalPhotoId(p.id) ?? p.id;
       final sharedDiary = <ExchangeDiaryEntry>[
         ...?diary[canonical],
         ...interactionStore.archivedExchangeDiaryFor(p.id),
@@ -321,12 +364,15 @@ class OfflineVisionService {
       final whispersText = <String>[
         ...whispers.map((w) => w.text.trim()),
         ...sharedDiary.map((e) => e.text.trim()),
-      ]
-          .where((t) => t.isNotEmpty)
-          .join(' ');
-      final hasWhisper = whispers.isNotEmpty || sharedDiary.any((e) => e.text.trim().isNotEmpty);
-      final hasVoice = interactionStore.hasVoiceNote(p.id) || sharedDiary.any((e) => e.hasVoiceNote);
-      final isMutualHeart = isPaired && coupleSpaceStore!.dualHeartStateOf(p.id).isMutual;
+      ].where((t) => t.isNotEmpty).join(' ');
+      final hasWhisper =
+          whispers.isNotEmpty ||
+          sharedDiary.any((e) => e.text.trim().isNotEmpty);
+      final hasVoice =
+          interactionStore.hasVoiceNote(p.id) ||
+          sharedDiary.any((e) => e.hasVoiceNote);
+      final isMutualHeart =
+          isPaired && coupleSpaceStore!.dualHeartStateOf(p.id).isMutual;
       final resolvedCity =
           OfflineGeoCatalog.resolvePhoto(p)?.city.trim() ??
           p.resolvedCity?.trim() ??
@@ -357,9 +403,10 @@ class OfflineVisionService {
         .expand((e) => e.allPhotos)
         .map((p) => p.id)
         .where((id) => id.isNotEmpty);
-    final removals = <String>{...removePhotoIds, ...trashedIds}
-        .where((id) => id.trim().isNotEmpty)
-        .toList(growable: false);
+    final removals = <String>{
+      ...removePhotoIds,
+      ...trashedIds,
+    }.where((id) => id.trim().isNotEmpty).toList(growable: false);
 
     try {
       final raw = await _channel.invokeMethod<Object?>(
@@ -466,9 +513,7 @@ class OfflineVisionService {
       final rawMatches = raw['matches'];
       if (rawMatches is! List) return const <SearchIndexMatch>[];
       return List<SearchIndexMatch>.unmodifiable(
-        rawMatches
-            .map(SearchIndexMatch.fromRaw)
-            .whereType<SearchIndexMatch>(),
+        rawMatches.map(SearchIndexMatch.fromRaw).whereType<SearchIndexMatch>(),
       );
     } on MissingPluginException {
       return const <SearchIndexMatch>[];

@@ -30,6 +30,7 @@ import 'utils/image_providers.dart';
 import 'utils/render_perf_governor.dart';
 import 'utils/scroll_aware_io_scheduler.dart';
 import 'utils/shader_warmup_service.dart';
+import 'widgets/app_responsive_stage.dart';
 import 'widgets/intro_ritual_overlay.dart';
 
 /// V10.0 日夜自适应冷启动占位底色（与原生 styles.xml / values-night/styles.xml 100% 一致，消灭冷启动黑闪）。
@@ -81,7 +82,7 @@ Future<void> main() async {
   SystemChrome.setSystemUIOverlayStyle(
     resolveInitialSystemUiStyle(initialBrightness),
   );
-  runApp(const CouplePhotoApp());
+  runApp(const AppViewportGuard(child: CouplePhotoApp()));
 }
 
 /// 《与你同框》V10.0 全栈体验重塑主入口：
@@ -223,6 +224,8 @@ class _CouplePhotoAppState extends State<CouplePhotoApp>
     _ritualsStore.widgetDeliveryProvider = _resolveWidgetDelivery;
     _coupleSpaceStore.addListener(_onWidgetDeliveryChanged);
     _libraryStore.addListener(_onLibraryChangedForWidgetSync);
+    _libraryStore.addLocalMutationListener(_onImportedPhotos);
+    OfflineVisionService.instance.isRunningNotifier.addListener(_queueImportedPhotos);
     _interactionStore.addListener(_onSearchInteractionsChanged);
     _subscribeLaunchIntents();
 
@@ -247,15 +250,11 @@ class _CouplePhotoAppState extends State<CouplePhotoApp>
   void didChangeMetrics() {
     super.didChangeMetrics();
     if (_disposed || !mounted) return;
-    final views = WidgetsBinding.instance.platformDispatcher.views;
-    if (views.isEmpty) return;
-    final view = views.first;
-    final double dpr = view.devicePixelRatio > 0 ? view.devicePixelRatio : 1.0;
-    final Size logical = Size(
-      view.physicalSize.width / dpr,
-      view.physicalSize.height / dpr,
-    );
-    unawaited(ViewerDisplayController.syncDeviceLogicalSize(logical));
+    final view = View.of(context);
+    if (view.physicalSize.isEmpty || view.devicePixelRatio <= 0) return;
+    unawaited(ViewerDisplayController.syncDeviceLogicalSize(
+      view.physicalSize / view.devicePixelRatio,
+    ));
   }
 
   void _subscribeLaunchIntents() {
@@ -392,6 +391,33 @@ class _CouplePhotoAppState extends State<CouplePhotoApp>
       task,
       settleDelay: const Duration(milliseconds: 250),
       retryOnFailure: retryOnFailure,
+    );
+  }
+
+  bool _pendingVisionImport = false;
+
+  void _onImportedPhotos(LocalLibraryMutationEvent event) {
+    if (event.kind != LocalLibraryMutationKind.albumCreated &&
+        event.kind != LocalLibraryMutationKind.photosAdded) {
+      return;
+    }
+    _pendingVisionImport = true;
+    _queueImportedPhotos();
+  }
+
+  void _queueImportedPhotos() {
+    final service = OfflineVisionService.instance;
+    if (_disposed || !_pendingVisionImport || service.isRunning) return;
+    ScrollAwareIoScheduler.instance.scheduleDeferred(
+      'vision_import_analysis',
+      () async {
+        if (_disposed || _isStorageFrozen || service.isRunning || service.isPaused) return;
+        _pendingVisionImport = false;
+        await service.scheduleIdleIndexing(
+          _libraryStore, _interactionStore, skipEmptySync: true,
+        );
+      },
+      settleDelay: const Duration(milliseconds: 600),
     );
   }
 
@@ -918,6 +944,7 @@ class _CouplePhotoAppState extends State<CouplePhotoApp>
       case AppLifecycleState.resumed:
         _releasePrivacyShield();
         unawaited(OfflineVisionService.instance.resume());
+        _queueImportedPhotos();
         unawaited(_consumeInitialLaunchIntent());
         if (_storesLoaded &&
             !_isStorageFrozen &&
@@ -979,6 +1006,9 @@ class _CouplePhotoAppState extends State<CouplePhotoApp>
     ScrollAwareIoScheduler.instance.cancel('offline_vision_index_sync');
     ScrollAwareIoScheduler.instance.cancel('startup_digest_bootstrap');
     _libraryStore.removeListener(_onLibraryChangedForWidgetSync);
+    _libraryStore.removeLocalMutationListener(_onImportedPhotos);
+    OfflineVisionService.instance.isRunningNotifier.removeListener(_queueImportedPhotos);
+    ScrollAwareIoScheduler.instance.cancel('vision_import_analysis');
     _interactionStore.removeListener(_onSearchInteractionsChanged);
     _ritualsStore.setHiddenPhotoIdsProvider(null);
     _ritualsStore.widgetDeliveryProvider = null;

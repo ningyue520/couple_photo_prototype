@@ -16,6 +16,7 @@ import '../services/backup_archive_service.dart';
 import '../services/diagnostic_log_service.dart';
 import '../services/media_import_service.dart';
 import '../services/memory_interaction_store.dart';
+import 'settings/settings_vision_health_tile.dart';
 import '../services/offline_vision_service.dart';
 import '../services/rituals_store.dart';
 import '../services/sync/couple_space_store.dart';
@@ -1903,6 +1904,12 @@ class _GallerySettingsSheetContentState
                     );
                   })
                   .toList(growable: false),
+            ),
+            SettingsVisionHealthTile(
+              library: widget.libraryStore,
+              interactions: widget.interactionStore,
+              theme: theme,
+              busy: _busy || _auditingStorage,
             ),
           ],
         ],

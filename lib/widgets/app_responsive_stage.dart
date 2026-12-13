@@ -30,7 +30,10 @@ class AppResponsiveStage extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     final double effectiveMaxWidth = maxWidth ?? spec.contentMaxWidth;
-    final double hPad = math.max(0.0, horizontalPadding ?? spec.horizontalPadding);
+    final double hPad = math.max(
+      0.0,
+      horizontalPadding ?? spec.horizontalPadding,
+    );
     final double effectiveTop = math.max(0.0, topPadding);
     final double effectiveBottom = math.max(0.0, bottomPadding);
 
@@ -86,7 +89,10 @@ Widget buildResponsiveStageSliverWrapper({
   double bottomPadding = 0.0,
 }) {
   final double effectiveMaxWidth = maxWidth ?? spec.contentMaxWidth;
-  final double hPad = math.max(0.0, horizontalPadding ?? spec.horizontalPadding);
+  final double hPad = math.max(
+    0.0,
+    horizontalPadding ?? spec.horizontalPadding,
+  );
   final double effectiveTop = math.max(0.0, topPadding);
   final double effectiveBottom = math.max(0.0, bottomPadding);
 
@@ -133,10 +139,71 @@ Widget clampResponsiveTextScale({
   required Widget child,
   double maxScale = 1.25,
 }) {
-  final double safeMax =
-      maxScale.isFinite && maxScale >= 1.0 ? maxScale : 1.0;
+  final double safeMax = maxScale.isFinite && maxScale >= 1.0 ? maxScale : 1.0;
   return MediaQuery.withClampedTextScaling(
     maxScaleFactor: safeMax,
     child: child,
   );
+}
+
+/// Layout constraints are authoritative while embedding metrics settle.
+class AppViewportGuard extends StatefulWidget {
+  const AppViewportGuard({super.key, required this.child});
+  final Widget child;
+  @override
+  State<AppViewportGuard> createState() => _AppViewportGuardState();
+}
+
+class _AppViewportGuardState extends State<AppViewportGuard>
+    with WidgetsBindingObserver {
+  bool _started = false;
+  bool _pending = false;
+
+  @override
+  void initState() {
+    super.initState();
+    WidgetsBinding.instance.addObserver(this);
+    _refreshAfterLayout();
+  }
+
+  @override
+  void dispose() {
+    WidgetsBinding.instance.removeObserver(this);
+    super.dispose();
+  }
+
+  @override
+  void didChangeMetrics() => _refreshAfterLayout();
+  @override
+  void didChangeAppLifecycleState(AppLifecycleState state) {
+    if (state == AppLifecycleState.resumed) _refreshAfterLayout();
+  }
+
+  void _refreshAfterLayout() {
+    if (_pending) return;
+    _pending = true;
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      _pending = false;
+      if (mounted) setState(() {});
+    });
+    WidgetsBinding.instance.scheduleFrame();
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final media = MediaQuery.of(context);
+    return LayoutBuilder(
+      builder: (context, bounds) {
+        final size = bounds.isTight && bounds.biggest.isFinite
+            ? bounds.biggest
+            : media.size;
+        if (!_started && size.isEmpty) return const SizedBox.shrink();
+        _started = true;
+        return MediaQuery(
+          data: media.copyWith(size: size),
+          child: widget.child,
+        );
+      },
+    );
+  }
 }

@@ -103,8 +103,28 @@ class OfflineVisionIndexController(
     private var imageLabeler: ImageLabeler? = null
     private var faceDetector: FaceDetector? = null
 
+    // Worker writes only aggregate evidence. A snapshot never initializes ML Kit.
+    @Volatile private var indexedCount = 0
+    @Volatile private var lastFaceCount = 0
+    @Volatile private var visionError: String? = null
+
+    private fun getVisionHealthSnapshot() = mapOf(
+        "mlKitSupported" to (mlKitSupported && indexedCount > 0),
+        "indexedCount" to indexedCount,
+        "faceCount" to lastFaceCount,
+        "hasDetectedFace" to (lastFaceCount > 0),
+        "errorCode" to visionError,
+    )
+
+    private fun resetEvidence() {
+        indexedCount = 0
+        lastFaceCount = 0
+        visionError = null
+    }
+
     fun onMethodCall(call: MethodCall, result: MethodChannel.Result) {
         when (call.method) {
+            "getVisionHealthSnapshot" -> result.success(getVisionHealthSnapshot())
             "analyzeBatch" -> handleAnalyzeBatch(call, result)
             "pauseAnalysis" -> {
                 userPaused.set(true)
@@ -129,6 +149,7 @@ class OfflineVisionIndexController(
     }
 
     fun clearSearchIndex() {
+        visionExecutor.execute { resetEvidence() }
         indexDbExecutor.execute {
             try {
                 searchIndexDb.clearAll()
@@ -195,10 +216,20 @@ class OfflineVisionIndexController(
             return
         }
 
+        val restart = call.argument<Boolean>("restartAnalysis") == true
         visionExecutor.execute {
             val payload = try {
+                if (restart) {
+                    resetEvidence()
+                    if (!mlKitSupported) {
+                        runCatching { imageLabeler?.close() }
+                        runCatching { faceDetector?.close() }
+                        mlKitInitAttempted = false
+                    }
+                }
                 analyzeBatchOnWorker(parsed)
             } catch (error: Throwable) {
+                visionError = "batch"
                 ErrorClassifier.DiagnosticRing.record(
                     "vision_index",
                     "analyze_batch",
@@ -206,7 +237,7 @@ class OfflineVisionIndexController(
                 )
                 mapOf(
                     "results" to parsed.map { skippedPayload(it.photoId) },
-                    "supported" to mlKitSupported,
+                    "supported" to false,
                 )
             }
             postResult(result, payload)
@@ -225,12 +256,14 @@ class OfflineVisionIndexController(
         val results = ArrayList<Map<String, Any>>(items.size)
         for ((index, item) in items.withIndex()) {
             if (isPausedOrStopped() || storageGate?.isExclusiveActive == true || isBatteryTooLowForInference()) {
+                if (visionError == null) visionError = "paused"
                 results.add(skippedPayload(item.photoId))
                 continue
             }
 
             if (!VisionLabelMapper.isAllowedVisionPath(item.path)) {
-                results.add(emptyTaggedPayload(item.photoId))
+                visionError = "path"
+                results.add(failedItem(item.photoId))
                 continue
             }
 
@@ -266,7 +299,9 @@ class OfflineVisionIndexController(
             faceDetector = FaceDetection.getClient(faceOptions)
             mlKitSupported = true
         } catch (error: Throwable) {
+            visionError = "init"
             mlKitSupported = false
+            runCatching { imageLabeler?.close() }
             imageLabeler = null
             faceDetector = null
             ErrorClassifier.DiagnosticRing.record(
@@ -287,8 +322,12 @@ class OfflineVisionIndexController(
         val decoded = try {
             decodeSampledBitmapForVision(item.path)
         } catch (_: StorageFrozenException) {
+            visionError = "paused"
             return skippedPayload(item.photoId)
-        } ?: return emptyTaggedPayload(item.photoId)
+        } ?: run {
+            visionError = "decode"
+            return failedItem(item.photoId)
+        }
         val bitmap = decoded.bitmap
         try {
             val inputImage = InputImage.fromBitmap(bitmap, decoded.rotationDegrees)
@@ -296,21 +335,23 @@ class OfflineVisionIndexController(
                 val labels = Tasks.await(labeler.process(inputImage), MLKIT_TASK_TIMEOUT_SEC, TimeUnit.SECONDS)
                 labels.map { VisionLabelMapper.RawLabel(text = it.text, confidence = it.confidence) }
             } catch (error: Throwable) {
+                visionError = "label"
                 if (isFatalMlKitUnavailableError(error)) {
                     mlKitSupported = false
                     return skippedPayload(item.photoId)
                 }
-                emptyList()
+                return failedItem(item.photoId)
             }
 
             val faces = try {
                 Tasks.await(detector.process(inputImage), MLKIT_TASK_TIMEOUT_SEC, TimeUnit.SECONDS)
             } catch (error: Throwable) {
+                visionError = "face"
                 if (isFatalMlKitUnavailableError(error)) {
                     mlKitSupported = false
                     return skippedPayload(item.photoId)
                 }
-                emptyList()
+                return failedItem(item.photoId)
             }
             val faceCount = faces.size
             val uprightWidth = if (decoded.rotationDegrees == 90 || decoded.rotationDegrees == 270) {
@@ -347,13 +388,16 @@ class OfflineVisionIndexController(
                 resultMap["focusX"] = faceFocus.focusX
                 resultMap["focusY"] = faceFocus.focusY
             }
+            if (faceCount > 0) lastFaceCount = faceCount
+            indexedCount++
             return resultMap
         } catch (error: Throwable) {
+            visionError = "inference"
             if (isFatalMlKitUnavailableError(error)) {
                 mlKitSupported = false
                 return skippedPayload(item.photoId)
             }
-            return emptyTaggedPayload(item.photoId)
+            return failedItem(item.photoId)
         } finally {
             try {
                 if (!bitmap.isRecycled) {
@@ -507,18 +551,14 @@ class OfflineVisionIndexController(
         }
     }
 
+    // An unreadable item must not suspend every later batch like a lifecycle pause.
+    private fun failedItem(photoId: String) = skippedPayload(photoId) + ("itemError" to true)
+
     private fun skippedPayload(photoId: String): Map<String, Any> = mapOf(
         "photoId" to photoId,
         "autoTags" to emptyList<String>(),
         "faceCount" to 0,
         "skipped" to true,
-    )
-
-    private fun emptyTaggedPayload(photoId: String): Map<String, Any> = mapOf(
-        "photoId" to photoId,
-        "autoTags" to emptyList<String>(),
-        "faceCount" to 0,
-        "skipped" to false,
     )
 
     private fun handleSyncSearchIndex(call: MethodCall, result: MethodChannel.Result) {

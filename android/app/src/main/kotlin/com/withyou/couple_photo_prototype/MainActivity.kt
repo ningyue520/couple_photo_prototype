@@ -356,12 +356,25 @@ class MainActivity : FlutterFragmentActivity() {
 
     override fun onAttachedToWindow() {
         super.onAttachedToWindow()
+        requestViewportSync()
         applyPreferredHighRefreshRate()
     }
 
     override fun onConfigurationChanged(newConfig: Configuration) {
         super.onConfigurationChanged(newConfig)
+        requestViewportSync()
         applyPreferredHighRefreshRate()
+    }
+
+    // Let FlutterView consume insets itself after the window manager commits its bounds.
+    private fun requestViewportSync() {
+        val decor = window.decorView
+        decor.postOnAnimation {
+            if (!isDestroyed && decor.isAttachedToWindow) {
+                decor.requestApplyInsets()
+                decor.requestLayout()
+            }
+        }
     }
 
     override fun configureFlutterEngine(flutterEngine: FlutterEngine) {
@@ -1839,6 +1852,7 @@ class MainActivity : FlutterFragmentActivity() {
     override fun onResume() {
         super.onResume()
         resumed = true
+        requestViewportSync()
         applyPreferredHighRefreshRate()
         registerTilt()
         updatePlayback()

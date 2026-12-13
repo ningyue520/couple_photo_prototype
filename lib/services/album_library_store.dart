@@ -512,15 +512,7 @@ class AlbumLibraryStore extends ChangeNotifier {
         );
         return notifier;
       },
-      () {
-        if (_disposed) return;
-        final notifier = _albumRevisionNotifiers[normalized];
-        if (notifier != null && !notifier.hasListeners) {
-          _albumRevisionNotifiers.remove(normalized);
-          _albumTrackedSignatures.remove(normalized);
-          notifier.dispose();
-        }
-      },
+      () => _releaseAlbumNotifierIfIdle(normalized),
       () => _albumRevisionNotifiers[normalized]?.value ?? 0,
     );
   }
@@ -595,6 +587,7 @@ class AlbumLibraryStore extends ChangeNotifier {
       if (prevSig != nextSig) {
         _albumTrackedSignatures[normalized] = nextSig;
         notifier.value = notifier.value + 1;
+        _releaseAlbumNotifierIfIdle(normalized);
       }
       return;
     }
@@ -611,6 +604,7 @@ class AlbumLibraryStore extends ChangeNotifier {
       if (prevSig != nextSig) {
         _albumTrackedSignatures[albumId] = nextSig;
         notifier.value = notifier.value + 1;
+        _releaseAlbumNotifierIfIdle(albumId);
       }
     }
   }
