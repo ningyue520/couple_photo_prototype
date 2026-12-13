@@ -779,6 +779,9 @@ extension _PhotoViewerPart04 on _PhotoViewerPageState {
                             .whispersFor(currentPhoto);
                         final history = widget.interactionStore.archivedExchangeDiaryFor(currentPhoto.id);
                         return FloatingCrystalPostcard(
+                          header: widget.coupleSpaceStore == null ? null : ViewerDeliveryPostmarkCard(
+                            library:widget.libraryStore, store:widget.coupleSpaceStore!,rituals:widget.ritualsStore,
+                            photoId:currentPhoto.id, theme:theme, letterId:widget.deliveryLetterId),
                           photo: currentPhoto,
                           whispers: whispers,
                           activeAuthor: effectiveAuthor,

@@ -6,6 +6,9 @@ import '../models/album_model.dart';
 import '../models/rituals_model.dart';
 import '../services/album_library_store.dart';
 import '../services/rituals_store.dart';
+import '../services/sync/couple_space_store.dart';
+import '../services/memory_interaction_store.dart';
+import 'widget_delivery_history_section.dart';
 import '../theme/app_theme.dart';
 import '../theme/gallery_theme_pack.dart';
 import '../theme/theme_typography.dart';
@@ -26,6 +29,8 @@ Future<void> showWidgetStudioSheet(
   required AdaptivePhotoTheme theme,
   required AlbumLibraryStore libraryStore,
   required RitualsStore ritualsStore,
+  CoupleSpaceStore? couple,
+  MemoryInteractionStore? interactions,
 }) {
   V3HapticsBridge.trigger('light_tap');
   return showGalleryModalSheet<void>(
@@ -44,6 +49,8 @@ Future<void> showWidgetStudioSheet(
       theme: theme,
       libraryStore: libraryStore,
       ritualsStore: ritualsStore,
+      couple: couple,
+      interactions: interactions,
     ),
   );
 }
@@ -53,11 +60,15 @@ class _WidgetStudioSheet extends StatefulWidget {
     required this.theme,
     required this.libraryStore,
     required this.ritualsStore,
+    this.couple,
+    this.interactions,
   });
 
   final AdaptivePhotoTheme theme;
   final AlbumLibraryStore libraryStore;
   final RitualsStore ritualsStore;
+  final CoupleSpaceStore? couple;
+  final MemoryInteractionStore? interactions;
 
   @override
   State<_WidgetStudioSheet> createState() => _WidgetStudioSheetState();
@@ -355,6 +366,10 @@ class _WidgetStudioSheetState extends State<_WidgetStudioSheet> {
                           ),
                         ),
                         const SizedBox(height: 18),
+                        if (widget.couple != null && widget.interactions != null)
+                          WidgetDeliveryHistorySection(
+                            library: widget.libraryStore, store: widget.couple!,
+                            rituals: widget.ritualsStore, interactions: widget.interactions!, theme: theme),
                         // 皮肤选择
                         _sectionLabel('纯色皮肤', theme),
                         const SizedBox(height: 8),

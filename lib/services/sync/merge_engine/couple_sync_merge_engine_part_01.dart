@@ -276,11 +276,10 @@ extension CoupleSyncMergeEnginePart01 on CoupleSyncMergeEngine {
     return _diaryById[clean];
   }
 
-  ExchangeDiaryEntry? latestWidgetDelivery({
+  Iterable<ExchangeDiaryEntry> widgetDeliveries({
     required String fromMemberId,
     required String viewerMemberId,
-  }) {
-    ExchangeDiaryEntry? latest;
+  }) sync* {
     for (final entry in _diaryById.values) {
       if (!entry.widgetDelivery ||
           entry.authorMemberId != fromMemberId ||
@@ -295,6 +294,16 @@ extension CoupleSyncMergeEnginePart01 on CoupleSyncMergeEngine {
       }
       final album = _albums[photo.albumId];
       if (album == null || album.layer != SpaceIsolationLayer.shared) continue;
+      yield entry;
+    }
+  }
+
+  ExchangeDiaryEntry? latestWidgetDelivery({
+    required String fromMemberId,
+    required String viewerMemberId,
+  }) {
+    ExchangeDiaryEntry? latest;
+    for (final entry in widgetDeliveries(fromMemberId: fromMemberId, viewerMemberId: viewerMemberId)) {
       if (latest == null ||
           entry.createdAtMs > latest.createdAtMs ||
           (entry.createdAtMs == latest.createdAtMs &&

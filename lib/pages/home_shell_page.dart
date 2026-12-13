@@ -2035,6 +2035,7 @@ class _HomeShellPageState extends State<HomeShellPage>
     }
     await showWidgetStudioSheet(
       context,
+      couple: widget.coupleSpaceStore, interactions: widget.interactionStore,
       theme: theme,
       libraryStore: widget.libraryStore,
       ritualsStore: rituals,

@@ -59,6 +59,8 @@ class RitualsStore extends ChangeNotifier {
   bool? _lastKnownNotificationPermissionGranted;
 
   /// 注册「仅对我隐藏」照片 ID 提供者（供桌面小组件快照自动过滤隐藏照片，向后兼容）。
+  Set<String> get widgetHiddenPhotoIds => _hiddenPhotoIdsProvider?.call() ?? const {};
+
   void setHiddenPhotoIdsProvider(Set<String> Function()? provider) {
     _hiddenPhotoIdsProvider = provider;
   }

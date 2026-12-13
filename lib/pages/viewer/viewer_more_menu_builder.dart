@@ -3,7 +3,7 @@ import 'dart:async';
 import 'package:material_ui/material_ui.dart';
 
 import '../../models/album_model.dart';
-import '../../models/couple_space_model.dart';
+import 'viewer_delivery_postmark_card.dart';
 import '../../models/time_capsule_model.dart';
 import '../../services/album_library_store.dart';
 import '../../services/media_import_service.dart';
@@ -102,48 +102,8 @@ Future<void> showViewerMoreActionsMenu({
     );
   }
 
-  Future<void> deliverToWidget() async {
-    final store = coupleSpaceStore;
-    if (store == null || !context.mounted) return;
-    String draft = '';
-    final note = await showDialog<String>(
-      context: context,
-      builder: (dialogContext) => AlertDialog(
-        title: const Text('投递到 TA 桌面'),
-        content: TextField(
-          maxLength: ExchangeDiaryEntry.maxWidgetNoteLength,
-          onChanged: (value) => draft = value,
-          decoration: const InputDecoration(hintText: '留一张小纸条（选填）'),
-        ),
-        actions: <Widget>[
-          TextButton(onPressed: () => Navigator.pop(dialogContext), child: const Text('取消')),
-          FilledButton(onPressed: () => Navigator.pop(dialogContext, draft), child: const Text('投递')),
-        ],
-      ),
-    );
-    if (note == null || !context.mounted) return;
-    var queued = false;
-    try {
-      final result = await store.appendExchangeDiary(
-        photoId: entry.photo.id,
-        albumId: entry.album.albumId,
-        text: note,
-        widgetDelivery: true,
-      );
-      queued = result.didMutateState;
-    } on Exception {
-      queued = false;
-    } on StateError {
-      queued = false;
-    }
-    if (!context.mounted) return;
-    GlassToast.show(
-      context,
-      queued ? '已加入投递，连线后送到 TA 桌面' : '投递失败，请确认照片仍在共享相册',
-      theme: theme,
-      icon: Icons.widgets_outlined,
-    );
-  }
+  Future<void> deliverToWidget() => sendWidgetDelivery(context, entry, libraryStore,
+      coupleSpaceStore, ritualsStore, theme);
 
   void openEditMeta() {
     if (!context.mounted) return;
@@ -224,6 +184,7 @@ Future<void> showViewerMoreActionsMenu({
         }
         await showWidgetStudioSheet(
           context,
+          couple: coupleSpaceStore, interactions: interactionStore,
           theme: theme,
           libraryStore: libraryStore,
           ritualsStore: store,

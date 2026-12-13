@@ -1123,6 +1123,7 @@ class _GallerySettingsSheetContentState
     if (provided != null) {
       await showWidgetStudioSheet(
         hostCtx,
+        couple: widget.coupleSpaceStore, interactions: widget.interactionStore,
         theme: _liveTheme,
         libraryStore: widget.libraryStore,
         ritualsStore: provided,
@@ -1135,6 +1136,7 @@ class _GallerySettingsSheetContentState
       if (!hostCtx.mounted) return;
       await showWidgetStudioSheet(
         hostCtx,
+        couple: widget.coupleSpaceStore, interactions: widget.interactionStore,
         theme: _liveTheme,
         libraryStore: widget.libraryStore,
         ritualsStore: fallbackStore,

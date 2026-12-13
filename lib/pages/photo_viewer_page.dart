@@ -56,6 +56,7 @@ import 'viewer/viewer_display_controller.dart';
 import 'viewer/viewer_more_menu_builder.dart';
 import 'viewer/viewer_overlay_chrome.dart';
 import 'viewer/viewer_postcard_back.dart';
+import 'viewer/viewer_delivery_postmark_card.dart';
 
 part 'photo_viewer/photo_viewer_models_part.dart';
 part 'photo_viewer/photo_viewer_part_01.dart';
@@ -87,11 +88,13 @@ class PhotoViewerPage extends StatefulWidget {
     this.coupleSpaceStore,
     this.initialCoViewing = false,
     this.initialPhotoBack = false,
+    this.deliveryLetterId,
   });
 
   final List<LibraryPhotoEntry> entries;
   final int initialIndex;
   final bool initialPhotoBack;
+  final String? deliveryLetterId;
   final MemoryInteractionStore interactionStore;
   final AlbumLibraryStore libraryStore;
   final Map<String, ImageProvider> thumbnailProviders;
