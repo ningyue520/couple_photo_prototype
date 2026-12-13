@@ -3,7 +3,8 @@
 -keep class io.flutter.plugin.** { *; }
 -keep class io.flutter.util.** { *; }
 -keep class io.flutter.view.** { *; }
--keep class io.flutter.** { *; }
+-keep class io.flutter.embedding.android.FlutterActivity { *; }
+-keep class io.flutter.embedding.engine.** { *; }
 -keep class io.flutter.plugins.** { *; }
 -dontwarn io.flutter.embedding.**
 -dontwarn io.flutter.plugin.**
@@ -37,10 +38,10 @@
 -keep class com.withyou.couple_photo_prototype.WithYouWidget4x2Provider { *; }
 -keep class com.withyou.couple_photo_prototype.WithYouWidget4x4Provider { *; }
 -keep class com.withyou.couple_photo_prototype.OverlayCameraController { *; }
--keep class com.withyou.couple_photo_prototype.OverlayCameraMath { *; }
+-keep,allowshrinking,allowoptimization class com.withyou.couple_photo_prototype.OverlayCameraMath { *; }
 -keep class com.withyou.couple_photo_prototype.OverlayComposeEngine { *; }
--keep class com.withyou.couple_photo_prototype.OverlayComposeMath { *; }
--keep class com.withyou.couple_photo_prototype.OverlayComposeMath$** { *; }
+-keep,allowshrinking,allowoptimization class com.withyou.couple_photo_prototype.OverlayComposeMath { *; }
+-keep,allowshrinking,allowoptimization class com.withyou.couple_photo_prototype.OverlayComposeMath$** { *; }
 -keep class com.withyou.couple_photo_prototype.OfflineVisionIndexController { *; }
 -keep class com.withyou.couple_photo_prototype.LibrarySearchIndexDb { *; }
 -keep class com.withyou.couple_photo_prototype.VisionLabelMapper { *; }
@@ -54,7 +55,7 @@
 -keep class com.withyou.couple_photo_prototype.StorageMaintenanceGate { *; }
 -keep class com.withyou.couple_photo_prototype.LibraryStateDb { *; }
 -keep class com.withyou.couple_photo_prototype.LibraryStateDb$** { *; }
--keep class com.withyou.couple_photo_prototype.LibraryStateWalSpec { *; }
+-keep,allowshrinking,allowoptimization class com.withyou.couple_photo_prototype.LibraryStateWalSpec { *; }
 -keep class com.withyou.couple_photo_prototype.HapticCompositionEngine { *; }
 -keep class com.withyou.couple_photo_prototype.HapticCueCatalog { *; }
 -keep class com.withyou.couple_photo_prototype.HapticThrottleGate { *; }
@@ -72,23 +73,32 @@
 -keep class com.withyou.couple_photo_prototype.CoupleCryptoEngine { *; }
 -keep class com.withyou.couple_photo_prototype.CoupleCryptoEngine$** { *; }
 -keep class com.withyou.couple_photo_prototype.SyncSecurityGuard { *; }
--keep class com.withyou.couple_photo_prototype.LibraryRelationalSpec { *; }
--keep class com.withyou.couple_photo_prototype.LibraryRelationalSpec$** { *; }
+-keep,allowshrinking,allowoptimization class com.withyou.couple_photo_prototype.LibraryRelationalSpec { *; }
+-keep,allowshrinking,allowoptimization class com.withyou.couple_photo_prototype.LibraryRelationalSpec$** { *; }
 -keep class com.withyou.couple_photo_prototype.LibraryRelationalDb { *; }
--keep class com.withyou.couple_photo_prototype.ThumbPyramidSpec { *; }
--keep class com.withyou.couple_photo_prototype.ThumbPyramidSpec$** { *; }
+-keep,allowshrinking,allowoptimization class com.withyou.couple_photo_prototype.ThumbPyramidSpec { *; }
+-keep,allowshrinking,allowoptimization class com.withyou.couple_photo_prototype.ThumbPyramidSpec$** { *; }
 -keep class com.withyou.couple_photo_prototype.ThumbPyramidCache { *; }
--keep class com.withyou.couple_photo_prototype.LanSyncProtocolSpec { *; }
--keep class com.withyou.couple_photo_prototype.LanSyncProtocolSpec$** { *; }
+-keep,allowshrinking,allowoptimization class com.withyou.couple_photo_prototype.LanSyncProtocolSpec { *; }
+-keep,allowshrinking,allowoptimization class com.withyou.couple_photo_prototype.LanSyncProtocolSpec$** { *; }
 -keep class com.withyou.couple_photo_prototype.LanSyncServerController { *; }
 -keep class com.withyou.couple_photo_prototype.LanSyncServerController$** { *; }
--keep class com.withyou.couple_photo_prototype.WebDavSyncSpec { *; }
--keep class com.withyou.couple_photo_prototype.WebDavSyncSpec$** { *; }
+-keep,allowshrinking,allowoptimization class com.withyou.couple_photo_prototype.WebDavSyncSpec { *; }
+-keep,allowshrinking,allowoptimization class com.withyou.couple_photo_prototype.WebDavSyncSpec$** { *; }
 -keep class com.withyou.couple_photo_prototype.WebDavSyncController { *; }
 -keep class com.withyou.couple_photo_prototype.WebDavSyncController$** { *; }
--keep class com.withyou.couple_photo_prototype.CoupleSyncChannelSpec { *; }
+-keep,allowshrinking,allowoptimization class com.withyou.couple_photo_prototype.CoupleSyncChannelSpec { *; }
 -keep class com.withyou.couple_photo_prototype.CoupleSyncChannelController { *; }
 
+-keep,allowshrinking,allowoptimization class com.withyou.couple_photo_prototype.LanSyncServerSessionExtKt { *; }
+-keep,allowshrinking,allowoptimization class com.withyou.couple_photo_prototype.LanSyncServerInboundExtKt { *; }
+-keep,allowshrinking,allowoptimization class com.withyou.couple_photo_prototype.LanSyncServerDiscoveryExtKt { *; }
+-keep,allowshrinking,allowoptimization class com.withyou.couple_photo_prototype.CoupleSyncChannelSpec$** { *; }
+-keep,allowshrinking,allowoptimization class com.withyou.couple_photo_prototype.CoupleSyncChannelCryptoExtKt { *; }
+-keep,allowshrinking,allowoptimization class com.withyou.couple_photo_prototype.CoupleSyncChannelSecurityExtKt { *; }
+-keep,allowshrinking,allowoptimization class com.withyou.couple_photo_prototype.CoupleSyncChannelDbAndMediaExtKt { *; }
+-keep,allowshrinking,allowoptimization class com.withyou.couple_photo_prototype.CoupleSyncChannelLanExtKt { *; }
+-keep,allowshrinking,allowoptimization class com.withyou.couple_photo_prototype.CoupleSyncChannelWebDavAndEventsExtKt { *; }
 # V11.1 纯离线轻量 ZXing Core 扫码引擎保活（仅保留扫码解码核心与被引用的 qrcode 路径，allowshrinking 让 R8 彻底剔除未用的 Encoder/1D/PDF417/Aztec/DataMatrix）
 -keep class com.withyou.couple_photo_prototype.QrScannerController { *; }
 -keep class com.withyou.couple_photo_prototype.QrScannerController$** { *; }
