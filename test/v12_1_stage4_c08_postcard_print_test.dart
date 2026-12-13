@@ -356,7 +356,7 @@ void main() {
       );
       expect(find.text('等 3 条悄悄话'), findsOneWidget);
 
-      // 切换到杂志胶片卡同样完整保留 2 行标题与 2 行悄悄话，且零溢出
+      // 切换到杂志胶片卡同样完整保留 2 行标题、2 行悄悄话与「等 3 条悄悄话」计数，且零溢出
       await tester.tap(find.text('杂志胶片卡'));
       await tester.pumpAndSettle();
       expect(tester.takeException(), isNull);
@@ -372,6 +372,24 @@ void main() {
       );
       expect(filmCaption.maxLines, 2);
       expect(filmWhisper.maxLines, 2);
+      expect(
+        find.byKey(const Key('postcard_film_whisper_count_text')),
+        findsOneWidget,
+      );
+      expect(find.text('等 3 条悄悄话'), findsOneWidget);
+      // 校验胶片卡悄悄话计数与声纹印章均位于卡片内部零越界
+      final filmCardRect = tester.getRect(
+        find.byKey(const ValueKey<String>('film_card')),
+      );
+      final filmCountRect = tester.getRect(
+        find.byKey(const Key('postcard_film_whisper_count_text')),
+      );
+      final filmStampRect = tester.getRect(
+        find.byKey(const Key('postcard_voice_waveform_stamp')),
+      );
+      expect(filmCountRect.height, greaterThan(0));
+      expect(filmCountRect.bottom, lessThanOrEqualTo(filmCardRect.bottom));
+      expect(filmStampRect.bottom, lessThanOrEqualTo(filmCardRect.bottom));
       await tester.tap(find.byTooltip('关闭'));
       await tester.pumpAndSettle();
 
@@ -1244,7 +1262,25 @@ void main() {
       await tester.tap(find.byTooltip('关闭'));
       await tester.pumpAndSettle();
 
-      // 3) 本地 14 秒留声在弹窗打开并开启声纹期间被实际收回 -> 实时清除且后续导出零残留过时印章
+      // 3) 本地 14 秒留声：先导出带声纹印章的 PNG，再在弹窗打开期间实际收回本地录音并导出，
+      //    通过解码 PNG 逐像素对比（带印章 PNG vs 收回后 PNG vs 纯净无留声基准 PNG）实证导出图绝无旧声纹像素
+      Future<Uint8List> triggerSaveAndCapturePng() async {
+        final beforeCount = savePostcardCalls;
+        savedPngBytes = null;
+        await tester.tap(find.text('保存到相册'));
+        await tester.pump(const Duration(milliseconds: 300));
+        for (var i = 0; i < 25 && savePostcardCalls == beforeCount; i++) {
+          await tester.runAsync(
+            () => Future<void>.delayed(const Duration(milliseconds: 20)),
+          );
+          await tester.pump(const Duration(milliseconds: 100));
+        }
+        expect(savePostcardCalls, beforeCount + 1);
+        expect(savedPngBytes, isNotNull);
+        expect(savedPngBytes!.length, greaterThan(64));
+        return Uint8List.fromList(savedPngBytes!);
+      }
+
       interactions.setVoiceNote(
         localRecalledPhoto.id,
         VoiceNoteAttachment(
@@ -1280,10 +1316,36 @@ void main() {
         findsOneWidget,
       );
 
-      // 实际收回本地留声
+      // 记录声纹印章在明信片画布中的归一化矩形范围，随后导出带声纹 PNG
+      final cardRectWithStamp = tester.getRect(
+        find.byKey(const ValueKey<String>('polaroid_card')),
+      );
+      final stampRectInCard = tester.getRect(
+        find.byKey(const Key('postcard_voice_waveform_stamp')),
+      );
+      final double relLeft =
+          ((stampRectInCard.left - cardRectWithStamp.left) /
+                  cardRectWithStamp.width)
+              .clamp(0.0, 1.0);
+      final double relTop =
+          ((stampRectInCard.top - cardRectWithStamp.top) /
+                  cardRectWithStamp.height)
+              .clamp(0.0, 1.0);
+      final double relRight =
+          ((stampRectInCard.right - cardRectWithStamp.left) /
+                  cardRectWithStamp.width)
+              .clamp(0.0, 1.0);
+      final double relBottom =
+          ((stampRectInCard.bottom - cardRectWithStamp.top) /
+                  cardRectWithStamp.height)
+              .clamp(0.0, 1.0);
+
+      final withStampPng = await triggerSaveAndCapturePng();
+
+      // 实际收回本地留声（不等待 pumpAndSettle，直接触发导出以同时实证导出前强复验重绘路径）
       final removed = interactions.removeVoiceNote(localRecalledPhoto.id);
       expect(removed, isNotNull);
-      await tester.pumpAndSettle();
+      final afterRecallPng = await triggerSaveAndCapturePng();
       expect(
         find.byKey(const Key('postcard_voice_waveform_stamp')),
         findsNothing,
@@ -1292,27 +1354,101 @@ void main() {
         find.byKey(const Key('postcard_voice_stamp_switch')),
         findsNothing,
       );
-
-      // 点击「保存到相册」验证收回后导出正常且不包含声纹印章
-      await tester.tap(find.text('保存到相册'));
-      await tester.pump(const Duration(milliseconds: 300));
-      for (var i = 0; i < 20 && savePostcardCalls == 0; i++) {
-        await tester.runAsync(
-          () => Future<void>.delayed(const Duration(milliseconds: 20)),
-        );
-        await tester.pump(const Duration(milliseconds: 100));
-      }
-      expect(savePostcardCalls, 1);
-      expect(savedPngBytes, isNotNull);
-      expect(savedPngBytes!.length, greaterThan(64));
-      expect(
-        find.byKey(const Key('postcard_voice_waveform_stamp')),
-        findsNothing,
-      );
       expect(tester.takeException(), isNull);
 
       await tester.tap(find.byTooltip('关闭'));
       await tester.pumpAndSettle();
+
+      // 重新打开同一张已无留声照片的弹窗，导出纯净无声纹基准 PNG
+      unawaited(
+        showPostcardExportSheet(
+          hostContext,
+          entry: LibraryPhotoEntry(album: album, photo: localRecalledPhoto),
+          libraryStore: library,
+          interactionStore: interactions,
+          theme: AdaptivePhotoTheme.fallbackDark,
+        ),
+      );
+      await tester.pumpAndSettle();
+      expect(
+        find.byKey(const Key('postcard_voice_stamp_switch')),
+        findsNothing,
+      );
+      final baselineCleanPng = await triggerSaveAndCapturePng();
+      await tester.tap(find.byTooltip('关闭'));
+      await tester.pumpAndSettle();
+
+      // 像素级解码实证：
+      // (a) withStampPng 与 afterRecallPng 在原声纹印章区域存在大量显著像素差异；
+      // (b) afterRecallPng 与纯净无声纹 baselineCleanPng 逐像素 100% 一致（零旧声纹残留）。
+      final pixelStats = (await tester.runAsync(() async {
+        final imgWithStamp = await _decodePng(withStampPng);
+        final imgAfterRecall = await _decodePng(afterRecallPng);
+        final imgBaseline = await _decodePng(baselineCleanPng);
+        try {
+          final w = imgWithStamp.width;
+          final h = imgWithStamp.height;
+          expect(imgAfterRecall.width, w);
+          expect(imgAfterRecall.height, h);
+          expect(imgBaseline.width, w);
+          expect(imgBaseline.height, h);
+
+          final rgbaStamp = (await imgWithStamp.toByteData(
+            format: ui.ImageByteFormat.rawRgba,
+          ))!.buffer.asUint8List();
+          final rgbaRecall = (await imgAfterRecall.toByteData(
+            format: ui.ImageByteFormat.rawRgba,
+          ))!.buffer.asUint8List();
+          final rgbaBase = (await imgBaseline.toByteData(
+            format: ui.ImageByteFormat.rawRgba,
+          ))!.buffer.asUint8List();
+
+          final x0 = (w * relLeft).floor().clamp(0, w - 1);
+          final x1 = (w * relRight).ceil().clamp(x0 + 1, w);
+          final y0 = (h * relTop).floor().clamp(0, h - 1);
+          final y1 = (h * relBottom).ceil().clamp(y0 + 1, h);
+
+          var stampRegionDiffPixels = 0;
+          for (var y = y0; y < y1; y++) {
+            for (var x = x0; x < x1; x++) {
+              final off = (y * w + x) * 4;
+              final dr = (rgbaStamp[off] - rgbaRecall[off]).abs();
+              final dg = (rgbaStamp[off + 1] - rgbaRecall[off + 1]).abs();
+              final db = (rgbaStamp[off + 2] - rgbaRecall[off + 2]).abs();
+              if (dr + dg + db > 18) {
+                stampRegionDiffPixels += 1;
+              }
+            }
+          }
+
+          var recallVsBaselineDiffPixels = 0;
+          for (var off = 0; off < rgbaRecall.length; off += 4) {
+            if (rgbaRecall[off] != rgbaBase[off] ||
+                rgbaRecall[off + 1] != rgbaBase[off + 1] ||
+                rgbaRecall[off + 2] != rgbaBase[off + 2] ||
+                rgbaRecall[off + 3] != rgbaBase[off + 3]) {
+              recallVsBaselineDiffPixels += 1;
+            }
+          }
+
+          return (stampRegionDiffPixels, recallVsBaselineDiffPixels);
+        } finally {
+          imgWithStamp.dispose();
+          imgAfterRecall.dispose();
+          imgBaseline.dispose();
+        }
+      }))!;
+
+      expect(
+        pixelStats.$1,
+        greaterThan(200),
+        reason: 'Expected visible voice stamp pixels in withStampPng vs afterRecallPng',
+      );
+      expect(
+        pixelStats.$2,
+        0,
+        reason: 'Recalled postcard PNG must match clean no-voice baseline pixel-for-pixel',
+      );
     },
   );
 }

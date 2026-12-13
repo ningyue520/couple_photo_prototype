@@ -1144,17 +1144,39 @@ class _EditorialFilmPostcardCanvas extends StatelessWidget {
                 borderRadius: BorderRadius.circular(10),
                 color: Colors.white.withValues(alpha: 0.06),
               ),
-              child: Text(
-                '${firstWhisper.author}：${firstWhisper.text}',
-                key: const Key('postcard_film_whisper_text'),
-                maxLines: 2,
-                overflow: TextOverflow.ellipsis,
-                textAlign: TextAlign.center,
-                style: TextStyle(
-                  fontSize: 10.5,
-                  height: hasBothWhisperAndVoice ? 1.28 : 1.38,
-                  color: const Color(0xFFD8D0C6),
-                ),
+              child: Column(
+                mainAxisSize: MainAxisSize.min,
+                crossAxisAlignment: CrossAxisAlignment.stretch,
+                children: <Widget>[
+                  Text(
+                    '${firstWhisper.author}：${firstWhisper.text}',
+                    key: const Key('postcard_film_whisper_text'),
+                    maxLines: 2,
+                    overflow: TextOverflow.ellipsis,
+                    textAlign: TextAlign.center,
+                    style: TextStyle(
+                      fontSize: 10.5,
+                      height: hasBothWhisperAndVoice ? 1.28 : 1.38,
+                      color: const Color(0xFFD8D0C6),
+                    ),
+                  ),
+                  if (whispers.length > 1) ...<Widget>[
+                    const SizedBox(height: 2),
+                    Text(
+                      '等 ${whispers.length} 条悄悄话',
+                      key: const Key('postcard_film_whisper_count_text'),
+                      maxLines: 1,
+                      overflow: TextOverflow.ellipsis,
+                      textAlign: TextAlign.center,
+                      style: const TextStyle(
+                        fontSize: 9.2,
+                        height: 1.25,
+                        color: Color(0xFFA89E93),
+                        letterSpacing: 0.3,
+                      ),
+                    ),
+                  ],
+                ],
               ),
             ),
           ],
