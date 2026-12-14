@@ -1359,8 +1359,8 @@ class LanRealtimeTransport
   final LinkedHashMap<String, Uint8List> _receivedBlobCache =
       LinkedHashMap<String, Uint8List>();
   int _receivedBlobCacheBytes = 0;
-  final Map<String, List<Completer<Uint8List?>>> _pendingBlobDownloads =
-      <String, List<Completer<Uint8List?>>>{};
+  final Map<String, List<Completer<SyncBlobTransferResult?>>> _pendingBlobDownloads =
+      <String, List<Completer<SyncBlobTransferResult?>>>{};
   final LinkedHashMap<String, _InboundBlobChunkAssembly> _inboundBlobChunks =
       LinkedHashMap<String, _InboundBlobChunkAssembly>();
   int _inboundBlobChunksTotalBytes = 0;
@@ -1381,6 +1381,11 @@ class LanRealtimeTransport
   /// 收到对端 `blob_get` 请求时的本地密文查询钩子（供 `CoupleLibraryBridge` 注入）。
   Future<Uint8List?> Function(String blobHash, SyncBlobTier tier)?
       onResolveLocalEncryptedBlob;
+
+  ({int keyVersion, String? photoHash})? Function(
+    String space, String hash, SyncBlobTier tier,
+  )? authorizeStagedCommit;
+  void Function(String hash, SyncBlobTier tier, String path)? onStagedFile;
 
   /// 收到对端 `sync_hello` 互拉请求时的回调（供 `CoupleSpaceStore` 补发对端缺失的共享层 Op，保持旧签名 100% 兼容）。
   Future<void> Function(String peerId, Set<String> peerKnownOpIds)?
@@ -3983,7 +3988,15 @@ class LanRealtimeTransport
       if (!current()) return;
       var next = 0;
       try {
-        final result = await _disk.process(peer, frame, append: !query && !finish, finish: finish);
+        final authorize = authorizeStagedCommit;
+        final direct = finish && LanPersistentResumeStore.useDirectStagedFileCommit &&
+            authorize != null && (tier != SyncBlobTier.thumbnail || _asInt(frame['totalBytes']) >= 256 * 1024);
+        final commit = direct ? authorize(cfg.spaceId, hash, tier) : null;
+        if (direct && (commit == null || !_connectedPeerIds.contains(peer) ||
+            (verifyBlobHashAsCipherSha256 && frame['cipherSha256'] != hash))) {
+          return;
+        }
+        final result = await _disk.process(peer, frame, append: !query && !finish, finish: finish, commit: commit);
         if (!current()) return;
         final total = frame['totalBytes'] as int;
         final width = frame['chunkBytes'] as int;
@@ -3993,6 +4006,28 @@ class LanRealtimeTransport
           _resumeOffsets[id] = result.bytes;
         } else if (finish) {
           _resumeOffsets.remove(id);
+          if (direct) {
+            final path = result.path;
+            if (path == null || path.isEmpty || result.bytes != total) {
+              throw const FormatException('Staged media not committed');
+            }
+            if (authorizeStagedCommit?.call(cfg.spaceId, hash, tier) != commit) return;
+            _lastBlobChunkActivityAtMsByCacheKey.remove(key);
+            _recordKnownRemoteBlob(key);
+            final receipt = SyncBlobTransferResult(
+              ok: true, blobHash: hash, tier: tier, localPath: path, bytesTransferred: total,
+            );
+            final waiters = _pendingBlobDownloads.remove(key);
+            if (waiters != null) {
+              for (final waiter in waiters) {
+                if (!waiter.isCompleted) waiter.complete(receipt);
+              }
+            } else {
+              onStagedFile?.call(hash, tier, path);
+            }
+            _emitTraffic(direction: TrafficDirection.download, category: tier.trafficCategory, bytes: total);
+            return;
+          }
           final data = result.data;
           if (data == null || data.length != total ||
               (verifyBlobHashAsCipherSha256 && frame['cipherSha256'] != hash)) {
@@ -4059,9 +4094,9 @@ class LanRealtimeTransport
   }
 
   /// 等待异步局域网密文块回传（默认 15s，且在持续收到大原图分片时按窗口自动续期，零泄露 Timer）。
-  Future<({Uint8List? bytes, bool timedOut})> _waitForPendingBlobDownload(
+  Future<({SyncBlobTransferResult? bytes, bool timedOut})> _waitForPendingBlobDownload(
     String cacheKey,
-    Completer<Uint8List?> waiter,
+    Completer<SyncBlobTransferResult?> waiter,
   ) async {
     final safeWindow = blobDownloadTimeout > Duration.zero
         ? blobDownloadTimeout
@@ -4156,7 +4191,7 @@ class LanRealtimeTransport
       );
     }
 
-    Completer<Uint8List?>? asyncWaiter;
+    Completer<SyncBlobTransferResult?>? asyncWaiter;
     void unregisterWaiter() {
       if (asyncWaiter == null) return;
       final waiters = _pendingBlobDownloads[cacheKey];
@@ -4179,8 +4214,8 @@ class LanRealtimeTransport
         ),
       );
       if (listenNativeEventChannel) {
-        asyncWaiter = Completer<Uint8List?>();
-        (_pendingBlobDownloads[cacheKey] ??= <Completer<Uint8List?>>[]).add(
+        asyncWaiter = Completer<SyncBlobTransferResult?>();
+        (_pendingBlobDownloads[cacheKey] ??= <Completer<SyncBlobTransferResult?>>[]).add(
           asyncWaiter,
         );
       }
@@ -4239,7 +4274,12 @@ class LanRealtimeTransport
           cacheKey,
           asyncWaiter,
         );
-        data = waitResult.bytes;
+        final receipt = waitResult.bytes;
+        if (receipt != null && receipt.localPath != null) {
+          unregisterWaiter();
+          return receipt;
+        }
+        data = receipt?.encryptedBytes;
         downloadTimedOut = waitResult.timedOut;
       }
       unregisterWaiter();
@@ -5356,7 +5396,10 @@ class LanRealtimeTransport
     if (waiters != null) {
       for (final waiter in waiters) {
         if (!waiter.isCompleted) {
-          waiter.complete(rawBytes);
+          waiter.complete(SyncBlobTransferResult(
+            ok: true, blobHash: blobHash, tier: tier, encryptedBytes: rawBytes,
+            bytesTransferred: rawBytes.length,
+          ));
         }
       }
     }

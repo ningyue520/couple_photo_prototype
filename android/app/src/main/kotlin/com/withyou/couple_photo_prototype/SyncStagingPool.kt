@@ -16,7 +16,7 @@ internal class SyncStagingPool(
         !isLink(file) && file == file.canonicalFile && (file.exists() || file.parentFile?.list()?.contains(file.name) == false)
 
     private fun checked(name: String): File {
-        val dir = File(root.parentFile.canonicalFile, root.name)
+        val dir = File(requireNotNull(root.parentFile).canonicalFile, root.name)
         check(regularPath(dir) && (dir.isDirectory || dir.mkdirs()))
         val file = File(dir, name)
         require(regularPath(file) && (!file.exists() || file.isFile))
@@ -49,6 +49,7 @@ internal class SyncStagingPool(
     fun process(
         key: String, total: Int, width: Int, cipher: String,
         index: Int? = null, chunk: ByteArray? = null, finish: Boolean = false,
+        consume: ((File) -> Map<String, Any>)? = null,
     ): Map<String, Any> {
         require(namePattern.matches(key) && Regex("[a-f0-9]{64}").matches(cipher))
         require(total in 28..(CoupleSyncChannelSpec.MAX_SYNC_BLOB_BYTES + if (key.endsWith("_motion")) 1048576 else 0) && width in 1..total)
@@ -106,6 +107,7 @@ internal class SyncStagingPool(
         try {
             check(offset == total)
             val verified = CoupleSyncChannelSpec.resolveAuthorizedSyncStagingSourceFile(root, data.path)
+            if (consume != null) return consume(verified)
             val bytes = verified.readBytes()
             check(sha.digest(bytes).joinToString("") { "%02x".format(it) } == cipher)
             return mapOf("bytes" to offset, "data" to bytes)

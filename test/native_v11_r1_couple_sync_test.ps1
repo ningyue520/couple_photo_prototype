@@ -12,6 +12,7 @@ $sources = @(
     (Join-Path $kotlinDir 'CoupleSyncChannelMotionExt.kt'),
     (Join-Path $PSScriptRoot 'StubSyncMedia.kt'),
     (Join-Path $kotlinDir 'SyncStagingPool.kt'),
+    (Join-Path $kotlinDir 'CoupleSyncChannelStreamDecryptExt.kt'),
     (Join-Path $kotlinDir 'CoupleSyncChannelCryptoExt.kt'),
     (Join-Path $kotlinDir 'CoupleSyncChannelSecurityExt.kt'),
     (Join-Path $kotlinDir 'CoupleSyncChannelDbAndMediaExt.kt'),
@@ -76,6 +77,7 @@ if (!$kotlinVersion) {
     throw 'Could not find a complete cached Kotlin compiler toolchain in Gradle caches'
 }
 
+$streamCrypto = Find-Jar 'org.bouncycastle' 'bcprov-jdk18on' '1.79'
 $stdlib = Find-Jar 'org.jetbrains.kotlin' 'kotlin-stdlib' $kotlinVersion
 $compiler = @(
     (Find-Jar 'org.jetbrains.kotlin' 'kotlin-compiler-embeddable' $kotlinVersion),
@@ -2445,9 +2447,9 @@ fun main() {
     [IO.File]::WriteAllText($runnerKt, $runnerSrc, [Text.UTF8Encoding]::new($false))
     $jar = Join-Path $temp 'v11-r1-couple-sync.jar'
     $allInputs = @($stubFiles) + @($sources) + @($runnerKt)
-    & java -cp $compiler org.jetbrains.kotlin.cli.jvm.K2JVMCompiler -Werror -jvm-target 17 -no-stdlib -classpath $stdlib -d $jar @allInputs
+    & java -cp $compiler org.jetbrains.kotlin.cli.jvm.K2JVMCompiler -Werror -jvm-target 17 -no-stdlib -classpath "$stdlib;$streamCrypto" -d $jar @allInputs
     if ($LASTEXITCODE -ne 0) { throw "kotlinc failed with exit $LASTEXITCODE" }
-    & java -cp "$jar;$stdlib" V11Round1CoupleSyncNativeTestKt
+    & java -cp "$jar;$stdlib;$streamCrypto" V11Round1CoupleSyncNativeTestKt
     if ($LASTEXITCODE -ne 0) { throw "V11Round1CoupleSyncNativeTestKt failed with exit $LASTEXITCODE" }
 } finally {
     Remove-Item -Recurse -Force -ErrorAction SilentlyContinue $temp

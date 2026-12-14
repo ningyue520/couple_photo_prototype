@@ -96,10 +96,18 @@ extension CoupleLibraryBridgePart04 on CoupleLibraryBridge {
     String? dlErrCode;
     String? dlErrMessage;
     try {
+      final sourceSpace = coupleSpaceStore.space.spaceId;
       final res = await coupleSpaceStore.downloadEncryptedBlob(
         blobHash: remoteBlobHash,
         tier: tier,
       );
+      if (res.ok && res.localPath != null) {
+        if (_authorizeStagedCommit(sourceSpace, remoteBlobHash, tier) == null) return null;
+        _registerStagedPhoto(cleanKey, tier, res.localPath!);
+        dlCompleted = true;
+        _transferQueueTracker.markCompleted(itemKey: dlQueueKey, bytesTransferred: res.bytesTransferred);
+        return res.localPath;
+      }
       if (!res.ok ||
           res.encryptedBytes == null ||
           res.encryptedBytes!.length < 28) {

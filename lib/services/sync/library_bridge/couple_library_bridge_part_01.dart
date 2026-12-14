@@ -958,6 +958,8 @@ extension CoupleLibraryBridgePart01 on CoupleLibraryBridge {
     final active = coupleSpaceStore.activeTransport;
     if (!identical(active, _attachedTransportRef)) {
       if (_attachedTransportRef is LanRealtimeTransport) {
+        (_attachedTransportRef as LanRealtimeTransport).authorizeStagedCommit = null;
+        (_attachedTransportRef as LanRealtimeTransport).onStagedFile = null;
         (_attachedTransportRef as LanRealtimeTransport).onBlobDownloadProgress = null;
         (_attachedTransportRef as LanRealtimeTransport).onBlobUploadProgress =
             null;
@@ -970,6 +972,8 @@ extension CoupleLibraryBridgePart01 on CoupleLibraryBridge {
       _mediaRetryAttempts = 0;
       _uploadedVoiceBlobKeys.clear();
       if (active is LanRealtimeTransport) {
+        active.authorizeStagedCommit = _authorizeStagedCommit;
+        active.onStagedFile = _registerStagedPhoto;
         active.onResolveLocalEncryptedBlob = _resolveLocalEncryptedBlobForPeer;
         active.onBlobDownloadProgress = _handleTransportBlobDownloadProgress;
         active.onBlobUploadProgress = _handleTransportBlobUploadProgress;

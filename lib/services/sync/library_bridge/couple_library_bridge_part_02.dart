@@ -60,6 +60,34 @@ extension CoupleLibraryBridgePart02 on CoupleLibraryBridge {
     }
   }
 
+  ({int keyVersion, String? photoHash})? _authorizeStagedCommit(
+    String space, String hash, SyncBlobTier tier,
+  ) {
+    if (!_isCurrentSpace(space)) return null;
+    for (final record in coupleSpaceStore.mergeEngine.photos.values) {
+      final matches = tier == SyncBlobTier.motion
+          ? record.motionBlobHash == hash && _pendingMotion.containsKey(
+              '$space:${record.photoId}:${record.sha256}:$hash')
+          : record.sha256 == hash ||
+              (tier == SyncBlobTier.thumbnail && record.thumbBlobHash == hash) ||
+              (tier == SyncBlobTier.original && record.originalBlobHash == hash);
+      if (matches && _visibleMotionRecord(record)) {
+        return (
+          keyVersion: coupleSpaceStore.space.spaceKeyVersion,
+          photoHash: tier == SyncBlobTier.motion ? record.sha256 : null,
+        );
+      }
+    }
+    return null;
+  }
+
+  void _registerStagedPhoto(String hash, SyncBlobTier tier, String path) {
+    if (_disposed || tier == SyncBlobTier.motion) return;
+    PhotoImageProviders.registerSyncBlobFile(hash, path, isOriginal: tier == SyncBlobTier.original);
+    libraryStore.notifySyncedMediaUpdated();
+    if (tier == SyncBlobTier.original) _originalReady(hash);
+  }
+
   Future<void> _persistInboundEncryptedBlob(InboundLanBlobPacket packet) async {
     if (_disposed || !coupleSpaceStore.isPaired) return;
     if (packet.tier == SyncBlobTier.motion) return;

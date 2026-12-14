@@ -541,6 +541,7 @@ class CoupleSyncChannelController(
             "saveCoupleSpaceSnapshot" -> runAsync(snapshotExecutor, result) { handleSaveCoupleSpaceSnapshot(call) }
             "loadCoupleSpaceSnapshot" -> runAsync(snapshotExecutor, result) { handleLoadCoupleSpaceSnapshot() }
             "clearCoupleSpaceSnapshot" -> runAsync(snapshotExecutor, result) { handleClearCoupleSpaceSnapshot() }
+            "commitAndDecryptStagedBlob" -> runAsync(ioExecutor, result) { commitStagedBlob(call) }
             "appendSyncStagingChunk", "querySyncStagingContiguousBytes", "pruneExpiredSyncStaging" ->
                 runAsync(ioExecutor, result) { handleSyncStaging(call) }
             "describeLocalMotion", "encryptLocalMotion", "resolveSyncedMotion", "commitSyncedMotion" ->

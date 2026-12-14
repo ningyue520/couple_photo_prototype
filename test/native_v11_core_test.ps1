@@ -14,6 +14,7 @@ $splitSyncSources = @(
     (Join-Path $kotlinDir 'CoupleSyncChannelMotionExt.kt'),
     (Join-Path $PSScriptRoot 'StubSyncMedia.kt'),
     (Join-Path $kotlinDir 'SyncStagingPool.kt'),
+    (Join-Path $kotlinDir 'CoupleSyncChannelStreamDecryptExt.kt'),
     (Join-Path $kotlinDir 'CoupleSyncChannelCryptoExt.kt'),
     (Join-Path $kotlinDir 'CoupleSyncChannelSecurityExt.kt'),
     (Join-Path $kotlinDir 'CoupleSyncChannelDbAndMediaExt.kt'),
@@ -117,6 +118,7 @@ if (!$kotlinVersion) {
     throw 'Could not find a complete cached Kotlin compiler toolchain in Gradle caches'
 }
 
+$streamCrypto = Find-Jar 'org.bouncycastle' 'bcprov-jdk18on' '1.79'
 $stdlib = Find-Jar 'org.jetbrains.kotlin' 'kotlin-stdlib' $kotlinVersion
 $zxingJar = Find-Any-Version-Jar 'com.google.zxing' 'core' @('3.5.3')
 $compiler = @(
@@ -2678,7 +2680,7 @@ object V11CoreNativeTest {
         $testKt
     ) + $stubFiles
 
-    $compileClasspath = $stdlib + ';' + $zxingJar
+    $compileClasspath = $stdlib + ';' + $zxingJar + ';' + $streamCrypto
     & java -cp $compiler org.jetbrains.kotlin.cli.jvm.K2JVMCompiler `
         -Werror -jvm-target 17 -no-stdlib -no-reflect -classpath $compileClasspath -d $classesDir @sources
     if ($LASTEXITCODE -ne 0) {

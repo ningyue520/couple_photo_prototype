@@ -2,6 +2,7 @@ import 'dart:convert';
 
 import 'package:flutter/services.dart';
 
+import '../../utils/scroll_aware_io_scheduler.dart';
 import 'couple_sync_protocol.dart';
 
 /// A different peer, ciphertext or part geometry must never reuse a prefix.
@@ -10,14 +11,16 @@ class LanPersistentResumeStore {
   final MethodChannel channel;
 
   static const enabled = true;
+  static const useDirectStagedFileCommit = true;
 
   Future<void> prune() => channel.invokeMethod<void>('pruneExpiredSyncStaging');
 
-  Future<({int bytes, Uint8List? data})> process(
+  Future<({int bytes, Uint8List? data, String? path})> process(
     String peer,
     Map<Object?, Object?> frame, {
     bool append = false,
     bool finish = false,
+    ({int keyVersion, String? photoHash})? commit,
   }) async {
     final hash = frame['blobHash'];
     final cipher = frame['cipherSha256'];
@@ -48,9 +51,23 @@ class LanPersistentResumeStore {
       jsonEncode([frame['spaceId'], peer, cipher, width, total]),
     );
     final result = await channel.invokeMapMethod<String, Object?>(
-      append ? 'appendSyncStagingChunk' : 'querySyncStagingContiguousBytes',
+      commit != null
+          ? 'commitAndDecryptStagedBlob'
+          : append
+          ? 'appendSyncStagingChunk'
+          : 'querySyncStagingContiguousBytes',
       {
-        'key': '${scope}_${hash}_$tier',
+        if (commit != null) ...{
+          'yieldIo': ScrollAwareIoScheduler.instance.isBusy,
+          'stagingId': '${scope}_${hash}_$tier',
+          'peerId': peer,
+          'spaceId': frame['spaceId'],
+          'keyVersion': commit.keyVersion,
+          'tier': tier,
+          'blobHash': hash,
+          'photoHash': ?commit.photoHash,
+        } else
+          'key': '${scope}_${hash}_$tier',
         'chunkBytes': width,
         'totalBytes': total,
         'cipherSha256': cipher,
@@ -68,6 +85,10 @@ class LanPersistentResumeStore {
         (bytes != total && bytes % width != 0)) {
       throw const FormatException('Invalid persistent offset');
     }
-    return (bytes: bytes, data: result?['data'] as Uint8List?);
+    return (
+      bytes: bytes,
+      data: result?['data'] as Uint8List?,
+      path: result?['path'] as String?,
+    );
   }
 }

@@ -47,7 +47,7 @@ internal fun CoupleSyncChannelController.handleSyncMotion(call: MethodCall): Map
         try {
             val key = resolveChunkAesKey32(call)
             try {
-                val stats = CoupleCryptoEngine.encryptFileToStreamedFile(key, hash, source, temp)
+                val stats = CoupleCryptoEngine.encryptFileToStreamedFile(key, hash, source, temp, chunkPlainBytes = 64 * 1024)
                 require(stats.plaintextSha256 == hash && temp.length() <= 33L * 1024 * 1024)
                 return@withGateShared mapOf("bytes" to temp.readBytes())
             } finally { key.fill(0) }

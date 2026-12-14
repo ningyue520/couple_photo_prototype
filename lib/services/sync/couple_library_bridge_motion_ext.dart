@@ -172,14 +172,16 @@ extension CoupleLibraryBridgeMotion on CoupleLibraryBridge {
           blobHash: record.motionBlobHash,
           tier: SyncBlobTier.motion,
         );
-        if (!res.ok || res.encryptedBytes == null || !valid()) {
-          return;
-        }
-        meta = await coupleSpaceStore.syncChannel
+        if (!res.ok || !valid()) return;
+        if (res.localPath != null) {
+          meta = await resolve();
+        } else if (res.encryptedBytes != null) {
+          meta = await coupleSpaceStore.syncChannel
             .invokeMapMethod<Object?, Object?>('commitSyncedMotion', {
               ...args,
               'bytes': res.encryptedBytes,
             });
+        }
       }
       if (meta == null ||
           !valid() ||
