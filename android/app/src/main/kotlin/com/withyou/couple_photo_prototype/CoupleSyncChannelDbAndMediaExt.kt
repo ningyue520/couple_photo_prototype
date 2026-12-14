@@ -551,7 +551,6 @@ internal fun CoupleSyncChannelController.handleWriteSyncBlob(call: MethodCall): 
         }
         writeBytesAtomically(targetFile, bytes, preserveHealthyBackup = false)
     }
-    evictSyncBlobsIfOverBudget(excludeCanonicalPath = targetFile.canonicalPath)
     mapOf(
         "ok" to true,
         "path" to targetFile.absolutePath,
@@ -651,44 +650,8 @@ internal fun CoupleSyncChannelController.handleMigrationPins(call: MethodCall): 
     }
     synchronized(syncBlobEvictLock) {
         migrationOriginals = names
-        if (names.isEmpty()) evictSyncBlobsIfOverBudget(null)
     }
     true
-}
-
-internal fun CoupleSyncChannelController.evictSyncBlobsIfOverBudget(excludeCanonicalPath: String?) {
-    synchronized(syncBlobEvictLock) {
-        val rootDir = File(appContext.filesDir, CoupleSyncChannelSpec.SYNC_BLOBS_DIR_NAME)
-        if (!rootDir.isDirectory) return
-        val files = ArrayList<File>()
-        var totalBytes = 0L
-        val nowMs = System.currentTimeMillis()
-        rootDir.walkTopDown().forEach { f ->
-            if (!f.isFile) return@forEach
-            if (f.name.endsWith(".tmp") && (nowMs - f.lastModified()) > 120_000L) {
-                runCatching { f.delete() }
-                return@forEach
-            }
-            if (f.name.endsWith(".bin") || (f.parentFile?.name == "motion" && f.name.endsWith(".motion.mp4"))) {
-                if (f.parentFile?.name == "original" && f.name in migrationOriginals) return@forEach
-                if (f.parentFile?.name == "motion" && f.name.removeSuffix(".motion.mp4") + ".bin" in migrationOriginals) return@forEach
-                files.add(f)
-                totalBytes += f.length().coerceAtLeast(0L)
-            }
-        }
-        if (totalBytes <= CoupleSyncChannelSpec.MAX_SYNC_BLOBS_TOTAL_BYTES) return
-        val targetBytes = (CoupleSyncChannelSpec.MAX_SYNC_BLOBS_TOTAL_BYTES / 100L) * 80L
-        files.sortBy { it.lastModified() }
-        for (f in files) {
-            if (totalBytes <= targetBytes) break
-            val canonical = runCatching { f.canonicalPath }.getOrNull()
-            if (canonical != null && canonical == excludeCanonicalPath) continue
-            val len = f.length().coerceAtLeast(0L)
-            if (runCatching { f.delete() }.getOrDefault(false)) {
-                totalBytes = (totalBytes - len).coerceAtLeast(0L)
-            }
-        }
-    }
 }
 
 internal fun CoupleSyncChannelController.handleBuildSyncMediaBytes(call: MethodCall): Map<String, Any> = withGateShared {
@@ -928,7 +891,6 @@ internal fun CoupleSyncChannelController.handleDecryptAndWriteSyncBlob(call: Met
                     }
                 }
             }
-            evictSyncBlobsIfOverBudget(excludeCanonicalPath = targetFile.canonicalPath)
             return@withGateShared mapOf(
                 "ok" to true,
                 "path" to targetFile.absolutePath,
@@ -990,7 +952,6 @@ internal fun CoupleSyncChannelController.handleDecryptAndWriteSyncBlob(call: Met
                 }
                 writeBytesAtomically(targetFile, plaintext, preserveHealthyBackup = false)
             }
-            evictSyncBlobsIfOverBudget(excludeCanonicalPath = targetFile.canonicalPath)
             mapOf(
                 "ok" to true,
                 "path" to targetFile.absolutePath,

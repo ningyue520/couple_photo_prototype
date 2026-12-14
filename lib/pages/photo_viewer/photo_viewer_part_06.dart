@@ -720,6 +720,7 @@ extension _PhotoViewerPart06 on _PhotoViewerPageState {
                 _pinNoteModeActive = false;
               }
             });
+            MediaReferenceGuard.viewed(entries[index].photo.assetPath);
             _syncZoomHandle(index);
             _syncCurrentVoicePlaying();
             _precacheNeighbors(index);

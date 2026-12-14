@@ -23,6 +23,7 @@ import '../services/motion_player_service.dart';
 import '../services/rituals_store.dart';
 import '../services/sound_service.dart';
 import '../services/sync/couple_space_store.dart';
+import '../services/sync/media_reference_guard.dart';
 import '../services/sync/couple_sync_protocol.dart';
 import '../widgets/co_view_voice_sync_bar.dart';
 import '../services/tilt_sensor_service.dart';
@@ -323,10 +324,12 @@ class _PhotoViewerPageState extends State<PhotoViewerPage>
   bool _isLongPressReplayingMotion = false;
   bool _isLongPressPlayingVoice = false;
   int _animatedImageReplayGen = 0;
+  late final VoidCallback _releaseMedia;
 
   @override
   void initState() {
     super.initState();
+    _releaseMedia = MediaReferenceGuard.acquire();
     _motionOwnerToken = MotionPlayerService.instance.acquireOwnerToken();
     _coViewSessionId =
         'coview_${DateTime.now().millisecondsSinceEpoch}';
@@ -337,6 +340,7 @@ class _PhotoViewerPageState extends State<PhotoViewerPage>
     final LibraryPhotoEntry? initialEntry = widget.entries.isNotEmpty
         ? widget.entries[_currentIndex]
         : null;
+    MediaReferenceGuard.viewed(initialEntry?.photo.assetPath);
     _coViewingEnabled =
         widget.initialCoViewing &&
         initialEntry != null &&
@@ -524,6 +528,7 @@ class _PhotoViewerPageState extends State<PhotoViewerPage>
 
   @override
   void dispose() {
+    _releaseMedia();
     _flipPeekTimer?.cancel();
     _doubleTapZoomCooldownTimer?.cancel();
     _pureRotationHintTimer?.cancel();

@@ -392,7 +392,7 @@ extension CoupleLibraryBridgePart04 on CoupleLibraryBridge {
     if (matchingTrashItemIds.isNotEmpty) {
       await libraryStore.purgeTrashItems(matchingTrashItemIds);
     }
-    final syncedRecord = coupleSpaceStore.mergeEngine.photos[canonical];
+    final syncedRecord = coupleSpaceStore.mergeEngine.photoForMedia(canonical);
     if (syncedRecord != null && !syncedRecord.isTrashed) {
       await coupleSpaceStore.requestTrashPhoto(
         photoId: canonical,
@@ -502,7 +502,7 @@ extension CoupleLibraryBridgePart04 on CoupleLibraryBridge {
         _hiddenForMePhotoIds.contains(canonical)) {
       return true;
     }
-    final record = coupleSpaceStore.mergeEngine.photos[canonical];
+    final record = coupleSpaceStore.mergeEngine.photoForMedia(canonical);
     if (record == null) return false;
     return record.hiddenByMemberIds.contains(coupleSpaceStore.myMemberId);
   }
@@ -522,7 +522,7 @@ extension CoupleLibraryBridgePart04 on CoupleLibraryBridge {
   SpaceIsolationLayer layerForAlbum(String albumId) {
     final local = _albumLayers[albumId];
     if (local != null) return local;
-    final synced = coupleSpaceStore.mergeEngine.albums[albumId]?.layer;
+    final synced = coupleSpaceStore.mergeEngine.albumForMedia(albumId)?.layer;
     if (synced != null) return synced;
     return defaultNewAlbumLayer;
   }
@@ -536,6 +536,7 @@ extension CoupleLibraryBridgePart04 on CoupleLibraryBridge {
   }) async {
     CoupleLibraryBridge._assertNotVaultText(albumId, 'albumId');
     _albumLayers[albumId] = layer;
+    _scheduleCacheWork();
     if (_freezeAlbumsWhenLoaded) _explicitAfterFreeze.add(albumId);
     _unbindFrozenAlbumIds.remove(albumId);
     if (layer == SpaceIsolationLayer.personal) {
@@ -782,7 +783,7 @@ extension CoupleLibraryBridgePart04 on CoupleLibraryBridge {
         }
       }
     }
-    final synced = coupleSpaceStore.mergeEngine.photos[canonical];
+    final synced = coupleSpaceStore.mergeEngine.photoForMedia(canonical);
     if (synced != null) {
       final layer = synced.albumId.isNotEmpty
           ? layerForAlbum(synced.albumId)

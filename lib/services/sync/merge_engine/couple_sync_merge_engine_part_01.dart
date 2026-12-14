@@ -73,6 +73,11 @@ extension CoupleSyncMergeEnginePart01 on CoupleSyncMergeEngine {
     _markStateMutated();
   }
 
+  // Single-record authorization must not copy the entire library for each hash.
+  SyncPhotoRecord? photoForMedia(String id) => _photos[id];
+  SharedAlbumMeta? albumForMedia(String id) => _albums[id];
+  Iterable<SyncPhotoRecord> get mediaRecords => _photos.values;
+
   Map<String, SharedAlbumMeta> get albums =>
       Map<String, SharedAlbumMeta>.unmodifiable(_albums);
 

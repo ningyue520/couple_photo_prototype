@@ -14,6 +14,7 @@ $splitSyncSources = @(
     (Join-Path $kotlinDir 'CoupleSyncChannelMotionExt.kt'),
     (Join-Path $PSScriptRoot 'StubSyncMedia.kt'),
     (Join-Path $kotlinDir 'SyncStagingPool.kt'),
+    (Join-Path $kotlinDir 'SyncBlobCacheEvictor.kt'),
     (Join-Path $kotlinDir 'CoupleSyncChannelStreamDecryptExt.kt'),
     (Join-Path $kotlinDir 'CoupleSyncChannelCryptoExt.kt'),
     (Join-Path $kotlinDir 'CoupleSyncChannelSecurityExt.kt'),

@@ -64,7 +64,7 @@ extension CoupleLibraryBridgePart02 on CoupleLibraryBridge {
     String space, String hash, SyncBlobTier tier,
   ) {
     if (!_isCurrentSpace(space)) return null;
-    for (final record in coupleSpaceStore.mergeEngine.photos.values) {
+    for (final record in coupleSpaceStore.mergeEngine.mediaRecords) {
       final matches = tier == SyncBlobTier.motion
           ? record.motionBlobHash == hash && _pendingMotion.containsKey(
               '$space:${record.photoId}:${record.sha256}:$hash')
@@ -90,7 +90,7 @@ extension CoupleLibraryBridgePart02 on CoupleLibraryBridge {
 
   Future<void> _persistInboundEncryptedBlob(InboundLanBlobPacket packet) async {
     if (_disposed || !coupleSpaceStore.isPaired) return;
-    if (packet.tier == SyncBlobTier.motion) return;
+    if (packet.tier == SyncBlobTier.motion || !_isCurrentSpace(packet.spaceId)) return;
     final cleanHash = packet.blobHash.trim();
     if (cleanHash.isEmpty ||
         packet.encryptedBytes.length < 28 ||

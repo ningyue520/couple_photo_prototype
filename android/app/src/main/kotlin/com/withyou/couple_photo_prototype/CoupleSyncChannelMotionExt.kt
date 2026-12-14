@@ -81,7 +81,6 @@ internal fun CoupleSyncChannelController.handleSyncMotion(call: MethodCall): Map
         }
         val meta = MotionPhotoParser.inspectAndExtract(original, video, partial)
         if (meta.motionVideoPath.isNullOrEmpty()) return@synchronized emptyMap()
-        evictSyncBlobsIfOverBudget(video.path)
         mapOf("motionVideoPath" to video.path, "motionDurationMs" to meta.motionDurationMs,
             "hasMotionAudio" to meta.hasMotionAudio, "motionWidth" to meta.motionWidth,
             "motionHeight" to meta.motionHeight, "motionRotation" to meta.motionRotation)

@@ -10,6 +10,12 @@ extension CoupleLibraryBridgePart01 on CoupleLibraryBridge {
 
   Map<String, dynamic> _exportBridgeState() {
     return <String, dynamic>{
+      if (_residentAlbums.isNotEmpty || _budgetGiB > 0)
+        'localCache': {
+          'space': _residentSpace,
+          'albums': _residentAlbums.toList(),
+          'budget': _budgetGiB,
+        },
       'frozenUnboundSpaceId': _frozenUnboundSpaceId,
       'freezeAlbumsWhenLoaded': _freezeAlbumsWhenLoaded,
       'explicitAfterFreeze': _explicitAfterFreeze.toList(),
@@ -46,6 +52,7 @@ extension CoupleLibraryBridgePart01 on CoupleLibraryBridge {
   }
 
   void _importBridgeState(Map<String, dynamic> data) {
+    _restoreCachePolicy(data['localCache']);
     _frozenUnboundSpaceId = data['frozenUnboundSpaceId'] as String? ?? '';
     _freezeAlbumsWhenLoaded = data['freezeAlbumsWhenLoaded'] == true;
     _explicitAfterFreeze
@@ -240,6 +247,7 @@ extension CoupleLibraryBridgePart01 on CoupleLibraryBridge {
   }
 
   void _onLibraryStoreChanged() {
+    _scheduleCacheWork();
     _freezeEndedSpaceAlbums();
     if (_disposed || !coupleSpaceStore.isPaired) return;
     if (libraryStore.isLoaded &&
@@ -953,6 +961,7 @@ extension CoupleLibraryBridgePart01 on CoupleLibraryBridge {
   }
 
   void _onCoupleSpaceChanged() {
+    _scheduleCacheWork();
     _freezeEndedSpaceAlbums();
     if (_disposed) return;
     final active = coupleSpaceStore.activeTransport;
@@ -1112,6 +1121,7 @@ extension CoupleLibraryBridgePart01 on CoupleLibraryBridge {
 
   /// P1-APP-05 / R3: 解绑与切换新空间时统一清空跨空间不可复用的媒体上传队列、旧密文缓存与日记应用集。
   void _clearSpaceScopedVoiceAndDiaryCaches() {
+    _restoreCachePolicy(null);
     _photoMediaUploads.clear();
     _clearAllPendingEncryptedPhotoBlobs();
     _autoHealRequestedHashes.clear();

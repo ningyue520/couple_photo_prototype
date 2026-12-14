@@ -12,6 +12,7 @@ $sources = @(
     (Join-Path $kotlinDir 'CoupleSyncChannelMotionExt.kt'),
     (Join-Path $PSScriptRoot 'StubSyncMedia.kt'),
     (Join-Path $kotlinDir 'SyncStagingPool.kt'),
+    (Join-Path $kotlinDir 'SyncBlobCacheEvictor.kt'),
     (Join-Path $kotlinDir 'CoupleSyncChannelStreamDecryptExt.kt'),
     (Join-Path $kotlinDir 'CoupleSyncChannelCryptoExt.kt'),
     (Join-Path $kotlinDir 'CoupleSyncChannelSecurityExt.kt'),
@@ -922,9 +923,14 @@ fun main() {
         original.parentFile.mkdirs()
         java.io.RandomAccessFile(original, "rw").use { it.setLength(CoupleSyncChannelSpec.MAX_SYNC_BLOBS_TOTAL_BYTES + 1L) }
         val pinned = callMethod(ctrl, "pinMigrationOriginals", mapOf("originals" to listOf(migrationHash)))
-        ctrl.evictSyncBlobsIfOverBudget(null)
+        fun trimRecoverable() = SyncBlobCacheEvictor.trim(
+            ctx.filesDir, "space_123", setOf(migrationHash), CoupleSyncChannelSpec.MAX_SYNC_BLOBS_TOTAL_BYTES,
+            ctrl.migrationOriginals, ctrl::lockForSyncBlob,
+        ) { true }
+        trimRecoverable()
         check("C04 migration keeps required originals beyond ordinary LRU", pinned.value == true && original.exists())
         val released = callMethod(ctrl, "pinMigrationOriginals", mapOf("originals" to emptyList<String>()))
+        trimRecoverable()
         check("C04 release restores ordinary LRU", released.value == true && !original.exists())
         val tokenSeq = AtomicLong(0L)
         val gate = EventChannelSubscriptionGate<EventChannel.EventSink> { tokenSeq.incrementAndGet() }

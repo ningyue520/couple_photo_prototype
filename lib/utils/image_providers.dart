@@ -1636,6 +1636,21 @@ class PhotoImageProviders {
     return key.isEmpty ? null : key;
   }
 
+  /// Losing a companion also requires a fresh native resolve on next full view.
+  static void forgetEvictedOriginals(Set<String> paths) {
+    if (paths.isEmpty) return;
+    final companions = <String>{
+      for (final path in paths)
+        if (path.endsWith('.motion.mp4'))
+          path.split('/').last.split('.').first,
+    };
+    _syncBlobOriginalPathByKey.removeWhere(
+      (key, path) => paths.contains(path) || companions.contains(key),
+    );
+    _cache.removeWhere((key, _) => paths.contains(key.$1));
+    syncBlobRevision.value++;
+  }
+
   /// 查询指定 `blobKey` 或 `sync://blob/<key>` 是否已在本地缓存原图文件。
   static bool hasCachedSyncBlobOriginal(String blobKeyOrUri) {
     final cleanKey =

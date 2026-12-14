@@ -25,6 +25,7 @@ import 'glass_toast.dart';
 import 'morandi_highlight_text.dart';
 import 'optical_surface_card.dart';
 import 'spring_pressable.dart';
+import 'settings/settings_sync_cache_budget_tile.dart';
 import 'wax_envelope_reveal_dialog.dart';
 
 /// 双人交换日记语音留声触发「已听」回执的最短真实播放达标阈值（毫秒）。
@@ -2800,6 +2801,9 @@ class _AlbumCollabModeSheetContentState
                             ),
                           ),
                         ),
+                        if (widget.coupleLibraryBridge case final bridge?)
+                          if (bridge.canPin(widget.albumId))
+                            AlbumCacheStar(bridge: bridge, albumId: widget.albumId, theme: activeTheme),
                       ],
                     ),
                   ),

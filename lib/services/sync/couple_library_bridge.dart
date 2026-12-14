@@ -14,11 +14,14 @@ import '../../models/time_capsule_model.dart';
 import '../../models/trash_item_model.dart';
 import '../../models/voice_note_model.dart';
 import '../../utils/image_providers.dart';
+import '../../utils/scroll_aware_io_scheduler.dart';
+import 'media_reference_guard.dart';
 import '../album_library_store.dart';
 import '../backup_archive_service.dart';
 import '../diagnostic_log_service.dart';
 import '../memory_interaction_store.dart';
 import '../rituals_store.dart';
+import '../photo_warmup_service.dart';
 import '../offline_vision_service.dart';
 import '../voice_note_service.dart';
 import 'couple_space_store.dart';
@@ -28,6 +31,7 @@ import 'lan_realtime_transport.dart';
 import 'sync_transfer_queue_models.dart';
 
 part 'couple_library_bridge_motion_ext.dart';
+part 'couple_library_bridge_cache.dart';
 part 'library_bridge/couple_library_bridge_part_01.dart';
 part 'library_bridge/couple_library_bridge_part_02.dart';
 part 'library_bridge/couple_library_bridge_part_03.dart';
@@ -108,14 +112,33 @@ class BridgeDeletePhotoResult {
 ///    严禁将远端变更二次外发；
 /// 4. **编年合册 `sha256` 去重**：双端并发导入相同照片时自动融合，不产生重复条目。
 class CoupleLibraryBridge {
+  final _residentAlbums = <String>{};
+  final _cachePolicyRevision = ValueNotifier<int>(0);
+  int _budgetGiB = 0;
+  bool _cacheRunning = false;
+  bool _cacheDirty = false;
+  bool _trimRunning = false;
+  VoidCallback? _releaseMigration;
+  Timer? _cacheTimer;
+  final _residentReady = <String>{};
+  String _residentSpace = '';
+
   Future<MigrationPreflight> inspectMissingPartnerOriginalsForMigration(
     BackupArchiveService backup, String? history,
   ) => backup.preflightLanMigration(exchangeHistoryJson: history);
 
   Future<void> pinMigrationOriginals(List<String> originals) async {
-    await coupleSpaceStore.syncChannel.invokeMethod<bool>(
-      'pinMigrationOriginals', {'originals': originals},
-    );
+    final release = originals.isNotEmpty ? MediaReferenceGuard.acquire() : null;
+    try {
+      await coupleSpaceStore.syncChannel.invokeMethod<bool>(
+        'pinMigrationOriginals', {'originals': originals},
+      );
+      _releaseMigration?.call();
+      _releaseMigration = release;
+    } catch (_) {
+      release?.call();
+      rethrow;
+    }
   }
 
   Future<void> prefetchMissingPartnerOriginals(
@@ -157,6 +180,9 @@ class CoupleLibraryBridge {
     this.defaultNewAlbumLayer = SpaceIsolationLayer.shared,
     this.pendingCoupleStateLoad,
   }) {
+    coupleSpaceStore.lanNetworkRevisionListenable.addListener(_scheduleCacheWork);
+    MediaReferenceGuard.activeReaders.addListener(_scheduleCacheWork);
+    ritualsStore?.addListener(_scheduleCacheWork);
     libraryStore.addLocalMutationListener(_onLocalLibraryMutation);
     libraryStore.addPhotosTransferredToVaultListener(
       _onPhotosTransferredToVault,

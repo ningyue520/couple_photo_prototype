@@ -93,6 +93,13 @@ extension CoupleLibraryBridgePart07 on CoupleLibraryBridge {
   void dispose() {
     if (_disposed) return;
     _disposed = true;
+    _cacheTimer?.cancel();
+    _cancelTrim();
+    coupleSpaceStore.lanNetworkRevisionListenable.removeListener(_scheduleCacheWork);
+    MediaReferenceGuard.activeReaders.removeListener(_scheduleCacheWork);
+    ritualsStore?.removeListener(_scheduleCacheWork);
+    _releaseMigration?.call();
+    _cachePolicyRevision.dispose();
     _mediaRetryTimer?.cancel();
     _mediaRetryTimer = null;
     unawaited(_lanBlobSub?.cancel());

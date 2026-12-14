@@ -88,7 +88,7 @@ extension CoupleLibraryBridgeMotion on CoupleLibraryBridge {
   }
 
   void _originalReady(String hash) {
-    for (final record in coupleSpaceStore.mergeEngine.photos.values) {
+    for (final record in coupleSpaceStore.mergeEngine.mediaRecords) {
       if (record.sha256 == hash) unawaited(_hydrateMotion(record));
     }
   }
@@ -108,7 +108,7 @@ extension CoupleLibraryBridgeMotion on CoupleLibraryBridge {
     final space = coupleSpaceStore.space;
     final hash = record.sha256;
     bool valid() {
-      final current = coupleSpaceStore.mergeEngine.photos[record.photoId];
+      final current = coupleSpaceStore.mergeEngine.photoForMedia(record.photoId);
       return _isCurrentSpace(space.spaceId) &&
           current != null &&
           current.sha256 == hash &&

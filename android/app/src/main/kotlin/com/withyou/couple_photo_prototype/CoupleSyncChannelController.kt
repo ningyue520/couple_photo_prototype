@@ -64,6 +64,7 @@ class CoupleSyncChannelController(
 
     internal val snapshotLock = Any()
     internal val syncBlobLocks = ConcurrentHashMap<String, Any>()
+    internal val cacheRevision = java.util.concurrent.atomic.AtomicLong()
     internal val syncBlobEvictLock = Any()
     internal var migrationOriginals = emptySet<String>()
     internal val tempFileSeq = AtomicLong(0L)
@@ -546,7 +547,15 @@ class CoupleSyncChannelController(
                 runAsync(ioExecutor, result) { handleSyncStaging(call) }
             "describeLocalMotion", "encryptLocalMotion", "resolveSyncedMotion", "commitSyncedMotion" ->
                 runAsync(ioExecutor, result) { handleSyncMotion(call) }
-            "pinMigrationOriginals" -> runAsync(ioExecutor, result) { handleMigrationPins(call) }
+            "invalidatePartnerTrim" -> result.success(cacheRevision.incrementAndGet())
+            "trimPartnerCache" -> {
+                val token = cacheRevision.get()
+                runAsync(ioExecutor, result) { trimPartnerCache(call, token) }
+            }
+            "pinMigrationOriginals" -> {
+                cacheRevision.incrementAndGet()
+                runAsync(ioExecutor, result) { handleMigrationPins(call) }
+            }
             "writeSyncBlob" -> runAsync(ioExecutor, result) { handleWriteSyncBlob(call) }
             "readSyncBlob" -> runAsync(ioExecutor, result) { handleReadSyncBlob(call) }
             "resolveSyncBlobPath" -> runAsync(ioExecutor, result) { handleResolveSyncBlobPath(call) }

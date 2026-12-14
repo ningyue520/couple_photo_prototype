@@ -790,7 +790,7 @@ extension CoupleLibraryBridgePart03 on CoupleLibraryBridge {
   SyncPhotoRecord? _findSyncedRecordByBlobKey(String cleanKey) {
     final normalized = cleanKey.trim().toLowerCase();
     if (normalized.isEmpty) return null;
-    for (final record in coupleSpaceStore.mergeEngine.photos.values) {
+    for (final record in coupleSpaceStore.mergeEngine.mediaRecords) {
       if (record.sha256.trim().toLowerCase() == normalized ||
           record.photoId.trim().toLowerCase() == normalized ||
           record.thumbBlobHash.trim().toLowerCase() == normalized ||

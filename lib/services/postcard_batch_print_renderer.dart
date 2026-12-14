@@ -15,6 +15,7 @@ import '../services/sync/couple_space_store.dart';
 import '../theme/app_theme.dart';
 import '../theme/theme_typography.dart';
 import '../utils/image_providers.dart';
+import 'sync/media_reference_guard.dart';
 import '../widgets/postcard_voice_waveform_stamp.dart';
 
 /// 批量实体冲印双版式：4×6 标准相纸版（1200×1800）与经典拍立得留白版（1200×1800）。
@@ -211,6 +212,7 @@ class PostcardBatchPrintRenderer {
       highResCacheReleaseCalls += 1;
     }
 
+    final releaseMedia = MediaReferenceGuard.acquire();
     try {
       for (var i = 0; i < total; i++) {
         if (cancelToken?.isCancelled == true) {
@@ -394,6 +396,7 @@ class PostcardBatchPrintRenderer {
         await Future<void>.delayed(Duration.zero);
       }
     } finally {
+      releaseMedia();
       releaseHighResBatchCache(
         recentPaths.isEmpty ? null : List<String>.of(recentPaths),
       );
@@ -550,6 +553,10 @@ class PostcardBatchPrintRenderer {
     PhotoItem photo,
     String rawPath,
   ) async {
+    final key = PhotoImageProviders.extractSyncBlobKey(rawPath);
+    if (key != null && !PhotoImageProviders.hasCachedSyncBlobOriginal(key)) {
+      await PhotoImageProviders.notifyMissingSyncBlob(rawPath, preferOriginal: true);
+    }
     String effectivePath = PhotoImageProviders.resolveEffectivePath(
       rawPath,
       preferOriginal: true,
