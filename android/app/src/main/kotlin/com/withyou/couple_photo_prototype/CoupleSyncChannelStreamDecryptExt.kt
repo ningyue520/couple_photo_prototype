@@ -82,8 +82,25 @@ internal fun decryptStagedMedia(
             }
             require(MessageDigest.isEqual(cipherDigest.digest(), hexDigest(cipherSha)))
             if (tier != "thumb") require(MessageDigest.isEqual(digest.digest(), hexDigest(hash)))
-            CoupleSyncChannelSpec.validateSyncBlobMagicHeader(tier, prefix.copyOf(minOf(64L, written).toInt()))
-            if (tier == "motion") require(java.nio.ByteBuffer.wrap(prefix).int in 8..written.toInt())
+            val header = prefix.copyOf(minOf(64L, written).toInt())
+            when (tier) {
+                "motion" -> {
+                    CoupleSyncChannelSpec.validateSyncBlobMagicHeader(tier, header)
+                    require(java.nio.ByteBuffer.wrap(prefix).int in 8..written.toInt())
+                }
+                "original", "thumb" -> {
+                    require(CoupleSyncChannelSpec.isValidThumbnailImageMagic(header))
+                    // An MP4 or M4A also has an ftyp box. Accept only image brands.
+                    if (header.size >= 12 && String(header, 4, 4, Charsets.US_ASCII) == "ftyp") {
+                        val box = java.nio.ByteBuffer.wrap(header).int
+                        require(box in 12..written.toInt() && box % 4 == 0)
+                        require(String(header, 8, 4, Charsets.US_ASCII) in setOf(
+                            "heic", "heix", "hevc", "hevx", "mif1", "msf1", "avif", "avis", "heis", "heim",
+                        ))
+                    }
+                }
+                else -> throw SecurityException("Invalid staged media tier")
+            }
             out.fd.sync()
         }
         check(authorized() && target == target.canonicalFile && temp == temp.canonicalFile)
@@ -135,7 +152,20 @@ internal fun CoupleSyncChannelController.commitStagedBlob(call: MethodCall): Map
         val key = resolveChunkAesKey32(call)
         try {
             synchronized(lockForSyncBlob(lock)) {
-                val count = decryptStagedMedia(source, target, key, hash, tier, cipher, call.argument<Boolean>("yieldIo") == true, ::authorized)
+                fun decrypt(material: ByteArray) = decryptStagedMedia(
+                    source, target, material, hash, tier, cipher, call.argument<Boolean>("yieldIo") == true, ::authorized,
+                )
+                val count = try {
+                    decrypt(key)
+                } catch (authentication: org.bouncycastle.crypto.InvalidCipherTextException) {
+                    // Older paired devices used the original HKDF domain. Retry only after a tag failure.
+                    val master = loadStoredSpaceMasterKeyBytes(space) ?: throw authentication
+                    try {
+                        val version = call.argument<Number>("keyVersion")?.toInt() ?: 1
+                        val legacy = deriveLegacySpaceAesKey32(master, version)
+                        try { decrypt(legacy) } finally { legacy.fill(0) }
+                    } finally { master.fill(0) }
+                }
                 mapOf("bytes" to total, "plainBytes" to count, "path" to target.path)
             }
         } finally { key.fill(0) }

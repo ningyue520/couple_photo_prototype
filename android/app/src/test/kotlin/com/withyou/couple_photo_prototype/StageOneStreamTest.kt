@@ -65,6 +65,19 @@ class StageOneStreamTest {
         assertFalse(folder.root.listFiles()!!.any { it.extension == "tmp" })
     }
 
+    @Test fun validTagDoesNotAllowVideoInOriginalTier() {
+        val bytes = java.nio.ByteBuffer.allocate(16).putInt(16).put("ftypisom0000".toByteArray()).array()
+        val hash = CoupleCryptoEngine.sha256Hex(bytes)
+        val cipher = folder.newFile("encrypted")
+        cipher.writeBytes(CoupleCryptoEngine.encryptChunk(key, hash, 0, bytes))
+        val target = File(folder.root, "photo.bin")
+        assertTrue(runCatching {
+            decryptStagedMedia(cipher, target, key, hash, "original", motionDigest(cipher)) { true }
+        }.isFailure)
+        assertFalse(target.exists())
+        assertEquals(1, folder.root.listFiles()!!.size)
+    }
+
     @Test fun singleEnvelopeAndFailedPublicationPreservePreviousFile() {
         val plain = ByteArray(1024 * 1024 + 7)
         byteArrayOf(-1, -40, -1, -32).copyInto(plain)
