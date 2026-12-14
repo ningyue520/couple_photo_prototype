@@ -14,8 +14,10 @@ import '../pages/wax_envelope_unseal_page.dart';
 import '../services/album_library_store.dart';
 import '../services/backup_archive_service.dart';
 import '../services/diagnostic_log_service.dart';
+import '../services/duplicate_photo_merge_service.dart';
 import '../services/media_import_service.dart';
 import '../services/memory_interaction_store.dart';
+import 'settings/settings_storage_slim_sheet.dart';
 import 'settings/settings_vision_health_tile.dart';
 import '../services/offline_vision_service.dart';
 import '../services/rituals_store.dart';
@@ -1189,6 +1191,46 @@ class _GallerySettingsSheetContentState
     );
   }
 
+  Future<void> _handleOpenStorageSlimSheet(
+    StorageSlimFocusMode focusMode,
+  ) async {
+    if (_busy || _auditingStorage || _migrating || !mounted) return;
+    V3HapticsBridge.trigger('light_tap');
+    final rituals = widget.ritualsStore;
+    if (rituals != null && !rituals.isLoaded) {
+      try {
+        await rituals.load();
+      } catch (_) {}
+    }
+    final couple = widget.coupleSpaceStore;
+    if (couple != null && !couple.isLoaded) {
+      try {
+        await couple.load();
+      } catch (_) {}
+    }
+    if (!mounted) return;
+    final guard = widget.libraryStore.createUnifiedDuplicateReferenceGuard(
+      ritualsStore: rituals,
+      coupleSpaceStore: couple,
+      isMigrationOrStarProtected: (_) => _migrating,
+    );
+    await showStorageSlimSheet(
+      context: context,
+      theme: _liveTheme,
+      libraryStore: widget.libraryStore,
+      interactionStore: widget.interactionStore,
+      ritualsStore: rituals,
+      coupleSpaceStore: couple,
+      initialFocusMode: focusMode,
+      commitLibraryRewrite: widget.libraryStore.applyDuplicatePhotoMergePlan,
+      referenceGuard: guard,
+      enablePhysicalDeletion: true,
+    );
+    if (mounted) {
+      setState(() {});
+    }
+  }
+
   Future<void> _handleStorageHealthAudit() async {
     if (_busy || _auditingStorage) return;
     V3HapticsBridge.trigger('light_tap');
@@ -1964,7 +2006,14 @@ class _GallerySettingsSheetContentState
               runSpacing: 6,
               children: snapshot.segments
                   .map((seg) {
-                    return Row(
+                    final StorageSlimFocusMode? slimFocus = switch (seg.kind) {
+                      StorageSegmentKind.photos =>
+                        StorageSlimFocusMode.allPhotos,
+                      StorageSegmentKind.motion =>
+                        StorageSlimFocusMode.motionOnly,
+                      _ => null,
+                    };
+                    final row = Row(
                       mainAxisSize: MainAxisSize.min,
                       children: <Widget>[
                         Container(
@@ -1987,7 +2036,36 @@ class _GallerySettingsSheetContentState
                             ),
                           ),
                         ),
+                        if (slimFocus != null) ...<Widget>[
+                          const SizedBox(width: 2),
+                          Icon(
+                            Icons.chevron_right_rounded,
+                            size: 13,
+                            color: theme.textSecondary.withValues(alpha: 0.72),
+                          ),
+                        ],
                       ],
+                    );
+                    if (slimFocus == null) return row;
+                    final segKey = seg.kind == StorageSegmentKind.photos
+                        ? const Key('settings_storage_segment_photos_btn')
+                        : const Key('settings_storage_segment_motion_btn');
+                    return SpringPressable(
+                      key: segKey,
+                      onTap: (_busy || _auditingStorage || _migrating)
+                          ? null
+                          : () => unawaited(
+                              _handleOpenStorageSlimSheet(slimFocus),
+                            ),
+                      borderRadius: 999,
+                      rippleColor: theme.accent,
+                      child: Padding(
+                        padding: const EdgeInsets.symmetric(
+                          horizontal: 2,
+                          vertical: 1,
+                        ),
+                        child: row,
+                      ),
                     );
                   })
                   .toList(growable: false),

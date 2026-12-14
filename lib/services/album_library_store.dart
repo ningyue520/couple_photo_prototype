@@ -21,12 +21,16 @@ import '../utils/offline_pinyin_helper.dart';
 import '../utils/scroll_aware_io_scheduler.dart';
 import 'album_crud_helper.dart';
 import 'diagnostic_log_service.dart';
+import 'duplicate_photo_merge_service.dart';
 import 'library_query_selector.dart';
 import 'library_theme_preferences.dart';
 import 'media_import_service.dart';
 import 'memory_interaction_store.dart';
 import 'photo_palette_extractor.dart';
+import 'rituals_store.dart';
 import 'startup_digest_service.dart';
+import 'sync/couple_space_store.dart';
+import 'sync/media_reference_guard.dart';
 
 export '../models/anniversary_item.dart';
 export 'album_crud_helper.dart'
@@ -7202,6 +7206,173 @@ class AlbumLibraryStore extends ChangeNotifier {
       ..addAll(normalizedList);
     _anniversaryDate = nextPrimaryDate;
     return true;
+  }
+
+  /// 构造对接统一引用保护源（[MediaReferenceGuard]）的重复原图删盘守卫。
+  ///
+  /// 同时接入：
+  /// - `MediaReferenceGuard(this, ritualsStore, coupleSpaceStore).protectedPaths` 作为保护快照；
+  /// - `MediaReferenceGuard(this, ritualsStore, coupleSpaceStore).canDeleteLocal` 作为删盘前实时复查门禁
+  ///   （覆盖公开相册、回收站、百事志、时光胶囊、共享记录、星标常驻、换机与 `MediaReferenceGuard.activeReaders` 读锁）。
+  DuplicateMediaReferenceGuard createUnifiedDuplicateReferenceGuard({
+    RitualsStore? ritualsStore,
+    CoupleSpaceStore? coupleSpaceStore,
+    bool Function(String path)? isMigrationOrStarProtected,
+  }) {
+    final unifiedGuard = MediaReferenceGuard(
+      this,
+      ritualsStore,
+      coupleSpaceStore,
+    );
+    return DuplicateMediaReferenceGuard(
+      libraryStore: this,
+      ritualsStore: ritualsStore,
+      coupleSpaceStore: coupleSpaceStore,
+      extraProtectedPathsProvider: unifiedGuard.protectedPaths,
+      isMigrationOrStarProtected: isMigrationOrStarProtected,
+      unifiedAuthorizer: unifiedGuard.canDeleteLocal,
+    );
+  }
+
+  /// N-33 重复原图原子改写并落盘确认：
+  /// 1. 持有 [MediaReferenceGuard.acquire] 读锁，防止改写落盘窗口期与后台缓存淘汰并发撞车；
+  /// 2. 保留各相册照片关系，将幸存照片物理路径（含实况伴生视频）收敛至主副本，同册冗余项移除并修正封面；
+  /// 3. 强制执行 `flushChanges()` 确认落盘成功才返回；若落盘失败则完整回滚内存并抛错，绝不放行后续删盘。
+  Future<DuplicateLibraryCommitOutcome> applyDuplicatePhotoMergePlan(
+    DuplicateAlbumRewritePlan plan,
+  ) async {
+    if (_disposed || _storageFrozen || _loadFailed) {
+      throw StateError(
+        'Library is unavailable or frozen during duplicate photo merge',
+      );
+    }
+    if (plan.albumRewrites.isEmpty) {
+      return const DuplicateLibraryCommitOutcome(committed: true);
+    }
+
+    final releaseReadLock = MediaReferenceGuard.acquire();
+    try {
+      final previousAlbums = List<AlbumModel>.of(_albums);
+      final previousPendingInteractionCleanups =
+          Map<String, ({String path, bool isLocal, int version})>.of(
+            _pendingInteractionCleanups,
+          );
+      final previousVersion = _version;
+
+      var convergedCount = 0;
+      var removedSameAlbumCount = 0;
+      var mutatedAnyAlbum = false;
+      final removedPhotos = <PhotoItem>[];
+
+      for (final rewrite in plan.albumRewrites) {
+        final idx = _albums.indexWhere((a) => a.albumId == rewrite.albumId);
+        if (idx < 0) continue;
+        final album = _albums[idx];
+        final removedSet = rewrite.removedPhotoIds.toSet();
+        final nextPhotos = <PhotoItem>[];
+        var albumTouched = false;
+
+        for (final photo in album.photos) {
+          if (removedSet.contains(photo.id)) {
+            removedSameAlbumCount += 1;
+            removedPhotos.add(photo);
+            albumTouched = true;
+            continue;
+          }
+          if (photo.id == rewrite.survivorPhotoId) {
+            final needsAssetUpdate = photo.assetPath != plan.canonicalAssetPath;
+            final needsMotionUpdate =
+                plan.canonicalMotionVideoPath != null &&
+                plan.canonicalMotionVideoPath!.isNotEmpty &&
+                photo.motionVideoPath != plan.canonicalMotionVideoPath;
+            if (needsAssetUpdate || needsMotionUpdate) {
+              convergedCount += 1;
+              albumTouched = true;
+              nextPhotos.add(
+                photo.copyWith(
+                  assetPath: plan.canonicalAssetPath,
+                  motionVideoPath:
+                      plan.canonicalMotionVideoPath ?? photo.motionVideoPath,
+                  mediaType: plan.canonicalMediaType ?? photo.mediaType,
+                  motionDurationMs:
+                      plan.canonicalMotionDurationMs ?? photo.motionDurationMs,
+                  hasMotionAudio:
+                      plan.canonicalHasMotionAudio ?? photo.hasMotionAudio,
+                  motionWidth: plan.canonicalMotionWidth ?? photo.motionWidth,
+                  motionHeight:
+                      plan.canonicalMotionHeight ?? photo.motionHeight,
+                  motionRotation:
+                      plan.canonicalMotionRotation ?? photo.motionRotation,
+                ),
+              );
+            } else {
+              nextPhotos.add(photo);
+            }
+          } else {
+            nextPhotos.add(photo);
+          }
+        }
+
+        if (albumTouched) {
+          mutatedAnyAlbum = true;
+          final nextCover = removedSet.contains(album.coverPhotoId)
+              ? (nextPhotos.any((p) => p.id == rewrite.survivorPhotoId)
+                    ? rewrite.survivorPhotoId
+                    : (nextPhotos.isEmpty ? '' : nextPhotos.first.id))
+              : album.coverPhotoId;
+          _albums[idx] = album.copyWith(
+            photos: List<PhotoItem>.unmodifiable(nextPhotos),
+            coverPhotoId: nextCover,
+          );
+        }
+      }
+
+      if (!mutatedAnyAlbum) {
+        return const DuplicateLibraryCommitOutcome(committed: true);
+      }
+
+      _notifyLibraryDataChanged();
+      _scheduleWrite();
+      final targetVersion = _version;
+      for (final photo in removedPhotos) {
+        _pendingInteractionCleanups[photo.id] = (
+          path: photo.assetPath,
+          isLocal: photo.isLocalFile,
+          version: targetVersion,
+        );
+      }
+
+      try {
+        await flushChanges();
+        if (_persistedVersion < targetVersion) {
+          throw StateError(
+            'Duplicate merge snapshot did not reach targetVersion=$targetVersion',
+          );
+        }
+      } catch (_) {
+        _albums
+          ..clear()
+          ..addAll(previousAlbums);
+        _pendingInteractionCleanups
+          ..clear()
+          ..addAll(previousPendingInteractionCleanups);
+        if (_persistedVersion == previousVersion) {
+          _debounce?.cancel();
+          _debounce = null;
+          _version = previousVersion;
+        }
+        _notifyLibraryDataChanged();
+        rethrow;
+      }
+
+      return DuplicateLibraryCommitOutcome(
+        committed: true,
+        convergedPhotoCount: convergedCount,
+        removedSameAlbumCount: removedSameAlbumCount,
+      );
+    } finally {
+      releaseReadLock();
+    }
   }
 
   @override

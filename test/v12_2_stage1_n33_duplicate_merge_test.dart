@@ -7,8 +7,11 @@ import 'package:couple_photo_prototype/services/album_library_store.dart';
 import 'package:couple_photo_prototype/services/duplicate_photo_merge_service.dart';
 import 'package:couple_photo_prototype/services/memory_interaction_store.dart';
 import 'package:couple_photo_prototype/services/rituals_store.dart';
+import 'package:couple_photo_prototype/services/sync/couple_space_store.dart';
+import 'package:couple_photo_prototype/services/sync/media_reference_guard.dart';
 import 'package:couple_photo_prototype/theme/app_theme.dart';
 import 'package:couple_photo_prototype/theme/gallery_theme_pack.dart';
+import 'package:couple_photo_prototype/widgets/gallery_settings_sheet.dart';
 import 'package:couple_photo_prototype/widgets/settings/settings_storage_slim_sheet.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
@@ -1370,6 +1373,366 @@ void main() {
       await tester.pump(const Duration(milliseconds: 80));
       expect(find.text('原图与实况'), findsOneWidget);
       expect(find.text('重复原图 (2)'), findsOneWidget);
+      expect(tester.takeException(), isNull);
+    });
+  });
+
+  group('N-33 5. 端到端接线验证：AlbumLibraryStore 原子落盘 + MediaReferenceGuard 统一保护 + 设置原位展开', () {
+    test('真实 AlbumLibraryStore.applyDuplicatePhotoMergePlan + MediaReferenceGuard 读锁拦截与写盘失败回滚', () async {
+      var failLibraryWrite = false;
+      messenger.setMockMethodCallHandler(_storageChannel, (call) async {
+        final args = (call.arguments as Map?)?.cast<String, dynamic>() ?? {};
+        final fileName = args['fileName'] as String? ?? '';
+        switch (call.method) {
+          case 'read':
+            return diskFiles[fileName];
+          case 'readDetailed':
+            if (!diskFiles.containsKey(fileName)) {
+              return <String, Object?>{'status': 'missing'};
+            }
+            return <String, Object?>{
+              'status': 'ok',
+              'content': diskFiles[fileName],
+            };
+          case 'write':
+            if (failLibraryWrite && fileName == 'library_state.json') {
+              return false;
+            }
+            diskFiles[fileName] = args['content'] as String? ?? '';
+            return true;
+          case 'writeDetailed':
+            if (failLibraryWrite && fileName == 'library_state.json') {
+              return <String, Object?>{'ok': false, 'errorCode': 'disk_full'};
+            }
+            diskFiles[fileName] = args['content'] as String? ?? '';
+            return <String, Object?>{'ok': true};
+          case 'appendMemoryDelta':
+          case 'clearMemoryDeltas':
+            return <String, Object?>{'ok': true};
+          case 'readMemoryDeltas':
+            return <String, Object?>{'ok': true, 'lines': const <String>[]};
+          default:
+            return null;
+        }
+      });
+
+      final lib = AlbumLibraryStore();
+      final mem = MemoryInteractionStore();
+      final rituals = RitualsStore();
+      final couple = CoupleSpaceStore(enableDiskPersistence: false);
+      addTearDown(lib.dispose);
+      addTearDown(mem.dispose);
+      addTearDown(rituals.dispose);
+      addTearDown(couple.dispose);
+      await lib.load();
+      await mem.load();
+      await rituals.load();
+      await couple.load();
+
+      const keepPath = '/data/user/0/app/files/user_photos/real_keep.jpg';
+      const dupSamePath = '/data/user/0/app/files/user_photos/real_dup_same.jpg';
+      const dupCrossPath = '/data/user/0/app/files/user_photos/real_dup_cross.jpg';
+      final sha = _shaFor(515151);
+
+      final albumA = lib.createAlbum(
+        title: '主册',
+        initialPhotos: <PhotoItem>[
+          PhotoItem(
+            id: 'r_keep',
+            assetPath: keepPath,
+            timeLabel: '10:00',
+            dateLabel: '2026.09.01',
+            caption: '主原件',
+            aspectHint: 'portrait',
+            createdAtMs: 100,
+            sha256: sha,
+            fileSizeBytes: 7 * 1024 * 1024,
+          ),
+          PhotoItem(
+            id: 'r_same_cover',
+            assetPath: dupSamePath,
+            timeLabel: '10:01',
+            dateLabel: '2026.09.01',
+            caption: '同册副本',
+            aspectHint: 'portrait',
+            createdAtMs: 200,
+            sha256: sha,
+            fileSizeBytes: 7 * 1024 * 1024,
+          ),
+        ],
+      );
+      lib.setAlbumCover(albumId: albumA.albumId, photoId: 'r_same_cover');
+      final albumB = lib.createAlbum(
+        title: '副册',
+        initialPhotos: <PhotoItem>[
+          PhotoItem(
+            id: 'r_cross',
+            assetPath: dupCrossPath,
+            timeLabel: '10:02',
+            dateLabel: '2026.09.01',
+            caption: '跨册副本',
+            aspectHint: 'portrait',
+            createdAtMs: 300,
+            sha256: sha,
+            fileSizeBytes: 7 * 1024 * 1024,
+          ),
+        ],
+      );
+      mem.addHearts('r_keep', count: 5);
+      mem.addHearts('r_same_cover', count: 2);
+      await mem.flush(forceFullCheckpoint: true);
+      await lib.flushChanges();
+
+      final snap1 = await DuplicatePhotoMergeService.instance.analyzeLibrary(
+        libraryStore: lib,
+        interactionStore: mem,
+      );
+      expect(snap1.duplicateGroups.length, 1);
+
+      // 1) 写盘失败时必须完整回滚内存相册且绝不删除物理文件。
+      final deletedOnFail = <String>[];
+      failLibraryWrite = true;
+      await expectLater(
+        () => DuplicatePhotoMergeService.instance.mergeGroup(
+          group: snap1.duplicateGroups.first,
+          libraryStore: lib,
+          interactionStore: mem,
+          ritualsStore: rituals,
+          coupleSpaceStore: couple,
+          commitLibraryRewrite: lib.applyDuplicatePhotoMergePlan,
+          referenceGuard: lib.createUnifiedDuplicateReferenceGuard(
+            ritualsStore: rituals,
+            coupleSpaceStore: couple,
+          ),
+          fileDeleter: (p) async {
+            deletedOnFail.add(p);
+            return true;
+          },
+        ),
+        throwsA(isA<StateError>()),
+      );
+      failLibraryWrite = false;
+      expect(deletedOnFail, isEmpty);
+      expect(lib.albumById(albumA.albumId)!.photos.length, 2);
+      expect(lib.albumById(albumA.albumId)!.coverPhotoId, 'r_same_cover');
+      expect(mem.totalExtraHeartsNotifier.value, 7);
+
+      // 2) 当外部持有 MediaReferenceGuard.acquire() 读锁时，相册改写落盘可完成，但 Phase 4 物理删盘被统一守卫严格拦截。
+      final deletedWhileLocked = <String>[];
+      final releaseExternalReader = MediaReferenceGuard.acquire();
+      DuplicateMergeResult lockedResult;
+      try {
+        lockedResult = await DuplicatePhotoMergeService.instance.mergeGroup(
+          group: snap1.duplicateGroups.first,
+          libraryStore: lib,
+          interactionStore: mem,
+          ritualsStore: rituals,
+          coupleSpaceStore: couple,
+          commitLibraryRewrite: lib.applyDuplicatePhotoMergePlan,
+          referenceGuard: lib.createUnifiedDuplicateReferenceGuard(
+            ritualsStore: rituals,
+            coupleSpaceStore: couple,
+          ),
+          fileDeleter: (p) async {
+            deletedWhileLocked.add(p);
+            return true;
+          },
+        );
+      } finally {
+        releaseExternalReader();
+      }
+
+      expect(deletedWhileLocked, isEmpty);
+      expect(lockedResult.deletedPhysicalFileCount, 0);
+      expect(lockedResult.protectedSkippedFileCount, 2);
+      expect(lockedResult.protectionReasons[dupSamePath], 'unified_guard_denied');
+      expect(lockedResult.protectionReasons[dupCrossPath], 'unified_guard_denied');
+
+      // 相册封面已平滑切至幸存者 r_keep，两册物理路径均已收敛，且总红心守恒（0 重复计心）。
+      expect(lib.albumById(albumA.albumId)!.photos.single.id, 'r_keep');
+      expect(lib.albumById(albumA.albumId)!.coverPhotoId, 'r_keep');
+      expect(lib.albumById(albumB.albumId)!.photos.single.assetPath, keepPath);
+      expect(mem.extraHeartsFor('r_keep'), 7);
+      expect(mem.totalExtraHeartsNotifier.value, 7);
+
+      // 3) 外部读锁释放后，统一引用保护对无引用多余副本放行，对幸存原件严格拦截。
+      final unifiedGuard = MediaReferenceGuard(lib, rituals, couple);
+      expect(unifiedGuard.canDeleteLocal(keepPath), isFalse);
+      expect(unifiedGuard.canDeleteLocal(dupSamePath), isTrue);
+      expect(unifiedGuard.canDeleteLocal(dupCrossPath), isTrue);
+      expect(MediaReferenceGuard.activeReaders.value, 0);
+    });
+
+    testWidgets('设置抽屉默认未展开 0 变化，展开 5 舱明细后点击原图/实况行弹出空间瘦身管家并安全合并', (
+      tester,
+    ) async {
+      tester.view.physicalSize = const Size(390, 844);
+      tester.view.devicePixelRatio = 1.0;
+      addTearDown(tester.view.resetPhysicalSize);
+      addTearDown(tester.view.resetDevicePixelRatio);
+
+      final deletedPaths = <String>[];
+      messenger.setMockMethodCallHandler(_mediaChannel, (call) async {
+        if (call.method == 'deletePhotoFile') {
+          final args = (call.arguments as Map?)?.cast<String, dynamic>() ?? {};
+          final p = args['path'] as String? ?? '';
+          deletedPaths.add(p);
+          return true;
+        }
+        return null;
+      });
+      const visionChannel = MethodChannel('couple_photo_prototype/vision');
+      messenger.setMockMethodCallHandler(visionChannel, (call) async {
+        return <String, Object?>{
+          'supported': true,
+          'indexed': 2,
+          'faces': 0,
+        };
+      });
+      addTearDown(() => messenger.setMockMethodCallHandler(visionChannel, null));
+
+      final lib = AlbumLibraryStore();
+      final mem = MemoryInteractionStore();
+      final rituals = RitualsStore();
+      final couple = CoupleSpaceStore(enableDiskPersistence: false);
+      addTearDown(lib.dispose);
+      addTearDown(mem.dispose);
+      addTearDown(rituals.dispose);
+      addTearDown(couple.dispose);
+      await tester.runAsync(() async {
+        await lib.load();
+        await mem.load();
+        await rituals.load();
+        await couple.load();
+      });
+
+      final dupSha = _shaFor(626262);
+      lib.createAlbum(
+        title: '设置测试册甲',
+        initialPhotos: <PhotoItem>[
+          PhotoItem(
+            id: 'set_p1',
+            assetPath: '/data/user/0/app/files/user_photos/set_1.jpg',
+            timeLabel: '14:00',
+            dateLabel: '2026.08.08',
+            caption: '湖畔合影',
+            aspectHint: 'landscape',
+            createdAtMs: 1000,
+            sha256: dupSha,
+            fileSizeBytes: 8 * 1024 * 1024,
+          ),
+        ],
+      );
+      lib.createAlbum(
+        title: '设置测试册乙',
+        initialPhotos: <PhotoItem>[
+          PhotoItem(
+            id: 'set_p2',
+            assetPath: '/data/user/0/app/files/user_photos/set_2.jpg',
+            timeLabel: '14:00',
+            dateLabel: '2026.08.08',
+            caption: '湖畔合影副本',
+            aspectHint: 'landscape',
+            createdAtMs: 2000,
+            sha256: dupSha,
+            fileSizeBytes: 8 * 1024 * 1024,
+          ),
+        ],
+      );
+      await tester.runAsync(() => lib.flushChanges());
+
+      final theme = AdaptivePhotoTheme.fromGalleryTheme(
+        themeId: GalleryThemeId.warmPaper,
+      );
+
+      await tester.pumpWidget(
+        MaterialApp(
+          theme: AppTheme.buildTheme(),
+          home: Builder(
+            builder: (ctx) => Scaffold(
+              body: Center(
+                child: ElevatedButton(
+                  key: const Key('open_settings_for_n33'),
+                  onPressed: () => showGallerySettingsSheet(
+                    ctx,
+                    libraryStore: lib,
+                    interactionStore: mem,
+                    ritualsStore: rituals,
+                    coupleSpaceStore: couple,
+                    theme: theme,
+                  ),
+                  child: const Text('打开设置'),
+                ),
+              ),
+            ),
+          ),
+        ),
+      );
+
+      await tester.tap(find.byKey(const Key('open_settings_for_n33')));
+      await tester.pump();
+      await tester.pump(const Duration(milliseconds: 350));
+
+      // 未展开存储明细前，绝不露出原图/实况入口按钮或瘦身弹窗（UI 红线）。
+      expect(
+        find.byKey(const Key('settings_storage_segment_photos_btn')),
+        findsNothing,
+      );
+      expect(
+        find.byKey(const Key('settings_storage_segment_motion_btn')),
+        findsNothing,
+      );
+
+      // 展开 5 舱明细后，原图与实况行支持原位点击呼出空间瘦身管家。
+      final toggle = find.byKey(const Key('settings_storage_details_toggle'));
+      await tester.ensureVisible(toggle);
+      await tester.pump(const Duration(milliseconds: 120));
+      await tester.tap(toggle);
+      await tester.pump(const Duration(milliseconds: 200));
+
+      final photosBtn = find.byKey(
+        const Key('settings_storage_segment_photos_btn'),
+      );
+      final motionBtn = find.byKey(
+        const Key('settings_storage_segment_motion_btn'),
+      );
+      expect(photosBtn, findsOneWidget);
+      expect(motionBtn, findsOneWidget);
+
+      await tester.ensureVisible(photosBtn);
+      await tester.pump(const Duration(milliseconds: 100));
+      await tester.tap(photosBtn);
+      await tester.pump();
+      await tester.pump(const Duration(milliseconds: 300));
+
+      expect(
+        find.byKey(const Key('settings_storage_slim_sheet')),
+        findsOneWidget,
+      );
+      await tester.ensureVisible(
+        find.byKey(const Key('storage_slim_merge_all_btn')),
+      );
+      await tester.tap(find.byKey(const Key('storage_slim_merge_all_btn')));
+      await tester.pump(const Duration(milliseconds: 200));
+      await tester.tap(find.byKey(const Key('storage_slim_merge_confirm_btn')));
+      for (var i = 0; i < 6; i++) {
+        await tester.runAsync(
+          () => Future<void>.delayed(const Duration(milliseconds: 30)),
+        );
+        await tester.pump(const Duration(milliseconds: 80));
+      }
+
+      expect(
+        lib.albums.map((a) => a.photos.single.assetPath).toList(),
+        <String>[
+          '/data/user/0/app/files/user_photos/set_1.jpg',
+          '/data/user/0/app/files/user_photos/set_1.jpg',
+        ],
+      );
+      expect(deletedPaths, <String>[
+        '/data/user/0/app/files/user_photos/set_2.jpg',
+      ]);
+      expect(MediaReferenceGuard.activeReaders.value, 0);
       expect(tester.takeException(), isNull);
     });
   });
