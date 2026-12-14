@@ -1,20 +1,29 @@
 package com.withyou.couple_photo_prototype
 
 import io.flutter.plugin.common.MethodCall
+import java.io.BufferedInputStream
+import java.io.BufferedOutputStream
 import java.io.DataInputStream
 import java.io.File
 import java.io.FileOutputStream
-import java.security.DigestInputStream
 import java.security.MessageDigest
+import javax.crypto.AEADBadTagException
+import javax.crypto.Cipher
+import javax.crypto.spec.GCMParameterSpec
+import javax.crypto.spec.SecretKeySpec
+import org.bouncycastle.crypto.InvalidCipherTextException
 import org.bouncycastle.crypto.engines.AESEngine
 import org.bouncycastle.crypto.modes.GCMBlockCipher
 import org.bouncycastle.crypto.params.AEADParameters
 import org.bouncycastle.crypto.params.KeyParameter
 
 private const val BLOCK = 64 * 1024
+private const val IO_BUFFER = 256 * 1024
 
 /** Both WYSF frames and v1 envelopes use the same AAD as CoupleCryptoEngine.encryptChunk.
- * Android's JCA GCM provider can retain all input until doFinal, so use incremental GCM.
+ * WYSF frames are bounded (64 KiB..2 MiB), so a single reused JCA AES/GCM Cipher gives
+ * hardware AES-NI / ARMv8-CE acceleration with O(frame) heap. Unframed single-envelope
+ * legacy blobs retain incremental BouncyCastle GCM so Android JCA never buffers 32 MiB.
  */
 internal fun decryptStagedMedia(
     source: File, target: File, key: ByteArray, hash: String, tier: String, cipherSha: String,
@@ -25,88 +34,123 @@ internal fun decryptStagedMedia(
     require(dir.isDirectory || dir.mkdirs() || dir.isDirectory)
     require(dir.canonicalFile == dir)
     val temp = File.createTempFile("incoming-", ".tmp", dir)
-    val encrypted = ByteArray(BLOCK)
-    val plain = ByteArray(BLOCK + 32)
+    var encrypted = ByteArray(BLOCK + 32)
+    var plain = ByteArray(BLOCK + 32)
     val digest = MessageDigest.getInstance("SHA-256")
     val cipherDigest = MessageDigest.getInstance("SHA-256")
     val prefix = ByteArray(64)
     var written = 0L
     try {
-        FileOutputStream(temp).use { out ->
+        FileOutputStream(temp).use { fos ->
+            val out = BufferedOutputStream(fos, IO_BUFFER)
             fun write(n: Int) {
-                require(written + n <= CoupleSyncChannelSpec.MAX_SYNC_BLOB_BYTES)
-                if (written < 64) plain.copyInto(prefix, written.toInt(), 0, minOf(n, 64 - written.toInt()))
-                digest.update(plain, 0, n)
-                out.write(plain, 0, n)
-                written += n
-            }
-            DataInputStream(DigestInputStream(source.inputStream().buffered(BLOCK), cipherDigest)).use { input ->
-                val first = input.readUnsignedByte()
-                val streamed = first == 'W'.code
-                val frames: Int
-                val size: Int
-                if (streamed) {
-                    require(input.readInt() == 0x59534601)
-                    frames = input.readInt()
-                    size = input.readInt()
-                    require(frames in 1..16384 && size in 4096..2097152)
-                } else {
-                    frames = 1
-                    size = CoupleSyncChannelSpec.MAX_SYNC_BLOB_BYTES
+                    if (n <= 0) return
+                    require(written + n <= CoupleSyncChannelSpec.MAX_SYNC_BLOB_BYTES)
+                    if (written < 64) plain.copyInto(prefix, written.toInt(), 0, minOf(n, 64 - written.toInt()))
+                    digest.update(plain, 0, n)
+                    out.write(plain, 0, n)
+                    written += n
                 }
-                val iv = ByteArray(12)
-                repeat(frames) { index ->
-                    val length = if (streamed) input.readInt() else source.length().toInt()
-                    val version = if (streamed) input.readUnsignedByte() else first
-                    require(version == 1 && length in 30..size + 29)
-                    if (index < frames - 1) require(length == size + 29)
-                    input.readFully(iv)
-                    val aad = CoupleCryptoEngine.buildChunkAad(
-                        hash, index, isFinal = if (streamed) index == frames - 1 else null,
-                        totalChunks = if (streamed) frames else null,
-                    )
-                    val gcm = GCMBlockCipher.newInstance(AESEngine.newInstance())
-                    gcm.init(false, AEADParameters(KeyParameter(key), 128, iv, aad))
-                    var left = length - 13
-                    while (left > 0) {
-                        check(!Thread.currentThread().isInterrupted)
-                        val n = minOf(left, BLOCK)
-                        input.readFully(encrypted, 0, n)
-                        write(gcm.processBytes(encrypted, 0, n, plain, 0))
-                        left -= n
-                        if (yieldIo && written % (1024 * 1024) < BLOCK) Thread.sleep(1)
+                DataInputStream(BufferedInputStream(source.inputStream(), IO_BUFFER)).use { input ->
+                    val hdr = ByteArray(13)
+                    val first = input.readUnsignedByte()
+                    hdr[0] = first.toByte()
+                    val streamed = first == 'W'.code
+                    val frames: Int
+                    val size: Int
+                    if (streamed) {
+                        input.readFully(hdr, 1, 12)
+                        cipherDigest.update(hdr, 0, 13)
+                        val bb = java.nio.ByteBuffer.wrap(hdr, 1, 12)
+                        require(bb.int == 0x59534601)
+                        frames = bb.int
+                        size = bb.int
+                        require(frames in 1..16384 && size in 4096..2097152)
+                    } else {
+                        cipherDigest.update(hdr, 0, 1)
+                        frames = 1
+                        size = CoupleSyncChannelSpec.MAX_SYNC_BLOB_BYTES
                     }
-                    write(gcm.doFinal(plain, 0))
-                }
-                require(input.read() == -1)
-            }
-            require(MessageDigest.isEqual(cipherDigest.digest(), hexDigest(cipherSha)))
-            if (tier != "thumb") require(MessageDigest.isEqual(digest.digest(), hexDigest(hash)))
-            val header = prefix.copyOf(minOf(64L, written).toInt())
-            when (tier) {
-                "motion" -> {
-                    CoupleSyncChannelSpec.validateSyncBlobMagicHeader(tier, header)
-                    require(java.nio.ByteBuffer.wrap(prefix).int in 8..written.toInt())
-                }
-                "original", "thumb" -> {
-                    require(CoupleSyncChannelSpec.isValidThumbnailImageMagic(header))
-                    // An MP4 or M4A also has an ftyp box. Accept only image brands.
-                    if (header.size >= 12 && String(header, 4, 4, Charsets.US_ASCII) == "ftyp") {
-                        val box = java.nio.ByteBuffer.wrap(header).int
-                        require(box in 12..written.toInt() && box % 4 == 0)
-                        require(String(header, 8, 4, Charsets.US_ASCII) in setOf(
-                            "heic", "heix", "hevc", "hevx", "mif1", "msf1", "avif", "avis", "heis", "heim",
-                        ))
+                    val iv = ByteArray(12)
+                    if (streamed) {
+                        val frameNeed = size + 16
+                        if (encrypted.size < frameNeed) encrypted = ByteArray(frameNeed)
+                        if (plain.size < size + 32) plain = ByteArray(size + 32)
+                        val frameHdr = ByteArray(17)
+                        val keySpec = SecretKeySpec(key, "AES")
+                        val jca = Cipher.getInstance("AES/GCM/NoPadding")
+                        repeat(frames) { index ->
+                            check(!Thread.currentThread().isInterrupted)
+                            input.readFully(frameHdr, 0, 17)
+                            cipherDigest.update(frameHdr, 0, 17)
+                            val fbb = java.nio.ByteBuffer.wrap(frameHdr)
+                            val length = fbb.int
+                            val version = frameHdr[4].toInt() and 0xFF
+                            require(version == 1 && length in 30..size + 29)
+                            if (index < frames - 1) require(length == size + 29)
+                            System.arraycopy(frameHdr, 5, iv, 0, 12)
+                            val bodyLen = length - 13
+                            input.readFully(encrypted, 0, bodyLen)
+                            cipherDigest.update(encrypted, 0, bodyLen)
+                            val aad = CoupleCryptoEngine.buildChunkAad(
+                                hash, index, isFinal = index == frames - 1, totalChunks = frames,
+                            )
+                            jca.init(Cipher.DECRYPT_MODE, keySpec, GCMParameterSpec(128, iv))
+                            jca.updateAAD(aad)
+                            write(jca.doFinal(encrypted, 0, bodyLen, plain, 0))
+                            if (yieldIo && written % (1024 * 1024) < size) Thread.sleep(1)
+                        }
+                    } else {
+                        val length = source.length().toInt()
+                        require(first == 1 && length in 30..size + 29)
+                        input.readFully(iv)
+                        cipherDigest.update(iv, 0, 12)
+                        val aad = CoupleCryptoEngine.buildChunkAad(hash, 0, isFinal = null, totalChunks = null)
+                        val gcm = GCMBlockCipher.newInstance(AESEngine.newInstance())
+                        gcm.init(false, AEADParameters(KeyParameter(key), 128, iv, aad))
+                        var left = length - 13
+                        while (left > 0) {
+                            check(!Thread.currentThread().isInterrupted)
+                            val n = minOf(left, BLOCK)
+                            input.readFully(encrypted, 0, n)
+                            cipherDigest.update(encrypted, 0, n)
+                            write(gcm.processBytes(encrypted, 0, n, plain, 0))
+                            left -= n
+                            if (yieldIo && written % (1024 * 1024) < BLOCK) Thread.sleep(1)
+                        }
+                        write(gcm.doFinal(plain, 0))
                     }
+                    require(input.read() == -1)
                 }
-                else -> throw SecurityException("Invalid staged media tier")
-            }
-            out.fd.sync()
+                require(MessageDigest.isEqual(cipherDigest.digest(), hexDigest(cipherSha)))
+                if (tier != "thumb") require(MessageDigest.isEqual(digest.digest(), hexDigest(hash)))
+                val header = prefix.copyOf(minOf(64L, written).toInt())
+                when (tier) {
+                    "motion" -> {
+                        CoupleSyncChannelSpec.validateSyncBlobMagicHeader(tier, header)
+                        require(java.nio.ByteBuffer.wrap(prefix).int in 8..written.toInt())
+                    }
+                    "original", "thumb" -> {
+                        require(CoupleSyncChannelSpec.isValidThumbnailImageMagic(header))
+                        // An MP4 or M4A also has an ftyp box. Accept only image brands.
+                        if (header.size >= 12 && String(header, 4, 4, Charsets.US_ASCII) == "ftyp") {
+                            val box = java.nio.ByteBuffer.wrap(header).int
+                            require(box in 12..written.toInt() && box % 4 == 0)
+                            require(String(header, 8, 4, Charsets.US_ASCII) in setOf(
+                                "heic", "heix", "hevc", "hevx", "mif1", "msf1", "avif", "avis", "heis", "heim",
+                            ))
+                        }
+                    }
+                    else -> throw SecurityException("Invalid staged media tier")
+                }
+            out.flush()
+            fos.fd.sync()
         }
         check(authorized() && target == target.canonicalFile && temp == temp.canonicalFile)
         check(temp.renameTo(target))
         return written
     } finally {
+        encrypted.fill(0)
         plain.fill(0)
         prefix.fill(0)
         temp.delete()
@@ -157,7 +201,10 @@ internal fun CoupleSyncChannelController.commitStagedBlob(call: MethodCall): Map
                 )
                 val count = try {
                     decrypt(key)
-                } catch (authentication: org.bouncycastle.crypto.InvalidCipherTextException) {
+                } catch (authentication: Exception) {
+                    if (authentication !is InvalidCipherTextException && authentication !is AEADBadTagException) {
+                        throw authentication
+                    }
                     // Older paired devices used the original HKDF domain. Retry only after a tag failure.
                     val master = loadStoredSpaceMasterKeyBytes(space) ?: throw authentication
                     try {

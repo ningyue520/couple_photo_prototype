@@ -72,7 +72,12 @@ internal class SyncStagingPool(
         RandomAccessFile(data, "rw").use { body ->
             RandomAccessFile(journal, "rw").use { log ->
                 val records = minOf(parts.toLong(), log.length() / 32).toInt()
-                if (index == null) {
+                if (index == null && finish && consume != null &&
+                    records == parts && log.length() == parts * 32L && body.length() == total.toLong()
+                ) {
+                    // Consume path verifies full-file cipher SHA-256 and per-frame AEAD in one pass.
+                    offset = total
+                } else if (index == null) {
                     val scratch = ByteArray(minOf(width, 65536))
                     val digest = ByteArray(32)
                     for (i in 0 until records) {
