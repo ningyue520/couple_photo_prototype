@@ -97,6 +97,7 @@ extension CoupleLibraryBridgePart07 on CoupleLibraryBridge {
     _cancelTrim();
     coupleSpaceStore.lanNetworkRevisionListenable.removeListener(_scheduleCacheWork);
     MediaReferenceGuard.activeReaders.removeListener(_scheduleCacheWork);
+    MediaReferenceGuard.unregisterTrimBarrier(_awaitNativeTrimInvalidation);
     ritualsStore?.removeListener(_scheduleCacheWork);
     _releaseMigration?.call();
     _cachePolicyRevision.dispose();
@@ -109,6 +110,7 @@ extension CoupleLibraryBridgePart07 on CoupleLibraryBridge {
       lan.authorizeStagedCommit = null;
       lan.onStagedFile = null;
       lan.onResolveLocalEncryptedBlob = null;
+      lan.onCheckLocalRecoverableBlobs = null;
       lan.onBlobDownloadProgress = null;
       lan.onBlobUploadProgress = null;
     }

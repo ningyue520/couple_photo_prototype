@@ -20,6 +20,63 @@ import org.bouncycastle.crypto.params.KeyParameter
 private const val BLOCK = 64 * 1024
 private const val IO_BUFFER = 256 * 1024
 
+private val incomingTempLock = Any()
+private val activeIncomingTempPaths = HashSet<String>()
+private val spaceScopeRegex = Regex("[a-f0-9]{64}")
+
+internal class StagedDecryptMetrics {
+    var readNs: Long = 0L
+    var cipherShaNs: Long = 0L
+    var decryptNs: Long = 0L
+    var plainShaNs: Long = 0L
+    var writeNs: Long = 0L
+    var validateNs: Long = 0L
+    var fsyncNs: Long = 0L
+    var renameNs: Long = 0L
+    var totalNs: Long = 0L
+}
+
+/**
+ * Reclaims orphaned `incoming-*.tmp` files left behind by process kills (SIGKILL/power-loss)
+ * inside controlled sync_blobs directories while strictly skipping any temp file owned by
+ * an active in-process writer.
+ */
+internal fun cleanupOrphanedIncomingTemps(
+    filesDir: File,
+    isLink: (File) -> Boolean = { it != it.canonicalFile },
+): Int {
+    val root = File(filesDir.canonicalFile, CoupleSyncChannelSpec.SYNC_BLOBS_DIR_NAME)
+    if (isLink(root) || root != root.canonicalFile || !root.isDirectory) return 0
+    val dirs = mutableListOf<File>()
+    for (name in listOf("original", "thumb", "voice")) {
+        val candidate = File(root, name)
+        if (!isLink(candidate) && candidate == candidate.canonicalFile && candidate.isDirectory) {
+            dirs.add(candidate)
+        }
+    }
+    for (child in root.listFiles().orEmpty()) {
+        if (!isLink(child) && child == child.canonicalFile && child.isDirectory && spaceScopeRegex.matches(child.name)) {
+            val motionDir = File(child, "motion")
+            if (!isLink(motionDir) && motionDir == motionDir.canonicalFile && motionDir.isDirectory) {
+                dirs.add(motionDir)
+            }
+        }
+    }
+    var deleted = 0
+    for (dir in dirs) {
+        for (file in dir.listFiles().orEmpty()) {
+            if (!file.name.startsWith("incoming-") || !file.name.endsWith(".tmp")) continue
+            synchronized(incomingTempLock) {
+                if (!isLink(file) && file == file.canonicalFile && file.isFile &&
+                    file.canonicalPath !in activeIncomingTempPaths && file.delete()) {
+                    deleted++
+                }
+            }
+        }
+    }
+    return deleted
+}
+
 /** Both WYSF frames and v1 envelopes use the same AAD as CoupleCryptoEngine.encryptChunk.
  * WYSF frames are bounded (64 KiB..2 MiB), so a single reused JCA AES/GCM Cipher gives
  * hardware AES-NI / ARMv8-CE acceleration with O(frame) heap. Unframed single-envelope
@@ -27,13 +84,22 @@ private const val IO_BUFFER = 256 * 1024
  */
 internal fun decryptStagedMedia(
     source: File, target: File, key: ByteArray, hash: String, tier: String, cipherSha: String,
-    yieldIo: Boolean = false, authorized: () -> Boolean,
+    yieldIo: Boolean = false, metrics: StagedDecryptMetrics? = null, authorized: () -> Boolean,
 ): Long {
+    val totalStart = if (metrics != null) System.nanoTime() else 0L
+    val valStart0 = if (metrics != null) System.nanoTime() else 0L
     require(key.size == 32 && target.canonicalFile == target && authorized())
     val dir = requireNotNull(target.parentFile)
     require(dir.isDirectory || dir.mkdirs() || dir.isDirectory)
     require(dir.canonicalFile == dir)
-    val temp = File.createTempFile("incoming-", ".tmp", dir)
+    if (metrics != null) metrics.validateNs += System.nanoTime() - valStart0
+    val temp: File
+    val tempCanonicalPath: String
+    synchronized(incomingTempLock) {
+        temp = File.createTempFile("incoming-", ".tmp", dir)
+        tempCanonicalPath = temp.canonicalPath
+        activeIncomingTempPaths.add(tempCanonicalPath)
+    }
     var encrypted = ByteArray(BLOCK + 32)
     var plain = ByteArray(BLOCK + 32)
     val digest = MessageDigest.getInstance("SHA-256")
@@ -47,12 +113,21 @@ internal fun decryptStagedMedia(
                     if (n <= 0) return
                     require(written + n <= CoupleSyncChannelSpec.MAX_SYNC_BLOB_BYTES)
                     if (written < 64) plain.copyInto(prefix, written.toInt(), 0, minOf(n, 64 - written.toInt()))
+                    val ps0 = if (metrics != null) System.nanoTime() else 0L
                     digest.update(plain, 0, n)
-                    out.write(plain, 0, n)
+                    if (metrics != null) {
+                        val ps1 = System.nanoTime()
+                        metrics.plainShaNs += ps1 - ps0
+                        out.write(plain, 0, n)
+                        metrics.writeNs += System.nanoTime() - ps1
+                    } else {
+                        out.write(plain, 0, n)
+                    }
                     written += n
                 }
                 DataInputStream(BufferedInputStream(source.inputStream(), IO_BUFFER)).use { input ->
                     val hdr = ByteArray(13)
+                    val rh0 = if (metrics != null) System.nanoTime() else 0L
                     val first = input.readUnsignedByte()
                     hdr[0] = first.toByte()
                     val streamed = first == 'W'.code
@@ -60,14 +135,20 @@ internal fun decryptStagedMedia(
                     val size: Int
                     if (streamed) {
                         input.readFully(hdr, 1, 12)
+                        val cs0 = if (metrics != null) System.nanoTime() else 0L
+                        if (metrics != null) metrics.readNs += cs0 - rh0
                         cipherDigest.update(hdr, 0, 13)
+                        if (metrics != null) metrics.cipherShaNs += System.nanoTime() - cs0
                         val bb = java.nio.ByteBuffer.wrap(hdr, 1, 12)
                         require(bb.int == 0x59534601)
                         frames = bb.int
                         size = bb.int
                         require(frames in 1..16384 && size in 4096..2097152)
                     } else {
+                        val cs0 = if (metrics != null) System.nanoTime() else 0L
+                        if (metrics != null) metrics.readNs += cs0 - rh0
                         cipherDigest.update(hdr, 0, 1)
+                        if (metrics != null) metrics.cipherShaNs += System.nanoTime() - cs0
                         frames = 1
                         size = CoupleSyncChannelSpec.MAX_SYNC_BLOB_BYTES
                     }
@@ -81,8 +162,12 @@ internal fun decryptStagedMedia(
                         val jca = Cipher.getInstance("AES/GCM/NoPadding")
                         repeat(frames) { index ->
                             check(!Thread.currentThread().isInterrupted)
+                            val r0 = if (metrics != null) System.nanoTime() else 0L
                             input.readFully(frameHdr, 0, 17)
+                            val cs0 = if (metrics != null) System.nanoTime() else 0L
+                            if (metrics != null) metrics.readNs += cs0 - r0
                             cipherDigest.update(frameHdr, 0, 17)
+                            if (metrics != null) metrics.cipherShaNs += System.nanoTime() - cs0
                             val fbb = java.nio.ByteBuffer.wrap(frameHdr)
                             val length = fbb.int
                             val version = frameHdr[4].toInt() and 0xFF
@@ -90,21 +175,32 @@ internal fun decryptStagedMedia(
                             if (index < frames - 1) require(length == size + 29)
                             System.arraycopy(frameHdr, 5, iv, 0, 12)
                             val bodyLen = length - 13
+                            val r1 = if (metrics != null) System.nanoTime() else 0L
                             input.readFully(encrypted, 0, bodyLen)
+                            val cs1 = if (metrics != null) System.nanoTime() else 0L
+                            if (metrics != null) metrics.readNs += cs1 - r1
                             cipherDigest.update(encrypted, 0, bodyLen)
+                            if (metrics != null) metrics.cipherShaNs += System.nanoTime() - cs1
                             val aad = CoupleCryptoEngine.buildChunkAad(
                                 hash, index, isFinal = index == frames - 1, totalChunks = frames,
                             )
+                            val d0 = if (metrics != null) System.nanoTime() else 0L
                             jca.init(Cipher.DECRYPT_MODE, keySpec, GCMParameterSpec(128, iv))
                             jca.updateAAD(aad)
-                            write(jca.doFinal(encrypted, 0, bodyLen, plain, 0))
+                            val decLen = jca.doFinal(encrypted, 0, bodyLen, plain, 0)
+                            if (metrics != null) metrics.decryptNs += System.nanoTime() - d0
+                            write(decLen)
                             if (yieldIo && written % (1024 * 1024) < size) Thread.sleep(1)
                         }
                     } else {
                         val length = source.length().toInt()
                         require(first == 1 && length in 30..size + 29)
+                        val r0 = if (metrics != null) System.nanoTime() else 0L
                         input.readFully(iv)
+                        val cs0 = if (metrics != null) System.nanoTime() else 0L
+                        if (metrics != null) metrics.readNs += cs0 - r0
                         cipherDigest.update(iv, 0, 12)
+                        if (metrics != null) metrics.cipherShaNs += System.nanoTime() - cs0
                         val aad = CoupleCryptoEngine.buildChunkAad(hash, 0, isFinal = null, totalChunks = null)
                         val gcm = GCMBlockCipher.newInstance(AESEngine.newInstance())
                         gcm.init(false, AEADParameters(KeyParameter(key), 128, iv, aad))
@@ -112,18 +208,33 @@ internal fun decryptStagedMedia(
                         while (left > 0) {
                             check(!Thread.currentThread().isInterrupted)
                             val n = minOf(left, BLOCK)
+                            val rb0 = if (metrics != null) System.nanoTime() else 0L
                             input.readFully(encrypted, 0, n)
+                            val csb0 = if (metrics != null) System.nanoTime() else 0L
+                            if (metrics != null) metrics.readNs += csb0 - rb0
                             cipherDigest.update(encrypted, 0, n)
-                            write(gcm.processBytes(encrypted, 0, n, plain, 0))
+                            if (metrics != null) metrics.cipherShaNs += System.nanoTime() - csb0
+                            val db0 = if (metrics != null) System.nanoTime() else 0L
+                            val decN = gcm.processBytes(encrypted, 0, n, plain, 0)
+                            if (metrics != null) metrics.decryptNs += System.nanoTime() - db0
+                            write(decN)
                             left -= n
                             if (yieldIo && written % (1024 * 1024) < BLOCK) Thread.sleep(1)
                         }
-                        write(gcm.doFinal(plain, 0))
+                        val df0 = if (metrics != null) System.nanoTime() else 0L
+                        val finalN = gcm.doFinal(plain, 0)
+                        if (metrics != null) metrics.decryptNs += System.nanoTime() - df0
+                        write(finalN)
                     }
                     require(input.read() == -1)
                 }
+                val csFin0 = if (metrics != null) System.nanoTime() else 0L
                 require(MessageDigest.isEqual(cipherDigest.digest(), hexDigest(cipherSha)))
+                if (metrics != null) metrics.cipherShaNs += System.nanoTime() - csFin0
+                val psFin0 = if (metrics != null) System.nanoTime() else 0L
                 if (tier != "thumb") require(MessageDigest.isEqual(digest.digest(), hexDigest(hash)))
+                if (metrics != null) metrics.plainShaNs += System.nanoTime() - psFin0
+                val valStart1 = if (metrics != null) System.nanoTime() else 0L
                 val header = prefix.copyOf(minOf(64L, written).toInt())
                 when (tier) {
                     "motion" -> {
@@ -143,17 +254,33 @@ internal fun decryptStagedMedia(
                     }
                     else -> throw SecurityException("Invalid staged media tier")
                 }
+                if (metrics != null) metrics.validateNs += System.nanoTime() - valStart1
+            val fl0 = if (metrics != null) System.nanoTime() else 0L
             out.flush()
+            if (metrics != null) metrics.writeNs += System.nanoTime() - fl0
+            val fs0 = if (metrics != null) System.nanoTime() else 0L
             fos.fd.sync()
+            if (metrics != null) metrics.fsyncNs += System.nanoTime() - fs0
         }
+        val valStart2 = if (metrics != null) System.nanoTime() else 0L
         check(authorized() && target == target.canonicalFile && temp == temp.canonicalFile)
+        if (metrics != null) metrics.validateNs += System.nanoTime() - valStart2
+        val rn0 = if (metrics != null) System.nanoTime() else 0L
         check(temp.renameTo(target))
+        if (metrics != null) {
+            val rn1 = System.nanoTime()
+            metrics.renameNs += rn1 - rn0
+            metrics.totalNs = rn1 - totalStart
+        }
         return written
     } finally {
         encrypted.fill(0)
         plain.fill(0)
         prefix.fill(0)
-        temp.delete()
+        synchronized(incomingTempLock) {
+            temp.delete()
+            activeIncomingTempPaths.remove(tempCanonicalPath)
+        }
     }
 }
 
@@ -197,7 +324,7 @@ internal fun CoupleSyncChannelController.commitStagedBlob(call: MethodCall): Map
         try {
             synchronized(lockForSyncBlob(lock)) {
                 fun decrypt(material: ByteArray) = decryptStagedMedia(
-                    source, target, material, hash, tier, cipher, call.argument<Boolean>("yieldIo") == true, ::authorized,
+                    source, target, material, hash, tier, cipher, call.argument<Boolean>("yieldIo") == true, authorized = ::authorized,
                 )
                 val count = try {
                     decrypt(key)

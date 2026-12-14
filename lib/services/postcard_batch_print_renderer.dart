@@ -212,7 +212,7 @@ class PostcardBatchPrintRenderer {
       highResCacheReleaseCalls += 1;
     }
 
-    final releaseMedia = MediaReferenceGuard.acquire();
+    final releaseMedia = await MediaReferenceGuard.acquireConfirmed();
     try {
       for (var i = 0; i < total; i++) {
         if (cancelToken?.isCancelled == true) {

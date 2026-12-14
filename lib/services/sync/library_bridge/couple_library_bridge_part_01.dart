@@ -969,6 +969,7 @@ extension CoupleLibraryBridgePart01 on CoupleLibraryBridge {
       if (_attachedTransportRef is LanRealtimeTransport) {
         (_attachedTransportRef as LanRealtimeTransport).authorizeStagedCommit = null;
         (_attachedTransportRef as LanRealtimeTransport).onStagedFile = null;
+        (_attachedTransportRef as LanRealtimeTransport).onCheckLocalRecoverableBlobs = null;
         (_attachedTransportRef as LanRealtimeTransport).onBlobDownloadProgress = null;
         (_attachedTransportRef as LanRealtimeTransport).onBlobUploadProgress =
             null;
@@ -984,6 +985,7 @@ extension CoupleLibraryBridgePart01 on CoupleLibraryBridge {
         active.authorizeStagedCommit = _authorizeStagedCommit;
         active.onStagedFile = _registerStagedPhoto;
         active.onResolveLocalEncryptedBlob = _resolveLocalEncryptedBlobForPeer;
+        active.onCheckLocalRecoverableBlobs = _checkLocalRecoverableBlobsForPeer;
         active.onBlobDownloadProgress = _handleTransportBlobDownloadProgress;
         active.onBlobUploadProgress = _handleTransportBlobUploadProgress;
         _lanBlobSub = active.inboundBlobs.listen((packet) {

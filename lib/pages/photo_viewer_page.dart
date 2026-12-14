@@ -324,12 +324,32 @@ class _PhotoViewerPageState extends State<PhotoViewerPage>
   bool _isLongPressReplayingMotion = false;
   bool _isLongPressPlayingVoice = false;
   int _animatedImageReplayGen = 0;
-  late final VoidCallback _releaseMedia;
+  VoidCallback? _releaseMedia;
+  bool _mediaLeaseConfirmed = true;
+  bool _pendingDeferredWorkAfterLease = false;
 
   @override
   void initState() {
     super.initState();
-    _releaseMedia = MediaReferenceGuard.acquire();
+    if (MediaReferenceGuard.hasTrimBarriers) {
+      _mediaLeaseConfirmed = false;
+      unawaited(
+        MediaReferenceGuard.acquireConfirmed().then((release) {
+          if (!mounted) {
+            release();
+            return;
+          }
+          _releaseMedia = release;
+          _mediaLeaseConfirmed = true;
+          if (_pendingDeferredWorkAfterLease) {
+            _pendingDeferredWorkAfterLease = false;
+            _startDeferredPostEntranceWork();
+          }
+        }),
+      );
+    } else {
+      _releaseMedia = MediaReferenceGuard.acquire();
+    }
     _motionOwnerToken = MotionPlayerService.instance.acquireOwnerToken();
     _coViewSessionId =
         'coview_${DateTime.now().millisecondsSinceEpoch}';
@@ -443,7 +463,11 @@ class _PhotoViewerPageState extends State<PhotoViewerPage>
         resolveAspect: _routeEntranceCompleted,
       );
       if (_routeEntranceCompleted) {
-        _startDeferredPostEntranceWork();
+        if (_mediaLeaseConfirmed) {
+          _startDeferredPostEntranceWork();
+        } else {
+          _pendingDeferredWorkAfterLease = true;
+        }
       }
     });
   }
@@ -528,7 +552,8 @@ class _PhotoViewerPageState extends State<PhotoViewerPage>
 
   @override
   void dispose() {
-    _releaseMedia();
+    _releaseMedia?.call();
+    _releaseMedia = null;
     _flipPeekTimer?.cancel();
     _doubleTapZoomCooldownTimer?.cancel();
     _pureRotationHintTimer?.cancel();

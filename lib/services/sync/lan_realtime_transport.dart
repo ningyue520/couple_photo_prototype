@@ -1382,6 +1382,20 @@ class LanRealtimeTransport
   Future<Uint8List?> Function(String blobHash, SyncBlobTier tier)?
       onResolveLocalEncryptedBlob;
 
+  /// 收到对端 `blob_has_query` 请求时的本地可恢复文件逐项核对钩子（供 `CoupleLibraryBridge` 注入）。
+  Future<Map<String, bool>> Function(
+    List<({String key, String blobHash, SyncBlobTier tier})> items,
+  )?
+  onCheckLocalRecoverableBlobs;
+
+  final Map<
+    String,
+    ({String peerId, Completer<Map<String, bool>?> response})
+  >
+  _recoverableQueryReplies =
+      <String, ({String peerId, Completer<Map<String, bool>?> response})>{};
+  int _recoverableQuerySeq = 0;
+
   ({int keyVersion, String? photoHash})? Function(
     String space, String hash, SyncBlobTier tier,
   )? authorizeStagedCommit;
@@ -1577,6 +1591,7 @@ class LanRealtimeTransport
           : null;
     }
     if (removed) {
+      _failRecoverableQueriesForPeer(clean);
       _peerReconnectAttempts.remove(clean);
       _peerNextConnectAllowedAtMs.remove(clean);
       _cancelPeerReconnectTimer(clean);
@@ -1601,6 +1616,7 @@ class LanRealtimeTransport
     final prevPeers = List<String>.of(_connectedPeerIds);
     _connectedPeerIds.clear();
     _connectedPeerId = null;
+    _failAllRecoverableQueries();
     if (!_disposed) {
       final now = _nowMsProvider();
       for (final peerId in prevPeers) {
@@ -1660,6 +1676,7 @@ class LanRealtimeTransport
     _peerNextConnectAllowedAtMs.clear();
     _clearAllConnectedPeers();
     _completeAllPendingBlobDownloads();
+    _failAllRecoverableQueries();
     _clearInboundBlobChunkAssemblies();
     if (reason != null && reason.trim().isNotEmpty) {
       _lastConnectError = reason.trim();
@@ -1706,6 +1723,7 @@ class LanRealtimeTransport
     _receivedBlobCache.clear();
     _receivedBlobCacheBytes = 0;
     _completeAllPendingBlobDownloads();
+    _failAllRecoverableQueries();
     _clearInboundBlobChunkAssemblies();
     _connectedPeerIds.clear();
     _connectedPeerId = null;
@@ -3178,6 +3196,7 @@ class LanRealtimeTransport
     _resumableBlobUploads.clear();
     _clearAllConnectedPeers();
     _completeAllPendingBlobDownloads();
+    _failAllRecoverableQueries();
     _clearInboundBlobChunkAssemblies();
     await _detachNativeEventChannelSafely();
     await _stopNativeLanServiceWithTimeout(listenerOwner);
@@ -3938,6 +3957,180 @@ class LanRealtimeTransport
       return 0;
     } finally {
       _resumeReplies.remove(transferId);
+    }
+  }
+
+  void _failRecoverableQueriesForPeer(String peerId) {
+    final ids = _recoverableQueryReplies.entries
+        .where((e) => e.value.peerId == peerId)
+        .map((e) => e.key)
+        .toList();
+    for (final id in ids) {
+      final entry = _recoverableQueryReplies.remove(id);
+      if (entry != null && !entry.response.isCompleted) {
+        entry.response.complete(null);
+      }
+    }
+  }
+
+  void _failAllRecoverableQueries() {
+    final entries = _recoverableQueryReplies.values.toList();
+    _recoverableQueryReplies.clear();
+    for (final entry in entries) {
+      if (!entry.response.isCompleted) {
+        entry.response.complete(null);
+      }
+    }
+  }
+
+  /// 向指定已认证在线伴侣逐项确认远端磁盘上是否实际持有原图或独立实况。
+  /// 离线、未知 peer、超时或异常一律返回 `null`（调用方必须保守保留）。
+  Future<Map<String, bool>?> queryPeerRecoverableBlobs({
+    required String peerId,
+    required List<({String key, String blobHash, SyncBlobTier tier})> items,
+    Duration timeout = const Duration(seconds: 4),
+  }) async {
+    final cleanPeer = peerId.trim();
+    final spaceId = _config?.spaceId;
+    if (_disposed ||
+        spaceId == null ||
+        cleanPeer.isEmpty ||
+        !_connectedPeerIds.contains(cleanPeer)) {
+      return null;
+    }
+    if (items.isEmpty) return const <String, bool>{};
+    final result = <String, bool>{};
+    const batchSize = 64;
+    for (var offset = 0; offset < items.length; offset += batchSize) {
+      if (_disposed ||
+          _config?.spaceId != spaceId ||
+          !_connectedPeerIds.contains(cleanPeer)) {
+        return null;
+      }
+      final batch = items.sublist(
+        offset,
+        offset + batchSize < items.length ? offset + batchSize : items.length,
+      );
+      final queryId = 'bhq_${++_recoverableQuerySeq}';
+      final completer = Completer<Map<String, bool>?>();
+      _recoverableQueryReplies[queryId] = (
+        peerId: cleanPeer,
+        response: completer,
+      );
+      try {
+        final payload = Uint8List.fromList(
+          utf8.encode(
+            jsonEncode(<String, Object?>{
+              'frameKind': 'blob_has_query',
+              'spaceId': spaceId,
+              'queryId': queryId,
+              'items': <Map<String, Object?>>[
+                for (final item in batch)
+                  <String, Object?>{
+                    'key': item.key,
+                    'blobHash': item.blobHash,
+                    'tier': item.tier.storageValue,
+                  },
+              ],
+            }),
+          ),
+        );
+        final raw = await _channel.invokeMapMethod<Object?, Object?>(
+          'sendLanFrame',
+          <String, Object?>{
+            'spaceId': spaceId,
+            'peerId': cleanPeer,
+            'frameKind': 'blob_has_query',
+            'payloadBytes': payload,
+          },
+        );
+        if (!_lanBool(raw?['ok'])) {
+          return null;
+        }
+        final batchReply = await completer.future.timeout(
+          timeout,
+          onTimeout: () => null,
+        );
+        if (batchReply == null) return null;
+        for (final item in batch) {
+          result[item.key] = batchReply[item.key] == true;
+        }
+      } catch (_) {
+        return null;
+      } finally {
+        _recoverableQueryReplies.remove(queryId);
+      }
+    }
+    return result;
+  }
+
+  Future<void> _answerRecoverableBlobQuery(
+    String peerId,
+    String spaceId,
+    String queryId,
+    List<Object?> rawItems,
+  ) async {
+    final checker = onCheckLocalRecoverableBlobs;
+    if (_disposed ||
+        checker == null ||
+        _config?.spaceId != spaceId ||
+        !_connectedPeerIds.contains(peerId)) {
+      return;
+    }
+    final parsed = <({String key, String blobHash, SyncBlobTier tier})>[];
+    for (final entry in rawItems) {
+      if (parsed.length >= 64) break;
+      if (entry is! Map) continue;
+      final key = _lanTrimmedString(entry['key']);
+      if (key.isEmpty ||
+          key.length > 96 ||
+          LanAddressGuard.containsVaultOrTraversal(key)) {
+        continue;
+      }
+      final tier = SyncBlobTier.fromStorage(
+        _lanNullableTrimmedString(entry['tier']),
+      );
+      if (tier != SyncBlobTier.original && tier != SyncBlobTier.motion) {
+        continue;
+      }
+      final hash = LanAddressGuard.normalizeBlobKeyForTier(
+        _lanTrimmedString(entry['blobHash']),
+        tier,
+      );
+      if (!LanAddressGuard.isValidBlobHash(hash)) continue;
+      parsed.add((key: key, blobHash: hash, tier: tier));
+    }
+    try {
+      final checked = await checker(parsed);
+      if (_disposed ||
+          _config?.spaceId != spaceId ||
+          !_connectedPeerIds.contains(peerId)) {
+        return;
+      }
+      final present = <String, bool>{
+        for (final item in parsed) item.key: checked[item.key] == true,
+      };
+      final payload = Uint8List.fromList(
+        utf8.encode(
+          jsonEncode(<String, Object?>{
+            'frameKind': 'blob_has_reply',
+            'spaceId': spaceId,
+            'queryId': queryId,
+            'present': present,
+          }),
+        ),
+      );
+      await _channel.invokeMapMethod<Object?, Object?>(
+        'sendLanFrame',
+        <String, Object?>{
+          'spaceId': spaceId,
+          'peerId': peerId,
+          'frameKind': 'blob_has_reply',
+          'payloadBytes': payload,
+        },
+      );
+    } catch (_) {
+      // Conservative: ignore errors; requester treats timeout/absence as non-recoverable.
     }
   }
 
@@ -5130,6 +5323,42 @@ class LanRealtimeTransport
         }
         return;
       }
+      if (kind == 'blob_has_query' || kind == 'blob_has_reply') {
+        final peer = sourcePeerId;
+        final spaceId = _lanNullableTrimmedString(decoded['spaceId']);
+        final queryId = _lanTrimmedString(decoded['queryId']);
+        if (peer == null ||
+            !_connectedPeerIds.contains(peer) ||
+            _config == null ||
+            spaceId != _config!.spaceId ||
+            !LanAddressGuard.isSafeIdentifier(queryId)) {
+          return;
+        }
+        if (kind == 'blob_has_query') {
+          final rawItems = decoded['items'];
+          if (rawItems is List) {
+            unawaited(
+              _answerRecoverableBlobQuery(peer, spaceId!, queryId, rawItems),
+            );
+          }
+        } else {
+          final pending = _recoverableQueryReplies[queryId];
+          final rawPresent = decoded['present'];
+          if (pending != null &&
+              pending.peerId == peer &&
+              rawPresent is Map &&
+              !pending.response.isCompleted) {
+            final parsed = <String, bool>{};
+            for (final e in rawPresent.entries) {
+              if (e.key is String && e.value is bool) {
+                parsed[e.key as String] = e.value as bool;
+              }
+            }
+            pending.response.complete(parsed);
+          }
+        }
+        return;
+      }
       if (kind == 'blob_get' && decoded['blobHash'] is String) {
         final spaceId = _lanNullableTrimmedString(decoded['spaceId']);
         if (_config == null ||
@@ -6317,6 +6546,7 @@ class LanRealtimeTransport
     _cancelAllPeerReconnectTimers();
     _serverRunning = false;
     _completeAllPendingBlobDownloads();
+    _failAllRecoverableQueries();
     _clearInboundBlobChunkAssemblies();
     _inboundBuffer.clear();
     _inboundBufferBytes = 0;

@@ -128,7 +128,9 @@ class CoupleLibraryBridge {
   ) => backup.preflightLanMigration(exchangeHistoryJson: history);
 
   Future<void> pinMigrationOriginals(List<String> originals) async {
-    final release = originals.isNotEmpty ? MediaReferenceGuard.acquire() : null;
+    final release = originals.isNotEmpty
+        ? await MediaReferenceGuard.acquireConfirmed()
+        : null;
     try {
       await coupleSpaceStore.syncChannel.invokeMethod<bool>(
         'pinMigrationOriginals', {'originals': originals},
@@ -182,6 +184,7 @@ class CoupleLibraryBridge {
   }) {
     coupleSpaceStore.lanNetworkRevisionListenable.addListener(_scheduleCacheWork);
     MediaReferenceGuard.activeReaders.addListener(_scheduleCacheWork);
+    MediaReferenceGuard.registerTrimBarrier(_awaitNativeTrimInvalidation);
     ritualsStore?.addListener(_scheduleCacheWork);
     libraryStore.addLocalMutationListener(_onLocalLibraryMutation);
     libraryStore.addPhotosTransferredToVaultListener(

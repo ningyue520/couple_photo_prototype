@@ -129,89 +129,101 @@ class StageOneStreamTest {
         }.exceptionOrNull()
         assertTrue("Expected AEADBadTagException, got $authErr", authErr is javax.crypto.AEADBadTagException)
 
-        fun breakdownOnce(label: String, cipher: File, hash: String, useJca: Boolean, doFsync: Boolean) {
-            val outFile = File(folder.root, "prof_$label.tmp")
-            outFile.delete()
-            val t0 = System.nanoTime()
-            var readNs = 0L
-            var decryptNs = 0L
-            var plainShaNs = 0L
-            var writeNs = 0L
-            val block = 64 * 1024
-            val encrypted = ByteArray(block + 64)
-            val plain = ByteArray(block + 64)
-            val plainDigest = java.security.MessageDigest.getInstance("SHA-256")
-            val cipherDigest = java.security.MessageDigest.getInstance("SHA-256")
-            val keySpec = javax.crypto.spec.SecretKeySpec(key, "AES")
-            val jcaCipher = if (useJca) javax.crypto.Cipher.getInstance("AES/GCM/NoPadding") else null
-            java.io.FileOutputStream(outFile).use { fos ->
-                val bos = java.io.BufferedOutputStream(fos, 256 * 1024)
-                java.io.DataInputStream(java.io.BufferedInputStream(cipher.inputStream(), 256 * 1024)).use { input ->
-                    val hdr = ByteArray(13)
-                    input.readFully(hdr)
-                    cipherDigest.update(hdr)
-                    val bb = java.nio.ByteBuffer.wrap(hdr, 1, 12)
-                    require(hdr[0].toInt() == 'W'.code && bb.int == 0x59534601)
-                    val frames = bb.int
-                    val iv = ByteArray(12)
-                    val frameHdr = ByteArray(17)
-                    repeat(frames) { index ->
-                        val r0 = System.nanoTime()
-                        input.readFully(frameHdr)
-                        cipherDigest.update(frameHdr)
-                        val length = java.nio.ByteBuffer.wrap(frameHdr).int
-                        System.arraycopy(frameHdr, 5, iv, 0, 12)
-                        val bodyLen = length - 13
-                        input.readFully(encrypted, 0, bodyLen)
-                        cipherDigest.update(encrypted, 0, bodyLen)
-                        val r1 = System.nanoTime()
-                        readNs += (r1 - r0)
-
-                        val aad = CoupleCryptoEngine.buildChunkAad(hash, index, isFinal = index == frames - 1, totalChunks = frames)
-                        val d0 = System.nanoTime()
-                        val plainLen = if (useJca) {
-                            jcaCipher!!.init(javax.crypto.Cipher.DECRYPT_MODE, keySpec, javax.crypto.spec.GCMParameterSpec(128, iv))
-                            jcaCipher.updateAAD(aad)
-                            jcaCipher.doFinal(encrypted, 0, bodyLen, plain, 0)
-                        } else {
-                            val gcm = org.bouncycastle.crypto.modes.GCMBlockCipher.newInstance(org.bouncycastle.crypto.engines.AESEngine.newInstance())
-                            gcm.init(false, org.bouncycastle.crypto.params.AEADParameters(org.bouncycastle.crypto.params.KeyParameter(key), 128, iv, aad))
-                            val n1 = gcm.processBytes(encrypted, 0, bodyLen, plain, 0)
-                            n1 + gcm.doFinal(plain, n1)
-                        }
-                        val d1 = System.nanoTime()
-                        decryptNs += (d1 - d0)
-
-                        val s0 = System.nanoTime()
-                        plainDigest.update(plain, 0, plainLen)
-                        val s1 = System.nanoTime()
-                        plainShaNs += (s1 - s0)
-
-                        val w0 = System.nanoTime()
-                        bos.write(plain, 0, plainLen)
-                        val w1 = System.nanoTime()
-                        writeNs += (w1 - w0)
-                    }
-                }
-                bos.flush()
-                val f0 = System.nanoTime()
-                if (doFsync) fos.fd.sync()
-                val f1 = System.nanoTime()
-                println(
-                    "N12_PROFILE[$label] total=%.3fms read+cSha=%.3fms decrypt=%.3fms pSha=%.3fms write=%.3fms fsync=%.3fms".format(
-                        (f1 - t0) / 1e6, readNs / 1e6, decryptNs / 1e6, plainShaNs / 1e6, writeNs / 1e6, (f1 - f0) / 1e6,
-                    )
-                )
+        // Production-entry cold vs warm multi-round measurement (handoff + full decryptStagedMedia
+        // with cipher SHA, per-frame AEAD, plain SHA, auth recheck, magic validation, fsync, rename).
+        val stagingDir = folder.newFolder("prod_bench_staging")
+        val id32 = "${"b".repeat(64)}_${hash32}_motion"
+        val total32 = cipher32.length().toInt()
+        val chunkWidth = 1024 * 1024
+        val chunkParts = (total32 + chunkWidth - 1) / chunkWidth
+        val partBytes = cipher32.readBytes()
+        val idxBytes = java.io.ByteArrayOutputStream().apply {
+            val sha = java.security.MessageDigest.getInstance("SHA-256")
+            for (i in 0 until chunkParts) {
+                val off = i * chunkWidth
+                val len = minOf(chunkWidth, total32 - off)
+                sha.reset()
+                sha.update(partBytes, off, len)
+                write(sha.digest())
             }
-            outFile.delete()
+        }.toByteArray()
+
+        data class ProdRound(
+            val label: String,
+            val handoffMs: Double,
+            val totalMs: Double,
+            val e2eMs: Double,
+            val readMs: Double,
+            val cShaMs: Double,
+            val decryptMs: Double,
+            val pShaMs: Double,
+            val writeMs: Double,
+            val valMs: Double,
+            val fsyncMs: Double,
+            val renameMs: Double,
+        )
+
+        fun runProductionRound(label: String): ProdRound {
+            File(stagingDir, "$id32.part").writeBytes(partBytes)
+            File(stagingDir, "$id32.idx").writeBytes(idxBytes)
+            val target = File(folder.root, "prod_$label.mp4")
+            target.delete()
+            val pool = SyncStagingPool(stagingDir)
+            val metrics = StagedDecryptMetrics()
+            val tStart = System.nanoTime()
+            var tHandoff = 0L
+            val res = pool.process(id32, total32, chunkWidth, digest32, finish = true) { stagedFile ->
+                tHandoff = System.nanoTime()
+                val written = decryptStagedMedia(
+                    stagedFile, target, key, hash32, "motion", digest32,
+                    yieldIo = false, metrics = metrics,
+                ) { true }
+                mapOf("bytes" to written)
+            }
+            val tEnd = System.nanoTime()
+            assertEquals(32L * 1024 * 1024, res["bytes"])
+            assertTrue(target.isFile && target.length() == 32L * 1024 * 1024)
+            target.delete()
+            val r = ProdRound(
+                label = label,
+                handoffMs = (tHandoff - tStart) / 1e6,
+                totalMs = metrics.totalNs / 1e6,
+                e2eMs = (tEnd - tStart) / 1e6,
+                readMs = metrics.readNs / 1e6,
+                cShaMs = metrics.cipherShaNs / 1e6,
+                decryptMs = metrics.decryptNs / 1e6,
+                pShaMs = metrics.plainShaNs / 1e6,
+                writeMs = metrics.writeNs / 1e6,
+                valMs = metrics.validateNs / 1e6,
+                fsyncMs = metrics.fsyncNs / 1e6,
+                renameMs = metrics.renameNs / 1e6,
+            )
+            println(
+                "N12_PROD_ROUND[%s] e2e=%.3fms handoff=%.3fms total=%.3fms read=%.3fms cSha=%.3fms decrypt=%.3fms pSha=%.3fms write=%.3fms val=%.3fms fsync=%.3fms rename=%.3fms".format(
+                    r.label, r.e2eMs, r.handoffMs, r.totalMs, r.readMs, r.cShaMs,
+                    r.decryptMs, r.pShaMs, r.writeMs, r.valMs, r.fsyncMs, r.renameMs,
+                )
+            )
+            return r
         }
 
-        // Warmup + comparative breakdown (BC software vs JCA hardware, fsync vs no-fsync)
-        breakdownOnce("32M_BC_warm0", cipher32, hash32, useJca = false, doFsync = true)
-        breakdownOnce("32M_JCA_warm0", cipher32, hash32, useJca = true, doFsync = true)
-        breakdownOnce("32M_BC_warm1", cipher32, hash32, useJca = false, doFsync = true)
-        breakdownOnce("32M_JCA_warm1", cipher32, hash32, useJca = true, doFsync = true)
-        breakdownOnce("32M_JCA_nofsync", cipher32, hash32, useJca = true, doFsync = false)
+        val cold = runProductionRound("cold0")
+        val warmRounds = (1..9).map { idx -> runProductionRound("warm$idx") }
+        fun percentile(values: List<Double>, p: Double): Double {
+            val sorted = values.sorted()
+            val pos = kotlin.math.ceil(p * sorted.size).toInt().coerceIn(1, sorted.size) - 1
+            return sorted[pos]
+        }
+        val warmTotals = warmRounds.map { it.totalMs }
+        val warmE2e = warmRounds.map { it.e2eMs }
+        println(
+            "N12_PROD_SUMMARY cold_total=%.3fms cold_e2e=%.3fms warm_n=%d warm_total_min=%.3fms warm_total_p50=%.3fms warm_total_p95=%.3fms warm_total_max=%.3fms warm_e2e_min=%.3fms warm_e2e_p50=%.3fms warm_e2e_p95=%.3fms warm_e2e_max=%.3fms".format(
+                cold.totalMs, cold.e2eMs, warmRounds.size,
+                warmTotals.min(), percentile(warmTotals, 0.50), percentile(warmTotals, 0.95), warmTotals.max(),
+                warmE2e.min(), percentile(warmE2e, 0.50), percentile(warmE2e, 0.95), warmE2e.max(),
+            )
+        )
+        assertTrue(warmRounds.size == 9)
 
         // Heap peak delta measurement (MemoryPoolMXBean + Runtime sampler) for 8 MiB vs 32 MiB
         val mfClass = Class.forName("java.lang.management.ManagementFactory")
@@ -277,5 +289,75 @@ class StageOneStreamTest {
         ))
         assertTrue("32 MiB heap delta must be <= 12 MiB, got ${p32 / (1024.0 * 1024.0)} MiB", p32 <= 12L * 1024 * 1024)
         assertTrue("32 MiB - 8 MiB heap delta diff must be <= 4 MiB, got ${poolDiff / (1024.0 * 1024.0)} MiB", poolDiff <= 4L * 1024 * 1024)
+    }
+
+    @Test fun cleanupOrphanedIncomingTempsHandlesKillRestartAndConcurrentWrite() {
+        val filesDir = folder.newFolder("app_files")
+        val spaceHash = CoupleCryptoEngine.sha256Hex("r8_space".toByteArray())
+        val origDir = File(filesDir, "sync_blobs/original").apply { mkdirs() }
+        val thumbDir = File(filesDir, "sync_blobs/thumb").apply { mkdirs() }
+        val motionDir = File(filesDir, "sync_blobs/$spaceHash/motion").apply { mkdirs() }
+        val outsideDir = File(filesDir, "user_photos").apply { mkdirs() }
+
+        // Simulate leftovers after SIGKILL (including unauthenticated legacy plaintext)
+        val orphanOrig = File(origDir, "incoming-kill1.tmp").apply { writeText("partial-unauthenticated-plaintext") }
+        val orphanThumb = File(thumbDir, "incoming-kill2.tmp").apply { writeText("partial-thumb") }
+        val orphanMotion = File(motionDir, "incoming-kill3.tmp").apply { writeText("partial-motion") }
+        val validOrig = File(origDir, "${"a".repeat(64)}.bin").apply { writeText("official-original") }
+        val validMotion = File(motionDir, "${"a".repeat(64)}.motion.mp4").apply { writeText("official-motion") }
+        val unrelatedTmp = File(outsideDir, "incoming-keep.tmp").apply { writeText("outside-sync-blobs") }
+
+        val cleanedOnRestart = cleanupOrphanedIncomingTemps(filesDir)
+        assertEquals(3, cleanedOnRestart)
+        assertFalse(orphanOrig.exists())
+        assertFalse(orphanThumb.exists())
+        assertFalse(orphanMotion.exists())
+        assertTrue(validOrig.exists())
+        assertTrue(validMotion.exists())
+        assertTrue(unrelatedTmp.exists())
+
+        // Concurrent write test: active decryptStagedMedia must never have its temp deleted by cleanup
+        val sample = folder.newFile("r8_concurrent_8m.mp4")
+        RandomAccessFile(sample, "rw").use {
+            it.writeInt(16)
+            it.writeBytes("ftypisom0000")
+            it.setLength(8L * 1024 * 1024)
+        }
+        val sampleHash = motionDigest(sample)
+        val cipher = File(folder.root, "r8_concurrent_8m.enc")
+        CoupleCryptoEngine.encryptFileToStreamedFile(key, sampleHash, sample, cipher, 65536)
+        val cipherSha = motionDigest(cipher)
+        val target = File(motionDir, "$sampleHash.motion.mp4")
+        val concurrentOrphan = File(motionDir, "incoming-orphan-during-write.tmp").apply {
+            writeText("stale-leftover")
+        }
+
+        val done = java.util.concurrent.atomic.AtomicBoolean(false)
+        val writerError = java.util.concurrent.atomic.AtomicReference<Throwable?>(null)
+        val writer = Thread {
+            try {
+                val written = decryptStagedMedia(cipher, target, key, sampleHash, "motion", cipherSha, yieldIo = true) { true }
+                assertEquals(sample.length(), written)
+            } catch (t: Throwable) {
+                writerError.set(t)
+            } finally {
+                done.set(true)
+            }
+        }
+        writer.start()
+        var reclaimedDuringWrite = 0
+        while (!done.get()) {
+            reclaimedDuringWrite += cleanupOrphanedIncomingTemps(filesDir)
+            Thread.yield()
+        }
+        writer.join(10_000)
+        assertNull("Concurrent cleanup must not break active decryptStagedMedia", writerError.get())
+        assertTrue("Target published cleanly", target.isFile && motionDigest(target) == sampleHash)
+        assertFalse("Orphan tmp reclaimed during concurrent write", concurrentOrphan.exists())
+        assertTrue("Reclaimed at least the orphan tmp", reclaimedDuringWrite >= 1)
+        assertFalse(
+            "No incoming-*.tmp leftovers after completion",
+            motionDir.listFiles().orEmpty().any { it.name.startsWith("incoming-") && it.name.endsWith(".tmp") },
+        )
     }
 }

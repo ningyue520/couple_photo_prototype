@@ -25,6 +25,33 @@ class MediaReferenceGuard {
 
   static final ValueNotifier<int> activeReaders = ValueNotifier(0);
 
+  static final Set<Future<void> Function()> _trimBarriers =
+      <Future<void> Function()>{};
+
+  static bool get hasTrimBarriers => _trimBarriers.isNotEmpty;
+
+  static void registerTrimBarrier(Future<void> Function() barrier) {
+    _trimBarriers.add(barrier);
+  }
+
+  static void unregisterTrimBarrier(Future<void> Function() barrier) {
+    _trimBarriers.remove(barrier);
+  }
+
+  /// Waits for registered native cache-trim barriers to confirm cancellation
+  /// under their atomic eviction lock.
+  static Future<void> syncTrimBarrier() async {
+    if (_trimBarriers.isEmpty) return;
+    final barriers = List<Future<void> Function()>.of(_trimBarriers);
+    for (final barrier in barriers) {
+      try {
+        await barrier();
+      } catch (_) {
+        // Platform channel may be unavailable in pure-Dart tests.
+      }
+    }
+  }
+
   /// A viewer, player, migration or print operation may switch files mid-read.
   static VoidCallback acquire() {
     activeReaders.value++;
@@ -34,6 +61,14 @@ class MediaReferenceGuard {
       held = false;
       activeReaders.value--;
     };
+  }
+
+  /// Acquires a reader lease synchronously and waits until native partner-cache
+  /// eviction confirms serialization before returning the release callback.
+  static Future<VoidCallback> acquireConfirmed() async {
+    final release = acquire();
+    await syncTrimBarrier();
+    return release;
   }
 
   static String normalize(String path) =>

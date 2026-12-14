@@ -332,19 +332,22 @@ class CoupleSyncChannelController(
     internal fun markDisposedFlag(): Boolean = disposed.compareAndSet(false, true)
     internal fun isLanInitialized(): Boolean = lanInitialized.get()
     internal fun requireLanController(): LanSyncServerController = lanController
+    private fun isSymlinkPath(file: java.io.File): Boolean = try {
+        android.system.OsConstants.S_ISLNK(android.system.Os.lstat(file.path).st_mode)
+    } catch (error: android.system.ErrnoException) {
+        if (error.errno != android.system.OsConstants.ENOENT) throw error
+        false
+    }
+
     internal val stagingPool by lazy {
-        SyncStagingPool(java.io.File(appContext.cacheDir, CoupleSyncChannelSpec.SYNC_ENCRYPTED_STAGING_DIR_NAME)) { file ->
-            try {
-                android.system.OsConstants.S_ISLNK(android.system.Os.lstat(file.path).st_mode)
-            } catch (error: android.system.ErrnoException) {
-                if (error.errno != android.system.OsConstants.ENOENT) throw error
-                false
-            }
-        }
+        SyncStagingPool(java.io.File(appContext.cacheDir, CoupleSyncChannelSpec.SYNC_ENCRYPTED_STAGING_DIR_NAME), ::isSymlinkPath)
     }
 
     init {
-        ioExecutor.execute { runCatching { stagingPool.prune() } }
+        ioExecutor.execute {
+            runCatching { stagingPool.prune() }
+            runCatching { cleanupOrphanedIncomingTemps(appContext.filesDir, ::isSymlinkPath) }
+        }
     }
 
     internal fun ioExecutorRef(): ExecutorService = ioExecutor
@@ -547,14 +550,18 @@ class CoupleSyncChannelController(
                 runAsync(ioExecutor, result) { handleSyncStaging(call) }
             "describeLocalMotion", "encryptLocalMotion", "resolveSyncedMotion", "commitSyncedMotion" ->
                 runAsync(ioExecutor, result) { handleSyncMotion(call) }
-            "invalidatePartnerTrim" -> result.success(cacheRevision.incrementAndGet())
+            "invalidatePartnerTrim" -> runAsync(lanControlExecutor, result) {
+                synchronized(syncBlobEvictLock) { cacheRevision.incrementAndGet() }
+            }
             "trimPartnerCache" -> {
                 val token = cacheRevision.get()
                 runAsync(ioExecutor, result) { trimPartnerCache(call, token) }
             }
-            "pinMigrationOriginals" -> {
-                cacheRevision.incrementAndGet()
-                runAsync(ioExecutor, result) { handleMigrationPins(call) }
+            "pinMigrationOriginals" -> runAsync(lanControlExecutor, result) {
+                synchronized(syncBlobEvictLock) {
+                    cacheRevision.incrementAndGet()
+                    handleMigrationPins(call)
+                }
             }
             "writeSyncBlob" -> runAsync(ioExecutor, result) { handleWriteSyncBlob(call) }
             "readSyncBlob" -> runAsync(ioExecutor, result) { handleReadSyncBlob(call) }
