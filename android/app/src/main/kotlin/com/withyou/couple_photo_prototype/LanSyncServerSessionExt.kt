@@ -607,6 +607,7 @@ internal fun LanSyncServerController.connectToPeerAttempt(
             socket = socket,
             output = output,
             isClientRole = true,
+            proofNonce = authNonce,
             authenticated = effectiveAuthKey != null && cleanSpaceHash.isNotEmpty(),
         )
         if (!registerSession(session)) {

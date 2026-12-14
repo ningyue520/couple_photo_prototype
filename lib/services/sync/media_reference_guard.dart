@@ -44,11 +44,7 @@ class MediaReferenceGuard {
     if (_trimBarriers.isEmpty) return;
     final barriers = List<Future<void> Function()>.of(_trimBarriers);
     for (final barrier in barriers) {
-      try {
-        await barrier();
-      } catch (_) {
-        // Platform channel may be unavailable in pure-Dart tests.
-      }
+      await barrier();
     }
   }
 
@@ -67,8 +63,13 @@ class MediaReferenceGuard {
   /// eviction confirms serialization before returning the release callback.
   static Future<VoidCallback> acquireConfirmed() async {
     final release = acquire();
-    await syncTrimBarrier();
-    return release;
+    try {
+      await syncTrimBarrier();
+      return release;
+    } catch (_) {
+      release();
+      rethrow;
+    }
   }
 
   static String normalize(String path) =>
@@ -98,6 +99,14 @@ class MediaReferenceGuard {
     }
     return !protectedPaths().contains(name);
   }
+
+  /// All records, including aliases outside the visible album, must agree on the track.
+  static bool conflictingMotion(
+    String? selected, {
+    required bool isMotion,
+    required String digest,
+  }) =>
+      selected != null && (isMotion || digest.isNotEmpty) && selected != digest;
 
   /// A single protected reference overrides any number of recoverable aliases.
   static Set<String> eligibleHashes({

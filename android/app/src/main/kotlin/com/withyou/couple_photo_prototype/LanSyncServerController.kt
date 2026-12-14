@@ -94,6 +94,7 @@ class LanSyncServerController(
         val output: OutputStream,
         val isClientRole: Boolean,
         val authenticated: Boolean = false,
+        val proofNonce: String = "",
         val connectedAtMs: Long = System.currentTimeMillis(),
     ) {
         val writeLock = Any()
@@ -396,6 +397,11 @@ class LanSyncServerController(
         runCatching { ioExecutor.shutdownNow() }
     }
 
+
+    // Both directions may be connected. A replacement of either authenticated socket revokes proofs.
+    internal fun proofSession(peer: String): String? = sessions.values
+        .filter { it.peerId == peer && it.authenticated && it.isAlive() && it.proofNonce.isNotEmpty() }
+        .map { it.proofNonce }.sorted().joinToString(".").ifEmpty { null }
 
     internal fun hasActiveSessionForPeer(peerId: String): Boolean =
         sessions.values.any { it.peerId == peerId && it.isAlive() }

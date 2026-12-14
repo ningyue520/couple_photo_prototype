@@ -186,6 +186,10 @@ extension _PhotoViewerPart01 on _PhotoViewerPageState {
 
   void _startDeferredPostEntranceWork() {
     if (!mounted || _isPopping || _deferredPostEntranceStarted) return;
+    if (!_mediaLeaseConfirmed) {
+      _pendingDeferredWorkAfterLease = true;
+      return;
+    }
     _deferredPostEntranceStarted = true;
     _syncZoomHandle(_currentIndex, resolveAspect: true);
     _precacheNeighbors(_currentIndex);
@@ -801,6 +805,7 @@ extension _PhotoViewerPart01 on _PhotoViewerPageState {
   }
 
   void _syncZoomHandle(int index, {bool resolveAspect = true}) {
+    if (!_mediaLeaseConfirmed) return;
     final entries = _liveEntries;
     if (entries.isEmpty || index < 0 || index >= entries.length) return;
     final photo = entries[index].photo;
@@ -860,6 +865,7 @@ extension _PhotoViewerPart01 on _PhotoViewerPageState {
   }
 
   void _precacheNeighbors(int index) {
+    if (!_mediaLeaseConfirmed) return;
     final double logicalWidth = MediaQuery.sizeOf(context).width;
     final double devicePixelRatio = MediaQuery.devicePixelRatioOf(context);
     final entries = _liveEntries;
@@ -968,7 +974,7 @@ extension _PhotoViewerPart01 on _PhotoViewerPageState {
     PhotoItem photo, {
     required bool ignoreReduceMotion,
   }) {
-    if (!mounted || !photo.isLivePhoto || !photo.hasLocalMotionVideo) {
+    if (!_mediaLeaseConfirmed || !mounted || !photo.isLivePhoto || !photo.hasLocalMotionVideo) {
       return false;
     }
     if (!ignoreReduceMotion && AppMotion.reduceMotionOf(context)) {

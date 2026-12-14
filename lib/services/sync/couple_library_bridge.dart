@@ -17,6 +17,7 @@ import '../../utils/image_providers.dart';
 import '../../utils/scroll_aware_io_scheduler.dart';
 import 'media_reference_guard.dart';
 import '../album_library_store.dart';
+import '../duplicate_photo_merge_verifier.dart' show defaultLocalMediaFileVerifier;
 import '../backup_archive_service.dart';
 import '../diagnostic_log_service.dart';
 import '../memory_interaction_store.dart';
@@ -118,6 +119,7 @@ class CoupleLibraryBridge {
   bool _cacheRunning = false;
   bool _cacheDirty = false;
   bool _trimRunning = false;
+  int _policyRequest = 0;
   VoidCallback? _releaseMigration;
   Timer? _cacheTimer;
   final _residentReady = <String>{};

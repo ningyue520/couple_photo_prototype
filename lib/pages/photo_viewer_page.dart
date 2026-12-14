@@ -340,11 +340,13 @@ class _PhotoViewerPageState extends State<PhotoViewerPage>
             return;
           }
           _releaseMedia = release;
-          _mediaLeaseConfirmed = true;
+          setState(() => _mediaLeaseConfirmed = true);
           if (_pendingDeferredWorkAfterLease) {
             _pendingDeferredWorkAfterLease = false;
             _startDeferredPostEntranceWork();
           }
+        }, onError: (Object error) {
+          if (mounted) unawaited(Navigator.of(context).maybePop());
         }),
       );
     } else {
@@ -463,11 +465,7 @@ class _PhotoViewerPageState extends State<PhotoViewerPage>
         resolveAspect: _routeEntranceCompleted,
       );
       if (_routeEntranceCompleted) {
-        if (_mediaLeaseConfirmed) {
-          _startDeferredPostEntranceWork();
-        } else {
-          _pendingDeferredWorkAfterLease = true;
-        }
+        _startDeferredPostEntranceWork();
       }
     });
   }
@@ -698,6 +696,7 @@ class _PhotoViewerPageState extends State<PhotoViewerPage>
 
   @override
   Widget build(BuildContext context) {
+    if (!_mediaLeaseConfirmed) return const SizedBox.expand();
     final Size screenSize = MediaQuery.sizeOf(context);
     final double devicePixelRatio = MediaQuery.devicePixelRatioOf(context);
     final reduceMotion = AppMotion.reduceMotionOf(context);

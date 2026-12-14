@@ -550,8 +550,15 @@ class CoupleSyncChannelController(
                 runAsync(ioExecutor, result) { handleSyncStaging(call) }
             "describeLocalMotion", "encryptLocalMotion", "resolveSyncedMotion", "commitSyncedMotion" ->
                 runAsync(ioExecutor, result) { handleSyncMotion(call) }
-            "invalidatePartnerTrim" -> runAsync(lanControlExecutor, result) {
-                synchronized(syncBlobEvictLock) { cacheRevision.incrementAndGet() }
+            "partnerProofSession" -> result.success(
+                if (call.argument<String>("spaceId") == activeLanSpaceId)
+                    requireLanController().proofSession(call.argument<String>("peerId").orEmpty()) else null
+            )
+            "snapshotPartnerMotion" -> runAsync(ioExecutor, result) { snapshotPartnerMotion(call) }
+            "invalidatePartnerTrim" -> {
+                // Revoke immediately on dispatch, then drain any delete already inside the critical section.
+                val revision = cacheRevision.incrementAndGet()
+                runAsync(lanControlExecutor, result) { synchronized(syncBlobEvictLock) { revision } }
             }
             "trimPartnerCache" -> {
                 val token = cacheRevision.get()

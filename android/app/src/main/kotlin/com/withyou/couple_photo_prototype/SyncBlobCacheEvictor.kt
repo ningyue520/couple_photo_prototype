@@ -6,7 +6,7 @@ import java.io.File
 /** Only explicit, re-fetchable partner hashes are candidates. Never walk the library. */
 internal object SyncBlobCacheEvictor {
     private val digest = Regex("[a-f0-9]{64}")
-    private data class Entry(val hash: String, val file: File, val time: Long, val length: Long)
+    private data class Entry(val hash: String, val file: File, val time: Long, val length: Long, val priority: Long)
 
     fun trim(
         files: File, space: String, allowed: Set<String>, limit: Long,
@@ -33,6 +33,7 @@ internal object SyncBlobCacheEvictor {
         migrationProvider: () -> Set<String>,
         lock: (String) -> Any,
         deleteLock: Any,
+        verifyMotion: (String, File) -> Boolean = { _, _ -> true },
         viewed: Map<String, Number> = emptyMap(),
         current: () -> Boolean,
     ): List<String> {
@@ -58,20 +59,22 @@ internal object SyncBlobCacheEvictor {
                 if (!file.name.endsWith(suffix) || !digest.matches(hash) || hash !in allowedSet ||
                     file != file.canonicalFile || !file.isFile) continue
                 val seen = viewed[hash]?.toLong() ?: 0L
-                if (seen > file.lastModified() && seen <= System.currentTimeMillis()) file.setLastModified(seen)
+                val priority = if (seen <= System.currentTimeMillis()) maxOf(seen, file.lastModified()) else file.lastModified()
                 val length = file.length()
-                entries.add(Entry(hash, file, file.lastModified(), length))
+                entries.add(Entry(hash, file, file.lastModified(), length, priority))
                 total += length
             }
         }
         if (total <= limit) return emptyList()
         val removed = mutableListOf<String>()
-        for ((hash, file, time, length) in entries.sortedBy { it.time }) {
+        for ((hash, file, time, length) in entries.sortedBy { it.priority }) {
             if (total <= limit || removed.size >= 8 || !current()) break
             val original = file.name.endsWith(".bin")
             synchronized(lock(if (original) "original_$hash" else file.path)) {
+                // Streaming SHA-256 holds only the per-file publication lock. Reader cancellation stays responsive.
+                val verified = original || verifyMotion(hash, file)
                 synchronized(deleteLock) {
-                    if (current() && migrationProvider().isEmpty() && file == file.canonicalFile && file.isFile &&
+                    if (verified && current() && migrationProvider().isEmpty() && file == file.canonicalFile && file.isFile &&
                         file.lastModified() == time && file.length() == length && file.delete()) {
                         total -= length
                         removed.add(file.path)
@@ -92,23 +95,15 @@ internal fun CoupleSyncChannelController.trimPartnerCache(call: MethodCall, revi
         !requireLanController().hasActiveSessionForPeer(peer)) {
         return@withGateShared emptyList()
     }
-    val rawOriginals = call.argument<List<String>>("recoverableOriginals")
-    val rawMotions = call.argument<List<String>>("recoverableMotions")
-    val allowedOriginals: Set<String>
-    val allowedMotions: Set<String>
-    if (rawOriginals != null || rawMotions != null) {
-        allowedOriginals = rawOriginals.orEmpty().toSet()
-        allowedMotions = rawMotions.orEmpty().toSet()
-    } else {
-        val legacyAllowed = call.argument<List<String>>("recoverable").orEmpty().toSet()
-        allowedOriginals = legacyAllowed
-        allowedMotions = emptySet()
-    }
+    val session = call.argument<String>("proofSession") ?: return@withGateShared emptyList()
+    val allowedOriginals = call.argument<List<String>>("recoverableOriginals").orEmpty().toSet()
+    val versions = call.argument<Map<String, Map<String, Any>>>("motionVersions").orEmpty()
     SyncBlobCacheEvictor.trim(
         files = appContext.filesDir,
         space = space,
         allowedOriginals = allowedOriginals,
-        allowedMotions = allowedMotions,
+        allowedMotions = versions.keys,
+        verifyMotion = { hash, file -> matchesMotionVersion(file, versions[hash]) },
         limit = budget * 1073741824L,
         migrationProvider = { migrationOriginals },
         lock = ::lockForSyncBlob,
@@ -116,6 +111,34 @@ internal fun CoupleSyncChannelController.trimPartnerCache(call: MethodCall, revi
         viewed = call.argument<Map<String, Number>>("viewed").orEmpty(),
     ) {
         revision == cacheRevision.get() && space == activeLanSpaceId &&
-            requireLanController().hasActiveSessionForPeer(peer)
+            requireLanController().proofSession(peer) == session
+    }
+}
+
+internal fun motionVersion(file: File, expected: String): Map<String, Any>? {
+    if (!expected.matches(Regex("[a-f0-9]{64}")) || !file.isFile || file.canonicalFile != file) return null
+    val length = file.length()
+    val modified = file.lastModified()
+    if (length !in 16L..CoupleSyncChannelSpec.MAX_SYNC_BLOB_BYTES.toLong() || modified <= 0L) return null
+    validateMotionFile(file)
+    if (motionDigest(file) != expected || !file.isFile || file.canonicalFile != file ||
+        file.length() != length || file.lastModified() != modified) return null
+    return mapOf("digest" to expected, "length" to length, "modified" to modified)
+}
+
+internal fun matchesMotionVersion(file: File, version: Map<String, Any>?): Boolean = runCatching {
+    val hash = version?.get("digest") as? String ?: return false
+    val actual = motionVersion(file, hash) ?: return false
+    listOf("length", "modified").all { actual[it] == (version[it] as? Number)?.toLong() }
+}.getOrDefault(false)
+
+internal fun CoupleSyncChannelController.snapshotPartnerMotion(call: MethodCall): Map<String, Any>? = withGateShared {
+    val space = call.argument<String>("spaceId").orEmpty()
+    val photo = call.argument<String>("photoHash").orEmpty()
+    if (activeLanSpaceId != space || !photo.matches(Regex("[a-f0-9]{64}"))) return@withGateShared null
+    val scope = CoupleCryptoEngine.sha256Hex(space.toByteArray())
+    val file = File(appContext.filesDir.canonicalFile, "sync_blobs/$scope/motion/$photo.motion.mp4")
+    synchronized(lockForSyncBlob(file.path)) {
+        runCatching { motionVersion(file, call.argument<String>("digest").orEmpty()) }.getOrNull()
     }
 }

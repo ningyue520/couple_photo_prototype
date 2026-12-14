@@ -8,6 +8,55 @@ import org.junit.Test
 import org.junit.rules.TemporaryFolder
 
 class StageOneStreamTest {
+    @Test fun proofEnvelopeReconstructsAadAndRejectsTampering() {
+        val key = ByteArray(32).also { java.security.SecureRandom().nextBytes(it) }
+        val aad = CoupleSyncChannelSpec.buildExtendedEnvelopeAadBytes("space", 1, "member", "phone", "proof_test", 123L)
+        val plain = """{"kind":"blob_has_query","queryId":"challenge","session":"handshake","items":[]}"""
+        val blob = CoupleCryptoEngine.encryptEnvelope(key, plain.toByteArray(), aad)
+        val offset = CoupleCryptoEngine.ENVELOPE_HEADER_BYTES
+        val end = blob.size - CoupleCryptoEngine.GCM_TAG_BYTES
+        val envelope = mapOf(
+            "spaceId" to "space", "senderMemberId" to "member", "senderDeviceId" to "phone",
+            "envelopeId" to "proof_test", "sentAtMs" to 123L, "keyVersion" to 1,
+            "nonceB64" to CoupleCryptoEngine.encodeBase64(blob.copyOfRange(1, offset)),
+            "ciphertextB64" to CoupleCryptoEngine.encodeBase64(blob.copyOfRange(offset, end)),
+            "authTagB64" to CoupleCryptoEngine.encodeBase64(blob.copyOfRange(end, blob.size)),
+        )
+        fun open(fields: Map<String, Any>) = CoupleSyncChannelSpec.verifyAndDecryptStructuredEnvelope("space", fields, key)
+        assertEquals(plain, open(envelope))
+        for (field in listOf("envelopeId", "senderDeviceId", "authTagB64", "ciphertextB64")) {
+            assertTrue(runCatching { open(envelope + (field to "AAAAAAAAAAAAAAAAAAAAAA==")) }.isFailure)
+        }
+        assertTrue(runCatching { open(mapOf("opsJson" to plain)) }.isFailure)
+    }
+
+    @Test fun motionProofPinsDigestAndVersionThroughPublicationLock() {
+        val hash = "a".repeat(64)
+        val space = "test_space"
+        val scope = CoupleCryptoEngine.sha256Hex(space.toByteArray())
+        val video = File(folder.root, "sync_blobs/$scope/motion/$hash.motion.mp4")
+        video.parentFile!!.mkdirs()
+        val bytes = byteArrayOf(0, 0, 0, 16) + "ftypmp42".toByteArray() + ByteArray(256)
+        video.writeBytes(bytes)
+        val version = requireNotNull(motionVersion(video, motionDigest(video)))
+        val stamp = video.lastModified()
+        fun trim() = SyncBlobCacheEvictor.trim(
+            files = folder.root, space = space, allowedOriginals = emptySet(), allowedMotions = setOf(hash),
+            limit = 1L, migrationProvider = { emptySet() }, lock = { this }, deleteLock = Any(),
+            verifyMotion = { _, target -> matchesMotionVersion(target, version) }, current = { true },
+        )
+        video.writeBytes(bytes.clone().apply { this[lastIndex] = 1 })
+        assertTrue(video.setLastModified(stamp))
+        assertTrue(trim().isEmpty())
+        assertTrue(video.exists())
+        video.writeBytes(bytes)
+        assertTrue(video.setLastModified(stamp + 5000))
+        assertTrue(trim().isEmpty())
+        assertTrue(video.setLastModified(stamp))
+        assertEquals(listOf(video.path), trim())
+        assertFalse(matchesMotionVersion(video, version))
+    }
+
     @get:Rule val folder = TemporaryFolder()
     private val key = ByteArray(32) { it.toByte() }
 

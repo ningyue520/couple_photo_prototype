@@ -16,8 +16,29 @@ extension CoupleLibraryCache on CoupleLibraryBridge {
       coupleSpaceStore.mergeEngine.albumForMedia(album)?.isSealedSurprise ==
           false;
 
-  void setCachePolicy(String album, {bool? resident, int? budget}) {
+  Future<void> setCachePolicy(
+    String album, {
+    bool? resident,
+    int? budget,
+  }) async {
     if (!canPin(album) || !const {null, 0, 1, 3, 5}.contains(budget)) return;
+    final request = ++_policyRequest;
+    final space = coupleSpaceStore.space.spaceId;
+    if (_trimRunning) {
+      final release = MediaReferenceGuard.acquire();
+      try {
+        await _awaitNativeTrimInvalidation();
+      } catch (_) {
+        return;
+      } finally {
+        release();
+      }
+      if (request != _policyRequest ||
+          !_isCurrentSpace(space) ||
+          !canPin(album)) {
+        return;
+      }
+    }
     if (_residentSpace != coupleSpaceStore.space.spaceId) {
       _restoreCachePolicy(null);
     }
@@ -46,20 +67,26 @@ extension CoupleLibraryCache on CoupleLibraryBridge {
   }
 
   Future<void> _awaitNativeTrimInvalidation() async {
+    if (!_cacheRunning) return;
     _cacheDirty = true;
-    try {
-      await coupleSpaceStore.syncChannel.invokeMethod<void>(
-        'invalidatePartnerTrim',
-      );
-    } catch (_) {
-      // Pure-Dart tests without native channel ignore MissingPluginException.
+    if (!_trimRunning) return;
+    final revision = await coupleSpaceStore.syncChannel.invokeMethod<int>(
+      'invalidatePartnerTrim',
+    );
+    if (revision == null || revision <= 0) {
+      throw StateError('Trim revocation failed');
     }
   }
 
   void _cancelTrim() {
     if (!_trimRunning) return;
     _cacheDirty = true;
-    unawaited(_awaitNativeTrimInvalidation());
+    // Background cancellation never grants a lease or publishes a policy change.
+    unawaited(
+      _awaitNativeTrimInvalidation().catchError((Object error) {
+        _cacheDirty = true;
+      }),
+    );
   }
 
   /// Resolves an authenticated, currently-connected peerId belonging to the
@@ -91,68 +118,58 @@ extension CoupleLibraryCache on CoupleLibraryBridge {
         result[item.key] = false;
         continue;
       }
-      if (item.tier == SyncBlobTier.original) {
-        final photo = _findSharedPhotoForPeerBlob(hash);
-        if (photo == null) {
-          result[item.key] = false;
+      result[item.key] = false;
+      try {
+        final motion = item.tier == SyncBlobTier.motion;
+        if (!motion && item.tier != SyncBlobTier.original) continue;
+        final source = motion
+            ? _authorizedTrack(hash)
+            : _findSharedPhotoForPeerBlob(hash)?.assetPath;
+        if (source == null ||
+            source.isEmpty ||
+            CoupleLibraryBridge._isVaultPath(source)) {
           continue;
         }
-        final assetPath = photo.assetPath.trim();
-        var exists = false;
-        if (!assetPath.startsWith('assets/') &&
-            !assetPath.startsWith(PhotoImageProviders.syncBlobScheme) &&
-            !CoupleLibraryBridge._isVaultPath(assetPath)) {
-          try {
-            final f = File(assetPath);
-            exists = await f.exists() && await f.length() > 0;
-          } catch (_) {
-            exists = false;
-          }
+        var path = source;
+        if (motion) {
+          if (!CoupleLibraryBridge.independentMotion) continue;
+          final raw = await coupleSpaceStore.syncChannel
+              .invokeMapMethod<Object?, Object?>('describeLocalMotion', {
+                'spaceId': sourceSpaceId,
+                'path': path,
+              });
+          if (raw?['hash'] != hash) continue;
+        } else if (source.startsWith(PhotoImageProviders.syncBlobScheme)) {
+          final raw = await coupleSpaceStore.syncChannel
+              .invokeMapMethod<Object?, Object?>('resolveSyncBlobPath', {
+                'blobHash': hash,
+                'tier': 'original',
+              });
+          if (raw?['exists'] != true) continue;
+          path = raw?['path'] as String;
         }
-        if (!exists) {
-          try {
-            final resolved = await coupleSpaceStore.syncChannel
-                .invokeMapMethod<Object?, Object?>('resolveSyncBlobPath', {
-                  'blobHash': hash,
-                  'tier': 'original',
-                });
-            final nativePath = (resolved?['path'] as String?)?.trim() ?? '';
-            if (resolved?['exists'] == true && nativePath.isNotEmpty) {
-              final f = File(nativePath);
-              exists = !(await f.exists()) ? true : await f.length() > 0;
-            }
-          } catch (_) {
-            exists = false;
-          }
-        }
-        result[item.key] = exists;
-      } else if (item.tier == SyncBlobTier.motion) {
-        final motionPath = _authorizedTrack(hash);
-        if (motionPath == null || motionPath.isEmpty) {
-          result[item.key] = false;
+        if (await FileSystemEntity.type(path, followLinks: false) !=
+            FileSystemEntityType.file) {
           continue;
         }
-        var exists = false;
-        try {
-          final f = File(motionPath);
-          exists = await f.exists() && await f.length() > 0;
-        } catch (_) {
-          exists = false;
-        }
-        if (!exists) {
-          try {
-            final raw = await coupleSpaceStore.syncChannel
-                .invokeMapMethod<Object?, Object?>('describeLocalMotion', {
-                  'spaceId': sourceSpaceId,
-                  'path': motionPath,
-                });
-            exists = SyncPhotoRecord.validMotionHash(raw?['hash']) == hash;
-          } catch (_) {
-            exists = false;
-          }
-        }
-        result[item.key] = exists;
-      } else {
+        final before = await File(path).stat();
+        final verified = await compute(defaultLocalMediaFileVerifier, path);
+        final after = await File(path).stat();
+        result[item.key] =
+            verified.isHealthy &&
+            verified.sha256 == hash &&
+            before.size == verified.byteLength &&
+            after.size == before.size &&
+            after.type == FileSystemEntityType.file &&
+            before.modified == after.modified &&
+            before.changed == after.changed &&
+            !_disposed &&
+            _isCurrentSpace(sourceSpaceId) &&
+            (motion
+                    ? _authorizedTrack(hash)
+                    : _findSharedPhotoForPeerBlob(hash)?.assetPath) ==
+                source;
+      } catch (_) {
         result[item.key] = false;
       }
     }
@@ -213,6 +230,7 @@ extension CoupleLibraryCache on CoupleLibraryBridge {
       final records = coupleSpaceStore.mergeEngine.photos;
       final remoteOriginals = <String>{};
       final remoteMotions = <String, String>{};
+      final ambiguous = <String>{};
       final blocked = <String>{};
       final ready = <SyncPhotoRecord>[];
       var count = 0;
@@ -248,7 +266,7 @@ extension CoupleLibraryCache on CoupleLibraryBridge {
           } else {
             remoteOriginals.add(hash);
             if (record.isMotionPhoto && record.motionBlobHash.isNotEmpty) {
-              remoteMotions[hash] = record.motionBlobHash;
+              remoteMotions.putIfAbsent(hash, () => record.motionBlobHash);
             }
           }
         }
@@ -316,6 +334,13 @@ extension CoupleLibraryCache on CoupleLibraryBridge {
           await Future<void>.delayed(Duration.zero);
           if (!current() || _cacheDirty) return;
         }
+        if (MediaReferenceGuard.conflictingMotion(
+          remoteMotions[record.sha256],
+          isMotion: record.isMotionPhoto,
+          digest: record.motionBlobHash,
+        )) {
+          ambiguous.add(record.sha256);
+        }
         if (record.addedByMemberId != partner ||
             !_visibleMotionRecord(record) ||
             isResident(record.albumId)) {
@@ -345,7 +370,7 @@ extension CoupleLibraryCache on CoupleLibraryBridge {
         protected: blocked,
       );
       final allowedMotionPhotos = MediaReferenceGuard.eligibleHashes(
-        recoverable: remoteMotions.keys,
+        recoverable: remoteMotions.keys.where((h) => !ambiguous.contains(h)),
         protected: blocked,
       );
       if (!current() ||
@@ -357,22 +382,37 @@ extension CoupleLibraryCache on CoupleLibraryBridge {
       if (transport is! LanRealtimeTransport) return;
       final boundPeerId = _resolveBoundPartnerPeerId(transport);
       if (boundPeerId == null) return;
-      final proofQuery =
-          <({String key, String blobHash, SyncBlobTier tier})>[
-            for (final h in allowedOriginals)
-              (key: 'orig:$h', blobHash: h, tier: SyncBlobTier.original),
-            for (final h in allowedMotionPhotos)
-              if (remoteMotions[h] != null)
-                (
-                  key: 'motion:$h',
-                  blobHash: remoteMotions[h]!,
-                  tier: SyncBlobTier.motion,
-                ),
-          ];
+      final session = await transport.partnerProofSession(boundPeerId);
+      if (session == null || !current() || _cacheDirty) return;
+      final versions = <String, Map<String, Object?>>{};
+      for (final h in allowedMotionPhotos) {
+        if (!current() || _cacheDirty) return;
+        final version = await coupleSpaceStore.syncChannel
+            .invokeMapMethod<String, Object?>('snapshotPartnerMotion', {
+              'spaceId': space,
+              'photoHash': h,
+              'digest': remoteMotions[h],
+            });
+        if (version != null && version['digest'] == remoteMotions[h]) {
+          versions[h] = version;
+        }
+      }
+      final proofQuery = <({String key, String blobHash, SyncBlobTier tier})>[
+        for (final h in allowedOriginals)
+          (key: 'orig:$h', blobHash: h, tier: SyncBlobTier.original),
+        for (final h in allowedMotionPhotos)
+          if (versions.containsKey(h))
+            (
+              key: 'motion:$h',
+              blobHash: remoteMotions[h]!,
+              tier: SyncBlobTier.motion,
+            ),
+      ];
       if (proofQuery.isEmpty) return;
       final proof = await transport.queryPeerRecoverableBlobs(
         peerId: boundPeerId,
         items: proofQuery,
+        expectedSession: session,
       );
       if (proof == null || !current() || _cacheDirty) return;
       if (!identical(transport, coupleSpaceStore.activeTransport) ||
@@ -395,9 +435,11 @@ extension CoupleLibraryCache on CoupleLibraryBridge {
             'spaceId': space,
             'peerId': boundPeerId,
             'budgetGiB': budgetGiB,
-            'recoverable': confirmedOriginals.toList(),
+            'proofSession': session,
             'recoverableOriginals': confirmedOriginals.toList(),
-            'recoverableMotions': confirmedMotions.toList(),
+            'motionVersions': {
+              for (final h in confirmedMotions) h: versions[h],
+            },
             'viewed': MediaReferenceGuard.lastViewed,
           });
       if (removed != null && removed.isNotEmpty && _isCurrentSpace(space)) {

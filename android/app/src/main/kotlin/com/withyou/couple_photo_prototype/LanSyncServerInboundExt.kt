@@ -266,6 +266,7 @@ internal fun LanSyncServerController.handleInboundClient(socket: Socket, preAuth
                         output = output,
                         isClientRole = false,
                         authenticated = sessionAuthenticated,
+                        proofNonce = handshake.authNonce,
                     )
                     // 仅在密码学/令牌鉴权通过后，才允许 V11.7 切网热替换旧入站会话，绝不让未认证连接触碰现有伴侣会话
                     val existingSamePeerInbound = sessions.values.filter {
