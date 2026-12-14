@@ -7218,6 +7218,7 @@ class AlbumLibraryStore extends ChangeNotifier {
     RitualsStore? ritualsStore,
     CoupleSpaceStore? coupleSpaceStore,
     bool Function(String path)? isMigrationOrStarProtected,
+    bool Function(String albumId)? isAlbumStarred,
   }) {
     final unifiedGuard = MediaReferenceGuard(
       this,
@@ -7230,14 +7231,16 @@ class AlbumLibraryStore extends ChangeNotifier {
       coupleSpaceStore: coupleSpaceStore,
       extraProtectedPathsProvider: unifiedGuard.protectedPaths,
       isMigrationOrStarProtected: isMigrationOrStarProtected,
+      isAlbumStarred: isAlbumStarred,
       unifiedAuthorizer: unifiedGuard.canDeleteLocal,
     );
   }
 
   /// N-33 重复原图原子改写并落盘确认：
-  /// 1. 持有 [MediaReferenceGuard.acquire] 读锁，防止改写落盘窗口期与后台缓存淘汰并发撞车；
-  /// 2. 保留各相册照片关系，将幸存照片物理路径（含实况伴生视频）收敛至主副本，同册冗余项移除并修正封面；
-  /// 3. 强制执行 `flushChanges()` 确认落盘成功才返回；若落盘失败则完整回滚内存并抛错，绝不放行后续删盘。
+  /// 1. 持有 [MediaReferenceGuard.acquireConfirmed] 读锁，防止改写落盘窗口期与后台缓存淘汰并发撞车；
+  /// 2. 提交前逐册核对幸存者存在性、路径及同 SHA 成员集合未漂移，不一致立刻中止要求重算；
+  /// 3. 保留各相册照片关系，静图收敛至主副本，实况视频按每册独立目标无损收敛或保留原绑定；
+  /// 4. 强制执行 `flushChanges()` 确认落盘成功；若失败则仅精准回滚受影响条目，绝不整表覆盖同期并发编辑。
   Future<DuplicateLibraryCommitOutcome> applyDuplicatePhotoMergePlan(
     DuplicateAlbumRewritePlan plan,
   ) async {
@@ -7250,14 +7253,67 @@ class AlbumLibraryStore extends ChangeNotifier {
       return const DuplicateLibraryCommitOutcome(committed: true);
     }
 
-    final releaseReadLock = MediaReferenceGuard.acquire();
+    final releaseReadLock = await MediaReferenceGuard.acquireConfirmed();
     try {
-      final previousAlbums = List<AlbumModel>.of(_albums);
-      final previousPendingInteractionCleanups =
-          Map<String, ({String path, bool isLocal, int version})>.of(
-            _pendingInteractionCleanups,
+      final targetSha = DuplicatePhotoMergeService.normalizeSha256(plan.sha256);
+
+      // R5 提交前强校验：核对每个受影响相册仍存在、幸存者仍在、成员集合未新增或缺失。
+      for (final rewrite in plan.albumRewrites) {
+        final idx = _albums.indexWhere((a) => a.albumId == rewrite.albumId);
+        if (idx < 0) {
+          throw DuplicateMergeDriftException(
+            'Target album missing before commit: ${rewrite.albumId}',
+            reason: 'album_missing_before_commit',
           );
+        }
+        final album = _albums[idx];
+        PhotoItem? survivor;
+        for (final photo in album.photos) {
+          if (photo.id == rewrite.survivorPhotoId) {
+            survivor = photo;
+            break;
+          }
+        }
+        if (survivor == null) {
+          throw DuplicateMergeDriftException(
+            'Survivor photo ${rewrite.survivorPhotoId} missing in ${rewrite.albumId}',
+            reason: 'survivor_missing_before_commit',
+          );
+        }
+        if (rewrite.expectedSurvivorAssetPath != null &&
+            survivor.assetPath != rewrite.expectedSurvivorAssetPath) {
+          throw DuplicateMergeDriftException(
+            'Survivor asset path drifted for ${rewrite.survivorPhotoId}',
+            reason: 'survivor_path_drifted_before_commit',
+          );
+        }
+        if (rewrite.expectedMemberPhotoIds.isNotEmpty && targetSha != null) {
+          final expectedSet = rewrite.expectedMemberPhotoIds.toSet();
+          final liveSameShaIds = <String>{};
+          for (final photo in album.photos) {
+            if (!DuplicatePhotoMergeService.isPhotoPublicSafe(photo)) continue;
+            if (DuplicatePhotoMergeService.normalizeSha256(photo.sha256) ==
+                targetSha) {
+              liveSameShaIds.add(photo.id);
+            }
+          }
+          if (liveSameShaIds.length != expectedSet.length ||
+              !liveSameShaIds.containsAll(expectedSet)) {
+            throw DuplicateMergeDriftException(
+              'Same-SHA members drifted in ${rewrite.albumId}',
+              reason: 'album_members_drifted_before_commit',
+            );
+          }
+        }
+      }
+
       final previousVersion = _version;
+      final mutatedAlbumsBefore = <String, AlbumModel>{};
+      final mutatedAlbumsAfter = <String, AlbumModel>{};
+      final originalSurvivorByAlbum = <String, PhotoItem>{};
+      final removedPhotosByAlbum = <String, List<PhotoItem>>{};
+      final previousCleanupEntries =
+          <String, ({String path, bool isLocal, int version})?>{};
 
       var convergedCount = 0;
       var removedSameAlbumCount = 0;
@@ -7270,39 +7326,52 @@ class AlbumLibraryStore extends ChangeNotifier {
         final album = _albums[idx];
         final removedSet = rewrite.removedPhotoIds.toSet();
         final nextPhotos = <PhotoItem>[];
+        final albumRemoved = <PhotoItem>[];
         var albumTouched = false;
+
+        final targetMotionPath = rewrite.targetMotionVideoPath;
+        final hasTargetMotion =
+            targetMotionPath != null && targetMotionPath.isNotEmpty;
 
         for (final photo in album.photos) {
           if (removedSet.contains(photo.id)) {
             removedSameAlbumCount += 1;
             removedPhotos.add(photo);
+            albumRemoved.add(photo);
             albumTouched = true;
             continue;
           }
           if (photo.id == rewrite.survivorPhotoId) {
             final needsAssetUpdate = photo.assetPath != plan.canonicalAssetPath;
             final needsMotionUpdate =
-                plan.canonicalMotionVideoPath != null &&
-                plan.canonicalMotionVideoPath!.isNotEmpty &&
-                photo.motionVideoPath != plan.canonicalMotionVideoPath;
+                hasTargetMotion && photo.motionVideoPath != targetMotionPath;
             if (needsAssetUpdate || needsMotionUpdate) {
+              originalSurvivorByAlbum[album.albumId] = photo;
               convergedCount += 1;
               albumTouched = true;
               nextPhotos.add(
                 photo.copyWith(
                   assetPath: plan.canonicalAssetPath,
                   motionVideoPath:
-                      plan.canonicalMotionVideoPath ?? photo.motionVideoPath,
-                  mediaType: plan.canonicalMediaType ?? photo.mediaType,
-                  motionDurationMs:
-                      plan.canonicalMotionDurationMs ?? photo.motionDurationMs,
-                  hasMotionAudio:
-                      plan.canonicalHasMotionAudio ?? photo.hasMotionAudio,
-                  motionWidth: plan.canonicalMotionWidth ?? photo.motionWidth,
-                  motionHeight:
-                      plan.canonicalMotionHeight ?? photo.motionHeight,
-                  motionRotation:
-                      plan.canonicalMotionRotation ?? photo.motionRotation,
+                      hasTargetMotion ? targetMotionPath : photo.motionVideoPath,
+                  mediaType: hasTargetMotion
+                      ? (rewrite.targetMediaType ?? photo.mediaType)
+                      : photo.mediaType,
+                  motionDurationMs: hasTargetMotion
+                      ? (rewrite.targetMotionDurationMs ?? photo.motionDurationMs)
+                      : photo.motionDurationMs,
+                  hasMotionAudio: hasTargetMotion
+                      ? (rewrite.targetHasMotionAudio ?? photo.hasMotionAudio)
+                      : photo.hasMotionAudio,
+                  motionWidth: hasTargetMotion
+                      ? (rewrite.targetMotionWidth ?? photo.motionWidth)
+                      : photo.motionWidth,
+                  motionHeight: hasTargetMotion
+                      ? (rewrite.targetMotionHeight ?? photo.motionHeight)
+                      : photo.motionHeight,
+                  motionRotation: hasTargetMotion
+                      ? (rewrite.targetMotionRotation ?? photo.motionRotation)
+                      : photo.motionRotation,
                 ),
               );
             } else {
@@ -7315,15 +7384,21 @@ class AlbumLibraryStore extends ChangeNotifier {
 
         if (albumTouched) {
           mutatedAnyAlbum = true;
+          mutatedAlbumsBefore[album.albumId] = album;
+          if (albumRemoved.isNotEmpty) {
+            removedPhotosByAlbum[album.albumId] = albumRemoved;
+          }
           final nextCover = removedSet.contains(album.coverPhotoId)
               ? (nextPhotos.any((p) => p.id == rewrite.survivorPhotoId)
                     ? rewrite.survivorPhotoId
                     : (nextPhotos.isEmpty ? '' : nextPhotos.first.id))
               : album.coverPhotoId;
-          _albums[idx] = album.copyWith(
+          final updatedAlbum = album.copyWith(
             photos: List<PhotoItem>.unmodifiable(nextPhotos),
             coverPhotoId: nextCover,
           );
+          mutatedAlbumsAfter[album.albumId] = updatedAlbum;
+          _albums[idx] = updatedAlbum;
         }
       }
 
@@ -7335,6 +7410,7 @@ class AlbumLibraryStore extends ChangeNotifier {
       _scheduleWrite();
       final targetVersion = _version;
       for (final photo in removedPhotos) {
+        previousCleanupEntries[photo.id] = _pendingInteractionCleanups[photo.id];
         _pendingInteractionCleanups[photo.id] = (
           path: photo.assetPath,
           isLocal: photo.isLocalFile,
@@ -7350,13 +7426,51 @@ class AlbumLibraryStore extends ChangeNotifier {
           );
         }
       } catch (_) {
-        _albums
-          ..clear()
-          ..addAll(previousAlbums);
-        _pendingInteractionCleanups
-          ..clear()
-          ..addAll(previousPendingInteractionCleanups);
-        if (_persistedVersion == previousVersion) {
+        // R5 精准回滚：仅还原本次修改过的相册/照片与清理项，绝不整表覆盖同期并发编辑。
+        for (final entry in mutatedAlbumsBefore.entries) {
+          final albumId = entry.key;
+          final beforeAlbum = entry.value;
+          final afterAlbum = mutatedAlbumsAfter[albumId];
+          final currentIdx = _albums.indexWhere((a) => a.albumId == albumId);
+          if (currentIdx < 0) continue;
+          final currentAlbum = _albums[currentIdx];
+          if (identical(currentAlbum, afterAlbum)) {
+            _albums[currentIdx] = beforeAlbum;
+          } else {
+            // 同期并发修改了同一相册：仅还原本次改写的幸存者与补回本次移除的照片，保留同期新增/编辑项。
+            final origSurvivor = originalSurvivorByAlbum[albumId];
+            final removedForAlbum =
+                removedPhotosByAlbum[albumId] ?? const <PhotoItem>[];
+            final mergedPhotos = <PhotoItem>[
+              for (final p in currentAlbum.photos)
+                if (origSurvivor != null && p.id == origSurvivor.id)
+                  origSurvivor
+                else
+                  p,
+            ];
+            final existingIds = mergedPhotos.map((p) => p.id).toSet();
+            for (final rem in removedForAlbum) {
+              if (!existingIds.contains(rem.id)) {
+                mergedPhotos.add(rem);
+              }
+            }
+            _albums[currentIdx] = currentAlbum.copyWith(
+              photos: List<PhotoItem>.unmodifiable(mergedPhotos),
+              coverPhotoId: currentAlbum.coverPhotoId == afterAlbum?.coverPhotoId
+                  ? beforeAlbum.coverPhotoId
+                  : currentAlbum.coverPhotoId,
+            );
+          }
+        }
+        for (final entry in previousCleanupEntries.entries) {
+          final prev = entry.value;
+          if (prev == null) {
+            _pendingInteractionCleanups.remove(entry.key);
+          } else {
+            _pendingInteractionCleanups[entry.key] = prev;
+          }
+        }
+        if (_persistedVersion == previousVersion && _version == targetVersion) {
           _debounce?.cancel();
           _debounce = null;
           _version = previousVersion;

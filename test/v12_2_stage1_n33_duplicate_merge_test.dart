@@ -1,4 +1,5 @@
 import 'dart:convert';
+import 'dart:io';
 
 import 'package:couple_photo_prototype/models/album_model.dart';
 import 'package:couple_photo_prototype/models/text_highlight_span.dart';
@@ -8,6 +9,7 @@ import 'package:couple_photo_prototype/services/duplicate_photo_merge_service.da
 import 'package:couple_photo_prototype/services/memory_interaction_store.dart';
 import 'package:couple_photo_prototype/services/rituals_store.dart';
 import 'package:couple_photo_prototype/services/sync/couple_space_store.dart';
+import 'package:couple_photo_prototype/services/sync/couple_sync_protocol.dart';
 import 'package:couple_photo_prototype/services/sync/media_reference_guard.dart';
 import 'package:couple_photo_prototype/theme/app_theme.dart';
 import 'package:couple_photo_prototype/theme/gallery_theme_pack.dart';
@@ -33,6 +35,85 @@ const MethodChannel _hapticsChannel = MethodChannel(
 String _shaFor(int seed) {
   final hex = seed.toRadixString(16).padLeft(16, '0');
   return '$hex$hex$hex$hex';
+}
+
+/// 虚拟路径单测专用文件核验桩（构造时快照全部初始路径元数据，模拟磁盘文件在被删前内容稳定不变；
+/// 真实磁盘与安全专项测试全部使用默认流式校验器）。
+LocalMediaFileVerifier _buildVirtualFileVerifier(
+  AlbumLibraryStore store, {
+  Set<String>? deletedOnDisk,
+}) {
+  final snapshot = <String, ({String sha, int size, int mtime})>{};
+  void capture() {
+    for (final album in store.albums) {
+      for (final photo in album.photos) {
+        snapshot.putIfAbsent(photo.assetPath, () {
+          final sha = DuplicatePhotoMergeService.normalizeSha256(photo.sha256);
+          return (
+            sha: sha ?? _shaFor(photo.assetPath.hashCode.abs()),
+            size: photo.fileSizeBytes ?? 1024 * 1024,
+            mtime: photo.createdAtMs,
+          );
+        });
+        final mPath = photo.motionVideoPath;
+        if (mPath != null && mPath.isNotEmpty) {
+          snapshot.putIfAbsent(
+            mPath,
+            () => (
+              sha: _shaFor(mPath.hashCode.abs() + 99991),
+              size: 2 * 1024 * 1024,
+              mtime: photo.createdAtMs,
+            ),
+          );
+        }
+      }
+    }
+  }
+
+  capture();
+  return (String path) async {
+    capture();
+    if (deletedOnDisk != null && deletedOnDisk.contains(path)) {
+      return VerifiedMediaFile(
+        path: path,
+        exists: false,
+        readable: false,
+        byteLength: 0,
+        failureReason: 'deleted_in_virtual_disk',
+      );
+    }
+    final entry = snapshot[path];
+    if (entry != null) {
+      return VerifiedMediaFile(
+        path: path,
+        exists: true,
+        readable: true,
+        byteLength: entry.size,
+        sha256: entry.sha,
+        modifiedAtMs: entry.mtime,
+      );
+    }
+    return VerifiedMediaFile(
+      path: path,
+      exists: true,
+      readable: true,
+      byteLength: 1024 * 1024,
+      sha256: _shaFor(path.hashCode.abs()),
+    );
+  };
+}
+
+DuplicateMediaReferenceGuard _buildTestUnifiedGuard(
+  AlbumLibraryStore lib, {
+  RitualsStore? rituals,
+  CoupleSpaceStore? couple,
+}) {
+  return DuplicateMediaReferenceGuard(
+    libraryStore: lib,
+    ritualsStore: rituals,
+    coupleSpaceStore: couple,
+    unifiedAuthorizer: (_) => true,
+  );
 }
 
 /// 磁盘快照原子提交桩：按 [DuplicateAlbumRewritePlan] 原子改写 `albums_state.json` 并刷新 [AlbumLibraryStore]，
@@ -458,6 +539,8 @@ void main() {
         libraryStore: lib,
         interactionStore: mem,
         ritualsStore: rituals,
+        referenceGuard: _buildTestUnifiedGuard(lib, rituals: rituals),
+        fileVerifier: _buildVirtualFileVerifier(lib),
         commitLibraryRewrite: _buildInMemoryLibraryCommitter(lib, diskFiles),
         fileDeleter: (path) async {
           deletedPaths.add(path);
@@ -617,6 +700,8 @@ void main() {
         group: before.duplicateGroups.first,
         libraryStore: lib,
         interactionStore: mem,
+        referenceGuard: _buildTestUnifiedGuard(lib),
+        fileVerifier: _buildVirtualFileVerifier(lib),
         commitLibraryRewrite: _buildInMemoryLibraryCommitter(lib, diskFiles),
         fileDeleter: (path) async {
           deletedPaths.add(path);
@@ -801,6 +886,11 @@ void main() {
           groups: initialSnapshot.duplicateGroups,
           libraryStore: lib,
           interactionStore: mem,
+          referenceGuard: _buildTestUnifiedGuard(lib),
+          fileVerifier: _buildVirtualFileVerifier(
+            lib,
+            deletedOnDisk: deletedOnDisk,
+          ),
           commitLibraryRewrite: _buildInMemoryLibraryCommitter(
             lib,
             diskFiles,
@@ -855,6 +945,11 @@ void main() {
             groups: resumeSnapshot.duplicateGroups,
             libraryStore: libRestarted,
             interactionStore: memRestarted,
+            referenceGuard: _buildTestUnifiedGuard(libRestarted),
+            fileVerifier: _buildVirtualFileVerifier(
+              libRestarted,
+              deletedOnDisk: deletedOnDisk,
+            ),
             commitLibraryRewrite: _buildInMemoryLibraryCommitter(libRestarted, diskFiles),
             fileDeleter: (path) async {
               deletedOnDisk.add(path);
@@ -869,6 +964,11 @@ void main() {
         groups: initialSnapshot.duplicateGroups.take(10).toList(),
         libraryStore: libRestarted,
         interactionStore: memRestarted,
+        referenceGuard: _buildTestUnifiedGuard(libRestarted),
+        fileVerifier: _buildVirtualFileVerifier(
+          libRestarted,
+          deletedOnDisk: deletedOnDisk,
+        ),
         commitLibraryRewrite: _buildInMemoryLibraryCommitter(libRestarted, diskFiles),
         fileDeleter: (path) async {
           deletedOnDisk.add(path);
@@ -996,6 +1096,7 @@ void main() {
         interactionStore: mem,
         ritualsStore: rituals,
         referenceGuard: guard,
+        fileVerifier: _buildVirtualFileVerifier(lib),
         commitLibraryRewrite: _buildInMemoryLibraryCommitter(lib, diskFiles),
         fileDeleter: (path) async {
           actuallyDeleted.add(path);
@@ -1007,7 +1108,10 @@ void main() {
       expect(result.deletedPhysicalFileCount, 0);
       expect(result.protectedSkippedFileCount, 3);
       expect(result.protectionReasons[capsulePath], 'cross_module_referenced');
-      expect(result.protectionReasons[starPath], 'migration_or_star_protected');
+      expect(
+        result.protectionReasons[starPath],
+        'pre_rewrite_star_or_migration_protected',
+      );
       expect(
         result.protectionReasons[unifiedBlockedPath],
         'unified_guard_denied',
@@ -1031,20 +1135,33 @@ void main() {
       await lib.load();
       await mem.load();
 
-      final dupSha = _shaFor(8888);
+      final tempDir = Directory.systemTemp.createTempSync('n33_ui_slim_');
+      addTearDown(() {
+        try {
+          tempDir.deleteSync(recursive: true);
+        } catch (_) {}
+      });
+      final userPhotosDir = Directory('${tempDir.path}/user_photos')
+        ..createSync(recursive: true);
+      final uiBytes = List<int>.generate(4096, (i) => (i * 31 + 7) & 0xFF);
+      final uiFile1 = File('${userPhotosDir.path}/ui_1.jpg')
+        ..writeAsBytesSync(uiBytes);
+      final uiFile2 = File('${userPhotosDir.path}/ui_2.jpg')
+        ..writeAsBytesSync(uiBytes);
+      final dupSha = SyncCryptoHelper.sha256BytesHex(uiBytes);
       lib.createAlbum(
         title: '夏日海边',
         initialPhotos: <PhotoItem>[
           PhotoItem(
             id: 'ui_p1',
-            assetPath: '/data/user/0/app/files/user_photos/ui_1.jpg',
+            assetPath: uiFile1.path,
             timeLabel: '17:00',
             dateLabel: '2026.07.01',
             caption: '橘子海日落',
             aspectHint: 'landscape',
             createdAtMs: 1000,
             sha256: dupSha,
-            fileSizeBytes: 10 * 1024 * 1024,
+            fileSizeBytes: uiBytes.length,
           ),
         ],
       );
@@ -1053,14 +1170,14 @@ void main() {
         initialPhotos: <PhotoItem>[
           PhotoItem(
             id: 'ui_p2',
-            assetPath: '/data/user/0/app/files/user_photos/ui_2.jpg',
+            assetPath: uiFile2.path,
             timeLabel: '17:00',
             dateLabel: '2026.07.01',
             caption: '橘子海日落副本',
             aspectHint: 'landscape',
             createdAtMs: 2000,
             sha256: dupSha,
-            fileSizeBytes: 10 * 1024 * 1024,
+            fileSizeBytes: uiBytes.length,
           ),
         ],
       );
@@ -1087,6 +1204,7 @@ void main() {
               theme: theme,
               libraryStore: lib,
               interactionStore: mem,
+              referenceGuard: _buildTestUnifiedGuard(lib),
               commitLibraryRewrite: _buildInMemoryLibraryCommitter(lib, diskFiles),
               fileDeleter: (path) async {
                 deletedFiles.add(path);
@@ -1151,11 +1269,17 @@ void main() {
         findsOneWidget,
       );
       await tester.tap(find.byKey(const Key('storage_slim_merge_confirm_btn')));
-      await tester.pump(const Duration(milliseconds: 300));
+      await tester.pump(const Duration(milliseconds: 250));
+      for (var i = 0; i < 40; i++) {
+        await tester.runAsync(
+          () => Future<void>.delayed(const Duration(milliseconds: 25)),
+        );
+        await tester.pump(const Duration(milliseconds: 25));
+        if (deletedFiles.isNotEmpty) break;
+      }
+      await tester.pump(const Duration(milliseconds: 100));
 
-      expect(deletedFiles, <String>[
-        '/data/user/0/app/files/user_photos/ui_2.jpg',
-      ]);
+      expect(deletedFiles, <String>[uiFile2.path]);
       expect(
         find.byKey(const Key('storage_slim_duplicates_empty')),
         findsOneWidget,
@@ -1242,6 +1366,7 @@ void main() {
         group: snap.duplicateGroups.first,
         libraryStore: lib,
         interactionStore: mem,
+        fileVerifier: _buildVirtualFileVerifier(lib),
         commitLibraryRewrite: _buildInMemoryLibraryCommitter(lib, diskFiles),
         enablePhysicalDeletion: false,
         fileDeleter: (path) async {
@@ -1499,6 +1624,7 @@ void main() {
           interactionStore: mem,
           ritualsStore: rituals,
           coupleSpaceStore: couple,
+          fileVerifier: _buildVirtualFileVerifier(lib),
           commitLibraryRewrite: lib.applyDuplicatePhotoMergePlan,
           referenceGuard: lib.createUnifiedDuplicateReferenceGuard(
             ritualsStore: rituals,
@@ -1528,6 +1654,7 @@ void main() {
           interactionStore: mem,
           ritualsStore: rituals,
           coupleSpaceStore: couple,
+          fileVerifier: _buildVirtualFileVerifier(lib),
           commitLibraryRewrite: lib.applyDuplicatePhotoMergePlan,
           referenceGuard: lib.createUnifiedDuplicateReferenceGuard(
             ritualsStore: rituals,
@@ -1545,8 +1672,14 @@ void main() {
       expect(deletedWhileLocked, isEmpty);
       expect(lockedResult.deletedPhysicalFileCount, 0);
       expect(lockedResult.protectedSkippedFileCount, 2);
-      expect(lockedResult.protectionReasons[dupSamePath], 'unified_guard_denied');
-      expect(lockedResult.protectionReasons[dupCrossPath], 'unified_guard_denied');
+      expect(
+        lockedResult.protectionReasons[dupSamePath],
+        'active_reader_protected',
+      );
+      expect(
+        lockedResult.protectionReasons[dupCrossPath],
+        'active_reader_protected',
+      );
 
       // 相册封面已平滑切至幸存者 r_keep，两册物理路径均已收敛，且总红心守恒（0 重复计心）。
       expect(lib.albumById(albumA.albumId)!.photos.single.id, 'r_keep');
@@ -1606,20 +1739,33 @@ void main() {
         await couple.load();
       });
 
-      final dupSha = _shaFor(626262);
+      final settingsTempDir = Directory.systemTemp.createTempSync('n33_set_');
+      addTearDown(() {
+        try {
+          settingsTempDir.deleteSync(recursive: true);
+        } catch (_) {}
+      });
+      final settingsUserPhotos = Directory('${settingsTempDir.path}/user_photos')
+        ..createSync(recursive: true);
+      final setBytes = List<int>.generate(4096, (i) => (i * 19 + 3) & 0xFF);
+      final setFile1 = File('${settingsUserPhotos.path}/set_1.jpg')
+        ..writeAsBytesSync(setBytes);
+      final setFile2 = File('${settingsUserPhotos.path}/set_2.jpg')
+        ..writeAsBytesSync(setBytes);
+      final dupSha = SyncCryptoHelper.sha256BytesHex(setBytes);
       lib.createAlbum(
         title: '设置测试册甲',
         initialPhotos: <PhotoItem>[
           PhotoItem(
             id: 'set_p1',
-            assetPath: '/data/user/0/app/files/user_photos/set_1.jpg',
+            assetPath: setFile1.path,
             timeLabel: '14:00',
             dateLabel: '2026.08.08',
             caption: '湖畔合影',
             aspectHint: 'landscape',
             createdAtMs: 1000,
             sha256: dupSha,
-            fileSizeBytes: 8 * 1024 * 1024,
+            fileSizeBytes: setBytes.length,
           ),
         ],
       );
@@ -1628,14 +1774,14 @@ void main() {
         initialPhotos: <PhotoItem>[
           PhotoItem(
             id: 'set_p2',
-            assetPath: '/data/user/0/app/files/user_photos/set_2.jpg',
+            assetPath: setFile2.path,
             timeLabel: '14:00',
             dateLabel: '2026.08.08',
             caption: '湖畔合影副本',
             aspectHint: 'landscape',
             createdAtMs: 2000,
             sha256: dupSha,
-            fileSizeBytes: 8 * 1024 * 1024,
+            fileSizeBytes: setBytes.length,
           ),
         ],
       );
@@ -1715,23 +1861,21 @@ void main() {
       await tester.tap(find.byKey(const Key('storage_slim_merge_all_btn')));
       await tester.pump(const Duration(milliseconds: 200));
       await tester.tap(find.byKey(const Key('storage_slim_merge_confirm_btn')));
-      for (var i = 0; i < 6; i++) {
+      await tester.pump(const Duration(milliseconds: 250));
+      for (var i = 0; i < 40; i++) {
         await tester.runAsync(
-          () => Future<void>.delayed(const Duration(milliseconds: 30)),
+          () => Future<void>.delayed(const Duration(milliseconds: 25)),
         );
-        await tester.pump(const Duration(milliseconds: 80));
+        await tester.pump(const Duration(milliseconds: 25));
+        if (deletedPaths.isNotEmpty) break;
       }
+      await tester.pump(const Duration(milliseconds: 100));
 
       expect(
         lib.albums.map((a) => a.photos.single.assetPath).toList(),
-        <String>[
-          '/data/user/0/app/files/user_photos/set_1.jpg',
-          '/data/user/0/app/files/user_photos/set_1.jpg',
-        ],
+        <String>[setFile1.path, setFile1.path],
       );
-      expect(deletedPaths, <String>[
-        '/data/user/0/app/files/user_photos/set_2.jpg',
-      ]);
+      expect(deletedPaths, <String>[setFile2.path]);
       expect(MediaReferenceGuard.activeReaders.value, 0);
       expect(tester.takeException(), isNull);
     });

@@ -36,6 +36,8 @@ class DuplicateScanRecord {
     this.interactionScore = 0,
     this.hasVoiceNote = false,
     this.isSharedAlbum = false,
+    this.isPhotoSizeEstimated = false,
+    this.isMotionSizeEstimated = false,
   });
 
   final String albumId;
@@ -61,7 +63,15 @@ class DuplicateScanRecord {
   final int interactionScore;
   final bool hasVoiceNote;
   final bool isSharedAlbum;
+  final bool isPhotoSizeEstimated;
+  final bool isMotionSizeEstimated;
 
+  int get measuredPhotoBytes => isPhotoSizeEstimated ? 0 : photoBytes;
+  int get estimatedPhotoBytes => isPhotoSizeEstimated ? photoBytes : 0;
+  int get measuredMotionBytes => isMotionSizeEstimated ? 0 : motionBytes;
+  int get estimatedMotionBytes => isMotionSizeEstimated ? motionBytes : 0;
+  int get measuredTotalBytes => measuredPhotoBytes + measuredMotionBytes;
+  int get estimatedTotalBytes => estimatedPhotoBytes + estimatedMotionBytes;
   int get totalBytes => photoBytes + motionBytes;
 }
 
@@ -81,6 +91,9 @@ class DuplicatePhotoGroup {
     required this.reclaimableBytes,
     required this.hasMotion,
     required this.deterministicMergeOpId,
+    this.measuredReclaimableBytes = 0,
+    this.estimatedReclaimableBytes = 0,
+    this.capturedLibraryRevision,
   });
 
   final String sha256;
@@ -93,8 +106,11 @@ class DuplicatePhotoGroup {
   final int sameAlbumDuplicateCount;
   final int redundantFileCount;
   final int reclaimableBytes;
+  final int measuredReclaimableBytes;
+  final int estimatedReclaimableBytes;
   final bool hasMotion;
   final String deterministicMergeOpId;
+  final int? capturedLibraryRevision;
 
   int get itemCount => items.length;
   int get albumCount => albumIds.length;
@@ -114,6 +130,8 @@ class AlbumStorageUsage {
     required this.motionBytes,
     required this.ratio,
     required this.isSharedAlbum,
+    this.measuredBytes = 0,
+    this.estimatedBytes = 0,
   });
 
   final String albumId;
@@ -123,6 +141,8 @@ class AlbumStorageUsage {
   final int motionCount;
   final int photoBytes;
   final int motionBytes;
+  final int measuredBytes;
+  final int estimatedBytes;
   final double ratio;
   final bool isSharedAlbum;
 
@@ -148,6 +168,8 @@ class LargeMediaFileEntry {
     required this.referencedAlbumTitles,
     this.motionVideoPath,
     this.sha256,
+    this.measuredBytes = 0,
+    this.estimatedBytes = 0,
   });
 
   final String photoId;
@@ -160,6 +182,8 @@ class LargeMediaFileEntry {
   final String? sha256;
   final int photoBytes;
   final int motionBytes;
+  final int measuredBytes;
+  final int estimatedBytes;
   final bool isMotion;
   final bool isLivePhoto;
   final bool isEstimatedSize;
@@ -183,6 +207,10 @@ class StorageSlimAnalysisSnapshot {
     required this.totalReclaimableBytes,
     required this.totalRedundantFiles,
     required this.analysisDurationMicros,
+    this.totalMeasuredMediaBytes = 0,
+    this.totalEstimatedMediaBytes = 0,
+    this.measuredReclaimableBytes = 0,
+    this.estimatedReclaimableBytes = 0,
     this.isDarkVaultExcluded = true,
   });
 
@@ -206,7 +234,11 @@ class StorageSlimAnalysisSnapshot {
   final int totalScannedPhotos;
   final int totalScannedAlbums;
   final int totalVisibleMediaBytes;
+  final int totalMeasuredMediaBytes;
+  final int totalEstimatedMediaBytes;
   final int totalReclaimableBytes;
+  final int measuredReclaimableBytes;
+  final int estimatedReclaimableBytes;
   final int totalRedundantFiles;
   final int analysisDurationMicros;
   final bool isDarkVaultExcluded;
@@ -243,6 +275,10 @@ class DuplicateAlbumRewritePlan {
     this.canonicalMotionWidth,
     this.canonicalMotionHeight,
     this.canonicalMotionRotation,
+    this.expectedLibraryRevision,
+    this.canonicalAssetSha256,
+    this.canonicalMotionSha256,
+    this.candidateExpectedDigests = const <String, String>{},
   });
 
   final String mergeOpId;
@@ -255,6 +291,10 @@ class DuplicateAlbumRewritePlan {
   final int? canonicalMotionWidth;
   final int? canonicalMotionHeight;
   final int? canonicalMotionRotation;
+  final int? expectedLibraryRevision;
+  final String? canonicalAssetSha256;
+  final String? canonicalMotionSha256;
+  final Map<String, String> candidateExpectedDigests;
   final List<DuplicatePerAlbumRewrite> albumRewrites;
   final Set<String> candidateRedundantPaths;
 }
@@ -266,11 +306,31 @@ class DuplicatePerAlbumRewrite {
     required this.albumId,
     required this.survivorPhotoId,
     required this.removedPhotoIds,
+    this.expectedSurvivorAssetPath,
+    this.expectedMemberPhotoIds = const <String>[],
+    this.targetMotionVideoPath,
+    this.targetMediaType,
+    this.targetMotionDurationMs,
+    this.targetHasMotionAudio,
+    this.targetMotionWidth,
+    this.targetMotionHeight,
+    this.targetMotionRotation,
   });
 
   final String albumId;
   final String survivorPhotoId;
   final List<String> removedPhotoIds;
+  final String? expectedSurvivorAssetPath;
+  final List<String> expectedMemberPhotoIds;
+
+  /// 若非空，则将该册幸存者实况伴生收敛至此路径；若为空，则保留幸存者原有实况绑定（防跨册异实况互相覆盖）。
+  final String? targetMotionVideoPath;
+  final String? targetMediaType;
+  final int? targetMotionDurationMs;
+  final bool? targetHasMotionAudio;
+  final int? targetMotionWidth;
+  final int? targetMotionHeight;
+  final int? targetMotionRotation;
 }
 
 /// 图库重写提交结果。
@@ -314,6 +374,10 @@ class DuplicateMergeResult {
     required this.failedPhysicalDeleteCount,
     required this.reclaimedBytes,
     required this.deletionExecuted,
+    this.estimatedReclaimableBytes = 0,
+    this.skippedInvalidCanonicalCount = 0,
+    this.skippedMotionConflictCount = 0,
+    this.abortedDriftCount = 0,
     this.protectionReasons = const <String, String>{},
   });
 
@@ -324,7 +388,16 @@ class DuplicateMergeResult {
   final int deletedPhysicalFileCount;
   final int protectedSkippedFileCount;
   final int failedPhysicalDeleteCount;
+
+  /// 逐文件实测成功释放的真实磁盘字节数（不包含受保护、失败或估算字节）。
   final int reclaimedBytes;
+
+  /// 单列的估值字节数（与 [reclaimedBytes] 实测释放量严格分离）。
+  final int estimatedReclaimableBytes;
+
+  final int skippedInvalidCanonicalCount;
+  final int skippedMotionConflictCount;
+  final int abortedDriftCount;
 
   /// 是否已挂载并实际执行物理删盘（当统一引用保护未放行删除时为 `false`，仅安全保留副本）。
   final bool deletionExecuted;

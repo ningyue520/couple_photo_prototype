@@ -1209,10 +1209,32 @@ class _GallerySettingsSheetContentState
       } catch (_) {}
     }
     if (!mounted) return;
+    final bridge = widget.coupleLibraryBridge;
     final guard = widget.libraryStore.createUnifiedDuplicateReferenceGuard(
       ritualsStore: rituals,
       coupleSpaceStore: couple,
-      isMigrationOrStarProtected: (_) => _migrating,
+      isAlbumStarred: bridge?.isResident,
+      isMigrationOrStarProtected: (path) {
+        if (_migrating) return true;
+        final norm = normalizeDuplicatePathKey(path);
+        if (norm.isEmpty) return false;
+        for (final album in widget.libraryStore.albums) {
+          final albumStarred = bridge != null && bridge.isResident(album.albumId);
+          for (final photo in album.photos) {
+            final photoStarred =
+                albumStarred || widget.interactionStore.isFavorite(photo.id);
+            if (!photoStarred) continue;
+            if (normalizeDuplicatePathKey(photo.assetPath) == norm) {
+              return true;
+            }
+            final motion = photo.motionVideoPath;
+            if (motion != null && normalizeDuplicatePathKey(motion) == norm) {
+              return true;
+            }
+          }
+        }
+        return false;
+      },
     );
     await showStorageSlimSheet(
       context: context,

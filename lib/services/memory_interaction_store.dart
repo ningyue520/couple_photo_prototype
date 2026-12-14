@@ -1699,7 +1699,6 @@ class MemoryInteractionStore extends ChangeNotifier {
       for (final entry in _archivedExchangeDiary.entries)
         entry.key: List<ExchangeDiaryEntry>.of(entry.value),
     };
-    final backupAppliedMergeOps = List<String>.of(_appliedDuplicateMergeOpIds);
 
     // 采集合并前只读快照，避免同一批次内多个跨册幸存者相互同步时受迭代顺序影响。
     final snapshotWhispers = <String, List<WhisperNote>>{
@@ -1920,35 +1919,54 @@ class MemoryInteractionStore extends ChangeNotifier {
     final targetVersion = _version;
     await flush(forceFullCheckpoint: true);
     if (_persistedVersion < targetVersion || lastPersistenceError != null) {
-      _archivedExchangeDiary
-        ..clear()
-        ..addAll(backupExchangeHistory);
-      _hearts
-        ..clear()
-        ..addAll(backupHearts);
-      _favoritePhotoIds
-        ..clear()
-        ..addAll(backupFavorites);
-      _userWhispers
-        ..clear()
-        ..addAll(backupWhispers);
-      _whisperHighlights
-        ..clear()
-        ..addAll(backupWhisperHighlights);
-      _clearedWhisperHighlightKeys
-        ..clear()
-        ..addAll(backupClearedKeys);
-      _normalizedWhisperHighlightsCache.clear();
-      _voiceNotes
-        ..clear()
-        ..addAll(backupVoiceNotes);
-      _appliedDuplicateMergeOpIds
-        ..clear()
-        ..addAll(backupAppliedMergeOps);
-      for (final entry in _heartNotifiers.entries) {
-        entry.value.value = extraHeartsFor(entry.key);
+      // R5 精准回滚：仅还原本次触及的 photoId 与本次追加的 mergeOpId，绝不整表覆盖同期并发编辑。
+      for (final id in touchedPhotoIds) {
+        final prevHearts = backupHearts[id];
+        if (prevHearts == null) {
+          _hearts.remove(id);
+        } else {
+          _hearts[id] = prevHearts;
+        }
+        if (backupFavorites.contains(id)) {
+          _favoritePhotoIds.add(id);
+        } else {
+          _favoritePhotoIds.remove(id);
+        }
+        final prevWhispers = backupWhispers[id];
+        if (prevWhispers == null) {
+          _userWhispers.remove(id);
+        } else {
+          _userWhispers[id] = prevWhispers;
+        }
+        final prevHighlights = backupWhisperHighlights[id];
+        if (prevHighlights == null) {
+          _whisperHighlights.remove(id);
+        } else {
+          _whisperHighlights[id] = prevHighlights;
+        }
+        final prevCleared = backupClearedKeys[id];
+        if (prevCleared == null) {
+          _clearedWhisperHighlightKeys.remove(id);
+        } else {
+          _clearedWhisperHighlightKeys[id] = prevCleared;
+        }
+        _normalizedWhisperHighlightsCache.remove(id);
+        final prevVoice = backupVoiceNotes[id];
+        if (prevVoice == null) {
+          _voiceNotes.remove(id);
+        } else {
+          _voiceNotes[id] = prevVoice;
+        }
+        final prevExchange = backupExchangeHistory[id];
+        if (prevExchange == null) {
+          _archivedExchangeDiary.remove(id);
+        } else {
+          _archivedExchangeDiary[id] = prevExchange;
+        }
+        _heartNotifiers[id]?.value = extraHeartsFor(id);
+        _bumpPhotoInteractionNotifier(id);
       }
-      _bumpAllPhotoInteractionNotifiers();
+      _appliedDuplicateMergeOpIds.remove(cleanOpId);
       _revision++;
       _updateTotal();
       if (!_disposed) {
