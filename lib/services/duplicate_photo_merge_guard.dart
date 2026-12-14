@@ -2,6 +2,8 @@ import 'dart:async';
 
 import '../models/duplicate_storage_models.dart';
 import 'album_library_store.dart';
+import 'duplicate_photo_merge_verifier.dart';
+import 'media_import_service.dart';
 import 'rituals_store.dart';
 import 'sync/couple_space_store.dart';
 import 'sync/media_reference_guard.dart';
@@ -21,6 +23,40 @@ typedef DuplicateLibraryCommitCallback =
 
 /// 单条多余物理文件删除委托（默认接入 `MediaImportService.instance.deleteLocalFile`）。
 typedef LocalMediaFileDeleter = Future<bool> Function(String path);
+
+/// 单条多余物理文件细粒度删除委托（R7：区分真正删除与已不存在，精确上报真实释放字节数）。
+typedef LocalMediaFileDetailedDeleter =
+    Future<LocalFileDeleteOutcome> Function(String path);
+
+/// 进程级媒体删除与孤儿清理共用异步互斥锁（R1）：
+/// 串行化重复原图删前复验/物理删盘、启动租约恢复与孤儿媒体回收，配合原生 `mediaDeletionLock` 杜绝并发竞态。
+class DuplicateMediaMaintenanceLock {
+  DuplicateMediaMaintenanceLock._();
+
+  static bool _locked = false;
+  static final List<Completer<void>> _waiters = <Completer<void>>[];
+
+  static Future<T> synchronized<T>(Future<T> Function() action) async {
+    if (_locked) {
+      final waiter = Completer<void>();
+      _waiters.add(waiter);
+      await waiter.future;
+    }
+    _locked = true;
+    try {
+      return await action();
+    } finally {
+      if (_waiters.isNotEmpty) {
+        final next = _waiters.removeAt(0);
+        if (!next.isCompleted) {
+          next.complete();
+        }
+      } else {
+        _locked = false;
+      }
+    }
+  }
+}
 
 /// 统一媒体文件删除引用守卫。
 ///
@@ -285,4 +321,332 @@ String normalizeDuplicatePathKey(String raw) {
   if (!hasBackslash && !hasUpper) return s;
   final slash = hasBackslash ? s.replaceAll('\\', '/') : s;
   return hasUpper ? slash.toLowerCase() : slash;
+}
+
+/// R1/R2 启动恢复实现：在共用互斥锁内核验所有持久化租约，失效主图/主实况自动修复图库回退到健康副本并落盘。
+Future<int> recoverPendingDuplicateMergeLeasesImpl({
+  required AlbumLibraryStore libraryStore,
+  LocalMediaFileVerifier? fileVerifier,
+}) async {
+  if (libraryStore.isStorageFrozen ||
+      libraryStore.pendingDuplicateMergeLeases.isEmpty) {
+    return 0;
+  }
+  final verifier = fileVerifier ?? defaultLocalMediaFileVerifier;
+  var repairedCount = 0;
+
+  await DuplicateMediaMaintenanceLock.synchronized(() async {
+    final leases = libraryStore.pendingDuplicateMergeLeases.values.toList(
+      growable: false,
+    );
+    for (final lease in leases) {
+      var assetHealthy = false;
+      final liveAsset = await verifier(lease.canonicalAssetPath);
+      if (liveAsset.isHealthy && liveAsset.sha256 == lease.sha256) {
+        assetHealthy = true;
+      } else {
+        for (final fallback in lease.fallbackAssetPaths) {
+          final cand = await verifier(fallback);
+          if (cand.isHealthy && cand.sha256 == lease.sha256) {
+            final repaired = await libraryStore.repairDuplicateMergeMediaPath(
+              mergeOpId: lease.mergeOpId,
+              brokenPath: lease.canonicalAssetPath,
+              healthyReplacementPath: fallback,
+              isMotion: false,
+            );
+            if (repaired) repairedCount += 1;
+            assetHealthy = true;
+            break;
+          }
+        }
+      }
+
+      var allMotionsHealthy = true;
+      for (final entry in lease.canonicalMotionBySha.entries) {
+        final vSha = entry.key;
+        final canonicalMotion = entry.value;
+        final liveMotion = await verifier(canonicalMotion);
+        if (liveMotion.isHealthy && liveMotion.sha256 == vSha) continue;
+
+        var motionRepaired = false;
+        final fallbacks =
+            lease.fallbackMotionPathsBySha[vSha] ?? const <String>[];
+        for (final fallback in fallbacks) {
+          final cand = await verifier(fallback);
+          if (cand.isHealthy && cand.sha256 == vSha) {
+            final repaired = await libraryStore.repairDuplicateMergeMediaPath(
+              mergeOpId: lease.mergeOpId,
+              brokenPath: canonicalMotion,
+              healthyReplacementPath: fallback,
+              isMotion: true,
+              motionSha256: vSha,
+            );
+            if (repaired) repairedCount += 1;
+            motionRepaired = true;
+            break;
+          }
+        }
+        if (!motionRepaired) allMotionsHealthy = false;
+      }
+
+      if (assetHealthy && allMotionsHealthy) {
+        await libraryStore.releaseDuplicateMergeLease(lease.mergeOpId);
+      }
+    }
+  });
+  return repairedCount;
+}
+
+/// Phase 4 共用锁内删前复验 + 幸存失效自动修复图库 + 逐视频摘要复验 + 真实释放字节累加。
+Future<
+  ({
+    int deletedFiles,
+    int protectedSkipped,
+    int failedDeletes,
+    int actuallyReclaimedBytes,
+    bool deletionExecuted,
+    Map<String, String> protectionReasons,
+  })
+>
+executeVerifiedDuplicatePhysicalDeletion({
+  required DuplicateAlbumRewritePlan albumPlan,
+  required AlbumLibraryStore libraryStore,
+  required Set<String> canonicalProtectedPaths,
+  required Set<String> preRewriteProtectedPaths,
+  required VerifiedMediaFile? preCommitCanonicalAsset,
+  required LocalMediaFileVerifier verifier,
+  required bool enablePhysicalDeletion,
+  DuplicateMediaReferenceGuard? referenceGuard,
+  LocalMediaFileDeleter? fileDeleter,
+  LocalMediaFileDetailedDeleter? detailedFileDeleter,
+}) async {
+  var deletedFiles = 0;
+  var protectedSkipped = 0;
+  var failedDeletes = 0;
+  var actuallyReclaimedBytes = 0;
+  var deletionExecuted = false;
+  final protectionReasons = <String, String>{};
+
+  await DuplicateMediaMaintenanceLock.synchronized(() async {
+    final targetSha = albumPlan.sha256.toLowerCase();
+    var activeCanonicalAssetPath = albumPlan.canonicalAssetPath;
+    final activeCanonicalMotionBySha = Map<String, String>.of(
+      albumPlan.canonicalMotionPathsBySha,
+    );
+    final effectiveCanonicalProtected = Set<String>.of(canonicalProtectedPaths);
+    var anyUnrepairedCanonicalFailure = false;
+
+    if (enablePhysicalDeletion &&
+        albumPlan.candidateRedundantPaths.isNotEmpty) {
+      if (referenceGuard == null || !referenceGuard.hasUnifiedAuthorizer) {
+        protectedSkipped = albumPlan.candidateRedundantPaths.length;
+        for (final path in albumPlan.candidateRedundantPaths) {
+          protectionReasons[path] = 'missing_unified_authorizer';
+        }
+      } else {
+        deletionExecuted = true;
+        final LocalMediaFileDetailedDeleter deleteDetailedFn =
+            detailedFileDeleter ??
+            (fileDeleter != null
+                ? (String p) async {
+                    final ok = await fileDeleter(p);
+                    return LocalFileDeleteOutcome(
+                      deleted: ok,
+                      alreadyAbsent: false,
+                      deletedBytes: ok ? null : 0,
+                    );
+                  }
+                : MediaImportService.instance.deleteLocalFileDetailed);
+
+        for (final path in albumPlan.candidateRedundantPaths) {
+          final pathKey = normalizeDuplicatePathKey(path);
+          final expectedDigest = albumPlan.candidateExpectedDigests[pathKey];
+          final isMotionCandidate =
+              albumPlan.candidateMotionPathKeys.contains(pathKey);
+
+          // R1 删前硬复查静图主副本：若失效立即尝试用健康回退副本修复图库并落盘！
+          final liveCanonical = await verifier(activeCanonicalAssetPath);
+          final canonicalStillValid =
+              liveCanonical.isHealthy &&
+              liveCanonical.sha256 == targetSha &&
+              (activeCanonicalAssetPath != albumPlan.canonicalAssetPath ||
+                  preCommitCanonicalAsset == null ||
+                  liveCanonical.byteLength ==
+                      preCommitCanonicalAsset.byteLength);
+          if (!canonicalStillValid) {
+            String? repairedWith;
+            final searchOrder = <String>[
+              if (!isMotionCandidate) path,
+              ...albumPlan.fallbackAssetPaths,
+            ];
+            final tried = <String>{};
+            for (final fb in searchOrder) {
+              final fbKey = normalizeDuplicatePathKey(fb);
+              if (fbKey.isEmpty ||
+                  fbKey ==
+                      normalizeDuplicatePathKey(activeCanonicalAssetPath) ||
+                  !tried.add(fbKey)) {
+                continue;
+              }
+              final fbVerify = await verifier(fb);
+              if (fbVerify.isHealthy && fbVerify.sha256 == targetSha) {
+                await libraryStore.repairDuplicateMergeMediaPath(
+                  mergeOpId: albumPlan.mergeOpId,
+                  brokenPath: activeCanonicalAssetPath,
+                  healthyReplacementPath: fb,
+                  isMotion: false,
+                );
+                activeCanonicalAssetPath = fb;
+                effectiveCanonicalProtected.add(fb);
+                repairedWith = fb;
+                break;
+              }
+            }
+            if (repairedWith == null ||
+                normalizeDuplicatePathKey(repairedWith) == pathKey) {
+              if (repairedWith == null) anyUnrepairedCanonicalFailure = true;
+              protectedSkipped += 1;
+              protectionReasons[path] =
+                  'canonical_survivor_unhealthy_before_delete';
+              continue;
+            }
+          }
+
+          // R1/R2 删前复查候选文件自身
+          final liveCandidate = await verifier(path);
+          if (!liveCandidate.exists) {
+            await libraryStore.releaseDuplicateMergeFallbackPath(
+              mergeOpId: albumPlan.mergeOpId,
+              fallbackPath: path,
+            );
+            protectedSkipped += 1;
+            protectionReasons[path] = 'candidate_already_absent';
+            continue;
+          }
+          if (expectedDigest == null ||
+              !liveCandidate.isHealthy ||
+              liveCandidate.sha256 != expectedDigest) {
+            protectedSkipped += 1;
+            protectionReasons[path] = 'candidate_digest_mismatch';
+            continue;
+          }
+
+          // R2 逐摘要复验幸存主视频：缺证据即拒删，失效则自动修复图库并跳过删除！
+          if (isMotionCandidate) {
+            final canonicalMotionPath =
+                activeCanonicalMotionBySha[expectedDigest];
+            if (canonicalMotionPath == null || canonicalMotionPath.isEmpty) {
+              anyUnrepairedCanonicalFailure = true;
+              protectedSkipped += 1;
+              protectionReasons[path] = 'missing_canonical_motion_evidence';
+              continue;
+            }
+            final liveMotion = await verifier(canonicalMotionPath);
+            if (!liveMotion.isHealthy || liveMotion.sha256 != expectedDigest) {
+              String? repairedMotion;
+              final motionSearch = <String>[
+                path,
+                ...(albumPlan.fallbackMotionPathsBySha[expectedDigest] ??
+                    const <String>[]),
+              ];
+              final triedM = <String>{};
+              for (final fb in motionSearch) {
+                final fbKey = normalizeDuplicatePathKey(fb);
+                if (fbKey.isEmpty ||
+                    fbKey == normalizeDuplicatePathKey(canonicalMotionPath) ||
+                    !triedM.add(fbKey)) {
+                  continue;
+                }
+                final fbVerify = await verifier(fb);
+                if (fbVerify.isHealthy && fbVerify.sha256 == expectedDigest) {
+                  await libraryStore.repairDuplicateMergeMediaPath(
+                    mergeOpId: albumPlan.mergeOpId,
+                    brokenPath: canonicalMotionPath,
+                    healthyReplacementPath: fb,
+                    isMotion: true,
+                    motionSha256: expectedDigest,
+                  );
+                  activeCanonicalMotionBySha[expectedDigest] = fb;
+                  effectiveCanonicalProtected.add(fb);
+                  repairedMotion = fb;
+                  break;
+                }
+              }
+              if (repairedMotion == null ||
+                  normalizeDuplicatePathKey(repairedMotion) == pathKey) {
+                if (repairedMotion == null) {
+                  anyUnrepairedCanonicalFailure = true;
+                }
+                protectedSkipped += 1;
+                protectionReasons[path] =
+                    'canonical_motion_unhealthy_before_delete';
+                continue;
+              }
+            }
+          }
+
+          // 幸存主件已确认健康后，解除本条候选路径的租约保护并交由统一守卫实时复查
+          await libraryStore.releaseDuplicateMergeFallbackPath(
+            mergeOpId: albumPlan.mergeOpId,
+            fallbackPath: path,
+          );
+
+          final decision = await referenceGuard.evaluateCandidateDeletion(
+            candidatePath: path,
+            canonicalProtectedPaths: effectiveCanonicalProtected,
+            preRewriteProtectedPaths: preRewriteProtectedPaths,
+          );
+          if (!decision.canDelete) {
+            protectedSkipped += 1;
+            protectionReasons[path] = decision.reason;
+            continue;
+          }
+
+          LocalFileDeleteOutcome outcome;
+          try {
+            outcome = await deleteDetailedFn(path);
+          } catch (_) {
+            outcome = const LocalFileDeleteOutcome(
+              deleted: false,
+              alreadyAbsent: false,
+              deletedBytes: 0,
+            );
+          }
+          if (outcome.alreadyAbsent) {
+            protectedSkipped += 1;
+            protectionReasons[path] = 'candidate_already_absent';
+          } else if (outcome.deleted) {
+            deletedFiles += 1;
+            actuallyReclaimedBytes +=
+                outcome.deletedBytes ?? liveCandidate.byteLength;
+          } else {
+            failedDeletes += 1;
+          }
+        }
+      }
+    } else if (!enablePhysicalDeletion &&
+        albumPlan.candidateRedundantPaths.isNotEmpty) {
+      protectedSkipped = albumPlan.candidateRedundantPaths.length;
+      for (final path in albumPlan.candidateRedundantPaths) {
+        protectionReasons[path] = 'physical_deletion_deferred_pending_guard';
+      }
+    }
+
+    // 仅当未发生无法修复的幸存件失效且已确认幸存主件健康时释放租约；否则保留保护直至重启恢复。
+    if (!anyUnrepairedCanonicalFailure && enablePhysicalDeletion && deletionExecuted) {
+      await libraryStore.releaseDuplicateMergeLease(
+        albumPlan.mergeOpId,
+        flushNow: false,
+      );
+    }
+  });
+
+  return (
+    deletedFiles: deletedFiles,
+    protectedSkipped: protectedSkipped,
+    failedDeletes: failedDeletes,
+    actuallyReclaimedBytes: actuallyReclaimedBytes,
+    deletionExecuted: deletionExecuted,
+    protectionReasons: protectionReasons,
+  );
 }

@@ -96,6 +96,7 @@ class MediaImportController(
         private val running = mutableSetOf<String>()
         private val stateLock = Any()
         private val journalLock = Any()
+        private val mediaDeletionLock = Any()
 
         private val widgetThumbEvictMethod: java.lang.reflect.Method? by lazy {
             try {
@@ -1713,22 +1714,57 @@ class MediaImportController(
     fun delete(path: String?, result: MethodChannel.Result) {
         submit(result) {
             storageGate.withSharedAccess {
-                try {
-                    val trimmed = path?.trim()
-                    if (trimmed.isNullOrEmpty() || !isDeletablePrivateMediaPath(trimmed, photosDir, audioDir)) {
-                        ErrorClassifier.DiagnosticRing.record("media_import", "delete", ErrorClassifier.CODE_PERMISSION_DENIED)
-                        return@withSharedAccess false
+                synchronized(mediaDeletionLock) {
+                    try {
+                        val trimmed = path?.trim()
+                        if (trimmed.isNullOrEmpty() || !isDeletablePrivateMediaPath(trimmed, photosDir, audioDir)) {
+                            ErrorClassifier.DiagnosticRing.record("media_import", "delete", ErrorClassifier.CODE_PERMISSION_DENIED)
+                            return@synchronized mapOf<String, Any>(
+                                "deleted" to false,
+                                "alreadyAbsent" to false,
+                                "deletedBytes" to 0L,
+                                "reason" to "permission_denied",
+                            )
+                        }
+                        val file = File(trimmed).canonicalFile
+                        if (!file.exists()) {
+                            return@synchronized mapOf<String, Any>(
+                                "deleted" to false,
+                                "alreadyAbsent" to true,
+                                "deletedBytes" to 0L,
+                                "reason" to "already_absent",
+                            )
+                        }
+                        if (!file.isFile) {
+                            return@synchronized mapOf<String, Any>(
+                                "deleted" to false,
+                                "alreadyAbsent" to false,
+                                "deletedBytes" to 0L,
+                                "reason" to "not_regular_file",
+                            )
+                        }
+                        val fileBytes = file.length().coerceAtLeast(0L)
+                        val isPhotoDirFile = file.parentFile == photosDir.canonicalFile
+                        if (isPhotoDirFile && !file.name.endsWith(".motion.mp4")) {
+                            MediaFingerprintAndThumbEngine.evictThumbnailForFile(activity, file)
+                            evictWidgetThumbBestEffort(activity, file.absolutePath)
+                        }
+                        val removed = file.delete()
+                        mapOf<String, Any>(
+                            "deleted" to removed,
+                            "alreadyAbsent" to false,
+                            "deletedBytes" to if (removed) fileBytes else 0L,
+                            "reason" to if (removed) "deleted" else "delete_failed",
+                        )
+                    } catch (error: Exception) {
+                        ErrorClassifier.DiagnosticRing.record("media_import", "delete", ErrorClassifier.classify(error))
+                        mapOf<String, Any>(
+                            "deleted" to false,
+                            "alreadyAbsent" to false,
+                            "deletedBytes" to 0L,
+                            "reason" to ErrorClassifier.classify(error),
+                        )
                     }
-                    val file = File(trimmed).canonicalFile
-                    val isPhotoDirFile = file.parentFile == photosDir.canonicalFile
-                    if (file.isFile && isPhotoDirFile && !file.name.endsWith(".motion.mp4")) {
-                        MediaFingerprintAndThumbEngine.evictThumbnailForFile(activity, file)
-                        evictWidgetThumbBestEffort(activity, file.absolutePath)
-                    }
-                    !file.exists() || (file.isFile && file.delete())
-                } catch (error: Exception) {
-                    ErrorClassifier.DiagnosticRing.record("media_import", "delete", ErrorClassifier.classify(error))
-                    false
                 }
             }
         }
@@ -1949,7 +1985,7 @@ class MediaImportController(
         activePaths: Set<String>?,
         dryRun: Boolean,
         nowMs: Long,
-    ): OrphanScanSummary {
+    ): OrphanScanSummary = synchronized(mediaDeletionLock) {
         val protectedPhotoNames = mutableSetOf<String>()
         val protectedAudioNames = mutableSetOf<String>()
         referencedPhotoNames?.forEach { protectedPhotoNames.add(it.substringAfterLast('/').substringAfterLast('\\')) }
@@ -2045,7 +2081,7 @@ class MediaImportController(
 
         val remainingCount = if (dryRun) orphanCount else (orphanCount - deletedCount).coerceAtLeast(0)
         val remainingBytes = if (dryRun) orphanBytes else (orphanBytes - reclaimedBytes).coerceAtLeast(0L)
-        return OrphanScanSummary(
+        OrphanScanSummary(
             orphanCount = remainingCount,
             orphanBytes = remainingBytes,
             reclaimedBytes = reclaimedBytes,

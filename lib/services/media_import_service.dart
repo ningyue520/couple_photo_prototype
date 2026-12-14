@@ -5,6 +5,7 @@ import 'package:flutter/foundation.dart';
 import 'package:flutter/services.dart';
 
 import '../utils/image_providers.dart';
+import '../models/duplicate_storage_models.dart';
 import 'diagnostic_log_service.dart';
 import 'startup_digest_service.dart';
 
@@ -1124,20 +1125,71 @@ class MediaImportService {
     }
   }
 
-  /// 安全删除应用私有媒体文件（原生白名单校验 `user_photos/` 与 `user_audio/` 目录，前置短路 `assets/` 与 `sync://`）。
-  Future<bool> deleteLocalFile(String path) async {
-    if (_isVirtualOrNonLocalPath(path)) return false;
+  /// 安全删除应用私有媒体文件并区分真实删除与已不存在，返回原生真实释放字节数（R7）。
+  Future<LocalFileDeleteOutcome> deleteLocalFileDetailed(String path) async {
+    if (_isVirtualOrNonLocalPath(path)) {
+      return const LocalFileDeleteOutcome(
+        deleted: false,
+        alreadyAbsent: false,
+        deletedBytes: 0,
+        reason: 'non_local_path',
+      );
+    }
     try {
-      final deleted = await _channel.invokeMethod<bool>(
+      final raw = await _channel.invokeMethod<Object?>(
         'deletePhotoFile',
         <String, dynamic>{'path': path},
       );
-      return deleted ?? false;
+      if (raw is Map) {
+        final deleted = raw['deleted'] == true;
+        final alreadyAbsent = raw['alreadyAbsent'] == true;
+        final rawBytes = raw['deletedBytes'];
+        final deletedBytes = rawBytes is num
+            ? rawBytes.toInt().clamp(0, 1 << 62)
+            : 0;
+        final reason = raw['reason']?.toString();
+        return LocalFileDeleteOutcome(
+          deleted: deleted,
+          alreadyAbsent: alreadyAbsent,
+          deletedBytes: deleted ? deletedBytes : 0,
+          reason: reason,
+        );
+      }
+      if (raw is bool) {
+        return LocalFileDeleteOutcome(
+          deleted: raw,
+          alreadyAbsent: false,
+          deletedBytes: raw ? null : 0,
+          reason: raw ? 'legacy_bool_deleted' : 'legacy_bool_failed',
+        );
+      }
+      return const LocalFileDeleteOutcome(
+        deleted: false,
+        alreadyAbsent: false,
+        deletedBytes: 0,
+        reason: 'invalid_response',
+      );
     } on MissingPluginException {
-      return false;
-    } on PlatformException {
-      return false;
+      return const LocalFileDeleteOutcome(
+        deleted: false,
+        alreadyAbsent: false,
+        deletedBytes: 0,
+        reason: 'missing_plugin',
+      );
+    } on PlatformException catch (error) {
+      return LocalFileDeleteOutcome(
+        deleted: false,
+        alreadyAbsent: false,
+        deletedBytes: 0,
+        reason: error.code,
+      );
     }
+  }
+
+  /// 安全删除应用私有媒体文件（原生白名单校验 `user_photos/` 与 `user_audio/` 目录，前置短路 `assets/` 与 `sync://`）。
+  Future<bool> deleteLocalFile(String path) async {
+    final outcome = await deleteLocalFileDetailed(path);
+    return outcome.deleted || outcome.alreadyAbsent;
   }
 
   /// 将生成的明信片 PNG 写入系统相册（Pictures/WithYou），返回保存位置描述，失败返回 null。

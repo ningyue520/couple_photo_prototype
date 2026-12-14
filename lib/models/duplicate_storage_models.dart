@@ -278,7 +278,11 @@ class DuplicateAlbumRewritePlan {
     this.expectedLibraryRevision,
     this.canonicalAssetSha256,
     this.canonicalMotionSha256,
+    this.canonicalMotionPathsBySha = const <String, String>{},
     this.candidateExpectedDigests = const <String, String>{},
+    this.candidateMotionPathKeys = const <String>{},
+    this.fallbackAssetPaths = const <String>[],
+    this.fallbackMotionPathsBySha = const <String, List<String>>{},
   });
 
   final String mergeOpId;
@@ -294,7 +298,11 @@ class DuplicateAlbumRewritePlan {
   final int? expectedLibraryRevision;
   final String? canonicalAssetSha256;
   final String? canonicalMotionSha256;
+  final Map<String, String> canonicalMotionPathsBySha;
   final Map<String, String> candidateExpectedDigests;
+  final Set<String> candidateMotionPathKeys;
+  final List<String> fallbackAssetPaths;
+  final Map<String, List<String>> fallbackMotionPathsBySha;
   final List<DuplicatePerAlbumRewrite> albumRewrites;
   final Set<String> candidateRedundantPaths;
 }
@@ -308,6 +316,8 @@ class DuplicatePerAlbumRewrite {
     required this.removedPhotoIds,
     this.expectedSurvivorAssetPath,
     this.expectedMemberPhotoIds = const <String>[],
+    this.expectedAssetPathByPhotoId = const <String, String>{},
+    this.expectedMotionPathByPhotoId = const <String, String?>{},
     this.targetMotionVideoPath,
     this.targetMediaType,
     this.targetMotionDurationMs,
@@ -322,6 +332,8 @@ class DuplicatePerAlbumRewrite {
   final List<String> removedPhotoIds;
   final String? expectedSurvivorAssetPath;
   final List<String> expectedMemberPhotoIds;
+  final Map<String, String> expectedAssetPathByPhotoId;
+  final Map<String, String?> expectedMotionPathByPhotoId;
 
   /// 若非空，则将该册幸存者实况伴生收敛至此路径；若为空，则保留幸存者原有实况绑定（防跨册异实况互相覆盖）。
   final String? targetMotionVideoPath;
@@ -331,6 +343,261 @@ class DuplicatePerAlbumRewrite {
   final int? targetMotionWidth;
   final int? targetMotionHeight;
   final int? targetMotionRotation;
+}
+
+/// 持久化保护的重复合并待确认租约（R1/R2）：
+/// 随图库快照同一事务落盘，在幸存主件确认健康前持续保护回退路径不被孤儿清理误删，
+/// 并在幸存主件失效或重启恢复时支持自动将图库路径修复回健康副本。
+@immutable
+class DuplicateMergePendingLease {
+  const DuplicateMergePendingLease({
+    required this.mergeOpId,
+    required this.sha256,
+    required this.canonicalAssetPath,
+    this.canonicalMotionBySha = const <String, String>{},
+    this.fallbackAssetPaths = const <String>[],
+    this.fallbackMotionPathsBySha = const <String, List<String>>{},
+    this.affectedAlbumIds = const <String>[],
+    this.affectedPhotoIds = const <String>[],
+    this.createdAtMs = 0,
+  });
+
+  final String mergeOpId;
+  final String sha256;
+  final String canonicalAssetPath;
+  final Map<String, String> canonicalMotionBySha;
+  final List<String> fallbackAssetPaths;
+  final Map<String, List<String>> fallbackMotionPathsBySha;
+  final List<String> affectedAlbumIds;
+  final List<String> affectedPhotoIds;
+  final int createdAtMs;
+
+  Iterable<String> get allProtectedPaths sync* {
+    if (canonicalAssetPath.trim().isNotEmpty) yield canonicalAssetPath.trim();
+    for (final p in fallbackAssetPaths) {
+      final t = p.trim();
+      if (t.isNotEmpty) yield t;
+    }
+    for (final p in canonicalMotionBySha.values) {
+      final t = p.trim();
+      if (t.isNotEmpty) yield t;
+    }
+    for (final list in fallbackMotionPathsBySha.values) {
+      for (final p in list) {
+        final t = p.trim();
+        if (t.isNotEmpty) yield t;
+      }
+    }
+  }
+
+  DuplicateMergePendingLease copyWith({
+    String? canonicalAssetPath,
+    Map<String, String>? canonicalMotionBySha,
+    List<String>? fallbackAssetPaths,
+    Map<String, List<String>>? fallbackMotionPathsBySha,
+  }) {
+    return DuplicateMergePendingLease(
+      mergeOpId: mergeOpId,
+      sha256: sha256,
+      canonicalAssetPath: canonicalAssetPath ?? this.canonicalAssetPath,
+      canonicalMotionBySha: canonicalMotionBySha ?? this.canonicalMotionBySha,
+      fallbackAssetPaths: fallbackAssetPaths ?? this.fallbackAssetPaths,
+      fallbackMotionPathsBySha:
+          fallbackMotionPathsBySha ?? this.fallbackMotionPathsBySha,
+      affectedAlbumIds: affectedAlbumIds,
+      affectedPhotoIds: affectedPhotoIds,
+      createdAtMs: createdAtMs,
+    );
+  }
+
+  Map<String, dynamic> toJson() => <String, dynamic>{
+        'mergeOpId': mergeOpId,
+        'sha256': sha256,
+        'canonicalAssetPath': canonicalAssetPath,
+        if (canonicalMotionBySha.isNotEmpty)
+          'canonicalMotionBySha': Map<String, String>.of(canonicalMotionBySha),
+        if (fallbackAssetPaths.isNotEmpty)
+          'fallbackAssetPaths': List<String>.of(fallbackAssetPaths),
+        if (fallbackMotionPathsBySha.isNotEmpty)
+          'fallbackMotionPathsBySha': fallbackMotionPathsBySha.map(
+            (k, v) => MapEntry(k, List<String>.of(v)),
+          ),
+        if (affectedAlbumIds.isNotEmpty)
+          'affectedAlbumIds': List<String>.of(affectedAlbumIds),
+        if (affectedPhotoIds.isNotEmpty)
+          'affectedPhotoIds': List<String>.of(affectedPhotoIds),
+        'createdAtMs': createdAtMs,
+      };
+
+  static DuplicateMergePendingLease? tryFromJson(Object? raw) {
+    if (raw is! Map) return null;
+    final opId = raw['mergeOpId']?.toString().trim() ?? '';
+    final sha = raw['sha256']?.toString().trim().toLowerCase() ?? '';
+    final canonical = raw['canonicalAssetPath']?.toString().trim() ?? '';
+    if (opId.isEmpty || sha.isEmpty || canonical.isEmpty) return null;
+
+    final motionBySha = <String, String>{};
+    final rawMotion = raw['canonicalMotionBySha'];
+    if (rawMotion is Map) {
+      for (final entry in rawMotion.entries) {
+        final k = entry.key?.toString().trim().toLowerCase() ?? '';
+        final v = entry.value?.toString().trim() ?? '';
+        if (k.isNotEmpty && v.isNotEmpty) motionBySha[k] = v;
+      }
+    }
+
+    final fallbackAssets = <String>[];
+    final rawFallbackAssets = raw['fallbackAssetPaths'];
+    if (rawFallbackAssets is List) {
+      for (final item in rawFallbackAssets) {
+        final s = item?.toString().trim() ?? '';
+        if (s.isNotEmpty && !fallbackAssets.contains(s)) fallbackAssets.add(s);
+      }
+    }
+
+    final fallbackMotion = <String, List<String>>{};
+    final rawFallbackMotion = raw['fallbackMotionPathsBySha'];
+    if (rawFallbackMotion is Map) {
+      for (final entry in rawFallbackMotion.entries) {
+        final k = entry.key?.toString().trim().toLowerCase() ?? '';
+        final list = entry.value;
+        if (k.isEmpty || list is! List) continue;
+        final cleaned = <String>[];
+        for (final item in list) {
+          final s = item?.toString().trim() ?? '';
+          if (s.isNotEmpty && !cleaned.contains(s)) cleaned.add(s);
+        }
+        if (cleaned.isNotEmpty) fallbackMotion[k] = List<String>.unmodifiable(cleaned);
+      }
+    }
+
+    final albums = <String>[];
+    if (raw['affectedAlbumIds'] is List) {
+      for (final item in raw['affectedAlbumIds'] as List) {
+        final s = item?.toString().trim() ?? '';
+        if (s.isNotEmpty) albums.add(s);
+      }
+    }
+
+    final photos = <String>[];
+    if (raw['affectedPhotoIds'] is List) {
+      for (final item in raw['affectedPhotoIds'] as List) {
+        final s = item?.toString().trim() ?? '';
+        if (s.isNotEmpty) photos.add(s);
+      }
+    }
+
+    final createdAt = raw['createdAtMs'] is num
+        ? (raw['createdAtMs'] as num).toInt()
+        : 0;
+
+    return DuplicateMergePendingLease(
+      mergeOpId: opId,
+      sha256: sha,
+      canonicalAssetPath: canonical,
+      canonicalMotionBySha: Map<String, String>.unmodifiable(motionBySha),
+      fallbackAssetPaths: List<String>.unmodifiable(fallbackAssets),
+      fallbackMotionPathsBySha:
+          Map<String, List<String>>.unmodifiable(fallbackMotion),
+      affectedAlbumIds: List<String>.unmodifiable(albums),
+      affectedPhotoIds: List<String>.unmodifiable(photos),
+      createdAtMs: createdAt,
+    );
+  }
+}
+
+/// 持久化记录的互动合并事务审计项（R5：绑定幸存者、源目标映射与落盘时互动版本，支持断电重试前精确对账）。
+@immutable
+class DuplicateMergeInteractionRecord {
+  const DuplicateMergeInteractionRecord({
+    required this.mergeOpId,
+    required this.groupKey,
+    required this.survivorByAlbum,
+    required this.sourceToTarget,
+    required this.appliedInteractionRevision,
+    this.appliedAtMs = 0,
+  });
+
+  final String mergeOpId;
+  final String groupKey;
+  final Map<String, String> survivorByAlbum;
+  final Map<String, String> sourceToTarget;
+  final int appliedInteractionRevision;
+  final int appliedAtMs;
+
+  Map<String, dynamic> toJson() => <String, dynamic>{
+        'mergeOpId': mergeOpId,
+        'groupKey': groupKey,
+        'survivorByAlbum': Map<String, String>.of(survivorByAlbum),
+        'sourceToTarget': Map<String, String>.of(sourceToTarget),
+        'appliedInteractionRevision': appliedInteractionRevision,
+        'appliedAtMs': appliedAtMs,
+      };
+
+  static DuplicateMergeInteractionRecord? tryFromJson(Object? raw) {
+    if (raw is! Map) return null;
+    final opId = raw['mergeOpId']?.toString().trim() ?? '';
+    final groupKey = raw['groupKey']?.toString().trim() ?? '';
+    if (opId.isEmpty || groupKey.isEmpty) return null;
+
+    final survivorMap = <String, String>{};
+    final rawSurvivors = raw['survivorByAlbum'];
+    if (rawSurvivors is Map) {
+      for (final entry in rawSurvivors.entries) {
+        final k = entry.key?.toString().trim() ?? '';
+        final v = entry.value?.toString().trim() ?? '';
+        if (k.isNotEmpty && v.isNotEmpty) survivorMap[k] = v;
+      }
+    }
+
+    final srcToDst = <String, String>{};
+    final rawMap = raw['sourceToTarget'];
+    if (rawMap is Map) {
+      for (final entry in rawMap.entries) {
+        final k = entry.key?.toString().trim() ?? '';
+        final v = entry.value?.toString().trim() ?? '';
+        if (k.isNotEmpty && v.isNotEmpty) srcToDst[k] = v;
+      }
+    }
+
+    final rev = raw['appliedInteractionRevision'] is num
+        ? (raw['appliedInteractionRevision'] as num).toInt()
+        : -1;
+    final atMs = raw['appliedAtMs'] is num
+        ? (raw['appliedAtMs'] as num).toInt()
+        : 0;
+
+    return DuplicateMergeInteractionRecord(
+      mergeOpId: opId,
+      groupKey: groupKey,
+      survivorByAlbum: Map<String, String>.unmodifiable(survivorMap),
+      sourceToTarget: Map<String, String>.unmodifiable(srcToDst),
+      appliedInteractionRevision: rev,
+      appliedAtMs: atMs,
+    );
+  }
+}
+
+/// 单次物理文件删除的细粒度结果（R7：区分真正删除与已不存在，精确上报真实释放字节数）。
+@immutable
+class LocalFileDeleteOutcome {
+  const LocalFileDeleteOutcome({
+    required this.deleted,
+    required this.alreadyAbsent,
+    this.deletedBytes = 0,
+    this.reason,
+  });
+
+  /// 本次调用是否实际删除了磁盘文件（已不存在时必须为 `false`）。
+  final bool deleted;
+
+  /// 文件在删除前是否已经不存在（此时 `deletedBytes` 必为 0）。
+  final bool alreadyAbsent;
+
+  /// 本次调用实际释放的字节数；`null` 表示由仅返回 bool 的旧测试桩返回，需由调用方按实测字节回退。
+  final int? deletedBytes;
+
+  final String? reason;
 }
 
 /// 图库重写提交结果。

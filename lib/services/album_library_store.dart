@@ -252,6 +252,13 @@ class AlbumLibraryStore extends ChangeNotifier {
   static const int _maxTrackedSmartClusterIds = 200;
   final Map<String, List<String>> _heldVaultDeletions =
       <String, List<String>>{};
+  final Map<String, DuplicateMergePendingLease> _pendingDuplicateMergeLeases =
+      <String, DuplicateMergePendingLease>{};
+
+  Map<String, DuplicateMergePendingLease> get pendingDuplicateMergeLeases =>
+      Map<String, DuplicateMergePendingLease>.unmodifiable(
+        _pendingDuplicateMergeLeases,
+      );
   List<LibraryPhotoEntry>? _orderedPhotoEntries;
   List<LibraryPhotoEntry>? _motionPhotoEntriesCache;
   List<LibraryPhotoEntry>? _publicCouplePhotosCache;
@@ -1209,6 +1216,7 @@ class AlbumLibraryStore extends ChangeNotifier {
     _committedVaultTransferOpIds.clear();
     _dismissedSmartClusterIds.clear();
     _heldVaultDeletions.clear();
+    _pendingDuplicateMergeLeases.clear();
     _categories
       ..clear()
       ..addAll(defaultCategories);
@@ -1451,6 +1459,16 @@ class AlbumLibraryStore extends ChangeNotifier {
               .toList(growable: false);
           if (opId.isNotEmpty && paths.isNotEmpty) {
             _heldVaultDeletions[opId] = paths;
+          }
+        }
+      }
+      _pendingDuplicateMergeLeases.clear();
+      final rawPendingLeases = decoded['pendingDuplicateMergeLeases'];
+      if (rawPendingLeases is List) {
+        for (final item in rawPendingLeases) {
+          final lease = DuplicateMergePendingLease.tryFromJson(item);
+          if (lease != null) {
+            _pendingDuplicateMergeLeases[lease.mergeOpId] = lease;
           }
         }
       }
@@ -2473,7 +2491,7 @@ class AlbumLibraryStore extends ChangeNotifier {
     return ids;
   }
 
-  /// 收集当前全部有效本地私有媒体路径（含公开相册与 30 天回收站的主图、实况视频与专属 BGM；排除虚拟 `sync://` URI）。
+  /// 收集当前全部有效本地私有媒体路径（含公开相册、30 天回收站与未确认重复合并租约的回退保护路径；排除虚拟 `sync://` URI）。
   Set<String> collectAllActiveMediaPaths() {
     final paths = <String>{};
     for (final path in (_mediaPathCache ??= _buildMediaPathCache())) {
@@ -2481,6 +2499,15 @@ class AlbumLibraryStore extends ChangeNotifier {
           !path.startsWith('assets/') &&
           !path.startsWith('sync://')) {
         paths.add(path);
+      }
+    }
+    for (final lease in _pendingDuplicateMergeLeases.values) {
+      for (final path in lease.allProtectedPaths) {
+        if (path.isNotEmpty &&
+            !path.startsWith('assets/') &&
+            !path.startsWith('sync://')) {
+          paths.add(path);
+        }
       }
     }
     return paths;
@@ -6217,6 +6244,10 @@ class AlbumLibraryStore extends ChangeNotifier {
         'heldVaultDeletions': _heldVaultDeletions.map(
           (key, value) => MapEntry(key, List<String>.of(value)),
         ),
+      if (_pendingDuplicateMergeLeases.isNotEmpty)
+        'pendingDuplicateMergeLeases': _pendingDuplicateMergeLeases.values
+            .map((lease) => lease.toJson())
+            .toList(growable: false),
     };
     final String encoded;
     if (_canUseBackgroundIsolate() &&
@@ -7236,11 +7267,360 @@ class AlbumLibraryStore extends ChangeNotifier {
     );
   }
 
+  /// R5 预检与提交前共用强校验：核对图库版本、受影响相册、幸存者、成员集合及全部成员静图/实况路径未漂移。
+  void verifyDuplicatePhotoMergePlanReady(DuplicateAlbumRewritePlan plan) {
+    if (plan.expectedLibraryRevision != null &&
+        _libraryRevision != plan.expectedLibraryRevision) {
+      throw DuplicateMergeDriftException(
+        'Library revision drifted before commit: expected=${plan.expectedLibraryRevision}, actual=$_libraryRevision',
+        reason: 'library_revision_drifted_before_commit',
+      );
+    }
+    final targetSha = DuplicatePhotoMergeService.normalizeSha256(plan.sha256);
+
+    for (final rewrite in plan.albumRewrites) {
+      final idx = _albums.indexWhere((a) => a.albumId == rewrite.albumId);
+      if (idx < 0) {
+        throw DuplicateMergeDriftException(
+          'Target album missing before commit: ${rewrite.albumId}',
+          reason: 'album_missing_before_commit',
+        );
+      }
+      final album = _albums[idx];
+      final liveById = <String, PhotoItem>{};
+      final liveSameShaIds = <String>{};
+      for (final photo in album.photos) {
+        liveById[photo.id] = photo;
+        if (targetSha != null &&
+            DuplicatePhotoMergeService.isPhotoPublicSafe(photo) &&
+            DuplicatePhotoMergeService.normalizeSha256(photo.sha256) ==
+                targetSha) {
+          liveSameShaIds.add(photo.id);
+        }
+      }
+
+      final survivor = liveById[rewrite.survivorPhotoId];
+      if (survivor == null) {
+        throw DuplicateMergeDriftException(
+          'Survivor photo ${rewrite.survivorPhotoId} missing in ${rewrite.albumId}',
+          reason: 'survivor_missing_before_commit',
+        );
+      }
+      if (rewrite.expectedSurvivorAssetPath != null &&
+          survivor.assetPath != rewrite.expectedSurvivorAssetPath) {
+        throw DuplicateMergeDriftException(
+          'Survivor asset path drifted for ${rewrite.survivorPhotoId}',
+          reason: 'survivor_path_drifted_before_commit',
+        );
+      }
+      if (rewrite.expectedMemberPhotoIds.isNotEmpty && targetSha != null) {
+        final expectedSet = rewrite.expectedMemberPhotoIds.toSet();
+        if (liveSameShaIds.length != expectedSet.length ||
+            !liveSameShaIds.containsAll(expectedSet)) {
+          throw DuplicateMergeDriftException(
+            'Same-SHA members drifted in ${rewrite.albumId}',
+            reason: 'album_members_drifted_before_commit',
+          );
+        }
+      }
+      for (final entry in rewrite.expectedAssetPathByPhotoId.entries) {
+        final photo = liveById[entry.key];
+        if (photo == null || photo.assetPath != entry.value) {
+          throw DuplicateMergeDriftException(
+            'Member asset path drifted for ${entry.key} in ${rewrite.albumId}',
+            reason: 'member_asset_path_drifted_before_commit',
+          );
+        }
+      }
+      for (final entry in rewrite.expectedMotionPathByPhotoId.entries) {
+        final photo = liveById[entry.key];
+        final currentMotion = photo?.motionVideoPath?.trim();
+        final expectedMotion = entry.value?.trim();
+        final normalizedCurrent =
+            (currentMotion == null || currentMotion.isEmpty)
+                ? null
+                : currentMotion;
+        final normalizedExpected =
+            (expectedMotion == null || expectedMotion.isEmpty)
+                ? null
+                : expectedMotion;
+        if (photo == null || normalizedCurrent != normalizedExpected) {
+          throw DuplicateMergeDriftException(
+            'Member motion path drifted for ${entry.key} in ${rewrite.albumId}',
+            reason: 'member_motion_path_drifted_before_commit',
+          );
+        }
+      }
+    }
+  }
+
+  /// R1：当幸存主件确认健康后，从指定合并租约中精准解除单条已复验回退路径的保护并落盘。
+  Future<bool> releaseDuplicateMergeFallbackPath({
+    required String mergeOpId,
+    required String fallbackPath,
+  }) async {
+    if (_disposed || _storageFrozen || _loadFailed) return false;
+    final lease = _pendingDuplicateMergeLeases[mergeOpId];
+    if (lease == null) return false;
+    final normTarget = normalizeDuplicatePathKey(fallbackPath);
+    if (normTarget.isEmpty) return false;
+
+    var changed = false;
+    final nextAssets = <String>[];
+    for (final p in lease.fallbackAssetPaths) {
+      if (normalizeDuplicatePathKey(p) == normTarget) {
+        changed = true;
+      } else {
+        nextAssets.add(p);
+      }
+    }
+    final nextMotions = <String, List<String>>{};
+    for (final entry in lease.fallbackMotionPathsBySha.entries) {
+      final filtered = <String>[];
+      for (final p in entry.value) {
+        if (normalizeDuplicatePathKey(p) == normTarget) {
+          changed = true;
+        } else {
+          filtered.add(p);
+        }
+      }
+      if (filtered.isNotEmpty) {
+        nextMotions[entry.key] = List<String>.unmodifiable(filtered);
+      }
+    }
+    if (!changed) return false;
+
+    _pendingDuplicateMergeLeases[mergeOpId] = lease.copyWith(
+      fallbackAssetPaths: List<String>.unmodifiable(nextAssets),
+      fallbackMotionPathsBySha:
+          Map<String, List<String>>.unmodifiable(nextMotions),
+    );
+    _scheduleWrite();
+    return true;
+  }
+
+  /// R1：在所有幸存主件确认健康后彻底释放指定重复合并租约（默认立即落盘，Phase 4 删完后可异步防抖落盘避免阻塞 UI）。
+  Future<void> releaseDuplicateMergeLease(
+    String mergeOpId, {
+    bool flushNow = true,
+  }) async {
+    if (_disposed || _storageFrozen || _loadFailed) return;
+    if (_pendingDuplicateMergeLeases.remove(mergeOpId) == null) return;
+    _scheduleWrite();
+    if (flushNow) {
+      await flushChanges();
+    }
+  }
+
+  /// R1/R2：当幸存主图或幸存主实况视频失效时，将图库中所有指向失效路径的公开照片自动修复为健康回退副本并落盘确认。
+  Future<bool> repairDuplicateMergeMediaPath({
+    required String mergeOpId,
+    required String brokenPath,
+    required String healthyReplacementPath,
+    required bool isMotion,
+    String? motionSha256,
+  }) async {
+    if (_disposed || _storageFrozen || _loadFailed) return false;
+    final brokenNorm = normalizeDuplicatePathKey(brokenPath);
+    final healthyTrim = healthyReplacementPath.trim();
+    final healthyNorm = normalizeDuplicatePathKey(healthyTrim);
+    if (brokenNorm.isEmpty || healthyNorm.isEmpty || brokenNorm == healthyNorm) {
+      return false;
+    }
+
+    var repairedAnyPhoto = false;
+    for (var i = 0; i < _albums.length; i++) {
+      final album = _albums[i];
+      var albumChanged = false;
+      final nextPhotos = <PhotoItem>[];
+      for (final photo in album.photos) {
+        if (!DuplicatePhotoMergeService.isPhotoPublicSafe(photo)) {
+          nextPhotos.add(photo);
+          continue;
+        }
+        if (!isMotion &&
+            photo.isLocalFile &&
+            normalizeDuplicatePathKey(photo.assetPath) == brokenNorm) {
+          albumChanged = true;
+          repairedAnyPhoto = true;
+          nextPhotos.add(photo.copyWith(assetPath: healthyTrim));
+        } else if (isMotion &&
+            photo.hasLocalMotionVideo &&
+            photo.motionVideoPath != null &&
+            normalizeDuplicatePathKey(photo.motionVideoPath!) == brokenNorm) {
+          albumChanged = true;
+          repairedAnyPhoto = true;
+          nextPhotos.add(photo.copyWith(motionVideoPath: healthyTrim));
+        } else {
+          nextPhotos.add(photo);
+        }
+      }
+      if (albumChanged) {
+        _albums[i] = album.copyWith(
+          photos: List<PhotoItem>.unmodifiable(nextPhotos),
+        );
+      }
+    }
+
+    var leaseUpdated = false;
+    final lease = _pendingDuplicateMergeLeases[mergeOpId];
+    if (lease != null) {
+      if (!isMotion) {
+        final nextFallbackAssets = lease.fallbackAssetPaths
+            .where((p) => normalizeDuplicatePathKey(p) != healthyNorm)
+            .toList(growable: false);
+        _pendingDuplicateMergeLeases[mergeOpId] = lease.copyWith(
+          canonicalAssetPath: healthyTrim,
+          fallbackAssetPaths: List<String>.unmodifiable(nextFallbackAssets),
+        );
+        leaseUpdated = true;
+      } else {
+        final nextCanonicalMotions = Map<String, String>.of(
+          lease.canonicalMotionBySha,
+        );
+        final nextFallbackMotions = <String, List<String>>{};
+        final cleanSha = motionSha256?.trim().toLowerCase() ?? '';
+        if (cleanSha.isNotEmpty) {
+          nextCanonicalMotions[cleanSha] = healthyTrim;
+        } else {
+          for (final entry in lease.canonicalMotionBySha.entries) {
+            if (normalizeDuplicatePathKey(entry.value) == brokenNorm) {
+              nextCanonicalMotions[entry.key] = healthyTrim;
+            }
+          }
+        }
+        for (final entry in lease.fallbackMotionPathsBySha.entries) {
+          final filtered = entry.value
+              .where((p) => normalizeDuplicatePathKey(p) != healthyNorm)
+              .toList(growable: false);
+          if (filtered.isNotEmpty) {
+            nextFallbackMotions[entry.key] = List<String>.unmodifiable(filtered);
+          }
+        }
+        _pendingDuplicateMergeLeases[mergeOpId] = lease.copyWith(
+          canonicalMotionBySha: Map<String, String>.unmodifiable(
+            nextCanonicalMotions,
+          ),
+          fallbackMotionPathsBySha: Map<String, List<String>>.unmodifiable(
+            nextFallbackMotions,
+          ),
+        );
+        leaseUpdated = true;
+      }
+    }
+
+    if (!repairedAnyPhoto && !leaseUpdated) return false;
+    _notifyLibraryDataChanged();
+    _scheduleWrite();
+    await flushChanges();
+    return true;
+  }
+
+  /// R5 按字段比较回滚幸存者：仅还原本次合并改写且未被同期并发编辑覆盖的媒体路径与实况元数据字段，
+  /// 严禁以旧整张 PhotoItem 覆盖并发写入的标题、实况、日期等任意字段。
+  static PhotoItem _rollbackDuplicateMergeSurvivorFields({
+    required PhotoItem current,
+    required PhotoItem before,
+    required PhotoItem after,
+  }) {
+    final nextAssetPath =
+        (before.assetPath != after.assetPath &&
+            current.assetPath == after.assetPath)
+        ? before.assetPath
+        : current.assetPath;
+    final nextMotionVideoPath =
+        (before.motionVideoPath != after.motionVideoPath &&
+            current.motionVideoPath == after.motionVideoPath)
+        ? before.motionVideoPath
+        : current.motionVideoPath;
+    final nextMediaType =
+        (before.mediaType != after.mediaType &&
+            current.mediaType == after.mediaType)
+        ? before.mediaType
+        : current.mediaType;
+    final nextMotionDurationMs =
+        (before.motionDurationMs != after.motionDurationMs &&
+            current.motionDurationMs == after.motionDurationMs)
+        ? before.motionDurationMs
+        : current.motionDurationMs;
+    final nextHasMotionAudio =
+        (before.hasMotionAudio != after.hasMotionAudio &&
+            current.hasMotionAudio == after.hasMotionAudio)
+        ? before.hasMotionAudio
+        : current.hasMotionAudio;
+    final nextMotionWidth =
+        (before.motionWidth != after.motionWidth &&
+            current.motionWidth == after.motionWidth)
+        ? before.motionWidth
+        : current.motionWidth;
+    final nextMotionHeight =
+        (before.motionHeight != after.motionHeight &&
+            current.motionHeight == after.motionHeight)
+        ? before.motionHeight
+        : current.motionHeight;
+    final nextMotionRotation =
+        (before.motionRotation != after.motionRotation &&
+            current.motionRotation == after.motionRotation)
+        ? before.motionRotation
+        : current.motionRotation;
+
+    return PhotoItem(
+      id: current.id,
+      assetPath: nextAssetPath,
+      timeLabel: current.timeLabel,
+      caption: current.caption,
+      aspectHint: current.aspectHint,
+      chapterIndex: current.chapterIndex,
+      chapterTag: current.chapterTag,
+      chapterNote: current.chapterNote,
+      location: current.location,
+      weatherTag: current.weatherTag,
+      ambientHex: current.ambientHex,
+      primaryAuraHex: current.primaryAuraHex,
+      secondaryAuraHex: current.secondaryAuraHex,
+      highlightAuraHex: current.highlightAuraHex,
+      exifTag: current.exifTag,
+      initialHearts: current.initialHearts,
+      presetWhispers: current.presetWhispers,
+      dateLabel: current.dateLabel,
+      createdAtMs: current.createdAtMs,
+      takenAtMs: current.takenAtMs,
+      takenTimeSource: current.takenTimeSource,
+      exifSummary: current.exifSummary,
+      isLightTone: current.isLightTone,
+      mediaType: nextMediaType,
+      motionVideoPath: nextMotionVideoPath,
+      motionDurationMs: nextMotionDurationMs,
+      hasMotionAudio: nextHasMotionAudio,
+      sha256: current.sha256,
+      dHash: current.dHash,
+      paletteVersion: current.paletteVersion,
+      motionWidth: nextMotionWidth,
+      motionHeight: nextMotionHeight,
+      motionRotation: nextMotionRotation,
+      fileSizeBytes: current.fileSizeBytes,
+      capturedAtEpochMs: current.capturedAtEpochMs,
+      pairedOriginPhotoId: current.pairedOriginPhotoId,
+      pairKind: current.pairKind,
+      autoTags: current.autoTags,
+      mutedAutoTags: current.mutedAutoTags,
+      faceCount: current.faceCount,
+      aiModelVersion: current.aiModelVersion,
+      latitude: current.latitude,
+      longitude: current.longitude,
+      resolvedCity: current.resolvedCity,
+      resolvedProvince: current.resolvedProvince,
+      focusX: current.focusX,
+      focusY: current.focusY,
+    );
+  }
+
   /// N-33 重复原图原子改写并落盘确认：
   /// 1. 持有 [MediaReferenceGuard.acquireConfirmed] 读锁，防止改写落盘窗口期与后台缓存淘汰并发撞车；
-  /// 2. 提交前逐册核对幸存者存在性、路径及同 SHA 成员集合未漂移，不一致立刻中止要求重算；
+  /// 2. 提交前核对 `expectedLibraryRevision`、受影响相册、幸存者、成员集合及全部成员静图/实况路径未漂移；
   /// 3. 保留各相册照片关系，静图收敛至主副本，实况视频按每册独立目标无损收敛或保留原绑定；
-  /// 4. 强制执行 `flushChanges()` 确认落盘成功；若失败则仅精准回滚受影响条目，绝不整表覆盖同期并发编辑。
+  /// 4. 同事务落盘 [DuplicateMergePendingLease] 持久保护回退路径，强制执行 `flushChanges()` 确认落盘；
+  ///    若失败则按字段比较回滚幸存者并还原租约，绝不整张覆盖同期并发编辑。
   Future<DuplicateLibraryCommitOutcome> applyDuplicatePhotoMergePlan(
     DuplicateAlbumRewritePlan plan,
   ) async {
@@ -7255,62 +7635,14 @@ class AlbumLibraryStore extends ChangeNotifier {
 
     final releaseReadLock = await MediaReferenceGuard.acquireConfirmed();
     try {
-      final targetSha = DuplicatePhotoMergeService.normalizeSha256(plan.sha256);
-
-      // R5 提交前强校验：核对每个受影响相册仍存在、幸存者仍在、成员集合未新增或缺失。
-      for (final rewrite in plan.albumRewrites) {
-        final idx = _albums.indexWhere((a) => a.albumId == rewrite.albumId);
-        if (idx < 0) {
-          throw DuplicateMergeDriftException(
-            'Target album missing before commit: ${rewrite.albumId}',
-            reason: 'album_missing_before_commit',
-          );
-        }
-        final album = _albums[idx];
-        PhotoItem? survivor;
-        for (final photo in album.photos) {
-          if (photo.id == rewrite.survivorPhotoId) {
-            survivor = photo;
-            break;
-          }
-        }
-        if (survivor == null) {
-          throw DuplicateMergeDriftException(
-            'Survivor photo ${rewrite.survivorPhotoId} missing in ${rewrite.albumId}',
-            reason: 'survivor_missing_before_commit',
-          );
-        }
-        if (rewrite.expectedSurvivorAssetPath != null &&
-            survivor.assetPath != rewrite.expectedSurvivorAssetPath) {
-          throw DuplicateMergeDriftException(
-            'Survivor asset path drifted for ${rewrite.survivorPhotoId}',
-            reason: 'survivor_path_drifted_before_commit',
-          );
-        }
-        if (rewrite.expectedMemberPhotoIds.isNotEmpty && targetSha != null) {
-          final expectedSet = rewrite.expectedMemberPhotoIds.toSet();
-          final liveSameShaIds = <String>{};
-          for (final photo in album.photos) {
-            if (!DuplicatePhotoMergeService.isPhotoPublicSafe(photo)) continue;
-            if (DuplicatePhotoMergeService.normalizeSha256(photo.sha256) ==
-                targetSha) {
-              liveSameShaIds.add(photo.id);
-            }
-          }
-          if (liveSameShaIds.length != expectedSet.length ||
-              !liveSameShaIds.containsAll(expectedSet)) {
-            throw DuplicateMergeDriftException(
-              'Same-SHA members drifted in ${rewrite.albumId}',
-              reason: 'album_members_drifted_before_commit',
-            );
-          }
-        }
-      }
+      verifyDuplicatePhotoMergePlanReady(plan);
 
       final previousVersion = _version;
+      final previousLease = _pendingDuplicateMergeLeases[plan.mergeOpId];
       final mutatedAlbumsBefore = <String, AlbumModel>{};
       final mutatedAlbumsAfter = <String, AlbumModel>{};
-      final originalSurvivorByAlbum = <String, PhotoItem>{};
+      final rewrittenSurvivorByAlbum =
+          <String, ({PhotoItem before, PhotoItem after})>{};
       final removedPhotosByAlbum = <String, List<PhotoItem>>{};
       final previousCleanupEntries =
           <String, ({String path, bool isLocal, int version})?>{};
@@ -7319,11 +7651,15 @@ class AlbumLibraryStore extends ChangeNotifier {
       var removedSameAlbumCount = 0;
       var mutatedAnyAlbum = false;
       final removedPhotos = <PhotoItem>[];
+      final affectedAlbumIds = <String>[];
+      final affectedPhotoIds = <String>[];
 
       for (final rewrite in plan.albumRewrites) {
         final idx = _albums.indexWhere((a) => a.albumId == rewrite.albumId);
         if (idx < 0) continue;
         final album = _albums[idx];
+        affectedAlbumIds.add(album.albumId);
+        affectedPhotoIds.add(rewrite.survivorPhotoId);
         final removedSet = rewrite.removedPhotoIds.toSet();
         final nextPhotos = <PhotoItem>[];
         final albumRemoved = <PhotoItem>[];
@@ -7346,34 +7682,36 @@ class AlbumLibraryStore extends ChangeNotifier {
             final needsMotionUpdate =
                 hasTargetMotion && photo.motionVideoPath != targetMotionPath;
             if (needsAssetUpdate || needsMotionUpdate) {
-              originalSurvivorByAlbum[album.albumId] = photo;
               convergedCount += 1;
               albumTouched = true;
-              nextPhotos.add(
-                photo.copyWith(
-                  assetPath: plan.canonicalAssetPath,
-                  motionVideoPath:
-                      hasTargetMotion ? targetMotionPath : photo.motionVideoPath,
-                  mediaType: hasTargetMotion
-                      ? (rewrite.targetMediaType ?? photo.mediaType)
-                      : photo.mediaType,
-                  motionDurationMs: hasTargetMotion
-                      ? (rewrite.targetMotionDurationMs ?? photo.motionDurationMs)
-                      : photo.motionDurationMs,
-                  hasMotionAudio: hasTargetMotion
-                      ? (rewrite.targetHasMotionAudio ?? photo.hasMotionAudio)
-                      : photo.hasMotionAudio,
-                  motionWidth: hasTargetMotion
-                      ? (rewrite.targetMotionWidth ?? photo.motionWidth)
-                      : photo.motionWidth,
-                  motionHeight: hasTargetMotion
-                      ? (rewrite.targetMotionHeight ?? photo.motionHeight)
-                      : photo.motionHeight,
-                  motionRotation: hasTargetMotion
-                      ? (rewrite.targetMotionRotation ?? photo.motionRotation)
-                      : photo.motionRotation,
-                ),
+              final updatedSurvivor = photo.copyWith(
+                assetPath: plan.canonicalAssetPath,
+                motionVideoPath:
+                    hasTargetMotion ? targetMotionPath : photo.motionVideoPath,
+                mediaType: hasTargetMotion
+                    ? (rewrite.targetMediaType ?? photo.mediaType)
+                    : photo.mediaType,
+                motionDurationMs: hasTargetMotion
+                    ? (rewrite.targetMotionDurationMs ?? photo.motionDurationMs)
+                    : photo.motionDurationMs,
+                hasMotionAudio: hasTargetMotion
+                    ? (rewrite.targetHasMotionAudio ?? photo.hasMotionAudio)
+                    : photo.hasMotionAudio,
+                motionWidth: hasTargetMotion
+                    ? (rewrite.targetMotionWidth ?? photo.motionWidth)
+                    : photo.motionWidth,
+                motionHeight: hasTargetMotion
+                    ? (rewrite.targetMotionHeight ?? photo.motionHeight)
+                    : photo.motionHeight,
+                motionRotation: hasTargetMotion
+                    ? (rewrite.targetMotionRotation ?? photo.motionRotation)
+                    : photo.motionRotation,
               );
+              rewrittenSurvivorByAlbum[album.albumId] = (
+                before: photo,
+                after: updatedSurvivor,
+              );
+              nextPhotos.add(updatedSurvivor);
             } else {
               nextPhotos.add(photo);
             }
@@ -7406,6 +7744,24 @@ class AlbumLibraryStore extends ChangeNotifier {
         return const DuplicateLibraryCommitOutcome(committed: true);
       }
 
+      final hasFallbackPaths =
+          plan.fallbackAssetPaths.isNotEmpty ||
+          plan.fallbackMotionPathsBySha.isNotEmpty;
+      if (hasFallbackPaths) {
+        _pendingDuplicateMergeLeases[plan.mergeOpId] =
+            DuplicateMergePendingLease(
+              mergeOpId: plan.mergeOpId,
+              sha256: plan.sha256.toLowerCase(),
+              canonicalAssetPath: plan.canonicalAssetPath,
+              canonicalMotionBySha: plan.canonicalMotionPathsBySha,
+              fallbackAssetPaths: plan.fallbackAssetPaths,
+              fallbackMotionPathsBySha: plan.fallbackMotionPathsBySha,
+              affectedAlbumIds: List<String>.unmodifiable(affectedAlbumIds),
+              affectedPhotoIds: List<String>.unmodifiable(affectedPhotoIds),
+              createdAtMs: DateTime.now().millisecondsSinceEpoch,
+            );
+      }
+
       _notifyLibraryDataChanged();
       _scheduleWrite();
       final targetVersion = _version;
@@ -7426,7 +7782,7 @@ class AlbumLibraryStore extends ChangeNotifier {
           );
         }
       } catch (_) {
-        // R5 精准回滚：仅还原本次修改过的相册/照片与清理项，绝不整表覆盖同期并发编辑。
+        // R5 精准按字段回滚：还原本次改写但保留同期并发修改的任意字段（含标题、新增实况等）。
         for (final entry in mutatedAlbumsBefore.entries) {
           final albumId = entry.key;
           final beforeAlbum = entry.value;
@@ -7437,14 +7793,17 @@ class AlbumLibraryStore extends ChangeNotifier {
           if (identical(currentAlbum, afterAlbum)) {
             _albums[currentIdx] = beforeAlbum;
           } else {
-            // 同期并发修改了同一相册：仅还原本次改写的幸存者与补回本次移除的照片，保留同期新增/编辑项。
-            final origSurvivor = originalSurvivorByAlbum[albumId];
+            final rewrittenPair = rewrittenSurvivorByAlbum[albumId];
             final removedForAlbum =
                 removedPhotosByAlbum[albumId] ?? const <PhotoItem>[];
             final mergedPhotos = <PhotoItem>[
               for (final p in currentAlbum.photos)
-                if (origSurvivor != null && p.id == origSurvivor.id)
-                  origSurvivor
+                if (rewrittenPair != null && p.id == rewrittenPair.before.id)
+                  _rollbackDuplicateMergeSurvivorFields(
+                    current: p,
+                    before: rewrittenPair.before,
+                    after: rewrittenPair.after,
+                  )
                 else
                   p,
             ];
@@ -7461,6 +7820,11 @@ class AlbumLibraryStore extends ChangeNotifier {
                   : currentAlbum.coverPhotoId,
             );
           }
+        }
+        if (previousLease == null) {
+          _pendingDuplicateMergeLeases.remove(plan.mergeOpId);
+        } else {
+          _pendingDuplicateMergeLeases[plan.mergeOpId] = previousLease;
         }
         for (final entry in previousCleanupEntries.entries) {
           final prev = entry.value;

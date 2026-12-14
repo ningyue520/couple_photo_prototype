@@ -8,7 +8,6 @@ import '../models/duplicate_storage_models.dart';
 import 'album_library_store.dart';
 import 'duplicate_photo_merge_guard.dart';
 import 'duplicate_photo_merge_verifier.dart';
-import 'media_import_service.dart';
 import 'memory_interaction_store.dart';
 import 'rituals_store.dart';
 import 'sync/couple_space_store.dart';
@@ -280,10 +279,10 @@ class DuplicatePhotoMergeService {
     capturedLibraryRevision: capturedLibraryRevision,
   );
 
-  /// 生成跨重启 100% 确定性的重复合并操作 ID（用于断电重跑幂等防护，杜绝重复计心）。
-  static String buildDeterministicMergeOpId(
+  /// 生成同一重复组的成员指纹键（不含幸存者，用于 R5 跨幸存者检测历史互动合并记录）。
+  static String buildDuplicateGroupKey(
     String sha256,
-    List<DuplicateScanRecord> items,
+    Iterable<DuplicateScanRecord> items,
   ) {
     final keys = items
         .map((e) => '${e.albumId}:${e.photoId}')
@@ -291,7 +290,69 @@ class DuplicatePhotoMergeService {
       ..sort();
     final fingerprint = _fnv1a64Hex('${sha256.toLowerCase()}|${keys.join(",")}');
     final prefix = sha256.length >= 12 ? sha256.substring(0, 12) : sha256;
-    return 'dupmerge_v1_${prefix}_$fingerprint';
+    return 'dupgroup_v1_${prefix}_$fingerprint';
+  }
+
+  /// 生成跨重启 100% 确定性的重复合并操作 ID（R5：必须包含本次各册幸存者，杜绝换幸存者误判幂等）。
+  static String buildDeterministicMergeOpId(
+    String sha256,
+    List<DuplicateScanRecord> items, {
+    Map<String, String>? survivorByAlbum,
+  }) {
+    final keys = List<String>.generate(
+      items.length,
+      (i) => '${items[i].albumId}:${items[i].photoId}',
+      growable: false,
+    );
+    if (keys.length > 1) keys.sort();
+    final resolvedSurvivors = survivorByAlbum ?? _inferDefaultSurvivors(items);
+    final survivorPairs = <String>[
+      for (final e in resolvedSurvivors.entries) '${e.key}=${e.value}',
+    ];
+    if (survivorPairs.length > 1) survivorPairs.sort();
+    final fingerprint = _fnv1a64Hex(
+      '${sha256.toLowerCase()}|${keys.join(",")}|${survivorPairs.join(",")}',
+    );
+    final prefix = sha256.length >= 12 ? sha256.substring(0, 12) : sha256;
+    return 'dupmerge_v2_${prefix}_$fingerprint';
+  }
+
+  static Map<String, String> _inferDefaultSurvivors(
+    List<DuplicateScanRecord> items,
+  ) {
+    final len = items.length;
+    if (len == 0) return const <String, String>{};
+    final canonicalId = items[0].photoId;
+    final bestByAlbum = <String, DuplicateScanRecord>{};
+    for (var i = 0; i < len; i++) {
+      final c = items[i];
+      final existing = bestByAlbum[c.albumId];
+      if (existing == null) {
+        bestByAlbum[c.albumId] = c;
+        continue;
+      }
+      if (existing.photoId == canonicalId) continue;
+      if (c.photoId == canonicalId) {
+        bestByAlbum[c.albumId] = c;
+        continue;
+      }
+      final cM = c.hasLocalMotionVideo ? 1 : 0;
+      final sM = existing.hasLocalMotionVideo ? 1 : 0;
+      if (cM != sM) {
+        if (cM > sM) bestByAlbum[c.albumId] = c;
+        continue;
+      }
+      if (c.createdAtMs != existing.createdAtMs) {
+        if (c.createdAtMs < existing.createdAtMs) bestByAlbum[c.albumId] = c;
+        continue;
+      }
+      if (c.photoId.compareTo(existing.photoId) < 0) {
+        bestByAlbum[c.albumId] = c;
+      }
+    }
+    return <String, String>{
+      for (final e in bestByAlbum.entries) e.key: e.value.photoId,
+    };
   }
 
   /// 基于本次确认的公开成员构建合并计划（限定于 [group.items] 成员，绝不盲扫全库引入暗室或漂移新成员）。
@@ -331,7 +392,7 @@ class DuplicatePhotoMergeService {
       }
     }
 
-    return _assemblePlansFromLiveMembers(
+    final assembled = _assemblePlansFromLiveMembers(
       group: group,
       liveByAlbum: liveByAlbum,
       expectedLibraryRevision: libraryStore.libraryRevision,
@@ -339,6 +400,19 @@ class DuplicatePhotoMergeService {
       verifiedMotions: const <String, VerifiedMediaFile>{},
       requireVerifiedHealthy: false,
     );
+    return (
+      interactionPlans: assembled.interactionPlans,
+      albumPlan: assembled.albumPlan,
+      removedToSurvivorPhotoId: assembled.removedToSurvivorPhotoId,
+      removedToAlbumId: assembled.removedToAlbumId,
+      canonicalProtectedPaths: assembled.canonicalProtectedPaths,
+    );
+  }
+
+  static bool _isMotionUnreadableOrUncertain(VerifiedMediaFile? mv) {
+    if (mv == null) return true;
+    if (mv.isHealthy && mv.sha256 != null) return false;
+    return mv.exists || mv.failureReason != 'file_missing_or_not_regular';
   }
 
   /// 异步流式核验并构建合并计划（R1 主图流式验真 + R2 实况视频独立摘要验真 + R3 公开路径 + R5 固定成员防漂移）。
@@ -351,6 +425,7 @@ class DuplicatePhotoMergeService {
       String? skipReason,
       List<DuplicateInteractionMergePlan> interactionPlans,
       DuplicateAlbumRewritePlan? albumPlan,
+      Map<String, String> survivorByAlbum,
       Map<String, String> removedToSurvivorPhotoId,
       Map<String, String> removedToAlbumId,
       Set<String> canonicalProtectedPaths,
@@ -364,7 +439,7 @@ class DuplicatePhotoMergeService {
     required DuplicatePhotoGroup group,
     required AlbumLibraryStore libraryStore,
     required LocalMediaFileVerifier fileVerifier,
-    required bool alreadyAppliedInteractions,
+    required bool hasPriorGroupInteractionRecord,
   }) async {
     final targetSha = group.sha256.toLowerCase();
     final expectedByAlbum = <String, Set<String>>{};
@@ -445,6 +520,7 @@ class DuplicatePhotoMergeService {
         skipReason: 'unexpected_new_same_sha_member_detected',
         interactionPlans: const <DuplicateInteractionMergePlan>[],
         albumPlan: null,
+        survivorByAlbum: const <String, String>{},
         removedToSurvivorPhotoId: const <String, String>{},
         removedToAlbumId: const <String, String>{},
         canonicalProtectedPaths: const <String>{},
@@ -455,7 +531,8 @@ class DuplicatePhotoMergeService {
       );
     }
 
-    if (missingExpectedMember && !(alreadyAppliedInteractions && isAlreadyConverged)) {
+    if (missingExpectedMember &&
+        !(hasPriorGroupInteractionRecord && isAlreadyConverged)) {
       return (
         abortedDueToDrift: true,
         driftReason: canonicalStillPresent
@@ -468,6 +545,7 @@ class DuplicatePhotoMergeService {
             : 'expected_canonical_survivor_missing',
         interactionPlans: const <DuplicateInteractionMergePlan>[],
         albumPlan: null,
+        survivorByAlbum: const <String, String>{},
         removedToSurvivorPhotoId: const <String, String>{},
         removedToAlbumId: const <String, String>{},
         canonicalProtectedPaths: const <String>{},
@@ -522,6 +600,7 @@ class DuplicatePhotoMergeService {
         skipReason: 'no_healthy_canonical_asset',
         interactionPlans: const <DuplicateInteractionMergePlan>[],
         albumPlan: null,
+        survivorByAlbum: const <String, String>{},
         removedToSurvivorPhotoId: const <String, String>{},
         removedToAlbumId: const <String, String>{},
         canonicalProtectedPaths: const <String>{},
@@ -532,10 +611,11 @@ class DuplicatePhotoMergeService {
       );
     }
 
-    // R2：检查同册内是否存在两段不同内容（不同视频 SHA）的健康实况视频；无法无损表达时整组拒绝合并。
+    // R2：检查同册内是否存在两段不同内容的健康实况视频，或存在暂不可读/状态不明的本地实况视频；无法无损表达时整组拒绝合并。
     for (final photos in liveByAlbum.values) {
       if (photos.length <= 1) continue;
       final healthyVideoShasInAlbum = <String>{};
+      var hasUnreadableLocalMotion = false;
       for (final photo in photos) {
         if (!photo.hasLocalMotionVideo || photo.motionVideoPath == null) {
           continue;
@@ -544,17 +624,22 @@ class DuplicatePhotoMergeService {
             verifiedMotions[normalizeDuplicatePathKey(photo.motionVideoPath!)];
         if (mv != null && mv.isHealthy && mv.sha256 != null) {
           healthyVideoShasInAlbum.add(mv.sha256!);
+        } else if (_isMotionUnreadableOrUncertain(mv)) {
+          hasUnreadableLocalMotion = true;
         }
       }
-      if (healthyVideoShasInAlbum.length > 1) {
+      if (healthyVideoShasInAlbum.length > 1 || hasUnreadableLocalMotion) {
         return (
           abortedDueToDrift: false,
           driftReason: null,
           skippedInvalidCanonical: false,
           skippedMotionConflict: true,
-          skipReason: 'distinct_motion_videos_in_same_album',
+          skipReason: healthyVideoShasInAlbum.length > 1
+              ? 'distinct_motion_videos_in_same_album'
+              : 'unreadable_motion_video_in_same_album',
           interactionPlans: const <DuplicateInteractionMergePlan>[],
           albumPlan: null,
+          survivorByAlbum: const <String, String>{},
           removedToSurvivorPhotoId: const <String, String>{},
           removedToAlbumId: const <String, String>{},
           canonicalProtectedPaths: const <String>{},
@@ -590,6 +675,7 @@ class DuplicatePhotoMergeService {
       skipReason: null,
       interactionPlans: assembled.interactionPlans,
       albumPlan: assembled.albumPlan,
+      survivorByAlbum: assembled.survivorByAlbum,
       removedToSurvivorPhotoId: assembled.removedToSurvivorPhotoId,
       removedToAlbumId: assembled.removedToAlbumId,
       canonicalProtectedPaths: assembled.canonicalProtectedPaths,
@@ -603,6 +689,7 @@ class DuplicatePhotoMergeService {
   static ({
     List<DuplicateInteractionMergePlan> interactionPlans,
     DuplicateAlbumRewritePlan albumPlan,
+    Map<String, String> survivorByAlbum,
     Map<String, String> removedToSurvivorPhotoId,
     Map<String, String> removedToAlbumId,
     Set<String> canonicalProtectedPaths,
@@ -683,26 +770,33 @@ class DuplicatePhotoMergeService {
     final singleVideoPhoto =
         hasSingleDistinctVideo ? canonicalPhotoByVideoSha.values.first : null;
 
+    final canonicalMotionPathsBySha = <String, String>{
+      for (final entry in canonicalPhotoByVideoSha.entries)
+        if (entry.value.motionVideoPath != null &&
+            entry.value.motionVideoPath!.trim().isNotEmpty)
+          entry.key: entry.value.motionVideoPath!.trim(),
+    };
     final canonicalProtected = <String>{
       canonicalAssetPath,
-      for (final p in canonicalPhotoByVideoSha.values)
-        if (p.motionVideoPath != null && p.motionVideoPath!.trim().isNotEmpty)
-          p.motionVideoPath!.trim(),
+      ...canonicalMotionPathsBySha.values,
     };
     final canonicalMotionKeys = <String>{
-      for (final p in canonicalPhotoByVideoSha.values)
-        if (p.motionVideoPath != null && p.motionVideoPath!.trim().isNotEmpty)
-          normalizeDuplicatePathKey(p.motionVideoPath!),
+      for (final path in canonicalMotionPathsBySha.values)
+        normalizeDuplicatePathKey(path),
     };
 
     final albumRewrites = <DuplicatePerAlbumRewrite>[];
     final survivorPhotoIds = <String>[];
+    final survivorByAlbum = <String, String>{};
     final perSurvivorAbsorbed = <String, List<String>>{};
     final perSurvivorExtraWhispers = <String, List<WhisperNote>>{};
     final removedToSurvivor = <String, String>{};
     final removedToAlbum = <String, String>{};
     final candidateRedundantPaths = <String>{};
     final candidateExpectedDigests = <String, String>{};
+    final candidateMotionPathKeys = <String>{};
+    final fallbackAssetPaths = <String>[];
+    final fallbackMotionPathsBySha = <String, List<String>>{};
 
     final sortedAlbumIds = liveByAlbum.keys.toList(growable: false)..sort();
     for (final albumId in sortedAlbumIds) {
@@ -738,28 +832,51 @@ class DuplicatePhotoMergeService {
       }
 
       // 决定本册幸存者的目标实况视频（R2）：
+      // - 若本册内有暂不可读/状态不明的本地实况视频，缺证据一律保留原绑定，绝不用唯一可读视频覆盖；
       // - 若本册内有健康视频（同册唯一摘要），采用该摘要对应的健康主视频；
-      // - 若本册幸存者原本标记了实况但文件已缺失，且全组恰好只有 1 种健康视频，则自动修复指向该健康视频；
-      // - 若本册本来就是纯静图（无实况）且全组跨册存在不同视频，保持本册纯静图不动，绝不误覆盖！
-      PhotoItem? targetMotionSource;
-      for (final p in photos) {
-        final mv = healthyMotionOf(p);
-        if (mv != null && mv.sha256 != null) {
-          targetMotionSource = canonicalPhotoByVideoSha[mv.sha256!];
-          break;
+      // - 若本册幸存者无本地视频或已确认缺失且全组恰好只有 1 种健康视频，才收敛指向该健康视频。
+      var albumHasUnreadableMotion = false;
+      if (requireVerifiedHealthy) {
+        for (final p in photos) {
+          if (p.hasLocalMotionVideo && p.motionVideoPath != null) {
+            final mv =
+                verifiedMotions[normalizeDuplicatePathKey(p.motionVideoPath!)];
+            if (_isMotionUnreadableOrUncertain(mv)) {
+              albumHasUnreadableMotion = true;
+              break;
+            }
+          }
         }
       }
-      if (targetMotionSource == null && singleVideoPhoto != null) {
-        targetMotionSource = singleVideoPhoto;
+      PhotoItem? targetMotionSource;
+      if (!albumHasUnreadableMotion) {
+        for (final p in photos) {
+          final mv = healthyMotionOf(p);
+          if (mv != null && mv.sha256 != null) {
+            targetMotionSource = canonicalPhotoByVideoSha[mv.sha256!];
+            break;
+          }
+        }
+        if (targetMotionSource == null && singleVideoPhoto != null) {
+          targetMotionSource = singleVideoPhoto;
+        }
       }
 
       survivorPhotoIds.add(survivor.id);
+      survivorByAlbum[albumId] = survivor.id;
       final removedIds = <String>[];
       final extraWhispers = <WhisperNote>[];
+      final expectedAssetPathByPhotoId = <String, String>{};
+      final expectedMotionPathByPhotoId = <String, String?>{};
 
       for (final photo in photos) {
-        // R1：只有磁盘校验健康且摘要严格等于 targetSha（或已确认缺失的无害路径）的冗余主图才允许进入删除候选集；
-        // 若同名替换为其他不同内容的文件，绝不加入 candidateRedundantPaths！
+        expectedAssetPathByPhotoId[photo.id] = photo.assetPath;
+        final trimmedMotion = photo.motionVideoPath?.trim();
+        expectedMotionPathByPhotoId[photo.id] =
+            (trimmedMotion == null || trimmedMotion.isEmpty)
+                ? null
+                : trimmedMotion;
+
         if (photo.isLocalFile) {
           final assetKey = normalizeDuplicatePathKey(photo.assetPath);
           if (assetKey != canonicalAssetKey) {
@@ -768,11 +885,12 @@ class DuplicatePhotoMergeService {
                 (v != null && v.isHealthy && v.sha256 == targetSha)) {
               candidateRedundantPaths.add(photo.assetPath);
               candidateExpectedDigests[assetKey] = targetSha;
+              if (!fallbackAssetPaths.contains(photo.assetPath)) {
+                fallbackAssetPaths.add(photo.assetPath);
+              }
             }
           }
         }
-        // R2：只有经流式核验与某条幸存主视频 SHA 完全一致的冗余伴生视频，才允许进入删除候选集；
-        // 异内容视频绝不进入删除候选集！
         if (photo.hasLocalMotionVideo && photo.motionVideoPath != null) {
           final mPath = photo.motionVideoPath!.trim();
           final mKey = normalizeDuplicatePathKey(mPath);
@@ -784,6 +902,12 @@ class DuplicatePhotoMergeService {
                 canonicalPhotoByVideoSha.containsKey(mv.sha256!)) {
               candidateRedundantPaths.add(mPath);
               candidateExpectedDigests[mKey] = mv.sha256!;
+              candidateMotionPathKeys.add(mKey);
+              final list = fallbackMotionPathsBySha.putIfAbsent(
+                mv.sha256!,
+                () => <String>[],
+              );
+              if (!list.contains(mPath)) list.add(mPath);
             }
           }
         }
@@ -807,6 +931,12 @@ class DuplicatePhotoMergeService {
           expectedSurvivorAssetPath: survivor.assetPath,
           expectedMemberPhotoIds: List<String>.unmodifiable(
             photos.map((p) => p.id),
+          ),
+          expectedAssetPathByPhotoId: Map<String, String>.unmodifiable(
+            expectedAssetPathByPhotoId,
+          ),
+          expectedMotionPathByPhotoId: Map<String, String?>.unmodifiable(
+            expectedMotionPathByPhotoId,
           ),
           targetMotionVideoPath: targetMotionSource?.motionVideoPath,
           targetMediaType: targetMotionSource?.mediaType,
@@ -844,8 +974,13 @@ class DuplicatePhotoMergeService {
         }(),
     ];
 
+    final effectiveMergeOpId = buildDeterministicMergeOpId(
+      group.sha256,
+      group.items,
+      survivorByAlbum: survivorByAlbum,
+    );
     final albumPlan = DuplicateAlbumRewritePlan(
-      mergeOpId: group.deterministicMergeOpId,
+      mergeOpId: effectiveMergeOpId,
       sha256: group.sha256,
       canonicalAssetPath: canonicalAssetPath,
       canonicalMotionVideoPath: singleVideoPhoto?.motionVideoPath,
@@ -862,8 +997,20 @@ class DuplicatePhotoMergeService {
                   normalizeDuplicatePathKey(singleVideoPhoto!.motionVideoPath!)]
               ?.sha256
           : null,
+      canonicalMotionPathsBySha: Map<String, String>.unmodifiable(
+        canonicalMotionPathsBySha,
+      ),
       candidateExpectedDigests: Map<String, String>.unmodifiable(
         candidateExpectedDigests,
+      ),
+      candidateMotionPathKeys: Set<String>.unmodifiable(
+        candidateMotionPathKeys,
+      ),
+      fallbackAssetPaths: List<String>.unmodifiable(fallbackAssetPaths),
+      fallbackMotionPathsBySha: Map<String, List<String>>.unmodifiable(
+        fallbackMotionPathsBySha.map(
+          (k, v) => MapEntry(k, List<String>.unmodifiable(v)),
+        ),
       ),
       albumRewrites: List<DuplicatePerAlbumRewrite>.unmodifiable(albumRewrites),
       candidateRedundantPaths: Set<String>.unmodifiable(
@@ -876,6 +1023,7 @@ class DuplicatePhotoMergeService {
         interactionPlans,
       ),
       albumPlan: albumPlan,
+      survivorByAlbum: Map<String, String>.unmodifiable(survivorByAlbum),
       removedToSurvivorPhotoId: Map<String, String>.unmodifiable(
         removedToSurvivor,
       ),
@@ -883,6 +1031,15 @@ class DuplicatePhotoMergeService {
       canonicalProtectedPaths: Set<String>.unmodifiable(canonicalProtected),
     );
   }
+
+  /// R1/R2 启动恢复：在孤儿清理之前优先核验所有持久化未确认租约，若幸存主图或主实况失效则自动修复图库回退到健康副本并落盘。
+  Future<int> recoverPendingLeases({
+    required AlbumLibraryStore libraryStore,
+    LocalMediaFileVerifier? fileVerifier,
+  }) => recoverPendingDuplicateMergeLeasesImpl(
+    libraryStore: libraryStore,
+    fileVerifier: fileVerifier,
+  );
 
   /// 执行单组重复原图的四阶段原子无损合并。
   ///
@@ -902,6 +1059,7 @@ class DuplicatePhotoMergeService {
     CoupleSpaceStore? coupleSpaceStore,
     DuplicateMediaReferenceGuard? referenceGuard,
     LocalMediaFileDeleter? fileDeleter,
+    LocalMediaFileDetailedDeleter? detailedFileDeleter,
     LocalMediaFileVerifier? fileVerifier,
     bool enablePhysicalDeletion = true,
   }) async {
@@ -910,15 +1068,22 @@ class DuplicatePhotoMergeService {
     }
 
     final verifier = fileVerifier ?? defaultLocalMediaFileVerifier;
-    final alreadyAppliedInteractions = interactionStore
-        .hasAppliedDuplicateMergeOp(group.deterministicMergeOpId);
+    final groupKey = buildDuplicateGroupKey(group.sha256, group.items);
+    final priorGroupRecords = interactionStore.duplicateMergeRecordsForGroupKey(
+      groupKey,
+    );
+    final hasPriorGroupRecord =
+        priorGroupRecords.isNotEmpty ||
+        interactionStore.hasAppliedDuplicateMergeOp(
+          group.deterministicMergeOpId,
+        );
 
     // Phase 0: 固定成员漂移校验 + 流式核验主图与实况视频健康度 + 改写前采集星标/换机保护。
     final verified = await _buildVerifiedMergePlan(
       group: group,
       libraryStore: libraryStore,
       fileVerifier: verifier,
-      alreadyAppliedInteractions: alreadyAppliedInteractions,
+      hasPriorGroupInteractionRecord: hasPriorGroupRecord,
     );
 
     if (verified.abortedDueToDrift) {
@@ -995,6 +1160,82 @@ class DuplicatePhotoMergeService {
       );
     }
 
+    // R5：重试前先对账持久化的幸存者、源目标映射与互动版本；不一致立即中止，绝不跳过互动导致丢心！
+    var alreadyAppliedInteractions = false;
+    if (priorGroupRecords.isNotEmpty) {
+      DuplicateMergeInteractionRecord? matched;
+      for (final rec in priorGroupRecords) {
+        if (rec.mergeOpId == albumPlan.mergeOpId &&
+            mapEquals(rec.survivorByAlbum, verified.survivorByAlbum) &&
+            mapEquals(rec.sourceToTarget, verified.removedToSurvivorPhotoId)) {
+          matched = rec;
+          break;
+        }
+      }
+      if (matched == null) {
+        return DuplicateMergeResult(
+          mergedGroupCount: 0,
+          skippedAlreadyMergedCount: 0,
+          convergedCrossAlbumPhotoCount: 0,
+          removedSameAlbumPhotoCount: 0,
+          deletedPhysicalFileCount: 0,
+          protectedSkippedFileCount: 0,
+          failedPhysicalDeleteCount: 0,
+          reclaimedBytes: 0,
+          estimatedReclaimableBytes: group.estimatedReclaimableBytes,
+          abortedDriftCount: 1,
+          deletionExecuted: false,
+          protectionReasons: <String, String>{
+            group.sha256: 'interaction_merge_survivor_mismatch',
+          },
+        );
+      }
+      if (interactionStore.interactionMutationEpoch !=
+          matched.appliedInteractionRevision) {
+        return DuplicateMergeResult(
+          mergedGroupCount: 0,
+          skippedAlreadyMergedCount: 0,
+          convergedCrossAlbumPhotoCount: 0,
+          removedSameAlbumPhotoCount: 0,
+          deletedPhysicalFileCount: 0,
+          protectedSkippedFileCount: 0,
+          failedPhysicalDeleteCount: 0,
+          reclaimedBytes: 0,
+          estimatedReclaimableBytes: group.estimatedReclaimableBytes,
+          abortedDriftCount: 1,
+          deletionExecuted: false,
+          protectionReasons: <String, String>{
+            group.sha256: 'interaction_revision_drifted_after_partial_merge',
+          },
+        );
+      }
+      alreadyAppliedInteractions = true;
+    } else if (interactionStore.hasAppliedDuplicateMergeOp(
+      albumPlan.mergeOpId,
+    )) {
+      alreadyAppliedInteractions = true;
+    }
+
+    // R5：改写互动与百事志前先预检图库版本、成员及全部静图/实况路径，防止漂移前已提前改写互动。
+    try {
+      libraryStore.verifyDuplicatePhotoMergePlanReady(albumPlan);
+    } on DuplicateMergeDriftException catch (e) {
+      return DuplicateMergeResult(
+        mergedGroupCount: 0,
+        skippedAlreadyMergedCount: 0,
+        convergedCrossAlbumPhotoCount: 0,
+        removedSameAlbumPhotoCount: 0,
+        deletedPhysicalFileCount: 0,
+        protectedSkippedFileCount: 0,
+        failedPhysicalDeleteCount: 0,
+        reclaimedBytes: 0,
+        estimatedReclaimableBytes: group.estimatedReclaimableBytes,
+        abortedDriftCount: 1,
+        deletionExecuted: false,
+        protectionReasons: <String, String>{group.sha256: e.reason},
+      );
+    }
+
     // R5：改写前先收集星标常驻与换机保护路径（改写后再查引用无法恢复改写前的星标归属）。
     final preRewriteProtectedPaths = referenceGuard != null
         ? referenceGuard.collectPreRewriteProtectedPaths(
@@ -1005,11 +1246,14 @@ class DuplicatePhotoMergeService {
     final preCommitCanonicalAsset = verified
         .verifiedAssets[normalizeDuplicatePathKey(albumPlan.canonicalAssetPath)];
 
-    // Phase 1: 互动无损合并并强一致落盘确认（断电重试幂等，0 重复计心）。
+    // Phase 1: 互动无损合并并强一致落盘确认（持久记录幸存者、源目标映射与互动版本）。
     if (!alreadyAppliedInteractions) {
       await interactionStore.applyDuplicatePhotoInteractionMerge(
-        mergeOpId: group.deterministicMergeOpId,
+        mergeOpId: albumPlan.mergeOpId,
         plans: verified.interactionPlans,
+        groupKey: groupKey,
+        survivorByAlbum: verified.survivorByAlbum,
+        sourceToTarget: verified.removedToSurvivorPhotoId,
       );
     }
 
@@ -1023,7 +1267,7 @@ class DuplicatePhotoMergeService {
       );
     }
 
-    // Phase 3: 图库快照原子改写并落盘确认（提交前对照成员、幸存者与版本）。
+    // Phase 3: 图库快照原子改写并落盘确认（同事务持久化 DuplicateMergePendingLease 保护回退路径）。
     final DuplicateLibraryCommitOutcome commitOutcome;
     try {
       commitOutcome = await commitLibraryRewrite(albumPlan);
@@ -1045,114 +1289,23 @@ class DuplicatePhotoMergeService {
     }
     if (!commitOutcome.committed) {
       throw StateError(
-        'Library snapshot did not commit for mergeOpId=${group.deterministicMergeOpId}',
+        'Library snapshot did not commit for mergeOpId=${albumPlan.mergeOpId}',
       );
     }
 
-    // Phase 4: 强制统一授权 + 删前二次核验幸存者与候选摘要 + 逐文件实测字节累加。
-    var deletedFiles = 0;
-    var protectedSkipped = 0;
-    var failedDeletes = 0;
-    var actuallyReclaimedBytes = 0;
-    var deletionExecuted = false;
-    final protectionReasons = <String, String>{};
-
-    if (enablePhysicalDeletion &&
-        albumPlan.candidateRedundantPaths.isNotEmpty) {
-      if (referenceGuard == null || !referenceGuard.hasUnifiedAuthorizer) {
-        // R5 硬要求：缺失统一授权一律拒绝物理删除，绝不回退默认放行。
-        protectedSkipped = albumPlan.candidateRedundantPaths.length;
-        for (final path in albumPlan.candidateRedundantPaths) {
-          protectionReasons[path] = 'missing_unified_authorizer';
-        }
-      } else {
-        deletionExecuted = true;
-        final protectedSnapshot =
-            await referenceGuard.collectAllProtectedMediaPaths();
-        final deleteFn =
-            fileDeleter ?? MediaImportService.instance.deleteLocalFile;
-        final targetSha = group.sha256.toLowerCase();
-
-        for (final path in albumPlan.candidateRedundantPaths) {
-          // R1 删前硬复查：每次删除前确认幸存主副本在磁盘上依然健康、可读且长度与摘要完全一致。
-          final liveCanonical = await verifier(albumPlan.canonicalAssetPath);
-          final canonicalStillValid =
-              liveCanonical.isHealthy &&
-              liveCanonical.sha256 == targetSha &&
-              (preCommitCanonicalAsset == null ||
-                  liveCanonical.byteLength == preCommitCanonicalAsset.byteLength);
-          if (!canonicalStillValid) {
-            protectedSkipped += 1;
-            protectionReasons[path] = 'canonical_survivor_unhealthy_before_delete';
-            continue;
-          }
-
-          // R1/R2 删前复查候选文件自身：确认未被同名替换为异内容文件，并获取精确单文件实测字节。
-          final pathKey = normalizeDuplicatePathKey(path);
-          final expectedDigest = albumPlan.candidateExpectedDigests[pathKey];
-          final liveCandidate = await verifier(path);
-          if (!liveCandidate.exists) {
-            // 已被前序重试删除或不存在：不计入失败，也不虚报释放字节。
-            protectedSkipped += 1;
-            protectionReasons[path] = 'candidate_already_absent';
-            continue;
-          }
-          if (expectedDigest != null &&
-              (!liveCandidate.isHealthy ||
-                  liveCandidate.sha256 != expectedDigest)) {
-            protectedSkipped += 1;
-            protectionReasons[path] = 'candidate_digest_mismatch';
-            continue;
-          }
-
-          // 若删除的是冗余实况视频，同步二次确认其对应的幸存主视频仍健康可读。
-          if (expectedDigest != null &&
-              expectedDigest != targetSha &&
-              albumPlan.canonicalMotionVideoPath != null &&
-              albumPlan.canonicalMotionVideoPath!.isNotEmpty) {
-            final liveMotion = await verifier(albumPlan.canonicalMotionVideoPath!);
-            if (!liveMotion.isHealthy || liveMotion.sha256 != expectedDigest) {
-              protectedSkipped += 1;
-              protectionReasons[path] =
-                  'canonical_motion_unhealthy_before_delete';
-              continue;
-            }
-          }
-
-          final decision = await referenceGuard.evaluateCandidateDeletion(
-            candidatePath: path,
-            canonicalProtectedPaths: verified.canonicalProtectedPaths,
-            precomputedProtectedPaths: protectedSnapshot,
-            preRewriteProtectedPaths: preRewriteProtectedPaths,
-          );
-          if (!decision.canDelete) {
-            protectedSkipped += 1;
-            protectionReasons[path] = decision.reason;
-            continue;
-          }
-
-          bool deleted = false;
-          try {
-            deleted = await deleteFn(path);
-          } catch (_) {
-            deleted = false;
-          }
-          if (deleted) {
-            deletedFiles += 1;
-            // R7：逐文件累计本次真实成功删除的实测字节数。
-            actuallyReclaimedBytes += liveCandidate.byteLength;
-          } else {
-            failedDeletes += 1;
-          }
-        }
-      }
-    } else if (!enablePhysicalDeletion &&
-        albumPlan.candidateRedundantPaths.isNotEmpty) {
-      protectedSkipped = albumPlan.candidateRedundantPaths.length;
-      for (final path in albumPlan.candidateRedundantPaths) {
-        protectionReasons[path] = 'physical_deletion_deferred_pending_guard';
-      }
-    }
+    // Phase 4: 共用锁内删前复验 + 幸存失效自动修复图库 + 逐视频摘要复验 + 真实释放字节累加。
+    final phase4 = await executeVerifiedDuplicatePhysicalDeletion(
+      albumPlan: albumPlan,
+      libraryStore: libraryStore,
+      canonicalProtectedPaths: verified.canonicalProtectedPaths,
+      preRewriteProtectedPaths: preRewriteProtectedPaths,
+      preCommitCanonicalAsset: preCommitCanonicalAsset,
+      verifier: verifier,
+      enablePhysicalDeletion: enablePhysicalDeletion,
+      referenceGuard: referenceGuard,
+      fileDeleter: fileDeleter,
+      detailedFileDeleter: detailedFileDeleter,
+    );
 
     return DuplicateMergeResult(
       mergedGroupCount: 1,
@@ -1164,13 +1317,15 @@ class DuplicatePhotoMergeService {
               : 0,
       convergedCrossAlbumPhotoCount: commitOutcome.convergedPhotoCount,
       removedSameAlbumPhotoCount: commitOutcome.removedSameAlbumCount,
-      deletedPhysicalFileCount: deletedFiles,
-      protectedSkippedFileCount: protectedSkipped,
-      failedPhysicalDeleteCount: failedDeletes,
-      reclaimedBytes: actuallyReclaimedBytes,
+      deletedPhysicalFileCount: phase4.deletedFiles,
+      protectedSkippedFileCount: phase4.protectedSkipped,
+      failedPhysicalDeleteCount: phase4.failedDeletes,
+      reclaimedBytes: phase4.actuallyReclaimedBytes,
       estimatedReclaimableBytes: group.estimatedReclaimableBytes,
-      deletionExecuted: deletionExecuted,
-      protectionReasons: Map<String, String>.unmodifiable(protectionReasons),
+      deletionExecuted: phase4.deletionExecuted,
+      protectionReasons: Map<String, String>.unmodifiable(
+        phase4.protectionReasons,
+      ),
     );
   }
 
@@ -1184,6 +1339,7 @@ class DuplicatePhotoMergeService {
     CoupleSpaceStore? coupleSpaceStore,
     DuplicateMediaReferenceGuard? referenceGuard,
     LocalMediaFileDeleter? fileDeleter,
+    LocalMediaFileDetailedDeleter? detailedFileDeleter,
     LocalMediaFileVerifier? fileVerifier,
     bool enablePhysicalDeletion = true,
     void Function(int completed, int total)? onProgress,
@@ -1217,6 +1373,7 @@ class DuplicatePhotoMergeService {
         coupleSpaceStore: coupleSpaceStore,
         referenceGuard: referenceGuard,
         fileDeleter: fileDeleter,
+        detailedFileDeleter: detailedFileDeleter,
         fileVerifier: fileVerifier,
         enablePhysicalDeletion: enablePhysicalDeletion,
       );

@@ -7,6 +7,7 @@ import 'package:flutter/services.dart';
 
 import '../models/album_model.dart';
 import '../models/couple_space_model.dart';
+import '../models/duplicate_storage_models.dart';
 import '../models/text_highlight_span.dart';
 import '../models/voice_note_model.dart';
 import '../utils/background_json_codec.dart';
@@ -68,6 +69,10 @@ class MemoryInteractionStore extends ChangeNotifier {
   int _whisperSeq = 0;
   final List<String> _appliedVaultTransferOpIds = <String>[];
   final List<String> _appliedDuplicateMergeOpIds = <String>[];
+  final Map<String, DuplicateMergeInteractionRecord>
+      _appliedDuplicateMergeRecords =
+      <String, DuplicateMergeInteractionRecord>{};
+  int _interactionMutationEpoch = 0;
   final Map<String, ValueNotifier<int>> _heartNotifiers =
       <String, ValueNotifier<int>>{};
   final Map<String, ValueNotifier<int>> _photoInteractionNotifiers =
@@ -101,6 +106,9 @@ class MemoryInteractionStore extends ChangeNotifier {
       _persistedVersion < _version;
   int get revision => _revision;
   int get interactionRevision => _revision;
+
+  /// 跨重启持久单调递增的互动变更版本号（用于 R5 重复合并重试前精确对账）。
+  int get interactionMutationEpoch => _interactionMutationEpoch;
   String? get lastPersistenceError => lastPersistenceErrorNotifier.value;
 
   bool hasAppliedVaultTransferOp(String opId) {
@@ -132,7 +140,26 @@ class MemoryInteractionStore extends ChangeNotifier {
   bool hasAppliedDuplicateMergeOp(String mergeOpId) {
     final trimmed = mergeOpId.trim();
     if (trimmed.isEmpty) return false;
-    return _appliedDuplicateMergeOpIds.contains(trimmed);
+    return _appliedDuplicateMergeOpIds.contains(trimmed) ||
+        _appliedDuplicateMergeRecords.containsKey(trimmed);
+  }
+
+  /// 查询指定 [mergeOpId] 已落盘的互动合并审计记录（含幸存者、源目标映射与互动版本）。
+  DuplicateMergeInteractionRecord? duplicateMergeRecordForOp(String mergeOpId) {
+    final trimmed = mergeOpId.trim();
+    if (trimmed.isEmpty) return null;
+    return _appliedDuplicateMergeRecords[trimmed];
+  }
+
+  /// 查询同一重复组 [groupKey] 下的全部历史互动合并审计记录（用于检测重试换幸存者等不一致情形）。
+  List<DuplicateMergeInteractionRecord> duplicateMergeRecordsForGroupKey(
+    String groupKey,
+  ) {
+    final trimmed = groupKey.trim();
+    if (trimmed.isEmpty) return const <DuplicateMergeInteractionRecord>[];
+    return _appliedDuplicateMergeRecords.values
+        .where((rec) => rec.groupKey == trimmed)
+        .toList(growable: false);
   }
 
   void _recordAppliedDuplicateMergeOpId(String mergeOpId) {
@@ -141,7 +168,8 @@ class MemoryInteractionStore extends ChangeNotifier {
     _appliedDuplicateMergeOpIds.remove(trimmed);
     _appliedDuplicateMergeOpIds.add(trimmed);
     while (_appliedDuplicateMergeOpIds.length > _maxTrackedDuplicateMergeOpIds) {
-      _appliedDuplicateMergeOpIds.removeAt(0);
+      final removed = _appliedDuplicateMergeOpIds.removeAt(0);
+      _appliedDuplicateMergeRecords.remove(removed);
     }
   }
 
@@ -310,6 +338,8 @@ class MemoryInteractionStore extends ChangeNotifier {
     _voiceNotes.clear();
     _appliedVaultTransferOpIds.clear();
     _appliedDuplicateMergeOpIds.clear();
+    _appliedDuplicateMergeRecords.clear();
+    _interactionMutationEpoch = 0;
     _pendingDeltas.clear();
     _uncompactedDeltaCount = 0;
     _requiresFullCheckpoint = false;
@@ -628,6 +658,22 @@ class MemoryInteractionStore extends ChangeNotifier {
         _appliedDuplicateMergeOpIds
           ..clear()
           ..addAll(mergedMergeOps);
+      }
+      final rawAppliedMergeRecords = decoded['appliedDuplicateMergeRecords'];
+      if (rawAppliedMergeRecords is List) {
+        for (final item in rawAppliedMergeRecords) {
+          final rec = DuplicateMergeInteractionRecord.tryFromJson(item);
+          if (rec != null) {
+            _appliedDuplicateMergeRecords[rec.mergeOpId] = rec;
+            if (!_appliedDuplicateMergeOpIds.contains(rec.mergeOpId)) {
+              _appliedDuplicateMergeOpIds.add(rec.mergeOpId);
+            }
+          }
+        }
+      }
+      final rawEpoch = decoded['interactionMutationEpoch'];
+      if (rawEpoch is num && rawEpoch.toInt() > _interactionMutationEpoch) {
+        _interactionMutationEpoch = rawEpoch.toInt();
       }
       for (final entry in ExchangeDiaryEntry.parseHistory(decoded['archivedExchangeDiary'])) {
         _archivedExchangeDiary.putIfAbsent(entry.photoId, () => []).add(entry);
@@ -1658,6 +1704,9 @@ class MemoryInteractionStore extends ChangeNotifier {
   Future<bool> applyDuplicatePhotoInteractionMerge({
     required String mergeOpId,
     required List<DuplicateInteractionMergePlan> plans,
+    String? groupKey,
+    Map<String, String> survivorByAlbum = const <String, String>{},
+    Map<String, String> sourceToTarget = const <String, String>{},
   }) async {
     final cleanOpId = mergeOpId.trim();
     if (cleanOpId.isEmpty) {
@@ -1906,6 +1955,8 @@ class MemoryInteractionStore extends ChangeNotifier {
       }
     }
 
+    final previousMergeRecord = _appliedDuplicateMergeRecords[cleanOpId];
+    final previousEpoch = _interactionMutationEpoch;
     _recordAppliedDuplicateMergeOpId(cleanOpId);
     for (final id in touchedPhotoIds) {
       _bumpPhotoInteractionNotifier(id);
@@ -1915,6 +1966,18 @@ class MemoryInteractionStore extends ChangeNotifier {
       notifyListeners();
     }
     _scheduleWrite();
+    final cleanGroupKey = (groupKey ?? '').trim();
+    if (cleanGroupKey.isNotEmpty) {
+      _appliedDuplicateMergeRecords[cleanOpId] =
+          DuplicateMergeInteractionRecord(
+            mergeOpId: cleanOpId,
+            groupKey: cleanGroupKey,
+            survivorByAlbum: Map<String, String>.unmodifiable(survivorByAlbum),
+            sourceToTarget: Map<String, String>.unmodifiable(sourceToTarget),
+            appliedInteractionRevision: _interactionMutationEpoch,
+            appliedAtMs: DateTime.now().millisecondsSinceEpoch,
+          );
+    }
 
     final targetVersion = _version;
     await flush(forceFullCheckpoint: true);
@@ -1967,6 +2030,12 @@ class MemoryInteractionStore extends ChangeNotifier {
         _bumpPhotoInteractionNotifier(id);
       }
       _appliedDuplicateMergeOpIds.remove(cleanOpId);
+      if (previousMergeRecord == null) {
+        _appliedDuplicateMergeRecords.remove(cleanOpId);
+      } else {
+        _appliedDuplicateMergeRecords[cleanOpId] = previousMergeRecord;
+      }
+      _interactionMutationEpoch = previousEpoch;
       _revision++;
       _updateTotal();
       if (!_disposed) {
@@ -2071,6 +2140,7 @@ class MemoryInteractionStore extends ChangeNotifier {
     if (bumpVersion) {
       _version++;
       _revision++;
+      _interactionMutationEpoch++;
     }
     _debounce?.cancel();
     _debounce = null;
@@ -2296,6 +2366,12 @@ class MemoryInteractionStore extends ChangeNotifier {
         'appliedDuplicateMergeOpIds': List<String>.of(
           _appliedDuplicateMergeOpIds,
         ),
+      if (_appliedDuplicateMergeRecords.isNotEmpty)
+        'appliedDuplicateMergeRecords': _appliedDuplicateMergeRecords.values
+            .map((rec) => rec.toJson())
+            .toList(growable: false),
+      if (_interactionMutationEpoch > 0)
+        'interactionMutationEpoch': _interactionMutationEpoch,
     };
     final complexity =
         _hearts.length +

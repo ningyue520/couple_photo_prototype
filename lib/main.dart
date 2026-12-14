@@ -9,6 +9,7 @@ import 'models/couple_space_model.dart';
 import 'pages/home_shell_page.dart';
 import 'pages/viewer/viewer_display_controller.dart';
 import 'services/album_library_store.dart';
+import 'services/duplicate_photo_merge_service.dart';
 import 'services/media_import_service.dart';
 import 'services/memory_interaction_store.dart';
 import 'services/offline_vision_service.dart';
@@ -724,16 +725,24 @@ class _CouplePhotoAppState extends State<CouplePhotoApp>
 
       if (!mounted || _disposed || _isStorageFrozen) return;
 
-      // 4. 7 天宽限期孤儿媒体文件安全 GC（合并时光胶囊附图白名单，防止伴侣寄来的胶囊附图被误删）。
+      // 4. R1：启动维护先恢复未确认重复合并租约（若主副本失效自动修复图库回退到健康副本并落盘），
+      // 再在同一共用互斥锁下执行 7 天宽限期孤儿媒体安全 GC，彻底杜绝旧照片回退副本被孤儿清理误删。
       try {
-        final activeMediaPaths = <String>{
-          ..._libraryStore.collectAllActiveMediaPaths(),
-          ..._ritualsStore.collectAllReferencedMediaPaths(),
-        };
-        await MediaImportService.instance.purgeOrphanMedia(
-          activeMediaPaths,
-          clearSearchHistory: false,
-        );
+        await DuplicateMediaMaintenanceLock.synchronized(() async {
+          if (!mounted || _disposed || _isStorageFrozen) return;
+          await DuplicatePhotoMergeService.instance.recoverPendingLeases(
+            libraryStore: _libraryStore,
+          );
+          if (!mounted || _disposed || _isStorageFrozen) return;
+          final activeMediaPaths = <String>{
+            ..._libraryStore.collectAllActiveMediaPaths(),
+            ..._ritualsStore.collectAllReferencedMediaPaths(),
+          };
+          await MediaImportService.instance.purgeOrphanMedia(
+            activeMediaPaths,
+            clearSearchHistory: false,
+          );
+        });
       } catch (_) {}
 
       if (!mounted || _disposed || _isStorageFrozen) return;

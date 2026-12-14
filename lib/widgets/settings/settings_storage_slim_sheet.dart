@@ -15,6 +15,37 @@ import '../glass_toast.dart';
 import '../optical_surface_card.dart';
 import '../spring_pressable.dart';
 
+/// 根据重复原图合并结果生成清晰的用户提示（R7：准确区分漂移中止、实况冲突与无健康主件，绝不误报「已合并 0 组且互动全部保留」）。
+String buildDuplicateMergeToastMessage(DuplicateMergeResult result) {
+  final skipNotes = <String>[
+    if (result.abortedDriftCount > 0)
+      '${result.abortedDriftCount} 组因图库或互动有变动已中止',
+    if (result.skippedMotionConflictCount > 0)
+      '${result.skippedMotionConflictCount} 组因同册存在不同或暂不可读实况已跳过',
+    if (result.skippedInvalidCanonicalCount > 0)
+      '${result.skippedInvalidCanonicalCount} 组因未检测到健康原图主件已跳过',
+  ];
+
+  if (result.mergedGroupCount == 0) {
+    if (skipNotes.isNotEmpty) {
+      return '未执行合并：${skipNotes.join('；')}，原图与互动均已保留';
+    }
+    if (result.skippedAlreadyMergedCount > 0) {
+      return '所选重复组已完成过合并，无需重复处理';
+    }
+    return '当前没有可合并的重复记录';
+  }
+
+  final freed = LibraryMaintenanceHelper.formatBytes(result.reclaimedBytes);
+  final baseText = result.protectedSkippedFileCount > 0
+      ? '已合并 ${result.mergedGroupCount} 组，清理 ${result.deletedPhysicalFileCount} 个副本（另有 ${result.protectedSkippedFileCount} 个仍受引用保护已保留）'
+      : (result.deletedPhysicalFileCount > 0
+          ? '已合并 ${result.mergedGroupCount} 组重复原图，释放 $freed'
+          : '已合并 ${result.mergedGroupCount} 组重复记录，互动已全部保留');
+  if (skipNotes.isEmpty) return baseText;
+  return '$baseText（另有${skipNotes.join('，')}）';
+}
+
 /// 从设置「存储空间 5 舱明细」点击「原图」或「实况」行呼出空间瘦身管家弹层。
 ///
 /// 严格守住 UI 零臃肿红线：
@@ -264,17 +295,18 @@ class _SettingsStorageSlimSheetState extends State<SettingsStorageSlimSheet> {
       if (!mounted) return;
       await _refreshAnalysis();
       if (!mounted) return;
-      final freed = LibraryMaintenanceHelper.formatBytes(result.reclaimedBytes);
-      final toastText = result.protectedSkippedFileCount > 0
-          ? '已合并 ${result.mergedGroupCount} 组，清理 ${result.deletedPhysicalFileCount} 个副本（另有 ${result.protectedSkippedFileCount} 个仍受引用保护已保留）'
-          : (result.deletedPhysicalFileCount > 0
-              ? '已合并 ${result.mergedGroupCount} 组重复原图，释放 $freed'
-              : '已合并 ${result.mergedGroupCount} 组重复记录，互动已全部保留');
+      final toastText = buildDuplicateMergeToastMessage(result);
+      final toastIcon = (result.mergedGroupCount == 0 &&
+              (result.abortedDriftCount > 0 ||
+                  result.skippedMotionConflictCount > 0 ||
+                  result.skippedInvalidCanonicalCount > 0))
+          ? Icons.info_outline_rounded
+          : Icons.check_circle_outline_rounded;
       GlassToast.show(
         context,
         toastText,
         theme: widget.theme,
-        icon: Icons.check_circle_outline_rounded,
+        icon: toastIcon,
       );
     } catch (_) {
       if (!mounted) return;
