@@ -392,6 +392,7 @@ class DuplicateMergePendingLease {
     this.canonicalMotionBySha = const <String, String>{},
     this.fallbackAssetPaths = const <String>[],
     this.fallbackMotionPathsBySha = const <String, List<String>>{},
+    this.pendingDeletionPaths = const <String>[],
     this.retainedProtectedPaths = const <String>[],
     this.affectedAlbumIds = const <String>[],
     this.affectedPhotoIds = const <String>[],
@@ -404,15 +405,25 @@ class DuplicateMergePendingLease {
   final Map<String, String> canonicalMotionBySha;
   final List<String> fallbackAssetPaths;
   final Map<String, List<String>> fallbackMotionPathsBySha;
+  /// Committed before authorization. Recovery cannot infer deletion from a healthy survivor.
+  final List<String> pendingDeletionPaths;
   final List<String> retainedProtectedPaths;
+
   final List<String> affectedAlbumIds;
   final List<String> affectedPhotoIds;
   final int createdAtMs;
+
+  List<String> pendingWithout(String path) => List<String>.unmodifiable(
+    pendingDeletionPaths.where((p) => p != path),
+  );
 
   Iterable<String> get allProtectedPaths => protectedPaths();
 
   Iterable<String> protectedPaths({bool Function(String)? excludeFallback}) sync* {
     yield* retainedProtectedPaths;
+    for (final path in pendingDeletionPaths) {
+      if (excludeFallback?.call(path) != true) yield path;
+    }
     if (canonicalAssetPath.trim().isNotEmpty) yield canonicalAssetPath.trim();
     for (final p in fallbackAssetPaths) {
       if (excludeFallback?.call(p) == true) continue;
@@ -435,6 +446,7 @@ class DuplicateMergePendingLease {
   DuplicateMergePendingLease copyWith({
     String? canonicalAssetPath,
     Map<String, String>? canonicalMotionBySha,
+    List<String>? pendingDeletionPaths,
     List<String>? retainedProtectedPaths,
     List<String>? fallbackAssetPaths,
     Map<String, List<String>>? fallbackMotionPathsBySha,
@@ -447,6 +459,7 @@ class DuplicateMergePendingLease {
       fallbackAssetPaths: fallbackAssetPaths ?? this.fallbackAssetPaths,
       fallbackMotionPathsBySha:
           fallbackMotionPathsBySha ?? this.fallbackMotionPathsBySha,
+      pendingDeletionPaths: pendingDeletionPaths ?? this.pendingDeletionPaths,
       retainedProtectedPaths: retainedProtectedPaths ?? this.retainedProtectedPaths,
       affectedAlbumIds: affectedAlbumIds,
       affectedPhotoIds: affectedPhotoIds,
@@ -466,6 +479,8 @@ class DuplicateMergePendingLease {
           'fallbackMotionPathsBySha': fallbackMotionPathsBySha.map(
             (k, v) => MapEntry(k, List<String>.of(v)),
           ),
+        if (pendingDeletionPaths.isNotEmpty)
+          'pendingDeletionPaths': List<String>.of(pendingDeletionPaths),
         if (retainedProtectedPaths.isNotEmpty)
           'retainedProtectedPaths': List<String>.of(retainedProtectedPaths),
         if (affectedAlbumIds.isNotEmpty)
@@ -517,7 +532,10 @@ class DuplicateMergePendingLease {
       }
     }
 
-    final retained = raw['retainedProtectedPaths'];
+    List<String> paths(Object? value) => value is List
+        ? List<String>.unmodifiable(value.whereType<String>()
+            .map((p) => p.trim()).where((p) => p.isNotEmpty).toSet())
+        : const <String>[];
     final albums = <String>[];
     if (raw['affectedAlbumIds'] is List) {
       for (final item in raw['affectedAlbumIds'] as List) {
@@ -546,10 +564,8 @@ class DuplicateMergePendingLease {
       fallbackAssetPaths: List<String>.unmodifiable(fallbackAssets),
       fallbackMotionPathsBySha:
           Map<String, List<String>>.unmodifiable(fallbackMotion),
-      retainedProtectedPaths: retained is List
-          ? List<String>.unmodifiable(retained.whereType<String>()
-              .map((p) => p.trim()).where((p) => p.isNotEmpty).toSet())
-          : const <String>[],
+      pendingDeletionPaths: paths(raw['pendingDeletionPaths']),
+      retainedProtectedPaths: paths(raw['retainedProtectedPaths']),
       affectedAlbumIds: List<String>.unmodifiable(albums),
       affectedPhotoIds: List<String>.unmodifiable(photos),
       createdAtMs: createdAt,

@@ -405,6 +405,11 @@ Future<({int repaired, T? report})> runLockedDuplicateMaintenanceAndOrphanPurge<
   });
 }
 
+bool _confirmedAbsent(VerifiedMediaFile file) =>
+    !file.exists &&
+    file.confirmedAbsent &&
+    file.failureReason == 'file_confirmed_absent';
+
 // The caller must already hold the non-reentrant maintenance lock.
 Future<int> _recoverPendingDuplicateMergeLeasesUnlocked({
   required AlbumLibraryStore libraryStore,
@@ -421,7 +426,8 @@ Future<int> _recoverPendingDuplicateMergeLeasesUnlocked({
     growable: false,
   );
   for (final lease in leases) {
-    if (lease.retainedProtectedPaths.isNotEmpty &&
+    if (lease.pendingDeletionPaths.isEmpty &&
+        lease.retainedProtectedPaths.isNotEmpty &&
         lease.fallbackAssetPaths.isEmpty &&
         lease.fallbackMotionPathsBySha.isEmpty) {
       continue;
@@ -476,6 +482,16 @@ Future<int> _recoverPendingDuplicateMergeLeasesUnlocked({
     }
 
     if (assetHealthy && allMotionsHealthy) {
+      // Deletion may have succeeded just before the process lost its last write.
+      final current = libraryStore.pendingDuplicateMergeLeases[lease.mergeOpId];
+      for (final path in current?.pendingDeletionPaths ?? const <String>[]) {
+        if (_confirmedAbsent(await verifier(path))) {
+          await libraryStore.releaseDuplicateMergeFallbackPath(
+            mergeOpId: lease.mergeOpId,
+            fallbackPath: path,
+          );
+        }
+      }
       await libraryStore.releaseDuplicateMergeLease(lease.mergeOpId);
     }
   }
@@ -607,9 +623,11 @@ executeVerifiedDuplicatePhysicalDeletion({
 
           // R1/R2 删前复查候选文件自身
           final liveCandidate = await verifier(path);
-          if (!liveCandidate.exists &&
-              liveCandidate.confirmedAbsent &&
-              liveCandidate.failureReason == 'file_confirmed_absent') {
+          if (_confirmedAbsent(liveCandidate)) {
+            await libraryStore.releaseDuplicateMergeFallbackPath(
+              mergeOpId: albumPlan.mergeOpId,
+              fallbackPath: path,
+            );
             alreadyAbsentFiles += 1;
             protectionReasons[path] = 'candidate_already_absent';
             continue;
@@ -700,11 +718,15 @@ executeVerifiedDuplicatePhysicalDeletion({
               deletedBytes: 0,
             );
           }
-          if (outcome.deleted || outcome.alreadyAbsent) {
+          if (outcome.deleted ||
+              (outcome.alreadyAbsent && _confirmedAbsent(await verifier(path)))) {
             await libraryStore.releaseDuplicateMergeFallbackPath(
               mergeOpId: albumPlan.mergeOpId,
               fallbackPath: path,
             );
+          } else if (outcome.alreadyAbsent) {
+            // Keep the native accounting result, but require independent absence evidence.
+            await retain(path);
           }
           if (outcome.alreadyAbsent) {
             alreadyAbsentFiles += 1;

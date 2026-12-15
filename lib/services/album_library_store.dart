@@ -7412,9 +7412,13 @@ class AlbumLibraryStore extends ChangeNotifier {
         nextMotions[entry.key] = List<String>.unmodifiable(filtered);
       }
     }
-    if (!changed) return false;
+    final pending = lease.pendingWithout(fallbackPath);
+    if (!changed && pending.length == lease.pendingDeletionPaths.length) {
+      return false;
+    }
 
     _pendingDuplicateMergeLeases[mergeOpId] = lease.copyWith(
+      pendingDeletionPaths: pending,
       fallbackAssetPaths: List<String>.unmodifiable(nextAssets),
       fallbackMotionPathsBySha:
           Map<String, List<String>>.unmodifiable(nextMotions),
@@ -7433,6 +7437,7 @@ class AlbumLibraryStore extends ChangeNotifier {
     if (lease == null || path.trim().isEmpty) return;
     if (!lease.retainedProtectedPaths.contains(path)) {
       _pendingDuplicateMergeLeases[mergeOpId] = lease.copyWith(
+        pendingDeletionPaths: lease.pendingWithout(path),
         retainedProtectedPaths: List<String>.unmodifiable([
           ...lease.retainedProtectedPaths,
           path,
@@ -7451,6 +7456,7 @@ class AlbumLibraryStore extends ChangeNotifier {
     if (lease == null ||
         lease.fallbackAssetPaths.isNotEmpty ||
         lease.fallbackMotionPathsBySha.isNotEmpty ||
+        lease.pendingDeletionPaths.isNotEmpty ||
         lease.retainedProtectedPaths.isNotEmpty) {
       return;
     }
@@ -7465,14 +7471,22 @@ class AlbumLibraryStore extends ChangeNotifier {
     if (_disposed || _storageFrozen || _loadFailed) return;
     final lease = _pendingDuplicateMergeLeases[mergeOpId];
     if (lease == null) return;
-    if (lease.retainedProtectedPaths.isEmpty) {
+    if (lease.retainedProtectedPaths.isEmpty &&
+        lease.pendingDeletionPaths.isEmpty) {
       _pendingDuplicateMergeLeases.remove(mergeOpId);
     } else {
-      if (lease.fallbackAssetPaths.isEmpty &&
+      if (lease.pendingDeletionPaths.isEmpty &&
+          lease.fallbackAssetPaths.isEmpty &&
           lease.fallbackMotionPathsBySha.isEmpty) {
         return;
       }
       _pendingDuplicateMergeLeases[mergeOpId] = lease.copyWith(
+        // A crash can leave no durable verdict. Keep those paths independently.
+        retainedProtectedPaths: List<String>.unmodifiable({
+          ...lease.retainedProtectedPaths,
+          ...lease.pendingDeletionPaths,
+        }),
+        pendingDeletionPaths: const [],
         fallbackAssetPaths: const [],
         fallbackMotionPathsBySha: const {},
       );
@@ -7536,11 +7550,16 @@ class AlbumLibraryStore extends ChangeNotifier {
     var leaseUpdated = false;
     final lease = _pendingDuplicateMergeLeases[mergeOpId];
     if (lease != null) {
+      // Only an actual gallery reference can take over the candidate's protection.
+      final pending = repairedAnyPhoto
+          ? lease.pendingWithout(healthyTrim)
+          : lease.pendingDeletionPaths;
       if (!isMotion) {
         final nextFallbackAssets = lease.fallbackAssetPaths
             .where((p) => normalizeDuplicatePathKey(p) != healthyNorm)
             .toList(growable: false);
         _pendingDuplicateMergeLeases[mergeOpId] = lease.copyWith(
+          pendingDeletionPaths: pending,
           canonicalAssetPath: healthyTrim,
           fallbackAssetPaths: List<String>.unmodifiable(nextFallbackAssets),
         );
@@ -7569,6 +7588,7 @@ class AlbumLibraryStore extends ChangeNotifier {
           }
         }
         _pendingDuplicateMergeLeases[mergeOpId] = lease.copyWith(
+          pendingDeletionPaths: pending,
           canonicalMotionBySha: Map<String, String>.unmodifiable(
             nextCanonicalMotions,
           ),
@@ -7826,7 +7846,9 @@ class AlbumLibraryStore extends ChangeNotifier {
       final hasFallbackPaths =
           plan.fallbackAssetPaths.isNotEmpty ||
           plan.fallbackMotionPathsBySha.isNotEmpty;
-      if (hasFallbackPaths || plan.preRewriteProtectedPaths.isNotEmpty) {
+      if (hasFallbackPaths ||
+          plan.candidateRedundantPaths.isNotEmpty ||
+          plan.preRewriteProtectedPaths.isNotEmpty) {
         _pendingDuplicateMergeLeases[plan.mergeOpId] =
             DuplicateMergePendingLease(
               mergeOpId: plan.mergeOpId,
@@ -7835,7 +7857,13 @@ class AlbumLibraryStore extends ChangeNotifier {
               canonicalMotionBySha: plan.canonicalMotionPathsBySha,
               fallbackAssetPaths: plan.fallbackAssetPaths,
               fallbackMotionPathsBySha: plan.fallbackMotionPathsBySha,
+              pendingDeletionPaths: List<String>.unmodifiable(
+                plan.candidateRedundantPaths.difference(
+                  plan.preRewriteProtectedPaths.toSet(),
+                ),
+              ),
               retainedProtectedPaths: List<String>.unmodifiable({
+                ...?previousLease?.pendingDeletionPaths,
                 ...?previousLease?.retainedProtectedPaths,
                 ...plan.preRewriteProtectedPaths,
               }),
