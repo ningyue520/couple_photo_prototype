@@ -532,6 +532,7 @@ extension CoupleLibraryBridgePart06 on CoupleLibraryBridge {
         photo: syncPhoto,
         aliasPhotoIds: aliasIds,
         photoFields: <String, String>{
+          ...record.editFields,
           'caption': record.caption,
           'location': record.location,
           'dateLabel': resolvedDateLabel,
@@ -944,6 +945,7 @@ extension CoupleLibraryBridgePart06 on CoupleLibraryBridge {
           } else {
             _hiddenForMePhotoIds.remove(canonicalId);
           }
+          libraryStore.setHiddenSearchIds(hiddenForMePhotoIds);
           coupleSpaceStore.requestPersist();
         }
 

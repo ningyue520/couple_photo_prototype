@@ -6,6 +6,7 @@ import '../../models/album_model.dart';
 import 'viewer_delivery_postmark_card.dart';
 import '../../models/time_capsule_model.dart';
 import '../../services/album_library_store.dart';
+import '../../utils/photo_edit_actions.dart';
 import '../../services/media_import_service.dart';
 import '../../services/memory_interaction_store.dart';
 import '../../services/rituals_store.dart';
@@ -260,6 +261,12 @@ Future<void> showViewerMoreActionsMenu({
       isPrimary: true,
       onTap: openEditMeta,
     ),
+    for (final tags in [false, true])
+      LiquidPulloutMenuAction(
+        icon: Icons.edit_note_rounded,
+        label: tags ? '标签' : '拍摄日期与城市',
+        onTap: () => unawaited(editPhotoSelection(context, theme, libraryStore, [entry.photo], tags: tags)),
+      ),
     if (coupleSpaceStore != null)
       LiquidPulloutMenuAction(
         key: const Key('viewer_pin_note_tile'),

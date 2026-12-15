@@ -1,6 +1,8 @@
 import 'package:flutter/foundation.dart';
 import 'package:material_ui/material_ui.dart';
 
+import '../utils/photo_metadata_override_helper.dart';
+import '../utils/photo_edit_fields.dart';
 import 'text_highlight_span.dart';
 import 'vision_cluster_model.dart';
 
@@ -216,6 +218,8 @@ class PhotoItem {
     this.capturedAtEpochMs,
     this.pairedOriginPhotoId,
     this.pairKind,
+    this.originalDate, this.originalCity, this.capturedUtcOffsetMinutes,
+    this.customTags = const [], this.fineTags = const [],
     this.autoTags = const <String>[],
     this.mutedAutoTags = const <String>[],
     this.faceCount,
@@ -293,6 +297,20 @@ class PhotoItem {
   final int? capturedAtEpochMs;
   final String? pairedOriginPhotoId;
   final String? pairKind;
+  final CaptureDate? originalDate;
+  final CaptureCity? originalCity;
+  final int? capturedUtcOffsetMinutes;
+  final List<String> customTags;
+  // The native search database owns persisted fine labels. Portable JSON never does.
+  final List<String> fineTags;
+  bool get hasDateOverride => originalDate != null;
+  bool get hasCityOverride => originalCity != null;
+  String? get originalDateLabel => originalDate?.dateLabel;
+  String? get originalTimeLabel => originalDate?.timeLabel;
+  int? get originalTakenAtMs => originalDate?.takenAtMs;
+  String? get originalLocation => originalCity?.location;
+  String? get originalResolvedCity => originalCity?.resolvedCity;
+  String? get originalResolvedProvince => originalCity?.resolvedProvince;
   final List<String> autoTags;
   final List<String> mutedAutoTags;
   final int? faceCount;
@@ -453,6 +471,9 @@ class PhotoItem {
     String? pairedOriginPhotoId,
     String? pairKind,
     bool clearPair = false,
+    CaptureDate? originalDate, CaptureCity? originalCity,
+    bool replaceDate = false, bool replaceCity = false,
+    int? capturedUtcOffsetMinutes, List<String>? customTags, List<String>? fineTags,
     List<String>? autoTags,
     List<String>? mutedAutoTags,
     int? faceCount,
@@ -486,8 +507,13 @@ class PhotoItem {
       presetWhispers: presetWhispers ?? this.presetWhispers,
       dateLabel: dateLabel ?? this.dateLabel,
       createdAtMs: createdAtMs ?? this.createdAtMs,
-      takenAtMs: takenAtMs ?? this.takenAtMs,
-      takenTimeSource: takenTimeSource ?? this.takenTimeSource,
+      originalDate: replaceDate ? originalDate : originalDate ?? this.originalDate,
+      originalCity: replaceCity ? originalCity : originalCity ?? this.originalCity,
+      capturedUtcOffsetMinutes: capturedUtcOffsetMinutes ?? this.capturedUtcOffsetMinutes,
+      customTags: customTags == null ? this.customTags : normalizePhotoTags(customTags),
+      fineTags: fineTags == null ? this.fineTags : List.unmodifiable(fineTags),
+      takenAtMs: replaceDate ? takenAtMs : takenAtMs ?? this.takenAtMs,
+      takenTimeSource: replaceDate ? takenTimeSource : takenTimeSource ?? this.takenTimeSource,
       exifSummary: exifSummary ?? this.exifSummary,
       isLightTone: isLightTone ?? this.isLightTone,
       mediaType: mediaType ?? this.mediaType,
@@ -516,10 +542,10 @@ class PhotoItem {
       aiModelVersion: aiModelVersion ?? this.aiModelVersion,
       latitude: latitude ?? this.latitude,
       longitude: longitude ?? this.longitude,
-      resolvedCity: clearResolvedCity
+      resolvedCity: replaceCity ? resolvedCity : clearResolvedCity
           ? null
           : (resolvedCity ?? this.resolvedCity),
-      resolvedProvince: clearResolvedCity
+      resolvedProvince: replaceCity ? resolvedProvince : clearResolvedCity
           ? null
           : (resolvedProvince ?? this.resolvedProvince),
       focusX: clearFaceFocus
@@ -555,6 +581,10 @@ class PhotoItem {
     'presetWhispers': presetWhispers.map((w) => w.toJson()).toList(),
     'dateLabel': dateLabel,
     'createdAtMs': createdAtMs,
+    if (originalDate != null) 'originalDate': dateFields(originalDate!),
+    if (originalCity != null) 'originalCity': cityFields(originalCity!),
+    'capturedUtcOffsetMinutes': ?capturedUtcOffsetMinutes,
+    if (customTags.isNotEmpty) 'customTags': customTags,
     'takenAtMs': ?takenAtMs,
     'takenTimeSource': ?takenTimeSource,
     'exifSummary': ?exifSummary,
@@ -685,6 +715,10 @@ class PhotoItem {
               (json['pairKind'] as String).trim().isNotEmpty
           ? (json['pairKind'] as String).trim()
           : null,
+      originalDate: readCaptureDate(json['originalDate']),
+      originalCity: readCaptureCity(json['originalCity']),
+      capturedUtcOffsetMinutes: captureOffsetMinutes(json['capturedUtcOffsetMinutes']),
+      customTags: normalizePhotoTags(_parseStringTagList(json['customTags'])),
       autoTags: _parseStringTagList(json['autoTags']),
       mutedAutoTags: _parseStringTagList(json['mutedAutoTags']),
       faceCount:

@@ -230,7 +230,7 @@ extension CoupleSyncMergeEnginePart06 on CoupleSyncMergeEngine {
         }..remove(newId);
         var merged = existingNew.copyWith(
           sha256: CoupleSyncMergeEngine._minNonEmptyString(existingNew.sha256, oldPhoto.sha256),
-          takenAtMs: CoupleSyncMergeEngine._minNonZero(existingNew.takenAtMs, oldPhoto.takenAtMs),
+          takenAtMs: existingNew.editFields.containsKey('captureDate') ? existingNew.takenAtMs : CoupleSyncMergeEngine._minNonZero(existingNew.takenAtMs, oldPhoto.takenAtMs),
           createdAtMs: CoupleSyncMergeEngine._minNonZero(
             existingNew.createdAtMs,
             oldPhoto.createdAtMs,
@@ -441,7 +441,7 @@ extension CoupleSyncMergeEnginePart06 on CoupleSyncMergeEngine {
       'timeLabel' => record.timeLabel,
       'weatherTag' => record.weatherTag,
       'orderKey' => record.orderKey,
-      _ => '',
+      _ => record.editFields[fieldName] ?? '',
     };
   }
 
@@ -450,6 +450,16 @@ extension CoupleSyncMergeEnginePart06 on CoupleSyncMergeEngine {
     String fieldName,
     String value,
   ) {
+    if (validEditField(fieldName, value)) {
+      final data = decodeCapture(fieldName, value);
+      return record.copyWith(
+        editFields: Map.unmodifiable({...record.editFields, fieldName: value}),
+        dateLabel: data?['dateLabel'] as String?,
+        timeLabel: data?['timeLabel'] as String?,
+        takenAtMs: fieldName == 'captureDate' ? (data?['takenAtMs'] as int? ?? 0) : null,
+        location: data?['location'] as String?,
+      );
+    }
     return switch (fieldName) {
       'albumId' => record.copyWith(albumId: value),
       'caption' => record.copyWith(caption: value),

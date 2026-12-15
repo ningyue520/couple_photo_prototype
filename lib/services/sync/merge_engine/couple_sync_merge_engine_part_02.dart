@@ -571,7 +571,7 @@ extension CoupleSyncMergeEnginePart02 on CoupleSyncMergeEngine {
             fileSizeBytes: incoming.fileSizeBytes,
             aliasPhotoIds: Set<String>.unmodifiable(safeAliases),
           );
-          for (final field in const <String>[
+          for (final field in <String>[
             'albumId',
             'caption',
             'location',
@@ -579,6 +579,7 @@ extension CoupleSyncMergeEnginePart02 on CoupleSyncMergeEngine {
             'timeLabel',
             'weatherTag',
             'orderKey',
+            ...incoming.editFields.keys.where(remoteFields.containsKey),
           ]) {
             final rClock = remoteFields[field];
             if (rClock != null && isClockRevoked(rClock)) continue;
@@ -611,7 +612,7 @@ extension CoupleSyncMergeEnginePart02 on CoupleSyncMergeEngine {
 
           var merged = existing.copyWith(
             sha256: CoupleSyncMergeEngine._minNonEmptyString(existing.sha256, normalizedSha),
-            takenAtMs: CoupleSyncMergeEngine._minNonZero(existing.takenAtMs, incoming.takenAtMs),
+            takenAtMs: existing.editFields.containsKey('captureDate') ? existing.takenAtMs : CoupleSyncMergeEngine._minNonZero(existing.takenAtMs, incoming.takenAtMs),
             createdAtMs: CoupleSyncMergeEngine._minNonZero(existing.createdAtMs, incoming.createdAtMs),
             addedByMemberId: resolvedAddedBy,
             layer: CoupleSyncMergeEngine._mergeLayer(existing.layer, SpaceIsolationLayer.shared),
@@ -631,7 +632,7 @@ extension CoupleSyncMergeEnginePart02 on CoupleSyncMergeEngine {
               albumGuard != null && !albumGuard.canMutateStructure(cleanSender);
 
           var fieldClockAdvanced = false;
-          for (final field in const <String>[
+          for (final field in <String>[
             'albumId',
             'caption',
             'location',
@@ -639,6 +640,7 @@ extension CoupleSyncMergeEnginePart02 on CoupleSyncMergeEngine {
             'timeLabel',
             'weatherTag',
             'orderKey',
+            ...incoming.editFields.keys.where(remoteFields.containsKey),
           ]) {
             if (curatorBlocksStructure &&
                 (field == 'orderKey' || field == 'albumId')) {

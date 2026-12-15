@@ -7,6 +7,7 @@ import 'package:flutter/foundation.dart';
 
 import '../../models/couple_space_model.dart';
 import '../../utils/sync_worker_isolate.dart';
+export '../../utils/photo_edit_fields.dart' show validEditField, decodeCapture, photoEditDelta;
 
 /// V11.0 同步协议当前版本号。
 const int kCoupleSyncProtocolVersion = 1;

@@ -35,6 +35,9 @@ class ScrollAwareIoScheduler {
   Future<void>? _activeFlushFuture;
 
   /// 当前是否处于用户交互/滑动忙碌态。
+  final _busy = ValueNotifier<bool>(false);
+  ValueListenable<bool> get busyListenable => _busy;
+
   bool get isBusy =>
       _busyLeaseCount > 0 ||
       PhotoWarmupService.currentScrollVelocityTier != ScrollVelocityTier.idle;
@@ -46,6 +49,7 @@ class ScrollAwareIoScheduler {
   /// 显式声明进入滑动/转场等高帧率敏感交互期，返回释放句柄。
   VoidCallback beginBusyInteraction() {
     _busyLeaseCount += 1;
+    _busy.value = true;
     _cancelSettleTimer();
     var released = false;
     return () {
@@ -146,6 +150,7 @@ class ScrollAwareIoScheduler {
   }
 
   void _onScrollTierChanged() {
+    _busy.value = isBusy;
     if (isBusy) {
       _cancelSettleTimer();
       return;
@@ -178,6 +183,7 @@ class ScrollAwareIoScheduler {
     _cancelSettleTimer();
     _pendingTasks.clear();
     _busyLeaseCount = 0;
+    _busy.value = isBusy;
     _flushing = false;
     _activeFlushFuture = null;
     _currentSettleDelay = defaultSettleDelay;

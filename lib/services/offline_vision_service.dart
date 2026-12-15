@@ -3,6 +3,7 @@ import 'dart:async';
 import 'package:flutter/foundation.dart';
 import 'package:flutter/services.dart';
 
+import '../utils/scroll_aware_io_scheduler.dart';
 import '../data/offline_geo_catalog.dart';
 import '../models/album_model.dart';
 import '../models/couple_space_model.dart';
@@ -76,7 +77,7 @@ class OfflineVisionService {
   static const MethodChannel _defaultChannel = MethodChannel(
     'couple_photo_prototype/vision_index',
   );
-  static const int currentModelVersion = 1;
+  static const int currentModelVersion = 2;
   static const int _batchSize = 6;
 
   static final OfflineVisionService instance = OfflineVisionService();
@@ -116,6 +117,8 @@ class OfflineVisionService {
   /// 恢复后台离线推理队列。
   Future<bool> resume() async {
     _paused = false;
+    if (_ocrLibrary != null) _onTouch();
+    if (_io.isBusy && _ocrLibrary != null) return true;
     progressNotifier.value = progressNotifier.value.copyWith(isPaused: false);
     return _invokeOk('resumeAnalysis');
   }
@@ -131,7 +134,7 @@ class OfflineVisionService {
       final id = item.photoId.trim();
       final path = item.path.trim();
       if (id.isEmpty || path.isEmpty) continue;
-      if (!_isPublicAnalyzablePath(path)) continue;
+      if (!isPublicAnalyzablePath(path)) continue;
       safePayload.add(<String, dynamic>{
         'photoId': id,
         'path': path,
@@ -196,6 +199,11 @@ class OfflineVisionService {
   }) async {
     if (!enabledNotifier.value || libraryStore.isStorageFrozen) return;
     if (isRunningNotifier.value && !forceReindex) return;
+    final io = ScrollAwareIoScheduler.instance;
+    if (io.isBusy) {
+      io.scheduleDeferred('vision_idle_$hashCode', () => scheduleIdleIndexing(libraryStore,interactionStore,forceReindex:forceReindex), settleDelay:const Duration(milliseconds:500));
+      return;
+    }
 
     final epoch = ++_runEpoch;
     final candidates = _collectPublicActiveEntries(libraryStore);
@@ -229,6 +237,10 @@ class OfflineVisionService {
         if (epoch != _runEpoch ||
             !enabledNotifier.value ||
             libraryStore.isStorageFrozen) {
+          break;
+        }
+        if (io.isBusy) {
+          io.scheduleDeferred('vision_idle_$hashCode', () => scheduleIdleIndexing(libraryStore,interactionStore), settleDelay:const Duration(milliseconds:500));
           break;
         }
         if (_paused) {
@@ -295,7 +307,9 @@ class OfflineVisionService {
         }
 
         if (updateMap.isNotEmpty) {
-          final updated = libraryStore.applyPhotoVisionResults(updateMap);
+          final updated = libraryStore.applyPhotoVisionResults(updateMap, fineTags: {
+            for (final item in response.results) if (!item.skipped) item.photoId: item.fineTags,
+          });
           if (updated > 0) {
             anyUpdated = true;
           }
@@ -390,6 +404,8 @@ class OfflineVisionService {
         'weatherTag': p.weatherTag,
         'whispersText': whispersText,
         'autoTagsText': autoTagsText,
+        'fineTags': p.fineTags,
+        'customTags': p.customTags,
         'faceCount': p.faceCount ?? 0,
         'hasWhisper': hasWhisper,
         'hasVoice': hasVoice,
@@ -406,6 +422,7 @@ class OfflineVisionService {
         .map((p) => p.id)
         .where((id) => id.isNotEmpty);
     final removals = <String>{
+      ...libraryStore.hiddenSearchIds,
       ...removePhotoIds,
       ...trashedIds,
     }.where((id) => id.trim().isNotEmpty).toList(growable: false);
@@ -433,6 +450,9 @@ class OfflineVisionService {
       progressNotifier.value = progressNotifier.value.copyWith(
         searchEngine: engine,
       );
+      if (ok && enabledNotifier.value && !libraryStore.isStorageFrozen) {
+        _queueOcr(libraryStore,entries.where((e)=>onlyPhotoId==null||e.photo.id==onlyPhotoId).map((e)=>e.photo),removals.toSet());
+      }
       return (ok: ok, indexedCount: indexedCount, engine: engine);
     } on MissingPluginException {
       return (ok: false, indexedCount: 0, engine: 'plain');
@@ -444,6 +464,84 @@ class OfflineVisionService {
   }
 
   /// 照片删除或移入暗室时立即从原生 SQLite 索引库彻底剔除。
+  final _pendingOcr = <String, PhotoItem>{};
+  final _ocrDone = <String,String>{};
+  final _io = ScrollAwareIoScheduler.instance;
+  AlbumLibraryStore? _ocrLibrary;
+  bool _ocrRunning=false;
+  bool _touchPaused=false;
+  Timer? _ocrTimer;
+
+  void _queueOcr(AlbumLibraryStore store,Iterable<PhotoItem> photos,Set<String> removed){
+    if(_ocrLibrary!=store){
+      _pendingOcr.clear();
+      _ocrDone.clear();
+    }
+    final shaPattern=RegExp(r'^[a-fA-F0-9]{64}$');
+    for(final p in photos){
+      final path=p.assetPath.replaceAll('\\','/');
+      if(removed.contains(p.id)||!store.isSearchablePhoto(p)||!shaPattern.hasMatch(p.sha256??'')||
+          !RegExp(r'^/(?:[^/]+/)*(?:user_photos|sync_blobs/original)/[^/]+$').hasMatch(path)||
+          path.split('/').contains('..')||_ocrDone[p.id]==p.sha256){continue;}
+      _pendingOcr[p.id]=p;
+    }
+    if(_pendingOcr.isEmpty)return;
+    if(_ocrLibrary==null)_io.busyListenable.addListener(_onTouch);
+    _ocrLibrary=store;
+    _onTouch();
+  }
+
+  void _onTouch(){
+    _ocrTimer?.cancel();
+    if(_io.isBusy){
+      if(!_touchPaused){
+        _touchPaused=true;
+        unawaited(_invokeOk('pauseAnalysis'));
+      }
+      return;
+    }
+    if(!_paused&&isEnabled&&(!_ocrRunning||_touchPaused)){
+      _ocrTimer=Timer(const Duration(milliseconds:500),_dispatchOcr);
+    }
+  }
+
+  Future<void> _dispatchOcr() async{
+    final store=_ocrLibrary;
+    if(store==null||store.isStorageFrozen||_io.isBusy||_paused||!isEnabled)return;
+    if(_touchPaused){
+      _touchPaused=false;
+      await _invokeOk('resumeAnalysis');
+    }
+    if(_ocrRunning||_io.isBusy||_paused||_touchPaused||!isEnabled||store.isStorageFrozen)return;
+    _ocrRunning=true;
+    try{
+      while(_pendingOcr.isNotEmpty&&!_io.isBusy&&!_paused&&!_touchPaused&&isEnabled&&!store.isStorageFrozen&&store==_ocrLibrary){
+        final id=_pendingOcr.keys.first;
+        final p=_pendingOcr.remove(id)!;
+        if(!store.isSearchablePhoto(p)||!store.orderedPhotoEntries.any((e)=>e.photo.id==id&&e.photo.assetPath==p.assetPath&&e.photo.sha256==p.sha256))continue;
+        final raw=await _channel.invokeMethod<Object?>('analyzeOcrBatch',{'items':[
+          {'photoId':id,'path':p.assetPath,'sha256':p.sha256}
+        ]});
+        if(raw is! Map||raw['ocrSupported']==false)break;
+        final results=raw['results'];
+        if(results is List&&results.any((r)=>r is Map&&r['photoId']==id&&r['skipped']==false)){
+          _ocrDone[id]=p.sha256!;
+        }else if(_touchPaused){
+          _pendingOcr[id]=p;
+        }
+        if(_pendingOcr.isNotEmpty)await Future<void>.delayed(const Duration(milliseconds:120));
+      }
+    } on MissingPluginException {return;}
+      on PlatformException {return;}
+    finally{
+      _ocrRunning=false;
+      if(_pendingOcr.isEmpty&&!_touchPaused){
+        _io.busyListenable.removeListener(_onTouch);
+        _ocrLibrary=null;
+      }
+    }
+  }
+
   Future<bool> removePhotosFromIndex(Iterable<String> photoIds) async {
     final ids = photoIds
         .map((id) => id.trim())
@@ -451,6 +549,7 @@ class OfflineVisionService {
         .toSet()
         .toList(growable: false);
     if (ids.isEmpty) return true;
+    for(final id in ids){_pendingOcr.remove(id);_ocrDone.remove(id);}
     try {
       final raw = await _channel.invokeMethod<Object?>(
         'syncSearchIndex',
@@ -552,7 +651,7 @@ class OfflineVisionService {
     for (final entry in libraryStore.orderedPhotoEntries) {
       final photo = entry.photo;
       if (trashedIds.contains(photo.id)) continue;
-      if (!_isPublicAnalyzablePath(photo.assetPath)) continue;
+      if (!libraryStore.isSearchablePhoto(photo)) continue;
       result.add(entry);
     }
     return result;
@@ -573,9 +672,9 @@ class OfflineVisionService {
     return tokens.join(' ');
   }
 
-  static bool _isPublicAnalyzablePath(String path) {
+  static bool isPublicAnalyzablePath(String path) {
     final trimmed = path.trim();
-    if (trimmed.isEmpty) return false;
+    if (!LibraryQuerySelector.isPublicSafeAssetPath(trimmed)) return false;
     final lower = trimmed.replaceAll('\\', '/').toLowerCase();
     if (lower.contains('/private_vault/') ||
         lower.contains('/vault_media/') ||

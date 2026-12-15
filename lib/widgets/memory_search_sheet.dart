@@ -10,6 +10,7 @@ import '../models/vision_cluster_model.dart';
 import '../pages/motion_moments_page.dart';
 import '../pages/vision_cluster_page.dart';
 import '../services/album_library_store.dart';
+import '../utils/photo_edit_actions.dart';
 import '../services/memory_interaction_store.dart';
 import '../services/offline_vision_service.dart';
 import '../services/sync/couple_space_store.dart';
@@ -303,7 +304,7 @@ class _MemorySearchSheetBodyState extends State<_MemorySearchSheetBody> {
   void _applyState(VoidCallback action) => setState(action);
   Timer? _queryDebounce;
   String _query = '';
-  int _nativeQueryGen = 0;
+  int _queryGeneration = 0;
   String _nativeMatchesForQuery = '';
   List<SearchIndexMatch> _nativeMatches = const <SearchIndexMatch>[];
   late PhotoSearchFilter _filter;
@@ -432,7 +433,7 @@ class _MemorySearchSheetBodyState extends State<_MemorySearchSheetBody> {
       final photo = entry.photo;
       if (trashedIds.contains(photo.id)) continue;
       if (_isPhotoHiddenForMe(photo.id, hiddenIds: _cachedHiddenIds)) continue;
-      if (!LibraryQuerySelector.isPublicSafeAssetPath(photo.assetPath)) {
+      if (!widget.libraryStore.isSearchablePhoto(photo) || !LibraryQuerySelector.isPublicSafeAssetPath(photo.assetPath)) {
         continue;
       }
       publicEntries.add(entry);
@@ -496,7 +497,7 @@ class _MemorySearchSheetBodyState extends State<_MemorySearchSheetBody> {
 
   Future<void> _runNativeSearch(String rawQuery) async {
     final trimmed = rawQuery.trim();
-    final gen = ++_nativeQueryGen;
+    final gen = ++_queryGeneration;
     final hasNativeFacets =
         _filter.onlyWithWhisper ||
         _filter.onlyWithVoice ||
@@ -518,7 +519,7 @@ class _MemorySearchSheetBodyState extends State<_MemorySearchSheetBody> {
       onlyMotion: _filter.onlyMotion,
       city: _filter.normalizedCity,
     );
-    if (!mounted || gen != _nativeQueryGen) return;
+    if (!mounted || gen != _queryGeneration) return;
     setState(() {
       _nativeMatches = matches;
       _nativeMatchesForQuery = trimmed;
@@ -755,11 +756,15 @@ class _MemorySearchSheetBodyState extends State<_MemorySearchSheetBody> {
     // 1. 优先纳入口径一致的原生 SQLite WAL/FTS 毫秒级命中（严格限定公开活跃相册）
     final currentMatches = local.map((hit) => hit.entry.photo.id).toSet();
     for (final m in nativeMatches) {
-      if (!currentMatches.contains(m.photoId)) continue;
+      if (!currentMatches.contains(m.photoId) && m.matchedField != 'ocrText' &&
+          m.matchedField != 'fineTags' && m.matchedField != 'customTags') {
+        continue;
+      }
       final entry = publicById[m.photoId];
       if (entry == null || !_matchesAllFilters(entry.photo)) continue;
       if (!seenIds.add(entry.photo.id)) continue;
       final hint = switch (m.matchedField) {
+        'ocrText' => '图片文字命中',
         'autoTags' =>
           entry.photo.caption.isNotEmpty
               ? '${entry.photo.caption} · 智能识图'
@@ -779,7 +784,7 @@ class _MemorySearchSheetBodyState extends State<_MemorySearchSheetBody> {
     // 2. 合并本地精确子串 + 全离线拼音/首字母检索结果
     for (final item in local) {
       final photo = item.entry.photo;
-      if (trashedIds.contains(photo.id) ||
+      if (!publicById.containsKey(photo.id) || trashedIds.contains(photo.id) ||
           _isPhotoHiddenForMe(photo.id) ||
           !LibraryQuerySelector.isPublicSafeAssetPath(photo.assetPath)) {
         continue;
@@ -793,6 +798,15 @@ class _MemorySearchSheetBodyState extends State<_MemorySearchSheetBody> {
     // 3. 单词查询结合 VisionCategory 自然词与拼音关键词补全离线 autoTags（多词查询严守 AND 交集不越界）
     final isSingleTerm = !trimmed.contains(RegExp(r'\s+'));
     if (isSingleTerm) {
+      final term = trimmed.toLowerCase();
+      for (final entry in _cachedPublicEntries) {
+        final p = entry.photo;
+        if ((p.customTags.any((t) => t.toLowerCase().contains(term)) ||
+            p.fineTags.any((t) => t.toLowerCase().contains(term))) &&
+            _matchesAllFilters(p) && seenIds.add(p.id)) {
+          merged.add((entry: entry, matchHint: '标签 · $trimmed'));
+        }
+      }
       final matchedCats = _matchVisionCategories(trimmed);
       for (final cat in matchedCats) {
         final catEntries =
@@ -855,6 +869,9 @@ class _MemorySearchSheetBodyState extends State<_MemorySearchSheetBody> {
   }
 
   void _changeQuery(String value, {bool immediately = false}) {
+    _queryGeneration++;
+    _nativeMatchesForQuery = '';
+    _nativeMatches = const [];
     if (_selected.isNotEmpty) setState(_selected.clear);
     _queryDebounce?.cancel();
     if (immediately || value.trim().isEmpty) {

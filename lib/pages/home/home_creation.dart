@@ -893,7 +893,7 @@ extension _HomeCreation on _HomeShellPageState {
                   color: theme.accent,
                 ),
                 title: Text(
-                  album.isPinned ? '取消置顶' : '置顶到大画报位置',
+                  album.isPinned ? '取消置顶与排序' : '置顶与排序',
                   style: ThemeTypography.bodyStyle(color: theme.textPrimary),
                 ),
                 onTap: () => Navigator.of(sheetCtx).pop('pin'),
@@ -958,9 +958,11 @@ extension _HomeCreation on _HomeShellPageState {
 
     if (!mounted) return;
     if (action == 'pin') {
-      widget.libraryStore.updateAlbum(
-        albumId: album.albumId,
-        isPinned: !album.isPinned,
+      final store = widget.libraryStore;
+      await showAlbumOrderAndPinSheet(context, album: album, theme: theme,
+        currentSortMode: store.albumSortMode,
+        onTogglePin: (pinned) => store.setAlbumPinned(album.albumId, pinned),
+        onChangeSortMode: store.setAlbumSortMode,
       );
     } else if (action == 'edit') {
       await showCreateOrEditAlbumSheet(

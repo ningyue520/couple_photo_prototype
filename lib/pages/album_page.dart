@@ -8,6 +8,7 @@ import 'package:material_ui/material_ui.dart';
 import '../models/album_model.dart';
 import '../models/couple_space_model.dart';
 import '../services/album_library_store.dart';
+import '../utils/photo_edit_actions.dart';
 import '../services/diagnostic_log_service.dart';
 import '../services/haptics_service.dart';
 import '../services/media_import_service.dart';
@@ -4741,6 +4742,16 @@ class _AlbumPageState extends State<AlbumPage> {
               ),
               Divider(height: 1, color: theme.dividerColor),
               ListTile(
+                enabled: hasSelection,
+                title: Text('拍摄日期与城市', style: ThemeTypography.bodyStyle(color: theme.textPrimary)),
+                onTap: () => Navigator.of(sheetCtx).pop('capture'),
+              ),
+              ListTile(
+                enabled: hasSelection,
+                title: Text('标签', style: ThemeTypography.bodyStyle(color: theme.textPrimary)),
+                onTap: () => Navigator.of(sheetCtx).pop('tags'),
+              ),
+              ListTile(
                 key: const Key('album_selection_batch_print_tile'),
                 leading: Icon(
                   Icons.print_outlined,
@@ -4858,6 +4869,11 @@ class _AlbumPageState extends State<AlbumPage> {
         theme: theme,
         icon: Icons.info_outline_rounded,
       );
+    } else if (action == 'capture' || action == 'tags') {
+      if (!_guardCuratorMutation(album, theme, actionLabel: '批量编辑照片信息')) return;
+      final byId = {for (final p in album.photos) p.id: p};
+      await editPhotoSelection(context, theme, widget.libraryStore,
+          _selectedPhotoIds.map((id) => byId[id]).whereType<PhotoItem>().toList(), tags: action == 'tags');
     } else if (action == 'batch_edit') {
       await _batchEditSelectedPhotos(album, theme);
     } else if (action == 'batch_print') {

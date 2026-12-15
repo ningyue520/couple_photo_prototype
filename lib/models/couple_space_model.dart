@@ -4,6 +4,7 @@ import 'package:flutter/widgets.dart' show Characters;
 
 import '../services/sync/couple_sync_protocol.dart'
     show SafetyVerificationScope;
+import '../utils/photo_edit_fields.dart';
 import 'text_highlight_span.dart';
 
 /// V11.7 同步单行文本安全净化器（供同屏弹幕、照片图钉批注与涟漪标签统一复用）：
@@ -1538,6 +1539,7 @@ class SyncPhotoRecord {
     this.location = '',
     this.dateLabel = '',
     this.timeLabel = '',
+    this.editFields = const {},
     this.weatherTag = '',
     this.orderKey = 'V',
     this.takenAtMs = 0,
@@ -1563,6 +1565,10 @@ class SyncPhotoRecord {
   final String location;
   final String dateLabel;
   final String timeLabel;
+  final Map<String, String> editFields;
+  List<String> get customTags => normalizePhotoTags((editFields.keys
+      .where((key) => key.startsWith('customTag:') && editFields[key] == '1')
+      .map((key) => key.substring(10)).toList()..sort()));
   final String weatherTag;
   final String orderKey;
   final int takenAtMs;
@@ -1621,6 +1627,7 @@ class SyncPhotoRecord {
     String? location,
     String? dateLabel,
     String? timeLabel,
+    Map<String, String>? editFields,
     String? weatherTag,
     String? orderKey,
     int? takenAtMs,
@@ -1646,6 +1653,7 @@ class SyncPhotoRecord {
       location: location ?? this.location,
       dateLabel: dateLabel ?? this.dateLabel,
       timeLabel: timeLabel ?? this.timeLabel,
+      editFields: editFields ?? this.editFields,
       weatherTag: weatherTag ?? this.weatherTag,
       orderKey: orderKey ?? this.orderKey,
       takenAtMs: takenAtMs ?? this.takenAtMs,
@@ -1683,6 +1691,7 @@ class SyncPhotoRecord {
       'location': location,
       'dateLabel': dateLabel,
       if (timeLabel.isNotEmpty) 'timeLabel': timeLabel,
+      if (editFields.isNotEmpty) 'editFields': {for (final key in editFields.keys.toList()..sort()) key: editFields[key]},
       'weatherTag': weatherTag,
       'orderKey': orderKey,
       'takenAtMs': takenAtMs,
@@ -1718,6 +1727,7 @@ class SyncPhotoRecord {
       location: (json['location'] as String?) ?? '',
       dateLabel: (json['dateLabel'] as String?) ?? '',
       timeLabel: normalizeTimeLabel(json['timeLabel']),
+      editFields: parseEditFields(json['editFields']),
       weatherTag: (json['weatherTag'] as String?) ?? '',
       orderKey: (json['orderKey'] as String?)?.trim().isNotEmpty == true
           ? (json['orderKey'] as String).trim()

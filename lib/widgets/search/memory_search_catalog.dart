@@ -138,6 +138,9 @@ extension _SearchCatalog on _MemorySearchSheetBodyState {
           }
         },
       ),
+      for (final tag in {for (final entry in _cachedPublicEntries) ...entry.photo.customTags})
+        buildChip(chipKey: ValueKey('custom_tag_$tag'), icon: Icons.label_outline,
+          label: tag, selected: _query == tag, onTap: () => _applyTag(tag)),
     ];
 
     return Column(

@@ -774,6 +774,19 @@ extension CoupleLibraryBridgePart05 on CoupleLibraryBridge {
   }
 
   void _handleLocalPhotoMetaUpdated(LocalLibraryMutationEvent event) {
+    final edits = event.payload['edits'];
+    final owners = event.payload['owners'];
+    if (edits is Map<String, Map<String, String>>) {
+      _enqueueOutbound((spaceId) async {
+        for (final e in edits.entries) {
+          final albumId = owners is Map<String, String> ? owners[e.key] : event.albumId;
+          if (albumId == null || CoupleLibraryBridge._isUnsafeText(albumId) ||
+              CoupleLibraryBridge._isUnsafeText(e.key)) {continue;}
+          await _sendPhotoEdits(spaceId, albumId, e.key, e.value);
+        }
+      });
+      if (!event.payload.containsKey('caption')) return;
+    }
     if (CoupleLibraryBridge._isUnsafeText(event.albumId) ||
         event.photoIds.isEmpty) {
       return;
@@ -801,6 +814,7 @@ extension CoupleLibraryBridgePart05 on CoupleLibraryBridge {
       'timeLabel',
       'weatherTag',
     ]) {
+      if (edits != null && field != 'caption') continue;
       final raw = event.payload[field];
       if (raw is String) {
         if (CoupleLibraryBridge._isUnsafeText(raw)) {
@@ -828,6 +842,16 @@ extension CoupleLibraryBridgePart05 on CoupleLibraryBridge {
         }
       }
     });
+  }
+
+  Future<void> _sendPhotoEdits(String spaceId, String albumId, String id, Map<String,String> changes) async {
+    for (final field in changes.entries) {
+      if (!_isCurrentSpace(spaceId) || !_isAlbumDeliverable(albumId) || isPhotoHiddenForMe(id)) return;
+      if (CoupleLibraryBridge._isUnsafeText(field.key) || CoupleLibraryBridge._isUnsafeText(field.value) ||
+          !validEditField(field.key, field.value)) {continue;}
+      _outboundMutationCount++;
+      await coupleSpaceStore.updatePhotoField(photoId:id, field:field.key, value:field.value);
+    }
   }
 
   void _handleLocalPhotosReordered(LocalLibraryMutationEvent event) {

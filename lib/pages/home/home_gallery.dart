@@ -372,6 +372,10 @@ extension _HomeGallery on _HomeShellPageState {
       onScrollDelta: _handleScrollDelta,
       scrollToTopSignal: _albumsScrollToTopSignal,
       cardSoundEnabled: store.pinchDetentSoundEnabled,
+      albumSortMode: store.albumSortMode,
+      customAlbumOrderIds: store.customAlbumOrderIds,
+      onCommitAlbumOrder: store.commitAlbumReorder,
+      onChangeSortMode: store.setAlbumSortMode,
       allLibraryAlbumIds: store.albums
           .map((a) => a.albumId)
           .toList(growable: false),

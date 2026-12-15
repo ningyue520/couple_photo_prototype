@@ -113,6 +113,7 @@ extension _SearchBatch on _MemorySearchSheetBodyState {
       onPressed: _batchBusy ? null : onTap,
       style: TextButton.styleFrom(
         foregroundColor: theme.accent,
+        animationDuration: AppMotion.reduceMotionOf(context) ? Duration.zero : AppMotion.quickSwitch,
         minimumSize: const Size(44, 44),
       ),
       child: Text(label),
@@ -128,6 +129,7 @@ extension _SearchBatch on _MemorySearchSheetBodyState {
           }
         }),
       ),
+      action('标签', () => _runBatch(_BatchAction.tags)),
       action('收入相册', () => _runBatch(_BatchAction.album)),
       action(
         '去拼图',
@@ -211,6 +213,8 @@ extension _SearchBatch on _MemorySearchSheetBodyState {
         return;
       }
       switch (action) {
+        case _BatchAction.tags:
+          await editPhotoSelection(context, theme, store, entries.map((e) => e.photo).toList(), tags: true);
         case _BatchAction.collage:
           if (entries.length != 2) return;
           await openEditorialCollageStudioPage(
@@ -267,4 +271,4 @@ extension _SearchBatch on _MemorySearchSheetBodyState {
   }
 }
 
-enum _BatchAction { album, collage, share }
+enum _BatchAction { tags, album, collage, share }

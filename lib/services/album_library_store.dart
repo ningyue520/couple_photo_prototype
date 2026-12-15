@@ -19,6 +19,10 @@ import '../utils/couple_label_parser.dart';
 import '../utils/image_providers.dart';
 import '../utils/offline_pinyin_helper.dart';
 import '../utils/scroll_aware_io_scheduler.dart';
+import 'album_order_helper.dart';
+import 'offline_vision_service.dart';
+import '../utils/photo_edit_fields.dart';
+import '../utils/photo_metadata_override_helper.dart';
 import 'album_crud_helper.dart';
 import 'diagnostic_log_service.dart';
 import 'duplicate_photo_merge_service.dart';
@@ -61,6 +65,7 @@ export 'library_query_selector.dart'
         PhotoColorTone,
         PhotoSearchFilter;
 export 'library_theme_preferences.dart' show LibraryThemePreferences;
+part 'library_photo_edits.dart';
 
 /// 原生 `readDetailed` 状态读取异常（向下兼容 [FormatException] 拦截契约，同时精确暴露
 /// `io_error` / `restore_in_progress` 等瞬时读取错误与真实 `corrupt_state` 数据损坏）。
@@ -541,7 +546,7 @@ class AlbumLibraryStore extends ChangeNotifier {
         p.id,
         p.assetPath,
         p.primaryAuraHex,
-        p.paletteVersion,
+        p.paletteVersion, p.dateLabel, p.timeLabel, p.resolvedCity, p.location, Object.hashAll(p.customTags),
       );
     }
     return Object.hash(
@@ -562,7 +567,7 @@ class AlbumLibraryStore extends ChangeNotifier {
 
   void _syncAlbumListStructureNotifier() {
     if (_disposed) return;
-    final sig = Object.hashAll(_albums.map((a) => a.albumId));
+    final sig = Object.hashAll(albums.map((a) => Object.hash(a.albumId, a.isPinned)));
     if (sig != _lastAlbumListStructureSignature) {
       _lastAlbumListStructureSignature = sig;
       _albumListStructureRevisionNotifier.value =
@@ -968,10 +973,13 @@ class AlbumLibraryStore extends ChangeNotifier {
   Map<String, ({int albumCount, int photoCount})> categoryStats() =>
       AlbumCrudHelper.computeCategoryStats(albums, _categories);
 
+  AlbumSortMode _sortMode = AlbumSortMode.recentlyUpdated;
+  List<String> _orderIds = const [];
+  Set<String> _hiddenSearchIds = {};
   List<AlbumModel> get albums {
     final cached = _sortedAlbumsCache;
     if (cached != null) return cached;
-    return _sortedAlbumsCache = AlbumCrudHelper.sortAlbums(_albums);
+    return _sortedAlbumsCache = AlbumOrderHelper.sortAlbums(_albums, mode: _sortMode, customOrderIds: _orderIds);
   }
 
   bool isRecentlyAddedPhoto(String photoId) =>
@@ -1211,6 +1219,8 @@ class AlbumLibraryStore extends ChangeNotifier {
     _storageFrozen = false;
     _pendingWriteWhileFrozen = false;
     PhotoPaletteExtractor.setPaused(false);
+    _sortMode = AlbumSortMode.recentlyUpdated;
+    _orderIds = const [];
     _albums.clear();
     _trashItems.clear();
     _committedVaultTransferOpIds.clear();
@@ -1328,6 +1338,9 @@ class AlbumLibraryStore extends ChangeNotifier {
       if (decoded is! Map<String, dynamic>) {
         throw const FormatException('Invalid library state');
       }
+      _sortMode = AlbumSortMode.fromWireName(decoded['albumSortMode']?.toString());
+      final ids = decoded['customAlbumOrderIds'];
+      _orderIds = ids is List ? List.unmodifiable(ids.whereType<String>()) : const [];
       final rawAlbums = decoded['albums'];
       final rawTrashItems = decoded['trashItems'];
       final rawCats = decoded['categories'];
@@ -1753,9 +1766,10 @@ class AlbumLibraryStore extends ChangeNotifier {
   int applyPhotoVisionResults(
     Map<String, ({List<String> autoTags, int faceCount, int? modelVersion})>
     resultsByPhotoId, {
+    Map<String, List<String>> fineTags = const {},
     bool notify = true,
   }) {
-    if (resultsByPhotoId.isEmpty) return 0;
+    if (_storageFrozen || resultsByPhotoId.isEmpty) return 0;
     var updatedCount = 0;
     for (var albumIdx = 0; albumIdx < _albums.length; albumIdx++) {
       final album = _albums[albumIdx];
@@ -1764,7 +1778,7 @@ class AlbumLibraryStore extends ChangeNotifier {
       for (var photoIdx = 0; photoIdx < album.photos.length; photoIdx++) {
         final photo = album.photos[photoIdx];
         final incoming = resultsByPhotoId[photo.id];
-        if (incoming == null) continue;
+        if (incoming == null || !isSearchablePhoto(photo)) continue;
         final normalizedTags = <String>{};
         for (final rawTag in incoming.autoTags) {
           final cleaned = rawTag.trim();
@@ -1778,12 +1792,14 @@ class AlbumLibraryStore extends ChangeNotifier {
         final nextTagList = List<String>.unmodifiable(normalizedTags);
         final nextModelVersion = incoming.modelVersion ?? photo.aiModelVersion;
         final changed =
+            (fineTags.containsKey(photo.id) && !listEquals(photo.fineTags, fineTags[photo.id])) ||
             !listEquals(photo.autoTags, nextTagList) ||
             photo.faceCount != incoming.faceCount ||
             photo.aiModelVersion != nextModelVersion;
         if (!changed) continue;
         nextPhotos ??= List<PhotoItem>.of(album.photos);
         final updatedPhoto = photo.copyWith(
+          fineTags: fineTags[photo.id],
           autoTags: nextTagList,
           faceCount: incoming.faceCount,
           aiModelVersion: nextModelVersion,
@@ -4186,7 +4202,11 @@ class AlbumLibraryStore extends ChangeNotifier {
             : null);
     final String? nextSource = takenTimeSource ??
         ((dateChanged || timeChanged) ? 'manual' : null);
+    final prior = captureSnapshot(current);
     photos[pi] = current.copyWith(
+      originalDate: dateChanged || timeChanged || takenAtMs != null ? prior.originalDate ?? prior.date : null,
+      originalCity: location != null ? prior.originalCity ?? prior.city : null,
+      capturedUtcOffsetMinutes: prior.capturedUtcOffsetMinutes,
       caption: caption?.trim(),
       location: location?.trim(),
       dateLabel: nextDate,
@@ -4205,6 +4225,7 @@ class AlbumLibraryStore extends ChangeNotifier {
         photos: <PhotoItem>[photos[pi]],
         payload: <String, Object?>{
           'caption': ?caption?.trim(),
+          'edits': {photoId: photoEditDelta(current, photos[pi])},
           'location': ?location?.trim(),
           'dateLabel': ?nextDate,
           if (timeChanged) 'timeLabel': nextTime,
@@ -4227,29 +4248,8 @@ class AlbumLibraryStore extends ChangeNotifier {
     final nextDateLabel = _formatDate(dt);
     final nextTimeLabel =
         '${dt.hour.toString().padLeft(2, '0')}:${dt.minute.toString().padLeft(2, '0')}';
-    final photos = List<PhotoItem>.of(album.photos);
-    photos[pi] = photos[pi].copyWith(
-      dateLabel: nextDateLabel,
-      timeLabel: nextTimeLabel,
-      takenAtMs: takenAtMs,
-      capturedAtEpochMs: takenAtMs,
-      takenTimeSource: 'manual',
-    );
-    _albums[ai] = album.copyWith(photos: List<PhotoItem>.unmodifiable(photos));
-    notifyListeners();
-    _scheduleWrite();
-    _emitLocalMutation(
-      LocalLibraryMutationEvent(
-        kind: LocalLibraryMutationKind.photoMetaUpdated,
-        albumId: albumId,
-        photoIds: <String>[photoId],
-        photos: <PhotoItem>[photos[pi]],
-        payload: <String, Object?>{
-          'dateLabel': nextDateLabel,
-          'timeLabel': nextTimeLabel,
-        },
-      ),
-    );
+    updatePhotoMeta(albumId: albumId, photoId: photoId, dateLabel: nextDateLabel,
+        timeLabel: nextTimeLabel, takenAtMs: takenAtMs, takenTimeSource: 'manual');
     return true;
   }
 
@@ -4650,6 +4650,7 @@ class AlbumLibraryStore extends ChangeNotifier {
     final previousPersistedVersion = _persistedVersion;
 
     _trashItems.addAll(plan.createdTrashItems);
+    _revokeSearch(plan.createdTrashItems.expand((e) => e.allPhotos).map((p) => p.id));
     _notifyLibraryDataChanged();
     _scheduleWrite();
     final targetVersion = _version;
@@ -4739,6 +4740,7 @@ class AlbumLibraryStore extends ChangeNotifier {
     final previousPersistedVersion = _persistedVersion;
 
     _trashItems.add(createdItem);
+    _revokeSearch(removed.photos.map((p) => p.id));
     _notifyLibraryDataChanged();
     _scheduleWrite();
     final targetVersion = _version;
@@ -5500,6 +5502,7 @@ class AlbumLibraryStore extends ChangeNotifier {
     if (hasOpId) {
       _recordCommittedVaultTransferOpId(cleanOpId);
     }
+    _revokeSearch(removed.map((p) => p.id));
     _notifyLibraryDataChanged();
     _scheduleWrite();
     final normalizedPendingPaths = <String>[];
@@ -5621,6 +5624,7 @@ class AlbumLibraryStore extends ChangeNotifier {
     if (_prefs.clockAlbumFilterId == albumId) {
       _prefs = _prefs.copyWith(clearClockAlbumFilterId: true);
     }
+    _revokeSearch(removed.photos.map((p) => p.id));
     _notifyLibraryDataChanged();
     _releaseAlbumNotifierIfIdle(albumId);
     _scheduleWrite();
@@ -6108,37 +6112,13 @@ class AlbumLibraryStore extends ChangeNotifier {
   /// 生成 `< 20KB` 首屏极速启动摘要（V12.0 M2 `P-05`），严格排除任何暗室与不可公开路径。
   StartupHomeDigest buildStartupDigest() {
     final activePack = activeThemePack;
-    var totalPhotoCount = 0;
-    final cards = <StartupDigestAlbumCard>[];
-    for (final album in _albums) {
-      totalPhotoCount += album.photos.length;
-      if (cards.length >= StartupDigestService.maxCards) {
-        continue;
-      }
-      final coverPhoto = album.coverPhotoOrNull;
-      if (coverPhoto == null) continue;
-      final coverPath = coverPhoto.assetPath.trim();
-      if (!StartupDigestService.isSafePublicCoverPath(coverPath)) {
-        continue;
-      }
-      final sha = coverPhoto.sha256?.trim().toLowerCase();
-      final thumbPath = PhotoImageProviders.cachedDiskThumbnailPath(sha);
-      cards.add(
-        StartupDigestAlbumCard(
-          albumId: album.albumId,
-          title: album.title,
-          coverPath: coverPath,
-          sha256: sha,
-          diskThumbPath:
-              (thumbPath != null &&
-                  StartupDigestService.isSafePublicCoverPath(thumbPath))
-              ? thumbPath
-              : null,
-          photoCount: album.photos.length,
-        ),
-      );
-    }
+    final totalPhotoCount = _albums.fold<int>(0, (n, a) => n + a.photos.length);
+    final cards = StartupDigestService.buildOrderedCards(_albums,
+      sortMode: _sortMode, customOrderIds: _orderIds,
+      diskThumbPathResolver: PhotoImageProviders.cachedDiskThumbnailPath,
+    );
     return StartupHomeDigest(
+      albumSortMode: _sortMode.wireName,
       themePackId: activePack.id.name,
       isDark: activePack.isDark,
       coupleLabel: _coupleLabel,
@@ -6254,6 +6234,8 @@ class AlbumLibraryStore extends ChangeNotifier {
             },
           )
           .toList(),
+      'albumSortMode': _sortMode.wireName,
+      'customAlbumOrderIds': _orderIds,
       'albums': _albums.map((a) => a.toJson()).toList(),
       if (_trashItems.isNotEmpty)
         'trashItems': _trashItems.map((item) => item.toJson()).toList(),
@@ -6658,7 +6640,7 @@ class AlbumLibraryStore extends ChangeNotifier {
     final nextChapterTag = fields['chapterTag'];
     final nextTime = fields['timeLabel'];
     final nextAutoTags = _parseSyncedTagsField(fields);
-    return cur.copyWith(
+    return applyEditFields(cur.copyWith(
       caption: nextCaption,
       location: nextLocation,
       dateLabel: nextDate,
@@ -6668,7 +6650,7 @@ class AlbumLibraryStore extends ChangeNotifier {
       timeLabel: nextTime,
       takenTimeSource: fields['takenTimeSource'],
       autoTags: nextAutoTags,
-    );
+    ), fields);
   }
 
   bool _syncedPhotoContentEquals(PhotoItem a, PhotoItem b) =>
@@ -6686,7 +6668,10 @@ class AlbumLibraryStore extends ChangeNotifier {
       a.takenAtMs == b.takenAtMs &&
       a.createdAtMs == b.createdAtMs &&
       a.fileSizeBytes == b.fileSizeBytes &&
-      listEquals(a.autoTags, b.autoTags);
+      a.originalDate == b.originalDate && a.originalCity == b.originalCity &&
+      a.capturedUtcOffsetMinutes == b.capturedUtcOffsetMinutes &&
+      a.resolvedCity == b.resolvedCity && a.resolvedProvince == b.resolvedProvince &&
+      listEquals(a.customTags, b.customTags) && listEquals(a.autoTags, b.autoTags);
 
   bool _applySyncedPhotoFields(SyncedAlbumMutation m) {
     final targetIds = _collectSyncedTargetPhotoIds(m);
@@ -6854,6 +6839,7 @@ class AlbumLibraryStore extends ChangeNotifier {
         }
       }
       if (removedHere.isEmpty) continue;
+      _revokeSearch(removedHere.map((p) => p.id));
 
       if (primaryRemoved == null) {
         primaryRemoved = removedHere.firstWhere(

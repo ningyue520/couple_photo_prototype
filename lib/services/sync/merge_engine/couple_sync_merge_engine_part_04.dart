@@ -853,7 +853,7 @@ extension CoupleSyncMergeEnginePart04 on CoupleSyncMergeEngine {
           )
         : existing.copyWith(
             sha256: CoupleSyncMergeEngine._minNonEmptyString(existing.sha256, sha256),
-            takenAtMs: CoupleSyncMergeEngine._minNonZero(existing.takenAtMs, incomingTaken),
+            takenAtMs: existing.editFields.containsKey('captureDate') ? existing.takenAtMs : CoupleSyncMergeEngine._minNonZero(existing.takenAtMs, incomingTaken),
             createdAtMs: CoupleSyncMergeEngine._minNonZero(existing.createdAtMs, incomingCreated),
             addedByMemberId: resolvedAddedBy,
             layer: CoupleSyncMergeEngine._mergeLayer(existing.layer, op.layer),
@@ -916,6 +916,10 @@ extension CoupleSyncMergeEnginePart04 on CoupleSyncMergeEngine {
       );
     }
 
+    if ((field.startsWith('customTag:') || field == 'captureDate' || field == 'captureCity') &&
+        !validEditField(field, (op.payload['value'] ?? '').toString())) {
+      return MergeApplyResult(opId: op.opId, outcome: MergeApplyOutcome.staleIgnored, canonicalEntityId: canonicalId);
+    }
     final existing = _photos[canonicalId];
     if (existing != null) {
       final meta = _albums[existing.albumId];

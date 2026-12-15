@@ -152,6 +152,7 @@ class PhotoVisionResult {
   const PhotoVisionResult({
     required this.photoId,
     required this.autoTags,
+    this.fineTags = const [],
     required this.faceCount,
     this.skipped = false,
     this.focusX,
@@ -160,6 +161,7 @@ class PhotoVisionResult {
 
   final String photoId;
   final List<String> autoTags;
+  final List<String> fineTags;
   final int faceCount;
   final bool skipped;
   final double? focusX;
@@ -203,6 +205,9 @@ class PhotoVisionResult {
     return PhotoVisionResult(
       photoId: photoId,
       autoTags: List<String>.unmodifiable(tags),
+      fineTags: raw['fineTags'] is List
+          ? List.unmodifiable((raw['fineTags'] as List).whereType<String>().toSet())
+          : const [],
       faceCount: faceCount,
       skipped: raw['skipped'] == true,
       focusX: focusX,

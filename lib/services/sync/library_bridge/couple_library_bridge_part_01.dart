@@ -119,6 +119,7 @@ extension CoupleLibraryBridgePart01 on CoupleLibraryBridge {
               ),
         );
     }
+    libraryStore.setHiddenSearchIds(hiddenForMePhotoIds);
     final rawAppliedDiaries = data['appliedRemoteDiaryIds'];
     if (rawAppliedDiaries is List) {
       _appliedRemoteDiaryIds
@@ -227,6 +228,7 @@ extension CoupleLibraryBridgePart01 on CoupleLibraryBridge {
     _lastPairedSpaceId = '';
     _appliedRemoteDiaryIds.clear();
     _hiddenForMePhotoIds.clear();
+    libraryStore.setHiddenSearchIds(const []);
     _inFlightBlobDownloads.clear();
     _inFlightPhotoBlobDownloads.clear();
     _inFlightShaBackfillKeys.clear();

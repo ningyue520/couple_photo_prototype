@@ -712,6 +712,7 @@ extension CoupleLibraryBridgePart04 on CoupleLibraryBridge {
         _hiddenForMePhotoIds.remove(canonical);
       }
     }
+    libraryStore.setHiddenSearchIds(hiddenForMePhotoIds);
     coupleSpaceStore.requestPersist();
     if (!isSyncActive || !_isAlbumDeliverable(albumId)) {
       if (layerForAlbum(albumId) == SpaceIsolationLayer.personal) {
