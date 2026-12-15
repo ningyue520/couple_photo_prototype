@@ -664,7 +664,7 @@ void main() {
       expect(s.mem.extraHeartsFor('p_a'), 8);
     });
 
-    test('首次互动落盘后图库失败，失败后给源项 B 新增红心再重试：对账检测互动版本漂移中止，0 漏移丢心', () async {
+    test('首次互动落盘后图库失败，幸存者 B 新增 4 颗心后重试成功，完整保留 9 颗心', () async {
       final s = await createLoadedStores();
       final bytes = List<int>.generate(4096, (i) => (i * 15 + 1) & 0xFF);
       final sha = _sha256Hex(bytes);
@@ -746,14 +746,14 @@ void main() {
         fileDeleter: _realDiskDelete,
       );
 
-      expect(retryRes.mergedGroupCount, 0);
-      expect(retryRes.abortedDriftCount, 1);
-      expect(
-        retryRes.protectionReasons[sha],
-        'interaction_revision_drifted_after_partial_merge',
-      );
-      expect(s.lib.albumById(album.albumId)!.photos.length, 2);
+      expect(retryRes.mergedGroupCount, 1);
+      expect(retryRes.abortedDriftCount, 0);
+      expect(retryRes.removedSameAlbumPhotoCount, 1);
+      expect(s.lib.albumById(album.albumId)!.photos.single.id, 'rv_b');
+      expect(s.mem.extraHeartsFor('rv_a'), 0);
+      expect(s.mem.extraHeartsFor('rv_b'), 9);
       expect(s.mem.extraHeartsFor('rv_a') + s.mem.extraHeartsFor('rv_b'), 9);
+      expect(s.mem.totalExtraHeartsNotifier.value, 9);
     });
 
     test('expectedLibraryRevision 提交比对与同 ID 幸存者并发编辑按字段回滚', () async {
