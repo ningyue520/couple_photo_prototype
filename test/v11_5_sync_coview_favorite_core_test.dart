@@ -16,7 +16,7 @@ import 'package:couple_photo_prototype/utils/image_providers.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
 
-import 'v12_2_stage1_r4_control_frame_e2ee_test.dart' show controlChannel;
+import 'v12_2_stage1_r4_control_frame_e2ee_test.dart' show controlChannel, fixtureFrame;
 
 Future<ExtractedPhotoPalette> _stubPalette(String _) async =>
     const ExtractedPhotoPalette(
@@ -2104,11 +2104,12 @@ void main() {
         final sha = SyncCryptoHelper.sha256BytesHex(payload);
 
         // 1. 乱序先投递 blob_chunk_end，再乱序投递 part 2 -> 0 -> 1，必须 100% 比特级重组
+        var sequence = 0;
         void injectFrame(Map<String, Object?> body) {
           lan.handleNativeEvent(<String, Object?>{
             'type': 'lan_frame',
             'peerId': 'dev_peer_b',
-            'payloadBytes': Uint8List.fromList(utf8.encode(jsonEncode(body))),
+            'payloadBytes': fixtureFrame(body, sender: 'dev_peer_b', recipient: 'dev_a', sequence: ++sequence),
           });
         }
 

@@ -1230,7 +1230,7 @@ class LanRealtimeTransport
   final bool persistentResume;
   late final _disk = LanPersistentResumeStore(_channel);
   Future<void> _stagingTail = Future<void>.value();
-  int _pendingStageChars = 0;
+  int _pendingStageBytes = 0;
   int _pendingStageFrames = 0;
   final _resumeOffsets = <String, int>{};
   final _retried = <String>{};
@@ -3569,32 +3569,11 @@ class LanRealtimeTransport
         return chunkRes;
       }
 
-      final Uint8List wireBytes = listenNativeEventChannel
-          ? Uint8List.fromList(
-              utf8.encode(
-                jsonEncode(<String, Object?>{
-                  'frameKind': 'blob_put',
-                  'spaceId': _config!.spaceId,
-                  'blobHash': normalizedHash,
-                  'tier': tier.storageValue,
-                  'cipherSha256': cipherSha256,
-                  'encryptedB64': base64Encode(encryptedBytes),
-                }),
-              ),
-            )
-          : encryptedBytes;
-      final raw = await _channel.invokeMapMethod<Object?, Object?>(
-        'sendLanFrame',
-        <String, Object?>{
-          'spaceId': _config!.spaceId,
-          'peerId': ?singlePeerId,
-          'frameKind': 'blob_put',
-          'blobHash': normalizedHash,
-          'tier': tier.storageValue,
-          'payloadBytes': wireBytes,
-          'chunkSizeBytes': chunkSizeBytes,
-        },
-      );
+      final raw = await _sendMediaFrame(singlePeerId, 'blob_put', {
+        'blobHash': normalizedHash,
+        'tier': tier.storageValue,
+        'cipherSha256': cipherSha256,
+      }, encryptedBytes);
       final ok = _lanBool(raw?['ok']);
       if (_isUnverifiedSpaceUnboundMap(raw)) {
         _recordUnverifiedUnbind(
@@ -3741,6 +3720,15 @@ class LanRealtimeTransport
     }
     onBlobUploadProgress?.call(blobHash, tier, resumedFromBytes, totalBytes, resumedFromBytes);
 
+    final descriptor = {
+      'transferId': transferId,
+      'blobHash': blobHash,
+      'tier': tier.storageValue,
+      if (disk) 'chunkBytes': safeChunkLen,
+      'totalParts': totalParts,
+      'totalBytes': totalBytes,
+      'cipherSha256': cipherSha256,
+    };
     for (var partIndex = startPartIndex; partIndex < totalParts; partIndex++) {
       if (_disposed || !identical(cfg, _config)) {
         return SyncBlobTransferResult.failure(
@@ -3752,38 +3740,11 @@ class LanRealtimeTransport
       final start = partIndex * safeChunkLen;
       final end = min(start + safeChunkLen, totalBytes);
       final slice = Uint8List.sublistView(encryptedBytes, start, end);
-      final partWire = Uint8List.fromList(
-        utf8.encode(
-          jsonEncode(<String, Object?>{
-            'protocolVersion': kCoupleSyncProtocolVersion,
-            'frameKind': 'blob_chunk_part',
-            'spaceId': cfg.spaceId,
-            'transferId': transferId,
-            'blobHash': blobHash,
-            'tier': tier.storageValue,
-            'partIndex': partIndex,
-            if (disk) 'chunkBytes': safeChunkLen,
-          'totalParts': totalParts,
-            'totalBytes': totalBytes,
-            'cipherSha256': cipherSha256,
-            'chunkB64': base64Encode(slice),
-          }),
-        ),
-      );
-      final raw = await _channel.invokeMapMethod<Object?, Object?>(
-        'sendLanFrame',
-        <String, Object?>{
-          'spaceId': cfg.spaceId,
-          'peerId': ?targetPeerId,
-          'frameKind': 'blob_chunk_part',
-          'blobHash': blobHash,
-          'tier': tier.storageValue,
-          'transferId': transferId,
-          'partIndex': partIndex,
-          'totalParts': totalParts,
-          'payloadBytes': partWire,
-        },
-      );
+      final raw = await _sendMediaFrame(targetPeerId, 'blob_chunk_part', {
+        ...descriptor,
+        'partIndex': partIndex,
+        'partSha256': SyncCryptoHelper.sha256BytesHex(slice),
+      }, slice);
       if (_isUnverifiedSpaceUnboundMap(raw)) {
         _recordUnverifiedUnbind(
           spaceId: cfg.spaceId,
@@ -3857,35 +3818,7 @@ class LanRealtimeTransport
       }
     }
 
-    final endWire = Uint8List.fromList(
-      utf8.encode(
-        jsonEncode(<String, Object?>{
-          'protocolVersion': kCoupleSyncProtocolVersion,
-          'frameKind': 'blob_chunk_end',
-          'spaceId': cfg.spaceId,
-          'transferId': transferId,
-          'blobHash': blobHash,
-          'tier': tier.storageValue,
-          if (disk) 'chunkBytes': safeChunkLen,
-          'totalParts': totalParts,
-          'totalBytes': totalBytes,
-          'cipherSha256': cipherSha256,
-        }),
-      ),
-    );
-    final endRaw = await _channel.invokeMapMethod<Object?, Object?>(
-      'sendLanFrame',
-      <String, Object?>{
-        'spaceId': cfg.spaceId,
-        'peerId': ?targetPeerId,
-        'frameKind': 'blob_chunk_end',
-        'blobHash': blobHash,
-        'tier': tier.storageValue,
-        'transferId': transferId,
-        'totalParts': totalParts,
-        'payloadBytes': endWire,
-      },
-    );
+    final endRaw = await _sendMediaFrame(targetPeerId, 'blob_chunk_end', descriptor);
     if (_isUnverifiedSpaceUnboundMap(endRaw)) {
       _recordUnverifiedUnbind(
         spaceId: cfg.spaceId,
@@ -3997,14 +3930,14 @@ class LanRealtimeTransport
         !_connectedPeerIds.contains(peer) || !LanAddressGuard.isSafeIdentifier(id)) {
       return;
     }
-    // A stalled disk must not retain an unbounded chain of encoded frames.
-    final payload = frame['chunkB64'];
-    final chars = payload is String ? payload.length : 0;
-    if (_pendingStageFrames >= 256 || _pendingStageChars + chars > 48 * 1024 * 1024 ||
+    // Share the backlog budget with pending authenticated descriptors.
+    final payload = frame['verifiedChunk'];
+    final size = payload is Uint8List ? payload.length : 0;
+    if (_pendingStageFrames >= 256 || _pendingStageBytes + size > 48 * 1024 * 1024 ||
         _asInt(frame['totalBytes']) > _cipherLimit(SyncBlobTier.fromStorage(_lanTrimmedString(frame['tier'])))) {
       return;
     }
-    _pendingStageChars += chars;
+    _pendingStageBytes += size;
     _pendingStageFrames++;
     final query = kind == 'blob_resume_query';
     final finish = kind == 'blob_chunk_end';
@@ -4082,7 +4015,7 @@ class LanRealtimeTransport
       // A disconnected peer must not poison the serial append chain.
     }).whenComplete(() {
       _pendingStageFrames--;
-      _pendingStageChars -= chars;
+      _pendingStageBytes -= size;
     });
   }
 
@@ -5058,65 +4991,8 @@ class LanRealtimeTransport
         );
         return;
       }
-      if ((kind == 'blob_put' || kind == 'blob_response') &&
-          decoded['blobHash'] is String &&
-          decoded['encryptedB64'] is String) {
-        final spaceId = _lanTrimmedString(decoded['spaceId']);
-        if (_config == null ||
-            (spaceId.isNotEmpty && spaceId != _config!.spaceId)) {
-          return;
-        }
-        final tier = SyncBlobTier.fromStorage(
-          _lanNullableTrimmedString(decoded['tier']),
-        );
-        final hash = LanAddressGuard.normalizeBlobKeyForTier(
-          _lanTrimmedString(decoded['blobHash']),
-          tier,
-        );
-        if (!LanAddressGuard.isValidBlobKeyForTier(hash, tier)) return;
-        final rawBytes = Uint8List.fromList(
-          base64Decode(_lanTrimmedString(decoded['encryptedB64'])),
-        );
-        if (rawBytes.length < 28) return;
-        final expectedCipherSha = _lanNullableTrimmedString(
-          decoded['cipherSha256'],
-        )?.toLowerCase();
-        if (expectedCipherSha != null) {
-          if (!LanAddressGuard.isValidBlobHash(expectedCipherSha) ||
-              !SyncCryptoHelper.constantTimeEquals(
-                utf8.encode(SyncCryptoHelper.sha256BytesHex(rawBytes)),
-                utf8.encode(expectedCipherSha),
-              )) {
-            return;
-          }
-        } else if (verifyBlobHashAsCipherSha256 &&
-            LanAddressGuard.isValidBlobHash(hash)) {
-          final actualCipherSha = SyncCryptoHelper.sha256BytesHex(rawBytes);
-          if (!SyncCryptoHelper.constantTimeEquals(
-            utf8.encode(actualCipherSha),
-            utf8.encode(hash),
-          )) {
-            return;
-          }
-        }
-        _deliverVerifiedInboundBlob(
-          blobHash: hash,
-          tier: tier,
-          rawBytes: rawBytes,
-        );
-        return;
-      }
-      if (persistentResume && sourcePeerId != null && decoded['chunkBytes'] != null &&
-          (kind == 'blob_chunk_part' || kind == 'blob_chunk_end')) {
-        _stageFrame(sourcePeerId, kind, decoded);
-        return;
-      }
-      if (kind == 'blob_chunk_part') {
-        _ingestInboundBlobChunkPart(decoded, sourcePeerId);
-        return;
-      }
-      if (kind == 'blob_chunk_end') {
-        _ingestInboundBlobChunkEnd(decoded, sourcePeerId);
+      if (_mediaKinds.contains(kind)) {
+        if (sourcePeerId != null) _queueMediaFrame(sourcePeerId, kind, decoded, data.length);
         return;
       }
       if (kind == 'blob_get' || kind == 'blob_resume_query' || kind == 'blob_resume_reply') {
@@ -5466,15 +5342,8 @@ class LanRealtimeTransport
         totalBytes > _cipherLimit(tier)) {
       return;
     }
-    final chunkB64 = _lanTrimmedString(decoded['chunkB64']);
-    if (chunkB64.isEmpty) return;
-    final Uint8List chunkBytes;
-    try {
-      chunkBytes = Uint8List.fromList(base64Decode(chunkB64));
-    } catch (_) {
-      return;
-    }
-    if (chunkBytes.isEmpty || chunkBytes.length > totalBytes) return;
+    final chunkBytes = decoded['verifiedChunk'];
+    if (chunkBytes is! Uint8List || chunkBytes.isEmpty || chunkBytes.length > totalBytes) return;
 
     final nowMs = _nowMsProvider();
     _evictStaleBlobChunkAssemblies(nowMs);
@@ -5696,30 +5565,12 @@ class LanRealtimeTransport
       return;
     }
 
-    final frameBytes = Uint8List.fromList(
-      utf8.encode(
-        jsonEncode(<String, Object?>{
-          'frameKind': 'blob_response',
-          'spaceId': _config!.spaceId,
-          'blobHash': blobHash,
-          'tier': tier.storageValue,
-          'cipherSha256': cipherSha256,
-          'encryptedB64': base64Encode(encrypted),
-        }),
-      ),
-    );
     try {
-      await _channel.invokeMapMethod<Object?, Object?>(
-        'sendLanFrame',
-        <String, Object?>{
-          'spaceId': _config!.spaceId,
-          'peerId': ?effectivePeerId,
-          'frameKind': 'blob_response',
-          'blobHash': blobHash,
-          'tier': tier.storageValue,
-          'payloadBytes': frameBytes,
-        },
-      );
+      await _sendMediaFrame(effectivePeerId, 'blob_response', {
+        'blobHash': blobHash,
+        'tier': tier.storageValue,
+        'cipherSha256': cipherSha256,
+      }, encrypted);
     } catch (_) {
       // 回传失败静默忽略，由对端按需重试
     }

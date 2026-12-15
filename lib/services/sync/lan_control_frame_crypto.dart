@@ -1,6 +1,16 @@
 part of 'lan_realtime_transport.dart';
 
+const _mediaKinds = {
+  'blob_chunk_part',
+  'blob_chunk_end',
+  'blob_put',
+  'blob_response',
+};
+
 class _ControlFrames {
+  Future<void> mediaTail = Future.value();
+  int queued = 0;
+  int queuedBytes = 0;
   int nextSequence = 0;
   final _received = <(String, String), Set<int>>{};
 
@@ -20,8 +30,9 @@ extension _LanControlFrameCrypto on LanRealtimeTransport {
   Future<Map<Object?, Object?>?> _sendSealedControlFrame(
     String peer,
     String kind,
-    Map<String, Object?> body,
-  ) async {
+    Map<String, Object?> body, {
+    String? data,
+  }) async {
     final config = _config;
     if (config == null) return null;
     final session = await partnerProofSession(peer);
@@ -53,9 +64,63 @@ extension _LanControlFrameCrypto on LanRealtimeTransport {
       'spaceId': config.spaceId,
       'peerId': peer,
       'frameKind': kind,
+      // Local progress bookkeeping only. The wire index is the random envelope ID.
+      if (kind == 'blob_chunk_part') 'partIndex': body['partIndex'],
       'payloadBytes': Uint8List.fromList(
-        utf8.encode(jsonEncode({'frameKind': kind, 'sealed': sealed})),
+        utf8.encode(
+          jsonEncode({'frameKind': kind, 'sealed': sealed, 'data': ?data}),
+        ),
       ),
+    });
+  }
+
+  Future<Map<Object?, Object?>?> _sendMediaFrame(
+    String? target,
+    String kind,
+    Map<String, Object?> body, [
+    Uint8List? bytes,
+  ]) async {
+    final config = _config;
+    final peers = target == null ? _connectedPeerIds.toList() : [target];
+    final data = bytes == null ? null : base64Encode(bytes);
+    Map<Object?, Object?>? result;
+    for (final peer in peers) {
+      if (!identical(config, _config) || !_connectedPeerIds.contains(peer)) {
+        return null;
+      }
+      result = await _sendSealedControlFrame(peer, kind, body, data: data);
+      if (!_lanBool(result?['ok'])) return result;
+    }
+    return result;
+  }
+
+  // A later native decrypt must never overtake an earlier append.
+  void _queueMediaFrame(String peer, String kind, Map wire, int wireBytes) {
+    final sealed = wire['sealed'];
+    final data = wire['data'];
+    final end = kind == 'blob_chunk_end';
+    if (sealed is! Map ||
+        !_connectedPeerIds.contains(peer) ||
+        (end ? wire.length != 2 : wire.length != 3 || data is! String)) {
+      return;
+    }
+    final state = _controlFrames;
+    final config = _config;
+    if (state.queued + _pendingStageFrames >= 256 ||
+        state.queuedBytes + _pendingStageBytes + wireBytes > 48 * 1024 * 1024) {
+      return;
+    }
+    state.queued++;
+    state.queuedBytes += wireBytes;
+    state.mediaTail = state.mediaTail.then((_) async {
+      try {
+        if (identical(config, _config) && !_disposed) {
+          await _receiveSealedControlFrame(peer, kind, sealed, data: data);
+        }
+      } finally {
+        state.queued--;
+        state.queuedBytes -= wireBytes;
+      }
     });
   }
 
@@ -96,8 +161,9 @@ extension _LanControlFrameCrypto on LanRealtimeTransport {
   Future<void> _receiveSealedControlFrame(
     String peer,
     String kind,
-    Map raw,
-  ) async {
+    Map raw, {
+    String? data,
+  }) async {
     final config = _config;
     if (config == null ||
         !_connectedPeerIds.contains(peer) ||
@@ -132,7 +198,38 @@ extension _LanControlFrameCrypto on LanRealtimeTransport {
           body['recipient'] != config.deviceId ||
           body['session'] != session ||
           body['seq'] is! int ||
-          !_controlFrames.accept(peer, session, body['seq'] as int)) {
+          !_connectedPeerIds.contains(peer)) {
+        return;
+      }
+      final part = kind == 'blob_chunk_part';
+      final single = kind == 'blob_put' || kind == 'blob_response';
+      Uint8List? bytes;
+      if (part || single) {
+        if (data == null) return;
+        bytes = base64Decode(data);
+        final expected = body[part ? 'partSha256' : 'cipherSha256'];
+        if (SyncCryptoHelper.sha256BytesHex(bytes) != expected) return;
+      }
+      if (!_controlFrames.accept(peer, session, body['seq'] as int)) return;
+      if (single && bytes != null) {
+        final tier = SyncBlobTier.fromStorage(
+          _lanNullableTrimmedString(body['tier']),
+        );
+        final hash = LanAddressGuard.normalizeBlobKeyForTier(
+          _lanTrimmedString(body['blobHash']),
+          tier,
+        );
+        if (body['blobHash'] is! String ||
+            !LanAddressGuard.isValidBlobKeyForTier(hash, tier) ||
+            bytes.length < 28 ||
+            bytes.length > _cipherLimit(tier)) {
+          return;
+        }
+        _deliverVerifiedInboundBlob(
+          blobHash: hash,
+          tier: tier,
+          rawBytes: bytes,
+        );
         return;
       }
       if (kind == 'blob_get') {
@@ -156,6 +253,17 @@ extension _LanControlFrameCrypto on LanRealtimeTransport {
       }
       final id = _lanTrimmedString(body['transferId']);
       if (!LanAddressGuard.isSafeIdentifier(id)) return;
+      if (part || kind == 'blob_chunk_end') {
+        if (part) body['verifiedChunk'] = bytes;
+        if (persistentResume && body['chunkBytes'] != null) {
+          _stageFrame(peer, kind, body);
+        } else if (part) {
+          _ingestInboundBlobChunkPart(body, peer);
+        } else {
+          _ingestInboundBlobChunkEnd(body, peer);
+        }
+        return;
+      }
       if (kind == 'blob_resume_query') {
         if (persistentResume && body['chunkBytes'] != null) {
           _stageFrame(peer, kind, body);

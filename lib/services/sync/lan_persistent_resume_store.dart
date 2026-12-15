@@ -74,7 +74,7 @@ class LanPersistentResumeStore {
         'finish': finish,
         if (append) ...{
           'partIndex': index,
-          'data': base64Decode(frame['chunkB64'] as String),
+          'data': frame['verifiedChunk'] as Uint8List,
         },
       },
     );

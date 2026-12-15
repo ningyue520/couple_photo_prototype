@@ -62,6 +62,48 @@ Object? controlChannel(MethodCall call, {String? session = 'authenticated'}) {
   };
 }
 
+Uint8List fixtureFrame(
+  Map<String, Object?> input, {
+  required String sender,
+  required String recipient,
+  required int sequence,
+  String session = 'authenticated',
+}) {
+  final body = {...input};
+  final data = body.remove('chunkB64') as String?;
+  final kind = body.remove('frameKind');
+  final header = {
+    'algorithm': 'AES-256-GCM',
+    'keyVersion': 1,
+    'senderMemberId': 'member_fixture',
+    'senderDeviceId': sender,
+    'envelopeId': 'ctrl_fixture_$sequence',
+    'sentAtMs': 1,
+  };
+  final sealed = controlChannel(
+    MethodCall('encryptEnvelope', {
+      ...header,
+      'spaceId': body['spaceId'],
+      'opsJson': jsonEncode({
+        ...body,
+        'recipient': recipient,
+        'session': session,
+        'kind': kind,
+        'seq': sequence,
+        if (data != null)
+          'partSha256': SyncCryptoHelper.sha256BytesHex(base64Decode(data)),
+      }),
+    }),
+  ) as Map;
+  return utf8.encode(
+    jsonEncode({
+      'frameKind': kind,
+      'sealed': {...header, ...sealed}..remove('aadB64'),
+      'data': ?data,
+    }),
+  );
+}
+
 const _space = 'private_space_123';
 const _tier = SyncBlobTier.original;
 const _controls = {'blob_get', 'blob_resume_query', 'blob_resume_reply'};
@@ -78,11 +120,14 @@ void _deliver(LanRealtimeTransport lan, String? sender, Uint8List bytes) {
 
 class _Pair {
   final devices = <String, LanRealtimeTransport>{};
+  final frames = <Map>[];
   final sent = <Map>[];
   final parts = <int>[];
   final staged = BytesBuilder();
   int resolutions = 0;
   int queries = 0;
+  int finishes = 0;
+  int appends = 0;
   String? session = 'authenticated';
   bool failCrypto = false;
   bool rotateDuringSeal = false;
@@ -132,10 +177,12 @@ class _Pair {
             }
             return controlChannel(call, session: session);
           case 'appendSyncStagingChunk':
+            appends++;
             staged.add(args['data'] as Uint8List);
             return {'bytes': staged.length};
           case 'querySyncStagingContiguousBytes':
             if (args['finish'] != true) queries++;
+            if (args['finish'] == true) finishes++;
             return {
               'bytes': staged.length,
               if (args['finish'] == true) 'data': staged.takeBytes(),
@@ -143,6 +190,7 @@ class _Pair {
           case 'sendLanFrame':
             final kind = args['frameKind'];
             final data = args['payloadBytes'] as Uint8List;
+            frames.add(args);
             if (_controls.contains(kind)) sent.add(args);
             if (kind == 'blob_chunk_part') parts.add(args['partIndex'] as int);
             if (forward) {
@@ -180,7 +228,7 @@ class _Pair {
     }
     b.onResolveLocalEncryptedBlob = (hash, tier) async {
       resolutions++;
-      return _bytes;
+      return tier == SyncBlobTier.thumbnail ? _bytes.sublist(0, 128) : _bytes;
     };
   }
 }
@@ -192,6 +240,170 @@ void main() {
     pair = _Pair();
     await pair.start();
   });
+  test('capture every retry frame for original motion thumbnail', () async {
+    final forbidden = <String>{_space, _hash, 'authenticated'};
+    for (final tier in [_tier, SyncBlobTier.motion, SyncBlobTier.thumbnail]) {
+      final received = pair.a.inboundBlobs.first;
+      final expected = tier == SyncBlobTier.thumbnail
+          ? _bytes.sublist(0, 128)
+          : _bytes;
+      forbidden.add(SyncCryptoHelper.sha256BytesHex(expected));
+      await pair.a.retryInvalidStagedBlob(_hash, tier);
+      expect(
+        (await received.timeout(const Duration(seconds: 3))).encryptedBytes,
+        expected,
+      );
+    }
+    expect(pair.frames.map((f) => f['frameKind']), [
+      for (var i = 0; i < 2; i++) ...[
+        ..._controls,
+        ...List.filled(3, 'blob_chunk_part'),
+        'blob_chunk_end',
+      ],
+      'blob_get',
+      'blob_response',
+    ]);
+    final opaqueIds = <String>{};
+    final raws = <String>[];
+    for (final frame in pair.frames) {
+      final raw = utf8.decode(frame['payloadBytes'] as Uint8List);
+      raws.add(raw);
+      final wire = jsonDecode(raw) as Map;
+      final envelope = wire['sealed'] as Map;
+      final opaque = envelope['envelopeId'] as String;
+      expect(opaque, startsWith('ctrl_'));
+      expect(opaqueIds.add(opaque), isTrue);
+      expect(envelope.containsKey('aadB64'), isFalse);
+      final body = openControl(envelope, _space);
+      expect(body['kind'], frame['frameKind']);
+      for (final key in ['partSha256', 'cipherSha256']) {
+        if (body[key] case final String digest) forbidden.add(digest);
+      }
+      if (body['transferId'] case final String id) forbidden.add(id);
+      stdout.writeln('${frame['frameKind']} keys=${wire.keys.join(',')}');
+    }
+    stdout.writeln('frames=${raws.length}');
+    for (final raw in raws) {
+      for (final key in [
+        'spaceId',
+        'blobHash',
+        'transferId',
+        'cipherSha256',
+        'partSha256',
+        'partIndex',
+        'totalParts',
+        'chunkBytes',
+        'totalBytes',
+        'tier',
+      ]) {
+        expect(raw, isNot(contains('"$key"')));
+      }
+      for (final value in forbidden) {
+        expect(
+          raw.contains(value),
+          isFalse,
+          reason: 'metadata exposed in ${jsonDecode(raw)['frameKind']}',
+        );
+      }
+      expect(
+        (jsonDecode(raw) as Map).keys,
+        everyElement(isIn(['frameKind', 'sealed', 'data'])),
+      );
+    }
+  });
+
+  test(
+    'directed blob_put seals metadata and delivers identical ciphertext',
+    () async {
+      final data = _bytes.sublist(0, 128);
+      final hash = SyncCryptoHelper.sha256BytesHex(data);
+      final received = pair.b.inboundBlobs.first;
+      expect(
+        (await pair.a.uploadBlob(
+          blobHash: hash,
+          tier: SyncBlobTier.thumbnail,
+          encryptedBytes: data,
+        )).ok,
+        isTrue,
+      );
+      expect(
+        (await received.timeout(const Duration(seconds: 2))).encryptedBytes,
+        data,
+      );
+      final raw = utf8.decode(pair.frames.single['payloadBytes'] as Uint8List);
+      expect(raw, isNot(contains(hash)));
+      expect(raw, isNot(contains(_space)));
+      final wire = jsonDecode(raw) as Map;
+      expect(wire.keys, unorderedEquals(['frameKind', 'sealed', 'data']));
+      expect(wire['frameKind'], 'blob_put');
+      expect(openControl(wire['sealed'] as Map, _space)['cipherSha256'], hash);
+    },
+  );
+
+  for (final kind in ['blob_chunk_part', 'blob_chunk_end']) {
+    test(
+      '$kind rejects plaintext, tamper, cross-session, wrong recipient and replay before disk',
+      () async {
+        final part = kind == 'blob_chunk_part';
+        final body = {
+          'spaceId': _space,
+          'frameKind': kind,
+          'transferId': 'bt_fixture',
+          'blobHash': _hash,
+          'tier': 'original',
+          'chunkBytes': 400,
+          'totalBytes': 1200,
+          'totalParts': 3,
+          'cipherSha256': _hash,
+          if (part) 'partIndex': 0,
+          if (part) 'chunkB64': base64Encode(_bytes.sublist(0, 400)),
+        };
+        Uint8List frame({
+          String recipient = 'dev_a',
+          String session = 'authenticated',
+        }) => fixtureFrame(
+          body,
+          sender: 'dev_b',
+          recipient: recipient,
+          sequence: 1,
+          session: session,
+        );
+        final valid = frame();
+        final wire = jsonDecode(utf8.decode(valid)) as Map;
+        final sealed = wire['sealed'] as Map;
+        final tag = base64Decode(sealed['authTagB64'] as String);
+        tag[0] ^= 1;
+        void inject(Uint8List bytes) => _deliver(pair.a, 'dev_b', bytes);
+        int writes() => part ? pair.appends : pair.finishes;
+        inject(utf8.encode(jsonEncode(body)));
+        inject(frame(session: 'stale'));
+        inject(frame(recipient: 'dev_c'));
+        inject(
+          utf8.encode(
+            jsonEncode({
+              ...wire,
+              'sealed': {...sealed, 'authTagB64': base64Encode(tag)},
+            }),
+          ),
+        );
+        if (part) {
+          inject(
+            utf8.encode(
+              jsonEncode({...wire, 'data': base64Encode(Uint8List(400))}),
+            ),
+          );
+        }
+        await Future<void>.delayed(const Duration(milliseconds: 20));
+        expect(writes(), 0);
+        if (!part) pair.staged.add(_bytes);
+        inject(valid);
+        inject(valid);
+        await Future<void>.delayed(const Duration(milliseconds: 20));
+        expect(writes(), 1);
+      },
+    );
+  }
+
   test('retry and download exchange only directed sealed controls', () async {
     pair.injectPlainReply = true;
     final retry = pair.a.inboundBlobs.first;

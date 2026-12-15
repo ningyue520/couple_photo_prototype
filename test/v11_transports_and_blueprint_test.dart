@@ -198,10 +198,12 @@ for(final name in ['cloud','webdav']) { expect(File('lib/services/sync/${name}_s
     const channel = MethodChannel('test/lan_couple_sync_channel');
     late List<MethodCall> methodCalls;
     late Map<String, Uint8List> nativeBlobStore;
+    late List<String> connectedPeers;
 
     setUp(() {
       methodCalls = <MethodCall>[];
       nativeBlobStore = <String, Uint8List>{};
+      connectedPeers = [];
       TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger
           .setMockMethodCallHandler(channel, (MethodCall call) async {
             methodCalls.add(call);
@@ -292,8 +294,13 @@ for(final name in ['cloud','webdav']) { expect(File('lib/services/sync/${name}_s
                   };
                 }
                 if (frameKind == 'blob_put') {
-                  final hash = args['blobHash'] as String;
-                  final bytes = args['payloadBytes'] as Uint8List;
+                  final wire = jsonDecode(utf8.decode(args['payloadBytes'] as Uint8List)) as Map;
+                  final body = openControl(wire['sealed'] as Map, args['spaceId'] as String);
+                  final hash = body['blobHash'] as String;
+                  final bytes = base64Decode(wire['data'] as String);
+                  if (SyncCryptoHelper.sha256BytesHex(bytes) != body['cipherSha256']) {
+                    return {'ok': false};
+                  }
                   final existed = nativeBlobStore.containsKey(hash);
                   nativeBlobStore[hash] = Uint8List.fromList(bytes);
                   return <String, Object?>{
@@ -329,6 +336,7 @@ for(final name in ['cloud','webdav']) { expect(File('lib/services/sync/${name}_s
               case 'listDiscoveredPeers':
                 return <String, Object?>{
                   'running': true,
+                  if (connectedPeers.isNotEmpty) 'connectedPeers': connectedPeers,
                   'discoveredPeers': <Map<String, Object?>>[
                     <String, Object?>{
                       'deviceId': 'dev_partner_pad',
@@ -658,6 +666,7 @@ for(final name in ['cloud','webdav']) { expect(File('lib/services/sync/${name}_s
       final transport = LanRealtimeTransport(channel: channel);
       addTearDown(transport.dispose);
 
+      connectedPeers.add('dev_partner_pad');
       final blobBytes = _makeEncryptedBlob('policy-blob', length: 128);
       final blobHash = SyncCryptoHelper.digestHex('policy-blob');
 

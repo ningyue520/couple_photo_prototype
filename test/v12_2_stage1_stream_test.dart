@@ -1,11 +1,9 @@
-import 'dart:convert';
-
 import 'package:couple_photo_prototype/services/sync/couple_sync_protocol.dart';
 import 'package:couple_photo_prototype/services/sync/lan_realtime_transport.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
 
-import 'v12_2_stage1_r4_control_frame_e2ee_test.dart' show controlChannel;
+import 'v12_2_stage1_r4_control_frame_e2ee_test.dart' show controlChannel, fixtureFrame;
 
 void main() {
   TestWidgetsFlutterBinding.ensureInitialized();
@@ -57,21 +55,17 @@ void main() {
                 lan.handleNativeEvent({
                   'type': 'lan_frame',
                   'peerId': peer,
-                  'payloadBytes': Uint8List.fromList(
-                    utf8.encode(
-                      jsonEncode({
-                        'frameKind': 'blob_chunk_end',
-                        'spaceId': space,
-                        'transferId': 'bt_test',
-                        'blobHash': hash,
-                        'cipherSha256': cipher,
-                        'tier': tier.storageValue,
-                        'totalBytes': 33554432,
-                        'chunkBytes': 1048576,
-                        'totalParts': 32,
-                      }),
-                    ),
-                  ),
+                  'payloadBytes': fixtureFrame({
+                    'frameKind': 'blob_chunk_end',
+                    'spaceId': space,
+                    'transferId': 'bt_test',
+                    'blobHash': hash,
+                    'cipherSha256': cipher,
+                    'tier': tier.storageValue,
+                    'totalBytes': 33554432,
+                    'chunkBytes': 1048576,
+                    'totalParts': 32,
+                  }, sender: peer, recipient: 'local_12', sequence: 1),
                 });
               }
               return {'ok': true};

@@ -52,4 +52,31 @@ class LanControlFrameGuardTest {
             assertSame(bytes, LanControlFrameGuard.requirePayload(kind, bytes, "peer"))
         }
     }
+
+    @Test fun mediaRequiresMatchingDirectedSealedDescriptor() {
+        for (kind in listOf("blob_chunk_end", "blob_chunk_part", "blob_put", "blob_response")) {
+            val descriptor = frame(kind)
+            val withData = descriptor.dropLast(1) + ""","data":"YWJjZA=="}"""
+            val end = kind == "blob_chunk_end"
+            val valid = if (end) descriptor else withData
+            val bytes = valid.toByteArray()
+            assertSame(bytes, LanControlFrameGuard.requirePayload(kind, bytes, "peer"))
+            reject(if (end) withData else descriptor, kind)
+            reject(valid, kind, null)
+            if (!end) reject(valid.replace("YWJjZA==", "not valid"), kind)
+            reject(valid.dropLast(1) + ""","transferId":"bt_leaked"}""", kind)
+            reject("""{"frameKind":"$kind","spaceId":"leaked"}""", kind)
+            reject(valid, "sync_hello")
+            reject(valid, "unknown")
+        }
+    }
+
+    @Test fun allowsOtherKnownHeadersWithoutRelabelingMedia() {
+        for (kind in listOf("sync_hello", "envelopes", "co_view", "space_unbound", "pair_ack")) {
+            val json = """{"protocolVersion":1,"frameKind":"$kind","spaceId":"x"}"""
+            val bytes = json.toByteArray()
+            assertSame(bytes, LanControlFrameGuard.requirePayload(kind, bytes, null))
+            reject(json.dropLast(1) + ""","frameKind":"blob_put"}""", kind)
+        }
+    }
 }

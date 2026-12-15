@@ -204,7 +204,12 @@ internal fun CoupleSyncChannelController.handleConnectLanPeerImpl(call: MethodCa
 // Accept only the flat JSON object emitted by EncryptedCoViewEnvelope.toJson.
 // Parsing from the current offset rejects duplicate keys and trailing data.
 internal object LanControlFrameGuard {
-    private val kinds = setOf("blob_get", "blob_resume_query", "blob_resume_reply", "blob_has_query", "blob_has_reply")
+    private val dataKinds = setOf("blob_chunk_part", "blob_put", "blob_response")
+    private val kinds = dataKinds + setOf(
+        "blob_get", "blob_resume_query", "blob_resume_reply", "blob_has_query", "blob_has_reply", "blob_chunk_end",
+    )
+    private val otherKinds = setOf("sync_hello", "envelopes", "co_view", "space_unbound", "pair_ack")
+    private val dataToken = Regex("""\s*"[A-Za-z0-9+/]++={0,2}""" + '"')
     private val fields = setOf(
         "algorithm", "keyVersion", "nonceB64", "ciphertextB64", "authTagB64",
         "senderMemberId", "senderDeviceId", "envelopeId", "sentAtMs",
@@ -214,9 +219,15 @@ internal object LanControlFrameGuard {
     private fun reject(): Nothing = throw SecurityException("Unsealed LAN control frame rejected")
 
     fun requirePayload(kind: String, bytes: ByteArray?, peer: String?): ByteArray {
-        if (kind !in kinds) return bytes ?: throw IllegalArgumentException("Missing byte argument: payloadBytes / bytes / payload")
-        if (bytes == null || peer.isNullOrBlank()) reject()
+        if (bytes == null) reject()
         val json = bytes.toString(StandardCharsets.UTF_8).trim()
+        if (kind !in kinds) {
+            // Match the canonical Dart header, including the optional protocol version.
+            if (kind !in otherKinds || !Regex("""^\{(?:"protocolVersion":[0-9]+,)?"frameKind":"$kind",""").containsMatchIn(json) ||
+                json.indexOf("\"frameKind\"") != json.lastIndexOf("\"frameKind\"")) reject()
+            return bytes
+        }
+        if (peer.isNullOrBlank()) reject()
         var offset = 0
         fun next(): String {
             val match = token.matchAt(json, offset) ?: reject()
@@ -244,6 +255,12 @@ internal object LanControlFrameGuard {
         readObject { key ->
             when (key) {
                 "frameKind" -> expect("\"$kind\"")
+                "data" -> {
+                    if (kind !in dataKinds) reject()
+                    // Skip the ciphertext in place instead of copying a multi-MiB token.
+                    val match = dataToken.matchAt(json, offset) ?: reject()
+                    offset = match.range.last + 1
+                }
                 "sealed" -> {
                     val keys = readObject { field ->
                         if (field !in fields) reject()
@@ -256,7 +273,10 @@ internal object LanControlFrameGuard {
                 }
                 else -> reject()
             }
-        }.also { if (it.size != 2 || offset != json.length) reject() }
+        }.also {
+            val expected = if (kind in dataKinds) 3 else 2
+            if (it.size != expected || offset != json.length) reject()
+        }
         return bytes
     }
 }
