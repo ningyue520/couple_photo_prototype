@@ -675,8 +675,19 @@ class MemoryInteractionStore extends ChangeNotifier {
       if (rawEpoch is num && rawEpoch.toInt() > _interactionMutationEpoch) {
         _interactionMutationEpoch = rawEpoch.toInt();
       }
-      for (final entry in ExchangeDiaryEntry.parseHistory(decoded['archivedExchangeDiary'])) {
-        _archivedExchangeDiary.putIfAbsent(entry.photoId, () => []).add(entry);
+      // Peer copies share an entry ID but belong to different photos.
+      final history = decoded['archivedExchangeDiary'];
+      if (history is List) {
+        final entries = <(String, String), ExchangeDiaryEntry>{};
+        for (final item in history.whereType<Map<String, dynamic>>()) {
+          final entry = ExchangeDiaryEntry.fromJson(item);
+          if (entry.photoId.isNotEmpty && entry.entryId.isNotEmpty) {
+            entries[(entry.photoId, entry.entryId)] = entry;
+          }
+        }
+        for (final entry in entries.values) {
+          _archivedExchangeDiary.putIfAbsent(entry.photoId, () => []).add(entry);
+        }
       }
       _hasDiscoveredFlip =
           _hasDiscoveredFlip || decoded['hasDiscoveredFlip'] == true;
@@ -742,6 +753,7 @@ class MemoryInteractionStore extends ChangeNotifier {
     required String noteId,
     required List<TextHighlightSpan> highlights,
   }) {
+    photoId = _writePhotoId(photoId);
     final target = findUserWhisperByNoteId(photoId, noteId);
     if (target == null) return false;
     updateWhisperHighlights(
@@ -818,6 +830,7 @@ class MemoryInteractionStore extends ChangeNotifier {
     required WhisperNote note,
     required List<TextHighlightSpan> highlights,
   }) {
+    photoId = _writePhotoId(photoId);
     final cleanId = photoId.trim();
     if (cleanId.isEmpty || note.text.isEmpty) return;
     final normalized = TextHighlightSpan.normalizeForText(
@@ -964,8 +977,10 @@ class MemoryInteractionStore extends ChangeNotifier {
 
   /// 设定指定照片的本地持久化布尔收藏状态。
   void setFavorite(String photoId, bool liked) {
+    photoId = _writePhotoId(photoId);
     final cleanId = photoId.trim();
     if (cleanId.isEmpty) return;
+    _favoritesEditedDuringMerge?.add(cleanId);
     final changed = liked
         ? _favoritePhotoIds.add(cleanId)
         : _favoritePhotoIds.remove(cleanId);
@@ -980,6 +995,7 @@ class MemoryInteractionStore extends ChangeNotifier {
 
   /// 切换指定照片的本地持久化布尔收藏状态，返回切换后的最新状态。
   bool toggleFavorite(String photoId) {
+    photoId = _writePhotoId(photoId);
     final cleanId = photoId.trim();
     if (cleanId.isEmpty) return false;
     final nextLiked = !_favoritePhotoIds.contains(cleanId);
@@ -1015,6 +1031,7 @@ class MemoryInteractionStore extends ChangeNotifier {
 
   /// 为指定照片挂载或替换离线留声附件，并在旧语音文件无其他引用时异步安全清理。
   void setVoiceNote(String photoId, VoiceNoteAttachment note) {
+    photoId = _writePhotoId(photoId);
     final cleanId = photoId.trim();
     if (cleanId.isEmpty ||
         !VoiceNoteAttachment.isValidFileName(note.voiceFileName)) {
@@ -1045,6 +1062,7 @@ class MemoryInteractionStore extends ChangeNotifier {
     bool deleteFileIfUnreferenced = true,
     Set<String>? externalReferencedVoiceFileNames,
   }) {
+    photoId = _writePhotoId(photoId);
     final removed = _voiceNotes.remove(photoId);
     if (removed == null) return null;
     _bumpPhotoInteractionNotifier(photoId);
@@ -1072,6 +1090,7 @@ class MemoryInteractionStore extends ChangeNotifier {
   }
 
   void addHearts(String photoId, {int count = 1}) {
+    photoId = _writePhotoId(photoId);
     if (count <= 0) return;
     final nextVal = extraHeartsFor(photoId) + count;
     _hearts[photoId] = nextVal;
@@ -1084,6 +1103,7 @@ class MemoryInteractionStore extends ChangeNotifier {
 
   /// 按确定性目标值同步照片额外心动数（用于双人 `dualHeartToggle` 幂等回放与取消心动，绝不虚增）。
   void setExtraHearts(String photoId, int count) {
+    photoId = _writePhotoId(photoId);
     final cleanId = photoId.trim();
     if (cleanId.isEmpty) return;
     final clamped = count < 0 ? 0 : count;
@@ -1119,6 +1139,7 @@ class MemoryInteractionStore extends ChangeNotifier {
     String? noteId,
     List<TextHighlightSpan> highlights = const <TextHighlightSpan>[],
   }) {
+    photoId = _writePhotoId(photoId);
     final trimmed = text.trim();
     if (trimmed.isEmpty) return;
     final now = DateTime.now();
@@ -1692,10 +1713,103 @@ class MemoryInteractionStore extends ChangeNotifier {
     }
   }
 
+  Set<String>? _favoritesEditedDuringMerge;
+  Map<String, String> _commitRedirect = const {};
+
+  String _writePhotoId(String id) => _commitRedirect[id.trim()] ?? id;
+
+  /// The caller holds the library commit lock until it releases this scope.
+  VoidCallback beginDuplicateMergeCommitRedirect(
+    Map<String, String> sourceToTarget,
+  ) {
+    final previous = _commitRedirect;
+    final active = {...previous, ...sourceToTarget};
+    _commitRedirect = active;
+    return () {
+      if (identical(_commitRedirect, active)) _commitRedirect = previous;
+    };
+  }
+
+  static bool _isDuplicateWhisper(
+    List<WhisperNote> list,
+    WhisperNote candidate,
+  ) {
+    final candidateId = candidate.noteId.trim();
+    return list.any((existing) {
+      final existingId = existing.noteId.trim();
+      if (candidateId.isNotEmpty && existingId.isNotEmpty) {
+        return existingId == candidateId;
+      }
+      return existing.author == candidate.author &&
+          existing.text == candidate.text &&
+          existing.timeLabel == candidate.timeLabel &&
+          existing.isUserCreated == candidate.isUserCreated;
+    });
+  }
+
+  List<TextHighlightSpan>? _missingHighlights(
+    String target,
+    Map<String, List<TextHighlightSpan>>? source,
+    WhisperNote note,
+  ) {
+    final key = whisperNoteKey(note);
+    final spans = source?[key] ?? source?[legacyWhisperNoteKey(note)];
+    if (spans == null || spans.isEmpty) return null;
+    final current =
+        _whisperHighlights[target]?[key] ?? const <TextHighlightSpan>[];
+    // Resolve equal timestamps consistently when two surviving peers sync both ways.
+    final all = [...current, ...spans]
+      ..sort((a, b) => a.colorId.compareTo(b.colorId));
+    final combined = TextHighlightSpan.normalizeForText(all, note.text);
+    return combined.isEmpty || listEquals(current, combined) ? null : combined;
+  }
+
+  /// Sources retain their non-heart data until durable library cleanup.
+  bool hasUnreconciledDuplicateInteractions(
+    List<DuplicateInteractionMergePlan> plans,
+  ) {
+    for (final plan in plans) {
+      final target = plan.targetPhotoId.trim();
+      if (target.isEmpty) continue;
+      final notes = _userWhispers[target] ?? const <WhisperNote>[];
+      final voice = _voiceNotes[target]?.voiceFileName;
+      final archived = {
+        if (voice != null) 'dup_voice_$voice',
+        for (final e
+            in _archivedExchangeDiary[target] ?? const <ExchangeDiaryEntry>[])
+          e.entryId,
+      };
+      bool missing(WhisperNote note) => !_isDuplicateWhisper(notes, note);
+      if (plan.extraWhispers.any(missing)) return true;
+      final absorbed = plan.absorbedPhotoIds.map((id) => id.trim()).toSet();
+      for (final id in [...absorbed, ...plan.peerPhotoIds]) {
+        final src = id.trim();
+        if (src.isEmpty || src == target) continue;
+        if (absorbed.contains(src) && extraHeartsFor(src) > 0) return true;
+        if (isFavorite(src) && !isFavorite(target)) return true;
+        final file = _voiceNotes[src]?.voiceFileName;
+        if (file != null && !archived.contains('dup_voice_$file')) return true;
+        if (_archivedExchangeDiary[src]?.any(
+              (e) => !archived.contains(e.entryId),
+            ) ==
+            true) {
+          return true;
+        }
+        for (final note in [...?_userWhispers[src], ...plan.extraWhispers]) {
+          if (missing(note) ||
+              _missingHighlights(target, _whisperHighlights[src], note) != null) {
+            return true;
+          }
+        }
+      }
+    }
+    return false;
+  }
+
   /// N-33 重复原图去重专用：按确定性 [mergeOpId] 原子无损合并红心、收藏、悄悄话、高亮、留声与归档交换日记。
   ///
   /// 铁律：
-  /// 1. 幂等防重复计心：若 [mergeOpId] 已落盘记录，直接返回 `false` 零修改；
+  /// 1. 幂等防重复计心：若 [mergeOpId] 已落盘且未请求增量补合并，直接返回 `false` 零修改；
   /// 2. 红心守恒：仅将同相册被移除副本（`absorbedPhotoIds`）的额外红心移交累加至幸存项并将源副本额外红心归零，
   ///    跨相册并存的 `peerPhotoIds` 保持各自红心不复制翻倍，确保任意断电瞬间总红心严格守恒；
   /// 3. 留声零丢失：若幸存项无主留声则直接继承；若存在多段不同留声文件，保留主留声并把其余留声以确定性
@@ -1704,6 +1818,7 @@ class MemoryInteractionStore extends ChangeNotifier {
   Future<bool> applyDuplicatePhotoInteractionMerge({
     required String mergeOpId,
     required List<DuplicateInteractionMergePlan> plans,
+    bool allowReconcileIfAlreadyApplied = false,
     String? groupKey,
     Map<String, String> survivorByAlbum = const <String, String>{},
     Map<String, String> sourceToTarget = const <String, String>{},
@@ -1712,7 +1827,10 @@ class MemoryInteractionStore extends ChangeNotifier {
     if (cleanOpId.isEmpty) {
       throw ArgumentError.value(mergeOpId, 'mergeOpId', 'must not be empty');
     }
-    if (hasAppliedDuplicateMergeOp(cleanOpId)) {
+    final applied = hasAppliedDuplicateMergeOp(cleanOpId);
+    if (applied &&
+        (!allowReconcileIfAlreadyApplied ||
+            !hasUnreconciledDuplicateInteractions(plans))) {
       return false;
     }
     if (_disposed) {
@@ -1725,92 +1843,75 @@ class MemoryInteractionStore extends ChangeNotifier {
       return false;
     }
 
-    final backupHearts = Map<String, int>.of(_hearts);
-    final backupFavorites = Set<String>.of(_favoritePhotoIds);
-    final backupWhispers = <String, List<WhisperNote>>{
-      for (final entry in _userWhispers.entries)
-        entry.key: List<WhisperNote>.of(entry.value),
-    };
-    final backupWhisperHighlights =
-        <String, Map<String, List<TextHighlightSpan>>>{
-          for (final entry in _whisperHighlights.entries)
-            entry.key: <String, List<TextHighlightSpan>>{
-              for (final inner in entry.value.entries)
-                inner.key: List<TextHighlightSpan>.of(inner.value),
-            },
-        };
-    final backupClearedKeys = <String, Set<String>>{
-      for (final entry in _clearedWhisperHighlightKeys.entries)
-        entry.key: Set<String>.of(entry.value),
-    };
-    final backupVoiceNotes = Map<String, VoiceNoteAttachment>.of(_voiceNotes);
-    final backupExchangeHistory = <String, List<ExchangeDiaryEntry>>{
-      for (final entry in _archivedExchangeDiary.entries)
-        entry.key: List<ExchangeDiaryEntry>.of(entry.value),
-    };
+    final undo = <VoidCallback>[];
+    final heartChanges = <String, int>{};
+    final editedFavorites = _favoritesEditedDuringMerge = <String>{};
 
     // 采集合并前只读快照，避免同一批次内多个跨册幸存者相互同步时受迭代顺序影响。
-    final snapshotWhispers = <String, List<WhisperNote>>{
-      for (final entry in _userWhispers.entries)
-        entry.key: List<WhisperNote>.of(entry.value),
+    final sources = {
+      for (final plan in plans)
+        for (final id in [...plan.absorbedPhotoIds, ...plan.peerPhotoIds])
+          id.trim(),
     };
-    final snapshotHighlights =
-        <String, Map<String, List<TextHighlightSpan>>>{
-          for (final entry in _whisperHighlights.entries)
-            entry.key: <String, List<TextHighlightSpan>>{
-              for (final inner in entry.value.entries)
-                inner.key: List<TextHighlightSpan>.of(inner.value),
-            },
-        };
-    final snapshotVoices = Map<String, VoiceNoteAttachment>.of(_voiceNotes);
-    final snapshotFavorites = Set<String>.of(_favoritePhotoIds);
-    final snapshotExchange = <String, List<ExchangeDiaryEntry>>{
-      for (final entry in _archivedExchangeDiary.entries)
-        entry.key: List<ExchangeDiaryEntry>.of(entry.value),
+    final snapshots = {
+      for (final id in sources)
+        id: (
+          whispers: [...?_userWhispers[id]],
+          highlights: {...?_whisperHighlights[id]},
+          favorite: _favoritePhotoIds.contains(id),
+          voice: _voiceNotes[id],
+          archive: [...?_archivedExchangeDiary[id]],
+        ),
     };
 
     final touchedPhotoIds = <String>{};
     final transferredHeartSourceIds = <String>{};
-
-    bool isDuplicateWhisper(List<WhisperNote> list, WhisperNote candidate) {
-      final candidateId = candidate.noteId.trim();
-      return list.any((existing) {
-        final existingId = existing.noteId.trim();
-        if (candidateId.isNotEmpty && existingId.isNotEmpty) {
-          return existingId == candidateId;
-        }
-        return existing.author == candidate.author &&
-            existing.text == candidate.text &&
-            existing.timeLabel == candidate.timeLabel &&
-            existing.isUserCreated == candidate.isUserCreated;
-      });
-    }
 
     void mergeHighlightsForNote(
       String targetId,
       String sourceId,
       WhisperNote note,
     ) {
-      final sourceBucket = snapshotHighlights[sourceId];
-      if (sourceBucket == null || sourceBucket.isEmpty) return;
-      final key = whisperNoteKey(note);
-      var spans = sourceBucket[key];
-      if (spans == null && note.noteId.trim().isNotEmpty) {
-        spans = sourceBucket[legacyWhisperNoteKey(note)];
-      }
-      if (spans == null || spans.isEmpty) return;
-      final normalized = TextHighlightSpan.normalizeForText(spans, note.text);
-      if (normalized.isEmpty) return;
-      final targetBucket = _whisperHighlights.putIfAbsent(
+      final merged = _missingHighlights(
         targetId,
-        () => <String, List<TextHighlightSpan>>{},
+        snapshots[sourceId]!.highlights,
+        note,
       );
-      if (!listEquals(targetBucket[key], normalized)) {
-        targetBucket[key] = normalized;
-        _clearedWhisperHighlightKeys[targetId]?.remove(key);
+      if (merged == null) return;
+      final key = whisperNoteKey(note);
+      final bucket = _whisperHighlights.putIfAbsent(targetId, () => {});
+      final previous = bucket[key];
+      final cleared =
+          _clearedWhisperHighlightKeys[targetId]?.remove(key) == true;
+      bucket[key] = merged;
+      _normalizedWhisperHighlightsCache.putIfAbsent(targetId, () => {})[key] =
+          merged;
+      touchedPhotoIds.add(targetId);
+      undo.add(() {
+        if (!identical(_whisperHighlights[targetId]?[key], merged)) return;
+        if (previous == null) {
+          bucket.remove(key);
+          if (bucket.isEmpty) _whisperHighlights.remove(targetId);
+        } else {
+          bucket[key] = previous;
+        }
+        if (cleared) {
+          _clearedWhisperHighlightKeys.putIfAbsent(targetId, () => {}).add(key);
+        }
         _normalizedWhisperHighlightsCache[targetId]?.remove(key);
-        touchedPhotoIds.add(targetId);
-      }
+      });
+    }
+
+    void appendWhisper(String targetId, WhisperNote note) {
+      final list = _userWhispers.putIfAbsent(targetId, () => []);
+      if (_isDuplicateWhisper(list, note)) return;
+      list.add(note);
+      touchedPhotoIds.add(targetId);
+      undo.add(() {
+        final current = _userWhispers[targetId];
+        current?.removeWhere((item) => identical(item, note));
+        if (current?.isEmpty == true) _userWhispers.remove(targetId);
+      });
     }
 
     void appendArchivedEntryDedup(String targetId, ExchangeDiaryEntry entry) {
@@ -1839,6 +1940,12 @@ class MemoryInteractionStore extends ChangeNotifier {
           highlightsHlcRaw: entry.highlightsHlcRaw,
         ),
       );
+      final added = list.last;
+      undo.add(() {
+        final current = _archivedExchangeDiary[targetId];
+        current?.removeWhere((item) => identical(item, added));
+        if (current?.isEmpty == true) _archivedExchangeDiary.remove(targetId);
+      });
       touchedPhotoIds.add(targetId);
     }
 
@@ -1850,6 +1957,11 @@ class MemoryInteractionStore extends ChangeNotifier {
       final existing = _voiceNotes[targetId];
       if (existing == null) {
         _voiceNotes[targetId] = incoming;
+        undo.add(() {
+          if (identical(_voiceNotes[targetId], incoming)) {
+            _voiceNotes.remove(targetId);
+          }
+        });
         touchedPhotoIds.add(targetId);
         return;
       }
@@ -1892,12 +2004,15 @@ class MemoryInteractionStore extends ChangeNotifier {
         final srcHearts = _hearts[sourceId] ?? 0;
         if (srcHearts > 0) {
           transferredHearts += srcHearts;
+          heartChanges[sourceId] = (heartChanges[sourceId] ?? 0) - srcHearts;
           _hearts.remove(sourceId);
           _heartNotifiers[sourceId]?.value = 0;
           touchedPhotoIds.add(sourceId);
         }
       }
       if (transferredHearts > 0) {
+        heartChanges[targetId] =
+            (heartChanges[targetId] ?? 0) + transferredHearts;
         final nextHearts = extraHeartsFor(targetId) + transferredHearts;
         _hearts[targetId] = nextHearts;
         _heartNotifiers[targetId]?.value = nextHearts;
@@ -1907,57 +2022,44 @@ class MemoryInteractionStore extends ChangeNotifier {
       // 2. 合并收藏、悄悄话、高亮、留声与归档交换日记（覆盖同册吸收项与跨册同步项）。
       final allSources = <String>[...absorbedIds, ...peerIds];
       for (final sourceId in allSources) {
-        if (snapshotFavorites.contains(sourceId) &&
-            _favoritePhotoIds.add(targetId)) {
+        final source = snapshots[sourceId]!;
+        if (source.favorite && _favoritePhotoIds.add(targetId)) {
+          undo.add(() {
+            if (!editedFavorites.contains(targetId)) {
+              _favoritePhotoIds.remove(targetId);
+            }
+          });
           touchedPhotoIds.add(targetId);
         }
 
-        final srcWhispers = snapshotWhispers[sourceId];
-        if (srcWhispers != null && srcWhispers.isNotEmpty) {
-          final dstList = _userWhispers.putIfAbsent(
-            targetId,
-            () => <WhisperNote>[],
-          );
-          for (final note in srcWhispers) {
-            if (!isDuplicateWhisper(dstList, note)) {
-              dstList.add(note);
-              touchedPhotoIds.add(targetId);
-            }
-            mergeHighlightsForNote(targetId, sourceId, note);
-          }
+        for (final note in source.whispers) {
+          appendWhisper(targetId, note);
+          mergeHighlightsForNote(targetId, sourceId, note);
         }
-
-        final srcVoice = snapshotVoices[sourceId];
-        if (srcVoice != null) {
-          mergeVoiceNoteIntoTarget(targetId, srcVoice);
+        for (final note in plan.extraWhispers) {
+          mergeHighlightsForNote(targetId, sourceId, note);
         }
-
-        final srcArchive = snapshotExchange[sourceId];
-        if (srcArchive != null && srcArchive.isNotEmpty) {
-          for (final entry in srcArchive) {
-            appendArchivedEntryDedup(targetId, entry);
-          }
+        final voice = source.voice;
+        if (voice != null) mergeVoiceNoteIntoTarget(targetId, voice);
+        for (final entry in source.archive) {
+          appendArchivedEntryDedup(targetId, entry);
         }
       }
 
       // 同步目标照片自带的额外 presetWhispers（如合并来源自带不同预设悄悄话）。
-      if (plan.extraWhispers.isNotEmpty) {
-        final dstList = _userWhispers.putIfAbsent(
-          targetId,
-          () => <WhisperNote>[],
-        );
-        for (final note in plan.extraWhispers) {
-          if (!isDuplicateWhisper(dstList, note)) {
-            dstList.add(note);
-            touchedPhotoIds.add(targetId);
-          }
-        }
+      for (final note in plan.extraWhispers) {
+        appendWhisper(targetId, note);
       }
     }
 
     final previousMergeRecord = _appliedDuplicateMergeRecords[cleanOpId];
-    final previousEpoch = _interactionMutationEpoch;
-    _recordAppliedDuplicateMergeOpId(cleanOpId);
+    final evicted =
+        !applied &&
+            _appliedDuplicateMergeOpIds.length == _maxTrackedDuplicateMergeOpIds
+        ? _appliedDuplicateMergeOpIds.first
+        : null;
+    final evictedRecord = _appliedDuplicateMergeRecords[evicted];
+    if (!applied) _recordAppliedDuplicateMergeOpId(cleanOpId);
     for (final id in touchedPhotoIds) {
       _bumpPhotoInteractionNotifier(id);
     }
@@ -1966,86 +2068,67 @@ class MemoryInteractionStore extends ChangeNotifier {
       notifyListeners();
     }
     _scheduleWrite();
-    final cleanGroupKey = (groupKey ?? '').trim();
+    final cleanGroupKey =
+        previousMergeRecord?.groupKey ?? (groupKey ?? '').trim();
     if (cleanGroupKey.isNotEmpty) {
       _appliedDuplicateMergeRecords[cleanOpId] =
           DuplicateMergeInteractionRecord(
             mergeOpId: cleanOpId,
             groupKey: cleanGroupKey,
-            survivorByAlbum: Map<String, String>.unmodifiable(survivorByAlbum),
-            sourceToTarget: Map<String, String>.unmodifiable(sourceToTarget),
+            survivorByAlbum:
+                previousMergeRecord?.survivorByAlbum ??
+                Map<String, String>.unmodifiable(survivorByAlbum),
+            sourceToTarget:
+                previousMergeRecord?.sourceToTarget ??
+                Map<String, String>.unmodifiable(sourceToTarget),
             appliedInteractionRevision: _interactionMutationEpoch,
             appliedAtMs: DateTime.now().millisecondsSinceEpoch,
           );
     }
 
     final targetVersion = _version;
-    await flush(forceFullCheckpoint: true);
-    if (_persistedVersion < targetVersion || lastPersistenceError != null) {
-      // R5 精准回滚：仅还原本次触及的 photoId 与本次追加的 mergeOpId，绝不整表覆盖同期并发编辑。
+    try {
+      await flush(forceFullCheckpoint: true);
+      if (_persistedVersion >= targetVersion && lastPersistenceError == null) {
+        return true;
+      }
+      throw StateError(
+        'Unable to persist duplicate interaction merge: ${lastPersistenceError ?? 'io_error'}',
+      );
+    } catch (_) {
+      for (final revert in undo.reversed) {
+        revert();
+      }
       for (final id in touchedPhotoIds) {
-        final prevHearts = backupHearts[id];
-        if (prevHearts == null) {
+        final remaining = extraHeartsFor(id) - (heartChanges[id] ?? 0);
+        if (remaining > 0) {
+          _hearts[id] = remaining;
+        } else {
           _hearts.remove(id);
-        } else {
-          _hearts[id] = prevHearts;
-        }
-        if (backupFavorites.contains(id)) {
-          _favoritePhotoIds.add(id);
-        } else {
-          _favoritePhotoIds.remove(id);
-        }
-        final prevWhispers = backupWhispers[id];
-        if (prevWhispers == null) {
-          _userWhispers.remove(id);
-        } else {
-          _userWhispers[id] = prevWhispers;
-        }
-        final prevHighlights = backupWhisperHighlights[id];
-        if (prevHighlights == null) {
-          _whisperHighlights.remove(id);
-        } else {
-          _whisperHighlights[id] = prevHighlights;
-        }
-        final prevCleared = backupClearedKeys[id];
-        if (prevCleared == null) {
-          _clearedWhisperHighlightKeys.remove(id);
-        } else {
-          _clearedWhisperHighlightKeys[id] = prevCleared;
-        }
-        _normalizedWhisperHighlightsCache.remove(id);
-        final prevVoice = backupVoiceNotes[id];
-        if (prevVoice == null) {
-          _voiceNotes.remove(id);
-        } else {
-          _voiceNotes[id] = prevVoice;
-        }
-        final prevExchange = backupExchangeHistory[id];
-        if (prevExchange == null) {
-          _archivedExchangeDiary.remove(id);
-        } else {
-          _archivedExchangeDiary[id] = prevExchange;
         }
         _heartNotifiers[id]?.value = extraHeartsFor(id);
         _bumpPhotoInteractionNotifier(id);
       }
-      _appliedDuplicateMergeOpIds.remove(cleanOpId);
+      if (!applied) _appliedDuplicateMergeOpIds.remove(cleanOpId);
+      if (evicted != null) {
+        _appliedDuplicateMergeOpIds.insert(0, evicted);
+        if (evictedRecord != null) {
+          _appliedDuplicateMergeRecords[evicted] = evictedRecord;
+        }
+      }
       if (previousMergeRecord == null) {
         _appliedDuplicateMergeRecords.remove(cleanOpId);
       } else {
         _appliedDuplicateMergeRecords[cleanOpId] = previousMergeRecord;
       }
-      _interactionMutationEpoch = previousEpoch;
-      _revision++;
+      // Queued absolute heart values may include the reversed transfer.
+      _scheduleWrite();
       _updateTotal();
-      if (!_disposed) {
-        notifyListeners();
-      }
-      throw StateError(
-        'Unable to persist duplicate interaction merge: ${lastPersistenceError ?? 'io_error'}',
-      );
+      if (!_disposed) notifyListeners();
+      rethrow;
+    } finally {
+      _favoritesEditedDuringMerge = null;
     }
-    return true;
   }
 
   void _enqueueDelta(Map<String, Object?> entry) {
@@ -2072,6 +2155,7 @@ class MemoryInteractionStore extends ChangeNotifier {
       var replayed = 0;
       for (final item in lines) {
         if (item is! String || item.trim().isEmpty) continue;
+        final before = replayed;
         try {
           final parsed = jsonDecode(item);
           if (parsed is Map) {
@@ -2085,9 +2169,18 @@ class MemoryInteractionStore extends ChangeNotifier {
             } else if (_applySingleDelta(parsed)) {
               replayed += 1;
             }
+            final epoch = parsed['epoch'];
+            if (replayed > before &&
+                epoch is int &&
+                epoch > _interactionMutationEpoch) {
+              _interactionMutationEpoch = epoch;
+            } else {
+              _interactionMutationEpoch += replayed - before;
+            }
           }
         } catch (_) {
-          // 忽略尾部半截损坏行，保持已落盘状态可恢复
+          // Count valid operations preceding a malformed operation in the same batch.
+          _interactionMutationEpoch += replayed - before;
         }
       }
       _uncompactedDeltaCount = replayed;
@@ -2266,7 +2359,11 @@ class MemoryInteractionStore extends ChangeNotifier {
     final reloadEpoch = _reloadEpoch;
     if (_storageFrozen || _pendingDeltas.isEmpty) return false;
     final batch = List<Map<String, Object?>>.of(_pendingDeltas);
-    final entryJson = jsonEncode(<String, Object?>{'v': 1, 'ops': batch});
+    final entryJson = jsonEncode(<String, Object?>{
+      'v': 1,
+      'epoch': _interactionMutationEpoch,
+      'ops': batch,
+    });
     try {
       final result = await _channel.invokeMethod<Object?>(
         'appendMemoryDelta',
