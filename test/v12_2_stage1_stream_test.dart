@@ -5,6 +5,8 @@ import 'package:couple_photo_prototype/services/sync/lan_realtime_transport.dart
 import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
 
+import 'v12_2_stage1_r4_control_frame_e2ee_test.dart' show controlChannel;
+
 void main() {
   TestWidgetsFlutterBinding.ensureInitialized();
   for (final tier in [SyncBlobTier.original, SyncBlobTier.motion]) {
@@ -33,6 +35,9 @@ void main() {
             TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger;
         messenger.setMockMethodCallHandler(channel, (call) async {
           final args = call.arguments as Map?;
+          if (const {'partnerProofSession', 'encryptEnvelope', 'decryptEnvelope'}.contains(call.method)) {
+            return controlChannel(call);
+          }
           switch (call.method) {
             case 'getLocalLanAddress':
             case 'startLanDiscoveryAndServer':

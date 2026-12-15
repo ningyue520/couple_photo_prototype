@@ -16,6 +16,8 @@ import 'package:couple_photo_prototype/utils/image_providers.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
 
+import 'v12_2_stage1_r4_control_frame_e2ee_test.dart' show controlChannel;
+
 Future<ExtractedPhotoPalette> _stubPalette(String _) async =>
     const ExtractedPhotoPalette(
       primaryHex: '#2A2220',
@@ -1753,6 +1755,9 @@ void main() {
           final args = call.arguments is Map
               ? Map<String, Object?>.from(call.arguments as Map)
               : const <String, Object?>{};
+          if (const {'partnerProofSession', 'encryptEnvelope', 'decryptEnvelope'}.contains(call.method)) {
+            return controlChannel(call);
+          }
           switch (call.method) {
             case 'getLocalLanAddress':
               return <String, Object?>{
@@ -2037,6 +2042,9 @@ void main() {
         final messenger =
             TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger;
         messenger.setMockMethodCallHandler(ch, (call) async {
+          if (const {'partnerProofSession', 'encryptEnvelope', 'decryptEnvelope'}.contains(call.method)) {
+            return controlChannel(call);
+          }
           switch (call.method) {
             case 'getLocalLanAddress':
               return <String, Object?>{

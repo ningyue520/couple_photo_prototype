@@ -13,6 +13,7 @@ import 'couple_sync_protocol.dart';
 import 'lan_persistent_resume_store.dart';
 
 part 'lan_partner_proof.dart';
+part 'lan_control_frame_crypto.dart';
 
 String _lanTrimmedString(Object? raw, {String fallback = ''}) {
   if (raw is String) {
@@ -1396,6 +1397,7 @@ class LanRealtimeTransport
   >
   _recoverableQueryReplies =
       <String, ({String peerId, String session, String digest, Completer<Map<String, bool>?> response})>{};
+  final _controlFrames = _ControlFrames();
   final _proofReplay = <String, int>{};
   int _recoverableQuerySeq = 0;
 
@@ -3951,10 +3953,12 @@ class LanRealtimeTransport
     final response = Completer<int>();
     _resumeReplies[transferId] = (peerId: peerId, response: response);
     try {
-      await _sendBlobResumeFrame(peerId, 'blob_resume_query', transferId, <String, Object?>{
+      if (!await _sendBlobResumeFrame(peerId, 'blob_resume_query', transferId, <String, Object?>{
         ...ifDisk,
         'cipherSha256': cipherSha,
-      });
+      })) {
+        return 0;
+      }
       return await response.future.timeout(const Duration(milliseconds: 900), onTimeout: () => 0);
     } on PlatformException {
       return 0;
@@ -3984,27 +3988,6 @@ class LanRealtimeTransport
         entry.response.complete(null);
       }
     }
-  }
-
-  Future<void> _sendBlobResumeFrame(
-    String peerId,
-    String kind,
-    String transferId,
-    Map<String, Object?> body,
-  ) async {
-    final spaceId = _config?.spaceId;
-    if (spaceId == null || !_connectedPeerIds.contains(peerId)) return;
-    await _channel.invokeMapMethod<Object?, Object?>('sendLanFrame', <String, Object?>{
-      'spaceId': spaceId,
-      'peerId': peerId,
-      'frameKind': kind,
-      'payloadBytes': Uint8List.fromList(utf8.encode(jsonEncode(<String, Object?>{
-        'frameKind': kind,
-        'spaceId': spaceId,
-        'transferId': transferId,
-        ...body,
-      }))),
-    });
   }
 
   void _stageFrame(String peer, String kind, Map<Object?, Object?> frame) {
@@ -4248,34 +4231,13 @@ class LanRealtimeTransport
     }
 
     try {
-      final requestPayload = Uint8List.fromList(
-        utf8.encode(
-          jsonEncode(<String, Object?>{
-            'frameKind': 'blob_get',
-            'spaceId': _config!.spaceId,
-            'blobHash': normalizedHash,
-            'tier': tier.storageValue,
-          }),
-        ),
-      );
       if (listenNativeEventChannel) {
         asyncWaiter = Completer<SyncBlobTransferResult?>();
         (_pendingBlobDownloads[cacheKey] ??= <Completer<SyncBlobTransferResult?>>[]).add(
           asyncWaiter,
         );
       }
-      final singlePeerId = _singleConnectedPeerIdOrNull;
-      final raw = await _channel.invokeMapMethod<Object?, Object?>(
-        'sendLanFrame',
-        <String, Object?>{
-          'spaceId': _config!.spaceId,
-          'peerId': ?singlePeerId,
-          'frameKind': 'blob_get',
-          'blobHash': normalizedHash,
-          'tier': tier.storageValue,
-          'payloadBytes': requestPayload,
-        },
-      );
+      final raw = await _requestSealedBlob(normalizedHash, tier);
       if (_isUnverifiedSpaceUnboundMap(raw)) {
         unregisterWaiter();
         _recordUnverifiedUnbind(
@@ -5145,7 +5107,7 @@ class LanRealtimeTransport
         return;
       }
       if (persistentResume && sourcePeerId != null && decoded['chunkBytes'] != null &&
-          (kind == 'blob_chunk_part' || kind == 'blob_chunk_end' || kind == 'blob_resume_query')) {
+          (kind == 'blob_chunk_part' || kind == 'blob_chunk_end')) {
         _stageFrame(sourcePeerId, kind, decoded);
         return;
       }
@@ -5157,52 +5119,15 @@ class LanRealtimeTransport
         _ingestInboundBlobChunkEnd(decoded, sourcePeerId);
         return;
       }
-      if (kind == 'blob_resume_query' || kind == 'blob_resume_reply') {
-        final peer = sourcePeerId;
-        final transferId = _lanTrimmedString(decoded['transferId']);
-        if (peer == null || !_connectedPeerIds.contains(peer) ||
-            decoded['spaceId'] != _config?.spaceId ||
-            !LanAddressGuard.isSafeIdentifier(transferId)) {
-          return;
-        }
-        if (kind == 'blob_resume_query') {
-          unawaited(_answerBlobResumeQuery(peer, transferId, _lanTrimmedString(decoded['cipherSha256'])));
-        } else {
-          final pending = _resumeReplies[transferId];
-          if (pending != null && pending.peerId == peer && !pending.response.isCompleted) {
-            pending.response.complete(_asInt(decoded['nextPart']));
-          }
+      if (kind == 'blob_get' || kind == 'blob_resume_query' || kind == 'blob_resume_reply') {
+        if (sourcePeerId != null && decoded['sealed'] is Map && decoded.length == 2) {
+          unawaited(_receiveSealedControlFrame(sourcePeerId, kind, decoded['sealed'] as Map));
         }
         return;
       }
       if (kind == 'blob_has_query' || kind == 'blob_has_reply') {
         if (sourcePeerId != null && decoded['sealed'] is Map && decoded.length == 2) {
           unawaited(_receiveProof(sourcePeerId, kind, decoded['sealed'] as Map));
-        }
-        return;
-      }
-      if (kind == 'blob_get' && decoded['blobHash'] is String) {
-        final spaceId = _lanNullableTrimmedString(decoded['spaceId']);
-        if (_config == null ||
-            (spaceId != null && spaceId != _config!.spaceId)) {
-          return;
-        }
-        final tier = SyncBlobTier.fromStorage(
-          _lanNullableTrimmedString(decoded['tier']),
-        );
-        final hash = LanAddressGuard.normalizeBlobKeyForTier(
-          _lanTrimmedString(decoded['blobHash']),
-          tier,
-        );
-        if (LanAddressGuard.isValidBlobKeyForTier(hash, tier)) {
-          unawaited(
-            _serveInboundBlobRequest(
-              hash,
-              tier,
-              targetPeerId: sourcePeerId,
-              fresh: decoded['fresh'] == true,
-            ),
-          );
         }
         return;
       }

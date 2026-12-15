@@ -7,6 +7,8 @@ import 'package:couple_photo_prototype/services/sync/lan_realtime_transport.dart
 import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
 
+import 'v12_2_stage1_r4_control_frame_e2ee_test.dart' show controlChannel;
+
 void main() {
   TestWidgetsFlutterBinding.ensureInitialized();
   for (final tier in [SyncBlobTier.original, SyncBlobTier.motion]) {
@@ -22,6 +24,7 @@ void main() {
       late LanRealtimeTransport lanA;
       late LanRealtimeTransport lanB;
       var legacy = false;
+      var session = 1;
       final sentPartIndices = <int>[];
       var interruptAfterNine = true;
 
@@ -35,6 +38,9 @@ void main() {
         final args = call.arguments is Map
             ? Map<String, Object?>.from(call.arguments as Map)
             : const <String, Object?>{};
+        if (const {'partnerProofSession', 'encryptEnvelope', 'decryptEnvelope'}.contains(call.method)) {
+          return controlChannel(call, session: 'authenticated_$session');
+        }
         switch (call.method) {
           case 'querySyncStagingContiguousBytes':
             return {
@@ -185,6 +191,7 @@ void main() {
       await saved.future.timeout(const Duration(seconds: 8));
       expect(sentPartIndices, List.generate(9, (i) => i));
       await lanB.dispose();
+      session++;
       lanB = LanRealtimeTransport(
         channel: chB,
         persistentResume: true,
@@ -228,6 +235,7 @@ void main() {
       legacy = true;
       sentPartIndices.clear();
       await lanB.dispose();
+      session++;
       lanB = LanRealtimeTransport(
         channel: chB,
         listenNativeEventChannel: true,

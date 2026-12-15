@@ -8,6 +8,8 @@ import 'package:couple_photo_prototype/services/sync/lan_realtime_transport.dart
 import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
 
+import 'v12_2_stage1_r4_control_frame_e2ee_test.dart' show controlChannel, openControl;
+
 SyncEnvelopeV1 _makeSealedEnvelope({
   required String envelopeId,
   required String spaceId,
@@ -207,7 +209,12 @@ for(final name in ['cloud','webdav']) { expect(File('lib/services/sync/${name}_s
                 ? Map<String, Object?>.from(call.arguments as Map)
                 : const <String, Object?>{};
             switch (call.method) {
+              case 'partnerProofSession':
+                return controlChannel(call);
               case 'encryptEnvelope':
+                if (args['envelopeId'].toString().startsWith('ctrl_')) {
+                  return controlChannel(call);
+                }
                 final opsJson = args['opsJson'] as String;
                 final spaceId = args['spaceId'] as String;
                 final keyVersion = (args['keyVersion'] as num?)?.toInt() ?? 1;
@@ -296,7 +303,9 @@ for(final name in ['cloud','webdav']) { expect(File('lib/services/sync/${name}_s
                   };
                 }
                 if (frameKind == 'blob_get') {
-                  final hash = args['blobHash'] as String;
+                  final wire = jsonDecode(utf8.decode(args['payloadBytes'] as Uint8List)) as Map;
+                  final body = openControl(wire['sealed'] as Map, args['spaceId'] as String);
+                  final hash = body['blobHash'] as String;
                   final data = nativeBlobStore[hash];
                   if (data == null) {
                     return <String, Object?>{

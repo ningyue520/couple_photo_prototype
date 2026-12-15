@@ -1,0 +1,55 @@
+package com.withyou.couple_photo_prototype
+
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertSame
+import org.junit.Assert.assertThrows
+import org.junit.Test
+
+class LanControlFrameGuardTest {
+    private val sealed = """{"algorithm":"AES-256-GCM","keyVersion":1,"nonceB64":"abc","ciphertextB64":"def","authTagB64":"ghi","senderMemberId":"a","senderDeviceId":"b","envelopeId":"ctrl_x","sentAtMs":1}"""
+    private fun frame(kind: String) = """{"frameKind":"$kind","sealed":$sealed}"""
+
+    private fun reject(json: String?, kind: String = "blob_get", peer: String? = "peer") {
+        val failure = assertThrows(SecurityException::class.java) {
+            LanControlFrameGuard.requirePayload(kind, json?.toByteArray(), peer)
+        }
+        assertEquals("Unsealed LAN control frame rejected", failure.message)
+    }
+
+    @Test fun rejectsPlainAndMissingPayloads() {
+        reject(null)
+        reject("""{"frameKind":"blob_get","blobHash":"abc"}""")
+        reject("""{"frameKind":"blob_get"}""")
+        reject("""{"frameKind":"blob_get","sealed":null}""")
+        reject(frame("blob_get"), peer = null)
+    }
+
+    @Test fun rejectsInjectedMetadataAndInvalidJson() {
+        val valid = frame("blob_get")
+        reject(valid.replace(""""algorithm"""", """"aadB64":"","algorithm""""))
+        reject(valid.replace(""""sealed"""", """"tier":"original","sealed""""))
+        reject(valid.replace(""""sealed"""", """"frameKind":"blob_get","sealed""""))
+        reject(valid + "{}")
+        reject(valid, "blob_resume_query")
+    }
+
+    @Test fun nativeEnvelopeRejectsTamperedGcmTag() {
+        val key = CoupleCryptoEngine.randomBytes(32)
+        val aad = "ctrl_test".toByteArray()
+        val plain = """{"kind":"blob_get","seq":1}""".toByteArray()
+        val encrypted = CoupleCryptoEngine.encryptEnvelope(key, plain, aad)
+        org.junit.Assert.assertArrayEquals(plain, CoupleCryptoEngine.decryptEnvelope(key, encrypted, aad))
+        encrypted[encrypted.lastIndex] = (encrypted.last().toInt() xor 1).toByte()
+        assertThrows(javax.crypto.AEADBadTagException::class.java) {
+            CoupleCryptoEngine.decryptEnvelope(key, encrypted, aad)
+        }
+    }
+
+    @Test fun allFiveKindsRequireSealing() {
+        for (kind in listOf("blob_get", "blob_resume_query", "blob_resume_reply", "blob_has_query", "blob_has_reply")) {
+            reject("""{"frameKind":"$kind"}""", kind)
+            val bytes = frame(kind).toByteArray()
+            assertSame(bytes, LanControlFrameGuard.requirePayload(kind, bytes, "peer"))
+        }
+    }
+}

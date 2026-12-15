@@ -200,6 +200,67 @@ internal fun CoupleSyncChannelController.handleConnectLanPeerImpl(call: MethodCa
     }
 }
 
+// Both standalone LAN JVM harnesses run without Android's org.json classes.
+// Accept only the flat JSON object emitted by EncryptedCoViewEnvelope.toJson.
+// Parsing from the current offset rejects duplicate keys and trailing data.
+internal object LanControlFrameGuard {
+    private val kinds = setOf("blob_get", "blob_resume_query", "blob_resume_reply", "blob_has_query", "blob_has_reply")
+    private val fields = setOf(
+        "algorithm", "keyVersion", "nonceB64", "ciphertextB64", "authTagB64",
+        "senderMemberId", "senderDeviceId", "envelopeId", "sentAtMs",
+    )
+    private val token = Regex("""\s*("[^"\\\x00-\x1F]*+"|[1-9][0-9]*+|[{}:,])""")
+
+    private fun reject(): Nothing = throw SecurityException("Unsealed LAN control frame rejected")
+
+    fun requirePayload(kind: String, bytes: ByteArray?, peer: String?): ByteArray {
+        if (kind !in kinds) return bytes ?: throw IllegalArgumentException("Missing byte argument: payloadBytes / bytes / payload")
+        if (bytes == null || peer.isNullOrBlank()) reject()
+        val json = bytes.toString(StandardCharsets.UTF_8).trim()
+        var offset = 0
+        fun next(): String {
+            val match = token.matchAt(json, offset) ?: reject()
+            offset = match.range.last + 1
+            return match.groupValues[1]
+        }
+        fun expect(value: String) {
+            if (next() != value) reject()
+        }
+        fun readObject(readValue: (String) -> Unit): Set<String> {
+            expect("{")
+            val keys = mutableSetOf<String>()
+            while (true) {
+                val key = next()
+                if (!key.startsWith('"') || !keys.add(key.removeSurrounding("\""))) reject()
+                expect(":")
+                readValue(key.removeSurrounding("\""))
+                when (next()) {
+                    "}" -> return keys
+                    "," -> continue
+                    else -> reject()
+                }
+            }
+        }
+        readObject { key ->
+            when (key) {
+                "frameKind" -> expect("\"$kind\"")
+                "sealed" -> {
+                    val keys = readObject { field ->
+                        if (field !in fields) reject()
+                        val value = next()
+                        if (field == "keyVersion" || field == "sentAtMs") {
+                            if (value.toLongOrNull() == null) reject()
+                        } else if (!value.startsWith('"') || value.length <= 2) reject()
+                    }
+                    if (keys != fields) reject()
+                }
+                else -> reject()
+            }
+        }.also { if (it.size != 2 || offset != json.length) reject() }
+        return bytes
+    }
+}
+
 internal fun CoupleSyncChannelController.handleSendLanFrame(call: MethodCall): Map<String, Any?> {
     if (isDisposedFlag() || !isLanInitialized()) {
         return mapOf(
@@ -234,24 +295,7 @@ internal fun CoupleSyncChannelController.handleSendLanFrame(call: MethodCall): M
         ?: optionalBytesArg(call, "encryptedBytes", "encryptedBytesBase64")
         ?: optionalBytesArg(call, "payload", "payloadBase64")
 
-    val payload: ByteArray = if (explicitPayload != null) {
-        explicitPayload
-    } else if (frameKind == "blob_get") {
-        val blobHash = call.argument<String>("blobHash")?.trim()?.lowercase(Locale.US).orEmpty()
-        val rawTier = call.argument<String>("tier")?.trim().orEmpty().ifEmpty { "thumb" }
-        val normalizedTier = CoupleSyncChannelSpec.normalizeSyncBlobTierOrNull(rawTier)
-            ?: throw SecurityException("Invalid tier in LAN blob_get request")
-        val safeBlobKey = if (normalizedTier == "voice") {
-            CoupleSyncChannelSpec.sanitizeSyncBlobHashOrNull(blobHash)
-        } else {
-            ThumbPyramidSpec.normalizeSha256OrNull(blobHash)
-        } ?: throw SecurityException("Invalid blobHash in LAN blob_get request")
-        // normalizedTier 与 safeBlobKey 均已通过严格字符白名单，绝无注入可能
-        "{\"frameKind\":\"blob_get\",\"blobHash\":\"$safeBlobKey\",\"tier\":\"$normalizedTier\"}"
-            .toByteArray(StandardCharsets.UTF_8)
-    } else {
-        throw IllegalArgumentException("Missing byte argument: payloadBytes / bytes / payload")
-    }
+    val payload = LanControlFrameGuard.requirePayload(frameKind, explicitPayload, peerId)
 
     return if (peerId != null) {
         val sent = requireLanController().sendFrame(peerId, payload)
