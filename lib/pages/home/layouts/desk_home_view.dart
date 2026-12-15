@@ -7,6 +7,7 @@ import 'package:material_ui/material_ui.dart';
 
 import '../../../models/album_model.dart';
 import '../../../services/album_library_store.dart';
+import '../../../services/album_order_helper.dart';
 import '../../../services/haptics_service.dart';
 import '../../../services/sound_service.dart';
 import '../../../theme/app_motion.dart';
@@ -24,6 +25,9 @@ import '../../../widgets/lazy_layout_helpers.dart';
 import '../../../widgets/optical_surface_card.dart';
 import '../../../widgets/spring_pressable.dart';
 import '../home_album_cards.dart';
+import '../home_album_reorder_stage.dart';
+
+export '../../../services/album_order_helper.dart' show AlbumSortMode;
 
 /// 分支 E（`ui-v7-desk`）：阳光桌面 · 极净纯色陈列台。
 ///
@@ -166,6 +170,11 @@ class DeskHomeCategoryPage extends StatefulWidget {
     this.onHighlightNewConsumed,
     this.scrollToTopSignal,
     this.cardSoundEnabled = true,
+    this.albumSortMode = AlbumSortMode.recentlyUpdated,
+    this.customAlbumOrderIds = const <String>[],
+    this.allLibraryAlbumIds,
+    this.onCommitAlbumOrder,
+    this.onChangeSortMode,
   });
 
   final String category;
@@ -206,6 +215,11 @@ class DeskHomeCategoryPage extends StatefulWidget {
   final VoidCallback? onHighlightNewConsumed;
   final ValueListenable<int>? scrollToTopSignal;
   final bool cardSoundEnabled;
+  final AlbumSortMode albumSortMode;
+  final List<String> customAlbumOrderIds;
+  final List<String>? allLibraryAlbumIds;
+  final ValueChanged<List<String>>? onCommitAlbumOrder;
+  final ValueChanged<AlbumSortMode>? onChangeSortMode;
 
   @override
   State<DeskHomeCategoryPage> createState() => _DeskHomeCategoryPageState();
@@ -588,6 +602,14 @@ class _DeskHomeCategoryPageState extends State<DeskHomeCategoryPage> {
                 hPad: hPad,
                 isWide: isWide,
                 maxStageWidth: maxStageWidth,
+                scrollController: _scrollController,
+                allAlbumIds:
+                    widget.allLibraryAlbumIds ??
+                    widget.libraryStore?.albums
+                        .map((a) => a.albumId)
+                        .toList(growable: false),
+                customAlbumOrderIds: widget.customAlbumOrderIds,
+                onCommitAlbumOrder: widget.onCommitAlbumOrder,
                 onOpenAlbum: widget.onOpenAlbum,
                 onLongPressAlbum: widget.onLongPressAlbum,
                 onCreateAlbum: widget.onCreateAlbum,
@@ -1505,6 +1527,14 @@ class _DeskHomeCategoryPageState extends State<DeskHomeCategoryPage> {
                         isWide: false,
                         maxStageWidth: double.infinity,
                         columnsOverride: rightCols,
+                        scrollController: _scrollController,
+                        allAlbumIds:
+                            widget.allLibraryAlbumIds ??
+                            widget.libraryStore?.albums
+                                .map((a) => a.albumId)
+                                .toList(growable: false),
+                        customAlbumOrderIds: widget.customAlbumOrderIds,
+                        onCommitAlbumOrder: widget.onCommitAlbumOrder,
                         onOpenAlbum: widget.onOpenAlbum,
                         onLongPressAlbum: widget.onLongPressAlbum,
                         onCreateAlbum: widget.onCreateAlbum,
@@ -2611,6 +2641,10 @@ class _DeskSubcategoryAlbumsGridSliver extends StatelessWidget {
     required this.isWide,
     required this.maxStageWidth,
     this.columnsOverride,
+    this.scrollController,
+    this.allAlbumIds,
+    this.customAlbumOrderIds = const <String>[],
+    this.onCommitAlbumOrder,
     required this.onOpenAlbum,
     required this.onLongPressAlbum,
     required this.onCreateAlbum,
@@ -2628,6 +2662,10 @@ class _DeskSubcategoryAlbumsGridSliver extends StatelessWidget {
   final bool isWide;
   final double maxStageWidth;
   final int? columnsOverride;
+  final ScrollController? scrollController;
+  final List<String>? allAlbumIds;
+  final List<String> customAlbumOrderIds;
+  final ValueChanged<List<String>>? onCommitAlbumOrder;
   final ValueChanged<AlbumModel> onOpenAlbum;
   final void Function(AlbumModel album, AdaptivePhotoTheme albumTheme)
       onLongPressAlbum;
@@ -2654,37 +2692,6 @@ class _DeskSubcategoryAlbumsGridSliver extends StatelessWidget {
       itemCount: totalSlots,
       minColumns: math.min(2, maxCols),
     );
-
-    Widget buildSlot(int slotIdx) {
-      if (slotIdx >= totalSlots) {
-        return const SizedBox.shrink();
-      }
-      if (slotIdx == albums.length) {
-        return _DeskSubcategoryCreateCard(
-          category: category,
-          theme: theme,
-          onTap: onCreateAlbum,
-        );
-      }
-      final album = albums[slotIdx];
-      final albumTheme = AdaptivePhotoTheme.fromAlbumWithPack(
-        album,
-        themeId: themeId,
-        ambientTintEnabled: ambientTintEnabled,
-      );
-      return _DeskSubcategoryAlbumGridCard(
-        album: album,
-        libraryStore: libraryStore,
-        themeId: themeId,
-        ambientTintEnabled: ambientTintEnabled,
-        pageTheme: theme,
-        albumTheme: albumTheme,
-        screenWidth: screenWidth,
-        dpr: dpr,
-        onTap: () => onOpenAlbum(album),
-        onLongPress: () => onLongPressAlbum(album, albumTheme),
-      );
-    }
 
     return SliverMainAxisGroup(
       slivers: <Widget>[
@@ -2754,18 +2761,59 @@ class _DeskSubcategoryAlbumsGridSliver extends StatelessWidget {
                   .ceilToDouble(),
             );
 
-            return SliverPadding(
+            return HomeAlbumReorderGridSliver(
+              albums: albums,
+              crossAxisCount: columns,
+              mainAxisSpacing: spacing,
+              crossAxisSpacing: spacing,
+              mainAxisExtent: fixedRowHeight,
               padding: EdgeInsets.fromLTRB(sidePad, 0, sidePad, 12),
-              sliver: SliverGrid.builder(
-                gridDelegate: SliverGridDelegateWithFixedCrossAxisCount(
-                  crossAxisCount: columns,
-                  mainAxisSpacing: spacing,
-                  crossAxisSpacing: spacing,
-                  mainAxisExtent: fixedRowHeight,
-                ),
-                itemCount: totalSlots,
-                itemBuilder: (context, slotIdx) => buildSlot(slotIdx),
+              theme: theme,
+              scrollController: scrollController,
+              allAlbumIds: allAlbumIds,
+              customAlbumOrderIds: customAlbumOrderIds,
+              enableReorder: onCommitAlbumOrder != null,
+              onCommitAlbumOrder: onCommitAlbumOrder,
+              onLongPressWithoutDrag: (album) {
+                final albumTheme = AdaptivePhotoTheme.fromAlbumWithPack(
+                  album,
+                  themeId: themeId,
+                  ambientTintEnabled: ambientTintEnabled,
+                );
+                onLongPressAlbum(album, albumTheme);
+              },
+              trailingSlot: _DeskSubcategoryCreateCard(
+                category: category,
+                theme: theme,
+                onTap: onCreateAlbum,
               ),
+              itemBuilder: (
+                context,
+                album,
+                slotIdx, {
+                required bool isDraggingPlaceholder,
+                required bool isOverlayFeedback,
+              }) {
+                final albumTheme = AdaptivePhotoTheme.fromAlbumWithPack(
+                  album,
+                  themeId: themeId,
+                  ambientTintEnabled: ambientTintEnabled,
+                );
+                return _DeskSubcategoryAlbumGridCard(
+                  album: album,
+                  libraryStore: libraryStore,
+                  themeId: themeId,
+                  ambientTintEnabled: ambientTintEnabled,
+                  pageTheme: theme,
+                  albumTheme: albumTheme,
+                  screenWidth: screenWidth,
+                  dpr: dpr,
+                  onTap: isOverlayFeedback ? () {} : () => onOpenAlbum(album),
+                  onLongPress: onCommitAlbumOrder != null || isOverlayFeedback
+                      ? null
+                      : () => onLongPressAlbum(album, albumTheme),
+                );
+              },
             );
           },
         ),
@@ -2787,7 +2835,7 @@ class _DeskSubcategoryAlbumGridCard extends StatelessWidget {
     this.highlighted = false,
     this.expandCover = true,
     required this.onTap,
-    required this.onLongPress,
+    this.onLongPress,
   });
 
   final AlbumModel album;
@@ -2801,7 +2849,7 @@ class _DeskSubcategoryAlbumGridCard extends StatelessWidget {
   final bool highlighted;
   final bool expandCover;
   final VoidCallback onTap;
-  final VoidCallback onLongPress;
+  final VoidCallback? onLongPress;
 
   String _compactDate(String raw) {
     final clean = raw.trim();
@@ -2863,135 +2911,132 @@ class _DeskSubcategoryAlbumGridCard extends StatelessWidget {
             ),
           ];
 
-    return RepaintBoundary(
-      child: GestureDetector(
-        onLongPress: onLongPress,
-        child: SpringPressable(
-        key: ValueKey<String>('subcat_album_card_${album.albumId}'),
-        onTap: onTap,
-        borderRadius: cardRadius,
-        pressedScale: 0.98,
-        rippleColor: albumTheme.accent,
-        child: Container(
-          decoration: BoxDecoration(
-            borderRadius: BorderRadius.circular(cardRadius),
-            color: pageTheme.paperFrameBg,
-            border: Border.all(
-              color: highlighted
-                  ? pageTheme.accent.withValues(alpha: 0.72)
-                  : pageTheme.cardBorderColor,
-              width: highlighted ? 1.1 : pack.cardBorderWidth,
-            ),
-            boxShadow: shadows,
-          ),
-          padding: const EdgeInsets.fromLTRB(7.5, 7.5, 7.5, 10.5),
-          child: Column(
-            crossAxisAlignment: CrossAxisAlignment.stretch,
-            mainAxisSize: expandCover ? MainAxisSize.max : MainAxisSize.min,
-            children: <Widget>[
-              if (expandCover)
-                Expanded(
-                  child: ClipRRect(
-                    borderRadius: BorderRadius.circular(photoRadius),
-                    child: cover != null
-                        ? AlbumCoverCropImage(
-                            album: album,
-                            defaultAlignment: const Alignment(0, -0.18),
-                            image: PhotoImageProviders.stillForTier(
-                              cover.assetPath,
-                              tier: PhotoDecodeTier.editorialCard,
-                              logicalScreenWidth: screenWidth * 0.46,
-                              devicePixelRatio: dpr,
-                              isAnimated: cover.isAnimatedImage,
-                              sha256: cover.sha256,
-                            ),
-                            errorBuilder: (_, _, _) => ColoredBox(
-                              color: pageTheme.surfaceSecondary,
-                            ),
-                          )
-                        : Container(
-                            color: pageTheme.surfaceSecondary.withValues(
-                              alpha: 0.65,
-                            ),
-                            alignment: Alignment.center,
-                            child: Icon(
-                              Icons.photo_album_outlined,
-                              size: 24,
-                              color: pageTheme.textSecondary,
-                            ),
-                          ),
+    final Widget coverBox = ClipRRect(
+      borderRadius: BorderRadius.circular(photoRadius),
+      child: Stack(
+        fit: StackFit.expand,
+        children: <Widget>[
+          cover != null
+              ? AlbumCoverCropImage(
+                  album: album,
+                  defaultAlignment: const Alignment(0, -0.18),
+                  image: PhotoImageProviders.stillForTier(
+                    cover.assetPath,
+                    tier: PhotoDecodeTier.editorialCard,
+                    logicalScreenWidth: screenWidth * 0.46,
+                    devicePixelRatio: dpr,
+                    isAnimated: cover.isAnimatedImage,
+                    sha256: cover.sha256,
                   ),
+                  errorBuilder: (_, _, _) =>
+                      ColoredBox(color: pageTheme.surfaceSecondary),
                 )
-              else
-                ClipRRect(
-                  borderRadius: BorderRadius.circular(photoRadius),
-                  child: AspectRatio(
-                    aspectRatio: 1.48,
-                    child: cover != null
-                        ? AlbumCoverCropImage(
-                            album: album,
-                            defaultAlignment: const Alignment(0, -0.18),
-                            image: PhotoImageProviders.stillForTier(
-                              cover.assetPath,
-                              tier: PhotoDecodeTier.editorialCard,
-                              logicalScreenWidth: screenWidth * 0.46,
-                              devicePixelRatio: dpr,
-                              isAnimated: cover.isAnimatedImage,
-                              sha256: cover.sha256,
-                            ),
-                            errorBuilder: (_, _, _) => ColoredBox(
-                              color: pageTheme.surfaceSecondary,
-                            ),
-                          )
-                        : Container(
-                            color: pageTheme.surfaceSecondary.withValues(
-                              alpha: 0.65,
-                            ),
-                            alignment: Alignment.center,
-                            child: Icon(
-                              Icons.photo_album_outlined,
-                              size: 24,
-                              color: pageTheme.textSecondary,
-                            ),
-                          ),
+              : Container(
+                  color: pageTheme.surfaceSecondary.withValues(alpha: 0.65),
+                  alignment: Alignment.center,
+                  child: Icon(
+                    Icons.photo_album_outlined,
+                    size: 24,
+                    color: pageTheme.textSecondary,
                   ),
                 ),
-              const SizedBox(height: 9),
-              Padding(
-                padding: const EdgeInsets.symmetric(horizontal: 4),
-                child: Column(
-                  crossAxisAlignment: CrossAxisAlignment.start,
-                  mainAxisSize: MainAxisSize.min,
-                  children: <Widget>[
-                    Text(
-                      album.title,
-                      maxLines: 1,
-                      overflow: TextOverflow.ellipsis,
-                      style: ThemeTypography.sectionHeadingStyle(
-                        color: pageTheme.textPrimary,
-                        fontSize: 15.0,
-                        fontWeight: FontWeight.w600,
-                        height: 1.25,
-                      ),
-                    ),
-                    const SizedBox(height: 3),
-                    Text(
-                      '${_compactDate(album.date)} · ${album.photos.length} 帧',
-                      maxLines: 1,
-                      overflow: TextOverflow.ellipsis,
-                      style: ThemeTypography.monoMetaStyle(
-                        color: pageTheme.textSecondary,
-                        fontSize: 11.6,
-                      ),
-                    ),
-                  ],
+          if (album.isPinned)
+            Positioned(
+              top: 6,
+              right: 6,
+              child: Container(
+                key: ValueKey<String>('album_pin_badge_${album.albumId}'),
+                width: 20,
+                height: 20,
+                decoration: BoxDecoration(
+                  shape: BoxShape.circle,
+                  color: pageTheme.glassFillElevated.withValues(
+                    alpha: pageTheme.isLight ? 0.90 : 0.84,
+                  ),
+                  border: Border.all(
+                    color: pageTheme.cardBorderColor,
+                    width: pageTheme.cardBorderWidth,
+                  ),
+                ),
+                alignment: Alignment.center,
+                child: Icon(
+                  Icons.push_pin_rounded,
+                  size: 11,
+                  color: albumTheme.accent,
                 ),
               ),
-            ],
+            ),
+        ],
+      ),
+    );
+
+    final Widget pressableCard = SpringPressable(
+      key: ValueKey<String>('subcat_album_card_${album.albumId}'),
+      onTap: onTap,
+      borderRadius: cardRadius,
+      pressedScale: 0.98,
+      rippleColor: albumTheme.accent,
+      child: Container(
+        decoration: BoxDecoration(
+          borderRadius: BorderRadius.circular(cardRadius),
+          color: pageTheme.paperFrameBg,
+          border: Border.all(
+            color: highlighted
+                ? pageTheme.accent.withValues(alpha: 0.72)
+                : pageTheme.cardBorderColor,
+            width: highlighted ? 1.1 : pack.cardBorderWidth,
           ),
+          boxShadow: shadows,
+        ),
+        padding: const EdgeInsets.fromLTRB(7.5, 7.5, 7.5, 10.5),
+        child: Column(
+          crossAxisAlignment: CrossAxisAlignment.stretch,
+          mainAxisSize: expandCover ? MainAxisSize.max : MainAxisSize.min,
+          children: <Widget>[
+            if (expandCover)
+              Expanded(child: coverBox)
+            else
+              AspectRatio(aspectRatio: 1.48, child: coverBox),
+            const SizedBox(height: 9),
+            Padding(
+              padding: const EdgeInsets.symmetric(horizontal: 4),
+              child: Column(
+                crossAxisAlignment: CrossAxisAlignment.start,
+                mainAxisSize: MainAxisSize.min,
+                children: <Widget>[
+                  Text(
+                    album.title,
+                    maxLines: 1,
+                    overflow: TextOverflow.ellipsis,
+                    style: ThemeTypography.sectionHeadingStyle(
+                      color: pageTheme.textPrimary,
+                      fontSize: 15.0,
+                      fontWeight: FontWeight.w600,
+                      height: 1.25,
+                    ),
+                  ),
+                  const SizedBox(height: 3),
+                  Text(
+                    '${_compactDate(album.date)} · ${album.photos.length} 帧',
+                    maxLines: 1,
+                    overflow: TextOverflow.ellipsis,
+                    style: ThemeTypography.monoMetaStyle(
+                      color: pageTheme.textSecondary,
+                      fontSize: 11.6,
+                    ),
+                  ),
+                ],
+              ),
+            ),
+          ],
         ),
       ),
-    ),
+    );
+
+    return RepaintBoundary(
+      child: onLongPress != null
+          ? GestureDetector(onLongPress: onLongPress, child: pressableCard)
+          : pressableCard,
     );
   }
 }

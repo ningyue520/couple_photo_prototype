@@ -3,6 +3,9 @@ import 'dart:convert';
 import 'package:flutter/foundation.dart';
 import 'package:flutter/services.dart';
 
+import '../models/album_model.dart';
+import 'album_order_helper.dart';
+
 /// V12.0 M2 (`P-05`) 首屏极速启动摘要单张画册卡片（仅公开封面与标题，严格排除暗室）。
 @immutable
 class StartupDigestAlbumCard {
@@ -13,6 +16,7 @@ class StartupDigestAlbumCard {
     this.sha256,
     this.diskThumbPath,
     this.photoCount = 0,
+    this.isPinned = false,
   });
 
   final String albumId;
@@ -21,6 +25,7 @@ class StartupDigestAlbumCard {
   final String? sha256;
   final String? diskThumbPath;
   final int photoCount;
+  final bool isPinned;
 
   Map<String, dynamic> toJson() => <String, dynamic>{
     'albumId': albumId,
@@ -30,6 +35,7 @@ class StartupDigestAlbumCard {
     if (diskThumbPath != null && diskThumbPath!.isNotEmpty)
       'diskThumbPath': diskThumbPath,
     'photoCount': photoCount,
+    if (isPinned) 'isPinned': true,
   };
 
   static StartupDigestAlbumCard? tryFromJson(Object? raw) {
@@ -51,6 +57,7 @@ class StartupDigestAlbumCard {
     final title = raw['title']?.toString().trim() ?? '';
     final sha = raw['sha256']?.toString().trim().toLowerCase();
     final photoCount = (raw['photoCount'] as num?)?.toInt() ?? 0;
+    final isPinned = raw['isPinned'] == true;
     return StartupDigestAlbumCard(
       albumId: albumId,
       title: title,
@@ -58,6 +65,7 @@ class StartupDigestAlbumCard {
       sha256: (sha != null && sha.isNotEmpty) ? sha : null,
       diskThumbPath: safeThumb,
       photoCount: photoCount < 0 ? 0 : photoCount,
+      isPinned: isPinned,
     );
   }
 }
@@ -74,6 +82,7 @@ class StartupHomeDigest {
     required this.albumCount,
     required this.photoCount,
     required this.cards,
+    this.albumSortMode = 'recently_updated',
   });
 
   final int schemaVersion;
@@ -84,6 +93,7 @@ class StartupHomeDigest {
   final int albumCount;
   final int photoCount;
   final List<StartupDigestAlbumCard> cards;
+  final String albumSortMode;
 
   Map<String, dynamic> toJson() => <String, dynamic>{
     'schemaVersion': schemaVersion,
@@ -93,6 +103,8 @@ class StartupHomeDigest {
     'anniversaryDate': anniversaryDate,
     'albumCount': albumCount,
     'photoCount': photoCount,
+    if (albumSortMode != 'recently_updated' && albumSortMode.isNotEmpty)
+      'albumSortMode': albumSortMode,
     'cards': cards.map((c) => c.toJson()).toList(growable: false),
   };
 
@@ -105,6 +117,9 @@ class StartupHomeDigest {
     final anniversaryDate = raw['anniversaryDate']?.toString().trim() ?? '';
     final albumCount = (raw['albumCount'] as num?)?.toInt() ?? 0;
     final photoCount = (raw['photoCount'] as num?)?.toInt() ?? 0;
+    final albumSortMode = AlbumSortMode.fromWireName(
+      raw['albumSortMode']?.toString(),
+    ).wireName;
     final rawCards = raw['cards'];
     final parsedCards = <StartupDigestAlbumCard>[];
     if (rawCards is List) {
@@ -127,6 +142,7 @@ class StartupHomeDigest {
       albumCount: albumCount < 0 ? 0 : albumCount,
       photoCount: photoCount < 0 ? 0 : photoCount,
       cards: List<StartupDigestAlbumCard>.unmodifiable(parsedCards),
+      albumSortMode: albumSortMode,
     );
   }
 }
@@ -337,6 +353,7 @@ class StartupDigestService {
             sha256: c.sha256,
             diskThumbPath: safeThumb,
             photoCount: c.photoCount < 0 ? 0 : c.photoCount,
+            isPinned: c.isPinned,
           );
         })
         .toList();
@@ -350,6 +367,7 @@ class StartupDigestService {
       albumCount: digest.albumCount < 0 ? 0 : digest.albumCount,
       photoCount: digest.photoCount < 0 ? 0 : digest.photoCount,
       cards: safeCards,
+      albumSortMode: AlbumSortMode.fromWireName(digest.albumSortMode).wireName,
     );
 
     var encoded = jsonEncode(candidate.toJson());
@@ -364,6 +382,7 @@ class StartupDigestService {
         albumCount: candidate.albumCount,
         photoCount: candidate.photoCount,
         cards: safeCards,
+        albumSortMode: candidate.albumSortMode,
       );
       encoded = jsonEncode(candidate.toJson());
     }
@@ -457,6 +476,57 @@ class StartupDigestService {
     }
     assert(utf8.encode(encoded).length <= maxBytes);
     return encoded;
+  }
+
+  /// 按与首页一致的排序规则构建首屏摘要卡片，确保冷启首帧与全量库顺序 0 跳变。
+  static List<StartupDigestAlbumCard> buildOrderedCards(
+    Iterable<AlbumModel> albums, {
+    AlbumSortMode sortMode = AlbumSortMode.recentlyUpdated,
+    List<String> customOrderIds = const <String>[],
+    String? Function(String? sha256)? diskThumbPathResolver,
+    Iterable<String>? allowedPublicRoots,
+  }) {
+    final ordered = AlbumOrderHelper.sortAlbums(
+      albums,
+      mode: sortMode,
+      customOrderIds: customOrderIds,
+    );
+    final cards = <StartupDigestAlbumCard>[];
+    for (final album in ordered) {
+      if (cards.length >= maxCards) break;
+      final coverPhoto = album.coverPhotoOrNull;
+      if (coverPhoto == null) continue;
+      final coverPath = coverPhoto.assetPath.trim();
+      if (!isSafePublicCoverPath(
+        coverPath,
+        allowedPublicRoots: allowedPublicRoots,
+      )) {
+        continue;
+      }
+      final sha = coverPhoto.sha256?.trim().toLowerCase();
+      final rawThumb = diskThumbPathResolver?.call(sha)?.trim();
+      final safeThumb =
+          (rawThumb != null &&
+              rawThumb.isNotEmpty &&
+              isSafePublicCoverPath(
+                rawThumb,
+                allowedPublicRoots: allowedPublicRoots,
+              ))
+          ? rawThumb
+          : null;
+      cards.add(
+        StartupDigestAlbumCard(
+          albumId: album.albumId,
+          title: album.title,
+          coverPath: coverPath,
+          sha256: (sha != null && sha.isNotEmpty) ? sha : null,
+          diskThumbPath: safeThumb,
+          photoCount: album.photos.length,
+          isPinned: album.isPinned,
+        ),
+      );
+    }
+    return List<StartupDigestAlbumCard>.unmodifiable(cards);
   }
 
   static Future<bool> save(

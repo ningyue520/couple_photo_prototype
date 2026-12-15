@@ -3,7 +3,9 @@ import 'dart:async';
 import 'package:flutter/services.dart';
 import 'package:material_ui/material_ui.dart';
 
+import '../models/album_model.dart';
 import '../services/album_library_store.dart';
+import '../services/album_order_helper.dart';
 import '../services/media_import_service.dart';
 import '../theme/app_theme.dart';
 import '../theme/theme_typography.dart';
@@ -1646,6 +1648,126 @@ Future<void> showCoupleProfileDialog(
     pairedPartnerName: pairedPartnerName,
     onOpenCoupleSpace: onOpenCoupleSpace,
     onProfileSaved: onProfileSaved,
+  );
+}
+
+/// N-19 相册置顶与首页排序方式切换弹层（仅本机视图偏好生效，不随双人空间同步）。
+Future<void> showAlbumOrderAndPinSheet(
+  BuildContext context, {
+  required AlbumModel album,
+  required AdaptivePhotoTheme theme,
+  AlbumSortMode currentSortMode = AlbumSortMode.recentlyUpdated,
+  ValueChanged<bool>? onTogglePin,
+  ValueChanged<AlbumSortMode>? onChangeSortMode,
+}) async {
+  await showGalleryModalSheet<void>(
+    context: context,
+    theme: theme,
+    title: album.title,
+    contentPadding: const EdgeInsets.fromLTRB(8, 0, 8, 14),
+    builder: (sheetCtx) {
+      return Column(
+        mainAxisSize: MainAxisSize.min,
+        crossAxisAlignment: CrossAxisAlignment.stretch,
+        children: <Widget>[
+          Divider(height: 1, color: theme.dividerColor),
+          _SheetOptionRow(
+            icon: album.isPinned
+                ? Icons.push_pin_rounded
+                : Icons.push_pin_outlined,
+            title: album.isPinned ? '取消置顶' : '置顶此相册',
+            theme: theme,
+            onTap: () {
+              Navigator.of(sheetCtx).pop();
+              onTogglePin?.call(!album.isPinned);
+            },
+          ),
+          Divider(height: 1, color: theme.dividerColor),
+          Padding(
+            padding: const EdgeInsets.fromLTRB(20, 12, 20, 4),
+            child: Text(
+              '首页排序方式（仅本机生效）',
+              style: ThemeTypography.metaStyle(
+                fontSize: 12.0,
+                color: theme.textSecondary,
+                fontWeight: FontWeight.w500,
+              ),
+            ),
+          ),
+          for (final mode in AlbumSortMode.values)
+            InkWell(
+              key: ValueKey<String>('album_sort_mode_${mode.wireName}'),
+              onTap: () {
+                Navigator.of(sheetCtx).pop();
+                onChangeSortMode?.call(mode);
+              },
+              child: Padding(
+                padding: const EdgeInsets.symmetric(
+                  horizontal: 20,
+                  vertical: 13,
+                ),
+                child: Row(
+                  children: <Widget>[
+                    Icon(
+                      switch (mode) {
+                        AlbumSortMode.recentlyUpdated =>
+                          Icons.schedule_rounded,
+                        AlbumSortMode.capturedYear =>
+                          Icons.calendar_today_outlined,
+                        AlbumSortMode.custom => Icons.drag_indicator_rounded,
+                      },
+                      size: 20,
+                      color: mode == currentSortMode
+                          ? theme.accent
+                          : theme.textSecondary,
+                    ),
+                    const SizedBox(width: 14),
+                    Expanded(
+                      child: Column(
+                        crossAxisAlignment: CrossAxisAlignment.start,
+                        mainAxisSize: MainAxisSize.min,
+                        children: <Widget>[
+                          Text(
+                            mode.label,
+                            maxLines: 1,
+                            overflow: TextOverflow.ellipsis,
+                            style: AppTheme.bodyStyle.copyWith(
+                              color: theme.textPrimary,
+                              fontSize: 15,
+                              fontWeight: mode == currentSortMode
+                                  ? FontWeight.w600
+                                  : FontWeight.w400,
+                            ),
+                          ),
+                          if (mode == AlbumSortMode.custom)
+                            Padding(
+                              padding: const EdgeInsets.only(top: 2),
+                              child: Text(
+                                '长按相册卡片即可拖拽调整顺序',
+                                maxLines: 1,
+                                overflow: TextOverflow.ellipsis,
+                                style: ThemeTypography.metaStyle(
+                                  fontSize: 11.5,
+                                  color: theme.textSecondary,
+                                ),
+                              ),
+                            ),
+                        ],
+                      ),
+                    ),
+                    if (mode == currentSortMode)
+                      Icon(
+                        Icons.check_rounded,
+                        size: 20,
+                        color: theme.accent,
+                      ),
+                  ],
+                ),
+              ),
+            ),
+        ],
+      );
+    },
   );
 }
 

@@ -1007,6 +1007,7 @@ class HomeHorizontalAlbumCard extends StatefulWidget {
     required this.onLongPress,
     this.onPlayAlbum,
     this.showPlayButton = true,
+    this.isDragPlaceholder = false,
   });
 
   final AlbumModel album;
@@ -1019,6 +1020,7 @@ class HomeHorizontalAlbumCard extends StatefulWidget {
   final VoidCallback onLongPress;
   final VoidCallback? onPlayAlbum;
   final bool showPlayButton;
+  final bool isDragPlaceholder;
 
   @override
   State<HomeHorizontalAlbumCard> createState() =>
@@ -1137,6 +1139,14 @@ class _HomeHorizontalAlbumCardState extends State<HomeHorizontalAlbumCard> {
                         children: <Widget>[
                           Row(
                             children: <Widget>[
+                              if (album.isPinned) ...<Widget>[
+                                Icon(
+                                  Icons.push_pin_rounded,
+                                  size: 11.5,
+                                  color: albumTheme.accent,
+                                ),
+                                const SizedBox(width: 4),
+                              ],
                               if (hasCategory) ...<Widget>[
                                 ConstrainedBox(
                                   constraints: const BoxConstraints(
@@ -1301,6 +1311,9 @@ class _HomeHorizontalAlbumCardState extends State<HomeHorizontalAlbumCard> {
     );
 
     // V8.0-M4：抽屉小卡与次级卡片不再做切页弹跳与扫光，保持实体相纸克制纯色质感
+    if (widget.isDragPlaceholder) {
+      return Opacity(opacity: 0.24, child: card);
+    }
     return card;
   }
 }
