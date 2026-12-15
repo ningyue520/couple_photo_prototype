@@ -171,6 +171,8 @@
             android:name="androidx.work.impl.foreground.SystemForegroundService"
             tools:node="remove" />
 
+        <!-- Bundled models only. Never request Play Services model installation. -->
+        <meta-data android:name="com.google.mlkit.vision.DEPENDENCIES" tools:node="remove" />
         <!-- 显式剥离 ML Kit datatransport 传递引入的离线违规遥测/后台上报组件 -->
         <service
             android:name="com.google.android.datatransport.runtime.backends.TransportBackendDiscovery"

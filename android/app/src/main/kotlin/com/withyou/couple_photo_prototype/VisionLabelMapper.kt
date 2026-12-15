@@ -43,6 +43,71 @@ object VisionLabelMapper {
         val focusY: Double,
     )
 
+    private val FINE_LABEL_RULES = buildMap<String, List<String>> {
+        fun register(labels: String, keywords: String) {
+            val words = keywords.split(' ')
+            labels.split('|').forEach { put(it, words) }
+        }
+        register("fireworks|firework", "烟花 烟火")
+        register("sunset|dusk", "日落 晚霞")
+        register("sunrise|dawn", "日出 朝霞")
+        register("beach|seaside|coast", "海边 沙滩")
+        register("wave|waves|ocean", "海浪 大海")
+        register("cat|kitten", "猫咪 小猫")
+        register("dog|puppy", "小狗 修勾 狗狗")
+        register("cake|dessert", "蛋糕 甜品")
+        register("coffee|latte|espresso", "咖啡 拿铁")
+        register("milk tea|bubble tea", "奶茶")
+        register("sakura|cherry blossom", "樱花")
+        register("rose|bouquet", "玫瑰 花束")
+        register("snow|snowfall", "雪景 初雪")
+        register("star|stars|galaxy|milky way", "星空 银河")
+        register("moon", "月亮")
+        register("neon|neon light", "霓虹")
+        register("candle|candlelight", "烛光")
+        register("campfire|bonfire", "篝火")
+        register("amusement park|ferris wheel", "游乐园 摩天轮")
+        register("camping|tent", "露营 帐篷")
+        register("train|railway", "高铁 火车")
+        register("airplane|aircraft|aeroplane", "飞机 航班")
+        register("bookstore|library", "书店 图书馆")
+        register("museum", "博物馆")
+        register("wedding|bride", "婚礼")
+        register("hot spring", "温泉")
+        register("strawberry", "草莓")
+        register("hot pot", "火锅")
+        register("ice cream", "冰淇淋")
+        register("bridge", "桥")
+        register("castle", "城堡")
+        register("lantern", "灯笼")
+        register("rainbow", "彩虹")
+        register("sunflower", "向日葵")
+        register("tulip", "郁金香")
+        register("forest|woods", "森林")
+        register("lake", "湖泊")
+        register("mountain|mountain range", "山峰")
+        register("balloon", "气球")
+        register("bicycle", "自行车")
+        register("waterfall", "瀑布")
+        register("sand", "沙滩")
+        register("sea", "海边 大海")
+        register("flower", "鲜花")
+        register("sky", "天空")
+        register("cloud", "云朵")
+        register("pizza", "披萨")
+        register("sushi", "寿司")
+    }
+
+    fun mapLabelsToFineKeywords(
+        labels: List<RawLabel>,
+        confidenceThreshold: Float = DEFAULT_CONFIDENCE_THRESHOLD,
+    ): List<String> = labels.asSequence()
+        .filter { it.confidence.isFinite() && it.confidence >= confidenceThreshold }
+        .sortedByDescending { it.confidence }
+        .flatMap { FINE_LABEL_RULES[it.text.trim().lowercase()].orEmpty() }
+        .distinct()
+        .toList()
+
     val ALL_CLUSTER_KEYS: List<String> = listOf(
         TAG_COUPLE,
         TAG_SCENERY,

@@ -24,7 +24,7 @@ class LibrarySearchIndexDb(context: Context) : SQLiteOpenHelper(
 ) {
     companion object {
         const val DB_NAME = "withyou_index.db"
-        private const val DB_VERSION = 3
+        private const val DB_VERSION = 4
         private const val META_ENGINE_KEY = "active_engine"
     }
 
@@ -71,8 +71,14 @@ class LibrarySearchIndexDb(context: Context) : SQLiteOpenHelper(
     }
 
     override fun onUpgrade(db: SQLiteDatabase, oldVersion: Int, newVersion: Int) {
-        dropAllTables(db)
-        onCreate(db)
+        if (oldVersion == 3) {
+            val engine = readStoredOrDetectEngine(db)
+            SearchIndexSchemaSupport.upgradeV3(engine).forEach { db.execSQL(it) }
+            resolvedEngine = engine
+        } else {
+            dropAllTables(db)
+            onCreate(db)
+        }
     }
 
     override fun onOpen(db: SQLiteDatabase) {
@@ -195,13 +201,11 @@ class LibrarySearchIndexDb(context: Context) : SQLiteOpenHelper(
         db.beginTransactionNonExclusive()
         try {
             if (rebuildAll) {
+                db.execSQL("CREATE TEMP TABLE retained_ocr(photo_id TEXT PRIMARY KEY, sha256 TEXT, ocr_text TEXT)")
+                db.execSQL("INSERT INTO retained_ocr SELECT photo_id, sha256, ocr_text FROM " +
+                    "${SearchIndexTokenizer.TABLE_PHOTOS} WHERE ocr_version=${SearchIndexSchemaSupport.OCR_VERSION}")
                 db.delete(SearchIndexTokenizer.TABLE_PHOTOS, null, null)
-                if (ftsTable != null) {
-                    try {
-                        db.delete(ftsTable, null, null)
-                    } catch (_: Exception) {
-                    }
-                }
+                if (ftsTable != null) db.delete(ftsTable, null, null)
             } else if (removePhotoIds.isNotEmpty()) {
                 for (chunk in removePhotoIds.distinct().chunked(200)) {
                     val placeholders = chunk.joinToString(",") { "?" }
@@ -221,12 +225,13 @@ class LibrarySearchIndexDb(context: Context) : SQLiteOpenHelper(
                         caption, location, weather_tag, whispers_text,
                         auto_tags_text, face_count, sha256, d_hash,
                         has_whisper, has_voice, is_mutual_heart, is_motion,
-                        resolved_city, search_blob
-                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                        resolved_city, search_blob, fine_labels, custom_tags, ocr_text, ocr_version
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                     """.trimIndent(),
                 )
                 val ftsDeleteStmt = ftsTable?.let {
-                    db.compileStatement("DELETE FROM $it WHERE photo_id = ?")
+                    db.compileStatement("DELETE FROM $it WHERE photo_id=?1 AND " +
+                        "rowid=(SELECT rowid FROM ${SearchIndexTokenizer.TABLE_PHOTOS} WHERE photo_id=?1)")
                 }
                 val ftsInsertStmt = ftsTable?.let {
                     db.compileStatement(
@@ -234,14 +239,23 @@ class LibrarySearchIndexDb(context: Context) : SQLiteOpenHelper(
                         INSERT INTO $it(
                             photo_id, album_id,
                             caption_tokens, location_tokens, weather_tokens,
-                            whispers_tokens, auto_tags_tokens, date_tokens
-                        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+                            whispers_tokens, auto_tags_tokens, date_tokens,
+                            fine_labels_tokens, custom_tags_tokens, ocr_tokens, rowid
+                        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                         """.trimIndent(),
                     )
                 }
 
                 try {
-                    for (doc in upserts) {
+                    val revoked = removePhotoIds.toHashSet()
+                    for (input in upserts) {
+                        if (input.photoId.trim() in revoked) continue
+                        val cached = if (input.sha256.isBlank()) null else db.rawQuery(
+                            if (rebuildAll) "SELECT ocr_text FROM retained_ocr WHERE photo_id=? AND sha256=?"
+                            else SearchIndexSchemaSupport.CACHED,
+                            arrayOf(input.photoId, input.sha256),
+                        ).use { if (it.moveToFirst()) it.getString(0) else null }
+                        val doc = input.copy(ocrText = cached.orEmpty())
                         val safePhotoId = doc.photoId.trim()
                         val safeAlbumId = doc.albumId.trim()
                         if (safePhotoId.isEmpty() || safeAlbumId.isEmpty()) continue
@@ -265,14 +279,17 @@ class LibrarySearchIndexDb(context: Context) : SQLiteOpenHelper(
                         upsertStmt.bindLong(16, if (doc.isMotion) 1L else 0L)
                         upsertStmt.bindString(17, doc.resolvedCity)
                         upsertStmt.bindString(18, SearchIndexTokenizer.buildSearchBlob(doc))
-                        upsertStmt.executeInsert()
-
-                        if (ftsDeleteStmt != null && ftsInsertStmt != null) {
-                            if (!rebuildAll) {
-                                ftsDeleteStmt.clearBindings()
-                                ftsDeleteStmt.bindString(1, safePhotoId)
-                                ftsDeleteStmt.executeUpdateDelete()
-                            }
+                        upsertStmt.bindString(19, doc.fineLabels)
+                        upsertStmt.bindString(20, doc.customTags)
+                        upsertStmt.bindString(21, doc.ocrText)
+                        upsertStmt.bindLong(22, if (cached == null) 0L else SearchIndexSchemaSupport.OCR_VERSION.toLong())
+                        if (ftsDeleteStmt != null) {
+                            ftsDeleteStmt.clearBindings()
+                            ftsDeleteStmt.bindString(1, safePhotoId)
+                            ftsDeleteStmt.executeUpdateDelete()
+                        }
+                        val rowId = upsertStmt.executeInsert()
+                        if (ftsInsertStmt != null) {
                             val locationWithCity = listOf(doc.location, doc.resolvedCity)
                                 .filter { it.isNotBlank() }
                                 .joinToString(" ")
@@ -289,6 +306,10 @@ class LibrarySearchIndexDb(context: Context) : SQLiteOpenHelper(
                             ftsInsertStmt.bindString(6, SearchIndexTokenizer.tokenizeForIndexWithPinyin(doc.whispersText))
                             ftsInsertStmt.bindString(7, SearchIndexTokenizer.tokenizeForIndexWithPinyin(autoTagsWithFacets))
                             ftsInsertStmt.bindString(8, SearchIndexTokenizer.tokenizeForIndexWithPinyin(doc.dateLabel))
+                            ftsInsertStmt.bindString(9, SearchIndexTokenizer.tokenizeForIndexWithPinyin(doc.fineLabels))
+                            ftsInsertStmt.bindString(10, SearchIndexTokenizer.tokenizeForIndexWithPinyin(doc.customTags))
+                            ftsInsertStmt.bindString(11, SearchIndexTokenizer.tokenizeForIndex(doc.ocrText))
+                            ftsInsertStmt.bindLong(12, rowId)
                             ftsInsertStmt.executeInsert()
                         }
                     }
@@ -299,11 +320,57 @@ class LibrarySearchIndexDb(context: Context) : SQLiteOpenHelper(
                 }
             }
 
+            if (rebuildAll) db.execSQL("DROP TABLE retained_ocr")
             val totalCount = db.rawQuery("SELECT COUNT(*) FROM ${SearchIndexTokenizer.TABLE_PHOTOS}", null).use { c ->
                 if (c.moveToFirst()) c.getInt(0) else 0
             }
             db.setTransactionSuccessful()
             return SyncResult(ok = true, indexedCount = totalCount, engine = engine)
+        } finally {
+            db.endTransaction()
+        }
+    }
+
+    @Synchronized
+    fun ocrCount(): Int = readableDatabase.rawQuery(
+        "SELECT COUNT(*) FROM ${SearchIndexTokenizer.TABLE_PHOTOS} WHERE ocr_version=${SearchIndexSchemaSupport.OCR_VERSION}",
+        null,
+    ).use { it.moveToFirst(); it.getInt(0) }
+
+    @Synchronized
+    internal fun lookupOcr(id: String, sha: String): OcrEntry? = readableDatabase.rawQuery(
+        """SELECT ocr_version,
+            (SELECT ocr_text FROM ${SearchIndexTokenizer.TABLE_PHOTOS} WHERE sha256=p.sha256
+                AND ocr_version=${SearchIndexSchemaSupport.OCR_VERSION} LIMIT 1)
+            FROM ${SearchIndexTokenizer.TABLE_PHOTOS} p WHERE photo_id=? AND sha256=?""",
+        arrayOf(id, sha),
+    ).use {
+        if (!it.moveToFirst()) null else OcrEntry(it.getInt(0) == SearchIndexSchemaSupport.OCR_VERSION, it.getString(1))
+    }
+
+    // A revoked or replaced row must never be resurrected by late inference.
+    @Synchronized
+    fun completeOcr(id: String, sha: String, text: String): Boolean {
+        val db = writableDatabase
+        val table = SearchIndexTokenizer.ftsTableName(resolvedEngine ?: readStoredOrDetectEngine(db))
+        db.beginTransactionNonExclusive()
+        try {
+            db.compileStatement(SearchIndexSchemaSupport.COMPLETE).use {
+                it.bindString(1, text)
+                it.bindString(2, SearchIndexTokenizer.normalizeText(text))
+                it.bindString(3, id)
+                it.bindString(4, sha)
+                if (it.executeUpdateDelete() != 1) return false
+            }
+            if (table != null) {
+                db.compileStatement(SearchIndexSchemaSupport.updateTokens(table)).use {
+                    it.bindString(1, SearchIndexTokenizer.tokenizeForIndex(text))
+                    it.bindString(2, id)
+                    check(it.executeUpdateDelete() == 1)
+                }
+            }
+            db.setTransactionSuccessful()
+            return true
         } finally {
             db.endTransaction()
         }
@@ -413,6 +480,9 @@ class LibrarySearchIndexDb(context: Context) : SQLiteOpenHelper(
                     whispersText = cursor.getString(5) ?: "",
                     autoTagsText = cursor.getString(6) ?: "",
                     dateLabel = cursor.getString(7) ?: "",
+                    fineLabels = cursor.getString(8).orEmpty(),
+                    customTags = cursor.getString(9).orEmpty(),
+                    ocrText = cursor.getString(10).orEmpty(),
                 )
                 out.add(SearchMatch(photoId = photoId, albumId = albumId, matchedField = matchedField))
             }
@@ -434,7 +504,7 @@ class LibrarySearchIndexDb(context: Context) : SQLiteOpenHelper(
         val args = likePatterns + facetArgs + limit.toString()
         val sql =
             """
-            SELECT p.photo_id, p.album_id, p.caption, p.location, p.weather_tag, p.whispers_text, p.auto_tags_text, p.date_label
+            SELECT p.photo_id, p.album_id, p.caption, p.location, p.weather_tag, p.whispers_text, p.auto_tags_text, p.date_label, p.fine_labels, p.custom_tags, p.ocr_text
             FROM ${SearchIndexTokenizer.TABLE_PHOTOS} p
             WHERE $whereClause
             ORDER BY p.taken_at_ms DESC
@@ -454,6 +524,9 @@ class LibrarySearchIndexDb(context: Context) : SQLiteOpenHelper(
                     whispersText = cursor.getString(5) ?: "",
                     autoTagsText = cursor.getString(6) ?: "",
                     dateLabel = cursor.getString(7) ?: "",
+                    fineLabels = cursor.getString(8).orEmpty(),
+                    customTags = cursor.getString(9).orEmpty(),
+                    ocrText = cursor.getString(10).orEmpty(),
                 )
                 out.add(SearchMatch(photoId = photoId, albumId = albumId, matchedField = matchedField))
             }

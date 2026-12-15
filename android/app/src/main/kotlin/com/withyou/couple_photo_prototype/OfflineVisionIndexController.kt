@@ -92,6 +92,20 @@ class OfflineVisionIndexController(
         }
     }
 
+    private val ocrDelegate = lazy {
+        OfflineOcrTextController(appContext.filesDir, searchIndexDb, storageGate, ::ocrPaused) { delay, action ->
+            mainHandler.postDelayed({
+                if (!disposed.get()) indexDbExecutor.execute { action() }
+            }, delay)
+        }
+    }
+
+    private fun ocrPaused(): Boolean = isPausedOrStopped() || storageGate?.isExclusiveActive == true ||
+        isBatteryTooLowForInference() ||
+        (android.os.Build.VERSION.SDK_INT >= 29 &&
+            appContext.getSystemService(android.os.PowerManager::class.java).currentThermalStatus >=
+            android.os.PowerManager.THERMAL_STATUS_SEVERE)
+
     private val userPaused = AtomicBoolean(false)
     private val hostPaused = AtomicBoolean(false)
     private val disposed = AtomicBoolean(false)
@@ -125,6 +139,10 @@ class OfflineVisionIndexController(
     fun onMethodCall(call: MethodCall, result: MethodChannel.Result) {
         when (call.method) {
             "getVisionHealthSnapshot" -> result.success(getVisionHealthSnapshot())
+            "getOcrCount" -> indexDbExecutor.execute {
+                postResult(result, runCatching { withStorageReadAccess { searchIndexDb.ocrCount() } }.getOrNull())
+            }
+            "analyzeOcrBatch" -> handleOcrBatch(call, result)
             "analyzeBatch" -> handleAnalyzeBatch(call, result)
             "pauseAnalysis" -> {
                 userPaused.set(true)
@@ -163,6 +181,7 @@ class OfflineVisionIndexController(
         userPaused.set(true)
         hostPaused.set(true)
         visionExecutor.execute {
+            if (ocrDelegate.isInitialized()) ocrDelegate.value.close()
             try { imageLabeler?.close() } catch (_: Throwable) {}
             try { faceDetector?.close() } catch (_: Throwable) {}
             imageLabeler = null
@@ -181,6 +200,30 @@ class OfflineVisionIndexController(
     private fun <T> withStorageReadAccess(block: () -> T): T {
         val gate = storageGate ?: return block()
         return gate.withSharedAccess(block)
+    }
+
+    private fun handleOcrBatch(call: MethodCall, result: MethodChannel.Result) {
+        val items = call.argument<List<*>>("items").orEmpty().take(MAX_BATCH_SIZE)
+        if (disposed.get()) {
+            result.success(mapOf("results" to emptyList<Any>(), "ocrSupported" to false))
+            return
+        }
+        visionExecutor.execute {
+            val results = items.mapNotNull { item ->
+                val map = item as? Map<*, *> ?: return@mapNotNull null
+                val id = (map["photoId"] as? String)?.trim()?.takeIf { it.isNotEmpty() } ?: return@mapNotNull null
+                try {
+                    if (isPausedOrStopped()) {
+                        mapOf("photoId" to id, "skipped" to true)
+                    } else {
+                        ocrDelegate.value.analyze(id, map["path"] as? String ?: "", map["sha256"] as? String ?: "")
+                    }
+                } catch (_: Throwable) {
+                    mapOf("photoId" to id, "skipped" to true, "ocrSupported" to false)
+                }
+            }
+            postResult(result, mapOf("results" to results, "ocrSupported" to results.none { it["ocrSupported"] == false }))
+        }
     }
 
     private fun handleAnalyzeBatch(call: MethodCall, result: MethodChannel.Result) {
@@ -381,6 +424,7 @@ class OfflineVisionIndexController(
             val resultMap = linkedMapOf<String, Any>(
                 "photoId" to item.photoId,
                 "autoTags" to autoTags,
+                "fineTags" to VisionLabelMapper.mapLabelsToFineKeywords(rawLabels),
                 "faceCount" to faceCount,
                 "skipped" to false,
             )
@@ -590,6 +634,10 @@ class OfflineVisionIndexController(
                     hasVoice = map["hasVoice"] == true,
                     isMutualHeart = map["isMutualHeart"] == true,
                     isMotion = map["isMotion"] == true,
+                    fineLabels = (map["fineTags"] as? List<*>)?.filterIsInstance<String>()
+                        ?.take(128)?.joinToString(" ") { it.take(32) }.orEmpty(),
+                    customTags = (map["customTags"] as? List<*>)?.filterIsInstance<String>()
+                        ?.take(12)?.joinToString(" ") { it.trim().take(128) }.orEmpty(),
                     resolvedCity = map["resolvedCity"]?.toString()?.trim() ?: "",
                 ),
             )

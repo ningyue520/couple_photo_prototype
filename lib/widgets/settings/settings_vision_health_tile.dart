@@ -1,3 +1,4 @@
+import 'package:flutter/services.dart';
 import 'package:material_ui/material_ui.dart';
 
 import '../../services/album_library_store.dart';
@@ -44,6 +45,18 @@ class _SettingsVisionHealthTileState extends State<SettingsVisionHealthTile> {
     super.dispose();
   }
 
+  Future<int?> _ocrCount() async {
+    const channel = MethodChannel('couple_photo_prototype/vision_index');
+    try {
+      final count = await channel.invokeMethod<Object?>('getOcrCount');
+      return count is int && count >= 0 ? count : null;
+    } on PlatformException {
+      return null;
+    } on MissingPluginException {
+      return null;
+    }
+  }
+
   Future<void> _refresh() async {
     final request = ++_generation;
     if (!service.isEnabled || service.isRunning) {
@@ -51,6 +64,8 @@ class _SettingsVisionHealthTileState extends State<SettingsVisionHealthTile> {
       return;
     }
     final health = await service.getVisionHealthSnapshot();
+    final recognized = await _ocrCount();
+    final ocr = recognized == null ? '' : ' · 已识字 $recognized 张';
     if (!mounted || request != _generation) return;
     final count = service.indexedPhotoCount(widget.library);
     final status = switch (health.error) {
@@ -61,9 +76,9 @@ class _SettingsVisionHealthTileState extends State<SettingsVisionHealthTile> {
       'label' => '场景识别失败，请重新扫描',
       'channel' => '无法读取自检结果，请重启应用',
       null when health.supported && health.indexed > 0 && count > 0 =>
-        '正常（已索引 $count 张）\n${health.faces > 0 ? "最近检出 ${health.faces} 张人脸" : "本次尚未检出人脸，请用清晰正脸照复验"}',
+        '正常（已索引 $count 张$ocr）\n${health.faces > 0 ? "最近检出 ${health.faces} 张人脸" : "本次尚未检出人脸，请用清晰正脸照复验"}',
       null when health.indexed == 0 || count == 0 =>
-        '尚未验证（已索引 $count 张），请导入正脸照后重新扫描',
+        '尚未验证（已索引 $count 张$ocr），请导入正脸照后重新扫描',
       _ => '识图异常，请重新扫描',
     };
     setState(() => _status = status);

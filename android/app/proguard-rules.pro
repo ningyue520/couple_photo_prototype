@@ -142,6 +142,10 @@
 -keepclassmembers class * extends com.google.android.gms.internal.mlkit_vision_internal_vkp.zzbel {
     <fields>;
 }
+# Keep the bundled OCR pipeline JNI and registrar names for release builds.
+-keep class com.google.android.libraries.vision.visionkit.pipeline.alt.NativePipelineImpl { *; }
+-keep class com.google.mlkit.vision.text.internal.TextRegistrar { *; }
+-keep class com.google.mlkit.vision.text.chinese.ChineseTextRecognizerOptions { *; }
 -dontwarn com.google.mlkit.**
 -dontwarn com.google.android.gms.internal.mlkit_**
 -dontwarn com.google.android.libraries.vision.**

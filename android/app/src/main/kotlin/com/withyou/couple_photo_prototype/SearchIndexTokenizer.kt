@@ -20,6 +20,9 @@ object SearchIndexTokenizer {
     const val FIELD_WEATHER = "weather"
     const val FIELD_WHISPERS = "whispers"
     const val FIELD_AUTO_TAGS = "autoTags"
+    const val FIELD_FINE = "fineTags"
+    const val FIELD_CUSTOM = "customTags"
+    const val FIELD_OCR = "ocrText"
     const val FIELD_DATE = "date"
 
     enum class SearchEngine(val wireName: String) {
@@ -60,6 +63,9 @@ object SearchIndexTokenizer {
         val isMutualHeart: Boolean = false,
         val isMotion: Boolean = false,
         val resolvedCity: String = "",
+        val fineLabels: String = "",
+        val customTags: String = "",
+        val ocrText: String = "",
     )
 
     data class SearchFacetFilter(
@@ -115,11 +121,16 @@ object SearchIndexTokenizer {
             is_mutual_heart INTEGER NOT NULL DEFAULT 0,
             is_motion INTEGER NOT NULL DEFAULT 0,
             resolved_city TEXT NOT NULL DEFAULT '',
-            search_blob TEXT NOT NULL DEFAULT ''
+            search_blob TEXT NOT NULL DEFAULT '',
+            fine_labels TEXT NOT NULL DEFAULT '',
+            custom_tags TEXT NOT NULL DEFAULT '',
+            ocr_text TEXT NOT NULL DEFAULT '',
+            ocr_version INTEGER NOT NULL DEFAULT 0
         )
         """.trimIndent()
 
     fun createPrimaryIndexesSql(): List<String> = listOf(
+        "CREATE INDEX IF NOT EXISTS idx_photo_search_sha ON $TABLE_PHOTOS(sha256, ocr_version)",
         "CREATE INDEX IF NOT EXISTS idx_photo_search_album ON $TABLE_PHOTOS(album_id)",
         "CREATE INDEX IF NOT EXISTS idx_photo_search_taken ON $TABLE_PHOTOS(taken_at_ms DESC)",
         "CREATE INDEX IF NOT EXISTS idx_photo_search_city ON $TABLE_PHOTOS(resolved_city)",
@@ -138,6 +149,9 @@ object SearchIndexTokenizer {
                 whispers_tokens,
                 auto_tags_tokens,
                 date_tokens,
+                fine_labels_tokens,
+                custom_tags_tokens,
+                ocr_tokens,
                 tokenize='unicode61'
             )
             """.trimIndent()
@@ -153,6 +167,9 @@ object SearchIndexTokenizer {
                 whispers_tokens,
                 auto_tags_tokens,
                 date_tokens,
+                fine_labels_tokens,
+                custom_tags_tokens,
+                ocr_tokens,
                 notindexed=photo_id,
                 notindexed=album_id,
                 tokenize=unicode61
@@ -198,7 +215,7 @@ object SearchIndexTokenizer {
         }
         val extraWhere = if (extraWhereClause.isBlank()) "" else " AND ($extraWhereClause)"
         return """
-            SELECT p.photo_id, p.album_id, p.caption, p.location, p.weather_tag, p.whispers_text, p.auto_tags_text, p.date_label
+            SELECT p.photo_id, p.album_id, p.caption, p.location, p.weather_tag, p.whispers_text, p.auto_tags_text, p.date_label, p.fine_labels, p.custom_tags, p.ocr_text
             FROM $ftsTable
             INNER JOIN $TABLE_PHOTOS p ON p.photo_id = $ftsTable.photo_id
             WHERE $ftsTable MATCH ?$extraWhere
@@ -493,10 +510,12 @@ object SearchIndexTokenizer {
             doc.weatherTag,
             doc.whispersText,
             doc.autoTagsText,
+            doc.fineLabels,
+            doc.customTags,
             facetText,
             doc.dateLabel,
         ).mapNotNull { normalizeText(it).takeIf { s -> s.isNotEmpty() } }
-        val baseBlob = rawParts.joinToString(" ")
+        val baseBlob = (rawParts + normalizeText(doc.ocrText)).joinToString(" ").trim()
         if (baseBlob.isEmpty()) return ""
         val pinyinTokens = LinkedHashSet<String>()
         for (part in rawParts) {
@@ -613,6 +632,9 @@ object SearchIndexTokenizer {
         whispersText: String,
         autoTagsText: String,
         dateLabel: String,
+        fineLabels: String = "",
+        customTags: String = "",
+        ocrText: String = "",
     ): String {
         val normalized = normalizeText(rawQuery)
         if (normalized.isEmpty()) return FIELD_CAPTION
@@ -641,6 +663,11 @@ object SearchIndexTokenizer {
             matchesField(whispersText) -> FIELD_WHISPERS
             matchesField(weatherTag) -> FIELD_WEATHER
             matchesField(dateLabel) -> FIELD_DATE
+            matchesField(customTags) -> FIELD_CUSTOM
+            matchesField(fineLabels) -> FIELD_FINE
+            matchesField(ocrText) -> FIELD_OCR
+            matchesFieldByPinyin(customTags) -> FIELD_CUSTOM
+            matchesFieldByPinyin(fineLabels) -> FIELD_FINE
             matchesFieldByPinyin(caption) -> FIELD_CAPTION
             matchesFieldByPinyin(location) -> FIELD_LOCATION
             matchesFieldByPinyin(autoTagsText) -> FIELD_AUTO_TAGS

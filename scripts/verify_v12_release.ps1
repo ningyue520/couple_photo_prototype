@@ -37,7 +37,7 @@ allowed = {
   'com.withyou.couple_photo_prototype.DYNAMIC_RECEIVER_NOT_EXPORTED_PERMISSION'
 }
 ns = '{http://schemas.android.com/apk/res/android}'
-blocked = r'FOREGROUND_SERVICE|datatransport|SystemForegroundService|NetworkStateProxy|AD_ID|firebase\.analytics|crashlytics|gms\.measurement|gms\.ads|umeng|bugly|sentry'
+blocked = r'FOREGROUND_SERVICE|com\.google\.mlkit\.vision\.DEPENDENCIES|datatransport|SystemForegroundService|NetworkStateProxy|AD_ID|firebase\.analytics|crashlytics|gms\.measurement|gms\.ads|umeng|bugly|sentry'
 flags = dict(allowBackup='false', fullBackupContent='false', usesCleartextTraffic='false', enableOnBackInvokedCallback='true')
 
 def check(ok, reason):
@@ -84,7 +84,7 @@ if manifests_only == 'True':
 code = str(int(number) + 2000)
 app = manifest('qaRelease', code)
 size = apk.stat().st_size
-check(size <= 26000000, 'size ' + str(size))
+check(size <= 100000000, 'size ' + str(size))
 info = run('aapt2.exe', 'dump', 'badging', apk)
 for field in [f"name='{package}'", f"versionCode='{code}'", f"versionName='{version}'", "minSdkVersion:'24'", "targetSdkVersion:'36'"]:
     check(field in info, field)
@@ -98,6 +98,9 @@ sig = run('apksigner.bat','verify','--verbose','--print-certs',apk)
 cert = 'e14220148dfa1909a24075d5fd55865c742d001785484588062b83d0ce11355a'
 check(re.findall(r'Signer #\d+ certificate SHA-256 digest: (\w+)', sig) == [cert] and 'Verified using v2 scheme (APK Signature Scheme v2): true' in sig, 'QA signing')
 required = {
+        'Lcom/google/android/libraries/vision/visionkit/pipeline/alt/NativePipelineImpl;',
+        'Lcom/google/mlkit/vision/text/internal/TextRegistrar;',
+        'Lcom/google/mlkit/vision/text/chinese/ChineseTextRecognizerOptions;',
 
         'Landroidx/room/RoomDatabase;',
         'Landroidx/work/impl/WorkDatabase;',
@@ -166,6 +169,13 @@ with zipfile.ZipFile(apk) as z, tempfile.TemporaryDirectory() as tmp:
     for model in ['fssd_25_8bit_gray_v2.tflite', 'fssd_25_8bit_v2.tflite']:
         check('assets/models_bundled/' + model in stored, model)
     check('assets/mlkit_label_default_model/mobile_ica_8bit_with_metadata_tflite' in files, 'label model')
+    ocr_root = 'assets/mlkit-google-ocr-models/gocr/gocr_models/line_recognition_legacy_mobile/'
+    for script in ('Hani', 'Latn'):
+        for asset in ('assets.extra/LabelMap.pb', 'conv_model.fb', 'lstm_model.fb'):
+            path = ocr_root + script + '_ctc/optical/' + asset
+            check(path in files and z.getinfo(path).file_size > 0, 'OCR model ' + path)
+    pipeline = 'lib/arm64-v8a/libmlkit_google_ocr_pipeline.so'
+    check(pipeline in files and z.getinfo(pipeline).file_size > 0, 'OCR JNI')
     for n in stored:
         check(z.getinfo(n).compress_type == zipfile.ZIP_STORED and z.getinfo(n).file_size, 'STORED '+n)
     dex = [n for n in files if re.fullmatch(r'classes\d*\.dex',n)]
