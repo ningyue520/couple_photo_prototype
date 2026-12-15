@@ -332,68 +332,104 @@ Future<int> recoverPendingDuplicateMergeLeasesImpl({
       libraryStore.pendingDuplicateMergeLeases.isEmpty) {
     return 0;
   }
+  return DuplicateMediaMaintenanceLock.synchronized(
+    () => _recoverPendingDuplicateMergeLeasesUnlocked(
+      libraryStore: libraryStore,
+      fileVerifier: fileVerifier,
+    ),
+  );
+}
+
+/// Keep recovery, reference collection and purge atomic against physical deletion.
+Future<int> runStartupDuplicateMaintenanceLocked({
+  required AlbumLibraryStore libraryStore,
+  required Set<String> Function() collectActiveMediaPaths,
+  required Future<void> Function(Set<String> activeMediaPaths) purgeOrphanMedia,
+  bool Function()? shouldContinue,
+  LocalMediaFileVerifier? fileVerifier,
+}) {
+  return DuplicateMediaMaintenanceLock.synchronized(() async {
+    if (shouldContinue?.call() == false) return 0;
+    final repaired = await _recoverPendingDuplicateMergeLeasesUnlocked(
+      libraryStore: libraryStore,
+      fileVerifier: fileVerifier,
+    );
+    if (shouldContinue?.call() == false) return repaired;
+    final activePaths = collectActiveMediaPaths();
+    await purgeOrphanMedia(activePaths);
+    return repaired;
+  });
+}
+
+// The caller must already hold the non-reentrant maintenance lock.
+Future<int> _recoverPendingDuplicateMergeLeasesUnlocked({
+  required AlbumLibraryStore libraryStore,
+  LocalMediaFileVerifier? fileVerifier,
+}) async {
+  if (libraryStore.isStorageFrozen ||
+      libraryStore.pendingDuplicateMergeLeases.isEmpty) {
+    return 0;
+  }
   final verifier = fileVerifier ?? defaultLocalMediaFileVerifier;
   var repairedCount = 0;
 
-  await DuplicateMediaMaintenanceLock.synchronized(() async {
-    final leases = libraryStore.pendingDuplicateMergeLeases.values.toList(
-      growable: false,
-    );
-    for (final lease in leases) {
-      var assetHealthy = false;
-      final liveAsset = await verifier(lease.canonicalAssetPath);
-      if (liveAsset.isHealthy && liveAsset.sha256 == lease.sha256) {
-        assetHealthy = true;
-      } else {
-        for (final fallback in lease.fallbackAssetPaths) {
-          final cand = await verifier(fallback);
-          if (cand.isHealthy && cand.sha256 == lease.sha256) {
-            final repaired = await libraryStore.repairDuplicateMergeMediaPath(
-              mergeOpId: lease.mergeOpId,
-              brokenPath: lease.canonicalAssetPath,
-              healthyReplacementPath: fallback,
-              isMotion: false,
-            );
-            if (repaired) repairedCount += 1;
-            assetHealthy = true;
-            break;
-          }
+  final leases = libraryStore.pendingDuplicateMergeLeases.values.toList(
+    growable: false,
+  );
+  for (final lease in leases) {
+    var assetHealthy = false;
+    final liveAsset = await verifier(lease.canonicalAssetPath);
+    if (liveAsset.isHealthy && liveAsset.sha256 == lease.sha256) {
+      assetHealthy = true;
+    } else {
+      for (final fallback in lease.fallbackAssetPaths) {
+        final cand = await verifier(fallback);
+        if (cand.isHealthy && cand.sha256 == lease.sha256) {
+          final repaired = await libraryStore.repairDuplicateMergeMediaPath(
+            mergeOpId: lease.mergeOpId,
+            brokenPath: lease.canonicalAssetPath,
+            healthyReplacementPath: fallback,
+            isMotion: false,
+          );
+          if (repaired) repairedCount += 1;
+          assetHealthy = true;
+          break;
         }
-      }
-
-      var allMotionsHealthy = true;
-      for (final entry in lease.canonicalMotionBySha.entries) {
-        final vSha = entry.key;
-        final canonicalMotion = entry.value;
-        final liveMotion = await verifier(canonicalMotion);
-        if (liveMotion.isHealthy && liveMotion.sha256 == vSha) continue;
-
-        var motionRepaired = false;
-        final fallbacks =
-            lease.fallbackMotionPathsBySha[vSha] ?? const <String>[];
-        for (final fallback in fallbacks) {
-          final cand = await verifier(fallback);
-          if (cand.isHealthy && cand.sha256 == vSha) {
-            final repaired = await libraryStore.repairDuplicateMergeMediaPath(
-              mergeOpId: lease.mergeOpId,
-              brokenPath: canonicalMotion,
-              healthyReplacementPath: fallback,
-              isMotion: true,
-              motionSha256: vSha,
-            );
-            if (repaired) repairedCount += 1;
-            motionRepaired = true;
-            break;
-          }
-        }
-        if (!motionRepaired) allMotionsHealthy = false;
-      }
-
-      if (assetHealthy && allMotionsHealthy) {
-        await libraryStore.releaseDuplicateMergeLease(lease.mergeOpId);
       }
     }
-  });
+
+    var allMotionsHealthy = true;
+    for (final entry in lease.canonicalMotionBySha.entries) {
+      final vSha = entry.key;
+      final canonicalMotion = entry.value;
+      final liveMotion = await verifier(canonicalMotion);
+      if (liveMotion.isHealthy && liveMotion.sha256 == vSha) continue;
+
+      var motionRepaired = false;
+      final fallbacks =
+          lease.fallbackMotionPathsBySha[vSha] ?? const <String>[];
+      for (final fallback in fallbacks) {
+        final cand = await verifier(fallback);
+        if (cand.isHealthy && cand.sha256 == vSha) {
+          final repaired = await libraryStore.repairDuplicateMergeMediaPath(
+            mergeOpId: lease.mergeOpId,
+            brokenPath: canonicalMotion,
+            healthyReplacementPath: fallback,
+            isMotion: true,
+            motionSha256: vSha,
+          );
+          if (repaired) repairedCount += 1;
+          motionRepaired = true;
+          break;
+        }
+      }
+      if (!motionRepaired) allMotionsHealthy = false;
+    }
+
+    if (assetHealthy && allMotionsHealthy) {
+      await libraryStore.releaseDuplicateMergeLease(lease.mergeOpId);
+    }
+  }
   return repairedCount;
 }
 

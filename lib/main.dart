@@ -728,21 +728,16 @@ class _CouplePhotoAppState extends State<CouplePhotoApp>
       // 4. R1：启动维护先恢复未确认重复合并租约（若主副本失效自动修复图库回退到健康副本并落盘），
       // 再在同一共用互斥锁下执行 7 天宽限期孤儿媒体安全 GC，彻底杜绝旧照片回退副本被孤儿清理误删。
       try {
-        await DuplicateMediaMaintenanceLock.synchronized(() async {
-          if (!mounted || _disposed || _isStorageFrozen) return;
-          await DuplicatePhotoMergeService.instance.recoverPendingLeases(
-            libraryStore: _libraryStore,
-          );
-          if (!mounted || _disposed || _isStorageFrozen) return;
-          final activeMediaPaths = <String>{
+        await runStartupDuplicateMaintenanceLocked(
+          libraryStore: _libraryStore,
+          shouldContinue: () => mounted && !_disposed && !_isStorageFrozen,
+          collectActiveMediaPaths: () => <String>{
             ..._libraryStore.collectAllActiveMediaPaths(),
             ..._ritualsStore.collectAllReferencedMediaPaths(),
-          };
-          await MediaImportService.instance.purgeOrphanMedia(
-            activeMediaPaths,
-            clearSearchHistory: false,
-          );
-        });
+          },
+          purgeOrphanMedia: (paths) => MediaImportService.instance
+              .purgeOrphanMedia(paths, clearSearchHistory: false),
+        );
       } catch (_) {}
 
       if (!mounted || _disposed || _isStorageFrozen) return;
