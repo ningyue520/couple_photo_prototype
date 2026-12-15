@@ -1,5 +1,6 @@
 import 'package:material_ui/material_ui.dart';
 
+import '../theme/app_motion.dart';
 import '../theme/app_theme.dart';
 import 'gallery_modal_sheet.dart';
 
@@ -82,6 +83,9 @@ class _PhotoCustomTagSheetState extends State<PhotoCustomTagSheet> {
 
   @override
   Widget build(BuildContext context) {
+    final Duration buttonMotion = AppMotion.reduceMotionOf(context)
+        ? Duration.zero
+        : AppMotion.pressDown;
     final choices = widget.suggestions
         .where((tag) => !_tags.containsKey(tag.trim().toLowerCase()))
         .take(12);
@@ -100,6 +104,7 @@ class _PhotoCustomTagSheetState extends State<PhotoCustomTagSheet> {
               errorText: _error,
               suffixIcon: IconButton(
                 tooltip: '添加',
+                style: IconButton.styleFrom(animationDuration: buttonMotion),
                 onPressed: _submit,
                 icon: const Icon(Icons.add),
               ),

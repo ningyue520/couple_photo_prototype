@@ -2,6 +2,7 @@ import 'package:material_ui/material_ui.dart';
 
 import '../data/offline_geo_catalog.dart';
 import '../models/album_model.dart';
+import '../theme/app_motion.dart';
 import '../theme/app_theme.dart';
 import '../utils/cross_timezone_formatter.dart';
 import '../utils/photo_metadata_override_helper.dart';
@@ -95,12 +96,22 @@ class _EditorState extends State<_Editor> {
         ? const <OfflineGeoCity>[]
         : OfflineGeoCatalog.searchCities(query);
     final theme = widget.theme;
+    final Duration buttonMotion = AppMotion.reduceMotionOf(context)
+        ? Duration.zero
+        : AppMotion.quickSwitch;
+    final ButtonStyle textButtonStyle = TextButton.styleFrom(
+      animationDuration: buttonMotion,
+    );
+    final ButtonStyle filledButtonStyle = FilledButton.styleFrom(
+      animationDuration: buttonMotion,
+    );
     return SingleChildScrollView(
       child: Column(
         mainAxisSize: MainAxisSize.min,
         crossAxisAlignment: CrossAxisAlignment.start,
         children: [
           TextButton(
+            style: textButtonStyle,
             onPressed: saving ? null : pickDay,
             child: Text(
               day == null
@@ -150,6 +161,7 @@ class _EditorState extends State<_Editor> {
                 primary: false,
                 itemCount: matches.length,
                 itemBuilder: (_, index) => TextButton(
+                  style: textButtonStyle,
                   onPressed: saving
                       ? null
                       : () {
@@ -166,12 +178,14 @@ class _EditorState extends State<_Editor> {
             alignment: WrapAlignment.spaceBetween,
             children: [
               TextButton(
+                style: textButtonStyle,
                 onPressed: saving
                     ? null
                     : () => save(const PhotoDateCityEdit.restore()),
                 child: const Text('恢复原始日期与位置'),
               ),
               FilledButton(
+                style: filledButtonStyle,
                 onPressed: saving || (day == null && city == null)
                     ? null
                     : () => save(
