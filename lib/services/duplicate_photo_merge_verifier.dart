@@ -15,6 +15,7 @@ class VerifiedMediaFile {
     required this.exists,
     required this.readable,
     required this.byteLength,
+    this.confirmedAbsent = false,
     this.sha256,
     this.modifiedAtMs,
     this.failureReason,
@@ -24,6 +25,8 @@ class VerifiedMediaFile {
   final bool exists;
   final bool readable;
   final int byteLength;
+  /// A failed stat alone cannot establish absence.
+  final bool confirmedAbsent;
   final String? sha256;
   final int? modifiedAtMs;
   final String? failureReason;
@@ -55,7 +58,11 @@ class DuplicateMergeDriftException implements Exception {
 /// 2. 校验文件真实存在、为常规文件且长度 > 0；
 /// 3. 通过 `File.openRead()` 流式分块计算真实字节数与 FIPS 180-4 SHA-256（O(1) 内存，无全文件读入）；
 /// 4. 读取完成后二次校验文件长度与修改时间，防止并发截短或同名替换逃逸。
-Future<VerifiedMediaFile> defaultLocalMediaFileVerifier(String rawPath) async {
+Future<VerifiedMediaFile> defaultLocalMediaFileVerifier(
+  String rawPath, {
+  Future<FileStat> Function(File)? initialStat,
+  Future<RandomAccessFile> Function(File)? openProbe,
+}) async {
   final path = rawPath.trim();
   if (path.isEmpty) {
     return const VerifiedMediaFile(
@@ -96,14 +103,43 @@ Future<VerifiedMediaFile> defaultLocalMediaFileVerifier(String rawPath) async {
 
   final file = File(path);
   try {
-    final beforeStat = await file.stat();
+    final beforeStat = await (initialStat?.call(file) ?? file.stat());
+    if (beforeStat.type == FileSystemEntityType.notFound) {
+      // Dart maps stat failures to notFound even for transient I/O errors.
+      final RandomAccessFile handle;
+      try {
+        handle = await (openProbe?.call(file) ?? file.open(mode: FileMode.read));
+      } on FileSystemException catch (e) {
+        final code = e.osError?.errorCode;
+        final missing = code == 2 || (Platform.isWindows && code == 3);
+        final absent = missing && await _parentConfirmsAbsence(file);
+        return VerifiedMediaFile(
+          path: path,
+          exists: false,
+          readable: false,
+          byteLength: 0,
+          confirmedAbsent: absent,
+          failureReason: absent
+              ? 'file_confirmed_absent'
+              : 'stat_or_open_failed:${code ?? 'unknown'}',
+        );
+      }
+      await handle.close();
+      return VerifiedMediaFile(
+        path: path,
+        exists: true,
+        readable: false,
+        byteLength: 0,
+        failureReason: 'stat_transient_inconsistency',
+      );
+    }
     if (beforeStat.type != FileSystemEntityType.file) {
       return VerifiedMediaFile(
         path: path,
-        exists: false,
+        exists: true,
         readable: false,
         byteLength: 0,
-        failureReason: 'file_missing_or_not_regular',
+        failureReason: 'not_regular_file',
       );
     }
     if (beforeStat.size <= 0) {
@@ -164,6 +200,28 @@ Future<VerifiedMediaFile> defaultLocalMediaFileVerifier(String rawPath) async {
       byteLength: 0,
       failureReason: 'verify_error:$e',
     );
+  }
+}
+
+Future<bool> _parentConfirmsAbsence(File file) async {
+  final parent = file.parent;
+  try {
+    if ((await parent.stat()).type != FileSystemEntityType.directory) {
+      return false;
+    }
+    // A dangling link or a file restored during the probe still has an entry.
+    final name = file.uri.pathSegments.last;
+    if (name.isEmpty) return false;
+    await for (final entry in parent.list(followLinks: false)) {
+      final other = entry.uri.pathSegments.lastWhere((part) => part.isNotEmpty);
+      if (other == name ||
+          (Platform.isWindows && other.toLowerCase() == name.toLowerCase())) {
+        return false;
+      }
+    }
+    return true;
+  } on FileSystemException {
+    return false;
   }
 }
 
