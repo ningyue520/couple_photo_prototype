@@ -1270,7 +1270,9 @@ class DuplicatePhotoMergeService {
     // Phase 3: 图库快照原子改写并落盘确认（同事务持久化 DuplicateMergePendingLease 保护回退路径）。
     final DuplicateLibraryCommitOutcome commitOutcome;
     try {
-      commitOutcome = await commitLibraryRewrite(albumPlan);
+      commitOutcome = await commitLibraryRewrite(
+        albumPlan.withProtectedPaths(verified.allMemberPaths, preRewriteProtectedPaths),
+      );
     } on DuplicateMergeDriftException catch (e) {
       return DuplicateMergeResult(
         mergedGroupCount: 0,
@@ -1318,6 +1320,7 @@ class DuplicatePhotoMergeService {
       convergedCrossAlbumPhotoCount: commitOutcome.convergedPhotoCount,
       removedSameAlbumPhotoCount: commitOutcome.removedSameAlbumCount,
       deletedPhysicalFileCount: phase4.deletedFiles,
+      alreadyAbsentFileCount: phase4.alreadyAbsentFiles,
       protectedSkippedFileCount: phase4.protectedSkipped,
       failedPhysicalDeleteCount: phase4.failedDeletes,
       reclaimedBytes: phase4.actuallyReclaimedBytes,
@@ -1351,6 +1354,7 @@ class DuplicatePhotoMergeService {
     var convergedPhotos = 0;
     var removedSameAlbum = 0;
     var deletedFiles = 0;
+    var alreadyAbsent = 0;
     var protectedSkipped = 0;
     var failedDeletes = 0;
     var reclaimedBytes = 0;
@@ -1382,6 +1386,7 @@ class DuplicatePhotoMergeService {
       convergedPhotos += res.convergedCrossAlbumPhotoCount;
       removedSameAlbum += res.removedSameAlbumPhotoCount;
       deletedFiles += res.deletedPhysicalFileCount;
+      alreadyAbsent += res.alreadyAbsentFileCount;
       protectedSkipped += res.protectedSkippedFileCount;
       failedDeletes += res.failedPhysicalDeleteCount;
       reclaimedBytes += res.reclaimedBytes;
@@ -1404,6 +1409,7 @@ class DuplicatePhotoMergeService {
       convergedCrossAlbumPhotoCount: convergedPhotos,
       removedSameAlbumPhotoCount: removedSameAlbum,
       deletedPhysicalFileCount: deletedFiles,
+      alreadyAbsentFileCount: alreadyAbsent,
       protectedSkippedFileCount: protectedSkipped,
       failedPhysicalDeleteCount: failedDeletes,
       reclaimedBytes: reclaimedBytes,

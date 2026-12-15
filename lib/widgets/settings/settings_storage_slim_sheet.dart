@@ -37,13 +37,19 @@ String buildDuplicateMergeToastMessage(DuplicateMergeResult result) {
   }
 
   final freed = LibraryMaintenanceHelper.formatBytes(result.reclaimedBytes);
-  final baseText = result.protectedSkippedFileCount > 0
-      ? '已合并 ${result.mergedGroupCount} 组，清理 ${result.deletedPhysicalFileCount} 个副本（另有 ${result.protectedSkippedFileCount} 个仍受引用保护已保留）'
-      : (result.deletedPhysicalFileCount > 0
-          ? '已合并 ${result.mergedGroupCount} 组重复原图，释放 $freed'
-          : '已合并 ${result.mergedGroupCount} 组重复记录，互动已全部保留');
-  if (skipNotes.isEmpty) return baseText;
-  return '$baseText（另有${skipNotes.join('，')}）';
+  final baseText = result.deletedPhysicalFileCount > 0
+      ? '已合并 ${result.mergedGroupCount} 组，清理 ${result.deletedPhysicalFileCount} 个副本，释放 $freed'
+      : '已合并 ${result.mergedGroupCount} 组重复记录，互动已全部保留';
+  final notes = <String>[
+    if (result.protectedSkippedFileCount > 0)
+      '${result.protectedSkippedFileCount} 个仍受引用保护已保留',
+    if (result.alreadyAbsentFileCount > 0)
+      '${result.alreadyAbsentFileCount} 个副本此前已不存在',
+    if (result.failedPhysicalDeleteCount > 0)
+      '${result.failedPhysicalDeleteCount} 个副本清理失败已保留保护',
+    ...skipNotes,
+  ];
+  return notes.isEmpty ? baseText : '$baseText（${notes.join('，')}）';
 }
 
 /// 从设置「存储空间 5 舱明细」点击「原图」或「实况」行呼出空间瘦身管家弹层。
@@ -368,6 +374,20 @@ class _SettingsStorageSlimSheetState extends State<SettingsStorageSlimSheet> {
               ),
             ),
           ),
+          if (_activeTab != _SlimTab.duplicates &&
+              (snapshot?.totalEstimatedMediaBytes ?? 0) > 0)
+            SliverToBoxAdapter(
+              child: Padding(
+                padding: const EdgeInsets.fromLTRB(16, 0, 16, 10),
+                child: Text(
+                  '部分未实测项按估值计入（标“约”）',
+                  style: ThemeTypography.metaStyle(
+                    color: theme.textSecondary,
+                    fontSize: 11.8,
+                  ),
+                ),
+              ),
+            ),
           if (_loading)
             SliverFillRemaining(
               hasScrollBody: false,
@@ -970,7 +990,7 @@ class _SettingsStorageSlimSheetState extends State<SettingsStorageSlimSheet> {
                 ),
                 const SizedBox(width: 8),
                 Text(
-                  totalText,
+                  usage.estimatedBytes > 0 ? '约 $totalText' : totalText,
                   maxLines: 1,
                   overflow: TextOverflow.ellipsis,
                   style: ThemeTypography.monoMetaStyle(

@@ -2491,8 +2491,28 @@ class AlbumLibraryStore extends ChangeNotifier {
     return ids;
   }
 
+  // MediaReferenceGuard reads this store synchronously a second time. Scope
+  // its lookup to the candidate without mutating the lease or other readers.
+  final _duplicateLookupKey = Object();
+
+  T queryDuplicateGuard<T>(
+    String? mergeOpId,
+    String? path,
+    T Function() query,
+  ) {
+    if (mergeOpId == null || path == null) return query();
+    return runZoned(query, zoneValues: {_duplicateLookupKey: (mergeOpId, path)});
+  }
+
   /// 收集当前全部有效本地私有媒体路径（含公开相册、30 天回收站与未确认重复合并租约的回退保护路径；排除虚拟 `sync://` URI）。
-  Set<String> collectAllActiveMediaPaths() {
+  Set<String> collectAllActiveMediaPaths({
+    String? excludingMergeOpId,
+    String? excludingFallbackPath,
+  }) {
+    final lookup = Zone.current[_duplicateLookupKey] as (String, String)?;
+    excludingMergeOpId ??= lookup?.$1;
+    excludingFallbackPath ??= lookup?.$2;
+    final excluded = normalizeDuplicatePathKey(excludingFallbackPath ?? '');
     final paths = <String>{};
     for (final path in (_mediaPathCache ??= _buildMediaPathCache())) {
       if (path.isNotEmpty &&
@@ -2502,7 +2522,12 @@ class AlbumLibraryStore extends ChangeNotifier {
       }
     }
     for (final lease in _pendingDuplicateMergeLeases.values) {
-      for (final path in lease.allProtectedPaths) {
+      final protected = lease.mergeOpId == excludingMergeOpId && excluded.isNotEmpty
+          ? lease.protectedPaths(
+              excludeFallback: (p) => normalizeDuplicatePathKey(p) == excluded,
+            )
+          : lease.allProtectedPaths;
+      for (final path in protected) {
         if (path.isNotEmpty &&
             !path.startsWith('assets/') &&
             !path.startsWith('sync://')) {
@@ -7260,10 +7285,9 @@ class AlbumLibraryStore extends ChangeNotifier {
       libraryStore: this,
       ritualsStore: ritualsStore,
       coupleSpaceStore: coupleSpaceStore,
-      extraProtectedPathsProvider: unifiedGuard.protectedPaths,
+      unifiedGuard: unifiedGuard,
       isMigrationOrStarProtected: isMigrationOrStarProtected,
       isAlbumStarred: isAlbumStarred,
-      unifiedAuthorizer: unifiedGuard.canDeleteLocal,
     );
   }
 
@@ -7399,13 +7423,60 @@ class AlbumLibraryStore extends ChangeNotifier {
     return true;
   }
 
-  /// R1：在所有幸存主件确认健康后彻底释放指定重复合并租约（默认立即落盘，Phase 4 删完后可异步防抖落盘避免阻塞 UI）。
+  Future<void> retainDuplicateMergeProtectedPath({
+    required String mergeOpId,
+    required String path,
+    bool flushNow = false,
+  }) async {
+    if (_disposed || _storageFrozen || _loadFailed) return;
+    final lease = _pendingDuplicateMergeLeases[mergeOpId];
+    if (lease == null || path.trim().isEmpty) return;
+    if (!lease.retainedProtectedPaths.contains(path)) {
+      _pendingDuplicateMergeLeases[mergeOpId] = lease.copyWith(
+        retainedProtectedPaths: List<String>.unmodifiable([
+          ...lease.retainedProtectedPaths,
+          path,
+        ]),
+      );
+      _scheduleWrite();
+    }
+    if (flushNow) await flushChanges();
+  }
+
+  Future<void> releaseDuplicateMergeLeaseIfEmpty(
+    String mergeOpId, {
+    bool flushNow = true,
+  }) async {
+    final lease = _pendingDuplicateMergeLeases[mergeOpId];
+    if (lease == null ||
+        lease.fallbackAssetPaths.isNotEmpty ||
+        lease.fallbackMotionPathsBySha.isNotEmpty ||
+        lease.retainedProtectedPaths.isNotEmpty) {
+      return;
+    }
+    await releaseDuplicateMergeLease(mergeOpId, flushNow: flushNow);
+  }
+
+  /// Healthy canonicals retire recovery copies, never independent protections.
   Future<void> releaseDuplicateMergeLease(
     String mergeOpId, {
     bool flushNow = true,
   }) async {
     if (_disposed || _storageFrozen || _loadFailed) return;
-    if (_pendingDuplicateMergeLeases.remove(mergeOpId) == null) return;
+    final lease = _pendingDuplicateMergeLeases[mergeOpId];
+    if (lease == null) return;
+    if (lease.retainedProtectedPaths.isEmpty) {
+      _pendingDuplicateMergeLeases.remove(mergeOpId);
+    } else {
+      if (lease.fallbackAssetPaths.isEmpty &&
+          lease.fallbackMotionPathsBySha.isEmpty) {
+        return;
+      }
+      _pendingDuplicateMergeLeases[mergeOpId] = lease.copyWith(
+        fallbackAssetPaths: const [],
+        fallbackMotionPathsBySha: const {},
+      );
+    }
     _scheduleWrite();
     if (flushNow) {
       await flushChanges();
@@ -7747,7 +7818,7 @@ class AlbumLibraryStore extends ChangeNotifier {
       final hasFallbackPaths =
           plan.fallbackAssetPaths.isNotEmpty ||
           plan.fallbackMotionPathsBySha.isNotEmpty;
-      if (hasFallbackPaths) {
+      if (hasFallbackPaths || plan.preRewriteProtectedPaths.isNotEmpty) {
         _pendingDuplicateMergeLeases[plan.mergeOpId] =
             DuplicateMergePendingLease(
               mergeOpId: plan.mergeOpId,
@@ -7756,6 +7827,10 @@ class AlbumLibraryStore extends ChangeNotifier {
               canonicalMotionBySha: plan.canonicalMotionPathsBySha,
               fallbackAssetPaths: plan.fallbackAssetPaths,
               fallbackMotionPathsBySha: plan.fallbackMotionPathsBySha,
+              retainedProtectedPaths: List<String>.unmodifiable({
+                ...?previousLease?.retainedProtectedPaths,
+                ...plan.preRewriteProtectedPaths,
+              }),
               affectedAlbumIds: List<String>.unmodifiable(affectedAlbumIds),
               affectedPhotoIds: List<String>.unmodifiable(affectedPhotoIds),
               createdAtMs: DateTime.now().millisecondsSinceEpoch,

@@ -280,6 +280,7 @@ class DuplicateAlbumRewritePlan {
     this.canonicalMotionSha256,
     this.canonicalMotionPathsBySha = const <String, String>{},
     this.candidateExpectedDigests = const <String, String>{},
+    this.preRewriteProtectedPaths = const <String>[],
     this.candidateMotionPathKeys = const <String>{},
     this.fallbackAssetPaths = const <String>[],
     this.fallbackMotionPathsBySha = const <String, List<String>>{},
@@ -305,6 +306,40 @@ class DuplicateAlbumRewritePlan {
   final Map<String, List<String>> fallbackMotionPathsBySha;
   final List<DuplicatePerAlbumRewrite> albumRewrites;
   final Set<String> candidateRedundantPaths;
+  final List<String> preRewriteProtectedPaths;
+
+  DuplicateAlbumRewritePlan withProtectedPaths(
+    Map<String, String> memberPaths,
+    Set<String> protectedKeys,
+  ) =>
+      DuplicateAlbumRewritePlan(
+        mergeOpId: mergeOpId,
+        sha256: sha256,
+        canonicalAssetPath: canonicalAssetPath,
+        canonicalMotionVideoPath: canonicalMotionVideoPath,
+        canonicalMediaType: canonicalMediaType,
+        canonicalMotionDurationMs: canonicalMotionDurationMs,
+        canonicalHasMotionAudio: canonicalHasMotionAudio,
+        canonicalMotionWidth: canonicalMotionWidth,
+        canonicalMotionHeight: canonicalMotionHeight,
+        canonicalMotionRotation: canonicalMotionRotation,
+        expectedLibraryRevision: expectedLibraryRevision,
+        canonicalAssetSha256: canonicalAssetSha256,
+        canonicalMotionSha256: canonicalMotionSha256,
+        canonicalMotionPathsBySha: canonicalMotionPathsBySha,
+        candidateExpectedDigests: candidateExpectedDigests,
+        candidateMotionPathKeys: candidateMotionPathKeys,
+        fallbackAssetPaths: fallbackAssetPaths,
+        fallbackMotionPathsBySha: fallbackMotionPathsBySha,
+        albumRewrites: albumRewrites,
+        candidateRedundantPaths: candidateRedundantPaths,
+        // Preserve original spelling for the native, case-sensitive GC whitelist.
+        preRewriteProtectedPaths: List<String>.unmodifiable(
+          memberPaths.entries
+              .where((entry) => protectedKeys.contains(entry.key))
+              .map((entry) => entry.value),
+        ),
+      );
 }
 
 /// 单本相册内的照片合并与路径收敛计划。
@@ -357,6 +392,7 @@ class DuplicateMergePendingLease {
     this.canonicalMotionBySha = const <String, String>{},
     this.fallbackAssetPaths = const <String>[],
     this.fallbackMotionPathsBySha = const <String, List<String>>{},
+    this.retainedProtectedPaths = const <String>[],
     this.affectedAlbumIds = const <String>[],
     this.affectedPhotoIds = const <String>[],
     this.createdAtMs = 0,
@@ -368,13 +404,18 @@ class DuplicateMergePendingLease {
   final Map<String, String> canonicalMotionBySha;
   final List<String> fallbackAssetPaths;
   final Map<String, List<String>> fallbackMotionPathsBySha;
+  final List<String> retainedProtectedPaths;
   final List<String> affectedAlbumIds;
   final List<String> affectedPhotoIds;
   final int createdAtMs;
 
-  Iterable<String> get allProtectedPaths sync* {
+  Iterable<String> get allProtectedPaths => protectedPaths();
+
+  Iterable<String> protectedPaths({bool Function(String)? excludeFallback}) sync* {
+    yield* retainedProtectedPaths;
     if (canonicalAssetPath.trim().isNotEmpty) yield canonicalAssetPath.trim();
     for (final p in fallbackAssetPaths) {
+      if (excludeFallback?.call(p) == true) continue;
       final t = p.trim();
       if (t.isNotEmpty) yield t;
     }
@@ -384,6 +425,7 @@ class DuplicateMergePendingLease {
     }
     for (final list in fallbackMotionPathsBySha.values) {
       for (final p in list) {
+        if (excludeFallback?.call(p) == true) continue;
         final t = p.trim();
         if (t.isNotEmpty) yield t;
       }
@@ -393,6 +435,7 @@ class DuplicateMergePendingLease {
   DuplicateMergePendingLease copyWith({
     String? canonicalAssetPath,
     Map<String, String>? canonicalMotionBySha,
+    List<String>? retainedProtectedPaths,
     List<String>? fallbackAssetPaths,
     Map<String, List<String>>? fallbackMotionPathsBySha,
   }) {
@@ -404,6 +447,7 @@ class DuplicateMergePendingLease {
       fallbackAssetPaths: fallbackAssetPaths ?? this.fallbackAssetPaths,
       fallbackMotionPathsBySha:
           fallbackMotionPathsBySha ?? this.fallbackMotionPathsBySha,
+      retainedProtectedPaths: retainedProtectedPaths ?? this.retainedProtectedPaths,
       affectedAlbumIds: affectedAlbumIds,
       affectedPhotoIds: affectedPhotoIds,
       createdAtMs: createdAtMs,
@@ -422,6 +466,8 @@ class DuplicateMergePendingLease {
           'fallbackMotionPathsBySha': fallbackMotionPathsBySha.map(
             (k, v) => MapEntry(k, List<String>.of(v)),
           ),
+        if (retainedProtectedPaths.isNotEmpty)
+          'retainedProtectedPaths': List<String>.of(retainedProtectedPaths),
         if (affectedAlbumIds.isNotEmpty)
           'affectedAlbumIds': List<String>.of(affectedAlbumIds),
         if (affectedPhotoIds.isNotEmpty)
@@ -471,6 +517,7 @@ class DuplicateMergePendingLease {
       }
     }
 
+    final retained = raw['retainedProtectedPaths'];
     final albums = <String>[];
     if (raw['affectedAlbumIds'] is List) {
       for (final item in raw['affectedAlbumIds'] as List) {
@@ -499,6 +546,10 @@ class DuplicateMergePendingLease {
       fallbackAssetPaths: List<String>.unmodifiable(fallbackAssets),
       fallbackMotionPathsBySha:
           Map<String, List<String>>.unmodifiable(fallbackMotion),
+      retainedProtectedPaths: retained is List
+          ? List<String>.unmodifiable(retained.whereType<String>()
+              .map((p) => p.trim()).where((p) => p.isNotEmpty).toSet())
+          : const <String>[],
       affectedAlbumIds: List<String>.unmodifiable(albums),
       affectedPhotoIds: List<String>.unmodifiable(photos),
       createdAtMs: createdAt,
@@ -637,6 +688,7 @@ class DuplicateMergeResult {
     required this.convergedCrossAlbumPhotoCount,
     required this.removedSameAlbumPhotoCount,
     required this.deletedPhysicalFileCount,
+    this.alreadyAbsentFileCount = 0,
     required this.protectedSkippedFileCount,
     required this.failedPhysicalDeleteCount,
     required this.reclaimedBytes,
@@ -653,6 +705,7 @@ class DuplicateMergeResult {
   final int convergedCrossAlbumPhotoCount;
   final int removedSameAlbumPhotoCount;
   final int deletedPhysicalFileCount;
+  final int alreadyAbsentFileCount;
   final int protectedSkippedFileCount;
   final int failedPhysicalDeleteCount;
 

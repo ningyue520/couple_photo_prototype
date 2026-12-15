@@ -948,6 +948,8 @@ void main() {
 
       expect(res.deletedPhysicalFileCount, 0);
       expect(res.reclaimedBytes, 0);
+      expect(res.alreadyAbsentFileCount, 1);
+      expect(res.protectedSkippedFileCount, 0);
       expect(res.protectionReasons[fileB.path], 'candidate_already_absent');
     });
 

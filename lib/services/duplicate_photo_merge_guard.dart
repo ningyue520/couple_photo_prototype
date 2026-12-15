@@ -71,6 +71,7 @@ class DuplicateMediaReferenceGuard {
     required this.libraryStore,
     this.ritualsStore,
     this.coupleSpaceStore,
+    this.unifiedGuard,
     this.extraProtectedPathsProvider,
     this.isMigrationOrStarProtected,
     this.isAlbumStarred,
@@ -80,12 +81,13 @@ class DuplicateMediaReferenceGuard {
   final AlbumLibraryStore libraryStore;
   final RitualsStore? ritualsStore;
   final CoupleSpaceStore? coupleSpaceStore;
+  final MediaReferenceGuard? unifiedGuard;
   final ExternalProtectedPathsProvider? extraProtectedPathsProvider;
   final bool Function(String path)? isMigrationOrStarProtected;
   final bool Function(String albumId)? isAlbumStarred;
   final UnifiedMediaDeletionAuthorizer? unifiedAuthorizer;
 
-  bool get hasUnifiedAuthorizer => unifiedAuthorizer != null;
+  bool get hasUnifiedAuthorizer => unifiedGuard != null || unifiedAuthorizer != null;
 
   /// 在改写图库前采集星标常驻相册、换机/星标回调保护的原始路径（防止改写后丢失改写前的星标路径归属）。
   Set<String> collectPreRewriteProtectedPaths(Iterable<String> candidatePaths) {
@@ -118,11 +120,17 @@ class DuplicateMediaReferenceGuard {
   }
 
   /// 采集当前全部仍被引用的公开本地媒体路径（相册、回收站、百事志、时光胶囊、共享记录、星标常驻与外部保护源）。
-  Future<Set<String>> collectAllProtectedMediaPaths() async {
+  Future<Set<String>> collectAllProtectedMediaPaths({
+    String? evaluatingMergeOpId,
+    String? candidatePath,
+  }) async {
     final protected = <String>{};
 
     // 1. 公开相册与 30 天回收站全部活跃路径（主图、实况伴生视频、专属 BGM）
-    for (final p in libraryStore.collectAllActiveMediaPaths()) {
+    for (final p in libraryStore.collectAllActiveMediaPaths(
+      excludingMergeOpId: evaluatingMergeOpId,
+      excludingFallbackPath: candidatePath,
+    )) {
       final norm = normalizeDuplicatePathKey(p);
       if (norm.isNotEmpty) protected.add(norm);
     }
@@ -184,6 +192,12 @@ class DuplicateMediaReferenceGuard {
     }
 
     // 5. 外部统一引用保护提供者（MediaReferenceGuard.protectedPaths）
+    final guard = unifiedGuard;
+    if (guard != null) {
+      protected.addAll(libraryStore.queryDuplicateGuard(
+        evaluatingMergeOpId, candidatePath, guard.protectedPaths,
+      ));
+    }
     final extra = extraProtectedPathsProvider;
     if (extra != null) {
       final extraPaths = await extra();
@@ -200,6 +214,7 @@ class DuplicateMediaReferenceGuard {
   Future<MediaDeletionProtectionDecision> evaluateCandidateDeletion({
     required String candidatePath,
     required Set<String> canonicalProtectedPaths,
+    String? evaluatingMergeOpId,
     Set<String>? precomputedProtectedPaths,
     Set<String> preRewriteProtectedPaths = const <String>{},
   }) async {
@@ -268,7 +283,10 @@ class DuplicateMediaReferenceGuard {
     }
 
     final protectedPaths =
-        precomputedProtectedPaths ?? await collectAllProtectedMediaPaths();
+        precomputedProtectedPaths ?? await collectAllProtectedMediaPaths(
+          evaluatingMergeOpId: evaluatingMergeOpId,
+          candidatePath: trimmed,
+        );
     if (protectedPaths.contains(normalized)) {
       return const MediaDeletionProtectionDecision(
         canDelete: false,
@@ -278,13 +296,21 @@ class DuplicateMediaReferenceGuard {
 
     // R5 硬红线：物理删除必须强制走统一授权，缺失即拒绝，绝不默认放行。
     final authorizer = unifiedAuthorizer;
-    if (authorizer == null) {
+    final guard = unifiedGuard;
+    if (!hasUnifiedAuthorizer) {
       return const MediaDeletionProtectionDecision(
         canDelete: false,
         reason: 'missing_unified_authorizer',
       );
     }
-    final allowed = await authorizer(trimmed);
+    final allowed =
+        (guard == null ||
+            libraryStore.queryDuplicateGuard(
+              evaluatingMergeOpId,
+              trimmed,
+              () => guard.canDeleteLocal(trimmed),
+            )) &&
+        (authorizer == null || await authorizer(trimmed));
     if (!allowed) {
       return const MediaDeletionProtectionDecision(
         canDelete: false,
@@ -348,16 +374,34 @@ Future<int> runStartupDuplicateMaintenanceLocked({
   bool Function()? shouldContinue,
   LocalMediaFileVerifier? fileVerifier,
 }) {
+  return runLockedDuplicateMaintenanceAndOrphanPurge<void>(
+    libraryStore: libraryStore,
+    collectActiveMediaPaths: () async => collectActiveMediaPaths(),
+    purgeOrphanMedia: purgeOrphanMedia,
+    shouldContinue: shouldContinue,
+    fileVerifier: fileVerifier,
+  ).then((result) => result.repaired);
+}
+
+Future<({int repaired, T? report})> runLockedDuplicateMaintenanceAndOrphanPurge<T>({
+  required AlbumLibraryStore libraryStore,
+  required Future<Set<String>> Function() collectActiveMediaPaths,
+  required Future<T> Function(Set<String> activeMediaPaths) purgeOrphanMedia,
+  bool Function()? shouldContinue,
+  LocalMediaFileVerifier? fileVerifier,
+}) {
   return DuplicateMediaMaintenanceLock.synchronized(() async {
-    if (shouldContinue?.call() == false) return 0;
+    bool cancelled() =>
+        libraryStore.isStorageFrozen || shouldContinue?.call() == false;
+    if (cancelled()) return (repaired: 0, report: null);
     final repaired = await _recoverPendingDuplicateMergeLeasesUnlocked(
       libraryStore: libraryStore,
       fileVerifier: fileVerifier,
     );
-    if (shouldContinue?.call() == false) return repaired;
-    final activePaths = collectActiveMediaPaths();
-    await purgeOrphanMedia(activePaths);
-    return repaired;
+    if (cancelled()) return (repaired: repaired, report: null);
+    final activePaths = await collectActiveMediaPaths();
+    if (cancelled()) return (repaired: repaired, report: null);
+    return (repaired: repaired, report: await purgeOrphanMedia(activePaths));
   });
 }
 
@@ -377,6 +421,11 @@ Future<int> _recoverPendingDuplicateMergeLeasesUnlocked({
     growable: false,
   );
   for (final lease in leases) {
+    if (lease.retainedProtectedPaths.isNotEmpty &&
+        lease.fallbackAssetPaths.isEmpty &&
+        lease.fallbackMotionPathsBySha.isEmpty) {
+      continue;
+    }
     var assetHealthy = false;
     final liveAsset = await verifier(lease.canonicalAssetPath);
     if (liveAsset.isHealthy && liveAsset.sha256 == lease.sha256) {
@@ -437,6 +486,7 @@ Future<int> _recoverPendingDuplicateMergeLeasesUnlocked({
 Future<
   ({
     int deletedFiles,
+    int alreadyAbsentFiles,
     int protectedSkipped,
     int failedDeletes,
     int actuallyReclaimedBytes,
@@ -457,6 +507,7 @@ executeVerifiedDuplicatePhysicalDeletion({
   LocalMediaFileDetailedDeleter? detailedFileDeleter,
 }) async {
   var deletedFiles = 0;
+  var alreadyAbsentFiles = 0;
   var protectedSkipped = 0;
   var failedDeletes = 0;
   var actuallyReclaimedBytes = 0;
@@ -464,6 +515,11 @@ executeVerifiedDuplicatePhysicalDeletion({
   final protectionReasons = <String, String>{};
 
   await DuplicateMediaMaintenanceLock.synchronized(() async {
+    Future<void> retain(String path) => libraryStore.retainDuplicateMergeProtectedPath(
+      mergeOpId: albumPlan.mergeOpId,
+      path: path,
+      flushNow: true,
+    );
     final targetSha = albumPlan.sha256.toLowerCase();
     var activeCanonicalAssetPath = albumPlan.canonicalAssetPath;
     final activeCanonicalMotionBySha = Map<String, String>.of(
@@ -477,6 +533,7 @@ executeVerifiedDuplicatePhysicalDeletion({
       if (referenceGuard == null || !referenceGuard.hasUnifiedAuthorizer) {
         protectedSkipped = albumPlan.candidateRedundantPaths.length;
         for (final path in albumPlan.candidateRedundantPaths) {
+          await retain(path);
           protectionReasons[path] = 'missing_unified_authorizer';
         }
       } else {
@@ -550,12 +607,10 @@ executeVerifiedDuplicatePhysicalDeletion({
 
           // R1/R2 删前复查候选文件自身
           final liveCandidate = await verifier(path);
-          if (!liveCandidate.exists) {
-            await libraryStore.releaseDuplicateMergeFallbackPath(
-              mergeOpId: albumPlan.mergeOpId,
-              fallbackPath: path,
-            );
-            protectedSkipped += 1;
+          if (!liveCandidate.exists &&
+              liveCandidate.confirmedAbsent &&
+              liveCandidate.failureReason == 'file_confirmed_absent') {
+            alreadyAbsentFiles += 1;
             protectionReasons[path] = 'candidate_already_absent';
             continue;
           }
@@ -563,6 +618,7 @@ executeVerifiedDuplicatePhysicalDeletion({
               !liveCandidate.isHealthy ||
               liveCandidate.sha256 != expectedDigest) {
             protectedSkipped += 1;
+            await retain(path);
             protectionReasons[path] = 'candidate_digest_mismatch';
             continue;
           }
@@ -621,18 +677,14 @@ executeVerifiedDuplicatePhysicalDeletion({
             }
           }
 
-          // 幸存主件已确认健康后，解除本条候选路径的租约保护并交由统一守卫实时复查
-          await libraryStore.releaseDuplicateMergeFallbackPath(
-            mergeOpId: albumPlan.mergeOpId,
-            fallbackPath: path,
-          );
-
           final decision = await referenceGuard.evaluateCandidateDeletion(
+            evaluatingMergeOpId: albumPlan.mergeOpId,
             candidatePath: path,
             canonicalProtectedPaths: effectiveCanonicalProtected,
             preRewriteProtectedPaths: preRewriteProtectedPaths,
           );
           if (!decision.canDelete) {
+            await retain(path);
             protectedSkipped += 1;
             protectionReasons[path] = decision.reason;
             continue;
@@ -648,14 +700,21 @@ executeVerifiedDuplicatePhysicalDeletion({
               deletedBytes: 0,
             );
           }
+          if (outcome.deleted || outcome.alreadyAbsent) {
+            await libraryStore.releaseDuplicateMergeFallbackPath(
+              mergeOpId: albumPlan.mergeOpId,
+              fallbackPath: path,
+            );
+          }
           if (outcome.alreadyAbsent) {
-            protectedSkipped += 1;
+            alreadyAbsentFiles += 1;
             protectionReasons[path] = 'candidate_already_absent';
           } else if (outcome.deleted) {
             deletedFiles += 1;
             actuallyReclaimedBytes +=
                 outcome.deletedBytes ?? liveCandidate.byteLength;
           } else {
+            await retain(path);
             failedDeletes += 1;
           }
         }
@@ -670,7 +729,7 @@ executeVerifiedDuplicatePhysicalDeletion({
 
     // 仅当未发生无法修复的幸存件失效且已确认幸存主件健康时释放租约；否则保留保护直至重启恢复。
     if (!anyUnrepairedCanonicalFailure && enablePhysicalDeletion && deletionExecuted) {
-      await libraryStore.releaseDuplicateMergeLease(
+      await libraryStore.releaseDuplicateMergeLeaseIfEmpty(
         albumPlan.mergeOpId,
         flushNow: false,
       );
@@ -679,6 +738,7 @@ executeVerifiedDuplicatePhysicalDeletion({
 
   return (
     deletedFiles: deletedFiles,
+    alreadyAbsentFiles: alreadyAbsentFiles,
     protectedSkipped: protectedSkipped,
     failedDeletes: failedDeletes,
     actuallyReclaimedBytes: actuallyReclaimedBytes,

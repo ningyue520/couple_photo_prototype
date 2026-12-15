@@ -262,9 +262,7 @@ class _GallerySettingsSheetContentState
   }
 
   Future<Set<String>> _collectAllReferencedMediaPaths() async {
-    final activePaths = <String>{
-      ...widget.libraryStore.collectAllActiveMediaPaths(),
-    };
+    final activePaths = <String>{};
     final rituals = widget.ritualsStore;
     if (rituals != null) {
       if (!rituals.isLoaded) {
@@ -274,6 +272,7 @@ class _GallerySettingsSheetContentState
       }
       activePaths.addAll(rituals.collectAllReferencedMediaPaths());
     }
+    activePaths.addAll(widget.libraryStore.collectAllActiveMediaPaths());
     return activePaths;
   }
 
@@ -1455,10 +1454,25 @@ class _GallerySettingsSheetContentState
                             _syncDismissible();
                           }
                           try {
-                            final latestActive =
-                                await _collectAllReferencedMediaPaths();
-                            final purgedReport = await widget.mediaService
-                                .purgeOrphanMedia(latestActive, dryRun: false);
+                            late Set<String> latestActive;
+                            final result =
+                                await runLockedDuplicateMaintenanceAndOrphanPurge(
+                                  libraryStore: widget.libraryStore,
+                                  shouldContinue: () => mounted,
+                                  collectActiveMediaPaths:
+                                      _collectAllReferencedMediaPaths,
+                                  purgeOrphanMedia: (paths) {
+                                    latestActive = paths;
+                                    return widget.mediaService.purgeOrphanMedia(
+                                      paths,
+                                      dryRun: false,
+                                    );
+                                  },
+                                );
+                            final purgedReport = result.report;
+                            if (purgedReport == null) {
+                              throw StateError('Maintenance cancelled');
+                            }
                             final refreshedReport = await widget.mediaService
                                 .runStorageHealthAudit(
                                   activePaths: latestActive,
