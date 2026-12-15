@@ -7693,8 +7693,10 @@ class AlbumLibraryStore extends ChangeNotifier {
   /// 4. 同事务落盘 [DuplicateMergePendingLease] 持久保护回退路径，强制执行 `flushChanges()` 确认落盘；
   ///    若失败则按字段比较回滚幸存者并还原租约，绝不整张覆盖同期并发编辑。
   Future<DuplicateLibraryCommitOutcome> applyDuplicatePhotoMergePlan(
-    DuplicateAlbumRewritePlan plan,
-  ) async {
+    DuplicateAlbumRewritePlan plan, {
+    VoidCallback? beforeCommitCheck,
+    VoidCallback Function()? onAcquireCommitRedirect,
+  }) async {
     if (_disposed || _storageFrozen || _loadFailed) {
       throw StateError(
         'Library is unavailable or frozen during duplicate photo merge',
@@ -7704,9 +7706,15 @@ class AlbumLibraryStore extends ChangeNotifier {
       return const DuplicateLibraryCommitOutcome(committed: true);
     }
 
+    final hooks = Zone.current[plan]
+        as ({VoidCallback check, VoidCallback Function() redirect})?;
     final releaseReadLock = await MediaReferenceGuard.acquireConfirmed();
+    VoidCallback? releaseRedirect;
     try {
       verifyDuplicatePhotoMergePlanReady(plan);
+      beforeCommitCheck?.call();
+      hooks?.check();
+      releaseRedirect = (hooks?.redirect ?? onAcquireCommitRedirect)?.call();
 
       final previousVersion = _version;
       final previousLease = _pendingDuplicateMergeLeases[plan.mergeOpId];
@@ -7924,7 +7932,11 @@ class AlbumLibraryStore extends ChangeNotifier {
         removedSameAlbumCount: removedSameAlbumCount,
       );
     } finally {
-      releaseReadLock();
+      try {
+        releaseRedirect?.call();
+      } finally {
+        releaseReadLock();
+      }
     }
   }
 

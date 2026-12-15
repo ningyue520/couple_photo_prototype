@@ -412,7 +412,9 @@ class DuplicatePhotoMergeService {
   static bool _isMotionUnreadableOrUncertain(VerifiedMediaFile? mv) {
     if (mv == null) return true;
     if (mv.isHealthy && mv.sha256 != null) return false;
-    return mv.exists || mv.failureReason != 'file_missing_or_not_regular';
+    return !(mv.confirmedAbsent &&
+        !mv.exists &&
+        mv.failureReason == 'file_confirmed_absent');
   }
 
   /// 异步流式核验并构建合并计划（R1 主图流式验真 + R2 实况视频独立摘要验真 + R3 公开路径 + R5 固定成员防漂移）。
@@ -1160,19 +1162,15 @@ class DuplicatePhotoMergeService {
       );
     }
 
-    // R5：重试前先对账持久化的幸存者、源目标映射与互动版本；不一致立即中止，绝不跳过互动导致丢心！
-    var alreadyAppliedInteractions = false;
+    // A retry must preserve the exact survivor and absorption mapping.
     if (priorGroupRecords.isNotEmpty) {
-      DuplicateMergeInteractionRecord? matched;
-      for (final rec in priorGroupRecords) {
-        if (rec.mergeOpId == albumPlan.mergeOpId &&
+      final matched = priorGroupRecords.any(
+        (rec) =>
+            rec.mergeOpId == albumPlan.mergeOpId &&
             mapEquals(rec.survivorByAlbum, verified.survivorByAlbum) &&
-            mapEquals(rec.sourceToTarget, verified.removedToSurvivorPhotoId)) {
-          matched = rec;
-          break;
-        }
-      }
-      if (matched == null) {
+            mapEquals(rec.sourceToTarget, verified.removedToSurvivorPhotoId),
+      );
+      if (!matched) {
         return DuplicateMergeResult(
           mergedGroupCount: 0,
           skippedAlreadyMergedCount: 0,
@@ -1190,30 +1188,6 @@ class DuplicatePhotoMergeService {
           },
         );
       }
-      if (interactionStore.interactionMutationEpoch !=
-          matched.appliedInteractionRevision) {
-        return DuplicateMergeResult(
-          mergedGroupCount: 0,
-          skippedAlreadyMergedCount: 0,
-          convergedCrossAlbumPhotoCount: 0,
-          removedSameAlbumPhotoCount: 0,
-          deletedPhysicalFileCount: 0,
-          protectedSkippedFileCount: 0,
-          failedPhysicalDeleteCount: 0,
-          reclaimedBytes: 0,
-          estimatedReclaimableBytes: group.estimatedReclaimableBytes,
-          abortedDriftCount: 1,
-          deletionExecuted: false,
-          protectionReasons: <String, String>{
-            group.sha256: 'interaction_revision_drifted_after_partial_merge',
-          },
-        );
-      }
-      alreadyAppliedInteractions = true;
-    } else if (interactionStore.hasAppliedDuplicateMergeOp(
-      albumPlan.mergeOpId,
-    )) {
-      alreadyAppliedInteractions = true;
     }
 
     // R5：改写互动与百事志前先预检图库版本、成员及全部静图/实况路径，防止漂移前已提前改写互动。
@@ -1247,14 +1221,23 @@ class DuplicatePhotoMergeService {
         .verifiedAssets[normalizeDuplicatePathKey(albumPlan.canonicalAssetPath)];
 
     // Phase 1: 互动无损合并并强一致落盘确认（持久记录幸存者、源目标映射与互动版本）。
-    if (!alreadyAppliedInteractions) {
+    bool needsReconciliation() => interactionStore
+        .hasUnreconciledDuplicateInteractions(verified.interactionPlans);
+    Future<void> reconcile() async {
       await interactionStore.applyDuplicatePhotoInteractionMerge(
         mergeOpId: albumPlan.mergeOpId,
         plans: verified.interactionPlans,
+        allowReconcileIfAlreadyApplied: true,
         groupKey: groupKey,
         survivorByAlbum: verified.survivorByAlbum,
         sourceToTarget: verified.removedToSurvivorPhotoId,
       );
+    }
+
+    final alreadyAppliedInteractions = priorGroupRecords.isNotEmpty ||
+        interactionStore.hasAppliedDuplicateMergeOp(albumPlan.mergeOpId);
+    if (!alreadyAppliedInteractions || needsReconciliation()) {
+      await reconcile();
     }
 
     // Phase 2: 百事志绑定迁移并落盘确认。
@@ -1270,8 +1253,26 @@ class DuplicatePhotoMergeService {
     // Phase 3: 图库快照原子改写并落盘确认（同事务持久化 DuplicateMergePendingLease 保护回退路径）。
     final DuplicateLibraryCommitOutcome commitOutcome;
     try {
-      commitOutcome = await commitLibraryRewrite(
-        albumPlan.withProtectedPaths(verified.allMemberPaths, preRewriteProtectedPaths),
+      if (needsReconciliation()) await reconcile();
+      void check() {
+        if (needsReconciliation()) {
+          throw const DuplicateMergeDriftException(
+            'Interactions changed before library commit',
+            reason: 'interaction_mutated_before_library_commit',
+          );
+        }
+      }
+
+      final plan = albumPlan.withProtectedPaths(
+        verified.allMemberPaths,
+        preRewriteProtectedPaths,
+      );
+      VoidCallback redirect() => interactionStore
+          .beginDuplicateMergeCommitRedirect(verified.removedToSurvivorPhotoId);
+      // Preserve one-argument commit wrappers and scope hooks to this plan.
+      commitOutcome = await runZoned(
+        () => commitLibraryRewrite(plan),
+        zoneValues: {plan: (check: check, redirect: redirect)},
       );
     } on DuplicateMergeDriftException catch (e) {
       return DuplicateMergeResult(
