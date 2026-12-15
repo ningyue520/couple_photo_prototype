@@ -4,6 +4,8 @@ import 'dart:math' as math;
 import 'package:material_ui/material_ui.dart';
 
 import '../models/album_model.dart';
+import '../utils/cross_timezone_formatter.dart';
+import 'photo_date_city_edit_sheet.dart';
 import '../models/voice_note_model.dart';
 import '../services/album_library_store.dart';
 import '../services/photo_palette_extractor.dart';
@@ -181,6 +183,7 @@ Future<void> showViewerExifDarkroomSheet(
   required List<WhisperNote> whispers,
   VoiceNoteAttachment? voiceNote,
   bool hdrActive = true,
+  ApplyPhotoDateCity? onApplyDateCity,
   Future<void> Function(DateTime calibratedDateTime)? onCalibrateTakenAt,
   ValueChanged<DarkroomColorSwatch>? onColorSwatchTap,
   VoidCallback? onOpenAlbumTap,
@@ -202,6 +205,7 @@ Future<void> showViewerExifDarkroomSheet(
         voiceNote: voiceNote,
         hdrActive: hdrActive,
         embeddedInModalShell: true,
+        onApplyDateCity: onApplyDateCity,
         onCalibrateTakenAt: onCalibrateTakenAt,
         onColorSwatchTap: (swatch) {
           if (ModalRoute.of(sheetCtx)?.isCurrent != true) return;
@@ -241,12 +245,14 @@ class ViewerExifDarkroomSheet extends StatefulWidget {
     this.hdrActive = true,
     this.embeddedInModalShell = false,
     this.embeddedSpreadMode = false,
+    this.onApplyDateCity,
     this.onCalibrateTakenAt,
     this.onColorSwatchTap,
     this.onOpenAlbumTap,
     this.onFlipToPostcardTap,
   });
 
+  final ApplyPhotoDateCity? onApplyDateCity;
   final LibraryPhotoEntry entry;
   final AdaptivePhotoTheme theme;
   final List<WhisperNote> whispers;
@@ -266,6 +272,37 @@ class ViewerExifDarkroomSheet extends StatefulWidget {
 
 class _ViewerExifDarkroomSheetState extends State<ViewerExifDarkroomSheet> {
   late DateTime _displayedDateTime;
+  PhotoItem? _committed;
+
+  Future<void> _editDateCity() async {
+    final apply = widget.onApplyDateCity;
+    if (_calibrating || apply == null) return;
+    final photo = _committed ?? widget.entry.photo;
+    final updated = await showPhotoDateCityEditSheet(
+      context,
+      theme: widget.theme,
+      photos: [photo],
+      onApply: apply,
+    );
+    if (!mounted || widget.entry.photo.id != photo.id || updated == null) return;
+    for (final item in updated) {
+      if (item.id != photo.id) continue;
+      setState(() {
+        _committed = item;
+        _syncTimeFieldsFromPhoto(item);
+      });
+      break;
+    }
+  }
+
+  Widget _editable(Widget child) => widget.onApplyDateCity == null
+      ? child
+      : GestureDetector(
+          behavior: HitTestBehavior.opaque,
+          onTap: _editDateCity,
+          child: child,
+        );
+
   late String _displayedDateLabel;
   late String _displayedTimeLabel;
   late String? _displayedTimeSource;
@@ -291,11 +328,8 @@ class _ViewerExifDarkroomSheetState extends State<ViewerExifDarkroomSheet> {
     super.didUpdateWidget(oldWidget);
     final PhotoItem oldPhoto = oldWidget.entry.photo;
     final PhotoItem nextPhoto = widget.entry.photo;
-    if (oldPhoto.id != nextPhoto.id ||
-        oldPhoto.effectiveTakenAtMs != nextPhoto.effectiveTakenAtMs ||
-        oldPhoto.dateLabel != nextPhoto.dateLabel ||
-        oldPhoto.timeLabel != nextPhoto.timeLabel ||
-        oldPhoto.takenTimeSource != nextPhoto.takenTimeSource) {
+    if (oldPhoto != nextPhoto) {
+      _committed = null;
       _syncTimeFieldsFromPhoto(nextPhoto);
     }
   }
@@ -484,7 +518,11 @@ class _ViewerExifDarkroomSheetState extends State<ViewerExifDarkroomSheet> {
   @override
   Widget build(BuildContext context) {
     final theme = widget.theme;
-    final photo = widget.entry.photo;
+    final photo = _committed ?? widget.entry.photo;
+    final clock = photo.dateLabel.trim() == _displayedDateLabel &&
+            photo.timeLabel.trim() == _displayedTimeLabel
+        ? CrossTimezoneFormatter.format(photo)
+        : _displayedTimeLabel;
     final album = widget.entry.album;
     final Size screenSize = MediaQuery.sizeOf(context);
     final double bottomPadding = MediaQuery.paddingOf(context).bottom;
@@ -601,18 +639,20 @@ class _ViewerExifDarkroomSheetState extends State<ViewerExifDarkroomSheet> {
                         children: <Widget>[
                           Align(
                             alignment: Alignment.centerLeft,
-                            child: FittedBox(
-                              fit: BoxFit.scaleDown,
-                              alignment: Alignment.centerLeft,
-                              child: Text(
-                                '$_displayedDateLabel $_displayedTimeLabel',
-                                key: const Key('darkroom_taken_at_text'),
-                                maxLines: 1,
-                                softWrap: false,
-                                style: ThemeTypography.numeralStyle(
-                                  color: theme.textPrimary,
-                                  fontSize: compact ? 13.5 : 14.2,
-                                  fontWeight: FontWeight.w600,
+                            child: _editable(
+                              FittedBox(
+                                fit: BoxFit.scaleDown,
+                                alignment: Alignment.centerLeft,
+                                child: Text(
+                                  '$_displayedDateLabel $clock',
+                                  key: const Key('darkroom_taken_at_text'),
+                                  maxLines: 1,
+                                  softWrap: false,
+                                  style: ThemeTypography.numeralStyle(
+                                    color: theme.textPrimary,
+                                    fontSize: compact ? 13.5 : 14.2,
+                                    fontWeight: FontWeight.w600,
+                                  ),
                                 ),
                               ),
                             ),
@@ -698,18 +738,20 @@ class _ViewerExifDarkroomSheetState extends State<ViewerExifDarkroomSheet> {
               crossAxisAlignment: CrossAxisAlignment.stretch,
               children: <Widget>[
                 Expanded(
-                  child: _DarkroomMetricTile(
-                    theme: theme,
-                    cardColor: blockSurface,
-                    icon: Icons.place_outlined,
-                    title: '离线地名',
-                    value: _locationHeadline(photo),
-                    subValue: gpsText.isNotEmpty
-                        ? gpsText
-                        : (photo.weatherTag.trim().isNotEmpty
-                              ? photo.weatherTag.trim()
-                              : null),
-                    monoSubValue: gpsText.isNotEmpty,
+                  child: _editable(
+                    _DarkroomMetricTile(
+                      theme: theme,
+                      cardColor: blockSurface,
+                      icon: Icons.place_outlined,
+                      title: '离线地名',
+                      value: _locationHeadline(photo),
+                      subValue: gpsText.isNotEmpty
+                          ? gpsText
+                          : (photo.weatherTag.trim().isNotEmpty
+                                ? photo.weatherTag.trim()
+                                : null),
+                      monoSubValue: gpsText.isNotEmpty,
+                    ),
                   ),
                 ),
                 const SizedBox(width: 8),

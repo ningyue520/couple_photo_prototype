@@ -4,6 +4,7 @@ import 'dart:math' as math;
 import 'package:material_ui/material_ui.dart';
 
 import '../../models/album_model.dart';
+import '../../utils/cross_timezone_formatter.dart';
 import '../../models/text_highlight_span.dart';
 import '../../models/voice_note_model.dart';
 import '../../services/voice_note_service.dart';
@@ -474,14 +475,22 @@ class _FloatingCrystalPostcardState extends State<FloatingCrystalPostcard>
               : widget.authorOptions[0])
         : (widget.activeAuthor == '我' ? '你' : '我');
 
+    final clock = CrossTimezoneFormatter.format(widget.photo);
     final String dateMetaLine = <String>[
       if (widget.photo.dateLabel.trim().isNotEmpty)
         widget.photo.dateLabel.trim(),
-      if (widget.photo.timeLabel.trim().isNotEmpty)
-        widget.photo.timeLabel.trim(),
+      if (clock.isNotEmpty) clock,
       if (widget.photo.weatherTag.trim().isNotEmpty)
         widget.photo.weatherTag.trim(),
     ].join(' · ');
+    final dateText = Text(
+      dateMetaLine,
+      maxLines: 1,
+      overflow: TextOverflow.ellipsis,
+      style: ThemeTypography.monoMetaStyle(
+        color: theme.accent, fontSize: 11, letterSpacing: 1.0,
+      ),
+    );
 
     return MediaQuery.withClampedTextScaling(
       maxScaleFactor: compactViewport ? 1.15 : 1.25,
@@ -663,16 +672,15 @@ class _FloatingCrystalPostcardState extends State<FloatingCrystalPostcard>
                                           CrossAxisAlignment.start,
                                       children: <Widget>[
                                         if (dateMetaLine.isNotEmpty) ...<Widget>[
-                                          Text(
-                                            dateMetaLine,
-                                            maxLines: 1,
-                                            overflow: TextOverflow.ellipsis,
-                                            style: ThemeTypography.monoMetaStyle(
-                                              color: theme.accent,
-                                              fontSize: 11,
-                                              letterSpacing: 1.0,
-                                            ),
-                                          ),
+                                          if (clock == widget.photo.timeLabel.trim())
+                                            dateText
+                                          else
+                                            Stack(children: [
+                                              ExcludeSemantics(child: Opacity(opacity: 0, child: dateText)),
+                                              Positioned.fill(
+                                                child: FittedBox(fit: BoxFit.scaleDown, alignment: Alignment.centerLeft, child: dateText),
+                                              ),
+                                            ]),
                                           SizedBox(
                                             height: compactViewport ? 4 : 6,
                                           ),

@@ -24,11 +24,16 @@ class LunarDate {
   }
 
   /// 中文月日展示文案，例如「农历八月十五」「闰六月初十」。
-  String formatChinese({bool includeYear = false, bool withPrefix = true}) {
+  String formatChinese({
+    bool traditional = false,
+    bool includeYear = false,
+    bool withPrefix = true,
+  }) {
     return LunarCalendar.formatLunarDate(
       this,
       includeYear: includeYear,
       withPrefix: withPrefix,
+      traditional: traditional,
     );
   }
 
@@ -333,10 +338,38 @@ class LunarCalendar {
     );
   }
 
-  /// 格式化农历月份，例如「正月」「八月」「闰六月」。
-  static String formatMonthOnly(int month, {bool isLeapMonth = false}) {
+  /// Leap months do not repeat festivals of the regular month.
+  static String? resolveTraditionalFestival(
+    LunarDate date,
+    int lunarYear, {
+    bool traditional = false,
+  }) {
+    if (date.isLeapMonth ||
+        date.year != lunarYear ||
+        !isValidLunarDate(lunarYear, date.month, date.day)) {
+      return null;
+    }
+    if (date.month == 12 && date.day == monthDays(lunarYear, 12)) return '除夕';
+    return switch ((date.month, date.day)) {
+      (1, 1) => traditional ? '春節' : '春节',
+      (1, 15) => '元宵',
+      (5, 5) => '端午',
+      (7, 7) => '七夕',
+      (8, 15) => '中秋',
+      (9, 9) => traditional ? '重陽' : '重阳',
+      (12, 8) => traditional ? '臘八' : '腊八',
+      _ => null,
+    };
+  }
+
+  static String formatMonthOnly(
+    int month, {
+    bool traditional = false,
+    bool isLeapMonth = false,
+  }) {
     if (month < 1 || month > 12) return '';
-    final name = _monthNames[month];
+    final name = traditional && month == 12 ? '臘月' : _monthNames[month];
+    if (traditional && isLeapMonth) return '閏$name';
     return isLeapMonth ? '闰$name' : name;
   }
 
@@ -355,14 +388,20 @@ class LunarCalendar {
     int day, {
     bool isLeapMonth = false,
     bool withPrefix = true,
+    bool traditional = false,
   }) {
-    final m = formatMonthOnly(month, isLeapMonth: isLeapMonth);
+    final m = formatMonthOnly(
+      month,
+      traditional: traditional,
+      isLeapMonth: isLeapMonth,
+    );
     final d = formatDayOnly(day);
     if (m.isEmpty || d.isEmpty) return '';
     if (isLeapMonth) {
       return '$m$d';
     }
-    return withPrefix ? '农历$m$d' : '$m$d';
+    final prefix = traditional ? '農曆' : '农历';
+    return withPrefix ? '$prefix$m$d' : '$m$d';
   }
 
   /// 格式化完整 [LunarDate]。
@@ -370,18 +409,25 @@ class LunarCalendar {
     LunarDate date, {
     bool includeYear = false,
     bool withPrefix = true,
+    bool traditional = false,
   }) {
-    final m = formatMonthOnly(date.month, isLeapMonth: date.isLeapMonth);
+    final m = formatMonthOnly(
+      date.month,
+      traditional: traditional,
+      isLeapMonth: date.isLeapMonth,
+    );
     final d = formatDayOnly(date.day);
     if (m.isEmpty || d.isEmpty) return '';
     if (includeYear) {
-      return withPrefix ? '农历${date.year}年$m$d' : '${date.year}年$m$d';
+      final prefix = traditional ? '農曆' : '农历';
+      return withPrefix ? '$prefix${date.year}年$m$d' : '${date.year}年$m$d';
     }
     return formatMonthDay(
       date.month,
       date.day,
       isLeapMonth: date.isLeapMonth,
       withPrefix: withPrefix,
+      traditional: traditional,
     );
   }
 }

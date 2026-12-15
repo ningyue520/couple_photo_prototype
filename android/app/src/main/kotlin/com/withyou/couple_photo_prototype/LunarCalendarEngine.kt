@@ -299,9 +299,31 @@ object LunarCalendarEngine {
         return null
     }
 
-    fun formatMonthOnly(month: Int, isLeapMonth: Boolean = false): String {
+    fun resolveTraditionalFestival(
+        date: LunarDate,
+        lunarYear: Int,
+        traditional: Boolean = false,
+    ): String? {
+        if (date.isLeapMonth || date.year != lunarYear ||
+            !isValidLunarDate(lunarYear, date.month, date.day)
+        ) return null
+        if (date.month == 12 && date.day == monthDays(lunarYear, 12)) return "除夕"
+        return when (date.month to date.day) {
+            1 to 1 -> if (traditional) "春節" else "春节"
+            1 to 15 -> "元宵"
+            5 to 5 -> "端午"
+            7 to 7 -> "七夕"
+            8 to 15 -> "中秋"
+            9 to 9 -> if (traditional) "重陽" else "重阳"
+            12 to 8 -> if (traditional) "臘八" else "腊八"
+            else -> null
+        }
+    }
+
+    fun formatMonthOnly(month: Int, isLeapMonth: Boolean = false, traditional: Boolean = false): String {
         if (month !in 1..12) return ""
-        val name = MONTH_NAMES[month]
+        val name = if (traditional && month == 12) "臘月" else MONTH_NAMES[month]
+        if (traditional && isLeapMonth) return "閏$name"
         return if (isLeapMonth) "闰$name" else name
     }
 
@@ -320,26 +342,28 @@ object LunarCalendarEngine {
         day: Int,
         isLeapMonth: Boolean = false,
         withPrefix: Boolean = true,
+        traditional: Boolean = false,
     ): String {
-        val m = formatMonthOnly(month, isLeapMonth)
+        val m = formatMonthOnly(month, isLeapMonth, traditional)
         val d = formatDayOnly(day)
         if (m.isEmpty() || d.isEmpty()) return ""
         if (isLeapMonth) return "$m$d"
-        return if (withPrefix) "农历$m$d" else "$m$d"
+        return if (withPrefix) (if (traditional) "農曆" else "农历") + "$m$d" else "$m$d"
     }
 
     fun formatLunarDate(
         date: LunarDate,
         includeYear: Boolean = false,
         withPrefix: Boolean = true,
+        traditional: Boolean = false,
     ): String {
-        val m = formatMonthOnly(date.month, date.isLeapMonth)
+        val m = formatMonthOnly(date.month, date.isLeapMonth, traditional)
         val d = formatDayOnly(date.day)
         if (m.isEmpty() || d.isEmpty()) return ""
         if (includeYear) {
-            return if (withPrefix) "农历${date.year}年$m$d" else "${date.year}年$m$d"
+            return if (withPrefix) (if (traditional) "農曆" else "农历") + "${date.year}年$m$d" else "${date.year}年$m$d"
         }
-        return formatMonthDay(date.month, date.day, date.isLeapMonth, withPrefix)
+        return formatMonthDay(date.month, date.day, date.isLeapMonth, withPrefix, traditional)
     }
 
     fun todayLocalSolarDate(): SolarDate {
