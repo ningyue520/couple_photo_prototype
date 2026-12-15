@@ -1688,12 +1688,16 @@ void main() {
       expect(mem.extraHeartsFor('r_keep'), 7);
       expect(mem.totalExtraHeartsNotifier.value, 7);
 
-      // 3) 外部读锁释放后，统一引用保护对无引用多余副本放行，对幸存原件严格拦截。
+      // Releasing the reader does not revoke the lease for denied copies.
+      expect(MediaReferenceGuard.activeReaders.value, 0);
+      expect(
+        lib.pendingDuplicateMergeLeases.values.single.retainedProtectedPaths,
+        containsAll([dupSamePath, dupCrossPath]),
+      );
       final unifiedGuard = MediaReferenceGuard(lib, rituals, couple);
       expect(unifiedGuard.canDeleteLocal(keepPath), isFalse);
-      expect(unifiedGuard.canDeleteLocal(dupSamePath), isTrue);
-      expect(unifiedGuard.canDeleteLocal(dupCrossPath), isTrue);
-      expect(MediaReferenceGuard.activeReaders.value, 0);
+      expect(unifiedGuard.canDeleteLocal(dupSamePath), isFalse);
+      expect(unifiedGuard.canDeleteLocal(dupCrossPath), isFalse);
     });
 
     testWidgets('设置抽屉默认未展开 0 变化，展开 5 舱明细后点击原图/实况行弹出空间瘦身管家并安全合并', (
