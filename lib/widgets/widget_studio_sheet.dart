@@ -9,6 +9,7 @@ import '../services/rituals_store.dart';
 import '../services/sync/couple_space_store.dart';
 import '../services/memory_interaction_store.dart';
 import 'widget_delivery_history_section.dart';
+import 'widget_instance_binding_section.dart';
 import '../theme/app_theme.dart';
 import '../theme/gallery_theme_pack.dart';
 import '../theme/theme_typography.dart';
@@ -370,6 +371,11 @@ class _WidgetStudioSheetState extends State<_WidgetStudioSheet> {
                           WidgetDeliveryHistorySection(
                             library: widget.libraryStore, store: widget.couple!,
                             rituals: widget.ritualsStore, interactions: widget.interactions!, theme: theme),
+                        WidgetInstanceBindingSection(
+                          rituals: widget.ritualsStore,
+                          library: widget.libraryStore,
+                          theme: theme,
+                        ),
                         // 皮肤选择
                         _sectionLabel('纯色皮肤', theme),
                         const SizedBox(height: 8),

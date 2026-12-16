@@ -15,6 +15,8 @@ import 'album_library_store.dart';
 import 'diagnostic_log_service.dart';
 import 'voice_note_service.dart';
 
+part 'rituals_widget_snapshot.dart';
+
 /// 「拾光」仪式感、恋爱百事志 2.0、火漆时光胶囊、桌面杂志小组件与离线纪念日提醒独立状态仓库。
 ///
 /// - 持久化分舱：`rituals_state.json`（走 `couple_photo_prototype/storage` 的
@@ -1208,121 +1210,15 @@ class RitualsStore extends ChangeNotifier {
     }
   }
 
-  /// 构建脱敏桌面小组件快照（严格排除回收站、暗室与「仅对我隐藏」照片，仅含公开活跃照片最多 30 张）。
+  Future<bool> _widgetQueue = Future.value(true);
+
   Map<String, dynamic> buildWidgetSnapshot(
     AlbumLibraryStore libraryStore, {
     DateTime? now,
     Set<String>? hiddenPhotoIds,
-  }) {
-    final currentNow = now ?? DateTime.now();
-    final pref = _state.widgetPreference;
-    final resolvedList = libraryStore.resolveAnniversariesOn(currentNow);
-    final nearest = resolvedList.isNotEmpty ? resolvedList.first : null;
-    AnniversaryItem? primaryItem;
-    for (final item in libraryStore.anniversaries) {
-      if (item.isPrimary) {
-        primaryItem = item;
-        break;
-      }
-    }
-
-    final trashedPhotoIds = libraryStore.trashItems
-        .expand((e) => e.allPhotos)
-        .map((p) => p.id)
-        .toSet();
-    final trashedPaths = libraryStore.trashItems
-        .expand((e) => e.allPhotos)
-        .map((p) => p.assetPath)
-        .toSet();
-    final providerHidden = _hiddenPhotoIdsProvider?.call();
-    final effectiveHiddenPhotoIds = <String>{
-      ...?providerHidden,
-      ...?hiddenPhotoIds,
-    };
-
-    final photos = <Map<String, dynamic>>[];
-    if (!pref.privacyTextOnly) {
-      final candidates = _collectPublicActiveCandidates(libraryStore, pref);
-      final seenIds = <String>{};
-      final delivery = widgetDeliveryProvider?.call();
-      final album = delivery == null ? null : libraryStore.albumById(delivery.albumId);
-      if (delivery != null && album != null) {
-        for (final photo in album.photos) {
-          if (!delivery.photoIds.contains(photo.id) ||
-              trashedPhotoIds.contains(photo.id) ||
-              effectiveHiddenPhotoIds.contains(photo.id) ||
-              trashedPaths.contains(photo.assetPath) ||
-              !_isPublicSafePhotoPath(photo.assetPath)) {
-            continue;
-          }
-          final path = PhotoImageProviders.resolveEffectivePath(photo.assetPath);
-          if (path.startsWith(PhotoImageProviders.syncBlobScheme) ||
-              !_isPublicSafePhotoPath(path)) {
-            break;
-          }
-          seenIds.add(photo.id);
-          photos.add(<String, dynamic>{
-            'id': photo.id,
-            'albumId': album.albumId,
-            'path': path,
-            'caption': delivery.note,
-            'dateLabel': photo.dateLabel,
-            'widgetDelivery': true,
-          });
-          break;
-        }
-      }
-      for (final entry in candidates) {
-        if (photos.length >= maxSnapshotPhotos) break;
-        final photo = entry.photo;
-        if (photo.id.isEmpty || !seenIds.add(photo.id)) continue;
-        if (trashedPhotoIds.contains(photo.id)) continue;
-        if (effectiveHiddenPhotoIds.contains(photo.id)) continue;
-        if (trashedPaths.contains(photo.assetPath)) continue;
-        if (!_isPublicSafePhotoPath(photo.assetPath)) continue;
-        photos.add(<String, dynamic>{
-          'id': photo.id,
-          'albumId': entry.album.albumId,
-          'path': photo.assetPath,
-          'caption': photo.caption,
-          'dateLabel': photo.dateLabel,
-        });
-      }
-    }
-
-    final rawOverride = pref.themeOverride?.trim();
-    final hasThemeOverride = rawOverride != null && rawOverride.isNotEmpty;
-    final effectiveThemeId = hasThemeOverride
-        ? rawOverride
-        : libraryStore.effectiveGalleryTheme(now: currentNow).storageValue;
-    final int? togetherDays = pref.showTogetherDays
-        ? AlbumLibraryStore.civilDayCount(
-            libraryStore.anniversaryDate,
-            currentNow,
-          )
-        : null;
-
-    return <String, dynamic>{
-      'coupleLabel': libraryStore.coupleLabel,
-      'togetherDays': togetherDays,
-      'primaryAnniversaryTitle': primaryItem?.title,
-      'nearestAnniversaryTitle': nearest?.cardTitle,
-      'nearestAnniversaryDaysUntil': nearest?.daysUntil,
-      'nearestAnniversaryDate': nearest?.item.displayDateLabel,
-      'themeId': effectiveThemeId,
-      'hasThemeOverride': hasThemeOverride,
-      'themeScheduleMode': libraryStore.themeScheduleMode.storageValue,
-      'dayThemeId': libraryStore.dayThemeId.storageValue,
-      'nightThemeId': libraryStore.nightThemeId.storageValue,
-      'dayStartMinutes': libraryStore.dayStartMinutes,
-      'nightStartMinutes': libraryStore.nightStartMinutes,
-      'refreshHours': pref.refreshHours,
-      'privacyTextOnly': pref.privacyTextOnly,
-      'showTogetherDays': pref.showTogetherDays,
-      'updatedAtMs': currentNow.millisecondsSinceEpoch,
-      'photos': photos,
-    };
-  }
+    List<WidgetInstanceBinding> instances = const [],
+  }) => _buildSnapshot(libraryStore, now: now,
+      hiddenPhotoIds: hiddenPhotoIds, instances: instances);
 
   /// 构建纪念日与待启封时光胶囊离线提醒调度载荷（包含公/农历纪念日与待启封胶囊）。
   Map<String, dynamic> buildRemindersPayload(AlbumLibraryStore libraryStore) {
@@ -1406,31 +1302,8 @@ class RitualsStore extends ChangeNotifier {
     AlbumLibraryStore libraryStore, {
     Set<String>? hiddenPhotoIds,
   }) async {
-    final snapshot = buildWidgetSnapshot(
-      libraryStore,
-      hiddenPhotoIds: hiddenPhotoIds,
-    );
+    await publishWidgetSnapshot(libraryStore, hiddenPhotoIds: hiddenPhotoIds);
     final reminders = buildRemindersPayload(libraryStore);
-
-    try {
-      await _widgetChannel.invokeMethod<Object?>(
-        'syncWidgetSnapshot',
-        snapshot,
-      );
-    } on MissingPluginException {
-      // 纯 Dart / 桌面测试安全忽略
-    } on TypeError {
-      // 防御异常返回类型
-    } on PlatformException catch (error) {
-      DiagnosticLogService.instance.record(
-        module: 'rituals_widget',
-        action: 'sync_snapshot',
-        code: DiagnosticLogService.sanitizeToken(
-          error.code,
-          fallback: 'io_error',
-        ),
-      );
-    }
 
     try {
       final result = await _widgetChannel.invokeMethod<Object?>(

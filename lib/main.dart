@@ -1,7 +1,7 @@
 import 'dart:async';
 import 'dart:ui';
 
-import 'package:flutter/foundation.dart' show defaultTargetPlatform, TargetPlatform;
+import 'package:flutter/foundation.dart' show defaultTargetPlatform, TargetPlatform, setEquals;
 import 'package:flutter/services.dart';
 import 'package:material_ui/material_ui.dart';
 
@@ -170,6 +170,9 @@ class _CouplePhotoAppState extends State<CouplePhotoApp>
   bool _maintenanceRunning = false;
   bool _maintenanceCompleted = false;
   bool _disposed = false;
+  Map<String, int> _widgetAlbumCounts = {};
+  int _widgetPrivacyRevision = -1;
+  Set<String> _widgetExcludedIds = const {};
   int _lastSyncedLibraryRevision = -1;
   int _lastSyncedPreferencesRevision = -1;
   String? _lastWidgetDeliveryPath;
@@ -442,6 +445,16 @@ class _CouplePhotoAppState extends State<CouplePhotoApp>
     );
   }
 
+  bool _widgetAlbumShrank() {
+    final next = {for (final album in _libraryStore.albums)
+      album.albumId: album.photos.length};
+    final shrank = _widgetAlbumCounts.entries.any(
+      (entry) => (next[entry.key] ?? -1) < entry.value,
+    );
+    _widgetAlbumCounts = next;
+    return shrank;
+  }
+
   void _onLibraryChangedForWidgetSync() {
     if (_disposed || !_storesLoaded || _isStorageFrozen) return;
     final int curLibRev = _libraryStore.libraryRevision;
@@ -464,6 +477,10 @@ class _CouplePhotoAppState extends State<CouplePhotoApp>
     _lastSyncedLibraryRevision = curLibRev;
     _lastSyncedPreferencesRevision = curPrefRev;
     if (libraryChanged) {
+      // Privacy withdrawals must bypass ordinary scroll and import debouncing.
+      if (_widgetAlbumShrank()) {
+        unawaited(_ritualsStore.publishWidgetSnapshot(_libraryStore));
+      }
       _dirtyVisionLibraryRevision++;
     }
     _widgetSyncDebounceTimer?.cancel();
@@ -580,6 +597,7 @@ class _CouplePhotoAppState extends State<CouplePhotoApp>
       _libraryStore.load(initialSeedAlbum: widget.albumOverride),
       _ritualsStore.load().catchError((Object _) {}),
     ]);
+    _widgetAlbumShrank();
     _lastSyncedLibraryRevision = _libraryStore.libraryRevision;
     _lastSyncedPreferencesRevision = _libraryStore.preferencesRevision;
     _storesLoaded = true;
@@ -623,7 +641,11 @@ class _CouplePhotoAppState extends State<CouplePhotoApp>
     WidgetsBinding.instance.addPostFrameCallback((_) {
       if (_disposed || _isStorageFrozen) return;
       unawaited(
-        _ritualsStore.syncFromLibrary(_libraryStore).catchError((Object _) {}),
+        _coupleSpaceLoadFuture!.then((_) async {
+          if (!_disposed && !_isStorageFrozen) {
+            await _ritualsStore.syncFromLibrary(_libraryStore);
+          }
+        }).catchError((Object _) {}),
       );
       unawaited(_ensureStartupDigestUpToDate(initialDigestFuture));
       unawaited(_consumeInitialLaunchIntent());
@@ -863,9 +885,12 @@ class _CouplePhotoAppState extends State<CouplePhotoApp>
     if (_disposed) return const <String>{};
     final myMemberId = _coupleSpaceStore.myMemberId.trim();
     if (myMemberId.isEmpty) return const <String>{};
-    final hidden = <String>{};
-    for (final record in _coupleSpaceStore.mergeEngine.photos.values) {
-      if (record.hiddenByMemberIds.contains(myMemberId)) {
+    final engine = _coupleSpaceStore.mergeEngine;
+    final hidden = <String>{...?_coupleLibraryBridge?.hiddenForMePhotoIds};
+    for (final record in engine.photos.values) {
+      if (record.hiddenByMemberIds.contains(myMemberId) ||
+          record.isTrashed || record.layer == SpaceIsolationLayer.surpriseDraft ||
+          engine.albumForMedia(record.albumId)?.isSealedSurprise == true) {
         if (record.photoId.isNotEmpty) {
           hidden.add(record.photoId);
         }
@@ -901,6 +926,15 @@ class _CouplePhotoAppState extends State<CouplePhotoApp>
 
   void _onWidgetDeliveryChanged() {
     if (_disposed || !_storesLoaded || _isStorageFrozen) return;
+    final revision = _coupleSpaceStore.mergeEngine.stateRevision;
+    if (revision != _widgetPrivacyRevision) {
+      _widgetPrivacyRevision = revision;
+      final excluded = _collectHiddenPhotoIdsForWidget();
+      if (!setEquals(excluded, _widgetExcludedIds)) {
+        _widgetExcludedIds = excluded;
+        unawaited(_ritualsStore.publishWidgetSnapshot(_libraryStore));
+      }
+    }
     final latest = _latestWidgetDelivery();
     if (latest?.entryId == _lastWidgetDelivery?.entryId) return;
     _lastWidgetDelivery = latest;

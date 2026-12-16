@@ -752,6 +752,9 @@ class AlbumLibraryStore extends ChangeNotifier {
   bool get vaultFaceDownLockEnabled => _prefs.vaultFaceDownLockEnabled;
   String get clockFaceStyleId => _prefs.clockFaceStyleId;
   bool get clockShowSeconds => _prefs.clockShowSeconds;
+  bool get clockAnniversaryEnabled => _prefs.clockAnniversaryEnabled;
+  bool get clockChargingAutoEnabled => _prefs.clockChargingAutoEnabled;
+
   bool get clockAvoidFaceEnabled => _prefs.clockAvoidFaceEnabled;
   int get clockSlideIntervalSeconds => _prefs.clockSlideIntervalSeconds;
   String? get clockAlbumFilterId => _prefs.clockAlbumFilterId;
@@ -842,6 +845,20 @@ class AlbumLibraryStore extends ChangeNotifier {
   void setClockShowSeconds(bool enabled) {
     if (_prefs.clockShowSeconds == enabled) return;
     _prefs = _prefs.copyWith(clockShowSeconds: enabled);
+    _notifyPreferencesChanged();
+    _scheduleWrite();
+  }
+
+  void setClockAnniversaryEnabled(bool enabled) {
+    if (_prefs.clockAnniversaryEnabled == enabled) return;
+    _prefs = _prefs.copyWith(clockAnniversaryEnabled: enabled);
+    _notifyPreferencesChanged();
+    _scheduleWrite();
+  }
+
+  void setClockChargingAutoEnabled(bool enabled) {
+    if (_prefs.clockChargingAutoEnabled == enabled) return;
+    _prefs = _prefs.copyWith(clockChargingAutoEnabled: enabled);
     _notifyPreferencesChanged();
     _scheduleWrite();
   }

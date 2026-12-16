@@ -1,0 +1,226 @@
+import 'package:couple_photo_prototype/models/album_model.dart';
+import 'package:couple_photo_prototype/services/album_library_store.dart';
+import 'package:couple_photo_prototype/services/rituals_store.dart';
+import 'package:couple_photo_prototype/theme/app_theme.dart';
+import 'package:couple_photo_prototype/theme/gallery_theme_pack.dart';
+import 'package:couple_photo_prototype/widgets/widget_instance_binding_section.dart';
+import 'package:flutter/services.dart';
+import 'package:flutter_test/flutter_test.dart';
+import 'package:material_ui/material_ui.dart';
+
+PhotoItem photo(String id) => PhotoItem(
+  id: id,
+  assetPath: '/data/user_photos/$id.jpg',
+  timeLabel: '',
+  caption: id,
+  aspectHint: 'portrait',
+);
+
+void main() {
+  TestWidgetsFlutterBinding.ensureInitialized();
+  const channel = MethodChannel('n21/test');
+  final messenger =
+      TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger;
+  late AlbumLibraryStore library;
+  late RitualsStore store;
+  late AlbumModel cats, trips;
+  late String birthday;
+  late List<Map<String, Object?>> live;
+  late List<Map> writes;
+
+  setUp(() {
+    library = AlbumLibraryStore();
+    store = RitualsStore(widgetChannel: channel);
+    cats = library.createAlbum(
+      title: '猫咪',
+      initialPhotos: [photo('cat'), photo('kitten')],
+    );
+    trips = library.createAlbum(
+      title: '旅行',
+      initialPhotos: [photo('trip'), photo('sea')],
+    );
+    birthday = library.addAnniversary(title: '生日', date: '2020-04-19').id;
+    live = [
+      {'widgetId': 101, 'size': '2x2'},
+      {'widgetId': 102, 'size': '4x2'},
+      {'widgetId': 103, 'size': '4x4'},
+    ];
+    writes = [];
+    messenger.setMockMethodCallHandler(channel, (call) async {
+      if (call.method == 'listWidgetInstances') return live;
+      if (call.method == 'syncWidgetSnapshot') {
+        final payload = call.arguments as Map;
+        writes.add(payload);
+        final overrides = payload['perWidgetOverrides'] as Map? ?? {};
+        for (final item in live) {
+          final config = overrides[item['widgetId'].toString()] as Map?;
+          for (final key in ['albumId', 'anniversaryId', 'deliveryPriority']) {
+            item[key] = config?[key];
+          }
+        }
+        return true;
+      }
+      return null;
+    });
+  });
+  tearDown(() {
+    messenger.setMockMethodCallHandler(channel, null);
+    store.dispose();
+    library.dispose();
+  });
+
+  test(
+    'three launchers, serialized changes, hidden photos and delivery rules',
+    () async {
+      store.widgetDeliveryProvider = () =>
+          (albumId: trips.albumId, photoIds: {'sea'}, note: '海风');
+      final a = WidgetInstanceBinding(
+        widgetId: 101,
+        size: '2x2',
+        albumId: cats.albumId,
+        anniversaryId: birthday,
+        deliveryPriority: false,
+      );
+      final b = WidgetInstanceBinding(
+        widgetId: 102,
+        size: '4x2',
+        albumId: trips.albumId,
+        deliveryPriority: true,
+      );
+      expect(
+        await Future.wait([
+          store.publishWidgetSnapshot(library, change: a),
+          store.publishWidgetSnapshot(library, change: b),
+        ]),
+        [true, true],
+      );
+      Map snapshot(int id) =>
+          writes.last['perWidgetOverrides'][id.toString()]['snapshot'] as Map;
+      expect(
+        writes.last['perWidgetOverrides'].keys,
+        unorderedEquals(['101', '102']),
+      );
+      expect(snapshot(101)['photos'].map((p) => p['id']), ['cat', 'kitten']);
+      expect(snapshot(101)['nearestAnniversaryTitle'], contains('生日'));
+      expect(snapshot(101)['showTogetherDays'], isFalse);
+      expect(snapshot(102)['photos'].first['id'], 'sea');
+      expect(snapshot(102)['photos'].first['widgetDelivery'], isTrue);
+      expect(snapshot(102)['photos'].first['albumId'], trips.albumId);
+      store.setHiddenPhotoIdsProvider(() => {'cat', 'sea'});
+      await store.publishWidgetSnapshot(library);
+      for (final pool in [writes.last, snapshot(101), snapshot(102)]) {
+        expect(
+          (pool['photos'] as List).any((p) => ['cat', 'sea'].contains(p['id'])),
+          isFalse,
+        );
+      }
+      expect(snapshot(101)['photos'].single['id'], 'kitten');
+      await store.updateWidgetPreference(
+        store.widgetPreference.copyWith(privacyTextOnly: true),
+      );
+      await store.publishWidgetSnapshot(library);
+      for (final pool in [writes.last, snapshot(101), snapshot(102)]) {
+        expect(pool['photos'], isEmpty);
+      }
+      live.removeAt(0);
+      expect(await store.publishWidgetSnapshot(library, change: a), isFalse);
+      await store.publishWidgetSnapshot(library);
+      expect(writes.last['perWidgetOverrides'].keys, ['102']);
+      expect(
+        await store.publishWidgetSnapshot(
+          library,
+          change: const WidgetInstanceBinding(widgetId: 102, size: '4x2'),
+        ),
+        isTrue,
+      );
+      expect(writes.last.containsKey('perWidgetOverrides'), isFalse);
+    },
+  );
+
+  test(
+    'removed sources revert to global; malformed launcher ids are rejected',
+    () async {
+      final data = store.buildWidgetSnapshot(
+        library,
+        instances: const [
+          WidgetInstanceBinding(
+            widgetId: 103,
+            size: '4x4',
+            albumId: 'gone',
+            anniversaryId: 'removed',
+          ),
+        ],
+      );
+      expect(data.containsKey('perWidgetOverrides'), isFalse);
+      live.addAll([
+        {'widgetId': -1, 'size': '2x2'},
+        {'widgetId': 3, 'size': '8x8'},
+        live.first,
+      ]);
+      expect((await store.listWidgetInstances()).length, 3);
+    },
+  );
+
+  test('clock switches default off and persist independently', () {
+    final defaults = LibraryThemePreferences.fromJson({});
+    expect(defaults.clockChargingAutoEnabled, isFalse);
+    expect(defaults.clockAnniversaryEnabled, isFalse);
+    final saved = defaults.copyWith(
+      clockChargingAutoEnabled: true,
+      clockAnniversaryEnabled: true,
+    );
+    final restored = LibraryThemePreferences.fromJson(saved.toJsonFields());
+    expect(restored.clockChargingAutoEnabled, isTrue);
+    expect(
+      restored
+          .copyWith(clockChargingAutoEnabled: false)
+          .clockAnniversaryEnabled,
+      isTrue,
+    );
+  });
+
+  testWidgets(
+    'only multiple active widgets show controls and a selection saves to one ID',
+    (tester) async {
+      store.dispose();
+      store = RitualsStore(widgetChannel: channel);
+      tester.view.physicalSize = const Size(320, 720);
+      tester.view.devicePixelRatio = 1;
+      addTearDown(tester.view.resetPhysicalSize);
+      addTearDown(tester.view.resetDevicePixelRatio);
+      Widget page(int key) => MaterialApp(
+        home: Scaffold(
+          body: SingleChildScrollView(
+            child: WidgetInstanceBindingSection(
+              key: ValueKey(key),
+              library: library,
+              rituals: store,
+              theme: AdaptivePhotoTheme.fromGalleryTheme(
+                themeId: GalleryThemeId.warmPaper,
+              ),
+            ),
+          ),
+        ),
+      );
+      final rest = live.sublist(1);
+      live.removeRange(1, live.length);
+      await tester.pumpWidget(page(1));
+      await tester.pumpAndSettle();
+      final toggle = find.byKey(const Key('widget_instance_bindings'));
+      expect(toggle, findsNothing);
+      live.addAll(rest);
+      await tester.pumpWidget(page(2));
+      await tester.pumpAndSettle();
+      await tester.tap(toggle);
+      await tester.pumpAndSettle();
+      await tester.tap(find.byKey(const Key('widget_binding_101_album')));
+      await tester.pumpAndSettle();
+      await tester.tap(find.text('猫咪').last);
+      await tester.pumpAndSettle();
+      expect(live.first['albumId'], cats.albumId);
+      expect(live[1]['albumId'], isNull);
+      expect(find.byKey(const Key('widget_reset_101')), findsOneWidget);
+      expect(tester.takeException(), isNull);
+    },
+  );
+}

@@ -33,6 +33,8 @@ class LibraryThemePreferences {
     this.vaultFaceDownLockEnabled = true,
     this.clockFaceStyleId = defaultClockFaceStyleId,
     this.clockShowSeconds = defaultClockShowSeconds,
+    this.clockAnniversaryEnabled = false,
+    this.clockChargingAutoEnabled = false,
     this.clockAvoidFaceEnabled = defaultClockAvoidFaceEnabled,
     this.clockSlideIntervalSeconds = defaultClockSlideIntervalSeconds,
     this.clockAlbumFilterId,
@@ -102,6 +104,8 @@ class LibraryThemePreferences {
   // V11.8 平板全屏电子时钟相册偏好
   final String clockFaceStyleId;
   final bool clockShowSeconds;
+  final bool clockAnniversaryEnabled;
+  final bool clockChargingAutoEnabled;
   final bool clockAvoidFaceEnabled;
   final int clockSlideIntervalSeconds;
   final String? clockAlbumFilterId;
@@ -265,6 +269,8 @@ class LibraryThemePreferences {
     bool? vaultFaceDownLockEnabled,
     String? clockFaceStyleId,
     bool? clockShowSeconds,
+    bool? clockAnniversaryEnabled,
+    bool? clockChargingAutoEnabled,
     bool? clockAvoidFaceEnabled,
     int? clockSlideIntervalSeconds,
     String? clockAlbumFilterId,
@@ -312,6 +318,8 @@ class LibraryThemePreferences {
           vaultFaceDownLockEnabled ?? this.vaultFaceDownLockEnabled,
       clockFaceStyleId: nextClockFaceStyleId,
       clockShowSeconds: clockShowSeconds ?? this.clockShowSeconds,
+      clockAnniversaryEnabled: clockAnniversaryEnabled ?? this.clockAnniversaryEnabled,
+      clockChargingAutoEnabled: clockChargingAutoEnabled ?? this.clockChargingAutoEnabled,
       clockAvoidFaceEnabled:
           clockAvoidFaceEnabled ?? this.clockAvoidFaceEnabled,
       clockSlideIntervalSeconds: nextClockSlideIntervalSeconds,
@@ -353,6 +361,8 @@ class LibraryThemePreferences {
         'clockFaceStyleId': safeClockFaceStyleId,
       if (clockShowSeconds != defaultClockShowSeconds)
         'clockShowSeconds': clockShowSeconds,
+      if (clockAnniversaryEnabled) 'clockAnniversaryEnabled': true,
+      if (clockChargingAutoEnabled) 'clockChargingAutoEnabled': true,
       if (clockAvoidFaceEnabled != defaultClockAvoidFaceEnabled)
         'clockAvoidFaceEnabled': clockAvoidFaceEnabled,
       if (safeClockSlideInterval != defaultClockSlideIntervalSeconds)
@@ -508,6 +518,8 @@ class LibraryThemePreferences {
       vaultFaceDownLockEnabled: vaultFaceDownLockEnabled,
       clockFaceStyleId: clockFaceStyleId,
       clockShowSeconds: clockShowSeconds,
+      clockAnniversaryEnabled: decoded['clockAnniversaryEnabled'] == true,
+      clockChargingAutoEnabled: decoded['clockChargingAutoEnabled'] == true,
       clockAvoidFaceEnabled: clockAvoidFaceEnabled,
       clockSlideIntervalSeconds: clockSlideIntervalSeconds,
       clockAlbumFilterId: clockAlbumFilterId,
