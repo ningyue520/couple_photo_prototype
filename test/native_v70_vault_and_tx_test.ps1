@@ -3512,6 +3512,12 @@ object V70VaultAndTxTest {
                 restarted.dispose()
                 controller.register(dummyMessenger, dummyTextures)
                 handler = io.flutter.plugin.common.MethodChannel.lastHandler!!
+                val epochField = VaultSecurityController::class.java.getDeclaredField("backgroundEpoch").apply { isAccessible = true }
+                val epoch = (epochField.get(controller) as java.util.concurrent.atomic.AtomicLong).get()
+                val clearMethod = VaultSecurityController::class.java.getDeclaredMethod("clearGuestLock", java.lang.Long.TYPE).apply { isAccessible = true }
+                testActivity.failNextCommit = true
+                assertTrue("Failed unlock persistence does not end guest mode", clearMethod.invoke(controller, epoch) == false)
+                assertTrue("Guest mode remains locked after failed persistence", (invokeGuest("guestStatus") as Map<*, *>)["locked"] == true)
                 assertTrue("Incorrect PIN fails guest exit", invokeGuest("guestExit", mapOf("pin" to "000000")) == "wrong_pin")
                 assertTrue("Decoy PIN fails guest exit", invokeGuest("guestExit", mapOf("pin" to "135791")) == "wrong_pin")
                 assertTrue("Wrong PIN keeps guest lock", (invokeGuest("guestStatus") as Map<*, *>)["locked"] == true)
