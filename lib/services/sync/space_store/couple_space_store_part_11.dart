@@ -66,6 +66,7 @@ extension CoupleSpaceStorePart11 on CoupleSpaceStore {
     final current = _coViewState;
     if (incoming.backCue != null) {
       final cue = incoming.backCue!;
+      final existingNote = cue.noteId.isEmpty ? null : _mergeEngine.pinNotes[cue.noteId];
       if (current == null || !current.isFollowing || !incoming.isFollowing ||
           authDeviceId.isEmpty || rawAuthMember != partner.memberId ||
           (!cue.isReaction && (current.leaderDeviceId != authDeviceId || incoming.leaderDeviceId != authDeviceId)) ||
@@ -73,7 +74,11 @@ extension CoupleSpaceStorePart11 on CoupleSpaceStore {
           incoming.sessionId != current.sessionId || incoming.activePhotoId != current.activePhotoId ||
           incoming.activeAlbumId != current.activeAlbumId || incoming.backCue!.photoId != current.activePhotoId ||
           incoming.backCue!.signalId.isEmpty ||
-          (cue.isReaction && (!_isPhotoSafeForCoViewBroadcast(photoId: cue.photoId, albumId: current.activeAlbumId) ||
+          (cue.isReaction && ((existingNote != null &&
+              (existingNote.isDeleted || existingNote.authorMemberId != rawAuthMember ||
+               _mergeEngine.resolveCanonicalPhotoId(existingNote.photoId) !=
+               _mergeEngine.resolveCanonicalPhotoId(cue.photoId))) ||
+          !_isPhotoSafeForCoViewBroadcast(photoId: cue.photoId, albumId: current.activeAlbumId) ||
           (cue.noteId.isNotEmpty && (!SyncSecurityGuard.validateTextValue(cue.text, fieldPath: 'pinNote.text').isAllowed ||
               !SyncSecurityGuard.validateTextValue(cue.noteId, fieldPath: 'pinNote.noteId').isAllowed))))) { return; }
       _coViewState = current.copyWith(backCue:incoming.backCue, signalSenderDeviceId:authDeviceId);

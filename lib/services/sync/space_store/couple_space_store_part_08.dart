@@ -366,6 +366,7 @@ extension CoupleSpaceStorePart08 on CoupleSpaceStore {
     final photo = _mergeEngine.photos[canonical];
     final now = _nowMsProvider();
 
+    final existingNote = _mergeEngine.pinNotes[noteId];
     // 单照维度轻量滑窗频控：同一照片 10 秒内最多 12 次本地写入（不影响跨照片批处理）。
     final rateBucket = _recentPinTimestampsByPhoto.putIfAbsent(
       canonical,
@@ -420,7 +421,7 @@ extension CoupleSpaceStorePart08 on CoupleSpaceStore {
             y: normalizedY.isFinite ? normalizedY.clamp(0.0, 1.0) : 0.5,
             text: sanitizedText, colorTag: cleanColor)));
         }
-        _recordActivity(
+        if (existingNote == null) _recordActivity(
           kind: CoupleActivityKind.pinNoteAdded,
           actorMemberId: _myMemberId,
           albumId: resolvedCtx.albumId,
