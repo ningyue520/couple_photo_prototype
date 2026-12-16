@@ -58,25 +58,19 @@ object WithYouWidgetRenderer {
         }
     }
 
-    /**
-     * 根据脱敏后的快照预热 `<= 720px` 小组件缓存缩略图，并立即抹除不再属于当前快照的旧缓存文件
-     * （确保删除照片、移入回收站或移入暗室后桌面缓存零残留）。
-     */
+    /** Remove revoked thumbnails before rendering; live thumbnails are decoded on demand. */
     fun syncThumbCacheForSnapshot(context: Context, snapshot: WidgetSnapshotSupport.WidgetSnapshotData) {
         val dir = widgetThumbsDir(context)
-        if (snapshot.privacyTextOnly || snapshot.photos.isEmpty()) {
+        val snapshots = listOf(snapshot) + snapshot.overrides.values.map { it.snapshot }
+        val photos = snapshots.flatMap { if (it.privacyTextOnly) emptyList() else it.photos }
+        if (photos.isEmpty()) {
             clearWidgetThumbs(context)
             return
         }
-        val expectedNames = HashSet<String>(snapshot.photos.size)
-        for (entry in snapshot.photos) {
+        val expectedNames = HashSet<String>(photos.size)
+        for (entry in photos) {
             if (!WidgetSnapshotSupport.isPublicSafePhotoPath(entry.path)) continue
-            val thumbName = thumbFileNameFor(entry.id, entry.path)
-            expectedNames.add(thumbName)
-            val thumbFile = File(dir, thumbName)
-            if (!thumbFile.isFile || thumbFile.length() <= 0L) {
-                buildDownsampledThumb(File(entry.path), thumbFile)
-            }
+            expectedNames.add(thumbFileNameFor(entry.id, entry.path))
         }
         dir.listFiles()?.forEach { file ->
             if (file.isFile && file.name !in expectedNames) {

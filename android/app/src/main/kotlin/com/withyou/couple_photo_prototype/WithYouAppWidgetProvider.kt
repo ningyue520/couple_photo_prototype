@@ -23,7 +23,8 @@ abstract class BaseWithYouAppWidgetProvider(
         super.onReceive(context, intent)
         val action = intent.action ?: return
         if (action == Intent.ACTION_CONFIGURATION_CHANGED) {
-            refreshAllWidgets(context)
+            val pending = goAsync()
+            RitualsWidgetController.runWidgetTask { try { refreshAllWidgets(context) } finally { pending.finish() } }
         }
     }
 
@@ -32,9 +33,19 @@ abstract class BaseWithYouAppWidgetProvider(
         appWidgetManager: AppWidgetManager,
         appWidgetIds: IntArray,
     ) {
-        updateWidgets(context, appWidgetManager, appWidgetIds, sizeSpec, layoutResId)
-        val snapshot = WithYouWidgetRenderer.readSnapshotFromDisk(context)
-        RitualReminderWorker.scheduleThemeBoundaryIfNeeded(context, snapshot)
+        val pending = goAsync()
+        RitualsWidgetController.runWidgetTask {
+            try {
+                updateWidgets(context, appWidgetManager, appWidgetIds, sizeSpec, layoutResId)
+                val snapshot = WithYouWidgetRenderer.readSnapshotFromDisk(context)
+                RitualReminderWorker.scheduleThemeBoundaryIfNeeded(context, snapshot)
+            } finally { pending.finish() }
+        }
+    }
+
+    override fun onDeleted(context: Context, appWidgetIds: IntArray) {
+        val pending = goAsync()
+        RitualsWidgetController.removeDeletedWidgets(context, appWidgetIds) { pending.finish() }
     }
 
     companion object {
@@ -42,6 +53,7 @@ abstract class BaseWithYouAppWidgetProvider(
         const val EXTRA_TAB = "withyou_tab"
         const val EXTRA_ALBUM_ID = "withyou_album_id"
         const val EXTRA_PHOTO_ID = "withyou_photo_id"
+        val widgetLock = Any()
 
         fun updateWidgets(
             context: Context,
@@ -49,8 +61,8 @@ abstract class BaseWithYouAppWidgetProvider(
             appWidgetIds: IntArray,
             sizeSpec: WidgetSnapshotSupport.WidgetSizeSpec,
             layoutResId: Int,
-        ) {
-            if (appWidgetIds.isEmpty()) return
+        ) = synchronized(widgetLock) {
+            if (appWidgetIds.isEmpty()) return@synchronized
             val snapshot = WithYouWidgetRenderer.readSnapshotFromDisk(context)
             for (widgetId in appWidgetIds) {
                 try {
@@ -58,7 +70,7 @@ abstract class BaseWithYouAppWidgetProvider(
                         context = context,
                         sizeSpec = sizeSpec,
                         widgetId = widgetId,
-                        snapshot = snapshot,
+                        snapshot = snapshot.overrides[widgetId]?.snapshot ?: snapshot,
                     )
                     val views = RemoteViews(context.packageName, layoutResId)
                     views.setImageViewBitmap(R.id.widget_image, rendered.bitmap)
@@ -95,8 +107,8 @@ abstract class BaseWithYouAppWidgetProvider(
         }
 
         /** 立即刷新桌面上已添加的全部 2×2 / 4×2 / 4×4 小组件实例。 */
-        fun refreshAllWidgets(context: Context) {
-            val manager = AppWidgetManager.getInstance(context) ?: return
+        fun refreshAllWidgets(context: Context) = synchronized(widgetLock) {
+            val manager = AppWidgetManager.getInstance(context) ?: return@synchronized
             val entries = listOf(
                 Triple(WithYouWidget2x2Provider::class.java, WidgetSnapshotSupport.WidgetSizeSpec.SIZE_2X2, R.layout.widget_withyou_2x2),
                 Triple(WithYouWidget4x2Provider::class.java, WidgetSnapshotSupport.WidgetSizeSpec.SIZE_4X2, R.layout.widget_withyou_4x2),
@@ -112,6 +124,17 @@ abstract class BaseWithYouAppWidgetProvider(
                     updateWidgets(context, manager, ids, spec, layout)
                 }
             }
+        }
+
+        fun activeWidgets(context: Context): List<Pair<Int, String>> {
+            val manager = AppWidgetManager.getInstance(context) ?: return emptyList()
+            return listOf(
+                WithYouWidget2x2Provider::class.java to "2x2",
+                WithYouWidget4x2Provider::class.java to "4x2",
+                WithYouWidget4x4Provider::class.java to "4x4",
+            ).flatMap { (provider, size) ->
+                manager.getAppWidgetIds(ComponentName(context, provider)).map { it to size }
+            }.sortedBy { it.first }
         }
     }
 }

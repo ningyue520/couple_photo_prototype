@@ -694,6 +694,43 @@ object V80LunarAndWidgetTest {
             WidgetSnapshotSupport.parseSnapshot(textOnlySanitized).photos.isEmpty(),
         )
 
+        val instanceOverrides = JSONObject()
+        for ((id, album) in listOf(101 to "cat", 102 to "travel", 103 to "anniversary")) {
+            val photo = JSONObject().put("id", "p$id").put("albumId", album)
+                .put("path", "/data/files/user_photos/p$id.photo")
+            val invalid = JSONObject().put("id", "secret$id").put("isVault", true)
+                .put("path", "/data/files/user_photos/secret.photo")
+            val delivery = JSONObject().put("id", "delivery$id").put("albumId", "partner")
+                .put("path", "/data/files/user_photos/delivery$id.photo").put("widgetDelivery", true)
+            val child = JSONObject().put("photos", JSONArray().put(photo).put(invalid).put(delivery))
+                .put("nearestAnniversaryTitle", "event$id")
+                .put("perWidgetOverrides", JSONObject().put("999", JSONObject()))
+            instanceOverrides.put(id.toString(), JSONObject().put("albumId", album)
+                .put("anniversaryId", "a$id").put("deliveryPriority", id == 102).put("snapshot", child))
+        }
+        instanceOverrides.put("../99", JSONObject().put("snapshot", JSONObject()))
+        val instanceRoot = JSONObject().put("photos", JSONArray())
+            .put("perWidgetOverrides", instanceOverrides)
+        val instanceSnapshot = WidgetSnapshotSupport.parseSnapshot(WidgetSnapshotSupport.sanitizeSnapshotJson(instanceRoot))
+        assertTrue("Three widget instances have separate sanitized photo pools and anniversaries",
+            instanceSnapshot.overrides.keys == setOf(101, 102, 103) &&
+                instanceSnapshot.overrides[101]?.snapshot?.photos?.singleOrNull()?.id == "p101" &&
+                instanceSnapshot.overrides[102]?.snapshot?.nearestAnniversaryTitle == "event102" &&
+                instanceSnapshot.overrides[102]?.deliveryPriority == true &&
+                instanceSnapshot.overrides[102]?.snapshot?.photos?.any { it.id == "delivery102" && it.albumId == "partner" } == true &&
+                instanceSnapshot.overrides.values.all { it.snapshot.overrides.isEmpty() })
+        val protectedRoot = WidgetSnapshotSupport.parseSnapshot(
+            WidgetSnapshotSupport.sanitizeSnapshotJson(JSONObject(instanceRoot.toString()).put("privacyTextOnly", true)))
+        assertTrue("Global privacy mode removes every instance photo", protectedRoot.overrides.values.all { it.snapshot.photos.isEmpty() })
+        val remaining = WidgetSnapshotSupport.retainWidgetOverrides(
+            WidgetSnapshotSupport.sanitizeSnapshotJson(instanceRoot).optJSONObject("perWidgetOverrides")!!,
+            setOf(102, 103))
+        val afterDelete = WidgetSnapshotSupport.parseSnapshot(WidgetSnapshotSupport.sanitizeSnapshotJson(
+            JSONObject().put("perWidgetOverrides", remaining)))
+        assertTrue("Removing one widget deletes only its own binding", afterDelete.overrides.keys == setOf(102, 103))
+        val defaultRoot = WidgetSnapshotSupport.parseSnapshot(WidgetSnapshotSupport.sanitizeSnapshotJson(rawSnapshot))
+        assertTrue("Unconfigured instances retain the global snapshot", defaultRoot.overrides.isEmpty() && defaultRoot.photos.size == 30)
+
         // 6. 离线纪念日提醒计算（公历 7/3/1/0 天 + 农历闰月平年回落）
         val remindersJson = JSONObject()
             .put("coupleLabel", "林栀 & 陆屿")

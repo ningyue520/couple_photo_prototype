@@ -122,6 +122,14 @@ object WidgetSnapshotSupport {
         val nightThemeId: String = DEFAULT_NIGHT_THEME_ID,
         val dayStartMinutes: Int = DEFAULT_DAY_START_MINUTES,
         val nightStartMinutes: Int = DEFAULT_NIGHT_START_MINUTES,
+        val overrides: Map<Int, WidgetInstanceOverride> = emptyMap(),
+    )
+
+    data class WidgetInstanceOverride(
+        val albumId: String?,
+        val anniversaryId: String?,
+        val deliveryPriority: Boolean?,
+        val snapshot: WidgetSnapshotData,
     )
 
     data class DueReminder(
@@ -324,11 +332,24 @@ object WidgetSnapshotSupport {
      * - 当 `privacyTextOnly == true` 时清空 `photos`；
      * - 去重并截断至最多 30 张公开活跃照片。
      */
-    fun sanitizeSnapshotJson(raw: JSONObject): JSONObject {
+    fun sanitizeSnapshotJson(raw: JSONObject): JSONObject = sanitizeSnapshotJson(raw, true, false)
+
+    /** Keep only live widget IDs without mutating the original bindings. */
+    fun retainWidgetOverrides(source: JSONObject, activeIds: Set<Int>): JSONObject {
+        val clean = JSONObject()
+        val keys = source.keys()
+        while (keys.hasNext()) {
+            val key = keys.next()
+            if (key.toIntOrNull() in activeIds) source.optJSONObject(key)?.let { clean.put(key, it) }
+        }
+        return clean
+    }
+
+    private fun sanitizeSnapshotJson(raw: JSONObject, allowOverrides: Boolean, forceTextOnly: Boolean): JSONObject {
         val coupleLabel = raw.optString("coupleLabel", "").trim().ifEmpty { "与你同框" }
         val themeId = normalizeThemeId(raw.optString("themeId", DEFAULT_DAY_THEME_ID))
         val refreshHours = raw.optInt("refreshHours", 6).coerceIn(1, 24)
-        val privacyTextOnly = optBooleanSafe(raw, "privacyTextOnly", false)
+        val privacyTextOnly = forceTextOnly || optBooleanSafe(raw, "privacyTextOnly", false)
         val showTogetherDays = optBooleanSafe(raw, "showTogetherDays", true)
         val updatedAtMs = raw.optLong("updatedAtMs", System.currentTimeMillis())
         val hasThemeOverride = optBooleanSafe(raw, "hasThemeOverride", false)
@@ -393,6 +414,47 @@ object WidgetSnapshotSupport {
             put("nightThemeId", nightThemeId)
             put("dayStartMinutes", dayStartMinutes)
             put("nightStartMinutes", nightStartMinutes)
+            if (allowOverrides) {
+                val source = raw.optJSONObject("perWidgetOverrides")
+                if (source != null) {
+                    val clean = JSONObject()
+                    val keys = source.keys()
+                    var count = 0
+                    while (keys.hasNext() && count < 128) {
+                        val key = keys.next()
+                        val id = key.toIntOrNull() ?: continue
+                        if (id <= 0 || id.toString() != key) continue
+                        val entry = source.optJSONObject(key) ?: continue
+                        val child = entry.optJSONObject("snapshot") ?: continue
+                        val cleanEntry = JSONObject()
+                        listOf("albumId", "anniversaryId").forEach { field ->
+                            val value = entry.optString(field, "").trim()
+                            if (value.isNotEmpty() && value.length <= 128 && !value.contains("..") &&
+                                !value.contains('/') && !value.contains('\\')) cleanEntry.put(field, value)
+                        }
+                        if (entry.has("deliveryPriority") && !entry.isNull("deliveryPriority")) {
+                            cleanEntry.put("deliveryPriority", optBooleanSafe(entry, "deliveryPriority", true))
+                        }
+                        val safeChild = sanitizeSnapshotJson(child, false, privacyTextOnly)
+                        if (entry.has("deliveryPriority") && !entry.isNull("deliveryPriority") &&
+                            !optBooleanSafe(entry, "deliveryPriority", true)) {
+                            val sourcePhotos = safeChild.optJSONArray("photos")
+                            val withoutDelivery = JSONArray()
+                            if (sourcePhotos != null) {
+                                for (i in 0 until sourcePhotos.length()) {
+                                    val photo = sourcePhotos.optJSONObject(i) ?: continue
+                                    if (!photo.optBoolean("widgetDelivery")) withoutDelivery.put(photo)
+                                }
+                            }
+                            safeChild.put("photos", withoutDelivery)
+                        }
+                        cleanEntry.put("snapshot", safeChild)
+                        clean.put(key, cleanEntry)
+                        count++
+                    }
+                    put("perWidgetOverrides", clean)
+                }
+            }
         }
     }
 
@@ -442,6 +504,23 @@ object WidgetSnapshotSupport {
                 )
             }
         }
+        val overrides = mutableMapOf<Int, WidgetInstanceOverride>()
+        val rawOverrides = sanitized.optJSONObject("perWidgetOverrides")
+        if (rawOverrides != null) {
+            val keys = rawOverrides.keys()
+            while (keys.hasNext()) {
+                val key = keys.next()
+                val id = key.toIntOrNull() ?: continue
+                val item = rawOverrides.optJSONObject(key) ?: continue
+                val child = item.optJSONObject("snapshot") ?: continue
+                overrides[id] = WidgetInstanceOverride(
+                    item.optString("albumId", "").takeIf { it.isNotEmpty() },
+                    item.optString("anniversaryId", "").takeIf { it.isNotEmpty() },
+                    if (item.has("deliveryPriority") && !item.isNull("deliveryPriority")) item.optBoolean("deliveryPriority") else null,
+                    parseSnapshot(child),
+                )
+            }
+        }
         return WidgetSnapshotData(
             coupleLabel = sanitized.optString("coupleLabel", "与你同框").trim().ifEmpty { "与你同框" },
             togetherDays = if (sanitized.has("togetherDays") && !sanitized.isNull("togetherDays")) {
@@ -469,6 +548,7 @@ object WidgetSnapshotSupport {
             nightThemeId = normalizeNightThemeId(sanitized.optString("nightThemeId", DEFAULT_NIGHT_THEME_ID)),
             dayStartMinutes = optClampedMinutesOfDay(sanitized, "dayStartMinutes", DEFAULT_DAY_START_MINUTES),
             nightStartMinutes = optClampedMinutesOfDay(sanitized, "nightStartMinutes", DEFAULT_NIGHT_START_MINUTES),
+            overrides = overrides,
         )
     }
 

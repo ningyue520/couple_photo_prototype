@@ -46,6 +46,45 @@ class RitualsWidgetController(
         const val REQUEST_NOTIFICATION_PERMISSION = 7611
         private val worker = Executors.newSingleThreadExecutor()
         private val mainHandler = Handler(Looper.getMainLooper())
+
+        fun runWidgetTask(action: () -> Unit) { worker.execute(action) }
+
+        private fun writeSnapshot(target: File, json: JSONObject) {
+            target.parentFile?.mkdirs()
+            val tmp = File(target.parentFile, "${target.name}.tmp")
+            tmp.outputStream().use { out ->
+                out.write(json.toString().toByteArray(StandardCharsets.UTF_8))
+                out.flush()
+                out.fd.sync()
+            }
+            Os.rename(tmp.absolutePath, target.absolutePath)
+        }
+
+        fun removeDeletedWidgets(context: Context, ids: IntArray, done: () -> Unit) {
+            runWidgetTask {
+                try {
+                    val file = File(context.filesDir, WidgetSnapshotSupport.SNAPSHOT_FILE_NAME)
+                    synchronized(BaseWithYouAppWidgetProvider.widgetLock) {
+                    if (file.isFile) {
+                        val raw = JSONObject(file.readText(StandardCharsets.UTF_8))
+                        val overrides = raw.optJSONObject("perWidgetOverrides")
+                        if (overrides != null) {
+                            val remaining = BaseWithYouAppWidgetProvider.activeWidgets(context)
+                                .map { it.first }.toSet() - ids.toSet()
+                            raw.put("perWidgetOverrides", WidgetSnapshotSupport.retainWidgetOverrides(overrides, remaining))
+                        }
+                        val clean = WidgetSnapshotSupport.sanitizeSnapshotJson(raw)
+                        writeSnapshot(file, clean)
+                        WithYouWidgetRenderer.syncThumbCacheForSnapshot(context, WidgetSnapshotSupport.parseSnapshot(clean))
+                    }
+                    BaseWithYouAppWidgetProvider.refreshAllWidgets(context)
+                    }
+                } catch (_: Exception) {
+                    WithYouWidgetRenderer.clearWidgetThumbs(context)
+                    BaseWithYouAppWidgetProvider.refreshAllWidgets(context)
+                } finally { done() }
+            }
+        }
     }
 
     private var pendingNotifResult: MethodChannel.Result? = null
@@ -67,6 +106,7 @@ class RitualsWidgetController(
     fun onMethodCall(call: MethodCall, result: MethodChannel.Result) {
         when (call.method) {
             "syncWidgetSnapshot" -> handleSyncWidgetSnapshot(call.arguments, result)
+            "listWidgetInstances" -> handleListWidgetInstances(result)
             "scheduleReminders" -> handleScheduleReminders(call.arguments, result)
             "requestPinWidget" -> {
                 val size = call.argument<String>("size")
@@ -156,7 +196,13 @@ class RitualsWidgetController(
         val appContext = activity.applicationContext
         worker.execute {
             val ok = try {
+                synchronized(BaseWithYouAppWidgetProvider.widgetLock) {
                 val sanitized = WidgetSnapshotSupport.sanitizeSnapshotJson(rawJson)
+                val activeIds = BaseWithYouAppWidgetProvider.activeWidgets(appContext).map { it.first }.toSet()
+                val overrides = sanitized.optJSONObject("perWidgetOverrides")
+                if (overrides != null) {
+                    sanitized.put("perWidgetOverrides", WidgetSnapshotSupport.retainWidgetOverrides(overrides, activeIds))
+                }
                 val targetFile = File(appContext.filesDir, WidgetSnapshotSupport.SNAPSHOT_FILE_NAME)
                 storageGate.withSharedAccess {
                     writeFileAtomic(targetFile, sanitized.toString())
@@ -166,6 +212,7 @@ class RitualsWidgetController(
                 BaseWithYouAppWidgetProvider.refreshAllWidgets(appContext)
                 RitualReminderWorker.schedulePeriodic(appContext, parsed.refreshHours)
                 RitualReminderWorker.scheduleThemeBoundaryIfNeeded(appContext, parsed)
+                }
                 true
             } catch (error: Exception) {
                 ErrorClassifier.DiagnosticRing.record(
@@ -176,6 +223,28 @@ class RitualsWidgetController(
                 false
             }
             postResult(result, ok)
+        }
+    }
+
+    private fun handleListWidgetInstances(result: MethodChannel.Result) {
+        val appContext = activity.applicationContext
+        worker.execute {
+            val instances = try {
+                val snapshot = WithYouWidgetRenderer.readSnapshotFromDisk(appContext)
+                BaseWithYouAppWidgetProvider.activeWidgets(appContext).map { (id, size) ->
+                    val config = snapshot.overrides[id]
+                    mutableMapOf<String, Any>("widgetId" to id, "size" to size).apply {
+                        config?.albumId?.let { put("albumId", it) }
+                        config?.anniversaryId?.let { put("anniversaryId", it) }
+                        config?.deliveryPriority?.let { put("deliveryPriority", it) }
+                    }
+                }
+            } catch (_: Exception) { null }
+            if (instances == null) {
+                mainHandler.post {
+                    if (!disposed) result.error("widget_list_failed", null, null)
+                }
+            } else postResult(result, instances)
         }
     }
 
