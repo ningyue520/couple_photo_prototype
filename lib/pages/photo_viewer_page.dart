@@ -31,6 +31,7 @@ import '../services/vault_service.dart';
 import '../services/vault_store.dart';
 import '../services/voice_note_service.dart';
 import '../theme/app_motion.dart';
+import 'viewer/flip_gesture.dart';
 import '../theme/app_theme.dart';
 import '../theme/app_window_spec.dart';
 import '../theme/theme_typography.dart';
@@ -309,12 +310,13 @@ class _PhotoViewerPageState extends State<PhotoViewerPage>
   int? _trackingPointer;
   Offset? _pointerStartPos;
   Offset? _flipDragAnchorPos;
-  double _flipDragStartValue = 0.0;
+  final _flipGesture = FlipGesture();
+  CoViewBackCue? _pendingFlip;
+  Timer? _pendingFlipTimer;
   bool _flipDragStartedOnBack = false;
   bool _pointerInterruptedFlip = false;
   VelocityTracker? _velocityTracker;
   bool _isPullingDown = false;
-  bool _magneticSnapFired = false;
 
   // 双指捏合退出追踪
   bool _pinchStartedUnzoomed = false;
@@ -541,6 +543,7 @@ class _PhotoViewerPageState extends State<PhotoViewerPage>
     }
     if (_isAppResumedNotifier.value == resumed) return;
     _isAppResumedNotifier.value = resumed;
+    if (!resumed) _clearPendingFlip();
     if (!resumed) {
       _stopLivePhotoPlayback();
       _stopViewerVoiceSession();
@@ -550,6 +553,7 @@ class _PhotoViewerPageState extends State<PhotoViewerPage>
 
   @override
   void dispose() {
+    _clearPendingFlip();
     _releaseMedia?.call();
     _releaseMedia = null;
     _flipPeekTimer?.cancel();
@@ -750,6 +754,7 @@ class _PhotoViewerPageState extends State<PhotoViewerPage>
           final currentPhoto = currentEntry.photo;
           final previousPhotoId = _lastActivePhotoId;
           if (previousPhotoId != null && previousPhotoId != currentPhoto.id) {
+            _clearPendingFlip();
             final bool removedFromEntries = !entries.any(
               (e) => e.photo.id == previousPhotoId,
             );

@@ -90,6 +90,26 @@ extension _ViewerBackCues on _PhotoViewerPageState {
     );
   }
 
+  void _clearPendingFlip() {
+    _pendingFlipTimer?.cancel();
+    _pendingFlipTimer = null;
+    _pendingFlip = null;
+  }
+
+  bool _consumePendingFlip() {
+    final cue = _pendingFlip;
+    _clearPendingFlip();
+    if (cue == null || cue.isBack == _isFlipped || _wideSpreadSnapshot) return false;
+    final state = _cueState();
+    if (state == null || state.sessionId != _cueSession ||
+        state.activePhotoId != cue.photoId ||
+        state.leaderDeviceId == widget.coupleSpaceStore?.myDeviceId) {
+      return false;
+    }
+    _setFlippedState(cue.isBack!, remote: true);
+    return true;
+  }
+
   void _receiveBackCue(CoViewBackCue cue) {
     if (cue.signalId == _lastCueId) return;
     _lastCueId = cue.signalId;
@@ -101,7 +121,13 @@ extension _ViewerBackCues on _PhotoViewerPageState {
     }
     final back = cue.isBack;
     if (back != null) {
-      if (!AppWindowSpec.of(context).useLeftNavRail && back != _isFlipped) {
+      _clearPendingFlip();
+      if (AppWindowSpec.of(context).useLeftNavRail || cue.remainingMs <= 0) return;
+      if (_isDraggingFlipUp || _isDraggingFlipDown ||
+          (_pointerInterruptedFlip && _trackingPointer != null)) {
+        _pendingFlip = cue;
+        _pendingFlipTimer = Timer(Duration(milliseconds: cue.remainingMs), _clearPendingFlip);
+      } else if (back != _isFlipped) {
         _setFlippedState(back, remote: true);
       }
       return;
@@ -148,6 +174,7 @@ extension _ViewerBackCues on _PhotoViewerPageState {
   }
 
   void _resetCueSession() {
+    _clearPendingFlip();
     final service = VoiceNoteService.instance;
     if (service.muteSharedVoice == _muteCallback) {
       service.muteSharedVoice = null;

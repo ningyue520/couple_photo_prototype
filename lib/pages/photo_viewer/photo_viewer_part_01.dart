@@ -355,6 +355,7 @@ extension _PhotoViewerPart01 on _PhotoViewerPageState {
       return;
     }
     final coState = coupleStore.coViewState;
+    if (_pendingFlip?.photoId != coState?.activePhotoId) _clearPendingFlip();
     if (coState == null || !coState.isFollowing || coState.sessionId != _cueSession) {
       _resetCueSession();
       _cueSession = coState?.sessionId;

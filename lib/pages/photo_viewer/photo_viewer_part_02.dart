@@ -630,42 +630,59 @@ extension _PhotoViewerPart02 on _PhotoViewerPageState {
       _setFlippedState(flipToBack,velocityY:velocityY);
 
   void _setFlippedState(bool flipToBack, {double velocityY = 0.0, bool remote = false}) {
-    if (!remote && _isFlipped != flipToBack) _broadcastFlip(flipToBack);
-    _stopViewerVoiceSession();
-    if (!flipToBack) {
-      _postcardHighlightScope.clearFocus();
-    }
-    if (flipToBack) {
-      _stopLivePhotoPlayback();
-      widget.interactionStore.markFlipDiscovered();
-      _setSystemImmersive(false);
-    }
-    V3HapticsBridge.trigger(flipToBack ? 'magnetic_snap' : 'glass_switch');
-    SoundService.instance.playSfx(AppSoundEffect.shutter);
-    FocusManager.instance.primaryFocus?.unfocus();
-    _applyState(() {
-      _isFlipped = flipToBack;
-      _isDraggingFlipDown = false;
-      if (_isFlipped) {
-        _showOverlay = true;
+    _clearPendingFlip();
+    if (_isFlipped != flipToBack) {
+      if (!remote) _broadcastFlip(flipToBack);
+      _stopViewerVoiceSession();
+      if (flipToBack) {
+        _stopLivePhotoPlayback();
+        widget.interactionStore.markFlipDiscovered();
+        _setSystemImmersive(false);
+      } else {
+        _postcardHighlightScope.clearFocus();
       }
-    });
-    _syncBackTiltSensorSubscription();
+      V3HapticsBridge.trigger(flipToBack ? 'magnetic_snap' : 'glass_switch');
+      SoundService.instance.playSfx(AppSoundEffect.shutter);
+      FocusManager.instance.primaryFocus?.unfocus();
+      _applyState(() {
+        _isFlipped = flipToBack;
+        if (_isFlipped) _showOverlay = true;
+      });
+      _syncBackTiltSensorSubscription();
+    }
     final double target = flipToBack ? 1.0 : 0.0;
     if (AppMotion.reduceMotionOf(context)) {
       _flipController.value = target;
       return;
     }
-    final double screenH = MediaQuery.sizeOf(context).height.clamp(420.0, 1400.0);
-    // 向上为正翻面进度变化，向下为负翻回正面
-    final double normalizedVel = (-velocityY / (screenH * 0.38)).clamp(-6.0, 6.0);
-    final simulation = SpringSimulation(
-      AppMotion.flipSnapSpring,
+    final velocity = (-velocityY / _flipTravel).clamp(-6.0, 6.0);
+    _flipController.animateWith(FlipGesture.settle(
+      _flipController.value.clamp(0.0, 1.0), target, velocity,
+    ));
+  }
+
+  double get _flipTravel => FlipGesture.travel(
+    context.size?.height ?? MediaQuery.sizeOf(context).height,
+  );
+
+  void _dragFlip(PointerMoveEvent event) {
+    final previous = _flipDragAnchorPos ?? event.position;
+    _flipDragAnchorPos = event.position;
+    _flipController.value = FlipGesture.drag(
       _flipController.value.clamp(0.0, 1.0),
-      target,
-      normalizedVel,
+      (previous.dy - event.position.dy) / _flipTravel,
     );
-    _flipController.animateWith(simulation);
+  }
+
+  void _releaseFlip(PointerEvent event) {
+    final velocity = _flipGesture.velocity(event.timeStamp);
+    final back = event is PointerCancelEvent ? _isFlipped : FlipGesture.target(
+      _flipController.value, _flipDragStartedOnBack, velocity, _flipTravel,
+    );
+    _isDraggingFlipUp = false;
+    _isDraggingFlipDown = false;
+    if (back == _isFlipped && _consumePendingFlip()) return;
+    _snapFlipTo(back, velocityY: event is PointerCancelEvent ? 0 : velocity);
   }
 
   void _onPullResetTick() {
@@ -687,6 +704,7 @@ extension _PhotoViewerPart02 on _PhotoViewerPageState {
 
   void _recoverInterruptedGesturesIfNeeded() {
     if (_isPopping) return;
+    if (_consumePendingFlip()) return;
     if (!_isPullingDown &&
         !_isPullResetting &&
         (!_pullState.value.isZero || _isPullingDownNotifier.value)) {
@@ -802,7 +820,7 @@ extension _PhotoViewerPart02 on _PhotoViewerPageState {
       _trackingPointer = event.pointer;
       _pointerStartPos = event.position;
       _flipDragAnchorPos = event.position;
-      _flipDragStartValue = liveFlipVal;
+      _flipGesture.begin(event.timeStamp, event.position.dy);
       _flipDragStartedOnBack = effectiveOnBack;
       _pointerInterruptedFlip = midFlip;
       _velocityTracker = VelocityTracker.withKind(event.kind)
@@ -810,7 +828,6 @@ extension _PhotoViewerPart02 on _PhotoViewerPageState {
       _isDraggingFlipUp = false;
       _isDraggingFlipDown = false;
       _isPullingDown = false;
-      _magneticSnapFired = false;
       _pinchStartedUnzoomed = false;
       _pinchMinScaleReached = 1.0;
     } else if (_activePointers == 2 && !_isFlipped && !_isPopping) {
@@ -859,6 +876,9 @@ extension _PhotoViewerPart02 on _PhotoViewerPageState {
   }
 
   void _onPointerMove(PointerMoveEvent event) {
+    if (event.pointer == _trackingPointer) {
+      _flipGesture.sample(event.timeStamp, event.position.dy);
+    }
     if (_flipDragStartedOnBack) {
       if (VoiceNoteService.instance.recordStateNotifier.value.isRecording) {
         return;
@@ -875,29 +895,19 @@ extension _PhotoViewerPart02 on _PhotoViewerPageState {
       if (!_isDraggingFlipDown) {
         final bool listAtTop = !_whisperScrollController.hasClients ||
             _whisperScrollController.offset <= 2.0;
-        if (totalDelta.dy > 12.0 &&
+        if ((_pointerInterruptedFlip ? totalDelta.dy.abs() : totalDelta.dy) > 12.0 &&
             totalDelta.dy.abs() > totalDelta.dx.abs() * 1.35 &&
             listAtTop) {
-          _postcardHighlightScope.clearFocus();
-          FocusManager.instance.primaryFocus?.unfocus();
-          _flipDragAnchorPos = event.position;
-          _flipDragStartValue = _flipController.value.clamp(0.0, 1.0);
+          _flipDragAnchorPos = _pointerStartPos!.translate(
+            0, totalDelta.dy.sign * 12.0,
+          );
           _isDraggingFlipDown = true;
         } else {
           return;
         }
       }
 
-      final screenH = MediaQuery.sizeOf(context).height.clamp(420.0, 1400.0);
-      final double dragDy =
-          event.position.dy - (_flipDragAnchorPos ?? _pointerStartPos!).dy;
-      final nextVal =
-          (_flipDragStartValue - dragDy / (screenH * 0.38)).clamp(0.0, 1.0);
-      _flipController.value = nextVal;
-      if (!_magneticSnapFired && _flipController.value <= 0.58) {
-        _magneticSnapFired = true;
-        V3HapticsBridge.trigger('magnetic_snap');
-      }
+      _dragFlip(event);
       return;
     }
 
@@ -946,16 +956,7 @@ extension _PhotoViewerPart02 on _PhotoViewerPageState {
 
     // 2. 上推 3D 掀卡翻面（支持翻面中途无缝顺滑反推回正，零角度跳变）
     if (_isDraggingFlipUp) {
-      final screenH = MediaQuery.sizeOf(context).height.clamp(420.0, 1400.0);
-      final double dragUpDy =
-          (_flipDragAnchorPos ?? _pointerStartPos!).dy - event.position.dy;
-      final v =
-          (_flipDragStartValue + dragUpDy / (screenH * 0.38)).clamp(0.0, 1.0);
-      _flipController.value = v;
-      if (!_magneticSnapFired && v >= 0.42) {
-        _magneticSnapFired = true;
-        V3HapticsBridge.trigger('magnetic_snap');
-      }
+      _dragFlip(event);
       return;
     }
 
@@ -979,9 +980,11 @@ extension _PhotoViewerPart02 on _PhotoViewerPageState {
       } else if (!_wideSpreadSnapshot) {
         _stopLivePhotoPlayback();
         _stopViewerVoiceSession();
-        _flipDragAnchorPos = event.position;
-        _flipDragStartValue = _flipController.value.clamp(0.0, 1.0);
+        _flipDragAnchorPos = _pointerStartPos!.translate(
+          0, totalDelta.dy.sign * 18.0,
+        );
         _isDraggingFlipUp = true;
+        _dragFlip(event);
       }
     }
   }
@@ -1013,31 +1016,20 @@ extension _PhotoViewerPart02 on _PhotoViewerPageState {
     final double releaseVelocityY = releaseVelocity.dy;
     _velocityTracker = null;
 
-    if (_isDraggingFlipDown) {
-      final bool shouldFlipToFront =
-          _flipController.value <= 0.58 || releaseVelocityY > 400.0;
-      _isDraggingFlipDown = false;
-      _snapFlipTo(!shouldFlipToFront, velocityY: releaseVelocityY);
+    if (_isDraggingFlipDown || _isDraggingFlipUp) {
+      _releaseFlip(event);
       return;
     }
 
     if (_isPullingDown) {
       final pull = _pullState.value;
-      final bool shouldDismiss =
-          pull.offset.dy > 84.0 || releaseVelocityY > 460.0;
+      final bool shouldDismiss = event is! PointerCancelEvent &&
+          (pull.offset.dy > 84.0 || releaseVelocityY > 460.0);
       if (shouldDismiss) {
         _exitViewerWithCurrentRect(departureVelocity: releaseVelocity);
       } else {
         _springBackPull(velocityY: releaseVelocityY);
       }
-      return;
-    }
-
-    if (_isDraggingFlipUp) {
-      final bool shouldSnapToBack =
-          _flipController.value >= 0.42 || releaseVelocityY < -400.0;
-      _isDraggingFlipUp = false;
-      _snapFlipTo(shouldSnapToBack, velocityY: releaseVelocityY);
       return;
     }
 

@@ -27,6 +27,7 @@ void main() {
         );
     expect(decode(const CoViewBackCue.flip('photo', true))?.isBack, isTrue);
     expect(decode(const CoViewBackCue.flip('photo', true), age: 2401), isNull);
+    expect(decode(const CoViewBackCue.flip('photo', true), age: 2350)?.remainingMs, 50);
     expect(decode(const CoViewBackCue.flip('other', true)), isNull);
     expect(
       decode(const CoViewBackCue.voice('photo', '../file', 'play', 0)),
@@ -254,7 +255,16 @@ void main() {
       );
       await tester.pump(const Duration(milliseconds: 300));
       expect([listenCalls, cancelCalls], [0, 0]);
+      // A remote command cannot steal the card from a local pointer.
+      final holding = await tester.startGesture(const Offset(195, 460));
+      await holding.moveBy(const Offset(0, -65));
+      await tester.pump();
       await frame(2, CoViewBackCue.flip(id, true));
+      expect([listenCalls, cancelCalls], [0, 0]);
+      expect(find.text('翻回照片'), findsNothing);
+      await holding.up();
+      await tester.pump();
+      await tester.pump(const Duration(milliseconds: 400));
       expect(local.coViewState?.backCue?.isBack, true);
       expect([listenCalls, cancelCalls], [1, 0]);
       await tester.tap(find.text(' 本机伴音静音'));
@@ -318,6 +328,44 @@ void main() {
       for (var i = 0; i < 12; i++) {
         await tester.pump(const Duration(milliseconds: 100));
       }
+      List<double> angleMatrix() => tester
+          .widget<Transform>(find.byKey(const ValueKey('viewer_flip_transform')))
+          .transform.storage.toList();
+      final beforeCancel = outgoing.where((x) => x.containsKey('flip_state')).length;
+      final cancelled = await tester.startGesture(const Offset(195, 460));
+      await cancelled.moveBy(const Offset(0, -240));
+      await tester.pump();
+      expect(find.text('翻回照片'), findsOneWidget);
+      await tester.pump(const Duration(milliseconds: 300));
+      expect(find.text('翻回照片'), findsOneWidget);
+      final card = find.byKey(const ValueKey('viewer_flip_transform'));
+      for (final corner in [
+        tester.getTopLeft(card), tester.getTopRight(card),
+        tester.getBottomLeft(card), tester.getBottomRight(card),
+      ]) {
+        final center = tester.getCenter(card);
+        final projected = center + MatrixUtils.transformPoint(
+          tester.widget<Transform>(card).transform, corner - center,
+        );
+        expect(projected.dx, inInclusiveRange(0, 390));
+      }
+      final heldMatrix = angleMatrix();
+      await tester.pump(const Duration(milliseconds: 300));
+      expect(angleMatrix(), heldMatrix);
+      await cancelled.cancel();
+      await tester.pump();
+      await tester.pump(const Duration(milliseconds: 36));
+      final movingMatrix = angleMatrix();
+      expect(movingMatrix, isNot(heldMatrix));
+      final regrab = await tester.startGesture(const Offset(195, 460));
+      await tester.pump(const Duration(milliseconds: 300));
+      expect(angleMatrix(), movingMatrix);
+      await regrab.up();
+      await tester.pump();
+      await tester.pump(const Duration(milliseconds: 400));
+      expect(find.text('翻回照片'), findsNothing);
+      expect([listenCalls, cancelCalls], [2, 2]);
+      expect(outgoing.where((x) => x.containsKey('flip_state')).length, beforeCancel);
       await tester.flingFrom(
         const Offset(195, 460),
         const Offset(0, -240),

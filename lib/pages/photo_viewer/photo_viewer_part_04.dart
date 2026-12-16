@@ -937,46 +937,38 @@ extension _PhotoViewerPart04 on _PhotoViewerPageState {
     required bool isTabletPortraitCard,
     required bool showSpreadSidePane,
   }) {
+    // Keep the near edge inside the viewport throughout the rotation.
+    final perspective = .17 / math.max(1.0, MediaQuery.sizeOf(context).longestSide);
     Widget? cachedBackCard;
+    Widget buildBackCard() => _buildViewerBackPostcard(
+      currentEntry: currentEntry,
+      currentPhoto: currentPhoto,
+      theme: theme,
+      coupleStore: coupleStore,
+      isPhotoSharedWithPartner: isPhotoSharedWithPartner,
+      isWideSpread: isWideSpread,
+      isTabletPortraitCard: isTabletPortraitCard,
+      showSpreadSidePane: showSpreadSidePane,
+      reduceMotion: reduceMotion,
+    );
     return reduceMotion
       ? Stack(
           fit: StackFit.expand,
           children: <Widget>[
-            Visibility(
+            _ViewerFaceVisibility(
               visible: isWideSpread || !_isFlipped,
-              maintainState: true,
-              maintainAnimation: true,
-              maintainSize: true,
               child: KeyedSubtree(
                 key: const ValueKey<String>('viewer_front_reduced'),
                 child: frontPhotoLayer,
               ),
             ),
             if (!isWideSpread)
-              AnimatedSwitcher(
-                duration: AppMotion.reducedMotionFade,
-                child: _isFlipped
-                    ? KeyedSubtree(
-                        key: const ValueKey<String>(
-                          'viewer_back_reduced',
-                        ),
-                        child: _buildViewerBackPostcard(
-                          currentEntry: currentEntry,
-                          currentPhoto: currentPhoto,
-                          theme: theme,
-                          coupleStore: coupleStore,
-                          isPhotoSharedWithPartner: isPhotoSharedWithPartner,
-                          isWideSpread: isWideSpread,
-                          isTabletPortraitCard: isTabletPortraitCard,
-                          showSpreadSidePane: showSpreadSidePane,
-                          reduceMotion: reduceMotion,
-                        ),
-                      )
-                    : const SizedBox.shrink(
-                        key: ValueKey<String>(
-                          'viewer_back_reduced_empty',
-                        ),
-                      ),
+              _ViewerFaceVisibility(
+                visible: _isFlipped,
+                child: KeyedSubtree(
+                  key: const ValueKey<String>('viewer_back_reduced'),
+                  child: buildBackCard(),
+                ),
               ),
           ],
         )
@@ -992,22 +984,20 @@ extension _PhotoViewerPart04 on _PhotoViewerPageState {
             final showBack = !isWideSpread && rawV > 0.5;
     
             final matrix = Matrix4.identity()
-              ..setEntry(3, 2, 0.0011)
+              ..setEntry(3, 2, perspective)
               ..scaleByDouble(scale, scale, 1.0, 1.0)
               ..rotateX(angleX)
               ..rotateY(angleY);
     
             return Transform(
+              key: const ValueKey('viewer_flip_transform'),
               transform: matrix,
               alignment: Alignment.center,
               child: Stack(
                 fit: StackFit.expand,
                 children: <Widget>[
-                  Visibility(
+                  _ViewerFaceVisibility(
                     visible: !showBack,
-                    maintainState: true,
-                    maintainAnimation: true,
-                    maintainSize: true,
                     child: Stack(
                       fit: StackFit.expand,
                       children: <Widget>[
@@ -1048,34 +1038,27 @@ extension _PhotoViewerPart04 on _PhotoViewerPageState {
                       ],
                     ),
                   ),
-                  if (showBack)
-                    AnimatedBuilder(
-                      animation: _flipDragListenable,
-                      child: cachedBackCard ??= Transform(
-                        alignment: Alignment.center,
-                        transform: Matrix4.rotationX(math.pi),
-                        child: _buildViewerBackPostcard(
-                          currentEntry: currentEntry,
-                          currentPhoto: currentPhoto,
-                          theme: theme,
-                          coupleStore: coupleStore,
-                          isPhotoSharedWithPartner: isPhotoSharedWithPartner,
-                          isWideSpread: isWideSpread,
-                          isTabletPortraitCard: isTabletPortraitCard,
-                          showSpreadSidePane: showSpreadSidePane,
-                          reduceMotion: reduceMotion,
+                  if (!isWideSpread)
+                    _ViewerFaceVisibility(
+                      visible: showBack,
+                      child: AnimatedBuilder(
+                        animation: _flipDragListenable,
+                        child: cachedBackCard ??= Transform(
+                          alignment: Alignment.center,
+                          transform: Matrix4.rotationX(math.pi),
+                          child: buildBackCard(),
                         ),
+                        builder: (context, child) {
+                          return IgnorePointer(
+                            ignoring:
+                                !_isFlipped ||
+                                _isDraggingFlipUp ||
+                                _isDraggingFlipDown ||
+                                rawV < 0.96,
+                            child: child,
+                          );
+                        },
                       ),
-                      builder: (context, child) {
-                        return IgnorePointer(
-                          ignoring:
-                              !_isFlipped ||
-                              _isDraggingFlipUp ||
-                              _isDraggingFlipDown ||
-                              rawV < 0.96,
-                          child: child,
-                        );
-                      },
                     ),
                 ],
               ),
@@ -1083,4 +1066,23 @@ extension _PhotoViewerPart04 on _PhotoViewerPageState {
           },
         );
   }
+}
+
+class _ViewerFaceVisibility extends StatelessWidget {
+  const _ViewerFaceVisibility({required this.visible, required this.child});
+
+  final bool visible;
+  final Widget child;
+
+  @override
+  Widget build(BuildContext context) => Offstage(
+    offstage: !visible,
+    child: TickerMode(
+      enabled: visible,
+      child: ExcludeSemantics(
+        excluding: !visible,
+        child: IgnorePointer(ignoring: !visible, child: child),
+      ),
+    ),
+  );
 }

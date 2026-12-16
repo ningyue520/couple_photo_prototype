@@ -1,6 +1,9 @@
 /// Ephemeral fields live only inside the authenticated LAN co-view envelope.
 class CoViewBackCue {
-  const CoViewBackCue.flip(this.photoId, bool back, {this.signalId = ''})
+  const CoViewBackCue.flip(this.photoId, bool back, {
+    this.signalId = '',
+    this.remainingMs = ttlMs,
+  })
     : isBack = back,
       voiceId = '',
       action = '',
@@ -11,7 +14,7 @@ class CoViewBackCue {
     this.action,
     this.positionMs, {
     this.signalId = '',
-  }) : isBack = null;
+  }) : isBack = null, remainingMs = ttlMs;
 
   final String photoId;
   final String signalId;
@@ -21,6 +24,7 @@ class CoViewBackCue {
   final int positionMs;
 
   static const ttlMs = 2400;
+  final int remainingMs;
 
   Map<String, Object> encode() => isBack != null
       ? {
@@ -62,7 +66,8 @@ class CoViewBackCue {
     if (keys.single != 'voice_cue') {
       final back = body['isBack'];
       return body.length == 2 && back is bool
-          ? CoViewBackCue.flip(activePhotoId, back, signalId: signalId)
+          ? CoViewBackCue.flip(activePhotoId, back, signalId: signalId,
+              remainingMs: ttlMs - ageMs.abs())
           : null;
     }
     final id = body['voiceId'],
