@@ -7,6 +7,8 @@ import 'package:couple_photo_prototype/models/couple_space_model.dart';
 import 'package:couple_photo_prototype/pages/photo_viewer_page.dart';
 import 'package:couple_photo_prototype/pages/viewer/viewer_overlay_chrome.dart';
 import 'package:couple_photo_prototype/services/album_library_store.dart';
+import 'package:couple_photo_prototype/services/album_crud_helper.dart';
+import 'package:couple_photo_prototype/utils/photo_edit_fields.dart';
 import 'package:couple_photo_prototype/services/memory_interaction_store.dart';
 import 'package:couple_photo_prototype/services/photo_palette_extractor.dart';
 import 'package:couple_photo_prototype/services/rituals_store.dart';
@@ -286,6 +288,61 @@ void main() {
   tearDown(() {
     GlassToast.dismiss();
     _clearMockChannels();
+  });
+
+  testWidgets('Open caption editor preserves a concurrent partner city edit', (tester) async {
+    final fixture = await _buildViewerFixture();
+    addTearDown(fixture.dispose);
+    final entry = fixture.entries.single;
+    await tester.pumpWidget(
+      VaultScope(
+        notifier: fixture.vaultStore,
+        child: MaterialApp(
+          home: PhotoViewerPage(
+            entries: fixture.entries,
+            initialIndex: 0,
+            interactionStore: fixture.interactionStore,
+            libraryStore: fixture.libraryStore,
+            thumbnailProviders: const <String, ImageProvider>{},
+          ),
+        ),
+      ),
+    );
+    await _pumpFrames(tester, 400);
+    await tester.tap(find.byTooltip('更多操作'));
+    await _pumpFrames(tester, 360);
+    await tester.tap(find.text('编辑心情短句与地点'));
+    await _pumpFrames(tester, 360);
+    expect(find.text('编辑照片故事'), findsOneWidget);
+
+    final initial = fixture.libraryStore.albumById(entry.album.albumId)!.photos.single;
+    final peerPhoto = initial.copyWith(
+      replaceCity: true,
+      originalCity: captureSnapshot(initial).city,
+      location: '浙江 · 杭州',
+      resolvedCity: '杭州',
+      resolvedProvince: '浙江',
+    );
+    final applied = fixture.libraryStore.applySyncedAlbumMutation(
+      SyncedAlbumMutation(
+        kind: SyncedAlbumMutationKind.updatePhotoFields,
+        albumId: entry.album.albumId,
+        photoId: initial.id,
+        photoFields: photoEditDelta(initial, peerPhoto),
+      ),
+    );
+    expect(applied, isTrue);
+    await tester.enterText(find.byType(TextField).first, '新的心情');
+    await tester.tap(find.text('保存'));
+    await _pumpFrames(tester, 360);
+    final saved = fixture.libraryStore.albumById(entry.album.albumId)!.photos.single;
+    expect(saved.caption, '新的心情');
+    expect(saved.location, '浙江 · 杭州');
+    expect(saved.resolvedCity, '杭州');
+    expect(saved.resolvedProvince, '浙江');
+    expect(saved.originalCity, captureSnapshot(initial).city);
+    await tester.pumpWidget(const SizedBox.shrink());
+    await tester.pump();
   });
 
   group('1. 液态吸附轻菜单几何引擎与无缝液桥路径纯函数', () {
