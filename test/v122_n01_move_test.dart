@@ -41,6 +41,10 @@ void main() {
         normalizedY: .5,
         text: 'hello',
       );
+      int activityCount() => store.aggregatedActivities
+          .where((activity) => activity.kind == CoupleActivityKind.pinNoteAdded)
+          .fold(0, (total, activity) => total + activity.mergedCount);
+      expect(activityCount(), 1);
       final theme = AdaptivePhotoTheme.fromGalleryTheme(
         themeId: GalleryThemeId.warmPaper,
       );
@@ -112,6 +116,7 @@ void main() {
       final after = store.mergeEngine
           .pinNotesForPhoto('p')
           .firstWhere((n) => n.noteId == 'n');
+      expect(activityCount(), 1);
       expect(after.normalizedX, closeTo(.50, .01));
       expect(after.normalizedY, closeTo(.60, .01));
       final original = (after.normalizedX, after.normalizedY);
