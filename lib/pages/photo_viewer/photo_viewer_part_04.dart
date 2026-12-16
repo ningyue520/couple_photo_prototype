@@ -102,6 +102,7 @@ extension _PhotoViewerPart04 on _PhotoViewerPageState {
                           showBottomMicroDock: false,
                           inlineMicroDockInTopBar: showSpreadSidePane,
                           avoidTopPinBanner: _pinNoteModeActive,
+                          onHeartAt: (position) => _queueHeart(currentPhoto, position),
                           onBeforeTapRipple: () {
                             if (_danmakuFocusNode.hasFocus) {
                               _danmakuFocusNode.unfocus();
@@ -200,6 +201,23 @@ extension _PhotoViewerPart04 on _PhotoViewerPageState {
                   },
                 );
               },
+            ),
+          ),
+
+        if (showCoViewOverlay && canCoViewCurrent && widget.coViewOverlayBuilder == null)
+          Positioned.fill(
+            child: IgnorePointer(
+              child: LayoutBuilder(
+                builder: (context, constraints) => ValueListenableBuilder<Rect?>(
+                  valueListenable: _livePhotoContentRectNotifier,
+                  builder: (context, _, _) => CoViewPinAndHeartBurst(
+                    key: ValueKey(('co_view_reaction', currentPhoto.id)),
+                    cue: _reaction,
+                    contentRect: _estimatePhotoContentRect(constraints.biggest, currentPhoto),
+                    theme: theme,
+                  ),
+                ),
+              ),
             ),
           ),
 

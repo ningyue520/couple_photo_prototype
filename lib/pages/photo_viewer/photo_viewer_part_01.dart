@@ -366,6 +366,15 @@ extension _PhotoViewerPart01 on _PhotoViewerPageState {
       _clearCoViewWaitingState();
       return;
     }
+    if ((_heartPhoto != null && _heartPhoto != coState.activePhotoId) ||
+        (_reaction.value != null && _reaction.value!.photoId != coState.activePhotoId)) {
+      _clearReactions();
+    }
+    final reaction = coState.backCue;
+    if (reaction != null && reaction.isReaction) {
+      _receiveBackCue(reaction);
+      return;
+    }
     // 只跟随伴侣发出的翻页信令（不自激回环）
     if (coState.leaderDeviceId == coupleStore.myDeviceId) {
       _clearCoViewWaitingState();
@@ -1034,6 +1043,7 @@ extension _PhotoViewerPart01 on _PhotoViewerPageState {
     if (_isRouteHidingNotifier.value != hiding) {
       _isRouteHidingNotifier.value = hiding;
       if (hiding) {
+        _clearReactions();
         _stopLivePhotoPlayback();
       } else {
         _maybeAutoPlayCurrentLivePhoto();

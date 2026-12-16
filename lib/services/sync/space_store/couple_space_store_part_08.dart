@@ -421,15 +421,17 @@ extension CoupleSpaceStorePart08 on CoupleSpaceStore {
             y: normalizedY.isFinite ? normalizedY.clamp(0.0, 1.0) : 0.5,
             text: sanitizedText, colorTag: cleanColor)));
         }
-        if (existingNote == null) _recordActivity(
-          kind: CoupleActivityKind.pinNoteAdded,
-          actorMemberId: _myMemberId,
-          albumId: resolvedCtx.albumId,
-          photoIds: <String>[canonical],
-          summaryText: '在照片角落贴了一条微光批注',
-          atMs: now,
-          opId: op.opId,
-        );
+        if (existingNote == null) {
+          _recordActivity(
+            kind: CoupleActivityKind.pinNoteAdded,
+            actorMemberId: _myMemberId,
+            albumId: resolvedCtx.albumId,
+            photoIds: <String>[canonical],
+            summaryText: '在照片角落贴了一条微光批注',
+            atMs: now,
+            opId: op.opId,
+          );
+        }
       }
     }
     return res;

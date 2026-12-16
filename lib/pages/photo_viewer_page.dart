@@ -26,6 +26,7 @@ import '../services/sync/couple_space_store.dart';
 import '../services/sync/media_reference_guard.dart';
 import '../services/sync/couple_sync_protocol.dart';
 import '../widgets/co_view_voice_sync_bar.dart';
+import '../widgets/co_view_pin_and_heart_burst.dart';
 import '../services/tilt_sensor_service.dart';
 import '../services/vault_service.dart';
 import '../services/vault_store.dart';
@@ -259,6 +260,12 @@ class _PhotoViewerPageState extends State<PhotoViewerPage>
   late final bool Function(String) _muteCallback = _shouldMute;
   String? _cueSession;
   String? _lastCueId;
+  final _reaction = ValueNotifier<CoViewBackCue?>(null);
+  Timer? _heartWindow;
+  int _heartCount = 0;
+  Offset _heartAnchor = Offset.zero;
+  String? _heartPhoto;
+
   String? _sentVoiceId;
   bool _sentPlaying = false;
   String? _remoteVoiceFile;
@@ -543,8 +550,9 @@ class _PhotoViewerPageState extends State<PhotoViewerPage>
     }
     if (_isAppResumedNotifier.value == resumed) return;
     _isAppResumedNotifier.value = resumed;
-    if (!resumed) _clearPendingFlip();
     if (!resumed) {
+      _clearPendingFlip();
+      _clearReactions();
       _stopLivePhotoPlayback();
       _stopViewerVoiceSession();
     }
@@ -663,6 +671,7 @@ class _PhotoViewerPageState extends State<PhotoViewerPage>
     _postcardHighlightScope.dispose();
     _coupleModeNotifier.dispose();
     _resetCueSession();
+    _reaction.dispose();
     _sharedVoicePlaying.dispose();
     _selectedCoViewBubbleNotifier.dispose();
     _isPullingDownNotifier.dispose();
@@ -755,6 +764,7 @@ class _PhotoViewerPageState extends State<PhotoViewerPage>
           final previousPhotoId = _lastActivePhotoId;
           if (previousPhotoId != null && previousPhotoId != currentPhoto.id) {
             _clearPendingFlip();
+            _cancelHeartWindow();
             final bool removedFromEntries = !entries.any(
               (e) => e.photo.id == previousPhotoId,
             );

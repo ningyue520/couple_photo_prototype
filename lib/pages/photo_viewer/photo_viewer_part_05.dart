@@ -440,6 +440,10 @@ extension _PhotoViewerPart05 on _PhotoViewerPageState {
         !_isEntryCoViewDeliverable(coupleStore, entry)) {
       return false;
     }
+    if (styleTag == 'heart' && text == CoViewDanmakuStage.heartToken &&
+        _queueHeart(entry.photo, null)) {
+      return true;
+    }
     return coupleStore.emitCoViewDanmaku(
       text: text,
       photoId: entry.photo.id,

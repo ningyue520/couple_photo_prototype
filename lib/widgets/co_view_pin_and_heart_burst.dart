@@ -202,7 +202,7 @@ class _CoViewPinAndHeartBurstState extends State<CoViewPinAndHeartBurst>
                                 ),
                           ],
                           contentRect: widget.contentRect,
-                          color: widget.theme.accent,
+                          color: widget.theme.roseInk,
                         ),
                       ),
                     ),
@@ -305,12 +305,18 @@ class CoViewReactionPainter extends CustomPainter {
     for (final particle in particles) {
       final t = particle.progress.clamp(0.0, 1.0);
       if (t >= 1) continue;
-      final spread = (particle.index % 7 - 3) * 6.0;
-      final x = contentRect.left + particle.x * contentRect.width + spread * t;
+      final row = particle.index ~/ 5;
+      final lane = const [0, -1, 1, -2, 2][particle.index % 5];
+      final spread = Curves.easeOut.transform((t * 3).clamp(0.0, 1.0));
+      final x =
+          contentRect.left +
+          particle.x * contentRect.width +
+          (lane * (16 + row * 2) + (row.isOdd ? 7 : 0)) * spread;
       final y =
           contentRect.top +
           particle.y * contentRect.height -
-          t * (32 + particle.index % 5 * 5);
+          (12 + row * 16 - lane.abs() * 4) * spread -
+          t * 56;
       final radius = 4.0 + particle.index % 3;
       final path = Path()
         ..moveTo(x, y + radius)

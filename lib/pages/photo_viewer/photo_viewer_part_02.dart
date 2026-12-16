@@ -259,6 +259,12 @@ extension _PhotoViewerPart02 on _PhotoViewerPageState {
     V3HapticsBridge.trigger('sparkle_charge');
     SoundService.instance.playSfx(AppSoundEffect.sparkle);
     widget.interactionStore.addHearts(photo.id);
+    if (_coViewingEnabled) {
+      final box = context.findRenderObject() as RenderBox?;
+      if (box != null && box.hasSize) {
+        _queueHeart(photo, box.globalToLocal(origin), localFeedback: false);
+      }
+    }
     final theme = _resolveViewerTheme(photo);
     _sparkleController.burstHeartAt(
       origin,
@@ -635,6 +641,7 @@ extension _PhotoViewerPart02 on _PhotoViewerPageState {
       if (!remote) _broadcastFlip(flipToBack);
       _stopViewerVoiceSession();
       if (flipToBack) {
+        _clearReactions();
         _stopLivePhotoPlayback();
         widget.interactionStore.markFlipDiscovered();
         _setSystemImmersive(false);
@@ -756,7 +763,7 @@ extension _PhotoViewerPart02 on _PhotoViewerPageState {
   void _onPointerDown(PointerDownEvent event) {
     _activePointers += 1;
     if (_activePointers == 1 && !_isPopping) {
-      if (_darkroomSheetOpen || _isScrubbingFilmstrip || _isTouchingFilmstrip) {
+      if (_pinNoteModeActive || _darkroomSheetOpen || _isScrubbingFilmstrip || _isTouchingFilmstrip) {
         _trackingPointer = null;
         return;
       }

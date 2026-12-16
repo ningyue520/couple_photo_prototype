@@ -211,6 +211,7 @@ class CoupleCoViewOverlay extends StatefulWidget {
     this.avoidTopPinBanner = false,
     this.showDanmakuStage = true,
     this.onBeforeTapRipple,
+    this.onHeartAt,
     this.onInlineMicroBubbleEmit,
     this.selectedMicroBubble,
     this.onSelectedMicroBubbleChanged,
@@ -252,6 +253,7 @@ class CoupleCoViewOverlay extends StatefulWidget {
 
   /// 轻点照片前钩子：返回 `true` 表示事件已消费（如收起弹幕输入键盘），本次不发射涟漪。
   final bool Function()? onBeforeTapRipple;
+  final bool Function(Offset position)? onHeartAt;
 
   /// 平板顶条快捷词点击时可选同步发射一条温柔飘屏弹幕。
   final ValueChanged<String>? onInlineMicroBubbleEmit;
@@ -533,6 +535,10 @@ class _CoupleCoViewOverlayState extends State<CoupleCoViewOverlay>
     }
     unawaited(HapticsService.instance.trigger(HapticCue.lightTap));
     try {
+      if (_effectiveSelectedMicroBubble == CoViewDanmakuStage.heartToken &&
+          widget.onHeartAt?.call(localPosition) == true) {
+        return;
+      }
       await widget.store.emitCoViewRippleFromScreenPoint(
         localX: localPosition.dx,
         localY: localPosition.dy,

@@ -10,6 +10,7 @@ import 'package:couple_photo_prototype/services/sync/couple_sync_protocol.dart';
 import 'package:couple_photo_prototype/services/sync/lan_realtime_transport.dart';
 import 'package:couple_photo_prototype/services/sync/lan_coview_back_cue_codec.dart';
 import 'package:couple_photo_prototype/services/voice_note_service.dart';
+import 'package:couple_photo_prototype/widgets/co_view_pin_and_heart_burst.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:material_ui/material_ui.dart';
@@ -209,15 +210,15 @@ void main() {
         (_) async => null,
       );
       final sentTimes = <int, int>{};
-      Future<void> frame(int seq, [CoViewBackCue? cue]) async {
+      Future<void> frame(int seq, [CoViewBackCue? cue, bool fromFollower = false]) async {
         // A replay must retain its original timestamp and ciphertext.
         final sentAtMs = sentTimes.putIfAbsent(seq, nowMs);
         final state = CoViewState(
           sessionId: 'session',
           activeAlbumId: aid,
           activePhotoId: id,
-          leaderMemberId: peer.myMemberId,
-          leaderDeviceId: peer.myDeviceId,
+          leaderMemberId: fromFollower ? local.myMemberId : peer.myMemberId,
+          leaderDeviceId: fromFollower ? local.myDeviceId : peer.myDeviceId,
           updatedAtMs: sentAtMs,
         );
         final json = jsonEncode({...state.toJson(), ...?cue?.encode()});
@@ -255,6 +256,37 @@ void main() {
       );
       await tester.pump(const Duration(milliseconds: 300));
       expect([listenCalls, cancelCalls], [0, 0]);
+      final countBefore = interactionStore.extraHeartsFor(id);
+      await frame(91, CoViewBackCue.pin(id, noteId: 'pin_x', x: .25, y: .7,
+          text: '这里', colorTag: 'warm_gold'));
+      final overlay = tester.widget<CoViewPinAndHeartBurst>(
+        find.byType(CoViewPinAndHeartBurst),
+      );
+      expect(overlay.cue.value?.noteId, 'pin_x');
+      final firstPin = overlay.cue.value;
+      await frame(91, CoViewBackCue.pin(id, noteId: 'pin_x', x: .25, y: .7,
+          text: '这里', colorTag: 'warm_gold'));
+      expect(overlay.cue.value, same(firstPin));
+      await frame(92, CoViewBackCue.hearts(id, deltaCount: 15, x: .6, y: .4));
+      expect(overlay.cue.value?.deltaCount, 15);
+      expect(interactionStore.extraHeartsFor(id), countBefore);
+      for (final x in [.25, .75]) {
+        final result = await local.upsertPinNote(
+          noteId: 'local_pin',
+          photoId: id,
+          albumId: aid,
+          normalizedX: x,
+          normalizedY: .55,
+          text: '看这里',
+        );
+        expect(result.didMutateState, isTrue);
+        await tester.pump();
+      }
+      final pins = outgoing.where((m) => m.containsKey('pin_cue'));
+      expect(pins.map((m) => m['pin_cue']['normX']), [.25, .75]);
+      await frame(95, CoViewBackCue.pin(id, noteId: 'local_pin',
+          x: .1, y: .4, text: '改动', colorTag: 'warm_gold'));
+      expect(overlay.cue.value?.signalId, 'sig_92');
       // A remote command cannot steal the card from a local pointer.
       final holding = await tester.startGesture(const Offset(195, 460));
       await holding.moveBy(const Offset(0, -65));
@@ -328,6 +360,40 @@ void main() {
       for (var i = 0; i < 12; i++) {
         await tester.pump(const Duration(milliseconds: 100));
       }
+      await frame(93, CoViewBackCue.hearts(id, deltaCount: 2, x: .2, y: .8), true);
+      final leaderOverlay = tester.widget<CoViewPinAndHeartBurst>(
+        find.byType(CoViewPinAndHeartBurst),
+      );
+      expect(leaderOverlay.cue.value?.deltaCount, 2);
+      expect(local.coViewState?.leaderDeviceId, local.myDeviceId);
+      await frame(94, CoViewBackCue.flip(id, true), true);
+      expect(local.coViewState?.backCue?.signalId, 'sig_93');
+      expect([listenCalls, cancelCalls], [2, 2]);
+      final initialHearts = interactionStore.extraHeartsFor(id);
+      final heart = find.byKey(const Key('co_view_micro_bubble_2'));
+      for (var i = 0; i < 15; i++) {
+        await tester.tap(heart);
+        await tester.pump(const Duration(milliseconds: 10));
+      }
+      expect(interactionStore.extraHeartsFor(id), initialHearts + 15);
+      expect(outgoing.where((m) => m.containsKey('heart_burst')), isEmpty);
+      await tester.pump(const Duration(milliseconds: 60));
+      await tester.pump();
+      final burst = outgoing.singleWhere((m) => m.containsKey('heart_burst'));
+      expect(burst['heart_burst']['deltaCount'], 15);
+      expect(burst['heart_burst']['photoId'], id);
+      await tester.pump(const Duration(seconds: 3));
+      await tester.tap(heart);
+      tester.binding.handleAppLifecycleStateChanged(AppLifecycleState.inactive);
+      tester.binding.handleAppLifecycleStateChanged(AppLifecycleState.hidden);
+      tester.binding.handleAppLifecycleStateChanged(AppLifecycleState.paused);
+      await tester.pump(const Duration(milliseconds: 250));
+      expect(outgoing.where((m) => m.containsKey('heart_burst')), hasLength(1));
+      expect(leaderOverlay.cue.value, isNull);
+      tester.binding.handleAppLifecycleStateChanged(AppLifecycleState.hidden);
+      tester.binding.handleAppLifecycleStateChanged(AppLifecycleState.inactive);
+      tester.binding.handleAppLifecycleStateChanged(AppLifecycleState.resumed);
+      await tester.pump();
       List<double> angleMatrix() => tester
           .widget<Transform>(find.byKey(const ValueKey('viewer_flip_transform')))
           .transform.storage.toList();

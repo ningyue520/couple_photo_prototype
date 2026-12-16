@@ -45,3 +45,5 @@
 - Isolated Flutter regression runs require generated Android release manifests first. Run the 10k duplicate benchmark separately from Gradle/R8 for reproducible measurements and record concurrent failures as well. Keep the 25 ms assertion unchanged.
 
 - V12.2 Stage 3 S-FLIP distinguishes visible rotation from the committed face. Only a change to the committed face triggers sound, haptics and a local co-view broadcast. Preserve the remaining authenticated cue lifetime while the viewer is holding a flip. The perspective term must scale with viewport size to avoid cropping the near edge. Keep the double-tap zoom spring independent of flip tuning. Hardware preference and frame pacing acceptance remain pending.
+
+- V12.2 Stage 3 N-01 allows both authenticated co-view roles to send transient reactions. Keep flip and voice leader-only. Save pin edits and local heart counts through their existing stores exactly once. Incoming cues only paint. Flutter may deliver pan end for a cancelled pointer, so invalidate pending pin moves on raw cancellation before saving. The 200 ms heart batch window must be included when reporting tap-to-display latency.

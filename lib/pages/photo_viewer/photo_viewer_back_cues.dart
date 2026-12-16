@@ -26,6 +26,67 @@ extension _ViewerBackCues on _PhotoViewerPageState {
     return state;
   }
 
+  void _cancelHeartWindow() {
+    _heartWindow?.cancel();
+    _heartWindow = null;
+    _heartCount = 0;
+    _heartPhoto = null;
+  }
+
+  void _clearReactions() {
+    _cancelHeartWindow();
+    _reaction.value = null;
+  }
+
+  bool get _canReact => !_isFlipped && !_isDraggingFlipDown &&
+      !_isDraggingFlipUp && !_isPullingDown && !_isPopping &&
+      !_pinNoteModeActive && _waitingSyncCoViewPhotoId == null;
+
+  bool _queueHeart(PhotoItem photo, Offset? position, {bool localFeedback = true}) {
+    final state = _cueState();
+    if (state == null || !_canReact || _currentPhotoOrNull()?.id != photo.id) {
+      return false;
+    }
+    final box = context.findRenderObject() as RenderBox?;
+    if (box == null || !box.hasSize) return false;
+    final size = Size(_frontStageWidth, box.size.height);
+    final rect = _estimatePhotoContentRect(size, photo);
+    final visible = rect.intersect(Offset.zero & size);
+    if (visible.isEmpty || !visible.isFinite) return false;
+    final point = position ?? visible.center;
+    if (!visible.contains(point)) return false;
+    if (localFeedback) {
+      widget.interactionStore.addHearts(photo.id);
+      if (!AppMotion.reduceMotionOf(context)) {
+        _sparkleController.burstHeartAt(box.localToGlobal(point),
+            heartColor: _resolveViewerTheme(photo).roseInk, sparkleCount: 4);
+      }
+    }
+    final normalized = CoViewState.screenToNormalized(
+      localX: point.dx, localY: point.dy, contentLeft: rect.left,
+      contentTop: rect.top, contentWidth: rect.width, contentHeight: rect.height,
+    );
+    if (_heartPhoto != state.activePhotoId) _cancelHeartWindow();
+    _heartPhoto = state.activePhotoId;
+    _heartAnchor = Offset(normalized.nx, normalized.ny);
+    _heartCount++;
+    _heartWindow ??= Timer(const Duration(milliseconds: 200), () {
+      final count = _heartCount;
+      final anchor = _heartAnchor;
+      _cancelHeartWindow();
+      final current = _cueState();
+      if (current == null || !_canReact || current.sessionId != state.sessionId ||
+          current.activeAlbumId != state.activeAlbumId ||
+          current.activePhotoId != state.activePhotoId) {
+        return;
+      }
+      unawaited(widget.coupleSpaceStore!.sendBackCue(CoViewBackCue.hearts(
+        current.activePhotoId, deltaCount: count, x: anchor.dx, y: anchor.dy,
+      )));
+    });
+    return true;
+  }
+
   void _broadcastFlip(bool back) {
     final state = _cueState();
     final store = widget.coupleSpaceStore;
@@ -119,6 +180,11 @@ extension _ViewerBackCues on _PhotoViewerPageState {
         state.sessionId != _cueSession) {
       return;
     }
+    if (cue.isReaction) {
+      // Presentation only. The sender already recorded the local interaction.
+      if (_canReact && _showOverlay) _reaction.value = cue;
+      return;
+    }
     final back = cue.isBack;
     if (back != null) {
       _clearPendingFlip();
@@ -174,6 +240,7 @@ extension _ViewerBackCues on _PhotoViewerPageState {
   }
 
   void _resetCueSession() {
+    _clearReactions();
     _clearPendingFlip();
     final service = VoiceNoteService.instance;
     if (service.muteSharedVoice == _muteCallback) {
