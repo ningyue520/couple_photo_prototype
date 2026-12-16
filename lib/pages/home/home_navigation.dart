@@ -1,6 +1,61 @@
 part of '../home_shell_page.dart';
 
 extension _HomeNavigation on _HomeShellPageState {
+  bool _canEnterAutomaticClock() {
+    if (!mounted || !_homeIsResumed || _clockAlbumFlowBusy ||
+        GuestShowcaseLockController.instance.locked ||
+        _activeTab != HomeTab.albums || ModalRoute.of(context)?.isCurrent != true ||
+        _isVaultBusy || _importFlowBusy || _createAlbumBusy ||
+        _handlingDeepLink || _handlingLaunchIntent || _handlingEnvelopeUri ||
+        _dueCapsuleDialogOpen || _openingMomentsDayCapsule ||
+        _openingCoupleCenter || _openingAnniversaryHub || _milestonesPageOpen ||
+        _openingPhotoViewer || _openingCoViewFromPresence ||
+        _plusMenuExpanded.value || _presencePillController.isExpanded ||
+        _dockDimmed.value) {
+      return false;
+    }
+    return VaultScope.readMaybeOf(context)?.isUnlocked != true;
+  }
+
+  void _closeAutomaticClock() {
+    final route = _automaticClockRoute;
+    _automaticClockRoute = null;
+    if (route != null && route.isActive) {
+      route.navigator?.removeRoute(route);
+    }
+    _chargingIdleClock.reset();
+  }
+
+  void _openAutomaticClock() {
+    if (!_canEnterAutomaticClock()) return;
+    final theme = _resolveCurrentTheme(
+      _filteredTimelineEntries(widget.libraryStore.allPhotoEntries()),
+    );
+    _clockAlbumFlowBusy = true;
+    final route = GalleryPageRoute<void>(
+      enableSwipeBack: false,
+      builder: (_) => Listener(
+        behavior: HitTestBehavior.opaque,
+        onPointerDown: (_) => _closeAutomaticClock(),
+        child: AbsorbPointer(
+          child: TabletClockAlbumPage(
+            libraryStore: widget.libraryStore,
+            interactionStore: widget.interactionStore,
+            theme: theme,
+            coupleSpaceStore: _activeCoupleSpaceStore,
+            coupleLibraryBridge: widget.coupleLibraryBridge,
+          ),
+        ),
+      ),
+    );
+    _automaticClockRoute = route;
+    unawaited(Navigator.of(context).push<void>(route).whenComplete(() {
+      if (identical(_automaticClockRoute, route)) _automaticClockRoute = null;
+      _clockAlbumFlowBusy = false;
+      _chargingIdleClock.reset();
+    }));
+  }
+
   List<String> _categoryTabs(AlbumLibraryStore store) =>
       <String>['全部', ...store.categories];
 

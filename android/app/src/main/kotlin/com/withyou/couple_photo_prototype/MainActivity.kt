@@ -4,7 +4,9 @@ import android.animation.Animator
 import android.animation.AnimatorListenerAdapter
 import android.animation.ValueAnimator
 import android.content.Context
+import android.content.BroadcastReceiver
 import android.content.Intent
+import android.content.IntentFilter
 import android.content.pm.ActivityInfo
 import android.content.res.Configuration
 import android.hardware.Sensor
@@ -18,6 +20,7 @@ import android.media.MediaPlayer
 import android.media.SoundPool
 import android.os.Build
 import android.os.Bundle
+import android.os.BatteryManager
 import android.os.SystemClock
 import android.system.Os
 import android.view.View
@@ -29,6 +32,7 @@ import io.flutter.plugin.common.EventChannel
 import io.flutter.plugin.common.MethodCall
 import io.flutter.plugin.common.MethodChannel
 import io.flutter.view.TextureRegistry
+import androidx.core.content.ContextCompat
 import org.json.JSONObject
 import java.io.File
 import java.io.IOException
@@ -145,6 +149,7 @@ class MainActivity : FlutterFragmentActivity() {
     private var tiltListener: SensorEventListener? = null
     private var soundEvents: EventChannel.EventSink? = null
     private var launchIntentEvents: EventChannel.EventSink? = null
+    private var chargingReceiver: BroadcastReceiver? = null
     @Volatile
     private var pendingLaunchIntent: Map<String, Any?>? = null
     private var currentColorMode: String = LaunchIntentRules.COLOR_MODE_DEFAULT
@@ -880,6 +885,27 @@ class MainActivity : FlutterFragmentActivity() {
                 else -> result.notImplemented()
             }
         }
+        EventChannel(messenger, "couple_photo_prototype/charging_state").setStreamHandler(object : EventChannel.StreamHandler {
+            override fun onListen(arguments: Any?, events: EventChannel.EventSink?) {
+                clearChargingReceiver()
+                val listener = object : BroadcastReceiver() {
+                    override fun onReceive(context: Context?, intent: Intent?) {
+                        val status = intent?.getIntExtra(BatteryManager.EXTRA_STATUS, -1) ?: -1
+                        events?.success(status == BatteryManager.BATTERY_STATUS_CHARGING ||
+                            status == BatteryManager.BATTERY_STATUS_FULL)
+                    }
+                }
+                ContextCompat.registerReceiver(
+                    this@MainActivity, listener, IntentFilter(Intent.ACTION_BATTERY_CHANGED),
+                    ContextCompat.RECEIVER_EXPORTED,
+                )
+                chargingReceiver = listener
+            }
+
+            override fun onCancel(arguments: Any?) {
+                clearChargingReceiver()
+            }
+        })
         EventChannel(messenger, "couple_photo_prototype/launch_intents").setStreamHandler(object : EventChannel.StreamHandler {
             override fun onListen(arguments: Any?, events: EventChannel.EventSink?) {
                 launchIntentEvents = events
@@ -1936,7 +1962,14 @@ class MainActivity : FlutterFragmentActivity() {
         }
         super.onStop()
     }
+    private fun clearChargingReceiver() {
+        val listener = chargingReceiver ?: return
+        chargingReceiver = null
+        try { unregisterReceiver(listener) } catch (_: IllegalArgumentException) { }
+    }
+
     override fun onDestroy() {
+        clearChargingReceiver()
         activityDestroyed = true
         try { storageGate.releaseAllForOwner(activityInstanceId) } catch (_: Throwable) {}
         mediaImport.dispose()

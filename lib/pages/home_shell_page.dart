@@ -11,6 +11,8 @@ import '../models/couple_space_model.dart';
 import '../models/time_capsule_model.dart';
 import '../services/album_library_store.dart';
 import '../services/background_import_coordinator.dart';
+import '../services/charging_idle_clock_trigger.dart';
+import '../services/guest_showcase_lock_controller.dart';
 import '../services/diagnostic_log_service.dart';
 import '../services/media_import_service.dart';
 import '../services/memory_interaction_store.dart';
@@ -239,6 +241,9 @@ class _HomeShellPageState extends State<HomeShellPage>
   bool _openingCoViewFromPresence = false;
   bool _triageMutationBusy = false;
   bool _clockAlbumFlowBusy = false;
+  late final ChargingIdleClockTrigger _chargingIdleClock;
+  Route<void>? _automaticClockRoute;
+  bool _homeIsResumed = true;
   final Set<String> _deferredDueCapsuleIds = <String>{};
   final Set<String> _selectedCompositeKeys = <String>{};
 
@@ -422,6 +427,14 @@ class _HomeShellPageState extends State<HomeShellPage>
   void initState() {
     super.initState();
     WidgetsBinding.instance.addObserver(this);
+    _homeIsResumed = WidgetsBinding.instance.lifecycleState == null ||
+        WidgetsBinding.instance.lifecycleState == AppLifecycleState.resumed;
+    _chargingIdleClock = ChargingIdleClockTrigger(
+      enabled: () => widget.libraryStore.clockChargingAutoEnabled,
+      canEnter: _canEnterAutomaticClock,
+      onEnter: _openAutomaticClock,
+    )..setResumed(_homeIsResumed);
+    _chargingIdleClock.start();
     _rebuildShellListenables();
     _currentPlatformBrightness = _readPlatformBrightness();
     widget.libraryStore.updatePlatformBrightness(
@@ -814,6 +827,7 @@ class _HomeShellPageState extends State<HomeShellPage>
       _lastThemeSyncSignature = _themeSyncSignature(widget.libraryStore);
       _syncedTabs = _categoryTabs(widget.libraryStore);
       widget.libraryStore.addListener(_onLibraryStoreChanged);
+      _chargingIdleClock.update();
       _syncThemeScheduleTimer();
     }
     if (oldWidget.ritualsStore != widget.ritualsStore &&
@@ -847,7 +861,10 @@ class _HomeShellPageState extends State<HomeShellPage>
 
   @override
   void didChangeAppLifecycleState(AppLifecycleState state) {
+    _homeIsResumed = state == AppLifecycleState.resumed;
+    _chargingIdleClock.setResumed(_homeIsResumed);
     if (state != AppLifecycleState.resumed) {
+      _closeAutomaticClock();
       _collapseTransientHomeOverlays();
       return;
     }
@@ -880,6 +897,7 @@ class _HomeShellPageState extends State<HomeShellPage>
 
   void _onLibraryStoreChanged() {
     if (!mounted) return;
+    _chargingIdleClock.update();
     final nextThemeSig = _themeSyncSignature(widget.libraryStore);
     if (nextThemeSig != _lastThemeSyncSignature) {
       _lastThemeSyncSignature = nextThemeSig;
@@ -908,6 +926,7 @@ class _HomeShellPageState extends State<HomeShellPage>
 
   @override
   void dispose() {
+    _chargingIdleClock.dispose();
     WidgetsBinding.instance.removeObserver(this);
     widget.libraryStore.removeListener(_onLibraryStoreChanged);
     widget.launchIntentListenable?.removeListener(
@@ -950,5 +969,10 @@ class _HomeShellPageState extends State<HomeShellPage>
   void _applyState(VoidCallback action) => setState(action);
 
   @override
-  Widget build(BuildContext context) => _buildShell(context);
+  Widget build(BuildContext context) => Listener(
+    behavior: HitTestBehavior.translucent,
+    onPointerDown: (_) => _chargingIdleClock.reset(),
+    onPointerMove: (_) => _chargingIdleClock.reset(),
+    child: _buildShell(context),
+  );
 }
