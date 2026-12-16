@@ -238,23 +238,6 @@ Future<void> showViewerMoreActionsMenu({
       ];
 
   final List<LiquidPulloutMenuAction> actions = <LiquidPulloutMenuAction>[
-    LiquidPulloutMenuAction(
-      key: const Key('viewer_guest_showcase_tile'),
-      icon: Icons.lock_outline_rounded,
-      label: '借人看图锁定',
-      isPrimary: true,
-      onTap: () {
-        if (!context.mounted) return;
-        onPrepareGuestShowcase();
-        unawaited(GuestShowcaseLockController.instance.begin(
-          context,
-          library: libraryStore,
-          couple: coupleSpaceStore,
-          albumId: entry.album.albumId,
-          initialId: entry.photo.id,
-        ));
-      },
-    ),
     if (coupleSpaceStore?.isPaired == true &&
         !TimeCapsuleEntry.isForbiddenVaultPath(entry.photo.assetPath) &&
         coupleSpaceStore!.isPhotoDeliverableToPartner(
@@ -272,6 +255,24 @@ Future<void> showViewerMoreActionsMenu({
       icon: Icons.auto_awesome_mosaic_outlined,
       label: '生成明信片分享',
       isPrimary: true,
+      inlineActions: [
+        LiquidPulloutMenuAction(
+          key: const Key('viewer_guest_showcase_tile'),
+          icon: Icons.lock_outline_rounded,
+          label: '借人看图锁定',
+          onTap: () {
+            if (!context.mounted) return;
+            onPrepareGuestShowcase();
+            unawaited(GuestShowcaseLockController.instance.begin(
+              context,
+              library: libraryStore,
+              couple: coupleSpaceStore,
+              albumId: entry.album.albumId,
+              initialId: entry.photo.id,
+            ));
+          },
+        ),
+      ],
       onTap: openPostcard,
     ),
     LiquidPulloutMenuAction(

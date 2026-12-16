@@ -7,6 +7,7 @@ import '../models/album_model.dart';
 import '../services/motion_player_service.dart';
 import '../services/sync/media_reference_guard.dart';
 import '../utils/image_providers.dart';
+import '../theme/theme_typography.dart';
 
 /// Read-only photo stage. The caller owns access control and the unlock UI.
 class GuestShowcasePhotos extends StatefulWidget {
@@ -71,25 +72,18 @@ class _GuestShowcasePhotosState extends State<GuestShowcasePhotos>
     super.didUpdateWidget(oldWidget);
     final oldPhotos = oldWidget.photos;
     final newPhotos = widget.photos;
-    final changed =
-        oldPhotos.length != newPhotos.length ||
-        List.generate(
-              oldPhotos.length,
-              (i) => oldPhotos[i].id,
-            ).join('\u0000') !=
-            List.generate(
-              newPhotos.length,
-              (i) => newPhotos[i].id,
-            ).join('\u0000') ||
-        oldPhotos.any(
-          (old) => newPhotos.any(
-            (p) =>
-                p.id == old.id &&
-                (p.assetPath != old.assetPath ||
-                    p.motionVideoPath != old.motionVideoPath),
-          ),
-        );
-    if (!changed) return;
+    // The controller only prunes the immutable snapshot, never edits it.
+    if (identical(oldPhotos, newPhotos)) return;
+    if (oldPhotos.length == newPhotos.length &&
+        oldPhotos.asMap().entries.every((entry) {
+          final next = newPhotos[entry.key];
+          final old = entry.value;
+          return old.id == next.id &&
+              old.assetPath == next.assetPath &&
+              old.motionVideoPath == next.motionVideoPath;
+        })) {
+      return;
+    }
     final currentId = oldPhotos.isNotEmpty && _index < oldPhotos.length
         ? oldPhotos[_index].id
         : widget.initialId;
@@ -257,7 +251,14 @@ class _GuestShowcasePhotosState extends State<GuestShowcasePhotos>
                         ),
                         loadStateChanged: (state) =>
                             state.extendedImageLoadState == LoadState.failed
-                            ? const Center(child: Text('照片暂时无法显示'))
+                            ? Center(
+                                child: Text(
+                                  '照片暂时无法显示',
+                                  style: ThemeTypography.bodyStyle(
+                                    color: Colors.white70,
+                                  ),
+                                ),
+                              )
                             : null,
                       ),
                     ),

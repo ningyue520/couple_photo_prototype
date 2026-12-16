@@ -5211,22 +5211,6 @@ class _AlbumPageState extends State<AlbumPage> {
                           mainAxisSize: MainAxisSize.min,
                           children: <Widget>[
                             buildQuickIconChip(
-                              chipKey: const Key('album_selection_guest_showcase_btn'),
-                              icon: Icons.lock_outline_rounded,
-                              label: '借人看图',
-                              enabled: count > 0,
-                              onTap: () => unawaited(
-                                GuestShowcaseLockController.instance.begin(
-                                  context,
-                                  library: widget.libraryStore,
-                                  couple: widget.coupleSpaceStore,
-                                  albumId: album.albumId,
-                                  selectedIds: Set<String>.of(_selectedPhotoIds),
-                                ),
-                              ),
-                            ),
-                            const SizedBox(width: 6),
-                            buildQuickIconChip(
                               chipKey:
                                   const Key('album_selection_select_day_btn'),
                               icon: Icons.select_all_rounded,
@@ -5252,6 +5236,22 @@ class _AlbumPageState extends State<AlbumPage> {
                               enabled: count > 0,
                               onTap: () =>
                                   unawaited(_shareSelectedPhotos(album, theme)),
+                            ),
+                            const SizedBox(width: 6),
+                            buildQuickIconChip(
+                              chipKey: const Key('album_selection_guest_showcase_btn'),
+                              icon: Icons.visibility_outlined,
+                              label: '借人看图',
+                              enabled: count > 0,
+                              onTap: () => unawaited(
+                                GuestShowcaseLockController.instance.begin(
+                                  context,
+                                  library: widget.libraryStore,
+                                  couple: widget.coupleSpaceStore,
+                                  albumId: album.albumId,
+                                  selectedIds: Set<String>.of(_selectedPhotoIds),
+                                ),
+                              ),
                             ),
                           ],
                         ),

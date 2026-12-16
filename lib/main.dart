@@ -1,12 +1,15 @@
 import 'dart:async';
 import 'dart:ui';
 
+import 'package:flutter/foundation.dart' show defaultTargetPlatform, TargetPlatform;
 import 'package:flutter/services.dart';
 import 'package:material_ui/material_ui.dart';
 
 import 'models/album_model.dart';
 import 'models/couple_space_model.dart';
 import 'pages/home_shell_page.dart';
+import 'pages/guest_showcase_viewer_page.dart';
+import 'services/guest_showcase_lock_controller.dart';
 import 'pages/viewer/viewer_display_controller.dart';
 import 'services/album_library_store.dart';
 import 'services/duplicate_photo_merge_service.dart';
@@ -83,7 +86,12 @@ Future<void> main() async {
   SystemChrome.setSystemUIOverlayStyle(
     resolveInitialSystemUiStyle(initialBrightness),
   );
-  runApp(const AppViewportGuard(child: CouplePhotoApp()));
+  if (defaultTargetPlatform == TargetPlatform.android) {
+    await GuestShowcaseLockController.instance.restore();
+  }
+  runApp(const AppViewportGuard(
+    child: GuestShowcaseBoundary(child: CouplePhotoApp()),
+  ));
 }
 
 /// 《与你同框》V10.0 全栈体验重塑主入口：
@@ -307,7 +315,9 @@ class _CouplePhotoAppState extends State<CouplePhotoApp>
 
   Future<void> _publishLaunchIntent(Map<String, dynamic> intent) async {
     if (intent['tab'] == 'photo_back') await _coupleSpaceLoadFuture;
-    if (!_disposed) _pendingLaunchIntent.value = intent;
+    if (!_disposed && !GuestShowcaseLockController.instance.locked) {
+      _pendingLaunchIntent.value = intent;
+    }
   }
 
   Future<void> _consumeInitialLaunchIntent() async {

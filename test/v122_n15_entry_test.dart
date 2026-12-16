@@ -30,10 +30,12 @@ void main() {
     messenger.setMockMethodCallHandler(VaultService.defaultChannel, (
       call,
     ) async {
-      if (call.method == 'guestStatus')
+      if (call.method == 'guestStatus') {
         return {'locked': false, 'biometric': true, 'primary': true};
-      if (call.method == 'guestBegin' || call.method == 'guestExit')
+      }
+      if (call.method == 'guestBegin' || call.method == 'guestExit') {
         return true;
+      }
       return null;
     });
     addTearDown(() async {
