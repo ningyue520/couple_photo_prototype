@@ -1115,7 +1115,7 @@ void main() {
   });
 
   group('7. PhotoViewerPage 动态照片播放、控制、手势隔离与转场/明信片静帧', () {
-    testWidgets('实况自动静音播放、首帧挂载纹理、播完回封面、胶囊重播/暂停与原声开关持久化', (tester) async {
+    testWidgets('实况停稳后静音播放，首帧显示，长按播放原声', (tester) async {
       final calls = <MethodCall>[];
       var nextTextureId = 100;
       MockStreamHandlerEventSink? eventSink;
@@ -1204,12 +1204,14 @@ void main() {
         ),
       );
       await tester.pump();
-      await tester.pump(const Duration(milliseconds: 50));
+      await tester.pump(const Duration(milliseconds: 300));
+      expect(calls.where((c) => c.method == 'prepare'), isEmpty);
+      await tester.pump(const Duration(milliseconds: 100));
 
-      // V8.0-M3：自动直接有声播放 prepare(muted: false, looping: false) + play(100)，画面零独立播放/声音按钮
+      // Automatic previews are silent and start only after the viewer settles.
       final prepareCall = calls.firstWhere((c) => c.method == 'prepare');
       expect((prepareCall.arguments as Map)['path'], '/private/user_photos/vl_1.motion.mp4');
-      expect((prepareCall.arguments as Map)['muted'], isFalse);
+      expect((prepareCall.arguments as Map)['muted'], isTrue);
       expect((prepareCall.arguments as Map)['looping'], isFalse);
       expect(find.byKey(const Key('viewer_motion_toggle_btn')), findsNothing);
       expect(find.byKey(const Key('viewer_motion_sound_btn')), findsNothing);
@@ -1234,14 +1236,9 @@ void main() {
       expect(find.byType(Texture), findsOneWidget);
       expect(tester.widget<Texture>(find.byType(Texture)).textureId, 100);
 
-      // 派发 completed -> 平滑淡出并在 160ms 后回到静帧 + 释放纹理
-      eventSink!.success(<String, Object?>{
-        'textureId': 100,
-        'type': 'completed',
-        'durationMs': 1800,
-      });
-      await tester.pump();
-      await tester.pump(const Duration(milliseconds: 220));
+      // The preview stops after 1.2 seconds even if the clip has not ended.
+      await tester.pump(const Duration(milliseconds: 1050));
+      await tester.pump(const Duration(milliseconds: 250));
       expect(find.byType(Texture), findsNothing);
       expect(
         calls.any((c) => c.method == 'dispose' && (c.arguments as Map)['textureId'] == 100),
@@ -1281,6 +1278,20 @@ void main() {
         calls.any((c) => c.method == 'dispose' && (c.arguments as Map)['textureId'] == 101),
         isTrue,
       );
+
+      final liveMode = find.byKey(const Key('viewer_live_mode'));
+      expect(liveMode, findsOneWidget);
+      await tester.tap(liveMode);
+      await tester.pump();
+      final loopPrepare = calls.lastWhere((c) => c.method == 'prepare');
+      expect((loopPrepare.arguments as Map)['muted'], isTrue);
+      expect((loopPrepare.arguments as Map)['looping'], isTrue);
+
+      await tester.tap(liveMode);
+      await tester.pump();
+      final singlePrepare = calls.lastWhere((c) => c.method == 'prepare');
+      expect((singlePrepare.arguments as Map)['muted'], isFalse);
+      expect((singlePrepare.arguments as Map)['looping'], isFalse);
 
       expect(tester.takeException(), isNull);
       await tester.pumpWidget(const SizedBox());
@@ -1392,7 +1403,7 @@ void main() {
         ),
       );
       await tester.pump();
-      await tester.pump(const Duration(milliseconds: 80));
+      await tester.pump(const Duration(milliseconds: 400));
 
       eventSink!.success(<String, Object?>{
         'textureId': 200,
@@ -1515,7 +1526,7 @@ void main() {
       await tester.pump();
     });
 
-    testWidgets('prepare 异步等待期间切换原声开关，就绪后自动补发 setMuted 再 play', (
+    testWidgets('异步准备完成后播放静音预览', (
       tester,
     ) async {
       final calls = <MethodCall>[];
@@ -1590,11 +1601,11 @@ void main() {
         ),
       );
       await tester.pump();
-      await tester.pump(const Duration(milliseconds: 20));
+      await tester.pump(const Duration(milliseconds: 400));
 
-      // prepare 已发出（默认直接有声 muted: false）且尚未返回
+      // The pending automatic preview must remain muted.
       expect(calls.where((c) => c.method == 'prepare'), hasLength(1));
-      expect((calls.first.arguments as Map)['muted'], isFalse);
+      expect((calls.first.arguments as Map)['muted'], isTrue);
       expect(find.byKey(const Key('viewer_motion_sound_btn')), findsNothing);
 
       // prepare 完成后直接调用 play(300)
@@ -1704,7 +1715,7 @@ void main() {
         ),
       );
       await tester.pump();
-      await tester.pump(const Duration(milliseconds: 200));
+      await tester.pump(const Duration(milliseconds: 450));
 
       expect(calls.where((c) => c.method == 'prepare'), isEmpty);
       expect(find.byType(Texture), findsNothing);
