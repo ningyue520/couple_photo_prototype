@@ -1974,9 +1974,11 @@ class _LiquidMenuActionRow extends StatelessWidget {
           child: ConstrainedBox(
             constraints: BoxConstraints(minWidth: 44.0, minHeight: minRowHeight),
             child: Padding(
-              padding: EdgeInsets.symmetric(
-                horizontal: 10.0,
-                vertical: vPadding,
+              padding: EdgeInsets.only(
+                left: 10.0,
+                right: action.inlineActions.isEmpty ? 10.0 : 0.0,
+                top: vPadding,
+                bottom: vPadding,
               ),
               child: Row(
                 children: <Widget>[

@@ -49,6 +49,9 @@ const MethodChannel _wakelockChannel = MethodChannel(
 const MethodChannel _syncChannel = MethodChannel(
   'couple_photo_prototype/couple_sync',
 );
+const EventChannel _motionPlayerEventChannel = EventChannel(
+  'couple_photo_prototype/motion_player_events',
+);
 const EventChannel _tiltChannel = EventChannel(
   'couple_photo_prototype/tilt_sensor',
 );
@@ -115,6 +118,10 @@ void _installMockChannels() {
     }
   });
   messenger.setMockStreamHandler(
+    _motionPlayerEventChannel,
+    MockStreamHandler.inline(onListen: (_, _) {}, onCancel: (_) {}),
+  );
+  messenger.setMockStreamHandler(
     _tiltChannel,
     MockStreamHandler.inline(onListen: (_, _) {}, onCancel: (_) {}),
   );
@@ -132,6 +139,7 @@ void _clearMockChannels() {
   messenger.setMockMethodCallHandler(_wakelockChannel, null);
   messenger.setMockMethodCallHandler(_syncChannel, null);
   messenger.setMockMethodCallHandler(_vaultChannel, null);
+  messenger.setMockStreamHandler(_motionPlayerEventChannel, null);
   messenger.setMockStreamHandler(_tiltChannel, null);
 }
 

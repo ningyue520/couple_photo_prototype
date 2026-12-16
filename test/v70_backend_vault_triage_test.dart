@@ -462,6 +462,10 @@ void _installPassiveChannels() {
   messenger.setMockMethodCallHandler(_soundChannel, (_) async => null);
   messenger.setMockMethodCallHandler(_wakelockChannel, (_) async => null);
   messenger.setMockStreamHandler(
+    _motionPlayerEventChannel,
+    MockStreamHandler.inline(onListen: (_, _) {}, onCancel: (_) {}),
+  );
+  messenger.setMockStreamHandler(
     _tiltChannel,
     MockStreamHandler.inline(onListen: (_, _) {}, onCancel: (_) {}),
   );
