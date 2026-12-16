@@ -872,8 +872,10 @@ class _EditPhotoMetaDialogState extends State<_EditPhotoMetaDialog> {
                       widget.libraryStore.updatePhotoMeta(
                         albumId: widget.entry.album.albumId,
                         photoId: widget.entry.photo.id,
-                        caption: _captionCtrl.text,
-                        location: _locationCtrl.text,
+                        caption: _captionCtrl.text == widget.entry.photo.caption
+                            ? null : _captionCtrl.text,
+                        location: _locationCtrl.text == widget.entry.photo.location
+                            ? null : _locationCtrl.text,
                         dateLabel: _dateOrTimeEdited ? _dateLabel : null,
                         timeLabel: _dateOrTimeEdited ? _timeLabel : null,
                         takenTimeSource: _dateOrTimeEdited ? 'manual' : null,

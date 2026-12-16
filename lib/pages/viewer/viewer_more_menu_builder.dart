@@ -260,13 +260,16 @@ Future<void> showViewerMoreActionsMenu({
       label: '编辑心情短句与地点',
       isPrimary: true,
       onTap: openEditMeta,
+      inlineActions: [
+        for (final tags in [false, true])
+          LiquidPulloutMenuAction(
+            key: Key(tags ? 'viewer_edit_tags' : 'viewer_edit_date_city'),
+            icon: tags ? Icons.sell_outlined : Icons.event_outlined,
+            label: tags ? '标签' : '拍摄日期与城市',
+            onTap: () => unawaited(editPhotoSelection(context, theme, libraryStore, [entry.photo], tags: tags)),
+          ),
+      ],
     ),
-    for (final tags in [false, true])
-      LiquidPulloutMenuAction(
-        icon: Icons.edit_note_rounded,
-        label: tags ? '标签' : '拍摄日期与城市',
-        onTap: () => unawaited(editPhotoSelection(context, theme, libraryStore, [entry.photo], tags: tags)),
-      ),
     if (coupleSpaceStore != null)
       LiquidPulloutMenuAction(
         key: const Key('viewer_pin_note_tile'),

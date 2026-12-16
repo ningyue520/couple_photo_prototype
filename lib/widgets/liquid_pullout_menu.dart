@@ -453,6 +453,7 @@ class LiquidPulloutMenuAction {
     this.accentTint = false,
     this.trailingBadge,
     this.semanticLabel,
+    this.inlineActions = const [],
   });
 
   final Key? key;
@@ -472,6 +473,9 @@ class LiquidPulloutMenuAction {
 
   /// 可选无障碍朗读标签（默认回落 [label]）。
   final String? semanticLabel;
+
+  /// Compact actions displayed beside this row.
+  final List<LiquidPulloutMenuAction> inlineActions;
 }
 
 /// 液态吸附轻菜单几何排布快照（纯数据结构，便于跨端与窄屏回归单测确定性校验）。
@@ -1458,6 +1462,7 @@ class _LiquidPulloutMenuState extends State<LiquidPulloutMenu> {
                           compact: false,
                           dense: compactSpacing,
                           onPressed: () => _handleActionTap(action),
+                          onInlinePressed: _handleActionTap,
                         ),
                       if (primaryActions.isNotEmpty &&
                           secondaryActions.isNotEmpty) ...<Widget>[
@@ -1481,6 +1486,7 @@ class _LiquidPulloutMenuState extends State<LiquidPulloutMenu> {
                           compact: true,
                           dense: compactSpacing,
                           onPressed: () => _handleActionTap(action),
+                          onInlinePressed: _handleActionTap,
                         ),
                       if (bottomSplit.isNotEmpty) ...<Widget>[
                         if (widget.actions.isNotEmpty)
@@ -1923,10 +1929,12 @@ class _LiquidMenuActionRow extends StatelessWidget {
     required this.compact,
     this.dense = false,
     required this.onPressed,
+    required this.onInlinePressed,
   });
 
   final LiquidPulloutMenuAction action;
   final AdaptiveLiquidGlassStyle glass;
+  final void Function(LiquidPulloutMenuAction) onInlinePressed;
   final bool compact;
   final bool dense;
   final VoidCallback onPressed;
@@ -1951,7 +1959,7 @@ class _LiquidMenuActionRow extends StatelessWidget {
         ? (compact ? 13.2 : 13.6)
         : (compact ? 13.5 : 14.0);
 
-    return Semantics(
+    final Widget mainAction = Semantics(
       button: true,
       excludeSemantics: true,
       label: action.semanticLabel ?? action.label,
@@ -1972,17 +1980,20 @@ class _LiquidMenuActionRow extends StatelessWidget {
               ),
               child: Row(
                 children: <Widget>[
-                  Icon(
-                    action.icon,
-                    size: iconSize,
-                    color: iconColor,
-                  ),
-                  const SizedBox(width: 11.0),
+                  if (action.inlineActions.isEmpty) ...[
+                    Icon(
+                      action.icon,
+                      size: iconSize,
+                      color: iconColor,
+                    ),
+                    const SizedBox(width: 11.0),
+                  ],
                   Expanded(
                     child: Text(
                       action.label,
-                      maxLines: 1,
-                      overflow: TextOverflow.ellipsis,
+                      maxLines: action.inlineActions.isEmpty ? 1 : null,
+                      overflow: action.inlineActions.isEmpty
+                          ? TextOverflow.ellipsis : TextOverflow.visible,
                       style: ThemeTypography.bodyStyle(
                         color: textColor,
                         fontSize: fontSize,
@@ -2024,6 +2035,30 @@ class _LiquidMenuActionRow extends StatelessWidget {
           ),
         ),
       ),
+    );
+    if (action.inlineActions.isEmpty) return mainAction;
+    return Row(
+      children: [
+        Expanded(child: mainAction),
+        for (final inline in action.inlineActions)
+          Tooltip(
+            message: inline.semanticLabel ?? inline.label,
+            child: Semantics(
+              button: true,
+              label: inline.semanticLabel ?? inline.label,
+              child: InkWell(
+                key: inline.key,
+                onTap: () => onInlinePressed(inline),
+                borderRadius: BorderRadius.circular(13),
+                child: SizedBox(
+                  width: 44,
+                  height: 44,
+                  child: Icon(inline.icon, size: 18, color: glass.iconColor),
+                ),
+              ),
+            ),
+          ),
+      ],
     );
   }
 }

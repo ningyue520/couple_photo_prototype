@@ -1,3 +1,4 @@
+import 'package:flutter/rendering.dart' show RenderParagraph;
 import 'dart:io';
 import 'dart:math' as math;
 
@@ -715,6 +716,23 @@ void main() {
       expect(find.text('移动到其他相册'), findsOneWidget);
       expect(find.byKey(const Key('viewer_move_to_vault_tile')), findsOneWidget);
       expect(find.text('删除这张照片'), findsOneWidget);
+      expect(find.byKey(const Key('viewer_edit_date_city')).hitTestable(), findsOneWidget);
+      expect(find.byKey(const Key('viewer_edit_tags')).hitTestable(), findsOneWidget);
+
+      await tester.tap(find.byKey(const Key('viewer_edit_date_city')));
+      await _pumpFrames(tester, 400);
+      expect(find.text('拍摄日期与城市'), findsOneWidget);
+      Navigator.of(tester.element(find.text('拍摄日期与城市'))).pop();
+      await _pumpFrames(tester, 320);
+      await tester.tap(find.byTooltip('更多操作'));
+      await _pumpFrames(tester, 360);
+      await tester.tap(find.byKey(const Key('viewer_edit_tags')));
+      await _pumpFrames(tester, 400);
+      expect(find.text('标签'), findsOneWidget);
+      Navigator.of(tester.element(find.text('标签'))).pop();
+      await _pumpFrames(tester, 320);
+      await tester.tap(find.byTooltip('更多操作'));
+      await _pumpFrames(tester, 360);
 
       // 验证与既有回归测试一致的 Navigator.of(...).pop() 安全收起，不误关 PhotoViewerPage
       Navigator.of(tester.element(find.text('生成明信片分享'))).pop();
@@ -834,6 +852,13 @@ void main() {
               findsOneWidget,
               reason: '[${c.tag}] 液态吸附轻菜单必须展开',
             );
+            final editTitle = find.descendant(
+              of: find.text('编辑心情短句与地点'),
+              matching: find.byType(RichText),
+            );
+            expect(tester.renderObject<RenderParagraph>(editTitle).didExceedMaxLines, isFalse);
+            expect(find.byKey(const Key('viewer_edit_date_city')).hitTestable(), findsOneWidget);
+            expect(find.byKey(const Key('viewer_edit_tags')).hitTestable(), findsOneWidget);
             final Rect cardRect = tester.getRect(cardFinder);
             expect(
               cardRect.left,
