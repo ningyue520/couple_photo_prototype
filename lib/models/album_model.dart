@@ -509,7 +509,9 @@ class PhotoItem {
       createdAtMs: createdAtMs ?? this.createdAtMs,
       originalDate: replaceDate ? originalDate : originalDate ?? this.originalDate,
       originalCity: replaceCity ? originalCity : originalCity ?? this.originalCity,
-      capturedUtcOffsetMinutes: capturedUtcOffsetMinutes ?? this.capturedUtcOffsetMinutes,
+      capturedUtcOffsetMinutes: replaceDate
+          ? capturedUtcOffsetMinutes
+          : capturedUtcOffsetMinutes ?? this.capturedUtcOffsetMinutes,
       customTags: customTags == null ? this.customTags : normalizePhotoTags(customTags),
       fineTags: fineTags == null ? this.fineTags : List.unmodifiable(fineTags),
       takenAtMs: replaceDate ? takenAtMs : takenAtMs ?? this.takenAtMs,

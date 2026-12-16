@@ -807,6 +807,7 @@ extension CoupleSpaceStorePart07 on CoupleSpaceStore {
     required String photoId,
     required String albumId,
     String sha256 = '',
+    Map<String, String>? editFields,
     String caption = '',
     String location = '',
     String dateLabel = '',
@@ -866,6 +867,17 @@ extension CoupleSpaceStorePart07 on CoupleSpaceStore {
             .toList()
           ..sort();
 
+    // Bridge media retries can carry an older library snapshot. Only seed on
+    // first publication. Subsequent metadata edits have their own clocks.
+    final retry = editFields != null && existingPhoto != null &&
+        existingPhoto.layer == SpaceIsolationLayer.shared &&
+        existingPhoto.createdAtMs > 0;
+    final safeEdits = retry ? const <String, String>{} : <String, String>{
+      for (final entry in parseEditFields(editFields).entries)
+        if (SyncSecurityGuard.validateTextValue(entry.key, fieldPath: 'editKey').isAllowed &&
+            SyncSecurityGuard.validateTextValue(entry.value, fieldPath: 'editValue').isAllowed)
+          entry.key: entry.value,
+    };
     final now = _nowMsProvider();
     final op = _buildLocalOp(
       type: SyncOpType.photoUpsert,
@@ -874,10 +886,11 @@ extension CoupleSpaceStorePart07 on CoupleSpaceStore {
       payload: <String, Object?>{
         'albumId': albumId,
         'sha256': sha256,
-        'caption': caption,
-        'location': location,
-        'dateLabel': dateLabel,
-        if (cleanTimeLabel.isNotEmpty) 'timeLabel': cleanTimeLabel,
+        if (!retry) 'caption': caption,
+        if (safeEdits.isNotEmpty) 'editFields': safeEdits,
+        if (!retry) 'location': location,
+        if (!retry) 'dateLabel': dateLabel,
+        if (!retry && cleanTimeLabel.isNotEmpty) 'timeLabel': cleanTimeLabel,
         'weatherTag': weatherTag,
         'orderKey': resolvedOrderKey,
         'takenAtMs': takenAtMs ?? now,

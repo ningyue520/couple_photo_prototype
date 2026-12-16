@@ -3427,6 +3427,11 @@ class AlbumLibraryStore extends ChangeNotifier {
           return '画面 · $rawTag';
         }
       }
+      for (final tag in [...p.fineTags, ...p.customTags]) {
+        if (OfflinePinyinHelper.matches(tag, term)) {
+          return '标签 · $tag';
+        }
+      }
       for (final cat in VisionCategory.values) {
         if (p.matchesVisionCategory(cat) &&
             (OfflinePinyinHelper.matches(cat.label, term) ||
@@ -4192,28 +4197,32 @@ class AlbumLibraryStore extends ChangeNotifier {
     final current = photos[pi];
     final nextDate = dateLabel?.trim();
     final nextTime = timeLabel?.trim();
-    final dateChanged = nextDate != null && nextDate.isNotEmpty;
-    final timeChanged = nextTime != null && nextTime.isNotEmpty;
+    final nextLocation = location?.trim();
+    final nextCaption = caption?.trim();
+    final dateChanged = nextDate != null && nextDate.isNotEmpty && nextDate != current.dateLabel;
+    final timeChanged = nextTime != null && nextTime.isNotEmpty && nextTime != current.timeLabel;
+    final locationChanged = nextLocation != null && nextLocation != current.location;
+    final captionChanged = nextCaption != null && nextCaption != current.caption;
+    final captureChanged = dateChanged || timeChanged ||
+        (takenAtMs != null && takenAtMs != current.takenAtMs);
+    if (!captionChanged && !locationChanged && !captureChanged) return;
+
+    final prior = captureSnapshot(current);
     final resolvedDate = dateChanged ? nextDate : current.dateLabel;
     final resolvedTime = timeChanged ? nextTime : current.timeLabel;
-    final int? nextTakenAtMs = takenAtMs ??
-        ((dateChanged || timeChanged)
-            ? composeTakenAtMs(resolvedDate, resolvedTime)
-            : null);
-    final String? nextSource = takenTimeSource ??
-        ((dateChanged || timeChanged) ? 'manual' : null);
-    final prior = captureSnapshot(current);
     photos[pi] = current.copyWith(
-      originalDate: dateChanged || timeChanged || takenAtMs != null ? prior.originalDate ?? prior.date : null,
-      originalCity: location != null ? prior.originalCity ?? prior.city : null,
-      capturedUtcOffsetMinutes: prior.capturedUtcOffsetMinutes,
-      caption: caption?.trim(),
-      location: location?.trim(),
-      dateLabel: nextDate,
-      timeLabel: nextTime,
-      takenAtMs: nextTakenAtMs,
-      takenTimeSource: nextSource,
+      originalDate: captureChanged ? prior.originalDate ?? prior.date : null,
+      originalCity: locationChanged ? prior.originalCity ?? prior.city : null,
+      capturedUtcOffsetMinutes: captureChanged ? prior.capturedUtcOffsetMinutes : null,
+      caption: nextCaption,
+      location: nextLocation,
+      clearResolvedCity: locationChanged,
+      dateLabel: resolvedDate,
+      timeLabel: resolvedTime,
+      takenAtMs: captureChanged ? takenAtMs ?? composeTakenAtMs(resolvedDate, resolvedTime) : null,
+      takenTimeSource: captureChanged ? takenTimeSource ?? 'manual' : null,
     );
+    final delta = photoEditDelta(current, photos[pi]);
     _albums[ai] = album.copyWith(photos: photos);
     notifyListeners();
     _scheduleWrite();
@@ -4224,10 +4233,10 @@ class AlbumLibraryStore extends ChangeNotifier {
         photoIds: <String>[photoId],
         photos: <PhotoItem>[photos[pi]],
         payload: <String, Object?>{
-          'caption': ?caption?.trim(),
-          'edits': {photoId: photoEditDelta(current, photos[pi])},
-          'location': ?location?.trim(),
-          'dateLabel': ?nextDate,
+          if (captionChanged) 'caption': nextCaption,
+          if (delta.isNotEmpty) 'edits': {photoId: delta},
+          if (locationChanged) 'location': nextLocation,
+          if (dateChanged) 'dateLabel': nextDate,
           if (timeChanged) 'timeLabel': nextTime,
         },
       ),

@@ -1109,6 +1109,8 @@ extension CoupleSpaceStorePart08 on CoupleSpaceStore {
       case SyncOpType.photoUpsert:
         // 严禁按 resolveCanonicalPhotoId 折叠不同 photoId 别名，防止同 sha256 孤儿被吞；
         // 仅在相同原始 entityId 下配合语义级合并保留前一条非空元数据。
+        // A media retry must not advance the original capture/tag clocks.
+        if (op.payload.containsKey('editFields')) return null;
         return 'photo_upsert|$entityId';
       case SyncOpType.photoFieldUpdate:
         final field = (op.payload['field'] as String?)?.trim() ?? '';

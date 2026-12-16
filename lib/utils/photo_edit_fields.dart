@@ -45,20 +45,27 @@ PhotoItem applyCapture(PhotoItem p,PhotoMetadataOverride data) => p.copyWith(
 );
 
 // A date and its nullable provenance share one HLC. A different clock owns the city.
-Map<String,String> photoEditDelta(PhotoItem before, PhotoItem after) {
-  final a=captureSnapshot(before), b=captureSnapshot(after);
+Map<String,String> photoEditDelta(PhotoItem? before, PhotoItem after) {
+  final a = before == null ? null : captureSnapshot(before);
+  final b = captureSnapshot(after);
+  final priorTags = before?.customTags.toSet() ?? const <String>{};
   return {
-    if(a.date!=b.date || a.originalDate!=b.originalDate) 'captureDate':jsonEncode({
+    if (a == null
+        ? b.originalDate != null || after.capturedUtcOffsetMinutes != null
+        : a.date != b.date || a.originalDate != b.originalDate ||
+          a.capturedUtcOffsetMinutes != b.capturedUtcOffsetMinutes) 'captureDate':jsonEncode({
       ...dateFields(b.date),'dateOverridden':b.originalDate!=null,
       if(b.originalDate!=null)'originalDate':dateFields(b.originalDate!),
       'capturedUtcOffsetMinutes':b.capturedUtcOffsetMinutes,
     }),
-    if(a.city!=b.city || a.originalCity!=b.originalCity) 'captureCity':jsonEncode({
+    if (a == null
+        ? b.originalCity != null || after.resolvedCity != null || after.resolvedProvince != null
+        : a.city != b.city || a.originalCity != b.originalCity) 'captureCity':jsonEncode({
       ...cityFields(b.city),'cityOverridden':b.originalCity!=null,
       if(b.originalCity!=null)'originalCity':cityFields(b.originalCity!),
     }),
-    for(final tag in before.customTags.toSet().difference(after.customTags.toSet())) 'customTag:$tag':'0',
-    for(final tag in after.customTags.toSet().difference(before.customTags.toSet())) 'customTag:$tag':'1',
+    for(final tag in priorTags.difference(after.customTags.toSet())) 'customTag:$tag':'0',
+    for(final tag in after.customTags.toSet().difference(priorTags)) 'customTag:$tag':'1',
   };
 }
 

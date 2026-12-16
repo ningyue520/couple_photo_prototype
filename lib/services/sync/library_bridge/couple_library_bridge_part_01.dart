@@ -648,6 +648,7 @@ extension CoupleLibraryBridgePart01 on CoupleLibraryBridge {
           if (!_isCurrentSpace(spaceId) || layerForAlbum(item.album.albumId) != item.layer) return;
           await coupleSpaceStore.addPhoto(
             photoId: effectivePhoto.id,
+            editFields: photoEditDelta(null, effectivePhoto),
             albumId: item.album.albumId,
             motion: motion,
             sha256: resolvedSha.isNotEmpty
@@ -924,6 +925,7 @@ extension CoupleLibraryBridgePart01 on CoupleLibraryBridge {
       if (!_isCurrentSpace(spaceId) || layerForAlbum(albumId) != currentLayer) return;
       await coupleSpaceStore.addPhoto(
         photoId: currentPhoto.id,
+        editFields: photoEditDelta(null, currentPhoto),
         albumId: albumId,
         motion: motion,
         sha256: resolvedSha,

@@ -585,11 +585,11 @@ extension CoupleSyncMergeEnginePart02 on CoupleSyncMergeEngine {
             if (rClock != null && isClockRevoked(rClock)) continue;
             final val = _readPhotoField(incoming, field);
             if (field == 'timeLabel' && val.isEmpty) continue;
-            if (val.isNotEmpty) {
-              created = _writePhotoField(created, field, val);
-            }
             if (rClock != null) {
               localFields[field] = rClock;
+            }
+            if (val.isNotEmpty) {
+              created = _writePhotoField(created, field, val, localFields);
             }
           }
           _photos[canonicalId] = created;
@@ -655,11 +655,11 @@ extension CoupleSyncMergeEnginePart02 on CoupleSyncMergeEngine {
             if (rClock != null) {
               if (lClock == null || rClock > lClock) {
                 localFields[field] = rClock;
-                merged = _writePhotoField(merged, field, rVal);
+                merged = _writePhotoField(merged, field, rVal, localFields);
                 fieldClockAdvanced = true;
               }
             } else if (lClock == null && lVal.isEmpty && rVal.isNotEmpty) {
-              merged = _writePhotoField(merged, field, rVal);
+              merged = _writePhotoField(merged, field, rVal, localFields);
             }
           }
 

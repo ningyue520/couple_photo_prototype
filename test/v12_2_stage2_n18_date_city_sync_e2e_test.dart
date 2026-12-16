@@ -1,4 +1,5 @@
 import 'dart:convert';
+import 'package:couple_photo_prototype/utils/photo_edit_fields.dart';
 import 'package:couple_photo_prototype/data/offline_geo_catalog.dart';
 import 'package:couple_photo_prototype/utils/photo_metadata_override_helper.dart';
 
@@ -275,7 +276,7 @@ void main(){
    final before=a.transport.uploads+b.transport.uploads;
    pair.clock.advance(100);
    await a.library.batchUpdatePhotoDateAndCity([p],edit);
-   b.library.updatePhotoMeta(albumId:album.albumId,photoId:p.id,caption:'parallel');
+   b.library.updatePhotoMeta(albumId:album.albumId,photoId:p.id,caption:'parallel',location:p.location,dateLabel:p.dateLabel,timeLabel:p.timeLabel);
    await syncNodes(a,b);
    expect(photo(b).takenAtMs,greaterThan(p.takenAtMs!));
    expect(photo(b).takenAtMs,photo(a).takenAtMs);
@@ -301,5 +302,51 @@ void main(){
      expect(photo(n).hasCityOverride||photo(n).hasDateOverride,false);
    }
    expect(a.transport.uploads+b.transport.uploads,before);
+ });
+ test('replacing capture date can clear an obsolete time zone',(){
+   final p=makePhoto('zone').copyWith(capturedUtcOffsetMinutes:480);
+   final materialized=applyEditFields(p,{'captureDate':jsonEncode({
+     'dateLabel':'2026.12.16','timeLabel':'00:00','dateOverridden':false,
+     'capturedUtcOffsetMinutes':null,
+   })});
+   expect(materialized.capturedUtcOffsetMinutes,isNull);
+ });
+ test('first share preserves prior edits when the partner adds another tag',()async{
+   final pair=await createPairedBridgeNodes();
+   final a=pair.alice,b=pair.bob;
+   addTearDown(a.dispose);addTearDown(b.dispose);
+   final before=makePhoto('pre-edited',sha256:'c'*64);
+   final p=before.copyWith(
+     originalCity:(location:before.location,resolvedCity:null,resolvedProvince:null),
+     location:'杭州',resolvedCity:'杭州',resolvedProvince:'浙江',
+     originalDate:(dateLabel:before.dateLabel,timeLabel:before.timeLabel,takenAtMs:before.takenAtMs,takenTimeSource:before.takenTimeSource),
+     dateLabel:'2030.01.05',takenAtMs:1893801600000,
+     capturedUtcOffsetMinutes:480,customTags:['prior']);
+   final album=a.library.createAlbum(title:'shared',initialPhotos:[p]);
+   await syncNodes(a,b);
+   PhotoItem photo(DeviceNode n)=>n.library.albumById(album.albumId)!.photos.single;
+   for(final n in [a,b]){
+     expect(n.space.mergeEngine.photos[p.id]!.editFields['customTag:prior'],'1');
+     expect(photo(n).resolvedProvince,p.resolvedProvince);
+     expect(photo(n).originalCity,p.originalCity);
+     expect(photo(n).originalDate,p.originalDate);
+     expect(photo(n).capturedUtcOffsetMinutes,480);
+   }
+   pair.clock.advance(100);
+   b.library.batchUpdatePhotoCustomTags([photo(b)],add:['new']);
+   await syncNodes(b,a);
+   for(final n in [a,b]){
+     expect(photo(n).customTags,unorderedEquals(['prior','new']));
+   }
+   pair.clock.advance(100);
+   b.library.batchUpdatePhotoCustomTags([photo(b)],add:[],remove:['prior']);
+   await syncNodes(b,a);
+   pair.clock.advance(100);
+   await a.space.addPhoto(photoId:p.id,albumId:album.albumId,
+     sha256:p.sha256!,editFields:photoEditDelta(null,p));
+   await syncNodes(a,b);
+   for(final n in [a,b]){
+     expect(n.space.mergeEngine.photos[p.id]!.editFields['customTag:prior'],'0');
+   }
  });
 }

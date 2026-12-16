@@ -567,6 +567,7 @@ extension CoupleSpaceStorePart09 on CoupleSpaceStore {
             'albumId': photo.albumId,
             'sha256': photo.sha256,
             'caption': photo.caption,
+            if (photo.editFields.isNotEmpty) 'editFields': photo.editFields,
             'location': photo.location,
             'dateLabel': photo.dateLabel,
             if (photo.timeLabel.isNotEmpty) 'timeLabel': photo.timeLabel,

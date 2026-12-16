@@ -595,6 +595,7 @@ extension CoupleLibraryBridgePart04 on CoupleLibraryBridge {
             if (!_isCurrentSpace(spaceId) || layerForAlbum(albumId) != SpaceIsolationLayer.shared) return false;
             await coupleSpaceStore.addPhoto(
               photoId: photo.id,
+              editFields: photoEditDelta(null, photo),
               albumId: albumId,
               motion: motion,
               sha256: effectiveSha,

@@ -895,6 +895,16 @@ extension CoupleSyncMergeEnginePart04 on CoupleSyncMergeEngine {
       }
     }
 
+    for (final entry in parseEditFields(op.payload['editFields']).entries) {
+      _applyPhotoLwwField(
+        canonicalId: canonicalId,
+        fieldName: entry.key,
+        newValue: entry.value,
+        hlc: op.hlc,
+        actorMemberId: op.authorMemberId,
+      );
+    }
+
     // 重算已暂存的双心 / 隐藏 / 回收站状态（应对操作早于 photoUpsert 乱序到达的场景）。
     _recomputePhotoDerivedFlags(canonicalId);
 

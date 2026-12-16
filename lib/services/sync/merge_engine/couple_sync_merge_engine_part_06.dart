@@ -66,7 +66,7 @@ extension CoupleSyncMergeEnginePart06 on CoupleSyncMergeEngine {
     }
 
     fieldMap[fieldName] = hlc;
-    _photos[canonicalId] = _writePhotoField(record, fieldName, newValue);
+    _photos[canonicalId] = _writePhotoField(record, fieldName, newValue, fieldMap);
     return true;
   }
 
@@ -258,6 +258,7 @@ extension CoupleSyncMergeEnginePart06 on CoupleSyncMergeEngine {
                 merged,
                 entry.key,
                 _readPhotoField(oldPhoto, entry.key),
+                newFieldClocks,
               );
             }
           }
@@ -449,18 +450,41 @@ extension CoupleSyncMergeEnginePart06 on CoupleSyncMergeEngine {
     SyncPhotoRecord record,
     String fieldName,
     String value,
+    Map<String, HlcTimestamp> clocks,
   ) {
     if (validEditField(fieldName, value)) {
       final data = decodeCapture(fieldName, value);
+      if (data != null) {
+        final groupedClock = clocks[fieldName];
+        bool scalarWins(String scalar) {
+          final clock = clocks[scalar];
+          return clock != null && (groupedClock == null || clock > groupedClock);
+        }
+        if (fieldName == 'captureCity' && scalarWins('location') &&
+            data['location'] != record.location) {
+          data['location'] = record.location;
+          data['resolvedCity'] = null;
+          data['resolvedProvince'] = null;
+        }
+        final newerDate = scalarWins('dateLabel') && data['dateLabel'] != record.dateLabel;
+        final newerTime = scalarWins('timeLabel') && data['timeLabel'] != record.timeLabel;
+        if (fieldName == 'captureDate' && (newerDate || newerTime)) {
+          if (newerDate) data['dateLabel'] = record.dateLabel;
+          if (newerTime) data['timeLabel'] = record.timeLabel;
+          data['takenAtMs'] = null;
+          data['takenTimeSource'] = null;
+          data['capturedUtcOffsetMinutes'] = null;
+        }
+      }
       return record.copyWith(
-        editFields: Map.unmodifiable({...record.editFields, fieldName: value}),
+        editFields: Map.unmodifiable({...record.editFields, fieldName: data == null ? value : jsonEncode(data)}),
         dateLabel: data?['dateLabel'] as String?,
         timeLabel: data?['timeLabel'] as String?,
         takenAtMs: fieldName == 'captureDate' ? (data?['takenAtMs'] as int? ?? 0) : null,
         location: data?['location'] as String?,
       );
     }
-    return switch (fieldName) {
+    final updated = switch (fieldName) {
       'albumId' => record.copyWith(albumId: value),
       'caption' => record.copyWith(caption: value),
       'location' => record.copyWith(location: value),
@@ -470,6 +494,16 @@ extension CoupleSyncMergeEnginePart06 on CoupleSyncMergeEngine {
       'orderKey' => record.copyWith(orderKey: value),
       _ => record,
     };
+    final group = switch (fieldName) {
+      'location' => 'captureCity',
+      'dateLabel' || 'timeLabel' => 'captureDate',
+      _ => null,
+    };
+    final groupedValue = group == null ? null : updated.editFields[group];
+    if (groupedValue != null) {
+      return _writePhotoField(updated, group!, groupedValue, clocks);
+    }
+    return updated;
   }
 
   void _storePhotoBlobMeta({
