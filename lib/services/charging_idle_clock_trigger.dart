@@ -41,7 +41,9 @@ class ChargingIdleClockTrigger {
     }
     _subscription ??= _chargingEvents.listen(
       (value) {
-        _charging = value == true;
+        final charging = value == true;
+        if (_charging == charging) return;
+        _charging = charging;
         reset();
         update();
       },

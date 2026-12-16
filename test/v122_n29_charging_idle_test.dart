@@ -18,7 +18,9 @@ void main() {
         onEnter: () => entries++,
       )..start();
       events.add(true);
-      await tester.pump(const Duration(seconds: 179));
+      await tester.pump(const Duration(seconds: 100));
+      events.add(true);
+      await tester.pump(const Duration(seconds: 79));
       expect(entries, 0);
       await tester.pump(const Duration(seconds: 1));
       expect(entries, 1);
