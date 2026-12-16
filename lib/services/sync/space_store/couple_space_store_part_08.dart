@@ -413,6 +413,13 @@ extension CoupleSpaceStorePart08 on CoupleSpaceStore {
     if (res.didMutateState) {
       rateBucket.add(now);
       if (effectiveLayer == SpaceIsolationLayer.shared) {
+        final state = _coViewState;
+        if (state != null && state.activePhotoId == canonical) {
+          unawaited(sendBackCue(CoViewBackCue.pin(canonical, noteId: noteId,
+            x: normalizedX.isFinite ? normalizedX.clamp(0.0, 1.0) : 0.5,
+            y: normalizedY.isFinite ? normalizedY.clamp(0.0, 1.0) : 0.5,
+            text: sanitizedText, colorTag: cleanColor)));
+        }
         _recordActivity(
           kind: CoupleActivityKind.pinNoteAdded,
           actorMemberId: _myMemberId,
@@ -639,10 +646,18 @@ extension CoupleSpaceStorePart08 on CoupleSpaceStore {
   Future<bool> sendBackCue(CoViewBackCue cue) async {
     final state=_coViewState;
     final transport=_transport;
-    if (_disposed || state==null || !state.isFollowing || state.leaderDeviceId!=_myDeviceId ||
+    if (_disposed || state==null || !state.isFollowing ||
+        (!cue.isReaction && state.leaderDeviceId!=_myDeviceId) ||
         state.activePhotoId!=cue.photoId || transport is! LanRealtimeTransport ||
         !_canSendRealtimeCoViewSignal(transport) ||
         !_isPhotoSafeForCoViewBroadcast(photoId:cue.photoId,albumId:state.activeAlbumId)) { return false; }
+    final validated = CoViewBackCue.decode(cue.encode(), activePhotoId: cue.photoId,
+        signalId: 'local', ageMs: 0);
+    if (validated == null || (cue.isReaction && cue.noteId.isNotEmpty &&
+        (!SyncSecurityGuard.validateTextValue(cue.text, fieldPath:'pinNote.text').isAllowed ||
+         !SyncSecurityGuard.validateTextValue(cue.noteId, fieldPath:'pinNote.noteId').isAllowed))) {
+      return false;
+    }
     try {
       return await transport.sendCoViewSignal(state.copyWith(
         updatedAtMs:_nowMsProvider(), signalSenderDeviceId:_myDeviceId, backCue:cue));

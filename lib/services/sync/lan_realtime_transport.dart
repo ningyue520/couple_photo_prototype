@@ -5907,12 +5907,14 @@ class LanRealtimeTransport
         return;
       }
       if (decoded.containsKey('flip_state') || decoded.containsKey('flip_face') ||
-          decoded.containsKey('voice_cue')) {
+          decoded.containsKey('voice_cue') || decoded.containsKey('pin_cue') ||
+          decoded.containsKey('heart_burst')) {
         final offset = _coViewClockOffsetBySender[authSenderDev] ?? 0;
         final cue = CoViewBackCue.decode(decoded, activePhotoId: state.activePhotoId,
           signalId: effectiveEnvelope.envelopeId, ageMs: _nowMsProvider() - effectiveEnvelope.sentAtMs - offset);
-        if (cue == null || !state.isFollowing || authSenderDev != state.leaderDeviceId ||
-            authSenderMem != state.leaderMemberId || authSenderDev.isEmpty || authSenderMem.isEmpty ||
+        if (cue == null || !state.isFollowing ||
+            (!cue.isReaction && (authSenderDev != state.leaderDeviceId ||
+            authSenderMem != state.leaderMemberId)) || authSenderDev.isEmpty || authSenderMem.isEmpty ||
             (state.updatedAtMs - effectiveEnvelope.sentAtMs).abs() > CoViewBackCue.ttlMs) { return; }
         state = state.copyWith(backCue: cue);
       }

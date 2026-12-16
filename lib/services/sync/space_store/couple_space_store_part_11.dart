@@ -65,12 +65,17 @@ extension CoupleSpaceStorePart11 on CoupleSpaceStore {
 
     final current = _coViewState;
     if (incoming.backCue != null) {
+      final cue = incoming.backCue!;
       if (current == null || !current.isFollowing || !incoming.isFollowing ||
           authDeviceId.isEmpty || rawAuthMember != partner.memberId ||
-          current.leaderDeviceId != authDeviceId || incoming.leaderDeviceId != authDeviceId ||
+          (!cue.isReaction && (current.leaderDeviceId != authDeviceId || incoming.leaderDeviceId != authDeviceId)) ||
+          incoming.leaderDeviceId != current.leaderDeviceId || incoming.leaderMemberId != current.leaderMemberId ||
           incoming.sessionId != current.sessionId || incoming.activePhotoId != current.activePhotoId ||
           incoming.activeAlbumId != current.activeAlbumId || incoming.backCue!.photoId != current.activePhotoId ||
-          incoming.backCue!.signalId.isEmpty) { return; }
+          incoming.backCue!.signalId.isEmpty ||
+          (cue.isReaction && (!_isPhotoSafeForCoViewBroadcast(photoId: cue.photoId, albumId: current.activeAlbumId) ||
+          (cue.noteId.isNotEmpty && (!SyncSecurityGuard.validateTextValue(cue.text, fieldPath: 'pinNote.text').isAllowed ||
+              !SyncSecurityGuard.validateTextValue(cue.noteId, fieldPath: 'pinNote.noteId').isAllowed))))) { return; }
       _coViewState = current.copyWith(backCue:incoming.backCue, signalSenderDeviceId:authDeviceId);
       _notifyStoreChanged();
       return;
