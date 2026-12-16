@@ -394,6 +394,7 @@ interface SharedPreferences {
     interface Editor {
         fun putString(key: String, value: String?): Editor
         fun putBoolean(key: String, value: Boolean): Editor
+        fun commit(): Boolean
         fun apply()
     }
 }
@@ -405,17 +406,19 @@ class MemoryPrefs : SharedPreferences {
     override fun edit(): SharedPreferences.Editor = object : SharedPreferences.Editor {
         override fun putString(key: String, value: String?): SharedPreferences.Editor { map[key] = value; return this }
         override fun putBoolean(key: String, value: Boolean): SharedPreferences.Editor { map[key] = value; return this }
+        override fun commit(): Boolean = true
         override fun apply() {}
     }
 }
 
 open class Context {
-    companion object { const val MODE_PRIVATE = 0 }
+    companion object { const val MODE_PRIVATE = 0; const val NOTIFICATION_SERVICE = "notification" }
     open val applicationContext: Context get() = this
     open val filesDir: File = File(".")
     open val cacheDir: File = File(".")
     open val contentResolver: ContentResolver = ContentResolver()
     private val prefs = MemoryPrefs()
+    @Suppress("UNUSED_PARAMETER") fun getSystemService(name: String): Any? = null
     @Suppress("UNUSED_PARAMETER")
     fun getSharedPreferences(name: String, mode: Int): SharedPreferences = prefs
 }
@@ -439,6 +442,10 @@ class Intent(val action: String = "") {
     @Suppress("UNUSED_PARAMETER") fun addCategory(category: String): Intent = this
     @Suppress("UNUSED_PARAMETER") fun putExtra(name: String, value: String): Intent = this
 }
+'@
+        'StubNotification.kt' = @'
+package android.app
+class NotificationManager { fun cancelAll() {} }
 '@
         'StubAssetFd.kt' = @'
 package android.content.res
@@ -668,6 +675,7 @@ class BiometricPrompt(
         }
     }
     @Suppress("UNUSED_PARAMETER") fun authenticate(info: PromptInfo, crypto: CryptoObject) {}
+    @Suppress("UNUSED_PARAMETER") fun authenticate(info: PromptInfo) {}
     fun cancelAuthentication() {}
 }
 '@

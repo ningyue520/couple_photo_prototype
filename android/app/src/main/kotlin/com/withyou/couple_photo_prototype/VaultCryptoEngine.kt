@@ -900,6 +900,7 @@ internal object VaultCryptoEngine {
         signer: VaultIntegritySigner,
         nowMs: Long,
         allowCrossDeviceMigration: Boolean = false,
+        allowDecoy: Boolean = true,
         onHeaderUpdated: (VaultHeaderData) -> Unit,
     ): VaultPinUnlockResult {
         val effectiveHeader = header
@@ -954,7 +955,7 @@ internal object VaultCryptoEngine {
             return VaultPinUnlockResult(VaultMode.PRIMARY, primaryDek, cleared)
         }
 
-        val decoyBlob = effectiveHeader.decoy
+        val decoyBlob = if (allowDecoy) effectiveHeader.decoy else null
         if (decoyBlob != null) {
             val decoyDek = unwrapDekWithPin(decoyBlob, pin, "decoy", effectiveHeader.iterations)
             if (decoyDek != null) {

@@ -255,9 +255,11 @@ class RitualReminderWorker(
 
             try {
                 val notificationId = 42_000 + (due.dedupKey.hashCode() and 0x7FFF)
-                manager.notify(notificationId, notification)
-                sentKeys.add(due.dedupKey)
-                updated = true
+                VaultSecurityController.runIfGuestUnlocked(context) {
+                    manager.notify(notificationId, notification)
+                    sentKeys.add(due.dedupKey)
+                    updated = true
+                }
             } catch (_: SecurityException) {
             }
         }

@@ -439,6 +439,7 @@ interface SharedPreferences {
     interface Editor {
         fun putBoolean(key: String, value: Boolean): Editor
         fun putString(key: String, value: String?): Editor
+        fun commit(): Boolean
         fun apply()
     }
     fun getBoolean(key: String, defValue: Boolean): Boolean
@@ -470,24 +471,35 @@ open class Context {
     companion object {
         const val MODE_PRIVATE = 0
         const val ACTIVITY_SERVICE = "activity"
+        const val NOTIFICATION_SERVICE = "notification"
     }
     open val applicationContext: Context get() = this
     open val filesDir: File = File(".")
     open val cacheDir: File = File(".")
+    private val preferenceSets = HashMap<String, SharedPreferences>()
+    var failNextCommit = false
     @Suppress("UNUSED_PARAMETER")
     open fun getSystemService(name: String): Any? = null
     @Suppress("UNUSED_PARAMETER")
-    open fun getSharedPreferences(name: String, mode: Int): SharedPreferences = object : SharedPreferences {
+    open fun getSharedPreferences(name: String, mode: Int): SharedPreferences = preferenceSets.getOrPut(name) { object : SharedPreferences {
         private val map = HashMap<String, Any?>()
         override fun getBoolean(key: String, defValue: Boolean) = (map[key] as? Boolean) ?: defValue
         override fun getString(key: String, defValue: String?) = (map[key] as? String) ?: defValue
         override fun edit() = object : SharedPreferences.Editor {
             override fun putBoolean(key: String, value: Boolean): SharedPreferences.Editor { map[key] = value; return this }
             override fun putString(key: String, value: String?): SharedPreferences.Editor { map[key] = value; return this }
+            override fun commit(): Boolean {
+                if (failNextCommit) { failNextCommit = false; return false }
+                return true
+            }
             override fun apply() {}
         }
-    }
+    } }
 }
+'@
+        'StubNotification.kt' = @'
+package android.app
+class NotificationManager { fun cancelAll() {} }
 '@
         'StubAssetFd.kt' = @'
 package android.content.res
@@ -805,6 +817,8 @@ class BiometricPrompt(
     }
     @Suppress("UNUSED_PARAMETER")
     fun authenticate(info: PromptInfo, crypto: CryptoObject) {}
+    @Suppress("UNUSED_PARAMETER")
+    fun authenticate(info: PromptInfo) {}
     fun cancelAuthentication() {}
 }
 '@
@@ -1236,6 +1250,19 @@ object V70VaultAndTxTest {
             }
             assertTrue("Primary PIN unlocks PRIMARY with initial DEK", primaryUnlock.mode == VaultMode.PRIMARY && primaryUnlock.dek.contentEquals(initialPrimaryDek))
             assertTrue("Decoy PIN unlocks DECOY with distinct DEK", decoyUnlock.mode == VaultMode.DECOY && !decoyUnlock.dek.contentEquals(primaryUnlock.dek))
+            try {
+                VaultCryptoEngine.verifyPinAndUnlock(currentHeader, "246801", signer, fakeNowMs, allowDecoy = false) {
+                    currentHeader = it
+                }
+                throw AssertionError("Guest owner verification accepted a decoy PIN")
+            } catch (error: VaultException) {
+                assertTrue("Guest verification rejects decoy as an incorrect PIN", error.errorCode == VaultCryptoEngine.ERR_WRONG_PIN)
+                assertTrue("Guest decoy attempt increments the existing failure counter", currentHeader.failedAttempts == 1)
+            }
+            VaultCryptoEngine.verifyPinAndUnlock(currentHeader, "135790", signer, fakeNowMs, allowDecoy = false) {
+                currentHeader = it
+            }.dek.fill(0)
+            assertTrue("Guest owner verification resets the failure counter", currentHeader.failedAttempts == 0)
 
             val primaryStateJson = """{"schemaVersion":1,"items":[{"id":"secret-1","caption":"只有我们知道"}]}"""
             val encryptedPrimaryState = VaultCryptoEngine.encryptVaultState(primaryStateJson, primaryUnlock.dek, VaultMode.PRIMARY)
@@ -3362,7 +3389,7 @@ object V70VaultAndTxTest {
                 }
             }
             controller.register(dummyMessenger, dummyTextures)
-            val handler = io.flutter.plugin.common.MethodChannel.lastHandler
+            var handler = io.flutter.plugin.common.MethodChannel.lastHandler
                 ?: throw AssertionError("VaultSecurityController did not register method handler")
 
             fun invokeVault(method: String, args: Map<String, Any?> = emptyMap()): Map<*, *> {
@@ -3391,17 +3418,34 @@ object V70VaultAndTxTest {
                 return okValue as Map<*, *>
             }
 
+            fun invokeGuest(method: String, args: Map<String, Any?> = emptyMap()): Any? {
+                val latch = java.util.concurrent.CountDownLatch(1)
+                var value: Any? = null
+                handler(io.flutter.plugin.common.MethodCall(method, args),
+                    object : io.flutter.plugin.common.MethodChannel.Result {
+                        override fun success(result: Any?) { value = result; latch.countDown() }
+                        override fun error(errorCode: String, errorMessage: String?, errorDetails: Any?) {
+                            value = errorCode
+                            latch.countDown()
+                        }
+                        override fun notImplemented() { latch.countDown() }
+                    })
+                assertTrue("Guest call completes", latch.await(10, java.util.concurrent.TimeUnit.SECONDS))
+                return value
+            }
+
             try {
                 // 1) 初始默认关闭全局开关且未解锁：无 FLAG_SECURE
                 val initStatus = invokeVault("getVaultStatus")
                 assertTrue("FlagSecure-1: Default screenSecureEnabled pref is false", initStatus["screenSecureEnabled"] == false)
+                assertTrue("Guest lock requires owner authentication", invokeGuest("guestBegin") == false)
                 assertTrue(
                     "FlagSecure-1: Locked vault with pref=false has no FLAG_SECURE",
                     !testActivity.window.hasFlag(android.view.WindowManager.LayoutParams.FLAG_SECURE),
                 )
 
                 // 2) setupVault 设密并自动进入解锁态：立即启用 FLAG_SECURE，但 screenSecureEnabled 偏好保持 false
-                val setupStatus = invokeVault("setupVault", mapOf("primaryPin" to "246810", "enableBiometric" to false))
+                val setupStatus = invokeVault("setupVault", mapOf("primaryPin" to "246810", "decoyPin" to "135791", "enableBiometric" to false))
                 assertTrue("FlagSecure-2: setupVault unlocks vault", setupStatus["unlocked"] == true && controller.isVaultUnlocked())
                 assertTrue(
                     "FlagSecure-2: setupVault auto-enables window FLAG_SECURE even when global pref=false",
@@ -3448,6 +3492,34 @@ object V70VaultAndTxTest {
                     "FlagSecure-6: lockVault restores window FLAG_SECURE to user pref (false)",
                     !testActivity.window.hasFlag(android.view.WindowManager.LayoutParams.FLAG_SECURE),
                 )
+
+                invokeVault("unlockWithPin", mapOf("pin" to "135791"))
+                assertTrue("Decoy mode hides primary verification", (invokeGuest("guestStatus") as Map<*, *>)["primary"] == false)
+                assertTrue("Guest mode cannot start inside decoy vault", invokeGuest("guestBegin") == false)
+                invokeVault("lockVault")
+                testActivity.failNextCommit = true
+                assertTrue("Failed initial guest write reports failure", invokeGuest("guestBegin") == false)
+                assertTrue("Failed initial guest write rolls back", (invokeGuest("guestStatus") as Map<*, *>)["locked"] == false)
+                assertTrue("Guest lock can start with owner PIN configured", invokeGuest("guestBegin") == true)
+                assertTrue("Guest marker is active", (invokeGuest("guestStatus") as Map<*, *>)["locked"] == true)
+                var delivered = false
+                VaultSecurityController.runIfGuestUnlocked(testActivity) { delivered = true }
+                assertTrue("Guest lock suppresses notifications", !delivered)
+                val restarted = VaultSecurityController(testActivity, StorageMaintenanceGate())
+                restarted.register(dummyMessenger, dummyTextures)
+                handler = io.flutter.plugin.common.MethodChannel.lastHandler!!
+                assertTrue("Guest marker survives controller restart", (invokeGuest("guestStatus") as Map<*, *>)["locked"] == true)
+                restarted.dispose()
+                controller.register(dummyMessenger, dummyTextures)
+                handler = io.flutter.plugin.common.MethodChannel.lastHandler!!
+                assertTrue("Incorrect PIN fails guest exit", invokeGuest("guestExit", mapOf("pin" to "000000")) == "wrong_pin")
+                assertTrue("Decoy PIN fails guest exit", invokeGuest("guestExit", mapOf("pin" to "135791")) == "wrong_pin")
+                assertTrue("Wrong PIN keeps guest lock", (invokeGuest("guestStatus") as Map<*, *>)["locked"] == true)
+                assertTrue("Primary PIN ends guest lock", invokeGuest("guestExit", mapOf("pin" to "246810")) == true)
+                assertTrue("Guest verification does not unlock vault", !controller.isVaultUnlocked())
+                assertTrue("Guest marker is cleared", (invokeGuest("guestStatus") as Map<*, *>)["locked"] == false)
+                VaultSecurityController.runIfGuestUnlocked(testActivity) { delivered = true }
+                assertTrue("Notifications resume after owner verification", delivered)
 
                 // 7) 全局偏好设为 true -> 即使主动锁定或退后台回前台，窗口始终保持 FLAG_SECURE
                 val enabledPref = invokeVault("setScreenSecure", mapOf("enabled" to true))

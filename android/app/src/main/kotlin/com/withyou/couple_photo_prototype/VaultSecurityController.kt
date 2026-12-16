@@ -1,5 +1,6 @@
 package com.withyou.couple_photo_prototype
 
+import android.app.NotificationManager
 import android.content.Context
 import android.graphics.Bitmap
 import android.graphics.BitmapFactory
@@ -390,6 +391,22 @@ class VaultSecurityController(
         private const val PREF_MIGRATION_PENDING = "vault_migration_pending"
         private const val PREF_LOCKOUT_MONO_DEADLINE_MS = "vault_lockout_mono_deadline_ms"
         private const val PREF_LOCKOUT_BOOT_COUNT = "vault_lockout_boot_count"
+        private const val PREF_GUEST_LOCKED = "guest_showcase_locked"
+        private val guestLock = Any()
+        @Volatile private var guestPersistenceFailure = false
+
+        internal fun runIfGuestUnlocked(context: Context, action: () -> Unit) {
+            synchronized(guestLock) {
+                val locked = try {
+                    guestPersistenceFailure || context.applicationContext
+                        .getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+                        .getBoolean(PREF_GUEST_LOCKED, false)
+                } catch (_: Exception) {
+                    true
+                }
+                if (!locked) action()
+            }
+        }
 
         private const val HEADER_FILE_NAME = "vault_header.json"
         private const val VAULT_MEDIA_DIR = "vault_media"
@@ -603,6 +620,52 @@ class VaultSecurityController(
             return
         }
         when (call.method) {
+            "guestStatus" -> submitVaultTask(result, "guest_status") {
+                val decoyActive = synchronized(sessionLock) { activeMode == VaultMode.DECOY }
+                mapOf(
+                    "locked" to guestIsLocked(),
+                    "biometric" to isBiometricAvailable(),
+                    "primary" to synchronized(headerLock) {
+                        !decoyActive &&
+                            (try { readHeaderOrNull() != null } catch (_: Exception) { false })
+                    },
+                )
+            }
+            "guestBegin" -> submitVaultTask(result, "guest_begin") {
+                synchronized(guestLock) {
+                    val decoyActive = synchronized(sessionLock) { activeMode == VaultMode.DECOY }
+                    val hasPrimary = synchronized(headerLock) {
+                        try { readHeaderOrNull() != null } catch (_: Exception) { false }
+                    }
+                    if (decoyActive || (!hasPrimary && !isBiometricAvailable())) false
+                    else if (guestIsLocked()) true
+                    else {
+                        val committed = prefs.edit().putBoolean(PREF_GUEST_LOCKED, true).commit()
+                        if (!committed) {
+                            // A failed commit may still update the in-memory preferences.
+                            guestPersistenceFailure = !prefs.edit()
+                                .putBoolean(PREF_GUEST_LOCKED, false).commit()
+                        }
+                        if (committed) {
+                            clearInMemoryKeyAndLock()
+                            try { onVaultLockedListener?.invoke() } catch (_: Exception) {}
+                            scheduleAsyncPurgeVaultVoiceTemp()
+                            try {
+                                (appContext.getSystemService(Context.NOTIFICATION_SERVICE) as? NotificationManager)?.cancelAll()
+                            } catch (_: Exception) {}
+                        }
+                        committed
+                    }
+                }
+            }
+            "guestExit" -> {
+                val pin = call.argument<String>("pin")
+                if (pin != null) {
+                    submitVaultTask(result, "guest_exit_pin") { guestExitWithPin(pin) }
+                } else {
+                    guestExitWithBiometric(result)
+                }
+            }
             "getVaultStatus" -> submitVaultTask(result, "status") {
                 buildStatusMap()
             }
@@ -1016,6 +1079,133 @@ class VaultSecurityController(
                 replySuccessOnce(replied, result, buildStatusMap())
             } catch (error: Throwable) {
                 replyErrorOnce(replied, result, "setup", error)
+            }
+        }
+    }
+
+    private fun guestIsLocked(): Boolean =
+        guestPersistenceFailure || prefs.getBoolean(PREF_GUEST_LOCKED, false)
+
+    private fun clearGuestLock(startBgEpoch: Long): Boolean = synchronized(guestLock) {
+        if (!guestIsLocked() || disposed || !hostForeground ||
+            backgroundEpoch.get() != startBgEpoch) return@synchronized false
+        if (!prefs.edit().putBoolean(PREF_GUEST_LOCKED, false).commit()) {
+            guestPersistenceFailure = true
+            // SharedPreferences can update memory despite a failed disk write.
+            prefs.edit().putBoolean(PREF_GUEST_LOCKED, true).commit()
+            return@synchronized false
+        }
+        guestPersistenceFailure = false
+        true
+    }
+
+    private fun guestExitWithPin(pin: String): Boolean {
+        if (!guestIsLocked()) return false
+        val startBgEpoch = backgroundEpoch.get()
+        val unlocked = synchronized(headerLock) {
+            val header = readHeaderOrNull()
+                ?: throw VaultException(VaultCryptoEngine.ERR_VAULT_NOT_INITIALIZED, "Vault is not initialized.")
+            val nowMs = System.currentTimeMillis()
+            enforceMonotonicCooldownOrThrow(header, nowMs)
+            VaultCryptoEngine.verifyPinAndUnlock(
+                header = header,
+                pin = pin,
+                signer = integritySigner,
+                nowMs = nowMs,
+                allowCrossDeviceMigration = isCrossDeviceMigrationAllowed(),
+                allowDecoy = false,
+                onHeaderUpdated = { updated ->
+                    storageGate.withSharedAccess { writeHeaderAtomic(updated) }
+                    syncMonotonicLockoutAnchor(updated, nowMs)
+                    markHeaderBoundOnThisDevice()
+                },
+            )
+        }
+        Arrays.fill(unlocked.dek, 0.toByte())
+        return clearGuestLock(startBgEpoch)
+    }
+
+    private fun guestExitWithBiometric(channelResult: MethodChannel.Result) {
+        val replied = AtomicBoolean(false)
+        val startBgEpoch = backgroundEpoch.get()
+        executeOnVaultPool(onRejected = { replyErrorOnce(replied, channelResult, "guest_exit_bio", it) }) {
+            try {
+                if (!guestIsLocked() || !isBiometricAvailable()) {
+                    replySuccessOnce(replied, channelResult, false)
+                    return@executeOnVaultPool
+                }
+                synchronized(headerLock) {
+                    val header = readHeaderOrNull()
+                    if (header != null) {
+                        val nowMs = System.currentTimeMillis()
+                        enforceMonotonicCooldownOrThrow(header, nowMs)
+                        VaultCryptoEngine.checkBiometricUnlockPreconditions(
+                            header = header,
+                            signer = integritySigner,
+                            nowMs = nowMs,
+                            allowCrossDeviceMigration = isCrossDeviceMigrationAllowed(),
+                            onHeaderUpdated = { penalized ->
+                                storageGate.withSharedAccess { writeHeaderAtomic(penalized) }
+                                syncMonotonicLockoutAnchor(penalized, nowMs)
+                                markHeaderBoundOnThisDevice()
+                            },
+                        )
+                    }
+                }
+                runOnMainThread {
+                    if (disposed || !hostForeground || backgroundEpoch.get() != startBgEpoch ||
+                        activity.isFinishing || activity.isDestroyed) {
+                        replySuccessOnce(replied, channelResult, false)
+                        return@runOnMainThread
+                    }
+                    try {
+                        cancelActiveBiometricPrompt()
+                        val prompt = BiometricPrompt(
+                            activity,
+                            ContextCompat.getMainExecutor(activity),
+                            object : BiometricPrompt.AuthenticationCallback() {
+                                override fun onAuthenticationSucceeded(result: BiometricPrompt.AuthenticationResult) {
+                                    activeBiometricPrompt = null
+                                    activeBiometricCancelCallback = null
+                                    executeOnVaultPool(onRejected = {
+                                        replyErrorOnce(replied, channelResult, "guest_exit_bio", it)
+                                    }) {
+                                        try {
+                                            // Recheck cooldown after an in-flight prompt.
+                                            synchronized(headerLock) {
+                                                readHeaderOrNull()?.let {
+                                                    enforceMonotonicCooldownOrThrow(it, System.currentTimeMillis())
+                                                }
+                                            }
+                                            replySuccessOnce(replied, channelResult, clearGuestLock(startBgEpoch))
+                                        } catch (error: Throwable) {
+                                            replyErrorOnce(replied, channelResult, "guest_exit_bio", error)
+                                        }
+                                    }
+                                }
+                                override fun onAuthenticationError(errorCode: Int, errString: CharSequence) {
+                                    activeBiometricPrompt = null
+                                    activeBiometricCancelCallback = null
+                                    replySuccessOnce(replied, channelResult, false)
+                                }
+                            },
+                        )
+                        activeBiometricPrompt = prompt
+                        activeBiometricCancelCallback = { replySuccessOnce(replied, channelResult, false) }
+                        prompt.authenticate(BiometricPrompt.PromptInfo.Builder()
+                            .setTitle("退出展示锁定")
+                            .setSubtitle("验证机主身份")
+                            .setNegativeButtonText("取消")
+                            .setAllowedAuthenticators(BiometricManager.Authenticators.BIOMETRIC_STRONG)
+                            .build())
+                    } catch (error: Throwable) {
+                        activeBiometricPrompt = null
+                        activeBiometricCancelCallback = null
+                        replyErrorOnce(replied, channelResult, "guest_exit_bio", error)
+                    }
+                }
+            } catch (error: Throwable) {
+                replyErrorOnce(replied, channelResult, "guest_exit_bio", error)
             }
         }
     }
