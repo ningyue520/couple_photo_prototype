@@ -10,6 +10,7 @@ import '../models/couple_space_model.dart';
 import '../services/album_library_store.dart';
 import '../utils/photo_edit_actions.dart';
 import '../services/diagnostic_log_service.dart';
+import '../services/guest_showcase_lock_controller.dart';
 import '../services/haptics_service.dart';
 import '../services/media_import_service.dart';
 import '../services/memory_interaction_store.dart';
@@ -1260,6 +1261,18 @@ class _AlbumPageState extends State<AlbumPage> {
                 ),
                 onTap: () => Navigator.of(sheetCtx).pop('select'),
               ),
+              if (album.photos.isNotEmpty) ...<Widget>[
+                ListTile(
+                  key: const Key('album_guest_showcase_tile'),
+                  leading: Icon(Icons.lock_outline_rounded, color: theme.accent),
+                  title: Text('借人看图锁定',
+                      style: ThemeTypography.bodyStyle(color: theme.textPrimary)),
+                  subtitle: Text('只展示本相册的照片',
+                      style: ThemeTypography.metaStyle(fontSize: 12, color: theme.textSecondary)),
+                  onTap: () => Navigator.of(sheetCtx).pop('guest_showcase'),
+                ),
+                Divider(height: 1, color: theme.dividerColor),
+              ],
               Divider(height: 1, color: theme.dividerColor),
               ListTile(
                 leading: Icon(
@@ -1279,6 +1292,13 @@ class _AlbumPageState extends State<AlbumPage> {
     );
 
     if (!mounted) return;
+    if (action == 'guest_showcase') {
+      await GuestShowcaseLockController.instance.begin(
+        context, library: widget.libraryStore, couple: widget.coupleSpaceStore,
+        albumId: album.albumId,
+      );
+      return;
+    }
     if (action == 'toggle_reorder') {
       _toggleReorderMode(album, theme);
       return;
@@ -5190,6 +5210,22 @@ class _AlbumPageState extends State<AlbumPage> {
                         child: Row(
                           mainAxisSize: MainAxisSize.min,
                           children: <Widget>[
+                            buildQuickIconChip(
+                              chipKey: const Key('album_selection_guest_showcase_btn'),
+                              icon: Icons.lock_outline_rounded,
+                              label: '借人看图',
+                              enabled: count > 0,
+                              onTap: () => unawaited(
+                                GuestShowcaseLockController.instance.begin(
+                                  context,
+                                  library: widget.libraryStore,
+                                  couple: widget.coupleSpaceStore,
+                                  albumId: album.albumId,
+                                  selectedIds: Set<String>.of(_selectedPhotoIds),
+                                ),
+                              ),
+                            ),
+                            const SizedBox(width: 6),
                             buildQuickIconChip(
                               chipKey:
                                   const Key('album_selection_select_day_btn'),

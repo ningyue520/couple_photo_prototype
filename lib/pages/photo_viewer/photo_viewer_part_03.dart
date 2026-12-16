@@ -198,6 +198,14 @@ extension _PhotoViewerPart03 on _PhotoViewerPageState {
           );
           _stopViewerVoiceSession();
         },
+        onPrepareGuestShowcase: () {
+          _stopLivePhotoPlayback(
+            clearAutoPlayMark: true,
+            resetAnimatedImagePause: true,
+          );
+          _stopViewerVoiceSession();
+          if (_coViewingEnabled) _exitCoViewing(entry);
+        },
         onTogglePinNoteMode: () {
           if (!mounted) return;
           HapticsService.instance.trigger(HapticCue.lightTap);

@@ -6,6 +6,7 @@ import '../../models/album_model.dart';
 import 'viewer_delivery_postmark_card.dart';
 import '../../models/time_capsule_model.dart';
 import '../../services/album_library_store.dart';
+import '../../services/guest_showcase_lock_controller.dart';
 import '../../utils/photo_edit_actions.dart';
 import '../../services/media_import_service.dart';
 import '../../services/memory_interaction_store.dart';
@@ -43,6 +44,7 @@ Future<void> showViewerMoreActionsMenu({
   required LiquidGlassBackdropMetrics initialPhotoBackdrop,
   LiquidGlassBackdropMetrics? wideCanvasBackdrop,
   required VoidCallback onStopMediaAndVoice,
+  required VoidCallback onPrepareGuestShowcase,
   required VoidCallback onTogglePinNoteMode,
   required VoidCallback onToggleCoViewing,
   required VoidCallback onOpenExifDarkroom,
@@ -236,6 +238,23 @@ Future<void> showViewerMoreActionsMenu({
       ];
 
   final List<LiquidPulloutMenuAction> actions = <LiquidPulloutMenuAction>[
+    LiquidPulloutMenuAction(
+      key: const Key('viewer_guest_showcase_tile'),
+      icon: Icons.lock_outline_rounded,
+      label: '借人看图锁定',
+      isPrimary: true,
+      onTap: () {
+        if (!context.mounted) return;
+        onPrepareGuestShowcase();
+        unawaited(GuestShowcaseLockController.instance.begin(
+          context,
+          library: libraryStore,
+          couple: coupleSpaceStore,
+          albumId: entry.album.albumId,
+          initialId: entry.photo.id,
+        ));
+      },
+    ),
     if (coupleSpaceStore?.isPaired == true &&
         !TimeCapsuleEntry.isForbiddenVaultPath(entry.photo.assetPath) &&
         coupleSpaceStore!.isPhotoDeliverableToPartner(
