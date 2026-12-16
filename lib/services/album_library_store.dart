@@ -4204,7 +4204,8 @@ class AlbumLibraryStore extends ChangeNotifier {
     final locationChanged = nextLocation != null && nextLocation != current.location;
     final captionChanged = nextCaption != null && nextCaption != current.caption;
     final captureChanged = dateChanged || timeChanged ||
-        (takenAtMs != null && takenAtMs != current.takenAtMs);
+        (takenAtMs != null && (takenAtMs != current.takenAtMs ||
+            (takenTimeSource != null && takenTimeSource != current.takenTimeSource)));
     if (!captionChanged && !locationChanged && !captureChanged) return;
 
     final prior = captureSnapshot(current);
