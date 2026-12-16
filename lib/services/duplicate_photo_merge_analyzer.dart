@@ -37,16 +37,11 @@ StorageSlimAnalysisSnapshot _runAnalyzeFromRecordsSync(
     // 2. 按 SHA-256 延迟分配分组（唯一哈希零 List 分配）
     final sha = DuplicatePhotoMergeService.normalizeSha256(rec.sha256);
     if (sha != null) {
-      final existingMulti = multiBySha[sha];
-      if (existingMulti != null) {
-        existingMulti.add(rec);
+      final first = firstBySha[sha];
+      if (first == null) {
+        firstBySha[sha] = rec;
       } else {
-        final first = firstBySha[sha];
-        if (first == null) {
-          firstBySha[sha] = rec;
-        } else {
-          multiBySha[sha] = <DuplicateScanRecord>[first, rec];
-        }
+        (multiBySha[sha] ??= <DuplicateScanRecord>[first]).add(rec);
       }
     }
 
