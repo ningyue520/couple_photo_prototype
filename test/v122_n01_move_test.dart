@@ -112,7 +112,7 @@ void main() {
       final after = store.mergeEngine
           .pinNotesForPhoto('p')
           .firstWhere((n) => n.noteId == 'n');
-      expect(after.normalizedX, greaterThan(.35));
+      expect(after.normalizedX, closeTo(.50, .01));
       expect(after.normalizedY, closeTo(.60, .01));
       final original = (after.normalizedX, after.normalizedY);
       final cancelled = await tester.startGesture(tester.getCenter(dot));

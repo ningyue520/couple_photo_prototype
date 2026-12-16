@@ -797,6 +797,7 @@ class _PhotoPinNotesOverlayState extends State<PhotoPinNotesOverlay> {
           label: '微光批注：$clippedText',
           child: GestureDetector(
             key: Key('pin_note_dot_${note.noteId}'),
+            dragStartBehavior: DragStartBehavior.down,
             behavior: HitTestBehavior.opaque,
             onTap: () {
               unawaited(HapticsService.instance.trigger(HapticCue.lightTap));
@@ -810,7 +811,9 @@ class _PhotoPinNotesOverlayState extends State<PhotoPinNotesOverlay> {
             onPanUpdate: _canMove(note) ? _updateMove : null,
             onPanEnd: _canMove(note) ? (_) => unawaited(_finishMove()) : null,
             onPanCancel: _canMove(note) ? _cancelMove : null,
-            child: SizedBox(
+            child: Listener(
+              onPointerCancel: (_) => _cancelMove(),
+              child: SizedBox(
               width: 44,
               height: 44,
               child: Center(
@@ -836,6 +839,7 @@ class _PhotoPinNotesOverlayState extends State<PhotoPinNotesOverlay> {
                   ),
                 ),
               ),
+            ),
             ),
           ),
         ),
