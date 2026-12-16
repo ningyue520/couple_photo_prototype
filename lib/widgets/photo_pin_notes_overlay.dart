@@ -109,6 +109,94 @@ class _PhotoPinNotesOverlayState extends State<PhotoPinNotesOverlay> {
   final Set<String> _deletingNoteIds = <String>{};
   bool _pinModeActive = false;
   bool _editorOpen = false;
+  PhotoPinNote? _movingNote;
+  Rect? _movingRect;
+  Offset? _movingPosition;
+  String? _movingSpaceId;
+  bool? _movingPaired;
+  CoupleSpaceStore? _movingStore;
+
+  void _cancelMove({bool rebuild = true}) {
+    if (_movingNote == null) return;
+    _movingNote = null;
+    _movingRect = null;
+    _movingPosition = null;
+    _movingSpaceId = null;
+    _movingPaired = null;
+    _movingStore = null;
+    if (rebuild && mounted) setState(() {});
+  }
+
+  bool _canMove(PhotoPinNote note) {
+    final store = widget.store;
+    final canonical = store.mergeEngine.resolveCanonicalPhotoId(widget.photoId);
+    final photo = store.mergeEngine.photos[canonical];
+    return widget.isChromeVisible && widget.requireExplicitPinMode &&
+        _effectivePinModeActive && note.authorMemberId == store.myMemberId &&
+        photo != null && !photo.isTrashed &&
+        !photo.hiddenByMemberIds.contains(store.myMemberId);
+  }
+
+  void _beginMove(PhotoPinNote note, Rect rect) {
+    if (!_canMove(note) || rect.isEmpty || !rect.width.isFinite || !rect.height.isFinite) return;
+    _movingNote = note;
+    _movingRect = rect;
+    _movingPosition = Offset(note.clampedX, note.clampedY);
+    _movingStore = widget.store;
+    _movingSpaceId = widget.store.space.spaceId;
+    _movingPaired = widget.store.isPaired;
+  }
+
+  void _updateMove(DragUpdateDetails details) {
+    final rect = _movingRect;
+    final position = _movingPosition;
+    if (rect == null || position == null || _movingNote == null) return;
+    setState(() => _movingPosition = Offset(
+      (position.dx + details.delta.dx / rect.width).clamp(0.0, 1.0),
+      (position.dy + details.delta.dy / rect.height).clamp(0.0, 1.0),
+    ));
+  }
+
+  Future<void> _finishMove() async {
+    final note = _movingNote;
+    final position = _movingPosition;
+    final rect = _movingRect;
+    final store = _movingStore;
+    final spaceId = _movingSpaceId;
+    final paired = _movingPaired;
+    _cancelMove();
+    if (note == null || position == null || rect == null || store == null ||
+        !identical(store, widget.store) || store.space.spaceId != spaceId ||
+        store.isPaired != paired || !_canMove(note) || widget.photoId != note.photoId ||
+        (widget.contentRect != null && widget.contentRect != rect)) {
+      return;
+    }
+    final current = store.mergeEngine.pinNotesForPhoto(widget.photoId)
+        .where((item) => item.noteId == note.noteId).firstOrNull;
+    if (current == null || current.authorMemberId != note.authorMemberId ||
+        current.updatedAtMs != note.updatedAtMs || current.text != note.text ||
+        current.colorTag != note.colorTag || current.normalizedX != note.normalizedX ||
+        current.normalizedY != note.normalizedY ||
+        (position.dx == note.clampedX && position.dy == note.clampedY)) {
+      return;
+    }
+    try {
+      final result = await store.upsertPinNote(
+        noteId: note.noteId, photoId: widget.photoId,
+        normalizedX: position.dx, normalizedY: position.dy,
+        text: current.text, colorTag: current.colorTag,
+      );
+      if (!result.didMutateState && mounted) {
+        GlassToast.show(context, '批注暂未移动，请稍后重试', theme: widget.theme,
+            icon: Icons.error_outline_rounded);
+      }
+    } catch (_) {
+      if (mounted) {
+        GlassToast.show(context, '批注暂未移动，请稍后重试', theme: widget.theme,
+            icon: Icons.error_outline_rounded);
+      }
+    }
+  }
 
   CoupleSpaceStore? _cachedStore;
   String _cachedPhotoId = '';
@@ -192,6 +280,11 @@ class _PhotoPinNotesOverlayState extends State<PhotoPinNotesOverlay> {
   @override
   void didUpdateWidget(covariant PhotoPinNotesOverlay oldWidget) {
     super.didUpdateWidget(oldWidget);
+    if (oldWidget.photoId != widget.photoId ||
+        !identical(oldWidget.store, widget.store) ||
+        !widget.isChromeVisible || !_effectivePinModeActive) {
+      _cancelMove(rebuild: false);
+    }
     if (oldWidget.photoId != widget.photoId) {
       _toggledNoteIds.clear();
       _deletingNoteIds.clear();
@@ -641,8 +734,8 @@ class _PhotoPinNotesOverlayState extends State<PhotoPinNotesOverlay> {
     EdgeInsets mediaPadding,
   ) {
     final pos = CoViewState.normalizedToScreen(
-      nx: note.clampedX,
-      ny: note.clampedY,
+      nx: _movingNote?.noteId == note.noteId ? _movingPosition!.dx : note.clampedX,
+      ny: _movingNote?.noteId == note.noteId ? _movingPosition!.dy : note.clampedY,
       contentLeft: contentRect.left,
       contentTop: contentRect.top,
       contentWidth: contentRect.width,
@@ -713,6 +806,10 @@ class _PhotoPinNotesOverlayState extends State<PhotoPinNotesOverlay> {
                 }
               });
             },
+            onPanStart: _canMove(note) ? (_) => _beginMove(note, contentRect) : null,
+            onPanUpdate: _canMove(note) ? _updateMove : null,
+            onPanEnd: _canMove(note) ? (_) => unawaited(_finishMove()) : null,
+            onPanCancel: _canMove(note) ? _cancelMove : null,
             child: SizedBox(
               width: 44,
               height: 44,
