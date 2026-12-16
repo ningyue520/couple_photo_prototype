@@ -21,6 +21,7 @@ import '../theme/theme_typography.dart';
 import '../utils/image_providers.dart';
 import 'clock_album/clock_album_models.dart';
 import 'clock_album/clock_backdrop_stage.dart';
+import 'clock_album/clock_delivery.dart';
 import 'clock_album/clock_control_dock.dart';
 import 'clock_album/clock_face_avoidance.dart';
 import 'clock_album/faces/cinematic_glass_clock_face.dart';
@@ -30,6 +31,8 @@ import 'clock_album/faces/liquid_whisper_clock_face.dart';
 import 'clock_album/faces/stacked_editorial_clock_face.dart';
 import 'clock_album/system_second_clock_controller.dart';
 import 'viewer/viewer_display_controller.dart';
+
+part 'clock_album/clock_photo_selection_part.dart';
 
 /// V11.8 平板全屏「桌面电子时钟相册」主页面。
 ///
@@ -123,6 +126,13 @@ class _TabletClockAlbumPageState extends State<TabletClockAlbumPage>
   late int _lastLibraryRevision;
 
   Timer? _slideshowTimer;
+  Timer? _deliveryTimer;
+  String? _seenDeliveryId;
+  int _lastDeliveryAt = -1;
+  String? _displayedDeliveryId;
+  String? _deliveryText;
+  LibraryPhotoEntry? _deliveryPhoto;
+  int _backdropRevision = 0;
   Timer? _dockAutoHideTimer;
   Timer? _faceToastTimer;
   String? _faceToastText;
@@ -160,6 +170,12 @@ class _TabletClockAlbumPageState extends State<TabletClockAlbumPage>
       preserveCurrent: false,
       preferredPhotoId: widget.initialPhotoId,
     );
+
+    final initialDelivery = resolveClockDelivery(
+      widget.coupleSpaceStore, _resolveEligibleEntries(),
+    )?.delivery;
+    _seenDeliveryId = initialDelivery?.entryId;
+    _lastDeliveryAt = initialDelivery?.createdAtMs ?? -1;
 
     if (widget.openDockOnEnter) {
       _dockVisible = true;
@@ -215,10 +231,7 @@ class _TabletClockAlbumPageState extends State<TabletClockAlbumPage>
 
     _isRouteActive = nextActive;
     if (!nextActive) {
-      _suspendPlaybackAndWake(
-        allowSetState: false,
-        releaseSystemUi: !_exiting,
-      );
+      _suspendPlaybackAndWake(allowSetState: false, releaseSystemUi: !_exiting);
     } else {
       final AppLifecycleState? lifecycle =
           WidgetsBinding.instance.lifecycleState;
@@ -260,6 +273,14 @@ class _TabletClockAlbumPageState extends State<TabletClockAlbumPage>
 
     if (shouldRebuildPool) {
       _rebuildPhotoEntries(preserveCurrent: true);
+      if (oldWidget.coupleSpaceStore != widget.coupleSpaceStore) {
+        _clearDelivery(revoked: true, notify: false);
+        final initial = resolveClockDelivery(widget.coupleSpaceStore, _resolveEligibleEntries())?.delivery;
+        _seenDeliveryId = initial?.entryId;
+        _lastDeliveryAt = initial?.createdAtMs ?? -1;
+      } else {
+        _refreshDelivery();
+      }
       _resetSlideshowTimer();
     }
   }
@@ -277,6 +298,7 @@ class _TabletClockAlbumPageState extends State<TabletClockAlbumPage>
       _handleAudioFocusLost,
     );
 
+    _deliveryTimer?.cancel();
     _cancelSlideshowTimer();
     _cancelDockAutoHideTimer();
     _cancelFaceToastTimer();
@@ -307,7 +329,10 @@ class _TabletClockAlbumPageState extends State<TabletClockAlbumPage>
       if (!mounted || _exiting || !_isRouteActive) return;
       final bool wasInBackground = _isInBackground;
       _isInBackground = false;
-      _resumePlaybackAndWake(wasSuspended: wasInBackground, allowSetState: true);
+      _resumePlaybackAndWake(
+        wasSuspended: wasInBackground,
+        allowSetState: true,
+      );
     } else if (state == AppLifecycleState.paused ||
         state == AppLifecycleState.hidden ||
         state == AppLifecycleState.detached) {
@@ -322,6 +347,11 @@ class _TabletClockAlbumPageState extends State<TabletClockAlbumPage>
     bool allowSetState = true,
     bool releaseSystemUi = false,
   }) {
+    _clearDelivery(revoked: true, notify: allowSetState);
+    _seenDeliveryId = resolveClockDelivery(
+      widget.coupleSpaceStore,
+      _resolveEligibleEntries(),
+    )?.delivery.entryId;
     _clockController.pause();
     _cancelSlideshowTimer();
     _cancelDockAutoHideTimer();
@@ -345,7 +375,8 @@ class _TabletClockAlbumPageState extends State<TabletClockAlbumPage>
     }
     if (_ambientSoundEnabled && !_ambientPausedByLifecycle) {
       final int? token = _ambientSessionToken;
-      if (token != null && SoundService.instance.isAmbientSessionActive(token)) {
+      if (token != null &&
+          SoundService.instance.isAmbientSessionActive(token)) {
         _ambientPausedByLifecycle = true;
         unawaited(SoundService.instance.pauseAmbient());
       }
@@ -368,7 +399,8 @@ class _TabletClockAlbumPageState extends State<TabletClockAlbumPage>
     if (wasSuspended && _ambientSoundEnabled && _ambientPausedByLifecycle) {
       _ambientPausedByLifecycle = false;
       final int? token = _ambientSessionToken;
-      if (token != null && SoundService.instance.isAmbientSessionActive(token)) {
+      if (token != null &&
+          SoundService.instance.isAmbientSessionActive(token)) {
         unawaited(SoundService.instance.resumeAmbient());
       } else {
         _ambientSessionToken = null;
@@ -454,6 +486,7 @@ class _TabletClockAlbumPageState extends State<TabletClockAlbumPage>
       _syncDisplayRefreshRate();
     }
 
+    _refreshDelivery();
     if (photoDataChanged || filterChanged || intervalChanged) {
       _resetSlideshowTimer();
     }
@@ -481,6 +514,7 @@ class _TabletClockAlbumPageState extends State<TabletClockAlbumPage>
     setState(() {
       _rebuildPhotoEntries(preserveCurrent: true);
     });
+    _refreshDelivery();
     if (_entries.length != prevCount || _currentPhotoId != prevPhotoId) {
       _resetSlideshowTimer();
     }
@@ -494,6 +528,7 @@ class _TabletClockAlbumPageState extends State<TabletClockAlbumPage>
         .map((LibraryPhotoEntry e) => e.photo.id)
         .toList(growable: false);
     _rebuildPhotoEntries(preserveCurrent: true);
+    _refreshDelivery();
     bool changed = _entries.length != prevIds.length;
     if (!changed) {
       for (int i = 0; i < _entries.length; i++) {
@@ -510,271 +545,65 @@ class _TabletClockAlbumPageState extends State<TabletClockAlbumPage>
     }
   }
 
-  Set<String> _collectHiddenPhotoIds() {
-    final Set<String> hidden = <String>{};
-    final CoupleLibraryBridge? bridge = widget.coupleLibraryBridge;
-    if (bridge != null) {
-      hidden.addAll(bridge.hiddenForMePhotoIds);
+  void _clearDelivery({bool revoked = false, bool notify = true}) {
+    _deliveryTimer?.cancel();
+    _deliveryTimer = null;
+    if (_deliveryPhoto == null) return;
+    void clear() {
+      _deliveryPhoto = null;
+      _deliveryText = null;
+      _displayedDeliveryId = null;
+      if (revoked) _backdropRevision++;
     }
-    final CoupleSpaceStore? coupleStore = widget.coupleSpaceStore;
-    if (coupleStore != null) {
-      final String meId = coupleStore.myMemberId;
-      for (final SyncPhotoRecord record
-          in coupleStore.mergeEngine.photos.values) {
-        if (record.hiddenByMemberIds.contains(meId)) {
-          hidden.add(record.photoId);
-          hidden.addAll(record.aliasPhotoIds);
-        }
-      }
-    }
-    return hidden;
-  }
 
-  bool _isPhotoHiddenForMe(PhotoItem photo, Set<String> hiddenIds) {
-    if (hiddenIds.contains(photo.id)) return true;
-    final CoupleLibraryBridge? bridge = widget.coupleLibraryBridge;
-    if (bridge != null && bridge.isPhotoHiddenForMe(photo.id)) {
-      return true;
-    }
-    final CoupleSpaceStore? coupleStore = widget.coupleSpaceStore;
-    if (coupleStore != null) {
-      final String canonical = coupleStore.mergeEngine.resolveCanonicalPhotoId(
-        photo.id,
-      );
-      if (hiddenIds.contains(canonical)) return true;
-      final SyncPhotoRecord? record =
-          coupleStore.mergeEngine.photos[canonical];
-      if (record != null &&
-          record.hiddenByMemberIds.contains(coupleStore.myMemberId)) {
-        return true;
-      }
-    }
-    return false;
-  }
-
-  /// 校验相册是否允许在全屏公开桌面时钟中展示：
-  /// 严格拦截未揭晓的惊喜盲盒相册（`isSealedSurprise` 或 `surpriseDraft` 隔离层）。
-  bool _isAlbumEligible(AlbumModel album) {
-    final SharedAlbumMeta? syncedMeta =
-        widget.coupleSpaceStore?.mergeEngine.albums[album.albumId];
-    if (syncedMeta != null && syncedMeta.isSealedSurprise) {
-      return false;
-    }
-    if (widget.coupleLibraryBridge?.layerForAlbum(album.albumId) ==
-        SpaceIsolationLayer.surpriseDraft) {
-      return false;
-    }
-    return true;
-  }
-
-  /// 校验单张照片是否允许在全屏公开桌面时钟中展示：
-  /// 叠加拦截回收站、暗室/暂存/路径穿越、待删队列、「仅对我隐藏」以及未落盘 `sync://` 远端占位图。
-  bool _isPhotoEligible(
-    PhotoItem photo, {
-    required Set<String> trashedIds,
-    required Set<String> hiddenIds,
-  }) {
-    if (trashedIds.contains(photo.id)) return false;
-    if (!LibraryQuerySelector.isPublicSafeAssetPath(photo.assetPath)) {
-      return false;
-    }
-    if (widget.libraryStore.isPhotoPathDeletedOrPending(photo.assetPath)) {
-      return false;
-    }
-    if (_isPhotoHiddenForMe(photo, hiddenIds)) return false;
-    if (photo.isSyncedRemoteBlob) {
-      final String effectivePath = PhotoImageProviders.resolveEffectivePath(
-        photo.assetPath,
-        preferOriginal: true,
-      );
-      if (effectivePath.startsWith('sync://') ||
-          !LibraryQuerySelector.isPublicSafeAssetPath(effectivePath) ||
-          widget.libraryStore.isPhotoPathDeletedOrPending(effectivePath)) {
-        return false;
-      }
-    }
-    return true;
-  }
-
-  /// 统一隐私与资产纵深安全过滤出口：播放列表与来源计数 100% 复用此列表。
-  List<LibraryPhotoEntry> _resolveEligibleEntries() {
-    final Set<String> trashedIds = widget.libraryStore.trashItems
-        .expand((TrashItemModel item) => item.allPhotos)
-        .map((PhotoItem photo) => photo.id)
-        .toSet();
-    final Set<String> hiddenIds = _collectHiddenPhotoIds();
-    final Map<String, bool> albumEligibilityCache = <String, bool>{};
-
-    final List<LibraryPhotoEntry> eligible = <LibraryPhotoEntry>[];
-    for (final LibraryPhotoEntry entry
-        in widget.libraryStore.orderedPhotoEntries) {
-      final bool albumOk = albumEligibilityCache.putIfAbsent(
-        entry.album.albumId,
-        () => _isAlbumEligible(entry.album),
-      );
-      if (!albumOk) continue;
-      if (!_isPhotoEligible(
-        entry.photo,
-        trashedIds: trashedIds,
-        hiddenIds: hiddenIds,
-      )) {
-        continue;
-      }
-      eligible.add(entry);
-    }
-    return eligible;
-  }
-
-  void _rebuildPhotoEntries({
-    required bool preserveCurrent,
-    String? preferredPhotoId,
-  }) {
-    final List<LibraryPhotoEntry> allEntries = _resolveEligibleEntries();
-    final String? filterId = _albumFilterId?.trim();
-
-    List<LibraryPhotoEntry> resolved;
-    ClockPhotoSource source;
-
-    if (filterId == null || filterId.isEmpty) {
-      resolved = allEntries;
-      source = ClockPhotoSource.all;
-    } else if (filterId == ClockPhotoSource.favoritesFilterId) {
-      final List<LibraryPhotoEntry> favorites = allEntries
-          .where(
-            (LibraryPhotoEntry entry) =>
-                widget.interactionStore.isFavorite(entry.photo.id) ||
-                widget.interactionStore.extraHeartsFor(entry.photo.id) > 0,
-          )
-          .toList(growable: false);
-      if (favorites.isNotEmpty) {
-        resolved = favorites;
-        source = ClockPhotoSource.favorites;
-      } else {
-        // 图库非空但心动精选为 0 张时优雅回落全部照片，避免误显黑屏与导入提示。
-        resolved = allEntries;
-        source = ClockPhotoSource.all;
-      }
+    if (notify && mounted) {
+      setState(clear);
     } else {
-      AlbumModel? matchedAlbum;
-      for (final AlbumModel album in widget.libraryStore.albums) {
-        if (album.albumId == filterId) {
-          matchedAlbum = album;
-          break;
-        }
-      }
-      if (matchedAlbum != null && _isAlbumEligible(matchedAlbum)) {
-        final List<LibraryPhotoEntry> albumEntries = allEntries
-            .where(
-              (LibraryPhotoEntry entry) =>
-                  entry.album.albumId == matchedAlbum!.albumId,
-            )
-            .toList(growable: false);
-        if (albumEntries.isNotEmpty) {
-          resolved = albumEntries;
-          final String title = matchedAlbum.title.trim();
-          source = ClockPhotoSource(
-            filterId: matchedAlbum.albumId,
-            label: title.isEmpty ? '未命名相册' : title,
-          );
-        } else {
-          resolved = allEntries;
-          source = ClockPhotoSource.all;
-        }
-      } else {
-        // 指定相册已被删除、迁入暗室、未揭晓或删空时优雅回落全部照片，避免黑屏。
-        resolved = allEntries;
-        source = ClockPhotoSource.all;
+      clear();
+    }
+  }
+
+  void _refreshDelivery() {
+    final eligible = _resolveEligibleEntries();
+    final store = widget.coupleSpaceStore;
+    final result = resolveClockDelivery(store, eligible);
+    final active = _deliveryPhoto;
+    if (_displayedDeliveryId != null && active != null) {
+      final partner = store?.space.partner;
+      final stillShared = store != null && store.isPaired && partner != null &&
+          store.mergeEngine.widgetDeliveries(fromMemberId: partner.memberId,
+              viewerMemberId: store.myMemberId).any((e) => e.entryId == _displayedDeliveryId);
+      final stillEligible = eligible.any((e) => e.photo.id == active.photo.id &&
+          e.photo.assetPath == active.photo.assetPath);
+      if (!stillShared || !stillEligible) {
+        _clearDelivery(revoked: true);
+        _resetSlideshowTimer();
       }
     }
-
-    final String? cleanPreferredId = preferredPhotoId?.trim();
-    if (cleanPreferredId != null && cleanPreferredId.isNotEmpty) {
-      final int inResolved = resolved.indexWhere(
-        (LibraryPhotoEntry e) => e.photo.id == cleanPreferredId,
-      );
-      if (inResolved >= 0) {
-        _entries = resolved;
-        _effectiveSource = source;
-        _currentPhotoIndex = inResolved;
-        _currentPhotoId = cleanPreferredId;
-        return;
-      }
-      final int inAll = allEntries.indexWhere(
-        (LibraryPhotoEntry e) => e.photo.id == cleanPreferredId,
-      );
-      if (inAll >= 0) {
-        // 仅本次视图临时展示经隐私过滤的合法全集以精准定位当前看图页照片，绝不覆盖用户保存的默认筛选源。
-        _entries = allEntries;
-        _effectiveSource = ClockPhotoSource.all;
-        _currentPhotoIndex = inAll;
-        _currentPhotoId = cleanPreferredId;
-        return;
-      }
-    }
-
-    _entries = resolved;
-    _effectiveSource = source;
-
-    if (_entries.isEmpty) {
-      _currentPhotoIndex = 0;
-      _currentPhotoId = null;
+    if (result == null ||
+        _isInBackground ||
+        !_isRouteActive ||
+        _exiting ||
+        result.delivery.entryId == _seenDeliveryId ||
+        result.delivery.createdAtMs < _lastDeliveryAt ||
+        (result.delivery.createdAtMs == _lastDeliveryAt &&
+            result.delivery.entryId.compareTo(_seenDeliveryId ?? '') <= 0)) {
       return;
     }
-
-    if (preserveCurrent && _currentPhotoId != null) {
-      final int existingIndex = _entries.indexWhere(
-        (LibraryPhotoEntry e) => e.photo.id == _currentPhotoId,
-      );
-      if (existingIndex >= 0) {
-        _currentPhotoIndex = existingIndex;
-        return;
-      }
-    }
-
-    _currentPhotoIndex = _currentPhotoIndex.clamp(0, _entries.length - 1);
-    _currentPhotoId = _entries[_currentPhotoIndex].photo.id;
-  }
-
-  List<ClockPhotoSourceOption> _buildSourceOptions() {
-    final List<LibraryPhotoEntry> allEntries = _resolveEligibleEntries();
-    int favoritesCount = 0;
-    final Map<String, int> eligibleCountByAlbumId = <String, int>{};
-    for (final LibraryPhotoEntry entry in allEntries) {
-      eligibleCountByAlbumId[entry.album.albumId] =
-          (eligibleCountByAlbumId[entry.album.albumId] ?? 0) + 1;
-      if (widget.interactionStore.isFavorite(entry.photo.id) ||
-          widget.interactionStore.extraHeartsFor(entry.photo.id) > 0) {
-        favoritesCount++;
-      }
-    }
-
-    final List<ClockPhotoSourceOption> options = <ClockPhotoSourceOption>[
-      ClockPhotoSourceOption(
-        source: ClockPhotoSource.all,
-        photoCount: allEntries.length,
-      ),
-      ClockPhotoSourceOption(
-        source: ClockPhotoSource.favorites,
-        photoCount: favoritesCount,
-      ),
-    ];
-
-    for (final AlbumModel album in widget.libraryStore.albums) {
-      if (!_isAlbumEligible(album)) continue;
-      final int count = eligibleCountByAlbumId[album.albumId] ?? 0;
-      if (count <= 0) continue;
-      final String title = album.title.trim();
-      options.add(
-        ClockPhotoSourceOption(
-          source: ClockPhotoSource(
-            filterId: album.albumId,
-            label: title.isEmpty ? '未命名相册' : title,
-          ),
-          photoCount: count,
-        ),
-      );
-    }
-    return options;
+    _seenDeliveryId = result.delivery.entryId;
+    _lastDeliveryAt = result.delivery.createdAtMs;
+    _cancelSlideshowTimer();
+    setState(() {
+      _displayedDeliveryId = result.delivery.entryId;
+      _deliveryPhoto = result.photo;
+      _deliveryText = result.delivery.text;
+    });
+    _deliveryTimer?.cancel();
+    _deliveryTimer = Timer(const Duration(seconds: 12), () {
+      if (!mounted) return;
+      _clearDelivery();
+      _resetSlideshowTimer();
+    });
   }
 
   void _handleImageAspectRatioResolved(String photoId, double aspectRatio) {
@@ -857,6 +686,7 @@ class _TabletClockAlbumPageState extends State<TabletClockAlbumPage>
     if (_isInBackground ||
         !_isRouteActive ||
         _exiting ||
+        _displayedDeliveryId != null ||
         _slideInterval.isPaused ||
         _entries.length <= 1) {
       return;
@@ -1026,6 +856,7 @@ class _TabletClockAlbumPageState extends State<TabletClockAlbumPage>
   }
 
   void _stepPhoto(int delta, {bool fromTimer = false}) {
+    if (!fromTimer && _deliveryPhoto != null) _clearDelivery();
     if (_entries.length <= 1) {
       _cancelSlideshowTimer();
       return;
@@ -1162,9 +993,9 @@ class _TabletClockAlbumPageState extends State<TabletClockAlbumPage>
     final ClockThemePalette palette = ClockThemePalette.fromTheme(widget.theme);
     final bool isCouplePaired = widget.coupleSpaceStore?.isPaired ?? false;
 
-    final LibraryPhotoEntry? currentEntry = _entries.isEmpty
-        ? null
-        : _entries[_currentPhotoIndex];
+    final LibraryPhotoEntry? currentEntry =
+        _deliveryPhoto ??
+        (_entries.isEmpty ? null : _entries[_currentPhotoIndex]);
     final LibraryPhotoEntry? nextEntry = _entries.length > 1
         ? _entries[(_currentPhotoIndex + 1) % _entries.length]
         : null;
@@ -1256,14 +1087,14 @@ class _TabletClockAlbumPageState extends State<TabletClockAlbumPage>
                           .togetherDaysOn(dateSnapshot.anchorDate);
                       final ResolvedAnniversary? nearestAnniversary = widget
                           .libraryStore
-                          .resolveNearestAnniversaryOn(
-                            dateSnapshot.anchorDate,
-                          );
+                          .resolveNearestAnniversaryOn(dateSnapshot.anchorDate);
                       final ClockPhotoDisplayContext displayContext =
                           ClockPhotoDisplayContext(
                             photo: currentPhoto,
                             albumTitle: currentEntry?.album.title ?? '',
                             whispers: whispers,
+                            showAnniversarySubtitle:
+                                widget.libraryStore.clockAnniversaryEnabled,
                             togetherDays: togetherDays,
                             nearestAnniversary: nearestAnniversary,
                             locationCaption: currentPhoto?.location ?? '',
@@ -1278,6 +1109,7 @@ class _TabletClockAlbumPageState extends State<TabletClockAlbumPage>
                         fit: StackFit.expand,
                         children: <Widget>[
                           ClockBackdropStage(
+                            key: ValueKey(_backdropRevision),
                             photo: currentPhoto,
                             nextPhoto: nextEntry?.photo,
                             avoidancePlan: stageAvoidancePlan,
@@ -1334,6 +1166,30 @@ class _TabletClockAlbumPageState extends State<TabletClockAlbumPage>
                       );
                     },
               ),
+
+              if (_deliveryText != null && _deliveryText!.trim().isNotEmpty)
+                Positioned(
+                  left: 22, bottom: 24,
+                  child: IgnorePointer(child: SafeArea(child: TweenAnimationBuilder<double>(
+                    key: ValueKey(('clock_stamp_animation', _displayedDeliveryId)),
+                    tween: Tween(begin: 0, end: 1),
+                    duration: reduceMotion ? Duration.zero : const Duration(milliseconds: 900),
+                    builder: (context, opacity, child) => Opacity(opacity: opacity, child: child),
+                    child: ConstrainedBox(
+                      key: const Key('clock_delivery_stamp'),
+                      constraints: BoxConstraints(maxWidth: screenSize.width * .6),
+                      child: DecoratedBox(
+                        decoration: BoxDecoration(color: palette.glassFillBottom,
+                          borderRadius: BorderRadius.circular(12),
+                          border: Border.all(color: palette.glassBorder)),
+                        child: Padding(padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 8),
+                          child: Text(_deliveryText!, maxLines: 2, overflow: TextOverflow.ellipsis,
+                            style: ThemeTypography.editorialCaptionStyle(color: palette.textPrimary, fontSize: 13)),
+                        ),
+                      ),
+                    ),
+                  ))),
+                ),
 
               // 全屏中央轻触切控台 + 左右轻滑切表盘（对称守卫左右系统手势边缘）
               Positioned.fill(
@@ -1456,6 +1312,17 @@ class _TabletClockAlbumPageState extends State<TabletClockAlbumPage>
               // 轻触唤出、3.5s 自动隐退的极简中文控台
               ClockControlDock(
                 visible: _dockVisible,
+                anniversaryEnabled: widget.libraryStore.clockAnniversaryEnabled,
+                chargingAutoEnabled:
+                    widget.libraryStore.clockChargingAutoEnabled,
+                onToggleAnniversary: () =>
+                    widget.libraryStore.setClockAnniversaryEnabled(
+                      !widget.libraryStore.clockAnniversaryEnabled,
+                    ),
+                onToggleChargingAuto: () =>
+                    widget.libraryStore.setClockChargingAutoEnabled(
+                      !widget.libraryStore.clockChargingAutoEnabled,
+                    ),
                 activeStyle: _faceStyle,
                 currentSource: _effectiveSource,
                 sourceOptions: sourceOptions,
@@ -1478,8 +1345,7 @@ class _TabletClockAlbumPageState extends State<TabletClockAlbumPage>
                 onUserInteraction: _scheduleDockAutoHide,
                 sourcePickerOpen: _sourcePickerOpen,
                 onSourcePickerOpenChanged: _handleSourcePickerOpenChanged,
-                onUserInteractionHoldChanged:
-                    _handleDockInteractionHoldChanged,
+                onUserInteractionHoldChanged: _handleDockInteractionHoldChanged,
                 palette: palette,
                 isCouplePaired: isCouplePaired,
               ),

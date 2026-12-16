@@ -183,7 +183,7 @@ class StackedEditorialClockFace extends StatelessWidget {
                                   ),
                                   SizedBox(height: 4.0 * scale),
                                   Text(
-                                    snap.weekdayAndLunarLine,
+                                    displayContext.withAnniversary(snap.weekdayAndLunarLine),
                                     maxLines: 2,
                                     overflow: TextOverflow.ellipsis,
                                     textAlign: TextAlign.right,

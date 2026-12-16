@@ -111,7 +111,7 @@ class FrostedFlipClockFace extends StatelessWidget {
                         contentOpacity: contentOpacity,
                         palette: palette,
                         child: Text(
-                          snap.fullMetaLine,
+                          displayContext.withAnniversary(snap.fullMetaLine),
                           maxLines: 1,
                           overflow: TextOverflow.ellipsis,
                           style: ThemeTypography.numeralStyle(

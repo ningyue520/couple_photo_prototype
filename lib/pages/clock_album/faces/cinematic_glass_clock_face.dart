@@ -105,7 +105,7 @@ class CinematicGlassClockFace extends StatelessWidget {
                           ? '${snap.monthDayText}  ·  ${snap.weekdayZh}  ·  ${snap.lunarText}'
                           : '${snap.monthDayText}  ·  ${snap.weekdayZh}';
                       return Text(
-                        dateLine,
+                        displayContext.withAnniversary(dateLine),
                         maxLines: 1,
                         overflow: TextOverflow.ellipsis,
                         textAlign: TextAlign.center,

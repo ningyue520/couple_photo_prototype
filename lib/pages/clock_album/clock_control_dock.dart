@@ -61,6 +61,10 @@ class ClockControlDock extends StatefulWidget {
     this.onUserInteractionHoldChanged,
     this.palette,
     this.isCouplePaired = false,
+    this.anniversaryEnabled = false,
+    this.chargingAutoEnabled = false,
+    this.onToggleAnniversary,
+    this.onToggleChargingAuto,
   });
 
   final bool visible;
@@ -98,6 +102,10 @@ class ClockControlDock extends StatefulWidget {
 
   /// 是否处于已配对双人态（向后兼容默认 `false`）。
   final bool isCouplePaired;
+  final bool anniversaryEnabled;
+  final bool chargingAutoEnabled;
+  final VoidCallback? onToggleAnniversary;
+  final VoidCallback? onToggleChargingAuto;
 
   @override
   State<ClockControlDock> createState() => _ClockControlDockState();
@@ -133,12 +141,11 @@ class _ClockControlDockState extends State<ClockControlDock>
   ClockThemePalette get _palette =>
       widget.palette ?? ClockThemePalette.warmDefault;
 
-  Color get _pillDarkFill =>
-      Color.lerp(
-        _palette.glassFillTop,
-        _palette.glassFillBottom,
-        0.5,
-      )!.withValues(alpha: 0.72);
+  Color get _pillDarkFill => Color.lerp(
+    _palette.glassFillTop,
+    _palette.glassFillBottom,
+    0.5,
+  )!.withValues(alpha: 0.72);
 
   Color get _chipIdleFill => Color.lerp(
     _palette.glassFillTop,
@@ -798,10 +805,7 @@ class _ClockControlDockState extends State<ClockControlDock>
         },
         child: ConstrainedBox(
           constraints: const BoxConstraints(minHeight: 44),
-          child: Center(
-            widthFactor: compact ? 1.0 : null,
-            child: visualChip,
-          ),
+          child: Center(widthFactor: compact ? 1.0 : null, child: visualChip),
         ),
       ),
     );
@@ -926,7 +930,8 @@ class _ClockControlDockState extends State<ClockControlDock>
                         SizedBox(width: gap),
                         _buildQuickToggleChip(
                           key: const Key('clock_ambient_chip'),
-                          text: '海浪声: ${widget.ambientSoundEnabled ? '开' : '关'}',
+                          text:
+                              '海浪声: ${widget.ambientSoundEnabled ? '开' : '关'}',
                           semanticLabel:
                               '海浪声 ${widget.ambientSoundEnabled ? '开' : '关'}',
                           highlighted: widget.ambientSoundEnabled,
@@ -935,6 +940,35 @@ class _ClockControlDockState extends State<ClockControlDock>
                             widget.onToggleAmbientSound();
                           },
                         ),
+                        SizedBox(width: gap),
+                        _buildQuickToggleChip(
+                          key: const Key('clock_anniversary_chip'),
+                          text:
+                              '纪念副标: ${widget.anniversaryEnabled ? '开' : '关'}',
+                          semanticLabel:
+                              '纪念日副标 ${widget.anniversaryEnabled ? '开' : '关'}',
+                          highlighted: widget.anniversaryEnabled,
+                          enabled: widget.onToggleAnniversary != null,
+                          onTap: () {
+                            _dismissSourcePickerAndInteract();
+                            widget.onToggleAnniversary?.call();
+                          },
+                        ),
+                        SizedBox(width: gap),
+                        _buildQuickToggleChip(
+                          key: const Key('clock_charging_auto_chip'),
+                          text:
+                              '充电自动进入: ${widget.chargingAutoEnabled ? '开' : '关'}',
+                          semanticLabel:
+                              '充电自动进入时钟 ${widget.chargingAutoEnabled ? '开' : '关'}',
+                          highlighted: widget.chargingAutoEnabled,
+                          enabled: widget.onToggleChargingAuto != null,
+                          onTap: () {
+                            _dismissSourcePickerAndInteract();
+                            widget.onToggleChargingAuto?.call();
+                          },
+                        ),
+                        SizedBox(width: gap),
                       ],
                     ),
                   ),

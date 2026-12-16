@@ -98,7 +98,7 @@ class DotMatrixClockFace extends StatelessWidget {
                           ? '${snap.dateKey}  ·  ${snap.weekdayEnShort}  ·  ${snap.lunarText}'
                           : '${snap.dateKey}  ·  ${snap.weekdayEnShort}';
                       return Text(
-                        text,
+                        displayContext.withAnniversary(text),
                         maxLines: 1,
                         overflow: TextOverflow.ellipsis,
                         textAlign: TextAlign.center,

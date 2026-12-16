@@ -539,7 +539,7 @@ class LiquidWhisperClockFace extends StatelessWidget {
                 crossAxisAlignment: WrapCrossAlignment.center,
                 children: <Widget>[
                   Text(
-                    snap.fullMetaLine,
+                    displayContext.withAnniversary(snap.fullMetaLine),
                     maxLines: 1,
                     overflow: TextOverflow.ellipsis,
                     style: ThemeTypography.numeralStyle(
@@ -640,7 +640,7 @@ class LiquidWhisperClockFace extends StatelessWidget {
                     ),
                     SizedBox(height: 6.0 * scale),
                     Text(
-                      snap.weekdayAndLunarLine,
+                      displayContext.withAnniversary(snap.weekdayAndLunarLine),
                       maxLines: 1,
                       overflow: TextOverflow.ellipsis,
                       style: ThemeTypography.editorialCaptionStyle(
@@ -656,8 +656,11 @@ class LiquidWhisperClockFace extends StatelessWidget {
                   ],
                 );
               }
-              return Text(
-                snap.fullMetaLine,
+              return FittedBox(
+                fit: BoxFit.scaleDown,
+                alignment: Alignment.centerLeft,
+                child: Text(
+                displayContext.withAnniversary(snap.fullMetaLine),
                 maxLines: 1,
                 overflow: TextOverflow.ellipsis,
                 style: ThemeTypography.numeralStyle(
@@ -668,6 +671,7 @@ class LiquidWhisperClockFace extends StatelessWidget {
                   fontWeight: FontWeight.w400,
                   letterSpacing: 0.45 * scale,
                   height: 1.25,
+                ),
                 ),
               );
             },

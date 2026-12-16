@@ -153,7 +153,9 @@ class ClockDateSnapshot {
 
   /// 夜间护眼窗口判定：`22:00 ~ 06:30`（含 22:00 与 06:30）。
   static bool isNightCareAt(DateTime now) {
-    return now.hour >= 22 || now.hour < 6 || (now.hour == 6 && now.minute <= 30);
+    return now.hour >= 22 ||
+        now.hour < 6 ||
+        (now.hour == 6 && now.minute <= 30);
   }
 
   /// 格式化标准公历键 `YYYY.MM.DD`。
@@ -432,6 +434,7 @@ class ClockPhotoDisplayContext {
     this.photo,
     this.albumTitle = '',
     this.whispers = const <WhisperNote>[],
+    this.showAnniversarySubtitle = false,
     this.togetherDays,
     this.nearestAnniversary,
     this.locationCaption = '',
@@ -445,6 +448,7 @@ class ClockPhotoDisplayContext {
   final PhotoItem? photo;
   final String albumTitle;
   final List<WhisperNote> whispers;
+  final bool showAnniversarySubtitle;
   final int? togetherDays;
   final ResolvedAnniversary? nearestAnniversary;
   final String locationCaption;
@@ -474,6 +478,13 @@ class ClockPhotoDisplayContext {
     final days = togetherDays;
     if (days == null || days <= 0) return null;
     return isCouplePaired ? '相伴 $days 天' : '记录 $days 天';
+  }
+
+  /// Append optional context to the existing date line.
+  String withAnniversary(String date) {
+    if (!showAnniversarySubtitle) return date;
+    final suffix = togetherDaysLabel ?? anniversaryCountdownLabel;
+    return suffix == null ? date : '$date  ·  $suffix';
   }
 
   /// 最新一条正文非空的悄悄话；无悄悄话时返回 `null`。
@@ -528,6 +539,7 @@ class ClockPhotoDisplayContext {
     bool clearPhoto = false,
     String? albumTitle,
     List<WhisperNote>? whispers,
+    bool? showAnniversarySubtitle,
     int? togetherDays,
     bool clearTogetherDays = false,
     ResolvedAnniversary? nearestAnniversary,
@@ -544,6 +556,8 @@ class ClockPhotoDisplayContext {
       photo: clearPhoto ? null : (photo ?? this.photo),
       albumTitle: albumTitle ?? this.albumTitle,
       whispers: whispers ?? this.whispers,
+      showAnniversarySubtitle:
+          showAnniversarySubtitle ?? this.showAnniversarySubtitle,
       togetherDays: clearTogetherDays
           ? null
           : (togetherDays ?? this.togetherDays),
@@ -566,6 +580,7 @@ class ClockPhotoDisplayContext {
             other.photo == photo &&
             other.albumTitle == albumTitle &&
             listEquals(other.whispers, whispers) &&
+            other.showAnniversarySubtitle == showAnniversarySubtitle &&
             other.togetherDays == togetherDays &&
             other.nearestAnniversary == nearestAnniversary &&
             other.locationCaption == locationCaption &&
@@ -581,6 +596,7 @@ class ClockPhotoDisplayContext {
     photo,
     albumTitle,
     Object.hashAll(whispers),
+    showAnniversarySubtitle,
     togetherDays,
     nearestAnniversary,
     locationCaption,
