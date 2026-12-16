@@ -53,7 +53,13 @@ void main() {
                       'indexedSha256': 'a' * 64,
                     },
                 ]
-              : [],
+              : [
+                  for (final id in ['current','replaced','stale'])
+                    {
+                      'photoId':id, 'albumId':'', 'matchedField':'ocrText',
+                      if (id != 'stale') 'indexedSha256':'a' * 64,
+                    },
+                ],
         };
       }
       return {'ok': true, 'engine': 'fts5'};
@@ -110,5 +116,11 @@ void main() {
     expect(find.byKey(const ValueKey('search_result_missing')), findsNothing);
     expect(find.byKey(const ValueKey('search_result_private')), findsNothing);
     expect(find.byKey(const ValueKey('search_result_replaced')), findsNothing);
+    await tester.enterText(find.byKey(const Key('memory_search_input')), '南站');
+    await tester.pump(const Duration(milliseconds: 200));
+    await tester.pump();
+    expect(find.byKey(const ValueKey('search_result_current')), findsOneWidget);
+    expect(find.byKey(const ValueKey('search_result_replaced')), findsNothing);
+    expect(find.byKey(const ValueKey('search_result_stale')), findsNothing);
   });
 }

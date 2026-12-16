@@ -764,13 +764,13 @@ class _MemorySearchSheetBodyState extends State<_MemorySearchSheetBody> {
       if (entry == null || !_matchesAllFilters(entry.photo)) continue;
       if (!currentMatches.contains(m.photoId)) {
         final ocrTerms = m.ocrMatchedTermIndexes.toSet();
-        if (ocrTerms.isNotEmpty && (m.indexedSha256.isEmpty ||
-            entry.photo.sha256 != m.indexedSha256)) {
-          continue;
-        }
         // Older native implementations identify a single OCR term by field.
         if (terms.length == 1 && m.matchedField == 'ocrText' && !m.hasOcrTermMetadata) {
           ocrTerms.add(0);
+        }
+        if (ocrTerms.isNotEmpty && (m.indexedSha256.isEmpty ||
+            entry.photo.sha256 != m.indexedSha256)) {
+          continue;
         }
         if (ocrTerms.isEmpty || !List.generate(terms.length, (i) => i).every((i) {
           if (ocrTerms.contains(i)) return true;

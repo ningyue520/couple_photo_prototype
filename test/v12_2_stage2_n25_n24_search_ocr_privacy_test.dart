@@ -393,11 +393,13 @@ void main() {
 
       final pOld = makePhoto(
         'p_stale_old',
+        sha256: 'b' * 64,
         caption: '旧结果照片不应闪现',
         location: '北京',
       );
       final pNew = makePhoto(
         'p_fresh_new',
+        sha256: 'c' * 64,
         caption: '最新命中照片',
         location: '上海',
       );
@@ -415,6 +417,7 @@ void main() {
           return Future<List<Map<String, Object?>>>.value(<Map<String, Object?>>[
             <String, Object?>{
               'photoId': pNew.id,
+              'indexedSha256': pNew.sha256,
               'albumId': album.albumId,
               'matchedField': 'ocrText',
               'score': 99.0,
@@ -472,6 +475,7 @@ void main() {
       staleCompleter.complete(<Map<String, Object?>>[
         <String, Object?>{
           'photoId': pOld.id,
+          'indexedSha256': pOld.sha256,
           'albumId': album.albumId,
           'matchedField': 'ocrText',
           'score': 100.0,
