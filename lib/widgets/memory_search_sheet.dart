@@ -733,8 +733,9 @@ class _MemorySearchSheetBodyState extends State<_MemorySearchSheetBody> {
       return matched;
     }
 
-    final local = widget.libraryStore.searchPhotos(
-      trimmed,
+    List<({LibraryPhotoEntry entry, String matchHint})> searchCurrent(String query) =>
+        widget.libraryStore.searchPhotos(
+      query,
       userWhispersFor: (photo) => <WhisperNote>[
         ...widget.interactionStore.userWhispersFor(photo.id),
         for (final diary in _sharedDiaryFor(photo))
@@ -746,6 +747,7 @@ class _MemorySearchSheetBodyState extends State<_MemorySearchSheetBody> {
       resolvedCityFor: (photo) =>
           OfflineGeoCatalog.resolvePhoto(photo)?.city ?? photo.resolvedCity,
     );
+    final local = searchCurrent(trimmed);
     final publicById = <String, LibraryPhotoEntry>{
       for (final entry in _cachedPublicEntries) entry.photo.id: entry,
     };
@@ -755,13 +757,29 @@ class _MemorySearchSheetBodyState extends State<_MemorySearchSheetBody> {
 
     // 1. 优先纳入口径一致的原生 SQLite WAL/FTS 毫秒级命中（严格限定公开活跃相册）
     final currentMatches = local.map((hit) => hit.entry.photo.id).toSet();
+    final terms = trimmed.split(RegExp(r'\s+')).where((t) => t.isNotEmpty).take(8).toList();
+    final currentByTerm = <int, Set<String>>{};
     for (final m in nativeMatches) {
-      if (!currentMatches.contains(m.photoId) && m.matchedField != 'ocrText' &&
-          m.matchedField != 'fineTags' && m.matchedField != 'customTags') {
-        continue;
-      }
       final entry = publicById[m.photoId];
       if (entry == null || !_matchesAllFilters(entry.photo)) continue;
+      if (!currentMatches.contains(m.photoId)) {
+        final ocrTerms = m.ocrMatchedTermIndexes.toSet();
+        if (ocrTerms.isNotEmpty && (m.indexedSha256.isEmpty ||
+            entry.photo.sha256 != m.indexedSha256)) {
+          continue;
+        }
+        // Older native implementations identify a single OCR term by field.
+        if (terms.length == 1 && m.matchedField == 'ocrText' && !m.hasOcrTermMetadata) {
+          ocrTerms.add(0);
+        }
+        if (ocrTerms.isEmpty || !List.generate(terms.length, (i) => i).every((i) {
+          if (ocrTerms.contains(i)) return true;
+          return currentByTerm.putIfAbsent(i, () => searchCurrent(terms[i])
+              .map((hit) => hit.entry.photo.id).toSet()).contains(m.photoId);
+        })) {
+          continue;
+        }
+      }
       if (!seenIds.add(entry.photo.id)) continue;
       final hint = switch (m.matchedField) {
         'ocrText' => '图片文字命中',
@@ -798,15 +816,6 @@ class _MemorySearchSheetBodyState extends State<_MemorySearchSheetBody> {
     // 3. 单词查询结合 VisionCategory 自然词与拼音关键词补全离线 autoTags（多词查询严守 AND 交集不越界）
     final isSingleTerm = !trimmed.contains(RegExp(r'\s+'));
     if (isSingleTerm) {
-      final term = trimmed.toLowerCase();
-      for (final entry in _cachedPublicEntries) {
-        final p = entry.photo;
-        if ((p.customTags.any((t) => t.toLowerCase().contains(term)) ||
-            p.fineTags.any((t) => t.toLowerCase().contains(term))) &&
-            _matchesAllFilters(p) && seenIds.add(p.id)) {
-          merged.add((entry: entry, matchHint: '标签 · $trimmed'));
-        }
-      }
       final matchedCats = _matchVisionCategories(trimmed);
       for (final cat in matchedCats) {
         final catEntries =

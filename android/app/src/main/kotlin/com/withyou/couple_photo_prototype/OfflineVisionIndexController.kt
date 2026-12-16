@@ -703,6 +703,8 @@ class OfflineVisionIndexController(
                             "photoId" to it.photoId,
                             "albumId" to it.albumId,
                             "matchedField" to it.matchedField,
+                            "ocrMatchedTermIndexes" to it.ocrMatchedTermIndexes,
+                            "indexedSha256" to it.indexedSha256,
                         )
                     },
                     "engine" to res.engine.wireName,

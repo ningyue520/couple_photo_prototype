@@ -223,11 +223,17 @@ class SearchIndexMatch {
     required this.photoId,
     required this.albumId,
     required this.matchedField,
+    this.ocrMatchedTermIndexes = const <int>[],
+    this.indexedSha256 = '',
+    this.hasOcrTermMetadata = false,
   });
 
   final String photoId;
   final String albumId;
   final String matchedField;
+  final List<int> ocrMatchedTermIndexes;
+  final String indexedSha256;
+  final bool hasOcrTermMetadata;
 
   static SearchIndexMatch? fromRaw(Object? raw) {
     if (raw is! Map) return null;
@@ -239,6 +245,11 @@ class SearchIndexMatch {
       photoId: photoId,
       albumId: albumId,
       matchedField: matchedField.isEmpty ? 'caption' : matchedField,
+      ocrMatchedTermIndexes: raw['ocrMatchedTermIndexes'] is List
+          ? (raw['ocrMatchedTermIndexes'] as List).whereType<int>().where((i) => i >= 0 && i < 8).toList(growable: false)
+          : const <int>[],
+      indexedSha256: raw['indexedSha256']?.toString() ?? '',
+      hasOcrTermMetadata: raw.containsKey('ocrMatchedTermIndexes'),
     );
   }
 }

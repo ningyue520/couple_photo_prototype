@@ -38,6 +38,8 @@ class LibrarySearchIndexDb(context: Context) : SQLiteOpenHelper(
         val photoId: String,
         val albumId: String,
         val matchedField: String,
+        val ocrMatchedTermIndexes: List<Int> = emptyList(),
+        val indexedSha256: String = "",
     )
 
     data class QueryResult(
@@ -484,7 +486,9 @@ class LibrarySearchIndexDb(context: Context) : SQLiteOpenHelper(
                     customTags = cursor.getString(9).orEmpty(),
                     ocrText = cursor.getString(10).orEmpty(),
                 )
-                out.add(SearchMatch(photoId = photoId, albumId = albumId, matchedField = matchedField))
+                out.add(SearchMatch(photoId = photoId, albumId = albumId, matchedField = matchedField,
+                    ocrMatchedTermIndexes = SearchIndexTokenizer.ocrMatchedTermIndexes(rawQuery, cursor.getString(10).orEmpty()),
+                    indexedSha256 = cursor.getString(11).orEmpty()))
             }
         }
         return out
@@ -504,7 +508,7 @@ class LibrarySearchIndexDb(context: Context) : SQLiteOpenHelper(
         val args = likePatterns + facetArgs + limit.toString()
         val sql =
             """
-            SELECT p.photo_id, p.album_id, p.caption, p.location, p.weather_tag, p.whispers_text, p.auto_tags_text, p.date_label, p.fine_labels, p.custom_tags, p.ocr_text
+            SELECT p.photo_id, p.album_id, p.caption, p.location, p.weather_tag, p.whispers_text, p.auto_tags_text, p.date_label, p.fine_labels, p.custom_tags, p.ocr_text, p.sha256
             FROM ${SearchIndexTokenizer.TABLE_PHOTOS} p
             WHERE $whereClause
             ORDER BY p.taken_at_ms DESC
@@ -528,7 +532,9 @@ class LibrarySearchIndexDb(context: Context) : SQLiteOpenHelper(
                     customTags = cursor.getString(9).orEmpty(),
                     ocrText = cursor.getString(10).orEmpty(),
                 )
-                out.add(SearchMatch(photoId = photoId, albumId = albumId, matchedField = matchedField))
+                out.add(SearchMatch(photoId = photoId, albumId = albumId, matchedField = matchedField,
+                    ocrMatchedTermIndexes = SearchIndexTokenizer.ocrMatchedTermIndexes(rawQuery, cursor.getString(10).orEmpty()),
+                    indexedSha256 = cursor.getString(11).orEmpty()))
             }
         }
         return out

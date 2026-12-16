@@ -215,7 +215,7 @@ object SearchIndexTokenizer {
         }
         val extraWhere = if (extraWhereClause.isBlank()) "" else " AND ($extraWhereClause)"
         return """
-            SELECT p.photo_id, p.album_id, p.caption, p.location, p.weather_tag, p.whispers_text, p.auto_tags_text, p.date_label, p.fine_labels, p.custom_tags, p.ocr_text
+            SELECT p.photo_id, p.album_id, p.caption, p.location, p.weather_tag, p.whispers_text, p.auto_tags_text, p.date_label, p.fine_labels, p.custom_tags, p.ocr_text, p.sha256
             FROM $ftsTable
             INNER JOIN $TABLE_PHOTOS p ON p.photo_id = $ftsTable.photo_id
             WHERE $ftsTable MATCH ?$extraWhere
@@ -656,6 +656,12 @@ object SearchIndexTokenizer {
             }
         }
 
+        val commonFields = listOf(caption, location, autoTagsText, whispersText, weatherTag, dateLabel, customTags, fineLabels)
+        val ocr = normalizeText(ocrText)
+        if (terms.any { term ->
+            ocr.contains(term) && commonFields.none { normalizeText(it).contains(term) }
+        }) return FIELD_OCR
+
         return when {
             matchesField(caption) -> FIELD_CAPTION
             matchesField(location) -> FIELD_LOCATION
@@ -676,6 +682,16 @@ object SearchIndexTokenizer {
             matchesFieldByPinyin(dateLabel) -> FIELD_DATE
             else -> FIELD_CAPTION
         }
+    }
+
+    fun ocrMatchedTermIndexes(rawQuery: String, ocrText: String): List<Int> {
+        val ocr = normalizeText(ocrText)
+        if (ocr.isEmpty()) return emptyList()
+        return rawQuery.trim().split(Regex("\\s+"))
+            .filter { it.isNotEmpty() }.take(8)
+            .mapIndexedNotNull { index, term ->
+                if (normalizeText(term).let { it.isNotEmpty() && ocr.contains(it) }) index else null
+            }
     }
 
     /**
