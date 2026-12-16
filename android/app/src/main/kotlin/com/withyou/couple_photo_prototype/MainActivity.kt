@@ -47,12 +47,12 @@ class MainActivity : FlutterFragmentActivity() {
         // Dedicated single-thread executor for enter/exitStorageFreeze so UI thread never blocks on 10s lock wait.
         private val freezeExecutor = Executors.newSingleThreadExecutor()
         private val storageGate = StorageMaintenanceGate()
-        private val VALID_STORAGE_FILE_NAME_REGEX = Regex("^(?:library_state|memories_state|rituals_state|widget_snapshot)\\.json$")
+        private val VALID_STORAGE_FILE_NAME_REGEX = Regex("^(?:library_state|memories_state|rituals_state|widget_snapshot|motion_playback_preferences)\\.json$")
 
         /**
          * 严格白名单校验存储文件名（纯函数，支持 JVM 单测直接调用）：
          * - `raw == null` 向后兼容默认返回 `"memories_state.json"`；
-         * - 仅放行 `library_state.json` / `memories_state.json` / `rituals_state.json` / `widget_snapshot.json`，
+         * - 仅放行应用状态、桌面组件快照与实况播放偏好文件，
          *   彻底拒绝暗室文件（`vault_header.json` / `vault_state_*.enc` / `.vault_hmac_fallback`）、事务日志（`restore_tx.json`）及路径穿越。
          */
         internal fun validateStorageFileName(raw: String?): String? {

@@ -2456,7 +2456,9 @@ void main() {
               ),
             );
             // 推进让首帧后自动调用 prepare 挂起在 prepareCompleter
-            await _pumpFrames(tester, 200);
+            await _pumpFrames(tester, 300);
+            expect(prepareCount, 0);
+            await _pumpFrames(tester, 100);
             expect(prepareCount, 1);
 
             // 在 prepare 尚未完成时触发竞态操作

@@ -156,7 +156,7 @@ class _MotionTextureFadeOverlayState extends State<_MotionTextureFadeOverlay> {
         opacity: _opacity,
         duration: widget.reduceMotion
             ? Duration.zero
-            : const Duration(milliseconds: 120),
+            : const Duration(milliseconds: 180),
         curve: Curves.easeOut,
         child: Center(
           child: AspectRatio(

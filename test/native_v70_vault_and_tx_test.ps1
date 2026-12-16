@@ -90,6 +90,9 @@ $compiler = @(
 ) -join ';'
 
 $temp = Join-Path ([IO.Path]::GetTempPath()) ('v70-vault-tx-test-' + [guid]::NewGuid())
+$temp = [IO.Path]::GetFullPath($temp)
+$tempRoot = [IO.Path]::GetFullPath([IO.Path]::GetTempPath()).TrimEnd([IO.Path]::DirectorySeparatorChar) + [IO.Path]::DirectorySeparatorChar
+if (-not $temp.StartsWith($tempRoot, [StringComparison]::OrdinalIgnoreCase)) { throw 'Invalid test temporary directory' }
 New-Item -ItemType Directory $temp | Out-Null
 try {
     $jsonStubKt = Join-Path $temp 'OrgJsonStub.kt'
@@ -1926,9 +1929,9 @@ object V70VaultAndTxTest {
         // 7. 协同验证 sanitizeStorageFileName / MotionPhotoParser EOI 短路与跨分片 UTF-8 XMP / MediaFingerprintMath
         // =====================================================================
         run {
-            // 7a. MainActivity.validateStorageFileName 严格 4 文件白名单拦截（P0-2 封堵暗室与事务文件越权读写）
+            // 7a. MainActivity.validateStorageFileName uses a strict file allowlist.
             assertTrue("validateStorageFileName(null) keeps legacy default", ExtractedMainActivityValidator.validateStorageFileName(null) == "memories_state.json")
-            for (allowed in listOf("library_state.json", "memories_state.json", "rituals_state.json", "widget_snapshot.json")) {
+            for (allowed in listOf("library_state.json", "memories_state.json", "rituals_state.json", "widget_snapshot.json", "motion_playback_preferences.json")) {
                 assertTrue("validateStorageFileName accepts allowed '$allowed'", ExtractedMainActivityValidator.validateStorageFileName(allowed) == allowed)
             }
             for (evil in listOf(

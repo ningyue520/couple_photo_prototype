@@ -679,10 +679,14 @@ extension _PhotoViewerPart06 on _PhotoViewerPageState {
       onLongPressMoveUpdate: _handleLongPressMove,
       onLongPressEnd: (_) => _handleLongPressEnd(),
       onLongPressCancel: _handleLongPressEnd,
-      child: NotificationListener<ScrollEndNotification>(
+      child: NotificationListener<ScrollNotification>(
         onNotification: (notification) {
           if (notification.metrics.axis == Axis.horizontal) {
-            _maybeAutoPlayCurrentLivePhoto();
+            if (notification is ScrollStartNotification) {
+              _stopLivePhotoPlayback(clearAutoPlayMark: true);
+            } else if (notification is ScrollEndNotification) {
+              _scheduleAutoPlayCurrentLivePhoto();
+            }
           }
           return false;
         },

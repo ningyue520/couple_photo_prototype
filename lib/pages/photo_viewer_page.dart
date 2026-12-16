@@ -20,6 +20,8 @@ import '../services/diagnostic_log_service.dart';
 import '../services/haptics_service.dart';
 import '../services/memory_interaction_store.dart';
 import '../services/motion_player_service.dart';
+import '../services/motion_loop_governor.dart';
+import '../services/motion_playback_preferences.dart';
 import '../services/rituals_store.dart';
 import '../services/sound_service.dart';
 import '../services/sync/couple_space_store.dart';
@@ -186,11 +188,15 @@ class _PhotoViewerPageState extends State<PhotoViewerPage>
   late final ValueNotifier<bool> _isRouteHidingNotifier;
   late final Listenable _motionControlListenable;
   StreamSubscription<MotionPlayerEvent>? _motionEventSub;
-  Timer? _motionAutoPlayTimer;
+  final _motionGovernor = MotionLoopGovernor();
+  final _motionPrefs = MotionPlaybackPreferences.instance;
+  bool _loopingLive = false;
+  bool _previewLive = false;
+  bool _loopSleeping = false;
   Timer? _motionFirstFrameFallbackTimer;
   Timer? _motionFadeDisposeTimer;
   int _motionSessionGen = 0;
-  late final int _motionOwnerToken;
+  late int _motionOwnerToken;
   String? _autoPlayedLivePhotoId;
   _PullTransformState _pullResetStart = _PullTransformState.zero;
   bool _isPullResetting = false;
@@ -362,6 +368,7 @@ class _PhotoViewerPageState extends State<PhotoViewerPage>
       _releaseMedia = MediaReferenceGuard.acquire();
     }
     _motionOwnerToken = MotionPlayerService.instance.acquireOwnerToken();
+    unawaited(_motionPrefs.load());
     _coViewSessionId =
         'coview_${DateTime.now().millisecondsSinceEpoch}';
     _currentIndex = widget.initialIndex.clamp(
@@ -528,7 +535,8 @@ class _PhotoViewerPageState extends State<PhotoViewerPage>
     super.didChangeDependencies();
     _cachedImageConfig = createLocalImageConfiguration(context);
     _attachRouteEntranceObserver();
-    if (AppMotion.reduceMotionOf(context)) {
+    if (ModalRoute.isCurrentOf(context) == false ||
+        (AppMotion.reduceMotionOf(context) && (_loopingLive || _previewLive))) {
       _stopLivePhotoPlayback();
     }
     _syncBackTiltSensorSubscription();
@@ -570,7 +578,7 @@ class _PhotoViewerPageState extends State<PhotoViewerPage>
     _pureRotationHintTimer = null;
     _coViewSyncWaitTimer?.cancel();
     _coViewSyncWaitTimer = null;
-    _motionAutoPlayTimer?.cancel();
+    _motionGovernor.cancel();
     _motionFirstFrameFallbackTimer?.cancel();
     _motionFadeDisposeTimer?.cancel();
     _motionSessionGen += 1;

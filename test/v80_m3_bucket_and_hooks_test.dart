@@ -644,7 +644,7 @@ void main() {
   );
 
   testWidgets(
-    '3. #50/#52/#53 看图页精修：自动有声播实况 + 零独立播放/声音钮 + 长按重播 + 双击心动不放大 + 背面键盘弹起不丢焦点',
+    '3. #50/#52/#53 看图页精修：自动静音预览实况 + 零独立播放/声音钮 + 长按重播 + 双击心动不放大 + 背面键盘弹起不丢焦点',
     (tester) async {
       tester.view.physicalSize = const Size(390, 844);
       tester.view.devicePixelRatio = 1.0;
@@ -722,13 +722,13 @@ void main() {
             },
           ),
         );
-        await _pumpFrames(tester, 180);
+        await _pumpFrames(tester, 400);
 
-        // 1. 进页自动有声播放（muted: false），画面彻底移除独立播放按钮与声音开关按钮
+        // 1. 停稳后自动静音预览（muted: true），画面彻底移除独立播放按钮与声音开关按钮
         expect(find.byKey(const Key('viewer_motion_toggle_btn')), findsNothing);
         expect(find.byKey(const Key('viewer_motion_sound_btn')), findsNothing);
         final firstPrepare = motionCalls.firstWhere((c) => c.method == 'prepare');
-        expect((firstPrepare.arguments as Map)['muted'], isFalse);
+        expect((firstPrepare.arguments as Map)['muted'], isTrue);
         expect(
           motionCalls.any(
             (c) =>

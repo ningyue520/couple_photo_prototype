@@ -30,6 +30,7 @@ extension _PhotoViewerPart02 on _PhotoViewerPageState {
           mountTexture: true,
         );
       case MotionPlayerEventType.completed:
+        _motionGovernor.cancel();
         _motionFirstFrameFallbackTimer?.cancel();
         _motionFirstFrameFallbackTimer = null;
         final int completedTextureId = event.textureId;
@@ -39,7 +40,7 @@ extension _PhotoViewerPart02 on _PhotoViewerPageState {
           hasFirstFrame: false,
         );
         _motionFadeDisposeTimer?.cancel();
-        _motionFadeDisposeTimer = Timer(const Duration(milliseconds: 160), () {
+        _motionFadeDisposeTimer = Timer(const Duration(milliseconds: 180), () {
           _motionFadeDisposeTimer = null;
           if (!mounted || gen != _motionSessionGen) return;
           final latest = _motionState.value;
@@ -57,7 +58,17 @@ extension _PhotoViewerPart02 on _PhotoViewerPageState {
           );
         });
       case MotionPlayerEventType.error:
-        _stopLivePhotoPlayback();
+        _recoverLivePhoto();
+    }
+  }
+
+  void _recoverLivePhoto() {
+    final photo = _currentPhotoOrNull();
+    final retry = _loopingLive && photo?.id == _motionState.value.photoId;
+    _stopLivePhotoPlayback();
+    // A failed silent loop can retry once, never with unsolicited audio.
+    if (retry && photo != null) {
+      unawaited(_startLivePhotoPlayback(photo, isManualReplay: false));
     }
   }
 
@@ -66,8 +77,10 @@ extension _PhotoViewerPart02 on _PhotoViewerPageState {
     bool pauseBeforeDispose = false,
     bool resetAnimatedImagePause = false,
   }) {
-    _motionAutoPlayTimer?.cancel();
-    _motionAutoPlayTimer = null;
+    _motionGovernor.cancel();
+    _loopSleeping = false;
+    _loopingLive = false;
+    _previewLive = false;
     _motionFirstFrameFallbackTimer?.cancel();
     _motionFirstFrameFallbackTimer = null;
     _motionFadeDisposeTimer?.cancel();
@@ -89,6 +102,9 @@ extension _PhotoViewerPart02 on _PhotoViewerPageState {
       _motionState.value = _MotionPlaybackState(
         isAnimatedImagePaused: nextAnimPaused,
       );
+    }
+    if (prev.isLivePlaying && prevTextureId == null) {
+      unawaited(MotionPlayerService.instance.disposeTexture(null, _motionOwnerToken));
     }
     if (prevTextureId != null) {
       if (pauseBeforeDispose) {
@@ -762,6 +778,7 @@ extension _PhotoViewerPart02 on _PhotoViewerPageState {
 
   void _onPointerDown(PointerDownEvent event) {
     _activePointers += 1;
+    if (_loopingLive) _motionGovernor.touch();
     if (_activePointers == 1 && !_isPopping) {
       if (_pinNoteModeActive || _darkroomSheetOpen || _isScrubbingFilmstrip || _isTouchingFilmstrip) {
         _trackingPointer = null;
@@ -1099,6 +1116,9 @@ extension _PhotoViewerPart02 on _PhotoViewerPageState {
       return;
     }
     // 极净手势契约：单击照片（含上下留白）一律仅切换纯净模式，禁止点击留白直接退出看图页。
+    if (_loopSleeping && _motionPrefs.looping) {
+      unawaited(_startLivePhotoPlayback(currentPhoto, isManualReplay: false, loop: true));
+    }
     _setPureMode(_showOverlay);
   }
 

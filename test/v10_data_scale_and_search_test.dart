@@ -6,6 +6,7 @@ import 'package:couple_photo_prototype/models/voice_note_model.dart';
 import 'package:couple_photo_prototype/services/album_library_store.dart';
 import 'package:couple_photo_prototype/services/media_import_service.dart';
 import 'package:couple_photo_prototype/services/memory_interaction_store.dart';
+import 'package:couple_photo_prototype/services/motion_playback_preferences.dart';
 import 'package:couple_photo_prototype/services/offline_vision_service.dart';
 import 'package:couple_photo_prototype/theme/app_theme.dart';
 import 'package:couple_photo_prototype/theme/gallery_theme_pack.dart';
@@ -733,6 +734,15 @@ void main() {
       expect(auditCalls, 0);
       expect(find.byKey(const Key('settings_v10_experience_section')), findsOneWidget);
       expect(find.byKey(const Key('settings_version_footer')), findsOneWidget);
+
+      final preview = find.byKey(const Key('settings_live_auto_preview_switch'));
+      await tester.ensureVisible(preview);
+      await _pumpFrames(tester, 120);
+      for (final enabled in [false, true]) {
+        await tester.tap(preview);
+        await _pumpFrames(tester, 120);
+        expect(MotionPlaybackPreferences.instance.autoPreview, enabled);
+      }
 
       // 切换 5 枚 V10 体验精修开关验证双向绑定
       for (final keyName in const <String>[

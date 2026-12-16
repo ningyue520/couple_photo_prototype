@@ -1,3 +1,4 @@
+import 'dart:async';
 import 'dart:math' as math;
 
 import 'package:flutter/services.dart';
@@ -6,6 +7,7 @@ import 'package:material_ui/material_ui.dart';
 import '../models/album_model.dart';
 import '../services/album_library_store.dart';
 import '../services/memory_interaction_store.dart';
+import '../services/motion_playback_preferences.dart';
 import '../services/sync/couple_space_store.dart';
 import '../theme/app_motion.dart';
 import '../theme/app_theme.dart';
@@ -75,6 +77,7 @@ class _MotionMomentsPageState extends State<MotionMomentsPage> {
   void initState() {
     super.initState();
     _mergedListenable = _createMergedListenable();
+    unawaited(MotionPlaybackPreferences.instance.load());
   }
 
   @override
@@ -89,6 +92,7 @@ class _MotionMomentsPageState extends State<MotionMomentsPage> {
   Listenable _createMergedListenable() => Listenable.merge(<Listenable>[
     widget.libraryStore,
     widget.interactionStore.totalExtraHeartsNotifier,
+    MotionPlaybackPreferences.instance,
   ]);
 
   List<int> _columnOptionsForSpec(AppWindowSpec spec, double availW) {
@@ -798,6 +802,26 @@ class _MotionMomentsPageState extends State<MotionMomentsPage> {
                                   ],
                                 ],
                               ),
+                              if (liveCount > 0 && !_isSelecting)
+                                Align(
+                                  alignment: Alignment.centerLeft,
+                                  child: TextButton.icon(
+                                    key: const Key('motion_moments_live_mode'),
+                                    style: TextButton.styleFrom(
+                                      foregroundColor: theme.accent,
+                                    ),
+                                    onPressed: _batchBusy ? null : () {
+                                      final prefs = MotionPlaybackPreferences.instance;
+                                      unawaited(prefs.setLooping(!prefs.looping));
+                                    },
+                                    icon: Icon(MotionPlaybackPreferences.instance.looping
+                                        ? Icons.repeat_rounded
+                                        : Icons.play_arrow_rounded, size: 18),
+                                    label: Text(MotionPlaybackPreferences.instance.looping
+                                        ? '实况：柔滑循环'
+                                        : '实况：单次原声'),
+                                  ),
+                                ),
                               const SizedBox(height: 12),
                               MediaQuery.withClampedTextScaling(
                                 maxScaleFactor: 1.15,

@@ -22,6 +22,7 @@ class ViewerTopOverlayBar extends StatelessWidget {
     required this.onBackTap,
     required this.onMoreTap,
     this.onDarkroomInfoTap,
+    this.liveMode,
     this.extraTrailingActions = const <Widget>[],
     this.moreButtonKey,
     this.isMoreMenuOpen = false,
@@ -30,6 +31,7 @@ class ViewerTopOverlayBar extends StatelessWidget {
   final bool visible;
   final bool isFlipped;
   final String indexText;
+  final Widget? liveMode;
   final AdaptivePhotoTheme theme;
   final VoidCallback onBackTap;
   final VoidCallback onMoreTap;
@@ -125,13 +127,19 @@ class ViewerTopOverlayBar extends StatelessWidget {
                                   padding: const EdgeInsets.symmetric(
                                     horizontal: 12,
                                   ),
-                                  child: Text(
-                                    indexText,
-                                    style: ThemeTypography.monoMetaStyle(
-                                      color: theme.textPrimary,
-                                      fontSize: 11.5,
-                                      letterSpacing: 1.2,
-                                    ),
+                                  child: Row(
+                                    mainAxisSize: MainAxisSize.min,
+                                    children: [
+                                      ?liveMode,
+                                      Text(
+                                        indexText,
+                                        style: ThemeTypography.monoMetaStyle(
+                                          color: theme.textPrimary,
+                                          fontSize: 11.5,
+                                          letterSpacing: 1.2,
+                                        ),
+                                      ),
+                                    ],
                                   ),
                                 ),
                               ),

@@ -1087,6 +1087,14 @@ void main() {
       expect(find.byKey(const ValueKey<String>('motion_badge_mm_live_1')), findsOneWidget);
       expect(find.byKey(const ValueKey<String>('motion_badge_mm_gif_1')), findsOneWidget);
 
+      final mode = find.byKey(const Key('motion_moments_live_mode'));
+      await tester.tap(mode);
+      await tester.pump();
+      expect(find.text('实况：柔滑循环'), findsOneWidget);
+      await tester.tap(mode);
+      await tester.pump();
+      expect(find.text('实况：单次原声'), findsOneWidget);
+
       // 子筛选：仅看实况 LIVE
       await tester.tap(find.byKey(const Key('motion_filter_live')));
       await _pumpFrames(tester, 300);
@@ -1286,6 +1294,17 @@ void main() {
       final loopPrepare = calls.lastWhere((c) => c.method == 'prepare');
       expect((loopPrepare.arguments as Map)['muted'], isTrue);
       expect((loopPrepare.arguments as Map)['looping'], isTrue);
+      eventSink!.success({'textureId': 102, 'type': 'first_frame'});
+      await tester.pump();
+      await tester.pump(const Duration(milliseconds: 4999));
+      expect(find.byType(Texture), findsOneWidget);
+      await tester.pump(const Duration(milliseconds: 1));
+      expect(calls.any((c) => c.method == 'pause' &&
+          (c.arguments as Map)['textureId'] == 102), isTrue);
+      await tester.pump(const Duration(milliseconds: 200));
+      expect(find.byType(Texture), findsNothing);
+      expect(calls.any((c) => c.method == 'dispose' &&
+          (c.arguments as Map)['textureId'] == 102), isTrue);
 
       await tester.tap(liveMode);
       await tester.pump();

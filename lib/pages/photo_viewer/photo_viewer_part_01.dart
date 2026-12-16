@@ -194,14 +194,7 @@ extension _PhotoViewerPart01 on _PhotoViewerPageState {
     _syncZoomHandle(_currentIndex, resolveAspect: true);
     _precacheNeighbors(_currentIndex);
     _scheduleFlipPeekIfNeeded();
-    _maybeAutoPlayCurrentLivePhoto();
-    if (!_isRouteHidingNotifier.value &&
-        !_motionState.value.isLivePlaying &&
-        _currentPhotoOrNull()?.isLivePhoto == true) {
-      _scheduleAutoPlayCurrentLivePhoto(
-        delay: const Duration(milliseconds: 60),
-      );
-    }
+    _scheduleAutoPlayCurrentLivePhoto();
   }
 
   void _triggerPureRotationHint({
@@ -1005,7 +998,9 @@ extension _PhotoViewerPart01 on _PhotoViewerPageState {
     if (_currentImageScale() > 1.04 || _isZoomedNotifier.value) {
       return false;
     }
-    if (!_isPageSettled()) {
+    if (ModalRoute.isCurrentOf(context) == false ||
+        (_pageController.hasClients && _pageController.position.isScrollingNotifier.value) ||
+        !_isPageSettled()) {
       return false;
     }
     return true;
@@ -1046,7 +1041,7 @@ extension _PhotoViewerPart01 on _PhotoViewerPageState {
         _clearReactions();
         _stopLivePhotoPlayback();
       } else {
-        _maybeAutoPlayCurrentLivePhoto();
+        _scheduleAutoPlayCurrentLivePhoto();
       }
     }
     _syncBackTiltSensorSubscription();
@@ -1058,39 +1053,48 @@ extension _PhotoViewerPart01 on _PhotoViewerPageState {
     _applyRouteHidingState(hiding);
   }
 
-  void _scheduleAutoPlayCurrentLivePhoto({
-    Duration delay = const Duration(milliseconds: 60),
-  }) {
-    _motionAutoPlayTimer?.cancel();
-    if (!mounted) return;
-    _motionAutoPlayTimer = Timer(delay, () {
-      _motionAutoPlayTimer = null;
-      _maybeAutoPlayCurrentLivePhoto();
+  void _scheduleAutoPlayCurrentLivePhoto() {
+    final photo = _currentPhotoOrNull();
+    if (photo == null || !photo.hasLocalMotionVideo ||
+        _autoPlayedLivePhotoId == photo.id) {
+      return;
+    }
+    final generation = _motionSessionGen;
+    _motionGovernor.afterRest(() async {
+      await _motionPrefs.load();
+      if (!mounted || generation != _motionSessionGen ||
+          !_motionPrefs.autoPreview || _activePointers != 0 ||
+          _isScrubbingFilmstrip || _isTouchingFilmstrip ||
+          _autoPlayedLivePhotoId == photo.id ||
+          _currentPhotoOrNull()?.id != photo.id) {
+        return;
+      }
+      await _startLivePhotoPlayback(photo, isManualReplay: false,
+          loop: _motionPrefs.looping);
     });
   }
 
-  void _maybeAutoPlayCurrentLivePhoto() {
-    if (!mounted) return;
-    final photo = _currentPhotoOrNull();
-    if (photo == null || !photo.isLivePhoto || !photo.hasLocalMotionVideo) {
-      return;
-    }
-    if (_autoPlayedLivePhotoId == photo.id) return;
-    if (!_canPlayLivePhotoNow(photo, ignoreReduceMotion: false)) return;
-    unawaited(_startLivePhotoPlayback(photo, isManualReplay: false));
+  void _changeLiveMode(PhotoItem photo) {
+    final loop = !_motionPrefs.looping;
+    unawaited(_motionPrefs.setLooping(loop));
+    unawaited(_startLivePhotoPlayback(photo, isManualReplay: !loop, loop: loop));
   }
 
   Future<void> _startLivePhotoPlayback(
     PhotoItem photo, {
     required bool isManualReplay,
+    bool loop = false,
   }) async {
     if (!mounted || !photo.isLivePhoto || !photo.hasLocalMotionVideo) return;
     if (!_canPlayLivePhotoNow(photo, ignoreReduceMotion: isManualReplay)) {
       return;
     }
 
-    _motionAutoPlayTimer?.cancel();
-    _motionAutoPlayTimer = null;
+    _motionGovernor.cancel();
+    _loopingLive = loop;
+    _previewLive = !isManualReplay && !loop;
+    _loopSleeping = false;
+    _motionOwnerToken = MotionPlayerService.instance.acquireOwnerToken();
     _motionFirstFrameFallbackTimer?.cancel();
     _motionFirstFrameFallbackTimer = null;
     _motionFadeDisposeTimer?.cancel();
@@ -1106,17 +1110,23 @@ extension _PhotoViewerPart01 on _PhotoViewerPageState {
       isAnimatedImagePaused: _motionState.value.isAnimatedImagePaused,
     );
 
-    // 默认有声直接播放，由系统音量自然控制，画面零多余开关按钮
+    // A stalled prepare must not retain the application's only surface.
+    _motionFirstFrameFallbackTimer = Timer(const Duration(seconds: 5), () {
+      if (mounted && gen == _motionSessionGen) _stopLivePhotoPlayback();
+    });
     final session = await MotionPlayerService.instance.prepare(
       photo.motionVideoPath!,
-      muted: false,
-      looping: false,
+      muted: !isManualReplay,
+      looping: loop,
       ownerToken: _motionOwnerToken,
       motionWidth: photo.motionWidth,
       motionHeight: photo.motionHeight,
       motionRotation: photo.motionRotation,
     );
 
+    if (gen == _motionSessionGen) {
+      _motionFirstFrameFallbackTimer?.cancel();
+    }
     if (!mounted ||
         gen != _motionSessionGen ||
         _currentPhotoOrNull()?.id != photo.id ||
@@ -1138,14 +1148,7 @@ extension _PhotoViewerPart01 on _PhotoViewerPageState {
     }
 
     if (session == null) {
-      _motionState.value = _motionState.value.copyWith(
-        clearTexture: true,
-        clearPhotoId: true,
-        clearAspectRatio: true,
-        isLivePlaying: false,
-        hasFirstFrame: false,
-        mountTexture: false,
-      );
+      _recoverLivePhoto();
       return;
     }
 
@@ -1165,35 +1168,31 @@ extension _PhotoViewerPart01 on _PhotoViewerPageState {
       return;
     }
     if (!started) {
-      unawaited(MotionPlayerService.instance.disposeTexture(session.textureId));
-      _motionState.value = _motionState.value.copyWith(
-        clearTexture: true,
-        clearPhotoId: true,
-        clearAspectRatio: true,
-        isLivePlaying: false,
-        hasFirstFrame: false,
-        mountTexture: false,
-      );
+      _recoverLivePhoto();
       return;
     }
 
-    // 280ms 首帧安全兜底：防止个别老设备/模拟器未回调 first_frame 导致画面停留在静帧
-    _motionFirstFrameFallbackTimer?.cancel();
-    _motionFirstFrameFallbackTimer = Timer(
-      const Duration(milliseconds: 280),
-      () {
-        _motionFirstFrameFallbackTimer = null;
-        if (!mounted || gen != _motionSessionGen) return;
-        final latest = _motionState.value;
-        if (latest.textureId == session.textureId &&
-            latest.isLivePlaying &&
-            !latest.hasFirstFrame) {
-          _motionState.value = latest.copyWith(
-            hasFirstFrame: true,
-            mountTexture: true,
-          );
-        }
-      },
-    );
+    if (!_motionState.value.isLivePlaying) return;
+    // Keep the still visible until the platform confirms actual rendering.
+    if (!_motionState.value.hasFirstFrame) {
+      _motionFirstFrameFallbackTimer = Timer(const Duration(seconds: 2), () {
+        if (mounted && gen == _motionSessionGen) _recoverLivePhoto();
+      });
+    }
+    if (!isManualReplay) {
+      _motionGovernor.limit(
+        looping: loop,
+        durationMs: session.durationMs,
+        stop: () {
+          if (!mounted || gen != _motionSessionGen) return;
+          _loopSleeping = loop;
+          unawaited(MotionPlayerService.instance.pause(session.textureId));
+          _onMotionPlayerEvent(MotionPlayerEvent(
+            textureId: session.textureId,
+            type: MotionPlayerEventType.completed,
+          ));
+        },
+      );
+    }
   }
 }

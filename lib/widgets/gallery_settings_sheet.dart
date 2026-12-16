@@ -17,6 +17,7 @@ import '../services/diagnostic_log_service.dart';
 import '../services/duplicate_photo_merge_service.dart';
 import '../services/media_import_service.dart';
 import '../services/memory_interaction_store.dart';
+import '../services/motion_playback_preferences.dart';
 import 'settings/settings_storage_slim_sheet.dart';
 import 'settings/settings_vision_health_tile.dart';
 import '../services/offline_vision_service.dart';
@@ -233,6 +234,7 @@ class _GallerySettingsSheetContentState
     _mergedListenable = Listenable.merge(<Listenable>[
       widget.libraryStore,
       widget.interactionStore,
+      MotionPlaybackPreferences.instance,
       visionService.enabledNotifier,
       visionService.progressNotifier,
       visionService.isRunningNotifier,
@@ -244,6 +246,7 @@ class _GallerySettingsSheetContentState
   @override
   void didChangeDependencies() {
     super.didChangeDependencies();
+    unawaited(MotionPlaybackPreferences.instance.load());
     final resolvedVault = _resolveVaultStore(listen: true);
     if (_mergedListenable == null || !identical(resolvedVault, _cachedVaultStore)) {
       _rebuildMergedListenable(resolvedVault);
@@ -2164,6 +2167,20 @@ class _GallerySettingsSheetContentState
           onChanged: (enabled) {
             V3HapticsBridge.trigger('light_tap');
             store.setViewerDoubleTapZooms(enabled);
+          },
+        ),
+        const SizedBox(height: 8),
+        _buildSwitchTile(
+          switchKey: const Key('settings_live_auto_preview_switch'),
+          icon: Icons.motion_photos_on_outlined,
+          title: '实况照片自动轻动',
+          subtitle: '停留在实况照片时静音预览，长按播放原声',
+          value: MotionPlaybackPreferences.instance.autoPreview,
+          theme: theme,
+          disabled: _busy,
+          onChanged: (enabled) {
+            V3HapticsBridge.trigger('light_tap');
+            unawaited(MotionPlaybackPreferences.instance.setAutoPreview(enabled));
           },
         ),
         const SizedBox(height: 8),

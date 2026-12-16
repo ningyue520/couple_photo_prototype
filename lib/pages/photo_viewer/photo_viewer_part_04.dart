@@ -371,6 +371,39 @@ extension _PhotoViewerPart04 on _PhotoViewerPageState {
                 visible: baseOverlayVisible && !isPulling,
                 isFlipped: !isWideSpread && _isFlipped,
                 indexText: indexText,
+                liveMode: mountTopExtras && currentPhoto.isLivePhoto &&
+                        currentPhoto.hasLocalMotionVideo
+                    ? ListenableBuilder(
+                        listenable: _motionPrefs,
+                        builder: (context, _) {
+                          final loop = _motionPrefs.looping;
+                          return Tooltip(
+                            message: loop ? '切换为单次原声' : '切换为柔滑循环微动',
+                            child: GestureDetector(
+                              key: const Key('viewer_live_mode'),
+                              behavior: HitTestBehavior.opaque,
+                              onTap: () => _changeLiveMode(currentPhoto),
+                              child: Container(
+                                height: 36,
+                                padding: const EdgeInsets.only(right: 9),
+                                child: Row(
+                                  mainAxisSize: MainAxisSize.min,
+                                  children: [
+                                    Icon(loop ? Icons.repeat_rounded : Icons.motion_photos_on_rounded,
+                                        color: theme.accent, size: 15),
+                                    const SizedBox(width: 3),
+                                    Text('LIVE', style: TextStyle(
+                                      color: theme.textPrimary, fontSize: 11,
+                                      fontWeight: FontWeight.w600,
+                                    )),
+                                  ],
+                                ),
+                              ),
+                            ),
+                          );
+                        },
+                      )
+                    : null,
                 theme: theme,
                 onBackTap: _exitViewerWithCurrentRect,
                 onDarkroomInfoTap: showSpreadSidePane
