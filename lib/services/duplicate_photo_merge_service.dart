@@ -176,12 +176,13 @@ class DuplicatePhotoMergeService {
   }) {
     final sharedAlbumIds = coupleSpaceStore?.mergeEngine.albums.keys.toSet() ??
         const <String>{};
+    final hiddenIds = libraryStore.hiddenSearchIds;
     final records = <DuplicateScanRecord>[];
 
     for (final album in libraryStore.albums) {
       final isShared = sharedAlbumIds.contains(album.albumId);
       for (final photo in album.photos) {
-        if (!isPhotoPublicSafe(photo)) continue;
+        if (hiddenIds.contains(photo.id) || !isPhotoPublicSafe(photo)) continue;
         final motionPath = photo.motionVideoPath?.trim();
 
         final sizes = estimatePhotoBytes(
@@ -367,6 +368,10 @@ class DuplicatePhotoMergeService {
     required DuplicatePhotoGroup group,
     required AlbumLibraryStore libraryStore,
   }) {
+    final hiddenIds = libraryStore.hiddenSearchIds;
+    if (group.items.any((photo) => hiddenIds.contains(photo.photoId))) {
+      throw StateError('Photo visibility changed before merge.');
+    }
     final targetSha = group.sha256.toLowerCase();
     final allowedIdsByAlbum = <String, Set<String>>{};
     for (final rec in group.items) {
@@ -444,6 +449,7 @@ class DuplicatePhotoMergeService {
     required bool hasPriorGroupInteractionRecord,
   }) async {
     final targetSha = group.sha256.toLowerCase();
+    final hiddenIds = libraryStore.hiddenSearchIds;
     final expectedByAlbum = <String, Set<String>>{};
     for (final rec in group.items) {
       if (!isPublicSafeMediaPath(rec.assetPath)) continue;
@@ -472,6 +478,7 @@ class DuplicatePhotoMergeService {
       final foundIds = <String>{};
 
       for (final photo in album.photos) {
+        if (hiddenIds.contains(photo.id)) continue;
         if (!isPhotoPublicSafe(photo)) continue;
         if (normalizeSha256(photo.sha256) != targetSha) continue;
         if (expectedIds.contains(photo.id)) {
@@ -1067,6 +1074,23 @@ class DuplicatePhotoMergeService {
   }) async {
     if (libraryStore.isStorageFrozen || interactionStore.isStorageFrozen) {
       throw StateError('Storage is frozen; duplicate merge is deferred.');
+    }
+
+    final hiddenIds = libraryStore.hiddenSearchIds;
+    if (group.items.any((photo) => hiddenIds.contains(photo.photoId))) {
+      return DuplicateMergeResult(
+        mergedGroupCount: 0,
+        skippedAlreadyMergedCount: 0,
+        convergedCrossAlbumPhotoCount: 0,
+        removedSameAlbumPhotoCount: 0,
+        deletedPhysicalFileCount: 0,
+        protectedSkippedFileCount: 0,
+        failedPhysicalDeleteCount: 0,
+        reclaimedBytes: 0,
+        abortedDriftCount: 1,
+        deletionExecuted: false,
+        protectionReasons: {group.sha256: 'photo_visibility_changed'},
+      );
     }
 
     final verifier = fileVerifier ?? defaultLocalMediaFileVerifier;

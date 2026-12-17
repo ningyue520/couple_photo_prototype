@@ -154,12 +154,42 @@ class _SettingsStorageSlimSheetState extends State<SettingsStorageSlimSheet> {
   int _mergeTotal = 0;
   String? _errorText;
   int _analysisEpoch = 0;
+  late Set<String> _hiddenPhotoIds;
 
   @override
   void initState() {
     super.initState();
     _focusMode = widget.initialFocusMode;
+    _hiddenPhotoIds = widget.libraryStore.hiddenSearchIds;
+    widget.libraryStore.addListener(_onVisibilityChanged);
     unawaited(_refreshAnalysis());
+  }
+
+  @override
+  void didUpdateWidget(covariant SettingsStorageSlimSheet oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    if (oldWidget.libraryStore != widget.libraryStore) {
+      oldWidget.libraryStore.removeListener(_onVisibilityChanged);
+      _hiddenPhotoIds = widget.libraryStore.hiddenSearchIds;
+      widget.libraryStore.addListener(_onVisibilityChanged);
+      unawaited(_refreshAnalysis());
+    }
+  }
+
+  @override
+  void dispose() {
+    widget.libraryStore.removeListener(_onVisibilityChanged);
+    super.dispose();
+  }
+
+  void _onVisibilityChanged() {
+    final next = widget.libraryStore.hiddenSearchIds;
+    if (next.length == _hiddenPhotoIds.length && next.containsAll(_hiddenPhotoIds)) return;
+    _hiddenPhotoIds = next;
+    _analysisEpoch++;
+    if (!mounted) return;
+    setState(() => _snapshot = null);
+    if (!_merging) unawaited(_refreshAnalysis());
   }
 
   Future<void> _refreshAnalysis() async {
@@ -167,6 +197,7 @@ class _SettingsStorageSlimSheetState extends State<SettingsStorageSlimSheet> {
     if (mounted) {
       setState(() {
         _loading = true;
+        _snapshot = null;
         _errorText = null;
       });
     }
