@@ -35,8 +35,9 @@ extension _ClockPhotoSelection on _TabletClockAlbumPageState {
       if (hiddenIds.contains(canonical)) return true;
       final SyncPhotoRecord? record = coupleStore.mergeEngine.photos[canonical];
       if (record != null &&
-          (record.isTrashed || record.layer == SpaceIsolationLayer.surpriseDraft ||
-           record.hiddenByMemberIds.contains(coupleStore.myMemberId))) {
+          (record.isTrashed ||
+              record.layer == SpaceIsolationLayer.surpriseDraft ||
+              record.hiddenByMemberIds.contains(coupleStore.myMemberId))) {
         return true;
       }
     }
@@ -121,6 +122,18 @@ extension _ClockPhotoSelection on _TabletClockAlbumPageState {
     String? preferredPhotoId,
   }) {
     final List<LibraryPhotoEntry> allEntries = _resolveEligibleEntries();
+    // Discard outgoing switcher children as soon as media is withdrawn.
+    if (_entries.isNotEmpty) {
+      final previous = _entries[_currentPhotoIndex].photo;
+      if (allEntries.length < _entries.length ||
+          !allEntries.any(
+            (e) =>
+                e.photo.id == previous.id &&
+                e.photo.assetPath == previous.assetPath,
+          )) {
+        _backdropRevision++;
+      }
+    }
     final String? filterId = _albumFilterId?.trim();
 
     List<LibraryPhotoEntry> resolved;

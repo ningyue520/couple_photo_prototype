@@ -606,7 +606,7 @@ class LiquidWhisperClockFace extends StatelessWidget {
     required ClockThemePalette palette,
   }) {
     final String? daysLabel = _resolveDaysLabel(displayContext);
-    final String? anniversary = displayContext.anniversaryCountdownLabel;
+    final String? anniversary = displayContext.footerCountdown;
     final String story = _resolveCompactStory(displayContext);
     final bool isBareDateOnly =
         daysLabel == null && anniversary == null && story.isEmpty;
@@ -732,7 +732,7 @@ class LiquidWhisperClockFace extends StatelessWidget {
   }
 
   static String? _resolveDaysLabel(ClockPhotoDisplayContext ctx) {
-    final int? days = ctx.togetherDays;
+    final int? days = ctx.footerDays;
     if (days == null || days <= 0) return null;
     return ctx.isCouplePaired ? '相伴 $days 天' : '记录 $days 天';
   }
@@ -743,7 +743,7 @@ class LiquidWhisperClockFace extends StatelessWidget {
   ) {
     final String author = whisper.author.trim();
     final String authorPart = author.isNotEmpty ? author : '明信片悄悄话';
-    final String? anniversary = ctx.anniversaryCountdownLabel;
+    final String? anniversary = ctx.footerCountdown;
     if (anniversary != null) {
       return '—— $authorPart · $anniversary';
     }

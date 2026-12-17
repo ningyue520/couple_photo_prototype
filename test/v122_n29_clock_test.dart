@@ -109,6 +109,7 @@ void main() {
       }
 
       apply(SyncOpType.albumMetaUpdate, album.albumId, {'title': 'album'});
+      apply(SyncOpType.photoUpsert, 'p0', {'photoId': 'p0'});
       apply(SyncOpType.photoUpsert, 'p1', {'photoId': 'p1'});
       await tester.pumpWidget(
         MaterialApp(
@@ -124,33 +125,40 @@ void main() {
       );
       await tester.pump(const Duration(milliseconds: 200));
       library.setClockAnniversaryEnabled(true);
-    for (final face in ClockFaceStyle.values) {
-      library.setClockFaceStyleId(face.storageValue);
+      for (final face in ClockFaceStyle.values) {
+        library.setClockFaceStyleId(face.storageValue);
+        await tester.pump();
+        await tester.pump(const Duration(milliseconds: 350));
+        final dates = find.byWidgetPredicate(
+          (widget) =>
+              widget is Text && (widget.data?.contains('·  相伴 ') ?? false),
+        );
+        expect(dates, findsOneWidget, reason: face.storageValue);
+        expect(
+          find.textContaining('相伴 '),
+          findsOneWidget,
+          reason: face.storageValue,
+        );
+      }
+      library.setClockAnniversaryEnabled(false);
       await tester.pump();
-      await tester.pump(const Duration(milliseconds: 350));
-      final dates = find.byWidgetPredicate((widget) => widget is Text &&
-          (widget.data?.contains('·  相伴 ') ?? false));
-      expect(dates, findsOneWidget, reason: face.storageValue);
-    }
-    library.setClockAnniversaryEnabled(false);
-    await tester.pump();
-    await tester.tap(find.byKey(const Key('clock_canvas_gesture_layer')));
-    await tester.pump(const Duration(milliseconds: 400));
-    final anniversarySwitch = find.byKey(const Key('clock_anniversary_chip'));
-    await tester.ensureVisible(anniversarySwitch);
-    await tester.pump();
-    await tester.tap(anniversarySwitch);
-    await tester.pump();
-    expect(library.clockAnniversaryEnabled, true);
-    final chargingSwitch = find.byKey(const Key('clock_charging_auto_chip'));
-    await tester.ensureVisible(chargingSwitch);
-    await tester.pump();
-    await tester.tap(chargingSwitch);
-    await tester.pump();
-    expect(library.clockChargingAutoEnabled, true);
-    library.setClockChargingAutoEnabled(false);
-    await tester.pump();
-    apply(SyncOpType.diaryAppend, 'note_1', {
+      await tester.tap(find.byKey(const Key('clock_canvas_gesture_layer')));
+      await tester.pump(const Duration(milliseconds: 400));
+      final anniversarySwitch = find.byKey(const Key('clock_anniversary_chip'));
+      await tester.ensureVisible(anniversarySwitch);
+      await tester.pump();
+      await tester.tap(anniversarySwitch);
+      await tester.pump();
+      expect(library.clockAnniversaryEnabled, true);
+      final chargingSwitch = find.byKey(const Key('clock_charging_auto_chip'));
+      await tester.ensureVisible(chargingSwitch);
+      await tester.pump();
+      await tester.tap(chargingSwitch);
+      await tester.pump();
+      expect(library.clockChargingAutoEnabled, true);
+      library.setClockChargingAutoEnabled(false);
+      await tester.pump();
+      apply(SyncOpType.diaryAppend, 'note_1', {
         'photoId': 'p1',
         'widgetDelivery': true,
         'text': '给你的照片',
@@ -177,13 +185,25 @@ void main() {
       library.setClockChargingAutoEnabled(true);
       await tester.pump();
       expect(find.byKey(const Key('clock_delivery_stamp')), findsOneWidget);
-      final previousBackdropKey = tester.widget<ClockBackdropStage>(find.byType(ClockBackdropStage)).key;
+      final previousBackdropKey = tester
+          .widget<ClockBackdropStage>(find.byType(ClockBackdropStage))
+          .key;
       await tester.runAsync(() => local.hidePhotoForMeOnly(photoId: 'p1'));
       await tester.pump();
       expect(find.byKey(const Key('clock_delivery_stamp')), findsNothing);
-      final revokedBackdrop = tester.widget<ClockBackdropStage>(find.byType(ClockBackdropStage));
+      final revokedBackdrop = tester.widget<ClockBackdropStage>(
+        find.byType(ClockBackdropStage),
+      );
       expect(revokedBackdrop.photo?.id, isNot('p1'));
       expect(revokedBackdrop.key, isNot(previousBackdropKey));
+      expect(revokedBackdrop.photo?.id, 'p0');
+      await tester.runAsync(() => local.hidePhotoForMeOnly(photoId: 'p0'));
+      await tester.pump();
+      final empty = tester.widget<ClockBackdropStage>(
+        find.byType(ClockBackdropStage),
+      );
+      expect(empty.photo, isNull);
+      expect(empty.key, isNot(revokedBackdrop.key));
       await tester.pumpWidget(const SizedBox.shrink());
       await tester.pump(const Duration(seconds: 1));
     },

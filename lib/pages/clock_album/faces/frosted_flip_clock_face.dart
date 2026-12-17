@@ -380,11 +380,11 @@ class FrostedFlipClockFace extends StatelessWidget {
   }
 
   static _FlipFooterInfo? _resolveFooterInfo(ClockPhotoDisplayContext ctx) {
-    final int? days = ctx.togetherDays;
+    final int? days = ctx.footerDays;
     final String? daysLabel = (days != null && days > 0)
         ? (ctx.isCouplePaired ? '相伴 $days 天' : '记录 $days 天')
         : null;
-    final String? anniversary = ctx.anniversaryCountdownLabel;
+    final String? anniversary = ctx.footerCountdown;
     final String location = ctx.effectiveLocationCaption;
 
     if (daysLabel != null && anniversary != null) {

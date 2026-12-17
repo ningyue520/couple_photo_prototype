@@ -300,9 +300,9 @@ class CinematicGlassClockFace extends StatelessWidget {
   }
 
   static _CinematicFooterInfo? _resolveFooter(ClockPhotoDisplayContext ctx) {
-    final int? days = ctx.togetherDays;
+    final int? days = ctx.footerDays;
     final String caption = ctx.effectiveLocationCaption;
-    final String? anniversary = ctx.anniversaryCountdownLabel;
+    final String? anniversary = ctx.footerCountdown;
 
     if (days != null && days > 0) {
       final String tail = caption.isNotEmpty

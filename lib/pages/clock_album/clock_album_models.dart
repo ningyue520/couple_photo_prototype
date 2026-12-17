@@ -480,6 +480,13 @@ class ClockPhotoDisplayContext {
     return isCouplePaired ? '相伴 $days 天' : '记录 $days 天';
   }
 
+  // The date line takes over one label from the original face.
+  int? get footerDays => showAnniversarySubtitle ? null : togetherDays;
+  bool get dateShowsCountdown =>
+      showAnniversarySubtitle && togetherDaysLabel == null;
+  String? get footerCountdown =>
+      dateShowsCountdown ? null : anniversaryCountdownLabel;
+
   /// Append optional context to the existing date line.
   String withAnniversary(String date) {
     if (!showAnniversarySubtitle) return date;

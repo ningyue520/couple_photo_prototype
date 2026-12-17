@@ -513,12 +513,12 @@ class StackedEditorialClockFace extends StatelessWidget {
   }
 
   static _EditorialSideCopy? _resolveRightCopy(ClockPhotoDisplayContext ctx) {
-    final int? days = ctx.togetherDays;
+    final int? days = ctx.footerDays;
     final String? daysLabel = (days != null && days > 0)
         ? (ctx.isCouplePaired ? '相伴 $days 天' : '记录 $days 天')
         : null;
     final ({String titleLine, String countdownLine})? splitAnn =
-        _splitEditorialAnniversary(ctx.nearestAnniversary);
+        ctx.dateShowsCountdown ? null : _splitEditorialAnniversary(ctx.nearestAnniversary);
     final String location = ctx.effectiveLocationCaption;
 
     if (daysLabel != null) {

@@ -298,12 +298,12 @@ class DotMatrixClockFace extends StatelessWidget {
   }
 
   static _DotFooterInfo? _resolveFooter(ClockPhotoDisplayContext ctx) {
-    final int? days = ctx.togetherDays;
+    final int? days = ctx.footerDays;
     final String? daysLabel = (days != null && days > 0)
         ? (ctx.isCouplePaired ? '相伴 $days 天' : '记录 $days 天')
         : null;
     final String caption = ctx.effectiveLocationCaption;
-    final String? anniversary = ctx.anniversaryCountdownLabel;
+    final String? anniversary = ctx.footerCountdown;
 
     if (daysLabel != null) {
       final String tail = caption.isNotEmpty
