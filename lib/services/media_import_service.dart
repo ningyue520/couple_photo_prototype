@@ -584,11 +584,26 @@ class MediaImportService {
     }
   }
 
+  /// Request permission without queuing media, so callers can revalidate it.
+  Future<bool> requestGalleryWritePermission() async {
+    try {
+      return await _channel.invokeMethod<Object?>(
+            'requestGalleryWritePermission',
+          ) ==
+          true;
+    } on MissingPluginException {
+      return false;
+    } on PlatformException {
+      return false;
+    }
+  }
+
   /// 通过临时文件路径将大尺寸图片（如对比长卡/成就海报）保存至系统相册，规避 ByteArray 跨通道 OOM。
   Future<MediaFileActionResult> saveFileToGallery(
     String filePath, {
     String? displayName,
     String? mimeType,
+    bool requirePreauthorized = false,
   }) async {
     final trimmedPath = filePath.trim();
     if (trimmedPath.isEmpty) {
@@ -604,6 +619,7 @@ class MediaImportService {
         'saveFileToGallery',
         <String, dynamic>{
           'filePath': trimmedPath,
+          if (requirePreauthorized) 'requirePreauthorized': true,
           if (cleanName != null && cleanName.isNotEmpty) ...<String, dynamic>{
             'displayName': cleanName,
             'fileName': cleanName,

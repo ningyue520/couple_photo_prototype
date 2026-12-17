@@ -12,6 +12,7 @@ import '../widgets/postcard_voice_waveform_stamp.dart';
 import 'album_library_store.dart';
 import 'guest_showcase_lock_controller.dart';
 import 'memory_interaction_store.dart';
+import 'media_import_service.dart';
 import 'milestone_timeline_service.dart';
 import 'postcard_batch_print_renderer.dart';
 import 'rituals_store.dart';
@@ -365,6 +366,7 @@ class AnniversaryBookPrintRenderer {
     required BatchPrintCancelToken cancel,
     required ValueChanged<int> onSaved,
     BatchPrintSaveCardDelegate? save,
+    Future<bool> Function()? requestPermission,
   }) async {
     final prefix = 'WithYou_Book_${DateTime.now().microsecondsSinceEpoch}';
     var count = 0;
@@ -399,6 +401,14 @@ class AnniversaryBookPrintRenderer {
         final bytes = await _render(page, count, book.pages.length, voice);
         if (!allowed()) return result(changed);
         if (bytes == null) return result('原图无法读取，请检查照片后重试');
+        final permission =
+            requestPermission ??
+            (save != null
+                ? () async => true
+                : MediaImportService.instance.requestGalleryWritePermission);
+        final granted = await permission();
+        if (!allowed()) return result(changed);
+        if (!granted) return result('保存失败，请检查相册权限和剩余空间');
         final name = '${prefix}_${(count + 1).toString().padLeft(2, '0')}.png';
         final response = save != null
             ? await save(bytes, name)
@@ -406,6 +416,7 @@ class AnniversaryBookPrintRenderer {
                 bytes,
                 name,
                 canPublish: allowed,
+                requirePreauthorized: true,
               );
         if (!response.ok) {
           return result(allowed() ? '保存失败，请检查相册权限和剩余空间' : changed);

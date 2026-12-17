@@ -48,6 +48,7 @@ internal class PostcardExportController(private val activity: MainActivity) {
         val name: String,
         val mimeType: String,
         val result: MethodChannel.Result,
+        val permissionOnly: Boolean = false,
     )
 
     private var pendingSave: PendingSave? = null
@@ -309,6 +310,7 @@ internal class PostcardExportController(private val activity: MainActivity) {
         rawName: String?,
         mimeType: String?,
         result: MethodChannel.Result,
+        requirePreauthorized: Boolean = false,
     ) {
         val sourceFile = validateAppOwnedSourceFile(tempFilePath)
         if (sourceFile == null) {
@@ -323,13 +325,28 @@ internal class PostcardExportController(private val activity: MainActivity) {
             mimeType = resolvedMime,
             result = result,
         )
+        if (requirePreauthorized) {
+            if (!hasGalleryWritePermission()) return fail(result, ErrorClassifier.CODE_PERMISSION_DENIED)
+            return enqueueSave(save)
+        }
         requestPermissionOrEnqueue(save)
     }
 
+    private fun hasGalleryWritePermission(): Boolean =
+        Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q ||
+            activity.checkSelfPermission(Manifest.permission.WRITE_EXTERNAL_STORAGE) == PackageManager.PERMISSION_GRANTED
+
+    fun requestGalleryWritePermission(result: MethodChannel.Result) {
+        if (disposed) return fail(result, "permission_unavailable")
+        if (hasGalleryWritePermission()) return safeSuccess(result, true)
+        requestPermissionOrEnqueue(PendingSave(
+            token = UUID.randomUUID().toString(), bytes = null, sourceFile = null,
+            name = "", mimeType = "", result = result, permissionOnly = true,
+        ))
+    }
+
     private fun requestPermissionOrEnqueue(save: PendingSave) {
-        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.Q &&
-            activity.checkSelfPermission(Manifest.permission.WRITE_EXTERNAL_STORAGE) != PackageManager.PERMISSION_GRANTED
-        ) {
+        if (!hasGalleryWritePermission()) {
             if (pendingSave != null) return fail(save.result, ErrorClassifier.CODE_BUSY)
             pendingSave = save
             try {
@@ -340,7 +357,7 @@ internal class PostcardExportController(private val activity: MainActivity) {
             }
             return
         }
-        enqueueSave(save)
+        if (save.permissionOnly) safeSuccess(save.result, true) else enqueueSave(save)
     }
 
     fun onRequestPermissionsResult(requestCode: Int, grants: IntArray) {
@@ -348,7 +365,9 @@ internal class PostcardExportController(private val activity: MainActivity) {
         onHostPaused()
         val save = pendingSave ?: return
         pendingSave = null
-        if (grants.firstOrNull() == PackageManager.PERMISSION_GRANTED) enqueueSave(save)
+        if (grants.firstOrNull() == PackageManager.PERMISSION_GRANTED) {
+            if (save.permissionOnly) safeSuccess(save.result, true) else enqueueSave(save)
+        }
         else fail(save.result, ErrorClassifier.CODE_PERMISSION_DENIED)
     }
 

@@ -741,7 +741,9 @@ class MainActivity : FlutterFragmentActivity() {
                     rawName = call.argument<String>("fileName") ?: call.argument<String>("displayName"),
                     mimeType = call.argument<String>("mimeType"),
                     result = result,
+                    requirePreauthorized = call.argument<Boolean>("requirePreauthorized") == true,
                 )
+                "requestGalleryWritePermission" -> postcardExport.requestGalleryWritePermission(result)
                 "shareFile" -> postcardExport.shareFile(
                     tempFilePath = call.argument<String>("filePath"),
                     rawName = call.argument<String>("fileName"),

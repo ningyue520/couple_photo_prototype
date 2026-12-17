@@ -477,6 +477,7 @@ class PostcardBatchPrintRenderer {
     Uint8List pngBytes,
     String fileName, {
     bool Function()? canPublish,
+    bool requirePreauthorized = false,
   }) async {
     if (!RegExp(r'^[A-Za-z0-9_-]+\.png$').hasMatch(fileName)) {
       throw ArgumentError('Invalid print file name');
@@ -492,6 +493,7 @@ class PostcardBatchPrintRenderer {
         tempFile.path,
         displayName: fileName,
         mimeType: 'image/png',
+        requirePreauthorized: requirePreauthorized,
       );
       if (saved.ok || saved.errorCode != 'unsupported') {
         return saved;
@@ -507,7 +509,9 @@ class PostcardBatchPrintRenderer {
         } catch (_) {}
       }
     }
-    if (canPublish?.call() == false) return const MediaFileActionResult(ok: false);
+    if (requirePreauthorized || canPublish?.call() == false) {
+      return const MediaFileActionResult(ok: false);
+    }
     return MediaImportService.instance.savePostcardToGalleryDetailed(
       pngBytes,
       fileName: fileName,

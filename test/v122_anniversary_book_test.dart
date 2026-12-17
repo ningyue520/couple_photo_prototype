@@ -1,3 +1,4 @@
+import 'dart:async';
 import 'dart:io';
 import 'dart:typed_data';
 import 'dart:ui' as ui;
@@ -203,6 +204,42 @@ void main() {
       expect(result.error == null, reason == 'cancel');
     }
   });
+  test(
+    'permission wait rechecks hidden photos and cancellation before saving',
+    () async {
+      library.createAlbum(title: '旅行', initialPhotos: [photo('a')]);
+      for (final action in ['hidden', 'cancel', 'denied']) {
+        rituals.setHiddenPhotoIdsProvider(() => const {});
+        final pending = Completer<bool>();
+        final permissionRequested = Completer<void>();
+        final cancel = BatchPrintCancelToken();
+        var writes = 0;
+        final operation = AnniversaryBookPrintRenderer.export(
+          select(),
+          cancel: cancel,
+          onSaved: (_) {},
+          requestPermission: () {
+            permissionRequested.complete();
+            return pending.future;
+          },
+          save: (_, _) async {
+            writes++;
+            return const MediaFileActionResult(ok: true);
+          },
+        );
+        await permissionRequested.future.timeout(const Duration(seconds: 10));
+        if (action == 'hidden') rituals.setHiddenPhotoIdsProvider(() => {'a'});
+        if (action == 'cancel') cancel.cancel();
+        pending.complete(action != 'denied');
+        final result = await operation;
+        expect(writes, 0, reason: action);
+        expect(result.saved, 0, reason: action);
+        expect(result.cancelled, action == 'cancel', reason: action);
+        expect(result.error != null, action != 'cancel', reason: action);
+      }
+    },
+  );
+
   testWidgets('Book actions stay reachable in compact windows at large text', (
     tester,
   ) async {
