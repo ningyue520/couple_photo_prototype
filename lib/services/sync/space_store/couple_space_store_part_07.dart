@@ -891,7 +891,7 @@ extension CoupleSpaceStorePart07 on CoupleSpaceStore {
         if (!retry) 'location': location,
         if (!retry) 'dateLabel': dateLabel,
         if (!retry && cleanTimeLabel.isNotEmpty) 'timeLabel': cleanTimeLabel,
-        'weatherTag': weatherTag,
+        if (!retry) 'weatherTag': weatherTag,
         'orderKey': resolvedOrderKey,
         'takenAtMs': takenAtMs ?? now,
         'createdAtMs': now,
