@@ -1167,7 +1167,7 @@ class _BucketPhotoPickerSheetBodyState
                       border: InputBorder.none,
                       hintText: '写一句此刻最想记住的感受或悄悄话…',
                       hintStyle: ThemeTypography.metaStyle(
-                        color: theme.textSecondary.withValues(alpha: 0.72),
+                        color: theme.inputHint(0.72),
                         fontSize: 12.4,
                       ),
                     ),

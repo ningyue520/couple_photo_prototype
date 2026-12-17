@@ -542,7 +542,7 @@ class _CreateAlbumSheetContentState extends State<_CreateAlbumSheetContent> {
                     labelText: '相册名称',
                     hintText: '例如：秋日山野、周末探店…',
                     hintStyle: TextStyle(
-                      color: _liveTheme.textSecondary.withValues(alpha: 0.6),
+                      color: _liveTheme.inputHint(0.6),
                       fontSize: 13.5,
                     ),
                     labelStyle: TextStyle(

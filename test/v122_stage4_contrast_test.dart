@@ -1,3 +1,4 @@
+import 'package:couple_photo_prototype/widgets/couple_anniversary_sheet.dart';
 import 'package:couple_photo_prototype/services/album_library_store.dart';
 import 'package:couple_photo_prototype/theme/app_theme.dart';
 import 'package:couple_photo_prototype/theme/gallery_theme_pack.dart';
@@ -63,5 +64,43 @@ void main() {
     expect(store.highContrastTextEnabled, true);
     expect(store.themeSelectionNotifier.value, revision + 1);
     store.dispose();
+  });
+  testWidgets('Profile input hint stays opaque in high contrast', (
+    tester,
+  ) async {
+    GalleryThemePack.highContrastEnabled = true;
+    final store = AlbumLibraryStore();
+    addTearDown(store.dispose);
+    final theme = AdaptivePhotoTheme.fromGalleryTheme(
+      themeId: GalleryThemeId.warmPaper,
+    );
+    await tester.pumpWidget(
+      MaterialApp(
+        home: Scaffold(
+          body: Builder(
+            builder: (context) => TextButton(
+              onPressed: () => showCoupleAnniversarySheet(
+                context,
+                libraryStore: store,
+                theme: theme,
+                initialTab: CoupleHubTab.profile,
+              ),
+              child: const Text('open'),
+            ),
+          ),
+        ),
+      ),
+    );
+    await tester.tap(find.text('open'));
+    await tester.pumpAndSettle();
+    final hint = tester
+        .widgetList<TextField>(find.byType(TextField))
+        .firstWhere((field) => field.decoration?.hintText == '我的称呼（如：阿墨）')
+        .decoration!
+        .hintStyle!
+        .color!;
+    expect(hint.a, 1);
+    expect(contrast(hint, theme.surfaceSecondary), greaterThanOrEqualTo(4.5));
+    await tester.pumpWidget(const SizedBox.shrink());
   });
 }

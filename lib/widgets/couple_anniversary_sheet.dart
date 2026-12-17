@@ -1080,7 +1080,7 @@ class _CoupleAnniversarySheetState extends State<_CoupleAnniversarySheet>
                     counterText: '',
                     hintText: '我的称呼（如：阿墨）',
                     hintStyle: ThemeTypography.bodyStyle(
-                      color: theme.textSecondary.withValues(alpha: 0.6),
+                      color: theme.inputHint(0.6),
                       fontSize: 13.5,
                     ),
                     border: InputBorder.none,
@@ -1134,7 +1134,7 @@ class _CoupleAnniversarySheetState extends State<_CoupleAnniversarySheet>
                             counterText: '',
                             hintText: '我的称呼',
                             hintStyle: ThemeTypography.bodyStyle(
-                              color: theme.textSecondary.withValues(alpha: 0.6),
+                              color: theme.inputHint(0.6),
                               fontSize: 13.5,
                             ),
                             border: InputBorder.none,
@@ -1213,7 +1213,7 @@ class _CoupleAnniversarySheetState extends State<_CoupleAnniversarySheet>
                             counterText: '',
                             hintText: 'TA 的称呼',
                             hintStyle: ThemeTypography.bodyStyle(
-                              color: theme.textSecondary.withValues(alpha: 0.6),
+                              color: theme.inputHint(0.6),
                               fontSize: 13.5,
                             ),
                             border: InputBorder.none,
@@ -1325,7 +1325,7 @@ class _CoupleAnniversarySheetState extends State<_CoupleAnniversarySheet>
                   counterText: '',
                   hintText: _signaturePresets.first,
                   hintStyle: ThemeTypography.bodyStyle(
-                    color: theme.textSecondary.withValues(alpha: 0.65),
+                    color: theme.inputHint(0.65),
                     fontSize: 13.0,
                   ),
                   border: InputBorder.none,

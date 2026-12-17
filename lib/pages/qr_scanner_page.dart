@@ -1668,7 +1668,7 @@ class _ManualQrPayloadInputBodyState extends State<_ManualQrPayloadInputBody> {
                 disabledBorder: InputBorder.none,
                 hintText: '粘贴伴侣发来的邀请码或连接口令',
                 hintStyle: ThemeTypography.metaStyle(
-                  color: theme.textSecondary.withValues(alpha: 0.7),
+                  color: theme.inputHint(0.7),
                   fontSize: 12.5,
                 ),
               ),

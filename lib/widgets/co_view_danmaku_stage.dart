@@ -973,7 +973,7 @@ class _CoViewDanmakuInputBarState extends State<CoViewDanmakuInputBar> {
                     disabledBorder: InputBorder.none,
                     hintText: '发一条飘屏弹幕…',
                     hintStyle: ThemeTypography.bodyStyle(
-                      color: theme.textSecondary.withValues(alpha: 0.72),
+                      color: theme.inputHint(0.72),
                       fontSize: 12.6,
                       height: 1.2,
                     ),

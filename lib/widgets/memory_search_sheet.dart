@@ -1116,7 +1116,7 @@ class _MemorySearchSheetBodyState extends State<_MemorySearchSheetBody> {
                   disabledBorder: InputBorder.none,
                   hintText: '搜索地点、拼音或心情…',
                   hintStyle: ThemeTypography.editorialCaptionStyle(
-                    color: theme.textSecondary.withValues(alpha: 0.74),
+                    color: theme.inputHint(0.74),
                     fontSize: 13.0,
                     height: 1.25,
                   ),

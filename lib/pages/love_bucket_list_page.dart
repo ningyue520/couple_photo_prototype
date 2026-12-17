@@ -4918,7 +4918,7 @@ class _CustomBucketItemDialogState extends State<_CustomBucketItemDialog> {
                 labelStyle: TextStyle(color: theme.textSecondary),
                 hintText: '例如：一起去冰岛追极光',
                 hintStyle: TextStyle(
-                  color: theme.textSecondary.withValues(alpha: 0.72),
+                  color: theme.inputHint(0.72),
                 ),
                 counterStyle: TextStyle(
                   color: theme.textSecondary,
@@ -4944,7 +4944,7 @@ class _CustomBucketItemDialogState extends State<_CustomBucketItemDialog> {
                 labelStyle: TextStyle(color: theme.textSecondary),
                 hintText: '写一句只属于你们的期待',
                 hintStyle: TextStyle(
-                  color: theme.textSecondary.withValues(alpha: 0.72),
+                  color: theme.inputHint(0.72),
                 ),
                 counterStyle: TextStyle(
                   color: theme.textSecondary,
@@ -5766,7 +5766,7 @@ class _BucketQuickLightSheetBodyState
                       border: InputBorder.none,
                       hintText: '搜索想点亮的小事…',
                       hintStyle: TextStyle(
-                        color: theme.textSecondary.withValues(alpha: 0.7),
+                        color: theme.inputHint(0.7),
                         fontSize: 13,
                       ),
                     ),

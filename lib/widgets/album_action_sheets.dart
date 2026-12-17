@@ -1049,7 +1049,7 @@ class _BatchEditPhotoMetaDialogState extends State<_BatchEditPhotoMetaDialog> {
                   labelText: '统一地点（如：青岛海边）',
                   hintText: '不修改请留空',
                   hintStyle: TextStyle(
-                    color: theme.textSecondary.withValues(alpha: 0.6),
+                    color: theme.inputHint(0.6),
                     fontSize: 13,
                   ),
                   labelStyle: TextStyle(
@@ -1536,7 +1536,7 @@ class _CategoryNameDialogState extends State<_CategoryNameDialog> {
                 decoration: InputDecoration(
                   hintText: '如：胶片、演唱会、居家日常…',
                   hintStyle: TextStyle(
-                    color: theme.textSecondary.withValues(alpha: 0.65),
+                    color: theme.inputHint(0.65),
                     fontSize: 13.5,
                   ),
                   enabledBorder: UnderlineInputBorder(

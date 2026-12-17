@@ -1210,7 +1210,7 @@ class _TimeCapsuleEditorSheetBodyState
                         ? '写下此刻想对未来的你们说的话、心事或小约定…'
                         : '写下此刻想对未来的自己说的话、心事或小约定…',
                     hintStyle: ThemeTypography.metaStyle(
-                      color: theme.textSecondary.withValues(alpha: 0.72),
+                      color: theme.inputHint(0.72),
                       fontSize: 12.8,
                     ),
                   ),

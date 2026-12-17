@@ -359,6 +359,10 @@ class AdaptivePhotoTheme {
           lightFactor,
         )!;
 
+  /// Input hints remain readable on their field surface in high contrast.
+  Color inputHint(double alpha) => GalleryThemePack.highContrastEnabled
+      ? textSecondary
+      : textSecondary.withValues(alpha: alpha);
   Color get dangerColor => _hasAlignedPack
       ? themePack!.dangerColor
       : Color.lerp(

@@ -743,7 +743,7 @@ class _AlbumPageState extends State<AlbumPage> {
                           ? '默认：${chapter.defaultLocation}（留空可恢复默认）'
                           : '写一句当日小标题（最多 24 字）',
                       hintStyle: ThemeTypography.metaStyle(
-                        color: theme.textSecondary.withValues(alpha: 0.7),
+                        color: theme.inputHint(0.7),
                         fontSize: 13.0,
                       ),
                       filled: true,
