@@ -68,6 +68,7 @@ class ViewerTopOverlayBar extends StatelessWidget {
                     button: true,
                     excludeSemantics: true,
                     label: isFlipped ? '翻回正面' : '返回相册',
+                    onTap: onBackTap,
                     child: Tooltip(
                       message: '返回',
                       child: SpringPressable(
@@ -149,6 +150,7 @@ class ViewerTopOverlayBar extends StatelessWidget {
                                   button: true,
                                   excludeSemantics: true,
                                   label: '查看照片暗房参数与色票',
+                                  onTap: onDarkroomInfoTap,
                                   child: Tooltip(
                                     message: '暗房参数',
                                     child: SpringPressable(
@@ -195,6 +197,7 @@ class ViewerTopOverlayBar extends StatelessWidget {
                                 button: true,
                                 excludeSemantics: true,
                                 label: isMoreMenuOpen ? '关闭更多操作' : '更多操作',
+                                onTap: onMoreTap,
                                 child: Tooltip(
                                   message: isMoreMenuOpen ? '关闭更多操作' : '更多操作',
                                   child: SpringPressable(
@@ -474,6 +477,7 @@ class ViewerBottomOverlayBar extends StatelessWidget {
                               button: true,
                               excludeSemantics: true,
                               label: isVoicePlaying ? '暂停照片留声' : '播放照片留声',
+                              onTap: onVoiceTap,
                               child: GestureDetector(
                                 key: const Key('viewer_overlay_voice_btn'),
                                 behavior: HitTestBehavior.opaque,
@@ -539,6 +543,7 @@ class ViewerBottomOverlayBar extends StatelessWidget {
                         button: true,
                         excludeSemantics: true,
                         label: '上滑翻面查看悄悄话',
+                        onTap: onFlipToBackTap,
                         child: GestureDetector(
                           key: const Key('viewer_flip_edge_handle'),
                           behavior: HitTestBehavior.opaque,
@@ -735,6 +740,7 @@ class _BreathingSparkleBadgeState extends State<BreathingSparkleBadge>
       button: true,
       excludeSemantics: true,
       label: '点亮心动微光，当前 ${widget.hearts} 次',
+      onTap: widget.onTap,
       child: ScaleTransition(
         scale: _popScale,
         child: SpringPressable(
@@ -1087,6 +1093,7 @@ class _ViewerPureCornerBeaconState extends State<ViewerPureCornerBeacon>
         button: true,
         excludeSemantics: true,
         label: widget.semanticLabel,
+        onTap: widget.onTap,
         child: GestureDetector(
           behavior: HitTestBehavior.opaque,
           onTap: widget.onTap,
@@ -1219,6 +1226,7 @@ class ViewerPurePlaybackIndicator extends StatelessWidget {
         button: true,
         excludeSemantics: true,
         label: '正在播放照片留声，轻点停止',
+        onTap: onStopVoiceTap,
         child: GestureDetector(
           behavior: HitTestBehavior.opaque,
           onTap: onStopVoiceTap,

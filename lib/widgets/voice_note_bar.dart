@@ -749,6 +749,7 @@ class _VoiceNoteRecorderPlayerBarState extends State<VoiceNoteRecorderPlayerBar>
                     button: true,
                     excludeSemantics: true,
                     label: isPlaying ? '暂停留声' : '播放留声',
+                    onTap: () => _togglePlayback(note, playback),
                     child: SpringPressable(
                       key: const Key('voice_note_play_btn'),
                       onTap: () => _togglePlayback(note, playback),
@@ -845,6 +846,7 @@ class _VoiceNoteRecorderPlayerBarState extends State<VoiceNoteRecorderPlayerBar>
                       button: true,
                       excludeSemantics: true,
                       label: '重录留声',
+                      onTap: _handleRerecordTap,
                       child: GestureDetector(
                         key: const Key('voice_note_rerecord_btn'),
                         behavior: HitTestBehavior.opaque,
@@ -878,6 +880,7 @@ class _VoiceNoteRecorderPlayerBarState extends State<VoiceNoteRecorderPlayerBar>
                       button: true,
                       excludeSemantics: true,
                       label: '删除留声',
+                      onTap: _handleDelete,
                       child: GestureDetector(
                         key: const Key('voice_note_delete_btn'),
                         behavior: HitTestBehavior.opaque,
@@ -939,6 +942,7 @@ class _VoiceNoteRecorderPlayerBarState extends State<VoiceNoteRecorderPlayerBar>
       button: true,
       excludeSemantics: true,
       label: tooltip,
+        onTap: onTap,
       child: Tooltip(
         message: tooltip,
         child: GestureDetector(
@@ -1042,7 +1046,14 @@ class _InteractiveWaveformScrubber extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
-    return LayoutBuilder(
+    return Semantics(
+      label: '留声播放进度',
+      value: '${(progress * 100).round()}%',
+      increasedValue: '${((progress + .1).clamp(0.0, 1.0) * 100).round()}%',
+      decreasedValue: '${((progress - .1).clamp(0.0, 1.0) * 100).round()}%',
+      onIncrease: () => onSeekFraction((progress + .1).clamp(0.0, 1.0)),
+      onDecrease: () => onSeekFraction((progress - .1).clamp(0.0, 1.0)),
+      child: LayoutBuilder(
       builder: (context, constraints) {
         final width = constraints.maxWidth.isFinite && constraints.maxWidth > 1
             ? constraints.maxWidth
@@ -1074,6 +1085,7 @@ class _InteractiveWaveformScrubber extends StatelessWidget {
           ),
         );
       },
+      ),
     );
   }
 }

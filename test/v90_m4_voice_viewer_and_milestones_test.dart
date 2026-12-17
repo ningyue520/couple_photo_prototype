@@ -682,6 +682,7 @@ void main() {
       VoiceNoteAttachment? initialVoice,
       bool shareVoiceInCapsule = false,
       bool disableAnimations = true,
+      bool checkSemantics = false,
     }) async {
       tester.view.physicalSize = viewport;
       tester.view.devicePixelRatio = 1.0;
@@ -720,6 +721,10 @@ void main() {
       libraryStore.setGalleryTheme(themeId);
       await interactionStore.load();
       await ritualsStore.load();
+
+      if (checkSemantics) {
+        interactionStore.addWhisper(photoId: photo.id, author: '林深', text: '只在背面读到的私语');
+      }
 
       if (initialVoice != null) {
         interactionStore.setVoiceNote(photo.id, initialVoice);
@@ -761,7 +766,15 @@ void main() {
       await tester.pump(const Duration(milliseconds: 220));
 
       // 翻至背面明信片
-      await tester.tap(find.bySemanticsLabel('上滑翻面查看悄悄话'));
+      if (checkSemantics) {
+        final semantics = tester.ensureSemantics();
+        await tester.pump();
+        expect(find.semantics.byLabel(RegExp('只在背面读到的私语')), findsNothing);
+        tester.semantics.tap(find.semantics.byLabel('上滑翻面查看悄悄话'));
+        semantics.dispose();
+      } else {
+        await tester.tap(find.bySemanticsLabel('上滑翻面查看悄悄话'));
+      }
       await tester.pump();
       await tester.pump(const Duration(milliseconds: 750));
 
@@ -773,6 +786,36 @@ void main() {
         fakeVoice: fakeVoice,
       );
     }
+
+    testWidgets('screen reader flips, plays voice and hides the back after returning', (tester) async {
+      addTearDown(tester.view.resetPhysicalSize);
+      addTearDown(tester.view.resetDevicePixelRatio);
+      final note = VoiceNoteAttachment(
+        voiceFileName: 'vn_accessible_voice.m4a', durationMs: 9000,
+        waveformBars: List<double>.filled(28, .5), recordedAtMs: 1747700000000,
+        authorLabel: '林深', fileSizeBytes: 65536,
+      );
+      final ctx = await pumpPostcardBackViewer(tester, initialVoice: note, checkSemantics: true);
+      final semantics = tester.ensureSemantics();
+      await tester.pump();
+      expect(find.semantics.byLabel(RegExp('只在背面读到的私语')), findsOne);
+      await tester.ensureVisible(find.byKey(const Key('voice_note_play_btn')));
+      await tester.pump();
+      tester.semantics.tap(find.semantics.byLabel('播放留声'));
+      await tester.pump(const Duration(milliseconds: 120));
+      expect(ctx.fakeVoice.playCalls, 1);
+      expect(find.semantics.byLabel('暂停留声'), findsOne);
+      tester.semantics.increase(find.semantics.byLabel('留声播放进度'));
+      await tester.pump();
+      expect(ctx.fakeVoice.lastSeekMs, 900);
+      await tester.ensureVisible(find.bySemanticsLabel('下拉翻回正面'));
+      await tester.pump();
+      tester.semantics.tap(find.semantics.byLabel('下拉翻回正面'));
+      await tester.pump();
+      await tester.pump(const Duration(milliseconds: 750));
+      expect(find.semantics.byLabel(RegExp('只在背面读到的私语')), findsNothing);
+      semantics.dispose();
+    });
 
     testWidgets('未录态信纸纯净留白 + 底部小按钮一键录存持久化 + 录音中屏蔽下拉翻面 + 播放暂停', (
       tester,

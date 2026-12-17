@@ -620,6 +620,10 @@ class _FloatingCrystalPostcardState extends State<FloatingCrystalPostcard>
                                     button: true,
                                     excludeSemantics: true,
                                     label: '下拉翻回正面',
+                                    onTap: () {
+                                      _highlightScope.clearFocus();
+                                      widget.onFlipBack();
+                                    },
                                     child: GestureDetector(
                                       behavior: HitTestBehavior.opaque,
                                       onTap: () {
@@ -727,6 +731,7 @@ class _FloatingCrystalPostcardState extends State<FloatingCrystalPostcard>
                                       button: true,
                                       excludeSemantics: true,
                                       label: '查看照片暗房参数与色票',
+                                      onTap: () { _highlightScope.clearFocus(); widget.onDarkroomInfoTap?.call(); },
                                       child: Tooltip(
                                         message: '暗房参数',
                                         child: SpringPressable(
@@ -787,6 +792,7 @@ class _FloatingCrystalPostcardState extends State<FloatingCrystalPostcard>
                                     button: true,
                                     excludeSemantics: true,
                                     label: '导出明信片',
+                                    onTap: () { _highlightScope.clearFocus(); widget.onExportPostcard(); },
                                     child: SpringPressable(
                                       onTap: () {
                                         _highlightScope.clearFocus();
@@ -1061,6 +1067,10 @@ class _FloatingCrystalPostcardState extends State<FloatingCrystalPostcard>
                               excludeSemantics: true,
                               label:
                                   '切换悄悄话作者，当前 ${widget.activeAuthor}，轻点切换为 $nextAuthor',
+                              onTap: () {
+                                _highlightScope.clearFocus();
+                                widget.onAuthorChanged(nextAuthor);
+                              },
                               child: GestureDetector(
                                 behavior: HitTestBehavior.opaque,
                                 onTap: () {
@@ -1147,6 +1157,7 @@ class _FloatingCrystalPostcardState extends State<FloatingCrystalPostcard>
                               button: true,
                               excludeSemantics: true,
                               label: '记下悄悄话',
+                              onTap: () { _highlightScope.clearFocus(); widget.onSubmit(); },
                               child: SpringPressable(
                                 key: const Key('viewer_whisper_submit_btn'),
                                 onTap: () {
@@ -1221,6 +1232,7 @@ class _FloatingCrystalPostcardState extends State<FloatingCrystalPostcard>
           button: true,
           excludeSemantics: true,
           label: semanticLabel,
+          onTap: _busy ? null : _handleVoiceToggleTap,
           child: SpringPressable(
             key: const Key('viewer_postcard_voice_toggle_btn'),
             onTap: _busy ? null : _handleVoiceToggleTap,
