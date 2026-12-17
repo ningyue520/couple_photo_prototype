@@ -1164,6 +1164,15 @@ void main() {
           isEmpty,
           reason: 'TimeCapsulesPage @ ${vp.label}: $errors',
         );
+        if (_compactMatrix) {
+          for (final key in ['capsules_tab_opened', 'capsules_tab_sealed']) {
+            final tab = find.byKey(Key(key));
+            expect(tab.hitTestable(), findsOneWidget, reason: '${vp.label}: $key');
+            await tester.tap(tab);
+            await _pumpFrames(tester, 300);
+            expect(tester.takeException(), isNull, reason: '${vp.label}: $key');
+          }
+        }
         if (spec.useLeftNavRail) {
           _assertSplitTopAligned(tester, vp, 'TimeCapsulesPage');
         }
@@ -1225,6 +1234,15 @@ void main() {
           isEmpty,
           reason: 'CoupleCoManageCenterPage @ ${vp.label}: $errors',
         );
+        if (_compactMatrix) {
+          for (final name in ['sync', 'activity', 'triage', 'space']) {
+            final tab = find.byKey(Key('co_manage_nav_$name'));
+            expect(tab.hitTestable(), findsOneWidget, reason: '${vp.label}: $name');
+            await tester.tap(tab);
+            await _pumpFrames(tester, 400);
+            expect(tester.takeException(), isNull, reason: '${vp.label}: $name');
+          }
+        }
         if (spec.useLeftNavRail) {
           _assertSplitTopAligned(tester, vp, 'CoupleCoManageCenterPage');
         }
