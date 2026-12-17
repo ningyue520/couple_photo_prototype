@@ -778,6 +778,8 @@ extension _PhotoViewerPart02 on _PhotoViewerPageState {
 
   void _onPointerDown(PointerDownEvent event) {
     _activePointers += 1;
+    _previewRestGeneration++;
+    _motionGovernor.cancelRest();
     if (_loopingLive) _motionGovernor.touch();
     if (_activePointers == 1 && !_isPopping) {
       if (_pinNoteModeActive || _darkroomSheetOpen || _isScrubbingFilmstrip || _isTouchingFilmstrip) {
@@ -1015,6 +1017,7 @@ extension _PhotoViewerPart02 on _PhotoViewerPageState {
 
   void _onPointerUpOrCancel(PointerEvent event) {
     _activePointers = (_activePointers - 1).clamp(0, 10);
+    if (_activePointers == 0) _scheduleAutoPlayCurrentLivePhoto();
 
     // 双指捏合缩小退出判定
     if (_activePointers == 0 && _pinchStartedUnzoomed) {

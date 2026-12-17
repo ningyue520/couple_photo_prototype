@@ -189,6 +189,7 @@ class _PhotoViewerPageState extends State<PhotoViewerPage>
   late final Listenable _motionControlListenable;
   StreamSubscription<MotionPlayerEvent>? _motionEventSub;
   final _motionGovernor = MotionLoopGovernor();
+  int _previewRestGeneration = 0;
   final _motionPrefs = MotionPlaybackPreferences.instance;
   bool _loopingLive = false;
   bool _previewLive = false;

@@ -1212,9 +1212,19 @@ void main() {
         ),
       );
       await tester.pump();
-      await tester.pump(const Duration(milliseconds: 300));
+      await tester.pump(const Duration(milliseconds: 200));
+      final held = await tester.startGesture(const Offset(160, 280));
+      await tester.pump(const Duration(milliseconds: 400));
       expect(calls.where((c) => c.method == 'prepare'), isEmpty);
-      await tester.pump(const Duration(milliseconds: 100));
+      await held.cancel();
+      await tester.pump(const Duration(milliseconds: 200));
+      final brief = await tester.startGesture(const Offset(160, 280));
+      await tester.pump(const Duration(milliseconds: 50));
+      await brief.cancel();
+      await tester.pump(const Duration(milliseconds: 349));
+      expect(calls.where((c) => c.method == 'prepare'), isEmpty);
+      await tester.pump(const Duration(milliseconds: 1));
+      await tester.pump();
 
       // Automatic previews are silent and start only after the viewer settles.
       final prepareCall = calls.firstWhere((c) => c.method == 'prepare');

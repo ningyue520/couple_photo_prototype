@@ -1054,6 +1054,7 @@ extension _PhotoViewerPart01 on _PhotoViewerPageState {
   }
 
   void _scheduleAutoPlayCurrentLivePhoto() {
+    final restGeneration = ++_previewRestGeneration;
     final photo = _currentPhotoOrNull();
     if (photo == null || !photo.hasLocalMotionVideo ||
         _autoPlayedLivePhotoId == photo.id) {
@@ -1063,6 +1064,7 @@ extension _PhotoViewerPart01 on _PhotoViewerPageState {
     _motionGovernor.afterRest(() async {
       await _motionPrefs.load();
       if (!mounted || generation != _motionSessionGen ||
+          restGeneration != _previewRestGeneration ||
           !_motionPrefs.autoPreview || _activePointers != 0 ||
           _isScrubbingFilmstrip || _isTouchingFilmstrip ||
           _autoPlayedLivePhotoId == photo.id ||

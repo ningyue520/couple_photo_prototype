@@ -15,6 +15,11 @@ class MotionLoopGovernor {
     _settle = Timer(settle, start);
   }
 
+  void cancelRest() {
+    _settle?.cancel();
+    _settle = null;
+  }
+
   void limit({
     required bool looping,
     required int durationMs,
