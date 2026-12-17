@@ -235,9 +235,25 @@ abstract final class AlbumOrderHelper {
     if (fromAlbumDate > 0) return fromAlbumDate;
     var bestYear = 0;
     for (final photo in album.photos) {
+      final date = _datePattern.firstMatch(photo.dateLabel.trim());
+      if (date != null) {
+        final year = int.parse(date[1]!);
+        final month = int.parse(date[2]!);
+        final day = int.parse(date[3]!);
+        final wall = DateTime.utc(year, month, day);
+        if (wall.year == year && wall.month == month && wall.day == day) {
+          if (year > bestYear) bestYear = year;
+          continue;
+        }
+      }
       final ts = _photoTimestampMs(photo);
-      if (ts > 0) {
-        final year = DateTime.fromMillisecondsSinceEpoch(ts, isUtc: true).year;
+      if (ts > 0 && ts <= 8640000000000000) {
+        final offset = photo.capturedUtcOffsetMinutes;
+        final local = offset != null && offset >= -720 && offset <= 840
+            ? ts + offset * 60000
+            : ts;
+        if (local > 8640000000000000) continue;
+        final year = DateTime.fromMillisecondsSinceEpoch(local, isUtc: true).year;
         if (year > bestYear) bestYear = year;
       } else {
         final y = _extractYear(photo.dateLabel);
