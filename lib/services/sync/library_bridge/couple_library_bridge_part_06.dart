@@ -83,6 +83,8 @@ extension CoupleLibraryBridgePart06 on CoupleLibraryBridge {
         }
         _reconcileSyncedPhotoState(canonicalId, albumsNeedingReorder);
       }
+      // Revoke search visibility before yielding to storage or indexing work.
+      libraryStore.setHiddenSearchIds(hiddenForMePhotoIds);
       _applySyncedAlbumReorders(albumsNeedingReorder);
 
       // 3. 微语 / 交换日记 / 语音留声 / 莫兰迪选字高亮

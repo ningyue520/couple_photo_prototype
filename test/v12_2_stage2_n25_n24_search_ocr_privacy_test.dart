@@ -1,3 +1,5 @@
+import 'package:couple_photo_prototype/services/sync/couple_sync_merge_engine.dart';
+import 'package:couple_photo_prototype/services/sync/couple_sync_protocol.dart';
 import 'dart:async';
 import 'dart:convert';
 
@@ -155,6 +157,37 @@ void main() {
     harness.uninstall();
   });
 
+  test('checkpoint hiding revokes the local native search index immediately', () async {
+    final setup = await createPairedBridgeNodes();
+    final a = setup.alice;
+    addTearDown(() async { await a.dispose(); await setup.bob.dispose(); });
+    final photo = makePhoto('checkpoint_hidden', sha256: 'a' * 64);
+    final album = a.library.createAlbum(title: 'album', initialPhotos: [photo]);
+    await OfflineVisionService.instance.syncSearchIndex(a.library, a.interaction);
+    expect(harness.docs.containsKey(photo.id), isTrue);
+    final space = a.space;
+    space.mergeEngine.applyOp(SyncOp(
+      opId: 'checkpoint_photo', spaceId: space.space.spaceId,
+      authorMemberId: space.myMemberId, deviceId: space.myDeviceId,
+      hlc: HlcTimestamp(physicalMs: 1765000000001, logicalCounter: 0, deviceId: space.myDeviceId),
+      type: SyncOpType.photoUpsert, entityId: photo.id,
+      payload: {'albumId': album.albumId},
+    ));
+    space.mergeEngine.applyOp(SyncOp(
+      opId: 'checkpoint_hide', spaceId: space.space.spaceId,
+      authorMemberId: space.myMemberId, deviceId: space.myDeviceId,
+      hlc: HlcTimestamp(physicalMs: 1765000000002, logicalCounter: 0, deviceId: space.myDeviceId),
+      type: SyncOpType.photoHideForMe, entityId: photo.id,
+      payload: {'albumId': album.albumId, 'memberId': space.myMemberId, 'hidden': true},
+    ));
+    expect(space.mergeEngine.photos[photo.id]?.hiddenByMemberIds, contains(space.myMemberId));
+    await space.onRemoteFilteredCheckpointMerged!(const FilteredSnapshotMergeResult(
+      didMutate: true, affectedPhotoIds: {'checkpoint_hidden'},
+    ));
+    await Future<void>.delayed(Duration.zero);
+    expect(a.library.hiddenSearchIds, contains(photo.id));
+    expect(harness.docs.containsKey(photo.id), isFalse);
+  });
   test(
     'vault transfer, trash soft-delete and hidden revocation erase native index in 0ms',
     () async {
