@@ -1238,6 +1238,10 @@ void main() {
           for (final name in ['sync', 'activity', 'triage', 'space']) {
             final tab = find.byKey(Key('co_manage_nav_$name'));
             expect(tab.hitTestable(), findsOneWidget, reason: '${vp.label}: $name');
+            expect(tester.getSize(tab).height, greaterThanOrEqualTo(44));
+            final text = find.descendant(of: tab, matching: find.byType(Text));
+            expect(text, findsOneWidget);
+            expect(MediaQuery.textScalerOf(tester.element(text)).scale(1), vp.textScale);
             await tester.tap(tab);
             await _pumpFrames(tester, 400);
             expect(tester.takeException(), isNull, reason: '${vp.label}: $name');

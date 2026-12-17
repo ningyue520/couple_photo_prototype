@@ -1504,9 +1504,7 @@ class _CoupleCoManageCenterPageState extends State<CoupleCoManageCenterPage> {
       ),
     ];
 
-    return MediaQuery.withClampedTextScaling(
-      maxScaleFactor: 1.15,
-      child: Container(
+    return Container(
         key: const Key('co_manage_segment_bar'),
         padding: EdgeInsets.all(compactBar ? 3 : 4),
         decoration: BoxDecoration(
@@ -1517,7 +1515,9 @@ class _CoupleCoManageCenterPageState extends State<CoupleCoManageCenterPage> {
         child: Row(
           children: items.map((item) {
             final bool selected = _activeTab == item.tab;
-            final String label = useFullTitle
+            final String label = textScale > 1.25
+                ? item.tab.shortLabel
+                : useFullTitle
                 ? item.tab.title
                 : (useCompactTabletTitle
                       ? item.tab.compactTabletLabel
@@ -1538,7 +1538,7 @@ class _CoupleCoManageCenterPageState extends State<CoupleCoManageCenterPage> {
                         ? Duration.zero
                         : AppMotion.quickSwitch,
                     curve: AppMotion.switchCurve,
-                    constraints: BoxConstraints(minHeight: compactBar ? 38 : 44),
+                    constraints: const BoxConstraints(minHeight: 44),
                     padding: EdgeInsets.symmetric(
                       horizontal: hideIconsForNarrowLargeText ? 3 : 6,
                       vertical: compactBar ? 6 : 8,
@@ -1601,7 +1601,6 @@ class _CoupleCoManageCenterPageState extends State<CoupleCoManageCenterPage> {
             );
           }).toList(growable: false),
         ),
-      ),
     );
   }
 
