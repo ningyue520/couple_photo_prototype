@@ -2,6 +2,7 @@ import 'dart:async';
 import 'dart:math' as math;
 
 import 'package:flutter/physics.dart' show SpringDescription, SpringSimulation;
+import 'package:flutter/semantics.dart';
 import 'package:flutter/services.dart';
 import 'package:material_ui/material_ui.dart';
 
@@ -2206,7 +2207,16 @@ class _CoupleMatchTriagePageState extends State<CoupleMatchTriagePage>
                               ),
                             ),
                           ),
-                        GestureDetector(
+                        Semantics(
+                          container: true,
+                          label: '挑选照片，第 ${idx + 1} 张，共 $total 张',
+                          hint: canInteract ? '使用自定义操作选择保留、淘汰或特别喜欢' : '正在处理，请稍候',
+                          customSemanticsActions: canInteract ? {
+                            const CustomSemanticsAction(label: '保留照片'): () => unawaited(_castVote(CoTriageVote.keep)),
+                            const CustomSemanticsAction(label: '淘汰照片'): () => unawaited(_castVote(CoTriageVote.discard)),
+                            const CustomSemanticsAction(label: '特别喜欢'): () => unawaited(_castVote(CoTriageVote.superLike)),
+                          } : null,
+                          child: GestureDetector(
                           key: const Key('triage_swipe_card'),
                           onPanStart: canInteract ? _onCardPanStart : null,
                           onPanUpdate: canInteract ? _onCardPanUpdate : null,
@@ -2259,6 +2269,7 @@ class _CoupleMatchTriagePageState extends State<CoupleMatchTriagePage>
                                 ),
                               ),
                             ),
+                          ),
                           ),
                         ),
                         if (!reduceMotion &&

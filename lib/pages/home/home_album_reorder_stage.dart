@@ -3,6 +3,7 @@ import 'dart:math' as math;
 import 'package:flutter/foundation.dart';
 import 'package:flutter/gestures.dart';
 import 'package:flutter/physics.dart';
+import 'package:flutter/semantics.dart';
 import 'package:flutter/scheduler.dart';
 import 'package:material_ui/material_ui.dart';
 
@@ -538,6 +539,29 @@ class _HomeAlbumReorderGridSliverState extends State<HomeAlbumReorderGridSliver>
     }
   }
 
+  void _moveAlbumForAccessibility(String albumId, int direction) {
+    if (!widget.enableReorder || _draggingAlbumId.value != null) return;
+    final from = _workingAlbums.indexWhere((a) => a.albumId == albumId);
+    if (from < 0) return;
+    final to = AlbumOrderHelper.clampTargetIndexForPinBoundary(
+      _workingAlbums, from, from + direction,
+    );
+    if (from == to) return;
+    final visible = _workingAlbums.map((a) => a.albumId).toList();
+    final committed = AlbumOrderHelper.computeReorderedIds(
+      currentVisibleIds: visible,
+      customOrderIds: [...widget.customAlbumOrderIds, ...?widget.allAlbumIds, ...visible],
+      fromIndex: from,
+      toIndex: to,
+      pinnedAlbumIds: _workingAlbums.where((a) => a.isPinned).map((a) => a.albumId).toSet(),
+    );
+    final moved = _workingAlbums.removeAt(from);
+    _workingAlbums.insert(to, moved);
+    _previousSlotById = {};
+    _orderRevision.value++;
+    widget.onCommitAlbumOrder?.call(committed);
+  }
+
   void _cancelActiveDrag() {
     if (_draggingAlbumId.value == null && _snapshotBeforeDrag == null) {
       return;
@@ -640,7 +664,20 @@ class _HomeAlbumReorderGridSliverState extends State<HomeAlbumReorderGridSliver>
                             isDraggingPlaceholder: isPlaceholder,
                             isOverlayFeedback: false,
                           );
-                          if (!isPlaceholder) return card;
+                          if (!isPlaceholder) {
+                            final canMove = widget.enableReorder && widget.onCommitAlbumOrder != null;
+                            return Semantics(
+                              container: true,
+                              label: '相册 ${album.title}，第 ${slotIdx + 1} 项',
+                              customSemanticsActions: canMove ? {
+                                if (slotIdx > 0 && _workingAlbums[slotIdx - 1].isPinned == album.isPinned)
+                                  const CustomSemanticsAction(label: '向前移动相册'): () => _moveAlbumForAccessibility(album.albumId, -1),
+                                if (slotIdx + 1 < _workingAlbums.length && _workingAlbums[slotIdx + 1].isPinned == album.isPinned)
+                                  const CustomSemanticsAction(label: '向后移动相册'): () => _moveAlbumForAccessibility(album.albumId, 1),
+                              } : null,
+                              child: card,
+                            );
+                          }
                           return Opacity(opacity: 0.22, child: card);
                         },
                       ),

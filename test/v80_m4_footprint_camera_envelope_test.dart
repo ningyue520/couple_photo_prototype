@@ -860,6 +860,7 @@ void main() {
 
   group('4. FootprintAndAnnualPage 320×568 @1.5x 极窄屏零溢出与秘密角落手动补选', () {
     testWidgets('极窄屏渲染矢量地图、秘密角落补选大理点亮并展示年度画报', (tester) async {
+      final semantics = tester.ensureSemantics();
       installBaseMocks();
       tester.view.physicalSize = const Size(480, 852);
       tester.view.devicePixelRatio = 1.5;
@@ -921,6 +922,19 @@ void main() {
 
       expect(find.byKey(const Key('footprint_and_annual_page')), findsOneWidget);
       expect(find.byKey(const Key('footprint_vector_map_canvas')), findsOneWidget);
+
+      final mapSemantics = tester.widget<Semantics>(find.byWidgetPredicate(
+        (w) => w is Semantics && w.properties.label == '足迹地图',
+      ));
+      final hainan = mapSemantics.properties.customSemanticsActions!.entries.singleWhere(
+        (action) => action.key.label?.contains('海南') ?? false,
+      );
+      tester.semantics.customAction(find.semantics.byLabel('足迹地图'), hainan.key);
+      semantics.dispose();
+      await tester.pump();
+      expect(find.byWidgetPredicate(
+        (w) => w is Semantics && w.properties.label == '足迹地图，已选择海南',
+      ), findsOneWidget);
 
       // 切换秘密角落并补选城市「大理」
       await tester.tap(find.byKey(const Key('footprint_chip_secret')));

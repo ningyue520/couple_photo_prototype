@@ -84,6 +84,15 @@ Future<ui.Image> _decodePng(Uint8List bytes) async {
 }
 
 void main() {
+  testWidgets('waveform stamp announces its recording date and duration', (tester) async {
+    const data = PostcardVoiceStampData(voiceFileName: 'sample', durationMs: 14000,
+      recordedAtMs: 0, bars: [0.2, 0.7], fallbackDateLabel: '2026.12.17');
+    final handle = tester.ensureSemantics();
+    await tester.pumpWidget(const MaterialApp(home: Scaffold(body:
+      PostcardVoiceWaveformStamp(data: data, accentColor: Colors.brown))));
+    expect(find.semantics.byLabel('留声印记，2026.12.17，时长 00:14'), findsOne);
+    handle.dispose();
+  });
   final binding = TestWidgetsFlutterBinding.ensureInitialized();
   const voiceChannel = MethodChannel('couple_photo_prototype/voice_note');
 

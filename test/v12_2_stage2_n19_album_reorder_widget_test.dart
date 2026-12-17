@@ -9,6 +9,7 @@ import 'package:couple_photo_prototype/theme/app_theme.dart';
 import 'package:couple_photo_prototype/theme/gallery_theme_pack.dart';
 import 'package:couple_photo_prototype/widgets/album_action_sheets.dart';
 import 'package:flutter/services.dart';
+import 'package:flutter/semantics.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:material_ui/material_ui.dart';
 
@@ -141,6 +142,37 @@ void main() {
   tearDown(() {
     TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger
         .setMockMethodCallHandler(_hapticsChannel, null);
+  });
+
+  testWidgets('accessibility reorder preserves pinned boundary and global order', (tester) async {
+    final semantics = tester.ensureSemantics();
+    final albums = [
+      _makeAlbum(id: 'p', title: '置顶', isPinned: true),
+      _makeAlbum(id: 'a', title: '甲'),
+      _makeAlbum(id: 'b', title: '乙'),
+    ];
+    List<String>? committed;
+    await tester.pumpWidget(_buildReorderTestApp(
+      albums: albums,
+      crossAxisCount: 2,
+      onOpenAlbum: (_) {},
+      onCommitAlbumOrder: (ids) => committed = ids,
+      allAlbumIds: ['p', 'hidden', 'a', 'b'],
+      customAlbumOrderIds: ['p', 'hidden', 'a', 'b'],
+    ));
+    final a = tester.widget<Semantics>(find.byWidgetPredicate(
+      (w) => w is Semantics && w.properties.label == '相册 甲，第 2 项',
+    ));
+    expect(a.properties.customSemanticsActions!.keys.map((a) => a.label), ['向后移动相册']);
+    tester.semantics.customAction(find.semantics.byLabel(RegExp('相册 甲，第 2 项')), const CustomSemanticsAction(label: '向后移动相册'));
+    semantics.dispose();
+    await tester.pump();
+    expect(committed, ['p', 'hidden', 'b', 'a']);
+    final moved = tester.widget<Semantics>(find.byWidgetPredicate(
+      (w) => w is Semantics && w.properties.label == '相册 甲，第 3 项',
+    ));
+    expect(moved.properties.customSemanticsActions!.keys.map((a) => a.label), ['向前移动相册']);
+    await tester.tap(find.byKey(const ValueKey('grid_card_a')));
   });
 
   group('N-19 AlbumOrderHelper 排序与跨分类不变量', () {

@@ -1548,7 +1548,19 @@ class _FootprintAndAnnualPageState extends State<FootprintAndAnnualPage> {
               constraints.maxWidth,
               constraints.maxHeight,
             );
-            return GestureDetector(
+            return Semantics(
+              container: true,
+              label: selectedProvince == null ? '足迹地图' : '足迹地图，已选择$selectedProvince',
+              hint: provinceCounts.isEmpty ? '暂无点亮的省份' : '使用自定义操作选择省份',
+              customSemanticsActions: {
+                for (final entry in provinceCounts.entries)
+                  if (entry.value > 0)
+                    CustomSemanticsAction(label: '查看${entry.key}，${entry.value}张照片'): () {
+                      final key = 'province:${entry.key}';
+                      setState(() => _activeFilterKey = _activeFilterKey == key ? null : key);
+                    },
+              },
+              child: GestureDetector(
               key: const Key('footprint_vector_map_canvas'),
               behavior: HitTestBehavior.opaque,
               onTapUp: (details) => _handleMapTap(
@@ -1565,6 +1577,7 @@ class _FootprintAndAnnualPageState extends State<FootprintAndAnnualPage> {
                     selectedProvince: selectedProvince,
                   ),
                 ),
+              ),
               ),
             );
           },

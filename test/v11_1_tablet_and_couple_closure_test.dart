@@ -1316,7 +1316,15 @@ void main() {
       await _pumpFrames(tester, 200);
 
       // 本机依次投：cl_p1 超爱（默契一致），cl_p2 舍弃（双方一致淘汰）
-      await tester.tap(find.byKey(const Key('triage_vote_super_btn')));
+      final triageSemantics = tester.widget<Semantics>(find.byWidgetPredicate(
+        (w) => w is Semantics && (w.properties.label?.startsWith('挑选照片，第') ?? false),
+      ));
+      final action = triageSemantics.properties.customSemanticsActions!.entries.singleWhere(
+        (entry) => entry.key.label == '特别喜欢',
+      );
+      final semanticsHandle = tester.ensureSemantics();
+      tester.semantics.customAction(find.semantics.byLabel(RegExp('挑选照片，第')), action.key);
+      semanticsHandle.dispose();
       await _pumpFrames(tester, 200);
       await tester.drag(
         find.byKey(const Key('triage_swipe_card')),

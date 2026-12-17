@@ -471,7 +471,10 @@ class PostcardVoiceWaveformStamp extends StatelessWidget {
         ? accentColor.withValues(alpha: 0.18)
         : const Color(0x14241F1B);
 
-    return Container(
+    return Semantics(
+      label: '留声印记，${data.formattedRecordedDate}，时长 ${data.formattedDuration}',
+      excludeSemantics: true,
+      child: Container(
       key: const Key('postcard_voice_waveform_stamp'),
       padding: EdgeInsets.symmetric(
         horizontal: compact ? 8 : 9,
@@ -559,6 +562,7 @@ class PostcardVoiceWaveformStamp extends StatelessWidget {
             ],
           ),
         ],
+      ),
       ),
     );
   }
