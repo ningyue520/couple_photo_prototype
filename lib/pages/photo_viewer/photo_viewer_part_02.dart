@@ -780,6 +780,11 @@ extension _PhotoViewerPart02 on _PhotoViewerPageState {
     _activePointers += 1;
     _previewRestGeneration++;
     _motionGovernor.cancelRest();
+    if ((_previewLive || _loopingLive) &&
+        _motionState.value.isLivePlaying &&
+        _motionState.value.textureId == null) {
+      _stopLivePhotoPlayback(clearAutoPlayMark: true);
+    }
     if (_loopingLive) _motionGovernor.touch();
     if (_activePointers == 1 && !_isPopping) {
       if (_pinNoteModeActive || _darkroomSheetOpen || _isScrubbingFilmstrip || _isTouchingFilmstrip) {

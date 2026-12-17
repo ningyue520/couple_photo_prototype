@@ -1637,7 +1637,8 @@ void main() {
       expect((calls.first.arguments as Map)['muted'], isTrue);
       expect(find.byKey(const Key('viewer_motion_sound_btn')), findsNothing);
 
-      // prepare 完成后直接调用 play(300)
+      // Touching while the native surface is still preparing invalidates it.
+      final touching = await tester.startGesture(const Offset(160, 280));
       prepareCompleter.complete(<String, Object?>{
         'textureId': 300,
         'width': 1080,
@@ -1649,8 +1650,14 @@ void main() {
 
       expect(
         calls.any((c) => c.method == 'play' && (c.arguments as Map)['textureId'] == 300),
-        isTrue,
+        isFalse,
       );
+      await touching.cancel();
+      await tester.pump(const Duration(milliseconds: 349));
+      expect(calls.where((c) => c.method == 'prepare'), hasLength(1));
+      await tester.pump(const Duration(milliseconds: 1));
+      await tester.pump();
+      expect(calls.where((c) => c.method == 'prepare'), hasLength(2));
 
       expect(tester.takeException(), isNull);
       await tester.pumpWidget(const SizedBox());
