@@ -347,6 +347,8 @@ class HomeMagazineHeader extends StatelessWidget {
                         button: onHeaderTap != null,
                         excludeSemantics: true,
                         label: '与你同框，轻点返回顶部',
+                        onTap: onHeaderTap,
+                        onLongPress: onVaultSecretTrigger ?? onTitleLongPress,
                         child: GestureDetector(
                           behavior: HitTestBehavior.opaque,
                           onTap: onHeaderTap == null
@@ -388,6 +390,7 @@ class HomeMagazineHeader extends StatelessWidget {
                           label: togetherDays != null
                               ? '$coupleLabel，相伴 $togetherDays 天，点按编辑纪念档案'
                               : '$coupleLabel，点按编辑纪念档案',
+                          onTap: onCoupleProfileTap,
                           child: SpringPressable(
                             key: const Key('home_header_couple_subtitle_btn'),
                             onTap: onCoupleProfileTap,
@@ -489,6 +492,7 @@ class _HeaderCapsuleAction extends StatelessWidget {
       button: true,
       excludeSemantics: true,
       label: semanticLabel,
+      onTap: onTap,
       child: SpringPressable(
         key: buttonKey,
         onTap: onTap,
@@ -621,6 +625,7 @@ class _HomeCategoryTabBarState extends State<HomeCategoryTabBar> {
             button: true,
             excludeSemantics: true,
             label: '管理分类',
+            onTap: widget.onAddCategoryTap,
             child: SpringPressable(
               key: const Key('category_manage_btn'),
               onTap: widget.onAddCategoryTap,

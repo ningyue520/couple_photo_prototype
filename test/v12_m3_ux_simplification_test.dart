@@ -159,6 +159,31 @@ _createPairedStores() async {
 }
 
 void main() {
+  testWidgets('home header controls execute their screen reader actions', (tester) async {
+    final handle = tester.ensureSemantics();
+    var searches = 0;
+    var settings = 0;
+    var profiles = 0;
+    await tester.pumpWidget(MaterialApp(home: Scaffold(body: HomeMagazineHeader(
+      theme: _makeTheme(), atmosphere: ThemeAtmosphere.morningLight,
+      coupleLabel: '林深 & 阿柠', togetherDays: 520, albumCount: 3, totalPhotoCount: 18,
+      onSearchTap: () => searches++, onAtmosphereTap: () {},
+      onCoupleProfileTap: () => profiles++, onSettingsTap: () => settings++,
+    ))));
+    tester.semantics.tap(find.semantics.byLabel('搜索回忆'));
+    tester.semantics.tap(find.semantics.byLabel('画廊设置与备份'));
+    expect(searches, 1);
+    expect(settings, 1);
+    await tester.pumpWidget(MaterialApp(home: Scaffold(body: HomeMagazineHeader(
+      theme: _makeTheme(), atmosphere: ThemeAtmosphere.morningLight,
+      coupleLabel: '林深 & 阿柠', togetherDays: 520, albumCount: 3, totalPhotoCount: 18,
+      compactLandscape: true, onSearchTap: () {}, onAtmosphereTap: () {},
+      onCoupleProfileTap: () => profiles++, onHeaderTap: () {},
+    ))));
+    tester.semantics.tap(find.semantics.byLabel('林深 & 阿柠，相伴 520 天，点按编辑纪念档案'));
+    expect(profiles, 1);
+    handle.dispose();
+  });
   TestWidgetsFlutterBinding.ensureInitialized();
 
   late Directory tempDir;
