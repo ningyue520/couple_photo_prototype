@@ -30,6 +30,7 @@ import '../widgets/bucket_photo_picker_sheet.dart';
 import '../widgets/bucket_poster_export_sheet.dart';
 import '../widgets/couple_postcard_exchange_panel.dart';
 import '../widgets/gallery_back_button.dart';
+import '../widgets/anniversary_book_export_sheet.dart';
 import '../widgets/gallery_modal_sheet.dart';
 import '../widgets/gallery_page_route.dart';
 import '../widgets/lazy_layout_helpers.dart';
@@ -1018,6 +1019,13 @@ class _LoveBucketListPageState extends State<LoveBucketListPage> {
       await showBucketPosterExportSheet(
         context,
         theme: theme,
+        bookOption: AnniversaryBookOption(
+          library: widget.libraryStore,
+          interactions: widget.interactionStore,
+          rituals: widget.ritualsStore,
+          couple: widget.coupleSpaceStore,
+          theme: theme,
+        ),
         libraryStore: widget.libraryStore,
         ritualsStore: widget.ritualsStore,
       );

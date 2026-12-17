@@ -263,7 +263,7 @@ class PostcardBatchPrintRenderer {
           }
 
           // 2. 解码单张源图（自动应用 EXIF Orientation 并按 1800px 长边限幅防 48MP OOM）
-          final ui.Image? sourceImage = await _decodeSinglePhotoImage(
+          final ui.Image? sourceImage = await decodePrintPhoto(
             entry.photo,
           );
           if (sourceImage == null) {
@@ -353,7 +353,7 @@ class PostcardBatchPrintRenderer {
             final fileName = 'withyou_print_${tag}_${ts}_${i + 1}.png';
             final saveRes = saveDelegate != null
                 ? await saveDelegate(cardPngBytes, fileName)
-                : await _saveViaTempExportFile(cardPngBytes, fileName);
+                : await savePrintPng(cardPngBytes, fileName);
             cardPngBytes = null;
             if (saveRes.ok) {
               succeeded += 1;
@@ -438,7 +438,7 @@ class PostcardBatchPrintRenderer {
     int? togetherDays,
     Color accentColor = const Color(0xFFC68B59),
   }) async {
-    final sourceImage = await _decodeSinglePhotoImage(entry.photo);
+    final sourceImage = await decodePrintPhoto(entry.photo);
     if (sourceImage == null) return null;
     ui.Picture? picture;
     ui.Image? outputImage;
@@ -473,16 +473,21 @@ class PostcardBatchPrintRenderer {
     }
   }
 
-  static Future<MediaFileActionResult> _saveViaTempExportFile(
+  static Future<MediaFileActionResult> savePrintPng(
     Uint8List pngBytes,
-    String fileName,
-  ) async {
+    String fileName, {
+    bool Function()? canPublish,
+  }) async {
+    if (!RegExp(r'^[A-Za-z0-9_-]+\.png$').hasMatch(fileName)) {
+      throw ArgumentError('Invalid print file name');
+    }
     File? tempFile;
     try {
       final dir = await MediaImportService.instance
           .resolveExportCacheDirectory();
       tempFile = File('${dir.path}${Platform.pathSeparator}$fileName');
       await tempFile.writeAsBytes(pngBytes, flush: true);
+      if (canPublish?.call() == false) return const MediaFileActionResult(ok: false);
       final saved = await MediaImportService.instance.saveFileToGallery(
         tempFile.path,
         displayName: fileName,
@@ -502,13 +507,14 @@ class PostcardBatchPrintRenderer {
         } catch (_) {}
       }
     }
+    if (canPublish?.call() == false) return const MediaFileActionResult(ok: false);
     return MediaImportService.instance.savePostcardToGalleryDetailed(
       pngBytes,
       fileName: fileName,
     );
   }
 
-  static Future<ui.Image?> _decodeSinglePhotoImage(PhotoItem photo) async {
+  static Future<ui.Image?> decodePrintPhoto(PhotoItem photo, {bool originalOnly = false}) async {
     final rawPath = photo.assetPath.trim();
     if (rawPath.isEmpty || TimeCapsuleEntry.isForbiddenVaultPath(rawPath)) {
       return null;
@@ -518,7 +524,15 @@ class PostcardBatchPrintRenderer {
     ui.ImageDescriptor? descriptor;
     ui.Codec? codec;
     try {
-      buffer = await _loadPhotoBuffer(photo, rawPath);
+      final key = PhotoImageProviders.extractSyncBlobKey(rawPath);
+      if (originalOnly && key != null) {
+        if (!PhotoImageProviders.hasCachedSyncBlobOriginal(key)) return null;
+        final path = PhotoImageProviders.resolveEffectivePath(rawPath, preferOriginal: true);
+        if (path.startsWith(PhotoImageProviders.syncBlobScheme)) return null;
+        buffer = await _loadPhotoBuffer(photo, path);
+      } else {
+        buffer = await _loadPhotoBuffer(photo, rawPath);
+      }
       if (buffer == null) return null;
       descriptor = await ui.ImageDescriptor.encoded(buffer);
       final srcW = descriptor.width;

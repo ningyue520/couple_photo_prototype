@@ -31,6 +31,7 @@ Future<void> showBucketPosterExportSheet(
   required AdaptivePhotoTheme theme,
   required AlbumLibraryStore libraryStore,
   required RitualsStore ritualsStore,
+  Widget? bookOption,
   MediaImportService? mediaService,
 }) {
   V3HapticsBridge.trigger('light_tap');
@@ -52,6 +53,7 @@ Future<void> showBucketPosterExportSheet(
     ),
     builder: (sheetCtx) {
       return _BucketPosterExportSheetBody(
+        bookOption: bookOption,
         hostContext: context,
         themeIdNotifier: themeIdNotifier,
         libraryStore: libraryStore,
@@ -64,6 +66,7 @@ Future<void> showBucketPosterExportSheet(
 
 class _BucketPosterExportSheetBody extends StatefulWidget {
   const _BucketPosterExportSheetBody({
+    this.bookOption,
     required this.hostContext,
     required this.themeIdNotifier,
     required this.libraryStore,
@@ -71,6 +74,7 @@ class _BucketPosterExportSheetBody extends StatefulWidget {
     required this.mediaService,
   });
 
+  final Widget? bookOption;
   final BuildContext hostContext;
   final ValueNotifier<GalleryThemeId> themeIdNotifier;
   final AlbumLibraryStore libraryStore;
@@ -355,7 +359,9 @@ class _BucketPosterExportSheetBodyState
                 Flexible(
                   child: SingleChildScrollView(
                     physics: const BouncingScrollPhysics(),
-                    child: RepaintBoundary(
+                    child: Column(crossAxisAlignment: CrossAxisAlignment.stretch, children: [
+                      if (!_exporting && widget.bookOption != null) widget.bookOption!,
+                      RepaintBoundary(
                       key: _posterBoundaryKey,
                       child: Container(
                         key: const Key('bucket_poster_canvas'),
@@ -516,6 +522,7 @@ class _BucketPosterExportSheetBodyState
                         ),
                       ),
                     ),
+                    ]),
                   ),
                 ),
                 const SizedBox(height: 6),

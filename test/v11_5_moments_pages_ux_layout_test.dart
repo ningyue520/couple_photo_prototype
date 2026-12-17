@@ -342,6 +342,13 @@ void main() {
 
         await tester.tap(find.byKey(const Key('milestones_export_poster_btn')));
         await _pumpFrames(tester, 360);
+        final book = find.byKey(const Key('anniversary_book_option'));
+        await tester.ensureVisible(book);
+        await tester.tap(book);
+        await _pumpFrames(tester, 360);
+        expect(find.byKey(const Key('book_save')), findsOneWidget);
+        await tester.tap(find.byTooltip('关闭纪念书'));
+        await _pumpFrames(tester, 360);
         expect(find.byKey(const Key('milestones_export_sheet')), findsOneWidget);
         expect(find.byKey(const Key('milestones_poster_save_btn')), findsOneWidget);
         expect(find.byKey(const Key('milestones_poster_share_btn')), findsOneWidget);

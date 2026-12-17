@@ -476,6 +476,13 @@ void main() {
         // 打开战报长图弹窗并点击保存战报，验证走 shared_postcards 临时文件路径零 OOM
         await tester.tap(find.byKey(const Key('bucket_export_poster_btn')));
         await _pumpFrames(tester, 360);
+        final book = find.byKey(const Key('anniversary_book_option'));
+        await tester.ensureVisible(book);
+        await tester.tap(book);
+        await _pumpFrames(tester, 360);
+        expect(find.byKey(const Key('book_save')), findsOneWidget);
+        await tester.tap(find.byTooltip('关闭纪念书'));
+        await _pumpFrames(tester, 360);
         expect(find.byKey(const Key('bucket_poster_export_sheet')), findsOneWidget);
         await tester.tap(find.byKey(const Key('bucket_poster_save_btn')));
         for (var i = 0; i < 12; i++) {

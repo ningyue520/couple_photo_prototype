@@ -23,6 +23,7 @@ import '../utils/image_providers.dart';
 import '../widgets/app_responsive_stage.dart';
 import '../widgets/couple_anniversary_sheet.dart';
 import '../widgets/gallery_back_button.dart';
+import '../widgets/anniversary_book_export_sheet.dart';
 import '../widgets/gallery_modal_sheet.dart';
 import '../widgets/gallery_page_route.dart';
 import '../widgets/glass_toast.dart';
@@ -604,6 +605,13 @@ class _LoveMilestonesPageState extends State<LoveMilestonesPage> {
         maxHeightFactor: 0.90,
         presentation: GallerySheetPresentation.dialog,
         builder: (_) => _MilestonePosterExportSheet(
+          bookOption: AnniversaryBookOption(
+            library: widget.libraryStore,
+            interactions: widget.interactionStore,
+            rituals: widget.ritualsStore,
+            couple: widget.coupleSpaceStore,
+            theme: theme,
+          ),
           initialThemeId: widget.libraryStore.effectiveGalleryTheme(),
           coupleLabel: widget.libraryStore.coupleLabel,
           togetherDays: widget.libraryStore.togetherDays,
@@ -1651,42 +1659,44 @@ class _LoveMilestonesPageState extends State<LoveMilestonesPage> {
     required bool compact,
     double firstSectionTop = 4.0,
   }) {
+    final year = Text(
+      row.year.toString(),
+      style: ThemeTypography.displayNumeralStyle(
+        color: theme.textPrimary,
+        fontSize: compact ? 24 : 28,
+        letterSpacing: -0.4,
+      ),
+    );
+    final count = Text(
+      '${row.nodeCount.toString().padLeft(2, '0')} 节点',
+      style: ThemeTypography.monoMetaStyle(
+        color: theme.textSecondary,
+        fontSize: 11,
+      ),
+    );
     return Padding(
       padding: EdgeInsets.only(
         top: row.isFirstSection ? firstSectionTop : 18,
         bottom: 10,
       ),
-      child: Row(
-        crossAxisAlignment: CrossAxisAlignment.center,
-        children: <Widget>[
-          Text(
-            row.year.toString(),
-            style: ThemeTypography.displayNumeralStyle(
-              color: theme.textPrimary,
-              fontSize: compact ? 24 : 28,
-              letterSpacing: -0.4,
+      child: MediaQuery.textScalerOf(context).scale(11) > 13.75
+          ? Wrap(
+              alignment: WrapAlignment.spaceBetween,
+              crossAxisAlignment: WrapCrossAlignment.center,
+              spacing: 10,
+              children: [year, count],
+            )
+          : Row(
+              children: [
+                year,
+                const SizedBox(width: 10),
+                Expanded(child: Container(height: 0.6, color: theme.dividerColor)),
+                const SizedBox(width: 10),
+                count,
+              ],
             ),
-          ),
-          const SizedBox(width: 10),
-          Expanded(
-            child: Container(
-              height: 0.6,
-              color: theme.dividerColor,
-            ),
-          ),
-          const SizedBox(width: 10),
-          Text(
-            '${row.nodeCount.toString().padLeft(2, '0')} 节点',
-            style: ThemeTypography.monoMetaStyle(
-              color: theme.textSecondary,
-              fontSize: 11,
-            ),
-          ),
-        ],
-      ),
     );
   }
-
   Widget _buildMilestoneNodeRow({
     required _MilestoneNodeSliverRow row,
     required AdaptivePhotoTheme theme,
@@ -1989,6 +1999,7 @@ class _MilestoneNodeSliverRow extends _TimelineSliverRow {
 /// 底部纯色纪念长卡导出确认面板（6 套纯色皮肤一键切换 + 离屏 Canvas 写盘保存/分享）。
 class _MilestonePosterExportSheet extends StatefulWidget {
   const _MilestonePosterExportSheet({
+    required this.bookOption,
     required this.initialThemeId,
     required this.coupleLabel,
     required this.togetherDays,
@@ -1996,6 +2007,7 @@ class _MilestonePosterExportSheet extends StatefulWidget {
     required this.mediaService,
   });
 
+  final Widget bookOption;
   final GalleryThemeId initialThemeId;
   final String coupleLabel;
   final int? togetherDays;
@@ -2226,6 +2238,7 @@ class _MilestonePosterExportSheetState
                   mainAxisSize: MainAxisSize.min,
                   crossAxisAlignment: CrossAxisAlignment.stretch,
                   children: <Widget>[
+                    if (!_exporting) widget.bookOption,
                     // 精简长卡概览预览卡
                     OpticalSurfaceCard(
                       theme: theme,
