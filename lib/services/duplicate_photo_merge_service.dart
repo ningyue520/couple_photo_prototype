@@ -1217,6 +1217,28 @@ class DuplicatePhotoMergeService {
     // R5：改写互动与百事志前先预检图库版本、成员及全部静图/实况路径，防止漂移前已提前改写互动。
     try {
       libraryStore.verifyDuplicatePhotoMergePlanReady(albumPlan);
+      // Two different memories cannot share the single binding of a survivor.
+      if (ritualsStore != null && verified.removedToSurvivorPhotoId.isNotEmpty) {
+        if (ritualsStore.hasUnpersistedChanges) {
+          throw const DuplicateMergeDriftException(
+            'Bucket list is not ready',
+            reason: 'bucket_state_unavailable',
+          );
+        }
+        final targets = verified.removedToSurvivorPhotoId.values.toSet();
+        final claimed = <String>{};
+        for (final item in ritualsStore.bucketList.completions.values) {
+          final id = item.photoId?.trim();
+          if (id == null || id.isEmpty) continue;
+          final target = verified.removedToSurvivorPhotoId[id] ?? id;
+          if (targets.contains(target) && !claimed.add(target)) {
+            throw const DuplicateMergeDriftException(
+              'Multiple bucket items would share a photo',
+              reason: 'bucket_binding_conflict',
+            );
+          }
+        }
+      }
     } on DuplicateMergeDriftException catch (e) {
       return DuplicateMergeResult(
         mergedGroupCount: 0,
@@ -1279,6 +1301,16 @@ class DuplicatePhotoMergeService {
     try {
       if (needsReconciliation()) await reconcile();
       void check() {
+        if (ritualsStore != null && verified.removedToSurvivorPhotoId.isNotEmpty &&
+            (ritualsStore.hasUnpersistedChanges ||
+                ritualsStore.bucketList.completions.values.any(
+                  (item) => verified.removedToSurvivorPhotoId.containsKey(item.photoId?.trim()),
+                ))) {
+          throw const DuplicateMergeDriftException(
+            'Bucket bindings changed during merge',
+            reason: 'bucket_binding_conflict',
+          );
+        }
         if (needsReconciliation()) {
           throw const DuplicateMergeDriftException(
             'Interactions changed before library commit',
@@ -1287,6 +1319,7 @@ class DuplicatePhotoMergeService {
         }
       }
 
+      check();
       final plan = albumPlan.withProtectedPaths(
         verified.allMemberPaths,
         preRewriteProtectedPaths,
@@ -1466,12 +1499,12 @@ class DuplicatePhotoMergeService {
         survivorId,
         excludeItemId: rec.itemId,
       );
-      final nextPhotoId = existingBinding == null ? survivorId : boundPhotoId;
+      if (existingBinding != null) return;
       final nextAlbumId = removedToAlbumId[boundPhotoId] ?? rec.albumId;
 
       await ritualsStore.completeBucketItem(
         itemId: rec.itemId,
-        photoId: nextPhotoId,
+        photoId: survivorId,
         albumId: nextAlbumId,
         photoPathSnapshot: canonicalAssetPath,
         note: rec.note,

@@ -529,6 +529,27 @@ void main() {
       expect(beforeSnapshot.duplicateGroups.length, 1);
 
       final group = beforeSnapshot.duplicateGroups.first;
+      await rituals.completeBucketItem(
+        itemId: 'bucket_002',
+        photoId: 'p_same_a',
+        albumId: album.albumId,
+        photoPathSnapshot: '/data/user/0/app/files/user_photos/kyoto_a.jpg',
+      );
+      final conflict = await DuplicatePhotoMergeService.instance.mergeGroup(
+        group: group,
+        libraryStore: lib,
+        interactionStore: mem,
+        ritualsStore: rituals,
+        referenceGuard: _buildTestUnifiedGuard(lib, rituals: rituals),
+        fileVerifier: _buildVirtualFileVerifier(lib),
+        commitLibraryRewrite: _buildInMemoryLibraryCommitter(lib, diskFiles),
+      );
+      expect(conflict.mergedGroupCount, 0);
+      expect(conflict.protectionReasons[group.sha256], 'bucket_binding_conflict');
+      expect(lib.albumById(album.albumId)!.photos, hasLength(2));
+      expect(rituals.bucketList.completions['bucket_001']!.photoId, 'p_same_b');
+      expect(rituals.bucketList.completions['bucket_002']!.photoId, 'p_same_a');
+      await rituals.uncompleteBucketItem('bucket_002');
       final expectedKeepPath = group.canonicalItem.assetPath;
       final expectedDeletePath = expectedKeepPath.endsWith('kyoto_a.jpg')
           ? '/data/user/0/app/files/user_photos/kyoto_b.jpg'
