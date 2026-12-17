@@ -149,10 +149,14 @@ void main() {
         case 'read':
           return storageFiles[file];
         case 'readDetailed':
-          return <String, Object?>{'ok': true, 'data': storageFiles[file]};
+          return <String, Object?>{
+            'ok': true,
+            'exists': storageFiles.containsKey(file),
+            'content': storageFiles[file],
+          };
         case 'write':
         case 'writeDetailed':
-          storageFiles[file] = args['data'] as String? ?? '';
+          storageFiles[file] = args['content'] as String? ?? '';
           return <String, Object?>{'ok': true};
         default:
           return null;

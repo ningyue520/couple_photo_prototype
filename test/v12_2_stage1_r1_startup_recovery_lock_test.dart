@@ -97,7 +97,7 @@ void main() {
                   : null;
               return call.method == 'read'
                   ? content
-                  : {'ok': true, 'content': content};
+                  : {'ok': true, 'exists': content != null, 'content': content};
             case 'write':
             case 'writeDetailed':
               file.writeAsStringSync(args['content'] as String, flush: true);

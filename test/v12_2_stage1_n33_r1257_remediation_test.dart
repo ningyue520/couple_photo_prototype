@@ -84,6 +84,7 @@ void main() {
             case 'readDetailed':
               return <String, Object?>{
                 'ok': true,
+                'exists': persistedFiles.containsKey(fileName),
                 'content': persistedFiles[fileName],
               };
             case 'write':
