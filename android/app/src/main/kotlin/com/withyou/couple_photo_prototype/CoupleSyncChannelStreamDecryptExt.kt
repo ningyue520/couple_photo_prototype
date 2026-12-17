@@ -7,6 +7,8 @@ import java.io.DataInputStream
 import java.io.File
 import java.io.FileOutputStream
 import java.security.MessageDigest
+import java.util.concurrent.CompletableFuture
+import java.util.concurrent.Executors
 import javax.crypto.AEADBadTagException
 import javax.crypto.Cipher
 import javax.crypto.spec.GCMParameterSpec
@@ -109,19 +111,19 @@ internal fun decryptStagedMedia(
     try {
         FileOutputStream(temp).use { fos ->
             val out = BufferedOutputStream(fos, IO_BUFFER)
-            fun write(n: Int) {
+            fun write(bytes: ByteArray, n: Int) {
                     if (n <= 0) return
                     require(written + n <= CoupleSyncChannelSpec.MAX_SYNC_BLOB_BYTES)
-                    if (written < 64) plain.copyInto(prefix, written.toInt(), 0, minOf(n, 64 - written.toInt()))
+                    if (written < 64) bytes.copyInto(prefix, written.toInt(), 0, minOf(n, 64 - written.toInt()))
                     val ps0 = if (metrics != null) System.nanoTime() else 0L
-                    digest.update(plain, 0, n)
+                    digest.update(bytes, 0, n)
                     if (metrics != null) {
                         val ps1 = System.nanoTime()
                         metrics.plainShaNs += ps1 - ps0
-                        out.write(plain, 0, n)
+                        out.write(bytes, 0, n)
                         metrics.writeNs += System.nanoTime() - ps1
                     } else {
-                        out.write(plain, 0, n)
+                        out.write(bytes, 0, n)
                     }
                     written += n
                 }
@@ -156,41 +158,73 @@ internal fun decryptStagedMedia(
                     if (streamed) {
                         val frameNeed = size + 16
                         if (encrypted.size < frameNeed) encrypted = ByteArray(frameNeed)
-                        if (plain.size < size + 32) plain = ByteArray(size + 32)
                         val frameHdr = ByteArray(17)
                         val keySpec = SecretKeySpec(key, "AES")
                         val jca = Cipher.getInstance("AES/GCM/NoPadding")
-                        repeat(frames) { index ->
-                            check(!Thread.currentThread().isInterrupted)
-                            val r0 = if (metrics != null) System.nanoTime() else 0L
-                            input.readFully(frameHdr, 0, 17)
-                            val cs0 = if (metrics != null) System.nanoTime() else 0L
-                            if (metrics != null) metrics.readNs += cs0 - r0
-                            cipherDigest.update(frameHdr, 0, 17)
-                            if (metrics != null) metrics.cipherShaNs += System.nanoTime() - cs0
-                            val fbb = java.nio.ByteBuffer.wrap(frameHdr)
-                            val length = fbb.int
-                            val version = frameHdr[4].toInt() and 0xFF
-                            require(version == 1 && length in 30..size + 29)
-                            if (index < frames - 1) require(length == size + 29)
-                            System.arraycopy(frameHdr, 5, iv, 0, 12)
-                            val bodyLen = length - 13
-                            val r1 = if (metrics != null) System.nanoTime() else 0L
-                            input.readFully(encrypted, 0, bodyLen)
-                            val cs1 = if (metrics != null) System.nanoTime() else 0L
-                            if (metrics != null) metrics.readNs += cs1 - r1
-                            cipherDigest.update(encrypted, 0, bodyLen)
-                            if (metrics != null) metrics.cipherShaNs += System.nanoTime() - cs1
-                            val aad = CoupleCryptoEngine.buildChunkAad(
-                                hash, index, isFinal = index == frames - 1, totalChunks = frames,
-                            )
-                            val d0 = if (metrics != null) System.nanoTime() else 0L
-                            jca.init(Cipher.DECRYPT_MODE, keySpec, GCMParameterSpec(128, iv))
-                            jca.updateAAD(aad)
-                            val decLen = jca.doFinal(encrypted, 0, bodyLen, plain, 0)
-                            if (metrics != null) metrics.decryptNs += System.nanoTime() - d0
-                            write(decLen)
-                            if (yieldIo && written % (1024 * 1024) < size) Thread.sleep(1)
+                        // A single outstanding write overlaps the next authenticated batch.
+                        // Constrained and small transfers keep their original serial path.
+                        val overlap = !yieldIo && size in BLOCK..IO_BUFFER &&
+                            source.length() >= 4L * 1024 * 1024
+                        val capacity = if (overlap) 2 * IO_BUFFER else size
+                        if (plain.size < capacity + 32) plain = ByteArray(capacity + 32)
+                        var spare = if (overlap) ByteArray(plain.size) else null
+                        val writer = if (overlap) Executors.newSingleThreadExecutor() else null
+                        var pending: CompletableFuture<Void>? = null
+                        var buffered = 0
+                        try {
+                            repeat(frames) { index ->
+                                check(!Thread.currentThread().isInterrupted)
+                                val r0 = if (metrics != null) System.nanoTime() else 0L
+                                input.readFully(frameHdr, 0, 17)
+                                val cs0 = if (metrics != null) System.nanoTime() else 0L
+                                if (metrics != null) metrics.readNs += cs0 - r0
+                                cipherDigest.update(frameHdr, 0, 17)
+                                if (metrics != null) metrics.cipherShaNs += System.nanoTime() - cs0
+                                val fbb = java.nio.ByteBuffer.wrap(frameHdr)
+                                val length = fbb.int
+                                val version = frameHdr[4].toInt() and 0xFF
+                                require(version == 1 && length in 30..size + 29)
+                                if (index < frames - 1) require(length == size + 29)
+                                System.arraycopy(frameHdr, 5, iv, 0, 12)
+                                val bodyLen = length - 13
+                                val r1 = if (metrics != null) System.nanoTime() else 0L
+                                input.readFully(encrypted, 0, bodyLen)
+                                val cs1 = if (metrics != null) System.nanoTime() else 0L
+                                if (metrics != null) metrics.readNs += cs1 - r1
+                                cipherDigest.update(encrypted, 0, bodyLen)
+                                if (metrics != null) metrics.cipherShaNs += System.nanoTime() - cs1
+                                val aad = CoupleCryptoEngine.buildChunkAad(
+                                    hash, index, isFinal = index == frames - 1, totalChunks = frames,
+                                )
+                                val d0 = if (metrics != null) System.nanoTime() else 0L
+                                jca.init(Cipher.DECRYPT_MODE, keySpec, GCMParameterSpec(128, iv))
+                                jca.updateAAD(aad)
+                                val decLen = jca.doFinal(encrypted, 0, bodyLen, plain, buffered)
+                                if (metrics != null) metrics.decryptNs += System.nanoTime() - d0
+                                buffered += decLen
+                                if (writer == null) {
+                                    write(plain, buffered)
+                                    if (yieldIo && written % (1024 * 1024) < size) Thread.sleep(1)
+                                } else if (buffered + size > capacity || index == frames - 1) {
+                                    pending?.join()
+                                    val batch = plain
+                                    val count = buffered
+                                    plain = checkNotNull(spare)
+                                    spare = batch
+                                    pending = CompletableFuture.runAsync({ write(batch, count) }, writer)
+                                } else {
+                                    return@repeat
+                                }
+                                buffered = 0
+                            }
+                        } finally {
+                            // join waits even when interrupted. Never clear or close a live buffer.
+                            try {
+                                pending?.join()
+                            } finally {
+                                writer?.shutdown()
+                                spare?.fill(0)
+                            }
                         }
                     } else {
                         val length = source.length().toInt()
@@ -217,14 +251,14 @@ internal fun decryptStagedMedia(
                             val db0 = if (metrics != null) System.nanoTime() else 0L
                             val decN = gcm.processBytes(encrypted, 0, n, plain, 0)
                             if (metrics != null) metrics.decryptNs += System.nanoTime() - db0
-                            write(decN)
+                            write(plain, decN)
                             left -= n
                             if (yieldIo && written % (1024 * 1024) < BLOCK) Thread.sleep(1)
                         }
                         val df0 = if (metrics != null) System.nanoTime() else 0L
                         val finalN = gcm.doFinal(plain, 0)
                         if (metrics != null) metrics.decryptNs += System.nanoTime() - df0
-                        write(finalN)
+                        write(plain, finalN)
                     }
                     require(input.read() == -1)
                 }
@@ -256,6 +290,7 @@ internal fun decryptStagedMedia(
                 }
                 if (metrics != null) metrics.validateNs += System.nanoTime() - valStart1
             val fl0 = if (metrics != null) System.nanoTime() else 0L
+            check(!Thread.currentThread().isInterrupted)
             out.flush()
             if (metrics != null) metrics.writeNs += System.nanoTime() - fl0
             val fs0 = if (metrics != null) System.nanoTime() else 0L
@@ -264,6 +299,7 @@ internal fun decryptStagedMedia(
         }
         val valStart2 = if (metrics != null) System.nanoTime() else 0L
         check(authorized() && target == target.canonicalFile && temp == temp.canonicalFile)
+        check(!Thread.currentThread().isInterrupted)
         if (metrics != null) metrics.validateNs += System.nanoTime() - valStart2
         val rn0 = if (metrics != null) System.nanoTime() else 0L
         check(temp.renameTo(target))

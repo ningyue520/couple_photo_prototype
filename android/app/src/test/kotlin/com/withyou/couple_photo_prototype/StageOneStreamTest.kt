@@ -152,6 +152,68 @@ class StageOneStreamTest {
         assertEquals(2, folder.root.listFiles()!!.size)
     }
 
+    @Test fun largePartialFramePreservesOldFileOnRevocationInterruptionAndDigestFailure() {
+        val original = folder.newFile("partial.mp4")
+        RandomAccessFile(original, "rw").use {
+            it.writeInt(16)
+            it.writeBytes("ftypisom0000")
+            it.setLength(5L * 1024 * 1024 + 137)
+            it.seek(it.length() - 1)
+            it.write(71)
+        }
+        val hash = motionDigest(original)
+        val source = folder.newFile("partial.enc")
+        CoupleCryptoEngine.encryptFileToStreamedFile(key, hash, original, source, 65536)
+        val cipherSha = motionDigest(source)
+        val target = folder.newFile("previous.mp4")
+        target.writeText("previous")
+        for (failure in listOf("revoked", "digest", "interrupted")) {
+            var calls = 0
+            try {
+                val attempt = runCatching {
+                    decryptStagedMedia(source, target, key, hash, "motion",
+                        if (failure == "digest") "0".repeat(64) else cipherSha) {
+                        if (++calls == 2 && failure == "interrupted") Thread.currentThread().interrupt()
+                        calls == 1 || failure != "revoked"
+                    }
+                }
+                assertTrue(failure, attempt.isFailure)
+            } finally {
+                Thread.interrupted()
+            }
+            assertEquals("previous", target.readText())
+            assertFalse(folder.root.listFiles()!!.any { it.extension == "tmp" })
+        }
+        val fresh = File(folder.root, "new-publication.mp4")
+        var checks = 0
+        try {
+            val attempt = runCatching {
+                decryptStagedMedia(source, fresh, key, hash, "motion", cipherSha) {
+                    if (++checks == 2) Thread.currentThread().interrupt()
+                    true
+                }
+            }
+            assertTrue(attempt.isFailure)
+        } finally {
+            Thread.interrupted()
+        }
+        assertFalse(fresh.exists())
+        assertEquals(original.length(), decryptStagedMedia(source, fresh, key, hash, "motion", cipherSha) { true })
+        assertEquals(hash, motionDigest(fresh))
+        for (size in listOf(128 * 1024, 256 * 1024, 512 * 1024)) {
+            val other = File(folder.root, "frame-$size.enc")
+            CoupleCryptoEngine.encryptFileToStreamedFile(key, hash, original, other, size)
+            val sha = motionDigest(other)
+            for (yieldIo in listOf(false, true)) {
+                val output = File(folder.root, "frame-$size-$yieldIo.mp4")
+                assertEquals(original.length(), decryptStagedMedia(
+                    other, output, key, hash, "motion", sha, yieldIo = yieldIo,
+                ) { true })
+                assertEquals(hash, motionDigest(output))
+            }
+        }
+        assertEquals("previous", target.readText())
+    }
     @Test fun streamed32MiBAnd8MiBHeapAndBreakdown() {
         fun buildStreamedSample(name: String, sizeBytes: Long): Triple<File, File, String> {
             val orig = folder.newFile(name)
