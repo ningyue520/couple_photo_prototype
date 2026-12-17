@@ -87,8 +87,14 @@ class MediaReferenceGuard {
   bool canDeleteLocal(String path) {
     if (activeReaders.value != 0 ||
         !library.isLoaded ||
+        library.loadFailed ||
+        library.isStorageFrozen ||
         rituals?.isLoaded != true ||
-        space?.isLoaded != true) {
+        rituals?.isLoadCorrupted != false ||
+        rituals?.isStorageFrozen != false ||
+        space?.isLoaded != true ||
+        space?.loadFailed != false ||
+        space?.isStorageFrozen != false) {
       return false;
     }
     final name = normalize(path);

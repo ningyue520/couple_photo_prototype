@@ -994,6 +994,7 @@ class RitualsStore extends ChangeNotifier {
 
   Future<void> _readFromStorage() async {
     String? raw;
+    _loadCorrupted = false;
     try {
       raw = await _invokeReadRaw();
     } on MissingPluginException {
@@ -1007,8 +1008,10 @@ class RitualsStore extends ChangeNotifier {
           fallback: 'io_error',
         ),
       );
+      _loadCorrupted = true;
       raw = null;
     } on TypeError {
+      _loadCorrupted = true;
       raw = null;
     }
 
@@ -1030,8 +1033,6 @@ class RitualsStore extends ChangeNotifier {
         _loadCorrupted = true;
         _state = const RitualsState();
       }
-    } else {
-      _loadCorrupted = false;
     }
     _loaded = true;
     if (!_disposed) {
@@ -1049,9 +1050,11 @@ class RitualsStore extends ChangeNotifier {
       if (detailed is Map) {
         final ok = detailed['ok'];
         final exists = detailed['exists'];
-        if (ok == false || exists == false) return null;
+        if (ok == false) throw PlatformException(code: 'read_failed');
+        if (exists == false || detailed['status'] == 'missing') return null;
         final content = detailed['content'];
-        return content is String ? content : null;
+        if (content is! String) throw PlatformException(code: 'read_failed');
+        return content;
       }
       if (detailed is String) return detailed;
     } on MissingPluginException {
