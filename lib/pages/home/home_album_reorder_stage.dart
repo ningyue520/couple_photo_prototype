@@ -123,10 +123,19 @@ class _HomeAlbumReorderGridSliverState extends State<HomeAlbumReorderGridSliver>
       if (!_sameAlbumList(oldWidget.albums, widget.albums)) {
         _syncFromWidgetAlbums(bumpRevision: true);
       }
-    } else if (oldWidget.crossAxisCount != widget.crossAxisCount) {
+    } else if (oldWidget.crossAxisCount != widget.crossAxisCount ||
+        !_sameAlbumOrder(oldWidget.albums, widget.albums)) {
       // 列数突变（如分屏/旋转）时取消当前拖排并精确回滚，防止几何错位。
       _cancelActiveDrag();
       _syncFromWidgetAlbums(bumpRevision: true);
+    } else if (!_sameAlbumList(oldWidget.albums, widget.albums)) {
+      // Keep the tentative order while refreshing live album contents.
+      final latest = {for (final album in widget.albums) album.albumId: album};
+      _workingAlbums = [for (final album in _workingAlbums) latest[album.albumId]!];
+      _snapshotBeforeDrag = [
+        for (final album in _snapshotBeforeDrag!) latest[album.albumId]!,
+      ];
+      _draggedAlbum = latest[_draggedAlbum!.albumId];
     }
   }
 
@@ -145,9 +154,17 @@ class _HomeAlbumReorderGridSliverState extends State<HomeAlbumReorderGridSliver>
     if (identical(a, b)) return true;
     if (a.length != b.length) return false;
     for (var i = 0; i < a.length; i++) {
-      if (a[i].albumId != b[i].albumId ||
-          a[i].isPinned != b[i].isPinned ||
-          a[i].title != b[i].title) {
+      if (!identical(a[i], b[i])) {
+        return false;
+      }
+    }
+    return true;
+  }
+
+  bool _sameAlbumOrder(List<AlbumModel> a, List<AlbumModel> b) {
+    if (a.length != b.length) return false;
+    for (var i = 0; i < a.length; i++) {
+      if (a[i].albumId != b[i].albumId || a[i].isPinned != b[i].isPinned) {
         return false;
       }
     }
