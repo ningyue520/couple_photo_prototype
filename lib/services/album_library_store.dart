@@ -749,6 +749,7 @@ class AlbumLibraryStore extends ChangeNotifier {
   bool get pinchDetentSoundEnabled => _prefs.pinchDetentSoundEnabled;
   bool get viewerDoubleTapZooms => _prefs.viewerDoubleTapZooms;
   bool get privacyRecentsBlurEnabled => _prefs.privacyRecentsBlurEnabled;
+  bool get highContrastTextEnabled => _prefs.highContrastTextEnabled;
   bool get vaultFaceDownLockEnabled => _prefs.vaultFaceDownLockEnabled;
   String get clockFaceStyleId => _prefs.clockFaceStyleId;
   bool get clockShowSeconds => _prefs.clockShowSeconds;
@@ -822,6 +823,13 @@ class AlbumLibraryStore extends ChangeNotifier {
     if (_prefs.privacyRecentsBlurEnabled == enabled) return;
     _prefs = _prefs.copyWith(privacyRecentsBlurEnabled: enabled);
     _notifyPreferencesChanged();
+    _scheduleWrite();
+  }
+
+  void setHighContrastTextEnabled(bool enabled) {
+    if (_prefs.highContrastTextEnabled == enabled) return;
+    _prefs = _prefs.copyWith(highContrastTextEnabled: enabled);
+    _notifyThemeSelectionChanged();
     _scheduleWrite();
   }
 

@@ -30,6 +30,7 @@ class LibraryThemePreferences {
     this.pinchDetentSoundEnabled = true,
     this.viewerDoubleTapZooms = true,
     this.privacyRecentsBlurEnabled = false,
+    this.highContrastTextEnabled = false,
     this.vaultFaceDownLockEnabled = true,
     this.clockFaceStyleId = defaultClockFaceStyleId,
     this.clockShowSeconds = defaultClockShowSeconds,
@@ -99,6 +100,7 @@ class LibraryThemePreferences {
   final bool pinchDetentSoundEnabled;
   final bool viewerDoubleTapZooms;
   final bool privacyRecentsBlurEnabled;
+  final bool highContrastTextEnabled;
   final bool vaultFaceDownLockEnabled;
 
   // V11.8 平板全屏电子时钟相册偏好
@@ -266,6 +268,7 @@ class LibraryThemePreferences {
     bool? pinchDetentSoundEnabled,
     bool? viewerDoubleTapZooms,
     bool? privacyRecentsBlurEnabled,
+    bool? highContrastTextEnabled,
     bool? vaultFaceDownLockEnabled,
     String? clockFaceStyleId,
     bool? clockShowSeconds,
@@ -314,6 +317,8 @@ class LibraryThemePreferences {
       viewerDoubleTapZooms: viewerDoubleTapZooms ?? this.viewerDoubleTapZooms,
       privacyRecentsBlurEnabled:
           privacyRecentsBlurEnabled ?? this.privacyRecentsBlurEnabled,
+      highContrastTextEnabled:
+          highContrastTextEnabled ?? this.highContrastTextEnabled,
       vaultFaceDownLockEnabled:
           vaultFaceDownLockEnabled ?? this.vaultFaceDownLockEnabled,
       clockFaceStyleId: nextClockFaceStyleId,
@@ -356,6 +361,7 @@ class LibraryThemePreferences {
       if (!pinchDetentSoundEnabled) 'pinchDetentSoundEnabled': false,
       if (!viewerDoubleTapZooms) 'viewerDoubleTapZooms': false,
       if (privacyRecentsBlurEnabled) 'privacyRecentsBlurEnabled': true,
+      if (highContrastTextEnabled) 'highContrastTextEnabled': true,
       if (!vaultFaceDownLockEnabled) 'vaultFaceDownLockEnabled': false,
       if (safeClockFaceStyleId != defaultClockFaceStyleId)
         'clockFaceStyleId': safeClockFaceStyleId,
@@ -515,6 +521,7 @@ class LibraryThemePreferences {
       pinchDetentSoundEnabled: pinchDetentSoundEnabled,
       viewerDoubleTapZooms: viewerDoubleTapZooms,
       privacyRecentsBlurEnabled: privacyRecentsBlurEnabled,
+      highContrastTextEnabled: decoded['highContrastTextEnabled'] == true,
       vaultFaceDownLockEnabled: vaultFaceDownLockEnabled,
       clockFaceStyleId: clockFaceStyleId,
       clockShowSeconds: clockShowSeconds,

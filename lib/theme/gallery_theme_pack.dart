@@ -80,7 +80,7 @@ class GalleryThemePack {
     required this.cardSurface,
     required this.surfaceSecondary,
     required this.textPrimary,
-    required this.textSecondary,
+    required Color textSecondary,
     required this.accent,
     required this.onAccent,
     required this.secondaryAccent,
@@ -97,7 +97,7 @@ class GalleryThemePack {
     required this.controlActiveFg,
     required this.glassFill,
     required this.glassFillElevated,
-    required this.cardBorder,
+    required Color cardBorder,
     required this.cardRadius,
     required this.photoRadius,
     required this.dockRadius,
@@ -117,7 +117,9 @@ class GalleryThemePack {
     this._topSpecularOverride,
     this._opticalShadowInkOverride,
     this._darkShadowWeight,
-  });
+  // Keep the public named arguments compatible with existing const palettes.
+  // ignore: prefer_initializing_formals
+  }) : _textSecondary = textSecondary, _cardBorder = cardBorder;
 
   final GalleryThemeId id;
   final bool isDark;
@@ -126,7 +128,12 @@ class GalleryThemePack {
   final Color cardSurface;
   final Color surfaceSecondary;
   final Color textPrimary;
-  final Color textSecondary;
+  final Color _textSecondary;
+  static bool highContrastEnabled = false;
+
+  Color get textSecondary => highContrastEnabled
+      ? (isDark ? const Color(0xFFF2F2F2) : const Color(0xFF303030))
+      : _textSecondary;
   final Color accent;
   final Color onAccent;
   final Color secondaryAccent;
@@ -143,7 +150,10 @@ class GalleryThemePack {
   final Color controlActiveFg;
   final Color glassFill;
   final Color glassFillElevated;
-  final Color cardBorder;
+  final Color _cardBorder;
+  Color get cardBorder => highContrastEnabled
+      ? Color.lerp(_cardBorder, textSecondary, 0.45)!
+      : _cardBorder;
   final double cardRadius;
   final double photoRadius;
   final double dockRadius;

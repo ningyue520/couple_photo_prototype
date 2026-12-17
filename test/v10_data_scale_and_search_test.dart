@@ -746,6 +746,7 @@ void main() {
 
       // 切换 5 枚 V10 体验精修开关验证双向绑定
       for (final keyName in const <String>[
+        'settings_high_contrast_text_switch',
         'settings_always_intro_switch',
         'settings_pinch_sound_switch',
         'settings_viewer_double_tap_zoom_switch',
@@ -760,6 +761,7 @@ void main() {
       }
 
       expect(lib.alwaysShowIntroRitual, isTrue);
+      expect(lib.highContrastTextEnabled, isTrue);
       expect(lib.pinchDetentSoundEnabled, isFalse);
       expect(lib.viewerDoubleTapZooms, isFalse);
       expect(lib.privacyRecentsBlurEnabled, isTrue);

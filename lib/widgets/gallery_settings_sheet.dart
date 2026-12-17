@@ -2129,6 +2129,17 @@ class _GallerySettingsSheetContentState
       mainAxisSize: MainAxisSize.min,
       children: <Widget>[
         _buildSwitchTile(
+          switchKey: const Key('settings_high_contrast_text_switch'),
+          icon: Icons.contrast_rounded,
+          title: '字迹加清',
+          subtitle: '提高辅助文字和边框对比度，也跟随系统高对比度设置',
+          value: store.highContrastTextEnabled,
+          theme: theme,
+          disabled: _busy,
+          onChanged: store.setHighContrastTextEnabled,
+        ),
+        const SizedBox(height: 8),
+        _buildSwitchTile(
           switchKey: const Key('settings_always_intro_switch'),
           icon: Icons.auto_awesome_outlined,
           title: '每次开场仪式',

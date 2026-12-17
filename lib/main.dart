@@ -279,6 +279,12 @@ class _CouplePhotoAppState extends State<CouplePhotoApp>
     ));
   }
 
+  @override
+  void didChangeAccessibilityFeatures() {
+    super.didChangeAccessibilityFeatures();
+    if (mounted && !_disposed) setState(() {});
+  }
+
   void _subscribeLaunchIntents() {
     final overrideStream = widget.launchIntentStreamOverride;
     if (overrideStream != null) {
@@ -1055,6 +1061,7 @@ class _CouplePhotoAppState extends State<CouplePhotoApp>
   @override
   void dispose() {
     _disposed = true;
+    GalleryThemePack.highContrastEnabled = false;
     unawaited(_launchIntentSub?.cancel());
     _launchIntentSub = null;
     _pendingLaunchIntent.dispose();
@@ -1097,6 +1104,10 @@ class _CouplePhotoAppState extends State<CouplePhotoApp>
 
   @override
   Widget build(BuildContext context) {
+    GalleryThemePack.highContrastEnabled =
+        _libraryStore.highContrastTextEnabled ||
+        (MediaQuery.maybeHighContrastOf(context) ??
+            WidgetsBinding.instance.platformDispatcher.accessibilityFeatures.highContrast);
     final Brightness platformBrightness =
         MediaQuery.maybePlatformBrightnessOf(context) ??
         PlatformDispatcher.instance.platformBrightness;
@@ -1290,6 +1301,10 @@ class _CouplePhotoAppState extends State<CouplePhotoApp>
         animation: _libraryStore.themeSelectionNotifier,
         child: homeChild,
         builder: (context, child) {
+          GalleryThemePack.highContrastEnabled =
+              _libraryStore.highContrastTextEnabled ||
+              (MediaQuery.maybeHighContrastOf(context) ??
+                  WidgetsBinding.instance.platformDispatcher.accessibilityFeatures.highContrast);
           final activePack = GalleryThemePack.of(
             _libraryStore.effectiveGalleryTheme(),
           );
@@ -1316,7 +1331,10 @@ class _CouplePhotoAppState extends State<CouplePhotoApp>
               return Stack(
                 fit: StackFit.expand,
                 children: <Widget>[
-                  appChild ?? const SizedBox.shrink(),
+                  ExcludeSemantics(
+                    excluding: _privacyShieldActive,
+                    child: appChild ?? const SizedBox.shrink(),
+                  ),
                   IgnorePointer(
                     ignoring: !_privacyShieldActive,
                     child: AnimatedOpacity(

@@ -2,6 +2,7 @@ import 'dart:async';
 import 'dart:io';
 
 import 'package:flutter/services.dart';
+import 'package:flutter/semantics.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:material_ui/material_ui.dart';
 
@@ -372,6 +373,20 @@ void main() {
       addTearDown(tester.view.resetPhysicalSize);
       addTearDown(tester.view.resetDevicePixelRatio);
 
+      final semantics = tester.ensureSemantics();
+      bool hasSettingsSemantics() {
+        bool visit(SemanticsNode node) {
+          if (node.label.contains('画廊设置与备份')) return true;
+          var found = false;
+          node.visitChildren((child) {
+            found = visit(child);
+            return !found;
+          });
+          return found;
+        }
+        return visit(tester.binding.renderViews.first.owner!.semanticsOwner!.rootSemanticsNode!);
+      }
+
       final lib = AlbumLibraryStore();
       await lib.load();
       addTearDown(lib.dispose);
@@ -403,10 +418,26 @@ void main() {
       expect(find.byType(HomeShellPage), findsOneWidget);
       expect(find.byKey(const Key('privacy_recents_blur_overlay')), findsNothing);
 
+      tester.binding.platformDispatcher.accessibilityFeaturesTestValue =
+          const FakeAccessibilityFeatures(highContrast: true);
+      await tester.pump();
+      expect(GalleryThemePack.highContrastEnabled, isTrue);
+      tester.binding.platformDispatcher.clearAccessibilityFeaturesTestValue();
+      await tester.pump();
+      expect(GalleryThemePack.highContrastEnabled, isFalse);
+      lib.setHighContrastTextEnabled(true);
+      await tester.pump();
+      expect(GalleryThemePack.highContrastEnabled, isTrue);
+      lib.setHighContrastTextEnabled(false);
+      await tester.pump();
+      expect(GalleryThemePack.highContrastEnabled, isFalse);
+      expect(hasSettingsSemantics(), isTrue);
+
       // 切入多任务后台（inactive）-> privacyRecentsBlurEnabled=true 立即呈现防窥遮罩
       tester.binding.handleAppLifecycleStateChanged(AppLifecycleState.inactive);
       await _pumpFrames(tester, 200);
       expect(find.byKey(const Key('privacy_recents_blur_overlay')), findsOneWidget);
+      expect(hasSettingsSemantics(), isFalse);
 
       // 回到前台（resumed）-> 丝滑淡出并卸载遮罩
       tester.binding.handleAppLifecycleStateChanged(AppLifecycleState.resumed);
@@ -427,6 +458,7 @@ void main() {
       await _pumpFrames(tester, 400);
       expect(find.byKey(const Key('privacy_recents_blur_overlay')), findsNothing);
 
+      semantics.dispose();
       await tester.pumpWidget(const SizedBox.shrink());
       await tester.pump();
     });
