@@ -1,5 +1,7 @@
 import 'dart:io';
 
+import 'package:couple_photo_prototype/services/sync/media_reference_guard.dart';
+
 import 'package:couple_photo_prototype/models/album_model.dart';
 import 'package:couple_photo_prototype/services/album_library_store.dart';
 import 'package:couple_photo_prototype/services/duplicate_photo_merge_service.dart';
@@ -909,10 +911,21 @@ void main() {
       );
       await s.lib.flushChanges();
 
+      var watchDelete = false;
+      var prematureReader = false;
+      late Future<void> reader;
       // Mock 原生返回新 Map 协议：文件在核验后已被其他操作先删，返回 alreadyAbsent=true, deleted=false, deletedBytes=0
       TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger
           .setMockMethodCallHandler(mediaChannel, (call) async {
             if (call.method == 'deletePhotoFile') {
+              if (watchDelete) {
+                reader = MediaReferenceGuard.acquireConfirmed().then((release) {
+                  prematureReader = watchDelete;
+                  release();
+                });
+                await Future<void>.delayed(Duration.zero);
+                watchDelete = false;
+              }
               return <String, Object?>{
                 'deleted': false,
                 'alreadyAbsent': true,
@@ -929,6 +942,7 @@ void main() {
       expect(outcome.deleted, isFalse);
       expect(outcome.alreadyAbsent, isTrue);
       expect(outcome.deletedBytes, 0);
+      watchDelete = true;
 
       final snap = await DuplicatePhotoMergeService.instance.analyzeLibrary(
         libraryStore: s.lib,
@@ -950,6 +964,8 @@ void main() {
       expect(res.deletedPhysicalFileCount, 0);
       expect(res.reclaimedBytes, 0);
       expect(res.alreadyAbsentFileCount, 1);
+      await reader.timeout(const Duration(seconds: 2));
+      expect(prematureReader, isFalse);
       expect(res.protectedSkippedFileCount, 0);
       expect(res.protectionReasons[fileB.path], 'candidate_already_absent');
     });

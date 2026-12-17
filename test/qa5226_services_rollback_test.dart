@@ -1,6 +1,7 @@
 import 'package:couple_photo_prototype/models/album_model.dart';
 import 'package:couple_photo_prototype/models/duplicate_storage_models.dart';
 import 'package:couple_photo_prototype/services/album_library_store.dart';
+import 'package:couple_photo_prototype/services/duplicate_photo_merge_verifier.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
 
@@ -42,6 +43,12 @@ void main() {
     albumId = album.albumId;
     await library.flushChanges();
     final plan = DuplicateAlbumRewritePlan(mergeOpId: 'test', sha256: 'a' * 64, canonicalAssetPath: '/private/user_photos/new.jpg', candidateRedundantPaths: const {}, albumRewrites: [DuplicatePerAlbumRewrite(albumId: albumId, survivorPhotoId: photo.id, removedPhotoIds: const [])]);
+    library.setHiddenSearchIds([photo.id]);
+    expect(
+      () => library.verifyDuplicatePhotoMergePlanReady(plan),
+      throwsA(isA<DuplicateMergeDriftException>()),
+    );
+    library.setHiddenSearchIds(const []);
     failWrites = true;
     await expectLater(library.applyDuplicatePhotoMergePlan(plan), throwsA(isA<StateError>()));
     final rolledBack = library.albumById(albumId)!.photos.single;

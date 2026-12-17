@@ -701,13 +701,20 @@ executeVerifiedDuplicatePhysicalDeletion({
             canonicalProtectedPaths: effectiveCanonicalProtected,
             preRewriteProtectedPaths: preRewriteProtectedPaths,
           );
-          if (!decision.canDelete) {
+          // A reader can start while the asynchronous authorizer is resolving.
+          if (!decision.canDelete || MediaReferenceGuard.activeReaders.value != 0) {
             await retain(path);
             protectedSkipped += 1;
-            protectionReasons[path] = decision.reason;
+            protectionReasons[path] = decision.canDelete
+                ? 'active_reader_protected'
+                : decision.reason;
             continue;
           }
 
+          // Readers arriving after dispatch must wait for the native result.
+          final finished = Completer<void>();
+          Future<void> waitForDelete() => finished.future;
+          MediaReferenceGuard.registerTrimBarrier(waitForDelete);
           LocalFileDeleteOutcome outcome;
           try {
             outcome = await deleteDetailedFn(path);
@@ -717,6 +724,9 @@ executeVerifiedDuplicatePhysicalDeletion({
               alreadyAbsent: false,
               deletedBytes: 0,
             );
+          } finally {
+            MediaReferenceGuard.unregisterTrimBarrier(waitForDelete);
+            finished.complete();
           }
           if (outcome.deleted ||
               (outcome.alreadyAbsent && _confirmedAbsent(await verifier(path)))) {

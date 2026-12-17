@@ -7334,9 +7334,18 @@ class AlbumLibraryStore extends ChangeNotifier {
       final album = _albums[idx];
       final liveById = <String, PhotoItem>{};
       final liveSameShaIds = <String>{};
+      if (_hiddenSearchIds.contains(rewrite.survivorPhotoId) ||
+          rewrite.removedPhotoIds.any(_hiddenSearchIds.contains) ||
+          rewrite.expectedMemberPhotoIds.any(_hiddenSearchIds.contains)) {
+        throw DuplicateMergeDriftException(
+          'A duplicate photo is no longer visible',
+          reason: 'member_hidden_before_commit',
+        );
+      }
       for (final photo in album.photos) {
         liveById[photo.id] = photo;
-        if (targetSha != null &&
+        if (!_hiddenSearchIds.contains(photo.id) &&
+            targetSha != null &&
             DuplicatePhotoMergeService.isPhotoPublicSafe(photo) &&
             DuplicatePhotoMergeService.normalizeSha256(photo.sha256) ==
                 targetSha) {
