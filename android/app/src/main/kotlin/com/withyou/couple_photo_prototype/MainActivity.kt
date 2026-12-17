@@ -742,6 +742,9 @@ class MainActivity : FlutterFragmentActivity() {
                     mimeType = call.argument<String>("mimeType"),
                     result = result,
                     requirePreauthorized = call.argument<Boolean>("requirePreauthorized") == true,
+                    publicationChannel = call.argument<String>("publicationChannel")
+                        ?.takeIf { it.matches(Regex("couple_photo_prototype/book/[0-9]{1,20}_[0-9]{1,20}")) }
+                        ?.let { MethodChannel(messenger, it) },
                 )
                 "requestGalleryWritePermission" -> postcardExport.requestGalleryWritePermission(result)
                 "shareFile" -> postcardExport.shareFile(

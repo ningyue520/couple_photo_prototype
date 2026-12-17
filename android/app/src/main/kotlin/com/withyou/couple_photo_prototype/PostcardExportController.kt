@@ -21,6 +21,7 @@ import java.io.IOException
 import java.io.OutputStream
 import java.util.UUID
 import java.util.concurrent.ArrayBlockingQueue
+import java.util.concurrent.CompletableFuture
 import java.util.concurrent.RejectedExecutionException
 import java.util.concurrent.ThreadPoolExecutor
 import java.util.concurrent.TimeUnit
@@ -49,6 +50,7 @@ internal class PostcardExportController(private val activity: MainActivity) {
         val mimeType: String,
         val result: MethodChannel.Result,
         val permissionOnly: Boolean = false,
+        val publicationChannel: MethodChannel? = null,
     )
 
     private var pendingSave: PendingSave? = null
@@ -311,6 +313,7 @@ internal class PostcardExportController(private val activity: MainActivity) {
         mimeType: String?,
         result: MethodChannel.Result,
         requirePreauthorized: Boolean = false,
+        publicationChannel: MethodChannel? = null,
     ) {
         val sourceFile = validateAppOwnedSourceFile(tempFilePath)
         if (sourceFile == null) {
@@ -324,9 +327,12 @@ internal class PostcardExportController(private val activity: MainActivity) {
             name = sanitizeExportFileName(rawName ?: sourceFile.nameWithoutExtension, ext),
             mimeType = resolvedMime,
             result = result,
+            publicationChannel = publicationChannel,
         )
         if (requirePreauthorized) {
-            if (!hasGalleryWritePermission()) return fail(result, ErrorClassifier.CODE_PERMISSION_DENIED)
+            if (publicationChannel == null || !hasGalleryWritePermission()) {
+                return fail(result, ErrorClassifier.CODE_PERMISSION_DENIED)
+            }
             return enqueueSave(save)
         }
         requestPermissionOrEnqueue(save)
@@ -378,6 +384,34 @@ internal class PostcardExportController(private val activity: MainActivity) {
         pendingSave = null
     }
 
+    // Wait only on the export worker. Flutter owns the live book selection.
+    private fun canPublish(save: PendingSave): Boolean {
+        val channel = save.publicationChannel ?: return true
+        if (disposed || !hasGalleryWritePermission()) return false
+        val reply = CompletableFuture<Boolean>()
+        mainHandler.post {
+            if (disposed || reply.isDone) return@post
+            try {
+                channel.invokeMethod("canPublish", null, object : MethodChannel.Result {
+                    override fun success(result: Any?) { reply.complete(result == true) }
+                    override fun error(code: String, message: String?, details: Any?) { reply.complete(false) }
+                    override fun notImplemented() { reply.complete(false) }
+                })
+            } catch (_: RuntimeException) {
+                reply.complete(false)
+            }
+        }
+        return try {
+            reply.get(3, TimeUnit.SECONDS) && !disposed && hasGalleryWritePermission()
+        } catch (_: InterruptedException) {
+            Thread.currentThread().interrupt()
+            false
+        } catch (_: Exception) {
+            reply.cancel(false)
+            false
+        }
+    }
+
     private fun enqueueSave(save: PendingSave) {
         if (disposed) {
             fail(save.result, "permission_unavailable")
@@ -385,7 +419,9 @@ internal class PostcardExportController(private val activity: MainActivity) {
         }
         try {
             worker.execute {
-                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) saveModern(save) else saveLegacy(save)
+                if (!canPublish(save)) {
+                    complete(save.result, false, errorCode = ErrorClassifier.CODE_PERMISSION_DENIED)
+                } else if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) saveModern(save) else saveLegacy(save)
             }
         } catch (_: RejectedExecutionException) {
             fail(save.result, ErrorClassifier.CODE_BUSY)
@@ -459,6 +495,7 @@ internal class PostcardExportController(private val activity: MainActivity) {
             if (uri != null) {
                 val stream = resolver.openOutputStream(uri) ?: throw IOException("No output")
                 stream.use { writeSavePayload(save, it) }
+                if (!canPublish(save)) throw SecurityException("Export revoked")
                 values.clear()
                 values.put(MediaStore.MediaColumns.IS_PENDING, 0)
                 published = resolver.update(uri, values, null, null) == 1
@@ -492,6 +529,7 @@ internal class PostcardExportController(private val activity: MainActivity) {
             }
             val dir = File(Environment.getExternalStoragePublicDirectory(publicDirType), "WithYou")
             if (!dir.isDirectory && !dir.mkdirs()) throw IOException("Could not create export directory")
+            if (!canPublish(save)) throw SecurityException("Export revoked")
             val target = File(dir, save.name)
             if (!target.createNewFile()) throw IOException("Already exists")
             file = target
@@ -502,6 +540,7 @@ internal class PostcardExportController(private val activity: MainActivity) {
                 } catch (_: Exception) {
                 }
             }
+            if (!canPublish(save)) throw SecurityException("Export revoked")
             val completed = AtomicBoolean(false)
             val fallbackRunnable = Runnable {
                 if (completed.compareAndSet(false, true)) {

@@ -494,6 +494,7 @@ class PostcardBatchPrintRenderer {
         displayName: fileName,
         mimeType: 'image/png',
         requirePreauthorized: requirePreauthorized,
+        canPublish: canPublish,
       );
       if (saved.ok || saved.errorCode != 'unsupported') {
         return saved;

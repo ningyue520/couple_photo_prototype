@@ -60,3 +60,5 @@
 
 - V12.2 QA 5224. On Windows an existing destination can make rename fail even if the interrupt guard is missing. Exercise a fresh destination as well as preservation of old bytes. Measure N-12 tail latency and fsync separately from the warm median. Keep the final interruption check after authorization.
 - Android 9 and older can suspend exports in a permission dialog. Request permission without retaining a book page, then revalidate the selected content and cancellation before a preauthorized save. A repeated permission loss must fail closed.
+
+- V12.2 QA 5225. A gallery permission grant does not cover time in the shared export queue. Guard each book save with a request-scoped Flutter callback, recheck from the Android worker before publication, and unregister on completion. Never wait for the reply on the main thread. Legacy public storage cannot provide MediaStore pending-row isolation.

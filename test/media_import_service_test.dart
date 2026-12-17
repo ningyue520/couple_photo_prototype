@@ -26,6 +26,47 @@ void main() {
   final messenger =
       TestWidgetsFlutterBinding.ensureInitialized().defaultBinaryMessenger;
   final service = MediaImportService.instance;
+
+  test('queued book saves recheck access and retire the page callback', () async {
+    var allowed = true;
+    late String name;
+    Future<bool> check() async {
+      const codec = StandardMethodCodec();
+      final message = codec.encodeMethodCall(const MethodCall('canPublish'));
+      var accepted = false;
+      await messenger.handlePlatformMessage(name, message, (reply) {
+        accepted = reply != null && codec.decodeEnvelope(reply) == true;
+      });
+      return accepted;
+    }
+
+    messenger.setMockMethodCallHandler(channel, (call) async {
+      final args = call.arguments as Map;
+      expect(args['requirePreauthorized'], true);
+      name = args['publicationChannel'] as String;
+      expect(await check(), isTrue);
+      allowed = false;
+      return {'ok': await check()};
+    });
+    final response = await service.saveFileToGallery(
+      '/private/page.png',
+      requirePreauthorized: true,
+      canPublish: () => allowed,
+    );
+    expect(response.ok, isFalse);
+    allowed = true;
+    expect(await check(), isFalse);
+  });
+
+  test('a guarded page cannot enqueue without its selection check', () async {
+    messenger.setMockMethodCallHandler(channel, (_) async => fail('queued'));
+    final response = await service.saveFileToGallery(
+      '/private/page.png',
+      requirePreauthorized: true,
+    );
+    expect(response.ok, isFalse);
+  });
+
   tearDown(() {
     messenger.setMockMethodCallHandler(channel, null);
     messenger.setMockMethodCallHandler(storage, null);

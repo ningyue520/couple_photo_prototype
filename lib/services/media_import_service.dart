@@ -335,6 +335,8 @@ class MediaImportResult {
 class MediaImportService {
   MediaImportService._();
 
+  int _nextExport = 0;
+
   static final MediaImportService instance = MediaImportService._();
 
   /// V7.0 单批导入上限升级至 100 张。
@@ -604,6 +606,7 @@ class MediaImportService {
     String? displayName,
     String? mimeType,
     bool requirePreauthorized = false,
+    bool Function()? canPublish,
   }) async {
     final trimmedPath = filePath.trim();
     if (trimmedPath.isEmpty) {
@@ -614,12 +617,25 @@ class MediaImportService {
     }
     final cleanName = displayName?.trim();
     final cleanMime = mimeType?.trim();
+    MethodChannel? guard;
+    if (requirePreauthorized) {
+      if (canPublish == null || !canPublish()) {
+        return const MediaFileActionResult(ok: false);
+      }
+      guard = MethodChannel(
+        'couple_photo_prototype/book/${DateTime.now().microsecondsSinceEpoch}_${_nextExport++}',
+      );
+      guard.setMethodCallHandler(
+        (call) async => call.method == 'canPublish' && canPublish(),
+      );
+    }
     try {
       final raw = await _channel.invokeMethod<Object?>(
         'saveFileToGallery',
         <String, dynamic>{
           'filePath': trimmedPath,
           if (requirePreauthorized) 'requirePreauthorized': true,
+          if (guard != null) 'publicationChannel': guard.name,
           if (cleanName != null && cleanName.isNotEmpty) ...<String, dynamic>{
             'displayName': cleanName,
             'fileName': cleanName,
@@ -651,6 +667,8 @@ class MediaImportService {
       return MediaFileActionResult(ok: false, errorCode: code);
     } on TypeError {
       return const MediaFileActionResult(ok: false, errorCode: 'io_error');
+    } finally {
+      guard?.setMethodCallHandler(null);
     }
   }
 
