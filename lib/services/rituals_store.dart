@@ -528,6 +528,10 @@ class RitualsStore extends ChangeNotifier {
     _version++;
     notifyListeners();
     _scheduleWrite();
+    // Withdraw newly sealed photos without waiting for the state writer.
+    if (libraryStore != null) {
+      unawaited(publishWidgetSnapshot(libraryStore));
+    }
     await flushChanges();
     if (libraryStore != null) {
       await syncFromLibrary(libraryStore);

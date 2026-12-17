@@ -1,3 +1,5 @@
+import 'dart:async';
+
 import 'package:couple_photo_prototype/models/album_model.dart';
 import 'package:couple_photo_prototype/services/album_library_store.dart';
 import 'package:couple_photo_prototype/services/rituals_store.dart';
@@ -158,6 +160,89 @@ void main() {
         live.first,
       ]);
       expect((await store.listWidgetInstances()).length, 3);
+    },
+  );
+
+  test(
+    'sealed capsule attachments are excluded from every widget pool',
+    () async {
+      store.widgetDeliveryProvider = () =>
+          (albumId: cats.albumId, photoIds: {'cat'}, note: 'private');
+      final capsule = await store.addTimeCapsule(
+        title: 'surprise',
+        body: 'private',
+        unlockAt: DateTime.now().add(const Duration(days: 1)),
+        attachedPhotoPaths: [cats.photos.first.assetPath],
+      );
+      final binding = WidgetInstanceBinding(
+        widgetId: 101,
+        size: '2x2',
+        albumId: cats.albumId,
+      );
+      Map build() => store.buildWidgetSnapshot(library, instances: [binding]);
+      void check(bool excluded) {
+        final snapshot = build();
+        final override =
+            snapshot['perWidgetOverrides']['101']['snapshot'] as Map;
+        for (final pool in [snapshot, override]) {
+          final ids = (pool['photos'] as List).map((p) => p['id']);
+          expect(ids.contains('cat'), !excluded);
+        }
+      }
+
+      check(true);
+      await store.openTimeCapsule(capsule.id, early: true);
+      check(false);
+    },
+  );
+
+  test(
+    'sealing refreshes widgets while the state write is still pending',
+    () async {
+      const storage = MethodChannel('n21/delayed-storage');
+      final writeStarted = Completer<void>();
+      final releaseWrite = Completer<void>();
+      final snapshotSent = Completer<void>();
+      messenger.setMockMethodCallHandler(storage, (call) async {
+        if (call.method == 'writeDetailed') {
+          if (!writeStarted.isCompleted) writeStarted.complete();
+          await releaseWrite.future;
+          return true;
+        }
+        return null;
+      });
+      messenger.setMockMethodCallHandler(channel, (call) async {
+        if (call.method == 'listWidgetInstances') return live;
+        if (call.method == 'syncWidgetSnapshot') {
+          final payload = call.arguments as Map;
+          expect(
+            (payload['photos'] as List).any((p) => p['id'] == 'cat'),
+            isFalse,
+          );
+          if (!snapshotSent.isCompleted) snapshotSent.complete();
+          return true;
+        }
+        return true;
+      });
+      store.dispose();
+      store = RitualsStore(storageChannel: storage, widgetChannel: channel);
+      await store.load();
+      var finished = false;
+      final sealing = store
+          .addTimeCapsule(
+            title: 'surprise',
+            body: 'private',
+            unlockAt: DateTime.now().add(const Duration(days: 1)),
+            attachedPhotoPaths: [cats.photos.first.assetPath],
+            libraryStore: library,
+          )
+          .then((_) => finished = true);
+      await writeStarted.future.timeout(const Duration(seconds: 5));
+      await snapshotSent.future.timeout(const Duration(seconds: 5));
+      expect(finished, isFalse);
+      releaseWrite.complete();
+      await sealing;
+      messenger.setMockMethodCallHandler(storage, null);
     },
   );
 

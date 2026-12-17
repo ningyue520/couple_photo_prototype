@@ -123,6 +123,16 @@ extension RitualsWidgetSync on RitualsStore {
         .expand((e) => e.allPhotos)
         .map((p) => p.assetPath)
         .toSet();
+    final sealedPaths = <String>{};
+    for (final capsule in sealedTimeCapsules) {
+      for (final path in capsule.attachedPhotoPaths) {
+        sealedPaths.add(path);
+        sealedPaths.add(PhotoImageProviders.resolveEffectivePath(path));
+        sealedPaths.add(
+          PhotoImageProviders.resolveEffectivePath(path, preferOriginal: true),
+        );
+      }
+    }
     final providerHidden = _hiddenPhotoIdsProvider?.call();
     final effectiveHiddenPhotoIds = <String>{
       ...?providerHidden,
@@ -132,6 +142,7 @@ extension RitualsWidgetSync on RitualsStore {
     String? publicPath(String id, String assetPath) {
       bool safe(String path) =>
           !trashedPaths.contains(path) &&
+          !sealedPaths.contains(path) &&
           !libraryStore.isPhotoPathDeletedOrPending(path) &&
           RitualsStore._isPublicSafePhotoPath(path);
       if (id.isEmpty ||
