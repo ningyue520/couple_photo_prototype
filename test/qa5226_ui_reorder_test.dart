@@ -106,6 +106,9 @@ void main() {
     );
     await tester.pump(const Duration(milliseconds: 300));
     await tester.pumpWidget(app(makeAlbum('p1', 2)));
+    await tester.pump();
+    expect(find.text('p0:1'), findsNothing);
+    expect(find.text('p1:2'), findsNWidgets(2));
     await gesture.up();
     await tester.pumpAndSettle();
     expect(find.text('p1:2'), findsOneWidget);

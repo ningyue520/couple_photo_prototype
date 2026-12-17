@@ -136,6 +136,12 @@ class _HomeAlbumReorderGridSliverState extends State<HomeAlbumReorderGridSliver>
         for (final album in _snapshotBeforeDrag!) latest[album.albumId]!,
       ];
       _draggedAlbum = latest[_draggedAlbum!.albumId];
+      final overlay = _overlayEntry;
+      WidgetsBinding.instance.addPostFrameCallback((_) {
+        if (mounted && identical(overlay, _overlayEntry)) {
+          overlay?.markNeedsBuild();
+        }
+      });
     }
   }
 
@@ -305,7 +311,7 @@ class _HomeAlbumReorderGridSliverState extends State<HomeAlbumReorderGridSliver>
                     Positioned.fill(
                       child: widget.itemBuilder(
                         overlayContext,
-                        album,
+                        _draggedAlbum ?? album,
                         initialIndex,
                         isDraggingPlaceholder: false,
                         isOverlayFeedback: true,
