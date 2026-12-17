@@ -356,8 +356,8 @@ extension _CoupleSpaceHubPart07 on _CoupleSpaceHubPageState {
                         ),
                       ),
                     ),
-                    const SizedBox(width: 6),
-                    Container(
+                    Flexible(child: Container(
+                      margin: const EdgeInsets.only(left: 6),
                       padding: const EdgeInsets.symmetric(
                         horizontal: 7,
                         vertical: 2,
@@ -386,7 +386,7 @@ extension _CoupleSpaceHubPart07 on _CoupleSpaceHubPageState {
                           fontWeight: FontWeight.w500,
                         ),
                       ),
-                    ),
+                    )),
                   ],
                 ),
               ),

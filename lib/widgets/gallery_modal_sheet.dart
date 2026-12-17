@@ -1184,9 +1184,10 @@ class GalleryModalSheet extends StatelessWidget {
   Widget build(BuildContext context) {
     final double screenHeight = MediaQuery.sizeOf(context).height;
     final double keyboardInset = MediaQuery.viewInsetsOf(context).bottom;
+    final bool compactHeight = screenHeight < 460;
     final double maxH = math.min(
-      screenHeight * (maxHeightFactor ?? 0.90).clamp(0.35, 0.95),
-      math.max(120.0, (screenHeight - keyboardInset) * 0.94),
+      screenHeight * (compactHeight ? 0.95 : (maxHeightFactor ?? 0.90).clamp(0.35, 0.95)),
+      math.max(120.0, (screenHeight - keyboardInset) * (compactHeight ? 0.95 : 0.94)),
     );
     final Color bg = surfaceColor ?? theme.cardSurfaceBg;
 
@@ -1196,7 +1197,7 @@ class GalleryModalSheet extends StatelessWidget {
       children: <Widget>[
         if (showDragHandle)
           Padding(
-            padding: const EdgeInsets.only(top: 10, bottom: 6),
+            padding: EdgeInsets.only(top: compactHeight ? 6 : 10, bottom: compactHeight ? 4 : 6),
             child: Center(
               child: Container(
                 key: const Key('gallery_modal_sheet_handle'),

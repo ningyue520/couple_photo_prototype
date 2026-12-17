@@ -167,6 +167,21 @@ const List<_ViewportCase> _kSevenLandscapeViewports = <_ViewportCase>[
   ),
 ];
 
+bool _compactMatrix = false;
+
+/// Reuse the same page fixtures at compact and large-text sizes.
+void registerCompactViewportMatrix() {
+  _compactMatrix = true;
+  main();
+}
+
+List<_ViewportCase> get _pageViewports => _compactMatrix
+    ? const [
+        _ViewportCase(label: '320x420 @1.75', size: Size(320, 420), padding: EdgeInsets.zero, textScale: 1.75),
+        _ViewportCase(label: '360x360 @1.5', size: Size(360, 360), padding: EdgeInsets.zero, textScale: 1.5),
+        _ViewportCase(label: '390x844 @2', size: Size(390, 844), padding: EdgeInsets.zero, textScale: 2),
+      ]
+    : _kSevenLandscapeViewports;
 Future<ExtractedPhotoPalette> _stubPalette(String _) async =>
     const ExtractedPhotoPalette(
       primaryHex: '#233042',
@@ -611,7 +626,7 @@ void _assertStageInsideViewport(
     reason:
         '$stageLabel 在 ${vp.label} 底边遭静默裁切 (bottom=${rect.bottom} > ${vp.size.height})',
   );
-  final minH = minHeightOverride ?? math.min(140.0, vp.size.height * 0.35);
+  final minH = minHeightOverride ?? (_compactMatrix ? math.min(80.0, vp.size.height * 0.20) : math.min(140.0, vp.size.height * 0.35));
   expect(
     rect.height,
     greaterThanOrEqualTo(minH),
@@ -663,6 +678,7 @@ void main() {
     GlassToast.dismiss();
   });
 
+  if (!_compactMatrix) {
   group('红线 1 · AppWindowSpec 7 档全尺寸横屏断点语义严格验证', () {
     test('手机横屏 844×390 / 915×412 永不误判为平板；方屏与矮横屏平板高度分级准确', () {
       for (final s in const <Size>[Size(844, 390), Size(915, 412)]) {
@@ -707,6 +723,7 @@ void main() {
     });
   });
 
+  }
   group('红线 2 & 3 & 4 · 全站高频与高危页面 7 档横屏视口零溢出、防裁切与双栏顶线齐平', () {
     testWidgets('核心主流程页：首页、相册（图2顶线齐平）、看图器对开、足迹与年度画报（图5满屏地图不裁切）', (
       tester,
@@ -718,7 +735,7 @@ void main() {
         _disposeFixture(f);
       });
 
-      for (final vp in _kSevenLandscapeViewports) {
+      for (final vp in _pageViewports) {
         // 1. HomeShellPage
         var errors = await _pumpViewport(
           tester,
@@ -823,7 +840,7 @@ void main() {
         _disposeFixture(f);
       });
 
-      for (final vp in _kSevenLandscapeViewports) {
+      for (final vp in _pageViewports) {
         final spec = AppWindowSpec.fromSize(vp.size);
 
         // 5. MemoryPlayerPage（图 6）
@@ -1009,7 +1026,7 @@ void main() {
         _disposeFixture(f);
       });
 
-      for (final vp in _kSevenLandscapeViewports) {
+      for (final vp in _pageViewports) {
         final spec = AppWindowSpec.fromSize(vp.size);
 
         // 14. VaultGatePage（暗室解锁键盘完整落位）
@@ -1216,6 +1233,7 @@ void main() {
     });
   });
 
+  if (!_compactMatrix) {
   group('红线 5 · 图 1 EXIF 侧栏、图 3 主题贴底浮岛与深色空态居中、图 6 放映室零黑边与 844×390 空态护栏', () {
     testWidgets('图 1 看图器对开 EXIF 侧栏：embeddedSpreadMode=true、无手机拉手、时间行零截断', (
       tester,
@@ -1566,4 +1584,5 @@ void main() {
       await _cleanupTree(tester);
     });
   });
+  }
 }
