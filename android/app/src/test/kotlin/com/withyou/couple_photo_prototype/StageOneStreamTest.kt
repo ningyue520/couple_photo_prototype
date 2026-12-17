@@ -114,6 +114,59 @@ class StageOneStreamTest {
         assertFalse(folder.root.listFiles()!!.any { it.extension == "tmp" })
     }
 
+    @Test fun bitmapOriginalRequiresConsistentPixelsAndNeverRelaxesThumbnailChecks() {
+        val bmp = java.nio.ByteBuffer.allocate(58).order(java.nio.ByteOrder.LITTLE_ENDIAN)
+            .put(0x42).put(0x4d).putInt(58).putInt(0).putInt(54)
+            .putInt(40).putInt(1).putInt(1).putShort(1).putShort(24)
+            .putInt(0).putInt(4).putInt(0).putInt(0).putInt(0).putInt(0)
+            .putInt(0xff0000).array()
+        val cipher = folder.newFile("bmp.enc")
+        val target = File(folder.root, "bitmap.bin")
+        fun commit(bytes: ByteArray, tier: String = "original") {
+            val hash = CoupleCryptoEngine.sha256Hex(bytes)
+            cipher.writeBytes(CoupleCryptoEngine.encryptChunk(key, hash, 0, bytes))
+            decryptStagedMedia(cipher, target, key, hash, tier, motionDigest(cipher)) { true }
+        }
+        assertTrue(runCatching { commit(bmp, "thumb") }.isFailure)
+        for (offset in listOf(2, 10, 14, 18, 22, 26, 28, 30, 34)) {
+            val bad = bmp.clone()
+            bad[offset] = 99
+            assertTrue("offset $offset", runCatching { commit(bad) }.isFailure)
+        }
+        assertFalse(target.exists())
+        commit(bmp)
+        assertArrayEquals(bmp, target.readBytes())
+    }
+
+    @Test fun motionPublicationSerializesWithOriginalEviction() {
+        val hash = "a".repeat(64)
+        val dir = folder.newFolder("sync_blobs", "original")
+        val photo = File(dir, "$hash.bin").apply { writeBytes(ByteArray(64)) }
+        val locks = java.util.concurrent.ConcurrentHashMap<String, Any>()
+        fun lock(name: String) = locks.computeIfAbsent(name) { Any() }
+        val ready = java.util.concurrent.CountDownLatch(1)
+        val worker = java.util.concurrent.Executors.newSingleThreadExecutor()
+        try {
+            val trim = withMediaPublicationLock("video", photo, ::lock) {
+                assertTrue(Thread.holdsLock(lock("original_$hash")))
+                val queued = worker.submit<List<String>> {
+                    SyncBlobCacheEvictor.trim(folder.root, "test_space", setOf(hash), 1, emptySet(), {
+                        if (it == "original_$hash") ready.countDown()
+                        lock(it)
+                    }) { true }
+                }
+                assertTrue(ready.await(5, java.util.concurrent.TimeUnit.SECONDS))
+                assertTrue(photo.isFile)
+                assertFalse(queued.isDone)
+                queued
+            }
+            assertEquals(listOf(photo.path), trim!!.get(5, java.util.concurrent.TimeUnit.SECONDS))
+            assertNull(withMediaPublicationLock("video", photo, ::lock) { fail("published after eviction") })
+        } finally {
+            worker.shutdownNow()
+        }
+    }
+
     @Test fun validTagDoesNotAllowVideoInOriginalTier() {
         val bytes = java.nio.ByteBuffer.allocate(16).putInt(16).put("ftypisom0000".toByteArray()).array()
         val hash = CoupleCryptoEngine.sha256Hex(bytes)

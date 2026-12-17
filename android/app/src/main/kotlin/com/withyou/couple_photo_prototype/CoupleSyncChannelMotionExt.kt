@@ -4,6 +4,16 @@ import io.flutter.plugin.common.MethodCall
 import java.io.File
 import java.security.MessageDigest
 
+// Take the video lock first. Recheck the original under the same lock used by cache eviction.
+internal fun <T> withMediaPublicationLock(
+    key: String, original: File?, lock: (String) -> Any, publish: () -> T,
+): T? = synchronized(lock(key)) {
+    if (original == null) return@synchronized publish()
+    synchronized(lock("original_${original.nameWithoutExtension}")) {
+        if (original.isFile && original == original.canonicalFile) publish() else null
+    }
+}
+
 internal fun validateMotionFile(file: File) {
     require(file.isFile && file.length() in 16L..CoupleSyncChannelSpec.MAX_SYNC_BLOB_BYTES.toLong())
     val header = ByteArray(minOf(file.length(), 64L).toInt())
@@ -61,7 +71,7 @@ internal fun CoupleSyncChannelController.handleSyncMotion(call: MethodCall): Map
     require(dir == dir.canonicalFile && (dir.isDirectory || dir.mkdirs() || dir.isDirectory))
     val video = File(dir, "$photo.motion.mp4")
     val partial = File(dir, "$photo.tmp")
-    synchronized(lockForSyncBlob(video.path)) {
+    withMediaPublicationLock(video.path, original, ::lockForSyncBlob) {
         require(video == video.canonicalFile && partial == partial.canonicalFile)
         if (call.method == "commitSyncedMotion") {
             requireNotNull(hash)
@@ -80,9 +90,9 @@ internal fun CoupleSyncChannelController.handleSyncMotion(call: MethodCall): Map
             } finally { temp.delete() }
         }
         val meta = MotionPhotoParser.inspectAndExtract(original, video, partial)
-        if (meta.motionVideoPath.isNullOrEmpty()) return@synchronized emptyMap()
+        if (meta.motionVideoPath.isNullOrEmpty()) return@withMediaPublicationLock emptyMap<String, Any?>()
         mapOf("motionVideoPath" to video.path, "motionDurationMs" to meta.motionDurationMs,
             "hasMotionAudio" to meta.hasMotionAudio, "motionWidth" to meta.motionWidth,
             "motionHeight" to meta.motionHeight, "motionRotation" to meta.motionRotation)
-    }
+    } ?: emptyMap()
 }

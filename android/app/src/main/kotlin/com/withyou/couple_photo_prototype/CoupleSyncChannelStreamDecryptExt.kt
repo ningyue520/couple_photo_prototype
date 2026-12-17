@@ -276,7 +276,8 @@ internal fun decryptStagedMedia(
                         require(java.nio.ByteBuffer.wrap(prefix).int in 8..written.toInt())
                     }
                     "original", "thumb" -> {
-                        require(CoupleSyncChannelSpec.isValidThumbnailImageMagic(header))
+                        require(CoupleSyncChannelSpec.isValidThumbnailImageMagic(header) ||
+                            (tier == "original" && isBitmapOriginal(header, written)))
                         // An MP4 or M4A also has an ftyp box. Accept only image brands.
                         if (header.size >= 12 && String(header, 4, 4, Charsets.US_ASCII) == "ftyp") {
                             val box = java.nio.ByteBuffer.wrap(header).int
@@ -320,6 +321,28 @@ internal fun decryptStagedMedia(
     }
 }
 
+// Imported originals can retain their Windows bitmap bytes. Do not accept a bare BM signature.
+private fun isBitmapOriginal(header: ByteArray, length: Long): Boolean {
+    if (header.size < 54 || header[0] != 0x42.toByte() || header[1] != 0x4d.toByte()) return false
+    val b = java.nio.ByteBuffer.wrap(header).order(java.nio.ByteOrder.LITTLE_ENDIAN)
+    val offset = b.getInt(10)
+    val dib = b.getInt(14)
+    val width = b.getInt(18)
+    val height = kotlin.math.abs(b.getInt(22).toLong())
+    val bits = b.getShort(28).toInt()
+    if (b.getInt(2).toLong() != length || b.getInt(6) != 0 || dib !in setOf(40, 52, 56, 108, 124) ||
+        width <= 0 || height == 0L || b.getShort(26).toInt() != 1 ||
+        bits !in setOf(1, 4, 8, 16, 24, 32) || b.getInt(30) != 0) return false
+    val colors = b.getInt(46)
+    if (colors < 0 || (bits <= 8 && colors > (1 shl bits))) return false
+    val palette = if (bits <= 8 && colors == 0) 1 shl bits else colors
+    if (offset < 14L + dib + 4L * palette || offset >= length) return false
+    val stride = ((width.toLong() * bits + 31) / 32) * 4
+    if (height > (length - offset) / stride) return false
+    val declared = b.getInt(34)
+    return declared == 0 || declared.toLong() == stride * height
+}
+
 private fun hexDigest(value: String): ByteArray {
     require(value.length == 64)
     return ByteArray(32) { value.substring(it * 2, it * 2 + 2).toInt(16).toByte() }
@@ -344,21 +367,21 @@ internal fun CoupleSyncChannelController.commitStagedBlob(call: MethodCall): Map
     fun authorized() = activeLanSpaceId == space && requireLanController().hasActiveSessionForPeer(peer)
     require(authorized())
     val root = File(appContext.filesDir.canonicalFile, "sync_blobs")
-    val (lock, target) = if (tier == "motion") {
+    val (lock, target, requiredOriginal) = if (tier == "motion") {
         val photo = field("photoHash")
         require(photo.matches(Regex("[a-f0-9]{64}")))
         val original = File(root, "original/$photo.bin")
         require(original.isFile && original == original.canonicalFile)
         val spaceHash = CoupleCryptoEngine.sha256Hex(space.toByteArray())
         val video = File(root, "$spaceHash/motion/$photo.motion.mp4")
-        video.path to video
+        Triple(video.path, video, original)
     } else {
-        "${tier}_$hash" to File(root, "$tier/$hash.bin")
+        Triple("${tier}_$hash", File(root, "$tier/$hash.bin"), null)
     }
     stagingPool.process(id, total, width, cipher, finish = true) { source ->
         val key = resolveChunkAesKey32(call)
         try {
-            synchronized(lockForSyncBlob(lock)) {
+            withMediaPublicationLock(lock, requiredOriginal, ::lockForSyncBlob) {
                 fun decrypt(material: ByteArray) = decryptStagedMedia(
                     source, target, material, hash, tier, cipher, call.argument<Boolean>("yieldIo") == true, authorized = ::authorized,
                 )
@@ -377,7 +400,7 @@ internal fun CoupleSyncChannelController.commitStagedBlob(call: MethodCall): Map
                     } finally { master.fill(0) }
                 }
                 mapOf("bytes" to total, "plainBytes" to count, "path" to target.path)
-            }
+            } ?: throw IllegalStateException("Motion original unavailable")
         } finally { key.fill(0) }
     }
 }
