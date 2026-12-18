@@ -8,6 +8,7 @@ import 'package:flutter/foundation.dart';
 import 'package:flutter/services.dart';
 
 import '../../models/couple_space_model.dart';
+import '../../utils/scroll_aware_io_scheduler.dart';
 import '../../utils/sync_worker_isolate.dart';
 import 'couple_sync_protocol.dart';
 import 'lan_persistent_resume_store.dart';
@@ -3813,7 +3814,8 @@ class LanRealtimeTransport
       if (blobChunkPacingDelay > Duration.zero &&
           blobChunkPacingIntervalParts > 0 &&
           partIndex + 1 < totalParts &&
-          (partIndex + 1) % blobChunkPacingIntervalParts == 0) {
+          (ScrollAwareIoScheduler.instance.isBusy ||
+              (partIndex + 1) % blobChunkPacingIntervalParts == 0)) {
         await Future<void>.delayed(blobChunkPacingDelay);
       }
     }
