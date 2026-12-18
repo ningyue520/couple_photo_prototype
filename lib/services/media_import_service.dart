@@ -1277,6 +1277,7 @@ class MediaImportService {
   Future<MediaFileActionResult> savePostcardToGalleryDetailed(
     Uint8List pngBytes, {
     required String fileName,
+    bool Function()? canPublish,
   }) async {
     if (pngBytes.isEmpty) {
       return const MediaFileActionResult(
@@ -1284,11 +1285,16 @@ class MediaImportService {
         errorCode: 'invalid_argument',
       );
     }
+    if (canPublish != null && !canPublish()) {
+      return const MediaFileActionResult(ok: false, errorCode: 'permission_denied');
+    }
+    final guard = _shareGuard(canPublish);
     try {
       final res = await _channel.invokeMethod<Map<Object?, Object?>>(
         'saveImageToGallery',
         <String, dynamic>{
           'bytes': pngBytes,
+          if (guard != null) 'publicationChannel': guard.name,
           'fileName': fileName,
         },
       );
@@ -1318,6 +1324,8 @@ class MediaImportService {
         code: code,
       );
       return MediaFileActionResult(ok: false, errorCode: code);
+    } finally {
+      guard?.setMethodCallHandler(null);
     }
   }
 
@@ -1325,14 +1333,20 @@ class MediaImportService {
   Future<bool> sharePostcard(
     Uint8List pngBytes, {
     required String fileName,
+    bool Function()? canPublish,
     String? text,
   }) async {
     if (pngBytes.isEmpty) return false;
+    if (canPublish != null && !canPublish()) {
+      return false;
+    }
+    final guard = _shareGuard(canPublish);
     try {
       final shared = await _channel.invokeMethod<bool>(
         'shareImage',
         <String, dynamic>{
           'bytes': pngBytes,
+          if (guard != null) 'publicationChannel': guard.name,
           'fileName': fileName,
           if (text != null && text.isNotEmpty) 'text': text,
         },
@@ -1342,6 +1356,8 @@ class MediaImportService {
       return false;
     } on PlatformException {
       return false;
+    } finally {
+      guard?.setMethodCallHandler(null);
     }
   }
   /// 解析应用私有 `user_photos` 可写媒体目录（供异地同步 `sync://` 双图同框合成入库兜底使用）；

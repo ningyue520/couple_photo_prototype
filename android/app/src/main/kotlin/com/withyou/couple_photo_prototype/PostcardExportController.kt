@@ -289,7 +289,7 @@ internal class PostcardExportController(private val activity: MainActivity) {
         safeSuccess(result, mapOf("ok" to false, "errorCode" to code))
     }
 
-    fun save(bytes: ByteArray?, rawName: String?, result: MethodChannel.Result) {
+    fun save(bytes: ByteArray?, rawName: String?, result: MethodChannel.Result, publicationChannel: MethodChannel? = null) {
         if (bytes == null || !validPng(bytes)) return fail(result, "invalid_image")
         val save = PendingSave(
             token = UUID.randomUUID().toString(),
@@ -298,6 +298,7 @@ internal class PostcardExportController(private val activity: MainActivity) {
             name = pngFileName(rawName),
             mimeType = "image/png",
             result = result,
+            publicationChannel = publicationChannel,
         )
         requestPermissionOrEnqueue(save)
     }
@@ -584,7 +585,7 @@ internal class PostcardExportController(private val activity: MainActivity) {
         }
     }
 
-    fun share(bytes: ByteArray?, rawName: String?, shareText: String?, result: MethodChannel.Result) {
+    fun share(bytes: ByteArray?, rawName: String?, shareText: String?, result: MethodChannel.Result, publicationChannel: MethodChannel? = null) {
         if (disposed || bytes == null || !validPng(bytes)) {
             safeSuccess(result, false)
             return
@@ -607,6 +608,7 @@ internal class PostcardExportController(private val activity: MainActivity) {
                         try { it.fd.sync() } catch (_: Exception) {}
                     }
                     cleanupShareCacheDir(dir, protectedFile = target)
+                    if (publicationChannel != null && !confirmAccess(publicationChannel)) throw SecurityException("Postcard revoked")
                     mainHandler.post {
                         if (disposed || activity.isFinishing || activity.isDestroyed) {
                             target.delete()

@@ -69,6 +69,61 @@ void main() {
     }
   });
 
+  test(
+    'postcard save and share reject revocation while native work is queued',
+    () async {
+      final messenger =
+          TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger;
+      addTearDown(() => messenger.setMockMethodCallHandler(channel, null));
+      var allowed = true;
+      final names = <String>{};
+      const codec = StandardMethodCodec();
+      Future<bool> check(String name) async {
+        var accepted = false;
+        await messenger.handlePlatformMessage(
+          name,
+          codec.encodeMethodCall(const MethodCall('canPublish')),
+          (reply) {
+            accepted = reply != null && codec.decodeEnvelope(reply) == true;
+          },
+        );
+        return accepted;
+      }
+
+      messenger.setMockMethodCallHandler(channel, (call) async {
+        final args = call.arguments as Map;
+        final name = args['publicationChannel'] as String;
+        expect(names.add(name), isTrue);
+        expect(await check(name), isTrue);
+        allowed = false;
+        final ok = await check(name);
+        return call.method == 'shareImage' ? ok : {'ok': ok};
+      });
+      final service = MediaImportService.instance;
+      final bytes = Uint8List.fromList([1, 2]);
+      expect(
+        await service.sharePostcard(
+          bytes,
+          fileName: 'card.png',
+          canPublish: () => allowed,
+        ),
+        isFalse,
+      );
+      allowed = true;
+      final result = await service.savePostcardToGalleryDetailed(
+        bytes,
+        fileName: 'card.png',
+        canPublish: () => allowed,
+      );
+      expect(result.ok, isFalse);
+      expect(names.length, 2);
+      allowed = true;
+      for (final name in names) {
+        expect(await check(name), isFalse);
+      }
+    },
+  );
+
   test('queued photo shares recheck access and retire the callback', () async {
     final messenger =
         TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger;

@@ -115,6 +115,7 @@ class _PostcardExportSheetBodyState extends State<_PostcardExportSheetBody> {
   bool _popped = false;
   bool _entryTrackedInLibrary = false;
   bool _photoUnavailable = false;
+  int _authorityRevision = 0;
   String _photoUnavailableReason = '';
 
   String get _activePersonalNote => _personalNoteController.text.trim();
@@ -146,7 +147,9 @@ class _PostcardExportSheetBodyState extends State<_PostcardExportSheetBody> {
       widget.coupleSpaceStore?.addListener(_handleLibraryOrCoupleChanged);
     }
     final bool photoChanged = oldWidget.entry.photo.id != widget.entry.photo.id;
-    if (photoChanged) {
+    if (photoChanged || oldWidget.entry.photo.assetPath != widget.entry.photo.assetPath ||
+        oldWidget.coupleSpaceStore != widget.coupleSpaceStore) {
+      _authorityRevision++;
       // 严禁把上一张照片的私密寄语/开关带入下一张
       _personalNoteController.clear();
       _includeWhispers = false;
@@ -181,11 +184,11 @@ class _PostcardExportSheetBodyState extends State<_PostcardExportSheetBody> {
 
   bool _isPhotoInPublicLibrary(LibraryPhotoEntry entry) {
     final album = widget.libraryStore.albumById(entry.album.albumId);
-    if (album != null && album.photos.any((p) => p.id == entry.photo.id)) {
+    if (album != null && album.photos.any((p) => p.id == entry.photo.id && p.assetPath == entry.photo.assetPath)) {
       return true;
     }
     for (final a in widget.libraryStore.albums) {
-      if (a.photos.any((p) => p.id == entry.photo.id)) {
+      if (a.photos.any((p) => p.id == entry.photo.id && p.assetPath == entry.photo.assetPath)) {
         return true;
       }
     }
@@ -200,7 +203,7 @@ class _PostcardExportSheetBodyState extends State<_PostcardExportSheetBody> {
     for (final record in space.mergeEngine.photos.values) {
       final matches =
           record.photoId == photoId || record.aliasPhotoIds.contains(photoId);
-      if (matches && record.hiddenByMemberIds.contains(myId)) {
+      if (matches && !record.isVisibleTo(myId)) {
         return true;
       }
     }
@@ -221,7 +224,7 @@ class _PostcardExportSheetBodyState extends State<_PostcardExportSheetBody> {
     if (_isVaultRestrictedPath(photo.assetPath)) {
       reason = '该照片位于私密暗室，暂不支持制作外发明信片';
     } else if (widget.libraryStore.trashItems.any(
-      (t) => t.photo?.id == photo.id,
+      (t) => t.allPhotos.any((p) => p.id == photo.id),
     )) {
       reason = '该照片已移入最近删除，已清除旧预览并暂停导出';
     } else if (_isPhotoHiddenByCoupleSpace(photo.id)) {
@@ -237,6 +240,7 @@ class _PostcardExportSheetBodyState extends State<_PostcardExportSheetBody> {
         nextUnavailable != _photoUnavailable ||
         nextReason != _photoUnavailableReason;
     if (nextUnavailable) {
+      if (changed) _authorityRevision++;
       _personalNoteFocusNode.unfocus();
       if (_personalNoteController.text.isNotEmpty) {
         _personalNoteController.clear();
@@ -266,13 +270,39 @@ class _PostcardExportSheetBodyState extends State<_PostcardExportSheetBody> {
 
   bool _isShareBlockedByMissingAuth() {
     final space = widget.coupleSpaceStore;
-    if (space == null || !space.isPaired || !space.isOutboundSyncBlocked) {
-      return false;
-    }
-    // 伴侣共享来源照片在授权未确认/已吊销时暂停外发分享，记录接口缺口
-    return widget.entry.photo.assetPath.startsWith(
-      PhotoImageProviders.syncBlobScheme,
-    );
+    if (space == null) return false;
+    final photo = widget.entry.photo;
+    final engine = space.mergeEngine;
+    final shared = photo.assetPath.startsWith(PhotoImageProviders.syncBlobScheme) ||
+        engine.photos.containsKey(engine.resolveCanonicalPhotoId(photo.id));
+    return shared && (!space.isPaired || space.isOutboundSyncBlocked);
+  }
+
+  bool Function() _publicationGuard() {
+    final revision = _authorityRevision;
+    final entry = widget.entry;
+    final space = widget.coupleSpaceStore;
+    final member = space?.myMemberId;
+    final paired = space?.isPaired;
+    final engine = space?.mergeEngine;
+    final id = engine?.resolveCanonicalPhotoId(entry.photo.id);
+    final record = engine?.photos[id];
+    return () {
+      if (!mounted || revision != _authorityRevision ||
+          widget.entry.photo.id != entry.photo.id ||
+          widget.entry.photo.assetPath != entry.photo.assetPath ||
+          widget.libraryStore.isStorageFrozen ||
+          space?.myMemberId != member || space?.isPaired != paired ||
+          _isShareBlockedByMissingAuth()) {
+        return false;
+      }
+      final current = space?.mergeEngine.photos[id];
+      if (record != null && (current == null || current.albumId != record.albumId ||
+          current.layer != record.layer || !current.isVisibleTo(member ?? ''))) {
+        return false;
+      }
+      return !_syncPhotoAvailability(notifyUi: false);
+    };
   }
 
   void _handleVoiceSourceChanged() {
@@ -501,6 +531,7 @@ class _PostcardExportSheetBodyState extends State<_PostcardExportSheetBody> {
     }
     setState(() => _exporting = true);
     try {
+      final canPublish = _publicationGuard();
       final bytes = await _renderPngBytes();
       if (bytes == null || bytes.isEmpty) {
         if (mounted && !_imageFailed) {
@@ -518,6 +549,7 @@ class _PostcardExportSheetBodyState extends State<_PostcardExportSheetBody> {
           .savePostcardToGalleryDetailed(
             bytes,
             fileName: 'withyou_postcard_$ts.png',
+            canPublish: canPublish,
           );
       if (!mounted) return;
       if (savedResult.label != null) {
@@ -572,6 +604,7 @@ class _PostcardExportSheetBodyState extends State<_PostcardExportSheetBody> {
     }
     setState(() => _exporting = true);
     try {
+      final canPublish = _publicationGuard();
       final bytes = await _renderPngBytes();
       if (bytes == null || bytes.isEmpty) {
         if (mounted && !_imageFailed) {
@@ -585,14 +618,10 @@ class _PostcardExportSheetBodyState extends State<_PostcardExportSheetBody> {
         return;
       }
       final ts = DateTime.now().millisecondsSinceEpoch;
-      final String shareText = <String>[
-        _effectiveProfileLabel,
-        widget.entry.photo.caption,
-      ].map((s) => s.trim()).where((s) => s.isNotEmpty).join(' · ');
       final ok = await MediaImportService.instance.sharePostcard(
         bytes,
         fileName: 'withyou_share_$ts.png',
-        text: shareText,
+        canPublish: canPublish,
       );
       if (!mounted) return;
       if (!ok) {

@@ -691,7 +691,8 @@ class MainActivity : FlutterFragmentActivity() {
             }
         })
         MethodChannel(messenger, "couple_photo_prototype/media").setMethodCallHandler { call, result ->
-            val shareGuard = if (call.method == "shareFile" || call.method == "shareFiles") {
+            val shareGuard = if (call.method == "shareFile" || call.method == "shareFiles" ||
+                call.method == "shareImage" || call.method == "saveImageToGallery") {
                 val name = call.argument<String>("publicationChannel")
                 if ((name != null && !name.matches(Regex("couple_photo_prototype/share/[0-9]{1,20}_[0-9]{1,20}"))) ||
                     (name == null && call.argument<Boolean>("privacy") == true)) {
@@ -738,12 +739,14 @@ class MainActivity : FlutterFragmentActivity() {
                     call.argument<ByteArray>("bytes"),
                     call.argument<String>("fileName"),
                     result,
+                    publicationChannel = shareGuard,
                 )
                 "shareImage" -> postcardExport.share(
                     call.argument<ByteArray>("bytes"),
                     call.argument<String>("fileName"),
                     call.argument<String>("text"),
                     result,
+                    publicationChannel = shareGuard,
                 )
                 "saveFileToGallery" -> postcardExport.saveFileToGallery(
                     tempFilePath = call.argument<String>("filePath"),

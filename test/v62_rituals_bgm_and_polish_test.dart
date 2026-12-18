@@ -1157,7 +1157,7 @@ void main() {
         );
         await _pumpFrames(tester, 350);
         expect(
-          find.text('已导出 2 本相册 · 8 张照片（含 2 张动态） · 含 2 首专属配乐'),
+          find.text('已导出 2 本相册 · 8 张照片（含 2 张动态） · 含 2 首专属配乐 · 保存位置不支持完整性校验'),
           findsOneWidget,
         );
 

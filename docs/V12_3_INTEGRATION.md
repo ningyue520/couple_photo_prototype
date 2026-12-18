@@ -1,0 +1,3 @@
+# V12.3 integration checks
+
+Merge 40d7480 into f750a7c. Preserve local-only LAN semantics. A sent file is not a durable peer acknowledgment. Do not infer delivery without evidence or add a new wire message. Use existing optional publicationChannel for rendered postcard save and share. Recheck visibility after rendering and on the native worker before publishing. Abort on revocation, path changes, missing authorization or disposal. Do not attach source captions separately. Only rendered PNG bytes cross this interface. Keep generic image callers compatible. Cover revoked callbacks, stale labels, Flutter, JVM, native scripts, manifest and QA APK checks. Devices are owner-tested.
