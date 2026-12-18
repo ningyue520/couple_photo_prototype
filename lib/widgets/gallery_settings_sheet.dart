@@ -1347,6 +1347,14 @@ class _GallerySettingsSheetContentState
                   mainAxisSize: MainAxisSize.min,
                   crossAxisAlignment: CrossAxisAlignment.stretch,
                   children: <Widget>[
+                    if (currentReport.lowSpace)
+                      Padding(
+                        padding: const EdgeInsets.only(bottom: 12),
+                        child: Text(
+                          '手机可用空间不足 500 MB，建议先清理残留文件，再同步或导出照片。',
+                          style: ThemeTypography.bodyStyle(color: theme.textPrimary),
+                        ),
+                      ),
                     _buildSegmentedStorageBar(
                       dialogSnapshot,
                       theme,

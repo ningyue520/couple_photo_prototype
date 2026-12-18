@@ -97,6 +97,7 @@ class MediaFileActionResult {
 @immutable
 class StorageHealthReport {
   const StorageHealthReport({
+    this.lowSpace = false,
     this.orphanCount = 0,
     this.orphanBytes = 0,
     this.reclaimedBytes = 0,
@@ -114,6 +115,8 @@ class StorageHealthReport {
   });
 
   static const StorageHealthReport empty = StorageHealthReport();
+
+  final bool lowSpace;
 
   final int orphanCount;
   final int orphanBytes;
@@ -142,6 +145,7 @@ class StorageHealthReport {
 
   factory StorageHealthReport.fromMap(Map<Object?, Object?> raw) {
     return StorageHealthReport(
+      lowSpace: raw['lowSpace'] == true,
       orphanCount: _nonNegativeInt(raw['orphanCount']),
       orphanBytes: _nonNegativeInt(raw['orphanBytes']),
       reclaimedBytes: _nonNegativeInt(raw['reclaimedBytes']),

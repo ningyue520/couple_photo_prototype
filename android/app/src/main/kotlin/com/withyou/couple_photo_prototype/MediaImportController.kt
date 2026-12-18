@@ -1953,6 +1953,7 @@ class MediaImportController(
         val vaultBytes = computeVaultStorageBytes()
 
         return mapOf(
+            "lowSpace" to (filesDir.usableSpace < 500_000_000L),
             "orphanCount" to orphanSummary.orphanCount,
             "orphanBytes" to orphanSummary.orphanBytes,
             "reclaimedBytes" to orphanSummary.reclaimedBytes,

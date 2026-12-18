@@ -1242,8 +1242,12 @@ class MainActivity : FlutterFragmentActivity() {
         var movedOldToBackup = false
         return try {
             storageGate.withSharedAccess {
+                val payload = content.toByteArray(Charsets.UTF_8)
+                if (filesDir.usableSpace < payload.size.toLong()) {
+                    throw java.io.IOException("ENOSPC: snapshot staging")
+                }
                 temporary.outputStream().use { stream ->
-                    stream.write(content.toByteArray(Charsets.UTF_8))
+                    stream.write(payload)
                     stream.flush()
                     stream.fd.sync()
                 }

@@ -2403,6 +2403,7 @@ void main() {
   // =========================================================================
   group('Group 5: GallerySettingsSheet 存储空间体检与加密备份', () {
     testWidgets('存储空间体检弹窗与一键清理孤儿媒体交互闭环', (tester) async {
+      fakeMedia.auditResponse = {...fakeMedia.auditResponse, 'lowSpace': true};
       final libraryStore = AlbumLibraryStore(extractPalette: _stubPalette);
       final interactionStore = MemoryInteractionStore();
       await libraryStore.load();
@@ -2445,6 +2446,7 @@ void main() {
       await _pumpFrames(tester, 350);
 
       expect(find.byKey(const Key('storage_audit_dialog')), findsOneWidget);
+      expect(find.textContaining('不足 500 MB'), findsOneWidget);
       expect(find.textContaining('12 张'), findsOneWidget);
       expect(find.byKey(const Key('storage_audit_purge_btn')), findsOneWidget);
       expect(fakeMedia.auditCalls.length, 1);
@@ -2453,6 +2455,7 @@ void main() {
       // 模拟清理后二次体检返回最新健康状态（孤儿清零但保留完整 12 张照片统计）
       fakeMedia.auditResponse = <String, Object?>{
         ...fakeMedia.auditResponse,
+        'lowSpace': false,
         'orphanCount': 0,
         'orphanBytes': 0,
         'reclaimedBytes': 0,
@@ -2466,6 +2469,7 @@ void main() {
       expect(fakeMedia.auditCalls.length, 2);
       expect(find.textContaining('12 张'), findsOneWidget);
       expect(find.byKey(const Key('storage_audit_purge_btn')), findsNothing);
+      expect(find.textContaining('不足 500 MB'), findsNothing);
 
       await tester.pumpWidget(const SizedBox.shrink());
       await _pumpFrames(tester, 100);
