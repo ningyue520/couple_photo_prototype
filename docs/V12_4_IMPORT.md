@@ -1,0 +1,15 @@
+# V12.4 import service handoff
+
+The native import result now retains explicit failed item indexes in `MediaImportResult.failedItems`, alongside the existing `failureReasons`. Indexes refer to the native batch, not the full user selection.
+
+`BackgroundImportSummary.retryableCount` counts identified failures in the most recently finished task. `BackgroundImportCoordinator.retryFailed(taskId)` consumes that retry once and submits only those source URIs through the existing importer. It returns null when unavailable or while work is active. A new import, reset or cancellation clears the previous retry selection. Duplicate source URIs are excluded because their successful identity cannot be distinguished safely. Source permissions can expire, so the native importer checks them again.
+
+Pass the current libraryStore and fresh onCompleted / onBatchImported callbacks to retryFailed. The retry selection keeps failed URIs in process memory without retaining the old screen or successful URIs. It cannot survive process death, reselect missing sources, or distinguish skipped, cancelled and pending items. Reconciliation of all requested items, durable failed-item history and authorization for moves remain open. A page must not label the retry count as all failures when indexes are unavailable.
+
+`ImportTriageStore.instance` stores batch IDs, timestamps, imported photo IDs and completion flags through the existing private atomic storage channel. The coordinator records successfully attached stable photo IDs after the library flush and before acknowledging the native journal. `visibleBatches(canView)` returns only photos authorized at the time of the call. `setCompleted(..., canView: ...)` rechecks every requested ID. Callers must supply the live public-library/identity check and must refresh results after access changes. Failed or malformed reads block writes, and failed writes leave the previous state available. The store does not retain source URIs, paths or captions.
+
+Only the normal background import path with a library store currently records batches. Crash recovery through the older pending-import path, system picker paths outside this coordinator, existing imports, grouping by date, batch retention/cleanup and UI integration remain open. A failure after library flush retains the native journal, but does not itself prove automatic triage reconstruction after restart.
+
+If a target album is absent, frozen or the imported media did not attach, the coordinator sets `persistenceFailed` and retains the native recovery journal. An onBatchImported callback alone remains the existing caller-provided commitment path when no library store is supplied. With a library store, journal confirmation waits for successful album attachment and snapshot flush.
+
+Checks: `v124_codex_import_test.dart` covers native index decoding, failed-only retry, missing-album journal retention, store recreation, visibility filtering and read/write failures. `v12_m1_bug_remediation_test.dart` covers existing disk-full behavior. Real-device permission loss, process restart and UI integration remain unverified.

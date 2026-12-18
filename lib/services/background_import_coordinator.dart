@@ -5,6 +5,7 @@ import 'package:flutter/foundation.dart';
 
 import 'album_library_store.dart';
 import 'diagnostic_log_service.dart';
+import 'import_triage_store.dart';
 import 'media_import_service.dart';
 
 /// 后台非阻塞导入队列运行态枚举。
@@ -32,6 +33,7 @@ class BackgroundImportSummary {
     required this.importedRecords,
     this.persistenceFailed = false,
     this.persistenceErrorCode,
+    this.retryableCount = 0,
   });
 
   final String taskId;
@@ -44,6 +46,9 @@ class BackgroundImportSummary {
   final List<ImportedPhotoRecord> importedRecords;
   final bool persistenceFailed;
   final String? persistenceErrorCode;
+
+  /// Explicit failures that can be retried while the source grants remain valid.
+  final int retryableCount;
 }
 
 /// 后台队列实时不可变状态快照（驱动顶部 [FloatingImportProgressPill] 进度胶囊）。
@@ -189,6 +194,22 @@ class _QueuedImportTask {
   bool cancelled = false;
 }
 
+class _RetryableImport {
+  _RetryableImport(_QueuedImportTask task, this.uris)
+    : taskId = task.taskId,
+      targetAlbumId = task.targetAlbumId,
+      spaceSaver = task.spaceSaver,
+      chunkSize = task.chunkSize,
+      requiresLibrary = task.libraryStore != null;
+
+  final String taskId;
+  final String targetAlbumId;
+  final bool spaceSaver;
+  final int chunkSize;
+  final bool requiresLibrary;
+  final List<String> uris;
+}
+
 /// V10.0 后台非阻塞队列导入协调器：
 /// - 选图确认或系统分享收图后即刻提交后台分批拷贝与落库，零全屏锁屏干等；
 /// - 每完成一个小分片（默认 8 张）即刻回调落盘并实时渐显至相册与时间线；
@@ -197,6 +218,7 @@ class BackgroundImportCoordinator {
   BackgroundImportCoordinator._({
     BackgroundBatchUriImporter? batchImporter,
     BackgroundImportAcknowledge? acknowledgeImporter,
+    this._triageStore,
     this.completedDisplayDuration = const Duration(milliseconds: 2400),
   }) : _batchImporter = batchImporter ?? _defaultBatchImporter,
        _acknowledgeImporter =
@@ -205,17 +227,19 @@ class BackgroundImportCoordinator {
   factory BackgroundImportCoordinator.forTesting({
     BackgroundBatchUriImporter? batchImporter,
     BackgroundImportAcknowledge? acknowledgeImporter,
+    ImportTriageStore? triageStore,
     Duration completedDisplayDuration = const Duration(milliseconds: 2400),
   }) {
     return BackgroundImportCoordinator._(
       batchImporter: batchImporter,
       acknowledgeImporter: acknowledgeImporter,
+      triageStore: triageStore,
       completedDisplayDuration: completedDisplayDuration,
     );
   }
 
   static final BackgroundImportCoordinator instance =
-      BackgroundImportCoordinator._();
+      BackgroundImportCoordinator._(triageStore: ImportTriageStore.instance);
 
   static Future<MediaImportResult> _defaultBatchImporter(
     List<String> uris, {
@@ -231,6 +255,7 @@ class BackgroundImportCoordinator {
 
   final BackgroundBatchUriImporter _batchImporter;
   final BackgroundImportAcknowledge _acknowledgeImporter;
+  final ImportTriageStore? _triageStore;
   final Duration completedDisplayDuration;
 
   final ValueNotifier<BackgroundImportState> _stateNotifier =
@@ -244,6 +269,7 @@ class BackgroundImportCoordinator {
   int _taskSeq = 0;
   Timer? _autoDismissTimer;
   StreamSubscription<MediaImportProgress>? _nativeProgressSub;
+  _RetryableImport? _retryableImport;
 
   ValueListenable<BackgroundImportState> get stateListenable => _stateNotifier;
 
@@ -252,6 +278,41 @@ class BackgroundImportCoordinator {
   Stream<BackgroundImportState> get stateStream => _streamController.stream;
 
   bool get hasActiveOrQueuedWork => _activeTask != null || _queue.isNotEmpty;
+
+  /// Retries only explicitly identified failures from the latest completed task.
+  /// Source permissions are rechecked by the native importer.
+  String? retryFailed(
+    String taskId, {
+    AlbumLibraryStore? libraryStore,
+    BackgroundBatchCommittedCallback? onBatchImported,
+    BackgroundImportCompletedCallback? onCompleted,
+  }) {
+    final retry = _retryableImport;
+    if (retry == null ||
+        retry.taskId != taskId ||
+        hasActiveOrQueuedWork ||
+        (libraryStore == null &&
+            (retry.requiresLibrary || onBatchImported == null)) ||
+        (libraryStore != null &&
+            (!libraryStore.isLoaded ||
+                libraryStore.isStorageFrozen ||
+                libraryStore.loadFailed ||
+                libraryStore.albumById(retry.targetAlbumId) == null))) {
+      return null;
+    }
+    _retryableImport = null;
+    return enqueueUriImport(
+      uris: retry.uris,
+      targetAlbumId: retry.targetAlbumId,
+      targetAlbumTitle:
+          libraryStore?.albumById(retry.targetAlbumId)?.title ?? '',
+      spaceSaver: retry.spaceSaver,
+      chunkSize: retry.chunkSize,
+      libraryStore: libraryStore,
+      onBatchImported: onBatchImported,
+      onCompleted: onCompleted,
+    );
+  }
 
   /// 将一批本地 Content URI 提交至后台非阻塞队列导入，立即返回任务 ID。
   String enqueueUriImport({
@@ -268,10 +329,12 @@ class BackgroundImportCoordinator {
         .map((u) => u.trim())
         .where((u) => u.isNotEmpty)
         .toList(growable: false);
-    final taskId = 'bg_import_${++_taskSeq}';
+    final taskId =
+        'bg_import_${DateTime.now().microsecondsSinceEpoch}_${++_taskSeq}';
     if (cleanUris.isEmpty) {
       return taskId;
     }
+    _retryableImport = null;
 
     _autoDismissTimer?.cancel();
     _autoDismissTimer = null;
@@ -312,6 +375,7 @@ class BackgroundImportCoordinator {
   /// 取消当前任务并清空后续全部排队任务。
   void cancelAll() {
     _queue.clear();
+    _retryableImport = null;
     final active = _activeTask;
     if (active != null) {
       active.cancelled = true;
@@ -340,6 +404,7 @@ class BackgroundImportCoordinator {
   void resetForTesting() {
     _autoDismissTimer?.cancel();
     _autoDismissTimer = null;
+    _retryableImport = null;
     _nativeProgressSub?.cancel();
     _nativeProgressSub = null;
     _queue.clear();
@@ -381,6 +446,14 @@ class BackgroundImportCoordinator {
     var failed = 0;
     final allImported = <ImportedPhotoRecord>[];
     final deferredAckOpIds = <String>[];
+    final retryableUris = <String>[];
+    final seenUris = <String>{};
+    final duplicateUris = <String>{};
+    for (final uri in task.uris) {
+      if (!seenUris.add(uri)) duplicateUris.add(uri);
+    }
+    var persistenceFailed = false;
+    String? persistenceErrorCode;
 
     _emit(
       BackgroundImportState(
@@ -454,30 +527,60 @@ class BackgroundImportCoordinator {
 
         if (result.photos.isNotEmpty) {
           allImported.addAll(result.photos);
+          var batchCommitted =
+              task.libraryStore == null && task.onBatchImported != null;
           try {
             if (task.libraryStore != null) {
               await task.libraryStore!.addPhotosToAlbum(
                 task.targetAlbumId,
                 result.photos,
               );
+              final album = task.libraryStore!.albumById(task.targetAlbumId);
+              batchCommitted =
+                  task.libraryStore!.isLoaded &&
+                  !task.libraryStore!.isStorageFrozen &&
+                  album != null &&
+                  result.photos.every(
+                    (record) => album.photos.any(
+                      (photo) => photo.assetPath == record.path,
+                    ),
+                  );
             }
             if (task.onBatchImported != null) {
               await task.onBatchImported!(task.targetAlbumId, result.photos);
             }
           } catch (_) {
+            if (task.libraryStore == null) batchCommitted = false;
             DiagnosticLogService.instance.record(
               module: 'bg_import',
               action: 'commit_batch',
               code: 'callback_error',
             );
           }
+          if (!batchCommitted) {
+            persistenceFailed = true;
+            persistenceErrorCode ??= 'commit_failed';
+          }
           final opId = result.operationId;
-          if (opId != null && opId.isNotEmpty) {
+          if (batchCommitted && opId != null && opId.isNotEmpty) {
             if (task.libraryStore != null) {
               deferredAckOpIds.add(opId);
             } else {
               unawaited(_acknowledgeImporter(opId));
             }
+          }
+        }
+
+        final successfulIndices = result.photos
+            .map((photo) => photo.itemIndex)
+            .whereType<int>()
+            .toSet();
+        for (final index in result.failedItems.keys) {
+          if (index >= 0 &&
+              index < chunk.length &&
+              !duplicateUris.contains(chunk[index]) &&
+              !successfulIndices.contains(index)) {
+            retryableUris.add(chunk[index]);
           }
         }
 
@@ -509,18 +612,61 @@ class BackgroundImportCoordinator {
       _nativeProgressSub = null;
     }
 
-    var persistenceFailed = false;
-    String? persistenceErrorCode;
     if (allImported.isNotEmpty && task.libraryStore != null) {
+      final library = task.libraryStore!;
+      final paths = allImported.map((item) => item.path).toSet();
+      Set<String> attachedIds() {
+        final album = library.albumById(task.targetAlbumId);
+        if (!library.isLoaded ||
+            library.isStorageFrozen ||
+            library.hasUnpersistedChanges ||
+            album == null) {
+          throw StateError('Import snapshot is unavailable');
+        }
+        final attached = <String>{};
+        final identities = <(String, String)>{};
+        for (final photo in album.photos) {
+          if (!paths.contains(photo.assetPath)) continue;
+          attached.add(photo.assetPath);
+          identities.add((photo.assetPath, photo.id));
+        }
+        if (attached.length != paths.length) {
+          throw StateError(
+            'Imported media is not attached to the target album',
+          );
+        }
+        return {
+          for (final record in allImported)
+            if (record.stablePhotoId case final id?)
+              if (identities.contains((record.path, id))) id,
+        };
+      }
+
       try {
-        await task.libraryStore!.flushChanges();
-        for (final opId in deferredAckOpIds) {
-          unawaited(_acknowledgeImporter(opId));
+        await library.flushChanges();
+        final photoIds = attachedIds();
+        if (_triageStore != null) {
+          await _triageStore.recordBatch(
+            id: task.taskId,
+            createdAtMs: DateTime.now().millisecondsSinceEpoch,
+            photoIds: photoIds,
+          );
+          if (!attachedIds().containsAll(photoIds)) {
+            throw StateError(
+              'Imported media changed during triage persistence',
+            );
+          }
+        }
+        if (!persistenceFailed) {
+          for (final opId in deferredAckOpIds) {
+            unawaited(_acknowledgeImporter(opId));
+          }
         }
       } catch (error) {
         persistenceFailed = true;
-        final recordedCode = task.libraryStore!.lastPersistenceErrorNotifier.value;
-        persistenceErrorCode = DiagnosticLogService.sanitizeToken(
+        final recordedCode =
+            task.libraryStore!.lastPersistenceErrorNotifier.value;
+        persistenceErrorCode ??= DiagnosticLogService.sanitizeToken(
           (recordedCode != null && recordedCode.isNotEmpty)
               ? recordedCode
               : 'io_error',
@@ -545,7 +691,15 @@ class BackgroundImportCoordinator {
       importedRecords: List<ImportedPhotoRecord>.unmodifiable(allImported),
       persistenceFailed: persistenceFailed,
       persistenceErrorCode: persistenceErrorCode,
+      retryableCount: persistenceFailed || task.cancelled
+          ? 0
+          : retryableUris.length,
     );
+
+    _retryableImport =
+        !persistenceFailed && !task.cancelled && retryableUris.isNotEmpty
+        ? _RetryableImport(task, List<String>.unmodifiable(retryableUris))
+        : null;
 
     if (task.onCompleted != null) {
       try {

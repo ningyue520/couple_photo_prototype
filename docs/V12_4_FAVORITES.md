@@ -12,6 +12,8 @@ This conservative implementation excludes legacy heart-only records without a sh
 
 ## H6 verification
 
-The existing V12.3 protected-copy implementation remains unchanged. The current supported JPEG/PNG limits and two authorization checks are documented in `docs/V12_3_SHARE.md`. The local JVM suite exercised genuine JPEG/PNG output, EXIF and trailing-data removal and fail-closed unsupported cases. Existing Flutter share tests exercised explicit choice and authorization revocation during queued native work.
+Call `MediaImportService.instance.checkPrivatePhotos(paths, canPublish: ...)` using the same ordered local files and live selection checks as publication. The worker validates each allowed path and runs the actual JPEG/PNG copy parser into a discard stream. The result contains one boolean per path. Null means unavailable, invalid or revoked. Disable protected export for null and for any false item. Do not infer a specific reason such as ICC from a false item. Keep originals explicit and revalidate on publication. The check does not decode pixels or redact visible text.
+
+See `docs/V12_3_SHARE.md` for the supported formats and authorization checks. The Kotlin suite exercises JPEG/PNG output, EXIF and trailing-data removal, truncated images, ICC and unsupported PNG chunks. Existing Flutter tests cover explicit choice and revocation during queued native work.
 
 Flutter tests: `test/v124_codex_favorites_test.dart` and `test/v123_codex_private_share_test.dart` passed. The standalone `test/v123_codex_private_jpeg_test.ps1` passed. No real receiver application, HEIC, ICC preservation or Android device revocation test was performed. The UI must not label unsupported formats as safely stripped.

@@ -51,7 +51,7 @@ class MainActivity : FlutterFragmentActivity() {
         // Dedicated single-thread executor for enter/exitStorageFreeze so UI thread never blocks on 10s lock wait.
         private val freezeExecutor = Executors.newSingleThreadExecutor()
         private val storageGate = StorageMaintenanceGate()
-        private val VALID_STORAGE_FILE_NAME_REGEX = Regex("^(?:library_state|memories_state|rituals_state|widget_snapshot|motion_playback_preferences)\\.json$")
+        private val VALID_STORAGE_FILE_NAME_REGEX = Regex("^(?:library_state|memories_state|rituals_state|widget_snapshot|motion_playback_preferences|import_triage_state)\\.json$")
 
         /**
          * 严格白名单校验存储文件名（纯函数，支持 JVM 单测直接调用）：
@@ -767,6 +767,9 @@ class MainActivity : FlutterFragmentActivity() {
                     result = result,
                     privacy = call.argument<Boolean>("privacy") == true,
                     publicationChannel = shareGuard,
+                )
+                "checkPrivatePhotos" -> postcardExport.checkPrivatePhotos(
+                    call.argument<List<*>>("filePaths"), result,
                 )
                 "shareFiles" -> postcardExport.shareFiles(
                     tempFilePaths = call.argument<List<*>>("filePaths")?.mapNotNull { it as? String },

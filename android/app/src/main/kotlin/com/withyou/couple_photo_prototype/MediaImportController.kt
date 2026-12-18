@@ -1910,7 +1910,7 @@ class MediaImportController(
         }
     }
 
-    private fun buildStorageAuditReport(orphanSummary: OrphanScanSummary): Map<String, Any> {
+    private fun buildStorageAuditReport(orphanSummary: OrphanScanSummary): Map<String, Any?> {
         var photoCount = 0
         var photoBytes = 0L
         var motionBytes = 0L
@@ -1968,6 +1968,13 @@ class MediaImportController(
             "thumbPyramidBytes" to thumbPyramidBytes,
             "syncBlobsBytes" to syncBlobsBytes,
             "vaultBytes" to vaultBytes,
+            "categoryProtectedMediaBytes" to StorageCategoryScanner.measure(listOf(photosDir, audioDir, voiceDir)),
+            "categoryThumbnailBytes" to StorageCategoryScanner.measure(listOf(
+                File(activity.cacheDir, "thumb_cache"),
+                File(activity.cacheDir, "thumb_pyramid_v11"),
+            )),
+            "categorySharedMediaBytes" to StorageCategoryScanner.measure(listOf(File(filesDir, "sync_blobs"))),
+            "categorySyncStagingBytes" to StorageCategoryScanner.measure(listOf(File(activity.cacheDir, "sync_staging"))),
         )
     }
 

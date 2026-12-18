@@ -24,6 +24,7 @@ fun main(args: Array<String>) {
         marker(0xfe,sensitive) + image.copyOfRange(2,image.size) + sensitive
     source.writeBytes(raw)
     val dest = File(dir, "safe.jpg")
+    PrivateJpegCopy.validate(source)
     PrivateJpegCopy.write(source,dest)
     check(source.readBytes().contentEquals(raw))
     val safe = dest.readBytes()
@@ -34,10 +35,12 @@ fun main(args: Array<String>) {
     val bad = File(dir,"bad.jpg")
     bad.writeBytes(raw.copyOf(30))
     val failed = File(dir,"failed.jpg")
+    check(runCatching { PrivateJpegCopy.validate(bad) }.isFailure)
     try { PrivateJpegCopy.write(bad,failed); error("Truncated image accepted") }
     catch (_: java.io.IOException) { check(!failed.exists()) }
     val icc = File(dir,"icc.jpg")
     icc.writeBytes(image.copyOfRange(0,2) + marker(0xe2,"ICC_PROFILE\u0000secret".toByteArray()) + image.copyOfRange(2,image.size))
+    check(runCatching { PrivateJpegCopy.validate(icc) }.isFailure)
     try { PrivateJpegCopy.write(icc,failed); error("ICC accepted") }
     catch (_: java.io.IOException) { check(!failed.exists()) }
     val png = File(dir,"fake.png").apply { writeText("NOT A JPEG") }
@@ -58,12 +61,14 @@ fun main(args: Array<String>) {
     }
     val copy = File(dir, "copy.png")
     pngImage.writeBytes(withChunk("tEXt") + sensitive)
+    PrivatePngCopy.validate(pngImage)
     PrivatePngCopy.write(pngImage, copy)
     check(copy.readBytes().contentEquals(bytes))
     check(ImageIO.read(copy).height == 9)
     for (invalid in listOf(withChunk("acTL"), withChunk("iCCP"), withChunk("eXIf"),
         bytes.copyOf(28), bytes.clone().apply { this[30] = (this[30].toInt() xor 1).toByte() })) {
         pngImage.writeBytes(invalid)
+        check(runCatching { PrivatePngCopy.validate(pngImage) }.isFailure)
         try { PrivatePngCopy.write(pngImage, failed); error("Unsupported PNG accepted") }
         catch (_: java.io.IOException) { check(!failed.exists()) }
     }

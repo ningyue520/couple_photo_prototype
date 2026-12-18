@@ -1,4 +1,4 @@
-﻿$ErrorActionPreference = 'Stop'
+$ErrorActionPreference = 'Stop'
 $root = Split-Path -Parent $PSScriptRoot
 $kotlinDir = Join-Path $root 'android/app/src/main/kotlin/com/withyou/couple_photo_prototype'
 
@@ -1958,7 +1958,7 @@ object V70VaultAndTxTest {
         run {
             // 7a. MainActivity.validateStorageFileName uses a strict file allowlist.
             assertTrue("validateStorageFileName(null) keeps legacy default", ExtractedMainActivityValidator.validateStorageFileName(null) == "memories_state.json")
-            for (allowed in listOf("library_state.json", "memories_state.json", "rituals_state.json", "widget_snapshot.json", "motion_playback_preferences.json")) {
+            for (allowed in listOf("library_state.json", "memories_state.json", "rituals_state.json", "widget_snapshot.json", "motion_playback_preferences.json", "import_triage_state.json")) {
                 assertTrue("validateStorageFileName accepts allowed '$allowed'", ExtractedMainActivityValidator.validateStorageFileName(allowed) == allowed)
             }
             for (evil in listOf(
