@@ -172,6 +172,26 @@ class PhotoViewerPage extends StatefulWidget {
     return (maxNeighbors: 2, maxConcurrency: 2);
   }
 
+  /// O-30：将双击全局落点安全夹紧至当前图片显示矩形内部（不做二次坐标换算，靠边点击不越界）。
+  @visibleForTesting
+  static Offset clampDoubleTapFocalPoint(
+    Offset globalOrigin,
+    Rect? boundsRect,
+  ) {
+    if (boundsRect == null ||
+        boundsRect.isEmpty ||
+        !boundsRect.left.isFinite ||
+        !boundsRect.top.isFinite ||
+        !boundsRect.right.isFinite ||
+        !boundsRect.bottom.isFinite) {
+      return globalOrigin;
+    }
+    return Offset(
+      globalOrigin.dx.clamp(boundsRect.left, boundsRect.right),
+      globalOrigin.dy.clamp(boundsRect.top, boundsRect.bottom),
+    );
+  }
+
   @override
   State<PhotoViewerPage> createState() => _PhotoViewerPageState();
 }
@@ -194,6 +214,7 @@ class _PhotoViewerPageState extends State<PhotoViewerPage>
   late final AnimationController _pullResetController;
   late final AnimationController _doubleTapZoomController;
   VoidCallback? _doubleTapZoomListener;
+  int _doubleTapZoomGen = 0;
   final ValueNotifier<_PullTransformState> _pullState =
       ValueNotifier<_PullTransformState>(_PullTransformState.zero);
   final ValueNotifier<bool> _isPullingDownNotifier = ValueNotifier<bool>(false);
@@ -226,6 +247,7 @@ class _PhotoViewerPageState extends State<PhotoViewerPage>
   int _motionSessionGen = 0;
   late int _motionOwnerToken;
   String? _autoPlayedLivePhotoId;
+  String? _liveRetryAttemptedPhotoId;
   _PullTransformState _pullResetStart = _PullTransformState.zero;
   bool _isPullResetting = false;
   int _pullResetGeneration = 0;

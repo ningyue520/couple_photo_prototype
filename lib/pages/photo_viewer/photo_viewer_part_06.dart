@@ -671,7 +671,10 @@ extension _PhotoViewerPart06 on _PhotoViewerPageState {
       onDoubleTapDown: (details) => _doubleTapGlobalPos = details.globalPosition,
       onDoubleTap: () => _handleDoubleTap(
         null,
-        _doubleTapGlobalPos ?? MediaQuery.sizeOf(context).center(Offset.zero),
+        _doubleTapGlobalPos ??
+            _fallbackGlobalCenterForState(
+              _gestureKeys[currentPhoto.id]?.currentState,
+            ),
         currentPhoto,
       ),
       onLongPressStart: (details) =>
@@ -703,8 +706,12 @@ extension _PhotoViewerPart06 on _PhotoViewerPageState {
             if (delta != 0) {
               _lastPageDirection = delta > 0 ? 1 : -1;
             }
+            _cancelDoubleTapZoomAnimation();
+            _doubleTapGlobalPos = null;
+            _liveRetryAttemptedPhotoId = null;
             _stopLivePhotoPlayback(
               clearAutoPlayMark: true,
+              pauseBeforeDispose: true,
               resetAnimatedImagePause: true,
             );
             _stopViewerVoiceSession();
@@ -801,7 +808,7 @@ extension _PhotoViewerPart06 on _PhotoViewerPageState {
                 onDoubleTap: (state) => _handleDoubleTap(
                   state,
                   state.pointerDownPosition ??
-                      MediaQuery.sizeOf(context).center(Offset.zero),
+                      _fallbackGlobalCenterForState(state),
                   photo,
                 ),
                 initGestureConfigHandler: (state) {

@@ -1165,7 +1165,16 @@ extension _PhotoViewerPart01 on _PhotoViewerPageState {
     _motionFadeDisposeTimer?.cancel();
     _motionFadeDisposeTimer = null;
 
+    final int? prevTextureId = _motionState.value.textureId;
+    if (prevTextureId != null) {
+      unawaited(MotionPlayerService.instance.pause(prevTextureId));
+      unawaited(MotionPlayerService.instance.disposeTexture(prevTextureId));
+    }
+
     final int gen = ++_motionSessionGen;
+    if (_autoPlayedLivePhotoId != photo.id) {
+      _liveRetryAttemptedPhotoId = null;
+    }
     _autoPlayedLivePhotoId = photo.id;
 
     // 新播前先收起旧纹理展示，确保零残影且顶部胶囊即时进入播放态
@@ -1197,6 +1206,7 @@ extension _PhotoViewerPart01 on _PhotoViewerPageState {
         _currentPhotoOrNull()?.id != photo.id ||
         !_canPlayLivePhotoNow(photo, ignoreReduceMotion: isManualReplay)) {
       if (session != null) {
+        unawaited(MotionPlayerService.instance.pause(session.textureId));
         unawaited(MotionPlayerService.instance.disposeTexture(session.textureId));
       }
       if (mounted && gen == _motionSessionGen) {
@@ -1228,7 +1238,11 @@ extension _PhotoViewerPart01 on _PhotoViewerPageState {
     );
 
     final started = await MotionPlayerService.instance.play(session.textureId);
-    if (!mounted || gen != _motionSessionGen) {
+    if (!mounted ||
+        gen != _motionSessionGen ||
+        _currentPhotoOrNull()?.id != photo.id ||
+        !_canPlayLivePhotoNow(photo, ignoreReduceMotion: isManualReplay)) {
+      unawaited(MotionPlayerService.instance.pause(session.textureId));
       unawaited(MotionPlayerService.instance.disposeTexture(session.textureId));
       return;
     }
