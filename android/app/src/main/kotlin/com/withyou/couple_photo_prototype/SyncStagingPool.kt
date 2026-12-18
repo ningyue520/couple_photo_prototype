@@ -60,6 +60,15 @@ internal class SyncStagingPool(
         }
         val data = checked("$key.part")
         val journal = checked("$key.idx")
+        // Check before replacing a resumable prefix or entering destructive finalization.
+        if (index != null || (finish && consume != null && data.exists())) {
+            val outstanding = if (index == null) 0L else
+                total - index.toLong() * width + (parts - index) * 32L
+            val reserve = 16L * 1024 * 1024
+            if (root.usableSpace < outstanding + total + reserve) {
+                throw java.io.IOException("ENOSPC: insufficient sync staging space")
+            }
+        }
         prune(if (chunk == null) 0 else chunk.size + 32L, key)
         val sha = MessageDigest.getInstance("SHA-256")
         if (index == null && !data.exists()) return mapOf("bytes" to 0)
