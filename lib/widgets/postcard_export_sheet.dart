@@ -100,7 +100,11 @@ class _PostcardExportSheetBody extends StatefulWidget {
 }
 
 class _PostcardExportSheetBodyState extends State<_PostcardExportSheetBody> {
+  static const String _kPersonalNotePlaceholder = '那天最想记住的，是……';
+
   final GlobalKey _boundaryKey = GlobalKey();
+  final TextEditingController _personalNoteController = TextEditingController();
+  final FocusNode _personalNoteFocusNode = FocusNode();
   PostcardStyle _style = PostcardStyle.polaroid;
   bool _includeWhispers = false;
   bool _includeVoiceStamp = false;
@@ -109,39 +113,166 @@ class _PostcardExportSheetBodyState extends State<_PostcardExportSheetBody> {
   bool _exporting = false;
   bool _imageFailed = false;
   bool _popped = false;
+  bool _entryTrackedInLibrary = false;
+  bool _photoUnavailable = false;
+  String _photoUnavailableReason = '';
+
+  String get _activePersonalNote => _personalNoteController.text.trim();
 
   @override
   void initState() {
     super.initState();
+    _entryTrackedInLibrary = _isPhotoInPublicLibrary(widget.entry);
+    widget.libraryStore.addListener(_handleLibraryOrCoupleChanged);
     widget.interactionStore.addListener(_handleVoiceSourceChanged);
-    widget.coupleSpaceStore?.addListener(_handleVoiceSourceChanged);
+    widget.coupleSpaceStore?.addListener(_handleLibraryOrCoupleChanged);
+    _syncPhotoAvailability(notifyUi: false);
     _syncAvailableVoiceStamp(notifyUi: false);
   }
 
   @override
   void didUpdateWidget(covariant _PostcardExportSheetBody oldWidget) {
     super.didUpdateWidget(oldWidget);
+    if (oldWidget.libraryStore != widget.libraryStore) {
+      oldWidget.libraryStore.removeListener(_handleLibraryOrCoupleChanged);
+      widget.libraryStore.addListener(_handleLibraryOrCoupleChanged);
+    }
     if (oldWidget.interactionStore != widget.interactionStore) {
       oldWidget.interactionStore.removeListener(_handleVoiceSourceChanged);
       widget.interactionStore.addListener(_handleVoiceSourceChanged);
     }
     if (oldWidget.coupleSpaceStore != widget.coupleSpaceStore) {
-      oldWidget.coupleSpaceStore?.removeListener(_handleVoiceSourceChanged);
-      widget.coupleSpaceStore?.addListener(_handleVoiceSourceChanged);
+      oldWidget.coupleSpaceStore?.removeListener(_handleLibraryOrCoupleChanged);
+      widget.coupleSpaceStore?.addListener(_handleLibraryOrCoupleChanged);
     }
-    if (oldWidget.interactionStore != widget.interactionStore ||
+    final bool photoChanged = oldWidget.entry.photo.id != widget.entry.photo.id;
+    if (photoChanged) {
+      // 严禁把上一张照片的私密寄语/开关带入下一张
+      _personalNoteController.clear();
+      _includeWhispers = false;
+      _includeVoiceStamp = false;
+      _entryTrackedInLibrary = _isPhotoInPublicLibrary(widget.entry);
+    }
+    if (oldWidget.libraryStore != widget.libraryStore ||
+        oldWidget.interactionStore != widget.interactionStore ||
         oldWidget.coupleSpaceStore != widget.coupleSpaceStore ||
-        oldWidget.entry.photo.id != widget.entry.photo.id) {
+        photoChanged) {
+      _syncPhotoAvailability(notifyUi: true);
       _syncAvailableVoiceStamp(notifyUi: true);
     }
   }
 
   @override
   void dispose() {
+    widget.libraryStore.removeListener(_handleLibraryOrCoupleChanged);
     widget.interactionStore.removeListener(_handleVoiceSourceChanged);
-    widget.coupleSpaceStore?.removeListener(_handleVoiceSourceChanged);
+    widget.coupleSpaceStore?.removeListener(_handleLibraryOrCoupleChanged);
+    _personalNoteController.dispose();
+    _personalNoteFocusNode.dispose();
     _voiceSyncGeneration += 1;
     super.dispose();
+  }
+
+  void _handleLibraryOrCoupleChanged() {
+    if (!mounted) return;
+    _syncPhotoAvailability(notifyUi: true);
+    _syncAvailableVoiceStamp(notifyUi: true);
+  }
+
+  bool _isPhotoInPublicLibrary(LibraryPhotoEntry entry) {
+    final album = widget.libraryStore.albumById(entry.album.albumId);
+    if (album != null && album.photos.any((p) => p.id == entry.photo.id)) {
+      return true;
+    }
+    for (final a in widget.libraryStore.albums) {
+      if (a.photos.any((p) => p.id == entry.photo.id)) {
+        return true;
+      }
+    }
+    return false;
+  }
+
+  bool _isPhotoHiddenByCoupleSpace(String photoId) {
+    final space = widget.coupleSpaceStore;
+    if (space == null) return false;
+    final myId = space.myMemberId.trim();
+    if (myId.isEmpty) return false;
+    for (final record in space.mergeEngine.photos.values) {
+      final matches =
+          record.photoId == photoId || record.aliasPhotoIds.contains(photoId);
+      if (matches && record.hiddenByMemberIds.contains(myId)) {
+        return true;
+      }
+    }
+    return false;
+  }
+
+  bool _isVaultRestrictedPath(String path) {
+    final norm = path.replaceAll('\\', '/').toLowerCase();
+    return norm.contains('/private_vault/') ||
+        norm.contains('/vault_media/') ||
+        norm.startsWith('vault://');
+  }
+
+  /// F-09 隐私与实时失效核验：覆盖隐藏、暗室、回收站、删除与伴侣撤回；失效后立即清空旧预览防止闪现。
+  bool _syncPhotoAvailability({required bool notifyUi}) {
+    final photo = widget.entry.photo;
+    String? reason;
+    if (_isVaultRestrictedPath(photo.assetPath)) {
+      reason = '该照片位于私密暗室，暂不支持制作外发明信片';
+    } else if (widget.libraryStore.trashItems.any(
+      (t) => t.photo?.id == photo.id,
+    )) {
+      reason = '该照片已移入最近删除，已清除旧预览并暂停导出';
+    } else if (_isPhotoHiddenByCoupleSpace(photo.id)) {
+      reason = '该照片已设为仅我隐藏，已清除旧预览并暂停导出';
+    } else if (_entryTrackedInLibrary &&
+        !_isPhotoInPublicLibrary(widget.entry)) {
+      reason = '该照片已被移除、转入暗室或由伴侣撤回，已清除旧预览';
+    }
+
+    final bool nextUnavailable = reason != null;
+    final String nextReason = reason ?? '';
+    final bool changed =
+        nextUnavailable != _photoUnavailable ||
+        nextReason != _photoUnavailableReason;
+    if (nextUnavailable) {
+      _personalNoteFocusNode.unfocus();
+      if (_personalNoteController.text.isNotEmpty) {
+        _personalNoteController.clear();
+      }
+    }
+    if (changed) {
+      if (notifyUi && mounted) {
+        setState(() {
+          _photoUnavailable = nextUnavailable;
+          _photoUnavailableReason = nextReason;
+          if (nextUnavailable) {
+            _includeWhispers = false;
+            _includeVoiceStamp = false;
+          }
+        });
+      } else {
+        _photoUnavailable = nextUnavailable;
+        _photoUnavailableReason = nextReason;
+        if (nextUnavailable) {
+          _includeWhispers = false;
+          _includeVoiceStamp = false;
+        }
+      }
+    }
+    return nextUnavailable;
+  }
+
+  bool _isShareBlockedByMissingAuth() {
+    final space = widget.coupleSpaceStore;
+    if (space == null || !space.isPaired || !space.isOutboundSyncBlocked) {
+      return false;
+    }
+    // 伴侣共享来源照片在授权未确认/已吊销时暂停外发分享，记录接口缺口
+    return widget.entry.photo.assetPath.startsWith(
+      PhotoImageProviders.syncBlobScheme,
+    );
   }
 
   void _handleVoiceSourceChanged() {
@@ -288,8 +419,21 @@ class _PostcardExportSheetBodyState extends State<_PostcardExportSheetBody> {
   }
 
   Future<Uint8List?> _renderPngBytes() async {
+    if (_syncPhotoAvailability(notifyUi: true)) {
+      if (mounted) {
+        GlassToast.show(
+          context,
+          _photoUnavailableReason.isNotEmpty
+              ? _photoUnavailableReason
+              : '该照片已失效，无法导出明信片',
+          theme: widget.theme,
+          icon: Icons.info_outline_rounded,
+        );
+      }
+      return null;
+    }
     await _revalidateVoiceStampBeforeExport();
-    if (!mounted) return null;
+    if (!mounted || _syncPhotoAvailability(notifyUi: true)) return null;
     final double logicalWidth = MediaQuery.sizeOf(context).width;
     final double dpr = MediaQuery.devicePixelRatioOf(context);
     final photo = widget.entry.photo;
@@ -346,6 +490,15 @@ class _PostcardExportSheetBodyState extends State<_PostcardExportSheetBody> {
 
   Future<void> _handleSaveToGallery() async {
     if (_exporting) return;
+    if (_syncPhotoAvailability(notifyUi: true)) {
+      GlassToast.show(
+        context,
+        _photoUnavailableReason,
+        theme: widget.theme,
+        icon: Icons.info_outline_rounded,
+      );
+      return;
+    }
     setState(() => _exporting = true);
     try {
       final bytes = await _renderPngBytes();
@@ -399,6 +552,24 @@ class _PostcardExportSheetBodyState extends State<_PostcardExportSheetBody> {
 
   Future<void> _handleShare() async {
     if (_exporting) return;
+    if (_syncPhotoAvailability(notifyUi: true)) {
+      GlassToast.show(
+        context,
+        _photoUnavailableReason,
+        theme: widget.theme,
+        icon: Icons.info_outline_rounded,
+      );
+      return;
+    }
+    if (_isShareBlockedByMissingAuth()) {
+      GlassToast.show(
+        context,
+        '设备授权状态尚未确认，已暂停该共享照片的外发分享',
+        theme: widget.theme,
+        icon: Icons.gpp_maybe_outlined,
+      );
+      return;
+    }
     setState(() => _exporting = true);
     try {
       final bytes = await _renderPngBytes();
@@ -451,14 +622,20 @@ class _PostcardExportSheetBodyState extends State<_PostcardExportSheetBody> {
     final theme = GalleryModalSheetScope.themeOf(context) ?? widget.theme;
     final double screenWidth = MediaQuery.sizeOf(context).width;
     final double dpr = MediaQuery.devicePixelRatioOf(context);
-    final whispers = widget.interactionStore.whispersFor(widget.entry.photo);
+    final double keyboardBottom = MediaQuery.viewInsetsOf(context).bottom;
+    final whispers = _photoUnavailable
+        ? const <WhisperNote>[]
+        : widget.interactionStore.whispersFor(widget.entry.photo);
+    final bool canExport = !_exporting && !_photoUnavailable;
 
     return PopScope(
       canPop: !_exporting,
-      child: Column(
-        mainAxisSize: MainAxisSize.min,
-        crossAxisAlignment: CrossAxisAlignment.stretch,
-        children: <Widget>[
+      child: Padding(
+        padding: EdgeInsets.only(bottom: keyboardBottom),
+        child: Column(
+          mainAxisSize: MainAxisSize.min,
+          crossAxisAlignment: CrossAxisAlignment.stretch,
+          children: <Widget>[
           Row(
             children: <Widget>[
               Expanded(
@@ -622,180 +799,330 @@ class _PostcardExportSheetBodyState extends State<_PostcardExportSheetBody> {
                   },
                 ),
               ],
-              const SizedBox(height: 14),
-              // 明信片 3:4 画布预览（展示用外阴影/圆角置放于 RepaintBoundary 外部展示台，
-              // 导出版采用完整实底色铺满以彻底消除 PNG 四角透明缺角，内部绝不放 BackdropFilter）
+              const SizedBox(height: 12),
+              // 明信片 3:4 画布预览 + 可跳过的一句话寄语输入（同滚动容器，防键盘遮挡且零溢出）
               Flexible(
                 child: SingleChildScrollView(
-                  padding: const EdgeInsets.symmetric(vertical: 6),
-                  child: Center(
-                    child: ConstrainedBox(
-                      constraints: const BoxConstraints(maxWidth: 320),
-                      child: MediaQuery.withClampedTextScaling(
-                        maxScaleFactor: 1.1,
-                        child: Container(
-                          decoration: BoxDecoration(
-                            borderRadius: BorderRadius.circular(18),
-                            border: Border.all(
-                              color: _style == PostcardStyle.polaroid
-                                  ? const Color(0x14241F1B)
-                                  : Colors.white.withValues(alpha: 0.14),
-                            ),
-                            boxShadow: _style == PostcardStyle.polaroid
-                                ? const <BoxShadow>[
-                                    BoxShadow(
-                                      color: Color(0x26241F1B),
-                                      blurRadius: 22,
-                                      offset: Offset(0, 10),
+                  padding: const EdgeInsets.symmetric(vertical: 4),
+                  child: Column(
+                    mainAxisSize: MainAxisSize.min,
+                    crossAxisAlignment: CrossAxisAlignment.stretch,
+                    children: <Widget>[
+                      Center(
+                        child: ConstrainedBox(
+                          constraints: const BoxConstraints(maxWidth: 320),
+                          child: _photoUnavailable
+                              ? Container(
+                                  key: const Key(
+                                    'postcard_photo_invalidated_notice',
+                                  ),
+                                  padding: const EdgeInsets.symmetric(
+                                    horizontal: 18,
+                                    vertical: 28,
+                                  ),
+                                  decoration: BoxDecoration(
+                                    borderRadius: BorderRadius.circular(18),
+                                    color: theme.surfaceSecondary,
+                                    border: Border.all(
+                                      color: theme.cardBorderColor,
                                     ),
-                                  ]
-                                : const <BoxShadow>[
-                                    BoxShadow(
-                                      color: Color(0x4A000000),
-                                      blurRadius: 24,
-                                      offset: Offset(0, 12),
-                                    ),
-                                  ],
-                          ),
-                          child: ClipRRect(
-                            borderRadius: BorderRadius.circular(17.5),
-                            child: RepaintBoundary(
-                              key: _boundaryKey,
-                              child: AspectRatio(
-                                aspectRatio: 3 / 4,
-                                child: AnimatedSwitcher(
-                                  duration: AppMotion.reduceMotionOf(context)
-                                      ? Duration.zero
-                                      : AppMotion.quickSwitch,
-                                  switchInCurve: AppMotion.switchCurve,
-                                  switchOutCurve: AppMotion.switchCurve,
-                                  child: _style == PostcardStyle.polaroid
-                                      ? _PolaroidPostcardCanvas(
-                                          key: const ValueKey<String>(
-                                            'polaroid_card',
-                                          ),
-                                          entry: widget.entry,
-                                          whispers: _includeWhispers
-                                              ? whispers
-                                              : const <WhisperNote>[],
-                                          voiceStamp: _includeVoiceStamp
-                                              ? _voiceStampData
-                                              : null,
-                                          coupleLabel: _effectiveProfileLabel,
-                                          togetherDays: widget.isPaired
-                                              ? widget.libraryStore.togetherDays
-                                              : null,
-                                          theme: theme,
-                                          screenWidth: screenWidth,
-                                          dpr: dpr,
-                                        )
-                                      : _EditorialFilmPostcardCanvas(
-                                          key: const ValueKey<String>(
-                                            'film_card',
-                                          ),
-                                          entry: widget.entry,
-                                          whispers: _includeWhispers
-                                              ? whispers
-                                              : const <WhisperNote>[],
-                                          voiceStamp: _includeVoiceStamp
-                                              ? _voiceStampData
-                                              : null,
-                                          coupleLabel: _effectiveProfileLabel,
-                                          togetherDays: widget.isPaired
-                                              ? widget.libraryStore.togetherDays
-                                              : null,
-                                          theme: theme,
-                                          screenWidth: screenWidth,
-                                          dpr: dpr,
+                                  ),
+                                  child: Column(
+                                    mainAxisSize: MainAxisSize.min,
+                                    children: <Widget>[
+                                      Icon(
+                                        Icons.visibility_off_outlined,
+                                        size: 28,
+                                        color: theme.textSecondary,
+                                      ),
+                                      const SizedBox(height: 10),
+                                      Text(
+                                        _photoUnavailableReason.isNotEmpty
+                                            ? _photoUnavailableReason
+                                            : '该照片已不可用，已清除旧预览',
+                                        textAlign: TextAlign.center,
+                                        style: ThemeTypography.bodyStyle(
+                                          fontSize: 13.2,
+                                          color: theme.textPrimary,
                                         ),
+                                      ),
+                                    ],
+                                  ),
+                                )
+                              : MediaQuery.withClampedTextScaling(
+                                  maxScaleFactor: 1.1,
+                                  child: Container(
+                                    decoration: BoxDecoration(
+                                      borderRadius: BorderRadius.circular(18),
+                                      border: Border.all(
+                                        color: _style == PostcardStyle.polaroid
+                                            ? const Color(0x14241F1B)
+                                            : Colors.white.withValues(
+                                                alpha: 0.14,
+                                              ),
+                                      ),
+                                      boxShadow:
+                                          _style == PostcardStyle.polaroid
+                                          ? const <BoxShadow>[
+                                              BoxShadow(
+                                                color: Color(0x26241F1B),
+                                                blurRadius: 22,
+                                                offset: Offset(0, 10),
+                                              ),
+                                            ]
+                                          : const <BoxShadow>[
+                                              BoxShadow(
+                                                color: Color(0x4A000000),
+                                                blurRadius: 24,
+                                                offset: Offset(0, 12),
+                                              ),
+                                            ],
+                                    ),
+                                    child: ClipRRect(
+                                      borderRadius: BorderRadius.circular(17.5),
+                                      child: RepaintBoundary(
+                                        key: _boundaryKey,
+                                        child: AspectRatio(
+                                          aspectRatio: 3 / 4,
+                                          child: AnimatedSwitcher(
+                                            duration:
+                                                AppMotion.reduceMotionOf(
+                                                  context,
+                                                )
+                                                ? Duration.zero
+                                                : AppMotion.quickSwitch,
+                                            switchInCurve:
+                                                AppMotion.switchCurve,
+                                            switchOutCurve:
+                                                AppMotion.switchCurve,
+                                            child:
+                                                _style == PostcardStyle.polaroid
+                                                ? _PolaroidPostcardCanvas(
+                                                    key: const ValueKey<String>(
+                                                      'polaroid_card',
+                                                    ),
+                                                    entry: widget.entry,
+                                                    personalNote:
+                                                        _activePersonalNote,
+                                                    whispers: _includeWhispers
+                                                        ? whispers
+                                                        : const <WhisperNote>[],
+                                                    voiceStamp:
+                                                        _includeVoiceStamp
+                                                        ? _voiceStampData
+                                                        : null,
+                                                    coupleLabel:
+                                                        _effectiveProfileLabel,
+                                                    togetherDays:
+                                                        widget.isPaired
+                                                        ? widget
+                                                              .libraryStore
+                                                              .togetherDays
+                                                        : null,
+                                                    theme: theme,
+                                                    screenWidth: screenWidth,
+                                                    dpr: dpr,
+                                                  )
+                                                : _EditorialFilmPostcardCanvas(
+                                                    key: const ValueKey<String>(
+                                                      'film_card',
+                                                    ),
+                                                    entry: widget.entry,
+                                                    personalNote:
+                                                        _activePersonalNote,
+                                                    whispers: _includeWhispers
+                                                        ? whispers
+                                                        : const <WhisperNote>[],
+                                                    voiceStamp:
+                                                        _includeVoiceStamp
+                                                        ? _voiceStampData
+                                                        : null,
+                                                    coupleLabel:
+                                                        _effectiveProfileLabel,
+                                                    togetherDays:
+                                                        widget.isPaired
+                                                        ? widget
+                                                              .libraryStore
+                                                              .togetherDays
+                                                        : null,
+                                                    theme: theme,
+                                                    screenWidth: screenWidth,
+                                                    dpr: dpr,
+                                                  ),
+                                          ),
+                                        ),
+                                      ),
+                                    ),
+                                  ),
                                 ),
+                        ),
+                      ),
+                      if (!_photoUnavailable) ...<Widget>[
+                        const SizedBox(height: 12),
+                        Semantics(
+                          textField: true,
+                          label: '写一句此刻寄语，可选填，不填则不写入明信片',
+                          child: Container(
+                            padding: const EdgeInsets.symmetric(
+                              horizontal: 12,
+                              vertical: 4,
+                            ),
+                            decoration: BoxDecoration(
+                              borderRadius: BorderRadius.circular(14),
+                              color: theme.cardSurfaceBg,
+                              border: Border.all(
+                                color: theme.cardBorderColor,
+                                width: theme.cardBorderWidth,
                               ),
+                            ),
+                            child: Row(
+                              children: <Widget>[
+                                Expanded(
+                                  child: TextField(
+                                    key: const Key(
+                                      'postcard_personal_note_field',
+                                    ),
+                                    controller: _personalNoteController,
+                                    focusNode: _personalNoteFocusNode,
+                                    enabled: !_exporting,
+                                    maxLines: 2,
+                                    minLines: 1,
+                                    maxLength: 80,
+                                    textInputAction: TextInputAction.done,
+                                    onChanged: (_) => setState(() {}),
+                                    style: ThemeTypography.bodyStyle(
+                                      fontSize: 13.0,
+                                      color: theme.textPrimary,
+                                    ),
+                                    decoration: InputDecoration(
+                                      isDense: true,
+                                      counterText: '',
+                                      border: InputBorder.none,
+                                      hintText: _kPersonalNotePlaceholder,
+                                      hintStyle: ThemeTypography.editorialCaptionStyle(
+                                        fontSize: 12.6,
+                                        color: theme.textSecondary,
+                                      ),
+                                    ),
+                                  ),
+                                ),
+                                if (_personalNoteController.text.isNotEmpty)
+                                  IconButton(
+                                    key: const Key(
+                                      'postcard_personal_note_clear_btn',
+                                    ),
+                                    tooltip: '清空寄语',
+                                    constraints: const BoxConstraints(
+                                      minWidth: 36,
+                                      minHeight: 36,
+                                    ),
+                                    onPressed: _exporting
+                                        ? null
+                                        : () {
+                                            _personalNoteController.clear();
+                                            setState(() {});
+                                          },
+                                    icon: Icon(
+                                      Icons.close_rounded,
+                                      size: 16,
+                                      color: theme.textSecondary,
+                                    ),
+                                  ),
+                              ],
                             ),
                           ),
                         ),
-                      ),
-                    ),
+                      ],
+                    ],
                   ),
                 ),
               ),
-              const SizedBox(height: 14),
-              // 底部保存与分享双按钮
+              const SizedBox(height: 12),
+              // 底部保存与分享双按钮（完整保留既有导出与分享回调路径）
               Row(
                 children: <Widget>[
                   Expanded(
-                    child: SpringPressable(
-                      onTap: _exporting ? null : _handleSaveToGallery,
-                      borderRadius: 999,
-                      rippleColor: theme.accent,
-                      child: Container(
-                        height: 46,
-                        decoration: BoxDecoration(
-                          borderRadius: BorderRadius.circular(999),
-                          color: theme.cardSurfaceBg,
-                          border: Border.all(color: theme.cardBorderColor),
-                        ),
-                        alignment: Alignment.center,
-                        child: Row(
-                          mainAxisSize: MainAxisSize.min,
-                          children: <Widget>[
-                            Icon(
-                              Icons.download_rounded,
-                              size: 18,
-                              color: theme.textPrimary,
-                            ),
-                            const SizedBox(width: 6),
-                            Flexible(
-                              child: Text(
-                                _exporting ? '处理中…' : '保存到相册',
-                                maxLines: 1,
-                                overflow: TextOverflow.ellipsis,
-                                style: ThemeTypography.bodyStyle(
-                                  fontSize: 13.5,
-                                  fontWeight: FontWeight.w500,
-                                  color: theme.textPrimary,
+                    child: Opacity(
+                      opacity: canExport ? 1.0 : 0.45,
+                      child: SpringPressable(
+                        key: const Key('postcard_save_btn'),
+                        onTap: canExport ? _handleSaveToGallery : null,
+                        borderRadius: 999,
+                        rippleColor: theme.accent,
+                        child: Container(
+                          height: 46,
+                          decoration: BoxDecoration(
+                            borderRadius: BorderRadius.circular(999),
+                            color: theme.cardSurfaceBg,
+                            border: Border.all(color: theme.cardBorderColor),
+                          ),
+                          alignment: Alignment.center,
+                          child: Row(
+                            mainAxisSize: MainAxisSize.min,
+                            children: <Widget>[
+                              Icon(
+                                Icons.download_rounded,
+                                size: 18,
+                                color: theme.textPrimary,
+                              ),
+                              const SizedBox(width: 6),
+                              Flexible(
+                                child: Text(
+                                  _exporting ? '处理中…' : '保存到相册',
+                                  maxLines: 1,
+                                  overflow: TextOverflow.ellipsis,
+                                  style: ThemeTypography.bodyStyle(
+                                    fontSize: 13.5,
+                                    fontWeight: FontWeight.w500,
+                                    color: theme.textPrimary,
+                                  ),
                                 ),
                               ),
-                            ),
-                          ],
+                            ],
+                          ),
                         ),
                       ),
                     ),
                   ),
                   const SizedBox(width: 10),
                   Expanded(
-                    child: SpringPressable(
-                      onTap: _exporting ? null : _handleShare,
-                      borderRadius: 999,
-                      rippleColor: theme.accent,
-                      child: Container(
-                        height: 46,
-                        decoration: BoxDecoration(
-                          borderRadius: BorderRadius.circular(999),
-                          color: theme.controlActiveBg,
-                        ),
-                        alignment: Alignment.center,
-                        child: Row(
-                          mainAxisSize: MainAxisSize.min,
-                          children: <Widget>[
-                            Icon(
-                              Icons.ios_share_rounded,
-                              size: 17,
-                              color: theme.controlActiveFg,
-                            ),
-                            const SizedBox(width: 6),
-                            Flexible(
-                              child: Text(
-                                _exporting ? '导出中…' : '分享给 TA',
-                                maxLines: 1,
-                                overflow: TextOverflow.ellipsis,
-                                style: ThemeTypography.bodyStyle(
-                                  fontSize: 13.5,
-                                  fontWeight: FontWeight.w600,
-                                  color: theme.controlActiveFg,
+                    child: Opacity(
+                      opacity: canExport ? 1.0 : 0.45,
+                      child: SpringPressable(
+                        key: const Key('postcard_share_btn'),
+                        onTap: canExport ? _handleShare : null,
+                        borderRadius: 999,
+                        rippleColor: theme.accent,
+                        child: Container(
+                          height: 46,
+                          decoration: BoxDecoration(
+                            borderRadius: BorderRadius.circular(999),
+                            color: theme.controlActiveBg,
+                          ),
+                          alignment: Alignment.center,
+                          child: Row(
+                            mainAxisSize: MainAxisSize.min,
+                            children: <Widget>[
+                              Icon(
+                                Icons.ios_share_rounded,
+                                size: 17,
+                                color: theme.controlActiveFg,
+                              ),
+                              const SizedBox(width: 6),
+                              Flexible(
+                                child: Text(
+                                  _exporting ? '导出中…' : '分享给 TA',
+                                  maxLines: 1,
+                                  overflow: TextOverflow.ellipsis,
+                                  style: ThemeTypography.bodyStyle(
+                                    fontSize: 13.5,
+                                    fontWeight: FontWeight.w600,
+                                    color: theme.controlActiveFg,
+                                  ),
                                 ),
                               ),
-                            ),
-                          ],
+                            ],
+                          ),
                         ),
                       ),
                     ),
@@ -803,8 +1130,9 @@ class _PostcardExportSheetBodyState extends State<_PostcardExportSheetBody> {
                 ],
               ),
             ],
-      ),
-    );
+          ),
+        ),
+      );
   }
 }
 
@@ -812,6 +1140,7 @@ class _PolaroidPostcardCanvas extends StatelessWidget {
   const _PolaroidPostcardCanvas({
     super.key,
     required this.entry,
+    this.personalNote = '',
     required this.whispers,
     this.voiceStamp,
     required this.coupleLabel,
@@ -822,6 +1151,7 @@ class _PolaroidPostcardCanvas extends StatelessWidget {
   });
 
   final LibraryPhotoEntry entry;
+  final String personalNote;
   final List<WhisperNote> whispers;
   final PostcardVoiceStampData? voiceStamp;
   final String coupleLabel;
@@ -923,6 +1253,20 @@ class _PolaroidPostcardCanvas extends StatelessWidget {
                 color: const Color(0xFF241F1B),
               ),
             ),
+            if (personalNote.isNotEmpty) ...<Widget>[
+              const SizedBox(height: 5),
+              Text(
+                personalNote,
+                key: const Key('postcard_polaroid_personal_note_text'),
+                maxLines: 2,
+                overflow: TextOverflow.ellipsis,
+                style: ThemeTypography.editorialCaptionStyle(
+                  fontSize: 11.4,
+                  height: 1.32,
+                  color: const Color(0xFF473E36),
+                ),
+              ),
+            ],
             if (featuredWhisper != null) ...<Widget>[
               SizedBox(height: hasBothWhisperAndVoice ? 4 : 6),
               Text(
@@ -1000,6 +1344,7 @@ class _EditorialFilmPostcardCanvas extends StatelessWidget {
   const _EditorialFilmPostcardCanvas({
     super.key,
     required this.entry,
+    this.personalNote = '',
     required this.whispers,
     this.voiceStamp,
     required this.coupleLabel,
@@ -1010,6 +1355,7 @@ class _EditorialFilmPostcardCanvas extends StatelessWidget {
   });
 
   final LibraryPhotoEntry entry;
+  final String personalNote;
   final List<WhisperNote> whispers;
   final PostcardVoiceStampData? voiceStamp;
   final String coupleLabel;
@@ -1133,6 +1479,21 @@ class _EditorialFilmPostcardCanvas extends StatelessWidget {
               color: const Color(0xFFFAF5F2),
             ),
           ),
+          if (personalNote.isNotEmpty) ...<Widget>[
+            const SizedBox(height: 4),
+            Text(
+              personalNote,
+              key: const Key('postcard_film_personal_note_text'),
+              maxLines: 2,
+              overflow: TextOverflow.ellipsis,
+              textAlign: TextAlign.center,
+              style: ThemeTypography.editorialCaptionStyle(
+                fontSize: 11.2,
+                height: 1.32,
+                color: const Color(0xFFE7DFD6),
+              ),
+            ),
+          ],
           if (firstWhisper != null) ...<Widget>[
             SizedBox(height: hasBothWhisperAndVoice ? 4 : 6),
             Container(

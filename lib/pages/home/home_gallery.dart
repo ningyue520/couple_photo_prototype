@@ -235,8 +235,6 @@ extension _HomeGallery on _HomeShellPageState {
             interactionRevision: widget.interactionStore.revision,
           )
         : null;
-    final capsuleDismissed =
-        capsule != null && store.isCapsuleDismissedOn(today);
     final motionEntries = category == '全部' && store.motionPhotoCount > 0
         ? store.allMotionPhotoEntries()
         : const <LibraryPhotoEntry>[];
@@ -245,6 +243,19 @@ extension _HomeGallery on _HomeShellPageState {
     final hidden = category == '全部'
         ? _collectHiddenPhotoIdsForSmartSuggestions()
         : const <String>{};
+    final List<LibraryPhotoEntry> visibleCapsuleEntries = capsule == null
+        ? const <LibraryPhotoEntry>[]
+        : capsule.entries
+              .where((e) => !hidden.contains(e.photo.id))
+              .toList(growable: false);
+    final MemoriesCapsulePayload? effectiveCapsule =
+        (capsule != null &&
+            capsule.kind == MemoriesCapsuleKind.onThisDay &&
+            visibleCapsuleEntries.isEmpty)
+        ? null
+        : capsule;
+    final effectiveCapsuleDismissed =
+        effectiveCapsule != null && store.isCapsuleDismissedOn(today);
     final suggestions = category == '全部'
         ? SmartTripClusterService.recentSuggestions(
             store,
@@ -287,20 +298,43 @@ extension _HomeGallery on _HomeShellPageState {
             },
           );
 
-    final Widget? capsuleWidget = capsule == null
+    final Widget? capsuleWidget = effectiveCapsule == null
         ? null
         : HomeMemoriesCapsule(
-            payload: capsule,
-            dismissed: capsuleDismissed,
+            payload: effectiveCapsule,
+            dismissed: effectiveCapsuleDismissed,
             theme: theme,
             screenWidth: screenWidth,
             dpr: dpr,
+            entriesOverride: visibleCapsuleEntries,
             onTapCard: () {
-              if (capsule.entries.isNotEmpty) {
-                _openPhotoEntriesViewer(capsule.entries, 0, resolveRect: null);
+              if (visibleCapsuleEntries.isNotEmpty) {
+                _openPhotoEntriesViewer(
+                  visibleCapsuleEntries,
+                  0,
+                  resolveRect: null,
+                );
               }
             },
-            onPlayTap: () => _playCapsuleMemory(capsule),
+            onPlayTap: () {
+              if (visibleCapsuleEntries.isEmpty) return;
+              _playCapsuleMemory(
+                MemoriesCapsulePayload(
+                  kind: effectiveCapsule.kind,
+                  dateKey: effectiveCapsule.dateKey,
+                  badgeLabel: effectiveCapsule.badgeLabel,
+                  title: effectiveCapsule.title,
+                  subtitle: effectiveCapsule.subtitle,
+                  entries: visibleCapsuleEntries,
+                  yearsSpanned: effectiveCapsule.yearsSpanned,
+                  milestoneDays: effectiveCapsule.milestoneDays,
+                  anniversaryYears: effectiveCapsule.anniversaryYears,
+                  isLeapDayFallback: effectiveCapsule.isLeapDayFallback,
+                ),
+              );
+            },
+            onCreatePostcardTap: (selectedEntry) =>
+                unawaited(_openPostcardEditorForEntry(selectedEntry, theme)),
             onDismissTap: () {
               V3HapticsBridge.trigger('light_tap');
               store.dismissCapsuleForDate(today);
@@ -330,8 +364,8 @@ extension _HomeGallery on _HomeShellPageState {
       nextMilestoneSummary: store.nextMilestoneSummary,
       nearestAnniversary: store.nearestAnniversary,
       anniversaryCount: store.anniversaries.length,
-      capsule: capsule,
-      capsuleDismissed: capsuleDismissed,
+      capsule: effectiveCapsule,
+      capsuleDismissed: effectiveCapsuleDismissed,
       capsuleWidget: capsuleWidget,
       smartSuggestionWidget: smartSuggestionWidget,
       motionEntries: motionEntries,
@@ -356,12 +390,12 @@ extension _HomeGallery on _HomeShellPageState {
       ),
       onOpenMotionMoments: _openMotionMoments,
       onCapsuleQuickTap: () {
-        if (capsule == null) return;
-        if (capsuleDismissed) {
+        if (effectiveCapsule == null) return;
+        if (effectiveCapsuleDismissed) {
           V3HapticsBridge.trigger('light_tap');
           store.expandCapsule();
-        } else if (capsule.entries.isNotEmpty) {
-          _openPhotoEntriesViewer(capsule.entries, 0, resolveRect: null);
+        } else if (visibleCapsuleEntries.isNotEmpty) {
+          _openPhotoEntriesViewer(visibleCapsuleEntries, 0, resolveRect: null);
         } else {
           _openCoupleAnniversaryHub(
             theme,

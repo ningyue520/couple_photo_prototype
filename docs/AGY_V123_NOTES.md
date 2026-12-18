@@ -32,7 +32,22 @@
 
 ---
 
-## 2. 建议沉淀到 MEMORY.md 的候选条目（供 Codex 合并时择优合入）
+## 2. 第五阶段（F-09 往年今日明信片与一句话寄语）待 Codex 对接信号
+
+### 缺口 3：共享照片外发明信片实时授权校验与 F-02 元数据清理
+- **当前调用位置**：
+  - `lib/widgets/postcard_export_sheet.dart`：`_PostcardExportSheetBodyState._isShareBlockedByMissingAuth()`、`_handleSaveToGallery()`、`_handleShare()`。
+- **底层现状与边界**：
+  - UI 完整保留既有保存与分享回调（`MediaImportService.instance.savePostcardToGalleryDetailed` 与 `MediaImportService.instance.sharePostcard`），未实现第二条导出路径；F-02 外发副本及 EXIF/元数据清理归 Codex 侧处理。
+  - 当设备处于配对态但 `coupleSpaceStore.isOutboundSyncBlocked == true`（授权未确认或已吊销），针对共享远端照片（`sync://blob/...`）UI 已暂停「分享给 TA」外发路径并给出提示；如 Codex 后续为本地已落盘共享副本提供细粒度照片级实时授权查询接口（例如 `coupleSpaceStore.canExportPhotoExternally(photoId)`），可直接替换 `_isShareBlockedByMissingAuth()` 的判断条件。
+- **安全降级（已实现）**：
+  - 编辑期间监听 `libraryStore` 与 `coupleSpaceStore`，照片被设为仅我隐藏、移入暗室、移入回收站、删除或伴侣撤回时，立即清除旧预览（替换为 `postcard_photo_invalidated_notice` 占位，避免旧图闪现）并禁用保存与分享按钮。
+- **最小测试样例**：
+  - 详见 `test/v123_agy_phase5_postcard_test.dart`（覆盖编辑期间移入回收站、伴侣撤回/删除、设为仅我隐藏、以及暗室路径拦截）。
+
+---
+
+## 3. 建议沉淀到 MEMORY.md 的候选条目（供 Codex 合并时择优合入）
 
 - `TimelineFastScrubber` 的拖拽轨 `Positioned` 必须持有稳定 `Key` 且位于条件渲染的年月气泡之前，防止拖动首帧插入气泡时导致 `GestureDetector` 重建断触；未知日期分组在 `TimelineSectionOffsetIndex` 中保留独立锚点而非过滤删除，避免偏移漂移和伪造年月。
 - `PhotoViewerPage` 的两处双击入口（外层 `GestureDetector` 与内层 `ExtendedImage.onDoubleTap`）统一透传全局坐标，不再做二次局部/全局换算；靠边点击仅做图片全局矩形夹紧，切页/双指/长按立即取消双击弹簧动画并递增代次，防止串页缩放。

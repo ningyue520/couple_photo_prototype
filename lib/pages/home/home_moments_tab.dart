@@ -22,6 +22,7 @@ import '../../widgets/gallery_modal_sheet.dart';
 import '../../widgets/gallery_page_route.dart';
 import '../../widgets/lazy_layout_helpers.dart';
 import '../../widgets/optical_surface_card.dart';
+import '../../widgets/postcard_export_sheet.dart';
 import '../../widgets/spring_pressable.dart';
 import '../couple_activity_feed_page.dart';
 
@@ -111,6 +112,7 @@ class _HomeMomentsTabState extends State<HomeMomentsTab> {
   bool _openingCoupleFeed = false;
   bool _openingDayCapsulesSheet = false;
   bool _isCouplePaired = false;
+  int? _selectedOnThisDayYear;
 
   void _rebuildMergedListenable() {
     // 仅订阅图库与仪式仓库；coupleSpaceStore 下沉至双人动态卡与标题副文局部监听，
@@ -441,20 +443,38 @@ class _HomeMomentsTabState extends State<HomeMomentsTab> {
         : _parseDateString(latestKey);
   }
 
+  Set<String> _collectHiddenPhotoIds() {
+    final space = widget.coupleSpaceStore;
+    if (space == null) return const <String>{};
+    final myId = space.myMemberId.trim();
+    if (myId.isEmpty) return const <String>{};
+    final hidden = <String>{};
+    for (final record in space.mergeEngine.photos.values) {
+      if (record.hiddenByMemberIds.contains(myId)) {
+        if (record.photoId.isNotEmpty) hidden.add(record.photoId);
+        hidden.addAll(record.aliasPhotoIds);
+      }
+    }
+    return hidden;
+  }
+
   List<LibraryPhotoEntry> _resolveOnThisDayMemoized(
     AlbumLibraryStore store,
     DateTime now,
   ) {
     final int libRev = store.libraryRevision;
     final String dayKey = '${now.year}-${now.month}-${now.day}';
-    if (libRev == _cachedOnThisDayLibRev &&
-        dayKey == _cachedOnThisDayDateKey) {
-      return _cachedOnThisDayEntries;
+    final hiddenIds = _collectHiddenPhotoIds();
+    if (libRev != _cachedOnThisDayLibRev ||
+        dayKey != _cachedOnThisDayDateKey) {
+      _cachedOnThisDayLibRev = libRev;
+      _cachedOnThisDayDateKey = dayKey;
+      _cachedOnThisDayEntries = store.findOnThisDayMemories(now);
     }
-    _cachedOnThisDayLibRev = libRev;
-    _cachedOnThisDayDateKey = dayKey;
-    _cachedOnThisDayEntries = store.findOnThisDayMemories(now);
-    return _cachedOnThisDayEntries;
+    if (hiddenIds.isEmpty) return _cachedOnThisDayEntries;
+    return _cachedOnThisDayEntries
+        .where((e) => !hiddenIds.contains(e.photo.id))
+        .toList(growable: false);
   }
 
   ({int total, int done}) _resolveBucketSummaryMemoized(RitualsStore? rituals) {
@@ -1660,29 +1680,41 @@ class _HomeMomentsTabState extends State<HomeMomentsTab> {
     required double screenWidth,
     required double dpr,
   }) {
-    final previews = entries.take(3).toList(growable: false);
-    final years = <int>{};
+    final byYear = <int, List<LibraryPhotoEntry>>{};
     for (final entry in entries) {
       final dt = _resolvePhotoDate(entry);
       if (dt != null && dt.year < now.year) {
-        years.add(dt.year);
+        byYear.putIfAbsent(dt.year, () => <LibraryPhotoEntry>[]).add(entry);
       }
     }
-    final sortedYears = years.toList()..sort();
-    final int yearsAgo = sortedYears.isNotEmpty
-        ? math.max(1, now.year - sortedYears.first)
+    final sortedYearsDesc = byYear.keys.toList(growable: false)
+      ..sort((a, b) => b.compareTo(a));
+    final sortedYearsAsc = sortedYearsDesc.reversed.toList(growable: false);
+    final bool hasMultipleYears = sortedYearsDesc.length >= 2;
+    final int? activeYear = hasMultipleYears
+        ? (sortedYearsDesc.contains(_selectedOnThisDayYear)
+              ? _selectedOnThisDayYear
+              : sortedYearsDesc.first)
+        : (sortedYearsDesc.isNotEmpty ? sortedYearsDesc.first : null);
+    final List<LibraryPhotoEntry> activeEntries =
+        (activeYear != null && byYear[activeYear]?.isNotEmpty == true)
+        ? byYear[activeYear]!
+        : entries;
+    final previews = activeEntries.take(3).toList(growable: false);
+    final int yearsAgo = sortedYearsAsc.isNotEmpty
+        ? math.max(1, now.year - sortedYearsAsc.first)
         : 1;
     final String monthDayText =
         '${now.month.toString().padLeft(2, '0')}.${now.day.toString().padLeft(2, '0')}';
-    final String yearSubtitle = sortedYears.length > 1
-        ? '${sortedYears.first}–${sortedYears.last} · 共 ${entries.length} 帧往年今日'
+    final String yearSubtitle = sortedYearsAsc.length > 1
+        ? '${sortedYearsAsc.first}–${sortedYearsAsc.last} · 共 ${entries.length} 帧往年今日'
         : '$yearsAgo 年前的今天 · 共 ${entries.length} 帧回忆';
 
     final String theaterLabel = _isCouplePaired ? '双人剧场' : '拾光剧场';
 
     return Semantics(
       container: true,
-      label: '那年今日静默回忆，$yearSubtitle，点击浏览或一键重温$theaterLabel',
+      label: '那年今日静默回忆，$yearSubtitle，点击浏览、制作明信片或一键重温$theaterLabel',
       child: OpticalSurfaceCard(
         key: const Key('moments_on_this_day_card'),
         theme: theme,
@@ -1690,138 +1722,262 @@ class _HomeMomentsTabState extends State<HomeMomentsTab> {
         borderRadius: theme.cardRadius,
         padding: const EdgeInsets.fromLTRB(14, 13, 12, 13),
         compact: true,
-        child: Row(
-          crossAxisAlignment: CrossAxisAlignment.center,
+        child: Column(
+          mainAxisSize: MainAxisSize.min,
+          crossAxisAlignment: CrossAxisAlignment.stretch,
           children: <Widget>[
-            Expanded(
-              child: GestureDetector(
-                behavior: HitTestBehavior.opaque,
-                onTap: () {
-                  V3HapticsBridge.trigger('light_tap');
-                  widget.onOpenPhotoEntries(entries, 0);
-                },
-                child: Row(
-                  crossAxisAlignment: CrossAxisAlignment.center,
-                  children: <Widget>[
-                    _buildOnThisDayThumbStack(
-                      previews: previews,
-                      theme: theme,
-                      screenWidth: screenWidth,
-                      dpr: dpr,
-                    ),
-                    const SizedBox(width: 12),
-                    Expanded(
-                      child: Column(
-                        crossAxisAlignment: CrossAxisAlignment.start,
-                        mainAxisSize: MainAxisSize.min,
-                        children: <Widget>[
-                          Row(
+            Row(
+              crossAxisAlignment: CrossAxisAlignment.center,
+              children: <Widget>[
+                Expanded(
+                  child: GestureDetector(
+                    behavior: HitTestBehavior.opaque,
+                    onTap: () {
+                      V3HapticsBridge.trigger('light_tap');
+                      widget.onOpenPhotoEntries(activeEntries, 0);
+                    },
+                    child: Row(
+                      crossAxisAlignment: CrossAxisAlignment.center,
+                      children: <Widget>[
+                        _buildOnThisDayThumbStack(
+                          previews: previews,
+                          theme: theme,
+                          screenWidth: screenWidth,
+                          dpr: dpr,
+                        ),
+                        const SizedBox(width: 12),
+                        Expanded(
+                          child: Column(
+                            crossAxisAlignment: CrossAxisAlignment.start,
+                            mainAxisSize: MainAxisSize.min,
                             children: <Widget>[
-                              Icon(
-                                Icons.history_rounded,
-                                size: 13,
-                                color: theme.accent,
-                              ),
-                              const SizedBox(width: 4),
-                              Flexible(
-                                child: Text(
-                                  '那年今日 · $monthDayText',
-                                  maxLines: 1,
-                                  overflow: TextOverflow.ellipsis,
-                                  style: ThemeTypography.monoMetaStyle(
+                              Row(
+                                children: <Widget>[
+                                  Icon(
+                                    Icons.history_rounded,
+                                    size: 13,
                                     color: theme.accent,
-                                    fontSize: 11.0,
-                                    fontWeight: FontWeight.w600,
                                   ),
+                                  const SizedBox(width: 4),
+                                  Flexible(
+                                    child: Text(
+                                      '那年今日 · $monthDayText',
+                                      maxLines: 1,
+                                      overflow: TextOverflow.ellipsis,
+                                      style: ThemeTypography.monoMetaStyle(
+                                        color: theme.accent,
+                                        fontSize: 11.0,
+                                        fontWeight: FontWeight.w600,
+                                      ),
+                                    ),
+                                  ),
+                                ],
+                              ),
+                              const SizedBox(height: 3),
+                              Text(
+                                activeEntries.first.photo.caption.trim().isNotEmpty
+                                    ? activeEntries.first.photo.caption.trim()
+                                    : activeEntries.first.album.title,
+                                maxLines: 1,
+                                overflow: TextOverflow.ellipsis,
+                                style: ThemeTypography.sectionHeadingStyle(
+                                  color: theme.textPrimary,
+                                  fontSize: 14.5,
+                                  height: 1.25,
+                                ),
+                              ),
+                              const SizedBox(height: 2),
+                              Text(
+                                yearSubtitle,
+                                maxLines: 1,
+                                overflow: TextOverflow.ellipsis,
+                                style: ThemeTypography.metaStyle(
+                                  color: theme.textSecondary,
+                                  fontSize: 11.4,
                                 ),
                               ),
                             ],
                           ),
-                          const SizedBox(height: 3),
-                          Text(
-                            entries.first.photo.caption.trim().isNotEmpty
-                                ? entries.first.photo.caption.trim()
-                                : entries.first.album.title,
-                            maxLines: 1,
-                            overflow: TextOverflow.ellipsis,
-                            style: ThemeTypography.sectionHeadingStyle(
-                              color: theme.textPrimary,
-                              fontSize: 14.5,
-                              height: 1.25,
+                        ),
+                      ],
+                    ),
+                  ),
+                ),
+                const SizedBox(width: 6),
+                Semantics(
+                  button: true,
+                  excludeSemantics: true,
+                  label: activeYear != null
+                      ? '制作 $activeYear 年今日回忆明信片'
+                      : '制作那年今日回忆明信片',
+                  child: SpringPressable(
+                    key: const Key('moments_on_this_day_postcard_btn'),
+                    onTap: () {
+                      showPostcardExportSheet(
+                        context,
+                        entry: activeEntries.first,
+                        libraryStore: widget.libraryStore,
+                        interactionStore: widget.interactionStore,
+                        coupleSpaceStore: widget.coupleSpaceStore,
+                        theme: theme,
+                      );
+                    },
+                    borderRadius: 999,
+                    rippleColor: theme.accent,
+                    child: ConstrainedBox(
+                      constraints: const BoxConstraints(
+                        minWidth: 44,
+                        minHeight: 44,
+                      ),
+                      child: Center(
+                        widthFactor: 1.0,
+                        heightFactor: 1.0,
+                        child: Container(
+                          width: 34,
+                          height: 34,
+                          decoration: BoxDecoration(
+                            shape: BoxShape.circle,
+                            color: theme.surfaceSecondary,
+                            border: Border.all(
+                              color: theme.cardBorderColor,
+                              width: theme.cardBorderWidth,
                             ),
                           ),
-                          const SizedBox(height: 2),
-                          Text(
-                            yearSubtitle,
-                            maxLines: 1,
-                            overflow: TextOverflow.ellipsis,
-                            style: ThemeTypography.metaStyle(
-                              color: theme.textSecondary,
-                              fontSize: 11.4,
-                            ),
+                          child: Icon(
+                            Icons.mail_outline_rounded,
+                            size: 16,
+                            color: theme.accent,
                           ),
-                        ],
+                        ),
                       ),
                     ),
+                  ),
+                ),
+                const SizedBox(width: 4),
+                Semantics(
+                  button: true,
+                  excludeSemantics: true,
+                  label: '重温那年今日$theaterLabel',
+                  child: SpringPressable(
+                    key: const Key('moments_on_this_day_play_btn'),
+                    onTap: () {
+                      V3HapticsBridge.trigger('light_tap');
+                      widget.onPlayDayEntries(
+                        '那年今日 · $monthDayText',
+                        activeEntries,
+                      );
+                    },
+                    borderRadius: 999,
+                    rippleColor: theme.accent,
+                    feedbackStyle: SpringFeedbackStyle.ritual,
+                    child: ConstrainedBox(
+                      constraints: const BoxConstraints(
+                        minWidth: 48,
+                        minHeight: 48,
+                      ),
+                      child: Center(
+                        widthFactor: 1.0,
+                        heightFactor: 1.0,
+                        child: Container(
+                          padding: const EdgeInsets.symmetric(
+                            horizontal: 11,
+                            vertical: 7.5,
+                          ),
+                          decoration: BoxDecoration(
+                            borderRadius: BorderRadius.circular(999),
+                            color: theme.controlActiveBg,
+                          ),
+                          child: Row(
+                            mainAxisSize: MainAxisSize.min,
+                            children: <Widget>[
+                              Icon(
+                                Icons.play_arrow_rounded,
+                                size: 15,
+                                color: theme.controlActiveFg,
+                              ),
+                              const SizedBox(width: 2),
+                              Text(
+                                '重温',
+                                style: ThemeTypography.metaStyle(
+                                  color: theme.controlActiveFg,
+                                  fontSize: 11.8,
+                                  fontWeight: FontWeight.w600,
+                                ),
+                              ),
+                            ],
+                          ),
+                        ),
+                      ),
+                    ),
+                  ),
+                ),
+              ],
+            ),
+            if (hasMultipleYears) ...<Widget>[
+              const SizedBox(height: 9),
+              SingleChildScrollView(
+                key: const Key('moments_on_this_day_year_picker'),
+                scrollDirection: Axis.horizontal,
+                physics: const BouncingScrollPhysics(),
+                child: Row(
+                  children: <Widget>[
+                    for (final year in sortedYearsDesc) ...<Widget>[
+                      Semantics(
+                        button: true,
+                        selected: year == activeYear,
+                        label: '切换至 $year 年今日，共 ${byYear[year]!.length} 帧',
+                        child: SpringPressable(
+                          key: ValueKey<String>(
+                            'moments_on_this_day_year_$year',
+                          ),
+                          onTap: () {
+                            if (_selectedOnThisDayYear != year) {
+                              V3HapticsBridge.trigger('light_tap');
+                              setState(() => _selectedOnThisDayYear = year);
+                            }
+                          },
+                          borderRadius: 999,
+                          rippleColor: theme.accent,
+                          child: Container(
+                            padding: const EdgeInsets.symmetric(
+                              horizontal: 10,
+                              vertical: 5,
+                            ),
+                            decoration: BoxDecoration(
+                              borderRadius: BorderRadius.circular(999),
+                              color: year == activeYear
+                                  ? theme.controlActiveBg
+                                  : theme.surfaceSecondary,
+                              border: Border.all(
+                                color: year == activeYear
+                                    ? theme.controlActiveBg
+                                    : theme.cardBorderColor,
+                                width: theme.cardBorderWidth,
+                              ),
+                            ),
+                            child: Text(
+                              '$year · ${byYear[year]!.length}帧',
+                              maxLines: 1,
+                              softWrap: false,
+                              style: ThemeTypography.monoMetaStyle(
+                                fontSize: 11.0,
+                                fontWeight: year == activeYear
+                                    ? FontWeight.w600
+                                    : FontWeight.w500,
+                                color: year == activeYear
+                                    ? theme.controlActiveFg
+                                    : theme.textSecondary,
+                              ),
+                            ),
+                          ),
+                        ),
+                      ),
+                      const SizedBox(width: 6),
+                    ],
                   ],
                 ),
               ),
-            ),
-            const SizedBox(width: 8),
-            Semantics(
-              button: true,
-              excludeSemantics: true,
-              label: '重温那年今日$theaterLabel',
-              child: SpringPressable(
-                key: const Key('moments_on_this_day_play_btn'),
-                onTap: () {
-                  V3HapticsBridge.trigger('light_tap');
-                  widget.onPlayDayEntries('那年今日 · $monthDayText', entries);
-                },
-                borderRadius: 999,
-                rippleColor: theme.accent,
-                feedbackStyle: SpringFeedbackStyle.ritual,
-                child: ConstrainedBox(
-                  constraints: const BoxConstraints(
-                    minWidth: 48,
-                    minHeight: 48,
-                  ),
-                  child: Center(
-                    widthFactor: 1.0,
-                    heightFactor: 1.0,
-                    child: Container(
-                      padding: const EdgeInsets.symmetric(
-                        horizontal: 11,
-                        vertical: 7.5,
-                      ),
-                      decoration: BoxDecoration(
-                        borderRadius: BorderRadius.circular(999),
-                        color: theme.controlActiveBg,
-                      ),
-                      child: Row(
-                        mainAxisSize: MainAxisSize.min,
-                        children: <Widget>[
-                          Icon(
-                            Icons.play_arrow_rounded,
-                            size: 15,
-                            color: theme.controlActiveFg,
-                          ),
-                          const SizedBox(width: 2),
-                          Text(
-                            '重温',
-                            style: ThemeTypography.metaStyle(
-                              color: theme.controlActiveFg,
-                              fontSize: 11.8,
-                              fontWeight: FontWeight.w600,
-                            ),
-                          ),
-                        ],
-                      ),
-                    ),
-                  ),
-                ),
-              ),
-            ),
+            ],
           ],
         ),
       ),

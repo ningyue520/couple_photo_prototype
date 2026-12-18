@@ -47,6 +47,7 @@ import '../widgets/top_dynamic_status_slot.dart';
 import '../widgets/keep_alive_tab_stage.dart';
 import '../widgets/memory_search_sheet.dart';
 import '../widgets/photo_zoom_route.dart';
+import '../widgets/postcard_export_sheet.dart';
 import '../widgets/smart_album_preview_sheet.dart';
 import '../widgets/spring_pressable.dart';
 import '../widgets/surface_texture_layer.dart';
