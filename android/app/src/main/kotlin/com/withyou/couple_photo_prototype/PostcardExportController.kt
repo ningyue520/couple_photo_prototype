@@ -106,20 +106,18 @@ internal class PostcardExportController(private val activity: MainActivity) {
         }
     }
 
-    private fun cleanupShareCacheDir(dir: File, protectedFile: File?) {
+    private fun cleanupShareCacheDir(dir: File, protectedFile: File?, protectedFiles: List<File> = emptyList()) {
         if (!dir.isDirectory) return
-        val protectedCanonical = try {
-            protectedFile?.canonicalFile
-        } catch (_: Exception) {
-            null
-        }
+        val protectedCanonical = (protectedFiles + listOfNotNull(protectedFile)).mapNotNull {
+            try { it.canonicalFile } catch (_: Exception) { null }
+        }.toSet()
         val now = System.currentTimeMillis()
         val cutoff = now - SHARE_GRACE_MS
         val remaining = mutableListOf<File>()
         dir.listFiles()?.forEach { file ->
             if (!file.isFile) return@forEach
-            val isProtected = protectedCanonical != null && try {
-                file.canonicalFile == protectedCanonical
+            val isProtected = try {
+                file.canonicalFile in protectedCanonical
             } catch (_: Exception) {
                 false
             }
@@ -139,8 +137,8 @@ internal class PostcardExportController(private val activity: MainActivity) {
         val oldestFirst = remaining.sortedBy { it.lastModified() }
         for (file in oldestFirst) {
             if (totalBytes <= targetBytes) break
-            val isProtected = protectedCanonical != null && try {
-                file.canonicalFile == protectedCanonical
+            val isProtected = try {
+                file.canonicalFile in protectedCanonical
             } catch (_: Exception) {
                 false
             }
@@ -387,7 +385,11 @@ internal class PostcardExportController(private val activity: MainActivity) {
     // Wait only on the export worker. Flutter owns the live book selection.
     private fun canPublish(save: PendingSave): Boolean {
         val channel = save.publicationChannel ?: return true
-        if (disposed || !hasGalleryWritePermission()) return false
+        return hasGalleryWritePermission() && confirmAccess(channel) && hasGalleryWritePermission()
+    }
+
+    private fun confirmAccess(channel: MethodChannel): Boolean {
+        if (disposed) return false
         val reply = CompletableFuture<Boolean>()
         mainHandler.post {
             if (disposed || reply.isDone) return@post
@@ -402,7 +404,7 @@ internal class PostcardExportController(private val activity: MainActivity) {
             }
         }
         return try {
-            reply.get(3, TimeUnit.SECONDS) && !disposed && hasGalleryWritePermission()
+            reply.get(3, TimeUnit.SECONDS) && !disposed
         } catch (_: InterruptedException) {
             Thread.currentThread().interrupt()
             false
@@ -654,6 +656,8 @@ internal class PostcardExportController(private val activity: MainActivity) {
         mimeType: String?,
         shareText: String?,
         result: MethodChannel.Result,
+        privacy: Boolean = false,
+        publicationChannel: MethodChannel? = null,
     ) {
         if (disposed) {
             return fail(result, ErrorClassifier.CODE_CANCELLED, "share_file")
@@ -662,8 +666,11 @@ internal class PostcardExportController(private val activity: MainActivity) {
         if (sourceFile == null) {
             return fail(result, ErrorClassifier.CODE_PERMISSION_DENIED, "share_file")
         }
-        val (resolvedMime, ext) = resolveMimeAndExtension(mimeType, rawName, sourceFile)
-        val exportName = sanitizeExportFileName(rawName ?: sourceFile.nameWithoutExtension, ext)
+        val (resolvedMime, ext) = if (privacy) {
+            sniffPhotoExtensionAndMime(sourceFile)?.takeIf { it.second == "png" || it.second == "jpg" }
+                ?: return fail(result, ErrorClassifier.CODE_IO_ERROR, "share_file")
+        } else resolveMimeAndExtension(mimeType, rawName, sourceFile)
+        val exportName = if (privacy) "private_${UUID.randomUUID()}.$ext" else sanitizeExportFileName(rawName ?: sourceFile.nameWithoutExtension, ext)
         try {
             worker.execute {
                 var createdCopy: File? = null
@@ -671,10 +678,10 @@ internal class PostcardExportController(private val activity: MainActivity) {
                     val dir = File(activity.cacheDir, "shared_exports")
                     if (!dir.isDirectory && !dir.mkdirs()) throw IOException("Could not create shared_exports directory")
                     val canonicalShareDir = dir.canonicalFile
-                    val reusedInPlace = sourceFile.parentFile == canonicalShareDir &&
+                    val reusedInPlace = !privacy && sourceFile.parentFile == canonicalShareDir &&
                         sourceFile.isFile &&
                         sourceFile.canRead()
-                    cleanupShareCacheDir(dir, protectedFile = if (reusedInPlace) sourceFile else null)
+                    cleanupShareCacheDir(dir, protectedFile = if (reusedInPlace || privacy) sourceFile else null)
 
                     val target: File = if (reusedInPlace) {
                         sourceFile
@@ -685,22 +692,28 @@ internal class PostcardExportController(private val activity: MainActivity) {
                         }
                         val copyTarget = File(dir, exportName)
                         createdCopy = copyTarget
-                        val buffer = ByteArray(COPY_BUFFER_SIZE)
-                        BufferedInputStream(FileInputStream(sourceFile), COPY_BUFFER_SIZE).use { input ->
-                            copyTarget.outputStream().use { out ->
-                                while (true) {
-                                    val read = input.read(buffer)
-                                    if (read <= 0) break
-                                    out.write(buffer, 0, read)
+                        if (privacy) {
+                            if (ext == "png") PrivatePngCopy.write(sourceFile, copyTarget)
+                            else PrivateJpegCopy.write(sourceFile, copyTarget)
+                        } else {
+                            val buffer = ByteArray(COPY_BUFFER_SIZE)
+                            BufferedInputStream(FileInputStream(sourceFile), COPY_BUFFER_SIZE).use { input ->
+                                copyTarget.outputStream().use { out ->
+                                    while (true) {
+                                        val read = input.read(buffer)
+                                        if (read <= 0) break
+                                        out.write(buffer, 0, read)
+                                    }
+                                    out.flush()
+                                    try { out.fd.sync() } catch (_: Exception) {}
                                 }
-                                out.flush()
-                                try { out.fd.sync() } catch (_: Exception) {}
                             }
                         }
-                        cleanupShareCacheDir(dir, protectedFile = copyTarget)
+                        if (!privacy) cleanupShareCacheDir(dir, protectedFile = copyTarget)
                         copyTarget
                     }
 
+                    if (publicationChannel != null && !confirmAccess(publicationChannel)) throw SecurityException("Share revoked")
                     mainHandler.post {
                         if (disposed || activity.isFinishing || activity.isDestroyed) {
                             createdCopy?.delete()
@@ -711,7 +724,7 @@ internal class PostcardExportController(private val activity: MainActivity) {
                             val intent = Intent(Intent.ACTION_SEND).apply {
                                 type = resolvedMime
                                 putExtra(Intent.EXTRA_STREAM, uri)
-                                if (!shareText.isNullOrBlank()) putExtra(Intent.EXTRA_TEXT, shareText.take(4096))
+                                if (!privacy && !shareText.isNullOrBlank()) putExtra(Intent.EXTRA_TEXT, shareText.take(4096))
                                 clipData = ClipData.newRawUri("export", uri)
                                 addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
                             }
@@ -748,6 +761,8 @@ internal class PostcardExportController(private val activity: MainActivity) {
         tempFilePaths: List<String>?,
         shareText: String?,
         result: MethodChannel.Result,
+        privacy: Boolean = false,
+        publicationChannel: MethodChannel? = null,
     ) {
         if (disposed) {
             return fail(result, ErrorClassifier.CODE_CANCELLED, "share_files")
@@ -769,7 +784,7 @@ internal class PostcardExportController(private val activity: MainActivity) {
             sources.add(validated)
         }
         if (sources.size == 1) {
-            return shareFile(sources.first().absolutePath, null, null, shareText, result)
+            return shareFile(sources.first().absolutePath, null, null, shareText, result, privacy, publicationChannel)
         }
         try {
             worker.execute {
@@ -778,10 +793,10 @@ internal class PostcardExportController(private val activity: MainActivity) {
                     val dir = File(activity.cacheDir, "shared_exports")
                     if (!dir.isDirectory && !dir.mkdirs()) throw IOException("Could not create shared_exports directory")
                     val canonicalShareDir = dir.canonicalFile
-                    cleanupShareCacheDir(dir, protectedFile = null)
+                    cleanupShareCacheDir(dir, protectedFile = null, protectedFiles = if (privacy) sources else emptyList())
                     var totalNeededBytes = 0L
                     for (src in sources) {
-                        val reused = src.parentFile == canonicalShareDir && src.isFile && src.canRead()
+                        val reused = !privacy && src.parentFile == canonicalShareDir && src.isFile && src.canRead()
                         if (!reused) {
                             totalNeededBytes += src.length().coerceAtLeast(0L)
                         }
@@ -793,29 +808,35 @@ internal class PostcardExportController(private val activity: MainActivity) {
                     val exportTargets = mutableListOf<File>()
                     val buffer = ByteArray(COPY_BUFFER_SIZE)
                     for ((index, src) in sources.withIndex()) {
-                        val reusedInPlace = src.parentFile == canonicalShareDir && src.isFile && src.canRead()
+                        val reusedInPlace = !privacy && src.parentFile == canonicalShareDir && src.isFile && src.canRead()
                         if (reusedInPlace) {
                             exportTargets.add(src)
                             continue
                         }
-                        val (_, ext) = resolveMimeAndExtension(null, null, src)
-                        val exportName = sanitizeExportFileName("withyou_share_${index + 1}", ext)
+                        val (_, ext) = if (privacy) sniffPhotoExtensionAndMime(src) ?: throw IOException("Unsupported photo") else resolveMimeAndExtension(null, null, src)
+                        val exportName = if (privacy) "private_${UUID.randomUUID()}.$ext" else sanitizeExportFileName("withyou_share_${index + 1}", ext)
                         val copyTarget = File(dir, exportName)
                         createdCopies.add(copyTarget)
-                        BufferedInputStream(FileInputStream(src), COPY_BUFFER_SIZE).use { input ->
-                            copyTarget.outputStream().use { out ->
-                                while (true) {
-                                    val read = input.read(buffer)
-                                    if (read <= 0) break
-                                    out.write(buffer, 0, read)
+                        if (privacy) {
+                            if (ext == "png") PrivatePngCopy.write(src, copyTarget)
+                            else PrivateJpegCopy.write(src, copyTarget)
+                        } else {
+                            BufferedInputStream(FileInputStream(src), COPY_BUFFER_SIZE).use { input ->
+                                copyTarget.outputStream().use { out ->
+                                    while (true) {
+                                        val read = input.read(buffer)
+                                        if (read <= 0) break
+                                        out.write(buffer, 0, read)
+                                    }
+                                    out.flush()
+                                    try { out.fd.sync() } catch (_: Exception) {}
                                 }
-                                out.flush()
-                                try { out.fd.sync() } catch (_: Exception) {}
                             }
                         }
                         exportTargets.add(copyTarget)
                     }
 
+                    if (publicationChannel != null && !confirmAccess(publicationChannel)) throw SecurityException("Share revoked")
                     mainHandler.post {
                         if (disposed || activity.isFinishing || activity.isDestroyed) {
                             createdCopies.forEach { it.delete() }
@@ -836,7 +857,7 @@ internal class PostcardExportController(private val activity: MainActivity) {
                             val intent = Intent(Intent.ACTION_SEND_MULTIPLE).apply {
                                 type = "image/*"
                                 putParcelableArrayListExtra(Intent.EXTRA_STREAM, uris)
-                                if (!shareText.isNullOrBlank()) putExtra(Intent.EXTRA_TEXT, shareText.take(4096))
+                                if (!privacy && !shareText.isNullOrBlank()) putExtra(Intent.EXTRA_TEXT, shareText.take(4096))
                                 if (combinedClip != null) clipData = combinedClip
                                 addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
                             }

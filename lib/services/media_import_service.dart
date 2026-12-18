@@ -672,12 +672,25 @@ class MediaImportService {
     }
   }
 
-  /// 通过临时文件路径调起系统原生分享面板（走 `cacheDir/shared_exports/` FileProvider）。
+  MethodChannel? _shareGuard(bool Function()? canPublish) {
+    if (canPublish == null) return null;
+    final channel = MethodChannel(
+      'couple_photo_prototype/share/${DateTime.now().microsecondsSinceEpoch}_${_nextExport++}',
+    );
+    channel.setMethodCallHandler(
+      (call) async => call.method == 'canPublish' && canPublish(),
+    );
+    return channel;
+  }
+
+  /// Shares through a request-scoped FileProvider copy.
   Future<MediaFileActionResult> shareFile(
     String filePath, {
     String? mimeType,
     String? text,
     String? fileName,
+    bool privacy = false,
+    bool Function()? canPublish,
   }) async {
     final trimmedPath = filePath.trim();
     if (trimmedPath.isEmpty) {
@@ -688,11 +701,17 @@ class MediaImportService {
     }
     final cleanMime = mimeType?.trim();
     final cleanName = fileName?.trim();
+    if (privacy && canPublish == null) {
+      return const MediaFileActionResult(ok: false, errorCode: 'permission_denied');
+    }
+    final guard = _shareGuard(canPublish);
     try {
       final raw = await _channel.invokeMethod<Object?>(
         'shareFile',
         <String, dynamic>{
           'filePath': trimmedPath,
+          if (privacy) 'privacy': true,
+          if (guard != null) 'publicationChannel': guard.name,
           if (cleanName != null && cleanName.isNotEmpty) 'fileName': cleanName,
           if (cleanMime != null && cleanMime.isNotEmpty) 'mimeType': cleanMime,
           if (text != null && text.isNotEmpty) 'text': text,
@@ -722,6 +741,8 @@ class MediaImportService {
       return MediaFileActionResult(ok: false, errorCode: code);
     } on TypeError {
       return const MediaFileActionResult(ok: false, errorCode: 'io_error');
+    } finally {
+      guard?.setMethodCallHandler(null);
     }
   }
 
@@ -729,6 +750,8 @@ class MediaImportService {
   Future<MediaFileActionResult> shareFiles(
     List<String> filePaths, {
     String? text,
+    bool privacy = false,
+    bool Function()? canPublish,
   }) async {
     final List<String> cleanPaths = filePaths
         .map((e) => e.trim())
@@ -741,13 +764,19 @@ class MediaImportService {
       );
     }
     if (cleanPaths.length == 1) {
-      return shareFile(cleanPaths.first, text: text);
+      return shareFile(cleanPaths.first, text: text, privacy: privacy, canPublish: canPublish);
     }
+    if (privacy && canPublish == null) {
+      return const MediaFileActionResult(ok: false, errorCode: 'permission_denied');
+    }
+    final guard = _shareGuard(canPublish);
     try {
       final raw = await _channel.invokeMethod<Object?>(
         'shareFiles',
         <String, dynamic>{
           'filePaths': cleanPaths,
+          if (privacy) 'privacy': true,
+          if (guard != null) 'publicationChannel': guard.name,
           if (text != null && text.isNotEmpty) 'text': text,
         },
       );
@@ -775,6 +804,8 @@ class MediaImportService {
       return MediaFileActionResult(ok: false, errorCode: code);
     } on TypeError {
       return const MediaFileActionResult(ok: false, errorCode: 'io_error');
+    } finally {
+      guard?.setMethodCallHandler(null);
     }
   }
 

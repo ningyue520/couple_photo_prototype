@@ -48,6 +48,7 @@ import '../widgets/optical_surface_card.dart';
 import '../widgets/photo_zoom_route.dart';
 import '../widgets/postcard_batch_print_sheet.dart';
 import '../widgets/postcard_export_sheet.dart';
+import '../widgets/private_photo_share_choice.dart';
 import '../widgets/silk_shader_canvas.dart';
 import '../widgets/spring_pressable.dart';
 import '../widgets/surface_texture_layer.dart';
@@ -5021,19 +5022,35 @@ class _AlbumPageState extends State<AlbumPage> {
       return;
     }
 
+    final snapshots = [
+      for (final photo in selected)
+        PhotoShareSnapshot(
+          LibraryPhotoEntry(album: album, photo: photo),
+          widget.libraryStore,
+          widget.coupleSpaceStore,
+        ),
+    ];
+    final privacy = await choosePrivatePhotoShare(context);
+    if (!mounted || privacy == null) return;
+    if (snapshots.any((snapshot) => !snapshot.stillAllowed)) {
+      GlassToast.show(context, '照片状态已变化，请重新选择', theme: theme);
+      return;
+    }
     final res = localPaths.length == 1
         ? await MediaImportService.instance.shareFile(
             localPaths.first,
-            text: album.title,
+            privacy: privacy,
+            canPublish: () => mounted && snapshots.every((s) => s.stillAllowed),
           )
         : await MediaImportService.instance.shareFiles(
             localPaths,
-            text: album.title,
+            privacy: privacy,
+            canPublish: () => mounted && snapshots.every((s) => s.stillAllowed),
           );
     if (!mounted || res.ok) return;
     GlassToast.show(
       context,
-      '拉起系统分享失败，请重试',
+      privacy ? '隐私分享失败，请确认照片仍可访问且为支持的 JPEG 或 PNG' : '拉起系统分享失败，请重试',
       theme: theme,
       icon: Icons.error_outline_rounded,
     );

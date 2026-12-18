@@ -691,6 +691,15 @@ class MainActivity : FlutterFragmentActivity() {
             }
         })
         MethodChannel(messenger, "couple_photo_prototype/media").setMethodCallHandler { call, result ->
+            val shareGuard = if (call.method == "shareFile" || call.method == "shareFiles") {
+                val name = call.argument<String>("publicationChannel")
+                if ((name != null && !name.matches(Regex("couple_photo_prototype/share/[0-9]{1,20}_[0-9]{1,20}"))) ||
+                    (name == null && call.argument<Boolean>("privacy") == true)) {
+                    result.success(mapOf("ok" to false, "errorCode" to "permission_denied"))
+                    return@setMethodCallHandler
+                }
+                name?.let { MethodChannel(messenger, it) }
+            } else null
             when (call.method) {
                 "pickPhotos" -> {
                     val spaceSaver = call.argument<Boolean>("spaceSaver") ?: false
@@ -753,11 +762,15 @@ class MainActivity : FlutterFragmentActivity() {
                     mimeType = call.argument<String>("mimeType"),
                     shareText = call.argument<String>("text"),
                     result = result,
+                    privacy = call.argument<Boolean>("privacy") == true,
+                    publicationChannel = shareGuard,
                 )
                 "shareFiles" -> postcardExport.shareFiles(
                     tempFilePaths = call.argument<List<*>>("filePaths")?.mapNotNull { it as? String },
                     shareText = call.argument<String>("text"),
                     result = result,
+                    privacy = call.argument<Boolean>("privacy") == true,
+                    publicationChannel = shareGuard,
                 )
                 "getOrBuildThumbnail" -> mediaImport.getOrBuildThumbnail(
                     path = call.argument<String>("path"),

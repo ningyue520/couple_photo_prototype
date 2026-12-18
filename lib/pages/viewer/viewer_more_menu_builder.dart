@@ -18,6 +18,7 @@ import '../../widgets/gallery_page_route.dart';
 import '../../widgets/glass_toast.dart';
 import '../../widgets/liquid_pullout_menu.dart';
 import '../../widgets/postcard_export_sheet.dart';
+import '../../widgets/private_photo_share_choice.dart';
 import '../../widgets/widget_studio_sheet.dart';
 import '../love_bucket_list_page.dart';
 import '../photo_compare_page.dart';
@@ -78,16 +79,22 @@ Future<void> showViewerMoreActionsMenu({
       return;
     }
     unawaited(() async {
+      final snapshot = PhotoShareSnapshot(entry, libraryStore, coupleSpaceStore);
+      final privacy = await choosePrivatePhotoShare(context);
+      if (!context.mounted || privacy == null) return;
+      if (!snapshot.stillAllowed) {
+        GlassToast.show(context, '照片状态已变化，请重新选择', theme: theme);
+        return;
+      }
       final res = await MediaImportService.instance.shareFile(
         rawPath,
-        text: entry.photo.caption.trim().isNotEmpty
-            ? entry.photo.caption.trim()
-            : entry.album.title,
+        privacy: privacy,
+        canPublish: () => context.mounted && snapshot.stillAllowed,
       );
       if (!context.mounted || res.ok) return;
       GlassToast.show(
         context,
-        '拉起系统分享失败，可使用「明信片」导出保存或分享',
+        privacy ? '隐私分享失败，请确认照片仍可访问且为支持的 JPEG 或 PNG' : '拉起系统分享失败，可使用「明信片」导出保存或分享',
         theme: theme,
         icon: Icons.error_outline_rounded,
       );

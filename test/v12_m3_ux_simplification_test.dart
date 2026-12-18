@@ -743,6 +743,18 @@ void main() {
 
       await tester.tap(quickShareBtn);
       await _pumpFrames(tester, 260);
+      lib.setHiddenSearchIds(['vm3_1']);
+      await tester.tap(find.text('隐私分享'));
+      await _pumpFrames(tester, 260);
+      expect(viewerMediaCalls.where((c) => c.method == 'shareFile'), isEmpty);
+
+      lib.setHiddenSearchIds([]);
+      await tester.tap(find.byTooltip('更多操作'));
+      await _pumpFrames(tester, 360);
+      await tester.tap(find.byKey(const Key('viewer_quick_share_btn')));
+      await _pumpFrames(tester, 260);
+      await tester.tap(find.text('隐私分享'));
+      await _pumpFrames(tester, 260);
       expect(
         viewerMediaCalls.any(
           (c) =>
@@ -1212,6 +1224,8 @@ void main() {
       // 先测已选 2 帧 -> shareFiles
       await tester.tap(find.byKey(const Key('album_selection_share_btn')));
       await _pumpFrames(tester, 220);
+      await tester.tap(find.text('隐私分享'));
+      await _pumpFrames(tester, 220);
       expect(
         albumShareCalls.any(
           (c) =>
@@ -1261,6 +1275,8 @@ void main() {
       // 选 1 张点分享 -> 走 shareFile 原图分享
       await tester.tap(find.byKey(const Key('album_selection_share_btn')));
       await _pumpFrames(tester, 200);
+      await tester.tap(find.text('隐私分享'));
+      await _pumpFrames(tester, 200);
       expect(
         albumShareCalls.any((c) => c.method == 'shareFile'),
         isTrue,
@@ -1291,6 +1307,8 @@ void main() {
       await _pumpFrames(tester, 200);
       expect(find.text('已选 7 帧'), findsOneWidget);
       await tester.tap(find.byKey(const Key('album_selection_share_btn')));
+      await _pumpFrames(tester, 220);
+      await tester.tap(find.text('隐私分享'));
       await _pumpFrames(tester, 220);
       expect(
         albumShareCalls.any(

@@ -256,11 +256,24 @@ extension _SearchBatch on _MemorySearchSheetBodyState {
             GlassToast.show(context, '包含无法直接分享的照片，请只选择本机原图', theme: theme);
             return;
           }
+          final snapshots = [
+            for (final entry in entries)
+              PhotoShareSnapshot(entry, store, widget.coupleSpaceStore),
+          ];
+          final privacy = await choosePrivatePhotoShare(context);
+          if (!mounted || privacy == null) return;
+          if (snapshots.any((snapshot) => !snapshot.stillAllowed) ||
+              !_selected.containsAll(ids)) {
+            GlassToast.show(context, '照片状态已变化，请重新选择', theme: theme);
+            return;
+          }
           final result = await MediaImportService.instance.shareFiles(
             paths.toList(),
+            privacy: privacy,
+            canPublish: () => mounted && _selected.containsAll(ids) && snapshots.every((s) => s.stillAllowed),
           );
           if (mounted && !result.ok) {
-            GlassToast.show(context, '未能打开系统分享', theme: theme);
+            GlassToast.show(context, privacy ? '隐私分享失败，请确认照片仍可访问且为支持的 JPEG 或 PNG' : '未能打开系统分享', theme: theme);
           }
       }
     } catch (_) {

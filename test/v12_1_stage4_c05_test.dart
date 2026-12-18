@@ -494,6 +494,7 @@ void main() {
           isNotNull,
         );
         await tap(find.text('系统分享'));
+        await tap(find.text('隐私分享'));
         expect(
           sent,
           unorderedEquals([
