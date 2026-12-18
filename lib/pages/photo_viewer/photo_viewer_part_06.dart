@@ -683,8 +683,10 @@ extension _PhotoViewerPart06 on _PhotoViewerPageState {
         onNotification: (notification) {
           if (notification.metrics.axis == Axis.horizontal) {
             if (notification is ScrollStartNotification) {
+              _cancelScheduledPrecache();
               _stopLivePhotoPlayback(clearAutoPlayMark: true);
             } else if (notification is ScrollEndNotification) {
+              _schedulePrecacheNeighbors(_currentIndex, immediate: true);
               _scheduleAutoPlayCurrentLivePhoto();
             }
           }
@@ -728,7 +730,7 @@ extension _PhotoViewerPart06 on _PhotoViewerPageState {
             MediaReferenceGuard.viewed(entries[index].photo.assetPath);
             _syncZoomHandle(index);
             _syncCurrentVoicePlaying();
-            _precacheNeighbors(index);
+            _schedulePrecacheNeighbors(index);
             _scheduleAutoPlayCurrentLivePhoto();
             final coupleStore = widget.coupleSpaceStore;
             if (_coViewingEnabled &&
@@ -913,30 +915,32 @@ extension _PhotoViewerPart06 on _PhotoViewerPageState {
                   },
                 );
               }
-              final baseImage = ValueListenableBuilder<bool>(
-                valueListenable: _isHighZoomNotifier,
-                builder: (context, isHighZoom, _) {
-                  final bool useSharpZoom =
-                      isHighZoom && index == _currentIndex;
-                  final ImageProvider provider = useSharpZoom
-                      ? PhotoImageProviders.fullZoomable(
-                          photo.assetPath,
-                          logicalScreenWidth: screenSize.width,
-                          devicePixelRatio: devicePixelRatio,
-                        )
-                      : PhotoImageProviders.fullScreen(
-                          photo.assetPath,
-                          logicalScreenWidth: screenSize.width,
-                          devicePixelRatio: devicePixelRatio,
-                        );
-                  return buildExtendedImage(
-                    provider,
-                    filterQuality: useSharpZoom
-                        ? FilterQuality.high
-                        : FilterQuality.medium,
-                    syncBlobKey: syncBlobKey,
-                  );
-                },
+              final baseImage = RepaintBoundary(
+                child: ValueListenableBuilder<bool>(
+                  valueListenable: _isHighZoomNotifier,
+                  builder: (context, isHighZoom, _) {
+                    final bool useSharpZoom =
+                        isHighZoom && index == _currentIndex;
+                    final ImageProvider provider = useSharpZoom
+                        ? PhotoImageProviders.fullZoomable(
+                            photo.assetPath,
+                            logicalScreenWidth: screenSize.width,
+                            devicePixelRatio: devicePixelRatio,
+                          )
+                        : PhotoImageProviders.fullScreen(
+                            photo.assetPath,
+                            logicalScreenWidth: screenSize.width,
+                            devicePixelRatio: devicePixelRatio,
+                          );
+                    return buildExtendedImage(
+                      provider,
+                      filterQuality: useSharpZoom
+                          ? FilterQuality.high
+                          : FilterQuality.medium,
+                      syncBlobKey: syncBlobKey,
+                    );
+                  },
+                ),
               );
               if (photo.isLivePhoto && photo.hasLocalMotionVideo) {
                 return Stack(

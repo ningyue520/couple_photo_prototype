@@ -147,6 +147,31 @@ class PhotoViewerPage extends StatefulWidget {
   /// V11.0 初始是否开启「双人同屏一起翻看」浮层（仅在已配对态生效）。
   final bool initialCoViewing;
 
+  /// O-07：按当前 `ImageCache` 占用率与低内存信号动态计算停稳后的邻页预热窗口与并发上限。
+  @visibleForTesting
+  static ({int maxNeighbors, int maxConcurrency}) computeNeighborPrecacheBudget({
+    required int currentSizeBytes,
+    required int maximumSizeBytes,
+    required int currentSize,
+    required int maximumSize,
+    required bool lowMemoryPressure,
+  }) {
+    if (lowMemoryPressure || maximumSizeBytes <= 24 * 1024 * 1024) {
+      return (maxNeighbors: 0, maxConcurrency: 0);
+    }
+    final double byteRatio =
+        currentSizeBytes / math.max(1, maximumSizeBytes);
+    final double countRatio = currentSize / math.max(1, maximumSize);
+    final double pressure = math.max(byteRatio, countRatio);
+    if (pressure >= 0.85) {
+      return (maxNeighbors: 0, maxConcurrency: 0);
+    }
+    if (pressure >= 0.65) {
+      return (maxNeighbors: 1, maxConcurrency: 1);
+    }
+    return (maxNeighbors: 2, maxConcurrency: 2);
+  }
+
   @override
   State<PhotoViewerPage> createState() => _PhotoViewerPageState();
 }
@@ -158,6 +183,8 @@ class _PhotoViewerPageState extends State<PhotoViewerPage>
   static final ValueNotifier<bool> _neverHideFallback = ValueNotifier<bool>(false);
   static SystemUiMode? _lastAppliedSystemUiMode;
   late final ExtendedPageController _pageController;
+  static const int _maxResolvedAspectsCache = 96;
+  static const Duration _precacheSettleDelay = Duration(milliseconds: 160);
   final Map<String, GlobalKey<ExtendedImageGestureState>> _gestureKeys =
       <String, GlobalKey<ExtendedImageGestureState>>{};
   final Map<String, double> _resolvedAspects = <String, double>{};
@@ -310,6 +337,8 @@ class _PhotoViewerPageState extends State<PhotoViewerPage>
   int _lastPageDirection = 1;
   int _precacheEpoch = 0;
   int _activePrecacheCount = 0;
+  Timer? _precacheSettleTimer;
+  bool _isLowMemoryPressure = false;
   bool _showOverlay = true;
   bool _isPureModeImmersive = false;
   bool _isPopping = false;
@@ -569,6 +598,25 @@ class _PhotoViewerPageState extends State<PhotoViewerPage>
   }
 
   @override
+  void didHaveMemoryPressure() {
+    _isLowMemoryPressure = true;
+    _precacheSettleTimer?.cancel();
+    _precacheSettleTimer = null;
+    _precacheEpoch++;
+    _precacheQueue.clear();
+    _cancelPendingPrecacheStreams();
+    final activeId = _currentPhotoOrNull()?.id;
+    if (_resolvedAspects.length > 8) {
+      final activeRatio = activeId != null ? _resolvedAspects[activeId] : null;
+      _resolvedAspects.clear();
+      if (activeId != null && activeRatio != null) {
+        _resolvedAspects[activeId] = activeRatio;
+      }
+    }
+    super.didHaveMemoryPressure();
+  }
+
+  @override
   void dispose() {
     _clearPendingFlip();
     _releaseMedia?.call();
@@ -653,10 +701,15 @@ class _PhotoViewerPageState extends State<PhotoViewerPage>
     );
     _trackedRouteAnimation?.removeStatusListener(_onRouteAnimationStatus);
     _trackedRouteAnimation = null;
+    _precacheSettleTimer?.cancel();
+    _precacheSettleTimer = null;
     _precacheEpoch++;
     _precacheQueue.clear();
+    _activePrecacheCount = 0;
     _cancelPendingAspectStreams();
     _cancelPendingPrecacheStreams();
+    _resolvedAspects.clear();
+    _gestureKeys.clear();
     if (_hdrAcquired) {
       _hdrAcquired = false;
       unawaited(ViewerDisplayController.releaseHdrColorMode());
