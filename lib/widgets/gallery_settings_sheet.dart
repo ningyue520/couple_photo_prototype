@@ -438,8 +438,11 @@ class _GallerySettingsSheetContentState
           ? ' · 含暗室 ${res.vaultItemCount} 项'
           : '';
       final encryptSuffix = res.isEncrypted ? ' · 已口令加密' : '';
+      final integritySuffix = res.integrityVerified
+          ? ' · 完整性校验通过'
+          : ' · 保存位置不支持完整性校验';
       _showToast(
-        '已导出 ${res.albumCount} 本相册 · ${res.photoCount} 张照片（含 ${res.motionPhotoCount} 张动态）$audioSuffix$vaultSuffix$encryptSuffix',
+        '已导出 ${res.albumCount} 本相册 · ${res.photoCount} 张照片（含 ${res.motionPhotoCount} 张动态）$audioSuffix$vaultSuffix$encryptSuffix$integritySuffix',
         icon: Icons.check_circle_outline_rounded,
       );
       return;

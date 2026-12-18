@@ -3358,6 +3358,90 @@ internal object BackupArchiveEngine {
         )
     }
 
+    fun verifyExportedCopy(stagedFile: File, savedInput: InputStream, passphrase: String?) {
+        FileInputStream(stagedFile).use { stagedInput ->
+            val archiveInput = if (passphrase.isNullOrEmpty()) stagedInput else {
+                Wye1CryptoStream.openDecryptingInputStream(stagedInput, passphrase, Long.MAX_VALUE).second
+            }
+            verifyStagedArchive(archiveInput)
+        }
+
+        BufferedInputStream(FileInputStream(stagedFile), IO_BUFFER_SIZE).use { original ->
+            val expected = ByteArray(IO_BUFFER_SIZE)
+            val actual = ByteArray(IO_BUFFER_SIZE)
+            while (true) {
+                val count = original.read(expected)
+                if (count < 0) break
+                var offset = 0
+                while (offset < count) {
+                    val read = savedInput.read(actual, offset, count - offset)
+                    if (read <= 0) throw BackupException("checksum_mismatch", "Saved backup is incomplete")
+                    offset += read
+                }
+                for (i in 0 until count) {
+                    if (expected[i] != actual[i])
+                        throw BackupException("checksum_mismatch", "Saved backup bytes do not match")
+                }
+            }
+            if (savedInput.read() != -1)
+                throw BackupException("checksum_mismatch", "Saved backup has unexpected trailing bytes")
+        }
+    }
+
+    private fun verifyStagedArchive(archiveInput: InputStream) {
+        val received = linkedMapOf<String, Pair<Long, String>>()
+        var manifest: JSONObject? = null
+        val buffer = ByteArray(IO_BUFFER_SIZE)
+        ZipInputStream(archiveInput).use { zip ->
+            while (true) {
+                val entry = zip.nextEntry ?: break
+                val name = entry.name
+                if (manifest != null || received.size >= MAX_ARCHIVE_ENTRIES ||
+                    entry.isDirectory || !isSafeArchiveEntryPath(name) || name in received
+                ) throw BackupException("corrupt_archive", "Unexpected export entry")
+                if (name == ENTRY_MANIFEST) {
+                    val contents = ByteArrayOutputStream()
+                    while (true) {
+                        val count = zip.read(buffer)
+                        if (count < 0) break
+                        if (contents.size().toLong() + count > 64L * 1024L * 1024L)
+                            throw BackupException("corrupt_archive", "Export manifest exceeds limit")
+                        contents.write(buffer, 0, count)
+                    }
+                    manifest = try {
+                        JSONObject(contents.toString(StandardCharsets.UTF_8.name()))
+                    } catch (_: Exception) {
+                        throw BackupException("invalid_manifest", "Malformed export manifest")
+                    }
+                } else {
+                    val digest = MessageDigest.getInstance("SHA-256")
+                    var size = 0L
+                    while (true) {
+                        val count = zip.read(buffer)
+                        if (count < 0) break
+                        if (size > Long.MAX_VALUE - count)
+                            throw BackupException("corrupt_archive", "Export entry exceeds limit")
+                        digest.update(buffer, 0, count)
+                        size += count
+                    }
+                    received[name] = size to toHex(digest.digest())
+                }
+                zip.closeEntry()
+            }
+            // Consume the final authenticated WYE1 chunk even after the ZIP reader finishes.
+            while (archiveInput.read(buffer) != -1) { }
+        }
+        val index = manifest ?: throw BackupException("invalid_manifest", "Missing export manifest")
+        val version = index.optInt("schemaVersion", -1)
+        if (version != SCHEMA_VERSION || (ENTRY_LIBRARY !in received && ENTRY_MEMORIES !in received))
+            throw BackupException("invalid_manifest", "Unsupported or incomplete export")
+        val expected = parseExpectedFiles(index, version)
+        if (expected.keys != received.keys || expected.any { (name, record) ->
+                received[name] != (record.size to record.sha256)
+            }
+        ) throw BackupException("checksum_mismatch", "Saved backup integrity check failed")
+    }
+
     private fun extractStreamingBackup(
         archiveInput: InputStream,
         sandboxDir: File,

@@ -1000,7 +1000,7 @@ void main() {
 
         expect(cancelCalled, isTrue);
         expect(find.byKey(const Key('backup_progress_banner')), findsNothing);
-        expect(find.text('已导出 3 本相册 · 12 张照片（含 4 张动态）'), findsOneWidget);
+        expect(find.text('已导出 3 本相册 · 12 张照片（含 4 张动态） · 保存位置不支持完整性校验'), findsOneWidget);
 
         await tester.pumpWidget(const SizedBox());
         await tester.pump();

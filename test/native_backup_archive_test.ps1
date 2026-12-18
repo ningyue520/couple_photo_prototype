@@ -1096,6 +1096,43 @@ object BackupArchiveTest {
             }.toList()
         }
         writeCustomZip(rewrittenArchive, alteredEntries)
+        BackupArchiveEngine.verifyExportedCopy(archiveFile, archiveFile.inputStream(), null)
+        assertTrue("V12.3 verifies each plain export entry and the saved bytes", true)
+        val encryptedExport = File(rootDir, "v123_encrypted.withyou").apply { writeBytes(sealedBytes) }
+        BackupArchiveEngine.verifyExportedCopy(encryptedExport, encryptedExport.inputStream(), migrationPassphrase)
+        assertTrue("V12.3 verifies the encrypted export and final authentication chunk", true)
+        val corrupted = runCatching {
+            BackupArchiveEngine.verifyExportedCopy(rewrittenArchive, rewrittenArchive.inputStream(), null)
+        }.exceptionOrNull()
+        assertTrue("V12.3 rejects an entry with a wrong manifest digest",
+            (corrupted as? BackupArchiveEngine.BackupException)?.errorCode == "checksum_mismatch")
+        val differentCopy = sealedBytes.copyOf().apply { this[lastIndex] = (last().toInt() xor 1).toByte() }
+        assertTrue("V12.3 rejects a damaged encrypted destination",
+            runCatching { BackupArchiveEngine.verifyExportedCopy(encryptedExport, differentCopy.inputStream(), migrationPassphrase) }.isFailure)
+        assertTrue("V12.3 rejects an incomplete encrypted destination",
+            runCatching { BackupArchiveEngine.verifyExportedCopy(encryptedExport, sealedBytes.copyOf(sealedBytes.size - 1).inputStream(), migrationPassphrase) }.isFailure)
+        assertTrue("V12.3 rejects an incorrect export passphrase",
+            runCatching { BackupArchiveEngine.verifyExportedCopy(encryptedExport, encryptedExport.inputStream(), "incorrect") }.isFailure)
+        val appendedCopy = archiveFile.readBytes() + byteArrayOf(42)
+        assertTrue("V12.3 rejects saved bytes differing after the ZIP end",
+            runCatching { BackupArchiveEngine.verifyExportedCopy(archiveFile, appendedCopy.inputStream(), null) }.isFailure)
+        var observedBytes = 0
+        val longDestination = object : java.io.InputStream() {
+            private val data = archiveFile.readBytes()
+            override fun read(): Int {
+                val value = if (observedBytes < data.size) data[observedBytes].toInt() and 0xff else 42
+                observedBytes++
+                return value
+            }
+        }
+        assertTrue("V12.3 bounds untrusted provider reads at staged size plus one",
+            runCatching { BackupArchiveEngine.verifyExportedCopy(archiveFile, longDestination, null) }.isFailure &&
+                observedBytes == archiveFile.length().toInt() + 1)
+        val brokenReader = object : java.io.InputStream() {
+            override fun read(): Int = throw java.io.IOException("injected read failure")
+        }
+        assertTrue("V12.3 rejects a reader that fails during verification",
+            runCatching { BackupArchiveEngine.verifyExportedCopy(archiveFile, brokenReader, null) }.isFailure)
         val sealedBadHash = java.io.ByteArrayOutputStream()
         Wye1CryptoStream.encryptStream(rewrittenArchive.inputStream(), sealedBadHash, migrationPassphrase)
         val badHash = runCatching { restoreFromNetworkStream(sealedBadHash.toByteArray()) }.exceptionOrNull()

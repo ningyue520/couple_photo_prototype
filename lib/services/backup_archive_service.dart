@@ -101,6 +101,7 @@ class BackupExportResult {
     this.voiceNoteCount = 0,
     this.voiceNoteBytes = 0,
     this.isEncrypted = false,
+    this.integrityVerified = false,
     this.hasVault = false,
     this.vaultItemCount = 0,
     this.trashCount = 0,
@@ -116,6 +117,7 @@ class BackupExportResult {
   final int voiceNoteCount;
   final int voiceNoteBytes;
   final bool isEncrypted;
+  final bool integrityVerified;
   final bool hasVault;
   final int vaultItemCount;
   final int trashCount;
@@ -147,6 +149,7 @@ class BackupExportResult {
       voiceNoteCount: _nonNegativeInt(raw['voiceNoteCount']) ?? 0,
       voiceNoteBytes: _nonNegativeInt(raw['voiceNoteBytes']) ?? 0,
       isEncrypted: raw['isEncrypted'] == true || raw['encrypted'] == true,
+      integrityVerified: raw['integrityVerified'] == true,
       hasVault: raw['hasVault'] == true || vaultCount > 0,
       vaultItemCount: vaultCount,
       trashCount: _nonNegativeInt(raw['trashCount']) ?? 0,

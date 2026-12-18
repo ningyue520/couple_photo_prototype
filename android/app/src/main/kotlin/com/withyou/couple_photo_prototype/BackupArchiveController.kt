@@ -1727,12 +1727,23 @@ internal class BackupArchiveController(
                 }
             }
 
+            // Preserve a completed destination even if a provider fails during verification.
             exportCompleted = true
+            // Some SAF providers allow creation but refuse subsequent reads.
+            val savedInput = try { activity.contentResolver.openInputStream(uri) } catch (_: Exception) { null }
+            val integrityVerified = if (savedInput == null) {
+                false
+            } else {
+                savedInput.use { BackupArchiveEngine.verifyExportedCopy(tempExportFile, it, passphrase) }
+                true
+            }
+
             ErrorClassifier.DiagnosticRing.record("backup", "export", "ok", summary.photoCount + summary.customAudioCount)
             postResult(
                 result,
                 mapOf(
                     "status" to "success",
+                    "integrityVerified" to integrityVerified,
                     "albumCount" to summary.albumCount,
                     "photoCount" to summary.photoCount,
                     "motionPhotoCount" to summary.motionPhotoCount,
