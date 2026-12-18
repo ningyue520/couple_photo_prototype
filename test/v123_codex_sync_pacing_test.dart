@@ -96,6 +96,25 @@ void main() {
       await tester.pump(const Duration(milliseconds: 100));
       expect((await future).ok, isTrue);
       expect(parts, [0, 1, 2, 3, 4]);
+
+      final small = Uint8List(128);
+      final endScroll = ScrollAwareIoScheduler.instance.beginBusyInteraction();
+      var complete = false;
+      final single = lan
+          .uploadBlob(
+            blobHash: SyncCryptoHelper.sha256BytesHex(small),
+            tier: SyncBlobTier.thumbnail,
+            encryptedBytes: small,
+          )
+          .then((result) {
+            complete = true;
+            return result;
+          });
+      await tester.pump();
+      expect(complete, isFalse);
+      await tester.pump(const Duration(milliseconds: 100));
+      expect((await single).ok, isTrue);
+      endScroll();
     },
   );
 }

@@ -3639,6 +3639,11 @@ class LanRealtimeTransport
         encryptedBytes.length,
         0,
       );
+      if (sent > 0 &&
+          blobChunkPacingDelay > Duration.zero &&
+          ScrollAwareIoScheduler.instance.isBusy) {
+        await Future<void>.delayed(blobChunkPacingDelay);
+      }
       return SyncBlobTransferResult(
         ok: true,
         blobHash: normalizedHash,
