@@ -30,6 +30,7 @@ import '../utils/album_day_chapters.dart';
 import '../utils/couple_label_parser.dart';
 import '../utils/image_providers.dart';
 import '../utils/scoped_photo_visibility_notifier.dart';
+import '../utils/timeline_virtual_index.dart';
 import '../widgets/album_action_sheets.dart';
 import '../widgets/album_chapter_toc_sheet.dart';
 import '../widgets/album_cover_crop_sheet.dart';
@@ -51,6 +52,8 @@ import '../widgets/postcard_export_sheet.dart';
 import '../widgets/silk_shader_canvas.dart';
 import '../widgets/spring_pressable.dart';
 import '../widgets/surface_texture_layer.dart';
+import '../widgets/timeline_fast_scrubber.dart';
+import '../widgets/timeline_year_month_views.dart';
 import '../widgets/wax_envelope_export_sheet.dart';
 import 'album/desk_album_layout.dart';
 import 'album/tablet_album_split_view.dart';
@@ -897,13 +900,115 @@ class _AlbumPageState extends State<AlbumPage> {
   }
 
   Rect? _resolveSourceRect(String photoId) {
+    if (!mounted) return null;
+    final bool stillPresent = _cachedDisplayPhotos.any((p) => p.id == photoId);
+    if (!stillPresent) return null;
     final key = _itemKeys[photoId];
     final ctx = key?.currentContext;
-    if (ctx == null) return null;
+    if (ctx == null || !ctx.mounted) return null;
     final renderObj = ctx.findRenderObject();
-    if (renderObj is! RenderBox || !renderObj.hasSize) return null;
+    if (renderObj is! RenderBox || !renderObj.hasSize || !renderObj.attached) {
+      return null;
+    }
+    final size = renderObj.size;
+    if (size.isEmpty) return null;
     final topLeft = renderObj.localToGlobal(Offset.zero);
-    return topLeft & renderObj.size;
+    final rect = topLeft & size;
+    final viewport = Offset.zero & MediaQuery.sizeOf(context);
+    if (!rect.overlaps(viewport)) return null;
+    return rect;
+  }
+
+  TimelineSectionOffsetIndex _buildAlbumGridSectionIndex({
+    required AlbumModel album,
+    required List<PhotoItem> displayPhotos,
+    required List<AlbumDayChapter> dayChapters,
+    required double stageWidth,
+    required int columns,
+    required double horizontalPadding,
+    required double textScale,
+  }) {
+    const double spacing = 8.0;
+    const double aspect = 0.92;
+    final double gridW = math.max(
+      48.0,
+      stageWidth - horizontalPadding * 2 - spacing * (columns - 1),
+    );
+    final double itemW = gridW / math.max(1, columns);
+    final double itemH = itemW / aspect;
+    final bool useChapters =
+        album.chapterByDayEnabled && dayChapters.isNotEmpty && !_isReordering;
+    final double headerH = useChapters
+        ? (44.0 + (textScale.clamp(1.0, 1.8) - 1.0) * 14.0)
+        : 0.0;
+
+    final specs = <TimelineSectionSpec>[];
+    if (useChapters) {
+      for (final chapter in dayChapters) {
+        if (chapter.photos.isEmpty) continue;
+        final ym = chapter.isUndated
+            ? null
+            : TimelinePeriodAggregator.resolveStrictYearMonth(
+                chapter.photos.first,
+              );
+        specs.add(
+          TimelineSectionSpec(
+            monthKey: ym == null
+                ? TimelineFastScrubber.unknownDateMonthKey
+                : TimelinePeriodAggregator.monthKeyOf(ym.year, ym.month),
+            displayMonthLabel: ym == null
+                ? TimelineFastScrubber.unknownDateDisplayLabel
+                : TimelinePeriodAggregator.displayMonthOf(ym.year, ym.month),
+            itemCount: chapter.photos.length,
+          ),
+        );
+      }
+    } else {
+      String? activeKey;
+      String activeLabel = '';
+      int runCount = 0;
+      for (final photo in displayPhotos) {
+        final ym = TimelinePeriodAggregator.resolveStrictYearMonth(photo);
+        final key = ym == null
+            ? TimelineFastScrubber.unknownDateMonthKey
+            : TimelinePeriodAggregator.monthKeyOf(ym.year, ym.month);
+        final label = ym == null
+            ? TimelineFastScrubber.unknownDateDisplayLabel
+            : TimelinePeriodAggregator.displayMonthOf(ym.year, ym.month);
+        if (activeKey == key) {
+          runCount++;
+        } else {
+          if (activeKey != null && runCount > 0) {
+            specs.add(
+              TimelineSectionSpec(
+                monthKey: activeKey,
+                displayMonthLabel: activeLabel,
+                itemCount: runCount,
+              ),
+            );
+          }
+          activeKey = key;
+          activeLabel = label;
+          runCount = 1;
+        }
+      }
+      if (activeKey != null && runCount > 0) {
+        specs.add(
+          TimelineSectionSpec(
+            monthKey: activeKey,
+            displayMonthLabel: activeLabel,
+            itemCount: runCount,
+          ),
+        );
+      }
+    }
+    return TimelineSectionOffsetIndex(
+      sections: List<TimelineSectionSpec>.unmodifiable(specs),
+      columns: columns,
+      itemHeight: itemH,
+      headerHeight: headerH,
+      spacing: spacing,
+    );
   }
 
   Future<void> _addPhotosToThisAlbum(
@@ -2804,6 +2909,12 @@ class _AlbumPageState extends State<AlbumPage> {
             };
             _chapterKeys.removeWhere((k, _) => !liveChapterKeys.contains(k));
           }
+          if (_itemKeys.isNotEmpty) {
+            final livePhotoIds = <String>{
+              for (final p in _cachedDisplayPhotos) p.id,
+            };
+            _itemKeys.removeWhere((id, _) => !livePhotoIds.contains(id));
+          }
         } else {
           _cachedLibRev = libRev;
           _cachedIntRev = intRev;
@@ -3506,6 +3617,38 @@ class _AlbumPageState extends State<AlbumPage> {
                       fit: StackFit.expand,
                       children: <Widget>[
                         scrollableStage,
+                        if (_layoutMode == AlbumLayoutMode.grid &&
+                            !_isSelecting &&
+                            !_isReordering &&
+                            displayPhotos.length >=
+                                TimelineFastScrubber.minPhotoThreshold)
+                          Builder(
+                            builder: (scrubberCtx) {
+                              final sectionIndex = _buildAlbumGridSectionIndex(
+                                album: album,
+                                displayPhotos: displayPhotos,
+                                dayChapters: dayChapters,
+                                stageWidth: math.max(
+                                  240.0,
+                                  screenSize.width * 0.62,
+                                ),
+                                columns: effectiveGridCols,
+                                horizontalPadding: 14.0,
+                                textScale: MediaQuery.textScalerOf(
+                                  scrubberCtx,
+                                ).scale(1.0),
+                              );
+                              return TimelineFastScrubber(
+                                theme: theme,
+                                scrollController: _scrollController,
+                                stops: sectionIndex.buildScrubberStops(),
+                                sectionIndex: sectionIndex,
+                                totalPhotoCount: displayPhotos.length,
+                                topInset: 16.0,
+                                bottomInset: safeBottom + 24.0,
+                              );
+                            },
+                          ),
                         if (_isSelecting && displayPhotos.isNotEmpty)
                           Positioned(
                             left: 20,
@@ -3529,6 +3672,41 @@ class _AlbumPageState extends State<AlbumPage> {
                   )
                 else
                   scrollableStage,
+
+                if (!isTabletLandscape &&
+                    _layoutMode == AlbumLayoutMode.grid &&
+                    !_isSelecting &&
+                    !_isReordering &&
+                    displayPhotos.length >=
+                        TimelineFastScrubber.minPhotoThreshold)
+                  Builder(
+                    builder: (scrubberCtx) {
+                      final topSafe = MediaQuery.paddingOf(scrubberCtx).top;
+                      final sectionIndex = _buildAlbumGridSectionIndex(
+                        album: album,
+                        displayPhotos: displayPhotos,
+                        dayChapters: dayChapters,
+                        stageWidth: screenSize.width,
+                        columns: effectiveGridCols,
+                        horizontalPadding: isTabletPortrait
+                            ? windowSpec.horizontalPadding
+                            : 14.0,
+                        textScale: MediaQuery.textScalerOf(
+                          scrubberCtx,
+                        ).scale(1.0),
+                      );
+                      return TimelineFastScrubber(
+                        theme: theme,
+                        scrollController: _scrollController,
+                        stops: sectionIndex.buildScrubberStops(),
+                        sectionIndex: sectionIndex,
+                        totalPhotoCount: displayPhotos.length,
+                        leadingOffset: heroHeight + _stickyTwoRowBarHeight,
+                        topInset: topSafe + _stickyTwoRowBarHeight + 10.0,
+                        bottomInset: safeBottom + 24.0,
+                      );
+                    },
+                  ),
 
                 Positioned(
                   top: 0,

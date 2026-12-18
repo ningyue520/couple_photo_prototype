@@ -47,10 +47,13 @@ class TimelineFastScrubber extends StatefulWidget {
     this.enabled = true,
     this.topInset = 10.0,
     this.bottomInset = 108.0,
+    this.leadingOffset = 0.0,
     this.onJumpToStop,
   });
 
   static const int minPhotoThreshold = 24;
+  static const String unknownDateMonthKey = '__unknown_date__';
+  static const String unknownDateDisplayLabel = '未知日期';
   static const Duration autoFadeDelay = Duration(milliseconds: 1400);
 
   final AdaptivePhotoTheme theme;
@@ -61,6 +64,8 @@ class TimelineFastScrubber extends StatefulWidget {
   final bool enabled;
   final double topInset;
   final double bottomInset;
+  /// 列表内容之前的头部像素偏移（如相册封面与吸顶工具条高度），用于对齐视口内实际照片年月。
+  final double leadingOffset;
   final ValueChanged<TimelineScrubberStop>? onJumpToStop;
 
   @override
@@ -160,10 +165,23 @@ class _TimelineFastScrubberState extends State<TimelineFastScrubber> {
     }
     final pos = widget.scrollController.position;
     final maxExtent = pos.maxScrollExtent;
-    final progress = maxExtent <= 0.5
-        ? 0.0
-        : (pos.pixels / maxExtent).clamp(0.0, 1.0);
-    final stop = _stopForScrollPixels(pos.pixels, progress);
+    if (maxExtent <= 0.5) {
+      if (_visible || _dragging) {
+        _hideTimer?.cancel();
+        _hideTimer = null;
+        setState(() {
+          _visible = false;
+          _dragging = false;
+        });
+      }
+      return;
+    }
+    final progress = (pos.pixels / maxExtent).clamp(0.0, 1.0);
+    final stop = _stopForScrollPixels(
+      pos.pixels,
+      progress,
+      maxExtent: maxExtent,
+    );
     final bool needsUpdate =
         !_visible ||
         (progress - _thumbProgress).abs() > 0.008 ||
@@ -177,15 +195,38 @@ class _TimelineFastScrubberState extends State<TimelineFastScrubber> {
     _scheduleAutoHide();
   }
 
-  TimelineScrubberStop _stopForScrollPixels(double pixels, double progress) {
+  TimelineScrubberStop _stopForScrollPixels(
+    double pixels,
+    double progress, {
+    double? maxExtent,
+  }) {
     final stops = widget.stops;
     if (stops.length == 1) return stops.first;
-    if (pixels <= 2.0 && progress <= 0.01) {
+    final double contentPixels = math.max(0.0, pixels - widget.leadingOffset);
+    if (contentPixels <= 2.0 && progress <= 0.01) {
       return stops.first;
+    }
+    if (maxExtent != null && maxExtent > 0.5 && pixels >= maxExtent - 1.0) {
+      return stops.last;
     }
     final index = widget.sectionIndex;
     if (index != null && index.sectionCount > 0) {
-      final secIdx = index.sectionIndexForOffset(pixels + 18.0);
+      double queryOffset = contentPixels + 18.0;
+      if (maxExtent != null && maxExtent > 0.5 && index.totalExtent > 0.5) {
+        final double usableExtent = math.max(
+          1.0,
+          maxExtent - widget.leadingOffset,
+        );
+        // 当实际可滚动距离与预估总高存在头部/视口余量偏差时，按归一化比例映射到真实区间。
+        if (index.totalExtent > usableExtent + 24.0) {
+          final double contentProgress = (contentPixels / usableExtent).clamp(
+            0.0,
+            1.0,
+          );
+          queryOffset = contentProgress * index.totalExtent;
+        }
+      }
+      final secIdx = index.sectionIndexForOffset(queryOffset);
       final monthKey = index.sections[secIdx].monthKey;
       for (final stop in stops) {
         if (stop.monthKey == monthKey) {
@@ -193,13 +234,13 @@ class _TimelineFastScrubberState extends State<TimelineFastScrubber> {
         }
       }
     }
-    // 二分查找最后一个 estimatedOffset <= pixels + 18 的月份节点，O(log M)
+    // 二分查找最后一个 estimatedOffset <= contentPixels + 18 的月份节点，O(log M)
     int lo = 0;
     int hi = stops.length - 1;
     int best = 0;
     while (lo <= hi) {
       final mid = (lo + hi) >> 1;
-      if (stops[mid].estimatedOffset <= pixels + 18.0) {
+      if (stops[mid].estimatedOffset <= contentPixels + 18.0) {
         best = mid;
         lo = mid + 1;
       } else {
@@ -249,12 +290,16 @@ class _TimelineFastScrubberState extends State<TimelineFastScrubber> {
       }
     }
 
-    // 按连续滚动位置反推当前月份气泡；保证 t=0 到顶、t=1 直达 maxScrollExtent 底部不卡阶梯。
+    if (widget.scrollController.hasClients &&
+        widget.scrollController.positions.length == 1 &&
+        maxExtent <= 0.5) {
+      return;
+    }
+
+    // 按连续滚动位置反推当前月份气泡；保证 t=0 到顶、t=1 直达 maxScrollExtent 底部且反向拖动精准对齐。
     final TimelineScrubberStop stop;
-    if (targetPixels != null &&
-        maxExtent > 0.5 &&
-        widget.stops.last.estimatedOffset <= maxExtent + 1.0) {
-      stop = _stopForScrollPixels(targetPixels, t);
+    if (targetPixels != null && maxExtent > 0.5) {
+      stop = _stopForScrollPixels(targetPixels, t, maxExtent: maxExtent);
     } else {
       stop = _stopForTrackProgress(t);
     }
@@ -356,51 +401,9 @@ class _TimelineFastScrubberState extends State<TimelineFastScrubber> {
             child: Stack(
               clipBehavior: Clip.none,
               children: <Widget>[
-                // 拖动时在抓手左侧柔和浮现的自适应宽度等宽年月胶囊（防大字号贴边裁切）
-                if (_dragging && _activeLabel.isNotEmpty)
-                  Positioned(
-                    right: 28,
-                    top: (thumbTop + _handleHeight * 0.5 - estPillHeight * 0.5)
-                        .clamp(
-                          0.0,
-                          math.max(0.0, trackHeight - estPillHeight),
-                        ),
-                    child: IgnorePointer(
-                      child: MediaQuery.withClampedTextScaling(
-                        maxScaleFactor: 1.3,
-                        child: Container(
-                          key: const Key('timeline_fast_scrubber_pill'),
-                          padding: const EdgeInsets.symmetric(
-                            horizontal: 11,
-                            vertical: 6,
-                          ),
-                          decoration: BoxDecoration(
-                            borderRadius: BorderRadius.circular(999),
-                            color: theme.paperFrameBg,
-                            border: Border.all(
-                              color: theme.cardBorderColor,
-                              width: theme.cardBorderWidth,
-                            ),
-                            boxShadow: theme.opticalCardShadows(compact: true),
-                          ),
-                          child: Text(
-                            _activeLabel,
-                            maxLines: 1,
-                            softWrap: false,
-                            style: ThemeTypography.monoMetaStyle(
-                              color: theme.textPrimary,
-                              fontSize: 12.0,
-                              letterSpacing: 0.5,
-                              fontWeight: FontWeight.w600,
-                            ),
-                          ),
-                        ),
-                      ),
-                    ),
-                  ),
-
-                // 右缘极细触控与拖拽轨：隐藏态彻底释放触控，绝不劫持用户右手沿右缘正常滑动照片墙
+                // 右缘极细触控与拖拽轨：固定 Key 置于首位，防止拖动期间条件挂载年月胶囊导致 GestureDetector 重建断触。
                 Positioned(
+                  key: const ValueKey<String>('timeline_fast_scrubber_track'),
                   top: 0,
                   bottom: 0,
                   right: 0,
@@ -495,6 +498,64 @@ class _TimelineFastScrubberState extends State<TimelineFastScrubber> {
                     ),
                   ),
                 ),
+
+                // 拖动时在抓手左侧柔和浮现的自适应宽度等宽年月胶囊（防大字号贴边裁切、不遮挡左侧主操作）
+                if (_dragging && _activeLabel.isNotEmpty)
+                  Positioned(
+                    key: const ValueKey<String>(
+                      'timeline_fast_scrubber_pill_pos',
+                    ),
+                    right: 28,
+                    top: (thumbTop + _handleHeight * 0.5 - estPillHeight * 0.5)
+                        .clamp(
+                          0.0,
+                          math.max(0.0, trackHeight - estPillHeight),
+                        ),
+                    child: IgnorePointer(
+                      child: MediaQuery.withClampedTextScaling(
+                        maxScaleFactor: 1.3,
+                        child: ConstrainedBox(
+                          constraints: BoxConstraints(
+                            maxWidth: math.max(
+                              84.0,
+                              math.min(
+                                180.0,
+                                MediaQuery.sizeOf(context).width - 64.0,
+                              ),
+                            ),
+                          ),
+                          child: Container(
+                            key: const Key('timeline_fast_scrubber_pill'),
+                            padding: const EdgeInsets.symmetric(
+                              horizontal: 11,
+                              vertical: 6,
+                            ),
+                            decoration: BoxDecoration(
+                              borderRadius: BorderRadius.circular(999),
+                              color: theme.paperFrameBg,
+                              border: Border.all(
+                                color: theme.cardBorderColor,
+                                width: theme.cardBorderWidth,
+                              ),
+                              boxShadow: theme.opticalCardShadows(compact: true),
+                            ),
+                            child: Text(
+                              _activeLabel,
+                              maxLines: 1,
+                              softWrap: false,
+                              overflow: TextOverflow.ellipsis,
+                              style: ThemeTypography.monoMetaStyle(
+                                color: theme.textPrimary,
+                                fontSize: 12.0,
+                                letterSpacing: 0.5,
+                                fontWeight: FontWeight.w600,
+                              ),
+                            ),
+                          ),
+                        ),
+                      ),
+                    ),
+                  ),
               ],
             ),
           );

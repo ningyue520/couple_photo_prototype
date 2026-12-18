@@ -845,13 +845,27 @@ class _HomeTimelineViewState extends State<HomeTimelineView> {
   }
 
   Rect? _resolvePhotoRect(String photoId) {
-    final activeKey = _ownedPhotoKeys['${widget.timelineFilter.name}::$photoId'];
+    if (!mounted) return null;
+    final activeEntries = _entriesFor(widget.timelineFilter);
+    final bool stillPresent = activeEntries.any((e) => e.photo.id == photoId);
+    if (!stillPresent) return null;
+    final external = widget.keyForPhotoId;
+    final activeKey = external != null
+        ? external(photoId)
+        : _ownedPhotoKeys['${widget.timelineFilter.name}::$photoId'];
     final ctx = activeKey?.currentContext;
-    if (ctx == null) return null;
+    if (ctx == null || !ctx.mounted) return null;
     final renderObj = ctx.findRenderObject();
-    if (renderObj is! RenderBox || !renderObj.hasSize) return null;
+    if (renderObj is! RenderBox || !renderObj.hasSize || !renderObj.attached) {
+      return null;
+    }
+    final size = renderObj.size;
+    if (size.isEmpty) return null;
     final topLeft = renderObj.localToGlobal(Offset.zero);
-    return topLeft & renderObj.size;
+    final rect = topLeft & size;
+    final viewport = Offset.zero & MediaQuery.sizeOf(context);
+    if (!rect.overlaps(viewport)) return null;
+    return rect;
   }
 
   List<LibraryPhotoEntry> _entriesFor(TimelineFilter filter) {
@@ -986,28 +1000,36 @@ class _HomeTimelineViewState extends State<HomeTimelineView> {
     final double itemH = itemW / aspect;
     final double headerH = 42.0 + (textScale.clamp(1.0, 1.8) - 1.0) * 14.0;
 
-    final specs = List<TimelineSectionSpec>.generate(groups.length, (i) {
-      final group = groups[i];
-      if (group.entries.isEmpty) {
-        return const TimelineSectionSpec(
-          monthKey: '',
-          displayMonthLabel: '',
-          itemCount: 0,
+    final specs = <TimelineSectionSpec>[];
+    for (final group in groups) {
+      if (group.entries.isEmpty) continue;
+      final ym = TimelinePeriodAggregator.resolveStrictYearMonth(
+        group.entries.first.photo,
+      );
+      if (ym == null) {
+        specs.add(
+          TimelineSectionSpec(
+            monthKey: TimelineFastScrubber.unknownDateMonthKey,
+            displayMonthLabel: TimelineFastScrubber.unknownDateDisplayLabel,
+            itemCount: group.entries.length,
+          ),
+        );
+      } else {
+        specs.add(
+          TimelineSectionSpec(
+            monthKey: TimelinePeriodAggregator.monthKeyOf(ym.year, ym.month),
+            displayMonthLabel: TimelinePeriodAggregator.displayMonthOf(
+              ym.year,
+              ym.month,
+            ),
+            itemCount: group.entries.length,
+          ),
         );
       }
-      final ym = TimelinePeriodAggregator.resolveYearMonth(group.entries.first);
-      return TimelineSectionSpec(
-        monthKey: TimelinePeriodAggregator.monthKeyOf(ym.year, ym.month),
-        displayMonthLabel: TimelinePeriodAggregator.displayMonthOf(
-          ym.year,
-          ym.month,
-        ),
-        itemCount: group.entries.length,
-      );
-    }, growable: false);
+    }
 
     return TimelineSectionOffsetIndex(
-      sections: specs.where((s) => s.monthKey.isNotEmpty).toList(growable: false),
+      sections: List<TimelineSectionSpec>.unmodifiable(specs),
       columns: gridColumns,
       itemHeight: itemH,
       headerHeight: headerH,

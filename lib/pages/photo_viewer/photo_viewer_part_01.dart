@@ -777,10 +777,15 @@ extension _PhotoViewerPart01 on _PhotoViewerPageState {
       }
       return;
     }
-    final clamped = _currentIndex.clamp(0, remaining.length - 1);
     final aliveIds = remaining.map((e) => e.photo.id).toSet();
     _gestureKeys.removeWhere((id, _) => !aliveIds.contains(id));
-    final currentPhotoId = remaining[clamped].photo.id;
+    final int stableIdx = _lastActivePhotoId == null
+        ? -1
+        : remaining.indexWhere((e) => e.photo.id == _lastActivePhotoId);
+    final int resolvedIndex = stableIdx >= 0
+        ? stableIdx
+        : _currentIndex.clamp(0, remaining.length - 1);
+    final currentPhotoId = remaining[resolvedIndex].photo.id;
     final bool photoReplaced =
         _lastActivePhotoId != null && _lastActivePhotoId != currentPhotoId;
     if (photoReplaced && !aliveIds.contains(_lastActivePhotoId)) {
@@ -791,18 +796,18 @@ extension _PhotoViewerPart01 on _PhotoViewerPageState {
     if (widget.hiddenSourcePhotoIdNotifier?.value != null) {
       widget.hiddenSourcePhotoIdNotifier!.value = null;
     }
-    if (_currentIndex != clamped) {
+    if (_currentIndex != resolvedIndex) {
       _applyState(() {
-        _currentIndex = clamped;
+        _currentIndex = resolvedIndex;
       });
     } else {
       _applyState(() {});
     }
     if (_pageController.hasClients &&
-        _pageController.page?.round() != clamped) {
-      _pageController.jumpToPage(clamped);
+        _pageController.page?.round() != resolvedIndex) {
+      _pageController.jumpToPage(resolvedIndex);
     }
-    _syncZoomHandle(clamped);
+    _syncZoomHandle(resolvedIndex);
     _syncCurrentVoicePlaying();
     _scheduleAutoPlayCurrentLivePhoto();
   }
