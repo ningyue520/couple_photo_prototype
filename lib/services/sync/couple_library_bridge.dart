@@ -33,6 +33,7 @@ import 'sync_transfer_queue_models.dart';
 
 part 'couple_library_bridge_motion_ext.dart';
 part 'couple_library_bridge_cache.dart';
+part 'photo_delivery.dart';
 part 'library_bridge/couple_library_bridge_part_01.dart';
 part 'library_bridge/couple_library_bridge_part_02.dart';
 part 'library_bridge/couple_library_bridge_part_03.dart';
@@ -253,6 +254,9 @@ class CoupleLibraryBridge {
   final _inFlightPhotoBlobDownloads = <String, Future<void>>{};
   final Set<String> _inFlightShaBackfillKeys = <String>{};
   final Set<String> _pendingConfirmedTrashIds = <String>{};
+  final _savedPhotoEvidence = <String, int>{};
+  final _pendingPhotoEvidence = <String, int>{};
+  bool _refreshingDelivery = false;
   final Set<String> _backfilledSpaceIds = <String>{};
   final Map<String, _PhotoTierUploadState> _photoMediaUploads =
       <String, _PhotoTierUploadState>{};

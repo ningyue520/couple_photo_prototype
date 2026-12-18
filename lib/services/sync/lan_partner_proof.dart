@@ -150,6 +150,7 @@ extension LanPartnerProof on LanRealtimeTransport {
     required String peerId,
     required List<({String key, String blobHash, SyncBlobTier tier})> items,
     String? expectedSession,
+    Map<String, String>? receiptPhotoIds,
     Duration timeout = const Duration(seconds: 4),
   }) async {
     final cleanPeer = peerId.trim();
@@ -180,6 +181,7 @@ extension LanPartnerProof on LanRealtimeTransport {
             'key': item.key,
             'blobHash': item.blobHash,
             'tier': item.tier.storageValue,
+            if (receiptPhotoIds != null) 'photoId': receiptPhotoIds[item.key],
           },
       ];
       final session = await partnerProofSession(cleanPeer);
@@ -207,7 +209,11 @@ extension LanPartnerProof on LanRealtimeTransport {
         );
         if (batchReply == null) return null;
         for (final item in batch) {
-          result[item.key] = batchReply[item.key] == true;
+          // Legacy peers echo the request keys even for files outside the
+          // committed photo index. Only the scoped reply can prove delivery.
+          final key = receiptPhotoIds == null ? item.key : 'saved1:${item.key}';
+          if (!batchReply.containsKey(key)) return null;
+          result[item.key] = batchReply[key] == true;
         }
       } catch (_) {
         return null;
@@ -232,6 +238,8 @@ extension LanPartnerProof on LanRealtimeTransport {
         !_connectedPeerIds.contains(peerId)) {
       return;
     }
+    final receipts =
+        <({String key, String blobHash, SyncBlobTier tier, String photoId})>[];
     final parsed = <({String key, String blobHash, SyncBlobTier tier})>[];
     for (final entry in rawItems) {
       if (parsed.length >= 64) break;
@@ -253,17 +261,37 @@ extension LanPartnerProof on LanRealtimeTransport {
         tier,
       );
       if (!LanAddressGuard.isValidBlobHash(hash)) continue;
+      if (entry.containsKey('photoId')) {
+        final photoId = entry['photoId'];
+        if (photoId is! String ||
+            photoId.isEmpty ||
+            photoId.length > 256 ||
+            LanAddressGuard.containsVaultOrTraversal(photoId) ||
+            !LanAddressGuard.isValidBlobHash(key)) {
+          return;
+        }
+        receipts.add((key: key, blobHash: hash, tier: tier, photoId: photoId));
+      }
       parsed.add((key: key, blobHash: hash, tier: tier));
     }
     try {
-      final checked = await checker(parsed);
+      final saved = onCheckSavedPhotos;
+      if (receipts.isNotEmpty &&
+          (saved == null || receipts.length != rawItems.length)) {
+        return;
+      }
+      final checked = receipts.isEmpty
+          ? await checker(parsed)
+          : await saved!(peerId, receipts);
       if (_disposed ||
           _config?.spaceId != spaceId ||
           !_connectedPeerIds.contains(peerId)) {
         return;
       }
       final present = <String, bool>{
-        for (final item in parsed) item.key: checked[item.key] == true,
+        for (final item in parsed)
+          (receipts.isEmpty ? item.key : 'saved1:${item.key}'):
+              checked[item.key] == true,
       };
       await _sendProof(peerId, session, 'blob_has_reply', queryId, {
         'digest': SyncCryptoHelper.sha256Hex(jsonEncode(rawItems)),

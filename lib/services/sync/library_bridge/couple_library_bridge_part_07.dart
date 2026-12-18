@@ -43,6 +43,9 @@ extension CoupleLibraryBridgePart07 on CoupleLibraryBridge {
       _freezeAlbumsWhenLoaded = true;
       _explicitAfterFreeze.clear();
       _photoMediaUploads.clear();
+      _savedPhotoEvidence.clear();
+      _pendingPhotoEvidence.clear();
+      _transferQueueTracker.reset();
       _clearAllPendingEncryptedPhotoBlobs();
       _autoHealRequestedHashes.clear();
     }
@@ -111,6 +114,7 @@ extension CoupleLibraryBridgePart07 on CoupleLibraryBridge {
       lan.onStagedFile = null;
       lan.onResolveLocalEncryptedBlob = null;
       lan.onCheckLocalRecoverableBlobs = null;
+      lan.onCheckSavedPhotos = null;
       lan.onBlobDownloadProgress = null;
       lan.onBlobUploadProgress = null;
     }

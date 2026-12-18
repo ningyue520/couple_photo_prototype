@@ -235,6 +235,9 @@ void main() {
     final material = SyncCryptoHelper.randomHex(64);
     var session = 'session_one';
     var damage = false;
+    var canCommit = false;
+    var cachedMotion = false;
+    var legacy = false;
     var drop = false;
     var invalidations = 0;
     var deny = true;
@@ -258,6 +261,8 @@ void main() {
     Future<Object?> invoke(MethodCall call, bool fromA) async {
       final args = call.arguments as Map? ?? {};
       switch (call.method) {
+        case 'saveCoupleSpaceSnapshot':
+          return {'ok': canCommit};
         case 'getLocalLanAddress':
         case 'startLanDiscoveryAndServer':
           return {
@@ -275,7 +280,11 @@ void main() {
           return session;
         // Emulate only the native cipher boundary. Kotlin tests exercise the actual AES-GCM implementation.
         case 'encryptEnvelope':
-          final bytes = seal(utf8.encode(args['opsJson']), args['envelopeId']);
+          var payload = args['opsJson'] as String;
+          if (legacy && !fromA) {
+            payload = payload.replaceAll('saved1:', '');
+          }
+          final bytes = seal(utf8.encode(payload), args['envelopeId']);
           return {
             'keyVersion': 1,
             'nonceB64': base64Encode(bytes.sublist(0, 12)),
@@ -334,6 +343,7 @@ void main() {
         case 'encryptChunk':
           return {'chunk': seal(args['plainBytes'], args['blobHash'])};
         case 'snapshotPartnerMotion':
+          if (!cachedMotion) return null;
           return {'digest': video, 'length': 96, 'modified': 1234};
         case 'trimPartnerCache':
           trim.complete(args);
@@ -433,6 +443,22 @@ void main() {
     deliver(a, 'phone_b', reply);
     expect(await pending, isNull);
     drop = false;
+    final rejected = await bridge.refreshPhotoDelivery(['p_a']);
+    expect(rejected?['p_a']?.fullySaved, isFalse);
+    canCommit = true;
+    legacy = true;
+    expect(await bridge.refreshPhotoDelivery(['p_a']), isNull);
+    legacy = false;
+    track.writeAsBytesSync([1]);
+    final partial = await bridge.refreshPhotoDelivery(['p_a']);
+    expect(partial?['p_a']?.originalAtMs, isNotNull);
+    expect(partial?['p_a']?.fullySaved, isFalse);
+    track.writeAsBytesSync(videoBytes);
+    cachedMotion = true;
+    final delivered = await bridge.refreshPhotoDelivery(['p_a', 'p_a']);
+    expect(delivered?.length, 1);
+    expect(delivered?['p_a']?.fullySaved, isTrue);
+    expect(bridge.photoDelivery('p_a', peerId: 'rogue'), isNull);
     original.deleteSync();
     expect(await query(), {'orig:$hash': false, 'motion:$hash': true});
     original.writeAsBytesSync([1]);

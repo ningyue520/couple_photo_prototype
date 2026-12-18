@@ -1056,7 +1056,7 @@ extension CoupleSpaceStorePart02 on CoupleSpaceStore {
         );
         _nativeChannelAvailable = true;
         _nativeCryptoChannelAvailable = true;
-        lastSaved = (raw?['ok'] as bool?) ?? true;
+        lastSaved = raw?['ok'] == true;
         if (lastSaved &&
             revocationGenBeforeWrite == _revokedPersistenceGeneration) {
           _revokedPersistenceDirty = false;

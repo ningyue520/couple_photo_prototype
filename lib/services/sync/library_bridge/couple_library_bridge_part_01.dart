@@ -43,6 +43,8 @@ extension CoupleLibraryBridgePart01 on CoupleLibraryBridge {
         'pendingVoiceUploadFileNames': _pendingVoiceUploadFileNames.toList(
           growable: false,
         ),
+      if (_savedPhotoEvidence.isNotEmpty || _pendingPhotoEvidence.isNotEmpty)
+        'savedPhotoEvidence': {..._savedPhotoEvidence, ..._pendingPhotoEvidence},
       if (_photoMediaUploads.isNotEmpty)
         'photoMediaUploads': <String, dynamic>{
           for (final entry in _photoMediaUploads.entries)
@@ -53,6 +55,17 @@ extension CoupleLibraryBridgePart01 on CoupleLibraryBridge {
 
   void _importBridgeState(Map<String, dynamic> data) {
     _restoreCachePolicy(data['localCache']);
+    _savedPhotoEvidence.clear();
+    _pendingPhotoEvidence.clear();
+    final evidence = data['savedPhotoEvidence'];
+    if (evidence is Map) {
+      for (final entry in evidence.entries) {
+        final key = entry.key, at = entry.value;
+        if (key is String && LanAddressGuard.isValidBlobHash(key) && at is int && at > 0) {
+          _savedPhotoEvidence[key] = at;
+        }
+      }
+    }
     _frozenUnboundSpaceId = data['frozenUnboundSpaceId'] as String? ?? '';
     _freezeAlbumsWhenLoaded = data['freezeAlbumsWhenLoaded'] == true;
     _explicitAfterFreeze
@@ -218,6 +231,8 @@ extension CoupleLibraryBridgePart01 on CoupleLibraryBridge {
 
   /// 离线整库备份恢复后清空桥接内存集合，防止旧空间隔离层残留污染恢复后的图库。
   void resetForBackupRestore() {
+    _savedPhotoEvidence.clear();
+    _pendingPhotoEvidence.clear();
     _albumLayers.clear();
     _frozenUnboundSpaceId = '';
     _freezeAlbumsWhenLoaded = false;
@@ -974,6 +989,7 @@ extension CoupleLibraryBridgePart01 on CoupleLibraryBridge {
         (_attachedTransportRef as LanRealtimeTransport).authorizeStagedCommit = null;
         (_attachedTransportRef as LanRealtimeTransport).onStagedFile = null;
         (_attachedTransportRef as LanRealtimeTransport).onCheckLocalRecoverableBlobs = null;
+        (_attachedTransportRef as LanRealtimeTransport).onCheckSavedPhotos = null;
         (_attachedTransportRef as LanRealtimeTransport).onBlobDownloadProgress = null;
         (_attachedTransportRef as LanRealtimeTransport).onBlobUploadProgress =
             null;
@@ -990,6 +1006,7 @@ extension CoupleLibraryBridgePart01 on CoupleLibraryBridge {
         active.onStagedFile = _registerStagedPhoto;
         active.onResolveLocalEncryptedBlob = _resolveLocalEncryptedBlobForPeer;
         active.onCheckLocalRecoverableBlobs = _checkLocalRecoverableBlobsForPeer;
+        active.onCheckSavedPhotos = _checkSavedPhotos;
         active.onBlobDownloadProgress = _handleTransportBlobDownloadProgress;
         active.onBlobUploadProgress = _handleTransportBlobUploadProgress;
         _lanBlobSub = active.inboundBlobs.listen((packet) {
@@ -1127,6 +1144,8 @@ extension CoupleLibraryBridgePart01 on CoupleLibraryBridge {
 
   /// P1-APP-05 / R3: 解绑与切换新空间时统一清空跨空间不可复用的媒体上传队列、旧密文缓存与日记应用集。
   void _clearSpaceScopedVoiceAndDiaryCaches() {
+    _savedPhotoEvidence.clear();
+    _pendingPhotoEvidence.clear();
     _restoreCachePolicy(null);
     _photoMediaUploads.clear();
     _clearAllPendingEncryptedPhotoBlobs();
