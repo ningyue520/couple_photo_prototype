@@ -103,20 +103,20 @@ def main():
             print(report["device"])
         result = run("n33", [FLUTTER, "test", "--no-pub", BENCH, "--plain-name", "10,000",
                              "-r", "expanded"], capture=True)
-        print(result)
+        print(result.encode(sys.stdout.encoding, "replace").decode(sys.stdout.encoding))
         report["n33_median_ms"] = benchmark_ms(result)
         if args.integrated:
             verify = ["pwsh", "-NoProfile", "-File", "scripts/verify_v12_release.ps1",
                       "-BuildNumber", str(args.integrated), "-Version", "12.3.0"]
             run("analysis", [FLUTTER, "analyze", "--no-pub"])
             run("jvm", [str(ROOT / "android/gradlew.bat"), "--offline", ":app:testDebugUnitTest",
-                        ":app:processDebugMainManifest", ":app:processReleaseMainManifest",
-                        "-Pflutter.versionName=12.3.0", f"-Pflutter.versionCode={args.integrated}"],
+                        ":app:processDebugMainManifest", ":app:processReleaseMainManifest"],
                 cwd=ROOT / "android")
             run("manifests", verify + ["-ManifestsOnly"])
             run("flutter", [FLUTTER, "test", "--no-pub", "--concurrency=1"])
             for suite in NATIVE:
                 run(suite, ["pwsh", "-NoProfile", "-File", f"test/native_{suite}_test.ps1"])
+            run("image_privacy", ["pwsh", "-NoProfile", "-File", "test/v123_codex_private_jpeg_test.ps1"])
             run("apk", verify)
         report["status"] = "passed"
         if args.compare and not report["device"]["passed"]:

@@ -8,6 +8,5 @@ Inspect the hot transfer loop and avoid long synchronous runs on the UI isolate 
 
 - The focused pacing test reproduced four consecutive parts during a busy interaction before the change. It now observes a pause after each busy chunk and the original four-part cadence after release.
 - Focused Flutter tests passed: pacing, 24 MiB legacy/resume for original and motion, control-frame encryption and tampering, and date/city legacy payload compatibility (15 tests).
-- Only outgoing chunk pacing changed. Single-frame sends and synchronous whole-payload hashing are not paced, so this is not proof of 1,000-photo foreground performance. No hard frame-rate or throughput claim is made.
+- The busy-state test also checks one delay after successful single-frame uploads. Idle and zero-byte hits skip the extra delay. Whole-payload hashing is still synchronous. No hard frame-rate or throughput claim is made.
 - Legacy simulations are not binaries running 12.1 or 12.2. Physical mixed-version, interruption, foreground smoothness, temperature and throughput checks are pending.
-Also yield once after a successful single-frame upload while busy so sequential thumbnail batches leave time for input. Skip idle and zero-byte hits.

@@ -4,16 +4,16 @@ import '../models/couple_space_model.dart';
 import '../services/album_library_store.dart';
 import '../services/sync/couple_space_store.dart';
 
-/// Returns true for a protected JPEG, false for the original, or null on cancel.
+/// Returns true for a protected static copy, false for the original, or null on cancel.
 Future<bool?> choosePrivatePhotoShare(BuildContext context) {
   return showDialog<bool>(
     context: context,
     builder: (context) => AlertDialog(
       scrollable: true,
+      insetPadding: const EdgeInsets.symmetric(horizontal: 16, vertical: 20),
       title: const Text('分享照片'),
       content: const Text(
-        '隐私分享会移除位置和设备信息，并仅分享静态画面。支持常见的静态 JPEG 和 PNG，不支持嵌入 ICC 色彩配置的图片。'
-        '画面中的地址、人脸等内容不会被遮挡。原图可能包含位置和设备信息。',
+        '原图可能暴露位置和设备信息。隐私分享仅发送移除这些信息的静态副本，画面内容仍可见。',
       ),
       actions: [
         TextButton(

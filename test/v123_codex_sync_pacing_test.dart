@@ -1,5 +1,3 @@
-import 'dart:typed_data';
-
 import 'package:couple_photo_prototype/models/couple_space_model.dart';
 import 'package:couple_photo_prototype/services/sync/couple_sync_protocol.dart';
 import 'package:couple_photo_prototype/services/sync/lan_realtime_transport.dart';

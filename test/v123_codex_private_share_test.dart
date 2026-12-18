@@ -64,7 +64,9 @@ void main() {
     await tester.tap(find.text('Open'));
     await tester.pumpAndSettle();
     expect(tester.takeException(), isNull);
-    expect(find.text('隐私分享'), findsOneWidget);
+    for (final label in ['取消', '分享原图', '隐私分享']) {
+      expect(find.text(label).hitTestable(), findsOneWidget);
+    }
   });
 
   test('queued photo shares recheck access and retire the callback', () async {
