@@ -70,3 +70,7 @@
 - QA 5228. Reject duplicate merges when two bucket list items would target one surviving photo. Check before mutating interactions and verify no removed binding remains at commit. Otherwise a valid one-item migration can leave a second item referencing a deleted photo.
 
 - V12.3: scripts/v123_gates.py defaults to isolated N-33 and anonymous ADB counts. An N-33 pass measures duplicate grouping only. Keep physical performance evidence separate. Run --integrated only on the combined tree with the pre-ABI build number. Fresh linked trees may lack ignored Gradle wrappers. Use Flutter's cached wrapper matching the checked-in properties.
+
+- V12.3 backup verification uses only the trusted staged archive for decompression. Compare SAF destination bytes with a bounded read and retain a finished destination if verification fails. An integrity check does not prove a complete restore.
+- V12.3 external photo sharing checks current visibility twice, including a request-scoped worker callback after the private copy is ready. Preserve both checks when integrating gallery UI. Explicit original sharing is separate. Never fall back to the original after a protected-copy failure.
+- V12.3 synthetic snapshots share schema 3 across 11.8 through 12.2. For detailed storage reads, exists=true without content must block writes and permit retry. Keep missing-file handling distinct.
