@@ -9,6 +9,7 @@ import '../services/haptics_service.dart';
 import '../theme/app_theme.dart';
 import '../theme/app_window_spec.dart';
 import '../theme/theme_typography.dart';
+import '../utils/cross_timezone_formatter.dart';
 import '../utils/image_providers.dart';
 import 'app_responsive_stage.dart';
 import 'optical_surface_card.dart';
@@ -83,13 +84,40 @@ class TimelinePeriodAggregator {
     '回忆',
   };
 
-  /// 解析照片的 `(year, month)`；优先 `dateLabel`，次选时间戳，兜底相册日期。
-  static ({int year, int month}) resolveYearMonth(LibraryPhotoEntry entry) {
-    final fromLabel = _parseYearMonthString(entry.photo.dateLabel);
+  /// 严格解析单张照片的拍摄地 `(year, month)`（O-32：沿用现有日期分组与拍摄地时间规则，未知日期返回 `null` 绝不伪造）。
+  static ({int year, int month})? resolveStrictYearMonth(PhotoItem photo) {
+    final fromLabel = _parseYearMonthString(photo.dateLabel);
     if (fromLabel != null) return fromLabel;
 
+    final ts = photo.takenAtMs ?? photo.capturedAtEpochMs;
+    if (ts != null && ts > 0 && ts <= 8640000000000000) {
+      final offset = CrossTimezoneFormatter.captureOffset(photo);
+      final DateTime dt;
+      if (offset != null && offset >= -720 && offset <= 840) {
+        final shifted = ts + offset * 60000;
+        if (shifted > 0 && shifted <= 8640000000000000) {
+          dt = DateTime.fromMillisecondsSinceEpoch(shifted, isUtc: true);
+        } else {
+          dt = DateTime.fromMillisecondsSinceEpoch(ts);
+        }
+      } else {
+        dt = DateTime.fromMillisecondsSinceEpoch(ts);
+      }
+      if (dt.year >= 1970 && dt.year <= 2100) {
+        return (year: dt.year, month: dt.month);
+      }
+    }
+
+    return null;
+  }
+
+  /// 解析照片的 `(year, month)`；优先严格拍摄地日期，次选时间戳，兜底相册日期。
+  static ({int year, int month}) resolveYearMonth(LibraryPhotoEntry entry) {
+    final strict = resolveStrictYearMonth(entry.photo);
+    if (strict != null) return strict;
+
     final ts = entry.photo.effectiveTakenAtMs;
-    if (ts > 0) {
+    if (ts > 0 && ts <= 8640000000000000) {
       final dt = DateTime.fromMillisecondsSinceEpoch(ts);
       if (dt.year >= 1970 && dt.year <= 2100) {
         return (year: dt.year, month: dt.month);
@@ -111,6 +139,15 @@ class TimelinePeriodAggregator {
     final m = int.tryParse(match.group(2)!);
     if (y == null || m == null || y < 1970 || y > 2100 || m < 1 || m > 12) {
       return null;
+    }
+    final dRaw = match.group(3);
+    if (dRaw != null) {
+      final d = int.tryParse(dRaw);
+      if (d == null || d < 1 || d > 31) return null;
+      final check = DateTime.utc(y, m, d);
+      if (check.year != y || check.month != m || check.day != d) {
+        return null;
+      }
     }
     return (year: y, month: m);
   }

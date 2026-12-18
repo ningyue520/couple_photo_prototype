@@ -224,6 +224,23 @@ extension _HomeCreation on _HomeShellPageState {
     }
   }
 
+  Future<void> _openPostcardEditorForEntry(
+    LibraryPhotoEntry entry,
+    AdaptivePhotoTheme theme,
+  ) async {
+    final hiddenIds = _collectHiddenPhotoIdsForSmartSuggestions();
+    if (hiddenIds.contains(entry.photo.id)) return;
+    _collapseTransientHomeOverlays();
+    await showPostcardExportSheet(
+      context,
+      entry: entry,
+      libraryStore: widget.libraryStore,
+      interactionStore: widget.interactionStore,
+      coupleSpaceStore: _activeCoupleSpaceStore,
+      theme: theme,
+    );
+  }
+
   Future<void> _playCapsuleMemory(MemoriesCapsulePayload capsule) async {
     if (capsule.entries.isEmpty) return;
     _collapseTransientHomeOverlays();

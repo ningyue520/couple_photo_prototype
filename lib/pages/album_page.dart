@@ -30,6 +30,7 @@ import '../utils/album_day_chapters.dart';
 import '../utils/couple_label_parser.dart';
 import '../utils/image_providers.dart';
 import '../utils/scoped_photo_visibility_notifier.dart';
+import '../utils/timeline_virtual_index.dart';
 import '../widgets/album_action_sheets.dart';
 import '../widgets/album_chapter_toc_sheet.dart';
 import '../widgets/album_cover_crop_sheet.dart';
@@ -52,6 +53,8 @@ import '../widgets/private_photo_share_choice.dart';
 import '../widgets/silk_shader_canvas.dart';
 import '../widgets/spring_pressable.dart';
 import '../widgets/surface_texture_layer.dart';
+import '../widgets/timeline_fast_scrubber.dart';
+import '../widgets/timeline_year_month_views.dart';
 import '../widgets/wax_envelope_export_sheet.dart';
 import 'album/desk_album_layout.dart';
 import 'album/tablet_album_split_view.dart';
@@ -128,6 +131,10 @@ class _AlbumPageState extends State<AlbumPage> {
   bool _isProgrammaticChapterJumping = false;
   Timer? _programmaticChapterJumpUnlockTimer;
   int? _pinnedEndChapterIndex;
+  final ValueNotifier<bool> _scrubMicroTierNotifier = ValueNotifier<bool>(false);
+  Timer? _scrubRecoverTimer;
+  double _lastVerticalPixels = 0.0;
+  int _lastScrollUpdateMs = 0;
 
   // 记忆化派生列表缓存：避免每次多选、吸顶切换或无关互动刷新全量重扫分章/精选/动态。
   int _cachedLibRev = -1;
@@ -272,6 +279,9 @@ class _AlbumPageState extends State<AlbumPage> {
       ?widget.coupleSpaceStore,
     ]);
     widget.interactionStore.addListener(_onInteractionStoreChanged);
+    PhotoWarmupService.scrollVelocityTierListenable.addListener(
+      _onScrollVelocityTierChanged,
+    );
     _scrollController.addListener(_onScroll);
     widget.libraryStore.prioritizeAlbumPalette(widget.albumId);
     WidgetsBinding.instance.addPostFrameCallback((_) {
@@ -321,6 +331,13 @@ class _AlbumPageState extends State<AlbumPage> {
   @override
   void dispose() {
     widget.interactionStore.removeListener(_onInteractionStoreChanged);
+    PhotoWarmupService.scrollVelocityTierListenable.removeListener(
+      _onScrollVelocityTierChanged,
+    );
+    PhotoWarmupService.reportScrollVelocity(0.0);
+    _scrubRecoverTimer?.cancel();
+    _scrubRecoverTimer = null;
+    _scrubMicroTierNotifier.dispose();
     _chapterDetectThrottleTimer?.cancel();
     _chapterDetectThrottleTimer = null;
     _programmaticChapterJumpUnlockTimer?.cancel();
@@ -350,6 +367,48 @@ class _AlbumPageState extends State<AlbumPage> {
       });
     }
     _scheduleThrottledChapterDetect();
+  }
+
+  void _onScrollVelocityTierChanged() {
+    if (!mounted) return;
+    final tier = PhotoWarmupService.currentScrollVelocityTier;
+    if (tier == ScrollVelocityTier.fastFling) {
+      _scrubRecoverTimer?.cancel();
+      _scrubRecoverTimer = null;
+      if (!_scrubMicroTierNotifier.value) {
+        _scrubMicroTierNotifier.value = true;
+      }
+    } else if (_scrubMicroTierNotifier.value) {
+      _scrubRecoverTimer?.cancel();
+      _scrubRecoverTimer = Timer(const Duration(milliseconds: 120), () {
+        _scrubRecoverTimer = null;
+        if (mounted &&
+            PhotoWarmupService.currentScrollVelocityTier !=
+                ScrollVelocityTier.fastFling) {
+          _scrubMicroTierNotifier.value = false;
+        }
+      });
+    }
+  }
+
+  bool _handleAlbumVerticalScrollNotification(ScrollNotification notification) {
+    if (notification.metrics.axis != Axis.vertical) return false;
+    if (notification is ScrollEndNotification) {
+      PhotoWarmupService.reportScrollVelocity(0.0);
+      _lastScrollUpdateMs = 0;
+      return false;
+    }
+    if (notification is ScrollUpdateNotification) {
+      final pixels = notification.metrics.pixels;
+      final delta = notification.scrollDelta ?? (pixels - _lastVerticalPixels);
+      _lastVerticalPixels = pixels;
+      final nowMs = DateTime.now().millisecondsSinceEpoch;
+      final dtMs = _lastScrollUpdateMs > 0 ? (nowMs - _lastScrollUpdateMs) : 16;
+      _lastScrollUpdateMs = nowMs;
+      final dtSec = math.max(0.008, dtMs / 1000.0);
+      PhotoWarmupService.reportScrollVelocity(delta / dtSec);
+    }
+    return false;
   }
 
   GlobalKey _keyForChapter(String dateKey) {
@@ -898,13 +957,115 @@ class _AlbumPageState extends State<AlbumPage> {
   }
 
   Rect? _resolveSourceRect(String photoId) {
+    if (!mounted) return null;
+    final bool stillPresent = _cachedDisplayPhotos.any((p) => p.id == photoId);
+    if (!stillPresent) return null;
     final key = _itemKeys[photoId];
     final ctx = key?.currentContext;
-    if (ctx == null) return null;
+    if (ctx == null || !ctx.mounted) return null;
     final renderObj = ctx.findRenderObject();
-    if (renderObj is! RenderBox || !renderObj.hasSize) return null;
+    if (renderObj is! RenderBox || !renderObj.hasSize || !renderObj.attached) {
+      return null;
+    }
+    final size = renderObj.size;
+    if (size.isEmpty) return null;
     final topLeft = renderObj.localToGlobal(Offset.zero);
-    return topLeft & renderObj.size;
+    final rect = topLeft & size;
+    final viewport = Offset.zero & MediaQuery.sizeOf(context);
+    if (!rect.overlaps(viewport)) return null;
+    return rect;
+  }
+
+  TimelineSectionOffsetIndex _buildAlbumGridSectionIndex({
+    required AlbumModel album,
+    required List<PhotoItem> displayPhotos,
+    required List<AlbumDayChapter> dayChapters,
+    required double stageWidth,
+    required int columns,
+    required double horizontalPadding,
+    required double textScale,
+  }) {
+    const double spacing = 8.0;
+    const double aspect = 0.92;
+    final double gridW = math.max(
+      48.0,
+      stageWidth - horizontalPadding * 2 - spacing * (columns - 1),
+    );
+    final double itemW = gridW / math.max(1, columns);
+    final double itemH = itemW / aspect;
+    final bool useChapters =
+        album.chapterByDayEnabled && dayChapters.isNotEmpty && !_isReordering;
+    final double headerH = useChapters
+        ? (44.0 + (textScale.clamp(1.0, 1.8) - 1.0) * 14.0)
+        : 0.0;
+
+    final specs = <TimelineSectionSpec>[];
+    if (useChapters) {
+      for (final chapter in dayChapters) {
+        if (chapter.photos.isEmpty) continue;
+        final ym = chapter.isUndated
+            ? null
+            : TimelinePeriodAggregator.resolveStrictYearMonth(
+                chapter.photos.first,
+              );
+        specs.add(
+          TimelineSectionSpec(
+            monthKey: ym == null
+                ? TimelineFastScrubber.unknownDateMonthKey
+                : TimelinePeriodAggregator.monthKeyOf(ym.year, ym.month),
+            displayMonthLabel: ym == null
+                ? TimelineFastScrubber.unknownDateDisplayLabel
+                : TimelinePeriodAggregator.displayMonthOf(ym.year, ym.month),
+            itemCount: chapter.photos.length,
+          ),
+        );
+      }
+    } else {
+      String? activeKey;
+      String activeLabel = '';
+      int runCount = 0;
+      for (final photo in displayPhotos) {
+        final ym = TimelinePeriodAggregator.resolveStrictYearMonth(photo);
+        final key = ym == null
+            ? TimelineFastScrubber.unknownDateMonthKey
+            : TimelinePeriodAggregator.monthKeyOf(ym.year, ym.month);
+        final label = ym == null
+            ? TimelineFastScrubber.unknownDateDisplayLabel
+            : TimelinePeriodAggregator.displayMonthOf(ym.year, ym.month);
+        if (activeKey == key) {
+          runCount++;
+        } else {
+          if (activeKey != null && runCount > 0) {
+            specs.add(
+              TimelineSectionSpec(
+                monthKey: activeKey,
+                displayMonthLabel: activeLabel,
+                itemCount: runCount,
+              ),
+            );
+          }
+          activeKey = key;
+          activeLabel = label;
+          runCount = 1;
+        }
+      }
+      if (activeKey != null && runCount > 0) {
+        specs.add(
+          TimelineSectionSpec(
+            monthKey: activeKey,
+            displayMonthLabel: activeLabel,
+            itemCount: runCount,
+          ),
+        );
+      }
+    }
+    return TimelineSectionOffsetIndex(
+      sections: List<TimelineSectionSpec>.unmodifiable(specs),
+      columns: columns,
+      itemHeight: itemH,
+      headerHeight: headerH,
+      spacing: spacing,
+    );
   }
 
   Future<void> _addPhotosToThisAlbum(
@@ -2805,6 +2966,12 @@ class _AlbumPageState extends State<AlbumPage> {
             };
             _chapterKeys.removeWhere((k, _) => !liveChapterKeys.contains(k));
           }
+          if (_itemKeys.isNotEmpty) {
+            final livePhotoIds = <String>{
+              for (final p in _cachedDisplayPhotos) p.id,
+            };
+            _itemKeys.removeWhere((id, _) => !livePhotoIds.contains(id));
+          }
         } else {
           _cachedLibRev = libRev;
           _cachedIntRev = intRev;
@@ -3137,14 +3304,16 @@ class _AlbumPageState extends State<AlbumPage> {
                   }
                   return false;
                 },
-                child: NotificationListener<ScrollMetricsNotification>(
-                  onNotification: (notification) {
-                    if (notification.metrics.axis == Axis.vertical) {
-                      _scheduleSyncHeaderPinned();
-                    }
-                    return false;
-                  },
-                  child: CustomScrollView(
+                child: NotificationListener<ScrollNotification>(
+                  onNotification: _handleAlbumVerticalScrollNotification,
+                  child: NotificationListener<ScrollMetricsNotification>(
+                    onNotification: (notification) {
+                      if (notification.metrics.axis == Axis.vertical) {
+                        _scheduleSyncHeaderPinned();
+                      }
+                      return false;
+                    },
+                    child: CustomScrollView(
                   key: PageStorageKey<String>('album_scroll_${album.albumId}'),
                   controller: _scrollController,
                   scrollCacheExtent: windowSpec.scrollCacheExtentSpec,
@@ -3365,6 +3534,7 @@ class _AlbumPageState extends State<AlbumPage> {
                 ),
               ),
               ),
+              ),
             );
           },
         );
@@ -3507,6 +3677,38 @@ class _AlbumPageState extends State<AlbumPage> {
                       fit: StackFit.expand,
                       children: <Widget>[
                         scrollableStage,
+                        if (_layoutMode == AlbumLayoutMode.grid &&
+                            !_isSelecting &&
+                            !_isReordering &&
+                            displayPhotos.length >=
+                                TimelineFastScrubber.minPhotoThreshold)
+                          Builder(
+                            builder: (scrubberCtx) {
+                              final sectionIndex = _buildAlbumGridSectionIndex(
+                                album: album,
+                                displayPhotos: displayPhotos,
+                                dayChapters: dayChapters,
+                                stageWidth: math.max(
+                                  240.0,
+                                  screenSize.width * 0.62,
+                                ),
+                                columns: effectiveGridCols,
+                                horizontalPadding: 14.0,
+                                textScale: MediaQuery.textScalerOf(
+                                  scrubberCtx,
+                                ).scale(1.0),
+                              );
+                              return TimelineFastScrubber(
+                                theme: theme,
+                                scrollController: _scrollController,
+                                stops: sectionIndex.buildScrubberStops(),
+                                sectionIndex: sectionIndex,
+                                totalPhotoCount: displayPhotos.length,
+                                topInset: 16.0,
+                                bottomInset: safeBottom + 24.0,
+                              );
+                            },
+                          ),
                         if (_isSelecting && displayPhotos.isNotEmpty)
                           Positioned(
                             left: 20,
@@ -3530,6 +3732,41 @@ class _AlbumPageState extends State<AlbumPage> {
                   )
                 else
                   scrollableStage,
+
+                if (!isTabletLandscape &&
+                    _layoutMode == AlbumLayoutMode.grid &&
+                    !_isSelecting &&
+                    !_isReordering &&
+                    displayPhotos.length >=
+                        TimelineFastScrubber.minPhotoThreshold)
+                  Builder(
+                    builder: (scrubberCtx) {
+                      final topSafe = MediaQuery.paddingOf(scrubberCtx).top;
+                      final sectionIndex = _buildAlbumGridSectionIndex(
+                        album: album,
+                        displayPhotos: displayPhotos,
+                        dayChapters: dayChapters,
+                        stageWidth: screenSize.width,
+                        columns: effectiveGridCols,
+                        horizontalPadding: isTabletPortrait
+                            ? windowSpec.horizontalPadding
+                            : 14.0,
+                        textScale: MediaQuery.textScalerOf(
+                          scrubberCtx,
+                        ).scale(1.0),
+                      );
+                      return TimelineFastScrubber(
+                        theme: theme,
+                        scrollController: _scrollController,
+                        stops: sectionIndex.buildScrubberStops(),
+                        sectionIndex: sectionIndex,
+                        totalPhotoCount: displayPhotos.length,
+                        leadingOffset: heroHeight + _stickyTwoRowBarHeight,
+                        topInset: topSafe + _stickyTwoRowBarHeight + 10.0,
+                        bottomInset: safeBottom + 24.0,
+                      );
+                    },
+                  ),
 
                 Positioned(
                   top: 0,
@@ -4113,7 +4350,7 @@ class _AlbumPageState extends State<AlbumPage> {
         : (isTabletPortrait ? windowSpec.horizontalPadding : 16.0);
 
     Widget buildGridTile(PhotoItem photo, int globalIndex) {
-      final provider = PhotoImageProviders.sharedGridTile(
+      final standardProvider = PhotoImageProviders.sharedGridTile(
         photo.assetPath,
         logicalScreenWidth: stageWidth,
         devicePixelRatio: dpr,
@@ -4125,50 +4362,65 @@ class _AlbumPageState extends State<AlbumPage> {
 
       Widget buildCard({required bool withSourceKey}) {
         Widget buildTileWidget(int syncBadgeTick) {
-          return GalleryPhotoCard(
-            photo: photo,
-            provider: provider,
-            theme: theme,
-            lightweight: true,
-            imageAlignment: photo.smartAlignment,
-            sourceKey: withSourceKey ? _keyForPhoto(photo.id) : null,
-            hiddenPhotoIdListenable: withSourceKey ? _hiddenSourcePhotoId : null,
-            borderRadius: 11,
-            selectionMode: _isSelecting,
-            isSelected: _selectedPhotoIds.contains(photo.id),
-            badgeText: isCover
-                ? '封面'
-                : (syncBadgeTick > 0 ? '已同步' : null),
-            onTap: withSourceKey
-                ? () {
-                    if (_dragSelectController.shouldSuppressTap) return;
-                    if (_isReordering) return;
-                    if (_isSelecting) {
-                      V3HapticsBridge.trigger('light_tap');
-                      setState(() {
-                        if (!_selectedPhotoIds.remove(photo.id)) {
-                          _selectedPhotoIds.add(photo.id);
+          return ValueListenableBuilder<bool>(
+            valueListenable: _scrubMicroTierNotifier,
+            builder: (context, useScrubMicro, _) {
+              final tileProvider = useScrubMicro
+                  ? PhotoImageProviders.scrubMicroTile(
+                      photo.assetPath,
+                      logicalScreenWidth: stageWidth,
+                      devicePixelRatio: dpr,
+                      isAnimated: photo.isAnimatedImage,
+                      sha256: photo.sha256,
+                    )
+                  : standardProvider;
+              return GalleryPhotoCard(
+                photo: photo,
+                provider: tileProvider,
+                theme: theme,
+                lightweight: true,
+                imageAlignment: photo.smartAlignment,
+                sourceKey: withSourceKey ? _keyForPhoto(photo.id) : null,
+                hiddenPhotoIdListenable:
+                    withSourceKey ? _hiddenSourcePhotoId : null,
+                borderRadius: 11,
+                selectionMode: _isSelecting,
+                isSelected: _selectedPhotoIds.contains(photo.id),
+                badgeText: isCover
+                    ? '封面'
+                    : (syncBadgeTick > 0 ? '已同步' : null),
+                onTap: withSourceKey
+                    ? () {
+                        if (_dragSelectController.shouldSuppressTap) return;
+                        if (_isReordering) return;
+                        if (_isSelecting) {
+                          V3HapticsBridge.trigger('light_tap');
+                          setState(() {
+                            if (!_selectedPhotoIds.remove(photo.id)) {
+                              _selectedPhotoIds.add(photo.id);
+                            }
+                          });
+                        } else {
+                          _openViewer(
+                            album,
+                            photos,
+                            globalIndex,
+                            initialProvider: standardProvider,
+                          );
                         }
-                      });
-                    } else {
-                      _openViewer(
-                        album,
-                        photos,
-                        globalIndex,
-                        initialProvider: provider,
-                      );
-                    }
-                  }
-                : () {},
-            onLongPress: (!withSourceKey || _isReordering)
-                ? null
-                : () {
-                    V3HapticsBridge.trigger('light_tap');
-                    setState(() {
-                      _isSelecting = true;
-                      _selectedPhotoIds.add(photo.id);
-                    });
-                  },
+                      }
+                    : () {},
+                onLongPress: (!withSourceKey || _isReordering)
+                    ? null
+                    : () {
+                        V3HapticsBridge.trigger('light_tap');
+                        setState(() {
+                          _isSelecting = true;
+                          _selectedPhotoIds.add(photo.id);
+                        });
+                      },
+              );
+            },
           );
         }
 
@@ -5523,9 +5775,11 @@ class _AlbumLazyThumbProviderMap extends MapBase<String, ImageProvider> {
     _cache[seedPhotoId] = seedProvider;
   }
 
+  static const int _maxCachedProviders = 96;
   final List<PhotoItem> _photos;
   final ImageProvider Function(PhotoItem photo) _resolveFallback;
-  final Map<String, ImageProvider> _cache = <String, ImageProvider>{};
+  final LinkedHashMap<String, ImageProvider> _cache =
+      LinkedHashMap<String, ImageProvider>();
   Map<String, PhotoItem>? _photoIndex;
 
   Map<String, PhotoItem> _ensurePhotoIndex() {
@@ -5539,6 +5793,12 @@ class _AlbumLazyThumbProviderMap extends MapBase<String, ImageProvider> {
     return map;
   }
 
+  void _trimCacheIfNeeded() {
+    while (_cache.length > _maxCachedProviders) {
+      _cache.remove(_cache.keys.first);
+    }
+  }
+
   @override
   ImageProvider? operator [](Object? key) {
     if (key is! String) return null;
@@ -5548,12 +5808,14 @@ class _AlbumLazyThumbProviderMap extends MapBase<String, ImageProvider> {
     if (photo == null) return null;
     final created = _resolveFallback(photo);
     _cache[key] = created;
+    _trimCacheIfNeeded();
     return created;
   }
 
   @override
   void operator []=(String key, ImageProvider value) {
     _cache[key] = value;
+    _trimCacheIfNeeded();
   }
 
   @override

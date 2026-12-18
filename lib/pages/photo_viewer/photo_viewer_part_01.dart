@@ -192,7 +192,7 @@ extension _PhotoViewerPart01 on _PhotoViewerPageState {
     }
     _deferredPostEntranceStarted = true;
     _syncZoomHandle(_currentIndex, resolveAspect: true);
-    _precacheNeighbors(_currentIndex);
+    _schedulePrecacheNeighbors(_currentIndex, immediate: true);
     _scheduleFlipPeekIfNeeded();
     _scheduleAutoPlayCurrentLivePhoto();
   }
@@ -777,10 +777,15 @@ extension _PhotoViewerPart01 on _PhotoViewerPageState {
       }
       return;
     }
-    final clamped = _currentIndex.clamp(0, remaining.length - 1);
     final aliveIds = remaining.map((e) => e.photo.id).toSet();
     _gestureKeys.removeWhere((id, _) => !aliveIds.contains(id));
-    final currentPhotoId = remaining[clamped].photo.id;
+    final int stableIdx = _lastActivePhotoId == null
+        ? -1
+        : remaining.indexWhere((e) => e.photo.id == _lastActivePhotoId);
+    final int resolvedIndex = stableIdx >= 0
+        ? stableIdx
+        : _currentIndex.clamp(0, remaining.length - 1);
+    final currentPhotoId = remaining[resolvedIndex].photo.id;
     final bool photoReplaced =
         _lastActivePhotoId != null && _lastActivePhotoId != currentPhotoId;
     if (photoReplaced && !aliveIds.contains(_lastActivePhotoId)) {
@@ -791,18 +796,18 @@ extension _PhotoViewerPart01 on _PhotoViewerPageState {
     if (widget.hiddenSourcePhotoIdNotifier?.value != null) {
       widget.hiddenSourcePhotoIdNotifier!.value = null;
     }
-    if (_currentIndex != clamped) {
+    if (_currentIndex != resolvedIndex) {
       _applyState(() {
-        _currentIndex = clamped;
+        _currentIndex = resolvedIndex;
       });
     } else {
       _applyState(() {});
     }
     if (_pageController.hasClients &&
-        _pageController.page?.round() != clamped) {
-      _pageController.jumpToPage(clamped);
+        _pageController.page?.round() != resolvedIndex) {
+      _pageController.jumpToPage(resolvedIndex);
     }
-    _syncZoomHandle(clamped);
+    _syncZoomHandle(resolvedIndex);
     _syncCurrentVoicePlaying();
     _scheduleAutoPlayCurrentLivePhoto();
   }
@@ -849,6 +854,15 @@ extension _PhotoViewerPart01 on _PhotoViewerPageState {
           if (img.width > 0 && img.height > 0 && mounted) {
             final ratio = img.width / img.height;
             _resolvedAspects[photo.id] = ratio;
+            while (_resolvedAspects.length >
+                _PhotoViewerPageState._maxResolvedAspectsCache) {
+              final oldestKey = _resolvedAspects.keys.first;
+              if (oldestKey == photo.id && _resolvedAspects.length > 1) {
+                _resolvedAspects.remove(_resolvedAspects.keys.elementAt(1));
+              } else {
+                _resolvedAspects.remove(oldestKey);
+              }
+            }
             if (widget.zoomHandle?.activePhoto.id == photo.id) {
               widget.zoomHandle!.activeAspectRatio = ratio;
             }
@@ -867,8 +881,59 @@ extension _PhotoViewerPart01 on _PhotoViewerPageState {
     stream.addListener(listener);
   }
 
+  void _cancelScheduledPrecache() {
+    _precacheSettleTimer?.cancel();
+    _precacheSettleTimer = null;
+    _precacheEpoch++;
+    _precacheQueue.clear();
+    _cancelPendingPrecacheStreams();
+  }
+
+  /// O-07：滑动停稳后按内存预算预热左右相邻图片；快速连续翻页期间主动防抖并取消无效预热。
+  void _schedulePrecacheNeighbors(int index, {bool immediate = false}) {
+    if (!mounted || !_mediaLeaseConfirmed) return;
+    _cancelScheduledPrecache();
+    if (immediate &&
+        _isPageSettled() &&
+        _activePointers == 0 &&
+        !_isScrubbingFilmstrip) {
+      _precacheNeighbors(index);
+      return;
+    }
+    final int scheduledEpoch = _precacheEpoch;
+    _precacheSettleTimer = Timer(_PhotoViewerPageState._precacheSettleDelay, () {
+      _precacheSettleTimer = null;
+      if (!mounted ||
+          scheduledEpoch != _precacheEpoch ||
+          _isPopping ||
+          _activePointers != 0 ||
+          _isScrubbingFilmstrip ||
+          !_isPageSettled()) {
+        return;
+      }
+      _precacheNeighbors(_currentIndex);
+    });
+  }
+
   void _precacheNeighbors(int index) {
-    if (!_mediaLeaseConfirmed) return;
+    if (!_mediaLeaseConfirmed || !mounted) return;
+    final ImageCache cache = PaintingBinding.instance.imageCache;
+    if (_isLowMemoryPressure &&
+        cache.maximumSizeBytes > 0 &&
+        cache.currentSizeBytes < cache.maximumSizeBytes * 0.5) {
+      _isLowMemoryPressure = false;
+    }
+    final budget = PhotoViewerPage.computeNeighborPrecacheBudget(
+      currentSizeBytes: cache.currentSizeBytes,
+      maximumSizeBytes: cache.maximumSizeBytes,
+      currentSize: cache.currentSize,
+      maximumSize: cache.maximumSize,
+      lowMemoryPressure: _isLowMemoryPressure,
+    );
+    if (budget.maxNeighbors <= 0 || budget.maxConcurrency <= 0) {
+      return;
+    }
+
     final double logicalWidth = MediaQuery.sizeOf(context).width;
     final double devicePixelRatio = MediaQuery.devicePixelRatioOf(context);
     final entries = _liveEntries;
@@ -878,11 +943,9 @@ extension _PhotoViewerPart01 on _PhotoViewerPageState {
     _precacheQueue.clear();
     _cancelPendingPrecacheStreams();
     final int dir = _lastPageDirection >= 0 ? 1 : -1;
-    final List<int> candidateIndices = <int>[
-      index + dir,
-      index + 2 * dir,
-      index - dir,
-    ];
+    final List<int> candidateIndices = budget.maxNeighbors == 1
+        ? <int>[index + dir]
+        : <int>[index + dir, index - dir];
     final Set<int> queued = <int>{};
     for (final neighborIndex in candidateIndices) {
       if (neighborIndex < 0 ||
@@ -905,13 +968,13 @@ extension _PhotoViewerPart01 on _PhotoViewerPageState {
             );
       _precacheQueue.add((epoch: _precacheEpoch, provider: provider));
     }
-    _pumpPrecacheQueue();
+    _pumpPrecacheQueue(maxConcurrency: budget.maxConcurrency);
   }
 
-  void _pumpPrecacheQueue() {
+  void _pumpPrecacheQueue({int maxConcurrency = 2}) {
     if (!mounted) return;
     final ImageConfiguration config = createLocalImageConfiguration(context);
-    while (_activePrecacheCount < 2 && _precacheQueue.isNotEmpty) {
+    while (_activePrecacheCount < maxConcurrency && _precacheQueue.isNotEmpty) {
       final task = _precacheQueue.removeAt(0);
       if (task.epoch != _precacheEpoch) continue;
       final ImageStream stream = task.provider.resolve(config);
@@ -928,7 +991,7 @@ extension _PhotoViewerPart01 on _PhotoViewerPageState {
           _activePrecacheCount = math.max(0, _activePrecacheCount - 1);
         }
         if (!inSyncAdd && mounted && task.epoch == _precacheEpoch) {
-          _pumpPrecacheQueue();
+          _pumpPrecacheQueue(maxConcurrency: maxConcurrency);
         }
       }
 
@@ -1102,7 +1165,16 @@ extension _PhotoViewerPart01 on _PhotoViewerPageState {
     _motionFadeDisposeTimer?.cancel();
     _motionFadeDisposeTimer = null;
 
+    final int? prevTextureId = _motionState.value.textureId;
+    if (prevTextureId != null) {
+      unawaited(MotionPlayerService.instance.pause(prevTextureId));
+      unawaited(MotionPlayerService.instance.disposeTexture(prevTextureId));
+    }
+
     final int gen = ++_motionSessionGen;
+    if (_autoPlayedLivePhotoId != photo.id) {
+      _liveRetryAttemptedPhotoId = null;
+    }
     _autoPlayedLivePhotoId = photo.id;
 
     // 新播前先收起旧纹理展示，确保零残影且顶部胶囊即时进入播放态
@@ -1134,6 +1206,7 @@ extension _PhotoViewerPart01 on _PhotoViewerPageState {
         _currentPhotoOrNull()?.id != photo.id ||
         !_canPlayLivePhotoNow(photo, ignoreReduceMotion: isManualReplay)) {
       if (session != null) {
+        unawaited(MotionPlayerService.instance.pause(session.textureId));
         unawaited(MotionPlayerService.instance.disposeTexture(session.textureId));
       }
       if (mounted && gen == _motionSessionGen) {
@@ -1165,7 +1238,11 @@ extension _PhotoViewerPart01 on _PhotoViewerPageState {
     );
 
     final started = await MotionPlayerService.instance.play(session.textureId);
-    if (!mounted || gen != _motionSessionGen) {
+    if (!mounted ||
+        gen != _motionSessionGen ||
+        _currentPhotoOrNull()?.id != photo.id ||
+        !_canPlayLivePhotoNow(photo, ignoreReduceMotion: isManualReplay)) {
+      unawaited(MotionPlayerService.instance.pause(session.textureId));
       unawaited(MotionPlayerService.instance.disposeTexture(session.textureId));
       return;
     }

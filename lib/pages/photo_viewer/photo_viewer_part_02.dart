@@ -16,7 +16,18 @@ extension _PhotoViewerPart02 on _PhotoViewerPageState {
       case MotionPlayerEventType.firstFrame:
         _motionFirstFrameFallbackTimer?.cancel();
         _motionFirstFrameFallbackTimer = null;
-        if (!current.isLivePlaying) return;
+        final activePhoto = _currentPhotoOrNull();
+        final bool isManualAudio = !_previewLive && !_loopingLive;
+        if (!current.isLivePlaying ||
+            activePhoto == null ||
+            current.photoId != activePhoto.id ||
+            !_canPlayLivePhotoNow(
+              activePhoto,
+              ignoreReduceMotion: isManualAudio,
+            )) {
+          _stopLivePhotoPlayback(pauseBeforeDispose: true);
+          return;
+        }
         final double? eventAspect =
             (event.width != null &&
                     event.height != null &&
@@ -64,10 +75,15 @@ extension _PhotoViewerPart02 on _PhotoViewerPageState {
 
   void _recoverLivePhoto() {
     final photo = _currentPhotoOrNull();
-    final retry = _loopingLive && photo?.id == _motionState.value.photoId;
-    _stopLivePhotoPlayback();
+    final retry =
+        _loopingLive &&
+        photo != null &&
+        photo.id == _motionState.value.photoId &&
+        _liveRetryAttemptedPhotoId != photo.id;
+    _stopLivePhotoPlayback(pauseBeforeDispose: true);
     // A failed silent loop can retry once, never with unsolicited audio.
-    if (retry && photo != null) {
+    if (retry) {
+      _liveRetryAttemptedPhotoId = photo.id;
       unawaited(_startLivePhotoPlayback(photo, isManualReplay: false));
     }
   }
@@ -173,6 +189,7 @@ extension _PhotoViewerPart02 on _PhotoViewerPageState {
     if (_isFlipped || _isDraggingFlipUp || _isPullingDown || _isPopping) {
       return;
     }
+    _cancelDoubleTapZoomAnimation();
     if (currentPhoto.isMotion) {
       _stopViewerVoiceSession();
       _isLongPressReplayingMotion = true;
@@ -288,12 +305,67 @@ extension _PhotoViewerPart02 on _PhotoViewerPageState {
     );
   }
 
+  void _cancelDoubleTapZoomAnimation() {
+    _doubleTapZoomGen += 1;
+    if (_doubleTapZoomListener != null) {
+      _doubleTapZoomController.removeListener(_doubleTapZoomListener!);
+      _doubleTapZoomListener = null;
+    }
+    if (_doubleTapZoomController.isAnimating) {
+      _doubleTapZoomController.stop();
+    }
+  }
+
+  Rect? _resolveGlobalBoundsForGestureState(
+    ExtendedImageGestureState targetState,
+  ) {
+    final Rect? destRect = targetState.gestureDetails?.destinationRect;
+    final renderObj = targetState.context.findRenderObject();
+    if (renderObj is! RenderBox || !renderObj.hasSize || !renderObj.attached) {
+      return (destRect != null && !destRect.isEmpty) ? destRect : null;
+    }
+    final Offset topLeft = renderObj.localToGlobal(Offset.zero);
+    final Rect widgetGlobalRect = topLeft & renderObj.size;
+    if (destRect == null || destRect.isEmpty) {
+      return widgetGlobalRect;
+    }
+    // ExtendedImage.destinationRect 位于图片组件局部坐标，映射到全局后与组件边界求交。
+    final Rect globalDest = destRect.shift(topLeft);
+    final Rect intersection = globalDest.intersect(widgetGlobalRect);
+    return intersection.isEmpty ? widgetGlobalRect : intersection;
+  }
+
+  Offset _fallbackGlobalCenterForState(ExtendedImageGestureState? state) {
+    if (state != null && state.mounted) {
+      final renderObj = state.context.findRenderObject();
+      if (renderObj is RenderBox && renderObj.hasSize && renderObj.attached) {
+        return renderObj.localToGlobal(renderObj.size.center(Offset.zero));
+      }
+    }
+    final Size screenSize = MediaQuery.sizeOf(context);
+    final double stageW =
+        _frontStageWidth > 0 && _frontStageWidth < screenSize.width
+        ? _frontStageWidth
+        : screenSize.width;
+    return Offset(stageW * 0.5, screenSize.height * 0.5);
+  }
+
   void _handleDoubleTapZoomAt(
     ExtendedImageGestureState? gestureState,
     Offset globalOrigin,
     PhotoItem photo,
   ) {
-    if (_isFlipped || _isPopping || _doubleTapZoomCooldown) return;
+    if (_isFlipped ||
+        _isDraggingFlipUp ||
+        _isDraggingFlipDown ||
+        _isPullingDown ||
+        _isPopping ||
+        _isLongPressReplayingMotion ||
+        _isLongPressPlayingVoice ||
+        _doubleTapZoomCooldown ||
+        photo.id != _currentPhotoOrNull()?.id) {
+      return;
+    }
     _doubleTapZoomCooldown = true;
     _doubleTapZoomCooldownTimer?.cancel();
     _doubleTapZoomCooldownTimer = Timer(const Duration(milliseconds: 80), () {
@@ -301,38 +373,51 @@ extension _PhotoViewerPart02 on _PhotoViewerPageState {
     });
     final ExtendedImageGestureState? targetState =
         gestureState ?? _gestureKeys[photo.id]?.currentState;
-    if (targetState == null) return;
+    if (targetState == null || !targetState.mounted) return;
 
     final double beginScale =
         (targetState.gestureDetails?.totalScale ?? 1.0).clamp(0.85, 3.0);
     final double endScale = beginScale > 1.08 ? 1.0 : 2.5;
-    _stopLivePhotoPlayback();
+    final bool isResetting = endScale <= 1.001;
+    final Offset safeGlobalOrigin = PhotoViewerPage.clampDoubleTapFocalPoint(
+      globalOrigin,
+      _resolveGlobalBoundsForGestureState(targetState),
+    );
+    _stopLivePhotoPlayback(pauseBeforeDispose: true);
     HapticsService.instance.trigger(HapticCue.lightTap);
 
-    if (_doubleTapZoomListener != null) {
-      _doubleTapZoomController.removeListener(_doubleTapZoomListener!);
-      _doubleTapZoomListener = null;
-    }
-    _doubleTapZoomController.stop();
+    _cancelDoubleTapZoomAnimation();
+    final int animGen = _doubleTapZoomGen;
 
     if (AppMotion.reduceMotionOf(context)) {
-      targetState.handleDoubleTap(
-        scale: endScale,
-        doubleTapPosition: globalOrigin,
-      );
+      if (isResetting) {
+        targetState.reset();
+      } else {
+        targetState.handleDoubleTap(
+          scale: endScale,
+          doubleTapPosition: safeGlobalOrigin,
+        );
+      }
       _isZoomedNotifier.value = endScale > 1.04;
       _isHighZoomNotifier.value = endScale > 1.35;
       return;
     }
 
     _doubleTapZoomListener = () {
-      if (!mounted) return;
+      if (!mounted ||
+          animGen != _doubleTapZoomGen ||
+          !targetState.mounted ||
+          _isFlipped ||
+          _isPopping ||
+          _currentPhotoOrNull()?.id != photo.id) {
+        return;
+      }
       final double t = _doubleTapZoomController.value;
       final double nextScale =
           (beginScale + (endScale - beginScale) * t).clamp(0.85, 3.0);
       targetState.handleDoubleTap(
         scale: nextScale,
-        doubleTapPosition: globalOrigin,
+        doubleTapPosition: safeGlobalOrigin,
       );
       final bool zoomed = nextScale > 1.04;
       final bool highZoom = nextScale > 1.35;
@@ -353,11 +438,22 @@ extension _PhotoViewerPart02 on _PhotoViewerPageState {
       0.0,
     );
     _doubleTapZoomController.animateWith(simulation).whenComplete(() {
-      if (!mounted) return;
-      targetState.handleDoubleTap(
-        scale: endScale,
-        doubleTapPosition: globalOrigin,
-      );
+      if (!mounted ||
+          animGen != _doubleTapZoomGen ||
+          !targetState.mounted ||
+          _isFlipped ||
+          _isPopping ||
+          _currentPhotoOrNull()?.id != photo.id) {
+        return;
+      }
+      if (isResetting) {
+        targetState.reset();
+      } else {
+        targetState.handleDoubleTap(
+          scale: endScale,
+          doubleTapPosition: safeGlobalOrigin,
+        );
+      }
       _isZoomedNotifier.value = endScale > 1.04;
       _isHighZoomNotifier.value = endScale > 1.35;
     });
@@ -862,6 +958,7 @@ extension _PhotoViewerPart02 on _PhotoViewerPageState {
       _pinchStartedUnzoomed = false;
       _pinchMinScaleReached = 1.0;
     } else if (_activePointers == 2 && !_isFlipped && !_isPopping) {
+      _cancelDoubleTapZoomAnimation();
       final bool wasPulling =
           _isPullingDown ||
           _isPullResetting ||

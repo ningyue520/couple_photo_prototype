@@ -12,6 +12,7 @@ import '../services/sync/couple_library_bridge.dart';
 import '../services/sync/couple_space_store.dart';
 import '../services/sync/couple_sync_protocol.dart';
 import '../services/sync/lan_realtime_transport.dart';
+import '../services/sync/sync_transfer_queue_models.dart';
 import '../theme/app_motion.dart';
 import '../theme/app_theme.dart';
 import '../theme/app_window_spec.dart';
@@ -23,6 +24,7 @@ import '../widgets/glass_toast.dart';
 import '../widgets/optical_surface_card.dart';
 import '../widgets/spring_pressable.dart';
 import '../widgets/surface_texture_layer.dart';
+import '../widgets/sync_transfer_queue_sheet.dart';
 import 'couple_co_manage_center_page.dart';
 import 'qr_scanner_page.dart';
 
@@ -104,6 +106,7 @@ class _CoupleSyncCenterPageState extends State<CoupleSyncCenterPage> {
   int _lastObservedLanNetworkRevision = 0;
   int _opSeq = 0;
   CoupleSyncTransport? _inFlightCreatedTransport;
+  final SyncReconnectToastGate _reconnectToastGate = SyncReconnectToastGate();
 
   bool get _isChannelBusy => _connecting || _syncingNow;
 
@@ -176,7 +179,44 @@ class _CoupleSyncCenterPageState extends State<CoupleSyncCenterPage> {
     _lastObservedLanNetworkRevision = widget.store.lanNetworkRevision;
     _hydrateLanHints();
     widget.store.addListener(_onStoreChanged);
+    widget.store.transferQueueListenable.addListener(
+      _onTransferQueueOrConnChanged,
+    );
+    widget.store.connectionStateListenable.addListener(
+      _onTransferQueueOrConnChanged,
+    );
+    _syncReconnectGate(allowToast: false);
     unawaited(_refreshLocalLanAddress(fromLifecycleBuild: true));
+  }
+
+  void _onTransferQueueOrConnChanged() {
+    if (!mounted) return;
+    _syncReconnectGate(allowToast: true);
+  }
+
+  void _syncReconnectGate({required bool allowToast}) {
+    final queue = widget.store.transferQueueListenable.value;
+    final conn = widget.store.connectionStateListenable.value;
+    final isConnected = queue.autoConnectedViaLan || conn.liveConnected;
+    final hasActiveWork =
+        queue.isActive || widget.store.syncProgressListenable.value.syncing;
+    final hasPendingOrFailed =
+        queue.isActive ||
+        queue.hasFailures ||
+        widget.store.pendingOfflineOpCount > 0;
+    final shouldToast = _reconnectToastGate.recordState(
+      isConnected: isConnected,
+      hasActiveWork: hasActiveWork,
+      hasPendingOrFailed: hasPendingOrFailed,
+    );
+    if (allowToast && shouldToast && mounted) {
+      GlassToast.show(
+        context,
+        '同一局域网已恢复，正在继续传输',
+        theme: widget.theme,
+        icon: Icons.wifi_tethering_rounded,
+      );
+    }
   }
 
   void _hydrateLanHints() {
@@ -304,7 +344,21 @@ class _CoupleSyncCenterPageState extends State<CoupleSyncCenterPage> {
         oldWidget.localLanPortHint != widget.localLanPortHint;
     if (storeChanged) {
       oldWidget.store.removeListener(_onStoreChanged);
+      oldWidget.store.transferQueueListenable.removeListener(
+        _onTransferQueueOrConnChanged,
+      );
+      oldWidget.store.connectionStateListenable.removeListener(
+        _onTransferQueueOrConnChanged,
+      );
       widget.store.addListener(_onStoreChanged);
+      widget.store.transferQueueListenable.addListener(
+        _onTransferQueueOrConnChanged,
+      );
+      widget.store.connectionStateListenable.addListener(
+        _onTransferQueueOrConnChanged,
+      );
+      _reconnectToastGate.reset();
+      _syncReconnectGate(allowToast: false);
       _wasPaired = widget.store.isPaired;
       _lastObservedSpaceId = widget.store.space.spaceId.trim();
       _lastObservedLanNetworkRevision = widget.store.lanNetworkRevision;
@@ -341,6 +395,12 @@ class _CoupleSyncCenterPageState extends State<CoupleSyncCenterPage> {
       unawaited(pendingTransport.dispose().catchError((Object _) {}));
     }
     widget.store.removeListener(_onStoreChanged);
+    widget.store.transferQueueListenable.removeListener(
+      _onTransferQueueOrConnChanged,
+    );
+    widget.store.connectionStateListenable.removeListener(
+      _onTransferQueueOrConnChanged,
+    );
     super.dispose();
   }
 
@@ -2093,6 +2153,128 @@ class _CoupleSyncCenterPageState extends State<CoupleSyncCenterPage> {
               const SizedBox(height: 12),
               _buildInlineErrorHint(inlineErrorText),
             ],
+            if (isPaired && !isOutboundBlocked)
+              ValueListenableBuilder<SyncTransferQueueSnapshot>(
+                valueListenable: widget.store.transferQueueListenable,
+                builder: (context, queue, _) {
+                  if (!queue.hasItems) return const SizedBox.shrink();
+                  final bool isOffline =
+                      !queue.autoConnectedViaLan && !liveConnected;
+                  final headline =
+                      SyncTransferQueuePresentation.buildProgressHeadline(queue);
+                  final subLine = isOffline &&
+                          (queue.isActive || queue.hasFailures)
+                      ? '等待同一局域网恢复 · 已有进度已保留，保持应用在前台即可续传'
+                      : SyncTransferQueuePresentation.buildSubProgressLine(
+                          snapshot: queue,
+                          speedSamples: const <double>[],
+                          isOffline: isOffline,
+                        );
+                  return Padding(
+                    padding: const EdgeInsets.only(top: 12),
+                    child: Semantics(
+                      button: true,
+                      label: '查看传输队列，$headline',
+                      child: SpringPressable(
+                        key: const Key('sync_center_queue_summary_strip'),
+                        onTap: () => unawaited(
+                          showSyncTransferQueueSheet(
+                            context,
+                            store: widget.store,
+                            theme: widget.theme,
+                          ),
+                        ),
+                        borderRadius: 12,
+                        rippleColor: widget.theme.accent,
+                        child: Container(
+                          padding: const EdgeInsets.symmetric(
+                            horizontal: 12,
+                            vertical: 10,
+                          ),
+                          decoration: BoxDecoration(
+                            color: widget.theme.surfaceSecondary.withValues(
+                              alpha: widget.theme.isLight ? 0.72 : 0.55,
+                            ),
+                            borderRadius: BorderRadius.circular(12),
+                            border: Border.all(
+                              color: queue.hasFailures
+                                  ? widget.theme.dangerColor.withValues(
+                                      alpha: 0.42,
+                                    )
+                                  : widget.theme.cardBorderColor,
+                              width: 0.7,
+                            ),
+                          ),
+                          child: Row(
+                            children: <Widget>[
+                              Icon(
+                                queue.hasFailures
+                                    ? Icons.error_outline_rounded
+                                    : (isOffline
+                                          ? Icons.wifi_off_rounded
+                                          : Icons.swap_vert_rounded),
+                                size: 17,
+                                color: queue.hasFailures
+                                    ? widget.theme.dangerColor
+                                    : widget.theme.accent,
+                              ),
+                              const SizedBox(width: 9),
+                              Expanded(
+                                child: Column(
+                                  crossAxisAlignment: CrossAxisAlignment.start,
+                                  mainAxisSize: MainAxisSize.min,
+                                  children: <Widget>[
+                                    Text(
+                                      headline,
+                                      maxLines: 1,
+                                      overflow: TextOverflow.ellipsis,
+                                      style: ThemeTypography.metaStyle(
+                                        color: widget.theme.textPrimary,
+                                        fontSize: 12.2,
+                                        fontWeight: FontWeight.w600,
+                                      ),
+                                    ),
+                                    if (subLine.isNotEmpty) ...<Widget>[
+                                      const SizedBox(height: 2),
+                                      Text(
+                                        subLine,
+                                        maxLines: 2,
+                                        overflow: TextOverflow.ellipsis,
+                                        style: ThemeTypography.editorialCaptionStyle(
+                                          color: widget.theme.textSecondary,
+                                          fontSize: 11.4,
+                                        ),
+                                      ),
+                                    ],
+                                  ],
+                                ),
+                              ),
+                              const SizedBox(width: 6),
+                              Text(
+                                queue.hasFailures ? '去重试' : '详情',
+                                style: ThemeTypography.metaStyle(
+                                  color: queue.hasFailures
+                                      ? widget.theme.dangerColor
+                                      : widget.theme.accent,
+                                  fontSize: 11.8,
+                                  fontWeight: FontWeight.w600,
+                                ),
+                              ),
+                              Icon(
+                                Icons.chevron_right_rounded,
+                                size: 16,
+                                color: queue.hasFailures
+                                    ? widget.theme.dangerColor
+                                    : widget.theme.accent,
+                              ),
+                            ],
+                          ),
+                        ),
+                      ),
+                    ),
+                  );
+                },
+              ),
             if (isPaired) ...<Widget>[
               if (!isOutboundBlocked && !liveConnected) ...<Widget>[
                 const SizedBox(height: 14),
