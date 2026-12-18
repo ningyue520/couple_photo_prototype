@@ -74,3 +74,6 @@
 - V12.3 backup verification uses only the trusted staged archive for decompression. Compare SAF destination bytes with a bounded read and retain a finished destination if verification fails. An integrity check does not prove a complete restore.
 - V12.3 external photo sharing checks current visibility twice, including a request-scoped worker callback after the private copy is ready. Preserve both checks when integrating gallery UI. Explicit original sharing is separate. Never fall back to the original after a protected-copy failure.
 - V12.3 synthetic snapshots share schema 3 across 11.8 through 12.2. For detailed storage reads, exists=true without content must block writes and permit retry. Keep missing-file handling distinct.
+
+- V12.3 QA 5229 combines the two lanes. Keep the scrubber gesture target keyed and ahead of the conditional bubble. Both viewer double-tap paths supply global coordinates. A motion first-frame event must match both the texture and the active photo.
+- Postcard publication rechecks authorization during native work, including after Android permission waits. A rendered card must not reattach the original caption as separate share text. File upload completion is not a peer receipt.
