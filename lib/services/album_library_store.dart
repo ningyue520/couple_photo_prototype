@@ -1325,6 +1325,10 @@ class AlbumLibraryStore extends ChangeNotifier {
             return null;
           }
           final content = detailed['content'];
+          if (exists == true && content is! String) {
+            _recordPersistenceError(action: 'read', code: 'io_error');
+            throw const StorageReadException(errorCode: 'io_error');
+          }
           return content is String ? content : null;
         }
         if (detailed is String) {

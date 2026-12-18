@@ -399,6 +399,10 @@ class MemoryInteractionStore extends ChangeNotifier {
             return null;
           }
           final content = detailed['content'];
+          if (exists == true && content is! String) {
+            _recordPersistenceError(action: 'read', code: 'io_error');
+            throw const FormatException('Missing interaction snapshot content');
+          }
           return content is String ? content : null;
         }
         if (detailed is String) {

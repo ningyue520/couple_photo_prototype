@@ -1,0 +1,3 @@
+# O-60 and O-25 snapshot recovery
+
+Exercise the persisted schema 3 subset from 11.8 (3cadad9), 12.0 (4879244), 12.1 (42ac74e) and 12.2 (285313b) via the actual Flutter store and simulated native disk. The first two use the same shape. After saving an edit and recreating the store, retain the cover, photo, caption, live companion, dismissal and optional capture metadata. An existing file with missing content is an I/O failure, never an empty library. Block writes and allow retry. Preserve explicit absence handling. Run the focused upgrade and library reliability tests. This is not an APK upgrade or physical device result.
