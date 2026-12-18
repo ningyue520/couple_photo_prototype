@@ -97,7 +97,7 @@ class FavoritePhotoQuery extends ChangeNotifier {
         .map(space.mergeEngine.resolveCanonicalPhotoId)
         .toSet();
     final hidden = <String>{};
-    for (final record in space.mergeEngine.photos.values) {
+    for (final record in space.mergeEngine.mediaRecords) {
       if (record.hiddenByMemberIds.contains(myId) || record.isTrashed) {
         hidden.add(record.photoId);
         hidden.addAll(record.aliasPhotoIds);
@@ -125,7 +125,7 @@ class FavoritePhotoQuery extends ChangeNotifier {
         personal.add(entry);
       }
       if (!space.isPaired) continue;
-      final record = space.mergeEngine.photos[canonical];
+      final record = space.mergeEngine.photoForMedia(canonical);
       if (record == null ||
           record.albumId != entry.album.albumId ||
           record.layer != SpaceIsolationLayer.shared ||

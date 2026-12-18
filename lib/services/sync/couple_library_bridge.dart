@@ -34,6 +34,7 @@ import 'sync_transfer_queue_models.dart';
 part 'couple_library_bridge_motion_ext.dart';
 part 'couple_library_bridge_cache.dart';
 part 'photo_delivery.dart';
+part 'photo_recovery.dart';
 part 'library_bridge/couple_library_bridge_part_01.dart';
 part 'library_bridge/couple_library_bridge_part_02.dart';
 part 'library_bridge/couple_library_bridge_part_03.dart';
@@ -257,6 +258,10 @@ class CoupleLibraryBridge {
   final _savedPhotoEvidence = <String, int>{};
   final _pendingPhotoEvidence = <String, int>{};
   bool _refreshingDelivery = false;
+  final _heldUploads = <String, String>{};
+  final _cancelledUploads = <String>{};
+  final _restartingUploads = <String>{};
+  final _activeUploadScopes = <String, String>{};
   final Set<String> _backfilledSpaceIds = <String>{};
   final Map<String, _PhotoTierUploadState> _photoMediaUploads =
       <String, _PhotoTierUploadState>{};

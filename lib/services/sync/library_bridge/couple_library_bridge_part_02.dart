@@ -726,7 +726,10 @@ extension CoupleLibraryBridgePart02 on CoupleLibraryBridge {
     if (spaceId.isEmpty) return 0;
     var count = 0;
     for (final state in _photoMediaUploads.values) {
-      if (state.spaceId == spaceId && state.isPending) {
+      if (state.spaceId == spaceId && state.isPending &&
+          !_cancelledUploads.contains(CoupleLibraryBridge._photoMediaUploadKey(
+            spaceId, state.photoId, state.tier,
+          ))) {
         count += 1;
       }
     }
@@ -847,6 +850,10 @@ extension CoupleLibraryBridgePart02 on CoupleLibraryBridge {
           tier,
         );
         _removePendingEncryptedPhotoBlob(key);
+        _heldUploads.remove(key);
+        _cancelledUploads.remove(key);
+        _activeUploadScopes.remove(key);
+        _transferQueueTracker.removeItem(key);
         final existing = _photoMediaUploads[key];
         if (existing != null && existing.isPending) {
           _photoMediaUploads.remove(key);
@@ -895,6 +902,10 @@ extension CoupleLibraryBridgePart02 on CoupleLibraryBridge {
       }
     }
     for (final key in keysToRemove) {
+      _heldUploads.remove(key);
+      _cancelledUploads.remove(key);
+      _activeUploadScopes.remove(key);
+      _transferQueueTracker.removeItem(key);
       _photoMediaUploads.remove(key);
       _removePendingEncryptedPhotoBlob(key);
     }
@@ -914,7 +925,7 @@ extension CoupleLibraryBridgePart02 on CoupleLibraryBridge {
     final album = libraryStore.albumById(cleanAlbum);
     if (album == null) return null;
     final canonicalId = _canonicalPhotoIdForMedia(cleanId);
-    final record = coupleSpaceStore.mergeEngine.photos[canonicalId];
+    final record = coupleSpaceStore.mergeEngine.photoForMedia(canonicalId);
     final targetIds = <String>{
       cleanId,
       if (canonicalId.isNotEmpty) canonicalId,

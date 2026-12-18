@@ -18,16 +18,17 @@ extension PhotoDeliveryBridge on CoupleLibraryBridge {
     if (_disposed ||
         !store.isPaired ||
         store.loadFailed ||
+        store.isOutboundSyncBlocked ||
         libraryStore.loadFailed ||
         store.isStorageFrozen ||
         !libraryStore.isLoaded ||
         libraryStore.isStorageFrozen) {
       return null;
     }
-    final r = store.mergeEngine.photos[_canonicalPhotoIdForMedia(id)];
+    final r = store.mergeEngine.photoForMedia(_canonicalPhotoIdForMedia(id));
     if (r == null ||
         !_visibleMotionRecord(r) ||
-        store.mergeEngine.albums[r.albumId]?.isSealedSurprise != false) {
+        store.mergeEngine.albumForMedia(r.albumId)?.isSealedSurprise != false) {
       return null;
     }
     final p = _findActiveLocalPhoto(albumId: r.albumId, photoId: r.photoId);

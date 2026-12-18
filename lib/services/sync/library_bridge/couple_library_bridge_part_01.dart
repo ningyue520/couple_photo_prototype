@@ -46,6 +46,10 @@ extension CoupleLibraryBridgePart01 on CoupleLibraryBridge {
       if (_savedPhotoEvidence.isNotEmpty || _pendingPhotoEvidence.isNotEmpty)
         'savedPhotoEvidence': {..._savedPhotoEvidence, ..._pendingPhotoEvidence},
       if (_photoMediaUploads.isNotEmpty)
+        'uploadScopes': _exportUploadScopes(),
+      if (_cancelledUploads.isNotEmpty)
+        'cancelledUploads': _cancelledUploads.toList(),
+      if (_photoMediaUploads.isNotEmpty)
         'photoMediaUploads': <String, dynamic>{
           for (final entry in _photoMediaUploads.entries)
             entry.key: entry.value.toJson(),
@@ -214,6 +218,7 @@ extension CoupleLibraryBridgePart01 on CoupleLibraryBridge {
         _photoMediaUploads[normalizedKey] = parsed;
       }
     }
+    _restoreUploadScopes(data);
     final rawLastPairedSpaceId =
         (data['lastPairedSpaceId'] as String?)?.trim() ?? '';
     if (rawLastPairedSpaceId.isNotEmpty &&
@@ -231,6 +236,7 @@ extension CoupleLibraryBridgePart01 on CoupleLibraryBridge {
 
   /// 离线整库备份恢复后清空桥接内存集合，防止旧空间隔离层残留污染恢复后的图库。
   void resetForBackupRestore() {
+    _resetRecovery();
     _savedPhotoEvidence.clear();
     _pendingPhotoEvidence.clear();
     _albumLayers.clear();
@@ -264,6 +270,7 @@ extension CoupleLibraryBridgePart01 on CoupleLibraryBridge {
   }
 
   void _onLibraryStoreChanged() {
+    _syncRecoveredQueue();
     _scheduleCacheWork();
     _freezeEndedSpaceAlbums();
     if (_disposed || !coupleSpaceStore.isPaired) return;
@@ -458,6 +465,11 @@ extension CoupleLibraryBridgePart01 on CoupleLibraryBridge {
     for (final state in _photoMediaUploads.values) {
       if (state.spaceId != spaceId || !state.isPending) continue;
       if (!tiers.contains(state.tier)) continue;
+      if (_heldUploads.containsKey(CoupleLibraryBridge._photoMediaUploadKey(
+        spaceId, state.photoId, state.tier,
+      ))) {
+        continue;
+      }
       if (_isPhotoTransferStillAuthorized(
         spaceId: spaceId,
         albumId: state.albumId,
@@ -493,6 +505,11 @@ extension CoupleLibraryBridgePart01 on CoupleLibraryBridge {
           photo.id,
         );
         for (final tier in tiers) {
+          if (_heldUploads.containsKey(CoupleLibraryBridge._photoMediaUploadKey(
+            spaceId, _canonicalPhotoIdForMedia(photo.id), tier,
+          ))) {
+            continue;
+          }
           if (!_isTierConfirmedUploaded(
             spaceId: spaceId,
             photoId: photo.id,
@@ -1039,6 +1056,7 @@ extension CoupleLibraryBridgePart01 on CoupleLibraryBridge {
           coupleSpaceStore.requestPersist();
         }
       }
+      _syncRecoveredQueue();
       if (spaceId.isNotEmpty &&
           (restoredFromUnbindFreeze ||
               !_backfilledSpaceIds.contains(spaceId)) &&
@@ -1144,6 +1162,7 @@ extension CoupleLibraryBridgePart01 on CoupleLibraryBridge {
 
   /// P1-APP-05 / R3: 解绑与切换新空间时统一清空跨空间不可复用的媒体上传队列、旧密文缓存与日记应用集。
   void _clearSpaceScopedVoiceAndDiaryCaches() {
+    _resetRecovery();
     _savedPhotoEvidence.clear();
     _pendingPhotoEvidence.clear();
     _restoreCachePolicy(null);

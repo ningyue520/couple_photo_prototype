@@ -451,6 +451,10 @@ class SyncTransferQueueTracker {
     _publish();
   }
 
+  void removeItem(String key) {
+    if (!_disposed && _items.remove(key) != null) _publish();
+  }
+
   void removeForPhoto(String photoId) {
     if (_disposed || photoId.trim().isEmpty) return;
     final before = _items.length;

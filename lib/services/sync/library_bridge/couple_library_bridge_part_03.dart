@@ -23,7 +23,9 @@ extension CoupleLibraryBridgePart03 on CoupleLibraryBridge {
     bool forceReupload = false,
   }) async {
     final repositoryId = coupleSpaceStore.activeSyncRepositoryId;
+    final key = CoupleLibraryBridge._photoMediaUploadKey(spaceId, canonicalId, tier);
     bool authorized() =>
+        !_heldUploads.containsKey(key) &&
         repositoryId == coupleSpaceStore.activeSyncRepositoryId &&
         _isPhotoTransferStillAuthorized(
           spaceId: spaceId,
@@ -91,11 +93,6 @@ extension CoupleLibraryBridgePart03 on CoupleLibraryBridge {
       );
     }
 
-    final key = CoupleLibraryBridge._photoMediaUploadKey(
-      spaceId,
-      canonicalId,
-      tier,
-    );
     final transportKind = transport.kind.storageValue;
     final existingState = _lookupPhotoTierState(
       spaceId: spaceId,
@@ -231,6 +228,8 @@ extension CoupleLibraryBridgePart03 on CoupleLibraryBridge {
       updatedAtMs: nowMs,
     );
     _cachePendingEncryptedPhotoBlob(key, encryptedBytes);
+    final scope = _uploadScope(_photoMediaUploads[key]!, photo);
+    if (scope != null) _activeUploadScopes[key] = scope;
     coupleSpaceStore.requestPersist();
 
     if (!authorized()) {
@@ -281,6 +280,7 @@ extension CoupleLibraryBridgePart03 on CoupleLibraryBridge {
         failedPublishedHash: '',
         updatedAtMs: coupleSpaceStore.currentNowMs(),
       );
+      _activeUploadScopes.remove(key);
       _removePendingEncryptedPhotoBlob(key);
       _transferQueueTracker.markCompleted(
         itemKey: key,
@@ -609,6 +609,11 @@ extension CoupleLibraryBridgePart03 on CoupleLibraryBridge {
         .where((s) => s.spaceId == spaceId && s.isPending)
         .toList(growable: false);
     for (final state in pendingSnapshot) {
+      if (_heldUploads.containsKey(CoupleLibraryBridge._photoMediaUploadKey(
+        spaceId, state.photoId, state.tier,
+      ))) {
+        continue;
+      }
       if (!_isPhotoTransferStillAuthorized(
         spaceId: spaceId,
         albumId: state.albumId,
@@ -667,6 +672,11 @@ extension CoupleLibraryBridgePart03 on CoupleLibraryBridge {
             photo.id,
           );
           for (final tier in eligibleTiers) {
+            if (_heldUploads.containsKey(CoupleLibraryBridge._photoMediaUploadKey(
+              spaceId, canonicalId, tier,
+            ))) {
+              continue;
+            }
             if (_isTierConfirmedUploaded(
               spaceId: spaceId,
               photoId: canonicalId,
