@@ -22,6 +22,12 @@ After the dialog font adjustment, flutter analyze --no-pub found no issues, and 
 
 Capture the two live widget suites with --dart-define=V124_CAPTURE_LIVE_SCREENSHOTS=1. The five PNGs in AGY_V124_live_screenshots use a 390 × 844 logical viewport, synthetic data and mocked platform channels. The search and dialog boundaries include the overlay. The sync image shows 0/1. A separate A1 test uses two photos.
 
+## Android QA 5230
+
+feat/v12.4-codex fast-forwarded to 9a0c465 including f3490ac. The only build input changed afterward was pubspec.yaml version 12.4.0+3230. Flutter analysis passed, all 1,418 Flutter tests and 72 Android JVM tests passed. The ARM64 qaRelease APK uses version code 5230 and the same signing certificate as QA 5229. All three manifests matched 17 permissions. The APK retained all 60 required classes and the WorkDatabase_Impl constructor.
+
+APK size 35,536,051 bytes. SHA-256 1018e597f4d6298741459f3abfb9798095bb5dc30ddaeb860382a768d5fc9865.
+
 ## Still requiring devices
 
 No Android device was attached. Verify cold launch, paired transfers, same-ID content change during a delayed query, re-pairing during confirmation, revocation during native publication, process restart, real picker permissions and receiver output. Check TalkBack, physical performance, upgrade and restore separately. No release signing, remote push or deployment was performed.
