@@ -32,6 +32,7 @@ import '../utils/image_providers.dart';
 import '../utils/scoped_photo_visibility_notifier.dart';
 import '../utils/timeline_virtual_index.dart';
 import '../widgets/album_action_sheets.dart';
+import '../widgets/v124/v124_import_triage_sheet.dart';
 import '../widgets/album_chapter_toc_sheet.dart';
 import '../widgets/album_cover_crop_sheet.dart';
 import '../widgets/app_responsive_stage.dart';
@@ -3773,7 +3774,17 @@ class _AlbumPageState extends State<AlbumPage> {
                   top: 0,
                   left: 0,
                   right: 0,
-                  child: FloatingImportProgressPill(theme: theme),
+                  child: FloatingImportProgressPill(
+                    theme: theme,
+                    onTap: () => unawaited(
+                      showV124ImportTriageSheet(
+                        context,
+                        theme: theme,
+                        libraryStore: widget.libraryStore,
+                        coupleSpaceStore: widget.coupleSpaceStore,
+                      ),
+                    ),
+                  ),
                 ),
 
                 // 固定于安全区上方的悬浮导航栏（手机竖屏专用；平板竖/横由扉页头卡承接）
@@ -5283,20 +5294,27 @@ class _AlbumPageState extends State<AlbumPage> {
           widget.coupleSpaceStore,
         ),
     ];
-    final privacy = await choosePrivatePhotoShare(context);
+    final orderedUniquePaths = localPaths.toSet().toList(growable: false);
+    final motionCount = selected.where((p) => p.isLivePhoto).length;
+    final privacy = await choosePrivatePhotoShare(
+      context,
+      filePaths: orderedUniquePaths,
+      motionCount: motionCount,
+      canPublish: () => mounted && snapshots.every((s) => s.stillAllowed),
+    );
     if (!mounted || privacy == null) return;
     if (snapshots.any((snapshot) => !snapshot.stillAllowed)) {
       GlassToast.show(context, '照片状态已变化，请重新选择', theme: theme);
       return;
     }
-    final res = localPaths.length == 1
+    final res = orderedUniquePaths.length == 1
         ? await MediaImportService.instance.shareFile(
-            localPaths.first,
+            orderedUniquePaths.first,
             privacy: privacy,
             canPublish: () => mounted && snapshots.every((s) => s.stillAllowed),
           )
         : await MediaImportService.instance.shareFiles(
-            localPaths,
+            orderedUniquePaths,
             privacy: privacy,
             canPublish: () => mounted && snapshots.every((s) => s.stillAllowed),
           );

@@ -20,6 +20,7 @@ import '../services/memory_interaction_store.dart';
 import '../services/motion_playback_preferences.dart';
 import 'settings/settings_storage_slim_sheet.dart';
 import 'settings/settings_vision_health_tile.dart';
+import 'v124/v124_import_triage_sheet.dart';
 import 'v124/v124_storage_cleanup_panel.dart';
 import '../services/offline_vision_service.dart';
 import '../services/rituals_store.dart';
@@ -2457,6 +2458,23 @@ class _GallerySettingsSheetContentState
                               theme: theme,
                               disabled: _busy || _auditingStorage,
                               onTap: _handleStorageHealthAudit,
+                            ),
+                            const SizedBox(height: 8),
+                            _buildActionTile(
+                              key: const Key('settings_v124_import_triage_tile'),
+                              icon: Icons.fact_check_outlined,
+                              title: '导入报告与最近整理',
+                              subtitle: '查看上次导入失败项重试，继续按日期整理新导入照片',
+                              theme: theme,
+                              disabled: _busy,
+                              onTap: () => unawaited(
+                                showV124ImportTriageSheet(
+                                  context,
+                                  theme: theme,
+                                  libraryStore: widget.libraryStore,
+                                  coupleSpaceStore: widget.coupleSpaceStore,
+                                ),
+                              ),
                             ),
                           ],
                         ),

@@ -1158,6 +1158,17 @@ class _PostcardExportSheetBodyState extends State<_PostcardExportSheetBody> {
                   ),
                 ],
               ),
+              const SizedBox(height: 8),
+              Text(
+                '将分享当前预览的静态明信片成品，画面内文字仍可见，不自动附加原备注；交出给系统分享面板后无法撤回。',
+                key: const Key('postcard_share_visibility_notice'),
+                textAlign: TextAlign.center,
+                style: ThemeTypography.editorialCaptionStyle(
+                  color: theme.textSecondary,
+                  fontSize: 11.4,
+                  height: 1.4,
+                ),
+              ),
             ],
           ),
         ),

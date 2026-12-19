@@ -260,7 +260,17 @@ extension _SearchBatch on _MemorySearchSheetBodyState {
             for (final entry in entries)
               PhotoShareSnapshot(entry, store, widget.coupleSpaceStore),
           ];
-          final privacy = await choosePrivatePhotoShare(context);
+          final orderedPaths = paths.toList(growable: false);
+          final motionCount = entries.where((e) => e.photo.isLivePhoto).length;
+          final privacy = await choosePrivatePhotoShare(
+            context,
+            filePaths: orderedPaths,
+            motionCount: motionCount,
+            canPublish: () =>
+                mounted &&
+                _selected.containsAll(ids) &&
+                snapshots.every((s) => s.stillAllowed),
+          );
           if (!mounted || privacy == null) return;
           if (snapshots.any((snapshot) => !snapshot.stillAllowed) ||
               !_selected.containsAll(ids)) {
@@ -268,7 +278,7 @@ extension _SearchBatch on _MemorySearchSheetBodyState {
             return;
           }
           final result = await MediaImportService.instance.shareFiles(
-            paths.toList(),
+            orderedPaths,
             privacy: privacy,
             canPublish: () => mounted && _selected.containsAll(ids) && snapshots.every((s) => s.stillAllowed),
           );

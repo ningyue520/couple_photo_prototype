@@ -80,7 +80,12 @@ Future<void> showViewerMoreActionsMenu({
     }
     unawaited(() async {
       final snapshot = PhotoShareSnapshot(entry, libraryStore, coupleSpaceStore);
-      final privacy = await choosePrivatePhotoShare(context);
+      final privacy = await choosePrivatePhotoShare(
+        context,
+        filePaths: <String>[rawPath],
+        motionCount: entry.photo.isLivePhoto ? 1 : 0,
+        canPublish: () => context.mounted && snapshot.stillAllowed,
+      );
       if (!context.mounted || privacy == null) return;
       if (!snapshot.stillAllowed) {
         GlassToast.show(context, '照片状态已变化，请重新选择', theme: theme);

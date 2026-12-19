@@ -105,13 +105,20 @@ extension _SearchCatalog on _MemorySearchSheetBodyState {
         ),
       ),
       buildChip(
+        chipKey: const Key('search_facet_my_favorites_chip'),
+        icon: Icons.favorite_rounded,
+        label: '我喜欢的',
+        selected: _favoriteScope == V124HeartFilterScope.myFavorites,
+        onTap: () => _toggleFavoriteScope(V124HeartFilterScope.myFavorites),
+      ),
+      buildChip(
         chipKey: const Key('search_facet_mutual_heart_chip'),
         icon: Icons.favorite_outline_rounded,
-        label: '双方比心',
-        selected: _filter.onlyMutualHeart,
-        onTap: () => _updateFacetFilter(
-          _filter.copyWith(onlyMutualHeart: !_filter.onlyMutualHeart),
-        ),
+        label: '我们都喜欢',
+        selected:
+            _favoriteScope == V124HeartFilterScope.mutualFavorites ||
+            _filter.onlyMutualHeart,
+        onTap: () => _toggleFavoriteScope(V124HeartFilterScope.mutualFavorites),
       ),
       buildChip(
         chipKey: const Key('search_facet_motion_chip'),

@@ -1,0 +1,755 @@
+import 'dart:async';
+
+import 'package:material_ui/material_ui.dart';
+
+import '../../models/album_model.dart';
+import '../../models/couple_space_model.dart';
+import '../../services/album_library_store.dart';
+import '../../services/background_import_coordinator.dart';
+import '../../services/import_triage_store.dart';
+import '../../services/sync/couple_space_store.dart';
+import '../../theme/app_motion.dart';
+import '../../theme/app_theme.dart';
+import '../../theme/theme_typography.dart';
+import '../gallery_modal_sheet.dart';
+import '../glass_toast.dart';
+import '../spring_pressable.dart';
+import 'v124_import_triage_panel.dart';
+
+/// 呼出 A5 正式「导入报告与待整理」弹层（消费真实 BackgroundImportCoordinator 与 ImportTriageStore）。
+Future<void> showV124ImportTriageSheet(
+  BuildContext context, {
+  required AdaptivePhotoTheme theme,
+  required AlbumLibraryStore libraryStore,
+  CoupleSpaceStore? coupleSpaceStore,
+  BackgroundImportCoordinator? coordinator,
+  ImportTriageStore? triageStore,
+  VoidCallback? onReselectExpiredSources,
+}) {
+  return showGalleryModalSheet<void>(
+    context: context,
+    theme: theme,
+    sheetKey: const Key('v124_import_triage_sheet'),
+    title: '导入报告与最近整理',
+    subtitle: '仅处理上线后本机成功导入的照片 · 随时退出下次继续',
+    showCloseButton: true,
+    maxHeightFactor: 0.88,
+    builder: (_) => V124ImportTriageSheetBody(
+      theme: theme,
+      libraryStore: libraryStore,
+      coupleSpaceStore: coupleSpaceStore,
+      coordinator: coordinator ?? BackgroundImportCoordinator.instance,
+      triageStore: triageStore ?? ImportTriageStore.instance,
+      onReselectExpiredSources: onReselectExpiredSources,
+    ),
+  );
+}
+
+/// A5 正式业务主体视图（无任何固定假数据，严守 P1-02 范围一致性与 P1-03 失败/可重试分离）。
+class V124ImportTriageSheetBody extends StatefulWidget {
+  const V124ImportTriageSheetBody({
+    super.key,
+    required this.theme,
+    required this.libraryStore,
+    this.coupleSpaceStore,
+    required this.coordinator,
+    required this.triageStore,
+    this.onReselectExpiredSources,
+  });
+
+  final AdaptivePhotoTheme theme;
+  final AlbumLibraryStore libraryStore;
+  final CoupleSpaceStore? coupleSpaceStore;
+  final BackgroundImportCoordinator coordinator;
+  final ImportTriageStore triageStore;
+  final VoidCallback? onReselectExpiredSources;
+
+  @override
+  State<V124ImportTriageSheetBody> createState() =>
+      _V124ImportTriageSheetBodyState();
+}
+
+class _V124ImportTriageSheetBodyState extends State<V124ImportTriageSheetBody> {
+  bool _loadingBatches = true;
+  bool _loadFailed = false;
+  bool _mutating = false;
+  bool _onlyLiveFilter = false;
+  bool _onlyVisibleAssignMode = true;
+  int _loadEpoch = 0;
+
+  List<ImportTriageBatch> _batches = const <ImportTriageBatch>[];
+  final Set<String> _selectedPhotoIds = <String>{};
+  String? _selectedTargetAlbumId;
+  String? _lastMarkedBatchId;
+  List<String> _lastMarkedPhotoIds = const <String>[];
+
+  @override
+  void initState() {
+    super.initState();
+    widget.libraryStore.addListener(_onStoresChanged);
+    widget.coupleSpaceStore?.addListener(_onStoresChanged);
+    widget.coordinator.stateListenable.addListener(_onCoordinatorChanged);
+    unawaited(_reloadBatches());
+  }
+
+  @override
+  void didUpdateWidget(covariant V124ImportTriageSheetBody oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    if (!identical(oldWidget.libraryStore, widget.libraryStore)) {
+      oldWidget.libraryStore.removeListener(_onStoresChanged);
+      widget.libraryStore.addListener(_onStoresChanged);
+    }
+    if (!identical(oldWidget.coupleSpaceStore, widget.coupleSpaceStore)) {
+      oldWidget.coupleSpaceStore?.removeListener(_onStoresChanged);
+      widget.coupleSpaceStore?.addListener(_onStoresChanged);
+    }
+    if (!identical(oldWidget.coordinator, widget.coordinator)) {
+      oldWidget.coordinator.stateListenable.removeListener(
+        _onCoordinatorChanged,
+      );
+      widget.coordinator.stateListenable.addListener(_onCoordinatorChanged);
+    }
+  }
+
+  @override
+  void dispose() {
+    widget.libraryStore.removeListener(_onStoresChanged);
+    widget.coupleSpaceStore?.removeListener(_onStoresChanged);
+    widget.coordinator.stateListenable.removeListener(_onCoordinatorChanged);
+    super.dispose();
+  }
+
+  void _onStoresChanged() {
+    if (!mounted) return;
+    unawaited(_reloadBatches());
+  }
+
+  void _onCoordinatorChanged() {
+    if (!mounted) return;
+    setState(() {});
+    if (!widget.coordinator.state.isActive) {
+      unawaited(_reloadBatches());
+    }
+  }
+
+  /// 实时授权与公开图库可见性校验（排除回收站、暗室、隐藏、失效路径与冻结库）。
+  bool _canViewPhotoId(String photoId) {
+    final library = widget.libraryStore;
+    if (!library.isLoaded || library.loadFailed || library.isStorageFrozen) {
+      return false;
+    }
+    final trashedIds = library.trashItems
+        .expand((item) => item.allPhotos)
+        .map((p) => p.id)
+        .toSet();
+    if (trashedIds.contains(photoId)) return false;
+
+    final space = widget.coupleSpaceStore;
+    if (space != null &&
+        (space.isCurrentDeviceRevoked || space.isAuthorizationUnverified)) {
+      return false;
+    }
+
+    final entry = _findPublicEntryById(photoId);
+    if (entry == null) return false;
+    final photo = entry.photo;
+    if (!library.isSearchablePhoto(photo) ||
+        !LibraryQuerySelector.isPublicSafeAssetPath(photo.assetPath)) {
+      return false;
+    }
+    if (space != null) {
+      final canonical = space.mergeEngine.resolveCanonicalPhotoId(photo.id);
+      final record = space.mergeEngine.photoForMedia(canonical);
+      if (record != null &&
+          (record.isTrashed || !record.isVisibleTo(space.myMemberId))) {
+        return false;
+      }
+    }
+    return true;
+  }
+
+  LibraryPhotoEntry? _findPublicEntryById(String photoId) {
+    for (final entry in widget.libraryStore.orderedPhotoEntries) {
+      if (entry.photo.id == photoId) return entry;
+    }
+    return null;
+  }
+
+  Future<void> _reloadBatches() async {
+    final epoch = ++_loadEpoch;
+    if (mounted) {
+      setState(() {
+        _loadingBatches = true;
+        _loadFailed = false;
+      });
+    }
+    try {
+      final list = await widget.triageStore.visibleBatches(_canViewPhotoId);
+      if (!mounted || epoch != _loadEpoch) return;
+      final activeBatch = list.isNotEmpty ? list.last : null;
+      final validPendingIds = activeBatch == null
+          ? const <String>{}
+          : activeBatch.pendingPhotoIds.toSet();
+      setState(() {
+        _batches = list;
+        _loadingBatches = false;
+        _loadFailed = false;
+        _selectedPhotoIds.retainAll(validPendingIds);
+        if (_selectedTargetAlbumId != null &&
+            widget.libraryStore.albumById(_selectedTargetAlbumId!) == null) {
+          _selectedTargetAlbumId = null;
+        }
+      });
+    } catch (_) {
+      if (!mounted || epoch != _loadEpoch) return;
+      setState(() {
+        _loadingBatches = false;
+        _loadFailed = true;
+        _batches = const <ImportTriageBatch>[];
+        _selectedPhotoIds.clear();
+      });
+    }
+  }
+
+  bool _isSharedAlbum(String albumId) {
+    final space = widget.coupleSpaceStore;
+    if (space == null || !space.isPaired) return false;
+    final rec = space.mergeEngine.albumForMedia(albumId);
+    return rec?.layer == SpaceIsolationLayer.shared;
+  }
+
+  bool _hasSharedMoveAuthorization(String targetAlbumId) {
+    if (!_isSharedAlbum(targetAlbumId)) return true;
+    final space = widget.coupleSpaceStore;
+    return space != null &&
+        space.isPaired &&
+        !space.loadFailed &&
+        !space.isStorageFrozen &&
+        !space.isCurrentDeviceRevoked &&
+        !space.isAuthorizationUnverified &&
+        !space.isOutboundSyncBlocked &&
+        space.space.partner != null;
+  }
+
+  int _countNewlySharedPhotos(List<String> photoIds, String targetAlbumId) {
+    if (!_isSharedAlbum(targetAlbumId)) return 0;
+    final space = widget.coupleSpaceStore;
+    if (space == null || !space.isPaired) return photoIds.length;
+    final partnerId = space.space.partner?.memberId ?? '';
+    var newlyShared = 0;
+    for (final id in photoIds) {
+      final canonical = space.mergeEngine.resolveCanonicalPhotoId(id);
+      final rec = space.mergeEngine.photoForMedia(canonical);
+      final alreadyVisibleToPartner =
+          rec != null &&
+          rec.layer == SpaceIsolationLayer.shared &&
+          partnerId.isNotEmpty &&
+          rec.isVisibleTo(partnerId);
+      if (!alreadyVisibleToPartner) {
+        newlyShared++;
+      }
+    }
+    return newlyShared;
+  }
+
+  void _handleRetryFailedTask(String taskId) {
+    final newId = widget.coordinator.retryFailed(
+      taskId,
+      libraryStore: widget.libraryStore,
+      onCompleted: (summary) {
+        if (!mounted) return;
+        unawaited(_reloadBatches());
+      },
+    );
+    if (!mounted) return;
+    if (newId == null) {
+      GlassToast.show(
+        context,
+        '当前任务已过期、队列繁忙或目标相册不可用，无法自动重试，请重新选择照片',
+        theme: widget.theme,
+        icon: Icons.info_outline_rounded,
+      );
+    } else {
+      GlassToast.show(
+        context,
+        '已提交可定位失败项重试，已成功照片不会重复导入',
+        theme: widget.theme,
+        icon: Icons.refresh_rounded,
+      );
+    }
+  }
+
+  Future<void> _handleMarkDateDone(
+    ImportTriageBatch batch,
+    List<String> photoIds,
+  ) async {
+    if (_mutating || photoIds.isEmpty) return;
+    setState(() => _mutating = true);
+    try {
+      final changed = await widget.triageStore.setCompleted(
+        batchId: batch.id,
+        photoIds: photoIds,
+        completed: true,
+        canView: _canViewPhotoId,
+      );
+      if (!mounted) return;
+      if (changed > 0) {
+        _lastMarkedBatchId = batch.id;
+        _lastMarkedPhotoIds = List<String>.unmodifiable(photoIds);
+        _selectedPhotoIds.removeAll(photoIds);
+        GlassToast.show(
+          context,
+          '已标记 $changed 张照片整理完成',
+          theme: widget.theme,
+          icon: Icons.check_circle_outline_rounded,
+        );
+      }
+      await _reloadBatches();
+    } catch (_) {
+      if (mounted) {
+        GlassToast.show(
+          context,
+          '保存整理进度失败，原有进度已保留',
+          theme: widget.theme,
+          icon: Icons.error_outline_rounded,
+        );
+      }
+    } finally {
+      if (mounted) setState(() => _mutating = false);
+    }
+  }
+
+  Future<void> _handleUndoMarkDone() async {
+    if (_mutating ||
+        _lastMarkedBatchId == null ||
+        _lastMarkedPhotoIds.isEmpty) {
+      return;
+    }
+    setState(() => _mutating = true);
+    try {
+      final reverted = await widget.triageStore.setCompleted(
+        batchId: _lastMarkedBatchId!,
+        photoIds: _lastMarkedPhotoIds,
+        completed: false,
+        canView: _canViewPhotoId,
+      );
+      if (!mounted) return;
+      _lastMarkedBatchId = null;
+      _lastMarkedPhotoIds = const <String>[];
+      if (reverted > 0) {
+        GlassToast.show(
+          context,
+          '已撤销 $reverted 张照片的完成标记',
+          theme: widget.theme,
+          icon: Icons.undo_rounded,
+        );
+      }
+      await _reloadBatches();
+    } finally {
+      if (mounted) setState(() => _mutating = false);
+    }
+  }
+
+  Future<void> _handleConfirmAssignRequest(
+    ImportTriageBatch batch,
+    V124AlbumAssignCommitRequest request,
+  ) async {
+    if (_mutating || request.photoIds.isEmpty) return;
+    final targetAlbum = widget.libraryStore.albumById(request.targetAlbumId);
+    if (targetAlbum == null ||
+        !_hasSharedMoveAuthorization(request.targetAlbumId)) {
+      GlassToast.show(
+        context,
+        '目标相册不可用或缺少共享移动授权，已中止归册',
+        theme: widget.theme,
+        icon: Icons.lock_outline_rounded,
+      );
+      return;
+    }
+
+    // 提交前逐张重新核对当前可见性与来源相册
+    final bySourceAlbum = <String, List<String>>{};
+    final authorizedIds = <String>[];
+    for (final photoId in request.photoIds) {
+      if (!_canViewPhotoId(photoId)) continue;
+      final entry = _findPublicEntryById(photoId);
+      if (entry == null) continue;
+      authorizedIds.add(photoId);
+      if (entry.album.albumId != request.targetAlbumId) {
+        bySourceAlbum
+            .putIfAbsent(entry.album.albumId, () => <String>[])
+            .add(photoId);
+      }
+    }
+    if (authorizedIds.length != request.photoIds.length) {
+      GlassToast.show(
+        context,
+        '部分照片状态已变化，请重新核对预览后再归册',
+        theme: widget.theme,
+        icon: Icons.info_outline_rounded,
+      );
+      await _reloadBatches();
+      return;
+    }
+
+    setState(() => _mutating = true);
+    try {
+      for (final entry in bySourceAlbum.entries) {
+        widget.libraryStore.movePhotos(
+          fromAlbumId: entry.key,
+          toAlbumId: request.targetAlbumId,
+          photoIds: entry.value,
+        );
+      }
+      await widget.libraryStore.flushChanges();
+      await widget.triageStore.setCompleted(
+        batchId: batch.id,
+        photoIds: authorizedIds,
+        completed: true,
+        canView: _canViewPhotoId,
+      );
+      if (!mounted) return;
+      _selectedPhotoIds.removeAll(authorizedIds);
+      _lastMarkedBatchId = batch.id;
+      _lastMarkedPhotoIds = List<String>.unmodifiable(authorizedIds);
+      GlassToast.show(
+        context,
+        '已归入「${request.targetAlbumTitle}」（${authorizedIds.length} 张）并标记整理完成',
+        theme: widget.theme,
+        icon: Icons.check_circle_outline_rounded,
+      );
+      await _reloadBatches();
+    } catch (_) {
+      if (mounted) {
+        GlassToast.show(
+          context,
+          '归册保存失败，已保留待整理状态',
+          theme: widget.theme,
+          icon: Icons.error_outline_rounded,
+        );
+      }
+    } finally {
+      if (mounted) setState(() => _mutating = false);
+    }
+  }
+
+  V124ImportReportViewData? _buildImportReportView() {
+    final state = widget.coordinator.state;
+    final summary = state.lastSummary;
+    if (summary == null) return null;
+    final unknownCount = (summary.totalRequested -
+            summary.succeededCount -
+            summary.failedCount)
+        .clamp(0, summary.totalRequested);
+    final bool canRetry =
+        !state.isActive &&
+        !summary.persistenceFailed &&
+        !summary.cancelled &&
+        summary.retryableCount > 0;
+    return V124ImportReportViewData(
+      taskId: summary.taskId,
+      selectedCount: summary.totalRequested,
+      importedCount: summary.succeededCount,
+      skippedCount: 0,
+      failedCount: summary.failedCount,
+      retryableCount: summary.retryableCount,
+      unknownOutcomeCount: summary.cancelled ? 0 : unknownCount,
+      cancelledCount: summary.cancelled ? unknownCount : 0,
+      alreadyAssignedToAlbum: summary.targetAlbumTitle.trim().isNotEmpty,
+      isRetrying: state.isActive,
+      canRetryTask: canRetry,
+      retryUnavailableHint: summary.persistenceFailed
+          ? '本次落盘未完成，保留原生恢复记录，请先处理存储空间后重试。'
+          : null,
+    );
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final theme = widget.theme;
+    final reduceMotion = AppMotion.reduceMotionOf(context);
+    final report = _buildImportReportView();
+    final activeBatch = _batches.isNotEmpty ? _batches.last : null;
+
+    // 构造当前待整理批次的按日期分组与可见选中集合
+    final entriesByDate = <String, List<LibraryPhotoEntry>>{};
+    final visiblePhotoIds = <String>{};
+    if (activeBatch != null) {
+      for (final id in activeBatch.pendingPhotoIds) {
+        final entry = _findPublicEntryById(id);
+        if (entry == null) continue;
+        if (_onlyLiveFilter && !entry.photo.isLivePhoto) continue;
+        visiblePhotoIds.add(id);
+        final dayKey = entry.photo.dateLabel.trim().isNotEmpty
+            ? entry.photo.dateLabel.trim()
+            : '未知日期';
+        entriesByDate
+            .putIfAbsent(dayKey, () => <LibraryPhotoEntry>[])
+            .add(entry);
+      }
+    }
+    final sortedDays = entriesByDate.keys.toList()
+      ..sort((a, b) => b.compareTo(a));
+    final visibleSelectedIds = _selectedPhotoIds.intersection(visiblePhotoIds);
+    final hiddenSelectedIds = _selectedPhotoIds.difference(visibleSelectedIds);
+
+    final dateGroups = <V124TriageDateGroup>[
+      for (final day in sortedDays)
+        V124TriageDateGroup(
+          dateKey: day,
+          dateTitle: day,
+          visibleCount: entriesByDate[day]!.length,
+          selectedCount: entriesByDate[day]!
+              .where((e) => _selectedPhotoIds.contains(e.photo.id))
+              .length,
+          doneCount: 0,
+        ),
+    ];
+
+    final albums = widget.libraryStore.albums;
+    final AlbumModel? targetAlbum = _selectedTargetAlbumId != null
+        ? widget.libraryStore.albumById(_selectedTargetAlbumId!)
+        : null;
+
+    V124AlbumAssignImpactPreview? assignPreview;
+    if (activeBatch != null &&
+        targetAlbum != null &&
+        _selectedPhotoIds.isNotEmpty) {
+      final bool useOnlyVisible =
+          _onlyVisibleAssignMode && hiddenSelectedIds.isNotEmpty;
+      final List<String> included = (useOnlyVisible
+              ? visibleSelectedIds.toList()
+              : _selectedPhotoIds.toList())
+        ..sort();
+      final List<String> excluded = useOnlyVisible
+          ? (hiddenSelectedIds.toList()..sort())
+          : const <String>[];
+      final bool isShared = _isSharedAlbum(targetAlbum.albumId);
+      final bool canVerifyShared = _hasSharedMoveAuthorization(
+        targetAlbum.albumId,
+      );
+      final partner = widget.coupleSpaceStore?.space.partner;
+      assignPreview = V124AlbumAssignImpactPreview(
+        targetAlbumId: targetAlbum.albumId,
+        targetAlbumTitle: targetAlbum.title,
+        selectedPhotoCount: included.length,
+        includedPhotoIds: included,
+        excludedHiddenPhotoIds: excluded,
+        onlyVisibleMode: useOnlyVisible,
+        isSharedAlbum: isShared,
+        newVisiblePartnerId: isShared ? partner?.memberId : null,
+        newVisiblePartnerLabel: isShared
+            ? (partner?.displayName.trim().isNotEmpty == true
+                  ? partner!.displayName.trim()
+                  : '伴侣')
+            : null,
+        newlySharedPhotoCount: isShared
+            ? _countNewlySharedPhotos(included, targetAlbum.albumId)
+            : 0,
+        canVerifySharingScope: canVerifyShared,
+        authorizationValid:
+            !widget.libraryStore.isStorageFrozen && canVerifyShared,
+      );
+    }
+
+    final V124TriageBatchViewData triageData;
+    if (_loadingBatches) {
+      triageData = const V124TriageBatchViewData(
+        status: V124TriageBatchStatus.loading,
+      );
+    } else if (_loadFailed) {
+      triageData = const V124TriageBatchViewData(
+        status: V124TriageBatchStatus.loadFailed,
+        errorText: '待整理进度读取失败，原有照片与进度记录均已保留。',
+      );
+    } else if (activeBatch == null || activeBatch.pendingPhotoIds.isEmpty) {
+      triageData = const V124TriageBatchViewData(
+        status: V124TriageBatchStatus.empty,
+      );
+    } else {
+      final totalInBatch =
+          activeBatch.pendingPhotoIds.length +
+          activeBatch.completedPhotoIds.length;
+      triageData = V124TriageBatchViewData(
+        status: V124TriageBatchStatus.active,
+        batchTitle: '继续整理这次导入（待整理 ${activeBatch.pendingPhotoIds.length} 张）',
+        totalInBatch: totalInBatch,
+        completedInBatch: activeBatch.completedPhotoIds.length,
+        totalSelectedCount: _selectedPhotoIds.length,
+        hiddenSelectedCount: hiddenSelectedIds.length,
+        selectedPhotoIds: Set<String>.unmodifiable(_selectedPhotoIds),
+        visibleSelectedPhotoIds: Set<String>.unmodifiable(visibleSelectedIds),
+        canUndoLastMark:
+            _lastMarkedBatchId == activeBatch.id &&
+            _lastMarkedPhotoIds.isNotEmpty,
+        dateGroups: dateGroups,
+        assignPreview: assignPreview,
+      );
+    }
+
+    return SingleChildScrollView(
+      padding: const EdgeInsets.fromLTRB(16, 4, 16, 20),
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.stretch,
+        children: <Widget>[
+          if (activeBatch != null &&
+              activeBatch.pendingPhotoIds.isNotEmpty) ...<Widget>[
+            Wrap(
+              spacing: 8,
+              runSpacing: 8,
+              children: <Widget>[
+                _buildFilterChip(
+                  chipKey: const Key('v124_triage_filter_all_chip'),
+                  label: '全部待整理',
+                  selected: !_onlyLiveFilter,
+                  reduceMotion: reduceMotion,
+                  onTap: () => setState(() => _onlyLiveFilter = false),
+                ),
+                _buildFilterChip(
+                  chipKey: const Key('v124_triage_filter_live_chip'),
+                  label: '仅看实况',
+                  selected: _onlyLiveFilter,
+                  reduceMotion: reduceMotion,
+                  onTap: () => setState(() => _onlyLiveFilter = true),
+                ),
+                if (hiddenSelectedIds.isNotEmpty)
+                  _buildFilterChip(
+                    chipKey: const Key('v124_triage_assign_mode_chip'),
+                    label: _onlyVisibleAssignMode
+                        ? '归册范围：仅可见（排除 ${hiddenSelectedIds.length} 张）'
+                        : '归册范围：全部已选（${_selectedPhotoIds.length} 张）',
+                    selected: true,
+                    reduceMotion: reduceMotion,
+                    onTap: () => setState(
+                      () => _onlyVisibleAssignMode = !_onlyVisibleAssignMode,
+                    ),
+                  ),
+              ],
+            ),
+            if (_selectedPhotoIds.isNotEmpty && albums.isNotEmpty) ...<Widget>[
+              const SizedBox(height: 10),
+              Text(
+                '选择目标相册以预览归册影响：',
+                style: ThemeTypography.editorialCaptionStyle(
+                  color: theme.textSecondary,
+                  fontSize: 12.2,
+                ),
+              ),
+              const SizedBox(height: 6),
+              Wrap(
+                spacing: 8,
+                runSpacing: 8,
+                children: <Widget>[
+                  for (final album in albums)
+                    _buildFilterChip(
+                      chipKey: ValueKey<String>(
+                        'v124_triage_target_album_${album.albumId}',
+                      ),
+                      label: _isSharedAlbum(album.albumId)
+                          ? '${album.title}（共享）'
+                          : album.title,
+                      selected: _selectedTargetAlbumId == album.albumId,
+                      reduceMotion: reduceMotion,
+                      onTap: () => setState(() {
+                        _selectedTargetAlbumId =
+                            _selectedTargetAlbumId == album.albumId
+                            ? null
+                            : album.albumId;
+                      }),
+                    ),
+                ],
+              ),
+            ],
+            const SizedBox(height: 12),
+          ],
+          V124ImportTriagePanel(
+            theme: theme,
+            importReport: report,
+            triageBatch: triageData,
+            onRetryFailedTask: _handleRetryFailedTask,
+            onReselectExpiredSources: widget.onReselectExpiredSources,
+            onToggleDateSelectAll: activeBatch == null
+                ? null
+                : (dayKey) {
+                    final dayEntries =
+                        entriesByDate[dayKey] ?? const <LibraryPhotoEntry>[];
+                    if (dayEntries.isEmpty) return;
+                    final dayIds = dayEntries.map((e) => e.photo.id).toSet();
+                    final allSelected = dayIds.every(
+                      _selectedPhotoIds.contains,
+                    );
+                    setState(() {
+                      if (allSelected) {
+                        _selectedPhotoIds.removeAll(dayIds);
+                      } else {
+                        _selectedPhotoIds.addAll(dayIds);
+                      }
+                    });
+                  },
+            onMarkDateDone: activeBatch == null
+                ? null
+                : (dayKey) {
+                    final dayEntries =
+                        entriesByDate[dayKey] ?? const <LibraryPhotoEntry>[];
+                    final dayIds = dayEntries
+                        .map((e) => e.photo.id)
+                        .toList(growable: false);
+                    unawaited(_handleMarkDateDone(activeBatch, dayIds));
+                  },
+            onUndoMarkDone: _handleUndoMarkDone,
+            onConfirmAssignAlbumRequest: activeBatch == null
+                ? null
+                : (req) =>
+                      unawaited(_handleConfirmAssignRequest(activeBatch, req)),
+            onRetryLoadBatch: () => unawaited(_reloadBatches()),
+          ),
+        ],
+      ),
+    );
+  }
+
+  Widget _buildFilterChip({
+    required Key chipKey,
+    required String label,
+    required bool selected,
+    required bool reduceMotion,
+    required VoidCallback onTap,
+  }) {
+    final theme = widget.theme;
+    return Semantics(
+      button: true,
+      selected: selected,
+      excludeSemantics: true,
+      label: label,
+      onTap: onTap,
+      child: SpringPressable(
+        key: chipKey,
+        onTap: onTap,
+        borderRadius: 999,
+        child: ConstrainedBox(
+          constraints: const BoxConstraints(minHeight: 44, minWidth: 44),
+          child: AnimatedContainer(
+            duration: reduceMotion ? Duration.zero : AppMotion.quickSwitch,
+            curve: AppMotion.switchCurve,
+            padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 8),
+            decoration: BoxDecoration(
+              borderRadius: BorderRadius.circular(999),
+              color: selected ? theme.controlActiveBg : theme.surfaceSecondary,
+              border: Border.all(
+                color: selected ? theme.accent : theme.cardBorderColor,
+              ),
+            ),
+            child: Text(
+              label,
+              style: ThemeTypography.metaStyle(
+                color: selected ? theme.controlActiveFg : theme.textPrimary,
+                fontSize: 12.2,
+                fontWeight: selected ? FontWeight.w600 : FontWeight.w500,
+              ),
+            ),
+          ),
+        ),
+      ),
+    );
+  }
+}

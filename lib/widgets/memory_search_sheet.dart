@@ -11,6 +11,7 @@ import '../models/vision_cluster_model.dart';
 import '../pages/motion_moments_page.dart';
 import '../pages/vision_cluster_page.dart';
 import '../services/album_library_store.dart';
+import '../services/favorite_photo_query.dart';
 import '../utils/photo_edit_actions.dart';
 import '../services/memory_interaction_store.dart';
 import '../services/offline_vision_service.dart';
@@ -26,7 +27,9 @@ import 'gallery_modal_sheet.dart';
 import 'gallery_page_route.dart';
 import 'inline_phrase_filter_bar.dart';
 import 'optical_surface_card.dart';
+import 'postcard_export_sheet.dart';
 import 'spring_pressable.dart';
+import 'v124/v124_mutual_favorites_and_share_panel.dart';
 
 import '../pages/editorial_collage_studio_page.dart';
 import '../services/media_import_service.dart';
@@ -304,6 +307,9 @@ class _MemorySearchSheetBodyState extends State<_MemorySearchSheetBody> {
   bool _batchBusy = false;
   void _applyState(VoidCallback action) => setState(action);
   Timer? _queryDebounce;
+  FavoritePhotoQuery? _favoriteQuery;
+  CoupleSpaceStore? _ownedSoloSpaceStore;
+  V124HeartFilterScope? _favoriteScope;
   String _query = '';
   int _queryGeneration = 0;
   String _nativeMatchesForQuery = '';
@@ -380,6 +386,159 @@ class _MemorySearchSheetBodyState extends State<_MemorySearchSheetBody> {
     });
   }
 
+  void _setupFavoriteQuery() {
+    _disposeFavoriteQuery();
+    final CoupleSpaceStore space;
+    if (widget.coupleSpaceStore != null) {
+      space = widget.coupleSpaceStore!;
+    } else {
+      final solo = CoupleSpaceStore(initialMemberId: 'solo_local');
+      _ownedSoloSpaceStore = solo;
+      unawaited(solo.load());
+      space = solo;
+    }
+    final query = FavoritePhotoQuery(
+      library: widget.libraryStore,
+      interactions: widget.interactionStore,
+      space: space,
+    );
+    query.addListener(_onFavoriteQueryChanged);
+    _favoriteQuery = query;
+    unawaited(query.initialize());
+  }
+
+  void _disposeFavoriteQuery() {
+    final query = _favoriteQuery;
+    _favoriteQuery = null;
+    if (query != null) {
+      query.removeListener(_onFavoriteQueryChanged);
+      query.dispose();
+    }
+    final owned = _ownedSoloSpaceStore;
+    _ownedSoloSpaceStore = null;
+    owned?.dispose();
+  }
+
+  void _onFavoriteQueryChanged() {
+    if (!mounted) return;
+    setState(() {
+      _cachedLibRev = -1;
+      if (_favoriteScope != null && _selected.isNotEmpty) {
+        final snap = _favoriteQuery?.snapshot;
+        final validIds = _favoriteScope == V124HeartFilterScope.mutualFavorites
+            ? (snap?.mutual.map((e) => e.photo.id).toSet() ?? const <String>{})
+            : (snap?.personal.map((e) => e.photo.id).toSet() ?? const <String>{});
+        _selected.retainAll(validIds);
+      }
+    });
+  }
+
+  String? _resolveLastSyncedTimeLabel() {
+    final space = widget.coupleSpaceStore;
+    if (space == null || !space.isPaired) return null;
+    var latestMs = 0;
+    for (final d in space.space.partner?.devices ?? const []) {
+      if (d.lastSeenAtMs > latestMs) latestMs = d.lastSeenAtMs;
+    }
+    if (latestMs <= 0) return null;
+    final dt = DateTime.fromMillisecondsSinceEpoch(latestMs);
+    String pad(int v) => v.toString().padLeft(2, '0');
+    return '${dt.month}月${dt.day}日 ${pad(dt.hour)}:${pad(dt.minute)}';
+  }
+
+  V124MutualFavoritesViewData _buildFavoriteBannerData() {
+    final snap = _favoriteQuery?.snapshot;
+    final scope = _favoriteScope ?? V124HeartFilterScope.mutualFavorites;
+    if (snap == null || snap.status == FavoriteQueryStatus.loading) {
+      return V124MutualFavoritesViewData(
+        activeScope: scope,
+        status: V124MutualFavoritesStatus.loading,
+      );
+    }
+    if (snap.status == FavoriteQueryStatus.unavailable) {
+      final space = widget.coupleSpaceStore;
+      final bool isRevoked =
+          space != null &&
+          (space.isCurrentDeviceRevoked || space.isAuthorizationUnverified);
+      return V124MutualFavoritesViewData(
+        activeScope: scope,
+        status: isRevoked
+            ? V124MutualFavoritesStatus.revoked
+            : V124MutualFavoritesStatus.loadFailed,
+      );
+    }
+    if (snap.status == FavoriteQueryStatus.solo) {
+      return V124MutualFavoritesViewData(
+        activeScope: scope,
+        status: V124MutualFavoritesStatus.unpaired,
+        myFavoriteCount: snap.personal.length,
+        mutualFavoriteCount: 0,
+      );
+    }
+    final bool isOffline = widget.coupleSpaceStore?.hasLiveConnectedPeer != true;
+    final V124MutualFavoritesStatus mutualStatus;
+    if (snap.mutual.isEmpty) {
+      mutualStatus = V124MutualFavoritesStatus.empty;
+    } else if (isOffline) {
+      mutualStatus = V124MutualFavoritesStatus.offlineStale;
+    } else {
+      mutualStatus = V124MutualFavoritesStatus.available;
+    }
+    return V124MutualFavoritesViewData(
+      activeScope: scope,
+      status: mutualStatus,
+      myFavoriteCount: snap.personal.length,
+      mutualFavoriteCount: snap.mutual.length,
+      lastSyncedTimeLabel: isOffline ? _resolveLastSyncedTimeLabel() : null,
+      canOpenPostcard: snap.mutual.isNotEmpty,
+    );
+  }
+
+  void _openPostcardFromMutualFavorites() {
+    // 严格在打开前重新读取最新快照，绝不信任已渲染的旧引用
+    final snap = _favoriteQuery?.snapshot;
+    if (snap == null ||
+        snap.status != FavoriteQueryStatus.paired ||
+        snap.mutual.isEmpty) {
+      GlassToast.show(
+        context,
+        '当前没有可制作明信片的共同心动照片',
+        theme: widget.theme,
+        icon: Icons.info_outline_rounded,
+      );
+      return;
+    }
+    final target = snap.mutual.first;
+    showPostcardExportSheet(
+      context,
+      entry: target,
+      libraryStore: widget.libraryStore,
+      interactionStore: widget.interactionStore,
+      coupleSpaceStore: widget.coupleSpaceStore,
+      theme: widget.theme,
+    );
+  }
+
+  void _toggleFavoriteScope(V124HeartFilterScope scope) {
+    V3HapticsBridge.trigger('light_tap');
+    setState(() {
+      if (_favoriteScope == scope) {
+        _favoriteScope = null;
+        if (scope == V124HeartFilterScope.mutualFavorites &&
+            _filter.onlyMutualHeart) {
+          _filter = _filter.copyWith(onlyMutualHeart: false);
+        }
+      } else {
+        _favoriteScope = scope;
+        _filter = _filter.copyWith(
+          onlyMutualHeart: scope == V124HeartFilterScope.mutualFavorites,
+        );
+      }
+      _selected.clear();
+    });
+    unawaited(_runNativeSearch(_query));
+  }
+
   @override
   void initState() {
     super.initState();
@@ -389,24 +548,32 @@ class _MemorySearchSheetBodyState extends State<_MemorySearchSheetBody> {
     widget.coupleSpaceStore?.addListener(_onCoupleSpaceChanged);
     widget.libraryStore.addListener(_onCoupleSpaceChanged);
     widget.interactionStore.addListener(_onCoupleSpaceChanged);
+    _setupFavoriteQuery();
   }
 
   @override
   void didUpdateWidget(covariant _MemorySearchSheetBody oldWidget) {
     super.didUpdateWidget(oldWidget);
+    var rebuildFavoriteQuery = false;
     if (oldWidget.libraryStore != widget.libraryStore) {
       oldWidget.libraryStore.removeListener(_onCoupleSpaceChanged);
       widget.libraryStore.addListener(_onCoupleSpaceChanged);
       _cachedLibRev = -1;
+      rebuildFavoriteQuery = true;
     }
     if (oldWidget.interactionStore != widget.interactionStore) {
       oldWidget.interactionStore.removeListener(_onCoupleSpaceChanged);
       widget.interactionStore.addListener(_onCoupleSpaceChanged);
+      rebuildFavoriteQuery = true;
     }
     if (oldWidget.coupleSpaceStore != widget.coupleSpaceStore) {
       oldWidget.coupleSpaceStore?.removeListener(_onCoupleSpaceChanged);
       widget.coupleSpaceStore?.addListener(_onCoupleSpaceChanged);
       _cachedLibRev = -1;
+      rebuildFavoriteQuery = true;
+    }
+    if (rebuildFavoriteQuery) {
+      _setupFavoriteQuery();
     }
   }
 
@@ -488,6 +655,7 @@ class _MemorySearchSheetBodyState extends State<_MemorySearchSheetBody> {
 
   @override
   void dispose() {
+    _disposeFavoriteQuery();
     widget.coupleSpaceStore?.removeListener(_onCoupleSpaceChanged);
     widget.libraryStore.removeListener(_onCoupleSpaceChanged);
     widget.interactionStore.removeListener(_onCoupleSpaceChanged);
@@ -707,6 +875,39 @@ class _MemorySearchSheetBodyState extends State<_MemorySearchSheetBody> {
     String trimmed,
   ) {
     _ensureCatalogMemoized();
+    if (_favoriteScope != null) {
+      final snap = _favoriteQuery?.snapshot;
+      if (snap == null ||
+          snap.status == FavoriteQueryStatus.loading ||
+          snap.status == FavoriteQueryStatus.unavailable) {
+        return const <({LibraryPhotoEntry entry, String matchHint})>[];
+      }
+      final source = _favoriteScope == V124HeartFilterScope.mutualFavorites
+          ? (snap.status == FavoriteQueryStatus.paired
+                ? snap.mutual
+                : const <LibraryPhotoEntry>[])
+          : snap.personal;
+      final hintPrefix = _favoriteScope == V124HeartFilterScope.mutualFavorites
+          ? '我们都喜欢'
+          : '我喜欢的';
+      final result = <({LibraryPhotoEntry entry, String matchHint})>[];
+      final lowered = trimmed.toLowerCase();
+      for (final entry in source) {
+        if (lowered.isNotEmpty) {
+          final hay =
+              '${entry.photo.caption} ${entry.photo.location} ${entry.album.title} ${entry.photo.dateLabel}'
+                  .toLowerCase();
+          if (!hay.contains(lowered)) continue;
+        }
+        result.add((
+          entry: entry,
+          matchHint: entry.photo.caption.trim().isNotEmpty
+              ? '$hintPrefix · ${entry.photo.caption.trim()}'
+              : '$hintPrefix · ${entry.album.title}',
+        ));
+      }
+      return result;
+    }
     final trashedIds = _cachedTrashedIds;
     final nativeMatches = _nativeMatchesForQuery == trimmed
         ? _nativeMatches
@@ -925,6 +1126,7 @@ class _MemorySearchSheetBodyState extends State<_MemorySearchSheetBody> {
   void _clearAllFilters() {
     V3HapticsBridge.trigger('light_tap');
     setState(() {
+      _favoriteScope = null;
       _filter = PhotoSearchFilter.empty;
       _phraseFilter = InlinePhraseFilter.empty;
       _cityPickerExpanded = false;
@@ -950,7 +1152,8 @@ class _MemorySearchSheetBodyState extends State<_MemorySearchSheetBody> {
     _ensureCatalogMemoized();
     final quickTags = _cachedQuickTags;
     final trimmed = _query.trim();
-    final bool hasAnyFilter = _filter.isNotEmpty || _phraseFilter.isNotEmpty;
+    final bool hasAnyFilter =
+        _filter.isNotEmpty || _phraseFilter.isNotEmpty || _favoriteScope != null;
     final bool hasSearchOrFilter = trimmed.isNotEmpty || hasAnyFilter;
 
     final matchedAlbums = (trimmed.isEmpty || hasAnyFilter)
@@ -1009,6 +1212,28 @@ class _MemorySearchSheetBodyState extends State<_MemorySearchSheetBody> {
                     ),
                   ),
                 ),
+                if (_favoriteScope != null)
+                  SliverToBoxAdapter(
+                    child: Padding(
+                      padding: EdgeInsets.only(
+                        bottom: isWide ? 10 : (isCompactPhone ? 6 : 8),
+                      ),
+                      child: V124MutualFavoritesBanner(
+                        theme: theme,
+                        data: _buildFavoriteBannerData(),
+                        onScopeChanged: (nextScope) {
+                          if (_favoriteScope != nextScope) {
+                            _toggleFavoriteScope(nextScope);
+                          }
+                        },
+                        onOpenPostcard: _openPostcardFromMutualFavorites,
+                        onRetryLoad: () {
+                          final q = _favoriteQuery;
+                          if (q != null) unawaited(q.initialize());
+                        },
+                      ),
+                    ),
+                  ),
                 SliverToBoxAdapter(
                   child: Padding(
                     padding: EdgeInsets.only(

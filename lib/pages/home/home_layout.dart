@@ -365,7 +365,17 @@ extension _HomeLayout on _HomeShellPageState {
                               top: 0,
                               left: 0,
                               right: 0,
-                              child: FloatingImportProgressPill(theme: theme),
+                              child: FloatingImportProgressPill(
+                                theme: theme,
+                                onTap: () => unawaited(
+                                  showV124ImportTriageSheet(
+                                    context,
+                                    theme: theme,
+                                    libraryStore: widget.libraryStore,
+                                    coupleSpaceStore: _activeCoupleSpaceStore,
+                                  ),
+                                ),
+                              ),
                             ),
                             if (effectiveTimelineSelecting &&
                                 _activeTab == HomeTab.timeline)
@@ -392,7 +402,17 @@ extension _HomeLayout on _HomeShellPageState {
                     top: 0,
                     left: 0,
                     right: 0,
-                    child: FloatingImportProgressPill(theme: theme),
+                    child: FloatingImportProgressPill(
+                      theme: theme,
+                      onTap: () => unawaited(
+                        showV124ImportTriageSheet(
+                          context,
+                          theme: theme,
+                          libraryStore: widget.libraryStore,
+                          coupleSpaceStore: _activeCoupleSpaceStore,
+                        ),
+                      ),
+                    ),
                   ),
                   if (!windowSpec.isTabletDevice &&
                       !(effectiveTimelineSelecting &&

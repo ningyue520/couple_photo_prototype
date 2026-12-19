@@ -1755,6 +1755,44 @@ class _HomeTimelineViewState extends State<HomeTimelineView> {
                     dateLabel: group.dateLabel,
                     count: group.entries.length,
                     theme: theme,
+                    isSelecting: widget.isSelecting,
+                    allSelected:
+                        widget.isSelecting &&
+                        group.entries.isNotEmpty &&
+                        group.entries.every(
+                          (e) => selectedCompositeKeys.contains(
+                            widget.compositeKeyFor(e),
+                          ),
+                        ),
+                    onToggleSelectDay: widget.isSelecting
+                        ? () {
+                            final allSelected =
+                                group.entries.isNotEmpty &&
+                                group.entries.every(
+                                  (e) => selectedCompositeKeys.contains(
+                                    widget.compositeKeyFor(e),
+                                  ),
+                                );
+                            for (final e in group.entries) {
+                              final cKey = widget.compositeKeyFor(e);
+                              final currentlySelected = selectedCompositeKeys
+                                  .contains(cKey);
+                              if (allSelected && currentlySelected) {
+                                if (widget.onSetSelectEntry != null) {
+                                  widget.onSetSelectEntry!(cKey, false);
+                                } else {
+                                  widget.onToggleSelectEntry(cKey, true);
+                                }
+                              } else if (!allSelected && !currentlySelected) {
+                                if (widget.onSetSelectEntry != null) {
+                                  widget.onSetSelectEntry!(cKey, true);
+                                } else {
+                                  widget.onToggleSelectEntry(cKey, false);
+                                }
+                              }
+                            }
+                          }
+                        : null,
                   ),
                 ),
               ),
@@ -2441,11 +2479,17 @@ class _TimelineDateSectionHeader extends StatelessWidget {
     required this.dateLabel,
     required this.count,
     required this.theme,
+    this.isSelecting = false,
+    this.allSelected = false,
+    this.onToggleSelectDay,
   });
 
   final String dateLabel;
   final int count;
   final AdaptivePhotoTheme theme;
+  final bool isSelecting;
+  final bool allSelected;
+  final VoidCallback? onToggleSelectDay;
 
   @override
   Widget build(BuildContext context) {
@@ -2509,6 +2553,48 @@ class _TimelineDateSectionHeader extends StatelessWidget {
             },
           ),
         ),
+        if (isSelecting && onToggleSelectDay != null) ...<Widget>[
+          const SizedBox(width: 8),
+          Semantics(
+            button: true,
+            excludeSemantics: true,
+            label: allSelected ? '取消当天全选 $dateLabel' : '全选当天 $dateLabel',
+            onTap: onToggleSelectDay,
+            child: SpringPressable(
+              key: ValueKey<String>('timeline_day_select_all_$dateLabel'),
+              onTap: onToggleSelectDay,
+              borderRadius: 999,
+              child: ConstrainedBox(
+                constraints: const BoxConstraints(minHeight: 36, minWidth: 44),
+                child: Container(
+                  padding: const EdgeInsets.symmetric(
+                    horizontal: 10,
+                    vertical: 6,
+                  ),
+                  decoration: BoxDecoration(
+                    borderRadius: BorderRadius.circular(999),
+                    color: allSelected
+                        ? theme.controlActiveBg
+                        : theme.surfaceSecondary,
+                    border: Border.all(
+                      color: allSelected ? theme.accent : theme.cardBorderColor,
+                    ),
+                  ),
+                  child: Text(
+                    allSelected ? '取消当天' : '全选当天',
+                    style: ThemeTypography.metaStyle(
+                      color: allSelected
+                          ? theme.controlActiveFg
+                          : theme.textPrimary,
+                      fontSize: 11.5,
+                      fontWeight: FontWeight.w600,
+                    ),
+                  ),
+                ),
+              ),
+            ),
+          ),
+        ],
       ],
     );
   }
