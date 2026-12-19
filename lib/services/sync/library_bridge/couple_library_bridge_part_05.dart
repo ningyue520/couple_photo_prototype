@@ -534,10 +534,15 @@ extension CoupleLibraryBridgePart05 on CoupleLibraryBridge {
         final motion = await _motionDescriptor(photo, targetAlbumId);
         if (!_isCurrentSpace(spaceId) || layerForAlbum(targetAlbumId) != targetLayer) return;
         // A second move can happen while the first is queued or reading motion data.
-        if (libraryStore.albumById(targetAlbumId)?.photos.any(
-              (p) => p.id == photo.id && p.assetPath == photo.assetPath &&
-                  p.sha256 == photo.sha256,
-            ) != true) continue;
+        final current = libraryStore.albumById(targetAlbumId);
+        if (current == null ||
+            (!identical(current, targetAlbum) &&
+                !current.photos.any((p) =>
+                    p.id == photo.id &&
+                    p.assetPath == photo.assetPath &&
+                    p.sha256 == photo.sha256))) {
+          continue;
+        }
         await coupleSpaceStore.addPhoto(
           photoId: photo.id,
           editFields: photoEditDelta(null, photo),

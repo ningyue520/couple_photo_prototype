@@ -1,6 +1,11 @@
 import 'package:couple_photo_prototype/models/album_model.dart';
 import 'package:couple_photo_prototype/models/couple_space_model.dart';
 import 'package:couple_photo_prototype/services/album_library_store.dart';
+import 'package:couple_photo_prototype/services/background_import_coordinator.dart';
+import 'package:couple_photo_prototype/services/import_triage_store.dart';
+import 'package:couple_photo_prototype/theme/app_theme.dart';
+import 'package:couple_photo_prototype/widgets/v124/v124_import_triage_sheet.dart';
+import 'package:material_ui/material_ui.dart';
 import 'package:couple_photo_prototype/services/sync/couple_library_bridge.dart';
 import 'package:couple_photo_prototype/services/sync/couple_space_store.dart';
 import 'package:couple_photo_prototype/services/sync/couple_sync_protocol.dart';
@@ -19,10 +24,23 @@ void main() {
   late CoupleLibraryBridge bridge;
   late AlbumModel source, target;
   Future<void> prepare() async {
-    messenger.setMockMethodCallHandler(
-      storage,
-      (call) async => call.method == 'read' ? null : true,
-    );
+    final storageFiles = <String, String>{};
+    messenger.setMockMethodCallHandler(storage, (call) async {
+      final args = call.arguments as Map?;
+      final name = args?['fileName'] as String? ?? '';
+      if (call.method == 'readDetailed') {
+        return {
+          'ok': true,
+          'exists': storageFiles.containsKey(name),
+          'content': storageFiles[name],
+        };
+      }
+      if (call.method == 'writeDetailed') {
+        storageFiles[name] = args!['content'] as String;
+        return {'ok': true};
+      }
+      return call.method == 'read' ? null : true;
+    });
     messenger.setMockMethodCallHandler(
       sync,
       (call) async => switch (call.method) {
@@ -55,6 +73,7 @@ void main() {
           caption: '',
           location: '',
           timeLabel: '11:00',
+          dateLabel: '2026.12.14',
           sha256: 'd' * 64,
         ),
       ],
@@ -123,6 +142,51 @@ void main() {
       );
       expect(me.isCurrentDeviceRevoked, isTrue);
       expect(snapshot.stillAllowed, isFalse);
+    },
+  );
+
+  testWidgets(
+    'the triage sheet publishes only the previewed shared destination',
+    (tester) async {
+      await prepare();
+      final triage = ImportTriageStore.forTesting();
+      final coordinator = BackgroundImportCoordinator.forTesting();
+      addTearDown(coordinator.resetForTesting);
+      await triage.recordBatch(id: 'batch', createdAtMs: 1, photoIds: ['move']);
+      await tester.pumpWidget(
+        MaterialApp(
+          home: Scaffold(
+            body: V124ImportTriageSheetBody(
+              theme: AdaptivePhotoTheme.fallbackLight,
+              libraryStore: library,
+              coupleSpaceStore: me,
+              bridge: bridge,
+              coordinator: coordinator,
+              triageStore: triage,
+            ),
+          ),
+        ),
+      );
+      await tester.pumpAndSettle();
+      Future<void> press(String key) async {
+        final button = find.byKey(Key(key));
+        await tester.ensureVisible(button);
+        await tester.pumpAndSettle();
+        await tester.tap(button);
+        await tester.pumpAndSettle();
+      }
+
+      await press('v124_triage_select_day_2026.12.14');
+      await press('v124_triage_target_album_${target.albumId}');
+      expect(find.textContaining('Bob'), findsWidgets);
+      await press('v124_triage_confirm_assign_btn');
+      await bridge.flushPendingBridgeTasks();
+      expect(me.mergeEngine.photoForMedia('move')?.albumId, target.albumId);
+      expect(
+        (await triage.visibleBatches((_) => true)).single.completedPhotoIds,
+        contains('move'),
+      );
+      await tester.pumpWidget(const SizedBox.shrink());
     },
   );
 

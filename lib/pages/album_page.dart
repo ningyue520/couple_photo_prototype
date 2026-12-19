@@ -3779,6 +3779,7 @@ class _AlbumPageState extends State<AlbumPage> {
                     onTap: () => unawaited(
                       showV124ImportTriageSheet(
                         context,
+                        bridge: widget.coupleLibraryBridge,
                         theme: theme,
                         libraryStore: widget.libraryStore,
                         coupleSpaceStore: widget.coupleSpaceStore,

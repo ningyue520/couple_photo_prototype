@@ -230,8 +230,12 @@ class V124StorageCleanupPanel extends StatelessWidget {
           const SizedBox(height: 12),
           _buildGroupSection(
             sectionKey: const Key('v124_storage_cleanable_section'),
-            title: '可安全清理',
-            subtitle: '仅包含确定可重建的缩略图与无任务引用的失效临时片段',
+            title: data.cleanableItems.any((item) => item.canClean)
+                ? '可安全清理'
+                : '缓存与暂存占用',
+            subtitle: data.cleanableItems.any((item) => item.canClean)
+                ? '仅包含确定可重建的缩略图与无任务引用的失效临时片段'
+                : '仅供查看，统计容量不代表可释放空间。',
             items: data.cleanableItems,
             selectable: data.state == V124StorageAuditState.ready,
           ),
@@ -265,6 +269,8 @@ class V124StorageCleanupPanel extends StatelessWidget {
       V124StorageAuditState.ready =>
         data.estimatedCleanableBytes != null && data.estimatedCleanableBytes! > 0
             ? '预计可清理 ${formatV124StorageBytes(data.estimatedCleanableBytes!)}'
+            : data.estimatedCleanableBytes == null
+            ? '存储分类统计'
             : '当前无可清理缓存',
     };
 
@@ -276,7 +282,9 @@ class V124StorageCleanupPanel extends StatelessWidget {
         '部分目录暂时不可读或引用未就绪，已禁用清理以保护你的照片。',
       V124StorageAuditState.cleaning => '清理前会再次复核下载、导出、迁移与读取占用，状态变化自动跳过。',
       V124StorageAuditState.cleanedResult => '以下为本次实际清理结果；移入回收站不计入已释放空间。',
-      V124StorageAuditState.ready => '清理前将再次复核文件占用，最终以实际释放量为准。',
+      V124StorageAuditState.ready => data.estimatedCleanableBytes == null
+          ? '以下分类仅供查看，未估算可清理空间。'
+          : '清理前将再次复核文件占用，最终以实际释放量为准。',
     };
 
     return OpticalSurfaceCard(

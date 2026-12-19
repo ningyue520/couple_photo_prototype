@@ -370,6 +370,7 @@ extension _HomeLayout on _HomeShellPageState {
                                 onTap: () => unawaited(
                                   showV124ImportTriageSheet(
                                     context,
+                                    bridge: widget.coupleLibraryBridge,
                                     theme: theme,
                                     libraryStore: widget.libraryStore,
                                     coupleSpaceStore: _activeCoupleSpaceStore,
@@ -407,6 +408,7 @@ extension _HomeLayout on _HomeShellPageState {
                       onTap: () => unawaited(
                         showV124ImportTriageSheet(
                           context,
+                          bridge: widget.coupleLibraryBridge,
                           theme: theme,
                           libraryStore: widget.libraryStore,
                           coupleSpaceStore: _activeCoupleSpaceStore,

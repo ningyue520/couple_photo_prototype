@@ -86,8 +86,7 @@ class V124ImportReportViewData {
           pendingCount ==
       selectedCount;
 
-  bool get hasSourceAuthExpired =>
-      failureItems.any((e) => e.requiresReselect);
+  bool get hasSourceAuthExpired => failureItems.any((e) => e.requiresReselect);
 
   int get nonRetryableFailureCount =>
       failedCount > retryableCount ? failedCount - retryableCount : 0;
@@ -112,8 +111,7 @@ class V124ImportReportViewData {
     return parts.join(' · ');
   }
 
-  String get organizeCtaLabel =>
-      alreadyAssignedToAlbum ? '继续整理这次导入' : '整理这次导入';
+  String get organizeCtaLabel => alreadyAssignedToAlbum ? '继续整理这次导入' : '整理这次导入';
 }
 
 /// H4 按拍摄日期分组的待整理组模型。
@@ -200,10 +198,7 @@ class V124AlbumAssignImpactPreview {
 /// H4 归册预览一致性校验结果。
 @immutable
 class V124AssignScopeValidation {
-  const V124AssignScopeValidation({
-    required this.isValid,
-    this.mismatchReason,
-  });
+  const V124AssignScopeValidation({required this.isValid, this.mismatchReason});
 
   final bool isValid;
   final String? mismatchReason;
@@ -727,12 +722,26 @@ class _V124ImportTriagePanelState extends State<V124ImportTriagePanel> {
         key: const Key('v124_triage_empty_card'),
         theme: theme,
         padding: const EdgeInsets.all(16),
-        child: Text(
-          '最近导入的照片已整理完成。旧相册历史照片不会自动变成积压任务。',
-          style: ThemeTypography.bodyStyle(
-            color: theme.textSecondary,
-            fontSize: 13.5,
-          ),
+        child: Column(
+          crossAxisAlignment: CrossAxisAlignment.start,
+          children: <Widget>[
+            Text(
+              '最近导入的照片已整理完成。旧相册历史照片不会自动变成积压任务。',
+              style: ThemeTypography.bodyStyle(
+                color: theme.textSecondary,
+                fontSize: 13.5,
+              ),
+            ),
+            if (batch.canUndoLastMark && widget.onUndoMarkDone != null)
+              _buildPillButton(
+                buttonKey: const Key('v124_triage_undo_btn'),
+                theme: theme,
+                label: '撤销上次整理标记',
+                primary: false,
+                enabled: true,
+                onTap: widget.onUndoMarkDone,
+              ),
+          ],
         ),
       );
     }
@@ -914,8 +923,8 @@ class _V124ImportTriagePanelState extends State<V124ImportTriagePanel> {
         (widget.onConfirmAssignAlbumRequest != null ||
             widget.onConfirmAssignAlbum != null);
 
-    final String scopeSummary = preview.onlyVisibleMode &&
-            preview.excludedHiddenPhotoIds.isNotEmpty
+    final String scopeSummary =
+        preview.onlyVisibleMode && preview.excludedHiddenPhotoIds.isNotEmpty
         ? '本次仅处理当前可见的 ${preview.selectedPhotoCount} 张，已排除当前筛选隐藏的 ${preview.excludedHiddenPhotoIds.length} 张。'
         : '本次将处理已选中的全部 ${preview.selectedPhotoCount} 张照片。';
 

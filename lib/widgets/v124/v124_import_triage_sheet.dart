@@ -4,14 +4,17 @@ import 'package:material_ui/material_ui.dart';
 
 import '../../models/album_model.dart';
 import '../../models/couple_space_model.dart';
+import '../../pages/local_media_picker_page.dart';
 import '../../services/album_library_store.dart';
 import '../../services/background_import_coordinator.dart';
 import '../../services/import_triage_store.dart';
+import '../../services/sync/couple_library_bridge.dart';
 import '../../services/sync/couple_space_store.dart';
 import '../../theme/app_motion.dart';
 import '../../theme/app_theme.dart';
 import '../../theme/theme_typography.dart';
 import '../gallery_modal_sheet.dart';
+import '../album_action_sheets.dart';
 import '../glass_toast.dart';
 import '../spring_pressable.dart';
 import 'v124_import_triage_panel.dart';
@@ -22,6 +25,7 @@ Future<void> showV124ImportTriageSheet(
   required AdaptivePhotoTheme theme,
   required AlbumLibraryStore libraryStore,
   CoupleSpaceStore? coupleSpaceStore,
+  CoupleLibraryBridge? bridge,
   BackgroundImportCoordinator? coordinator,
   ImportTriageStore? triageStore,
   VoidCallback? onReselectExpiredSources,
@@ -38,6 +42,7 @@ Future<void> showV124ImportTriageSheet(
       theme: theme,
       libraryStore: libraryStore,
       coupleSpaceStore: coupleSpaceStore,
+      bridge: bridge,
       coordinator: coordinator ?? BackgroundImportCoordinator.instance,
       triageStore: triageStore ?? ImportTriageStore.instance,
       onReselectExpiredSources: onReselectExpiredSources,
@@ -52,6 +57,7 @@ class V124ImportTriageSheetBody extends StatefulWidget {
     required this.theme,
     required this.libraryStore,
     this.coupleSpaceStore,
+    this.bridge,
     required this.coordinator,
     required this.triageStore,
     this.onReselectExpiredSources,
@@ -60,6 +66,7 @@ class V124ImportTriageSheetBody extends StatefulWidget {
   final AdaptivePhotoTheme theme;
   final AlbumLibraryStore libraryStore;
   final CoupleSpaceStore? coupleSpaceStore;
+  final CoupleLibraryBridge? bridge;
   final BackgroundImportCoordinator coordinator;
   final ImportTriageStore triageStore;
   final VoidCallback? onReselectExpiredSources;
@@ -82,6 +89,13 @@ class _V124ImportTriageSheetBodyState extends State<V124ImportTriageSheetBody> {
   String? _selectedTargetAlbumId;
   String? _lastMarkedBatchId;
   List<String> _lastMarkedPhotoIds = const <String>[];
+
+  ImportTriageBatch? _latestPendingBatch(List<ImportTriageBatch> batches) {
+    for (final batch in batches.reversed) {
+      if (batch.pendingPhotoIds.isNotEmpty) return batch;
+    }
+    return batches.isEmpty ? null : batches.last;
+  }
 
   @override
   void initState() {
@@ -186,7 +200,7 @@ class _V124ImportTriageSheetBodyState extends State<V124ImportTriageSheetBody> {
     try {
       final list = await widget.triageStore.visibleBatches(_canViewPhotoId);
       if (!mounted || epoch != _loadEpoch) return;
-      final activeBatch = list.isNotEmpty ? list.last : null;
+      final activeBatch = _latestPendingBatch(list);
       final validPendingIds = activeBatch == null
           ? const <String>{}
           : activeBatch.pendingPhotoIds.toSet();
@@ -214,21 +228,83 @@ class _V124ImportTriageSheetBodyState extends State<V124ImportTriageSheetBody> {
   bool _isSharedAlbum(String albumId) {
     final space = widget.coupleSpaceStore;
     if (space == null || !space.isPaired) return false;
-    final rec = space.mergeEngine.albumForMedia(albumId);
-    return rec?.layer == SpaceIsolationLayer.shared;
+    return widget.bridge?.layerForAlbum(albumId) == SpaceIsolationLayer.shared;
   }
 
   bool _hasSharedMoveAuthorization(String targetAlbumId) {
-    if (!_isSharedAlbum(targetAlbumId)) return true;
     final space = widget.coupleSpaceStore;
-    return space != null &&
-        space.isPaired &&
-        !space.loadFailed &&
-        !space.isStorageFrozen &&
-        !space.isCurrentDeviceRevoked &&
-        !space.isAuthorizationUnverified &&
-        !space.isOutboundSyncBlocked &&
-        space.space.partner != null;
+    if (space != null &&
+        (!space.isLoaded ||
+            space.loadFailed ||
+            space.isStorageFrozen ||
+            space.isCurrentDeviceRevoked ||
+            space.isAuthorizationUnverified)) {
+      return false;
+    }
+    if (space == null || !space.isPaired) {
+      return widget.bridge?.coupleSpaceStore.isPaired != true;
+    }
+    final bridge = widget.bridge;
+    if (bridge == null ||
+        !identical(bridge.coupleSpaceStore, space) ||
+        !identical(bridge.libraryStore, widget.libraryStore)) {
+      return false;
+    }
+    return switch (bridge.layerForAlbum(targetAlbumId)) {
+      SpaceIsolationLayer.personal => true,
+      SpaceIsolationLayer.shared => space.space.partner != null,
+      SpaceIsolationLayer.surpriseDraft => false,
+    };
+  }
+
+  Future<void> _reselectSources() async {
+    final summary = widget.coordinator.state.lastSummary;
+    final result = await showLocalMediaPickerPage(
+      context,
+      theme: widget.theme,
+      libraryStore: widget.libraryStore,
+      initialAlbumId: summary?.targetAlbumId,
+      enableBackgroundImport: true,
+      importCoordinator: widget.coordinator,
+    );
+    if (!mounted ||
+        result == null ||
+        result.queuedInBackground ||
+        result.records.isEmpty) {
+      return;
+    }
+    if (widget.libraryStore.albumById(result.targetAlbumId) == null) {
+      GlassToast.show(
+        context,
+        '目标相册已移除，请重新选择相册',
+        theme: widget.theme,
+        icon: Icons.info_outline_rounded,
+      );
+      return;
+    }
+    try {
+      await widget.libraryStore.addPhotosToAlbum(
+        result.targetAlbumId,
+        result.records,
+      );
+      if (mounted) {
+        await saveImportedPhotos(
+          context,
+          widget.libraryStore,
+          result.records,
+          theme: widget.theme,
+        );
+      }
+    } catch (_) {
+      if (mounted) {
+        GlassToast.show(
+          context,
+          '重新选择的照片导入失败，请稍后重试',
+          theme: widget.theme,
+          icon: Icons.error_outline_rounded,
+        );
+      }
+    }
   }
 
   int _countNewlySharedPhotos(List<String> photoIds, String targetAlbumId) {
@@ -345,6 +421,15 @@ class _V124ImportTriageSheetBodyState extends State<V124ImportTriageSheetBody> {
         );
       }
       await _reloadBatches();
+    } catch (_) {
+      if (mounted) {
+        GlassToast.show(
+          context,
+          '撤销整理标记失败，请稍后重试',
+          theme: widget.theme,
+          icon: Icons.error_outline_rounded,
+        );
+      }
     } finally {
       if (mounted) setState(() => _mutating = false);
     }
@@ -356,7 +441,44 @@ class _V124ImportTriageSheetBodyState extends State<V124ImportTriageSheetBody> {
   ) async {
     if (_mutating || request.photoIds.isEmpty) return;
     final targetAlbum = widget.libraryStore.albumById(request.targetAlbumId);
+    final space = widget.coupleSpaceStore;
+    final selected = _selectedPhotoIds;
+    final selectedForRequest = <String>{
+      ...request.photoIds,
+      ...request.excludedHiddenPhotoIds,
+    };
+    final pending = _latestPendingBatch(_batches);
+    final visibleSelected = selected.where((id) {
+      final entry = _findPublicEntryById(id);
+      return entry != null && (!_onlyLiveFilter || entry.photo.isLivePhoto);
+    }).toSet();
+    final hiddenSelected = selected.difference(visibleSelected);
+    final onlyVisible = _onlyVisibleAssignMode && hiddenSelected.isNotEmpty;
+    final expected = onlyVisible ? visibleSelected : selected;
+    final expectedExcluded = onlyVisible ? hiddenSelected : <String>{};
+    final currentPartner = space?.space.partner?.memberId;
     if (targetAlbum == null ||
+        _loadingBatches ||
+        pending?.id != batch.id ||
+        pending == null ||
+        !pending.pendingPhotoIds.toSet().containsAll(selected) ||
+        _selectedTargetAlbumId != request.targetAlbumId ||
+        request.onlyVisibleMode != onlyVisible ||
+        request.excludedHiddenPhotoIds.length != expectedExcluded.length ||
+        !request.excludedHiddenPhotoIds.toSet().containsAll(expectedExcluded) ||
+        request.isSharedAlbum != _isSharedAlbum(request.targetAlbumId) ||
+        (request.isSharedAlbum && request.partnerMemberId != currentPartner) ||
+        selectedForRequest.length != selected.length ||
+        !selectedForRequest.containsAll(selected) ||
+        request.photoIds.toSet().length != request.photoIds.length ||
+        request.photoIds.length != expected.length ||
+        !request.photoIds.toSet().containsAll(expected) ||
+        (request.isSharedAlbum &&
+            request.newlySharedPhotoCount !=
+                _countNewlySharedPhotos(
+                  request.photoIds,
+                  request.targetAlbumId,
+                )) ||
         !_hasSharedMoveAuthorization(request.targetAlbumId)) {
       GlassToast.show(
         context,
@@ -402,12 +524,26 @@ class _V124ImportTriageSheetBodyState extends State<V124ImportTriageSheetBody> {
         );
       }
       await widget.libraryStore.flushChanges();
-      await widget.triageStore.setCompleted(
+      final destination = widget.libraryStore.albumById(request.targetAlbumId);
+      final destinationIds = destination?.photos
+          .map((photo) => photo.id)
+          .toSet();
+      if (widget.libraryStore.isStorageFrozen ||
+          destinationIds == null ||
+          !destinationIds.containsAll(authorizedIds)) {
+        throw StateError(
+          'Destination could not be verified after moving photos',
+        );
+      }
+      final completed = await widget.triageStore.setCompleted(
         batchId: batch.id,
         photoIds: authorizedIds,
         completed: true,
         canView: _canViewPhotoId,
       );
+      if (completed != authorizedIds.length) {
+        throw StateError('Could not verify all triage completion updates');
+      }
       if (!mounted) return;
       _selectedPhotoIds.removeAll(authorizedIds);
       _lastMarkedBatchId = batch.id;
@@ -423,7 +559,7 @@ class _V124ImportTriageSheetBodyState extends State<V124ImportTriageSheetBody> {
       if (mounted) {
         GlassToast.show(
           context,
-          '归册保存失败，已保留待整理状态',
+          '归册或整理进度未能完全确认，请检查目标相册与待整理列表',
           theme: widget.theme,
           icon: Icons.error_outline_rounded,
         );
@@ -437,10 +573,9 @@ class _V124ImportTriageSheetBodyState extends State<V124ImportTriageSheetBody> {
     final state = widget.coordinator.state;
     final summary = state.lastSummary;
     if (summary == null) return null;
-    final unknownCount = (summary.totalRequested -
-            summary.succeededCount -
-            summary.failedCount)
-        .clamp(0, summary.totalRequested);
+    final unknownCount =
+        (summary.totalRequested - summary.succeededCount - summary.failedCount)
+            .clamp(0, summary.totalRequested);
     final bool canRetry =
         !state.isActive &&
         !summary.persistenceFailed &&
@@ -469,7 +604,7 @@ class _V124ImportTriageSheetBodyState extends State<V124ImportTriageSheetBody> {
     final theme = widget.theme;
     final reduceMotion = AppMotion.reduceMotionOf(context);
     final report = _buildImportReportView();
-    final activeBatch = _batches.isNotEmpty ? _batches.last : null;
+    final activeBatch = _latestPendingBatch(_batches);
 
     // 构造当前待整理批次的按日期分组与可见选中集合
     final entriesByDate = <String, List<LibraryPhotoEntry>>{};
@@ -517,10 +652,11 @@ class _V124ImportTriageSheetBodyState extends State<V124ImportTriageSheetBody> {
         _selectedPhotoIds.isNotEmpty) {
       final bool useOnlyVisible =
           _onlyVisibleAssignMode && hiddenSelectedIds.isNotEmpty;
-      final List<String> included = (useOnlyVisible
-              ? visibleSelectedIds.toList()
-              : _selectedPhotoIds.toList())
-        ..sort();
+      final List<String> included =
+          (useOnlyVisible
+                ? visibleSelectedIds.toList()
+                : _selectedPhotoIds.toList())
+            ..sort();
       final List<String> excluded = useOnlyVisible
           ? (hiddenSelectedIds.toList()..sort())
           : const <String>[];
@@ -563,8 +699,10 @@ class _V124ImportTriageSheetBodyState extends State<V124ImportTriageSheetBody> {
         errorText: '待整理进度读取失败，原有照片与进度记录均已保留。',
       );
     } else if (activeBatch == null || activeBatch.pendingPhotoIds.isEmpty) {
-      triageData = const V124TriageBatchViewData(
+      triageData = V124TriageBatchViewData(
         status: V124TriageBatchStatus.empty,
+        canUndoLastMark:
+            _lastMarkedBatchId != null && _lastMarkedPhotoIds.isNotEmpty,
       );
     } else {
       final totalInBatch =
@@ -580,8 +718,7 @@ class _V124ImportTriageSheetBodyState extends State<V124ImportTriageSheetBody> {
         selectedPhotoIds: Set<String>.unmodifiable(_selectedPhotoIds),
         visibleSelectedPhotoIds: Set<String>.unmodifiable(visibleSelectedIds),
         canUndoLastMark:
-            _lastMarkedBatchId == activeBatch.id &&
-            _lastMarkedPhotoIds.isNotEmpty,
+            _lastMarkedBatchId != null && _lastMarkedPhotoIds.isNotEmpty,
         dateGroups: dateGroups,
         assignPreview: assignPreview,
       );
@@ -667,7 +804,9 @@ class _V124ImportTriageSheetBodyState extends State<V124ImportTriageSheetBody> {
             importReport: report,
             triageBatch: triageData,
             onRetryFailedTask: _handleRetryFailedTask,
-            onReselectExpiredSources: widget.onReselectExpiredSources,
+            onReselectExpiredSources:
+                widget.onReselectExpiredSources ??
+                () => unawaited(_reselectSources()),
             onToggleDateSelectAll: activeBatch == null
                 ? null
                 : (dayKey) {

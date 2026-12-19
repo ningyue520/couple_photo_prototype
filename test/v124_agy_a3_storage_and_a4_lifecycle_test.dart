@@ -14,6 +14,7 @@ import 'package:couple_photo_prototype/services/memory_interaction_store.dart';
 import 'package:couple_photo_prototype/services/rituals_store.dart';
 import 'package:couple_photo_prototype/theme/app_theme.dart';
 import 'package:couple_photo_prototype/widgets/gallery_settings_sheet.dart';
+import 'package:couple_photo_prototype/widgets/gallery_photo_card.dart';
 import 'package:flutter/scheduler.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
@@ -452,6 +453,12 @@ void main() {
           interactionStore: s.interactions,
         ),
         onInsidePage: (tester, round) async {
+          final card = find.byType(GalleryPhotoCard).first;
+          await tester.ensureVisible(card);
+          await tester.pumpAndSettle();
+          await tester.longPress(card);
+          await tester.pumpAndSettle();
+          expect(find.text('已选 1 帧'), findsOneWidget);
           final scrollable = find.byType(Scrollable);
           if (scrollable.evaluate().isNotEmpty) {
             await tester.fling(scrollable.first, const Offset(0, -240), 700);
