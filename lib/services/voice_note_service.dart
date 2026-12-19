@@ -421,6 +421,7 @@ class VoiceNoteService {
     int maxDurationMs = VoiceNoteAttachment.maxDurationMs,
     String authorLabel = '',
   }) async {
+    if (_disposed) return (ok: false, errorCode: 'cancelled');
     final cleanTarget = targetKey.trim();
     final clampedMax = maxDurationMs.clamp(
       VoiceNoteAttachment.minDurationMs,
@@ -432,6 +433,7 @@ class VoiceNoteService {
     if (_playbackStateNotifier.value.playingFileName != null ||
         _playbackStateNotifier.value.isPlaying) {
       await stopPlayback();
+      if (_disposed) return (ok: false, errorCode: 'cancelled');
     }
 
     final delegate = testDelegate;
@@ -440,6 +442,7 @@ class VoiceNoteService {
         targetKey: cleanTarget,
         maxDurationMs: clampedMax,
       );
+      if (_disposed) return (ok: false, errorCode: 'cancelled');
       if (res.ok) {
         _recordStateNotifier.value = VoiceRecordState(
           isRecording: true,
@@ -466,6 +469,7 @@ class VoiceNoteService {
         'startRecording',
         <String, dynamic>{'maxDurationMs': clampedMax},
       );
+      if (_disposed) return (ok: false, errorCode: 'cancelled');
       final parsed = _parseOkAndError(raw, fallbackError: 'record_failed');
       if (parsed.ok) {
         _recordStateNotifier.value = VoiceRecordState(
@@ -486,6 +490,7 @@ class VoiceNoteService {
       );
       return (ok: false, errorCode: parsed.errorCode);
     } on MissingPluginException {
+      if (_disposed) return (ok: false, errorCode: 'cancelled');
       _recordStateNotifier.value = VoiceRecordState(
         isRecording: false,
         activeTargetKey: cleanTarget,
@@ -493,6 +498,7 @@ class VoiceNoteService {
       );
       return (ok: false, errorCode: 'unsupported');
     } on PlatformException catch (error) {
+      if (_disposed) return (ok: false, errorCode: 'cancelled');
       final code = _sanitizeErrorCode(error.code, fallback: 'record_failed');
       _recordError('start_recording', code);
       _recordStateNotifier.value = VoiceRecordState(
@@ -507,6 +513,7 @@ class VoiceNoteService {
   /// 结束当前录音并提交落盘，时长不足 1 秒时自动丢弃并返回 `errorCode: 'too_short'`。
   Future<({bool ok, VoiceNoteAttachment? note, String? errorCode})>
   stopRecording({String authorLabel = ''}) async {
+    if (_disposed) return (ok: false, note: null, errorCode: 'cancelled');
     final resolvedAuthor = authorLabel.trim().isNotEmpty
         ? authorLabel.trim()
         : _pendingAuthorLabel;
@@ -515,6 +522,13 @@ class VoiceNoteService {
     final delegate = testDelegate;
     if (delegate != null) {
       final res = await delegate.stopRecording(authorLabel: resolvedAuthor);
+      if (_disposed) {
+        if (res.ok && res.note != null &&
+            res.note!.durationMs < VoiceNoteAttachment.minDurationMs) {
+          return (ok: false, note: null, errorCode: 'too_short');
+        }
+        return res;
+      }
       if (res.ok && res.note != null) {
         if (res.note!.durationMs < VoiceNoteAttachment.minDurationMs) {
           _recordStateNotifier.value = VoiceRecordState(
@@ -541,6 +555,22 @@ class VoiceNoteService {
 
     try {
       final raw = await _methodChannel.invokeMethod<Object?>('stopRecording');
+      if (_disposed) {
+        if (raw is Map && raw['ok'] == true) {
+          final duration = raw['durationMs'];
+          if (duration is num && duration.isFinite &&
+              duration.toInt() < VoiceNoteAttachment.minDurationMs) {
+            final strayName = raw['voiceFileName']?.toString() ?? '';
+            if (VoiceNoteAttachment.isValidFileName(strayName)) {
+              unawaited(deleteVoiceFile(strayName));
+            }
+            return (ok: false, note: null, errorCode: 'too_short');
+          }
+          final note = _parseAttachmentFromNativeMap(raw, authorLabel: resolvedAuthor);
+          if (note != null) return (ok: true, note: note, errorCode: null);
+        }
+        return (ok: false, note: null, errorCode: 'cancelled');
+      }
       if (raw is! Map) {
         _recordStateNotifier.value = VoiceRecordState(
           isRecording: false,
@@ -595,6 +625,7 @@ class VoiceNoteService {
       _recordStateNotifier.value = VoiceRecordState.idle;
       return (ok: true, note: note, errorCode: null);
     } on MissingPluginException {
+      if (_disposed) return (ok: false, note: null, errorCode: 'cancelled');
       _recordStateNotifier.value = VoiceRecordState(
         isRecording: false,
         activeTargetKey: previousTarget,
@@ -602,6 +633,7 @@ class VoiceNoteService {
       );
       return (ok: false, note: null, errorCode: 'unsupported');
     } on PlatformException catch (error) {
+      if (_disposed) return (ok: false, note: null, errorCode: 'cancelled');
       final code = _sanitizeErrorCode(error.code, fallback: 'record_failed');
       _recordError('stop_recording', code);
       _recordStateNotifier.value = VoiceRecordState(
@@ -615,6 +647,7 @@ class VoiceNoteService {
 
   /// 取消当前录音并清理临时文件。
   Future<void> cancelRecording() async {
+    if (_disposed) return;
     _recordStateNotifier.value = VoiceRecordState.idle;
     final delegate = testDelegate;
     if (delegate != null) {
@@ -640,6 +673,7 @@ class VoiceNoteService {
     bool isVault = false,
     String? vaultId,
   }) async {
+    if (_disposed) return false;
     if (!VoiceNoteAttachment.isValidFileName(note.voiceFileName)) {
       return false;
     }
@@ -667,6 +701,7 @@ class VoiceNoteService {
         isVault: isVault,
         vaultId: cleanVaultId,
       );
+      if (_disposed) return false;
       if (playGen != _playGeneration || _recordStateNotifier.value.isRecording) {
         if (started) {
           unawaited(delegate.stopPlayback().catchError((Object _) {}));
@@ -711,6 +746,7 @@ class VoiceNoteService {
         },
       );
       final ok = _parseBoolResult(raw, mapKey: 'ok');
+      if (_disposed) return false;
       if (playGen != _playGeneration || _recordStateNotifier.value.isRecording) {
         if (ok) {
           unawaited(
@@ -753,6 +789,7 @@ class VoiceNoteService {
 
   /// 暂停当前留声播放。
   Future<void> pause() async {
+    if (_disposed) return;
     _playGeneration++;
     final current = _playbackStateNotifier.value;
     if (current.playingFileName != null && current.isPlaying) {
@@ -776,6 +813,7 @@ class VoiceNoteService {
 
   /// 跳转当前留声播放进度（毫秒）。
   Future<void> seek(int positionMs) async {
+    if (_disposed) return;
     final current = _playbackStateNotifier.value;
     final clamped = current.durationMs > 0
         ? positionMs.clamp(0, current.durationMs)
@@ -804,6 +842,7 @@ class VoiceNoteService {
 
   /// 停止留声播放并释放音频焦点与暗室临时解密缓存。
   Future<void> stopPlayback() async {
+    if (_disposed) return;
     _playGeneration++;
     final current = _playbackStateNotifier.value;
     if (current.playingFileName != null || current.isPlaying) {
@@ -1195,6 +1234,7 @@ class VoiceNoteService {
       return;
     }
     _disposed = true;
+    _playGeneration++;
     final sub = _eventSubscription;
     _eventSubscription = null;
     if (sub != null) {

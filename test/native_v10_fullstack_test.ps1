@@ -111,6 +111,16 @@ class JSONObject {
     private val map = LinkedHashMap<String, Any?>()
     fun put(key: String, value: Any?): JSONObject { if (value == null) map.remove(key) else map[key] = value; return this }
     fun has(key: String): Boolean = map.containsKey(key)
+    fun keys(): MutableIterator<String> = map.keys.iterator()
+    fun optBoolean(key: String, fallback: Boolean = false): Boolean = when (val v = map[key]) {
+        is Boolean -> v
+        is String -> when {
+            v.equals("true", ignoreCase = true) -> true
+            v.equals("false", ignoreCase = true) -> false
+            else -> fallback
+        }
+        else -> fallback
+    }
     fun isNull(key: String): Boolean = !map.containsKey(key) || map[key] == null || map[key] === NULL
     fun optString(key: String, fallback: String = ""): String = map[key]?.takeIf { it !== NULL }?.toString() ?: fallback
     fun optInt(key: String, fallback: Int = 0): Int = when (val v = map[key]) {
@@ -706,6 +716,7 @@ object V10FullstackNativeTest {
                                 put("path", "/data/files/user_photos/a.photo")
                                 put("focusX", 0.35)
                                 put("focusY", -1.8) // 应钳制到 -1.0
+                                put("widgetDelivery", true)
                             },
                         )
                     },
@@ -717,6 +728,10 @@ object V10FullstackNativeTest {
                 parsed.photos.size == 1 &&
                     abs((parsed.photos[0].focusX ?: 99f) - 0.35f) < 0.001f &&
                     abs((parsed.photos[0].focusY ?: 99f) - (-1.0f)) < 0.001f,
+            )
+            assertTrue(
+                "Widget snapshot sanitizer preserves delivery flag",
+                parsed.photos.single().widgetDelivery,
             )
         }
 

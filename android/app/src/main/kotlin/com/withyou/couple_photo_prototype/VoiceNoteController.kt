@@ -346,7 +346,8 @@ class VoiceNoteController(
         stopPlaybackInternal(emitCompleted = false, reason = "disposed")
         purgeVaultVoiceTempBestEffort()
         eventSink = null
-        ioExecutor.shutdownNow()
+        // Drain accepted channel replies and the queued vault purge off the UI thread.
+        ioExecutor.shutdown()
     }
 
     // =========================================================================

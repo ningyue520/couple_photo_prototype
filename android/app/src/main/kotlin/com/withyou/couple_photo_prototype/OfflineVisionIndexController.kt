@@ -65,7 +65,8 @@ class OfflineVisionIndexController(
 
     private val appContext = activity.applicationContext
     private val mainHandler = Handler(Looper.getMainLooper())
-    private val searchIndexDb by lazy { LibrarySearchIndexDb(appContext) }
+    private val searchIndexDelegate = lazy { LibrarySearchIndexDb(appContext) }
+    private val searchIndexDb by searchIndexDelegate
 
     private val visionExecutor = Executors.newSingleThreadExecutor { runnable ->
         Thread({
@@ -93,35 +94,38 @@ class OfflineVisionIndexController(
     }
 
     private val ocrIdleLock = Any()
-    private val pendingOcrIdleRunnables = ArrayList<Runnable>()
+    private val idleActions = java.util.ArrayDeque<Pair<Long, () -> Unit>>()
+    private val idleClose = object : Runnable {
+        override fun run() {
+            val action = synchronized(ocrIdleLock) {
+                val pending = idleActions.peekFirst() ?: return
+                // A new lease can replace the deadline after this callback was dequeued.
+                if (android.os.SystemClock.uptimeMillis() < pending.first) return
+                idleActions.removeFirst()
+                idleActions.peekFirst()?.let { mainHandler.postAtTime(this, it.first) }
+                pending.second
+            }
+            if (disposed.get()) return
+            try {
+                indexDbExecutor.execute { if (!disposed.get()) runCatching { action() } }
+            } catch (_: java.util.concurrent.RejectedExecutionException) {
+                // Disposal closes the recognizer on the vision executor.
+            }
+        }
+    }
 
     private val ocrDelegate = lazy {
         OfflineOcrTextController(appContext.filesDir, searchIndexDb, storageGate, ::ocrPaused) { delay, action ->
-            if (disposed.get()) return@OfflineOcrTextController
-            val task = object : Runnable {
-                override fun run() {
-                    synchronized(ocrIdleLock) { pendingOcrIdleRunnables.remove(this) }
-                    if (disposed.get()) return
-                    try {
-                        indexDbExecutor.execute {
-                            if (!disposed.get()) {
-                                runCatching { action() }
-                            }
-                        }
-                    } catch (_: java.util.concurrent.RejectedExecutionException) {
-                    }
-                }
-            }
             synchronized(ocrIdleLock) {
-                if (delay <= 5_000L) {
-                    for (existing in pendingOcrIdleRunnables) {
-                        mainHandler.removeCallbacks(existing)
-                    }
-                    pendingOcrIdleRunnables.clear()
-                }
                 if (!disposed.get()) {
-                    pendingOcrIdleRunnables.add(task)
-                    mainHandler.postDelayed(task, delay)
+                    // Keep the 10-second retry but schedule only one callback at a time.
+                    if (delay <= 5_000L) {
+                        mainHandler.removeCallbacks(idleClose)
+                        idleActions.clear()
+                    }
+                    val deadline = android.os.SystemClock.uptimeMillis() + delay
+                    idleActions.addLast(deadline to action)
+                    if (idleActions.size == 1) mainHandler.postAtTime(idleClose, deadline)
                 }
             }
         }
@@ -225,10 +229,8 @@ class OfflineVisionIndexController(
         userPaused.set(true)
         hostPaused.set(true)
         synchronized(ocrIdleLock) {
-            for (pending in pendingOcrIdleRunnables) {
-                mainHandler.removeCallbacks(pending)
-            }
-            pendingOcrIdleRunnables.clear()
+            mainHandler.removeCallbacksAndMessages(null)
+            idleActions.clear()
         }
         try {
             visionExecutor.execute {
@@ -243,7 +245,7 @@ class OfflineVisionIndexController(
         visionExecutor.shutdown()
         try {
             indexDbExecutor.execute {
-                try { searchIndexDb.close() } catch (_: Throwable) {}
+                try { if (searchIndexDelegate.isInitialized()) searchIndexDb.close() } catch (_: Throwable) {}
             }
         } catch (_: java.util.concurrent.RejectedExecutionException) {
         }
@@ -802,12 +804,11 @@ class OfflineVisionIndexController(
     }
 
     private fun postResult(result: MethodChannel.Result, value: Any?) {
-        mainHandler.post {
-            if (!disposed.get()) {
-                try {
-                    result.success(value)
-                } catch (_: Throwable) {
-                }
+        // Replies belong to the caller, not to the cancellable idle handler.
+        activity.runOnUiThread {
+            runCatching {
+                if (disposed.get()) result.error("cancelled", "Vision controller disposed", null)
+                else result.success(value)
             }
         }
     }

@@ -41,13 +41,16 @@ extension CoupleLibraryBridgePart04 on CoupleLibraryBridge {
         coupleSpaceStore.space.spaceKeyVersion != sourceKeyVersion) {
       return false;
     }
+    // A retained private album can recover its original, but must not fetch
+    // a separate motion track after sharing stops.
     final myId = coupleSpaceStore.myMemberId.trim();
     if (linkedPhotoId != null && linkedPhotoId.isNotEmpty) {
       final current = coupleSpaceStore.mergeEngine.photoForMedia(linkedPhotoId);
       if (current == null ||
           current.isTrashed ||
           current.layer != SpaceIsolationLayer.shared ||
-          layerForAlbum(current.albumId) != SpaceIsolationLayer.shared ||
+          (tier == SyncBlobTier.motion &&
+              layerForAlbum(current.albumId) != SpaceIsolationLayer.shared) ||
           isPhotoHiddenForMe(current.photoId) ||
           !current.isVisibleTo(myId)) {
         return false;
@@ -68,7 +71,8 @@ extension CoupleLibraryBridgePart04 on CoupleLibraryBridge {
     if (matched != null) {
       if (matched.isTrashed ||
           matched.layer != SpaceIsolationLayer.shared ||
-          layerForAlbum(matched.albumId) != SpaceIsolationLayer.shared ||
+          (tier == SyncBlobTier.motion &&
+              layerForAlbum(matched.albumId) != SpaceIsolationLayer.shared) ||
           isPhotoHiddenForMe(matched.photoId) ||
           !matched.isVisibleTo(myId)) {
         return false;

@@ -1534,7 +1534,8 @@ class MainActivity : FlutterFragmentActivity() {
             walUpdatedAtMs = walDoc?.updatedAtMs ?: 0L,
             jsonContent = diskOutcome.content,
             jsonValid = diskValid,
-            jsonLastModifiedMs = if (file.isFile) file.lastModified() else 0L,
+            jsonLastModifiedMs = if (diskOutcome.recoveredFromBackup) backup.lastModified() else file.lastModified(),
+            recoveredFromBackup = diskOutcome.recoveredFromBackup,
             jsonFileExists = file.exists() || backup.exists(),
             walStaleFlagged = walStaleFlagged,
         )

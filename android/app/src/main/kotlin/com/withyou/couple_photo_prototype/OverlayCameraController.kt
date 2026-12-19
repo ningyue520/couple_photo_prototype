@@ -602,11 +602,18 @@ class OverlayCameraController(
                         .build()
 
                     preview.setSurfaceProvider(mainExecutor) { request ->
+                        if (disposed || openGen != cameraSessionGeneration.get()) {
+                            request.willNotProvideSurface()
+                            return@setSurfaceProvider
+                        }
                         val res = request.resolution
                         lastBufferWidth = res.width
                         lastBufferHeight = res.height
 
                         request.setTransformationInfoListener(mainExecutor) { info ->
+                            if (disposed || openGen != cameraSessionGeneration.get()) {
+                                return@setTransformationInfoListener
+                            }
                             lastRotationDegrees = info.rotationDegrees
                             emitTransformEvent(
                                 rotationDegrees = info.rotationDegrees,
@@ -1007,6 +1014,7 @@ class OverlayCameraController(
     }
 
     private fun releaseCamera(clearCache: Boolean) {
+        cameraSessionGeneration.incrementAndGet()
         disableOrientationListener()
         try {
             cameraProvider?.unbindAll()

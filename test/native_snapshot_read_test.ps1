@@ -1,10 +1,13 @@
 $ErrorActionPreference = 'Stop'
 $root = Split-Path -Parent $PSScriptRoot
-$source = Get-Content -Raw (Join-Path $root 'android/app/src/main/kotlin/com/withyou/couple_photo_prototype/MainActivity.kt')
-$start = $source.IndexOf('    private data class ReadOutcome')
+$source = Get-Content -Raw -Encoding UTF8 (Join-Path $root 'android/app/src/main/kotlin/com/withyou/couple_photo_prototype/MainActivity.kt')
+$specSource = Get-Content -Raw -Encoding UTF8 (Join-Path $root 'android/app/src/main/kotlin/com/withyou/couple_photo_prototype/LibraryStateDb.kt')
+$spec = [regex]::Match($specSource, '(?ms)^object LibraryStateWalSpec \{.*?^\}').Value
+if (!$spec) { throw 'Snapshot spec not found' }
+$start = $source.IndexOf('    private fun isValidJsonObject')
 $end = $source.IndexOf('    private fun sanitizeStorageFileName', $start)
 if ($start -lt 0 -or $end -lt 0) { throw 'Snapshot reader not found' }
-$reader = $source.Substring($start, $end - $start)
+$reader = $spec + [Environment]::NewLine + $source.Substring($start, $end - $start)
 $cache = Join-Path $env:USERPROFILE '.gradle/caches/modules-2/files-2.1'
 function Find-Jar($group, $name, $version) {
     $dir = Join-Path $cache "$group/$name/$version"
@@ -25,7 +28,16 @@ $temp = Join-Path ([IO.Path]::GetTempPath()) ('snapshot-test-' + [guid]::NewGuid
 New-Item -ItemType Directory $temp | Out-Null
 try {
     $harness = @'
-import java.io.File
+import java.io.*
+import java.security.MessageDigest
+import java.nio.charset.StandardCharsets
+
+object ErrorClassifier {
+    const val CODE_IO_ERROR = "io_error"
+    const val CODE_CORRUPT_STATE = "corrupt_state"
+    fun classify(error: Throwable, fallback: String) = fallback
+}
+
 
 // The production validation uses Android JSONObject; these controlled fixtures
 // only need an object and an incomplete object to exercise the read flow.

@@ -24,6 +24,20 @@ class V124Batch2WalAndLifecycleTest {
     }
 
     @Test
+    fun committedPrimaryWinsAfterClockRollbackButOlderBackupDoesNot() {
+        val old = """{"rev":1}"""
+        val latest = """{"rev":2}"""
+        fun read(backup: Boolean) = LibraryStateWalSpec.selectPreferredContent(
+            walContent = old, walSha256 = LibraryStateWalSpec.computeSha256Hex(old),
+            walUpdatedAtMs = 5000L, jsonContent = latest, jsonValid = true,
+            jsonLastModifiedMs = 1000L, recoveredFromBackup = backup,
+        )
+        assertEquals(latest, read(false).content)
+        assertTrue(read(false).needsWalBackfill)
+        assertEquals(old, read(true).content)
+    }
+
+    @Test
     fun sameTimestampSameLengthDifferentContentRejectsWalFastPath() {
         withSandbox { dir ->
             val primary = File(dir, "library_state.json")

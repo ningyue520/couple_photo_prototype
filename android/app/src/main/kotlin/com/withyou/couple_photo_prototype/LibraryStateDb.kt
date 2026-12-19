@@ -425,7 +425,7 @@ object LibraryStateWalSpec {
      * - 校验 WAL 完整性（JSON 外形 + SHA-256）；
      * - 若明确传入 `jsonFileExists = false`（磁盘上无该状态文件，例如整库恢复移除了可选 JSON），
      *   严禁凭残留旧 WAL 幽灵复活，直接返回 `NONE`；
-     * - 若磁盘 JSON 存在且有效，且其内容与 WAL 不同且不旧于 WAL（消除 1.5s 墙钟宽容窗压制最新落盘漏洞），
+     * - 若磁盘 JSON 存在且有效，且其内容与 WAL 不同，主文件提交优先于镜像的墙钟时间，
      *   则优先采信磁盘 JSON 并标记回灌 WAL；
      * - 若 WAL 完整有效且内容一致或磁盘 JSON 已损坏（`jsonFileExists == true && !jsonValid`），
      *   命中 WAL 并由健康 WAL 兜底挽救。
@@ -439,6 +439,7 @@ object LibraryStateWalSpec {
         jsonLastModifiedMs: Long,
         jsonFileExists: Boolean = true,
         walStaleFlagged: Boolean = false,
+        recoveredFromBackup: Boolean = false,
     ): StorageReadDecision {
         val walValid = !walStaleFlagged &&
             walContent != null &&
@@ -459,7 +460,8 @@ object LibraryStateWalSpec {
             val jsonDiffersAndCurrent = jsonValid &&
                 !jsonContent.isNullOrEmpty() &&
                 jsonContent != safeWalContent &&
-                (jsonLastModifiedMs >= walUpdatedAtMs || jsonLastModifiedMs == 0L)
+                // A commit can precede a crash before the old mirror is invalidated.
+                (!recoveredFromBackup || jsonLastModifiedMs >= walUpdatedAtMs)
             if (jsonDiffersAndCurrent) {
                 return StorageReadDecision(
                     source = ReadSource.JSON_PRIMARY,
@@ -624,12 +626,12 @@ class LibraryStateDb(context: Context) : SQLiteOpenHelper(
                     put("revision", nextRev)
                     put("updated_at_ms", updatedAtMs)
                 }
-                db.insertWithOnConflict(
+                check(db.insertWithOnConflict(
                     LibraryStateWalSpec.TABLE_DOCUMENTS,
                     null,
                     values,
                     SQLiteDatabase.CONFLICT_REPLACE,
-                )
+                ) != -1L) { "WAL insert failed" }
                 db.setTransactionSuccessful()
             } finally {
                 db.endTransaction()
@@ -689,12 +691,12 @@ class LibraryStateDb(context: Context) : SQLiteOpenHelper(
                         put("revision", nextRev)
                         put("updated_at_ms", updatedAtMs)
                     }
-                    db.insertWithOnConflict(
+                    check(db.insertWithOnConflict(
                         LibraryStateWalSpec.TABLE_DOCUMENTS,
                         null,
                         values,
                         SQLiteDatabase.CONFLICT_REPLACE,
-                    )
+                    ) != -1L) { "WAL insert failed" }
                     written++
                 }
                 db.setTransactionSuccessful()
