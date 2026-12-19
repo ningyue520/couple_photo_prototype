@@ -191,6 +191,10 @@ extension CoupleLibraryBridgeMotion on CoupleLibraryBridge {
             hash,
             meta,
           )) {
+        final leakedMotionPath = (meta?['motionVideoPath'] as String?)?.trim() ?? '';
+        if (leakedMotionPath.isNotEmpty && !valid()) {
+          _deleteUnauthorizedPersistedFile(leakedMotionPath);
+        }
         return;
       }
       final interactions = interactionStore;

@@ -395,7 +395,7 @@ object VoiceNoteSupport {
         }
     }
 
-    private fun publicVoiceDirectory(dir: File): File? {
+    internal fun publicVoiceDirectory(dir: File): File? {
         val parent = dir.absoluteFile.parentFile?.canonicalFile ?: return null
         val expected = File(parent, USER_VOICE_DIR_NAME)
         return expected.takeIf { dir.name == USER_VOICE_DIR_NAME && dir.canonicalFile == expected }

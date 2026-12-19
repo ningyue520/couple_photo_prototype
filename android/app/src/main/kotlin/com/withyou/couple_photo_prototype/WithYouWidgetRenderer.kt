@@ -58,6 +58,45 @@ object WithYouWidgetRenderer {
         }
     }
 
+    /**
+     * 精准驱逐与指定源文件路径对应的桌面小组件缩略图缓存（删图/移入暗室时经反射或直接调用）。
+     */
+    fun evictThumbForSourcePath(context: Context, sourcePath: String) {
+        val trimmed = sourcePath.trim()
+        if (trimmed.isEmpty()) return
+        try {
+            val dir = File(context.filesDir, WidgetSnapshotSupport.WIDGET_THUMBS_DIR_NAME)
+            if (!dir.isDirectory) return
+            val targetCanonical = runCatching { File(trimmed).canonicalPath }.getOrNull()
+            val snapshot = readSnapshotFromDisk(context)
+            val snapshots = listOf(snapshot) + snapshot.overrides.values.map { it.snapshot }
+            val keepNames = HashSet<String>()
+            var matchedAny = false
+            for (snap in snapshots) {
+                if (snap.privacyTextOnly) continue
+                for (entry in snap.photos) {
+                    val entryPath = entry.path.trim()
+                    if (!WidgetSnapshotSupport.isPublicSafePhotoPath(entryPath)) continue
+                    val entryCanonical = runCatching { File(entryPath).canonicalPath }.getOrNull()
+                    val isTarget = entryPath == trimmed ||
+                        (targetCanonical != null && entryCanonical != null && entryCanonical == targetCanonical)
+                    if (isTarget) {
+                        matchedAny = true
+                        File(dir, thumbFileNameFor(entry.id, entry.path)).delete()
+                    } else {
+                        keepNames.add(thumbFileNameFor(entry.id, entry.path))
+                    }
+                }
+            }
+            dir.listFiles()?.forEach { file ->
+                if (file.isFile && (file.name !in keepNames || (!matchedAny && keepNames.isEmpty()))) {
+                    file.delete()
+                }
+            }
+        } catch (_: Exception) {
+        }
+    }
+
     /** Remove revoked thumbnails before rendering; live thumbnails are decoded on demand. */
     fun syncThumbCacheForSnapshot(context: Context, snapshot: WidgetSnapshotSupport.WidgetSnapshotData) {
         val dir = widgetThumbsDir(context)

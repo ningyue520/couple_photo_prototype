@@ -108,12 +108,20 @@ def strip_comments_preserve_lines(source: str) -> str:
                 i += 1
             continue
         if ch == "/" and i + 1 < n and source[i + 1] == "*":
+            depth = 1
             i += 2
-            while i < n and not (source[i] == "*" and i + 1 < n and source[i + 1] == "/"):
+            while i < n and depth > 0:
+                if source[i] == "/" and i + 1 < n and source[i + 1] == "*":
+                    depth += 1
+                    i += 2
+                    continue
+                if source[i] == "*" and i + 1 < n and source[i + 1] == "/":
+                    depth -= 1
+                    i += 2
+                    continue
                 if source[i] == "\n":
                     out.append("\n")
                 i += 1
-            i += 2
             continue
         out.append(ch)
         i += 1
@@ -182,6 +190,19 @@ def _resolve_dart_channel_arg(
         return local_consts[arg]
     if arg in global_consts:
         return global_consts[arg]
+    # 支持常量与字面量拼接：'couple_photo_prototype/' + 'x' 或 _prefix + 'x' 或相邻字符串字面量
+    if "+" in arg:
+        parts = [p.strip() for p in arg.split("+")]
+        resolved_parts: List[str] = []
+        for p in parts:
+            v = _resolve_dart_channel_arg(p, local_consts, global_consts)
+            if v is None:
+                return None
+            resolved_parts.append(v)
+        return "".join(resolved_parts)
+    adj = re.findall(r"['\"]([^'\"]*)['\"]", arg)
+    if adj and re.fullmatch(r"(?:\s*['\"][^'\"]*['\"]\s*)+", arg):
+        return "".join(adj)
     return None
 
 
@@ -308,15 +329,28 @@ def _resolve_dynamic_dart_method_names(clean: str, call_pos: int, expr: str) -> 
             return set(branches)
 
     if re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*", expr):
-        # 2. 若 expr 是当前私有转发函数的第一个 String 参数，扫描全文件对该 helper 的全部调用
+        # 2. 若 expr 是当前私有转发函数的第一个 String 参数，扫描全文件对该 helper 的全部调用；
+        # 若任一调用点传入动态表达式（非字面量），绝不静默放行，返回 None 暴露为未解析动态调用。
         enclosing = _extract_enclosing_dart_helper(clean, call_pos)
         if enclosing and enclosing[1] == expr:
             helper_name = enclosing[0]
             methods: Set[str] = set()
-            for hm in re.finditer(rf"\b{re.escape(helper_name)}\s*\(\s*['\"]([A-Za-z0-9_]+)['\"]", clean):
-                methods.add(hm.group(1))
-            if methods:
+            has_unresolved_caller = False
+            for hm in re.finditer(rf"\b{re.escape(helper_name)}\s*\(", clean):
+                args_str, after_args = extract_balanced_block(clean, hm.end() - 1, "(", ")")
+                tail = clean[after_args : after_args + 24].lstrip()
+                if tail.startswith("{") or tail.startswith("async") or tail.startswith("=>"):
+                    continue
+                first_helper_arg = _split_first_arg(args_str).strip()
+                lit_arg = re.fullmatch(r"['\"]([A-Za-z0-9_]+)['\"]", first_helper_arg)
+                if lit_arg:
+                    methods.add(lit_arg.group(1))
+                else:
+                    has_unresolved_caller = True
+            if methods and not has_unresolved_caller:
                 return methods
+            if has_unresolved_caller:
+                return None
 
         # 3. 局部变量：在调用点前 800 字符内查找字面量或三元赋值
         window = clean[max(0, call_pos - 800) : call_pos]
@@ -638,12 +672,27 @@ def scan_kotlin_handlers(root: Path, report: AuditReport) -> None:
 
     # 4. 扫描全部 Kotlin 文件里的 MethodChannel 与 EventChannel 注册
     for cls, body in class_bodies.items():
-        # EventChannel 注册（底层 Flutter wire 协议支持 listen 与 cancel）
+        # EventChannel 注册：支持内联 EventChannel(...).setStreamHandler 与变量赋名后注册
         for em in re.finditer(
             r"EventChannel\s*\([^,]+,\s*([^)]+)\)\s*\.\s*setStreamHandler\s*\(",
             body,
         ):
             ch = resolve_kt_channel(em.group(1), cls)
+            if ch and ch.startswith(OWN_CHANNEL_PREFIX):
+                report.kotlin_event_channels.add(ch)
+        ev_var_channels: Dict[str, str] = {}
+        for em in re.finditer(
+            r"\b(?:val|var)\s+([A-Za-z_][A-Za-z0-9_]*)\s*=\s*EventChannel\s*\([^,]+,\s*([^)]+)\)",
+            body,
+        ):
+            ch = resolve_kt_channel(em.group(2), cls)
+            if ch and ch.startswith(OWN_CHANNEL_PREFIX):
+                ev_var_channels[em.group(1)] = ch
+        for em in re.finditer(
+            r"\b([A-Za-z_][A-Za-z0-9_]*)\s*\.\s*setStreamHandler\s*\(",
+            body,
+        ):
+            ch = ev_var_channels.get(em.group(1))
             if ch and ch.startswith(OWN_CHANNEL_PREFIX):
                 report.kotlin_event_channels.add(ch)
 

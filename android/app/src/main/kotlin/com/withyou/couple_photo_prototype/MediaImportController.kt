@@ -1496,9 +1496,9 @@ class MediaImportController(
 
     private fun finish(id: String, status: String, items: List<Map<String, Any>>) {
         val value = envelope(id, status, items)
-        fun persistFinishJournal() {
+        fun persistFinishJournal(): Boolean {
             // 统一全局锁序：先拿 storageGate.withSharedAccess，再拿 synchronized(journalLock)
-            try {
+            return try {
                 storageGate.withSharedAccess {
                     synchronized(journalLock) {
                         if (status == "success" || status == "partial") {
@@ -1508,19 +1508,32 @@ class MediaImportController(
                         }
                     }
                 }
+                true
             } catch (error: Exception) {
                 val code = ErrorClassifier.classify(error, ErrorClassifier.CODE_IO_ERROR)
                 ErrorClassifier.DiagnosticRing.record("media_import", "finish_journal", code)
+                !(status == "success" || status == "partial")
             }
         }
-        fun deliverResultOnMain() {
+        fun deliverResultOnMain(journalPersisted: Boolean) {
             main.post {
                 instanceOperationIds.remove(id)
                 val callback = synchronized(stateLock) { callbacks.remove(id) } ?: return@post
-                if (callback.second) callback.first.success(value)
+                val effectiveStatus = if (journalPersisted) status else "failure"
+                val effectiveValue = if (journalPersisted) {
+                    value
+                } else {
+                    mapOf(
+                        "operationId" to id,
+                        "status" to "failure",
+                        "errorCode" to "journal_write_failed",
+                        "items" to items,
+                    )
+                }
+                if (callback.second) callback.first.success(effectiveValue)
                 else {
                     val records = items.mapNotNull { it["record"] }
-                    if (status == "failure") callback.first.error("import_failed", "Media import failed", null)
+                    if (effectiveStatus == "failure") callback.first.error("import_failed", "Media import failed", null)
                     else if (callback.third) callback.first.success(records.firstOrNull())
                     else callback.first.success(records)
                 }
@@ -1529,14 +1542,14 @@ class MediaImportController(
         if (Looper.myLooper() == Looper.getMainLooper()) {
             try {
                 worker.execute {
-                    persistFinishJournal()
-                    deliverResultOnMain()
+                    val persisted = persistFinishJournal()
+                    deliverResultOnMain(persisted)
                 }
             } catch (_: java.util.concurrent.RejectedExecutionException) {
                 try {
                     queryWorker.execute {
-                        persistFinishJournal()
-                        deliverResultOnMain()
+                        val persisted = persistFinishJournal()
+                        deliverResultOnMain(persisted)
                     }
                 } catch (error: Exception) {
                     ErrorClassifier.DiagnosticRing.record(
@@ -1544,13 +1557,13 @@ class MediaImportController(
                         "finish_journal",
                         ErrorClassifier.classify(error, ErrorClassifier.CODE_BUSY),
                     )
-                    deliverResultOnMain()
+                    deliverResultOnMain(!(status == "success" || status == "partial"))
                 }
             }
             return
         }
-        persistFinishJournal()
-        deliverResultOnMain()
+        val persisted = persistFinishJournal()
+        deliverResultOnMain(persisted)
     }
 
     private fun itemError(index: Int, code: String): Map<String, Any> = mapOf("index" to index, "errorCode" to code)

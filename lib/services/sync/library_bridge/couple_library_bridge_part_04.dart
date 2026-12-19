@@ -34,6 +34,7 @@ extension CoupleLibraryBridgePart04 on CoupleLibraryBridge {
     required String blobHash,
     required SyncBlobTier tier,
     required String? linkedPhotoId,
+    bool allowExplicitPrefetchHash = false,
   }) {
     if (_disposed ||
         !_isCurrentSpace(sourceSpace) ||
@@ -77,8 +78,53 @@ extension CoupleLibraryBridgePart04 on CoupleLibraryBridge {
           !matched.isVisibleTo(myId)) {
         return false;
       }
+      return true;
     }
-    return true;
+    if (tier == SyncBlobTier.motion) {
+      return false;
+    }
+    for (final album in libraryStore.albums) {
+      for (final photo in album.photos) {
+        if (isPhotoHiddenForMe(photo.id)) continue;
+        final key = PhotoImageProviders.extractSyncBlobKey(photo.assetPath)
+            ?.trim()
+            .toLowerCase();
+        if (key == blobHash || photo.sha256?.trim().toLowerCase() == blobHash) {
+          return true;
+        }
+      }
+    }
+    final rituals = ritualsStore;
+    if (rituals != null) {
+      for (final c in rituals.bucketList.completions.values) {
+        final key = PhotoImageProviders.extractSyncBlobKey(
+          c.photoPathSnapshot ?? '',
+        )?.trim().toLowerCase();
+        if (key == blobHash) return true;
+      }
+      for (final capsule in rituals.timeCapsules) {
+        for (final p in capsule.attachedPhotoPaths) {
+          final key = PhotoImageProviders.extractSyncBlobKey(p)
+              ?.trim()
+              .toLowerCase();
+          if (key == blobHash) return true;
+        }
+      }
+    }
+    return allowExplicitPrefetchHash;
+  }
+
+  void _deleteUnauthorizedPersistedFile(String path) {
+    final clean = path.trim();
+    if (clean.isEmpty) return;
+    unawaited(
+      () async {
+        final f = File(clean);
+        if (await f.exists()) {
+          await f.delete();
+        }
+      }().catchError((Object _) {}),
+    );
   }
 
   /// V11.1 / R3：确保远端同步照片的缩略图/原图 Blob 解密落盘，并注册给 `PhotoImageProviders` 即刻显示。
@@ -87,6 +133,7 @@ extension CoupleLibraryBridgePart04 on CoupleLibraryBridge {
     required String blobKey,
     SyncBlobTier tier = SyncBlobTier.thumbnail,
     bool checkDisk = false,
+    bool allowExplicitPrefetchHash = false,
   }) {
     final cleanKey = blobKey.trim().toLowerCase();
     if (cleanKey.isEmpty || CoupleLibraryBridge._isUnsafeText(cleanKey)) {
@@ -97,6 +144,20 @@ extension CoupleLibraryBridgePart04 on CoupleLibraryBridge {
         ? cleanKey
         : CoupleSpaceStore.canonicalChunkBlobHash(cleanKey);
     if (safeBlobHash.isEmpty) return Future<String?>.value(null);
+
+    final spaceId = coupleSpaceStore.space.spaceId.trim();
+    final keyVersion = coupleSpaceStore.space.spaceKeyVersion;
+    final linkedRecord = _findSyncedRecordByBlobKey(safeBlobHash);
+    if (!_isDownloadedPhotoStillAuthorized(
+      sourceSpace: spaceId,
+      sourceKeyVersion: keyVersion,
+      blobHash: safeBlobHash,
+      tier: tier,
+      linkedPhotoId: linkedRecord?.photoId,
+      allowExplicitPrefetchHash: allowExplicitPrefetchHash,
+    )) {
+      return Future<String?>.value(null);
+    }
 
     final already = tier == SyncBlobTier.original
         ? (PhotoImageProviders.hasCachedSyncBlobOriginal(cleanKey)
@@ -113,9 +174,6 @@ extension CoupleLibraryBridgePart04 on CoupleLibraryBridge {
       return Future<String?>.value(already);
     }
 
-    final spaceId = coupleSpaceStore.space.spaceId.trim();
-    final keyVersion = coupleSpaceStore.space.spaceKeyVersion;
-    final linkedRecord = _findSyncedRecordByBlobKey(safeBlobHash);
     final dedupKey =
         '$spaceId|$keyVersion|${tier.storageValue}|$safeBlobHash|${linkedRecord?.photoId ?? ''}|${linkedRecord?.sha256 ?? ''}|${linkedRecord?.motionBlobHash ?? ''}';
     final existing = _inFlightBlobLocalFutures[dedupKey];
@@ -131,6 +189,7 @@ extension CoupleLibraryBridgePart04 on CoupleLibraryBridge {
       sourceSpace: spaceId,
       sourceKeyVersion: keyVersion,
       linkedRecord: linkedRecord,
+      allowExplicitPrefetchHash: allowExplicitPrefetchHash,
     ).whenComplete(() {
       if (identical(_inFlightBlobLocalFutures[dedupKey], future)) {
         _inFlightBlobLocalFutures.remove(dedupKey);
@@ -147,6 +206,7 @@ extension CoupleLibraryBridgePart04 on CoupleLibraryBridge {
     required String sourceSpace,
     required int sourceKeyVersion,
     required SyncPhotoRecord? linkedRecord,
+    bool allowExplicitPrefetchHash = false,
   }) async {
     // A cached original can render a thumbnail offline without another download.
     for (final cacheTier in <SyncBlobTier>[
@@ -171,6 +231,7 @@ extension CoupleLibraryBridgePart04 on CoupleLibraryBridge {
               blobHash: safeBlobHash,
               tier: tier,
               linkedPhotoId: linkedRecord?.photoId,
+              allowExplicitPrefetchHash: allowExplicitPrefetchHash,
             )) {
               return null;
             }
@@ -214,6 +275,7 @@ extension CoupleLibraryBridgePart04 on CoupleLibraryBridge {
             blobHash: remoteBlobHash,
             tier: tier,
             linkedPhotoId: linkedRecord?.photoId,
+            allowExplicitPrefetchHash: allowExplicitPrefetchHash,
           ) ||
           coupleSpaceStore.activeTransport == null) {
         return null;
@@ -241,7 +303,17 @@ extension CoupleLibraryBridgePart04 on CoupleLibraryBridge {
         tier: tier,
       );
       if (res.ok && res.localPath != null) {
-        if (_authorizeStagedCommit(sourceSpace, remoteBlobHash, tier) == null) return null;
+        if (_authorizeStagedCommit(
+              sourceSpace,
+              remoteBlobHash,
+              tier,
+              expectedKeyVersion: sourceKeyVersion,
+            ) ==
+            null) {
+          _deleteUnauthorizedPersistedFile(res.localPath!);
+          dlErrCode = 'revoked_or_space_changed';
+          return null;
+        }
         _registerStagedPhoto(cleanKey, tier, res.localPath!);
         dlCompleted = true;
         _transferQueueTracker.markCompleted(itemKey: dlQueueKey, bytesTransferred: res.bytesTransferred);
@@ -284,6 +356,7 @@ extension CoupleLibraryBridgePart04 on CoupleLibraryBridge {
         blobHash: remoteBlobHash,
         tier: tier,
         linkedPhotoId: linkedRecord?.photoId,
+        allowExplicitPrefetchHash: allowExplicitPrefetchHash,
       )) {
         dlErrCode = 'revoked_or_space_changed';
         return null;
@@ -301,7 +374,9 @@ extension CoupleLibraryBridgePart04 on CoupleLibraryBridge {
           blobHash: remoteBlobHash,
           tier: tier,
           linkedPhotoId: linkedRecord?.photoId,
+          allowExplicitPrefetchHash: allowExplicitPrefetchHash,
         )) {
+          _deleteUnauthorizedPersistedFile(fastPath);
           dlErrCode = 'revoked_or_space_changed';
           return null;
         }
@@ -348,6 +423,7 @@ extension CoupleLibraryBridgePart04 on CoupleLibraryBridge {
         blobHash: remoteBlobHash,
         tier: tier,
         linkedPhotoId: linkedRecord?.photoId,
+        allowExplicitPrefetchHash: allowExplicitPrefetchHash,
       )) {
         dlErrCode = 'revoked_or_space_changed';
         return null;
@@ -372,7 +448,9 @@ extension CoupleLibraryBridgePart04 on CoupleLibraryBridge {
             blobHash: remoteBlobHash,
             tier: tier,
             linkedPhotoId: linkedRecord?.photoId,
+            allowExplicitPrefetchHash: allowExplicitPrefetchHash,
           )) {
+            _deleteUnauthorizedPersistedFile(path);
             dlErrCode = 'revoked_or_space_changed';
             return null;
           }

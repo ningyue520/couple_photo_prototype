@@ -484,7 +484,7 @@ extension CoupleSpaceStorePart10 on CoupleSpaceStore {
 
     // Terminal security actions take precedence over failed UI projections.
     if (selfDeviceRevoked || verifiedPartnerUnbindOp != null) {
-      _pendingProjections.clear();
+      _clearPendingRemoteProjections();
     } else if (projectionFailure != null) {
       throw projectionFailure;
     }
@@ -717,6 +717,7 @@ extension CoupleSpaceStorePart10 on CoupleSpaceStore {
       }
     }
 
+    _clearPendingRemoteProjections();
     _pendingOutboundOps.clear();
     _sharedOpArchive.clear();
     _heldSurpriseDraftOps.clear();
@@ -920,6 +921,7 @@ extension CoupleSpaceStorePart10 on CoupleSpaceStore {
       }
     }
 
+    _clearPendingRemoteProjections();
     _pendingOutboundOps.clear();
     _sharedOpArchive.clear();
     _heldSurpriseDraftOps.clear();

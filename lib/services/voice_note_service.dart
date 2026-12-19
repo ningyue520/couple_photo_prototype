@@ -305,6 +305,8 @@ class VoiceNoteService {
   String _pendingAuthorLabel = '';
   int _playGeneration = 0;
   int _playbackOutcomeSeq = 0;
+  int _recordSessionSeq = 0;
+  int _playSessionSeq = 0;
 
   @visibleForTesting
   VoiceNoteServiceDelegate? testDelegate;
@@ -464,13 +466,29 @@ class VoiceNoteService {
     }
 
     _ensureEventSubscription();
+    final recordSessionId = 'rec_${identityHashCode(this)}_${++_recordSessionSeq}';
     try {
       final raw = await _methodChannel.invokeMethod<Object?>(
         'startRecording',
-        <String, dynamic>{'maxDurationMs': clampedMax},
+        <String, dynamic>{
+          'maxDurationMs': clampedMax,
+          'sessionId': recordSessionId,
+        },
       );
-      if (_disposed) return (ok: false, errorCode: 'cancelled');
       final parsed = _parseOkAndError(raw, fallbackError: 'record_failed');
+      if (_disposed) {
+        if (parsed.ok) {
+          unawaited(
+            _methodChannel
+                .invokeMethod<Object?>(
+                  'cancelRecording',
+                  <String, dynamic>{'sessionId': recordSessionId},
+                )
+                .catchError((Object _) => null),
+          );
+        }
+        return (ok: false, errorCode: 'cancelled');
+      }
       if (parsed.ok) {
         _recordStateNotifier.value = VoiceRecordState(
           isRecording: true,
@@ -733,6 +751,7 @@ class VoiceNoteService {
     }
 
     _ensureEventSubscription();
+    final playSessionId = 'play_${identityHashCode(this)}_${++_playSessionSeq}';
     try {
       final raw = await _methodChannel.invokeMethod<Object?>(
         'play',
@@ -743,6 +762,7 @@ class VoiceNoteService {
           'isVault': isVault,
           if (cleanVaultId != null && cleanVaultId.isNotEmpty)
             'vaultId': cleanVaultId,
+          'sessionId': playSessionId,
         },
       );
       final ok = _parseBoolResult(raw, mapKey: 'ok');
@@ -751,7 +771,10 @@ class VoiceNoteService {
         if (ok) {
           unawaited(
             _methodChannel
-                .invokeMethod<Object?>('stop')
+                .invokeMethod<Object?>(
+                  'stop',
+                  <String, dynamic>{'sessionId': playSessionId},
+                )
                 .catchError((Object _) => null),
           );
         }

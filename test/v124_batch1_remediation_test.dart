@@ -741,8 +741,33 @@ void main() {
             coupleSpaceStore: pair.alice,
           );
 
+          void registerSharedHash(String photoId, String hash) {
+            pair.alice.mergeEngine.applyOp(
+              SyncOp(
+                opId: 'seed_$photoId',
+                spaceId: pair.alice.space.spaceId,
+                entityId: photoId,
+                type: SyncOpType.photoUpsert,
+                hlc: HlcTimestamp(
+                  physicalMs: DateTime.now().millisecondsSinceEpoch,
+                  logicalCounter: 1,
+                  deviceId: pair.alice.myDeviceId,
+                ),
+                authorMemberId: pair.alice.myMemberId,
+                deviceId: pair.alice.myDeviceId,
+                payload: <String, dynamic>{
+                  'albumId': 'shared_album',
+                  'sha256': hash,
+                  'thumbBlobHash': hash,
+                  'layer': 'shared',
+                },
+              ),
+            );
+          }
+
           // 1. 同一资源并发请求 5 次 -> 仅执行 1 次网络下载
           final sameHash = '1' * 64;
+          registerSharedHash('photo_same', sameHash);
           final sameResults = await Future.wait<String?>(
             List<Future<String?>>.generate(
               5,
@@ -756,6 +781,7 @@ void main() {
           expect(totalNetworkCalls, 1);
 
           // 2. 下载失败后释放去重键与并发名额，允许再次重试成功
+          registerSharedHash('photo_fail', failHash);
           final firstFail = await bridge.ensureSyncedPhotoBlobLocal(
             blobKey: failHash,
             tier: SyncBlobTier.thumbnail,
@@ -773,6 +799,9 @@ void main() {
             20,
             (i) => (i + 16).toRadixString(16).padLeft(2, '0') * 32,
           );
+          for (var i = 0; i < manyHashes.length; i++) {
+            registerSharedHash('photo_many_$i', manyHashes[i]);
+          }
           final manyResults = await Future.wait<String?>(
             manyHashes.map(
               (h) => bridge.ensureSyncedPhotoBlobLocal(

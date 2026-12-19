@@ -280,6 +280,7 @@ extension CoupleSpaceStorePart06 on CoupleSpaceStore {
     _revokedDeviceReason = null;
     _hasLocalPartnerAlias = false;
     _pendingPairingGeneration += 1;
+    _clearPendingRemoteProjections();
     _pendingOutboundOps.clear();
     _sharedOpArchive.clear();
     _heldSurpriseDraftOps.clear();

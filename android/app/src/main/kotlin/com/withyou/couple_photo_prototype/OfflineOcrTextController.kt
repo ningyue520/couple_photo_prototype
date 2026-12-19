@@ -64,13 +64,33 @@ internal object OcrGuard {
     }
 }
 
-// Only the vision worker borrows the recognizer. A stale timer cannot close a new lease.
+// Only the vision worker borrows the recognizer. A stale timer cannot close a new lease
+// or an in-flight late-completing recognition task.
 internal class IdleOcrClient<T : AutoCloseable>(
     private val create: () -> T,
     private val schedule: (Long, () -> Unit) -> Unit,
 ) {
     private var client: T? = null
     @Volatile private var generation = 0L
+    private val inFlightTasks = java.util.concurrent.atomic.AtomicInteger(0)
+
+    fun beginInFlightTask() {
+        inFlightTasks.incrementAndGet()
+    }
+
+    fun endInFlightTask() {
+        val remaining = inFlightTasks.decrementAndGet().coerceAtLeast(0)
+        if (remaining == 0) {
+            val ticket = generation
+            schedule(5000L) {
+                if (ticket == generation && inFlightTasks.get() == 0) {
+                    synchronized(this) {
+                        if (ticket == generation && inFlightTasks.get() == 0) close()
+                    }
+                }
+            }
+        }
+    }
 
     @Synchronized
     fun <R> run(block: (T) -> R): R {
@@ -81,8 +101,10 @@ internal class IdleOcrClient<T : AutoCloseable>(
         } finally {
             for (delay in listOf(5000L, 10000L)) {
                 schedule(delay) {
-                    if (ticket == generation) synchronized(this) {
-                        if (ticket == generation) close()
+                    if (ticket == generation && inFlightTasks.get() == 0) {
+                        synchronized(this) {
+                            if (ticket == generation && inFlightTasks.get() == 0) close()
+                        }
                     }
                 }
             }
@@ -90,7 +112,8 @@ internal class IdleOcrClient<T : AutoCloseable>(
     }
 
     @Synchronized
-    fun close() {
+    fun close(force: Boolean = false) {
+        if (!force && inFlightTasks.get() > 0) return
         val instance = client ?: return
         // Keep the handle for the 10 s retry if the native close failed.
         if (runCatching { instance.close() }.isSuccess) client = null
@@ -104,6 +127,7 @@ internal class OfflineOcrTextController(
     private val paused: () -> Boolean,
     schedule: (Long, () -> Unit) -> Unit,
 ) {
+    @Volatile
     private var supported = true
     private var lastFinish = 0L
     private val recognizer = IdleOcrClient<TextRecognizer>({
@@ -116,6 +140,24 @@ internal class OfflineOcrTextController(
     }, schedule)
 
     private fun <T> read(block: () -> T): T = if (gate == null) block() else gate.withSharedAccess(block)
+
+    private fun isFatalOcrUnavailable(error: Throwable): Boolean {
+        var cur: Throwable? = error
+        while (cur != null) {
+            if (cur is LinkageError || cur is ClassNotFoundException) return true
+            if (cur is com.google.mlkit.common.MlKitException) {
+                val code = cur.errorCode
+                if (code == com.google.mlkit.common.MlKitException.UNAVAILABLE ||
+                    code == com.google.mlkit.common.MlKitException.UNIMPLEMENTED ||
+                    code == com.google.mlkit.common.MlKitException.NOT_FOUND
+                ) {
+                    return true
+                }
+            }
+            cur = cur.cause
+        }
+        return false
+    }
 
     fun analyze(id: String, path: String, sha: String): Map<String, Any> {
         val completed = try {
@@ -132,8 +174,7 @@ internal class OfflineOcrTextController(
                 },
             )
         } catch (error: Throwable) {
-            if (error is LinkageError || error.cause is LinkageError ||
-                error.cause is com.google.mlkit.common.MlKitException) supported = false
+            if (isFatalOcrUnavailable(error)) supported = false
             false
         }
         return mapOf("photoId" to id, "skipped" to !completed, "ocrSupported" to supported)
@@ -165,7 +206,13 @@ internal class OfflineOcrTextController(
             }
             val input = InputImage.fromBitmap(bitmap, rotation)
             return recognizer.run { client ->
-                val task = client.process(input)
+                recognizer.beginInFlightTask()
+                val task = try {
+                    client.process(input)
+                } catch (error: Throwable) {
+                    recognizer.endInFlightTask()
+                    throw error
+                }
                 taskOwnsBitmap = true
                 try {
                     Tasks.await(task, 5_000L, TimeUnit.MILLISECONDS).text
@@ -174,7 +221,11 @@ internal class OfflineOcrTextController(
                 } finally {
                     // Recognition may still own the bitmap after a timeout or interruption.
                     task.addOnCompleteListener(java.util.concurrent.Executor { it.run() }) {
-                        runCatching { if (!bitmap.isRecycled) bitmap.recycle() }
+                        try {
+                            runCatching { if (!bitmap.isRecycled) bitmap.recycle() }
+                        } finally {
+                            recognizer.endInFlightTask()
+                        }
                     }
                 }
             }
@@ -186,5 +237,5 @@ internal class OfflineOcrTextController(
         }
     }
 
-    fun close() = recognizer.close()
+    fun close() = recognizer.close(force = true)
 }

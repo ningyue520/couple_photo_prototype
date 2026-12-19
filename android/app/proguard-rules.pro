@@ -28,12 +28,14 @@
 }
 -keep class com.withyou.couple_photo_prototype.VaultSecurityController {
     public static final com.withyou.couple_photo_prototype.VaultSecurityController$Companion Companion;
+    public static void markCrossDeviceMigrationPending(android.content.Context);
 }
 -keep class com.withyou.couple_photo_prototype.VaultSecurityController$Companion {
     public void markCrossDeviceMigrationPending(android.content.Context);
 }
 -keep class com.withyou.couple_photo_prototype.LibraryStateDb {
     public static final com.withyou.couple_photo_prototype.LibraryStateDb$Companion Companion;
+    public static void clearAllForContext(android.content.Context);
 }
 -keep class com.withyou.couple_photo_prototype.LibraryStateDb$Companion {
     public void clearAllForContext(android.content.Context);

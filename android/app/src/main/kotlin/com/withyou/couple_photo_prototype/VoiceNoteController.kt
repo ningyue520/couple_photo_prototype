@@ -83,6 +83,10 @@ class VoiceNoteController(
     private var isStartingRecording = false
     private var isFinalizingRecording = false
     private var activeRecordGeneration = 0L
+    @Volatile
+    private var activeRecordSessionId: String? = null
+    @Volatile
+    private var activePlaybackSessionId: String? = null
     private var finalizingGeneration = 0L
     private val pendingFinalizeCallbacks = ArrayList<(Map<String, Any>) -> Unit>()
     private var recordTempFile: File? = null
@@ -214,14 +218,20 @@ class VoiceNoteController(
             }
             "startRecording" -> {
                 val maxDurationMs = call.argument<Number>("maxDurationMs")?.toInt()
-                handleStartRecording(maxDurationMs, result)
+                val sessionId = call.argument<String>("sessionId")?.trim()?.takeIf { it.isNotEmpty() }
+                handleStartRecording(maxDurationMs, sessionId, result)
             }
             "stopRecording" -> {
                 handleStopRecording(result)
             }
             "cancelRecording" -> {
-                cancelRecordingInternal(emitCancelled = false, reason = "cancelled")
-                result.success(true)
+                val sessionId = call.argument<String>("sessionId")?.trim()?.takeIf { it.isNotEmpty() }
+                if (sessionId != null && activeRecordSessionId != sessionId) {
+                    result.success(false)
+                } else {
+                    cancelRecordingInternal(emitCancelled = false, reason = "cancelled")
+                    result.success(true)
+                }
             }
             "play" -> {
                 val voiceFileName = call.argument<String>("voiceFileName")
@@ -229,12 +239,14 @@ class VoiceNoteController(
                     ?: call.argument<Number>("startPositionMs")?.toInt()
                 val isVault = call.argument<Boolean>("isVault") ?: false
                 val vaultId = call.argument<String>("vaultId")
+                val sessionId = call.argument<String>("sessionId")?.trim()?.takeIf { it.isNotEmpty() }
                 handlePlay(
                     muted = !isVault && call.argument<Boolean>("coViewMuted") == true,
                     voiceFileName = voiceFileName,
                     positionMs = explicitPositionMs?.coerceAtLeast(0),
                     isVault = isVault,
                     vaultId = vaultId,
+                    sessionId = sessionId,
                     result = result,
                 )
             }
@@ -256,8 +268,13 @@ class VoiceNoteController(
                 result.success(handleSeek(positionMs))
             }
             "stop" -> {
-                stopPlaybackInternal(emitCompleted = false, reason = "stopped")
-                result.success(true)
+                val sessionId = call.argument<String>("sessionId")?.trim()?.takeIf { it.isNotEmpty() }
+                if (sessionId != null && activePlaybackSessionId != sessionId) {
+                    result.success(false)
+                } else {
+                    stopPlaybackInternal(emitCompleted = false, reason = "stopped")
+                    result.success(true)
+                }
             }
             "deleteVoiceFile" -> {
                 val voiceFileName = call.argument<String>("voiceFileName")
@@ -391,7 +408,11 @@ class VoiceNoteController(
     // 离线 AAC 录制（44.1kHz / 64kbps / Mono / 60s 上限 / 全异步 ioExecutor + 原子提交）
     // =========================================================================
 
-    private fun handleStartRecording(requestedMaxDurationMs: Int?, result: MethodChannel.Result) {
+    private fun handleStartRecording(
+        requestedMaxDurationMs: Int?,
+        sessionId: String?,
+        result: MethodChannel.Result,
+    ) {
         if (!hasRecordAudioPermission()) {
             ErrorClassifier.DiagnosticRing.record("voice_note", "start_record", ErrorClassifier.CODE_PERMISSION_DENIED)
             result.success(mapOf("ok" to false, "errorCode" to ErrorClassifier.CODE_PERMISSION_DENIED))
@@ -417,6 +438,7 @@ class VoiceNoteController(
         val gen = recordGeneration.incrementAndGet()
         isStartingRecording = true
         activeRecordGeneration = gen
+        activeRecordSessionId = sessionId
         recordAutoStopping = false
         recordSamples.clear()
 
@@ -782,6 +804,7 @@ class VoiceNoteController(
         val wasRecording = isRecording || isStartingRecording || recorder != null
 
         recordGeneration.incrementAndGet()
+        activeRecordSessionId = null
         mediaRecorder = null
         isRecording = false
         isStartingRecording = false
@@ -849,6 +872,7 @@ class VoiceNoteController(
         positionMs: Int?,
         isVault: Boolean,
         vaultId: String?,
+        sessionId: String?,
         result: MethodChannel.Result,
     ) {
         if (isRecording || isStartingRecording || isFinalizingRecording) {
@@ -902,6 +926,7 @@ class VoiceNoteController(
         // 先停止旧播放并清理一切旧暗室临时明文
         stopPlaybackInternal(emitCompleted = false, reason = "superseded")
         val gen = playbackGeneration.incrementAndGet()
+        activePlaybackSessionId = sessionId
 
         if (!isVault && !VoiceNoteSupport.isValidVoiceFileName(trimmedName)) {
             ErrorClassifier.DiagnosticRing.record("voice_note", "play", ErrorClassifier.CODE_INVALID_FILE_NAME)
@@ -923,6 +948,10 @@ class VoiceNoteController(
 
         try {
             ioExecutor.execute {
+                if (disposed || playbackGeneration.get() != gen) {
+                    runOnMainThread { result.success(false) }
+                    return@execute
+                }
                 var tempVaultFile: File? = null
                 val sourceFile: File? = try {
                     if (isVault) {
@@ -1132,6 +1161,7 @@ class VoiceNoteController(
     private fun stopPlaybackInternal(emitCompleted: Boolean, reason: String) {
         mainHandler.removeCallbacks(playbackPollRunnable)
         playbackGeneration.incrementAndGet()
+        activePlaybackSessionId = null
         val mp = mediaPlayer
         val wasActive = mp != null
         val prevName = playbackLogicalName ?: ""

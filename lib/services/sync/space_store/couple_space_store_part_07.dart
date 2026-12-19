@@ -553,7 +553,7 @@ extension CoupleSpaceStorePart07 on CoupleSpaceStore {
         } catch (_) {
           processingFailed = true;
           failedEnvIds.add(env.envelopeId);
-          continue;
+          break;
         }
         if (!_isCurrentSyncSession(spaceId, transport, sessionGen)) {
           return interrupted();
@@ -694,6 +694,13 @@ extension CoupleSpaceStorePart07 on CoupleSpaceStore {
       }
       if (stagnantReplayRounds >= 2) {
         hasMore = false;
+      } else if (isPaired &&
+          pullRes.hasMore &&
+          pullRes.envelopes.isEmpty &&
+          !cursorAdvanced) {
+        hasMore = false;
+        hasPendingRemoteWork = true;
+        pullErrorMessage ??= 'stagnant_empty_page';
       } else {
         hasMore =
             isPaired &&

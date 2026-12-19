@@ -135,7 +135,8 @@ internal fun VoiceNoteController.handleWriteVoiceFileBytes(
         ioExecutor.execute {
             val ok = try {
                 storageGate.withSharedAccess {
-                    if (activeRecordingTempName == safeName) {
+                    val activeTmp = activeRecordingTempName
+                    if (activeTmp == ".$safeName.tmp" || activeTmp == safeName) {
                         false
                     } else {
                         VoiceNoteSupport.writePublicVoiceFileBytes(
@@ -209,16 +210,18 @@ internal fun VoiceNoteController.handlePruneOrphanVoiceFiles(
         ioExecutor.execute {
             val removedCount = try {
                 storageGate.withSharedAccess {
-                    val dir = voiceDir
-                    if (!dir.isDirectory) {
+                    val dirCanon = VoiceNoteSupport.publicVoiceDirectory(voiceDir)
+                    if (dirCanon == null || !dirCanon.isDirectory) {
                         0
                     } else {
                         val now = System.currentTimeMillis()
                         val activeTmp = activeRecordingTempName
                         val playingPublic = activePublicPlaybackLogicalName()
                         var count = 0
-                        dir.listFiles()?.forEach { file ->
+                        dirCanon.listFiles()?.forEach { file ->
                             if (!file.isFile) return@forEach
+                            val canonical = runCatching { file.canonicalFile }.getOrNull() ?: return@forEach
+                            if (canonical != file || canonical.parentFile != dirCanon) return@forEach
                             val name = file.name
                             if (name == activeTmp || name == playingPublic) return@forEach
                             if (name.endsWith(".tmp")) {
@@ -249,8 +252,10 @@ internal fun VoiceNoteController.handlePruneOrphanVoiceFiles(
 internal fun VoiceNoteController.resolvePublicVoiceFile(voiceFileName: String): File? {
     if (!VoiceNoteSupport.isValidVoiceFileName(voiceFileName)) return null
     return try {
-        val dirCanon = voiceDir.canonicalFile
-        val target = File(dirCanon, voiceFileName).canonicalFile
+        val dirCanon = VoiceNoteSupport.publicVoiceDirectory(voiceDir) ?: return null
+        val rawTarget = File(dirCanon, voiceFileName)
+        if (rawTarget.canonicalFile != rawTarget) return null
+        val target = rawTarget.canonicalFile
         if (target.parentFile == dirCanon && target.isFile && target.canRead()) {
             target
         } else {

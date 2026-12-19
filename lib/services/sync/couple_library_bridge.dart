@@ -162,7 +162,10 @@ class CoupleLibraryBridge {
         return;
       }
       final path = await ensureSyncedPhotoBlobLocal(
-        blobKey: hash, tier: SyncBlobTier.original, checkDisk: true,
+        blobKey: hash,
+        tier: SyncBlobTier.original,
+        checkDisk: true,
+        allowExplicitPrefetchHash: true,
       );
       if (path != null && path.isNotEmpty) {
         // Migration snapshots must see the companion before the next preflight.

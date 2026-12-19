@@ -61,17 +61,35 @@ extension CoupleLibraryBridgePart02 on CoupleLibraryBridge {
   }
 
   ({int keyVersion, String? photoHash})? _authorizeStagedCommit(
-    String space, String hash, SyncBlobTier tier,
-  ) {
-    if (!_isCurrentSpace(space)) return null;
+    String space,
+    String hash,
+    SyncBlobTier tier, {
+    int? expectedKeyVersion,
+  }) {
+    if (!_isCurrentSpace(space) || !coupleSpaceStore.isPaired) return null;
+    if (expectedKeyVersion != null &&
+        coupleSpaceStore.space.spaceKeyVersion != expectedKeyVersion) {
+      return null;
+    }
+    final normalized = hash.trim().toLowerCase();
+    final myId = coupleSpaceStore.myMemberId.trim();
     for (final record in coupleSpaceStore.mergeEngine.mediaRecords) {
       final matches = tier == SyncBlobTier.motion
-          ? record.motionBlobHash == hash && _pendingMotion.containsKey(
-              '$space:${record.photoId}:${record.sha256}:$hash')
-          : record.sha256 == hash ||
-              (tier == SyncBlobTier.thumbnail && record.thumbBlobHash == hash) ||
-              (tier == SyncBlobTier.original && record.originalBlobHash == hash);
-      if (matches && _visibleMotionRecord(record)) {
+          ? record.motionBlobHash == normalized && _pendingMotion.containsKey(
+              '$space:${record.photoId}:${record.sha256}:$normalized')
+          : record.sha256 == normalized ||
+              CoupleSpaceStore.canonicalChunkBlobHash(record.photoId) ==
+                  normalized ||
+              record.aliasPhotoIds.any(
+                (alias) =>
+                    CoupleSpaceStore.canonicalChunkBlobHash(alias) ==
+                    normalized,
+              ) ||
+              (tier == SyncBlobTier.thumbnail &&
+                  record.thumbBlobHash == normalized) ||
+              (tier == SyncBlobTier.original &&
+                  record.originalBlobHash == normalized);
+      if (matches && _visibleMotionRecord(record) && record.isVisibleTo(myId)) {
         return (
           keyVersion: coupleSpaceStore.space.spaceKeyVersion,
           photoHash: tier == SyncBlobTier.motion ? record.sha256 : null,
@@ -106,6 +124,18 @@ extension CoupleLibraryBridgePart02 on CoupleLibraryBridge {
 
     if (packet.tier != SyncBlobTier.voiceNote) {
       final normalizedBlobHash = cleanHash.toLowerCase();
+      final sourceSpace = coupleSpaceStore.space.spaceId.trim();
+      final sourceKeyVersion = coupleSpaceStore.space.spaceKeyVersion;
+      final linkedRecord = _findSyncedRecordByBlobKey(normalizedBlobHash);
+      if (!_isDownloadedPhotoStillAuthorized(
+        sourceSpace: sourceSpace,
+        sourceKeyVersion: sourceKeyVersion,
+        blobHash: normalizedBlobHash,
+        tier: packet.tier,
+        linkedPhotoId: linkedRecord?.photoId,
+      )) {
+        return;
+      }
       final nativePersistedPath = await coupleSpaceStore
           .decryptAndPersistMediaBlob(
             blobHash: normalizedBlobHash,
@@ -114,6 +144,16 @@ extension CoupleLibraryBridgePart02 on CoupleLibraryBridge {
             verifyOriginalSha256: packet.tier == SyncBlobTier.original,
           );
       if (nativePersistedPath != null && nativePersistedPath.isNotEmpty) {
+        if (!_isDownloadedPhotoStillAuthorized(
+          sourceSpace: sourceSpace,
+          sourceKeyVersion: sourceKeyVersion,
+          blobHash: normalizedBlobHash,
+          tier: packet.tier,
+          linkedPhotoId: linkedRecord?.photoId,
+        )) {
+          _deleteUnauthorizedPersistedFile(nativePersistedPath);
+          return;
+        }
         PhotoImageProviders.registerSyncBlobFile(
           normalizedBlobHash,
           nativePersistedPath,

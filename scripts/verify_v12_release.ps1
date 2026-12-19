@@ -113,6 +113,8 @@ required = {
         'Landroidx/startup/Initializer;',
         'Landroidx/camera/camera2/Camera2Config$DefaultProvider;',
         'Lcom/withyou/couple_photo_prototype/MainActivity;',
+        'Lcom/withyou/couple_photo_prototype/WithYouWidgetRenderer;',
+        'Lcom/withyou/couple_photo_prototype/VaultSecurityController;',
         'Lcom/withyou/couple_photo_prototype/VaultSecurityController$Companion;',
         'Lcom/withyou/couple_photo_prototype/LibraryStateDb;',
         'Lcom/withyou/couple_photo_prototype/LibraryStateDb$Companion;',
@@ -161,7 +163,30 @@ for e in app:
         required.add('L' + name.replace('.','/') + ';')
 
 classes = set()
-ctor = False
+class_sections = {}
+tracked_signatures = {
+    'Landroidx/work/impl/WorkDatabase_Impl;': [
+        r"name\s*:\s*'<init>'\s+type\s*:\s*'\(\)V'",
+    ],
+    'Lcom/withyou/couple_photo_prototype/WithYouWidgetRenderer;': [
+        r"name\s*:\s*'INSTANCE'\s+type\s*:\s*'Lcom/withyou/couple_photo_prototype/WithYouWidgetRenderer;'",
+        r"name\s*:\s*'evictThumbForSourcePath'\s+type\s*:\s*'\(Landroid/content/Context;Ljava/lang/String;\)V'",
+    ],
+    'Lcom/withyou/couple_photo_prototype/VaultSecurityController;': [
+        r"name\s*:\s*'Companion'\s+type\s*:\s*'Lcom/withyou/couple_photo_prototype/VaultSecurityController\$Companion;'",
+        r"name\s*:\s*'markCrossDeviceMigrationPending'\s+type\s*:\s*'\(Landroid/content/Context;\)V'",
+    ],
+    'Lcom/withyou/couple_photo_prototype/VaultSecurityController$Companion;': [
+        r"name\s*:\s*'markCrossDeviceMigrationPending'\s+type\s*:\s*'\(Landroid/content/Context;\)V'",
+    ],
+    'Lcom/withyou/couple_photo_prototype/LibraryStateDb;': [
+        r"name\s*:\s*'Companion'\s+type\s*:\s*'Lcom/withyou/couple_photo_prototype/LibraryStateDb\$Companion;'",
+        r"name\s*:\s*'clearAllForContext'\s+type\s*:\s*'\(Landroid/content/Context;\)V'",
+    ],
+    'Lcom/withyou/couple_photo_prototype/LibraryStateDb$Companion;': [
+        r"name\s*:\s*'clearAllForContext'\s+type\s*:\s*'\(Landroid/content/Context;\)V'",
+    ],
+}
 with zipfile.ZipFile(apk) as z, tempfile.TemporaryDirectory() as tmp:
     files = set(z.namelist())
     check(z.testzip() is None and len(files)==len(z.infolist()), 'ZIP integrity')
@@ -186,11 +211,18 @@ with zipfile.ZipFile(apk) as z, tempfile.TemporaryDirectory() as tmp:
         dump = run('dexdump.exe', z.extract(n,tmp))
         classes.update(re.findall(r"Class descriptor\s*:\s*'([^']+)'",dump))
         for section in dump.split('Class descriptor')[1:]:
-            if section.split("'")[1]=='Landroidx/work/impl/WorkDatabase_Impl;':
-                ctor = bool(re.search(r"name\s*:\s*'<init>'\s+type\s*:\s*'\(\)V'", section))
-check(ctor and len(required)>=57 and not required-classes, 'R8 constructor or classes '+str(required-classes))
+            desc = section.split("'")[1]
+            if desc in tracked_signatures:
+                class_sections[desc] = section
+missing_members = []
+for desc, patterns in tracked_signatures.items():
+    sec = class_sections.get(desc, '')
+    for pat in patterns:
+        if not re.search(pat, sec):
+            missing_members.append(f'{desc}::{pat}')
+check(not missing_members and len(required)>=59 and not required-classes, 'R8 members or classes missing: classes=' + str(required-classes) + ' members=' + str(missing_members))
 check(not any(re.search('WebDavSync|CloudSync|CloudSessionToken|WebDavAndEvents', c, re.I) for c in classes), 'retired transport')
-print('DEX',len(dex),'classes',len(classes),'required',len(required),'WorkDatabase_Impl.<init>()V OK, WebDavSyncController=0')
+print('DEX',len(dex),'classes',len(classes),'required',len(required),'reflected signatures=',sum(len(v) for v in tracked_signatures.values()),'OK, WebDavSyncController=0')
 print(package,version,code,'arm64-v8a',size,'bytes; v2 QA cert',cert)
 print('SHA256',hashlib.sha256(apk.read_bytes()).hexdigest())
 '@ | python -I - $root $BuildTools $Apk $BuildNumber $Version $ManifestsOnly.IsPresent

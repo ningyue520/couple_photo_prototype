@@ -533,6 +533,7 @@ extension CoupleSpaceStorePart05 on CoupleSpaceStore {
         lockedAtMs: now,
       );
 
+      _clearPendingRemoteProjections();
       _space = _space.copyWith(
         spaceId: payload.spaceId,
         spaceName: payload.spaceName,
@@ -753,6 +754,7 @@ extension CoupleSpaceStorePart05 on CoupleSpaceStore {
         lockedAtMs: now,
       );
 
+      _clearPendingRemoteProjections();
       _space = _space.copyWith(
         spaceId: invite.spaceId,
         spaceName: invite.spaceName,
@@ -1011,6 +1013,7 @@ extension CoupleSpaceStorePart05 on CoupleSpaceStore {
                 ).substring(0, 16)
               : _space.spaceKeyFingerprint);
 
+    _clearPendingRemoteProjections();
     _space = _space.copyWith(
       members: <CoupleMember>[me, partner],
       pairingState: CouplePairingState.paired,

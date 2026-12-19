@@ -108,7 +108,10 @@ extension _SearchBatch on _MemorySearchSheetBodyState {
 
   Widget _batchDock(List<_Hit> hits) {
     final theme = widget.theme;
-    final all = _selected.length == hits.length;
+    final visibleSelectedCount = hits
+        .where((e) => _selected.contains(e.entry.photo.id))
+        .length;
+    final all = hits.isNotEmpty && visibleSelectedCount == hits.length;
     Widget action(String label, VoidCallback? onTap) => TextButton(
       onPressed: _batchBusy ? null : onTap,
       style: TextButton.styleFrom(
@@ -133,7 +136,7 @@ extension _SearchBatch on _MemorySearchSheetBodyState {
       action('收入相册', () => _runBatch(_BatchAction.album)),
       action(
         '去拼图',
-        _selected.length == 2 ? () => _runBatch(_BatchAction.collage) : null,
+        visibleSelectedCount == 2 ? () => _runBatch(_BatchAction.collage) : null,
       ),
       action('系统分享', () => _runBatch(_BatchAction.share)),
     ];
@@ -151,7 +154,7 @@ extension _SearchBatch on _MemorySearchSheetBodyState {
             icon: Icon(Icons.close, color: theme.textPrimary),
           ),
           Text(
-            '${_selected.length} 张',
+            '$visibleSelectedCount 张',
             style: TextStyle(color: theme.textPrimary),
           ),
           const SizedBox(width: 6),

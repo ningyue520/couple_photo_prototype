@@ -577,11 +577,17 @@ extension CoupleSpaceStorePart01 on CoupleSpaceStore {
     _schedulePersist();
   }
 
-  /// 备份导出/恢复前进入排他存储冻结：取消防抖写盘，阻断冻结期间落盘竞态。
+  /// 备份导出/恢复前进入排他存储冻结：取消防抖写盘，并等待在途落盘完成以阻断并发竞态。
   Future<void> beginExclusiveStorageFreeze() async {
     _storageFrozen = true;
     _persistDebounceTimer?.cancel();
     _persistDebounceTimer = null;
+    final inFlight = _flushInFlight;
+    if (inFlight != null) {
+      try {
+        await inFlight;
+      } catch (_) {}
+    }
   }
 
   /// 解除存储冻结；若冻结期间发生撤权立即无防抖落盘，否则按需补排常规写盘。

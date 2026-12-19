@@ -1,4 +1,9 @@
+import 'package:couple_photo_prototype/models/album_model.dart';
+import 'package:couple_photo_prototype/services/album_library_store.dart';
 import 'package:couple_photo_prototype/services/media_import_service.dart';
+import 'package:couple_photo_prototype/services/sync/couple_space_store.dart';
+import 'package:couple_photo_prototype/services/sync/couple_sync_protocol.dart';
+import 'package:couple_photo_prototype/widgets/private_photo_share_choice.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
 
@@ -180,6 +185,155 @@ void main() {
       expect(resEmpty.referencedCount, 0);
       final emptyArgs = recordedCalls[1].arguments as Map<Object?, Object?>;
       expect(emptyArgs['referencedSha256s'], isEmpty);
+    });
+
+    test('B3-03: 兼容原生 ThumbPyramidSpec.EvictionResult 字段（无 ok/deletedFiles 时仍正确识别成功）', () async {
+      TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger
+          .setMockMethodCallHandler(testChannel, (call) async {
+            recordedCalls.add(call);
+            if (call.method == 'evictThumbBudget') {
+              return <String, Object?>{
+                'evictedCount': 0,
+                'reclaimedBytes': 0,
+                'remainingBytes': 1024,
+                'evictedFileNames': <String>[],
+              };
+            }
+            if (call.method == 'pruneThumbOrphans') {
+              return <String, Object?>{
+                'evictedCount': 1,
+                'reclaimedBytes': 512,
+                'remainingBytes': 512,
+                'evictedFileNames': <String>['${'c' * 64}_160.webp'],
+              };
+            }
+            return null;
+          });
+
+      final res = await MediaImportService.instance.runSafeThumbPyramidMaintenance(
+        coupleSyncChannelOverride: testChannel,
+        libraryLoaded: true,
+        libraryLoadFailed: false,
+        coupleSpaceLoaded: true,
+        coupleSpaceLoadFailed: false,
+        ritualsLoaded: true,
+        storageFrozen: false,
+        backupOrMigrationActive: false,
+        hasUnindexedLocalPhotos: false,
+        collectReferencedSha256s: () => <String>{shaA},
+      );
+      expect(res.budgetEvicted, isTrue);
+      expect(res.orphansPruned, isTrue);
+      expect(res.referencedCount, 1);
+    });
+  });
+
+  group('S13 分享授权撤回与预检拦截回归', () {
+    const mediaChannel = MethodChannel('couple_photo_prototype/media');
+    const syncChannel = MethodChannel('couple_photo_prototype/couple_sync');
+    final messenger =
+        TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger;
+
+    tearDown(() {
+      messenger.setMockMethodCallHandler(mediaChannel, null);
+      messenger.setMockMethodCallHandler(syncChannel, null);
+    });
+
+    test('S13: shareFile/shareFiles 在 canPublish() 撤回后直接拒绝，不发起原生分享调用', () async {
+      var nativeShareCalls = 0;
+      messenger.setMockMethodCallHandler(mediaChannel, (call) async {
+        nativeShareCalls++;
+        return <String, Object?>{'ok': true};
+      });
+
+      final single = await MediaImportService.instance.shareFile(
+        '/tmp/sample_1.jpg',
+        privacy: true,
+        canPublish: () => false,
+      );
+      expect(single.ok, isFalse);
+      expect(single.errorCode, 'permission_denied');
+
+      final multi = await MediaImportService.instance.shareFiles(
+        <String>['/tmp/sample_1.jpg', '/tmp/sample_2.jpg'],
+        privacy: true,
+        canPublish: () => false,
+      );
+      expect(multi.ok, isFalse);
+      expect(multi.errorCode, 'permission_denied');
+      expect(nativeShareCalls, 0);
+    });
+
+    test('S13: PhotoShareSnapshot.stillAllowed 在远端 SyncPhotoRecord.isTrashed 置位后立即失效', () async {
+      messenger.setMockMethodCallHandler(syncChannel, (call) async {
+        if (call.method == 'loadSpaceMasterKey') return {'hasKey': true};
+        return null;
+      });
+      final library = AlbumLibraryStore(useDetailedStorage: false);
+      final space = CoupleSpaceStore(
+        initialMemberId: 'alice',
+        initialDeviceId: 'dev_a',
+        enableDiskPersistence: false,
+      );
+      addTearDown(library.dispose);
+      addTearDown(space.dispose);
+      await library.load();
+      await space.load();
+
+      const photo = PhotoItem(
+        id: 'p_share_1',
+        assetPath: '/data/user/0/com.withyou/files/user_media/p1.jpg',
+        timeLabel: '2026-12-19',
+        location: '上海',
+        caption: 'test',
+        aspectHint: '1:1',
+        sha256: '1111111111111111111111111111111111111111111111111111111111111111',
+      );
+      final album = library.createAlbum(title: '共享测试相册');
+      final albumId = album.albumId;
+      library.addPhotoItemsToAlbum(albumId, const <PhotoItem>[photo]);
+      final storedPhoto = library.albumById(albumId)!.photos.firstWhere(
+        (p) => p.assetPath == photo.assetPath,
+      );
+      final now = DateTime.now().millisecondsSinceEpoch;
+      space.mergeEngine.applyOp(
+        SyncOp(
+          opId: 'op_share_active',
+          spaceId: space.space.spaceId,
+          entityId: storedPhoto.id,
+          type: SyncOpType.photoUpsert,
+          hlc: HlcTimestamp(physicalMs: now, logicalCounter: 1, deviceId: 'dev_a'),
+          authorMemberId: 'alice',
+          deviceId: 'dev_a',
+          payload: <String, dynamic>{
+            'albumId': albumId,
+            'sha256': storedPhoto.sha256,
+            'layer': 'shared',
+            'isTrashed': false,
+          },
+        ),
+      );
+      final entry = LibraryPhotoEntry(
+        album: library.albumById(albumId)!,
+        photo: storedPhoto,
+      );
+      final snapshot = PhotoShareSnapshot(entry, library, space);
+      expect(snapshot.stillAllowed, isTrue);
+
+      // 模拟远端撤回/移入回收站
+      space.mergeEngine.applyOp(
+        SyncOp(
+          opId: 'op_share_trashed',
+          spaceId: space.space.spaceId,
+          entityId: storedPhoto.id,
+          type: SyncOpType.photoSoftTrash,
+          hlc: HlcTimestamp(physicalMs: now + 10, logicalCounter: 2, deviceId: 'dev_a'),
+          authorMemberId: 'alice',
+          deviceId: 'dev_a',
+          payload: const <String, dynamic>{'reason': 'revoked'},
+        ),
+      );
+      expect(snapshot.stillAllowed, isFalse);
     });
   });
 }

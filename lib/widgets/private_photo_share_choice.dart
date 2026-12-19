@@ -29,6 +29,7 @@ Future<bool?> choosePrivatePhotoShare(
   List<String>? filePaths,
   int motionCount = 0,
   bool Function()? canPublish,
+  Listenable? authorizationListenable,
   MediaImportService? mediaService,
 }) {
   return showDialog<bool>(
@@ -37,6 +38,7 @@ Future<bool?> choosePrivatePhotoShare(
       filePaths: filePaths,
       motionCount: motionCount,
       canPublish: canPublish,
+      authorizationListenable: authorizationListenable,
       mediaService: mediaService ?? MediaImportService.instance,
     ),
   );
@@ -47,12 +49,14 @@ class _PrivatePhotoShareChoiceDialog extends StatefulWidget {
     this.filePaths,
     this.motionCount = 0,
     this.canPublish,
+    this.authorizationListenable,
     required this.mediaService,
   });
 
   final List<String>? filePaths;
   final int motionCount;
   final bool Function()? canPublish;
+  final Listenable? authorizationListenable;
   final MediaImportService mediaService;
 
   @override
@@ -73,6 +77,7 @@ class _PrivatePhotoShareChoiceDialogState
   @override
   void initState() {
     super.initState();
+    widget.authorizationListenable?.addListener(_onAuthorizationChanged);
     final paths = widget.filePaths;
     if (paths == null) {
       _status = _PrivateSharePreflightStatus.skippedLegacyNoPaths;
@@ -88,6 +93,30 @@ class _PrivatePhotoShareChoiceDialogState
     }
     _status = _PrivateSharePreflightStatus.checking;
     unawaited(_runPreflight(paths));
+  }
+
+  @override
+  void dispose() {
+    widget.authorizationListenable?.removeListener(_onAuthorizationChanged);
+    super.dispose();
+  }
+
+  void _onAuthorizationChanged() {
+    if (!mounted) return;
+    if (!_isAuthorized && _status != _PrivateSharePreflightStatus.revoked) {
+      setState(() {
+        _flags = null;
+        _status = _PrivateSharePreflightStatus.revoked;
+      });
+    }
+  }
+
+  void _confirmSelection(bool privacy) {
+    if (!_isAuthorized) {
+      Navigator.pop(context, null);
+      return;
+    }
+    Navigator.pop(context, privacy);
   }
 
   Future<void> _runPreflight(List<String> paths) async {
@@ -254,11 +283,11 @@ class _PrivatePhotoShareChoiceDialogState
           enabled: canChooseOriginal,
           excludeSemantics: true,
           label: '分享原图',
-          onTap: canChooseOriginal ? () => Navigator.pop(context, false) : null,
+          onTap: canChooseOriginal ? () => _confirmSelection(false) : null,
           child: TextButton(
             key: const Key('private_share_original_btn'),
             onPressed: canChooseOriginal
-                ? () => Navigator.pop(context, false)
+                ? () => _confirmSelection(false)
                 : null,
             child: const Text('分享原图'),
           ),
@@ -268,11 +297,11 @@ class _PrivatePhotoShareChoiceDialogState
           enabled: canChoosePrivate,
           excludeSemantics: true,
           label: '隐私分享',
-          onTap: canChoosePrivate ? () => Navigator.pop(context, true) : null,
+          onTap: canChoosePrivate ? () => _confirmSelection(true) : null,
           child: FilledButton(
             key: const Key('private_share_protected_btn'),
             onPressed: canChoosePrivate
-                ? () => Navigator.pop(context, true)
+                ? () => _confirmSelection(true)
                 : null,
             child: const Text('隐私分享'),
           ),
@@ -343,7 +372,9 @@ class PhotoShareSnapshot {
       return false;
     }
     if (current != null &&
-        (space == null || !current.isVisibleTo(space!.myMemberId))) {
+        (current.isTrashed ||
+            space == null ||
+            !current.isVisibleTo(space!.myMemberId))) {
       return false;
     }
     return true;

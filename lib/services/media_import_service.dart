@@ -675,11 +675,17 @@ class MediaImportService {
       return (budgetEvicted: false, orphansPruned: false, referencedCount: 0);
     }
 
+    bool isThumbMaintenanceOk(Map<String, dynamic> res) =>
+        res['ok'] == true ||
+        res.containsKey('deletedFiles') ||
+        res.containsKey('evictedCount') ||
+        res.containsKey('evictedFileNames');
+
     var budgetEvicted = false;
     final budgetRes = await evictThumbPyramidBudget(
       coupleSyncChannelOverride: coupleSyncChannelOverride,
     );
-    if (budgetRes['ok'] == true || budgetRes.containsKey('deletedFiles')) {
+    if (isThumbMaintenanceOk(budgetRes)) {
       budgetEvicted = true;
     }
 
@@ -723,8 +729,7 @@ class MediaImportService {
       refs,
       coupleSyncChannelOverride: coupleSyncChannelOverride,
     );
-    final orphansPruned =
-        pruneRes['ok'] == true || pruneRes.containsKey('deletedFiles');
+    final orphansPruned = isThumbMaintenanceOk(pruneRes);
     return (
       budgetEvicted: budgetEvicted,
       orphansPruned: orphansPruned,
@@ -876,6 +881,9 @@ class MediaImportService {
     if (privacy && canPublish == null) {
       return const MediaFileActionResult(ok: false, errorCode: 'permission_denied');
     }
+    if (canPublish != null && !canPublish()) {
+      return const MediaFileActionResult(ok: false, errorCode: 'permission_denied');
+    }
     final guard = _shareGuard(canPublish);
     try {
       final raw = await _channel.invokeMethod<Object?>(
@@ -966,6 +974,9 @@ class MediaImportService {
       return shareFile(cleanPaths.first, text: text, privacy: privacy, canPublish: canPublish);
     }
     if (privacy && canPublish == null) {
+      return const MediaFileActionResult(ok: false, errorCode: 'permission_denied');
+    }
+    if (canPublish != null && !canPublish()) {
       return const MediaFileActionResult(ok: false, errorCode: 'permission_denied');
     }
     final guard = _shareGuard(canPublish);

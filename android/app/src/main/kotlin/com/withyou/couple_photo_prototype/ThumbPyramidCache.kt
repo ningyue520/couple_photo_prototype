@@ -609,6 +609,7 @@ class ThumbPyramidCache(
 
     /**
      * 清理所有不再被活跃图库引用的孤儿缩略图，并顺带回收超时遗留的 `.tmp` 碎片文件。
+     * 同时保护当前正在并发生成中的 `inflightLocks` 缩略图，防止“扫描中新增引用”被竞态误删。
      */
     fun pruneOrphans(referencedSha256s: Set<String>): ThumbPyramidSpec.EvictionResult {
         synchronized(ioLock) {
@@ -621,9 +622,19 @@ class ThumbPyramidCache(
             val totalBefore = managedFiles.sumOf { it.length().coerceAtLeast(0L) }
             val fileByName = managedFiles.associateBy { it.name }
 
+            val activeProtectedRefs = HashSet<String>(referencedSha256s.size + inflightLocks.size)
+            activeProtectedRefs.addAll(referencedSha256s)
+            for (flightKey in inflightLocks.keys) {
+                val sepIdx = flightKey.indexOf('_')
+                val sha = if (sepIdx > 0) flightKey.substring(0, sepIdx) else flightKey
+                if (sha.length == 64) {
+                    activeProtectedRefs.add(sha.lowercase())
+                }
+            }
+
             val orphanNames = ThumbPyramidSpec.findOrphanFiles(
                 existingFiles = fileByName.keys,
-                referencedSha256s = referencedSha256s,
+                referencedSha256s = activeProtectedRefs,
             )
             var evictedCount = 0
             var reclaimedBytes = 0L

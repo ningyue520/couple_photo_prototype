@@ -803,9 +803,13 @@ extension CoupleLibraryBridgePart03 on CoupleLibraryBridge {
   SyncPhotoRecord? _findSyncedRecordByBlobKey(String cleanKey) {
     final normalized = cleanKey.trim().toLowerCase();
     if (normalized.isEmpty) return null;
+    final myId = coupleSpaceStore.myMemberId.trim();
+    SyncPhotoRecord? fallback;
     for (final record in coupleSpaceStore.mergeEngine.mediaRecords) {
       if (record.sha256.trim().toLowerCase() == normalized ||
           record.photoId.trim().toLowerCase() == normalized ||
+          CoupleSpaceStore.canonicalChunkBlobHash(record.photoId) ==
+              normalized ||
           record.thumbBlobHash.trim().toLowerCase() == normalized ||
           record.originalBlobHash.trim().toLowerCase() == normalized ||
           record.motionBlobHash.trim().toLowerCase() == normalized ||
@@ -817,9 +821,15 @@ extension CoupleLibraryBridgePart03 on CoupleLibraryBridge {
                 record.photoId,
               ) ==
               normalized) {
-        return record;
+        if (!record.isTrashed &&
+            record.layer == SpaceIsolationLayer.shared &&
+            !isPhotoHiddenForMe(record.photoId) &&
+            record.isVisibleTo(myId)) {
+          return record;
+        }
+        fallback ??= record;
       }
     }
-    return null;
+    return fallback;
   }
 }

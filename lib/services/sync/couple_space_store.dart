@@ -249,6 +249,11 @@ class CoupleSpaceStore extends ChangeNotifier {
   int _persistedRemoteProjectionRevision = 0;
   int _remoteProjectionBuildsInFlight = 0;
   Future<bool>? _remoteProjectionWriteInFlight;
+
+  void _clearPendingRemoteProjections() {
+    _pendingProjections.clear();
+    _persistedRemoteProjectionRevision = _remoteProjectionRevision;
+  }
   bool Function(String voiceFileName)? onIsVoiceUploadPending;
   Future<bool> Function(String albumId)? onRevealSurpriseAlbum;
 

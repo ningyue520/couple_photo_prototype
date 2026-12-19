@@ -125,6 +125,7 @@ class OverlayCameraController(
 
     private var cameraProvider: ProcessCameraProvider? = null
     private var activeCamera: Camera? = null
+    @Volatile
     private var activeImageCapture: ImageCapture? = null
     private var activeSurfaceProducer: TextureRegistry.SurfaceProducer? = null
     private var activeTextureEntry: TextureRegistry.SurfaceTextureEntry? = null
@@ -623,6 +624,7 @@ class OverlayCameraController(
                                 handlesCropAndRotation = activeHandlesCropAndRotation,
                                 sensorOrientation = lastSensorOrientation,
                                 displayRotation = surfaceRotationToDegrees(currentDisplaySurfaceRotation()),
+                                expectedGeneration = openGen,
                             )
                         }
 
@@ -679,6 +681,7 @@ class OverlayCameraController(
                         handlesCropAndRotation = handlesCropAndRotation,
                         sensorOrientation = sensorOrientation,
                         displayRotation = displayRotationDeg,
+                        expectedGeneration = openGen,
                     )
 
                     result.success(
@@ -1068,9 +1071,10 @@ class OverlayCameraController(
 
     private fun enableOrientationListener() {
         disableOrientationListener()
+        val boundGen = cameraSessionGeneration.get()
         val listener = object : OrientationEventListener(activity) {
             override fun onOrientationChanged(orientation: Int) {
-                if (orientation == ORIENTATION_UNKNOWN) return
+                if (disposed || orientation == ORIENTATION_UNKNOWN || boundGen != cameraSessionGeneration.get()) return
                 val targetRotation = when {
                     orientation >= 45 && orientation < 135 -> Surface.ROTATION_270
                     orientation >= 135 && orientation < 225 -> Surface.ROTATION_180
@@ -1102,6 +1106,7 @@ class OverlayCameraController(
         handlesCropAndRotation: Boolean = activeHandlesCropAndRotation,
         sensorOrientation: Int = lastSensorOrientation,
         displayRotation: Int = surfaceRotationToDegrees(currentDisplaySurfaceRotation()),
+        expectedGeneration: Long = cameraSessionGeneration.get(),
     ) {
         val payload = mapOf(
             "type" to "transform",
@@ -1114,7 +1119,7 @@ class OverlayCameraController(
             "bufferHeight" to bufferHeight,
         )
         mainHandler.post {
-            if (!disposed) {
+            if (!disposed && expectedGeneration == cameraSessionGeneration.get()) {
                 try {
                     eventSink?.success(payload)
                 } catch (_: Exception) {

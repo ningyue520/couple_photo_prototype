@@ -12,6 +12,7 @@ extension CoupleSpaceStorePart02 on CoupleSpaceStore {
     _revocationPersistRetryAttempts = 0;
     await disconnectTransport(disposeTransport: true);
     _mergeEngine.reset();
+    _clearPendingRemoteProjections();
     _heldSurpriseDraftOps.clear();
     _personalLayerOps.clear();
     _pendingOutboundOps.clear();

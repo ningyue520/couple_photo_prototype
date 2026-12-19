@@ -283,6 +283,17 @@ class _V124ImportTriageSheetBodyState extends State<V124ImportTriageSheetBody> {
       );
       return;
     }
+    if (!widget.libraryStore.isLoaded ||
+        widget.libraryStore.loadFailed ||
+        widget.libraryStore.isStorageFrozen) {
+      GlassToast.show(
+        context,
+        '当前图库正在备份或不可写，已保留原始导入记录，请稍后重试',
+        theme: widget.theme,
+        icon: Icons.info_outline_rounded,
+      );
+      return;
+    }
     try {
       await widget.libraryStore.addPhotosToAlbum(
         result.targetAlbumId,

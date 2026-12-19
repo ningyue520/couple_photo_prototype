@@ -207,6 +207,103 @@ class MethodChannelAuditTests(unittest.TestCase):
             report = audit_project(root)
             self.assertTrue(report.ok, f"Expected pass, got missing={report.missing}")
 
+    def test_nested_kotlin_block_comment_does_not_register_method(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            _write_fixture(
+                root,
+                dart_code="""
+                class VoiceService {
+                  static const MethodChannel _ch = MethodChannel('couple_photo_prototype/voice_note');
+                  Future<void> run() async {
+                    await _ch.invokeMethod<void>('readVoiceFileBytes');
+                  }
+                }
+                """,
+                kotlin_files={
+                    "MainActivity.kt": """
+                    class MainActivity {
+                        fun configure() {
+                            MethodChannel(messenger, "couple_photo_prototype/voice_note").setMethodCallHandler { call, result ->
+                                when (call.method) {
+                                    /* outer /* inner */ "readVoiceFileBytes" -> result.success(null) */
+                                    else -> result.notImplemented()
+                                }
+                            }
+                        }
+                    }
+                    """,
+                },
+            )
+            report = audit_project(root)
+            self.assertFalse(report.ok)
+            self.assertEqual(len(report.missing), 1)
+
+    def test_helper_mixed_literal_and_dynamic_call_reports_unresolved(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            _write_fixture(
+                root,
+                dart_code="""
+                class SampleService {
+                  static const MethodChannel _ch = MethodChannel('couple_photo_prototype/' + 'voice_note');
+                  Future<void> _call(String method) async {
+                    await _ch.invokeMethod<void>(method);
+                  }
+                  Future<void> run(String dynamicMethod) async {
+                    await _call('readVoiceFileBytes');
+                    await _call(dynamicMethod);
+                  }
+                }
+                """,
+                kotlin_files={
+                    "MainActivity.kt": """
+                    class MainActivity {
+                        fun configure() {
+                            MethodChannel(messenger, "couple_photo_prototype/voice_note").setMethodCallHandler { call, result ->
+                                when (call.method) {
+                                    "readVoiceFileBytes" -> result.success(null)
+                                    else -> result.notImplemented()
+                                }
+                            }
+                        }
+                    }
+                    """,
+                },
+            )
+            report = audit_project(root)
+            self.assertFalse(report.ok)
+            self.assertTrue(report.unresolved_dynamic_calls)
+
+    def test_const_concatenation_and_event_channel_variable_pass(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            _write_fixture(
+                root,
+                dart_code="""
+                class EventDemo {
+                  static const String _prefix = 'couple_photo_prototype/';
+                  static const MethodChannel _ev = MethodChannel(_prefix + 'demo_events');
+                  Future<void> run() async {
+                    await _ev.invokeMethod<void>('listen');
+                    await _ev.invokeMethod<void>('cancel');
+                  }
+                }
+                """,
+                kotlin_files={
+                    "MainActivity.kt": """
+                    class MainActivity {
+                        fun configure() {
+                            val ev = EventChannel(messenger, "couple_photo_prototype/demo_events")
+                            ev.setStreamHandler(null)
+                        }
+                    }
+                    """,
+                },
+            )
+            report = audit_project(root)
+            self.assertTrue(report.ok, f"Expected pass, got missing={report.missing}")
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

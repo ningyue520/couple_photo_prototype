@@ -107,7 +107,7 @@ class OfflineVisionIndexController(
             }
             if (disposed.get()) return
             try {
-                indexDbExecutor.execute { if (!disposed.get()) runCatching { action() } }
+                visionExecutor.execute { if (!disposed.get()) runCatching { action() } }
             } catch (_: java.util.concurrent.RejectedExecutionException) {
                 // Disposal closes the recognizer on the vision executor.
             }
@@ -443,10 +443,26 @@ class OfflineVisionIndexController(
             return failedItem(item.photoId)
         }
         val bitmap = decoded.bitmap
+        val bitmapRefs = java.util.concurrent.atomic.AtomicInteger(1)
+        fun releaseBitmapRef() {
+            if (bitmapRefs.decrementAndGet() == 0) {
+                try {
+                    if (!bitmap.isRecycled) {
+                        bitmap.recycle()
+                    }
+                } catch (_: Throwable) {
+                }
+            }
+        }
         try {
             val inputImage = InputImage.fromBitmap(bitmap, decoded.rotationDegrees)
             val rawLabels = try {
-                val labels = Tasks.await(labeler.process(inputImage), MLKIT_TASK_TIMEOUT_SEC, TimeUnit.SECONDS)
+                val labelTask = labeler.process(inputImage)
+                bitmapRefs.incrementAndGet()
+                labelTask.addOnCompleteListener(java.util.concurrent.Executor { it.run() }) {
+                    releaseBitmapRef()
+                }
+                val labels = Tasks.await(labelTask, MLKIT_TASK_TIMEOUT_SEC, TimeUnit.SECONDS)
                 labels.map { VisionLabelMapper.RawLabel(text = it.text, confidence = it.confidence) }
             } catch (error: Throwable) {
                 visionError = "label"
@@ -458,7 +474,12 @@ class OfflineVisionIndexController(
             }
 
             val faces = try {
-                Tasks.await(detector.process(inputImage), MLKIT_TASK_TIMEOUT_SEC, TimeUnit.SECONDS)
+                val faceTask = detector.process(inputImage)
+                bitmapRefs.incrementAndGet()
+                faceTask.addOnCompleteListener(java.util.concurrent.Executor { it.run() }) {
+                    releaseBitmapRef()
+                }
+                Tasks.await(faceTask, MLKIT_TASK_TIMEOUT_SEC, TimeUnit.SECONDS)
             } catch (error: Throwable) {
                 visionError = "face"
                 if (isFatalMlKitUnavailableError(error)) {
@@ -514,12 +535,7 @@ class OfflineVisionIndexController(
             }
             return failedItem(item.photoId)
         } finally {
-            try {
-                if (!bitmap.isRecycled) {
-                    bitmap.recycle()
-                }
-            } catch (_: Throwable) {
-            }
+            releaseBitmapRef()
         }
     }
 

@@ -23,6 +23,7 @@ import 'services/sync/couple_library_bridge.dart';
 import 'services/sync/couple_space_store.dart';
 import 'services/sync/couple_sync_protocol.dart';
 import 'services/sync/lan_realtime_transport.dart';
+import 'services/sync/media_reference_guard.dart';
 import 'services/vault_store.dart';
 import 'services/voice_note_service.dart';
 import 'theme/app_motion.dart';
@@ -782,45 +783,81 @@ class _CouplePhotoAppState extends State<CouplePhotoApp>
 
       // 4.5 SLIM-02：缩略图金字塔预算驱逐（evictThumbBudget）与受严格前置守卫保护的孤儿清理（pruneThumbOrphans）。
       try {
-        var hasUnindexedLocalPhotos = false;
-        final referencedThumbSha256s = <String>{};
-        void collectPhotoSha(PhotoItem photo) {
-          final rawSha = photo.sha256?.trim().toLowerCase() ?? '';
-          if (rawSha.length == 64) {
-            referencedThumbSha256s.add(rawSha);
-            return;
+        ({Set<String> refs, bool hasUnindexedLocalPhotos})
+        collectCurrentThumbReferences() {
+          var hasUnindexed = false;
+          final refs = <String>{};
+          void collectPhotoSha(PhotoItem photo) {
+            var resolved = false;
+            final rawSha = photo.sha256?.trim().toLowerCase() ?? '';
+            if (rawSha.length == 64) {
+              refs.add(rawSha);
+              resolved = true;
+            }
+            final syncKey = PhotoImageProviders.extractSyncBlobKey(
+              photo.assetPath,
+            )?.trim().toLowerCase();
+            if (syncKey != null && syncKey.length == 64) {
+              refs.add(syncKey);
+              resolved = true;
+            }
+            final trimmedPath = photo.assetPath.trim();
+            if (!resolved &&
+                trimmedPath.isNotEmpty &&
+                !trimmedPath.startsWith('assets/')) {
+              hasUnindexed = true;
+            }
           }
-          final syncKey = PhotoImageProviders.extractSyncBlobKey(
-            photo.assetPath,
-          );
-          if (syncKey != null && syncKey.length == 64) {
-            referencedThumbSha256s.add(syncKey);
-            return;
+
+          void collectRawSyncPath(String? rawPath) {
+            if (rawPath == null || rawPath.isEmpty) return;
+            final syncKey = PhotoImageProviders.extractSyncBlobKey(
+              rawPath,
+            )?.trim().toLowerCase();
+            if (syncKey != null && syncKey.length == 64) {
+              refs.add(syncKey);
+            }
           }
-          final trimmedPath = photo.assetPath.trim();
-          if (trimmedPath.isNotEmpty && !trimmedPath.startsWith('assets/')) {
-            hasUnindexedLocalPhotos = true;
+
+          for (final album in _libraryStore.albums) {
+            for (final photo in album.photos) {
+              collectPhotoSha(photo);
+            }
           }
+          for (final item in _libraryStore.trashItems) {
+            for (final photo in item.allPhotos) {
+              collectPhotoSha(photo);
+            }
+          }
+          for (final record in _coupleSpaceStore.mergeEngine.mediaRecords) {
+            final rSha = record.sha256.trim().toLowerCase();
+            if (rSha.length == 64) refs.add(rSha);
+            final oHash = record.originalBlobHash.trim().toLowerCase();
+            if (oHash.length == 64) refs.add(oHash);
+            final tHash = record.thumbBlobHash.trim().toLowerCase();
+            if (tHash.length == 64) refs.add(tHash);
+            final canonicalPhotoHash =
+                CoupleSpaceStore.canonicalChunkBlobHash(record.photoId);
+            if (canonicalPhotoHash.length == 64) refs.add(canonicalPhotoHash);
+            for (final alias in record.aliasPhotoIds) {
+              final aliasHash = CoupleSpaceStore.canonicalChunkBlobHash(alias);
+              if (aliasHash.length == 64) refs.add(aliasHash);
+            }
+          }
+          for (final completion
+              in _ritualsStore.bucketList.completions.values) {
+            collectRawSyncPath(completion.photoPathSnapshot);
+          }
+          for (final capsule in _ritualsStore.timeCapsules) {
+            for (final path in capsule.attachedPhotoPaths) {
+              collectRawSyncPath(path);
+            }
+          }
+          return (refs: refs, hasUnindexedLocalPhotos: hasUnindexed);
         }
 
-        for (final album in _libraryStore.albums) {
-          for (final photo in album.photos) {
-            collectPhotoSha(photo);
-          }
-        }
-        for (final item in _libraryStore.trashItems) {
-          for (final photo in item.allPhotos) {
-            collectPhotoSha(photo);
-          }
-        }
-        for (final record in _coupleSpaceStore.mergeEngine.photos.values) {
-          final rSha = record.sha256.trim().toLowerCase();
-          if (rSha.length == 64) referencedThumbSha256s.add(rSha);
-          final oHash = record.originalBlobHash.trim().toLowerCase();
-          if (oHash.length == 64) referencedThumbSha256s.add(oHash);
-          final tHash = record.thumbBlobHash.trim().toLowerCase();
-          if (tHash.length == 64) referencedThumbSha256s.add(tHash);
-        }
+        final initialSnapshot = collectCurrentThumbReferences();
+        var dynamicHasUnindexed = initialSnapshot.hasUnindexedLocalPhotos;
 
         await MediaImportService.instance.runSafeThumbPyramidMaintenance(
           libraryLoaded: _libraryStore.isLoaded,
@@ -829,10 +866,20 @@ class _CouplePhotoAppState extends State<CouplePhotoApp>
           coupleSpaceLoadFailed: _coupleSpaceStore.loadFailed,
           ritualsLoaded: _ritualsStore.isLoaded,
           storageFrozen: _isStorageFrozen,
-          backupOrMigrationActive: _isStorageFrozen,
-          hasUnindexedLocalPhotos: hasUnindexedLocalPhotos,
-          collectReferencedSha256s: () => referencedThumbSha256s,
-          shouldContinue: () => mounted && !_disposed && !_isStorageFrozen,
+          backupOrMigrationActive:
+              _isStorageFrozen || MediaReferenceGuard.activeReaders.value > 0,
+          hasUnindexedLocalPhotos: initialSnapshot.hasUnindexedLocalPhotos,
+          collectReferencedSha256s: () {
+            final latest = collectCurrentThumbReferences();
+            dynamicHasUnindexed = latest.hasUnindexedLocalPhotos;
+            return latest.refs;
+          },
+          shouldContinue: () =>
+              mounted &&
+              !_disposed &&
+              !_isStorageFrozen &&
+              MediaReferenceGuard.activeReaders.value == 0 &&
+              !dynamicHasUnindexed,
         );
       } catch (_) {}
 
@@ -1141,11 +1188,11 @@ class _CouplePhotoAppState extends State<CouplePhotoApp>
     _coupleSpaceStore.removeListener(_onWidgetDeliveryChanged);
     _interactionStore.externalReferencedVoiceFileNamesProvider = null;
     WidgetsBinding.instance.removeObserver(this);
-    _coupleLibraryBridge?.dispose();
-    _coupleLibraryBridge = null;
     if (_ownsCoupleSpaceStore) {
       _coupleSpaceStore.dispose();
     }
+    _coupleLibraryBridge?.dispose();
+    _coupleLibraryBridge = null;
     _interactionStore.dispose();
     if (_ownsLibraryStore) {
       _libraryStore.dispose();

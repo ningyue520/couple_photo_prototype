@@ -108,6 +108,7 @@ extension CoupleSpaceStorePart03 on CoupleSpaceStore {
     _attentionReason = null;
     _loadFailed = false;
     _hasLocalPartnerAlias = false;
+    _clearPendingRemoteProjections();
     _pendingPairingGeneration += 1;
     final meOnly = _ensureMeMember();
     final myDev = meOnly.findDevice(_myDeviceId);
