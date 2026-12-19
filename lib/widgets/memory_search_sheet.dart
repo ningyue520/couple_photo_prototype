@@ -433,19 +433,6 @@ class _MemorySearchSheetBodyState extends State<_MemorySearchSheetBody> {
     });
   }
 
-  String? _resolveLastSyncedTimeLabel() {
-    final space = widget.coupleSpaceStore;
-    if (space == null || !space.isPaired) return null;
-    var latestMs = 0;
-    for (final d in space.space.partner?.devices ?? const []) {
-      if (d.lastSeenAtMs > latestMs) latestMs = d.lastSeenAtMs;
-    }
-    if (latestMs <= 0) return null;
-    final dt = DateTime.fromMillisecondsSinceEpoch(latestMs);
-    String pad(int v) => v.toString().padLeft(2, '0');
-    return '${dt.month}月${dt.day}日 ${pad(dt.hour)}:${pad(dt.minute)}';
-  }
-
   V124MutualFavoritesViewData _buildFavoriteBannerData() {
     final snap = _favoriteQuery?.snapshot;
     final scope = _favoriteScope ?? V124HeartFilterScope.mutualFavorites;
@@ -477,10 +464,10 @@ class _MemorySearchSheetBodyState extends State<_MemorySearchSheetBody> {
     }
     final bool isOffline = widget.coupleSpaceStore?.hasLiveConnectedPeer != true;
     final V124MutualFavoritesStatus mutualStatus;
-    if (snap.mutual.isEmpty) {
-      mutualStatus = V124MutualFavoritesStatus.empty;
-    } else if (isOffline) {
+    if (isOffline) {
       mutualStatus = V124MutualFavoritesStatus.offlineStale;
+    } else if (snap.mutual.isEmpty) {
+      mutualStatus = V124MutualFavoritesStatus.empty;
     } else {
       mutualStatus = V124MutualFavoritesStatus.available;
     }
@@ -489,26 +476,46 @@ class _MemorySearchSheetBodyState extends State<_MemorySearchSheetBody> {
       status: mutualStatus,
       myFavoriteCount: snap.personal.length,
       mutualFavoriteCount: snap.mutual.length,
-      lastSyncedTimeLabel: isOffline ? _resolveLastSyncedTimeLabel() : null,
-      canOpenPostcard: snap.mutual.isNotEmpty,
+      canOpenPostcard: _postcardTarget(snap) != null,
     );
+  }
+
+  LibraryPhotoEntry? _postcardTarget(FavoritePhotoSnapshot snap) {
+    if (_favoriteScope != V124HeartFilterScope.mutualFavorites ||
+        snap.status != FavoriteQueryStatus.paired) {
+      return null;
+    }
+    final visible = _mergeMatchedPhotos(_query.trim())
+        .map((hit) => hit.entry.photo.id)
+        .toSet();
+    final selected = _selected.intersection(visible);
+    final String? targetId;
+    if (selected.length == 1) {
+      targetId = selected.single;
+    } else if (_selected.isEmpty && visible.length == 1) {
+      targetId = visible.single;
+    } else {
+      return null;
+    }
+    for (final entry in snap.mutual) {
+      if (entry.photo.id == targetId) return entry;
+    }
+    return null;
   }
 
   void _openPostcardFromMutualFavorites() {
     // 严格在打开前重新读取最新快照，绝不信任已渲染的旧引用
     final snap = _favoriteQuery?.snapshot;
-    if (snap == null ||
-        snap.status != FavoriteQueryStatus.paired ||
-        snap.mutual.isEmpty) {
+    final target = snap == null ? null : _postcardTarget(snap);
+    if (target == null) {
       GlassToast.show(
         context,
-        '当前没有可制作明信片的共同心动照片',
+        '请先选择一张当前可见的共同心动照片',
         theme: widget.theme,
         icon: Icons.info_outline_rounded,
       );
       return;
     }
-    final target = snap.mutual.first;
     showPostcardExportSheet(
       context,
       entry: target,
@@ -875,6 +882,7 @@ class _MemorySearchSheetBodyState extends State<_MemorySearchSheetBody> {
     String trimmed,
   ) {
     _ensureCatalogMemoized();
+    Set<String>? favoriteIds;
     if (_favoriteScope != null) {
       final snap = _favoriteQuery?.snapshot;
       if (snap == null ||
@@ -887,26 +895,7 @@ class _MemorySearchSheetBodyState extends State<_MemorySearchSheetBody> {
                 ? snap.mutual
                 : const <LibraryPhotoEntry>[])
           : snap.personal;
-      final hintPrefix = _favoriteScope == V124HeartFilterScope.mutualFavorites
-          ? '我们都喜欢'
-          : '我喜欢的';
-      final result = <({LibraryPhotoEntry entry, String matchHint})>[];
-      final lowered = trimmed.toLowerCase();
-      for (final entry in source) {
-        if (lowered.isNotEmpty) {
-          final hay =
-              '${entry.photo.caption} ${entry.photo.location} ${entry.album.title} ${entry.photo.dateLabel}'
-                  .toLowerCase();
-          if (!hay.contains(lowered)) continue;
-        }
-        result.add((
-          entry: entry,
-          matchHint: entry.photo.caption.trim().isNotEmpty
-              ? '$hintPrefix · ${entry.photo.caption.trim()}'
-              : '$hintPrefix · ${entry.album.title}',
-        ));
-      }
-      return result;
+      favoriteIds = source.map((entry) => entry.photo.id).toSet();
     }
     final trashedIds = _cachedTrashedIds;
     final nativeMatches = _nativeMatchesForQuery == trimmed
@@ -915,7 +904,7 @@ class _MemorySearchSheetBodyState extends State<_MemorySearchSheetBody> {
 
     // 仅激活自然语活字、多维轻胶囊或主色调筛选、未输入文字时：直接单遍筛选公开活跃照片
     if (trimmed.isEmpty) {
-      if (_filter.isEmpty && _phraseFilter.isEmpty) {
+      if (_filter.isEmpty && _phraseFilter.isEmpty && favoriteIds == null) {
         return const <({LibraryPhotoEntry entry, String matchHint})>[];
       }
       final matched = <({LibraryPhotoEntry entry, String matchHint})>[];
@@ -929,6 +918,7 @@ class _MemorySearchSheetBodyState extends State<_MemorySearchSheetBody> {
         ..._cachedPublicEntries,
       ]) {
         if (!seen.add(entry.photo.id)) continue;
+        if (favoriteIds != null && !favoriteIds.contains(entry.photo.id)) continue;
         if (!_matchesAllFilters(entry.photo)) continue;
         matched.add((entry: entry, matchHint: _buildFacetHint(entry)));
       }
@@ -963,7 +953,11 @@ class _MemorySearchSheetBodyState extends State<_MemorySearchSheetBody> {
     final currentByTerm = <int, Set<String>>{};
     for (final m in nativeMatches) {
       final entry = publicById[m.photoId];
-      if (entry == null || !_matchesAllFilters(entry.photo)) continue;
+      if (entry == null ||
+          (favoriteIds != null && !favoriteIds.contains(entry.photo.id)) ||
+          !_matchesAllFilters(entry.photo)) {
+        continue;
+      }
       if (!currentMatches.contains(m.photoId)) {
         final ocrTerms = m.ocrMatchedTermIndexes.toSet();
         // Older native implementations identify a single OCR term by field.
@@ -1004,6 +998,7 @@ class _MemorySearchSheetBodyState extends State<_MemorySearchSheetBody> {
     // 2. 合并本地精确子串 + 全离线拼音/首字母检索结果
     for (final item in local) {
       final photo = item.entry.photo;
+      if (favoriteIds != null && !favoriteIds.contains(photo.id)) continue;
       if (!publicById.containsKey(photo.id) || trashedIds.contains(photo.id) ||
           _isPhotoHiddenForMe(photo.id) ||
           !LibraryQuerySelector.isPublicSafeAssetPath(photo.assetPath)) {
@@ -1023,6 +1018,7 @@ class _MemorySearchSheetBodyState extends State<_MemorySearchSheetBody> {
         final catEntries =
             _cachedClusterMap[cat] ?? const <LibraryPhotoEntry>[];
         for (final entry in catEntries) {
+          if (favoriteIds != null && !favoriteIds.contains(entry.photo.id)) continue;
           if (!_matchesAllFilters(entry.photo)) continue;
           if (seenIds.add(entry.photo.id)) {
             merged.add((entry: entry, matchHint: '画面 · ${cat.label}'));

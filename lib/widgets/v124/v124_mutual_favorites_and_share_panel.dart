@@ -193,7 +193,12 @@ class V124MutualFavoritesBanner extends StatelessWidget {
           crossAxisAlignment: CrossAxisAlignment.stretch,
           children: <Widget>[
             Text(
-              '跨相册共选出 ${data.mutualFavoriteCount} 张双方心动的照片。',
+              offline && data.mutualFavoriteCount == 0
+                  ? '在同一张照片上都点过心动，就会出现在这里'
+                  : '跨相册共选出 ${data.mutualFavoriteCount} 张双方心动的照片。',
+              key: offline && data.mutualFavoriteCount == 0
+                  ? const Key('v124_mutual_empty_text')
+                  : null,
               style: ThemeTypography.bodyStyle(
                 color: theme.textPrimary,
                 fontSize: 13.8,
@@ -206,10 +211,20 @@ class V124MutualFavoritesBanner extends StatelessWidget {
                 data.lastSyncedTimeLabel != null &&
                         data.lastSyncedTimeLabel!.isNotEmpty
                     ? '当前离线 · 显示最近同步结果（${data.lastSyncedTimeLabel}）'
-                    : '当前离线 · 显示最近一次同步结果',
+                    : '当前离线 · 显示本地记录，同步时间未知',
                 key: const Key('v124_mutual_offline_time_text'),
                 style: ThemeTypography.monoMetaStyle(
                   color: theme.amberInk,
+                  fontSize: 12,
+                ),
+              ),
+            ],
+            if (!data.canOpenPostcard && data.mutualFavoriteCount > 0) ...<Widget>[
+              const SizedBox(height: 8),
+              Text(
+                '长按照片选择一张，即可制作明信片。',
+                style: ThemeTypography.editorialCaptionStyle(
+                  color: theme.textSecondary,
                   fontSize: 12,
                 ),
               ),

@@ -737,6 +737,9 @@ void main() {
           TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger;
       messenger.setMockMethodCallHandler(_mediaChannel, (call) async {
         viewerMediaCalls.add((method: call.method, args: call.arguments));
+        if (call.method == 'checkPrivatePhotos') {
+          return List<bool>.filled((call.arguments['filePaths'] as List).length, true);
+        }
         return true;
       });
       addTearDown(() => messenger.setMockMethodCallHandler(_mediaChannel, (_) async => null));
@@ -1215,6 +1218,9 @@ void main() {
           TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger;
       messenger.setMockMethodCallHandler(_mediaChannel, (call) async {
         albumShareCalls.add((method: call.method, args: call.arguments));
+        if (call.method == 'checkPrivatePhotos') {
+          return List<bool>.filled((call.arguments['filePaths'] as List).length, true);
+        }
         return true;
       });
       addTearDown(
@@ -1288,7 +1294,7 @@ void main() {
         category: '旅行',
         initialPhotos: List<PhotoItem>.generate(
           7,
-          (i) => _photo('s7_$i', p1, dateLabel: '2026.12.05'),
+          (i) => _photo('s7_$i', _writePng(tempDir, 's7_$i.png'), dateLabel: '2026.12.05'),
         ),
       );
       await tester.pumpWidget(

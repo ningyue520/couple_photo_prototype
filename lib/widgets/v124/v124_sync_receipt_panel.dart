@@ -30,6 +30,7 @@ enum V124SyncComponentKind { original, motion, voiceNote }
 
 /// H1 单媒体组件状态。
 enum V124SyncComponentStatus {
+  unknown,
   waitingPeerDownload,
   transferring,
   sentWaitingAck,
@@ -83,6 +84,7 @@ class V124SyncComponentView {
   };
 
   String get statusLabel => switch (status) {
+    V124SyncComponentStatus.unknown => '发送状态暂时未知',
     V124SyncComponentStatus.waitingPeerDownload => '等待对方下载原图',
     V124SyncComponentStatus.transferring => '正在发送',
     V124SyncComponentStatus.sentWaitingAck => '已发送，等待对方确认',

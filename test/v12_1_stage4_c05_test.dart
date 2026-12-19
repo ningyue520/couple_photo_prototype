@@ -228,6 +228,8 @@ void main() {
       addTearDown(me.dispose);
       addTearDown(peer.dispose);
       await tester.runAsync(() async {
+        await me.load();
+        await peer.load();
         final hub = MockSyncRelayHub();
         final invite = await me.createWaxPairingInvite(
           customSpaceId: 'spc_c05',
@@ -243,6 +245,15 @@ void main() {
         await peer.connectTransport(
           hub.attachDevice(deviceId: peer.myDeviceId),
         );
+        for (final album in library.albums) {
+          for (final photo in album.photos) {
+            await me.addPhoto(
+              photoId: photo.id,
+              albumId: album.albumId,
+              layerOverride: SpaceIsolationLayer.shared,
+            );
+          }
+        }
         for (final id in ['a00', 'b00', 'a01']) {
           await me.toggleDualHeart(photoId: id, liked: true);
         }
@@ -265,6 +276,7 @@ void main() {
       expect(hit('a01'), findsNothing);
       expect(hit('b01'), findsNothing);
       await tester.ensureVisible(hit('a00'));
+      await tester.pumpAndSettle();
       await tester.longPress(hit('a00'));
       await tester.pumpAndSettle();
       await tap(find.text('全选结果'));
@@ -286,6 +298,26 @@ void main() {
       expect(RecentMemorySearches.terms.value, isEmpty);
     },
   );
+
+  testWidgets('Favorites intersect the motion filter in either order', (tester) async {
+    await seed();
+    final space = CoupleSpaceStore(initialMemberId: 'solo');
+    addTearDown(space.dispose);
+    await tester.runAsync(() => space.load());
+    memory.setFavorite('a00', true);
+    memory.setFavorite('a01', true);
+    final tap = await openSearch(tester, space: space);
+    final motion = find.byKey(const Key('search_facet_motion_chip'));
+    final favorites = find.byKey(const Key('search_facet_my_favorites_chip'));
+    await tap(motion);
+    await tap(favorites);
+    expect(find.byKey(const Key('search_result_a00')), findsOneWidget);
+    expect(find.byKey(const Key('search_result_a01')), findsNothing);
+    await tap(motion);
+    expect(find.byKey(const Key('search_result_a01')), findsOneWidget);
+    await tap(motion);
+    expect(find.byKey(const Key('search_result_a01')), findsNothing);
+  });
 
   test(
     'Recent terms deduplicate, cap at five and survive automatic cleanup only',
@@ -468,6 +500,9 @@ void main() {
         var opens = 0;
         List<dynamic>? sent;
         messenger.setMockMethodCallHandler(media, (call) async {
+          if (call.method == 'checkPrivatePhotos') {
+            return List<bool>.filled((call.arguments['filePaths'] as List).length, true);
+          }
           if (call.method == 'shareFiles') {
             sent = call.arguments['filePaths'] as List;
           }

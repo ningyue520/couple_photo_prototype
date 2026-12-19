@@ -8,8 +8,10 @@ import 'package:couple_photo_prototype/services/memory_interaction_store.dart';
 import 'package:couple_photo_prototype/services/sync/couple_library_bridge.dart';
 import 'package:couple_photo_prototype/services/sync/couple_space_store.dart';
 import 'package:couple_photo_prototype/services/sync/couple_sync_protocol.dart';
+import 'package:couple_photo_prototype/services/sync/sync_transfer_queue_models.dart';
 import 'package:couple_photo_prototype/theme/app_theme.dart';
 import 'package:couple_photo_prototype/widgets/viewer_exif_darkroom_sheet.dart';
+import 'package:couple_photo_prototype/widgets/v124/v124_sync_receipt_panel.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:material_ui/material_ui.dart';
@@ -229,6 +231,78 @@ void main() {
     await tester.pump(const Duration(milliseconds: 120));
     expect(find.byKey(const Key('v124_live_sync_receipt_panel')), findsNothing);
     expect(find.text('大理共享旅行'), findsNothing);
+  });
+
+  testWidgets('A1 reports unknown until the motion upload has evidence', (
+    tester,
+  ) async {
+    final env = await setupPairedSyncEnv();
+    addTearDown(() {
+      env.bridge.dispose();
+      env.library.dispose();
+      env.interactions.dispose();
+      env.me.dispose();
+      env.peer.dispose();
+    });
+    final theme = AdaptivePhotoTheme.fallbackLight;
+    await tester.pumpWidget(
+      MaterialApp(
+        theme: AppTheme.buildTheme(isLight: true, pack: theme.pack),
+        home: CoupleSyncCenterPage(
+          store: env.me,
+          theme: theme,
+          coupleLibraryBridge: env.bridge,
+        ),
+      ),
+    );
+    await tester.pump(const Duration(milliseconds: 120));
+
+    V124SyncComponentStatus motionStatus() {
+      final panel = tester.widget<V124SyncReceiptPanel>(
+        find.byKey(const Key('v124_live_sync_receipt_panel')),
+      );
+      return panel.receipt.albums
+          .expand((album) => album.photos)
+          .firstWhere((photo) => photo.photoId == env.livePhoto.id)
+          .components
+          .firstWhere((component) => component.kind == V124SyncComponentKind.motion)
+          .status;
+    }
+
+    final queue = env.me.transferQueueListenable
+        as ValueNotifier<SyncTransferQueueSnapshot>;
+    expect(motionStatus(), V124SyncComponentStatus.unknown);
+
+    SyncTransferQueueItem item(
+      SyncTransferDirection direction,
+      SyncTransferItemStatus status,
+    ) => SyncTransferQueueItem(
+      itemKey: 'motion-test',
+      photoId: env.livePhoto.id,
+      albumId: env.album.albumId,
+      displayTitle: 'motion',
+      tier: SyncBlobTier.motion,
+      direction: direction,
+      status: status,
+    );
+
+    queue.value = SyncTransferQueueSnapshot(
+      items: [item(SyncTransferDirection.download, SyncTransferItemStatus.completed)],
+    );
+    await tester.pump();
+    expect(motionStatus(), V124SyncComponentStatus.unknown);
+
+    queue.value = SyncTransferQueueSnapshot(
+      items: [item(SyncTransferDirection.upload, SyncTransferItemStatus.completed)],
+    );
+    await tester.pump();
+    expect(motionStatus(), V124SyncComponentStatus.sentWaitingAck);
+
+    queue.value = SyncTransferQueueSnapshot(
+      items: [item(SyncTransferDirection.upload, SyncTransferItemStatus.failed)],
+    );
+    await tester.pump();
+    expect(motionStatus(), V124SyncComponentStatus.failed);
   });
 
   testWidgets('A2 正式队列弹层与同步中心联动真实恢复项：验证取消前二次确认并真正取消服务记录', (

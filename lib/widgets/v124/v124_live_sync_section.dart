@@ -42,7 +42,6 @@ class _V124LiveSyncSectionState extends State<V124LiveSyncSection> {
   int _scopeVersion = 0;
   String _lastScopeSignature = '';
   bool _lastRefreshInconclusive = false;
-  Map<String, PhotoDelivery>? _latestLiveDeliveryMap;
   List<String> _latestQueriedCanonicalIds = const <String>[];
 
   String _computeScopeSignature() {
@@ -59,14 +58,17 @@ class _V124LiveSyncSectionState extends State<V124LiveSyncSection> {
     ].join('|');
   }
 
-  void _checkScopeAndInvalidateIfChanged({bool notify = true}) {
+  void _checkScopeAndInvalidateIfChanged({
+    bool notify = true,
+    bool force = false,
+  }) {
     final nextSig = _computeScopeSignature();
-    if (nextSig == _lastScopeSignature) return;
+    if (!force && nextSig == _lastScopeSignature) return;
     _lastScopeSignature = nextSig;
     _scopeVersion++;
     _refreshEpoch++;
+    _refreshingDelivery = false;
     _lastRefreshInconclusive = false;
-    _latestLiveDeliveryMap = null;
     _latestQueriedCanonicalIds = const <String>[];
     if (notify && mounted) {
       setState(() {});
@@ -107,7 +109,7 @@ class _V124LiveSyncSectionState extends State<V124LiveSyncSection> {
         !identical(oldWidget.bridge, widget.bridge)) {
       _detachListeners(oldWidget.store, oldWidget.bridge);
       _attachListeners();
-      _checkScopeAndInvalidateIfChanged(notify: false);
+      _checkScopeAndInvalidateIfChanged(notify: false, force: true);
     }
   }
 
@@ -163,8 +165,6 @@ class _V124LiveSyncSectionState extends State<V124LiveSyncSection> {
     String canonicalId,
     CoupleLibraryBridge bridge,
   ) {
-    final live = _latestLiveDeliveryMap?[canonicalId];
-    if (live != null) return live;
     final partnerDevices = widget.store.space.partner?.devices ?? const [];
     PhotoDelivery? best;
     for (final device in partnerDevices) {
@@ -208,7 +208,6 @@ class _V124LiveSyncSectionState extends State<V124LiveSyncSection> {
           currentEligible.length != idSetAtStart.length) {
         // 选中范围或共享可见性在查询期间发生变化，丢弃过时结果
         setState(() {
-          _latestLiveDeliveryMap = null;
           _latestQueriedCanonicalIds = const <String>[];
           _lastRefreshInconclusive = false;
         });
@@ -219,9 +218,6 @@ class _V124LiveSyncSectionState extends State<V124LiveSyncSection> {
           _lastRefreshInconclusive = true;
         } else {
           _lastRefreshInconclusive = false;
-          _latestLiveDeliveryMap = Map<String, PhotoDelivery>.unmodifiable(
-            result,
-          );
           _latestQueriedCanonicalIds = List<String>.unmodifiable(canonicalIds);
         }
       });
@@ -407,6 +403,7 @@ class _V124LiveSyncSectionState extends State<V124LiveSyncSection> {
 
     final queueByPhoto = <String, List<SyncTransferQueueItem>>{};
     for (final item in queueSnapshot.items) {
+      if (item.direction != SyncTransferDirection.upload) continue;
       final canonical = widget.store.mergeEngine.resolveCanonicalPhotoId(
         item.photoId,
       );
@@ -480,7 +477,6 @@ class _V124LiveSyncSectionState extends State<V124LiveSyncSection> {
       V124SyncComponentStatus resolveCompStatus({
         required bool confirmed,
         required SyncTransferQueueItem? queueItem,
-        required bool isMotion,
       }) {
         if (confirmed) return V124SyncComponentStatus.peerConfirmed;
         if (queueItem != null) {
@@ -493,9 +489,7 @@ class _V124LiveSyncSectionState extends State<V124LiveSyncSection> {
             SyncTransferItemStatus.failed => V124SyncComponentStatus.failed,
           };
         }
-        return isMotion
-            ? V124SyncComponentStatus.sentWaitingAck
-            : V124SyncComponentStatus.waitingPeerDownload;
+        return V124SyncComponentStatus.unknown;
       }
 
       final components = <V124SyncComponentView>[
@@ -505,7 +499,6 @@ class _V124LiveSyncSectionState extends State<V124LiveSyncSection> {
           status: resolveCompStatus(
             confirmed: origConfirmed,
             queueItem: origQueue,
-            isMotion: false,
           ),
           transferredBytes: origQueue?.transferredBytes,
           totalBytes: origQueue != null && origQueue.totalBytes > 0
@@ -525,7 +518,6 @@ class _V124LiveSyncSectionState extends State<V124LiveSyncSection> {
             status: resolveCompStatus(
               confirmed: motionConfirmed,
               queueItem: motionQueue,
-              isMotion: true,
             ),
             transferredBytes: motionQueue?.transferredBytes,
             totalBytes: motionQueue != null && motionQueue.totalBytes > 0
@@ -546,10 +538,12 @@ class _V124LiveSyncSectionState extends State<V124LiveSyncSection> {
         photoSummary = '原图已保存，实况视频待确认';
       } else if (isUploading) {
         photoSummary = '正在传输';
-      } else if (qItems.any((q) => q.status == SyncTransferItemStatus.completed)) {
-        photoSummary = '已发送，等待对方确认';
-      } else if (qItems.any((q) => q.status == SyncTransferItemStatus.failed)) {
+      } else if (components.any((c) => c.status == V124SyncComponentStatus.failed)) {
         photoSummary = '传输未完成，可重试';
+      } else if (components.every((c) =>
+          c.status == V124SyncComponentStatus.sentWaitingAck ||
+          c.status == V124SyncComponentStatus.peerConfirmed)) {
+        photoSummary = '已发送，等待对方确认';
       } else {
         photoSummary = '等待对方下载或待查询回执';
       }
