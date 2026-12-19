@@ -81,6 +81,7 @@ class GalleryBackButton extends StatelessWidget {
       enabled: enabled,
       excludeSemantics: true,
       label: tooltip,
+      onTap: resolvedTap,
       child: Tooltip(
         message: tooltip,
         child: SpringPressable(
