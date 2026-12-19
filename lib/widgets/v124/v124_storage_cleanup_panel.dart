@@ -1,5 +1,6 @@
 import 'package:material_ui/material_ui.dart';
 
+import '../../services/media_import_service.dart';
 import '../../theme/app_motion.dart';
 import '../../theme/app_theme.dart';
 import '../../theme/theme_typography.dart';
@@ -88,6 +89,65 @@ class V124StorageCleanupViewData {
   final bool lowSpaceWarning;
   final String? errorMessage;
   final V124StorageCleanupOutcome? outcome;
+
+  /// 将真实 [StorageHealthReport] 的 4 个可空分类字段映射为只读分类视图。
+  /// 严格遵循 H3 契约：null 显示「暂时无法统计」，0 显示「0 B」；
+  /// 在服务未授予并发锁联合清理权限前，所有新分类均禁用清理且不虚报可释放量。
+  factory V124StorageCleanupViewData.fromStorageHealthReport(
+    StorageHealthReport report,
+  ) {
+    final bool allUnknown =
+        report.categoryProtectedMediaBytes == null &&
+        report.categoryThumbnailBytes == null &&
+        report.categorySharedMediaBytes == null &&
+        report.categorySyncStagingBytes == null;
+    return V124StorageCleanupViewData(
+      state: allUnknown
+          ? V124StorageAuditState.unknownStats
+          : V124StorageAuditState.ready,
+      estimatedCleanableBytes: null,
+      lowSpaceWarning: report.lowSpace,
+      trashKnownBytes: null,
+      cleanableItems: <V124StorageCategoryItem>[
+        V124StorageCategoryItem(
+          id: 'cat_thumb',
+          title: '缩略图缓存目录（仅统计）',
+          description: '包含缩略图缓存与金字塔目录，已按实际路径去重',
+          isCleanableGroup: true,
+          canClean: false,
+          knownBytes: report.categoryThumbnailBytes,
+          unavailableReason: '当前版本未授予并发读保护下的分类清理权限，仅提供只读统计',
+        ),
+        V124StorageCategoryItem(
+          id: 'cat_staging',
+          title: '同步暂存目录（仅统计）',
+          description: '包含活动与历史同步暂存，未区分活动传输占用前不开放清理',
+          isCleanableGroup: true,
+          canClean: false,
+          knownBytes: report.categorySyncStagingBytes,
+          unavailableReason: '当前版本未授予活动传输锁保护下的暂存清理权限，仅提供只读统计',
+        ),
+      ],
+      protectedItems: <V124StorageCategoryItem>[
+        V124StorageCategoryItem(
+          id: 'cat_protected_media',
+          title: '本地原件与留声（受保护）',
+          description: '包含本地照片、配乐与留声目录（不含隐私暗室）',
+          isCleanableGroup: false,
+          canClean: false,
+          knownBytes: report.categoryProtectedMediaBytes,
+        ),
+        V124StorageCategoryItem(
+          id: 'cat_shared_media',
+          title: '已下载的共享媒体（受保护）',
+          description: '双人同步落盘目录，不代表可从对方安全重下',
+          isCleanableGroup: false,
+          canClean: false,
+          knownBytes: report.categorySharedMediaBytes,
+        ),
+      ],
+    );
+  }
 }
 
 String formatV124StorageBytes(int bytes) {

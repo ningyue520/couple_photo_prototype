@@ -20,6 +20,7 @@ import '../services/memory_interaction_store.dart';
 import '../services/motion_playback_preferences.dart';
 import 'settings/settings_storage_slim_sheet.dart';
 import 'settings/settings_vision_health_tile.dart';
+import 'v124/v124_storage_cleanup_panel.dart';
 import '../services/offline_vision_service.dart';
 import '../services/rituals_store.dart';
 import '../services/sync/couple_space_store.dart';
@@ -1406,6 +1407,14 @@ class _GallerySettingsSheetContentState
                       value: _formatBytes(visibleTotalBytes),
                       theme: theme,
                       emphasize: true,
+                    ),
+                    const SizedBox(height: 10),
+                    V124StorageCleanupPanel(
+                      key: const Key('storage_audit_v124_categories_panel'),
+                      theme: theme,
+                      data: V124StorageCleanupViewData.fromStorageHealthReport(
+                        currentReport,
+                      ),
                     ),
                     const SizedBox(height: 8),
                     Container(
