@@ -7,9 +7,6 @@ import java.io.ByteArrayOutputStream
 import java.io.File
 import java.io.FileInputStream
 import java.io.FileOutputStream
-import java.nio.file.AtomicMoveNotSupportedException
-import java.nio.file.Files
-import java.nio.file.StandardCopyOption
 import java.security.MessageDigest
 import java.util.UUID
 import kotlin.math.ceil
@@ -283,9 +280,9 @@ object VoiceNoteSupport {
         val name = safeName!!
         if (!voiceDir.isDirectory) return null
         return try {
-            val dirCanon = voiceDir.canonicalFile
+            val dirCanon = publicVoiceDirectory(voiceDir) ?: return null
             val rawTarget = File(dirCanon, name)
-            if (Files.isSymbolicLink(rawTarget.toPath())) return null
+            if (rawTarget.canonicalFile != rawTarget) return null
             val target = rawTarget.canonicalFile
             if (target.parentFile != dirCanon || target.name != name || !target.isFile || !target.canRead()) {
                 return null
@@ -331,7 +328,7 @@ object VoiceNoteSupport {
         voiceDir: File,
         voiceFileName: String?,
         bytes: ByteArray?,
-        allowOverwriteDifferentContent: Boolean = true,
+        allowOverwriteDifferentContent: Boolean = false,
         atomicReplace: ((File, File) -> Boolean)? = null,
     ): Boolean {
         val safeName = voiceFileName?.trim()
@@ -347,9 +344,9 @@ object VoiceNoteSupport {
                 return false
             }
             if (!voiceDir.isDirectory) return false
-            val dirCanon = voiceDir.canonicalFile
+            val dirCanon = publicVoiceDirectory(voiceDir) ?: return false
             val rawTarget = File(dirCanon, name)
-            if (Files.isSymbolicLink(rawTarget.toPath())) return false
+            if (rawTarget.canonicalFile != rawTarget) return false
             if (rawTarget.exists() && !rawTarget.isFile) return false
             val target = rawTarget.canonicalFile
             if (target.parentFile != dirCanon || target.name != name) {
@@ -398,30 +395,14 @@ object VoiceNoteSupport {
         }
     }
 
-    private fun replaceFileAtomically(source: File, target: File): Boolean {
-        return try {
-            Files.move(
-                source.toPath(),
-                target.toPath(),
-                StandardCopyOption.REPLACE_EXISTING,
-                StandardCopyOption.ATOMIC_MOVE,
-            )
-            true
-        } catch (_: AtomicMoveNotSupportedException) {
-            try {
-                Files.move(
-                    source.toPath(),
-                    target.toPath(),
-                    StandardCopyOption.REPLACE_EXISTING,
-                )
-                true
-            } catch (_: Throwable) {
-                false
-            }
-        } catch (_: Throwable) {
-            false
-        }
+    private fun publicVoiceDirectory(dir: File): File? {
+        val parent = dir.absoluteFile.parentFile?.canonicalFile ?: return null
+        val expected = File(parent, USER_VOICE_DIR_NAME)
+        return expected.takeIf { dir.name == USER_VOICE_DIR_NAME && dir.canonicalFile == expected }
     }
+
+    // Android uses rename(2) for same-directory files, including API 24-25.
+    private fun replaceFileAtomically(source: File, target: File) = source.renameTo(target)
 
     /** 计算文件 64 位小写 SHA-256 十六进制摘要。 */
     fun sha256Hex(file: File): String {

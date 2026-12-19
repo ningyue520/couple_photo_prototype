@@ -289,6 +289,12 @@ class _V124ImportTriageSheetBodyState extends State<V124ImportTriageSheetBody> {
         result.records,
       );
       await widget.libraryStore.flushChanges();
+      if (!widget.libraryStore.isLoaded ||
+          widget.libraryStore.loadFailed ||
+          widget.libraryStore.isStorageFrozen ||
+          widget.libraryStore.hasUnpersistedChanges) {
+        throw StateError('Imported photos were not durably saved');
+      }
       final targetAlbum = widget.libraryStore.albumById(result.targetAlbumId);
       final importedPaths = result.records.map((r) => r.path).toSet();
       final attachedIds = <String>{
@@ -416,6 +422,7 @@ class _V124ImportTriageSheetBodyState extends State<V124ImportTriageSheetBody> {
           theme: widget.theme,
           icon: Icons.error_outline_rounded,
         );
+        await _reloadBatches();
       }
     } finally {
       if (mounted) setState(() => _mutating = false);
@@ -456,6 +463,7 @@ class _V124ImportTriageSheetBodyState extends State<V124ImportTriageSheetBody> {
           theme: widget.theme,
           icon: Icons.error_outline_rounded,
         );
+        await _reloadBatches();
       }
     } finally {
       if (mounted) setState(() => _mutating = false);
@@ -556,6 +564,8 @@ class _V124ImportTriageSheetBodyState extends State<V124ImportTriageSheetBody> {
           .map((photo) => photo.id)
           .toSet();
       if (widget.libraryStore.isStorageFrozen ||
+          widget.libraryStore.loadFailed ||
+          widget.libraryStore.hasUnpersistedChanges ||
           destinationIds == null ||
           !destinationIds.containsAll(authorizedIds)) {
         throw StateError(

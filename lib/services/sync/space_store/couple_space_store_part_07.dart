@@ -538,15 +538,23 @@ extension CoupleSpaceStorePart07 on CoupleSpaceStore {
       }
 
       var batchAuthFailed = false;
+      var processingFailed = false;
       final acceptedEnvIds = <String>{};
       final failedEnvIds = <String>{};
       for (final env in pullRes.envelopes) {
         pulledEnvelopes += 1;
-        final stats = await _handleInboundEnvelope(
-          env,
-          transport: transport,
-          fromOfflinePull: true,
-        );
+        final ({int applied, int blocked, bool authFailed}) stats;
+        try {
+          stats = await _handleInboundEnvelope(
+            env,
+            transport: transport,
+            fromOfflinePull: true,
+          );
+        } catch (_) {
+          processingFailed = true;
+          failedEnvIds.add(env.envelopeId);
+          continue;
+        }
         if (!_isCurrentSyncSession(spaceId, transport, sessionGen)) {
           return interrupted();
         }
@@ -572,6 +580,11 @@ extension CoupleSpaceStorePart07 on CoupleSpaceStore {
         );
       }
 
+      if (processingFailed) {
+        hasPendingRemoteWork = true;
+        pullErrorMessage = '本地同步记录暂未保存，请重试';
+        break;
+      }
       if (_hasPendingRemoteProjections) {
         final projectionsSaved = await _ensureRemoteProjectionsPersisted();
         if (!_isCurrentSyncSession(spaceId, transport, sessionGen)) {

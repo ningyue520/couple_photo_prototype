@@ -956,11 +956,14 @@ extension CoupleSpaceStorePart02 on CoupleSpaceStore {
   }
 
   bool get _hasPendingRemoteProjections =>
+      _pendingProjections.isNotEmpty ||
       _remoteProjectionBuildsInFlight > 0 ||
       _remoteProjectionRevision != _persistedRemoteProjectionRevision;
 
   Future<bool> _ensureRemoteProjectionsPersisted() {
-    if (_remoteProjectionBuildsInFlight > 0) return Future.value(false);
+    if (_pendingProjections.isNotEmpty || _remoteProjectionBuildsInFlight > 0) {
+      return Future.value(false);
+    }
     final persist = onPersistRemoteProjections;
     final revision = _remoteProjectionRevision;
     if (revision == _persistedRemoteProjectionRevision) {

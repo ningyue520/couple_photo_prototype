@@ -244,6 +244,7 @@ class CoupleSpaceStore extends ChangeNotifier {
   VoidCallback? onRequestBackfill;
 
   Future<bool> Function()? onPersistRemoteProjections;
+  final _pendingProjections = <Future<void> Function()>[];
   int _remoteProjectionRevision = 0;
   int _persistedRemoteProjectionRevision = 0;
   int _remoteProjectionBuildsInFlight = 0;

@@ -117,6 +117,7 @@ class V124VoiceSyncIoTest {
                 voiceDir = voiceDir,
                 voiceFileName = fileName,
                 bytes = newData,
+                allowOverwriteDifferentContent = true,
                 atomicReplace = { _, _ -> false },
             ),
         )
@@ -150,10 +151,27 @@ class V124VoiceSyncIoTest {
                 voiceDir = voiceDir,
                 voiceFileName = fileName,
                 bytes = v2,
-                allowOverwriteDifferentContent = false,
             ),
         )
         assertArrayEquals(v1, VoiceNoteSupport.readPublicVoiceFileBytes(voiceDir, fileName))
+    }
+
+    @Test
+    fun rejectNonPublicRootAndRedirectedDirectory() = withVoiceSandbox { root, voiceDir ->
+        val vault = File(root, "vault").apply { mkdirs() }
+        val name = "vn_abcdef0123456789.m4a"
+        val bytes = validM4aBytes()
+        File(vault, name).writeBytes(bytes)
+        assertNull(VoiceNoteSupport.readPublicVoiceFileBytes(vault, name))
+        assertFalse(VoiceNoteSupport.writePublicVoiceFileBytes(vault, name, bytes))
+        assertTrue(voiceDir.delete())
+        try {
+            Files.createSymbolicLink(voiceDir.toPath(), vault.toPath())
+        } catch (_: java.io.IOException) {
+            return@withVoiceSandbox // Windows may deny link creation.
+        }
+        assertNull(VoiceNoteSupport.readPublicVoiceFileBytes(voiceDir, name))
+        assertFalse(VoiceNoteSupport.writePublicVoiceFileBytes(voiceDir, name, bytes))
     }
 
     @Test

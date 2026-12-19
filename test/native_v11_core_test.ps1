@@ -2315,8 +2315,12 @@ object V11CoreNativeTest {
             val syncCtrlSrc = File(repoRoot, "android/app/src/main/kotlin/com/withyou/couple_photo_prototype/CoupleSyncChannelController.kt").readText(StandardCharsets.UTF_8)
             assertTrue(
                 "Native security hardening anchors present: ProGuard Companion keeps, MainActivity waxEnvelope lifecycle, Vault transient FLAG_SECURE & EventChannel 32MiB cap",
-                pgSrc.contains("VaultSecurityController\$**") &&
-                    pgSrc.contains("LibraryStateDb\$**") &&
+                pgSrc.contains("-keep class com.withyou.couple_photo_prototype.VaultSecurityController\$Companion {") &&
+                    pgSrc.contains("VaultSecurityController\$Companion Companion;") &&
+                    pgSrc.contains("public void markCrossDeviceMigrationPending(android.content.Context);") &&
+                    pgSrc.contains("-keep class com.withyou.couple_photo_prototype.LibraryStateDb\$Companion {") &&
+                    pgSrc.contains("LibraryStateDb\$Companion Companion;") &&
+                    pgSrc.contains("public void clearAllForContext(android.content.Context);") &&
                     mainSrc.contains("waxEnvelopeInitialized") &&
                     mainSrc.contains("waxEnvelope.onHostResumed()") &&
                     mainSrc.contains("waxEnvelope.onHostPaused()") &&

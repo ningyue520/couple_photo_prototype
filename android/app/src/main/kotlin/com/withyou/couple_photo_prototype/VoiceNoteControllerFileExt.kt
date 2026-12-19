@@ -131,7 +131,6 @@ internal fun VoiceNoteController.handleWriteVoiceFileBytes(
         return
     }
     val safeName = clean!!
-    stopPublicPlaybackIfMatching(safeName, reason = "overwritten")
     try {
         ioExecutor.execute {
             val ok = try {

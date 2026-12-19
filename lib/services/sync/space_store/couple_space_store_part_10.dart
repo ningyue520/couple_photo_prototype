@@ -57,7 +57,11 @@ extension CoupleSpaceStorePart10 on CoupleSpaceStore {
           code: error.runtimeType.toString(),
         );
         if (!completer.isCompleted) {
-          completer.complete((applied: 0, blocked: 1, authFailed: false));
+          if (fromOfflinePull) {
+            completer.completeError(error);
+          } else {
+            completer.complete((applied: 0, blocked: 1, authFailed: false));
+          }
         }
       } finally {
         _inboundQueueDepth = (_inboundQueueDepth - 1).clamp(
@@ -150,6 +154,17 @@ extension CoupleSpaceStorePart10 on CoupleSpaceStore {
       expectedSessionGen,
     )) {
       return (applied: 0, blocked: 0, authFailed: false);
+    }
+
+    // Apply backpressure before mutating the merge engine on persistent IO failure.
+    if (_pendingProjections.length >= CoupleSpaceStore._maxInboundQueueDepth &&
+        !ops.any((op) => op.type == SyncOpType.deviceRevoke ||
+            op.type == SyncOpType.spaceUnbind)) {
+      await _pendingProjections.first();
+      _pendingProjections.removeAt(0);
+      if (!_isCurrentSyncSession(envelope.spaceId, transport, expectedSessionGen)) {
+        return (applied: 0, blocked: 0, authFailed: false);
+      }
     }
 
     var applied = 0;
@@ -428,36 +443,50 @@ extension CoupleSpaceStorePart10 on CoupleSpaceStore {
           _space = _space.copyWith(members: updatedMembers);
         }
       }
-      final trackProjection = onPersistRemoteProjections != null;
-      if (trackProjection) {
-        _remoteProjectionRevision++;
-        _remoteProjectionBuildsInFlight++;
-      }
-      try {
-        if (_remoteOpsAppliedListeners.isNotEmpty && appliedOps.isNotEmpty) {
-          final listeners = List<RemoteOpsAppliedCallback>.of(
-            _remoteOpsAppliedListeners,
-          );
-          final unmodifiableOps = List<SyncOp>.unmodifiable(appliedOps);
-          for (final listener in listeners) {
-            listener(unmodifiableOps);
-          }
+      if (onPersistRemoteProjections != null) _remoteProjectionRevision++;
+      final spaceId = envelope.spaceId;
+      final listeners = List.of(_remoteOpsAppliedListeners);
+      final ops = List<SyncOp>.unmodifiable(appliedOps);
+      var next = 0;
+      _pendingProjections.add(() async {
+        if (!isPaired || _space.spaceId != spaceId || _disposed) return;
+        while (ops.isNotEmpty && next < listeners.length) {
+          final listener = listeners[next];
+          if (_remoteOpsAppliedListeners.contains(listener)) listener(ops);
+          next++;
         }
         if (filteredCheckpointDiffs.isNotEmpty) {
-          final mergedDiff = filteredCheckpointDiffs.length == 1
+          final merged = filteredCheckpointDiffs.length == 1
               ? filteredCheckpointDiffs.single
-              : CoupleSpaceStore._combineFilteredMergeResults(
-                  filteredCheckpointDiffs,
-                );
-          final cpHandler = onRemoteFilteredCheckpointMerged;
-          if (cpHandler != null) {
-            await cpHandler(mergedDiff);
-          }
+              : CoupleSpaceStore._combineFilteredMergeResults(filteredCheckpointDiffs);
+          await onRemoteFilteredCheckpointMerged?.call(merged);
         }
+      });
+    }
+
+    // Only the serial inbound queue may retry projections. Never reapply a
+    // successful listener or acknowledge an operation before its projection.
+    Object? projectionFailure;
+    if (_pendingProjections.isNotEmpty) {
+      _remoteProjectionBuildsInFlight++;
+      try {
+        while (_pendingProjections.isNotEmpty) {
+          await _pendingProjections.first();
+          _pendingProjections.removeAt(0);
+        }
+      } catch (error) {
+        projectionFailure = error;
       } finally {
-        if (trackProjection) _remoteProjectionBuildsInFlight--;
+        _remoteProjectionBuildsInFlight--;
         _notify();
       }
+    }
+
+    // Terminal security actions take precedence over failed UI projections.
+    if (selfDeviceRevoked || verifiedPartnerUnbindOp != null) {
+      _pendingProjections.clear();
+    } else if (projectionFailure != null) {
+      throw projectionFailure;
     }
 
     if (selfDeviceRevoked && isPaired) {

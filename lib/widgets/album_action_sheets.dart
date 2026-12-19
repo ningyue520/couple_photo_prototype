@@ -494,6 +494,9 @@ Future<bool> saveImportedPhotos(
 }) async {
   try {
     await store.flushChanges();
+    if (!store.isLoaded || store.hasUnpersistedChanges) {
+      throw StateError('Imported photos were not durably saved');
+    }
     final activeRecords = records
         .where((photo) => !store.isPhotoPathDeletedOrPending(photo.path))
         .toList(growable: false);
@@ -515,6 +518,7 @@ Future<bool> saveImportedPhotos(
   }
   final operationIds = records.map((photo) => photo.operationId).nonNulls.toSet();
   for (final id in operationIds) {
+    if (store.hasUnpersistedChanges) return false;
     await MediaImportService.instance.acknowledgeImport(id);
   }
   return true;

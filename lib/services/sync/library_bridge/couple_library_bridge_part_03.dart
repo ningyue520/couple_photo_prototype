@@ -808,6 +808,10 @@ extension CoupleLibraryBridgePart03 on CoupleLibraryBridge {
           record.photoId.trim().toLowerCase() == normalized ||
           record.thumbBlobHash.trim().toLowerCase() == normalized ||
           record.originalBlobHash.trim().toLowerCase() == normalized ||
+          record.motionBlobHash.trim().toLowerCase() == normalized ||
+          record.aliasPhotoIds.any(
+            (alias) => CoupleSpaceStore.canonicalChunkBlobHash(alias) == normalized,
+          ) ||
           CoupleLibraryBridge._thumbBlobTrackingKey(
                 record.sha256,
                 record.photoId,

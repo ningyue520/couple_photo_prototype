@@ -47,6 +47,8 @@ extension CoupleLibraryBridgePart04 on CoupleLibraryBridge {
       if (current == null ||
           current.isTrashed ||
           current.layer != SpaceIsolationLayer.shared ||
+          layerForAlbum(current.albumId) != SpaceIsolationLayer.shared ||
+          isPhotoHiddenForMe(current.photoId) ||
           !current.isVisibleTo(myId)) {
         return false;
       }
@@ -66,6 +68,8 @@ extension CoupleLibraryBridgePart04 on CoupleLibraryBridge {
     if (matched != null) {
       if (matched.isTrashed ||
           matched.layer != SpaceIsolationLayer.shared ||
+          layerForAlbum(matched.albumId) != SpaceIsolationLayer.shared ||
+          isPhotoHiddenForMe(matched.photoId) ||
           !matched.isVisibleTo(myId)) {
         return false;
       }
@@ -109,7 +113,7 @@ extension CoupleLibraryBridgePart04 on CoupleLibraryBridge {
     final keyVersion = coupleSpaceStore.space.spaceKeyVersion;
     final linkedRecord = _findSyncedRecordByBlobKey(safeBlobHash);
     final dedupKey =
-        '$spaceId|$keyVersion|${tier.storageValue}|$safeBlobHash|${linkedRecord?.photoId ?? ''}|${linkedRecord?.sha256 ?? ''}|${linkedRecord?.motionBlobHash ?? ''}|${checkDisk ? 1 : 0}';
+        '$spaceId|$keyVersion|${tier.storageValue}|$safeBlobHash|${linkedRecord?.photoId ?? ''}|${linkedRecord?.sha256 ?? ''}|${linkedRecord?.motionBlobHash ?? ''}';
     final existing = _inFlightBlobLocalFutures[dedupKey];
     if (existing != null) {
       return existing;

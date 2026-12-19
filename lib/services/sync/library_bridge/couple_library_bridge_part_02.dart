@@ -160,12 +160,14 @@ extension CoupleLibraryBridgePart02 on CoupleLibraryBridge {
     }
 
     if (packet.tier == SyncBlobTier.voiceNote) {
-      if (mappedVoiceFileName != null &&
+      if (_isCurrentSpace(packet.spaceId) &&
+          mappedVoiceFileName != null &&
           VoiceNoteAttachment.isValidFileName(mappedVoiceFileName)) {
-        await VoiceNoteService.instance.writeVoiceFileBytes(
+        final saved = await VoiceNoteService.instance.writeVoiceFileBytes(
           mappedVoiceFileName,
           plain,
         );
+        if (!saved) await retryInvalid();
       }
       return;
     }
