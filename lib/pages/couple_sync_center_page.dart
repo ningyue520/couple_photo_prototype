@@ -25,6 +25,7 @@ import '../widgets/optical_surface_card.dart';
 import '../widgets/spring_pressable.dart';
 import '../widgets/surface_texture_layer.dart';
 import '../widgets/sync_transfer_queue_sheet.dart';
+import '../widgets/v124/v124_live_sync_section.dart';
 import 'couple_co_manage_center_page.dart';
 import 'qr_scanner_page.dart';
 
@@ -2182,6 +2183,7 @@ class _CoupleSyncCenterPageState extends State<CoupleSyncCenterPage> {
                             context,
                             store: widget.store,
                             theme: widget.theme,
+                            coupleLibraryBridge: widget.coupleLibraryBridge,
                           ),
                         ),
                         borderRadius: 12,
@@ -3169,6 +3171,11 @@ class _CoupleSyncCenterPageState extends State<CoupleSyncCenterPage> {
           const SizedBox(height: 14),
         ],
         _buildSimpleConnectionAndProgressCard(),
+        V124LiveSyncSection(
+          store: widget.store,
+          bridge: widget.coupleLibraryBridge,
+          theme: widget.theme,
+        ),
         const SizedBox(height: 14),
         _buildBandwidthPolicyCard(),
         if (widget.store.isPaired &&
@@ -3250,6 +3257,11 @@ class _CoupleSyncCenterPageState extends State<CoupleSyncCenterPage> {
                           const SizedBox(height: 14),
                         ],
                         _buildSimpleConnectionAndProgressCard(),
+                        V124LiveSyncSection(
+                          store: widget.store,
+                          bridge: widget.coupleLibraryBridge,
+                          theme: widget.theme,
+                        ),
                       ],
                     ),
                   ),

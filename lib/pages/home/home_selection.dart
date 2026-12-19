@@ -75,6 +75,7 @@ extension _HomeSelection on _HomeShellPageState {
             thumbnailProviders: thumbProviders,
             ritualsStore: _effectiveRitualsStore,
             coupleSpaceStore: _activeCoupleSpaceStore,
+            coupleLibraryBridge: widget.coupleLibraryBridge,
             initialCoViewing: initialCoViewing,
             initialPhotoBack: initialPhotoBack,
             zoomHandle: handle,

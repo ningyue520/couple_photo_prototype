@@ -3,6 +3,7 @@ import 'dart:math' as math;
 
 import 'package:material_ui/material_ui.dart';
 
+import '../services/sync/couple_library_bridge.dart';
 import '../services/sync/couple_space_store.dart';
 import '../services/sync/couple_sync_protocol.dart';
 import '../services/sync/sync_transfer_queue_models.dart';
@@ -331,6 +332,7 @@ Future<void> showSyncTransferQueueSheet(
   BuildContext context, {
   required CoupleSpaceStore store,
   required AdaptivePhotoTheme theme,
+  CoupleLibraryBridge? coupleLibraryBridge,
   Set<String> peerConfirmedItemKeys = const <String>{},
 }) {
   V3HapticsBridge.trigger('light_tap');
@@ -344,6 +346,7 @@ Future<void> showSyncTransferQueueSheet(
       return _SyncTransferQueueBody(
         store: store,
         theme: theme,
+        coupleLibraryBridge: coupleLibraryBridge,
         peerConfirmedItemKeys: peerConfirmedItemKeys,
       );
     },
@@ -354,11 +357,13 @@ class _SyncTransferQueueBody extends StatefulWidget {
   const _SyncTransferQueueBody({
     required this.store,
     required this.theme,
+    this.coupleLibraryBridge,
     this.peerConfirmedItemKeys = const <String>{},
   });
 
   final CoupleSpaceStore store;
   final AdaptivePhotoTheme theme;
+  final CoupleLibraryBridge? coupleLibraryBridge;
   final Set<String> peerConfirmedItemKeys;
 
   @override
@@ -367,6 +372,8 @@ class _SyncTransferQueueBody extends StatefulWidget {
 
 class _SyncTransferQueueBodyState extends State<_SyncTransferQueueBody> {
   final Set<String> _retryingKeys = <String>{};
+  final Set<String> _cancellingKeys = <String>{};
+  String? _armedCancelItemKey;
   final List<double> _recentSpeedSamples = <double>[];
   final SyncReconnectToastGate _reconnectGate = SyncReconnectToastGate();
   bool _retryingAll = false;
@@ -473,9 +480,14 @@ class _SyncTransferQueueBodyState extends State<_SyncTransferQueueBody> {
   }
 
   Future<void> _retrySingle(String itemKey) async {
-    if (_retryingKeys.contains(itemKey)) return;
+    if (_retryingKeys.contains(itemKey) || _cancellingKeys.contains(itemKey)) {
+      return;
+    }
     V3HapticsBridge.trigger('light_tap');
-    setState(() => _retryingKeys.add(itemKey));
+    setState(() {
+      if (_armedCancelItemKey == itemKey) _armedCancelItemKey = null;
+      _retryingKeys.add(itemKey);
+    });
     try {
       await widget.store.retryTransferQueueItem(itemKey);
     } finally {
@@ -483,6 +495,75 @@ class _SyncTransferQueueBodyState extends State<_SyncTransferQueueBody> {
         setState(() => _retryingKeys.remove(itemKey));
       }
     }
+  }
+
+  Future<void> _cancelRecoveredSingle(String itemKey) async {
+    final bridge = widget.coupleLibraryBridge;
+    if (bridge == null ||
+        _retryingKeys.contains(itemKey) ||
+        _cancellingKeys.contains(itemKey) ||
+        _armedCancelItemKey != itemKey) {
+      return;
+    }
+    if (!bridge.isRecoveredUpload(itemKey)) {
+      setState(() => _armedCancelItemKey = null);
+      return;
+    }
+    V3HapticsBridge.trigger('light_tap');
+    setState(() {
+      _armedCancelItemKey = null;
+      _cancellingKeys.add(itemKey);
+    });
+    try {
+      final ok = await bridge.cancelRecoveredUpload(itemKey);
+      if (mounted) {
+        GlassToast.show(
+          context,
+          ok ? '已取消该项后续传输（已发送内容不会被收回）' : '该恢复项状态已变化，未能取消',
+          theme: widget.theme,
+          icon: ok ? Icons.check_circle_outline_rounded : Icons.info_outline_rounded,
+        );
+      }
+    } finally {
+      if (mounted) {
+        setState(() => _cancellingKeys.remove(itemKey));
+      }
+    }
+  }
+
+  Set<String> _resolveEffectivePeerConfirmedKeys(
+    SyncTransferQueueSnapshot snapshot,
+  ) {
+    final bridge = widget.coupleLibraryBridge;
+    if (bridge == null || !widget.store.isPaired || widget.store.isOutboundSyncBlocked) {
+      return widget.peerConfirmedItemKeys;
+    }
+    final devices = widget.store.space.partner?.devices ?? const [];
+    if (devices.isEmpty) return widget.peerConfirmedItemKeys;
+    final confirmed = Set<String>.of(widget.peerConfirmedItemKeys);
+    for (final item in snapshot.items) {
+      if (item.direction != SyncTransferDirection.upload) continue;
+      // 严禁用原图回执标记缩略图或语音
+      if (item.tier != SyncBlobTier.original && item.tier != SyncBlobTier.motion) {
+        continue;
+      }
+      for (final device in devices) {
+        final evidence = bridge.photoDelivery(
+          item.photoId,
+          peerId: device.deviceId,
+        );
+        if (evidence == null) continue;
+        if (item.tier == SyncBlobTier.original && evidence.originalAtMs != null) {
+          confirmed.add(item.itemKey);
+          break;
+        }
+        if (item.tier == SyncBlobTier.motion && evidence.motionAtMs != null) {
+          confirmed.add(item.itemKey);
+          break;
+        }
+      }
+    }
+    return confirmed;
   }
 
   Future<void> _retryAllFailed() async {
@@ -517,6 +598,15 @@ class _SyncTransferQueueBodyState extends State<_SyncTransferQueueBody> {
         final conn = widget.store.connectionStateListenable.value;
         final bool isConnected = _isConnectedFor(snapshot, conn);
         final bool isOffline = !isConnected;
+        final effectiveConfirmed = _resolveEffectivePeerConfirmedKeys(snapshot);
+        if (_armedCancelItemKey != null &&
+            (widget.coupleLibraryBridge == null ||
+                !widget.coupleLibraryBridge!.isRecoveredUpload(
+                  _armedCancelItemKey!,
+                ) ||
+                !snapshot.items.any((e) => e.itemKey == _armedCancelItemKey))) {
+          _armedCancelItemKey = null;
+        }
         final hasCompleted = snapshot.completedCount > 0;
         final bool showFailureFilterToggle =
             snapshot.hasFailures && hasCompleted;
@@ -852,7 +942,11 @@ class _SyncTransferQueueBodyState extends State<_SyncTransferQueueBody> {
                           final item = visibleItems[index];
                           return Padding(
                             padding: const EdgeInsets.only(bottom: 8),
-                            child: _buildItemRow(theme, item),
+                            child: _buildItemRow(
+                              theme,
+                              item,
+                              effectivePeerConfirmed: effectiveConfirmed,
+                            ),
                           );
                         },
                       ),
@@ -864,10 +958,20 @@ class _SyncTransferQueueBodyState extends State<_SyncTransferQueueBody> {
     );
   }
 
-  Widget _buildItemRow(AdaptivePhotoTheme theme, SyncTransferQueueItem item) {
+  Widget _buildItemRow(
+    AdaptivePhotoTheme theme,
+    SyncTransferQueueItem item, {
+    required Set<String> effectivePeerConfirmed,
+  }) {
     final isFailed = item.status == SyncTransferItemStatus.failed;
+    final bridge = widget.coupleLibraryBridge;
+    final isRecovered = bridge != null && bridge.isRecoveredUpload(item.itemKey);
     final isRetrying = _retryingKeys.contains(item.itemKey);
-    final peerConfirmed = widget.peerConfirmedItemKeys.contains(item.itemKey);
+    final isCancelling = _cancellingKeys.contains(item.itemKey);
+    final isItemBusy = isRetrying || isCancelling;
+    final isCancelArmed =
+        isRecovered && !isItemBusy && _armedCancelItemKey == item.itemKey;
+    final peerConfirmed = effectivePeerConfirmed.contains(item.itemKey);
 
     final statusIcon = switch (item.status) {
       SyncTransferItemStatus.completed =>
@@ -903,108 +1007,295 @@ class _SyncTransferQueueBodyState extends State<_SyncTransferQueueBody> {
       suppressShadow: true,
       color: theme.cardSurfaceBg,
       padding: const EdgeInsets.fromLTRB(12, 10, 8, 10),
-      child: Row(
-        crossAxisAlignment: CrossAxisAlignment.center,
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.stretch,
+        mainAxisSize: MainAxisSize.min,
         children: <Widget>[
-          Icon(statusIcon, size: 18, color: statusColor),
-          const SizedBox(width: 10),
-          Expanded(
-            child: Column(
-              crossAxisAlignment: CrossAxisAlignment.start,
-              mainAxisSize: MainAxisSize.min,
-              children: <Widget>[
-                Text(
-                  item.displayTitle,
-                  maxLines: 1,
-                  overflow: TextOverflow.ellipsis,
-                  style: ThemeTypography.bodyStyle(
-                    color: theme.textPrimary,
-                    fontSize: 13.4,
-                    fontWeight: FontWeight.w500,
-                  ),
+          Row(
+            crossAxisAlignment: CrossAxisAlignment.center,
+            children: <Widget>[
+              Icon(statusIcon, size: 18, color: statusColor),
+              const SizedBox(width: 10),
+              Expanded(
+                child: Column(
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  mainAxisSize: MainAxisSize.min,
+                  children: <Widget>[
+                    Text(
+                      item.displayTitle,
+                      maxLines: 1,
+                      overflow: TextOverflow.ellipsis,
+                      style: ThemeTypography.bodyStyle(
+                        color: theme.textPrimary,
+                        fontSize: 13.4,
+                        fontWeight: FontWeight.w500,
+                      ),
+                    ),
+                    const SizedBox(height: 2),
+                    Text(
+                      '${item.tierLabel} · ${item.directionLabel} · $statusText$resumeBadge',
+                      maxLines: 2,
+                      overflow: TextOverflow.ellipsis,
+                      style: ThemeTypography.editorialCaptionStyle(
+                        color: theme.textSecondary,
+                        fontSize: 11.4,
+                      ),
+                    ),
+                    if (isFailed && item.lastErrorMessage.isNotEmpty) ...<Widget>[
+                      const SizedBox(height: 2),
+                      Text(
+                        item.lastErrorMessage,
+                        maxLines: 2,
+                        overflow: TextOverflow.ellipsis,
+                        style: ThemeTypography.editorialCaptionStyle(
+                          color: theme.dangerColor,
+                          fontSize: 11.2,
+                        ),
+                      ),
+                    ] else if (item.status ==
+                        SyncTransferItemStatus.transferring) ...<Widget>[
+                      const SizedBox(height: 5),
+                      ClipRRect(
+                        borderRadius: BorderRadius.circular(999),
+                        child: LinearProgressIndicator(
+                          value: item.progressRatio > 0 ? item.progressRatio : null,
+                          minHeight: 3.5,
+                          backgroundColor: theme.cardBorderColor.withValues(
+                            alpha: 0.4,
+                          ),
+                          valueColor: AlwaysStoppedAnimation<Color>(theme.accent),
+                        ),
+                      ),
+                    ],
+                  ],
                 ),
-                const SizedBox(height: 2),
-                Text(
-                  '${item.tierLabel} · ${item.directionLabel} · $statusText$resumeBadge',
-                  maxLines: 2,
-                  overflow: TextOverflow.ellipsis,
-                  style: ThemeTypography.editorialCaptionStyle(
-                    color: theme.textSecondary,
-                    fontSize: 11.4,
-                  ),
-                ),
-                if (isFailed && item.lastErrorMessage.isNotEmpty) ...<Widget>[
-                  const SizedBox(height: 2),
-                  Text(
-                    item.lastErrorMessage,
-                    maxLines: 2,
-                    overflow: TextOverflow.ellipsis,
-                    style: ThemeTypography.editorialCaptionStyle(
-                      color: theme.dangerColor,
-                      fontSize: 11.2,
+              ),
+              if (isFailed) ...<Widget>[
+                const SizedBox(width: 6),
+                Semantics(
+                  button: true,
+                  enabled: !isItemBusy,
+                  excludeSemantics: true,
+                  label: isRecovered
+                      ? '继续传输 ${item.displayTitle}'
+                      : '重传 ${item.displayTitle}',
+                  onTap: isItemBusy
+                      ? null
+                      : () => unawaited(_retrySingle(item.itemKey)),
+                  child: SpringPressable(
+                    key: ValueKey<String>(
+                      'transfer_queue_retry_item_${item.itemKey}',
+                    ),
+                    onTap: isItemBusy
+                        ? null
+                        : () => unawaited(_retrySingle(item.itemKey)),
+                    borderRadius: 999,
+                    rippleColor: theme.accent,
+                    child: ConstrainedBox(
+                      constraints: const BoxConstraints(
+                        minWidth: 44,
+                        minHeight: 44,
+                      ),
+                      child: Center(
+                        widthFactor: 1.0,
+                        heightFactor: 1.0,
+                        child: Container(
+                          padding: const EdgeInsets.symmetric(
+                            horizontal: 11,
+                            vertical: 7,
+                          ),
+                          decoration: BoxDecoration(
+                            borderRadius: BorderRadius.circular(999),
+                            color: theme.accent.withValues(alpha: 0.14),
+                            border: Border.all(
+                              color: theme.accent.withValues(alpha: 0.4),
+                              width: 0.7,
+                            ),
+                          ),
+                          child: Text(
+                            isRetrying
+                                ? '处理中'
+                                : (isRecovered ? '继续' : '重传'),
+                            style: ThemeTypography.metaStyle(
+                              color: theme.accent,
+                              fontSize: 11.8,
+                              fontWeight: FontWeight.w600,
+                            ),
+                          ),
+                        ),
+                      ),
                     ),
                   ),
-                ] else if (item.status ==
-                    SyncTransferItemStatus.transferring) ...<Widget>[
-                  const SizedBox(height: 5),
-                  ClipRRect(
-                    borderRadius: BorderRadius.circular(999),
-                    child: LinearProgressIndicator(
-                      value: item.progressRatio > 0 ? item.progressRatio : null,
-                      minHeight: 3.5,
-                      backgroundColor: theme.cardBorderColor.withValues(
-                        alpha: 0.4,
+                ),
+                if (isRecovered) ...<Widget>[
+                  const SizedBox(width: 4),
+                  Semantics(
+                    button: true,
+                    enabled: !isItemBusy,
+                    excludeSemantics: true,
+                    label: '取消恢复 ${item.displayTitle}',
+                    onTap: isItemBusy
+                        ? null
+                        : () => setState(() {
+                            _armedCancelItemKey =
+                                _armedCancelItemKey == item.itemKey
+                                ? null
+                                : item.itemKey;
+                          }),
+                    child: SpringPressable(
+                      key: ValueKey<String>(
+                        'transfer_queue_cancel_recovered_${item.itemKey}',
                       ),
-                      valueColor: AlwaysStoppedAnimation<Color>(theme.accent),
+                      onTap: isItemBusy
+                          ? null
+                          : () => setState(() {
+                              _armedCancelItemKey =
+                                  _armedCancelItemKey == item.itemKey
+                                  ? null
+                                  : item.itemKey;
+                            }),
+                      borderRadius: 999,
+                      rippleColor: theme.dangerColor,
+                      child: ConstrainedBox(
+                        constraints: const BoxConstraints(
+                          minWidth: 44,
+                          minHeight: 44,
+                        ),
+                        child: Center(
+                          widthFactor: 1.0,
+                          heightFactor: 1.0,
+                          child: Container(
+                            padding: const EdgeInsets.symmetric(
+                              horizontal: 10,
+                              vertical: 7,
+                            ),
+                            decoration: BoxDecoration(
+                              borderRadius: BorderRadius.circular(999),
+                              color: theme.dangerColor.withValues(alpha: 0.12),
+                              border: Border.all(
+                                color: theme.dangerColor.withValues(alpha: 0.4),
+                                width: 0.7,
+                              ),
+                            ),
+                            child: Text(
+                              isCancelling ? '取消中' : '取消',
+                              style: ThemeTypography.metaStyle(
+                                color: theme.dangerColor,
+                                fontSize: 11.8,
+                                fontWeight: FontWeight.w600,
+                              ),
+                            ),
+                          ),
+                        ),
+                      ),
                     ),
                   ),
                 ],
               ],
-            ),
+            ],
           ),
-          if (isFailed) ...<Widget>[
-            const SizedBox(width: 6),
-            Semantics(
-              button: true,
-              label: '重传 ${item.displayTitle}',
-              child: SpringPressable(
-                key: ValueKey<String>(
-                  'transfer_queue_retry_item_${item.itemKey}',
+          if (isCancelArmed) ...<Widget>[
+            const SizedBox(height: 8),
+            Container(
+              key: ValueKey<String>(
+                'transfer_queue_cancel_confirm_${item.itemKey}',
+              ),
+              padding: const EdgeInsets.all(10),
+              decoration: BoxDecoration(
+                color: theme.surfaceSecondary,
+                borderRadius: BorderRadius.circular(10),
+                border: Border.all(
+                  color: theme.dangerColor.withValues(alpha: 0.4),
                 ),
-                onTap: isRetrying
-                    ? null
-                    : () => unawaited(_retrySingle(item.itemKey)),
-                borderRadius: 999,
-                rippleColor: theme.accent,
-                child: ConstrainedBox(
-                  constraints: const BoxConstraints(minWidth: 44, minHeight: 44),
-                  child: Center(
-                    widthFactor: 1.0,
-                    heightFactor: 1.0,
-                    child: Container(
-                      padding: const EdgeInsets.symmetric(
-                        horizontal: 11,
-                        vertical: 7,
-                      ),
-                      decoration: BoxDecoration(
-                        borderRadius: BorderRadius.circular(999),
-                        color: theme.accent.withValues(alpha: 0.14),
-                        border: Border.all(
-                          color: theme.accent.withValues(alpha: 0.4),
-                          width: 0.7,
-                        ),
-                      ),
-                      child: Text(
-                        isRetrying ? '重传中' : '重传',
-                        style: ThemeTypography.metaStyle(
-                          color: theme.accent,
-                          fontSize: 11.8,
-                          fontWeight: FontWeight.w600,
-                        ),
-                      ),
+              ),
+              child: Column(
+                crossAxisAlignment: CrossAxisAlignment.stretch,
+                children: <Widget>[
+                  Text(
+                    '停止「${item.displayTitle}」后续传输？已发送的内容不会被收回。',
+                    style: ThemeTypography.editorialCaptionStyle(
+                      color: theme.textSecondary,
+                      fontSize: 11.8,
                     ),
                   ),
-                ),
+                  const SizedBox(height: 8),
+                  Wrap(
+                    spacing: 8,
+                    runSpacing: 6,
+                    children: <Widget>[
+                      Semantics(
+                        button: true,
+                        excludeSemantics: true,
+                        label: '返回',
+                        onTap: () => setState(() => _armedCancelItemKey = null),
+                        child: SpringPressable(
+                          key: ValueKey<String>(
+                            'transfer_queue_cancel_abort_${item.itemKey}',
+                          ),
+                          onTap: () =>
+                              setState(() => _armedCancelItemKey = null),
+                          borderRadius: 999,
+                          child: Container(
+                            constraints: const BoxConstraints(minHeight: 44),
+                            padding: const EdgeInsets.symmetric(
+                              horizontal: 12,
+                              vertical: 8,
+                            ),
+                            decoration: BoxDecoration(
+                              borderRadius: BorderRadius.circular(999),
+                              color: theme.cardSurfaceBg,
+                              border: Border.all(color: theme.cardBorderColor),
+                            ),
+                            child: Text(
+                              '返回',
+                              style: ThemeTypography.metaStyle(
+                                color: theme.textPrimary,
+                                fontSize: 12,
+                              ),
+                            ),
+                          ),
+                        ),
+                      ),
+                      Semantics(
+                        button: true,
+                        excludeSemantics: true,
+                        label: '确认取消该项传输',
+                        onTap: () =>
+                            unawaited(_cancelRecoveredSingle(item.itemKey)),
+                        child: SpringPressable(
+                          key: ValueKey<String>(
+                            'transfer_queue_cancel_confirm_btn_${item.itemKey}',
+                          ),
+                          onTap: () =>
+                              unawaited(_cancelRecoveredSingle(item.itemKey)),
+                          borderRadius: 999,
+                          child: Container(
+                            constraints: const BoxConstraints(minHeight: 44),
+                            padding: const EdgeInsets.symmetric(
+                              horizontal: 12,
+                              vertical: 8,
+                            ),
+                            decoration: BoxDecoration(
+                              borderRadius: BorderRadius.circular(999),
+                              color: theme.dangerColor.withValues(alpha: 0.16),
+                              border: Border.all(
+                                color: theme.dangerColor.withValues(alpha: 0.45),
+                              ),
+                            ),
+                            child: Text(
+                              '确认取消',
+                              style: ThemeTypography.metaStyle(
+                                color: theme.dangerColor,
+                                fontSize: 12,
+                                fontWeight: FontWeight.w600,
+                              ),
+                            ),
+                          ),
+                        ),
+                      ),
+                    ],
+                  ),
+                ],
               ),
             ),
           ],

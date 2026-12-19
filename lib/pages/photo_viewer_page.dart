@@ -24,6 +24,7 @@ import '../services/motion_loop_governor.dart';
 import '../services/motion_playback_preferences.dart';
 import '../services/rituals_store.dart';
 import '../services/sound_service.dart';
+import '../services/sync/couple_library_bridge.dart';
 import '../services/sync/couple_space_store.dart';
 import '../services/sync/media_reference_guard.dart';
 import '../services/sync/couple_sync_protocol.dart';
@@ -95,6 +96,7 @@ class PhotoViewerPage extends StatefulWidget {
     this.pinNotesOverlayBuilder,
     this.customPostcardBackBuilder,
     this.coupleSpaceStore,
+    this.coupleLibraryBridge,
     this.initialCoViewing = false,
     this.initialPhotoBack = false,
     this.deliveryLetterId,
@@ -143,6 +145,9 @@ class PhotoViewerPage extends StatefulWidget {
 
   /// V11.0 可选双人实时共管仓库（未注入或单人未配对态 100% 零视觉变动）。
   final CoupleSpaceStore? coupleSpaceStore;
+
+  /// V12.4 可选双人图库桥接（用于单图详情真实读取对方保存回执证据）。
+  final CoupleLibraryBridge? coupleLibraryBridge;
 
   /// V11.0 初始是否开启「双人同屏一起翻看」浮层（仅在已配对态生效）。
   final bool initialCoViewing;

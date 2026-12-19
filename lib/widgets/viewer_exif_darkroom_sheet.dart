@@ -6,9 +6,12 @@ import 'package:material_ui/material_ui.dart';
 import '../models/album_model.dart';
 import '../utils/cross_timezone_formatter.dart';
 import 'photo_date_city_edit_sheet.dart';
+import '../models/couple_space_model.dart';
 import '../models/voice_note_model.dart';
 import '../services/album_library_store.dart';
 import '../services/photo_palette_extractor.dart';
+import '../services/sync/couple_library_bridge.dart';
+import '../services/sync/couple_space_store.dart';
 import '../theme/app_motion.dart';
 import '../theme/app_theme.dart';
 import '../theme/theme_typography.dart';
@@ -188,6 +191,8 @@ Future<void> showViewerExifDarkroomSheet(
   ValueChanged<DarkroomColorSwatch>? onColorSwatchTap,
   VoidCallback? onOpenAlbumTap,
   VoidCallback? onFlipToPostcardTap,
+  CoupleSpaceStore? coupleSpaceStore,
+  CoupleLibraryBridge? coupleLibraryBridge,
 }) {
   V3HapticsBridge.trigger('light_tap');
   return showGalleryModalSheet<void>(
@@ -205,6 +210,8 @@ Future<void> showViewerExifDarkroomSheet(
         voiceNote: voiceNote,
         hdrActive: hdrActive,
         embeddedInModalShell: true,
+        coupleSpaceStore: coupleSpaceStore,
+        coupleLibraryBridge: coupleLibraryBridge,
         onApplyDateCity: onApplyDateCity,
         onCalibrateTakenAt: onCalibrateTakenAt,
         onColorSwatchTap: (swatch) {
@@ -250,6 +257,8 @@ class ViewerExifDarkroomSheet extends StatefulWidget {
     this.onColorSwatchTap,
     this.onOpenAlbumTap,
     this.onFlipToPostcardTap,
+    this.coupleSpaceStore,
+    this.coupleLibraryBridge,
   });
 
   final ApplyPhotoDateCity? onApplyDateCity;
@@ -264,6 +273,8 @@ class ViewerExifDarkroomSheet extends StatefulWidget {
   final ValueChanged<DarkroomColorSwatch>? onColorSwatchTap;
   final VoidCallback? onOpenAlbumTap;
   final VoidCallback? onFlipToPostcardTap;
+  final CoupleSpaceStore? coupleSpaceStore;
+  final CoupleLibraryBridge? coupleLibraryBridge;
 
   @override
   State<ViewerExifDarkroomSheet> createState() =>
@@ -441,7 +452,7 @@ class _ViewerExifDarkroomSheetState extends State<ViewerExifDarkroomSheet> {
   }
 
   String _formatFileSize(int? bytes) {
-    if (bytes == null || bytes <= 0) return '本地原图';
+    if (bytes == null || bytes <= 0) return '大小未知';
     if (bytes >= 1024 * 1024) {
       return '${(bytes / (1024 * 1024)).toStringAsFixed(2)} MB';
     }
@@ -449,6 +460,134 @@ class _ViewerExifDarkroomSheetState extends State<ViewerExifDarkroomSheet> {
       return '${(bytes / 1024).round()} KB';
     }
     return '$bytes B';
+  }
+
+  static String _formatEvidenceClock(int epochMs) {
+    final dt = DateTime.fromMillisecondsSinceEpoch(epochMs);
+    String pad(int v) => v.toString().padLeft(2, '0');
+    return '${pad(dt.month)}-${pad(dt.day)} ${pad(dt.hour)}:${pad(dt.minute)}';
+  }
+
+  Widget _buildSyncAndResidencyCard(
+    PhotoItem photo,
+    AdaptivePhotoTheme theme,
+    Color blockSurface,
+  ) {
+    final bool isSyncRef = photo.assetPath.startsWith('sync://');
+    final String localOriginalText = isSyncRef
+        ? '同步占位（尚未下载本机原图）'
+        : photo.isLocalFile
+        ? '本机原图可用 · ${_formatFileSize(photo.fileSizeBytes)}'
+        : '应用内置样例 · ${_formatFileSize(photo.fileSizeBytes)}';
+    final String liveStatusText = !photo.isLivePhoto
+        ? '静态照片（无实况视频）'
+        : photo.hasLocalMotionVideo
+        ? '实况照片（本机含动态视频）'
+        : '实况照片（动态视频待本地获取）';
+
+    String? deliveryStatusText;
+    Color deliveryColor = theme.textSecondary;
+    final store = widget.coupleSpaceStore;
+    final bridge = widget.coupleLibraryBridge;
+    if (store != null &&
+        store.isPaired &&
+        !store.isCurrentDeviceRevoked &&
+        !store.isOutboundSyncBlocked) {
+      final canonical = store.mergeEngine.resolveCanonicalPhotoId(photo.id);
+      final record = store.mergeEngine.photoForMedia(canonical);
+      final bool isSharedHere =
+          record != null &&
+          record.albumId == widget.entry.album.albumId &&
+          record.layer == SpaceIsolationLayer.shared &&
+          record.isVisibleTo(store.myMemberId);
+      if (isSharedHere) {
+        PhotoDelivery? evidence;
+        if (bridge != null) {
+          for (final device in store.space.partner?.devices ?? const []) {
+            final candidate = bridge.photoDelivery(
+              canonical,
+              peerId: device.deviceId,
+            );
+            if (candidate == null) continue;
+            if (evidence == null ||
+                (candidate.fullySaved && !evidence.fullySaved) ||
+                (candidate.originalAtMs != null &&
+                    evidence.originalAtMs == null)) {
+              evidence = candidate;
+            }
+          }
+        }
+        if (evidence != null && evidence.fullySaved) {
+          final ts = evidence.motionAtMs ?? evidence.originalAtMs;
+          deliveryStatusText = ts != null
+              ? '对方已保存（核对时间 ${_formatEvidenceClock(ts)}，仅反映当时状态）'
+              : '对方已保存（仅反映核对当时状态）';
+          deliveryColor = theme.successColor;
+        } else if (evidence != null &&
+            evidence.originalAtMs != null &&
+            evidence.requiresMotion &&
+            evidence.motionAtMs == null) {
+          deliveryStatusText =
+              '原图已保存（${_formatEvidenceClock(evidence.originalAtMs!)}），实况视频待确认';
+          deliveryColor = theme.amberInk;
+        } else {
+          deliveryStatusText = '已共享 · 暂未收到对方保存确认回执';
+          deliveryColor = theme.textSecondary;
+        }
+      }
+    }
+
+    return OpticalSurfaceCard(
+      key: const Key('viewer_exif_sync_delivery_card'),
+      theme: theme,
+      color: blockSurface,
+      borderRadius: 16,
+      compact: true,
+      suppressShadow: true,
+      padding: const EdgeInsets.fromLTRB(13, 11, 13, 11),
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.stretch,
+        children: <Widget>[
+          Text(
+            '原图与发送确认状态',
+            style: ThemeTypography.metaStyle(
+              color: theme.textPrimary,
+              fontSize: 12.2,
+              fontWeight: FontWeight.w600,
+            ),
+          ),
+          const SizedBox(height: 6),
+          Text(
+            '原图：$localOriginalText',
+            key: const Key('viewer_exif_local_original_status'),
+            style: ThemeTypography.editorialCaptionStyle(
+              color: theme.textSecondary,
+              fontSize: 12,
+            ),
+          ),
+          const SizedBox(height: 3),
+          Text(
+            '实况：$liveStatusText',
+            key: const Key('viewer_exif_live_status'),
+            style: ThemeTypography.editorialCaptionStyle(
+              color: theme.textSecondary,
+              fontSize: 12,
+            ),
+          ),
+          if (deliveryStatusText != null) ...<Widget>[
+            const SizedBox(height: 3),
+            Text(
+              '对方保存：$deliveryStatusText',
+              key: const Key('viewer_exif_peer_delivery_status'),
+              style: ThemeTypography.editorialCaptionStyle(
+                color: deliveryColor,
+                fontSize: 12,
+              ),
+            ),
+          ],
+        ],
+      ),
+    );
   }
 
   String _dimensionText(PhotoItem photo) {
@@ -770,6 +909,8 @@ class _ViewerExifDarkroomSheetState extends State<ViewerExifDarkroomSheet> {
               ],
             ),
           ),
+          const SizedBox(height: 12),
+          _buildSyncAndResidencyCard(photo, theme, blockSurface),
           const SizedBox(height: 12),
 
           // 3. 5 枚主色色票圆点（点击联动相似色调搜图）

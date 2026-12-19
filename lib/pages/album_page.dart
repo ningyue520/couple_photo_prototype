@@ -1196,6 +1196,7 @@ class _AlbumPageState extends State<AlbumPage> {
             libraryStore: widget.libraryStore,
             thumbnailProviders: thumbProviders,
             coupleSpaceStore: widget.coupleSpaceStore,
+            coupleLibraryBridge: widget.coupleLibraryBridge,
             initialCoViewing: initialCoViewing,
             zoomHandle: handle,
             hideViewerPhotoNotifier: hideViewerPhotoNotifier,

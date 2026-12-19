@@ -732,6 +732,8 @@ extension _PhotoViewerPart02 on _PhotoViewerPageState {
         whispers: whispers,
         voiceNote: voiceNote,
         hdrActive: ViewerDisplayController.currentColorMode != 'default',
+        coupleSpaceStore: widget.coupleSpaceStore,
+        coupleLibraryBridge: widget.coupleLibraryBridge,
         onApplyDateCity: widget.libraryStore.batchUpdatePhotoDateAndCity,
         onCalibrateTakenAt: (calibratedDateTime) =>
             _handleCalibratePhotoTakenAt(entry, theme, calibratedDateTime),

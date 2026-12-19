@@ -485,6 +485,8 @@ extension _PhotoViewerPart06 on _PhotoViewerPageState {
                               ViewerDisplayController.currentColorMode !=
                               'default',
                           embeddedSpreadMode: true,
+                          coupleSpaceStore: widget.coupleSpaceStore,
+                          coupleLibraryBridge: widget.coupleLibraryBridge,
                           onApplyDateCity: widget.libraryStore.batchUpdatePhotoDateAndCity,
                           onCalibrateTakenAt: (calibratedDateTime) =>
                               _handleCalibratePhotoTakenAt(
