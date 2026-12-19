@@ -247,7 +247,13 @@ class VoiceNoteService {
     MethodChannel? methodChannel,
     EventChannel? eventChannel,
   }) : _methodChannel = methodChannel ?? _defaultMethodChannel,
-       _eventChannel = eventChannel ?? _defaultEventChannel;
+       _eventChannel = eventChannel ?? _defaultEventChannel,
+       _isGlobalSingleton = false;
+
+  VoiceNoteService._singleton()
+    : _methodChannel = _defaultMethodChannel,
+      _eventChannel = _defaultEventChannel,
+      _isGlobalSingleton = true;
 
   bool Function(String file)? muteSharedVoice;
 
@@ -273,10 +279,15 @@ class VoiceNoteService {
     eventChannelName,
   );
 
-  static final VoiceNoteService instance = VoiceNoteService();
+  static final VoiceNoteService instance = VoiceNoteService._singleton();
 
   final MethodChannel _methodChannel;
   final EventChannel _eventChannel;
+  final bool _isGlobalSingleton;
+  bool _disposed = false;
+
+  bool get isDisposed => _disposed;
+  bool get isGlobalSingleton => _isGlobalSingleton;
 
   final ValueNotifier<VoiceRecordState> _recordStateNotifier =
       ValueNotifier<VoiceRecordState>(VoiceRecordState.idle);
@@ -320,6 +331,7 @@ class VoiceNoteService {
     int durationMs = 0,
     String? errorCode,
   }) {
+    if (_disposed) return;
     final safeDuration = durationMs < 0 ? 0 : durationMs;
     final safePos = safeDuration > 0
         ? positionMs.clamp(0, safeDuration)
@@ -340,7 +352,7 @@ class VoiceNoteService {
   get autoStoppedStream => _autoStoppedController.stream;
 
   void _ensureEventSubscription() {
-    if (_eventSubscription != null || testDelegate != null) return;
+    if (_disposed || _eventSubscription != null || testDelegate != null) return;
     try {
       _eventSubscription = _eventChannel.receiveBroadcastStream().listen(
         _handleNativeEvent,
@@ -1005,6 +1017,7 @@ class VoiceNoteService {
   }
 
   void _handleNativeEvent(Object? rawEvent) {
+    if (_disposed) return;
     if (rawEvent is! Map) return;
     final type = rawEvent['type']?.toString().trim() ?? '';
     switch (type) {
@@ -1172,9 +1185,37 @@ class VoiceNoteService {
     }
   }
 
+  /// 释放非全局独占实例的事件订阅、广播流与 Notifier。
+  ///
+  /// 全局共享单例 [VoiceNoteService.instance] 默认拒绝普通页面调用销毁，
+  /// 防止单个页面退出后误伤其他页面的语音播放/录音状态；仅应用终结或受控测试可显式传 `allowSingleton: true`。
+  Future<void> dispose({bool allowSingleton = false}) async {
+    if (_disposed) return;
+    if (_isGlobalSingleton && !allowSingleton) {
+      return;
+    }
+    _disposed = true;
+    final sub = _eventSubscription;
+    _eventSubscription = null;
+    if (sub != null) {
+      try {
+        await sub.cancel();
+      } catch (_) {
+        // 取消原生事件订阅失败不阻断释放。
+      }
+    }
+    if (!_autoStoppedController.isClosed) {
+      await _autoStoppedController.close();
+    }
+    _recordStateNotifier.dispose();
+    _playbackStateNotifier.dispose();
+    _lastPlaybackOutcomeNotifier.dispose();
+  }
+
   /// 重置内部状态、取消事件订阅并清除测试委托，仅用于单元测试隔离。
   @visibleForTesting
   void resetForTesting() {
+    if (_disposed) return;
     unawaited(_eventSubscription?.cancel());
     _eventSubscription = null;
     testDelegate = null;

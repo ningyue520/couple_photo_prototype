@@ -92,6 +92,7 @@ internal fun CoupleSyncChannelController.trimPartnerCache(call: MethodCall, revi
     val space = requireNotNull(call.argument<String>("spaceId"))
     val peer = call.argument<String>("peerId")?.trim().orEmpty()
     if (peer.isEmpty() || !LanSyncProtocolSpec.isSafePeerId(peer) ||
+        !isLanInitialized() ||
         !requireLanController().hasActiveSessionForPeer(peer)) {
         return@withGateShared emptyList()
     }

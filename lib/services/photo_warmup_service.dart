@@ -41,24 +41,45 @@ class PhotoWarmupService {
       ValueNotifier<ScrollVelocityTier>(ScrollVelocityTier.idle);
   static double _lastVelocityPxPerSec = 0.0;
   static int _lastVelocityUpdateMs = 0;
+  static Timer? _fastFlingDecayTimer;
 
   /// 当前列表滚动速度分档的可监听对象。
   static ValueListenable<ScrollVelocityTier> get scrollVelocityTierListenable =>
       _velocityTierNotifier;
 
-  /// 当前列表滚动速度分档（若长时间无新上报，自动按过期窗口衰减回 idle）。
+  /// 当前列表滚动速度分档（纯只读计算，不在 getter 中同步修改 Notifier 以避免 build 期副作用）。
   static ScrollVelocityTier get currentScrollVelocityTier {
-    if (_velocityTierNotifier.value == ScrollVelocityTier.fastFling) {
+    final current = _velocityTierNotifier.value;
+    if (current == ScrollVelocityTier.fastFling) {
       final elapsed =
           DateTime.now().millisecondsSinceEpoch - _lastVelocityUpdateMs;
       if (elapsed > _fastFlingStaleMs) {
-        _velocityTierNotifier.value = ScrollVelocityTier.idle;
+        return ScrollVelocityTier.idle;
       }
     }
-    return _velocityTierNotifier.value;
+    return current;
   }
 
   static double get lastReportedScrollVelocity => _lastVelocityPxPerSec;
+
+  static void _scheduleFastFlingDecay() {
+    _fastFlingDecayTimer?.cancel();
+    _fastFlingDecayTimer = Timer(
+      const Duration(milliseconds: _fastFlingStaleMs + 8),
+      () {
+        _fastFlingDecayTimer = null;
+        if (_velocityTierNotifier.value != ScrollVelocityTier.fastFling) {
+          return;
+        }
+        final elapsed =
+            DateTime.now().millisecondsSinceEpoch - _lastVelocityUpdateMs;
+        if (elapsed >= _fastFlingStaleMs) {
+          _velocityTierNotifier.value = ScrollVelocityTier.idle;
+          PhotoImageProviders.setFastFlingDecodeLimit(false);
+        }
+      },
+    );
+  }
 
   /// 向预热管线汇报实时滚动速度（单位：逻辑像素 / 秒），带迟滞防抖避免边界抖动。
   static void reportScrollVelocity(double pixelsPerSecond) {
@@ -79,6 +100,13 @@ class PhotoWarmupService {
       next = ScrollVelocityTier.idle;
     }
 
+    if (next == ScrollVelocityTier.fastFling) {
+      _scheduleFastFlingDecay();
+    } else {
+      _fastFlingDecayTimer?.cancel();
+      _fastFlingDecayTimer = null;
+    }
+
     if (next != current) {
       _velocityTierNotifier.value = next;
       PhotoImageProviders.setFastFlingDecodeLimit(
@@ -89,6 +117,8 @@ class PhotoWarmupService {
 
   /// 仅供测试重置速度状态。
   static void resetScrollVelocityForTesting() {
+    _fastFlingDecayTimer?.cancel();
+    _fastFlingDecayTimer = null;
     _lastVelocityPxPerSec = 0.0;
     _lastVelocityUpdateMs = 0;
     _velocityTierNotifier.value = ScrollVelocityTier.idle;

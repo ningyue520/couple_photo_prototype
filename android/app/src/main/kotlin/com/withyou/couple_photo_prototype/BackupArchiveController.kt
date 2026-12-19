@@ -662,7 +662,7 @@ internal interface MigrationChannels {
 internal class BackupArchiveController(
     private val activity: Activity,
     private val storageExecutor: ExecutorService,
-    @Suppress("UNUSED_PARAMETER") sharedStorageGuard: (() -> Unit) -> Unit = { it() },
+    private val sharedStorageGuard: (() -> Unit) -> Unit = { it() },
     private val exclusiveStorageGuard: (() -> Unit) -> Unit = { it() },
     private val onClearThumbCache: () -> Unit = {},
     private val onVaultReplaced: () -> Unit = {},
@@ -892,7 +892,8 @@ internal class BackupArchiveController(
                     backupExecutor.execute {
                         try {
                             var snapshot: Map<String, Any>? = null
-                            exclusiveStorageGuard {
+                            // preflightLanMigration 全程纯只读统计，使用共享锁避免冻结全局写入
+                            sharedStorageGuard {
                                 snapshot = BackupArchiveEngine.preflightLanMigration(filesDir, stateReader, history)
                             }
                             postResult(result, checkNotNull(snapshot))

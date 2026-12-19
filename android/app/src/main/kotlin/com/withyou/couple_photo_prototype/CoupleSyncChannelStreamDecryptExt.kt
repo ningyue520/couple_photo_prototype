@@ -168,7 +168,7 @@ internal fun decryptStagedMedia(
                         val capacity = if (overlap) 2 * IO_BUFFER else size
                         if (plain.size < capacity + 32) plain = ByteArray(capacity + 32)
                         var spare = if (overlap) ByteArray(plain.size) else null
-                        val writer = if (overlap) Executors.newSingleThreadExecutor() else null
+                        val writer = if (overlap) sharedDecryptOverlapWriterExecutor else null
                         var pending: CompletableFuture<Void>? = null
                         var buffered = 0
                         try {
@@ -222,7 +222,6 @@ internal fun decryptStagedMedia(
                             try {
                                 pending?.join()
                             } finally {
-                                writer?.shutdown()
                                 spare?.fill(0)
                             }
                         }
@@ -346,6 +345,20 @@ private fun isBitmapOriginal(header: ByteArray, length: Long): Boolean {
 private fun hexDigest(value: String): ByteArray {
     require(value.length == 64)
     return ByteArray(32) { value.substring(it * 2, it * 2 + 2).toInt(16).toByte() }
+}
+
+private val sharedDecryptOverlapWriterExecutor = java.util.concurrent.ThreadPoolExecutor(
+    2,
+    2,
+    30L,
+    java.util.concurrent.TimeUnit.SECONDS,
+    java.util.concurrent.LinkedBlockingQueue(8),
+    { runnable ->
+        Thread(runnable, "withyou-decrypt-overlap-io").apply { isDaemon = true }
+    },
+    java.util.concurrent.ThreadPoolExecutor.CallerRunsPolicy(),
+).apply {
+    allowCoreThreadTimeOut(true)
 }
 
 internal fun CoupleSyncChannelController.commitStagedBlob(call: MethodCall): Map<String, Any> = withGateShared {

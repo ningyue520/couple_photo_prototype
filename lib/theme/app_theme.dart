@@ -950,6 +950,7 @@ class V3HapticsBridge {
       'glass_switch' => HapticCue.glassSwitch,
       'magnetic_snap' => HapticCue.magneticSnap,
       'sparkle_charge' => HapticCue.sparkleCharge,
+      'heart_bloom' => HapticCue.sparkleCharge,
       'polaroid_drop' => HapticCue.polaroidDrop,
       _ => HapticCue.lightTap,
     };

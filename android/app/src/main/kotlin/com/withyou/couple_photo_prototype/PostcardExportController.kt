@@ -664,19 +664,26 @@ internal class PostcardExportController(private val activity: MainActivity) {
         if (disposed) {
             return fail(result, ErrorClassifier.CODE_CANCELLED, "share_file")
         }
-        val sourceFile = validateAppOwnedSourceFile(tempFilePath)
-        if (sourceFile == null) {
+        if (tempFilePath.isNullOrBlank()) {
             return fail(result, ErrorClassifier.CODE_PERMISSION_DENIED, "share_file")
         }
-        val (resolvedMime, ext) = if (privacy) {
-            sniffPhotoExtensionAndMime(sourceFile)?.takeIf { it.second == "png" || it.second == "jpg" }
-                ?: return fail(result, ErrorClassifier.CODE_IO_ERROR, "share_file")
-        } else resolveMimeAndExtension(mimeType, rawName, sourceFile)
-        val exportName = if (privacy) "private_${UUID.randomUUID()}.$ext" else sanitizeExportFileName(rawName ?: sourceFile.nameWithoutExtension, ext)
         try {
             worker.execute {
                 var createdCopy: File? = null
                 try {
+                    val sourceFile = validateAppOwnedSourceFile(tempFilePath)
+                        ?: run {
+                            mainHandler.post { fail(result, ErrorClassifier.CODE_PERMISSION_DENIED, "share_file") }
+                            return@execute
+                        }
+                    val (resolvedMime, ext) = if (privacy) {
+                        sniffPhotoExtensionAndMime(sourceFile)?.takeIf { it.second == "png" || it.second == "jpg" }
+                            ?: run {
+                                mainHandler.post { fail(result, ErrorClassifier.CODE_IO_ERROR, "share_file") }
+                                return@execute
+                            }
+                    } else resolveMimeAndExtension(mimeType, rawName, sourceFile)
+                    val exportName = if (privacy) "private_${UUID.randomUUID()}.$ext" else sanitizeExportFileName(rawName ?: sourceFile.nameWithoutExtension, ext)
                     val dir = File(activity.cacheDir, "shared_exports")
                     if (!dir.isDirectory && !dir.mkdirs()) throw IOException("Could not create shared_exports directory")
                     val canonicalShareDir = dir.canonicalFile
@@ -804,21 +811,22 @@ internal class PostcardExportController(private val activity: MainActivity) {
         if (cleanPaths.isEmpty()) {
             return fail(result, "invalid_argument", "share_files")
         }
-        val sources = mutableListOf<File>()
-        for (raw in cleanPaths) {
-            val validated = validateAppOwnedSourceFile(raw)
-            if (validated == null) {
-                return fail(result, ErrorClassifier.CODE_PERMISSION_DENIED, "share_files")
-            }
-            sources.add(validated)
-        }
-        if (sources.size == 1) {
-            return shareFile(sources.first().absolutePath, null, null, shareText, result, privacy, publicationChannel)
+        if (cleanPaths.size == 1) {
+            return shareFile(cleanPaths.first(), null, null, shareText, result, privacy, publicationChannel)
         }
         try {
             worker.execute {
                 val createdCopies = mutableListOf<File>()
                 try {
+                    val sources = mutableListOf<File>()
+                    for (raw in cleanPaths) {
+                        val validated = validateAppOwnedSourceFile(raw)
+                        if (validated == null) {
+                            mainHandler.post { fail(result, ErrorClassifier.CODE_PERMISSION_DENIED, "share_files") }
+                            return@execute
+                        }
+                        sources.add(validated)
+                    }
                     val dir = File(activity.cacheDir, "shared_exports")
                     if (!dir.isDirectory && !dir.mkdirs()) throw IOException("Could not create shared_exports directory")
                     val canonicalShareDir = dir.canonicalFile

@@ -54,6 +54,48 @@ class GalleryPhotoCard extends StatelessWidget {
   final bool suppressShadow;
   final AlignmentGeometry? _explicitImageAlignment;
 
+  /// 防重复在途记录与节流冷却，避免同帧或频繁重建反复触发缺失同步图补拉。
+  static final Set<String> _pendingMissingBlobSchedules = <String>{};
+  static final Map<String, int> _lastMissingBlobNotifyMs = <String, int>{};
+  static const int _missingBlobNotifyThrottleMs = 400;
+
+  @visibleForTesting
+  static void resetMissingBlobNotifyThrottleForTesting() {
+    _pendingMissingBlobSchedules.clear();
+    _lastMissingBlobNotifyMs.clear();
+  }
+
+  static void _scheduleMissingSyncBlobNotify(
+    BuildContext context,
+    String assetPath,
+  ) {
+    final key = PhotoImageProviders.extractSyncBlobKey(assetPath);
+    if (key == null) return;
+    if (_pendingMissingBlobSchedules.contains(key)) return;
+    final nowMs = DateTime.now().millisecondsSinceEpoch;
+    final lastMs = _lastMissingBlobNotifyMs[key];
+    if (lastMs != null && nowMs - lastMs < _missingBlobNotifyThrottleMs) {
+      return;
+    }
+    _pendingMissingBlobSchedules.add(key);
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      _pendingMissingBlobSchedules.remove(key);
+      if (!context.mounted) return;
+      final currentEffective = PhotoImageProviders.resolveEffectivePath(
+        assetPath,
+      );
+      if (!currentEffective.startsWith(PhotoImageProviders.syncBlobScheme)) {
+        return;
+      }
+      final fireMs = DateTime.now().millisecondsSinceEpoch;
+      if (_lastMissingBlobNotifyMs.length >= 256) {
+        _lastMissingBlobNotifyMs.clear();
+      }
+      _lastMissingBlobNotifyMs[key] = fireMs;
+      PhotoImageProviders.notifyMissingSyncBlob(assetPath);
+    });
+  }
+
   AlignmentGeometry get imageAlignment =>
       _explicitImageAlignment ?? photo.smartAlignment;
 
@@ -118,7 +160,7 @@ class GalleryPhotoCard extends StatelessWidget {
           final bool pendingBlob =
               effectivePath.startsWith(PhotoImageProviders.syncBlobScheme);
           if (pendingBlob) {
-            PhotoImageProviders.notifyMissingSyncBlob(photo.assetPath);
+            _scheduleMissingSyncBlobNotify(context, photo.assetPath);
           }
           final ImageProvider resolvedProvider = pendingBlob
               ? provider

@@ -346,7 +346,7 @@ object WaxEnvelopeCrypto {
                     throw EnvelopeException(ERR_UNSUPPORTED_VERSION, "Unsupported KDF: $kdf")
                 }
                 val iterations = headerJson.optInt("iterations", 0)
-                if (iterations !in 10_000..2_000_000) {
+                if (iterations !in 10_000..600_000) {
                     throw EnvelopeException(ERR_CORRUPT_ARCHIVE, "Invalid KDF iterations")
                 }
                 val salt = try {

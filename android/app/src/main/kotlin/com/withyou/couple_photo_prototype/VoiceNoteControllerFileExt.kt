@@ -5,7 +5,7 @@ import android.media.MediaPlayer
 import io.flutter.plugin.common.MethodCall
 import io.flutter.plugin.common.MethodChannel
 import java.io.File
-import java.io.FileOutputStream
+import java.io.RandomAccessFile
 import java.util.concurrent.atomic.AtomicBoolean
 
 /**
@@ -182,16 +182,20 @@ internal fun VoiceNoteController.handleDeleteVoiceFile(
     }
     val safeName = clean!!
     stopPublicPlaybackIfMatching(safeName, reason = "deleted")
-    ioExecutor.execute {
-        val deleted = try {
-            storageGate.withSharedAccess {
-                val target = resolvePublicVoiceFile(safeName)
-                target != null && target.delete()
+    try {
+        ioExecutor.execute {
+            val deleted = try {
+                storageGate.withSharedAccess {
+                    val target = resolvePublicVoiceFile(safeName)
+                    target != null && target.delete()
+                }
+            } catch (_: Throwable) {
+                false
             }
-        } catch (_: Throwable) {
-            false
+            runOnMainThread { result.success(deleted) }
         }
-        runOnMainThread { result.success(deleted) }
+    } catch (_: Throwable) {
+        result.success(false)
     }
 }
 
@@ -202,40 +206,44 @@ internal fun VoiceNoteController.handlePruneOrphanVoiceFiles(
     val allowedRefs = referencedFileNames
         .mapNotNull { VoiceNoteSupport.extractValidVoiceFileName(it) }
         .toSet()
-    ioExecutor.execute {
-        val removedCount = try {
-            storageGate.withSharedAccess {
-                val dir = voiceDir
-                if (!dir.isDirectory) {
-                    0
-                } else {
-                    val now = System.currentTimeMillis()
-                    val activeTmp = activeRecordingTempName
-                    val playingPublic = activePublicPlaybackLogicalName()
-                    var count = 0
-                    dir.listFiles()?.forEach { file ->
-                        if (!file.isFile) return@forEach
-                        val name = file.name
-                        if (name == activeTmp || name == playingPublic) return@forEach
-                        if (name.endsWith(".tmp")) {
-                            if (now - file.lastModified() > VoiceNoteController.STALE_TMP_AGE_MS && file.delete()) {
-                                count++
+    try {
+        ioExecutor.execute {
+            val removedCount = try {
+                storageGate.withSharedAccess {
+                    val dir = voiceDir
+                    if (!dir.isDirectory) {
+                        0
+                    } else {
+                        val now = System.currentTimeMillis()
+                        val activeTmp = activeRecordingTempName
+                        val playingPublic = activePublicPlaybackLogicalName()
+                        var count = 0
+                        dir.listFiles()?.forEach { file ->
+                            if (!file.isFile) return@forEach
+                            val name = file.name
+                            if (name == activeTmp || name == playingPublic) return@forEach
+                            if (name.endsWith(".tmp")) {
+                                if (now - file.lastModified() > VoiceNoteController.STALE_TMP_AGE_MS && file.delete()) {
+                                    count++
+                                }
+                                return@forEach
                             }
-                            return@forEach
-                        }
-                        if (VoiceNoteSupport.isValidVoiceFileName(name) && name !in allowedRefs) {
-                            if (file.delete()) {
-                                count++
+                            if (VoiceNoteSupport.isValidVoiceFileName(name) && name !in allowedRefs) {
+                                if (file.delete()) {
+                                    count++
+                                }
                             }
                         }
+                        count
                     }
-                    count
                 }
+            } catch (_: Throwable) {
+                0
             }
-        } catch (_: Throwable) {
-            0
+            runOnMainThread { result.success(removedCount) }
         }
-        runOnMainThread { result.success(removedCount) }
+    } catch (_: Throwable) {
+        result.success(0)
     }
 }
 
@@ -269,27 +277,65 @@ internal fun VoiceNoteController.probeDurationMs(file: File): Int {
     }
 }
 
-internal fun VoiceNoteController.purgeVaultVoiceTempBestEffort() {
+internal fun VoiceNoteController.scheduleVaultVoiceTempPurgeAsync() {
+    val cacheDir = appContext.cacheDir
+    val runnable = Runnable {
+        try {
+            VaultCryptoEngine.purgeVaultVoiceTemp(cacheDir)
+        } catch (_: Exception) {
+        }
+    }
     try {
-        VaultCryptoEngine.purgeVaultVoiceTemp(appContext.cacheDir)
-    } catch (_: Exception) {
+        ioExecutor.execute(runnable)
+    } catch (_: Throwable) {
+        try {
+            Thread(runnable, "withyou-voice-temp-purge").apply { isDaemon = true }.start()
+        } catch (_: Throwable) {
+        }
     }
 }
 
+internal fun VoiceNoteController.purgeVaultVoiceTempBestEffort() {
+    scheduleVaultVoiceTempPurgeAsync()
+}
+
 internal fun VoiceNoteController.secureDeleteFile(file: File) {
+    // 严禁在主线程执行大文件原地覆零写盘；若调用在主线程，切后台线程安全完成。
+    if (android.os.Looper.myLooper() == android.os.Looper.getMainLooper()) {
+        val target = file
+        val task = Runnable { secureDeleteFileOnBackground(target) }
+        try {
+            ioExecutor.execute(task)
+        } catch (_: Throwable) {
+            try {
+                Thread(task, "withyou-voice-secure-del").apply { isDaemon = true }.start()
+            } catch (_: Throwable) {
+            }
+        }
+        return
+    }
+    secureDeleteFileOnBackground(file)
+}
+
+private fun secureDeleteFileOnBackground(file: File) {
     try {
         if (file.isFile) {
             val len = file.length().coerceAtMost(VoiceNoteSupport.MAX_VOICE_FILE_BYTES.toLong())
             if (len > 0L) {
                 val zeros = ByteArray(minOf(len, 16 * 1024L).toInt())
-                FileOutputStream(file).use { out ->
+                // 使用 RandomAccessFile("rw") 原地覆零避免截断重建产生额外明文副本。
+                RandomAccessFile(file, "rw").use { raf ->
+                    raf.seek(0L)
                     var remaining = len
                     while (remaining > 0L) {
                         val chunk = minOf(remaining, zeros.size.toLong()).toInt()
-                        out.write(zeros, 0, chunk)
+                        raf.write(zeros, 0, chunk)
                         remaining -= chunk.toLong()
                     }
-                    out.flush()
+                    try {
+                        raf.fd.sync()
+                    } catch (_: Exception) {
+                    }
                 }
             }
             file.delete()

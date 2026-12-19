@@ -4,7 +4,9 @@ import android.content.ContentValues
 import android.content.Context
 import android.database.sqlite.SQLiteDatabase
 import android.database.sqlite.SQLiteOpenHelper
+import java.io.BufferedInputStream
 import java.io.File
+import java.io.FileInputStream
 import java.nio.charset.StandardCharsets
 import java.security.MessageDigest
 import java.util.concurrent.atomic.AtomicBoolean
@@ -359,6 +361,52 @@ object LibraryStateWalSpec {
         return sb.toString()
     }
 
+    /** 流式计算磁盘文件 UTF-8 原始字节 SHA-256（零大字符串分配，免疫同毫秒同长度不同内容冲突）。 */
+    fun computeFileSha256Hex(file: File): String? {
+        if (!file.isFile || !file.canRead()) return null
+        return try {
+            val md = MessageDigest.getInstance("SHA-256")
+            val buf = ByteArray(16 * 1024)
+            BufferedInputStream(FileInputStream(file), buf.size).use { input ->
+                while (true) {
+                    val n = input.read(buf)
+                    if (n <= 0) break
+                    md.update(buf, 0, n)
+                }
+            }
+            val digest = md.digest()
+            val sb = StringBuilder(digest.size * 2)
+            for (byte in digest) {
+                val v = byte.toInt() and 0xFF
+                sb.append(HEX_CHARS[v ushr 4])
+                sb.append(HEX_CHARS[v and 0x0F])
+            }
+            sb.toString()
+        } catch (_: Throwable) {
+            null
+        }
+    }
+
+    /** 主文件原子提交成功但 WAL 更新与删除均失败时落盘的持久化失效标记，跨冷启防止旧 WAL 覆盖新主文件。 */
+    fun staleWalFlagFile(filesDir: File, fileName: String): File =
+        File(filesDir, ".wal_stale_${fileName}.flag")
+
+    /**
+     * 严苛 WAL 快路径校验（零大 JSON 字符串解析，但严格基于字节长度 + 磁盘文件流式 SHA-256 校验）：
+     * 彻底免疫「同毫秒、同长度、不同内容」导致的旧 WAL 误命中。
+     */
+    fun canUseWalFastPath(
+        walDoc: StoredDocument?,
+        primaryFile: File,
+        walStaleFlagged: Boolean = false,
+    ): Boolean {
+        if (walDoc == null || walStaleFlagged || !primaryFile.isFile) return false
+        if (primaryFile.length() != walDoc.byteLength.toLong()) return false
+        val diskSha = computeFileSha256Hex(primaryFile) ?: return false
+        if (!diskSha.equals(walDoc.sha256.trim(), ignoreCase = true)) return false
+        return verifyDocumentIntegrity(walDoc.content, walDoc.sha256)
+    }
+
     fun looksLikeJsonObject(raw: String?): Boolean {
         if (raw == null) return false
         val trimmed = raw.trim()
@@ -390,9 +438,12 @@ object LibraryStateWalSpec {
         jsonValid: Boolean,
         jsonLastModifiedMs: Long,
         jsonFileExists: Boolean = true,
+        walStaleFlagged: Boolean = false,
     ): StorageReadDecision {
-        val walValid = walContent != null && verifyDocumentIntegrity(walContent, walSha256)
-        val walCorrupted = walContent != null && !walValid
+        val walValid = !walStaleFlagged &&
+            walContent != null &&
+            verifyDocumentIntegrity(walContent, walSha256)
+        val walCorrupted = walContent != null && !walStaleFlagged && !walValid
 
         if (!jsonFileExists) {
             return StorageReadDecision(
@@ -664,6 +715,28 @@ class LibraryStateDb(context: Context) : SQLiteOpenHelper(
         }
     }
 
+    fun deleteDocument(docKey: String): Boolean = synchronized(processLock) {
+        val safeKey = docKey.trim()
+        if (safeKey.isEmpty()) return@synchronized false
+        try {
+            val db = writableDatabase
+            db.delete(
+                LibraryStateWalSpec.TABLE_DOCUMENTS,
+                "doc_key = ?",
+                arrayOf(safeKey),
+            )
+            true
+        } catch (error: Throwable) {
+            degraded.set(true)
+            ErrorClassifier.DiagnosticRing.record(
+                "storage_wal",
+                "delete",
+                ErrorClassifier.classify(error, ErrorClassifier.CODE_IO_ERROR),
+            )
+            false
+        }
+    }
+
     fun readDocument(docKey: String): LibraryStateWalSpec.StoredDocument? = synchronized(processLock) {
         totalReads.incrementAndGet()
         val safeKey = docKey.trim()
@@ -721,24 +794,6 @@ class LibraryStateDb(context: Context) : SQLiteOpenHelper(
 
     fun recordJsonFallback() {
         jsonFallbacks.incrementAndGet()
-    }
-
-    fun deleteDocument(docKey: String): Boolean = synchronized(processLock) {
-        val safeKey = docKey.trim()
-        if (safeKey.isEmpty()) return@synchronized false
-        try {
-            val db = writableDatabase
-            db.beginTransactionNonExclusive()
-            try {
-                db.delete(LibraryStateWalSpec.TABLE_DOCUMENTS, "doc_key = ?", arrayOf(safeKey))
-                db.setTransactionSuccessful()
-            } finally {
-                db.endTransaction()
-            }
-            true
-        } catch (_: Throwable) {
-            false
-        }
     }
 
     fun clearAll() {

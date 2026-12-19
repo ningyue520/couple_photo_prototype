@@ -551,8 +551,14 @@ class CoupleSyncChannelController(
             "describeLocalMotion", "encryptLocalMotion", "resolveSyncedMotion", "commitSyncedMotion" ->
                 runAsync(ioExecutor, result) { handleSyncMotion(call) }
             "partnerProofSession" -> result.success(
-                if (call.argument<String>("spaceId") == activeLanSpaceId)
-                    requireLanController().proofSession(call.argument<String>("peerId").orEmpty()) else null
+                if (isLanInitialized() &&
+                    !activeLanSpaceId.isNullOrBlank() &&
+                    call.argument<String>("spaceId") == activeLanSpaceId
+                ) {
+                    requireLanController().proofSession(call.argument<String>("peerId").orEmpty())
+                } else {
+                    null
+                }
             )
             "snapshotPartnerMotion" -> runAsync(ioExecutor, result) { snapshotPartnerMotion(call) }
             "invalidatePartnerTrim" -> {

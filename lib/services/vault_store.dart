@@ -436,7 +436,9 @@ class VaultStore extends ChangeNotifier {
       // 纯 Dart / 桌面测试环境安全忽略，保留内存引用计数供顶层防窥遮罩校验。
     } on PlatformException {
       // 忽略偶发平台异常，避免阻断敏感界面渲染。
-    } catch (_) {}
+    } catch (error) {
+      _recordBestEffortError('acquire_screen_secure', error);
+    }
   }
 
   /// 释放由 [acquireTransientScreenSecure] 申请的临时防截屏保护（按 token 引用计数递减）。
@@ -460,7 +462,9 @@ class VaultStore extends ChangeNotifier {
       // 纯 Dart / 桌面测试环境安全忽略。
     } on PlatformException {
       // 忽略偶发平台异常。
-    } catch (_) {}
+    } catch (error) {
+      _recordBestEffortError('release_screen_secure', error);
+    }
   }
 
   /// 将公开相册中的指定照片迁入当前已解锁的隐私暗室（兼容既有 `List<VaultPhotoItem>` 返回类型，
@@ -810,7 +814,9 @@ class VaultStore extends ChangeNotifier {
               stagingPaths: stagedPaths,
               cleanupPaths: exclusivePlaintextPaths,
             );
-          } catch (_) {}
+          } catch (error) {
+            _recordBestEffortError('to_vault_journal_committed', error);
+          }
           _upsertLocalJournal(
             VaultTransferJournalEntry(
               opId: opId,
@@ -1188,7 +1194,9 @@ class VaultStore extends ChangeNotifier {
               stagingPaths: stagedPaths,
               cleanupPaths: allTargetPaths,
             );
-          } catch (_) {}
+          } catch (error) {
+            _recordBestEffortError('from_vault_journal_staging', error);
+          }
 
           // Step 3 (Commit Point): 原子移入正式目录 + 单次原子批量提交公开图库（携带 opId）。
           _assertSessionActive(opEpoch);
@@ -1232,7 +1240,9 @@ class VaultStore extends ChangeNotifier {
               stagingPaths: stagedPaths,
               cleanupPaths: allTargetPaths,
             );
-          } catch (_) {}
+          } catch (error) {
+            _recordBestEffortError('from_vault_journal_committed', error);
+          }
           _upsertLocalJournal(
             VaultTransferJournalEntry(
               opId: opId,
@@ -1278,7 +1288,9 @@ class VaultStore extends ChangeNotifier {
               if (activePaths.contains(path)) continue;
               try {
                 await _mediaService.deleteLocalFile(path);
-              } catch (_) {}
+              } catch (error) {
+                _recordBestEffortError('abort_from_vault_delete_plaintext', error);
+              }
             }
             await _abortUncommittedFromVault(
               opId: opId,
@@ -1352,7 +1364,9 @@ class VaultStore extends ChangeNotifier {
       if (libraryStore.hasUnheldPendingFileDeletions) {
         try {
           await libraryStore.flushPendingFileDeletionsNow();
-        } catch (_) {}
+        } catch (error) {
+          _recordBestEffortError('reconcile_flush_deletions_empty', error);
+        }
       }
       if (isUnlocked) {
         await resumePendingTransfersIfUnlocked(
@@ -1379,18 +1393,35 @@ class VaultStore extends ChangeNotifier {
         // 公开快照未提交：清理私有暂存（明文或密文）及任何未引用的半成品移出文件。
         try {
           await _service.cleanupStagedTransferFiles(entry.opId);
-        } catch (_) {}
+        } catch (error) {
+          _recordBestEffortError('reconcile_cleanup_staged', error);
+        }
 
         if (entry.direction == VaultTransferDirection.fromVault) {
+          var plaintextCleanupFailed = false;
           for (final path in entry.cleanupPaths) {
             if (activePaths.contains(path)) continue;
             try {
-              await _mediaService.deleteLocalFile(path);
-            } catch (_) {}
+              final deleted = await _mediaService.deleteLocalFile(path);
+              if (!deleted) {
+                plaintextCleanupFailed = true;
+                _recordBestEffortError(
+                  'reconcile_cleanup_plaintext',
+                  const VaultException(code: 'delete_failed'),
+                );
+              }
+            } catch (error) {
+              plaintextCleanupFailed = true;
+              _recordBestEffortError('reconcile_cleanup_plaintext', error);
+            }
           }
-          final completed = await _tryCompleteJournalPersistently(entry.opId);
-          if (!completed.ok) {
+          if (plaintextCleanupFailed) {
             remaining.add(entry);
+          } else {
+            final completed = await _tryCompleteJournalPersistently(entry.opId);
+            if (!completed.ok) {
+              remaining.add(entry);
+            }
           }
         } else {
           // 移入未提交：暂存已清理，完结公开日志（下次解锁对应暗室时会自动清除暗室里的过期 pendingTransfer）。
@@ -1408,7 +1439,9 @@ class VaultStore extends ChangeNotifier {
               await interactionStore.removeInteractionsForPhotoIds(
                 entry.itemIds,
               );
-            } catch (_) {}
+            } catch (error) {
+              _recordBestEffortError('reconcile_remove_interactions', error);
+            }
           }
           if (entry.phase == 'completed') {
             // 暗室正式索引已确认发布，仅剩独享源明文清理：解除本 opId 的 hold 并冲刷，全清则安全完结日志。
@@ -1446,7 +1479,9 @@ class VaultStore extends ChangeNotifier {
     if (!hasUnpublishedToVault && libraryStore.hasUnheldPendingFileDeletions) {
       try {
         await libraryStore.flushPendingFileDeletionsNow();
-      } catch (_) {}
+      } catch (error) {
+        _recordBestEffortError('reconcile_flush_deletions', error);
+      }
     }
     if (isUnlocked) {
       await resumePendingTransfersIfUnlocked(
@@ -1504,7 +1539,9 @@ class VaultStore extends ChangeNotifier {
       final latestJournals = await _service.readTransferJournals();
       if (_disposed || _sessionEpoch != opEpoch || !isUnlocked) return;
       _journalEntries = latestJournals;
-    } catch (_) {}
+    } catch (error) {
+      _recordBestEffortError('resume_read_journals', error);
+    }
 
     // 1. 重放当前模式暗室加密态中登记的 pendingTransfers。
     final pendingSnapshot = List<VaultPendingTransfer>.of(_pendingTransfers);
@@ -1520,7 +1557,9 @@ class VaultStore extends ChangeNotifier {
         // 未提交公开图库 -> 幂等回滚清理暂存并从暗室移除该 pendingTransfer。
         try {
           await _service.cleanupStagedTransferFiles(tx.opId);
-        } catch (_) {}
+        } catch (error) {
+          _recordBestEffortError('resume_cleanup_staged', error);
+        }
         if (tx.direction == VaultTransferDirection.fromVault) {
           final activePaths = libraryStore.collectAllActiveMediaPaths();
           for (final fileEntry in tx.targetRestoreFiles) {
@@ -1530,7 +1569,9 @@ class VaultStore extends ChangeNotifier {
                 !activePaths.contains(target)) {
               try {
                 await _mediaService.deleteLocalFile(target);
-              } catch (_) {}
+              } catch (error) {
+                _recordBestEffortError('resume_cleanup_plaintext', error);
+              }
             }
           }
         }
@@ -1553,7 +1594,9 @@ class VaultStore extends ChangeNotifier {
         }
         try {
           await _service.completeTransferJournal(tx.opId);
-        } catch (_) {}
+        } catch (error) {
+          _recordBestEffortError('resume_complete_journal', error);
+        }
         _removeLocalJournal(tx.opId);
         continue;
       }
@@ -1594,7 +1637,9 @@ class VaultStore extends ChangeNotifier {
       if (!isPublicCommitted) {
         try {
           await _service.cleanupStagedTransferFiles(entry.opId);
-        } catch (_) {}
+        } catch (error) {
+          _recordBestEffortError('residual_cleanup_staged', error);
+        }
         final completed = await _tryCompleteJournalPersistently(entry.opId);
         if (completed.ok) {
           _removeLocalJournal(entry.opId);
@@ -1769,7 +1814,9 @@ class VaultStore extends ChangeNotifier {
         libraryStore.hasUnheldPendingFileDeletions) {
       try {
         await libraryStore.flushPendingFileDeletionsNow();
-      } catch (_) {}
+      } catch (error) {
+        _recordBestEffortError('resume_flush_deletions', error);
+      }
     }
 
     _safeNotify();
@@ -1979,7 +2026,9 @@ class VaultStore extends ChangeNotifier {
           opId: tx.opId,
           files: tx.targetRestoreFiles,
         );
-      } catch (_) {}
+      } catch (error) {
+        _recordBestEffortError('finalize_commit_staged_restored', error);
+      }
     }
 
     // Step 4: 按原始 ID 与 opId 严格幂等合并去重公开互动（先以 deleteVaultFile=false 解密还原附带留声文件至 user_voice/，
@@ -2291,7 +2340,9 @@ class VaultStore extends ChangeNotifier {
   }) async {
     try {
       await _service.cleanupStagedTransferFiles(opId);
-    } catch (_) {}
+    } catch (error) {
+      _recordBestEffortError('abort_to_vault_cleanup_staged', error);
+    }
 
     if (legacyDirectVaultFiles.isNotEmpty) {
       await _rollbackCreatedVaultFiles(legacyDirectVaultFiles);
@@ -2315,13 +2366,17 @@ class VaultStore extends ChangeNotifier {
             previousPending,
           );
         }
-      } catch (_) {}
+      } catch (error) {
+        _recordBestEffortError('abort_to_vault_write_state', error);
+      }
     }
 
     if (journalBegun) {
       try {
         await _service.completeTransferJournal(opId);
-      } catch (_) {}
+      } catch (error) {
+        _recordBestEffortError('abort_to_vault_complete_journal', error);
+      }
       _removeLocalJournal(opId);
     }
   }
@@ -2336,7 +2391,9 @@ class VaultStore extends ChangeNotifier {
   }) async {
     try {
       await _service.cleanupStagedTransferFiles(opId);
-    } catch (_) {}
+    } catch (error) {
+      _recordBestEffortError('abort_from_vault_cleanup_staged', error);
+    }
 
     if (pendingStateWritten &&
         !_disposed &&
@@ -2356,13 +2413,17 @@ class VaultStore extends ChangeNotifier {
             previousPending,
           );
         }
-      } catch (_) {}
+      } catch (error) {
+        _recordBestEffortError('abort_from_vault_write_state', error);
+      }
     }
 
     if (journalBegun) {
       try {
         await _service.completeTransferJournal(opId);
-      } catch (_) {}
+      } catch (error) {
+        _recordBestEffortError('abort_from_vault_complete_journal', error);
+      }
       _removeLocalJournal(opId);
     }
   }
@@ -2489,13 +2550,25 @@ class VaultStore extends ChangeNotifier {
             } else if (item is Map<String, dynamic>) {
               try {
                 parsedNote = WhisperNote.fromJson(item);
-              } catch (_) {}
+              } catch (error) {
+                _recordBestEffortError(
+                  'import_envelope_parse_whisper',
+                  error,
+                  fallbackCode: 'invalid_payload',
+                );
+              }
             } else if (item is Map) {
               try {
                 parsedNote = WhisperNote.fromJson(
                   item.map((k, v) => MapEntry(k.toString(), v)),
                 );
-              } catch (_) {}
+              } catch (error) {
+                _recordBestEffortError(
+                  'import_envelope_parse_whisper',
+                  error,
+                  fallbackCode: 'invalid_payload',
+                );
+              }
             }
             if (parsedNote != null) {
               userWhispers.add(
@@ -2991,7 +3064,9 @@ class VaultStore extends ChangeNotifier {
     for (final fileName in files) {
       try {
         await _service.deleteVaultMedia(fileName);
-      } catch (_) {}
+      } catch (error) {
+        _recordBestEffortError('rollback_delete_vault_media', error);
+      }
     }
   }
 
@@ -3032,8 +3107,36 @@ class VaultStore extends ChangeNotifier {
       if (activeVaultFiles.contains(fileName)) continue;
       try {
         await _service.deleteVaultMedia(fileName);
-      } catch (_) {}
+      } catch (error) {
+        _recordBestEffortError('delete_unreferenced_vault_media', error);
+      }
     }
+  }
+
+  /// 仅记录脱敏安全错误码（严禁记录原始异常文本、路径或隐私字段）。
+  static void _recordBestEffortError(
+    String action,
+    Object error, {
+    String fallbackCode = 'io_error',
+  }) {
+    final String rawCode;
+    final extracted = _extractErrorCode(error);
+    if (extracted != null && extracted.isNotEmpty) {
+      rawCode = extracted;
+    } else if (error is MissingPluginException) {
+      rawCode = 'plugin_unavailable';
+    } else if (error is PlatformException) {
+      rawCode = error.code;
+    } else if (error is FormatException) {
+      rawCode = 'invalid_format';
+    } else {
+      rawCode = fallbackCode;
+    }
+    DiagnosticLogService.instance.record(
+      module: 'vault_store',
+      action: action,
+      code: DiagnosticLogService.sanitizeToken(rawCode, fallback: fallbackCode),
+    );
   }
 
   void _safeNotify() {
@@ -3061,7 +3164,9 @@ class VaultStore extends ChangeNotifier {
                   )
                   .catchError((Object _) => null),
             );
-          } catch (_) {}
+          } catch (error) {
+            _recordBestEffortError('dispose_release_screen_secure', error);
+          }
         }
       }
     }

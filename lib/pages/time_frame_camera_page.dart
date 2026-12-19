@@ -1188,29 +1188,30 @@ class _TimeFrameCameraPageState extends State<TimeFrameCameraPage>
                           scale: _overlayScale,
                           child: Transform.flip(
                             flipX: _mirrorOverlay,
-                            child: Opacity(
-                              opacity: _useEdgeOutline
-                                  ? (_overlayOpacity + 0.2).clamp(
-                                      0.35,
-                                      0.95,
-                                    )
-                                  : _overlayOpacity,
-                              child: Image(
-                                key: ValueKey<String>(
-                                  _useEdgeOutline && outlinePath != null
-                                      ? 'camera_outline_layer'
-                                      : 'camera_ghost_layer',
-                                ),
-                                image: _useEdgeOutline && outlinePath != null
-                                    ? FileImage(File(outlinePath))
-                                    : PhotoImageProviders.cover(
-                                        ref.assetPath,
-                                        cacheWidth: 960,
-                                      ),
-                                fit: BoxFit.cover,
-                                errorBuilder: (_, _, _) =>
-                                    const SizedBox.shrink(),
+                            child: Image(
+                              key: ValueKey<String>(
+                                _useEdgeOutline && outlinePath != null
+                                    ? 'camera_outline_layer'
+                                    : 'camera_ghost_layer',
                               ),
+                              opacity: AlwaysStoppedAnimation<double>(
+                                _useEdgeOutline
+                                    ? (_overlayOpacity + 0.2).clamp(0.35, 0.95)
+                                    : _overlayOpacity,
+                              ),
+                              image: _useEdgeOutline && outlinePath != null
+                                  ? ResizeImage.resizeIfNeeded(
+                                      960,
+                                      null,
+                                      FileImage(File(outlinePath)),
+                                    )
+                                  : PhotoImageProviders.cover(
+                                      ref.assetPath,
+                                      cacheWidth: 960,
+                                    ),
+                              fit: BoxFit.cover,
+                              errorBuilder: (_, _, _) =>
+                                  const SizedBox.shrink(),
                             ),
                           ),
                         ),

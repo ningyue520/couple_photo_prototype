@@ -92,18 +92,45 @@ class OfflineVisionIndexController(
         }
     }
 
+    private val ocrIdleLock = Any()
+    private val pendingOcrIdleRunnables = ArrayList<Runnable>()
+
     private val ocrDelegate = lazy {
         OfflineOcrTextController(appContext.filesDir, searchIndexDb, storageGate, ::ocrPaused) { delay, action ->
-            mainHandler.postDelayed({
-                if (!disposed.get()) indexDbExecutor.execute { action() }
-            }, delay)
+            if (disposed.get()) return@OfflineOcrTextController
+            val task = object : Runnable {
+                override fun run() {
+                    synchronized(ocrIdleLock) { pendingOcrIdleRunnables.remove(this) }
+                    if (disposed.get()) return
+                    try {
+                        indexDbExecutor.execute {
+                            if (!disposed.get()) {
+                                runCatching { action() }
+                            }
+                        }
+                    } catch (_: java.util.concurrent.RejectedExecutionException) {
+                    }
+                }
+            }
+            synchronized(ocrIdleLock) {
+                if (delay <= 5_000L) {
+                    for (existing in pendingOcrIdleRunnables) {
+                        mainHandler.removeCallbacks(existing)
+                    }
+                    pendingOcrIdleRunnables.clear()
+                }
+                if (!disposed.get()) {
+                    pendingOcrIdleRunnables.add(task)
+                    mainHandler.postDelayed(task, delay)
+                }
+            }
         }
     }
 
     private fun ocrPaused(): Boolean = isPausedOrStopped() || storageGate?.isExclusiveActive == true ||
         isBatteryTooLowForInference() ||
         (android.os.Build.VERSION.SDK_INT >= 29 &&
-            appContext.getSystemService(android.os.PowerManager::class.java).currentThermalStatus >=
+            (appContext.getSystemService(android.os.PowerManager::class.java)?.currentThermalStatus ?: 0) >=
             android.os.PowerManager.THERMAL_STATUS_SEVERE)
 
     private val userPaused = AtomicBoolean(false)
@@ -139,8 +166,18 @@ class OfflineVisionIndexController(
     fun onMethodCall(call: MethodCall, result: MethodChannel.Result) {
         when (call.method) {
             "getVisionHealthSnapshot" -> result.success(getVisionHealthSnapshot())
-            "getOcrCount" -> indexDbExecutor.execute {
-                postResult(result, runCatching { withStorageReadAccess { searchIndexDb.ocrCount() } }.getOrNull())
+            "getOcrCount" -> {
+                if (disposed.get()) {
+                    result.success(null)
+                } else {
+                    try {
+                        indexDbExecutor.execute {
+                            postResult(result, runCatching { withStorageReadAccess { searchIndexDb.ocrCount() } }.getOrNull())
+                        }
+                    } catch (_: java.util.concurrent.RejectedExecutionException) {
+                        result.success(null)
+                    }
+                }
             }
             "analyzeOcrBatch" -> handleOcrBatch(call, result)
             "analyzeBatch" -> handleAnalyzeBatch(call, result)
@@ -167,12 +204,19 @@ class OfflineVisionIndexController(
     }
 
     fun clearSearchIndex() {
-        visionExecutor.execute { resetEvidence() }
-        indexDbExecutor.execute {
-            try {
-                searchIndexDb.clearAll()
-            } catch (_: Throwable) {
+        if (disposed.get()) return
+        try {
+            visionExecutor.execute { resetEvidence() }
+        } catch (_: java.util.concurrent.RejectedExecutionException) {
+        }
+        try {
+            indexDbExecutor.execute {
+                try {
+                    searchIndexDb.clearAll()
+                } catch (_: Throwable) {
+                }
             }
+        } catch (_: java.util.concurrent.RejectedExecutionException) {
         }
     }
 
@@ -180,16 +224,28 @@ class OfflineVisionIndexController(
         if (!disposed.compareAndSet(false, true)) return
         userPaused.set(true)
         hostPaused.set(true)
-        visionExecutor.execute {
-            if (ocrDelegate.isInitialized()) ocrDelegate.value.close()
-            try { imageLabeler?.close() } catch (_: Throwable) {}
-            try { faceDetector?.close() } catch (_: Throwable) {}
-            imageLabeler = null
-            faceDetector = null
+        synchronized(ocrIdleLock) {
+            for (pending in pendingOcrIdleRunnables) {
+                mainHandler.removeCallbacks(pending)
+            }
+            pendingOcrIdleRunnables.clear()
+        }
+        try {
+            visionExecutor.execute {
+                if (ocrDelegate.isInitialized()) ocrDelegate.value.close()
+                try { imageLabeler?.close() } catch (_: Throwable) {}
+                try { faceDetector?.close() } catch (_: Throwable) {}
+                imageLabeler = null
+                faceDetector = null
+            }
+        } catch (_: java.util.concurrent.RejectedExecutionException) {
         }
         visionExecutor.shutdown()
-        indexDbExecutor.execute {
-            try { searchIndexDb.close() } catch (_: Throwable) {}
+        try {
+            indexDbExecutor.execute {
+                try { searchIndexDb.close() } catch (_: Throwable) {}
+            }
+        } catch (_: java.util.concurrent.RejectedExecutionException) {
         }
         indexDbExecutor.shutdown()
     }
@@ -208,21 +264,25 @@ class OfflineVisionIndexController(
             result.success(mapOf("results" to emptyList<Any>(), "ocrSupported" to false))
             return
         }
-        visionExecutor.execute {
-            val results = items.mapNotNull { item ->
-                val map = item as? Map<*, *> ?: return@mapNotNull null
-                val id = (map["photoId"] as? String)?.trim()?.takeIf { it.isNotEmpty() } ?: return@mapNotNull null
-                try {
-                    if (isPausedOrStopped()) {
-                        mapOf("photoId" to id, "skipped" to true)
-                    } else {
-                        ocrDelegate.value.analyze(id, map["path"] as? String ?: "", map["sha256"] as? String ?: "")
+        try {
+            visionExecutor.execute {
+                val results = items.mapNotNull { item ->
+                    val map = item as? Map<*, *> ?: return@mapNotNull null
+                    val id = (map["photoId"] as? String)?.trim()?.takeIf { it.isNotEmpty() } ?: return@mapNotNull null
+                    try {
+                        if (isPausedOrStopped()) {
+                            mapOf("photoId" to id, "skipped" to true)
+                        } else {
+                            ocrDelegate.value.analyze(id, map["path"] as? String ?: "", map["sha256"] as? String ?: "")
+                        }
+                    } catch (_: Throwable) {
+                        mapOf("photoId" to id, "skipped" to true, "ocrSupported" to false)
                     }
-                } catch (_: Throwable) {
-                    mapOf("photoId" to id, "skipped" to true, "ocrSupported" to false)
                 }
+                postResult(result, mapOf("results" to results, "ocrSupported" to results.none { it["ocrSupported"] == false }))
             }
-            postResult(result, mapOf("results" to results, "ocrSupported" to results.none { it["ocrSupported"] == false }))
+        } catch (_: java.util.concurrent.RejectedExecutionException) {
+            result.success(mapOf("results" to emptyList<Any>(), "ocrSupported" to false))
         }
     }
 
@@ -260,30 +320,39 @@ class OfflineVisionIndexController(
         }
 
         val restart = call.argument<Boolean>("restartAnalysis") == true
-        visionExecutor.execute {
-            val payload = try {
-                if (restart) {
-                    resetEvidence()
-                    if (!mlKitSupported) {
-                        runCatching { imageLabeler?.close() }
-                        runCatching { faceDetector?.close() }
-                        mlKitInitAttempted = false
+        try {
+            visionExecutor.execute {
+                val payload = try {
+                    if (restart) {
+                        resetEvidence()
+                        if (!mlKitSupported) {
+                            runCatching { imageLabeler?.close() }
+                            runCatching { faceDetector?.close() }
+                            mlKitInitAttempted = false
+                        }
                     }
+                    analyzeBatchOnWorker(parsed)
+                } catch (error: Throwable) {
+                    visionError = "batch"
+                    ErrorClassifier.DiagnosticRing.record(
+                        "vision_index",
+                        "analyze_batch",
+                        ErrorClassifier.classify(error, ErrorClassifier.CODE_IO_ERROR),
+                    )
+                    mapOf(
+                        "results" to parsed.map { skippedPayload(it.photoId) },
+                        "supported" to false,
+                    )
                 }
-                analyzeBatchOnWorker(parsed)
-            } catch (error: Throwable) {
-                visionError = "batch"
-                ErrorClassifier.DiagnosticRing.record(
-                    "vision_index",
-                    "analyze_batch",
-                    ErrorClassifier.classify(error, ErrorClassifier.CODE_IO_ERROR),
-                )
+                postResult(result, payload)
+            }
+        } catch (_: java.util.concurrent.RejectedExecutionException) {
+            result.success(
                 mapOf(
                     "results" to parsed.map { skippedPayload(it.photoId) },
                     "supported" to false,
-                )
-            }
-            postResult(result, payload)
+                ),
+            )
         }
     }
 
@@ -649,29 +718,33 @@ class OfflineVisionIndexController(
             return
         }
 
-        indexDbExecutor.execute {
-            val payload = try {
-                val res = withStorageReadAccess {
-                    searchIndexDb.syncSearchIndex(upserts, removeIds, rebuildAll)
+        try {
+            indexDbExecutor.execute {
+                val payload = try {
+                    val res = withStorageReadAccess {
+                        searchIndexDb.syncSearchIndex(upserts, removeIds, rebuildAll)
+                    }
+                    mapOf(
+                        "ok" to res.ok,
+                        "indexedCount" to res.indexedCount,
+                        "engine" to res.engine.wireName,
+                    )
+                } catch (error: Throwable) {
+                    ErrorClassifier.DiagnosticRing.record(
+                        "vision_index",
+                        "sync_search_index",
+                        ErrorClassifier.classify(error, ErrorClassifier.CODE_IO_ERROR),
+                    )
+                    mapOf(
+                        "ok" to false,
+                        "indexedCount" to 0,
+                        "engine" to "plain",
+                    )
                 }
-                mapOf(
-                    "ok" to res.ok,
-                    "indexedCount" to res.indexedCount,
-                    "engine" to res.engine.wireName,
-                )
-            } catch (error: Throwable) {
-                ErrorClassifier.DiagnosticRing.record(
-                    "vision_index",
-                    "sync_search_index",
-                    ErrorClassifier.classify(error, ErrorClassifier.CODE_IO_ERROR),
-                )
-                mapOf(
-                    "ok" to false,
-                    "indexedCount" to 0,
-                    "engine" to "plain",
-                )
+                postResult(result, payload)
             }
-            postResult(result, payload)
+        } catch (_: java.util.concurrent.RejectedExecutionException) {
+            result.success(mapOf("ok" to false, "indexedCount" to 0, "engine" to "plain"))
         }
     }
 
@@ -692,35 +765,39 @@ class OfflineVisionIndexController(
             return
         }
 
-        indexDbExecutor.execute {
-            val payload = try {
-                val res = withStorageReadAccess {
-                    searchIndexDb.querySearchIndex(query, limit, facets)
+        try {
+            indexDbExecutor.execute {
+                val payload = try {
+                    val res = withStorageReadAccess {
+                        searchIndexDb.querySearchIndex(query, limit, facets)
+                    }
+                    mapOf(
+                        "matches" to res.matches.map {
+                            mapOf(
+                                "photoId" to it.photoId,
+                                "albumId" to it.albumId,
+                                "matchedField" to it.matchedField,
+                                "ocrMatchedTermIndexes" to it.ocrMatchedTermIndexes,
+                                "indexedSha256" to it.indexedSha256,
+                            )
+                        },
+                        "engine" to res.engine.wireName,
+                    )
+                } catch (error: Throwable) {
+                    ErrorClassifier.DiagnosticRing.record(
+                        "vision_index",
+                        "query_search_index",
+                        ErrorClassifier.classify(error, ErrorClassifier.CODE_IO_ERROR),
+                    )
+                    mapOf(
+                        "matches" to emptyList<Any>(),
+                        "engine" to "plain",
+                    )
                 }
-                mapOf(
-                    "matches" to res.matches.map {
-                        mapOf(
-                            "photoId" to it.photoId,
-                            "albumId" to it.albumId,
-                            "matchedField" to it.matchedField,
-                            "ocrMatchedTermIndexes" to it.ocrMatchedTermIndexes,
-                            "indexedSha256" to it.indexedSha256,
-                        )
-                    },
-                    "engine" to res.engine.wireName,
-                )
-            } catch (error: Throwable) {
-                ErrorClassifier.DiagnosticRing.record(
-                    "vision_index",
-                    "query_search_index",
-                    ErrorClassifier.classify(error, ErrorClassifier.CODE_IO_ERROR),
-                )
-                mapOf(
-                    "matches" to emptyList<Any>(),
-                    "engine" to "plain",
-                )
+                postResult(result, payload)
             }
-            postResult(result, payload)
+        } catch (_: java.util.concurrent.RejectedExecutionException) {
+            result.success(mapOf("matches" to emptyList<Any>(), "engine" to "plain"))
         }
     }
 

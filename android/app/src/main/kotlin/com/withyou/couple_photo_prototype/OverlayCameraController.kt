@@ -140,6 +140,7 @@ class OverlayCameraController(
     private var activeHandlesCropAndRotation: Boolean = true
 
     private val captureInFlight = AtomicBoolean(false)
+    private val cameraSessionGeneration = java.util.concurrent.atomic.AtomicLong(0L)
     @Volatile
     private var disposed = false
 
@@ -152,6 +153,10 @@ class OverlayCameraController(
     }
 
     fun onMethodCall(call: MethodCall, result: MethodChannel.Result) {
+        if (disposed) {
+            result.error("disposed", "OverlayCameraController is disposed.", null)
+            return
+        }
         when (call.method) {
             "checkPermission" -> result.success(permissionPayload())
             "requestPermission" -> handleRequestPermission(result)
@@ -432,6 +437,7 @@ class OverlayCameraController(
 
     /** 切后台或锁屏瞬间立刻解绑 CameraX 释放硬件，杜绝后台发热耗电。 */
     fun onHostPaused() {
+        cameraSessionGeneration.incrementAndGet()
         disableOrientationListener()
         try {
             cameraProvider?.unbindAll()
@@ -512,6 +518,7 @@ class OverlayCameraController(
             result.error("camera_unavailable", "Texture registry unavailable", null)
             return
         }
+        val openGen = cameraSessionGeneration.incrementAndGet()
         val mainExecutor = ContextCompat.getMainExecutor(activity)
         val providerFuture = try {
             ProcessCameraProvider.getInstance(activity)
@@ -523,7 +530,12 @@ class OverlayCameraController(
 
         providerFuture.addListener(
             {
-                if (disposed || activity.isFinishing || activity.isDestroyed) {
+                if (disposed ||
+                    openGen != cameraSessionGeneration.get() ||
+                    activity.isFinishing ||
+                    activity.isDestroyed
+                ) {
+                    result.error("cancelled", "Camera open superseded or host paused", null)
                     return@addListener
                 }
                 try {

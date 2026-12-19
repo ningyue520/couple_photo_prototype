@@ -70,12 +70,43 @@ class MainActivity : FlutterFragmentActivity() {
         }
     }
 
-    private val mediaImport by lazy { MediaImportController(this, storageGate) }
-    private val localGallery by lazy { LocalMediaGalleryController(this) }
-    private val ritualsWidget by lazy { RitualsWidgetController(this, storageGate) }
-    private val overlayCamera by lazy { OverlayCameraController(this, storageGate) }
-    private val offlineVision by lazy { OfflineVisionIndexController(this, storageGate) }
+    @Volatile
+    private var mediaImportInitialized = false
+    private val mediaImport by lazy {
+        mediaImportInitialized = true
+        MediaImportController(this, storageGate)
+    }
+    @Volatile
+    private var localGalleryInitialized = false
+    private val localGallery by lazy {
+        localGalleryInitialized = true
+        LocalMediaGalleryController(this)
+    }
+    @Volatile
+    private var ritualsWidgetInitialized = false
+    private val ritualsWidget by lazy {
+        ritualsWidgetInitialized = true
+        RitualsWidgetController(this, storageGate)
+    }
+    @Volatile
+    private var overlayCameraInitialized = false
+    private var overlayCameraTextureRegistry: TextureRegistry? = null
+    private val overlayCamera by lazy {
+        overlayCameraInitialized = true
+        OverlayCameraController(this, storageGate).also { controller ->
+            overlayCameraTextureRegistry?.let { controller.attachTextureRegistry(it) }
+        }
+    }
+    @Volatile
+    private var offlineVisionInitialized = false
+    private val offlineVision by lazy {
+        offlineVisionInitialized = true
+        OfflineVisionIndexController(this, storageGate)
+    }
+    @Volatile
+    private var audioImportInitialized = false
     private val audioImport by lazy {
+        audioImportInitialized = true
         AudioImportController(this) { block -> storageGate.withSharedAccess(block) }
     }
     @Volatile
@@ -84,7 +115,10 @@ class MainActivity : FlutterFragmentActivity() {
         postcardExportInitialized = true
         PostcardExportController(this)
     }
+    @Volatile
+    private var backupArchiveInitialized = false
     private val backupArchive by lazy {
+        backupArchiveInitialized = true
         BackupArchiveController(
             activity = this,
             migration = LanDeviceMigration(applicationContext),
@@ -94,35 +128,65 @@ class MainActivity : FlutterFragmentActivity() {
             onClearThumbCache = {
                 MediaFingerprintAndThumbEngine.clearThumbCache(this)
                 try { ThumbPyramidCache.clearAllInDir(cacheDir) } catch (_: Throwable) {}
-                ritualsWidget.onBackupRestored()
-                offlineVision.clearSearchIndex()
-                voiceNote.onVaultLocked()
+                if (ritualsWidgetInitialized) ritualsWidget.onBackupRestored()
+                if (offlineVisionInitialized) offlineVision.clearSearchIndex()
+                if (voiceNoteInitialized) voiceNote.onVaultLocked()
                 VaultCryptoEngine.purgeVaultVoiceTemp(cacheDir)
             },
             onVaultReplaced = {
                 runOnUiThread {
-                    voiceNote.onVaultLocked()
-                    vaultController.onVaultReplacedByBackupRestore()
+                    if (voiceNoteInitialized) voiceNote.onVaultLocked()
+                    if (vaultControllerInitialized) vaultController.onVaultReplacedByBackupRestore()
                 }
             },
             onInvalidateStateWal = {
                 // P1-N2-07: 运行在排他事务锁内、删 txFile 之前，同步清净 WAL、增量 delta 与 V11 同步态（保持幂等、零 UI 线程操作）
                 try { LibraryStateDb.clearAllForContext(applicationContext) } catch (_: Throwable) {}
                 try { File(filesDir, "memories_state.delta.ndjson").delete() } catch (_: Throwable) {}
+                try {
+                    filesDir.listFiles()?.forEach { candidate ->
+                        if (candidate.isFile &&
+                            candidate.name.startsWith(".wal_stale_") &&
+                            candidate.name.endsWith(".flag")
+                        ) {
+                            candidate.delete()
+                        }
+                    }
+                } catch (_: Throwable) {}
                 try { clearV11SyncArtifactsForRestore(applicationContext, filesDir, cacheDir) } catch (_: Throwable) {}
             },
         )
     }
-    private val vaultController by lazy { VaultSecurityController(this, storageGate) }
-    private val voiceNote by lazy { VoiceNoteController(this, storageGate, vaultController) }
+    @Volatile
+    private var vaultControllerInitialized = false
+    private val vaultController by lazy {
+        vaultControllerInitialized = true
+        VaultSecurityController(this, storageGate)
+    }
+    @Volatile
+    private var voiceNoteInitialized = false
+    private val voiceNote by lazy {
+        voiceNoteInitialized = true
+        VoiceNoteController(this, storageGate, vaultController)
+    }
     @Volatile
     private var waxEnvelopeInitialized = false
     private val waxEnvelope by lazy {
         waxEnvelopeInitialized = true
         WaxEnvelopeController(this, storageGate, vaultController)
     }
-    private val libraryStateDb by lazy { LibraryStateDb(applicationContext) }
-    private val hapticEngine by lazy { HapticCompositionEngine(this) }
+    @Volatile
+    private var libraryStateDbInitialized = false
+    private val libraryStateDb by lazy {
+        libraryStateDbInitialized = true
+        LibraryStateDb(applicationContext)
+    }
+    @Volatile
+    private var hapticEngineInitialized = false
+    private val hapticEngine by lazy {
+        hapticEngineInitialized = true
+        HapticCompositionEngine(this)
+    }
     private val activityInstanceId = "act_${UUID.randomUUID().toString().replace("-", "")}"
     @Volatile
     private var activityDestroyed = false
@@ -263,14 +327,69 @@ class MainActivity : FlutterFragmentActivity() {
                 )
             }
         }
-        mediaImport.restore(savedInstanceState)
-        ritualsWidget.setOnDeepLinkConsumedListener { clearPendingWidgetDeepLink() }
+        if (savedInstanceState != null) {
+            mediaImport.restore(savedInstanceState)
+        }
+        val launchedWithWidgetDeepLink = hasWidgetDeepLinkIntent(intent)
+        if (launchedWithWidgetDeepLink) {
+            ritualsWidget.setOnDeepLinkConsumedListener { clearPendingWidgetDeepLink() }
+        }
         captureLaunchIntent(intent, dispatchLive = false)
-        ritualsWidget.captureDeepLinkFromIntent(intent)
+        if (launchedWithWidgetDeepLink) {
+            ritualsWidget.captureDeepLinkFromIntent(intent)
+        }
         LaunchIntentParser.clearConsumedExtras(intent)
-        waxEnvelope.captureEnvelopeIntent(intent)
-        waxEnvelope.purgeExpiredCaches()
+        if (isPotentialWaxEnvelopeIntent(intent)) {
+            waxEnvelope.captureEnvelopeIntent(intent)
+        }
+        val waxCacheDir = applicationContext.cacheDir
+        storageExecutor.execute {
+            purgeExpiredWaxEnvelopeCachesQuietly(waxCacheDir)
+        }
         applyPreferredHighRefreshRate()
+    }
+
+    private fun hasWidgetDeepLinkIntent(intent: Intent?): Boolean {
+        if (intent == null) return false
+        val extras = intent.extras
+        if (extras != null &&
+            (extras.containsKey("widget_photo_id") ||
+                extras.containsKey("withyou_widget_photo_id") ||
+                extras.containsKey("photoId") ||
+                extras.containsKey("albumId"))
+        ) {
+            return true
+        }
+        val data = intent.data ?: return false
+        return data.scheme.equals("withyou", ignoreCase = true)
+    }
+
+    private fun isPotentialWaxEnvelopeIntent(intent: Intent?): Boolean {
+        if (intent == null) return false
+        val action = intent.action ?: return false
+        if (action != Intent.ACTION_VIEW && action != Intent.ACTION_SEND) return false
+        if (intent.data != null) return true
+        @Suppress("DEPRECATION")
+        return intent.getParcelableExtra<android.net.Uri>(Intent.EXTRA_STREAM) != null
+    }
+
+    private fun purgeExpiredWaxEnvelopeCachesQuietly(appCacheDir: File) {
+        try {
+            val cutoff = System.currentTimeMillis() - 30L * 60L * 1000L
+            for (dirName in listOf("wax_envelope_work", "wax_envelope_export")) {
+                val dir = File(appCacheDir, dirName)
+                if (!dir.isDirectory) continue
+                dir.listFiles()?.forEach { child ->
+                    try {
+                        if (child.lastModified() < cutoff) {
+                            if (child.isDirectory) child.deleteRecursively() else child.delete()
+                        }
+                    } catch (_: Throwable) {
+                    }
+                }
+            }
+        } catch (_: Throwable) {
+        }
     }
 
     private data class RefreshApplyResult(
@@ -1005,7 +1124,10 @@ class MainActivity : FlutterFragmentActivity() {
         MethodChannel(messenger, WaxEnvelopeController.METHOD_CHANNEL).setMethodCallHandler { call, result ->
             waxEnvelope.onMethodCall(call, result)
         }
-        overlayCamera.attachTextureRegistry(flutterEngine.renderer)
+        overlayCameraTextureRegistry = flutterEngine.renderer
+        if (overlayCameraInitialized) {
+            overlayCamera.attachTextureRegistry(flutterEngine.renderer)
+        }
         MethodChannel(messenger, OverlayCameraController.METHOD_CHANNEL).setMethodCallHandler { call, result ->
             overlayCamera.onMethodCall(call, result)
         }
@@ -1118,10 +1240,17 @@ class MainActivity : FlutterFragmentActivity() {
         try { appContext.getSharedPreferences("withyou_couple_space_keys_v1", Context.MODE_PRIVATE).edit().clear().commit() } catch (_: Throwable) {}
         try { appContext.getSharedPreferences("withyou_unbound_tombstones_v1", Context.MODE_PRIVATE).edit().clear().commit() } catch (_: Throwable) {}
         try { appContext.getSharedPreferences("withyou_webdav_secure_prefs", Context.MODE_PRIVATE).edit().clear().commit() } catch (_: Throwable) {}
+        try { appContext.getSharedPreferences("withyou_cloud_session_secure_v1", Context.MODE_PRIVATE).edit().clear().commit() } catch (_: Throwable) {}
+        try { appContext.getSharedPreferences("withyou_device_revocation_markers_v1", Context.MODE_PRIVATE).edit().clear().commit() } catch (_: Throwable) {}
         try {
             val ks = KeyStore.getInstance("AndroidKeyStore")
             ks.load(null)
-            for (alias in listOf("withyou_couple_master_wrap_v1", "withyou_webdav_cred_key_v1")) {
+            for (alias in listOf(
+                "withyou_couple_master_wrap_v1",
+                "withyou_couple_tombstone_wrap_v1",
+                "withyou_cloud_session_wrap_v1",
+                "withyou_webdav_cred_key_v1",
+            )) {
                 try {
                     if (ks.containsAlias(alias)) {
                         ks.deleteEntry(alias)
@@ -1131,7 +1260,12 @@ class MainActivity : FlutterFragmentActivity() {
             }
         } catch (_: Throwable) {
         }
-        val seedBaseNames = listOf(".withyou_space_key_seed.bin", ".withyou_webdav_seed.bin")
+        val seedBaseNames = listOf(
+            ".withyou_space_key_seed.bin",
+            ".withyou_tombstone_seed.bin",
+            ".withyou_cloud_session_seed.bin",
+            ".withyou_webdav_seed.bin",
+        )
         for (seedBase in seedBaseNames) {
             wipeAndDeleteFileInPlace(File(appFilesDir, seedBase))
             wipeAndDeleteFileInPlace(File(appFilesDir, "$seedBase.bak"))
@@ -1245,7 +1379,9 @@ class MainActivity : FlutterFragmentActivity() {
         val file = File(filesDir, fileName)
         val backup = File(filesDir, "$fileName.bak")
         val temporary = File(filesDir, "$fileName.tmp")
+        val staleWalFlag = LibraryStateWalSpec.staleWalFlagFile(filesDir, fileName)
         var movedOldToBackup = false
+        var committedPrimary = false
         return try {
             storageGate.withSharedAccess {
                 val payload = content.toByteArray(Charsets.UTF_8)
@@ -1266,24 +1402,57 @@ class MainActivity : FlutterFragmentActivity() {
                     }
                 }
                 Os.rename(temporary.absolutePath, file.absolutePath)
+                committedPrimary = true
                 if (fileName == "memories_state.json") {
                     try {
                         val deltaFile = File(filesDir, "memories_state.delta.ndjson")
                         if (deltaFile.exists()) deltaFile.delete()
                     } catch (_: Throwable) {}
                 }
-                libraryStateDb.upsertDocument(fileName, content, System.currentTimeMillis())
+                // 主文件原子替换已是权威提交边界：WAL 镜像同步失败不得谎报整次写入失败，
+                // 同时删除旧 WAL 行或落盘持久失效标记，严防重启后旧 WAL 覆盖新主文件。
+                val walUpdatedAt = maxOf(System.currentTimeMillis(), file.lastModified())
+                val walOk = try {
+                    libraryStateDb.upsertDocument(fileName, content, walUpdatedAt).ok
+                } catch (walError: Throwable) {
+                    ErrorClassifier.DiagnosticRing.record(
+                        "storage_wal",
+                        "sync_after_commit",
+                        ErrorClassifier.classify(walError, ErrorClassifier.CODE_IO_ERROR),
+                    )
+                    false
+                }
+                if (walOk) {
+                    try { if (staleWalFlag.exists()) staleWalFlag.delete() } catch (_: Throwable) {}
+                } else {
+                    val deletedOldWal = try {
+                        libraryStateDb.deleteDocument(fileName)
+                    } catch (_: Throwable) {
+                        false
+                    }
+                    if (!deletedOldWal) {
+                        try { staleWalFlag.writeText(walUpdatedAt.toString()) } catch (_: Throwable) {}
+                    } else {
+                        try { if (staleWalFlag.exists()) staleWalFlag.delete() } catch (_: Throwable) {}
+                    }
+                }
                 lastStorageError = null
             }
             null
         } catch (error: Throwable) {
-            if (movedOldToBackup && !file.exists() && backup.isFile) {
+            if (!committedPrimary && movedOldToBackup && !file.exists() && backup.isFile) {
                 try {
                     Os.rename(backup.absolutePath, file.absolutePath)
                 } catch (_: Throwable) {
                 }
             }
             temporary.delete()
+            if (committedPrimary) {
+                // 主文件已提交，保底标记 WAL 过期并返回成功，绝不谎报写入失败。
+                try { staleWalFlag.writeText(System.currentTimeMillis().toString()) } catch (_: Throwable) {}
+                lastStorageError = null
+                return null
+            }
             val code = ErrorClassifier.classify(error, ErrorClassifier.CODE_IO_ERROR)
             lastStorageError = code
             ErrorClassifier.DiagnosticRing.record("storage", "write", code)
@@ -1381,30 +1550,25 @@ class MainActivity : FlutterFragmentActivity() {
         file: File,
         backup: File,
     ): LibraryStateWalSpec.DiskStateReadOutcome {
-        val walDoc = libraryStateDb.readDocument(fileName)
-        val fileExists = file.isFile
-        if (walDoc != null && fileExists) {
-            val fileLastMod = file.lastModified()
-            if (fileLastMod > 0L &&
-                fileLastMod < walDoc.updatedAtMs &&
-                file.length() == walDoc.byteLength.toLong()
-            ) {
-                libraryStateDb.recordWalHit()
-                return LibraryStateWalSpec.DiskStateReadOutcome(
-                    content = walDoc.content,
-                    exists = true,
-                    hasError = false,
-                    errorCode = null,
-                    recoveredFromBackup = false,
-                )
-            }
+        val staleWalFlag = LibraryStateWalSpec.staleWalFlagFile(filesDir, fileName)
+        val walStaleFlagged = staleWalFlag.isFile
+        val walDoc = if (walStaleFlagged) null else libraryStateDb.readDocument(fileName)
+        if (LibraryStateWalSpec.canUseWalFastPath(walDoc, file, walStaleFlagged = walStaleFlagged)) {
+            libraryStateDb.recordWalHit()
+            return LibraryStateWalSpec.DiskStateReadOutcome(
+                content = walDoc!!.content,
+                exists = true,
+                hasError = false,
+                errorCode = null,
+                recoveredFromBackup = false,
+            )
         }
 
+        // readStateWithBackup 内部已对有效主文件或备份执行过一次 isValidJsonObject 校验，此处不再重复解析 JSON。
         val diskOutcome = readStateWithBackup(file, backup)
         val diskValid = !diskOutcome.hasError &&
             diskOutcome.errorCode == null &&
-            diskOutcome.content != null &&
-            isValidJsonObject(diskOutcome.content)
+            diskOutcome.content != null
         val decision = LibraryStateWalSpec.selectPreferredContent(
             walContent = walDoc?.content,
             walSha256 = walDoc?.sha256,
@@ -1413,6 +1577,7 @@ class MainActivity : FlutterFragmentActivity() {
             jsonValid = diskValid,
             jsonLastModifiedMs = if (file.isFile) file.lastModified() else 0L,
             jsonFileExists = file.exists() || backup.exists(),
+            walStaleFlagged = walStaleFlagged,
         )
 
         return when (decision.source) {
@@ -1435,7 +1600,14 @@ class MainActivity : FlutterFragmentActivity() {
                     } else {
                         System.currentTimeMillis()
                     }
-                    libraryStateDb.upsertDocument(fileName, healthyContent, stamp)
+                    val backfilled = try {
+                        libraryStateDb.upsertDocument(fileName, healthyContent, stamp).ok
+                    } catch (_: Throwable) {
+                        false
+                    }
+                    if (backfilled && staleWalFlag.exists()) {
+                        try { staleWalFlag.delete() } catch (_: Throwable) {}
+                    }
                 }
                 diskOutcome
             }
@@ -1555,41 +1727,48 @@ class MainActivity : FlutterFragmentActivity() {
         super.onNewIntent(intent)
         setIntent(intent)
         val dispatchedLive = captureLaunchIntent(intent, dispatchLive = true)
-        if (!dispatchedLive) {
+        if (!dispatchedLive && (ritualsWidgetInitialized || hasWidgetDeepLinkIntent(intent))) {
+            ritualsWidget.setOnDeepLinkConsumedListener { clearPendingWidgetDeepLink() }
             ritualsWidget.captureDeepLinkFromIntent(intent)
         }
         LaunchIntentParser.clearConsumedExtras(intent)
-        waxEnvelope.captureEnvelopeIntent(intent)
+        if (waxEnvelopeInitialized || isPotentialWaxEnvelopeIntent(intent)) {
+            waxEnvelope.captureEnvelopeIntent(intent)
+        }
     }
 
     override fun onRequestPermissionsResult(
         requestCode: Int, permissions: Array<out String>, grantResults: IntArray
     ) {
         super.onRequestPermissionsResult(requestCode, permissions, grantResults)
-        if (localGallery.onRequestPermissionsResult(requestCode, permissions, grantResults)) return
-        if (ritualsWidget.onRequestPermissionsResult(requestCode, permissions, grantResults)) return
-        if (overlayCamera.onRequestPermissionsResult(requestCode, permissions, grantResults)) return
+        if (localGalleryInitialized && localGallery.onRequestPermissionsResult(requestCode, permissions, grantResults)) return
+        if (ritualsWidgetInitialized && ritualsWidget.onRequestPermissionsResult(requestCode, permissions, grantResults)) return
+        if (overlayCameraInitialized && overlayCamera.onRequestPermissionsResult(requestCode, permissions, grantResults)) return
         if (qrScannerInitialized && qrScanner.onRequestPermissionsResult(requestCode, permissions, grantResults)) return
-        if (voiceNote.onRequestPermissionsResult(requestCode, permissions, grantResults)) return
+        if (voiceNoteInitialized && voiceNote.onRequestPermissionsResult(requestCode, permissions, grantResults)) return
         if (postcardExportInitialized) {
             postcardExport.onRequestPermissionsResult(requestCode, grantResults)
         }
     }
 
     override fun onSaveInstanceState(outState: Bundle) {
-        mediaImport.save(outState)
+        if (mediaImportInitialized) {
+            mediaImport.save(outState)
+        }
         super.onSaveInstanceState(outState)
     }
 
     @Deprecated("Deprecated in Java")
     override fun onActivityResult(requestCode: Int, resultCode: Int, data: Intent?) {
         super.onActivityResult(requestCode, resultCode, data)
-        if (!mediaImport.onActivityResult(requestCode, resultCode, data) &&
-            !backupArchive.onActivityResult(requestCode, resultCode, data) &&
+        if (!(mediaImportInitialized && mediaImport.onActivityResult(requestCode, resultCode, data)) &&
+            !(backupArchiveInitialized && backupArchive.onActivityResult(requestCode, resultCode, data)) &&
             !(waxEnvelopeInitialized && waxEnvelope.onActivityResult(requestCode, resultCode, data)) &&
             !(qrScannerInitialized && qrScanner.onActivityResult(requestCode, resultCode, data))
         ) {
-            audioImport.onActivityResult(requestCode, resultCode, data)
+            if (audioImportInitialized) {
+                audioImport.onActivityResult(requestCode, resultCode, data)
+            }
         }
     }
 
@@ -1910,25 +2089,25 @@ class MainActivity : FlutterFragmentActivity() {
         applyPreferredHighRefreshRate()
         registerTilt()
         updatePlayback()
-        mediaImport.onHostResumed()
-        audioImport.onHostResumed()
-        backupArchive.onHostResumed()
+        if (mediaImportInitialized) mediaImport.onHostResumed()
+        if (audioImportInitialized) audioImport.onHostResumed()
+        if (backupArchiveInitialized) backupArchive.onHostResumed()
         if (waxEnvelopeInitialized) {
             waxEnvelope.onHostResumed()
         }
         if (postcardExportInitialized) {
             postcardExport.onHostResumed()
         }
-        vaultController.onAppResumed()
-        offlineVision.onHostResumed()
+        if (vaultControllerInitialized) vaultController.onAppResumed()
+        if (offlineVisionInitialized) offlineVision.onHostResumed()
     }
 
     override fun onWindowFocusChanged(hasFocus: Boolean) {
         super.onWindowFocusChanged(hasFocus)
         if (hasFocus && resumed) {
-            mediaImport.onHostWindowFocusGained()
-            audioImport.onHostWindowFocusGained()
-            backupArchive.onHostWindowFocusGained()
+            if (mediaImportInitialized) mediaImport.onHostWindowFocusGained()
+            if (audioImportInitialized) audioImport.onHostWindowFocusGained()
+            if (backupArchiveInitialized) backupArchive.onHostWindowFocusGained()
             if (waxEnvelopeInitialized) {
                 waxEnvelope.onHostWindowFocusGained()
             }
@@ -1936,9 +2115,9 @@ class MainActivity : FlutterFragmentActivity() {
                 postcardExport.onHostWindowFocusGained()
             }
         } else if (!hasFocus) {
-            mediaImport.onHostPaused()
-            audioImport.onHostPaused()
-            backupArchive.onHostPaused()
+            if (mediaImportInitialized) mediaImport.onHostPaused()
+            if (audioImportInitialized) audioImport.onHostPaused()
+            if (backupArchiveInitialized) backupArchive.onHostPaused()
             if (waxEnvelopeInitialized) {
                 waxEnvelope.onHostPaused()
             }
@@ -1953,16 +2132,16 @@ class MainActivity : FlutterFragmentActivity() {
         unregisterTilt()
         interruptPlayback()
         motionPlayer?.pauseActive()
-        voiceNote.onHostPause()
-        vaultController.onAppPaused()
-        overlayCamera.onHostPaused()
+        if (voiceNoteInitialized) voiceNote.onHostPause()
+        if (vaultControllerInitialized) vaultController.onAppPaused()
+        if (overlayCameraInitialized) overlayCamera.onHostPaused()
         if (qrScannerInitialized) {
             qrScanner.onHostPaused()
         }
-        offlineVision.onHostPaused()
-        mediaImport.onHostPaused()
-        audioImport.onHostPaused()
-        backupArchive.onHostPaused()
+        if (offlineVisionInitialized) offlineVision.onHostPaused()
+        if (mediaImportInitialized) mediaImport.onHostPaused()
+        if (audioImportInitialized) audioImport.onHostPaused()
+        if (backupArchiveInitialized) backupArchive.onHostPaused()
         if (waxEnvelopeInitialized) {
             waxEnvelope.onHostPaused()
         }
@@ -1973,8 +2152,8 @@ class MainActivity : FlutterFragmentActivity() {
     }
     override fun onStop() {
         // 仅在真正进入后台（onStop）时锁定并清零暗室内存 DEK，防止弹出 BiometricPrompt/通知栏触发 onPause 误取消认证
-        vaultController.onAppBackgrounded()
-        voiceNote.onVaultLocked()
+        if (vaultControllerInitialized) vaultController.onAppBackgrounded()
+        if (voiceNoteInitialized) voiceNote.onVaultLocked()
         if (waxEnvelopeInitialized) {
             try { waxEnvelope.onAppBackgrounded() } catch (_: Throwable) {}
         }
@@ -2000,21 +2179,22 @@ class MainActivity : FlutterFragmentActivity() {
         clearChargingReceiver()
         activityDestroyed = true
         try { storageGate.releaseAllForOwner(activityInstanceId) } catch (_: Throwable) {}
-        mediaImport.dispose()
-        localGallery.dispose()
-        ritualsWidget.dispose()
-        overlayCamera.dispose()
-        offlineVision.dispose()
-        audioImport.dispose()
+        if (mediaImportInitialized) mediaImport.dispose()
+        if (localGalleryInitialized) localGallery.dispose()
+        if (ritualsWidgetInitialized) ritualsWidget.dispose()
+        if (overlayCameraInitialized) overlayCamera.dispose()
+        overlayCameraTextureRegistry = null
+        if (offlineVisionInitialized) offlineVision.dispose()
+        if (audioImportInitialized) audioImport.dispose()
         if (postcardExportInitialized) {
             postcardExport.dispose()
         }
-        backupArchive.dispose()
+        if (backupArchiveInitialized) backupArchive.dispose()
         if (waxEnvelopeInitialized) {
             waxEnvelope.dispose()
         }
-        voiceNote.dispose()
-        vaultController.dispose()
+        if (voiceNoteInitialized) voiceNote.dispose()
+        if (vaultControllerInitialized) vaultController.dispose()
         motionPlayer?.disposeAll()
         motionPlayer = null
         launchIntentEvents = null
@@ -2027,9 +2207,11 @@ class MainActivity : FlutterFragmentActivity() {
             try { qrScanner.dispose() } catch (_: Throwable) {}
         }
         qrScannerTextureRegistry = null
-        val stateDbToClose = libraryStateDb
-        storageExecutor.execute {
-            try { stateDbToClose.close() } catch (_: Throwable) {}
+        if (libraryStateDbInitialized) {
+            val stateDbToClose = libraryStateDb
+            storageExecutor.execute {
+                try { stateDbToClose.close() } catch (_: Throwable) {}
+            }
         }
         unregisterTilt()
         releasePlayer()

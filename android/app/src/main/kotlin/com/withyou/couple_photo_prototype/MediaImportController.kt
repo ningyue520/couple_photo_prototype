@@ -381,64 +381,102 @@ class MediaImportController(
         }
         val effectiveMaxCount = maxCount.coerceIn(1, MAX_IMPORT_PHOTOS)
         val id = UUID.randomUUID().toString()
-        cameraCacheDir.mkdirs()
         val captureTempFile = File(cameraCacheDir, "$id.capture.part.jpg")
         val journal = JSONObject().put("operationId", id).put("state", "awaiting")
             .put("capture", capture).put("spaceSaver", !capture && spaceSaver)
             .put("maxCount", effectiveMaxCount)
             .put("createdAtMs", System.currentTimeMillis())
             .put("items", JSONArray())
-        try {
-            storageGate.withSharedAccess {
-                synchronized(journalLock) {
-                    writeJournal(id, journal)
-                }
-            }
-            activeId = id
-            instanceOperationIds.add(id)
-            synchronized(stateLock) { callbacks[id] = Triple(result, detailed, capture) }
-            val intent = if (capture) {
-                val uri = FileProvider.getUriForFile(activity, "${activity.packageName}.fileprovider", captureTempFile)
-                Intent(MediaStore.ACTION_IMAGE_CAPTURE).apply {
-                    putExtra(MediaStore.EXTRA_OUTPUT, uri)
-                    addFlags(Intent.FLAG_GRANT_WRITE_URI_PERMISSION or Intent.FLAG_GRANT_READ_URI_PERMISSION)
-                }
-            } else if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
-                val pickLimit = minOf(effectiveMaxCount, MediaStore.getPickImagesMaxLimit().coerceAtLeast(1))
-                Intent(MediaStore.ACTION_PICK_IMAGES).apply {
-                    type = "image/*"
-                    // Android 13-15 Photo Picker 规定 EXTRA_PICK_IMAGES_MAX 仅在多选 (>1) 时传入，传 1 会直接取消
-                    if (pickLimit > 1) {
-                        putExtra(MediaStore.EXTRA_PICK_IMAGES_MAX, pickLimit)
-                    }
-                }
-            } else documentIntent()
-            @Suppress("DEPRECATION")
-            try {
-                activity.startActivityForResult(intent, if (capture) CAPTURE_REQUEST else PICK_REQUEST)
-            } catch (error: Exception) {
-                if (capture || Build.VERSION.SDK_INT < Build.VERSION_CODES.TIRAMISU) throw error
-                @Suppress("DEPRECATION")
-                activity.startActivityForResult(documentIntent(), PICK_REQUEST)
-            }
-        } catch (error: Exception) {
+        val launchCompleted = java.util.concurrent.atomic.AtomicBoolean(false)
+        fun failLaunch(error: Exception) {
             val code = ErrorClassifier.classify(error, ErrorClassifier.CODE_IO_ERROR)
             ErrorClassifier.DiagnosticRing.record(
                 "media_import",
                 if (capture) "launch_capture" else "launch_pick",
                 code,
             )
-            captureTempFile.delete()
-            journalFile(id).delete()
-            activeId = null
-            instanceOperationIds.remove(id)
-            synchronized(stateLock) { callbacks.remove(id) }
-            if (detailed) {
-                val reported = if (code == ErrorClassifier.CODE_RESTORE_IN_PROGRESS) code else "unavailable"
-                result.success(envelope(null, "failure", listOf(itemError(0, reported))))
-            } else {
-                result.error(if (capture) "camera_unavailable" else "picker_unavailable", "Media unavailable", null)
+            try {
+                queryWorker.execute {
+                    try { captureTempFile.delete() } catch (_: Exception) {}
+                    try {
+                        synchronized(journalLock) { journalFile(id).delete() }
+                    } catch (_: Exception) {}
+                }
+            } catch (_: Exception) {
+                try { captureTempFile.delete() } catch (_: Exception) {}
+                try { journalFile(id).delete() } catch (_: Exception) {}
             }
+            main.post {
+                if (activeId == id) activeId = null
+                instanceOperationIds.remove(id)
+                synchronized(stateLock) { callbacks.remove(id) }
+                if (!launchCompleted.compareAndSet(false, true)) return@post
+                if (detailed) {
+                    val reported = if (code == ErrorClassifier.CODE_RESTORE_IN_PROGRESS) code else "unavailable"
+                    result.success(envelope(null, "failure", listOf(itemError(0, reported))))
+                } else {
+                    result.error(if (capture) "camera_unavailable" else "picker_unavailable", "Media unavailable", null)
+                }
+            }
+        }
+
+        activeId = id
+        instanceOperationIds.add(id)
+        synchronized(stateLock) { callbacks[id] = Triple(result, detailed, capture) }
+        try {
+            // 将 journal 初始写盘移至单线程导入工作队列，保序完成后再回主线程拉起选择器/相机。
+            worker.execute {
+                try {
+                    cameraCacheDir.mkdirs()
+                    storageGate.withSharedAccess {
+                        synchronized(journalLock) {
+                            writeJournal(id, journal)
+                        }
+                    }
+                } catch (error: Exception) {
+                    failLaunch(error)
+                    return@execute
+                }
+                main.post {
+                    if (activeId != id || activity.isFinishing || activity.isDestroyed) {
+                        if (activeId == id) activeId = null
+                        finish(id, "cancelled", emptyList())
+                        return@post
+                    }
+                    try {
+                        val intent = if (capture) {
+                            val uri = FileProvider.getUriForFile(activity, "${activity.packageName}.fileprovider", captureTempFile)
+                            Intent(MediaStore.ACTION_IMAGE_CAPTURE).apply {
+                                putExtra(MediaStore.EXTRA_OUTPUT, uri)
+                                addFlags(Intent.FLAG_GRANT_WRITE_URI_PERMISSION or Intent.FLAG_GRANT_READ_URI_PERMISSION)
+                            }
+                        } else if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                            val pickLimit = minOf(effectiveMaxCount, MediaStore.getPickImagesMaxLimit().coerceAtLeast(1))
+                            Intent(MediaStore.ACTION_PICK_IMAGES).apply {
+                                type = "image/*"
+                                // Android 13-15 Photo Picker 规定 EXTRA_PICK_IMAGES_MAX 仅在多选 (>1) 时传入，传 1 会直接取消
+                                if (pickLimit > 1) {
+                                    putExtra(MediaStore.EXTRA_PICK_IMAGES_MAX, pickLimit)
+                                }
+                            }
+                        } else documentIntent()
+                        @Suppress("DEPRECATION")
+                        try {
+                            activity.startActivityForResult(intent, if (capture) CAPTURE_REQUEST else PICK_REQUEST)
+                        } catch (error: Exception) {
+                            if (capture || Build.VERSION.SDK_INT < Build.VERSION_CODES.TIRAMISU) throw error
+                            @Suppress("DEPRECATION")
+                            activity.startActivityForResult(documentIntent(), PICK_REQUEST)
+                        }
+                    } catch (error: Exception) {
+                        failLaunch(error)
+                    }
+                }
+            }
+        } catch (error: java.util.concurrent.RejectedExecutionException) {
+            failLaunch(error)
+        } catch (error: Exception) {
+            failLaunch(error)
         }
     }
 
@@ -1458,32 +1496,61 @@ class MediaImportController(
 
     private fun finish(id: String, status: String, items: List<Map<String, Any>>) {
         val value = envelope(id, status, items)
-        // 统一全局锁序：先拿 storageGate.withSharedAccess，再拿 synchronized(journalLock)
-        try {
-            storageGate.withSharedAccess {
-                synchronized(journalLock) {
-                    if (status == "success" || status == "partial") {
-                        writeJournal(id, JSONObject(value).put("state", "ready"))
-                    } else {
-                        journalFile(id).delete()
+        fun persistFinishJournal() {
+            // 统一全局锁序：先拿 storageGate.withSharedAccess，再拿 synchronized(journalLock)
+            try {
+                storageGate.withSharedAccess {
+                    synchronized(journalLock) {
+                        if (status == "success" || status == "partial") {
+                            writeJournal(id, JSONObject(value).put("state", "ready"))
+                        } else {
+                            journalFile(id).delete()
+                        }
                     }
                 }
-            }
-        } catch (error: Exception) {
-            val code = ErrorClassifier.classify(error, ErrorClassifier.CODE_IO_ERROR)
-            ErrorClassifier.DiagnosticRing.record("media_import", "finish_journal", code)
-        }
-        main.post {
-            instanceOperationIds.remove(id)
-            val callback = synchronized(stateLock) { callbacks.remove(id) } ?: return@post
-            if (callback.second) callback.first.success(value)
-            else {
-                val records = items.mapNotNull { it["record"] }
-                if (status == "failure") callback.first.error("import_failed", "Media import failed", null)
-                else if (callback.third) callback.first.success(records.firstOrNull())
-                else callback.first.success(records)
+            } catch (error: Exception) {
+                val code = ErrorClassifier.classify(error, ErrorClassifier.CODE_IO_ERROR)
+                ErrorClassifier.DiagnosticRing.record("media_import", "finish_journal", code)
             }
         }
+        fun deliverResultOnMain() {
+            main.post {
+                instanceOperationIds.remove(id)
+                val callback = synchronized(stateLock) { callbacks.remove(id) } ?: return@post
+                if (callback.second) callback.first.success(value)
+                else {
+                    val records = items.mapNotNull { it["record"] }
+                    if (status == "failure") callback.first.error("import_failed", "Media import failed", null)
+                    else if (callback.third) callback.first.success(records.firstOrNull())
+                    else callback.first.success(records)
+                }
+            }
+        }
+        if (Looper.myLooper() == Looper.getMainLooper()) {
+            try {
+                worker.execute {
+                    persistFinishJournal()
+                    deliverResultOnMain()
+                }
+            } catch (_: java.util.concurrent.RejectedExecutionException) {
+                try {
+                    queryWorker.execute {
+                        persistFinishJournal()
+                        deliverResultOnMain()
+                    }
+                } catch (error: Exception) {
+                    ErrorClassifier.DiagnosticRing.record(
+                        "media_import",
+                        "finish_journal",
+                        ErrorClassifier.classify(error, ErrorClassifier.CODE_BUSY),
+                    )
+                    deliverResultOnMain()
+                }
+            }
+            return
+        }
+        persistFinishJournal()
+        deliverResultOnMain()
     }
 
     private fun itemError(index: Int, code: String): Map<String, Any> = mapOf("index" to index, "errorCode" to code)
@@ -1949,7 +2016,9 @@ class MediaImportController(
 
         val thumbCacheBytes = MediaFingerprintAndThumbEngine.currentThumbCacheBytes(activity)
         val thumbPyramidBytes = MediaFingerprintAndThumbEngine.currentThumbPyramidBytes(activity)
-        val syncBlobsBytes = computeDirectoryBytes(File(filesDir, "sync_blobs"))
+        val syncBlobsDir = File(filesDir, "sync_blobs")
+        val categorySharedMediaBytes = StorageCategoryScanner.measure(listOf(syncBlobsDir))
+        val syncBlobsBytes = categorySharedMediaBytes ?: computeDirectoryBytes(syncBlobsDir)
         val vaultBytes = computeVaultStorageBytes()
 
         return mapOf(
@@ -1973,7 +2042,7 @@ class MediaImportController(
                 File(activity.cacheDir, "thumb_cache"),
                 File(activity.cacheDir, "thumb_pyramid_v11"),
             )),
-            "categorySharedMediaBytes" to StorageCategoryScanner.measure(listOf(File(filesDir, "sync_blobs"))),
+            "categorySharedMediaBytes" to categorySharedMediaBytes,
             "categorySyncStagingBytes" to StorageCategoryScanner.measure(listOf(File(activity.cacheDir, "sync_staging"))),
         )
     }

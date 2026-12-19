@@ -298,25 +298,25 @@ class VoiceNoteController(
         return true
     }
 
-    /** 供 `MainActivity.onPause()` 调用：安全停止录音与播放，释放麦克风/解码器/音频焦点并抹除暗室临时语音。 */
+    /** 供 `MainActivity.onPause()` 调用：安全停止录音与播放，释放麦克风/解码器/音频焦点并异步抹除暗室临时语音。 */
     fun onHostPause() {
         runOnMainThread {
             if (isRecording || isStartingRecording) {
                 cancelRecordingInternal(emitCancelled = true, reason = "host_paused")
             }
             stopPlaybackInternal(emitCompleted = true, reason = "host_paused")
-            purgeVaultVoiceTempBestEffort()
+            scheduleVaultVoiceTempPurgeAsync()
         }
     }
 
-    /** 供暗室锁定 / 退后台 / 整库恢复调用：立即阻断并停播暗室语音，彻底抹除 `cacheDir/vault_voice_tmp/`。 */
+    /** 供暗室锁定 / 退后台 / 整库恢复调用：立即阻断并停播暗室语音，异步抹除 `cacheDir/vault_voice_tmp/`。 */
     fun onVaultLocked() {
         playbackGeneration.incrementAndGet()
         runOnMainThread {
             if (playbackIsVault || playbackVaultTempFile != null) {
                 stopPlaybackInternal(emitCompleted = true, reason = "vault_locked")
             }
-            purgeVaultVoiceTempBestEffort()
+            scheduleVaultVoiceTempPurgeAsync()
         }
     }
 
@@ -920,81 +920,82 @@ class VoiceNoteController(
         }
         val logicalName = if (isVault) (trimmedName.ifEmpty { effectiveVaultId!! }) else trimmedName
 
-        ioExecutor.execute {
-            var tempVaultFile: File? = null
-            val sourceFile: File? = try {
-                if (isVault) {
-                    val decrypted = vaultController.decryptVoiceToTempForPlayback(
-                        vaultId = effectiveVaultId!!,
-                        cacheDir = appContext.cacheDir,
-                    )
-                    tempVaultFile = decrypted
-                    if (!VoiceNoteSupport.isValidM4aFile(decrypted)) {
-                        secureDeleteFile(decrypted)
-                        tempVaultFile = null
-                        null
+        try {
+            ioExecutor.execute {
+                var tempVaultFile: File? = null
+                val sourceFile: File? = try {
+                    if (isVault) {
+                        val decrypted = vaultController.decryptVoiceToTempForPlayback(
+                            vaultId = effectiveVaultId!!,
+                            cacheDir = appContext.cacheDir,
+                        )
+                        tempVaultFile = decrypted
+                        if (!VoiceNoteSupport.isValidM4aFile(decrypted)) {
+                            secureDeleteFile(decrypted)
+                            tempVaultFile = null
+                            null
+                        } else {
+                            decrypted
+                        }
                     } else {
-                        decrypted
+                        resolvePublicVoiceFile(trimmedName)?.takeIf { VoiceNoteSupport.isValidM4aFile(it) }
                     }
-                } else {
-                    resolvePublicVoiceFile(trimmedName)?.takeIf { VoiceNoteSupport.isValidM4aFile(it) }
-                }
-            } catch (error: Throwable) {
-                tempVaultFile?.let(::secureDeleteFile)
-                tempVaultFile = null
-                ErrorClassifier.DiagnosticRing.record(
-                    "voice_note",
-                    if (isVault) "play_vault" else "play",
-                    ErrorClassifier.classify(error, ErrorClassifier.CODE_DECODE_FAILED),
-                )
-                null
-            }
-
-            if (sourceFile == null || disposed || playbackGeneration.get() != gen) {
-                tempVaultFile?.let(::secureDeleteFile)
-                runOnMainThread { result.success(false) }
-                return@execute
-            }
-
-            var preparedPlayer: MediaPlayer? = null
-            var durationMs = 0
-            try {
-                val mp = MediaPlayer()
-                preparedPlayer = mp
-                mp.setAudioAttributes(
-                    AudioAttributes.Builder()
-                        .setUsage(AudioAttributes.USAGE_MEDIA)
-                        .setContentType(AudioAttributes.CONTENT_TYPE_SPEECH)
-                        .build(),
-                )
-                mp.setDataSource(sourceFile.absolutePath)
-                mp.prepare()
-                durationMs = safeDuration(mp)
-            } catch (error: Throwable) {
-                try { preparedPlayer?.reset() } catch (_: Exception) {}
-                try { preparedPlayer?.release() } catch (_: Exception) {}
-                tempVaultFile?.let(::secureDeleteFile)
-                ErrorClassifier.DiagnosticRing.record(
-                    "voice_note",
-                    "play_prepare",
-                    ErrorClassifier.classify(error, ErrorClassifier.CODE_DECODE_FAILED),
-                )
-                runOnMainThread { result.success(false) }
-                return@execute
-            }
-
-            val readyPlayer = preparedPlayer
-            val readyTempFile = tempVaultFile
-            runOnMainThread {
-                if (disposed || playbackGeneration.get() != gen || isRecording || isStartingRecording || isFinalizingRecording) {
-                    try { readyPlayer.reset() } catch (_: Exception) {}
-                    try { readyPlayer.release() } catch (_: Exception) {}
-                    readyTempFile?.let(::secureDeleteFile)
-                    result.success(false)
-                    return@runOnMainThread
+                } catch (error: Throwable) {
+                    tempVaultFile?.let(::secureDeleteFile)
+                    tempVaultFile = null
+                    ErrorClassifier.DiagnosticRing.record(
+                        "voice_note",
+                        if (isVault) "play_vault" else "play",
+                        ErrorClassifier.classify(error, ErrorClassifier.CODE_DECODE_FAILED),
+                    )
+                    null
                 }
 
-                if (!requestPlaybackAudioFocus()) {
+                if (sourceFile == null || disposed || playbackGeneration.get() != gen) {
+                    tempVaultFile?.let(::secureDeleteFile)
+                    runOnMainThread { result.success(false) }
+                    return@execute
+                }
+
+                var preparedPlayer: MediaPlayer? = null
+                var durationMs = 0
+                try {
+                    val mp = MediaPlayer()
+                    preparedPlayer = mp
+                    mp.setAudioAttributes(
+                        AudioAttributes.Builder()
+                            .setUsage(AudioAttributes.USAGE_MEDIA)
+                            .setContentType(AudioAttributes.CONTENT_TYPE_SPEECH)
+                            .build(),
+                    )
+                    mp.setDataSource(sourceFile.absolutePath)
+                    mp.prepare()
+                    durationMs = safeDuration(mp)
+                } catch (error: Throwable) {
+                    try { preparedPlayer?.reset() } catch (_: Exception) {}
+                    try { preparedPlayer?.release() } catch (_: Exception) {}
+                    tempVaultFile?.let(::secureDeleteFile)
+                    ErrorClassifier.DiagnosticRing.record(
+                        "voice_note",
+                        "play_prepare",
+                        ErrorClassifier.classify(error, ErrorClassifier.CODE_DECODE_FAILED),
+                    )
+                    runOnMainThread { result.success(false) }
+                    return@execute
+                }
+
+                val readyPlayer = preparedPlayer
+                val readyTempFile = tempVaultFile
+                runOnMainThread {
+                    if (disposed || playbackGeneration.get() != gen || isRecording || isStartingRecording || isFinalizingRecording) {
+                        try { readyPlayer.reset() } catch (_: Exception) {}
+                        try { readyPlayer.release() } catch (_: Exception) {}
+                        readyTempFile?.let(::secureDeleteFile)
+                        result.success(false)
+                        return@runOnMainThread
+                    }
+
+                    if (!requestPlaybackAudioFocus()) {
                     try { readyPlayer.reset() } catch (_: Exception) {}
                     try { readyPlayer.release() } catch (_: Exception) {}
                     readyTempFile?.let(::secureDeleteFile)
@@ -1074,6 +1075,9 @@ class VoiceNoteController(
                     result.success(false)
                 }
             }
+        }
+        } catch (_: java.util.concurrent.RejectedExecutionException) {
+            result.success(false)
         }
     }
 

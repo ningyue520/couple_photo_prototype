@@ -132,9 +132,19 @@ class _MotionMomentsPageState extends State<MotionMomentsPage> {
 
   @override
   void dispose() {
+    _itemKeys.clear();
     _scrollController.dispose();
     _hiddenSourcePhotoId.dispose();
     super.dispose();
+  }
+
+  void _pruneStaleItemKeys(List<LibraryPhotoEntry> activeEntries) {
+    if (_itemKeys.isEmpty) return;
+    final activeIds = <String>{
+      for (final entry in activeEntries) entry.photo.id,
+      if (_hiddenSourcePhotoId.value != null) _hiddenSourcePhotoId.value!,
+    };
+    _itemKeys.removeWhere((id, _) => !activeIds.contains(id));
   }
 
   String _compositeKey(LibraryPhotoEntry entry) =>
@@ -555,6 +565,7 @@ class _MotionMomentsPageState extends State<MotionMomentsPage> {
       animation: _mergedListenable,
       builder: (context, _) {
         final allMotion = widget.libraryStore.allMotionPhotoEntries();
+        _pruneStaleItemKeys(allMotion);
         final liveCount = allMotion.where((e) => e.photo.isLivePhoto).length;
         final animatedCount =
             allMotion.where((e) => e.photo.isAnimatedImage).length;

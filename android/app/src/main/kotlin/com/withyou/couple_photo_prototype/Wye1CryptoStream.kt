@@ -139,7 +139,7 @@ internal object Wye1CryptoStream {
             )
         }
         val iterations = headerJson.optInt("iterations", 0)
-        if (iterations !in 10_000..2_000_000) {
+        if (iterations !in 10_000..600_000) {
             throw BackupArchiveEngine.BackupException("corrupt_archive", "Invalid WYE1 KDF iterations")
         }
         val salt = try {
@@ -249,7 +249,7 @@ internal object Wye1CryptoStream {
         if (chunkSize !in 1024..(4 * 1024 * 1024)) {
             throw BackupArchiveEngine.BackupException("invalid_argument", "Invalid WYE1 chunkSize: $chunkSize")
         }
-        if (iterations !in 10_000..2_000_000) {
+        if (iterations !in 10_000..600_000) {
             throw BackupArchiveEngine.BackupException("invalid_argument", "Invalid WYE1 iterations: $iterations")
         }
         if (schemaVersion !in 1..BackupArchivePolicy.SCHEMA_VERSION) {

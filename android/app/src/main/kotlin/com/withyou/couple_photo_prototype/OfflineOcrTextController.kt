@@ -158,15 +158,31 @@ internal class OfflineOcrTextController(
             val decoded = BitmapFactory.decodeFile(file.path, options) ?: return@read null
             decoded to degrees
         } ?: return null
+        var taskFinished = false
         try {
-            if (paused() || maxOf(bitmap.width, bitmap.height) > 1280 || bitmap.allocationByteCount >= 4000000) return null
+            if (paused() || maxOf(bitmap.width, bitmap.height) > 1280 || bitmap.allocationByteCount >= 4000000) {
+                taskFinished = true
+                return null
+            }
             val input = InputImage.fromBitmap(bitmap, rotation)
             return recognizer.run { client ->
-                // Do not recycle the bitmap while an asynchronous native task still owns it.
-                Tasks.await(client.process(input)).text
+                val task = client.process(input)
+                try {
+                    val result = Tasks.await(task, 5_000L, TimeUnit.MILLISECONDS)
+                    taskFinished = true
+                    result.text
+                } catch (_: java.util.concurrent.TimeoutException) {
+                    // 底层异步识别任务可能仍持有 bitmap，待其完成后再安全回收，避免 native UAF 崩溃。
+                    task.addOnCompleteListener {
+                        runCatching { if (!bitmap.isRecycled) bitmap.recycle() }
+                    }
+                    null
+                }
             }
         } finally {
-            bitmap.recycle()
+            if (taskFinished && !bitmap.isRecycled) {
+                bitmap.recycle()
+            }
             lastFinish = System.nanoTime()
         }
     }
