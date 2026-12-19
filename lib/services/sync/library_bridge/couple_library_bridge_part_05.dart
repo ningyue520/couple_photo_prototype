@@ -495,9 +495,11 @@ extension CoupleLibraryBridgePart05 on CoupleLibraryBridge {
   }
 
   void _handleLocalPhotosMoved(LocalLibraryMutationEvent event) {
-    final targetAlbumId =
-        (event.payload['targetAlbumId'] as String?)?.trim() ??
-        event.albumId.trim();
+    // albumId is the source. Never infer the destination from it.
+    final legacyTarget = event.payload['targetAlbumId'];
+    final targetAlbumId = event.secondaryAlbumId.trim().isNotEmpty
+        ? event.secondaryAlbumId.trim()
+        : legacyTarget is String ? legacyTarget.trim() : '';
     if (targetAlbumId.isEmpty ||
         CoupleLibraryBridge._isUnsafeText(targetAlbumId)) {
       return;
@@ -508,13 +510,11 @@ extension CoupleLibraryBridgePart05 on CoupleLibraryBridge {
       return;
     }
     final targetAlbum = libraryStore.albumById(targetAlbumId);
-    final movedPhotos = event.photos.isNotEmpty
-        ? event.photos
-        : (targetAlbum == null
-              ? const <PhotoItem>[]
-              : targetAlbum.photos
-                    .where((p) => event.photoIds.contains(p.id))
-                    .toList(growable: false));
+    if (targetAlbum == null) return;
+    final movedIds = event.photoIds.isNotEmpty
+        ? event.photoIds.toSet()
+        : event.photos.map((p) => p.id).toSet();
+    final movedPhotos = targetAlbum.photos.where((p) => movedIds.contains(p.id));
     if (movedPhotos.isEmpty) return;
     _enqueueOutbound((spaceId) async {
       for (final photo in movedPhotos) {
@@ -533,6 +533,11 @@ extension CoupleLibraryBridgePart05 on CoupleLibraryBridge {
         _outboundMutationCount += 1;
         final motion = await _motionDescriptor(photo, targetAlbumId);
         if (!_isCurrentSpace(spaceId) || layerForAlbum(targetAlbumId) != targetLayer) return;
+        // A second move can happen while the first is queued or reading motion data.
+        if (libraryStore.albumById(targetAlbumId)?.photos.any(
+              (p) => p.id == photo.id && p.assetPath == photo.assetPath &&
+                  p.sha256 == photo.sha256,
+            ) != true) continue;
         await coupleSpaceStore.addPhoto(
           photoId: photo.id,
           editFields: photoEditDelta(null, photo),

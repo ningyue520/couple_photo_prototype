@@ -287,6 +287,9 @@ class PhotoShareSnapshot {
   PhotoShareSnapshot(this.entry, this.library, this.space)
     : _wasPaired = space?.isPaired ?? false,
       _memberId = space?.myMemberId,
+      _spaceId = space?.space.spaceId,
+      _partnerId = space?.space.partner?.memberId,
+      _deviceId = space?.myDeviceId,
       _record = _recordFor(space, entry.photo.id);
 
   final LibraryPhotoEntry entry;
@@ -294,6 +297,9 @@ class PhotoShareSnapshot {
   final CoupleSpaceStore? space;
   final bool _wasPaired;
   final String? _memberId;
+  final String? _spaceId;
+  final String? _partnerId;
+  final String? _deviceId;
   final SyncPhotoRecord? _record;
 
   static SyncPhotoRecord? _recordFor(CoupleSpaceStore? space, String id) {
@@ -305,6 +311,10 @@ class PhotoShareSnapshot {
 
   bool get stillAllowed {
     if (library.isStorageFrozen ||
+        (space?.isOutboundSyncBlocked ?? false) ||
+        space?.space.spaceId != _spaceId ||
+        space?.space.partner?.memberId != _partnerId ||
+        space?.myDeviceId != _deviceId ||
         (space?.isPaired ?? false) != _wasPaired ||
         space?.myMemberId != _memberId) {
       return false;
@@ -316,7 +326,8 @@ class PhotoShareSnapshot {
     );
     if (matches.length != 1) return false;
     final photo = matches.single;
-    if (!photo.isLocalFile ||
+    if (photo.sha256 != entry.photo.sha256 ||
+        !photo.isLocalFile ||
         !library.isSearchablePhoto(photo) ||
         !LibraryQuerySelector.isPublicSafeAssetPath(photo.assetPath) ||
         library.trashItems
@@ -325,10 +336,10 @@ class PhotoShareSnapshot {
       return false;
     }
     final current = _recordFor(space, photo.id);
-    if (_record != null &&
-        (current == null ||
-            current.albumId != _record.albumId ||
-            current.layer != _record.layer)) {
+    if (current?.photoId != _record?.photoId ||
+        current?.sha256 != _record?.sha256 ||
+        current?.albumId != _record?.albumId ||
+        current?.layer != _record?.layer) {
       return false;
     }
     if (current != null &&
