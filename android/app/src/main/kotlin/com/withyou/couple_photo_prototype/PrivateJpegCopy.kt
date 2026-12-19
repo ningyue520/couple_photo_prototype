@@ -6,13 +6,23 @@ import java.io.DataInputStream
 import java.io.File
 import java.io.IOException
 
+/** A dry run follows the exact copy parser without writing an export. */
+internal object DiscardPhotoOutput : java.io.OutputStream() {
+    override fun write(value: Int) = Unit
+    override fun write(bytes: ByteArray, offset: Int, length: Int) = Unit
+}
+
 /** Removes metadata and appended motion data while preserving JPEG image bytes. */
 internal object PrivateJpegCopy {
-    fun write(source: File, destination: File) {
-        if (!destination.createNewFile()) throw IOException("Destination already exists")
+    fun write(source: File, destination: File) = process(source, destination)
+
+    fun validate(source: File) = process(source, null)
+
+    private fun process(source: File, destination: File?) {
+        if (destination != null && !destination.createNewFile()) throw IOException("Destination already exists")
         try {
             DataInputStream(BufferedInputStream(source.inputStream())).use { input ->
-                BufferedOutputStream(destination.outputStream()).use { output ->
+                BufferedOutputStream(destination?.outputStream() ?: DiscardPhotoOutput).use { output ->
                     fun byte(): Int = input.read().also { if (it < 0) throw IOException("Truncated JPEG") }
                     if (byte() != 0xff || byte() != 0xd8) throw IOException("Unsupported image")
                     output.write(0xff); output.write(0xd8)
@@ -84,7 +94,7 @@ internal object PrivateJpegCopy {
                 }
             }
         } catch (t: Throwable) {
-            destination.delete()
+            destination?.delete()
             throw t
         }
     }

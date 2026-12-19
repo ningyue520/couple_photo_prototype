@@ -448,7 +448,7 @@ extension CoupleSpaceStorePart01 on CoupleSpaceStore {
     );
     if (resolved.layer != SpaceIsolationLayer.shared) return false;
     if (resolved.albumId.isNotEmpty) {
-      final albumMeta = _mergeEngine.albums[resolved.albumId];
+      final albumMeta = _mergeEngine.albumForMedia(resolved.albumId);
       if (albumMeta != null &&
           (albumMeta.layer == SpaceIsolationLayer.personal ||
               albumMeta.isSealedSurprise)) {
@@ -466,7 +466,7 @@ extension CoupleSpaceStorePart01 on CoupleSpaceStore {
     required bool requireExistingOrKnownWhenUnbound,
   }) {
     final canonical = _mergeEngine.resolveCanonicalPhotoId(photoId);
-    final photo = _mergeEngine.photos[canonical];
+    final photo = _mergeEngine.photoForMedia(canonical);
     final localMeta =
         _photoLayerResolver?.call(canonical) ??
         (photoId.trim() != canonical
@@ -480,7 +480,7 @@ extension CoupleSpaceStorePart01 on CoupleSpaceStore {
               ? localMeta.albumId
               : (photo?.albumId ?? ''));
     final albumMeta = resolvedAlbumId.isNotEmpty
-        ? _mergeEngine.albums[resolvedAlbumId]
+        ? _mergeEngine.albumForMedia(resolvedAlbumId)
         : null;
     final cleanEntryId = entryId?.trim() ?? '';
     final existingDiary = cleanEntryId.isNotEmpty

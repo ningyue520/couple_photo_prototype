@@ -13,11 +13,15 @@ internal object PrivatePngCopy {
     private val signature = byteArrayOf(-119, 80, 78, 71, 13, 10, 26, 10)
     private val kept = setOf("IHDR", "PLTE", "IDAT", "IEND", "tRNS", "sRGB", "gAMA", "cHRM", "sBIT", "bKGD")
 
-    fun write(source: File, destination: File) {
-        if (!destination.createNewFile()) throw IOException("Destination already exists")
+    fun write(source: File, destination: File) = process(source, destination)
+
+    fun validate(source: File) = process(source, null)
+
+    private fun process(source: File, destination: File?) {
+        if (destination != null && !destination.createNewFile()) throw IOException("Destination already exists")
         try {
             DataInputStream(BufferedInputStream(source.inputStream())).use { input ->
-                DataOutputStream(BufferedOutputStream(destination.outputStream())).use { output ->
+                DataOutputStream(BufferedOutputStream(destination?.outputStream() ?: DiscardPhotoOutput)).use { output ->
                     val actual = ByteArray(8)
                     input.readFully(actual)
                     if (!actual.contentEquals(signature)) throw IOException("Unsupported image")
@@ -68,7 +72,7 @@ internal object PrivatePngCopy {
                 }
             }
         } catch (t: Throwable) {
-            destination.delete()
+            destination?.delete()
             throw t
         }
     }

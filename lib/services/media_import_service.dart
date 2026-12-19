@@ -112,6 +112,10 @@ class StorageHealthReport {
     this.thumbPyramidBytes = 0,
     this.syncBlobsBytes = 0,
     this.vaultBytes = 0,
+    this.categoryProtectedMediaBytes,
+    this.categoryThumbnailBytes,
+    this.categorySharedMediaBytes,
+    this.categorySyncStagingBytes,
   });
 
   static const StorageHealthReport empty = StorageHealthReport();
@@ -132,6 +136,12 @@ class StorageHealthReport {
   final int thumbPyramidBytes;
   final int syncBlobsBytes;
   final int vaultBytes;
+
+  /// Null means the scan was unavailable or incomplete, not zero bytes.
+  final int? categoryProtectedMediaBytes;
+  final int? categoryThumbnailBytes;
+  final int? categorySharedMediaBytes;
+  final int? categorySyncStagingBytes;
 
   int get totalBytes =>
       photoBytes +
@@ -160,9 +170,16 @@ class StorageHealthReport {
       thumbPyramidBytes: _nonNegativeInt(raw['thumbPyramidBytes']),
       syncBlobsBytes: _nonNegativeInt(raw['syncBlobsBytes']),
       vaultBytes: _nonNegativeInt(raw['vaultBytes']),
+      categoryProtectedMediaBytes: _knownStorageBytes(raw['categoryProtectedMediaBytes']),
+      categoryThumbnailBytes: _knownStorageBytes(raw['categoryThumbnailBytes']),
+      categorySharedMediaBytes: _knownStorageBytes(raw['categorySharedMediaBytes']),
+      categorySyncStagingBytes: _knownStorageBytes(raw['categorySyncStagingBytes']),
     );
   }
 }
+
+int? _knownStorageBytes(Object? value) =>
+    value is int && value >= 0 ? value : null;
 
 /// 原生设备内存分档探测结果。
 @immutable
@@ -326,6 +343,7 @@ class MediaImportResult {
     required this.photos,
     required this.failureCount,
     this.failureReasons = const <String>[],
+    this.failedItems = const <int, String>{},
   });
 
   final String? operationId;
@@ -333,6 +351,8 @@ class MediaImportResult {
   final List<ImportedPhotoRecord> photos;
   final int failureCount;
   final List<String> failureReasons;
+  /// Failure indexes are relative to the submitted native import batch.
+  final Map<int, String> failedItems;
 }
 
 /// 媒体导入服务：通过原生通道调用系统照片选择器、系统相机、缩略图缓存、空间体检与安全删除。
@@ -750,6 +770,33 @@ class MediaImportService {
     }
   }
 
+  /// One eligibility flag per selected path. Null means the whole preview
+  /// expired or could not be checked. Publication still revalidates access.
+  Future<List<bool>?> checkPrivatePhotos(
+    List<String> filePaths, {
+    required bool Function() canPublish,
+  }) async {
+    final paths = List<String>.unmodifiable(filePaths);
+    if (paths.isEmpty || paths.length > 50 ||
+        paths.any((p) => p.isEmpty || p.trim() != p) ||
+        paths.toSet().length != paths.length) {
+      return null;
+    }
+    try {
+      if (!canPublish()) return null;
+      final flags = await _channel.invokeMethod<Object?>(
+        'checkPrivatePhotos', {'filePaths': paths},
+      );
+      if (flags is! List || flags.length != paths.length ||
+          flags.any((v) => v is! bool) || !canPublish()) {
+        return null;
+      }
+      return List<bool>.unmodifiable(flags.cast<bool>());
+    } catch (_) {
+      return null;
+    }
+  }
+
   /// 批量通过本地文件路径列表调起系统原生多图分享面板。
   Future<MediaFileActionResult> shareFiles(
     List<String> filePaths, {
@@ -1021,6 +1068,7 @@ class MediaImportService {
     final status = statuses.single;
     final photos = <ImportedPhotoRecord>[];
     final failureReasons = <String>[];
+    final failedItems = <int, String>{};
     final indices = <int>{};
     var failures = 0;
     for (final item in items) {
@@ -1056,6 +1104,7 @@ class MediaImportService {
       } else if (record == null && error is String && error.isNotEmpty) {
         failures++;
         failureReasons.add(error);
+        failedItems[index] = error;
       } else {
         throw const FormatException('Invalid import item');
       }
@@ -1074,6 +1123,7 @@ class MediaImportService {
       photos: List<ImportedPhotoRecord>.unmodifiable(photos),
       failureCount: failures,
       failureReasons: List<String>.unmodifiable(failureReasons),
+      failedItems: Map<int, String>.unmodifiable(failedItems),
     );
   }
 

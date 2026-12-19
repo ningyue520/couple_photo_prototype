@@ -1392,6 +1392,11 @@ class LanRealtimeTransport
   )?
   onCheckLocalRecoverableBlobs;
 
+  Future<Map<String, bool>> Function(
+    String peer,
+    List<({String key, String blobHash, SyncBlobTier tier, String photoId})> items,
+  )? onCheckSavedPhotos;
+
   final Map<
     String,
     ({String peerId, String session, String digest, Completer<Map<String, bool>?> response})

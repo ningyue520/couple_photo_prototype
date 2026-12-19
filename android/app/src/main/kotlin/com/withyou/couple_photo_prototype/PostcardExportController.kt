@@ -759,6 +759,33 @@ internal class PostcardExportController(private val activity: MainActivity) {
     /**
      * 多图流式分享：逐张通过应用沙盒与暗室隔离校验，拷贝至 `cacheDir/shared_exports/` 并拉起系统多图分享面板。
      */
+    fun checkPrivatePhotos(paths: List<*>?, result: MethodChannel.Result) {
+        if (disposed || paths == null || paths.size !in 1..MAX_MULTI_SHARE_FILES ||
+            paths.any { it !is String || it.isBlank() } || paths.distinct().size != paths.size) {
+            return safeSuccess(result, null)
+        }
+        try {
+            worker.execute {
+                val checks = paths.map { path ->
+                    try {
+                        val file = validateAppOwnedSourceFile(path as String) ?: return@map false
+                        when (sniffPhotoExtensionAndMime(file)?.second) {
+                            "jpg" -> PrivateJpegCopy.validate(file)
+                            "png" -> PrivatePngCopy.validate(file)
+                            else -> return@map false
+                        }
+                        true
+                    } catch (_: Exception) {
+                        false
+                    }
+                }
+                mainHandler.post { safeSuccess(result, if (disposed) null else checks) }
+            }
+        } catch (_: java.util.concurrent.RejectedExecutionException) {
+            safeSuccess(result, null)
+        }
+    }
+
     fun shareFiles(
         tempFilePaths: List<String>?,
         shareText: String?,

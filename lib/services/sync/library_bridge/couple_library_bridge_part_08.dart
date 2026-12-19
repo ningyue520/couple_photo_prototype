@@ -107,6 +107,13 @@ extension CoupleLibraryBridgePart08 on CoupleLibraryBridge {
       transport = coupleSpaceStore.activeTransport;
     }
 
+    if (_disposed || !_isCurrentSpace(spaceId) || coupleSpaceStore.isOutboundSyncBlocked) {
+      return false;
+    }
+    if (_heldUploads.containsKey(cleanKey)) {
+      return _continueRecoveredUpload(cleanKey, transport);
+    }
+
     if (target.direction == SyncTransferDirection.download) {
       if (target.tier == SyncBlobTier.voiceNote) {
         final ok = await ensureSyncedVoiceNoteLocal(

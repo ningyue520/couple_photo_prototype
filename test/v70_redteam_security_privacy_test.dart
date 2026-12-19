@@ -2749,7 +2749,7 @@ void main() {
         // P0-2: storage uses a strict allowlist and rejects vault and transaction files.
         expect(
           mainActivityKt.contains(
-            'Regex("^(?:library_state|memories_state|rituals_state|widget_snapshot|motion_playback_preferences)\\\\.json\$")',
+            'Regex("^(?:library_state|memories_state|rituals_state|widget_snapshot|motion_playback_preferences|import_triage_state)\\\\.json\$")',
           ),
           isTrue,
         );
@@ -2921,19 +2921,20 @@ void main() {
             .map((f) => f.readAsStringSync())
             .join('\n');
 
-        // MainActivity.storage 通道仅放行 5 个合法 JSON，严格拦截 vault_transfer_journal.json 与路径穿越
+        // MainActivity.storage 通道仅放行 6 个合法 JSON，严格拦截 vault_transfer_journal.json 与路径穿越
         final storageWhitelist = RegExp(
-          r'^(?:library_state|memories_state|rituals_state|widget_snapshot|motion_playback_preferences)\.json$',
+          r'^(?:library_state|memories_state|rituals_state|widget_snapshot|motion_playback_preferences|import_triage_state)\.json$',
         );
         expect(
           mainActivityKt.contains(
-            'Regex("^(?:library_state|memories_state|rituals_state|widget_snapshot|motion_playback_preferences)\\\\.json\$")',
+            'Regex("^(?:library_state|memories_state|rituals_state|widget_snapshot|motion_playback_preferences|import_triage_state)\\\\.json\$")',
           ),
           isTrue,
         );
         expect(storageWhitelist.hasMatch('vault_transfer_journal.json'), isFalse);
         expect(storageWhitelist.hasMatch('vault_staging/op1/a.wyvm'), isFalse);
         expect(storageWhitelist.hasMatch('motion_playback_preferences.json'), isTrue);
+        expect(storageWhitelist.hasMatch('import_triage_state.json'), isTrue);
 
         // PostcardExportController 仅放行 3 个 cache 子目录 + user_photos 单层 .photo/.motion.mp4
         expect(postcardKt.contains('File(activity.filesDir, "user_photos").canonicalFile'), isTrue);

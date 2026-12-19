@@ -77,3 +77,6 @@
 
 - V12.3 QA 5229 combines the two lanes. Keep the scrubber gesture target keyed and ahead of the conditional bubble. Both viewer double-tap paths supply global coordinates. A motion first-frame event must match both the texture and the active photo.
 - Postcard publication rechecks authorization during native work, including after Android permission waits. A rendered card must not reattach the original caption as separate share text. File upload completion is not a peer receipt.
+
+- V12.4 service lane. Only a scoped saved1 reply from the authenticated session can support historical photo delivery. A legacy blob presence reply cannot. Never turn a delivery timestamp into permission to evict. Recovery tests must use CoupleSpaceStore.load with the native key-availability response because snapshot import alone omits that step.
+- Keep import_triage_state.json local. Triage identities require an attached, committed import and current visibility. Reacquire page callbacks for failed-only retry. A private-copy preflight uses the real stream parsers with a discard sink and does not replace either publication authorization check.
