@@ -433,8 +433,33 @@ class _MemorySearchSheetBodyState extends State<_MemorySearchSheetBody> {
     });
   }
 
-  V124MutualFavoritesViewData _buildFavoriteBannerData() {
-    final snap = _favoriteQuery?.snapshot;
+  bool _selectionCleanupScheduled = false;
+
+  void _scheduleSelectionPrune(Set<String> validVisibleIds) {
+    if (_selectionCleanupScheduled) return;
+    if (_selected.every(validVisibleIds.contains)) return;
+    _selectionCleanupScheduled = true;
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      _selectionCleanupScheduled = false;
+      if (!mounted || _selected.isEmpty) return;
+      final before = _selected.length;
+      final currentMatches = _mergeMatchedPhotos(_query.trim());
+      final valid = currentMatches.map((hit) => hit.entry.photo.id).toSet();
+      if (_selected.any((id) => !valid.contains(id))) {
+        setState(() {
+          _selected.retainAll(valid);
+        });
+      } else if (_selected.length != before) {
+        setState(() {});
+      }
+    });
+  }
+
+  V124MutualFavoritesViewData _buildFavoriteBannerData({
+    FavoritePhotoSnapshot? snapshot,
+    Set<String>? visiblePhotoIds,
+  }) {
+    final snap = snapshot ?? _favoriteQuery?.snapshot;
     final scope = _favoriteScope ?? V124HeartFilterScope.mutualFavorites;
     if (snap == null || snap.status == FavoriteQueryStatus.loading) {
       return V124MutualFavoritesViewData(
@@ -476,23 +501,30 @@ class _MemorySearchSheetBodyState extends State<_MemorySearchSheetBody> {
       status: mutualStatus,
       myFavoriteCount: snap.personal.length,
       mutualFavoriteCount: snap.mutual.length,
-      canOpenPostcard: _postcardTarget(snap) != null,
+      canOpenPostcard:
+          _postcardTarget(snap, visiblePhotoIds: visiblePhotoIds) != null,
     );
   }
 
-  LibraryPhotoEntry? _postcardTarget(FavoritePhotoSnapshot snap) {
+  LibraryPhotoEntry? _postcardTarget(
+    FavoritePhotoSnapshot snap, {
+    Set<String>? visiblePhotoIds,
+  }) {
     if (_favoriteScope != V124HeartFilterScope.mutualFavorites ||
         snap.status != FavoriteQueryStatus.paired) {
       return null;
     }
-    final visible = _mergeMatchedPhotos(_query.trim())
-        .map((hit) => hit.entry.photo.id)
-        .toSet();
+    final visible =
+        visiblePhotoIds ??
+        _mergeMatchedPhotos(
+          _query.trim(),
+          favoriteSnapshot: snap,
+        ).map((hit) => hit.entry.photo.id).toSet();
     final selected = _selected.intersection(visible);
     final String? targetId;
     if (selected.length == 1) {
       targetId = selected.single;
-    } else if (_selected.isEmpty && visible.length == 1) {
+    } else if (selected.isEmpty && visible.length == 1) {
       targetId = visible.single;
     } else {
       return null;
@@ -879,12 +911,13 @@ class _MemorySearchSheetBodyState extends State<_MemorySearchSheetBody> {
   }
 
   List<({LibraryPhotoEntry entry, String matchHint})> _mergeMatchedPhotos(
-    String trimmed,
-  ) {
+    String trimmed, {
+    FavoritePhotoSnapshot? favoriteSnapshot,
+  }) {
     _ensureCatalogMemoized();
     Set<String>? favoriteIds;
     if (_favoriteScope != null) {
-      final snap = _favoriteQuery?.snapshot;
+      final snap = favoriteSnapshot ?? _favoriteQuery?.snapshot;
       if (snap == null ||
           snap.status == FavoriteQueryStatus.loading ||
           snap.status == FavoriteQueryStatus.unavailable) {
@@ -1155,12 +1188,19 @@ class _MemorySearchSheetBodyState extends State<_MemorySearchSheetBody> {
     final matchedAlbums = (trimmed.isEmpty || hasAnyFilter)
         ? const <AlbumModel>[]
         : widget.libraryStore.searchAlbums(trimmed);
+    final FavoritePhotoSnapshot? favoriteSnapshot = _favoriteScope != null
+        ? _favoriteQuery?.snapshot
+        : null;
     final matchedPhotos = hasSearchOrFilter
-        ? _mergeMatchedPhotos(trimmed)
+        ? _mergeMatchedPhotos(trimmed, favoriteSnapshot: favoriteSnapshot)
         : const <({LibraryPhotoEntry entry, String matchHint})>[];
+    final matchedPhotoIds = matchedPhotos
+        .map((hit) => hit.entry.photo.id)
+        .toSet();
     if (_selected.isNotEmpty) {
-      _selected.retainAll(matchedPhotos.map((hit) => hit.entry.photo.id));
+      _scheduleSelectionPrune(matchedPhotoIds);
     }
+    final bool hasVisibleSelection = _selected.any(matchedPhotoIds.contains);
     final int liveMatchedCount = hasSearchOrFilter
         ? matchedPhotos.length
         : _cachedPublicEntries.length;
@@ -1216,7 +1256,10 @@ class _MemorySearchSheetBodyState extends State<_MemorySearchSheetBody> {
                       ),
                       child: V124MutualFavoritesBanner(
                         theme: theme,
-                        data: _buildFavoriteBannerData(),
+                        data: _buildFavoriteBannerData(
+                          snapshot: favoriteSnapshot,
+                          visiblePhotoIds: matchedPhotoIds,
+                        ),
                         onScopeChanged: (nextScope) {
                           if (_favoriteScope != nextScope) {
                             _toggleFavoriteScope(nextScope);
@@ -1281,7 +1324,7 @@ class _MemorySearchSheetBodyState extends State<_MemorySearchSheetBody> {
               ],
             ),
           ),
-          if (_selected.isNotEmpty) _batchDock(matchedPhotos),
+          if (hasVisibleSelection) _batchDock(matchedPhotos),
         ],
       ),
     );

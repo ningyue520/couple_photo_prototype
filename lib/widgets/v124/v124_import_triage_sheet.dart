@@ -127,6 +127,7 @@ class _V124ImportTriageSheetBodyState extends State<V124ImportTriageSheetBody> {
 
   @override
   void dispose() {
+    _loadEpoch++;
     widget.libraryStore.removeListener(_onStoresChanged);
     widget.coupleSpaceStore?.removeListener(_onStoresChanged);
     widget.coordinator.stateListenable.removeListener(_onCoordinatorChanged);
@@ -287,6 +288,26 @@ class _V124ImportTriageSheetBodyState extends State<V124ImportTriageSheetBody> {
         result.targetAlbumId,
         result.records,
       );
+      await widget.libraryStore.flushChanges();
+      final targetAlbum = widget.libraryStore.albumById(result.targetAlbumId);
+      final importedPaths = result.records.map((r) => r.path).toSet();
+      final attachedIds = <String>{
+        if (targetAlbum != null &&
+            widget.libraryStore.isLoaded &&
+            !widget.libraryStore.isStorageFrozen &&
+            !widget.libraryStore.hasUnpersistedChanges)
+          for (final photo in targetAlbum.photos)
+            if (importedPaths.contains(photo.assetPath)) photo.id,
+      };
+      if (attachedIds.isNotEmpty) {
+        final batchId =
+            'reselect_${DateTime.now().microsecondsSinceEpoch}';
+        await widget.triageStore.recordBatch(
+          id: batchId,
+          createdAtMs: DateTime.now().millisecondsSinceEpoch,
+          photoIds: attachedIds,
+        );
+      }
       if (mounted) {
         await saveImportedPhotos(
           context,
@@ -294,6 +315,9 @@ class _V124ImportTriageSheetBodyState extends State<V124ImportTriageSheetBody> {
           result.records,
           theme: widget.theme,
         );
+        if (mounted) {
+          await _reloadBatches();
+        }
       }
     } catch (_) {
       if (mounted) {
@@ -303,6 +327,7 @@ class _V124ImportTriageSheetBodyState extends State<V124ImportTriageSheetBody> {
           theme: widget.theme,
           icon: Icons.error_outline_rounded,
         );
+        await _reloadBatches();
       }
     }
   }
@@ -328,7 +353,7 @@ class _V124ImportTriageSheetBodyState extends State<V124ImportTriageSheetBody> {
     return newlyShared;
   }
 
-  void _handleRetryFailedTask(String taskId) {
+  Future<bool> _handleRetryFailedTask(String taskId) async {
     final newId = widget.coordinator.retryFailed(
       taskId,
       libraryStore: widget.libraryStore,
@@ -337,7 +362,7 @@ class _V124ImportTriageSheetBodyState extends State<V124ImportTriageSheetBody> {
         unawaited(_reloadBatches());
       },
     );
-    if (!mounted) return;
+    if (!mounted) return newId != null;
     if (newId == null) {
       GlassToast.show(
         context,
@@ -345,6 +370,7 @@ class _V124ImportTriageSheetBodyState extends State<V124ImportTriageSheetBody> {
         theme: widget.theme,
         icon: Icons.info_outline_rounded,
       );
+      return false;
     } else {
       GlassToast.show(
         context,
@@ -352,6 +378,7 @@ class _V124ImportTriageSheetBodyState extends State<V124ImportTriageSheetBody> {
         theme: widget.theme,
         icon: Icons.refresh_rounded,
       );
+      return true;
     }
   }
 
@@ -563,10 +590,77 @@ class _V124ImportTriageSheetBodyState extends State<V124ImportTriageSheetBody> {
           theme: widget.theme,
           icon: Icons.error_outline_rounded,
         );
+        await _reloadBatches();
       }
     } finally {
       if (mounted) setState(() => _mutating = false);
     }
+  }
+
+  V124ImportFailureReason _mapFailureReason(String errorCode) {
+    final lower = errorCode.toLowerCase();
+    if (lower.contains('space') ||
+        lower.contains('disk') ||
+        lower.contains('enospc') ||
+        lower.contains('storage_full')) {
+      return V124ImportFailureReason.diskFull;
+    }
+    if (lower.contains('perm') ||
+        lower.contains('security') ||
+        lower.contains('denied') ||
+        lower.contains('grant') ||
+        lower.contains('auth')) {
+      return V124ImportFailureReason.permissionChanged;
+    }
+    if (lower.contains('unreadable') ||
+        lower.contains('not_found') ||
+        lower.contains('missing') ||
+        lower.contains('decode') ||
+        lower.contains('corrupt') ||
+        lower.contains('unsupported') ||
+        lower.contains('open')) {
+      return V124ImportFailureReason.fileUnreadable;
+    }
+    return V124ImportFailureReason.unknown;
+  }
+
+  List<V124ImportFailureItem> _mapFailureItems(
+    BackgroundImportSummary summary,
+  ) {
+    if (summary.failureRecords.isNotEmpty) {
+      return summary.failureRecords
+          .map((record) {
+            final reason = _mapFailureReason(record.errorCode);
+            final requiresReselect =
+                !record.retryable ||
+                reason == V124ImportFailureReason.permissionChanged;
+            return V124ImportFailureItem(
+              itemId: record.itemId,
+              displayName: record.displayName,
+              reason: reason,
+              detailText: record.errorCode.isNotEmpty ? record.errorCode : null,
+              requiresReselect: requiresReselect,
+            );
+          })
+          .toList(growable: false);
+    }
+    if (summary.failedCount <= 0) return const <V124ImportFailureItem>[];
+    final nonRetryable = summary.failedCount > summary.retryableCount
+        ? summary.failedCount - summary.retryableCount
+        : 0;
+    return <V124ImportFailureItem>[
+      V124ImportFailureItem(
+        itemId: '${summary.taskId}_summary_failure',
+        displayName: '未能导入的 ${summary.failedCount} 张照片',
+        reason: nonRetryable > 0
+            ? V124ImportFailureReason.permissionChanged
+            : V124ImportFailureReason.unknown,
+        detailText: nonRetryable > 0
+            ? '其中 $nonRetryable 张来源权限可能已失效，建议重新选择'
+            : '可尝试直接重试',
+        requiresReselect: nonRetryable > 0,
+      ),
+    ];
   }
 
   V124ImportReportViewData? _buildImportReportView() {
@@ -596,6 +690,7 @@ class _V124ImportTriageSheetBodyState extends State<V124ImportTriageSheetBody> {
       retryUnavailableHint: summary.persistenceFailed
           ? '本次落盘未完成，保留原生恢复记录，请先处理存储空间后重试。'
           : null,
+      failureItems: _mapFailureItems(summary),
     );
   }
 
@@ -699,10 +794,13 @@ class _V124ImportTriageSheetBodyState extends State<V124ImportTriageSheetBody> {
         errorText: '待整理进度读取失败，原有照片与进度记录均已保留。',
       );
     } else if (activeBatch == null || activeBatch.pendingPhotoIds.isEmpty) {
+      final bool canUndoForCurrentEmpty =
+          _lastMarkedBatchId != null &&
+          _lastMarkedPhotoIds.isNotEmpty &&
+          _batches.any((b) => b.id == _lastMarkedBatchId);
       triageData = V124TriageBatchViewData(
         status: V124TriageBatchStatus.empty,
-        canUndoLastMark:
-            _lastMarkedBatchId != null && _lastMarkedPhotoIds.isNotEmpty,
+        canUndoLastMark: canUndoForCurrentEmpty,
       );
     } else {
       final totalInBatch =
@@ -718,7 +816,8 @@ class _V124ImportTriageSheetBodyState extends State<V124ImportTriageSheetBody> {
         selectedPhotoIds: Set<String>.unmodifiable(_selectedPhotoIds),
         visibleSelectedPhotoIds: Set<String>.unmodifiable(visibleSelectedIds),
         canUndoLastMark:
-            _lastMarkedBatchId != null && _lastMarkedPhotoIds.isNotEmpty,
+            _lastMarkedBatchId == activeBatch.id &&
+            _lastMarkedPhotoIds.isNotEmpty,
         dateGroups: dateGroups,
         assignPreview: assignPreview,
       );
@@ -803,7 +902,7 @@ class _V124ImportTriageSheetBodyState extends State<V124ImportTriageSheetBody> {
             theme: theme,
             importReport: report,
             triageBatch: triageData,
-            onRetryFailedTask: _handleRetryFailedTask,
+            onRetryFailedTaskAsync: _handleRetryFailedTask,
             onReselectExpiredSources:
                 widget.onReselectExpiredSources ??
                 () => unawaited(_reselectSources()),

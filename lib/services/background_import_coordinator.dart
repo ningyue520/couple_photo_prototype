@@ -19,6 +19,22 @@ enum BackgroundImportStatus {
   failed,
 }
 
+/// 单条导入失败项脱敏摘要（严禁包含原始本地绝对路径或敏感信息）。
+@immutable
+class BackgroundImportFailureRecord {
+  const BackgroundImportFailureRecord({
+    required this.itemId,
+    required this.displayName,
+    required this.errorCode,
+    required this.retryable,
+  });
+
+  final String itemId;
+  final String displayName;
+  final String errorCode;
+  final bool retryable;
+}
+
 /// 单次后台队列导入任务完成后的汇总报告。
 @immutable
 class BackgroundImportSummary {
@@ -34,6 +50,7 @@ class BackgroundImportSummary {
     this.persistenceFailed = false,
     this.persistenceErrorCode,
     this.retryableCount = 0,
+    this.failureRecords = const <BackgroundImportFailureRecord>[],
   });
 
   final String taskId;
@@ -49,6 +66,7 @@ class BackgroundImportSummary {
 
   /// Explicit failures that can be retried while the source grants remain valid.
   final int retryableCount;
+  final List<BackgroundImportFailureRecord> failureRecords;
 }
 
 /// 后台队列实时不可变状态快照（驱动顶部 [FloatingImportProgressPill] 进度胶囊）。
@@ -447,6 +465,7 @@ class BackgroundImportCoordinator {
     final allImported = <ImportedPhotoRecord>[];
     final deferredAckOpIds = <String>[];
     final retryableUris = <String>[];
+    final failureRecords = <BackgroundImportFailureRecord>[];
     final seenUris = <String>{};
     final duplicateUris = <String>{};
     for (final uri in task.uris) {
@@ -575,12 +594,33 @@ class BackgroundImportCoordinator {
             .map((photo) => photo.itemIndex)
             .whereType<int>()
             .toSet();
-        for (final index in result.failedItems.keys) {
+        var recordedFailuresInChunk = 0;
+        for (final entry in result.failedItems.entries) {
+          final index = entry.key;
+          final rawCode = entry.value.trim();
+          final safeCode = DiagnosticLogService.sanitizeToken(
+            rawCode.isEmpty ? 'import_failed' : rawCode,
+            fallback: 'import_failed',
+          );
           if (index >= 0 &&
               index < chunk.length &&
-              !duplicateUris.contains(chunk[index]) &&
               !successfulIndices.contains(index)) {
-            retryableUris.add(chunk[index]);
+            final isRetryable = !duplicateUris.contains(chunk[index]);
+            if (isRetryable) {
+              retryableUris.add(chunk[index]);
+            }
+            failureRecords.add(
+              BackgroundImportFailureRecord(
+                itemId: '${task.taskId}_f_${start + index}',
+                displayName: _safeImportItemDisplayName(
+                  chunk[index],
+                  fallbackIndex: start + index + 1,
+                ),
+                errorCode: safeCode,
+                retryable: isRetryable,
+              ),
+            );
+            recordedFailuresInChunk++;
           }
         }
 
@@ -588,6 +628,26 @@ class BackgroundImportCoordinator {
         final batchFailed = result.failureCount > 0
             ? result.failureCount
             : (result.status == MediaImportStatus.failure ? chunk.length : 0);
+        if (batchFailed > recordedFailuresInChunk) {
+          final missing = batchFailed - recordedFailuresInChunk;
+          for (var i = 0; i < missing; i++) {
+            final reasonRaw = i < result.failureReasons.length
+                ? result.failureReasons[i].trim()
+                : 'import_failed';
+            final safeCode = DiagnosticLogService.sanitizeToken(
+              reasonRaw.isEmpty ? 'import_failed' : reasonRaw,
+              fallback: 'import_failed',
+            );
+            failureRecords.add(
+              BackgroundImportFailureRecord(
+                itemId: '${task.taskId}_u_${start}_$i',
+                displayName: '照片 #${start + recordedFailuresInChunk + i + 1}',
+                errorCode: safeCode,
+                retryable: false,
+              ),
+            );
+          }
+        }
         succeeded += batchSucceeded;
         failed += batchFailed;
         processed = end;
@@ -694,6 +754,9 @@ class BackgroundImportCoordinator {
       retryableCount: persistenceFailed || task.cancelled
           ? 0
           : retryableUris.length,
+      failureRecords: List<BackgroundImportFailureRecord>.unmodifiable(
+        failureRecords,
+      ),
     );
 
     _retryableImport =
@@ -756,5 +819,26 @@ class BackgroundImportCoordinator {
     if (!_streamController.isClosed) {
       _streamController.add(next);
     }
+  }
+
+  static String _safeImportItemDisplayName(
+    String rawUri, {
+    required int fallbackIndex,
+  }) {
+    final trimmed = rawUri.trim();
+    if (trimmed.isEmpty) return '照片 #$fallbackIndex';
+    final parsed = Uri.tryParse(trimmed);
+    final segments = parsed?.pathSegments
+            .where((segment) => segment.trim().isNotEmpty)
+            .toList(growable: false) ??
+        const <String>[];
+    final candidate = segments.isNotEmpty ? segments.last.trim() : '';
+    if (candidate.isEmpty ||
+        candidate.contains('/') ||
+        candidate.contains('\\') ||
+        candidate.length > 48) {
+      return '照片 #$fallbackIndex';
+    }
+    return candidate;
   }
 }

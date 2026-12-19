@@ -1054,16 +1054,18 @@ extension CoupleLibraryBridgePart05 on CoupleLibraryBridge {
     if (_disposed || remoteOps.isEmpty) return;
     _applyingRemoteDepth += 1;
     try {
-      final albumsNeedingReorder = <String>{};
-      final affectedPhotoIds = <String>{};
-      for (final op in remoteOps) {
-        _replaySingleRemoteOp(op, albumsNeedingReorder, affectedPhotoIds);
-      }
-      final sortedPhotoIds = affectedPhotoIds.toList()..sort();
-      for (final canonicalId in sortedPhotoIds) {
-        _reconcileSyncedPhotoState(canonicalId, albumsNeedingReorder);
-      }
-      _applySyncedAlbumReorders(albumsNeedingReorder);
+      libraryStore.runBatchSyncedMutations(() {
+        final albumsNeedingReorder = <String>{};
+        final affectedPhotoIds = <String>{};
+        for (final op in remoteOps) {
+          _replaySingleRemoteOp(op, albumsNeedingReorder, affectedPhotoIds);
+        }
+        final sortedPhotoIds = affectedPhotoIds.toList()..sort();
+        for (final canonicalId in sortedPhotoIds) {
+          _reconcileSyncedPhotoState(canonicalId, albumsNeedingReorder);
+        }
+        _applySyncedAlbumReorders(albumsNeedingReorder);
+      });
     } finally {
       _applyingRemoteDepth -= 1;
     }

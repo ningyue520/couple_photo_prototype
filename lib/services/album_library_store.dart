@@ -301,6 +301,9 @@ class AlbumLibraryStore extends ChangeNotifier {
   final List<void Function(List<String> photoIds)> _vaultTransferListeners =
       <void Function(List<String> photoIds)>[];
   bool _suppressLocalMutationNotifications = false;
+  int _syncedBatchDepth = 0;
+  bool _syncedBatchMutated = false;
+  bool _syncedBatchNeedsPaletteHydration = false;
 
   bool get _hasLocalMutationListeners =>
       !_disposed &&
@@ -6364,6 +6367,30 @@ class AlbumLibraryStore extends ChangeNotifier {
     }
   }
 
+  /// 将一批远端同步回放合并为单次 [notifyListeners] / `_scheduleWrite` / `_hydratePalettes`，
+  /// 支持嵌套批处理并在异常退出时安全恢复状态。
+  T runBatchSyncedMutations<T>(T Function() action) {
+    _syncedBatchDepth += 1;
+    try {
+      return action();
+    } finally {
+      _syncedBatchDepth -= 1;
+      if (_syncedBatchDepth == 0) {
+        final didMutate = _syncedBatchMutated;
+        final needsPalette = _syncedBatchNeedsPaletteHydration;
+        _syncedBatchMutated = false;
+        _syncedBatchNeedsPaletteHydration = false;
+        if (didMutate && !_disposed && !_storageFrozen) {
+          notifyListeners();
+          _scheduleWrite();
+          if (needsPalette) {
+            unawaited(_hydratePalettes());
+          }
+        }
+      }
+    }
+  }
+
   /// 远端双人同步确定性回放入口（供 `CoupleLibraryBridge` 调用）。
   ///
   /// 执行期间强制抑制本地 [onLocalLibraryMutation] 派发，彻底杜绝远端回放再次触发外发死循环；
@@ -6391,11 +6418,20 @@ class AlbumLibraryStore extends ChangeNotifier {
           mutated = _applySyncedAnniversaries(mutation);
       }
       if (mutated) {
-        notifyListeners();
-        _scheduleWrite();
-        if (mutation.kind == SyncedAlbumMutationKind.upsertPhoto ||
-            mutation.kind == SyncedAlbumMutationKind.restoreTrashedPhoto) {
-          unawaited(_hydratePalettes());
+        final needsPalette =
+            mutation.kind == SyncedAlbumMutationKind.upsertPhoto ||
+            mutation.kind == SyncedAlbumMutationKind.restoreTrashedPhoto;
+        if (_syncedBatchDepth > 0) {
+          _syncedBatchMutated = true;
+          if (needsPalette) {
+            _syncedBatchNeedsPaletteHydration = true;
+          }
+        } else {
+          notifyListeners();
+          _scheduleWrite();
+          if (needsPalette) {
+            unawaited(_hydratePalettes());
+          }
         }
       }
     } finally {

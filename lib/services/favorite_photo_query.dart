@@ -29,7 +29,8 @@ class FavoritePhotoQuery extends ChangeNotifier {
     required this.library,
     required this.interactions,
     required this.space,
-  }) {
+  }) : _interactionLoaded = interactions.isLoaded && !interactions.loadFailed,
+       _interactionFailed = interactions.loadFailed {
     library.addListener(_changed);
     interactions.addListener(_changed);
     interactions.totalExtraHeartsNotifier.addListener(_changed);
@@ -39,16 +40,19 @@ class FavoritePhotoQuery extends ChangeNotifier {
   final AlbumLibraryStore library;
   final MemoryInteractionStore interactions;
   final CoupleSpaceStore space;
-  bool _interactionLoaded = false;
-  bool _interactionFailed = false;
+  bool _interactionLoaded;
+  bool _interactionFailed;
   bool _disposed = false;
+
+  @visibleForTesting
+  int debugSnapshotComputations = 0;
 
   /// Loads interactions without replacing a failed read with empty favorites.
   Future<void> initialize() async {
     try {
       await interactions.load();
-      _interactionLoaded = true;
-      _interactionFailed = false;
+      _interactionLoaded = interactions.isLoaded && !interactions.loadFailed;
+      _interactionFailed = interactions.loadFailed;
     } catch (_) {
       _interactionLoaded = false;
       _interactionFailed = true;
@@ -57,15 +61,21 @@ class FavoritePhotoQuery extends ChangeNotifier {
   }
 
   FavoritePhotoSnapshot get snapshot {
+    debugSnapshotComputations++;
     const empty = <LibraryPhotoEntry>[];
-    if (library.loadFailed || space.loadFailed || _interactionFailed) {
+    if (library.loadFailed ||
+        space.loadFailed ||
+        interactions.loadFailed ||
+        _interactionFailed) {
       return const FavoritePhotoSnapshot(
         status: FavoriteQueryStatus.unavailable,
         personal: empty,
         mutual: empty,
       );
     }
-    if (!library.isLoaded || !space.isLoaded || !_interactionLoaded) {
+    if (!library.isLoaded ||
+        !space.isLoaded ||
+        (!interactions.isLoaded && !_interactionLoaded)) {
       return const FavoritePhotoSnapshot(
         status: FavoriteQueryStatus.loading,
         personal: empty,

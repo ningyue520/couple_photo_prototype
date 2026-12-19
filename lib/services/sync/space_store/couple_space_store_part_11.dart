@@ -180,7 +180,7 @@ extension CoupleSpaceStorePart11 on CoupleSpaceStore {
         participantDeviceIds: leaderParticipants,
         signalSenderDeviceId: effectiveSender,
       );
-      _notify();
+      _notifyTransient();
       return;
     }
 
@@ -213,7 +213,7 @@ extension CoupleSpaceStorePart11 on CoupleSpaceStore {
       participantDeviceIds: participants,
       signalSenderDeviceId: effectiveSender,
     );
-    _notify();
+    _notifyTransient();
   }
 
   void _handleTransportConnectionState(SyncTransportConnectionState state) {
@@ -550,6 +550,13 @@ extension CoupleSpaceStorePart11 on CoupleSpaceStore {
         );
       default:
         break;
+    }
+  }
+
+  void _notifyTransient() {
+    if (!_disposed) {
+      _emitFineGrainedSignals();
+      _notifyStoreChanged();
     }
   }
 

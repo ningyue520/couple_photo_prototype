@@ -1042,6 +1042,7 @@ extension CoupleSpaceStorePart02 on CoupleSpaceStore {
         }
       }
       final int revocationGenBeforeWrite = _revokedPersistenceGeneration;
+      final int mutationEpochBeforeWrite = _persistMutationEpoch;
       try {
         final snapshot = exportPersistenceSnapshot();
         final payloadJson = await SyncWorkerIsolate.instance.encodeJson(
@@ -1057,11 +1058,15 @@ extension CoupleSpaceStorePart02 on CoupleSpaceStore {
         _nativeChannelAvailable = true;
         _nativeCryptoChannelAvailable = true;
         lastSaved = raw?['ok'] == true;
-        if (lastSaved &&
-            revocationGenBeforeWrite == _revokedPersistenceGeneration) {
-          _revokedPersistenceDirty = false;
-          _cancelRevocationPersistRetryTimer();
-          _revocationPersistRetryAttempts = 0;
+        if (lastSaved) {
+          if (mutationEpochBeforeWrite == _persistMutationEpoch) {
+            _persistDirty = false;
+          }
+          if (revocationGenBeforeWrite == _revokedPersistenceGeneration) {
+            _revokedPersistenceDirty = false;
+            _cancelRevocationPersistRetryTimer();
+            _revocationPersistRetryAttempts = 0;
+          }
         }
       } on MissingPluginException {
         lastSaved = false;
@@ -1097,8 +1102,66 @@ extension CoupleSpaceStorePart02 on CoupleSpaceStore {
     return lastSaved;
   }
 
+  /// `dispose()` 期间的串行最终兜底保存：
+  /// 严守现有 `_flushInFlight` 单飞顺序（等待在途旧写盘结束，避免旧快照覆盖新快照），
+  /// 且在 `_loadFailed` / `_storageFrozen` / `_hasPendingRemoteProjections` 时绝不违规写盘。
+  Future<void> _flushFinalSnapshotOnDispose({
+    required Map<String, dynamic> snapshot,
+    required int mutationEpoch,
+    required int revocationGenBeforeWrite,
+  }) async {
+    final inFlight = _flushInFlight;
+    if (inFlight != null) {
+      try {
+        await inFlight;
+      } catch (_) {}
+    }
+    if (!enableDiskPersistence ||
+        _loadFailed ||
+        _storageFrozen ||
+        _hasPendingRemoteProjections) {
+      return;
+    }
+    try {
+      final payloadJson = await SyncWorkerIsolate.instance.encodeJson(snapshot);
+      if (_loadFailed || _storageFrozen || _hasPendingRemoteProjections) {
+        return;
+      }
+      final raw = await _syncChannel.invokeMapMethod<Object?, Object?>(
+        'saveCoupleSpaceSnapshot',
+        <String, Object?>{'json': payloadJson},
+      );
+      if (raw?['ok'] == true) {
+        if (mutationEpoch == _persistMutationEpoch) {
+          _persistDirty = false;
+        }
+        if (revocationGenBeforeWrite == _revokedPersistenceGeneration) {
+          _revokedPersistenceDirty = false;
+        }
+      }
+    } on MissingPluginException {
+      // 无原生插件测试环境安全忽略
+    } on PlatformException catch (e) {
+      DiagnosticLogService.instance.record(
+        module: 'couple_space',
+        action: 'save_snapshot_dispose',
+        code: e.code,
+      );
+    } catch (e) {
+      DiagnosticLogService.instance.record(
+        module: 'couple_space',
+        action: 'save_snapshot_dispose',
+        code: e.runtimeType.toString(),
+      );
+    }
+  }
+
   void _schedulePersist() {
-    if (!enableDiskPersistence || _disposed || _loadFailed) return;
+    if (!enableDiskPersistence || _disposed || _disposing || _loadFailed) {
+      return;
+    }
+    _persistDirty = true;
+    _persistMutationEpoch += 1;
     if (_storageFrozen) {
       _pendingPersistWhileFrozen = true;
       return;

@@ -125,7 +125,10 @@ extension CoupleLibraryBridgePart03 on CoupleLibraryBridge {
     Uint8List? encryptedBytes;
     final cachedBytes = _pendingEncryptedPhotoBlobs[key];
     if (cachedBytes != null && cachedBytes.length >= 28) {
-      final cachedSha = SyncCryptoHelper.sha256BytesHex(cachedBytes);
+      final cachedSha =
+          cachedBytes.length >= CoupleLibraryBridge._isolateHashThresholdBytes
+          ? await compute(_computeSha256BytesHexIsolate, cachedBytes)
+          : SyncCryptoHelper.sha256BytesHex(cachedBytes);
       final canReuseCached =
           failedPublishedHash.isEmpty || cachedSha != failedPublishedHash;
       if (canReuseCached) {

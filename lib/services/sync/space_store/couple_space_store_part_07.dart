@@ -352,14 +352,64 @@ extension CoupleSpaceStorePart07 on CoupleSpaceStore {
       );
     }
 
-    try {
-      return await _syncNowCore(transport);
-    } finally {
-      // 若同步期间收到 DEVICE_REVOKED，返回前确保轻量独立撤权围栏与断连清凭据落完（不等大快照重试）。
-      if (isCurrentDeviceRevoked || _nativeRevocationMarkerInFlight != null) {
-        await _awaitPendingRevocationFastFence();
+    final spaceId = _space.spaceId;
+    final sessionGen = _transportSessionGeneration;
+    final existing = _syncNowInFlight;
+    if (existing != null &&
+        _syncNowInFlightSpaceId == spaceId &&
+        _syncNowInFlightSessionGen == sessionGen) {
+      _syncNowFollowUpRequested = true;
+      return existing;
+    }
+
+    Future<CoupleSyncRunSummary> runSerial() async {
+      try {
+        var combined = await _syncNowCore(transport);
+        if (_syncNowFollowUpRequested &&
+            _isCurrentSyncSession(spaceId, transport, sessionGen) &&
+            isPaired &&
+            !isOutboundSyncBlocked &&
+            combined.errorMessage == null &&
+            combined.skippedReason == null) {
+          _syncNowFollowUpRequested = false;
+          final followUp = await _syncNowCore(transport);
+          combined = CoupleSyncRunSummary(
+            executed: combined.executed || followUp.executed,
+            pushedOpCount: combined.pushedOpCount + followUp.pushedOpCount,
+            pulledEnvelopeCount:
+                combined.pulledEnvelopeCount + followUp.pulledEnvelopeCount,
+            appliedRemoteOpCount:
+                combined.appliedRemoteOpCount + followUp.appliedRemoteOpCount,
+            blockedSecurityOpCount:
+                combined.blockedSecurityOpCount +
+                followUp.blockedSecurityOpCount,
+            hasPendingRemoteWork: followUp.hasPendingRemoteWork,
+            skippedReason: followUp.skippedReason,
+            errorMessage: followUp.errorMessage,
+          );
+        } else {
+          _syncNowFollowUpRequested = false;
+        }
+        return combined;
+      } finally {
+        // 若同步期间收到 DEVICE_REVOKED，返回前确保轻量独立撤权围栏与断连清凭据落完（不等大快照重试）。
+        if (isCurrentDeviceRevoked || _nativeRevocationMarkerInFlight != null) {
+          await _awaitPendingRevocationFastFence();
+        }
       }
     }
+
+    final future = runSerial();
+    _syncNowInFlight = future;
+    _syncNowInFlightSpaceId = spaceId;
+    _syncNowInFlightSessionGen = sessionGen;
+    return future.whenComplete(() {
+      if (identical(_syncNowInFlight, future)) {
+        _syncNowInFlight = null;
+        _syncNowInFlightSpaceId = '';
+        _syncNowInFlightSessionGen = -1;
+      }
+    });
   }
 
   Future<CoupleSyncRunSummary> _syncNowCore(
@@ -428,6 +478,7 @@ extension CoupleSpaceStorePart07 on CoupleSpaceStore {
     // 2. 按空间+通道+仓库独立分桶游标循环拉取远端密文信封并执行两阶段源项确认。
     var hasMore = true;
     var safetyRounds = 0;
+    var stagnantReplayRounds = 0;
     var truncatedByRoundCap = false;
     var hasPendingRemoteWork = false;
     var anyBatchAuthFailed = false;
@@ -435,6 +486,8 @@ extension CoupleSpaceStorePart07 on CoupleSpaceStore {
 
     while (hasMore && safetyRounds < 32 && isPaired) {
       safetyRounds += 1;
+      final appliedBeforeRound = appliedRemote;
+      final blockedBeforeRound = blockedSecurity;
       final sinceCursor = _lastPullCursorsByTransport[cursorBucketKey];
       final pullRes = await transport.pullEnvelopes(
         sinceCursor: sinceCursor,
@@ -610,11 +663,31 @@ extension CoupleSpaceStorePart07 on CoupleSpaceStore {
       final nextActiveCursor = _lastPullCursorsByTransport[cursorBucketKey];
       final cursorAdvanced =
           nextActiveCursor != null && nextActiveCursor != sinceCursor;
-      hasMore =
-          isPaired &&
-          pullRes.hasMore &&
-          (pullRes.envelopes.isNotEmpty ||
-              (pullRes.pulledSources.isNotEmpty && cursorAdvanced));
+      final bool roundHadNewChanges =
+          appliedRemote > appliedBeforeRound ||
+          blockedSecurity > blockedBeforeRound ||
+          quarantinedAdded;
+      final bool roundStagnantPureReplay =
+          !cursorAdvanced &&
+          !roundHadNewChanges &&
+          !batchAuthFailed &&
+          !pullRes.partialFailure &&
+          !_hasPendingRemoteProjections &&
+          pullRes.envelopes.isNotEmpty;
+      if (roundStagnantPureReplay) {
+        stagnantReplayRounds += 1;
+      } else {
+        stagnantReplayRounds = 0;
+      }
+      if (stagnantReplayRounds >= 2) {
+        hasMore = false;
+      } else {
+        hasMore =
+            isPaired &&
+            pullRes.hasMore &&
+            (pullRes.envelopes.isNotEmpty ||
+                (pullRes.pulledSources.isNotEmpty && cursorAdvanced));
+      }
       if (hasMore && safetyRounds >= 32) {
         truncatedByRoundCap = true;
         hasPendingRemoteWork = true;

@@ -377,6 +377,7 @@ class V124ImportTriagePanel extends StatefulWidget {
     this.triageBatch,
     this.onRetryFailedOnly,
     this.onRetryFailedTask,
+    this.onRetryFailedTaskAsync,
     this.onReselectExpiredSources,
     this.onStartOrganize,
     this.onToggleDateSelectAll,
@@ -394,6 +395,7 @@ class V124ImportTriagePanel extends StatefulWidget {
   final V124TriageBatchViewData? triageBatch;
   final VoidCallback? onRetryFailedOnly;
   final ValueChanged<String>? onRetryFailedTask;
+  final Future<bool> Function(String taskId)? onRetryFailedTaskAsync;
   final VoidCallback? onReselectExpiredSources;
   final VoidCallback? onStartOrganize;
   final ValueChanged<String>? onToggleDateSelectAll;
@@ -409,9 +411,13 @@ class V124ImportTriagePanel extends StatefulWidget {
   State<V124ImportTriagePanel> createState() => _V124ImportTriagePanelState();
 }
 
+enum _RetrySubmitPhase { idle, submitting, submitted }
+
 class _V124ImportTriagePanelState extends State<V124ImportTriagePanel> {
   late bool _showFailures;
-  String? _submittedRetryTaskId;
+  _RetrySubmitPhase _retryPhase = _RetrySubmitPhase.idle;
+  String? _retryBoundTaskId;
+  int _retrySubmitEpoch = 0;
 
   @override
   void initState() {
@@ -425,7 +431,57 @@ class _V124ImportTriagePanelState extends State<V124ImportTriagePanel> {
     if (oldWidget.importReport?.taskId != widget.importReport?.taskId ||
         (oldWidget.importReport?.isRetrying == true &&
             widget.importReport?.isRetrying == false)) {
-      _submittedRetryTaskId = null;
+      _retrySubmitEpoch++;
+      _retryPhase = _RetrySubmitPhase.idle;
+      _retryBoundTaskId = null;
+    }
+  }
+
+  Future<void> _handleRetryTap(V124ImportReportViewData report) async {
+    if (!report.canSubmitRetry) return;
+    final bool sameBoundTask =
+        _retryBoundTaskId != null && _retryBoundTaskId == report.taskId;
+    if (sameBoundTask && _retryPhase != _RetrySubmitPhase.idle) {
+      return;
+    }
+    final asyncCallback = widget.onRetryFailedTaskAsync;
+    if (asyncCallback != null) {
+      final int epoch = ++_retrySubmitEpoch;
+      final String targetTaskId = report.taskId;
+      setState(() {
+        _retryBoundTaskId = targetTaskId;
+        _retryPhase = _RetrySubmitPhase.submitting;
+      });
+      var accepted = false;
+      try {
+        accepted = await asyncCallback(targetTaskId);
+      } catch (_) {
+        accepted = false;
+      }
+      if (!mounted ||
+          _retrySubmitEpoch != epoch ||
+          widget.importReport?.taskId != targetTaskId) {
+        return;
+      }
+      setState(() {
+        if (accepted) {
+          _retryBoundTaskId = targetTaskId;
+          _retryPhase = _RetrySubmitPhase.submitted;
+        } else {
+          _retryBoundTaskId = null;
+          _retryPhase = _RetrySubmitPhase.idle;
+        }
+      });
+      return;
+    }
+    setState(() {
+      _retryBoundTaskId = report.taskId;
+      _retryPhase = _RetrySubmitPhase.submitted;
+    });
+    if (widget.onRetryFailedTask != null) {
+      widget.onRetryFailedTask!(report.taskId);
+    } else {
+      widget.onRetryFailedOnly?.call();
     }
   }
 
@@ -538,36 +594,29 @@ class _V124ImportTriagePanelState extends State<V124ImportTriagePanel> {
                     enabled: true,
                     onTap: () => setState(() => _showFailures = !_showFailures),
                   ),
-                if (widget.onRetryFailedTask != null ||
+                if (widget.onRetryFailedTaskAsync != null ||
+                    widget.onRetryFailedTask != null ||
                     widget.onRetryFailedOnly != null)
                   _buildPillButton(
                     buttonKey: const Key('v124_import_retry_failed_btn'),
                     theme: theme,
                     label: report.isRetrying
                         ? '正在重试…'
+                        : (_retryBoundTaskId == report.taskId &&
+                              _retryPhase == _RetrySubmitPhase.submitting)
+                        ? '正在提交…'
+                        : (_retryBoundTaskId == report.taskId &&
+                              _retryPhase == _RetrySubmitPhase.submitted)
+                        ? '已提交重试'
                         : report.retryableCount > 0
                         ? '重试可定位的 ${report.retryableCount} 张'
                         : '无可自动重试项',
                     primary: report.importedCount == 0 && report.canSubmitRetry,
                     enabled:
                         report.canSubmitRetry &&
-                        (_submittedRetryTaskId == null ||
-                            _submittedRetryTaskId != report.taskId),
-                    onTap: () {
-                      if (!report.canSubmitRetry) return;
-                      if (_submittedRetryTaskId != null &&
-                          _submittedRetryTaskId == report.taskId) {
-                        return;
-                      }
-                      setState(() {
-                        _submittedRetryTaskId = report.taskId;
-                      });
-                      if (widget.onRetryFailedTask != null) {
-                        widget.onRetryFailedTask!(report.taskId);
-                      } else {
-                        widget.onRetryFailedOnly?.call();
-                      }
-                    },
+                        !(_retryBoundTaskId == report.taskId &&
+                            _retryPhase != _RetrySubmitPhase.idle),
+                    onTap: () => _handleRetryTap(report),
                   ),
                 if ((report.hasSourceAuthExpired ||
                         report.nonRetryableFailureCount > 0 ||

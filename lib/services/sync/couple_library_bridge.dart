@@ -253,6 +253,15 @@ class CoupleLibraryBridge {
   final Set<String> _hiddenForMePhotoIds = <String>{};
   final Set<String> _inFlightBlobDownloads = <String>{};
   final _inFlightPhotoBlobDownloads = <String, Future<void>>{};
+  static const int maxConcurrentBlobDownloads = 4;
+  final Map<String, Future<String?>> _inFlightBlobLocalFutures =
+      <String, Future<String?>>{};
+  int _activeBlobDownloads = 0;
+  final Queue<Completer<void>> _blobDownloadWaiters = Queue<Completer<void>>();
+  @visibleForTesting
+  int debugPeakConcurrentBlobDownloads = 0;
+  @visibleForTesting
+  int debugBlobDownloadAttempts = 0;
   final Set<String> _inFlightShaBackfillKeys = <String>{};
   final Set<String> _pendingConfirmedTrashIds = <String>{};
   final _savedPhotoEvidence = <String, int>{};

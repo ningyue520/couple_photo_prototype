@@ -3,8 +3,13 @@ package com.withyou.couple_photo_prototype
 import org.json.JSONArray
 import org.json.JSONObject
 import java.io.BufferedInputStream
+import java.io.ByteArrayOutputStream
 import java.io.File
 import java.io.FileInputStream
+import java.io.FileOutputStream
+import java.nio.file.AtomicMoveNotSupportedException
+import java.nio.file.Files
+import java.nio.file.StandardCopyOption
 import java.security.MessageDigest
 import java.util.UUID
 import kotlin.math.ceil
@@ -265,6 +270,157 @@ object VoiceNoteSupport {
     fun generateVoiceFileName(): String {
         val token = UUID.randomUUID().toString().replace("-", "")
         return "vn_${token}.m4a"
+    }
+
+    /**
+     * 安全读取普通公开语音目录（`user_voice/`）内指定白名单 M4A 文件原始字节：
+     * - 严格校验文件名白名单与 canonical 目录边界（拒绝绝对路径、路径穿越、符号链接越界与暗室路径）；
+     * - 实际读取阶段强制限制上限为 `MAX_VOICE_FILE_BYTES`（2 MiB）并复用 ISO-BMFF M4A 头校验。
+     */
+    fun readPublicVoiceFileBytes(voiceDir: File, voiceFileName: String?): ByteArray? {
+        val safeName = voiceFileName?.trim()
+        if (!isValidVoiceFileName(safeName)) return null
+        val name = safeName!!
+        if (!voiceDir.isDirectory) return null
+        return try {
+            val dirCanon = voiceDir.canonicalFile
+            val rawTarget = File(dirCanon, name)
+            if (Files.isSymbolicLink(rawTarget.toPath())) return null
+            val target = rawTarget.canonicalFile
+            if (target.parentFile != dirCanon || target.name != name || !target.isFile || !target.canRead()) {
+                return null
+            }
+            val declaredLen = target.length()
+            if (declaredLen < 12L || declaredLen > MAX_VOICE_FILE_BYTES.toLong()) {
+                return null
+            }
+            val out = ByteArrayOutputStream(minOf(declaredLen.toInt(), MAX_VOICE_FILE_BYTES))
+            val buf = ByteArray(IO_BUFFER_SIZE)
+            var totalRead = 0
+            BufferedInputStream(FileInputStream(target), IO_BUFFER_SIZE).use { input ->
+                while (true) {
+                    val remainingAllowed = (MAX_VOICE_FILE_BYTES + 1) - totalRead
+                    if (remainingAllowed <= 0) return null
+                    val n = input.read(buf, 0, minOf(buf.size, remainingAllowed))
+                    if (n <= 0) break
+                    totalRead += n
+                    if (totalRead > MAX_VOICE_FILE_BYTES) {
+                        return null
+                    }
+                    out.write(buf, 0, n)
+                }
+            }
+            val bytes = out.toByteArray()
+            if (bytes.size < 12 || bytes.size > MAX_VOICE_FILE_BYTES || !isValidM4aHeader(bytes)) {
+                return null
+            }
+            bytes
+        } catch (_: Throwable) {
+            null
+        }
+    }
+
+    /**
+     * 将已解密的伴侣语音字节安全原子写入普通公开语音目录（`user_voice/`）：
+     * - 严格校验白名单文件名、`12..MAX_VOICE_FILE_BYTES` 长度与 M4A 文件头；
+     * - 拒绝路径穿越、符号链接目标与暗室路径；
+     * - 使用同目录临时文件 + `fd.sync()` + 原子替换；任何失败均清理临时文件并保留旧文件不受损。
+     * - 若目标已存在且 `allowOverwriteDifferentContent == false`，仅在内容摘要一致时幂等成功，不同内容拒绝覆盖防冲突。
+     */
+    fun writePublicVoiceFileBytes(
+        voiceDir: File,
+        voiceFileName: String?,
+        bytes: ByteArray?,
+        allowOverwriteDifferentContent: Boolean = true,
+        atomicReplace: ((File, File) -> Boolean)? = null,
+    ): Boolean {
+        val safeName = voiceFileName?.trim()
+        if (!isValidVoiceFileName(safeName)) return false
+        val name = safeName!!
+        if (bytes == null || bytes.size < 12 || bytes.size > MAX_VOICE_FILE_BYTES) {
+            return false
+        }
+        if (!isValidM4aHeader(bytes)) return false
+        var tmpFile: File? = null
+        return try {
+            if (!voiceDir.exists() && !voiceDir.mkdirs() && !voiceDir.isDirectory) {
+                return false
+            }
+            if (!voiceDir.isDirectory) return false
+            val dirCanon = voiceDir.canonicalFile
+            val rawTarget = File(dirCanon, name)
+            if (Files.isSymbolicLink(rawTarget.toPath())) return false
+            if (rawTarget.exists() && !rawTarget.isFile) return false
+            val target = rawTarget.canonicalFile
+            if (target.parentFile != dirCanon || target.name != name) {
+                return false
+            }
+            if (target.isFile) {
+                val existingMatches = try {
+                    target.length() == bytes.size.toLong() && sha256Hex(target) == sha256Hex(bytes)
+                } catch (_: Throwable) {
+                    false
+                }
+                if (existingMatches) {
+                    return true
+                }
+                if (!allowOverwriteDifferentContent) {
+                    return false
+                }
+            }
+            val token = UUID.randomUUID().toString().replace("-", "")
+            val candidateTmp = File(dirCanon, ".$name.$token.tmp")
+            tmpFile = candidateTmp
+            FileOutputStream(candidateTmp).use { out ->
+                out.write(bytes)
+                out.flush()
+                out.fd.sync()
+            }
+            val replaced = if (atomicReplace != null) {
+                atomicReplace(candidateTmp, target)
+            } else {
+                replaceFileAtomically(candidateTmp, target)
+            }
+            if (!replaced) {
+                return false
+            }
+            tmpFile = null
+            true
+        } catch (_: Throwable) {
+            false
+        } finally {
+            tmpFile?.let { stale ->
+                try {
+                    if (stale.exists()) stale.delete()
+                } catch (_: Throwable) {
+                }
+            }
+        }
+    }
+
+    private fun replaceFileAtomically(source: File, target: File): Boolean {
+        return try {
+            Files.move(
+                source.toPath(),
+                target.toPath(),
+                StandardCopyOption.REPLACE_EXISTING,
+                StandardCopyOption.ATOMIC_MOVE,
+            )
+            true
+        } catch (_: AtomicMoveNotSupportedException) {
+            try {
+                Files.move(
+                    source.toPath(),
+                    target.toPath(),
+                    StandardCopyOption.REPLACE_EXISTING,
+                )
+                true
+            } catch (_: Throwable) {
+                false
+            }
+        } catch (_: Throwable) {
+            false
+        }
     }
 
     /** 计算文件 64 位小写 SHA-256 十六进制摘要。 */

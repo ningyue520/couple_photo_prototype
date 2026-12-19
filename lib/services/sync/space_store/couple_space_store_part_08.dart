@@ -717,7 +717,7 @@ extension CoupleSpaceStorePart08 on CoupleSpaceStore {
       signalSenderDeviceId: _myDeviceId,
     );
     _coViewState = nextState;
-    _notify();
+    _notifyTransient();
 
     if (!_canSendRealtimeCoViewSignal(_transport)) {
       return false;
@@ -748,7 +748,7 @@ extension CoupleSpaceStorePart08 on CoupleSpaceStore {
       signalSenderDeviceId: _myDeviceId,
     );
     _coViewState = ackState;
-    _notify();
+    _notifyTransient();
     final transport = _transport;
     if (!_canSendRealtimeCoViewSignal(transport)) return false;
     return transport!.sendCoViewSignal(ackState);
@@ -781,7 +781,7 @@ extension CoupleSpaceStorePart08 on CoupleSpaceStore {
       participantDeviceIds: remaining,
       signalSenderDeviceId: _myDeviceId,
     );
-    _notify();
+    _notifyTransient();
     final transport = _transport;
     if (!_canSendRealtimeCoViewSignal(transport)) return false;
     return transport!.sendCoViewSignal(leaveSignal);
@@ -913,7 +913,7 @@ extension CoupleSpaceStorePart08 on CoupleSpaceStore {
       signalSenderDeviceId: _myDeviceId,
     );
     _coViewState = next;
-    _notify();
+    _notifyTransient();
 
     if (_canSendRealtimeCoViewSignal(_transport)) {
       await _transport!.sendCoViewSignal(next);
@@ -1012,7 +1012,7 @@ extension CoupleSpaceStorePart08 on CoupleSpaceStore {
       signalSenderDeviceId: _myDeviceId,
     );
     _coViewState = next;
-    _notify();
+    _notifyTransient();
 
     if (!_canSendRealtimeCoViewSignal(_transport)) {
       return false;

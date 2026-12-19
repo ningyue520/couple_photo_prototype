@@ -1,22 +1,90 @@
 part of '../couple_library_bridge.dart';
 
 extension CoupleLibraryBridgePart04 on CoupleLibraryBridge {
+  Future<void> _acquireBlobDownloadSlot() async {
+    if (_activeBlobDownloads <
+        CoupleLibraryBridge.maxConcurrentBlobDownloads) {
+      _activeBlobDownloads += 1;
+      if (_activeBlobDownloads > debugPeakConcurrentBlobDownloads) {
+        debugPeakConcurrentBlobDownloads = _activeBlobDownloads;
+      }
+      return;
+    }
+    final waiter = Completer<void>();
+    _blobDownloadWaiters.addLast(waiter);
+    await waiter.future;
+  }
+
+  void _releaseBlobDownloadSlot() {
+    if (_blobDownloadWaiters.isNotEmpty) {
+      final next = _blobDownloadWaiters.removeFirst();
+      if (!next.isCompleted) {
+        next.complete();
+      }
+      return;
+    }
+    if (_activeBlobDownloads > 0) {
+      _activeBlobDownloads -= 1;
+    }
+  }
+
+  bool _isDownloadedPhotoStillAuthorized({
+    required String sourceSpace,
+    required int sourceKeyVersion,
+    required String blobHash,
+    required SyncBlobTier tier,
+    required String? linkedPhotoId,
+  }) {
+    if (_disposed ||
+        !_isCurrentSpace(sourceSpace) ||
+        !coupleSpaceStore.isPaired ||
+        coupleSpaceStore.space.spaceKeyVersion != sourceKeyVersion) {
+      return false;
+    }
+    final myId = coupleSpaceStore.myMemberId.trim();
+    if (linkedPhotoId != null && linkedPhotoId.isNotEmpty) {
+      final current = coupleSpaceStore.mergeEngine.photoForMedia(linkedPhotoId);
+      if (current == null ||
+          current.isTrashed ||
+          current.layer != SpaceIsolationLayer.shared ||
+          !current.isVisibleTo(myId)) {
+        return false;
+      }
+      final matchesHash =
+          current.sha256 == blobHash ||
+          (tier == SyncBlobTier.thumbnail && current.thumbBlobHash == blobHash) ||
+          (tier == SyncBlobTier.original && current.originalBlobHash == blobHash) ||
+          (tier == SyncBlobTier.motion && current.motionBlobHash == blobHash);
+      if (!matchesHash) return false;
+      return true;
+    }
+    final matched = _findSyncedRecordByBlobKey(blobHash);
+    if (matched != null) {
+      if (matched.isTrashed ||
+          matched.layer != SpaceIsolationLayer.shared ||
+          !matched.isVisibleTo(myId)) {
+        return false;
+      }
+    }
+    return true;
+  }
+
   /// V11.1 / R3：确保远端同步照片的缩略图/原图 Blob 解密落盘，并注册给 `PhotoImageProviders` 即刻显示。
   /// 当下载命中明确 `not_found`/404 且本机持有可用源图时，自动标记该失效哈希并触发重传替换自愈。
   Future<String?> ensureSyncedPhotoBlobLocal({
     required String blobKey,
     SyncBlobTier tier = SyncBlobTier.thumbnail,
     bool checkDisk = false,
-  }) async {
+  }) {
     final cleanKey = blobKey.trim().toLowerCase();
     if (cleanKey.isEmpty || CoupleLibraryBridge._isUnsafeText(cleanKey)) {
-      return null;
+      return Future<String?>.value(null);
     }
     final String safeBlobHash =
         CoupleLibraryBridge._nativeSafeSyncBlobKeyRegex.hasMatch(cleanKey)
         ? cleanKey
         : CoupleSpaceStore.canonicalChunkBlobHash(cleanKey);
-    if (safeBlobHash.isEmpty) return null;
+    if (safeBlobHash.isEmpty) return Future<String?>.value(null);
 
     final already = tier == SyncBlobTier.original
         ? (PhotoImageProviders.hasCachedSyncBlobOriginal(cleanKey)
@@ -29,8 +97,45 @@ extension CoupleLibraryBridgePart04 on CoupleLibraryBridge {
             cleanKey,
             preferOriginal: false,
           );
-    if (!checkDisk && already != null && already.isNotEmpty) return already;
+    if (!checkDisk && already != null && already.isNotEmpty) {
+      return Future<String?>.value(already);
+    }
 
+    final spaceId = coupleSpaceStore.space.spaceId.trim();
+    final keyVersion = coupleSpaceStore.space.spaceKeyVersion;
+    final linkedRecord = _findSyncedRecordByBlobKey(safeBlobHash);
+    final dedupKey =
+        '$spaceId|$keyVersion|${tier.storageValue}|$safeBlobHash|${linkedRecord?.photoId ?? ''}|${linkedRecord?.sha256 ?? ''}|${linkedRecord?.motionBlobHash ?? ''}|${checkDisk ? 1 : 0}';
+    final existing = _inFlightBlobLocalFutures[dedupKey];
+    if (existing != null) {
+      return existing;
+    }
+
+    late final Future<String?> future;
+    future = _ensureSyncedPhotoBlobLocalCore(
+      cleanKey: cleanKey,
+      safeBlobHash: safeBlobHash,
+      tier: tier,
+      sourceSpace: spaceId,
+      sourceKeyVersion: keyVersion,
+      linkedRecord: linkedRecord,
+    ).whenComplete(() {
+      if (identical(_inFlightBlobLocalFutures[dedupKey], future)) {
+        _inFlightBlobLocalFutures.remove(dedupKey);
+      }
+    });
+    _inFlightBlobLocalFutures[dedupKey] = future;
+    return future;
+  }
+
+  Future<String?> _ensureSyncedPhotoBlobLocalCore({
+    required String cleanKey,
+    required String safeBlobHash,
+    required SyncBlobTier tier,
+    required String sourceSpace,
+    required int sourceKeyVersion,
+    required SyncPhotoRecord? linkedRecord,
+  }) async {
     // A cached original can render a thumbnail offline without another download.
     for (final cacheTier in <SyncBlobTier>[
       tier,
@@ -48,6 +153,15 @@ extension CoupleLibraryBridgePart04 on CoupleLibraryBridge {
         if ((resolved?['exists'] as bool?) == true) {
           final path = (resolved?['path'] as String?)?.trim() ?? '';
           if (path.isNotEmpty) {
+            if (!_isDownloadedPhotoStillAuthorized(
+              sourceSpace: sourceSpace,
+              sourceKeyVersion: sourceKeyVersion,
+              blobHash: safeBlobHash,
+              tier: tier,
+              linkedPhotoId: linkedRecord?.photoId,
+            )) {
+              return null;
+            }
             PhotoImageProviders.registerSyncBlobFile(
               cleanKey,
               path,
@@ -68,35 +182,48 @@ extension CoupleLibraryBridgePart04 on CoupleLibraryBridge {
       } catch (_) {}
     }
 
-    // 2. 通过活跃同步通道拉取加密 Blob -> 解密 -> 写盘
+    // 2. 通过活跃同步通道拉取加密 Blob -> 解密 -> 写盘（受全局最大并发 4 信号量保护）
     if (!coupleSpaceStore.isPaired ||
-        coupleSpaceStore.activeTransport == null) {
+        coupleSpaceStore.activeTransport == null ||
+        !_isCurrentSpace(sourceSpace)) {
       return null;
     }
+    await _acquireBlobDownloadSlot();
     final remoteBlobHash = safeBlobHash;
     final dlQueueKey = 'dl:$safeBlobHash|${tier.storageValue}';
-    final linkedRecord = _findSyncedRecordByBlobKey(safeBlobHash);
-    final dlTitle = (linkedRecord?.caption.trim().isNotEmpty == true)
-        ? linkedRecord!.caption.trim()
-        : (linkedRecord?.location.trim().isNotEmpty == true
-              ? linkedRecord!.location.trim()
-              : '伴侣传来的照片');
-    _transferQueueTracker.markTransferring(
-      itemKey: dlQueueKey,
-      photoId: linkedRecord?.photoId ?? cleanKey,
-      albumId: linkedRecord?.albumId ?? '',
-      displayTitle: dlTitle,
-      tier: tier,
-      direction: SyncTransferDirection.download,
-      totalBytes: tier == SyncBlobTier.original
-          ? (linkedRecord?.fileSizeBytes ?? 0)
-          : 0,
-    );
     var dlCompleted = false;
+    var markedTransferring = false;
     String? dlErrCode;
     String? dlErrMessage;
     try {
-      final sourceSpace = coupleSpaceStore.space.spaceId;
+      if (!_isDownloadedPhotoStillAuthorized(
+            sourceSpace: sourceSpace,
+            sourceKeyVersion: sourceKeyVersion,
+            blobHash: remoteBlobHash,
+            tier: tier,
+            linkedPhotoId: linkedRecord?.photoId,
+          ) ||
+          coupleSpaceStore.activeTransport == null) {
+        return null;
+      }
+      final dlTitle = (linkedRecord?.caption.trim().isNotEmpty == true)
+          ? linkedRecord!.caption.trim()
+          : (linkedRecord?.location.trim().isNotEmpty == true
+                ? linkedRecord!.location.trim()
+                : '伴侣传来的照片');
+      markedTransferring = true;
+      _transferQueueTracker.markTransferring(
+        itemKey: dlQueueKey,
+        photoId: linkedRecord?.photoId ?? cleanKey,
+        albumId: linkedRecord?.albumId ?? '',
+        displayTitle: dlTitle,
+        tier: tier,
+        direction: SyncTransferDirection.download,
+        totalBytes: tier == SyncBlobTier.original
+            ? (linkedRecord?.fileSizeBytes ?? 0)
+            : 0,
+      );
+      debugBlobDownloadAttempts += 1;
       final res = await coupleSpaceStore.downloadEncryptedBlob(
         blobHash: remoteBlobHash,
         tier: tier,
@@ -139,6 +266,16 @@ extension CoupleLibraryBridgePart04 on CoupleLibraryBridge {
         }
         return null;
       }
+      if (!_isDownloadedPhotoStillAuthorized(
+        sourceSpace: sourceSpace,
+        sourceKeyVersion: sourceKeyVersion,
+        blobHash: remoteBlobHash,
+        tier: tier,
+        linkedPhotoId: linkedRecord?.photoId,
+      )) {
+        dlErrCode = 'revoked_or_space_changed';
+        return null;
+      }
       final fastPath = await coupleSpaceStore.decryptAndPersistMediaBlob(
         blobHash: safeBlobHash,
         tier: CoupleLibraryBridge._nativeWireTier(tier),
@@ -146,6 +283,16 @@ extension CoupleLibraryBridgePart04 on CoupleLibraryBridge {
         verifyOriginalSha256: tier == SyncBlobTier.original,
       );
       if (fastPath != null && fastPath.isNotEmpty) {
+        if (!_isDownloadedPhotoStillAuthorized(
+          sourceSpace: sourceSpace,
+          sourceKeyVersion: sourceKeyVersion,
+          blobHash: remoteBlobHash,
+          tier: tier,
+          linkedPhotoId: linkedRecord?.photoId,
+        )) {
+          dlErrCode = 'revoked_or_space_changed';
+          return null;
+        }
         PhotoImageProviders.registerSyncBlobFile(
           cleanKey,
           fastPath,
@@ -175,9 +322,22 @@ extension CoupleLibraryBridgePart04 on CoupleLibraryBridge {
         dlErrCode = 'decrypt_failed';
         return null;
       }
-      final contentSha256 = SyncCryptoHelper.sha256BytesHex(plain);
+      final contentSha256 =
+          plain.length >= CoupleLibraryBridge._isolateHashThresholdBytes
+          ? await compute(_computeSha256BytesHexIsolate, plain)
+          : SyncCryptoHelper.sha256BytesHex(plain);
       if (tier == SyncBlobTier.original && contentSha256 != safeBlobHash) {
         dlErrCode = 'hash_mismatch';
+        return null;
+      }
+      if (!_isDownloadedPhotoStillAuthorized(
+        sourceSpace: sourceSpace,
+        sourceKeyVersion: sourceKeyVersion,
+        blobHash: remoteBlobHash,
+        tier: tier,
+        linkedPhotoId: linkedRecord?.photoId,
+      )) {
+        dlErrCode = 'revoked_or_space_changed';
         return null;
       }
       try {
@@ -185,7 +345,7 @@ extension CoupleLibraryBridgePart04 on CoupleLibraryBridge {
             .invokeMapMethod<Object?, Object?>(
               'writeSyncBlob',
               <String, Object?>{
-                'spaceId': coupleSpaceStore.space.spaceId,
+                'spaceId': sourceSpace,
                 'blobHash': safeBlobHash,
                 'tier': CoupleLibraryBridge._nativeWireTier(tier),
                 'contentSha256': contentSha256,
@@ -194,6 +354,16 @@ extension CoupleLibraryBridgePart04 on CoupleLibraryBridge {
             );
         final path = (written?['path'] as String?)?.trim() ?? '';
         if (path.isNotEmpty) {
+          if (!_isDownloadedPhotoStillAuthorized(
+            sourceSpace: sourceSpace,
+            sourceKeyVersion: sourceKeyVersion,
+            blobHash: remoteBlobHash,
+            tier: tier,
+            linkedPhotoId: linkedRecord?.photoId,
+          )) {
+            dlErrCode = 'revoked_or_space_changed';
+            return null;
+          }
           PhotoImageProviders.registerSyncBlobFile(
             cleanKey,
             path,
@@ -220,7 +390,8 @@ extension CoupleLibraryBridgePart04 on CoupleLibraryBridge {
       }
       return null;
     } finally {
-      if (!dlCompleted && !_disposed) {
+      _releaseBlobDownloadSlot();
+      if (markedTransferring && !dlCompleted && !_disposed) {
         _transferQueueTracker.markFailed(
           itemKey: dlQueueKey,
           reason: SyncTransferQueueTracker.friendlyFailureMessage(

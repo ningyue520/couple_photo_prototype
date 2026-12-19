@@ -90,12 +90,15 @@ class MemoryInteractionStore extends ChangeNotifier {
   int _reloadEpoch = 0;
   int _revision = 0;
   bool _hasDiscoveredFlip = false;
+  bool _isLoaded = false;
   bool _loadFailed = false;
   bool _storageFrozen = false;
   bool _pendingWriteWhileFrozen = false;
   bool _disposed = false;
 
   bool get hasDiscoveredFlip => _hasDiscoveredFlip;
+  bool get isLoaded => _isLoaded;
+  bool get loadFailed => _loadFailed;
   bool get isStorageFrozen => _storageFrozen;
 
   /// A dependent checkpoint can commit only after this snapshot is durable.
@@ -347,6 +350,7 @@ class MemoryInteractionStore extends ChangeNotifier {
     _version = 0;
     _persistedVersion = 0;
     _revision++;
+    _isLoaded = false;
     _loadFailed = false;
     _loadFuture = null;
     if (!_disposed) {
@@ -367,8 +371,10 @@ class MemoryInteractionStore extends ChangeNotifier {
   Future<void> _load() async {
     try {
       await _read();
+      _isLoaded = true;
       _loadFailed = false;
     } catch (_) {
+      _isLoaded = false;
       _loadFailed = true;
       _loadFuture = null;
       rethrow;

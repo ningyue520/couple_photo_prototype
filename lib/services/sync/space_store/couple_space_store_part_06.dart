@@ -494,7 +494,7 @@ extension CoupleSpaceStorePart06 on CoupleSpaceStore {
         event.toAuditEntry(),
         isSoloMode: !isPaired,
       );
-      _notify();
+      _notifyTransient();
     });
 
     _connStateSub = transport.connectionStateStream.listen((state) {
@@ -503,7 +503,7 @@ extension CoupleSpaceStorePart06 on CoupleSpaceStore {
 
     _peersSub = transport.discoveredPeers.listen((peers) {
       _discoveredPeers = List<SyncPeerPresence>.unmodifiable(peers);
-      _notify();
+      _notifyTransient();
     });
 
     _envelopeSub = transport.inboundEnvelopes.listen((envelope) {

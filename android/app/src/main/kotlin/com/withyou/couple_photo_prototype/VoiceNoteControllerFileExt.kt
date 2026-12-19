@@ -6,6 +6,7 @@ import io.flutter.plugin.common.MethodCall
 import io.flutter.plugin.common.MethodChannel
 import java.io.File
 import java.io.FileOutputStream
+import java.util.concurrent.atomic.AtomicBoolean
 
 /**
  * V12.1 C-08 `VoiceNoteController` 声纹采样与公开语音文件 I/O 扩展（保持主控制器 `<= 1,300` 行）。
@@ -74,6 +75,100 @@ internal fun VoiceNoteController.handleExtractWaveform(
             ),
         )
     }
+}
+
+internal fun VoiceNoteController.handleReadVoiceFileBytes(
+    voiceFileName: String?,
+    result: MethodChannel.Result,
+) {
+    val replied = AtomicBoolean(false)
+    fun finishOnce(payload: ByteArray?) {
+        if (!replied.compareAndSet(false, true)) return
+        runOnMainThread { result.success(payload) }
+    }
+
+    val clean = voiceFileName?.trim()
+    if (!VoiceNoteSupport.isValidVoiceFileName(clean)) {
+        finishOnce(null)
+        return
+    }
+    val safeName = clean!!
+    try {
+        ioExecutor.execute {
+            val bytes = try {
+                storageGate.withSharedAccess {
+                    VoiceNoteSupport.readPublicVoiceFileBytes(voiceDir, safeName)
+                }
+            } catch (_: Throwable) {
+                null
+            }
+            finishOnce(bytes)
+        }
+    } catch (_: Throwable) {
+        finishOnce(null)
+    }
+}
+
+internal fun VoiceNoteController.handleWriteVoiceFileBytes(
+    voiceFileName: String?,
+    rawBytes: Any?,
+    result: MethodChannel.Result,
+) {
+    val replied = AtomicBoolean(false)
+    fun finishOnce(ok: Boolean) {
+        if (!replied.compareAndSet(false, true)) return
+        runOnMainThread { result.success(ok) }
+    }
+
+    val clean = voiceFileName?.trim()
+    if (!VoiceNoteSupport.isValidVoiceFileName(clean)) {
+        finishOnce(false)
+        return
+    }
+    val bytes = decodeVoiceByteArgument(rawBytes)
+    if (bytes == null || bytes.size < 12 || bytes.size > VoiceNoteSupport.MAX_VOICE_FILE_BYTES) {
+        finishOnce(false)
+        return
+    }
+    val safeName = clean!!
+    stopPublicPlaybackIfMatching(safeName, reason = "overwritten")
+    try {
+        ioExecutor.execute {
+            val ok = try {
+                storageGate.withSharedAccess {
+                    if (activeRecordingTempName == safeName) {
+                        false
+                    } else {
+                        VoiceNoteSupport.writePublicVoiceFileBytes(
+                            voiceDir = voiceDir,
+                            voiceFileName = safeName,
+                            bytes = bytes,
+                        )
+                    }
+                }
+            } catch (_: Throwable) {
+                false
+            }
+            finishOnce(ok)
+        }
+    } catch (_: Throwable) {
+        finishOnce(false)
+    }
+}
+
+private fun decodeVoiceByteArgument(raw: Any?): ByteArray? {
+    if (raw is ByteArray) return raw
+    if (raw is List<*>) {
+        if (raw.isEmpty() || raw.size > VoiceNoteSupport.MAX_VOICE_FILE_BYTES) return null
+        val out = ByteArray(raw.size)
+        for (i in raw.indices) {
+            val v = (raw[i] as? Number)?.toInt() ?: return null
+            if (v < 0 || v > 255) return null
+            out[i] = v.toByte()
+        }
+        return out
+    }
+    return null
 }
 
 internal fun VoiceNoteController.handleDeleteVoiceFile(

@@ -263,6 +263,15 @@ class VoiceNoteController(
                 val voiceFileName = call.argument<String>("voiceFileName")
                 handleDeleteVoiceFile(voiceFileName, result)
             }
+            "readVoiceFileBytes" -> {
+                val voiceFileName = call.argument<String>("voiceFileName")
+                handleReadVoiceFileBytes(voiceFileName, result)
+            }
+            "writeVoiceFileBytes" -> {
+                val voiceFileName = call.argument<String>("voiceFileName")
+                val rawBytes = call.argument<Any?>("bytes")
+                handleWriteVoiceFileBytes(voiceFileName, rawBytes, result)
+            }
             "pruneOrphanVoiceFiles" -> {
                 val rawList = call.argument<List<*>>("referencedFileNames")
                     ?.mapNotNull { it as? String }

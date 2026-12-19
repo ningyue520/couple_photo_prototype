@@ -181,6 +181,16 @@ class CoupleSpaceStore extends ChangeNotifier {
   Future<bool>? _flushInFlight;
   bool _flushFollowUpNeeded = false;
   bool _flushFollowUpUrgent = false;
+  bool _persistDirty = false;
+  int _persistMutationEpoch = 0;
+  bool _disposing = false;
+  Future<void>? _inboundEnvelopeTail;
+  int _inboundQueueDepth = 0;
+  static const int _maxInboundQueueDepth = 512;
+  Future<CoupleSyncRunSummary>? _syncNowInFlight;
+  int _syncNowInFlightSessionGen = -1;
+  String _syncNowInFlightSpaceId = '';
+  bool _syncNowFollowUpRequested = false;
   static const List<Duration> _revocationPersistRetryDelays = <Duration>[
     Duration(milliseconds: 250),
     Duration(milliseconds: 500),
@@ -905,12 +915,43 @@ class CoupleSpaceStore extends ChangeNotifier {
 
   @override
   void dispose() {
+    final bool needsFinalPersist =
+        enableDiskPersistence &&
+        !_disposed &&
+        !_loadFailed &&
+        !_storageFrozen &&
+        !_hasPendingRemoteProjections &&
+        (_persistDirty ||
+            _persistDebounceTimer != null ||
+            _flushFollowUpNeeded ||
+            _flushFollowUpUrgent ||
+            _revokedPersistenceDirty);
+    Map<String, dynamic>? finalSnapshot;
+    int finalEpoch = _persistMutationEpoch;
+    int finalRevocationGen = _revokedPersistenceGeneration;
+    if (needsFinalPersist) {
+      try {
+        finalSnapshot = exportPersistenceSnapshot();
+      } catch (_) {
+        finalSnapshot = null;
+      }
+    }
+    _disposing = true;
     _disposed = true;
     _lifecycleGeneration += 1;
     _desiredForeground = false;
     _transportSessionGeneration += 1;
     _persistDebounceTimer?.cancel();
     _persistDebounceTimer = null;
+    if (finalSnapshot != null) {
+      unawaited(
+        _flushFinalSnapshotOnDispose(
+          snapshot: finalSnapshot,
+          mutationEpoch: finalEpoch,
+          revocationGenBeforeWrite: finalRevocationGen,
+        ),
+      );
+    }
     _cancelRevocationPersistRetryTimer();
     final envSub = _envelopeSub;
     final coViewSub = _coViewSub;

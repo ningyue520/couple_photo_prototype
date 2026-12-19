@@ -5,8 +5,93 @@ extension CoupleSpaceStorePart10 on CoupleSpaceStore {
     SyncEnvelopeV1 envelope, {
     required CoupleSyncTransport transport,
     bool fromOfflinePull = false,
+  }) {
+    if (_disposed || !_isCurrentSyncContext(envelope.spaceId, transport)) {
+      return Future<({int applied, int blocked, bool authFailed})>.value((
+        applied: 0,
+        blocked: 0,
+        authFailed: false,
+      ));
+    }
+    if (!fromOfflinePull &&
+        _inboundQueueDepth >= CoupleSpaceStore._maxInboundQueueDepth) {
+      DiagnosticLogService.instance.record(
+        module: 'couple_space',
+        action: 'inbound_queue_overflow',
+        code: 'queue_limit_reached',
+      );
+      return Future<({int applied, int blocked, bool authFailed})>.value((
+        applied: 0,
+        blocked: 1,
+        authFailed: false,
+      ));
+    }
+    final capturedSpaceId = envelope.spaceId;
+    final capturedSessionGen = _transportSessionGeneration;
+    final completer =
+        Completer<({int applied, int blocked, bool authFailed})>();
+    _inboundQueueDepth += 1;
+    final previous = _inboundEnvelopeTail;
+    Future<void> runItem() async {
+      try {
+        if (_disposed ||
+            !_isCurrentSyncSession(
+              capturedSpaceId,
+              transport,
+              capturedSessionGen,
+            )) {
+          completer.complete((applied: 0, blocked: 0, authFailed: false));
+          return;
+        }
+        final stats = await _handleInboundEnvelopeSerial(
+          envelope,
+          transport: transport,
+          fromOfflinePull: fromOfflinePull,
+          expectedSessionGen: capturedSessionGen,
+        );
+        completer.complete(stats);
+      } catch (error) {
+        DiagnosticLogService.instance.record(
+          module: 'couple_space',
+          action: 'inbound_envelope',
+          code: error.runtimeType.toString(),
+        );
+        if (!completer.isCompleted) {
+          completer.complete((applied: 0, blocked: 1, authFailed: false));
+        }
+      } finally {
+        _inboundQueueDepth = (_inboundQueueDepth - 1).clamp(
+          0,
+          CoupleSpaceStore._maxInboundQueueDepth + 64,
+        );
+      }
+    }
+
+    late final Future<void> nextTail;
+    nextTail = (previous == null
+            ? runItem()
+            : previous.catchError((Object _, StackTrace _) {}).then((_) => runItem()))
+        .whenComplete(() {
+          if (identical(_inboundEnvelopeTail, nextTail)) {
+            _inboundEnvelopeTail = null;
+          }
+        });
+    _inboundEnvelopeTail = nextTail;
+    return completer.future;
+  }
+
+  Future<({int applied, int blocked, bool authFailed})>
+  _handleInboundEnvelopeSerial(
+    SyncEnvelopeV1 envelope, {
+    required CoupleSyncTransport transport,
+    bool fromOfflinePull = false,
+    required int expectedSessionGen,
   }) async {
-    if (!_isCurrentSyncContext(envelope.spaceId, transport)) {
+    if (!_isCurrentSyncSession(
+      envelope.spaceId,
+      transport,
+      expectedSessionGen,
+    )) {
       return (applied: 0, blocked: 0, authFailed: false);
     }
     if (envelope.senderDeviceId == _myDeviceId) {
@@ -48,14 +133,22 @@ extension CoupleSpaceStorePart10 on CoupleSpaceStore {
     try {
       ops = await _openEnvelope(envelope);
     } on SyncEnvelopeAuthException catch (e) {
-      if (!_isCurrentSyncContext(envelope.spaceId, transport)) {
+      if (!_isCurrentSyncSession(
+        envelope.spaceId,
+        transport,
+        expectedSessionGen,
+      )) {
         return (applied: 0, blocked: 0, authFailed: false);
       }
       _setAttention('收到无法通过 E2EE 验签的同步包：${e.message}');
       return (applied: 0, blocked: 1, authFailed: true);
     }
 
-    if (!_isCurrentSyncContext(envelope.spaceId, transport)) {
+    if (!_isCurrentSyncSession(
+      envelope.spaceId,
+      transport,
+      expectedSessionGen,
+    )) {
       return (applied: 0, blocked: 0, authFailed: false);
     }
 
