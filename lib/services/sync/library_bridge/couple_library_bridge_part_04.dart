@@ -52,6 +52,10 @@ extension CoupleLibraryBridgePart04 on CoupleLibraryBridge {
       }
       final matchesHash =
           current.sha256 == blobHash ||
+          CoupleSpaceStore.canonicalChunkBlobHash(current.photoId) == blobHash ||
+          current.aliasPhotoIds.any(
+            (alias) => CoupleSpaceStore.canonicalChunkBlobHash(alias) == blobHash,
+          ) ||
           (tier == SyncBlobTier.thumbnail && current.thumbBlobHash == blobHash) ||
           (tier == SyncBlobTier.original && current.originalBlobHash == blobHash) ||
           (tier == SyncBlobTier.motion && current.motionBlobHash == blobHash);

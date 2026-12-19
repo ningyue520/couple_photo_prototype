@@ -124,6 +124,7 @@ Future<void> _pumpFrames(WidgetTester tester, [int totalMs = 420]) async {
 
 /// 统一仿真原生存储（支持 `read/write` 与 `readDetailed/writeDetailed` + `enterStorageFreeze/exitStorageFreeze` 闸门语义）。
 class _FakeNativeStorage {
+  _FakeNativeMedia? mediaDelegate;
   final Map<String, String> files = <String, String>{};
   final List<String> callLog = <String>[];
   int freezeDepth = 0;
@@ -199,6 +200,12 @@ class _FakeNativeStorage {
         }
         files[fileName] = args['content'] as String;
         return <String, Object?>{'ok': true};
+      case 'runStorageHealthAudit':
+      case 'getDeviceMemoryTier':
+        if (mediaDelegate != null) {
+          return mediaDelegate!._handleCall(call);
+        }
+        throw MissingPluginException('Unhandled storage method: ${call.method}');
       default:
         throw MissingPluginException('Unhandled storage method: ${call.method}');
     }
@@ -597,8 +604,10 @@ void main() {
 
   setUp(() async {
     tempDir = await Directory.systemTemp.createTemp('v70_acceptance_');
-    fakeStorage = _FakeNativeStorage()..install();
     fakeMedia = _FakeNativeMedia()..install();
+    fakeStorage = _FakeNativeStorage()
+      ..mediaDelegate = fakeMedia
+      ..install();
     fakeVault = _FakeNativeVault()..install();
     _installPassiveChannels();
     PhotoImageProviders.clearProviderCache(clearImageCache: true);

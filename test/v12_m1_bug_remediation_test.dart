@@ -17,13 +17,13 @@ import 'package:couple_photo_prototype/services/sync/lan_realtime_transport.dart
 import 'package:couple_photo_prototype/services/vault_service.dart';
 import 'package:couple_photo_prototype/services/vault_store.dart';
 import 'package:couple_photo_prototype/theme/app_theme.dart';
-import 'package:couple_photo_prototype/utils/async_epoch_guard.dart';
 import 'package:couple_photo_prototype/widgets/glass_toast.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:material_ui/material_ui.dart';
 
 import 'helpers/test_fixtures.dart';
+import 'helpers/mock_sync_transport.dart';
 
 const MethodChannel _storageChannel = MethodChannel(
   'couple_photo_prototype/storage',
@@ -1446,30 +1446,7 @@ void main() {
     );
   });
 
-  group('V12.0 M1 — B-10 GlassToast lifecycle & AsyncEpochGuard race safety', () {
-    test('AsyncEpochGuard invalidates stale epochs on supersede and dispose', () {
-      final guard = AsyncEpochGuard();
-      final t1 = guard.begin();
-      expect(guard.isActive(t1), isTrue);
-
-      final t2 = guard.begin();
-      expect(guard.isActive(t1), isFalse);
-      expect(guard.isActive(t2), isTrue);
-
-      var ranStale = false;
-      var ranFresh = false;
-      guard.runIfActive(t1, () => ranStale = true);
-      guard.runIfActive(t2, () => ranFresh = true);
-      expect(ranStale, isFalse);
-      expect(ranFresh, isTrue);
-
-      guard.dispose();
-      expect(guard.isDisposed, isTrue);
-      expect(guard.isActive(t2), isFalse);
-      expect(() => guard.begin(), returnsNormally);
-      expect(guard.isActive(guard.begin()), isFalse);
-    });
-
+  group('V12.0 M1 — B-10 GlassToast lifecycle safety', () {
     testWidgets(
       'GlassToast ignores unmounted context, defers safely during build, and prevents stale toast from hiding newer toast',
       (WidgetTester tester) async {

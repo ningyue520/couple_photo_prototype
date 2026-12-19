@@ -4,7 +4,6 @@ import 'package:couple_photo_prototype/models/voice_note_model.dart';
 import 'package:couple_photo_prototype/services/album_library_store.dart';
 import 'package:couple_photo_prototype/services/memory_interaction_store.dart';
 import 'package:couple_photo_prototype/services/sync/couple_space_store.dart';
-import 'package:couple_photo_prototype/services/sync/couple_sync_protocol.dart';
 import 'package:couple_photo_prototype/theme/app_theme.dart';
 import 'package:couple_photo_prototype/theme/gallery_theme_pack.dart';
 import 'package:couple_photo_prototype/widgets/inline_phrase_filter_bar.dart';
@@ -13,6 +12,7 @@ import 'package:couple_photo_prototype/widgets/optical_surface_card.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:material_ui/material_ui.dart';
+import 'helpers/mock_sync_transport.dart';
 
 const MethodChannel _storageChannel = MethodChannel(
   'couple_photo_prototype/storage',

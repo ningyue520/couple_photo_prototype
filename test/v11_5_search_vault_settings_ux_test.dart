@@ -12,7 +12,6 @@ import 'package:couple_photo_prototype/pages/vault_home_page.dart';
 import 'package:couple_photo_prototype/services/album_library_store.dart';
 import 'package:couple_photo_prototype/services/memory_interaction_store.dart';
 import 'package:couple_photo_prototype/services/sync/couple_space_store.dart';
-import 'package:couple_photo_prototype/services/sync/couple_sync_protocol.dart';
 import 'package:couple_photo_prototype/services/vault_service.dart';
 import 'package:couple_photo_prototype/services/vault_store.dart';
 import 'package:couple_photo_prototype/theme/app_theme.dart';
@@ -23,6 +22,7 @@ import 'package:couple_photo_prototype/widgets/memory_search_sheet.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:material_ui/material_ui.dart';
+import 'helpers/mock_sync_transport.dart';
 
 const MethodChannel _storageChannel = MethodChannel(
   'couple_photo_prototype/storage',

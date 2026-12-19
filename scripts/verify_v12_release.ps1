@@ -8,6 +8,9 @@ param(
 $ErrorActionPreference = 'Stop'
 $root = (Resolve-Path "$PSScriptRoot\..").Path
 if (!$ManifestsOnly) { $Apk = (Resolve-Path -LiteralPath $Apk).Path }
+# SLIM-03: 跨端 MethodChannel 通道级精确自动对账门禁
+& python -I "$PSScriptRoot\check_method_channels.py" --root $root
+if ($LASTEXITCODE -ne 0) { throw 'MethodChannel contract verification failed' }
 # zipfile checks actual compression methods. Equal lengths alone cannot prove STORED.
 @'
 import hashlib, re, subprocess, sys, tempfile, zipfile

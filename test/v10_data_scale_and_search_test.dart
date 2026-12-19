@@ -671,7 +671,7 @@ void main() {
       addTearDown(tester.view.resetDevicePixelRatio);
 
       var auditCalls = 0;
-      messenger.setMockMethodCallHandler(_mediaChannel, (call) async {
+      messenger.setMockMethodCallHandler(_storageChannel, (call) async {
         if (call.method == 'runStorageHealthAudit') {
           auditCalls++;
           return <String, dynamic>{

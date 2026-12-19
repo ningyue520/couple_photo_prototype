@@ -761,26 +761,6 @@ class MainActivity : FlutterFragmentActivity() {
                 "exitStorageFreeze" -> dispatchExitStorageFreeze(call, result)
                 "getDeviceMemoryTier" -> result.success(MediaFingerprintAndThumbEngine.getDeviceMemoryTier(this).toMap())
                 "runStorageHealthAudit" -> dispatchStorageHealthAudit(call, result)
-                "backfillPhotoGpsBatch" -> {
-                    val paths = call.argument<List<*>>("paths")?.mapNotNull { it as? String } ?: emptyList()
-                    mediaImport.backfillPhotoGpsBatch(paths, result)
-                }
-                "getStorageEngineStats" -> {
-                    storageExecutor.execute {
-                        val stats = try {
-                            storageGate.withSharedAccess {
-                                libraryStateDb.getEngineStats()
-                            }
-                        } catch (_: Throwable) {
-                            mapOf(
-                                "engine" to LibraryStateWalSpec.ENGINE_NAME_FALLBACK,
-                                "walEnabled" to false,
-                                "degraded" to true,
-                            )
-                        }
-                        runOnUiThread { result.success(stats) }
-                    }
-                }
                 else -> result.notImplemented()
             }
         }
@@ -966,30 +946,9 @@ class MainActivity : FlutterFragmentActivity() {
                         }
                     }
                 }
-                "getDeviceMemoryTier" -> result.success(MediaFingerprintAndThumbEngine.getDeviceMemoryTier(this).toMap())
-                "enterStorageFreeze" -> dispatchEnterStorageFreeze(call, result, returnMap = false)
-                "enterStorageFreezeLease" -> dispatchEnterStorageFreeze(call, result, returnMap = true)
-                "exitStorageFreeze" -> dispatchExitStorageFreeze(call, result)
-                "runStorageHealthAudit" -> dispatchStorageHealthAudit(call, result)
                 "backfillPhotoGpsBatch" -> {
                     val paths = call.argument<List<*>>("paths")?.mapNotNull { it as? String } ?: emptyList()
                     mediaImport.backfillPhotoGpsBatch(paths, result)
-                }
-                "getStorageEngineStats" -> {
-                    storageExecutor.execute {
-                        val stats = try {
-                            storageGate.withSharedAccess {
-                                libraryStateDb.getEngineStats()
-                            }
-                        } catch (_: Throwable) {
-                            mapOf(
-                                "engine" to LibraryStateWalSpec.ENGINE_NAME_FALLBACK,
-                                "walEnabled" to false,
-                                "degraded" to true,
-                            )
-                        }
-                        runOnUiThread { result.success(stats) }
-                    }
                 }
                 else -> result.notImplemented()
             }

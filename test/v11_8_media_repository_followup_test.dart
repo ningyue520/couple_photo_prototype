@@ -11,6 +11,7 @@ import 'package:couple_photo_prototype/services/sync/couple_space_store.dart';
 import 'package:couple_photo_prototype/services/sync/couple_sync_protocol.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
+import 'helpers/mock_sync_transport.dart';
 
 class FlakyLan extends MockDualDeviceTransport {
   FlakyLan({required super.hub, required super.deviceId});

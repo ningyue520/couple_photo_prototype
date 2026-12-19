@@ -1,5 +1,6 @@
+import 'dart:ui' show Color;
+
 import 'package:flutter/foundation.dart';
-import 'package:material_ui/material_ui.dart';
 
 import 'bucket_list_model.dart';
 import 'text_highlight_span.dart';

@@ -33,43 +33,6 @@ enum GalleryThemeId {
   }
 }
 
-/// 维度一：背景表面材质纹理类型。
-enum GallerySurfaceTexture {
-  cottonPaper,
-  seaMistLinen,
-  handmadeFiber,
-  filmGrainDark,
-  porcelainMatte,
-  graphiteMatte,
-}
-
-/// 维度二：照片装裱相框结构风格。
-enum GalleryFrameStyle {
-  classicPaperBorder,
-  postcardTape,
-  specimenDoubleLine,
-  cinema35mm,
-  galleryRecessedMat,
-}
-
-/// 维度三：轻卡片与书签形态风格。
-enum GalleryTagStyle {
-  foldedLetter,
-  seaPostmark,
-  herbBookmark,
-  cinemaTicket,
-  exhibitionTag,
-}
-
-/// 维度四：分类栏选中态装帧指示样式。
-enum GalleryCategoryIndicatorStyle {
-  terracottaUnderline,
-  seaPostcardCapsule,
-  herbBracketLabel,
-  cinemaGoldLine,
-  porcelainSolidBox,
-}
-
 /// 维度四 & 五：单套深度主题的完整五维实质差异配置包。
 class GalleryThemePack {
   const GalleryThemePack({
@@ -106,10 +69,6 @@ class GalleryThemePack {
     required this.cardBorderWidth,
     required this.showHeaderSeal,
     required this.showHeaderEditorialRule,
-    required this.surfaceTexture,
-    required this.frameStyle,
-    required this.tagStyle,
-    required this.categoryIndicatorStyle,
     required this.titleLetterSpacing,
     required this.motionSpring,
     required this.switchDuration,
@@ -162,10 +121,6 @@ class GalleryThemePack {
   final double cardBorderWidth;
   final bool showHeaderSeal;
   final bool showHeaderEditorialRule;
-  final GallerySurfaceTexture surfaceTexture;
-  final GalleryFrameStyle frameStyle;
-  final GalleryTagStyle tagStyle;
-  final GalleryCategoryIndicatorStyle categoryIndicatorStyle;
   final double titleLetterSpacing;
   final SpringDescription motionSpring;
   final Duration switchDuration;
@@ -290,11 +245,6 @@ class GalleryThemePack {
       showHeaderSeal: pickB ? b.showHeaderSeal : a.showHeaderSeal,
       showHeaderEditorialRule:
           pickB ? b.showHeaderEditorialRule : a.showHeaderEditorialRule,
-      surfaceTexture: pickB ? b.surfaceTexture : a.surfaceTexture,
-      frameStyle: pickB ? b.frameStyle : a.frameStyle,
-      tagStyle: pickB ? b.tagStyle : a.tagStyle,
-      categoryIndicatorStyle:
-          pickB ? b.categoryIndicatorStyle : a.categoryIndicatorStyle,
       titleLetterSpacing: lerpNum(a.titleLetterSpacing, b.titleLetterSpacing),
       motionSpring: pickB ? b.motionSpring : a.motionSpring,
       switchDuration: pickB ? b.switchDuration : a.switchDuration,
@@ -342,10 +292,6 @@ class GalleryThemePack {
     cardBorderWidth: 0.6,
     showHeaderSeal: false,
     showHeaderEditorialRule: false,
-    surfaceTexture: GallerySurfaceTexture.cottonPaper,
-    frameStyle: GalleryFrameStyle.classicPaperBorder,
-    tagStyle: GalleryTagStyle.foldedLetter,
-    categoryIndicatorStyle: GalleryCategoryIndicatorStyle.terracottaUnderline,
     titleLetterSpacing: 0.4,
     motionSpring: SpringDescription(mass: 1.0, stiffness: 260.0, damping: 24.0),
     switchDuration: Duration(milliseconds: 280),
@@ -387,10 +333,6 @@ class GalleryThemePack {
     cardBorderWidth: 0.6,
     showHeaderSeal: false,
     showHeaderEditorialRule: false,
-    surfaceTexture: GallerySurfaceTexture.seaMistLinen,
-    frameStyle: GalleryFrameStyle.postcardTape,
-    tagStyle: GalleryTagStyle.seaPostmark,
-    categoryIndicatorStyle: GalleryCategoryIndicatorStyle.seaPostcardCapsule,
     titleLetterSpacing: 0.4,
     motionSpring: SpringDescription(mass: 1.0, stiffness: 320.0, damping: 24.0),
     switchDuration: Duration(milliseconds: 240),
@@ -432,10 +374,6 @@ class GalleryThemePack {
     cardBorderWidth: 0.6,
     showHeaderSeal: false,
     showHeaderEditorialRule: false,
-    surfaceTexture: GallerySurfaceTexture.handmadeFiber,
-    frameStyle: GalleryFrameStyle.specimenDoubleLine,
-    tagStyle: GalleryTagStyle.herbBookmark,
-    categoryIndicatorStyle: GalleryCategoryIndicatorStyle.herbBracketLabel,
     titleLetterSpacing: 0.4,
     motionSpring: SpringDescription(mass: 1.0, stiffness: 250.0, damping: 25.0),
     switchDuration: Duration(milliseconds: 280),
@@ -477,10 +415,6 @@ class GalleryThemePack {
     cardBorderWidth: 0.6,
     showHeaderSeal: false,
     showHeaderEditorialRule: false,
-    surfaceTexture: GallerySurfaceTexture.filmGrainDark,
-    frameStyle: GalleryFrameStyle.cinema35mm,
-    tagStyle: GalleryTagStyle.cinemaTicket,
-    categoryIndicatorStyle: GalleryCategoryIndicatorStyle.cinemaGoldLine,
     titleLetterSpacing: 0.4,
     motionSpring: SpringDescription(mass: 1.0, stiffness: 220.0, damping: 26.0),
     switchDuration: Duration(milliseconds: 280),
@@ -522,10 +456,6 @@ class GalleryThemePack {
     cardBorderWidth: 0.6,
     showHeaderSeal: false,
     showHeaderEditorialRule: false,
-    surfaceTexture: GallerySurfaceTexture.porcelainMatte,
-    frameStyle: GalleryFrameStyle.galleryRecessedMat,
-    tagStyle: GalleryTagStyle.exhibitionTag,
-    categoryIndicatorStyle: GalleryCategoryIndicatorStyle.porcelainSolidBox,
     titleLetterSpacing: 0.4,
     motionSpring: SpringDescription(mass: 1.0, stiffness: 300.0, damping: 28.0),
     switchDuration: Duration(milliseconds: 240),
@@ -567,10 +497,6 @@ class GalleryThemePack {
     cardBorderWidth: 0.6,
     showHeaderSeal: false,
     showHeaderEditorialRule: false,
-    surfaceTexture: GallerySurfaceTexture.graphiteMatte,
-    frameStyle: GalleryFrameStyle.cinema35mm,
-    tagStyle: GalleryTagStyle.cinemaTicket,
-    categoryIndicatorStyle: GalleryCategoryIndicatorStyle.cinemaGoldLine,
     titleLetterSpacing: 0.4,
     motionSpring: SpringDescription(mass: 1.0, stiffness: 250.0, damping: 26.0),
     switchDuration: Duration(milliseconds: 280),

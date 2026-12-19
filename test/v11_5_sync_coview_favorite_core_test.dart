@@ -17,6 +17,7 @@ import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
 
 import 'v12_2_stage1_r4_control_frame_e2ee_test.dart' show controlChannel, fixtureFrame;
+import 'helpers/mock_sync_transport.dart';
 
 Future<ExtractedPhotoPalette> _stubPalette(String _) async =>
     const ExtractedPhotoPalette(

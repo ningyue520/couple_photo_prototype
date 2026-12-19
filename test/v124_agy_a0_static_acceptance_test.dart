@@ -699,55 +699,30 @@ void main() {
     ) async {
       await _setViewport(tester, const Size(390, 844));
       final boundaryKey = GlobalKey();
-      var protectedTapped = 0;
-      var backTapped = 0;
-      var originalTapped = 0;
       var postcardOpened = 0;
 
       await tester.pumpWidget(
         _wrapHarness(
           theme: AdaptivePhotoTheme.fallbackLight,
           boundaryKey: boundaryKey,
-          child: Column(
-            crossAxisAlignment: CrossAxisAlignment.stretch,
-            children: <Widget>[
-              V124MutualFavoritesBanner(
-                theme: AdaptivePhotoTheme.fallbackLight,
-                data: const V124MutualFavoritesViewData(
-                  activeScope: V124HeartFilterScope.mutualFavorites,
-                  status: V124MutualFavoritesStatus.offlineStale,
-                  myFavoriteCount: 38,
-                  mutualFavoriteCount: 14,
-                  lastSyncedTimeLabel: '12月18日 14:20',
-                  canOpenPostcard: true,
-                ),
-                onScopeChanged: (_) {},
-                onOpenPostcard: () => postcardOpened++,
-              ),
-              const SizedBox(height: 12),
-              V124SharePreviewPanel(
-                theme: AdaptivePhotoTheme.fallbackLight,
-                data: const V124SharePreviewViewData(
-                  kind: V124SharePreviewKind.photoBatch,
-                  selectedCount: 5,
-                  supportedPrivateCopyCount: 4,
-                  unsupportedCount: 1,
-                  motionCount: 2,
-                ),
-                onConfirmProtectedCopy: () => protectedTapped++,
-                onBackToReselect: () => backTapped++,
-                onConfirmOriginal: () => originalTapped++,
-              ),
-            ],
+          child: V124MutualFavoritesBanner(
+            theme: AdaptivePhotoTheme.fallbackLight,
+            data: const V124MutualFavoritesViewData(
+              activeScope: V124HeartFilterScope.mutualFavorites,
+              status: V124MutualFavoritesStatus.offlineStale,
+              myFavoriteCount: 38,
+              mutualFavoriteCount: 14,
+              lastSyncedTimeLabel: '12月18日 14:20',
+              canOpenPostcard: true,
+            ),
+            onScopeChanged: (_) {},
+            onOpenPostcard: () => postcardOpened++,
           ),
         ),
       );
       await tester.pumpAndSettle();
 
       expect(find.textContaining('最近同步结果（12月18日 14:20）'), findsOneWidget);
-      expect(find.textContaining('隐私副本只分享静图'), findsOneWidget);
-      expect(find.textContaining('车牌、人脸和文字仍然可见'), findsOneWidget);
-      expect(find.byKey(const Key('v124_share_unsupported_warning')), findsOneWidget);
 
       await _maybeCapturePng(
         tester,
@@ -755,22 +730,8 @@ void main() {
         '04_a6_a7_mutual_and_share_preview_light.png',
       );
 
-      // 混合批次含 1 张不支持时，严禁触发隐私副本发送
-      await tester.tap(find.byKey(const Key('v124_share_protected_btn')));
-      expect(protectedTapped, 0);
-
       await tester.tap(find.byKey(const Key('v124_mutual_open_postcard_btn')));
       expect(postcardOpened, 1);
-
-      await tester.ensureVisible(find.byKey(const Key('v124_share_back_btn')));
-      await tester.tap(find.byKey(const Key('v124_share_back_btn')));
-      expect(backTapped, 1);
-
-      await tester.ensureVisible(
-        find.byKey(const Key('v124_share_original_btn')),
-      );
-      await tester.tap(find.byKey(const Key('v124_share_original_btn')));
-      expect(originalTapped, 1);
 
       // 共同精选零结果严格文案校验
       await tester.pumpWidget(
@@ -790,28 +751,6 @@ void main() {
       );
       await tester.pumpAndSettle();
       expect(find.text('在同一张照片上都点过心动，就会出现在这里'), findsOneWidget);
-
-      // 分享撤权拦截
-      await tester.pumpWidget(
-        _wrapHarness(
-          theme: AdaptivePhotoTheme.fallbackLight,
-          boundaryKey: boundaryKey,
-          child: const V124SharePreviewPanel(
-            theme: AdaptivePhotoTheme.fallbackLight,
-            data: V124SharePreviewViewData(
-              kind: V124SharePreviewKind.photoBatch,
-              selectedCount: 1,
-              supportedPrivateCopyCount: 1,
-              unsupportedCount: 0,
-              authorizationRevoked: true,
-            ),
-          ),
-        ),
-      );
-      await tester.pumpAndSettle();
-      expect(find.byKey(const Key('v124_share_revoked_text')), findsOneWidget);
-      expect(find.byKey(const Key('v124_share_protected_btn')), findsNothing);
-      expect(find.byKey(const Key('v124_share_original_btn')), findsNothing);
     });
   });
 
@@ -898,35 +837,18 @@ void main() {
         await _setViewport(tester, size);
         final boundaryKey = GlobalKey();
         var retryCalls = 0;
-        var backCalls = 0;
 
         await tester.pumpWidget(
           _wrapHarness(
             theme: AdaptivePhotoTheme.fallbackLight,
             boundaryKey: boundaryKey,
             viewportSize: size,
-            child: Column(
-              crossAxisAlignment: CrossAxisAlignment.stretch,
-              children: <Widget>[
-                V124ImportTriagePanel(
-                  theme: AdaptivePhotoTheme.fallbackLight,
-                  importReport: _fixtureImportReport300(),
-                  triageBatch: _fixtureTriageBatch(),
-                  onRetryFailedOnly: () => retryCalls++,
-                  onStartOrganize: () {},
-                ),
-                const SizedBox(height: 12),
-                V124SharePreviewPanel(
-                  theme: AdaptivePhotoTheme.fallbackLight,
-                  data: const V124SharePreviewViewData(
-                    kind: V124SharePreviewKind.photoBatch,
-                    selectedCount: 3,
-                    supportedPrivateCopyCount: 2,
-                    unsupportedCount: 1,
-                  ),
-                  onBackToReselect: () => backCalls++,
-                ),
-              ],
+            child: V124ImportTriagePanel(
+              theme: AdaptivePhotoTheme.fallbackLight,
+              importReport: _fixtureImportReport300(),
+              triageBatch: _fixtureTriageBatch(),
+              onRetryFailedOnly: () => retryCalls++,
+              onStartOrganize: () {},
             ),
           ),
         );
@@ -946,12 +868,6 @@ void main() {
         _performSemanticTap(tester, retryNode!);
         await tester.pumpAndSettle();
         expect(retryCalls, 1);
-
-        final backNode = _findTappableSemanticsByLabel(tester, '返回重选');
-        expect(backNode, isNotNull);
-        _performSemanticTap(tester, backNode!);
-        await tester.pumpAndSettle();
-        expect(backCalls, 1);
       }
       } finally {
         semanticsHandle.dispose();

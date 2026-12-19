@@ -49,7 +49,7 @@ void main() {
   TestWidgetsFlutterBinding.ensureInitialized();
 
   group('V12.4 Batch 2 (FIX-08) Dart 轻量缺陷回归', () {
-    test('V3HapticsBridge 将 heart_bloom 映射至 sparkle_charge 而非降级 light_tap', () async {
+    test('V3HapticsBridge 将 heart_bloom 映射至 detent_snap 双脉冲心跳触感而非降级 light_tap', () async {
       const channel = MethodChannel('couple_photo_prototype/haptics');
       final played = <String>[];
       TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger
@@ -65,7 +65,7 @@ void main() {
       });
 
       await V3HapticsBridge.trigger('heart_bloom');
-      expect(played, equals(<String>['sparkle_charge']));
+      expect(played, equals(<String>['detent_snap']));
     });
 
     test('PhotoWarmupService.currentScrollVelocityTier 读取不触发同步通知副作用，且超期自动异步回退 idle', () async {

@@ -22,10 +22,8 @@ class AppTheme {
 
   static const Color accentRose = Color(0xFFB56576);
   static const Color accentRoseGlow = Color(0xFFDDA8B3);
-  static const Color accentRoseSoft = Color(0xFFF3E6E8);
   static const Color accentMistBlue = Color(0xFFC4A79B);
   static const Color accentMoonlight = Color(0xFFE8DDD2);
-  static const Color accentMistBlueDeep = Color(0xFFB56576);
   static const Color accentGold = Color(0xFFC9A472);
   static const Color dangerRoseLight = Color(0xFFB83B4E);
   static const Color dangerRoseDark = Color(0xFFE57A89);
@@ -34,17 +32,9 @@ class AppTheme {
 
   static const Color glassLightFill = Color(0xCCFFFDF9);
   static const Color glassDarkFill = Color(0x94191715);
-  static const Color viewerBg = Color(0xFF0E0D0C);
   static const Color viewerFg = Color(0xFFF5EFE8);
-  static const Color viewerFgMuted = Color(0xFFAFA69C);
 
-  static const double pageHorizontalPadding = 20.0;
-  static const double coverCardRadius = 24.0;
-  static const double gridSpacing = 8.0;
-  static const double gridTileRadius = 12.0;
   static const double minTapTarget = 48.0;
-
-  static const List<String> serifFallback = ThemeTypography.sansBodyFallback;
 
   static const TextStyle albumTitleStyle = TextStyle(
     fontFamilyFallback: ThemeTypography.sansBodyFallback,
@@ -56,16 +46,6 @@ class AppTheme {
     fontFeatures: ThemeTypography.tabularFigures,
   );
 
-  static const TextStyle albumDateStyle = TextStyle(
-    fontFamilyFallback: ThemeTypography.sansBodyFallback,
-    fontSize: 12.5,
-    fontWeight: FontWeight.w500,
-    letterSpacing: 0.6,
-    height: 1.35,
-    color: accentGold,
-    fontFeatures: ThemeTypography.tabularFigures,
-  );
-
   static const TextStyle eyebrowStyle = TextStyle(
     fontSize: 11,
     fontWeight: FontWeight.w500,
@@ -73,25 +53,6 @@ class AppTheme {
     height: 1.3,
     color: accentGold,
     fontFeatures: ThemeTypography.tabularFigures,
-  );
-
-  static const TextStyle editorialNumeralStyle = TextStyle(
-    fontFamilyFallback: ThemeTypography.sansBodyFallback,
-    fontSize: 36,
-    fontWeight: FontWeight.w500,
-    letterSpacing: 0.4,
-    height: 1.0,
-    color: Color(0x88C9A472),
-    fontFeatures: ThemeTypography.tabularFigures,
-  );
-
-  static const TextStyle chapterTagStyle = TextStyle(
-    fontFamilyFallback: ThemeTypography.sansBodyFallback,
-    fontSize: 12.5,
-    fontWeight: FontWeight.w600,
-    letterSpacing: 0.8,
-    height: 1.3,
-    color: accentGold,
   );
 
   static const TextStyle chapterQuoteStyle = TextStyle(
@@ -450,8 +411,6 @@ class AdaptivePhotoTheme {
   }) => pack.opticalCardShadows(compact: compact, elevation: elevation);
   bool get showHeaderSeal => pack.showHeaderSeal;
   bool get showHeaderEditorialRule => pack.showHeaderEditorialRule;
-  GalleryCategoryIndicatorStyle get categoryIndicatorStyle =>
-      pack.categoryIndicatorStyle;
   Color get editorialRuleColor => pack.usesHardEditorialOutline
       ? pack.cardBorder
       : dividerColor;
@@ -950,7 +909,8 @@ class V3HapticsBridge {
       'glass_switch' => HapticCue.glassSwitch,
       'magnetic_snap' => HapticCue.magneticSnap,
       'sparkle_charge' => HapticCue.sparkleCharge,
-      'heart_bloom' => HapticCue.sparkleCharge,
+      // 双脉冲 TICK+12ms+CLICK 细腻心跳双击感，且无 Dart 85ms 冷却 Timer 残留风险
+      'heart_bloom' => HapticCue.detentSnap,
       'polaroid_drop' => HapticCue.polaroidDrop,
       _ => HapticCue.lightTap,
     };

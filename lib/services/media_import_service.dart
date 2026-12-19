@@ -584,6 +584,154 @@ class MediaImportService {
     _inFlightPyramidThumbs.clear();
   }
 
+  static final RegExp _sha256Hex64 = RegExp(r'^[0-9a-f]{64}$');
+
+  /// 触发原生 `ThumbPyramidCache.evictToBudget()` 按 LRU 空间预算驱逐超限缩略图（安全可重绘）。
+  Future<Map<String, Object?>> evictThumbPyramidBudget({
+    MethodChannel? coupleSyncChannelOverride,
+  }) async {
+    if (_coupleSyncThumbChannelMissing && coupleSyncChannelOverride == null) {
+      return const <String, Object?>{'ok': false, 'skipped': true};
+    }
+    final channel = coupleSyncChannelOverride ?? _coupleSyncChannel;
+    try {
+      final raw = await channel.invokeMapMethod<Object?, Object?>(
+        'evictThumbBudget',
+      );
+      if (raw == null) return const <String, Object?>{'ok': false};
+      return raw.map((k, v) => MapEntry(k.toString(), v));
+    } on MissingPluginException {
+      if (coupleSyncChannelOverride == null) {
+        _coupleSyncThumbChannelMissing = true;
+      }
+      return const <String, Object?>{'ok': false, 'unsupported': true};
+    } on PlatformException {
+      return const <String, Object?>{'ok': false};
+    } on TypeError {
+      return const <String, Object?>{'ok': false};
+    }
+  }
+
+  /// 触发原生 `ThumbPyramidCache.pruneOrphans()` 清理已无任何相册/回收站/同步引用的孤儿缩略图。
+  Future<Map<String, Object?>> pruneThumbPyramidOrphans(
+    Set<String> referencedSha256s, {
+    MethodChannel? coupleSyncChannelOverride,
+  }) async {
+    if (_coupleSyncThumbChannelMissing && coupleSyncChannelOverride == null) {
+      return const <String, Object?>{'ok': false, 'skipped': true};
+    }
+    final normalized = <String>{
+      for (final raw in referencedSha256s)
+        if (_sha256Hex64.hasMatch(raw.trim().toLowerCase()))
+          raw.trim().toLowerCase(),
+    };
+    final channel = coupleSyncChannelOverride ?? _coupleSyncChannel;
+    try {
+      final raw = await channel.invokeMapMethod<Object?, Object?>(
+        'pruneThumbOrphans',
+        <String, Object?>{
+          'referencedSha256s': normalized.toList(growable: false),
+        },
+      );
+      if (raw == null) return const <String, Object?>{'ok': false};
+      return raw.map((k, v) => MapEntry(k.toString(), v));
+    } on MissingPluginException {
+      if (coupleSyncChannelOverride == null) {
+        _coupleSyncThumbChannelMissing = true;
+      }
+      return const <String, Object?>{'ok': false, 'unsupported': true};
+    } on PlatformException {
+      return const <String, Object?>{'ok': false};
+    } on TypeError {
+      return const <String, Object?>{'ok': false};
+    }
+  }
+
+  /// SLIM-02 安全缩略图金字塔维护协调器：
+  /// - 区分预算驱逐（`evictThumbBudget`）与孤儿清理（`pruneThumbOrphans`）；
+  /// - 冻结期、备份/恢复/迁移进行中、页面销毁均直接中止；
+  /// - 仅在全部相关数据源（图库/双人空间/仪式）已加载完成且无读取错误、且无未计算 sha256 的本地照时，
+  ///   才允许执行破坏性 `pruneThumbOrphans`，严防将加载失败或空态误判为空相册。
+  Future<({bool budgetEvicted, bool orphansPruned, int referencedCount})>
+  runSafeThumbPyramidMaintenance({
+    required bool libraryLoaded,
+    required bool libraryLoadFailed,
+    required bool coupleSpaceLoaded,
+    required bool coupleSpaceLoadFailed,
+    required bool ritualsLoaded,
+    required bool storageFrozen,
+    required bool backupOrMigrationActive,
+    required bool hasUnindexedLocalPhotos,
+    required Set<String> Function() collectReferencedSha256s,
+    bool Function()? shouldContinue,
+    MethodChannel? coupleSyncChannelOverride,
+  }) async {
+    bool canProceed() =>
+        !storageFrozen &&
+        !backupOrMigrationActive &&
+        (shouldContinue?.call() ?? true);
+
+    if (!canProceed()) {
+      return (budgetEvicted: false, orphansPruned: false, referencedCount: 0);
+    }
+
+    var budgetEvicted = false;
+    final budgetRes = await evictThumbPyramidBudget(
+      coupleSyncChannelOverride: coupleSyncChannelOverride,
+    );
+    if (budgetRes['ok'] == true || budgetRes.containsKey('deletedFiles')) {
+      budgetEvicted = true;
+    }
+
+    if (!canProceed()) {
+      return (
+        budgetEvicted: budgetEvicted,
+        orphansPruned: false,
+        referencedCount: 0,
+      );
+    }
+
+    final bool orphanPreconditionsMet =
+        libraryLoaded &&
+        !libraryLoadFailed &&
+        coupleSpaceLoaded &&
+        !coupleSpaceLoadFailed &&
+        ritualsLoaded &&
+        !hasUnindexedLocalPhotos;
+    if (!orphanPreconditionsMet) {
+      return (
+        budgetEvicted: budgetEvicted,
+        orphansPruned: false,
+        referencedCount: 0,
+      );
+    }
+
+    final refs = <String>{
+      for (final raw in collectReferencedSha256s())
+        if (_sha256Hex64.hasMatch(raw.trim().toLowerCase()))
+          raw.trim().toLowerCase(),
+    };
+    if (!canProceed()) {
+      return (
+        budgetEvicted: budgetEvicted,
+        orphansPruned: false,
+        referencedCount: refs.length,
+      );
+    }
+
+    final pruneRes = await pruneThumbPyramidOrphans(
+      refs,
+      coupleSyncChannelOverride: coupleSyncChannelOverride,
+    );
+    final orphansPruned =
+        pruneRes['ok'] == true || pruneRes.containsKey('deletedFiles');
+    return (
+      budgetEvicted: budgetEvicted,
+      orphansPruned: orphansPruned,
+      referencedCount: refs.length,
+    );
+  }
+
   /// 获取或按需生成 480px WebP 磁盘二级缩略图（并可选返回 `dHash`/`sha256`）。
   Future<MediaThumbnailResult?> getOrBuildThumbnail(
     String filePath,
@@ -979,18 +1127,7 @@ class MediaImportService {
         args.isEmpty ? null : args,
       );
     } on MissingPluginException {
-      try {
-        raw = await _channel.invokeMethod<Object?>(
-          'enterStorageFreezeLease',
-          args.isEmpty ? null : args,
-        );
-      } on MissingPluginException {
-        fellBackToLegacy = true;
-      } on PlatformException {
-        return null;
-      } on TypeError {
-        return null;
-      }
+      fellBackToLegacy = true;
     } on PlatformException {
       return null;
     } on TypeError {
@@ -1033,17 +1170,7 @@ class MediaImportService {
           ? await _storageChannel.invokeMethod<Object?>(method)
           : await _storageChannel.invokeMethod<Object?>(method, arguments);
     } on MissingPluginException {
-      try {
-        return arguments == null
-            ? await _channel.invokeMethod<Object?>(method)
-            : await _channel.invokeMethod<Object?>(method, arguments);
-      } on MissingPluginException {
-        return null;
-      } on PlatformException {
-        return null;
-      } on TypeError {
-        return null;
-      }
+      return null;
     } on PlatformException {
       return null;
     } on TypeError {

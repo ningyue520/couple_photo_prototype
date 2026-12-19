@@ -1,4 +1,7 @@
-import 'package:material_ui/material_ui.dart';
+import 'dart:ui' show Color;
+
+import 'package:flutter/foundation.dart';
+import 'package:flutter/widgets.dart' show StringCharacters;
 
 /// V11.3 莫兰迪 5 色选字高亮色板（覆盖 6 套 GalleryThemePack 亮/暗高可读双色阶）。
 enum MorandiHighlightColor {

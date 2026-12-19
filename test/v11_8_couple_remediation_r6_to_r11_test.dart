@@ -24,6 +24,7 @@ import 'package:couple_photo_prototype/widgets/couple_postcard_exchange_panel.da
 import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:material_ui/material_ui.dart';
+import 'helpers/mock_sync_transport.dart';
 
 class _ManualClock {
   _ManualClock();

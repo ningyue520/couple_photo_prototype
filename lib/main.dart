@@ -780,6 +780,64 @@ class _CouplePhotoAppState extends State<CouplePhotoApp>
 
       if (!mounted || _disposed || _isStorageFrozen) return;
 
+      // 4.5 SLIM-02：缩略图金字塔预算驱逐（evictThumbBudget）与受严格前置守卫保护的孤儿清理（pruneThumbOrphans）。
+      try {
+        var hasUnindexedLocalPhotos = false;
+        final referencedThumbSha256s = <String>{};
+        void collectPhotoSha(PhotoItem photo) {
+          final rawSha = photo.sha256?.trim().toLowerCase() ?? '';
+          if (rawSha.length == 64) {
+            referencedThumbSha256s.add(rawSha);
+            return;
+          }
+          final syncKey = PhotoImageProviders.extractSyncBlobKey(
+            photo.assetPath,
+          );
+          if (syncKey != null && syncKey.length == 64) {
+            referencedThumbSha256s.add(syncKey);
+            return;
+          }
+          final trimmedPath = photo.assetPath.trim();
+          if (trimmedPath.isNotEmpty && !trimmedPath.startsWith('assets/')) {
+            hasUnindexedLocalPhotos = true;
+          }
+        }
+
+        for (final album in _libraryStore.albums) {
+          for (final photo in album.photos) {
+            collectPhotoSha(photo);
+          }
+        }
+        for (final item in _libraryStore.trashItems) {
+          for (final photo in item.allPhotos) {
+            collectPhotoSha(photo);
+          }
+        }
+        for (final record in _coupleSpaceStore.mergeEngine.photos.values) {
+          final rSha = record.sha256.trim().toLowerCase();
+          if (rSha.length == 64) referencedThumbSha256s.add(rSha);
+          final oHash = record.originalBlobHash.trim().toLowerCase();
+          if (oHash.length == 64) referencedThumbSha256s.add(oHash);
+          final tHash = record.thumbBlobHash.trim().toLowerCase();
+          if (tHash.length == 64) referencedThumbSha256s.add(tHash);
+        }
+
+        await MediaImportService.instance.runSafeThumbPyramidMaintenance(
+          libraryLoaded: _libraryStore.isLoaded,
+          libraryLoadFailed: _libraryStore.loadFailed,
+          coupleSpaceLoaded: _coupleSpaceStore.isLoaded,
+          coupleSpaceLoadFailed: _coupleSpaceStore.loadFailed,
+          ritualsLoaded: _ritualsStore.isLoaded,
+          storageFrozen: _isStorageFrozen,
+          backupOrMigrationActive: _isStorageFrozen,
+          hasUnindexedLocalPhotos: hasUnindexedLocalPhotos,
+          collectReferencedSha256s: () => referencedThumbSha256s,
+          shouldContinue: () => mounted && !_disposed && !_isStorageFrozen,
+        );
+      } catch (_) {}
+
+      if (!mounted || _disposed || _isStorageFrozen) return;
+
       // 5. 静默检查未认领导入批次（listPendingImports）与临时暂存残余（getPendingImportFiles），
       // 汇总写入 notifier 供首页轻提示恢复或清理。
       try {

@@ -11,6 +11,7 @@ import 'package:couple_photo_prototype/widgets/optical_surface_card.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:material_ui/material_ui.dart';
+import 'helpers/mock_sync_transport.dart';
 
 const MethodChannel _hapticsChannel = MethodChannel(
   'couple_photo_prototype/haptics',

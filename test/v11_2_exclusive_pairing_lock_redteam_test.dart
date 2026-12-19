@@ -15,6 +15,7 @@ import 'package:couple_photo_prototype/widgets/glass_toast.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:material_ui/material_ui.dart';
+import 'helpers/mock_sync_transport.dart';
 
 const MethodChannel _syncChannel = MethodChannel(
   'couple_photo_prototype/couple_sync',

@@ -1,5 +1,5 @@
 import 'package:flutter/foundation.dart';
-import 'package:material_ui/material_ui.dart';
+import 'package:flutter/painting.dart';
 
 import '../utils/photo_metadata_override_helper.dart';
 import '../utils/photo_edit_fields.dart';

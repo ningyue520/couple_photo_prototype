@@ -1,7 +1,6 @@
 import 'package:couple_photo_prototype/models/couple_space_model.dart';
 import 'package:couple_photo_prototype/pages/editorial_collage_studio_page.dart';
 import 'package:couple_photo_prototype/services/sync/couple_space_store.dart';
-import 'package:couple_photo_prototype/services/sync/couple_sync_protocol.dart';
 import 'package:couple_photo_prototype/models/album_model.dart';
 import 'package:couple_photo_prototype/services/album_library_store.dart';
 import 'package:couple_photo_prototype/services/media_import_service.dart';
@@ -14,6 +13,7 @@ import 'package:couple_photo_prototype/widgets/smart_album_preview_sheet.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:material_ui/material_ui.dart';
+import 'helpers/mock_sync_transport.dart';
 
 void main() {
   TestWidgetsFlutterBinding.ensureInitialized();
