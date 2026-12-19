@@ -32,8 +32,8 @@ const List<int> _kTinyPng = <int>[
   0x42, 0x60, 0x82,
 ];
 
-final bool _captureLiveScreenshots =
-    Platform.environment['V124_CAPTURE_LIVE_SCREENSHOTS'] == '1';
+const _captureLiveScreenshots =
+    String.fromEnvironment('V124_CAPTURE_LIVE_SCREENSHOTS') == '1';
 
 bool _liveFontsLoaded = false;
 
@@ -194,6 +194,12 @@ void main() {
       tester,
     ) async {
       final boundaryKey = GlobalKey();
+      if (_captureLiveScreenshots) {
+        tester.view.devicePixelRatio = 1;
+        tester.view.physicalSize = const Size(390, 844);
+        addTearDown(tester.view.resetPhysicalSize);
+        addTearDown(tester.view.resetDevicePixelRatio);
+      }
       final library = AlbumLibraryStore(useDetailedStorage: false);
       final interactions = MemoryInteractionStore(useDetailedStorage: false);
       final triageStore = ImportTriageStore.forTesting();
@@ -310,16 +316,13 @@ void main() {
                   ),
                 )
               : baseTheme,
-          home: RepaintBoundary(
-            key: boundaryKey,
-            child: Scaffold(
-              body: V124ImportTriageSheetBody(
-                theme: theme,
-                libraryStore: library,
-                coordinator: coordinator,
-                triageStore: triageStore,
-                onReselectExpiredSources: () {},
-              ),
+          builder: (_, child) => RepaintBoundary(key: boundaryKey, child: child!),
+          home: Scaffold(
+            body: V124ImportTriageSheetBody(
+              theme: theme,
+              libraryStore: library,
+              coordinator: coordinator,
+              triageStore: triageStore,
             ),
           ),
         ),
@@ -352,17 +355,16 @@ void main() {
       await tester.pumpAndSettle();
       expect(find.textContaining('已排除当前筛选隐藏的 1 张'), findsOneWidget);
 
-      await _maybeCaptureLivePng(
-        tester,
-        boundaryKey,
-        '01_live_a5_import_triage_assign.png',
-      );
-
       // 确认归册：仅实况照片（photoB）移入精选纪念册，photoA 仍留在原册
       final confirmBtn = find.byKey(
         const Key('v124_triage_confirm_assign_btn'),
       );
       await tester.ensureVisible(confirmBtn);
+      await _maybeCaptureLivePng(
+        tester,
+        boundaryKey,
+        '01_live_a5_import_triage_assign.png',
+      );
       await tester.tap(confirmBtn);
       await tester.pumpAndSettle();
 
@@ -427,6 +429,12 @@ void main() {
       tester,
     ) async {
       final boundaryKey = GlobalKey();
+      if (_captureLiveScreenshots) {
+        tester.view.devicePixelRatio = 1;
+        tester.view.physicalSize = const Size(390, 844);
+        addTearDown(tester.view.resetPhysicalSize);
+        addTearDown(tester.view.resetDevicePixelRatio);
+      }
       final library = AlbumLibraryStore(useDetailedStorage: false);
       final interactions = MemoryInteractionStore(useDetailedStorage: true);
       final me = CoupleSpaceStore(
@@ -486,23 +494,21 @@ void main() {
                   ),
                 )
               : baseTheme,
-          home: RepaintBoundary(
-            key: boundaryKey,
-            child: Scaffold(
-              body: Builder(
-                builder: (ctx) => FilledButton(
-                  key: const Key('open_search_btn'),
-                  onPressed: () => showMemorySearchSheet(
-                    ctx,
-                    libraryStore: library,
-                    interactionStore: interactions,
-                    coupleSpaceStore: me,
-                    theme: theme,
-                    onOpenPhoto: (_, _) {},
-                    onOpenAlbum: (_) {},
-                  ),
-                  child: const Text('搜索'),
+          builder: (_, child) => RepaintBoundary(key: boundaryKey, child: child!),
+          home: Scaffold(
+            body: Builder(
+              builder: (ctx) => FilledButton(
+                key: const Key('open_search_btn'),
+                onPressed: () => showMemorySearchSheet(
+                  ctx,
+                  libraryStore: library,
+                  interactionStore: interactions,
+                  coupleSpaceStore: me,
+                  theme: theme,
+                  onOpenPhoto: (_, _) {},
+                  onOpenAlbum: (_) {},
                 ),
+                child: const Text('搜索'),
               ),
             ),
           ),
@@ -582,6 +588,8 @@ void main() {
       expect(find.textContaining('跨相册共选出 1 张双方心动的照片'), findsOneWidget);
       expect(find.byKey(const Key('v124_mutual_offline_time_text')), findsOneWidget);
       expect(find.byKey(const Key('v124_mutual_open_postcard_btn')), findsOneWidget);
+      await tester.ensureVisible(find.byKey(const Key('v124_mutual_open_postcard_btn')));
+      await tester.pumpAndSettle();
 
       await _maybeCaptureLivePng(
         tester,
@@ -617,6 +625,12 @@ void main() {
       final theme = AdaptivePhotoTheme.fallbackLight;
       final baseTheme = AppTheme.buildTheme(isLight: true, pack: theme.pack);
       final boundaryKey = GlobalKey();
+      if (_captureLiveScreenshots) {
+        tester.view.devicePixelRatio = 1;
+        tester.view.physicalSize = const Size(390, 844);
+        addTearDown(tester.view.resetPhysicalSize);
+        addTearDown(tester.view.resetDevicePixelRatio);
+      }
       bool? lastChoice;
       bool authorized = true;
       List<String> activePaths = <String>[photoA];
@@ -632,22 +646,20 @@ void main() {
                   ),
                 )
               : baseTheme,
-          home: RepaintBoundary(
-            key: boundaryKey,
-            child: Scaffold(
-              body: Builder(
-                builder: (ctx) => FilledButton(
-                  key: const Key('trigger_share_preview'),
-                  onPressed: () async {
-                    lastChoice = await choosePrivatePhotoShare(
-                      ctx,
-                      filePaths: activePaths,
-                      motionCount: activeMotionCount,
-                      canPublish: () => authorized,
-                    );
-                  },
-                  child: const Text('分享'),
-                ),
+          builder: (_, child) => RepaintBoundary(key: boundaryKey, child: child!),
+          home: Scaffold(
+            body: Builder(
+              builder: (ctx) => FilledButton(
+                key: const Key('trigger_share_preview'),
+                onPressed: () async {
+                  lastChoice = await choosePrivatePhotoShare(
+                    ctx,
+                    filePaths: activePaths,
+                    motionCount: activeMotionCount,
+                    canPublish: () => authorized,
+                  );
+                },
+                child: const Text('分享'),
               ),
             ),
           ),

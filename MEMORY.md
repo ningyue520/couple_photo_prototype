@@ -80,3 +80,5 @@
 
 - V12.4 service lane. Only a scoped saved1 reply from the authenticated session can support historical photo delivery. A legacy blob presence reply cannot. Never turn a delivery timestamp into permission to evict. Recovery tests must use CoupleSpaceStore.load with the native key-availability response because snapshot import alone omits that step.
 - Keep import_triage_state.json local. Triage identities require an attached, committed import and current visibility. Reacquire page callbacks for failed-only retry. A private-copy preflight uses the real stream parsers with a discard sink and does not replace either publication authorization check.
+- V12.4 integration: album moves must use the bridge's effective destination layer, which can differ from the last synced album record. A device can remain paired after revocation. Test the actual publication snapshot, not just a dialog boolean.
+- On a fresh Android worktree run :app:processReleaseMainManifest before the full Flutter suite. Widget screenshot boundaries must include the Navigator overlay to capture search sheets and share dialogs.

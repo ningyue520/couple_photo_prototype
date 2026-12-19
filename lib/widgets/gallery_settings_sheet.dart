@@ -1345,107 +1345,110 @@ class _GallerySettingsSheetContentState
                     letterSpacing: theme.pack.titleLetterSpacing * 0.6,
                   ),
                 ),
-                content: Column(
-                  mainAxisSize: MainAxisSize.min,
-                  crossAxisAlignment: CrossAxisAlignment.stretch,
-                  children: <Widget>[
-                    if (currentReport.lowSpace)
-                      Padding(
-                        padding: const EdgeInsets.only(bottom: 12),
-                        child: Text(
-                          '手机可用空间不足 500 MB，建议先清理残留文件，再同步或导出照片。',
-                          style: ThemeTypography.bodyStyle(color: theme.textPrimary),
+                content: DefaultTextStyle.merge(
+                  style: TextStyle(fontFamily: Theme.of(dCtx).textTheme.bodyMedium?.fontFamily),
+                  child: Column(
+                    mainAxisSize: MainAxisSize.min,
+                    crossAxisAlignment: CrossAxisAlignment.stretch,
+                    children: <Widget>[
+                      if (currentReport.lowSpace)
+                        Padding(
+                          padding: const EdgeInsets.only(bottom: 12),
+                          child: Text(
+                            '手机可用空间不足 500 MB，建议先清理残留文件，再同步或导出照片。',
+                            style: ThemeTypography.bodyStyle(color: theme.textPrimary),
+                          ),
                         ),
+                      _buildSegmentedStorageBar(
+                        dialogSnapshot,
+                        theme,
+                        reduceMotion: reduceMotion,
                       ),
-                    _buildSegmentedStorageBar(
-                      dialogSnapshot,
-                      theme,
-                      reduceMotion: reduceMotion,
-                    ),
-                    const SizedBox(height: 12),
-                    _buildAuditRow(
-                      label: '照片原图（${currentReport.photoCount} 张）',
-                      value: _formatBytes(currentReport.photoBytes),
-                      theme: theme,
-                    ),
-                    _buildAuditRow(
-                      label: '实况伴生视频',
-                      value: _formatBytes(currentReport.motionBytes),
-                      theme: theme,
-                    ),
-                    _buildAuditRow(
-                      label: '专属配乐（${currentReport.audioCount} 首）',
-                      value: _formatBytes(currentReport.audioBytes),
-                      theme: theme,
-                    ),
-                    if (currentReport.voiceNoteCount > 0 ||
-                        currentReport.voiceNoteBytes > 0)
+                      const SizedBox(height: 12),
                       _buildAuditRow(
-                        label: '明信片留声（${currentReport.voiceNoteCount} 段）',
-                        value: _formatBytes(currentReport.voiceNoteBytes),
+                        label: '照片原图（${currentReport.photoCount} 张）',
+                        value: _formatBytes(currentReport.photoBytes),
                         theme: theme,
                       ),
-                    _buildAuditRow(
-                      label: '缩略图磁盘缓存',
-                      value: _formatBytes(totalThumbCacheBytes),
-                      theme: theme,
-                    ),
-                    if (currentReport.syncBlobsBytes > 0)
                       _buildAuditRow(
-                        label: '双人同步密文缓存',
-                        value: _formatBytes(currentReport.syncBlobsBytes),
+                        label: '实况伴生视频',
+                        value: _formatBytes(currentReport.motionBytes),
                         theme: theme,
                       ),
-                    if (showVaultSize && currentReport.vaultBytes > 0)
                       _buildAuditRow(
-                        label: '隐私暗室加密分舱',
-                        value: _formatBytes(currentReport.vaultBytes),
+                        label: '专属配乐（${currentReport.audioCount} 首）',
+                        value: _formatBytes(currentReport.audioBytes),
                         theme: theme,
                       ),
-                    Divider(height: 16, color: theme.dividerColor),
-                    _buildAuditRow(
-                      label: '画廊私有总占用',
-                      value: _formatBytes(visibleTotalBytes),
-                      theme: theme,
-                      emphasize: true,
-                    ),
-                    const SizedBox(height: 10),
-                    V124StorageCleanupPanel(
-                      key: const Key('storage_audit_v124_categories_panel'),
-                      theme: theme,
-                      data: V124StorageCleanupViewData.fromStorageHealthReport(
-                        currentReport,
-                      ),
-                    ),
-                    const SizedBox(height: 8),
-                    Container(
-                      padding: const EdgeInsets.all(10),
-                      decoration: BoxDecoration(
-                        borderRadius: BorderRadius.circular(12),
-                        color: canPurge
-                            ? theme.accent.withValues(
-                                alpha: theme.isLight ? 0.10 : 0.18,
-                              )
-                            : theme.cardSurfaceBg,
-                        border: Border.all(
-                          color: canPurge
-                              ? theme.accent.withValues(alpha: 0.35)
-                              : theme.cardBorderColor,
-                          width: 0.7,
+                      if (currentReport.voiceNoteCount > 0 ||
+                          currentReport.voiceNoteBytes > 0)
+                        _buildAuditRow(
+                          label: '明信片留声（${currentReport.voiceNoteCount} 段）',
+                          value: _formatBytes(currentReport.voiceNoteBytes),
+                          theme: theme,
                         ),
+                      _buildAuditRow(
+                        label: '缩略图磁盘缓存',
+                        value: _formatBytes(totalThumbCacheBytes),
+                        theme: theme,
                       ),
-                      child: Text(
-                        LibraryMaintenanceHelper.buildSelfHealAdvice(
+                      if (currentReport.syncBlobsBytes > 0)
+                        _buildAuditRow(
+                          label: '双人同步密文缓存',
+                          value: _formatBytes(currentReport.syncBlobsBytes),
+                          theme: theme,
+                        ),
+                      if (showVaultSize && currentReport.vaultBytes > 0)
+                        _buildAuditRow(
+                          label: '隐私暗室加密分舱',
+                          value: _formatBytes(currentReport.vaultBytes),
+                          theme: theme,
+                        ),
+                      Divider(height: 16, color: theme.dividerColor),
+                      _buildAuditRow(
+                        label: '画廊私有总占用',
+                        value: _formatBytes(visibleTotalBytes),
+                        theme: theme,
+                        emphasize: true,
+                      ),
+                      const SizedBox(height: 10),
+                      V124StorageCleanupPanel(
+                        key: const Key('storage_audit_v124_categories_panel'),
+                        theme: theme,
+                        data: V124StorageCleanupViewData.fromStorageHealthReport(
                           currentReport,
                         ),
-                        style: ThemeTypography.editorialCaptionStyle(
-                          fontSize: 12,
-                          height: 1.45,
-                          color: theme.textSecondary,
+                      ),
+                      const SizedBox(height: 8),
+                      Container(
+                        padding: const EdgeInsets.all(10),
+                        decoration: BoxDecoration(
+                          borderRadius: BorderRadius.circular(12),
+                          color: canPurge
+                              ? theme.accent.withValues(
+                                  alpha: theme.isLight ? 0.10 : 0.18,
+                                )
+                              : theme.cardSurfaceBg,
+                          border: Border.all(
+                            color: canPurge
+                                ? theme.accent.withValues(alpha: 0.35)
+                                : theme.cardBorderColor,
+                            width: 0.7,
+                          ),
+                        ),
+                        child: Text(
+                          LibraryMaintenanceHelper.buildSelfHealAdvice(
+                            currentReport,
+                          ),
+                          style: ThemeTypography.editorialCaptionStyle(
+                            fontSize: 12,
+                            height: 1.45,
+                            color: theme.textSecondary,
+                          ),
                         ),
                       ),
-                    ),
-                  ],
+                    ],
+                  ),
                 ),
                 actions: GalleryModalActionRow(
                   theme: theme,

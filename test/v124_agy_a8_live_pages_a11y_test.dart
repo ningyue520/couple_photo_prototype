@@ -48,7 +48,6 @@ Future<void> _ensureLiveFonts() async {
   await loadFont('PingFang SC', const <String>[
     r'C:\Windows\Fonts\Deng.ttf',
     r'C:\Windows\Fonts\Dengb.ttf',
-    r'C:\Windows\Fonts\msyh.ttc',
   ]);
   await loadFont('WithYouMono', const <String>[
     'assets/fonts/WithYouMono-Regular.ttf',
@@ -895,11 +894,15 @@ void main() {
         expect(find.text('0 B'), findsWidgets);
         expect(tester.takeException(), isNull);
 
-        await _captureBoundary(
-          tester,
-          boundaryKey,
-          '05_live_a3_storage_categories_sheet.png',
-        );
+        if (_kCaptureLiveScreenshots) {
+          await tester.ensureVisible(find.byKey(const Key('v124_storage_cleanable_section')));
+          await tester.pumpAndSettle();
+          await _captureBoundary(
+            tester,
+            boundaryKey,
+            '05_live_a3_storage_categories_sheet.png',
+          );
+        }
 
         // 切至 320x640 @ 2.0x 验证不溢出
         tester.view.physicalSize = const Size(320, 640);
