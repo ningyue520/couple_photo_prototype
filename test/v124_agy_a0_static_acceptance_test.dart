@@ -242,10 +242,12 @@ V124SyncReceiptViewData _fixturePartialLiveReceipt() {
 }
 
 V124SyncRecoveryViewData _fixtureInterruptedRecovery({
+  String taskKey = 'upload_trip_dali_p_live_08_motion',
   V124RecoveryState state = V124RecoveryState.resumable,
   bool inFlight = false,
 }) {
   return V124SyncRecoveryViewData(
+    taskKey: taskKey,
     state: state,
     remainingPhotoCount: 1,
     headline: '上次还有 1 张未完成',
@@ -316,10 +318,13 @@ V124StorageCleanupViewData _fixtureStorageReady() {
 
 V124ImportReportViewData _fixtureImportReport300() {
   return const V124ImportReportViewData(
+    taskId: 'fixture_trip_300',
     selectedCount: 300,
     importedCount: 280,
     skippedCount: 15,
     failedCount: 5,
+    retryableCount: 2,
+    canRetryTask: true,
     alreadyAssignedToAlbum: false,
     failureItems: <V124ImportFailureItem>[
       V124ImportFailureItem(
@@ -339,15 +344,19 @@ V124ImportReportViewData _fixtureImportReport300() {
 }
 
 V124TriageBatchViewData _fixtureTriageBatch() {
-  return const V124TriageBatchViewData(
+  final visible26 = List<String>.generate(26, (i) => 'trip_vis_${i + 1}');
+  final hidden6 = List<String>.generate(6, (i) => 'trip_hid_${i + 1}');
+  return V124TriageBatchViewData(
     status: V124TriageBatchStatus.active,
     batchTitle: '整理这次导入（旅行 280 张）',
     totalInBatch: 280,
     completedInBatch: 96,
     totalSelectedCount: 32,
     hiddenSelectedCount: 6,
+    selectedPhotoIds: <String>{...visible26, ...hidden6},
+    visibleSelectedPhotoIds: visible26.toSet(),
     canUndoLastMark: true,
-    dateGroups: <V124TriageDateGroup>[
+    dateGroups: const <V124TriageDateGroup>[
       V124TriageDateGroup(
         dateKey: '2026-12-14',
         dateTitle: '2026.12.14 · 星期一',
@@ -364,9 +373,14 @@ V124TriageBatchViewData _fixtureTriageBatch() {
       ),
     ],
     assignPreview: V124AlbumAssignImpactPreview(
+      targetAlbumId: 'album_dali',
       targetAlbumTitle: '大理海边旅行',
       selectedPhotoCount: 26,
+      includedPhotoIds: visible26,
+      excludedHiddenPhotoIds: hidden6,
+      onlyVisibleMode: true,
       isSharedAlbum: true,
+      newVisiblePartnerId: 'partner_xiaoman',
       newVisiblePartnerLabel: '小满',
       newlySharedPhotoCount: 26,
       canVerifySharingScope: true,
@@ -651,8 +665,9 @@ void main() {
       await tester.pumpAndSettle();
 
       expect(find.text('已导入 280 张 · 跳过 15 张 · 失败 5 张'), findsOneWidget);
-      expect(find.text('重试 5 张'), findsOneWidget);
+      expect(find.text('重试可定位的 2 张'), findsOneWidget);
       expect(find.textContaining('其中 6 张在当前筛选下已隐藏'), findsOneWidget);
+      expect(find.textContaining('已排除当前筛选隐藏的 6 张'), findsOneWidget);
       expect(find.textContaining('新增对「小满」可见'), findsOneWidget);
 
       await _maybeCapturePng(
@@ -926,7 +941,7 @@ void main() {
           );
         }
 
-        final retryNode = _findTappableSemanticsByLabel(tester, '重试 5 张');
+        final retryNode = _findTappableSemanticsByLabel(tester, '重试可定位的 2 张');
         expect(retryNode, isNotNull);
         _performSemanticTap(tester, retryNode!);
         await tester.pumpAndSettle();

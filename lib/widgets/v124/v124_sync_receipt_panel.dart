@@ -195,14 +195,16 @@ class V124SyncReceiptViewData {
   final List<V124SyncAlbumGroupView> albums;
 }
 
-/// H2 中断队列恢复条视图数据。
+/// H2 中断队列恢复条视图数据（严格绑定稳定 taskKey 与权限代次，防旧确认误操作新任务）。
 @immutable
 class V124SyncRecoveryViewData {
   const V124SyncRecoveryViewData({
+    required this.taskKey,
     required this.state,
     required this.remainingPhotoCount,
     required this.headline,
     required this.detail,
+    this.scopeVersion = 0,
     this.isActionInFlight = false,
     this.canContinue = false,
     this.canRestartFromZero = false,
@@ -211,10 +213,12 @@ class V124SyncRecoveryViewData {
     this.canCancel = false,
   });
 
+  final String taskKey;
   final V124RecoveryState state;
   final int remainingPhotoCount;
   final String headline;
   final String detail;
+  final int scopeVersion;
   final bool isActionInFlight;
   final bool canContinue;
   final bool canRestartFromZero;
@@ -238,6 +242,7 @@ class V124SyncReceiptPanel extends StatefulWidget {
     this.onReselectRecoverySource,
     this.onRetryLoadRecovery,
     this.onCancelRecovery,
+    this.onCancelRecoveryTask,
     this.onRetrySync,
     this.initiallyExpandedAlbumIds = const <String>{},
     this.initiallyExpandedPhotoIds = const <String>{},
@@ -254,6 +259,7 @@ class V124SyncReceiptPanel extends StatefulWidget {
   final VoidCallback? onReselectRecoverySource;
   final VoidCallback? onRetryLoadRecovery;
   final VoidCallback? onCancelRecovery;
+  final ValueChanged<String>? onCancelRecoveryTask;
   final VoidCallback? onRetrySync;
   final Set<String> initiallyExpandedAlbumIds;
   final Set<String> initiallyExpandedPhotoIds;
@@ -265,7 +271,30 @@ class V124SyncReceiptPanel extends StatefulWidget {
 class _V124SyncReceiptPanelState extends State<V124SyncReceiptPanel> {
   late Set<String> _expandedAlbums;
   late Set<String> _expandedPhotos;
-  bool _cancelConfirmVisible = false;
+  String? _armedCancelTaskKey;
+  int? _armedCancelScopeVersion;
+  bool _cancelSubmitLocked = false;
+
+  bool _isCancelArmedFor(V124SyncRecoveryViewData? recovery) {
+    if (recovery == null || _cancelSubmitLocked) return false;
+    if (widget.receipt.state == V124SyncBatchState.revoked) return false;
+    if (recovery.state == V124RecoveryState.none ||
+        recovery.state == V124RecoveryState.revoked ||
+        recovery.state == V124RecoveryState.loading ||
+        !recovery.canCancel ||
+        recovery.isActionInFlight ||
+        recovery.taskKey.isEmpty) {
+      return false;
+    }
+    return _armedCancelTaskKey == recovery.taskKey &&
+        _armedCancelScopeVersion == recovery.scopeVersion;
+  }
+
+  void _disarmCancelConfirm() {
+    _armedCancelTaskKey = null;
+    _armedCancelScopeVersion = null;
+    _cancelSubmitLocked = false;
+  }
 
   @override
   void initState() {
@@ -277,12 +306,30 @@ class _V124SyncReceiptPanelState extends State<V124SyncReceiptPanel> {
   @override
   void didUpdateWidget(covariant V124SyncReceiptPanel oldWidget) {
     super.didUpdateWidget(oldWidget);
+    final nextRecovery = widget.recovery;
+    final prevRecovery = oldWidget.recovery;
     if (widget.receipt.state == V124SyncBatchState.revoked ||
-        widget.recovery?.state == V124RecoveryState.revoked) {
+        nextRecovery?.state == V124RecoveryState.revoked) {
       // 撤权后立即清空展开态与旧详情引用
       _expandedAlbums.clear();
       _expandedPhotos.clear();
-      _cancelConfirmVisible = false;
+      _disarmCancelConfirm();
+      return;
+    }
+    if (nextRecovery == null ||
+        nextRecovery.taskKey.isEmpty ||
+        nextRecovery.taskKey != _armedCancelTaskKey ||
+        nextRecovery.scopeVersion != _armedCancelScopeVersion ||
+        !nextRecovery.canCancel ||
+        nextRecovery.state == V124RecoveryState.none ||
+        nextRecovery.state == V124RecoveryState.loading ||
+        nextRecovery.state == V124RecoveryState.cancelled) {
+      _disarmCancelConfirm();
+    } else if (prevRecovery != null &&
+        (prevRecovery.taskKey != nextRecovery.taskKey ||
+            prevRecovery.scopeVersion != nextRecovery.scopeVersion ||
+            (prevRecovery.isActionInFlight && !nextRecovery.isActionInFlight))) {
+      _cancelSubmitLocked = false;
     }
   }
 
@@ -505,10 +552,19 @@ class _V124SyncReceiptPanelState extends State<V124SyncReceiptPanel> {
                     theme: theme,
                     label: '取消剩余传输',
                     destructive: true,
-                    enabled: !recovery.isActionInFlight,
+                    enabled:
+                        !recovery.isActionInFlight &&
+                        !_cancelSubmitLocked &&
+                        recovery.taskKey.isNotEmpty,
                     onTap: () {
                       setState(() {
-                        _cancelConfirmVisible = !_cancelConfirmVisible;
+                        if (_isCancelArmedFor(recovery)) {
+                          _disarmCancelConfirm();
+                        } else {
+                          _armedCancelTaskKey = recovery.taskKey;
+                          _armedCancelScopeVersion = recovery.scopeVersion;
+                          _cancelSubmitLocked = false;
+                        }
                       });
                     },
                   ),
@@ -525,7 +581,7 @@ class _V124SyncReceiptPanelState extends State<V124SyncReceiptPanel> {
               ),
             ],
             if (reduceMotion)
-              if (_cancelConfirmVisible && recovery.canCancel)
+              if (_isCancelArmedFor(recovery))
                 Padding(
                   padding: const EdgeInsets.only(top: 10),
                   child: _buildCancelConfirmBox(theme, recovery),
@@ -536,7 +592,7 @@ class _V124SyncReceiptPanelState extends State<V124SyncReceiptPanel> {
               AnimatedSize(
                 duration: AppMotion.quickSwitch,
                 curve: AppMotion.switchCurve,
-                child: _cancelConfirmVisible && recovery.canCancel
+                child: _isCancelArmedFor(recovery)
                     ? Padding(
                         padding: const EdgeInsets.only(top: 10),
                         child: _buildCancelConfirmBox(theme, recovery),
@@ -588,7 +644,7 @@ class _V124SyncReceiptPanelState extends State<V124SyncReceiptPanel> {
                 buttonKey: const Key('v124_recovery_cancel_back_btn'),
                 theme: theme,
                 label: '返回',
-                onTap: () => setState(() => _cancelConfirmVisible = false),
+                onTap: () => setState(_disarmCancelConfirm),
               ),
               _V124ActionButton(
                 buttonKey: const Key('v124_recovery_cancel_confirm_btn'),
@@ -596,11 +652,22 @@ class _V124SyncReceiptPanelState extends State<V124SyncReceiptPanel> {
                 label: '确认取消后续传输',
                 destructive: true,
                 enabled:
-                    !recovery.isActionInFlight &&
-                    widget.onCancelRecovery != null,
+                    _isCancelArmedFor(recovery) &&
+                    (widget.onCancelRecoveryTask != null ||
+                        widget.onCancelRecovery != null),
                 onTap: () {
-                  setState(() => _cancelConfirmVisible = false);
-                  widget.onCancelRecovery?.call();
+                  if (!_isCancelArmedFor(recovery)) return;
+                  final confirmedTaskKey = recovery.taskKey;
+                  setState(() {
+                    _armedCancelTaskKey = null;
+                    _armedCancelScopeVersion = null;
+                    _cancelSubmitLocked = true;
+                  });
+                  if (widget.onCancelRecoveryTask != null) {
+                    widget.onCancelRecoveryTask!(confirmedTaskKey);
+                  } else {
+                    widget.onCancelRecovery?.call();
+                  }
                 },
               ),
             ],
