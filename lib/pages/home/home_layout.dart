@@ -515,108 +515,579 @@ extension _HomeLayout on _HomeShellPageState {
     );
   }
 
+  static final Expando<bool> _pendingImportActionBusy = Expando<bool>(
+    'homePendingImportActionBusy',
+  );
+
+  bool _hasVerifiedBatchOwnership(MediaImportResult batch) {
+    final batchOpId = batch.operationId?.trim();
+    if (batchOpId == null || batchOpId.isEmpty) return false;
+    for (final photo in batch.photos) {
+      final photoOpId = photo.operationId?.trim();
+      if (photoOpId == null || photoOpId.isEmpty || photoOpId != batchOpId) {
+        return false;
+      }
+    }
+    return true;
+  }
+
+  bool _hasCompatibleCommittedOwnership(
+    AlbumLibraryStore store,
+    ImportedPhotoRecord record,
+    String batchOpId,
+  ) {
+    final path = record.path.trim();
+    if (path.isEmpty) return false;
+    if (store.isPhotoPathDeletedOrPending(path)) return true;
+
+    final matchedIds = <String>[];
+    for (final entry in store.allPhotoEntries()) {
+      if (entry.photo.assetPath.trim() == path) {
+        matchedIds.add(entry.photo.id);
+      }
+    }
+    for (final item in store.trashItems) {
+      for (final photo in item.allPhotos) {
+        if (photo.assetPath.trim() == path) {
+          matchedIds.add(photo.id);
+        }
+      }
+    }
+    if (matchedIds.isEmpty) return false;
+
+    for (final id in matchedIds) {
+      if (id.startsWith('import:')) {
+        final parts = id.split(':');
+        if (parts.length >= 3 && parts[1] != batchOpId) {
+          return false;
+        }
+      }
+    }
+    return true;
+  }
+
+  Future<bool> _ensureLibraryCleanlyPersisted(AlbumLibraryStore store) async {
+    if (!store.isLoaded || store.loadFailed || store.isStorageFrozen) {
+      return false;
+    }
+    if (store.hasUnpersistedChanges ||
+        store.lastPersistenceErrorNotifier.value != null) {
+      try {
+        await store.flushChanges();
+      } catch (_) {
+        return false;
+      }
+    }
+    return store.isLoaded &&
+        !store.loadFailed &&
+        !store.isStorageFrozen &&
+        !store.hasUnpersistedChanges &&
+        store.lastPersistenceErrorNotifier.value == null;
+  }
+
   Future<void> _handleResumePendingImports(AdaptivePhotoTheme theme) async {
-    final service = MediaImportService.instance;
-    List<MediaImportResult> pendingBatches = const <MediaImportResult>[];
-    try {
-      pendingBatches = await service.listPendingImports();
-    } on PlatformException {
-      pendingBatches = const <MediaImportResult>[];
-    } on FormatException {
-      pendingBatches = const <MediaImportResult>[];
-    }
-    if (!mounted) return;
-
+    if (_pendingImportActionBusy[this] == true) return;
     final store = widget.libraryStore;
-    final activePaths = store.collectAllActiveMediaPaths();
-    final seenPaths = <String>{};
-    final unclaimedRecords = <ImportedPhotoRecord>[];
-    final allOperationIds = <String>{};
-
-    for (final batch in pendingBatches) {
-      final batchOpId = batch.operationId?.trim();
-      if (batchOpId != null && batchOpId.isNotEmpty) {
-        allOperationIds.add(batchOpId);
-      }
-      for (final photo in batch.photos) {
-        final opId = photo.operationId?.trim();
-        if (opId != null && opId.isNotEmpty) {
-          allOperationIds.add(opId);
-        }
-        final path = photo.path.trim();
-        if (path.isEmpty ||
-            activePaths.contains(path) ||
-            !seenPaths.add(path)) {
-          continue;
-        }
-        unclaimedRecords.add(photo);
-      }
-    }
-
-    if (unclaimedRecords.isEmpty) {
-      for (final opId in allOperationIds) {
-        await service.acknowledgeImport(opId).catchError((Object _) => false);
-      }
-      await service.clearPendingImportFiles().catchError((Object _) => false);
-      store.clearPendingImportFiles();
-      if (!mounted) return;
+    final coordinator = BackgroundImportCoordinator.instance;
+    if (!store.isLoaded || store.loadFailed || store.isStorageFrozen) {
       GlassToast.show(
         context,
-        '未完成的导入暂存已自动清理',
+        '当前图库正在备份或暂不可写，已保留未完成的导入记录，请稍后重试',
         theme: theme,
-        icon: Icons.check_circle_outline_rounded,
+        icon: Icons.info_outline_rounded,
+      );
+      return;
+    }
+    if (coordinator.hasActiveOrQueuedWork) {
+      GlassToast.show(
+        context,
+        '当前有后台导入正在进行，已保留未完成的导入记录，请完成后重试',
+        theme: theme,
+        icon: Icons.info_outline_rounded,
       );
       return;
     }
 
-    String? targetAlbumId;
-    if (store.albums.isEmpty) {
-      final created = await showCreateOrEditAlbumSheet(
-        context,
-        libraryStore: store,
-        theme: theme,
-      );
-      targetAlbumId = created?.albumId;
-    } else if (store.albums.length == 1) {
-      targetAlbumId = store.albums.first.albumId;
-    } else {
-      targetAlbumId = await showMovePhotosSheet(
-        context,
-        libraryStore: store,
-        theme: theme,
-      );
-    }
-    if (targetAlbumId == null || !mounted) return;
-
-    await store.addPhotosToAlbum(targetAlbumId, unclaimedRecords);
-    if (!mounted) return;
-    final saved = await saveImportedPhotos(
-      context,
-      store,
-      unclaimedRecords,
-      theme: theme,
-    );
-    if (!saved || !mounted) return;
-
-    final acknowledgedInSave = unclaimedRecords
-        .map((photo) => photo.operationId)
-        .nonNulls
-        .toSet();
-    for (final opId in allOperationIds) {
-      if (!acknowledgedInSave.contains(opId)) {
-        await service.acknowledgeImport(opId).catchError((Object _) => false);
+    _pendingImportActionBusy[this] = true;
+    var concurrentImportObserved = coordinator.hasActiveOrQueuedWork;
+    void onCoordinatorChanged() {
+      if (coordinator.hasActiveOrQueuedWork || coordinator.state.isActive) {
+        concurrentImportObserved = true;
       }
     }
-    await service.clearPendingImportFiles().catchError((Object _) => false);
-    store.clearPendingImportFiles();
-    if (!mounted) return;
-    V3HapticsBridge.trigger('heart_bloom');
-    GlassToast.show(
-      context,
-      '已恢复导入 ${unclaimedRecords.length} 张照片',
-      theme: theme,
-      icon: Icons.check_circle_outline_rounded,
-    );
+
+    coordinator.stateListenable.addListener(onCoordinatorChanged);
+    try {
+      final service = MediaImportService.instance;
+      final scan = await service.listPendingImportsDetailed();
+      if (!mounted) return;
+
+      if (concurrentImportObserved || coordinator.hasActiveOrQueuedWork) {
+        GlassToast.show(
+          context,
+          '检测到新的后台导入正在进行，已保留待恢复记录，请完成后重试',
+          theme: theme,
+          icon: Icons.info_outline_rounded,
+        );
+        return;
+      }
+
+      if (scan.readFailed) {
+        GlassToast.show(
+          context,
+          '暂无法读取未完成的导入记录，已保留原文件，请稍后重试',
+          theme: theme,
+          icon: Icons.warning_amber_rounded,
+        );
+        return;
+      }
+
+      if (scan.batches.isEmpty) {
+        if (scan.hasUnresolvedIssues) {
+          GlassToast.show(
+            context,
+            '部分未完成导入记录暂不可读或格式异常，已保留原文件，请稍后重试',
+            theme: theme,
+            icon: Icons.warning_amber_rounded,
+          );
+          return;
+        }
+        if (scan.hasDeferredWork) {
+          GlassToast.show(
+            context,
+            '仍有导入正在处理或等待完成，已保留暂存文件',
+            theme: theme,
+            icon: Icons.info_outline_rounded,
+          );
+          return;
+        }
+        if (scan.legacyResponse) {
+          GlassToast.show(
+            context,
+            '未发现可自动恢复的记录，已保留暂存文件供稍后重试',
+            theme: theme,
+            icon: Icons.info_outline_rounded,
+          );
+          return;
+        }
+        // Verified clean on native journals: recheck staging files with explicit error handling.
+        final remainingStaging = await service.getPendingImportFilesDetailed();
+        if (!mounted) return;
+        if (remainingStaging.readFailed ||
+            concurrentImportObserved ||
+            coordinator.hasActiveOrQueuedWork) {
+          GlassToast.show(
+            context,
+            '暂无法核实暂存目录状态，已保留待恢复入口，请稍后重试',
+            theme: theme,
+            icon: Icons.warning_amber_rounded,
+          );
+          return;
+        }
+        if (remainingStaging.files.isEmpty) {
+          store.clearPendingImportFiles();
+          GlassToast.show(
+            context,
+            '未发现待恢复的导入记录',
+            theme: theme,
+            icon: Icons.check_circle_outline_rounded,
+          );
+        } else {
+          store.setPendingImportBannerState(
+            PendingImportBannerState(stagingFiles: remainingStaging.files),
+          );
+          GlassToast.show(
+            context,
+            '未发现待恢复照片，仍有孤立暂存可按需手动清理',
+            theme: theme,
+            icon: Icons.info_outline_rounded,
+          );
+        }
+        return;
+      }
+
+      final activePaths = store.collectAllActiveMediaPaths();
+      final seenPaths = <String>{};
+      final unclaimedRecords = <ImportedPhotoRecord>[];
+      final verifiedBatches = <MediaImportResult>[];
+      var hasUnverifiedOwnership = false;
+
+      for (final batch in scan.batches) {
+        if (!_hasVerifiedBatchOwnership(batch)) {
+          hasUnverifiedOwnership = true;
+          continue;
+        }
+        verifiedBatches.add(batch);
+        for (final photo in batch.photos) {
+          final path = photo.path.trim();
+          if (path.isEmpty ||
+              activePaths.contains(path) ||
+              !seenPaths.add(path)) {
+            continue;
+          }
+          unclaimedRecords.add(photo);
+        }
+      }
+
+      final hasRetainedPending =
+          scan.hasUnresolvedIssues ||
+          scan.hasDeferredWork ||
+          scan.legacyResponse ||
+          hasUnverifiedOwnership;
+
+      if (verifiedBatches.isEmpty) {
+        GlassToast.show(
+          context,
+          '检测到归属不明的导入记录，已保留原文件且未确认清理，请稍后重试',
+          theme: theme,
+          icon: Icons.warning_amber_rounded,
+        );
+        return;
+      }
+
+      if (unclaimedRecords.isEmpty) {
+        final cleanlyPersisted = await _ensureLibraryCleanlyPersisted(store);
+        if (!mounted) return;
+        if (!cleanlyPersisted ||
+            concurrentImportObserved ||
+            coordinator.hasActiveOrQueuedWork) {
+          GlassToast.show(
+            context,
+            '当前图库尚有未落盘更改或状态异常，已保留待恢复记录，请稍后重试',
+            theme: theme,
+            icon: Icons.warning_amber_rounded,
+          );
+          return;
+        }
+
+        var allAcked = true;
+        var ownershipConflict = false;
+        for (final batch in verifiedBatches) {
+          final batchOpId = batch.operationId!.trim();
+          final compatible = batch.photos.every(
+            (photo) =>
+                _hasCompatibleCommittedOwnership(store, photo, batchOpId),
+          );
+          if (!compatible) {
+            ownershipConflict = true;
+            allAcked = false;
+            continue;
+          }
+          if (store.isStorageFrozen ||
+              store.hasUnpersistedChanges ||
+              store.lastPersistenceErrorNotifier.value != null ||
+              concurrentImportObserved ||
+              coordinator.hasActiveOrQueuedWork) {
+            allAcked = false;
+            break;
+          }
+          final acked = await service
+              .acknowledgeImport(batchOpId)
+              .catchError((Object _) => false);
+          if (!acked) {
+            allAcked = false;
+          }
+        }
+        if (!mounted) return;
+
+        if (!allAcked || ownershipConflict || hasRetainedPending) {
+          GlassToast.show(
+            context,
+            ownershipConflict
+                ? '部分记录归属未核实，已保留待恢复入口，请稍后重试'
+                : (!allAcked
+                      ? '部分导入记录尚未完成确认，已保留待恢复入口，请稍后重试'
+                      : '已核对可读记录，仍有未核实或暂不可读的导入已保留，请稍后重试'),
+            theme: theme,
+            icon: Icons.warning_amber_rounded,
+          );
+          return;
+        }
+
+        final remainingStaging = await service.getPendingImportFilesDetailed();
+        if (!mounted) return;
+        if (remainingStaging.readFailed ||
+            concurrentImportObserved ||
+            coordinator.hasActiveOrQueuedWork) {
+          GlassToast.show(
+            context,
+            '导入记录已核对，但暂存目录读取失败，已保留入口供重试',
+            theme: theme,
+            icon: Icons.warning_amber_rounded,
+          );
+          return;
+        }
+        if (remainingStaging.files.isEmpty) {
+          store.clearPendingImportFiles();
+        } else {
+          store.setPendingImportBannerState(
+            PendingImportBannerState(stagingFiles: remainingStaging.files),
+          );
+        }
+        GlassToast.show(
+          context,
+          '已完成导入记录核对',
+          theme: theme,
+          icon: Icons.check_circle_outline_rounded,
+        );
+        return;
+      }
+
+      String? targetAlbumId;
+      if (store.albums.isEmpty) {
+        final created = await showCreateOrEditAlbumSheet(
+          context,
+          libraryStore: store,
+          theme: theme,
+        );
+        targetAlbumId = created?.albumId;
+      } else if (store.albums.length == 1) {
+        targetAlbumId = store.albums.first.albumId;
+      } else {
+        targetAlbumId = await showMovePhotosSheet(
+          context,
+          libraryStore: store,
+          theme: theme,
+        );
+      }
+      if (targetAlbumId == null || !mounted) return;
+
+      if (!store.isLoaded ||
+          store.loadFailed ||
+          store.isStorageFrozen ||
+          concurrentImportObserved ||
+          coordinator.hasActiveOrQueuedWork) {
+        GlassToast.show(
+          context,
+          '当前图库暂不可写或有新导入进行中，已保留未完成的导入记录，请稍后重试',
+          theme: theme,
+          icon: Icons.warning_amber_rounded,
+        );
+        return;
+      }
+
+      await store.addPhotosToAlbum(targetAlbumId, unclaimedRecords);
+      if (!mounted) return;
+
+      var persisted = false;
+      try {
+        await store.flushChanges();
+        if (!store.isLoaded ||
+            store.loadFailed ||
+            store.isStorageFrozen ||
+            store.hasUnpersistedChanges ||
+            store.lastPersistenceErrorNotifier.value != null) {
+          throw StateError('Imported photos were not durably saved');
+        }
+        final activeRecords = unclaimedRecords
+            .where((photo) => !store.isPhotoPathDeletedOrPending(photo.path))
+            .toList(growable: false);
+        if (activeRecords.isNotEmpty &&
+            !activeRecords.every(
+              (photo) => store.containsPhotoPath(photo.path),
+            )) {
+          throw StateError('Missing an imported photo reference');
+        }
+        persisted = true;
+      } catch (_) {
+        persisted = false;
+      }
+      if (!persisted) {
+        if (mounted) {
+          GlassToast.show(
+            context,
+            '照片尚未保存，可从「继续上次导入」重试。',
+            theme: theme,
+            icon: Icons.warning_amber_rounded,
+            duration: const Duration(milliseconds: 2200),
+          );
+        }
+        return;
+      }
+
+      var allAcked = true;
+      for (final batch in verifiedBatches) {
+        final batchOpId = batch.operationId!.trim();
+        final compatible = batch.photos.every(
+          (photo) => _hasCompatibleCommittedOwnership(store, photo, batchOpId),
+        );
+        if (!compatible ||
+            store.hasUnpersistedChanges ||
+            store.isStorageFrozen ||
+            store.lastPersistenceErrorNotifier.value != null ||
+            concurrentImportObserved ||
+            coordinator.hasActiveOrQueuedWork) {
+          allAcked = false;
+          continue;
+        }
+        final acked = await service
+            .acknowledgeImport(batchOpId)
+            .catchError((Object _) => false);
+        if (!acked) {
+          allAcked = false;
+        }
+      }
+      if (!mounted) return;
+
+      if (!allAcked || hasRetainedPending) {
+        V3HapticsBridge.trigger('heart_bloom');
+        GlassToast.show(
+          context,
+          !allAcked
+              ? '已恢复导入 ${unclaimedRecords.length} 张照片，部分记录待确认可稍后重试'
+              : '已恢复导入 ${unclaimedRecords.length} 张照片，另有未核实记录已保留',
+          theme: theme,
+          icon: Icons.info_outline_rounded,
+        );
+        return;
+      }
+
+      final remainingStaging = await service.getPendingImportFilesDetailed();
+      if (!mounted) return;
+      if (remainingStaging.readFailed ||
+          concurrentImportObserved ||
+          coordinator.hasActiveOrQueuedWork) {
+        V3HapticsBridge.trigger('heart_bloom');
+        GlassToast.show(
+          context,
+          '已恢复导入 ${unclaimedRecords.length} 张照片，暂存目录待稍后复核',
+          theme: theme,
+          icon: Icons.info_outline_rounded,
+        );
+        return;
+      }
+      if (remainingStaging.files.isEmpty) {
+        store.clearPendingImportFiles();
+      } else {
+        store.setPendingImportBannerState(
+          PendingImportBannerState(stagingFiles: remainingStaging.files),
+        );
+      }
+      V3HapticsBridge.trigger('heart_bloom');
+      GlassToast.show(
+        context,
+        '已恢复导入 ${unclaimedRecords.length} 张照片',
+        theme: theme,
+        icon: Icons.check_circle_outline_rounded,
+      );
+    } finally {
+      coordinator.stateListenable.removeListener(onCoordinatorChanged);
+      _pendingImportActionBusy[this] = false;
+    }
+  }
+
+  Future<void> _handleDismissPendingImports(AdaptivePhotoTheme theme) async {
+    if (_pendingImportActionBusy[this] == true) return;
+    final store = widget.libraryStore;
+    final coordinator = BackgroundImportCoordinator.instance;
+    if (!store.isLoaded ||
+        store.loadFailed ||
+        store.isStorageFrozen ||
+        coordinator.hasActiveOrQueuedWork) {
+      GlassToast.show(
+        context,
+        '当前有导入或存储维护进行中，暂不可清理暂存文件',
+        theme: theme,
+        icon: Icons.info_outline_rounded,
+      );
+      return;
+    }
+
+    _pendingImportActionBusy[this] = true;
+    var concurrentImportObserved = coordinator.hasActiveOrQueuedWork;
+    void onCoordinatorChanged() {
+      if (coordinator.hasActiveOrQueuedWork || coordinator.state.isActive) {
+        concurrentImportObserved = true;
+      }
+    }
+
+    coordinator.stateListenable.addListener(onCoordinatorChanged);
+    try {
+      final service = MediaImportService.instance;
+      final scan = await service.listPendingImportsDetailed();
+      if (!mounted) return;
+
+      if (!scan.isVerifiedClean) {
+        GlassToast.show(
+          context,
+          '仍有待恢复、暂不可读或处理中的导入记录，已保留原文件，请先重试恢复',
+          theme: theme,
+          icon: Icons.warning_amber_rounded,
+        );
+        return;
+      }
+
+      if (!store.isLoaded ||
+          store.loadFailed ||
+          store.isStorageFrozen ||
+          concurrentImportObserved ||
+          coordinator.hasActiveOrQueuedWork) {
+        GlassToast.show(
+          context,
+          '当前有导入或存储维护进行中，暂不可清理暂存文件',
+          theme: theme,
+          icon: Icons.info_outline_rounded,
+        );
+        return;
+      }
+
+      final cleared = await service.clearPendingImportFiles().catchError(
+        (Object _) => false,
+      );
+      if (!mounted) return;
+      if (!cleared) {
+        GlassToast.show(
+          context,
+          '暂存清理未完成，已保留待恢复入口，请稍后重试',
+          theme: theme,
+          icon: Icons.warning_amber_rounded,
+        );
+        return;
+      }
+
+      final remainingStaging = await service.getPendingImportFilesDetailed();
+      if (!mounted) return;
+      if (remainingStaging.readFailed ||
+          concurrentImportObserved ||
+          coordinator.hasActiveOrQueuedWork) {
+        GlassToast.show(
+          context,
+          '暂无法核实清理结果，已保留待恢复入口，请稍后重试',
+          theme: theme,
+          icon: Icons.warning_amber_rounded,
+        );
+        return;
+      }
+      if (remainingStaging.files.isEmpty) {
+        store.clearPendingImportFiles();
+      } else {
+        store.setPendingImportBannerState(
+          PendingImportBannerState(stagingFiles: remainingStaging.files),
+        );
+      }
+    } finally {
+      coordinator.stateListenable.removeListener(onCoordinatorChanged);
+      _pendingImportActionBusy[this] = false;
+    }
+  }
+
+  String _formatPendingImportBannerText(PendingImportBannerState banner) {
+    if (banner.scanFailed || banner.unverifiedIssueCount > 0) {
+      if (banner.recoverablePhotoCount > 0) {
+        return '检测到 ${banner.recoverablePhotoCount} 张待恢复照片及未核实导入记录';
+      }
+      return '检测到未核实或暂不可读的导入记录，可点击继续重试';
+    }
+    if (banner.recoverablePhotoCount > 0) {
+      return '检测到 ${banner.recoverablePhotoCount} 张未完成的待恢复导入照片';
+    }
+    if (banner.pendingConfirmation) {
+      return '有导入记录等待确认，点击继续核对';
+    }
+    if (banner.inProgressCount > 0) {
+      return '检测到正在处理或等待完成的导入记录';
+    }
+    return '检测到 ${banner.stagingFiles.length} 个未完成的导入暂存文件';
   }
 
   Widget _buildSystemStatusBanners(
@@ -641,11 +1112,11 @@ extension _HomeLayout on _HomeShellPageState {
     return ValueListenableBuilder<String?>(
       valueListenable: widget.libraryStore.lastPersistenceErrorNotifier,
       builder: (context, errorCode, _) {
-        return ValueListenableBuilder<List<String>>(
-          valueListenable: widget.libraryStore.pendingImportFilesNotifier,
-          builder: (context, pendingFiles, _) {
+        return ValueListenableBuilder<PendingImportBannerState>(
+          valueListenable: widget.libraryStore.pendingImportBannerNotifier,
+          builder: (context, pendingBanner, _) {
             final hasError = errorCode != null && errorCode.trim().isNotEmpty;
-            final hasPending = pendingFiles.isNotEmpty;
+            final hasPending = pendingBanner.hasPendingWork;
             if (!hasError && !hasPending) {
               return presencePill ?? const SizedBox.shrink();
             }
@@ -752,7 +1223,7 @@ extension _HomeLayout on _HomeShellPageState {
                               const SizedBox(width: 8),
                               Expanded(
                                 child: Text(
-                                  '检测到 ${pendingFiles.length} 个未完成的导入暂存文件',
+                                  _formatPendingImportBannerText(pendingBanner),
                                   maxLines: 2,
                                   overflow: TextOverflow.ellipsis,
                                   style: AppTheme.secondaryMetaStyle.copyWith(
@@ -797,15 +1268,9 @@ extension _HomeLayout on _HomeShellPageState {
                                     'home_pending_imports_dismiss_btn',
                                   ),
                                   behavior: HitTestBehavior.opaque,
-                                  onTap: () {
-                                    widget.libraryStore
-                                        .clearPendingImportFiles();
-                                    unawaited(
-                                      MediaImportService.instance
-                                          .clearPendingImportFiles()
-                                          .catchError((Object _) => false),
-                                    );
-                                  },
+                                  onTap: () => unawaited(
+                                    _handleDismissPendingImports(theme),
+                                  ),
                                   child: Padding(
                                     padding: const EdgeInsets.all(5),
                                     child: Icon(

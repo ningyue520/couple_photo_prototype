@@ -14,3 +14,7 @@ Owner: Codex. Start at bdcc5f4. Leave import code, versioning, signing, physical
 - Analysis clean, 1,475 Flutter tests passed, 91 JVM passed, both manifests and Debug build succeeded. On isolated MuMu 2 (API 32), created WithYouR2 with two synthetic images under the previous Debug build. Reinstalled Debug 3232 in place. UID and first-install time retained, both original hashes matched and two photo cells remained visible. No matching crash entries observed. Same-version Debug replacement does not verify QA upgrades.
 - Antigravity 4955aaa passed 40 import tests in isolation, but review found missing-file, journal retention, startup visibility and concurrent cleanup risks. Review the follow-up independently before integration.
 - Outstanding: feedback proving coverage by a new checkpoint, durable recovery after process death, handling indivisible oversized records and paired emulator network trials. This phase does not issue a QA APK.
+
+## Import integration acceptance
+
+Review 0b41320 before committing the merge. Preserve both old JSON and potentially newer temporary journals on scan, acknowledgement and orphan cleanup. Do not show a transient active import as abandoned. Keep confirmed library paths with pending acknowledgements reachable without inventing missing photos. Run negative fixtures, the combined suites, and a populated emulator reinstall. Full triage reconstruction, retries across every picker and batch history remain separate work.

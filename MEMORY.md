@@ -5,6 +5,7 @@
 - V12.5 stage 0: FIFO eviction alone does not prove loss. Block the realtime queue and then evict the same rejected item to reproduce false completion. A replayed envelope without a successful snapshot write is insufficient. Do not infer automatic recovery from exact manual redelivery.
 - V12.5 round 2: capture only processed LAN buffer instances before exporting the snapshot. A successful write cannot acknowledge later arrivals. Filtered history is requested by peer, without sending local op IDs or claiming that a new checkpoint proves exact envelope delivery.
 - Before resuming imports, preserve pending journals on failed or partial listing. ImportTriageStore rejects a changed photo set under an existing ID. Never treat a shared thumbnail hash as ownership of a disposable copy.
+- Import guard integration: a residual TMP may be newer than a matching JSON. Do not acknowledge either or purge corresponding media. A ready journal with only previously attached photos still needs a confirmation entry when staging is empty. Test this separately from reconstructing triage.
 
 - Established December 2, 2026 for the Flutter/Dart Android prototype at `D:/Codexapp/couple_photo_prototype`. `pubspec.yaml` and `pubspec.lock` govern Flutter dependencies. Primary directories are `lib/`, `android/`, `assets/`, and `test/`.
 - V3 backend and frontend work share this project directory. The desktop handoff is current. The in-project `BACKEND_SPEC_V3.md` index references an obsolete scratch location.
