@@ -1,7 +1,58 @@
 part of '../couple_space_store.dart';
 
 extension CoupleSpaceStorePart10 on CoupleSpaceStore {
+  Set<String> _authorizedLanReconcilePeers() {
+    return <String>{
+      for (final member in _space.members)
+        for (final device in member.devices)
+          if (device.deviceId != _myDeviceId &&
+              !_blockedReplayDeviceIds.contains(device.deviceId) &&
+              !_mergeEngine.isDeviceRevoked(device.deviceId))
+            device.deviceId,
+    };
+  }
+
+  void _syncPendingLanReconcileFromTransport(LanRealtimeTransport transport) {
+    final nextPeers = transport.pendingGapPeers;
+    final nextAll = transport.isInboundGapAllPeers;
+    final changed =
+        _pendingLanReconcileAll != nextAll ||
+        _pendingLanReconcilePeers.length != nextPeers.length ||
+        !_pendingLanReconcilePeers.containsAll(nextPeers);
+    _pendingLanReconcilePeers
+      ..clear()
+      ..addAll(nextPeers);
+    _pendingLanReconcileAll = nextAll;
+    if (changed) {
+      _persistMutationEpoch++;
+      _persistDirty = true;
+      _setSyncStatus(_deriveHealthyStatus());
+    }
+  }
+
+  void _pruneRevokedLanReconcilePeers(
+    LanRealtimeTransport? transport,
+    Set<String> authorizedPeers,
+  ) {
+    final beforePeers = _pendingLanReconcilePeers.length;
+    final beforeAll = _pendingLanReconcileAll;
+    _pendingLanReconcilePeers.removeWhere(
+      (peer) => !authorizedPeers.contains(peer),
+    );
+    if (authorizedPeers.isEmpty) {
+      _pendingLanReconcileAll = false;
+    }
+    transport?.pruneUnauthorizedGapPeers(authorizedPeers);
+    if (beforePeers != _pendingLanReconcilePeers.length ||
+        beforeAll != _pendingLanReconcileAll) {
+      _schedulePersist();
+      _setSyncStatus(_deriveHealthyStatus());
+    }
+  }
+
   void _requestMissingHistory(LanRealtimeTransport transport) {
+    final allowed = _authorizedLanReconcilePeers();
+    _pruneRevokedLanReconcilePeers(transport, allowed);
     if (!transport.hasInboundGap ||
         !transport.hasConnectedPeer ||
         _nativeRevocationMarkerInFlight != null ||
@@ -12,14 +63,6 @@ extension CoupleSpaceStorePart10 on CoupleSpaceStore {
         _orphanNativeLockDetected) {
       return;
     }
-    final allowed = <String>{
-      for (final member in _space.members)
-        for (final device in member.devices)
-          if (device.deviceId != _myDeviceId &&
-              !_blockedReplayDeviceIds.contains(device.deviceId) &&
-              !_mergeEngine.isDeviceRevoked(device.deviceId))
-            device.deviceId,
-    };
     unawaited(transport.requestGapHistory(allowed));
   }
 
@@ -87,6 +130,8 @@ extension CoupleSpaceStorePart10 on CoupleSpaceStore {
         _inboundQueueDepth >= CoupleSpaceStore._maxInboundQueueDepth) {
       if (transport is LanRealtimeTransport) {
         transport.recordInboundRejection(envelope);
+        _syncPendingLanReconcileFromTransport(transport);
+        _schedulePersist();
       }
       DiagnosticLogService.instance.record(
         module: 'couple_space',
@@ -266,6 +311,8 @@ extension CoupleSpaceStorePart10 on CoupleSpaceStore {
     String selfRevokeInitiatorDeviceId = '';
     final appliedOps = <SyncOp>[];
     final filteredCheckpointDiffs = <FilteredSnapshotMergeResult>[];
+    final verifiedReconcileChunks =
+        <({String ackId, String batchId, int chunkIndex, int chunkTotal})>[];
     SyncOp? verifiedPartnerUnbindOp;
     final batchAddedDevicesByMember = <String, Set<String>>{};
 
@@ -310,6 +357,21 @@ extension CoupleSpaceStorePart10 on CoupleSpaceStore {
           revokedDeviceIds: _blockedReplayDeviceIds,
           clampIncomingHlc: _hlcClock.clampRemoteTimestamp,
         );
+        final rawAckId = op.payload['reconcileAckId'];
+        final rawBatchId = op.payload['reconcileBatchId'];
+        final rawChunkIndex = op.payload['chunkIndex'];
+        final rawChunkTotal = op.payload['chunkTotal'];
+        if (rawAckId is String &&
+            rawBatchId is String &&
+            rawChunkIndex is num &&
+            rawChunkTotal is num) {
+          verifiedReconcileChunks.add((
+            ackId: rawAckId.trim(),
+            batchId: rawBatchId.trim(),
+            chunkIndex: rawChunkIndex.toInt(),
+            chunkTotal: rawChunkTotal.toInt(),
+          ));
+        }
         if (diff.didMutate) {
           applied += 1;
           filteredCheckpointDiffs.add(diff);
@@ -507,6 +569,12 @@ extension CoupleSpaceStorePart10 on CoupleSpaceStore {
       _syncSpaceAlbumMetaFromEngine();
       if (memberDevicesChanged) {
         _syncMemberDevicesFromEngine(appliedOps);
+        if (transport is LanRealtimeTransport) {
+          _pruneRevokedLanReconcilePeers(
+            transport,
+            _authorizedLanReconcilePeers(),
+          );
+        }
       }
       if (filteredCheckpointDiffs.any((d) => d.spaceMetaUpdated) &&
           !_hasLocalPartnerAlias) {
@@ -614,6 +682,25 @@ extension CoupleSpaceStorePart10 on CoupleSpaceStore {
         reason: reason,
         sourceOpId: op.opId,
       );
+    }
+
+    if (blocked == 0 &&
+        verifiedReconcileChunks.isNotEmpty &&
+        transport is LanRealtimeTransport &&
+        _isCurrentSyncSession(
+          envelope.spaceId,
+          transport,
+          expectedSessionGen,
+        )) {
+      for (final chunk in verifiedReconcileChunks) {
+        transport.recordCheckpointReconcileChunk(
+          senderDeviceId: envelope.senderDeviceId,
+          reconcileAckId: chunk.ackId,
+          reconcileBatchId: chunk.batchId,
+          chunkIndex: chunk.chunkIndex,
+          chunkTotal: chunk.chunkTotal,
+        );
+      }
     }
 
     return (applied: applied, blocked: blocked, authFailed: false);
@@ -830,6 +917,8 @@ extension CoupleSpaceStorePart10 on CoupleSpaceStore {
     _quarantinedRemoteSourceIds.clear();
     _issuedDeviceAuthNonces.clear();
     _blockedReplayDeviceIds.clear();
+    _pendingLanReconcilePeers.clear();
+    _pendingLanReconcileAll = false;
     _coViewState = null;
     _resetCoViewDanmakuTracking();
     _discoveredPeers = const <SyncPeerPresence>[];
@@ -1034,6 +1123,8 @@ extension CoupleSpaceStorePart10 on CoupleSpaceStore {
     _quarantinedRemoteSourceIds.clear();
     _issuedDeviceAuthNonces.clear();
     _blockedReplayDeviceIds.clear();
+    _pendingLanReconcilePeers.clear();
+    _pendingLanReconcileAll = false;
     _coViewState = null;
     _resetCoViewDanmakuTracking();
     _discoveredPeers = const <SyncPeerPresence>[];

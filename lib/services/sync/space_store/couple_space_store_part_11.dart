@@ -268,7 +268,7 @@ extension CoupleSpaceStorePart11 on CoupleSpaceStore {
     if (!isPaired) return CoupleSyncStatus.soloOffline;
     if (_attentionReason != null) return CoupleSyncStatus.attentionNeeded;
     final t = _transport;
-    if (_pendingOutboundOps.isNotEmpty) {
+    if (_pendingOutboundOps.isNotEmpty || hasPendingLanReconcile) {
       return CoupleSyncStatus.pendingOfflineQueue;
     }
     if (t == null || !t.connectionState.isReadyForTransfer) {
@@ -403,6 +403,10 @@ extension CoupleSpaceStorePart11 on CoupleSpaceStore {
     List<String> photoIds = const <String>[],
     String opId = '',
   }) {
+    if (opId.isNotEmpty &&
+        _rawActivities.any((entry) => entry.sourceOpIds.contains(opId))) {
+      return;
+    }
     _rawActivities.add(
       CoupleActivityEvent(
         eventId: 'act_${atMs}_${++_localSeq}',

@@ -288,6 +288,18 @@ class CoupleSpaceStore extends ChangeNotifier {
   /// 因重放授权码或越权接入被拉黑的设备 ID，拦截其后续全部业务 SyncOp 与同屏信令。
   final Set<String> _blockedReplayDeviceIds = <String>{};
 
+  /// 跨断线/重连/冷启动持久保持的 LAN 入站待核对缺口来源设备与全设备溢出标志。
+  final Set<String> _pendingLanReconcilePeers = <String>{};
+  bool _pendingLanReconcileAll = false;
+
+  /// 当前是否存在尚未核对并持久收敛的 LAN 入站同步缺口。
+  bool get hasPendingLanReconcile {
+    final t = _transport;
+    return _pendingLanReconcileAll ||
+        _pendingLanReconcilePeers.isNotEmpty ||
+        (t is LanRealtimeTransport && t.hasInboundGap);
+  }
+
   /// 单条超大异常出站 Op 隔离死信池（防止单条异常包永久阻塞后续整队同步）。
   final List<SyncOp> _deadLetterOutboundOps = <SyncOp>[];
 

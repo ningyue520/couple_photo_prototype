@@ -756,21 +756,43 @@ extension CoupleSpaceStorePart07 on CoupleSpaceStore {
       );
     }
 
-    if (transport is LanRealtimeTransport && transport.hasInboundGap) {
-      if (!hasPendingRemoteWork && !_hasPendingRemoteProjections) {
-        await transport.commitInboundReplays(() async =>
-            await _ensureRemoteProjectionsPersisted() &&
-            _isCurrentSyncSession(spaceId, transport, sessionGen) &&
-            await flushChanges() &&
-            _isCurrentSyncSession(spaceId, transport, sessionGen));
-        if (!_isCurrentSyncSession(spaceId, transport, sessionGen)) {
-          return interrupted();
+    if (transport is LanRealtimeTransport) {
+      final authorizedPeers = _authorizedLanReconcilePeers();
+      if (_pendingLanReconcileAll || _pendingLanReconcilePeers.isNotEmpty) {
+        if (!transport.hasInboundGap) {
+          transport.seedPendingReconcile(
+            peers: _pendingLanReconcilePeers,
+            allPeers: _pendingLanReconcileAll,
+          );
         }
       }
+      _pruneRevokedLanReconcilePeers(transport, authorizedPeers);
       if (transport.hasInboundGap) {
-        _requestMissingHistory(transport);
-        hasPendingRemoteWork = true;
-        pullErrorMessage ??= '接收队列曾满，仍有同步记录待核对';
+        if (!hasPendingRemoteWork && !_hasPendingRemoteProjections) {
+          final committed = await transport.commitInboundReplays(
+            () async =>
+                await _ensureRemoteProjectionsPersisted() &&
+                _isCurrentSyncSession(spaceId, transport, sessionGen) &&
+                await flushChanges() &&
+                _isCurrentSyncSession(spaceId, transport, sessionGen),
+            authorizedPeers: authorizedPeers,
+          );
+          if (!_isCurrentSyncSession(spaceId, transport, sessionGen)) {
+            return interrupted();
+          }
+          if (committed) {
+            _syncPendingLanReconcileFromTransport(transport);
+            await flushChanges();
+            if (!_isCurrentSyncSession(spaceId, transport, sessionGen)) {
+              return interrupted();
+            }
+          }
+        }
+        if (transport.hasInboundGap || hasPendingLanReconcile) {
+          _requestMissingHistory(transport);
+          hasPendingRemoteWork = true;
+          pullErrorMessage ??= '接收队列曾满，仍有同步记录待核对';
+        }
       }
     }
 

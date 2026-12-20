@@ -303,6 +303,8 @@ extension CoupleSpaceStorePart06 on CoupleSpaceStore {
     _quarantinedRemoteSourceIds.clear();
     _issuedDeviceAuthNonces.clear();
     _blockedReplayDeviceIds.clear();
+    _pendingLanReconcilePeers.clear();
+    _pendingLanReconcileAll = false;
     _coViewState = null;
     _resetCoViewDanmakuTracking();
     _discoveredPeers = const <SyncPeerPresence>[];
@@ -681,6 +683,12 @@ extension CoupleSpaceStorePart06 on CoupleSpaceStore {
         'partnerMemberId': _space.partner!.memberId.trim(),
     });
     if (transport is LanRealtimeTransport) {
+      if (_pendingLanReconcileAll || _pendingLanReconcilePeers.isNotEmpty) {
+        transport.seedPendingReconcile(
+          peers: _pendingLanReconcilePeers,
+          allPeers: _pendingLanReconcileAll,
+        );
+      }
       _setPartnerOnlineState(
         transport.hasConnectedPeer,
         peerId: transport.connectedPeerId,
@@ -696,14 +704,18 @@ extension CoupleSpaceStorePart06 on CoupleSpaceStore {
     if (isPaired && identical(_transport, transport)) {
       if (transport is LanRealtimeTransport) {
         if (transport.hasConnectedPeer) {
-          unawaited(
-            transport.sendSyncHello(
-              knownOpIds: _mergeEngine.appliedOpIds,
-              targetPeerId: transport.connectedPeerId,
-              stateDigest: _mergeEngine.computeDeterministicDigest(),
-              supportsFilteredCheckpoint: true,
-            ),
-          );
+          if (hasPendingLanReconcile) {
+            _requestMissingHistory(transport);
+          } else {
+            unawaited(
+              transport.sendSyncHello(
+                knownOpIds: _mergeEngine.appliedOpIds,
+                targetPeerId: transport.connectedPeerId,
+                stateDigest: _mergeEngine.computeDeterministicDigest(),
+                supportsFilteredCheckpoint: true,
+              ),
+            );
+          }
           await syncNow();
         }
       } else {

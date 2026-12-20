@@ -358,14 +358,18 @@ extension CoupleSpaceStorePart09 on CoupleSpaceStore {
       _space = _space.copyWith(syncStatus: _deriveHealthyStatus());
       _notify();
       unawaited(_flushOutboundSerialized(ignoreBackoff: true));
-      unawaited(
-        transport.sendSyncHello(
-          knownOpIds: _mergeEngine.appliedOpIds,
-          targetPeerId: event.peerId,
-          stateDigest: _mergeEngine.computeDeterministicDigest(),
-          supportsFilteredCheckpoint: true,
-        ),
-      );
+      if (hasPendingLanReconcile) {
+        _requestMissingHistory(transport);
+      } else {
+        unawaited(
+          transport.sendSyncHello(
+            knownOpIds: _mergeEngine.appliedOpIds,
+            targetPeerId: event.peerId,
+            stateDigest: _mergeEngine.computeDeterministicDigest(),
+            supportsFilteredCheckpoint: true,
+          ),
+        );
+      }
       onRequestBackfill?.call();
     } else {
       final stillHasAny = transport.hasConnectedPeer;
@@ -424,12 +428,9 @@ extension CoupleSpaceStorePart09 on CoupleSpaceStore {
             .devicesForMember(_myMemberId)
             .any((d) => d.deviceId == cleanPeerId);
     final localDigest = _mergeEngine.computeDeterministicDigest();
-    if (event.stateDigest != null &&
-        event.stateDigest!.trim().isNotEmpty &&
-        event.stateDigest!.trim() == localDigest) {
-      return;
-    }
-
+    final cleanReconcileId = event.reconcileId?.trim();
+    final hasReconcileRequest =
+        cleanReconcileId != null && cleanReconcileId.isNotEmpty;
     final spaceId = _space.spaceId;
     final sessionGen = _transportSessionGeneration;
     bool canSend() =>
@@ -437,6 +438,41 @@ extension CoupleSpaceStorePart09 on CoupleSpaceStore {
         transport.connectedPeerIds.contains(cleanPeerId) &&
         !_mergeEngine.isDeviceRevoked(cleanPeerId) &&
         !_blockedReplayDeviceIds.contains(cleanPeerId);
+
+    if (event.stateDigest != null &&
+        event.stateDigest!.trim().isNotEmpty &&
+        event.stateDigest!.trim() == localDigest) {
+      if (!hasReconcileRequest || !event.supportsFilteredCheckpoint) {
+        return;
+      }
+      final now = _nowMsProvider();
+      final batchId = 'rcb_${_myDeviceId}_${now}_${++_localSeq}';
+      final confirmOp = SyncOp(
+        opId: 'cp_filtered_${_myDeviceId}_${now}_${++_localSeq}',
+        spaceId: spaceId,
+        authorMemberId: _myMemberId,
+        deviceId: _myDeviceId,
+        hlc: _hlcClock.nextLocal(),
+        type: SyncOpType.checkpointCompacted,
+        entityId: spaceId,
+        layer: SpaceIsolationLayer.shared,
+        payload: <String, Object?>{
+          'filteredCheckpointV1': const <String, Object?>{
+            'filteredSchemaVersion': 1,
+          },
+          'chunkIndex': 0,
+          'chunkTotal': 1,
+          'reconcileAckId': cleanReconcileId,
+          'reconcileBatchId': batchId,
+        },
+      );
+      if (SyncSecurityGuard.validateOp(confirmOp).isAllowed && canSend()) {
+        await _sendLanHistoryBatch(transport, cleanPeerId, [
+          confirmOp,
+        ], canSend);
+      }
+      return;
+    }
 
     final filtered = _mergeEngine.exportFilteredSnapshotForPeer(
       isSameMemberDevice: isSameMemberDevice,
@@ -447,6 +483,9 @@ extension CoupleSpaceStorePart09 on CoupleSpaceStore {
       // Validate the complete batch before publishing a prefix that cannot finish.
       final prepared = <SyncOp>[];
       final now = _nowMsProvider();
+      final batchId = hasReconcileRequest
+          ? 'rcb_${_myDeviceId}_${now}_${++_localSeq}'
+          : null;
       for (var i = 0; i < chunks.length; i++) {
         if (!_isCurrentSyncSession(spaceId, transport, sessionGen)) return;
         final chunkOp = SyncOp(
@@ -462,6 +501,8 @@ extension CoupleSpaceStorePart09 on CoupleSpaceStore {
             'filteredCheckpointV1': chunks[i],
             'chunkIndex': i,
             'chunkTotal': chunks.length,
+            if (hasReconcileRequest) 'reconcileAckId': cleanReconcileId,
+            'reconcileBatchId': ?batchId,
           },
         );
         if (!CoupleSpaceStore._fitsFilteredCheckpointBudget(chunks[i]) ||

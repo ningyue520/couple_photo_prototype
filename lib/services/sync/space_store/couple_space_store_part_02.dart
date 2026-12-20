@@ -25,6 +25,8 @@ extension CoupleSpaceStorePart02 on CoupleSpaceStore {
     _consumedDeviceAuthNonceOwners.clear();
     _issuedDeviceAuthNonces.clear();
     _blockedReplayDeviceIds.clear();
+    _pendingLanReconcilePeers.clear();
+    _pendingLanReconcileAll = false;
     _deadLetterOutboundOps.clear();
     _outboundFlushConsecutiveFailures = 0;
     _outboundFlushBackoffUntilMs = 0;
@@ -391,6 +393,9 @@ extension CoupleSpaceStorePart02 on CoupleSpaceStore {
       ),
       'issuedDeviceAuthNonces': Map<String, int>.from(_issuedDeviceAuthNonces),
       'blockedReplayDeviceIds': _blockedReplayDeviceIds.toList(growable: false),
+      if (_pendingLanReconcilePeers.isNotEmpty)
+        'pendingLanReconcilePeers': (_pendingLanReconcilePeers.toList()..sort()),
+      if (_pendingLanReconcileAll) 'pendingLanReconcileAll': true,
       if (_hasLocalPartnerAlias) 'hasLocalPartnerAlias': true,
       if (_revokedDeviceSpaceId.isNotEmpty)
         'revokedDeviceSpaceId': _revokedDeviceSpaceId,
@@ -733,6 +738,20 @@ extension CoupleSpaceStorePart02 on CoupleSpaceStore {
               .where((s) => s.isNotEmpty),
         );
     }
+    _pendingLanReconcilePeers.clear();
+    final rawPendingReconcilePeers = data['pendingLanReconcilePeers'];
+    if (rawPendingReconcilePeers is List) {
+      for (final rawPeer in rawPendingReconcilePeers) {
+        if (_pendingLanReconcilePeers.length >= 32) break;
+        if (rawPeer is String) {
+          final clean = rawPeer.trim();
+          if (clean.isNotEmpty) {
+            _pendingLanReconcilePeers.add(clean);
+          }
+        }
+      }
+    }
+    _pendingLanReconcileAll = data['pendingLanReconcileAll'] == true;
     final rawConsumedInvites = data['consumedInviteHashes'];
     if (rawConsumedInvites is Map) {
       for (final entry in rawConsumedInvites.entries) {

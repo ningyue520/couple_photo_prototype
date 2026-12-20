@@ -719,6 +719,7 @@ class LanSyncHelloEvent {
     required this.knownOpIds,
     this.stateDigest,
     this.supportsFilteredCheckpoint = false,
+    this.reconcileId,
     this.receivedAtMs = 0,
   });
 
@@ -735,8 +736,29 @@ class LanSyncHelloEvent {
   /// 对端是否支持接收经 E2EE 信封封装的过滤检查点恢复（旧节点未携带时默认为 `false`）。
   final bool supportsFilteredCheckpoint;
 
+  /// 可选的对账轮次标识（旧节点未携带时为 `null`）。
+  final String? reconcileId;
+
   /// 本机收到该 `sync_hello` 帧时的本地时间戳（毫秒）。
   final int receivedAtMs;
+}
+
+class _PeerReconcileRound {
+  _PeerReconcileRound({
+    required this.peerId,
+    required this.reconcileId,
+    required this.peerSessionEpoch,
+    required this.revisionAtStart,
+  });
+
+  final String peerId;
+  final String reconcileId;
+  final int peerSessionEpoch;
+  final int revisionAtStart;
+  String? batchId;
+  int? chunkTotal;
+  final Set<int> receivedChunks = <int>{};
+  bool completedAwaitingPersist = false;
 }
 
 /// 局域网/热点握手出现 `CLOCK_SKEW` 时的统一可读提示文案。
@@ -1364,30 +1386,90 @@ class LanRealtimeTransport
   // Track compact wire identities, never additional copies of the payload.
   // A null peer marks an exact replay waiting for its snapshot write.
   final _rejectedInbound = <String, String?>{};
+  final _pendingReconcilePeers = <String>{};
+  bool _pendingReconcileAll = false;
   final _lastGapRequest = <String, int>{};
   static const _gapRetryDelay = Duration(seconds: 5);
   final _gapRequestsInFlight = <String>{};
   final _processedInbound = Expando<bool>();
+  final _peerSessionEpochs = <String, int>{};
+  final _activeReconcileRounds = <String, _PeerReconcileRound>{};
+  final _reconciledPeersAtRevision = <String>{};
+  int _reconciledRevision = -1;
+  int _reconcileSeq = 0;
   bool _inboundTrackingExhausted = false;
   int _rejectionRevision = 0;
 
   bool get hasInboundGap =>
-      _inboundTrackingExhausted || _rejectedInbound.isNotEmpty;
+      _inboundTrackingExhausted ||
+      _rejectedInbound.isNotEmpty ||
+      _pendingReconcileAll ||
+      _pendingReconcilePeers.isNotEmpty;
+
+  bool get isInboundGapAllPeers =>
+      _inboundTrackingExhausted || _pendingReconcileAll;
+
+  Set<String> get pendingGapPeers => Set<String>.unmodifiable(<String>{
+    ..._pendingReconcilePeers,
+    ..._rejectedInbound.values.whereType<String>(),
+  });
+
+  void seedPendingReconcile({
+    required Set<String> peers,
+    required bool allPeers,
+  }) {
+    if (_disposed) return;
+    if (!allPeers && peers.isEmpty) return;
+    _rejectionRevision++;
+    _reconciledPeersAtRevision.clear();
+    _reconciledRevision = -1;
+    if (allPeers) {
+      _pendingReconcileAll = true;
+    }
+    for (final raw in peers) {
+      final clean = raw.trim();
+      if (clean.isNotEmpty && _pendingReconcilePeers.length < 32) {
+        _pendingReconcilePeers.add(clean);
+      }
+    }
+  }
+
+  void pruneUnauthorizedGapPeers(Set<String> authorizedPeers) {
+    if (_disposed) return;
+    _pendingReconcilePeers.removeWhere((peer) => !authorizedPeers.contains(peer));
+    _rejectedInbound.removeWhere(
+      (_, peer) => peer != null && !authorizedPeers.contains(peer),
+    );
+    _activeReconcileRounds.removeWhere(
+      (peer, _) => !authorizedPeers.contains(peer),
+    );
+    _lastGapRequest.removeWhere((peer, _) => !authorizedPeers.contains(peer));
+    if (authorizedPeers.isEmpty) {
+      _pendingReconcileAll = false;
+      _inboundTrackingExhausted = false;
+      _reconciledPeersAtRevision.clear();
+    }
+  }
 
   String _wireKey(SyncEnvelopeV1 envelope) =>
       SyncCryptoHelper.digestHex(jsonEncode(envelope.toJson()));
 
   void recordInboundRejection(SyncEnvelopeV1 envelope) {
-    if (_disposed ||
-        envelope.spaceId != _config?.spaceId ||
-        _inboundTrackingExhausted) {
+    if (_disposed || envelope.spaceId != _config?.spaceId) {
+      return;
+    }
+    _rejectionRevision++;
+    _reconciledPeersAtRevision.clear();
+    _reconciledRevision = -1;
+    if (_inboundTrackingExhausted) {
+      _pendingReconcileAll = true;
       return;
     }
     final key = _wireKey(envelope);
-    _rejectionRevision++;
     if (_rejectedInbound.length >= _maxInboundBufferEnvelopes &&
         !_rejectedInbound.containsKey(key)) {
       _inboundTrackingExhausted = true;
+      _pendingReconcileAll = true;
       return;
     }
     _rejectedInbound[key] = envelope.senderDeviceId;
@@ -1400,6 +1482,48 @@ class LanRealtimeTransport
     if (_rejectedInbound.containsKey(key)) _rejectedInbound[key] = null;
   }
 
+  /// Record a verified, projected filtered-checkpoint chunk against the active
+  /// reconciliation round for [senderDeviceId]. Never clears the gap until
+  /// every chunk `0..chunkTotal-1` arrives in the same session and revision and
+  /// [commitInboundReplays] persists the merged snapshot.
+  void recordCheckpointReconcileChunk({
+    required String senderDeviceId,
+    required String reconcileAckId,
+    required String reconcileBatchId,
+    required int chunkIndex,
+    required int chunkTotal,
+  }) {
+    if (_disposed || !hasInboundGap) return;
+    final cleanPeer = senderDeviceId.trim();
+    final cleanAck = reconcileAckId.trim();
+    final cleanBatch = reconcileBatchId.trim();
+    if (cleanPeer.isEmpty ||
+        cleanAck.isEmpty ||
+        cleanBatch.isEmpty ||
+        !_connectedPeerIds.contains(cleanPeer) ||
+        chunkTotal < 1 ||
+        chunkTotal > 1024 ||
+        chunkIndex < 0 ||
+        chunkIndex >= chunkTotal) {
+      return;
+    }
+    final round = _activeReconcileRounds[cleanPeer];
+    if (round == null) return;
+    if (round.reconcileId != cleanAck) return;
+    if (round.peerSessionEpoch != (_peerSessionEpochs[cleanPeer] ?? 0)) return;
+    if (round.revisionAtStart != _rejectionRevision) return;
+    if (round.batchId == null) {
+      round.batchId = cleanBatch;
+      round.chunkTotal = chunkTotal;
+    } else if (round.batchId != cleanBatch || round.chunkTotal != chunkTotal) {
+      return;
+    }
+    round.receivedChunks.add(chunkIndex);
+    if (round.receivedChunks.length == round.chunkTotal) {
+      round.completedAwaitingPersist = true;
+    }
+  }
+
   /// Snapshot only the processed instances still retained by the pull buffer.
   List<SyncEnvelopeV1> processedBeforeSnapshot() => _inboundBuffer
       .where((item) => _processedInbound[item] == true)
@@ -1409,10 +1533,9 @@ class LanRealtimeTransport
   /// Sending a hello never acknowledges a missing envelope.
   Future<void> requestGapHistory(Set<String> authorizedPeers) async {
     if (_disposed || !hasConnectedPeer || !hasInboundGap) return;
-    final candidates = _inboundTrackingExhausted
+    final candidates = isInboundGapAllPeers
         ? authorizedPeers
-        : _rejectedInbound.values.whereType<String>().toSet()
-            .intersection(authorizedPeers);
+        : pendingGapPeers.intersection(authorizedPeers);
     _lastGapRequest.removeWhere((peer, _) => !authorizedPeers.contains(peer));
     await Future.wait(candidates.map((peer) async {
       if (!_connectedPeerIds.contains(peer)) return;
@@ -1423,28 +1546,88 @@ class LanRealtimeTransport
       }
       if (!_gapRequestsInFlight.add(peer)) return;
       _lastGapRequest[peer] = now;
+      final roundId = 'rec_${++_reconcileSeq}_$now';
+      final epoch = _peerSessionEpochs[peer] ?? 0;
+      final revision = _rejectionRevision;
+      final round = _PeerReconcileRound(
+        peerId: peer,
+        reconcileId: roundId,
+        peerSessionEpoch: epoch,
+        revisionAtStart: revision,
+      );
+      _activeReconcileRounds[peer] = round;
       try {
-        await sendSyncHello(knownOpIds: const {}, targetPeerId: peer);
+        await sendSyncHello(
+          knownOpIds: const {},
+          targetPeerId: peer,
+          reconcileId: roundId,
+        );
       } finally {
         _gapRequestsInFlight.remove(peer);
       }
     }));
   }
 
-  /// Only clear replayed gaps after the same session has saved its projections.
-  Future<void> commitInboundReplays(Future<bool> Function() persist) async {
-    if (_inboundTrackingExhausted || !_rejectedInbound.containsValue(null)) {
-      return;
-    }
+  /// Only clear replayed or reconciled gaps after the same session has saved
+  /// its projections and snapshot without any newer rejection arriving.
+  Future<bool> commitInboundReplays(
+    Future<bool> Function() persist, {
+    Set<String>? authorizedPeers,
+  }) async {
     final revision = _rejectionRevision;
-    final replayed = _rejectedInbound.entries
-        .where((entry) => entry.value == null)
-        .map((entry) => entry.key)
-        .toList();
-    if (await persist() && revision == _rejectionRevision) {
-      replayed.forEach(_rejectedInbound.remove);
-      if (_rejectedInbound.isEmpty) _lastGapRequest.clear();
+    final replayed = (!_inboundTrackingExhausted &&
+            _rejectedInbound.containsValue(null))
+        ? _rejectedInbound.entries
+            .where((entry) => entry.value == null)
+            .map((entry) => entry.key)
+            .toList(growable: false)
+        : const <String>[];
+    final reconciledPeers = <String>{
+      for (final entry in _activeReconcileRounds.entries)
+        if (entry.value.completedAwaitingPersist &&
+            entry.value.revisionAtStart == revision &&
+            entry.value.peerSessionEpoch ==
+                (_peerSessionEpochs[entry.key] ?? 0) &&
+            (authorizedPeers == null || authorizedPeers.contains(entry.key)))
+          entry.key,
+    };
+    if (replayed.isEmpty && reconciledPeers.isEmpty) {
+      return false;
     }
+    if (!await persist() || revision != _rejectionRevision) {
+      return false;
+    }
+    replayed.forEach(_rejectedInbound.remove);
+    if (reconciledPeers.isNotEmpty) {
+      if (_reconciledRevision != revision) {
+        _reconciledPeersAtRevision.clear();
+        _reconciledRevision = revision;
+      }
+      _reconciledPeersAtRevision.addAll(reconciledPeers);
+      _rejectedInbound.removeWhere(
+        (_, peer) => peer != null && reconciledPeers.contains(peer),
+      );
+      for (final peer in reconciledPeers) {
+        _pendingReconcilePeers.remove(peer);
+        _activeReconcileRounds.remove(peer);
+        _lastGapRequest.remove(peer);
+      }
+      if (isInboundGapAllPeers &&
+          authorizedPeers != null &&
+          authorizedPeers.isNotEmpty &&
+          authorizedPeers.every(_reconciledPeersAtRevision.contains)) {
+        _inboundTrackingExhausted = false;
+        _pendingReconcileAll = false;
+        _rejectedInbound.clear();
+        _pendingReconcilePeers.clear();
+      }
+    }
+    if (!hasInboundGap) {
+      _lastGapRequest.clear();
+      _activeReconcileRounds.clear();
+      _reconciledPeersAtRevision.clear();
+    }
+    return true;
   }
   final LinkedHashSet<String> _knownRemoteBlobHashes = LinkedHashSet<String>();
   final LinkedHashMap<String, Uint8List> _receivedBlobCache =
@@ -1667,6 +1850,11 @@ class LanRealtimeTransport
     _peerReconnectAttempts.remove(clean);
     _peerNextConnectAllowedAtMs.remove(clean);
     _cancelPeerReconnectTimer(clean);
+    if (!wasAlreadyConnected) {
+      _peerSessionEpochs[clean] = (_peerSessionEpochs[clean] ?? 0) + 1;
+      _activeReconcileRounds.remove(clean);
+      _lastGapRequest.remove(clean);
+    }
     if (!wasAlreadyConnected && !_disposed) {
       _peerConnectionController.add(
         LanPeerConnectionEvent(
@@ -1689,6 +1877,9 @@ class LanRealtimeTransport
           : null;
     }
     if (removed) {
+      _peerSessionEpochs[clean] = (_peerSessionEpochs[clean] ?? 0) + 1;
+      _activeReconcileRounds.remove(clean);
+      _lastGapRequest.remove(clean);
       _failRecoverableQueriesForPeer(clean);
       _peerReconnectAttempts.remove(clean);
       _peerNextConnectAllowedAtMs.remove(clean);
@@ -1813,6 +2004,12 @@ class LanRealtimeTransport
     _lastGapRequest.clear();
     _rejectionRevision++;
     _rejectedInbound.clear();
+    _pendingReconcilePeers.clear();
+    _pendingReconcileAll = false;
+    _activeReconcileRounds.clear();
+    _peerSessionEpochs.clear();
+    _reconciledPeersAtRevision.clear();
+    _reconciledRevision = -1;
     _inboundTrackingExhausted = false;
     _lastServedOriginal = null;
     _resumeOffsets.clear();
@@ -3188,6 +3385,7 @@ class LanRealtimeTransport
     String? targetPeerId,
     String? stateDigest,
     bool supportsFilteredCheckpoint = true,
+    String? reconcileId,
   }) async {
     if (_disposed || !_serverRunning || !hasConnectedPeer || _config == null) {
       return false;
@@ -3202,6 +3400,14 @@ class LanRealtimeTransport
       if (safeOpIds.length >= 2048) break;
     }
     final safeStateDigest = LanAddressGuard.sanitizeStateDigest(stateDigest);
+    final rawReconcileId = reconcileId?.trim();
+    final safeReconcileId =
+        (rawReconcileId != null &&
+            rawReconcileId.isNotEmpty &&
+            rawReconcileId.length <= 96 &&
+            !LanAddressGuard.containsVaultOrTraversal(rawReconcileId))
+        ? rawReconcileId
+        : null;
     final frameBytes = Uint8List.fromList(
       utf8.encode(
         jsonEncode(<String, Object?>{
@@ -3212,6 +3418,7 @@ class LanRealtimeTransport
           'knownOpIds': safeOpIds,
           'stateDigest': ?safeStateDigest,
           'supportsFilteredCheckpoint': supportsFilteredCheckpoint,
+          'reconcileId': ?safeReconcileId,
         }),
       ),
     );
@@ -5151,11 +5358,21 @@ class LanRealtimeTransport
           decoded['supportsFilteredCheckpoint'],
           fallback: false,
         );
+        final rawReconcileId = _lanNullableTrimmedString(
+          decoded['reconcileId'],
+        );
+        final safeReconcileId =
+            (rawReconcileId != null &&
+                rawReconcileId.length <= 96 &&
+                !LanAddressGuard.containsVaultOrTraversal(rawReconcileId))
+            ? rawReconcileId
+            : null;
         final event = LanSyncHelloEvent(
           peerId: senderDeviceId,
           knownOpIds: Set<String>.unmodifiable(knownIds),
           stateDigest: stateDigest,
           supportsFilteredCheckpoint: supportsFilteredCheckpoint,
+          reconcileId: safeReconcileId,
           receivedAtMs: _nowMsProvider(),
         );
         if (!_disposed) {
@@ -5842,6 +6059,7 @@ class LanRealtimeTransport
     }
     final wireBytes = env.estimatedWireBytes;
     if (wireBytes > _maxInboundBufferBytes) {
+      recordInboundRejection(env);
       return;
     }
     // R1-S-04：入站缓冲区硬设 256 条与 32 MiB 预算上限，按 FIFO 淘汰旧项防 OOM DoS。
