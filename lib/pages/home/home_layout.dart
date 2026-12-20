@@ -566,6 +566,44 @@ extension _HomeLayout on _HomeShellPageState {
     return true;
   }
 
+  bool _isSharedRecoveryAlbum(String albumId) {
+    final space = _activeCoupleSpaceStore;
+    if (space == null) return false;
+    return widget.coupleLibraryBridge?.layerForAlbum(albumId) ==
+        SpaceIsolationLayer.shared;
+  }
+
+  bool _hasSharedRecoveryAuthorization(String albumId) {
+    if (!_isSharedRecoveryAlbum(albumId)) return true;
+    final space = _activeCoupleSpaceStore;
+    if (space == null) return false;
+    return space.isLoaded &&
+        !space.loadFailed &&
+        !space.isStorageFrozen &&
+        space.isPaired &&
+        !space.isCurrentDeviceRevoked &&
+        !space.isAuthorizationUnverified;
+  }
+
+  List<String> _attachedPhotoIdsForRecoveryBatch(
+    AlbumLibraryStore store,
+    MediaImportResult batch,
+  ) {
+    final paths = batch.photos
+        .map((photo) => photo.path.trim())
+        .where((path) => path.isNotEmpty)
+        .toSet();
+    final ids = <String>[];
+    final seen = <String>{};
+    for (final entry in store.allPhotoEntries()) {
+      final path = entry.photo.assetPath.trim();
+      if (paths.contains(path) && seen.add(entry.photo.id)) {
+        ids.add(entry.photo.id);
+      }
+    }
+    return ids;
+  }
+
   Future<bool> _ensureLibraryCleanlyPersisted(AlbumLibraryStore store) async {
     if (!store.isLoaded || store.loadFailed || store.isStorageFrozen) {
       return false;
@@ -762,6 +800,8 @@ extension _HomeLayout on _HomeShellPageState {
 
         var allAcked = true;
         var ownershipConflict = false;
+        var triageFailed = false;
+        final nowMs = DateTime.now().millisecondsSinceEpoch;
         for (final batch in verifiedBatches) {
           final batchOpId = batch.operationId!.trim();
           final compatible = batch.photos.every(
@@ -781,6 +821,22 @@ extension _HomeLayout on _HomeShellPageState {
             allAcked = false;
             break;
           }
+          if (store.usesDetailedStorage) {
+            final attachedIds = _attachedPhotoIdsForRecoveryBatch(store, batch);
+            if (attachedIds.isNotEmpty) {
+              try {
+                await ImportTriageStore.instance.recordOperationChunk(
+                  operationId: batchOpId,
+                  createdAtMs: nowMs,
+                  photoIds: attachedIds,
+                );
+              } catch (_) {
+                triageFailed = true;
+                allAcked = false;
+                continue;
+              }
+            }
+          }
           final acked = await service
               .acknowledgeImport(batchOpId)
               .catchError((Object _) => false);
@@ -790,14 +846,19 @@ extension _HomeLayout on _HomeShellPageState {
         }
         if (!mounted) return;
 
-        if (!allAcked || ownershipConflict || hasRetainedPending) {
+        if (!allAcked ||
+            ownershipConflict ||
+            triageFailed ||
+            hasRetainedPending) {
           GlassToast.show(
             context,
-            ownershipConflict
-                ? '部分记录归属未核实，已保留待恢复入口，请稍后重试'
-                : (!allAcked
-                      ? '部分导入记录尚未完成确认，已保留待恢复入口，请稍后重试'
-                      : '已核对可读记录，仍有未核实或暂不可读的导入已保留，请稍后重试'),
+            triageFailed
+                ? '待整理状态尚未保存，已保留待恢复入口，请稍后重试'
+                : (ownershipConflict
+                      ? '部分记录归属未核实，已保留待恢复入口，请稍后重试'
+                      : (!allAcked
+                            ? '部分导入记录尚未完成确认，已保留待恢复入口，请稍后重试'
+                            : '已核对可读记录，仍有未核实或暂不可读的导入已保留，请稍后重试')),
             theme: theme,
             icon: Icons.warning_amber_rounded,
           );
@@ -841,7 +902,8 @@ extension _HomeLayout on _HomeShellPageState {
           theme: theme,
         );
         targetAlbumId = created?.albumId;
-      } else if (store.albums.length == 1) {
+      } else if (store.albums.length == 1 &&
+          !_isSharedRecoveryAlbum(store.albums.first.albumId)) {
         targetAlbumId = store.albums.first.albumId;
       } else {
         targetAlbumId = await showMovePhotosSheet(
@@ -851,6 +913,16 @@ extension _HomeLayout on _HomeShellPageState {
         );
       }
       if (targetAlbumId == null || !mounted) return;
+
+      if (!_hasSharedRecoveryAuthorization(targetAlbumId)) {
+        GlassToast.show(
+          context,
+          '当前无法自动转入未经授权的共享相册，请先新建或选择本机相册',
+          theme: theme,
+          icon: Icons.warning_amber_rounded,
+        );
+        return;
+      }
 
       if (!store.isLoaded ||
           store.loadFailed ||
@@ -906,6 +978,8 @@ extension _HomeLayout on _HomeShellPageState {
       }
 
       var allAcked = true;
+      var triageFailed = false;
+      final nowMs = DateTime.now().millisecondsSinceEpoch;
       for (final batch in verifiedBatches) {
         final batchOpId = batch.operationId!.trim();
         final compatible = batch.photos.every(
@@ -920,6 +994,22 @@ extension _HomeLayout on _HomeShellPageState {
           allAcked = false;
           continue;
         }
+        if (store.usesDetailedStorage) {
+          final attachedIds = _attachedPhotoIdsForRecoveryBatch(store, batch);
+          if (attachedIds.isNotEmpty) {
+            try {
+              await ImportTriageStore.instance.recordOperationChunk(
+                operationId: batchOpId,
+                createdAtMs: nowMs,
+                photoIds: attachedIds,
+              );
+            } catch (_) {
+              triageFailed = true;
+              allAcked = false;
+              continue;
+            }
+          }
+        }
         final acked = await service
             .acknowledgeImport(batchOpId)
             .catchError((Object _) => false);
@@ -929,13 +1019,15 @@ extension _HomeLayout on _HomeShellPageState {
       }
       if (!mounted) return;
 
-      if (!allAcked || hasRetainedPending) {
+      if (!allAcked || triageFailed || hasRetainedPending) {
         V3HapticsBridge.trigger('heart_bloom');
         GlassToast.show(
           context,
-          !allAcked
-              ? '已恢复导入 ${unclaimedRecords.length} 张照片，部分记录待确认可稍后重试'
-              : '已恢复导入 ${unclaimedRecords.length} 张照片，另有未核实记录已保留',
+          triageFailed
+              ? '已恢复导入 ${unclaimedRecords.length} 张照片，但待整理未落盘，已保留待恢复入口'
+              : (!allAcked
+                    ? '已恢复导入 ${unclaimedRecords.length} 张照片，部分记录待确认可稍后重试'
+                    : '已恢复导入 ${unclaimedRecords.length} 张照片，另有未核实记录已保留'),
           theme: theme,
           icon: Icons.info_outline_rounded,
         );

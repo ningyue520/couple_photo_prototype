@@ -285,6 +285,7 @@ class BackgroundImportCoordinator {
   _QueuedImportTask? _activeTask;
   bool _pumping = false;
   int _taskSeq = 0;
+  int _resetGeneration = 0;
   Timer? _autoDismissTimer;
   StreamSubscription<MediaImportProgress>? _nativeProgressSub;
   _RetryableImport? _retryableImport;
@@ -420,6 +421,7 @@ class BackgroundImportCoordinator {
 
   /// 仅用于测试重置单例队列与定时器，防止跨用例状态污染。
   void resetForTesting() {
+    _resetGeneration++;
     _autoDismissTimer?.cancel();
     _autoDismissTimer = null;
     _retryableImport = null;
@@ -443,21 +445,28 @@ class BackgroundImportCoordinator {
 
   Future<void> _pumpQueue() async {
     if (_pumping) return;
+    final generation = _resetGeneration;
     _pumping = true;
     try {
-      while (_queue.isNotEmpty) {
+      while (_queue.isNotEmpty && generation == _resetGeneration) {
         final task = _queue.removeFirst();
         _activeTask = task;
-        await _runSingleTask(task);
+        await _runSingleTask(task, generation: generation);
+        if (generation != _resetGeneration) return;
         _activeTask = null;
       }
     } finally {
-      _pumping = false;
-      _activeTask = null;
+      if (generation == _resetGeneration) {
+        _pumping = false;
+        _activeTask = null;
+      }
     }
   }
 
-  Future<void> _runSingleTask(_QueuedImportTask task) async {
+  Future<void> _runSingleTask(
+    _QueuedImportTask task, {
+    required int generation,
+  }) async {
     final total = task.uris.length;
     var processed = 0;
     var succeeded = 0;
@@ -580,12 +589,28 @@ class BackgroundImportCoordinator {
             persistenceFailed = true;
             persistenceErrorCode ??= 'commit_failed';
           }
+          if (!result.journalPersisted) {
+            persistenceFailed = true;
+            persistenceErrorCode ??= DiagnosticLogService.sanitizeToken(
+              result.errorCode ?? 'journal_write_failed',
+              fallback: 'journal_write_failed',
+            );
+          }
           final opId = result.operationId;
-          if (batchCommitted && opId != null && opId.isNotEmpty) {
+          if (batchCommitted &&
+              result.journalPersisted &&
+              opId != null &&
+              opId.isNotEmpty) {
             if (task.libraryStore != null) {
               deferredAckOpIds.add(opId);
             } else {
-              unawaited(_acknowledgeImporter(opId));
+              final acked = await _acknowledgeImporter(
+                opId,
+              ).catchError((Object _) => false);
+              if (!acked) {
+                persistenceFailed = true;
+                persistenceErrorCode ??= 'ack_failed';
+              }
             }
           }
         }
@@ -718,8 +743,18 @@ class BackgroundImportCoordinator {
           }
         }
         if (!persistenceFailed) {
+          var allAcked = true;
           for (final opId in deferredAckOpIds) {
-            unawaited(_acknowledgeImporter(opId));
+            final acked = await _acknowledgeImporter(
+              opId,
+            ).catchError((Object _) => false);
+            if (!acked) {
+              allAcked = false;
+            }
+          }
+          if (!allAcked) {
+            persistenceFailed = true;
+            persistenceErrorCode ??= 'ack_failed';
           }
         }
       } catch (error) {
@@ -789,6 +824,10 @@ class BackgroundImportCoordinator {
       finalStatus = BackgroundImportStatus.failed;
     }
 
+    if (generation != _resetGeneration) {
+      return;
+    }
+
     _emit(
       BackgroundImportState(
         status: finalStatus,
@@ -804,10 +843,12 @@ class BackgroundImportCoordinator {
       ),
     );
 
-    if (_queue.isEmpty && completedDisplayDuration > Duration.zero) {
+    if (_queue.isEmpty &&
+        completedDisplayDuration > Duration.zero &&
+        generation == _resetGeneration) {
       _autoDismissTimer?.cancel();
       _autoDismissTimer = Timer(completedDisplayDuration, () {
-        if (!_stateNotifier.value.isActive) {
+        if (generation == _resetGeneration && !_stateNotifier.value.isActive) {
           _emit(BackgroundImportState.idle);
         }
       });

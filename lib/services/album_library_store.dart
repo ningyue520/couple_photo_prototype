@@ -194,6 +194,7 @@ class AlbumLibraryStore extends ChangeNotifier {
 
   final Future<ExtractedPhotoPalette> Function(String) _extractPalette;
   final bool _useDetailedStorage;
+  bool get usesDetailedStorage => _useDetailedStorage;
   void Function(Set<String> removedPhotoIds)? onPhotosDeletedCommitted;
   final ValueNotifier<String?> lastPersistenceErrorNotifier =
       ValueNotifier<String?>(null);

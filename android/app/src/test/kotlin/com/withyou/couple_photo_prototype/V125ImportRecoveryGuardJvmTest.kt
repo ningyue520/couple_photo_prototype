@@ -1,6 +1,11 @@
 package com.withyou.couple_photo_prototype
 
 import java.io.File
+import java.util.concurrent.CountDownLatch
+import java.util.concurrent.Executors
+import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicLong
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotNull
@@ -316,5 +321,157 @@ class V125ImportRecoveryGuardJvmTest {
         assertFalse("Cleanup must abort when a new import started after snapshot", result)
         assertTrue("Newly created .part from concurrent import must survive", newConcurrentPart.exists())
         assertTrue("Sweep aborted before deleting files under concurrent activity", oldOrphanPart.exists())
+    }
+
+    @Test
+    fun buildFinishImportPayloadPreservesCommittedRecordsWhenJournalWriteFails() {
+        val committedItem = mapOf<String, Any>(
+            "index" to 0,
+            "record" to mapOf("path" to "/private/user_photos/op_jwf.0.photo", "width" to 10, "height" to 10),
+        )
+        val failedItem = mapOf<String, Any>(
+            "index" to 1,
+            "errorCode" to "disk_full",
+        )
+
+        val partialUnpersisted = buildFinishImportPayload(
+            id = "op_jwf",
+            status = "partial",
+            items = listOf(committedItem, failedItem),
+            journalPersisted = false,
+        )
+        assertEquals("partial", partialUnpersisted["status"])
+        assertEquals(false, partialUnpersisted["journalPersisted"])
+        assertEquals("journal_write_failed", partialUnpersisted["errorCode"])
+        assertEquals(2, (partialUnpersisted["items"] as List<*>).size)
+
+        val allSuccessUnpersisted = buildFinishImportPayload(
+            id = "op_jwf_ok",
+            status = "success",
+            items = listOf(committedItem),
+            journalPersisted = false,
+        )
+        assertEquals("success", allSuccessUnpersisted["status"])
+        assertEquals(false, allSuccessUnpersisted["journalPersisted"])
+        assertEquals("journal_write_failed", allSuccessUnpersisted["errorCode"])
+
+        val zeroSuccessUnpersisted = buildFinishImportPayload(
+            id = "op_jwf_fail",
+            status = "failure",
+            items = listOf(failedItem),
+            journalPersisted = false,
+        )
+        assertEquals("failure", zeroSuccessUnpersisted["status"])
+        assertEquals(false, zeroSuccessUnpersisted["journalPersisted"])
+    }
+
+    @Test
+    fun multithreadedStagingBoundaryInterleavingProtectsActivePartFilesWithoutDeadlock() {
+        val journalDir = tempFolder.newFolder("r4_mt_journals")
+        val photosDir = tempFolder.newFolder("r4_mt_photos")
+        val cameraCacheDir = tempFolder.newFolder("r4_mt_camera")
+        val importTmpDir = tempFolder.newFolder("r4_mt_tmp")
+        val audioDir = tempFolder.newFolder("r4_mt_audio")
+
+        val stagingBoundaryLock = Any()
+        val journalLock = Any()
+        val stateLock = Any()
+        val epoch = AtomicLong(0L)
+        val running = mutableSetOf<String>()
+        val pool = Executors.newFixedThreadPool(2)
+
+        try {
+            repeat(25) { round ->
+                val orphanId = "aaaa0000-0000-4000-8000-%012d".format(round)
+                val concurrentId = "bbbb0000-0000-4000-8000-%012d".format(round)
+                val orphanPart = File(importTmpDir, "$orphanId.0.part").apply { writeText("orphan-$round") }
+                val committedOriginal = File(photosDir, "$orphanId.0.photo").apply { writeText("keep-$round") }
+                val concurrentPart = File(importTmpDir, "$concurrentId.0.part")
+
+                val sweepEnteredDelete = CountDownLatch(1)
+                val importRegistered = CountDownLatch(1)
+                val sweepDone = AtomicBoolean(false)
+
+                val sweepFuture = pool.submit {
+                    synchronized(stagingBoundaryLock) {
+                        val (startEpoch, protectedIds) = synchronized(journalLock) {
+                            val start = synchronized(stateLock) {
+                                if (running.isNotEmpty()) -1L else epoch.get()
+                            }
+                            if (start < 0L) {
+                                -1L to emptySet<String>()
+                            } else {
+                                start to (collectProtectedOperationIdsFromJournalDir(journalDir, emptySet()) ?: emptySet())
+                            }
+                        }
+                        if (startEpoch >= 0L) {
+                            clearUnprotectedPendingImportFiles(
+                                photosDir = photosDir,
+                                cameraCacheDir = cameraCacheDir,
+                                importTmpDir = importTmpDir,
+                                audioDir = audioDir,
+                                protectedOperationIds = protectedIds,
+                                isActiveAudioTemp = { false },
+                                canDeleteOperationTemp = { prefixId ->
+                                    sweepEnteredDelete.countDown()
+                                    importRegistered.await(2, TimeUnit.SECONDS)
+                                    synchronized(journalLock) {
+                                        val changed = synchronized(stateLock) {
+                                            epoch.get() != startEpoch || running.isNotEmpty()
+                                        }
+                                        if (changed) {
+                                            PendingTempDeleteDecision.ABORT_SWEEP
+                                        } else if (prefixId != null &&
+                                            (File(journalDir, "$prefixId.json").exists() ||
+                                                File(journalDir, "$prefixId.tmp").exists())
+                                        ) {
+                                            PendingTempDeleteDecision.SKIP_FILE
+                                        } else {
+                                            PendingTempDeleteDecision.ALLOW_DELETE
+                                        }
+                                    }
+                                },
+                            )
+                        }
+                    }
+                    sweepDone.set(true)
+                }
+
+                val importFuture = pool.submit {
+                    sweepEnteredDelete.await(2, TimeUnit.SECONDS)
+                    // Main-thread registration: acquires only stateLock (level 5), never deadlocks with sweep.
+                    synchronized(stateLock) {
+                        epoch.incrementAndGet()
+                        running.add(concurrentId)
+                    }
+                    importRegistered.countDown()
+                    // Worker-thread staging barrier: strictly ordered stagingBoundaryLock -> journalLock.
+                    synchronized(stagingBoundaryLock) {
+                        synchronized(journalLock) {
+                            File(journalDir, "$concurrentId.json").writeText(
+                                """{"operationId":"$concurrentId","state":"working","items":[]}""",
+                            )
+                        }
+                        concurrentPart.writeText("active-$round")
+                    }
+                    synchronized(stateLock) {
+                        running.remove(concurrentId)
+                    }
+                }
+
+                sweepFuture.get(5, TimeUnit.SECONDS)
+                importFuture.get(5, TimeUnit.SECONDS)
+
+                assertTrue("Sweep must finish without deadlock", sweepDone.get())
+                assertTrue("Committed original must never be deleted", committedOriginal.exists())
+                assertTrue("Concurrent import .part must survive interleaved cleanup", concurrentPart.exists())
+                // Clean up round-local files for next round.
+                File(journalDir, "$concurrentId.json").delete()
+                concurrentPart.delete()
+                orphanPart.delete()
+            }
+        } finally {
+            pool.shutdownNow()
+        }
     }
 }

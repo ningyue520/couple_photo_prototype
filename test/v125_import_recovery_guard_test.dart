@@ -910,13 +910,17 @@ void main() {
         stores.library.clearPendingImportFiles();
 
         // Mid-scan concurrent import must NOT surface transient .part as orphan banner.
+        var enqueuedMidScan = false;
         messenger.setMockMethodCallHandler(_mediaChannel, (call) async {
           if (call.method == 'listPendingImports') {
-            BackgroundImportCoordinator.instance.enqueueUriImport(
-              uris: const <String>['content://synthetic.test/mid_scan/0'],
-              targetAlbumId: stores.library.albums.first.albumId,
-              onBatchImported: (_, _) {},
-            );
+            if (!enqueuedMidScan) {
+              enqueuedMidScan = true;
+              BackgroundImportCoordinator.instance.enqueueUriImport(
+                uris: const <String>['content://synthetic.test/mid_scan/0'],
+                targetAlbumId: stores.library.albums.first.albumId,
+                onBatchImported: (_, _) {},
+              );
+            }
             return const <String, Object?>{
               'batches': <Object?>[],
               'unreadableCount': 0,

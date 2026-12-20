@@ -86,6 +86,7 @@ Future<void> scanPendingImportsForStartup({
   MediaImportService? mediaImportService,
   BackgroundImportCoordinator? coordinator,
   bool Function()? isStillValid,
+  bool allowIdleRescan = true,
 }) async {
   final service = mediaImportService ?? MediaImportService.instance;
   final importCoordinator = coordinator ?? BackgroundImportCoordinator.instance;
@@ -106,6 +107,7 @@ Future<void> scanPendingImportsForStartup({
     }
   }
 
+  var scheduleIdleRescan = false;
   importCoordinator.stateListenable.addListener(onCoordinatorChanged);
   try {
     final activeMediaPaths = <String>{
@@ -151,8 +153,61 @@ Future<void> scanPendingImportsForStartup({
         !staging.readFailed) {
       libraryStore.clearPendingImportFiles();
     }
+
+    if (hasConcurrentImport && allowIdleRescan) {
+      scheduleIdleRescan = true;
+    }
   } finally {
     importCoordinator.stateListenable.removeListener(onCoordinatorChanged);
+  }
+
+  if (scheduleIdleRescan && stillValid()) {
+    void triggerRescanIfIdle() {
+      if (!stillValid()) return;
+      unawaited(
+        scanPendingImportsForStartup(
+          libraryStore: libraryStore,
+          ritualsStore: ritualsStore,
+          mediaImportService: service,
+          coordinator: importCoordinator,
+          isStillValid: isStillValid,
+          allowIdleRescan: false,
+        ).catchError((Object _) {}),
+      );
+    }
+
+    if (!importCoordinator.hasActiveOrQueuedWork &&
+        !importCoordinator.state.isActive) {
+      triggerRescanIfIdle();
+      return;
+    }
+
+    late final VoidCallback onIdleListener;
+    var scheduled = false;
+    onIdleListener = () {
+      if (!stillValid()) {
+        importCoordinator.stateListenable.removeListener(onIdleListener);
+        return;
+      }
+      final current = importCoordinator.state;
+      if (!current.isActive && current.queuedTaskCount == 0 && !scheduled) {
+        scheduled = true;
+        scheduleMicrotask(() {
+          if (!stillValid()) {
+            importCoordinator.stateListenable.removeListener(onIdleListener);
+            return;
+          }
+          if (!importCoordinator.hasActiveOrQueuedWork &&
+              !importCoordinator.state.isActive) {
+            importCoordinator.stateListenable.removeListener(onIdleListener);
+            triggerRescanIfIdle();
+          } else {
+            scheduled = false;
+          }
+        });
+      }
+    };
+    importCoordinator.stateListenable.addListener(onIdleListener);
   }
 }
 

@@ -306,16 +306,40 @@ class _LocalMediaPickerPageState extends State<LocalMediaPickerPage>
   }
 
   Future<void> _checkPendingImports() async {
-    try {
-      final pending = await MediaImportService.instance.listPendingImports();
-      final draft = pending.where((r) => r.photos.isNotEmpty).firstOrNull;
-      if (!mounted || draft == null) return;
-      setState(() => _pendingDraftImport = draft);
-    } on PlatformException {
-      // 忽略恢复草稿通道不可用，不阻断正常选图
-    } on FormatException {
-      // 忽略异常草稿
+    final scan = await MediaImportService.instance.listPendingImportsDetailed();
+    if (!mounted || scan.readFailed) return;
+    final activePaths = widget.libraryStore.collectAllActiveMediaPaths();
+    MediaImportResult? draft;
+    for (final batch in scan.batches) {
+      final batchOpId = batch.operationId?.trim();
+      if (batchOpId == null || batchOpId.isEmpty || batch.photos.isEmpty) {
+        continue;
+      }
+      final consistent = batch.photos.every(
+        (photo) => photo.operationId?.trim() == batchOpId,
+      );
+      if (!consistent) continue;
+      final unclaimed = batch.photos
+          .where((photo) {
+            final path = photo.path.trim();
+            return path.isNotEmpty && !activePaths.contains(path);
+          })
+          .toList(growable: false);
+      if (unclaimed.isEmpty) continue;
+      draft = MediaImportResult(
+        operationId: batchOpId,
+        status: batch.status,
+        photos: List<ImportedPhotoRecord>.unmodifiable(unclaimed),
+        failureCount: batch.failureCount,
+        failureReasons: batch.failureReasons,
+        failedItems: batch.failedItems,
+        journalPersisted: batch.journalPersisted,
+        errorCode: batch.errorCode,
+      );
+      break;
     }
+    if (!mounted || draft == null) return;
+    setState(() => _pendingDraftImport = draft);
   }
 
   Future<void> _requestGalleryPermission() async {

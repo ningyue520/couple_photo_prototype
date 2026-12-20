@@ -1,11 +1,12 @@
 import 'dart:async';
 
-import 'package:flutter/services.dart';
 import 'package:material_ui/material_ui.dart';
 
 import '../models/album_model.dart';
 import '../services/album_library_store.dart';
 import '../services/album_order_helper.dart';
+import '../services/background_import_coordinator.dart';
+import '../services/import_triage_store.dart';
 import '../services/media_import_service.dart';
 import '../theme/app_theme.dart';
 import '../theme/theme_typography.dart';
@@ -71,13 +72,17 @@ Future<List<ImportedPhotoRecord>> showImportPhotosSheet(
 }) async {
   final service = MediaImportService.instance;
   MediaImportResult? recovered;
-  try {
-    final pending = await service.listPendingImports();
-    recovered = pending.where((result) => result.photos.isNotEmpty).firstOrNull;
-  } on PlatformException {
-    // A fresh import can still succeed if recovery is unavailable.
-  } on FormatException {
-    // Malformed recovery records are preserved by the native side.
+  final scan = await service.listPendingImportsDetailed();
+  if (!scan.readFailed) {
+    recovered = scan.batches.where((result) {
+      final batchOpId = result.operationId?.trim();
+      if (batchOpId == null || batchOpId.isEmpty || result.photos.isEmpty) {
+        return false;
+      }
+      return result.photos.every(
+        (photo) => photo.operationId?.trim() == batchOpId,
+      );
+    }).firstOrNull;
   }
   if (!context.mounted) return const [];
   final previousImport = recovered;
@@ -165,6 +170,9 @@ Future<List<ImportedPhotoRecord>> showImportPhotosSheet(
 
 /// 格式化照片导入结果摘要文案，覆盖全部失败与部分失败/中断的中文原因明细。
 String? formatImportStatusMessage(MediaImportResult result) {
+  if (!result.journalPersisted && result.photos.isNotEmpty) {
+    return '已读取 ${result.photos.length} 张照片，但恢复日志未落盘，请确认存储空间后重试。';
+  }
   switch (result.status) {
     case MediaImportStatus.failure:
       return _formatImportFailureMessage(result);
@@ -491,10 +499,15 @@ Future<bool> saveImportedPhotos(
   AlbumLibraryStore store,
   List<ImportedPhotoRecord> records, {
   AdaptivePhotoTheme? theme,
+  ImportTriageStore? triageStore,
 }) async {
   try {
     await store.flushChanges();
-    if (!store.isLoaded || store.hasUnpersistedChanges) {
+    if (!store.isLoaded ||
+        store.loadFailed ||
+        store.isStorageFrozen ||
+        store.hasUnpersistedChanges ||
+        store.lastPersistenceErrorNotifier.value != null) {
       throw StateError('Imported photos were not durably saved');
     }
     final activeRecords = records
@@ -516,12 +529,78 @@ Future<bool> saveImportedPhotos(
     }
     return false;
   }
-  final operationIds = records.map((photo) => photo.operationId).nonNulls.toSet();
-  for (final id in operationIds) {
-    if (store.hasUnpersistedChanges) return false;
-    await MediaImportService.instance.acknowledgeImport(id);
+
+  final groupedByOp = <String, List<ImportedPhotoRecord>>{};
+  for (final photo in records) {
+    final opId = photo.operationId?.trim();
+    if (opId == null || opId.isEmpty) continue;
+    groupedByOp.putIfAbsent(opId, () => <ImportedPhotoRecord>[]).add(photo);
   }
-  return true;
+
+  final shouldPersistTriage = triageStore != null || store.usesDetailedStorage;
+  final effectiveTriageStore = triageStore ?? ImportTriageStore.instance;
+  final nowMs = DateTime.now().millisecondsSinceEpoch;
+
+  var allConfirmed = true;
+  for (final entry in groupedByOp.entries) {
+    final opId = entry.key;
+    final opRecords = entry.value;
+    if (store.hasUnpersistedChanges ||
+        store.isStorageFrozen ||
+        store.lastPersistenceErrorNotifier.value != null ||
+        BackgroundImportCoordinator.instance.hasActiveOrQueuedWork) {
+      allConfirmed = false;
+      break;
+    }
+
+    // Verify ownership and collect attached photo IDs for this operation.
+    final opPaths = opRecords
+        .map((photo) => photo.path.trim())
+        .where((path) => path.isNotEmpty)
+        .toSet();
+    final attachedIds = <String>[];
+    final seenIds = <String>{};
+    var ownershipConflict = false;
+    for (final item in store.allPhotoEntries()) {
+      final path = item.photo.assetPath.trim();
+      if (!opPaths.contains(path)) continue;
+      if (item.photo.id.startsWith('import:')) {
+        final parts = item.photo.id.split(':');
+        if (parts.length >= 3 && parts[1] != opId) {
+          ownershipConflict = true;
+          break;
+        }
+      }
+      if (seenIds.add(item.photo.id)) {
+        attachedIds.add(item.photo.id);
+      }
+    }
+    if (ownershipConflict) {
+      allConfirmed = false;
+      continue;
+    }
+
+    if (shouldPersistTriage && attachedIds.isNotEmpty) {
+      try {
+        await effectiveTriageStore.recordOperationChunk(
+          operationId: opId,
+          createdAtMs: nowMs,
+          photoIds: attachedIds,
+        );
+      } catch (_) {
+        allConfirmed = false;
+        continue;
+      }
+    }
+
+    final acked = await MediaImportService.instance
+        .acknowledgeImport(opId)
+        .catchError((Object _) => false);
+    if (!acked) {
+      allConfirmed = false;
+    }
+  }
+  return allConfirmed;
 }
 
 /// 编辑单张照片的心情短句与地点。

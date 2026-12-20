@@ -1536,17 +1536,13 @@ class MediaImportController(
             main.post {
                 instanceOperationIds.remove(id)
                 val callback = synchronized(stateLock) { callbacks.remove(id) } ?: return@post
-                val effectiveStatus = if (journalPersisted) status else "failure"
-                val effectiveValue = if (journalPersisted) {
-                    value
-                } else {
-                    mapOf(
-                        "operationId" to id,
-                        "status" to "failure",
-                        "errorCode" to "journal_write_failed",
-                        "items" to items,
-                    )
-                }
+                val effectiveValue = buildFinishImportPayload(
+                    id = id,
+                    status = status,
+                    items = items,
+                    journalPersisted = journalPersisted,
+                )
+                val effectiveStatus = effectiveValue["status"] as? String ?: "failure"
                 if (callback.second) callback.first.success(effectiveValue)
                 else {
                     val records = items.mapNotNull { it["record"] }
@@ -2339,8 +2335,22 @@ class MediaImportController(
     } catch (_: Exception) { null }
     private fun writeJournal(id: String, json: JSONObject) {
         val temp = File(journalDir, "$id.tmp")
-        temp.outputStream().use { it.write(json.toString().toByteArray(Charsets.UTF_8)); it.fd.sync() }
-        Os.rename(temp.absolutePath, journalFile(id).absolutePath)
+        var renamed = false
+        try {
+            temp.outputStream().use {
+                it.write(json.toString().toByteArray(Charsets.UTF_8))
+                it.fd.sync()
+            }
+            Os.rename(temp.absolutePath, journalFile(id).absolutePath)
+            renamed = true
+        } finally {
+            if (!renamed) {
+                try {
+                    temp.delete()
+                } catch (_: Exception) {
+                }
+            }
+        }
     }
     private fun jsonToMap(json: JSONObject): Map<String, Any?> = json.keys().asSequence().associateWith { key -> jsonValue(json.get(key)) }
     private fun jsonValue(value: Any?): Any? = when (value) {
@@ -2371,6 +2381,40 @@ internal fun buildPendingImportScanPayload(
     "unreadableCount" to unreadableCount.coerceAtLeast(0),
     "inProgressCount" to inProgressCount.coerceAtLeast(0),
 )
+
+/**
+ * Builds the finish payload for Dart while preserving committed photo records
+ * whenever `ready` journal persistence fails (C-02b), instead of masking committed
+ * records as an empty failure.
+ */
+internal fun buildFinishImportPayload(
+    id: String,
+    status: String,
+    items: List<Map<String, Any>>,
+    journalPersisted: Boolean,
+): Map<String, Any?> {
+    val hasCommittedRecords = items.any { it.containsKey("record") }
+    if (journalPersisted) {
+        return mapOf(
+            "operationId" to id,
+            "status" to status,
+            "journalPersisted" to true,
+            "items" to items,
+        )
+    }
+    val effectiveStatus = if (hasCommittedRecords) {
+        if (items.all { it.containsKey("record") }) "success" else "partial"
+    } else {
+        "failure"
+    }
+    return mapOf(
+        "operationId" to id,
+        "status" to effectiveStatus,
+        "journalPersisted" to false,
+        "errorCode" to "journal_write_failed",
+        "items" to items,
+    )
+}
 
 internal fun isPendingImportTempFileName(name: String): Boolean =
     name.endsWith(".part") || name.endsWith(".part.jpg") || name.endsWith(".motion.part")

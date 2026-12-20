@@ -34,14 +34,23 @@ class ImportTriageStore {
 
   static const _channel = MethodChannel('couple_photo_prototype/storage');
   static const _file = 'import_triage_state.json';
-  Future<void> _tail = Future<void>.value();
+  Future<void>? _tail;
 
   Future<T> _serialized<T>(Future<T> Function() action) {
-    final result = _tail.then((_) => action());
-    _tail = result.then<void>(
-      (_) {},
-      onError: (Object error, StackTrace stack) {},
+    final previous = _tail;
+    final Future<T> result = previous == null
+        ? Future<T>.sync(action)
+        : previous.then((_) => action());
+    late final Future<void> next;
+    next = result.then<void>(
+      (_) {
+        if (identical(_tail, next)) _tail = null;
+      },
+      onError: (Object error, StackTrace stack) {
+        if (identical(_tail, next)) _tail = null;
+      },
     );
+    _tail = next;
     return result;
   }
 
@@ -145,6 +154,46 @@ class ImportTriageStore {
       return;
     }
     await _save([...current, _Batch(id, createdAtMs, ids, <String>{})]);
+  });
+
+  /// Records an immutable per-operation triage chunk after durable library commit.
+  /// Excludes any photo IDs already tracked (pending or completed) in existing
+  /// triage batches so recovery never duplicates triage or resurrects completed
+  /// photos, and never appends different sets under an existing batch ID.
+  Future<void> recordOperationChunk({
+    required String operationId,
+    required int createdAtMs,
+    required Iterable<String> photoIds,
+  }) => _serialized(() async {
+    final cleanOpId = operationId.trim();
+    final ids = photoIds
+        .map((id) => id.trim())
+        .where((id) => id.isNotEmpty)
+        .toSet()
+        .toList(growable: false);
+    if (!_validId(cleanOpId) ||
+        createdAtMs < 0 ||
+        ids.any((id) => !_validId(id))) {
+      throw ArgumentError('Invalid operation triage chunk');
+    }
+    if (ids.isEmpty) return;
+    final current = await _load();
+    final alreadyTracked = <String>{
+      for (final batch in current) ...batch.photos,
+    };
+    final untracked = ids
+        .where((id) => !alreadyTracked.contains(id))
+        .toList(growable: false);
+    if (untracked.isEmpty) return;
+
+    final existingIds = current.map((batch) => batch.id).toSet();
+    final baseId = 'op_triage:$cleanOpId';
+    var chunkId = baseId;
+    var attempt = 1;
+    while (existingIds.contains(chunkId)) {
+      chunkId = '$baseId:a${attempt++}';
+    }
+    await _save([...current, _Batch(chunkId, createdAtMs, untracked, <String>{})]);
   });
 
   /// Visibility must be checked against the current library and active identity.

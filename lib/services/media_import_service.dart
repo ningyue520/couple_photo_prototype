@@ -344,6 +344,8 @@ class MediaImportResult {
     required this.failureCount,
     this.failureReasons = const <String>[],
     this.failedItems = const <int, String>{},
+    this.journalPersisted = true,
+    this.errorCode,
   });
 
   final String? operationId;
@@ -353,6 +355,10 @@ class MediaImportResult {
   final List<String> failureReasons;
   /// Failure indexes are relative to the submitted native import batch.
   final Map<int, String> failedItems;
+  /// False when native committed files but could not persist the `ready` journal (C-02b).
+  final bool journalPersisted;
+  /// Optional top-level native error code (for example `journal_write_failed`).
+  final String? errorCode;
 }
 
 /// Structured result returned by [MediaImportService.getPendingImportFilesDetailed]
@@ -1408,21 +1414,50 @@ class MediaImportService {
         throw const FormatException('Invalid import item');
       }
     }
-    if ((status == MediaImportStatus.cancelled && items.isNotEmpty) ||
-        (status == MediaImportStatus.success &&
+    final rawJournalPersisted = raw['journalPersisted'];
+    if (rawJournalPersisted != null && rawJournalPersisted is! bool) {
+      throw const FormatException('Invalid import result');
+    }
+    final rawErrorCode = raw['errorCode'];
+    final topErrorCode =
+        rawErrorCode is String && rawErrorCode.trim().isNotEmpty
+        ? rawErrorCode.trim()
+        : null;
+    var effectiveStatus = status;
+    var effectiveJournalPersisted = rawJournalPersisted as bool? ?? true;
+    var effectiveErrorCode = topErrorCode;
+
+    // C-02b backward compatibility: accept legacy 5232 native payloads that sent
+    // status == "failure" + errorCode == "journal_write_failed" alongside committed
+    // photo records, preserving the committed records instead of dropping them.
+    if (effectiveStatus == MediaImportStatus.failure &&
+        photos.isNotEmpty &&
+        (topErrorCode == 'journal_write_failed' ||
+            rawJournalPersisted == false)) {
+      effectiveStatus = failures > 0
+          ? MediaImportStatus.partial
+          : MediaImportStatus.success;
+      effectiveJournalPersisted = false;
+      effectiveErrorCode ??= 'journal_write_failed';
+    }
+
+    if ((effectiveStatus == MediaImportStatus.cancelled && items.isNotEmpty) ||
+        (effectiveStatus == MediaImportStatus.success &&
             (photos.isEmpty || failures != 0)) ||
-        (status == MediaImportStatus.partial &&
+        (effectiveStatus == MediaImportStatus.partial &&
             (photos.isEmpty || failures == 0)) ||
-        (status == MediaImportStatus.failure && photos.isNotEmpty)) {
+        (effectiveStatus == MediaImportStatus.failure && photos.isNotEmpty)) {
       throw const FormatException('Inconsistent import result');
     }
     return MediaImportResult(
       operationId: id as String?,
-      status: status,
+      status: effectiveStatus,
       photos: List<ImportedPhotoRecord>.unmodifiable(photos),
       failureCount: failures,
       failureReasons: List<String>.unmodifiable(failureReasons),
       failedItems: Map<int, String>.unmodifiable(failedItems),
+      journalPersisted: effectiveJournalPersisted,
+      errorCode: effectiveErrorCode,
     );
   }
 

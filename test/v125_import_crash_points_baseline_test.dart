@@ -485,14 +485,11 @@ void main() {
     );
 
     test(
-      'BASELINE OBSERVATION (5232) C-02b: native journal_write_failed payload with committed records is discarded by _decodeResult',
+      'STAGE A FIXED C-02b: native journal_write_failed payload with committed records is preserved by _decodeResult',
       () async {
-        // BASELINE OBSERVATION (5232): MediaImportController.finish() returns
-        // {operationId, status: "failure", errorCode: "journal_write_failed",
-        // items: [committed records...]} when journal persistence fails after
-        // files are already committed to user_photos/. MediaImportService._decodeResult
-        // rejects (status == failure && photos.isNotEmpty) with FormatException,
-        // and _importDetailed converts it into an empty _failedResult.
+        // After Stage A C-02b fix, both legacy (status: "failure" + errorCode:
+        // "journal_write_failed") and new (journalPersisted: false) payloads preserve
+        // operationId, committed photos, and failure details for durable recovery.
         messenger.setMockMethodCallHandler(_mediaChannel, (call) async {
           if (call.method == 'importUrisDetailed') {
             return <String, Object?>{
@@ -521,13 +518,14 @@ void main() {
           ],
         );
 
-        // Baseline protocol mismatch: committed record, operationId, and
-        // failure details are all silently dropped.
-        expect(result.status, MediaImportStatus.failure);
-        expect(result.operationId, isNull);
-        expect(result.photos, isEmpty);
-        expect(result.failureCount, 0);
-        expect(result.failedItems, isEmpty);
+        expect(result.status, MediaImportStatus.partial);
+        expect(result.journalPersisted, isFalse);
+        expect(result.errorCode, 'journal_write_failed');
+        expect(result.operationId, 'op_jwf_1');
+        expect(result.photos.length, 1);
+        expect(result.photos.single.stablePhotoId, 'import:op_jwf_1:0');
+        expect(result.failureCount, 1);
+        expect(result.failedItems, const <int, String>{1: 'io_error'});
       },
     );
 
@@ -716,11 +714,11 @@ void main() {
     );
 
     testWidgets(
-      'BASELINE OBSERVATION (5232) C-04: acknowledgeImport returning false is ignored by saveImportedPhotos and BackgroundImportCoordinator',
+      'STAGE A FIXED C-04: acknowledgeImport returning false fails saveImportedPhotos and marks BackgroundImportCoordinator persistenceFailed',
       (tester) async {
-        // BASELINE OBSERVATION (5232): Both saveImportedPhotos and
-        // BackgroundImportCoordinator ignore a false return value from
-        // acknowledgeImport and report full completion without retry tracking.
+        // After Stage A C-01 fix, both saveImportedPhotos and
+        // BackgroundImportCoordinator verify explicit ack return values and
+        // never silently report full completion when acknowledgeImport returns false.
         final seedAlbum = buildTestSeasideAlbum().copyWith(
           albumId: 'album_c04',
         );
@@ -760,7 +758,7 @@ void main() {
         final triage = ImportTriageStore.forTesting();
         addTearDown(library.dispose);
 
-        // Part 1: saveImportedPhotos returns true even when acknowledgeImport returns false.
+        // Part 1: saveImportedPhotos returns false when acknowledgeImport returns false.
         final manualRecord = _syntheticRecord(0, opId: 'op_c04_manual');
         await library.addPhotosToAlbum('album_c04', <ImportedPhotoRecord>[
           manualRecord,
@@ -784,11 +782,10 @@ void main() {
           <ImportedPhotoRecord>[manualRecord],
           theme: AdaptivePhotoTheme.fallbackLight,
         );
-        expect(saved, isTrue);
+        expect(saved, isFalse);
         expect(mediaAckAttempts, 1);
 
-        // Part 2: BackgroundImportCoordinator reports completed with
-        // persistenceFailed == false even when acknowledgeImporter returns false.
+        // Part 2: BackgroundImportCoordinator marks persistenceFailed when acknowledgeImporter returns false.
         var coordinatorAckAttempts = 0;
         final completed = Completer<BackgroundImportSummary>();
         final coordinator = BackgroundImportCoordinator.forTesting(
@@ -822,8 +819,9 @@ void main() {
         await tester.pump();
 
         expect(coordinatorAckAttempts, 1);
-        expect(summary.persistenceFailed, isFalse);
-        expect(coordinator.state.status, BackgroundImportStatus.completed);
+        expect(summary.persistenceFailed, isTrue);
+        expect(summary.persistenceErrorCode, 'ack_failed');
+        expect(coordinator.state.status, BackgroundImportStatus.partial);
 
         await tester.pumpWidget(const SizedBox.shrink());
         await tester.pump();

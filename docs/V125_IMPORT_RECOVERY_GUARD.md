@@ -194,3 +194,41 @@
 MuMu 2 API 32 带两张测试图片覆盖安装同版本 Debug。保留原有 ready 日志并注入同名空 TMP，重启后显示未核实，点继续仍保留两份日志。仅移除注入的测试文件，再次启动后出现待确认提示，点继续后日志与提示消失。两张原图的 SHA-256 与安装前一致，未见重复入库。该实验没有验证真实断电、并发的全部线程时序、正式签名升级或待整理信息重建。
 
 集成工作树静态分析无问题，Flutter 1,486 项、JVM 98 项通过，Debug 构建成功。部分基线用例仅记录尚未修复的历史行为。C-01 待整理补建、旧选图入口的确认顺序和 C-02b 协议仍需专门处理。
+
+---
+
+## 7. 阶段 A 补充契约（C-01 统一提交、C-02b 协议修复、空闲重扫与并发交错）
+
+### 7.1 C-01：统一提交顺序与防重复待整理重建
+
+1. **所有导入与恢复入口遵循同一提交顺序**：
+   - `目标图库真实附着并落盘 (addPhotosToAlbum + flushChanges + 核验 !hasUnpersistedChanges / 无持久化错误 / 归属无冲突)`
+   - → `待整理幂等落盘 (ImportTriageStore.recordOperationChunk)`
+   - → `严格校验 acknowledgeImport(opId) == true`
+2. **不可变分片与防重复待整理**（`ImportTriageStore.recordOperationChunk`）：
+   - 先读取既有 `import_triage_state.json`（读失败直接抛错并阻断确认）；
+   - 过滤掉已在任意既有批次中登记（含已完成 `completed`）的照片 ID，避免恢复后把已完成照片重新复活为待整理；
+   - 仅对尚未追踪的照片写入不可变操作分片 ID（`op_triage:<operationId>`；若该前缀已存在不同集合则分配不可变尝试 ID `op_triage:<operationId>:a<n>`），永不对同 ID 追加不同集合。
+3. **旧日志缺目标归属保守策略**：
+   - 首页恢复在图库仅有唯一相册且该相册属于共享层（`SpaceIsolationLayer.shared`）时，禁止静默自动转入，必须改由用户明确选择或新建本机相册；若用户选中的共享相册无有效共享写授权（未配对/撤权/未核验/冻结/加载失败），拒绝写入并保留日志与入口。
+   - `home_creation.dart` 目标相册已移除时，禁止自动回退到首个相册（避免误转入共享相册）。
+4. **收口绕过确认保护的入口**：
+   - `saveImportedPhotos`（`album_action_sheets.dart`）：落盘核验后按每个合法 `opId` 写入待整理（生产详细存储模式或显式传入 `triageStore` 时强制执行），并严格检查每次 `acknowledgeImport(id) == true`；任一失败返回 `false`；
+   - `BackgroundImportCoordinator`：等待并核验全部 `deferredAckOpIds` 的确认返回值，任一返回 `false` 标记 `persistenceFailed = true`（`ack_failed`）；
+   - `showImportPhotosSheet` 与 `local_media_picker_page.dart`：改用 `listPendingImportsDetailed()` 并校验批次归属一致性与未入库记录，不再因单条畸形阻断或误领归属不明记录。
+
+### 7.2 C-02b：`journal_write_failed` 保留已提交事实与恢复依据
+
+1. **原生 `MediaImportController.finish`**：
+   - `writeJournal` 写盘失败未完成 `Os.rename` 时清理本次写坏的半截临时文件，保护先前完好的 `working` 日志不被同名损坏 `.tmp` 阻塞；
+   - 当 `persistFinishJournal()` 失败但 `items` 已包含成功提交的 `"record"` 时，保持真实 `"status"`（`"success"` 或 `"partial"`），附带 `"journalPersisted": false` 与 `"errorCode": "journal_write_failed"` 返回给 Dart，绝不将已提交照片伪装为空失败。
+2. **Dart `MediaImportService._decodeResult` 与协调器**：
+   - `MediaImportResult` 新增 `journalPersisted`（默认 `true`）与 `errorCode`（默认 `null`）；
+   - `_decodeResult` 正常解码新格式，并向后兼容旧原生发出的 `{status: "failure", errorCode: "journal_write_failed", items: [含 record...]}`（仍拒绝其他非法 `failure + photos.isNotEmpty`）；
+   - `BackgroundImportCoordinator` 遇到 `result.journalPersisted == false` 时，仍将 `result.photos` 落盘到目标相册，但标记 `persistenceFailed = true`（`journal_write_failed`）且**绝不确认该 `operationId`**，保留磁盘恢复依据。
+
+### 7.3 启动扫描空闲重扫与真实多线程清理校验
+
+1. **空闲后自动重扫**：`scanPendingImportsForStartup` 若在扫描前或扫描中途检测到后台导入活动（从而暂时抑制瞬时 `.part` 与 `inProgressCount`），自动注册一次性监听，在后台导入回到完全空闲态后重扫一次，确保被暂时抑制的旧待办及时恢复可见。
+2. **真实多线程交错测试**：Android JVM 使用真实双线程 + `CountDownLatch` + `stagingBoundaryLock` / `journalLock` / `stateLock` 进行多轮并发交错压测，验证新导入启动与清理线程交错时零死锁、零误删新建 `.part` 且所有已提交原件完好。
+

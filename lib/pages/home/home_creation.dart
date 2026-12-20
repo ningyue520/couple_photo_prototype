@@ -362,11 +362,11 @@ extension _HomeCreation on _HomeShellPageState {
     final store = widget.libraryStore;
     final String? safeTargetId = store.albumById(result.targetAlbumId) != null
         ? result.targetAlbumId
-        : store.albums.firstOrNull?.albumId;
+        : null;
     if (safeTargetId == null) {
       GlassToast.show(
         context,
-        '目标相册已移除，请先新建相册后再导入',
+        '目标相册已移除，已保留待恢复记录，请重新选择相册后再导入',
         theme: theme,
         icon: Icons.info_outline_rounded,
       );
@@ -417,11 +417,11 @@ extension _HomeCreation on _HomeShellPageState {
     final store = widget.libraryStore;
     final String? safeTargetId = store.albumById(result.targetAlbumId) != null
         ? result.targetAlbumId
-        : store.albums.firstOrNull?.albumId;
+        : null;
     if (safeTargetId == null) {
       GlassToast.show(
         context,
-        '目标相册已移除，请先新建相册后再导入',
+        '目标相册已移除，已保留待恢复记录，请重新选择相册后再导入',
         theme: theme,
         icon: Icons.info_outline_rounded,
       );
