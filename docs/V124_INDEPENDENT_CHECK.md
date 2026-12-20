@@ -21,7 +21,7 @@ Baseline c32bef6 and the desktop 5231 APK passed the package checks. Rechecked t
 | S11, S14 | Lifecycle, 100-op replay and deduplication suites passed. Camera, OCR and device performance require physical hardware. |
 | B3-01–06 | Re-ran regression, channel, thumbnail, manifest and release checks. No new dependencies, permissions or database changes. 17 method channels, 284 Dart calls, no unresolved calls. DEX passed 62 class and 9 signature checks. |
 
-### QA build 5232
+### V12.4.0 fix verification build 5232 (arm64 QA)
 
 - Flutter 3.50.1, Dart 3.14.0. Static analysis clean. Flutter 1,458 passed, including the new cases. Final serial v124 subset 87 passed. Android JVM 91 passed with zero skips. Python channel tests 8 passed. All 15 native scripts exited successfully.
 - An early run while integrating LAN changes missed the second record and stalled. The subsequent full run passed. After simplifying the test fixture the LAN case passed eight standalone runs and the serial subset. No physical network was involved. The buffer is still bounded to 256 envelopes or 32 MiB and can lose pending entries under pressure or process death.
