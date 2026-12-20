@@ -67,6 +67,7 @@ class _VoiceNoteRecorderPlayerBarState extends State<VoiceNoteRecorderPlayerBar>
   VoiceNoteService get _service => widget.service ?? VoiceNoteService.instance;
 
   bool _busy = false;
+  int _recordOwnerGeneration = 0;
   bool _pendingRerecord = false;
   _VoiceBarNoticeKind? _noticeKind;
   String? _noticeText;
@@ -114,6 +115,10 @@ class _VoiceNoteRecorderPlayerBarState extends State<VoiceNoteRecorderPlayerBar>
     final oldService = oldWidget.service ?? VoiceNoteService.instance;
     final nextService = _service;
     if (!identical(oldService, nextService) ||
+        oldWidget.targetKey != widget.targetKey) {
+      _recordOwnerGeneration++;
+    }
+    if (!identical(oldService, nextService) ||
         oldWidget.delegateRecordingToParent !=
             widget.delegateRecordingToParent) {
       _detachService(oldService);
@@ -140,6 +145,7 @@ class _VoiceNoteRecorderPlayerBarState extends State<VoiceNoteRecorderPlayerBar>
 
   @override
   void dispose() {
+    _recordOwnerGeneration++;
     _detachService(_service);
     if (!widget.delegateRecordingToParent &&
         _service.recordStateNotifier.value.isRecording &&
@@ -212,6 +218,9 @@ class _VoiceNoteRecorderPlayerBarState extends State<VoiceNoteRecorderPlayerBar>
 
   Future<void> _startRecording({bool isRerecord = false}) async {
     if (_busy || widget.readOnly) return;
+    final ownerGeneration = _recordOwnerGeneration;
+    final service = _service;
+    final targetKey = widget.targetKey;
     _clearNotice();
     _lastHandledAutoFileName = null;
     setState(() {
@@ -220,9 +229,10 @@ class _VoiceNoteRecorderPlayerBarState extends State<VoiceNoteRecorderPlayerBar>
     });
     try {
       V3HapticsBridge.trigger('light_tap');
-      await _service.stopPlayback();
-      final granted = await _service.requestPermission();
-      if (!mounted) return;
+      await service.stopPlayback();
+      if (!mounted || ownerGeneration != _recordOwnerGeneration) return;
+      final granted = await service.requestPermission();
+      if (!mounted || ownerGeneration != _recordOwnerGeneration) return;
       if (!granted) {
         _pendingRerecord = false;
         _showNotice(
@@ -231,12 +241,13 @@ class _VoiceNoteRecorderPlayerBarState extends State<VoiceNoteRecorderPlayerBar>
         );
         return;
       }
-      final res = await _service.startRecording(
-        targetKey: widget.targetKey,
+      final res = await service.startRecording(
+        targetKey: targetKey,
         maxDurationMs: VoiceNoteAttachment.maxDurationMs,
         authorLabel: widget.authorLabel.trim(),
+        isCurrent: () => mounted && ownerGeneration == _recordOwnerGeneration,
       );
-      if (!mounted) return;
+      if (!mounted || ownerGeneration != _recordOwnerGeneration) return;
       if (!res.ok) {
         _pendingRerecord = false;
         if (res.errorCode == 'permission_denied') {

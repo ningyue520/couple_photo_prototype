@@ -344,6 +344,7 @@ class _PhotoViewerPageState extends State<PhotoViewerPage>
   late final String _coViewSessionId;
   String? _applyingRemoteCoViewPhotoId;
   bool _exchangeVoiceBusy = false;
+  int _exchangeVoiceOwnerGeneration = 0;
   Completer<bool>? _activeExchangeVoiceCompleter;
   final ValueNotifier<Rect?> _livePhotoContentRectNotifier =
       ValueNotifier<Rect?>(null);

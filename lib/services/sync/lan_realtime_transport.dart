@@ -3444,14 +3444,6 @@ class LanRealtimeTransport
     final hasMore = matched.length > safeLimit;
     final slice = hasMore ? matched.sublist(0, safeLimit) : matched;
     if (slice.isNotEmpty) {
-      final consumedIds = slice.map((e) => e.envelopeId).toSet();
-      _inboundBuffer.removeWhere((e) {
-        if (consumedIds.contains(e.envelopeId)) {
-          _inboundBufferBytes = max(0, _inboundBufferBytes - e.estimatedWireBytes);
-          return true;
-        }
-        return false;
-      });
       for (final env in slice) {
         recvBytes += env.estimatedWireBytes;
       }
@@ -3467,6 +3459,19 @@ class LanRealtimeTransport
       hasMore: hasMore,
       bytesReceived: recvBytes,
     );
+  }
+
+  /// Removes only the instances whose projections have been persisted.
+  void acknowledgeProcessedEnvelopes(List<SyncEnvelopeV1> envelopes) {
+    final processed = Set<SyncEnvelopeV1>.identity()..addAll(envelopes);
+    _inboundBuffer.removeWhere((envelope) {
+      if (!processed.contains(envelope)) return false;
+      _inboundBufferBytes = max(
+        0,
+        _inboundBufferBytes - envelope.estimatedWireBytes,
+      );
+      return true;
+    });
   }
 
   @override

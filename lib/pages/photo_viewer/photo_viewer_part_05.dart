@@ -585,6 +585,7 @@ extension _PhotoViewerPart05 on _PhotoViewerPageState {
   }) async {
     if (_exchangeVoiceBusy) return;
     _exchangeVoiceBusy = true;
+    final ownerGeneration = _exchangeVoiceOwnerGeneration;
     try {
       final service = VoiceNoteService.instance;
       final recKey = _exchangeVoiceRecordTargetKey(photo.id);
@@ -662,14 +663,16 @@ extension _PhotoViewerPart05 on _PhotoViewerPageState {
       if (recState.isRecording) {
         await service.cancelRecording();
       }
+      if (!mounted || ownerGeneration != _exchangeVoiceOwnerGeneration) return;
       if (_motionState.value.isLivePlaying) {
         _stopLivePhotoPlayback();
       }
       var granted = await service.checkPermission();
       if (!granted) {
+        if (!mounted || ownerGeneration != _exchangeVoiceOwnerGeneration) return;
         granted = await service.requestPermission();
       }
-      if (!mounted) return;
+      if (!mounted || ownerGeneration != _exchangeVoiceOwnerGeneration) return;
       if (!granted) {
         GlassToast.show(
           context,
@@ -682,8 +685,10 @@ extension _PhotoViewerPart05 on _PhotoViewerPageState {
       final startRes = await service.startRecording(
         targetKey: recKey,
         authorLabel: myName,
+        isCurrent: () =>
+            mounted && ownerGeneration == _exchangeVoiceOwnerGeneration,
       );
-      if (!mounted) return;
+      if (!mounted || ownerGeneration != _exchangeVoiceOwnerGeneration) return;
       if (!startRes.ok) {
         final msg = startRes.errorCode == 'unsupported'
             ? '当前环境暂不支持离线留声录制'

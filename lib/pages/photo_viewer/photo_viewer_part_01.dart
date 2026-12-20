@@ -673,6 +673,7 @@ extension _PhotoViewerPart01 on _PhotoViewerPageState {
   }
 
   void _stopViewerVoiceSession() {
+    _exchangeVoiceOwnerGeneration++;
     final service = VoiceNoteService.instance;
     final pbTarget = service.playbackStateNotifier.value.activeTargetKey;
     // 无条件中止看图态语音（覆盖 play() 异步返回前的飞行窗口 pbTarget == null）

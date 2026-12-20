@@ -586,6 +586,17 @@ extension CoupleSpaceStorePart07 on CoupleSpaceStore {
         break;
       }
       if (_hasPendingRemoteProjections) {
+        final projectionsRetried = await _retryPendingRemoteProjections(
+          spaceId,
+          transport,
+          sessionGen,
+        );
+        if (!projectionsRetried ||
+            !_isCurrentSyncSession(spaceId, transport, sessionGen)) {
+          hasPendingRemoteWork = true;
+          pullErrorMessage = '本地同步记录暂未保存，请重试';
+          break;
+        }
         final projectionsSaved = await _ensureRemoteProjectionsPersisted();
         if (!_isCurrentSyncSession(spaceId, transport, sessionGen)) {
           return interrupted();
@@ -595,6 +606,11 @@ extension CoupleSpaceStorePart07 on CoupleSpaceStore {
           pullErrorMessage = '本地同步记录暂未保存，请重试';
           break;
         }
+      }
+
+      if (!pullRes.partialFailure &&
+          transport is LanRealtimeTransport) {
+        transport.acknowledgeProcessedEnvelopes(pullRes.envelopes);
       }
 
       var quarantinedAdded = false;
@@ -692,8 +708,10 @@ extension CoupleSpaceStorePart07 on CoupleSpaceStore {
       } else {
         stagnantReplayRounds = 0;
       }
-      if (stagnantReplayRounds >= 2) {
+      if (stagnantReplayRounds >= 2 && pullRes.hasMore) {
         hasMore = false;
+        hasPendingRemoteWork = true;
+        pullErrorMessage = 'stagnant_replay_page';
       } else if (isPaired &&
           pullRes.hasMore &&
           pullRes.envelopes.isEmpty &&
@@ -702,11 +720,7 @@ extension CoupleSpaceStorePart07 on CoupleSpaceStore {
         hasPendingRemoteWork = true;
         pullErrorMessage ??= 'stagnant_empty_page';
       } else {
-        hasMore =
-            isPaired &&
-            pullRes.hasMore &&
-            (pullRes.envelopes.isNotEmpty ||
-                (pullRes.pulledSources.isNotEmpty && cursorAdvanced));
+        hasMore = isPaired && pullRes.hasMore;
       }
       if (hasMore && safetyRounds >= 32) {
         truncatedByRoundCap = true;

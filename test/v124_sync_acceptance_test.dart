@@ -476,7 +476,14 @@ void main() {
       final replayRes = await alice.syncNow();
       expect(receiver.pullCalls, 2);
       expect(replayRes.appliedRemoteOpCount, 0);
-      expect(replayRes.hasPendingRemoteWork, isFalse);
+      expect(replayRes.hasPendingRemoteWork, isTrue);
+      expect(replayRes.errorMessage, 'stagnant_replay_page');
+      expect(alice.space.syncStatus, CoupleSyncStatus.pendingOfflineQueue);
+
+      receiver.nextHasMore = false;
+      final terminal = await alice.syncNow();
+      expect(terminal.hasPendingRemoteWork, isFalse);
+      expect(terminal.errorMessage, isNull);
 
       // 3. S04：空信封 + hasMore=true + 游标未前进 -> 绝不误报完成
       receiver.pullCalls = 0;
@@ -487,6 +494,13 @@ void main() {
       final emptyStagnant = await alice.syncNow();
       expect(emptyStagnant.hasPendingRemoteWork, isTrue);
       expect(emptyStagnant.errorMessage, isNotNull);
+
+      receiver.pullCalls = 0;
+      receiver.fixedNextCursor = 'cursor-101';
+      final advanced = await alice.syncNow();
+      expect(receiver.pullCalls, 2);
+      expect(receiver.lastCursor, 'cursor-101');
+      expect(advanced.hasPendingRemoteWork, isTrue);
 
       // 4. S04：partialFailure=true -> 不误报完成
       receiver.pullCalls = 0;

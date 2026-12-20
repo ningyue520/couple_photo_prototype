@@ -1596,14 +1596,11 @@ class MediaImportController(
             val recoveredList = journalFilesSnapshot.mapNotNull { file ->
                 val id = file.nameWithoutExtension
                 val isCurrentlyRunning = synchronized(stateLock) { running.contains(id) }
-                val json = storageGate.withSharedAccess {
-                    synchronized(journalLock) { readJournal(id) }
-                } ?: run {
+                val json = readPendingImportJournal(id, liveIds) {
                     storageGate.withSharedAccess {
-                        synchronized(journalLock) { file.delete() }
+                        synchronized(journalLock) { readJournal(id) }
                     }
-                    return@mapNotNull null
-                }
+                } ?: return@mapNotNull null
                 val state = json.optString("state")
                 if (state == "awaiting" && id != currentActiveId && !isCurrentlyRunning) {
                     val createdAt = json.optLong("createdAtMs", 0L).takeIf { it > 0L } ?: file.lastModified()
@@ -2241,6 +2238,12 @@ internal fun interruptedImportIndices(total: Int?, known: Set<Int>, capture: Boo
     if (total != null) (0 until total).filter { it !in known }
     else if (capture) emptyList()
     else listOf((known.maxOrNull() ?: -1) + 1)
+
+internal fun <T> readPendingImportJournal(id: String, liveIds: MutableSet<String>, read: () -> T?): T? {
+    val journal = read()
+    if (journal == null) liveIds.add(id)
+    return journal
+}
 
 /**
  * 校验路径是否严格位于应用私有 `user_photos` 或 `user_audio` 单层目录内（防路径穿越）。

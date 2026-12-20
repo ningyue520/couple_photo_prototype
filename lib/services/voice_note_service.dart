@@ -417,13 +417,16 @@ class VoiceNoteService {
     }
   }
 
-  /// 开始录制一段离线 AAC 留声（1–60s），启动前自动停止当前播放。
+  /// Starts recording and releases a successful start if its owner is no longer active.
   Future<({bool ok, String? errorCode})> startRecording({
     required String targetKey,
     int maxDurationMs = VoiceNoteAttachment.maxDurationMs,
     String authorLabel = '',
+    bool Function()? isCurrent,
   }) async {
-    if (_disposed) return (ok: false, errorCode: 'cancelled');
+    if (_disposed || isCurrent?.call() == false) {
+      return (ok: false, errorCode: 'cancelled');
+    }
     final cleanTarget = targetKey.trim();
     final clampedMax = maxDurationMs.clamp(
       VoiceNoteAttachment.minDurationMs,
@@ -435,16 +438,27 @@ class VoiceNoteService {
     if (_playbackStateNotifier.value.playingFileName != null ||
         _playbackStateNotifier.value.isPlaying) {
       await stopPlayback();
-      if (_disposed) return (ok: false, errorCode: 'cancelled');
+      if (_disposed || isCurrent?.call() == false) {
+        return (ok: false, errorCode: 'cancelled');
+      }
     }
 
+    final recordSession = ++_recordSessionSeq;
+    final recordSessionId = 'rec_${identityHashCode(this)}_$recordSession';
     final delegate = testDelegate;
     if (delegate != null) {
       final res = await delegate.startRecording(
         targetKey: cleanTarget,
         maxDurationMs: clampedMax,
       );
-      if (_disposed) return (ok: false, errorCode: 'cancelled');
+      if (_disposed || isCurrent?.call() == false) {
+        if (res.ok && recordSession == _recordSessionSeq) {
+          try {
+            await delegate.cancelRecording();
+          } catch (_) {}
+        }
+        return (ok: false, errorCode: 'cancelled');
+      }
       if (res.ok) {
         _recordStateNotifier.value = VoiceRecordState(
           isRecording: true,
@@ -466,7 +480,6 @@ class VoiceNoteService {
     }
 
     _ensureEventSubscription();
-    final recordSessionId = 'rec_${identityHashCode(this)}_${++_recordSessionSeq}';
     try {
       final raw = await _methodChannel.invokeMethod<Object?>(
         'startRecording',
@@ -476,7 +489,7 @@ class VoiceNoteService {
         },
       );
       final parsed = _parseOkAndError(raw, fallbackError: 'record_failed');
-      if (_disposed) {
+      if (_disposed || isCurrent?.call() == false) {
         if (parsed.ok) {
           unawaited(
             _methodChannel
@@ -508,7 +521,9 @@ class VoiceNoteService {
       );
       return (ok: false, errorCode: parsed.errorCode);
     } on MissingPluginException {
-      if (_disposed) return (ok: false, errorCode: 'cancelled');
+      if (_disposed || isCurrent?.call() == false) {
+        return (ok: false, errorCode: 'cancelled');
+      }
       _recordStateNotifier.value = VoiceRecordState(
         isRecording: false,
         activeTargetKey: cleanTarget,
@@ -516,7 +531,9 @@ class VoiceNoteService {
       );
       return (ok: false, errorCode: 'unsupported');
     } on PlatformException catch (error) {
-      if (_disposed) return (ok: false, errorCode: 'cancelled');
+      if (_disposed || isCurrent?.call() == false) {
+        return (ok: false, errorCode: 'cancelled');
+      }
       final code = _sanitizeErrorCode(error.code, fallback: 'record_failed');
       _recordError('start_recording', code);
       _recordStateNotifier.value = VoiceRecordState(

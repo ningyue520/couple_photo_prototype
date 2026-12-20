@@ -110,6 +110,7 @@ class _FloatingCrystalPostcardState extends State<FloatingCrystalPostcard>
   Timer? _noticeDismissTimer;
 
   bool _busy = false;
+  int _recordOwnerGeneration = 0;
   _PostcardVoiceNoticeKind? _noticeKind;
   String? _noticeText;
   String? _lastHandledAutoFileName;
@@ -167,6 +168,9 @@ class _FloatingCrystalPostcardState extends State<FloatingCrystalPostcard>
     final oldTargetKey =
         oldWidget.voiceTargetKey ?? 'photo_${oldWidget.photo.id}';
     final nextTargetKey = _resolvedTargetKey;
+    if (!identical(oldService, nextService) || oldTargetKey != nextTargetKey) {
+      _recordOwnerGeneration++;
+    }
 
     final oldHighlightScope =
         oldWidget.highlightScopeController ?? _ownedHighlightScope;
@@ -216,6 +220,7 @@ class _FloatingCrystalPostcardState extends State<FloatingCrystalPostcard>
 
   @override
   void dispose() {
+    _recordOwnerGeneration++;
     _noticeDismissTimer?.cancel();
     _noticeDismissTimer = null;
     _highlightScope.unbindFocusNode(widget.focusNode);
@@ -343,6 +348,9 @@ class _FloatingCrystalPostcardState extends State<FloatingCrystalPostcard>
 
   Future<void> _startRecording() async {
     if (_busy || !_canRecordVoice) return;
+    final ownerGeneration = _recordOwnerGeneration;
+    final service = _service;
+    final targetKey = _resolvedTargetKey;
     _highlightScope.clearFocus();
     _clearNotice();
     _lastHandledAutoFileName = null;
@@ -350,13 +358,15 @@ class _FloatingCrystalPostcardState extends State<FloatingCrystalPostcard>
     setState(() => _busy = true);
     try {
       V3HapticsBridge.trigger('light_tap');
-      await _service.stopPlayback();
-      final prevRec = _service.recordStateNotifier.value;
-      if (prevRec.isRecording && prevRec.activeTargetKey != _resolvedTargetKey) {
-        await _service.cancelRecording();
+      await service.stopPlayback();
+      if (!mounted || ownerGeneration != _recordOwnerGeneration) return;
+      final prevRec = service.recordStateNotifier.value;
+      if (prevRec.isRecording && prevRec.activeTargetKey != targetKey) {
+        await service.cancelRecording();
       }
-      final granted = await _service.requestPermission();
-      if (!mounted) return;
+      if (!mounted || ownerGeneration != _recordOwnerGeneration) return;
+      final granted = await service.requestPermission();
+      if (!mounted || ownerGeneration != _recordOwnerGeneration) return;
       if (!granted) {
         _showNotice(
           _PostcardVoiceNoticeKind.permissionDenied,
@@ -364,12 +374,13 @@ class _FloatingCrystalPostcardState extends State<FloatingCrystalPostcard>
         );
         return;
       }
-      final res = await _service.startRecording(
-        targetKey: _resolvedTargetKey,
+      final res = await service.startRecording(
+        targetKey: targetKey,
         maxDurationMs: VoiceNoteAttachment.maxDurationMs,
         authorLabel: widget.activeAuthor.trim(),
+        isCurrent: () => mounted && ownerGeneration == _recordOwnerGeneration,
       );
-      if (!mounted) return;
+      if (!mounted || ownerGeneration != _recordOwnerGeneration) return;
       if (!res.ok) {
         if (res.errorCode == 'permission_denied') {
           _showNotice(

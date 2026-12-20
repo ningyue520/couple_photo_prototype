@@ -1,6 +1,54 @@
 part of '../couple_space_store.dart';
 
 extension CoupleSpaceStorePart10 on CoupleSpaceStore {
+  Future<bool> _retryPendingRemoteProjections(
+    String spaceId,
+    CoupleSyncTransport transport,
+    int sessionGen,
+  ) {
+    final previous = _inboundEnvelopeTail;
+    final completer = Completer<bool>();
+    Future<void> retry() async {
+      _remoteProjectionBuildsInFlight++;
+      try {
+        while (_pendingProjections.isNotEmpty) {
+          if (!_isCurrentSyncSession(spaceId, transport, sessionGen)) {
+            completer.complete(false);
+            return;
+          }
+          final projection = _pendingProjections.first;
+          await projection();
+          if (!_isCurrentSyncSession(spaceId, transport, sessionGen)) {
+            completer.complete(false);
+            return;
+          }
+          if (_pendingProjections.isNotEmpty &&
+              identical(_pendingProjections.first, projection)) {
+            _pendingProjections.removeAt(0);
+          }
+        }
+        completer.complete(_isCurrentSyncSession(spaceId, transport, sessionGen));
+      } catch (_) {
+        completer.complete(false);
+      } finally {
+        _remoteProjectionBuildsInFlight--;
+        _notify();
+      }
+    }
+
+    late final Future<void> nextTail;
+    nextTail = (previous == null
+            ? retry()
+            : previous.catchError((Object _, StackTrace _) {}).then((_) => retry()))
+        .whenComplete(() {
+          if (identical(_inboundEnvelopeTail, nextTail)) {
+            _inboundEnvelopeTail = null;
+          }
+        });
+    _inboundEnvelopeTail = nextTail;
+    return completer.future;
+  }
+
   Future<({int applied, int blocked, bool authFailed})> _handleInboundEnvelope(
     SyncEnvelopeV1 envelope, {
     required CoupleSyncTransport transport,
