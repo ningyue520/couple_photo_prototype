@@ -2,6 +2,7 @@ import 'dart:math' as math;
 
 import 'package:material_ui/material_ui.dart';
 
+import '../../services/guest_showcase_lock_controller.dart';
 import '../../theme/app_motion.dart';
 import '../../theme/app_theme.dart';
 import '../../theme/theme_typography.dart';
@@ -163,6 +164,24 @@ class V124SyncAlbumGroupView {
   final List<V124SyncPhotoView> photos;
 }
 
+/// Per-device selector chip model for Sync Center receipt panel.
+@immutable
+class V124SyncDeviceTabView {
+  const V124SyncDeviceTabView({
+    required this.deviceId,
+    required this.label,
+    required this.confirmedCount,
+    required this.totalCount,
+    required this.isOnline,
+  });
+
+  final String deviceId;
+  final String label;
+  final int confirmedCount;
+  final int totalCount;
+  final bool isOnline;
+}
+
 /// H1 同步中心首屏与分层详情完整视图数据。
 @immutable
 class V124SyncReceiptViewData {
@@ -175,6 +194,10 @@ class V124SyncReceiptViewData {
     this.totalPhotoCount = 0,
     this.missingMotionCount = 0,
     this.lastConfirmedTimeLabel,
+    this.lastCheckStatusLine,
+    this.scopeCaption,
+    this.deviceTabs = const <V124SyncDeviceTabView>[],
+    this.selectedDeviceId,
     this.isRealtimeConnected = false,
     this.canQueryPeer = false,
     this.canSupplementMissing = false,
@@ -190,6 +213,10 @@ class V124SyncReceiptViewData {
   final int totalPhotoCount;
   final int missingMotionCount;
   final String? lastConfirmedTimeLabel;
+  final String? lastCheckStatusLine;
+  final String? scopeCaption;
+  final List<V124SyncDeviceTabView> deviceTabs;
+  final String? selectedDeviceId;
   final bool isRealtimeConnected;
   final bool canQueryPeer;
   final bool canSupplementMissing;
@@ -246,6 +273,7 @@ class V124SyncReceiptPanel extends StatefulWidget {
     this.onCancelRecovery,
     this.onCancelRecoveryTask,
     this.onRetrySync,
+    this.onSelectDevice,
     this.initiallyExpandedAlbumIds = const <String>{},
     this.initiallyExpandedPhotoIds = const <String>{},
   });
@@ -263,6 +291,7 @@ class V124SyncReceiptPanel extends StatefulWidget {
   final VoidCallback? onCancelRecovery;
   final ValueChanged<String>? onCancelRecoveryTask;
   final VoidCallback? onRetrySync;
+  final ValueChanged<String?>? onSelectDevice;
   final Set<String> initiallyExpandedAlbumIds;
   final Set<String> initiallyExpandedPhotoIds;
 
@@ -298,11 +327,28 @@ class _V124SyncReceiptPanelState extends State<V124SyncReceiptPanel> {
     _cancelSubmitLocked = false;
   }
 
+  void _onGuestLockChanged() {
+    if (!mounted) return;
+    if (GuestShowcaseLockController.instance.locked) {
+      _expandedAlbums.clear();
+      _expandedPhotos.clear();
+      _disarmCancelConfirm();
+    }
+    setState(() {});
+  }
+
   @override
   void initState() {
     super.initState();
     _expandedAlbums = Set<String>.from(widget.initiallyExpandedAlbumIds);
     _expandedPhotos = Set<String>.from(widget.initiallyExpandedPhotoIds);
+    GuestShowcaseLockController.instance.addListener(_onGuestLockChanged);
+  }
+
+  @override
+  void dispose() {
+    GuestShowcaseLockController.instance.removeListener(_onGuestLockChanged);
+    super.dispose();
   }
 
   @override
@@ -337,6 +383,9 @@ class _V124SyncReceiptPanelState extends State<V124SyncReceiptPanel> {
 
   @override
   Widget build(BuildContext context) {
+    if (GuestShowcaseLockController.instance.locked) {
+      return const SizedBox.shrink();
+    }
     final theme = widget.theme;
     final reduceMotion = AppMotion.reduceMotionOf(context);
     final receipt = widget.receipt;
@@ -727,6 +776,18 @@ class _V124SyncReceiptPanelState extends State<V124SyncReceiptPanel> {
                         fontSize: 16,
                       ),
                     ),
+                    if (receipt.scopeCaption != null &&
+                        receipt.scopeCaption!.isNotEmpty) ...<Widget>[
+                      const SizedBox(height: 3),
+                      Text(
+                        receipt.scopeCaption!,
+                        key: const Key('v124_sync_scope_caption'),
+                        style: ThemeTypography.editorialCaptionStyle(
+                          color: theme.textSecondary,
+                          fontSize: 12,
+                        ),
+                      ),
+                    ],
                     const SizedBox(height: 4),
                     Text(
                       receipt.nextStepHint,
@@ -740,6 +801,37 @@ class _V124SyncReceiptPanelState extends State<V124SyncReceiptPanel> {
               ),
             ],
           ),
+          if (receipt.deviceTabs.isNotEmpty &&
+              widget.onSelectDevice != null) ...<Widget>[
+            const SizedBox(height: 10),
+            SingleChildScrollView(
+              scrollDirection: Axis.horizontal,
+              child: Row(
+                children: <Widget>[
+                  _V124ActionButton(
+                    buttonKey: const Key('v124_sync_device_tab_all'),
+                    theme: theme,
+                    label: '全部设备',
+                    primary: receipt.selectedDeviceId == null,
+                    onTap: () => widget.onSelectDevice!(null),
+                  ),
+                  for (final tab in receipt.deviceTabs) ...<Widget>[
+                    const SizedBox(width: 8),
+                    _V124ActionButton(
+                      buttonKey: ValueKey<String>(
+                        'v124_sync_device_tab_${tab.deviceId}',
+                      ),
+                      theme: theme,
+                      label:
+                          '${tab.label} ${tab.confirmedCount}/${tab.totalCount}${tab.isOnline ? ' · 在线' : ' · 离线'}',
+                      primary: receipt.selectedDeviceId == tab.deviceId,
+                      onTap: () => widget.onSelectDevice!(tab.deviceId),
+                    ),
+                  ],
+                ],
+              ),
+            ),
+          ],
           const SizedBox(height: 12),
           Container(
             padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 10),
@@ -760,13 +852,25 @@ class _V124SyncReceiptPanelState extends State<V124SyncReceiptPanel> {
                     fontWeight: FontWeight.w600,
                   ),
                 ),
-                if (!receipt.isRealtimeConnected &&
-                    receipt.lastConfirmedTimeLabel != null &&
+                if (receipt.lastConfirmedTimeLabel != null &&
                     receipt.lastConfirmedTimeLabel!.isNotEmpty) ...<Widget>[
                   const SizedBox(height: 4),
                   Text(
                     '历史确认时间：${receipt.lastConfirmedTimeLabel}',
+                    key: const Key('v124_sync_history_confirmed_time'),
                     style: ThemeTypography.monoMetaStyle(
+                      color: theme.textSecondary,
+                      fontSize: 11.5,
+                    ),
+                  ),
+                ],
+                if (receipt.lastCheckStatusLine != null &&
+                    receipt.lastCheckStatusLine!.isNotEmpty) ...<Widget>[
+                  const SizedBox(height: 3),
+                  Text(
+                    receipt.lastCheckStatusLine!,
+                    key: const Key('v124_sync_last_check_status'),
+                    style: ThemeTypography.editorialCaptionStyle(
                       color: theme.textSecondary,
                       fontSize: 11.5,
                     ),
@@ -909,18 +1013,7 @@ class _V124SyncReceiptPanelState extends State<V124SyncReceiptPanel> {
           ),
           if (reduceMotion)
             if (expanded)
-              Padding(
-                padding: const EdgeInsets.fromLTRB(12, 0, 12, 12),
-                child: Column(
-                  crossAxisAlignment: CrossAxisAlignment.stretch,
-                  children: <Widget>[
-                    Divider(height: 1, color: theme.dividerColor),
-                    const SizedBox(height: 8),
-                    for (final photo in album.photos)
-                      _buildPhotoRow(context, theme, photo, reduceMotion),
-                  ],
-                ),
-              )
+              _buildExpandedAlbumPhotos(context, theme, album, reduceMotion)
             else
               const SizedBox.shrink()
           else
@@ -928,20 +1021,52 @@ class _V124SyncReceiptPanelState extends State<V124SyncReceiptPanel> {
               duration: AppMotion.quickSwitch,
               curve: AppMotion.switchCurve,
               child: expanded
-                  ? Padding(
-                      padding: const EdgeInsets.fromLTRB(12, 0, 12, 12),
-                      child: Column(
-                        crossAxisAlignment: CrossAxisAlignment.stretch,
-                        children: <Widget>[
-                          Divider(height: 1, color: theme.dividerColor),
-                          const SizedBox(height: 8),
-                          for (final photo in album.photos)
-                            _buildPhotoRow(context, theme, photo, reduceMotion),
-                        ],
-                      ),
+                  ? _buildExpandedAlbumPhotos(
+                      context,
+                      theme,
+                      album,
+                      reduceMotion,
                     )
                   : const SizedBox.shrink(),
             ),
+        ],
+      ),
+    );
+  }
+
+  Widget _buildExpandedAlbumPhotos(
+    BuildContext context,
+    AdaptivePhotoTheme theme,
+    V124SyncAlbumGroupView album,
+    bool reduceMotion,
+  ) {
+    final photos = album.photos;
+    return Padding(
+      padding: const EdgeInsets.fromLTRB(12, 0, 12, 12),
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.stretch,
+        children: <Widget>[
+          Divider(height: 1, color: theme.dividerColor),
+          const SizedBox(height: 8),
+          if (photos.length > 8)
+            SizedBox(
+              height: 360,
+              child: ListView.builder(
+                key: ValueKey<String>(
+                  'v124_sync_album_lazy_list_${album.albumId}',
+                ),
+                itemCount: photos.length,
+                itemBuilder: (context, index) => _buildPhotoRow(
+                  context,
+                  theme,
+                  photos[index],
+                  reduceMotion,
+                ),
+              ),
+            )
+          else
+            for (final photo in photos)
+              _buildPhotoRow(context, theme, photo, reduceMotion),
         ],
       ),
     );

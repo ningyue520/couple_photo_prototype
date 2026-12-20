@@ -7,6 +7,7 @@ import 'package:flutter/services.dart';
 import 'package:material_ui/material_ui.dart';
 
 import '../models/couple_space_model.dart';
+import '../services/guest_showcase_lock_controller.dart';
 import '../services/haptics_service.dart';
 import '../services/sync/couple_library_bridge.dart';
 import '../services/sync/couple_space_store.dart';
@@ -1682,8 +1683,19 @@ class _CoupleSyncCenterPageState extends State<CoupleSyncCenterPage> {
     final spec = AppWindowSpec.of(context);
 
     return AnimatedBuilder(
-      animation: widget.store,
+      animation: Listenable.merge(<Listenable>[
+        widget.store,
+        GuestShowcaseLockController.instance,
+      ]),
       builder: (context, _) {
+        if (GuestShowcaseLockController.instance.locked) {
+          return widget.embedded
+              ? const SizedBox.shrink()
+              : Scaffold(
+                  backgroundColor: widget.theme.canvasBase,
+                  body: const SizedBox.shrink(),
+                );
+        }
         final bodyContent = LayoutBuilder(
           builder: (context, constraints) {
             final bool isTwoPane = widget.embedded

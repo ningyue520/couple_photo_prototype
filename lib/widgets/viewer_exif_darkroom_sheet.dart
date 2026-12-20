@@ -9,6 +9,7 @@ import 'photo_date_city_edit_sheet.dart';
 import '../models/couple_space_model.dart';
 import '../models/voice_note_model.dart';
 import '../services/album_library_store.dart';
+import '../services/guest_showcase_lock_controller.dart';
 import '../services/photo_palette_extractor.dart';
 import '../services/sync/couple_library_bridge.dart';
 import '../services/sync/couple_space_store.dart';
@@ -318,11 +319,83 @@ class _ViewerExifDarkroomSheetState extends State<ViewerExifDarkroomSheet> {
   late String _displayedTimeLabel;
   late String? _displayedTimeSource;
   bool _calibrating = false;
+  bool _retryingMotion = false;
+  int _guestLockEpoch = 0;
+
+  void _onGuestLockChanged() {
+    if (!mounted) return;
+    _guestLockEpoch++;
+    if (GuestShowcaseLockController.instance.locked) {
+      _retryingMotion = false;
+    } else {
+      final latest = widget.coupleLibraryBridge?.libraryStore
+          .albumById(widget.entry.album.albumId)
+          ?.photos
+          .where((p) => p.id == widget.entry.photo.id)
+          .firstOrNull;
+      if (latest != null) {
+        _committed = latest;
+        _syncTimeFieldsFromPhoto(latest);
+      }
+    }
+    setState(() {});
+  }
+
+  Future<void> _handleRetrySyncedMotion(PhotoItem photo) async {
+    final bridge = widget.coupleLibraryBridge;
+    if (bridge == null ||
+        _retryingMotion ||
+        GuestShowcaseLockController.instance.locked) {
+      return;
+    }
+    final epoch = _guestLockEpoch;
+    final photoId = photo.id;
+    setState(() => _retryingMotion = true);
+    try {
+      final result = await bridge.retrySyncedMotionForPhoto(photoId);
+      if (!mounted ||
+          epoch != _guestLockEpoch ||
+          GuestShowcaseLockController.instance.locked ||
+          widget.entry.photo.id != photoId) {
+        return;
+      }
+      final refreshed = bridge.libraryStore
+          .albumById(widget.entry.album.albumId)
+          ?.photos
+          .where((p) => p.id == photoId)
+          .firstOrNull;
+      if (refreshed != null) {
+        setState(() {
+          _committed = refreshed;
+          _syncTimeFieldsFromPhoto(refreshed);
+        });
+      }
+      GlassToast.show(
+        context,
+        result.message,
+        theme: widget.theme,
+        icon: result.isReady
+            ? Icons.check_circle_outline_rounded
+            : Icons.info_outline_rounded,
+      );
+    } finally {
+      if (mounted && epoch == _guestLockEpoch) {
+        setState(() => _retryingMotion = false);
+      }
+    }
+  }
 
   @override
   void initState() {
     super.initState();
     _syncTimeFieldsFromPhoto(widget.entry.photo);
+    GuestShowcaseLockController.instance.addListener(_onGuestLockChanged);
+  }
+
+  @override
+  void dispose() {
+    GuestShowcaseLockController.instance.removeListener(_onGuestLockChanged);
+    super.dispose();
   }
 
   static final DateTime _minCalendarDate = DateTime(1990, 1, 1);
@@ -487,6 +560,8 @@ class _ViewerExifDarkroomSheetState extends State<ViewerExifDarkroomSheet> {
 
     String? deliveryStatusText;
     Color deliveryColor = theme.textSecondary;
+    final deviceLines = <String>[];
+    var canReceiverRetryMotion = false;
     final store = widget.coupleSpaceStore;
     final bridge = widget.coupleLibraryBridge;
     if (store != null &&
@@ -501,35 +576,54 @@ class _ViewerExifDarkroomSheetState extends State<ViewerExifDarkroomSheet> {
           record.layer == SpaceIsolationLayer.shared &&
           record.isVisibleTo(store.myMemberId);
       if (isSharedHere) {
-        PhotoDelivery? evidence;
+        canReceiverRetryMotion =
+            bridge != null &&
+            isSyncRef &&
+            photo.isLivePhoto &&
+            !photo.hasLocalMotionVideo &&
+            record.isMotionPhoto &&
+            !record.isTrashed &&
+            store.mergeEngine.albumForMedia(record.albumId)?.isSealedSurprise ==
+                false;
         if (bridge != null) {
-          for (final device in store.space.partner?.devices ?? const []) {
-            final candidate = bridge.photoDelivery(
-              canonical,
-              peerId: device.deviceId,
-            );
-            if (candidate == null) continue;
-            if (evidence == null ||
-                (candidate.fullySaved && !evidence.fullySaved) ||
-                (candidate.originalAtMs != null &&
-                    evidence.originalAtMs == null)) {
-              evidence = candidate;
+          final summary = bridge.resolvePhotoDeliverySummary(canonical);
+          final labels = resolvePartnerDeviceLabels(store);
+          if (summary.unionFullySaved) {
+            final ts = summary.unionLatestConfirmedAtMs;
+            deliveryStatusText = ts != null
+                ? '对方已保存（核对时间 ${_formatEvidenceClock(ts)}，仅反映当时状态）'
+                : '对方已保存（仅反映核对当时状态）';
+            deliveryColor = theme.successColor;
+          } else if (summary.unionHasOriginalPendingMotion) {
+            final origTs = summary.latestOriginalAtMs;
+            deliveryStatusText = origTs != null
+                ? '原图已保存（${_formatEvidenceClock(origTs)}），实况视频待确认（对方可在照片详情重新获取实况）'
+                : '原图已保存，实况视频待确认（对方可在照片详情重新获取实况）';
+            deliveryColor = theme.amberInk;
+          } else {
+            deliveryStatusText = '已共享 · 暂未收到对方保存确认回执';
+            deliveryColor = theme.textSecondary;
+          }
+          if (labels.length > 1) {
+            for (final d in labels) {
+              final ev = summary.perDevice[d.deviceId];
+              final String stateText;
+              if (ev != null && ev.fullySaved) {
+                final ts = ev.latestConfirmedAtMs;
+                stateText = ts != null
+                    ? '曾完整确认（${_formatEvidenceClock(ts)}）'
+                    : '曾完整确认';
+              } else if (ev != null &&
+                  ev.originalAtMs != null &&
+                  ev.requiresMotion &&
+                  ev.motionAtMs == null) {
+                stateText = '原图已确认，实况待确认';
+              } else {
+                stateText = '暂未确认';
+              }
+              deviceLines.add('${d.displayLabel}：$stateText');
             }
           }
-        }
-        if (evidence != null && evidence.fullySaved) {
-          final ts = evidence.motionAtMs ?? evidence.originalAtMs;
-          deliveryStatusText = ts != null
-              ? '对方已保存（核对时间 ${_formatEvidenceClock(ts)}，仅反映当时状态）'
-              : '对方已保存（仅反映核对当时状态）';
-          deliveryColor = theme.successColor;
-        } else if (evidence != null &&
-            evidence.originalAtMs != null &&
-            evidence.requiresMotion &&
-            evidence.motionAtMs == null) {
-          deliveryStatusText =
-              '原图已保存（${_formatEvidenceClock(evidence.originalAtMs!)}），实况视频待确认';
-          deliveryColor = theme.amberInk;
         } else {
           deliveryStatusText = '已共享 · 暂未收到对方保存确认回执';
           deliveryColor = theme.textSecondary;
@@ -574,6 +668,39 @@ class _ViewerExifDarkroomSheetState extends State<ViewerExifDarkroomSheet> {
               fontSize: 12,
             ),
           ),
+          if (canReceiverRetryMotion) ...<Widget>[
+            const SizedBox(height: 8),
+            Align(
+              alignment: Alignment.centerLeft,
+              child: SpringPressable(
+                key: const Key('viewer_exif_retry_motion_btn'),
+                onTap: _retryingMotion
+                    ? null
+                    : () => unawaited(_handleRetrySyncedMotion(photo)),
+                child: Container(
+                  padding: const EdgeInsets.symmetric(
+                    horizontal: 12,
+                    vertical: 7,
+                  ),
+                  decoration: BoxDecoration(
+                    color: theme.accent.withValues(alpha: 0.14),
+                    borderRadius: BorderRadius.circular(10),
+                    border: Border.all(
+                      color: theme.accent.withValues(alpha: 0.35),
+                    ),
+                  ),
+                  child: Text(
+                    _retryingMotion ? '正在获取实况…' : '重试获取实况',
+                    style: ThemeTypography.metaStyle(
+                      color: theme.accent,
+                      fontSize: 12,
+                      fontWeight: FontWeight.w600,
+                    ),
+                  ),
+                ),
+              ),
+            ),
+          ],
           if (deliveryStatusText != null) ...<Widget>[
             const SizedBox(height: 3),
             Text(
@@ -584,6 +711,24 @@ class _ViewerExifDarkroomSheetState extends State<ViewerExifDarkroomSheet> {
                 fontSize: 12,
               ),
             ),
+            const SizedBox(height: 2),
+            Text(
+              '仅核对原图和所需实况视频，不含独立留声',
+              style: ThemeTypography.editorialCaptionStyle(
+                color: theme.textSecondary,
+                fontSize: 11,
+              ),
+            ),
+            for (final line in deviceLines) ...<Widget>[
+              const SizedBox(height: 2),
+              Text(
+                line,
+                style: ThemeTypography.editorialCaptionStyle(
+                  color: theme.textSecondary,
+                  fontSize: 11.2,
+                ),
+              ),
+            ],
           ],
         ],
       ),
@@ -656,6 +801,9 @@ class _ViewerExifDarkroomSheetState extends State<ViewerExifDarkroomSheet> {
 
   @override
   Widget build(BuildContext context) {
+    if (GuestShowcaseLockController.instance.locked) {
+      return const SizedBox.shrink();
+    }
     final theme = widget.theme;
     final photo = _committed ?? widget.entry.photo;
     final clock = photo.dateLabel.trim() == _displayedDateLabel &&

@@ -3,6 +3,7 @@ import 'dart:math' as math;
 
 import 'package:material_ui/material_ui.dart';
 
+import '../services/guest_showcase_lock_controller.dart';
 import '../services/sync/couple_library_bridge.dart';
 import '../services/sync/couple_space_store.dart';
 import '../services/sync/couple_sync_protocol.dart';
@@ -538,7 +539,7 @@ class _SyncTransferQueueBodyState extends State<_SyncTransferQueueBody> {
     if (bridge == null || !widget.store.isPaired || widget.store.isOutboundSyncBlocked) {
       return widget.peerConfirmedItemKeys;
     }
-    final devices = widget.store.space.partner?.devices ?? const [];
+    final devices = resolvePartnerDeviceLabels(widget.store);
     if (devices.isEmpty) return widget.peerConfirmedItemKeys;
     final confirmed = Set<String>.of(widget.peerConfirmedItemKeys);
     for (final item in snapshot.items) {
@@ -547,12 +548,8 @@ class _SyncTransferQueueBodyState extends State<_SyncTransferQueueBody> {
       if (item.tier != SyncBlobTier.original && item.tier != SyncBlobTier.motion) {
         continue;
       }
-      for (final device in devices) {
-        final evidence = bridge.photoDelivery(
-          item.photoId,
-          peerId: device.deviceId,
-        );
-        if (evidence == null) continue;
+      final summary = bridge.resolvePhotoDeliverySummary(item.photoId);
+      for (final evidence in summary.perDevice.values) {
         if (item.tier == SyncBlobTier.original && evidence.originalAtMs != null) {
           confirmed.add(item.itemKey);
           break;
@@ -590,10 +587,15 @@ class _SyncTransferQueueBodyState extends State<_SyncTransferQueueBody> {
 
     return ListenableBuilder(
       listenable: Listenable.merge(<Listenable>[
+        GuestShowcaseLockController.instance,
         widget.store.transferQueueListenable,
         widget.store.connectionStateListenable,
       ]),
       builder: (context, _) {
+        if (GuestShowcaseLockController.instance.locked) {
+          _armedCancelItemKey = null;
+          return const SizedBox.shrink();
+        }
         final snapshot = widget.store.transferQueueListenable.value;
         final conn = widget.store.connectionStateListenable.value;
         final bool isConnected = _isConnectedFor(snapshot, conn);

@@ -44,6 +44,7 @@ extension CoupleLibraryBridgePart07 on CoupleLibraryBridge {
       _explicitAfterFreeze.clear();
       _photoMediaUploads.clear();
       _savedPhotoEvidence.clear();
+      _lastDeliveryCheckByPeer.clear();
       _pendingPhotoEvidence.clear();
       _resetRecovery();
       _clearAllPendingEncryptedPhotoBlobs();

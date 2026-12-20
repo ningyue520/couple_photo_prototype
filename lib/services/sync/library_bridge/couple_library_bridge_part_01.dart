@@ -60,6 +60,7 @@ extension CoupleLibraryBridgePart01 on CoupleLibraryBridge {
   void _importBridgeState(Map<String, dynamic> data) {
     _restoreCachePolicy(data['localCache']);
     _savedPhotoEvidence.clear();
+    _lastDeliveryCheckByPeer.clear();
     _pendingPhotoEvidence.clear();
     final evidence = data['savedPhotoEvidence'];
     if (evidence is Map) {
@@ -238,6 +239,7 @@ extension CoupleLibraryBridgePart01 on CoupleLibraryBridge {
   void resetForBackupRestore() {
     _resetRecovery();
     _savedPhotoEvidence.clear();
+    _lastDeliveryCheckByPeer.clear();
     _pendingPhotoEvidence.clear();
     _albumLayers.clear();
     _frozenUnboundSpaceId = '';
@@ -1164,6 +1166,7 @@ extension CoupleLibraryBridgePart01 on CoupleLibraryBridge {
   void _clearSpaceScopedVoiceAndDiaryCaches() {
     _resetRecovery();
     _savedPhotoEvidence.clear();
+    _lastDeliveryCheckByPeer.clear();
     _pendingPhotoEvidence.clear();
     _restoreCachePolicy(null);
     _photoMediaUploads.clear();

@@ -269,6 +269,7 @@ class CoupleLibraryBridge {
   final Set<String> _pendingConfirmedTrashIds = <String>{};
   final _savedPhotoEvidence = <String, int>{};
   final _pendingPhotoEvidence = <String, int>{};
+  final _lastDeliveryCheckByPeer = <String, PartnerDeviceDeliveryCheck>{};
   bool _refreshingDelivery = false;
   final _heldUploads = <String, String>{};
   final _cancelledUploads = <String>{};

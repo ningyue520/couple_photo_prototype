@@ -90,15 +90,38 @@ extension CoupleLibraryCache on CoupleLibraryBridge {
   }
 
   /// Resolves an authenticated, currently-connected peerId belonging to the
-  /// bound partner. Unknown or disconnected peers are never accepted.
-  String? _resolveBoundPartnerPeerId(LanRealtimeTransport transport) {
+  /// bound partner. When [targetPeerId] is specified, only that exact partner
+  /// device is accepted and offline/revoked/unknown targets never fall back.
+  String? _resolveBoundPartnerPeerId(
+    LanRealtimeTransport transport, {
+    String? targetPeerId,
+  }) {
+    if (_disposed ||
+        !coupleSpaceStore.isPaired ||
+        coupleSpaceStore.isCurrentDeviceRevoked ||
+        coupleSpaceStore.isOutboundSyncBlocked) {
+      return null;
+    }
     final partner = coupleSpaceStore.space.partner;
     if (partner == null || partner.memberId.isEmpty) return null;
     final boundDeviceIds = partner.devices
         .map((d) => d.deviceId.trim())
-        .where((id) => id.isNotEmpty)
+        .where(
+          (id) =>
+              id.isNotEmpty &&
+              !coupleSpaceStore.mergeEngine.isDeviceRevoked(id),
+        )
         .toSet();
     if (boundDeviceIds.isEmpty) return null;
+    if (targetPeerId != null) {
+      final cleanTarget = targetPeerId.trim();
+      if (cleanTarget.isEmpty ||
+          !boundDeviceIds.contains(cleanTarget) ||
+          !transport.connectedPeerIds.contains(cleanTarget)) {
+        return null;
+      }
+      return cleanTarget;
+    }
     for (final connectedId in transport.connectedPeerIds) {
       if (boundDeviceIds.contains(connectedId)) return connectedId;
     }
