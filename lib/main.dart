@@ -12,6 +12,7 @@ import 'pages/guest_showcase_viewer_page.dart';
 import 'services/guest_showcase_lock_controller.dart';
 import 'pages/viewer/viewer_display_controller.dart';
 import 'services/album_library_store.dart';
+import 'services/background_import_coordinator.dart';
 import 'services/duplicate_photo_merge_service.dart';
 import 'services/media_import_service.dart';
 import 'services/memory_interaction_store.dart';
@@ -72,6 +73,84 @@ void _applyTabletImageCacheBudgetIfNeeded() {
   }
   if (imageCache.maximumSize < tabletMinCount) {
     imageCache.maximumSize = tabletMinCount;
+  }
+}
+
+/// Startup scan for pending native import journals and staging files.
+/// Preserves unreadable/malformed/read-failed scan state without fabricating
+/// photo paths or counts, and avoids clearing or polluting state during
+/// concurrent background imports.
+Future<void> scanPendingImportsForStartup({
+  required AlbumLibraryStore libraryStore,
+  RitualsStore? ritualsStore,
+  MediaImportService? mediaImportService,
+  BackgroundImportCoordinator? coordinator,
+  bool Function()? isStillValid,
+}) async {
+  final service = mediaImportService ?? MediaImportService.instance;
+  final importCoordinator = coordinator ?? BackgroundImportCoordinator.instance;
+  bool stillValid() => isStillValid?.call() ?? true;
+
+  if (!stillValid() ||
+      !libraryStore.isLoaded ||
+      libraryStore.loadFailed ||
+      libraryStore.isStorageFrozen) {
+    return;
+  }
+
+  var concurrentImportObserved = importCoordinator.hasActiveOrQueuedWork;
+  void onCoordinatorChanged() {
+    if (importCoordinator.hasActiveOrQueuedWork ||
+        importCoordinator.state.isActive) {
+      concurrentImportObserved = true;
+    }
+  }
+
+  importCoordinator.stateListenable.addListener(onCoordinatorChanged);
+  try {
+    final activeMediaPaths = <String>{
+      ...libraryStore.collectAllActiveMediaPaths(),
+      ...?ritualsStore?.collectAllReferencedMediaPaths(),
+    };
+    final scan = await service.listPendingImportsDetailed();
+    if (!stillValid()) return;
+    final staging = await service.getPendingImportFilesDetailed();
+    if (!stillValid()) return;
+
+    final unclaimedPaths = <String>{};
+    for (final batch in scan.batches) {
+      for (final photo in batch.photos) {
+        final path = photo.path.trim();
+        if (path.isNotEmpty && !activeMediaPaths.contains(path)) {
+          unclaimedPaths.add(path);
+        }
+      }
+    }
+
+    final unverifiedIssues = scan.malformedCount + scan.unreadableCount;
+    final scanFailed = scan.readFailed || staging.readFailed;
+    final hasConcurrentImport =
+        concurrentImportObserved || importCoordinator.hasActiveOrQueuedWork;
+
+    // During an active or newly started background import, do not surface
+    // transient staging files as orphan leftovers and never dismiss existing notices.
+    final nextBanner = PendingImportBannerState(
+      stagingFiles: hasConcurrentImport ? const <String>[] : staging.files,
+      recoverablePhotoCount: unclaimedPaths.length,
+      unverifiedIssueCount: unverifiedIssues,
+      scanFailed: scanFailed,
+      inProgressCount: scan.inProgressCount,
+    );
+
+    if (nextBanner.hasPendingWork) {
+      libraryStore.setPendingImportBannerState(nextBanner);
+    } else if (!hasConcurrentImport &&
+        scan.isVerifiedClean &&
+        !staging.readFailed) {
+      libraryStore.clearPendingImportFiles();
+    }
+  } finally {
+    importCoordinator.stateListenable.removeListener(onCoordinatorChanged);
   }
 }
 
@@ -885,38 +964,15 @@ class _CouplePhotoAppState extends State<CouplePhotoApp>
 
       if (!mounted || _disposed || _isStorageFrozen) return;
 
-      // 5. 静默检查未认领导入批次（listPendingImports）与临时暂存残余（getPendingImportFiles），
-      // 汇总写入 notifier 供首页轻提示恢复或清理。
+      // 5. Inspect unacknowledged import journals and residual staging files via
+      // the detailed scan contract so corrupted journals or read errors still
+      // surface a truthful retry entry without fabricating photo paths/counts.
       try {
-        final activeMediaPaths = <String>{
-          ..._libraryStore.collectAllActiveMediaPaths(),
-          ..._ritualsStore.collectAllReferencedMediaPaths(),
-        };
-        final pendingPaths = <String>{};
-        try {
-          final pendingBatches = await MediaImportService.instance
-              .listPendingImports();
-          for (final batch in pendingBatches) {
-            for (final photo in batch.photos) {
-              final path = photo.path.trim();
-              if (path.isNotEmpty && !activeMediaPaths.contains(path)) {
-                pendingPaths.add(path);
-              }
-            }
-          }
-        } catch (_) {}
-        final stagedFiles = await MediaImportService.instance
-            .getPendingImportFiles();
-        for (final file in stagedFiles) {
-          final path = file.trim();
-          if (path.isNotEmpty) {
-            pendingPaths.add(path);
-          }
-        }
-        if (mounted && !_disposed && pendingPaths.isNotEmpty) {
-          _libraryStore.pendingImportFilesNotifier.value =
-              List<String>.unmodifiable(pendingPaths);
-        }
+        await scanPendingImportsForStartup(
+          libraryStore: _libraryStore,
+          ritualsStore: _ritualsStore,
+          isStillValid: () => mounted && !_disposed && !_isStorageFrozen,
+        );
       } catch (_) {}
 
       if (!mounted || _disposed || _isStorageFrozen) return;

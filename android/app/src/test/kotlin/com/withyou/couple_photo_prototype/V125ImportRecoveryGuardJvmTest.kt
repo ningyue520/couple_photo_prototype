@@ -130,4 +130,179 @@ class V125ImportRecoveryGuardJvmTest {
         assertEquals(2, payload["unreadableCount"])
         assertEquals(0, payload["inProgressCount"])
     }
+
+    @Test
+    fun unavailableOriginalRetainsWholeBatchAndRecoversOnceVisibleAgain() {
+        val photosDir = tempFolder.newFolder("r3_unavailable_photos")
+        val photo0 = File(photosDir, "op1.0.photo").apply { writeText("img0") }
+        val photo1 = File(photosDir, "op1.1.photo") // temporarily unavailable
+
+        val journalMap = mapOf<String, Any?>(
+            "operationId" to "op1",
+            "state" to "ready",
+            "items" to listOf(
+                mapOf(
+                    "index" to 0,
+                    "record" to mapOf("path" to photo0.absolutePath, "width" to 10, "height" to 10),
+                ),
+                mapOf(
+                    "index" to 1,
+                    "record" to mapOf("path" to photo1.absolutePath, "width" to 10, "height" to 10),
+                ),
+            ),
+        )
+
+        // While photo1 is unavailable, do NOT convert op1 into a confirmable missing_file partial batch.
+        val firstEval = evaluateReadyImportJournalMap(journalMap)
+        assertNull(firstEval.envelope)
+        assertTrue(firstEval.hasUnavailableMedia)
+        assertFalse(firstEval.isMalformed)
+
+        // Once photo1 becomes visible again, the complete batch recovers cleanly.
+        photo1.writeText("img1")
+        val recoveredEval = evaluateReadyImportJournalMap(journalMap)
+        assertNotNull(recoveredEval.envelope)
+        assertFalse(recoveredEval.hasUnavailableMedia)
+        assertEquals("success", recoveredEval.envelope!!["status"])
+        assertEquals(2, (recoveredEval.envelope["items"] as List<*>).size)
+    }
+
+    @Test
+    fun existingItemErrorRemainsRecoverableWhileUnavailableMotionCompanionBlocksSilentDowngrade() {
+        val photosDir = tempFolder.newFolder("r3_motion_photos")
+        val stillPhoto = File(photosDir, "op_partial.0.photo").apply { writeText("still") }
+        val motionPhoto = File(photosDir, "op_motion.0.photo").apply { writeText("live-still") }
+        val motionVideo = File(photosDir, "op_motion.0.photo.motion.mp4") // temporarily missing
+
+        // 1) Existing explicit errorCode alongside available record is a valid partial batch.
+        val existingPartialJournal = mapOf<String, Any?>(
+            "operationId" to "op_partial",
+            "state" to "ready",
+            "items" to listOf(
+                mapOf(
+                    "index" to 0,
+                    "record" to mapOf("path" to stillPhoto.absolutePath, "width" to 10, "height" to 10),
+                ),
+                mapOf(
+                    "index" to 1,
+                    "errorCode" to "permission_denied",
+                ),
+            ),
+        )
+        val partialEval = evaluateReadyImportJournalMap(existingPartialJournal)
+        assertNotNull(partialEval.envelope)
+        assertEquals("partial", partialEval.envelope!!["status"])
+
+        // 2) Live photo with temporarily missing companion video must NOT be silently downgraded to still.
+        val motionJournal = mapOf<String, Any?>(
+            "operationId" to "op_motion",
+            "state" to "ready",
+            "items" to listOf(
+                mapOf(
+                    "index" to 0,
+                    "record" to mapOf(
+                        "path" to motionPhoto.absolutePath,
+                        "width" to 10,
+                        "height" to 10,
+                        "mediaType" to MotionPhotoParser.MEDIA_TYPE_MOTION_PHOTO,
+                        "motionVideoPath" to motionVideo.absolutePath,
+                    ),
+                ),
+            ),
+        )
+        val blockedMotion = evaluateReadyImportJournalMap(motionJournal)
+        assertNull(blockedMotion.envelope)
+        assertTrue(blockedMotion.hasUnavailableMedia)
+
+        // Once companion returns, full motion_photo metadata is preserved intact.
+        motionVideo.writeText("mp4-bytes")
+        val restoredMotion = evaluateReadyImportJournalMap(motionJournal)
+        assertNotNull(restoredMotion.envelope)
+        val items = restoredMotion.envelope!!["items"] as List<*>
+        val rec = (items.single() as Map<*, *>)["record"] as Map<*, *>
+        assertEquals(MotionPhotoParser.MEDIA_TYPE_MOTION_PHOTO, rec["mediaType"])
+        assertEquals(motionVideo.absolutePath, rec["motionVideoPath"])
+    }
+
+    @Test
+    fun residualTmpJournalProtectsTempFilesAndAcknowledgeRespectsMissingOrTmpState() {
+        val journalDir = tempFolder.newFolder("r3_tmp_journals")
+        val opTmpOnly = "55555555-5555-4555-8555-555555555555"
+        val opAbsent = "66666666-6666-4666-8666-666666666666"
+        val opReady = "77777777-7777-4777-8777-777777777777"
+
+        val residualTmp = File(journalDir, "$opTmpOnly.tmp").apply { writeText("{partial") }
+        val readyJson = File(journalDir, "$opReady.json").apply {
+            writeText("""{"operationId":"$opReady","state":"ready","items":[]}""")
+        }
+
+        // Residual .tmp protects its operation ID during cleanup scanning.
+        val protectedIds = collectProtectedOperationIdsFromJournalDir(journalDir, emptySet())
+        assertNotNull(protectedIds)
+        assertTrue(opTmpOnly in protectedIds!!)
+        assertTrue(residualTmp.exists())
+
+        // Ack fails when only .tmp exists (uncertain state).
+        assertEquals(
+            JournalAckOutcome.FAILED,
+            acknowledgeImportJournalFile(journalDir, opTmpOnly) { null },
+        )
+        assertTrue(residualTmp.exists())
+
+        // Ack on absent journal returns ALREADY_ABSENT (never DELETED_READY -> must not delete unowned temp files).
+        assertEquals(
+            JournalAckOutcome.ALREADY_ABSENT,
+            acknowledgeImportJournalFile(journalDir, opAbsent) { null },
+        )
+
+        // Ack on verified ready journal deletes the journal and returns DELETED_READY.
+        assertEquals(
+            JournalAckOutcome.DELETED_READY,
+            acknowledgeImportJournalFile(journalDir, opReady) { "ready" },
+        )
+        assertFalse(readyJson.exists())
+    }
+
+    @Test
+    fun concurrentNewImportStartingAfterSnapshotAbortsCleanupAndProtectsNewPartFile() {
+        val journalDir = tempFolder.newFolder("r3_race_journals")
+        val photosDir = tempFolder.newFolder("r3_race_photos")
+        val cameraCacheDir = tempFolder.newFolder("r3_race_camera")
+        val importTmpDir = tempFolder.newFolder("r3_race_tmp")
+        val audioDir = tempFolder.newFolder("r3_race_audio")
+
+        val opOldOrphan = "88888888-8888-4888-8888-888888888888"
+        val opNewConcurrent = "99999999-9999-4999-8999-999999999999"
+
+        // T1: Snapshot taken before the new import starts -> protectedIds does NOT contain opNewConcurrent.
+        val protectedSnapshot = collectProtectedOperationIdsFromJournalDir(journalDir, emptySet())!!
+        assertFalse(opNewConcurrent in protectedSnapshot)
+
+        // T2: Before cleanup deletes, a new import starts (epoch increments) and creates a brand-new .part file.
+        val startEpoch = 1L
+        var currentEpoch = 1L
+        val oldOrphanPart = File(importTmpDir, "$opOldOrphan.0.part").apply { writeText("old") }
+        val newConcurrentPart = File(importTmpDir, "$opNewConcurrent.0.part").apply { writeText("new-active") }
+        currentEpoch = 2L
+
+        // Guarded cleanup rechecks epoch/active state before every deletion -> aborts immediately and preserves new .part!
+        val result = clearUnprotectedPendingImportFiles(
+            photosDir = photosDir,
+            cameraCacheDir = cameraCacheDir,
+            importTmpDir = importTmpDir,
+            audioDir = audioDir,
+            protectedOperationIds = protectedSnapshot,
+            isActiveAudioTemp = { false },
+            canDeleteOperationTemp = {
+                if (currentEpoch != startEpoch) {
+                    PendingTempDeleteDecision.ABORT_SWEEP
+                } else {
+                    PendingTempDeleteDecision.ALLOW_DELETE
+                }
+            },
+        )
+        assertFalse("Cleanup must abort when a new import started after snapshot", result)
+        assertTrue("Newly created .part from concurrent import must survive", newConcurrentPart.exists())
+        assertTrue("Sweep aborted before deleting files under concurrent activity", oldOrphanPart.exists())
+    }
 }

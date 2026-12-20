@@ -199,6 +199,8 @@ class AlbumLibraryStore extends ChangeNotifier {
       ValueNotifier<String?>(null);
   final ValueNotifier<List<String>> pendingImportFilesNotifier =
       ValueNotifier<List<String>>(const <String>[]);
+  final ValueNotifier<PendingImportBannerState> pendingImportBannerNotifier =
+      ValueNotifier<PendingImportBannerState>(PendingImportBannerState.empty);
   final ValueNotifier<int> _themeSelectionNotifier = ValueNotifier<int>(0);
   final ValueNotifier<int> _libraryRevisionNotifier = ValueNotifier<int>(0);
   final ValueNotifier<int> _preferencesRevisionNotifier = ValueNotifier<int>(0);
@@ -910,13 +912,26 @@ class AlbumLibraryStore extends ChangeNotifier {
 
   void setPendingImportFiles(List<String> files) {
     if (!_disposed) {
-      pendingImportFilesNotifier.value = List<String>.unmodifiable(files);
+      final frozen = List<String>.unmodifiable(files);
+      pendingImportFilesNotifier.value = frozen;
+      pendingImportBannerNotifier.value = pendingImportBannerNotifier.value
+          .copyWith(stagingFiles: frozen);
+    }
+  }
+
+  void setPendingImportBannerState(PendingImportBannerState next) {
+    if (!_disposed) {
+      pendingImportFilesNotifier.value = List<String>.unmodifiable(
+        next.stagingFiles,
+      );
+      pendingImportBannerNotifier.value = next;
     }
   }
 
   void clearPendingImportFiles() {
     if (!_disposed) {
       pendingImportFilesNotifier.value = const <String>[];
+      pendingImportBannerNotifier.value = PendingImportBannerState.empty;
     }
   }
 
@@ -8067,6 +8082,7 @@ class AlbumLibraryStore extends ChangeNotifier {
     unawaited(flush().catchError((Object _) {}));
     lastPersistenceErrorNotifier.dispose();
     pendingImportFilesNotifier.dispose();
+    pendingImportBannerNotifier.dispose();
     _themeSelectionNotifier.dispose();
     _libraryRevisionNotifier.dispose();
     _preferencesRevisionNotifier.dispose();
@@ -8129,6 +8145,52 @@ class _ScopedLibraryIntValueListenable implements ValueListenable<int> {
       }
       _releaseIfUnused();
     }
+  }
+}
+
+/// Immutable summary driving the home pending-import recovery banner without
+/// fabricating photo paths or counts when only corrupted journals or read
+/// failures are present.
+@immutable
+class PendingImportBannerState {
+  const PendingImportBannerState({
+    this.stagingFiles = const <String>[],
+    this.recoverablePhotoCount = 0,
+    this.unverifiedIssueCount = 0,
+    this.scanFailed = false,
+    this.inProgressCount = 0,
+  });
+
+  static const PendingImportBannerState empty = PendingImportBannerState();
+
+  final List<String> stagingFiles;
+  final int recoverablePhotoCount;
+  final int unverifiedIssueCount;
+  final bool scanFailed;
+  final int inProgressCount;
+
+  bool get hasPendingWork =>
+      stagingFiles.isNotEmpty ||
+      recoverablePhotoCount > 0 ||
+      unverifiedIssueCount > 0 ||
+      scanFailed ||
+      inProgressCount > 0;
+
+  PendingImportBannerState copyWith({
+    List<String>? stagingFiles,
+    int? recoverablePhotoCount,
+    int? unverifiedIssueCount,
+    bool? scanFailed,
+    int? inProgressCount,
+  }) {
+    return PendingImportBannerState(
+      stagingFiles: stagingFiles ?? this.stagingFiles,
+      recoverablePhotoCount:
+          recoverablePhotoCount ?? this.recoverablePhotoCount,
+      unverifiedIssueCount: unverifiedIssueCount ?? this.unverifiedIssueCount,
+      scanFailed: scanFailed ?? this.scanFailed,
+      inProgressCount: inProgressCount ?? this.inProgressCount,
+    );
   }
 }
 

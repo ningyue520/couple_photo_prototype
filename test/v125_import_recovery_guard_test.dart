@@ -1,5 +1,7 @@
 import 'dart:async';
 
+import 'package:couple_photo_prototype/main.dart'
+    show scanPendingImportsForStartup;
 import 'package:couple_photo_prototype/pages/home_shell_page.dart';
 import 'package:couple_photo_prototype/services/album_library_store.dart';
 import 'package:couple_photo_prototype/services/background_import_coordinator.dart';
@@ -579,6 +581,450 @@ void main() {
         await tester.pump(const Duration(milliseconds: 200));
         expect(clearCalls, 2);
         expect(stores.library.pendingImportFilesNotifier.value, isEmpty);
+
+        await unmountHome(tester);
+      },
+    );
+
+    testWidgets(
+      'R3-1: getPendingImportFiles read failure must NOT be treated as empty to dismiss the recovery banner',
+      (tester) async {
+        messenger.setMockMethodCallHandler(_storageChannel, (call) async {
+          if (call.method == 'read') return null;
+          return true;
+        });
+
+        var clearCalls = 0;
+        messenger.setMockMethodCallHandler(_mediaChannel, (call) async {
+          if (call.method == 'listPendingImports') {
+            return const <String, Object?>{
+              'batches': <Object?>[],
+              'unreadableCount': 0,
+              'inProgressCount': 0,
+            };
+          }
+          if (call.method == 'getPendingImportFiles') {
+            throw PlatformException(
+              code: 'io_error',
+              message: 'Synthetic staging enumeration failure',
+            );
+          }
+          if (call.method == 'clearPendingImportFiles') {
+            clearCalls++;
+            return true;
+          }
+          return null;
+        });
+
+        final stores = await mountHomeWithPendingBanner(tester);
+        await tester.tap(
+          find.byKey(const Key('home_pending_imports_resume_btn')),
+        );
+        await tester.pump(const Duration(milliseconds: 300));
+
+        expect(clearCalls, 0);
+        // Staging enumeration failed -> banner must remain visible for retry.
+        expect(stores.library.pendingImportFilesNotifier.value, isNotEmpty);
+        expect(
+          find.byKey(const Key('home_pending_imports_banner')),
+          findsOneWidget,
+        );
+
+        await unmountHome(tester);
+      },
+    );
+
+    testWidgets(
+      'R3-2: already-attached photo in a dirty/unpersisted library must NOT acknowledge the native journal',
+      (tester) async {
+        var allowLibraryWrite = true;
+        String? libraryJson;
+        messenger.setMockMethodCallHandler(_storageChannel, (call) async {
+          final args = call.arguments as Map<Object?, Object?>?;
+          final name = args?['fileName'] as String? ?? '';
+          if (call.method == 'read') {
+            return name == 'library_state.json' ? libraryJson : null;
+          }
+          if (call.method == 'write') {
+            if (name == 'library_state.json') {
+              if (!allowLibraryWrite) return false;
+              libraryJson = args?['content'] as String?;
+            }
+            return true;
+          }
+          return true;
+        });
+
+        final acked = <String>[];
+        messenger.setMockMethodCallHandler(_mediaChannel, (call) async {
+          if (call.method == 'listPendingImports') {
+            return <String, Object?>{
+              'batches': <Object?>[
+                <String, Object?>{
+                  'operationId': 'op_r3_dirty',
+                  'status': 'success',
+                  'items': <Object?>[
+                    <String, Object?>{
+                      'index': 0,
+                      'record': _photoPayload(0, opId: 'op_r3_dirty'),
+                    },
+                  ],
+                },
+              ],
+              'unreadableCount': 0,
+              'inProgressCount': 0,
+            };
+          }
+          if (call.method == 'acknowledgeImport') {
+            acked.add(
+              (call.arguments as Map<Object?, Object?>)['operationId']
+                  as String,
+            );
+            return true;
+          }
+          if (call.method == 'getPendingImportFiles') {
+            return const <String>[];
+          }
+          return null;
+        });
+
+        final stores = await mountHomeWithPendingBanner(tester);
+        // Attach the photo in memory, but fail disk persistence so library stays dirty.
+        allowLibraryWrite = false;
+        await stores.library.addPhotosToAlbum(
+          stores.library.albums.first.albumId,
+          <ImportedPhotoRecord>[
+            ImportedPhotoRecord.fromMap(
+              _photoPayload(0, opId: 'op_r3_dirty'),
+              operationId: 'op_r3_dirty',
+              itemIndex: 0,
+            ),
+          ],
+        );
+        await expectLater(stores.library.flushChanges(), throwsStateError);
+        expect(stores.library.hasUnpersistedChanges, isTrue);
+
+        await tester.tap(
+          find.byKey(const Key('home_pending_imports_resume_btn')),
+        );
+        await tester.pump(const Duration(milliseconds: 300));
+
+        // Dirty/unpersisted library must never acknowledge the journal.
+        expect(acked, isEmpty);
+        expect(stores.library.pendingImportFilesNotifier.value, isNotEmpty);
+
+        // Once disk writes succeed, retry flushes cleanly and acknowledges.
+        allowLibraryWrite = true;
+        await tester.tap(
+          find.byKey(const Key('home_pending_imports_resume_btn')),
+        );
+        await tester.pump(const Duration(milliseconds: 300));
+
+        expect(acked, const <String>['op_r3_dirty']);
+        expect(stores.library.pendingImportFilesNotifier.value, isEmpty);
+
+        await unmountHome(tester);
+      },
+    );
+
+    testWidgets(
+      'R3-3: active background import blocks automatic resume from acknowledging journals or dismissing banner',
+      (tester) async {
+        messenger.setMockMethodCallHandler(_storageChannel, (call) async {
+          if (call.method == 'read') return null;
+          return true;
+        });
+
+        final hold = Completer<void>();
+        final acked = <String>[];
+        messenger.setMockMethodCallHandler(_mediaChannel, (call) async {
+          if (call.method == 'importUrisDetailed') {
+            await hold.future;
+            return const <String, Object?>{
+              'operationId': 'op_bg_active',
+              'status': 'cancelled',
+              'items': <Object?>[],
+            };
+          }
+          if (call.method == 'listPendingImports') {
+            return <String, Object?>{
+              'batches': <Object?>[
+                <String, Object?>{
+                  'operationId': 'op_r3_waiting',
+                  'status': 'success',
+                  'items': <Object?>[
+                    <String, Object?>{
+                      'index': 0,
+                      'record': _photoPayload(0, opId: 'op_r3_waiting'),
+                    },
+                  ],
+                },
+              ],
+              'unreadableCount': 0,
+              'inProgressCount': 0,
+            };
+          }
+          if (call.method == 'acknowledgeImport') {
+            acked.add(
+              (call.arguments as Map<Object?, Object?>)['operationId']
+                  as String,
+            );
+            return true;
+          }
+          if (call.method == 'getPendingImportFiles') {
+            return const <String>[];
+          }
+          return null;
+        });
+
+        final stores = await mountHomeWithPendingBanner(tester);
+        BackgroundImportCoordinator.instance.enqueueUriImport(
+          uris: const <String>['content://synthetic.test/r3/active'],
+          targetAlbumId: stores.library.albums.first.albumId,
+          onBatchImported: (_, _) {},
+        );
+        await tester.pump();
+        expect(BackgroundImportCoordinator.instance.hasActiveOrQueuedWork, isTrue);
+
+        await tester.tap(
+          find.byKey(const Key('home_pending_imports_resume_btn')),
+        );
+        await tester.pump(const Duration(milliseconds: 300));
+
+        expect(acked, isEmpty);
+        expect(stores.library.pendingImportFilesNotifier.value, isNotEmpty);
+
+        BackgroundImportCoordinator.instance.resetForTesting();
+        hold.complete();
+        await unmountHome(tester);
+      },
+    );
+
+    testWidgets(
+      'R3-4: startup scan surfaces retry banner for corrupted journal with zero .part files without fabricating paths, and survives mid-scan new import',
+      (tester) async {
+        messenger.setMockMethodCallHandler(_storageChannel, (call) async {
+          if (call.method == 'read') return null;
+          return true;
+        });
+
+        var unreadable = true;
+        var scanCalls = 0;
+        final acked = <String>[];
+        final midScanTrigger = Completer<void>();
+        messenger.setMockMethodCallHandler(_mediaChannel, (call) async {
+          if (call.method == 'listPendingImports') {
+            scanCalls++;
+            if (unreadable) {
+              return const <String, Object?>{
+                'batches': <Object?>[],
+                'unreadableCount': 1,
+                'inProgressCount': 0,
+              };
+            }
+            return <String, Object?>{
+              'batches': <Object?>[
+                <String, Object?>{
+                  'operationId': 'op_startup_ok',
+                  'status': 'success',
+                  'items': <Object?>[
+                    <String, Object?>{
+                      'index': 0,
+                      'record': _photoPayload(0, opId: 'op_startup_ok'),
+                    },
+                  ],
+                },
+              ],
+              'unreadableCount': 0,
+              'inProgressCount': 0,
+            };
+          }
+          if (call.method == 'getPendingImportFiles') {
+            return const <String>[];
+          }
+          if (call.method == 'acknowledgeImport') {
+            acked.add(
+              (call.arguments as Map<Object?, Object?>)['operationId']
+                  as String,
+            );
+            return true;
+          }
+          if (call.method == 'importUrisDetailed') {
+            await midScanTrigger.future;
+            return const <String, Object?>{
+              'operationId': 'op_mid_scan',
+              'status': 'cancelled',
+              'items': <Object?>[],
+            };
+          }
+          return null;
+        });
+
+        final stores = await mountHomeWithPendingBanner(
+          tester,
+          pendingFiles: const <String>[],
+        );
+        expect(find.byKey(const Key('home_pending_imports_banner')), findsNothing);
+
+        // Run real startup scan: only corrupted journal on disk, zero .part files.
+        await scanPendingImportsForStartup(libraryStore: stores.library);
+        await tester.pump(const Duration(milliseconds: 200));
+
+        expect(scanCalls, 1);
+        // Must NOT fabricate any file path or photo count.
+        expect(stores.library.pendingImportFilesNotifier.value, isEmpty);
+        final bannerState = stores.library.pendingImportBannerNotifier.value;
+        expect(bannerState.hasPendingWork, isTrue);
+        expect(bannerState.stagingFiles, isEmpty);
+        expect(bannerState.recoverablePhotoCount, 0);
+        expect(bannerState.unverifiedIssueCount, 1);
+        expect(
+          find.byKey(const Key('home_pending_imports_banner')),
+          findsOneWidget,
+        );
+        expect(
+          find.textContaining('未核实或暂不可读'),
+          findsOneWidget,
+        );
+
+        // Once journal becomes readable, tapping resume recovers and clears banner.
+        unreadable = false;
+        await tester.tap(
+          find.byKey(const Key('home_pending_imports_resume_btn')),
+        );
+        await tester.pump(const Duration(milliseconds: 300));
+        expect(acked, const <String>['op_startup_ok']);
+        expect(
+          stores.library.pendingImportBannerNotifier.value.hasPendingWork,
+          isFalse,
+        );
+
+        // Mid-scan concurrent import must NOT surface transient .part as orphan banner.
+        messenger.setMockMethodCallHandler(_mediaChannel, (call) async {
+          if (call.method == 'listPendingImports') {
+            BackgroundImportCoordinator.instance.enqueueUriImport(
+              uris: const <String>['content://synthetic.test/mid_scan/0'],
+              targetAlbumId: stores.library.albums.first.albumId,
+              onBatchImported: (_, _) {},
+            );
+            return const <String, Object?>{
+              'batches': <Object?>[],
+              'unreadableCount': 0,
+              'inProgressCount': 0,
+            };
+          }
+          if (call.method == 'getPendingImportFiles') {
+            return const <String>['/private/cache/op_mid_scan.0.part'];
+          }
+          if (call.method == 'importUrisDetailed') {
+            await midScanTrigger.future;
+            return const <String, Object?>{
+              'operationId': 'op_mid_scan',
+              'status': 'cancelled',
+              'items': <Object?>[],
+            };
+          }
+          return null;
+        });
+
+        await scanPendingImportsForStartup(libraryStore: stores.library);
+        await tester.pump(const Duration(milliseconds: 200));
+        expect(
+          stores.library.pendingImportBannerNotifier.value.hasPendingWork,
+          isFalse,
+        );
+
+        BackgroundImportCoordinator.instance.resetForTesting();
+        midScanTrigger.complete();
+        await unmountHome(tester);
+      },
+    );
+
+    testWidgets(
+      'R3-5: ownership mismatch blocks acknowledging conflicting batch while still acknowledging verified independent batch',
+      (tester) async {
+        messenger.setMockMethodCallHandler(_storageChannel, (call) async {
+          if (call.method == 'read') return null;
+          return true;
+        });
+
+        final acked = <String>[];
+        messenger.setMockMethodCallHandler(_mediaChannel, (call) async {
+          if (call.method == 'listPendingImports') {
+            return <String, Object?>{
+              'batches': <Object?>[
+                // Batch 1: path already attached under a DIFFERENT stable opId -> ownership conflict.
+                <String, Object?>{
+                  'operationId': 'op_conflict',
+                  'status': 'success',
+                  'items': <Object?>[
+                    <String, Object?>{
+                      'index': 0,
+                      'record': _photoPayload(0, opId: 'op_other_owner'),
+                    },
+                  ],
+                },
+                // Batch 2: clean, independent batch with matching ownership.
+                <String, Object?>{
+                  'operationId': 'op_verified_ok',
+                  'status': 'success',
+                  'items': <Object?>[
+                    <String, Object?>{
+                      'index': 0,
+                      'record': _photoPayload(0, opId: 'op_verified_ok'),
+                    },
+                  ],
+                },
+              ],
+              'unreadableCount': 0,
+              'inProgressCount': 0,
+            };
+          }
+          if (call.method == 'acknowledgeImport') {
+            acked.add(
+              (call.arguments as Map<Object?, Object?>)['operationId']
+                  as String,
+            );
+            return true;
+          }
+          if (call.method == 'getPendingImportFiles') {
+            return const <String>[];
+          }
+          return null;
+        });
+
+        final stores = await mountHomeWithPendingBanner(tester);
+        // Pre-commit the conflicting path under 'op_other_owner' stable ID.
+        await stores.library.addPhotosToAlbum(
+          stores.library.albums.first.albumId,
+          <ImportedPhotoRecord>[
+            ImportedPhotoRecord.fromMap(
+              _photoPayload(0, opId: 'op_other_owner'),
+              operationId: 'op_other_owner',
+              itemIndex: 0,
+            ),
+            ImportedPhotoRecord.fromMap(
+              _photoPayload(0, opId: 'op_verified_ok'),
+              operationId: 'op_verified_ok',
+              itemIndex: 0,
+            ),
+          ],
+        );
+        await stores.library.flushChanges();
+
+        await tester.tap(
+          find.byKey(const Key('home_pending_imports_resume_btn')),
+        );
+        await tester.pump(const Duration(milliseconds: 300));
+
+        // Only the verified independent batch is acknowledged; conflicting batch is retained.
+        expect(acked, const <String>['op_verified_ok']);
+        expect(acked, isNot(contains('op_conflict')));
+        expect(acked, isNot(contains('op_other_owner')));
+        expect(
+          stores.library.pendingImportBannerNotifier.value.hasPendingWork,
+          isTrue,
+        );
 
         await unmountHome(tester);
       },

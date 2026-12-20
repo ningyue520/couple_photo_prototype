@@ -102,10 +102,86 @@
 
 ### 4.2 Android JVM 临时目录故障注入用例（`android/app/src/test/kotlin/com/withyou/couple_photo_prototype/V125ImportRecoveryGuardJvmTest.kt`）
 
-1. **不可读/损坏 journal 保护**：临时目录中混放可读 `ready` journal、损坏/截断 JSON journal、以及无日志孤儿 `.part` 文件；验证 `collectProtectedOperationIds` 与 `purgeUnprotectedPendingTempFiles`：
+1. **不可读/损坏 journal 保护**：临时目录中混放可读 `ready` journal、损坏/截断 JSON journal、以及无日志孤儿 `.part` 文件；验证 `collectProtectedOperationIdsFromJournalDir` 与 `clearUnprotectedPendingImportFiles`：
    - 保护损坏 journal 的 `.part`、`.capture.part.jpg`、`importTmpDir/*.motion.mp4`；
    - 保护可读未确认 journal 与活跃 `running` 操作的暂存；
    - 保护活跃音频 `*.audio.part` 与已提交 `.photo` / `user_photos/*.motion.mp4` / 已提交音频；
    - 仅删除无日志、非活跃的孤儿临时文件与非活跃孤儿 `.audio.part`。
 2. **目录不可读故障注入**：模拟 `journalDir` 不可读（列表提供器返回 `null`）→ 清理逻辑立即失败返回 `false` 且 **0 文件被删除**。
 3. **混合日志扫描计数**：验证纯扫描聚合 helper 准确区分 `batches`、`unreadableCount`、`inProgressCount`，并确保每个不可读与未就绪 `id` 均进入 `liveIds`。
+
+---
+
+## 5. R3 补充安全契约（基于 4955aaa 复核修订）
+
+### 5.1 正常扫描零猜测性删除（`MediaImportController.pending` / `evaluateReadyImportJournal`）
+
+1. **禁止在 `pending()` 正常扫描中执行不可逆的猜测性清理**：
+   - 扫描阶段不再删除残留的 `media_imports/*.tmp`；若某个 `prefix` 仅有 `.tmp` 而无 `.json`，将其 `prefix` 纳入 `liveIds` 并按运行态计入 `inProgressCount` 或 `unreadableCount`，保留 `.tmp` 与同操作暂存文件。
+   - `working` 状态恢复扫描：`photosDir.listFiles() == null`、任一候选 `.photo` 的 `recordForFile` 失败/返回 `null`、相机 `capture` 恢复失败、或缺乏明确 `"record"` 证据时，一律视为不确定态，**严禁删除 journal 或临时文件**，将其纳入 `liveIds` 并计入 `unreadableCount`。
+   - 正常扫描末尾不再执行无排他保护的 `cleanupTempFilesInDir` / `cleanupOrphanAudioParts`；暂存回收仅发生在：(a) `acknowledge(id)` 明确删除已验证 `ready` 日志后仅清理该 `id` 独占暂存；(b) 受排他边界保护的 `clearPendingImportFiles()`。
+2. **区分“已存在失败项”与“新发现的不可读/不可见原件或伴生视频”**：
+   - `ready` 日志中原本就以 `errorCode`（`record == null`）落盘的失败项视为明确历史失败，正常透出；
+   - 日志记录了 `"record"` 但此刻主图文件不可见，或 `mediaType == "motion_photo"` 且伴生视频路径缺失/不可见时：
+     - **严禁把原件不可见改写为可整批确认的 `partial`（`missing_file`）**；
+     - **严禁把缺伴生视频的实况照片静默永久降级为 `still`**；
+     - **严禁在 `count == 0` 或不可见时删除日志与临时文件**；
+     - 最小安全处理：**保留整个问题 `operationId` 批次**（不返回为可认领批次、纳入 `liveIds`、计入 `unreadableCount++`），同时继续正常返回并处理其他已确认安全的独立 `operationId` 批次。原件/伴生视频恢复可见后，再次扫描即可无损恢复。
+
+### 5.2 冷启动扫描、暂存枚举失败与无伪造入口（`lib/main.dart`、`AlbumLibraryStore`、`MediaImportService`）
+
+1. **冷启动扫描改用详细接口**：`lib/main.dart`（抽离可测试辅助 `scanPendingImportsForStartup`）改用 `listPendingImportsDetailed()` 与 `getPendingImportFilesDetailed()`，并通过 `AlbumLibraryStore.pendingImportBannerNotifier`（`PendingImportBannerState`，与现有 `pendingImportFilesNotifier` 双向兼容）驱动首页横幅。
+2. **仅有损坏/不可读日志且无 `.part` 时保留真实重试入口**：当 `stagingFiles` 为空但 `unverifiedIssueCount > 0`、`scanFailed == true`、`recoverablePhotoCount > 0` 或 `inProgressCount > 0` 时，首页仍显示待恢复/重试横幅，**严禁伪造照片路径或数量**，如实展示未核实/暂不可读提示。
+3. **`getPendingImportFilesDetailed()` 读取错误绝不当空列表**：
+   - 原生 `getPendingImportFiles()` 在任意已存在目标目录 `listFiles() == null` 时抛 `IOException`；
+   - Dart 侧返回 `PendingStagingFilesResult(files: const [], readFailed: true)`；
+   - 无论自动恢复还是显式清理，只要 `readFailed == true` 就**严禁移除待恢复入口**。
+4. **并发新导入保护**：启动扫描与首页恢复前后检查 `BackgroundImportCoordinator.instance.hasActiveOrQueuedWork` 并监听扫描期间是否启动新导入；后台导入进行中或扫描中途出现新导入时，严禁移除入口、确认或触发清理。
+
+### 5.3 已入库确认门禁、操作 ID 一致性与 `acknowledge` 日志缺失语义
+
+1. **已入库路径必须核实真实落盘与无冲突归属**（`home_layout.dart`）：
+   - 进入确认前必须确认：`store.isLoaded && !store.loadFailed && !store.isStorageFrozen && !BackgroundImportCoordinator.instance.hasActiveOrQueuedWork`；
+   - 若 `store.hasUnpersistedChanges` 或 `store.lastPersistenceErrorNotifier.value != null`（图库脏或上次写失败），先尝试落盘核验；若落盘后仍存在未落盘更改、冻结、加载失败或持久错误，**严禁确认任何日志**。
+   - 若已入库路径在图库中绑定的稳定 ID 属于**不同的 `operationId`**（`import:<otherOpId>:*`），视为归属不明/冲突，不得确认。
+2. **严格批次及照片操作 ID 一致性**：
+   - 每个批次必须有非空 `batch.operationId`，且批次内每张照片的 `photo.operationId` 必须非空且与 `batch.operationId` 完全一致；
+   - **禁止收集未经验证的嵌套 `photo.operationId` 去删除其他日志**；归属不一致的批次整体保留为未核实状态，仅允许对通过一致性校验且全部落盘的独立批次逐个调用 `acknowledgeImport(batchOpId)`。
+3. **`acknowledge(id)` 对日志缺失/异常状态的精确行为**（`MediaImportController.kt`）：
+   - `id` 无效或处于活跃 `activeId`/`running`：返回 `false`，不删任何文件；
+   - `journalFile(id)` 存在且 `state == "ready"` 且 `delete()` 成功：返回 `true`，并在 `stagingBoundaryLock` 保护下仅清理该 `id` 独占的临时暂存文件（及该 `id` 的 `.tmp`）；
+   - `journalFile(id)` 存在但不可读或 `state != "ready"` 或 `delete()` 失败：返回 `false`，不删任何文件；
+   - `journalFile(id)` 不存在但 `$id.tmp` 存在：返回 `false`（状态不确定），不删任何文件；
+   - `journalFile(id)` 与 `$id.tmp` 均不存在（日志早已缺失，无归属证明）：保持旧端幂等兼容返回 `true`，但**严禁调用 `deleteTempFilesForOperation(id)` 删除任何临时文件**。
+
+### 5.4 原生清理排他边界与全局锁顺序证明（防 TOCTOU 竞态与死锁）
+
+1. **竞态根因**：`storageGate.withSharedAccess` 允许多个共享访问者并发执行，如果 `clearPendingImportFiles()` 仅依赖早期快照 `protectedIds`，新导入在快照后注册并创建 `<opNew>.0.part` 会被误删。
+2. **双重排他与代次复核方案**：
+   - 在 `stateLock`（微秒级纯内存锁，永不做 IO）内维护单调递增的 `stagingActivityEpoch`：每当新导入在 `importUris` / `launch` / `enqueueImportWorker` 注册 `callbacks`/`activeId`/`running` 或状态变更时立即自增；
+   - 引入轻量排他边界锁 `stagingBoundaryLock`：
+     - `clearPendingImportFiles()` 全程持有 `stagingBoundaryLock`，若当前存在任何 `activeId != null || running.isNotEmpty() || callbacks.isNotEmpty()` 立即保守停清返回 `false`；
+     - 在**删除每一个候选文件前**均实时复核 `stagingActivityEpoch` 未变更、无活跃导入且该 `prefixId` 无 `.json`/`.tmp` 日志；一旦检测到并发新导入活动立即中止停清返回 `false`；
+     - `enqueueImportWorker` 在工作线程开始创建任何 `.part` 暂存文件前经过 `stagingBoundaryLock` 屏障，确保清理与新建暂存共享实际排他边界。
+3. **全局锁顺序（严格偏序，零死锁）**：
+   `storageGate (1)` → `mediaDeletionLock (2)` → `stagingBoundaryLock (3)` → `journalLock (4)` → `stateLock (5)`。
+   主线程入口（`importUris` / `launch`）仅短暂获取最低层 `stateLock (5)`，永不反向获取高层 IO 锁，兼顾零死锁与零主线程 ANR。
+
+### 5.5 R3 新增验证覆盖与边界说明
+
+- **Android JVM 真实临时目录/故障注入**（`V125ImportRecoveryGuardJvmTest.kt`）：
+  1. 不可见原件保留日志与暂存、原件恢复可见后重新扫描可无损恢复；
+  2. 同批混合可用与暂不可见原件保留整批不降级、同时另一独立健康批次照常恢复；
+  3. 实况照片缺伴生视频保留整批不静默降级为 `still`，伴生恢复可见后完整恢复实况；
+  4. 已存在明确 `errorCode` 的 `partial` 日志仍可正常恢复（与新发现不可见原件严格区分）；
+  5. 仅残留 `journalDir/<opId>.tmp` 时扫描不删除 `.tmp` 与同操作 `.part` 并计入 `unreadableCount`；
+  6. `working` 扫描遇目录/候选不可读时不删日志与暂存；
+  7. `acknowledge` 日志已缺失时不删任何临时文件、存在 `.tmp` 时返回 `false`、仅在删除已验证 `ready` 日志后才清理独占暂存；
+  8. 并发竞态测试：快照后模拟新导入启动并新建 `.part`，验证共享排他边界/代次复核立即保守停清并保护新 `.part`（对比静态快照旧逻辑的误删行为）。
+- **Flutter 行为与 Widget 验证**（`v125_import_recovery_guard_test.dart`）：
+  1. 启动扫描（`scanPendingImportsForStartup`）：仅损坏日志无 `.part` 时暴露重试入口且不伪造路径/数量；扫描期间启动新导入不误清或误报；
+  2. `getPendingImportFilesDetailed()` 读取错误时绝不将读失败当空列表移除待恢复入口；
+  3. 脏图库（`hasUnpersistedChanges` 写盘失败）或持久化错误状态不得确认已入库日志；
+  4. 批次与嵌套 `photo.operationId` 不一致时绝不用未验证嵌套 ID 删除其他日志，独立合法批次仍可处理；
+  5. 后台导入进行中阻止恢复确认与显式清理，完成后可安全重试。
+

@@ -355,6 +355,18 @@ class MediaImportResult {
   final Map<int, String> failedItems;
 }
 
+/// Structured result returned by [MediaImportService.getPendingImportFilesDetailed]
+/// so callers never mistake a staging directory read failure for an empty directory.
+class PendingStagingFilesResult {
+  const PendingStagingFilesResult({
+    required this.files,
+    this.readFailed = false,
+  });
+
+  final List<String> files;
+  final bool readFailed;
+}
+
 /// Structured result returned by [MediaImportService.listPendingImportsDetailed].
 /// Distinguishes read failures, malformed entries, unreadable native journals,
 /// in-progress operations, and legacy list-only responses so recovery never
@@ -1198,26 +1210,47 @@ class MediaImportService {
     }
   }
 
-  /// 查询上次异常中断尚未确认认领的待恢复导入文件路径列表。
-  Future<List<String>> getPendingImportFiles() async {
+  /// Lists residual pending staging files with explicit read-failure reporting.
+  Future<PendingStagingFilesResult> getPendingImportFilesDetailed() async {
     try {
-      final raw = await _channel.invokeMethod<List<Object?>>(
-        'getPendingImportFiles',
-      );
-      if (raw == null) return const <String>[];
-      return List<String>.unmodifiable(
-        raw
-            .whereType<String>()
-            .map((path) => path.trim())
-            .where((path) => path.isNotEmpty),
+      final raw = await _channel.invokeMethod<Object?>('getPendingImportFiles');
+      if (raw is! List) {
+        return const PendingStagingFilesResult(
+          files: <String>[],
+          readFailed: true,
+        );
+      }
+      return PendingStagingFilesResult(
+        files: List<String>.unmodifiable(
+          raw
+              .whereType<String>()
+              .map((path) => path.trim())
+              .where((path) => path.isNotEmpty),
+        ),
+        readFailed: false,
       );
     } on MissingPluginException {
-      return const <String>[];
+      return const PendingStagingFilesResult(
+        files: <String>[],
+        readFailed: true,
+      );
     } on PlatformException {
-      return const <String>[];
+      return const PendingStagingFilesResult(
+        files: <String>[],
+        readFailed: true,
+      );
     } on TypeError {
-      return const <String>[];
+      return const PendingStagingFilesResult(
+        files: <String>[],
+        readFailed: true,
+      );
     }
+  }
+
+  /// 查询上次异常中断尚未确认认领的待恢复导入文件路径列表。
+  Future<List<String>> getPendingImportFiles() async {
+    final detailed = await getPendingImportFilesDetailed();
+    return detailed.files;
   }
 
   /// 清理已处理或用户忽略的待恢复导入文件记录。
