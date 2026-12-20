@@ -745,6 +745,23 @@ extension CoupleSpaceStorePart07 on CoupleSpaceStore {
       );
     }
 
+    if (transport is LanRealtimeTransport && transport.hasInboundGap) {
+      if (!hasPendingRemoteWork && !_hasPendingRemoteProjections) {
+        await transport.commitInboundReplays(() async =>
+            await _ensureRemoteProjectionsPersisted() &&
+            _isCurrentSyncSession(spaceId, transport, sessionGen) &&
+            await flushChanges() &&
+            _isCurrentSyncSession(spaceId, transport, sessionGen));
+        if (!_isCurrentSyncSession(spaceId, transport, sessionGen)) {
+          return interrupted();
+        }
+      }
+      if (transport.hasInboundGap) {
+        hasPendingRemoteWork = true;
+        pullErrorMessage ??= '接收队列曾满，仍有同步记录待核对';
+      }
+    }
+
     if (hasPendingRemoteWork) {
       _setSyncStatus(CoupleSyncStatus.pendingOfflineQueue);
       return CoupleSyncRunSummary(

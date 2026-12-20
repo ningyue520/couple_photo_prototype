@@ -1359,6 +1359,55 @@ class LanRealtimeTransport
 
   final List<SyncEnvelopeV1> _inboundBuffer = <SyncEnvelopeV1>[];
   int _inboundBufferBytes = 0;
+
+  // A rejected realtime item can also disappear from the bounded pull buffer.
+  // Track compact wire identities, never additional copies of the payload.
+  final _rejectedInbound = <String, bool>{};
+  bool _inboundTrackingExhausted = false;
+  int _rejectionRevision = 0;
+
+  bool get hasInboundGap =>
+      _inboundTrackingExhausted || _rejectedInbound.isNotEmpty;
+
+  String _wireKey(SyncEnvelopeV1 envelope) =>
+      SyncCryptoHelper.digestHex(jsonEncode(envelope.toJson()));
+
+  void recordInboundRejection(SyncEnvelopeV1 envelope) {
+    if (_disposed ||
+        envelope.spaceId != _config?.spaceId ||
+        _inboundTrackingExhausted) {
+      return;
+    }
+    final key = _wireKey(envelope);
+    _rejectionRevision++;
+    if (_rejectedInbound.length >= _maxInboundBufferEnvelopes &&
+        !_rejectedInbound.containsKey(key)) {
+      _inboundTrackingExhausted = true;
+      return;
+    }
+    _rejectedInbound[key] = false;
+  }
+
+  void recordInboundReplay(SyncEnvelopeV1 envelope) {
+    if (_rejectedInbound.isEmpty || _inboundTrackingExhausted) return;
+    final key = _wireKey(envelope);
+    if (_rejectedInbound.containsKey(key)) _rejectedInbound[key] = true;
+  }
+
+  /// Only clear replayed gaps after the same session has saved its projections.
+  Future<void> commitInboundReplays(Future<bool> Function() persist) async {
+    if (_inboundTrackingExhausted || !_rejectedInbound.containsValue(true)) {
+      return;
+    }
+    final revision = _rejectionRevision;
+    final replayed = _rejectedInbound.entries
+        .where((entry) => entry.value)
+        .map((entry) => entry.key)
+        .toList();
+    if (await persist() && revision == _rejectionRevision) {
+      replayed.forEach(_rejectedInbound.remove);
+    }
+  }
   final LinkedHashSet<String> _knownRemoteBlobHashes = LinkedHashSet<String>();
   final LinkedHashMap<String, Uint8List> _receivedBlobCache =
       LinkedHashMap<String, Uint8List>();
@@ -1723,6 +1772,9 @@ class LanRealtimeTransport
   }
 
   void _resetSpaceScopedState() {
+    _rejectionRevision++;
+    _rejectedInbound.clear();
+    _inboundTrackingExhausted = false;
     _lastServedOriginal = null;
     _resumeOffsets.clear();
     _retried.clear();

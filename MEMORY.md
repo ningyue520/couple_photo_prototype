@@ -1,5 +1,10 @@
 # Project memory
 
+- WithYou testing policy (2026-12-20, user instruction): exhaust applicable emulator checks before handing a physical QA APK and manual checklist to the user. The user alone tests physical devices. Keep unreported hardware results pending and never substitute emulator evidence for them.
+- Keep user-facing plans, reviews and handoff prompts together under D:/Codexapp/yunitongkuang/V12.5/ for this iteration. Use a version-specific project subfolder for later iterations, never the D:/Codexapp root.
+- V12.5 stage 0: FIFO eviction alone does not prove loss. Block the realtime queue and then evict the same rejected item to reproduce false completion. A replayed envelope without a successful snapshot write is insufficient. Do not infer automatic recovery from exact manual redelivery.
+- Before resuming imports, preserve pending journals on failed or partial listing. ImportTriageStore rejects a changed photo set under an existing ID. Never treat a shared thumbnail hash as ownership of a disposable copy.
+
 - Established December 2, 2026 for the Flutter/Dart Android prototype at `D:/Codexapp/couple_photo_prototype`. `pubspec.yaml` and `pubspec.lock` govern Flutter dependencies. Primary directories are `lib/`, `android/`, `assets/`, and `test/`.
 - V3 backend and frontend work share this project directory. The desktop handoff is current. The in-project `BACKEND_SPEC_V3.md` index references an obsolete scratch location.
 - The Android interaction state is private to the app and stores hearts and whispers in `memories_state.json`. Keep existing JSON compatible during upgrades.

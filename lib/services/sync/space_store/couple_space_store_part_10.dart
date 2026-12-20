@@ -63,6 +63,9 @@ extension CoupleSpaceStorePart10 on CoupleSpaceStore {
     }
     if (!fromOfflinePull &&
         _inboundQueueDepth >= CoupleSpaceStore._maxInboundQueueDepth) {
+      if (transport is LanRealtimeTransport) {
+        transport.recordInboundRejection(envelope);
+      }
       DiagnosticLogService.instance.record(
         module: 'couple_space',
         action: 'inbound_queue_overflow',
@@ -97,6 +100,16 @@ extension CoupleSpaceStorePart10 on CoupleSpaceStore {
           fromOfflinePull: fromOfflinePull,
           expectedSessionGen: capturedSessionGen,
         );
+        if (transport is LanRealtimeTransport &&
+            !stats.authFailed &&
+            stats.blocked == 0 &&
+            _isCurrentSyncSession(
+              capturedSpaceId,
+              transport,
+              capturedSessionGen,
+            )) {
+          transport.recordInboundReplay(envelope);
+        }
         completer.complete(stats);
       } catch (error) {
         DiagnosticLogService.instance.record(
