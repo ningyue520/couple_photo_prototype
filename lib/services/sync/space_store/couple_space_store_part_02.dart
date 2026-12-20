@@ -1047,6 +1047,12 @@ extension CoupleSpaceStorePart02 on CoupleSpaceStore {
       }
       final int revocationGenBeforeWrite = _revokedPersistenceGeneration;
       final int mutationEpochBeforeWrite = _persistMutationEpoch;
+      final transport = _transport;
+      final generation = _transportSessionGeneration;
+      final spaceId = _space.spaceId;
+      final processed = transport is LanRealtimeTransport
+          ? transport.processedBeforeSnapshot()
+          : const <SyncEnvelopeV1>[];
       try {
         final snapshot = exportPersistenceSnapshot();
         final payloadJson = await SyncWorkerIsolate.instance.encodeJson(
@@ -1063,6 +1069,11 @@ extension CoupleSpaceStorePart02 on CoupleSpaceStore {
         _nativeCryptoChannelAvailable = true;
         lastSaved = raw?['ok'] == true;
         if (lastSaved) {
+          if (processed.isNotEmpty &&
+              transport is LanRealtimeTransport &&
+              _isCurrentSyncSession(spaceId, transport, generation)) {
+            transport.acknowledgeProcessedEnvelopes(processed);
+          }
           if (mutationEpochBeforeWrite == _persistMutationEpoch) {
             _persistDirty = false;
           }

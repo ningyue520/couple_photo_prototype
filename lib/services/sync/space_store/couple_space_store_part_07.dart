@@ -610,6 +610,17 @@ extension CoupleSpaceStorePart07 on CoupleSpaceStore {
 
       if (!pullRes.partialFailure &&
           transport is LanRealtimeTransport) {
+        if (enableDiskPersistence && pullRes.envelopes.isNotEmpty) {
+          final saved = await flushChanges();
+          if (!_isCurrentSyncSession(spaceId, transport, sessionGen)) {
+            return interrupted();
+          }
+          if (!saved) {
+            hasPendingRemoteWork = true;
+            pullErrorMessage = '本地同步记录暂未保存，请重试';
+            break;
+          }
+        }
         transport.acknowledgeProcessedEnvelopes(pullRes.envelopes);
       }
 
@@ -757,6 +768,7 @@ extension CoupleSpaceStorePart07 on CoupleSpaceStore {
         }
       }
       if (transport.hasInboundGap) {
+        _requestMissingHistory(transport);
         hasPendingRemoteWork = true;
         pullErrorMessage ??= '接收队列曾满，仍有同步记录待核对';
       }

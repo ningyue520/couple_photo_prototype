@@ -1,6 +1,28 @@
 part of '../couple_space_store.dart';
 
 extension CoupleSpaceStorePart10 on CoupleSpaceStore {
+  void _requestMissingHistory(LanRealtimeTransport transport) {
+    if (!transport.hasInboundGap ||
+        !transport.hasConnectedPeer ||
+        _nativeRevocationMarkerInFlight != null ||
+        isCurrentDeviceRevoked ||
+        _storageFrozen ||
+        _loadFailed ||
+        _unverifiedRemoteUnbindSignal != null ||
+        _orphanNativeLockDetected) {
+      return;
+    }
+    final allowed = <String>{
+      for (final member in _space.members)
+        for (final device in member.devices)
+          if (device.deviceId != _myDeviceId &&
+              !_blockedReplayDeviceIds.contains(device.deviceId) &&
+              !_mergeEngine.isDeviceRevoked(device.deviceId))
+            device.deviceId,
+    };
+    unawaited(transport.requestGapHistory(allowed));
+  }
+
   Future<bool> _retryPendingRemoteProjections(
     String spaceId,
     CoupleSyncTransport transport,
@@ -139,6 +161,15 @@ extension CoupleSpaceStorePart10 on CoupleSpaceStore {
         .whenComplete(() {
           if (identical(_inboundEnvelopeTail, nextTail)) {
             _inboundEnvelopeTail = null;
+            if (!fromOfflinePull &&
+                transport is LanRealtimeTransport &&
+                _isCurrentSyncSession(
+                  capturedSpaceId,
+                  transport,
+                  capturedSessionGen,
+                )) {
+              _requestMissingHistory(transport);
+            }
           }
         });
     _inboundEnvelopeTail = nextTail;

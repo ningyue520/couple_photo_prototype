@@ -444,6 +444,8 @@ extension CoupleSpaceStorePart09 on CoupleSpaceStore {
     );
     if (event.supportsFilteredCheckpoint) {
       final chunks = CoupleSpaceStore._splitFilteredSnapshotChunks(filtered);
+      // Validate the complete batch before publishing a prefix that cannot finish.
+      final prepared = <SyncOp>[];
       final now = _nowMsProvider();
       for (var i = 0; i < chunks.length; i++) {
         if (!_isCurrentSyncSession(spaceId, transport, sessionGen)) return;
@@ -467,6 +469,10 @@ extension CoupleSpaceStorePart09 on CoupleSpaceStore {
           if (canSend()) _setAttention('局域网历史补传未完成：部分历史记录超出同步限制');
           return;
         }
+        prepared.add(chunkOp);
+      }
+      for (final chunkOp in prepared) {
+        if (!canSend()) return;
         if (!await _sendLanHistoryBatch(transport, cleanPeerId, [
           chunkOp,
         ], canSend)) {

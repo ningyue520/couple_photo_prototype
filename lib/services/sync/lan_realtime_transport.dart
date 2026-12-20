@@ -1362,7 +1362,12 @@ class LanRealtimeTransport
 
   // A rejected realtime item can also disappear from the bounded pull buffer.
   // Track compact wire identities, never additional copies of the payload.
-  final _rejectedInbound = <String, bool>{};
+  // A null peer marks an exact replay waiting for its snapshot write.
+  final _rejectedInbound = <String, String?>{};
+  final _lastGapRequest = <String, int>{};
+  static const _gapRetryDelay = Duration(seconds: 5);
+  final _gapRequestsInFlight = <String>{};
+  final _processedInbound = Expando<bool>();
   bool _inboundTrackingExhausted = false;
   int _rejectionRevision = 0;
 
@@ -1385,27 +1390,60 @@ class LanRealtimeTransport
       _inboundTrackingExhausted = true;
       return;
     }
-    _rejectedInbound[key] = false;
+    _rejectedInbound[key] = envelope.senderDeviceId;
   }
 
   void recordInboundReplay(SyncEnvelopeV1 envelope) {
+    _processedInbound[envelope] = true;
     if (_rejectedInbound.isEmpty || _inboundTrackingExhausted) return;
     final key = _wireKey(envelope);
-    if (_rejectedInbound.containsKey(key)) _rejectedInbound[key] = true;
+    if (_rejectedInbound.containsKey(key)) _rejectedInbound[key] = null;
+  }
+
+  /// Snapshot only the processed instances still retained by the pull buffer.
+  List<SyncEnvelopeV1> processedBeforeSnapshot() => _inboundBuffer
+      .where((item) => _processedInbound[item] == true)
+      .toList(growable: false);
+
+  /// Request filtered history without disclosing local operation identifiers.
+  /// Sending a hello never acknowledges a missing envelope.
+  Future<void> requestGapHistory(Set<String> authorizedPeers) async {
+    if (_disposed || !hasConnectedPeer || !hasInboundGap) return;
+    final candidates = _inboundTrackingExhausted
+        ? authorizedPeers
+        : _rejectedInbound.values.whereType<String>().toSet()
+            .intersection(authorizedPeers);
+    _lastGapRequest.removeWhere((peer, _) => !authorizedPeers.contains(peer));
+    await Future.wait(candidates.map((peer) async {
+      if (!_connectedPeerIds.contains(peer)) return;
+      final now = _nowMsProvider();
+      final last = _lastGapRequest[peer];
+      if (last != null && now >= last && now - last < _gapRetryDelay.inMilliseconds) {
+        return;
+      }
+      if (!_gapRequestsInFlight.add(peer)) return;
+      _lastGapRequest[peer] = now;
+      try {
+        await sendSyncHello(knownOpIds: const {}, targetPeerId: peer);
+      } finally {
+        _gapRequestsInFlight.remove(peer);
+      }
+    }));
   }
 
   /// Only clear replayed gaps after the same session has saved its projections.
   Future<void> commitInboundReplays(Future<bool> Function() persist) async {
-    if (_inboundTrackingExhausted || !_rejectedInbound.containsValue(true)) {
+    if (_inboundTrackingExhausted || !_rejectedInbound.containsValue(null)) {
       return;
     }
     final revision = _rejectionRevision;
     final replayed = _rejectedInbound.entries
-        .where((entry) => entry.value)
+        .where((entry) => entry.value == null)
         .map((entry) => entry.key)
         .toList();
     if (await persist() && revision == _rejectionRevision) {
       replayed.forEach(_rejectedInbound.remove);
+      if (_rejectedInbound.isEmpty) _lastGapRequest.clear();
     }
   }
   final LinkedHashSet<String> _knownRemoteBlobHashes = LinkedHashSet<String>();
@@ -1772,6 +1810,7 @@ class LanRealtimeTransport
   }
 
   void _resetSpaceScopedState() {
+    _lastGapRequest.clear();
     _rejectionRevision++;
     _rejectedInbound.clear();
     _inboundTrackingExhausted = false;

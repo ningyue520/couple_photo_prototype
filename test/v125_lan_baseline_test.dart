@@ -1,4 +1,5 @@
 import 'dart:async';
+import 'dart:convert';
 
 import 'package:couple_photo_prototype/services/sync/couple_space_store.dart';
 import 'package:couple_photo_prototype/services/sync/couple_sync_protocol.dart';
@@ -15,9 +16,11 @@ void main() {
   final messenger =
       TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger;
 
-  for (final before in [1, 512]) {
+  for (final before in [null, 0, 1, 512]) {
     test(
-      '5232 S4: blocked receive, $before ahead of the unique operation',
+      before == null
+          ? 'S4: reject an oversized late checkpoint before sending a prefix'
+          : 'S4: blocked receive, $before ahead of the unique operation',
       () async {
         final entered = Completer<void>();
         final release = Completer<void>();
@@ -34,7 +37,17 @@ void main() {
           }
           throw MissingPluginException();
         });
+        final requests = <String>[];
+        var sentFrames = 0;
         messenger.setMockMethodCallHandler(lanChannel, (call) async {
+          if (call.method == 'sendLanFrame' &&
+              call.arguments['frameKind'] == 'envelopes') {
+            sentFrames++;
+          }
+          if (call.method == 'sendLanFrame' &&
+              call.arguments['frameKind'] == 'sync_hello') {
+            requests.add(call.arguments['peerId'] as String);
+          }
           if (call.method == 'startLanDiscoveryAndServer') {
             return {'ok': true, 'host': '192.168.1.30', 'port': 48720};
           }
@@ -70,8 +83,10 @@ void main() {
           partnerPublicKeyB64: b.myPublicKeyB64,
         );
         final hub = MockSyncRelayHub();
+        var now = DateTime.now().millisecondsSinceEpoch;
         final lan = LanRealtimeTransport(
           channel: lanChannel,
+          nowMsProvider: () => now,
           listenNativeEventChannel: false,
           autoConnectDiscoveredPeers: false,
         );
@@ -118,6 +133,87 @@ void main() {
           'type': 'lan_envelope',
           'envelope': envelope.toJson(),
         });
+        if (before == 0) {
+          release.complete();
+          inject(target);
+          await pumpEventQueue();
+          expect(a.mergeEngine.photos.keys, contains('target'));
+          expect(await a.flushChanges(), isFalse);
+          expect((await lan.pullEnvelopes()).envelopes, hasLength(1));
+          saveAllowed = true;
+          expect(await a.flushChanges(), isTrue);
+          expect((await lan.pullEnvelopes()).envelopes, isEmpty);
+          return;
+        }
+        lan.handleNativeEvent({
+          'type': 'lan_peer_connected',
+          'peerId': b.myDeviceId,
+        });
+        await pumpEventQueue();
+        expect(requests, contains(b.myDeviceId));
+        requests.clear();
+        if (before == null) {
+          a.mergeEngine.applyOp(
+            SyncOp(
+              opId: 'shared-album',
+              entityId: 'shared',
+              spaceId: a.space.spaceId,
+              authorMemberId: a.myMemberId,
+              deviceId: a.myDeviceId,
+              type: SyncOpType.albumMetaUpdate,
+              hlc: HlcTimestamp(
+                physicalMs: DateTime.now().millisecondsSinceEpoch,
+                logicalCounter: 0,
+                deviceId: a.myDeviceId,
+              ),
+              payload: {'title': 'Shared', 'layer': 'shared'},
+            ),
+          );
+          release.complete();
+          inject(target);
+          inject(filler);
+          await pumpEventQueue();
+          expect(a.mergeEngine.photos.keys, contains('target'));
+          final snapshot = a.mergeEngine.exportSnapshot();
+          void requestCheckpoint() => lan.handleNativeEvent({
+            'type': 'lan_frame',
+            'peerId': b.myDeviceId,
+            'payloadBytes': Uint8List.fromList(
+              utf8.encode(
+                jsonEncode({
+                  'frameKind': 'sync_hello',
+                  'spaceId': a.space.spaceId,
+                  'senderDeviceId': b.myDeviceId,
+                  'supportsFilteredCheckpoint': true,
+                  'knownOpIds': <String>[],
+                }),
+              ),
+            ),
+          });
+          // Split 402 aliases over two entities so each family still fits.
+          a.mergeEngine.importSnapshot({
+            ...snapshot,
+            'photoIdAliases': {
+              for (var i = 0; i < 402; i++)
+                'alias-$i': i.isEven ? 'target' : 'filler',
+            },
+          });
+          requestCheckpoint();
+          await pumpEventQueue(times: 50);
+          expect(sentFrames, greaterThanOrEqualTo(2));
+          sentFrames = 0;
+          a.mergeEngine.importSnapshot({
+            ...snapshot,
+            'photoIdAliases': {
+              for (var i = 0; i < 401; i++) 'alias-$i': 'target',
+            },
+          });
+          requestCheckpoint();
+          await pumpEventQueue(times: 50);
+          expect(a.attentionReason, contains('超出同步限制'));
+          expect(sentFrames, 0);
+          return;
+        }
         inject(filler);
         await entered.future.timeout(const Duration(seconds: 3));
         for (var i = 1; i < before; i++) {
@@ -140,10 +236,12 @@ void main() {
         );
         release.complete();
         await pumpEventQueue();
+        expect(requests, before == 512 ? [b.myDeviceId] : isEmpty);
         final result = await a.syncNow();
         expect(a.mergeEngine.photos.keys, contains('filler'));
         final applied = a.mergeEngine.photos.containsKey('target');
         final second = await a.syncNow();
+        expect(requests, before == 512 ? [b.myDeviceId] : isEmpty);
         if (before == 1) {
           expect(applied, isTrue);
           expect(result.completedWithoutErrors, isTrue);
@@ -152,6 +250,9 @@ void main() {
           expect(applied, isFalse);
           expect(result.hasPendingRemoteWork, isTrue);
           expect(second.hasPendingRemoteWork, isTrue);
+          now += 5001;
+          expect((await a.syncNow()).hasPendingRemoteWork, isTrue);
+          expect(requests, [b.myDeviceId, b.myDeviceId]);
           inject(target);
           await pumpEventQueue();
           final notSaved = await a.syncNow();
