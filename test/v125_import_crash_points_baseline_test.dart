@@ -161,12 +161,12 @@ void main() {
     );
 
     testWidgets(
-      'BASELINE OBSERVATION (5232) C-01b: home_layout resume acknowledges already-committed journal early without backfilling triage',
+      'BASELINE OBSERVATION (5232) C-01b: home_layout resume acknowledges already-committed journal without global cleanup (triage backfill deferred to V12.5)',
       (tester) async {
-        // BASELINE OBSERVATION (5232): When a photo is already in library_state.json
-        // (e.g., crash or disk_full between library flush and triage write),
-        // HomeShellPage._handleResumePendingImports filters it out via activePaths,
-        // acknowledges the native journal, and never backfills ImportTriageStore.
+        // After the Stage 0 recovery guard fix, automatic resume no longer
+        // invokes global clearPendingImportFiles(), and only clears the home
+        // banner after verified native ack + empty getPendingImportFiles().
+        // Triage backfill remains out of scope for Stage 0 and deferred to V12.5.
         tester.view.physicalSize = const Size(1080, 2340);
         tester.view.devicePixelRatio = 3.0;
         addTearDown(() {
@@ -202,23 +202,30 @@ void main() {
         var clearedPendingFiles = 0;
         messenger.setMockMethodCallHandler(_mediaChannel, (call) async {
           if (call.method == 'listPendingImports') {
-            return <Object?>[
-              <String, Object?>{
-                'operationId': 'op_c01b',
-                'status': 'success',
-                'items': <Object?>[
-                  <String, Object?>{
-                    'index': 0,
-                    'record': _syntheticPhotoPayload(0, opId: 'op_c01b'),
-                  },
-                ],
-              },
-            ];
+            return <String, Object?>{
+              'batches': <Object?>[
+                <String, Object?>{
+                  'operationId': 'op_c01b',
+                  'status': 'success',
+                  'items': <Object?>[
+                    <String, Object?>{
+                      'index': 0,
+                      'record': _syntheticPhotoPayload(0, opId: 'op_c01b'),
+                    },
+                  ],
+                },
+              ],
+              'unreadableCount': 0,
+              'inProgressCount': 0,
+            };
           }
           if (call.method == 'acknowledgeImport') {
             final args = call.arguments as Map<Object?, Object?>;
             acknowledged.add(args['operationId'] as String);
             return true;
+          }
+          if (call.method == 'getPendingImportFiles') {
+            return const <String>[];
           }
           if (call.method == 'clearPendingImportFiles') {
             clearedPendingFiles++;
@@ -262,10 +269,9 @@ void main() {
         await tester.tap(resumeBtn);
         await tester.pump(const Duration(milliseconds: 300));
 
-        // Baseline defect: native journal is acknowledged and cleared while
-        // import_triage_state.json remains completely absent.
+        // Automatic resume acknowledges the opId without invoking global cleanup.
         expect(acknowledged, const <String>['op_c01b']);
-        expect(clearedPendingFiles, 1);
+        expect(clearedPendingFiles, 0);
         expect(files.containsKey('import_triage_state.json'), isFalse);
         expect(library.pendingImportFilesNotifier.value, isEmpty);
 
@@ -275,12 +281,11 @@ void main() {
     );
 
     testWidgets(
-      'BASELINE OBSERVATION (5232) C-01c: home_layout resume commits unclaimed photos via saveImportedPhotos without writing triage',
+      'BASELINE OBSERVATION (5232) C-01c: home_layout resume commits unclaimed photos and acknowledges without global cleanup (triage deferred to V12.5)',
       (tester) async {
-        // BASELINE OBSERVATION (5232): Resuming unclaimed photos through
-        // HomeShellPage._handleResumePendingImports commits them to the single
-        // existing album and acknowledges the journal inside saveImportedPhotos,
-        // bypassing ImportTriageStore completely.
+        // After the Stage 0 recovery guard fix, automatic resume commits
+        // unclaimed photos, checks explicit ack results, and avoids invoking
+        // global clearPendingImportFiles(). Triage integration remains V12.5 scope.
         tester.view.physicalSize = const Size(1080, 2340);
         tester.view.devicePixelRatio = 3.0;
         addTearDown(() {
@@ -316,23 +321,30 @@ void main() {
         var clearedPendingFiles = 0;
         messenger.setMockMethodCallHandler(_mediaChannel, (call) async {
           if (call.method == 'listPendingImports') {
-            return <Object?>[
-              <String, Object?>{
-                'operationId': 'op_c01c',
-                'status': 'success',
-                'items': <Object?>[
-                  <String, Object?>{
-                    'index': 0,
-                    'record': _syntheticPhotoPayload(0, opId: 'op_c01c'),
-                  },
-                ],
-              },
-            ];
+            return <String, Object?>{
+              'batches': <Object?>[
+                <String, Object?>{
+                  'operationId': 'op_c01c',
+                  'status': 'success',
+                  'items': <Object?>[
+                    <String, Object?>{
+                      'index': 0,
+                      'record': _syntheticPhotoPayload(0, opId: 'op_c01c'),
+                    },
+                  ],
+                },
+              ],
+              'unreadableCount': 0,
+              'inProgressCount': 0,
+            };
           }
           if (call.method == 'acknowledgeImport') {
             final args = call.arguments as Map<Object?, Object?>;
             acknowledged.add(args['operationId'] as String);
             return true;
+          }
+          if (call.method == 'getPendingImportFiles') {
+            return const <String>[];
           }
           if (call.method == 'clearPendingImportFiles') {
             clearedPendingFiles++;
@@ -376,8 +388,9 @@ void main() {
           isTrue,
         );
         expect(acknowledged, const <String>['op_c01c']);
-        expect(clearedPendingFiles, 1);
+        expect(clearedPendingFiles, 0);
         expect(files.containsKey('import_triage_state.json'), isFalse);
+        expect(library.pendingImportFilesNotifier.value, isEmpty);
 
         await tester.pumpWidget(const SizedBox.shrink());
         await tester.pump(const Duration(seconds: 3));
@@ -519,13 +532,12 @@ void main() {
     );
 
     testWidgets(
-      'BASELINE OBSERVATION (5232) C-03a: unreadable journal PlatformException in home_layout resume swallows error and clears pending temp files',
+      'RECOVERY GUARD C-03a: unreadable journal PlatformException preserves temp files and banner, then succeeds on retry',
       (tester) async {
-        // BASELINE OBSERVATION (5232) - HIGH SEVERITY / P0 CANDIDATE:
-        // When listPendingImports throws PlatformException (e.g. unreadable
-        // journal or storage_frozen), _handleResumePendingImports catches it,
-        // leaves pendingBatches empty, and falls into the unclaimedRecords.isEmpty
-        // branch calling clearPendingImportFiles() and clearing the home banner.
+        // Verifies the Stage 0 recovery guard fix for C-03a:
+        // When listPendingImports fails with PlatformException, home_layout must
+        // NOT invoke clearPendingImportFiles() or dismiss the banner, and a
+        // subsequent retry once readable must recover and acknowledge cleanly.
         tester.view.physicalSize = const Size(1080, 2340);
         tester.view.devicePixelRatio = 3.0;
         addTearDown(() {
@@ -538,13 +550,44 @@ void main() {
           return true;
         });
 
+        var journalReadable = false;
         var clearPendingCalls = 0;
+        final acknowledged = <String>[];
         messenger.setMockMethodCallHandler(_mediaChannel, (call) async {
           if (call.method == 'listPendingImports') {
-            throw PlatformException(
-              code: 'io_error',
-              message: 'Synthetic unreadable journal failure',
-            );
+            if (!journalReadable) {
+              throw PlatformException(
+                code: 'io_error',
+                message: 'Synthetic unreadable journal failure',
+              );
+            }
+            return <String, Object?>{
+              'batches': <Object?>[
+                <String, Object?>{
+                  'operationId': 'op_unreadable_recovered',
+                  'status': 'success',
+                  'items': <Object?>[
+                    <String, Object?>{
+                      'index': 0,
+                      'record': _syntheticPhotoPayload(
+                        0,
+                        opId: 'op_unreadable_recovered',
+                      ),
+                    },
+                  ],
+                },
+              ],
+              'unreadableCount': 0,
+              'inProgressCount': 0,
+            };
+          }
+          if (call.method == 'acknowledgeImport') {
+            final args = call.arguments as Map<Object?, Object?>;
+            acknowledged.add(args['operationId'] as String);
+            return true;
+          }
+          if (call.method == 'getPendingImportFiles') {
+            return const <String>[];
           }
           if (call.method == 'clearPendingImportFiles') {
             clearPendingCalls++;
@@ -557,6 +600,8 @@ void main() {
         final interactions = MemoryInteractionStore();
         await library.load();
         await interactions.load();
+        library.createAlbum(title: 'Synthetic Recovery Target');
+        await library.flushChanges();
         library.setPendingImportFiles(const <String>[
           '/private/camera_cache/op_unreadable.capture.part.jpg',
         ]);
@@ -584,9 +629,35 @@ void main() {
         );
         await tester.pump(const Duration(milliseconds: 300));
 
-        // Baseline defect: even though listPendingImports failed with an error,
-        // clearPendingImportFiles was invoked and the pending banner was cleared.
-        expect(clearPendingCalls, 1);
+        // Unreadable journal must never trigger global cleanup or hide the banner.
+        expect(clearPendingCalls, 0);
+        expect(acknowledged, isEmpty);
+        expect(
+          library.pendingImportFilesNotifier.value,
+          const <String>[
+            '/private/camera_cache/op_unreadable.capture.part.jpg',
+          ],
+        );
+        expect(
+          find.byKey(const Key('home_pending_imports_banner')),
+          findsOneWidget,
+        );
+
+        // Once the journal becomes readable again, retrying succeeds safely.
+        journalReadable = true;
+        await tester.tap(
+          find.byKey(const Key('home_pending_imports_resume_btn')),
+        );
+        await tester.pump(const Duration(milliseconds: 300));
+
+        expect(clearPendingCalls, 0);
+        expect(
+          library.containsPhotoPath(
+            '/private/user_photos/op_unreadable_recovered.0.photo',
+          ),
+          isTrue,
+        );
+        expect(acknowledged, const <String>['op_unreadable_recovered']);
         expect(library.pendingImportFilesNotifier.value, isEmpty);
 
         await tester.pumpWidget(const SizedBox.shrink());
@@ -595,30 +666,34 @@ void main() {
     );
 
     test(
-      'BASELINE OBSERVATION (5232) C-03b: one malformed journal entry aborts listing all healthy pending imports',
+      'RECOVERY GUARD C-03b: detailed scan isolates malformed entries while legacy listPendingImports still reports FormatException',
       () async {
-        // BASELINE OBSERVATION (5232): listPendingImports applies raw.map(_decodeResult)
-        // eagerly, so one malformed item throws FormatException and hides every
-        // other healthy journal in the list.
+        // Legacy listPendingImports() keeps throwing FormatException so existing
+        // callers never mistake malformed entries for clean state, while
+        // listPendingImportsDetailed() isolates healthy batches and counts malformed ones.
         messenger.setMockMethodCallHandler(_mediaChannel, (call) async {
           if (call.method == 'listPendingImports') {
-            return <Object?>[
-              <String, Object?>{
-                'operationId': 'op_healthy',
-                'status': 'success',
-                'items': <Object?>[
-                  <String, Object?>{
-                    'index': 0,
-                    'record': _syntheticPhotoPayload(0, opId: 'op_healthy'),
-                  },
-                ],
-              },
-              <String, Object?>{
-                'operationId': 'op_corrupted',
-                'status': 'invalid_status_token',
-                'items': <Object?>[],
-              },
-            ];
+            return <String, Object?>{
+              'batches': <Object?>[
+                <String, Object?>{
+                  'operationId': 'op_healthy',
+                  'status': 'success',
+                  'items': <Object?>[
+                    <String, Object?>{
+                      'index': 0,
+                      'record': _syntheticPhotoPayload(0, opId: 'op_healthy'),
+                    },
+                  ],
+                },
+                <String, Object?>{
+                  'operationId': 'op_corrupted',
+                  'status': 'invalid_status_token',
+                  'items': <Object?>[],
+                },
+              ],
+              'unreadableCount': 0,
+              'inProgressCount': 0,
+            };
           }
           return null;
         });
@@ -627,6 +702,16 @@ void main() {
           MediaImportService.instance.listPendingImports(),
           throwsFormatException,
         );
+
+        final detailed = await MediaImportService.instance
+            .listPendingImportsDetailed();
+        expect(detailed.readFailed, isFalse);
+        expect(detailed.legacyResponse, isFalse);
+        expect(detailed.batches.length, 1);
+        expect(detailed.batches.single.operationId, 'op_healthy');
+        expect(detailed.malformedCount, 1);
+        expect(detailed.hasUnresolvedIssues, isTrue);
+        expect(detailed.isVerifiedClean, isFalse);
       },
     );
 

@@ -355,6 +355,43 @@ class MediaImportResult {
   final Map<int, String> failedItems;
 }
 
+/// Structured result returned by [MediaImportService.listPendingImportsDetailed].
+/// Distinguishes read failures, malformed entries, unreadable native journals,
+/// in-progress operations, and legacy list-only responses so recovery never
+/// treats an unverified empty list as safe to clear.
+class PendingImportScanResult {
+  const PendingImportScanResult({
+    required this.batches,
+    this.malformedCount = 0,
+    this.unreadableCount = 0,
+    this.inProgressCount = 0,
+    this.readFailed = false,
+    this.legacyResponse = false,
+  });
+
+  final List<MediaImportResult> batches;
+  final int malformedCount;
+  final int unreadableCount;
+  final int inProgressCount;
+  final bool readFailed;
+  final bool legacyResponse;
+
+  bool get hasUnresolvedIssues =>
+      readFailed || malformedCount > 0 || unreadableCount > 0;
+
+  bool get hasDeferredWork => inProgressCount > 0;
+
+  /// True only when a structured native response verified zero batches,
+  /// zero unreadable/malformed entries, and zero in-progress operations.
+  bool get isVerifiedClean =>
+      !readFailed &&
+      !legacyResponse &&
+      malformedCount == 0 &&
+      unreadableCount == 0 &&
+      inProgressCount == 0 &&
+      batches.isEmpty;
+}
+
 /// 媒体导入服务：通过原生通道调用系统照片选择器、系统相机、缩略图缓存、空间体检与安全删除。
 class MediaImportService {
   MediaImportService._();
@@ -470,16 +507,107 @@ class MediaImportService {
     }
   }
 
+  static ({
+    List<Object?> rawBatches,
+    int unreadableCount,
+    int inProgressCount,
+    bool legacyResponse,
+  })
+  _parsePendingEnvelope(Object? raw) {
+    if (raw is List) {
+      return (
+        rawBatches: raw,
+        unreadableCount: 0,
+        inProgressCount: 0,
+        legacyResponse: true,
+      );
+    }
+    if (raw is Map) {
+      final rawBatches = raw['batches'];
+      final unreadable = raw['unreadableCount'];
+      final inProgress = raw['inProgressCount'];
+      if (rawBatches is! List ||
+          unreadable is! int ||
+          unreadable < 0 ||
+          inProgress is! int ||
+          inProgress < 0) {
+        throw const FormatException('Invalid pending imports');
+      }
+      return (
+        rawBatches: rawBatches,
+        unreadableCount: unreadable,
+        inProgressCount: inProgress,
+        legacyResponse: false,
+      );
+    }
+    throw const FormatException('Invalid pending imports');
+  }
+
   Future<List<MediaImportResult>> listPendingImports() async {
     try {
       final raw = await _channel.invokeMethod<Object?>('listPendingImports');
-      if (raw is! List) throw const FormatException('Invalid pending imports');
-      return List<MediaImportResult>.unmodifiable(raw.map(_decodeResult));
+      final envelope = _parsePendingEnvelope(raw);
+      return List<MediaImportResult>.unmodifiable(
+        envelope.rawBatches.map(_decodeResult),
+      );
     } on PlatformException {
       throw PlatformException(code: 'media_import_unavailable');
     } on MissingPluginException {
       throw PlatformException(code: 'media_import_unavailable');
     }
+  }
+
+  /// Scans pending native import journals while isolating malformed entries and
+  /// preserving unreadable/in-progress counts from the native layer.
+  Future<PendingImportScanResult> listPendingImportsDetailed() async {
+    Object? raw;
+    try {
+      raw = await _channel.invokeMethod<Object?>('listPendingImports');
+    } on PlatformException {
+      return const PendingImportScanResult(
+        batches: <MediaImportResult>[],
+        readFailed: true,
+      );
+    } on MissingPluginException {
+      return const PendingImportScanResult(
+        batches: <MediaImportResult>[],
+        readFailed: true,
+      );
+    }
+
+    final ({
+      List<Object?> rawBatches,
+      int unreadableCount,
+      int inProgressCount,
+      bool legacyResponse,
+    })
+    envelope;
+    try {
+      envelope = _parsePendingEnvelope(raw);
+    } on FormatException {
+      return const PendingImportScanResult(
+        batches: <MediaImportResult>[],
+        readFailed: true,
+      );
+    }
+
+    final decoded = <MediaImportResult>[];
+    var malformedCount = 0;
+    for (final item in envelope.rawBatches) {
+      try {
+        decoded.add(_decodeResult(item));
+      } on FormatException {
+        malformedCount++;
+      }
+    }
+    return PendingImportScanResult(
+      batches: List<MediaImportResult>.unmodifiable(decoded),
+      malformedCount: malformedCount,
+      unreadableCount: envelope.unreadableCount,
+      inProgressCount: envelope.inProgressCount,
+      readFailed: false,
+      legacyResponse: envelope.legacyResponse,
+    );
   }
 
   Future<bool> acknowledgeImport(String operationId) async {

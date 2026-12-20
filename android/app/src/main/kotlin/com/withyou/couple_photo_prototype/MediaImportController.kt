@@ -1572,7 +1572,7 @@ class MediaImportController(
 
     fun pending(result: MethodChannel.Result) {
         submit(result) {
-            // 严禁在 stateLock / journalLock 内执行任何重 IO（SHA-256、动图提取、缩略图解码），彻底消灭 ANR
+            // Keep heavy I/O (SHA-256, motion extraction, thumbnail decode) outside stateLock and journalLock.
             val nowMs = System.currentTimeMillis()
             val currentActiveId = activeId
             val liveIds = synchronized(stateLock) {
@@ -1583,16 +1583,24 @@ class MediaImportController(
             }
             val journalFilesSnapshot = storageGate.withSharedAccess {
                 synchronized(journalLock) {
-                    journalDir.listFiles()?.filter { it.extension == "tmp" }?.forEach { tmpFile ->
+                    val entries = if (journalDir.exists()) {
+                        journalDir.listFiles()
+                            ?: throw java.io.IOException("Import journal directory is unreadable")
+                    } else {
+                        emptyArray()
+                    }
+                    entries.filter { it.extension == "tmp" }.forEach { tmpFile ->
                         val prefix = tmpFile.nameWithoutExtension
                         if (prefix !in liveIds) {
                             tmpFile.delete()
                         }
                     }
-                    journalDir.listFiles()?.filter { it.extension == "json" }?.toList() ?: emptyList()
+                    entries.filter { it.extension == "json" }.toList()
                 }
             }
 
+            var unreadableCount = 0
+            var inProgressCount = 0
             val recoveredList = journalFilesSnapshot.mapNotNull { file ->
                 val id = file.nameWithoutExtension
                 val isCurrentlyRunning = synchronized(stateLock) { running.contains(id) }
@@ -1600,7 +1608,15 @@ class MediaImportController(
                     storageGate.withSharedAccess {
                         synchronized(journalLock) { readJournal(id) }
                     }
-                } ?: return@mapNotNull null
+                }
+                if (json == null) {
+                    if (isCurrentlyRunning) {
+                        inProgressCount++
+                    } else {
+                        unreadableCount++
+                    }
+                    return@mapNotNull null
+                }
                 val state = json.optString("state")
                 if (state == "awaiting" && id != currentActiveId && !isCurrentlyRunning) {
                     val createdAt = json.optLong("createdAtMs", 0L).takeIf { it > 0L } ?: file.lastModified()
@@ -1612,6 +1628,7 @@ class MediaImportController(
                         return@mapNotNull null
                     }
                     liveIds.add(id)
+                    inProgressCount++
                     return@mapNotNull null
                 }
                 if (state == "working" && !isCurrentlyRunning) {
@@ -1623,7 +1640,7 @@ class MediaImportController(
                         photosDir.listFiles()?.filter { it.name.startsWith(prefix) && it.name.endsWith(".photo") }?.toList()
                             ?: emptyList()
                     }
-                    // 重 IO（recordForFile / importFile）全部在 stateLock & journalLock 之外执行
+                    // Run heavy I/O outside stateLock and journalLock.
                     for (photo in candidatePhotos) {
                         val index = photo.name.removePrefix(prefix).removeSuffix(".photo").toIntOrNull()
                         if (index != null && index !in known) {
@@ -1668,7 +1685,10 @@ class MediaImportController(
                     if (!file.exists()) return@mapNotNull null
                 }
                 if (json.optString("state") != "ready") {
-                    if (file.exists()) liveIds.add(id)
+                    if (file.exists()) {
+                        liveIds.add(id)
+                        inProgressCount++
+                    }
                     return@mapNotNull null
                 }
                 val recovered = recoverableEnvelope(json)
@@ -1683,7 +1703,7 @@ class MediaImportController(
                 recovered
             }
 
-            // 仅清理非活跃操作遗留的 .part / .part.jpg / .motion.part 孤儿临时文件，绝不触碰已提交正式文件。
+            // Only clean up orphan temporary files not protected by liveIds; never touch committed originals.
             storageGate.withSharedAccess {
                 cleanupTempFilesInDir(photosDir, liveIds, nowMs)
                 cleanupTempFilesInDir(cameraCacheDir, liveIds, nowMs)
@@ -1695,7 +1715,11 @@ class MediaImportController(
                     expireMs = AUDIO_PART_EXPIRE_MS,
                 )
             }
-            recoveredList
+            buildPendingImportScanPayload(
+                batches = recoveredList,
+                unreadableCount = unreadableCount,
+                inProgressCount = inProgressCount,
+            )
         }
     }
 
@@ -1779,10 +1803,25 @@ class MediaImportController(
     fun acknowledge(id: String?, result: MethodChannel.Result) {
         submit(result) {
             storageGate.withSharedAccess {
-                if (id == null || !validId(id)) false
-                else synchronized(journalLock) {
-                    val file = journalFile(id)
-                    !file.exists() || (readJournal(id)?.optString("state") == "ready" && file.delete())
+                if (id == null || !validId(id)) {
+                    false
+                } else {
+                    val isActive = synchronized(stateLock) {
+                        id == activeId || running.contains(id)
+                    }
+                    if (isActive) {
+                        false
+                    } else {
+                        val acknowledged = synchronized(journalLock) {
+                            val file = journalFile(id)
+                            !file.exists() || (readJournal(id)?.optString("state") == "ready" && file.delete())
+                        }
+                        if (acknowledged) {
+                            // Remove only temporary files owned exclusively by this acknowledged operation.
+                            deleteTempFilesForOperation(id)
+                        }
+                        acknowledged
+                    }
                 }
             }
         }
@@ -1907,34 +1946,35 @@ class MediaImportController(
         }
     }
 
-    /** 清理非活跃操作遗留的临时媒体文件，绝不触碰任何 `.photo`、`.motion.mp4` 或已提交音频。 */
+    /**
+     * Cleans up unprotected temporary staging files only. Protects active operations,
+     * every on-disk journal (including unreadable or pending journals), active audio
+     * temp files, and all committed originals.
+     */
     fun clearPendingImportFiles(result: MethodChannel.Result) {
         submit(result) {
             storageGate.withSharedAccess {
-                val liveIds = synchronized(stateLock) {
+                val activeIds = synchronized(stateLock) {
                     mutableSetOf<String>().apply {
                         activeId?.let(::add)
                         addAll(running)
                     }
                 }
-                photosDir.listFiles()?.filter { it.isFile && isTempMediaFile(it.name) }?.forEach { file ->
-                    val prefixId = file.name.substringBefore('.', "")
-                    if (prefixId !in liveIds) file.delete()
-                }
-                cameraCacheDir.listFiles()?.filter { it.isFile && isTempMediaFile(it.name) }?.forEach { file ->
-                    val prefixId = file.name.substringBefore('.', "")
-                    if (prefixId !in liveIds) file.delete()
-                }
-                importTmpDir.listFiles()?.filter {
-                    it.isFile && (isTempMediaFile(it.name) || it.name.endsWith(".motion.mp4"))
-                }?.forEach { file ->
-                    val prefixId = file.name.substringBefore('.', "")
-                    if (prefixId !in liveIds) file.delete()
-                }
-                audioDir.listFiles()?.filter { it.isFile && it.name.endsWith(".audio.part") }?.forEach { file ->
-                    if (!AudioImportController.isActiveTempFile(file.name)) file.delete()
-                }
-                true
+                val protectedIds = synchronized(journalLock) {
+                    collectProtectedOperationIdsFromJournalDir(
+                        journalDir = journalDir,
+                        activeOperationIds = activeIds,
+                    )
+                } ?: return@withSharedAccess false
+
+                clearUnprotectedPendingImportFiles(
+                    photosDir = photosDir,
+                    cameraCacheDir = cameraCacheDir,
+                    importTmpDir = importTmpDir,
+                    audioDir = audioDir,
+                    protectedOperationIds = protectedIds,
+                    isActiveAudioTemp = AudioImportController::isActiveTempFile,
+                )
             }
         }
     }
@@ -2243,6 +2283,90 @@ internal fun <T> readPendingImportJournal(id: String, liveIds: MutableSet<String
     val journal = read()
     if (journal == null) liveIds.add(id)
     return journal
+}
+
+internal fun buildPendingImportScanPayload(
+    batches: List<Map<String, Any?>>,
+    unreadableCount: Int,
+    inProgressCount: Int,
+): Map<String, Any> = mapOf(
+    "batches" to batches,
+    "unreadableCount" to unreadableCount.coerceAtLeast(0),
+    "inProgressCount" to inProgressCount.coerceAtLeast(0),
+)
+
+internal fun isPendingImportTempFileName(name: String): Boolean =
+    name.endsWith(".part") || name.endsWith(".part.jpg") || name.endsWith(".motion.part")
+
+/**
+ * Collects all operation IDs that must be protected from temporary-file cleanup:
+ * active operations plus every `.json` / `.tmp` journal file on disk (including
+ * unreadable journals). Returns null when the journal directory exists but cannot
+ * be listed so callers fail closed and delete nothing.
+ */
+internal fun collectProtectedOperationIdsFromJournalDir(
+    journalDir: File,
+    activeOperationIds: Set<String>,
+    listFiles: (File) -> Array<File>? = { dir -> dir.listFiles() },
+): Set<String>? {
+    val protectedIds = activeOperationIds.toMutableSet()
+    if (!journalDir.exists()) return protectedIds
+    val entries = listFiles(journalDir) ?: return null
+    for (entry in entries) {
+        if (!entry.isFile) continue
+        if (entry.extension == "json" || entry.extension == "tmp") {
+            val opId = entry.nameWithoutExtension.trim()
+            if (opId.isNotEmpty()) {
+                protectedIds.add(opId)
+            }
+        }
+    }
+    return protectedIds
+}
+
+/**
+ * Deletes only orphan temporary staging files whose operation ID is not protected.
+ * Committed `.photo` / committed `.motion.mp4` originals under `user_photos` and
+ * active audio temps are never touched.
+ */
+internal fun clearUnprotectedPendingImportFiles(
+    photosDir: File,
+    cameraCacheDir: File,
+    importTmpDir: File,
+    audioDir: File,
+    protectedOperationIds: Set<String>,
+    isActiveAudioTemp: (String) -> Boolean,
+): Boolean {
+    fun purgeTempDir(dir: File, includeStagedMotionMp4: Boolean) {
+        if (!dir.isDirectory) return
+        val files = dir.listFiles() ?: return
+        for (file in files) {
+            if (!file.isFile) continue
+            val name = file.name
+            val isStagingTemp = isPendingImportTempFileName(name) ||
+                (includeStagedMotionMp4 && name.endsWith(".motion.mp4"))
+            if (!isStagingTemp) continue
+            val prefixId = name.substringBefore('.', "").trim()
+            if (prefixId.isNotEmpty() && prefixId !in protectedOperationIds) {
+                file.delete()
+            }
+        }
+    }
+
+    purgeTempDir(photosDir, includeStagedMotionMp4 = false)
+    purgeTempDir(cameraCacheDir, includeStagedMotionMp4 = false)
+    purgeTempDir(importTmpDir, includeStagedMotionMp4 = true)
+    if (audioDir.isDirectory) {
+        audioDir.listFiles()?.forEach { file ->
+            if (file.isFile &&
+                file.name.endsWith(".audio.part") &&
+                !isActiveAudioTemp(file.name)
+            ) {
+                file.delete()
+            }
+        }
+    }
+    return true
 }
 
 /**
