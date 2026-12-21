@@ -746,6 +746,9 @@ internal class BackupArchiveController(
         fun inspectPendingRestorePhase(filesDir: File): String? =
             BackupArchiveEngine.inspectPendingRestorePhase(filesDir)
 
+        fun requiresImportWriteGate(filesDir: File): Boolean =
+            BackupArchiveEngine.requiresImportWriteGate(filesDir)
+
         fun recoverIncompleteRestoreDetailed(
             filesDir: File,
             onInvalidateStateWal: () -> Unit = {},
@@ -759,17 +762,43 @@ internal class BackupArchiveController(
                 onVaultReplaced = onVaultReplaced,
             )
 
+        fun resolveUnverifiedCommittedCleanup(
+            filesDir: File,
+            resolution: BackupArchiveEngine.UnverifiedLegacyCleanupResolution =
+                BackupArchiveEngine.UnverifiedLegacyCleanupResolution.KEEP_ALL_UNVERIFIED,
+            verifiedStaleFileDigests: Map<String, String> = emptyMap(),
+            onInvalidateStateWal: () -> Unit = {},
+            onInvalidateWalCacheOnly: (() -> Unit)? = null,
+            onVaultReplaced: () -> Unit = {},
+        ): BackupArchiveEngine.TxRecoveryResult =
+            BackupArchiveEngine.resolveUnverifiedCommittedCleanup(
+                filesDir = filesDir,
+                resolution = resolution,
+                verifiedStaleFileDigests = verifiedStaleFileDigests,
+                onInvalidateStateWal = onInvalidateStateWal,
+                onInvalidateWalCacheOnly = onInvalidateWalCacheOnly,
+                onVaultReplaced = onVaultReplaced,
+            )
+
         internal fun buildCommitRestorePayload(
             outcome: BackupArchiveEngine.TxRecoveryResult,
         ): Map<String, Any> =
             if (outcome.status == BackupArchiveEngine.TxRecoveryStatus.COMMITTED_CLEANUP_PENDING) {
-                mapOf(
+                val map = mutableMapOf<String, Any>(
                     "status" to "success",
                     "cleanupPending" to true,
                     "committedCleanupPending" to true,
-                    "errorCode" to BackupArchiveEngine.CODE_COMMITTED_CLEANUP_PENDING,
+                    "errorCode" to (outcome.errorCode ?: BackupArchiveEngine.CODE_COMMITTED_CLEANUP_PENDING),
                     "failedCleanupCount" to outcome.failedItems.size,
                 )
+                if (outcome.verificationRequired) {
+                    map["verificationRequired"] = true
+                    map["unverifiedCleanupCount"] = outcome.unverifiedItems.size
+                }
+                if (outcome.writeGateRequired) {
+                    map["writeGateRequired"] = true
+                }
+                map
             } else {
                 mapOf("status" to "success")
             }
@@ -1144,7 +1173,7 @@ internal class BackupArchiveController(
                         ErrorClassifier.DiagnosticRing.record(
                             "backup",
                             "receive_lan_migration",
-                            BackupArchiveEngine.CODE_COMMITTED_CLEANUP_PENDING,
+                            finalOutcome.errorCode ?: BackupArchiveEngine.CODE_COMMITTED_CLEANUP_PENDING,
                         )
                     } else {
                         ErrorClassifier.DiagnosticRing.record("backup", "receive_lan_migration", "ok")
@@ -1159,9 +1188,15 @@ internal class BackupArchiveController(
                         "errorCode" to code,
                         "rollbackIncomplete" to (code == ErrorClassifier.CODE_ROLLBACK_INCOMPLETE),
                     )
-                    if (code == BackupArchiveEngine.CODE_COMMITTED_CLEANUP_PENDING) {
+                    if (code == BackupArchiveEngine.CODE_COMMITTED_CLEANUP_PENDING ||
+                        code == BackupArchiveEngine.CODE_COMMITTED_CLEANUP_VERIFICATION_REQUIRED
+                    ) {
                         failureMap["cleanupPending"] = true
                         failureMap["committedCleanupPending"] = true
+                        if (code == BackupArchiveEngine.CODE_COMMITTED_CLEANUP_VERIFICATION_REQUIRED) {
+                            failureMap["verificationRequired"] = true
+                            failureMap["writeGateRequired"] = true
+                        }
                     }
                     postResult(result, failureMap)
                 } finally {
@@ -1645,7 +1680,7 @@ internal class BackupArchiveController(
                         ErrorClassifier.DiagnosticRing.record(
                             "backup",
                             "commit_restore",
-                            BackupArchiveEngine.CODE_COMMITTED_CLEANUP_PENDING,
+                            commitOutcome.errorCode ?: BackupArchiveEngine.CODE_COMMITTED_CLEANUP_PENDING,
                         )
                     } else {
                         ErrorClassifier.DiagnosticRing.record("backup", "commit_restore", "ok")
@@ -1666,9 +1701,15 @@ internal class BackupArchiveController(
                     if (error.errorCode == ErrorClassifier.CODE_ROLLBACK_INCOMPLETE) {
                         failureMap["rollbackIncomplete"] = true
                     }
-                    if (error.errorCode == BackupArchiveEngine.CODE_COMMITTED_CLEANUP_PENDING) {
+                    if (error.errorCode == BackupArchiveEngine.CODE_COMMITTED_CLEANUP_PENDING ||
+                        error.errorCode == BackupArchiveEngine.CODE_COMMITTED_CLEANUP_VERIFICATION_REQUIRED
+                    ) {
                         failureMap["cleanupPending"] = true
                         failureMap["committedCleanupPending"] = true
+                        if (error.errorCode == BackupArchiveEngine.CODE_COMMITTED_CLEANUP_VERIFICATION_REQUIRED) {
+                            failureMap["verificationRequired"] = true
+                            failureMap["writeGateRequired"] = true
+                        }
                     }
                     postResult(result, failureMap)
                 } catch (t: Throwable) {
@@ -1686,9 +1727,15 @@ internal class BackupArchiveController(
                     if (code == ErrorClassifier.CODE_ROLLBACK_INCOMPLETE) {
                         failureMap["rollbackIncomplete"] = true
                     }
-                    if (code == BackupArchiveEngine.CODE_COMMITTED_CLEANUP_PENDING) {
+                    if (code == BackupArchiveEngine.CODE_COMMITTED_CLEANUP_PENDING ||
+                        code == BackupArchiveEngine.CODE_COMMITTED_CLEANUP_VERIFICATION_REQUIRED
+                    ) {
                         failureMap["cleanupPending"] = true
                         failureMap["committedCleanupPending"] = true
+                        if (code == BackupArchiveEngine.CODE_COMMITTED_CLEANUP_VERIFICATION_REQUIRED) {
+                            failureMap["verificationRequired"] = true
+                            failureMap["writeGateRequired"] = true
+                        }
                     }
                     postResult(result, failureMap)
                 } finally {

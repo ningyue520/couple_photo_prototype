@@ -1,5 +1,4 @@
 import pathlib
-import re
 import unittest
 
 
@@ -18,21 +17,19 @@ class WaxRecoveryContractTest(unittest.TestCase):
     def test_cold_recovery_only_clears_local_state_after_commit(self):
         source = (NATIVE / "MainActivity.kt").read_text(encoding="utf-8")
         start = source.index("val outcome = storageGate.withExclusiveAccess {")
-        end = source.index("if (outcome.handled", start)
+        end = source.index("val leftoverRbTmp", start)
         recovery = source[start:end]
-        self.assertRegex(recovery, r'optString\("phase"\)\s*==\s*BackupArchiveEngine\.TX_PHASE_COMMITTED')
-        self.assertRegex(
-            recovery,
-            r"(?s)if \(committedBeforeRecovery\)\s*\{\s*try\s*\{\s*clearV11SyncArtifactsForRestore.*?clearImportHistoryArtifactsForRestore",
-        )
-        self.assertRegex(
-            recovery,
-            r"recovery\.status\s*==\s*BackupArchiveEngine\.TxRecoveryStatus\.CLEANED_COMMITTED\s*&&\s*!invalidatedInTx",
-        )
-        self.assertRegex(
-            recovery,
-            r"(?s)recovery\.status\s*==\s*BackupArchiveEngine\.TxRecoveryStatus\.ROLLED_BACK.*?LibraryStateDb\.clearAllForContext",
-        )
+        self.assertNotIn("clearImportHistoryArtifactsForRestore", source)
+        self.assertEqual(recovery.count("clearV11SyncArtifactsForRestore("), 1)
+        commit, cache = recovery.split("onInvalidateWalCacheOnly =")
+        self.assertIn("clearV11SyncArtifactsForRestore(", commit.split("onInvalidateStateWal =")[1])
+        self.assertNotIn("clearV11SyncArtifactsForRestore(", cache)
+        self.assertIn("LibraryStateDb.clearAllForContext", cache)
+        self.assertIn("onVaultReplaced =", recovery)
+        for status in ("NO_TX", "CLEANED_COMMITTED", "COMMITTED_CLEANUP_PENDING",
+                       "ROLLED_BACK", "ROLLED_BACK_CLEANUP_PENDING", "ROLLBACK_INCOMPLETE"):
+            self.assertIn("TxRecoveryStatus." + status, recovery)
+        self.assertIn("checkStateAccessDuringRestore(fileName)", source.split("private fun writeStateAtomic")[1].split("val payload =")[0])
 
 
 if __name__ == "__main__":

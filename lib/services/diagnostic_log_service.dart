@@ -252,6 +252,7 @@ class DiagnosticLogService {
       'checksum_mismatch' => '备份文件校验未通过，可能在传输过程中受损',
       'unreadable_media' => '备份中包含无法读取的照片文件，已中止恢复以保护现有回忆',
       'invalid_session' => '备份预览会话已失效，请重新选择备份文件',
+      'restore_pending' => '图库恢复尚未完成，请先在设置中核实保留的导入记录。如无核实入口，请重启应用',
       'restore_in_progress' => '正在执行备份恢复，请等待当前流程完成后再试',
       'storage_busy' => '存储正忙，稍后重试',
       'rollback_incomplete' => '恢复中断，原图库恢复尚未完成，请重启应用以继续自动修复原数据',

@@ -102,6 +102,11 @@ class MediaImportController(
         private val mediaDeletionLock = Any()
         private var stagingActivityEpoch: Long = 0L
 
+        // Picker callbacks and workers can span multiple shared storage sections.
+        internal fun hasPendingNativeImport(): Boolean = synchronized(stateLock) {
+            running.isNotEmpty() || callbacks.isNotEmpty()
+        }
+
         private val widgetThumbEvictMethod: java.lang.reflect.Method? by lazy {
             try {
                 Class.forName("com.withyou.couple_photo_prototype.WithYouWidgetRenderer")
@@ -154,7 +159,7 @@ class MediaImportController(
     private val photosDir = File(filesDir, "user_photos").apply { mkdirs() }
     private val audioDir = File(filesDir, "user_audio").apply { mkdirs() }
     private val voiceDir = File(filesDir, VoiceNoteSupport.USER_VOICE_DIR_NAME)
-    private val journalDir = File(filesDir, "media_imports").apply { mkdirs() }
+    private val journalDir = File(filesDir, "media_imports")
     private val cameraCacheDir = File(activity.cacheDir, "camera_cache").apply { mkdirs() }
     private val importTmpDir = File(activity.cacheDir, "media_import_tmp").apply { mkdirs() }
     private val instanceOperationIds = Collections.synchronizedSet(mutableSetOf<String>())
@@ -370,7 +375,7 @@ class MediaImportController(
         } catch (error: Exception) {
             val code = ErrorClassifier.classify(error, ErrorClassifier.CODE_IO_ERROR)
             ErrorClassifier.DiagnosticRing.record("media_import", "import_uris_init", code)
-            journalFile(id).delete()
+            try { withImportSharedAccess { journalFile(id).delete() } } catch (_: Exception) {}
             instanceOperationIds.remove(id)
             synchronized(stateLock) { callbacks.remove(id) }
             if (detailed) {
@@ -432,12 +437,12 @@ class MediaImportController(
                 queryWorker.execute {
                     try { captureTempFile.delete() } catch (_: Exception) {}
                     try {
-                        synchronized(journalLock) { journalFile(id).delete() }
+                        withImportSharedAccess { synchronized(journalLock) { journalFile(id).delete() } }
                     } catch (_: Exception) {}
                 }
             } catch (_: Exception) {
                 try { captureTempFile.delete() } catch (_: Exception) {}
-                try { journalFile(id).delete() } catch (_: Exception) {}
+                try { withImportSharedAccess { journalFile(id).delete() } } catch (_: Exception) {}
             }
             main.post {
                 if (activeId == id) activeId = null
@@ -445,10 +450,11 @@ class MediaImportController(
                 synchronized(stateLock) { callbacks.remove(id) }
                 if (!launchCompleted.compareAndSet(false, true)) return@post
                 if (detailed) {
-                    val reported = if (code == ErrorClassifier.CODE_RESTORE_IN_PROGRESS) code else "unavailable"
+                    val reported = if (code == ErrorClassifier.CODE_RESTORE_IN_PROGRESS ||
+                        code == RestoreImportWriteGuard.ERROR_CODE) code else "unavailable"
                     result.success(envelope(null, "failure", listOf(itemError(0, reported))))
                 } else {
-                    result.error(if (capture) "camera_unavailable" else "picker_unavailable", "Media unavailable", null)
+                    result.error(if (code == RestoreImportWriteGuard.ERROR_CODE) code else if (capture) "camera_unavailable" else "picker_unavailable", "Media unavailable", null)
                 }
             }
         }
@@ -464,7 +470,7 @@ class MediaImportController(
             worker.execute {
                 try {
                     cameraCacheDir.mkdirs()
-                    storageGate.withSharedAccess {
+                    withImportSharedAccess {
                         synchronized(stagingBoundaryLock) {
                             synchronized(journalLock) {
                                 writeJournal(id, journal)
@@ -579,7 +585,7 @@ class MediaImportController(
                 var succeeded = 0
                 var failed = 0
                 try {
-                    storageGate.withSharedAccess {
+                    withImportSharedAccess {
                         synchronized(stagingBoundaryLock) {
                             if (initialJournalToPersist != null) {
                                 synchronized(journalLock) {
@@ -603,7 +609,7 @@ class MediaImportController(
                         processed = 1
                         if (item.containsKey("record")) succeeded++ else failed++
                         try {
-                            storageGate.withSharedAccess { checkpoint(id, items) }
+                            withImportSharedAccess { checkpoint(id, items) }
                         } catch (_: StorageFrozenException) {
                         }
                         emitProgress(id, processed, total, succeeded, failed)
@@ -627,7 +633,7 @@ class MediaImportController(
                             val shouldCheckpoint = (index + 1) % CHECKPOINT_BATCH_STRIDE == 0 || index == uris.lastIndex
                             if (shouldCheckpoint) {
                                 try {
-                                    storageGate.withSharedAccess { checkpoint(id, items) }
+                                    withImportSharedAccess { checkpoint(id, items) }
                                 } catch (_: StorageFrozenException) {
                                 }
                             }
@@ -646,7 +652,7 @@ class MediaImportController(
                     val code = ErrorClassifier.classify(t, ErrorClassifier.CODE_IO_ERROR)
                     ErrorClassifier.DiagnosticRing.record("media_import", "worker", code)
                     captureFile?.delete()
-                    deleteTempFilesForOperation(id)
+                    try { withImportSharedAccess { deleteTempFilesForOperation(id) } } catch (_: Exception) {}
                     // 顶层异常时保留已成功的导入项，避免作废前序已落盘照片
                     if (items.any { it.containsKey("record") }) {
                         items.add(itemError(items.size, code))
@@ -658,7 +664,7 @@ class MediaImportController(
                             if (callback.second) {
                                 callback.first.success(envelope(id, "failure", listOf(itemError(0, code))))
                             } else {
-                                callback.first.error("journal_failed", "Could not save import result", null)
+                                callback.first.error(if (code == RestoreImportWriteGuard.ERROR_CODE) code else "journal_failed", "Could not save import result", null)
                             }
                         }
                     }
@@ -921,7 +927,7 @@ class MediaImportController(
             if (canExactSkipImport(isCapture, transcodedStill, stagedMotionMeta.mediaType,
                     MotionPhotoParser.isAnimatedGif(temporary) || MotionPhotoParser.isAnimatedWebp(temporary) ||
                         MotionPhotoParser.isAnimatedPng(temporary))) {
-                val match = storageGate.withSharedAccess {
+                val match = withImportSharedAccess {
                     synchronized(mediaDeletionLock) {
                         findExactImportMatch(photosDir, computedSha256, exactSkipCandidates)
                     }
@@ -949,7 +955,7 @@ class MediaImportController(
 
             // 阶段 2（毫秒级短持 storageGate 共享锁）：原子提交主图与伴生视频到 user_photos/
             error = "commit_failed"
-            storageGate.withSharedAccess {
+            withImportSharedAccess {
                 commitStagedFileIntoPhotosDir(candidateToCommit, finalFile)
                 committedPhoto = true
                 if (stagedMotionMeta.mediaType == MotionPhotoParser.MEDIA_TYPE_MOTION_PHOTO &&
@@ -1560,7 +1566,7 @@ class MediaImportController(
         fun persistFinishJournal(): Boolean {
             // 统一全局锁序：先拿 storageGate.withSharedAccess，再拿 synchronized(journalLock)
             return try {
-                storageGate.withSharedAccess {
+                withImportSharedAccess {
                     synchronized(journalLock) {
                         val existing = readJournal(id)
                         if (existing == null && journalFile(id).exists()) {
@@ -1650,7 +1656,7 @@ class MediaImportController(
                     addAll(running)
                 }
             }
-            val (journalFilesSnapshot, pendingTmpIds) = storageGate.withSharedAccess {
+            val (journalFilesSnapshot, pendingTmpIds) = withImportSharedAccess {
                 synchronized(journalLock) {
                     val entries = if (journalDir.exists()) {
                         journalDir.listFiles()
@@ -1678,7 +1684,7 @@ class MediaImportController(
                 val id = file.nameWithoutExtension
                 val isCurrentlyRunning = synchronized(stateLock) { id == activeId || running.contains(id) }
                 val json = readPendingImportJournal(id, liveIds) {
-                    storageGate.withSharedAccess {
+                    withImportSharedAccess {
                         synchronized(journalLock) { readJournal(id) }
                     }
                 }
@@ -1718,7 +1724,7 @@ class MediaImportController(
                     val known = (0 until saved.length()).mapNotNull { saved.optJSONObject(it)?.optInt("index") }.toMutableSet()
                     val isCapture = json.optBoolean("capture")
                     val prefix = "$id."
-                    val listedPhotos = storageGate.withSharedAccess {
+                    val listedPhotos = withImportSharedAccess {
                         if (photosDir.exists()) photosDir.listFiles() else emptyArray()
                     }
                     if (listedPhotos == null) {
@@ -1767,7 +1773,7 @@ class MediaImportController(
                         unreadableCount++
                         return@mapNotNull null
                     }
-                    storageGate.withSharedAccess {
+                    withImportSharedAccess {
                         val total = json.optInt("total", -1).takeIf { it >= 0 }
                         for (index in interruptedImportIndices(total, known, isCapture)) {
                             saved.put(JSONObject().put("index", index).put("errorCode", "interrupted"))
@@ -1890,7 +1896,7 @@ class MediaImportController(
 
     fun acknowledge(id: String?, result: MethodChannel.Result) {
         submit(result) {
-            storageGate.withSharedAccess {
+            withImportSharedAccess {
                 if (id == null || !validId(id)) {
                     false
                 } else {
@@ -1932,7 +1938,7 @@ class MediaImportController(
 
     fun delete(path: String?, result: MethodChannel.Result) {
         submit(result) {
-            storageGate.withSharedAccess {
+            withImportSharedAccess {
                 synchronized(mediaDeletionLock) {
                     try {
                         val trimmed = path?.trim()
@@ -2028,7 +2034,7 @@ class MediaImportController(
     /** Lists residual temporary staging files (never includes committed originals). Fails closed on unreadable directories. */
     fun getPendingImportFiles(result: MethodChannel.Result) {
         submit(result) {
-            storageGate.withSharedAccess {
+            withImportSharedAccess {
                 val pending = mutableListOf<String>()
                 fun listDirChecked(dir: File): Array<File> {
                     if (!dir.exists()) return emptyArray()
@@ -2061,7 +2067,7 @@ class MediaImportController(
      */
     fun clearPendingImportFiles(result: MethodChannel.Result) {
         submit(result) {
-            storageGate.withSharedAccess {
+            withImportSharedAccess {
                 synchronized(stagingBoundaryLock) {
                     val initial = synchronized(journalLock) {
                         val (hasActive, startEpoch) = synchronized(stateLock) {
@@ -2077,7 +2083,7 @@ class MediaImportController(
                             )
                             ids?.let { it to startEpoch }
                         }
-                    } ?: return@withSharedAccess false
+                    } ?: return@withImportSharedAccess false
 
                     val (protectedIds, startEpoch) = initial
                     clearUnprotectedPendingImportFiles(
@@ -2122,7 +2128,7 @@ class MediaImportController(
         result: MethodChannel.Result,
     ) {
         submit(result) {
-            storageGate.withSharedAccess {
+            withImportSharedAccess {
                 val nowMs = System.currentTimeMillis()
                 val hasFilter = referencedPhotoNames != null || referencedAudioNames != null || activePaths != null
                 val orphanSummary = if (hasFilter) {
@@ -2148,7 +2154,7 @@ class MediaImportController(
         result: MethodChannel.Result,
     ) {
         submit(result) {
-            storageGate.withSharedAccess {
+            withImportSharedAccess {
                 val summary = scanOrPurgeOrphanMedia(
                     referencedPhotoNames = null,
                     referencedAudioNames = null,
@@ -2389,6 +2395,12 @@ class MediaImportController(
             result.error(code, "Media operation failed", null)
         }
     }
+
+    private fun <T> withImportSharedAccess(block: () -> T): T =
+        storageGate.withSharedAccess {
+            RestoreImportWriteGuard.prepareJournalDirectory(filesDir, journalDir)
+            block()
+        }
 
     private fun validId(id: String) = try { UUID.fromString(id).toString() == id } catch (_: Exception) { false }
     private fun journalFile(id: String) = File(journalDir, "$id.json")

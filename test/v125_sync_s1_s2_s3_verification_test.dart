@@ -713,6 +713,7 @@ void main() {
       () async {
         var downloadCount = 0;
         final releaseDownload = Completer<void>();
+        var originalChecks = 0;
         final photoHash = 'd' * 64;
         final motionHash = 'e' * 64;
         final expectedPath = '/user_photos/motion/$photoHash.motion.mp4';
@@ -726,6 +727,12 @@ void main() {
         messenger.setMockMethodCallHandler(syncChannel, (call) async {
           if (call.method == 'saveCoupleSpaceSnapshot') return <String, Object?>{'ok': true};
           if (call.method == 'loadSpaceMasterKey') return <String, Object?>{'hasKey': true};
+          if (call.method == 'resolveSyncBlobPath' &&
+              call.arguments['tier'] == 'original' &&
+              call.arguments['blobHash'] == photoHash) {
+            originalChecks++;
+            return {'exists': true, 'path': '/sync_blobs/original/$photoHash.bin'};
+          }
           if (call.method == 'resolveSyncedMotion') {
             return committed
                 ? <String, Object?>{'motionVideoPath': expectedPath, 'motionDurationMs': 2100}
@@ -878,6 +885,7 @@ void main() {
         releaseDownload.complete();
         final results = await Future.wait<SyncedMotionRetryResult>(<Future<SyncedMotionRetryResult>>[f1, f2]);
         expect(downloadCount, 1);
+        expect(originalChecks, 1);
         expect(results.every((r) => r.isReady), isTrue);
         final updated = library.albumById(album.albumId)!.photos.single;
         expect(updated.isLivePhoto, isTrue);

@@ -120,9 +120,17 @@ extension CoupleLibraryBridgeMotion on CoupleLibraryBridge {
     }
   }
 
-  Future<void> _hydrateMotion(SyncPhotoRecord record) {
-    final key =
+  String _motionKey(SyncPhotoRecord record) =>
         '${coupleSpaceStore.space.spaceId}:${record.photoId}:${record.sha256}:${record.motionBlobHash}';
+
+  Future<void> _hydrateMotion(SyncPhotoRecord record) {
+    // A manual retry owns both the original and the video until it completes.
+    if (_inFlightMotionRetries.containsKey(
+      '${coupleSpaceStore.space.spaceId}:${record.photoId}',
+    )) {
+      return Future<void>.value();
+    }
+    final key = _motionKey(record);
     return _pendingMotion.putIfAbsent(
       key,
       () => _resolveMotion(record).whenComplete(() {
@@ -250,9 +258,16 @@ extension CoupleLibraryBridgeMotion on CoupleLibraryBridge {
     final key = '${store.space.spaceId}:$canonicalId';
     return _inFlightMotionRetries.putIfAbsent(
       key,
-      () => _retrySyncedMotionForPhotoImpl(photoId).whenComplete(() {
-        _inFlightMotionRetries.remove(key);
-      }),
+      () async {
+        try {
+          final record = store.mergeEngine.photoForMedia(canonicalId);
+          final pending = record == null ? null : _pendingMotion[_motionKey(record)];
+          if (pending != null) await pending;
+          return await _retrySyncedMotionForPhotoImpl(photoId);
+        } finally {
+          _inFlightMotionRetries.remove(key);
+        }
+      },
     );
   }
 
@@ -375,9 +390,8 @@ extension CoupleLibraryBridgeMotion on CoupleLibraryBridge {
       final bool hasLivePeer =
           lan is LanRealtimeTransport && lan.hasConnectedPeer;
 
-      if (meta?['motionVideoPath'] == null &&
-          !PhotoImageProviders.hasCachedSyncBlobOriginal(hash) &&
-          record.motionBlobHash.isEmpty) {
+      // Native motion attachment requires an on-disk original even for a separate video.
+      if (meta?['motionVideoPath'] == null) {
         if (!hasLivePeer) {
           return const SyncedMotionRetryResult(
             status: SyncedMotionRetryStatus.notConnected,
@@ -387,6 +401,7 @@ extension CoupleLibraryBridgeMotion on CoupleLibraryBridge {
         if (await ensureSyncedPhotoBlobLocal(
               blobKey: hash,
               tier: SyncBlobTier.original,
+              checkDisk: true,
             ) ==
             null) {
           return const SyncedMotionRetryResult(
@@ -403,6 +418,12 @@ extension CoupleLibraryBridgeMotion on CoupleLibraryBridge {
         meta = await resolve();
       }
 
+      if (!valid()) {
+        return const SyncedMotionRetryResult(
+          status: SyncedMotionRetryStatus.unauthorizedOrUnavailable,
+          message: '共享状态已变更，已取消实况获取',
+        );
+      }
       if (meta?['motionVideoPath'] == null &&
           CoupleLibraryBridge.independentMotion &&
           record.motionBlobHash.isNotEmpty) {
@@ -412,10 +433,19 @@ extension CoupleLibraryBridgeMotion on CoupleLibraryBridge {
             message: '当前未与对方连入同一局域网，连线后可重试获取实况',
           );
         }
-        final res = await store.downloadEncryptedBlob(
-          blobHash: record.motionBlobHash,
-          tier: SyncBlobTier.motion,
-        );
+        // Staged LAN commits must be scoped to this exact photo and video.
+        final key = _motionKey(record);
+        final done = Completer<void>();
+        _pendingMotion[key] = done.future;
+        final res = await Future.sync(
+          () => store.downloadEncryptedBlob(
+            blobHash: record.motionBlobHash,
+            tier: SyncBlobTier.motion,
+          ),
+        ).whenComplete(() {
+          _pendingMotion.remove(key);
+          done.complete();
+        });
         if (!valid()) {
           return const SyncedMotionRetryResult(
             status: SyncedMotionRetryStatus.unauthorizedOrUnavailable,

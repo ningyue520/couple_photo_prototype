@@ -235,6 +235,42 @@ class V125EGoogleBackupMigrationJvmTest {
             txFileRemaining = true,
         )
         assertFalse("Remaining tx file must never report completedCleanly=true", leakedTx.completedCleanly)
+
+        val verificationPending = BackupArchiveEngine.TxRecoveryResult(
+            status = BackupArchiveEngine.TxRecoveryStatus.COMMITTED_CLEANUP_PENDING,
+            errorCode = BackupArchiveEngine.CODE_COMMITTED_CLEANUP_VERIFICATION_REQUIRED,
+            failedItems = listOf("list:filesDir", "list:media_imports"),
+            walInvalidated = true,
+            txFileRemaining = true,
+            verificationRequired = true,
+            unverifiedItems = listOf("import_report_history.json", "media_imports/22222222-2222-4222-8222-222222222222.json"),
+            writeGateRequired = true,
+        )
+        assertFalse(verificationPending.completedCleanly)
+        val verPayload = BackupArchiveController.buildCommitRestorePayload(verificationPending)
+        assertEquals("success", verPayload["status"])
+        assertEquals(true, verPayload["cleanupPending"])
+        assertEquals(true, verPayload["verificationRequired"])
+        assertEquals(true, verPayload["writeGateRequired"])
+        assertEquals(2, verPayload["unverifiedCleanupCount"])
+        assertEquals(
+            BackupArchiveEngine.CODE_COMMITTED_CLEANUP_VERIFICATION_REQUIRED,
+            verPayload["errorCode"],
+        )
+
+        val persistFailed = BackupArchiveEngine.TxRecoveryResult(
+            status = BackupArchiveEngine.TxRecoveryStatus.CLEANED_COMMITTED,
+            statePersistenceFailed = true,
+        )
+        assertFalse("State persistence failure must never report completedCleanly=true", persistFailed.completedCleanly)
+
+        val emptyDir = newTempDir("write_gate_empty")
+        try {
+            assertFalse(BackupArchiveController.requiresImportWriteGate(emptyDir))
+            assertFalse(BackupArchiveController.hasPendingRestoreTransaction(emptyDir))
+        } finally {
+            emptyDir.deleteRecursively()
+        }
     }
 
     @Test
@@ -251,6 +287,10 @@ class V125EGoogleBackupMigrationJvmTest {
         assertEquals(
             BackupArchiveEngine.CODE_COMMITTED_CLEANUP_PENDING,
             ErrorClassifier.sanitizeToken(BackupArchiveEngine.CODE_COMMITTED_CLEANUP_PENDING),
+        )
+        assertEquals(
+            BackupArchiveEngine.CODE_COMMITTED_CLEANUP_VERIFICATION_REQUIRED,
+            ErrorClassifier.sanitizeToken(BackupArchiveEngine.CODE_COMMITTED_CLEANUP_VERIFICATION_REQUIRED),
         )
         assertEquals(
             BackupArchiveEngine.CODE_ROLLED_BACK_CLEANUP_PENDING,

@@ -190,6 +190,7 @@ String? formatImportStatusMessage(MediaImportResult result) {
 
 List<String> _describeImportFailureReasons(List<String> failureReasons) {
   const priority = <String>[
+    'restore_pending',
     'restore_in_progress',
     'disk_full',
     'permission_denied',
@@ -215,6 +216,8 @@ List<String> _describeImportFailureReasons(List<String> failureReasons) {
   for (final code in priority) {
     if (!reasonSet.contains(code)) continue;
     switch (code) {
+      case 'restore_pending':
+        addOnce('图库恢复尚未完成，请先在设置中核实保留的导入记录。如无核实入口，请重启应用');
       case 'restore_in_progress':
         addOnce('正在执行备份恢复，请稍候');
       case 'disk_full':
@@ -246,6 +249,9 @@ List<String> _describeImportFailureReasons(List<String> failureReasons) {
 
 String _formatImportFailureMessage(MediaImportResult result) {
   final reasons = result.failureReasons;
+  if (reasons.contains('restore_pending')) {
+    return '图库恢复尚未完成，请先在设置中核实保留的导入记录。如无核实入口，请重启应用';
+  }
   if (reasons.contains('restore_in_progress')) {
     return '正在执行备份恢复，请等待恢复完成后再导入照片。';
   }

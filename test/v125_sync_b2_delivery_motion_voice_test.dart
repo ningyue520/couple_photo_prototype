@@ -434,6 +434,7 @@ void main() {
         'S1: receiver retrySyncedMotionForPhoto enforces metadataOnly policy and attaches motion after allowing download',
         () async {
           var motionDownloads = 0;
+          var originalChecked = false;
           var resolvedPath = '';
           messenger.setMockMethodCallHandler(storageChannel, (call) async {
             if (call.method == 'read') return null;
@@ -446,6 +447,10 @@ void main() {
             }
             if (call.method == 'loadSpaceMasterKey') {
               return <String, Object?>{'hasKey': true};
+            }
+            if (call.method == 'resolveSyncBlobPath') {
+              originalChecked = call.arguments['tier'] == 'original';
+              return {'exists': true, 'path': '/user_photos/original.jpg'};
             }
             if (call.method == 'resolveSyncedMotion') {
               if (resolvedPath.isEmpty) return <String, Object?>{};
@@ -494,6 +499,14 @@ void main() {
               final kind = call.arguments['frameKind'] as String;
               final bytes = call.arguments['payloadBytes'] as Uint8List;
               if (kind == 'blob_get') {
+                final commit = lan.authorizeStagedCommit?.call(
+                  'space_s1',
+                  'e' * 64,
+                  SyncBlobTier.motion,
+                );
+                if (!originalChecked || commit?.photoHash != 'd' * 64) {
+                  return {'ok': false};
+                }
                 motionDownloads++;
                 final fakeCipher = Uint8List.fromList(List<int>.filled(48, 7));
                 return <String, Object?>{
@@ -642,7 +655,15 @@ void main() {
           store.setBandwidthPolicy(SyncBandwidthPolicy.wifiFullMirror);
           final retried = await bridge.retrySyncedMotionForPhoto(syncedLive.id);
           expect(retried.status, SyncedMotionRetryStatus.attached);
-          expect(motionDownloads, greaterThanOrEqualTo(1));
+          expect(motionDownloads, 1);
+          expect(
+            lan.authorizeStagedCommit!(
+              store.space.spaceId,
+              motionHash,
+              SyncBlobTier.motion,
+            ),
+            isNull,
+          );
           final updatedPhoto = library
               .albumById(album.albumId)!
               .photos

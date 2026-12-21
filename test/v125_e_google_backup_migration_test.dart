@@ -269,14 +269,8 @@ void main() {
   );
 
   test(
-    'documents shared-file cross-library memory residue gap: coordinator lastSummary & retryable epoch guard',
+    'successful replacement clears coordinator summary, retry state and pending banner',
     () async {
-      // Evidence test for Codex handoff:
-      // After Library A completes a background import and Library B is restored via
-      // ImportReportHistoryStore.resetForLibraryRestore():
-      // 1) retryableCountForBatch correctly drops to 0 because libraryEpoch advanced.
-      // 2) However, coordinator.state.lastSummary still retains Library A's summary until
-      //    gallery_settings_sheet.dart resets/clears BackgroundImportCoordinator state!
       final reportStore = ImportReportHistoryStore.forTesting();
       final triageStore = ImportTriageStore.forTesting();
       final libraryStore = AlbumLibraryStore();
@@ -329,30 +323,23 @@ void main() {
         'trashItems': <Object>[],
       });
       diskFiles.remove('import_report_history.json');
-      await reportStore.resetForLibraryRestore();
-      await libraryStore.reloadFromDisk();
 
-      // Epoch guard prevents retrying Library A task against Library B.
+      // Match the successful restore sequence from the settings flow.
+      // A failed restore keeps the current state until this gate is acquired.
       final batchId = coordinator.state.lastSummary?.taskId;
-      if (batchId != null) {
-        expect(coordinator.retryableCountForBatch(batchId), 0);
-      }
-      // Confirmed gap in shared files (for Codex patch suggestion):
-      // coordinator.state.lastSummary is NOT cleared by resetForLibraryRestore().
-      expect(
-        coordinator.state.lastSummary?.targetAlbumTitle,
-        'Album A Secret Title',
-      );
-      // Confirm AlbumLibraryStore.reloadFromDisk() also keeps pendingImportBannerNotifier
-      // unless clearPendingImportFiles() is called explicitly.
+      expect(batchId, isNotNull);
       libraryStore.setPendingImportBannerState(
         const PendingImportBannerState(stagingFiles: ['/tmp/lib_a_leftover.part']),
       );
+      expect(coordinator.tryBeginLibraryRestore(), isTrue);
+      coordinator.resetForLibraryRestore();
+      libraryStore.clearPendingImportFiles();
+      await reportStore.resetForLibraryRestore();
       await libraryStore.reloadFromDisk();
-      expect(
-        libraryStore.pendingImportBannerNotifier.value.stagingFiles,
-        isNotEmpty,
-      );
+      coordinator.endLibraryRestore();
+      expect(coordinator.state.lastSummary, isNull);
+      expect(coordinator.retryableCountForBatch(batchId!), 0);
+      expect(libraryStore.pendingImportBannerNotifier.value.hasPendingWork, isFalse);
 
       coordinator.dispose();
     },

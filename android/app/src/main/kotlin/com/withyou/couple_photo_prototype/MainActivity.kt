@@ -154,7 +154,6 @@ class MainActivity : FlutterFragmentActivity() {
                     }
                 } catch (_: Throwable) {}
                 try { clearV11SyncArtifactsForRestore(applicationContext, filesDir, cacheDir) } catch (_: Throwable) {}
-                clearImportHistoryArtifactsForRestore(filesDir)
             },
         )
     }
@@ -272,64 +271,40 @@ class MainActivity : FlutterFragmentActivity() {
             try {
                 BackupArchiveController.purgeDecryptedStagingFiles(appCacheDir, includeExportTemp = true)
                 VaultCryptoEngine.purgeVaultVoiceTemp(appCacheDir)
-                if (File(appFilesDir, BackupArchiveEngine.RESTORE_TX_FILE_NAME).isFile) {
+                if (BackupArchiveController.hasPendingRestoreTransaction(appFilesDir)) {
                     val outcome = storageGate.withExclusiveAccess {
-                        var invalidatedInTx = false
-                        // Recovery can invoke the callback for a rollback as well as a commit.
-                        // Read the phase while holding the same exclusive storage gate so that
-                        // rollback never clears the original library's device-local state.
-                        val committedBeforeRecovery = try {
-                            JSONObject(File(appFilesDir, BackupArchiveEngine.RESTORE_TX_FILE_NAME).readText())
-                                .optString("phase") == BackupArchiveEngine.TX_PHASE_COMMITTED
-                        } catch (_: Exception) {
-                            false
-                        }
                         val recovery = BackupArchiveController.recoverIncompleteRestoreDetailed(
                             filesDir = appFilesDir,
                             onInvalidateStateWal = {
-                                // P1-N2-06: 排他锁内、删 txFile 前经 LibraryStateDb.processLock 同步清理 WAL 与 V11 同步态
-                                try { LibraryStateDb.clearAllForContext(appContext) } catch (_: Throwable) {}
-                                if (committedBeforeRecovery) {
-                                    try { clearV11SyncArtifactsForRestore(appContext, appFilesDir, appCacheDir) } catch (_: Throwable) {}
-                                    clearImportHistoryArtifactsForRestore(appFilesDir)
-                                    invalidatedInTx = true
-                                }
+                                LibraryStateDb.clearAllForContext(appContext)
+                                clearV11SyncArtifactsForRestore(appContext, appFilesDir, appCacheDir)
                             },
+                            onInvalidateWalCacheOnly = { LibraryStateDb.clearAllForContext(appContext) },
+                            onVaultReplaced = { VaultSecurityController.markCrossDeviceMigrationPending(appContext) },
                         )
-                        if (recovery.status == BackupArchiveEngine.TxRecoveryStatus.CLEANED_COMMITTED && recovery.replacedVault) {
-                            try {
-                                VaultSecurityController.markCrossDeviceMigrationPending(appContext)
-                            } catch (_: Throwable) {
+                        // Only the transaction engine knows which commit hooks have already run.
+                        when (recovery.status) {
+                            BackupArchiveEngine.TxRecoveryStatus.NO_TX -> Unit
+                            BackupArchiveEngine.TxRecoveryStatus.ROLLBACK_INCOMPLETE ->
+                                LibraryStateDb.clearAllForContext(appContext)
+                            BackupArchiveEngine.TxRecoveryStatus.CLEANED_COMMITTED,
+                            BackupArchiveEngine.TxRecoveryStatus.COMMITTED_CLEANUP_PENDING,
+                            BackupArchiveEngine.TxRecoveryStatus.ROLLED_BACK,
+                            BackupArchiveEngine.TxRecoveryStatus.ROLLED_BACK_CLEANUP_PENDING -> {
+                                try { appContext.deleteDatabase(LibrarySearchIndexDb.DB_NAME) } catch (_: Exception) {}
                             }
-                        }
-                        if (recovery.handled && recovery.status != BackupArchiveEngine.TxRecoveryStatus.ROLLBACK_INCOMPLETE) {
-                            if (recovery.status == BackupArchiveEngine.TxRecoveryStatus.CLEANED_COMMITTED && !invalidatedInTx) {
-                                try { LibraryStateDb.clearAllForContext(appContext) } catch (_: Throwable) {}
-                                try { clearV11SyncArtifactsForRestore(appContext, appFilesDir, appCacheDir) } catch (_: Throwable) {}
-                                clearImportHistoryArtifactsForRestore(appFilesDir)
-                            }
-                            try { appContext.deleteDatabase(LibrarySearchIndexDb.DB_NAME) } catch (_: Exception) {}
-                        } else if (recovery.status == BackupArchiveEngine.TxRecoveryStatus.ROLLBACK_INCOMPLETE) {
-                            // Incomplete rollback keeps device-local state and invalidates the WAL cache.
-                            try { LibraryStateDb.clearAllForContext(appContext) } catch (_: Throwable) {}
-                        }
-                        if (recovery.status == BackupArchiveEngine.TxRecoveryStatus.ROLLED_BACK) {
-                            // Newer recovery engines can omit the commit callback during rollback.
-                            try { LibraryStateDb.clearAllForContext(appContext) } catch (_: Throwable) {}
                         }
                         recovery
                     }
-                    if (outcome.handled && outcome.status != BackupArchiveEngine.TxRecoveryStatus.ROLLBACK_INCOMPLETE) {
+                    if (outcome.cleanupPending || outcome.status == BackupArchiveEngine.TxRecoveryStatus.ROLLBACK_INCOMPLETE) {
+                        ErrorClassifier.DiagnosticRing.record(
+                            "backup", "cold_recover", outcome.errorCode ?: ErrorClassifier.CODE_IO_ERROR,
+                        )
+                    }
+                    if (outcome.isCommitted || outcome.isRolledBack) {
                         MediaFingerprintAndThumbEngine.clearThumbCache(appContext)
                         try { ThumbPyramidCache.clearAllInDir(appCacheDir) } catch (_: Throwable) {}
                         WithYouWidgetRenderer.clearWidgetThumbs(appContext)
-                    }
-                    if (outcome.status == BackupArchiveEngine.TxRecoveryStatus.ROLLBACK_INCOMPLETE) {
-                        ErrorClassifier.DiagnosticRing.record(
-                            "backup",
-                            "cold_recover",
-                            ErrorClassifier.CODE_ROLLBACK_INCOMPLETE,
-                        )
                     }
                 } else {
                     val leftoverRbTmp = File(appFilesDir, BackupArchiveEngine.RESTORE_RB_TMP_DIR_NAME)
@@ -1043,7 +1018,13 @@ class MainActivity : FlutterFragmentActivity() {
             }
         })
         MethodChannel(messenger, BackupArchiveController.METHOD_CHANNEL).setMethodCallHandler { call, result ->
-            backupArchive.onMethodCall(call, result)
+            when (call.method) {
+                "getPendingImportReview" -> dispatchPendingImportReview(null, result)
+                "resolvePendingImportReview" -> dispatchPendingImportReview(
+                    call.argument<String>("reviewId").orEmpty(), result,
+                )
+                else -> backupArchive.onMethodCall(call, result)
+            }
         }
         EventChannel(messenger, BackupArchiveController.EVENT_CHANNEL).setStreamHandler(object : EventChannel.StreamHandler {
             private var activeSink: EventChannel.EventSink? = null
@@ -1199,11 +1180,47 @@ class MainActivity : FlutterFragmentActivity() {
         }
     }
 
-    private fun clearImportHistoryArtifactsForRestore(appFilesDir: File) {
-        for (base in listOf("import_report_history.json", "import_triage_state.json")) {
-            for (suffix in listOf("", ".bak", ".tmp")) {
-                val file = File(appFilesDir, base + suffix)
-                if (file.exists() && !file.delete()) throw java.io.IOException("Unable to clear import state")
+    private val importReview = PendingImportReview()
+
+    private fun dispatchPendingImportReview(reviewId: String?, result: MethodChannel.Result) {
+        storageExecutor.execute {
+            var response: Any? = if (reviewId == null) null else false
+            try {
+                storageGate.withExclusiveAccess {
+                    VaultSecurityController.runIfGuestUnlocked(applicationContext) {
+                        val session = BackupArchiveEngine.pendingReviewSession(filesDir)
+                        if (reviewId == null) {
+                            response = importReview.issue(session)
+                        } else if (!MediaImportController.hasPendingNativeImport() &&
+                            importReview.consume(session, reviewId)) {
+                            val outcome = BackupArchiveController.resolveUnverifiedCommittedCleanup(
+                                filesDir = filesDir,
+                                resolution = BackupArchiveEngine.UnverifiedLegacyCleanupResolution.KEEP_ALL_UNVERIFIED,
+                                onInvalidateStateWal = {
+                                    LibraryStateDb.clearAllForContext(applicationContext)
+                                    clearV11SyncArtifactsForRestore(applicationContext, filesDir, cacheDir)
+                                },
+                                onInvalidateWalCacheOnly = { LibraryStateDb.clearAllForContext(applicationContext) },
+                                onVaultReplaced = { VaultSecurityController.markCrossDeviceMigrationPending(applicationContext) },
+                            )
+                            response = outcome.isCommitted && outcome.completedCleanly
+                        }
+                    }
+                }
+            } catch (_: Exception) {
+                ErrorClassifier.DiagnosticRing.record("backup", "import_review", ErrorClassifier.CODE_IO_ERROR)
+            }
+            runOnUiThread { result.success(response) }
+        }
+    }
+
+    private fun checkStateAccessDuringRestore(fileName: String) {
+        if (fileName == "import_report_history.json" || fileName == "import_triage_state.json") {
+            RestoreImportWriteGuard.requireNoPendingRestore(filesDir)
+        } else if (BackupArchiveController.hasPendingRestoreTransaction(filesDir)) {
+            val phase = BackupArchiveController.inspectPendingRestorePhase(filesDir)
+            if (phase != BackupArchiveEngine.TX_PHASE_COMMITTED && phase != BackupArchiveEngine.TX_PHASE_ROLLED_BACK) {
+                throw RestoreImportPendingException()
             }
         }
     }
@@ -1297,7 +1314,7 @@ class MainActivity : FlutterFragmentActivity() {
                 } catch (_: Exception) {
                     null
                 }
-                if (leaseId != null && activityDestroyed) {
+                if (leaseId != null && (activityDestroyed || MediaImportController.hasPendingNativeImport())) {
                     try {
                         storageGate.exitExclusiveFreeze(leaseId)
                     } catch (_: Throwable) {
@@ -1306,7 +1323,7 @@ class MainActivity : FlutterFragmentActivity() {
                 }
             }
             runOnUiThread {
-                val finalLeaseId = if (activityDestroyed) {
+                val finalLeaseId = if (activityDestroyed || MediaImportController.hasPendingNativeImport()) {
                     if (leaseId != null) {
                         try {
                             storageGate.exitExclusiveFreeze(leaseId)
@@ -1378,6 +1395,7 @@ class MainActivity : FlutterFragmentActivity() {
         var committedPrimary = false
         return try {
             storageGate.withSharedAccess {
+                checkStateAccessDuringRestore(fileName)
                 val payload = content.toByteArray(Charsets.UTF_8)
                 if (filesDir.usableSpace < payload.size.toLong()) {
                     throw java.io.IOException("ENOSPC: snapshot staging")
@@ -1440,7 +1458,7 @@ class MainActivity : FlutterFragmentActivity() {
                 } catch (_: Throwable) {
                 }
             }
-            temporary.delete()
+            if (error !is RestoreImportPendingException) temporary.delete()
             if (committedPrimary) {
                 // 主文件已提交，保底标记 WAL 过期并返回成功，绝不谎报写入失败。
                 try { staleWalFlag.writeText(System.currentTimeMillis().toString()) } catch (_: Throwable) {}
@@ -1459,6 +1477,7 @@ class MainActivity : FlutterFragmentActivity() {
         val deltaFile = File(filesDir, "memories_state.delta.ndjson")
         return try {
             storageGate.withSharedAccess {
+                checkStateAccessDuringRestore("memories_state.json")
                 java.io.FileOutputStream(deltaFile, true).use { stream ->
                     stream.write((entryJson + "\n").toByteArray(Charsets.UTF_8))
                     stream.flush()
@@ -1545,6 +1564,7 @@ class MainActivity : FlutterFragmentActivity() {
         backup: File,
     ): LibraryStateWalSpec.DiskStateReadOutcome {
         val staleWalFlag = LibraryStateWalSpec.staleWalFlagFile(filesDir, fileName)
+        checkStateAccessDuringRestore(fileName)
         val walStaleFlagged = staleWalFlag.isFile
         val walDoc = if (walStaleFlagged) null else libraryStateDb.readDocument(fileName)
         if (LibraryStateWalSpec.canUseWalFastPath(walDoc, file, walStaleFlagged = walStaleFlagged)) {

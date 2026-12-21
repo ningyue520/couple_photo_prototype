@@ -17,6 +17,7 @@ import '../services/diagnostic_log_service.dart';
 import '../services/duplicate_photo_merge_service.dart';
 import '../services/background_import_coordinator.dart';
 import '../services/import_report_history_store.dart';
+import '../services/guest_showcase_lock_controller.dart';
 import '../services/media_import_service.dart';
 import '../services/memory_interaction_store.dart';
 import '../services/motion_playback_preferences.dart';
@@ -196,6 +197,8 @@ class _GallerySettingsSheetContentState
   DateTime? _lastVersionTapAt;
   bool _copyingDiagnostics = false;
   bool _popped = false;
+  String? _pendingImportReviewId;
+  int _reviewQueryEpoch = 0;
   VaultStore? _cachedVaultStore;
   Listenable? _mergedListenable;
   String _activeAnchorId = 'experience';
@@ -245,6 +248,94 @@ class _GallerySettingsSheetContentState
       ?vaultStore,
       ?widget.coupleSpaceStore,
     ]);
+  }
+
+  @override
+  void initState() {
+    super.initState();
+    GuestShowcaseLockController.instance.addListener(_onGuestReviewLockChanged);
+    unawaited(_refreshPendingImportReview());
+  }
+
+  void _onGuestReviewLockChanged() {
+    _reviewQueryEpoch++;
+    if (!mounted) return;
+    setState(() => _pendingImportReviewId = null);
+    if (!GuestShowcaseLockController.instance.locked) {
+      unawaited(_refreshPendingImportReview());
+    }
+  }
+
+  Future<void> _refreshPendingImportReview() async {
+    final epoch = ++_reviewQueryEpoch;
+    if (GuestShowcaseLockController.instance.locked) return;
+    final id = await widget.backupService.getPendingImportReview();
+    if (!mounted || epoch != _reviewQueryEpoch ||
+        GuestShowcaseLockController.instance.locked) {
+      return;
+    }
+    setState(() => _pendingImportReviewId = id);
+  }
+
+  Future<void> _handlePendingImportReview() async {
+    final reviewId = _pendingImportReviewId;
+    if (_busy || reviewId == null || GuestShowcaseLockController.instance.locked) return;
+    final confirmed = await showDialog<bool>(
+      context: context,
+      builder: (dialogContext) => AnimatedBuilder(
+        animation: GuestShowcaseLockController.instance,
+        builder: (context, child) {
+          if (GuestShowcaseLockController.instance.locked) {
+            final route = ModalRoute.of(dialogContext);
+            WidgetsBinding.instance.addPostFrameCallback((_) {
+              if (dialogContext.mounted && route?.isActive == true) {
+                Navigator.of(dialogContext).removeRoute(route!);
+              }
+            });
+            return const SizedBox.shrink();
+          }
+          return GalleryActionDialog(
+            key: const Key('pending_import_review_dialog'),
+            title: const Text('保留待核实的导入记录？'),
+            content: const Text('所有待核实的导入记录都会保留，其中可能包含旧图库的记录。确认后可继续导入，请在导入报告和待整理中自行核对。'),
+            theme: _liveTheme,
+            actions: GalleryModalActionRow(
+              theme: _liveTheme,
+              primaryKey: const Key('pending_import_review_confirm'),
+              primaryLabel: '保留并继续',
+              secondaryLabel: '取消',
+              onPrimary: () => Navigator.pop(dialogContext, true),
+              onSecondary: () => Navigator.pop(dialogContext, false),
+            ),
+          );
+        },
+      ),
+    );
+    if (!mounted || confirmed != true || GuestShowcaseLockController.instance.locked ||
+        _pendingImportReviewId != reviewId) {
+      return;
+    }
+    setState(() => _busy = true);
+    _syncDismissible();
+    try {
+      final resolved = await widget.backupService.resolvePendingImportReview(reviewId);
+      if (!mounted) return;
+      if (!resolved) {
+        _showToast('暂时无法完成核实，请稍后重试', icon: Icons.warning_amber_rounded);
+        await _refreshPendingImportReview();
+        return;
+      }
+      await ImportReportHistoryStore.instance.load();
+      await _refreshPendingImportReview();
+      if (mounted && !GuestShowcaseLockController.instance.locked) {
+        _showToast('记录已保留，请在导入报告中核对', icon: Icons.check_circle_outline_rounded);
+      }
+    } finally {
+      if (mounted) {
+        setState(() => _busy = false);
+        _syncDismissible();
+      }
+    }
   }
 
   @override
@@ -299,6 +390,8 @@ class _GallerySettingsSheetContentState
 
   @override
   void dispose() {
+    _reviewQueryEpoch++;
+    GuestShowcaseLockController.instance.removeListener(_onGuestReviewLockChanged);
     _cancelProgressSubscription();
     if (_migrating) unawaited(widget.backupService.cancelLanMigration());
     unawaited(_migrationLease.release());
@@ -865,6 +958,10 @@ class _GallerySettingsSheetContentState
     }
     if (restoreRes.status != BackupOpStatus.success) {
       final code = restoreRes.errorCode;
+      final pendingMessage = restoreRes.pendingCleanupMessage;
+      if (restoreRes.verificationRequired) {
+        await _refreshPendingImportReview();
+      }
       if (restoreRes.rollbackIncomplete ||
           code == 'rollback_incomplete' ||
           code == 'rollback_failed') {
@@ -872,9 +969,11 @@ class _GallerySettingsSheetContentState
           '恢复中断，原图库恢复尚未完成，请重启应用以继续自动修复原数据',
           icon: Icons.warning_amber_rounded,
         );
+      } else if (pendingMessage != null) {
+        _showToast(pendingMessage, icon: Icons.warning_amber_rounded);
       } else {
         _showToast(
-          '${BackupArchiveService.describeError(code)}，原图库已完整保留',
+          BackupArchiveService.describeError(code),
           icon: Icons.error_outline_rounded,
         );
       }
@@ -920,6 +1019,9 @@ class _GallerySettingsSheetContentState
       return;
     }
 
+    if (restoreRes.verificationRequired) {
+      await _refreshPendingImportReview();
+    }
     widget.onRestored?.call();
     V3HapticsBridge.trigger('heart_bloom');
     if (mounted && ModalRoute.of(context)?.isCurrent == true && !_popped) {
@@ -927,8 +1029,10 @@ class _GallerySettingsSheetContentState
       Navigator.of(context).pop();
     }
     _showToast(
-      successMessage,
-      icon: Icons.check_circle_outline_rounded,
+      restoreRes.pendingCleanupMessage ?? successMessage,
+      icon: restoreRes.cleanupPending
+          ? Icons.warning_amber_rounded
+          : Icons.check_circle_outline_rounded,
     );
   }
 
@@ -2376,6 +2480,19 @@ class _GallerySettingsSheetContentState
                           children: <Widget>[
                             _buildSectionTitle('离线换机与整库备份', theme),
                             const SizedBox(height: 8),
+                            if (_pendingImportReviewId != null &&
+                                !GuestShowcaseLockController.instance.locked) ...<Widget>[
+                              _buildActionTile(
+                                key: const Key('settings_pending_import_review'),
+                                icon: Icons.fact_check_outlined,
+                                title: '核实保留的导入记录',
+                                subtitle: '恢复后有导入记录归属待核实',
+                                theme: theme,
+                                disabled: _busy,
+                                onTap: _handlePendingImportReview,
+                              ),
+                              const SizedBox(height: 8),
+                            ],
                             _buildActionTile(
                               key: const Key('settings_export_backup_btn'),
                               icon: Icons.archive_outlined,

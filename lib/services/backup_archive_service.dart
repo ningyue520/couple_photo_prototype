@@ -266,11 +266,43 @@ class BackupRestoreResult {
     required this.status,
     this.errorCode,
     this.rollbackIncomplete = false,
+    this.cleanupPending = false,
+    this.committedCleanupPending = false,
+    this.verificationRequired = false,
   });
 
   final BackupOpStatus status;
   final String? errorCode;
   final bool rollbackIncomplete;
+  final bool cleanupPending;
+  final bool committedCleanupPending;
+  final bool verificationRequired;
+
+  bool get rolledBackCleanupPending =>
+      errorCode == 'rolled_back_cleanup_pending';
+
+  /// A failed request with this code refers to a prior committed restore.
+  bool get blockedByCommittedCleanup =>
+      status == BackupOpStatus.failure && committedCleanupPending;
+
+  String? get pendingCleanupMessage {
+    if (rollbackIncomplete) return null;
+    if (verificationRequired) {
+      return status == BackupOpStatus.success
+          ? '图库恢复已生效，部分导入记录归属待核实，已保留并暂停导入'
+          : '上次恢复仍有导入记录待核实，已保留记录，本次未恢复';
+    }
+    if (rolledBackCleanupPending) {
+      return '原图库已恢复，剩余清理尚未完成，请重启应用继续处理';
+    }
+    if (committedCleanupPending && status == BackupOpStatus.success) {
+      return '图库恢复已生效，剩余清理尚未完成，请重启应用继续处理';
+    }
+    if (blockedByCommittedCleanup) {
+      return '上次恢复已经生效但清理尚未完成，请重启应用处理后重试';
+    }
+    return null;
+  }
 
   static BackupRestoreResult fromRaw(Object? raw) {
     if (raw is! Map) {
@@ -291,10 +323,22 @@ class BackupRestoreResult {
         raw['rollbackIncomplete'] == true ||
         rawCode == 'rollback_incomplete' ||
         rawCode == 'rollback_failed';
+    final verificationRequired = raw['verificationRequired'] == true ||
+        rawCode == 'committed_cleanup_verification_required';
+    final committedPending = verificationRequired ||
+        raw['committedCleanupPending'] == true ||
+        rawCode == 'committed_cleanup_pending';
     return BackupRestoreResult(
-      status: status,
+      status: rollbackIncomplete || rawCode == 'rolled_back_cleanup_pending'
+          ? BackupOpStatus.failure
+          : status,
+      verificationRequired: verificationRequired,
       errorCode: rawCode ?? (rollbackIncomplete ? 'rollback_incomplete' : null),
       rollbackIncomplete: rollbackIncomplete,
+      cleanupPending: raw['cleanupPending'] == true ||
+          committedPending ||
+          rawCode == 'rolled_back_cleanup_pending',
+      committedCleanupPending: committedPending,
     );
   }
 }
@@ -336,6 +380,31 @@ class BackupArchiveService {
   static final BackupArchiveService instance = BackupArchiveService();
 
   final MethodChannel _channel;
+
+  /// Returns an opaque in-memory review handle when legacy records need review.
+  Future<String?> getPendingImportReview() async {
+    try {
+      final result = await _channel.invokeMethod<Object?>('getPendingImportReview');
+      return result is String && result.isNotEmpty ? result : null;
+    } on MissingPluginException {
+      return null;
+    } on PlatformException {
+      return null;
+    }
+  }
+
+  Future<bool> resolvePendingImportReview(String reviewId) async {
+    if (reviewId.isEmpty) return false;
+    try {
+      return await _channel.invokeMethod<Object?>(
+            'resolvePendingImportReview', {'reviewId': reviewId},
+          ) == true;
+    } on MissingPluginException {
+      return false;
+    } on PlatformException {
+      return false;
+    }
+  }
 
   Future<MigrationPreflight> preflightLanMigration({String? exchangeHistoryJson}) async {
     final raw = await _channel.invokeMapMethod<String, Object?>(
@@ -379,7 +448,7 @@ class BackupArchiveService {
       );
       return BackupRestoreResult.fromRaw(raw);
     } on PlatformException catch (error) {
-      return BackupRestoreResult(status: BackupOpStatus.failure, errorCode: error.code);
+      return BackupRestoreResult.fromRaw({'status': 'failure', 'errorCode': _safeErrorCode(error.code)});
     } on MissingPluginException {
       return const BackupRestoreResult(status: BackupOpStatus.failure, errorCode: 'unsupported_platform');
     }
@@ -631,12 +700,7 @@ class BackupArchiveService {
         action: 'restore',
         code: code,
       );
-      return BackupRestoreResult(
-        status: BackupOpStatus.failure,
-        errorCode: code,
-        rollbackIncomplete:
-            code == 'rollback_incomplete' || code == 'rollback_failed',
-      );
+      return BackupRestoreResult.fromRaw({'status': 'failure', 'errorCode': code});
     } on TypeError {
       DiagnosticLogService.instance.record(
         module: 'backup',
