@@ -740,14 +740,39 @@ internal class BackupArchiveController(
         fun recoverIncompleteRestoreIfNeeded(filesDir: File): Boolean =
             BackupArchiveEngine.recoverIncompleteRestoreIfNeeded(filesDir)
 
+        fun hasPendingRestoreTransaction(filesDir: File): Boolean =
+            BackupArchiveEngine.hasPendingRestoreTransaction(filesDir)
+
+        fun inspectPendingRestorePhase(filesDir: File): String? =
+            BackupArchiveEngine.inspectPendingRestorePhase(filesDir)
+
         fun recoverIncompleteRestoreDetailed(
             filesDir: File,
             onInvalidateStateWal: () -> Unit = {},
+            onInvalidateWalCacheOnly: (() -> Unit)? = null,
+            onVaultReplaced: () -> Unit = {},
         ): BackupArchiveEngine.TxRecoveryResult =
             BackupArchiveEngine.recoverIncompleteRestoreDetailed(
                 filesDir = filesDir,
                 onInvalidateStateWal = onInvalidateStateWal,
+                onInvalidateWalCacheOnly = onInvalidateWalCacheOnly,
+                onVaultReplaced = onVaultReplaced,
             )
+
+        internal fun buildCommitRestorePayload(
+            outcome: BackupArchiveEngine.TxRecoveryResult,
+        ): Map<String, Any> =
+            if (outcome.status == BackupArchiveEngine.TxRecoveryStatus.COMMITTED_CLEANUP_PENDING) {
+                mapOf(
+                    "status" to "success",
+                    "cleanupPending" to true,
+                    "committedCleanupPending" to true,
+                    "errorCode" to BackupArchiveEngine.CODE_COMMITTED_CLEANUP_PENDING,
+                    "failedCleanupCount" to outcome.failedItems.size,
+                )
+            } else {
+                mapOf("status" to "success")
+            }
 
         /**
          * 立即清理暂存目录中所有非在途的已解密明文 ZIP（`*.decrypted.withyou`）。
@@ -1059,6 +1084,7 @@ internal class BackupArchiveController(
         try {
             backupExecutor.execute {
                 val sessionId = UUID.randomUUID().toString()
+                var commitOutcome: BackupArchiveEngine.TxRecoveryResult? = null
                 try {
                     transport.receive(raw, { socket ->
                         migrationSocket = socket
@@ -1066,7 +1092,7 @@ internal class BackupArchiveController(
                     }) { input, passphrase ->
                         val (_, archive) = Wye1CryptoStream.openDecryptingInputStream(input, passphrase, filesDir.usableSpace)
                         archive.use {
-                            BackupArchiveEngine.commitRestoreArchive(
+                            commitOutcome = BackupArchiveEngine.commitRestoreArchive(
                                 archiveFile = null,
                                 archiveInput = archive,
                                 filesDir = filesDir,
@@ -1112,16 +1138,32 @@ internal class BackupArchiveController(
                         }
                     }
                     runCatching { onClearThumbCache() }
-                    postResult(result, mapOf("status" to "success"))
+                    val finalOutcome = commitOutcome
+                        ?: BackupArchiveEngine.TxRecoveryResult(BackupArchiveEngine.TxRecoveryStatus.CLEANED_COMMITTED)
+                    if (finalOutcome.status == BackupArchiveEngine.TxRecoveryStatus.COMMITTED_CLEANUP_PENDING) {
+                        ErrorClassifier.DiagnosticRing.record(
+                            "backup",
+                            "receive_lan_migration",
+                            BackupArchiveEngine.CODE_COMMITTED_CLEANUP_PENDING,
+                        )
+                    } else {
+                        ErrorClassifier.DiagnosticRing.record("backup", "receive_lan_migration", "ok")
+                    }
+                    postResult(result, buildCommitRestorePayload(finalOutcome))
                 } catch (error: Exception) {
                     val cause = error.cause as? BackupArchiveEngine.BackupException
                         ?: error as? BackupArchiveEngine.BackupException
                     val code = cause?.errorCode ?: ErrorClassifier.classify(error, "io_error")
-                    postResult(result, mapOf(
+                    val failureMap = mutableMapOf<String, Any>(
                         "status" to if (migrationSendCancelled) "cancelled" else "failure",
                         "errorCode" to code,
                         "rollbackIncomplete" to (code == ErrorClassifier.CODE_ROLLBACK_INCOMPLETE),
-                    ))
+                    )
+                    if (code == BackupArchiveEngine.CODE_COMMITTED_CLEANUP_PENDING) {
+                        failureMap["cleanupPending"] = true
+                        failureMap["committedCleanupPending"] = true
+                    }
+                    postResult(result, failureMap)
                 } finally {
                     migrationSocket = null
                     runningInBackground = false
@@ -1533,7 +1575,7 @@ internal class BackupArchiveController(
 
                     val sandboxDir = File(restoreTmpRoot, sessionId)
                     val rollbackDir = File(rollbackTmpRoot, sessionId)
-                    BackupArchiveEngine.commitRestoreArchive(
+                    val commitOutcome = BackupArchiveEngine.commitRestoreArchive(
                         archiveFile = archiveToCommit,
                         filesDir = filesDir,
                         sandboxDir = sandboxDir,
@@ -1599,8 +1641,16 @@ internal class BackupArchiveController(
                         onClearThumbCache()
                     } catch (_: Exception) {
                     }
-                    ErrorClassifier.DiagnosticRing.record("backup", "commit_restore", "ok")
-                    postResult(result, mapOf("status" to "success"))
+                    if (commitOutcome.status == BackupArchiveEngine.TxRecoveryStatus.COMMITTED_CLEANUP_PENDING) {
+                        ErrorClassifier.DiagnosticRing.record(
+                            "backup",
+                            "commit_restore",
+                            BackupArchiveEngine.CODE_COMMITTED_CLEANUP_PENDING,
+                        )
+                    } else {
+                        ErrorClassifier.DiagnosticRing.record("backup", "commit_restore", "ok")
+                    }
+                    postResult(result, buildCommitRestorePayload(commitOutcome))
                 } catch (error: BackupArchiveEngine.BackupException) {
                     ErrorClassifier.DiagnosticRing.record("backup", "commit_restore", error.errorCode)
                     val failureMap = mutableMapOf<String, Any>(
@@ -1615,6 +1665,10 @@ internal class BackupArchiveController(
                     }
                     if (error.errorCode == ErrorClassifier.CODE_ROLLBACK_INCOMPLETE) {
                         failureMap["rollbackIncomplete"] = true
+                    }
+                    if (error.errorCode == BackupArchiveEngine.CODE_COMMITTED_CLEANUP_PENDING) {
+                        failureMap["cleanupPending"] = true
+                        failureMap["committedCleanupPending"] = true
                     }
                     postResult(result, failureMap)
                 } catch (t: Throwable) {
@@ -1631,6 +1685,10 @@ internal class BackupArchiveController(
                     )
                     if (code == ErrorClassifier.CODE_ROLLBACK_INCOMPLETE) {
                         failureMap["rollbackIncomplete"] = true
+                    }
+                    if (code == BackupArchiveEngine.CODE_COMMITTED_CLEANUP_PENDING) {
+                        failureMap["cleanupPending"] = true
+                        failureMap["committedCleanupPending"] = true
                     }
                     postResult(result, failureMap)
                 } finally {

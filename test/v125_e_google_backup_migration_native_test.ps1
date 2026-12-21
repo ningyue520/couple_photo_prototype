@@ -497,6 +497,405 @@ object V125EGoogleBackupMigrationNativeTest {
                 forgedRejected = (e.errorCode == "corrupt_archive")
             }
             check("C5: Forged archive carrying import_report_history.json rejected", forgedRejected)
+
+            // === Case 6 (E-R1 Red/Green): Cleanup failure must NOT report CLEANED_COMMITTED or delete new Library B records on replay ===
+            // 6a. Non-empty directory at import_triage_state.json.tmp simulates cleanup failure -> replay must protect Library B records
+            run {
+                val devR1a = File(root, "c6a_er1_dir_fail").apply { mkdirs() }
+                seedLibrary(devR1a, "libB", withVault = false, withImportArtifacts = true)
+                val rbDir = File(root, "c6a_rb").apply {
+                    mkdirs()
+                    File(this, "library_state.json").writeText("""{"old":"libA"}""", StandardCharsets.UTF_8)
+                }
+                // Replace import_triage_state.json.tmp with a non-empty directory so File.delete() fails (mirrors Codex fault injection)
+                val blocker = File(devR1a, "import_triage_state.json.tmp")
+                blocker.delete()
+                blocker.mkdirs()
+                File(blocker, "locked_child.dat").writeText("block", StandardCharsets.UTF_8)
+
+                val txFileR1a = File(devR1a, BackupArchiveEngine.RESTORE_TX_FILE_NAME)
+                txFileR1a.writeText(
+                    """{"sessionId":"er1_s6a","phase":"COMMITTED","rollbackDir":"${rbDir.absolutePath.replace("\\", "\\\\")}","replaceVault":false,"touchedItems":[],"backedUpItems":[]}""",
+                    StandardCharsets.UTF_8,
+                )
+
+                var walCalls = 0
+                val res1 = BackupArchiveEngine.recoverIncompleteRestoreDetailed(
+                    filesDir = devR1a,
+                    onInvalidateStateWal = { walCalls++ },
+                )
+                check(
+                    "C6a-1: Cleanup failure MUST return COMMITTED_CLEANUP_PENDING, completedCleanly=false, keep txFile, and still invalidate cache",
+                    res1.status == BackupArchiveEngine.TxRecoveryStatus.COMMITTED_CLEANUP_PENDING &&
+                        res1.isCommitted &&
+                        res1.cleanupPending &&
+                        !res1.completedCleanly &&
+                        res1.errorCode == BackupArchiveEngine.CODE_COMMITTED_CLEANUP_PENDING &&
+                        "import_triage_state.json.tmp" in res1.failedItems &&
+                        res1.txFileRemaining &&
+                        txFileR1a.isFile &&
+                        walCalls == 1 &&
+                        !File(devR1a, "import_report_history.json").exists() &&
+                        !File(devR1a, "import_triage_state.json").exists() &&
+                        File(devR1a, "media_imports").listFiles()?.isEmpty() != false,
+                    "status=${res1.status} completedCleanly=${res1.completedCleanly} errorCode=${res1.errorCode} failed=${res1.failedItems} txExists=${txFileR1a.exists()} walCalls=$walCalls",
+                )
+
+                // Remove fault fixture and write brand-new Library B import report, triage, and native journal
+                blocker.deleteRecursively()
+                val newRepBytes = """{"version":1,"batches":[{"batchId":"b_new_libB","targetAlbumId":"alb_libB","createdAtMs":2000,"finished":true,"items":[],"chunks":[]}]}""".toByteArray(StandardCharsets.UTF_8)
+                val newTriBytes = """{"version":1,"batches":[{"id":"t_new_libB","createdAtMs":2000,"photos":["photo_libB_1"],"completed":[]}]}""".toByteArray(StandardCharsets.UTF_8)
+                val newJnlBytes = """{"operationId":"33333333-3333-4333-8333-333333333333","state":"ready","items":[]}""".toByteArray(StandardCharsets.UTF_8)
+                val newRepFile = File(devR1a, "import_report_history.json").apply { writeBytes(newRepBytes) }
+                val newTriFile = File(devR1a, "import_triage_state.json").apply { writeBytes(newTriBytes) }
+                val newJnlDir = File(devR1a, "media_imports").apply { mkdirs() }
+                val newJnlFile = File(newJnlDir, "33333333-3333-4333-8333-333333333333.json").apply { writeBytes(newJnlBytes) }
+
+                val res2 = BackupArchiveEngine.recoverIncompleteRestoreDetailed(
+                    filesDir = devR1a,
+                    onInvalidateStateWal = { walCalls++ },
+                )
+                val res3 = BackupArchiveEngine.recoverIncompleteRestoreDetailed(filesDir = devR1a)
+                check(
+                    "C6a-2: Retry recovery cleans tx cleanly while preserving Library B new report, triage, and native journal (3rd boot NO_TX)",
+                    res2.status == BackupArchiveEngine.TxRecoveryStatus.CLEANED_COMMITTED &&
+                        res2.completedCleanly &&
+                        !res2.txFileRemaining &&
+                        !txFileR1a.exists() &&
+                        res3.status == BackupArchiveEngine.TxRecoveryStatus.NO_TX &&
+                        walCalls == 1 &&
+                        newRepFile.isFile && newRepFile.readBytes().contentEquals(newRepBytes) &&
+                        newTriFile.isFile && newTriFile.readBytes().contentEquals(newTriBytes) &&
+                        newJnlFile.isFile && newJnlFile.readBytes().contentEquals(newJnlBytes),
+                    "status=${res2.status} status3=${res3.status} txExists=${txFileR1a.exists()} walCalls=$walCalls rep=${newRepFile.exists()} tri=${newTriFile.exists()} jnl=${newJnlFile.exists()}",
+                )
+            }
+
+            // 6b. Rollback directory delete failure (OS file handle lock) -> pending status, retry protects Library B records
+            run {
+                val devR1b = File(root, "c6b_er1_rb_fail").apply { mkdirs() }
+                seedLibrary(devR1b, "libB", withVault = false, withImportArtifacts = true)
+                val rbDir = File(root, "c6b_rb").apply { mkdirs() }
+                val lockedRbFile = File(rbDir, "library_state.json").apply { writeText("""{"old":"libA"}""", StandardCharsets.UTF_8) }
+                val txFileR1b = File(devR1b, BackupArchiveEngine.RESTORE_TX_FILE_NAME)
+                txFileR1b.writeText(
+                    """{"sessionId":"er1_s6b","phase":"COMMITTED","rollbackDir":"${rbDir.absolutePath.replace("\\", "\\\\")}","replaceVault":false,"touchedItems":[],"backedUpItems":[]}""",
+                    StandardCharsets.UTF_8,
+                )
+
+                val lockRaf = java.io.RandomAccessFile(lockedRbFile, "rw")
+                val res1 = try {
+                    BackupArchiveEngine.recoverIncompleteRestoreDetailed(filesDir = devR1b)
+                } finally {
+                    lockRaf.close()
+                }
+                check(
+                    "C6b-1: Rollback dir deletion failure returns COMMITTED_CLEANUP_PENDING with completedCleanly=false",
+                    res1.status == BackupArchiveEngine.TxRecoveryStatus.COMMITTED_CLEANUP_PENDING &&
+                        !res1.completedCleanly &&
+                        "rollback_dir" in res1.failedItems &&
+                        txFileR1b.isFile &&
+                        rbDir.exists(),
+                    "status=${res1.status} completedCleanly=${res1.completedCleanly} failed=${res1.failedItems} txExists=${txFileR1b.exists()} rbExists=${rbDir.exists()}",
+                )
+
+                val newRepFile = File(devR1b, "import_report_history.json").apply { writeText("""{"version":1,"batches":[{"batchId":"b_rb_new"}]}""", StandardCharsets.UTF_8) }
+                val newTriFile = File(devR1b, "import_triage_state.json").apply { writeText("""{"version":1,"batches":[{"id":"t_rb_new"}]}""", StandardCharsets.UTF_8) }
+                val newJnlFile = File(File(devR1b, "media_imports").apply { mkdirs() }, "44444444-4444-4444-8444-444444444444.json").apply {
+                    writeText("""{"operationId":"44444444-4444-4444-8444-444444444444","state":"ready"}""", StandardCharsets.UTF_8)
+                }
+
+                val res2 = BackupArchiveEngine.recoverIncompleteRestoreDetailed(filesDir = devR1b)
+                check(
+                    "C6b-2: After rollback dir unlocks, retry cleans rollbackDir+tx and preserves Library B records",
+                    res2.status == BackupArchiveEngine.TxRecoveryStatus.CLEANED_COMMITTED &&
+                        res2.completedCleanly &&
+                        !txFileR1b.exists() &&
+                        !rbDir.exists() &&
+                        newRepFile.isFile && newTriFile.isFile && newJnlFile.isFile,
+                    "status=${res2.status} txExists=${txFileR1b.exists()} rbExists=${rbDir.exists()} rep=${newRepFile.exists()} tri=${newTriFile.exists()} jnl=${newJnlFile.exists()}",
+                )
+            }
+
+            // 6c. Transaction log delete failure (OS handle lock on restore_tx.json) -> pending status + sidecar protects Library B records
+            run {
+                val devR1c = File(root, "c6c_er1_tx_fail").apply { mkdirs() }
+                seedLibrary(devR1c, "libB", withVault = false, withImportArtifacts = true)
+                val rbDir = File(root, "c6c_rb").apply { mkdirs() }
+                val txFileR1c = File(devR1c, BackupArchiveEngine.RESTORE_TX_FILE_NAME)
+                txFileR1c.writeText(
+                    """{"sessionId":"er1_s6c","phase":"COMMITTED","rollbackDir":"${rbDir.absolutePath.replace("\\", "\\\\")}","replaceVault":false,"touchedItems":[],"backedUpItems":[]}""",
+                    StandardCharsets.UTF_8,
+                )
+
+                val txLock = java.io.RandomAccessFile(txFileR1c, "rw")
+                val res1 = try {
+                    BackupArchiveEngine.recoverIncompleteRestoreDetailed(filesDir = devR1c)
+                } finally {
+                    txLock.close()
+                }
+                check(
+                    "C6c-1: txFile.delete() failure returns COMMITTED_CLEANUP_PENDING with completedCleanly=false",
+                    res1.status == BackupArchiveEngine.TxRecoveryStatus.COMMITTED_CLEANUP_PENDING &&
+                        !res1.completedCleanly &&
+                        BackupArchiveEngine.RESTORE_TX_FILE_NAME in res1.failedItems &&
+                        txFileR1c.isFile,
+                    "status=${res1.status} completedCleanly=${res1.completedCleanly} failed=${res1.failedItems} txExists=${txFileR1c.exists()}",
+                )
+
+                val newRepFile = File(devR1c, "import_report_history.json").apply { writeText("""{"version":1,"batches":[{"batchId":"b_tx_new"}]}""", StandardCharsets.UTF_8) }
+                val newTriFile = File(devR1c, "import_triage_state.json").apply { writeText("""{"version":1,"batches":[{"id":"t_tx_new"}]}""", StandardCharsets.UTF_8) }
+                val newJnlFile = File(File(devR1c, "media_imports").apply { mkdirs() }, "55555555-5555-4555-8555-555555555555.json").apply {
+                    writeText("""{"operationId":"55555555-5555-4555-8555-555555555555","state":"ready"}""", StandardCharsets.UTF_8)
+                }
+
+                val res2 = BackupArchiveEngine.recoverIncompleteRestoreDetailed(filesDir = devR1c)
+                check(
+                    "C6c-2: After txFile unlocks, retry removes txFile+sidecar and preserves Library B new records",
+                    res2.status == BackupArchiveEngine.TxRecoveryStatus.CLEANED_COMMITTED &&
+                        res2.completedCleanly &&
+                        !txFileR1c.exists() &&
+                        !File(devR1c, BackupArchiveEngine.RESTORE_TX_PROGRESS_FILE_NAME).exists() &&
+                        newRepFile.isFile && newTriFile.isFile && newJnlFile.isFile,
+                    "status=${res2.status} txExists=${txFileR1c.exists()} rep=${newRepFile.exists()} tri=${newTriFile.exists()} jnl=${newJnlFile.exists()}",
+                )
+            }
+
+            // 6d. Normal commitRestoreArchive path: post-commit cleanup / txFile delete failure MUST NOT roll back Library B,
+            // MUST return COMMITTED_CLEANUP_PENDING, MUST isolate old Library A artifacts immediately, and MUST protect new Library B records on retry.
+            run {
+                val devR1d = File(root, "c6d_commit_cleanup_fail").apply { mkdirs() }
+                seedLibrary(devR1d, "libA", withVault = true, withImportArtifacts = true)
+                val rbDirD = File(root, "c6d_rb")
+                var walCalls = 0
+                val commitRes = BackupArchiveEngine.commitRestoreArchive(
+                    archiveFile = archiveB,
+                    filesDir = devR1d,
+                    sandboxDir = File(root, "c6d_sb"),
+                    rollbackDir = rbDirD,
+                    availableSpaceBytes = 512L * 1024L * 1024L,
+                    imageValidator = { it.isFile && it.length() > 4 },
+                    replaceLocalVault = false,
+                    sessionId = "er1_s6d",
+                    onInvalidateStateWal = { walCalls++ },
+                    cleanupFailureHook = { label -> label == "delete:.tx_import_artifacts" || label == "delete:rollback_dir" },
+                )
+                val txFileD = File(devR1d, BackupArchiveEngine.RESTORE_TX_FILE_NAME)
+                check(
+                    "C6d-1: Normal commit with quarantine/rollback cleanup failure returns COMMITTED_CLEANUP_PENDING without rolling back Library B",
+                    commitRes.status == BackupArchiveEngine.TxRecoveryStatus.COMMITTED_CLEANUP_PENDING &&
+                        !commitRes.completedCleanly &&
+                        commitRes.isCommitted &&
+                        walCalls == 1 &&
+                        txFileD.isFile &&
+                        sha256(File(devR1d, "user_photos/libB_still.photo")) == hashesB["still"] &&
+                        !File(devR1d, "user_photos/libA_still.photo").exists() &&
+                        !File(devR1d, "import_report_history.json").exists() &&
+                        !File(devR1d, "import_triage_state.json").exists() &&
+                        !File(devR1d, "media_imports").exists(),
+                    "status=${commitRes.status} failed=${commitRes.failedItems} walCalls=$walCalls txExists=${txFileD.exists()} oldRep=${File(devR1d, "import_report_history.json").exists()}",
+                )
+
+                // Write new Library B report, triage, and journal while cleanup is still pending
+                val bRep = File(devR1d, "import_report_history.json").apply { writeText("""{"version":1,"batches":[{"batchId":"b_commit_pending"}]}""", StandardCharsets.UTF_8) }
+                val bTri = File(devR1d, "import_triage_state.json").apply { writeText("""{"version":1,"batches":[{"id":"t_commit_pending"}]}""", StandardCharsets.UTF_8) }
+                val bJnl = File(File(devR1d, "media_imports").apply { mkdirs() }, "66666666-6666-4666-8666-666666666666.json").apply {
+                    writeText("""{"operationId":"66666666-6666-4666-8666-666666666666","state":"ready"}""", StandardCharsets.UTF_8)
+                }
+
+                // Write-gate check: starting another restore while previous cleanup still fails MUST be rejected without clobbering txFile
+                var gateBlockedCode: String? = null
+                try {
+                    BackupArchiveEngine.commitRestoreArchive(
+                        archiveFile = archiveB,
+                        filesDir = devR1d,
+                        sandboxDir = File(root, "c6d_sb2"),
+                        rollbackDir = File(root, "c6d_rb2"),
+                        availableSpaceBytes = 512L * 1024L * 1024L,
+                        imageValidator = { it.isFile && it.length() > 4 },
+                        sessionId = "er1_s6d_second",
+                        cleanupFailureHook = { label -> label == "delete:.tx_import_artifacts" || label == "delete:rollback_dir" },
+                    )
+                } catch (e: BackupArchiveEngine.BackupException) {
+                    gateBlockedCode = e.errorCode
+                }
+                check(
+                    "C6d-2: Write gate blocks new restore while previous COMMITTED cleanup still fails (never clobbers txFile)",
+                    gateBlockedCode == BackupArchiveEngine.CODE_COMMITTED_CLEANUP_PENDING &&
+                        txFileD.isFile &&
+                        JSONObject(txFileD.readText(StandardCharsets.UTF_8)).optString("sessionId") == "er1_s6d",
+                    "gateBlockedCode=$gateBlockedCode txExists=${txFileD.exists()}",
+                )
+
+                // Retry #1: rollback cleanup passes, inject txFile.delete() failure
+                val retry1 = BackupArchiveEngine.recoverIncompleteRestoreDetailed(
+                    filesDir = devR1d,
+                    onInvalidateStateWal = { walCalls++ },
+                    cleanupFailureHook = { label -> label == "delete:restore_tx.json" },
+                )
+                check(
+                    "C6d-3: Retry with txFile delete failure stays COMMITTED_CLEANUP_PENDING and protects Library B records",
+                    retry1.status == BackupArchiveEngine.TxRecoveryStatus.COMMITTED_CLEANUP_PENDING &&
+                        !retry1.completedCleanly &&
+                        BackupArchiveEngine.RESTORE_TX_FILE_NAME in retry1.failedItems &&
+                        txFileD.isFile &&
+                        !rbDirD.exists() &&
+                        walCalls == 1 &&
+                        bRep.isFile && bTri.isFile && bJnl.isFile,
+                    "status=${retry1.status} failed=${retry1.failedItems} rbExists=${rbDirD.exists()} walCalls=$walCalls",
+                )
+
+                // Retry #2: all failures cleared -> CLEANED_COMMITTED and Library B records intact
+                val retry2 = BackupArchiveEngine.recoverIncompleteRestoreDetailed(
+                    filesDir = devR1d,
+                    onInvalidateStateWal = { walCalls++ },
+                )
+                check(
+                    "C6d-4: Final retry converges to CLEANED_COMMITTED while preserving all Library B records",
+                    retry2.status == BackupArchiveEngine.TxRecoveryStatus.CLEANED_COMMITTED &&
+                        retry2.completedCleanly &&
+                        !txFileD.exists() &&
+                        walCalls == 1 &&
+                        bRep.isFile && bTri.isFile && bJnl.isFile,
+                    "status=${retry2.status} txExists=${txFileD.exists()} walCalls=$walCalls rep=${bRep.exists()} tri=${bTri.exists()} jnl=${bJnl.exists()}",
+                )
+            }
+
+            // 6e. Directory enumeration failure (listFiles == null) MUST NOT skip cache invalidation or report CLEANED_COMMITTED
+            run {
+                val devR1e = File(root, "c6e_enum_fail").apply { mkdirs() }
+                seedLibrary(devR1e, "libA", withVault = false, withImportArtifacts = true)
+                val rbDirE = File(root, "c6e_rb").apply { mkdirs() }
+                val txFileE = File(devR1e, BackupArchiveEngine.RESTORE_TX_FILE_NAME)
+                txFileE.writeText(
+                    """{"sessionId":"er1_s6e","phase":"COMMITTED","rollbackDir":"${rbDirE.absolutePath.replace("\\", "\\\\")}","replaceVault":false,"touchedItems":[],"backedUpItems":[]}""",
+                    StandardCharsets.UTF_8,
+                )
+                var walCalls = 0
+                val resEnumFail = BackupArchiveEngine.recoverIncompleteRestoreDetailed(
+                    filesDir = devR1e,
+                    onInvalidateStateWal = { walCalls++ },
+                    cleanupFailureHook = { label -> label == "list:filesDir" || label == "list:media_imports" },
+                )
+                check(
+                    "C6e-1: Directory listing failure keeps COMMITTED_CLEANUP_PENDING and NEVER skips cache invalidation",
+                    resEnumFail.status == BackupArchiveEngine.TxRecoveryStatus.COMMITTED_CLEANUP_PENDING &&
+                        !resEnumFail.completedCleanly &&
+                        "list:filesDir" in resEnumFail.failedItems &&
+                        "list:media_imports" in resEnumFail.failedItems &&
+                        walCalls == 1 &&
+                        txFileE.isFile,
+                    "status=${resEnumFail.status} failed=${resEnumFail.failedItems} walCalls=$walCalls txExists=${txFileE.exists()}",
+                )
+                val resRecovered = BackupArchiveEngine.recoverIncompleteRestoreDetailed(
+                    filesDir = devR1e,
+                    onInvalidateStateWal = { walCalls++ },
+                )
+                check(
+                    "C6e-2: Once directory listing succeeds, leftover old journals are cleared and tx converges to CLEANED_COMMITTED",
+                    resRecovered.status == BackupArchiveEngine.TxRecoveryStatus.CLEANED_COMMITTED &&
+                        resRecovered.completedCleanly &&
+                        !txFileE.exists() &&
+                        walCalls == 1 &&
+                        File(devR1e, "media_imports").listFiles()?.isEmpty() != false,
+                    "status=${resRecovered.status} txExists=${txFileE.exists()} walCalls=$walCalls",
+                )
+            }
+
+            // 6f. Legacy tx where old import_report_history.json failed deletion, then Library B overwrites it with new content -> fingerprint guard protects new report
+            run {
+                val devR1f = File(root, "c6f_overwrite_guard").apply { mkdirs() }
+                seedLibrary(devR1f, "libA", withVault = false, withImportArtifacts = true)
+                val rbDirF = File(root, "c6f_rb").apply { mkdirs() }
+                val txFileF = File(devR1f, BackupArchiveEngine.RESTORE_TX_FILE_NAME)
+                txFileF.writeText(
+                    """{"sessionId":"er1_s6f","phase":"COMMITTED","rollbackDir":"${rbDirF.absolutePath.replace("\\", "\\\\")}","replaceVault":false,"touchedItems":[],"backedUpItems":[]}""",
+                    StandardCharsets.UTF_8,
+                )
+                val r1 = BackupArchiveEngine.recoverIncompleteRestoreDetailed(
+                    filesDir = devR1f,
+                    cleanupFailureHook = { label -> label == "delete:import_report_history.json" },
+                )
+                val newBReport = """{"version":1,"batches":[{"batchId":"b_overwritten_by_libB","targetAlbumId":"alb_libB"}]}"""
+                File(devR1f, "import_report_history.json").writeText(newBReport, StandardCharsets.UTF_8)
+                val r2 = BackupArchiveEngine.recoverIncompleteRestoreDetailed(filesDir = devR1f)
+                check(
+                    "C6f: Fingerprint guard prevents deleting import_report_history.json after Library B overwrote it with new content",
+                    r1.status == BackupArchiveEngine.TxRecoveryStatus.COMMITTED_CLEANUP_PENDING &&
+                        r2.status == BackupArchiveEngine.TxRecoveryStatus.CLEANED_COMMITTED &&
+                        !txFileF.exists() &&
+                        File(devR1f, "import_report_history.json").readText(StandardCharsets.UTF_8) == newBReport,
+                    "r1=${r1.status} r2=${r2.status} exists=${File(devR1f, "import_report_history.json").exists()}",
+                )
+            }
+
+            // 6g. New transaction SWAP_FILES crash -> cold-start rollback restores quarantined Library A import artifacts intact;
+            // ROLLED_BACK cleanup failure returns ROLLED_BACK_CLEANUP_PENDING and converges cleanly on retry.
+            run {
+                val devR1g = File(root, "c6g_swap_crash_rb_cleanup").apply { mkdirs() }
+                val hashesG = seedLibrary(devR1g, "libA", withVault = true, withImportArtifacts = true)
+                val origRep = File(devR1g, "import_report_history.json").readBytes()
+                val origTri = File(devR1g, "import_triage_state.json").readBytes()
+                val origJnl = File(devR1g, "media_imports/11111111-1111-4111-8111-111111111111.json").readBytes()
+                val rbDirG = File(root, "c6g_rb")
+
+                BackupArchiveEngine.commitRestoreArchive(
+                    archiveFile = archiveB,
+                    filesDir = devR1g,
+                    sandboxDir = File(root, "c6g_sb"),
+                    rollbackDir = rbDirG,
+                    availableSpaceBytes = 512L * 1024L * 1024L,
+                    imageValidator = { it.isFile && it.length() > 4 },
+                    replaceLocalVault = false,
+                    sessionId = "er1_s6g",
+                    simulateCrashBeforeCommit = true,
+                )
+                val txFileG = File(devR1g, BackupArchiveEngine.RESTORE_TX_FILE_NAME)
+                val midPhase = JSONObject(txFileG.readText(StandardCharsets.UTF_8)).optString("phase")
+                val midIsLibB = sha256(File(devR1g, "user_photos/libB_still.photo")) == hashesB["still"]
+
+                var cacheOnlyCalls = 0
+                var destructiveCalls = 0
+                val rbPending = BackupArchiveEngine.recoverIncompleteRestoreDetailed(
+                    filesDir = devR1g,
+                    onInvalidateStateWal = { destructiveCalls++ },
+                    onInvalidateWalCacheOnly = { cacheOnlyCalls++ },
+                    cleanupFailureHook = { label -> label == "delete:rollback_dir" },
+                )
+                check(
+                    "C6g-1: SWAP_FILES cold rollback restores Library A media + quarantined import artifacts, returns ROLLED_BACK_CLEANUP_PENDING on rollbackDir delete fail",
+                    midPhase == BackupArchiveEngine.TX_PHASE_SWAP_FILES &&
+                        midIsLibB &&
+                        rbPending.status == BackupArchiveEngine.TxRecoveryStatus.ROLLED_BACK_CLEANUP_PENDING &&
+                        rbPending.isRolledBack &&
+                        !rbPending.completedCleanly &&
+                        destructiveCalls == 0 &&
+                        cacheOnlyCalls == 1 &&
+                        sha256(File(devR1g, "user_photos/libA_still.photo")) == hashesG["still"] &&
+                        File(devR1g, "import_report_history.json").readBytes().contentEquals(origRep) &&
+                        File(devR1g, "import_triage_state.json").readBytes().contentEquals(origTri) &&
+                        File(devR1g, "media_imports/11111111-1111-4111-8111-111111111111.json").readBytes().contentEquals(origJnl),
+                    "midPhase=$midPhase status=${rbPending.status} destructive=$destructiveCalls cacheOnly=$cacheOnlyCalls",
+                )
+
+                val rbDone = BackupArchiveEngine.recoverIncompleteRestoreDetailed(
+                    filesDir = devR1g,
+                    onInvalidateStateWal = { destructiveCalls++ },
+                    onInvalidateWalCacheOnly = { cacheOnlyCalls++ },
+                )
+                check(
+                    "C6g-2: Retry cleans ROLLED_BACK_CLEANUP_PENDING to ROLLED_BACK with Library A artifacts intact",
+                    rbDone.status == BackupArchiveEngine.TxRecoveryStatus.ROLLED_BACK &&
+                        rbDone.completedCleanly &&
+                        !txFileG.exists() &&
+                        !rbDirG.exists() &&
+                        destructiveCalls == 0 &&
+                        File(devR1g, "import_report_history.json").readBytes().contentEquals(origRep) &&
+                        File(devR1g, "import_triage_state.json").readBytes().contentEquals(origTri) &&
+                        File(devR1g, "media_imports/11111111-1111-4111-8111-111111111111.json").readBytes().contentEquals(origJnl),
+                    "status=${rbDone.status} txExists=${txFileG.exists()} rbExists=${rbDirG.exists()}",
+                )
+            }
         } finally {
             println("SUMMARY: passed=$passed failed=$failed")
         }

@@ -184,4 +184,77 @@ class V125EGoogleBackupMigrationJvmTest {
             source.contains(".setLevel("),
         )
     }
+
+    @Test
+    fun txRecoveryResultAndControllerPayloadDistinguishCommittedCleanupPending() {
+        val clean = BackupArchiveEngine.TxRecoveryResult(
+            status = BackupArchiveEngine.TxRecoveryStatus.CLEANED_COMMITTED,
+            walInvalidated = true,
+            txFileRemaining = false,
+        )
+        assertTrue(clean.handled)
+        assertTrue(clean.completedCleanly)
+        assertTrue(clean.isCommitted)
+        assertFalse(clean.cleanupPending)
+        val cleanPayload = BackupArchiveController.buildCommitRestorePayload(clean)
+        assertEquals("success", cleanPayload["status"])
+        assertFalse(cleanPayload.containsKey("cleanupPending"))
+
+        val pending = BackupArchiveEngine.TxRecoveryResult(
+            status = BackupArchiveEngine.TxRecoveryStatus.COMMITTED_CLEANUP_PENDING,
+            errorCode = BackupArchiveEngine.CODE_COMMITTED_CLEANUP_PENDING,
+            failedItems = listOf("import_triage_state.json.tmp", "restore_tx.json"),
+            walInvalidated = true,
+            txFileRemaining = true,
+        )
+        assertTrue(pending.handled)
+        assertFalse(pending.completedCleanly)
+        assertTrue(pending.isCommitted)
+        assertTrue(pending.cleanupPending)
+        val pendingPayload = BackupArchiveController.buildCommitRestorePayload(pending)
+        assertEquals("success", pendingPayload["status"])
+        assertEquals(true, pendingPayload["cleanupPending"])
+        assertEquals(true, pendingPayload["committedCleanupPending"])
+        assertEquals(BackupArchiveEngine.CODE_COMMITTED_CLEANUP_PENDING, pendingPayload["errorCode"])
+        assertEquals(2, pendingPayload["failedCleanupCount"])
+
+        val rolledBackPending = BackupArchiveEngine.TxRecoveryResult(
+            status = BackupArchiveEngine.TxRecoveryStatus.ROLLED_BACK_CLEANUP_PENDING,
+            errorCode = BackupArchiveEngine.CODE_ROLLED_BACK_CLEANUP_PENDING,
+            failedItems = listOf("rollback_dir"),
+            txFileRemaining = true,
+        )
+        assertTrue(rolledBackPending.handled)
+        assertFalse(rolledBackPending.completedCleanly)
+        assertTrue(rolledBackPending.isRolledBack)
+        assertFalse(rolledBackPending.isCommitted)
+        assertTrue(rolledBackPending.cleanupPending)
+
+        val leakedTx = BackupArchiveEngine.TxRecoveryResult(
+            status = BackupArchiveEngine.TxRecoveryStatus.CLEANED_COMMITTED,
+            txFileRemaining = true,
+        )
+        assertFalse("Remaining tx file must never report completedCleanly=true", leakedTx.completedCleanly)
+    }
+
+    @Test
+    fun backupPolicyExcludesTxProgressSidecarAndQuarantineNames() {
+        assertFalse(BackupArchivePolicy.isSafeArchiveEntryPath(BackupArchiveEngine.RESTORE_TX_PROGRESS_FILE_NAME))
+        assertFalse(BackupArchivePolicy.isSafeArchiveEntryPath(BackupArchiveEngine.TX_IMPORT_QUARANTINE_DIR_NAME))
+        assertFalse(BackupArchivePolicy.isSafeArchiveEntryPath("${BackupArchiveEngine.TX_IMPORT_QUARANTINE_DIR_NAME}/import_report_history.json"))
+        assertTrue(BackupArchiveEngine.isLocalImportArtifactTopLevelName("import_report_history.json"))
+        assertTrue(BackupArchiveEngine.isLocalImportArtifactTopLevelName("import_triage_state.json.tmp"))
+        assertTrue(BackupArchiveEngine.isLocalImportArtifactTopLevelName("import_report_history.json.abc.tmp"))
+        assertTrue(BackupArchiveEngine.isLocalImportArtifactTopLevelName("media_imports"))
+        assertFalse(BackupArchiveEngine.isLocalImportArtifactTopLevelName("library_state.json"))
+        assertFalse(BackupArchiveEngine.isLocalImportArtifactTopLevelName("user_photos"))
+        assertEquals(
+            BackupArchiveEngine.CODE_COMMITTED_CLEANUP_PENDING,
+            ErrorClassifier.sanitizeToken(BackupArchiveEngine.CODE_COMMITTED_CLEANUP_PENDING),
+        )
+        assertEquals(
+            BackupArchiveEngine.CODE_ROLLED_BACK_CLEANUP_PENDING,
+            ErrorClassifier.sanitizeToken(BackupArchiveEngine.CODE_ROLLED_BACK_CLEANUP_PENDING),
+        )
+    }
 }
