@@ -1072,6 +1072,13 @@ extension CoupleSpaceStorePart02 on CoupleSpaceStore {
       final processed = transport is LanRealtimeTransport
           ? transport.processedBeforeSnapshot()
           : const <SyncEnvelopeV1>[];
+      final reconcileCommitToken = transport is LanRealtimeTransport &&
+              transport.hasInboundGap &&
+              !_hasPendingRemoteProjections
+          ? transport.captureReadyReconcileCommit(
+              authorizedPeers: _authorizedLanReconcilePeers(),
+            )
+          : null;
       try {
         final snapshot = exportPersistenceSnapshot();
         final payloadJson = await SyncWorkerIsolate.instance.encodeJson(
@@ -1092,6 +1099,18 @@ extension CoupleSpaceStorePart02 on CoupleSpaceStore {
               transport is LanRealtimeTransport &&
               _isCurrentSyncSession(spaceId, transport, generation)) {
             transport.acknowledgeProcessedEnvelopes(processed);
+          }
+          if (reconcileCommitToken != null &&
+              transport is LanRealtimeTransport &&
+              _isCurrentSyncSession(spaceId, transport, generation)) {
+            final committed = transport.applyCapturedReconcileCommit(
+              reconcileCommitToken,
+              authorizedPeers: _authorizedLanReconcilePeers(),
+            );
+            if (committed) {
+              _syncPendingLanReconcileFromTransport(transport);
+              _flushFollowUpNeeded = true;
+            }
           }
           if (mutationEpochBeforeWrite == _persistMutationEpoch) {
             _persistDirty = false;

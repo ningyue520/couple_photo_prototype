@@ -287,18 +287,30 @@ class _V124LiveSyncSectionState extends State<V124LiveSyncSection> {
 
   Future<void> _handleContinueRecovered(List<SyncTransferQueueItem> items) async {
     final bridge = widget.bridge;
-    if (bridge == null || _recoveryBusy || items.isEmpty) return;
+    if (GuestShowcaseLockController.instance.locked ||
+        bridge == null ||
+        _recoveryBusy ||
+        items.isEmpty) {
+      return;
+    }
     final scopeAtStart = _computeScopeSignature();
     setState(() => _recoveryBusy = true);
     var attempted = 0;
     try {
       for (final item in items) {
-        if (!mounted || _computeScopeSignature() != scopeAtStart) break;
+        if (!mounted ||
+            GuestShowcaseLockController.instance.locked ||
+            _computeScopeSignature() != scopeAtStart) {
+          break;
+        }
         if (!bridge.isRecoveredUpload(item.itemKey)) continue;
         attempted++;
         await widget.store.retryTransferQueueItem(item.itemKey);
       }
-      if (mounted && attempted > 0) {
+      if (mounted &&
+          !GuestShowcaseLockController.instance.locked &&
+          _computeScopeSignature() == scopeAtStart &&
+          attempted > 0) {
         GlassToast.show(
           context,
           '已发起继续传输，请保持两台设备在同一局域网前台',
@@ -318,7 +330,11 @@ class _V124LiveSyncSectionState extends State<V124LiveSyncSection> {
     List<SyncTransferQueueItem> currentRecovered,
   ) async {
     final bridge = widget.bridge;
-    if (bridge == null || _recoveryBusy) return;
+    if (GuestShowcaseLockController.instance.locked ||
+        bridge == null ||
+        _recoveryBusy) {
+      return;
+    }
     final expectedKey = _buildRecoveryTaskKey(currentRecovered);
     if (expectedKey.isEmpty || expectedKey != confirmedTaskKey) {
       return;
@@ -330,7 +346,11 @@ class _V124LiveSyncSectionState extends State<V124LiveSyncSection> {
     var failedCount = 0;
     try {
       for (final key in keysToCancel) {
-        if (!mounted || _computeScopeSignature() != scopeAtStart) break;
+        if (!mounted ||
+            GuestShowcaseLockController.instance.locked ||
+            _computeScopeSignature() != scopeAtStart) {
+          break;
+        }
         if (!bridge.isRecoveredUpload(key)) continue;
         final ok = await bridge.cancelRecoveredUpload(key);
         if (ok) {
@@ -339,7 +359,9 @@ class _V124LiveSyncSectionState extends State<V124LiveSyncSection> {
           failedCount++;
         }
       }
-      if (mounted) {
+      if (mounted &&
+          !GuestShowcaseLockController.instance.locked &&
+          _computeScopeSignature() == scopeAtStart) {
         if (cancelledCount > 0 && failedCount == 0) {
           GlassToast.show(
             context,

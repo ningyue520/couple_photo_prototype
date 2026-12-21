@@ -270,6 +270,7 @@ class CoupleLibraryBridge {
   final _savedPhotoEvidence = <String, int>{};
   final _pendingPhotoEvidence = <String, int>{};
   final _lastDeliveryCheckByPeer = <String, PartnerDeviceDeliveryCheck>{};
+  final _inFlightMotionRetries = <String, Future<SyncedMotionRetryResult>>{};
   bool _refreshingDelivery = false;
   final _heldUploads = <String, String>{};
   final _cancelledUploads = <String>{};

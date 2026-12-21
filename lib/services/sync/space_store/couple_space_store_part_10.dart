@@ -12,6 +12,14 @@ extension CoupleSpaceStorePart10 on CoupleSpaceStore {
     };
   }
 
+  void _handleLanInboundGapRecorded(LanRealtimeTransport transport) {
+    if (_disposed || !identical(_transport, transport) || !isPaired) {
+      return;
+    }
+    _syncPendingLanReconcileFromTransport(transport);
+    _schedulePersist();
+  }
+
   void _syncPendingLanReconcileFromTransport(LanRealtimeTransport transport) {
     final nextPeers = transport.pendingGapPeers;
     final nextAll = transport.isInboundGapAllPeers;
@@ -179,6 +187,18 @@ extension CoupleSpaceStorePart10 on CoupleSpaceStore {
         }
         completer.complete(stats);
       } catch (error) {
+        if (!fromOfflinePull &&
+            transport is LanRealtimeTransport &&
+            _isCurrentSyncSession(
+              capturedSpaceId,
+              transport,
+              capturedSessionGen,
+            )) {
+          if (transport.markInboundProcessingFailed(envelope)) {
+            _syncPendingLanReconcileFromTransport(transport);
+            _schedulePersist();
+          }
+        }
         DiagnosticLogService.instance.record(
           module: 'couple_space',
           action: 'inbound_envelope',
@@ -692,14 +712,20 @@ extension CoupleSpaceStorePart10 on CoupleSpaceStore {
           transport,
           expectedSessionGen,
         )) {
+      var roundCompleted = false;
       for (final chunk in verifiedReconcileChunks) {
-        transport.recordCheckpointReconcileChunk(
+        if (transport.recordCheckpointReconcileChunk(
           senderDeviceId: envelope.senderDeviceId,
           reconcileAckId: chunk.ackId,
           reconcileBatchId: chunk.batchId,
           chunkIndex: chunk.chunkIndex,
           chunkTotal: chunk.chunkTotal,
-        );
+        )) {
+          roundCompleted = true;
+        }
+      }
+      if (roundCompleted && !fromOfflinePull) {
+        _schedulePersist();
       }
     }
 
@@ -893,6 +919,9 @@ extension CoupleSpaceStorePart10 on CoupleSpaceStore {
       }
       if (prevTransport.onPeerSyncHelloEvent == _handleLanSyncHelloEvent) {
         prevTransport.onPeerSyncHelloEvent = null;
+      }
+      if (prevTransport.onInboundGapRecorded == _handleLanInboundGapRecorded) {
+        prevTransport.onInboundGapRecorded = null;
       }
     }
 
@@ -1099,6 +1128,9 @@ extension CoupleSpaceStorePart10 on CoupleSpaceStore {
       }
       if (prevTransport.onPeerSyncHelloEvent == _handleLanSyncHelloEvent) {
         prevTransport.onPeerSyncHelloEvent = null;
+      }
+      if (prevTransport.onInboundGapRecorded == _handleLanInboundGapRecorded) {
+        prevTransport.onInboundGapRecorded = null;
       }
     }
 
