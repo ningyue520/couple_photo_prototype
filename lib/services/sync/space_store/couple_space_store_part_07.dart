@@ -137,6 +137,9 @@ extension CoupleSpaceStorePart07 on CoupleSpaceStore {
       if (prev.onPeerSyncHelloEvent == _handleLanSyncHelloEvent) {
         prev.onPeerSyncHelloEvent = null;
       }
+      if (prev.onInboundGapRecorded == _handleLanInboundGapRecorded) {
+        prev.onInboundGapRecorded = null;
+      }
     }
 
     await Future.wait<void>(<Future<void>>[

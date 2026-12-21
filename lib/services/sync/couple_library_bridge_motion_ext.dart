@@ -240,8 +240,23 @@ extension CoupleLibraryBridgeMotion on CoupleLibraryBridge {
 
   /// Receiver-side explicit retry to fetch and mount a synced Live Photo's
   /// companion motion video. Enforces pairing, revocation, visibility, storage,
-  /// and bandwidth policy boundaries on every async step.
+  /// and bandwidth policy boundaries on every async step and deduplicates
+  /// concurrent requests per photo.
   Future<SyncedMotionRetryResult> retrySyncedMotionForPhoto(
+    String photoId,
+  ) {
+    final store = coupleSpaceStore;
+    final canonicalId = _canonicalPhotoIdForMedia(photoId);
+    final key = '${store.space.spaceId}:$canonicalId';
+    return _inFlightMotionRetries.putIfAbsent(
+      key,
+      () => _retrySyncedMotionForPhotoImpl(photoId).whenComplete(() {
+        _inFlightMotionRetries.remove(key);
+      }),
+    );
+  }
+
+  Future<SyncedMotionRetryResult> _retrySyncedMotionForPhotoImpl(
     String photoId,
   ) async {
     final store = coupleSpaceStore;

@@ -211,16 +211,19 @@ extension PhotoDeliveryBridge on CoupleLibraryBridge {
 
   /// Returns only evidence for this partner device and visible content.
   PhotoDelivery? photoDelivery(String id, {required String peerId}) {
+    final cleanPeer = peerId.trim();
     final r = _deliveryRecord(id);
     if (r == null ||
+        cleanPeer.isEmpty ||
+        coupleSpaceStore.mergeEngine.isDeviceRevoked(cleanPeer) ||
         coupleSpaceStore.space.partner?.devices.any(
-              (d) => d.deviceId == peerId,
+              (d) => d.deviceId == cleanPeer,
             ) !=
             true) {
       return null;
     }
     int? at(SyncBlobTier t) =>
-        _savedPhotoEvidence[_deviceKey(peerId, _deliveryKey(r, t))];
+        _savedPhotoEvidence[_deviceKey(cleanPeer, _deliveryKey(r, t))];
     return (
       originalAtMs: at(SyncBlobTier.original),
       motionAtMs: r.isMotionPhoto ? at(SyncBlobTier.motion) : null,
@@ -236,8 +239,14 @@ extension PhotoDeliveryBridge on CoupleLibraryBridge {
     final store = coupleSpaceStore;
     final lan = store.activeTransport;
     if (lan is! LanRealtimeTransport) return {};
+    final startSpaceId = store.space.spaceId;
+    final startPartnerMemberId = store.space.partner?.memberId ?? '';
     bool current() =>
         !_disposed &&
+        store.isPaired &&
+        store.space.spaceId == startSpaceId &&
+        (store.space.partner?.memberId ?? '') == startPartnerMemberId &&
+        !store.mergeEngine.isDeviceRevoked(peer) &&
         identical(lan, store.activeTransport) &&
         store.space.partner?.devices.any((d) => d.deviceId == peer) == true &&
         lan.connectedPeerIds.contains(peer);
@@ -340,7 +349,12 @@ extension PhotoDeliveryBridge on CoupleLibraryBridge {
     if (clean.isEmpty) return null;
     if (!coupleSpaceStore.isPaired ||
         coupleSpaceStore.isCurrentDeviceRevoked ||
-        coupleSpaceStore.isOutboundSyncBlocked) {
+        coupleSpaceStore.isOutboundSyncBlocked ||
+        coupleSpaceStore.mergeEngine.isDeviceRevoked(clean) ||
+        coupleSpaceStore.space.partner?.devices.any(
+              (d) => d.deviceId == clean,
+            ) !=
+            true) {
       return null;
     }
     return _lastDeliveryCheckByPeer[clean];
@@ -372,10 +386,15 @@ extension PhotoDeliveryBridge on CoupleLibraryBridge {
     if (_disposed || lan is! LanRealtimeTransport) return null;
     final peer = _resolveBoundPartnerPeerId(lan, targetPeerId: targetPeerId);
     if (peer == null) return null;
+    final startSpaceId = store.space.spaceId;
+    final startPartnerMemberId = store.space.partner?.memberId ?? '';
     final session = await lan.partnerProofSession(peer);
     if (session == null) return null;
     bool current() =>
         !_disposed &&
+        store.isPaired &&
+        store.space.spaceId == startSpaceId &&
+        (store.space.partner?.memberId ?? '') == startPartnerMemberId &&
         identical(lan, store.activeTransport) &&
         _resolveBoundPartnerPeerId(lan, targetPeerId: peer) == peer;
     if (!current()) return null;
@@ -432,6 +451,7 @@ extension PhotoDeliveryBridge on CoupleLibraryBridge {
     if (updates.isNotEmpty) {
       _pendingPhotoEvidence.addAll(updates);
       if (!await store.flushChanges() ||
+          session != await lan.partnerProofSession(peer) ||
           !current() ||
           _pendingPhotoEvidence.isEmpty) {
         return null;

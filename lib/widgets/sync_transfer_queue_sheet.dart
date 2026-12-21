@@ -470,7 +470,10 @@ class _SyncTransferQueueBodyState extends State<_SyncTransferQueueBody> {
       hasActiveWork: snapshot.isActive,
       hasPendingOrFailed: hasPendingOrFailed,
     );
-    if (allowToast && shouldToastResume && mounted) {
+    if (allowToast &&
+        shouldToastResume &&
+        mounted &&
+        !GuestShowcaseLockController.instance.locked) {
       GlassToast.show(
         context,
         '同一局域网已恢复，正在继续传输',
@@ -481,7 +484,9 @@ class _SyncTransferQueueBodyState extends State<_SyncTransferQueueBody> {
   }
 
   Future<void> _retrySingle(String itemKey) async {
-    if (_retryingKeys.contains(itemKey) || _cancellingKeys.contains(itemKey)) {
+    if (GuestShowcaseLockController.instance.locked ||
+        _retryingKeys.contains(itemKey) ||
+        _cancellingKeys.contains(itemKey)) {
       return;
     }
     V3HapticsBridge.trigger('light_tap');
@@ -500,7 +505,8 @@ class _SyncTransferQueueBodyState extends State<_SyncTransferQueueBody> {
 
   Future<void> _cancelRecoveredSingle(String itemKey) async {
     final bridge = widget.coupleLibraryBridge;
-    if (bridge == null ||
+    if (GuestShowcaseLockController.instance.locked ||
+        bridge == null ||
         _retryingKeys.contains(itemKey) ||
         _cancellingKeys.contains(itemKey) ||
         _armedCancelItemKey != itemKey) {
@@ -517,7 +523,7 @@ class _SyncTransferQueueBodyState extends State<_SyncTransferQueueBody> {
     });
     try {
       final ok = await bridge.cancelRecoveredUpload(itemKey);
-      if (mounted) {
+      if (mounted && !GuestShowcaseLockController.instance.locked) {
         GlassToast.show(
           context,
           ok ? '已取消该项后续传输（已发送内容不会被收回）' : '该恢复项状态已变化，未能取消',
@@ -536,11 +542,16 @@ class _SyncTransferQueueBodyState extends State<_SyncTransferQueueBody> {
     SyncTransferQueueSnapshot snapshot,
   ) {
     final bridge = widget.coupleLibraryBridge;
-    if (bridge == null || !widget.store.isPaired || widget.store.isOutboundSyncBlocked) {
+    if (!widget.store.isPaired ||
+        widget.store.isCurrentDeviceRevoked ||
+        widget.store.isOutboundSyncBlocked) {
+      return const <String>{};
+    }
+    if (bridge == null) {
       return widget.peerConfirmedItemKeys;
     }
     final devices = resolvePartnerDeviceLabels(widget.store);
-    if (devices.isEmpty) return widget.peerConfirmedItemKeys;
+    if (devices.isEmpty) return const <String>{};
     final confirmed = Set<String>.of(widget.peerConfirmedItemKeys);
     for (final item in snapshot.items) {
       if (item.direction != SyncTransferDirection.upload) continue;
@@ -564,7 +575,7 @@ class _SyncTransferQueueBodyState extends State<_SyncTransferQueueBody> {
   }
 
   Future<void> _retryAllFailed() async {
-    if (_retryingAll) return;
+    if (GuestShowcaseLockController.instance.locked || _retryingAll) return;
     V3HapticsBridge.trigger('light_tap');
     setState(() => _retryingAll = true);
     try {
@@ -635,13 +646,13 @@ class _SyncTransferQueueBodyState extends State<_SyncTransferQueueBody> {
 
         final headline = SyncTransferQueuePresentation.buildProgressHeadline(
           snapshot,
-          peerConfirmedItemKeys: widget.peerConfirmedItemKeys,
+          peerConfirmedItemKeys: effectiveConfirmed,
         );
         final subProgress = SyncTransferQueuePresentation.buildSubProgressLine(
           snapshot: snapshot,
           speedSamples: _recentSpeedSamples,
           isOffline: isOffline,
-          peerConfirmedItemKeys: widget.peerConfirmedItemKeys,
+          peerConfirmedItemKeys: effectiveConfirmed,
         );
         final bool showSpeedBadge =
             !isOffline && snapshot.formattedSpeedLabel.isNotEmpty;

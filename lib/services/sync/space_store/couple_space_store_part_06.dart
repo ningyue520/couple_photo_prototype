@@ -534,6 +534,7 @@ extension CoupleSpaceStorePart06 on CoupleSpaceStore {
 
     if (transport is LanRealtimeTransport) {
       transport.onPeerSyncHelloEvent = _handleLanSyncHelloEvent;
+      transport.onInboundGapRecorded = _handleLanInboundGapRecorded;
       if (transport.onPeerSyncHelloReceived == _handleLanPeerSyncHello) {
         transport.onPeerSyncHelloReceived = null;
       }
