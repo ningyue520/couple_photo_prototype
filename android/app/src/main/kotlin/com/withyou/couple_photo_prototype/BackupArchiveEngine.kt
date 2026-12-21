@@ -17,7 +17,6 @@ import java.nio.charset.StandardCharsets
 import java.security.MessageDigest
 import java.util.Locale
 import java.util.UUID
-import java.util.zip.Deflater
 import java.util.zip.ZipEntry
 import java.util.zip.ZipException
 import java.util.zip.ZipFile
@@ -931,8 +930,9 @@ internal object BackupArchiveEngine {
                     vaultFiles?.primaryStateBytes, vaultFiles?.decoyStateBytes).sumOf { it.size.toLong() })
         val zos = migrationProgress?.output(buffered) ?: ZipOutputStream(buffered)
         try {
-            // JSON 文本条目使用默认压缩，已压缩的媒体/音频/密文条目切 NO_COMPRESSION 节省 CPU 与耗时
-            zos.setLevel(Deflater.DEFAULT_COMPRESSION)
+            // Keep ZipOutputStream at its default compression level across all entries:
+            // switching setLevel() after closeEntry() triggers an Android ART/libcore zlib
+            // deflateParams bug that corrupts the next entry with "invalid distance too far back".
             if (libraryBytes != null) {
                 recordedFiles.add(writeBytesEntry(zos, ENTRY_LIBRARY, libraryBytes))
                 processed++
@@ -954,7 +954,6 @@ internal object BackupArchiveEngine {
                 onProgress(processed, totalUnits)
             }
 
-            zos.setLevel(Deflater.NO_COMPRESSION)
             if (vaultFiles?.primaryStateBytes != null) {
                 recordedFiles.add(writeBytesEntry(zos, ENTRY_VAULT_STATE_PRIMARY, vaultFiles.primaryStateBytes))
                 processed++
@@ -1000,7 +999,6 @@ internal object BackupArchiveEngine {
                 onProgress(processed, totalUnits)
             }
 
-            zos.setLevel(Deflater.DEFAULT_COMPRESSION)
             val manifest = JSONObject().apply {
                 put("schemaVersion", SCHEMA_VERSION)
                 put("exportedAtMs", exportedAtMs)
@@ -1895,6 +1893,7 @@ internal object BackupArchiveEngine {
         simulateCrashAfterRolledBackMarker: Boolean = false,
         voiceValidator: (File) -> Boolean = ::isReadableVoiceFile,
         onInvalidateStateWal: () -> Unit = {},
+        onInvalidateWalCacheOnly: (() -> Unit)? = null,
         archiveInput: InputStream? = null,
         migrationProgress: LanMigrationProgress? = null,
     ) {
@@ -2175,6 +2174,7 @@ internal object BackupArchiveEngine {
                     simulateCrashAfterRolledBackMarker = simulateCrashAfterRolledBackMarker,
                     onVaultReplaced = onVaultReplaced,
                     onInvalidateStateWal = onInvalidateStateWal,
+                    onInvalidateWalCacheOnly = onInvalidateWalCacheOnly,
                 )
             }
 
@@ -2204,6 +2204,7 @@ internal object BackupArchiveEngine {
         rollbackItemFailureHook: ((String) -> Boolean)? = null,
         simulateCrashAfterRolledBackMarker: Boolean = false,
         onInvalidateStateWal: () -> Unit = {},
+        onInvalidateWalCacheOnly: (() -> Unit)? = null,
     ): TxRecoveryResult {
         val txFile = File(filesDir, RESTORE_TX_FILE_NAME)
         if (!txFile.isFile) {
@@ -2222,7 +2223,64 @@ internal object BackupArchiveEngine {
             rollbackItemFailureHook = rollbackItemFailureHook,
             simulateCrashAfterRolledBackMarker = simulateCrashAfterRolledBackMarker,
             onInvalidateStateWal = onInvalidateStateWal,
+            onInvalidateWalCacheOnly = onInvalidateWalCacheOnly,
         )
+    }
+
+    /**
+     * Clears device-local import history, triage progress, and pending native import journals
+     * only after a library restore transaction has committed, preventing cross-library leakage
+     * without ever running on a rolled-back restore.
+     */
+    internal fun clearLocalImportArtifactsAfterCommit(filesDir: File): Boolean {
+        var allCleared = true
+        val prefixes = listOf("import_report_history.json", "import_triage_state.json")
+        for (base in prefixes) {
+            for (suffix in listOf("", ".bak", ".tmp")) {
+                val target = File(filesDir, base + suffix)
+                if (target.exists() && !target.delete()) {
+                    allCleared = false
+                }
+            }
+        }
+        try {
+            filesDir.listFiles()?.forEach { candidate ->
+                if (!candidate.isFile) return@forEach
+                val matchesVariant = prefixes.any { base ->
+                    candidate.name.startsWith("$base.") &&
+                        (candidate.name.endsWith(".bak") || candidate.name.endsWith(".tmp"))
+                }
+                if (matchesVariant && !candidate.delete()) {
+                    allCleared = false
+                }
+            }
+        } catch (_: Throwable) {
+            allCleared = false
+        }
+        val mediaImportsDir = File(filesDir, "media_imports")
+        if (mediaImportsDir.isDirectory) {
+            val entries = try {
+                mediaImportsDir.listFiles()
+            } catch (_: Throwable) {
+                allCleared = false
+                null
+            }
+            if (entries == null) {
+                allCleared = false
+            } else {
+                for (entry in entries) {
+                    val deleted = try {
+                        if (entry.isDirectory) entry.deleteRecursively() else entry.delete()
+                    } catch (_: Throwable) {
+                        false
+                    }
+                    if (!deleted) {
+                        allCleared = false
+                    }
+                }
+            }
+        }
+        return allCleared
     }
 
     /**
@@ -2235,6 +2293,7 @@ internal object BackupArchiveEngine {
         rollbackItemFailureHook: ((String) -> Boolean)? = null,
         simulateCrashAfterRolledBackMarker: Boolean = false,
         onInvalidateStateWal: () -> Unit = {},
+        onInvalidateWalCacheOnly: (() -> Unit)? = null,
     ): TxRecoveryResult {
         val sessionId = tx.optString("sessionId", "").trim()
         val phase = tx.optString("phase", "").trim()
@@ -2245,11 +2304,18 @@ internal object BackupArchiveEngine {
         val backedUpItems = parseStringArray(tx.optJSONArray("backedUpItems")).filter(::isAllowedTxManagedItem)
         val stagingTmpRoot = File(filesDir, RESTORE_RB_TMP_DIR_NAME)
 
-        // 终态：COMMITTED 或 ROLLED_BACK 均绝不再修改任何线上数据，只补做 WAL 失效、回滚仓、暂存目录与事务日志清理。
+        // 终态：COMMITTED 或 ROLLED_BACK 均绝不再修改任何线上数据，只补做对应终态清理与事务日志清理。
         if (phase == TX_PHASE_COMMITTED || phase == TX_PHASE_ROLLED_BACK) {
             var walInvalidated = true
             try {
-                onInvalidateStateWal()
+                if (phase == TX_PHASE_COMMITTED) {
+                    if (!clearLocalImportArtifactsAfterCommit(filesDir)) {
+                        walInvalidated = false
+                    }
+                    onInvalidateStateWal()
+                } else {
+                    onInvalidateWalCacheOnly?.invoke()
+                }
             } catch (_: Throwable) {
                 walInvalidated = false
             }
@@ -2402,7 +2468,9 @@ internal object BackupArchiveEngine {
 
         var walInvalidated = true
         try {
-            onInvalidateStateWal()
+            // Rollback restores the original library: invalidate only the SQLite WAL mirror cache
+            // and never invoke destructive post-commit cleanup (import history / sync credentials).
+            onInvalidateWalCacheOnly?.invoke()
         } catch (_: Throwable) {
             walInvalidated = false
         }
@@ -2949,6 +3017,7 @@ internal object BackupArchiveEngine {
         simulateCrashAfterRolledBackMarker: Boolean = false,
         onVaultReplaced: () -> Unit = {},
         onInvalidateStateWal: () -> Unit = {},
+        onInvalidateWalCacheOnly: (() -> Unit)? = null,
     ) {
         if (rollbackDir.exists()) rollbackDir.deleteRecursively()
         if (!rollbackDir.mkdirs() && !rollbackDir.isDirectory) {
@@ -3077,6 +3146,9 @@ internal object BackupArchiveEngine {
             )
             var walInvalidated = true
             try {
+                if (!clearLocalImportArtifactsAfterCommit(filesDir)) {
+                    walInvalidated = false
+                }
                 onInvalidateStateWal()
             } catch (_: Throwable) {
                 walInvalidated = false
@@ -3126,6 +3198,7 @@ internal object BackupArchiveEngine {
                 rollbackItemFailureHook = rollbackItemFailureHook,
                 simulateCrashAfterRolledBackMarker = simulateCrashAfterRolledBackMarker,
                 onInvalidateStateWal = onInvalidateStateWal,
+                onInvalidateWalCacheOnly = onInvalidateWalCacheOnly,
             )
             if (rollbackOutcome.status == TxRecoveryStatus.ROLLBACK_INCOMPLETE) {
                 throw BackupException(
@@ -3454,33 +3527,41 @@ internal object BackupArchiveEngine {
         var remaining = (availableSpaceBytes - SPACE_SAFETY_MARGIN_BYTES).coerceAtLeast(0L)
         val jsonLimit = 64L * 1024L * 1024L
         val manifestFile = File(sandboxDir, ENTRY_MANIFEST)
-        ZipInputStream(archiveInput).use { zip ->
-            while (true) {
-                val entry = zip.nextEntry ?: break
-                val name = entry.name
-                if (manifest != null || received.size >= MAX_ARCHIVE_ENTRIES ||
-                    entry.isDirectory || !isSafeArchiveEntryPath(name) || name in received) {
-                    throw BackupException("corrupt_archive", "Unexpected device migration entry")
+        try {
+            ZipInputStream(archiveInput).use { zip ->
+                while (true) {
+                    val entry = zip.nextEntry ?: break
+                    val name = entry.name
+                    if (manifest != null || received.size >= MAX_ARCHIVE_ENTRIES ||
+                        entry.isDirectory || !isSafeArchiveEntryPath(name) || name in received) {
+                        throw BackupException("corrupt_archive", "Unexpected device migration entry")
+                    }
+                    if (name == ENTRY_MANIFEST) {
+                        extractAndHash(zip, manifestFile, minOf(remaining, jsonLimit))
+                        manifest = JSONObject(manifestFile.readText(StandardCharsets.UTF_8))
+                        if (!manifestFile.delete()) throw BackupException("io_error", "Could not clear migration manifest")
+                    } else {
+                        val destination = File(sandboxDir, name)
+                        destination.parentFile?.mkdirs()
+                        val limit = if (name.endsWith(".json")) minOf(remaining, jsonLimit) else remaining
+                        migrationProgress?.readTotals(entry.extra)
+                        val record = extractAndHash(zip, destination, limit, migrationProgress)
+                        migrationProgress?.item()
+                        received[name] = record
+                        remaining -= record.first
+                        onProgress(received.size, 0)
+                    }
                 }
-                if (name == ENTRY_MANIFEST) {
-                    extractAndHash(zip, manifestFile, minOf(remaining, jsonLimit))
-                    manifest = JSONObject(manifestFile.readText(StandardCharsets.UTF_8))
-                    if (!manifestFile.delete()) throw BackupException("io_error", "Could not clear migration manifest")
-                } else {
-                    val destination = File(sandboxDir, name)
-                    destination.parentFile?.mkdirs()
-                    val limit = if (name.endsWith(".json")) minOf(remaining, jsonLimit) else remaining
-                    migrationProgress?.readTotals(entry.extra)
-                    val record = extractAndHash(zip, destination, limit, migrationProgress)
-                    migrationProgress?.item()
-                    received[name] = record
-                    remaining -= record.first
-                    onProgress(received.size, 0)
-                }
+                // The ZIP parser stops at the central directory. Read through the authenticated final chunk.
+                val buffer = ByteArray(IO_BUFFER_SIZE)
+                while (archiveInput.read(buffer) != -1) { /* bounded by the decrypting stream */ }
             }
-            // The ZIP parser stops at the central directory. Read through the authenticated final chunk.
-            val buffer = ByteArray(IO_BUFFER_SIZE)
-            while (archiveInput.read(buffer) != -1) { /* bounded by the decrypting stream */ }
+        } catch (error: BackupException) {
+            throw error
+        } catch (error: ZipException) {
+            throw BackupException("corrupt_archive", error.message ?: "Corrupted streaming backup archive")
+        } catch (error: java.io.EOFException) {
+            throw BackupException("corrupt_archive", error.message ?: "Truncated streaming backup archive")
         }
         migrationProgress?.advance(0, terminal = true)
         val index = manifest ?: throw BackupException("invalid_manifest", "Missing migration manifest")

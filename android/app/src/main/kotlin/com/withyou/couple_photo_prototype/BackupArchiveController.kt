@@ -1102,6 +1102,12 @@ internal class BackupArchiveController(
                                         onInvalidateStateWal()
                                     }
                                 },
+                                onInvalidateWalCacheOnly = {
+                                    invokeContextHookReflectively(
+                                        "com.withyou.couple_photo_prototype.LibraryStateDb",
+                                        "clearAllForContext",
+                                    )
+                                },
                             )
                         }
                     }
@@ -1567,6 +1573,12 @@ internal class BackupArchiveController(
                             } finally {
                                 onInvalidateStateWal()
                             }
+                        },
+                        onInvalidateWalCacheOnly = {
+                            invokeContextHookReflectively(
+                                className = "com.withyou.couple_photo_prototype.LibraryStateDb",
+                                methodName = "clearAllForContext",
+                            )
                         },
                     )
                     staged.delete()
