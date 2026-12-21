@@ -15,11 +15,7 @@ part 'recent_memory_searches.dart';
 /// 磁盘二级缩略图查询/构建结果。
 @immutable
 class MediaThumbnailResult {
-  const MediaThumbnailResult({
-    this.thumbPath,
-    this.dHash,
-    this.sha256,
-  });
+  const MediaThumbnailResult({this.thumbPath, this.dHash, this.sha256});
 
   final String? thumbPath;
   final String? dHash;
@@ -56,11 +52,7 @@ class MediaThumbnailResult {
 /// 临时文件导出至系统相册或系统分享面板的结果。
 @immutable
 class MediaFileActionResult {
-  const MediaFileActionResult({
-    required this.ok,
-    this.label,
-    this.errorCode,
-  });
+  const MediaFileActionResult({required this.ok, this.label, this.errorCode});
 
   final bool ok;
   final String? label;
@@ -68,10 +60,7 @@ class MediaFileActionResult {
 
   static MediaFileActionResult fromRaw(Object? raw) {
     if (raw is bool) {
-      return MediaFileActionResult(
-        ok: raw,
-        errorCode: raw ? null : 'io_error',
-      );
+      return MediaFileActionResult(ok: raw, errorCode: raw ? null : 'io_error');
     }
     if (raw is! Map) {
       return const MediaFileActionResult(ok: false, errorCode: 'io_error');
@@ -85,11 +74,7 @@ class MediaFileActionResult {
     final errorCode = rawError is String && rawError.trim().isNotEmpty
         ? DiagnosticLogService.sanitizeToken(rawError, fallback: 'io_error')
         : (ok ? null : 'io_error');
-    return MediaFileActionResult(
-      ok: ok,
-      label: label,
-      errorCode: errorCode,
-    );
+    return MediaFileActionResult(ok: ok, label: label, errorCode: errorCode);
   }
 }
 
@@ -170,10 +155,16 @@ class StorageHealthReport {
       thumbPyramidBytes: _nonNegativeInt(raw['thumbPyramidBytes']),
       syncBlobsBytes: _nonNegativeInt(raw['syncBlobsBytes']),
       vaultBytes: _nonNegativeInt(raw['vaultBytes']),
-      categoryProtectedMediaBytes: _knownStorageBytes(raw['categoryProtectedMediaBytes']),
+      categoryProtectedMediaBytes: _knownStorageBytes(
+        raw['categoryProtectedMediaBytes'],
+      ),
       categoryThumbnailBytes: _knownStorageBytes(raw['categoryThumbnailBytes']),
-      categorySharedMediaBytes: _knownStorageBytes(raw['categorySharedMediaBytes']),
-      categorySyncStagingBytes: _knownStorageBytes(raw['categorySyncStagingBytes']),
+      categorySharedMediaBytes: _knownStorageBytes(
+        raw['categorySharedMediaBytes'],
+      ),
+      categorySyncStagingBytes: _knownStorageBytes(
+        raw['categorySyncStagingBytes'],
+      ),
     );
   }
 }
@@ -240,8 +231,7 @@ class MediaImportProgress {
   final int succeeded;
   final int failed;
 
-  double get fraction =>
-      total <= 0 ? 0.0 : (processed / total).clamp(0.0, 1.0);
+  double get fraction => total <= 0 ? 0.0 : (processed / total).clamp(0.0, 1.0);
 
   static MediaImportProgress? fromEvent(Object? raw) {
     if (raw is! Map) return null;
@@ -329,11 +319,15 @@ class AudioPickResult {
     final code = rawCode is String && rawCode.trim().isNotEmpty
         ? DiagnosticLogService.sanitizeToken(rawCode, fallback: 'io_error')
         : 'io_error';
-    return AudioPickResult(
-      status: AudioPickStatus.failure,
-      errorCode: code,
-    );
+    return AudioPickResult(status: AudioPickStatus.failure, errorCode: code);
   }
+}
+
+class SkippedImportItem {
+  const SkippedImportItem({required this.index, required this.matchedPhotoId});
+
+  final int index;
+  final String matchedPhotoId;
 }
 
 class MediaImportResult {
@@ -346,6 +340,11 @@ class MediaImportResult {
     this.failedItems = const <int, String>{},
     this.journalPersisted = true,
     this.errorCode,
+    this.skippedItems = const <SkippedImportItem>[],
+    this.batchId,
+    this.chunkIndex,
+    this.attemptId,
+    this.sourceIndices = const <int>[],
   });
 
   final String? operationId;
@@ -353,12 +352,21 @@ class MediaImportResult {
   final List<ImportedPhotoRecord> photos;
   final int failureCount;
   final List<String> failureReasons;
+
   /// Failure indexes are relative to the submitted native import batch.
   final Map<int, String> failedItems;
+
   /// False when native committed files but could not persist the `ready` journal (C-02b).
   final bool journalPersisted;
+
   /// Optional top-level native error code (for example `journal_write_failed`).
   final String? errorCode;
+  final List<SkippedImportItem> skippedItems;
+  int get skippedCount => skippedItems.length;
+  final String? batchId;
+  final int? chunkIndex;
+  final int? attemptId;
+  final List<int> sourceIndices;
 }
 
 /// Structured result returned by [MediaImportService.getPendingImportFilesDetailed]
@@ -465,8 +473,7 @@ class MediaImportService {
   }) {
     final args = <String, dynamic>{
       if (spaceSaver) 'spaceSaver': true,
-      if (maxCount != null)
-        'maxCount': maxCount.clamp(1, maxImportBatchSize),
+      if (maxCount != null) 'maxCount': maxCount.clamp(1, maxImportBatchSize),
     };
     return _importDetailed(
       'pickPhotosDetailed',
@@ -482,6 +489,12 @@ class MediaImportService {
     List<String> uris, {
     bool spaceSaver = false,
     int maxCount = maxImportBatchSize,
+    String? operationId,
+    String? batchId,
+    int? chunkIndex,
+    int? attemptId,
+    List<int>? sourceIndices,
+    List<Map<String, String>>? exactSkipCandidates,
   }) async {
     final clampedMax = maxCount.clamp(1, maxImportBatchSize);
     final cleanUris = uris
@@ -503,6 +516,12 @@ class MediaImportService {
         'uris': cleanUris,
         'spaceSaver': spaceSaver,
         'maxCount': clampedMax,
+        'operationId': ?operationId,
+        'batchId': ?batchId,
+        'chunkIndex': ?chunkIndex,
+        'attemptId': ?attemptId,
+        'sourceIndices': ?sourceIndices,
+        'exactSkipCandidates': ?exactSkipCandidates,
       },
     );
   }
@@ -1025,10 +1044,16 @@ class MediaImportService {
     final cleanMime = mimeType?.trim();
     final cleanName = fileName?.trim();
     if (privacy && canPublish == null) {
-      return const MediaFileActionResult(ok: false, errorCode: 'permission_denied');
+      return const MediaFileActionResult(
+        ok: false,
+        errorCode: 'permission_denied',
+      );
     }
     if (canPublish != null && !canPublish()) {
-      return const MediaFileActionResult(ok: false, errorCode: 'permission_denied');
+      return const MediaFileActionResult(
+        ok: false,
+        errorCode: 'permission_denied',
+      );
     }
     final guard = _shareGuard(canPublish);
     try {
@@ -1079,18 +1104,21 @@ class MediaImportService {
     required bool Function() canPublish,
   }) async {
     final paths = List<String>.unmodifiable(filePaths);
-    if (paths.isEmpty || paths.length > 50 ||
+    if (paths.isEmpty ||
+        paths.length > 50 ||
         paths.any((p) => p.isEmpty || p.trim() != p) ||
         paths.toSet().length != paths.length) {
       return null;
     }
     try {
       if (!canPublish()) return null;
-      final flags = await _channel.invokeMethod<Object?>(
-        'checkPrivatePhotos', {'filePaths': paths},
-      );
-      if (flags is! List || flags.length != paths.length ||
-          flags.any((v) => v is! bool) || !canPublish()) {
+      final flags = await _channel.invokeMethod<Object?>('checkPrivatePhotos', {
+        'filePaths': paths,
+      });
+      if (flags is! List ||
+          flags.length != paths.length ||
+          flags.any((v) => v is! bool) ||
+          !canPublish()) {
         return null;
       }
       return List<bool>.unmodifiable(flags.cast<bool>());
@@ -1117,13 +1145,24 @@ class MediaImportService {
       );
     }
     if (cleanPaths.length == 1) {
-      return shareFile(cleanPaths.first, text: text, privacy: privacy, canPublish: canPublish);
+      return shareFile(
+        cleanPaths.first,
+        text: text,
+        privacy: privacy,
+        canPublish: canPublish,
+      );
     }
     if (privacy && canPublish == null) {
-      return const MediaFileActionResult(ok: false, errorCode: 'permission_denied');
+      return const MediaFileActionResult(
+        ok: false,
+        errorCode: 'permission_denied',
+      );
     }
     if (canPublish != null && !canPublish()) {
-      return const MediaFileActionResult(ok: false, errorCode: 'permission_denied');
+      return const MediaFileActionResult(
+        ok: false,
+        errorCode: 'permission_denied',
+      );
     }
     final guard = _shareGuard(canPublish);
     try {
@@ -1173,7 +1212,8 @@ class MediaImportService {
     bool dryRun = true,
   }) async {
     final args = <String, dynamic>{
-      if (activePaths != null) 'activePaths': activePaths.toList(growable: false),
+      if (activePaths != null)
+        'activePaths': activePaths.toList(growable: false),
       'referencedPhotoNames': ?referencedPhotoNames,
       'referencedAudioNames': ?referencedAudioNames,
       'dryRun': dryRun,
@@ -1372,6 +1412,7 @@ class MediaImportService {
     if (statuses.isEmpty) throw const FormatException('Invalid import status');
     final status = statuses.single;
     final photos = <ImportedPhotoRecord>[];
+    final skipped = <SkippedImportItem>[];
     final failureReasons = <String>[];
     final failedItems = <int, String>{};
     final indices = <int>{};
@@ -1386,7 +1427,19 @@ class MediaImportService {
       }
       final record = item['record'];
       final error = item['errorCode'];
-      if (record is Map && error == null) {
+      if (item['skipped'] == true &&
+          record == null &&
+          error == null &&
+          item['matchedPhotoId'] is String &&
+          (item['matchedPhotoId'] as String).isNotEmpty &&
+          item['skipCleanupState'] == 'staged_cleaned') {
+        skipped.add(
+          SkippedImportItem(
+            index: index,
+            matchedPhotoId: item['matchedPhotoId'] as String,
+          ),
+        );
+      } else if (record is Map && error == null && item['skipped'] != true) {
         if (record['path'] is! String ||
             (record['path'] as String).isEmpty ||
             record['width'] is! int ||
@@ -1431,7 +1484,7 @@ class MediaImportService {
     // status == "failure" + errorCode == "journal_write_failed" alongside committed
     // photo records, preserving the committed records instead of dropping them.
     if (effectiveStatus == MediaImportStatus.failure &&
-        photos.isNotEmpty &&
+        (photos.isNotEmpty || skipped.isNotEmpty) &&
         (topErrorCode == 'journal_write_failed' ||
             rawJournalPersisted == false)) {
       effectiveStatus = failures > 0
@@ -1443,10 +1496,11 @@ class MediaImportService {
 
     if ((effectiveStatus == MediaImportStatus.cancelled && items.isNotEmpty) ||
         (effectiveStatus == MediaImportStatus.success &&
-            (photos.isEmpty || failures != 0)) ||
+            (photos.isEmpty && skipped.isEmpty || failures != 0)) ||
         (effectiveStatus == MediaImportStatus.partial &&
-            (photos.isEmpty || failures == 0)) ||
-        (effectiveStatus == MediaImportStatus.failure && photos.isNotEmpty)) {
+            (photos.isEmpty && skipped.isEmpty || failures == 0)) ||
+        (effectiveStatus == MediaImportStatus.failure &&
+            (photos.isNotEmpty || skipped.isNotEmpty))) {
       throw const FormatException('Inconsistent import result');
     }
     return MediaImportResult(
@@ -1458,6 +1512,15 @@ class MediaImportService {
       failedItems: Map<int, String>.unmodifiable(failedItems),
       journalPersisted: effectiveJournalPersisted,
       errorCode: effectiveErrorCode,
+      skippedItems: List<SkippedImportItem>.unmodifiable(skipped),
+      batchId: raw['batchId'] is String ? raw['batchId'] as String : null,
+      chunkIndex: raw['chunkIndex'] is int ? raw['chunkIndex'] as int : null,
+      attemptId: raw['attemptId'] is int ? raw['attemptId'] as int : null,
+      sourceIndices:
+          raw['sourceIndices'] is List &&
+              (raw['sourceIndices'] as List).every((v) => v is int)
+          ? List<int>.unmodifiable((raw['sourceIndices'] as List).cast<int>())
+          : const <int>[],
     );
   }
 
@@ -1469,8 +1532,7 @@ class MediaImportService {
     try {
       final args = <String, dynamic>{
         if (spaceSaver) 'spaceSaver': true,
-        if (maxCount != null)
-          'maxCount': maxCount.clamp(1, maxImportBatchSize),
+        if (maxCount != null) 'maxCount': maxCount.clamp(1, maxImportBatchSize),
       };
       final raw = args.isEmpty
           ? await _channel.invokeMethod<List<Object?>>('pickPhotos')
@@ -1537,10 +1599,7 @@ class MediaImportService {
         action: 'pick_audio',
         code: code,
       );
-      return AudioPickResult(
-        status: AudioPickStatus.failure,
-        errorCode: code,
-      );
+      return AudioPickResult(status: AudioPickStatus.failure, errorCode: code);
     } on TypeError {
       DiagnosticLogService.instance.record(
         module: 'media',
@@ -1564,9 +1623,8 @@ class MediaImportService {
       return raw
           .whereType<Map<Object?, Object?>>()
           .map(
-            (entry) => entry.map(
-              (key, value) => MapEntry(key.toString(), value),
-            ),
+            (entry) =>
+                entry.map((key, value) => MapEntry(key.toString(), value)),
           )
           .toList(growable: false);
     } on MissingPluginException {
@@ -1670,7 +1728,10 @@ class MediaImportService {
       );
     }
     if (canPublish != null && !canPublish()) {
-      return const MediaFileActionResult(ok: false, errorCode: 'permission_denied');
+      return const MediaFileActionResult(
+        ok: false,
+        errorCode: 'permission_denied',
+      );
     }
     final guard = _shareGuard(canPublish);
     try {
@@ -1744,6 +1805,7 @@ class MediaImportService {
       guard?.setMethodCallHandler(null);
     }
   }
+
   /// 解析应用私有 `user_photos` 可写媒体目录（供异地同步 `sync://` 双图同框合成入库兜底使用）；
   /// 严格拒绝根路径与任何暗室路径，平台不支持或抛错时返回 `null` 并记入脱敏诊断。
   Future<Directory?> resolveUserPhotosDirectory() async {

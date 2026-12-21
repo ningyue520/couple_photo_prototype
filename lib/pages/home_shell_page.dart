@@ -14,6 +14,7 @@ import '../services/background_import_coordinator.dart';
 import '../services/charging_idle_clock_trigger.dart';
 import '../services/guest_showcase_lock_controller.dart';
 import '../services/import_triage_store.dart';
+import '../services/import_report_history_store.dart';
 import '../services/diagnostic_log_service.dart';
 import '../services/media_import_service.dart';
 import '../services/memory_interaction_store.dart';
@@ -429,6 +430,9 @@ class _HomeShellPageState extends State<HomeShellPage>
   @override
   void initState() {
     super.initState();
+    if (widget.libraryStore.usesDetailedStorage) {
+      unawaited(ImportReportHistoryStore.instance.load());
+    }
     WidgetsBinding.instance.addObserver(this);
     _homeIsResumed = WidgetsBinding.instance.lifecycleState == null ||
         WidgetsBinding.instance.lifecycleState == AppLifecycleState.resumed;
@@ -669,7 +673,7 @@ class _HomeShellPageState extends State<HomeShellPage>
     } else {
       targetAlbum = store.albumById(selectedId);
     }
-    if (!mounted || targetAlbum == null) return;
+    if (!mounted || targetAlbum == null || GuestShowcaseLockController.instance.locked) return;
 
     BackgroundImportCoordinator.instance.enqueueUriImport(
       uris: uris,
@@ -683,7 +687,12 @@ class _HomeShellPageState extends State<HomeShellPage>
         } catch (_) {
           // 后台落盘异常静默保留脏标待下次重试，不阻塞前台交互。
         }
-        if (!mounted) return;
+        if (!mounted ||
+            GuestShowcaseLockController.instance.locked ||
+            summary.persistenceFailed ||
+            store.albumById(summary.targetAlbumId) == null) {
+          return;
+        }
         if (summary.succeededCount > 0) {
           V3HapticsBridge.trigger('heart_bloom');
           GlassToast.show(

@@ -231,28 +231,35 @@ class ImportTriageStore {
   /// Returns the number actually changed after rechecking current visibility.
   Future<int> setCompleted({
     required String batchId,
+    Set<String>? reportPhotoIds,
     required Iterable<String> photoIds,
     required bool completed,
     required bool Function(String photoId) canView,
   }) => _serialized(() async {
     final current = await _load();
-    final index = current.indexWhere((batch) => batch.id == batchId);
-    if (index < 0) return 0;
-    final batch = current[index];
-    final next = Set<String>.of(batch.completed);
+    final requested = photoIds.toSet();
+    final updated = List<_Batch>.of(current);
     var changed = 0;
-    for (final id in photoIds.toSet()) {
-      if (!batch.photos.contains(id)) continue;
-      var visible = false;
-      try {
-        visible = canView(id);
-      } catch (_) {}
-      if (!visible) continue;
-      if (completed ? next.add(id) : next.remove(id)) changed++;
+    // One report can own many immutable chunks, including recovered operations.
+    for (var index = 0; index < current.length; index++) {
+      final batch = current[index];
+      if (reportPhotoIds == null && batch.id != batchId) continue;
+      final next = Set<String>.of(batch.completed);
+      for (final id in batch.photos) {
+        if (!requested.contains(id) ||
+            (reportPhotoIds != null && !reportPhotoIds.contains(id))) {
+          continue;
+        }
+        var visible = false;
+        try {
+          visible = canView(id);
+        } catch (_) {}
+        if (!visible) continue;
+        if (completed ? next.add(id) : next.remove(id)) changed++;
+      }
+      updated[index] = _Batch(batch.id, batch.createdAtMs, batch.photos, next);
     }
     if (changed == 0) return 0;
-    final updated = List<_Batch>.of(current);
-    updated[index] = _Batch(batch.id, batch.createdAtMs, batch.photos, next);
     await _save(updated);
     return changed;
   });

@@ -290,6 +290,12 @@ class MediaImportController(
         detailed: Boolean,
         spaceSaver: Boolean = false,
         maxCount: Int = MAX_IMPORT_PHOTOS,
+        operationId: String? = null,
+        batchId: String? = null,
+        chunkIndex: Int? = null,
+        attemptId: Int? = null,
+        sourceIndices: List<Int>? = null,
+        exactSkipCandidates: List<*> = emptyList<Any>(),
     ) {
         if (storageGate.isExclusiveActive) {
             if (detailed) {
@@ -316,17 +322,36 @@ class MediaImportController(
             return
         }
         val effectiveMaxCount = maxCount.coerceIn(1, MAX_IMPORT_PHOTOS)
-        val id = UUID.randomUUID().toString()
+        val id = operationId ?: UUID.randomUUID().toString()
+        if (!validId(id) || (sourceIndices != null &&
+                (sourceIndices.size != parsedUris.size || sourceIndices.any { it < 0 } || sourceIndices.toSet().size != sourceIndices.size)) ||
+            (batchId != null && (batchId.isBlank() || batchId.length > 128)) ||
+            (chunkIndex != null && chunkIndex < 0) || (attemptId != null && attemptId < 0)
+        ) {
+            result.success(envelope(id, "failure", listOf(itemError(0, "invalid_arguments"))))
+            return
+        }
+        val reserved = synchronized(journalLock) {
+            !journalFile(id).exists() && !File(journalDir, "$id.tmp").exists() && instanceOperationIds.add(id)
+        }
+        if (!reserved) {
+            result.success(envelope(id, "failure", listOf(itemError(0, "operation_exists"))))
+            return
+        }
         val initialJournal = JSONObject()
             .put("operationId", id)
             .put("state", "awaiting")
             .put("capture", false)
             .put("spaceSaver", spaceSaver)
             .put("maxCount", effectiveMaxCount)
+            .put("total", parsedUris.size)
             .put("createdAtMs", System.currentTimeMillis())
             .put("items", JSONArray())
+        if (batchId != null) initialJournal.put("batchId", batchId)
+        if (chunkIndex != null) initialJournal.put("chunkIndex", chunkIndex)
+        if (attemptId != null) initialJournal.put("attemptId", attemptId)
+        if (sourceIndices != null) initialJournal.put("sourceIndices", JSONArray(sourceIndices))
         try {
-            instanceOperationIds.add(id)
             synchronized(stateLock) {
                 stagingActivityEpoch++
                 callbacks[id] = Triple(result, detailed, false)
@@ -340,6 +365,7 @@ class MediaImportController(
                 spaceSaver = spaceSaver,
                 maxImportCount = effectiveMaxCount,
                 initialJournalToPersist = initialJournal,
+                exactSkipCandidates = exactSkipCandidates,
             )
         } catch (error: Exception) {
             val code = ErrorClassifier.classify(error, ErrorClassifier.CODE_IO_ERROR)
@@ -539,6 +565,7 @@ class MediaImportController(
         spaceSaver: Boolean,
         maxImportCount: Int,
         initialJournalToPersist: JSONObject? = null,
+        exactSkipCandidates: List<*> = emptyList<Any>(),
     ) {
         val total = if (capture) 1 else uris.size
         try {
@@ -586,7 +613,7 @@ class MediaImportController(
                         uris.forEachIndexed { index, uri ->
                             val item = if (index < maxImportCount) {
                                 try {
-                                    importFile(id, index, null, uri, spaceSaver = spaceSaver)
+                                    importFile(id, index, null, uri, spaceSaver = spaceSaver, exactSkipCandidates = exactSkipCandidates)
                                 } catch (error: Throwable) {
                                     if (error is InterruptedException) Thread.currentThread().interrupt()
                                     itemError(index, ErrorClassifier.classify(error, "copy_failed"))
@@ -596,7 +623,7 @@ class MediaImportController(
                             }
                             items.add(item)
                             processed++
-                            if (item.containsKey("record")) succeeded++ else failed++
+                            if (item.containsKey("record") || item["skipped"] == true) succeeded++ else failed++
                             val shouldCheckpoint = (index + 1) % CHECKPOINT_BATCH_STRIDE == 0 || index == uris.lastIndex
                             if (shouldCheckpoint) {
                                 try {
@@ -607,7 +634,7 @@ class MediaImportController(
                             emitProgress(id, processed, total, succeeded, failed)
                         }
                     }
-                    val successes = items.count { it.containsKey("record") }
+                    val successes = items.count { it.containsKey("record") || it["skipped"] == true }
                     val status = when {
                         successes == items.size -> "success"
                         successes > 0 -> "partial"
@@ -806,6 +833,7 @@ class MediaImportController(
         capture: File?,
         uri: Uri?,
         spaceSaver: Boolean = false,
+        exactSkipCandidates: List<*> = emptyList<Any>(),
     ): Map<String, Any> {
         val isCapture = capture != null
         importTmpDir.mkdirs()
@@ -889,6 +917,22 @@ class MediaImportController(
                 )
             } else {
                 MotionPhotoParser.MotionMediaMetadata(MotionPhotoParser.MEDIA_TYPE_STILL)
+            }
+            if (canExactSkipImport(isCapture, transcodedStill, stagedMotionMeta.mediaType,
+                    MotionPhotoParser.isAnimatedGif(temporary) || MotionPhotoParser.isAnimatedWebp(temporary) ||
+                        MotionPhotoParser.isAnimatedPng(temporary))) {
+                val match = storageGate.withSharedAccess {
+                    synchronized(mediaDeletionLock) {
+                        findExactImportMatch(photosDir, computedSha256, exactSkipCandidates)
+                    }
+                }
+                if (match != null) {
+                    if (temporary.exists() && !temporary.delete()) return itemError(index, "skip_cleanup_failed")
+                    if (stagingMotionVideo.exists() && !stagingMotionVideo.delete()) return itemError(index, "skip_cleanup_failed")
+                    if (stagingMotionTemp.exists() && !stagingMotionTemp.delete()) return itemError(index, "skip_cleanup_failed")
+                    return mapOf("index" to index, "skipped" to true, "matchedPhotoId" to match,
+                        "skipCleanupState" to "staged_cleaned")
+                }
             }
             val stagedThumb = try {
                 MediaFingerprintAndThumbEngine.getOrBuildThumbnail(
@@ -1512,14 +1556,26 @@ class MediaImportController(
     }
 
     private fun finish(id: String, status: String, items: List<Map<String, Any>>) {
-        val value = envelope(id, status, items)
+        var metadata = emptyMap<String, Any?>()
         fun persistFinishJournal(): Boolean {
             // 统一全局锁序：先拿 storageGate.withSharedAccess，再拿 synchronized(journalLock)
             return try {
                 storageGate.withSharedAccess {
                     synchronized(journalLock) {
-                        if (status == "success" || status == "partial") {
-                            writeJournal(id, JSONObject(value).put("state", "ready"))
+                        val existing = readJournal(id)
+                        if (existing == null && journalFile(id).exists()) {
+                            throw java.io.IOException("Import journal is unreadable")
+                        }
+                        if (existing != null) {
+                            val fields = jsonObjectToMap(existing)
+                            metadata = listOf("batchId", "chunkIndex", "attemptId", "sourceIndices")
+                                .mapNotNull { key -> fields[key]?.let { key to it } }.toMap()
+                        }
+                        if (status == "success" || status == "partial" || existing?.has("batchId") == true) {
+                            val finished = existing ?: JSONObject()
+                            finished.put("operationId", id).put("status", status)
+                                .put("items", JSONArray(items)).put("state", "ready")
+                            writeJournal(id, finished)
                         } else {
                             journalFile(id).delete()
                         }
@@ -1529,7 +1585,7 @@ class MediaImportController(
             } catch (error: Exception) {
                 val code = ErrorClassifier.classify(error, ErrorClassifier.CODE_IO_ERROR)
                 ErrorClassifier.DiagnosticRing.record("media_import", "finish_journal", code)
-                !(status == "success" || status == "partial")
+                false
             }
         }
         fun deliverResultOnMain(journalPersisted: Boolean) {
@@ -1541,7 +1597,7 @@ class MediaImportController(
                     status = status,
                     items = items,
                     journalPersisted = journalPersisted,
-                )
+                ) + metadata
                 val effectiveStatus = effectiveValue["status"] as? String ?: "failure"
                 if (callback.second) callback.first.success(effectiveValue)
                 else {
@@ -1638,7 +1694,13 @@ class MediaImportController(
                     unreadableCount++
                     return@mapNotNull null
                 }
-                val state = json.optString("state")
+                var state = json.optString("state")
+                if (state == "awaiting" && json.has("batchId") && id != currentActiveId && !isCurrentlyRunning) {
+                    // A batch can be interrupted between its first journal write and checkpoint.
+                    // Recover its source indices as interrupted instead of waiting for expiry.
+                    json.put("state", "working")
+                    state = "working"
+                }
                 if (state == "awaiting" && id != currentActiveId && !isCurrentlyRunning) {
                     val createdAt = json.optLong("createdAtMs", 0L).takeIf { it > 0L } ?: file.lastModified()
                     if (createdAt > 0L && nowMs - createdAt >= AWAITING_EXPIRE_MS) {
@@ -1699,7 +1761,7 @@ class MediaImportController(
                     val hasAnyRecord = (0 until saved.length()).any {
                         saved.optJSONObject(it)?.has("record") == true
                     }
-                    if (hadUnreadableCandidate || !hasAnyRecord) {
+                    if (hadUnreadableCandidate || (!hasAnyRecord && !json.has("batchId"))) {
                         // Preserve uncertain working journals and staging files instead of treating scan failures as zero-success.
                         liveIds.add(id)
                         unreadableCount++
@@ -1711,7 +1773,11 @@ class MediaImportController(
                             saved.put(JSONObject().put("index", index).put("errorCode", "interrupted"))
                         }
                         val successes = (0 until saved.length()).count { saved.optJSONObject(it)?.has("record") == true }
-                        val status = if (successes == saved.length()) "success" else "partial"
+                        val status = when {
+                            successes == saved.length() -> "success"
+                            successes > 0 -> "partial"
+                            else -> "failure"
+                        }
                         json.put("status", status)
                             .put("state", "ready").put("items", saved)
                         synchronized(journalLock) {
@@ -2393,7 +2459,7 @@ internal fun buildFinishImportPayload(
     items: List<Map<String, Any>>,
     journalPersisted: Boolean,
 ): Map<String, Any?> {
-    val hasCommittedRecords = items.any { it.containsKey("record") }
+    val hasCommittedRecords = items.any { it.containsKey("record") || it["skipped"] == true }
     if (journalPersisted) {
         return mapOf(
             "operationId" to id,
@@ -2403,7 +2469,7 @@ internal fun buildFinishImportPayload(
         )
     }
     val effectiveStatus = if (hasCommittedRecords) {
-        if (items.all { it.containsKey("record") }) "success" else "partial"
+        if (items.all { it.containsKey("record") || it["skipped"] == true }) "success" else "partial"
     } else {
         "failure"
     }
@@ -2472,6 +2538,25 @@ internal data class ReadyJournalEvaluation(
     val isMalformed: Boolean,
 )
 
+internal fun canExactSkipImport(isCapture: Boolean, transcoded: Boolean, mediaType: String, animated: Boolean): Boolean =
+    !isCapture && !transcoded && mediaType == MotionPhotoParser.MEDIA_TYPE_STILL && !animated
+
+internal fun findExactImportMatch(photosDir: File, hash: String?, candidates: List<*>): String? {
+    if (hash == null || !hash.matches(Regex("^[0-9a-f]{64}$"))) return null
+    val canonicalDir = try { photosDir.canonicalFile } catch (_: Exception) { return null }
+    for (candidate in candidates) {
+        val map = candidate as? Map<*, *> ?: continue
+        val photoId = (map["photoId"] as? String)?.takeIf { it.isNotBlank() } ?: continue
+        if (map["sha256"] != hash) continue
+        val path = map["path"] as? String ?: continue
+        val file = try { File(path).canonicalFile } catch (_: Exception) { continue }
+        if (file.parentFile != canonicalDir || !file.isFile || !file.canRead() || file.length() <= 0L) continue
+        val actual = try { MediaFingerprintMath.computeSha256(file) } catch (_: Exception) { continue }
+        if (actual == hash) return photoId
+    }
+    return null
+}
+
 private fun jsonObjectToMap(json: JSONObject): Map<String, Any?> =
     json.keys().asSequence().associateWith { key -> jsonAnyToValue(json.get(key)) }
 
@@ -2516,6 +2601,10 @@ internal fun evaluateReadyImportJournalMap(
         val mappedItem = rawMap.entries.associate { (k, v) -> k.toString() to v }.toMutableMap()
         val rawRecord = mappedItem["record"]
         if (rawRecord == null) {
+            if (mappedItem["skipped"] == true && !(mappedItem["matchedPhotoId"] as? String).isNullOrBlank()) {
+                available.add(mappedItem)
+                continue
+            }
             val errorCode = (mappedItem["errorCode"] as? String)?.trim().orEmpty()
             if (errorCode.isEmpty()) {
                 return ReadyJournalEvaluation(envelope = null, hasUnavailableMedia = false, isMalformed = true)
@@ -2553,15 +2642,20 @@ internal fun evaluateReadyImportJournalMap(
         return ReadyJournalEvaluation(envelope = null, hasUnavailableMedia = true, isMalformed = false)
     }
     val recordCount = available.count { it.containsKey("record") }
-    if (recordCount == 0) {
+    if (recordCount == 0 && journalMap["batchId"] !is String) {
         return ReadyJournalEvaluation(envelope = null, hasUnavailableMedia = false, isMalformed = true)
     }
     return ReadyJournalEvaluation(
         envelope = mapOf(
             "operationId" to operationId,
-            "status" to if (recordCount == available.size) "success" else "partial",
+            "status" to when {
+                available.all { it.containsKey("record") || it["skipped"] == true } -> "success"
+                recordCount > 0 || available.any { it["skipped"] == true } -> "partial"
+                else -> "failure"
+            },
             "items" to available,
-        ),
+        ) + listOf("batchId", "chunkIndex", "attemptId", "sourceIndices")
+            .mapNotNull { key -> journalMap[key]?.let { key to it } }.toMap(),
         hasUnavailableMedia = false,
         isMalformed = false,
     )

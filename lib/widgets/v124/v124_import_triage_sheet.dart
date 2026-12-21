@@ -7,6 +7,8 @@ import '../../models/couple_space_model.dart';
 import '../../pages/local_media_picker_page.dart';
 import '../../services/album_library_store.dart';
 import '../../services/background_import_coordinator.dart';
+import '../../services/guest_showcase_lock_controller.dart';
+import '../../services/import_report_history_store.dart';
 import '../../services/import_triage_store.dart';
 import '../../services/sync/couple_library_bridge.dart';
 import '../../services/sync/couple_space_store.dart';
@@ -28,6 +30,7 @@ Future<void> showV124ImportTriageSheet(
   CoupleLibraryBridge? bridge,
   BackgroundImportCoordinator? coordinator,
   ImportTriageStore? triageStore,
+  ImportReportHistoryStore? historyStore,
   VoidCallback? onReselectExpiredSources,
 }) {
   return showGalleryModalSheet<void>(
@@ -45,6 +48,7 @@ Future<void> showV124ImportTriageSheet(
       bridge: bridge,
       coordinator: coordinator ?? BackgroundImportCoordinator.instance,
       triageStore: triageStore ?? ImportTriageStore.instance,
+      historyStore: historyStore ?? ImportReportHistoryStore.instance,
       onReselectExpiredSources: onReselectExpiredSources,
     ),
   );
@@ -60,6 +64,7 @@ class V124ImportTriageSheetBody extends StatefulWidget {
     this.bridge,
     required this.coordinator,
     required this.triageStore,
+    this.historyStore,
     this.onReselectExpiredSources,
   });
 
@@ -69,6 +74,7 @@ class V124ImportTriageSheetBody extends StatefulWidget {
   final CoupleLibraryBridge? bridge;
   final BackgroundImportCoordinator coordinator;
   final ImportTriageStore triageStore;
+  final ImportReportHistoryStore? historyStore;
   final VoidCallback? onReselectExpiredSources;
 
   @override
@@ -77,12 +83,15 @@ class V124ImportTriageSheetBody extends StatefulWidget {
 }
 
 class _V124ImportTriageSheetBodyState extends State<V124ImportTriageSheetBody> {
+  ImportReportHistoryStore get _history =>
+      widget.historyStore ?? ImportReportHistoryStore.instance;
   bool _loadingBatches = true;
   bool _loadFailed = false;
   bool _mutating = false;
   bool _onlyLiveFilter = false;
   bool _onlyVisibleAssignMode = true;
   int _loadEpoch = 0;
+  String? _selectedReportId;
 
   List<ImportTriageBatch> _batches = const <ImportTriageBatch>[];
   final Set<String> _selectedPhotoIds = <String>{};
@@ -90,7 +99,50 @@ class _V124ImportTriageSheetBodyState extends State<V124ImportTriageSheetBody> {
   String? _lastMarkedBatchId;
   List<String> _lastMarkedPhotoIds = const <String>[];
 
+  Set<String> get _knownImports =>
+      _history.reports.expand((r) => r.importedPhotoIds).toSet();
+
+  Set<String>? _reportScope(String id) {
+    final report = _selectedHistoryReport;
+    return report?.batchId == id ? report!.importedPhotoIds : null;
+  }
+
+  void _selectReport(String id) {
+    if (_mutating) return;
+    setState(() {
+      _selectedReportId = id;
+      _selectedPhotoIds.clear();
+      _selectedTargetAlbumId = null;
+      _lastMarkedBatchId = null;
+      _lastMarkedPhotoIds = const [];
+    });
+  }
+
   ImportTriageBatch? _latestPendingBatch(List<ImportTriageBatch> batches) {
+    final report = _selectedHistoryReport;
+    if (report != null) {
+      final ids = report.importedPhotoIds;
+      return ImportTriageBatch(
+        id: report.batchId,
+        createdAtMs: report.createdAtMs,
+        pendingPhotoIds: batches
+            .expand((b) => b.pendingPhotoIds)
+            .where(ids.contains)
+            .toSet()
+            .toList(),
+        completedPhotoIds: batches
+            .expand((b) => b.completedPhotoIds)
+            .where(ids.contains)
+            .toSet()
+            .toList(),
+      );
+    }
+    if (_selectedReportId == '') {
+      final known = _knownImports;
+      batches = batches
+          .where((batch) => !batch.pendingPhotoIds.any(known.contains))
+          .toList();
+    }
     for (final batch in batches.reversed) {
       if (batch.pendingPhotoIds.isNotEmpty) return batch;
     }
@@ -103,6 +155,9 @@ class _V124ImportTriageSheetBodyState extends State<V124ImportTriageSheetBody> {
     widget.libraryStore.addListener(_onStoresChanged);
     widget.coupleSpaceStore?.addListener(_onStoresChanged);
     widget.coordinator.stateListenable.addListener(_onCoordinatorChanged);
+    GuestShowcaseLockController.instance.addListener(_onGuestLockChanged);
+    _history.addListener(_onHistoryChanged);
+    unawaited(_history.load());
     unawaited(_reloadBatches());
   }
 
@@ -123,6 +178,13 @@ class _V124ImportTriageSheetBodyState extends State<V124ImportTriageSheetBody> {
       );
       widget.coordinator.stateListenable.addListener(_onCoordinatorChanged);
     }
+    final oldHistory =
+        oldWidget.historyStore ?? ImportReportHistoryStore.instance;
+    if (!identical(oldHistory, _history)) {
+      oldHistory.removeListener(_onHistoryChanged);
+      _history.addListener(_onHistoryChanged);
+      unawaited(_history.load());
+    }
   }
 
   @override
@@ -131,12 +193,35 @@ class _V124ImportTriageSheetBodyState extends State<V124ImportTriageSheetBody> {
     widget.libraryStore.removeListener(_onStoresChanged);
     widget.coupleSpaceStore?.removeListener(_onStoresChanged);
     widget.coordinator.stateListenable.removeListener(_onCoordinatorChanged);
+    GuestShowcaseLockController.instance.removeListener(_onGuestLockChanged);
+    _history.removeListener(_onHistoryChanged);
     super.dispose();
   }
 
   void _onStoresChanged() {
     if (!mounted) return;
     unawaited(_reloadBatches());
+  }
+
+  void _onHistoryChanged() {
+    if (mounted && !GuestShowcaseLockController.instance.locked) {
+      setState(() {});
+    }
+  }
+
+  void _onGuestLockChanged() {
+    if (!mounted) return;
+    _loadEpoch++;
+    setState(() {
+      _selectedPhotoIds.clear();
+      _selectedTargetAlbumId = null;
+      _lastMarkedBatchId = null;
+      _lastMarkedPhotoIds = const <String>[];
+      _batches = const <ImportTriageBatch>[];
+    });
+    if (!GuestShowcaseLockController.instance.locked) {
+      unawaited(_reloadBatches());
+    }
   }
 
   void _onCoordinatorChanged() {
@@ -149,6 +234,7 @@ class _V124ImportTriageSheetBodyState extends State<V124ImportTriageSheetBody> {
 
   /// 实时授权与公开图库可见性校验（排除回收站、暗室、隐藏、失效路径与冻结库）。
   bool _canViewPhotoId(String photoId) {
+    if (GuestShowcaseLockController.instance.locked) return false;
     final library = widget.libraryStore;
     if (!library.isLoaded || library.loadFailed || library.isStorageFrozen) {
       return false;
@@ -191,6 +277,7 @@ class _V124ImportTriageSheetBodyState extends State<V124ImportTriageSheetBody> {
   }
 
   Future<void> _reloadBatches() async {
+    if (GuestShowcaseLockController.instance.locked) return;
     final epoch = ++_loadEpoch;
     if (mounted) {
       setState(() {
@@ -200,7 +287,11 @@ class _V124ImportTriageSheetBodyState extends State<V124ImportTriageSheetBody> {
     }
     try {
       final list = await widget.triageStore.visibleBatches(_canViewPhotoId);
-      if (!mounted || epoch != _loadEpoch) return;
+      if (!mounted ||
+          epoch != _loadEpoch ||
+          GuestShowcaseLockController.instance.locked) {
+        return;
+      }
       final activeBatch = _latestPendingBatch(list);
       final validPendingIds = activeBatch == null
           ? const <String>{}
@@ -259,16 +350,20 @@ class _V124ImportTriageSheetBodyState extends State<V124ImportTriageSheetBody> {
   }
 
   Future<void> _reselectSources() async {
+    if (GuestShowcaseLockController.instance.locked) return;
     final summary = widget.coordinator.state.lastSummary;
     final result = await showLocalMediaPickerPage(
       context,
       theme: widget.theme,
       libraryStore: widget.libraryStore,
-      initialAlbumId: summary?.targetAlbumId,
+      initialAlbumId:
+          _selectedHistoryReport?.targetAlbumId ?? summary?.targetAlbumId,
       enableBackgroundImport: true,
       importCoordinator: widget.coordinator,
+      parentBatchId: _selectedHistoryReport?.batchId ?? summary?.taskId,
     );
     if (!mounted ||
+        GuestShowcaseLockController.instance.locked ||
         result == null ||
         result.queuedInBackground ||
         result.records.isEmpty) {
@@ -317,8 +412,7 @@ class _V124ImportTriageSheetBodyState extends State<V124ImportTriageSheetBody> {
             if (importedPaths.contains(photo.assetPath)) photo.id,
       };
       if (attachedIds.isNotEmpty) {
-        final batchId =
-            'reselect_${DateTime.now().microsecondsSinceEpoch}';
+        final batchId = 'reselect_${DateTime.now().microsecondsSinceEpoch}';
         await widget.triageStore.recordBatch(
           id: batchId,
           createdAtMs: DateTime.now().millisecondsSinceEpoch,
@@ -371,6 +465,11 @@ class _V124ImportTriageSheetBodyState extends State<V124ImportTriageSheetBody> {
   }
 
   Future<bool> _handleRetryFailedTask(String taskId) async {
+    if (GuestShowcaseLockController.instance.locked) return false;
+    if (_history.reports.isNotEmpty &&
+        !_visibleHistoryReports.any((report) => report.batchId == taskId)) {
+      return false;
+    }
     final newId = widget.coordinator.retryFailed(
       taskId,
       libraryStore: widget.libraryStore,
@@ -403,11 +502,16 @@ class _V124ImportTriageSheetBodyState extends State<V124ImportTriageSheetBody> {
     ImportTriageBatch batch,
     List<String> photoIds,
   ) async {
-    if (_mutating || photoIds.isEmpty) return;
+    if (GuestShowcaseLockController.instance.locked ||
+        _mutating ||
+        photoIds.isEmpty) {
+      return;
+    }
     setState(() => _mutating = true);
     try {
       final changed = await widget.triageStore.setCompleted(
         batchId: batch.id,
+        reportPhotoIds: _reportScope(batch.id),
         photoIds: photoIds,
         completed: true,
         canView: _canViewPhotoId,
@@ -441,7 +545,8 @@ class _V124ImportTriageSheetBodyState extends State<V124ImportTriageSheetBody> {
   }
 
   Future<void> _handleUndoMarkDone() async {
-    if (_mutating ||
+    if (GuestShowcaseLockController.instance.locked ||
+        _mutating ||
         _lastMarkedBatchId == null ||
         _lastMarkedPhotoIds.isEmpty) {
       return;
@@ -450,6 +555,7 @@ class _V124ImportTriageSheetBodyState extends State<V124ImportTriageSheetBody> {
     try {
       final reverted = await widget.triageStore.setCompleted(
         batchId: _lastMarkedBatchId!,
+        reportPhotoIds: _reportScope(_lastMarkedBatchId!),
         photoIds: _lastMarkedPhotoIds,
         completed: false,
         canView: _canViewPhotoId,
@@ -485,7 +591,11 @@ class _V124ImportTriageSheetBodyState extends State<V124ImportTriageSheetBody> {
     ImportTriageBatch batch,
     V124AlbumAssignCommitRequest request,
   ) async {
-    if (_mutating || request.photoIds.isEmpty) return;
+    if (GuestShowcaseLockController.instance.locked ||
+        _mutating ||
+        request.photoIds.isEmpty) {
+      return;
+    }
     final targetAlbum = widget.libraryStore.albumById(request.targetAlbumId);
     final space = widget.coupleSpaceStore;
     final selected = _selectedPhotoIds;
@@ -585,6 +695,7 @@ class _V124ImportTriageSheetBodyState extends State<V124ImportTriageSheetBody> {
       }
       final completed = await widget.triageStore.setCompleted(
         batchId: batch.id,
+        reportPhotoIds: _reportScope(batch.id),
         photoIds: authorizedIds,
         completed: true,
         canView: _canViewPhotoId,
@@ -684,9 +795,138 @@ class _V124ImportTriageSheetBodyState extends State<V124ImportTriageSheetBody> {
     ];
   }
 
+  List<ImportReport> get _visibleHistoryReports {
+    final library = widget.libraryStore;
+    final space = widget.coupleSpaceStore;
+    if (!library.isLoaded ||
+        library.loadFailed ||
+        library.isStorageFrozen ||
+        (space != null &&
+            (!space.isLoaded ||
+                space.loadFailed ||
+                space.isStorageFrozen ||
+                space.isCurrentDeviceRevoked ||
+                space.isAuthorizationUnverified))) {
+      return const <ImportReport>[];
+    }
+    return _history.reports
+        .where((report) {
+          if (report.targetAlbumId != 'legacy' &&
+              library.albumById(report.targetAlbumId) == null) {
+            return false;
+          }
+          if (report.photoIds.length != report.imported + report.skipped) {
+            return false;
+          }
+          return report.photoIds.every(_canViewPhotoId);
+        })
+        .toList(growable: false);
+  }
+
+  ImportReport? get _selectedHistoryReport {
+    final reports = _visibleHistoryReports;
+    if (reports.isEmpty || _selectedReportId == '') return null;
+    for (final report in reports) {
+      if (report.batchId == _selectedReportId) return report;
+    }
+    return reports.first;
+  }
+
+  Future<void> _clearFinishedReports() async {
+    if (GuestShowcaseLockController.instance.locked) return;
+    final requestedIds = _visibleHistoryReports
+        .where((report) => report.settled)
+        .map((report) => report.batchId)
+        .toSet();
+    if (requestedIds.isEmpty) return;
+    final confirmed = await showDialog<bool>(
+      context: context,
+      builder: (context) => AlertDialog(
+        title: const Text('清除已结束的导入报告？'),
+        content: const Text('将清除当前可见且已结束的报告记录，照片和待整理进度会保留。'),
+        actions: <Widget>[
+          TextButton(
+            onPressed: () => Navigator.pop(context, false),
+            child: const Text('取消'),
+          ),
+          TextButton(
+            key: const Key('v125_confirm_clear_reports'),
+            onPressed: () => Navigator.pop(context, true),
+            child: const Text('清除报告'),
+          ),
+        ],
+      ),
+    );
+    if (!mounted ||
+        confirmed != true ||
+        GuestShowcaseLockController.instance.locked) {
+      return;
+    }
+    final stillVisibleIds = _visibleHistoryReports
+        .where(
+          (report) => report.settled && requestedIds.contains(report.batchId),
+        )
+        .map((report) => report.batchId)
+        .toSet();
+    if (stillVisibleIds.isEmpty) return;
+    final cleared = await _history.clearSettled(
+      batchIds: stillVisibleIds,
+      canClear: (report) =>
+          mounted &&
+          !GuestShowcaseLockController.instance.locked &&
+          _visibleHistoryReports.any((item) => item.batchId == report.batchId),
+    );
+    if (!mounted || GuestShowcaseLockController.instance.locked) return;
+    if (!cleared) {
+      GlassToast.show(
+        context,
+        '清除失败，原有报告已保留',
+        theme: widget.theme,
+        icon: Icons.error_outline_rounded,
+      );
+    }
+  }
+
   V124ImportReportViewData? _buildImportReportView() {
     final state = widget.coordinator.state;
     final summary = state.lastSummary;
+    final history = _selectedHistoryReport;
+    if (history != null) {
+      final retryableCount = widget.coordinator
+          .retryableCountForBatch(history.batchId)
+          .clamp(0, history.failed);
+      final failures = history.failureCodes.entries
+          .map((entry) {
+            final reason = _mapFailureReason(entry.value);
+            return V124ImportFailureItem(
+              itemId: '${history.batchId}_${entry.key}',
+              displayName: '第 ${entry.key + 1} 张照片',
+              reason: reason,
+              requiresReselect:
+                  retryableCount == 0 ||
+                  reason == V124ImportFailureReason.permissionChanged,
+            );
+          })
+          .toList(growable: false);
+      return V124ImportReportViewData(
+        taskId: history.batchId,
+        selectedCount: history.totalRequested,
+        importedCount: history.imported,
+        skippedCount: history.skipped,
+        failedCount: history.failed,
+        cancelledCount: history.cancelled,
+        unknownOutcomeCount: history.needsVerification,
+        retryableCount: retryableCount,
+        alreadyAssignedToAlbum: true,
+        isRetrying: state.isActive,
+        canRetryTask: retryableCount > 0 && !state.isActive,
+        retryUnavailableHint: retryableCount == 0 && history.failed > 0
+            ? '来源可能已失效，请重新选择照片。'
+            : null,
+        failureItems: failures,
+      );
+    }
+    if (_history.reports.isNotEmpty || _history.loadFailed) return null;
     if (summary == null) return null;
     final unknownCount =
         (summary.totalRequested - summary.succeededCount - summary.failedCount)
@@ -717,9 +957,13 @@ class _V124ImportTriageSheetBodyState extends State<V124ImportTriageSheetBody> {
 
   @override
   Widget build(BuildContext context) {
+    if (GuestShowcaseLockController.instance.locked) {
+      return const SizedBox.shrink(key: Key('v125_import_locked'));
+    }
     final theme = widget.theme;
     final reduceMotion = AppMotion.reduceMotionOf(context);
-    final report = _buildImportReportView();
+    final report = _selectedReportId == '' ? null : _buildImportReportView();
+    final known = _knownImports;
     final activeBatch = _latestPendingBatch(_batches);
 
     // 构造当前待整理批次的按日期分组与可见选中集合
@@ -818,7 +1062,8 @@ class _V124ImportTriageSheetBodyState extends State<V124ImportTriageSheetBody> {
       final bool canUndoForCurrentEmpty =
           _lastMarkedBatchId != null &&
           _lastMarkedPhotoIds.isNotEmpty &&
-          _batches.any((b) => b.id == _lastMarkedBatchId);
+          (activeBatch?.id == _lastMarkedBatchId ||
+              _batches.any((b) => b.id == _lastMarkedBatchId));
       triageData = V124TriageBatchViewData(
         status: V124TriageBatchStatus.empty,
         canUndoLastMark: canUndoForCurrentEmpty,
@@ -849,6 +1094,51 @@ class _V124ImportTriageSheetBodyState extends State<V124ImportTriageSheetBody> {
       child: Column(
         crossAxisAlignment: CrossAxisAlignment.stretch,
         children: <Widget>[
+          if (_history.loadFailed) const Text('导入报告读取失败，已有记录已保留。'),
+          if (_visibleHistoryReports.any((report) => report.settled))
+            Align(
+              alignment: Alignment.centerRight,
+              child: TextButton(
+                key: const Key('v125_clear_reports'),
+                onPressed: _clearFinishedReports,
+                child: const Text('清除已结束的报告'),
+              ),
+            ),
+          if (_visibleHistoryReports.isNotEmpty) ...<Widget>[
+            const Text('选择导入批次'),
+            const SizedBox(height: 6),
+            Wrap(
+              spacing: 8,
+              runSpacing: 8,
+              children: <Widget>[
+                if (_batches.any(
+                  (b) => b.pendingPhotoIds.any((id) => !known.contains(id)),
+                ))
+                  _buildFilterChip(
+                    chipKey: const Key('v125_unreported_triage'),
+                    label: '仅有待整理记录',
+                    selected: _selectedReportId == '',
+                    reduceMotion: reduceMotion,
+                    onTap: () => _selectReport(''),
+                  ),
+                for (final item in _visibleHistoryReports)
+                  _buildFilterChip(
+                    chipKey: ValueKey<String>(
+                      'v125_import_report_${item.batchId}',
+                    ),
+                    label: _formatReportTime(item.createdAtMs),
+                    selected: item.batchId == _selectedHistoryReport?.batchId,
+                    reduceMotion: reduceMotion,
+                    onTap: () => _selectReport(item.batchId),
+                  ),
+              ],
+            ),
+            const SizedBox(height: 12),
+          ],
+          if (_visibleHistoryReports.isEmpty &&
+              widget.coordinator.state.lastSummary == null &&
+              _batches.isNotEmpty)
+            const Text('仅有待整理记录'),
           if (activeBatch != null &&
               activeBatch.pendingPhotoIds.isNotEmpty) ...<Widget>[
             Wrap(
@@ -965,6 +1255,13 @@ class _V124ImportTriageSheetBodyState extends State<V124ImportTriageSheetBody> {
         ],
       ),
     );
+  }
+
+  String _formatReportTime(int timestamp) {
+    final date = DateTime.fromMillisecondsSinceEpoch(timestamp);
+    String two(int value) => value.toString().padLeft(2, '0');
+    return '${date.year}-${two(date.month)}-${two(date.day)} '
+        '${two(date.hour)}:${two(date.minute)}:${two(date.second)}';
   }
 
   Widget _buildFilterChip({

@@ -580,9 +580,12 @@ extension _HomeLayout on _HomeShellPageState {
     return space.isLoaded &&
         !space.loadFailed &&
         !space.isStorageFrozen &&
-        space.isPaired &&
         !space.isCurrentDeviceRevoked &&
-        !space.isAuthorizationUnverified;
+        !space.isAuthorizationUnverified &&
+        // An unpaired local album may inherit the default shared layer.
+        (space.isPaired ||
+            (space.space.partner == null &&
+                space.mergeEngine.albumForMedia(albumId) == null));
   }
 
   List<String> _attachedPhotoIdsForRecoveryBatch(
@@ -623,8 +626,159 @@ extension _HomeLayout on _HomeShellPageState {
         store.lastPersistenceErrorNotifier.value == null;
   }
 
+  Future<bool> _confirmRecoveredImport(
+    AlbumLibraryStore store,
+    MediaImportResult batch,
+    bool Function() active,
+  ) async {
+    final op = batch.operationId!;
+    final history = ImportReportHistoryStore.instance;
+    final service = MediaImportService.instance;
+    if (!active()) return false;
+    if (!store.usesDetailedStorage) {
+      return service.acknowledgeImport(op).catchError((Object _) => false);
+    }
+    final epoch = history.libraryEpoch;
+    bool valid() =>
+        active() &&
+        history.libraryEpoch == epoch &&
+        !store.isStorageFrozen &&
+        !store.hasUnpersistedChanges &&
+        !GuestShowcaseLockController.instance.locked;
+    await history.load();
+    if (history.loadFailed || !valid()) return false;
+    final id = batch.batchId ?? 'legacy_$op';
+    ImportReport? current() =>
+        history.reports.where((r) => r.batchId == id).firstOrNull;
+    final local = <int, String>{}, photos = <int, String>{};
+    final albumId = current()?.targetAlbumId;
+    if (batch.batchId != null &&
+        (albumId == null ||
+            !_hasSharedRecoveryAuthorization(albumId) ||
+            store.albumById(albumId) == null)) {
+      return false;
+    }
+    for (final photo in batch.photos) {
+      final i = photo.itemIndex;
+      if (i == null || i < 0 || local.containsKey(i)) return false;
+      final attached = store
+          .allPhotoEntries()
+          .where((e) => e.photo.assetPath == photo.path)
+          .firstOrNull;
+      if (attached != null &&
+          (albumId == null ||
+              albumId == 'legacy' ||
+              store
+                  .albumById(albumId)!
+                  .photos
+                  .any((p) => p.id == attached.photo.id))) {
+        local[i] = 'imported';
+        photos[i] = attached.photo.id;
+      } else {
+        local[i] = 'needs_verification';
+      }
+    }
+    for (final item in batch.skippedItems) {
+      if (local.containsKey(item.index) ||
+          albumId == null ||
+          store
+                  .albumById(albumId)
+                  ?.photos
+                  .any((p) => p.id == item.matchedPhotoId && !p.isMotion) !=
+              true) {
+        return false;
+      }
+      local[item.index] = 'exact_skipped';
+      photos[item.index] = item.matchedPhotoId;
+    }
+    for (final i in batch.failedItems.keys) {
+      if (local.containsKey(i)) return false;
+      local[i] = batch.failedItems[i] == 'interrupted'
+          ? 'needs_verification'
+          : 'failed';
+    }
+    if (batch.batchId == null) {
+      if (local.isEmpty || local.keys.any((i) => i < 0 || i >= 10000)) {
+        return false;
+      }
+      final total = local.keys.reduce((a, b) => a > b ? a : b) + 1;
+      if (current() == null &&
+          !await history.beginBatch(
+            batchId: id,
+            targetAlbumId: 'legacy',
+            totalRequested: total,
+          )) {
+        return false;
+      }
+      if (!valid()) return false;
+      if (!current()!.owns(op) &&
+          !await history.planChunk(
+            batchId: id,
+            operationId: op,
+            chunkIndex: 0,
+            attemptId: 0,
+            sourceIndices: List.generate(total, (i) => i),
+          )) {
+        return false;
+      }
+    }
+    final report = current();
+    if (!valid() || report == null || !report.owns(op)) return false;
+    final indices = report.indicesFor(op);
+    if (local.keys.any((i) => i < 0 || i >= indices.length) ||
+        batch.batchId != null && !listEquals(indices, batch.sourceIndices)) {
+      return false;
+    }
+    if (!report.committed(op)) {
+      if (!await history.commitChunk(
+        batchId: id,
+        operationId: op,
+        ackPending: true,
+        outcomes: {for (final e in local.entries) indices[e.key]: e.value},
+        photoIds: {for (final e in photos.entries) indices[e.key]: e.value},
+        failureCodes: {
+          for (final e in batch.failedItems.entries) indices[e.key]: e.value,
+        },
+      )) {
+        return false;
+      }
+    }
+    if (local.containsValue('needs_verification') && batch.batchId != null) {
+      return false;
+    }
+    if (!valid() ||
+        !await history.finishBatch(batchId: id, remainingOutcomes: const {}) ||
+        !valid()) {
+      return false;
+    }
+    // The library may change while the report snapshot is written.
+    if (batch.batchId != null) {
+      final target = store.albumById(report.targetAlbumId);
+      if (target == null ||
+          !_hasSharedRecoveryAuthorization(report.targetAlbumId) ||
+          local.length != indices.length ||
+          !batch.photos.every((record) => target.photos.any(
+            (p) => p.id == record.stablePhotoId && p.assetPath == record.path,
+          )) ||
+          !batch.skippedItems.every((item) => target.photos.any(
+            (p) => p.id == item.matchedPhotoId && !p.isMotion &&
+                p.motionVideoPath == null,
+          ))) {
+        return false;
+      }
+    }
+    if (!await service.acknowledgeImport(op).catchError((Object _) => false)) {
+      return false;
+    }
+    return valid() &&
+        await history.markAcknowledged(batchId: id, operationId: op);
+  }
+
   Future<void> _handleResumePendingImports(AdaptivePhotoTheme theme) async {
-    if (_pendingImportActionBusy[this] == true) return;
+    if (_pendingImportActionBusy[this] == true ||
+        GuestShowcaseLockController.instance.locked) {
+      return;
+    }
     final store = widget.libraryStore;
     final coordinator = BackgroundImportCoordinator.instance;
     if (!store.isLoaded || store.loadFailed || store.isStorageFrozen) {
@@ -750,7 +904,42 @@ extension _HomeLayout on _HomeShellPageState {
       final verifiedBatches = <MediaImportResult>[];
       var hasUnverifiedOwnership = false;
 
+      final history = ImportReportHistoryStore.instance;
+      final targets = <String>{};
+      if (scan.batches.any((b) => b.batchId != null)) {
+        await history.load();
+        if (!mounted) return;
+      }
       for (final batch in scan.batches) {
+        if (batch.batchId != null) {
+          final report = history.reports
+              .where(
+                (r) =>
+                    r.batchId == batch.batchId &&
+                    r.owns(batch.operationId ?? ''),
+              )
+              .firstOrNull;
+          if (history.loadFailed ||
+              report == null ||
+              store.albumById(report.targetAlbumId) == null ||
+              !_hasSharedRecoveryAuthorization(report.targetAlbumId) ||
+              !report.matches(
+                batch.operationId!,
+                batch.chunkIndex,
+                batch.attemptId,
+                batch.sourceIndices,
+              )) {
+            hasUnverifiedOwnership = true;
+            continue;
+          }
+          if (batch.photos.any((p) => !activePaths.contains(p.path))) {
+            if (targets.isNotEmpty && !targets.contains(report.targetAlbumId)) {
+              hasUnverifiedOwnership = true;
+              continue;
+            }
+            targets.add(report.targetAlbumId);
+          }
+        }
         if (!_hasVerifiedBatchOwnership(batch)) {
           hasUnverifiedOwnership = true;
           continue;
@@ -837,9 +1026,14 @@ extension _HomeLayout on _HomeShellPageState {
               }
             }
           }
-          final acked = await service
-              .acknowledgeImport(batchOpId)
-              .catchError((Object _) => false);
+          final acked = await _confirmRecoveredImport(
+            store,
+            batch,
+            () =>
+                mounted &&
+                !concurrentImportObserved &&
+                !coordinator.hasActiveOrQueuedWork,
+          );
           if (!acked) {
             allAcked = false;
           }
@@ -895,7 +1089,9 @@ extension _HomeLayout on _HomeShellPageState {
       }
 
       String? targetAlbumId;
-      if (store.albums.isEmpty) {
+      if (targets.isNotEmpty) {
+        targetAlbumId = targets.single;
+      } else if (store.albums.isEmpty) {
         final created = await showCreateOrEditAlbumSheet(
           context,
           libraryStore: store,
@@ -912,7 +1108,10 @@ extension _HomeLayout on _HomeShellPageState {
           theme: theme,
         );
       }
-      if (targetAlbumId == null || !mounted) return;
+      if (targetAlbumId == null || !mounted ||
+          GuestShowcaseLockController.instance.locked) {
+        return;
+      }
 
       if (!_hasSharedRecoveryAuthorization(targetAlbumId)) {
         GlassToast.show(
@@ -1010,9 +1209,14 @@ extension _HomeLayout on _HomeShellPageState {
             }
           }
         }
-        final acked = await service
-            .acknowledgeImport(batchOpId)
-            .catchError((Object _) => false);
+        final acked = await _confirmRecoveredImport(
+          store,
+          batch,
+          () =>
+              mounted &&
+              !concurrentImportObserved &&
+              !coordinator.hasActiveOrQueuedWork,
+        );
         if (!acked) {
           allAcked = false;
         }
@@ -1069,7 +1273,10 @@ extension _HomeLayout on _HomeShellPageState {
   }
 
   Future<void> _handleDismissPendingImports(AdaptivePhotoTheme theme) async {
-    if (_pendingImportActionBusy[this] == true) return;
+    if (_pendingImportActionBusy[this] == true ||
+        GuestShowcaseLockController.instance.locked) {
+      return;
+    }
     final store = widget.libraryStore;
     final coordinator = BackgroundImportCoordinator.instance;
     if (!store.isLoaded ||

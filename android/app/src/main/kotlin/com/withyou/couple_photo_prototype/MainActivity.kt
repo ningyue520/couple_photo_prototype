@@ -51,7 +51,7 @@ class MainActivity : FlutterFragmentActivity() {
         // Dedicated single-thread executor for enter/exitStorageFreeze so UI thread never blocks on 10s lock wait.
         private val freezeExecutor = Executors.newSingleThreadExecutor()
         private val storageGate = StorageMaintenanceGate()
-        private val VALID_STORAGE_FILE_NAME_REGEX = Regex("^(?:library_state|memories_state|rituals_state|widget_snapshot|motion_playback_preferences|import_triage_state)\\.json$")
+        private val VALID_STORAGE_FILE_NAME_REGEX = Regex("^(?:library_state|memories_state|rituals_state|widget_snapshot|motion_playback_preferences|import_triage_state|import_report_history)\\.json$")
 
         /**
          * 严格白名单校验存储文件名（纯函数，支持 JVM 单测直接调用）：
@@ -154,6 +154,7 @@ class MainActivity : FlutterFragmentActivity() {
                     }
                 } catch (_: Throwable) {}
                 try { clearV11SyncArtifactsForRestore(applicationContext, filesDir, cacheDir) } catch (_: Throwable) {}
+                clearImportHistoryArtifactsForRestore(filesDir)
             },
         )
     }
@@ -280,6 +281,7 @@ class MainActivity : FlutterFragmentActivity() {
                                 // P1-N2-06: 排他锁内、删 txFile 前经 LibraryStateDb.processLock 同步清理 WAL 与 V11 同步态
                                 try { LibraryStateDb.clearAllForContext(appContext) } catch (_: Throwable) {}
                                 try { clearV11SyncArtifactsForRestore(appContext, appFilesDir, appCacheDir) } catch (_: Throwable) {}
+                                clearImportHistoryArtifactsForRestore(appFilesDir)
                                 invalidatedInTx = true
                             },
                         )
@@ -293,6 +295,7 @@ class MainActivity : FlutterFragmentActivity() {
                             if (!invalidatedInTx) {
                                 try { LibraryStateDb.clearAllForContext(appContext) } catch (_: Throwable) {}
                                 try { clearV11SyncArtifactsForRestore(appContext, appFilesDir, appCacheDir) } catch (_: Throwable) {}
+                                clearImportHistoryArtifactsForRestore(appFilesDir)
                             }
                             try { appContext.deleteDatabase(LibrarySearchIndexDb.DB_NAME) } catch (_: Exception) {}
                         } else if (recovery.status == BackupArchiveEngine.TxRecoveryStatus.ROLLBACK_INCOMPLETE) {
@@ -826,7 +829,15 @@ class MainActivity : FlutterFragmentActivity() {
                     val spaceSaver = call.argument<Boolean>("spaceSaver") ?: false
                     val maxCount = call.argument<Number>("maxCount")?.toInt()
                         ?: MediaImportController.MAX_IMPORT_PHOTOS
-                    mediaImport.importUris(uris, result, true, spaceSaver, maxCount)
+                    mediaImport.importUris(
+                        uris, result, true, spaceSaver, maxCount,
+                        operationId = call.argument<String>("operationId"),
+                        batchId = call.argument<String>("batchId"),
+                        chunkIndex = call.argument<Number>("chunkIndex")?.toInt(),
+                        attemptId = call.argument<Number>("attemptId")?.toInt(),
+                        sourceIndices = call.argument<List<*>>("sourceIndices")?.mapNotNull { (it as? Number)?.toInt() },
+                        exactSkipCandidates = call.argument<List<*>>("exactSkipCandidates") ?: emptyList<Any>(),
+                    )
                 }
                 "capturePhotoDetailed" -> mediaImport.capture(result, true)
                 "listPendingImports" -> mediaImport.pending(result)
@@ -1170,6 +1181,15 @@ class MainActivity : FlutterFragmentActivity() {
             }
             file.delete()
         } catch (_: Throwable) {
+        }
+    }
+
+    private fun clearImportHistoryArtifactsForRestore(appFilesDir: File) {
+        for (base in listOf("import_report_history.json", "import_triage_state.json")) {
+            for (suffix in listOf("", ".bak", ".tmp")) {
+                val file = File(appFilesDir, base + suffix)
+                if (file.exists() && !file.delete()) throw java.io.IOException("Unable to clear import state")
+            }
         }
     }
 

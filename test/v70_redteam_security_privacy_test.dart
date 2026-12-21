@@ -2749,7 +2749,7 @@ void main() {
         // P0-2: storage uses a strict allowlist and rejects vault and transaction files.
         expect(
           mainActivityKt.contains(
-            'Regex("^(?:library_state|memories_state|rituals_state|widget_snapshot|motion_playback_preferences|import_triage_state)\\\\.json\$")',
+            'Regex("^(?:library_state|memories_state|rituals_state|widget_snapshot|motion_playback_preferences|import_triage_state|import_report_history)\\\\.json\$")',
           ),
           isTrue,
         );
@@ -2923,11 +2923,11 @@ void main() {
 
         // MainActivity.storage 通道仅放行 6 个合法 JSON，严格拦截 vault_transfer_journal.json 与路径穿越
         final storageWhitelist = RegExp(
-          r'^(?:library_state|memories_state|rituals_state|widget_snapshot|motion_playback_preferences|import_triage_state)\.json$',
+          r'^(?:library_state|memories_state|rituals_state|widget_snapshot|motion_playback_preferences|import_triage_state|import_report_history)\.json$',
         );
         expect(
           mainActivityKt.contains(
-            'Regex("^(?:library_state|memories_state|rituals_state|widget_snapshot|motion_playback_preferences|import_triage_state)\\\\.json\$")',
+            'Regex("^(?:library_state|memories_state|rituals_state|widget_snapshot|motion_playback_preferences|import_triage_state|import_report_history)\\\\.json\$")',
           ),
           isTrue,
         );

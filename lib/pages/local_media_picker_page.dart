@@ -7,6 +7,7 @@ import 'package:material_ui/material_ui.dart';
 import '../models/album_model.dart';
 import '../services/album_library_store.dart';
 import '../services/background_import_coordinator.dart';
+import '../services/guest_showcase_lock_controller.dart';
 import '../services/local_media_gallery_service.dart';
 import '../services/media_import_service.dart';
 import '../theme/app_motion.dart';
@@ -57,6 +58,7 @@ Future<LocalMediaPickerResult?> showLocalMediaPickerPage(
   bool lockTargetAlbum = false,
   bool enableBackgroundImport = false,
   BackgroundImportCoordinator? importCoordinator,
+  String? parentBatchId,
   LocalMediaGalleryService? galleryService,
 }) {
   return Navigator.of(context).push<LocalMediaPickerResult>(
@@ -68,6 +70,7 @@ Future<LocalMediaPickerResult?> showLocalMediaPickerPage(
         lockTargetAlbum: lockTargetAlbum,
         enableBackgroundImport: enableBackgroundImport,
         importCoordinator: importCoordinator,
+        parentBatchId: parentBatchId,
         galleryService: galleryService,
       ),
     ),
@@ -85,6 +88,7 @@ class LocalMediaPickerPage extends StatefulWidget {
     this.lockTargetAlbum = false,
     this.enableBackgroundImport = false,
     this.importCoordinator,
+    this.parentBatchId,
     this.galleryService,
   });
 
@@ -94,6 +98,7 @@ class LocalMediaPickerPage extends StatefulWidget {
   final bool lockTargetAlbum;
   final bool enableBackgroundImport;
   final BackgroundImportCoordinator? importCoordinator;
+  final String? parentBatchId;
   final LocalMediaGalleryService? galleryService;
 
   /// 仅当本次后台导入确有成功入库照片且图库快照已持久化成功时才允许播放成功庆祝触感。
@@ -153,6 +158,7 @@ class _LocalMediaPickerPageState extends State<LocalMediaPickerPage>
   @override
   void initState() {
     super.initState();
+    GuestShowcaseLockController.instance.addListener(_onGuestLockChanged);
     WidgetsBinding.instance.addObserver(this);
     _gallery = widget.galleryService ?? LocalMediaGalleryService.instance;
     _targetAlbumId = _resolveInitialAlbumId();
@@ -163,12 +169,17 @@ class _LocalMediaPickerPageState extends State<LocalMediaPickerPage>
 
   @override
   void dispose() {
+    GuestShowcaseLockController.instance.removeListener(_onGuestLockChanged);
     WidgetsBinding.instance.removeObserver(this);
     _progressSub?.cancel();
     _dragSelectController.dispose();
     _scrollController.removeListener(_onScroll);
     _scrollController.dispose();
     super.dispose();
+  }
+
+  void _onGuestLockChanged() {
+    if (mounted) setState(() {});
   }
 
   @override
@@ -555,6 +566,7 @@ class _LocalMediaPickerPageState extends State<LocalMediaPickerPage>
   }
 
   Future<void> _confirmImportSelected() async {
+    if (GuestShowcaseLockController.instance.locked) return;
     if (_importing || _selectedIds.isEmpty) return;
     V3HapticsBridge.trigger('glass_switch');
     final uris = _selectedIds
@@ -573,6 +585,7 @@ class _LocalMediaPickerPageState extends State<LocalMediaPickerPage>
         uris: uris,
         targetAlbumId: albumId,
         targetAlbumTitle: albumTitle,
+        parentBatchId: widget.parentBatchId,
         spaceSaver: widget.libraryStore.spaceSaverEnabled,
         libraryStore: widget.libraryStore,
         onCompleted: (summary) async {
@@ -918,6 +931,9 @@ class _LocalMediaPickerPageState extends State<LocalMediaPickerPage>
 
   @override
   Widget build(BuildContext context) {
+    if (GuestShowcaseLockController.instance.locked) {
+      return const Scaffold(body: SizedBox.shrink(key: Key('v125_picker_locked')));
+    }
     final theme = widget.theme;
     final spec = AppWindowSpec.of(context);
     final bool isTabletLandscape = spec.useLeftNavRail;

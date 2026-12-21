@@ -15,6 +15,7 @@ import '../services/album_library_store.dart';
 import '../services/backup_archive_service.dart';
 import '../services/diagnostic_log_service.dart';
 import '../services/duplicate_photo_merge_service.dart';
+import '../services/import_report_history_store.dart';
 import '../services/media_import_service.dart';
 import '../services/memory_interaction_store.dart';
 import '../services/motion_playback_preferences.dart';
@@ -847,6 +848,7 @@ class _GallerySettingsSheetContentState
     PhotoImageProviders.clearProviderCache(clearImageCache: true);
     try {
       await Future.wait<void>(<Future<void>>[
+        ImportReportHistoryStore.instance.resetForLibraryRestore(),
         widget.libraryStore.reloadFromDisk(),
         widget.interactionStore.reloadFromDisk(),
         if (widget.ritualsStore != null) widget.ritualsStore!.reloadFromDisk(),

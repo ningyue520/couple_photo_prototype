@@ -4,6 +4,8 @@ import 'package:material_ui/material_ui.dart';
 
 import '../services/background_import_coordinator.dart';
 import '../services/haptics_service.dart';
+import '../services/guest_showcase_lock_controller.dart';
+import '../services/import_report_history_store.dart';
 import '../theme/app_motion.dart';
 import '../theme/app_theme.dart';
 import '../theme/theme_typography.dart';
@@ -98,6 +100,15 @@ class _FloatingImportProgressPillState extends State<FloatingImportProgressPill>
 
   @override
   Widget build(BuildContext context) {
+    final lock = GuestShowcaseLockController.instance;
+    return AnimatedBuilder(
+      animation: lock,
+      builder: (context, _) =>
+          lock.locked ? const SizedBox.shrink() : _unlocked(context),
+    );
+  }
+
+  Widget _unlocked(BuildContext context) {
     final bool reduceMotion = _reduceMotion;
     final double topInset = MediaQuery.paddingOf(context).top;
     // 默认下移至顶栏下方（topInset + 60dp），避免压盖或被相册/首页悬浮顶栏压死。
@@ -106,13 +117,46 @@ class _FloatingImportProgressPillState extends State<FloatingImportProgressPill>
     return ValueListenableBuilder<bool>(
       valueListenable: GlassToast.isVisibleNotifier,
       builder: (context, toastVisible, _) {
-        final double resolvedTop =
-            (toastVisible && baseTop < topInset + 62.0)
-                ? (topInset + 62.0)
-                : baseTop;
+        final double resolvedTop = (toastVisible && baseTop < topInset + 62.0)
+            ? (topInset + 62.0)
+            : baseTop;
         return ValueListenableBuilder<BackgroundImportState>(
           valueListenable: _coordinator.stateListenable,
           builder: (context, state, _) {
+            if (!state.isVisible &&
+                !toastVisible &&
+                widget.onTap != null &&
+                widget.coordinator == null) {
+              final history = ImportReportHistoryStore.instance;
+              return AnimatedBuilder(
+                animation: history,
+                builder: (context, _) {
+                  if (history.loadFailed ||
+                      !history.reports.any(
+                        (r) =>
+                            r.failed > 0 ||
+                            r.needsVerification > 0 ||
+                            r.ackPending,
+                      )) {
+                    return const SizedBox.shrink();
+                  }
+                  return Padding(
+                    padding: EdgeInsets.only(top: resolvedTop),
+                    child: Align(
+                      alignment: Alignment.topCenter,
+                      child: ActionChip(
+                        label: const Text('查看导入记录'),
+                        onPressed: () {
+                          if (!GuestShowcaseLockController.instance.locked) {
+                            widget.onTap?.call();
+                          }
+                        },
+                      ),
+                    ),
+                  );
+                },
+              );
+            }
             final bool visibleInSlot = widget.coordinateWithTopSlot
                 ? TopDynamicStatusCoordinator.canShowImportProgress(
                     toastVisible: toastVisible,

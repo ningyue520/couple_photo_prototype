@@ -20,6 +20,50 @@ class V125ImportRecoveryGuardJvmTest {
     val tempFolder = TemporaryFolder()
 
     @Test
+    fun exactSkipRequiresUnmodifiedStillAndNeverAcceptsMotionOrAnimation() {
+        val still = MotionPhotoParser.MEDIA_TYPE_STILL
+        assertTrue(canExactSkipImport(false, false, still, false))
+        assertFalse(canExactSkipImport(true, false, still, false))
+        assertFalse(canExactSkipImport(false, true, still, false))
+        assertFalse(canExactSkipImport(false, false, still, true))
+        assertFalse(canExactSkipImport(false, false, MotionPhotoParser.MEDIA_TYPE_MOTION_PHOTO, false))
+    }
+
+    @Test
+    fun exactImportMatchVerifiesOriginalAndRejectsExternalOrChangedFile() {
+        val photos = tempFolder.newFolder("photos")
+        val original = File(photos, "original.photo").apply { writeText("original bytes") }
+        val external = tempFolder.newFile("external.photo").apply { writeText("original bytes") }
+        val hash = MediaFingerprintMath.computeSha256(original)
+        fun candidate(file: File) = mapOf("sha256" to hash, "path" to file.absolutePath, "photoId" to "photo-1")
+        assertEquals("photo-1", findExactImportMatch(photos, hash, listOf(candidate(original))))
+        assertNull(findExactImportMatch(photos, hash, listOf(candidate(external))))
+        original.writeText("changed")
+        assertNull(findExactImportMatch(photos, hash, listOf(candidate(original))))
+        assertTrue(external.exists())
+    }
+
+    @Test
+    fun readyJournalPreservesBatchIdentityAndAcceptsSkipAndFailure() {
+        val batch = mapOf<String, Any?>("operationId" to "op", "batchId" to "batch",
+            "chunkIndex" to 1, "attemptId" to 2, "sourceIndices" to listOf(3, 4),
+            "items" to listOf(mapOf("index" to 0, "skipped" to true, "matchedPhotoId" to "photo"),
+                mapOf("index" to 1, "errorCode" to "open_failed")))
+        val value = evaluateReadyImportJournalMap(batch).envelope!!
+        assertEquals("batch", value["batchId"])
+        assertEquals("partial", value["status"])
+        assertEquals(listOf(3, 4), value["sourceIndices"])
+        val failuresOnly = batch + ("items" to listOf(mapOf("index" to 0, "errorCode" to "interrupted")))
+        assertEquals("failure", evaluateReadyImportJournalMap(failuresOnly).envelope!!["status"])
+        val skipOnly = listOf(mapOf<String, Any>("index" to 0, "skipped" to true,
+            "matchedPhotoId" to "photo", "skipCleanupState" to "staged_cleaned"))
+        val failedWrite = buildFinishImportPayload("op", "success", skipOnly, false)
+        assertEquals("success", failedWrite["status"])
+        assertEquals(false, failedWrite["journalPersisted"])
+        assertEquals(skipOnly, failedWrite["items"])
+    }
+
+    @Test
     fun unreadableAndPendingJournalsProtectStagingFilesWhilePurgingOnlyOrphans() {
         val journalDir = tempFolder.newFolder("media_imports")
         val photosDir = tempFolder.newFolder("user_photos")
